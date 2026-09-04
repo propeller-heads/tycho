@@ -30,6 +30,7 @@ use {
 use crate::{
     evm::{
         engine_db::{update_engine, SHARED_TYCHO_DB},
+        execution_block::ExecutionBlockProjector,
         override_stream::{OverrideSnapshot, StateOverrideProvider},
         protocol::{
             utils::bytes_to_address,
@@ -50,7 +51,6 @@ pub enum StreamDecodeError {
     Fatal(String),
 }
 
-#[derive(Default)]
 struct DecoderState {
     tokens: HashMap<Bytes, Token>,
     states: HashMap<String, Box<dyn ProtocolSim>>,
@@ -65,6 +65,23 @@ struct DecoderState {
     failed_components: HashSet<String>,
     // The block number of the last confirmed block decoded via `decode()`.
     current_block_number: u64,
+    // Projects the block quotes decoded from a header are expected to execute in.
+    execution_block: ExecutionBlockProjector,
+}
+
+impl DecoderState {
+    fn new(chain: Chain) -> Self {
+        Self {
+            tokens: HashMap::new(),
+            states: HashMap::new(),
+            components: HashMap::new(),
+            contracts_map: HashMap::new(),
+            proxy_token_addresses: HashMap::new(),
+            failed_components: HashSet::new(),
+            current_block_number: 0,
+            execution_block: ExecutionBlockProjector::new(chain),
+        }
+    }
 }
 
 type DecodeFut =
@@ -110,9 +127,6 @@ where
     /// Protocol systems to publish an exchange's components under, keyed by exchange. Decoding
     /// is unaffected: states still decode with the exchange's registered decoder.
     component_labels: HashMap<String, String>,
-    /// Seconds between blocks, used to project a confirmed block header onto the next block when
-    /// deriving the execution block for block-sensitive states.
-    block_time_secs: u64,
     /// Chain every component this decoder handles lives on. Stamped into each registered
     /// [`DecoderContext`] so chain-specific decoders cannot be pointed at the wrong chain.
     chain: Chain,
@@ -138,7 +152,7 @@ where
     /// Panics if `chain` is a custom chain with no registered config.
     pub fn new(chain: Chain) -> Self {
         Self {
-            state: Arc::new(RwLock::new(DecoderState::default())),
+            state: Arc::new(RwLock::new(DecoderState::new(chain))),
             skip_state_decode_failures: false,
             min_token_quality: 100,
             registry: HashMap::new(),
@@ -146,20 +160,7 @@ where
             protocols_skip_unknown_tokens: HashSet::new(),
             override_providers: HashMap::new(),
             component_labels: HashMap::new(),
-            block_time_secs: chain.block_time_secs(),
             chain,
-        }
-    }
-
-    /// The block a quote produced from `header` is expected to execute in.
-    ///
-    /// A partial header describes a block that is still open, so a quote can still
-    /// land in it. A confirmed header describes a closed block, so the quote targets the next one.
-    fn execution_block(&self, header: &BlockHeader) -> BlockContext {
-        if header.partial_block_index.is_some() {
-            BlockContext::new(header.number, header.timestamp)
-        } else {
-            BlockContext::new(header.number + 1, header.timestamp + self.block_time_secs)
         }
     }
 
@@ -1094,7 +1095,9 @@ where
         });
 
         if let Some(header) = current_block.as_ref() {
-            let execution_block = self.execution_block(header);
+            let execution_block = state_guard
+                .execution_block
+                .project(header);
             let decoder_state = &mut *state_guard;
             Self::refresh_execution_block(
                 &mut updated_states,
@@ -1614,26 +1617,6 @@ mod tests {
             // under the worst-case default a flat-fee pool never flips.
             .with_position_assumption(crate::protocol::models::BlockPositionAssumption::First),
         )
-    }
-
-    #[test]
-    fn confirmed_header_targets_the_next_block() {
-        let decoder = TychoStreamDecoder::<BlockHeader>::new(Chain::Base);
-
-        let execution_block = decoder.execution_block(&header_at(100, 1_000, None));
-
-        assert_eq!(execution_block.number(), 101);
-        assert_eq!(execution_block.timestamp(), 1_000 + Chain::Base.block_time_secs());
-    }
-
-    #[test]
-    fn partial_header_targets_the_block_that_is_still_open() {
-        let decoder = TychoStreamDecoder::<BlockHeader>::new(Chain::Ethereum);
-
-        let execution_block = decoder.execution_block(&header_at(100, 1_000, Some(3)));
-
-        assert_eq!(execution_block.number(), 100);
-        assert_eq!(execution_block.timestamp(), 1_000);
     }
 
     #[test]
