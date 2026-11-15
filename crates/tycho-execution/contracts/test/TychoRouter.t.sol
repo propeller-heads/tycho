@@ -10,7 +10,6 @@ import {
 } from "@openzeppelin/contracts/access/IAccessControl.sol";
 import "@src/TransferManager.sol";
 import "./TychoRouterTestSetup.sol";
-import {Vault, Vault__Paused} from "@src/Vault.sol";
 import {
     Dispatcher__ExecutorAlreadyExists,
     Dispatcher__ExecutorIsTimelocked,
@@ -24,9 +23,6 @@ contract TychoRouterTest is TychoRouterTestSetup {
         0x65d7a28e3265b37a6474929f336521b332c1681b933f6cb9f3376673440d862a;
 
     event CallbackVerifierSet(address indexed callbackVerifier);
-    event Withdrawal(
-        address indexed token, uint256 amount, address indexed receiver
-    );
 
     function testSetExecutorsValidRole() public {
         // Set single executor
@@ -93,42 +89,6 @@ contract TychoRouterTest is TychoRouterTestSetup {
         vm.expectRevert();
         tychoRouter.pause();
         vm.stopPrank();
-    }
-
-    function testPauseVault() public {
-        assertEq(tychoRouter.vaultPaused(), false);
-
-        vm.expectEmit(tychoRouterAddr);
-        emit Vault.VaultPaused(PAUSER);
-        vm.prank(PAUSER);
-        tychoRouter.pauseVault();
-        assertEq(tychoRouter.vaultPaused(), true);
-        assertEq(tychoRouter.paused(), false);
-
-        vm.expectEmit(tychoRouterAddr);
-        emit Vault.VaultUnpaused(UNPAUSER);
-        vm.prank(UNPAUSER);
-        tychoRouter.unpauseVault();
-        assertEq(tychoRouter.vaultPaused(), false);
-    }
-
-    function testPauseVaultNonRole() public {
-        vm.startPrank(BOB);
-        vm.expectRevert();
-        tychoRouter.pauseVault();
-        vm.expectRevert();
-        tychoRouter.unpauseVault();
-        vm.stopPrank();
-
-        // Each role only holds its own direction
-        vm.prank(UNPAUSER);
-        vm.expectRevert();
-        tychoRouter.pauseVault();
-        vm.prank(PAUSER);
-        tychoRouter.pauseVault();
-        vm.prank(PAUSER);
-        vm.expectRevert();
-        tychoRouter.unpauseVault();
     }
 
     function testEmptySwapsRevert() public {
@@ -252,28 +212,6 @@ contract TychoRouterTest is TychoRouterTestSetup {
             EXECUTOR_SETTER,
             FEE_SETTER
         );
-    }
-
-    function testConstructorPausesVault() public {
-        TychoRouterExposed router = new TychoRouterExposed(
-            PERMIT2_ADDRESS,
-            address(feeCalculator),
-            new address[](0),
-            listTestPausers(),
-            UNPAUSER,
-            EXECUTOR_SETTER,
-            FEE_SETTER
-        );
-        assertTrue(router.vaultPaused());
-
-        vm.deal(ALICE, 1 ether);
-        vm.prank(ALICE);
-        vm.expectRevert(Vault__Paused.selector);
-        router.deposit{value: 1 ether}(ETH_ADDR, 1 ether);
-
-        vm.prank(UNPAUSER);
-        router.unpauseVault();
-        assertFalse(router.vaultPaused());
     }
 
     function testConstructorPausersCanPause() public {
@@ -453,8 +391,8 @@ contract TychoRouterTest is TychoRouterTestSetup {
     /// moves them, and every execution the harness simulates then reverts, so
     /// change both together.
     function testStorageSlotsOfTychoTestOverrides() public view {
-        uint256 executorsActivationSlot = 7;
-        uint256 feeCalculatorSlot = 10;
+        uint256 executorsActivationSlot = 2;
+        uint256 feeCalculatorSlot = 5;
         address executor = address(usv2Executor);
 
         uint256 activation = tychoRouter.executorsActivationTimestamp(executor);

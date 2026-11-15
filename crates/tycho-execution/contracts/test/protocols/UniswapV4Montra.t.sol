@@ -288,7 +288,7 @@ contract TychoRouterForUniswapV4MontraTest is
     }
 
     /// @dev A Montra sell then a Montra buy as one grouped swap, so the buy is a later hop of the
-    ///      group. The client takes 1% of the output into the router's vault, and Alice's
+    ///      group. The router transfers 1% of the output to the client, and Alice's
     ///      minimum output is exactly what is left, so the slippage check binds.
     function testGroupedMontraIntegrationSellThenBuyWithClientFee() public {
         deal(NATIVE_SELL_POOL_TOKEN, ALICE, NATIVE_SELL_AMOUNT_IN);
@@ -309,9 +309,7 @@ contract TychoRouterForUniswapV4MontraTest is
             SELL_THEN_BUY_AMOUNT_OUT - SELL_THEN_BUY_CLIENT_FEE
         );
         assertEq(
-            tychoRouter.balanceOf(
-                clientFeeReceiver, uint256(uint160(BUY_POOL_TOKEN))
-            ),
+            IERC20(BUY_POOL_TOKEN).balanceOf(clientFeeReceiver),
             SELL_THEN_BUY_CLIENT_FEE
         );
         assertEq(IERC20(NATIVE_SELL_POOL_TOKEN).balanceOf(ALICE), 0);
