@@ -2,7 +2,6 @@
 pragma solidity ^0.8.26;
 
 import {TransientSlot} from "@openzeppelin/contracts/utils/TransientSlot.sol";
-import {SafeCast} from "@openzeppelin/contracts/utils/math/SafeCast.sol";
 import {LowLevelCall} from "@openzeppelin/contracts/utils/LowLevelCall.sol";
 import {IExecutor} from "@interfaces/IExecutor.sol";
 import {ICallback} from "@interfaces/ICallback.sol";
@@ -43,7 +42,6 @@ contract Dispatcher is TransferManager {
     using TransientSlot for TransientSlot.BooleanSlot;
     using TransientSlot for TransientSlot.Uint256Slot;
     using SafeERC20 for IERC20;
-    using SafeCast for uint256;
 
     mapping(address => uint256) public executorsActivationTimestamp;
 
@@ -191,11 +189,6 @@ contract Dispatcher is TransferManager {
         // Forward if output landed at router but needs to go elsewhere
         if (outputToRouter && receiver != address(this)) {
             amountOut = _transferOut(tokenOut, receiver, amountOut);
-        }
-
-        // Delta accounting if tokens stay at router
-        if (receiver == address(this)) {
-            _updateDeltaAccounting(tokenOut, amountOut.toInt256());
         }
     }
 
