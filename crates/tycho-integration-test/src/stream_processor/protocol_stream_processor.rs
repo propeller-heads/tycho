@@ -21,6 +21,7 @@ use tycho_simulation::{
             biconomy::BiconomyState,
             cowamm::state::CowAMMState,
             curve::CurveState,
+            dollarstore::state::DollarStoreState,
             ekubo::state::EkuboState,
             ekubo_v3::state::EkuboV3State,
             erc4626::state::ERC4626State,
@@ -290,6 +291,7 @@ impl ProtocolStreamProcessor {
                 "vm:liquidityparty".to_string(),
                 "vm:fermiswap".to_string(),
                 "vm:bopamm".to_string(),
+                "dollarstore".to_string(),
                 "ring_swap_v2".to_string(),
                 "vm:balancer_v3".to_string(),
                 "aero_cl".to_string(),
@@ -538,6 +540,10 @@ impl ProtocolStreamProcessor {
                     tvl_filter.clone(),
                     None,
                 );
+            }
+            "dollarstore" => {
+                stream =
+                    stream.exchange::<DollarStoreState>("dollarstore", tvl_filter.clone(), None);
             }
             "lunarbase" => {
                 stream = stream.exchange::<LunarBaseState>("lunarbase", tvl_filter.clone(), None);

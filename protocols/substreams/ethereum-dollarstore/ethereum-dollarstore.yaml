@@ -1,0 +1,101 @@
+specVersion: v0.1.0
+package:
+  name: "ethereum_dollarstore"
+  version: v0.1.0
+  url: "https://github.com/propeller-heads/tycho/tree/main/protocols/substreams/ethereum-dollarstore"
+
+protobuf:
+  files:
+    - tycho/evm/v1/common.proto
+    - tycho/evm/v1/utils.proto
+  importPaths:
+    - ../../../proto
+
+binaries:
+  default:
+    type: wasm/rust-v1
+    file: ../target/wasm32-unknown-unknown/release/ethereum_dollarstore.wasm
+
+network: mainnet
+
+# The DollarStore proxy, hex without 0x. `map_protocol_changes` alone also takes the
+# implementations the native simulation was checked against: after an upgrade to any other one,
+# every pair refuses to trade. Adding an implementation re-runs that module only.
+params:
+  store_assets: &store "dollar_store=825e1e13d804816b8ccda405f1a7b7915461ddc4"
+  map_components: *store
+  store_slots: *store
+  store_feed_sources: *store
+  store_feed_rounds: *store
+  map_protocol_changes: "dollar_store=825e1e13d804816b8ccda405f1a7b7915461ddc4&reviewed_implementations=921b754eed24a38834ee2addc96fdd60f500b2d9"
+
+modules:
+  - name: store_assets
+    kind: store
+    # The block the DollarStore proxy was created in. Every module starts here: the proxy's
+    # initializer and its first listings write the state the pairs quote from.
+    initialBlock: &start_block 26294489
+    updatePolicy: append
+    valueType: string
+    inputs:
+      - params: string
+      - source: sf.ethereum.type.v2.Block
+
+  - name: map_components
+    kind: map
+    initialBlock: *start_block
+    inputs:
+      - params: string
+      - source: sf.ethereum.type.v2.Block
+      - store: store_assets
+    output:
+      type: proto:tycho.evm.v1.BlockTransactionProtocolComponents
+
+  # The latest value of every storage slot of the proxy.
+  - name: store_slots
+    kind: store
+    initialBlock: *start_block
+    updatePolicy: set
+    valueType: bytes
+    inputs:
+      - params: string
+      - source: sf.ethereum.type.v2.Block
+
+  # Chainlink (src/chainlink.rs): each followed feed's source (its aggregator, phase and decimals)
+  # and its latest round. Rounds come from the aggregator's AnswerUpdated events; eth_call reads
+  # the feed when a listing names it, when it writes storage, and when its aggregator writes
+  # storage without emitting a round.
+  - name: store_feed_sources
+    kind: store
+    initialBlock: *start_block
+    updatePolicy: set
+    valueType: bytes
+    inputs:
+      - params: string
+      - source: sf.ethereum.type.v2.Block
+      - store: store_assets
+
+  - name: store_feed_rounds
+    kind: store
+    initialBlock: *start_block
+    updatePolicy: set
+    valueType: bytes
+    inputs:
+      - params: string
+      - source: sf.ethereum.type.v2.Block
+      - store: store_assets
+      - store: store_feed_sources
+
+  - name: map_protocol_changes
+    kind: map
+    initialBlock: *start_block
+    inputs:
+      - params: string
+      - source: sf.ethereum.type.v2.Block
+      - map: map_components
+      - store: store_assets
+      - store: store_slots
+      - store: store_feed_sources
+      - store: store_feed_rounds
+    output:
+      type: proto:tycho.evm.v1.BlockChanges

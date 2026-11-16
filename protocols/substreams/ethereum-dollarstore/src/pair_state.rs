@@ -1,0 +1,208 @@
+//! The attributes of a pair, derived from the indexed state.
+use std::collections::BTreeMap;
+
+use substreams::{
+    scalar::BigInt,
+    store::{StoreGet, StoreGetRaw},
+};
+use tycho_substreams::prelude::*;
+
+use crate::{
+    chainlink,
+    slots::{self, Word},
+};
+
+/// The indexed state a pair's attributes are derived from: proxy storage slots and feed rounds.
+pub(crate) trait State {
+    /// The slot's value; zero for a slot never written.
+    fn slot(&self, slot: &Word) -> Word;
+    /// The feed's round as `store_feed_rounds` keeps it (`chainlink::ROUND_WORDS` words), if any.
+    fn round(&self, feed: &[u8]) -> Option<Vec<u8>>;
+}
+
+/// The stores' state at one ordinal.
+pub(crate) struct StateAt<'a> {
+    pub(crate) slots: &'a StoreGetRaw,
+    pub(crate) rounds: &'a StoreGetRaw,
+    pub(crate) ordinal: u64,
+}
+
+impl State for StateAt<'_> {
+    fn slot(&self, slot: &Word) -> Word {
+        let mut out = [0u8; 32];
+        if let Some(value) = self
+            .slots
+            .get_at(self.ordinal, hex::encode(slot))
+        {
+            let n = value.len().min(32);
+            out[32 - n..].copy_from_slice(&value[value.len() - n..]);
+        }
+        out
+    }
+
+    fn round(&self, feed: &[u8]) -> Option<Vec<u8>> {
+        self.rounds
+            .get_at(self.ordinal, hex::encode(feed))
+            .filter(|round| round.len() == 32 * chainlink::ROUND_WORDS)
+    }
+}
+
+/// A big-endian integer without leading zeros, at least one byte.
+pub(crate) fn trimmed(bytes: &[u8]) -> Vec<u8> {
+    let start = bytes
+        .iter()
+        .position(|b| *b != 0)
+        .unwrap_or(bytes.len().saturating_sub(1));
+    bytes[start..].to_vec()
+}
+
+pub(crate) fn uint(value: u128) -> Vec<u8> {
+    trimmed(&value.to_be_bytes())
+}
+
+/// The attributes of the pair `tokens` (sorted), as the native simulation reads them.
+pub(crate) fn pair_attributes(
+    state: &impl State,
+    tokens: &[Vec<u8>; 2],
+    reviewed_implementations: &[Vec<u8>],
+) -> BTreeMap<String, Vec<u8>> {
+    let mut attrs = BTreeMap::new();
+    let implementation = state.slot(&slots::IMPLEMENTATION)[12..].to_vec();
+    let reviewed = reviewed_implementations.contains(&implementation);
+    let store_paused = slots::field(&state.slot(&slots::PAUSABLE), 0, 1) != 0;
+    attrs.insert("impl_reviewed".to_string(), uint(reviewed as u128));
+    attrs.insert("store_paused".to_string(), uint(store_paused as u128));
+    // Tycho's pause model: `paused` is present ([1]) while the pair cannot trade at all, and
+    // deleted when it can again. The pool, asset and feed gates refuse one direction at a time,
+    // so the simulation reads them instead.
+    if store_paused || !reviewed {
+        attrs.insert("paused".to_string(), vec![1]);
+    }
+    attrs.insert("hub_paused".to_string(), uint(slots::field(&state.slot(&slots::pool(0)), 1, 1)));
+    attrs.insert("peg_tolerance".to_string(), trimmed(&state.slot(&slots::add(&slots::CORE, 5))));
+    attrs.insert("max_staleness".to_string(), trimmed(&state.slot(&slots::add(&slots::CORE, 6))));
+
+    let mut spoke_pool = 0u16;
+    for (i, token) in tokens.iter().enumerate() {
+        let p = format!("t{i}_");
+        let config_slot = slots::asset_config(token);
+        let config = slots::decode_asset_config(&state.slot(&config_slot));
+        let deposit_paused = slots::field(&state.slot(&slots::add(&config_slot, 1)), 0, 1);
+        spoke_pool = spoke_pool.max(config.pool_id);
+        let reserve = state.slot(&slots::reserve(config.pool_id, token));
+        attrs.insert(p.clone() + "pool_id", uint(config.pool_id as u128));
+        attrs.insert(p.clone() + "scaling", uint(config.scaling as u128));
+        attrs.insert(p.clone() + "listed", uint(config.listed as u128));
+        attrs.insert(p.clone() + "deposit_paused", uint(deposit_paused));
+        attrs.insert(p.clone() + "reserve", trimmed(&reserve));
+        attrs.insert(p.clone() + "feed", trimmed(&config.feed));
+        if let Some(round) = state.round(&config.feed) {
+            for (name, index) in [
+                ("feed_round_id", 0),
+                ("feed_answer", 1),
+                ("feed_updated_at", 3),
+                ("feed_answered_in_round", 4),
+                ("feed_decimals", 5),
+            ] {
+                attrs.insert(p.clone() + name, trimmed(chainlink::round_word(&round, index)));
+            }
+        }
+    }
+
+    if spoke_pool != 0 {
+        let base = slots::pool(spoke_pool);
+        let slot0 = state.slot(&base);
+        attrs.insert("spoke_paused".to_string(), uint(slots::field(&slot0, 1, 1)));
+        let status = slots::field(&state.slot(&slots::add(&base, 5)), 20, 1);
+        attrs.insert("spoke_status".to_string(), uint(status));
+        attrs.insert("spoke_dlrs_reserve".to_string(), trimmed(&state.slot(&slots::add(&base, 2))));
+        attrs.insert(
+            "spoke_min_dlrs_reserve".to_string(),
+            trimmed(&state.slot(&slots::add(&base, 3))),
+        );
+    }
+
+    for (name, offer, want) in [("q01", &tokens[0], &tokens[1]), ("q10", &tokens[1], &tokens[0])] {
+        let base = slots::queue(offer, want, spoke_pool);
+        let head = slots::low_u64(&state.slot(&base));
+        attrs.insert(format!("{name}_head"), uint(head as u128));
+        attrs.insert(format!("{name}_count"), trimmed(&state.slot(&slots::add(&base, 2))));
+        attrs.insert(format!("{name}_depth"), trimmed(&state.slot(&slots::add(&base, 3))));
+        let mut current = head;
+        for _ in 0..slots::MAX_QUEUE_POSITIONS {
+            if current == 0 {
+                break;
+            }
+            let position = slots::position(current);
+            let next = slots::low_u64(&state.slot(&slots::add(&position, 5)));
+            attrs.insert(
+                format!("pos_{current}_amount"),
+                trimmed(&state.slot(&slots::add(&position, 3))),
+            );
+            attrs.insert(format!("pos_{current}_next"), uint(next as u128));
+            current = next;
+        }
+    }
+    attrs
+}
+
+/// The attribute changes from `before` to `after`.
+pub(crate) fn attribute_changes(
+    before: &BTreeMap<String, Vec<u8>>,
+    after: &BTreeMap<String, Vec<u8>>,
+) -> Vec<Attribute> {
+    let mut changes = vec![];
+    for (name, value) in after {
+        let change = match before.get(name) {
+            Some(old) if old == value => continue,
+            Some(_) => ChangeType::Update,
+            None => ChangeType::Creation,
+        };
+        changes.push(Attribute { name: name.clone(), value: value.clone(), change: change.into() });
+    }
+    for name in before
+        .keys()
+        .filter(|name| !after.contains_key(*name))
+    {
+        changes.push(Attribute {
+            name: name.clone(),
+            value: vec![],
+            change: ChangeType::Deletion.into(),
+        });
+    }
+    changes
+}
+
+/// What the pair can pay out in each of its tokens, in token units: for token `i`, the reserve a
+/// swap of the other token for it pays from, and the escrow of the queue offering token `i`, which
+/// such a swap fills first. The reserve is `wantReserveAvailable` without the gates: a spoke to hub
+/// swap is capped by the spoke's DLRS reserve above its minimum. Both are zero while either token
+/// is unlisted, as `getQueueDepth` reports a delisted pair's queues. Several pairs can pay from one
+/// reserve, and each reports all of it (Readme, Known limitations).
+pub(crate) fn pair_balances(attrs: &BTreeMap<String, Vec<u8>>) -> [BigInt; 2] {
+    let num = |name: &str| {
+        attrs
+            .get(name)
+            .map_or_else(BigInt::zero, |v| BigInt::from_unsigned_bytes_be(v))
+    };
+    let listed = !num("t0_listed").is_zero() && !num("t1_listed").is_zero();
+    let pool = |i: usize| num(&format!("t{i}_pool_id"));
+    [0, 1].map(|i| {
+        if !listed {
+            return BigInt::zero();
+        }
+        let other = 1 - i;
+        let mut reserve = num(&format!("t{i}_reserve"));
+        if pool(i).is_zero() && !pool(other).is_zero() {
+            let above_min = num("spoke_dlrs_reserve") - num("spoke_min_dlrs_reserve");
+            reserve = reserve.min(above_min.max(BigInt::zero()));
+        }
+        let escrow = num(&format!("q{i}{other}_depth"));
+        (reserve + escrow) * num(&format!("t{i}_scaling"))
+    })
+}
+
+/// A balance as Tycho stores it: big-endian, at least one byte.
+pub(crate) fn balance_bytes(balance: &BigInt) -> Vec<u8> {
+    trimmed(&balance.to_bytes_be().1)
+}
