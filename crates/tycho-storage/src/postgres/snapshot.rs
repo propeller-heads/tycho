@@ -10,7 +10,8 @@
 //! by an id list: Postgres caps bind parameters at 65,535 and a chain can hold more components
 //! than that.
 //!
-//! While the old gateway is off, only [`snapshot_transaction`] is compiled.
+//! While the old gateway is off, only [`snapshot_transaction`] and [`force_custom_plans`] are
+//! compiled.
 
 #[cfg(old_gateway)]
 use std::collections::HashMap;
@@ -23,9 +24,7 @@ use diesel::{
     sql_types::{BigInt, Text},
     BoolExpressionMethods, ExpressionMethods, QueryDsl,
 };
-#[cfg(old_gateway)]
-use diesel_async::RunQueryDsl;
-use diesel_async::{pg::TransactionBuilder, AsyncPgConnection};
+use diesel_async::{pg::TransactionBuilder, AsyncPgConnection, RunQueryDsl};
 #[cfg(old_gateway)]
 use tycho_common::{
     models::{
@@ -39,8 +38,9 @@ use tycho_common::{
     Bytes,
 };
 
+use super::PostgresError;
 #[cfg(old_gateway)]
-use super::{schema, PostgresError, PostgresGateway, MAX_TS};
+use super::{schema, PostgresGateway, MAX_TS};
 
 /// A read-only `REPEATABLE READ` transaction, so every read in it sees the same database snapshot.
 #[cfg_attr(
@@ -82,6 +82,17 @@ pub async fn bound_snapshot_reads(conn: &mut AsyncPgConnection) -> Result<(), Po
             .await
             .map_err(PostgresError::from)?;
     }
+    Ok(())
+}
+
+/// Plans every later statement of the current transaction with its bound values, so Postgres plans
+/// and locks only the instance leaves the values name. The setting ends with the transaction.
+#[cfg_attr(not(test), expect(dead_code, reason = "no read cache calls it until cut-over"))]
+pub async fn force_custom_plans(conn: &mut AsyncPgConnection) -> Result<(), PostgresError> {
+    diesel::sql_query("SELECT set_config('plan_cache_mode', 'force_custom_plan', true)")
+        .execute(conn)
+        .await
+        .map_err(PostgresError::from)?;
     Ok(())
 }
 
@@ -1111,3 +1122,4 @@ mod test_serial_db {
         .await;
     }
 }
+
