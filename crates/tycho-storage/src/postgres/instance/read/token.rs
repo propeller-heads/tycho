@@ -189,7 +189,7 @@ impl PostgresGatewayNew {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use std::collections::HashMap;
 
     use chrono::{NaiveDate, NaiveDateTime};
@@ -212,20 +212,21 @@ mod tests {
         testing::instance_test_connection,
     };
 
-    const A: &str = "0x00000000000000000000000000000000000000a1";
-    const B: &str = "0x00000000000000000000000000000000000000b1";
-    const C: &str = "0x00000000000000000000000000000000000000c1";
+    pub const A: &str = "0x00000000000000000000000000000000000000a1";
+    pub const B: &str = "0x00000000000000000000000000000000000000b1";
+    pub const C: &str = "0x00000000000000000000000000000000000000c1";
 
-    struct Setup {
-        gateway: PostgresGatewayNew,
-        active: InstanceId,
-        inactive: InstanceId,
-        uniswap_v4: InstanceId,
+    pub struct Setup {
+        pub gateway: PostgresGatewayNew,
+        pub curve_system_id: i64,
+        pub active: InstanceId,
+        pub inactive: InstanceId,
+        pub uniswap_v4: InstanceId,
     }
 
     /// "vm:curve" and "uniswap_v4" on ethereum, each pointing to an instance. "vm:curve" has a
     /// second `ready` instance it does not point to.
-    async fn setup(conn: &mut AsyncPgConnection) -> Setup {
+    pub async fn setup(conn: &mut AsyncPgConnection) -> Setup {
         db_fixtures::insert_chain(conn, "ethereum").await;
         let curve_system_id =
             db_fixtures::insert_protocol_system(conn, "vm:curve".to_string()).await;
@@ -237,11 +238,16 @@ mod tests {
         db_fixtures::set_active_instance(conn, curve_system_id, Some(active)).await;
         db_fixtures::set_active_instance(conn, uniswap_v4_system_id, Some(uniswap_v4)).await;
         let gateway = PostgresGatewayNew::from_connection(conn).await;
-        Setup { gateway, active, inactive, uniswap_v4 }
+        Setup { gateway, curve_system_id, active, inactive, uniswap_v4 }
     }
 
     /// Inserts a token at the `0x`-prefixed `address` and returns its id.
-    async fn token(conn: &mut AsyncPgConnection, address: &str, symbol: &str, quality: i32) -> i64 {
+    pub async fn token(
+        conn: &mut AsyncPgConnection,
+        address: &str,
+        symbol: &str,
+        quality: i32,
+    ) -> i64 {
         let hex = address.trim_start_matches("0x");
         db_fixtures::insert_token(conn, hex, symbol, 18, Some(quality)).await
     }
@@ -252,7 +258,7 @@ mod tests {
     }
 
     /// Inserts the pool `external_id` of the instance with a balance of `token`.
-    async fn pool(
+    pub async fn pool(
         conn: &mut AsyncPgConnection,
         instance: InstanceId,
         external_id: &str,
@@ -281,11 +287,11 @@ mod tests {
         }
     }
 
-    fn b(hex: &str) -> Bytes {
+    pub fn b(hex: &str) -> Bytes {
         Bytes::from(hex)
     }
 
-    fn addresses(tokens: &[Token]) -> Vec<Address> {
+    pub fn addresses(tokens: &[Token]) -> Vec<Address> {
         tokens
             .iter()
             .map(|token| token.address.clone())
