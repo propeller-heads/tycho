@@ -5,7 +5,8 @@ use diesel_async::{pooled_connection::deadpool::Pool, AsyncPgConnection};
 use tycho_common::{models::Chain, storage::StorageError};
 
 use crate::postgres::{
-    instance::cache::token::TokenCache, ChainEnumCache, FromConnection, ProtocolSystemEnumCache,
+    instance::cache::{component_index::ComponentIndex, token::TokenCache},
+    ChainEnumCache, FromConnection, ProtocolSystemEnumCache,
 };
 
 /// Inner gateway on the `tycho` instance tables. It runs the SQL for the public gateways and reads
@@ -24,6 +25,7 @@ pub struct PostgresGatewayNew {
     /// so `write_versions` does not archive a version that ends at or before it.
     pub(super) retention_horizon: NaiveDateTime,
     pub(super) token_cache: Option<Arc<TokenCache>>,
+    pub(super) component_index: Option<Arc<ComponentIndex>>,
 }
 
 impl PostgresGatewayNew {
@@ -41,6 +43,7 @@ impl PostgresGatewayNew {
             protocol_system_id_cache: Arc::new(protocol_system_id_cache),
             retention_horizon,
             token_cache: None,
+            component_index: None,
         })
     }
 
@@ -57,6 +60,7 @@ impl PostgresGatewayNew {
             protocol_system_id_cache: Arc::new(protocol_system_id_cache),
             retention_horizon: NaiveDateTime::default(),
             token_cache: None,
+            component_index: None,
         }
     }
 
@@ -64,6 +68,14 @@ impl PostgresGatewayNew {
     #[cfg_attr(not(test), expect(dead_code, reason = "no builder wires it until cut-over"))]
     pub fn with_token_cache(mut self, cache: Arc<TokenCache>) -> Self {
         self.token_cache = Some(cache);
+        self
+    }
+
+    /// Counts and pages `get_protocol_components` reads of one protocol without ids from `index`,
+    /// when it has a unit for the protocol's active instance.
+    #[cfg_attr(not(test), expect(dead_code, reason = "no builder wires it until cut-over"))]
+    pub fn with_component_index(mut self, index: Arc<ComponentIndex>) -> Self {
+        self.component_index = Some(index);
         self
     }
 
