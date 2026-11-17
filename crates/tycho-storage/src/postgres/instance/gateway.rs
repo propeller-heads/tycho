@@ -4,7 +4,9 @@ use chrono::NaiveDateTime;
 use diesel_async::{pooled_connection::deadpool::Pool, AsyncPgConnection};
 use tycho_common::{models::Chain, storage::StorageError};
 
-use crate::postgres::{ChainEnumCache, FromConnection, ProtocolSystemEnumCache};
+use crate::postgres::{
+    instance::cache::token::TokenCache, ChainEnumCache, FromConnection, ProtocolSystemEnumCache,
+};
 
 /// Inner gateway on the `tycho` instance tables. It runs the SQL for the public gateways and reads
 /// each protocol's active instance.
@@ -21,6 +23,7 @@ pub struct PostgresGatewayNew {
     /// The start of the retention period. History keeps only versions that end after this time,
     /// so `write_versions` does not archive a version that ends at or before it.
     pub(super) retention_horizon: NaiveDateTime,
+    pub(super) token_cache: Option<Arc<TokenCache>>,
 }
 
 impl PostgresGatewayNew {
@@ -37,6 +40,7 @@ impl PostgresGatewayNew {
             chain_id_cache: Arc::new(chain_id_cache),
             protocol_system_id_cache: Arc::new(protocol_system_id_cache),
             retention_horizon,
+            token_cache: None,
         })
     }
 
@@ -52,7 +56,15 @@ impl PostgresGatewayNew {
             chain_id_cache: Arc::new(chain_id_cache),
             protocol_system_id_cache: Arc::new(protocol_system_id_cache),
             retention_horizon: NaiveDateTime::default(),
+            token_cache: None,
         }
+    }
+
+    /// Answers `get_tokens` from `cache` instead of SQL.
+    #[cfg_attr(not(test), expect(dead_code, reason = "no builder wires it until cut-over"))]
+    pub fn with_token_cache(mut self, cache: Arc<TokenCache>) -> Self {
+        self.token_cache = Some(cache);
+        self
     }
 
     /// The database id of `chain`, or `NotFound` for a chain the database does not know.
