@@ -11,7 +11,10 @@ use deltas_buffer::PendingDeltasBuffer;
 use futures03::future::try_join_all;
 use tokio::{sync::watch, task::JoinHandle};
 use tracing::info;
-use tycho_common::storage::Gateway;
+use tycho_common::{
+    models::Chain,
+    storage::{ComponentPauseGateway, Gateway},
+};
 use tycho_ethereum::{
     rpc::EthereumRpcClient, services::entrypoint_tracer::tracer::EVMEntrypointService,
 };
@@ -35,6 +38,7 @@ use crate::{
 };
 
 mod access_control;
+mod admin;
 mod api_docs;
 mod cache;
 mod client_metadata;
@@ -86,6 +90,8 @@ pub struct ServicesBuilder<G> {
     shutdown: Option<tokio::sync::watch::Receiver<bool>>,
     /// Notified whenever the set of paused components changes.
     pause_changes: watch::Receiver<()>,
+    /// The chain the admin endpoints act on, or `None` when they are not served.
+    admin_chain: Option<Chain>,
 }
 
 /// Resolves with the first error either service task produces, or with `Ok` once both end
@@ -105,7 +111,7 @@ async fn join_services(
 
 impl<G> ServicesBuilder<G>
 where
-    G: Gateway + Send + Sync + 'static,
+    G: Gateway + ComponentPauseGateway + Clone + Send + Sync + 'static,
 {
     /// Creates a builder. `pause_changes` is notified whenever the set of paused components
     /// changes; each notification clears the response caches that depend on it.
@@ -135,6 +141,7 @@ where
             ready_head_tolerance: rpc::DEFAULT_READY_HEAD_TOLERANCE,
             shutdown: None,
             pause_changes,
+            admin_chain: None,
         }
     }
 
@@ -142,6 +149,12 @@ where
     /// HTTP/1 connection after its next response, so that clients connect to another instance.
     pub fn close_connections_on(mut self, shutdown: tokio::sync::watch::Receiver<bool>) -> Self {
         self.shutdown = Some(shutdown);
+        self
+    }
+
+    /// Turns on the admin endpoints that pause, unpause and list paused components of `chain`.
+    pub fn admin_endpoints(mut self, chain: Chain) -> Self {
+        self.admin_chain = Some(chain);
         self
     }
 
@@ -353,6 +366,13 @@ where
         if !self.disabled_rpc_caches.is_empty() {
             info!(disabled = ?self.disabled_rpc_caches, "RPC response caches turned off");
         }
+        let admin_data = self.admin_chain.map(|chain| {
+            web::Data::new(admin::AdminHandler::new(
+                self.db_gateway.clone(),
+                chain,
+                self.protocol_systems.clone(),
+            ))
+        });
         let rpc_data = web::Data::new(
             rpc::RpcHandler::new(
                 self.db_gateway,
@@ -450,6 +470,12 @@ where
                         .wrap(access_control::AccessControl::new(&self.api_key))
                         .route(web::get().to(debug::heap_profile)),
                 );
+            }
+
+            if let Some(admin_data) = admin_data.clone() {
+                app = app.configure(|cfg| {
+                    admin::configure(cfg, &self.prefix, &self.api_key, admin_data)
+                });
             }
 
             if let Some(ws_data) = ws_data.clone() {

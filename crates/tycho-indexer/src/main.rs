@@ -765,6 +765,7 @@ async fn create_indexing_tasks(
                 global_args.ready_head_tolerance_secs,
             )))
             .close_connections_on(connections_closed)
+            .admin_endpoints(chain)
             .run()?;
     info!(server_url, "Http and Ws server started");
 
