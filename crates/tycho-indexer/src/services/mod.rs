@@ -510,9 +510,16 @@ where
 
 #[cfg(test)]
 mod test {
-    use std::time::Duration;
+    use std::{net::TcpListener, time::Duration};
+
+    use rstest::rstest;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpStream,
+    };
 
     use super::*;
+    use crate::testing::MockGateway;
 
     fn never() -> JoinHandle<Result<(), ExtractionError>> {
         tokio::spawn(async {
@@ -558,5 +565,61 @@ mod test {
         let res = join_services([first, second]).await;
 
         assert!(res.is_ok());
+    }
+
+    fn free_port() -> u16 {
+        TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .expect("free local port")
+            .port()
+    }
+
+    /// Sends a `GET` without an API key to `path` on the local server at `port`, and returns the
+    /// response's status code.
+    async fn status_of(port: u16, path: &str) -> u16 {
+        let mut stream = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect to the server");
+        let request =
+            format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        stream
+            .write_all(request.as_bytes())
+            .await
+            .expect("send the request");
+        let mut response = String::new();
+        stream
+            .read_to_string(&mut response)
+            .await
+            .expect("read the response");
+        response
+            .split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse().ok())
+            .expect("status line")
+    }
+
+    #[rstest]
+    #[case::off(false, 404)]
+    #[case::on(true, 401)]
+    #[tokio::test]
+    async fn test_admin_endpoints(#[case] admin_on: bool, #[case] expected_status: u16) {
+        let mut gw = MockGateway::new();
+        gw.expect_clone()
+            .returning(MockGateway::new);
+        let (_pause_tx, pause_changes) = watch::channel(());
+        let rpc = EthereumRpcClient::new("http://127.0.0.1:1").expect("rpc client");
+        let port = free_port();
+        let mut builder = ServicesBuilder::new(gw, rpc, "secret".to_owned(), pause_changes)
+            .bind("127.0.0.1")
+            .port(port);
+        if admin_on {
+            builder = builder.admin_endpoints(Chain::Ethereum);
+        }
+        let (server, _task) = builder.run().expect("server starts");
+
+        let status = status_of(port, "/v1/admin/paused").await;
+
+        server.stop(false).await;
+        assert_eq!(status, expected_status);
     }
 }

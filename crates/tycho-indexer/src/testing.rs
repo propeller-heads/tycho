@@ -765,6 +765,10 @@ mod gateway_mock {
         }
 
         impl Gateway for Gateway {}
+
+        impl Clone for Gateway {
+            fn clone(&self) -> Self;
+        }
     }
 }
 pub use gateway_mock::MockGateway;

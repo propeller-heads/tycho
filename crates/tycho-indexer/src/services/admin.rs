@@ -344,3 +344,410 @@ where
     }
     Ok(HttpResponse::Ok().json(result?))
 }
+
+#[cfg(test)]
+mod test {
+    use actix_web::{dev::ServiceResponse, test, App};
+    use chrono::{DateTime, NaiveDateTime};
+    use rstest::rstest;
+    use serde::de::DeserializeOwned;
+    use serde_json::json;
+
+    use super::*;
+    use crate::testing::MockGateway;
+
+    const KEY: &str = "secret";
+    const SYSTEM: &str = "ex";
+    const OTHER_SYSTEM: &str = "other";
+
+    fn paused_at() -> NaiveDateTime {
+        DateTime::from_timestamp(1_700_000_000, 0)
+            .expect("valid timestamp")
+            .naive_utc()
+    }
+
+    fn stored_pause(system: &str, id: &str) -> ComponentPause {
+        ComponentPause {
+            protocol_system: system.to_owned(),
+            record: PauseRecord {
+                component_id: id.to_owned(),
+                reason: Some("bad quotes".to_owned()),
+                actor: Some("responder".to_owned()),
+                evidence_url: Some("https://example.com/incident".to_owned()),
+            },
+            paused_at: paused_at(),
+        }
+    }
+
+    /// Answers component lookups with `indexed`, pairs of id and protocol system.
+    fn expect_indexed(gw: &mut MockGateway, indexed: &'static [(&'static str, &'static str)]) {
+        gw.expect_get_component_protocol_systems()
+            .returning(move |_, _| {
+                let systems = indexed
+                    .iter()
+                    .map(|(id, system)| ((*id).to_owned(), (*system).to_owned()))
+                    .collect();
+                Box::pin(async move { Ok(systems) })
+            });
+    }
+
+    fn expect_pauses(gw: &mut MockGateway, pauses: Vec<ComponentPause>) {
+        gw.expect_get_component_pauses()
+            .return_once(|_| Ok(pauses));
+    }
+
+    fn storage_error() -> StorageError {
+        StorageError::Unexpected("db down".to_owned())
+    }
+
+    /// Sends `request` to the admin endpoints of an Ethereum indexer that runs `SYSTEM` and
+    /// `OTHER_SYSTEM`.
+    async fn call(gw: MockGateway, request: test::TestRequest) -> ServiceResponse {
+        let systems = vec![SYSTEM.to_owned(), OTHER_SYSTEM.to_owned()];
+        let handler = web::Data::new(AdminHandler::new(gw, Chain::Ethereum, systems));
+        let app =
+            test::init_service(App::new().configure(|cfg| configure(cfg, "v1", KEY, handler)))
+                .await;
+        test::call_service(&app, request.to_request()).await
+    }
+
+    fn post(path: &str, body: serde_json::Value) -> test::TestRequest {
+        test::TestRequest::post()
+            .uri(path)
+            .insert_header(("Authorization", KEY))
+            .set_json(body)
+    }
+
+    fn get(path: &str) -> test::TestRequest {
+        test::TestRequest::get()
+            .uri(path)
+            .insert_header(("Authorization", KEY))
+    }
+
+    fn pause_ids(system: &str, ids: &[&str]) -> test::TestRequest {
+        post("/v1/admin/pause", json!({"protocol_system": system, "component_ids": ids}))
+    }
+
+    fn unpause_ids(system: &str, ids: &[&str]) -> test::TestRequest {
+        post("/v1/admin/unpause", json!({"protocol_system": system, "component_ids": ids}))
+    }
+
+    async fn read_ok<T: DeserializeOwned>(response: ServiceResponse) -> T {
+        assert_eq!(response.status(), StatusCode::OK);
+        test::read_body_json(response).await
+    }
+
+    #[tokio::test]
+    async fn test_pause() {
+        let mut gw = MockGateway::new();
+        expect_indexed(&mut gw, &[("c1", SYSTEM), ("c2", SYSTEM)]);
+        // `c9` is paused under `OTHER_SYSTEM` but not requested, so it is no conflict.
+        expect_pauses(&mut gw, vec![stored_pause(SYSTEM, "c2"), stored_pause(OTHER_SYSTEM, "c9")]);
+        gw.expect_pause_components()
+            .return_once(|_, _, _| Ok(vec!["c3".to_owned(), "c1".to_owned()]));
+
+        let response = call(gw, pause_ids(SYSTEM, &["c1", "c2", "c3"])).await;
+
+        let body: dto::PauseComponentsRequestResponse = read_ok(response).await;
+        assert_eq!(
+            body,
+            dto::PauseComponentsRequestResponse {
+                paused: vec!["c1".to_owned(), "c3".to_owned()],
+                already_paused: vec!["c2".to_owned()],
+                not_indexed: vec!["c3".to_owned()],
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn test_pause_record_fields() {
+        let mut gw = MockGateway::new();
+        expect_indexed(&mut gw, &[]);
+        expect_pauses(&mut gw, vec![]);
+        gw.expect_pause_components()
+            .return_once(|chain, system, pauses| {
+                let expected = PauseRecord {
+                    component_id: "c1".to_owned(),
+                    reason: Some("bad quotes".to_owned()),
+                    actor: Some("responder".to_owned()),
+                    evidence_url: Some("https://example.com".to_owned()),
+                };
+                assert_eq!((chain, system, pauses), (&Chain::Ethereum, SYSTEM, &[expected][..]));
+                Ok(vec![])
+            });
+
+        let response = call(
+            gw,
+            post(
+                "/v1/admin/pause",
+                json!({
+                    "protocol_system": SYSTEM,
+                    "component_ids": ["c1"],
+                    "reason": "bad quotes",
+                    "actor": "responder",
+                    "evidence_url": "https://example.com",
+                }),
+            ),
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_pause_repeated_ids() {
+        let mut gw = MockGateway::new();
+        gw.expect_get_component_protocol_systems()
+            .return_once(|_, ids| {
+                assert_eq!(ids, ["c1", "c2"]);
+                Box::pin(async { Ok(HashMap::new()) })
+            });
+        expect_pauses(&mut gw, vec![]);
+        gw.expect_pause_components()
+            .return_once(|_, _, pauses| {
+                let ids: Vec<&str> = pauses
+                    .iter()
+                    .map(|p| p.component_id.as_str())
+                    .collect();
+                assert_eq!(ids, ["c1", "c2"]);
+                Ok(vec![])
+            });
+
+        let response = call(gw, pause_ids(SYSTEM, &["c1", "c2", "c1"])).await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_pause_unknown_field() {
+        let response = call(
+            MockGateway::new(),
+            post(
+                "/v1/admin/pause",
+                json!({
+                    "protocol_system": SYSTEM,
+                    "component_ids": ["c1"],
+                    "evidenceUrl": "https://example.com",
+                }),
+            ),
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn test_pause_lookup_error() {
+        let mut gw = MockGateway::new();
+        gw.expect_get_component_protocol_systems()
+            .return_once(|_, _| Box::pin(async { Err(storage_error()) }));
+
+        let response = call(gw, pause_ids(SYSTEM, &["c1"])).await;
+
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[tokio::test]
+    async fn test_pause_write_error() {
+        let mut gw = MockGateway::new();
+        expect_indexed(&mut gw, &[("c1", SYSTEM)]);
+        expect_pauses(&mut gw, vec![]);
+        gw.expect_pause_components()
+            .return_once(|_, _, _| Err(storage_error()));
+
+        let response = call(gw, pause_ids(SYSTEM, &["c1"])).await;
+
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[tokio::test]
+    async fn test_unpause() {
+        let mut gw = MockGateway::new();
+        expect_pauses(&mut gw, vec![stored_pause(SYSTEM, "c1")]);
+        gw.expect_unpause_components()
+            .withf(|chain, system, ids, record| {
+                *chain == Chain::Ethereum &&
+                    system == SYSTEM &&
+                    ids.to_vec() == ["c1", "c2"] &&
+                    record.actor.as_deref() == Some("operator") &&
+                    record.reason.as_deref() == Some("healthy")
+            })
+            .return_once(|_, _, _, _| Box::pin(async { Ok(vec!["c1".to_owned()]) }));
+
+        let response = call(
+            gw,
+            post(
+                "/v1/admin/unpause",
+                json!({
+                    "protocol_system": SYSTEM,
+                    "component_ids": ["c1", "c2", "c1"],
+                    "actor": "operator",
+                    "reason": "healthy",
+                }),
+            ),
+        )
+        .await;
+
+        let body: dto::UnpauseComponentsRequestResponse = read_ok(response).await;
+        assert_eq!(
+            body,
+            dto::UnpauseComponentsRequestResponse {
+                unpaused: vec!["c1".to_owned()],
+                not_paused: vec!["c2".to_owned()],
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn test_unpause_storage_error() {
+        let mut gw = MockGateway::new();
+        expect_pauses(&mut gw, vec![]);
+        gw.expect_unpause_components()
+            .return_once(|_, _, _, _| Box::pin(async { Err(storage_error()) }));
+
+        let response = call(gw, unpause_ids(SYSTEM, &["c1"])).await;
+
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[rstest]
+    #[case::pause(pause_ids(SYSTEM, &[]))]
+    #[case::unpause(unpause_ids(SYSTEM, &[]))]
+    #[tokio::test]
+    async fn test_empty_component_ids(#[case] request: test::TestRequest) {
+        let response = call(MockGateway::new(), request).await;
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[rstest]
+    #[case::pause(pause_ids("nope", &["c1"]))]
+    #[case::unpause(unpause_ids("nope", &["c1"]))]
+    #[case::paused(get("/v1/admin/paused?protocol_system=nope"))]
+    #[tokio::test]
+    async fn test_unknown_protocol_system(#[case] request: test::TestRequest) {
+        let response = call(MockGateway::new(), request).await;
+
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[rstest]
+    #[case::pause_indexed(pause_ids(SYSTEM, &["c1"]), &[("c1", OTHER_SYSTEM)], vec![])]
+    #[case::pause_paused(pause_ids(SYSTEM, &["c1"]), &[], vec![stored_pause(OTHER_SYSTEM, "c1")])]
+    #[case::unpause_paused(
+        unpause_ids(SYSTEM, &["c1"]),
+        &[],
+        vec![stored_pause(OTHER_SYSTEM, "c1")]
+    )]
+    #[tokio::test]
+    async fn test_protocol_system_conflict(
+        #[case] request: test::TestRequest,
+        #[case] indexed: &'static [(&'static str, &'static str)],
+        #[case] pauses: Vec<ComponentPause>,
+    ) {
+        let mut gw = MockGateway::new();
+        expect_indexed(&mut gw, indexed);
+        expect_pauses(&mut gw, pauses);
+
+        let response = call(gw, request).await;
+
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = test::read_body(response).await;
+        assert!(body.ends_with(b"c1 (other)"), "got {body:?}");
+    }
+
+    #[tokio::test]
+    async fn test_protocol_system_conflict_ids() {
+        let mut gw = MockGateway::new();
+        expect_indexed(&mut gw, &[("c1", OTHER_SYSTEM)]);
+        expect_pauses(
+            &mut gw,
+            vec![stored_pause(OTHER_SYSTEM, "c1"), stored_pause(OTHER_SYSTEM, "c2")],
+        );
+
+        let response = call(gw, pause_ids(SYSTEM, &["c2", "c1"])).await;
+
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = test::read_body(response).await;
+        assert!(body.ends_with(b": c1 (other), c2 (other)"), "got {body:?}");
+    }
+
+    #[tokio::test]
+    async fn test_list_pauses() {
+        let mut gw = MockGateway::new();
+        expect_pauses(&mut gw, vec![stored_pause(SYSTEM, "c1"), stored_pause(OTHER_SYSTEM, "c2")]);
+
+        let response = call(gw, get("/v1/admin/paused")).await;
+
+        let body: dto::ComponentPausesRequestResponse = read_ok(response).await;
+        let ids: Vec<(String, String)> = body
+            .pauses
+            .into_iter()
+            .map(|p| (p.protocol_system, p.component_id))
+            .collect();
+        assert_eq!(
+            ids,
+            [(SYSTEM.to_owned(), "c1".to_owned()), (OTHER_SYSTEM.to_owned(), "c2".to_owned())]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_list_pauses_of_system() {
+        let mut gw = MockGateway::new();
+        expect_pauses(&mut gw, vec![stored_pause(SYSTEM, "c1"), stored_pause(OTHER_SYSTEM, "c2")]);
+
+        let response = call(gw, get(&format!("/v1/admin/paused?protocol_system={SYSTEM}"))).await;
+
+        let body: dto::ComponentPausesRequestResponse = read_ok(response).await;
+        assert_eq!(
+            body.pauses,
+            [dto::ComponentPause {
+                protocol_system: SYSTEM.to_owned(),
+                component_id: "c1".to_owned(),
+                reason: Some("bad quotes".to_owned()),
+                actor: Some("responder".to_owned()),
+                evidence_url: Some("https://example.com/incident".to_owned()),
+                paused_at: paused_at(),
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_list_pauses_unknown_param() {
+        let response =
+            call(MockGateway::new(), get(&format!("/v1/admin/paused?system={SYSTEM}"))).await;
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn test_list_pauses_storage_error() {
+        let mut gw = MockGateway::new();
+        gw.expect_get_component_pauses()
+            .return_once(|_| Err(storage_error()));
+
+        let response = call(gw, get("/v1/admin/paused")).await;
+
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[rstest]
+    #[case::pause_no_key(test::TestRequest::post().uri("/v1/admin/pause"), None)]
+    #[case::pause_wrong_key(test::TestRequest::post().uri("/v1/admin/pause"), Some("wrong"))]
+    #[case::unpause_no_key(test::TestRequest::post().uri("/v1/admin/unpause"), None)]
+    #[case::unpause_wrong_key(test::TestRequest::post().uri("/v1/admin/unpause"), Some("wrong"))]
+    #[case::paused_no_key(test::TestRequest::get().uri("/v1/admin/paused"), None)]
+    #[case::paused_wrong_key(test::TestRequest::get().uri("/v1/admin/paused"), Some("wrong"))]
+    #[tokio::test]
+    async fn test_admin_api_key(#[case] request: test::TestRequest, #[case] key: Option<&str>) {
+        let mut request =
+            request.set_json(json!({"protocol_system": SYSTEM, "component_ids": ["c1"]}));
+        if let Some(key) = key {
+            request = request.insert_header(("Authorization", key));
+        }
+
+        let response = call(MockGateway::new(), request).await;
+
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+}
