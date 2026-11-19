@@ -20,7 +20,7 @@ use tycho_common::{
         },
         token::Token,
         Address, Balance, Chain, ChangeType, ComponentId, FinancialType, ImplementationType,
-        PaginationParams, ProtocolType, StoreVal, TxHash,
+        PaginationParams, ProtocolSystem, ProtocolType, StoreVal, TxHash,
     },
     storage::{BlockOrTimestamp, StorageError, Version, WithTotal},
     Bytes,
@@ -431,6 +431,34 @@ impl PostgresGateway {
                 ))
             })
             .collect()
+    }
+
+    /// Loads the protocol system name of each id that has a non-deleted component on `chain`.
+    #[instrument(level = Level::DEBUG, skip(self, ids, conn))]
+    pub async fn get_component_protocol_systems(
+        &self,
+        chain: &Chain,
+        ids: &[&str],
+        conn: &mut AsyncPgConnection,
+    ) -> Result<HashMap<ComponentId, ProtocolSystem>, StorageError> {
+        use schema::{protocol_component::dsl as pc, protocol_system::dsl as ps};
+
+        let chain_id = self.get_chain_id(chain)?;
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let rows: Vec<(ComponentId, ProtocolSystem)> = pc::protocol_component
+            .inner_join(ps::protocol_system)
+            .filter(pc::chain_id.eq(chain_id))
+            .filter(pc::external_id.eq_any(ids))
+            .filter(pc::deleted_at.is_null())
+            .select((pc::external_id, ps::name))
+            .load(conn)
+            .await
+            .map_err(|err| {
+                storage_error_from_diesel(err, "ProtocolComponent", &chain.to_string(), None)
+            })?;
+        Ok(rows.into_iter().collect())
     }
 
     #[instrument(level = Level::DEBUG, skip(self, tokens, conn))]

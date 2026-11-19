@@ -33,7 +33,7 @@ use tycho_common::{
         },
         token::Token,
         Address, Chain, ComponentId, ContractId, EntryPointId, ExtractionState, PaginationParams,
-        ProtocolType, TxHash,
+        ProtocolSystem, ProtocolType, TxHash,
     },
     storage::{
         BlockIdentifier, BlockOrTimestamp, CatchUpRead, ChainGateway, CommitWatermark,
@@ -1147,6 +1147,18 @@ impl ProtocolGateway for CachedGateway {
         let mut conn = self.checkout().await?;
         self.state_gateway
             .get_protocol_components(chain, system, ids, min_tvl, pagination_params, &mut conn)
+            .await
+    }
+
+    #[instrument(skip_all)]
+    async fn get_component_protocol_systems(
+        &self,
+        chain: &Chain,
+        ids: &[&str],
+    ) -> Result<HashMap<ComponentId, ProtocolSystem>, StorageError> {
+        let mut conn = self.checkout().await?;
+        self.state_gateway
+            .get_component_protocol_systems(chain, ids, &mut conn)
             .await
     }
 

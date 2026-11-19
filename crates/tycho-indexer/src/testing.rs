@@ -19,7 +19,7 @@ use tycho_common::{
         },
         token::Token,
         Address, Chain, ComponentId, ContractId, EntryPointId, ExtractionState, PaginationParams,
-        ProtocolType, TxHash,
+        ProtocolSystem, ProtocolType, TxHash,
     },
     storage::{
         BlockIdentifier, BlockOrTimestamp, ChainGateway, ComponentPauseGateway,
@@ -388,6 +388,25 @@ mod gateway_mock {
                 'life2: 'async_trait,
                 'life3: 'async_trait,
                 'life4: 'async_trait,
+                Self: 'async_trait;
+
+            #[allow(clippy::type_complexity, clippy::type_repetition_in_bounds, reason = "signature expanded from `async_trait` inside `mock!` input, which does not accept `expect`")]
+            fn get_component_protocol_systems<'life0, 'life1, 'life2, 'life3, 'async_trait>(
+                &'life0 self,
+                chain: &'life1 Chain,
+                ids: &'life2 [&'life3 str],
+            ) -> ::core::pin::Pin<
+                Box<
+                    dyn ::core::future::Future<
+                        Output = Result<HashMap<ComponentId, ProtocolSystem>, StorageError>,
+                    > + ::core::marker::Send + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                'life2: 'async_trait,
+                'life3: 'async_trait,
                 Self: 'async_trait;
 
             #[allow(clippy::type_complexity, reason = "signature expanded from `async_trait` inside `mock!` input, which does not accept `expect`")]

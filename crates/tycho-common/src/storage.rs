@@ -296,6 +296,21 @@ pub trait ProtocolGateway {
         pagination_params: Option<&PaginationParams>,
     ) -> Result<WithTotal<Vec<ProtocolComponent>>, StorageError>;
 
+    /// Looks up the protocol system of components.
+    ///
+    /// # Parameters
+    /// - `chain` The chain of the components.
+    /// - `ids` The external ids of the components.
+    ///
+    /// # Returns
+    /// The protocol system of each id that has a component on the chain. Ids with no component,
+    /// or whose component was deleted, are left out. Err if storage access failed.
+    async fn get_component_protocol_systems(
+        &self,
+        chain: &Chain,
+        ids: &[&str],
+    ) -> Result<HashMap<ComponentId, ProtocolSystem>, StorageError>;
+
     /// Retrieves owners of tokens
     ///
     /// Queries for owners (protocol components) of tokens that have a certain minimum
