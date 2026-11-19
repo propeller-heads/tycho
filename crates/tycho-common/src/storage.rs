@@ -579,8 +579,8 @@ pub trait ComponentPauseGateway {
     /// - `chain` The chain to read pauses for.
     ///
     /// # Returns
-    /// Every pause in effect on the chain, across all protocol systems. Err if storage access
-    /// failed.
+    /// Every pause in effect on the chain, across all protocol systems, ordered by protocol
+    /// system and then component id. Err if storage access failed.
     async fn get_component_pauses(
         &self,
         chain: &Chain,
