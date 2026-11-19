@@ -92,12 +92,13 @@ impl PostgresGateway {
         .map_err(StorageError::from)
     }
 
-    /// Closes the open pause rows of the given components.
+    /// Closes the open pause rows of the given components that were recorded under `system`.
     ///
     /// Returns the component ids of the closed rows.
     pub async fn unpause_components(
         &self,
         chain: &Chain,
+        system: &str,
         component_ids: &[&str],
         unpause: &UnpauseRecord,
         conn: &mut AsyncPgConnection,
@@ -105,11 +106,15 @@ impl PostgresGateway {
         use schema::component_pause::dsl as cp;
 
         let chain_id = self.get_chain_id(chain)?;
+        let system_id = self
+            .load_protocol_system_id(system, conn)
+            .await?;
         if component_ids.is_empty() {
             return Ok(Vec::new());
         }
         diesel::update(cp::component_pause)
             .filter(cp::chain_id.eq(chain_id))
+            .filter(cp::protocol_system_id.eq(system_id))
             .filter(cp::component_id.eq_any(component_ids))
             .filter(cp::unpaused_at.is_null())
             .set((

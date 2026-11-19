@@ -554,18 +554,21 @@ pub trait ComponentPauseGateway {
 
     /// Ends admin pauses of components.
     ///
-    /// Ended pauses stay stored as history. Ids that are not paused are ignored.
+    /// Ended pauses stay stored as history. Ids that are not paused under `system` are ignored.
     ///
     /// # Parameters
     /// - `chain` The chain of the components.
+    /// - `system` The protocol system the pauses were recorded under.
     /// - `component_ids` The external ids of the components to unpause.
     /// - `unpause` Who ended the pauses and why, stored on every pause this call ends.
     ///
     /// # Returns
-    /// The ids of the components whose pause this call ended. Err if storage access failed.
+    /// The ids of the components whose pause this call ended. Err if the protocol system is
+    /// unknown or storage access failed.
     async fn unpause_components(
         &self,
         chain: &Chain,
+        system: &str,
         component_ids: &[&str],
         unpause: &UnpauseRecord,
     ) -> Result<Vec<ComponentId>, StorageError>;

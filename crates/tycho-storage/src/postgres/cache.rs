@@ -1404,12 +1404,13 @@ impl ComponentPauseGateway for CachedGateway {
     async fn unpause_components(
         &self,
         chain: &Chain,
+        system: &str,
         component_ids: &[&str],
         unpause: &UnpauseRecord,
     ) -> Result<Vec<ComponentId>, StorageError> {
         let mut conn = self.checkout().await?;
         self.state_gateway
-            .unpause_components(chain, component_ids, unpause, &mut conn)
+            .unpause_components(chain, system, component_ids, unpause, &mut conn)
             .await
     }
 

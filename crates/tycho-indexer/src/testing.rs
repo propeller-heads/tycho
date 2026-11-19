@@ -737,11 +737,12 @@ mod gateway_mock {
                 clippy::type_repetition_in_bounds,
                 reason = "signature expanded from `async_trait` inside `mock!` input, which does not accept `expect`"
             )]
-            fn unpause_components<'life0, 'life1, 'life2, 'life3, 'life4, 'async_trait>(
+            fn unpause_components<'life0, 'life1, 'life2, 'life3, 'life4, 'life5, 'async_trait>(
                 &'life0 self,
                 chain: &'life1 Chain,
-                component_ids: &'life2 [&'life3 str],
-                unpause: &'life4 UnpauseRecord,
+                system: &'life2 str,
+                component_ids: &'life3 [&'life4 str],
+                unpause: &'life5 UnpauseRecord,
             ) -> ::core::pin::Pin<
                 Box<
                     dyn ::core::future::Future<Output = Result<Vec<ComponentId>, StorageError>>
@@ -755,6 +756,7 @@ mod gateway_mock {
                 'life2: 'async_trait,
                 'life3: 'async_trait,
                 'life4: 'async_trait,
+                'life5: 'async_trait,
                 Self: 'async_trait;
             async fn get_component_pauses(
                 &self,
