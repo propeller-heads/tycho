@@ -3681,6 +3681,43 @@ mod test {
             .for_each(|ts| assert!(ts.is_some(), "Found None in updated_ts"));
     }
 
+    #[rstest]
+    // state2 is on Starknet, state3 is deleted, unknown was never indexed.
+    #[case::ethereum(
+        Chain::Ethereum,
+        &["state1", "state2", "state3", "unknown"],
+        &[("state1", "ambient")]
+    )]
+    #[case::starknet(Chain::Starknet, &["state1", "state2"], &[("state2", "zigzag")])]
+    #[tokio::test]
+    async fn test_get_component_protocol_systems(
+        #[case] chain: Chain,
+        #[case] ids: &[&str],
+        #[case] expected: &[(&str, &str)],
+    ) {
+        let mut conn = setup_db().await;
+        setup_data(&mut conn).await;
+        let gw = EVMGateway::from_connection(&mut conn).await;
+        gw.delete_protocol_components(
+            &[create_test_protocol_component("state3")],
+            Utc::now().naive_utc(),
+            &mut conn,
+        )
+        .await
+        .expect("failed to delete protocol components");
+
+        let systems = gw
+            .get_component_protocol_systems(&chain, ids, &mut conn)
+            .await
+            .expect("lookup failed");
+
+        let expected: HashMap<String, String> = expected
+            .iter()
+            .map(|(id, system)| ((*id).to_owned(), (*system).to_owned()))
+            .collect();
+        assert_eq!(systems, expected);
+    }
+
     #[tokio::test]
     async fn test_get_protocol_components_with_pagination() {
         let mut conn = setup_db().await;
