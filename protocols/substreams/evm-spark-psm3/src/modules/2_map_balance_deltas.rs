@@ -12,8 +12,10 @@ use crate::{
 
 /// The component's balance changes from ERC-20 `Transfer`s: USDS and sUSDS into and out of the
 /// PSM, USDC into and out of the current pocket. Readme.md, Balances, gives the model, including
-/// why a block that moves the pocket has no USDC entries here. Fails when the stored pocket is
-/// not a 20-byte address, or as [`balance_deltas`] does.
+/// why a block that moves the pocket has no USDC entries here. Fails when the params do not
+/// parse, the stored pocket is not a 20-byte address, the anchor block lacks the anchor
+/// transaction, or no pocket is stored at or after the anchor block (the modules' `initialBlock`
+/// is past the anchor).
 #[substreams::handlers::map]
 pub fn map_balance_deltas(
     params: String,
@@ -26,13 +28,16 @@ pub fn map_balance_deltas(
     // transaction.
     let pocket = pocket_store
         .get_last(&id)
-        .map(|bytes| {
-            Address::try_from(bytes.as_slice()).map_err(|_not_an_address| {
-                anyhow!("stored pocket of {id} has {} bytes, not 20", bytes.len())
-            })
-        })
+        .map(|bytes| pocket_address(&id, &bytes))
         .transpose()?;
     Ok(BlockBalanceDeltas { balance_deltas: balance_deltas(&config, &block, pocket)? })
+}
+
+/// The stored pocket of component `id` as an address. Fails when `bytes` is not 20 bytes long.
+fn pocket_address(id: &str, bytes: &[u8]) -> Result<Address> {
+    Address::try_from(bytes).map_err(|_not_an_address| {
+        anyhow!("stored pocket of {id} has {} bytes, not 20", bytes.len())
+    })
 }
 
 /// The block's transfer deltas, in log order. `pocket` is the pocket after `block`. Fails when
@@ -46,7 +51,7 @@ fn balance_deltas(
     pocket: Option<Address>,
 ) -> Result<Vec<BalanceDelta>> {
     let tracking = Tracking::of(config, block)?;
-    if let Tracking::Off = tracking {
+    if let Tracking::BeforeAnchor = tracking {
         return Ok(vec![]);
     }
     let pocket = pocket.ok_or_else(|| {
@@ -77,6 +82,8 @@ fn balance_deltas(
         if !tracking.covers(log.ordinal) {
             continue;
         }
+        // Checked on the raw topics, so the many logs of these tokens that do not touch the
+        // holder are skipped without decoding.
         let Some(side) = side_of(&log.topics, holder) else {
             continue;
         };
@@ -110,9 +117,7 @@ enum Side {
 }
 
 /// Which side `holder` is on in a log with a `Transfer`'s topic layout (topic 1 `from`, topic 2
-/// `to`). `None` when it is on neither, or on both: a self-transfer nets to zero. `balance_deltas`
-/// calls this before decoding, so it skips the many logs of these tokens that do not touch the
-/// holder without decoding them.
+/// `to`). `None` when it is on neither, or on both: a self-transfer nets to zero.
 fn side_of(topics: &[Vec<u8>], holder: Address) -> Option<Side> {
     let holder = holder.into_word();
     let [_, from, to, ..] = topics else {
@@ -186,7 +191,7 @@ mod tests {
     }
 
     #[test]
-    fn test_usdc_is_tracked_at_the_pocket_and_usds_at_the_psm() {
+    fn test_each_token_is_tracked_at_its_holder() {
         let config = base_config();
         let later = block(
             30_000_000,
@@ -281,5 +286,14 @@ mod tests {
     fn test_side_of_a_log_with_too_few_topics_is_none() {
         let log = transfer_log(USDS, PSM, USER, 1, 0);
         assert_eq!(side_of(&log.topics[..2], PSM.into()), None);
+    }
+
+    #[rstest]
+    #[case::twenty_bytes(vec![0x9a; 20], Ok(Address::from(NEW_POCKET)))]
+    #[case::too_short(vec![0x9a; 19], Err("stored pocket of 0xid has 19 bytes, not 20"))]
+    #[case::a_padded_word(vec![0; 32], Err("stored pocket of 0xid has 32 bytes, not 20"))]
+    fn test_pocket_address(#[case] bytes: Vec<u8>, #[case] expected: Result<Address, &str>) {
+        let got = pocket_address("0xid", &bytes).map_err(|err| err.to_string());
+        assert_eq!(got, expected.map_err(str::to_string));
     }
 }

@@ -1,9 +1,12 @@
 # evm-spark-psm3
 
-Indexes Spark's PSM3 as protocol system `spark_psm3`. PSM3 is a feeless, fixed-rate swap venue
+Indexes Spark's PSM3 as protocol system `spark_psm3`. PSM3 (`sparkdotfi/spark-psm@6a5a579`,
+`src/PSM3.sol`; the deployed code matches it outside immutables) is a feeless, fixed-rate swap venue
 between USDC, USDS and sUSDS that holds its own inventory. USDC and USDS trade 1:1 after decimal
-rescaling. The PSM prices legs with sUSDS through its rate provider, an SSRAuthOracle. The oracle
-extrapolates `chi` from `(ssr, chi, rho)` to the block timestamp.
+rescaling. The PSM prices legs with sUSDS through its rate provider, an SSRAuthOracle
+(`sparkdotfi/xchain-ssr-oracle@dc9fc30`, `src/SSRAuthOracle.sol` and `src/SSROracleBase.sol`).
+The oracle extrapolates `chi` from `(ssr, chi, rho)` to the block timestamp. The PSM has no
+pause, fee or upgrade path.
 
 | Manifest | Chain | Integration test |
 |---|---|---|
@@ -34,12 +37,14 @@ State attributes:
   minimal big-endian unsigned integers. The oracle emits the whole struct in every
   `SetSUSDSData((uint96,uint120,uint40))`, and the package updates all three attributes from
   each event.
-- The oracle's `setSUSDSData` is the only writer of the struct. It accepts an unchanged `rho`, and
-  the package emits such a re-set like any other update.
+- The oracle's `setSUSDSData` is the only writer of the struct. It accepts an unchanged `rho`
+  (`require(nextData.rho >= previousData.rho)`), and the package emits such a re-set like any
+  other update.
 - The oracle's deployer revoked its own `DEFAULT_ADMIN_ROLE` at deployment (`RoleRevoked` at Base
   block 20237206 and Arbitrum block 302345226). So the `DATA_PROVIDER_ROLE` holder cannot change.
-- `pocket` (20-byte address) holds the PSM's `pocket()`, the holder of its USDC. `PocketSet` updates
-  it, and `setPocket` is its only writer after the constructor.
+- `pocket` (20-byte address) holds the PSM's `pocket()`, the holder of its USDC
+  (`_getAssetCustodian`). `PocketSet` updates it, and `setPocket` is its only writer after the
+  constructor.
 - While the pocket is not the PSM, the PSM pays USDC with `transferFrom(pocket)`. That payout is
   bounded by the pocket's allowance to the PSM, which the package does not index. A simulation
   must therefore not quote USDC-out directions at the USDC balance alone while `pocket` differs
@@ -103,9 +108,8 @@ release the `test-*` manifests.
 
 ## Known limitations
 
-- While the pocket is not the PSM, the USDC balance can overstate what the PSM can pay out. The
-  package does not index the pocket's allowance to the PSM.
+- The USDC balance can overstate what the PSM can pay out while the pocket is not the PSM (see
+  Component, `pocket`).
 - The `PocketSet` read needs eth_call support on the chain's Substreams endpoint.
 - The package does not index USDC's own controls. A USDC blacklisting of the PSM or pocket, or a
   USDC-wide pause (`whenNotPaused` on `transfer` and `transferFrom`), halts every USDC leg.
-- The PSM has no pause, fee or upgrade path.

@@ -391,6 +391,21 @@ mod tests {
     }
 
     #[test]
+    fn test_balance_entry_without_transaction_is_an_error() {
+        let config = base_config();
+        let entry = BalanceDelta { ord: 7, tx: None, ..Default::default() };
+        let err = protocol_changes(
+            &config,
+            &block(30_000_000, vec![]),
+            Default::default(),
+            Default::default(),
+            [entry].into_iter(),
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "balance entry at ordinal 7 without its transaction");
+    }
+
+    #[test]
     fn test_balance_change_parses_the_store_value() {
         let key = balance_key(ID, &USDS);
         let change = balance_change(&key, b"sum:1000000000000000000000").unwrap();

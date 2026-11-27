@@ -12,11 +12,11 @@ use crate::config::Config;
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Tracking<'a> {
     /// A block before the anchor block: none.
-    Off,
-    /// The anchor block: the logs from the anchor transaction on.
-    From(&'a TransactionTrace),
+    BeforeAnchor,
+    /// The anchor block, holding the anchor transaction: the logs from that transaction on.
+    AnchorBlock(&'a TransactionTrace),
     /// A block after the anchor block: all.
-    Whole,
+    AfterAnchor,
 }
 
 impl<'a> Tracking<'a> {
@@ -24,15 +24,15 @@ impl<'a> Tracking<'a> {
     /// transaction with the hash `creation_tx`.
     pub(crate) fn of(config: &Config, block: &'a Block) -> Result<Self> {
         if block.number < config.creation_block {
-            return Ok(Tracking::Off);
+            return Ok(Tracking::BeforeAnchor);
         }
         if block.number > config.creation_block {
-            return Ok(Tracking::Whole);
+            return Ok(Tracking::AfterAnchor);
         }
         block
             .transactions()
             .find(|tx| tx.hash == config.creation_tx.as_slice())
-            .map(Tracking::From)
+            .map(Tracking::AnchorBlock)
             .ok_or_else(|| {
                 anyhow!("creation tx {} not found in block {}", config.creation_tx, block.number)
             })
@@ -41,9 +41,9 @@ impl<'a> Tracking<'a> {
     /// Whether the package applies the log at `ordinal`.
     pub(crate) fn covers(self, ordinal: u64) -> bool {
         match self {
-            Tracking::Off => false,
-            Tracking::From(anchor) => ordinal >= anchor.begin_ordinal,
-            Tracking::Whole => true,
+            Tracking::BeforeAnchor => false,
+            Tracking::AnchorBlock(anchor) => ordinal >= anchor.begin_ordinal,
+            Tracking::AfterAnchor => true,
         }
     }
 }
@@ -66,6 +66,8 @@ pub(crate) fn tracked_events<'a, E: Event>(
 
 #[cfg(test)]
 mod tests {
+    use rstest::rstest;
+
     use super::*;
     use crate::{abi::psm3::events::PocketSet, testing::*};
 
@@ -81,28 +83,26 @@ mod tests {
             ],
         );
         let tracking = Tracking::of(&config, &creation).unwrap();
-        let Tracking::From(anchor) = tracking else {
-            panic!("expected From, got {tracking:?}");
+        let Tracking::AnchorBlock(anchor) = tracking else {
+            panic!("expected AnchorBlock, got {tracking:?}");
         };
         assert_eq!(anchor.hash, CREATION_TX.to_vec());
         assert!(!tracking.covers(39));
         assert!(tracking.covers(40));
     }
 
-    #[test]
-    fn test_block_after_the_anchor_is_tracked_whole() {
-        let later = block(21452623, vec![]);
-        let tracking = Tracking::of(&base_config(), &later).unwrap();
-        assert!(matches!(tracking, Tracking::Whole));
-        assert!(tracking.covers(0));
-    }
-
-    #[test]
-    fn test_block_before_the_anchor_is_not_tracked() {
-        let earlier = block(21452621, vec![]);
-        let tracking = Tracking::of(&base_config(), &earlier).unwrap();
-        assert!(matches!(tracking, Tracking::Off));
-        assert!(!tracking.covers(0));
+    #[rstest]
+    #[case::after_the_anchor(21452623, "AfterAnchor", true)]
+    #[case::before_the_anchor(21452621, "BeforeAnchor", false)]
+    fn test_tracking_of_a_block_around_the_anchor(
+        #[case] number: u64,
+        #[case] variant: &str,
+        #[case] covered: bool,
+    ) {
+        let other = block(number, vec![]);
+        let tracking = Tracking::of(&base_config(), &other).unwrap();
+        assert_eq!(format!("{tracking:?}"), variant);
+        assert_eq!(tracking.covers(0), covered);
     }
 
     #[test]
@@ -119,8 +119,7 @@ mod tests {
     #[test]
     fn test_tracked_events_keep_the_emitters_covered_logs() {
         let config = base_config();
-        let mut forged = pocket_set_log(PSM, USER, 1, 12);
-        forged.address = USER.to_vec();
+        let forged = pocket_set_log_from(USER, PSM, USER, 1, 12);
         let creation = block(
             21452622,
             vec![

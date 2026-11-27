@@ -110,20 +110,30 @@ mod tests {
         (params, initial_block)
     }
 
-    #[rstest]
-    #[case::base(include_str!("../base-spark-psm3.yaml"), Some(BASE_PARAMS))]
-    #[case::arbitrum(include_str!("../arbitrum-spark-psm3.yaml"), Some(ARBITRUM_PARAMS))]
-    #[case::test_base(include_str!("../test-base-spark-psm3.yaml"), None)]
-    #[case::test_arbitrum(include_str!("../test-arbitrum-spark-psm3.yaml"), None)]
-    fn test_manifest_params_parse_and_start_at_the_anchor_block(
-        #[case] manifest: &str,
-        #[case] fixture: Option<&str>,
-    ) {
-        let (params, initial_block) = manifest_params_and_initial_block(manifest);
-        let config = Config::parse(params).expect("the manifest's params parse");
-        assert_eq!(initial_block, config.creation_block);
-        if let Some(fixture) = fixture {
-            assert_eq!(params, fixture);
+    const MANIFESTS: [(&str, &str); 4] = [
+        ("base-spark-psm3.yaml", include_str!("../base-spark-psm3.yaml")),
+        ("arbitrum-spark-psm3.yaml", include_str!("../arbitrum-spark-psm3.yaml")),
+        ("test-base-spark-psm3.yaml", include_str!("../test-base-spark-psm3.yaml")),
+        ("test-arbitrum-spark-psm3.yaml", include_str!("../test-arbitrum-spark-psm3.yaml")),
+    ];
+
+    #[test]
+    fn test_every_manifest_starts_at_its_anchor_block() {
+        for (name, manifest) in MANIFESTS {
+            let (params, initial_block) = manifest_params_and_initial_block(manifest);
+            let config = Config::parse(params).unwrap_or_else(|err| panic!("{name}: {err:#}"));
+            assert_eq!(initial_block, config.creation_block, "{name}");
         }
+    }
+
+    #[rstest]
+    #[case::base(include_str!("../base-spark-psm3.yaml"), BASE_PARAMS)]
+    #[case::arbitrum(include_str!("../arbitrum-spark-psm3.yaml"), ARBITRUM_PARAMS)]
+    fn test_production_manifest_params_equal_the_fixture(
+        #[case] manifest: &str,
+        #[case] fixture: &str,
+    ) {
+        let (params, _) = manifest_params_and_initial_block(manifest);
+        assert_eq!(params, fixture);
     }
 }

@@ -40,6 +40,10 @@ pub(crate) fn base_config() -> Config {
     Config::parse(BASE_PARAMS).expect("valid params")
 }
 
+pub(crate) fn arbitrum_config() -> Config {
+    Config::parse(ARBITRUM_PARAMS).expect("valid params")
+}
+
 pub(crate) const PSM: [u8; 20] = hex!("1601843c5e9bc251a3272907010afa41fa18347e");
 pub(crate) const ORACLE: [u8; 20] = hex!("65d946e533748a998b1f0e430803e39a6388f7a1");
 pub(crate) const USDC: [u8; 20] = hex!("833589fcd6edb6e08f4c7c32d4f71b54bda02913");
@@ -62,6 +66,26 @@ fn uint_word(value: u128) -> Vec<u8> {
         .to_vec()
 }
 
+/// A log of an event `(address indexed, address indexed, uint256)`, the shape of ERC-20
+/// `Transfer` and `Approval` and of PSM3 `PocketSet`. The encoders of every event the package
+/// decodes live here together, so their topics and word layouts sit next to each other.
+fn two_address_log(
+    emitter: [u8; 20],
+    topic0: [u8; 32],
+    first: [u8; 20],
+    second: [u8; 20],
+    value: u128,
+    ordinal: u64,
+) -> Log {
+    Log {
+        address: emitter.to_vec(),
+        topics: vec![topic0.to_vec(), address_topic(first), address_topic(second)],
+        data: uint_word(value),
+        ordinal,
+        ..Default::default()
+    }
+}
+
 /// ERC-20 `Approval(address indexed owner, address indexed spender, uint256 value)`. The topic
 /// is `cast keccak "Approval(address,address,uint256)"`.
 pub(crate) fn approval_log(
@@ -71,20 +95,12 @@ pub(crate) fn approval_log(
     value: u128,
     ordinal: u64,
 ) -> Log {
-    Log {
-        address: token.to_vec(),
-        topics: vec![
-            hex!("8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925").to_vec(),
-            address_topic(owner),
-            address_topic(spender),
-        ],
-        data: uint_word(value),
-        ordinal,
-        ..Default::default()
-    }
+    let topic0 = hex!("8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925");
+    two_address_log(token, topic0, owner, spender, value, ordinal)
 }
 
-/// ERC-20 `Transfer(address indexed from, address indexed to, uint256 value)`.
+/// ERC-20 `Transfer(address indexed from, address indexed to, uint256 value)`. The topic is
+/// `cast keccak "Transfer(address,address,uint256)"`.
 pub(crate) fn transfer_log(
     token: [u8; 20],
     from: [u8; 20],
@@ -92,33 +108,27 @@ pub(crate) fn transfer_log(
     value: u128,
     ordinal: u64,
 ) -> Log {
-    Log {
-        address: token.to_vec(),
-        topics: vec![
-            hex!("ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef").to_vec(),
-            address_topic(from),
-            address_topic(to),
-        ],
-        data: uint_word(value),
-        ordinal,
-        ..Default::default()
-    }
+    let topic0 = hex!("ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef");
+    two_address_log(token, topic0, from, to, value, ordinal)
 }
 
 /// PSM3 `PocketSet(address indexed oldPocket, address indexed newPocket, uint256
-/// amountTransferred)`. The topic is `cast keccak "PocketSet(address,address,uint256)"`.
+/// amountTransferred)` logged by `emitter`. The topic is
+/// `cast keccak "PocketSet(address,address,uint256)"`.
+pub(crate) fn pocket_set_log_from(
+    emitter: [u8; 20],
+    old: [u8; 20],
+    new: [u8; 20],
+    amount: u128,
+    ordinal: u64,
+) -> Log {
+    let topic0 = hex!("3fc246ba2ebf4dedf8b9de3cc4b46795e44b56db70960136b44fccbe99daa478");
+    two_address_log(emitter, topic0, old, new, amount, ordinal)
+}
+
+/// A `PocketSet` logged by the Base PSM.
 pub(crate) fn pocket_set_log(old: [u8; 20], new: [u8; 20], amount: u128, ordinal: u64) -> Log {
-    Log {
-        address: PSM.to_vec(),
-        topics: vec![
-            hex!("3fc246ba2ebf4dedf8b9de3cc4b46795e44b56db70960136b44fccbe99daa478").to_vec(),
-            address_topic(old),
-            address_topic(new),
-        ],
-        data: uint_word(amount),
-        ordinal,
-        ..Default::default()
-    }
+    pocket_set_log_from(PSM, old, new, amount, ordinal)
 }
 
 /// SSRAuthOracle `SetSUSDSData((uint96 ssr, uint120 chi, uint40 rho))`: a static tuple, encoded

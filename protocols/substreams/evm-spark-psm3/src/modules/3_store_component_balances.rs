@@ -6,8 +6,10 @@ use substreams::{
 };
 use tycho_substreams::prelude::*;
 
-/// The component's absolute balance per token, keyed by [`balance_key`]: `map_absolute_balances`
-/// entries set it and `map_balance_deltas` entries add to it, in ordinal order.
+/// The component's absolute balance per token, keyed `<component id>:<token hex>`:
+/// `map_absolute_balances` entries set it and `map_balance_deltas` entries add to it, in ordinal
+/// order. Panics when an entry's component id is not UTF-8, which the package's own maps never
+/// write.
 #[substreams::handlers::store]
 pub fn store_component_balances(
     deltas: BlockBalanceDeltas,
@@ -15,7 +17,9 @@ pub fn store_component_balances(
     store: StoreSetSumBigInt,
 ) {
     for (op, entry) in merged_in_ordinal_order(deltas, absolutes) {
-        let key = balance_key(&String::from_utf8_lossy(&entry.component_id), &entry.token);
+        let component_id = std::str::from_utf8(&entry.component_id)
+            .expect("the package writes UTF-8 component ids");
+        let key = balance_key(component_id, &entry.token);
         let value = BigInt::from_signed_bytes_be(&entry.delta);
         match op {
             Op::Add => store.sum(entry.ord, key, value),
@@ -68,6 +72,8 @@ pub(crate) fn parse_balance_key(key: &str) -> Result<(&str, Vec<u8>)> {
 
 #[cfg(test)]
 mod tests {
+    use rstest::rstest;
+
     use super::*;
 
     fn entries(ords: &[u64]) -> BlockBalanceDeltas {
@@ -107,7 +113,7 @@ mod tests {
         assert_eq!(token, vec![0x83, 0x35]);
     }
 
-    #[rstest::rstest]
+    #[rstest]
     #[case::no_separator("0x16", "balance store key 0x16 has no `:` before the token")]
     #[case::token_not_hex("0x16:zz", "balance store key 0x16:zz: token is not hex")]
     fn test_parse_balance_key_rejects_malformed_keys(#[case] key: &str, #[case] expected: &str) {

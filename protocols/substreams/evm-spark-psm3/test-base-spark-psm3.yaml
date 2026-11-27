@@ -1,4 +1,4 @@
-# Test-only manifest for integration_test.tycho.yaml. Do not publish it.
+# Test-only manifest for integration_test_base_spark_psm3.tycho.yaml. Do not publish it.
 specVersion: v0.1.0
 package:
   name: "base_spark_psm3_test"
