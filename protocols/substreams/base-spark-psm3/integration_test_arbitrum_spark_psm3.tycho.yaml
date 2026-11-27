@@ -1,0 +1,38 @@
+harness: strict
+# The test manifest anchors the component at the start of the test range, with the state of the
+# block before as seeds: a range run starts indexing at its start block, so the production
+# manifest's anchor (the PSM deployment, block 302358827) would lie outside it.
+substreams_yaml_path: ./test-arbitrum-spark-psm3.yaml
+protocol_system: "spark_psm3"
+protocol_type_names:
+  - "spark_psm3"
+module_name: "map_protocol_changes"
+# USDS and sUSDS sit in the PSM, and USDC in its pocket, which is the PSM itself on Arbitrum (no
+# PocketSet has ever been emitted; pocket() returns the PSM throughout this range).
+balance_lens: ComponentIdBalances
+# Every direction is bounded by the custodian's balance of the token out: settlement reverts
+# with SafeERC20/transfer-failed one wei past it, and get_limits inverts that bound exactly.
+limits: {kind: hard}
+tests:
+  # Swaps USDC -> sUSDS, sUSDS -> USDC, USDS -> USDC and USDC -> USDS, three withdrawals, and
+  # the oracle's SetSUSDSData at block 525356442 followed by sUSDS -> USDC and USDC -> sUSDS
+  # swaps. No USDS <-> sUSDS swap on Arbitrum is known; the Base test covers those directions.
+  - name: test_arbitrum_swaps_and_oracle_update
+    start_block: 525335273
+    stop_block: 525361768
+    expected_components:
+      - id: "0x2b05f8e1cacc6974fd79a673a341fe1f58d27266"
+        tokens:
+          - "0xaf88d065e77c8cC2239327C5EDb3A432268e5831" # USDC
+          - "0x6491c05A82219b8D1479057361ff1654749b876b" # USDS
+          - "0xdDb46999F8891663a8F2828d25298f70416d7610" # sUSDS
+        static_attributes:
+          susds: "0xddb46999f8891663a8f2828d25298f70416d7610"
+        # getSUSDSData() at block 525361768, set by the update at 525356442.
+        state_attributes:
+          ssr: "0x033b2e3cb03a167c715dfc4f"
+          chi: "0x039bc75d067e8a7b29044623"
+          rho: "0x6afdbe6b"
+          pocket: "0x2b05f8e1cacc6974fd79a673a341fe1f58d27266"
+        # The test manifest's anchor transaction, a PSM swap and the second of block 525335273.
+        creation_tx: "0x8a2bbfb97b6242ca6455d78eb3d0d3ca56b5a90366864749630629282f4c560b"

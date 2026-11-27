@@ -1,0 +1,37 @@
+harness: strict
+# The test manifest anchors the component at the start of the test range, with the state of the
+# block before as seeds: a range run starts indexing at its start block, so the production
+# manifest's anchor (the PSM deployment, block 21452622) would lie outside it.
+substreams_yaml_path: ./test-base-spark-psm3.yaml
+protocol_system: "spark_psm3"
+protocol_type_names:
+  - "spark_psm3"
+module_name: "map_protocol_changes"
+# USDS and sUSDS sit in the PSM, and USDC in its pocket, which is the PSM itself on Base (no
+# PocketSet has ever been emitted; pocket() returns the PSM throughout this range).
+balance_lens: ComponentIdBalances
+# Every direction is bounded by the custodian's balance of the token out: settlement reverts
+# with SafeERC20/transfer-failed one wei past it, and get_limits inverts that bound exactly.
+limits: {kind: hard}
+tests:
+  # All six directions trade in this range, including USDS <-> sUSDS, and the oracle's
+  # SetSUSDSData at block 28017850 (tx 0x551fdd26...d689d) changes ssr.
+  - name: test_base_swaps_and_ssr_update
+    start_block: 28017700
+    stop_block: 28017950
+    expected_components:
+      - id: "0x1601843c5e9bc251a3272907010afa41fa18347e"
+        tokens:
+          - "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913" # USDC
+          - "0x820C137fa70C8691f0e44Dc420a5e53c168921Dc" # USDS
+          - "0x5875eEE11Cf8398102FdAd704C9E96607675467a" # sUSDS
+        static_attributes:
+          susds: "0x5875eee11cf8398102fdad704c9e96607675467a"
+        # getSUSDSData() at block 28017950, set by the update at 28017850.
+        state_attributes:
+          ssr: "0x033b2e3cb32f424693241a53"
+          chi: "0x0360544526a5928bbf482d63"
+          rho: "0x67e16583"
+          pocket: "0x1601843c5e9bc251a3272907010afa41fa18347e"
+        # The test manifest's anchor transaction, the second of block 28017700.
+        creation_tx: "0xb16335041c06ad59cb8a0a644c68c4ec10e680e5482d3085d68663319f814ced"

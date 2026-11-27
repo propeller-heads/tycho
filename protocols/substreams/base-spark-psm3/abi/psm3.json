@@ -1,0 +1,12 @@
+[
+  {
+    "type": "event",
+    "name": "PocketSet",
+    "anonymous": false,
+    "inputs": [
+      { "name": "oldPocket", "type": "address", "indexed": true, "internalType": "address" },
+      { "name": "newPocket", "type": "address", "indexed": true, "internalType": "address" },
+      { "name": "amountTransferred", "type": "uint256", "indexed": false, "internalType": "uint256" }
+    ]
+  }
+]
