@@ -2334,8 +2334,8 @@ fn simulates_before_block(protocol_system: &str) -> bool {
 /// for the block after the update's, via `ProtocolSim::apply_block`. The v4 families whose pools
 /// can carry VM hooks stay out although the `pancakeswap_clalpha` hook implements it: their pools
 /// with VM hooks are priced on the update's block.
-const NEXT_BLOCK_PROTOCOLS: [&str; 6] =
-    ["aerodrome_slipstreams", "biconomy", "etherfi", "lido_v4", "lunarbase", "spark_psm3"];
+const NEXT_BLOCK_PROTOCOLS: [&str; 5] =
+    ["aerodrome_slipstreams", "biconomy", "etherfi", "lido_v4", "lunarbase"];
 
 /// Protocol systems that execute in the next block on one chain only. `uniswap_v4_hooks` on
 /// Elysium is in, which holds while two facts of `tycho-simulation` do: Elysium is not in its
@@ -2559,7 +2559,7 @@ mod tests {
     #[case::etherfi(Chain::Ethereum, "etherfi", true)]
     #[case::lido_v4(Chain::Ethereum, "lido_v4", true)]
     #[case::lunarbase(Chain::Ethereum, "lunarbase", true)]
-    #[case::spark_psm3(Chain::Base, "spark_psm3", true)]
+    #[case::spark_psm3(Chain::Base, "spark_psm3", false)]
     #[case::uniswap_v4_hooks_on_elysium(Chain::Elysium, "uniswap_v4_hooks", true)]
     #[case::uniswap_v4_hooks_on_ethereum(Chain::Ethereum, "uniswap_v4_hooks", false)]
     #[case::uniswap_v4_hooks_on_robinhood(Chain::Robinhood, "uniswap_v4_hooks", false)]

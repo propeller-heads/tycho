@@ -9,8 +9,16 @@ module_name: "map_protocol_changes"
 # (`pocket()` at blocks 28017699 and 28017950).
 balance_lens: ComponentIdBalances
 # Every direction is bounded by the holder's balance of the token out. Settlement reverts
-# with SafeERC20/transfer-failed one wei past it.
-limits: {kind: hard}
+# with SafeERC20/transfer-failed one wei past it. Out of sUSDS a later second pays more, so the
+# limit is the exact bound one second later and stays below the bound at the tested block.
+limits:
+  default: {kind: hard}
+  "0x5875eee11cf8398102fdad704c9e96607675467a->0x833589fcd6edb6e08f4c7c32d4f71b54bda02913":
+    kind: under_cap
+    reason: "get_limits sells at most the exact bound one second after the block, so the swap still settles if it lands a second later, as the rate only rises between oracle updates (SparkPsm3State::get_limits); gives up one second of rate growth, ssr - 1 (1.2e-9 to 2e-9 in the test ranges), of the input"
+  "0x5875eee11cf8398102fdad704c9e96607675467a->0x820c137fa70c8691f0e44dc420a5e53c168921dc":
+    kind: under_cap
+    reason: "get_limits sells at most the exact bound one second after the block, so the swap still settles if it lands a second later, as the rate only rises between oracle updates (SparkPsm3State::get_limits); gives up one second of rate growth, ssr - 1 (1.2e-9 to 2e-9 in the test ranges), of the input"
 tests:
   # All six directions trade in this range, including USDS <-> sUSDS, and the oracle's
   # SetSUSDSData at block 28017850 (tx 0x551fdd26...d689d) changes ssr.
