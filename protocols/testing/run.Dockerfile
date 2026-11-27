@@ -36,6 +36,7 @@ RUN resolve_base() { \
             robinhood-ekubo-v3|bsc-ekubo-v3|base-ekubo-v3) echo "ethereum-ekubo-v3" ;; \
             robinhood-up-v3) echo "base-aerodrome-slipstreams" ;; \
             elysium-aero-cl) echo "evm-aero-cl" ;; \
+            arbitrum-spark-psm3) echo "evm-spark-psm3" ;; \
             base-balancer-v3|arbitrum-balancer-v3|gnosis-balancer-v3) echo "ethereum-balancer-v3" ;; \
             arc-uniswap-v2) echo "ethereum-uniswap-v2" ;; \
             base-dodo-amm-v2|ethereum-dodo-amm-v2|arbitrum-dodo-amm-v2|bsc-dodo-amm-v2|polygon-dodo-amm-v2) echo "ethereum-uniswap-v2" ;; \
@@ -91,6 +92,7 @@ RUN resolve_base() { \
             robinhood-ekubo-v3|bsc-ekubo-v3|base-ekubo-v3) echo "ethereum-ekubo-v3" ;; \
             robinhood-up-v3) echo "base-aerodrome-slipstreams" ;; \
             elysium-aero-cl) echo "evm-aero-cl" ;; \
+            arbitrum-spark-psm3) echo "evm-spark-psm3" ;; \
             base-balancer-v3|arbitrum-balancer-v3|gnosis-balancer-v3) echo "ethereum-balancer-v3" ;; \
             arc-uniswap-v2) echo "ethereum-uniswap-v2" ;; \
             base-dodo-amm-v2|ethereum-dodo-amm-v2|arbitrum-dodo-amm-v2|bsc-dodo-amm-v2|polygon-dodo-amm-v2) echo "ethereum-uniswap-v2" ;; \

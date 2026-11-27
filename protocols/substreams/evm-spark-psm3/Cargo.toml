@@ -1,10 +1,10 @@
 [package]
-name = "base-spark-psm3"
+name = "evm-spark-psm3"
 version = "0.1.0"
 edition = "2021"
 
 [lib]
-name = "base_spark_psm3"
+name = "evm_spark_psm3"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]

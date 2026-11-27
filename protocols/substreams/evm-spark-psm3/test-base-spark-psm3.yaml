@@ -1,12 +1,12 @@
-# Test-only manifest for integration_test_arbitrum_spark_psm3.tycho.yaml. Do not publish it.
+# Test-only manifest for integration_test.tycho.yaml. Do not publish it.
 specVersion: v0.1.0
 package:
-  name: "arbitrum_spark_psm3_test"
+  name: "base_spark_psm3_test"
   version: v0.1.0
-  url: "https://github.com/propeller-heads/tycho/tree/main/protocols/substreams/base-spark-psm3"
-  description: "Spark PSM3 on Arbitrum, anchored at the integration test range"
+  url: "https://github.com/propeller-heads/tycho/tree/main/protocols/substreams/evm-spark-psm3"
+  description: "Spark PSM3 on Base, anchored at the integration test range"
 
-network: arbitrum-one
+network: base
 
 protobuf:
   files:
@@ -22,12 +22,12 @@ protobuf:
 binaries:
   default:
     type: wasm/rust-v1
-    file: ../target/wasm32-unknown-unknown/release/base_spark_psm3.wasm
+    file: ../target/wasm32-unknown-unknown/release/evm_spark_psm3.wasm
 
 modules:
   - name: map_protocol_components
     kind: map
-    initialBlock: &start_block 525335273
+    initialBlock: &start_block 28017700
     inputs:
       - params: string
       - source: sf.ethereum.type.v2.Block
@@ -59,7 +59,6 @@ modules:
     inputs:
       - params: string
       - source: sf.ethereum.type.v2.Block
-      - store: store_pocket
     output:
       type: proto:tycho.evm.v1.BlockBalanceDeltas
 
@@ -79,7 +78,6 @@ modules:
       - params: string
       - source: sf.ethereum.type.v2.Block
       - map: map_protocol_components
-      - store: store_pocket
       - store: store_component_balances
         mode: deltas
       - map: map_balance_deltas
@@ -88,8 +86,8 @@ modules:
       type: proto:tycho.evm.v1.BlockChanges
 
 params:
-  # Anchored at the test start block; the seeds are the state at the block before (see Readme.md, Anchors).
-  map_protocol_components: &config "psm=0x2b05f8e1cacc6974fd79a673a341fe1f58d27266&oracle=0xee2816c1e1eed14d444552654ed3027abc033a36&usdc=0xaf88d065e77c8cc2239327c5edb3a432268e5831&usds=0x6491c05a82219b8d1479057361ff1654749b876b&susds=0xddb46999f8891663a8f2828d25298f70416d7610&creation_block=525335273&creation_tx=0x8a2bbfb97b6242ca6455d78eb3d0d3ca56b5a90366864749630629282f4c560b&pocket=0x2b05f8e1cacc6974fd79a673a341fe1f58d27266&ssr=1000000001182641576793209935&chi=1115187691523774432554099870&rho=1793807783&usdc_balance=10000101690233&usds_balance=21139396290862479245246&susds_balance=64886966067503239000796756"
+  # The anchor and seeds: see Readme.md, Anchors.
+  map_protocol_components: &config "psm=0x1601843c5e9bc251a3272907010afa41fa18347e&oracle=0x65d946e533748a998b1f0e430803e39a6388f7a1&usdc=0x833589fcd6edb6e08f4c7c32d4f71b54bda02913&usds=0x820c137fa70c8691f0e44dc420a5e53c168921dc&susds=0x5875eee11cf8398102fdad704c9e96607675467a&creation_block=28017700&creation_tx=0xb16335041c06ad59cb8a0a644c68c4ec10e680e5482d3085d68663319f814ced&pocket=0x1601843c5e9bc251a3272907010afa41fa18347e&ssr=1000000001996917783620820123&chi=1044355266539765343073421532&rho=1742558975&usdc_balance=14670320194501&usds_balance=43812041404210942952623289&susds_balance=38029108316681190765972843"
   store_pocket: *config
   map_balance_deltas: *config
   map_absolute_balances: *config

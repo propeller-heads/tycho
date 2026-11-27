@@ -38,6 +38,13 @@ fn main() -> Result<()> {
         Abigen::new(contract_name, &input_path)?
             .generate()?
             .write_to_file(&output_path)?;
+        // Abigen compares the topic with `.as_ref()`, whose target type is ambiguous once
+        // `alloy-primitives` adds `AsRef` impls for `Vec<u8>` (error E0283).
+        let code = fs::read_to_string(&output_path)?.replace(
+            "expect(\"bounds already checked\").as_ref()",
+            "expect(\"bounds already checked\").as_slice()",
+        );
+        fs::write(&output_path, code)?;
     }
 
     let mod_rs_path = format!("{output_folder}/mod.rs");
