@@ -19,7 +19,7 @@ impl TryFromWithBlock<ComponentWithState, BlockHeader> for SparkPsm3State {
     /// Decodes a `spark_psm3` component: its id is the PSM's lowercase address, its tokens are
     /// `[USDC, USDS, sUSDS]` in that order, its attributes are the oracle's `ssr`, `chi` and `rho`
     /// (unsigned big-endian) and the 20-byte `pocket`, and it carries a balance for each token.
-    /// The state prices at `block`'s timestamp until `apply_block` moves it to the execution
+    /// The state prices at `block`'s timestamp until `apply_block` moves it to a later observed
     /// block.
     ///
     /// # Errors
