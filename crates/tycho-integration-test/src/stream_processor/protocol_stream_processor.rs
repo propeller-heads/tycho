@@ -38,6 +38,7 @@ use tycho_simulation::{
             ring_swap_v2::state::RingSwapV2State,
             rocketpool::state::RocketpoolState,
             sky::state::SkyState,
+            spark_psm3::state::SparkPsm3State,
             uniswap_v2::state::UniswapV2State,
             uniswap_v3::state::UniswapV3State,
             uniswap_v4::state::UniswapV4State,
@@ -490,6 +491,9 @@ impl ProtocolStreamProcessor {
             }
             "sky" => {
                 stream = stream.exchange::<SkyState>("sky", tvl_filter.clone(), None);
+            }
+            "spark_psm3" => {
+                stream = stream.exchange::<SparkPsm3State>("spark_psm3", tvl_filter.clone(), None);
             }
             "lido_v4" => {
                 stream = stream.exchange::<LidoV4State>("lido_v4", tvl_filter.clone(), None);
