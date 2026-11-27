@@ -1,0 +1,95 @@
+specVersion: v0.1.0
+package:
+  name: "base_spark_psm3"
+  version: v0.1.0
+  url: "https://github.com/propeller-heads/tycho/tree/main/protocols/substreams/base-spark-psm3"
+  description: "Spark PSM3 (USDC/USDS/sUSDS) on Base"
+
+network: base
+
+protobuf:
+  files:
+    - tycho/evm/v1/common.proto
+    - tycho/evm/v1/utils.proto
+  importPaths:
+    - ../../../proto/
+  excludePaths:
+    - google
+    - sf/substreams
+    - tycho
+
+binaries:
+  default:
+    type: wasm/rust-v1
+    file: ../target/wasm32-unknown-unknown/release/base_spark_psm3.wasm
+
+modules:
+  - name: map_protocol_components
+    kind: map
+    initialBlock: &start_block 21452622
+    inputs:
+      - params: string
+      - source: sf.ethereum.type.v2.Block
+    output:
+      type: proto:tycho.evm.v1.BlockTransactionProtocolComponents
+
+  - name: store_pocket
+    kind: store
+    initialBlock: *start_block
+    updatePolicy: set
+    valueType: bytes
+    inputs:
+      - params: string
+      - source: sf.ethereum.type.v2.Block
+
+  - name: map_balance_deltas
+    kind: map
+    initialBlock: *start_block
+    inputs:
+      - params: string
+      - source: sf.ethereum.type.v2.Block
+      - store: store_pocket
+    output:
+      type: proto:tycho.evm.v1.BlockBalanceDeltas
+
+  - name: map_absolute_balances
+    kind: map
+    initialBlock: *start_block
+    inputs:
+      - params: string
+      - source: sf.ethereum.type.v2.Block
+      - store: store_pocket
+    output:
+      type: proto:tycho.evm.v1.BlockBalanceDeltas
+
+  - name: store_component_balances
+    kind: store
+    initialBlock: *start_block
+    updatePolicy: set_sum
+    valueType: bigint
+    inputs:
+      - map: map_balance_deltas
+      - map: map_absolute_balances
+
+  - name: map_protocol_changes
+    kind: map
+    initialBlock: *start_block
+    inputs:
+      - params: string
+      - source: sf.ethereum.type.v2.Block
+      - map: map_protocol_components
+      - store: store_pocket
+      - store: store_component_balances
+        mode: deltas
+      - map: map_balance_deltas
+      - map: map_absolute_balances
+    output:
+      type: proto:tycho.evm.v1.BlockChanges
+
+params:
+  # Anchored at the PSM deployment; the seeds are the state just before it (see Readme.md, Anchors).
+  map_protocol_components: &config "psm=0x1601843c5e9bc251a3272907010afa41fa18347e&oracle=0x65d946e533748a998b1f0e430803e39a6388f7a1&usdc=0x833589fcd6edb6e08f4c7c32d4f71b54bda02913&usds=0x820c137fa70c8691f0e44dc420a5e53c168921dc&susds=0x5875eee11cf8398102fdad704c9e96607675467a&creation_block=21452622&creation_tx=0x8c26f8f3e655ee78ed291b5ddccc5ec5e3634d98dded06c63a536042da319c3a&pocket=0x1601843c5e9bc251a3272907010afa41fa18347e&ssr=1000000001996917783620820123&chi=1005758693910085918655622446&rho=1729514699&usdc_balance=0&usds_balance=0&susds_balance=0"
+  store_pocket: *config
+  map_balance_deltas: *config
+  map_absolute_balances: *config
+  map_protocol_changes: *config

@@ -1,0 +1,96 @@
+# Test-only manifest for integration_test_arbitrum_spark_psm3.tycho.yaml. Do not publish it.
+specVersion: v0.1.0
+package:
+  name: "arbitrum_spark_psm3_test"
+  version: v0.1.0
+  url: "https://github.com/propeller-heads/tycho/tree/main/protocols/substreams/base-spark-psm3"
+  description: "Spark PSM3 on Arbitrum, anchored at the integration test range"
+
+network: arbitrum-one
+
+protobuf:
+  files:
+    - tycho/evm/v1/common.proto
+    - tycho/evm/v1/utils.proto
+  importPaths:
+    - ../../../proto/
+  excludePaths:
+    - google
+    - sf/substreams
+    - tycho
+
+binaries:
+  default:
+    type: wasm/rust-v1
+    file: ../target/wasm32-unknown-unknown/release/base_spark_psm3.wasm
+
+modules:
+  - name: map_protocol_components
+    kind: map
+    initialBlock: &start_block 525335273
+    inputs:
+      - params: string
+      - source: sf.ethereum.type.v2.Block
+    output:
+      type: proto:tycho.evm.v1.BlockTransactionProtocolComponents
+
+  - name: store_pocket
+    kind: store
+    initialBlock: *start_block
+    updatePolicy: set
+    valueType: bytes
+    inputs:
+      - params: string
+      - source: sf.ethereum.type.v2.Block
+
+  - name: map_balance_deltas
+    kind: map
+    initialBlock: *start_block
+    inputs:
+      - params: string
+      - source: sf.ethereum.type.v2.Block
+      - store: store_pocket
+    output:
+      type: proto:tycho.evm.v1.BlockBalanceDeltas
+
+  - name: map_absolute_balances
+    kind: map
+    initialBlock: *start_block
+    inputs:
+      - params: string
+      - source: sf.ethereum.type.v2.Block
+      - store: store_pocket
+    output:
+      type: proto:tycho.evm.v1.BlockBalanceDeltas
+
+  - name: store_component_balances
+    kind: store
+    initialBlock: *start_block
+    updatePolicy: set_sum
+    valueType: bigint
+    inputs:
+      - map: map_balance_deltas
+      - map: map_absolute_balances
+
+  - name: map_protocol_changes
+    kind: map
+    initialBlock: *start_block
+    inputs:
+      - params: string
+      - source: sf.ethereum.type.v2.Block
+      - map: map_protocol_components
+      - store: store_pocket
+      - store: store_component_balances
+        mode: deltas
+      - map: map_balance_deltas
+      - map: map_absolute_balances
+    output:
+      type: proto:tycho.evm.v1.BlockChanges
+
+params:
+  # Anchored at the test start block; the seeds are the state at the block before (see Readme.md, Anchors).
+  map_protocol_components: &config "psm=0x2b05f8e1cacc6974fd79a673a341fe1f58d27266&oracle=0xee2816c1e1eed14d444552654ed3027abc033a36&usdc=0xaf88d065e77c8cc2239327c5edb3a432268e5831&usds=0x6491c05a82219b8d1479057361ff1654749b876b&susds=0xddb46999f8891663a8f2828d25298f70416d7610&creation_block=525335273&creation_tx=0x8a2bbfb97b6242ca6455d78eb3d0d3ca56b5a90366864749630629282f4c560b&pocket=0x2b05f8e1cacc6974fd79a673a341fe1f58d27266&ssr=1000000001182641576793209935&chi=1115187691523774432554099870&rho=1793807783&usdc_balance=10000101690233&usds_balance=21139396290862479245246&susds_balance=64886966067503239000796756"
+  store_pocket: *config
+  map_balance_deltas: *config
+  map_absolute_balances: *config
+  map_protocol_changes: *config
