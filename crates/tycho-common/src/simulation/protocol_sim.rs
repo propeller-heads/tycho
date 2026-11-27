@@ -22,16 +22,37 @@ use crate::{
 /// view of block `N` is submitted for block `N` itself. Protocols whose pricing
 /// depends on the execution block — Aerodrome Slipstream's initial-vs-dynamic fee branch, for
 /// instance — resolve it from this type rather than from the block they last observed.
+///
+/// It also carries the observed timestamp: that of the latest block the caller has seen, from which
+/// it derived the execution block. For a confirmed block `N` the execution block is a projection
+/// of `N + 1`, and the observed timestamp is block `N`'s. For a partial view of block `N`, and
+/// wherever the context is built with [`Self::new`], both timestamps are block `N`'s. A protocol
+/// that prices at a moment it knows rather than one projected forward reads the observed
+/// timestamp.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct BlockContext {
     number: u64,
     timestamp: u64,
+    observed_timestamp: u64,
 }
 
 impl BlockContext {
+    /// A context whose execution block is also the observed block: a quote for the block the
+    /// caller is looking at. Use [`Self::next_after`] for a quote projected past it.
     pub fn new(number: u64, timestamp: u64) -> Self {
-        Self { number, timestamp }
+        Self { number, timestamp, observed_timestamp: timestamp }
+    }
+
+    /// A context for the block after the observed block `number`, `block_time_secs` after its
+    /// `timestamp`. Use this rather than [`Self::new`] for a projected context, so the observed
+    /// timestamp it was projected from is set.
+    pub fn next_after(number: u64, timestamp: u64, block_time_secs: u64) -> Self {
+        Self {
+            number: number.saturating_add(1),
+            timestamp: timestamp.saturating_add(block_time_secs),
+            observed_timestamp: timestamp,
+        }
     }
 
     /// Height of the block the quote is expected to execute in.
@@ -44,6 +65,12 @@ impl BlockContext {
     /// All partial blocks of one block share this value, matching `block.timestamp` on chain.
     pub fn timestamp(&self) -> u64 {
         self.timestamp
+    }
+
+    /// Unix timestamp of the observed block, as its header states it. Unlike
+    /// [`Self::timestamp`], it is never projected forward.
+    pub fn observed_timestamp(&self) -> u64 {
+        self.observed_timestamp
     }
 }
 
@@ -432,8 +459,9 @@ pub trait ProtocolSim: fmt::Debug + Send + Sync + 'static {
     /// consumers. The stream decoder calls this on every message — including messages in which
     /// the pool itself did not change, since without that a state's notion of the execution
     /// block would freeze at the pool's last update. Implementations must be idempotent for a
-    /// repeated block and must not use the value as a substitute for the block they were decoded
-    /// from: it describes the future, not the observed past.
+    /// repeated block and must not use the execution block as a substitute for the block they were
+    /// decoded from: it describes the future, not the observed past. A state that needs the latest
+    /// observed block's timestamp reads [`BlockContext::observed_timestamp`].
     fn apply_block(&mut self, _block: &BlockContext) -> bool {
         false
     }
@@ -614,6 +642,20 @@ where
 mod tests {
 
     use super::*;
+
+    #[test]
+    fn test_new_observes_its_own_block() {
+        let context = BlockContext::new(100, 1_000);
+        assert_eq!((context.number(), context.timestamp()), (100, 1_000));
+        assert_eq!(context.observed_timestamp(), 1_000);
+    }
+
+    #[test]
+    fn test_next_after_projects_one_block_past_the_observed_one() {
+        let context = BlockContext::next_after(100, 1_000, 2);
+        assert_eq!((context.number(), context.timestamp()), (101, 1_002));
+        assert_eq!(context.observed_timestamp(), 1_000);
+    }
 
     #[test]
     fn serde() {
