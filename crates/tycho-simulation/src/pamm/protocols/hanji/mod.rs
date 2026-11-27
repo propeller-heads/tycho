@@ -99,12 +99,19 @@
 //! two swap methods), the feed calls three unnamed getters of the proxies, identified by what they
 //! return (`reader.rs`), and `whitelisted(address)`. The fill rules and the choice of quoter were
 //! measured rather than read from source, so an upgrade can break the quotes without failing any
-//! read. The feed therefore pins the implementation each proxy and CLOB ran when the fills were
-//! recorded ([`Deployment::implementations`]) and reads every served market's from its EIP-1967
-//! slot on every poll, at the read's block: a market whose proxy or CLOB runs another
-//! implementation, or one not pinned, is withheld until the pin is updated. Before updating a pin,
-//! re-record the fixture with `testdata/record_fixture.py` and run the state tests, which check
-//! the fill rules across sizes against the new implementation.
+//! read. The feed therefore pins what the fills were recorded against: the implementation each
+//! proxy and CLOB ran, and that of the LPManager
+//! (`0x69a9f156d5902191dce331ab348f3e9e96e48b22`), a UUPS proxy of the same owner that holds the
+//! quoters' shared inventory and is an immutable of both ([`Deployment::implementations`]), and
+//! the two quoters every market names ([`Deployment::quoters`]). The quoters are not proxies, and
+//! the other Hanji contracts their code names have no `DELEGATECALL`, so their code cannot
+//! change; the owner can only point a proxy at another quoter, which the quoter pins catch. Every
+//! poll reads the implementations from their EIP-1967 slots, in one batch at the read's block: a
+//! market whose proxy or CLOB runs another implementation or one not pinned, or that names other
+//! quoters, is withheld until the pins are updated, and every market is withheld while the
+//! LPManager runs another. The fixture records the implementations it ran against, and the tests
+//! check the pins against it, so updating a pin means re-recording the fixture with
+//! `testdata/record_fixture.py`, whose fills the state tests check across sizes.
 
 use alloy::primitives::{address, Address};
 use tycho_common::models::Chain;
@@ -133,9 +140,23 @@ pub(crate) struct Deployment {
     pub chain: Chain,
     /// The aggregator API's market list.
     pub markets_url: &'static str,
-    /// The implementation each served proxy and CLOB must run, as (proxy, implementation): those
-    /// the fill rules were recorded against (see the module docs).
+    /// The implementation each served proxy and CLOB, and each of [`Self::shared`], must run, as
+    /// (proxy, implementation): those the fill rules were recorded against (see the module docs).
     pub implementations: &'static [(Address, Address)],
+    /// Proxies beyond its own proxy and CLOB that every market's quotes depend on, so that one
+    /// running another implementation withholds every market.
+    pub shared: &'static [Address],
+    /// The quoters every served market must name: those the fill rules were recorded against.
+    pub quoters: Quoters,
+}
+
+/// The two quoters a proxy fills its callers against (see the module docs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Quoters {
+    /// For the transaction's sender and whitelisted callers.
+    pub fast: Address,
+    /// For any other contract.
+    pub contract: Address,
 }
 
 impl Deployment {
@@ -156,8 +177,11 @@ impl Deployment {
     }
 }
 
-/// The Base deployment. Its implementations were read at Base blocks 61,693,481, where the fixture
-/// was recorded, and 62,862,282 (2026-11-27), and were the same at both.
+/// Hanji's LPManager on Base, which holds the quoters' shared inventory.
+const BASE_LP_MANAGER: Address = address!("69a9f156d5902191dce331ab348f3e9e96e48b22");
+
+/// The Base deployment, as recorded in the fixture at Base block 61,693,481. The implementations
+/// and quoters were the same at 62,975,718 (2026-11-27).
 pub(crate) const BASE_DEPLOYMENT: Deployment = Deployment {
     chain: Chain::Base,
     markets_url: "https://api-base.hanji.io/aggregators/markets",
@@ -188,7 +212,13 @@ pub(crate) const BASE_DEPLOYMENT: Deployment = Deployment {
             address!("b6e72302898ec065038cefacf014b45f0b7e8498"),
             address!("f1466addf635bf0ba0a0c4bb9fecaa03b0945510"),
         ),
+        (BASE_LP_MANAGER, address!("836310b078f21872b353ae66a3fe4595db73e104")),
     ],
+    shared: &[BASE_LP_MANAGER],
+    quoters: Quoters {
+        fast: address!("598877e528437c0b4429e910d0bba850708cd98c"),
+        contract: address!("611c491d84469c4498b2c4ffd56fd3adc7ce5a1f"),
+    },
 };
 
 /// Tycho's default router on Base, the taker the books are read for unless
@@ -212,6 +242,44 @@ mod tests {
         let router = get_router_address(&Chain::Base).unwrap();
 
         assert_eq!(router.as_ref(), BASE_ROUTER.as_slice());
+    }
+
+    /// The pins are what the fixture was recorded against: each pinned implementation is the one
+    /// recorded, each shared contract is pinned, and every market with recorded fills has its
+    /// proxy and CLOB pinned and names the pinned quoters.
+    #[test]
+    fn the_pins_are_what_the_fixture_recorded() {
+        let fixture = test_support::fixture();
+
+        for (contract, implementation) in BASE_DEPLOYMENT.implementations {
+            let recorded = fixture.implementations.get(contract);
+            assert_eq!(recorded, Some(implementation), "{contract}");
+        }
+        for shared in BASE_DEPLOYMENT.shared {
+            assert!(
+                BASE_DEPLOYMENT
+                    .pinned_implementation(*shared)
+                    .is_some(),
+                "{shared}"
+            );
+        }
+        for market in fixture
+            .markets
+            .iter()
+            .filter(|market| !market.cases.is_empty())
+        {
+            let wiring = &market.wiring;
+            for contract in [market.market().orderbook, wiring.lob] {
+                assert!(
+                    BASE_DEPLOYMENT
+                        .pinned_implementation(contract)
+                        .is_some(),
+                    "{contract}"
+                );
+            }
+            let quoters = Quoters { fast: wiring.quoter, contract: wiring.contract_quoter };
+            assert_eq!(quoters, BASE_DEPLOYMENT.quoters);
+        }
     }
 
     /// tycho-execution keys Hanji's encoder on the protocol system and reads the orderbook from

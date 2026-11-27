@@ -49,7 +49,8 @@ use crate::{
 /// Recorded by `testdata/record_fixture.py` at Base block 61,693,481: the API's eight markets,
 /// both quoters' books of each, and twelve fills per kind of caller on each of the three whose
 /// tokens can be funded (ETH/USDC, cbBTC/USDC and cbBTC/ETH), each fill's output measured as the
-/// caller's balance gain. Tycho's router was not whitelisted on any market.
+/// caller's balance gain, and the implementation every proxy, CLOB and the LPManager ran. Tycho's
+/// router was not whitelisted on any market.
 const RECORDING: &str = include_str!("testdata/live_61693481.json");
 
 pub(super) const USDC: Address = address!("833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
@@ -74,6 +75,9 @@ pub(super) enum Caller {
 pub(super) struct Fixture {
     pub block: u64,
     pub timestamp: u64,
+    /// The implementation in each proxy's EIP-1967 slot: every market's proxy and CLOB, and the
+    /// LPManager.
+    pub implementations: HashMap<Address, Address>,
     pub markets: Vec<FixtureMarket>,
 }
 
@@ -294,8 +298,8 @@ pub(super) struct FakeNode {
     pub node_delay: Mutex<Duration>,
     /// How many requests reached the API.
     pub api_requests: AtomicUsize,
-    /// The implementation in each proxy's EIP-1967 slot: the deployment's pins unless a test
-    /// upgrades one.
+    /// The implementation in each proxy's EIP-1967 slot: those recorded unless a test upgrades
+    /// one, so that a pin the fixture was not recorded against withholds its market.
     pub implementations: Mutex<HashMap<Address, Address>>,
     /// Whether implementation slot reads fail at the transport.
     pub storage_failing: AtomicBool,
@@ -310,6 +314,7 @@ impl FakeNode {
             .filter(|market| market.wiring.router_whitelisted)
             .map(|market| market.market().orderbook)
             .collect();
+        let implementations = Mutex::new(fixture.implementations.clone());
         FakeNode {
             block: AtomicU64::new(fixture.block),
             fixture,
@@ -326,13 +331,7 @@ impl FakeNode {
             api_delay: Mutex::new(Duration::ZERO),
             node_delay: Mutex::new(Duration::ZERO),
             api_requests: AtomicUsize::new(0),
-            implementations: Mutex::new(
-                BASE_DEPLOYMENT
-                    .implementations
-                    .iter()
-                    .copied()
-                    .collect(),
-            ),
+            implementations,
             storage_failing: AtomicBool::new(false),
         }
     }
@@ -361,10 +360,13 @@ impl FakeNode {
             return self.answer_api();
         }
         let request: serde_json::Value = serde_json::from_str(&request.body).unwrap();
-        if request["method"] == "eth_getStorageAt" {
-            return self.answer_storage(&request);
+        if let Some(batch) = request.as_array() {
+            return self.answer_storage(batch);
         }
-        assert_eq!(request["method"], "eth_call", "the reader sends eth_call and eth_getStorageAt");
+        assert_eq!(
+            request["method"], "eth_call",
+            "the reader sends eth_call and batched slot reads"
+        );
         assert_eq!(request["params"][0]["to"], serde_json::json!(MULTICALL3_ADDRESS));
         let delay = *self
             .node_delay
@@ -417,14 +419,23 @@ impl FakeNode {
         serde_json::json!({ "jsonrpc": "2.0", "id": request["id"], "result": result })
     }
 
-    /// Answers an implementation slot read, which must be at the read's block.
-    fn answer_storage(&self, request: &serde_json::Value) -> MockResponse {
+    /// Answers a batch of implementation slot reads, each at the read's block.
+    fn answer_storage(&self, batch: &[serde_json::Value]) -> MockResponse {
         if self
             .storage_failing
             .load(Ordering::SeqCst)
         {
             return MockResponse::from(("502 Bad Gateway", "overloaded".to_string()));
         }
+        let answers: Vec<_> = batch
+            .iter()
+            .map(|request| self.storage_answer(request))
+            .collect();
+        MockResponse::from(("200 OK", serde_json::Value::Array(answers).to_string()))
+    }
+
+    fn storage_answer(&self, request: &serde_json::Value) -> serde_json::Value {
+        assert_eq!(request["method"], "eth_getStorageAt", "a batch holds only slot reads");
         let params = &request["params"];
         let slot: U256 = serde_json::from_value(params[1].clone()).unwrap();
         assert_eq!(
@@ -451,8 +462,7 @@ impl FakeNode {
             .copied()
             .unwrap_or_default();
         let result = implementation.into_word();
-        let body = serde_json::json!({ "jsonrpc": "2.0", "id": request["id"], "result": result });
-        MockResponse::from(("200 OK", body.to_string()))
+        serde_json::json!({ "jsonrpc": "2.0", "id": request["id"], "result": result })
     }
 
     fn market(&self, orderbook: Address) -> Option<&FixtureMarket> {

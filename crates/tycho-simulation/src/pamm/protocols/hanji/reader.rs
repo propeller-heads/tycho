@@ -19,12 +19,15 @@
 //! read and resolved again before the next. A market whose wiring does not resolve, or that names
 //! no contract quoter, is not read, and its wiring is asked for again [`UNSERVED_RETRY`] later.
 //!
-//! After the multicall, the reader reads the EIP-1967 implementation slot of each market's proxy
-//! and CLOB at the read's block, with one `eth_getStorageAt` each, since no call can read another
+//! After the multicall, the reader checks each market against what the deployment pins (see the
+//! module docs). A market that names other quoters than [`Deployment::quoters`], or whose proxy or
+//! CLOB has no pin, is left out without reading anything more. For the rest, it reads the EIP-1967
+//! implementation slot of each one's proxy and CLOB and of each [`Deployment::shared`] contract,
+//! in one JSON-RPC batch of `eth_getStorageAt` at the read's block, since no call can read another
 //! contract's storage. A market whose proxy or CLOB runs another implementation than
-//! [`Deployment::implementations`] pins, or is not pinned, is left out of the read, logged once
-//! when that starts and once when it ends. The quoters are not proxies: a proxy that names
-//! another quoter changes its wiring, which every read checks.
+//! [`Deployment::implementations`] pins is left out of the read, and so is every market while a
+//! shared contract does; each market left out is logged once when that starts and once when it
+//! ends.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -42,11 +45,13 @@ use alloy::{
         },
         Provider, RootProvider, MULTICALL3_ADDRESS,
     },
-    rpc::types::{TransactionInput, TransactionRequest},
+    rpc::{
+        client::BatchRequest,
+        types::{TransactionInput, TransactionRequest},
+    },
     sol,
     sol_types::{SolCall, SolValue},
 };
-use futures::future::try_join_all;
 use reqwest::Url;
 use tracing::{debug, error, info, warn};
 
@@ -54,7 +59,7 @@ use crate::{
     pamm::protocols::hanji::{
         market::{Market, NativeSide},
         state::Level,
-        Deployment,
+        Deployment, Quoters,
     },
     snapshot_feed::errors::FeedError,
 };
@@ -183,8 +188,8 @@ pub(super) struct HanjiReader {
     /// Each proxy's wiring, as last resolved.
     #[debug(skip)]
     wiring: Arc<Mutex<HashMap<Address, Resolution>>>,
-    /// The proxies whose market the last read left out for its implementations, so that the
-    /// change is logged once each way.
+    /// The proxies whose market the last read left out for what it runs, so that the change is
+    /// logged once each way.
     #[debug(skip)]
     withheld: Arc<Mutex<HashSet<Address>>>,
 }
@@ -205,9 +210,9 @@ impl HanjiReader {
     /// A market whose calls revert, whose config names other tokens or another native side than
     /// the list, or whose wiring changed is left out, and the read logs how many with the first
     /// reason; it fails when every market was left out that way or none is served (see the module
-    /// docs), and fails fatally when the node serves another chain. A paused market, and one whose
-    /// proxy or CLOB runs an implementation not pinned, is left out without failing anything; a
-    /// node that cannot report the implementations fails the read.
+    /// docs), and fails fatally when the node serves another chain. A paused market, and one that
+    /// runs anything the deployment does not pin, is left out without failing anything; a node
+    /// that cannot report the implementations fails the read.
     pub(super) async fn read(&self, markets: &[Market]) -> Result<BookRead, FeedError> {
         let wired = self.wired(markets);
         if wired.is_empty() {
@@ -229,12 +234,12 @@ impl HanjiReader {
         let (head, market_answers) = answers.split_at(HEAD_CALLS);
         let mut read = self.decode_head(head)?;
         let mut failures: Vec<(Address, String)> = Vec::new();
-        let mut decoded: Vec<(MarketRead, Address)> = Vec::new();
+        let mut decoded: Vec<(MarketRead, Wiring)> = Vec::new();
         // `aggregate` checked the answer count, so the chunks are whole and one per market.
         let (market_answers, _) = market_answers.as_chunks::<MARKET_CALLS>();
         for ((market, wiring), answers) in wired.iter().zip(market_answers) {
             match self.decode_market(*market, wiring, answers) {
-                Ok(Some(market_read)) => decoded.push((market_read, wiring.lob)),
+                Ok(Some(market_read)) => decoded.push((market_read, *wiring)),
                 Ok(None) => {}
                 Err(reason) => failures.push((market.orderbook, reason)),
             }
@@ -256,56 +261,62 @@ impl HanjiReader {
         Ok(read)
     }
 
-    /// The markets of `decoded` (each with its CLOB) whose proxy and CLOB run the implementations
-    /// the deployment pins, read at `block`.
+    /// The markets of `decoded` (each with its wiring) that run what the deployment pins. A market
+    /// whose wiring the pins refuse is left out before anything is read; the implementations of
+    /// the others' proxies and CLOBs, and of the shared contracts, are read in one batch at
+    /// `block`.
     async fn pinned(
         &self,
         block: u64,
-        decoded: Vec<(MarketRead, Address)>,
+        decoded: Vec<(MarketRead, Wiring)>,
     ) -> Result<Vec<MarketRead>, FeedError> {
-        let contracts: Vec<Address> = decoded
+        let shared = self.deployment.shared;
+        let mut refusals: HashMap<Address, String> = HashMap::new();
+        let mut contracts: Vec<Address> = shared.to_vec();
+        for (market_read, wiring) in &decoded {
+            let orderbook = market_read.market.orderbook;
+            match self.refused_wiring(orderbook, wiring) {
+                Some(reason) => {
+                    refusals.insert(orderbook, reason);
+                }
+                None => contracts.extend([orderbook, wiring.lob]),
+            }
+        }
+        let found = if contracts.len() > shared.len() {
+            self.implementations(&contracts, block)
+                .await?
+        } else {
+            HashMap::new()
+        };
+        let shared_refusal = shared
             .iter()
-            .flat_map(|(market_read, lob)| [market_read.market.orderbook, *lob])
-            .collect();
-        let implementations: HashMap<Address, Address> = try_join_all(
-            contracts
-                .iter()
-                .map(|contract| self.implementation(*contract, block)),
-        )
-        .await?
-        .into_iter()
-        .collect();
+            .find_map(|contract| self.refused_implementation(*contract, &found));
         let mut withheld = self
             .withheld
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let mut pinned = Vec::new();
-        for (market_read, lob) in decoded {
+        for (market_read, wiring) in decoded {
             let orderbook = market_read.market.orderbook;
-            let refusal = [orderbook, lob]
-                .into_iter()
-                .find_map(|contract| {
-                    let found = implementations
-                        .get(&contract)
-                        .copied()?;
-                    let reason = unpinned(
-                        self.deployment
-                            .pinned_implementation(contract),
-                        found,
-                    )?;
-                    Some(format!("{contract} {reason}"))
+            let refusal = refusals
+                .remove(&orderbook)
+                .or_else(|| shared_refusal.clone())
+                .or_else(|| {
+                    [orderbook, wiring.lob]
+                        .into_iter()
+                        .find_map(|contract| self.refused_implementation(contract, &found))
                 });
             match refusal {
                 Some(reason) => {
                     if withheld.insert(orderbook) {
-                        error!(%orderbook, block, %reason, "withholding Hanji market: its \
-                            implementation is not the one its fills were recorded against");
+                        error!(%orderbook, block, %reason, "withholding Hanji market: it does not \
+                            run what its fills were recorded against");
                     }
                 }
                 None => {
                     if withheld.remove(&orderbook) {
-                        info!(%orderbook, block, "Hanji market runs its pinned implementations \
-                            again");
+                        info!(%orderbook, block, "Hanji market runs what its fills were recorded \
+                            against again");
                     }
                     pinned.push(market_read);
                 }
@@ -314,19 +325,70 @@ impl HanjiReader {
         Ok(pinned)
     }
 
-    /// The implementation in `proxy`'s EIP-1967 slot at `block`.
-    async fn implementation(
+    /// Why a market wired as `wiring` is not served whatever its contracts run: it names other
+    /// quoters than the pinned ones, or its proxy or CLOB has no pinned implementation.
+    fn refused_wiring(&self, orderbook: Address, wiring: &Wiring) -> Option<String> {
+        let quoters = Quoters { fast: wiring.quoter, contract: wiring.contract_quoter };
+        let pinned = self.deployment.quoters;
+        if quoters != pinned {
+            return Some(format!("names quoters {quoters:?}, not the pinned {pinned:?}"));
+        }
+        [orderbook, wiring.lob]
+            .into_iter()
+            .find(|contract| {
+                self.deployment
+                    .pinned_implementation(*contract)
+                    .is_none()
+            })
+            .map(|contract| format!("{contract} has no pinned implementation"))
+    }
+
+    /// Why `contract` is not served given the implementations `found`: `None` when it runs its
+    /// pinned one.
+    fn refused_implementation(
         &self,
-        proxy: Address,
+        contract: Address,
+        found: &HashMap<Address, Address>,
+    ) -> Option<String> {
+        let Some(found) = found.get(&contract) else {
+            return Some(format!("{contract}'s implementation was not read"));
+        };
+        let reason = unpinned(
+            self.deployment
+                .pinned_implementation(contract),
+            *found,
+        )?;
+        Some(format!("{contract} {reason}"))
+    }
+
+    /// The implementation in each of `contracts`' EIP-1967 slot at `block`, read in one batch.
+    async fn implementations(
+        &self,
+        contracts: &[Address],
         block: u64,
-    ) -> Result<(Address, Address), FeedError> {
-        let word = self
-            .provider
-            .get_storage_at(proxy, IMPLEMENTATION_SLOT.into())
-            .block_id(BlockId::number(block))
+    ) -> Result<HashMap<Address, Address>, FeedError> {
+        let block = BlockId::number(block);
+        let slot = U256::from_be_bytes(IMPLEMENTATION_SLOT.0);
+        let mut batch = BatchRequest::new(self.provider.client());
+        let mut reads = Vec::with_capacity(contracts.len());
+        for contract in contracts {
+            let read = batch
+                .add_call::<_, U256>("eth_getStorageAt", &(contract, slot, block))
+                .map_err(|e| self.connection_error("implementation slot", e))?;
+            reads.push((*contract, read));
+        }
+        batch
+            .send()
             .await
-            .map_err(|e| self.connection_error("implementation slot", e))?;
-        Ok((proxy, Address::from_word(B256::from(word))))
+            .map_err(|e| self.connection_error("implementation slots", e))?;
+        let mut found = HashMap::with_capacity(reads.len());
+        for (contract, read) in reads {
+            let word = read
+                .await
+                .map_err(|e| self.connection_error("implementation slot", e))?;
+            found.insert(contract, Address::from_word(B256::from(word)));
+        }
+        Ok(found)
     }
 
     /// The markets whose wiring is resolved and served, with it.
@@ -750,6 +812,11 @@ mod tests {
             format!("CONTRACT_QUOTER_SELECTOR = \"{}\"", hex::encode(CONTRACT_QUOTER_SELECTOR)),
             format!("TYCHO_ROUTER = \"{:#x}\"", crate::pamm::protocols::hanji::BASE_ROUTER),
             format!("API = \"{}\"", crate::pamm::protocols::hanji::BASE_DEPLOYMENT.markets_url),
+            format!("IMPLEMENTATION_SLOT = \"{IMPLEMENTATION_SLOT}\""),
+            format!(
+                "LP_MANAGER = \"{:#x}\"",
+                crate::pamm::protocols::hanji::BASE_DEPLOYMENT.shared[0]
+            ),
         ];
         for line in expected {
             assert!(script.contains(&line), "record_fixture.py lacks `{line}`");

@@ -1,6 +1,7 @@
 """Records a Hanji fixture at one Base block: every aggregator market's config and wiring, the
 book each of its two quoters reports, and the fills its proxy orderbook returns for a ladder of
-sizes to each kind of caller.
+sizes to each kind of caller, with the implementation each proxy, CLOB and the quoters' LPManager
+ran at that block.
 
 A proxy prices a caller with its FastQuoter when the caller is the transaction's sender or is on
 the proxy's whitelist, and with a second quoter, a few bps wider each side, when it is any other
@@ -49,6 +50,12 @@ DEPTH = 32
 LOB_SELECTOR = "f7d74524"
 QUOTER_SELECTOR = "938c5132"
 CONTRACT_QUOTER_SELECTOR = "f8bed25f"
+# EIP-1967's implementation slot, where the proxies, the CLOBs and the LPManager keep theirs.
+# One line, so that the Rust tests find it.
+IMPLEMENTATION_SLOT = "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc"  # fmt: skip
+# The LPManager holding the quoters' shared inventory: an immutable of both quoters, which reach it
+# from every market.
+LP_MANAGER = "0x69a9f156d5902191dce331ab348f3e9e96e48b22"
 # Balance and allowance mapping slots of the ERC20s the markets trade, found by overriding
 # candidate slots and reading balanceOf back.
 SLOTS = {
@@ -223,6 +230,12 @@ class Recorder:
         received = balance_gain(diff, payer, token_out)
         return words(bytes.fromhex(frame["output"][2:])), gas, received
 
+    def implementation(self, proxy: str) -> str:
+        word = self.node.rpc(
+            "eth_getStorageAt", [proxy, IMPLEMENTATION_SLOT, self.block]
+        )
+        return "0x" + word[-40:]
+
     def config(self, proxy: str) -> dict:
         answer = words(self.call(proxy, selector("getConfig()")))
         return {
@@ -396,10 +409,20 @@ def main() -> None:
     request = urllib.request.Request(API, headers={"User-Agent": "curl/8"})
     markets = json.load(urllib.request.urlopen(request))
     recorder = Recorder(node, block)
+    records = [record_market(recorder, market) for market in markets]
+    contracts = [LP_MANAGER]
+    for record in records:
+        contracts += [
+            record["api"]["orderbookAddress"].lower(),
+            record["wiring"]["lob"],
+        ]
     fixture = {
         "block": int(block, 16),
         "timestamp": int(header["timestamp"], 16),
-        "markets": [record_market(recorder, market) for market in markets],
+        "implementations": {
+            contract: recorder.implementation(contract) for contract in contracts
+        },
+        "markets": records,
     }
     json.dump(fixture, sys.stdout, indent=1)
     sys.stdout.write("\n")

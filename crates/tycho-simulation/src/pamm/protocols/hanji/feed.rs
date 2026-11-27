@@ -44,8 +44,9 @@ use crate::{
 /// a synced node's latest block already trails the clock by up to a second; past that, the node
 /// is lagging. The quoters' books empty about 3 s after their keepers last pushed a price, and
 /// they push several times a second. With [`MAX_SNAPSHOT_AGE`], a book is withdrawn at most
-/// 3.5 s, plus the read's round trip, after its block's timestamp: up to about half a second past
-/// the point where a book whose keepers stopped at that block would have emptied.
+/// 3.5 s, plus the poll's two round trips (the read, then the batch of implementations), after its
+/// block's timestamp: up to about half a second past the point where a book whose keepers stopped
+/// at that block would have emptied.
 const MAX_READ_LAG_MS: u64 = 1_500;
 
 /// How long a book is served after the poll that read it, unless a later poll replaces it.
@@ -72,9 +73,9 @@ pub struct HanjiFeed {
 }
 
 /// Builds a [`HanjiFeed`] from the shared [`BookFeedConfig`] and a Base JSON-RPC URL. A poll sends
-/// one `eth_call` at the latest block, a second when a market's wiring is resolved, and an
-/// `eth_getStorageAt` at the read's block for each served market's proxy and CLOB, so a full node
-/// that serves recent state is enough; the market list comes from Hanji's aggregator API.
+/// one `eth_call` at the latest block, a second when a market's wiring is resolved, and one batch
+/// of `eth_getStorageAt` at the read's block for the implementations it pins, so a full node that
+/// serves recent state is enough; the market list comes from Hanji's aggregator API.
 pub struct HanjiFeedBuilder {
     book_config: BookFeedConfig,
     rpc_url: String,
@@ -871,8 +872,8 @@ mod tests {
     }
 
     /// Within the refresh interval the list is not fetched again: the API is asked once, and the
-    /// node once for the wiring and, per poll, once for the read and once for each served
-    /// market's proxy and CLOB implementation.
+    /// node once for the wiring and, per poll, once for the read and once for the batch of
+    /// implementations.
     #[tokio::test]
     async fn the_market_list_is_fetched_once_per_refresh() {
         let (node, source, server) = served(FakeNode::new(), REFRESH).await;
@@ -882,7 +883,7 @@ mod tests {
         }
 
         assert_eq!(node.api_requests.load(Ordering::SeqCst), 1);
-        assert_eq!(server.request_count(), 1 + 1 + 3 * (1 + 3 * 2));
+        assert_eq!(server.request_count(), 1 + 1 + 3 * 2);
     }
 
     /// Once the proxies whitelist the taker, they fill it against FastQuoter's book, and the feed
@@ -971,17 +972,18 @@ mod tests {
             .fetch_add(1, Ordering::SeqCst);
         let snapshot = source.fetch().await.unwrap();
 
-        // The read and the two served markets' implementations.
-        assert_eq!(server.request_count(), after_first + 1 + 2 * 2, "no wiring request");
+        // The read and the batch of implementations.
+        assert_eq!(server.request_count(), after_first + 2, "no wiring request");
         assert!(!snapshot
             .books
             .contains_key(&component_id(&cbbtc(), &usdc(), CBBTC_USDC)));
     }
 
     /// A proxy that starts naming another contract quoter is left out of the read that sees the
-    /// change, and served again once its wiring is resolved anew.
+    /// change, and stays withheld once its wiring is resolved anew, until it names the pinned
+    /// quoters again.
     #[tokio::test]
-    async fn a_rewired_market_is_skipped_then_resolved_again() {
+    async fn a_rewired_market_is_withheld_until_it_names_the_pinned_quoters() {
         let (node, source, _server) = served(FakeNode::new(), REFRESH).await;
         let id = component_id(&cbbtc(), &usdc(), CBBTC_USDC);
         source.fetch().await.unwrap();
@@ -1001,10 +1003,19 @@ mod tests {
         node.block
             .fetch_add(1, Ordering::SeqCst);
         let resolved = source.fetch().await.unwrap();
+        node.rewired.lock().unwrap().clear();
+        node.block
+            .fetch_add(1, Ordering::SeqCst);
+        // This read sees the wiring change back and resolves it again for the next.
+        source.fetch().await.unwrap();
+        node.block
+            .fetch_add(1, Ordering::SeqCst);
+        let restored = source.fetch().await.unwrap();
 
         assert!(!changed.books.contains_key(&id));
-        // The proxy now sends contracts to FastQuoter, so they get its book.
-        assert_eq!(published_bids(&resolved, &id), recorded_bids(CBBTC_USDC, Caller::Direct));
+        assert_eq!(resolved.books.len(), 2);
+        assert!(!resolved.books.contains_key(&id));
+        assert_eq!(published_bids(&restored, &id), recorded_bids(CBBTC_USDC, Caller::Contract));
     }
 
     /// A market whose proxy or CLOB is upgraded to an implementation not pinned is withheld from
@@ -1051,6 +1062,23 @@ mod tests {
         assert_eq!(withheld.books.len(), 2);
         assert!(!withheld.books.contains_key(&id));
         assert!(restored.books.contains_key(&id));
+    }
+
+    /// The LPManager holds every market's inventory: while it runs an implementation not pinned,
+    /// every market is withheld.
+    #[tokio::test]
+    async fn an_upgraded_lp_manager_withholds_every_market() {
+        let node = FakeNode::new();
+        let lp_manager = BASE_DEPLOYMENT.shared[0];
+        node.implementations
+            .lock()
+            .unwrap()
+            .insert(lp_manager, Address::repeat_byte(0x11));
+        let (_node, source, _server) = served(node, REFRESH).await;
+
+        let snapshot = source.fetch().await.unwrap();
+
+        assert!(snapshot.books.is_empty());
     }
 
     /// Withholding the markets that read cleanly publishes nothing rather than failing the poll,
