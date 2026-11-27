@@ -98,7 +98,7 @@ static CLONE_TO_BASE_PROTOCOL: LazyLock<HashMap<&str, &str>> = LazyLock::new(|| 
         ("robinhood-uniswap-v4-with-hooks", "ethereum-uniswap-v4/with-hooks"),
         ("elysium-uniswap-v4-with-hooks", "ethereum-uniswap-v4/with-hooks"),
         ("bsc-ring-swap-v2", "ethereum-ring-swap-v2"),
-        ("arbitrum-spark-psm3", "base-spark-psm3"),
+        ("arbitrum-spark-psm3", "evm-spark-psm3"),
     ])
 });
 

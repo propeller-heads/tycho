@@ -8,17 +8,17 @@ pub use store_pocket::store_pocket;
 #[path = "1_map_protocol_components.rs"]
 mod map_protocol_components;
 
+#[path = "1_map_absolute_balances.rs"]
+mod map_absolute_balances;
+
 #[path = "1_store_pocket.rs"]
-pub(crate) mod store_pocket;
+mod store_pocket;
 
 #[path = "2_map_balance_deltas.rs"]
 mod map_balance_deltas;
 
-#[path = "2_map_absolute_balances.rs"]
-mod map_absolute_balances;
-
 #[path = "3_store_component_balances.rs"]
-pub(crate) mod store_component_balances;
+mod store_component_balances;
 
 #[path = "4_map_protocol_changes.rs"]
 mod map_protocol_changes;

@@ -1,4 +1,5 @@
-use anyhow::Result;
+use alloy_primitives::{Address, B256};
+use anyhow::{anyhow, Result};
 use substreams::{
     scalar::BigInt,
     store::{StoreGet, StoreGetRaw},
@@ -11,13 +12,9 @@ use crate::{
     modules::store_pocket::{pocket_of, pocket_sets},
 };
 
-/// The component's balance changes observed as ERC-20 `Transfer`s: USDS and sUSDS into and out of
-/// the PSM, USDC into and out of its current pocket. These are the only custodians a swap, deposit
-/// or withdrawal moves funds through, and a plain transfer to them (a donation) is payable
-/// inventory too. All three tokens move balances only through `Transfer` (no rebasing).
-///
-/// In a block where the pocket moves, USDC is left out here: its balance in that block is the new
-/// pocket's post-block balance, set by `map_absolute_balances`.
+/// The component's balance changes from ERC-20 `Transfer`s: USDS and sUSDS into and out of the
+/// PSM, USDC into and out of the current pocket. Readme.md, Balances, gives the model, including
+/// why a block that moves the pocket has no USDC entries here.
 #[substreams::handlers::map]
 pub fn map_balance_deltas(
     params: String,
@@ -29,40 +26,53 @@ pub fn map_balance_deltas(
     Ok(BlockBalanceDeltas { balance_deltas: balance_deltas(&config, &block, pocket.as_deref())? })
 }
 
-/// `pocket`: the component's pocket after `block`, `None` while the component does not exist.
+/// The block's transfer deltas, in log order. `pocket` is the pocket after `block` (the
+/// `store_pocket` value). Fails when the anchor block lacks the anchor transaction, or when
+/// `block` is at or after the anchor block but `pocket` is `None`, which means the run started
+/// after the anchor block.
 fn balance_deltas(
     config: &Config,
     block: &eth::v2::Block,
     pocket: Option<&[u8]>,
 ) -> Result<Vec<BalanceDelta>> {
-    let Some(pocket) = pocket else {
+    let tracking = Tracking::of(config, block)?;
+    if tracking.is_off() {
         return Ok(vec![]);
-    };
-    let id = config.component_id();
-    let tracking = Tracking::of(config, block, true)?;
+    }
+    let pocket = pocket.ok_or_else(|| {
+        anyhow!(
+            "no pocket recorded at block {}: the run must start at the anchor block {}",
+            block.number,
+            config.creation_block
+        )
+    })?;
     let pocket_moves = pocket_sets(config, block, tracking)
         .next()
         .is_some();
+    let psm_topic = config.psm.into_word();
+    let pocket_topic = Address::from_slice(pocket).into_word();
 
-    let tokens = [config.usdc.as_slice(), config.usds.as_slice(), config.susds.as_slice()];
+    let id = config.component_id();
     let mut balance_deltas = vec![];
     for view in block.logs() {
         let log = view.log;
-        if !tokens.contains(&log.address.as_slice()) || !tracking.covers(log.ordinal) {
-            continue;
-        }
-        let holder = if log.address == config.usdc.as_slice() {
+        let holder_topic = if log.address == config.usdc.as_slice() {
             if pocket_moves {
                 continue;
             }
-            pocket
+            &pocket_topic
+        } else if log.address == config.usds.as_slice() || log.address == config.susds.as_slice() {
+            &psm_topic
         } else {
-            config.psm.as_slice()
+            continue;
         };
+        if !tracking.covers(log.ordinal) || !touches(&log.topics, holder_topic) {
+            continue;
+        }
         let Some(transfer) = Transfer::match_and_decode(log) else {
             continue;
         };
-        let Some(delta) = holder_delta(holder, transfer) else {
+        let Some(delta) = holder_delta(&holder_topic[12..], transfer) else {
             continue;
         };
         balance_deltas.push(BalanceDelta {
@@ -74,6 +84,17 @@ fn balance_deltas(
         });
     }
     Ok(balance_deltas)
+}
+
+/// Whether a log's `from` or `to` topic (topics 1 and 2 of a `Transfer`) is `holder_topic`.
+/// Checked before decoding, so the many transfers of these tokens that do not touch the holder
+/// are skipped cheaply.
+fn touches(topics: &[Vec<u8>], holder_topic: &B256) -> bool {
+    topics.get(1..3).is_some_and(|parties| {
+        parties
+            .iter()
+            .any(|topic| topic == holder_topic.as_slice())
+    })
 }
 
 /// The change `transfer` makes to `holder`'s balance, `None` when it makes none. A self-transfer
@@ -96,18 +117,21 @@ mod tests {
     use super::*;
     use crate::testing::*;
 
-    fn delta_of(delta: &BalanceDelta) -> (u64, Vec<u8>, BigInt) {
-        (delta.ord, delta.token.clone(), BigInt::from_signed_bytes_be(&delta.delta))
+    fn summary(deltas: &[BalanceDelta]) -> Vec<(u64, Vec<u8>, BigInt)> {
+        deltas
+            .iter()
+            .map(|d| (d.ord, d.token.clone(), BigInt::from_signed_bytes_be(&d.delta)))
+            .collect()
     }
 
     #[test]
-    fn creation_block_follows_transfers_from_the_anchor_transaction() {
+    fn test_anchor_block_applies_transfers_from_the_anchor_transaction() {
         let config = base_config();
         let other = [0x55; 20];
         let block = block(
             21452622,
             vec![
-                // Before the anchor: inside the seeds, so not counted.
+                // Before the anchor: inside the seeds, so not applied.
                 tx(hash(1), 2, 10, 19, vec![transfer_log(USDS, USER, PSM, 5, 11)]),
                 tx(
                     CREATION_TX,
@@ -125,9 +149,8 @@ mod tests {
             ],
         );
         let deltas = balance_deltas(&config, &block, Some(&PSM)).unwrap();
-        let got: Vec<_> = deltas.iter().map(delta_of).collect();
         assert_eq!(
-            got,
+            summary(&deltas),
             vec![
                 (21, USDC.to_vec(), BigInt::from(1_000_000)),
                 (22, SUSDS.to_vec(), BigInt::from(-7)),
@@ -137,11 +160,15 @@ mod tests {
         assert!(deltas
             .iter()
             .all(|d| d.component_id == b"0x1601843c5e9bc251a3272907010afa41fa18347e"));
-        assert_eq!(deltas[2].tx.as_ref().unwrap().index, 88);
+        let tx_indexes: Vec<u64> = deltas
+            .iter()
+            .map(|d| d.tx.as_ref().unwrap().index)
+            .collect();
+        assert_eq!(tx_indexes, vec![87, 87, 88]);
     }
 
     #[test]
-    fn usdc_follows_the_pocket_and_usds_the_psm() {
+    fn test_usdc_is_tracked_at_the_pocket_and_usds_at_the_psm() {
         let config = base_config();
         let block = block(
             30_000_000,
@@ -155,22 +182,20 @@ mod tests {
                     transfer_log(USDC, USER, PSM, 100, 1),
                     transfer_log(USDC, NEW_POCKET, USER, 40, 2),
                     transfer_log(USDS, USER, PSM, 8, 3),
+                    // USDS at the pocket is not inventory.
+                    transfer_log(USDS, USER, NEW_POCKET, 6, 4),
                 ],
             )],
         );
-        let got: Vec<_> = balance_deltas(&config, &block, Some(&NEW_POCKET))
-            .unwrap()
-            .iter()
-            .map(delta_of)
-            .collect();
+        let deltas = balance_deltas(&config, &block, Some(&NEW_POCKET)).unwrap();
         assert_eq!(
-            got,
+            summary(&deltas),
             vec![(2, USDC.to_vec(), BigInt::from(-40)), (3, USDS.to_vec(), BigInt::from(8))]
         );
     }
 
     #[test]
-    fn block_moving_the_pocket_leaves_usdc_to_the_snapshot() {
+    fn test_block_moving_the_pocket_has_no_usdc_deltas() {
         let config = base_config();
         let block = block(
             30_000_000,
@@ -189,16 +214,12 @@ mod tests {
                 ),
             ],
         );
-        let got: Vec<_> = balance_deltas(&config, &block, Some(&NEW_POCKET))
-            .unwrap()
-            .iter()
-            .map(delta_of)
-            .collect();
-        assert_eq!(got, vec![(13, USDS.to_vec(), BigInt::from(-2))]);
+        let deltas = balance_deltas(&config, &block, Some(&NEW_POCKET)).unwrap();
+        assert_eq!(summary(&deltas), vec![(13, USDS.to_vec(), BigInt::from(-2))]);
     }
 
     #[test]
-    fn nothing_before_the_component_exists() {
+    fn test_blocks_before_the_anchor_have_no_deltas() {
         let config = base_config();
         let block =
             block(21452621, vec![tx(hash(6), 0, 0, 9, vec![transfer_log(USDS, USER, PSM, 5, 1)])]);
@@ -207,22 +228,47 @@ mod tests {
             .is_empty());
     }
 
-    const HOLDER: [u8; 20] = [0x16; 20];
-
-    fn transfer(from: [u8; 20], to: [u8; 20], value: i64) -> Transfer {
-        Transfer { from: from.to_vec(), to: to.to_vec(), value: BigInt::from(value) }
+    #[test]
+    fn test_missing_pocket_after_the_anchor_is_an_error() {
+        let config = base_config();
+        let err = balance_deltas(&config, &block(21452700, vec![]), None).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "no pocket recorded at block 21452700: the run must start at the anchor block 21452622"
+        );
     }
 
     #[test]
-    fn transfer_in_credits_and_out_debits_the_holder() {
-        assert_eq!(holder_delta(&HOLDER, transfer(USER, HOLDER, 1000)), Some(BigInt::from(1000)));
-        assert_eq!(holder_delta(&HOLDER, transfer(HOLDER, USER, 42)), Some(BigInt::from(-42)));
+    fn test_touches_matches_from_or_to_only() {
+        let holder = Address::from(PSM).into_word();
+        let from_holder = transfer_log(USDS, PSM, USER, 1, 0);
+        let to_holder = transfer_log(USDS, USER, PSM, 1, 0);
+        let unrelated = transfer_log(USDS, USER, NEW_POCKET, 1, 0);
+        assert!(touches(&from_holder.topics, &holder));
+        assert!(touches(&to_holder.topics, &holder));
+        assert!(!touches(&unrelated.topics, &holder));
+        // A log with too few topics is no transfer of the holder's.
+        assert!(!touches(&from_holder.topics[..2], &holder));
     }
 
     #[test]
-    fn self_unrelated_and_zero_transfers_change_nothing() {
-        assert_eq!(holder_delta(&HOLDER, transfer(HOLDER, HOLDER, 1000)), None);
-        assert_eq!(holder_delta(&HOLDER, transfer(USER, [0x08; 20], 1000)), None);
-        assert_eq!(holder_delta(&HOLDER, transfer(USER, HOLDER, 0)), None);
+    fn test_holder_delta_credits_a_transfer_in() {
+        let transfer = Transfer::match_and_decode(transfer_log(USDS, USER, PSM, 1000, 0)).unwrap();
+        assert_eq!(holder_delta(&PSM, transfer), Some(BigInt::from(1000)));
+    }
+
+    #[test]
+    fn test_holder_delta_debits_a_transfer_out() {
+        let transfer = Transfer::match_and_decode(transfer_log(USDS, PSM, USER, 42, 0)).unwrap();
+        assert_eq!(holder_delta(&PSM, transfer), Some(BigInt::from(-42)));
+    }
+
+    #[test]
+    fn test_holder_delta_ignores_transfers_that_change_nothing() {
+        for (from, to, value) in [(PSM, PSM, 1000), (USER, NEW_POCKET, 1000), (USER, PSM, 0)] {
+            let transfer =
+                Transfer::match_and_decode(transfer_log(USDS, from, to, value, 0)).unwrap();
+            assert_eq!(holder_delta(&PSM, transfer), None, "{from:?} -> {to:?}: {value}");
+        }
     }
 }
