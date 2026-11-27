@@ -1,5 +1,6 @@
 //! Fixture builders shared by the modules' tests: the production params and blocks made of
-//! transactions carrying raw logs, encoded as the chain emits them.
+//! transactions carrying raw logs, encoded as the chain emits them. The unprefixed address and
+//! transaction constants are Base's, matching `BASE_PARAMS`.
 
 use alloy_primitives::{Address, B256, U256};
 use substreams::hex;
@@ -7,7 +8,7 @@ use substreams_ethereum::pb::eth::v2::{Block, Log, TransactionReceipt, Transacti
 
 use crate::config::Config;
 
-/// The params of `base-spark-psm3.yaml`.
+/// The params of `base-spark-psm3.yaml` (a test in `config.rs` compares them).
 pub(crate) const BASE_PARAMS: &str = "psm=0x1601843c5e9bc251a3272907010afa41fa18347e&\
     oracle=0x65d946e533748a998b1f0e430803e39a6388f7a1&\
     usdc=0x833589fcd6edb6e08f4c7c32d4f71b54bda02913&\
@@ -21,7 +22,7 @@ pub(crate) const BASE_PARAMS: &str = "psm=0x1601843c5e9bc251a3272907010afa41fa18
     rho=1729514699&\
     usdc_balance=0&usds_balance=0&susds_balance=0";
 
-/// The params of `arbitrum-spark-psm3.yaml`.
+/// The params of `arbitrum-spark-psm3.yaml` (a test in `config.rs` compares them).
 pub(crate) const ARBITRUM_PARAMS: &str = "psm=0x2b05f8e1cacc6974fd79a673a341fe1f58d27266&\
     oracle=0xee2816c1e1eed14d444552654ed3027abc033a36&\
     usdc=0xaf88d065e77c8cc2239327c5edb3a432268e5831&\
@@ -59,6 +60,28 @@ fn uint_word(value: u128) -> Vec<u8> {
     U256::from(value)
         .to_be_bytes::<32>()
         .to_vec()
+}
+
+/// ERC-20 `Approval(address indexed owner, address indexed spender, uint256 value)`. The topic
+/// is `cast keccak "Approval(address,address,uint256)"`.
+pub(crate) fn approval_log(
+    token: [u8; 20],
+    owner: [u8; 20],
+    spender: [u8; 20],
+    value: u128,
+    ordinal: u64,
+) -> Log {
+    Log {
+        address: token.to_vec(),
+        topics: vec![
+            hex!("8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925").to_vec(),
+            address_topic(owner),
+            address_topic(spender),
+        ],
+        data: uint_word(value),
+        ordinal,
+        ..Default::default()
+    }
 }
 
 /// ERC-20 `Transfer(address indexed from, address indexed to, uint256 value)`.
@@ -140,10 +163,6 @@ pub(crate) fn tx(
 
 pub(crate) fn block(number: u64, txs: Vec<TransactionTrace>) -> Block {
     Block { number, transaction_traces: txs, ..Default::default() }
-}
-
-pub(crate) fn address(bytes: [u8; 20]) -> Address {
-    Address::from(bytes)
 }
 
 pub(crate) fn hash(byte: u8) -> [u8; 32] {

@@ -2,16 +2,19 @@
 
 Indexes Spark's PSM3 as protocol system `spark_psm3`. PSM3 is a feeless, fixed-rate swap venue
 between USDC, USDS and sUSDS that holds its own inventory. USDC and USDS trade 1:1 after decimal
-rescaling. Legs with sUSDS are priced by the PSM's rate provider, an SSRAuthOracle. The oracle
+rescaling. The PSM prices legs with sUSDS through its rate provider, an SSRAuthOracle. The oracle
 extrapolates `chi` from `(ssr, chi, rho)` to the block timestamp.
 
-| Manifest | Chain |
-|---|---|
-| `base-spark-psm3.yaml` | Base |
-| `arbitrum-spark-psm3.yaml` | Arbitrum |
-| `test-base-spark-psm3.yaml`, `test-arbitrum-spark-psm3.yaml` | test-only (see Anchors); not published |
+| Manifest | Chain | Integration test |
+|---|---|---|
+| `base-spark-psm3.yaml` | Base | — |
+| `arbitrum-spark-psm3.yaml` | Arbitrum | — |
+| `test-base-spark-psm3.yaml` | Base, test-only (see Anchors) | `integration_test_base_spark_psm3.tycho.yaml` |
+| `test-arbitrum-spark-psm3.yaml` | Arbitrum, test-only | `integration_test_arbitrum_spark_psm3.tycho.yaml` |
 
-Each manifest's params hold its PSM, oracle and token addresses, its anchor and its seeds.
+Each manifest's params hold its PSM, oracle and token addresses, its anchor and its seeds. The
+test runner reaches the package through the clone names `base-spark-psm3` and
+`arbitrum-spark-psm3`, so their chain prefixes select the chain.
 
 ## Component
 
@@ -19,10 +22,9 @@ Each manifest creates one component from its params, with no factory:
 
 - The id is the PSM's lowercase address.
 - The tokens are `[USDC, USDS, sUSDS]`, in that order. Tycho stores the order
-  (`crates/tycho-storage/migrations/2026-02-18_pc_token_ordering`), and the simulation reads the
+  (`crates/tycho-storage/migrations/2026-02-18_pc_token_ordering`), so a simulation may read the
   tokens by position.
-- The implementation type is `Custom` and the financial type `Swap`, the type the indexer
-  registers for every protocol type of an extractor.
+- The implementation type is `Custom` and the financial type `Swap`.
 
 The PSM is not a proxy. Its tokens and rate provider are immutables.
 
@@ -31,14 +33,17 @@ State attributes:
 - `ssr` (ray per second), `chi` (ray) and `rho` (seconds) hold the oracle's `SUSDSData`, as
   minimal big-endian unsigned integers. The oracle emits the whole struct in every
   `SetSUSDSData((uint96,uint120,uint40))`, and the package updates all three attributes from
-  each event. The oracle's `setSUSDSData` is the only writer of the struct. It accepts an
-  unchanged `rho`, and the package emits such a re-set like any other update. The oracle's
-  deployer revoked its own `DEFAULT_ADMIN_ROLE` at deployment (`RoleRevoked` at Base block
-  20237206 and Arbitrum block 302345226), so the `DATA_PROVIDER_ROLE` holder cannot change.
+  each event.
+- The oracle's `setSUSDSData` is the only writer of the struct. It accepts an unchanged `rho`, and
+  the package emits such a re-set like any other update.
+- The oracle's deployer revoked its own `DEFAULT_ADMIN_ROLE` at deployment (`RoleRevoked` at Base
+  block 20237206 and Arbitrum block 302345226). So the `DATA_PROVIDER_ROLE` holder cannot change.
 - `pocket` (20-byte address) holds the PSM's `pocket()`, the holder of its USDC. `PocketSet` updates
-  it, and `setPocket` is its only writer after the constructor. The simulation reads it: while
-  the pocket is not the PSM, USDC payouts use `transferFrom(pocket)`, bounded by an allowance the
-  package does not index, so the simulation flags or refuses USDC-out directions.
+  it, and `setPocket` is its only writer after the constructor.
+- While the pocket is not the PSM, the PSM pays USDC with `transferFrom(pocket)`. That payout is
+  bounded by the pocket's allowance to the PSM, which the package does not index. A simulation
+  must therefore not quote USDC-out directions at the USDC balance alone while `pocket` differs
+  from the component id.
 
 ## Balances
 
@@ -67,10 +72,13 @@ block: a transfer touching the PSM or pocket, an oracle log or a PSM log.
 
 - The production manifests anchor at the PSM's deployment transaction. Before it, the PSM holds
   no tokens and is its own pocket.
-- A range test starts indexing at its start block. The test manifests therefore anchor at a
-  transaction in their test range's first block, with the state of the block before as seeds.
+- A range test sets every module's `initialBlock` to its start block. The test manifests
+  therefore anchor at a transaction in their test range's first block, with the state of the
+  block before as seeds.
 
-A run that starts after its manifest's anchor block fails in `map_balance_deltas`.
+A request that starts later than `initialBlock` works, since Substreams builds the stores from
+`initialBlock`. When `initialBlock` itself is past the anchor block, `store_pocket` never sees the
+anchor, and `map_balance_deltas` fails.
 
 ## Module graph
 
@@ -84,14 +92,20 @@ The file prefix is the module's depth in the graph.
 - `4_map_protocol_changes`: the component and its attributes, the oracle and pocket updates, and
   the absolute balances per transaction.
 
-`build.rs` generates `src/abi/` from `abi/` when a file is missing. It replaces Abigen's
-`.as_ref()` topic comparison with `.as_slice()`, because `alloy-primitives` makes `.as_ref()`
-ambiguous.
+`build.rs` generates `src/abi/` from `abi/` when a file is missing, and patches the output (see
+`build.rs`).
+
+## Release
+
+The directory name names no chain, so `release.sh` cannot infer a manifest from it. Release each
+chain with its manifest name as `config_file`: `base-spark-psm3` and `arbitrum-spark-psm3`. Never
+release the `test-*` manifests.
 
 ## Known limitations
 
-- While the pocket is not the PSM, the USDC balance can overstate what the PSM can pay out, since
-  the pocket's allowance to the PSM is not indexed.
+- While the pocket is not the PSM, the USDC balance can overstate what the PSM can pay out. The
+  package does not index the pocket's allowance to the PSM.
 - The `PocketSet` read needs eth_call support on the chain's Substreams endpoint.
-- A USDC blacklisting of the PSM or pocket halts every USDC leg and is not indexed. The PSM has no
-  pause, fee or upgrade path.
+- The package does not index USDC's own controls. A USDC blacklisting of the PSM or pocket, or a
+  USDC-wide pause (`whenNotPaused` on `transfer` and `transferFrom`), halts every USDC leg.
+- The PSM has no pause, fee or upgrade path.

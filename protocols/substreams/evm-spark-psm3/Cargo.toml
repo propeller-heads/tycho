@@ -22,3 +22,6 @@ tycho-substreams = "0.8.2"
 [build-dependencies]
 anyhow = "1"
 substreams-ethereum = "0.9.9"
+
+[dev-dependencies]
+rstest = "0.24.0"

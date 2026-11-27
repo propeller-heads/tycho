@@ -5,8 +5,10 @@ use substreams_ethereum::pb::eth;
 use tycho_substreams::{abi::erc20::functions::BalanceOf, prelude::*};
 
 use crate::{
-    config::{u256_to_bigint, Config, Tracking},
-    modules::store_pocket::pocket_sets,
+    abi::psm3::events::PocketSet,
+    config::Config,
+    encoding::u256_to_bigint,
+    tracking::{tracked_events, Tracking},
 };
 
 /// The component's balances known as absolute values. Each `BalanceDelta.delta` holds the balance
@@ -48,7 +50,7 @@ fn absolute_balances(
             balances.push(balance(anchor.begin_ordinal, anchor, token, u256_to_bigint(seed)));
         }
     }
-    if let Some((view, event)) = pocket_sets(config, block, tracking).last() {
+    if let Some((view, event)) = tracked_events::<PocketSet>(block, &config.psm, tracking).last() {
         let usdc = usdc_of(config, &event.new_pocket);
         balances.push(balance(view.log.ordinal, view.receipt.transaction, &config.usdc, usdc));
     }
@@ -65,12 +67,14 @@ fn usdc_balance_of(config: &Config, owner: &[u8]) -> BigInt {
 
 #[cfg(test)]
 mod tests {
+    use alloy_primitives::U256;
+
     use super::*;
     use crate::testing::*;
 
-    fn snapshot(config: &Config, owner: &[u8]) -> BigInt {
-        assert_eq!(owner, NEW_POCKET, "the snapshot reads the new pocket");
-        assert_eq!(config.usdc, address(USDC));
+    fn fake_usdc_of(config: &Config, owner: &[u8]) -> BigInt {
+        assert_eq!(owner, NEW_POCKET, "usdc_of reads the new pocket");
+        assert_eq!(config.usdc, Address::from(USDC));
         BigInt::from(123_456)
     }
 
@@ -91,18 +95,20 @@ mod tests {
     #[test]
     fn test_anchor_transaction_carries_the_seeds() {
         let mut config = base_config();
-        config.usds_balance = alloy_primitives::U256::from(43_812_041u64);
-        let block = block(
+        config.usdc_balance = U256::from(11u64);
+        config.usds_balance = U256::from(22u64);
+        config.susds_balance = U256::from(33u64);
+        let creation = block(
             21452622,
             vec![tx(hash(1), 2, 10, 19, vec![]), tx(CREATION_TX, 87, 20, 39, vec![])],
         );
-        let balances = absolute_balances(&config, &block, snapshot).unwrap();
+        let balances = absolute_balances(&config, &creation, fake_usdc_of).unwrap();
         assert_eq!(
             summary(&balances),
             vec![
-                (20, USDC.to_vec(), BigInt::from(0), 87),
-                (20, USDS.to_vec(), BigInt::from(43_812_041), 87),
-                (20, SUSDS.to_vec(), BigInt::from(0), 87),
+                (20, USDC.to_vec(), BigInt::from(11), 87),
+                (20, USDS.to_vec(), BigInt::from(22), 87),
+                (20, SUSDS.to_vec(), BigInt::from(33), 87),
             ]
         );
     }
@@ -111,14 +117,14 @@ mod tests {
     fn test_last_pocket_set_sets_the_new_pockets_usdc() {
         let config = base_config();
         let middle = [0x33; 20];
-        let block = block(
+        let later = block(
             30_000_000,
             vec![
                 tx(hash(2), 0, 0, 9, vec![pocket_set_log(PSM, middle, 900, 4)]),
                 tx(hash(3), 5, 10, 19, vec![pocket_set_log(middle, NEW_POCKET, 900, 12)]),
             ],
         );
-        let balances = absolute_balances(&config, &block, snapshot).unwrap();
+        let balances = absolute_balances(&config, &later, fake_usdc_of).unwrap();
         assert_eq!(summary(&balances), vec![(12, USDC.to_vec(), BigInt::from(123_456), 5)]);
     }
 
@@ -127,8 +133,8 @@ mod tests {
         let config = base_config();
         let mut forged = pocket_set_log(PSM, NEW_POCKET, 900, 4);
         forged.address = USER.to_vec();
-        let block = block(30_000_000, vec![tx(hash(2), 0, 0, 9, vec![forged])]);
-        assert!(absolute_balances(&config, &block, snapshot)
+        let later = block(30_000_000, vec![tx(hash(2), 0, 0, 9, vec![forged])]);
+        assert!(absolute_balances(&config, &later, fake_usdc_of)
             .unwrap()
             .is_empty());
     }
@@ -136,11 +142,11 @@ mod tests {
     #[test]
     fn test_blocks_before_the_anchor_have_no_balances() {
         let config = base_config();
-        let block = block(
+        let earlier = block(
             21452621,
             vec![tx(hash(2), 0, 0, 9, vec![pocket_set_log(PSM, NEW_POCKET, 9, 4)])],
         );
-        assert!(absolute_balances(&config, &block, snapshot)
+        assert!(absolute_balances(&config, &earlier, fake_usdc_of)
             .unwrap()
             .is_empty());
     }

@@ -3,13 +3,15 @@ use std::{collections::HashMap, str::FromStr};
 use anyhow::{anyhow, Context, Result};
 use itertools::Itertools;
 use substreams::{pb::substreams::StoreDeltas, scalar::BigInt};
-use substreams_ethereum::{pb::eth, Event};
+use substreams_ethereum::pb::eth;
 use tycho_substreams::prelude::*;
 
 use crate::{
-    abi::ssr_oracle::events::SetSusdsData,
-    config::{u256_to_bigint, uint_bytes, Config, Tracking},
-    modules::{store_component_balances::parse_balance_key, store_pocket::pocket_sets},
+    abi::{psm3::events::PocketSet, ssr_oracle::events::SetSusdsData},
+    config::Config,
+    encoding::{u256_to_bigint, uint_bytes},
+    modules::store_component_balances::parse_balance_key,
+    tracking::{tracked_events, Tracking},
 };
 
 /// The block's `BlockChanges`: the component with its seeded attributes, the oracle and pocket
@@ -62,22 +64,16 @@ fn protocol_changes(
                 [&config.ssr, &config.chi, &config.rho].map(u256_to_bigint),
                 ChangeType::Creation,
             );
-            attributes.push(attribute("pocket", config.pocket.to_vec(), ChangeType::Creation));
+            attributes.push(pocket_attribute(config.pocket.to_vec(), ChangeType::Creation));
             b.add_entity_change(&EntityChanges { component_id: component.id, attributes });
         }
     }
 
     let tracking = Tracking::of(config, block)?;
     let id = config.component_id();
-    for view in block.logs() {
-        let log = view.log;
-        if log.address != config.oracle.as_slice() || !tracking.covers(log.ordinal) {
-            continue;
-        }
-        let Some(SetSusdsData { next_data: (ssr, chi, rho) }) = SetSusdsData::match_and_decode(log)
-        else {
-            continue;
-        };
+    for (view, SetSusdsData { next_data: (ssr, chi, rho) }) in
+        tracked_events::<SetSusdsData>(block, &config.oracle, tracking)
+    {
         builder(&mut builders, &view.receipt.transaction.into()).add_entity_change(
             &EntityChanges {
                 component_id: id.clone(),
@@ -85,11 +81,11 @@ fn protocol_changes(
             },
         );
     }
-    for (view, event) in pocket_sets(config, block, tracking) {
+    for (view, event) in tracked_events::<PocketSet>(block, &config.psm, tracking) {
         builder(&mut builders, &view.receipt.transaction.into()).add_entity_change(
             &EntityChanges {
                 component_id: id.clone(),
-                attributes: vec![attribute("pocket", event.new_pocket, ChangeType::Update)],
+                attributes: vec![pocket_attribute(event.new_pocket, ChangeType::Update)],
             },
         );
     }
@@ -120,10 +116,10 @@ fn protocol_changes(
 }
 
 /// The balance a `store_component_balances` delta leaves. `store_value` is the `set_sum` store's
-/// `<set|sum>:<decimal>`. A negative balance means a transfer the package missed; it is emitted
-/// as zero, as `tycho_substreams::balances::aggregate_balances_changes` does, and logged. Fails
-/// when the value is not UTF-8, has no `:`, or its amount is not a decimal integer, or when
-/// [`parse_balance_key`] fails on the key.
+/// `<set|sum>:<decimal>`. A negative balance means a transfer the package missed. This function
+/// emits it as zero, as `tycho_substreams::balances::aggregate_balances_changes` does, and logs
+/// it. Fails when the value is not UTF-8, has no `:`, or its amount is not a decimal integer, or
+/// when [`parse_balance_key`] fails on the key.
 fn balance_change(store_key: &str, store_value: &[u8]) -> Result<BalanceChange> {
     let value = std::str::from_utf8(store_value)
         .map_err(|_not_utf8| anyhow!("balance store value of {store_key} is not UTF-8"))?;
@@ -156,6 +152,11 @@ fn oracle_attributes([ssr, chi, rho]: [BigInt; 3], change: ChangeType) -> Vec<At
     ]
 }
 
+/// The PSM's pocket address as the `pocket` attribute.
+fn pocket_attribute(pocket: Vec<u8>, change: ChangeType) -> Attribute {
+    attribute("pocket", pocket, change)
+}
+
 fn builder<'a>(
     builders: &'a mut HashMap<u64, TransactionChangesBuilder>,
     tx: &Transaction,
@@ -171,6 +172,7 @@ fn attribute(name: &str, value: Vec<u8>, change: ChangeType) -> Attribute {
 
 #[cfg(test)]
 mod tests {
+    use rstest::rstest;
     use substreams::{hex, pb::substreams::StoreDelta};
 
     use super::*;
@@ -226,18 +228,18 @@ mod tests {
     #[test]
     fn test_creation_emits_the_component_with_its_seeds() {
         let config = base_config();
-        let block = block(21452622, vec![tx(CREATION_TX, 87, 20, 39, vec![])]);
+        let creation = block(21452622, vec![tx(CREATION_TX, 87, 20, 39, vec![])]);
         let store = StoreDeltas {
             deltas: vec![
-                store_delta(20, USDC, "set:0"),
-                store_delta(20, USDS, "set:0"),
-                store_delta(20, SUSDS, "set:0"),
+                store_delta(20, USDC, "set:11"),
+                store_delta(20, USDS, "set:22"),
+                store_delta(20, SUSDS, "set:33"),
             ],
         };
         let anchor = Some(Transaction { index: 87, ..Default::default() });
         let changes = protocol_changes(
             &config,
-            &block,
+            &creation,
             created_psm(anchor),
             store,
             [entry(20, 87)].into_iter(),
@@ -246,41 +248,45 @@ mod tests {
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].component_changes.len(), 1);
         assert_eq!(changes[0].component_changes[0].id, ID);
-        let creation = ChangeType::Creation as i32;
+        let creation_change = ChangeType::Creation as i32;
         // Seeds: 1000000001996917783620820123 = 0x033b2e3cbb86fa61ca611c9b,
         // 1005758693910085918655622446 = 0x033ff1b00bf2e3689501ad2e, 1729514699 = 0x67164ccb.
         assert_eq!(
             attributes(&changes[0]),
             vec![
-                ("chi".into(), hex!("033ff1b00bf2e3689501ad2e").to_vec(), creation),
-                ("pocket".into(), PSM.to_vec(), creation),
-                ("rho".into(), hex!("67164ccb").to_vec(), creation),
-                ("ssr".into(), hex!("033b2e3cbb86fa61ca611c9b").to_vec(), creation),
+                ("chi".into(), hex!("033ff1b00bf2e3689501ad2e").to_vec(), creation_change),
+                ("pocket".into(), PSM.to_vec(), creation_change),
+                ("rho".into(), hex!("67164ccb").to_vec(), creation_change),
+                ("ssr".into(), hex!("033b2e3cbb86fa61ca611c9b").to_vec(), creation_change),
             ]
         );
-        let mut expected =
-            vec![(USDC.to_vec(), vec![0]), (USDS.to_vec(), vec![0]), (SUSDS.to_vec(), vec![0])];
-        expected.sort();
+        let expected: Vec<_> =
+            vec![(USDC.to_vec(), vec![11]), (USDS.to_vec(), vec![22]), (SUSDS.to_vec(), vec![33])]
+                .into_iter()
+                .sorted()
+                .collect();
         assert_eq!(balances(&changes[0]), expected);
     }
 
     #[test]
     fn test_oracle_update_sets_the_whole_triple() {
         let config = base_config();
-        // The SetSUSDSData of Base tx 0x551fdd26…d689d (block 28017850), as logged on chain.
-        let mut log = set_susds_data_log(ORACLE, 0, 0, 0, 5);
-        log.data = [
-            hex!("0000000000000000000000000000000000000000033b2e3cb32f424693241a53"),
-            hex!("00000000000000000000000000000000000000000360544526a5928bbf482d63"),
-            hex!("0000000000000000000000000000000000000000000000000000000067e16583"),
-        ]
-        .concat();
+        // The SetSUSDSData of Base tx 0x551fdd26…d689d (block 28017850). Its fields equal
+        // getSUSDSData() at that block: 1000000001395766281313196627,
+        // 1044909862541734816608955747 and 1742824835.
+        let log = set_susds_data_log(
+            ORACLE,
+            0x033b2e3cb32f424693241a53,
+            0x0360544526a5928bbf482d63,
+            0x67e16583,
+            5,
+        );
         // The same event from another contract is not the oracle's.
         let forged = set_susds_data_log(USER, 1, 2, 3, 6);
-        let block = block(28017850, vec![tx(hash(9), 4, 0, 9, vec![log, forged])]);
+        let update = block(28017850, vec![tx(hash(9), 4, 0, 9, vec![log, forged])]);
         let changes = protocol_changes(
             &config,
-            &block,
+            &update,
             Default::default(),
             Default::default(),
             std::iter::empty(),
@@ -288,15 +294,13 @@ mod tests {
         .unwrap();
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].tx.as_ref().unwrap().index, 4);
-        let update = ChangeType::Update as i32;
-        // getSUSDSData() at block 28017850: (1000000001395766281313196627,
-        // 1044909862541734816608955747, 1742824835).
+        let update_change = ChangeType::Update as i32;
         assert_eq!(
             attributes(&changes[0]),
             vec![
-                ("chi".into(), hex!("0360544526a5928bbf482d63").to_vec(), update),
-                ("rho".into(), hex!("67e16583").to_vec(), update),
-                ("ssr".into(), hex!("033b2e3cb32f424693241a53").to_vec(), update),
+                ("chi".into(), hex!("0360544526a5928bbf482d63").to_vec(), update_change),
+                ("rho".into(), hex!("67e16583").to_vec(), update_change),
+                ("ssr".into(), hex!("033b2e3cb32f424693241a53").to_vec(), update_change),
             ]
         );
     }
@@ -304,14 +308,14 @@ mod tests {
     #[test]
     fn test_pocket_set_updates_the_pocket_attribute() {
         let config = base_config();
-        let block = block(
+        let later = block(
             30_000_000,
             vec![tx(hash(5), 1, 10, 19, vec![pocket_set_log(PSM, NEW_POCKET, 900, 12)])],
         );
         let store = StoreDeltas { deltas: vec![store_delta(12, USDC, "set:123456")] };
         let changes = protocol_changes(
             &config,
-            &block,
+            &later,
             Default::default(),
             store,
             [entry(12, 1)].into_iter(),
@@ -329,7 +333,7 @@ mod tests {
     #[test]
     fn test_events_before_the_anchor_are_ignored() {
         let config = base_config();
-        let block = block(
+        let earlier = block(
             21452621,
             vec![tx(
                 hash(5),
@@ -344,7 +348,7 @@ mod tests {
         );
         let changes = protocol_changes(
             &config,
-            &block,
+            &earlier,
             Default::default(),
             Default::default(),
             std::iter::empty(),
@@ -356,10 +360,10 @@ mod tests {
     #[test]
     fn test_component_without_transaction_is_an_error() {
         let config = base_config();
-        let block = block(21452622, vec![tx(CREATION_TX, 87, 20, 39, vec![])]);
+        let creation = block(21452622, vec![tx(CREATION_TX, 87, 20, 39, vec![])]);
         let err = protocol_changes(
             &config,
-            &block,
+            &creation,
             created_psm(None),
             Default::default(),
             std::iter::empty(),
@@ -382,7 +386,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(
             err.to_string(),
-            format!("no balance entry at ordinal 12 for {ID}:{}", hex::encode(USDC))
+            format!("no balance entry at ordinal 12 for {}", balance_key(ID, &USDC))
         );
     }
 
@@ -407,27 +411,28 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_balance_change_rejects_malformed_values() {
+    #[rstest]
+    #[case::no_policy(b"1000".as_slice(), "balance store value 1000 has no `:` after its policy")]
+    #[case::not_decimal(
+        b"set:abc".as_slice(),
+        "balance store value set:abc: amount is not a decimal integer"
+    )]
+    #[case::not_utf8(
+        [0xff].as_slice(),
+        "balance store value of 0x1601843c5e9bc251a3272907010afa41fa18347e:820c137fa70c8691f0e44dc420a5e53c168921dc is not UTF-8"
+    )]
+    fn test_balance_change_rejects_malformed_values(#[case] value: &[u8], #[case] expected: &str) {
         let key = balance_key(ID, &USDS);
         assert_eq!(
-            balance_change(&key, b"1000")
+            balance_change(&key, value)
                 .unwrap_err()
                 .to_string(),
-            "balance store value 1000 has no `:` after its policy"
+            expected
         );
-        assert_eq!(
-            balance_change(&key, b"set:abc")
-                .unwrap_err()
-                .to_string(),
-            "balance store value set:abc: amount is not a decimal integer"
-        );
-        assert_eq!(
-            balance_change(&key, &[0xff])
-                .unwrap_err()
-                .to_string(),
-            format!("balance store value of {key} is not UTF-8")
-        );
+    }
+
+    #[test]
+    fn test_balance_change_rejects_a_malformed_key() {
         assert_eq!(
             balance_change(ID, b"set:1")
                 .unwrap_err()
