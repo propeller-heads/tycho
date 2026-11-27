@@ -1,8 +1,8 @@
 use alloy_primitives::U256;
 use substreams::scalar::BigInt;
 
-/// An unsigned integer as minimal big-endian bytes (`[0]` for zero). Every integer attribute and
-/// balance the package emits uses this encoding.
+/// An unsigned integer as minimal big-endian bytes (`[0]` for zero), the encoding of the integer
+/// attributes and of `BalanceChange.balance`.
 pub(crate) fn uint_bytes(value: &BigInt) -> Vec<u8> {
     value.to_bytes_be().1
 }

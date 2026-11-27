@@ -9,6 +9,8 @@ use crate::{
 };
 
 /// The PSM's pocket, the holder of its USDC, as the 20-byte address keyed by component id.
+/// Panics when the params do not parse or the anchor block lacks the anchor transaction: a store
+/// handler cannot return an error.
 #[substreams::handlers::store]
 pub fn store_pocket(params: String, block: eth::v2::Block, store: StoreSetRaw) {
     let config = Config::parse(&params).expect("valid params");
@@ -25,7 +27,7 @@ pub fn store_pocket(params: String, block: eth::v2::Block, store: StoreSetRaw) {
 fn pocket_writes(config: &Config, block: &eth::v2::Block) -> Result<Vec<(u64, Vec<u8>)>> {
     let tracking = Tracking::of(config, block)?;
     let mut writes = vec![];
-    if let Tracking::From(anchor) = tracking {
+    if let Tracking::AnchorBlock(anchor) = tracking {
         writes.push((anchor.begin_ordinal, config.pocket.to_vec()));
     }
     for (view, event) in tracked_events::<PocketSet>(block, &config.psm, tracking) {
@@ -57,8 +59,7 @@ mod tests {
     fn test_each_pocket_set_writes_its_new_pocket() {
         let config = base_config();
         let middle = [0x33; 20];
-        let mut forged = pocket_set_log(PSM, USER, 1, 5);
-        forged.address = USER.to_vec();
+        let forged = pocket_set_log_from(USER, PSM, USER, 1, 5);
         let later = block(
             30_000_000,
             vec![

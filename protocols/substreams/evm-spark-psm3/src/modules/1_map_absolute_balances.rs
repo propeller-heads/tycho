@@ -13,7 +13,7 @@ use crate::{
 
 /// The component's balances known as absolute values. Each `BalanceDelta.delta` holds the balance
 /// itself, which `store_component_balances` sets rather than adds. Readme.md, Balances, gives the
-/// model.
+/// model. Panics when the eth_call for a new pocket's USDC fails.
 #[substreams::handlers::map]
 pub fn map_absolute_balances(params: String, block: eth::v2::Block) -> Result<BlockBalanceDeltas> {
     let config = Config::parse(&params)?;
@@ -41,7 +41,7 @@ fn absolute_balances(
         };
 
     let mut balances = vec![];
-    if let Tracking::From(anchor) = tracking {
+    if let Tracking::AnchorBlock(anchor) = tracking {
         for (token, seed) in [
             (&config.usdc, &config.usdc_balance),
             (&config.usds, &config.usds_balance),
@@ -68,6 +68,8 @@ fn usdc_balance_of(config: &Config, owner: &[u8]) -> BigInt {
 #[cfg(test)]
 mod tests {
     use alloy_primitives::U256;
+    use rstest::rstest;
+    use substreams_ethereum::pb::eth::v2::Log;
 
     use super::*;
     use crate::testing::*;
@@ -78,10 +80,12 @@ mod tests {
         BigInt::from(123_456)
     }
 
+    /// Each balance as `(ord, token, amount, tx index)`, after checking it is the Base PSM's.
     fn summary(balances: &[BalanceDelta]) -> Vec<(u64, Vec<u8>, BigInt, u64)> {
         balances
             .iter()
             .map(|b| {
+                assert_eq!(b.component_id, b"0x1601843c5e9bc251a3272907010afa41fa18347e");
                 (
                     b.ord,
                     b.token.clone(),
@@ -128,25 +132,16 @@ mod tests {
         assert_eq!(summary(&balances), vec![(12, USDC.to_vec(), BigInt::from(123_456), 5)]);
     }
 
-    #[test]
-    fn test_pocket_set_from_another_contract_is_ignored() {
+    #[rstest]
+    #[case::pocket_set_from_another_contract(
+        30_000_000,
+        pocket_set_log_from(USER, PSM, NEW_POCKET, 900, 4)
+    )]
+    #[case::pocket_set_before_the_anchor(21452621, pocket_set_log(PSM, NEW_POCKET, 9, 4))]
+    fn test_untracked_pocket_set_sets_no_balance(#[case] number: u64, #[case] log: Log) {
         let config = base_config();
-        let mut forged = pocket_set_log(PSM, NEW_POCKET, 900, 4);
-        forged.address = USER.to_vec();
-        let later = block(30_000_000, vec![tx(hash(2), 0, 0, 9, vec![forged])]);
-        assert!(absolute_balances(&config, &later, fake_usdc_of)
-            .unwrap()
-            .is_empty());
-    }
-
-    #[test]
-    fn test_blocks_before_the_anchor_have_no_balances() {
-        let config = base_config();
-        let earlier = block(
-            21452621,
-            vec![tx(hash(2), 0, 0, 9, vec![pocket_set_log(PSM, NEW_POCKET, 9, 4)])],
-        );
-        assert!(absolute_balances(&config, &earlier, fake_usdc_of)
+        let input = block(number, vec![tx(hash(2), 0, 0, 9, vec![log])]);
+        assert!(absolute_balances(&config, &input, fake_usdc_of)
             .unwrap()
             .is_empty());
     }

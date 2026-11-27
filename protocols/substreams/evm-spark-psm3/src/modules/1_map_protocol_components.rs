@@ -18,7 +18,7 @@ fn protocol_components(
     config: &Config,
     block: &eth::v2::Block,
 ) -> Result<BlockTransactionProtocolComponents> {
-    let Tracking::From(anchor) = Tracking::of(config, block)? else {
+    let Tracking::AnchorBlock(anchor) = Tracking::of(config, block)? else {
         return Ok(BlockTransactionProtocolComponents { tx_components: vec![] });
     };
     // The token order is part of the package's output (Readme.md, Component).
@@ -37,14 +37,15 @@ fn protocol_components(
 
 #[cfg(test)]
 mod tests {
+    use rstest::rstest;
     use tycho_substreams::models::{ChangeType, FinancialType};
 
     use super::*;
-    use crate::testing::{block, hash, tx, ARBITRUM_PARAMS};
+    use crate::testing::{arbitrum_config, block, hash, tx};
 
     #[test]
     fn test_component_is_created_in_the_anchor_transaction() {
-        let config = Config::parse(ARBITRUM_PARAMS).unwrap();
+        let config = arbitrum_config();
         let anchor_hash = config.creation_tx.0;
         let creation = block(
             302358827,
@@ -75,11 +76,11 @@ mod tests {
         assert_eq!(protocol_type.implementation_type, ImplementationType::Custom as i32);
     }
 
-    #[rstest::rstest]
+    #[rstest]
     #[case::before_the_anchor(302358826)]
     #[case::after_the_anchor(302358828)]
     fn test_other_blocks_create_nothing(#[case] number: u64) {
-        let config = Config::parse(ARBITRUM_PARAMS).unwrap();
+        let config = arbitrum_config();
         let out = protocol_components(&config, &block(number, vec![])).unwrap();
         assert!(out.tx_components.is_empty());
     }
