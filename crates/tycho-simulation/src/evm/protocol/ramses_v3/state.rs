@@ -11,14 +11,14 @@ use tycho_common::{
         errors::{SimulationError, TransitionError},
         protocol_sim::{
             Balances, GetAmountOutResult, PoolSwap, ProtocolSim, QueryPoolSwapParams,
-            SwapConstraint,
+            SwapConstraint, U256Limbs,
         },
     },
     Bytes,
 };
 
 use crate::evm::protocol::{
-    clmm::clmm_swap_to_price,
+    clmm::{clmm_swap_to_price, clmm_swap_to_price_u256},
     safe_math::{safe_add_u256, safe_sub_u256},
     u256_num::u256_to_biguint,
     utils::{
@@ -566,6 +566,31 @@ impl ProtocolSim for RamsesV3State {
                 Ok(PoolSwap::new(amount_in, amount_out, Box::new(new_state), None))
             }
         }
+    }
+
+    fn query_supply_to_price(
+        &self,
+        token_in: &Token,
+        token_out: &Token,
+        target_num: U256Limbs,
+        target_den: U256Limbs,
+    ) -> Result<Option<(U256Limbs, U256Limbs)>, SimulationError> {
+        if !self.ticks.has_initialized_ticks() {
+            return Ok(None);
+        }
+        let res = clmm_swap_to_price_u256(
+            self.sqrt_price,
+            &token_in.address,
+            &token_out.address,
+            U256::from_limbs(target_num),
+            U256::from_limbs(target_den),
+            self.fee,
+            Sign::Positive,
+            |zero_for_one, amount_specified, sqrt_price_limit| {
+                self.swap(zero_for_one, amount_specified, Some(sqrt_price_limit))
+            },
+        )?;
+        Ok(res.map(|(ai, ao)| (*ai.as_limbs(), *ao.as_limbs())))
     }
 
     fn clone_box(&self) -> Box<dyn ProtocolSim> {
