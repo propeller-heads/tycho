@@ -3,9 +3,10 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 pub mod abi;
 mod config;
+mod encoding;
 mod modules;
 #[cfg(test)]
 mod testing;
+mod tracking;
 
-pub use config::Config;
 pub use modules::*;

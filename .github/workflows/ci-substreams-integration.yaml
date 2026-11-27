@@ -4,10 +4,10 @@ env:
   # Secrets are intentionally NOT defined here to keep them out of detect-changes scope.
   # They are set at job level in test-protocols, the only job that needs them.
   # Directories with no integration_test.tycho.yaml at their root, which the runner rejects:
-  # ethereum-ambient has no test config, ethereum-uniswap-v3-logs-only and ethereum-uniswap-v4 are
-  # tested only through their clones (CLONE_TO_BASE_PROTOCOL in protocols/testing/src/test_runner.rs),
-  # and tests holds the release script's tests.
-  EXCLUDED_SUBSTREAMS: target|crates|tests|ethereum-template-factory|ethereum-template-singleton|ethereum-fluid|ethereum-ambient|ethereum-uniswap-v3-logs-only|ethereum-uniswap-v4
+  # ethereum-ambient has no test config, ethereum-uniswap-v3-logs-only, ethereum-uniswap-v4 and
+  # evm-spark-psm3 are tested only through their clones (CLONE_TO_BASE_PROTOCOL in
+  # protocols/testing/src/test_runner.rs), and tests holds the release script's tests.
+  EXCLUDED_SUBSTREAMS: target|crates|tests|ethereum-template-factory|ethereum-template-singleton|ethereum-fluid|ethereum-ambient|ethereum-uniswap-v3-logs-only|ethereum-uniswap-v4|evm-spark-psm3
 
 on:
   workflow_dispatch:

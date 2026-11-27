@@ -14,7 +14,7 @@ pub fn store_component_balances(
     absolutes: BlockBalanceDeltas,
     store: StoreSetSumBigInt,
 ) {
-    for (op, entry) in in_ordinal_order(deltas, absolutes) {
+    for (op, entry) in merged_in_ordinal_order(deltas, absolutes) {
         let key = balance_key(&String::from_utf8_lossy(&entry.component_id), &entry.token);
         let value = BigInt::from_signed_bytes_be(&entry.delta);
         match op {
@@ -33,7 +33,7 @@ enum Op {
 /// Both inputs merged into one sequence by ordinal, deltas tagged `Add` and absolutes `Set`.
 /// Each input is in ordinal order already. At equal ordinals the delta comes first, so the
 /// absolute value is what the store keeps.
-fn in_ordinal_order(
+fn merged_in_ordinal_order(
     deltas: BlockBalanceDeltas,
     absolutes: BlockBalanceDeltas,
 ) -> impl Iterator<Item = (Op, BalanceDelta)> {
@@ -80,7 +80,7 @@ mod tests {
     }
 
     fn order(deltas: &[u64], absolutes: &[u64]) -> Vec<(Op, u64)> {
-        in_ordinal_order(entries(deltas), entries(absolutes))
+        merged_in_ordinal_order(entries(deltas), entries(absolutes))
             .map(|(op, entry)| (op, entry.ord))
             .collect()
     }
@@ -107,19 +107,15 @@ mod tests {
         assert_eq!(token, vec![0x83, 0x35]);
     }
 
-    #[test]
-    fn test_parse_balance_key_rejects_malformed_keys() {
+    #[rstest::rstest]
+    #[case::no_separator("0x16", "balance store key 0x16 has no `:` before the token")]
+    #[case::token_not_hex("0x16:zz", "balance store key 0x16:zz: token is not hex")]
+    fn test_parse_balance_key_rejects_malformed_keys(#[case] key: &str, #[case] expected: &str) {
         assert_eq!(
-            parse_balance_key("0x16")
+            parse_balance_key(key)
                 .unwrap_err()
                 .to_string(),
-            "balance store key 0x16 has no `:` before the token"
-        );
-        assert_eq!(
-            parse_balance_key("0x16:zz")
-                .unwrap_err()
-                .to_string(),
-            "balance store key 0x16:zz: token is not hex"
+            expected
         );
     }
 }

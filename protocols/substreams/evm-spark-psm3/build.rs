@@ -38,12 +38,17 @@ fn main() -> Result<()> {
         Abigen::new(contract_name, &input_path)?
             .generate()?
             .write_to_file(&output_path)?;
-        // Abigen compares the topic with `.as_ref()`, whose target type is ambiguous once
-        // `alloy-primitives` adds `AsRef` impls for `Vec<u8>` (error E0283).
-        let code = fs::read_to_string(&output_path)?.replace(
-            "expect(\"bounds already checked\").as_ref()",
-            "expect(\"bounds already checked\").as_slice()",
+        // Replace Abigen's `.as_ref()` topic comparison with `.as_slice()`. With
+        // `alloy-primitives` in the dependencies, `Vec<u8>: AsRef<_>` has several impls and
+        // `.as_ref()` fails to compile (E0283). Drop this once Abigen emits `.as_slice()` or the
+        // package no longer depends on `alloy-primitives`.
+        const GENERATED: &str = "expect(\"bounds already checked\").as_ref()";
+        let code = fs::read_to_string(&output_path)?;
+        anyhow::ensure!(
+            code.contains(GENERATED),
+            "{output_path}: Abigen no longer emits `{GENERATED}`; revisit the patch in build.rs"
         );
+        let code = code.replace(GENERATED, "expect(\"bounds already checked\").as_slice()");
         fs::write(&output_path, code)?;
     }
 
