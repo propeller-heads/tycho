@@ -256,32 +256,49 @@ pub(crate) fn calculate_trade_price(
     (amount_out / amount_in) * (decimals_scale(decimals_in) / decimals_scale(decimals_out))
 }
 
-/// The price and bounds of a [`SwapConstraint`], checked once for a closed-form
-/// `query_pool_swap`.
+/// Which kind of [`SwapConstraint`] a [`CheckedConstraint`] was read from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConstraintKind {
+    TradeLimitPrice,
+    PoolTargetPrice,
+}
+
+/// A [`SwapConstraint`] whose price and bounds are checked once, for a closed-form
+/// `query_pool_swap`. Only spark_psm3 uses it; biconomy and lunarbase still check the same four
+/// conditions themselves, with one message for all of them.
 #[derive(Debug)]
 pub(crate) struct CheckedConstraint<'a> {
-    /// The limit of a `TradeLimitPrice`, the target of a `PoolTargetPrice`.
-    pub(crate) price: &'a Price,
-    pub(crate) tolerance: f64,
-    pub(crate) min_amount_in: Option<&'a BigUint>,
-    pub(crate) max_amount_in: Option<&'a BigUint>,
+    kind: ConstraintKind,
+    price: &'a Price,
+    tolerance: f64,
+    min_amount_in: Option<&'a BigUint>,
+    max_amount_in: Option<&'a BigUint>,
 }
 
 impl<'a> CheckedConstraint<'a> {
-    /// Reads `constraint`'s price and bounds.
+    /// Reads and checks `constraint`.
     ///
     /// # Errors
     /// `InvalidInput`, naming the cause, for a zero numerator or denominator, a tolerance that is
     /// negative or not finite, or a `min_amount_in` above `max_amount_in`.
-    pub(crate) fn new(constraint: &'a SwapConstraint) -> Result<Self, SimulationError> {
-        let (price, tolerance, min_amount_in, max_amount_in) = match constraint {
-            SwapConstraint::TradeLimitPrice { limit, tolerance, min_amount_in, max_amount_in } |
-            SwapConstraint::PoolTargetPrice {
-                target: limit,
-                tolerance,
-                min_amount_in,
-                max_amount_in,
-            } => (limit, *tolerance, min_amount_in.as_ref(), max_amount_in.as_ref()),
+    pub(crate) fn try_new(constraint: &'a SwapConstraint) -> Result<Self, SimulationError> {
+        let (kind, price, tolerance, min_amount_in, max_amount_in) = match constraint {
+            SwapConstraint::TradeLimitPrice { limit, tolerance, min_amount_in, max_amount_in } => (
+                ConstraintKind::TradeLimitPrice,
+                limit,
+                *tolerance,
+                min_amount_in.as_ref(),
+                max_amount_in.as_ref(),
+            ),
+            SwapConstraint::PoolTargetPrice { target, tolerance, min_amount_in, max_amount_in } => {
+                (
+                    ConstraintKind::PoolTargetPrice,
+                    target,
+                    *tolerance,
+                    min_amount_in.as_ref(),
+                    max_amount_in.as_ref(),
+                )
+            }
         };
         let invalid = |message: String| Err(SimulationError::InvalidInput(message, None));
         if price.numerator.is_zero() {
@@ -298,7 +315,28 @@ impl<'a> CheckedConstraint<'a> {
                 return invalid(format!("min_amount_in {min} is above max_amount_in {max}"));
             }
         }
-        Ok(Self { price, tolerance, min_amount_in, max_amount_in })
+        Ok(Self { kind, price, tolerance, min_amount_in, max_amount_in })
+    }
+
+    pub(crate) fn kind(&self) -> ConstraintKind {
+        self.kind
+    }
+
+    /// The limit of a `TradeLimitPrice`, the target of a `PoolTargetPrice`.
+    pub(crate) fn price(&self) -> &'a Price {
+        self.price
+    }
+
+    pub(crate) fn tolerance(&self) -> f64 {
+        self.tolerance
+    }
+
+    pub(crate) fn min_amount_in(&self) -> Option<&'a BigUint> {
+        self.min_amount_in
+    }
+
+    pub(crate) fn max_amount_in(&self) -> Option<&'a BigUint> {
+        self.max_amount_in
     }
 }
 
@@ -484,30 +522,41 @@ mod tests {
     #[case::negative_tolerance(trade_limit(Price::new(1u8.into(), 1u8.into()), -0.1, None, None), "tolerance -0.1")]
     #[case::nan_tolerance(trade_limit(Price::new(1u8.into(), 1u8.into()), f64::NAN, None, None), "tolerance NaN")]
     #[case::min_above_max(trade_limit(Price::new(1u8.into(), 1u8.into()), 0.0, Some(3), Some(2)), "min_amount_in 3 is above max_amount_in 2")]
-    fn a_checked_constraint_names_what_is_invalid(
+    fn test_checked_constraint_rejects_invalid_input(
         #[case] constraint: SwapConstraint,
         #[case] cause: &str,
     ) {
-        let err = CheckedConstraint::new(&constraint).unwrap_err();
+        let err = CheckedConstraint::try_new(&constraint).unwrap_err();
         assert!(
             matches!(err, SimulationError::InvalidInput(ref message, None) if message.contains(cause)),
             "{err:?}"
         );
     }
 
-    #[test]
-    fn a_checked_constraint_reads_either_kind() {
-        let target = SwapConstraint::PoolTargetPrice {
+    #[rstest]
+    #[case::trade_limit_price(
+        trade_limit(Price::new(2u8.into(), 3u8.into()), 0.5, Some(2), Some(2)),
+        ConstraintKind::TradeLimitPrice
+    )]
+    #[case::pool_target_price(
+        SwapConstraint::PoolTargetPrice {
             target: Price::new(2u8.into(), 3u8.into()),
             tolerance: 0.5,
             min_amount_in: Some(BigUint::from(2u8)),
             max_amount_in: Some(BigUint::from(2u8)),
-        };
-        let checked = CheckedConstraint::new(&target).unwrap();
-        assert_eq!(*checked.price, Price::new(2u8.into(), 3u8.into()));
-        assert_eq!(checked.tolerance, 0.5);
-        assert_eq!(checked.min_amount_in, Some(&BigUint::from(2u8)));
-        assert_eq!(checked.max_amount_in, Some(&BigUint::from(2u8)));
+        },
+        ConstraintKind::PoolTargetPrice
+    )]
+    fn test_checked_constraint_reads_both_kinds(
+        #[case] constraint: SwapConstraint,
+        #[case] kind: ConstraintKind,
+    ) {
+        let checked = CheckedConstraint::try_new(&constraint).unwrap();
+        assert_eq!(checked.kind(), kind);
+        assert_eq!(*checked.price(), Price::new(2u8.into(), 3u8.into()));
+        assert_eq!(checked.tolerance(), 0.5);
+        assert_eq!(checked.min_amount_in(), Some(&BigUint::from(2u8)));
+        assert_eq!(checked.max_amount_in(), Some(&BigUint::from(2u8)));
     }
 
     fn create_token(address: &str, symbol: &str, decimals: u32) -> Token {
