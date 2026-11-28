@@ -38,3 +38,22 @@ tests:
           pocket: "0x1601843c5e9bc251a3272907010afa41fa18347e"
         # The test manifest's anchor transaction, the second of block 28017700.
         creation_tx: "0xb16335041c06ad59cb8a0a644c68c4ec10e680e5482d3085d68663319f814ced"
+  # The same range stopped before the oracle update at 28017850, so the ladder and the limits run
+  # on the triple the update replaces, with its higher ssr. The indexer may commit the block after
+  # the stop block, so the stop block is two before the update.
+  - name: test_base_before_ssr_update
+    start_block: 28017700
+    stop_block: 28017848
+    expected_components:
+      - id: "0x1601843c5e9bc251a3272907010afa41fa18347e"
+        tokens:
+          - "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913" # USDC
+          - "0x820C137fa70C8691f0e44Dc420a5e53c168921Dc" # USDS
+          - "0x5875eEE11Cf8398102FdAd704C9E96607675467a" # sUSDS
+        # The oracle's slot 1 at blocks 28017848 and 28017849.
+        state_attributes:
+          ssr: "0x033b2e3cbb86fa61ca611c9b"
+          chi: "0x035fded471032adc79bd48dc"
+          rho: "0x67dd56ff"
+          pocket: "0x1601843c5e9bc251a3272907010afa41fa18347e"
+        creation_tx: "0xb16335041c06ad59cb8a0a644c68c4ec10e680e5482d3085d68663319f814ced"
