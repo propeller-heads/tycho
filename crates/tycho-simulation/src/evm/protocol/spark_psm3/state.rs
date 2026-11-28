@@ -3,10 +3,11 @@
 //! # Pricing moment
 //!
 //! The PSM prices every leg with sUSDS at the oracle's conversion rate, which grows every second
-//! between oracle updates. The state prices at the timestamp of the observed block, the latest
-//! block header the decoder has seen ([`BlockContext::observed_timestamp`]), not at a projection
-//! of the next block's: on Base and Arbitrum most next blocks keep the same second, and the
-//! decoder's projection adds a whole one.
+//! between oracle updates. The state prices at the observed timestamp: that of the latest block
+//! header the decoder has seen ([`BlockContext::observed_timestamp`]), not that of the projected
+//! execution block. The next block keeps the observed block's second in 80% of Base blocks
+//! (62719000-62720000) and 69% of Arbitrum blocks (527849000-527850000), while the decoder projects
+//! a whole second ahead.
 //!
 //! # Limits
 //!
@@ -19,14 +20,23 @@
 //!
 //! # Known gaps
 //!
-//! - When the trade lands in the next second (the next block starts a new second in about 20-25% of
-//!   blocks on Base and Arbitrum), it executes at a rate one second's growth above the one quoted:
-//!   `ssr - 1`, about 1.2e-9 at the current `ssr`. X -> sUSDS quotes then overstate the output by
-//!   up to that fraction, and sUSDS -> X quotes understate it by as much. The root cause is
-//!   decoder-wide: a whole-second block time on chains with sub-second blocks.
-//! - For the same reason the sUSDS -> USDC and sUSDS -> USDS limits are conservative: they sit up
-//!   to about 1.2e-9 of the input below the largest input the PSM accepts at the observed
-//!   timestamp.
+//! - The state cannot know which second a trade lands in. When it lands in the next one (20% of
+//!   Base blocks and 31% of Arbitrum blocks in the ranges above), the rate has grown by `ssr - 1`
+//!   (1.18e-9 at the `ssr` both chains carry at Base 62720000 and Arbitrum 527850000; 2.0e-9 and
+//!   1.4e-9 in the Base test range). X -> sUSDS quotes then overstate the output by up to that
+//!   fraction, and sUSDS -> X quotes understate it by as much.
+//! - For the same reason the sUSDS -> USDC and sUSDS -> USDS limits are conservative: they sit `ssr
+//!   - 1` of the input below the largest input the PSM accepts at the observed timestamp.
+//! - An out-of-sUSDS trade at the limit that lands two or more seconds after the observed block
+//!   pays more than the limit allows for and can revert. 2 of the 1000 Arbitrum blocks above came
+//!   two seconds after their parent; none of the Base ones did, though Base made 2-second blocks at
+//!   its test range (28017700-28017950).
+//! - An oracle update (`setSUSDSData`) can step the rate down, below the extrapolation the state
+//!   prices at, so a trade at an into-sUSDS limit taken in the block before an update can pay more
+//!   sUSDS than the PSM holds after it. USDS -> sUSDS at the limit of Arbitrum 525356441 pays 102
+//!   wei over the balance at 525356442 (an update in the same second, rate -1767 wei); at the limit
+//!   of Base 28017849 it pays 4.7 sUSDS over at 28017850, where an `ssr` cut stepped the rate by
+//!   -1.2e-7. The state cannot see an update before its block.
 use std::{any::Any, collections::HashMap};
 
 use alloy::primitives::{uint, Address, U256};
@@ -50,8 +60,9 @@ use crate::{
         protocol::{
             safe_math::{safe_add_u256, safe_div_u256, safe_mul_u256, safe_sub_u256},
             u256_num::{biguint_to_u256, u256_to_biguint, u256_to_f64},
+            utils::solidity_math::mul_div_rounding_up,
         },
-        query_pool_swap::{is_within_tolerance, price_to_f64_with_decimals},
+        query_pool_swap::{is_within_tolerance, price_to_f64_with_decimals, CheckedConstraint},
     },
     protocol::errors::InvalidSnapshotError,
 };
@@ -73,9 +84,14 @@ pub(super) const POCKET_ATTRIBUTE: &str = "pocket";
 // an earlier transaction, reads the input token's balance of itself and the output token's balance
 // of the receiver, as a route does before its swap, then calls the PSM. The figure is the gas
 // between `gasleft()` before and after that call, so it includes the call's cold access to the
-// PSM. The chains differ by at most 300 gas per direction, and each constant is the larger. Real
-// routed swaps on Base spent 37,239 (USDS -> USDC) to 49,106 (USDC -> sUSDS) gas inside the PSM
-// frame, before the call's own cost. Re-measure when the PSM, the oracle or a token changes.
+// PSM. The chains differ by at most 300 gas per direction, and each constant is the larger.
+//
+// Real routed swaps on Base spent 37,239 (USDS -> USDC) to 49,106 (USDC -> sUSDS) gas inside the
+// PSM frame. With the call's 2,600 cold access added, the constants sit 2,260 to 3,981 gas above
+// them; this measurement does not break the remainder down. One real sUSDS -> USDS route spent
+// 28,930 (tx 0x4a4c9093…c684582e, Base 28017722): it approved the PSM in the same transaction,
+// so the frame's `transferFrom` found the allowance slot warm and cost 7,082. Re-measure when the
+// PSM, the oracle or a token changes.
 const USDC_TO_USDS_GAS: u64 = 45_376;
 const USDS_TO_USDC_GAS: u64 = 42_099;
 const USDC_TO_SUSDS_GAS: u64 = 55_687;
@@ -83,12 +99,34 @@ const SUSDS_TO_USDC_GAS: u64 = 52_407;
 const USDS_TO_SUSDS_GAS: u64 = 46_381;
 const SUSDS_TO_USDS_GAS: u64 = 46_440;
 
+/// The component id of the PSM at `psm`: its lowercase 0x-prefixed address. The decoder accepts
+/// only this form, and the component balances are keyed by it.
+pub(super) fn component_id(psm: &Address) -> String {
+    format!("{psm:#x}")
+}
+
 /// One of the PSM's three assets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Asset {
     Usdc,
     Usds,
     Susds,
+}
+
+impl Asset {
+    /// The three assets, in the component's token order.
+    const ALL: [Self; 3] = [Self::Usdc, Self::Usds, Self::Susds];
+}
+
+/// How the PSM converts one asset into another (`PSM3._getSwapQuote`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Leg {
+    /// USDC <-> USDS, `_convertOneToOne`.
+    OneToOne,
+    /// sUSDS -> USDC or USDS, `_convertFromSUsds`: a higher rate pays more.
+    FromSusds,
+    /// USDC or USDS -> sUSDS, `_convertToSUsds`: a higher rate pays less.
+    ToSusds,
 }
 
 /// One of the six directions the PSM swaps.
@@ -133,19 +171,11 @@ impl Direction {
         self.assets().1
     }
 
-    /// Whether the PSM prices this direction at the oracle's rate: every leg with sUSDS.
-    fn uses_rate(self) -> bool {
+    fn leg(self) -> Leg {
         match self {
-            Self::UsdcToSusds | Self::SusdsToUsdc | Self::UsdsToSusds | Self::SusdsToUsds => true,
-            Self::UsdcToUsds | Self::UsdsToUsdc => false,
-        }
-    }
-
-    /// Whether a higher rate pays more for the same input: every direction out of sUSDS.
-    fn pays_more_as_the_rate_rises(self) -> bool {
-        match self {
-            Self::SusdsToUsdc | Self::SusdsToUsds => true,
-            Self::UsdcToUsds | Self::UsdsToUsdc | Self::UsdcToSusds | Self::UsdsToSusds => false,
+            Self::UsdcToUsds | Self::UsdsToUsdc => Leg::OneToOne,
+            Self::SusdsToUsdc | Self::SusdsToUsds => Leg::FromSusds,
+            Self::UsdcToSusds | Self::UsdsToSusds => Leg::ToSusds,
         }
     }
 
@@ -162,8 +192,55 @@ impl Direction {
     }
 }
 
-/// One of the PSM's three assets: its token, its precision and the balance its custodian holds
-/// (the pocket for USDC, the PSM for USDS and sUSDS, `PSM3._getAssetCustodian`).
+/// A direction's [`Leg`] with the oracle's rate (ray) where the leg uses one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Conversion {
+    OneToOne,
+    FromSusds(U256),
+    ToSusds(U256),
+}
+
+impl Conversion {
+    /// The output per unit of input, in whole tokens: 1, the rate, or its inverse. It leaves out
+    /// the PSM's rounding.
+    fn price(self) -> Result<f64, SimulationError> {
+        match self {
+            Self::OneToOne => Ok(1.0),
+            Self::FromSusds(rate) => Ok(u256_to_f64(rate)? / 1e27),
+            Self::ToSusds(rate) => Ok(1.0 / (u256_to_f64(rate)? / 1e27)),
+        }
+    }
+}
+
+/// Which input [`SparkPsm3State::input_for`] finds for an output.
+#[derive(Clone, Copy, Debug)]
+enum InputBound {
+    /// The largest input whose quote pays at most the output.
+    LargestPayingAtMost,
+    /// The smallest input whose quote pays at least the output.
+    SmallestPayingAtLeast,
+}
+
+impl InputBound {
+    /// The `x` this bound picks for one floor step `floor(x * a / b)` of the quote and the step's
+    /// output `m`: `floor(((m + 1) * b - 1) / a)` for the largest, `ceil(m * b / a)` for the
+    /// smallest.
+    fn invert_floor_step(self, m: U256, a: U256, b: U256) -> Result<U256, SimulationError> {
+        match self {
+            Self::LargestPayingAtMost => safe_div_u256(
+                safe_sub_u256(
+                    safe_mul_u256(safe_add_u256(m, U256::from(1u8))?, b)?,
+                    U256::from(1u8),
+                )?,
+                a,
+            ),
+            Self::SmallestPayingAtLeast => mul_div_rounding_up(m, b, a),
+        }
+    }
+}
+
+/// An asset's token, its precision and the balance its custodian holds (the pocket for USDC, the
+/// PSM for USDS and sUSDS, `PSM3._getAssetCustodian`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "TokenBalance", into = "TokenBalance")]
 struct Holding {
@@ -196,7 +273,7 @@ impl TryFrom<TokenBalance> for Holding {
 }
 
 impl From<Holding> for TokenBalance {
-    fn from(Holding { token, balance, .. }: Holding) -> Self {
+    fn from(Holding { token, precision: _, balance }: Holding) -> Self {
         Self { token, balance }
     }
 }
@@ -215,8 +292,11 @@ pub struct SusdsData {
 
 impl SusdsData {
     /// `SSROracleBase.getConversionRate(timestamp)`: `chi` at `rho`, else
-    /// `_rpow(ssr, timestamp - rho) * chi / RAY`. Errors where the oracle reverts: a timestamp
-    /// before `rho`, or an overflow.
+    /// `_rpow(ssr, timestamp - rho) * chi / RAY`.
+    ///
+    /// # Errors
+    /// A `RecoverableError` where the oracle reverts: a timestamp before `rho`, or an overflow,
+    /// naming the step and the oracle data.
     fn conversion_rate(&self, timestamp: u64) -> Result<U256, SimulationError> {
         let chi = U256::from(self.chi);
         if timestamp == self.rho {
@@ -228,56 +308,38 @@ impl SusdsData {
                 self.rho
             )));
         };
-        let grown = rpow(U256::from(self.ssr), duration)?;
+        let overflow = |step: &str| {
+            SimulationError::RecoverableError(format!(
+                "the SSR oracle reverts: {step} overflows for ssr {}, chi {}, rho {} at timestamp \
+                 {timestamp}",
+                self.ssr, self.chi, self.rho
+            ))
+        };
+        let grown = rpow(U256::from(self.ssr), duration).ok_or_else(|| overflow("rpow"))?;
         grown
             .checked_mul(chi)
             .map(|product| product / RAY)
-            .ok_or_else(|| oracle_overflow("rate * chi"))
+            .ok_or_else(|| overflow("rate * chi"))
     }
 }
 
-fn oracle_overflow(step: &str) -> SimulationError {
-    SimulationError::RecoverableError(format!("the SSR oracle reverts: {step} overflows"))
-}
-
-/// `SSROracleBase._rpow` (from sDAI): `x^n` in ray, rounding each square and product half up,
-/// and reverting where the assembly reverts on an overflow.
-fn rpow(mut x: U256, mut n: u64) -> Result<U256, SimulationError> {
+/// `SSROracleBase._rpow` (from sDAI): `x^n` in ray, rounding each square and product half up.
+/// `None` where the assembly reverts on an overflow.
+fn rpow(mut x: U256, mut n: u64) -> Option<U256> {
     if x.is_zero() {
-        return Ok(if n == 0 { RAY } else { U256::ZERO });
+        return Some(if n == 0 { RAY } else { U256::ZERO });
     }
     let half = RAY / U256::from(2u8);
     let mut z = if n % 2 == 0 { RAY } else { x };
     n /= 2;
     while n != 0 {
-        x = x
-            .checked_mul(x)
-            .and_then(|xx| xx.checked_add(half))
-            .ok_or_else(|| oracle_overflow("rpow"))? /
-            RAY;
+        x = x.checked_mul(x)?.checked_add(half)? / RAY;
         if n % 2 == 1 {
-            z = z
-                .checked_mul(x)
-                .and_then(|zx| zx.checked_add(half))
-                .ok_or_else(|| oracle_overflow("rpow"))? /
-                RAY;
+            z = z.checked_mul(x)?.checked_add(half)? / RAY;
         }
         n /= 2;
     }
-    Ok(z)
-}
-
-/// The largest `x` with `floor(x * a / b) <= m`: `floor(((m + 1) * b - 1) / a)`.
-fn max_floor_input(m: U256, a: U256, b: U256) -> Result<U256, SimulationError> {
-    safe_div_u256(
-        safe_sub_u256(safe_mul_u256(safe_add_u256(m, U256::from(1u8))?, b)?, U256::from(1u8))?,
-        a,
-    )
-}
-
-/// The smallest `x` with `floor(x * a / b) >= m`: `ceil(m * b / a)`.
-fn min_floor_input(m: U256, a: U256, b: U256) -> Result<U256, SimulationError> {
-    safe_div_u256(safe_sub_u256(safe_add_u256(safe_mul_u256(m, b)?, a)?, U256::from(1u8))?, a)
+    Some(z)
 }
 
 /// What a snapshot's or a delta's attributes set: each field is the decoded attribute, or `None`
@@ -291,9 +353,9 @@ pub(super) struct AttributeValues {
 
 impl AttributeValues {
     /// Decodes the four attributes the state reads from `attributes`: `ssr` and `chi` as unsigned
-    /// big-endian integers of at most 16 bytes, `rho` of at most 8, and `pocket` as exactly 20
-    /// bytes. Ignores every other attribute. Fails, naming the attribute, on a value of another
-    /// width.
+    /// big-endian integers of at most 16 significant bytes, `rho` of at most 8, and `pocket` as
+    /// exactly 20 bytes. Ignores every other attribute. Fails, naming the attribute, on a value of
+    /// another width.
     pub(super) fn decode(attributes: &HashMap<String, Bytes>) -> Result<Self, String> {
         fn uint<T: TryFrom<Bytes, Error = tycho_common::hex_bytes::IntegerFromBytesError>>(
             attributes: &HashMap<String, Bytes>,
@@ -337,15 +399,15 @@ pub(super) fn decode_balance(token: &Bytes, balance: &Bytes) -> Result<U256, Str
 ///
 /// USDC and USDS trade 1:1 after decimal rescaling. Legs with sUSDS trade at the oracle's
 /// conversion rate. The oracle extrapolates that rate from its `SUSDSData` to the block
-/// timestamp, and the state prices at the observed block's timestamp (see the module
-/// documentation). The custodian's balance of the token out bounds every direction.
+/// timestamp, and the state prices at the observed timestamp (see the module documentation).
+/// The custodian's balance of the token out bounds every direction.
 ///
 /// While the pocket is not the PSM, the PSM pays USDC with `transferFrom(pocket)`. The pocket's
 /// allowance to the PSM bounds that payout, and the indexer does not track it, so the state
 /// quotes no direction paying USDC.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SparkPsm3State {
-    /// The PSM's address, whose lowercase hex is the component id.
+    /// The PSM's address, from which the component id derives ([`component_id`]).
     psm: Address,
     /// `PSM3.pocket`, the custodian of the USDC.
     pocket: Address,
@@ -355,38 +417,35 @@ pub struct SparkPsm3State {
     oracle: SusdsData,
     /// Unix timestamp of the observed block: the block the state was decoded at, then each
     /// block `apply_block` observes. The rate grows every second, so this tracks the chain head.
-    block_timestamp: u64,
+    observed_timestamp: u64,
 }
 
 impl SparkPsm3State {
-    /// Builds the state of the PSM at `psm`, whose tokens are `[USDC, USDS, sUSDS]`, held in
-    /// `balances` by their custodians. `block_timestamp` is the timestamp of the block the
-    /// state is decoded at, which it prices at until `apply_block` advances it.
+    /// Builds the state of the PSM at `psm` from its `[USDC, USDS, sUSDS]` tokens, each with the
+    /// balance its custodian holds. `observed_timestamp` is the timestamp of the block the state
+    /// is decoded at, which it prices at until `apply_block` observes a later one.
     ///
     /// # Errors
     /// `InvalidSnapshotError::ValueError` when a token's `10 ** decimals` does not fit 256 bits.
     pub fn try_new(
         psm: Address,
         pocket: Address,
-        tokens: [Token; 3],
-        balances: [U256; 3],
+        holdings: [(Token, U256); 3],
         oracle: SusdsData,
-        block_timestamp: u64,
+        observed_timestamp: u64,
     ) -> Result<Self, InvalidSnapshotError> {
-        let [usdc, usds, susds] = tokens;
-        let [usdc_balance, usds_balance, susds_balance] = balances;
-        let holding = |token: Token, balance: U256| {
+        let [usdc, usds, susds] = holdings.map(|(token, balance)| {
             Holding::try_from(TokenBalance { token, balance })
                 .map_err(InvalidSnapshotError::ValueError)
-        };
+        });
         Ok(Self {
             psm,
             pocket,
-            usdc: holding(usdc, usdc_balance)?,
-            usds: holding(usds, usds_balance)?,
-            susds: holding(susds, susds_balance)?,
+            usdc: usdc?,
+            usds: usds?,
+            susds: susds?,
             oracle,
-            block_timestamp,
+            observed_timestamp,
         })
     }
 
@@ -407,7 +466,7 @@ impl SparkPsm3State {
     }
 
     fn asset(&self, address: &Bytes) -> Option<Asset> {
-        [Asset::Usdc, Asset::Usds, Asset::Susds]
+        Asset::ALL
             .into_iter()
             .find(|asset| self.holding(*asset).token.address == *address)
     }
@@ -451,115 +510,105 @@ impl SparkPsm3State {
         )))
     }
 
-    /// The oracle's rate at the block timestamp, for a direction that uses it; `RAY`, which
-    /// [`Self::quote`] and [`Self::max_amount_in`] then ignore, for USDC <-> USDS.
-    fn rate_for(&self, direction: Direction) -> Result<U256, SimulationError> {
-        self.rate_at(direction, self.block_timestamp)
+    /// The conversion of `direction` at the observed timestamp.
+    fn conversion(&self, direction: Direction) -> Result<Conversion, SimulationError> {
+        self.conversion_at(direction, self.observed_timestamp)
     }
 
-    /// The oracle's rate at `timestamp` for a direction that uses it; `RAY` for USDC <-> USDS.
-    fn rate_at(&self, direction: Direction, timestamp: u64) -> Result<U256, SimulationError> {
-        if direction.uses_rate() {
-            self.oracle.conversion_rate(timestamp)
-        } else {
-            Ok(RAY)
-        }
+    /// The conversion of `direction` at `timestamp`, reading the oracle only for a leg with sUSDS.
+    fn conversion_at(
+        &self,
+        direction: Direction,
+        timestamp: u64,
+    ) -> Result<Conversion, SimulationError> {
+        Ok(match direction.leg() {
+            Leg::OneToOne => Conversion::OneToOne,
+            Leg::FromSusds => Conversion::FromSusds(self.oracle.conversion_rate(timestamp)?),
+            Leg::ToSusds => Conversion::ToSusds(self.oracle.conversion_rate(timestamp)?),
+        })
     }
 
-    /// The input `get_limits` reports: the largest input that settles at the block timestamp
-    /// and one second later. The rate only rises between oracle updates, so the bound is the
-    /// exact one at the second whose rate pays the most: one second later for directions out of
-    /// sUSDS, the block timestamp for the others (see the module documentation).
-    fn limit_amount_in(&self, direction: Direction) -> Result<U256, SimulationError> {
-        let timestamp = if direction.pays_more_as_the_rate_rises() {
-            self.block_timestamp
-                .checked_add(1)
-                .ok_or_else(|| {
-                    SimulationError::FatalError(format!(
-                        "block timestamp {} has no next second",
-                        self.block_timestamp
-                    ))
-                })?
-        } else {
-            self.block_timestamp
+    /// The input `get_limits` reports, given `direction`'s conversion at the observed timestamp:
+    /// the largest input that settles at the observed timestamp and one second later. The rate
+    /// only rises between oracle updates, so the bound is the exact one at the second whose rate
+    /// pays the most: one second later out of sUSDS, the observed timestamp otherwise (see the
+    /// module documentation).
+    fn limit_amount_in(
+        &self,
+        direction: Direction,
+        observed: Conversion,
+    ) -> Result<U256, SimulationError> {
+        let worst = match direction.leg() {
+            Leg::FromSusds => {
+                let next_second = self
+                    .observed_timestamp
+                    .checked_add(1)
+                    .ok_or_else(|| {
+                        SimulationError::FatalError(format!(
+                            "observed timestamp {} has no next second",
+                            self.observed_timestamp
+                        ))
+                    })?;
+                self.conversion_at(direction, next_second)?
+            }
+            Leg::OneToOne | Leg::ToSusds => observed,
         };
-        self.max_amount_in(direction, self.rate_at(direction, timestamp)?)
+        self.custodian_bound_in(direction, worst)
     }
 
-    /// `PSM3.previewSwapExactIn`: `_getSwapQuote(asset_in, asset_out, amount_in, false)` at `rate`,
-    /// each division flooring from left to right.
+    /// The largest input whose quote at `conversion` pays at most the custodian's balance of the
+    /// token out: the bound the PSM enforces.
+    fn custodian_bound_in(
+        &self,
+        direction: Direction,
+        conversion: Conversion,
+    ) -> Result<U256, SimulationError> {
+        let balance_out = self
+            .holding(direction.asset_out())
+            .balance;
+        self.input_for(direction, conversion, balance_out, InputBound::LargestPayingAtMost)
+    }
+
+    /// `PSM3.previewSwapExactIn`: `_getSwapQuote(asset_in, asset_out, amount_in, false)` at
+    /// `conversion`, each division flooring from left to right.
     fn quote(
         &self,
         direction: Direction,
+        conversion: Conversion,
         amount_in: U256,
-        rate: U256,
     ) -> Result<U256, SimulationError> {
         let (asset_in, asset_out) = direction.assets();
         let precision_in = self.holding(asset_in).precision;
         let precision_out = self.holding(asset_out).precision;
-        match direction {
-            // `_convertFromSUsds`: amount * rate / 1e27 * assetPrecision / susdsPrecision.
-            Direction::SusdsToUsdc | Direction::SusdsToUsds => safe_div_u256(
-                safe_mul_u256(safe_mul_u256(amount_in, rate)? / RAY, precision_out)?,
-                precision_in,
-            ),
-            // `_convertToSUsds`: amount * 1e27 / rate * susdsPrecision / assetPrecision.
-            Direction::UsdcToSusds | Direction::UsdsToSusds => safe_div_u256(
-                safe_mul_u256(safe_div_u256(safe_mul_u256(amount_in, RAY)?, rate)?, precision_out)?,
-                precision_in,
-            ),
+        // Each leg scales by its rate, then by the precisions.
+        let scaled = match conversion {
             // `_convertOneToOne`: amount * convertAssetPrecision / assetPrecision.
-            Direction::UsdcToUsds | Direction::UsdsToUsdc => {
-                safe_div_u256(safe_mul_u256(amount_in, precision_out)?, precision_in)
-            }
-        }
+            Conversion::OneToOne => amount_in,
+            // `_convertFromSUsds`: amount * rate / 1e27 * assetPrecision / susdsPrecision.
+            Conversion::FromSusds(rate) => safe_mul_u256(amount_in, rate)? / RAY,
+            // `_convertToSUsds`: amount * 1e27 / rate * susdsPrecision / assetPrecision.
+            Conversion::ToSusds(rate) => safe_div_u256(safe_mul_u256(amount_in, RAY)?, rate)?,
+        };
+        safe_div_u256(safe_mul_u256(scaled, precision_out)?, precision_in)
     }
 
-    /// The largest input whose quote pays at most the custodian's balance of the token out. Each
-    /// floor step of [`Self::quote`] inverts by [`max_floor_input`], from the output back.
-    fn max_amount_in(&self, direction: Direction, rate: U256) -> Result<U256, SimulationError> {
-        let (asset_in, asset_out) = direction.assets();
-        let max_out = self.holding(asset_out).balance;
-        let precision_in = self.holding(asset_in).precision;
-        let precision_out = self.holding(asset_out).precision;
-        match direction {
-            Direction::SusdsToUsdc | Direction::SusdsToUsds => {
-                let converted = max_floor_input(max_out, precision_out, precision_in)?;
-                max_floor_input(converted, rate, RAY)
-            }
-            Direction::UsdcToSusds | Direction::UsdsToSusds => {
-                let shares = max_floor_input(max_out, precision_out, precision_in)?;
-                max_floor_input(shares, RAY, rate)
-            }
-            Direction::UsdcToUsds | Direction::UsdsToUsdc => {
-                max_floor_input(max_out, precision_out, precision_in)
-            }
-        }
-    }
-
-    /// The smallest input whose quote pays at least `amount_out`. Each floor step of
-    /// [`Self::quote`] inverts by [`min_floor_input`], from the output back.
-    fn min_amount_in(
+    /// The input `bound` picks for `amount_out` at `conversion`: each floor step of
+    /// [`Self::quote`] inverted by [`InputBound::invert_floor_step`], from the output back.
+    fn input_for(
         &self,
         direction: Direction,
+        conversion: Conversion,
         amount_out: U256,
-        rate: U256,
+        bound: InputBound,
     ) -> Result<U256, SimulationError> {
         let (asset_in, asset_out) = direction.assets();
         let precision_in = self.holding(asset_in).precision;
         let precision_out = self.holding(asset_out).precision;
-        match direction {
-            Direction::SusdsToUsdc | Direction::SusdsToUsds => {
-                let converted = min_floor_input(amount_out, precision_out, precision_in)?;
-                min_floor_input(converted, rate, RAY)
-            }
-            Direction::UsdcToSusds | Direction::UsdsToSusds => {
-                let shares = min_floor_input(amount_out, precision_out, precision_in)?;
-                min_floor_input(shares, RAY, rate)
-            }
-            Direction::UsdcToUsds | Direction::UsdsToUsdc => {
-                min_floor_input(amount_out, precision_out, precision_in)
-            }
+        let scaled = bound.invert_floor_step(amount_out, precision_out, precision_in)?;
+        match conversion {
+            Conversion::OneToOne => Ok(scaled),
+            Conversion::FromSusds(rate) => bound.invert_floor_step(scaled, rate, RAY),
+            Conversion::ToSusds(rate) => bound.invert_floor_step(scaled, RAY, rate),
         }
     }
 
@@ -579,14 +628,6 @@ impl SparkPsm3State {
         Ok(next)
     }
 
-    /// The value of one whole unit of `asset` in USD (USDS): 1, or `rate` in ray for sUSDS.
-    fn unit_value(asset: Asset, rate: U256) -> Result<f64, SimulationError> {
-        match asset {
-            Asset::Usdc | Asset::Usds => Ok(1.0),
-            Asset::Susds => Ok(u256_to_f64(rate)? / 1e27),
-        }
-    }
-
     /// `TradeLimitPrice`: the largest trade within the bounds whose average price meets `limit`,
     /// as described on [`ProtocolSim::query_pool_swap`] below.
     fn trade_at_limit_price(
@@ -599,21 +640,23 @@ impl SparkPsm3State {
         if !self.quotes(direction.asset_out()) {
             return Ok(None);
         }
-        let rate = self.rate_for(direction)?;
-        let mut cap = u256_to_biguint(self.limit_amount_in(direction)?);
+        let conversion = self.conversion(direction)?;
+        let mut cap = u256_to_biguint(self.limit_amount_in(direction, conversion)?);
         if let Some(max) = max_amount_in {
             cap = cap.min(max.clone());
         }
         if cap == BigUint::ZERO || min_amount_in.is_some_and(|min| cap < *min) {
             return Ok(None);
         }
-        // `cap` is at most `max_amount_in`, so it fits 256 bits.
-        let amount_out = self.quote(direction, biguint_to_u256(&cap), rate)?;
+        // `cap` is at most `limit_amount_in`, a `U256`, so it fits 256 bits.
+        let amount_out = self.quote(direction, conversion, biguint_to_u256(&cap))?;
         if amount_out.is_zero() {
             return Ok(None);
         }
         // The smallest input paying `amount_out` gives the best average price for it.
-        let mut amount_in = u256_to_biguint(self.min_amount_in(direction, amount_out, rate)?);
+        let smallest =
+            self.input_for(direction, conversion, amount_out, InputBound::SmallestPayingAtLeast)?;
+        let mut amount_in = u256_to_biguint(smallest);
         if let Some(min) = min_amount_in {
             amount_in = amount_in.max(min.clone());
         }
@@ -640,13 +683,17 @@ impl ProtocolSim for SparkPsm3State {
     /// `RecoverableError` for a USDC `base` while the pocket is not the PSM, or when the oracle
     /// reverts.
     fn spot_price(&self, base: &Token, quote: &Token) -> Result<f64, SimulationError> {
-        let direction = self.direction(&quote.address, &base.address)?;
-        let (asset_quote, asset_base) = direction.assets();
-        self.check_quoted(asset_base)?;
-        let rate = self.rate_for(direction)?;
-        Ok(Self::unit_value(asset_base, rate)? / Self::unit_value(asset_quote, rate)?)
+        // The price of `base` in `quote` is the output of selling `base` for `quote`. A buyer of
+        // `base` is paid it, so a USDC `base` follows the pocket rule.
+        let direction = self.direction(&base.address, &quote.address)?;
+        self.check_quoted(direction.assets().0)?;
+        self.conversion(direction)?.price()
     }
 
+    /// # Errors
+    /// `InvalidInput` for a token the PSM does not hold, the same token twice or a zero input; a
+    /// `RecoverableError` for a direction paying USDC while the pocket is not the PSM, an input
+    /// above the custodian's bound, or an oracle revert.
     fn get_amount_out(
         &self,
         amount_in: BigUint,
@@ -661,21 +708,21 @@ impl ProtocolSim for SparkPsm3State {
                 None,
             ));
         }
-        let rate = self.rate_for(direction)?;
-        let max_in = self.max_amount_in(direction, rate)?;
-        if amount_in > u256_to_biguint(max_in) {
+        let conversion = self.conversion(direction)?;
+        let bound = self.custodian_bound_in(direction, conversion)?;
+        if amount_in > u256_to_biguint(bound) {
             return Err(SimulationError::RecoverableError(format!(
-                "amount in {amount_in} exceeds {max_in}, the largest input the custodian's {} \
+                "amount in {amount_in} exceeds {bound}, the largest input the custodian's {} \
                  balance {} pays",
                 token_out.symbol,
                 self.holding(direction.asset_out())
                     .balance
             )));
         }
-        // `max_in` fits 256 bits, so `amount_in` does too.
+        // `bound` fits 256 bits, so `amount_in` does too.
         let amount_in = biguint_to_u256(&amount_in);
         // An input whose output rounds to zero settles on chain, paying nothing.
-        let amount_out = self.quote(direction, amount_in, rate)?;
+        let amount_out = self.quote(direction, conversion, amount_in)?;
         Ok(GetAmountOutResult {
             amount: u256_to_biguint(amount_out),
             gas: BigUint::from(direction.gas()),
@@ -683,8 +730,15 @@ impl ProtocolSim for SparkPsm3State {
         })
     }
 
-    /// The largest input whose output the custodian of the token out can pay, and that balance.
-    /// Zero for a direction paying USDC while the pocket is not the PSM.
+    /// The largest input that settles whether the swap lands at the observed timestamp or one
+    /// second later, and the custodian's balance of the token out (see `# Limits` in the module
+    /// documentation). Into sUSDS and between USDC and USDS the input is the custodian's exact
+    /// bound; out of sUSDS it sits `ssr - 1` of the input below it. Zero for a direction paying
+    /// USDC while the pocket is not the PSM.
+    ///
+    /// # Errors
+    /// `InvalidInput` for a token the PSM does not hold or the same token twice; a
+    /// `RecoverableError` when the oracle reverts.
     fn get_limits(
         &self,
         sell_token: Bytes,
@@ -694,8 +748,9 @@ impl ProtocolSim for SparkPsm3State {
         if !self.quotes(direction.asset_out()) {
             return Ok((BigUint::ZERO, BigUint::ZERO));
         }
+        let limit = self.limit_amount_in(direction, self.conversion(direction)?)?;
         Ok((
-            u256_to_biguint(self.limit_amount_in(direction)?),
+            u256_to_biguint(limit),
             u256_to_biguint(
                 self.holding(direction.asset_out())
                     .balance,
@@ -716,9 +771,9 @@ impl ProtocolSim for SparkPsm3State {
         let mut new_balances = Vec::new();
         if let Some(component_balances) = balances
             .component_balances
-            .get(&format!("{:#x}", self.psm))
+            .get(&component_id(&self.psm))
         {
-            for asset in [Asset::Usdc, Asset::Usds, Asset::Susds] {
+            for asset in Asset::ALL {
                 let token = &self.holding(asset).token.address;
                 if let Some(balance) = component_balances.get(token) {
                     let balance =
@@ -753,37 +808,23 @@ impl ProtocolSim for SparkPsm3State {
     ///   the sky state does: a swap cannot move the price.
     ///
     /// # Errors
-    /// `InvalidInput` for a zero price, a negative or non-finite tolerance, or `min_amount_in`
-    /// above `max_amount_in`; the errors of `get_amount_out` otherwise.
+    /// `InvalidInput`, naming the cause, for a zero price, a negative or non-finite tolerance, or
+    /// `min_amount_in` above `max_amount_in` ([`CheckedConstraint`]); the errors of
+    /// `get_amount_out` otherwise.
     fn query_pool_swap(&self, params: &QueryPoolSwapParams) -> Result<PoolSwap, SimulationError> {
         let token_in = params.token_in();
         let token_out = params.token_out();
-        let (price, tolerance, min_amount_in, max_amount_in) = match params.swap_constraint() {
-            SwapConstraint::TradeLimitPrice { limit, tolerance, min_amount_in, max_amount_in } |
-            SwapConstraint::PoolTargetPrice {
-                target: limit,
-                tolerance,
-                min_amount_in,
-                max_amount_in,
-            } => (limit, *tolerance, min_amount_in.as_ref(), max_amount_in.as_ref()),
-        };
-        if price.numerator == BigUint::ZERO ||
-            price.denominator == BigUint::ZERO ||
-            !tolerance.is_finite() ||
-            tolerance < 0.0 ||
-            matches!((min_amount_in, max_amount_in), (Some(min), Some(max)) if min > max)
-        {
-            return Err(SimulationError::InvalidInput(
-                "invalid Spark PSM3 price query bounds".to_string(),
-                None,
-            ));
-        }
+        let checked = CheckedConstraint::new(params.swap_constraint())?;
         let direction = self.direction(&token_in.address, &token_out.address)?;
         let zero_swap = || PoolSwap::new(BigUint::ZERO, BigUint::ZERO, self.clone_box(), None);
         match params.swap_constraint() {
             SwapConstraint::TradeLimitPrice { .. } => {
-                let Some((amount_in, amount_out)) =
-                    self.trade_at_limit_price(direction, price, min_amount_in, max_amount_in)?
+                let Some((amount_in, amount_out)) = self.trade_at_limit_price(
+                    direction,
+                    checked.price,
+                    checked.min_amount_in,
+                    checked.max_amount_in,
+                )?
                 else {
                     return Ok(zero_swap());
                 };
@@ -795,14 +836,14 @@ impl ProtocolSim for SparkPsm3State {
                 ))
             }
             SwapConstraint::PoolTargetPrice { .. } => {
-                let (asset_in, asset_out) = direction.assets();
-                self.check_quoted(asset_out)?;
-                let rate = self.rate_for(direction)?;
-                let target =
-                    price_to_f64_with_decimals(price, token_in.decimals, token_out.decimals)?;
-                let pool_price =
-                    Self::unit_value(asset_in, rate)? / Self::unit_value(asset_out, rate)?;
-                if is_within_tolerance(pool_price, target, tolerance) {
+                self.check_quoted(direction.asset_out())?;
+                let target = price_to_f64_with_decimals(
+                    checked.price,
+                    token_in.decimals,
+                    token_out.decimals,
+                )?;
+                let pool_price = self.conversion(direction)?.price()?;
+                if is_within_tolerance(pool_price, target, checked.tolerance) {
                     return Ok(zero_swap());
                 }
                 Err(SimulationError::InvalidInput(
@@ -834,14 +875,14 @@ impl ProtocolSim for SparkPsm3State {
     /// every second while `ssr` is above one ray.
     fn apply_block(&mut self, block: &BlockContext) -> bool {
         let timestamp = block.observed_timestamp();
-        if timestamp == self.block_timestamp {
+        if timestamp == self.observed_timestamp {
             return false;
         }
         let before = self
             .oracle
-            .conversion_rate(self.block_timestamp)
+            .conversion_rate(self.observed_timestamp)
             .ok();
-        self.block_timestamp = timestamp;
+        self.observed_timestamp = timestamp;
         before !=
             self.oracle
                 .conversion_rate(timestamp)
@@ -858,15 +899,9 @@ mod tests {
     use tycho_common::{models::Chain, simulation::protocol_sim::Price};
 
     use super::*;
-
-    const BASE_PSM: &str = "0x1601843c5e9bc251a3272907010afa41fa18347e";
-    const BASE_USDC: &str = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913";
-    const BASE_USDS: &str = "0x820c137fa70c8691f0e44dc420a5e53c168921dc";
-    const BASE_SUSDS: &str = "0x5875eee11cf8398102fdad704c9e96607675467a";
-    const ARB_PSM: &str = "0x2b05f8e1cacc6974fd79a673a341fe1f58d27266";
-    const ARB_USDC: &str = "0xaf88d065e77c8cc2239327c5edb3a432268e5831";
-    const ARB_USDS: &str = "0x6491c05a82219b8d1479057361ff1654749b876b";
-    const ARB_SUSDS: &str = "0xddb46999f8891663a8f2828d25298f70416d7610";
+    use crate::evm::protocol::spark_psm3::test_fixtures::{
+        token, tokens, Deployment, ARB_PSM, BASE_PSM, BASE_USDC, BASE_USDS,
+    };
 
     /// `getSUSDSData()` at Base blocks 28017700-28017849, before the update at 28017850.
     const BASE_BEFORE_SSR_UPDATE: SusdsData = SusdsData {
@@ -903,46 +938,12 @@ mod tests {
     /// The timestamp of Arbitrum block 527850000.
     const ARB_PIN_TS: u64 = 1_795_734_274;
 
-    /// Which deployment a test state is of.
-    #[derive(Clone, Copy, Debug)]
-    enum Deployment {
-        Base,
-        Arbitrum,
-    }
-
-    fn token(address: &str, symbol: &str, decimals: u32, chain: Chain) -> Token {
-        Token::new(
-            &Bytes::from_str(address).unwrap(),
-            symbol,
-            decimals,
-            0,
-            &[Some(50_000)],
-            chain,
-            100,
-        )
-    }
-
-    fn tokens(deployment: Deployment) -> [Token; 3] {
-        match deployment {
-            Deployment::Base => [
-                token(BASE_USDC, "USDC", 6, Chain::Base),
-                token(BASE_USDS, "USDS", 18, Chain::Base),
-                token(BASE_SUSDS, "sUSDS", 18, Chain::Base),
-            ],
-            Deployment::Arbitrum => [
-                token(ARB_USDC, "USDC", 6, Chain::Arbitrum),
-                token(ARB_USDS, "USDS", 18, Chain::Arbitrum),
-                token(ARB_SUSDS, "sUSDS", 18, Chain::Arbitrum),
-            ],
-        }
-    }
-
     fn u(value: &str) -> U256 {
         U256::from_str(value).unwrap()
     }
 
     /// A state of `deployment`'s PSM, priced at `timestamp`, holding `[usdc, usds, susds]`.
-    fn state(
+    fn psm_state(
         deployment: Deployment,
         oracle: SusdsData,
         timestamp: u64,
@@ -953,7 +954,15 @@ mod tests {
             Deployment::Arbitrum => ARB_PSM,
         };
         let psm = Address::from_str(psm).unwrap();
-        SparkPsm3State::try_new(psm, psm, tokens(deployment), balances, oracle, timestamp).unwrap()
+        SparkPsm3State::try_new(psm, psm, holdings(tokens(deployment), balances), oracle, timestamp)
+            .unwrap()
+    }
+
+    /// Each token with its balance.
+    fn holdings(tokens: [Token; 3], balances: [U256; 3]) -> [(Token, U256); 3] {
+        let [usdc, usds, susds] = tokens;
+        let [usdc_balance, usds_balance, susds_balance] = balances;
+        [(usdc, usdc_balance), (usds, usds_balance), (susds, susds_balance)]
     }
 
     /// Balances large enough that no golden vector reaches a limit.
@@ -975,7 +984,7 @@ mod tests {
         (find(token_in), find(token_out))
     }
 
-    fn direction(state: &SparkPsm3State, pair_name: &str) -> Direction {
+    fn direction_of(state: &SparkPsm3State, pair_name: &str) -> Direction {
         let (token_in, token_out) = pair(state, pair_name);
         state
             .direction(&token_in.address, &token_out.address)
@@ -1189,7 +1198,7 @@ mod tests {
         #[case] amount_in: &str,
         #[case] expected_out: &str,
     ) {
-        let mut state = state(deployment, oracle, 0, deep());
+        let mut state = psm_state(deployment, oracle, 0, deep());
         state.apply_block(&BlockContext::new(1, timestamp));
         assert_eq!(amount_out(&state, pair_name, u(amount_in)).unwrap(), u(expected_out));
     }
@@ -1197,13 +1206,13 @@ mod tests {
     /// The custodian balances at Base 62720000 and Arbitrum 527850000 (`[USDC, USDS, sUSDS]`).
     fn pinned(deployment: Deployment) -> SparkPsm3State {
         match deployment {
-            Deployment::Base => state(
+            Deployment::Base => psm_state(
                 deployment,
                 BASE_PIN,
                 BASE_PIN_TS,
                 [u("999981318284"), u("1397174881735284781209700"), u("3626009143756592620727718")],
             ),
-            Deployment::Arbitrum => state(
+            Deployment::Arbitrum => psm_state(
                 deployment,
                 ARB_PIN,
                 ARB_PIN_TS,
@@ -1212,9 +1221,9 @@ mod tests {
         }
     }
 
-    /// The exact bound at the block timestamp against `previewSwapExactIn` at the pinned blocks:
-    /// the PSM quotes `out_at_max` for `max_in`, at most the balance, and `out_past_max`, above it,
-    /// for `max_in + 1`. `get_limits` reports it in every direction but those out of sUSDS.
+    /// The custodian's exact bound at the observed timestamp against `previewSwapExactIn` at the
+    /// pinned blocks: the PSM quotes `out_at_max` for `max_in`, at most the balance, and
+    /// `out_past_max`, above it, for `max_in + 1`.
     #[rstest]
     #[case::base_usdc_to_usds(
         Deployment::Base,
@@ -1312,27 +1321,24 @@ mod tests {
         let balance_out = state
             .holding(state.asset(&token_out.address).unwrap())
             .balance;
-        let direction = direction(&state, pair_name);
-        let rate = state.rate_for(direction).unwrap();
+        let direction = direction_of(&state, pair_name);
+        let conversion = state.conversion(direction).unwrap();
         assert_eq!(
             state
-                .max_amount_in(direction, rate)
+                .custodian_bound_in(direction, conversion)
                 .unwrap(),
             u(max_in)
         );
-        let (limit_in, limit_out) = state
+        let (_, limit_out) = state
             .get_limits(token_in.address, token_out.address)
             .unwrap();
         assert_eq!(biguint_to_u256(&limit_out), balance_out);
-        if !direction.pays_more_as_the_rate_rises() {
-            assert_eq!(biguint_to_u256(&limit_in), u(max_in));
-        }
 
         assert_eq!(amount_out(&state, pair_name, u(max_in)).unwrap(), u(out_at_max));
         let past = u(max_in) + U256::from(1u8);
         assert_eq!(
             state
-                .quote(direction, past, rate)
+                .quote(direction, conversion, past)
                 .unwrap(),
             u(out_past_max)
         );
@@ -1346,56 +1352,125 @@ mod tests {
     /// The state one second after `state`, as the next confirmed block would observe it.
     fn a_second_later(state: &SparkPsm3State) -> SparkPsm3State {
         let mut later = state.clone();
-        let timestamp = state.block_timestamp + 1;
+        let timestamp = state.observed_timestamp + 1;
         later.apply_block(&BlockContext::next_after(1, timestamp, 1));
         later
     }
 
-    /// At the pinned blocks, in every direction, the limit settles at the block timestamp and one
-    /// second later. Out of sUSDS it is the exact bound a second later, so one unit past it still
-    /// settles at the block timestamp (`under_cap`), by less than 1.3e-9 of the input; in every
-    /// other direction it is the exact bound at the block timestamp.
+    /// At the pinned blocks, in every direction, `get_limits` reports `limit`, which pays
+    /// `out_now` at the observed timestamp and `out_later` a second later, both within the
+    /// balance. Out of sUSDS one unit past it still settles at the observed timestamp
+    /// (`under_cap`) but not a second later; in every other direction one unit past it does not
+    /// settle at the observed timestamp. The values are `previewSwapExactIn` at Base 62720000 and
+    /// 62720005 (one second later) and Arbitrum 527850000 and 527850002.
     #[rstest]
-    fn limits_settle_at_the_block_timestamp_and_a_second_later(
-        #[values(Deployment::Base, Deployment::Arbitrum)] deployment: Deployment,
-        #[values(
-            "USDC->USDS",
-            "USDS->USDC",
-            "USDC->sUSDS",
-            "sUSDS->USDC",
-            "USDS->sUSDS",
-            "sUSDS->USDS"
-        )]
-        pair_name: &str,
+    #[case::base_usdc_to_usds(
+        Deployment::Base,
+        "USDC->USDS",
+        "1397174881735",
+        "1397174881735000000000000",
+        "1397174881735000000000000"
+    )]
+    #[case::base_usds_to_usdc(
+        Deployment::Base,
+        "USDS->USDC",
+        "999981318284999999999999",
+        "999981318284",
+        "999981318284"
+    )]
+    #[case::base_usdc_to_susds(
+        Deployment::Base,
+        "USDC->sUSDS",
+        "4052904667077",
+        "3626009143756000000000000",
+        "3626009139468000000000000"
+    )]
+    #[case::base_susds_to_usdc(
+        Deployment::Base,
+        "sUSDS->USDC",
+        "894652526335858969806082",
+        "999981317102",
+        "999981318284"
+    )]
+    #[case::base_usds_to_susds(
+        Deployment::Base,
+        "USDS->sUSDS",
+        "4052904667077180002153373",
+        "3626009143756592620727718",
+        "3626009139468323454560310"
+    )]
+    #[case::base_susds_to_usds(
+        Deployment::Base,
+        "sUSDS->USDS",
+        "1250009389996648750500075",
+        "1397174880082927677972562",
+        "1397174881735284781209700"
+    )]
+    #[case::arbitrum_usdc_to_usds(
+        Deployment::Arbitrum,
+        "USDC->USDS",
+        "24451428933",
+        "24451428933000000000000",
+        "24451428933000000000000"
+    )]
+    #[case::arbitrum_usds_to_usdc(
+        Deployment::Arbitrum,
+        "USDS->USDC",
+        "9999595653470999999999999",
+        "9999595653470",
+        "9999595653470"
+    )]
+    #[case::arbitrum_usdc_to_susds(
+        Deployment::Arbitrum,
+        "USDC->sUSDS",
+        "80717110760589",
+        "72215124873980000000000000",
+        "72215124788576000000000000"
+    )]
+    #[case::arbitrum_susds_to_usdc(
+        Deployment::Arbitrum,
+        "sUSDS->USDC",
+        "8946331715124962661203391",
+        "9999595641645",
+        "9999595653470"
+    )]
+    #[case::arbitrum_usds_to_susds(
+        Deployment::Arbitrum,
+        "USDS->sUSDS",
+        "80717110760589035178179917",
+        "72215124873980773557486661",
+        "72215124788576164509206524"
+    )]
+    #[case::arbitrum_susds_to_usds(
+        Deployment::Arbitrum,
+        "sUSDS->USDS",
+        "21875943960761792141760",
+        "24451428904327154827589",
+        "24451428933244431261850"
+    )]
+    fn limits_settle_at_the_observed_timestamp_and_a_second_later(
+        #[case] deployment: Deployment,
+        #[case] pair_name: &str,
+        #[case] limit: &str,
+        #[case] out_now: &str,
+        #[case] out_later: &str,
     ) {
         let state = pinned(deployment);
         let later = a_second_later(&state);
         let (token_in, token_out) = pair(&state, pair_name);
-        let direction = direction(&state, pair_name);
-        let (limit, max_out) = state
+        let (reported, balance_out) = state
             .get_limits(token_in.address, token_out.address)
             .unwrap();
-        let (limit, max_out) = (biguint_to_u256(&limit), biguint_to_u256(&max_out));
-        assert!(!limit.is_zero());
-        for at in [&state, &later] {
-            assert!(amount_out(at, pair_name, limit).unwrap() <= max_out, "{pair_name}");
-        }
+        let (limit, balance_out) = (u(limit), biguint_to_u256(&balance_out));
+        assert_eq!(biguint_to_u256(&reported), limit);
+        assert_eq!(amount_out(&state, pair_name, limit).unwrap(), u(out_now));
+        assert_eq!(amount_out(&later, pair_name, limit).unwrap(), u(out_later));
+        assert!(u(out_now) <= balance_out && u(out_later) <= balance_out);
         let past = limit + U256::from(1u8);
-        let exact_now = state
-            .max_amount_in(direction, state.rate_for(direction).unwrap())
-            .unwrap();
-        if direction.pays_more_as_the_rate_rises() {
-            let exact_later = later
-                .max_amount_in(direction, later.rate_for(direction).unwrap())
-                .unwrap();
-            assert_eq!(limit, exact_later);
-            assert!(amount_out(&later, pair_name, past).is_err(), "{pair_name}");
+        if direction_of(&state, pair_name).leg() == Leg::FromSusds {
             assert!(amount_out(&state, pair_name, past).is_ok(), "{pair_name}");
-            let given_up =
-                u256_to_f64(exact_now - limit).unwrap() / u256_to_f64(exact_now).unwrap();
-            assert!(given_up > 0.0 && given_up < 1.3e-9, "{pair_name} gives up {given_up}");
+            assert!(amount_out(&later, pair_name, past).is_err(), "{pair_name}");
         } else {
-            assert_eq!(limit, exact_now);
             assert!(amount_out(&state, pair_name, past).is_err(), "{pair_name}");
         }
     }
@@ -1431,7 +1506,7 @@ mod tests {
     /// exact bound pays at most the balance, the quote one unit past it pays more,
     /// `get_amount_out` agrees on both sides, and the smallest input paying the at-bound output
     /// pays exactly it. `get_limits` reports the exact bound of the second whose rate pays the
-    /// most, and its quote pays at most the balance at the block timestamp and a second later.
+    /// most, and its quote pays at most the balance at the observed timestamp and a second later.
     #[test]
     fn limits_bound_quotes_exactly_on_random_states() {
         let mut rng = SplitMix(7);
@@ -1451,7 +1526,7 @@ mod tests {
             let elapsed = rng.next() % 3_000_000;
             let balances = [rng.below_bits(48), rng.below_bits(90), rng.below_bits(90)];
             let state =
-                state(Deployment::Base, SusdsData { ssr, chi, rho }, rho + elapsed, balances);
+                psm_state(Deployment::Base, SusdsData { ssr, chi, rho }, rho + elapsed, balances);
             let later = a_second_later(&state);
             for pair_name in pair_names {
                 let (token_in, token_out) = pair(&state, pair_name);
@@ -1460,24 +1535,23 @@ mod tests {
                     .unwrap();
                 let limit = biguint_to_u256(&limit);
                 let max_out = biguint_to_u256(&max_out);
-                let direction = direction(&state, pair_name);
-                let rate = state.rate_for(direction).unwrap();
+                let direction = direction_of(&state, pair_name);
+                let conversion = state.conversion(direction).unwrap();
                 let max_in = state
-                    .max_amount_in(direction, rate)
+                    .custodian_bound_in(direction, conversion)
                     .unwrap();
-                let exact_at =
-                    if direction.pays_more_as_the_rate_rises() { &later } else { &state };
+                let exact_at = if direction.leg() == Leg::FromSusds { &later } else { &state };
                 assert_eq!(
                     limit,
                     exact_at
-                        .max_amount_in(direction, exact_at.rate_for(direction).unwrap())
+                        .custodian_bound_in(direction, exact_at.conversion(direction).unwrap())
                         .unwrap(),
                     "{pair_name}"
                 );
                 for at in [&state, &later] {
-                    let rate = at.rate_for(direction).unwrap();
+                    let conversion = at.conversion(direction).unwrap();
                     assert!(
-                        at.quote(direction, limit, rate)
+                        at.quote(direction, conversion, limit)
                             .unwrap() <=
                             max_out,
                         "{pair_name}"
@@ -1485,12 +1559,12 @@ mod tests {
                 }
                 let past = max_in + U256::from(1u8);
                 let out_at_max = state
-                    .quote(direction, max_in, rate)
+                    .quote(direction, conversion, max_in)
                     .unwrap();
                 assert!(out_at_max <= max_out, "{pair_name} {state:?}");
                 assert!(
                     state
-                        .quote(direction, past, rate)
+                        .quote(direction, conversion, past)
                         .unwrap() >
                         max_out,
                     "{pair_name}"
@@ -1500,17 +1574,17 @@ mod tests {
                 }
                 assert!(amount_out(&state, pair_name, past).is_err(), "{pair_name}");
                 let min_in = state
-                    .min_amount_in(direction, out_at_max, rate)
+                    .input_for(direction, conversion, out_at_max, InputBound::SmallestPayingAtLeast)
                     .unwrap();
                 assert_eq!(
                     state
-                        .quote(direction, min_in, rate)
+                        .quote(direction, conversion, min_in)
                         .unwrap(),
                     out_at_max
                 );
                 if !min_in.is_zero() {
                     let below = state
-                        .quote(direction, min_in - U256::from(1u8), rate)
+                        .quote(direction, conversion, min_in - U256::from(1u8))
                         .unwrap();
                     assert!(below < out_at_max, "{pair_name} {state:?}");
                 }
@@ -1592,6 +1666,36 @@ mod tests {
         assert_eq!(result.gas, BigUint::from(USDC_TO_SUSDS_GAS));
     }
 
+    /// Two sUSDS -> USDC swaps at the limit, the second on the state the first returns: the first
+    /// leaves 1182 USDC-wei, and the second's limit pays exactly that. The outputs are
+    /// `previewSwapExactIn` at Base 62720000 (the second also at 62720005, a second later).
+    #[test]
+    fn a_second_swap_prices_on_the_state_the_first_returns() {
+        let state = pinned(Deployment::Base);
+        let (susds, usdc) = pair(&state, "sUSDS->USDC");
+        let swap = |at: &SparkPsm3State, expected_in: &str, expected_out: &str| {
+            let (limit, _) = at
+                .get_limits(susds.address.clone(), usdc.address.clone())
+                .unwrap();
+            assert_eq!(limit, u256_to_biguint(u(expected_in)));
+            let result = at
+                .get_amount_out(limit, &susds, &usdc)
+                .unwrap();
+            assert_eq!(result.amount, u256_to_biguint(u(expected_out)));
+            result
+                .new_state
+                .as_any()
+                .downcast_ref::<SparkPsm3State>()
+                .unwrap()
+                .clone()
+        };
+        let first = swap(&state, "894652526335858969806082", "999981317102");
+        assert_eq!(first.usdc.balance, U256::from(1_182u16));
+        let second = swap(&first, "1058393711264992", "1182");
+        assert_eq!(second.usdc.balance, U256::ZERO);
+        assert_eq!(second.susds.balance, u("4520661671150845301798792"));
+    }
+
     /// Base block 49617627's `setSUSDSData` keeps `ssr` and moves `chi` and `rho` so that the rate
     /// at the block steps down by 4178 wei. The state prices from the new triple.
     #[test]
@@ -1599,9 +1703,12 @@ mod tests {
         let ssr = 1_000_000_001_096_988_989_836_188_433;
         let before =
             SusdsData { ssr, chi: 1_103_935_849_059_635_208_099_476_332, rho: 1_784_817_803 };
-        let mut state = state(Deployment::Base, before, 1_786_024_601, deep());
-        let direction = direction(&state, "sUSDS->USDS");
-        assert_eq!(state.rate_for(direction).unwrap(), u("1105398255826034336004970084"));
+        let mut state = psm_state(Deployment::Base, before, 1_786_024_601, deep());
+        let direction = direction_of(&state, "sUSDS->USDS");
+        assert_eq!(
+            state.conversion(direction).unwrap(),
+            Conversion::FromSusds(u("1105398255826034336004970084"))
+        );
         let sold = u("1000000000000000000000000");
         assert_eq!(
             amount_out(&state, "sUSDS->USDS", sold).unwrap(),
@@ -1622,7 +1729,10 @@ mod tests {
         state
             .delta_transition(delta, &HashMap::new(), &Balances::default())
             .unwrap();
-        assert_eq!(state.rate_for(direction).unwrap(), u("1105398255826034336004965906"));
+        assert_eq!(
+            state.conversion(direction).unwrap(),
+            Conversion::FromSusds(u("1105398255826034336004965906"))
+        );
         assert_eq!(
             amount_out(&state, "sUSDS->USDS", sold).unwrap(),
             u("1105398255826034336004965")
@@ -1649,7 +1759,7 @@ mod tests {
             u("1117731508992128913823807")
         );
         // At one ray per second the rate never moves, so the state reports no change.
-        let mut flat = state(
+        let mut flat = psm_state(
             Deployment::Base,
             SusdsData { ssr: 10u128.pow(27), ..BASE_PIN },
             BASE_PIN_TS,
@@ -1832,9 +1942,25 @@ mod tests {
         let [usdc, usds, mut susds] = tokens(Deployment::Base);
         susds.decimals = 78;
         let psm = Address::from_str(BASE_PSM).unwrap();
-        let result =
-            SparkPsm3State::try_new(psm, psm, [usdc, usds, susds], deep(), BASE_PIN, BASE_PIN_TS);
+        let holdings = holdings([usdc, usds, susds], deep());
+        let result = SparkPsm3State::try_new(psm, psm, holdings, BASE_PIN, BASE_PIN_TS);
         assert!(matches!(result, Err(InvalidSnapshotError::ValueError(_))));
+    }
+
+    /// Deserializing goes through the same check as `try_new`.
+    #[test]
+    fn a_serialized_token_with_too_many_decimals_is_rejected() {
+        let json = serde_json::to_string(&pinned(Deployment::Base)).unwrap();
+        // `susds` is the last holding serialized, so its token's decimals are the last ones.
+        let eighteen = "\"decimals\":18";
+        let at = json.rfind(eighteen).unwrap();
+        let json = format!("{}\"decimals\":78{}", &json[..at], &json[at + eighteen.len()..]);
+        let err = serde_json::from_str::<SparkPsm3State>(&json).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("10^78 overflows 256 bits"),
+            "{err}"
+        );
     }
 
     fn trade_limit(
@@ -1925,7 +2051,8 @@ mod tests {
         let limit = Price::new(BigUint::from(11u8), BigUint::from(10u8));
         let thousand = BigUint::from(10u8).pow(21);
 
-        // `max_amount_in` caps the input: 1,000 sUSDS pay `previewSwapExactIn` of it.
+        // `max_amount_in` caps the input: 1,000 sUSDS pay `previewSwapExactIn(sUSDS, USDS, 1e21)`
+        // at Base 62720000.
         let swap = state
             .query_pool_swap(&trade_limit(
                 &susds,
@@ -1936,10 +2063,7 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(swap.amount_in(), &thousand);
-        assert_eq!(
-            biguint_to_u256(swap.amount_out()),
-            amount_out(&state, "sUSDS->USDS", biguint_to_u256(&thousand)).unwrap()
-        );
+        assert_eq!(swap.amount_out(), &u256_to_biguint(u("1117731507670253161161")));
 
         // `min_amount_in` above `max_amount_in` is refused, and above the limit leaves nothing.
         let err = state
@@ -1976,7 +2100,7 @@ mod tests {
 
     #[test]
     fn trade_limit_price_on_an_empty_direction_is_a_zero_swap() {
-        let state = state(
+        let state = psm_state(
             Deployment::Base,
             BASE_PIN,
             BASE_PIN_TS,
@@ -2004,17 +2128,17 @@ mod tests {
     }
 
     /// The pool's price is the target's only reachable value: a target within tolerance of it
-    /// gives a zero swap, and one above or below it errors.
+    /// gives a zero swap, and one above or below it errors. `price` is one `token_in` in
+    /// `token_out`: 1, or `getConversionRate()` at Base 62720000.
     #[rstest]
-    #[case::usdc_to_usds("USDC->USDS")]
-    #[case::susds_to_usds("sUSDS->USDS")]
-    fn pool_target_price_is_reachable_only_at_the_pool_price(#[case] pair_name: &str) {
+    #[case::usdc_to_usds("USDC->USDS", 1.0)]
+    #[case::susds_to_usds("sUSDS->USDS", 1.117_731_507_670_253_2)]
+    fn pool_target_price_is_reachable_only_at_the_pool_price(
+        #[case] pair_name: &str,
+        #[case] price: f64,
+    ) {
         let state = pinned(Deployment::Base);
         let (token_in, token_out) = pair(&state, pair_name);
-        // `spot_price(token_in, token_out)` is the price of one `token_in` in `token_out`.
-        let price = state
-            .spot_price(&token_in, &token_out)
-            .unwrap();
         let whole = |amount: f64, token: &Token| {
             BigUint::from_f64(amount * 1e18).unwrap() * BigUint::from(10u8).pow(token.decimals) /
                 BigUint::from(10u64.pow(18))

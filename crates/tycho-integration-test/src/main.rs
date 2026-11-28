@@ -2331,9 +2331,11 @@ fn simulates_before_block(protocol_system: &str) -> bool {
 }
 
 /// Protocol systems whose quotes move with the block they execute in and that the decoder prices
-/// for the block after the update's, via `ProtocolSim::apply_block`. The v4 families whose pools
-/// can carry VM hooks stay out although the `pancakeswap_clalpha` hook implements it: their pools
-/// with VM hooks are priced on the update's block.
+/// for the block after the update's, via `ProtocolSim::apply_block` reading the execution block.
+/// The v4 families whose pools can carry VM hooks stay out although the `pancakeswap_clalpha` hook
+/// implements it: their pools with VM hooks are priced on the update's block. `spark_psm3` stays
+/// out although it implements `apply_block`: it reads the observed block, so it prices on the
+/// update's block too.
 const NEXT_BLOCK_PROTOCOLS: [&str; 5] =
     ["aerodrome_slipstreams", "biconomy", "etherfi", "lido_v4", "lunarbase"];
 
@@ -2559,6 +2561,8 @@ mod tests {
     #[case::etherfi(Chain::Ethereum, "etherfi", true)]
     #[case::lido_v4(Chain::Ethereum, "lido_v4", true)]
     #[case::lunarbase(Chain::Ethereum, "lunarbase", true)]
+    // Guards the decision to price `spark_psm3` at the observed block: it implements `apply_block`,
+    // which would otherwise qualify it for the list.
     #[case::spark_psm3(Chain::Base, "spark_psm3", false)]
     #[case::uniswap_v4_hooks_on_elysium(Chain::Elysium, "uniswap_v4_hooks", true)]
     #[case::uniswap_v4_hooks_on_ethereum(Chain::Ethereum, "uniswap_v4_hooks", false)]

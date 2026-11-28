@@ -9,16 +9,15 @@ module_name: "map_protocol_changes"
 # (`pocket()` at blocks 525335272 and 525361768).
 balance_lens: ComponentIdBalances
 # Every direction is bounded by the holder's balance of the token out. Settlement reverts
-# with SafeERC20/transfer-failed one wei past it. Out of sUSDS a later second pays more, so the
-# limit is the exact bound one second later and stays below the bound at the tested block.
+# with SafeERC20/transfer-failed one wei past it.
 limits:
   default: {kind: hard}
   "0xddb46999f8891663a8f2828d25298f70416d7610->0xaf88d065e77c8cc2239327c5edb3a432268e5831":
     kind: under_cap
-    reason: "get_limits sells at most the exact bound one second after the block, so the swap still settles if it lands a second later, as the rate only rises between oracle updates (SparkPsm3State::get_limits); gives up one second of rate growth, ssr - 1 (1.2e-9 to 2e-9 in the test ranges), of the input"
+    reason: &one_second_later "get_limits reports the exact bound one second after the observed block, so the swap still settles if it lands a second later, as the rate only rises between oracle updates (SparkPsm3State::get_limits); gives up one second of rate growth, ssr - 1 (1.18e-9 on both sides of the oracle update at 525356442), of the input"
   "0xddb46999f8891663a8f2828d25298f70416d7610->0x6491c05a82219b8d1479057361ff1654749b876b":
     kind: under_cap
-    reason: "get_limits sells at most the exact bound one second after the block, so the swap still settles if it lands a second later, as the rate only rises between oracle updates (SparkPsm3State::get_limits); gives up one second of rate growth, ssr - 1 (1.2e-9 to 2e-9 in the test ranges), of the input"
+    reason: *one_second_later
 tests:
   # 143 swaps (USDC -> sUSDS, sUSDS -> USDC, USDS -> USDC, USDC -> USDS), three withdrawals and
   # one deposit (block 525357775, tx 0x58b461c118e8919588f588e851fe2e73e858fad705fbb7d1b79120ec0fa136b0).
