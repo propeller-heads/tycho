@@ -5180,102 +5180,107 @@ fn test_evm_single_encoding_strategy_montra_grouped_sell_then_buy(
     );
 }
 
-/// The Spark PSM3 component of `chain`, with its tokens in the order the indexing package lists
-/// them: `[USDC, USDS, sUSDS]`.
-fn spark_psm3_component(chain: Chain) -> ProtocolComponent {
-    let (psm, tokens) = if chain == Chain::Base {
-        (
-            "0x1601843c5e9bc251a3272907010afa41fa18347e",
-            [
-                "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
-                "0x820c137fa70c8691f0e44dc420a5e53c168921dc",
-                "0x5875eee11cf8398102fdad704c9e96607675467a",
-            ],
-        )
-    } else if chain == Chain::Arbitrum {
-        (
-            "0x2b05f8e1cacc6974fd79a673a341fe1f58d27266",
-            [
-                "0xaf88d065e77c8cc2239327c5edb3a432268e5831",
-                "0x6491c05a82219b8d1479057361ff1654749b876b",
-                "0xddb46999f8891663a8f2828d25298f70416d7610",
-            ],
-        )
-    } else {
-        panic!("no Spark PSM3 on {chain}")
-    };
-    ProtocolComponent {
-        id: psm.to_string(),
-        protocol_system: "spark_psm3".to_string(),
-        tokens: tokens
-            .iter()
-            .map(|token| Bytes::from(*token))
-            .collect(),
-        ..Default::default()
-    }
+/// A Spark PSM3 deployment: its chain, the PSM (the component id) and its tokens, which the
+/// indexing package lists as `[USDC, USDS, sUSDS]`.
+struct SparkPsm3Deployment {
+    chain: Chain,
+    psm: &'static str,
+    usdc: &'static str,
+    usds: &'static str,
+    susds: &'static str,
 }
 
-/// Writes the calldata of a route through `chain`'s Spark PSM3 from `path[0]` to the last token,
-/// one hop per pair, under `name`. Tokens are indices into the component's
-/// `[USDC, USDS, sUSDS]`; the amounts are in base units.
-fn write_spark_psm3_route(
-    name: &str,
-    chain: Chain,
-    path: &[usize],
-    amount_in: &str,
-    expected_amount_out: &str,
-    min_amount_out: &str,
-) {
-    let component = spark_psm3_component(chain);
-    let token = |index: usize| component.tokens[index].clone();
-    let swaps = path
-        .windows(2)
-        .map(|hop| {
-            Swap::new(
-                component.clone(),
-                default_token(token(hop[0])),
-                default_token(token(hop[1])),
-                BigUint::ZERO,
-            )
-        })
-        .collect();
-    let solution = Solution::new(
-        bob_address(),
-        bob_address(),
-        token(path[0]),
-        token(path[path.len() - 1]),
-        BigUint::from_str(amount_in).unwrap(),
-        BigUint::from_str(expected_amount_out).unwrap(),
-        BigUint::from_str(min_amount_out).unwrap(),
-        swaps,
-    );
-    let encoded = get_tycho_router_encoder(chain)
-        .encode_solutions(vec![solution.clone()])
+const SPARK_PSM3_BASE: SparkPsm3Deployment = SparkPsm3Deployment {
+    chain: Chain::Base,
+    psm: "0x1601843c5e9bc251a3272907010afa41fa18347e",
+    usdc: "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+    usds: "0x820c137fa70c8691f0e44dc420a5e53c168921dc",
+    susds: "0x5875eee11cf8398102fdad704c9e96607675467a",
+};
+
+const SPARK_PSM3_ARBITRUM: SparkPsm3Deployment = SparkPsm3Deployment {
+    chain: Chain::Arbitrum,
+    psm: "0x2b05f8e1cacc6974fd79a673a341fe1f58d27266",
+    usdc: "0xaf88d065e77c8cc2239327c5edb3a432268e5831",
+    usds: "0x6491c05a82219b8d1479057361ff1654749b876b",
+    susds: "0xddb46999f8891663a8f2828d25298f70416d7610",
+};
+
+impl SparkPsm3Deployment {
+    fn component(&self) -> ProtocolComponent {
+        ProtocolComponent {
+            id: self.psm.to_string(),
+            protocol_system: "spark_psm3".to_string(),
+            tokens: [self.usdc, self.usds, self.susds]
+                .into_iter()
+                .map(Bytes::from)
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    /// Writes the calldata of a route through the PSM along `path`, one hop per consecutive pair
+    /// of tokens, under `name`. The amounts are in base units.
+    fn write_route(
+        &self,
+        name: &str,
+        path: &[&str],
+        amount_in: &str,
+        expected_amount_out: &str,
+        min_amount_out: &str,
+    ) {
+        let component = self.component();
+        let swaps = path
+            .windows(2)
+            .map(|hop| {
+                Swap::new(
+                    component.clone(),
+                    default_token(Bytes::from(hop[0])),
+                    default_token(Bytes::from(hop[1])),
+                    BigUint::ZERO,
+                )
+            })
+            .collect();
+        let (Some(token_in), Some(token_out)) = (path.first(), path.last()) else {
+            panic!("a route needs a token in and a token out");
+        };
+        let solution = Solution::new(
+            bob_address(),
+            bob_address(),
+            Bytes::from(*token_in),
+            Bytes::from(*token_out),
+            BigUint::from_str(amount_in).unwrap(),
+            BigUint::from_str(expected_amount_out).unwrap(),
+            BigUint::from_str(min_amount_out).unwrap(),
+            swaps,
+        );
+        let encoded = get_tycho_router_encoder(self.chain)
+            .encode_solutions(vec![solution.clone()])
+            .unwrap()
+            .remove(0);
+        let calldata = encode_tycho_router_call(
+            self.chain.id(),
+            &encoded,
+            &solution,
+            &self.chain.native_token().address,
+            None,
+            0,
+            &Bytes::zero(20),
+            &BigUint::ZERO,
+        )
         .unwrap()
-        .remove(0);
-    let calldata = encode_tycho_router_call(
-        chain.id(),
-        &encoded,
-        &solution,
-        &eth(),
-        None,
-        0,
-        &Bytes::zero(20),
-        &BigUint::ZERO,
-    )
-    .unwrap()
-    .data;
-    write_calldata_to_file(name, &encode(calldata));
+        .data;
+        write_calldata_to_file(name, &encode(calldata));
+    }
 }
 
 #[test]
 fn test_single_encoding_strategy_spark_psm3_base() {
-    // 1000 USDC -> (Base PSM3) -> sUSDS
-    write_spark_psm3_route(
+    let base = &SPARK_PSM3_BASE;
+    base.write_route(
         "test_single_encoding_strategy_spark_psm3_base",
-        Chain::Base,
-        &[0, 2],
-        "1000000000",
+        &[base.usdc, base.susds],
+        "1000000000", // 1000 USDC
         "890000000000000000000",
         "880000000000000000000",
     );
@@ -5283,12 +5288,11 @@ fn test_single_encoding_strategy_spark_psm3_base() {
 
 #[test]
 fn test_single_encoding_strategy_spark_psm3_arbitrum() {
-    // 1000 sUSDS -> (Arbitrum PSM3) -> USDC
-    write_spark_psm3_route(
+    let arbitrum = &SPARK_PSM3_ARBITRUM;
+    arbitrum.write_route(
         "test_single_encoding_strategy_spark_psm3_arbitrum",
-        Chain::Arbitrum,
-        &[2, 0],
-        "1000000000000000000000",
+        &[arbitrum.susds, arbitrum.usdc],
+        "1000000000000000000000", // 1000 sUSDS
         "1100000000",
         "1090000000",
     );
@@ -5296,13 +5300,12 @@ fn test_single_encoding_strategy_spark_psm3_arbitrum() {
 
 #[test]
 fn test_sequential_encoding_strategy_spark_psm3() {
-    // 1000 USDS -> (Base PSM3) -> sUSDS -> (Base PSM3) -> USDC: the second hop is funded only by
-    // the first hop's output, which lands at the router.
-    write_spark_psm3_route(
+    // The second hop is funded only by the first hop's output, which lands at the router.
+    let base = &SPARK_PSM3_BASE;
+    base.write_route(
         "test_sequential_encoding_strategy_spark_psm3",
-        Chain::Base,
-        &[1, 2, 0],
-        "1000000000000000000000",
+        &[base.usds, base.susds, base.usdc],
+        "1000000000000000000000", // 1000 USDS
         "999000000",
         "990000000",
     );

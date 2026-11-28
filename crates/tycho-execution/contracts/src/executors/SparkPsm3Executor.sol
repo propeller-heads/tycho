@@ -6,7 +6,6 @@ import {TransferManager} from "../TransferManager.sol";
 
 error SparkPsm3Executor__InvalidDataLength();
 error SparkPsm3Executor__InvalidAsset();
-error SparkPsm3Executor__SameAsset();
 
 /// The subset of Spark's PSM3 (sparkdotfi/spark-psm, src/PSM3.sol) the executor uses.
 interface IPSM3 {
@@ -24,11 +23,14 @@ interface IPSM3 {
 }
 
 /// Swaps through one Spark PSM3 instance, which trades USDC, USDS and sUSDS in all six
-/// directions at a fixed rate.
+/// directions: USDC and USDS one to one after decimal scaling, and sUSDS at the rate the PSM reads
+/// from its rate provider.
 ///
-/// The PSM and its three tokens are fixed at deployment, so the swap data is two bytes: the
-/// index of the asset in and of the asset out (`Asset`), the order the indexed component lists
-/// its tokens in. No caller-supplied address reaches the PSM or an approval.
+/// The constructor reads the PSM's three tokens and stores them as immutables. The swap data is
+/// two bytes, the `Asset` of the token in and of the token out, whose ordinals are the positions
+/// of the tokens in the indexed component's token list. The PSM, the tokens and the approved
+/// spender never come from the swap data; the only address the router passes on is the receiver
+/// of the output.
 ///
 /// The PSM pulls the input with `transferFrom(msg.sender)`, so the router approves the PSM
 /// (`ProtocolWillDebit`) and nothing can be transferred in first. It pays the output to the
@@ -101,8 +103,8 @@ contract SparkPsm3Executor is IExecutor {
     function _token(Asset asset) internal view returns (address) {
         if (asset == Asset.Usdc) return _usdc;
         if (asset == Asset.Usds) return _usds;
-        if (asset == Asset.Susds) return _susds;
-        revert SparkPsm3Executor__InvalidAsset();
+        // `_asset` admits no value past `Asset.Susds`.
+        return _susds;
     }
 
     function _decodeData(bytes calldata data)
@@ -115,7 +117,6 @@ contract SparkPsm3Executor is IExecutor {
         }
         assetIn = _asset(uint8(data[0]));
         assetOut = _asset(uint8(data[1]));
-        if (assetIn == assetOut) revert SparkPsm3Executor__SameAsset();
     }
 
     function _asset(uint8 raw) internal pure returns (Asset) {

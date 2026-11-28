@@ -247,13 +247,30 @@ mod tests {
         assert_ne!(ethereum, bsc);
     }
 
+    /// Whether `bytecode` holds the 20 bytes of `address` (a PSM the executor keeps as an
+    /// immutable).
+    fn contains_address(bytecode: &[u8], address: &str) -> bool {
+        let address = hex::decode(address).unwrap();
+        bytecode
+            .windows(address.len())
+            .any(|window| window == address.as_slice())
+    }
+
     #[test]
-    fn spark_psm3_uses_its_chains_executor_and_none_elsewhere() {
+    fn spark_psm3_executor_holds_its_chains_psm() {
+        const BASE_PSM: &str = "1601843c5e9bc251a3272907010afa41fa18347e";
+        const ARBITRUM_PSM: &str = "2b05f8e1cacc6974fd79a673a341fe1f58d27266";
         let base = load_executor_bytecode(Chain::Base, "spark_psm3").unwrap();
         let arbitrum = load_executor_bytecode(Chain::Arbitrum, "spark_psm3").unwrap();
 
-        assert!(!base.is_empty());
-        assert_ne!(base, arbitrum, "each executor holds its own chain's PSM");
+        assert!(contains_address(&base, BASE_PSM));
+        assert!(!contains_address(&base, ARBITRUM_PSM));
+        assert!(contains_address(&arbitrum, ARBITRUM_PSM));
+        assert!(!contains_address(&arbitrum, BASE_PSM));
+    }
+
+    #[test]
+    fn spark_psm3_has_no_executor_on_other_chains() {
         assert!(load_executor_bytecode(Chain::Ethereum, "spark_psm3").is_err());
     }
 

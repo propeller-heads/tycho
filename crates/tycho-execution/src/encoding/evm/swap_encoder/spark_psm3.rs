@@ -4,19 +4,15 @@ use tycho_common::{models::Chain, Bytes};
 
 use crate::encoding::{
     errors::EncodingError,
+    evm::utils::get_token_position,
     models::{EncodingContext, Swap},
     swap_encoder::SwapEncoder,
 };
 
-/// The chains with a Spark PSM3 that `SparkPsm3Executor` is configured for.
-const SPARK_PSM3_CHAINS: &[Chain] = &[Chain::Base, Chain::Arbitrum];
-
-/// Encodes a swap through a Spark PSM3 for the SparkPsm3Executor.
+/// Encodes a swap through a Spark PSM3 for `SparkPsm3Executor`, whose doc gives the swap data's
+/// layout: the position of the token in and of the token out among the component's tokens.
 ///
-/// The executor holds the chain's PSM and its three tokens as immutables, so the swap data is two
-/// bytes: the index of the token in and of the token out among the component's tokens. The
-/// `spark_psm3` indexing package lists them as `[USDC, USDS, sUSDS]`, the order of the executor's
-/// `Asset` enum.
+/// The chains it encodes for are the chains whose executor config lists `spark_psm3`.
 #[derive(Clone)]
 pub struct SparkPsm3SwapEncoder {
     executor_address: Bytes,
@@ -25,14 +21,9 @@ pub struct SparkPsm3SwapEncoder {
 impl SwapEncoder for SparkPsm3SwapEncoder {
     fn new(
         executor_address: Bytes,
-        chain: Chain,
+        _chain: Chain,
         _config: Option<HashMap<String, String>>,
     ) -> Result<Self, EncodingError> {
-        if !SPARK_PSM3_CHAINS.contains(&chain) {
-            return Err(EncodingError::FatalError(format!(
-                "Spark PSM3 swaps are not supported on {chain}"
-            )));
-        }
         Ok(Self { executor_address })
     }
 
@@ -52,27 +43,16 @@ impl SwapEncoder for SparkPsm3SwapEncoder {
                 component.tokens.len()
             )));
         }
-        let index = |token: &Bytes| -> Result<u8, EncodingError> {
-            (0u8..)
-                .zip(&component.tokens)
-                .find(|(_, listed)| *listed == token)
-                .map(|(position, _)| position)
-                .ok_or_else(|| {
-                    EncodingError::InvalidInput(format!(
-                        "token {token} is not traded by spark_psm3 component {}",
-                        component.id
-                    ))
-                })
-        };
-        let asset_in = index(&swap.token_in().address)?;
-        let asset_out = index(&swap.token_out().address)?;
+        let tokens = component.tokens.iter().collect();
+        let asset_in = get_token_position(&tokens, &swap.token_in().address)?;
+        let asset_out = get_token_position(&tokens, &swap.token_out().address)?;
         if asset_in == asset_out {
             return Err(EncodingError::InvalidInput(format!(
                 "spark_psm3 swap on {} has the same token in and out",
                 component.id
             )));
         }
-        Ok(vec![asset_in, asset_out])
+        Ok(vec![asset_in.to::<u8>(), asset_out.to::<u8>()])
     }
 
     fn executor_address(&self) -> &Bytes {
@@ -98,6 +78,7 @@ mod tests {
     const BASE_USDC: &str = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913";
     const BASE_USDS: &str = "0x820c137fa70c8691f0e44dc420a5e53c168921dc";
     const BASE_SUSDS: &str = "0x5875eee11cf8398102fdad704c9e96607675467a";
+    const WETH: &str = "0x4200000000000000000000000000000000000006";
 
     fn component(tokens: &[&str]) -> ProtocolComponent {
         ProtocolComponent {
@@ -153,39 +134,17 @@ mod tests {
     }
 
     #[rstest]
-    #[case::ethereum(Chain::Ethereum)]
-    #[case::unichain(Chain::Unichain)]
-    fn test_unsupported_chain_is_rejected(#[case] chain: Chain) {
+    #[case::token_outside_the_component(&[BASE_USDC, BASE_USDS, BASE_SUSDS], BASE_USDC, WETH)]
+    #[case::same_token_in_and_out(&[BASE_USDC, BASE_USDS, BASE_SUSDS], BASE_USDC, BASE_USDC)]
+    #[case::component_without_three_tokens(&[BASE_USDC, BASE_USDS], BASE_USDC, BASE_USDS)]
+    fn test_invalid_swap_is_rejected(
+        #[case] tokens: &[&str],
+        #[case] token_in: &str,
+        #[case] token_out: &str,
+    ) {
         assert!(matches!(
-            SparkPsm3SwapEncoder::new(Bytes::zero(20), chain, None),
-            Err(EncodingError::FatalError(_))
+            encode_swap(component(tokens), token_in, token_out),
+            Err(EncodingError::InvalidInput(_))
         ));
-    }
-
-    #[rstest]
-    #[case::base(Chain::Base)]
-    #[case::arbitrum(Chain::Arbitrum)]
-    fn test_supported_chain_builds(#[case] chain: Chain) {
-        assert!(SparkPsm3SwapEncoder::new(Bytes::zero(20), chain, None).is_ok());
-    }
-
-    #[test]
-    fn test_token_outside_the_component_is_rejected() {
-        let weth = "0x4200000000000000000000000000000000000006";
-        let result = encode_swap(component(&[BASE_USDC, BASE_USDS, BASE_SUSDS]), BASE_USDC, weth);
-        assert!(matches!(result, Err(EncodingError::InvalidInput(_))));
-    }
-
-    #[test]
-    fn test_same_token_in_and_out_is_rejected() {
-        let result =
-            encode_swap(component(&[BASE_USDC, BASE_USDS, BASE_SUSDS]), BASE_USDC, BASE_USDC);
-        assert!(matches!(result, Err(EncodingError::InvalidInput(_))));
-    }
-
-    #[test]
-    fn test_component_without_three_tokens_is_rejected() {
-        let result = encode_swap(component(&[BASE_USDC, BASE_USDS]), BASE_USDC, BASE_USDS);
-        assert!(matches!(result, Err(EncodingError::InvalidInput(_))));
     }
 }
