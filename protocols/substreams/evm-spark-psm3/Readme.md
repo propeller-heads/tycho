@@ -1,8 +1,8 @@
 # evm-spark-psm3
 
 Indexes Spark's PSM3 as protocol system `spark_psm3`. PSM3 (`sparkdotfi/spark-psm@6a5a579`,
-`src/PSM3.sol`; the deployed code matches it outside immutables) is a feeless, fixed-rate swap venue
-between USDC, USDS and sUSDS that holds its own inventory. USDC and USDS trade 1:1 after decimal
+`src/PSM3.sol`) is a feeless, fixed-rate swap venue between USDC, USDS and sUSDS that holds its own
+inventory. The deployed code matches that source outside immutables. USDC and USDS trade 1:1 after decimal
 rescaling. The PSM prices legs with sUSDS through its rate provider, an SSRAuthOracle
 (`sparkdotfi/xchain-ssr-oracle@dc9fc30`, `src/SSRAuthOracle.sol` and `src/SSROracleBase.sol`).
 The oracle extrapolates `chi` from `(ssr, chi, rho)` to the block timestamp. The PSM has no
@@ -90,7 +90,7 @@ anchor, and `map_balance_deltas` fails.
 The file prefix is the module's depth in the graph.
 
 - `1_map_protocol_components`: the component, in the anchor transaction.
-- `1_map_absolute_balances`: the seeds, and the new pocket's USDC at a `PocketSet`.
+- `1_map_absolute_balances`: the seeds, and the new pocket's USDC at the block's last `PocketSet`.
 - `1_store_pocket`: the pocket per component id, set at the anchor and by each `PocketSet`.
 - `2_map_balance_deltas`: transfer deltas at the PSM (USDS, sUSDS) and the pocket (USDC).
 - `3_store_component_balances`: applies the absolute balances and deltas in ordinal order.

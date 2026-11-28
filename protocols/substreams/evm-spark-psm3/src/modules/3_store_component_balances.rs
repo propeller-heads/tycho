@@ -6,7 +6,7 @@ use substreams::{
 };
 use tycho_substreams::prelude::*;
 
-/// The component's absolute balance per token, keyed `<component id>:<token hex>`:
+/// The component's absolute balance per token, keyed by [`balance_key`]:
 /// `map_absolute_balances` entries set it and `map_balance_deltas` entries add to it, in ordinal
 /// order. Panics when an entry's component id is not UTF-8, which the package's own maps never
 /// write.

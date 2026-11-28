@@ -289,7 +289,7 @@ mod tests {
     }
 
     #[rstest]
-    #[case::twenty_bytes(vec![0x9a; 20], Ok(Address::from(NEW_POCKET)))]
+    #[case::twenty_bytes(NEW_POCKET.to_vec(), Ok(Address::from(NEW_POCKET)))]
     #[case::too_short(vec![0x9a; 19], Err("stored pocket of 0xid has 19 bytes, not 20"))]
     #[case::a_padded_word(vec![0; 32], Err("stored pocket of 0xid has 32 bytes, not 20"))]
     fn test_pocket_address(#[case] bytes: Vec<u8>, #[case] expected: Result<Address, &str>) {

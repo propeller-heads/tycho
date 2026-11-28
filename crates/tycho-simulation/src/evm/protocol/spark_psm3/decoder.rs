@@ -5,8 +5,8 @@ use tycho_client::feed::{synchronizer::ComponentWithState, BlockHeader};
 use tycho_common::{models::token::Token, Bytes};
 
 use super::state::{
-    component_id, decode_balance, AttributeValues, SparkPsm3State, SusdsData, CHI_ATTRIBUTE,
-    POCKET_ATTRIBUTE, RHO_ATTRIBUTE, SSR_ATTRIBUTE,
+    component_id, decode_balance, AttributeValues, PsmHoldings, SparkPsm3State, SusdsData,
+    CHI_ATTRIBUTE, POCKET_ATTRIBUTE, RHO_ATTRIBUTE, SSR_ATTRIBUTE,
 };
 use crate::protocol::{
     errors::InvalidSnapshotError,
@@ -68,11 +68,12 @@ impl TryFromWithBlock<ComponentWithState, BlockHeader> for SparkPsm3State {
                     snapshot.component.tokens.len()
                 ))
             })?;
-        let holdings = [
-            token_and_balance(&snapshot, all_tokens, usdc)?,
-            token_and_balance(&snapshot, all_tokens, usds)?,
-            token_and_balance(&snapshot, all_tokens, susds)?,
-        ];
+        // The package lists the tokens as [USDC, USDS, sUSDS] (its Readme, Component).
+        let holdings = PsmHoldings {
+            usdc: token_and_balance(&snapshot, all_tokens, usdc)?,
+            usds: token_and_balance(&snapshot, all_tokens, usds)?,
+            susds: token_and_balance(&snapshot, all_tokens, susds)?,
+        };
 
         SparkPsm3State::try_new(psm, pocket, holdings, oracle, block.timestamp)
     }
@@ -193,7 +194,7 @@ mod tests {
     /// Quotes and limits at Base block 28017950 match the chain there, so every attribute and
     /// balance landed in its own field: a swapped `ssr` and `chi` would move the sUSDS quote.
     #[tokio::test]
-    async fn decodes_the_indexed_component() {
+    async fn test_decodes_the_indexed_component() {
         let state = decode(snapshot()).await.unwrap();
         // `previewSwapExactIn(sUSDS, USDS, 1e24)` at Base 28017950.
         let sold = BigUint::from(10u8).pow(24);
@@ -221,7 +222,7 @@ mod tests {
     /// swap block, reaches the state through the stream decoder: the limits follow the new
     /// custodian balance.
     #[tokio::test]
-    async fn the_stream_decoder_applies_a_balance_only_block() {
+    async fn test_the_stream_decoder_applies_a_balance_only_block() {
         use tycho_client::feed::{
             synchronizer::{Snapshot, StateSyncMessage},
             FeedMessage,
@@ -299,7 +300,7 @@ mod tests {
     #[case::rho(RHO_ATTRIBUTE)]
     #[case::pocket(POCKET_ATTRIBUTE)]
     #[tokio::test]
-    async fn a_missing_attribute_errors(#[case] name: &str) {
+    async fn test_a_missing_attribute_errors(#[case] name: &str) {
         let mut snapshot = snapshot();
         snapshot.state.attributes.remove(name);
         let err = decode(snapshot).await.unwrap_err();
@@ -313,13 +314,20 @@ mod tests {
     #[case::rho_wider_than_u64(RHO_ATTRIBUTE, vec![1u8; 9])]
     #[case::pocket_of_32_bytes(POCKET_ATTRIBUTE, vec![0u8; 32])]
     #[tokio::test]
-    async fn an_attribute_of_the_wrong_width_errors(#[case] name: &str, #[case] value: Vec<u8>) {
+    async fn test_an_attribute_of_the_wrong_width_errors(
+        #[case] name: &str,
+        #[case] value: Vec<u8>,
+    ) {
         let mut snapshot = snapshot();
         snapshot
             .state
             .attributes
             .insert(name.to_string(), Bytes::from(value));
-        assert!(matches!(decode(snapshot).await, Err(InvalidSnapshotError::ValueError(_))));
+        let attribute = format!("attribute {name}:");
+        assert!(matches!(
+            decode(snapshot).await,
+            Err(InvalidSnapshotError::ValueError(ref message)) if message.starts_with(&attribute)
+        ));
     }
 
     #[rstest]
@@ -342,7 +350,7 @@ mod tests {
         snapshot.component.id = "0x1601843c5E9bC251A3272907010AFa41Fa18347E".to_string();
     }, "is not a lowercase")]
     #[tokio::test]
-    async fn a_malformed_component_errors(
+    async fn test_a_malformed_component_errors(
         #[case] break_it: fn(&mut ComponentWithState),
         #[case] cause: &str,
     ) {

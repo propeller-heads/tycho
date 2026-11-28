@@ -4,8 +4,8 @@ use tycho_substreams::{models::ImplementationType, prelude::*};
 
 use crate::{config::Config, tracking::Tracking};
 
-/// The PSM3 component, emitted in the anchor transaction. Fails when the anchor block lacks the
-/// anchor transaction.
+/// The PSM3 component, emitted in the anchor transaction. Fails when the params do not parse or
+/// the anchor block lacks the anchor transaction.
 #[substreams::handlers::map]
 pub fn map_protocol_components(
     params: String,
@@ -38,6 +38,7 @@ fn protocol_components(
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
+    use substreams::hex;
     use tycho_substreams::models::{ChangeType, FinancialType};
 
     use super::*;
@@ -62,7 +63,11 @@ mod tests {
         assert_eq!(component.id, "0x2b05f8e1cacc6974fd79a673a341fe1f58d27266");
         assert_eq!(
             component.tokens,
-            vec![config.usdc.to_vec(), config.usds.to_vec(), config.susds.to_vec()]
+            vec![
+                hex!("af88d065e77c8cc2239327c5edb3a432268e5831").to_vec(), // USDC
+                hex!("6491c05a82219b8d1479057361ff1654749b876b").to_vec(), // USDS
+                hex!("ddb46999f8891663a8f2828d25298f70416d7610").to_vec(), // sUSDS
+            ]
         );
         assert!(component.static_att.is_empty());
         assert!(component.contracts.is_empty());

@@ -15,7 +15,10 @@ use crate::{
 };
 
 /// The block's `BlockChanges`: the component with its seeded attributes, the oracle and pocket
-/// updates, and the absolute balances. Readme.md, Component, lists the attributes.
+/// updates, and the absolute balances. Readme.md, Component, lists the attributes. Fails when the
+/// params do not parse, the anchor block lacks the anchor transaction, a created component has no
+/// transaction, a balance entry has no transaction, a store delta has no entry at its ordinal, or
+/// a store delta does not parse.
 #[substreams::handlers::map]
 pub fn map_protocol_changes(
     params: String,
@@ -386,20 +389,21 @@ mod tests {
         .unwrap_err();
         assert_eq!(
             err.to_string(),
-            format!("no balance entry at ordinal 12 for {}", balance_key(ID, &USDC))
+            "no balance entry at ordinal 12 for \
+             0x1601843c5e9bc251a3272907010afa41fa18347e:833589fcd6edb6e08f4c7c32d4f71b54bda02913"
         );
     }
 
     #[test]
     fn test_balance_entry_without_transaction_is_an_error() {
         let config = base_config();
-        let entry = BalanceDelta { ord: 7, tx: None, ..Default::default() };
+        let untransacted = BalanceDelta { ord: 7, tx: None, ..Default::default() };
         let err = protocol_changes(
             &config,
             &block(30_000_000, vec![]),
             Default::default(),
             Default::default(),
-            [entry].into_iter(),
+            [untransacted].into_iter(),
         )
         .unwrap_err();
         assert_eq!(err.to_string(), "balance entry at ordinal 7 without its transaction");

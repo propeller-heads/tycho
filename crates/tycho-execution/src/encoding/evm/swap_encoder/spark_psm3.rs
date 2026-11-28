@@ -12,7 +12,10 @@ use crate::encoding::{
 /// Encodes a swap through a Spark PSM3 for `SparkPsm3Executor`, whose doc gives the swap data's
 /// layout: the position of the token in and of the token out among the component's tokens.
 ///
-/// The chains it encodes for are the chains whose executor config lists `spark_psm3`.
+/// Each chain's executor is deployed with that chain's one PSM, which the swap data does not
+/// name: the encoder relies on the per-chain executor config pointing `spark_psm3` at it, and
+/// checks neither the component id nor the chain. Which chains are supported is decided by which
+/// chains have a `spark_psm3` executor.
 #[derive(Clone)]
 pub struct SparkPsm3SwapEncoder {
     executor_address: Bytes,
