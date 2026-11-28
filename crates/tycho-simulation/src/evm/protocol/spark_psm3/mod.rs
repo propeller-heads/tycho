@@ -3,3 +3,5 @@
 //! (`sparkdotfi/xchain-ssr-oracle@dc9fc30`).
 mod decoder;
 pub mod state;
+#[cfg(test)]
+mod test_fixtures;

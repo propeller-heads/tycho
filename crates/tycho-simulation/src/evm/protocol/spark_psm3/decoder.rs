@@ -5,8 +5,8 @@ use tycho_client::feed::{synchronizer::ComponentWithState, BlockHeader};
 use tycho_common::{models::token::Token, Bytes};
 
 use super::state::{
-    decode_balance, AttributeValues, SparkPsm3State, SusdsData, CHI_ATTRIBUTE, POCKET_ATTRIBUTE,
-    RHO_ATTRIBUTE, SSR_ATTRIBUTE,
+    component_id, decode_balance, AttributeValues, SparkPsm3State, SusdsData, CHI_ATTRIBUTE,
+    POCKET_ATTRIBUTE, RHO_ATTRIBUTE, SSR_ATTRIBUTE,
 };
 use crate::protocol::{
     errors::InvalidSnapshotError,
@@ -36,7 +36,7 @@ impl TryFromWithBlock<ComponentWithState, BlockHeader> for SparkPsm3State {
         let id = &snapshot.component.id;
         let psm = Address::from_str(id)
             .ok()
-            .filter(|psm| format!("{psm:#x}") == *id)
+            .filter(|psm| component_id(psm) == *id)
             .ok_or_else(|| {
                 InvalidSnapshotError::ValueError(format!(
                     "component id {id} is not a lowercase 0x-prefixed address"
@@ -61,25 +61,20 @@ impl TryFromWithBlock<ComponentWithState, BlockHeader> for SparkPsm3State {
             .pocket
             .ok_or_else(|| missing(POCKET_ATTRIBUTE))?;
 
-        let [usdc, usds, susds] = <[Bytes; 3]>::try_from(snapshot.component.tokens.clone())
-            .map_err(|tokens| {
+        let [usdc, usds, susds] = <&[Bytes; 3]>::try_from(snapshot.component.tokens.as_slice())
+            .map_err(|_not_three| {
                 InvalidSnapshotError::ValueError(format!(
                     "component {id} has {} tokens, not [USDC, USDS, sUSDS]",
-                    tokens.len()
+                    snapshot.component.tokens.len()
                 ))
             })?;
-        let (usdc, usdc_balance) = token_and_balance(&snapshot, all_tokens, &usdc)?;
-        let (usds, usds_balance) = token_and_balance(&snapshot, all_tokens, &usds)?;
-        let (susds, susds_balance) = token_and_balance(&snapshot, all_tokens, &susds)?;
+        let holdings = [
+            token_and_balance(&snapshot, all_tokens, usdc)?,
+            token_and_balance(&snapshot, all_tokens, usds)?,
+            token_and_balance(&snapshot, all_tokens, susds)?,
+        ];
 
-        SparkPsm3State::try_new(
-            psm,
-            pocket,
-            [usdc, usds, susds],
-            [usdc_balance, usds_balance, susds_balance],
-            oracle,
-            block.timestamp,
-        )
+        SparkPsm3State::try_new(psm, pocket, holdings, oracle, block.timestamp)
     }
 }
 
@@ -115,31 +110,23 @@ mod tests {
     use num_bigint::BigUint;
     use rstest::rstest;
     use tycho_common::{
-        models::{
-            protocol::{ProtocolComponent, ProtocolComponentState},
-            Chain,
-        },
+        models::protocol::{ProtocolComponent, ProtocolComponentState},
         simulation::protocol_sim::ProtocolSim,
     };
 
     use super::*;
+    use crate::evm::protocol::spark_psm3::test_fixtures::{
+        tokens, Deployment, BASE_PSM as PSM, BASE_SUSDS as SUSDS, BASE_USDC as USDC,
+        BASE_USDS as USDS,
+    };
 
-    const PSM: &str = "0x1601843c5e9bc251a3272907010afa41fa18347e";
-    const USDC: &str = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913";
-    const USDS: &str = "0x820c137fa70c8691f0e44dc420a5e53c168921dc";
-    const SUSDS: &str = "0x5875eee11cf8398102fdad704c9e96607675467a";
     /// The timestamp of Base block 28017950.
     const TIMESTAMP: u64 = 1_742_825_247;
 
     fn all_tokens() -> HashMap<Bytes, Token> {
-        [(USDC, "USDC", 6), (USDS, "USDS", 18), (SUSDS, "sUSDS", 18)]
+        tokens(Deployment::Base)
             .into_iter()
-            .map(|(address, symbol, decimals)| {
-                let address = Bytes::from_str(address).unwrap();
-                let token =
-                    Token::new(&address, symbol, decimals, 0, &[Some(50_000)], Chain::Base, 100);
-                (address, token)
-            })
+            .map(|token| (token.address.clone(), token))
             .collect()
     }
 

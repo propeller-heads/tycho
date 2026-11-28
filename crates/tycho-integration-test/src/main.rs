@@ -2611,6 +2611,8 @@ mod tests {
     #[case::etherfi(Chain::Ethereum, "etherfi", true)]
     #[case::lido_v4(Chain::Ethereum, "lido_v4", true)]
     #[case::lunarbase(Chain::Ethereum, "lunarbase", true)]
+    // Guards the decision to price `spark_psm3` at the observed block: it implements `apply_block`,
+    // which would otherwise qualify it for the list.
     #[case::spark_psm3(Chain::Base, "spark_psm3", false)]
     #[case::uniswap_v4_hooks_on_elysium(Chain::Elysium, "uniswap_v4_hooks", true)]
     #[case::uniswap_v4_hooks_on_ethereum(Chain::Ethereum, "uniswap_v4_hooks", false)]
