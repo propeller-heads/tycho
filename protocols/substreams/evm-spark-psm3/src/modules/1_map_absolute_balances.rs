@@ -13,7 +13,8 @@ use crate::{
 
 /// The component's balances known as absolute values. Each `BalanceDelta.delta` holds the balance
 /// itself, which `store_component_balances` sets rather than adds. Readme.md, Balances, gives the
-/// model. Panics when the eth_call for a new pocket's USDC fails.
+/// model. Fails when the params do not parse or the anchor block lacks the anchor transaction;
+/// panics when the eth_call for a new pocket's USDC fails.
 #[substreams::handlers::map]
 pub fn map_absolute_balances(params: String, block: eth::v2::Block) -> Result<BlockBalanceDeltas> {
     let config = Config::parse(&params)?;
@@ -27,7 +28,7 @@ pub fn map_absolute_balances(params: String, block: eth::v2::Block) -> Result<Bl
 fn absolute_balances(
     config: &Config,
     block: &eth::v2::Block,
-    usdc_of: impl Fn(&Config, &[u8]) -> BigInt,
+    usdc_of: impl Fn(&Config, Vec<u8>) -> BigInt,
 ) -> Result<Vec<BalanceDelta>> {
     let tracking = Tracking::of(config, block)?;
     let id = config.component_id();
@@ -51,7 +52,7 @@ fn absolute_balances(
         }
     }
     if let Some((view, event)) = tracked_events::<PocketSet>(block, &config.psm, tracking).last() {
-        let usdc = usdc_of(config, &event.new_pocket);
+        let usdc = usdc_of(config, event.new_pocket);
         balances.push(balance(view.log.ordinal, view.receipt.transaction, &config.usdc, usdc));
     }
     Ok(balances)
@@ -59,10 +60,11 @@ fn absolute_balances(
 
 /// `usdc.balanceOf(owner)` after the current block, by eth_call. Panics when the call fails, a
 /// provider fault.
-fn usdc_balance_of(config: &Config, owner: &[u8]) -> BigInt {
-    BalanceOf { owner: owner.to_vec() }
+fn usdc_balance_of(config: &Config, owner: Vec<u8>) -> BigInt {
+    let owner_hex = hex::encode(&owner);
+    BalanceOf { owner }
         .call(config.usdc.to_vec())
-        .unwrap_or_else(|| panic!("USDC balanceOf(0x{}) eth_call failed", hex::encode(owner)))
+        .unwrap_or_else(|| panic!("USDC balanceOf(0x{owner_hex}) eth_call failed"))
 }
 
 #[cfg(test)]
@@ -74,7 +76,7 @@ mod tests {
     use super::*;
     use crate::testing::*;
 
-    fn fake_usdc_of(config: &Config, owner: &[u8]) -> BigInt {
+    fn fake_usdc_of(config: &Config, owner: Vec<u8>) -> BigInt {
         assert_eq!(owner, NEW_POCKET, "usdc_of reads the new pocket");
         assert_eq!(config.usdc, Address::from(USDC));
         BigInt::from(123_456)

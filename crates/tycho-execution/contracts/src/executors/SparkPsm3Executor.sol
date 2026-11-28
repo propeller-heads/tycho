@@ -6,6 +6,7 @@ import {TransferManager} from "../TransferManager.sol";
 
 error SparkPsm3Executor__InvalidDataLength();
 error SparkPsm3Executor__InvalidAsset();
+error SparkPsm3Executor__UnhandledAsset();
 
 /// The subset of Spark's PSM3 (sparkdotfi/spark-psm, src/PSM3.sol) the executor uses.
 interface IPSM3 {
@@ -26,11 +27,12 @@ interface IPSM3 {
 /// directions: USDC and USDS one to one after decimal scaling, and sUSDS at the rate the PSM reads
 /// from its rate provider.
 ///
-/// The constructor reads the PSM's three tokens and stores them as immutables. The swap data is
-/// two bytes, the `Asset` of the token in and of the token out, whose ordinals are the positions
-/// of the tokens in the indexed component's token list. The PSM, the tokens and the approved
-/// spender never come from the swap data; the only address the router passes on is the receiver
-/// of the output.
+/// Each chain deploys the executor with its one PSM, so the swap data does not name it; the
+/// encoder relies on the per-chain executor config to route `spark_psm3` here. The constructor
+/// reads the PSM's three tokens and stores them as immutables. The swap data is two bytes, the
+/// `Asset` of the token in and of the token out, whose ordinals are the positions of the tokens in
+/// the indexed component's token list. The PSM, the tokens and the approved spender never come
+/// from the swap data; the only address the router passes on is the receiver of the output.
 ///
 /// The PSM pulls the input with `transferFrom(msg.sender)`, so the router approves the PSM
 /// (`ProtocolWillDebit`) and nothing can be transferred in first. It pays the output to the
@@ -103,8 +105,10 @@ contract SparkPsm3Executor is IExecutor {
     function _token(Asset asset) internal view returns (address) {
         if (asset == Asset.Usdc) return _usdc;
         if (asset == Asset.Usds) return _usds;
-        // `_asset` admits no value past `Asset.Susds`.
-        return _susds;
+        if (asset == Asset.Susds) return _susds;
+        // Unreachable while `_asset` bounds-checks against `type(Asset).max`: a variant added to
+        // `Asset` without a branch here.
+        revert SparkPsm3Executor__UnhandledAsset();
     }
 
     function _decodeData(bytes calldata data)

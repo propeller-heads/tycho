@@ -24,9 +24,8 @@ interface IPSM3Preview {
     function pocket() external view returns (address);
 }
 
-/// The PSM3 deployments and their tokens, and the blocks the tests fork at: the pinned blocks of
-/// the integration's research, where both PSMs hold inventory of every token and `pocket()` is
-/// the PSM itself.
+/// The PSM3 deployments and their tokens, and the blocks the tests fork at, where both PSMs hold
+/// inventory of every token and `pocket()` is the PSM itself.
 abstract contract SparkPsm3Deployments is Constants {
     address internal constant BASE_PSM =
         0x1601843c5E9bC251A3272907010AFa41Fa18347E;
@@ -211,7 +210,7 @@ abstract contract SparkPsm3ExecutorTestBase is TestUtils, SparkPsm3Deployments {
     /// @dev USDS below 1e12 wei is worth less than one USDC unit: the PSM pulls the whole input
     ///      and pays nothing, and the executor passes that on. The router's minAmountOut, which
     ///      may not be zero, is what rejects such a swap.
-    function testUsdsDustToUsdcPullsTheInputAndPaysNothing() public {
+    function testUsdsDustToUsdcPaysZero() public {
         uint256 amountIn = 1e12 - 1;
         assertEq(
             _preview(

@@ -2992,7 +2992,7 @@ tests:
     }
 
     #[test]
-    fn base_spark_psm3_uses_shared_package_config() {
+    fn test_base_spark_psm3_uses_shared_package_config() {
         spark_psm3_clone_uses_shared_package_config(
             Chain::Base,
             "base-spark-psm3",
@@ -3001,7 +3001,7 @@ tests:
     }
 
     #[test]
-    fn arbitrum_spark_psm3_uses_shared_package_config() {
+    fn test_arbitrum_spark_psm3_uses_shared_package_config() {
         spark_psm3_clone_uses_shared_package_config(
             Chain::Arbitrum,
             "arbitrum-spark-psm3",
