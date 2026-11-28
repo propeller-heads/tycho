@@ -116,8 +116,7 @@ mod tests {
 
     use super::*;
     use crate::evm::protocol::spark_psm3::test_fixtures::{
-        tokens, Deployment, BASE_PSM as PSM, BASE_SUSDS as SUSDS, BASE_USDC as USDC,
-        BASE_USDS as USDS,
+        tokens, Deployment, BASE_PSM, BASE_SUSDS, BASE_USDC, BASE_USDS,
     };
 
     /// The timestamp of Base block 28017950.
@@ -130,7 +129,7 @@ mod tests {
             .collect()
     }
 
-    fn token(address: &str) -> Token {
+    fn base_token(address: &str) -> Token {
         all_tokens()[&Bytes::from_str(address).unwrap()].clone()
     }
 
@@ -147,7 +146,7 @@ mod tests {
     fn snapshot() -> ComponentWithState {
         ComponentWithState {
             state: ProtocolComponentState {
-                component_id: PSM.to_string(),
+                component_id: BASE_PSM.to_string(),
                 attributes: HashMap::from([
                     (
                         SSR_ATTRIBUTE.to_string(),
@@ -158,17 +157,17 @@ mod tests {
                         Bytes::from_str("0x0360544526a5928bbf482d63").unwrap(),
                     ),
                     (RHO_ATTRIBUTE.to_string(), Bytes::from_str("0x67e16583").unwrap()),
-                    (POCKET_ATTRIBUTE.to_string(), Bytes::from_str(PSM).unwrap()),
+                    (POCKET_ATTRIBUTE.to_string(), Bytes::from_str(BASE_PSM).unwrap()),
                 ]),
                 balances: HashMap::from([
-                    (Bytes::from_str(USDC).unwrap(), uint("14723682269834")),
-                    (Bytes::from_str(USDS).unwrap(), uint("43774875900653464259333335")),
-                    (Bytes::from_str(SUSDS).unwrap(), uint("38013607875194864265268574")),
+                    (Bytes::from_str(BASE_USDC).unwrap(), uint("14723682269834")),
+                    (Bytes::from_str(BASE_USDS).unwrap(), uint("43774875900653464259333335")),
+                    (Bytes::from_str(BASE_SUSDS).unwrap(), uint("38013607875194864265268574")),
                 ]),
             },
             component: ProtocolComponent {
-                id: PSM.to_string(),
-                tokens: [USDC, USDS, SUSDS]
+                id: BASE_PSM.to_string(),
+                tokens: [BASE_USDC, BASE_USDS, BASE_SUSDS]
                     .iter()
                     .map(|t| Bytes::from_str(t).unwrap())
                     .collect(),
@@ -199,21 +198,21 @@ mod tests {
         // `previewSwapExactIn(sUSDS, USDS, 1e24)` at Base 28017950.
         let sold = BigUint::from(10u8).pow(24);
         let quote = state
-            .get_amount_out(sold, &token(SUSDS), &token(USDS))
+            .get_amount_out(sold, &base_token(BASE_SUSDS), &base_token(BASE_USDS))
             .unwrap();
         assert_eq!(quote.amount, BigUint::from(1_044_910_463_423_287_864_143_308u128));
         // The USDC balance (14723682269834) takes at most (balance + 1) * 1e12 - 1 USDS-wei.
         let (max_in, max_out) = state
-            .get_limits(Bytes::from_str(USDS).unwrap(), Bytes::from_str(USDC).unwrap())
+            .get_limits(Bytes::from_str(BASE_USDS).unwrap(), Bytes::from_str(BASE_USDC).unwrap())
             .unwrap();
         assert_eq!(max_in, BigUint::from(14_723_682_269_834_999_999_999_999u128));
         assert_eq!(max_out, BigUint::from(14_723_682_269_834u64));
         let (_, max_susds) = state
-            .get_limits(Bytes::from_str(USDS).unwrap(), Bytes::from_str(SUSDS).unwrap())
+            .get_limits(Bytes::from_str(BASE_USDS).unwrap(), Bytes::from_str(BASE_SUSDS).unwrap())
             .unwrap();
         assert_eq!(max_susds, BigUint::from(38_013_607_875_194_864_265_268_574u128));
         let (_, max_usds) = state
-            .get_limits(Bytes::from_str(SUSDS).unwrap(), Bytes::from_str(USDS).unwrap())
+            .get_limits(Bytes::from_str(BASE_SUSDS).unwrap(), Bytes::from_str(BASE_USDS).unwrap())
             .unwrap();
         assert_eq!(max_usds, BigUint::from(43_774_875_900_653_464_259_333_335u128));
     }
@@ -249,27 +248,34 @@ mod tests {
 
     #[rstest]
     #[case::missing_balance(|snapshot: &mut ComponentWithState| {
-        snapshot.state.balances.remove(&Bytes::from_str(SUSDS).unwrap());
-    })]
+        snapshot.state.balances.remove(&Bytes::from_str(BASE_SUSDS).unwrap());
+    }, "missing balance for token")]
     #[case::balance_wider_than_u256(|snapshot: &mut ComponentWithState| {
-        snapshot.state.balances.insert(Bytes::from_str(USDC).unwrap(), Bytes::from(vec![1u8; 33]));
-    })]
+        snapshot.state.balances.insert(Bytes::from_str(BASE_USDC).unwrap(), Bytes::from(vec![1u8; 33]));
+    }, "does not fit 256 bits")]
     #[case::two_tokens(|snapshot: &mut ComponentWithState| {
         snapshot.component.tokens.pop();
-    })]
+    }, "has 2 tokens")]
     #[case::unknown_token(|snapshot: &mut ComponentWithState| {
         snapshot.component.tokens[2] = Bytes::from_str("0x0000000000000000000000000000000000000001").unwrap();
-    })]
+    }, "unknown token")]
     #[case::id_not_an_address(|snapshot: &mut ComponentWithState| {
         snapshot.component.id = "psm3".to_string();
-    })]
+    }, "is not a lowercase")]
     #[case::id_not_lowercase(|snapshot: &mut ComponentWithState| {
         snapshot.component.id = "0x1601843c5E9bC251A3272907010AFa41Fa18347E".to_string();
-    })]
+    }, "is not a lowercase")]
     #[tokio::test]
-    async fn a_malformed_component_errors(#[case] break_it: fn(&mut ComponentWithState)) {
+    async fn a_malformed_component_errors(
+        #[case] break_it: fn(&mut ComponentWithState),
+        #[case] cause: &str,
+    ) {
         let mut snapshot = snapshot();
         break_it(&mut snapshot);
-        assert!(matches!(decode(snapshot).await, Err(InvalidSnapshotError::ValueError(_))));
+        let err = decode(snapshot).await.unwrap_err();
+        assert!(
+            matches!(err, InvalidSnapshotError::ValueError(ref message) if message.contains(cause)),
+            "{err:?}"
+        );
     }
 }
