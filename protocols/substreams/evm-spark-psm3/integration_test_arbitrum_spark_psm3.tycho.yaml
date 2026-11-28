@@ -40,3 +40,22 @@ tests:
           pocket: "0x2b05f8e1cacc6974fd79a673a341fe1f58d27266"
         # The test manifest's anchor transaction, a PSM swap and the second of block 525335273.
         creation_tx: "0x8a2bbfb97b6242ca6455d78eb3d0d3ca56b5a90366864749630629282f4c560b"
+  # The same range stopped before the oracle update at 525356442, so the ladder and the limits run
+  # on the triple the update replaces. The indexer may commit the block after the stop block, so
+  # the stop block is two before the update.
+  - name: test_arbitrum_before_oracle_update
+    start_block: 525335273
+    stop_block: 525356440
+    expected_components:
+      - id: "0x2b05f8e1cacc6974fd79a673a341fe1f58d27266"
+        tokens:
+          - "0xaf88d065e77c8cC2239327C5EDb3A432268e5831" # USDC
+          - "0x6491c05A82219b8D1479057361ff1654749b876b" # USDS
+          - "0xdDb46999F8891663a8F2828d25298f70416d7610" # sUSDS
+        # The oracle's slot 1 at blocks 525356440 and 525356441.
+        state_attributes:
+          ssr: "0x033b2e3cb03a167c715dfc4f"
+          chi: "0x039a762de4da7784ef9da49e"
+          rho: "0x6aeb55a7"
+          pocket: "0x2b05f8e1cacc6974fd79a673a341fe1f58d27266"
+        creation_tx: "0x8a2bbfb97b6242ca6455d78eb3d0d3ca56b5a90366864749630629282f4c560b"
