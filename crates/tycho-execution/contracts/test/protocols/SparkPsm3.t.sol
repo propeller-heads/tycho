@@ -12,8 +12,7 @@ import {TransferManager} from "@src/TransferManager.sol";
 import {
     SparkPsm3Executor,
     SparkPsm3Executor__InvalidAsset,
-    SparkPsm3Executor__InvalidDataLength,
-    SparkPsm3Executor__SameAsset
+    SparkPsm3Executor__InvalidDataLength
 } from "@src/executors/SparkPsm3Executor.sol";
 
 interface IPSM3Preview {
@@ -28,11 +27,9 @@ interface IPSM3Preview {
 /// The PSM3 deployments and their tokens, and the blocks the tests fork at: the pinned blocks of
 /// the integration's research, where both PSMs hold inventory of every token and `pocket()` is
 /// the PSM itself.
-abstract contract SparkPsm3Deployments {
+abstract contract SparkPsm3Deployments is Constants {
     address internal constant BASE_PSM =
         0x1601843c5E9bC251A3272907010AFa41Fa18347E;
-    address internal constant BASE_PSM_USDC =
-        0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913;
     address internal constant BASE_PSM_USDS =
         0x820C137fa70C8691f0e44Dc420a5e53c168921Dc;
     address internal constant BASE_PSM_SUSDS =
@@ -41,8 +38,6 @@ abstract contract SparkPsm3Deployments {
 
     address internal constant ARBITRUM_PSM =
         0x2B05F8e1cACC6974fD79A673a341Fe1f58d27266;
-    address internal constant ARBITRUM_PSM_USDC =
-        0xaf88d065e77c8cC2239327C5EDb3A432268e5831;
     address internal constant ARBITRUM_PSM_USDS =
         0x6491c05A82219b8D1479057361ff1654749b876b;
     address internal constant ARBITRUM_PSM_SUSDS =
@@ -55,6 +50,37 @@ abstract contract SparkPsm3Deployments {
     address internal constant SPARK_PSM3_EXECUTOR =
         address(uint160(uint256(keccak256("tycho.test.SparkPsm3Executor"))));
 
+    /// The PSM of the test's chain and its `[USDC, USDS, sUSDS]`, indexed by `Asset`.
+    address internal _psm;
+    address[3] internal _tokens;
+
+    function _selectBase() internal {
+        _psm = BASE_PSM;
+        _tokens = [BASE_USDC, BASE_PSM_USDS, BASE_PSM_SUSDS];
+    }
+
+    function _selectArbitrum() internal {
+        _psm = ARBITRUM_PSM;
+        _tokens = [ARBITRUM_USDC, ARBITRUM_PSM_USDS, ARBITRUM_PSM_SUSDS];
+    }
+
+    function _token(SparkPsm3Executor.Asset asset)
+        internal
+        view
+        returns (address)
+    {
+        return _tokens[uint8(asset)];
+    }
+
+    function _preview(
+        SparkPsm3Executor.Asset assetIn,
+        SparkPsm3Executor.Asset assetOut,
+        uint256 amountIn
+    ) internal view returns (uint256) {
+        return IPSM3Preview(_psm)
+            .previewSwapExactIn(_token(assetIn), _token(assetOut), amountIn);
+    }
+
     function _data(
         SparkPsm3Executor.Asset assetIn,
         SparkPsm3Executor.Asset assetOut
@@ -63,71 +89,49 @@ abstract contract SparkPsm3Deployments {
     }
 }
 
-contract SparkPsm3ExecutorExposed is SparkPsm3Executor {
-    constructor(address psm_) SparkPsm3Executor(psm_) {}
-
-    function decodeData(bytes calldata data)
-        external
-        pure
-        returns (Asset assetIn, Asset assetOut)
-    {
-        return _decodeData(data);
-    }
-}
-
 /// Executor-level tests against a real PSM: the executor is called directly, holding the input
 /// and its approval the way the router would after its `ProtocolWillDebit` transfer.
-abstract contract SparkPsm3ExecutorTestBase is
-    Constants,
-    TestUtils,
-    SparkPsm3Deployments
-{
-    SparkPsm3ExecutorExposed internal executor;
-    address internal psm;
-    address[3] internal tokens;
+abstract contract SparkPsm3ExecutorTestBase is TestUtils, SparkPsm3Deployments {
+    SparkPsm3Executor internal _executor;
 
     function _fork() internal virtual;
 
     function setUp() public {
         _fork();
-        executor = new SparkPsm3ExecutorExposed(psm);
-        assertEq(IPSM3Preview(psm).pocket(), psm);
+        _executor = new SparkPsm3Executor(_psm);
+        assertEq(IPSM3Preview(_psm).pocket(), _psm);
     }
 
-    /// @dev Swaps `amountIn` of `tokens[assetIn]` through the executor and checks the receiver
-    ///      gets exactly the PSM's own quote and the executor keeps nothing.
+    /// @dev Gives the executor `amountIn` of the token in and approves the PSM for it, as the
+    ///      router does before it calls the executor.
+    function _fundExecutor(SparkPsm3Executor.Asset assetIn, uint256 amountIn)
+        internal
+    {
+        deal(_token(assetIn), address(_executor), amountIn);
+        vm.prank(address(_executor));
+        IERC20(_token(assetIn)).approve(_psm, amountIn);
+    }
+
+    /// @dev Swaps `amountIn` through the executor and checks the receiver gets exactly the PSM's
+    ///      own quote, the PSM gets the whole input and the executor keeps nothing.
     function _swap(
         SparkPsm3Executor.Asset assetIn,
         SparkPsm3Executor.Asset assetOut,
         uint256 amountIn
-    ) internal returns (uint256 received) {
-        address tokenIn = tokens[uint8(assetIn)];
-        address tokenOut = tokens[uint8(assetOut)];
-        uint256 expected =
-            IPSM3Preview(psm).previewSwapExactIn(tokenIn, tokenOut, amountIn);
-        deal(tokenIn, address(executor), amountIn);
-        vm.prank(address(executor));
-        IERC20(tokenIn).approve(psm, amountIn);
+    ) internal {
+        address tokenIn = _token(assetIn);
+        address tokenOut = _token(assetOut);
+        uint256 expected = _preview(assetIn, assetOut, amountIn);
+        _fundExecutor(assetIn, amountIn);
+        uint256 outBefore = IERC20(tokenOut).balanceOf(BOB);
+        uint256 psmInBefore = IERC20(tokenIn).balanceOf(_psm);
 
-        uint256 before = IERC20(tokenOut).balanceOf(BOB);
-        executor.swap(amountIn, _data(assetIn, assetOut), BOB);
-        received = IERC20(tokenOut).balanceOf(BOB) - before;
+        _executor.swap(amountIn, _data(assetIn, assetOut), BOB);
 
-        assertEq(received, expected);
-        assertEq(IERC20(tokenIn).balanceOf(address(executor)), 0);
-        assertEq(IERC20(tokenOut).balanceOf(address(executor)), 0);
-    }
-
-    function testConstructorReadsThePsmTokens() public view {
-        for (uint8 i; i < 3; ++i) {
-            SparkPsm3Executor.Asset assetIn = SparkPsm3Executor.Asset(i);
-            SparkPsm3Executor.Asset assetOut =
-                SparkPsm3Executor.Asset((i + 1) % 3);
-            (,, address tokenIn, address tokenOut,) =
-                executor.getTransferData(_data(assetIn, assetOut));
-            assertEq(tokenIn, tokens[i]);
-            assertEq(tokenOut, tokens[(i + 1) % 3]);
-        }
+        assertEq(IERC20(tokenOut).balanceOf(BOB) - outBefore, expected);
+        assertEq(IERC20(tokenIn).balanceOf(_psm) - psmInBefore, amountIn);
+        assertEq(IERC20(tokenIn).balanceOf(address(_executor)), 0);
+        assertEq(IERC20(tokenOut).balanceOf(address(_executor)), 0);
     }
 
     function testGetTransferDataEveryDirection() public view {
@@ -140,7 +144,7 @@ abstract contract SparkPsm3ExecutorTestBase is
                     address tokenIn,
                     address tokenOut,
                     bool outputToRouter
-                ) = executor.getTransferData(
+                ) = _executor.getTransferData(
                     _data(
                         SparkPsm3Executor.Asset(i), SparkPsm3Executor.Asset(j)
                     )
@@ -149,9 +153,9 @@ abstract contract SparkPsm3ExecutorTestBase is
                     uint8(transferType),
                     uint8(TransferManager.TransferType.ProtocolWillDebit)
                 );
-                assertEq(receiver, psm);
-                assertEq(tokenIn, tokens[i]);
-                assertEq(tokenOut, tokens[j]);
+                assertEq(receiver, _psm);
+                assertEq(tokenIn, _tokens[i]);
+                assertEq(tokenOut, _tokens[j]);
                 assertFalse(outputToRouter);
             }
         }
@@ -159,7 +163,7 @@ abstract contract SparkPsm3ExecutorTestBase is
 
     function testFundsExpectedAddressIsTheCaller() public view {
         assertEq(
-            executor.fundsExpectedAddress(
+            _executor.fundsExpectedAddress(
                 _data(
                     SparkPsm3Executor.Asset.Usdc, SparkPsm3Executor.Asset.Susds
                 )
@@ -204,16 +208,42 @@ abstract contract SparkPsm3ExecutorTestBase is
         );
     }
 
+    /// @dev USDS below 1e12 wei is worth less than one USDC unit: the PSM pulls the whole input
+    ///      and pays nothing, and the executor passes that on. The router's minAmountOut, which
+    ///      may not be zero, is what rejects such a swap.
+    function testUsdsDustToUsdcPullsTheInputAndPaysNothing() public {
+        uint256 amountIn = 1e12 - 1;
+        assertEq(
+            _preview(
+                SparkPsm3Executor.Asset.Usds,
+                SparkPsm3Executor.Asset.Usdc,
+                amountIn
+            ),
+            0
+        );
+        _swap(
+            SparkPsm3Executor.Asset.Usds, SparkPsm3Executor.Asset.Usdc, amountIn
+        );
+    }
+
+    function testZeroInputReverts() public {
+        vm.expectRevert(bytes("PSM3/invalid-amountIn"));
+        _executor.swap(
+            0,
+            _data(SparkPsm3Executor.Asset.Usdc, SparkPsm3Executor.Asset.Usds),
+            BOB
+        );
+    }
+
     /// @dev The PSM pays from its own inventory, so one unit past the custodian's balance of the
     ///      token out reverts the swap.
     function testSwapPastTheInventoryReverts() public {
-        uint256 inventory = IERC20(tokens[0]).balanceOf(psm);
+        uint256 inventory =
+            IERC20(_token(SparkPsm3Executor.Asset.Usdc)).balanceOf(_psm);
         uint256 amountIn = (inventory + 1) * 1e12;
-        deal(tokens[1], address(executor), amountIn);
-        vm.prank(address(executor));
-        IERC20(tokens[1]).approve(psm, amountIn);
+        _fundExecutor(SparkPsm3Executor.Asset.Usds, amountIn);
         vm.expectRevert(bytes("SafeERC20/transfer-failed"));
-        executor.swap(
+        _executor.swap(
             amountIn,
             _data(SparkPsm3Executor.Asset.Usds, SparkPsm3Executor.Asset.Usdc),
             BOB
@@ -224,54 +254,26 @@ abstract contract SparkPsm3ExecutorTestBase is
 contract SparkPsm3ExecutorBaseTest is SparkPsm3ExecutorTestBase {
     function _fork() internal override {
         vm.createSelectFork(vm.rpcUrl("base"), BASE_FORK_BLOCK);
-        psm = BASE_PSM;
-        tokens = [BASE_PSM_USDC, BASE_PSM_USDS, BASE_PSM_SUSDS];
+        _selectBase();
     }
 
-    /// @dev The asset ordinals are the wire format the Rust encoder writes.
-    function testAssetOrdinals() public pure {
-        assertEq(uint8(SparkPsm3Executor.Asset.Usdc), 0);
-        assertEq(uint8(SparkPsm3Executor.Asset.Usds), 1);
-        assertEq(uint8(SparkPsm3Executor.Asset.Susds), 2);
-    }
-
-    function testDecodeData() public view {
-        (SparkPsm3Executor.Asset assetIn, SparkPsm3Executor.Asset assetOut) = executor.decodeData(
-            _data(SparkPsm3Executor.Asset.Susds, SparkPsm3Executor.Asset.Usdc)
-        );
-        assertEq(uint8(assetIn), uint8(SparkPsm3Executor.Asset.Susds));
-        assertEq(uint8(assetOut), uint8(SparkPsm3Executor.Asset.Usdc));
-    }
-
-    function testDecodeDataInvalidLength() public {
+    function testInvalidDataLengthReverts() public {
         vm.expectRevert(SparkPsm3Executor__InvalidDataLength.selector);
-        executor.decodeData(hex"00");
+        _executor.getTransferData(hex"00");
         vm.expectRevert(SparkPsm3Executor__InvalidDataLength.selector);
-        executor.decodeData(hex"000102");
+        _executor.getTransferData(hex"000102");
     }
 
-    function testDecodeDataInvalidAsset() public {
+    function testInvalidAssetReverts() public {
         vm.expectRevert(SparkPsm3Executor__InvalidAsset.selector);
-        executor.decodeData(hex"0300");
+        _executor.getTransferData(hex"0300");
         vm.expectRevert(SparkPsm3Executor__InvalidAsset.selector);
-        executor.decodeData(hex"00ff");
+        _executor.getTransferData(hex"00ff");
     }
 
-    function testDecodeDataSameAsset() public {
-        vm.expectRevert(SparkPsm3Executor__SameAsset.selector);
-        executor.decodeData(hex"0202");
-    }
-
-    function testGetTransferDataRejectsInvalidData() public {
-        vm.expectRevert(SparkPsm3Executor__SameAsset.selector);
-        executor.getTransferData(hex"0101");
-        vm.expectRevert(SparkPsm3Executor__InvalidAsset.selector);
-        executor.getTransferData(hex"0003");
-    }
-
-    /// @dev Cross-language check: decodes the exact bytes the Rust encoder wrote for each
-    ///      direction.
-    function testDecodeRustEncodedData() public view {
+    /// @dev Cross-language check: the exact bytes the Rust encoder wrote for each direction name
+    ///      the tokens of that direction.
+    function testRustEncodedDataNamesItsTokens() public view {
         string[6] memory names = [
             "spark_psm3_usdc_to_usds",
             "spark_psm3_usdc_to_susds",
@@ -280,15 +282,19 @@ contract SparkPsm3ExecutorBaseTest is SparkPsm3ExecutorTestBase {
             "spark_psm3_susds_to_usdc",
             "spark_psm3_susds_to_usds"
         ];
-        uint8[2][6] memory expected =
-            [[0, 1], [0, 2], [1, 0], [1, 2], [2, 0], [2, 1]];
+        address[2][6] memory expected = [
+            [BASE_USDC, BASE_PSM_USDS],
+            [BASE_USDC, BASE_PSM_SUSDS],
+            [BASE_PSM_USDS, BASE_USDC],
+            [BASE_PSM_USDS, BASE_PSM_SUSDS],
+            [BASE_PSM_SUSDS, BASE_USDC],
+            [BASE_PSM_SUSDS, BASE_PSM_USDS]
+        ];
         for (uint256 k; k < names.length; ++k) {
-            (
-                SparkPsm3Executor.Asset assetIn,
-                SparkPsm3Executor.Asset assetOut
-            ) = executor.decodeData(loadCallDataFromFile(names[k]));
-            assertEq(uint8(assetIn), expected[k][0]);
-            assertEq(uint8(assetOut), expected[k][1]);
+            (,, address tokenIn, address tokenOut,) =
+                _executor.getTransferData(loadCallDataFromFile(names[k]));
+            assertEq(tokenIn, expected[k][0]);
+            assertEq(tokenOut, expected[k][1]);
         }
     }
 }
@@ -296,17 +302,65 @@ contract SparkPsm3ExecutorBaseTest is SparkPsm3ExecutorTestBase {
 contract SparkPsm3ExecutorArbitrumTest is SparkPsm3ExecutorTestBase {
     function _fork() internal override {
         vm.createSelectFork(vm.rpcUrl("arbitrum"), ARBITRUM_FORK_BLOCK);
-        psm = ARBITRUM_PSM;
-        tokens = [ARBITRUM_PSM_USDC, ARBITRUM_PSM_USDS, ARBITRUM_PSM_SUSDS];
+        _selectArbitrum();
     }
 }
 
-/// Router tests on Base: the router approves the PSM for each hop's input, the PSM pulls it and
-/// pays the receiver, and the router revokes what the PSM did not pull.
-contract TychoRouterForSparkPsm3BaseTest is
+/// Router tests: the router approves the PSM for each hop's input, the PSM pulls it and pays the
+/// receiver, and the router revokes what the PSM did not pull.
+abstract contract SparkPsm3RouterTestBase is
     TychoRouterTestSetup,
     SparkPsm3Deployments
 {
+    function _select() internal virtual;
+
+    function setUp() public override {
+        _select();
+        super.setUp();
+        deployExecutorAt(
+            "SparkPsm3Executor.sol:SparkPsm3Executor",
+            abi.encode(_psm),
+            SPARK_PSM3_EXECUTOR
+        );
+    }
+
+    function _assertNothingAtTheRouter() internal view {
+        for (uint256 i; i < 3; ++i) {
+            assertEq(IERC20(_tokens[i]).balanceOf(tychoRouterAddr), 0);
+            assertEq(IERC20(_tokens[i]).allowance(tychoRouterAddr, _psm), 0);
+        }
+    }
+
+    function _fundBob(SparkPsm3Executor.Asset asset, uint256 amount) internal {
+        deal(_token(asset), BOB, amount);
+        vm.prank(BOB);
+        IERC20(_token(asset)).approve(tychoRouterAddr, amount);
+    }
+
+    /// @dev Runs the Rust-encoded calldata `name` as BOB and checks BOB receives `expected` of
+    ///      `assetOut`, spends all of `assetIn`, and nothing stays at the router.
+    function _runRustCalldata(
+        string memory name,
+        SparkPsm3Executor.Asset assetIn,
+        SparkPsm3Executor.Asset assetOut,
+        uint256 amountIn,
+        uint256 expected
+    ) internal {
+        _fundBob(assetIn, amountIn);
+
+        vm.prank(BOB);
+        (bool success, bytes memory result) =
+            tychoRouterAddr.call(loadCallDataFromFile(name));
+
+        assertTrue(success, "Rust-encoded Spark PSM3 route failed");
+        assertEq(abi.decode(result, (uint256)), expected);
+        assertEq(IERC20(_token(assetOut)).balanceOf(BOB), expected);
+        assertEq(IERC20(_token(assetIn)).balanceOf(BOB), 0);
+        _assertNothingAtTheRouter();
+    }
+}
+
+contract TychoRouterForSparkPsm3BaseTest is SparkPsm3RouterTestBase {
     function getChain() public pure override returns (string memory) {
         return "base";
     }
@@ -315,59 +369,26 @@ contract TychoRouterForSparkPsm3BaseTest is
         return BASE_FORK_BLOCK;
     }
 
-    function setUp() public override {
-        super.setUp();
-        deployExecutorAt(
-            "SparkPsm3Executor.sol:SparkPsm3Executor",
-            abi.encode(BASE_PSM),
-            SPARK_PSM3_EXECUTOR
-        );
-    }
-
-    function _preview(address tokenIn, address tokenOut, uint256 amountIn)
-        internal
-        view
-        returns (uint256)
-    {
-        return
-            IPSM3Preview(BASE_PSM)
-                .previewSwapExactIn(tokenIn, tokenOut, amountIn);
-    }
-
-    function _assertNothingAtTheRouter() internal view {
-        address[3] memory tokens =
-            [BASE_PSM_USDC, BASE_PSM_USDS, BASE_PSM_SUSDS];
-        for (uint256 i; i < 3; ++i) {
-            assertEq(IERC20(tokens[i]).balanceOf(tychoRouterAddr), 0);
-            assertEq(IERC20(tokens[i]).allowance(tychoRouterAddr, BASE_PSM), 0);
-        }
-    }
-
-    function _fundBob(address token, uint256 amount) internal {
-        deal(token, BOB, amount);
-        vm.prank(BOB);
-        IERC20(token).approve(tychoRouterAddr, amount);
+    function _select() internal override {
+        _selectBase();
     }
 
     function testSingleSwapRustCalldata() public {
         // 1000 USDC -> sUSDS
         uint256 amountIn = 1000e6;
-        uint256 expected = _preview(BASE_PSM_USDC, BASE_PSM_SUSDS, amountIn);
-        assertEq(expected, 894670955000000000000);
-        _fundBob(BASE_PSM_USDC, amountIn);
-
-        vm.prank(BOB);
-        (bool success, bytes memory result) = tychoRouterAddr.call(
-            loadCallDataFromFile(
-                "test_single_encoding_strategy_spark_psm3_base"
-            )
+        uint256 expected = _preview(
+            SparkPsm3Executor.Asset.Usdc,
+            SparkPsm3Executor.Asset.Susds,
+            amountIn
         );
-
-        assertTrue(success, "Rust-encoded Spark PSM3 swap failed");
-        assertEq(abi.decode(result, (uint256)), expected);
-        assertEq(IERC20(BASE_PSM_SUSDS).balanceOf(BOB), expected);
-        assertEq(IERC20(BASE_PSM_USDC).balanceOf(BOB), 0);
-        _assertNothingAtTheRouter();
+        assertEq(expected, 894670955000000000000);
+        _runRustCalldata(
+            "test_single_encoding_strategy_spark_psm3_base",
+            SparkPsm3Executor.Asset.Usdc,
+            SparkPsm3Executor.Asset.Susds,
+            amountIn,
+            expected
+        );
     }
 
     /// @dev The second hop is funded only by the first hop's sUSDS, which the PSM paid to the
@@ -375,21 +396,23 @@ contract TychoRouterForSparkPsm3BaseTest is
     function testSequentialSwapRustCalldata() public {
         // 1000 USDS -> sUSDS -> USDC
         uint256 amountIn = 1000e18;
-        uint256 susds = _preview(BASE_PSM_USDS, BASE_PSM_SUSDS, amountIn);
-        uint256 expected = _preview(BASE_PSM_SUSDS, BASE_PSM_USDC, susds);
+        uint256 susds = _preview(
+            SparkPsm3Executor.Asset.Usds,
+            SparkPsm3Executor.Asset.Susds,
+            amountIn
+        );
+        uint256 expected = _preview(
+            SparkPsm3Executor.Asset.Susds, SparkPsm3Executor.Asset.Usdc, susds
+        );
         // Each hop rounds down: 1000 USDS come back as 1 unit short of 1000 USDC.
         assertEq(expected, 999999999);
-        _fundBob(BASE_PSM_USDS, amountIn);
-
-        vm.prank(BOB);
-        (bool success, bytes memory result) = tychoRouterAddr.call(
-            loadCallDataFromFile("test_sequential_encoding_strategy_spark_psm3")
+        _runRustCalldata(
+            "test_sequential_encoding_strategy_spark_psm3",
+            SparkPsm3Executor.Asset.Usds,
+            SparkPsm3Executor.Asset.Usdc,
+            amountIn,
+            expected
         );
-
-        assertTrue(success, "Rust-encoded Spark PSM3 route failed");
-        assertEq(abi.decode(result, (uint256)), expected);
-        assertEq(IERC20(BASE_PSM_USDC).balanceOf(BOB), expected);
-        _assertNothingAtTheRouter();
     }
 
     /// @dev 60% of the USDC goes straight to sUSDS; the rest becomes USDS first and then sUSDS,
@@ -398,12 +421,17 @@ contract TychoRouterForSparkPsm3BaseTest is
         uint256 amountIn = 1000e6;
         uint256 direct = (amountIn * ((0xffffff * 60) / 100)) / 0xffffff;
         uint256 viaUsds = _preview(
-            BASE_PSM_USDS,
-            BASE_PSM_SUSDS,
-            _preview(BASE_PSM_USDC, BASE_PSM_USDS, amountIn - direct)
+            SparkPsm3Executor.Asset.Usds,
+            SparkPsm3Executor.Asset.Susds,
+            _preview(
+                SparkPsm3Executor.Asset.Usdc,
+                SparkPsm3Executor.Asset.Usds,
+                amountIn - direct
+            )
         );
-        uint256 expected =
-            _preview(BASE_PSM_USDC, BASE_PSM_SUSDS, direct) + viaUsds;
+        uint256 expected = _preview(
+            SparkPsm3Executor.Asset.Usdc, SparkPsm3Executor.Asset.Susds, direct
+        ) + viaUsds;
 
         bytes[] memory swaps = new bytes[](3);
         swaps[0] = encodeSplitSwap(
@@ -427,12 +455,12 @@ contract TychoRouterForSparkPsm3BaseTest is
             SPARK_PSM3_EXECUTOR,
             _data(SparkPsm3Executor.Asset.Usds, SparkPsm3Executor.Asset.Susds)
         );
-        _fundBob(BASE_PSM_USDC, amountIn);
+        _fundBob(SparkPsm3Executor.Asset.Usdc, amountIn);
 
         vm.prank(BOB);
         uint256 amountOut = tychoRouter.splitSwap(
             amountIn,
-            BASE_PSM_USDC,
+            BASE_USDC,
             BASE_PSM_SUSDS,
             expected,
             (expected * 99) / 100,
@@ -452,7 +480,11 @@ contract TychoRouterForSparkPsm3BaseTest is
     function testSingleSwapWithClientFee() public {
         uint256 amountIn = 1000e18;
         uint32 clientFeeBps = 1_000_000; // 1% in fee units
-        uint256 total = _preview(BASE_PSM_SUSDS, BASE_PSM_USDC, amountIn);
+        uint256 total = _preview(
+            SparkPsm3Executor.Asset.Susds,
+            SparkPsm3Executor.Asset.Usdc,
+            amountIn
+        );
         bytes memory swap = encodeSingleSwap(
             SPARK_PSM3_EXECUTOR,
             _data(SparkPsm3Executor.Asset.Susds, SparkPsm3Executor.Asset.Usdc)
@@ -462,7 +494,7 @@ contract TychoRouterForSparkPsm3BaseTest is
             0,
             amountIn,
             BASE_PSM_SUSDS,
-            BASE_PSM_USDC,
+            BASE_USDC,
             total,
             (total * 98) / 100,
             BOB,
@@ -470,13 +502,13 @@ contract TychoRouterForSparkPsm3BaseTest is
             tychoRouterAddr,
             CLIENT_FEE_RECEIVER_PK
         );
-        _fundBob(BASE_PSM_SUSDS, amountIn);
+        _fundBob(SparkPsm3Executor.Asset.Susds, amountIn);
 
         vm.prank(BOB);
         uint256 amountOut = tychoRouter.singleSwap(
             amountIn,
             BASE_PSM_SUSDS,
-            BASE_PSM_USDC,
+            BASE_USDC,
             total,
             (total * 98) / 100,
             BOB,
@@ -486,15 +518,15 @@ contract TychoRouterForSparkPsm3BaseTest is
 
         uint256 fee = (total * clientFeeBps) / 100_000_000;
         assertEq(amountOut, total - fee);
-        assertEq(IERC20(BASE_PSM_USDC).balanceOf(BOB), total - fee);
+        assertEq(IERC20(BASE_USDC).balanceOf(BOB), total - fee);
         assertEq(
             tychoRouter.balanceOf(
-                clientFeeReceiver, uint256(uint160(BASE_PSM_USDC))
+                clientFeeReceiver, uint256(uint160(BASE_USDC))
             ),
             fee
         );
         // The fee stays at the router as the client's vault balance.
-        assertEq(IERC20(BASE_PSM_USDC).balanceOf(tychoRouterAddr), fee);
+        assertEq(IERC20(BASE_USDC).balanceOf(tychoRouterAddr), fee);
         assertEq(IERC20(BASE_PSM_SUSDS).allowance(tychoRouterAddr, BASE_PSM), 0);
     }
 
@@ -502,12 +534,14 @@ contract TychoRouterForSparkPsm3BaseTest is
     ///      price check: one unit above what the PSM pays reverts the swap.
     function testRouteMinAmountOutBinds() public {
         uint256 amountIn = 1000e6;
-        uint256 expected = _preview(BASE_PSM_USDC, BASE_PSM_USDS, amountIn);
+        uint256 expected = _preview(
+            SparkPsm3Executor.Asset.Usdc, SparkPsm3Executor.Asset.Usds, amountIn
+        );
         bytes memory swap = encodeSingleSwap(
             SPARK_PSM3_EXECUTOR,
             _data(SparkPsm3Executor.Asset.Usdc, SparkPsm3Executor.Asset.Usds)
         );
-        _fundBob(BASE_PSM_USDC, amountIn);
+        _fundBob(SparkPsm3Executor.Asset.Usdc, amountIn);
 
         vm.prank(BOB);
         vm.expectRevert(
@@ -517,7 +551,7 @@ contract TychoRouterForSparkPsm3BaseTest is
         );
         tychoRouter.singleSwap(
             amountIn,
-            BASE_PSM_USDC,
+            BASE_USDC,
             BASE_PSM_USDS,
             expected + 1,
             expected + 1,
@@ -528,10 +562,7 @@ contract TychoRouterForSparkPsm3BaseTest is
     }
 }
 
-contract TychoRouterForSparkPsm3ArbitrumTest is
-    TychoRouterTestSetup,
-    SparkPsm3Deployments
-{
+contract TychoRouterForSparkPsm3ArbitrumTest is SparkPsm3RouterTestBase {
     function getChain() public pure override returns (string memory) {
         return "arbitrum";
     }
@@ -540,39 +571,25 @@ contract TychoRouterForSparkPsm3ArbitrumTest is
         return ARBITRUM_FORK_BLOCK;
     }
 
-    function setUp() public override {
-        super.setUp();
-        deployExecutorAt(
-            "SparkPsm3Executor.sol:SparkPsm3Executor",
-            abi.encode(ARBITRUM_PSM),
-            SPARK_PSM3_EXECUTOR
-        );
+    function _select() internal override {
+        _selectArbitrum();
     }
 
     function testSingleSwapRustCalldata() public {
         // 1000 sUSDS -> USDC
         uint256 amountIn = 1000e18;
-        uint256 expected = IPSM3Preview(ARBITRUM_PSM)
-            .previewSwapExactIn(ARBITRUM_PSM_SUSDS, ARBITRUM_PSM_USDC, amountIn);
-        assertEq(expected, 1117729302);
-        deal(ARBITRUM_PSM_SUSDS, BOB, amountIn);
-        vm.startPrank(BOB);
-        IERC20(ARBITRUM_PSM_SUSDS).approve(tychoRouterAddr, amountIn);
-        (bool success, bytes memory result) = tychoRouterAddr.call(
-            loadCallDataFromFile(
-                "test_single_encoding_strategy_spark_psm3_arbitrum"
-            )
+        uint256 expected = _preview(
+            SparkPsm3Executor.Asset.Susds,
+            SparkPsm3Executor.Asset.Usdc,
+            amountIn
         );
-        vm.stopPrank();
-
-        assertTrue(success, "Rust-encoded Spark PSM3 swap failed");
-        assertEq(abi.decode(result, (uint256)), expected);
-        assertEq(IERC20(ARBITRUM_PSM_USDC).balanceOf(BOB), expected);
-        assertEq(IERC20(ARBITRUM_PSM_SUSDS).balanceOf(tychoRouterAddr), 0);
-        assertEq(IERC20(ARBITRUM_PSM_USDC).balanceOf(tychoRouterAddr), 0);
-        assertEq(
-            IERC20(ARBITRUM_PSM_SUSDS).allowance(tychoRouterAddr, ARBITRUM_PSM),
-            0
+        assertEq(expected, 1117729302);
+        _runRustCalldata(
+            "test_single_encoding_strategy_spark_psm3_arbitrum",
+            SparkPsm3Executor.Asset.Susds,
+            SparkPsm3Executor.Asset.Usdc,
+            amountIn,
+            expected
         );
     }
 }

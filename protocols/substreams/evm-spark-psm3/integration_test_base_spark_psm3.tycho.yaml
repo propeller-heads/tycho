@@ -38,9 +38,9 @@ tests:
           pocket: "0x1601843c5e9bc251a3272907010afa41fa18347e"
         # The test manifest's anchor transaction, the second of block 28017700.
         creation_tx: "0xb16335041c06ad59cb8a0a644c68c4ec10e680e5482d3085d68663319f814ced"
-  # The same range stopped before the oracle update at 28017850, so the ladder and the limits run
-  # on the triple the update replaces, with its higher ssr. The indexer may commit the block after
-  # the stop block, so the stop block is two before the update.
+  # The same range stopped before the oracle update at 28017850, so the ladder and the limits run on
+  # the ssr, chi and rho the update replaces, with its higher ssr. The indexer may commit the block
+  # after the stop block, so the stop block is two before the update.
   - name: test_base_before_ssr_update
     start_block: 28017700
     stop_block: 28017848

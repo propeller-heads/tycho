@@ -41,8 +41,8 @@ tests:
         # The test manifest's anchor transaction, a PSM swap and the second of block 525335273.
         creation_tx: "0x8a2bbfb97b6242ca6455d78eb3d0d3ca56b5a90366864749630629282f4c560b"
   # The same range stopped before the oracle update at 525356442, so the ladder and the limits run
-  # on the triple the update replaces. The indexer may commit the block after the stop block, so
-  # the stop block is two before the update.
+  # on the ssr, chi and rho the update replaces. The indexer may commit the block after the stop
+  # block, so the stop block is two before the update.
   - name: test_arbitrum_before_oracle_update
     start_block: 525335273
     stop_block: 525356440
