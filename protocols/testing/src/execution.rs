@@ -40,6 +40,9 @@ const BICONOMY_BYTECODE_JSON: &str = include_str!("../fixtures/Biconomy.runtime.
 const LUNARBASE_BYTECODE_JSON: &str = include_str!("../fixtures/LunarBase.runtime.json");
 const SKY_BYTECODE_JSON: &str = include_str!("../fixtures/Sky.runtime.json");
 const SLIPSTREAMS_BYTECODE_JSON: &str = include_str!("../fixtures/Slipstreams.runtime.json");
+const SPARK_PSM3_BASE_BYTECODE_JSON: &str = include_str!("../fixtures/SparkPsm3.runtime.json");
+const SPARK_PSM3_ARBITRUM_BYTECODE_JSON: &str =
+    include_str!("../fixtures/SparkPsm3Arbitrum.runtime.json");
 const LIDO_V4_BYTECODE_JSON: &str = include_str!("../fixtures/LidoV4.runtime.json");
 const PANCAKESWAP_INFINITY_BYTECODE_JSON: &str =
     include_str!("../fixtures/PancakeswapInfinity.runtime.json");
@@ -102,6 +105,10 @@ static CHAIN_SPECIFIC_EXECUTORS: LazyLock<HashMap<(Chain, &'static str), &'stati
                 (Chain::Robinhood, "pancakeswap_infinity_cl"),
                 PANCAKESWAP_INFINITY_CL_ROBINHOOD_BYTECODE_JSON,
             ),
+            // The executor holds its chain's PSM as an immutable, so it has no executor for
+            // other chains in EXECUTOR_MAPPING.
+            ((Chain::Base, "spark_psm3"), SPARK_PSM3_BASE_BYTECODE_JSON),
+            ((Chain::Arbitrum, "spark_psm3"), SPARK_PSM3_ARBITRUM_BYTECODE_JSON),
         ])
     });
 
@@ -238,6 +245,16 @@ mod tests {
         let bsc = load_executor_bytecode(Chain::Bsc, "ring_swap_v2").unwrap();
 
         assert_ne!(ethereum, bsc);
+    }
+
+    #[test]
+    fn spark_psm3_uses_its_chains_executor_and_none_elsewhere() {
+        let base = load_executor_bytecode(Chain::Base, "spark_psm3").unwrap();
+        let arbitrum = load_executor_bytecode(Chain::Arbitrum, "spark_psm3").unwrap();
+
+        assert!(!base.is_empty());
+        assert_ne!(base, arbitrum, "each executor holds its own chain's PSM");
+        assert!(load_executor_bytecode(Chain::Ethereum, "spark_psm3").is_err());
     }
 
     #[test]

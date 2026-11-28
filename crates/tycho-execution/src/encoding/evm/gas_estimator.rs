@@ -98,6 +98,7 @@ pub const PROTOCOLS_NEEDING_APPROVAL: &[&str] = &[
     "erc4626",
     "ring_swap_v2",
     "sky",
+    "spark_psm3",
     BAIBAI_PROTOCOL_SYSTEM,
     "pamm:kipseli",
 ];

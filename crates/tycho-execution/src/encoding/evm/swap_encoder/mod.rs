@@ -37,6 +37,7 @@ mod ring_swap_v2;
 mod rocketpool;
 mod sky;
 mod slipstreams;
+mod spark_psm3;
 pub mod swap_encoder_registry;
 mod uniswap_v2;
 mod uniswap_v3;

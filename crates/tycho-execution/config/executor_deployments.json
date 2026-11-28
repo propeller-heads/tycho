@@ -224,6 +224,10 @@
     "subsidy": {
       "contract": "TychoSubsidizingExecutor",
       "args": ["0x75Ad3d90b69632EE9dd27E8eA796A93513aB7B4b"]
+    },
+    "spark_psm3": {
+      "contract": "SparkPsm3Executor",
+      "args": ["0x1601843c5E9bC251A3272907010AFa41Fa18347E"]
     }
   },
   "unichain": {
@@ -279,6 +283,10 @@
     "fallback:rfq:native": {
       "contract": "NativeFallbackExecutor",
       "args": ["0xcCe5C292fF5e2C5F85Ff33b83D3B74d03c7DF852"]
+    },
+    "spark_psm3": {
+      "contract": "SparkPsm3Executor",
+      "args": ["0x2B05F8e1cACC6974fD79A673a341Fe1f58d27266"]
     }
   },
   "polygon": {
