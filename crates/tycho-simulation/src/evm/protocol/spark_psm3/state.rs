@@ -792,9 +792,11 @@ impl ProtocolSim for SparkPsm3State {
         let values = AttributeValues::decode(&delta.updated_attributes)
             .map_err(TransitionError::DecodeError)?;
         let mut new_balances = Vec::new();
+        // Keyed by this state's own id: the decoder sends a block that changes only balances with
+        // `ProtocolStateDelta::default()`, whose `component_id` is empty.
         if let Some(component_balances) = balances
             .component_balances
-            .get(&delta.component_id)
+            .get(&component_id(&self.psm))
         {
             for asset in Asset::ALL {
                 let token = &self.holding(asset).token.address;
@@ -1755,6 +1757,34 @@ mod tests {
         assert_eq!(state.usds.balance, U256::from(7u8));
         assert_eq!(state.usdc.balance, u("999981318284"));
         assert_eq!(state.susds.balance, u("3626009143756592620727718"));
+    }
+
+    /// The decoder applies a block that changes only this component's balances with
+    /// `ProtocolStateDelta::default()` (an empty `component_id`) plus block info, keying the
+    /// balances by the component id.
+    #[test]
+    fn delta_transition_applies_a_balance_only_update_as_the_decoder_sends_it() {
+        let mut state = pinned(Deployment::Base);
+        let delta = ProtocolStateDelta {
+            updated_attributes: HashMap::from([
+                ("block_number".to_string(), Bytes::from(1u64.to_be_bytes().to_vec())),
+                ("block_timestamp".to_string(), Bytes::from(1u64.to_be_bytes().to_vec())),
+            ]),
+            ..ProtocolStateDelta::default()
+        };
+        let balances = Balances {
+            component_balances: HashMap::from([(
+                BASE_PSM.to_string(),
+                HashMap::from([(Bytes::from_str(BASE_USDS).unwrap(), Bytes::from(vec![7u8]))]),
+            )]),
+            account_balances: HashMap::new(),
+        };
+        state
+            .delta_transition(delta, &HashMap::new(), &balances)
+            .unwrap();
+        assert_eq!(state.usds.balance, U256::from(7u8));
+        assert_eq!(state.usdc.balance, u("999981318284"));
+        assert_eq!(state.oracle, BASE_PIN);
     }
 
     /// A malformed value fails the transition and leaves the state as it was, though the same

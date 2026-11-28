@@ -217,6 +217,82 @@ mod tests {
         assert_eq!(max_usds, BigUint::from(43_774_875_900_653_464_259_333_335u128));
     }
 
+    /// A confirmed block that changes only the PSM's balances, as the indexer sends an ordinary
+    /// swap block, reaches the state through the stream decoder: the limits follow the new
+    /// custodian balance.
+    #[tokio::test]
+    async fn the_stream_decoder_applies_a_balance_only_block() {
+        use tycho_client::feed::{
+            synchronizer::{Snapshot, StateSyncMessage},
+            FeedMessage,
+        };
+        use tycho_common::models::{
+            blockchain::BlockAggregatedChanges, protocol::ComponentBalance, Chain,
+        };
+
+        use crate::evm::decoder::TychoStreamDecoder;
+
+        let mut decoder = TychoStreamDecoder::<BlockHeader>::new(Chain::Base);
+        decoder.register_decoder::<SparkPsm3State>("spark_psm3");
+        decoder.set_tokens(all_tokens()).await;
+        let message = |header: BlockHeader, snapshots, deltas| FeedMessage {
+            state_msgs: HashMap::from([(
+                "spark_psm3".to_string(),
+                StateSyncMessage { header, snapshots, deltas, removed_components: HashMap::new() },
+            )]),
+            sync_states: HashMap::new(),
+        };
+        let usds_to_usdc_max_out = |update: &crate::protocol::models::Update| {
+            update.states[BASE_PSM]
+                .get_limits(
+                    Bytes::from_str(BASE_USDS).unwrap(),
+                    Bytes::from_str(BASE_USDC).unwrap(),
+                )
+                .unwrap()
+                .1
+        };
+
+        let snapshot_block =
+            BlockHeader { number: 28_017_950, timestamp: TIMESTAMP, ..Default::default() };
+        let first = decoder
+            .decode(&message(
+                snapshot_block,
+                Snapshot {
+                    states: HashMap::from([(BASE_PSM.to_string(), snapshot())]),
+                    vm_storage: HashMap::new(),
+                },
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(usds_to_usdc_max_out(&first), BigUint::from(14_723_682_269_834u64));
+
+        let usdc = Bytes::from_str(BASE_USDC).unwrap();
+        let next_block =
+            BlockHeader { number: 28_017_951, timestamp: TIMESTAMP + 2, ..Default::default() };
+        let balance_only = BlockAggregatedChanges {
+            component_balances: HashMap::from([(
+                BASE_PSM.to_string(),
+                HashMap::from([(
+                    usdc.clone(),
+                    ComponentBalance::new(
+                        usdc,
+                        uint("14723682000000"),
+                        14_723_682.0,
+                        Bytes::default(),
+                        BASE_PSM,
+                    ),
+                )]),
+            )]),
+            ..Default::default()
+        };
+        let second = decoder
+            .decode(&message(next_block, Snapshot::default(), Some(balance_only)))
+            .await
+            .unwrap();
+        assert_eq!(usds_to_usdc_max_out(&second), BigUint::from(14_723_682_000_000u64));
+    }
+
     #[rstest]
     #[case::ssr(SSR_ATTRIBUTE)]
     #[case::chi(CHI_ATTRIBUTE)]
