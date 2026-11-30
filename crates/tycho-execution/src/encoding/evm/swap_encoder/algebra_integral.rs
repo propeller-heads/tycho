@@ -17,8 +17,9 @@ use crate::encoding::{
 /// An Algebra pool's `swap(recipient, zeroToOne, amountRequired, limitSqrtPrice, data)` has the
 /// same selector as Uniswap V3's, and TychoRouterV3 answers its `algebraSwapCallback` through its
 /// selector-agnostic fallback, so the Uniswap V3 executor runs these swaps unchanged. Its calldata
-/// carries a Uniswap V3 fee tier the executor never reads; Algebra fees are set per swap by the
-/// pool's plugin, so that field is zero.
+/// carries a Uniswap V3 fee tier that the executor never reads and that Algebra pools do not
+/// have, so that field is zero. The pool charges its own fee: the stored one, or the fee its
+/// plugin sets per swap when the plugin config has the `BEFORE_SWAP` flag.
 ///
 /// # Fields
 /// * `executor_address` - The address of the executor contract that will perform the swap.
