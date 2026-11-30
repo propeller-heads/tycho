@@ -199,10 +199,6 @@ impl FluidV1 {
         self
     }
 
-    fn paused_error(&self) -> SimulationError {
-        SimulationError::InvalidInput(format!("Fluid pool {} is paused", self.pool_address), None)
-    }
-
     fn normalize_native_address(address: &Bytes) -> &[u8] {
         if address == constant::ZERO_ADDRESS {
             constant::NATIVE_ADDRESS
@@ -374,7 +370,10 @@ impl ProtocolSim for FluidV1 {
         token_out: &Token,
     ) -> Result<GetAmountOutResult, SimulationError> {
         if self.paused {
-            return Err(self.paused_error());
+            return Err(SimulationError::RecoverableError(format!(
+                "Fluid pool {} is paused",
+                self.pool_address
+            )));
         }
         if amount_in == BigUint::from(0u32) {
             return Ok(GetAmountOutResult {
@@ -598,7 +597,10 @@ impl ProtocolSim for FluidV1 {
 
     fn query_pool_swap(&self, params: &QueryPoolSwapParams) -> Result<PoolSwap, SimulationError> {
         if self.paused {
-            return Err(self.paused_error());
+            return Err(SimulationError::RecoverableError(format!(
+                "Fluid pool {} is paused",
+                self.pool_address
+            )));
         }
         match params.swap_constraint() {
             SwapConstraint::PoolTargetPrice { target, tolerance, .. } => {
@@ -1867,7 +1869,7 @@ mod test {
             .unwrap();
 
         assert!(
-            matches!(quote, Err(SimulationError::InvalidInput(ref m, None)) if m.contains("paused"))
+            matches!(quote, Err(SimulationError::RecoverableError(ref m)) if m.contains("paused"))
         );
         assert_eq!(limits, (BigUint::ZERO, BigUint::ZERO));
     }
