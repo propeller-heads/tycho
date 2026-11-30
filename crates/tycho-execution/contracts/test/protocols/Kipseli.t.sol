@@ -46,7 +46,7 @@ contract KipseliExecutorTest is TestUtils {
         new KipseliExecutor(address(0));
     }
 
-    /// @dev The swap data hosted Fynd's `rfq:kipseli` encoder writes for each direction is the
+    /// @dev The swap data hosted Fynd's `pamm:kipseli` encoder writes for each direction is the
     ///      tokens, the timestamp word and the verification data, which the executor reads back
     ///      and forwards to the Kipseli Router with a one-wei floor.
     function testDecodesSwapData() public {
@@ -139,7 +139,7 @@ contract KipseliExecutorTest is TestUtils {
 
 /// @dev Router tests on Base through the deployed Kipseli Router, with quotes Kipseli's API signed
 ///      for the test TychoRouter (`userAddress` = `tychoRouterAddr`) at block 62,953,546. The swap
-///      data is laid out as hosted Fynd's `rfq:kipseli` encoder writes it. The tests fork that
+///      data is laid out as hosted Fynd's `pamm:kipseli` encoder writes it. The tests fork that
 ///      block and assert the exact amounts Kipseli pays there.
 ///
 ///      Kipseli whitelisted Tycho's Base router `PROD_ROUTER`, not the router these tests deploy.
@@ -199,7 +199,7 @@ contract TychoRouterForKipseliTest is TychoRouterTestSetup {
         // path quotes it rather than going through `executorDeploymentArgs`.
         address router = vm.parseJsonAddressArray(
             vm.readFile("../config/executor_deployments.json"),
-            "$.base['rfq:kipseli'].args"
+            "$.base['pamm:kipseli'].args"
         )[0];
         assertEq(
             router, KIPSELI_ROUTER, "deployment config names another router"

@@ -321,7 +321,7 @@ impl SwapEncoderRegistry {
             }
             // Hosted Fynd registers this encoder: the swap data carries a signature Kipseli's API
             // issues per swap, for an API key Fynd holds.
-            "rfq:kipseli" => return Ok(None),
+            "pamm:kipseli" => return Ok(None),
             _ => {
                 return Err(EncodingError::FatalError(format!(
                     "Unknown protocol system: {protocol_system}"
@@ -593,7 +593,7 @@ mod tests {
     fn test_kipseli_executor_builds_without_an_encoder() {
         let executors = r#"{"base": {
             "uniswap_v2": "0x0000000000000000000000000000000000000001",
-            "rfq:kipseli": "0x00000000000000000000000000000000004b1b5e"
+            "pamm:kipseli": "0x00000000000000000000000000000000004b1b5e"
         }}"#;
 
         let registry = SwapEncoderRegistry::new(Chain::Base)
@@ -601,7 +601,7 @@ mod tests {
             .expect("a Kipseli entry must not fail the registry");
 
         assert!(registry
-            .get_encoder("rfq:kipseli")
+            .get_encoder("pamm:kipseli")
             .is_none());
         assert!(registry
             .get_encoder("uniswap_v2")

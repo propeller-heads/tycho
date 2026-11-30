@@ -99,7 +99,7 @@ pub const PROTOCOLS_NEEDING_APPROVAL: &[&str] = &[
     "ring_swap_v2",
     "sky",
     BAIBAI_PROTOCOL_SYSTEM,
-    "rfq:kipseli",
+    "pamm:kipseli",
 ];
 
 /// Whether the router must approve the protocol before swapping (see
@@ -179,7 +179,7 @@ pub const PROTOCOLS_OUTPUT_TO_ROUTER: &[&str] = &[
     "native_wrapper",
     "lido_v4",
     "rfq:euclid",
-    "rfq:kipseli",
+    "pamm:kipseli",
 ];
 
 /// Mainnet stETH, the only Lido input token whose leg the router has to approve. Lido is
