@@ -308,8 +308,9 @@ struct PluginStores<'a, S, L> {
 
 /// Adds to the block's changes what it changes on the attributes pools carry for their
 /// plugins: what each `Plugin` event of `pool_events` does to its pool, then what
-/// [`followed_plugin_changes`] lists, in the order the block made them. The builder of a
-/// transaction keeps the last value it is given for an attribute.
+/// [`followed_plugin_changes`] lists, in ordinal order. That list leaves out a plugin in the
+/// transaction that names it, whose naming already holds the transaction's last values. The
+/// builder of a transaction keeps the last value and change type it is given for an attribute.
 fn add_plugin_changes(
     transaction_changes: &mut HashMap<u64, TransactionChangesBuilder>,
     block: &eth::Block,
