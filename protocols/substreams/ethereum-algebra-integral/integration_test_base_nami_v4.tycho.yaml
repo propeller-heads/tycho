@@ -6,8 +6,8 @@ module_name: "map_protocol_changes"
 skip_balance_check: false
 initialized_accounts:
 tests:
-  # A pool created under the current implementation 0xd1dfA0…a642 with no fee override. Its
-  # full-range liquidity at creation is replaced by a concentrated position at block 59613656
+  # A pool created with no fee override under implementation 0xd1dfA0…a642, which its beacon
+  # named until the build of 2026-11-25. Its full-range liquidity at creation is replaced by a concentrated position at block 59613656
   # and its first regular swap is at block 59618306. A range that stops earlier quotes every
   # trade as draining the pool.
   - name: test_usdc_antc_pool

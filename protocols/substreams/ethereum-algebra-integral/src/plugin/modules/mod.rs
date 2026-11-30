@@ -81,6 +81,7 @@ fn indexed_module_names() -> String {
 /// The modules a manifest's `modules` param names: module names separated by commas, in the
 /// order their attributes are emitted.
 ///
+/// Fails on an empty `names`, on a name the package does not index and on a name listed twice.
 /// A manifest that names no module, or one the package lacks, must not run: every pool would be
 /// created without those modules' attributes, and simulation would refuse each of them.
 pub fn modules_named(names: &str) -> Result<Vec<&'static PluginModule>, ModuleListError> {

@@ -8,8 +8,8 @@ use hex_literal::hex;
 
 use crate::plugin::{modules::PluginModule, storage::StorageField};
 
-/// `DynamicFeeStorage.NAMESPACE`, where `Layout.feeConfig` sits. The constant is the one in the
-/// contract; it is not what the ERC-7201 formula in the contract's comment evaluates to.
+/// `DynamicFeeStorage.NAMESPACE`, where `Layout.feeConfig` sits: the ERC-7201 slot of
+/// `algebra.storage.dynamicfee`.
 const FEE_CONFIG_SLOT: [u8; 32] =
     hex!("fbbf1a562c70d290e080160018965a1e5db682cf55e666eca8f391a4ceef9a00");
 

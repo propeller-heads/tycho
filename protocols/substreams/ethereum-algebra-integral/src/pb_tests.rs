@@ -1,8 +1,7 @@
 //! Encode/decode round trips over every `PoolEvent` variant.
 //!
-//! `src/pb` is generated, but the oneof's tag list once fell out of step with the proto, and prost
-//! then decodes the unlisted variants to `None`. A sample of every variant keeps that from
-//! recurring silently.
+//! `src/pb` is generated, and a oneof whose tag list is out of step with the proto decodes the
+//! unlisted variants to `None`. A sample of every variant fails when that happens.
 
 use prost::Message;
 use tycho_substreams::prelude::Transaction;

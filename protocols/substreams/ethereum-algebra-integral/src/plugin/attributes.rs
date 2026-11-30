@@ -15,8 +15,8 @@ struct SlotChange {
     new: [u8; 32],
 }
 
-/// The slots `writes` touch, in the order they are first written. Keys that are not a full word
-/// are skipped.
+/// The slots `writes` touch, in the order they are first written, leaving out keys that are not
+/// a full word.
 fn slot_changes(writes: &[StorageChange]) -> Vec<SlotChange> {
     let mut changes: Vec<SlotChange> = Vec::new();
     for write in writes {
@@ -48,8 +48,9 @@ fn attribute(field: &StorageField, word: &[u8; 32], change: ChangeType) -> Attri
 /// `writes` are the writes to that plugin's storage in the transaction, from non-reverted calls
 /// and in ordinal order. Every field of `modules` is emitted, in table order: with the value the
 /// plugin wrote, or zero for a slot it left untouched, which is what the storage of a contract
-/// created in this transaction holds. A decoder therefore finds every field of the deployment's
-/// modules on every pool, and a missing one means the package does not index it.
+/// created in this transaction holds. A pool that carries its plugin's attributes therefore has
+/// every field of the deployment's modules, and a missing one means the package does not index
+/// it.
 ///
 /// For a plugin created in an earlier transaction the zeros would be a guess; see
 /// [`crate::plugin::changes::named_plugin_attributes`].
@@ -73,7 +74,7 @@ pub fn creation_attributes(writes: &[StorageChange], modules: &[&PluginModule]) 
 ///
 /// `writes` are as for [`creation_attributes`]. Only fields of `modules` whose bytes changed are
 /// emitted, in write order. A slot written several times counts once, from its first old value
-/// to its last new one. Slots none of `modules` lists are ignored.
+/// to its last new one. Slots none of `modules` lists emit nothing.
 pub fn update_attributes(writes: &[StorageChange], modules: &[&PluginModule]) -> Vec<Attribute> {
     let mut attributes = Vec::new();
     for change in slot_changes(writes) {

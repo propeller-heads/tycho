@@ -12,6 +12,9 @@ use crate::pb::algebra::integral::v1::Pool;
 /// Pool events alone miss the community fee: the pool pays it to the community vault with a
 /// plain transfer and no event of its own, so a balance summed from Mint, Swap, Collect, Flash
 /// and Skim drifts above `balanceOf`. Transfers of any other token to a pool do not count.
+///
+/// So every `Transfer` log of the block is decoded, and its sender and recipient are looked up in
+/// `store_pools`, as in `ethereum-curve`.
 #[substreams::handlers::map]
 pub fn map_balance_changes(
     block: eth::Block,

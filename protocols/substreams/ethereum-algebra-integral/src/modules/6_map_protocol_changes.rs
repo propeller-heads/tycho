@@ -67,6 +67,7 @@ struct Params {
 }
 
 #[substreams::handlers::map]
+// The manifest fixes the handler's inputs, one argument each.
 #[allow(clippy::too_many_arguments)]
 pub fn map_protocol_changes(
     params: String,
@@ -88,7 +89,6 @@ pub fn map_protocol_changes(
     let modules = modules_named(&params.modules).unwrap_or_else(|error| panic!("{error}"));
     let mut transaction_changes: HashMap<_, TransactionChangesBuilder> = HashMap::new();
 
-    // Add created pools to the tx changes map
     for change in created_pools.changes.into_iter() {
         let tx = change.tx.as_ref().unwrap();
         let builder = transaction_changes
@@ -161,7 +161,7 @@ pub fn map_protocol_changes(
         });
     }
 
-    // Insert liquidity changes
+    // `store_liquidity` holds the pool's active liquidity; its deltas carry the new value.
     pool_liquidity_store_deltas
         .deltas
         .into_iter()
@@ -327,7 +327,7 @@ fn add_plugin_changes(
 struct PluginChange<'a> {
     trace: &'a eth::TransactionTrace,
     /// Where in the block the change was made: a transaction can make several to one attribute,
-    /// and the last one stands.
+    /// and its builder keeps the last.
     ordinal: u64,
     pool: Vec<u8>,
     attributes: Vec<Attribute>,
@@ -372,8 +372,9 @@ fn followed_plugin_changes<'a>(
     // A plugin bound to another beacon after it was named runs that beacon's implementation.
     // The proxy reads the implementation from the beacon it is bound to, in the same
     // transaction; when the trace does not show that read the implementation is unknown and
-    // the attribute is removed, which stops quotes for the pool where no VM fallback exists.
-    // It stays unknown until the pool names another plugin.
+    // the package deletes `plugin_impl`, which stops quotes for the pool where no VM fallback
+    // exists. It stays unknown until a later binding shows the read or the pool names another
+    // plugin.
     for binding in beacon_bindings(block, pool_plugins) {
         if namings.contains(&(binding.tx_index, binding.plugin.clone())) {
             continue;
@@ -525,14 +526,14 @@ struct NamingChange {
 /// The change the `Plugin` event at `ordinal` makes to `pool`, which names `named` from then
 /// on. `None` when `named` is the plugin the pool already names: nothing it carries changes.
 ///
-/// A deletion is emitted only for an attribute the pool has, which the stores tell: storage
-/// rejects the deletion of an attribute it holds no row for. A pool has module fields, and a
-/// `plugin_impl` if its plugin's implementation is known, while it follows a plugin; it has
-/// `paused` while it names a plugin it does not follow.
+/// A deletion is emitted only for an attribute the pool has, as `store_plugin_beacons` records
+/// it: storage rejects the deletion of an attribute it holds no row for. A pool has module
+/// fields, and a `plugin_impl` if its plugin's implementation is known, while it follows a
+/// plugin; it has `paused` while it names a plugin it does not follow.
 ///
-/// Deployment assumption: a plugin is created in the transaction that names it to its pool, as
-/// a plugin factory does when it creates both. The configuration of a plugin created earlier is
-/// not known, so its pool is paused until it names a plugin created in the naming transaction.
+/// A pool follows a plugin created in the naming transaction (the deployment assumption of
+/// [`crate::plugin::changes`]); a pool that names any other plugin is paused until it names one
+/// created in the naming transaction, or none.
 fn naming_change(
     trace: &eth::TransactionTrace,
     pool: &[u8],

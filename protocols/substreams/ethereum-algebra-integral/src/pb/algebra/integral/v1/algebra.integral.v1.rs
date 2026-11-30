@@ -62,7 +62,7 @@ pub struct LiquidityChanges {
 }
 /// The pool events the modules read. Events that change nothing the package indexes (`Collect`,
 /// `Flash`, `Skim`) and token amounts, which balances take from `Transfer` logs, are left out.
-/// All numeric values below are BigInt values encoded as big-endian bytes.
+/// Prices, liquidity and amounts are unsigned integers in big-endian bytes.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct Events {
     #[prost(message, repeated, tag="1")]

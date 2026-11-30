@@ -32,12 +32,12 @@ pub fn map_pools_created(params: String, block: eth::Block) -> BlockEntityChange
     BlockEntityChanges { block: None, changes: new_pools }
 }
 
-// Extract new pools from the factory's `Pool` event. Pools of custom deployers, announced with
-// `CustomPool`, are not indexed.
-//
-// An Algebra pool has no fee tier: its fee, tick spacing and plugin are set by pool events
-// (`Fee`, `Plugin`, `PluginConfig`) emitted in the creation and initialization transactions, so
-// every attribute starts at zero here and is filled in by `map_events`.
+/// Adds a component for each pool the factory's `Pool` event names. Pools of custom deployers,
+/// announced with `CustomPool`, are not indexed.
+///
+/// An Algebra pool has no fee tier: its fee, plugin and plugin flags are set by pool events
+/// (`Fee`, `Plugin`, `PluginConfig`) emitted in the creation and initialization transactions, so
+/// every attribute starts at zero here and `map_protocol_changes` emits the events' values.
 fn get_new_pools(
     block: &eth::Block,
     new_pools: &mut Vec<TransactionEntityChanges>,

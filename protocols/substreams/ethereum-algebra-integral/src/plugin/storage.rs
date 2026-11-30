@@ -18,7 +18,8 @@ impl StorageField {
     ///
     /// # Panics
     ///
-    /// At compile time, for a field that is empty or does not fit in a word.
+    /// For a field that is empty or does not fit in a word: at compile time in a const, as in
+    /// the module tables, and at run time otherwise.
     pub const fn new(name: &'static str, slot: [u8; 32], offset: usize, width: usize) -> Self {
         assert!(width > 0, "a storage field is at least one byte wide");
         assert!(offset + width <= 32, "a storage field ends inside its word");

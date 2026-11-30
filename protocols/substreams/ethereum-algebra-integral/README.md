@@ -9,7 +9,7 @@ Deployments:
 |---|---|---|
 | Nami V4 | `nami_v4` | `ethereum-nami-v4.yaml`, `base-nami-v4.yaml`, `robinhood-nami-v4.yaml` |
 
-A manifest sets two params. `map_pools_created` takes `factory` (the DEX's Algebra factory) and
+A manifest sets four params. `map_pools_created` takes `factory` (the DEX's Algebra factory) and
 `protocol_type_name` (the pools' protocol type, such as `nami_v4_pool`). `map_protocol_changes`
 takes `modules` (see below) and `dci`, which is `true` only on a chain whose indexer runs the
 Dynamic Contract Indexer: the package then registers each plugin's `beforeSwap` as an entrypoint
@@ -102,8 +102,9 @@ modules=dynamic_fee,farming,fee_override,mevx
 `modules_named` resolves the names against `MODULES` and fails on an empty or missing param, on a
 name the package does not index and on one listed twice; the pool modules stop on that error, so
 a manifest with a wrong or missing list does not run. The list is per manifest: a chain where a
-DEX deploys a plugin variant with one more module lists that module there only. A plugin without a listed module never writes its slots and
-carries its fields as zero, which no handler of that plugin's implementation reads.
+DEX deploys a plugin variant with one more module lists that module there only. A plugin without a
+listed module never writes its slots and carries its fields as zero, which no handler of that
+plugin's implementation reads.
 
 ## Discovery without RPC
 
@@ -128,9 +129,9 @@ read through the StreamingFast endpoints:
 | Base | `0x9f8e853bec912732ceee1d9e2f2a62a810b8908d0e5de4a385c7cb1c58da14fa` | 52483466 | `0x0c534dd0…05d1` |
 | Robinhood | `0x18cba2f58ea0dbb3d3b6482c3377c1ffd15636c7b5c0a086cd569e2f73297ded` | 86164187 | `0x8788decb…ba97` |
 
-None of the three returned implementations is the one its beacon points at today: each of Nami's
-beacons has been upgraded since. Following `Upgraded` is on the path of every sync from the start
-block.
+Each of Nami's beacons has been upgraded since these transactions, last to the builds of
+2026-11-25, so none of the three is the implementation its beacon names from then on. Following
+`Upgraded` is on the path of every sync from the start block.
 
 ## Layout
 
@@ -171,7 +172,10 @@ The pool modules resolve `modules` once and then, per transaction:
 
 1. **A pool names a plugin** (its `Plugin` event): call `named_plugin_attributes`. `Some` holds
    the pool's `plugin_impl` and module attributes. `None` means the transaction did not create
-   the plugin, so its configuration is not known: pause the pool.
+   the plugin, so its configuration is not known: pause the pool. Simulation does not read
+   `paused`. The paused pool has no `plugin_impl`, so on Ethereum it is quoted through the VM
+   handler, which runs the plugin's own `beforeSwap` on the storage the DCI traced; on the other
+   chains it is not quoted.
 2. **A pool switches plugin**: delete the module attributes and `plugin_impl` the pool carries
    for the old plugin, and only those, before applying step 1 to the new one. Storage rejects
    the deletion of an attribute it has no row for, so the modules have to know what a pool
@@ -198,8 +202,9 @@ these two keys, read just before the event. Changes a plugin makes in a transact
 with its pool on another plugin are not emitted.
 
 A plugin re-bound to a beacon in a transaction that does not show it reading the beacon's
-implementation loses its `plugin_impl`, and it stays without one until the pool names another
-plugin: later upgrades of that beacon are applied only to pools that have a `plugin_impl`.
+implementation loses its `plugin_impl`. Later upgrades of that beacon are applied only to pools
+that have a `plugin_impl`, so it stays without one until the plugin is bound again in a
+transaction that shows the read, or the pool names another plugin.
 
 ## What simulation does with the attributes
 
@@ -216,18 +221,8 @@ a missing one, since every field is emitted when the pool names its plugin. A po
 quoted stays in the stream: its snapshot decodes, every quote returns an error, and it is quoted
 again once a delta brings its plugin back to something the simulation reproduces.
 
-### What a quote of a Nami pool assumes
-
-- **The block.** The fee moves with `block.timestamp`: by the minute around the NYSE open and
-  close on a pool with a fee source, and by the second while a keeper's fee override fades. A
-  quote is for the block it was made for.
-- **The sender.** The plugin charges its MEVX executor a fee of 1. Quotes are for any other
-  sender.
-- **No backrun.** With a MEVX router set, `afterSwap` may swap the same pool again when it finds
-  an arbitrage (about 0.5% of Base swap transactions). The swap's own output is as quoted, but
-  the pool ends at another price than the state a quote returns, so a route that uses the pool
-  twice prices its second hop from a moved state. The backrun's gas, up to the module's call gas
-  budget of 5M at most, is not in the quote.
+What a quote assumes about the block, the sender and a backrun is in the doc of
+`AlgebraIntegralState` (`crates/tycho-simulation/src/evm/protocol/algebra_integral/state.rs`).
 
 ## Adding a module
 
@@ -243,8 +238,7 @@ the same path:
 deploys.
 
 1. Copy `src/plugin/modules/algebra/dynamic_fee.rs`. Take each slot constant from the contract
-   source, not from its namespace string: the constants in deployed modules do not always match
-   the ERC-7201 formula in their comments.
+   source.
 2. List only the fields the simulation reads, each as
    `StorageField::new("<module>/<field>", SLOT, offset_in_bytes, width_in_bytes)`, with the offset
    counted from the low end of the word.
@@ -281,8 +275,9 @@ Tests an adopter ships:
 
 ## Limits
 
-- **Plugins that are not beacon proxies** get no `plugin_impl`. Algebra's earlier base plugins are
-  deployed per pool with immutables, so an address does not identify their code.
+- **Plugins that are not beacon proxies** get no `plugin_impl`. Algebra's `AlgebraBasePluginV1`,
+  which its `BasePluginV1Factory` deploys for each pool, is one: every pool's plugin is a contract
+  of its own, so no address identifies the code that plugins share.
 - **Adaptive fee.** `dynamic_fee` indexes the fields of a flat fee. A non-zero alpha needs the
   volatility oracle's recent timepoints, which are not indexed; simulation rejects such a pool.
 - **One layout per module name.** Module names are unique in `MODULES`. A deployment whose version

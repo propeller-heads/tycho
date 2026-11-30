@@ -1,10 +1,9 @@
 //! A pool's plugin attributes from one transaction.
 //!
-//! The module that builds a pool's changes calls [`named_plugin_attributes`] in the transaction
-//! whose `Plugin` event names the pool's plugin, and [`updated_plugin_attributes`] in every later
-//! transaction, for the plugin the pool store resolves the pool to. Both take the deployment's
-//! modules, which the caller resolves once from its `modules` param with
-//! [`crate::plugin::modules::modules_named`].
+//! [`named_plugin_attributes`] gives what a pool gains in the transaction whose `Plugin` event
+//! names its plugin, and [`updated_plugin_attributes`] what the plugin's writes change in a later
+//! transaction. Both take the deployment's modules, as
+//! [`crate::plugin::modules::modules_named`] resolves them.
 //!
 //! Deployment assumption: a plugin is created in the transaction that names it to its pool, as
 //! the plugin factory does when it creates both. Only then is its whole configuration known:
