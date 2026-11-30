@@ -376,7 +376,7 @@ struct PluginChange<'a> {
 /// What the block changes on pools that follow a plugin named earlier: module configuration
 /// the plugin wrote, the plugin's move to another beacon, and upgrades of the beacon it is
 /// bound to. `namings` lists the transactions whose `Plugin` event already emitted the
-/// plugin's writes.
+/// plugin's writes and implementation.
 fn followed_plugin_changes<'a>(
     block: &'a eth::Block,
     modules: &[&PluginModule],
@@ -450,7 +450,8 @@ fn followed_plugin_changes<'a>(
     // A beacon's upgrade changes the implementation of every pool whose plugin is bound to it.
     // Proxies of every kind log `Upgraded`, so only beacons some pool's plugin was bound to are
     // followed, and a pool listed under a beacon counts only while its current plugin is still
-    // bound to it and the pool has a `plugin_impl` to update.
+    // bound to it and the pool has a `plugin_impl` to update. In the transaction that names the
+    // plugin, the naming's implementation already includes the transaction's upgrades.
     for trace in block.transactions() {
         for upgrade in beacon_upgrades(trace) {
             if plugin_beacons
@@ -470,6 +471,9 @@ fn followed_plugin_changes<'a>(
                 let Some(plugin) = plugin_at(pool_plugins, upgrade.ordinal, &pool) else {
                     continue;
                 };
+                if namings.contains(&(trace.index, plugin.clone())) {
+                    continue;
+                }
                 let bound_to_beacon = plugin_beacons
                     .value_at(upgrade.ordinal, &plugin_beacon_key(&plugin))
                     .is_some_and(|current| current == beacon);
@@ -1490,6 +1494,36 @@ mod tests {
             ))]);
 
         assert_eq!(indexed.row_names(), FOLLOWED_PLAIN);
+    }
+
+    #[test]
+    fn upgrade_after_a_naming_in_its_transaction_keeps_what_the_naming_created() {
+        let mut fresh = Indexed::default();
+        fresh.block(vec![creates_and_names(PLUGIN_X, true, BASE_FEE_500)
+            .then(upgrades(BEACON, NEW_IMPLEMENTATION))]);
+        assert_eq!(fresh.row_names(), FOLLOWED_PROXY);
+        assert_eq!(fresh.rows["plugin_impl"], NEW_IMPLEMENTATION);
+
+        // On a pool that had a `plugin_impl`, the naming updates it.
+        let mut live = Indexed::default();
+        live.block(vec![creates_and_names(PLUGIN_X, true, BASE_FEE_500)])
+            .block(vec![
+                creates_and_names(PLUGIN_Y, true, BASE_FEE_800).then(upgrades(BEACON, [0x67; 20]))
+            ]);
+        assert_eq!(live.row_names(), FOLLOWED_PROXY);
+        assert_eq!(live.rows["plugin_impl"], [0x67; 20]);
+    }
+
+    #[test]
+    fn upgrade_between_a_plugins_creation_and_its_naming_reaches_the_pool() {
+        let mut indexed = Indexed::default();
+
+        indexed.block(vec![creates(PLUGIN_X, true, BASE_FEE_500)
+            .then(upgrades(BEACON, NEW_IMPLEMENTATION))
+            .then(names(PLUGIN_X))]);
+
+        assert_eq!(indexed.row_names(), FOLLOWED_PROXY);
+        assert_eq!(indexed.rows["plugin_impl"], NEW_IMPLEMENTATION);
     }
 
     #[test]

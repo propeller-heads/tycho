@@ -27,7 +27,8 @@ pub(crate) struct BeaconUpgrade {
     pub(crate) ordinal: u64,
 }
 
-/// The implementation `plugin` read in `trx` from the beacon it was bound to there.
+/// The implementation `plugin` runs at the end of `trx`, where it was bound to a beacon: the one
+/// it read from that beacon, or the one a later `Upgraded` of the beacon in `trx` names.
 ///
 /// `None` when `plugin` was not bound to a beacon in `trx`: it logged no `BeaconUpgraded`, or
 /// never read its beacon's implementation.
@@ -46,7 +47,7 @@ pub(crate) fn plugin_implementation(trx: &TransactionTrace, plugin: &[u8]) -> Op
     }
     let beacon = beacon?;
 
-    let mut implementation = None;
+    let mut read = None;
     for call in live_calls(trx) {
         let reads_beacon = call.caller == plugin &&
             call.address == beacon &&
@@ -54,11 +55,18 @@ pub(crate) fn plugin_implementation(trx: &TransactionTrace, plugin: &[u8]) -> Op
             Implementation::match_call(call);
         if reads_beacon {
             if let Ok(address) = Implementation::output_call(call) {
-                implementation = Some(address);
+                read = Some((call.begin_ordinal, address));
             }
         }
     }
-    implementation
+    let (read_at, mut implementation) = read?;
+
+    for upgrade in beacon_upgrades(trx) {
+        if upgrade.beacon == beacon && upgrade.ordinal > read_at {
+            implementation = upgrade.implementation;
+        }
+    }
+    Some(implementation)
 }
 
 /// Every `Upgraded` log of `trx`, in log order.
@@ -201,6 +209,30 @@ mod tests {
         trx.calls[1] = implementation_read(&OTHER_PROXY, &BEACON, &OTHER_IMPLEMENTATION);
 
         assert_eq!(plugin_implementation(&trx, &PLUGIN), None);
+    }
+
+    #[test]
+    fn upgrade_of_the_beacon_after_the_read_is_what_the_plugin_runs() {
+        const UPGRADED: [u8; 20] = [0x67; 20];
+        let upgrade = |beacon: &[u8; 20], ordinal: u64| Call {
+            logs: vec![address_log(beacon, UPGRADED_TOPIC, &UPGRADED, ordinal)],
+            ..Default::default()
+        };
+        let mut read_at_5 = creation_trx();
+        read_at_5.calls[1].begin_ordinal = 5;
+
+        let mut later = read_at_5.clone();
+        later.calls.push(upgrade(&BEACON, 30));
+        let mut earlier = read_at_5.clone();
+        earlier.calls.push(upgrade(&BEACON, 4));
+        let mut other_beacon = read_at_5;
+        other_beacon
+            .calls
+            .push(upgrade(&OTHER_BEACON, 30));
+
+        assert_eq!(plugin_implementation(&later, &PLUGIN), Some(UPGRADED.to_vec()));
+        assert_eq!(plugin_implementation(&earlier, &PLUGIN), Some(IMPLEMENTATION.to_vec()));
+        assert_eq!(plugin_implementation(&other_beacon, &PLUGIN), Some(IMPLEMENTATION.to_vec()));
     }
 
     #[test]

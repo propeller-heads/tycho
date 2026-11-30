@@ -17,3 +17,5 @@
   slots. The manifest's `modules` param names those modules; an empty or missing param fails.
 - A pool is created with `plugin` at zero, and every attribute value set in a pool's creation
   transaction is emitted as a creation.
+- A beacon upgrade in the transaction that names a plugin, before or after the naming, gives the
+  pool the upgraded `plugin_impl`, emitted as the naming emits it.
