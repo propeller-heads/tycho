@@ -720,6 +720,7 @@ fn event_attributes(ty: Typ) -> Vec<Attribute> {
 
 #[cfg(test)]
 mod tests {
+    use hex_literal::hex;
     use substreams_ethereum::pb::eth::v2::CallType;
 
     use super::*;
@@ -727,6 +728,7 @@ mod tests {
         modules::{
             store_plugin_beacons::{beacon_pool_writes, plugin_beacon_writes},
             store_pool_plugins::{pool_plugin_writes, StoreWrite},
+            store_pools::pool_key,
         },
         pb::algebra::integral::v1::events::{
             pool_event::{self, Plugin},
@@ -888,13 +890,13 @@ mod tests {
     const OTHER_BEACON: [u8; 20] = [0x45; 20];
     const NEW_IMPLEMENTATION: [u8; 20] = [0x66; 20];
     const BEACON_UPGRADED_TOPIC: [u8; 32] =
-        hex_literal::hex!("1cf3b03a6cf19fa2baba4df148e9dcabedea7f8a5c07840e207e5c089be95d3e");
+        hex!("1cf3b03a6cf19fa2baba4df148e9dcabedea7f8a5c07840e207e5c089be95d3e");
     const UPGRADED_TOPIC: [u8; 32] =
-        hex_literal::hex!("bc7cd75a20ee27fd9adebab32041f755214dbc6bffa90cc0225b39da2e5c2d3b");
+        hex!("bc7cd75a20ee27fd9adebab32041f755214dbc6bffa90cc0225b39da2e5c2d3b");
     const BASE_FEE_500: [u8; 32] =
-        hex_literal::hex!("000000000000000000000000000001f400010001000000000000000000000000");
+        hex!("000000000000000000000000000001f400010001000000000000000000000000");
     const BASE_FEE_800: [u8; 32] =
-        hex_literal::hex!("0000000000000000000000000000032000010001000000000000000000000000");
+        hex!("0000000000000000000000000000032000010001000000000000000000000000");
 
     fn address_word(address: &[u8; 20]) -> Vec<u8> {
         [[0u8; 12].as_slice(), address].concat()
@@ -926,7 +928,7 @@ mod tests {
         let read_beacon = eth::Call {
             caller: plugin.to_vec(),
             address: BEACON.to_vec(),
-            input: hex_literal::hex!("5c60da1b").to_vec(),
+            input: hex!("5c60da1b").to_vec(),
             return_data: address_word(&IMPLEMENTATION),
             ..Default::default()
         };
@@ -964,7 +966,7 @@ mod tests {
             calls.push(eth::Call {
                 caller: plugin.to_vec(),
                 address: OTHER_BEACON.to_vec(),
-                input: hex_literal::hex!("5c60da1b").to_vec(),
+                input: hex!("5c60da1b").to_vec(),
                 return_data: address_word(&implementation),
                 ..Default::default()
             });
@@ -1628,18 +1630,101 @@ mod tests {
     }
 
     #[test]
-    fn pool_events_become_their_attributes() {
-        use crate::pb::algebra::integral::v1::events::pool_event;
+    fn pool_events_set_their_attributes_as_updates() {
+        let cases = vec![
+            (
+                Typ::Initialize(pool_event::Initialize { sqrt_price: vec![1, 2], tick: -5 }),
+                vec![("sqrt_price_x96", vec![1, 2]), ("tick", vec![0xfb])],
+            ),
+            (
+                Typ::Swap(pool_event::Swap { sqrt_price: vec![3], liquidity: vec![4], tick: 7 }),
+                vec![("sqrt_price_x96", vec![3]), ("tick", vec![7])],
+            ),
+            (Typ::Fee(pool_event::Fee { fee: 500 }), vec![("fee", vec![0x01, 0xf4])]),
+            (Typ::Plugin(Plugin { plugin: vec![0xaa; 20] }), vec![("plugin", vec![0xaa; 20])]),
+            (
+                Typ::PluginConfig(pool_event::PluginConfig { plugin_config: 195 }),
+                vec![("plugin_config", vec![195])],
+            ),
+            (
+                Typ::Mint(pool_event::Mint { tick_lower: -60, tick_upper: 60, amount: vec![1] }),
+                vec![],
+            ),
+            (
+                Typ::Burn(pool_event::Burn { tick_lower: -60, tick_upper: 60, amount: vec![1] }),
+                vec![],
+            ),
+        ];
 
-        let attributes =
-            event_attributes(Typ::Plugin(pool_event::Plugin { plugin: vec![0xAA; 20] }));
-        assert_eq!(attributes.len(), 1);
-        assert_eq!(attributes[0].name, "plugin");
-        assert_eq!(attributes[0].value, vec![0xAA; 20]);
+        for (typ, expected) in cases {
+            let event = format!("{typ:?}");
+            let attributes = event_attributes(typ);
 
-        let attributes =
-            event_attributes(Typ::PluginConfig(pool_event::PluginConfig { plugin_config: 195 }));
-        assert_eq!(attributes[0].name, "plugin_config");
-        assert_eq!(attributes[0].value, vec![195]);
+            let decoded: Vec<(&str, Vec<u8>)> = attributes
+                .iter()
+                .map(|attribute| {
+                    assert_eq!(attribute.change(), ChangeType::Update, "{event}");
+                    (attribute.name.as_str(), attribute.value.clone())
+                })
+                .collect();
+            assert_eq!(decoded, expected, "{event}");
+        }
+    }
+
+    #[test]
+    fn with_dci_a_pool_enabling_before_swap_registers_its_plugin_once() {
+        const OTHER_POOL: [u8; 20] = [0x12; 20];
+        let mut pool_plugins = MapStore::default();
+        pool_plugins
+            .committed
+            .insert(pool_key(&POOL), hex::encode(PLUGIN_X));
+        pool_plugins
+            .committed
+            .insert(pool_key(&OTHER_POOL), hex::encode(PLUGIN_Y));
+        let config = |index: u32, pool, ordinal, flags| {
+            pool_event(
+                index,
+                pool,
+                ordinal,
+                Typ::PluginConfig(pool_event::PluginConfig { plugin_config: flags }),
+            )
+        };
+        let entrypoints = |dci: bool| {
+            let mut transaction_changes = HashMap::new();
+            // `BEFORE_SWAP` is the lowest flag: 195 and 1 set it, 194 does not.
+            let events = vec![
+                config(0, POOL, 1, 195),
+                config(0, OTHER_POOL, 2, 194),
+                config(1, POOL, 101, 1),
+            ];
+            add_pool_event_changes(&mut transaction_changes, events, dci, &pool_plugins);
+            transaction_changes
+                .into_values()
+                .filter_map(TransactionChangesBuilder::build)
+                .flat_map(|changes| {
+                    changes
+                        .entrypoints
+                        .into_iter()
+                        .zip(changes.entrypoint_params)
+                })
+                .collect::<Vec<_>>()
+        };
+
+        assert!(entrypoints(false).is_empty());
+        let registered = entrypoints(true);
+        let [(entrypoint, params)] = registered.as_slice() else {
+            panic!("one entrypoint should be registered: {registered:?}");
+        };
+        assert_eq!(entrypoint.target, PLUGIN_X);
+        assert_eq!(
+            entrypoint.signature,
+            "beforeSwap(address,address,bool,int256,uint160,bool,bytes)"
+        );
+        assert_eq!(params.component_id.as_deref(), Some(POOL.to_hex().as_str()));
+        let Some(TraceData::Rpc(trace)) = &params.trace_data else {
+            panic!("the entrypoint should be traced over RPC: {params:?}");
+        };
+        assert_eq!(trace.caller.as_deref(), Some(POOL.as_slice()));
+        assert_eq!(trace.calldata[..4], hex!("029c1cb7"));
     }
 }
