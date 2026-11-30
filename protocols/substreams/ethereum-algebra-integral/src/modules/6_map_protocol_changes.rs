@@ -975,24 +975,57 @@ mod tests {
         Tx { calls: vec![upgrade], names: Vec::new() }
     }
 
-    /// One transaction: its calls and the plugins [`POOL`] names in it, in order.
+    /// One transaction: its calls, and each plugin [`POOL`] names in it with the ordinal of the
+    /// `Plugin` event. Ordinals are counted from the transaction's start.
     struct Tx {
         calls: Vec<eth::Call>,
-        names: Vec<[u8; 20]>,
+        names: Vec<([u8; 20], u64)>,
     }
 
+    /// Ordinal of the `Plugin` event of [`names`] and [`creates_and_names`]: after their calls.
+    const NAMING_ORDINAL: u64 = 10;
+
     impl Tx {
-        /// One transaction that does what `self` does, then what `later` does.
-        fn then(mut self, mut later: Tx) -> Tx {
-            const LATER: u64 = 3;
-            for call in &mut later.calls {
+        /// Moves every call, log, write and name `by` ordinals later.
+        fn shift(&mut self, by: u64) {
+            for call in &mut self.calls {
+                call.begin_ordinal += by;
+                call.end_ordinal += by;
                 for log in &mut call.logs {
-                    log.ordinal += LATER;
+                    log.ordinal += by;
                 }
                 for change in &mut call.storage_changes {
-                    change.ordinal += LATER;
+                    change.ordinal += by;
                 }
             }
+            for (_, ordinal) in &mut self.names {
+                *ordinal += by;
+            }
+        }
+
+        fn last_ordinal(&self) -> u64 {
+            let calls = self.calls.iter().flat_map(|call| {
+                let logs = call.logs.iter().map(|log| log.ordinal);
+                let writes = call
+                    .storage_changes
+                    .iter()
+                    .map(|change| change.ordinal);
+                [call.end_ordinal]
+                    .into_iter()
+                    .chain(logs)
+                    .chain(writes)
+            });
+            let names = self
+                .names
+                .iter()
+                .map(|(_, ordinal)| *ordinal);
+            calls.chain(names).max().unwrap_or(0)
+        }
+
+        /// One transaction that does what `self` does, then what `later` does: every call, log,
+        /// write and name of `later` comes after all of `self`'s.
+        fn then(mut self, mut later: Tx) -> Tx {
+            later.shift(self.last_ordinal() + 1);
             self.calls.extend(later.calls);
             self.names.extend(later.names);
             self
@@ -1000,11 +1033,19 @@ mod tests {
     }
 
     fn names(plugin: [u8; 20]) -> Tx {
-        Tx { calls: Vec::new(), names: vec![plugin] }
+        Tx { calls: Vec::new(), names: vec![(plugin, NAMING_ORDINAL)] }
+    }
+
+    /// A transaction in which a plugin factory creates `plugin` and nothing names it.
+    fn creates(plugin: [u8; 20], beacon_proxy: bool, fee_word: [u8; 32]) -> Tx {
+        Tx { calls: creation_calls(plugin, beacon_proxy, fee_word), names: Vec::new() }
     }
 
     fn creates_and_names(plugin: [u8; 20], beacon_proxy: bool, fee_word: [u8; 32]) -> Tx {
-        Tx { calls: creation_calls(plugin, beacon_proxy, fee_word), names: vec![plugin] }
+        Tx {
+            calls: creation_calls(plugin, beacon_proxy, fee_word),
+            names: vec![(plugin, NAMING_ORDINAL)],
+        }
     }
 
     /// The two stores, and the attribute rows storage would hold for [`POOL`].
@@ -1025,30 +1066,23 @@ mod tests {
             let modules = modules_named("dynamic_fee").expect("dynamic_fee is indexed");
             let mut traces = Vec::new();
             let mut pool_events = Vec::new();
-            for (index, transaction) in transactions.into_iter().enumerate() {
+            for (index, mut transaction) in transactions.into_iter().enumerate() {
                 let index = u32::try_from(index).expect("few transactions");
                 let begin = u64::from(index) * ORDINALS_PER_TX;
-                let mut calls = transaction.calls;
-                for call in &mut calls {
-                    for log in &mut call.logs {
-                        log.ordinal += begin;
-                    }
-                    for change in &mut call.storage_changes {
-                        change.ordinal += begin;
-                    }
-                }
+                assert!(transaction.last_ordinal() < ORDINALS_PER_TX, "a transaction overflows");
+                transaction.shift(begin);
                 let trace = eth::TransactionTrace {
                     index,
                     hash: vec![u8::try_from(index).expect("few transactions")],
                     status: eth::TransactionTraceStatus::Succeeded.into(),
-                    calls,
+                    calls: transaction.calls,
                     begin_ordinal: begin,
                     end_ordinal: begin + ORDINALS_PER_TX - 1,
                     ..Default::default()
                 };
-                for (position, plugin) in transaction.names.iter().enumerate() {
+                for (plugin, ordinal) in &transaction.names {
                     pool_events.push(PoolEvent {
-                        log_ordinal: begin + 10 + position as u64,
+                        log_ordinal: *ordinal,
                         pool_address: POOL.to_vec(),
                         transaction: Some((&trace).into()),
                         typ: Some(Typ::Plugin(pool_event::Plugin { plugin: plugin.to_vec() })),
@@ -1249,7 +1283,7 @@ mod tests {
         let mut in_one_transaction = Indexed::default();
         in_one_transaction
             .block(vec![creates_and_names(PLUGIN_X, true, BASE_FEE_500)])
-            .block(vec![Tx { calls: Vec::new(), names: vec![PLUGIN_Y, PLUGIN_X] }]);
+            .block(vec![names(PLUGIN_Y).then(names(PLUGIN_X))]);
         assert_eq!(in_one_transaction.row_names(), ["paused"]);
     }
 
@@ -1272,10 +1306,11 @@ mod tests {
     #[test]
     fn plugin_created_and_replaced_in_one_transaction_leaves_only_the_last() {
         let mut indexed = Indexed::default();
-        let mut calls = creation_calls(PLUGIN_X, true, BASE_FEE_500);
-        calls.extend(creation_calls(PLUGIN_Y, false, BASE_FEE_800));
 
-        indexed.block(vec![Tx { calls, names: vec![PLUGIN_X, PLUGIN_Y] }]);
+        indexed.block(vec![creates(PLUGIN_X, true, BASE_FEE_500)
+            .then(creates(PLUGIN_Y, false, BASE_FEE_800))
+            .then(names(PLUGIN_X))
+            .then(names(PLUGIN_Y))]);
 
         assert_eq!(indexed.row_names(), FOLLOWED_PLAIN);
         assert_eq!(indexed.base_fee(), [0x03, 0x20]);
