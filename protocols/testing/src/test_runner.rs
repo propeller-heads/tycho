@@ -2961,14 +2961,19 @@ tests:
         );
     }
 
-    /// The runner returns `Ok` when a config file is missing, so a manifest whose file has
-    /// another name passes without running.
+    /// Each Nami V4 manifest resolves to the shared Algebra Integral package and to a config
+    /// file that exists there. The runner returns `Ok` when a config file is missing, so a
+    /// manifest whose file has another name would pass without running.
     #[test]
     fn nami_v4_manifests_resolve_to_config_files_that_exist() {
-        for (chain, protocol) in [
-            (Chain::Ethereum, "ethereum-nami-v4"),
-            (Chain::Base, "base-nami-v4"),
-            (Chain::Robinhood, "robinhood-nami-v4"),
+        for (chain, protocol, expected_file) in [
+            (Chain::Ethereum, "ethereum-nami-v4", "integration_test_ethereum_nami_v4.tycho.yaml"),
+            (Chain::Base, "base-nami-v4", "integration_test_base_nami_v4.tycho.yaml"),
+            (
+                Chain::Robinhood,
+                "robinhood-nami-v4",
+                "integration_test_robinhood_nami_v4.tycho.yaml",
+            ),
         ] {
             let runner =
                 get_mocked_runner_for(chain, protocol, "http://localhost:8545".to_string());
@@ -2985,10 +2990,7 @@ tests:
                 .file_name()
                 .and_then(|name| name.to_str())
                 .expect("the config path has a file name");
-            assert_eq!(
-                file_name,
-                format!("integration_test_{}.tycho.yaml", protocol.replace('-', "_"))
-            );
+            assert_eq!(file_name, expected_file);
             let config = protocols_path("substreams/ethereum-algebra-integral").join(file_name);
             assert!(config.exists(), "{} is missing", config.display());
         }
