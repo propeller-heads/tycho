@@ -269,7 +269,8 @@ mod tests {
 
     #[test]
     fn test_spark_psm3_has_no_executor_on_other_chains() {
-        assert!(load_executor_bytecode(Chain::Ethereum, "spark_psm3").is_err());
+        let err = load_executor_bytecode(Chain::Ethereum, "spark_psm3").unwrap_err();
+        assert_eq!(err.to_string(), "No executor for protocol system 'spark_psm3' on ethereum");
     }
 
     #[test]

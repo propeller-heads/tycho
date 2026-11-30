@@ -2,11 +2,11 @@
 
 Indexes Spark's PSM3 as protocol system `spark_psm3`. PSM3 (`sparkdotfi/spark-psm@6a5a579`,
 `src/PSM3.sol`) is a feeless, fixed-rate swap venue between USDC, USDS and sUSDS that holds its own
-inventory. The deployed code matches that source outside immutables. USDC and USDS trade 1:1 after decimal
-rescaling. The PSM prices legs with sUSDS through its rate provider, an SSRAuthOracle
-(`sparkdotfi/xchain-ssr-oracle@dc9fc30`, `src/SSRAuthOracle.sol` and `src/SSROracleBase.sol`).
-The oracle extrapolates `chi` from `(ssr, chi, rho)` to the block timestamp. The PSM has no
-pause, fee or upgrade path.
+inventory. The deployed code matches that source outside immutables. USDC and USDS trade 1:1 after
+decimal rescaling. The PSM prices legs with sUSDS through its rate provider, an SSRAuthOracle
+(`sparkdotfi/xchain-ssr-oracle@dc9fc30`, `src/SSRAuthOracle.sol` and `src/SSROracleBase.sol`). The
+oracle extrapolates `chi` from `(ssr, chi, rho)` to the block timestamp. The PSM has no pause, fee
+or upgrade path.
 
 | Manifest | Chain | Integration test |
 |---|---|---|

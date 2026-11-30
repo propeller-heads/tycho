@@ -61,10 +61,9 @@ fn absolute_balances(
 /// `usdc.balanceOf(owner)` after the current block, by eth_call. Panics when the call fails, a
 /// provider fault.
 fn usdc_balance_of(config: &Config, owner: Vec<u8>) -> BigInt {
-    let owner_hex = hex::encode(&owner);
-    BalanceOf { owner }
-        .call(config.usdc.to_vec())
-        .unwrap_or_else(|| panic!("USDC balanceOf(0x{owner_hex}) eth_call failed"))
+    let call = BalanceOf { owner };
+    call.call(config.usdc.to_vec())
+        .unwrap_or_else(|| panic!("USDC balanceOf(0x{}) eth_call failed", hex::encode(&call.owner)))
 }
 
 #[cfg(test)]

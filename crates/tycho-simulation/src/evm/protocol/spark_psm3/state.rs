@@ -27,16 +27,16 @@
 //! The figures on block shares assume the trade lands in the block after the observed one; a
 //! trade included later lands later still.
 //! - The state cannot know which second a trade lands in. When it lands in the next one (20% of
-//!   Base blocks and 31% of Arbitrum blocks in the ranges above), the rate has grown by `ssr - 1`
-//!   (1.18e-9 at the `ssr` both chains carry at Base 62720000 and Arbitrum 527850000; 2.0e-9 and
-//!   1.4e-9 in the Base test range). X -> sUSDS quotes then overstate the output by up to that
-//!   fraction, and sUSDS -> X quotes understate it by as much.
+//!   Base blocks and 31% of Arbitrum blocks in the ranges of `# Pricing moment`), the rate has
+//!   grown by `ssr - 1` (1.18e-9 at the `ssr` both chains carry at Base 62720000 and Arbitrum
+//!   527850000; 2.0e-9 and 1.4e-9 in the Base test range). X -> sUSDS quotes then overstate the
+//!   output by up to that fraction, and sUSDS -> X quotes understate it by as much.
 //! - For the same reason the sUSDS -> USDC and sUSDS -> USDS limits are conservative (see `#
 //!   Limits`).
 //! - An out-of-sUSDS trade at the limit that lands two or more seconds after the observed block
-//!   pays more than the limit allows for and can revert. 2 of the 1000 Arbitrum blocks above came
-//!   two seconds after their parent; none of the Base ones did, though Base made 2-second blocks at
-//!   its test range (28017700-28017950).
+//!   pays more than the limit allows for and can revert. 2 of the Arbitrum blocks
+//!   527849000-527850000 came two seconds after their parent; none of the Base ones did, though
+//!   Base made 2-second blocks at its test range (28017700-28017950).
 //! - An oracle update (`setSUSDSData`) can step the rate down, below the extrapolation the state
 //!   prices at, so a trade at an into-sUSDS limit taken in the block before an update can pay more
 //!   sUSDS than the PSM holds after it. USDS -> sUSDS at the limit of Arbitrum 525356441 pays 102
@@ -149,30 +149,33 @@ impl Direction {
         self.assets().1
     }
 
-    /// The gas of a routed `PSM3.swapExactIn` in this direction: the larger of the figures
-    /// `SparkPsm3Gas.t.sol` (crates/tycho-execution/contracts/test/protocols) measures on forks of
-    /// Base (block 62711900) and Arbitrum (block 527850000). A probe contract holding 1000 units of
-    /// the input, having approved the PSM in an earlier transaction, reads the input token's
-    /// balance of itself and the output token's balance of a receiver that already holds some, as a
-    /// route does before its swap, then calls the PSM. The figure is the gas between `gasleft()`
-    /// before and after that call, so it includes the call's cold access to the PSM. The chains
-    /// differ by at most 750 gas per direction.
+    /// The gas of a routed `PSM3.swapExactIn` in this direction: the larger of the two figures
+    /// `SparkPsm3Gas.t.sol` (crates/tycho-execution/contracts/test/protocols) asserts for it,
+    /// measured on forks of Base (block 62711900) and Arbitrum (block 527845000); update both
+    /// together. In the swap's own transaction, a probe contract holding 1000 units of the input
+    /// reads the input token's balance of itself and the output token's balance of a receiver that
+    /// already holds some, and approves the PSM for exactly the input, as a route does before the
+    /// executor's call (`TransferManager._approveIfNeeded`). The figure is the gas between
+    /// `gasleft()` before and after the PSM call, so it includes the call's cold access to the PSM
+    /// but not the approval, which the router's gas estimate charges separately. The chains differ
+    /// by at most 738 gas per direction.
     ///
-    /// Real routed swaps on Base spent 37,239 (USDS -> USDC) and 49,106 (USDC -> sUSDS) gas inside
-    /// the PSM frame. With the call's 2,600 cold access added, the figures are 1,151 and 3,098 gas
-    /// above them; this measurement does not break the remainder down. One real sUSDS -> USDS route
-    /// spent 28,930 (tx 0x4a4c9093…c684582e, Base 28017722), 14,027 below its figure less the cold
-    /// access. It approved the PSM in the same transaction, so the frame's `transferFrom` found the
-    /// allowance slot warm and cost 7,082. That explains part of the gap; the trace was not broken
-    /// down further. Re-measure when the PSM, the oracle or a token changes.
+    /// Against Base swaps, compared with the Base figures: two routed swaps spent 37,239 (USDS ->
+    /// USDC) and 49,106 (USDC -> sUSDS) gas inside the PSM frame. With the call's 2,600 cold access
+    /// added, they are 556 and 4,456 gas above the figures (39,283 and 47,250); a cold allowance
+    /// slot, where the caller approved in an earlier transaction, would account for up to about
+    /// 5,000 of that, but those traces were not broken down. One sUSDS -> USDS route that approved
+    /// the PSM in the same transaction (tx 0x4a4c9093…c684582e, Base 28017722) spent 28,930, 11,587
+    /// below its figure (43,117) less the cold access; that trace was not broken down either.
+    /// Re-measure when the PSM, the oracle or a token changes.
     fn gas(self) -> u64 {
         match self {
-            Self::UsdcToUsds => 44_267,
-            Self::UsdsToUsdc => 40_990,
-            Self::UsdcToSusds => 54_804,
-            Self::SusdsToUsdc => 51_524,
-            Self::UsdsToSusds => 45_498,
-            Self::SusdsToUsds => 45_557,
+            Self::UsdcToUsds => 37_461,
+            Self::UsdsToUsdc => 39_283,
+            Self::UsdcToSusds => 47_988,
+            Self::SusdsToUsdc => 49_806,
+            Self::UsdsToSusds => 43_780,
+            Self::SusdsToUsds => 43_839,
         }
     }
 }
@@ -409,8 +412,11 @@ pub struct SparkPsm3State {
 /// A PSM's three tokens by role, each with the balance its custodian holds.
 #[derive(Clone, Debug)]
 pub struct PsmHoldings {
+    /// USDC and the pocket's balance of it.
     pub usdc: (Token, U256),
+    /// USDS and the PSM's balance of it.
     pub usds: (Token, U256),
+    /// sUSDS and the PSM's balance of it.
     pub susds: (Token, U256),
 }
 
@@ -680,7 +686,7 @@ impl ProtocolSim for SparkPsm3State {
     /// # Errors
     /// `InvalidInput` for a token the PSM does not hold or the same token twice, and a
     /// `RecoverableError` for a USDC `base` while the pocket is not the PSM, or when the oracle
-    /// reverts.
+    /// reverts or its rate is zero.
     fn spot_price(&self, base: &Token, quote: &Token) -> Result<f64, SimulationError> {
         // The price of `base` in `quote` is the output of selling `base` for `quote`. A buyer of
         // `base` is paid it, so a USDC `base` is quoted only when [`Self::is_quoted`] allows it.
@@ -695,7 +701,7 @@ impl ProtocolSim for SparkPsm3State {
     /// # Errors
     /// `InvalidInput` for a token the PSM does not hold, the same token twice or a zero input; a
     /// `RecoverableError` for a direction paying USDC while the pocket is not the PSM, an input
-    /// above the custodian's bound, or an oracle revert.
+    /// above the custodian's bound, an oracle revert or a zero rate.
     fn get_amount_out(
         &self,
         amount_in: BigUint,
@@ -745,7 +751,8 @@ impl ProtocolSim for SparkPsm3State {
     ///
     /// # Errors
     /// `InvalidInput` for a token the PSM does not hold or the same token twice; a
-    /// `RecoverableError` when the oracle reverts; a `FatalError` when the observed timestamp is
+    /// `RecoverableError` when the oracle reverts or its rate is zero; a `FatalError` when the
+    /// observed timestamp is
     /// `u64::MAX`, which leaves no later second to price the limit at.
     fn get_limits(
         &self,
@@ -938,6 +945,9 @@ mod tests {
     };
     /// The timestamp of Base block 62720000.
     const BASE_PIN_TS: u64 = 1_795_734_375;
+    /// `BASE_PIN`'s conversion rate at `BASE_PIN_TS` in whole tokens (ray / 1e27):
+    /// `getConversionRate()` at Base 62720000 is 1117731507670253161161207825.
+    const BASE_PIN_RATE: f64 = 1.117_731_507_670_253_2;
     /// `getSUSDSData()` at Arbitrum blocks 525335273-525356441, before the update at 525356442.
     const ARB_BEFORE_UPDATE: SusdsData = SusdsData {
         ssr: 1_000_000_001_182_641_576_793_209_935,
@@ -1618,7 +1628,7 @@ mod tests {
         assert_eq!(new_state.susds.balance, state.susds.balance - biguint_to_u256(&result.amount));
         assert_eq!(new_state.usds.balance, state.usds.balance);
         // SparkPsm3Gas.t.sol's Arbitrum figure, the larger of the two chains'.
-        assert_eq!(result.gas, BigUint::from(54_804u64));
+        assert_eq!(result.gas, BigUint::from(47_988u64));
     }
 
     /// Two sUSDS -> USDC swaps at the limit, the second on the state the first returns: the first
@@ -1873,8 +1883,7 @@ mod tests {
             ));
         }
         // The limits and their outputs of `test_limits_are_exact_bounds_that_hold_a_second_later`.
-        // The rate of `test_spot_prices_follow_the_rate`.
-        let rate = 1.117_731_507_670_253_2;
+        let rate = BASE_PIN_RATE;
         for (pair_name, limit, out, price) in [
             ("USDC->USDS", "1397174881735", "1397174881735000000000000", 1.0),
             ("USDC->sUSDS", "4052904667077", "3626009143756000000000000", rate),
@@ -1983,7 +1992,7 @@ mod tests {
     fn test_spot_prices_follow_the_rate() {
         let state = pinned(Deployment::Base);
         let [usdc, usds, susds] = tokens(Deployment::Base);
-        let rate = 1.117_731_507_670_253_2;
+        let rate = BASE_PIN_RATE;
         assert_eq!(state.spot_price(&usdc, &usds).unwrap(), 1.0);
         assert!((state.spot_price(&susds, &usdc).unwrap() - rate).abs() < 1e-12);
         assert!((state.spot_price(&usds, &susds).unwrap() - 1.0 / rate).abs() < 1e-12);
@@ -2189,7 +2198,7 @@ mod tests {
     /// `token_out`: 1, or `getConversionRate()` at Base 62720000.
     #[rstest]
     #[case::usdc_to_usds("USDC->USDS", 1.0)]
-    #[case::susds_to_usds("sUSDS->USDS", 1.117_731_507_670_253_2)]
+    #[case::susds_to_usds("sUSDS->USDS", BASE_PIN_RATE)]
     fn test_pool_target_price_is_reachable_only_at_the_pool_price(
         #[case] pair_name: &str,
         #[case] price: f64,
