@@ -36,13 +36,12 @@ interface IKipseliRouter {
 ///        so the swap passes a floor of one wei, which turns that silent loss into a revert.
 ///        Pricing stays with the route's `minAmountOut`.
 ///
-///      A signature settles one swap and binds only `(tokenIn, tokenOut, quoteTimestamp, fee,
-///      originRate, userAddress)`, with the timestamp in whole seconds and no nonce. Every
-///      request for one pair and direction in the same second gets the same signature, so of two
-///      such swaps through the TychoRouter only the first is paid, and the second reverts. For that
-///      reason only hosted Fynd encodes Kipseli swaps. The TychoRouter is permissionless, so anyone
-///      can also spend a signature first, from the API or a pending transaction: the victim's
-///      swap reverts and loses its gas, but not its input.
+///      A signature settles one swap and binds `(tokenIn, tokenOut, quoteTimestamp, fee,
+///      originRate, userAddress)`. Kipseli fills `originRate` with a nonce, so requests in the
+///      same second get distinct signatures that each settle. The signature binds neither the
+///      amount nor the caller, and the TychoRouter is permissionless, so anyone who copies a
+///      signature from a pending transaction can spend it first: the victim's swap reverts and
+///      loses its gas, but not its input.
 contract KipseliExecutor is IExecutor {
     error KipseliExecutor__InvalidRouter();
     error KipseliExecutor__InvalidDataLength();

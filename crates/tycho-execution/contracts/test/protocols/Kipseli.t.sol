@@ -30,8 +30,9 @@ contract KipseliExecutorTest is TestUtils {
         executor = new KipseliExecutor(KIPSELI_ROUTER);
     }
 
-    /// @dev Placeholder verification data shaped like the API's: fee 0 and originRate 0, as every
-    ///      recorded answer has them, the test router, and a 65-byte signature of 0xab bytes.
+    /// @dev Placeholder verification data shaped like the API's: fee 0, originRate 0 (the quotes
+    ///      recorded below predate Kipseli's nonce there), the test router, and a 65-byte
+    ///      signature of 0xab bytes.
     function _verificationData() internal pure returns (bytes memory) {
         bytes memory signature = new bytes(65);
         for (uint256 i; i < 65; ++i) {

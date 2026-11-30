@@ -542,7 +542,7 @@ resolve generically: a single `pricelevelstream` config entry serves the whole f
 `pamm:kipseli` has `KipseliExecutor` and gas estimator entries here but no encoder. It is the one entry of
 `EXTERNALLY_ENCODED_PROTOCOLS`: the default registry records its executor address
 (`externally_encoded_executor`) instead of building an encoder, and hosted Fynd registers its own with
-`register_encoder`. `KipseliExecutor`'s doc says why only hosted Fynd encodes it. Kipseli liquidity also reaches
+`register_encoder`, as it holds the Kipseli API key that signs each swap. Kipseli liquidity also reaches
 Tycho through Titan's price level stream, as `pricelevelstream:kipseli` and `fallback:kipseli` on Ethereum, which
 the generic pAMM encoders serve.
 
