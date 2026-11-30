@@ -326,8 +326,9 @@ so it cannot share byte 0's constant-fee V2 formula and has its own byte.
 
 Slipstreams swaps like Uniswap V3 but always quotes by simulation. Eden's static quoter decodes `slot0()` as Uniswap
 V3's seven words, and Aerodrome Slipstreams, Velodrome Slipstreams and AERO CL pools return six, so byte 1 cannot quote
-them on a chain with a static quoter. No chain lists byte 6 in `SUPPORTED_PROTOCOLS` until its routers are redeployed
-with it; until then those forks still encode as byte 1.
+them on a chain with a static quoter. `SLIPSTREAMS_FALLBACK_FORKS` maps those three forks to byte 6. No chain lists
+byte 6 in `SUPPORTED_PROTOCOLS` until its routers are redeployed with it, so until then those pools are no fallback on
+any chain.
 
 Byte 1 (Uniswap V3) serves every V3-style fork, not just canonical Uniswap V3. A V3 pool pulls its input through a
 callback whose name it picks itself, and forks rename it (`pancakeV3SwapCallback`, `algebraSwapCallback`). The router
@@ -551,8 +552,9 @@ one of Uniswap V2/V3/V4, Curve, Fluid V1, Aerodrome V1 or Slipstreams with its p
 swap's `user_data` and is required; the pAMM address comes from the component's `pamm_address`
 static attribute. The public `FallbackProtocol` enum (`swap_encoder::FallbackProtocol`) is the
 list other projects import: `from_protocol_system` maps a Tycho protocol name to the variant it
-encodes as (`UNISWAP_V2_FORKS`, `UNISWAP_V3_FORKS` and the Slipstreams deployments resolve to
-their base variant, `vm:curve` to Curve), `supported_on(chain)` says whether the chain's
+encodes as (`UNISWAP_V2_FORKS` and the explicit `UNISWAP_V3_FALLBACK_FORKS` resolve to their
+base variant, `vm:curve` to Curve). A Uniswap V3 fork added for swaps is not a fallback until it is
+added to `UNISWAP_V3_FALLBACK_FORKS`, after a fork test shows Eden's static quoter prices its pools, `supported_on(chain)` says whether the chain's
 `TychoFallbackRouter` runs it, and `user_data_name` is the tag to write. `FallbackSwapData`
 (`swap_encoder::FallbackSwapData`) is public too, one variant per protocol with the pool
 parameters the contract decodes: a solver builds the variant for the pool it picked and
@@ -597,7 +599,7 @@ Base, Robinhood, BSC, Arbitrum, Polygon and Elysium are listed today. On BSC, Pa
 with `fee_bps` 25 and PancakeSwap V3 pools as Uniswap V3, quoted by simulation since BSC has no
 static quoter. On Polygon, QuickSwap V2 pairs encode as Uniswap V2 with `fee_bps` 30, and Uniswap V3
 and Ramses V3 pools are quoted by Eden's static quoter. Elysium has no static quoter either, so its
-Uniswap V3 pools and V3 forks (Kleos, ElysPump, StockiumSwap, AERO CL) are quoted by simulation.
+Uniswap V3 pools and V3 forks (Kleos, ElysPump, StockiumSwap) are quoted by simulation.
 
 `FallbackProtocol` is `#[repr(u8)]`, so the discriminant is the protocol byte, and `strum` derives
 its snake-case variant name as the `user_data` tag, which the `FallbackSwapData` variant of the same
