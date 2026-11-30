@@ -101,9 +101,12 @@ impl SwapEncoderRegistry {
                     Some(SubsidyEncoder::from_config(executor_address, self.chain, config)?);
                 continue;
             }
-            let encoder = self.create_encoder(protocol, executor_address, config.cloned())?;
-            self.encoders
-                .insert(protocol.to_string(), encoder);
+            if let Some(encoder) =
+                self.create_encoder(protocol, executor_address, config.cloned())?
+            {
+                self.encoders
+                    .insert(protocol.to_string(), encoder);
+            }
         }
         Ok(self)
     }
@@ -202,159 +205,130 @@ impl SwapEncoderRegistry {
         protocol_system: &str,
         executor_address: Bytes,
         config: Option<HashMap<String, String>>,
-    ) -> Result<Box<dyn SwapEncoder>, EncodingError> {
-        match protocol_system {
+    ) -> Result<Option<Box<dyn SwapEncoder>>, EncodingError> {
+        let encoder: Box<dyn SwapEncoder> = match protocol_system {
             p if UNISWAP_V2_FORKS.contains(&p) => {
-                Ok(Box::new(UniswapV2SwapEncoder::new(executor_address, self.chain, config)?))
+                Box::new(UniswapV2SwapEncoder::new(executor_address, self.chain, config)?)
             }
             "ring_swap_v2" => {
-                Ok(Box::new(RingSwapV2SwapEncoder::new(executor_address, self.chain, config)?))
+                Box::new(RingSwapV2SwapEncoder::new(executor_address, self.chain, config)?)
             }
             // AERO basic pools take Aerodrome V1 calldata; only their executor differs.
             "aerodrome_v1" | "aero_basic" => {
-                Ok(Box::new(AerodromeV1SwapEncoder::new(executor_address, self.chain, config)?))
+                Box::new(AerodromeV1SwapEncoder::new(executor_address, self.chain, config)?)
             }
             "vm:balancer_v2" => {
-                Ok(Box::new(BalancerV2SwapEncoder::new(executor_address, self.chain, config)?))
+                Box::new(BalancerV2SwapEncoder::new(executor_address, self.chain, config)?)
             }
             p if UNISWAP_V3_FORKS.contains(&p) => {
-                Ok(Box::new(UniswapV3SwapEncoder::new(executor_address, self.chain, config)?))
+                Box::new(UniswapV3SwapEncoder::new(executor_address, self.chain, config)?)
             }
             // A hooked pool swaps through the same PoolManager as a core one; the encoder reads
             // the pool's hook out of its `hooks` attribute either way.
             "uniswap_v4" | UNISWAP_V4_HOOKS => {
-                Ok(Box::new(UniswapV4SwapEncoder::new(executor_address, self.chain, config)?))
+                Box::new(UniswapV4SwapEncoder::new(executor_address, self.chain, config)?)
             }
             PANCAKESWAP_INFINITY_BIN if !self.has_bin_pool_manager() => {
-                Err(EncodingError::FatalError(format!(
+                return Err(EncodingError::FatalError(format!(
                     "{PANCAKESWAP_INFINITY_BIN} on {}: the Infinity executor there has no \
                      BinPoolManager",
                     self.chain
-                )))
+                )));
             }
             PANCAKESWAP_INFINITY_CL | PANCAKESWAP_INFINITY_CL_HOOKS | PANCAKESWAP_INFINITY_BIN => {
-                Ok(Box::new(PancakeswapInfinitySwapEncoder::new(
-                    executor_address,
-                    self.chain,
-                    config,
-                )?))
+                Box::new(PancakeswapInfinitySwapEncoder::new(executor_address, self.chain, config)?)
             }
-            "ekubo_v2" => {
-                Ok(Box::new(EkuboSwapEncoder::new(executor_address, self.chain, config)?))
-            }
-            "ekubo_v3" => {
-                Ok(Box::new(EkuboV3SwapEncoder::new(executor_address, self.chain, config)?))
-            }
-            "vm:bopamm" => {
-                Ok(Box::new(BopAMMSwapEncoder::new(executor_address, self.chain, config)?))
-            }
-            "vm:curve" => {
-                Ok(Box::new(CurveSwapEncoder::new(executor_address, self.chain, config)?))
-            }
+            "ekubo_v2" => Box::new(EkuboSwapEncoder::new(executor_address, self.chain, config)?),
+            "ekubo_v3" => Box::new(EkuboV3SwapEncoder::new(executor_address, self.chain, config)?),
+            "vm:bopamm" => Box::new(BopAMMSwapEncoder::new(executor_address, self.chain, config)?),
+            "vm:curve" => Box::new(CurveSwapEncoder::new(executor_address, self.chain, config)?),
             "vm:maverick_v2" => {
-                Ok(Box::new(MaverickV2SwapEncoder::new(executor_address, self.chain, config)?))
+                Box::new(MaverickV2SwapEncoder::new(executor_address, self.chain, config)?)
             }
             "vm:balancer_v3" => {
-                Ok(Box::new(BalancerV3SwapEncoder::new(executor_address, self.chain, config)?))
+                Box::new(BalancerV3SwapEncoder::new(executor_address, self.chain, config)?)
             }
-            "rfq:bebop" => {
-                Ok(Box::new(BebopSwapEncoder::new(executor_address, self.chain, config)?))
-            }
-            "rfq:euclid" => {
-                Ok(Box::new(EuclidSwapEncoder::new(executor_address, self.chain, config)?))
-            }
+            "rfq:bebop" => Box::new(BebopSwapEncoder::new(executor_address, self.chain, config)?),
+            "rfq:euclid" => Box::new(EuclidSwapEncoder::new(executor_address, self.chain, config)?),
             "rfq:hashflow" => {
-                Ok(Box::new(HashflowSwapEncoder::new(executor_address, self.chain, config)?))
+                Box::new(HashflowSwapEncoder::new(executor_address, self.chain, config)?)
             }
             "rfq:liquorice" => {
-                Ok(Box::new(LiquoriceSwapEncoder::new(executor_address, self.chain, config)?))
+                Box::new(LiquoriceSwapEncoder::new(executor_address, self.chain, config)?)
             }
-            "rfq:metric" => {
-                Ok(Box::new(MetricSwapEncoder::new(executor_address, self.chain, config)?))
-            }
-            "rfq:native" => {
-                Ok(Box::new(NativeSwapEncoder::new(executor_address, self.chain, config)?))
-            }
-            "fluid_v1" => {
-                Ok(Box::new(FluidV1SwapEncoder::new(executor_address, self.chain, config)?))
-            }
+            "rfq:metric" => Box::new(MetricSwapEncoder::new(executor_address, self.chain, config)?),
+            "rfq:native" => Box::new(NativeSwapEncoder::new(executor_address, self.chain, config)?),
+            "fluid_v1" => Box::new(FluidV1SwapEncoder::new(executor_address, self.chain, config)?),
             "vm:fermiswap" => {
-                Ok(Box::new(FermiSwapEncoder::new(executor_address, self.chain, config)?))
+                Box::new(FermiSwapEncoder::new(executor_address, self.chain, config)?)
             }
             "vm:liquidityparty" => {
-                Ok(Box::new(LiquidityPartySwapEncoder::new(executor_address, self.chain, config)?))
+                Box::new(LiquidityPartySwapEncoder::new(executor_address, self.chain, config)?)
             }
             p if SLIPSTREAMS_FORKS.contains(&p) => {
-                Ok(Box::new(SlipstreamsSwapEncoder::new(executor_address, self.chain, config)?))
+                Box::new(SlipstreamsSwapEncoder::new(executor_address, self.chain, config)?)
             }
             "rocketpool" => {
-                Ok(Box::new(RocketpoolSwapEncoder::new(executor_address, self.chain, config)?))
+                Box::new(RocketpoolSwapEncoder::new(executor_address, self.chain, config)?)
             }
             BAIBAI_PROTOCOL_SYSTEM => {
-                Ok(Box::new(BaibaiSwapEncoder::new(executor_address, self.chain, config)?))
+                Box::new(BaibaiSwapEncoder::new(executor_address, self.chain, config)?)
             }
-            "sky" => Ok(Box::new(SkySwapEncoder::new(executor_address, self.chain, config)?)),
-            "erc4626" => {
-                Ok(Box::new(ERC4626SwapEncoder::new(executor_address, self.chain, config)?))
-            }
+            "sky" => Box::new(SkySwapEncoder::new(executor_address, self.chain, config)?),
+            "erc4626" => Box::new(ERC4626SwapEncoder::new(executor_address, self.chain, config)?),
             "lunarbase" => {
-                Ok(Box::new(LunarBaseSwapEncoder::new(executor_address, self.chain, config)?))
+                Box::new(LunarBaseSwapEncoder::new(executor_address, self.chain, config)?)
             }
             NATIVE_WRAPPER_PROTOCOL_SYSTEM => {
-                Ok(Box::new(WrapSwapEncoder::new(executor_address, self.chain, config)?))
+                Box::new(WrapSwapEncoder::new(executor_address, self.chain, config)?)
             }
-            "etherfi" => {
-                Ok(Box::new(EtherfiSwapEncoder::new(executor_address, self.chain, config)?))
-            }
+            "etherfi" => Box::new(EtherfiSwapEncoder::new(executor_address, self.chain, config)?),
             // All pAMMs following the standard IPropAMM interface share one generic encoder /
             // executor; the concrete protocol is identified by the component, not the encoder. The
             // bare family key serves every protocol via the `get_encoder` fallback;
             // protocol-specific `pricelevelstream:{protocol}` entries override it per
             // protocol.
             pls if pls == PRICE_LEVEL_STREAM_KEY || pls.starts_with(PRICE_LEVEL_STREAM_PREFIX) => {
-                Ok(Box::new(PropAMMSwapEncoder::new(executor_address, self.chain, config)?))
+                Box::new(PropAMMSwapEncoder::new(executor_address, self.chain, config)?)
             }
             // The Biconomy venue on Base implements the same IPropAMM interface, indexed natively
             // instead of through the price level stream.
-            "biconomy" => {
-                Ok(Box::new(PropAMMSwapEncoder::new(executor_address, self.chain, config)?))
-            }
-            "lido_v4" => {
-                Ok(Box::new(LidoV4SwapEncoder::new(executor_address, self.chain, config)?))
-            }
+            "biconomy" => Box::new(PropAMMSwapEncoder::new(executor_address, self.chain, config)?),
+            "lido_v4" => Box::new(LidoV4SwapEncoder::new(executor_address, self.chain, config)?),
             // Matched before the `fallback:` family.
             METRIC_FALLBACK_PROTOCOL_SYSTEM => {
-                Ok(Box::new(MetricFallbackSwapEncoder::new(executor_address, self.chain, config)?))
+                Box::new(MetricFallbackSwapEncoder::new(executor_address, self.chain, config)?)
             }
             BAIBAI_FALLBACK_PROTOCOL_SYSTEM => {
-                Ok(Box::new(BaibaiFallbackSwapEncoder::new(executor_address, self.chain, config)?))
+                Box::new(BaibaiFallbackSwapEncoder::new(executor_address, self.chain, config)?)
             }
             BEBOP_FALLBACK_PROTOCOL_SYSTEM => {
-                Ok(Box::new(BebopFallbackSwapEncoder::new(executor_address, self.chain, config)?))
+                Box::new(BebopFallbackSwapEncoder::new(executor_address, self.chain, config)?)
             }
-            HASHFLOW_FALLBACK_PROTOCOL_SYSTEM => Ok(Box::new(HashflowFallbackSwapEncoder::new(
-                executor_address,
-                self.chain,
-                config,
-            )?)),
+            HASHFLOW_FALLBACK_PROTOCOL_SYSTEM => {
+                Box::new(HashflowFallbackSwapEncoder::new(executor_address, self.chain, config)?)
+            }
             NATIVE_FALLBACK_PROTOCOL_SYSTEM => {
-                Ok(Box::new(NativeFallbackSwapEncoder::new(executor_address, self.chain, config)?))
+                Box::new(NativeFallbackSwapEncoder::new(executor_address, self.chain, config)?)
             }
-            LIQUORICE_FALLBACK_PROTOCOL_SYSTEM => Ok(Box::new(LiquoriceFallbackSwapEncoder::new(
-                executor_address,
-                self.chain,
-                config,
-            )?)),
+            LIQUORICE_FALLBACK_PROTOCOL_SYSTEM => {
+                Box::new(LiquoriceFallbackSwapEncoder::new(executor_address, self.chain, config)?)
+            }
             // The PropAMMFallbackRouter path carries the fallback protocol in the swap data, so it
             // needs its own encoder; the family resolves like the price-level-stream one.
             f if f == FALLBACK_KEY || f.starts_with(FALLBACK_PREFIX) => {
-                Ok(Box::new(FallbackSwapEncoder::new(executor_address, self.chain, config)?))
+                Box::new(FallbackSwapEncoder::new(executor_address, self.chain, config)?)
             }
-            _ => Err(EncodingError::FatalError(format!(
-                "Unknown protocol system: {}",
-                protocol_system
-            ))),
-        }
+            // Hosted Fynd registers this encoder: the swap data carries a signature Kipseli's API
+            // issues per swap, for an API key Fynd holds.
+            "pamm:kipseli" => return Ok(None),
+            _ => {
+                return Err(EncodingError::FatalError(format!(
+                    "Unknown protocol system: {protocol_system}"
+                )))
+            }
+        };
+        Ok(Some(encoder))
     }
 }
 
@@ -611,6 +585,27 @@ mod tests {
         assert!(registry
             .get_encoder("uniswap_v4")
             .is_none());
+    }
+
+    /// Kipseli's executor in the config does not stop the registry from building, and no encoder
+    /// is built for it until one is registered.
+    #[test]
+    fn test_kipseli_executor_builds_without_an_encoder() {
+        let executors = r#"{"base": {
+            "uniswap_v2": "0x0000000000000000000000000000000000000001",
+            "pamm:kipseli": "0x00000000000000000000000000000000004b1b5e"
+        }}"#;
+
+        let registry = SwapEncoderRegistry::new(Chain::Base)
+            .add_default_encoders(Some(executors.to_string()))
+            .expect("a Kipseli entry must not fail the registry");
+
+        assert!(registry
+            .get_encoder("pamm:kipseli")
+            .is_none());
+        assert!(registry
+            .get_encoder("uniswap_v2")
+            .is_some());
     }
 
     #[test]
