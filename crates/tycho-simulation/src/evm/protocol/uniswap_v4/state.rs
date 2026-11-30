@@ -2968,6 +2968,11 @@ mod tests {
     /// walkable tick range, so every difference between a hooked and a hookless answer is the
     /// hook's doing alone.
     fn create_feeless_v4_test_pool(liquidity: u128) -> UniswapV4State {
+        create_v4_test_pool_with_lp_fee(liquidity, 0)
+    }
+
+    /// The pool of [`create_feeless_v4_test_pool`] charging an LP fee of `lp_fee` pips.
+    fn create_v4_test_pool_with_lp_fee(liquidity: u128, lp_fee: u32) -> UniswapV4State {
         let sqrt_price = get_sqrt_price_q96(U256::from(20_000_000u64), U256::from(10_000_000u64))
             .expect("a price of two has a square root");
         let tick = get_tick_at_sqrt_ratio(sqrt_price).expect("the sqrt price maps to a tick");
@@ -2976,7 +2981,7 @@ mod tests {
         UniswapV4State::new(
             liquidity,
             sqrt_price,
-            UniswapV4Fees { zero_for_one: 0, one_for_zero: 0, lp_fee: 0 },
+            UniswapV4Fees { zero_for_one: 0, one_for_zero: 0, lp_fee },
             tick,
             60,
             vec![
@@ -3140,41 +3145,59 @@ mod tests {
     }
 
     /// A handler that does not price its fee analytically keeps the finite-difference fallback,
-    /// which reads the slope of two quotes and so cancels out a constant per-swap take.
+    /// which reads the slope of two quotes and so cancels out a constant per-swap take. Like the
+    /// closed form, it is the buy price marked up by the LP fee: the pool's price of 2 `quote`
+    /// per `base` (or 1/2 the other way) divided by `1 − fee`.
     #[rstest]
-    #[case::base_is_currency0(true)]
-    #[case::base_is_currency1(false)]
+    #[case::feeless_base_is_currency0(0, true)]
+    #[case::feeless_base_is_currency1(0, false)]
+    #[case::lp_fee_base_is_currency0(3_000, true)]
+    #[case::lp_fee_base_is_currency1(3_000, false)]
     fn test_spot_price_falls_back_to_finite_difference_without_an_analytic_fee(
+        #[case] lp_fee: u32,
         #[case] base_is_currency0: bool,
     ) {
         let (base, quote) = basic_v4_test_pool_tokens(base_is_currency0);
-        let mut hooked = create_feeless_v4_test_pool(FEELESS_POOL_LIQUIDITY);
+        let mut hooked = create_v4_test_pool_with_lp_fee(FEELESS_POOL_LIQUIDITY, lp_fee);
         hooked.set_hook_handler(after_swap_test_hook(&[
             HookOptions::AfterSwap,
             HookOptions::AfterSwapReturnsDelta,
         ]));
 
-        let x1 = BigUint::from(10u64).pow(base.decimals) / BigUint::from(100u64);
-        let x2 = &x1 + (&x1 / BigUint::from(100u64));
-        let y1 = hooked
-            .get_amount_out(x1.clone(), &base, &quote)
-            .expect("the smaller probe swap fits")
-            .amount;
-        let y2 = hooked
-            .get_amount_out(x2.clone(), &base, &quote)
-            .expect("the larger probe swap fits")
-            .amount;
-        let slope = (&y2 - &y1).to_f64().unwrap() / (&x2 - &x1).to_f64().unwrap();
-
         let price = hooked
             .spot_price(&base, &quote)
             .expect("the fallback always prices");
 
-        assert_eq!(price, slope);
-        let core = create_feeless_v4_test_pool(FEELESS_POOL_LIQUIDITY)
+        let mid = if base_is_currency0 { 2.0 } else { 0.5 };
+        let expected = mid / (1.0 - f64::from(lp_fee) / 1_000_000.0);
+        assert!((price / expected - 1.0).abs() < 1e-3, "fallback {price}, expected {expected}");
+    }
+
+    /// The fallback prices pairs with a two-decimal token on either side, where a hundredth of
+    /// one token is a single raw unit. The pool trades 2 raw `quote` per raw `base`, so the price
+    /// in whole tokens is `2 · 10^(base decimals − quote decimals)`, marked up by the 0.3% fee.
+    #[rstest]
+    #[case::two_decimal_base(true)]
+    #[case::two_decimal_quote(false)]
+    fn test_spot_price_fallback_prices_a_two_decimal_token(#[case] base_has_two_decimals: bool) {
+        let (mut base, mut quote) = basic_v4_test_pool_tokens(true);
+        if base_has_two_decimals {
+            base.decimals = 2;
+        } else {
+            quote.decimals = 2;
+        }
+        let mut hooked = create_v4_test_pool_with_lp_fee(FEELESS_POOL_LIQUIDITY, 3_000);
+        hooked.set_hook_handler(after_swap_test_hook(&[
+            HookOptions::AfterSwap,
+            HookOptions::AfterSwapReturnsDelta,
+        ]));
+
+        let price = hooked
             .spot_price(&base, &quote)
-            .expect("a hookless pool always prices");
-        assert!((price / core - 1.0).abs() < 1e-3, "fallback {price} strayed from core {core}");
+            .expect("the fallback prices a two-decimal token");
+
+        let expected = if base_has_two_decimals { 2e-16 } else { 2e16 } / 0.997;
+        assert!((price / expected - 1.0).abs() < 1e-3, "fallback {price}, expected {expected}");
     }
 
     /// `get_limits` reports what a swapper actually receives, so the hook's cut comes off the
@@ -3589,34 +3612,6 @@ mod tests {
             Err(_) => "other",
         };
         assert_eq!(outcome, expected, "{result:?}");
-    }
-
-    #[test]
-    fn test_spot_price_with_recoverable_error() {
-        // Test that spot_price correctly falls back to swap-based calculation
-        // when a RecoverableError (other than "not implemented") is returned
-
-        let usv4_state = UniswapV4State::new(
-            1000000000000000000u128,                                  // 1e18 liquidity
-            U256::from_str("79228162514264337593543950336").unwrap(), // 1:1 price
-            UniswapV4Fees { zero_for_one: 100, one_for_zero: 100, lp_fee: 100 },
-            0,
-            60,
-            vec![
-                TickInfo::new(-600, 500000000000000000i128).unwrap(),
-                TickInfo::new(600, -500000000000000000i128).unwrap(),
-            ],
-        )
-        .unwrap();
-
-        // Test spot price calculation without a hook (should use default implementation)
-        let spot_price_result = usv4_state.spot_price(&usdc(), &weth());
-        assert!(spot_price_result.is_ok());
-
-        // The price should be approximately 1.0 (since we set sqrt_price for 1:1)
-        // Adjusting for decimals difference (USDC has 6, WETH has 18)
-        let price = spot_price_result.unwrap();
-        assert!(price > 0.0);
     }
 
     #[test]
