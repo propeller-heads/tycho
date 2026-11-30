@@ -43,7 +43,6 @@ impl SwapEncoder for AlgebraIntegralSwapEncoder {
     ) -> Result<Vec<u8>, EncodingError> {
         let token_in = bytes_to_address(&swap.token_in().address)?;
         let token_out = bytes_to_address(&swap.token_out().address)?;
-        let zero_to_one = token_in < token_out;
         let pool = Address::from_str(&swap.component().id).map_err(|err| {
             EncodingError::FatalError(format!(
                 "Invalid Algebra Integral component id {}: expected the pool address: {err}",
@@ -51,7 +50,7 @@ impl SwapEncoder for AlgebraIntegralSwapEncoder {
             ))
         })?;
 
-        Ok(encode_uniswap_v3_swap(token_in, token_out, U24::ZERO, pool, zero_to_one))
+        Ok(encode_uniswap_v3_swap(token_in, token_out, U24::ZERO, pool))
     }
 
     fn executor_address(&self) -> &Bytes {

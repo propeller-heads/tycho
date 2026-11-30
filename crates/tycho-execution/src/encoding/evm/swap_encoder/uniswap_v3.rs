@@ -21,12 +21,6 @@ pub struct UniswapV3SwapEncoder {
     executor_address: Bytes,
 }
 
-impl UniswapV3SwapEncoder {
-    fn get_zero_to_one(sell_token_address: Address, buy_token_address: Address) -> bool {
-        sell_token_address < buy_token_address
-    }
-}
-
 impl SwapEncoder for UniswapV3SwapEncoder {
     fn new(
         executor_address: Bytes,
@@ -43,8 +37,6 @@ impl SwapEncoder for UniswapV3SwapEncoder {
     ) -> Result<Vec<u8>, EncodingError> {
         let token_in_address = bytes_to_address(&swap.token_in().address)?;
         let token_out_address = bytes_to_address(&swap.token_out().address)?;
-
-        let zero_to_one = Self::get_zero_to_one(token_in_address, token_out_address);
         let component_id = Address::from_str(&swap.component().id)
             .map_err(|e| EncodingError::FatalError(format!("Invalid USV3 component id: {e}")))?;
         let pool_fee_bytes = get_static_attribute(swap, "fee")?;
@@ -56,7 +48,6 @@ impl SwapEncoder for UniswapV3SwapEncoder {
             token_out_address,
             U24::from_be_bytes(pool_fee_u24),
             component_id,
-            zero_to_one,
         ))
     }
 
@@ -68,15 +59,16 @@ impl SwapEncoder for UniswapV3SwapEncoder {
     }
 }
 
-/// `UniswapV3Executor`'s calldata: the tokens, the fee tier, the pool and the direction, packed.
-/// Protocols whose pools share Uniswap V3's `swap` run on the same executor and use it too.
+/// `UniswapV3Executor`'s calldata: the tokens, the fee tier, the pool and the direction (token0,
+/// the lower address, to token1), packed. Protocols whose pools share Uniswap V3's `swap` run on
+/// the same executor and use it too.
 pub(super) fn encode_uniswap_v3_swap(
     token_in: Address,
     token_out: Address,
     fee: U24,
     pool: Address,
-    zero_to_one: bool,
 ) -> Vec<u8> {
+    let zero_to_one = token_in < token_out;
     (token_in, token_out, fee, pool, zero_to_one).abi_encode_packed()
 }
 
