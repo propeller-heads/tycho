@@ -89,6 +89,11 @@ pub trait HookHandler: Debug + Send + Sync + 'static {
         transient_storage: Option<HashMap<Address, HashMap<U256, U256>>>,
     ) -> Result<WithGasEstimate<AfterSwapDelta>, SimulationError>;
 
+    /// The pool manager whose storage the hook's calls read and write, if they run in the VM.
+    fn pool_manager(&self) -> Option<Address> {
+        None
+    }
+
     /// Runs every later call under a pending block's storage, native balances and block
     /// environment; a caller's own overwrites take precedence slot by slot. Hooks that do not
     /// simulate a contract ignore it.

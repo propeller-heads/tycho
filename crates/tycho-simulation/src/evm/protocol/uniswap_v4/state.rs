@@ -1,6 +1,9 @@
 use std::{any::Any, borrow::Cow, collections::HashMap, fmt, sync::Arc};
 
-use alloy::primitives::{Address, Sign, I256, U256};
+use alloy::{
+    primitives::{keccak256, Address, Sign, I256, U256},
+    sol_types::SolValue,
+};
 use num_bigint::BigUint;
 use num_traits::{CheckedSub, ToPrimitive, Zero};
 use revm::primitives::I128;
@@ -27,6 +30,9 @@ use crate::{
             safe_math::{safe_add_u256, safe_sub_u256},
             u256_num::{u256_to_biguint, u256_to_f64},
             uniswap_v4::hooks::{
+                generic_vm_hook_handler::{
+                    mapping_slot, LIQUIDITY_OFFSET, POOLS_SLOT, TICKS_OFFSET, TICK_BITMAP_OFFSET,
+                },
                 hook_handler::HookHandler,
                 models::{
                     AfterSwapParameters, BalanceDelta, BeforeSwapDelta, BeforeSwapParameters,
@@ -317,6 +323,75 @@ impl UniswapV4State {
         state.liquidity = liquidity;
         state.step_cache = SwapStepCache::default();
         state
+    }
+
+    /// The slot of this pool's `Pool.State` in the PoolManager (v4-core `StateLibrary`).
+    fn pool_state_slot(hook: Address, context: &StateContext) -> U256 {
+        let key = (
+            context.currency_0,
+            context.currency_1,
+            U256::from(context.fees.lp_fee),
+            I256::unchecked_from(context.tick_spacing),
+            hook,
+        );
+        mapping_slot(keccak256(key.abi_encode()), POOLS_SLOT)
+    }
+
+    /// A copy of this state with the price, liquidity and ticks a hook wrote to the PoolManager's
+    /// `writes` for the pool at `pool_slot` (its `slot0`, liquidity, `ticks` and `tickBitmap`), or
+    /// `None` if it changed none of them.
+    fn with_pool_writes(
+        &self,
+        pool_slot: U256,
+        writes: Option<&HashMap<U256, U256>>,
+    ) -> Result<Option<Self>, SimulationError> {
+        let Some(writes) = writes else { return Ok(None) };
+        let read = |slot: U256| writes.get(&slot).copied();
+        // v4-core `Slot0`: the price in bits 0..160, the int24 tick in bits 160..184.
+        let slot0 = read(pool_slot)
+            .map(|w| {
+                let tick = ((w >> 160usize).wrapping_to::<u32>() << 8).cast_signed() >> 8;
+                (w & ((U256::from(1u8) << 160usize) - U256::from(1u8)), tick)
+            })
+            .filter(|&(sqrt_price, _)| sqrt_price != self.sqrt_price);
+        let tick_net = |tick: i32| {
+            read(mapping_slot(I256::unchecked_from(tick), pool_slot + TICKS_OFFSET)).map(|w| {
+                (w >> 128usize)
+                    .to::<u128>()
+                    .cast_signed()
+            })
+        };
+        let liquidity = read(pool_slot + LIQUIDITY_OFFSET).map(|w| w.wrapping_to::<u128>());
+        let mut ticks: Vec<(i32, i128)> = self
+            .ticks
+            .ticks()
+            .iter()
+            .filter_map(|t| Some((t.index, tick_net(t.index)?)))
+            .collect();
+        // Ticks the hook initialized are set bits of the bitmap words it wrote.
+        let spacing = self.tick_spacing;
+        for word in (MIN_TICK.div_euclid(spacing) >> 8)..=(MAX_TICK.div_euclid(spacing) >> 8) {
+            let slot = mapping_slot(I256::unchecked_from(word), pool_slot + TICK_BITMAP_OFFSET);
+            let Some(bits) = read(slot) else { continue };
+            for bit in (0..256u16).filter(|&bit| bits.bit(usize::from(bit))) {
+                let tick = ((word << 8) + i32::from(bit)) * spacing;
+                ticks.extend(tick_net(tick).map(|net| (tick, net)));
+            }
+        }
+        if slot0.is_none() && liquidity.is_none_or(|l| l == self.liquidity) && ticks.is_empty() {
+            return Ok(None);
+        }
+        let mut state = self.clone();
+        if let Some((sqrt_price, tick)) = slot0 {
+            state.sqrt_price = sqrt_price;
+            state.tick = tick.into();
+        }
+        state.liquidity = liquidity.unwrap_or(self.liquidity);
+        for (index, net) in ticks {
+            Arc::make_mut(&mut state.ticks).set_tick_liquidity(index, net)?;
+        }
+        state.step_cache = SwapStepCache::default();
+        Ok(Some(state))
     }
 
     /// Swaps natively. With `fee_accrual`, also records the fees the swap accrues the way
@@ -943,6 +1018,24 @@ impl ProtocolSim for UniswapV4State {
             }
         }
 
+        // A hook run in the VM reads and writes the pool in the PoolManager's storage, so the swap
+        // starts from the pool its beforeSwap leaves.
+        let manager_and_pool_slot = self.hook.as_ref().and_then(|hook| {
+            if !hook.has_permission(HookOptions::BeforeSwap) &&
+                !hook.has_permission(HookOptions::AfterSwap)
+            {
+                return None;
+            }
+            Some((hook.pool_manager()?, Self::pool_state_slot(hook.address(), &state_context)))
+        });
+        let patched = match (manager_and_pool_slot, &storage_overwrites) {
+            (Some((manager, pool_slot)), Some(writes)) => {
+                self.with_pool_writes(pool_slot, writes.get(&manager))?
+            }
+            _ => None,
+        };
+        let pool = patched.as_ref().unwrap_or(self);
+
         // Perform the swap with potential hook modifications
         let mut fee_accrual = self
             .hook
@@ -952,7 +1045,7 @@ impl ProtocolSim for UniswapV4State {
             })
             .map(|_| SwapFeeAccrual::default());
         let result =
-            self.swap(zero_for_one, amount_to_swap, None, lp_fee_override, fee_accrual.as_mut())?;
+            pool.swap(zero_for_one, amount_to_swap, None, lp_fee_override, fee_accrual.as_mut())?;
 
         let mut swap_delta = BalanceDelta::from_swap_result(
             result.amount_specified - result.amount_remaining,
@@ -1023,7 +1116,7 @@ impl ProtocolSim for UniswapV4State {
         };
 
         trace!(?amount_in, ?token_in, ?token_out, ?zero_for_one, ?result, "V4 SWAP");
-        let new_state = self.clone_post_swap(result.sqrt_price, result.tick, result.liquidity);
+        let new_state = pool.clone_post_swap(result.sqrt_price, result.tick, result.liquidity);
 
         // Add hook gas costs to baseline swap cost.
         // before_swap_gas / after_swap_gas capture the hook contract's internal
