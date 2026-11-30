@@ -623,4 +623,26 @@ mod tests {
             assert_eq!(encoder.executor_address(), &executor_address);
         }
     }
+
+    /// Every chain section of the test executor file builds a registry, and each protocol in it
+    /// resolves to an encoder holding the listed address, including chains that no encoding test
+    /// runs on.
+    #[test]
+    fn test_executor_addresses_file_resolves_on_every_chain() {
+        let executors = std::fs::read_to_string("config/test_executor_addresses.json").unwrap();
+        let config: HashMap<Chain, HashMap<String, String>> =
+            serde_json::from_str(&executors).unwrap();
+
+        for (chain, protocols) in config {
+            let registry = SwapEncoderRegistry::new(chain)
+                .add_default_encoders(Some(executors.clone()))
+                .unwrap_or_else(|err| panic!("no registry for {chain}: {err}"));
+            for (protocol, address) in protocols {
+                let encoder = registry
+                    .get_encoder(&protocol)
+                    .unwrap_or_else(|| panic!("no encoder for {protocol} on {chain}"));
+                assert_eq!(encoder.executor_address(), &Bytes::from_str(&address).unwrap());
+            }
+        }
+    }
 }
