@@ -2,7 +2,7 @@ use std::{any::Any, borrow::Cow, collections::HashMap, fmt, sync::Arc};
 
 use alloy::primitives::{Address, Sign, I256, U256};
 use num_bigint::BigUint;
-use num_traits::{CheckedSub, FromPrimitive, ToPrimitive, Zero};
+use num_traits::{CheckedSub, ToPrimitive, Zero};
 use revm::primitives::I128;
 use serde::{Deserialize, Serialize};
 use tracing::trace;
@@ -56,7 +56,7 @@ use crate::{
         },
         simulation::PendingOverrides,
     },
-    utils::{decimals_exponent, decimals_scale},
+    utils::decimals_exponent,
 };
 
 /// The gas a swap through a singleton pool manager costs, by part. Pool managers that share the
@@ -873,21 +873,21 @@ impl ProtocolSim for UniswapV4State {
                 Err(SimulationError::RecoverableError(_)) => {
                     // Buying `base` sells `quote` into the pool, so the slope of two small buys,
                     // in `quote` paid per `base` received, is the buy price marked up by every fee
-                    // the swap pays, the pool's and the hook's alike: what the branches above
-                    // return. A constant per-swap take cancels out of the slope.
+                    // the swap pays, the pool's and the hook's alike, as `core_spot_price` with
+                    // `add_fee_markup` returns. A constant per-swap take cancels out of the slope.
 
-                    // Size the buys by the `base` they receive: about 0.01 of a token, and at
-                    // least 1e6 raw units so the 1% step between them is not lost to rounding.
-                    let raw_price = self.core_spot_price(base, quote, None)? *
-                        10f64.powi(decimals_exponent(quote.decimals, base.decimals)?);
-                    let base_out = (decimals_scale(base.decimals) / 100.0).max(1e6);
-                    let x1 = BigUint::from_f64((base_out * raw_price).ceil().max(100.0))
-                        .ok_or_else(|| {
-                            SimulationError::FatalError(format!(
-                                "Cannot size the spot price probes from a price of {raw_price}"
-                            ))
-                        })?;
-                    let x2 = &x1 + (&x1 / BigUint::from(100u64));
+                    // Size the buys from a sale of about 0.01 `base`, not from the pool's price,
+                    // which a hook that runs the swap itself (EulerSwap) leaves stale. Both legs
+                    // get at least 1e6 raw units so the 1% step is not lost to rounding.
+                    let min_amount = BigUint::from(1_000_000u64);
+                    let base_amount =
+                        (BigUint::from(10u64).pow(base.decimals) / 100u64).max(min_amount.clone());
+                    let x1 = self
+                        .get_amount_out(base_amount, base, quote)?
+                        .amount
+                        .max(min_amount);
+                    let dx = &x1 / 100u64;
+                    let x2 = &x1 + &dx;
 
                     let y1 = self
                         .get_amount_out(x1.clone(), quote, base)?
@@ -908,7 +908,6 @@ impl ProtocolSim for UniswapV4State {
                             quote.symbol, base.symbol
                         )));
                     }
-                    let dx = &x2 - &x1;
 
                     let to_f64 = |value: &BigUint| {
                         value.to_f64().ok_or_else(|| {
@@ -2444,23 +2443,10 @@ mod tests {
         assert_eq!(out.amount, BigUint::from_str("436478419853848").unwrap())
     }
 
-    #[test]
-    fn test_get_amount_out_euler_hook() {
-        // Test using transaction 0xb372306a81c6e840f4ec55f006da6b0b097f435802a2e6fd216998dd12fb4aca
-        //
-        // Output of beforeSwap:
-        // "output":{
-        //      "amountToSwap":"0"
-        //      "hookReturn":"2520471492123673565794154180707800634502860978735"
-        //      "lpFeeOverride":"0"
-        // }
-        //
-        // Output of entire swap, including hooks:
-        // "swapDelta":"-2520471491783391198873215717244426027071092767279"
-        //
-        // Get amount out:
-        // "amountOut":"2681115183499232721"
-
+    /// The EulerSwap pool of transaction
+    /// 0xb372306a81c6e840f4ec55f006da6b0b097f435802a2e6fd216998dd12fb4aca, USDC/WETH. Its hook
+    /// runs the whole swap, so the pool itself holds no liquidity and sits at the minimum price.
+    fn euler_hook_test_pool() -> UniswapV4State {
         let block = BlockHeader {
             number: 22689128,
             hash: Bytes::from_str(
@@ -2506,15 +2492,54 @@ mod tests {
         )
         .unwrap();
 
-        let t0 = usdc();
-        let t1 = weth();
-
         usv4_state.set_hook_handler(Box::new(hook_handler));
-        let out = usv4_state
-            .get_amount_out(BigUint::from_u64(7407000000).unwrap(), &t0, &t1)
+        usv4_state
+    }
+
+    #[test]
+    fn test_get_amount_out_euler_hook() {
+        // Test using transaction 0xb372306a81c6e840f4ec55f006da6b0b097f435802a2e6fd216998dd12fb4aca
+        //
+        // Output of beforeSwap:
+        // "output":{
+        //      "amountToSwap":"0"
+        //      "hookReturn":"2520471492123673565794154180707800634502860978735"
+        //      "lpFeeOverride":"0"
+        // }
+        //
+        // Output of entire swap, including hooks:
+        // "swapDelta":"-2520471491783391198873215717244426027071092767279"
+        //
+        // Get amount out:
+        // "amountOut":"2681115183499232721"
+
+        let out = euler_hook_test_pool()
+            .get_amount_out(BigUint::from_u64(7407000000).unwrap(), &usdc(), &weth())
             .unwrap();
 
         assert_eq!(out.amount, BigUint::from_str("2681115183499232721").unwrap())
+    }
+
+    /// EulerSwap runs the whole swap in its hook and reports no fee analytically, so its spot price
+    /// comes from the fallback, which must not size its probes from the pool's own price. The
+    /// transaction paid 7407 USDC for 2.681 WETH, 2762.7 USDC per WETH: a small buy pays less.
+    #[test]
+    fn test_spot_price_euler_hook() {
+        let pool = euler_hook_test_pool();
+
+        let weth_in_usdc = pool
+            .spot_price(&weth(), &usdc())
+            .expect("the fallback prices WETH");
+        let usdc_in_weth = pool
+            .spot_price(&usdc(), &weth())
+            .expect("the fallback prices USDC");
+
+        assert!(
+            (2700.0..2762.7).contains(&weth_in_usdc),
+            "a small buy of WETH costs {weth_in_usdc} USDC"
+        );
+        let round_trip = weth_in_usdc * usdc_in_weth;
+        assert!((1.0..1.01).contains(&round_trip), "buying both ways costs {round_trip}");
     }
 
     #[test]
@@ -2971,9 +2996,21 @@ mod tests {
 
     /// The pool of [`create_feeless_v4_test_pool`] charging an LP fee of `lp_fee` pips.
     fn create_v4_test_pool_with_lp_fee(liquidity: u128, lp_fee: u32) -> UniswapV4State {
-        let sqrt_price = get_sqrt_price_q96(U256::from(20_000_000u64), U256::from(10_000_000u64))
-            .expect("a price of two has a square root");
+        create_v4_test_pool_at_price(liquidity, lp_fee, 2, 1)
+    }
+
+    /// A pool trading `amount1` raw units of `currency1` for `amount0` of `currency0`, charging an
+    /// LP fee of `lp_fee` pips, with one position spanning 46080 ticks either side of that price.
+    fn create_v4_test_pool_at_price(
+        liquidity: u128,
+        lp_fee: u32,
+        amount1: u64,
+        amount0: u64,
+    ) -> UniswapV4State {
+        let sqrt_price = get_sqrt_price_q96(U256::from(amount1), U256::from(amount0))
+            .expect("the price has a square root");
         let tick = get_tick_at_sqrt_ratio(sqrt_price).expect("the sqrt price maps to a tick");
+        let center = tick / 60 * 60;
         let position = i128::try_from(FEELESS_POOL_LIQUIDITY).unwrap();
 
         UniswapV4State::new(
@@ -2983,8 +3020,8 @@ mod tests {
             tick,
             60,
             vec![
-                TickInfo::new(-46_080, position).unwrap(),
-                TickInfo::new(46_080, -position).unwrap(),
+                TickInfo::new(center - 46_080, position).unwrap(),
+                TickInfo::new(center + 46_080, -position).unwrap(),
             ],
         )
         .expect("the pool builds")
@@ -2996,8 +3033,8 @@ mod tests {
 
     /// A pool whose `hooks` attribute is the zero address carries no handler, so it prices
     /// through `core_spot_price`: the documented `ProtocolSim::spot_price` contract, which is the
-    /// buy price `P / (1 − f)` rather than the sell-side slope `P · (1 − f)` a finite-difference
-    /// fallback would return. Pinned to a concrete number in both token orderings.
+    /// buy price `P / (1 − f)` rather than the sell-side price `P · (1 − f)`. Pinned to a concrete
+    /// number in both token orderings.
     #[test]
     fn hookless_spot_price_is_the_documented_buy_price_with_lp_fee_markup() {
         const LP_FEE_PIPS: u32 = 3_000;
@@ -3171,20 +3208,27 @@ mod tests {
         assert!((price / expected - 1.0).abs() < 1e-3, "fallback {price}, expected {expected}");
     }
 
-    /// The fallback prices pairs with a two-decimal token on either side, where a hundredth of
-    /// one token is a single raw unit. The pool trades 2 raw `quote` per raw `base`, so the price
-    /// in whole tokens is `2 · 10^(base decimals − quote decimals)`, marked up by the 0.3% fee.
+    /// The fallback prices pairs whatever the tokens' decimals and price: a hundredth of a
+    /// two-decimal token is a single raw unit, and a hundredth of a token worth 0.1 of a
+    /// six-decimal `quote` is 1000 raw units, too few to resolve a 0.3% fee. The pool trades
+    /// `quote_raw` raw `quote` for `base_raw` raw `base`, which is `mid` in whole tokens, marked up
+    /// by the 0.3% fee.
     #[rstest]
-    #[case::two_decimal_base(true)]
-    #[case::two_decimal_quote(false)]
-    fn test_spot_price_fallback_prices_a_two_decimal_token(#[case] base_has_two_decimals: bool) {
+    #[case::two_decimal_base(2, 18, 2, 1, 2e-16)]
+    #[case::two_decimal_quote(18, 2, 2, 1, 2e16)]
+    #[case::cheap_base_in_six_decimal_quote(18, 6, 1, 10_000_000_000_000, 0.1)]
+    fn test_spot_price_fallback_prices_any_decimals_and_price(
+        #[case] base_decimals: u32,
+        #[case] quote_decimals: u32,
+        #[case] quote_raw: u64,
+        #[case] base_raw: u64,
+        #[case] mid: f64,
+    ) {
         let (mut base, mut quote) = basic_v4_test_pool_tokens(true);
-        if base_has_two_decimals {
-            base.decimals = 2;
-        } else {
-            quote.decimals = 2;
-        }
-        let mut hooked = create_v4_test_pool_with_lp_fee(FEELESS_POOL_LIQUIDITY, 3_000);
+        base.decimals = base_decimals;
+        quote.decimals = quote_decimals;
+        let mut hooked =
+            create_v4_test_pool_at_price(FEELESS_POOL_LIQUIDITY, 3_000, quote_raw, base_raw);
         hooked.set_hook_handler(after_swap_test_hook(&[
             HookOptions::AfterSwap,
             HookOptions::AfterSwapReturnsDelta,
@@ -3192,9 +3236,9 @@ mod tests {
 
         let price = hooked
             .spot_price(&base, &quote)
-            .expect("the fallback prices a two-decimal token");
+            .expect("the fallback prices the pair");
 
-        let expected = if base_has_two_decimals { 2e-16 } else { 2e16 } / 0.997;
+        let expected = mid / 0.997;
         assert!((price / expected - 1.0).abs() < 1e-3, "fallback {price}, expected {expected}");
     }
 
