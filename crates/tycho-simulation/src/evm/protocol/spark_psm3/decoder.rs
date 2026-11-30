@@ -6,7 +6,7 @@ use tycho_common::{models::token::Token, Bytes};
 
 use super::state::{
     component_id, decode_balance, AttributeValues, PsmHoldings, SparkPsm3State, SusdsData,
-    CHI_ATTRIBUTE, POCKET_ATTRIBUTE, RHO_ATTRIBUTE, SSR_ATTRIBUTE,
+    CHI_ATTRIBUTE, POCKET_ATTRIBUTE, RHO_ATTRIBUTE, SSR_ATTRIBUTE, USDC_POCKET_ALLOWANCE_ATTRIBUTE,
 };
 use crate::protocol::{
     errors::InvalidSnapshotError,
@@ -18,7 +18,9 @@ impl TryFromWithBlock<ComponentWithState, BlockHeader> for SparkPsm3State {
 
     /// Decodes a `spark_psm3` component: its id is the PSM's lowercase address, its tokens are
     /// `[USDC, USDS, sUSDS]` in that order, its attributes are the oracle's `ssr`, `chi` and `rho`
-    /// (unsigned big-endian) and the 20-byte `pocket`, and it carries a balance for each token.
+    /// (unsigned big-endian), the 20-byte `pocket` and, required only while the pocket is not the
+    /// PSM, the unsigned big-endian `usdc_pocket_allowance`, and it carries a balance for each
+    /// token.
     /// The state prices at `block`'s timestamp until `apply_block` moves it to a later observed
     /// block.
     ///
@@ -60,6 +62,13 @@ impl TryFromWithBlock<ComponentWithState, BlockHeader> for SparkPsm3State {
         let pocket = values
             .pocket
             .ok_or_else(|| missing(POCKET_ATTRIBUTE))?;
+        // The allowance bounds USDC payouts only while the pocket is not the PSM; the state
+        // ignores it while the pocket is the PSM, so only then may it be absent.
+        let usdc_pocket_allowance = match values.usdc_pocket_allowance {
+            Some(allowance) => allowance,
+            None if pocket == psm => U256::ZERO,
+            None => return Err(missing(USDC_POCKET_ALLOWANCE_ATTRIBUTE)),
+        };
 
         let [usdc, usds, susds] = <&[Bytes; 3]>::try_from(snapshot.component.tokens.as_slice())
             .map_err(|_not_three| {
@@ -75,7 +84,14 @@ impl TryFromWithBlock<ComponentWithState, BlockHeader> for SparkPsm3State {
             susds: token_and_balance(&snapshot, all_tokens, susds)?,
         };
 
-        SparkPsm3State::try_new(psm, pocket, holdings, oracle, block.timestamp)
+        SparkPsm3State::try_new(
+            psm,
+            pocket,
+            usdc_pocket_allowance,
+            holdings,
+            oracle,
+            block.timestamp,
+        )
     }
 }
 
@@ -108,6 +124,8 @@ fn token_and_balance(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use num_bigint::BigUint;
     use rstest::rstest;
     use tycho_common::{
@@ -122,6 +140,8 @@ mod tests {
 
     /// The timestamp of Base block 28017950.
     const TIMESTAMP: u64 = 1_742_825_247;
+    /// An external pocket.
+    const POCKET: &str = "0x00000000000000000000000000000000000fe7e1";
 
     fn all_tokens() -> HashMap<Bytes, Token> {
         tokens(Deployment::Base)
@@ -218,17 +238,41 @@ mod tests {
         assert_eq!(max_usds, BigUint::from(43_774_875_900_653_464_259_333_335u128));
     }
 
-    /// A confirmed block that changes only the PSM's balances, as the indexer sends an ordinary
-    /// swap block, reaches the state through the stream decoder: the limits follow the new
-    /// custodian balance.
+    /// The shape of the block the stream decoder receives after the snapshot.
+    #[derive(Clone, Copy, Debug)]
+    enum UpdateShape {
+        /// Only the allowance attribute changes.
+        AttributeOnly,
+        /// Only the pocket's USDC balance changes, as in an ordinary swap block.
+        BalanceOnly,
+        /// Both change in one confirmed block.
+        Both,
+        /// Both change in a partial (pending) block.
+        PendingBoth,
+    }
+
+    /// With the pocket moved off the PSM, each shape of update reaches the state through the
+    /// stream decoder: USDS -> USDC pays at most min(pocket USDC, allowance), which the update
+    /// lowers from 14723682269834 USDC-wei (the balance; the allowance is 20000000000000) to the
+    /// value each shape sets.
+    #[rstest]
+    #[case::attribute_only(UpdateShape::AttributeOnly, 5_000_000_000_000)]
+    #[case::balance_only(UpdateShape::BalanceOnly, 14_723_682_000_000)]
+    #[case::both(UpdateShape::Both, 5_000_000_000_000)]
+    #[case::pending_both(UpdateShape::PendingBoth, 5_000_000_000_000)]
     #[tokio::test]
-    async fn test_the_stream_decoder_applies_a_balance_only_block() {
+    async fn test_the_stream_decoder_applies_each_update_shape(
+        #[case] shape: UpdateShape,
+        #[case] max_out_after: u64,
+    ) {
         use tycho_client::feed::{
             synchronizer::{Snapshot, StateSyncMessage},
             FeedMessage,
         };
         use tycho_common::models::{
-            blockchain::BlockAggregatedChanges, protocol::ComponentBalance, Chain,
+            blockchain::BlockAggregatedChanges,
+            protocol::{ComponentBalance, ProtocolComponentStateDelta},
+            Chain,
         };
 
         use crate::evm::decoder::TychoStreamDecoder;
@@ -253,13 +297,17 @@ mod tests {
                 .1
         };
 
+        let mut external = snapshot();
+        let attributes = &mut external.state.attributes;
+        attributes.insert(POCKET_ATTRIBUTE.to_string(), Bytes::from_str(POCKET).unwrap());
+        attributes.insert(USDC_POCKET_ALLOWANCE_ATTRIBUTE.to_string(), uint("20000000000000"));
         let snapshot_block =
             BlockHeader { number: 28_017_950, timestamp: TIMESTAMP, ..Default::default() };
         let first = decoder
             .decode(&message(
                 snapshot_block,
                 Snapshot {
-                    states: HashMap::from([(BASE_PSM.to_string(), snapshot())]),
+                    states: HashMap::from([(BASE_PSM.to_string(), external)]),
                     vm_storage: HashMap::new(),
                 },
                 None,
@@ -269,29 +317,71 @@ mod tests {
         assert_eq!(usds_to_usdc_max_out(&first), BigUint::from(14_723_682_269_834u64));
 
         let usdc = Bytes::from_str(BASE_USDC).unwrap();
-        let next_block =
-            BlockHeader { number: 28_017_951, timestamp: TIMESTAMP + 2, ..Default::default() };
-        let balance_only = BlockAggregatedChanges {
-            component_balances: HashMap::from([(
-                BASE_PSM.to_string(),
-                HashMap::from([(
-                    usdc.clone(),
-                    ComponentBalance::new(
-                        usdc,
-                        uint("14723682000000"),
-                        14_723_682.0,
-                        Bytes::default(),
-                        BASE_PSM,
-                    ),
+        let allowance_delta = HashMap::from([(
+            BASE_PSM.to_string(),
+            ProtocolComponentStateDelta {
+                component_id: BASE_PSM.to_string(),
+                updated_attributes: HashMap::from([(
+                    USDC_POCKET_ALLOWANCE_ATTRIBUTE.to_string(),
+                    uint("5000000000000"),
                 )]),
+                deleted_attributes: HashSet::new(),
+                created_attributes: HashSet::new(),
+            },
+        )]);
+        let balance_delta = HashMap::from([(
+            BASE_PSM.to_string(),
+            HashMap::from([(
+                usdc.clone(),
+                ComponentBalance::new(
+                    usdc,
+                    uint("14723682000000"),
+                    14_723_682.0,
+                    Bytes::default(),
+                    BASE_PSM,
+                ),
             )]),
+        )]);
+        let (state_deltas, component_balances, partial_block_index) = match shape {
+            UpdateShape::AttributeOnly => (allowance_delta, HashMap::new(), None),
+            UpdateShape::BalanceOnly => (HashMap::new(), balance_delta, None),
+            UpdateShape::Both => (allowance_delta, balance_delta, None),
+            UpdateShape::PendingBoth => (allowance_delta, balance_delta, Some(0)),
+        };
+        let next_block = BlockHeader {
+            number: 28_017_951,
+            timestamp: TIMESTAMP + 2,
+            partial_block_index,
+            ..Default::default()
+        };
+        let changes = BlockAggregatedChanges {
+            state_deltas,
+            component_balances,
+            partial_block_index,
             ..Default::default()
         };
         let second = decoder
-            .decode(&message(next_block, Snapshot::default(), Some(balance_only)))
+            .decode(&message(next_block, Snapshot::default(), Some(changes)))
             .await
             .unwrap();
-        assert_eq!(usds_to_usdc_max_out(&second), BigUint::from(14_723_682_000_000u64));
+        assert_eq!(usds_to_usdc_max_out(&second), BigUint::from(max_out_after));
+    }
+
+    /// While the pocket is not the PSM, the allowance bounds USDC payouts, so a snapshot without
+    /// it is incomplete.
+    #[tokio::test]
+    async fn test_a_missing_allowance_errors_while_the_pocket_is_external() {
+        let mut external = snapshot();
+        external
+            .state
+            .attributes
+            .insert(POCKET_ATTRIBUTE.to_string(), Bytes::from_str(POCKET).unwrap());
+        let err = decode(external).await.unwrap_err();
+        assert!(matches!(
+            err,
+            InvalidSnapshotError::MissingAttribute(ref missing)
+                if missing == USDC_POCKET_ALLOWANCE_ATTRIBUTE
+        ));
     }
 
     #[rstest]
