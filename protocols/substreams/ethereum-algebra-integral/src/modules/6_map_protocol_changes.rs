@@ -1526,6 +1526,23 @@ mod tests {
         assert_eq!(indexed.rows["plugin_impl"], NEW_IMPLEMENTATION);
     }
 
+    /// The naming emits what the plugin writes later in its transaction, as creations.
+    #[test]
+    fn configuration_after_a_naming_in_its_transaction_keeps_what_the_naming_created() {
+        let mut creation = creates(PLUGIN_X, true, BASE_FEE_500);
+        for call in &mut creation.calls {
+            call.storage_changes.clear();
+        }
+        let mut indexed = Indexed::default();
+
+        indexed.block(vec![creation
+            .then(names(PLUGIN_X))
+            .then(reconfigures(PLUGIN_X, BASE_FEE_800))]);
+
+        assert_eq!(indexed.row_names(), FOLLOWED_PROXY);
+        assert_eq!(indexed.base_fee(), [0x03, 0x20]);
+    }
+
     #[test]
     fn upgrade_after_a_switch_reaches_the_new_plugin_bound_to_the_same_beacon() {
         let mut indexed = Indexed::default();
