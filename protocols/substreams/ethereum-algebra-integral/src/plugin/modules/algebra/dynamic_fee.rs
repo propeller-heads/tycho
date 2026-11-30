@@ -10,7 +10,7 @@ use crate::plugin::{modules::PluginModule, storage::StorageField};
 
 /// `DynamicFeeStorage.NAMESPACE`, where `Layout.feeConfig` sits: the ERC-7201 slot of
 /// `algebra.storage.dynamicfee`.
-const FEE_CONFIG_SLOT: [u8; 32] =
+pub(crate) const FEE_CONFIG_SLOT: [u8; 32] =
     hex!("fbbf1a562c70d290e080160018965a1e5db682cf55e666eca8f391a4ceef9a00");
 
 pub(crate) const MODULE: PluginModule = PluginModule {

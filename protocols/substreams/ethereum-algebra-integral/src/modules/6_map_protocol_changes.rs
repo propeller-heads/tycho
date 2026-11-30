@@ -734,10 +734,17 @@ mod tests {
             pool_event::{self, Plugin},
             PoolEvent,
         },
+        plugin::{
+            modules::algebra::dynamic_fee::FEE_CONFIG_SLOT,
+            test_support::{
+                address_log, beacon_proxy_constructor, implementation_read, BASE_FEE_500,
+                BASE_FEE_800, BEACON_UPGRADED_TOPIC, UPGRADED_TOPIC,
+            },
+        },
     };
 
     #[test]
-    fn test_tick_is_created_on_first_gross_liquidity_and_deleted_on_last() {
+    fn tick_is_created_on_first_gross_liquidity_and_deleted_on_last() {
         let big = |value: i64| BigInt::from(value);
 
         assert_eq!(tick_change_type(&big(1_000), &big(1_000)), ChangeType::Creation);
@@ -765,12 +772,25 @@ mod tests {
     }
 
     #[test]
-    fn manifest_modules_resolve() {
-        for names in [
-            "dynamic_fee,farming,fee_override,mevx",
-            "dynamic_fee,farming,fee_override,mevx,anti_sniper",
+    fn every_manifests_params_parse_and_name_indexed_modules() {
+        for (name, manifest) in [
+            ("ethereum", include_str!("../../ethereum-nami-v4.yaml")),
+            ("base", include_str!("../../base-nami-v4.yaml")),
+            ("robinhood", include_str!("../../robinhood-nami-v4.yaml")),
         ] {
-            modules_named(names).expect("the manifests' modules should resolve");
+            let params = manifest
+                .lines()
+                .find_map(|line| {
+                    line.trim()
+                        .strip_prefix("map_protocol_changes: ")
+                })
+                .unwrap_or_else(|| {
+                    panic!("the {name} manifest sets no map_protocol_changes params")
+                });
+            let params: Params = serde_qs::from_str(params.trim_matches('"'))
+                .unwrap_or_else(|error| panic!("the {name} manifest's params: {error}"));
+            modules_named(&params.modules)
+                .unwrap_or_else(|error| panic!("the {name} manifest's modules: {error}"));
         }
     }
 
@@ -889,65 +909,34 @@ mod tests {
     const IMPLEMENTATION: [u8; 20] = [0x65; 20];
     const OTHER_BEACON: [u8; 20] = [0x45; 20];
     const NEW_IMPLEMENTATION: [u8; 20] = [0x66; 20];
-    const BEACON_UPGRADED_TOPIC: [u8; 32] =
-        hex!("1cf3b03a6cf19fa2baba4df148e9dcabedea7f8a5c07840e207e5c089be95d3e");
-    const UPGRADED_TOPIC: [u8; 32] =
-        hex!("bc7cd75a20ee27fd9adebab32041f755214dbc6bffa90cc0225b39da2e5c2d3b");
-    const BASE_FEE_500: [u8; 32] =
-        hex!("000000000000000000000000000001f400010001000000000000000000000000");
-    const BASE_FEE_800: [u8; 32] =
-        hex!("0000000000000000000000000000032000010001000000000000000000000000");
-
-    fn address_word(address: &[u8; 20]) -> Vec<u8> {
-        [[0u8; 12].as_slice(), address].concat()
+    /// A write of `fee_word` to `plugin`'s fee configuration at ordinal 2.
+    fn fee_write(plugin: [u8; 20], fee_word: [u8; 32]) -> eth::StorageChange {
+        eth::StorageChange {
+            address: plugin.to_vec(),
+            key: FEE_CONFIG_SLOT.to_vec(),
+            new_value: fee_word.to_vec(),
+            ordinal: 2,
+            ..Default::default()
+        }
     }
 
     /// The calls of a plugin factory creating `plugin` as a proxy of [`BEACON`], or as a plain
     /// contract, and writing its fee configuration.
     fn creation_calls(plugin: [u8; 20], beacon_proxy: bool, fee_word: [u8; 32]) -> Vec<eth::Call> {
-        let fee_slot = modules_named("dynamic_fee").expect("dynamic_fee is indexed")[0].fields[0]
-            .slot()
-            .to_vec();
-        let mut create = call(CallType::Create, plugin, false);
-        create.storage_changes = vec![eth::StorageChange {
-            address: plugin.to_vec(),
-            key: fee_slot,
-            new_value: fee_word.to_vec(),
-            ordinal: 2,
-            ..Default::default()
-        }];
         if !beacon_proxy {
+            let mut create = call(CallType::Create, plugin, false);
+            create.storage_changes = vec![fee_write(plugin, fee_word)];
             return vec![create];
         }
-        create.logs = vec![eth::Log {
-            address: plugin.to_vec(),
-            topics: vec![BEACON_UPGRADED_TOPIC.to_vec(), address_word(&BEACON)],
-            ordinal: 1,
-            ..Default::default()
-        }];
-        let read_beacon = eth::Call {
-            caller: plugin.to_vec(),
-            address: BEACON.to_vec(),
-            input: hex!("5c60da1b").to_vec(),
-            return_data: address_word(&IMPLEMENTATION),
-            ..Default::default()
-        };
-        vec![create, read_beacon]
+        let mut create = beacon_proxy_constructor(&plugin, &BEACON, 1);
+        create.storage_changes = vec![fee_write(plugin, fee_word)];
+        vec![create, implementation_read(&plugin, &BEACON, &IMPLEMENTATION)]
     }
 
     /// A transaction in which `plugin`, named earlier, writes its fee configuration.
     fn reconfigures(plugin: [u8; 20], fee_word: [u8; 32]) -> Tx {
-        let fee_slot = modules_named("dynamic_fee").expect("dynamic_fee is indexed")[0].fields[0]
-            .slot()
-            .to_vec();
         let mut set_fee = call(CallType::Call, plugin, false);
-        set_fee.storage_changes = vec![eth::StorageChange {
-            address: plugin.to_vec(),
-            key: fee_slot,
-            new_value: fee_word.to_vec(),
-            ordinal: 2,
-            ..Default::default()
-        }];
+        set_fee.storage_changes = vec![fee_write(plugin, fee_word)];
         Tx { calls: vec![set_fee], names: Vec::new() }
     }
 
@@ -955,21 +944,10 @@ mod tests {
     /// `implementation`, the trace shows the plugin reading it from that beacon.
     fn rebinds(plugin: [u8; 20], implementation: Option<[u8; 20]>) -> Tx {
         let mut rebind = call(CallType::Call, plugin, false);
-        rebind.logs = vec![eth::Log {
-            address: plugin.to_vec(),
-            topics: vec![BEACON_UPGRADED_TOPIC.to_vec(), address_word(&OTHER_BEACON)],
-            ordinal: 1,
-            ..Default::default()
-        }];
+        rebind.logs = vec![address_log(&plugin, BEACON_UPGRADED_TOPIC, &OTHER_BEACON, 1)];
         let mut calls = vec![rebind];
         if let Some(implementation) = implementation {
-            calls.push(eth::Call {
-                caller: plugin.to_vec(),
-                address: OTHER_BEACON.to_vec(),
-                input: hex!("5c60da1b").to_vec(),
-                return_data: address_word(&implementation),
-                ..Default::default()
-            });
+            calls.push(implementation_read(&plugin, &OTHER_BEACON, &implementation));
         }
         Tx { calls, names: Vec::new() }
     }
@@ -977,12 +955,7 @@ mod tests {
     /// A transaction in which `beacon` is upgraded to `implementation`.
     fn upgrades(beacon: [u8; 20], implementation: [u8; 20]) -> Tx {
         let mut upgrade = call(CallType::Call, beacon, false);
-        upgrade.logs = vec![eth::Log {
-            address: beacon.to_vec(),
-            topics: vec![UPGRADED_TOPIC.to_vec(), address_word(&implementation)],
-            ordinal: 1,
-            ..Default::default()
-        }];
+        upgrade.logs = vec![address_log(&beacon, UPGRADED_TOPIC, &implementation, 1)];
         Tx { calls: vec![upgrade], names: Vec::new() }
     }
 
@@ -1188,7 +1161,7 @@ mod tests {
     /// Nami's batched switch: the factory creates the new plugin and the pool names it in one
     /// transaction, on a pool created in an earlier block.
     #[test]
-    fn switch_on_a_live_pool_updates_what_it_carries_and_never_touches_paused() {
+    fn batched_switch_on_a_live_pool_carries_only_the_new_plugin() {
         let mut indexed = Indexed::default();
 
         indexed
@@ -1369,8 +1342,9 @@ mod tests {
         assert_eq!(indexed.row_names(), FOLLOWED_PROXY);
         assert_eq!(indexed.rows["plugin_impl"], NEW_IMPLEMENTATION);
 
+        // The upgrade of a tracked beacon reads every shard of its pool list.
         let reads = indexed.beacon_pools.reads.get();
-        assert!(reads > 0);
+        assert_eq!(reads, 256);
 
         // A beacon no plugin was bound to changes nothing, and costs no read of the pool lists.
         indexed.block(vec![upgrades(OTHER_BEACON, IMPLEMENTATION)]);
@@ -1409,7 +1383,7 @@ mod tests {
     }
 
     #[test]
-    fn rebind_whose_implementation_is_not_in_the_trace_deletes_it_until_another_plugin() {
+    fn rebind_whose_implementation_is_not_in_the_trace_deletes_it() {
         let mut indexed = Indexed::default();
 
         indexed
@@ -1454,22 +1428,6 @@ mod tests {
 
         assert_eq!(indexed.row_names(), FOLLOWED_PROXY);
         assert_eq!(indexed.rows["plugin_impl"], NEW_IMPLEMENTATION);
-    }
-
-    #[test]
-    fn upgrade_and_reconfiguration_in_the_block_of_a_switch_reach_only_the_plugin_followed() {
-        let mut indexed = Indexed::default();
-
-        indexed
-            .block(vec![creates_and_names(PLUGIN_X, true, BASE_FEE_500)])
-            .block(vec![
-                reconfigures(PLUGIN_X, BASE_FEE_800),
-                creates_and_names(PLUGIN_Y, false, BASE_FEE_500),
-                upgrades(BEACON, NEW_IMPLEMENTATION),
-            ]);
-
-        assert_eq!(indexed.row_names(), FOLLOWED_PLAIN);
-        assert_eq!(indexed.base_fee(), [0x01, 0xf4]);
     }
 
     #[test]

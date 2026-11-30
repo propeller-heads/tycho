@@ -97,9 +97,13 @@ pub(crate) fn beacon_upgrades(trx: &TransactionTrace) -> Vec<BeaconUpgrade> {
 #[cfg(test)]
 mod tests {
     use hex_literal::hex;
-    use substreams_ethereum::pb::eth::v2::{Call, Log};
+    use substreams_ethereum::pb::eth::v2::Call;
 
     use super::*;
+    use crate::plugin::test_support::{
+        address_log, beacon_proxy_constructor, implementation_read, BEACON_UPGRADED_TOPIC,
+        UPGRADED_TOPIC,
+    };
 
     // Ethereum transaction 0xa7571666e8df2f53e75dac29aaccff54e1c0e9879ff42f0dd5eb60991944d981,
     // which created pool 0xa30dab616372d6f46b3d619d6b7c9bf050c98660 and its plugin.
@@ -111,51 +115,12 @@ mod tests {
     const OTHER_BEACON: [u8; 20] = hex!("d9ccfb7842daa3f072537e136cb48025cba9d3c8");
     const OTHER_IMPLEMENTATION: [u8; 20] = hex!("83ba9a304d8412932472978b9659f4df251b10f2");
 
-    const BEACON_UPGRADED_TOPIC: [u8; 32] =
-        hex!("1cf3b03a6cf19fa2baba4df148e9dcabedea7f8a5c07840e207e5c089be95d3e");
-    const UPGRADED_TOPIC: [u8; 32] =
-        hex!("bc7cd75a20ee27fd9adebab32041f755214dbc6bffa90cc0225b39da2e5c2d3b");
-    const IMPLEMENTATION_SELECTOR: [u8; 4] = hex!("5c60da1b");
-
-    fn word(address: &[u8; 20]) -> Vec<u8> {
-        let mut word = vec![0u8; 12];
-        word.extend_from_slice(address);
-        word
-    }
-
-    fn address_log(emitter: &[u8; 20], topic: [u8; 32], address: &[u8; 20], ordinal: u64) -> Log {
-        Log {
-            address: emitter.to_vec(),
-            topics: vec![topic.to_vec(), word(address)],
-            ordinal,
-            ..Default::default()
-        }
-    }
-
-    fn implementation_read(proxy: &[u8; 20], beacon: &[u8; 20], returned: &[u8; 20]) -> Call {
-        Call {
-            caller: proxy.to_vec(),
-            address: beacon.to_vec(),
-            input: IMPLEMENTATION_SELECTOR.to_vec(),
-            return_data: word(returned),
-            ..Default::default()
-        }
-    }
-
-    fn constructor(proxy: &[u8; 20], beacon: &[u8; 20], ordinal: u64) -> Call {
-        Call {
-            address: proxy.to_vec(),
-            logs: vec![address_log(proxy, BEACON_UPGRADED_TOPIC, beacon, ordinal)],
-            ..Default::default()
-        }
-    }
-
     fn creation_trx() -> TransactionTrace {
         TransactionTrace {
             calls: vec![
-                constructor(&PLUGIN, &BEACON, 10),
+                beacon_proxy_constructor(&PLUGIN, &BEACON, 10),
                 implementation_read(&PLUGIN, &BEACON, &IMPLEMENTATION),
-                constructor(&OTHER_PROXY, &OTHER_BEACON, 20),
+                beacon_proxy_constructor(&OTHER_PROXY, &OTHER_BEACON, 20),
                 implementation_read(&OTHER_PROXY, &OTHER_BEACON, &OTHER_IMPLEMENTATION),
             ],
             ..Default::default()

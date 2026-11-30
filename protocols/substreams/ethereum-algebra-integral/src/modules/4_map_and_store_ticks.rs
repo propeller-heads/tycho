@@ -106,7 +106,7 @@ mod tests {
     }
 
     #[test]
-    fn test_mint_adds_gross_liquidity_to_both_ticks() {
+    fn mint_adds_gross_liquidity_to_both_ticks() {
         let deltas = maybe_tick_deltas(Typ::Mint(pool_event::Mint {
             tick_lower: -60,
             tick_upper: 60,
@@ -124,7 +124,7 @@ mod tests {
     }
 
     #[test]
-    fn test_burn_removes_gross_liquidity_from_both_ticks() {
+    fn burn_removes_gross_liquidity_from_both_ticks() {
         let deltas = maybe_tick_deltas(Typ::Burn(pool_event::Burn {
             tick_lower: -60,
             tick_upper: 60,
@@ -142,7 +142,7 @@ mod tests {
     }
 
     #[test]
-    fn test_other_events_move_no_ticks() {
+    fn other_events_move_no_ticks() {
         let swap =
             Typ::Swap(pool_event::Swap { sqrt_price: amount(3), liquidity: amount(4), tick: 5 });
         let setting = Typ::PluginConfig(pool_event::PluginConfig { plugin_config: 195 });

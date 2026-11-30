@@ -129,6 +129,28 @@ mod tests {
     }
 
     #[test]
+    fn every_manifests_params_parse() {
+        for (name, manifest) in [
+            ("ethereum", include_str!("../../ethereum-nami-v4.yaml")),
+            ("base", include_str!("../../base-nami-v4.yaml")),
+            ("robinhood", include_str!("../../robinhood-nami-v4.yaml")),
+        ] {
+            let params = manifest
+                .lines()
+                .find_map(|line| {
+                    line.trim()
+                        .strip_prefix("map_pools_created: ")
+                })
+                .unwrap_or_else(|| panic!("the {name} manifest sets no map_pools_created params"));
+            let params: Params = serde_qs::from_str(params.trim_matches('"'))
+                .unwrap_or_else(|error| panic!("the {name} manifest's params: {error}"));
+            Address::from_str(&params.factory)
+                .unwrap_or_else(|error| panic!("the {name} manifest's factory: {error}"));
+            assert_eq!(params.protocol_type_name, "nami_v4_pool", "{name}");
+        }
+    }
+
+    #[test]
     fn unknown_param_is_rejected() {
         let error = serde_qs::from_str::<Params>("factory=0x00&protocol_type_name=x&dci=true")
             .expect_err("a param the module does not take should be rejected");

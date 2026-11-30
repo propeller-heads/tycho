@@ -125,10 +125,14 @@ mod tests {
 
     #[test]
     fn modules_named_resolves_names_in_the_order_given() {
-        let modules = modules_named("dynamic_fee").expect("dynamic_fee is indexed");
+        // The reverse of their order in `MODULES`.
+        let modules = modules_named("mevx,dynamic_fee").expect("both modules are indexed");
 
-        assert_eq!(modules.len(), 1);
-        assert_eq!(modules[0].name, "dynamic_fee");
+        let names: Vec<&str> = modules
+            .iter()
+            .map(|module| module.name)
+            .collect();
+        assert_eq!(names, ["mevx", "dynamic_fee"]);
     }
 
     #[rstest]

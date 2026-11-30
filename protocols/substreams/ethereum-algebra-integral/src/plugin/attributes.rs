@@ -35,10 +35,10 @@ fn slot_changes(writes: &[&StorageChange]) -> Vec<SlotChange> {
     changes
 }
 
-fn attribute(field: &StorageField, word: &[u8; 32], change: ChangeType) -> Attribute {
+fn attribute(field: &StorageField, stored: &[u8; 32], change: ChangeType) -> Attribute {
     Attribute {
         name: field.name().to_string(),
-        value: field.read(word).to_vec(),
+        value: field.read(stored).to_vec(),
         change: change.into(),
     }
 }
@@ -63,11 +63,11 @@ pub(crate) fn creation_attributes(
     let mut attributes = Vec::new();
     for module in modules {
         for field in module.fields {
-            let word = changes
+            let stored = changes
                 .iter()
                 .find(|change| &change.slot == field.slot())
                 .map_or(&UNTOUCHED, |change| &change.new);
-            attributes.push(attribute(field, word, ChangeType::Creation));
+            attributes.push(attribute(field, stored, ChangeType::Creation));
         }
     }
     attributes
@@ -102,17 +102,14 @@ mod tests {
     use hex_literal::hex;
 
     use super::*;
-    use crate::plugin::modules::algebra::dynamic_fee;
+    use crate::plugin::{
+        modules::algebra::dynamic_fee::{self, FEE_CONFIG_SLOT},
+        test_support::{decoded, BASE_FEE_500, BASE_FEE_800},
+    };
 
-    const FEE_CONFIG_SLOT: [u8; 32] =
-        hex!("fbbf1a562c70d290e080160018965a1e5db682cf55e666eca8f391a4ceef9a00");
     const UNINDEXED_SLOT: [u8; 32] =
         hex!("4cc5c36a434034246042af122c958f40937cad4aaa0154d3b81e721d7b524c00");
     const OTHER_SLOT: [u8; 32] = [0x11; 32];
-    const BASE_FEE_500: [u8; 32] =
-        hex!("000000000000000000000000000001f400010001000000000000000000000000");
-    const BASE_FEE_800: [u8; 32] =
-        hex!("0000000000000000000000000000032000010001000000000000000000000000");
     const BASE_FEE_800_ALPHA1_7: [u8; 32] =
         hex!("0000000000000000000000000000032000010001000000000000000000000007");
 
@@ -133,13 +130,6 @@ mod tests {
             new_value: new.to_vec(),
             ..Default::default()
         }
-    }
-
-    fn decoded(attributes: &[Attribute]) -> Vec<(&str, &[u8], ChangeType)> {
-        attributes
-            .iter()
-            .map(|a| (a.name.as_str(), a.value.as_slice(), a.change()))
-            .collect()
     }
 
     #[test]
@@ -199,7 +189,14 @@ mod tests {
 
         let attributes = creation_attributes(&writes.each_ref(), DYNAMIC_FEE);
 
-        assert_eq!(attributes[2].value, hex!("0320"));
+        assert_eq!(
+            decoded(&attributes),
+            [
+                ("dynamic_fee/alpha1", hex!("0000").as_slice(), ChangeType::Creation),
+                ("dynamic_fee/alpha2", hex!("0000").as_slice(), ChangeType::Creation),
+                ("dynamic_fee/base_fee", hex!("0320").as_slice(), ChangeType::Creation),
+            ]
+        );
     }
 
     #[test]
@@ -208,11 +205,14 @@ mod tests {
 
         let attributes = creation_attributes(&writes.each_ref(), DYNAMIC_FEE);
 
-        assert!(attributes
-            .iter()
-            .all(|attribute| attribute
-                .name
-                .starts_with("dynamic_fee/")));
+        assert_eq!(
+            decoded(&attributes),
+            [
+                ("dynamic_fee/alpha1", hex!("0000").as_slice(), ChangeType::Creation),
+                ("dynamic_fee/alpha2", hex!("0000").as_slice(), ChangeType::Creation),
+                ("dynamic_fee/base_fee", hex!("0000").as_slice(), ChangeType::Creation),
+            ]
+        );
     }
 
     #[test]
@@ -228,7 +228,14 @@ mod tests {
 
         let attributes = creation_attributes(&writes.each_ref(), DYNAMIC_FEE);
 
-        assert_eq!(attributes[2].value, hex!("01f4"));
+        assert_eq!(
+            decoded(&attributes),
+            [
+                ("dynamic_fee/alpha1", hex!("0000").as_slice(), ChangeType::Creation),
+                ("dynamic_fee/alpha2", hex!("0000").as_slice(), ChangeType::Creation),
+                ("dynamic_fee/base_fee", hex!("01f4").as_slice(), ChangeType::Creation),
+            ]
+        );
     }
 
     #[test]
@@ -279,18 +286,13 @@ mod tests {
     }
 
     #[test]
-    fn update_ignores_unindexed_and_malformed_slots() {
+    fn update_ignores_unlisted_and_malformed_slots() {
+        // The slots of a module the deployment does not list are unlisted slots too.
         let writes = [
             write(&UNINDEXED_SLOT, &[], &BASE_FEE_500),
+            write(&OTHER_SLOT, &[], &[1]),
             write(&FEE_CONFIG_SLOT[..31], &[], &BASE_FEE_500),
         ];
-
-        assert!(update_attributes(&writes.each_ref(), DYNAMIC_FEE).is_empty());
-    }
-
-    #[test]
-    fn update_ignores_modules_the_deployment_does_not_list() {
-        let writes = [write(&OTHER_SLOT, &[], &[1])];
 
         assert!(update_attributes(&writes.each_ref(), DYNAMIC_FEE).is_empty());
     }

@@ -82,10 +82,15 @@ pub(crate) fn updated_plugin_attributes(
 #[cfg(test)]
 mod tests {
     use hex_literal::hex;
-    use substreams_ethereum::pb::eth::v2::{Call, Log};
+    use substreams_ethereum::pb::eth::v2::Call;
 
     use super::*;
-    use crate::plugin::modules::algebra::dynamic_fee;
+    use crate::plugin::{
+        modules::algebra::dynamic_fee::{self, FEE_CONFIG_SLOT},
+        test_support::{
+            beacon_proxy_constructor, decoded, implementation_read, BASE_FEE_500, BASE_FEE_800,
+        },
+    };
 
     const MODULES: &[&PluginModule] = &[&dynamic_fee::MODULE];
 
@@ -93,19 +98,6 @@ mod tests {
     const OTHER_PLUGIN: [u8; 20] = hex!("b0918bddea10fcc127bbe816725b2be536cebb8a");
     const BEACON: [u8; 20] = hex!("44ce18e6e618a35f05ddd384571fc32b3fa0b879");
     const IMPLEMENTATION: [u8; 20] = hex!("6580d2f0bab746ae2e655f92e2207f7eb0a13788");
-    const FEE_CONFIG_SLOT: [u8; 32] =
-        hex!("fbbf1a562c70d290e080160018965a1e5db682cf55e666eca8f391a4ceef9a00");
-    const BASE_FEE_500: [u8; 32] =
-        hex!("000000000000000000000000000001f400010001000000000000000000000000");
-    const BASE_FEE_800: [u8; 32] =
-        hex!("0000000000000000000000000000032000010001000000000000000000000000");
-
-    fn word(address: &[u8; 20]) -> Vec<u8> {
-        let mut word = vec![0u8; 12];
-        word.extend_from_slice(address);
-        word
-    }
-
     fn fee_config_write(plugin: &[u8; 20], old: &[u8], new: &[u8], ordinal: u64) -> StorageChange {
         StorageChange {
             address: plugin.to_vec(),
@@ -120,29 +112,8 @@ mod tests {
     fn creation_trx() -> TransactionTrace {
         TransactionTrace {
             calls: vec![
-                Call {
-                    call_type: CallType::Create.into(),
-                    address: PLUGIN.to_vec(),
-                    logs: vec![Log {
-                        address: PLUGIN.to_vec(),
-                        topics: vec![
-                            hex!(
-                                "1cf3b03a6cf19fa2baba4df148e9dcabedea7f8a5c07840e207e5c089be95d3e"
-                            )
-                            .to_vec(),
-                            word(&BEACON),
-                        ],
-                        ..Default::default()
-                    }],
-                    ..Default::default()
-                },
-                Call {
-                    caller: PLUGIN.to_vec(),
-                    address: BEACON.to_vec(),
-                    input: hex!("5c60da1b").to_vec(),
-                    return_data: word(&IMPLEMENTATION),
-                    ..Default::default()
-                },
+                beacon_proxy_constructor(&PLUGIN, &BEACON, 1),
+                implementation_read(&PLUGIN, &BEACON, &IMPLEMENTATION),
                 Call {
                     address: PLUGIN.to_vec(),
                     storage_changes: vec![fee_config_write(&PLUGIN, &[], &BASE_FEE_500, 7)],
@@ -151,13 +122,6 @@ mod tests {
             ],
             ..Default::default()
         }
-    }
-
-    fn decoded(attributes: &[Attribute]) -> Vec<(&str, &[u8], ChangeType)> {
-        attributes
-            .iter()
-            .map(|a| (a.name.as_str(), a.value.as_slice(), a.change()))
-            .collect()
     }
 
     #[test]
@@ -216,10 +180,14 @@ mod tests {
         let attributes = named_plugin_attributes(&trx, &PLUGIN, MODULES)
             .expect("the transaction creates the plugin");
 
-        assert_eq!(attributes.len(), 3);
-        assert!(attributes
-            .iter()
-            .all(|attribute| attribute.name != PLUGIN_IMPL));
+        assert_eq!(
+            decoded(&attributes),
+            [
+                ("dynamic_fee/alpha1", hex!("0000").as_slice(), ChangeType::Creation),
+                ("dynamic_fee/alpha2", hex!("0000").as_slice(), ChangeType::Creation),
+                ("dynamic_fee/base_fee", hex!("01f4").as_slice(), ChangeType::Creation),
+            ]
+        );
     }
 
     #[test]

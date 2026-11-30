@@ -158,7 +158,7 @@ mod tests {
     }
 
     #[test]
-    fn swap_sets_the_active_liquidity_and_other_events_leave_it() {
+    fn only_swap_sets_the_active_liquidity_outright() {
         let swap = Typ::Swap(pool_event::Swap {
             sqrt_price: amount(3),
             liquidity: amount(4_000),

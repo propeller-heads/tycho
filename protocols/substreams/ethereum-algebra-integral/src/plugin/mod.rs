@@ -13,6 +13,8 @@ pub(crate) mod beacon;
 pub(crate) mod changes;
 pub(crate) mod modules;
 pub(crate) mod storage;
+#[cfg(test)]
+pub(crate) mod test_support;
 
 /// The calls of `trx` whose state changes were kept: the package reads logs, writes and
 /// creations from these only.

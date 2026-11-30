@@ -53,7 +53,7 @@ fn sample_event(typ: Typ) -> PoolEvent {
 }
 
 #[test]
-fn test_pool_event_round_trips_every_variant() {
+fn pool_event_round_trips_every_variant() {
     for typ in sample_typs() {
         let name = variant_name(&typ);
         let event = sample_event(typ);

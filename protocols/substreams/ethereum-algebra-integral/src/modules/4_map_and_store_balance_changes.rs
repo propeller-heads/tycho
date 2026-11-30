@@ -137,7 +137,7 @@ mod tests {
     }
 
     #[test]
-    fn test_counts_transfers_of_the_pools_tokens_in_both_directions() {
+    fn counts_transfers_of_the_pools_tokens_in_both_directions() {
         let block = block(vec![
             transfer(1, TOKEN0, USER, POOL, 1_000),
             transfer(2, TOKEN1, POOL, USER, 900),
@@ -162,7 +162,7 @@ mod tests {
     }
 
     #[test]
-    fn test_ignores_a_transfer_from_a_pool_to_itself() {
+    fn ignores_a_transfer_from_a_pool_to_itself() {
         let block = block(vec![
             transfer(1, TOKEN0, USER, POOL, 1_000),
             // `transferFrom(pool, pool, 0)` needs no allowance on most tokens.
@@ -184,7 +184,7 @@ mod tests {
 
     /// What `store_balance_changes` rejects: two deltas of one pool and token at one ordinal.
     #[test]
-    fn test_no_two_deltas_share_pool_token_and_ordinal() {
+    fn no_two_deltas_share_pool_token_and_ordinal() {
         let block = block(vec![
             transfer(1, TOKEN0, POOL, POOL, 0),
             transfer(2, TOKEN0, POOL, POOL, 5),
@@ -203,7 +203,7 @@ mod tests {
     }
 
     #[test]
-    fn test_ignores_other_tokens_and_other_addresses() {
+    fn ignores_other_tokens_and_other_addresses() {
         let block = block(vec![
             transfer(1, OTHER_TOKEN, USER, POOL, 5),
             transfer(2, TOKEN0, USER, VAULT, 5),
