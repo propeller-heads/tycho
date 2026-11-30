@@ -783,6 +783,10 @@ impl UniswapV4State {
 /// contract reverts on. The generic VM hook returns it only from `coerce_error`
 /// (`vm/utils.rs`) for a call that ran out of gas, which a smaller input can avoid, so a refused
 /// amount does not stop consumers from simulating the pool.
+///
+/// `get_amount_out` does not call this for the `beforeSwap` of a hook that disables swaps
+/// ([`HookHandler::swaps_enabled`]): that hook's refusal passes through as it is, so a pause can
+/// report a `RecoverableError`.
 fn hook_call_error(stage: &str, error: SimulationError) -> SimulationError {
     match error {
         SimulationError::InvalidInput(..) => error,
@@ -982,7 +986,13 @@ impl ProtocolSim for UniswapV4State {
 
                 let before_swap_result = hook
                     .before_swap(before_swap_params, None, None)
-                    .map_err(|e| hook_call_error("BeforeSwap", e))?;
+                    .map_err(|e| {
+                        if hook.swaps_enabled() {
+                            hook_call_error("BeforeSwap", e)
+                        } else {
+                            e
+                        }
+                    })?;
 
                 before_swap_gas = before_swap_result.gas_estimate;
                 before_swap_delta = before_swap_result.result.amount_delta;
