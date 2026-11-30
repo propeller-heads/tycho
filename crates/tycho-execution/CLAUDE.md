@@ -171,8 +171,8 @@ Dispatcher/TransferManager.
 
 Supported: UniswapV2, UniswapV3, UniswapV4, PancakeswapInfinity, BalancerV2, BalancerV3, Curve, Ekubo, EkuboV3,
 Slipstreams, MaverickV2, AerodromeV1, LiquidityParty, BopAMM, FermiSwap, LunarBase, BaiBai, RingSwapV2, Sky,
-Bebop (RFQ), Hashflow (RFQ), Liquorice (RFQ), Euclid (RFQ), Metric (RFQ), Kipseli (`pamm:kipseli`, a pAMM signing a quote per
-swap), FluidV1, Rocketpool, ERC4626, Etherfi,
+Bebop (RFQ), Hashflow (RFQ), Liquorice (RFQ), Euclid (RFQ), Metric (RFQ), Kipseli (RFQ), FluidV1, Rocketpool, ERC4626,
+Etherfi,
 NativeWrap (ETH↔WETH and other native wrappers), PropAMM (a single generic executor shared by all pAMMs implementing
 the standard `IPropAMM` interface; the pAMM address travels in the swap data), Fallback (runs one leg through
 `TychoFallbackRouter` -- see "Protocol fallback"), and TychoSubsidizing (runs one hop through an inner executor and
@@ -532,17 +532,16 @@ it with `SwapEncoderRegistry::register_encoder`.
 **SwapEncoderRegistry** (`swap_encoder_registry.rs`): Creates encoders by protocol system name. Reads executor addresses
 from `config/executor_addresses.json`. Protocol name prefixes: `vm:` (simulation-backed,
 e.g. `vm:balancer_v2`, `vm:curve`), `rfq:` (off-chain book feeds — the RFQ venues and Metric,
-e.g. `rfq:bebop`, `rfq:metric`), bare (on-chain,
+e.g. `rfq:bebop`, `rfq:metric`), `pamm:` (pAMMs with an executor of their own, e.g. `pamm:baibai`), bare (on-chain,
 e.g. `uniswap_v2`, `fluid_v1`), and `pricelevelstream:` (Titan pAMM price level stream, suffixed
 with the protocol name or, for auto-detected pAMMs, the protocol address). Price-level-stream protocols
 resolve generically: a single `pricelevelstream` config entry serves the whole family via a
 `get_encoder` fallback (shared generic `PropAMMSwapEncoder`/`PropAMMExecutor`), with exact
 `pricelevelstream:{protocol}` entries overriding per protocol.
 
-`pamm:kipseli` has `KipseliExecutor` and gas estimator entries here but no encoder. It is the one entry of
-`EXTERNALLY_ENCODED_PROTOCOLS`: the default registry records its executor address
-(`externally_encoded_executor`) instead of building an encoder, and hosted Fynd registers its own with
-`register_encoder`, as it holds the Kipseli API key that signs each swap. Kipseli liquidity also reaches
+`rfq:kipseli` has `KipseliExecutor` and gas estimator entries but no encoder here: `create_encoder` returns `None`
+for it, and hosted Fynd registers its own with `register_encoder`, as it holds the Kipseli API key that signs each
+swap. Kipseli liquidity also reaches
 Tycho through Titan's price level stream, as `pricelevelstream:kipseli` and `fallback:kipseli` on Ethereum, which
 the generic pAMM encoders serve.
 

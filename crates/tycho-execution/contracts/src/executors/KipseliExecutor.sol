@@ -22,8 +22,10 @@ interface IKipseliRouter {
 ///         Kipseli API signed for the TychoRouter.
 /// @dev Data is `[tokenIn: 20][tokenOut: 20][quoteTimestamp: 32][verificationData: rest]`.
 ///      `quoteTimestamp` and `verificationData` are the API's `/v2/swap/sign` answer, passed
-///      unmodified. The signature covers neither the amount nor the chain, so the swap trades the
-///      whole `amountIn` the Dispatcher hands it.
+///      unmodified. The signature binds `userAddress`, the TychoRouter, but not the amount, the
+///      chain or the account that calls the TychoRouter. So the swap trades the whole `amountIn`
+///      the Dispatcher hands it, and anyone who copies a signature from a pending transaction can
+///      use it first; the victim's swap then reverts and loses its gas, but not its input.
 ///
 ///      Measured on a Base fork (block 62106094), as the router is not source-verified:
 ///      - The router pulls `tokenIn` from its caller with `transferFrom`, as itself, into its
@@ -31,17 +33,11 @@ interface IKipseliRouter {
 ///        receiver.
 ///      - The router pays `tokenOut` to its caller, the TychoRouter under delegatecall, and
 ///        takes no recipient, so the output lands at the router.
-///      - A quote the venue does not accept is not rejected: the venue keeps the input and pays
-///        nothing. The router reverts "return too low" when the output is below `minOutAmount`,
-///        so the swap passes a floor of one wei, which turns that silent loss into a revert.
-///        Pricing stays with the route's `minAmountOut`.
-///
-///      A signature settles one swap and binds `(tokenIn, tokenOut, quoteTimestamp, fee,
-///      originRate, userAddress)`. Kipseli fills `originRate` with a nonce, so requests in the
-///      same second get distinct signatures that each settle. The signature binds neither the
-///      amount nor the caller, and the TychoRouter is permissionless, so anyone who copies a
-///      signature from a pending transaction can spend it first: the victim's swap reverts and
-///      loses its gas, but not its input.
+///      - Each signature pays out for one swap. The Kipseli Router does not revert on a quote it
+///        does not accept, such as one whose signature was already used: the venue keeps the
+///        input and pays nothing. The router reverts "return too low" when the output is below
+///        `minOutAmount`, so the swap passes a floor of one wei, which makes that a revert. The
+///        route's `minAmountOut` remains the check on the price.
 contract KipseliExecutor is IExecutor {
     error KipseliExecutor__InvalidRouter();
     error KipseliExecutor__InvalidDataLength();
@@ -76,8 +72,7 @@ contract KipseliExecutor is IExecutor {
     }
 
     /// @inheritdoc IExecutor
-    // IExecutor is payable for delegatecall from the router; Kipseli swaps ERC20s.
-    // slither-disable-next-line locked-ether
+    // slither-disable-next-line locked-ether IExecutor is payable for delegatecall from the router; Kipseli swaps ERC20s.
     function swap(
         uint256 amountIn,
         bytes calldata data,
@@ -92,8 +87,7 @@ contract KipseliExecutor is IExecutor {
             uint256 quoteTimestamp,
             bytes calldata verificationData
         ) = _decodeData(data);
-        // The Dispatcher measures the output by balance diff.
-        // slither-disable-next-line unused-return
+        // slither-disable-next-line unused-return The Dispatcher measures the output by balance diff.
         IKipseliRouter(kipseliRouter)
             .swap(
                 tokenIn,
