@@ -1,3 +1,18 @@
+## [0.545.0](https://github.com/propeller-heads/tycho/compare/0.544.2...0.545.0) (2026-11-30)
+
+
+### Features
+
+* biguint_to_uint converts to any Uint width and refuses wider values ([6570bdf](https://github.com/propeller-heads/tycho/commit/6570bdf64da9cba39324713323738a5ec2602317))
+* property tests of protocol states ([7cab6ae](https://github.com/propeller-heads/tycho/commit/7cab6ae56e07f05b698120b8de7f7008f8e97baf))
+
+
+### Bug Fixes
+
+* reserve spot prices error on empty or unrepresentable prices ([581a36b](https://github.com/propeller-heads/tycho/commit/581a36b8b9de3ea0791418956f184b8318217696))
+* Uniswap V2 state models the pair's uint112 reserve bound ([65c4888](https://github.com/propeller-heads/tycho/commit/65c4888794d4aae3231ea6331d242ed17f71f84f))
+* Uniswap V2 state refuses amounts that buy no output ([c046860](https://github.com/propeller-heads/tycho/commit/c04686084bbb12c83ad1cd78b32a1025db729769))
+
 ## [0.544.2](https://github.com/propeller-heads/tycho/compare/0.544.1...0.544.2) (2026-11-27)
 
 
