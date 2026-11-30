@@ -11,7 +11,7 @@ mod store_pools;
 #[path = "3_map_events.rs"]
 mod map_events;
 
-#[path = "4_map_and_store_balance_changes.rs"]
+#[path = "3_map_and_store_balance_changes.rs"]
 mod map_store_balance_changes;
 
 #[path = "4_map_and_store_ticks.rs"]

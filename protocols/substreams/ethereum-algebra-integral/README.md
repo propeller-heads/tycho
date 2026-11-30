@@ -139,21 +139,23 @@ Each of Nami's beacons has been upgraded since these transactions, last to the b
 ## Layout
 
 ```
-src/modules/       the pool modules, numbered by their stage in the module graph
+src/modules/       the pool modules, numbered by the stage of their first module in the graph
   1_map_pool_created.rs               components from the factory's Pool events
   2_store_pools.rs                    each pool's tokens
   3_map_events.rs                     the pool events the later modules read
-  4_map_and_store_balance_changes.rs  balances from Transfer logs
+  3_map_and_store_balance_changes.rs  balances from Transfer logs
   4_map_and_store_ticks.rs            net and gross liquidity per tick
   4_map_and_store_liquidity.rs        active liquidity
   4_store_pool_plugins.rs             each pool's plugin, and the reverse
   5_store_plugin_beacons.rs           beacon links, and what each pool carries
   6_map_protocol_changes.rs           everything above as BlockChanges, and the plugin wiring
 src/plugin/
+  mod.rs           live_calls: the calls whose state changes were kept
   storage.rs       StorageField: slot, offset and width of one value, checked at compile time
   attributes.rs    creation_attributes, update_attributes: writes and modules to attributes
-  beacon.rs        plugin_beacon, beacon_upgrades
+  beacon.rs        plugin_implementation, beacon_upgrades
   changes.rs       named_plugin_attributes, updated_plugin_attributes, implementation_attribute
+  test_support.rs  fixtures the plugin and pool module tests share
   modules/
     mod.rs         PluginModule, MODULES (every indexed module), modules_named
     algebra/       modules Algebra publishes
@@ -188,8 +190,9 @@ The pool modules resolve `modules` once and then, per transaction:
 4. **A beacon logs `Upgraded`** (`beacon_upgrades`): update `plugin_impl` on every pool whose
    plugin is bound to that beacon. Keep the beacon's pools in bounded store values.
 5. **A tracked plugin logs `BeaconUpgraded` again**: its factory re-bound it to another beacon
-   (`setBeacon` on Nami's plugins). `plugin_beacon` on that transaction gives the new beacon and
-   implementation; move the pool to that beacon and update `plugin_impl`.
+   (`setBeacon` on Nami's plugins). The log names the new beacon, and `plugin_implementation` on
+   that transaction gives its implementation; move the pool to that beacon and update
+   `plugin_impl`.
 
 `map_protocol_changes` (`src/modules/6_map_protocol_changes.rs`) implements these five cases.
 Two stores carry the beacon links (`src/modules/5_store_plugin_beacons.rs`):
@@ -303,7 +306,7 @@ Tests an adopter ships:
 |---|---|---|
 | Plugin implementation behind a beacon | the beacon's `Upgraded` logs update `plugin_impl` on every pool whose plugin is bound to it | simulation rejects an implementation it has no registry entry for, so the pools stop being quoted until one is added |
 | Module storage layout | fixed in `src/plugin/modules/` | a new implementation that moves a module's slots or repacks a word needs a new table entry, a new spkg and a resync; until then the old attributes go stale |
-| The beacon a plugin is bound to | the plugin's later `BeaconUpgraded` logs, read with `plugin_beacon` | as for a beacon upgrade |
+| The beacon a plugin is bound to | the plugin's later `BeaconUpgraded` logs, read with `plugin_implementation` | as for a beacon upgrade |
 | A pool's plugin address | the pool's `Plugin` event | a plugin created before the transaction that names it pauses the pool |
 | Contracts a plugin calls in `beforeSwap` (DCI chains, VM handler) | the trace of the `beforeSwap` entrypoint, registered when the pool enables the hook | the indexer does not retrace an entrypoint whose trace succeeded, so a plugin that starts calling another contract later (a fee source enabled after the first trace) fails its VM quotes with a missing account until the entrypoint is traced again. The first trace did not read the slot naming the new contract, so a write to it is no retrigger, and the same trace parameters are not traced twice. The entrypoint is traced again only when a slot the trace read and that holds an address changes (the plugin's beacon on a rebind, the beacon's implementation on an upgrade), or when the pool names a new plugin. Native handlers do not need the contract |
 | Nami's fee source contracts | not indexed: simulation ports them and looks them up by the address in `fee_override/source` | a new source contract needs a simulation entry before a pool is pointed at it |
