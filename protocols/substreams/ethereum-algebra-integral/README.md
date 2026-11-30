@@ -71,7 +71,7 @@ The package emits, on the pool's component:
 | `liquidity` | the pool's active liquidity, big-endian | `Mint` and `Burn` over the current tick, and `Swap`; zero at creation |
 | `ticks/<i>` | net liquidity of initialized tick `i`, signed big-endian; created when the tick's gross liquidity turns positive, deleted when it returns to zero | `Mint` and `Burn` events |
 | `fee` | the pool's stored fee, used when the plugin does not override it | `Fee` events; zero at creation |
-| `plugin` | 20-byte address of the pool's plugin: absent until the pool's first `Plugin` event, zero after one that names no plugin | `Plugin` events |
+| `plugin` | 20-byte address of the pool's plugin, zero while it names none | `Plugin` events; zero at creation |
 | `plugin_config` | the pool's plugin flags, one byte | `PluginConfig` events; zero at creation |
 | `paused` | `1` while the pool names a plugin whose configuration is not known. On a DCI chain, `2` once the trace of the pool's `beforeSwap` entrypoint fails: the indexer writes it and the DCI never clears it, not even after a later trace that succeeds. When a pool the package paused (`1`) names a plugin it follows, the package deletes `paused`, also when the DCI has since written `2`; a `2` on a pool the package did not pause stays | `1`: see [Wiring the pool modules](#wiring-the-pool-modules). `2`: the indexer's DCI, not this package |
 | `plugin_impl` | 20-byte address of the implementation the plugin runs | the plugin's read of `beacon.implementation()` in its creation transaction, then the beacon's `Upgraded` events |
@@ -79,6 +79,9 @@ The package emits, on the pool's component:
 
 Simulation picks the plugin's modules by `(chain, plugin_impl)` and builds each module from its
 `<module>/<field>` attributes (`crates/tycho-simulation/src/evm/protocol/algebra_integral/plugin/`).
+
+The pool events of a pool's creation transaction set its zero attributes again; those first
+values are emitted as creations, since the indexer has not seen the attributes before.
 
 When a pool names its plugin, every field of the deployment's modules is emitted as a creation:
 with the value the plugin wrote in that transaction, or zero for a slot it left untouched. The

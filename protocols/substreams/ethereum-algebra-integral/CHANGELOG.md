@@ -15,3 +15,5 @@
   `protocol_type_name`, `modules` and `dci` params.
 - A pool that names a plugin gets every field of the deployment's modules, zero for untouched
   slots. The manifest's `modules` param names those modules; an empty or missing param fails.
+- A pool is created with `plugin` at zero, and every attribute value set in a pool's creation
+  transaction is emitted as a creation.

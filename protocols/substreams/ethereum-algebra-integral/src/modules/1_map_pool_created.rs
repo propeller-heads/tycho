@@ -45,38 +45,16 @@ fn get_new_pools(
     protocol_type_name: &str,
 ) {
     let mut on_pool_created = |event: Pool, tx: &eth::TransactionTrace, _log: &eth::Log| {
-        let tycho_tx: Transaction = tx.into();
-        let zero_attribute = |name: &str, value: Vec<u8>| Attribute {
-            name: name.to_string(),
-            value,
-            change: ChangeType::Creation.into(),
-        };
-
+        let id = event.pool.to_hex();
         new_pools.push(TransactionEntityChanges {
-            tx: Some(tycho_tx),
+            tx: Some(tx.into()),
             entity_changes: vec![EntityChanges {
-                component_id: event.pool.to_hex(),
-                attributes: vec![
-                    zero_attribute("liquidity", BigInt::from(0).to_bytes_be().1),
-                    zero_attribute("tick", BigInt::from(0).to_signed_bytes_be()),
-                    zero_attribute("sqrt_price_x96", BigInt::from(0).to_bytes_be().1),
-                    zero_attribute("fee", BigInt::from(0).to_bytes_be().1),
-                    zero_attribute("plugin_config", BigInt::from(0).to_bytes_be().1),
-                ],
+                component_id: id.clone(),
+                attributes: initial_attributes(),
             }],
-            component_changes: vec![ProtocolComponent {
-                id: event.pool.to_hex(),
-                tokens: vec![event.token0, event.token1],
-                contracts: vec![],
-                static_att: vec![],
-                change: ChangeType::Creation.into(),
-                protocol_type: Some(ProtocolType {
-                    name: protocol_type_name.to_string(),
-                    financial_type: FinancialType::Swap.into(),
-                    attribute_schema: vec![],
-                    implementation_type: ImplementationType::Custom.into(),
-                }),
-            }],
+            component_changes: vec![ProtocolComponent::new(&id)
+                .with_tokens(&[event.token0, event.token1])
+                .as_swap_type(protocol_type_name, ImplementationType::Custom)],
             balance_changes: vec![],
         })
     };
@@ -87,6 +65,24 @@ fn get_new_pools(
 
     eh.on::<Pool, _>(&mut on_pool_created);
     eh.handle_events();
+}
+
+/// The attributes a pool is created with, each at zero. `plugin` is among them, so the pool's
+/// first `Plugin` event updates an attribute that exists, whichever transaction it comes in.
+fn initial_attributes() -> Vec<Attribute> {
+    let zero = |name: &str, value: Vec<u8>| Attribute {
+        name: name.to_string(),
+        value,
+        change: ChangeType::Creation.into(),
+    };
+    vec![
+        zero("liquidity", BigInt::from(0).to_bytes_be().1),
+        zero("tick", BigInt::from(0).to_signed_bytes_be()),
+        zero("sqrt_price_x96", BigInt::from(0).to_bytes_be().1),
+        zero("fee", BigInt::from(0).to_bytes_be().1),
+        zero("plugin", Address::zero().as_bytes().to_vec()),
+        zero("plugin_config", BigInt::from(0).to_bytes_be().1),
+    ]
 }
 
 #[cfg(test)]
@@ -106,6 +102,29 @@ mod tests {
                 factory: "0xDeDB80903df19f9dB9b393eb66E07511CB9ABdA2".to_string(),
                 protocol_type_name: "nami_v4_pool".to_string(),
             }
+        );
+    }
+
+    #[test]
+    fn pool_is_created_with_every_attribute_at_zero() {
+        let attributes = initial_attributes();
+
+        let decoded: Vec<(&str, &[u8], ChangeType)> = attributes
+            .iter()
+            .map(|attribute| {
+                (attribute.name.as_str(), attribute.value.as_slice(), attribute.change())
+            })
+            .collect();
+        assert_eq!(
+            decoded,
+            [
+                ("liquidity", [0u8].as_slice(), ChangeType::Creation),
+                ("tick", [0u8].as_slice(), ChangeType::Creation),
+                ("sqrt_price_x96", [0u8].as_slice(), ChangeType::Creation),
+                ("fee", [0u8].as_slice(), ChangeType::Creation),
+                ("plugin", [0u8; 20].as_slice(), ChangeType::Creation),
+                ("plugin_config", [0u8].as_slice(), ChangeType::Creation),
+            ]
         );
     }
 

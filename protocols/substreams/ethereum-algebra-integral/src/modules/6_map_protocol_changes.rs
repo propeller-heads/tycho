@@ -213,10 +213,38 @@ pub fn map_protocol_changes(
             .drain()
             .sorted_unstable_by_key(|(index, _)| *index)
             .filter_map(|(_, builder)| builder.build())
+            .map(created_pools_create_their_attributes)
             .collect::<Vec<_>>(),
         // Only the Dynamic Contract Indexer reads the block's storage changes.
         storage_changes: if params.dci { get_block_storage_changes(&block) } else { Vec::new() },
     }
+}
+
+/// `changes` with every attribute update of a pool created in its transaction turned into a
+/// creation.
+///
+/// A pool is created with its attributes at zero, and the pool events of its creation
+/// transaction (`Initialize`, `Fee`, `Plugin`, `PluginConfig`, a first `Mint`) set them again as
+/// updates. A transaction's builder keeps the last change it is given for an attribute, so
+/// without this the indexer would receive the first value of each as an update of an attribute
+/// it never saw created, and a revert of the block would find no creation to undo.
+fn created_pools_create_their_attributes(mut changes: TransactionChanges) -> TransactionChanges {
+    let created: HashSet<String> = changes
+        .component_changes
+        .iter()
+        .map(|component| component.id.clone())
+        .collect();
+    for entity in &mut changes.entity_changes {
+        if !created.contains(&entity.component_id) {
+            continue;
+        }
+        for attribute in &mut entity.attributes {
+            if attribute.change() == ChangeType::Update {
+                attribute.change = ChangeType::Creation.into();
+            }
+        }
+    }
+    changes
 }
 
 /// Adds each pool event's attributes to the block's changes and, when `dci` is set, the
@@ -696,7 +724,10 @@ mod tests {
             store_plugin_beacons::{beacon_pool_writes, plugin_beacon_writes},
             store_pool_plugins::{pool_plugin_writes, StoreWrite},
         },
-        pb::algebra::integral::v1::events::{pool_event, PoolEvent},
+        pb::algebra::integral::v1::events::{
+            pool_event::{self, Plugin},
+            PoolEvent,
+        },
     };
 
     #[test]
@@ -1441,6 +1472,68 @@ mod tests {
         assert_eq!(indexed.row_names(), FOLLOWED_PROXY);
         assert_eq!(indexed.base_fee(), [0x03, 0x20]);
         assert_eq!(indexed.rows["plugin_impl"], NEW_IMPLEMENTATION);
+    }
+
+    /// A pool event in transaction `index`.
+    fn pool_event(index: u32, pool: [u8; 20], ordinal: u64, typ: Typ) -> PoolEvent {
+        PoolEvent {
+            log_ordinal: ordinal,
+            pool_address: pool.to_vec(),
+            transaction: Some(Transaction { index: index.into(), ..Default::default() }),
+            typ: Some(typ),
+        }
+    }
+
+    #[test]
+    fn first_values_of_a_pool_created_in_the_transaction_are_creations() {
+        const LIVE_POOL: [u8; 20] = [0x12; 20];
+        let tx = Transaction::default();
+        let mut builder = TransactionChangesBuilder::new(&tx);
+        builder.add_protocol_component(&ProtocolComponent::new(&POOL.to_hex()));
+        builder.add_entity_change(&EntityChanges {
+            component_id: POOL.to_hex(),
+            attributes: vec![Attribute {
+                name: "plugin".to_string(),
+                value: NO_PLUGIN.to_vec(),
+                change: ChangeType::Creation.into(),
+            }],
+        });
+        let mut transaction_changes = HashMap::from([(0, builder)]);
+        let named =
+            |pool| pool_event(0, pool, 1, Typ::Plugin(Plugin { plugin: PLUGIN_X.to_vec() }));
+
+        add_pool_event_changes(
+            &mut transaction_changes,
+            vec![named(POOL), named(LIVE_POOL)],
+            false,
+            &MapStore::default(),
+        );
+
+        let changes = transaction_changes
+            .remove(&0)
+            .and_then(TransactionChangesBuilder::build)
+            .map(created_pools_create_their_attributes)
+            .expect("the transaction changes both pools");
+        let plugins: Vec<(String, Vec<u8>, ChangeType)> = changes
+            .entity_changes
+            .iter()
+            .flat_map(|entity| {
+                entity
+                    .attributes
+                    .iter()
+                    .map(|attribute| {
+                        (entity.component_id.clone(), attribute.value.clone(), attribute.change())
+                    })
+            })
+            .sorted()
+            .collect();
+        assert_eq!(
+            plugins,
+            [
+                (POOL.to_hex(), PLUGIN_X.to_vec(), ChangeType::Creation),
+                (LIVE_POOL.to_hex(), PLUGIN_X.to_vec(), ChangeType::Update),
+            ]
+        );
     }
 
     #[test]
