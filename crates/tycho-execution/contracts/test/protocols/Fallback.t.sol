@@ -31,7 +31,6 @@ import {
 } from "../../src/fallback/PropAMMFallbackRouter.sol";
 import {UniswapV2Math__ZeroReserves} from "../../lib/UniswapV2Math.sol";
 import {IUniswapV3StaticQuoter} from "@interfaces/IUniswapV3StaticQuoter.sol";
-import {TickMath} from "@uniswap/v4-core/src/libraries/TickMath.sol";
 
 /// @notice Builds the protocol entries `TychoFallbackRouter` decodes.
 library FallbackSwaps {
@@ -662,9 +661,9 @@ contract PropAMMFallbackRouterTest is PropAMMFallbackRouterTestBase {
         assertEq(IERC20(USDT_ADDR).balanceOf(BOB), 0);
     }
 
-    /// `quoteFallback` reverts with the cause -- the zero-reserve guard, the protocol data
-    /// decoder's error -- and `swap` counts each as a zero quote. A Uniswap V3 pool that neither
-    /// the static quoter nor a simulated swap can price quotes zero.
+    /// `quoteFallback` reverts with the cause -- the pool's own error, the zero-reserve guard,
+    /// a "pool" the static quoter cannot read, the protocol data decoder's error -- and `swap`
+    /// counts each as a zero quote.
     function testQuoteFallbackRevertsWithTheCause() public {
         TychoFallbackRouter.Swap memory swap_ =
             FallbackSwaps.swap(USDC_ADDR, WETH_ADDR, USDC_IN, BOB);
@@ -672,12 +671,14 @@ contract PropAMMFallbackRouterTest is PropAMMFallbackRouterTestBase {
         address emptyPair = address(new EmptyReservePair());
         address silent = address(new SilentPool());
 
-        assertEq(_quoteFallback(swap_, FallbackSwaps.uniswapV3(reverting)), 0);
+        vm.expectRevert(RevertingPool__Nope.selector);
+        _quoteFallback(swap_, FallbackSwaps.uniswapV3(reverting));
 
         vm.expectRevert(UniswapV2Math__ZeroReserves.selector);
         _quoteFallback(swap_, FallbackSwaps.uniswapV2(emptyPair, 30));
 
-        assertEq(_quoteFallback(swap_, FallbackSwaps.uniswapV3(silent)), 0);
+        vm.expectRevert();
+        _quoteFallback(swap_, FallbackSwaps.uniswapV3(silent));
 
         vm.expectRevert(
             abi.encodeWithSelector(
@@ -1274,31 +1275,14 @@ contract PropAMMFallbackRouterAerodromeTest is
         pamm = new MockPropAMM();
     }
 
-    /// Eden's static quoter decodes `slot0` as seven words. A Slipstreams pool returns six, so
-    /// the static quoter reverts and the router simulates the swap.
+    /// Eden's static quoter decodes `slot0` as seven words. A Slipstreams pool returns six.
     function testUniswapV3QuoteOfSlipstreamsPool() public {
-        TychoFallbackRouter.Swap memory swap_ =
-            FallbackSwaps.swap(BASE_WETH, BASE_USDC, 1 ether, BOB);
         deal(BASE_WETH, address(router), 1 ether);
 
         vm.expectRevert();
-        IUniswapV3StaticQuoter(BASE_STATIC_QUOTER)
-            .quote(
-                SLIPSTREAMS_WETH_USDC_POOL,
-                true,
-                1 ether,
-                TickMath.MIN_SQRT_PRICE + 1
-            );
-
-        uint256 quoted = _quoteFallback(
-            swap_, FallbackSwaps.uniswapV3(SLIPSTREAMS_WETH_USDC_POOL)
-        );
-        assertGt(quoted, 0);
-        assertEq(
-            quoted,
-            _quoteFallback(
-                swap_, FallbackSwaps.slipstreams(SLIPSTREAMS_WETH_USDC_POOL)
-            )
+        _quoteFallback(
+            FallbackSwaps.swap(BASE_WETH, BASE_USDC, 1 ether, BOB),
+            FallbackSwaps.uniswapV3(SLIPSTREAMS_WETH_USDC_POOL)
         );
     }
 

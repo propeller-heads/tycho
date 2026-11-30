@@ -289,7 +289,7 @@ abstract contract TychoFallbackRouter is
             if (address(uniswapV3StaticQuoter) == address(0)) {
                 return _quoteBySimulation(swap_, fallbackSwap);
             }
-            return _quoteUniswapV3(swap_, protocolData, fallbackSwap);
+            return _quoteUniswapV3(swap_, protocolData);
         } else if (protocol == FallbackProtocol.UniswapV4) {
             // Uniswap V4 has no quote function.
             return _quoteBySimulation(swap_, fallbackSwap);
@@ -335,28 +335,23 @@ abstract contract TychoFallbackRouter is
     }
 
     /// @dev Same arguments as `_swapUniswapV3`, priced by the static quoter's own tick walk
-    /// rather than by the pool. Simulates the swap when the static quoter cannot price the pool.
-    function _quoteUniswapV3(
-        Swap calldata swap_,
-        bytes calldata data,
-        bytes calldata fallbackSwap
-    ) internal returns (uint256 amountOut) {
+    /// rather than by the pool.
+    function _quoteUniswapV3(Swap calldata swap_, bytes calldata data)
+        internal
+        view
+        returns (uint256 amountOut)
+    {
         address pool = _decodeUniswapV3(data);
         (bool zeroForOne, uint160 sqrtPriceLimit) = _uniswapV3Params(swap_);
-        try uniswapV3StaticQuoter.quote(
+        (int256 amount0, int256 amount1) = uniswapV3StaticQuoter.quote(
             pool,
             zeroForOne,
             // forge-lint: disable-next-line(unsafe-typecast) Only a hostile token reaches 2^255, and it already controls its own balances; the effect stays on that token.
             int256(swap_.amountIn),
             sqrtPriceLimit
-        ) returns (
-            int256 amount0, int256 amount1
-        ) {
-            // forge-lint: disable-next-line(unsafe-typecast) Exact-input V3 swap math never yields a positive output delta.
-            return uint256(-(zeroForOne ? amount1 : amount0));
-        } catch {
-            return _quoteBySimulation(swap_, fallbackSwap);
-        }
+        );
+        // forge-lint: disable-next-line(unsafe-typecast) Exact-input V3 swap math never yields a positive output delta.
+        return uint256(-(zeroForOne ? amount1 : amount0));
     }
 
     /// @dev The direction and price limit `_quoteUniswapV3` and `_swapUniswapV3` share, so the
