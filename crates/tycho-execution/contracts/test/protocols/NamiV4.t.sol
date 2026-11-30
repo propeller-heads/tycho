@@ -3,6 +3,8 @@ pragma solidity ^0.8.26;
 import "../TychoRouterTestSetup.sol";
 import {AeroClDirectSwapper, AeroClReference} from "./AeroCl.t.sol";
 
+/// The two getters this test reads from Algebra Integral 1.2's `IAlgebraPoolState`
+/// (cryptoalgebra/Algebra, `src/core/contracts/interfaces/pool/IAlgebraPoolState.sol`).
 interface INamiPool {
     function plugin() external view returns (address);
 
@@ -19,58 +21,10 @@ interface INamiPool {
         );
 }
 
+/// A getter of Nami's plugin (`NamiPluginV1Diamond`) for the router its `MevxModule` stores. No
+/// verified source declares it; the call succeeds on the fork block.
 interface INamiPlugin {
     function getMevxRouter() external view returns (address);
-}
-
-/// Swaps directly on a Nami pool and pays from its own balance in the callback: the reference
-/// for what the router must deliver. Algebra's `swap` has Uniswap V3's selector.
-contract NamiDirectSwapper {
-    uint160 constant MIN_SQRT_PRICE_LIMIT = 4295128740;
-    uint160 constant MAX_SQRT_PRICE_LIMIT =
-        1461446703485210103287273052203988822378723970341;
-
-    function swap(address pool, bool zeroToOne, uint256 amountIn)
-        external
-        returns (uint256 amountOut)
-    {
-        (int256 amount0, int256 amount1) = IUniswapV3Pool(pool)
-            .swap(
-                address(this),
-                zeroToOne,
-                // Test amounts are far below int256's maximum.
-                // forge-lint: disable-next-line(unsafe-typecast)
-                int256(amountIn),
-                zeroToOne ? MIN_SQRT_PRICE_LIMIT : MAX_SQRT_PRICE_LIMIT,
-                ""
-            );
-        amountOut = uint256(-(zeroToOne ? amount1 : amount0));
-    }
-
-    function algebraSwapCallback(
-        int256 amount0Delta,
-        int256 amount1Delta,
-        bytes calldata
-    ) external {
-        if (amount0Delta > 0) {
-            // Positive, so the cast is exact.
-            // forge-lint: disable-next-line(unsafe-typecast)
-            uint256 amount = uint256(amount0Delta);
-            require(
-                IERC20(IUniswapV3Pool(msg.sender).token0())
-                    .transfer(msg.sender, amount)
-            );
-        }
-        if (amount1Delta > 0) {
-            // Positive, so the cast is exact.
-            // forge-lint: disable-next-line(unsafe-typecast)
-            uint256 amount = uint256(amount1Delta);
-            require(
-                IERC20(IUniswapV3Pool(msg.sender).token1())
-                    .transfer(msg.sender, amount)
-            );
-        }
-    }
 }
 
 /// Swaps on Nami's live Base WETH/USDC pool (an Algebra Integral pool with the Nami plugin)
@@ -83,6 +37,8 @@ contract TychoRouterForNamiV4Test is TychoRouterTestSetup, AeroClReference {
         0x0E8AF367DbA0c9CB4674D38539eF3465A25a7237;
     /// `beforeSwap` flag of the pool's plugin config.
     uint8 constant BEFORE_SWAP_FLAG = 1;
+    /// The fee (in hundredths of a bip) the plugin sets for this swap at the fork block.
+    uint256 constant PLUGIN_FEE_AT_FORK_BLOCK = 646;
     bytes32 constant SWAP_FEE_TOPIC =
         keccak256("SwapFee(address,uint24,uint24)");
 
@@ -117,7 +73,7 @@ contract TychoRouterForNamiV4Test is TychoRouterTestSetup, AeroClReference {
 
         uint256 amountIn = 0.01 ether;
         uint256 expectedAmountOut =
-            _directNamiSwapOutput(BASE_WETH, true, amountIn);
+            _directSwapOutput(NAMI_WETH_USDC_POOL, BASE_WETH, true, amountIn);
         deal(BASE_WETH, ALICE, amountIn);
         uint256 balanceBefore = IERC20(BASE_USDC).balanceOf(ALICE);
 
@@ -136,7 +92,7 @@ contract TychoRouterForNamiV4Test is TychoRouterTestSetup, AeroClReference {
             IERC20(BASE_USDC).balanceOf(ALICE) - balanceBefore,
             expectedAmountOut
         );
-        assertGt(_pluginOverrideFee(), 0, "the plugin must set the fee");
+        assertEq(_pluginOverrideFee(), PLUGIN_FEE_AT_FORK_BLOCK);
     }
 
     /// cbBTC -> WETH on AERO CL, then WETH -> USDC on Nami: the Nami hop's input is the first
@@ -144,14 +100,11 @@ contract TychoRouterForNamiV4Test is TychoRouterTestSetup, AeroClReference {
     function testSequentialNamiV4Integration() public {
         uint256 amountIn = 0.001e8;
         uint256 snapshot = vm.snapshotState();
-        AeroClDirectSwapper aeroSwapper = new AeroClDirectSwapper();
-        deal(BASE_cbBTC, address(aeroSwapper), amountIn);
-        uint256 wethOut =
-            aeroSwapper.swap(AERO_CL_WETH_CBBTC_POOL, false, amountIn);
-        NamiDirectSwapper namiSwapper = new NamiDirectSwapper();
-        deal(BASE_WETH, address(namiSwapper), wethOut);
+        AeroClDirectSwapper swapper = new AeroClDirectSwapper();
+        deal(BASE_cbBTC, address(swapper), amountIn);
+        uint256 wethOut = swapper.swap(AERO_CL_WETH_CBBTC_POOL, false, amountIn);
         uint256 expectedAmountOut =
-            namiSwapper.swap(NAMI_WETH_USDC_POOL, true, wethOut);
+            swapper.swap(NAMI_WETH_USDC_POOL, true, wethOut);
         vm.revertToState(snapshot);
         deal(BASE_cbBTC, ALICE, amountIn);
         uint256 balanceBefore = IERC20(BASE_USDC).balanceOf(ALICE);
@@ -170,19 +123,6 @@ contract TychoRouterForNamiV4Test is TychoRouterTestSetup, AeroClReference {
             IERC20(BASE_USDC).balanceOf(ALICE) - balanceBefore,
             expectedAmountOut
         );
-    }
-
-    /// What a direct swap on the Nami pool pays out, without changing the fork's state.
-    function _directNamiSwapOutput(
-        address tokenIn,
-        bool zeroToOne,
-        uint256 amountIn
-    ) internal returns (uint256 amountOut) {
-        uint256 snapshot = vm.snapshotState();
-        NamiDirectSwapper swapper = new NamiDirectSwapper();
-        deal(tokenIn, address(swapper), amountIn);
-        amountOut = swapper.swap(NAMI_WETH_USDC_POOL, zeroToOne, amountIn);
-        vm.revertToState(snapshot);
     }
 
     /// The `overrideFee` of the pool's `SwapFee` event in the recorded logs.
