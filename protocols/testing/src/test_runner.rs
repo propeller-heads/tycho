@@ -1649,7 +1649,7 @@ impl TestRunner {
 
         let decoder = protocol_stream_builder.get_decoder();
         initialize_hook_handlers().into_diagnostic()?;
-        initialize_plugin_handlers().into_diagnostic()?;
+        initialize_plugin_handlers();
 
         let state_msgs: HashMap<String, StateSyncMessage<BlockHeader>> = HashMap::from([(
             String::from(protocol_system),
