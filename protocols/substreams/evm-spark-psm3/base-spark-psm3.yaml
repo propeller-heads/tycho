@@ -81,6 +81,7 @@ modules:
         mode: deltas
       - map: map_balance_deltas
       - map: map_absolute_balances
+      - store: store_pocket
     output:
       type: proto:tycho.evm.v1.BlockChanges
 

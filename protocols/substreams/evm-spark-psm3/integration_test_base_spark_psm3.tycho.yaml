@@ -36,6 +36,8 @@ tests:
           chi: "0x0360544526a5928bbf482d63"
           rho: "0x67e16583"
           pocket: "0x1601843c5e9bc251a3272907010afa41fa18347e"
+          # Zero while the pocket is the PSM (Readme.md, Component).
+          usdc_pocket_allowance: "0x00"
         # The test manifest's anchor transaction, the second of block 28017700.
         creation_tx: "0xb16335041c06ad59cb8a0a644c68c4ec10e680e5482d3085d68663319f814ced"
   # The same range stopped before the oracle update at 28017850, so the ladder and the limits run on
@@ -56,4 +58,6 @@ tests:
           chi: "0x035fded471032adc79bd48dc"
           rho: "0x67dd56ff"
           pocket: "0x1601843c5e9bc251a3272907010afa41fa18347e"
+          # Zero while the pocket is the PSM (Readme.md, Component).
+          usdc_pocket_allowance: "0x00"
         creation_tx: "0xb16335041c06ad59cb8a0a644c68c4ec10e680e5482d3085d68663319f814ced"

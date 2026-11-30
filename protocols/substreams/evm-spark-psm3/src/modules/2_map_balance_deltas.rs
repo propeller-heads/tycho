@@ -34,7 +34,7 @@ pub fn map_balance_deltas(
 }
 
 /// The stored pocket of component `id` as an address. Fails when `bytes` is not 20 bytes long.
-fn pocket_address(id: &str, bytes: &[u8]) -> Result<Address> {
+pub(crate) fn pocket_address(id: &str, bytes: &[u8]) -> Result<Address> {
     Address::try_from(bytes).map_err(|_not_an_address| {
         anyhow!("stored pocket of {id} has {} bytes, not 20", bytes.len())
     })
