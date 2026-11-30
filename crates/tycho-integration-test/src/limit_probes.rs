@@ -682,6 +682,7 @@ mod tests {
     use alloy::primitives::U256;
     use tycho_common::Bytes;
     use tycho_simulation::evm::protocol::uniswap_v2::state::UniswapV2State;
+    use tycho_test::execution::encoding::min_amount_out;
 
     use super::*;
 
@@ -971,10 +972,7 @@ mod tests {
         // the receiver all the venue pays; the comparison is still against the quote.
         let no_capture = BigUint::from_bytes_be(&alloy::primitives::U256::MAX.to_be_bytes::<32>());
         assert_eq!(input.solution.expected_amount_out(), &no_capture);
-        assert_eq!(
-            input.solution.min_amount_out(),
-            &(&input.expected_amount_out * 8000u32 / 10_000u32)
-        );
+        assert_eq!(input.solution.min_amount_out(), &min_amount_out(&input.expected_amount_out));
         assert!(input.expected_amount_out < no_capture);
     }
 
