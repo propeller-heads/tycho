@@ -312,6 +312,7 @@ bare address, so no length prefix is needed to find where the fallback starts. T
 | 3 | Curve | `[pool: 20][poolType: 1][i: 1][j: 1]` |
 | 4 | Fluid V1 | `[dex: 20][zero2one: 1]` |
 | 5 | Aerodrome V1 | `[pool: 20]` |
+| 6 | Slipstreams | `[pool: 20]` |
 
 `feeBps` above 30 reverts `TychoFallbackRouter__InvalidUniswapV2Fee`. The fee is per-call here so that one
 protocol byte serves fee-divergent V2 forks; `UniswapV2Executor` takes the same number as a deploy-time immutable and needs one
@@ -322,6 +323,11 @@ one that is today.
 
 Aerodrome V1 is Solidly-style: the pool prices the trade itself through `getAmountOut`, fee and stable curve included,
 so it cannot share byte 0's constant-fee V2 formula and has its own byte.
+
+Slipstreams swaps like Uniswap V3 but always quotes by simulation. Eden's static quoter decodes `slot0()` as Uniswap
+V3's seven words, and Aerodrome Slipstreams, Velodrome Slipstreams and AERO CL pools return six, so byte 1 cannot quote
+them on a chain with a static quoter. No chain lists byte 6 in `SUPPORTED_PROTOCOLS` until its routers are redeployed
+with it; until then those forks still encode as byte 1.
 
 Byte 1 (Uniswap V3) serves every V3-style fork, not just canonical Uniswap V3. A V3 pool pulls its input through a
 callback whose name it picks itself, and forks rename it (`pancakeV3SwapCallback`, `algebraSwapCallback`). The router
@@ -541,7 +547,7 @@ resolve generically: a single `pricelevelstream` config entry serves the whole f
 `fallback:{protocol}` is the same liquidity executed through `PropAMMFallbackRouter` (see "protocol
 fallback" above): any pAMM qualifies, and the solver picks the fallback protocol per swap. It
 resolves the same way (family key `fallback`, `FallbackSwapEncoder`, `PropAMMFallbackExecutor`). The fallback protocol —
-one of Uniswap V2/V3/V4, Curve, Fluid V1 or Aerodrome V1 with its pool parameters — travels as JSON in the
+one of Uniswap V2/V3/V4, Curve, Fluid V1, Aerodrome V1 or Slipstreams with its pool parameters — travels as JSON in the
 swap's `user_data` and is required; the pAMM address comes from the component's `pamm_address`
 static attribute. The public `FallbackProtocol` enum (`swap_encoder::FallbackProtocol`) is the
 list other projects import: `from_protocol_system` maps a Tycho protocol name to the variant it

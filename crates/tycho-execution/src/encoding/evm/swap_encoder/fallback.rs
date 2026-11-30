@@ -42,6 +42,7 @@ pub enum FallbackProtocol {
     Curve,
     FluidV1,
     AerodromeV1,
+    Slipstreams,
 }
 
 /// The fallback protocols each chain's `TychoFallbackRouter` runs. A chain lists a protocol when
@@ -132,7 +133,8 @@ impl FallbackProtocol {
             FallbackProtocol::UniswapV4 |
             FallbackProtocol::Curve |
             FallbackProtocol::FluidV1 |
-            FallbackProtocol::AerodromeV1 => &[],
+            FallbackProtocol::AerodromeV1 |
+            FallbackProtocol::Slipstreams => &[],
         }
     }
 
@@ -258,6 +260,8 @@ pub enum FallbackSwapData {
     FluidV1 { dex: Bytes, zero2one: bool },
     /// An Aerodrome V1 pool.
     AerodromeV1 { pool: Bytes },
+    /// A Slipstreams pool, quoted by simulation.
+    Slipstreams { pool: Bytes },
 }
 
 impl FallbackSwapData {
@@ -275,7 +279,7 @@ impl FallbackSwapData {
                 data.extend_from_slice(bytes_to_address(pair)?.as_slice());
                 data.push(*fee_bps);
             }
-            FallbackSwapData::UniswapV3 { pool } => {
+            FallbackSwapData::UniswapV3 { pool } | FallbackSwapData::Slipstreams { pool } => {
                 data.extend_from_slice(bytes_to_address(pool)?.as_slice());
             }
             FallbackSwapData::UniswapV4 { fee, tick_spacing, hook, hook_data } => {
@@ -562,6 +566,20 @@ mod tests {
 
             assert_eq!(hex_swap, format!("{USDC}{WETH}{PAMM}01{USDC_WETH_USV3}"), "{fork}");
         }
+    }
+
+    /// No chain lists Slipstreams yet, so this encodes the fallback without the chain check.
+    #[test]
+    fn test_encode_slipstreams_fallback_data() {
+        let user_data =
+            format!(r#"{{"fallback_protocol":"slipstreams","pool":"0x{USDC_WETH_USV3}"}}"#);
+
+        let fallback = FallbackSwap::from_user_data(Some(&Bytes::from(user_data.as_bytes())))
+            .unwrap()
+            .encode()
+            .unwrap();
+
+        assert_eq!(encode(fallback), format!("06{USDC_WETH_USV3}"));
     }
 
     #[test]
