@@ -194,58 +194,18 @@ pub fn map_protocol_changes(
             });
         });
 
-    // Pool events. With DCI, the plugin's `beforeSwap` is also registered as an entrypoint
-    // whenever a pool enables it, so the plugin's code and storage (and the pool's) are indexed
-    // for VM simulation. It is registered on `PluginConfig` rather than on `Plugin` because the
-    // plugin's oracle is only initialized once the pool is, and a trace before that reverts.
-    // `setPlugin` resets the config to zero, so a new plugin always gets a `PluginConfig` of its
-    // own. When the trace fails, as for a plugin that refuses swaps until a start time, the
-    // indexer writes `paused = 2` on the pool; the README's `paused` row says what clears it.
-    add_plugin_changes(
+    let stores = PluginStores {
+        pool_plugins: &pool_plugins_store,
+        plugin_beacons: &plugin_beacons_store,
+        beacon_pools: &beacon_pools_store,
+    };
+    add_plugin_changes(&mut transaction_changes, &block, &events.pool_events, &modules, &stores);
+    add_pool_event_changes(
         &mut transaction_changes,
-        &block,
-        &events.pool_events,
-        &modules,
+        events.pool_events,
+        params.dci,
         &pool_plugins_store,
-        &plugin_beacons_store,
-        &beacon_pools_store,
     );
-    let mut registered_entrypoints = HashSet::new();
-
-    for event in events.pool_events {
-        let typ = event.typ.unwrap();
-        let tx = event.transaction.unwrap();
-        let builder = transaction_changes
-            .entry(tx.index)
-            .or_insert_with(|| TransactionChangesBuilder::new(&tx));
-
-        if params.dci {
-            let calls_before_swap = matches!(
-                &typ,
-                Typ::PluginConfig(config) if config.plugin_config & BEFORE_SWAP_FLAG != 0
-            );
-            if calls_before_swap {
-                let plugin = plugin_at(&pool_plugins_store, event.log_ordinal, &event.pool_address);
-                if let Some(plugin) = plugin {
-                    if registered_entrypoints.insert((event.pool_address.clone(), plugin.clone())) {
-                        let (entrypoint, params) =
-                            before_swap_entrypoint(&event.pool_address, plugin);
-                        builder.add_entrypoint(&entrypoint);
-                        builder.add_entrypoint_params(&params);
-                    }
-                }
-            }
-        }
-
-        let attributes = event_to_attributes_updates(typ);
-        if attributes.is_empty() {
-            continue;
-        }
-        builder.add_entity_change(&EntityChanges {
-            component_id: event.pool_address.to_hex(),
-            attributes,
-        });
-    }
 
     BlockChanges {
         block: Some((&block).into()),
@@ -259,6 +219,65 @@ pub fn map_protocol_changes(
     }
 }
 
+/// Adds each pool event's attributes to the block's changes and, when `dci` is set, the
+/// plugin's `beforeSwap` as an entrypoint whenever a pool enables it, so the plugin's code and
+/// storage (and the pool's) are indexed for VM simulation.
+///
+/// The entrypoint is registered on `PluginConfig` rather than on `Plugin` because the plugin's
+/// oracle is only initialized once the pool is, and a trace before that reverts. `setPlugin`
+/// resets the config to zero, so a new plugin always gets a `PluginConfig` of its own. When the
+/// trace fails, as for a plugin that refuses swaps until a start time, the indexer writes
+/// `paused = 2` on the pool; the README's `paused` row says what clears it.
+fn add_pool_event_changes(
+    transaction_changes: &mut HashMap<u64, TransactionChangesBuilder>,
+    pool_events: Vec<PoolEvent>,
+    dci: bool,
+    pool_plugins: &impl StringStore,
+) {
+    let mut registered_entrypoints = HashSet::new();
+    for event in pool_events {
+        let typ = event.typ.unwrap();
+        let tx = event.transaction.unwrap();
+        let builder = transaction_changes
+            .entry(tx.index)
+            .or_insert_with(|| TransactionChangesBuilder::new(&tx));
+
+        let calls_before_swap = matches!(
+            &typ,
+            Typ::PluginConfig(config) if config.plugin_config & BEFORE_SWAP_FLAG != 0
+        );
+        if dci && calls_before_swap {
+            let plugin = plugin_at(pool_plugins, event.log_ordinal, &event.pool_address);
+            if let Some(plugin) = plugin {
+                if registered_entrypoints.insert((event.pool_address.clone(), plugin.clone())) {
+                    let (entrypoint, params) = before_swap_entrypoint(&event.pool_address, plugin);
+                    builder.add_entrypoint(&entrypoint);
+                    builder.add_entrypoint_params(&params);
+                }
+            }
+        }
+
+        let attributes = event_attributes(typ);
+        if attributes.is_empty() {
+            continue;
+        }
+        builder.add_entity_change(&EntityChanges {
+            component_id: event.pool_address.to_hex(),
+            attributes,
+        });
+    }
+}
+
+/// The stores the plugin wiring reads.
+struct PluginStores<'a, S, L> {
+    /// `store_pool_plugins`.
+    pool_plugins: &'a S,
+    /// `store_plugin_beacons`.
+    plugin_beacons: &'a S,
+    /// `store_beacon_pools`.
+    beacon_pools: &'a L,
+}
+
 /// Adds to the block's changes what it changes on the attributes pools carry for their
 /// plugins: what each `Plugin` event of `pool_events` does to its pool, then what
 /// [`followed_plugin_changes`] lists, in the order the block made them. The builder of a
@@ -268,9 +287,7 @@ fn add_plugin_changes(
     block: &eth::Block,
     pool_events: &[PoolEvent],
     modules: &[&PluginModule],
-    pool_plugins: &impl StringStore,
-    plugin_beacons: &impl StringStore,
-    beacon_pools: &impl ListStore,
+    stores: &PluginStores<impl StringStore, impl ListStore>,
 ) {
     // The transactions in which a pool names a plugin they created, whose writes are emitted
     // as creations.
@@ -288,8 +305,7 @@ fn add_plugin_changes(
             &named.plugin,
             event.log_ordinal,
             modules,
-            pool_plugins,
-            plugin_beacons,
+            stores,
         ) else {
             continue;
         };
@@ -302,14 +318,7 @@ fn add_plugin_changes(
         apply_naming_change(builder, &event.pool_address.to_hex(), change);
     }
 
-    let later_changes = followed_plugin_changes(
-        block,
-        modules,
-        &namings,
-        pool_plugins,
-        plugin_beacons,
-        beacon_pools,
-    );
+    let later_changes = followed_plugin_changes(block, modules, &namings, stores);
     for change in later_changes
         .into_iter()
         .sorted_by_key(|change| change.ordinal)
@@ -344,10 +353,9 @@ fn followed_plugin_changes<'a>(
     block: &'a eth::Block,
     modules: &[&PluginModule],
     namings: &HashSet<(u32, Vec<u8>)>,
-    pool_plugins: &impl StringStore,
-    plugin_beacons: &impl StringStore,
-    beacon_pools: &impl ListStore,
+    stores: &PluginStores<impl StringStore, impl ListStore>,
 ) -> Vec<PluginChange<'a>> {
+    let PluginStores { pool_plugins, plugin_beacons, beacon_pools } = *stores;
     let mut changes = Vec::new();
 
     // Module configuration a pool's plugin wrote after it was named. The slot filter comes
@@ -525,9 +533,9 @@ fn naming_change(
     named: &[u8],
     ordinal: u64,
     modules: &[&PluginModule],
-    pool_plugins: &impl StringStore,
-    plugin_beacons: &impl StringStore,
+    stores: &PluginStores<impl StringStore, impl ListStore>,
 ) -> Option<NamingChange> {
+    let PluginStores { pool_plugins, plugin_beacons, .. } = *stores;
     let before = ordinal.saturating_sub(1);
     let PluginSwitch { old: old_plugin, new: new_plugin } =
         plugin_switch(pool_plugins, ordinal, pool, named)?;
@@ -649,12 +657,12 @@ fn tick_change_type(gross: &BigInt, gross_delta: &BigInt) -> ChangeType {
     }
 }
 
-fn update_attribute(name: &str, value: Vec<u8>) -> Attribute {
+fn update(name: &str, value: Vec<u8>) -> Attribute {
     Attribute { name: name.to_string(), value, change: ChangeType::Update.into() }
 }
 
-fn event_to_attributes_updates(ty: Typ) -> Vec<Attribute> {
-    let update = update_attribute;
+/// The attributes a pool event sets on its pool.
+fn event_attributes(ty: Typ) -> Vec<Attribute> {
     match ty {
         Typ::Initialize(init) => vec![
             update("sqrt_price_x96", init.sqrt_price),
@@ -1024,15 +1032,12 @@ mod tests {
             self.beacon_pools.block = beacon_pool_writes(&block, &self.pool_plugins);
 
             let mut builders = HashMap::new();
-            add_plugin_changes(
-                &mut builders,
-                &block,
-                &events.pool_events,
-                &modules,
-                &self.pool_plugins,
-                &self.plugin_beacons,
-                &self.beacon_pools,
-            );
+            let stores = PluginStores {
+                pool_plugins: &self.pool_plugins,
+                plugin_beacons: &self.plugin_beacons,
+                beacon_pools: &self.beacon_pools,
+            };
+            add_plugin_changes(&mut builders, &block, &events.pool_events, &modules, &stores);
 
             for (_, builder) in builders
                 .into_iter()
@@ -1443,14 +1448,13 @@ mod tests {
         use crate::pb::algebra::integral::v1::events::pool_event;
 
         let attributes =
-            event_to_attributes_updates(Typ::Plugin(pool_event::Plugin { plugin: vec![0xAA; 20] }));
+            event_attributes(Typ::Plugin(pool_event::Plugin { plugin: vec![0xAA; 20] }));
         assert_eq!(attributes.len(), 1);
         assert_eq!(attributes[0].name, "plugin");
         assert_eq!(attributes[0].value, vec![0xAA; 20]);
 
-        let attributes = event_to_attributes_updates(Typ::PluginConfig(pool_event::PluginConfig {
-            plugin_config: 195,
-        }));
+        let attributes =
+            event_attributes(Typ::PluginConfig(pool_event::PluginConfig { plugin_config: 195 }));
         assert_eq!(attributes[0].name, "plugin_config");
         assert_eq!(attributes[0].value, vec![195]);
     }
