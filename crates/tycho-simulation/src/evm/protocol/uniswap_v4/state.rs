@@ -1018,8 +1018,8 @@ impl ProtocolSim for UniswapV4State {
             }
         }
 
-        // A hook run in the VM reads and writes the pool in the PoolManager's storage, so the swap
-        // starts from the pool its beforeSwap leaves.
+        // A hook run in the VM reads and writes the pool in the PoolManager's storage: the swap
+        // starts from the pool its beforeSwap leaves, its afterSwap sees the pool the swap leaves.
         let manager_and_pool_slot = self.hook.as_ref().and_then(|hook| {
             if !hook.has_permission(HookOptions::BeforeSwap) &&
                 !hook.has_permission(HookOptions::AfterSwap)
@@ -1046,6 +1046,8 @@ impl ProtocolSim for UniswapV4State {
             .map(|_| SwapFeeAccrual::default());
         let result =
             pool.swap(zero_for_one, amount_to_swap, None, lp_fee_override, fee_accrual.as_mut())?;
+        let mut new_state =
+            pool.clone_post_swap(result.sqrt_price, result.tick.clone(), result.liquidity);
 
         let mut swap_delta = BalanceDelta::from_swap_result(
             result.amount_specified - result.amount_remaining,
@@ -1077,8 +1079,12 @@ impl ProtocolSim for UniswapV4State {
                 // As for beforeSwap: a hook that refuses this swap, such as one that runs out of
                 // gas on a large amount, reports `InvalidInput`; only a failure to simulate the
                 // hook is fatal.
-                let after_swap_result = hook
-                    .after_swap(after_swap_params, storage_overwrites, transient_storage)
+                let (after_swap_result, writes) = hook
+                    .after_swap_with_writes(
+                        after_swap_params,
+                        &mut storage_overwrites,
+                        transient_storage,
+                    )
                     .map_err(|e| match e {
                         SimulationError::InvalidInput(..) => e,
                         e @ (SimulationError::FatalError(_) |
@@ -1086,6 +1092,13 @@ impl ProtocolSim for UniswapV4State {
                             format!("AfterSwap hook simulation failed: {e:?}"),
                         ),
                     })?;
+                if let Some((manager, pool_slot)) = manager_and_pool_slot {
+                    if let Some(state) =
+                        new_state.with_pool_writes(pool_slot, writes.get(&manager))?
+                    {
+                        new_state = state;
+                    }
+                }
                 after_swap_gas = after_swap_result.gas_estimate;
                 // Hooks.sol calls afterSwap whenever AFTER_SWAP_FLAG is set, but only parses the
                 // returned delta when AFTER_SWAP_RETURNS_DELTA_FLAG is set too. Without that
@@ -1116,7 +1129,6 @@ impl ProtocolSim for UniswapV4State {
         };
 
         trace!(?amount_in, ?token_in, ?token_out, ?zero_for_one, ?result, "V4 SWAP");
-        let new_state = pool.clone_post_swap(result.sqrt_price, result.tick, result.liquidity);
 
         // Add hook gas costs to baseline swap cost.
         // before_swap_gas / after_swap_gas capture the hook contract's internal

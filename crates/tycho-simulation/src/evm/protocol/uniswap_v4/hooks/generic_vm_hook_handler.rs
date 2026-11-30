@@ -325,9 +325,23 @@ where
     fn after_swap(
         &self,
         params: AfterSwapParameters,
-        overwrites: Option<HashMap<Address, HashMap<U256, U256>>>,
+        mut overwrites: Option<HashMap<Address, HashMap<U256, U256>>>,
         transient_storage: Option<HashMap<Address, HashMap<U256, U256>>>,
     ) -> Result<WithGasEstimate<AfterSwapDelta>, SimulationError> {
+        Ok(self
+            .after_swap_with_writes(params, &mut overwrites, transient_storage)?
+            .0)
+    }
+
+    fn after_swap_with_writes(
+        &self,
+        params: AfterSwapParameters,
+        overwrites: &mut Option<HashMap<Address, HashMap<U256, U256>>>,
+        transient_storage: Option<HashMap<Address, HashMap<U256, U256>>>,
+    ) -> Result<
+        (WithGasEstimate<AfterSwapDelta>, HashMap<Address, HashMap<U256, U256>>),
+        SimulationError,
+    > {
         let pending_overrides = self.pending_overrides.as_deref();
         let mut transient_storage_params = self.unlock_pool_manager();
         // What beforeSwap left holds the unlock flag too, so replacing the PoolManager map keeps
@@ -344,10 +358,11 @@ where
             })?,
             self.address,
         );
-        let mut overwrites =
-            over_pending_storage(pending_overrides, overwrites.unwrap_or_default());
+        let storage =
+            over_pending_storage(pending_overrides, overwrites.take().unwrap_or_default());
+        let overwrites = overwrites.insert(storage);
         self.store_pool_state_after_swap(
-            &mut overwrites,
+            overwrites,
             keccak256(alloy::sol_types::SolValue::abi_encode(&pool_key)),
             &params,
         )?;
@@ -367,7 +382,7 @@ where
         let res = self.contract.call(
             selector,
             args,
-            Some(overwrites),
+            Some(overwrites.clone()),
             Some(self.pool_manager),
             U256::from(0u64),
             Some(transient_storage_params),
@@ -379,12 +394,21 @@ where
             SimulationError::FatalError(format!("Failed to decode before swap return value: {e:?}"))
         })?;
 
-        Ok(WithGasEstimate {
-            gas_estimate: res.simulation_result.gas_used,
-            result: I128::try_from(decoded.delta).map_err(|e| {
-                SimulationError::FatalError(format!("Failed to convert delta: {e:?}"))
-            })?,
-        })
+        let writes = res
+            .simulation_result
+            .state_updates
+            .into_iter()
+            .filter_map(|(address, update)| Some((address, update.storage?)))
+            .collect();
+        Ok((
+            WithGasEstimate {
+                gas_estimate: res.simulation_result.gas_used,
+                result: I128::try_from(decoded.delta).map_err(|e| {
+                    SimulationError::FatalError(format!("Failed to convert delta: {e:?}"))
+                })?,
+            },
+            writes,
+        ))
     }
 
     fn fee(&self, _context: &UniswapV4State, _params: SwapParams) -> Result<f64, SimulationError> {
