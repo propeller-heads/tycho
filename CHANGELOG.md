@@ -1,3 +1,12 @@
+## [0.545.1](https://github.com/propeller-heads/tycho/compare/0.545.0...0.545.1) (2026-11-30)
+
+
+### Bug Fixes
+
+* **tycho-simulation:** quote nothing on a paused Fluid pool ([9d6e850](https://github.com/propeller-heads/tycho/commit/9d6e85090bb0972aef030916bab80f73142b5383))
+* **tycho-simulation:** report a paused Fluid pool as a recoverable error ([2be3296](https://github.com/propeller-heads/tycho/commit/2be329680e3e3b0d0cd8ec9ab3fdea76ba324ef0))
+* **tycho-simulation:** report a paused Montra pool as a recoverable error ([0c24823](https://github.com/propeller-heads/tycho/commit/0c248235972a945e73c97eb7515a6ab400720799))
+
 ## [0.545.0](https://github.com/propeller-heads/tycho/compare/0.544.2...0.545.0) (2026-11-30)
 
 
