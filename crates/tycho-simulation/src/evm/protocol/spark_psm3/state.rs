@@ -149,33 +149,49 @@ impl Direction {
         self.assets().1
     }
 
-    /// The gas of a routed `PSM3.swapExactIn` in this direction: the larger of the two figures
-    /// `SparkPsm3Gas.t.sol` (crates/tycho-execution/contracts/test/protocols) asserts for it,
-    /// measured on forks of Base (block 62711900) and Arbitrum (block 527845000); update both
-    /// together. In the swap's own transaction, a probe contract holding 1000 units of the input
-    /// reads the input token's balance of itself and the output token's balance of a receiver that
-    /// already holds some, and approves the PSM for exactly the input, as a route does before the
-    /// executor's call (`TransferManager._approveIfNeeded`). The figure is the gas between
-    /// `gasleft()` before and after the PSM call, so it includes the call's cold access to the PSM
-    /// but not the approval, which the router's gas estimate charges separately. The chains differ
-    /// by at most 738 gas per direction.
+    /// The gas charged for a routed `PSM3.swapExactIn` in this direction: the larger of the probe's
+    /// figures and the largest swap observed on chain, plus 5%, rounded up to the next 100. The
+    /// headroom keeps the figure above every swap observed; a fresh receiver (a zero balance of the
+    /// token out) and accounts the transaction has not touched yet make real swaps cost more than
+    /// the probe.
     ///
-    /// Against Base swaps, compared with the Base figures: two routed swaps spent 37,239 (USDS ->
-    /// USDC) and 49,106 (USDC -> sUSDS) gas inside the PSM frame. With the call's 2,600 cold access
-    /// added, they are 556 and 4,456 gas above the figures (39,283 and 47,250); a cold allowance
-    /// slot, where the caller approved in an earlier transaction, would account for up to about
-    /// 5,000 of that, but those traces were not broken down. One sUSDS -> USDS route that approved
-    /// the PSM in the same transaction (tx 0x4a4c9093…c684582e, Base 28017722) spent 28,930, 11,587
-    /// below its figure (43,117) less the cold access; that trace was not broken down either.
-    /// Re-measure when the PSM, the oracle or a token changes.
+    /// The probe is `SparkPsm3Gas.t.sol` (crates/tycho-execution/contracts/test/protocols), on
+    /// forks of Base (block 62711900) and Arbitrum (block 527845000). In the swap's own
+    /// transaction, a probe contract holding 1000 units of the input reads the input token's
+    /// balance of itself and the output token's balance of a receiver that already holds some, and
+    /// approves the PSM for exactly the input, as a route does before the executor's call
+    /// (`TransferManager._approveIfNeeded`). Its figure is the gas between `gasleft()` before and
+    /// after the PSM call, so it includes the call's cold access to the PSM but not the approval,
+    /// which the router's gas estimate charges separately.
+    ///
+    /// The observed swaps are the latest `swapExactIn` calls to each PSM, up to about 20 per
+    /// direction, in Base blocks 61249311-64249310 and Arbitrum blocks 526844509-528844508: the gas
+    /// of the PSM call frame (`debug_traceTransaction`, `callTracer`), plus 2,600 where the
+    /// transaction had not called the PSM before. Per direction (probe Base / Arbitrum; observed
+    /// maximum, its chain and transaction):
+    /// - USDC -> USDS: 37,461 / 37,417; 60,416, Base
+    ///   0x0f1050cf1af6f335fcae24712661ff5b4e2cc1be2cf1eb71542e471071bd963a.
+    /// - USDS -> USDC: 39,283 / 39,235; 64,190, Arbitrum
+    ///   0x295d9924a22c21af06f4555bc5b2fe87c18b462b06444d8a2ed2321a40bcbe2b.
+    /// - USDC -> sUSDS: 47,250 / 47,988; 75,630, Arbitrum
+    ///   0x3ff440be460f8ac623b9c8b08d6d56b8faae813783264af9b0ce5e8d2aa42753.
+    /// - sUSDS -> USDC: 49,072 / 49,806; 88,273, Arbitrum
+    ///   0xfdbd914eedfa3967fdc2c39536b3d3937957838424b839374c44a092a6dbfa3d.
+    /// - USDS -> sUSDS: 43,058 / 43,780; 97,394, Arbitrum
+    ///   0x12bd8c2247020bae9b4f36fe7e07691eab1241f04292f2aa7eba804dc81f7563.
+    /// - sUSDS -> USDS: 43,117 / 43,839; 96,894, Arbitrum
+    ///   0x0d85ba615886775a999be6345354141ddb52cf94334c6d2a76b69b05cf70a4f3.
+    ///
+    /// Update the figures with the probe's when the PSM, the oracle or a token changes, and
+    /// re-sample the swaps.
     fn gas(self) -> u64 {
         match self {
-            Self::UsdcToUsds => 37_461,
-            Self::UsdsToUsdc => 39_283,
-            Self::UsdcToSusds => 47_988,
-            Self::SusdsToUsdc => 49_806,
-            Self::UsdsToSusds => 43_780,
-            Self::SusdsToUsds => 43_839,
+            Self::UsdcToUsds => 63_500,
+            Self::UsdsToUsdc => 67_400,
+            Self::UsdcToSusds => 79_500,
+            Self::SusdsToUsdc => 92_700,
+            Self::UsdsToSusds => 102_300,
+            Self::SusdsToUsds => 101_800,
         }
     }
 }
@@ -1627,8 +1643,8 @@ mod tests {
         assert_eq!(new_state.usdc.balance, state.usdc.balance + U256::from(1_350_864_900u64));
         assert_eq!(new_state.susds.balance, state.susds.balance - biguint_to_u256(&result.amount));
         assert_eq!(new_state.usds.balance, state.usds.balance);
-        // SparkPsm3Gas.t.sol's Arbitrum figure, the larger of the two chains'.
-        assert_eq!(result.gas, BigUint::from(47_988u64));
+        // The observed maximum, 75,630 (Arbitrum), plus 5%, rounded up to the next 100.
+        assert_eq!(result.gas, BigUint::from(79_500u64));
     }
 
     /// Two sUSDS -> USDC swaps at the limit, the second on the state the first returns: the first
