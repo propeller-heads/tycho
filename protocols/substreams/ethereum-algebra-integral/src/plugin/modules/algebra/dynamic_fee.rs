@@ -13,7 +13,7 @@ use crate::plugin::{modules::PluginModule, storage::StorageField};
 const FEE_CONFIG_SLOT: [u8; 32] =
     hex!("fbbf1a562c70d290e080160018965a1e5db682cf55e666eca8f391a4ceef9a00");
 
-pub const MODULE: PluginModule = PluginModule {
+pub(crate) const MODULE: PluginModule = PluginModule {
     name: "dynamic_fee",
     fields: &[
         // uint16 at ALPHA1_OFFSET = 0 bits.

@@ -27,30 +27,30 @@ use crate::{
 };
 
 /// Store key of the beacon (hex) a plugin is bound to.
-pub fn plugin_beacon_key(plugin: &[u8]) -> String {
+pub(crate) fn plugin_beacon_key(plugin: &[u8]) -> String {
     format!("beacon_of:{}", hex::encode(plugin))
 }
 
 /// Store key present for every beacon some pool's plugin has been bound to.
-pub fn tracked_beacon_key(beacon: &[u8]) -> String {
+pub(crate) fn tracked_beacon_key(beacon: &[u8]) -> String {
     format!("beacon:{}", hex::encode(beacon))
 }
 
 /// Store key of the plugin (hex) whose attributes a pool carries: the plugin the pool names,
 /// when the transaction that named it also created it. Empty when the pool names no plugin, or
 /// one created earlier, whose configuration is not known and whose pool is paused.
-pub fn followed_plugin_key(pool: &[u8]) -> String {
+pub(crate) fn followed_plugin_key(pool: &[u8]) -> String {
     format!("followed:{}", hex::encode(pool))
 }
 
 /// Store key saying whether the pool that carries a plugin's attributes has its `plugin_impl`:
 /// `1` when the implementation the plugin runs was last seen in a trace, empty otherwise.
-pub fn known_implementation_key(plugin: &[u8]) -> String {
+pub(crate) fn known_implementation_key(plugin: &[u8]) -> String {
     format!("impl:{}", hex::encode(plugin))
 }
 
 /// The plugin whose attributes `pool` carries after every write of the block up to `ordinal`.
-pub fn followed_plugin_at(
+pub(crate) fn followed_plugin_at(
     plugin_beacons: &impl StringStore,
     ordinal: u64,
     pool: &[u8],
@@ -60,7 +60,7 @@ pub fn followed_plugin_at(
 
 /// Whether the pool carrying `plugin`'s attributes has a `plugin_impl` after every write of the
 /// block up to `ordinal`.
-pub fn implementation_known_at(
+pub(crate) fn implementation_known_at(
     plugin_beacons: &impl StringStore,
     ordinal: u64,
     plugin: &[u8],
@@ -88,20 +88,23 @@ fn beacon_pools_key(beacon: &[u8], pool: &[u8]) -> String {
 
 /// Every key the pools of `beacon` may be listed under: one per first byte of a pool address. A
 /// store value is bounded, and one beacon can serve every pool of a DEX.
-pub fn beacon_pools_keys(beacon: &[u8]) -> impl Iterator<Item = String> + '_ {
+pub(crate) fn beacon_pools_keys(beacon: &[u8]) -> impl Iterator<Item = String> + '_ {
     (0..=u8::MAX).map(move |shard| beacon_pools_shard_key(beacon, shard))
 }
 
 /// A pool's plugin logging the beacon it is bound to.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BeaconBinding {
-    pub pool: Vec<u8>,
-    pub plugin: Vec<u8>,
-    pub beacon: Vec<u8>,
+pub(crate) struct BeaconBinding {
+    /// Address of the pool that names the plugin at the end of the block.
+    pub(crate) pool: Vec<u8>,
+    /// Address of the plugin that logged `BeaconUpgraded`.
+    pub(crate) plugin: Vec<u8>,
+    /// Address of the beacon the log names.
+    pub(crate) beacon: Vec<u8>,
     /// Ordinal of the `BeaconUpgraded` log.
-    pub ordinal: u64,
+    pub(crate) ordinal: u64,
     /// Index of the transaction that logged it.
-    pub tx_index: u32,
+    pub(crate) tx_index: u32,
 }
 
 /// The `BeaconUpgraded` logs of the block that come from a pool's current plugin.
@@ -109,7 +112,7 @@ pub struct BeaconBinding {
 /// A plugin resolves to its pool through the store's value at the end of the block: the proxy
 /// logs its beacon in its constructor, before the pool's `Plugin` event names it. A proxy that
 /// no pool names by the end of the block is not a plugin this package follows.
-pub fn beacon_bindings(
+pub(crate) fn beacon_bindings(
     block: &eth::Block,
     pool_plugins_store: &impl StringStore,
 ) -> Vec<BeaconBinding> {
@@ -137,7 +140,7 @@ pub fn beacon_bindings(
 }
 
 /// The trace of the block's transaction at `index`, if the block has one.
-pub fn trace_at(block: &eth::Block, index: u64) -> Option<&eth::TransactionTrace> {
+pub(crate) fn trace_at(block: &eth::Block, index: u64) -> Option<&eth::TransactionTrace> {
     block
         .transaction_traces
         .iter()
@@ -155,7 +158,7 @@ pub fn trace_at(block: &eth::Block, index: u64) -> Option<&eth::TransactionTrace
 ///
 /// `map_protocol_changes` emits the attributes. It does not decide again whether a pool follows
 /// the plugin it names: it reads [`followed_plugin_key`] after the `Plugin` event.
-pub fn plugin_beacon_writes(
+pub(crate) fn plugin_beacon_writes(
     block: &eth::Block,
     events: &Events,
     pool_plugins_store: &impl StringStore,
@@ -237,7 +240,7 @@ pub fn store_plugin_beacons(
 }
 
 /// A store of string lists as the pool modules read it. Unit tests implement it over a map.
-pub trait ListStore {
+pub(crate) trait ListStore {
     /// The list under `key` after every append of the block up to `ordinal`.
     fn list_at(&self, ordinal: u64, key: &str) -> Vec<String>;
 }
@@ -251,7 +254,7 @@ impl ListStore for StoreGetArray<String> {
 
 /// What the block appends to `store_beacon_pools`: each pool (hex) whose plugin logs a beacon,
 /// under that beacon's shard key.
-pub fn beacon_pool_writes(
+pub(crate) fn beacon_pool_writes(
     block: &eth::Block,
     pool_plugins_store: &impl StringStore,
 ) -> Vec<StoreWrite> {

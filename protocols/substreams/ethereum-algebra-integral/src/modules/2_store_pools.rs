@@ -4,7 +4,7 @@ use tycho_substreams::models::BlockEntityChanges;
 use crate::pb::algebra::integral::v1::Pool;
 
 /// The key of a pool in every store keyed by pool: its address in lowercase hex, without `0x`.
-pub fn pool_key(pool: &[u8]) -> String {
+pub(crate) fn pool_key(pool: &[u8]) -> String {
     hex::encode(pool)
 }
 

@@ -18,20 +18,20 @@ use crate::{
 
 /// A beacon re-pointed to a new implementation.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BeaconUpgrade {
+pub(crate) struct BeaconUpgrade {
     /// Address of the beacon that logged `Upgraded`.
-    pub beacon: Vec<u8>,
+    pub(crate) beacon: Vec<u8>,
     /// Address of the implementation it names from then on.
-    pub implementation: Vec<u8>,
+    pub(crate) implementation: Vec<u8>,
     /// Ordinal of the `Upgraded` log.
-    pub ordinal: u64,
+    pub(crate) ordinal: u64,
 }
 
 /// The implementation `plugin` read in `trx` from the beacon it was bound to there.
 ///
 /// `None` when `plugin` was not bound to a beacon in `trx`: it logged no `BeaconUpgraded`, or
 /// never read its beacon's implementation.
-pub fn plugin_implementation(trx: &TransactionTrace, plugin: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn plugin_implementation(trx: &TransactionTrace, plugin: &[u8]) -> Option<Vec<u8>> {
     let mut beacon = None;
     for call in live_calls(trx) {
         for log in &call.logs {
@@ -65,7 +65,7 @@ pub fn plugin_implementation(trx: &TransactionTrace, plugin: &[u8]) -> Option<Ve
 ///
 /// Proxies of every kind log this event, so the caller keeps only the upgrades of beacons it
 /// tracks.
-pub fn beacon_upgrades(trx: &TransactionTrace) -> Vec<BeaconUpgrade> {
+pub(crate) fn beacon_upgrades(trx: &TransactionTrace) -> Vec<BeaconUpgrade> {
     let mut upgrades = Vec::new();
     for call in live_calls(trx) {
         for log in &call.logs {

@@ -5,7 +5,7 @@
 /// The attribute's value is the field's bytes: big-endian and exactly as wide as the field, with
 /// signed fields in two's complement at that width.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct StorageField {
+pub(crate) struct StorageField {
     name: &'static str,
     slot: [u8; 32],
     offset: usize,
@@ -20,17 +20,22 @@ impl StorageField {
     ///
     /// For a field that is empty or does not fit in a word: at compile time in a const, as in
     /// the module tables, and at run time otherwise.
-    pub const fn new(name: &'static str, slot: [u8; 32], offset: usize, width: usize) -> Self {
+    pub(crate) const fn new(
+        name: &'static str,
+        slot: [u8; 32],
+        offset: usize,
+        width: usize,
+    ) -> Self {
         assert!(width > 0, "a storage field is at least one byte wide");
         assert!(offset + width <= 32, "a storage field ends inside its word");
         Self { name, slot, offset, width }
     }
 
-    pub const fn name(&self) -> &'static str {
+    pub(crate) const fn name(&self) -> &'static str {
         self.name
     }
 
-    pub const fn slot(&self) -> &[u8; 32] {
+    pub(crate) const fn slot(&self) -> &[u8; 32] {
         &self.slot
     }
 
@@ -81,7 +86,10 @@ mod tests {
 
     #[rstest]
     #[case::full(&WORD, WORD)]
-    #[case::short(&hex!("01f4"), hex!("00000000000000000000000000000000000000000000000000000000000001f4"))]
+    #[case::short(
+        &hex!("01f4"),
+        hex!("00000000000000000000000000000000000000000000000000000000000001f4")
+    )]
     #[case::empty(&[], [0u8; 32])]
     fn word_pads_on_the_high_end(#[case] value: &[u8], #[case] expected: [u8; 32]) {
         assert_eq!(word(value), expected);

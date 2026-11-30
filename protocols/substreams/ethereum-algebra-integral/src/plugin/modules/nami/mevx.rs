@@ -11,7 +11,7 @@ use crate::plugin::{modules::PluginModule, storage::StorageField};
 const ROUTER_SLOT: [u8; 32] =
     hex!("0265d00335a0dde512278a67fe4cbfe91190506046edc3e7f5f678ec695c6500");
 
-pub const MODULE: PluginModule =
+pub(crate) const MODULE: PluginModule =
     PluginModule { name: "mevx", fields: &[StorageField::new("mevx/router", ROUTER_SLOT, 0, 20)] };
 
 #[cfg(test)]

@@ -54,7 +54,10 @@ fn attribute(field: &StorageField, word: &[u8; 32], change: ChangeType) -> Attri
 ///
 /// For a plugin created in an earlier transaction the zeros would be a guess; see
 /// [`crate::plugin::changes::named_plugin_attributes`].
-pub fn creation_attributes(writes: &[&StorageChange], modules: &[&PluginModule]) -> Vec<Attribute> {
+pub(crate) fn creation_attributes(
+    writes: &[&StorageChange],
+    modules: &[&PluginModule],
+) -> Vec<Attribute> {
     const UNTOUCHED: [u8; 32] = [0; 32];
     let changes = slot_changes(writes);
     let mut attributes = Vec::new();
@@ -75,7 +78,10 @@ pub fn creation_attributes(writes: &[&StorageChange], modules: &[&PluginModule])
 /// `writes` are as for [`creation_attributes`]. Only fields of `modules` whose bytes changed are
 /// emitted, in write order. A slot written several times counts once, from its first old value
 /// to its last new one. Slots none of `modules` lists emit nothing.
-pub fn update_attributes(writes: &[&StorageChange], modules: &[&PluginModule]) -> Vec<Attribute> {
+pub(crate) fn update_attributes(
+    writes: &[&StorageChange],
+    modules: &[&PluginModule],
+) -> Vec<Attribute> {
     let mut attributes = Vec::new();
     for change in slot_changes(writes) {
         for module in modules {

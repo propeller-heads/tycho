@@ -11,7 +11,7 @@ use crate::plugin::{modules::PluginModule, storage::StorageField};
 const INCENTIVE_SLOT: [u8; 32] =
     hex!("defe014d06c76a87f6a6efbd410e650d6bcbb85e816546b55f626b436c8a1000");
 
-pub const MODULE: PluginModule = PluginModule {
+pub(crate) const MODULE: PluginModule = PluginModule {
     name: "farming",
     fields: &[StorageField::new("farming/incentive", INCENTIVE_SLOT, 0, 20)],
 };

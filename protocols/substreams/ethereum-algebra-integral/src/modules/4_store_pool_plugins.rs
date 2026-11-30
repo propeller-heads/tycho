@@ -7,12 +7,12 @@ use crate::{
 
 /// Store key of the reverse lookup, plugin address to pool address (both hex). Every deployed
 /// plugin serves one pool; a plugin shared by pools would need a list here.
-pub fn plugin_pool_key(plugin: &[u8]) -> String {
+pub(crate) fn plugin_pool_key(plugin: &[u8]) -> String {
     format!("pool_of:{}", hex::encode(plugin))
 }
 
 /// A string store as the pool modules read it. Unit tests implement it over a map.
-pub trait StringStore {
+pub(crate) trait StringStore {
     /// The value of `key` after every write of the block up to `ordinal`.
     fn value_at(&self, ordinal: u64, key: &str) -> Option<String>;
 }
@@ -25,10 +25,11 @@ impl StringStore for StoreGetString {
 
 /// A write to a string store.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StoreWrite {
-    pub ordinal: u64,
-    pub key: String,
-    pub value: String,
+pub(crate) struct StoreWrite {
+    /// Ordinal of the log or event the write comes from.
+    pub(crate) ordinal: u64,
+    pub(crate) key: String,
+    pub(crate) value: String,
 }
 
 /// The address `value`, which this package stored under `key` (or under one of the keys `key`
@@ -38,7 +39,7 @@ pub struct StoreWrite {
 ///
 /// When `value` is not hex. The package stores addresses with `hex::encode` only, so its own
 /// data is broken and nothing it derives from the store can be trusted.
-pub fn stored_address(key: &str, value: &str) -> Vec<u8> {
+pub(crate) fn stored_address(key: &str, value: &str) -> Vec<u8> {
     hex::decode(value).unwrap_or_else(|error| {
         panic!("store value {value:?} under {key} is not hex, but the package writes hex: {error}")
     })
@@ -54,17 +55,25 @@ fn some_plugin(address: Vec<u8>) -> Option<Vec<u8>> {
 
 /// The plugin address under `key` after every write of the block up to `ordinal`, or `None`
 /// when the store has no entry, or an empty or zero address, there.
-pub fn plugin_value_at(store: &impl StringStore, ordinal: u64, key: &str) -> Option<Vec<u8>> {
+pub(crate) fn plugin_value_at(
+    store: &impl StringStore,
+    ordinal: u64,
+    key: &str,
+) -> Option<Vec<u8>> {
     some_plugin(stored_address(key, &store.value_at(ordinal, key)?))
 }
 
 /// The plugin `pool` names after every event of the block up to `ordinal`, if any.
-pub fn plugin_at(pool_plugins: &impl StringStore, ordinal: u64, pool: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn plugin_at(
+    pool_plugins: &impl StringStore,
+    ordinal: u64,
+    pool: &[u8],
+) -> Option<Vec<u8>> {
     plugin_value_at(pool_plugins, ordinal, &pool_key(pool))
 }
 
 /// The pool whose plugin is `plugin` after every event of the block up to `ordinal`, if any.
-pub fn current_pool_of(
+pub(crate) fn current_pool_of(
     pool_plugins: &impl StringStore,
     plugin: &[u8],
     ordinal: u64,
@@ -76,17 +85,17 @@ pub fn current_pool_of(
 
 /// A `Plugin` event that changes the plugin a pool names.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PluginSwitch {
+pub(crate) struct PluginSwitch {
     /// The plugin the pool named before the event, if any.
-    pub old: Option<Vec<u8>>,
+    pub(crate) old: Option<Vec<u8>>,
     /// The plugin it names from the event on, if any.
-    pub new: Option<Vec<u8>>,
+    pub(crate) new: Option<Vec<u8>>,
 }
 
 /// What the `Plugin` event at `ordinal`, naming `named`, changes on `pool`, or `None` when it
 /// names the plugin the pool already names. The one place that decides whether such an event
 /// changes anything the pool carries.
-pub fn plugin_switch(
+pub(crate) fn plugin_switch(
     pool_plugins: &impl StringStore,
     ordinal: u64,
     pool: &[u8],
@@ -99,7 +108,7 @@ pub fn plugin_switch(
 
 /// What the block's events write: each pool's current plugin address (hex), under
 /// [`pool_key`], and the reverse, under [`plugin_pool_key`].
-pub fn pool_plugin_writes(events: &Events) -> Vec<StoreWrite> {
+pub(crate) fn pool_plugin_writes(events: &Events) -> Vec<StoreWrite> {
     let mut writes = Vec::new();
     for event in &events.pool_events {
         let Some(Typ::Plugin(plugin)) = &event.typ else {

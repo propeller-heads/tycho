@@ -37,12 +37,12 @@ pub fn map_ticks_changes(events: Events) -> TickDeltas {
 }
 
 /// Key under which a tick's net liquidity is summed.
-pub fn net_liquidity_key(pool_address: &[u8], tick_index: i32) -> String {
+pub(crate) fn net_liquidity_key(pool_address: &[u8], tick_index: i32) -> String {
     format!("{}:{}:net", pool_key(pool_address), tick_index)
 }
 
 /// Key under which a tick's gross liquidity is summed.
-pub fn gross_liquidity_key(pool_address: &[u8], tick_index: i32) -> String {
+pub(crate) fn gross_liquidity_key(pool_address: &[u8], tick_index: i32) -> String {
     format!("{}:{}:gross", pool_key(pool_address), tick_index)
 }
 

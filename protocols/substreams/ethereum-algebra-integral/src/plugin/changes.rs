@@ -21,7 +21,7 @@ use crate::plugin::{
 };
 
 /// Attribute holding the implementation address a pool's plugin runs.
-pub const PLUGIN_IMPL: &str = "plugin_impl";
+pub(crate) const PLUGIN_IMPL: &str = "plugin_impl";
 
 /// `plugin`'s storage writes in `trx`, outside reverted calls, in write order.
 fn plugin_writes<'a>(trx: &'a TransactionTrace, plugin: &[u8]) -> Vec<&'a StorageChange> {
@@ -34,12 +34,12 @@ fn plugin_writes<'a>(trx: &'a TransactionTrace, plugin: &[u8]) -> Vec<&'a Storag
 }
 
 /// Whether `trx` created the contract at `plugin`, outside reverted calls.
-pub fn created_in(trx: &TransactionTrace, plugin: &[u8]) -> bool {
+pub(crate) fn created_in(trx: &TransactionTrace, plugin: &[u8]) -> bool {
     live_calls(trx).any(|call| call.call_type() == CallType::Create && call.address == plugin)
 }
 
 /// The `plugin_impl` attribute for `implementation`.
-pub fn implementation_attribute(implementation: &[u8], change: ChangeType) -> Attribute {
+pub(crate) fn implementation_attribute(implementation: &[u8], change: ChangeType) -> Attribute {
     Attribute {
         name: PLUGIN_IMPL.to_string(),
         value: implementation.to_vec(),
@@ -53,7 +53,7 @@ pub fn implementation_attribute(implementation: &[u8], change: ChangeType) -> At
 ///
 /// `None` when `trx` did not create `plugin`. Its storage then holds values written before
 /// `trx`, which this transaction does not show, so no attribute can be given for it.
-pub fn named_plugin_attributes(
+pub(crate) fn named_plugin_attributes(
     trx: &TransactionTrace,
     plugin: &[u8],
     modules: &[&PluginModule],
@@ -71,7 +71,7 @@ pub fn named_plugin_attributes(
 
 /// The attributes of `modules` that `plugin`'s writes in `trx` change on the pool that already
 /// runs it.
-pub fn updated_plugin_attributes(
+pub(crate) fn updated_plugin_attributes(
     trx: &TransactionTrace,
     plugin: &[u8],
     modules: &[&PluginModule],

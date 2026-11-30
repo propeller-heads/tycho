@@ -8,6 +8,6 @@ mod modules;
 mod pb;
 #[cfg(test)]
 mod pb_tests;
-pub mod plugin;
+mod plugin;
 
 pub use modules::*;

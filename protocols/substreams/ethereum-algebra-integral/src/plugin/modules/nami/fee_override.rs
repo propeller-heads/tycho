@@ -19,7 +19,7 @@ const SOURCE_SLOT: [u8; 32] =
 const SEGMENT_FEES_SLOT: [u8; 32] =
     hex!("4e6a83909802af262770f859c245d2a01fddbd871c0bec861e01a093143bd602");
 
-pub const MODULE: PluginModule = PluginModule {
+pub(crate) const MODULE: PluginModule = PluginModule {
     name: "fee_override",
     fields: &[
         // `Layout`'s first word, in declaration order from the low end.

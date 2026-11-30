@@ -14,20 +14,20 @@ use std::fmt;
 
 use crate::plugin::storage::StorageField;
 
-pub mod algebra;
-pub mod nami;
+pub(crate) mod algebra;
+pub(crate) mod nami;
 
 /// One plugin module's indexed storage.
 #[derive(Debug)]
-pub struct PluginModule {
+pub(crate) struct PluginModule {
     /// Prefix of every attribute the module emits: `<name>/<field>`.
-    pub name: &'static str,
+    pub(crate) name: &'static str,
     /// Only the fields the simulation reads.
-    pub fields: &'static [StorageField],
+    pub(crate) fields: &'static [StorageField],
 }
 
 /// Every module the package indexes.
-pub const MODULES: &[&PluginModule] = &[
+pub(crate) const MODULES: &[&PluginModule] = &[
     &algebra::dynamic_fee::MODULE,
     &algebra::farming::MODULE,
     &nami::anti_sniper::MODULE,
@@ -37,7 +37,7 @@ pub const MODULES: &[&PluginModule] = &[
 
 /// A manifest's `modules` param that cannot be resolved.
 #[derive(Debug, PartialEq, Eq)]
-pub enum ModuleListError {
+pub(crate) enum ModuleListError {
     /// The param names no module, as when a manifest leaves it out.
     Empty,
     /// The package has no module of this name.
@@ -84,7 +84,7 @@ fn indexed_module_names() -> String {
 /// Fails on an empty `names`, on a name the package does not index and on a name listed twice.
 /// A manifest that names no module, or one the package lacks, must not run: every pool would be
 /// created without those modules' attributes, and simulation would refuse each of them.
-pub fn modules_named(names: &str) -> Result<Vec<&'static PluginModule>, ModuleListError> {
+pub(crate) fn modules_named(names: &str) -> Result<Vec<&'static PluginModule>, ModuleListError> {
     if names.is_empty() {
         return Err(ModuleListError::Empty);
     }
@@ -108,7 +108,7 @@ pub fn modules_named(names: &str) -> Result<Vec<&'static PluginModule>, ModuleLi
 }
 
 /// Whether one of `modules` indexes a field stored at `slot`.
-pub fn lists_slot(modules: &[&PluginModule], slot: &[u8]) -> bool {
+pub(crate) fn lists_slot(modules: &[&PluginModule], slot: &[u8]) -> bool {
     modules
         .iter()
         .flat_map(|module| module.fields.iter())
@@ -134,9 +134,15 @@ mod tests {
     #[rstest]
     #[case::empty("", ModuleListError::Empty)]
     #[case::unknown("dynamic_fee,nope", ModuleListError::Unknown("nope".to_string()))]
-    #[case::padded("dynamic_fee, dynamic_fee", ModuleListError::Unknown(" dynamic_fee".to_string()))]
+    #[case::padded(
+        "dynamic_fee, dynamic_fee",
+        ModuleListError::Unknown(" dynamic_fee".to_string())
+    )]
     #[case::trailing_comma("dynamic_fee,", ModuleListError::Unknown(String::new()))]
-    #[case::duplicate("dynamic_fee,dynamic_fee", ModuleListError::Duplicate("dynamic_fee".to_string()))]
+    #[case::duplicate(
+        "dynamic_fee,dynamic_fee",
+        ModuleListError::Duplicate("dynamic_fee".to_string())
+    )]
     fn modules_named_rejects(#[case] names: &str, #[case] expected: ModuleListError) {
         let error = modules_named(names).expect_err("the param should not resolve");
 

@@ -8,11 +8,11 @@
 
 use substreams_ethereum::pb::eth::v2::{Call, TransactionTrace};
 
-pub mod attributes;
-pub mod beacon;
-pub mod changes;
-pub mod modules;
-pub mod storage;
+pub(crate) mod attributes;
+pub(crate) mod beacon;
+pub(crate) mod changes;
+pub(crate) mod modules;
+pub(crate) mod storage;
 
 /// The calls of `trx` whose state changes were kept: the package reads logs, writes and
 /// creations from these only.

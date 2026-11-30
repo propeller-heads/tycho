@@ -16,7 +16,7 @@ const CONFIG_SLOT: [u8; 32] =
 const START_SLOT: [u8; 32] =
     hex!("357b3a127c4f79e0ebf0d5870644df9091bce82e8475ae045079b03838a13b01");
 
-pub const MODULE: PluginModule = PluginModule {
+pub(crate) const MODULE: PluginModule = PluginModule {
     name: "anti_sniper",
     fields: &[
         // uint32, in seconds.

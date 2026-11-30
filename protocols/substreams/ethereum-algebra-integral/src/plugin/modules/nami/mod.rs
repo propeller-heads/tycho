@@ -1,5 +1,5 @@
 //! Modules only Nami's plugins contain.
 
-pub mod anti_sniper;
-pub mod fee_override;
-pub mod mevx;
+pub(crate) mod anti_sniper;
+pub(crate) mod fee_override;
+pub(crate) mod mevx;
