@@ -59,10 +59,10 @@ const DEFAULT_MARKET_REFRESH: Duration = Duration::from_secs(300);
 /// before keeps being read meanwhile.
 const MARKET_RETRY: Duration = Duration::from_secs(30);
 
-/// How much of a poll's request timeout the market API gets. A fetch runs inside the poll, so it
-/// must give up early enough to leave the poll time for its chain read, and for the fallback to the
-/// last list to run at all.
-const MARKET_API_SHARE_OF_POLL: u32 = 2;
+/// How long a market-list refresh may take. A refresh runs beside the polls, which read the last
+/// list meanwhile, so it can wait out a slow API: Hanji's answered in 0.85–1.05 s on 2026-11-30,
+/// longer than a poll can spare.
+const MARKET_REFRESH_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Hanji's book feed. Built through [`HanjiFeedBuilder`]. Neither its `Debug` output nor its
 /// errors carry the RPC URL, which commonly carries a key.
@@ -104,10 +104,10 @@ impl HanjiFeedBuilder {
     }
 
     /// How long a fetched market list is used before the API is asked again;
-    /// [`DEFAULT_MARKET_REFRESH`] unless set. A refresh that fails, or that the API does not answer
-    /// within half the poll's request timeout, keeps the list fetched before it and is retried
-    /// [`MARKET_RETRY`] later. The first fetch, with no list to fall back on, gets the poll's whole
-    /// request timeout.
+    /// [`DEFAULT_MARKET_REFRESH`] unless set. A refresh runs in the background while the polls read
+    /// the list fetched before it. One that fails, or that the API does not answer within
+    /// [`MARKET_REFRESH_TIMEOUT`], keeps that list and is retried [`MARKET_RETRY`] later. The
+    /// first fetch, with no list to read yet, runs inside the poll within its request timeout.
     pub fn market_refresh(mut self, market_refresh: Duration) -> Self {
         self.market_refresh = market_refresh;
         self
@@ -163,14 +163,13 @@ impl HanjiFeedBuilder {
                     deployment.chain
                 ))
             })?;
-        let api_timeout = self.feed_config.request_timeout / MARKET_API_SHARE_OF_POLL;
         Ok(HanjiFeed {
             source: HanjiBookSource {
                 markets: MarketList::new(
                     deployment.markets_url.to_string(),
                     wrapped_native,
                     self.market_refresh,
-                    api_timeout,
+                    MARKET_REFRESH_TIMEOUT,
                     self.feed_config.request_timeout,
                 ),
                 reader: HanjiReader::new(rpc_url, deployment, taker),
@@ -201,10 +200,9 @@ pub(super) struct MarketList {
     url: String,
     wrapped_native: Address,
     refresh: Duration,
-    /// How long a refresh may take: shorter than the poll's timeout, so that a refresh that does
-    /// not answer fails inside the poll and the last list is read instead.
-    api_timeout: Duration,
-    /// How long the first fetch may take: there is no list to fall back on yet.
+    /// How long a refresh may take. It runs in the background, so no poll waits for it.
+    refresh_timeout: Duration,
+    /// How long the first fetch may take. The poll waits for it: there is no list to read yet.
     first_fetch_timeout: Duration,
     #[debug(skip)]
     client: reqwest::Client,
@@ -212,11 +210,22 @@ pub(super) struct MarketList {
     state: Arc<Mutex<ListState>>,
 }
 
-/// The last list fetched, if any, and when the API is next asked.
+/// The list the polls read.
 #[derive(Default)]
-struct ListState {
-    markets: Option<Vec<Market>>,
-    next_fetch: Option<Instant>,
+enum ListState {
+    #[default]
+    Unfetched,
+    Listed {
+        markets: Vec<Market>,
+        refresh: Refresh,
+    },
+}
+
+/// When a held list is fetched again.
+#[derive(Debug, Clone, Copy)]
+enum Refresh {
+    DueAt(Instant),
+    Running,
 }
 
 impl MarketList {
@@ -224,56 +233,106 @@ impl MarketList {
         url: String,
         wrapped_native: Address,
         refresh: Duration,
-        api_timeout: Duration,
+        refresh_timeout: Duration,
         first_fetch_timeout: Duration,
     ) -> Self {
         Self {
             url,
             wrapped_native,
             refresh,
-            api_timeout,
+            refresh_timeout,
             first_fetch_timeout,
             client: reqwest::Client::new(),
             state: Arc::new(Mutex::new(ListState::default())),
         }
     }
 
-    /// The markets to read. The API is asked when there is no list yet, `refresh` after the last
-    /// fetch, and [`MARKET_RETRY`] after a refresh that failed; otherwise the last list is read. A
-    /// refresh that fails or does not answer within `api_timeout` falls back to the last list,
-    /// logged; the first fetch gets `first_fetch_timeout`, and its failure fails the poll.
+    /// The markets to read. With no list yet, the poll fetches one within `first_fetch_timeout`,
+    /// and its failure fails the poll. Once a list is held, it is returned straight away. When it
+    /// is due (`refresh` after the last fetch, [`MARKET_RETRY`] after a failed refresh), a refresh
+    /// starts in the background, so a slow or failing API never delays a poll.
     pub(super) async fn current(&self) -> Result<Vec<Market>, FeedError> {
-        let (cached, due) = {
-            let state = self
+        let held = {
+            let mut state = self
                 .state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            let due = state
-                .next_fetch
-                .is_none_or(|next| Instant::now() >= next);
-            (state.markets.clone(), due)
+            match &mut *state {
+                ListState::Unfetched => None,
+                ListState::Listed { markets, refresh } => {
+                    if let Refresh::DueAt(due) = *refresh {
+                        if Instant::now() >= due {
+                            *refresh = Refresh::Running;
+                            self.spawn_refresh();
+                        }
+                    }
+                    Some(markets.clone())
+                }
+            }
         };
-        if let (Some(markets), false) = (&cached, due) {
-            return Ok(markets.clone());
+        if let Some(markets) = held {
+            return Ok(markets);
         }
-        let timeout = if cached.is_some() { self.api_timeout } else { self.first_fetch_timeout };
-        let fetched = fetch_markets(&self.client, &self.url, timeout, self.wrapped_native).await;
-        let mut state = self
+        let markets =
+            fetch_markets(&self.client, &self.url, self.first_fetch_timeout, self.wrapped_native)
+                .await?;
+        *self
             .state
             .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        match (fetched, cached) {
-            (Ok(markets), _) => {
-                state.markets = Some(markets.clone());
-                state.next_fetch = Some(Instant::now() + self.refresh);
-                Ok(markets)
+            .unwrap_or_else(PoisonError::into_inner) = ListState::Listed {
+            markets: markets.clone(),
+            refresh: Refresh::DueAt(Instant::now() + self.refresh),
+        };
+        Ok(markets)
+    }
+
+    /// Fetches the list within `refresh_timeout` and replaces the held one with it. A refresh
+    /// that fails keeps the held list, logged, and is retried [`MARKET_RETRY`] later.
+    fn spawn_refresh(&self) {
+        let list = self.clone();
+        tokio::spawn(async move {
+            let fetched =
+                fetch_markets(&list.client, &list.url, list.refresh_timeout, list.wrapped_native)
+                    .await;
+            let mut state = list
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            match fetched {
+                Ok(markets) => {
+                    *state = ListState::Listed {
+                        markets,
+                        refresh: Refresh::DueAt(Instant::now() + list.refresh),
+                    };
+                }
+                Err(error) => {
+                    warn!(%error, retry_in = ?MARKET_RETRY, "keeping the last Hanji market list");
+                    if let ListState::Listed { refresh, .. } = &mut *state {
+                        *refresh = Refresh::DueAt(Instant::now() + MARKET_RETRY);
+                    }
+                }
             }
-            (Err(error), Some(markets)) => {
-                warn!(%error, retry_in = ?MARKET_RETRY, "keeping the last Hanji market list");
-                state.next_fetch = Some(Instant::now() + MARKET_RETRY);
-                Ok(markets)
+        });
+    }
+
+    /// Waits until no refresh is running.
+    #[cfg(test)]
+    pub(super) async fn settled(&self) {
+        loop {
+            let running = match &*self
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+            {
+                ListState::Listed { refresh: Refresh::Running, .. } => true,
+                ListState::Listed { refresh: Refresh::DueAt(_), .. } | ListState::Unfetched => {
+                    false
+                }
+            };
+            if !running {
+                return;
             }
-            (Err(error), None) => Err(error),
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
 }
@@ -516,7 +575,7 @@ mod tests {
         state::Level,
         test_support::{
             book_config, cbbtc, eth, fixture, levels, source, state, usdc, Caller, FakeNode, Rates,
-            CBBTC_ETH, CBBTC_USDC, ETH_USDC, NVDA_USDC, TEST_API_TIMEOUT,
+            CBBTC_ETH, CBBTC_USDC, ETH_USDC, NVDA_USDC, TEST_REFRESH_TIMEOUT,
         },
     };
 
@@ -837,9 +896,31 @@ mod tests {
         for _ in 0..3 {
             let snapshot = source.fetch().await.unwrap();
             assert_eq!(snapshot.books.len(), 3);
+            source.markets.settled().await;
         }
 
         assert_eq!(node.api_requests.load(Ordering::SeqCst), 2, "the first fetch and one refresh");
+    }
+
+    /// A refresh that succeeds replaces the list from the poll after it.
+    #[tokio::test]
+    async fn a_refresh_replaces_the_list() {
+        let (node, source, _server) = served(FakeNode::new(), Duration::from_nanos(1)).await;
+        source.fetch().await.unwrap();
+
+        node.delisted
+            .lock()
+            .unwrap()
+            .insert(CBBTC_USDC);
+        let during = source.fetch().await.unwrap();
+        source.markets.settled().await;
+        let after = source.fetch().await.unwrap();
+
+        assert_eq!(during.books.len(), 3, "the poll that starts the refresh reads the held list");
+        assert_eq!(after.books.len(), 2);
+        assert!(!after
+            .books
+            .contains_key(&component_id(&cbbtc(), &usdc(), CBBTC_USDC)));
     }
 
     /// The first fetch has no list to fall back on, so it waits past the refresh timeout for a
@@ -847,7 +928,7 @@ mod tests {
     #[tokio::test]
     async fn a_slow_api_still_gives_the_first_list() {
         let node = FakeNode::new();
-        *node.api_delay.lock().unwrap() = TEST_API_TIMEOUT * 2;
+        *node.api_delay.lock().unwrap() = TEST_REFRESH_TIMEOUT * 2;
         let (_node, source, _server) = served(node, REFRESH).await;
 
         let snapshot = source.fetch().await.unwrap();
@@ -855,20 +936,27 @@ mod tests {
         assert_eq!(snapshot.books.len(), 3);
     }
 
-    /// An API that does not answer is given up on within its timeout, so the poll still reads the
-    /// last list in time.
+    /// A refresh the API does not answer runs beside the polls: each poll reads the held list
+    /// without waiting for it, no second refresh starts while it runs, and it gives up within
+    /// its timeout.
     #[tokio::test]
-    async fn a_hanging_api_falls_back_to_the_last_list_in_time() {
+    async fn a_hanging_api_does_not_delay_a_poll() {
         let (node, source, _server) = served(FakeNode::new(), Duration::from_nanos(1)).await;
         source.fetch().await.unwrap();
 
         *node.api_delay.lock().unwrap() = Duration::from_secs(10);
-        let poll = tokio::time::timeout(TEST_API_TIMEOUT * 5, source.fetch()).await;
+        for _ in 0..3 {
+            let poll = tokio::time::timeout(TEST_REFRESH_TIMEOUT / 2, source.fetch()).await;
+            let snapshot = poll
+                .expect("the poll does not wait for the API")
+                .unwrap();
+            assert_eq!(snapshot.books.len(), 3);
+        }
+        tokio::time::timeout(TEST_REFRESH_TIMEOUT * 5, source.markets.settled())
+            .await
+            .expect("the refresh gives up within its timeout");
 
-        let snapshot = poll
-            .expect("the poll gives up on the API")
-            .unwrap();
-        assert_eq!(snapshot.books.len(), 3);
+        assert_eq!(node.api_requests.load(Ordering::SeqCst), 2, "the first fetch and one refresh");
     }
 
     /// Within the refresh interval the list is not fetched again: the API is asked once, and the

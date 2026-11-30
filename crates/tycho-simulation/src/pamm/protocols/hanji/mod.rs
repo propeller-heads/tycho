@@ -7,7 +7,8 @@
 //!
 //! Hanji's aggregator API (`/aggregators/markets`) lists the markets and the proxy orderbook of
 //! each. The feed reads that list on its first poll and again every
-//! [`HanjiFeedBuilder::market_refresh`] after; a refresh that fails keeps the last list. Every poll
+//! [`HanjiFeedBuilder::market_refresh`] after, in the background so no poll waits for the API; a
+//! refresh that fails keeps the last list. Every poll
 //! then reads each listed market over JSON-RPC, all at one block in one `Multicall3.aggregate3`
 //! (see `reader.rs`), after a multicall that resolves the wiring of markets not yet resolved.
 //! Events cannot rebuild these books: the quoter places its orders inside the swap and removes them

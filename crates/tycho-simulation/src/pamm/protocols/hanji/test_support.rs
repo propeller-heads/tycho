@@ -292,6 +292,8 @@ pub(super) struct FakeNode {
     pub rewired: Mutex<HashMap<Address, Address>>,
     /// Whether the API answers with a server error.
     pub api_down: AtomicBool,
+    /// Proxies the API no longer lists.
+    pub delisted: Mutex<HashSet<Address>>,
     /// How long the API takes to answer.
     pub api_delay: Mutex<Duration>,
     /// How long the node takes to answer a call.
@@ -328,6 +330,7 @@ impl FakeNode {
             whitelisting: Mutex::new(whitelisting),
             rewired: Mutex::new(HashMap::new()),
             api_down: AtomicBool::new(false),
+            delisted: Mutex::new(HashSet::new()),
             api_delay: Mutex::new(Duration::ZERO),
             node_delay: Mutex::new(Duration::ZERO),
             api_requests: AtomicUsize::new(0),
@@ -385,11 +388,20 @@ impl FakeNode {
         if self.api_down.load(Ordering::SeqCst) {
             return MockResponse { status: "503 Service Unavailable", body: "down".into(), delay };
         }
+        let delisted = self
+            .delisted
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let markets: Vec<_> = self
             .fixture
             .markets
             .iter()
             .map(|market| market.api.clone())
+            .filter(|api| {
+                let orderbook: Address =
+                    serde_json::from_value(api["orderbookAddress"].clone()).unwrap();
+                !delisted.contains(&orderbook)
+            })
             .collect();
         MockResponse { status: "200 OK", body: serde_json::to_string(&markets).unwrap(), delay }
     }
@@ -627,9 +639,9 @@ fn config_answer(
     })
 }
 
-/// How long the source under test gives the market API once it holds a list, short enough that a
-/// test of a hanging API stays fast.
-pub(super) const TEST_API_TIMEOUT: Duration = Duration::from_millis(200);
+/// How long the source under test gives a market-list refresh, short enough that a test of a
+/// hanging API stays fast.
+pub(super) const TEST_REFRESH_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// How long the source under test gives the market API for its first list.
 pub(super) const TEST_FIRST_FETCH_TIMEOUT: Duration = Duration::from_secs(2);
@@ -648,7 +660,7 @@ pub(super) fn source(
                 .wrapped_native()
                 .unwrap(),
             market_refresh,
-            TEST_API_TIMEOUT,
+            TEST_REFRESH_TIMEOUT,
             TEST_FIRST_FETCH_TIMEOUT,
         ),
         reader: HanjiReader::new(Url::parse(&server.url()).unwrap(), BASE_DEPLOYMENT, BASE_ROUTER),
