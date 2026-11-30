@@ -47,8 +47,15 @@ Pitfalls that burned earlier integrations:
    a question for the person. What the quote path checks versus what settlement checks.
 6. **Freshness gates**: anything that expires (quote timestamps, deadlines, max-age getters); read
    the constants. A zero window means exact-match gating.
-7. **What a quote depends on**: each piece of state, where it lives (slot or getter), what changes
-   it.
+7. **What a quote and a swap depend on**, from the chain, not only the code. Trace a real quote and
+   a real swap's settlement in every direction (`debug_traceCall` / `debug_traceTransaction` with
+   `prestateTracer`, or `cast run --trace`), and list every account and storage slot they read as
+   a `read_set` table: chain, address, slot or getter, what it holds, and either what tracks it (an
+   attribute, a balance, VM storage) or why nothing needs to (immutable, constant). Then, for every
+   configuration an admin or a mutation surface can reach (§8: a custodian moved, paused, a fee or
+   oracle changed, a role granted), set it up on an anvil fork, trace the same quote and swap
+   again, and add the slots that path reads. A slot read only in such a configuration is still in
+   the table. For each piece of state, where it lives and what changes it.
 8. **Mutation surfaces**: every way that state changes (swaps, liquidity, fee or config writes,
    pause, upgrade, admin keys): who can trigger it, its signal (event, or storage write only), and
    blocks where it fired.
@@ -65,6 +72,12 @@ Pitfalls that burned earlier integrations:
 11. **How quotes are checked**: the venue's own quote function (an independent oracle through
     `eth_call`), checked against a real swap; golden vectors: real swaps in both directions, near
     capacity, and around mutation events.
+11a. **Gas**: per direction and chain, the gas of the swap as the executor will call it, measured
+    on about 20 traced real swaps: the venue call's frame (`gasUsed` of that call in a
+    `callTracer` trace) plus the cold access to the venue when the transaction had not touched it
+    yet. Record the maximum with its transaction, and the median. The simulation's gas figure is
+    that maximum plus 5%, rounded up to the next 100; a probe on a fork is a reproducible check
+    of the measurement, not its source.
 12. **Test range**: a block range on one chain that meets the streamed test's coverage floor: at
     least 20 blocks in which an expected component changes, every expected component changing in
     at least 2 blocks, at least 100 execution checks in total and 10 per component, every tradable
@@ -78,8 +91,9 @@ Pitfalls that burned earlier integrations:
 ## SPEC.md layout
 
 Sections in this order: Summary (kind, chains, scope, sibling), Contracts and proxies, How a swap
-works, Limits, Freshness, State a quote depends on, Mutation surfaces, Components and
-dependencies, Balances, Quote checks and golden vectors, Test range, Differences from the sibling,
+works, Limits, Freshness, Read set (§7, per configuration), Mutation surfaces, Components and
+dependencies, Balances, Quote checks and golden vectors, Gas, Test range, Differences from the
+sibling,
 Other implementations, Unknowns, Open risks, Out of scope.
 
 Each claim is one bullet: the claim, `[critical]` where it applies, and its evidence inline.
