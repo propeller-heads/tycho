@@ -325,8 +325,9 @@ Aerodrome V1 is Solidly-style: the pool prices the trade itself through `getAmou
 so it cannot share byte 0's constant-fee V2 formula and has its own byte.
 
 Slipstreams swaps like Uniswap V3 but always quotes by simulation. Eden's static quoter decodes `slot0()` as Uniswap
-V3's seven words, and Aerodrome Slipstreams, Velodrome Slipstreams and AERO CL pools return six, so byte 1 cannot quote
-them on a chain with a static quoter. No chain lists byte 6 in `SUPPORTED_PROTOCOLS` until its routers are redeployed
+V3's seven words, and Aerodrome Slipstreams, Velodrome Slipstreams and AERO CL pools return six. When the static
+quoter reverts on a byte-1 pool, the router simulates the swap instead, so a V3 fork the quoter cannot read still
+quotes, at the cost of the failed static quote plus a simulation. Byte 6 skips the failed static quote. No chain lists byte 6 in `SUPPORTED_PROTOCOLS` until its routers are redeployed
 with it; until then those forks still encode as byte 1.
 
 Byte 1 (Uniswap V3) serves every V3-style fork, not just canonical Uniswap V3. A V3 pool pulls its input through a
