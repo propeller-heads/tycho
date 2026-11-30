@@ -7,9 +7,9 @@ import {
 import {IPSM3, SparkPsm3Executor} from "@src/executors/SparkPsm3Executor.sol";
 import {SparkPsm3Deployments} from "./SparkPsm3.t.sol";
 
-/// Measures what tycho-simulation's `SparkPsm3State` charges per direction: `Direction::gas` in
-/// crates/tycho-simulation/src/evm/protocol/spark_psm3/state.rs copies the larger of each
-/// direction's two figures below, so update it with them.
+/// Measures the PSM call's gas per direction on each chain. `Direction::gas` in
+/// crates/tycho-simulation/src/evm/protocol/spark_psm3/state.rs takes the larger of these figures
+/// and the largest swap observed on chain, plus headroom; update it when these change.
 contract SparkPsm3GasProbe {
     using SafeERC20 for IERC20;
 
