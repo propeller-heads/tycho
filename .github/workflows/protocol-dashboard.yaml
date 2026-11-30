@@ -69,7 +69,7 @@ jobs:
         env:
           TOKEN: ${{ secrets.ARTIFACT_TOKEN }}
           ARTIFACT_HOST: ${{ vars.ARTIFACT_HOST }}
-          NAME: "integrations"
+          NAME: "integration-process"
         run: |
           cd out
           zip -r ../${NAME}.zip .
