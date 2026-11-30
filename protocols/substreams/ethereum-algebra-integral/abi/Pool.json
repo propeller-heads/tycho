@@ -97,43 +97,6 @@
   },
   {
     "type": "event",
-    "name": "Collect",
-    "anonymous": false,
-    "inputs": [
-      {
-        "name": "owner",
-        "type": "address",
-        "indexed": true
-      },
-      {
-        "name": "recipient",
-        "type": "address",
-        "indexed": false
-      },
-      {
-        "name": "bottomTick",
-        "type": "int24",
-        "indexed": true
-      },
-      {
-        "name": "topTick",
-        "type": "int24",
-        "indexed": true
-      },
-      {
-        "name": "amount0",
-        "type": "uint128",
-        "indexed": false
-      },
-      {
-        "name": "amount1",
-        "type": "uint128",
-        "indexed": false
-      }
-    ]
-  },
-  {
-    "type": "event",
     "name": "Swap",
     "anonymous": false,
     "inputs": [
@@ -170,65 +133,6 @@
       {
         "name": "tick",
         "type": "int24",
-        "indexed": false
-      }
-    ]
-  },
-  {
-    "type": "event",
-    "name": "Flash",
-    "anonymous": false,
-    "inputs": [
-      {
-        "name": "sender",
-        "type": "address",
-        "indexed": true
-      },
-      {
-        "name": "recipient",
-        "type": "address",
-        "indexed": true
-      },
-      {
-        "name": "amount0",
-        "type": "uint256",
-        "indexed": false
-      },
-      {
-        "name": "amount1",
-        "type": "uint256",
-        "indexed": false
-      },
-      {
-        "name": "paid0",
-        "type": "uint256",
-        "indexed": false
-      },
-      {
-        "name": "paid1",
-        "type": "uint256",
-        "indexed": false
-      }
-    ]
-  },
-  {
-    "type": "event",
-    "name": "Skim",
-    "anonymous": false,
-    "inputs": [
-      {
-        "name": "to",
-        "type": "address",
-        "indexed": true
-      },
-      {
-        "name": "amount0",
-        "type": "uint256",
-        "indexed": false
-      },
-      {
-        "name": "amount1",
-        "type": "uint256",
         "indexed": false
       }
     ]
