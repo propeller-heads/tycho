@@ -2877,6 +2877,284 @@ mod tests {
         Address::from(hook_flags)
     }
 
+    /// Hook that, as a limit order does, pulls a position in `beforeSwap` and adds it back in
+    /// `afterSwap` by writing the PoolManager's storage.
+    #[derive(Debug, Clone, PartialEq)]
+    struct PoolWritingHook {
+        before: HashMap<U256, U256>,
+        after: HashMap<U256, U256>,
+    }
+
+    const POOL_MANAGER: Address = Address::repeat_byte(0x44);
+
+    impl HookHandler for PoolWritingHook {
+        fn address(&self) -> Address {
+            construct_hook_address(&[HookOptions::BeforeSwap, HookOptions::AfterSwap])
+        }
+
+        fn pool_manager(&self) -> Option<Address> {
+            Some(POOL_MANAGER)
+        }
+
+        fn before_swap(
+            &self,
+            _: BeforeSwapParameters,
+            _: Option<HashMap<Address, HashMap<U256, U256>>>,
+            _: Option<HashMap<Address, HashMap<U256, U256>>>,
+        ) -> Result<WithGasEstimate<BeforeSwapOutput>, SimulationError> {
+            let result = BeforeSwapOutput {
+                amount_delta: BeforeSwapDelta(I256::ZERO),
+                fee: U24::ZERO,
+                overwrites: HashMap::from([(POOL_MANAGER, self.before.clone())]),
+                transient_storage: HashMap::new(),
+            };
+            Ok(WithGasEstimate { gas_estimate: 0, result })
+        }
+
+        fn after_swap(
+            &self,
+            _: AfterSwapParameters,
+            _: Option<HashMap<Address, HashMap<U256, U256>>>,
+            _: Option<HashMap<Address, HashMap<U256, U256>>>,
+        ) -> Result<WithGasEstimate<AfterSwapDelta>, SimulationError> {
+            Ok(WithGasEstimate { gas_estimate: 0, result: I128::ZERO })
+        }
+
+        fn after_swap_with_writes(
+            &self,
+            params: AfterSwapParameters,
+            overwrites: &mut Option<HashMap<Address, HashMap<U256, U256>>>,
+            transient_storage: Option<HashMap<Address, HashMap<U256, U256>>>,
+        ) -> Result<
+            (WithGasEstimate<AfterSwapDelta>, HashMap<Address, HashMap<U256, U256>>),
+            SimulationError,
+        > {
+            let delta = self.after_swap(params, overwrites.clone(), transient_storage)?;
+            let hook_writes = HashMap::from([(U256::ZERO, U256::from(1u8))]);
+            Ok((
+                delta,
+                HashMap::from([(POOL_MANAGER, self.after.clone()), (self.address(), hook_writes)]),
+            ))
+        }
+
+        fn fee(&self, _: &UniswapV4State, _: SwapParams) -> Result<f64, SimulationError> {
+            Err(SimulationError::RecoverableError("not implemented".into()))
+        }
+
+        fn spot_price(&self, _: &Token, _: &Token) -> Result<f64, SimulationError> {
+            Err(SimulationError::RecoverableError("not implemented".into()))
+        }
+
+        fn get_amount_ranges(&self, _: Bytes, _: Bytes) -> Result<AmountRanges, SimulationError> {
+            Err(SimulationError::RecoverableError("not implemented".into()))
+        }
+
+        fn delta_transition(
+            &mut self,
+            _: ProtocolStateDelta,
+            _: &HashMap<Bytes, Token>,
+            _: &Balances,
+        ) -> Result<(), TransitionError> {
+            Ok(())
+        }
+
+        fn clone_box(&self) -> Box<dyn HookHandler> {
+            Box::new(self.clone())
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+
+        fn is_equal(&self, other: &dyn HookHandler) -> bool {
+            other.as_any().downcast_ref::<Self>() == Some(self)
+        }
+    }
+
+    /// The swap is priced on the pool that `beforeSwap` leaves, the returned state holds what
+    /// `afterSwap` writes to the pool, and it carries the PoolManager's storage to the next swap.
+    #[test]
+    fn test_hook_pool_writes() {
+        let (wide, order) = (100_000_000_000_000_000_000u128, 1_000_000_000_000_000_000_000u128);
+        let pool_with = |ticks: Vec<(i32, i128)>, liquidity| {
+            let ticks = ticks
+                .into_iter()
+                .map(|(index, net)| TickInfo::new(index, net).unwrap())
+                .collect();
+            let fees = UniswapV4Fees::new(0, 0, 3000);
+            UniswapV4State::new(liquidity, get_sqrt_ratio_at_tick(0).unwrap(), fees, 0, 10, ticks)
+                .unwrap()
+        };
+        let wide_ticks = vec![(-1000, wide.cast_signed()), (1000, -wide.cast_signed())];
+        let all_ticks = vec![
+            wide_ticks[0],
+            (-10, order.cast_signed()),
+            (10, -order.cast_signed()),
+            wide_ticks[1],
+        ];
+        let mut pool = pool_with(all_ticks.clone(), wide + order);
+
+        // The hook pulls the order at [-10, 10) before the swap and adds it back after it.
+        let (token_in, token_out) = (token_x(), token_y());
+        let context = StateContext {
+            currency_0: Address::from_slice(&token_in.address),
+            currency_1: Address::from_slice(&token_out.address),
+            fees: pool.fees.clone(),
+            tick_spacing: 10,
+        };
+        let hook = PoolWritingHook { before: HashMap::new(), after: HashMap::new() };
+        let slot = UniswapV4State::pool_state_slot(hook.address(), &context);
+        let word = |key: I256, offset: u8| {
+            U256::from_be_bytes(keccak256((key, slot + U256::from(offset)).abi_encode()).0)
+        };
+        let tick_info =
+            |net: i128| (U256::from(net.cast_unsigned()) << 128usize) | U256::from(order);
+        let writes = |liquidity: u128, lower: U256, upper: U256, bits: [U256; 2]| {
+            HashMap::from([
+                (slot + U256::from(3u8), U256::from(liquidity)),
+                (word(I256::unchecked_from(-10), 4), lower),
+                (word(I256::unchecked_from(10), 4), upper),
+                (word(I256::unchecked_from(-1), 5), bits[0]),
+                (word(I256::ZERO, 5), bits[1]),
+            ])
+        };
+        // At spacing 10, tick -10 is bit 255 of word -1 and tick 10 is bit 1 of word 0.
+        let bits = [U256::from(1u8) << 255usize, U256::from(1u8) << 1usize];
+        pool.set_hook_handler(Box::new(PoolWritingHook {
+            before: writes(wide, U256::ZERO, U256::ZERO, [U256::ZERO; 2]),
+            // The swap ends below the order, so it adds no active liquidity.
+            after: writes(
+                wide,
+                tick_info(order.cast_signed()),
+                tick_info(-order.cast_signed()),
+                bits,
+            ),
+        }));
+
+        let amount_in = BigUint::from(10u64).pow(18);
+        let res = pool
+            .get_amount_out(amount_in.clone(), &token_in, &token_out)
+            .unwrap();
+        let without_order = pool_with(wide_ticks, wide)
+            .get_amount_out(amount_in, &token_in, &token_out)
+            .unwrap();
+
+        assert_eq!(res.amount, without_order.amount);
+        let after = res
+            .new_state
+            .as_any()
+            .downcast_ref::<UniswapV4State>()
+            .unwrap();
+        let reference = without_order
+            .new_state
+            .as_any()
+            .downcast_ref::<UniswapV4State>()
+            .unwrap();
+        assert!(after.tick.value() < -10, "the swap crosses the pulled order's range");
+        assert_eq!(after.liquidity, reference.liquidity);
+        let ticks: Vec<(i32, i128)> = after
+            .ticks
+            .ticks()
+            .iter()
+            .map(|t| (t.index, t.net_liquidity))
+            .collect();
+        assert_eq!(ticks, all_ticks);
+        let carried = after
+            .pending_overrides()
+            .and_then(|overrides| overrides.storage.as_ref())
+            .expect("the storage is carried");
+        let lower = word(I256::unchecked_from(-10), 4);
+        assert_eq!(carried[&POOL_MANAGER].get(&lower), Some(&tick_info(order.cast_signed())));
+        assert_eq!(carried[&hook.address()].get(&U256::ZERO), Some(&U256::from(1u8)));
+    }
+
+    /// A hook that moves the price in `beforeSwap`, such as one that swaps on its own pool, moves
+    /// the price the swap starts from.
+    #[test]
+    fn test_hook_price_write() {
+        let liquidity = 100_000_000_000_000_000_000u128;
+        let pool_at = |tick| {
+            let ticks = vec![
+                TickInfo::new(-1000, liquidity.cast_signed()).unwrap(),
+                TickInfo::new(1000, -liquidity.cast_signed()).unwrap(),
+            ];
+            let fees = UniswapV4Fees::new(0, 0, 3000);
+            let sqrt_price = get_sqrt_ratio_at_tick(tick).unwrap();
+            UniswapV4State::new(liquidity, sqrt_price, fees, tick, 10, ticks).unwrap()
+        };
+        let (token_in, token_out) = (token_x(), token_y());
+        let mut pool = pool_at(0);
+        let context = StateContext {
+            currency_0: Address::from_slice(&token_in.address),
+            currency_1: Address::from_slice(&token_out.address),
+            fees: pool.fees.clone(),
+            tick_spacing: 10,
+        };
+        let hook = PoolWritingHook { before: HashMap::new(), after: HashMap::new() };
+        let slot = UniswapV4State::pool_state_slot(hook.address(), &context);
+        let slot0 = (U256::from((-100i32).cast_unsigned() & 0xFF_FFFF) << 160usize) |
+            get_sqrt_ratio_at_tick(-100).unwrap();
+        pool.set_hook_handler(Box::new(PoolWritingHook {
+            before: HashMap::from([(slot, slot0)]),
+            after: HashMap::new(),
+        }));
+
+        let amount_in = BigUint::from(10u64).pow(18);
+        let res = pool
+            .get_amount_out(amount_in.clone(), &token_in, &token_out)
+            .unwrap();
+        let moved = pool_at(-100)
+            .get_amount_out(amount_in, &token_in, &token_out)
+            .unwrap();
+
+        assert_eq!(res.amount, moved.amount);
+    }
+
+    /// A hook that removes ticks in `beforeSwap` without moving the price or the liquidity: the
+    /// swap must not reuse the steps cached on the pool with those ticks.
+    #[test]
+    fn test_hook_tick_write_step_cache() {
+        let (wide, order) = (100_000_000_000_000_000_000i128, 10_000_000_000_000_000_000i128);
+        let pool_with = |ticks: &[(i32, i128)]| {
+            let ticks = ticks
+                .iter()
+                .map(|&(index, net)| TickInfo::new(index, net).unwrap())
+                .collect();
+            let fees = UniswapV4Fees::new(0, 0, 3000);
+            let sqrt_price = get_sqrt_ratio_at_tick(0).unwrap();
+            UniswapV4State::new(wide.cast_unsigned(), sqrt_price, fees, 0, 10, ticks).unwrap()
+        };
+        let mut pool = pool_with(&[(-1000, wide), (-30, order), (-20, -order), (1000, -wide)]);
+        let (token_in, token_out) = (token_x(), token_y());
+        let amount_in = BigUint::from(10u64).pow(18);
+        // Fills the step cache that the pool's clones share.
+        pool.get_amount_out(amount_in.clone(), &token_in, &token_out)
+            .unwrap();
+        let context = StateContext {
+            currency_0: Address::from_slice(&token_in.address),
+            currency_1: Address::from_slice(&token_out.address),
+            fees: pool.fees.clone(),
+            tick_spacing: 10,
+        };
+        let hook = PoolWritingHook { before: HashMap::new(), after: HashMap::new() };
+        let slot = UniswapV4State::pool_state_slot(hook.address(), &context);
+        let cleared = |tick: i32| {
+            let key = (I256::unchecked_from(tick), slot + U256::from(4u8));
+            (U256::from_be_bytes(keccak256(key.abi_encode()).0), U256::ZERO)
+        };
+        let before = HashMap::from([cleared(-30), cleared(-20)]);
+        pool.set_hook_handler(Box::new(PoolWritingHook { before, after: HashMap::new() }));
+
+        let res = pool
+            .get_amount_out(amount_in.clone(), &token_in, &token_out)
+            .unwrap();
+        let without_order = pool_with(&[(-1000, wide), (1000, -wide)])
+            .get_amount_out(amount_in, &token_in, &token_out)
+            .unwrap();
+
+        assert_eq!(res.amount, without_order.amount);
+    }
+
     fn after_swap_test_hook(hook_options: &[HookOptions]) -> Box<dyn HookHandler> {
         Box::new(AfterSwapTestHook {
             address: construct_hook_address(hook_options),
