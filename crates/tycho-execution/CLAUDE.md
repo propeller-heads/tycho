@@ -326,9 +326,8 @@ so it cannot share byte 0's constant-fee V2 formula and has its own byte.
 
 Slipstreams swaps like Uniswap V3 but always quotes by simulation. Eden's static quoter decodes `slot0()` as Uniswap
 V3's seven words, and Aerodrome Slipstreams, Velodrome Slipstreams and AERO CL pools return six, so byte 1 cannot quote
-them on a chain with a static quoter. `SLIPSTREAMS_FALLBACK_FORKS` maps those three forks to byte 6. No chain lists
-byte 6 in `SUPPORTED_PROTOCOLS` until its routers are redeployed with it, so until then those pools are no fallback on
-any chain.
+them on a chain with a static quoter. `SLIPSTREAMS_FALLBACK_FORKS` maps those three forks to byte 6. Ethereum, Base,
+Arbitrum, Robinhood and Elysium list it.
 
 Byte 1 (Uniswap V3) serves every V3-style fork, not just canonical Uniswap V3. A V3 pool pulls its input through a
 callback whose name it picks itself, and forks rename it (`pancakeV3SwapCallback`, `algebraSwapCallback`). The router

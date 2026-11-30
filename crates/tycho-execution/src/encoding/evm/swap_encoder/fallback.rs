@@ -77,6 +77,7 @@ static SUPPORTED_PROTOCOLS: LazyLock<HashMap<Chain, &'static [FallbackProtocol]>
                     FallbackProtocol::UniswapV4,
                     FallbackProtocol::Curve,
                     FallbackProtocol::FluidV1,
+                    FallbackProtocol::Slipstreams,
                 ][..],
             ),
             (
@@ -86,6 +87,7 @@ static SUPPORTED_PROTOCOLS: LazyLock<HashMap<Chain, &'static [FallbackProtocol]>
                     FallbackProtocol::UniswapV3,
                     FallbackProtocol::UniswapV4,
                     FallbackProtocol::AerodromeV1,
+                    FallbackProtocol::Slipstreams,
                 ][..],
             ),
             (
@@ -94,6 +96,7 @@ static SUPPORTED_PROTOCOLS: LazyLock<HashMap<Chain, &'static [FallbackProtocol]>
                     FallbackProtocol::UniswapV2,
                     FallbackProtocol::UniswapV3,
                     FallbackProtocol::UniswapV4,
+                    FallbackProtocol::Slipstreams,
                 ][..],
             ),
             (
@@ -110,6 +113,7 @@ static SUPPORTED_PROTOCOLS: LazyLock<HashMap<Chain, &'static [FallbackProtocol]>
                     FallbackProtocol::UniswapV2,
                     FallbackProtocol::UniswapV3,
                     FallbackProtocol::UniswapV4,
+                    FallbackProtocol::Slipstreams,
                 ][..],
             ),
             (
@@ -126,6 +130,7 @@ static SUPPORTED_PROTOCOLS: LazyLock<HashMap<Chain, &'static [FallbackProtocol]>
                     FallbackProtocol::UniswapV2,
                     FallbackProtocol::UniswapV3,
                     FallbackProtocol::UniswapV4,
+                    FallbackProtocol::Slipstreams,
                 ][..],
             ),
         ])
@@ -588,20 +593,6 @@ mod tests {
         }
     }
 
-    /// No chain lists Slipstreams yet, so this encodes the fallback without the chain check.
-    #[test]
-    fn test_encode_slipstreams_fallback_data() {
-        let user_data =
-            format!(r#"{{"fallback_protocol":"slipstreams","pool":"0x{USDC_WETH_USV3}"}}"#);
-
-        let fallback = FallbackSwap::from_user_data(Some(&Bytes::from(user_data.as_bytes())))
-            .unwrap()
-            .encode()
-            .unwrap();
-
-        assert_eq!(encode(fallback), format!("06{USDC_WETH_USV3}"));
-    }
-
     #[test]
     fn test_encode_curve_by_protocol_system_name() {
         let pool = "3333333333333333333333333333333333333333";
@@ -624,16 +615,18 @@ mod tests {
         }
     }
 
-    /// No chain runs Slipstreams yet.
     #[test]
     fn test_encode_slipstreams_fallback_forks() {
-        for fork in SLIPSTREAMS_FALLBACK_FORKS {
-            let err = encode_usdc_weth(Some(&format!(
+        for fork in SLIPSTREAMS_FALLBACK_FORKS
+            .iter()
+            .chain(&["slipstreams"])
+        {
+            let hex_swap = encode_usdc_weth(Some(&format!(
                 r#"{{"fallback_protocol":"{fork}","pool":"0x{USDC_WETH_USV3}"}}"#
             )))
-            .unwrap_err();
+            .unwrap();
 
-            assert!(matches!(err, EncodingError::InvalidInput(_)), "{fork}: {err:?}");
+            assert_eq!(hex_swap, format!("{USDC}{WETH}{PAMM}06{USDC_WETH_USV3}"), "{fork}");
         }
     }
 
@@ -702,6 +695,8 @@ mod tests {
         assert!(!FallbackProtocol::FluidV1.supported_on(Chain::Arbitrum));
         assert!(FallbackProtocol::UniswapV4.supported_on(Chain::Polygon));
         assert!(!FallbackProtocol::FluidV1.supported_on(Chain::Polygon));
+        assert!(FallbackProtocol::Slipstreams.supported_on(Chain::Base));
+        assert!(!FallbackProtocol::Slipstreams.supported_on(Chain::Polygon));
         // No router.
         assert!(!FallbackProtocol::UniswapV3.supported_on(Chain::Plasma));
     }
