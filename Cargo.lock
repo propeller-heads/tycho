@@ -6296,6 +6296,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
 
 [[package]]
+name = "pastey"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
+
+[[package]]
 name = "pe-unwind-info"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6889,7 +6895,7 @@ dependencies = [
 
 [[package]]
 name = "protocol-testing"
-version = "0.544.2"
+version = "0.545.1"
 dependencies = [
  "alloy",
  "clap",
@@ -9823,7 +9829,7 @@ checksum = "86a801b3cea342a06d468c8710662aa29e5e05e4f5c0d62f00bbb7f2ad7941c2"
 
 [[package]]
 name = "tycho"
-version = "0.544.2"
+version = "0.545.1"
 dependencies = [
  "tokio",
  "tycho-client",
@@ -9834,7 +9840,7 @@ dependencies = [
 
 [[package]]
 name = "tycho-client"
-version = "0.544.2"
+version = "0.545.1"
 dependencies = [
  "async-trait",
  "backoff",
@@ -9868,7 +9874,7 @@ dependencies = [
 
 [[package]]
 name = "tycho-common"
-version = "0.544.2"
+version = "0.545.1"
 dependencies = [
  "anyhow",
  "arrayvec",
@@ -9902,7 +9908,7 @@ dependencies = [
 
 [[package]]
 name = "tycho-ethereum"
-version = "0.544.2"
+version = "0.545.1"
 dependencies = [
  "alloy",
  "async-trait",
@@ -9926,7 +9932,7 @@ dependencies = [
 
 [[package]]
 name = "tycho-execution"
-version = "0.544.2"
+version = "0.545.1"
 dependencies = [
  "alloy",
  "async-trait",
@@ -9952,7 +9958,7 @@ dependencies = [
 
 [[package]]
 name = "tycho-indexer"
-version = "0.544.2"
+version = "0.545.1"
 dependencies = [
  "actix",
  "actix-cors",
@@ -10022,7 +10028,7 @@ dependencies = [
 
 [[package]]
 name = "tycho-integration-test"
-version = "0.544.2"
+version = "0.545.1"
 dependencies = [
  "actix-web",
  "alloy",
@@ -10053,7 +10059,7 @@ dependencies = [
 
 [[package]]
 name = "tycho-protobuf"
-version = "0.544.2"
+version = "0.545.1"
 dependencies = [
  "chrono",
  "num-bigint",
@@ -10077,7 +10083,7 @@ dependencies = [
 
 [[package]]
 name = "tycho-simulation"
-version = "0.544.2"
+version = "0.545.1"
 dependencies = [
  "alloy",
  "alloy-chains",
@@ -10112,6 +10118,7 @@ dependencies = [
  "mockito",
  "num-bigint",
  "num-traits",
+ "proptest",
  "prost 0.13.5",
  "ratatui",
  "reqwest 0.12.23",
@@ -10147,7 +10154,7 @@ dependencies = [
 
 [[package]]
 name = "tycho-storage"
-version = "0.544.2"
+version = "0.545.1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -10174,13 +10181,14 @@ dependencies = [
 
 [[package]]
 name = "tycho-test"
-version = "0.544.2"
+version = "0.545.1"
 dependencies = [
  "alloy",
  "alloy-chains",
  "alloy-rpc-types-trace",
  "async-trait",
  "colored",
+ "derive_more 2.0.1",
  "futures 0.3.31",
  "hex",
  "itertools 0.13.0",
@@ -10189,8 +10197,10 @@ dependencies = [
  "num-bigint",
  "num-rational",
  "num-traits",
+ "pastey",
  "regex",
  "reqwest 0.13.2",
+ "rstest 0.24.0",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -10201,6 +10211,7 @@ dependencies = [
  "tycho-ethereum",
  "tycho-execution",
  "tycho-simulation",
+ "typetag",
  "urlencoding",
 ]
 
