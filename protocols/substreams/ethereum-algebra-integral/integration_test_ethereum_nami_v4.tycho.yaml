@@ -20,3 +20,17 @@ tests:
         static_attributes: {}
         creation_tx: "0x429e23ec274d70e1631d9253ce21a5ef438a2804365ada0e6fdf0a946ee8af08"
         skip_simulation: false
+  # The same pool, stopped while it still runs implementation 0x6580d2f0…3788, which has no
+  # native handler: its quotes run the plugin's own beforeSwap in the generic VM handler, on the
+  # accounts the DCI traced, and give the adaptive fee the plugin sets.
+  - name: test_weth_usdc_pool_on_an_unregistered_implementation
+    start_block: 26171941
+    stop_block: 26297400
+    expected_components:
+      - id: "0x152cfc187a0c0695eb946c3a2f0a8c6604f0026d"
+        tokens:
+          - "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48" # USDC
+          - "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2" # WETH
+        static_attributes: {}
+        creation_tx: "0x429e23ec274d70e1631d9253ce21a5ef438a2804365ada0e6fdf0a946ee8af08"
+        skip_simulation: false
