@@ -29,14 +29,12 @@ use crate::{
         },
         protocol::{
             algebra_integral::plugin::{
-                modules::{
-                    algebra::farming::INCENTIVE_GAS, field_bytes, nami::mevx::AFTER_SWAP_ROUTER_GAS,
-                },
+                modules::{algebra::farming::INCENTIVE_GAS, nami::mevx::AFTER_SWAP_ROUTER_GAS},
                 registry::{
                     register_generic_vm_plugin_handler, PluginCreationParams, PluginHandlerCreator,
                 },
                 PluginFees, PluginHandler, PluginQuote, PluginSwap, StorageOverrides,
-                AFTER_SWAP_FLAG, PLUGIN_CONFIG_ATTRIBUTE,
+                AFTER_SWAP_FLAG,
             },
             vm::{constants::EXTERNAL_ACCOUNT, utils::parse_solidity_error_message},
         },
@@ -236,7 +234,7 @@ impl PluginHandler for VmPlugin {
     }
 }
 
-/// Builds a [`VmPlugin`] for any plugin: it needs only the pool's `plugin_config`.
+/// Builds a [`VmPlugin`] for any plugin: it needs no module attributes.
 struct VmPluginCreator;
 
 impl PluginHandlerCreator for VmPluginCreator {
@@ -244,7 +242,6 @@ impl PluginHandlerCreator for VmPluginCreator {
         &self,
         params: PluginCreationParams<'_>,
     ) -> Result<Box<dyn PluginHandler>, InvalidSnapshotError> {
-        let [plugin_config] = field_bytes::<1>(params.attributes, PLUGIN_CONFIG_ATTRIBUTE)?;
         let engine = create_engine(SHARED_TYCHO_DB.clone(), false).map_err(|error| {
             InvalidSnapshotError::ValueError(format!(
                 "no simulation engine for algebra plugin {}: {error}",
@@ -267,7 +264,7 @@ impl PluginHandlerCreator for VmPluginCreator {
         Ok(Box::new(VmPlugin {
             pool: params.pool,
             plugin: params.plugin,
-            calls_after_swap: plugin_config & AFTER_SWAP_FLAG != 0,
+            calls_after_swap: params.plugin_config & AFTER_SWAP_FLAG != 0,
             block: params.block,
             engine,
         }))
@@ -275,8 +272,8 @@ impl PluginHandlerCreator for VmPluginCreator {
 }
 
 /// Registers [`VmPlugin`] as the generic VM handler.
-pub(super) fn register_generic_handler() -> Result<(), SimulationError> {
-    register_generic_vm_plugin_handler(Box::new(VmPluginCreator))
+pub(super) fn register_generic_handler() {
+    register_generic_vm_plugin_handler(Box::new(VmPluginCreator));
 }
 
 #[cfg(test)]
@@ -439,15 +436,12 @@ mod tests {
     use crate::evm::protocol::algebra_integral::plugin::BEFORE_SWAP_FLAG;
 
     fn plugin_at(pool: Address, plugin: Address, plugin_config: u8) -> Box<dyn PluginHandler> {
-        let attributes = HashMap::from([(
-            PLUGIN_CONFIG_ATTRIBUTE.to_string(),
-            tycho_common::Bytes::from(vec![plugin_config]),
-        )]);
         VmPluginCreator
             .instantiate_plugin_handler(PluginCreationParams {
                 pool,
                 plugin,
-                attributes: &attributes,
+                plugin_config,
+                attributes: &HashMap::new(),
                 block: BlockContext::new(101, 1_012),
             })
             .expect("the VM plugin should build")

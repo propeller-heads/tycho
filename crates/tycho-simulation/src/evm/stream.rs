@@ -916,9 +916,7 @@ impl ProtocolStreamBuilder {
         initialize_hook_handlers().map_err(|e| {
             StreamError::SetUpError(format!("Error initializing hook handlers: {e:?}"))
         })?;
-        initialize_plugin_handlers().map_err(|e| {
-            StreamError::SetUpError(format!("Error initializing plugin handlers: {e:?}"))
-        })?;
+        initialize_plugin_handlers();
         self.install_override_providers();
         let (_, rx) = self.stream_builder.build().await?;
         let decoder = Arc::new(self.decoder);
@@ -976,9 +974,7 @@ impl ProtocolStreamBuilder {
         initialize_hook_handlers().map_err(|e| {
             StreamError::SetUpError(format!("Error initializing hook handlers: {e:?}"))
         })?;
-        initialize_plugin_handlers().map_err(|e| {
-            StreamError::SetUpError(format!("Error initializing plugin handlers: {e:?}"))
-        })?;
+        initialize_plugin_handlers();
         self.install_override_providers();
         let (_, rx) = self.stream_builder.build().await?;
         let decoder = Arc::new(self.decoder);
@@ -1361,10 +1357,7 @@ mod tests {
         use tycho_common::simulation::protocol_sim::BlockContext;
 
         use crate::evm::protocol::algebra_integral::{
-            plugin::{
-                registry::{instantiate_plugin_handler, PluginCreationParams},
-                PLUGIN_CONFIG_ATTRIBUTE,
-            },
+            plugin::registry::{instantiate_plugin_handler, PluginCreationParams},
             state::test_support::{
                 robinhood_module_attributes, NAMI_PLUGIN_CONFIG, PLUGIN, PLUGIN_IMPL_ROBINHOOD,
                 SESSION,
@@ -1375,17 +1368,14 @@ mod tests {
         const POOL: alloy::primitives::Address =
             alloy::primitives::address!("d8b0966a7d4b62c96f841a5cf4db2130dba4d16a");
 
-        let mut attributes = robinhood_module_attributes();
-        attributes.insert(
-            PLUGIN_CONFIG_ATTRIBUTE.to_string(),
-            tycho_common::Bytes::from(vec![NAMI_PLUGIN_CONFIG]),
-        );
+        let attributes = robinhood_module_attributes();
         instantiate_plugin_handler(
             Chain::Robinhood,
             Some(PLUGIN_IMPL_ROBINHOOD),
             PluginCreationParams {
                 pool: POOL,
                 plugin: PLUGIN,
+                plugin_config: NAMI_PLUGIN_CONFIG,
                 attributes: &attributes,
                 block: BlockContext::new(100, SESSION),
             },

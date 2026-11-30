@@ -7,21 +7,20 @@
 //! and are not registered.
 
 use alloy::primitives::{address, Address};
-use tycho_common::{models::Chain, simulation::errors::SimulationError};
+use tycho_common::models::Chain;
 
 use crate::{
     evm::protocol::algebra_integral::plugin::{
         composed::{ComposedPlugin, GasModule, GateModule},
         modules::{
             algebra::farming::Farming,
-            field_bytes,
             nami::{
                 anti_sniper::AntiSniper, fee_override::FeeOverride, fee_source::FeeSource,
                 mevx::Mevx,
             },
         },
         registry::{register_plugin_handler, PluginCreationParams, PluginHandlerCreator},
-        PluginHandler, AFTER_SWAP_FLAG, PLUGIN_CONFIG_ATTRIBUTE,
+        PluginHandler, AFTER_SWAP_FLAG,
     },
     protocol::errors::InvalidSnapshotError,
 };
@@ -76,7 +75,6 @@ impl PluginHandlerCreator for NamiPluginCreator {
         params: PluginCreationParams<'_>,
     ) -> Result<Box<dyn PluginHandler>, InvalidSnapshotError> {
         let fee = FeeOverride::from_attributes(params.attributes, self.sources)?;
-        let [plugin_config] = field_bytes::<1>(params.attributes, PLUGIN_CONFIG_ATTRIBUTE)?;
 
         let mut gates: Vec<Box<dyn GateModule>> = Vec::new();
         let mut gas: Vec<Box<dyn GasModule>> = vec![Box::new(fee)];
@@ -86,7 +84,7 @@ impl PluginHandlerCreator for NamiPluginCreator {
             gas.push(Box::new(anti_sniper));
         }
         // The pool calls `afterSwap`, where these two modules run, only with this flag.
-        if plugin_config & AFTER_SWAP_FLAG != 0 {
+        if params.plugin_config & AFTER_SWAP_FLAG != 0 {
             gas.push(Box::new(Mevx::from_attributes(params.attributes)?));
             gas.push(Box::new(Farming::from_attributes(params.attributes)?));
         }
@@ -124,7 +122,7 @@ const DEPLOYMENTS: [Deployment; 3] = [
 ];
 
 /// Registers the handler of every Nami plugin implementation.
-pub(super) fn register_plugin_handlers() -> Result<(), SimulationError> {
+pub(super) fn register_plugin_handlers() {
     for deployment in &DEPLOYMENTS {
         for (plugins, anti_sniper) in
             [(deployment.plugins, false), (deployment.anti_sniper_plugins, true)]
@@ -134,11 +132,10 @@ pub(super) fn register_plugin_handlers() -> Result<(), SimulationError> {
                     deployment.chain,
                     *plugin,
                     Box::new(NamiPluginCreator { sources: deployment.sources, anti_sniper }),
-                )?;
+                );
             }
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -211,10 +208,8 @@ mod tests {
         #[case] source: Address,
         #[case] fee: u32,
     ) {
-        initialize_plugin_handlers().expect("the handlers should register");
+        initialize_plugin_handlers();
         let mut attributes = robinhood_module_attributes();
-        attributes
-            .insert(PLUGIN_CONFIG_ATTRIBUTE.to_string(), Bytes::from(vec![NAMI_PLUGIN_CONFIG]));
         attributes.insert("fee_override/source".to_string(), Bytes::from(source.to_vec()));
         // An AntiSniper period of 30 minutes that ends at the quote's block: the gate refuses
         // swaps one second before.
@@ -241,6 +236,7 @@ mod tests {
                 PluginCreationParams {
                     pool: PLUGIN,
                     plugin: PLUGIN,
+                    plugin_config: NAMI_PLUGIN_CONFIG,
                     attributes: &attributes,
                     block: BlockContext::new(100, NYSE_PRE_MARKET - 1),
                 },
@@ -266,15 +262,15 @@ mod tests {
         #[case] plugin_config: u8,
         #[case] gas: u64,
     ) {
-        initialize_plugin_handlers().expect("the handlers should register");
-        let mut attributes = robinhood_module_attributes();
-        attributes.insert(PLUGIN_CONFIG_ATTRIBUTE.to_string(), Bytes::from(vec![plugin_config]));
+        initialize_plugin_handlers();
+        let attributes = robinhood_module_attributes();
         let handler = instantiate_plugin_handler(
             Chain::Robinhood,
             Some(PLUGINS_ROBINHOOD[0]),
             PluginCreationParams {
                 pool: PLUGIN,
                 plugin: PLUGIN,
+                plugin_config,
                 attributes: &attributes,
                 block: BlockContext::new(100, NYSE_PRE_MARKET),
             },

@@ -367,17 +367,14 @@ impl AlgebraIntegralState {
                 self.pool
             )));
         };
-        // A handler's composition depends on which hooks the pool calls.
-        let mut attributes = self.plugin.attributes.clone();
-        attributes
-            .insert(PLUGIN_CONFIG_ATTRIBUTE.to_string(), Bytes::from(vec![self.plugin.config]));
         let handler = instantiate_plugin_handler(
             chain,
             self.plugin.implementation,
             PluginCreationParams {
                 pool: self.pool,
                 plugin,
-                attributes: &attributes,
+                plugin_config: self.plugin.config,
+                attributes: &self.plugin.attributes,
                 block: BlockContext::new(
                     self.execution_block_number,
                     self.execution_block_timestamp,
@@ -1094,7 +1091,7 @@ pub(crate) mod test_support {
     pub const WEEKEND: u64 = 1_783_771_200;
 
     pub fn register_handlers() {
-        initialize_plugin_handlers().expect("plugin handler registration should succeed");
+        initialize_plugin_handlers();
     }
 
     fn token(address: &str, symbol: &str) -> Token {

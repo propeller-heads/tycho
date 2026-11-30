@@ -6,16 +6,12 @@
 
 use std::{
     collections::HashMap,
-    sync::{LazyLock, RwLock},
+    sync::{LazyLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard},
 };
 
 use alloy::primitives::Address;
 use tracing::info;
-use tycho_common::{
-    models::Chain,
-    simulation::{errors::SimulationError, protocol_sim::BlockContext},
-    Bytes,
-};
+use tycho_common::{models::Chain, simulation::protocol_sim::BlockContext, Bytes};
 
 use crate::{
     evm::protocol::algebra_integral::plugin::PluginHandler, protocol::errors::InvalidSnapshotError,
@@ -27,6 +23,8 @@ pub struct PluginCreationParams<'a> {
     pub pool: Address,
     /// The plugin the pool names.
     pub plugin: Address,
+    /// The pool's `pluginConfig`: which hooks it calls and whether it accepts the plugin's fee.
+    pub plugin_config: u8,
     /// The `<module>/<field>` attributes decoded from the plugin's storage.
     pub attributes: &'a HashMap<String, Bytes>,
     /// The block the first quote is expected to execute in.
@@ -108,8 +106,18 @@ impl PluginRegistry {
 static REGISTRY: LazyLock<RwLock<PluginRegistry>> =
     LazyLock::new(|| RwLock::new(PluginRegistry::default()));
 
-fn poisoned<T>(error: &std::sync::PoisonError<T>) -> SimulationError {
-    SimulationError::FatalError(format!("algebra plugin registry lock poisoned: {error}"))
+// Every write is one insert or assignment, so a panic elsewhere while the lock was held cannot
+// leave the registry half-updated: a poisoned lock is used as it is.
+fn read_registry() -> RwLockReadGuard<'static, PluginRegistry> {
+    REGISTRY
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+fn write_registry() -> RwLockWriteGuard<'static, PluginRegistry> {
+    REGISTRY
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Registers `creator` as the native handler for plugins running `implementation` on `chain`,
@@ -118,25 +126,16 @@ pub fn register_plugin_handler(
     chain: Chain,
     implementation: Address,
     creator: Box<dyn PluginHandlerCreator>,
-) -> Result<(), SimulationError> {
-    REGISTRY
-        .write()
-        .map_err(|e| poisoned(&e))?
+) {
+    write_registry()
         .native
         .insert((chain, implementation), creator);
-    Ok(())
 }
 
 /// Registers `creator` as the handler for plugins with no native handler on the chains in
 /// [`GENERIC_VM_PLUGIN_CHAINS`], replacing any previous one.
-pub fn register_generic_vm_plugin_handler(
-    creator: Box<dyn PluginHandlerCreator>,
-) -> Result<(), SimulationError> {
-    REGISTRY
-        .write()
-        .map_err(|e| poisoned(&e))?
-        .generic_vm = Some(creator);
-    Ok(())
+pub fn register_generic_vm_plugin_handler(creator: Box<dyn PluginHandlerCreator>) {
+    write_registry().generic_vm = Some(creator);
 }
 
 /// Builds the [`PluginHandler`] for a plugin running `implementation` on `chain`.
@@ -153,10 +152,7 @@ pub fn instantiate_plugin_handler(
     implementation: Option<Address>,
     params: PluginCreationParams<'_>,
 ) -> Result<Box<dyn PluginHandler>, InvalidSnapshotError> {
-    REGISTRY
-        .read()
-        .map_err(|e| InvalidSnapshotError::VMError(poisoned(&e)))?
-        .instantiate(chain, implementation, params)
+    read_registry().instantiate(chain, implementation, params)
 }
 
 #[cfg(test)]
@@ -203,6 +199,7 @@ mod tests {
         let params = PluginCreationParams {
             pool: POOL,
             plugin: PLUGIN,
+            plugin_config: 0,
             attributes: &attributes,
             block: BlockContext::new(1, 1),
         };
@@ -277,6 +274,7 @@ mod tests {
             let params = PluginCreationParams {
                 pool: POOL,
                 plugin: PLUGIN,
+                plugin_config: 0,
                 attributes: &attributes,
                 block: BlockContext::new(1, 1),
             };
@@ -288,12 +286,10 @@ mod tests {
             message
         };
 
-        register_plugin_handler(Chain::Base, implementation, Box::new(NamedCreator("first")))
-            .expect("registration should succeed");
+        register_plugin_handler(Chain::Base, implementation, Box::new(NamedCreator("first")));
         assert_eq!(instantiate(), "first");
 
-        register_plugin_handler(Chain::Base, implementation, Box::new(NamedCreator("second")))
-            .expect("registration should succeed");
+        register_plugin_handler(Chain::Base, implementation, Box::new(NamedCreator("second")));
         assert_eq!(instantiate(), "second");
     }
 }
