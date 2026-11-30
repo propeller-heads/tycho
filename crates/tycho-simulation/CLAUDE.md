@@ -47,25 +47,16 @@ for any protocol indexed by Tycho.
     and changes ticks only through `Arc::make_mut`
   - **Algebra Integral** (`algebra_integral/`): native state shared by every DEX built on
     Algebra Integral 1.2, each under its own protocol system (`nami_v4` is the first).
-    `AlgebraIntegralState` walks the tick list in `state.rs` with the step math of
-    `swap_math.rs`; a pool whose `plugin_config` has `BEFORE_SWAP` takes its fee, its hook gas
-    and the gas its plugin adds per crossed tick from a `PluginHandler` (`plugin/`), otherwise
-    it charges its stored fee. Handlers register per `(Chain, plugin implementation)` in
-    `plugin/registry.rs`, with a generic VM fallback on Ethereum only (`plugin/vm.rs`, which
-    runs the plugin's own `beforeSwap` in `revm` and estimates `afterSwap`);
-    `plugin/deployments/<dex>.rs` holds each DEX's implementations and
-    `initialize_plugin_handlers` registers them when a stream is built. A native handler is a
-    `ComposedPlugin` of fee, gate and gas modules. `plugin/modules/<vendor>/<module>.rs` decodes
-    the `<module>/<field>` attributes that the file of the same path in
-    `protocols/substreams/ethereum-algebra-integral` emits; every field is emitted
-    when a pool names its plugin, so modules read with `field_bytes` and never default a missing
-    one. `quote` takes the storage overrides the pool state keeps (earlier swaps' writes,
-    pending-block state, set through `set_pending_overrides`), which only a VM handler uses. The state keeps the plugin's implementation and
-    module attributes and rebuilds the handler when a delta changes them: a plugin it cannot
-    reproduce stops the pool's quotes, at a snapshot as after a delta, without failing the decode
-    or the delta. Its serialized form holds those attributes, so deserializing needs the handlers
-    registered. Nami's fee sources (`modules/nami/nyse_fee_source.rs`, `gold_fee_source.rs`) are
-    ports of pure contracts, checked against `testdata/` recorded from the Solidity
+    `AlgebraIntegralState` (`state.rs`, step math in `swap_math.rs`) charges the pool's stored
+    fee, or, when its `plugin_config` has `BEFORE_SWAP`, the fee and gas of a `PluginHandler`
+    (`plugin/`). Handlers register per `(Chain, plugin implementation)` in
+    `plugin/registry.rs`, which also names the chains with a generic VM fallback
+    (`plugin/vm.rs`); `plugin/deployments/<dex>.rs` lists each DEX's implementations, and
+    `initialize_plugin_handlers` registers them when a stream is built. A native handler composes
+    the modules in `plugin/modules/<vendor>/`, each decoding the attributes that the file of the
+    same path in `protocols/substreams/ethereum-algebra-integral` emits. A plugin the state
+    cannot reproduce stops that pool's quotes without failing the decode or the delta, and
+    deserializing a state needs the handlers registered
   - **Hybrid** (`fluid/`, `balancer_v3/`, `curve/`): native Rust quote math over VM-indexed pool
     state (each has both `state.rs` and `vm.rs`)
   - **VM** (`vm/`): Generic Solidity adapter (`TychoSimulationContract`) executed in `revm` for
