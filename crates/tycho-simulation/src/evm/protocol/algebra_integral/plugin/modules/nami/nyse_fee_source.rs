@@ -126,6 +126,7 @@ fn is_holiday(year: u64, month: u64, day: u64) -> bool {
     }
 }
 
+/// Good Friday by date, through 2030 as the contract lists it; later years have none.
 fn is_good_friday(year: u64, month: u64, day: u64) -> bool {
     match year {
         2026 => month == 4 && day == 3,

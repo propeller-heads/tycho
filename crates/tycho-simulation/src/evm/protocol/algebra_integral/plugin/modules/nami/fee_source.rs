@@ -12,6 +12,7 @@ use crate::evm::protocol::algebra_integral::plugin::modules::nami::{
 /// What a source's `segmentAt` returns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Segment {
+    /// The segment the moment falls in.
     pub id: u8,
     /// The segment the fee is moving toward; equal to `id` outside a transition.
     pub next_id: u8,
@@ -63,9 +64,10 @@ pub(super) fn spike(spike: u8, next: u8, since: u64, duration: u64) -> Segment {
     Segment { id: spike, next_id: next, blend_bps: bps(elapsed, duration) }
 }
 
-/// `part` of `whole` in basis points, for `part <= whole`.
+/// `part` of `whole` in basis points, for `part <= whole`, which keeps it at most 10,000.
 pub(super) fn bps(part: u64, whole: u64) -> u16 {
-    u16::try_from(part * 10_000 / whole).unwrap_or(u16::MAX)
+    let bps = part.min(whole) * 10_000 / whole;
+    u16::try_from(bps).expect("at most 10,000 basis points fit a u16")
 }
 
 #[cfg(test)]
@@ -113,7 +115,10 @@ mod tests {
     }
 
     // The references are the contracts' answers every 40,037 seconds from 1 January 2026 to
-    // 1 January 2031, produced by running `segmentAt` of the Solidity sources in Foundry.
+    // 1 January 2031: `segmentAt` of the verified sources of the NYSE fee source
+    // `0x146669E5670c08730599ED8182AC979c5d04E5d2` (Base) and the gold fee source
+    // `0xA7f5e79C7c88A917993dd4785dA700214C4429a6` (Ethereum), run in Foundry. Rows sampled
+    // across the range match the deployed contracts' answers.
     #[rstest]
     #[case::nyse(FeeSource::Nyse, include_str!("testdata/nyse_segments.csv"))]
     #[case::gold(FeeSource::Gold, include_str!("testdata/gold_segments.csv"))]

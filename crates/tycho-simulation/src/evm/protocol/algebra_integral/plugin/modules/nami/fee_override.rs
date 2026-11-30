@@ -127,13 +127,10 @@ impl FeeOverride {
             *fee = u16::from_be_bytes([bytes[0], bytes[1]]);
         }
         let segments = if source_enabled {
-            let mut known = None;
-            for (candidate, source) in sources {
-                if *candidate == address {
-                    known = Some(*source);
-                }
-            }
-            let Some(source) = known else {
+            let known = sources
+                .iter()
+                .find(|(candidate, _)| *candidate == address);
+            let Some(&(_, source)) = known else {
                 return Err(InvalidSnapshotError::ValueError(format!(
                     "unsupported fee source {address}: its segments cannot be reproduced"
                 )));
@@ -220,16 +217,17 @@ impl FeeOverride {
     }
 }
 
-/// The contract returns its fee as a `uint16`. Every path keeps it in range, so a wider value
-/// means this port has diverged from it.
+/// Narrows a fee to the `uint16` the contract returns it as. Every path keeps it in range, so a
+/// wider value means this port has diverged from the contract.
 fn narrow(fee: u64) -> Result<u16, SimulationError> {
-    u16::try_from(fee).map_err(|error| {
-        SimulationError::FatalError(format!("fee {fee} does not fit the plugin's uint16: {error}"))
+    u16::try_from(fee).map_err(|_out_of_range| {
+        SimulationError::FatalError(format!("fee {fee} does not fit the plugin's uint16"))
     })
 }
 
 impl FeeModule for FeeOverride {
-    /// The pool reads a zero from the plugin as no override and keeps the fee it last stored.
+    /// The module's fee as the pool's override. A zero is no override: the pool keeps the fee
+    /// it last stored.
     fn fees(
         &self,
         zero_for_one: bool,
@@ -245,7 +243,7 @@ impl FeeModule for FeeOverride {
 }
 
 impl GasModule for FeeOverride {
-    fn gas(&self, _zero_for_one: bool) -> u64 {
+    fn gas(&self) -> u64 {
         if self.segments.is_some() {
             BEFORE_SWAP_GAS + FEE_SOURCE_GAS
         } else {
@@ -656,7 +654,6 @@ mod tests {
     fn before_swap_gas_counts_the_source(#[case] config: Config, #[case] gas: u64) {
         let module = config.module();
 
-        assert_eq!(GasModule::gas(&module, true), gas);
-        assert_eq!(GasModule::gas(&module, false), gas);
+        assert_eq!(GasModule::gas(&module), gas);
     }
 }

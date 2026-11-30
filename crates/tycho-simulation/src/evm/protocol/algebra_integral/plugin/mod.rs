@@ -38,6 +38,7 @@ pub type StorageOverrides = HashMap<Address, HashMap<U256, U256>>;
 /// The swap a plugin is asked about, as the pool passes it to `beforeSwap`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PluginSwap {
+    /// Whether the swap sells token0 for token1.
     pub zero_for_one: bool,
     /// Positive for an exact input, negative for an exact output.
     pub amount_specified: I256,
@@ -61,30 +62,27 @@ pub struct PluginFees {
 /// What a plugin does to one swap.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PluginQuote {
-    /// Fee the pool charges for this swap, in hundredths of a bip. `None` keeps the pool's last
-    /// fee.
-    pub override_fee: Option<u32>,
-    /// Fee the plugin takes on top, in hundredths of a bip.
-    pub plugin_fee: u32,
-    /// Gas of the plugin's `beforeSwap` and `afterSwap`, including what the pool spends calling
-    /// them.
+    pub fees: PluginFees,
+    /// Gas of the plugin's `beforeSwap` and `afterSwap` for a swap that crosses no initialized
+    /// tick, including what the pool spends calling them.
     pub gas: u64,
-    /// Gas the plugin adds for each initialized tick the swap crosses, on top of the pool's own
-    /// crossing cost.
+    /// Gas the plugin's hooks add for each initialized tick the swap crosses, on top of the
+    /// pool's own crossing cost.
     pub gas_per_crossed_tick: u64,
-    /// Storage the hooks wrote, which a later swap in the same block must run against. Native
-    /// handlers leave it empty: nothing they read is written during a swap.
+    /// Storage the hooks write during the swap, which a later swap in the same block runs
+    /// against. Empty when the hooks write nothing the handler reads.
     pub storage_writes: StorageOverrides,
 }
 
 /// One pool's plugin, rebuilt whenever the attributes it is decoded from change.
 pub trait PluginHandler: Debug + Send + Sync + 'static {
-    /// Fees and hook gas for `swap` at the current execution block.
+    /// The fees, hook gas and storage writes of `swap` at the current execution block.
     ///
     /// `overrides` is storage that differs from the indexed state: what earlier swaps in the
-    /// block wrote, as their quotes' `storage_writes` reported, and pending-block state. The pool
-    /// state keeps it and passes it in. Native handlers ignore it; a handler that runs the hooks
-    /// in the VM runs them against it.
+    /// block wrote, as their quotes' `storage_writes` reported, and pending-block state. A handler
+    /// whose answer depends on storage reads it through `overrides` first.
+    ///
+    /// Fails when the pool would revert the swap or the handler cannot answer.
     fn quote(
         &self,
         swap: &PluginSwap,

@@ -40,7 +40,7 @@ pub struct AntiSniper {
 impl AntiSniper {
     /// Reads the `anti_sniper/*` attributes.
     ///
-    /// Fails when an attribute has the wrong width.
+    /// Fails when an attribute is missing or has the wrong width.
     pub fn from_attributes(
         attributes: &HashMap<String, Bytes>,
     ) -> Result<Self, InvalidSnapshotError> {
@@ -77,7 +77,7 @@ impl GateModule for AntiSniper {
 }
 
 impl GasModule for AntiSniper {
-    fn gas(&self, _zero_for_one: bool) -> u64 {
+    fn gas(&self) -> u64 {
         CHECK_GAS
     }
 
@@ -164,11 +164,10 @@ mod tests {
     }
 
     #[test]
-    fn check_costs_gas_in_both_directions() {
+    fn check_costs_gas() {
         let module = AntiSniper::from_attributes(&attributes(832_986, PERIOD, START))
             .expect("the configuration should decode");
 
-        assert_eq!(module.gas(true), 9_000);
-        assert_eq!(module.gas(false), 9_000);
+        assert_eq!(module.gas(), 9_000);
     }
 }

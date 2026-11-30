@@ -1,7 +1,11 @@
-//! Local time of a US market, ported from Nami's `UsMarketTime` library.
+//! Local time of a US market, ported from Nami's `UsMarketTime` library
+//! (`contracts/sources/UsMarketTime.sol` in the verified source of the NYSE fee source
+//! `0x146669E5670c08730599ED8182AC979c5d04E5d2` on Base and the gold fee source
+//! `0xA7f5e79C7c88A917993dd4785dA700214C4429a6` on Ethereum).
 //!
 //! Civil date arithmetic and the US daylight saving rule, computed from a timestamp alone. Every
-//! function mirrors the Solidity one of the same name, operation for operation.
+//! function mirrors the Solidity one of the same name, operation for operation. Only
+//! [`to_local`] adds a check of its own: it refuses timestamps a `uint40` cannot hold.
 
 const DAY: u64 = 86_400;
 const HOUR: u64 = 3_600;

@@ -9,7 +9,7 @@ use crate::{
         plugin::PLUGIN_CONFIG_ATTRIBUTE,
         state::{
             decode_optional_address, decode_sqrt_price, is_plugin_module_attribute, parse_tick_key,
-            AlgebraIntegralState, PluginSetup,
+            AlgebraIntegralState, PluginSetup, PLUGIN_ATTRIBUTE, PLUGIN_IMPL_ATTRIBUTE,
         },
     },
     protocol::{
@@ -28,9 +28,10 @@ impl TryFromWithBlock<ComponentWithState, BlockHeader> for AlgebraIntegralState 
     /// tick, including ones with zero net liquidity, and every other `<module>/<field>`
     /// attribute belongs to the plugin.
     ///
-    /// Fails when the component id is not the pool address or a required attribute is missing
-    /// or malformed. A pool that calls a plugin the simulation cannot reproduce, or that calls
-    /// its plugin without `decoder_context.chain`, decodes but is not quoted.
+    /// Fails when the component id is not the pool address, a required attribute is missing, or
+    /// an attribute it reads, required or optional, is malformed. A pool that calls a plugin the
+    /// simulation cannot reproduce, or that calls its plugin without `decoder_context.chain`,
+    /// decodes but is not quoted.
     async fn try_from_with_header(
         snapshot: ComponentWithState,
         block: BlockHeader,
@@ -55,8 +56,8 @@ impl TryFromWithBlock<ComponentWithState, BlockHeader> for AlgebraIntegralState 
                 .map_err(|err| InvalidSnapshotError::ValueError(format!("attribute {key}: {err}"))),
             None => Ok(None),
         };
-        let plugin = optional_address("plugin")?;
-        let implementation = optional_address("plugin_impl")?;
+        let plugin = optional_address(PLUGIN_ATTRIBUTE)?;
+        let implementation = optional_address(PLUGIN_IMPL_ATTRIBUTE)?;
         let config = match attrs.get(PLUGIN_CONFIG_ATTRIBUTE) {
             Some(value) => u8::try_from(value.clone())?,
             None => 0,
@@ -64,12 +65,12 @@ impl TryFromWithBlock<ComponentWithState, BlockHeader> for AlgebraIntegralState 
 
         let mut ticks = Vec::new();
         let mut module_attributes = HashMap::new();
-        for (key, value) in &attrs {
-            if let Some(index) = parse_tick_key(key) {
+        for (key, value) in attrs {
+            if let Some(index) = parse_tick_key(&key) {
                 let index = index.map_err(InvalidSnapshotError::ValueError)?;
-                ticks.push((index, i128::try_from(value.clone())?));
-            } else if is_plugin_module_attribute(key) {
-                module_attributes.insert(key.clone(), value.clone());
+                ticks.push((index, i128::try_from(value)?));
+            } else if is_plugin_module_attribute(&key) {
+                module_attributes.insert(key, value);
             }
         }
 
@@ -225,8 +226,9 @@ mod tests {
         assert_eq!(decoded.fee(), 0.0014);
     }
 
-    /// A failed snapshot decode drops every protocol's state in its message, so a plugin the
-    /// simulation cannot reproduce decodes to a pool that is not quoted.
+    /// A failed snapshot decode drops every protocol's state in its message (unless the decoder
+    /// skips failed states), so a plugin the simulation cannot reproduce decodes to a pool that
+    /// is not quoted.
     #[rstest]
     #[case::no_chain(plugin_pool_attributes(), None, "needs the pool's chain")]
     #[case::implementation_of_another_chain(
@@ -245,7 +247,7 @@ mod tests {
         "adapt to volatility"
     )]
     #[tokio::test]
-    async fn pool_whose_plugin_cannot_be_reproduced_decodes_and_is_not_quoted(
+    async fn pool_whose_plugin_cannot_be_reproduced_decodes_unquoted(
         #[case] attributes: HashMap<String, Bytes>,
         #[case] chain: Option<Chain>,
         #[case] reason: &str,
@@ -290,18 +292,24 @@ mod tests {
     }
 
     #[rstest]
+    #[case::liquidity("liquidity", vec![0x01; 17])]
     #[case::tick("tick", vec![0x01; 9])]
     #[case::fee("fee", vec![0x01; 5])]
     #[case::sqrt_price("sqrt_price_x96", vec![0x01; 33])]
     #[case::plugin("plugin", vec![0x01; 3])]
+    #[case::plugin_impl("plugin_impl", vec![0x01; 3])]
+    #[case::plugin_config("plugin_config", vec![0x01; 2])]
     #[case::tick_index("ticks/x", vec![0x01])]
+    #[case::tick_liquidity("ticks/5", vec![0x01; 17])]
     #[tokio::test]
     async fn malformed_attribute_is_rejected(#[case] name: &str, #[case] value: Vec<u8>) {
         let mut attributes = pool_attributes();
         attributes.insert(name.to_string(), Bytes::from(value));
 
-        let result = decode(attributes, None).await;
+        let error = decode(attributes, None)
+            .await
+            .expect_err("a malformed attribute should not decode");
 
-        assert!(result.is_err());
+        assert!(matches!(error, InvalidSnapshotError::ValueError(_)), "{error:?}");
     }
 }

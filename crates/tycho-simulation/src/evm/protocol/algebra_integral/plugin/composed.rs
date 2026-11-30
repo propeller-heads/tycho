@@ -1,9 +1,10 @@
 //! A native plugin handler assembled from modules.
 //!
 //! An Algebra plugin implementation is a set of modules (dynamic fee, MEVX, farming, ...) behind
-//! one contract. Each module affects a quote in one of three ways, and gets one trait per way:
-//! it sets the fee ([`FeeModule`]), it can stop the pool from swapping ([`GateModule`]), or it
-//! only spends gas ([`GasModule`]). A [`ComposedPlugin`] holds the modules of one implementation.
+//! one contract. A module can affect a quote in three ways, with one trait for each: it sets the
+//! fee ([`FeeModule`]), it can stop the pool from swapping ([`GateModule`]), and it spends gas
+//! ([`GasModule`]). One module can implement several of them. A [`ComposedPlugin`] holds the
+//! modules of one implementation.
 
 use std::fmt::Debug;
 
@@ -32,11 +33,11 @@ pub trait GateModule: Debug + Send + Sync + 'static {
 
 /// A module that adds work to the plugin's hooks.
 pub trait GasModule: Debug + Send + Sync + 'static {
-    /// Gas the module adds to a swap in the given direction.
-    fn gas(&self, zero_for_one: bool) -> u64;
+    /// Gas the module adds to a swap that crosses no initialized tick.
+    fn gas(&self) -> u64;
 
-    /// Gas the module adds for each initialized tick a swap in the given direction crosses.
-    fn gas_per_crossed_tick(&self, _zero_for_one: bool) -> u64 {
+    /// Gas the module adds for each initialized tick a swap crosses.
+    fn gas_per_crossed_tick(&self) -> u64 {
         0
     }
 
@@ -53,8 +54,8 @@ pub struct ComposedPlugin {
 }
 
 impl ComposedPlugin {
-    /// `block` is the block the first quote is expected to execute in; [`Self::apply_block`]
-    /// moves it afterwards.
+    /// Builds the handler of one plugin from its modules. `block` is the block the first quote is
+    /// expected to execute in; [`Self::apply_block`] moves it afterwards.
     pub fn new(
         fee: Box<dyn FeeModule>,
         gates: Vec<Box<dyn GateModule>>,
@@ -64,17 +65,14 @@ impl ComposedPlugin {
         Self { fee, gates, gas, block }
     }
 
-    /// Sums `cost` over the gas modules.
-    fn sum_gas(&self, cost: impl Fn(&dyn GasModule) -> u64) -> Result<u64, SimulationError> {
+    /// Sums `cost` over the gas modules. Gas figures are estimates, so the sum saturates like
+    /// every other gas sum of the pool's quote.
+    fn sum_gas(&self, cost: impl Fn(&dyn GasModule) -> u64) -> u64 {
         let mut total = 0u64;
         for module in &self.gas {
-            total = total
-                .checked_add(cost(module.as_ref()))
-                .ok_or_else(|| {
-                    SimulationError::FatalError("plugin hook gas overflows u64".to_string())
-                })?;
+            total = total.saturating_add(cost(module.as_ref()));
         }
-        Ok(total)
+        total
     }
 
     /// Everything a quote depends on besides the swap's direction, for both directions. A fee
@@ -114,15 +112,12 @@ impl PluginHandler for ComposedPlugin {
                 self.block.number()
             )));
         }
-        let fees = self
-            .fee
-            .fees(swap.zero_for_one, &self.block)?;
         Ok(PluginQuote {
-            override_fee: fees.override_fee,
-            plugin_fee: fees.plugin_fee,
-            gas: self.sum_gas(|module| module.gas(swap.zero_for_one))?,
-            gas_per_crossed_tick: self
-                .sum_gas(|module| module.gas_per_crossed_tick(swap.zero_for_one))?,
+            fees: self
+                .fee
+                .fees(swap.zero_for_one, &self.block)?,
+            gas: self.sum_gas(|module| module.gas()),
+            gas_per_crossed_tick: self.sum_gas(|module| module.gas_per_crossed_tick()),
             storage_writes: StorageOverrides::new(),
         })
     }
@@ -211,16 +206,12 @@ mod tests {
     struct FixedGas(u64);
 
     impl GasModule for FixedGas {
-        fn gas(&self, zero_for_one: bool) -> u64 {
-            if zero_for_one {
-                self.0
-            } else {
-                self.0 + 1
-            }
+        fn gas(&self) -> u64 {
+            self.0
         }
 
-        fn gas_per_crossed_tick(&self, _zero_for_one: bool) -> u64 {
-            self.0 * 100
+        fn gas_per_crossed_tick(&self) -> u64 {
+            self.0.saturating_mul(100)
         }
 
         fn clone_box(&self) -> Box<dyn GasModule> {
@@ -247,13 +238,21 @@ mod tests {
     }
 
     #[rstest]
-    #[case::zero_for_one(true, 500, 30)]
-    #[case::one_for_zero(false, 1000, 32)]
-    fn quote_takes_fees_from_the_fee_module_and_sums_gas(
-        #[case] zero_for_one: bool,
-        #[case] fee: u32,
-        #[case] gas: u64,
-    ) {
+    #[case::zero_for_one(true, 500)]
+    #[case::one_for_zero(false, 1000)]
+    fn quote_takes_fees_from_the_fee_module(#[case] zero_for_one: bool, #[case] fee: u32) {
+        let plugin = ComposedPlugin::new(flat_fee(500), Vec::new(), Vec::new(), at(100));
+
+        let quote = plugin
+            .quote(&swap(zero_for_one), &StorageOverrides::new())
+            .expect("an open plugin should quote");
+
+        assert_eq!(quote.fees, PluginFees { override_fee: Some(fee), plugin_fee: 0 });
+        assert!(quote.storage_writes.is_empty());
+    }
+
+    #[test]
+    fn quote_sums_the_gas_modules() {
         let plugin = ComposedPlugin::new(
             flat_fee(500),
             Vec::new(),
@@ -262,19 +261,11 @@ mod tests {
         );
 
         let quote = plugin
-            .quote(&swap(zero_for_one), &StorageOverrides::new())
+            .quote(&swap(true), &StorageOverrides::new())
             .expect("an open plugin should quote");
 
-        assert_eq!(
-            quote,
-            PluginQuote {
-                override_fee: Some(fee),
-                plugin_fee: 0,
-                gas,
-                gas_per_crossed_tick: 3_000,
-                storage_writes: StorageOverrides::new(),
-            }
-        );
+        assert_eq!(quote.gas, 30);
+        assert_eq!(quote.gas_per_crossed_tick, 3_000);
     }
 
     #[test]
@@ -290,7 +281,7 @@ mod tests {
     }
 
     #[test]
-    fn gas_overflow_is_an_error() {
+    fn gas_sum_saturates() {
         let plugin = ComposedPlugin::new(
             flat_fee(500),
             Vec::new(),
@@ -298,14 +289,12 @@ mod tests {
             at(100),
         );
 
-        let error = plugin
+        let quote = plugin
             .quote(&swap(true), &StorageOverrides::new())
-            .expect_err("summed gas above u64::MAX should not wrap");
+            .expect("an open plugin should quote");
 
-        let SimulationError::FatalError(message) = error else {
-            panic!("expected a fatal error, got {error:?}");
-        };
-        assert!(message.contains("overflows"), "{message}");
+        assert_eq!(quote.gas, u64::MAX);
+        assert_eq!(quote.gas_per_crossed_tick, u64::MAX);
     }
 
     #[rstest]
@@ -382,7 +371,7 @@ mod tests {
         let quote = plugin
             .quote(&swap(true), &StorageOverrides::new())
             .expect("the plugin opened at 150");
-        assert_eq!(quote.override_fee, Some(800));
+        assert_eq!(quote.fees.override_fee, Some(800));
     }
 
     #[test]
@@ -400,7 +389,7 @@ mod tests {
         let quote = clone
             .quote(&swap(true), &StorageOverrides::new())
             .expect("the clone should quote");
-        assert_eq!(quote.override_fee, Some(500));
+        assert_eq!(quote.fees.override_fee, Some(500));
         assert_eq!(quote.gas, 10);
     }
 }

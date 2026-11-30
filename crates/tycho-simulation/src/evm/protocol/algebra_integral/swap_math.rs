@@ -5,8 +5,8 @@
 //! three places that change results by a few wei: exact output decides the target is reached with
 //! `>` instead of `>=`, the rounded-down token0 delta is not a floor `mulDiv`, and an overflowing
 //! product errors where the contracts fall back to a second formula. This port matches the
-//! contracts. `NamiV4State` only ever swaps exact input; the exact-output branches stay so the
-//! port stays whole and testable against the contracts.
+//! contracts. `AlgebraIntegralState` only ever swaps exact input; the exact-output branches stay so
+//! the port stays whole and testable against the contracts.
 use alloy::primitives::{I256, U256};
 use tycho_common::simulation::errors::SimulationError;
 
@@ -198,8 +198,16 @@ pub(super) fn move_price_towards_target(
     amount_available: I256,
     fee: u32,
 ) -> Result<PriceMovement, SimulationError> {
+    let Some(fee_complement) = FEE_DENOMINATOR
+        .checked_sub(fee)
+        .filter(|complement| *complement > 0)
+    else {
+        return Err(SimulationError::RecoverableError(format!(
+            "swap fee {fee} is not below 100%; the pool would revert"
+        )));
+    };
     let fee_u256 = U256::from(fee);
-    let fee_complement = U256::from(FEE_DENOMINATOR - fee);
+    let fee_complement = U256::from(fee_complement);
 
     if !amount_available.is_negative() {
         let amount_available = amount_available.into_raw();
@@ -257,6 +265,7 @@ mod tests {
     use std::str::FromStr;
 
     use super::*;
+    use crate::evm::protocol::u256_num::u256_to_biguint;
 
     // sqrt(1) in Q64.96
     fn price_one() -> U256 {
@@ -264,7 +273,7 @@ mod tests {
     }
 
     #[test]
-    fn test_token_deltas_round_in_the_pools_favor() {
+    fn token_deltas_round_in_the_pools_favor() {
         let lower = price_one();
         let upper = U256::from_str("87150978765690771352898345369").unwrap(); // ~sqrt(1.21)
         let liquidity = 1_000_000_000_000_000_000u128;
@@ -279,12 +288,12 @@ mod tests {
     }
 
     #[test]
-    fn test_token0_delta_rejects_zero_lower_price() {
+    fn token0_delta_rejects_zero_lower_price() {
         assert!(get_token0_delta(U256::ZERO, price_one(), 1, true).is_err());
     }
 
     #[test]
-    fn test_exact_input_reaching_target_charges_fee_on_input() {
+    fn exact_input_reaching_target_charges_fee_on_input() {
         let current = price_one();
         let target = current - (current >> 10);
         let step = move_price_towards_target(
@@ -298,13 +307,14 @@ mod tests {
         .unwrap();
 
         assert_eq!(step.result_price, target);
-        let expected_fee =
-            mul_div_rounding_up(step.input, U256::from(3_000), U256::from(997_000)).unwrap();
-        assert_eq!(step.fee_amount, expected_fee);
+        // The fee on an input that is 99.7% of what the trader pays, rounded up.
+        let input = u256_to_biguint(step.input);
+        let expected_fee = (input * 3_000u32 + 996_999u32) / 997_000u32;
+        assert_eq!(u256_to_biguint(step.fee_amount), expected_fee);
     }
 
     #[test]
-    fn test_exact_input_partial_step_keeps_the_remainder_as_fee() {
+    fn exact_input_partial_step_keeps_the_remainder_as_fee() {
         let current = price_one();
         let target = current >> 1;
         let amount = U256::from(1_000_000u64);
@@ -323,8 +333,9 @@ mod tests {
     }
 
     #[test]
-    fn test_exact_output_equal_to_step_output_reaches_the_target() {
-        // Algebra treats `amount == output` as reaching the target (Uniswap V3 uses `>`).
+    fn exact_output_equal_to_step_output_reaches_the_target() {
+        // Algebra treats `amount == output` as reaching the target, as Uniswap V3 does; the
+        // shared `utils::uniswap` port uses `>`.
         let current = price_one();
         let target = current - (current >> 20);
         let liquidity = 1_000_000_000_000_000_000u128;
@@ -345,7 +356,7 @@ mod tests {
     }
 
     #[test]
-    fn test_zero_liquidity_jumps_to_target_without_fee() {
+    fn zero_liquidity_jumps_to_target_without_fee() {
         let current = price_one();
         let target = current >> 1;
         let step = move_price_towards_target(

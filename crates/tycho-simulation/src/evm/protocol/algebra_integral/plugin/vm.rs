@@ -18,7 +18,7 @@ use alloy::{
     primitives::{Address, Bytes as AlloyBytes, U160, U256},
     sol_types::SolCall,
 };
-use revm::{state::AccountInfo, DatabaseRef};
+use revm::{interpreter::gas::calculate_initial_tx_gas, state::AccountInfo, DatabaseRef};
 use tycho_common::simulation::{errors::SimulationError, protocol_sim::BlockContext};
 
 use crate::{
@@ -29,17 +29,20 @@ use crate::{
         },
         protocol::{
             algebra_integral::plugin::{
-                modules::field_bytes,
+                modules::{
+                    algebra::farming::INCENTIVE_GAS, field_bytes, nami::mevx::AFTER_SWAP_ROUTER_GAS,
+                },
                 registry::{
                     register_generic_vm_plugin_handler, PluginCreationParams, PluginHandlerCreator,
                 },
-                PluginHandler, PluginQuote, PluginSwap, StorageOverrides, AFTER_SWAP_FLAG,
-                PLUGIN_CONFIG_ATTRIBUTE,
+                PluginFees, PluginHandler, PluginQuote, PluginSwap, StorageOverrides,
+                AFTER_SWAP_FLAG, PLUGIN_CONFIG_ATTRIBUTE,
             },
             vm::{constants::EXTERNAL_ACCOUNT, utils::parse_solidity_error_message},
         },
         simulation::{
             BlockEnvOverrides, SimulationEngine, SimulationEngineError, SimulationParameters,
+            SIMULATION_SPEC,
         },
     },
     protocol::errors::InvalidSnapshotError,
@@ -67,29 +70,24 @@ const PLUGIN_CALL_OVERHEAD_GAS: u64 = 2_600;
 /// An estimate of `afterSwap` for a plugin the simulation has no figures for: the generic
 /// handler's plugins, and a registered plugin on a pool that calls only `afterSwap`. It is the
 /// one `afterSwap` measured, Nami's with a MEVX router and a farming incentive on a swap that
-/// stays inside its tick: 47.1k in 8 of 9 swaps of Base pool `0x0E8AF367…7237` between blocks
-/// 61560000 and 61622000. Another plugin's hook can cost more or less.
-pub(crate) const AFTER_SWAP_ESTIMATE_GAS: u64 = 47_000;
+/// crosses no tick, as those modules' figures add up. Another plugin's hook can cost more or less.
+pub(crate) const AFTER_SWAP_ESTIMATE_GAS: u64 = AFTER_SWAP_ROUTER_GAS + INCENTIVE_GAS;
 
 /// Gas every simulated transaction is charged up front: the base cost and its calldata. In a real
 /// swap the pool calls the plugin from inside the transaction, so neither part is spent.
 fn intrinsic_gas(calldata: &[u8]) -> u64 {
-    21_000 +
-        calldata
-            .iter()
-            .map(|byte| if *byte == 0 { 4 } else { 16 })
-            .sum::<u64>()
+    calculate_initial_tx_gas(SIMULATION_SPEC, calldata, false, 0, 0, 0).initial_gas
 }
 
 fn with_price_and_tick(global_state: U256, sqrt_price: U256, tick: i32) -> U256 {
     let price_and_tick_mask = (U256::ONE << PRICE_AND_TICK_BITS) - U256::ONE;
-    let tick_bits = U256::from(u32::from_ne_bytes(tick.to_ne_bytes()) & 0x00FF_FFFF);
+    let tick_bits = U256::from(tick.cast_unsigned() & 0x00FF_FFFF);
     (global_state & !price_and_tick_mask) | sqrt_price | (tick_bits << 160)
 }
 
 /// A plugin whose `beforeSwap` is run in the EVM against the indexed state.
 #[derive(Debug, Clone)]
-pub struct VmPlugin {
+pub(crate) struct VmPlugin {
     pool: Address,
     plugin: Address,
     /// Whether the pool also calls `afterSwap`.
@@ -100,14 +98,14 @@ pub struct VmPlugin {
     engine: SimulationEngine<PreCachedDB>,
 }
 
-impl VmPlugin {
+impl PluginHandler for VmPlugin {
     /// Calls `plugin.beforeSwap` as the pool would.
     ///
     /// The call runs against the engine's indexed state at the execution block, overlaid with
     /// `overrides` and with the pool's `globalState` price and tick replaced by the swap's, so a
     /// quote chained onto a simulated swap is priced from the post-swap tick and sees what that
     /// swap's hook wrote.
-    fn before_swap(
+    fn quote(
         &self,
         swap: &PluginSwap,
         overrides: &StorageOverrides,
@@ -128,27 +126,31 @@ impl VmPlugin {
 
         let mut overrides = overrides.clone();
         let global_state_slot = U256::from(GLOBAL_STATE_SLOT);
-        let global_state = overrides
+        let overridden = overrides
             .get(&pool)
             .and_then(|slots| slots.get(&global_state_slot))
-            .copied()
-            // An indexed pool holds the slot. Without it there is nothing to replace: the hook
-            // did not read the pool when it was traced.
-            .or_else(|| {
-                self.engine
-                    .state
-                    .storage_ref(pool, global_state_slot)
-                    .ok()
-            });
-        if let Some(global_state) = global_state {
-            overrides
-                .entry(pool)
-                .or_default()
-                .insert(
-                    global_state_slot,
-                    with_price_and_tick(global_state, swap.sqrt_price, swap.tick),
-                );
-        }
+            .copied();
+        // The creator gave the pool an account, so the slot reads: zero for a pool the indexer
+        // does not track, whose hook never reads it.
+        let global_state = match overridden {
+            Some(global_state) => global_state,
+            None => self
+                .engine
+                .state
+                .storage_ref(pool, global_state_slot)
+                .map_err(|error| {
+                    SimulationError::RecoverableError(format!(
+                        "algebra pool {pool}'s globalState could not be read: {error:?}"
+                    ))
+                })?,
+        };
+        overrides
+            .entry(pool)
+            .or_default()
+            .insert(
+                global_state_slot,
+                with_price_and_tick(global_state, swap.sqrt_price, swap.tick),
+            );
 
         let intrinsic_gas = intrinsic_gas(&data);
         let params = SimulationParameters {
@@ -206,28 +208,20 @@ impl VmPlugin {
         let override_fee = decoded.feeOverride.to::<u32>();
         let after_swap_gas = if self.calls_after_swap { AFTER_SWAP_ESTIMATE_GAS } else { 0 };
         Ok(PluginQuote {
-            override_fee: (override_fee != 0).then_some(override_fee),
-            plugin_fee: decoded.pluginFee.to::<u32>(),
+            fees: PluginFees {
+                override_fee: (override_fee != 0).then_some(override_fee),
+                plugin_fee: decoded.pluginFee.to::<u32>(),
+            },
             gas: result
                 .gas_used
-                .saturating_sub(intrinsic_gas) +
-                PLUGIN_CALL_OVERHEAD_GAS +
-                after_swap_gas,
-            // The hooks run here; the pool's tick crossings, and any plugin calls they make, do
-            // not.
+                .saturating_sub(intrinsic_gas)
+                .saturating_add(PLUGIN_CALL_OVERHEAD_GAS)
+                .saturating_add(after_swap_gas),
+            // Only `beforeSwap` runs here. What `afterSwap` spends per crossed tick (a farming
+            // incentive's `crossTo`, say) is not measured for an unknown plugin, so it is zero.
             gas_per_crossed_tick: 0,
             storage_writes,
         })
-    }
-}
-
-impl PluginHandler for VmPlugin {
-    fn quote(
-        &self,
-        swap: &PluginSwap,
-        overrides: &StorageOverrides,
-    ) -> Result<PluginQuote, SimulationError> {
-        self.before_swap(swap, overrides)
     }
 
     /// The hook may read the clock, so a new timestamp can change every quote.
@@ -281,7 +275,7 @@ impl PluginHandlerCreator for VmPluginCreator {
 }
 
 /// Registers [`VmPlugin`] as the generic VM handler.
-pub(super) fn register_plugin_handler() -> Result<(), SimulationError> {
+pub(super) fn register_generic_handler() -> Result<(), SimulationError> {
     register_generic_vm_plugin_handler(Box::new(VmPluginCreator))
 }
 
@@ -291,7 +285,7 @@ pub(crate) mod test_support {
 
     use alloy::{
         primitives::{Address, U256},
-        sol_types::{SolCall, SolValue},
+        sol_types::{Revert, SolCall, SolError},
     };
     use tycho_client::feed::BlockHeader;
     use tycho_common::models::Chain;
@@ -302,11 +296,23 @@ pub(crate) mod test_support {
         tycho_models::{AccountUpdate, ChangeType},
     };
 
-    /// `PUSH4 selector, PUSH1 0xE0, SHL, PUSH1 0, MSTORE`: the selector word at memory 0.
-    fn selector_word() -> Vec<u8> {
+    /// `PUSH4 selector, PUSH1 0xE0, SHL, PUSH1 0, MSTORE`: `selector` at memory 0.
+    fn selector_word_of(selector: [u8; 4]) -> Vec<u8> {
         let mut code = vec![0x63];
-        code.extend_from_slice(&beforeSwapCall::SELECTOR);
+        code.extend_from_slice(&selector);
         code.extend_from_slice(&[0x60, 0xE0, 0x1B, 0x60, 0x00, 0x52]);
+        code
+    }
+
+    /// `beforeSwap`'s selector at memory 0.
+    fn selector_word() -> Vec<u8> {
+        selector_word_of(beforeSwapCall::SELECTOR)
+    }
+
+    /// Bytecode of a plugin whose `beforeSwap` answers with `selector` and no fees.
+    pub fn selector_plugin_code(selector: [u8; 4]) -> Vec<u8> {
+        let mut code = selector_word_of(selector);
+        code.extend_from_slice(&RETURN_THREE_WORDS);
         code
     }
 
@@ -345,8 +351,7 @@ pub(crate) mod test_support {
 
     /// Bytecode that reverts every call with `Error(reason)`.
     pub fn reverting_plugin_code(reason: &str) -> Vec<u8> {
-        let mut data = vec![0x08, 0xC3, 0x79, 0xA0];
-        data.extend_from_slice(&reason.to_string().abi_encode());
+        let data = Revert::from(reason).abi_encode();
         let mut code = Vec::new();
         for (index, word) in data.chunks(32).enumerate() {
             let mut padded = [0u8; 32];
@@ -428,6 +433,7 @@ mod tests {
     use std::collections::HashMap;
 
     use alloy::primitives::I256;
+    use rstest::rstest;
 
     use super::{test_support::*, *};
     use crate::evm::protocol::algebra_integral::plugin::BEFORE_SWAP_FLAG;
@@ -470,12 +476,31 @@ mod tests {
             .quote(&swap(false), &StorageOverrides::new())
             .expect("the hook should answer");
 
-        assert_eq!(zero_for_one.override_fee, Some(1_000));
-        assert_eq!(one_for_zero.override_fee, Some(2_000));
-        assert_eq!(zero_for_one.plugin_fee, 0);
+        assert_eq!(zero_for_one.fees.override_fee, Some(1_000));
+        assert_eq!(one_for_zero.fees.override_fee, Some(2_000));
+        assert_eq!(zero_for_one.fees.plugin_fee, 0);
         assert!(zero_for_one.storage_writes.is_empty());
-        // The overhead of the pool's call is charged on top of the hook's own gas.
-        assert!(zero_for_one.gas > PLUGIN_CALL_OVERHEAD_GAS, "{}", zero_for_one.gas);
+    }
+
+    /// The hook's own gas, without what the simulated transaction is charged up front, plus the
+    /// pool's call into it. The hook reads slot 0 cold (2,100) and rewrites it (2,900), on top of
+    /// 45 gas of other opcodes and memory.
+    #[test]
+    fn gas_is_the_hooks_execution_and_the_pools_call() {
+        let (pool, plugin) = (Address::repeat_byte(0xAF), Address::repeat_byte(0xB0));
+        load_pool_and_plugin(
+            pool,
+            plugin,
+            stateful_plugin_code(3_000),
+            HashMap::from([(U256::ZERO, U256::from(1_000))]),
+        );
+
+        let quote = plugin_at(pool, plugin, BEFORE_SWAP_FLAG)
+            .quote(&swap(true), &StorageOverrides::new())
+            .expect("the hook should answer");
+
+        assert_eq!(quote.gas, 2_100 + 2_900 + 45 + PLUGIN_CALL_OVERHEAD_GAS);
+        assert_eq!(quote.gas_per_crossed_tick, 0);
     }
 
     #[test]
@@ -487,7 +512,7 @@ mod tests {
             .quote(&swap(true), &StorageOverrides::new())
             .expect("the hook should answer");
 
-        assert_eq!(quote.override_fee, None);
+        assert_eq!(quote.fees.override_fee, None);
     }
 
     #[test]
@@ -499,7 +524,7 @@ mod tests {
             .quote(&swap(true), &StorageOverrides::new())
             .expect("the hook does not need the pool");
 
-        assert_eq!(quote.override_fee, Some(700));
+        assert_eq!(quote.fees.override_fee, Some(700));
     }
 
     #[test]
@@ -538,8 +563,8 @@ mod tests {
             )
             .expect("the hook should answer");
 
-        assert_eq!(indexed.override_fee, Some(1_000));
-        assert_eq!(overridden.override_fee, Some(1_500));
+        assert_eq!(indexed.fees.override_fee, Some(1_000));
+        assert_eq!(overridden.fees.override_fee, Some(1_500));
         assert_eq!(
             indexed.storage_writes,
             HashMap::from([(plugin, HashMap::from([(U256::ZERO, U256::from(3_000))]))])
@@ -561,17 +586,21 @@ mod tests {
         assert!(message.contains("swaps paused"), "{message}");
     }
 
-    #[test]
-    fn answer_without_the_selector_is_rejected() {
-        let (pool, plugin) = (Address::repeat_byte(0xAB), Address::repeat_byte(0xAC));
-        // PUSH1 0x60, PUSH1 0, RETURN: three zero words.
-        load_pool_and_plugin(pool, plugin, vec![0x60, 0x60, 0x60, 0x00, 0xF3], HashMap::new());
+    #[rstest]
+    #[case::no_selector(0xAB, [0; 4])]
+    #[case::another_selector(0xC6, [0xDE, 0xAD, 0xBE, 0xEF])]
+    fn answer_without_the_selector_is_rejected(#[case] pool_byte: u8, #[case] selector: [u8; 4]) {
+        let (pool, plugin) = (Address::repeat_byte(pool_byte), Address::repeat_byte(pool_byte + 1));
+        load_pool_and_plugin(pool, plugin, selector_plugin_code(selector), HashMap::new());
 
         let error = plugin_at(pool, plugin, BEFORE_SWAP_FLAG)
             .quote(&swap(true), &StorageOverrides::new())
             .expect_err("the pool would revert on a wrong selector");
 
-        assert!(matches!(error, SimulationError::RecoverableError(_)), "{error:?}");
+        let SimulationError::RecoverableError(message) = error else {
+            panic!("expected a recoverable error, got {error:?}");
+        };
+        assert!(message.contains("wrong beforeSwap selector"), "{message}");
     }
 
     #[test]

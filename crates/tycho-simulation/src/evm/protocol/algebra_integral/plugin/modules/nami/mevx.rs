@@ -21,8 +21,8 @@ use crate::{
 
 /// `afterSwap` with no router set, including the pool's call into the plugin it already called
 /// before the swap. Measured at 9.1k on Nami's Base WETH/USDC pool `0x0E8AF367…7237`, traced on
-/// a fork at block 52562900, under the implementation before the registered one: every pool has
-/// had a router since.
+/// a fork at block 52562900, under the Base build before both registered ones. The pools had a
+/// router in every later measurement, those of `AFTER_SWAP_ROUTER_GAS` included.
 const AFTER_SWAP_GAS: u64 = 9_000;
 /// `afterSwap` with a router set whose backrun check finds nothing. Measured at 44.3k on the
 /// Base implementation `0xd1dfA0…a642`: 47.1k for the hook in 8 of 9 swaps of pool
@@ -34,7 +34,7 @@ const AFTER_SWAP_GAS: u64 = 9_000;
 /// of that pool around block 62.1M, replayed under both builds.
 ///
 /// Re-measure both when the plugin implementation or the router changes.
-const AFTER_SWAP_ROUTER_GAS: u64 = 44_000;
+pub(crate) const AFTER_SWAP_ROUTER_GAS: u64 = 44_000;
 
 /// Whether a plugin's MEVX module has a router to ask.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,7 +45,7 @@ pub struct Mevx {
 impl Mevx {
     /// Reads `mevx/router`, which is zero while no router is set.
     ///
-    /// Fails when the attribute is not an address.
+    /// Fails when the attribute is missing or is not an address.
     pub fn from_attributes(
         attributes: &HashMap<String, Bytes>,
     ) -> Result<Self, InvalidSnapshotError> {
@@ -55,7 +55,7 @@ impl Mevx {
 }
 
 impl GasModule for Mevx {
-    fn gas(&self, _zero_for_one: bool) -> u64 {
+    fn gas(&self) -> u64 {
         if self.router_set {
             AFTER_SWAP_ROUTER_GAS
         } else {
@@ -88,8 +88,7 @@ mod tests {
     ) {
         let module = Mevx::from_attributes(&attributes).expect("the router should decode");
 
-        assert_eq!(module.gas(true), gas);
-        assert_eq!(module.gas(false), gas);
+        assert_eq!(module.gas(), gas);
     }
 
     #[test]

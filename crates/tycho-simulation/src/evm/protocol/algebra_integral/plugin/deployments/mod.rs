@@ -16,5 +16,5 @@ pub mod nami;
 /// same chain and implementation.
 pub fn initialize_plugin_handlers() -> Result<(), SimulationError> {
     nami::register_plugin_handlers()?;
-    vm::register_plugin_handler()
+    vm::register_generic_handler()
 }

@@ -143,6 +143,7 @@ pub(super) fn register_plugin_handlers() -> Result<(), SimulationError> {
 
 #[cfg(test)]
 mod tests {
+    use alloy::primitives::{I256, U256};
     use rstest::rstest;
     use tycho_common::Bytes;
 
@@ -150,76 +151,149 @@ mod tests {
     use crate::evm::protocol::algebra_integral::{
         plugin::{
             deployments::initialize_plugin_handlers, registry::instantiate_plugin_handler,
-            BlockContext,
+            BlockContext, PluginSwap, StorageOverrides,
         },
-        state::test_support::{robinhood_module_attributes, NAMI_PLUGIN_CONFIG, PLUGIN, SESSION},
+        state::test_support::{robinhood_module_attributes, NAMI_PLUGIN_CONFIG, PLUGIN},
     };
 
+    /// Monday 6 July 2026 08:00 UTC: the NYSE pre-market (segment 6, a 0.12% fee in the fixture)
+    /// and gold's active hours (segment 2, 0.14%). On chain, at this time, `segmentAt` of the NYSE
+    /// sources returns 6 and that of the gold sources 2.
+    const NYSE_PRE_MARKET: u64 = 1_783_324_800;
+    const NYSE_FEE: u32 = 1_200;
+    const GOLD_FEE: u32 = 1_400;
+
     /// Every build a beacon has pointed at gets Nami's handler, with the AntiSniper gate only
-    /// for the builds that contain the module and the fee sources of its own chain. On Ethereum a
-    /// build with no entry would be served by the generic VM handler instead, so the handler's
-    /// type is checked too. The sources are the contracts pools name on chain, written out
-    /// rather than read from the lists above.
+    /// for the builds that contain the module and the fee sources of its own chain, each read as
+    /// the market it follows. On Ethereum a build with no entry would be served by the generic VM
+    /// handler instead, so the handler's type is checked too. The sources are the contracts pools
+    /// name on chain, written out rather than read from the `FEE_SOURCES_*` lists.
     #[rstest]
     #[case::ethereum(
         Chain::Ethereum,
         &PLUGINS_ETHEREUM,
         false,
-        address!("A7f5e79C7c88A917993dd4785dA700214C4429a6")
+        address!("A7f5e79C7c88A917993dd4785dA700214C4429a6"),
+        GOLD_FEE
     )]
     #[case::base(
         Chain::Base,
         &PLUGINS_BASE,
         false,
-        address!("146669E5670c08730599ED8182AC979c5d04E5d2")
+        address!("146669E5670c08730599ED8182AC979c5d04E5d2"),
+        NYSE_FEE
     )]
     #[case::base_anti_sniper(
         Chain::Base,
         &ANTI_SNIPER_PLUGINS_BASE,
         true,
-        address!("146669E5670c08730599ED8182AC979c5d04E5d2")
+        address!("146669E5670c08730599ED8182AC979c5d04E5d2"),
+        NYSE_FEE
     )]
     #[case::robinhood_nyse(
         Chain::Robinhood,
         &PLUGINS_ROBINHOOD,
         false,
-        address!("622B1971F9792A2d410B14b8108d5481c1D2C362")
+        address!("622B1971F9792A2d410B14b8108d5481c1D2C362"),
+        NYSE_FEE
     )]
     #[case::robinhood_gold(
         Chain::Robinhood,
         &PLUGINS_ROBINHOOD,
         false,
-        address!("55B8ca9B7B6679458C84Ee32e7F0741130a28040")
+        address!("55B8ca9B7B6679458C84Ee32e7F0741130a28040"),
+        GOLD_FEE
     )]
     fn every_build_a_beacon_has_pointed_at_has_its_handler(
         #[case] chain: Chain,
         #[case] implementations: &[Address],
         #[case] anti_sniper: bool,
         #[case] source: Address,
+        #[case] fee: u32,
     ) {
         initialize_plugin_handlers().expect("the handlers should register");
         let mut attributes = robinhood_module_attributes();
         attributes
             .insert(PLUGIN_CONFIG_ATTRIBUTE.to_string(), Bytes::from(vec![NAMI_PLUGIN_CONFIG]));
         attributes.insert("fee_override/source".to_string(), Bytes::from(source.to_vec()));
-        // An AntiSniper period that has not started: the gate refuses swaps.
-        attributes.insert("anti_sniper/start_timestamp".to_string(), Bytes::from(vec![0; 8]));
+        // An AntiSniper period of 30 minutes that ends at the quote's block: the gate refuses
+        // swaps one second before.
+        attributes.insert(
+            "anti_sniper/start_timestamp".to_string(),
+            Bytes::from(
+                (NYSE_PRE_MARKET - 1_800)
+                    .to_be_bytes()
+                    .to_vec(),
+            ),
+        );
+        let swap = PluginSwap {
+            zero_for_one: true,
+            amount_specified: I256::ONE,
+            sqrt_price_limit: U256::from(4_295_128_740u64),
+            sqrt_price: U256::ONE << 96,
+            tick: 0,
+        };
 
         for implementation in implementations {
-            let handler = instantiate_plugin_handler(
+            let mut handler = instantiate_plugin_handler(
                 chain,
                 Some(*implementation),
                 PluginCreationParams {
                     pool: PLUGIN,
                     plugin: PLUGIN,
                     attributes: &attributes,
-                    block: BlockContext::new(100, SESSION),
+                    block: BlockContext::new(100, NYSE_PRE_MARKET - 1),
                 },
             )
             .unwrap_or_else(|error| panic!("{implementation}: {error:?}"));
 
             assert!(format!("{handler:?}").starts_with("ComposedPlugin"), "{implementation}");
             assert_eq!(handler.swaps_enabled(), !anti_sniper, "{implementation}");
+            handler.apply_block(&BlockContext::new(101, NYSE_PRE_MARKET));
+            let quote = handler
+                .quote(&swap, &StorageOverrides::new())
+                .unwrap_or_else(|error| panic!("{implementation}: {error:?}"));
+            assert_eq!(quote.fees.override_fee, Some(fee), "{implementation}");
         }
+    }
+
+    /// The MEVX and farming modules run in `afterSwap`, so a pool that does not call it pays
+    /// only `beforeSwap`: 67k plus 6k for the fee source.
+    #[rstest]
+    #[case::calls_after_swap(NAMI_PLUGIN_CONFIG, 73_000 + 44_000 + 3_000)]
+    #[case::before_swap_only(NAMI_PLUGIN_CONFIG & !AFTER_SWAP_FLAG, 73_000)]
+    fn after_swap_modules_cost_gas_only_when_the_pool_calls_after_swap(
+        #[case] plugin_config: u8,
+        #[case] gas: u64,
+    ) {
+        initialize_plugin_handlers().expect("the handlers should register");
+        let mut attributes = robinhood_module_attributes();
+        attributes.insert(PLUGIN_CONFIG_ATTRIBUTE.to_string(), Bytes::from(vec![plugin_config]));
+        let handler = instantiate_plugin_handler(
+            Chain::Robinhood,
+            Some(PLUGINS_ROBINHOOD[0]),
+            PluginCreationParams {
+                pool: PLUGIN,
+                plugin: PLUGIN,
+                attributes: &attributes,
+                block: BlockContext::new(100, NYSE_PRE_MARKET),
+            },
+        )
+        .expect("the handler should build");
+
+        let quote = handler
+            .quote(
+                &PluginSwap {
+                    zero_for_one: true,
+                    amount_specified: I256::ONE,
+                    sqrt_price_limit: U256::from(4_295_128_740u64),
+                    sqrt_price: U256::ONE << 96,
+                    tick: 0,
+                },
+                &StorageOverrides::new(),
+            )
+            .expect("the handler should quote");
+
+        assert_eq!(quote.gas, gas);
     }
 }

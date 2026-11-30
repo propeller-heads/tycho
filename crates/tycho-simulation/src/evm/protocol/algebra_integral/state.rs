@@ -7,7 +7,7 @@ use std::{
 use alloy::primitives::{Address, Sign, I256, U256};
 use num_bigint::BigUint;
 use serde::{Deserialize, Serialize};
-use tracing::{trace, warn};
+use tracing::{debug, trace, warn};
 use tycho_common::{
     dto::ProtocolStateDelta,
     models::{token::Token, Chain},
@@ -28,8 +28,8 @@ use crate::{
                 plugin::{
                     registry::{instantiate_plugin_handler, PluginCreationParams},
                     vm::AFTER_SWAP_ESTIMATE_GAS,
-                    PluginHandler, PluginSwap, StorageOverrides, AFTER_SWAP_FLAG, BEFORE_SWAP_FLAG,
-                    DYNAMIC_FEE_FLAG, PLUGIN_CONFIG_ATTRIBUTE,
+                    PluginFees, PluginHandler, PluginSwap, StorageOverrides, AFTER_SWAP_FLAG,
+                    BEFORE_SWAP_FLAG, DYNAMIC_FEE_FLAG, PLUGIN_CONFIG_ATTRIBUTE,
                 },
                 swap_math::{
                     amount_to_i256, get_token0_delta, get_token1_delta, move_price_towards_target,
@@ -91,8 +91,10 @@ const SWAP_SETTLEMENT_GAS: u64 = 30_000;
 const SWAP_CALLBACK_GAS: u64 = 20_000;
 /// Gas budget of a single swap: the Ethereum transaction gas cap, as in the Uniswap V3 model.
 const MAX_SWAP_GAS: u64 = 16_700_000;
-/// Plugin costs a swap can carry, `beforeSwap` and `afterSwap` together. Set aside before
-/// counting ticks.
+/// Plugin costs a swap can carry, `beforeSwap` and `afterSwap` together, set aside before
+/// counting ticks. A round allowance above the costliest hooks the simulation charges: 129k for
+/// Nami's AntiSniper build with a fee source, a MEVX router and a farming incentive. It only
+/// bounds the number of ticks a swap may cross, so it need not be exact.
 const MAX_PLUGIN_GAS: u64 = 250_000;
 /// Gas a swap can spend crossing ticks within `MAX_SWAP_GAS`.
 const TICK_CROSSING_GAS_BUDGET: u64 =
@@ -106,8 +108,10 @@ fn max_ticks_crossed(plugin_gas_per_crossed_tick: u64) -> u64 {
             .saturating_add(plugin_gas_per_crossed_tick)
 }
 
+/// Attribute holding the plugin a pool names.
+pub(super) const PLUGIN_ATTRIBUTE: &str = "plugin";
 /// Attribute holding the implementation a pool's plugin runs.
-const PLUGIN_IMPL_ATTRIBUTE: &str = "plugin_impl";
+pub(super) const PLUGIN_IMPL_ATTRIBUTE: &str = "plugin_impl";
 
 /// How a pool's plugin takes part in its swaps.
 #[derive(Debug, Clone)]
@@ -123,6 +127,7 @@ enum PluginSlot {
 /// A pool's plugin as the indexer reports it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginSetup {
+    /// The plugin the pool names, `None` when it names none.
     pub plugin: Option<Address>,
     /// The pool's `pluginConfig`: which hooks it calls and whether it accepts the plugin's fee.
     pub config: u8,
@@ -155,7 +160,8 @@ pub struct PluginSetup {
 pub struct AlgebraIntegralState {
     pool: Address,
     /// Chain the pool is on, which the plugin registry is keyed by. `None` for a state built
-    /// without one, which can only hold a pool that does not call `beforeSwap`.
+    /// without one: such a state quotes a pool that does not call `beforeSwap`, and leaves one
+    /// that does unquoted.
     chain: Option<Chain>,
     liquidity: u128,
     sqrt_price: U256,
@@ -252,10 +258,10 @@ impl Eq for AlgebraIntegralState {}
 #[derive(Clone, Copy)]
 struct ResolvedFee {
     fee: u32,
-    /// Gas of the plugin's hooks.
+    /// Gas of the plugin's hooks for a swap that crosses no initialized tick.
     gas: u64,
-    /// Gas the plugin adds for each initialized tick the swap crosses.
-    gas_per_crossed_tick: u64,
+    /// Gas the plugin's hooks add for each initialized tick the swap crosses.
+    plugin_gas_per_crossed_tick: u64,
 }
 
 /// Combines the pool's stored fee with the plugin's answer the way `AlgebraPool` does.
@@ -265,9 +271,9 @@ struct ResolvedFee {
 fn effective_fee(
     last_fee: u32,
     plugin_config: u8,
-    override_fee: Option<u32>,
-    plugin_fee: u32,
+    plugin_fees: PluginFees,
 ) -> Result<u32, SimulationError> {
+    let PluginFees { override_fee, plugin_fee } = plugin_fees;
     let dynamic_fee_enabled = plugin_config & DYNAMIC_FEE_FLAG != 0;
     if !dynamic_fee_enabled && (override_fee.is_some() || plugin_fee > 0) {
         return Err(SimulationError::RecoverableError(
@@ -381,8 +387,9 @@ impl AlgebraIntegralState {
         Ok(PluginSlot::Handler(handler))
     }
 
-    /// The swap the plugin is asked about when only the fee of a direction matters. Nothing a
-    /// native handler answers depends on the amount.
+    /// The swap the plugin is asked about when only the fee of a direction matters: one unit in.
+    /// Nothing a native handler answers depends on the amount. The generic VM handler runs the
+    /// plugin's own `beforeSwap`, which could, so its fee is the one-unit swap's.
     fn fee_probe(&self, zero_for_one: bool) -> Result<PluginSwap, SimulationError> {
         Ok(PluginSwap {
             zero_for_one,
@@ -415,8 +422,13 @@ impl AlgebraIntegralState {
                 } else {
                     0
                 };
+                let fee = effective_fee(
+                    self.last_fee,
+                    self.plugin.config,
+                    PluginFees { override_fee: None, plugin_fee: 0 },
+                )?;
                 Ok((
-                    ResolvedFee { fee: self.last_fee, gas, gas_per_crossed_tick: 0 },
+                    ResolvedFee { fee, gas, plugin_gas_per_crossed_tick: 0 },
                     StorageOverrides::new(),
                 ))
             }
@@ -427,14 +439,9 @@ impl AlgebraIntegralState {
             PluginSlot::Handler(handler) => {
                 let quote = handler.quote(swap, &self.plugin_overrides)?;
                 let resolved_fee = ResolvedFee {
-                    fee: effective_fee(
-                        self.last_fee,
-                        self.plugin.config,
-                        quote.override_fee,
-                        quote.plugin_fee,
-                    )?,
+                    fee: effective_fee(self.last_fee, self.plugin.config, quote.fees)?,
                     gas: quote.gas,
-                    gas_per_crossed_tick: quote.gas_per_crossed_tick,
+                    plugin_gas_per_crossed_tick: quote.gas_per_crossed_tick,
                 };
                 Ok((resolved_fee, quote.storage_writes))
             }
@@ -537,9 +544,9 @@ impl AlgebraIntegralState {
         let mut current_liquidity = self.liquidity;
         let mut prev_tick = self.prev_initialized_tick(self.tick);
         let mut next_tick = self.next_initialized_tick(self.tick);
-        let mut gas_used = SWAP_BASE_GAS + resolved_fee.gas;
-        let gas_per_crossed_tick =
-            GAS_PER_INITIALIZED_TICK_CROSS + resolved_fee.gas_per_crossed_tick;
+        let mut gas_used = SWAP_BASE_GAS.saturating_add(resolved_fee.gas);
+        let tick_cross_gas =
+            GAS_PER_INITIALIZED_TICK_CROSS.saturating_add(resolved_fee.plugin_gas_per_crossed_tick);
 
         loop {
             let step_tick = if zero_for_one { prev_tick } else { next_tick };
@@ -560,7 +567,7 @@ impl AlgebraIntegralState {
                 resolved_fee.fee,
             )?;
             current_price = movement.result_price;
-            gas_used += GAS_PER_SWAP_MATH_STEP;
+            gas_used = gas_used.saturating_add(GAS_PER_SWAP_MATH_STEP);
 
             let paid = amount_to_i256(safe_add_u256(movement.input, movement.fee_amount)?)?;
             let received = amount_to_i256(movement.output)?;
@@ -598,7 +605,7 @@ impl AlgebraIntegralState {
                     net_liquidity
                 };
                 current_liquidity = add_liquidity_delta(current_liquidity, liquidity_delta)?;
-                gas_used += gas_per_crossed_tick;
+                gas_used = gas_used.saturating_add(tick_cross_gas);
             } else if current_price != step_start_price {
                 current_tick = get_tick_at_sqrt_ratio(current_price)?;
                 break;
@@ -616,7 +623,11 @@ impl AlgebraIntegralState {
             sqrt_price: current_price,
             liquidity: current_liquidity,
             tick: current_tick.into(),
-            gas_used: U256::from(gas_used + SWAP_SETTLEMENT_GAS + SWAP_CALLBACK_GAS),
+            gas_used: U256::from(
+                gas_used
+                    .saturating_add(SWAP_SETTLEMENT_GAS)
+                    .saturating_add(SWAP_CALLBACK_GAS),
+            ),
         })
     }
 
@@ -675,13 +686,15 @@ pub(super) fn is_plugin_module_attribute(key: &str) -> bool {
 
 #[typetag::serde]
 impl ProtocolSim for AlgebraIntegralState {
-    /// The fee a zero-for-one swap would pay now. The trait cannot report an error, so when the
-    /// plugin refuses the probe the stored fee stands in, with a warning. The plugin may charge
-    /// the other direction a different fee; `spot_price` accounts for that, this single value
-    /// cannot.
+    /// The fee a zero-for-one swap would pay now. The trait cannot report an error, so for a
+    /// pool that is not quoted now (a plugin the simulation cannot reproduce, a closed gate) the
+    /// stored fee stands in. The plugin may charge the other direction a different fee;
+    /// `spot_price` accounts for that, this single value cannot.
     fn fee(&self) -> f64 {
         self.fee_ratio(true).unwrap_or_else(|err| {
-            warn!(pool = %self.pool, %err, "algebra plugin refused the fee probe, using the stored fee");
+            // Expected while the pool is unquoted, and logged when that started; callers ask for
+            // the fee of every pool, so this only traces.
+            trace!(pool = %self.pool, %err, "algebra pool is not quoted, reporting its stored fee");
             f64::from(self.last_fee) / f64::from(FEE_DENOMINATOR)
         })
     }
@@ -743,7 +756,7 @@ impl ProtocolSim for AlgebraIntegralState {
             }
         }
         // The fee comes out of the input.
-        let (ResolvedFee { fee, gas_per_crossed_tick, .. }, _) =
+        let (ResolvedFee { fee, plugin_gas_per_crossed_tick, .. }, _) =
             self.resolve_fee(&self.fee_probe(zero_for_one)?)?;
         let mut current_tick = self.tick;
         let mut current_price = self.sqrt_price;
@@ -751,7 +764,7 @@ impl ProtocolSim for AlgebraIntegralState {
         let mut total_in = U256::ZERO;
         let mut total_out = U256::ZERO;
 
-        for _ in 0..max_ticks_crossed(gas_per_crossed_tick) {
+        for _ in 0..max_ticks_crossed(plugin_gas_per_crossed_tick) {
             let step_tick = if zero_for_one {
                 self.prev_initialized_tick(current_tick)
             } else {
@@ -772,6 +785,7 @@ impl ProtocolSim for AlgebraIntegralState {
                     get_token0_delta(current_price, step_price, current_liquidity, false)?,
                 )
             };
+            // `resolve_fee` keeps the fee below 100%.
             let amount_in_with_fee = mul_div_rounding_up(
                 amount_in,
                 U256::from(FEE_DENOMINATOR),
@@ -786,8 +800,11 @@ impl ProtocolSim for AlgebraIntegralState {
                 .copied()
                 .unwrap_or(0);
             let liquidity_delta = if zero_for_one { -net_liquidity } else { net_liquidity };
-            // A tick the state cannot cross ends the walk, as in the Uniswap V3 model.
+            // Crossing would take the liquidity out of range, which only inconsistent tick data
+            // does. A swap errors at that tick, so the limits stop before it, as in the Uniswap V3
+            // model.
             let Ok(new_liquidity) = add_liquidity_delta(current_liquidity, liquidity_delta) else {
+                debug!(pool = %self.pool, tick = step_tick, "algebra limits stop at an uncrossable tick");
                 break;
             };
             current_liquidity = new_liquidity;
@@ -819,7 +836,7 @@ impl ProtocolSim for AlgebraIntegralState {
         let last_fee = take("fee")
             .map(u32::try_from)
             .transpose()?;
-        let plugin = take("plugin")
+        let plugin = take(PLUGIN_ATTRIBUTE)
             .map(|value| decode_optional_address(&value))
             .transpose()
             .map_err(TransitionError::DecodeError)?;
@@ -888,7 +905,7 @@ impl ProtocolSim for AlgebraIntegralState {
         }
         for key in &delta.deleted_attributes {
             match key.as_str() {
-                "plugin" => {
+                PLUGIN_ATTRIBUTE => {
                     self.plugin.plugin = None;
                     plugin_changed = true;
                 }
@@ -916,7 +933,9 @@ impl ProtocolSim for AlgebraIntegralState {
 
     /// See [`ProtocolSim::query_pool_swap`] for the trait documentation.
     ///
-    /// Swaps an unbounded amount of `token_in` until the pool reaches the target price.
+    /// Swaps an unbounded amount of `token_in` until the pool reaches the target price. The
+    /// solution is exact, so `tolerance`, `min_amount_in` and `max_amount_in` are not used, as in
+    /// the Uniswap V3 state.
     fn query_pool_swap(&self, params: &QueryPoolSwapParams) -> Result<PoolSwap, SimulationError> {
         match params.swap_constraint() {
             SwapConstraint::TradeLimitPrice { .. } => Err(SimulationError::InvalidInput(
@@ -931,7 +950,7 @@ impl ProtocolSim for AlgebraIntegralState {
                 max_amount_in: _,
             } => {
                 let zero_for_one = params.token_in().address < params.token_out().address;
-                // The plugin's fee does not depend on the amount, so one probe prices the swap.
+                // One probe prices the swap; see `fee_probe` for the generic VM handler's case.
                 let (resolved_fee, storage_writes) =
                     self.resolve_fee(&self.fee_probe(zero_for_one)?)?;
                 let (amount_in, amount_out, swap_result) = clmm_swap_to_price(
@@ -1317,7 +1336,7 @@ mod tests {
     }
 
     #[test]
-    fn swap_crosses_out_of_range_and_stops_at_the_limit() {
+    fn swap_past_the_last_range_stops_at_the_price_limit() {
         let pool = static_fee_pool();
         // Far more than the range holds: the swap exhausts liquidity at tick -600, walks the
         // empty range to the price limit and leaves part of the input unswapped.
@@ -1381,7 +1400,7 @@ mod tests {
         #[case] plugin_fee: u32,
         #[case] expected: Option<u32>,
     ) {
-        let fee = effective_fee(500, NAMI_PLUGIN_CONFIG, override_fee, plugin_fee);
+        let fee = effective_fee(500, NAMI_PLUGIN_CONFIG, PluginFees { override_fee, plugin_fee });
 
         assert_eq!(fee.ok(), expected);
     }
@@ -1393,8 +1412,11 @@ mod tests {
         #[case] override_fee: Option<u32>,
         #[case] plugin_fee: u32,
     ) {
-        assert!(effective_fee(500, BEFORE_SWAP_FLAG, override_fee, plugin_fee).is_err());
-        assert_eq!(effective_fee(500, BEFORE_SWAP_FLAG, None, 0).expect("no fee, no revert"), 500);
+        assert!(
+            effective_fee(500, BEFORE_SWAP_FLAG, PluginFees { override_fee, plugin_fee }).is_err()
+        );
+        let no_fee = PluginFees { override_fee: None, plugin_fee: 0 };
+        assert_eq!(effective_fee(500, BEFORE_SWAP_FLAG, no_fee).expect("no fee, no revert"), 500);
     }
 
     #[rstest]
@@ -1415,9 +1437,31 @@ mod tests {
         assert_eq!(quote.gas, stored_fee_quote.gas + BigUint::from(ROBINHOOD_HOOK_GAS));
     }
 
+    /// A pool at price 1 with a position over [-600, 600] and one over [-1200, 1200], so a large
+    /// zero-for-one swap crosses ticks -600 and -1200.
+    fn two_range_pool(chain: Option<Chain>, plugin: PluginSetup) -> AlgebraIntegralState {
+        register_handlers();
+        AlgebraIntegralState::new(
+            Address::repeat_byte(0x11),
+            chain,
+            2 * LIQUIDITY,
+            U256::ONE << 96,
+            0,
+            vec![
+                (-1_200, LIQUIDITY_NET),
+                (-600, LIQUIDITY_NET),
+                (600, -LIQUIDITY_NET),
+                (1_200, -LIQUIDITY_NET),
+            ],
+            3_000,
+            plugin,
+            BlockContext::new(100, SESSION),
+        )
+    }
+
     #[test]
     fn farming_incentive_charges_each_crossed_tick() {
-        // Both swaps cross tick -600 once, then walk the empty range to the price limit.
+        // Both swaps cross ticks -600 and -1200, then walk the empty range to the price limit.
         let amount_in = BigUint::from(10u64).pow(30);
         let partial_gas = |pool: AlgebraIntegralState| {
             let err = pool
@@ -1429,10 +1473,84 @@ mod tests {
             partial.gas
         };
 
-        let with_incentive = partial_gas(robinhood_pool(SESSION));
-        let without_plugin = partial_gas(static_fee_pool());
+        let with_incentive =
+            partial_gas(two_range_pool(Some(Chain::Robinhood), robinhood_plugin()));
+        let without_plugin = partial_gas(two_range_pool(None, PluginSetup::default()));
 
-        assert_eq!(with_incentive, without_plugin + BigUint::from(ROBINHOOD_HOOK_GAS + 25_000));
+        assert_eq!(with_incentive, without_plugin + BigUint::from(ROBINHOOD_HOOK_GAS + 2 * 25_000));
+    }
+
+    /// A pool at price 1 whose one position, over [-60 * 400, 600], has an initialized tick with
+    /// no net liquidity every 60 ticks below the price: 400 ticks to cross going down.
+    fn many_tick_pool(chain: Option<Chain>, plugin: PluginSetup) -> AlgebraIntegralState {
+        register_handlers();
+        let mut ticks = vec![(-60 * 400, LIQUIDITY_NET), (600, -LIQUIDITY_NET)];
+        for index in 1..400 {
+            ticks.push((-60 * index, 0));
+        }
+        AlgebraIntegralState::new(
+            Address::repeat_byte(0x11),
+            chain,
+            LIQUIDITY,
+            U256::ONE << 96,
+            0,
+            ticks,
+            3_000,
+            plugin,
+            BlockContext::new(100, SESSION),
+        )
+    }
+
+    /// The tick budget is 596 crossings without plugin gas, more than the pool has, and 311 when
+    /// the farming incentive adds 25k to each.
+    #[test]
+    fn plugin_gas_per_crossed_tick_shortens_the_limits() {
+        let max_out = |pool: AlgebraIntegralState| {
+            pool.get_limits(token0().address, token1().address)
+                .expect("limits")
+                .1
+        };
+        let one_range = |ticks: i32| {
+            u256_to_biguint(
+                get_token1_delta(
+                    get_sqrt_ratio_at_tick(-60 * ticks).expect("a valid tick"),
+                    U256::ONE << 96,
+                    LIQUIDITY,
+                    false,
+                )
+                .expect("a delta"),
+            )
+        };
+
+        let farmed = max_out(many_tick_pool(Some(Chain::Robinhood), robinhood_plugin()));
+        let unfarmed = max_out(many_tick_pool(None, PluginSetup::default()));
+
+        // Each step rounds down by less than a unit. Without plugin gas the walk reaches the
+        // position's lower tick, the 400th.
+        assert!(farmed <= one_range(311) && farmed > one_range(311) - BigUint::from(311u32));
+        assert!(unfarmed <= one_range(400) && unfarmed > one_range(400) - BigUint::from(400u32));
+    }
+
+    /// A swap that ends on the tick it crosses leaves the pool where `AlgebraPool` does: on the
+    /// tick going up, one below it going down, with the crossed tick's liquidity applied.
+    #[rstest]
+    #[case::one_for_zero(false, 600, 600)]
+    #[case::zero_for_one(true, -600, -601)]
+    fn swap_ending_on_a_crossed_tick_leaves_the_pools_tick(
+        #[case] zero_for_one: bool,
+        #[case] limit_tick: i32,
+        #[case] tick_after: i32,
+    ) {
+        let pool = static_fee_pool();
+        let limit = get_sqrt_ratio_at_tick(limit_tick).expect("a valid tick");
+
+        let (result, _) = pool
+            .swap(zero_for_one, I256::try_from(10u128.pow(30)).expect("fits"), Some(limit))
+            .expect("the swap should run to the limit");
+
+        assert_eq!(result.sqrt_price, limit);
+        assert_eq!(result.tick.value(), tick_after);
+        assert_eq!(result.liquidity, 0);
     }
 
     #[test]
@@ -1560,19 +1678,29 @@ mod tests {
         assert_eq!(pool.fee(), 0.0014);
     }
 
-    #[test]
-    fn malformed_delta_leaves_the_state_untouched() {
+    /// Each malformed attribute comes with a valid `fee` update, which must not apply either.
+    #[rstest]
+    #[case::liquidity(&[("liquidity", &[0x01u8; 17] as &[u8])], &[] as &[&str])]
+    #[case::sqrt_price(&[("sqrt_price_x96", &[0x01u8; 33] as &[u8])], &[] as &[&str])]
+    #[case::tick(&[("tick", &[0x01u8; 9] as &[u8])], &[] as &[&str])]
+    #[case::plugin(&[("plugin", &[0x01u8; 3] as &[u8])], &[] as &[&str])]
+    #[case::plugin_config(&[("plugin_config", &[0x01u8; 2] as &[u8])], &[] as &[&str])]
+    #[case::plugin_impl(&[("plugin_impl", &[0x01u8; 3] as &[u8])], &[] as &[&str])]
+    #[case::tick_key(&[("ticks/x", &[0x01u8] as &[u8])], &[] as &[&str])]
+    #[case::tick_liquidity(&[("ticks/5", &[0x01u8; 17] as &[u8])], &[] as &[&str])]
+    #[case::deleted_tick_key(&[] as &[(&str, &[u8])], &["ticks/x"] as &[&str])]
+    fn malformed_delta_leaves_the_state_untouched(
+        #[case] updated: &[(&str, &[u8])],
+        #[case] deleted: &[&str],
+    ) {
         let mut pool = robinhood_pool(SESSION);
         let before = pool.clone();
+        let mut updated = updated.to_vec();
+        let fee = 500_u32.to_be_bytes();
+        updated.push(("fee", &fee));
 
-        let result = pool.delta_transition(
-            delta(
-                &[("fee", &500_u32.to_be_bytes()), ("tick", &[0x01; 9]), ("ticks/x", &[0x01])],
-                &[],
-            ),
-            &HashMap::new(),
-            &Balances::default(),
-        );
+        let result =
+            pool.delta_transition(delta(&updated, deleted), &HashMap::new(), &Balances::default());
 
         assert!(result.is_err());
         assert_eq!(pool, before);
@@ -1588,7 +1716,7 @@ mod tests {
     #[case::no_chain(None, robinhood_plugin(), "needs the pool's chain")]
     #[case::no_plugin(Some(Chain::Robinhood), PluginSetup { plugin: None, ..robinhood_plugin() }, "names no plugin")]
     #[case::no_implementation(Some(Chain::Robinhood), PluginSetup { implementation: None, ..robinhood_plugin() }, "an unknown implementation")]
-    fn pool_calling_a_plugin_that_cannot_be_reproduced_builds_and_is_not_quoted(
+    fn pool_calling_a_plugin_that_cannot_be_reproduced_is_built_unquoted(
         #[case] chain: Option<Chain>,
         #[case] plugin: PluginSetup,
         #[case] reason: &str,
@@ -1735,7 +1863,8 @@ mod tests {
             .expect("the pool's own fee applies");
 
         assert_eq!(with_hook.amount, without.amount);
-        assert_eq!(with_hook.gas, without.gas + BigUint::from(AFTER_SWAP_ESTIMATE_GAS));
+        // The MEVX router and farming figures of Nami's `afterSwap`.
+        assert_eq!(with_hook.gas, without.gas + BigUint::from(44_000u64 + 3_000));
     }
 
     /// AFTER_SWAP without BEFORE_SWAP.
@@ -1785,7 +1914,7 @@ mod tests {
     }
 
     #[test]
-    fn limits_can_be_swapped_and_one_unit_more_cannot() {
+    fn limit_is_the_largest_swappable_amount() {
         let pool = robinhood_pool(SESSION);
 
         for (token_in, token_out) in [(token0(), token1()), (token1(), token0())] {
@@ -1797,7 +1926,7 @@ mod tests {
                 .expect("the limit should be swappable");
             assert!(at_limit.amount <= max_out);
             assert!(pool
-                .get_amount_out(max_in * 2u32, &token_in, &token_out)
+                .get_amount_out(max_in + 1u32, &token_in, &token_out)
                 .is_err());
         }
     }
@@ -1836,8 +1965,13 @@ mod tests {
         let swap = pool
             .query_pool_swap(&params)
             .expect("the target is inside the range");
+        let stored_fee_swap = static_fee_pool()
+            .query_pool_swap(&params)
+            .expect("the target is inside the range");
 
+        // The target is a price after the fee. The plugin's 0.14% is below the stored 0.3%, so
+        // the plugin's pool moves further before its price after the fee reaches the target.
         assert!(swap.amount_in() > &BigUint::ZERO);
-        assert!(swap.amount_out() < swap.amount_in());
+        assert!(swap.amount_out() > stored_fee_swap.amount_out());
     }
 }

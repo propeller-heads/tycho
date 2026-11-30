@@ -10,6 +10,7 @@ use std::{
 };
 
 use alloy::primitives::Address;
+use tracing::info;
 use tycho_common::{
     models::Chain,
     simulation::{errors::SimulationError, protocol_sim::BlockContext},
@@ -22,15 +23,22 @@ use crate::{
 
 /// What a creator builds a handler from.
 pub struct PluginCreationParams<'a> {
+    /// The pool that calls the plugin.
     pub pool: Address,
+    /// The plugin the pool names.
     pub plugin: Address,
-    /// State attributes of the pool's component.
+    /// The `<module>/<field>` attributes decoded from the plugin's storage.
     pub attributes: &'a HashMap<String, Bytes>,
     /// The block the first quote is expected to execute in.
     pub block: BlockContext,
 }
 
+/// Builds the [`PluginHandler`] of every plugin running one implementation.
 pub trait PluginHandlerCreator: Send + Sync {
+    /// Builds the handler of one pool's plugin.
+    ///
+    /// Fails when the attributes describe a plugin the handler cannot reproduce: a missing or
+    /// malformed module attribute, or a configuration the handler rejects.
     fn instantiate_plugin_handler(
         &self,
         params: PluginCreationParams<'_>,
@@ -86,6 +94,12 @@ impl PluginRegistry {
                  registered"
             )));
         };
+        // A beacon upgraded to a build with no entry yet moves its pools here, to the VM's
+        // estimated gas; the log shows when that happens.
+        info!(
+            %pool, %plugin, %chain, %implementation,
+            "algebra plugin has no native handler, quoting it with the generic VM handler"
+        );
         creator.instantiate_plugin_handler(params)
     }
 }
@@ -129,8 +143,11 @@ pub fn register_generic_vm_plugin_handler(
 ///
 /// The native handler registered for the pair wins. With none registered, or with no
 /// implementation known for the plugin, the generic VM handler serves the chains in
-/// [`GENERIC_VM_PLUGIN_CHAINS`]; on every other chain the plugin is unsupported and this returns
-/// [`InvalidSnapshotError::ValueError`] naming the chain, pool and implementation.
+/// [`GENERIC_VM_PLUGIN_CHAINS`].
+///
+/// Fails with [`InvalidSnapshotError::ValueError`], naming the chain, pool and implementation,
+/// when no handler serves the plugin: off those chains, or on them with no generic VM handler
+/// registered. Also fails with the error of the creator chosen.
 pub fn instantiate_plugin_handler(
     chain: Chain,
     implementation: Option<Address>,
