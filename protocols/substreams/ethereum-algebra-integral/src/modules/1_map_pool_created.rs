@@ -130,8 +130,14 @@ mod tests {
 
     #[test]
     fn unknown_param_is_rejected() {
-        let params = serde_qs::from_str::<Params>("factory=0x00&protocol_type_name=x&dci=true");
+        let error = serde_qs::from_str::<Params>("factory=0x00&protocol_type_name=x&dci=true")
+            .expect_err("a param the module does not take should be rejected");
 
-        assert!(params.is_err());
+        assert!(
+            error
+                .to_string()
+                .contains("unknown field `dci`"),
+            "{error}"
+        );
     }
 }

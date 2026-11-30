@@ -750,11 +750,16 @@ mod tests {
             .expect("the params should parse");
 
         assert_eq!(params, Params { dci: true, modules: "dynamic_fee,fee_override".to_string() });
-        assert!(serde_qs::from_str::<Params>("dci=true&factory=0x00").is_err());
-        assert!(
-            serde_qs::from_str::<Params>("dci=true").is_err(),
-            "a manifest that leaves out `modules` must not run"
-        );
+        let error = |params: &str| {
+            serde_qs::from_str::<Params>(params)
+                .expect_err("the params should be rejected")
+                .to_string()
+        };
+        let unknown = error("dci=true&modules=dynamic_fee&factory=0x00");
+        assert!(unknown.contains("unknown field `factory`"), "{unknown}");
+        // A manifest that leaves out `modules` must not run.
+        let missing = error("dci=true");
+        assert!(missing.contains("missing field `modules`"), "{missing}");
     }
 
     #[test]

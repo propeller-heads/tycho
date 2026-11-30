@@ -116,3 +116,57 @@ fn maybe_liquidity_change(
         Typ::Initialize(_) | Typ::Fee(_) | Typ::Plugin(_) | Typ::PluginConfig(_) => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+    use crate::pb::algebra::integral::v1::events::pool_event;
+
+    fn amount(value: u64) -> Vec<u8> {
+        BigInt::from(value).to_bytes_be().1
+    }
+
+    /// The liquidity change of `typ` with the pool at `current_tick`, as a decimal string.
+    fn change_at(current_tick: i32, typ: Typ) -> Option<(String, LiquidityChangeType)> {
+        maybe_liquidity_change(|| current_tick, typ)
+            .map(|(value, kind)| (BigInt::from_signed_bytes_be(&value).to_string(), kind))
+    }
+
+    /// A position over `[-60, 60)` is active from its lower tick up to, not including, its
+    /// upper tick, as in `LiquidityMath.getAmountsForLiquidity`.
+    #[rstest]
+    #[case::below_the_lower_tick(-61, false)]
+    #[case::on_the_lower_tick(-60, true)]
+    #[case::inside(0, true)]
+    #[case::below_the_upper_tick(59, true)]
+    #[case::on_the_upper_tick(60, false)]
+    #[case::above_the_upper_tick(61, false)]
+    fn position_changes_active_liquidity_while_the_current_tick_is_in_its_range(
+        #[case] current_tick: i32,
+        #[case] active: bool,
+    ) {
+        let mint =
+            Typ::Mint(pool_event::Mint { tick_lower: -60, tick_upper: 60, amount: amount(1_000) });
+        let burn =
+            Typ::Burn(pool_event::Burn { tick_lower: -60, tick_upper: 60, amount: amount(400) });
+
+        let delta = |value: &str| active.then(|| (value.to_string(), LiquidityChangeType::Delta));
+        assert_eq!(change_at(current_tick, mint), delta("1000"));
+        assert_eq!(change_at(current_tick, burn), delta("-400"));
+    }
+
+    #[test]
+    fn swap_sets_the_active_liquidity_and_other_events_leave_it() {
+        let swap = Typ::Swap(pool_event::Swap {
+            sqrt_price: amount(3),
+            liquidity: amount(4_000),
+            tick: 5,
+        });
+        let fee = Typ::Fee(pool_event::Fee { fee: 500 });
+
+        assert_eq!(change_at(0, swap), Some(("4000".to_string(), LiquidityChangeType::Absolute)));
+        assert_eq!(change_at(0, fee), None);
+    }
+}
