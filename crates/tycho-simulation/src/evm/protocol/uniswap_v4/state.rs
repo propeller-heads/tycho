@@ -2,7 +2,7 @@ use std::{any::Any, borrow::Cow, collections::HashMap, fmt, sync::Arc};
 
 use alloy::primitives::{Address, Sign, I256, U256};
 use num_bigint::BigUint;
-use num_traits::{CheckedSub, ToPrimitive, Zero};
+use num_traits::{CheckedSub, FromPrimitive, ToPrimitive, Zero};
 use revm::primitives::I128;
 use serde::{Deserialize, Serialize};
 use tracing::trace;
@@ -56,7 +56,7 @@ use crate::{
         },
         simulation::PendingOverrides,
     },
-    utils::decimals_exponent,
+    utils::{decimals_exponent, decimals_scale},
 };
 
 /// The gas a swap through a singleton pool manager costs, by part. Pool managers that share the
@@ -871,56 +871,54 @@ impl ProtocolSim for UniswapV4State {
             match hook.spot_price(base, quote) {
                 Ok(price) => return Ok(price),
                 Err(SimulationError::RecoverableError(_)) => {
-                    // Calculate spot price by swapping two amounts and use the approximation
-                    // to get the derivative, following the pattern from vm/state.rs
+                    // Buying `base` sells `quote` into the pool, so the slope of two small buys,
+                    // in `quote` paid per `base` received, is the buy price marked up by every fee
+                    // the swap pays, the pool's and the hook's alike: what the branches above
+                    // return. A constant per-swap take cancels out of the slope.
 
-                    // Calculate the first sell amount (x1) as a small amount
-                    let x1 = BigUint::from(10u64).pow(base.decimals) / BigUint::from(100u64); // 0.01 token
-
-                    // Calculate the second sell amount (x2) as x1 + 1% of x1
+                    // Size the buys by the `base` they receive: about 0.01 of a token, and at
+                    // least 1e6 raw units so the 1% step between them is not lost to rounding.
+                    let raw_price = self.core_spot_price(base, quote, None)? *
+                        10f64.powi(decimals_exponent(quote.decimals, base.decimals)?);
+                    let base_out = (decimals_scale(base.decimals) / 100.0).max(1e6);
+                    let x1 = BigUint::from_f64((base_out * raw_price).ceil().max(100.0))
+                        .ok_or_else(|| {
+                            SimulationError::FatalError(format!(
+                                "Cannot size the spot price probes from a price of {raw_price}"
+                            ))
+                        })?;
                     let x2 = &x1 + (&x1 / BigUint::from(100u64));
 
-                    // Perform swaps to get the received amounts
-                    let y1 = self.get_amount_out(x1.clone(), base, quote)?;
-                    let y2 = self.get_amount_out(x2.clone(), base, quote)?;
+                    let y1 = self
+                        .get_amount_out(x1.clone(), quote, base)?
+                        .amount;
+                    let y2 = self
+                        .get_amount_out(x2.clone(), quote, base)?
+                        .amount;
 
-                    // Calculate the marginal price
-                    let num = y2
-                        .amount
-                        .checked_sub(&y1.amount)
-                        .ok_or_else(|| {
-                            SimulationError::FatalError(
-                                "Cannot calculate spot price: y2 < y1".to_string(),
-                            )
-                        })?;
-                    let den = x2.checked_sub(&x1).ok_or_else(|| {
+                    let dy = y2.checked_sub(&y1).ok_or_else(|| {
                         SimulationError::FatalError(
-                            "Cannot calculate spot price: x2 < x1".to_string(),
+                            "Cannot calculate spot price: y2 < y1".to_string(),
                         )
                     })?;
-
-                    if den == BigUint::from(0u64) {
-                        return Err(SimulationError::FatalError(
-                            "Cannot calculate spot price: denominator is zero".to_string(),
-                        ));
+                    if dy.is_zero() {
+                        return Err(SimulationError::RecoverableError(format!(
+                            "Cannot calculate spot price: buying with {x1} and {x2} of {} \
+                             returned the same {y1} of {}",
+                            quote.symbol, base.symbol
+                        )));
                     }
+                    let dx = &x2 - &x1;
 
-                    // Convert to f64 and adjust for decimals
-                    let num_f64 = num.to_f64().ok_or_else(|| {
-                        SimulationError::FatalError(
-                            "Failed to convert numerator to f64".to_string(),
-                        )
-                    })?;
-                    let den_f64 = den.to_f64().ok_or_else(|| {
-                        SimulationError::FatalError(
-                            "Failed to convert denominator to f64".to_string(),
-                        )
-                    })?;
-
+                    let to_f64 = |value: &BigUint| {
+                        value.to_f64().ok_or_else(|| {
+                            SimulationError::FatalError(format!("Failed to convert {value} to f64"))
+                        })
+                    };
                     let token_correction =
                         10f64.powi(decimals_exponent(base.decimals, quote.decimals)?);
 
-                    return Ok(num_f64 / den_f64 * token_correction);
+                    return Ok(to_f64(&dx)? / to_f64(&dy)? * token_correction);
                 }
                 Err(e) => return Err(e),
             }
