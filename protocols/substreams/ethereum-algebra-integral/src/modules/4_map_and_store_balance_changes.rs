@@ -5,7 +5,7 @@ use tycho_substreams::{
     models::{BalanceDelta, BlockBalanceDeltas},
 };
 
-use crate::pb::algebra::integral::v1::Pool;
+use crate::{modules::store_pools::pool_key, pb::algebra::integral::v1::Pool};
 
 /// Pool balances from the `Transfer` logs that move a pool's own tokens in or out of it.
 ///
@@ -21,7 +21,7 @@ pub fn map_balance_changes(
     pools_store: StoreGetProto<Pool>,
 ) -> BlockBalanceDeltas {
     let balance_deltas =
-        block_balance_deltas(&block, |address| pools_store.get_last(hex::encode(address)));
+        block_balance_deltas(&block, |address| pools_store.get_last(pool_key(address)));
 
     BlockBalanceDeltas { balance_deltas }
 }

@@ -6,6 +6,7 @@ use substreams_ethereum::{
 
 use crate::{
     abi::pool::events::{Burn, Fee, Initialize, Mint, Plugin, PluginConfig, Swap},
+    modules::store_pools::pool_key,
     pb::algebra::integral::v1::{
         events::{
             pool_event::{self, Typ},
@@ -25,7 +26,7 @@ pub fn map_events(block: eth::Block, pools_store: StoreGetProto<Pool>) -> Events
                     // Decode first: few logs are pool events, and a store read costs more than
                     // a topic match.
                     let event = maybe_pool_event(log, tx)?;
-                    pools_store.get_last(hex::encode(&log.address))?;
+                    pools_store.get_last(pool_key(&log.address))?;
                     Some(event)
                 })
         })

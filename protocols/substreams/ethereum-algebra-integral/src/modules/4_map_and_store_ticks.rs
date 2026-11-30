@@ -1,4 +1,7 @@
-use crate::pb::algebra::integral::v1::{events::pool_event::Typ, Events, TickDelta, TickDeltas};
+use crate::{
+    modules::store_pools::pool_key,
+    pb::algebra::integral::v1::{events::pool_event::Typ, Events, TickDelta, TickDeltas},
+};
 
 use substreams::{
     scalar::BigInt,
@@ -35,12 +38,12 @@ pub fn map_ticks_changes(events: Events) -> TickDeltas {
 
 /// Key under which a tick's net liquidity is summed.
 pub fn net_liquidity_key(pool_address: &[u8], tick_index: i32) -> String {
-    format!("{}:{}:net", hex::encode(pool_address), tick_index)
+    format!("{}:{}:net", pool_key(pool_address), tick_index)
 }
 
 /// Key under which a tick's gross liquidity is summed.
 pub fn gross_liquidity_key(pool_address: &[u8], tick_index: i32) -> String {
-    format!("{}:{}:gross", hex::encode(pool_address), tick_index)
+    format!("{}:{}:gross", pool_key(pool_address), tick_index)
 }
 
 #[substreams::handlers::store]

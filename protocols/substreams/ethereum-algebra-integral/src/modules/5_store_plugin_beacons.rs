@@ -16,8 +16,11 @@ use substreams_ethereum::{pb::eth::v2 as eth, Event};
 
 use crate::{
     abi::beacon::events::BeaconUpgraded,
-    modules::store_pool_plugins::{
-        decode_plugin, plugin_pool_key, plugin_switch, StoreWrite, StringStore,
+    modules::{
+        store_pool_plugins::{
+            current_pool_of, plugin_switch, plugin_value_at, StoreWrite, StringStore,
+        },
+        store_pools::pool_key,
     },
     pb::algebra::integral::v1::{events::pool_event::Typ, Events},
     plugin::{beacon::plugin_implementation, changes::created_in},
@@ -25,7 +28,7 @@ use crate::{
 
 /// Store key of the beacon (hex) a plugin is bound to.
 pub fn plugin_beacon_key(plugin: &[u8]) -> String {
-    format!("plugin:{}", hex::encode(plugin))
+    format!("beacon_of:{}", hex::encode(plugin))
 }
 
 /// Store key present for every beacon some pool's plugin has been bound to.
@@ -52,7 +55,7 @@ pub fn followed_plugin_at(
     ordinal: u64,
     pool: &[u8],
 ) -> Option<Vec<u8>> {
-    decode_plugin(plugin_beacons.value_at(ordinal, &followed_plugin_key(pool)))
+    plugin_value_at(plugin_beacons, ordinal, &followed_plugin_key(pool))
 }
 
 /// Whether the pool carrying `plugin`'s attributes has a `plugin_impl` after every write of the
@@ -69,10 +72,6 @@ pub fn implementation_known_at(
 
 const KNOWN: &str = "1";
 
-/// How many keys a beacon's pools are spread over. A store value is bounded, and one beacon can
-/// serve every pool of a DEX.
-const POOL_SHARDS: u16 = 256;
-
 fn beacon_pools_shard_key(beacon: &[u8], shard: u8) -> String {
     format!("pools:{}:{shard:02x}", hex::encode(beacon))
 }
@@ -80,13 +79,17 @@ fn beacon_pools_shard_key(beacon: &[u8], shard: u8) -> String {
 /// Store key of the list a pool is appended to when its plugin is bound to `beacon`. The shard
 /// is the pool address's first byte.
 fn beacon_pools_key(beacon: &[u8], pool: &[u8]) -> String {
-    beacon_pools_shard_key(beacon, pool.first().copied().unwrap_or(0))
+    let shard = pool
+        .first()
+        .copied()
+        .unwrap_or_else(|| panic!("pool address {} has no first byte", hex::encode(pool)));
+    beacon_pools_shard_key(beacon, shard)
 }
 
-/// Every key the pools of `beacon` may be listed under.
+/// Every key the pools of `beacon` may be listed under: one per first byte of a pool address. A
+/// store value is bounded, and one beacon can serve every pool of a DEX.
 pub fn beacon_pools_keys(beacon: &[u8]) -> impl Iterator<Item = String> + '_ {
-    (0..POOL_SHARDS)
-        .map(move |shard| beacon_pools_shard_key(beacon, u8::try_from(shard).unwrap_or(u8::MAX)))
+    (0..=u8::MAX).map(move |shard| beacon_pools_shard_key(beacon, shard))
 }
 
 /// A pool's plugin logging the beacon it is bound to.
@@ -118,14 +121,7 @@ pub fn beacon_bindings(
             let Some(event) = BeaconUpgraded::match_and_decode(log) else {
                 continue;
             };
-            let Some(pool) = pool_plugins_store.value_at(u64::MAX, &plugin_pool_key(&log.address))
-            else {
-                continue;
-            };
-            if pool_plugins_store.value_at(u64::MAX, &pool) != Some(hex::encode(&log.address)) {
-                continue;
-            }
-            let Ok(pool) = hex::decode(pool) else {
+            let Some(pool) = current_pool_of(pool_plugins_store, &log.address, u64::MAX) else {
                 continue;
             };
             bindings.push(BeaconBinding {
@@ -264,7 +260,7 @@ pub fn beacon_pool_writes(
         .map(|binding| StoreWrite {
             ordinal: binding.ordinal,
             key: beacon_pools_key(&binding.beacon, &binding.pool),
-            value: hex::encode(&binding.pool),
+            value: pool_key(&binding.pool),
         })
         .collect()
 }

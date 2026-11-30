@@ -29,7 +29,7 @@ use crate::{
             plugin_beacon_key, trace_at, tracked_beacon_key, ListStore,
         },
         store_pool_plugins::{
-            decode_plugin, plugin_pool_key, plugin_switch, PluginSwitch, StringStore,
+            current_pool_of, plugin_at, plugin_switch, stored_address, PluginSwitch, StringStore,
         },
     },
     pb::algebra::integral::v1::{
@@ -137,10 +137,13 @@ pub fn map_protocol_changes(
     // gross liquidity is positive, so a tick is created and deleted on its gross liquidity and
     // carries its net liquidity as the value, which may be zero.
     for tick_delta in ticks_map_deltas.deltas {
+        // `store_ticks_liquidity` adds to both keys at this delta's ordinal.
         let read = |key: String| {
             ticks_store
-                .get_at(tick_delta.ordinal, key)
-                .unwrap_or_else(BigInt::zero)
+                .get_at(tick_delta.ordinal, &key)
+                .unwrap_or_else(|| {
+                    panic!("tick store has no {key} at ordinal {}", tick_delta.ordinal)
+                })
         };
         let net = read(net_liquidity_key(&tick_delta.pool_address, tick_delta.tick_index));
         let gross = read(gross_liquidity_key(&tick_delta.pool_address, tick_delta.tick_index));
@@ -215,7 +218,6 @@ pub fn map_protocol_changes(
         let builder = transaction_changes
             .entry(tx.index)
             .or_insert_with(|| TransactionChangesBuilder::new(&tx));
-        let pool = hex::encode(&event.pool_address);
 
         if params.dci {
             let calls_before_swap = matches!(
@@ -223,7 +225,7 @@ pub fn map_protocol_changes(
                 Typ::PluginConfig(config) if config.plugin_config & BEFORE_SWAP_FLAG != 0
             );
             if calls_before_swap {
-                let plugin = decode_plugin(pool_plugins_store.get_at(event.log_ordinal, &pool));
+                let plugin = plugin_at(&pool_plugins_store, event.log_ordinal, &event.pool_address);
                 if let Some(plugin) = plugin {
                     if registered_entrypoints.insert((event.pool_address.clone(), plugin.clone())) {
                         let (entrypoint, params) =
@@ -424,21 +426,19 @@ fn followed_plugin_changes<'a>(
             let beacon = hex::encode(&upgrade.beacon);
             let mut pools = HashSet::new();
             for key in beacon_pools_keys(&upgrade.beacon) {
-                pools.extend(beacon_pools.list_at(upgrade.ordinal, &key));
+                for pool in beacon_pools.list_at(upgrade.ordinal, &key) {
+                    pools.insert(stored_address(&key, &pool));
+                }
             }
             for pool in pools.into_iter().sorted() {
-                let Some(plugin) = decode_plugin(pool_plugins.value_at(upgrade.ordinal, &pool))
-                else {
+                let Some(plugin) = plugin_at(pool_plugins, upgrade.ordinal, &pool) else {
                     continue;
                 };
                 let bound_to_beacon = plugin_beacons
                     .value_at(upgrade.ordinal, &plugin_beacon_key(&plugin))
                     .is_some_and(|current| current == beacon);
-                let Ok(pool_address) = hex::decode(&pool) else {
-                    continue;
-                };
                 if !bound_to_beacon ||
-                    !follows_after(plugin_beacons, trace, &pool_address, &plugin) ||
+                    !follows_after(plugin_beacons, trace, &pool, &plugin) ||
                     !implementation_known_at(plugin_beacons, upgrade.ordinal, &plugin)
                 {
                     continue;
@@ -446,7 +446,7 @@ fn followed_plugin_changes<'a>(
                 changes.push(PluginChange {
                     trace,
                     ordinal: upgrade.ordinal,
-                    pool: pool_address,
+                    pool,
                     attributes: vec![implementation_attribute(
                         &upgrade.implementation,
                         ChangeType::Update,
@@ -481,19 +481,6 @@ fn module_slot_writers(
         }
     }
     writers
-}
-
-/// The pool whose plugin was `plugin` at `ordinal`, if any.
-fn current_pool_of(
-    pool_plugins: &impl StringStore,
-    plugin: &[u8],
-    ordinal: u64,
-) -> Option<Vec<u8>> {
-    let pool = pool_plugins.value_at(ordinal, &plugin_pool_key(plugin))?;
-    if pool_plugins.value_at(ordinal, &pool)? != hex::encode(plugin) {
-        return None;
-    }
-    hex::decode(pool).ok()
 }
 
 /// Whether `pool` carries `plugin`'s attributes when `trace` ends. A change `plugin` makes

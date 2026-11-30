@@ -2,8 +2,11 @@ use substreams::store::{
     StoreGet, StoreGetInt64, StoreSet, StoreSetInt64, StoreSetSum, StoreSetSumBigInt,
 };
 
-use crate::pb::algebra::integral::v1::{
-    events::pool_event::Typ, Events, LiquidityChange, LiquidityChangeType, LiquidityChanges,
+use crate::{
+    modules::store_pools::pool_key,
+    pb::algebra::integral::v1::{
+        events::pool_event::Typ, Events, LiquidityChange, LiquidityChangeType, LiquidityChanges,
+    },
 };
 
 use substreams::{scalar::BigInt, store::StoreNew};
@@ -15,7 +18,7 @@ pub fn store_pool_current_tick(events: Events, store: StoreSetInt64) {
         .into_iter()
         .filter_map(|event| {
             let tick = maybe_current_tick(event.typ.unwrap())?;
-            Some((hex::encode(&event.pool_address), event.log_ordinal, tick))
+            Some((pool_key(&event.pool_address), event.log_ordinal, tick))
         })
         .for_each(|(pool, ordinal, tick)| store.set(ordinal, pool, &tick.into()));
 }
@@ -32,7 +35,7 @@ pub fn map_liquidity_changes(
             let (value, change_type) = maybe_liquidity_change(
                 || {
                     pools_current_tick_store
-                        .get_at(event.log_ordinal, hex::encode(&event.pool_address))
+                        .get_at(event.log_ordinal, pool_key(&event.pool_address))
                         .expect("current tick to exist for pool")
                         .try_into()
                         .expect("current tick to fit into i32")
@@ -57,7 +60,7 @@ pub fn map_liquidity_changes(
 pub fn store_liquidity(ticks_deltas: LiquidityChanges, store: StoreSetSumBigInt) {
     for changes in ticks_deltas.changes {
         let ord = changes.ordinal;
-        let key = hex::encode(&changes.pool_address);
+        let key = pool_key(&changes.pool_address);
         let value = BigInt::from_signed_bytes_be(&changes.value);
 
         match changes.change_type() {

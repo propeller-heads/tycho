@@ -1,11 +1,14 @@
 use substreams::store::{StoreGet, StoreGetString, StoreNew, StoreSet, StoreSetString};
 
-use crate::pb::algebra::integral::v1::{events::pool_event::Typ, Events};
+use crate::{
+    modules::store_pools::pool_key,
+    pb::algebra::integral::v1::{events::pool_event::Typ, Events},
+};
 
 /// Store key of the reverse lookup, plugin address to pool address (both hex). Every deployed
 /// plugin serves one pool; a plugin shared by pools would need a list here.
 pub fn plugin_pool_key(plugin: &[u8]) -> String {
-    format!("plugin:{}", hex::encode(plugin))
+    format!("pool_of:{}", hex::encode(plugin))
 }
 
 /// A string store as the pool modules read it. Unit tests implement it over a map.
@@ -28,16 +31,47 @@ pub struct StoreWrite {
     pub value: String,
 }
 
-/// A stored plugin address, or `None` when the store has no entry or holds the zero address.
-pub fn decode_plugin(stored: Option<String>) -> Option<Vec<u8>> {
-    stored
-        .and_then(|plugin| hex::decode(plugin).ok())
-        .filter(|plugin| plugin.iter().any(|byte| *byte != 0))
+/// The address `value`, which this package stored under `key` (or under one of the keys `key`
+/// names), holds.
+///
+/// # Panics
+///
+/// When `value` is not hex. The package stores addresses with `hex::encode` only, so its own
+/// data is broken and nothing it derives from the store can be trusted.
+pub fn stored_address(key: &str, value: &str) -> Vec<u8> {
+    hex::decode(value).unwrap_or_else(|error| {
+        panic!("store value {value:?} under {key} is not hex, but the package writes hex: {error}")
+    })
+}
+
+/// `address`, or `None` for an empty or zero address, which stands for no plugin.
+fn some_plugin(address: Vec<u8>) -> Option<Vec<u8>> {
+    address
+        .iter()
+        .any(|byte| *byte != 0)
+        .then_some(address)
+}
+
+/// The plugin address under `key` after every write of the block up to `ordinal`, or `None`
+/// when the store has no entry, or an empty or zero address, there.
+pub fn plugin_value_at(store: &impl StringStore, ordinal: u64, key: &str) -> Option<Vec<u8>> {
+    some_plugin(stored_address(key, &store.value_at(ordinal, key)?))
 }
 
 /// The plugin `pool` names after every event of the block up to `ordinal`, if any.
 pub fn plugin_at(pool_plugins: &impl StringStore, ordinal: u64, pool: &[u8]) -> Option<Vec<u8>> {
-    decode_plugin(pool_plugins.value_at(ordinal, &hex::encode(pool)))
+    plugin_value_at(pool_plugins, ordinal, &pool_key(pool))
+}
+
+/// The pool whose plugin is `plugin` after every event of the block up to `ordinal`, if any.
+pub fn current_pool_of(
+    pool_plugins: &impl StringStore,
+    plugin: &[u8],
+    ordinal: u64,
+) -> Option<Vec<u8>> {
+    let key = plugin_pool_key(plugin);
+    let pool = stored_address(&key, &pool_plugins.value_at(ordinal, &key)?);
+    (plugin_at(pool_plugins, ordinal, &pool).as_deref() == Some(plugin)).then_some(pool)
 }
 
 /// A `Plugin` event that changes the plugin a pool names.
@@ -59,12 +93,12 @@ pub fn plugin_switch(
     named: &[u8],
 ) -> Option<PluginSwitch> {
     let old = plugin_at(pool_plugins, ordinal.saturating_sub(1), pool);
-    let new = decode_plugin(Some(hex::encode(named)));
+    let new = some_plugin(named.to_vec());
     (old != new).then_some(PluginSwitch { old, new })
 }
 
-/// What the block's events write: each pool's current plugin address (hex), keyed by pool
-/// address (hex), and the reverse, keyed by `plugin_pool_key`.
+/// What the block's events write: each pool's current plugin address (hex), under
+/// [`pool_key`], and the reverse, under [`plugin_pool_key`].
 pub fn pool_plugin_writes(events: &Events) -> Vec<StoreWrite> {
     let mut writes = Vec::new();
     for event in &events.pool_events {
@@ -72,7 +106,7 @@ pub fn pool_plugin_writes(events: &Events) -> Vec<StoreWrite> {
             continue;
         };
         let ordinal = event.log_ordinal;
-        let pool = hex::encode(&event.pool_address);
+        let pool = pool_key(&event.pool_address);
         writes.push(StoreWrite { ordinal, key: pool.clone(), value: hex::encode(&plugin.plugin) });
         writes.push(StoreWrite { ordinal, key: plugin_pool_key(&plugin.plugin), value: pool });
     }
@@ -84,5 +118,23 @@ pub fn pool_plugin_writes(events: &Events) -> Vec<StoreWrite> {
 pub fn store_pool_plugins(events: Events, store: StoreSetString) {
     for write in pool_plugin_writes(&events) {
         store.set(write.ordinal, write.key, &write.value);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[should_panic(expected = "store value \"0xzz\" under pool_of:")]
+    fn a_stored_value_that_is_not_hex_stops_the_module() {
+        stored_address(&plugin_pool_key(&[0xa1; 20]), "0xzz");
+    }
+
+    #[test]
+    fn empty_and_zero_stored_plugins_are_no_plugin() {
+        assert_eq!(some_plugin(stored_address("key", "")), None);
+        assert_eq!(some_plugin(stored_address("key", &hex::encode([0u8; 20]))), None);
+        assert_eq!(some_plugin(stored_address("key", "a1")), Some(vec![0xa1]));
     }
 }
