@@ -54,7 +54,7 @@ mod tests {
             },
         ];
 
-        let attributes = creation_attributes(&writes, &[&MODULE]);
+        let attributes = creation_attributes(&writes.each_ref(), &[&MODULE]);
 
         let decoded: Vec<(&str, &[u8])> = attributes
             .iter()

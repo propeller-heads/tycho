@@ -20,10 +20,7 @@ use crate::{
         decode_plugin, plugin_pool_key, plugin_switch, StoreWrite, StringStore,
     },
     pb::algebra::integral::v1::{events::pool_event::Typ, Events},
-    plugin::{
-        beacon::plugin_beacon,
-        changes::{named_plugin_attributes, PLUGIN_IMPL},
-    },
+    plugin::{beacon::plugin_implementation, changes::created_in},
 };
 
 /// Store key of the beacon (hex) a plugin is bound to.
@@ -183,7 +180,7 @@ pub fn plugin_beacon_writes(
             value: KNOWN.to_string(),
         });
         let implementation = trace_at(block, binding.tx_index.into())
-            .and_then(|trace| plugin_beacon(trace, &binding.plugin));
+            .and_then(|trace| plugin_implementation(trace, &binding.plugin));
         writes.push(StoreWrite {
             ordinal,
             key: known_implementation_key(&binding.plugin),
@@ -201,24 +198,27 @@ pub fn plugin_beacon_writes(
         let Some(switch) = plugin_switch(pool_plugins_store, ordinal, pool, &named.plugin) else {
             continue;
         };
-        let plugin = switch.new;
-        let attributes = plugin.as_ref().and_then(|plugin| {
-            let trace = trace_at(block, event.transaction.as_ref()?.index)?;
-            named_plugin_attributes(trace, plugin, &[])
-        });
-        let followed = match (&plugin, attributes) {
-            (Some(plugin), Some(attributes)) => {
-                let has_implementation = attributes
-                    .iter()
-                    .any(|attribute| attribute.name == PLUGIN_IMPL);
+        // A pool follows a plugin created in the naming transaction: see
+        // `named_plugin_attributes`, which emits its attributes.
+        let trace = event
+            .transaction
+            .as_ref()
+            .and_then(|tx| trace_at(block, tx.index));
+        let created = switch
+            .new
+            .as_ref()
+            .zip(trace)
+            .filter(|(plugin, trace)| created_in(trace, plugin));
+        let followed = match created {
+            Some((plugin, trace)) => {
                 writes.push(StoreWrite {
                     ordinal,
                     key: known_implementation_key(plugin),
-                    value: known(has_implementation),
+                    value: known(plugin_implementation(trace, plugin).is_some()),
                 });
                 hex::encode(plugin)
             }
-            (Some(_), None) | (None, _) => String::new(),
+            None => String::new(),
         };
         writes.push(StoreWrite { ordinal, key: followed_plugin_key(pool), value: followed });
     }

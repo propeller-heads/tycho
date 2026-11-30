@@ -6,8 +6,18 @@
 //! [`beacon`] finds the implementation a plugin runs, which is what the simulation picks its
 //! modules by. [`changes`] is the entry point: a pool's plugin attributes from one transaction.
 
+use substreams_ethereum::pb::eth::v2::{Call, TransactionTrace};
+
 pub mod attributes;
 pub mod beacon;
 pub mod changes;
 pub mod modules;
 pub mod storage;
+
+/// The calls of `trx` whose state changes were kept: the package reads logs, writes and
+/// creations from these only.
+pub(crate) fn live_calls(trx: &TransactionTrace) -> impl Iterator<Item = &Call> {
+    trx.calls
+        .iter()
+        .filter(|call| !call.state_reverted)
+}

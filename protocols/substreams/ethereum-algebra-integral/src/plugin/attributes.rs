@@ -17,7 +17,7 @@ struct SlotChange {
 
 /// The slots `writes` touch, in the order they are first written, leaving out keys that are not
 /// a full word.
-fn slot_changes(writes: &[StorageChange]) -> Vec<SlotChange> {
+fn slot_changes(writes: &[&StorageChange]) -> Vec<SlotChange> {
     let mut changes: Vec<SlotChange> = Vec::new();
     for write in writes {
         let Ok(slot) = <[u8; 32]>::try_from(write.key.as_slice()) else {
@@ -54,7 +54,7 @@ fn attribute(field: &StorageField, word: &[u8; 32], change: ChangeType) -> Attri
 ///
 /// For a plugin created in an earlier transaction the zeros would be a guess; see
 /// [`crate::plugin::changes::named_plugin_attributes`].
-pub fn creation_attributes(writes: &[StorageChange], modules: &[&PluginModule]) -> Vec<Attribute> {
+pub fn creation_attributes(writes: &[&StorageChange], modules: &[&PluginModule]) -> Vec<Attribute> {
     const UNTOUCHED: [u8; 32] = [0; 32];
     let changes = slot_changes(writes);
     let mut attributes = Vec::new();
@@ -75,7 +75,7 @@ pub fn creation_attributes(writes: &[StorageChange], modules: &[&PluginModule]) 
 /// `writes` are as for [`creation_attributes`]. Only fields of `modules` whose bytes changed are
 /// emitted, in write order. A slot written several times counts once, from its first old value
 /// to its last new one. Slots none of `modules` lists emit nothing.
-pub fn update_attributes(writes: &[StorageChange], modules: &[&PluginModule]) -> Vec<Attribute> {
+pub fn update_attributes(writes: &[&StorageChange], modules: &[&PluginModule]) -> Vec<Attribute> {
     let mut attributes = Vec::new();
     for change in slot_changes(writes) {
         for module in modules {
@@ -140,7 +140,7 @@ mod tests {
     fn creation_emits_written_values() {
         let writes = [write(&FEE_CONFIG_SLOT, &[], &BASE_FEE_500)];
 
-        let attributes = creation_attributes(&writes, DYNAMIC_FEE);
+        let attributes = creation_attributes(&writes.each_ref(), DYNAMIC_FEE);
 
         assert_eq!(
             decoded(&attributes),
@@ -156,7 +156,7 @@ mod tests {
     fn creation_emits_zero_at_each_fields_width_for_an_untouched_slot() {
         let writes = [write(&FEE_CONFIG_SLOT, &[], &BASE_FEE_500)];
 
-        let attributes = creation_attributes(&writes, &[&OTHER, &dynamic_fee::MODULE]);
+        let attributes = creation_attributes(&writes.each_ref(), &[&OTHER, &dynamic_fee::MODULE]);
 
         assert_eq!(
             decoded(&attributes),
@@ -191,7 +191,7 @@ mod tests {
             write(&FEE_CONFIG_SLOT, &BASE_FEE_500, &BASE_FEE_800),
         ];
 
-        let attributes = creation_attributes(&writes, DYNAMIC_FEE);
+        let attributes = creation_attributes(&writes.each_ref(), DYNAMIC_FEE);
 
         assert_eq!(attributes[2].value, hex!("0320"));
     }
@@ -200,7 +200,7 @@ mod tests {
     fn creation_leaves_out_modules_the_deployment_does_not_list() {
         let writes = [write(&OTHER_SLOT, &[], &[1])];
 
-        let attributes = creation_attributes(&writes, DYNAMIC_FEE);
+        let attributes = creation_attributes(&writes.each_ref(), DYNAMIC_FEE);
 
         assert!(attributes
             .iter()
@@ -213,14 +213,14 @@ mod tests {
     fn creation_with_no_modules_emits_nothing() {
         let writes = [write(&FEE_CONFIG_SLOT, &[], &BASE_FEE_500)];
 
-        assert!(creation_attributes(&writes, &[]).is_empty());
+        assert!(creation_attributes(&writes.each_ref(), &[]).is_empty());
     }
 
     #[test]
     fn values_with_leading_zeros_dropped_decode_the_same() {
         let writes = [write(&FEE_CONFIG_SLOT, &[], &BASE_FEE_500[13..])];
 
-        let attributes = creation_attributes(&writes, DYNAMIC_FEE);
+        let attributes = creation_attributes(&writes.each_ref(), DYNAMIC_FEE);
 
         assert_eq!(attributes[2].value, hex!("01f4"));
     }
@@ -229,7 +229,7 @@ mod tests {
     fn update_emits_only_the_fields_that_changed() {
         let writes = [write(&FEE_CONFIG_SLOT, &BASE_FEE_500, &BASE_FEE_800)];
 
-        let attributes = update_attributes(&writes, DYNAMIC_FEE);
+        let attributes = update_attributes(&writes.each_ref(), DYNAMIC_FEE);
 
         assert_eq!(
             decoded(&attributes),
@@ -243,7 +243,7 @@ mod tests {
         let gamma1_2 = hex!("000000000000000000000000000001f400010002000000000000000000000000");
         let writes = [write(&FEE_CONFIG_SLOT, &BASE_FEE_500, &gamma1_2)];
 
-        assert!(update_attributes(&writes, DYNAMIC_FEE).is_empty());
+        assert!(update_attributes(&writes.each_ref(), DYNAMIC_FEE).is_empty());
     }
 
     #[test]
@@ -254,7 +254,7 @@ mod tests {
             write(&FEE_CONFIG_SLOT, &BASE_FEE_800_ALPHA1_7, &BASE_FEE_800),
         ];
 
-        let attributes = update_attributes(&writes, DYNAMIC_FEE);
+        let attributes = update_attributes(&writes.each_ref(), DYNAMIC_FEE);
 
         assert_eq!(
             decoded(&attributes),
@@ -269,7 +269,7 @@ mod tests {
             write(&FEE_CONFIG_SLOT, &BASE_FEE_800, &BASE_FEE_500),
         ];
 
-        assert!(update_attributes(&writes, DYNAMIC_FEE).is_empty());
+        assert!(update_attributes(&writes.each_ref(), DYNAMIC_FEE).is_empty());
     }
 
     #[test]
@@ -279,14 +279,14 @@ mod tests {
             write(&FEE_CONFIG_SLOT[..31], &[], &BASE_FEE_500),
         ];
 
-        assert!(update_attributes(&writes, DYNAMIC_FEE).is_empty());
+        assert!(update_attributes(&writes.each_ref(), DYNAMIC_FEE).is_empty());
     }
 
     #[test]
     fn update_ignores_modules_the_deployment_does_not_list() {
         let writes = [write(&OTHER_SLOT, &[], &[1])];
 
-        assert!(update_attributes(&writes, DYNAMIC_FEE).is_empty());
+        assert!(update_attributes(&writes.each_ref(), DYNAMIC_FEE).is_empty());
     }
 
     #[test]
@@ -297,7 +297,7 @@ mod tests {
             write(&FEE_CONFIG_SLOT, &BASE_FEE_500, &BASE_FEE_800),
         ];
 
-        let attributes = update_attributes(&writes, &[&dynamic_fee::MODULE, &OTHER]);
+        let attributes = update_attributes(&writes.each_ref(), &[&dynamic_fee::MODULE, &OTHER]);
 
         assert_eq!(
             decoded(&attributes),

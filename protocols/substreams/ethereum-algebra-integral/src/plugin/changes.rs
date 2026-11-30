@@ -15,7 +15,8 @@ use tycho_substreams::prelude::{Attribute, ChangeType};
 
 use crate::plugin::{
     attributes::{creation_attributes, update_attributes},
-    beacon::plugin_beacon,
+    beacon::plugin_implementation,
+    live_calls,
     modules::PluginModule,
 };
 
@@ -23,27 +24,18 @@ use crate::plugin::{
 pub const PLUGIN_IMPL: &str = "plugin_impl";
 
 /// `plugin`'s storage writes in `trx`, outside reverted calls, in write order.
-fn plugin_writes(trx: &TransactionTrace, plugin: &[u8]) -> Vec<StorageChange> {
-    let mut writes = Vec::new();
-    for call in &trx.calls {
-        if call.state_reverted {
-            continue;
-        }
-        for change in &call.storage_changes {
-            if change.address == plugin {
-                writes.push(change.clone());
-            }
-        }
-    }
+fn plugin_writes<'a>(trx: &'a TransactionTrace, plugin: &[u8]) -> Vec<&'a StorageChange> {
+    let mut writes: Vec<&StorageChange> = live_calls(trx)
+        .flat_map(|call| &call.storage_changes)
+        .filter(|change| change.address == plugin)
+        .collect();
     writes.sort_by_key(|change| change.ordinal);
     writes
 }
 
-/// Whether `trx` created the contract at `plugin`.
-fn created_in(trx: &TransactionTrace, plugin: &[u8]) -> bool {
-    trx.calls.iter().any(|call| {
-        !call.state_reverted && call.call_type() == CallType::Create && call.address == plugin
-    })
+/// Whether `trx` created the contract at `plugin`, outside reverted calls.
+pub fn created_in(trx: &TransactionTrace, plugin: &[u8]) -> bool {
+    live_calls(trx).any(|call| call.call_type() == CallType::Create && call.address == plugin)
 }
 
 /// The `plugin_impl` attribute for `implementation`.
@@ -70,8 +62,8 @@ pub fn named_plugin_attributes(
         return None;
     }
     let mut attributes = Vec::new();
-    if let Some(bound) = plugin_beacon(trx, plugin) {
-        attributes.push(implementation_attribute(&bound.implementation, ChangeType::Creation));
+    if let Some(implementation) = plugin_implementation(trx, plugin) {
+        attributes.push(implementation_attribute(&implementation, ChangeType::Creation));
     }
     attributes.extend(creation_attributes(&plugin_writes(trx, plugin), modules));
     Some(attributes)

@@ -37,11 +37,12 @@ use crate::{
         Events, LiquidityChanges, TickDeltas,
     },
     plugin::{
-        beacon::{beacon_upgrades, plugin_beacon},
+        beacon::{beacon_upgrades, plugin_implementation},
         changes::{
             implementation_attribute, named_plugin_attributes, updated_plugin_attributes,
             PLUGIN_IMPL,
         },
+        live_calls,
         modules::{lists_slot, modules_named, PluginModule},
     },
 };
@@ -390,12 +391,12 @@ fn followed_plugin_changes<'a>(
             binding.ordinal.saturating_sub(1),
             &binding.plugin,
         );
-        let attribute = match (plugin_beacon(trace, &binding.plugin), had_implementation) {
-            (Some(bound), true) => {
-                implementation_attribute(&bound.implementation, ChangeType::Update)
+        let attribute = match (plugin_implementation(trace, &binding.plugin), had_implementation) {
+            (Some(implementation), true) => {
+                implementation_attribute(&implementation, ChangeType::Update)
             }
-            (Some(bound), false) => {
-                implementation_attribute(&bound.implementation, ChangeType::Creation)
+            (Some(implementation), false) => {
+                implementation_attribute(&implementation, ChangeType::Creation)
             }
             (None, true) => implementation_attribute(&[], ChangeType::Deletion),
             (None, false) => continue,
@@ -465,10 +466,7 @@ fn module_slot_writers(
     modules: &[&PluginModule],
 ) -> Vec<(Vec<u8>, u64)> {
     let mut writers: Vec<(Vec<u8>, u64)> = Vec::new();
-    for call in &trace.calls {
-        if call.state_reverted {
-            continue;
-        }
+    for call in live_calls(trace) {
         for change in &call.storage_changes {
             if !lists_slot(modules, &change.key) {
                 continue;

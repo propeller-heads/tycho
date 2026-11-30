@@ -6,41 +6,32 @@
 //! creation transaction's trace holds the implementation of that moment, and the beacon logs
 //! `Upgraded` whenever it is re-pointed. No RPC call is needed.
 
-use substreams_ethereum::pb::eth::v2::{Call, TransactionTrace};
+use substreams_ethereum::pb::eth::v2::TransactionTrace;
 
-use crate::abi::beacon::{
-    events::{BeaconUpgraded, Upgraded},
-    functions::Implementation,
+use crate::{
+    abi::beacon::{
+        events::{BeaconUpgraded, Upgraded},
+        functions::Implementation,
+    },
+    plugin::live_calls,
 };
-
-/// The beacon a plugin is bound to and the implementation that beacon pointed at.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PluginBeacon {
-    pub beacon: Vec<u8>,
-    pub implementation: Vec<u8>,
-}
 
 /// A beacon re-pointed to a new implementation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BeaconUpgrade {
+    /// Address of the beacon that logged `Upgraded`.
     pub beacon: Vec<u8>,
+    /// Address of the implementation it names from then on.
     pub implementation: Vec<u8>,
     /// Ordinal of the `Upgraded` log.
     pub ordinal: u64,
 }
 
-fn live_calls(trx: &TransactionTrace) -> impl Iterator<Item = &Call> {
-    trx.calls
-        .iter()
-        .filter(|call| !call.state_reverted)
-}
-
-/// The beacon `plugin` was bound to in `trx`, with the implementation the plugin read from it
-/// there.
+/// The implementation `plugin` read in `trx` from the beacon it was bound to there.
 ///
-/// `None` when `plugin` was not constructed as a beacon proxy in `trx`: it logged no
-/// `BeaconUpgraded`, or never read its beacon's implementation.
-pub fn plugin_beacon(trx: &TransactionTrace, plugin: &[u8]) -> Option<PluginBeacon> {
+/// `None` when `plugin` was not bound to a beacon in `trx`: it logged no `BeaconUpgraded`, or
+/// never read its beacon's implementation.
+pub fn plugin_implementation(trx: &TransactionTrace, plugin: &[u8]) -> Option<Vec<u8>> {
     let mut beacon = None;
     for call in live_calls(trx) {
         for log in &call.logs {
@@ -67,7 +58,7 @@ pub fn plugin_beacon(trx: &TransactionTrace, plugin: &[u8]) -> Option<PluginBeac
             }
         }
     }
-    Some(PluginBeacon { beacon, implementation: implementation? })
+    implementation
 }
 
 /// Every `Upgraded` log of `trx`, in log order.
@@ -98,7 +89,7 @@ pub fn beacon_upgrades(trx: &TransactionTrace) -> Vec<BeaconUpgrade> {
 #[cfg(test)]
 mod tests {
     use hex_literal::hex;
-    use substreams_ethereum::pb::eth::v2::Log;
+    use substreams_ethereum::pb::eth::v2::{Call, Log};
 
     use super::*;
 
@@ -164,31 +155,22 @@ mod tests {
     }
 
     #[test]
-    fn plugin_beacon_reads_the_plugins_own_beacon_and_implementation() {
-        let found = plugin_beacon(&creation_trx(), &PLUGIN);
+    fn plugin_implementation_is_read_from_the_plugins_own_beacon() {
+        let found = plugin_implementation(&creation_trx(), &PLUGIN);
 
-        assert_eq!(
-            found,
-            Some(PluginBeacon { beacon: BEACON.to_vec(), implementation: IMPLEMENTATION.to_vec() })
-        );
+        assert_eq!(found, Some(IMPLEMENTATION.to_vec()));
     }
 
     #[test]
-    fn plugin_beacon_keeps_proxies_of_one_transaction_apart() {
-        let found = plugin_beacon(&creation_trx(), &OTHER_PROXY);
+    fn plugin_implementation_keeps_proxies_of_one_transaction_apart() {
+        let found = plugin_implementation(&creation_trx(), &OTHER_PROXY);
 
-        assert_eq!(
-            found,
-            Some(PluginBeacon {
-                beacon: OTHER_BEACON.to_vec(),
-                implementation: OTHER_IMPLEMENTATION.to_vec()
-            })
-        );
+        assert_eq!(found, Some(OTHER_IMPLEMENTATION.to_vec()));
     }
 
     #[test]
     fn address_that_is_not_a_beacon_proxy_has_no_beacon() {
-        assert_eq!(plugin_beacon(&creation_trx(), &BEACON), None);
+        assert_eq!(plugin_implementation(&creation_trx(), &BEACON), None);
     }
 
     #[test]
@@ -196,7 +178,7 @@ mod tests {
         let mut trx = creation_trx();
         trx.calls[0].state_reverted = true;
 
-        assert_eq!(plugin_beacon(&trx, &PLUGIN), None);
+        assert_eq!(plugin_implementation(&trx, &PLUGIN), None);
     }
 
     #[test]
@@ -208,9 +190,9 @@ mod tests {
         let mut malformed = creation_trx();
         malformed.calls[1].return_data = vec![1, 2, 3];
 
-        assert_eq!(plugin_beacon(&failed, &PLUGIN), None);
-        assert_eq!(plugin_beacon(&missing, &PLUGIN), None);
-        assert_eq!(plugin_beacon(&malformed, &PLUGIN), None);
+        assert_eq!(plugin_implementation(&failed, &PLUGIN), None);
+        assert_eq!(plugin_implementation(&missing, &PLUGIN), None);
+        assert_eq!(plugin_implementation(&malformed, &PLUGIN), None);
     }
 
     #[test]
@@ -218,7 +200,7 @@ mod tests {
         let mut trx = creation_trx();
         trx.calls[1] = implementation_read(&OTHER_PROXY, &BEACON, &OTHER_IMPLEMENTATION);
 
-        assert_eq!(plugin_beacon(&trx, &PLUGIN), None);
+        assert_eq!(plugin_implementation(&trx, &PLUGIN), None);
     }
 
     #[test]

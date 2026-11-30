@@ -32,7 +32,7 @@ mod tests {
             ..Default::default()
         };
 
-        let attributes = creation_attributes(&[write], &[&MODULE]);
+        let attributes = creation_attributes(&[&write], &[&MODULE]);
 
         let decoded: Vec<(&str, &[u8])> = attributes
             .iter()
