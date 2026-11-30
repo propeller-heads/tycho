@@ -53,7 +53,7 @@ where
     pool_manager: Address,
     limits_entrypoint: Option<String>,
     is_euler: bool,
-    /// `None` for confirmed state.
+    /// `None` for confirmed state that no quote returned.
     pending_overrides: Option<Arc<PendingOverrides>>,
 }
 

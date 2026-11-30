@@ -439,7 +439,8 @@ pub trait ProtocolSim: fmt::Debug + Send + Sync + 'static {
     }
 
     /// Runs every later quote from this state under a pending block's state, held in
-    /// `overrides`.
+    /// `overrides`. A protocol can also set it on the state a quote returns, to carry the storage
+    /// that the quote's calls left.
     ///
     /// The payload type belongs to the simulation crate that builds it. The default ignores it,
     /// for protocols that do not simulate pending state.

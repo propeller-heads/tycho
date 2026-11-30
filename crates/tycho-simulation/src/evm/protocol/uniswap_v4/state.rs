@@ -138,8 +138,9 @@ pub struct UniswapV4State {
     tick_spacing: i32,
     gas_costs: SwapGasCosts,
     pub hook: Option<Box<dyn HookHandler>>,
-    /// Storage and block environment a pending quote runs the hook under. `None` on confirmed
-    /// state; set only on the clones `apply_deltas_ephemeral` hands out.
+    /// Storage and block environment a quote runs the hook under. `None` on confirmed state; set
+    /// on the clones `apply_deltas_ephemeral` hands out, and on the states a quote returns, where
+    /// it holds the storage the quote's hook calls left.
     pending_overrides: Option<Arc<PendingOverrides>>,
     /// Swap steps already taken from this state, shared by its clones. The steps hold only for
     /// this state's price, tick, liquidity, fees and ticks. `delta_transition` and
@@ -1099,6 +1100,13 @@ impl ProtocolSim for UniswapV4State {
                         new_state = state;
                     }
                 }
+                for (address, slots) in writes {
+                    storage_overwrites
+                        .get_or_insert_default()
+                        .entry(address)
+                        .or_default()
+                        .extend(slots);
+                }
                 after_swap_gas = after_swap_result.gas_estimate;
                 // Hooks.sol calls afterSwap whenever AFTER_SWAP_FLAG is set, but only parses the
                 // returned delta when AFTER_SWAP_RETURNS_DELTA_FLAG is set too. Without that
@@ -1129,6 +1137,28 @@ impl ProtocolSim for UniswapV4State {
         };
 
         trace!(?amount_in, ?token_in, ?token_out, ?zero_for_one, ?result, "V4 SWAP");
+        // The next quote from the returned state runs the hook on the storage this one left.
+        if let (Some(hook), Some((manager, _)), Some(mut writes)) =
+            (&self.hook, manager_and_pool_slot, storage_overwrites)
+        {
+            let mut pending = self
+                .pending_overrides
+                .as_deref()
+                .cloned()
+                .unwrap_or_default();
+            let storage = pending.storage.get_or_insert_default();
+            for address in [hook.address(), manager] {
+                storage
+                    .entry(address)
+                    .or_default()
+                    .extend(
+                        writes
+                            .remove(&address)
+                            .unwrap_or_default(),
+                    );
+            }
+            new_state.set_pending_overrides(Arc::new(pending))?;
+        }
 
         // Add hook gas costs to baseline swap cost.
         // before_swap_gas / after_swap_gas capture the hook contract's internal
