@@ -1344,15 +1344,20 @@ mod tests {
             .contains_key(NATIVE_WRAPPER_ID));
     }
 
-    /// Verifies that `with_step_controller` returns both a modified builder and a controller.
-    ///
-    /// This test only checks that the builder method is callable and that the returned controller
-    /// compiles — it does not start any network connection.
-    /// `build` is what registers the Algebra Integral plugin handlers: without that call every
-    /// `nami_v4` pool with a plugin decodes as not quoted. The handler registry is process-wide,
-    /// so this proves it only where each test has its own process, as under nextest.
-    #[tokio::test]
-    async fn test_build_registers_the_algebra_plugin_handlers() {
+    /// A stream builder for Robinhood's `nami_v4` pools that has no server to connect to.
+    fn robinhood_nami_v4_builder() -> ProtocolStreamBuilder {
+        use crate::evm::protocol::algebra_integral::state::AlgebraIntegralState;
+
+        ProtocolStreamBuilder::new("localhost:1", Chain::Robinhood)
+            .exchange::<AlgebraIntegralState>(
+                "nami_v4",
+                ComponentFilter::with_tvl_range(0.0, 0.0),
+                None,
+            )
+    }
+
+    /// Whether the process-wide registry builds a handler for Nami's Robinhood plugin.
+    fn robinhood_nami_plugin_handler_builds() -> Result<(), String> {
         use tycho_common::simulation::protocol_sim::BlockContext;
 
         use crate::evm::protocol::algebra_integral::{
@@ -1360,43 +1365,64 @@ mod tests {
                 registry::{instantiate_plugin_handler, PluginCreationParams},
                 PLUGIN_CONFIG_ATTRIBUTE,
             },
-            state::{
-                test_support::{
-                    robinhood_module_attributes, NAMI_PLUGIN_CONFIG, PLUGIN, PLUGIN_IMPL_ROBINHOOD,
-                    SESSION,
-                },
-                AlgebraIntegralState,
+            state::test_support::{
+                robinhood_module_attributes, NAMI_PLUGIN_CONFIG, PLUGIN, PLUGIN_IMPL_ROBINHOOD,
+                SESSION,
             },
         };
 
-        let builder = ProtocolStreamBuilder::new("localhost:1", Chain::Robinhood)
-            .exchange::<AlgebraIntegralState>(
-            "nami_v4",
-            ComponentFilter::with_tvl_range(0.0, 0.0),
-            None,
-        );
-        // No server listens there. The handlers are registered before the builder connects, so
-        // the outcome of the connection does not matter.
-        drop(tokio::time::timeout(std::time::Duration::from_millis(200), builder.build()).await);
+        /// The Robinhood pool whose plugin is `PLUGIN`.
+        const POOL: alloy::primitives::Address =
+            alloy::primitives::address!("d8b0966a7d4b62c96f841a5cf4db2130dba4d16a");
 
         let mut attributes = robinhood_module_attributes();
         attributes.insert(
             PLUGIN_CONFIG_ATTRIBUTE.to_string(),
             tycho_common::Bytes::from(vec![NAMI_PLUGIN_CONFIG]),
         );
-        let handler = instantiate_plugin_handler(
+        instantiate_plugin_handler(
             Chain::Robinhood,
             Some(PLUGIN_IMPL_ROBINHOOD),
             PluginCreationParams {
-                pool: PLUGIN,
+                pool: POOL,
                 plugin: PLUGIN,
                 attributes: &attributes,
                 block: BlockContext::new(100, SESSION),
             },
-        );
+        )
+        .map(drop)
+        .map_err(|error| error.to_string())
+    }
+
+    /// `build` registers the Algebra Integral plugin handlers: without that call every `nami_v4`
+    /// pool with a plugin decodes as not quoted. The handler registry is process-wide, so this
+    /// proves it only where each test has its own process, as under nextest.
+    #[tokio::test]
+    async fn test_build_registers_the_algebra_plugin_handlers() {
+        // No server listens there. The handlers are registered before the builder connects, so
+        // the outcome of the connection does not matter.
+        let build = robinhood_nami_v4_builder().build();
+        drop(tokio::time::timeout(std::time::Duration::from_millis(200), build).await);
+
+        let handler = robinhood_nami_plugin_handler_builds();
         assert!(handler.is_ok(), "{:?}", handler.err());
     }
 
+    /// `build_with_pending` registers the Algebra Integral plugin handlers too, under the same
+    /// process-wide caveat as `test_build_registers_the_algebra_plugin_handlers`.
+    #[tokio::test]
+    async fn test_build_with_pending_registers_the_algebra_plugin_handlers() {
+        let build = robinhood_nami_v4_builder().build_with_pending();
+        drop(tokio::time::timeout(std::time::Duration::from_millis(200), build).await);
+
+        let handler = robinhood_nami_plugin_handler_builds();
+        assert!(handler.is_ok(), "{:?}", handler.err());
+    }
+
+    /// Verifies that `with_step_controller` returns both a modified builder and a controller.
+    ///
+    /// This test only checks that the builder method is callable and that the returned controller
+    /// compiles — it does not start any network connection.
     #[tokio::test]
     async fn test_with_step_controller_returns_controller() {
         let builder = ProtocolStreamBuilder::new("tycho-beta.propellerheads.xyz", Chain::Ethereum);
