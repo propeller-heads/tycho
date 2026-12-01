@@ -36,7 +36,7 @@ use crate::{
         reader::{
             assembleOrderbookFromOrdersCall, assembleOrderbookFromOrdersReturn, getConfigCall,
             getConfigReturn, pausedCall, whitelistedCall, BookRead, HanjiReader, MarketConfig,
-            MarketRead, CONTRACT_QUOTER_SELECTOR, LOB_SELECTOR, QUOTER_SELECTOR,
+            MarketRead, CONTRACT_QUOTER_SELECTOR, LOB_SELECTOR, MAX_PRICE_LEVELS, QUOTER_SELECTOR,
         },
         state::{HanjiState, Level},
         BASE_DEPLOYMENT, BASE_ROUTER,
@@ -526,10 +526,11 @@ impl FakeNode {
     }
 
     /// A quoter's book of the CLOB `data` names: the quoter's or the contract quoter's, as
-    /// recorded for the market of that CLOB. Ignores the depth asked for: the recording holds at
-    /// most the levels the feed asks for.
+    /// recorded for the market of that CLOB. The reader asks for the depth the recording holds at
+    /// most, so the whole recorded side answers it.
     fn book(&self, quoter: Address, data: &[u8]) -> Option<Vec<u8>> {
         let call = assembleOrderbookFromOrdersCall::abi_decode(data).unwrap();
+        assert_eq!(call.maxPriceLevels, MAX_PRICE_LEVELS, "the reader asks for its fixed depth");
         let market = self
             .fixture
             .markets

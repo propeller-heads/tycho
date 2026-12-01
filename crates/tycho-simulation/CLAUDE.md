@@ -97,7 +97,8 @@ for any protocol indexed by Tycho.
   `updated_at` where it reports one: a pair for Bebop, Euclid, Native, Metric and BaiBai, a market
   (one proxy orderbook) for Hanji, a pair and one market maker for Hashflow and Liquorice, whose
   firm quote comes from the maker it is asked of. A provider's `*Feed` implements `SnapshotFeed`
-  directly, with a `run` that calls one of the two loops and nothing else. `BookFeedConfig` (chain, tokens, minimum book TVL in USD) is what every
+  directly, with a `run` that calls one of the two loops and nothing else. `BookFeedConfig`
+  (chain, tokens, minimum book TVL in USD) is what every
   book feed needs whatever transport it runs on, and is the first argument of every feed builder;
   `BookFeedStreams`/`BookFeedEvent` are `SnapshotFeedStreams`/`SnapshotFeedEvent` with the book
   types filled in

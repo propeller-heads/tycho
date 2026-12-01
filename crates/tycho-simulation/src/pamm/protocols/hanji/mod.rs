@@ -105,14 +105,14 @@
 //! (`0x69a9f156d5902191dce331ab348f3e9e96e48b22`), a UUPS proxy of the same owner that holds the
 //! quoters' shared inventory and is an immutable of both (`Deployment::shared`); the CLOB each
 //! proxy names; and the two quoters every market names (`Deployment::quoters`). The quoters are
-//! not proxies, and the other Hanji contracts their code names have no `DELEGATECALL`, so their
-//! code cannot change; the owner can only point a proxy at another CLOB or quoter, which every read
-//! checks. Every poll reads the implementations from their EIP-1967 slots, in one batch at the
-//! read's block: a market whose proxy or CLOB runs another implementation, or that names another
-//! CLOB or other quoters, is withheld until the pins are updated, and every market is withheld
-//! while the LPManager runs another. The fixture records the implementations it ran against, and
-//! the tests check the pins against it, so updating a pin means re-recording the fixture with
-//! `testdata/record_fixture.py`, whose fills the state tests check across sizes.
+//! not proxies, and neither they nor the contracts FastQuoter embeds have a `DELEGATECALL`, so
+//! their code cannot change; the owner can only point a proxy at another CLOB or quoter, which
+//! every read checks. Every poll reads the implementations from their EIP-1967 slots, in one batch
+//! at the read's block: a market whose proxy or CLOB runs another implementation, or that names
+//! another CLOB or other quoters, is withheld until the pins are updated, and every market is
+//! withheld while the LPManager runs another. The fixture records the implementations it ran
+//! against, and the tests check the pins against it, so updating a pin means re-recording the
+//! fixture with `testdata/record_fixture.py`, whose fills the state tests check across sizes.
 
 use alloy::primitives::{address, Address};
 use market::{Market, NativeSide};

@@ -25,7 +25,7 @@
 //! contract, in one JSON-RPC batch of `eth_getStorageAt` at the read's block, since no call can
 //! read another contract's storage. A market whose proxy or CLOB runs another implementation than
 //! the one pinned is left out of the read, and so is every market while a shared contract does;
-//! each market left out is logged once when that starts and once when it ends.
+//! each market left out is logged once when that starts and once when a read serves it again.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -102,9 +102,9 @@ pub(super) const LOB_SELECTOR: [u8; 4] = [0xf7, 0xd7, 0x45, 0x24];
 pub(super) const QUOTER_SELECTOR: [u8; 4] = [0x93, 0x8c, 0x51, 0x32];
 pub(super) const CONTRACT_QUOTER_SELECTOR: [u8; 4] = [0xf8, 0xbe, 0xd2, 0x5f];
 
-/// How many price levels a read asks for per side. FastQuoter's books held five per side when
-/// this integration was written; a side holding more is read up to this many, so its depth past
-/// them is not offered.
+/// How many price levels a read asks for per side. FastQuoter's books held five per side in the
+/// recording; a side holding more is read up to this many, so its depth past them is not
+/// offered.
 pub(super) const MAX_PRICE_LEVELS: U24 = U24::from_limbs([32]);
 
 /// Calls before the markets' in the read: block number, timestamp and chain id.
@@ -215,7 +215,7 @@ impl HanjiReader {
         }
         let decoded_any = !decoded.is_empty();
         read.markets = self
-            .pinned(read.block_number, decoded)
+            .withhold_unpinned(read.block_number, decoded)
             .await?;
         let Some((market, reason)) = failures.first() else {
             return Ok(read);
@@ -236,7 +236,7 @@ impl HanjiReader {
     /// deployment pins. A market whose wiring differs from the pins is left out before anything
     /// is read; the implementations of the others' proxies and CLOBs, and of the shared
     /// contracts, are read in one batch at `block`.
-    async fn pinned(
+    async fn withhold_unpinned(
         &self,
         block: u64,
         decoded: Vec<(MarketRead, Wiring)>,
@@ -249,7 +249,7 @@ impl HanjiReader {
             .collect();
         for (market_read, wiring) in &decoded {
             let market = &market_read.market;
-            match self.refused_wiring(market, wiring) {
+            match self.wiring_refusal(market, wiring) {
                 Some(reason) => {
                     refusals.insert(market.orderbook, reason);
                 }
@@ -264,7 +264,7 @@ impl HanjiReader {
         };
         let shared_refusal = shared
             .iter()
-            .find_map(|(contract, pinned)| refused_implementation(*contract, *pinned, &found));
+            .find_map(|(contract, pinned)| implementation_refusal(*contract, *pinned, &found));
         let mut withheld = self
             .withheld
             .lock()
@@ -282,7 +282,7 @@ impl HanjiReader {
                         (market.clob, market.clob_implementation),
                     ]
                     .into_iter()
-                    .find_map(|(contract, pinned)| refused_implementation(contract, pinned, &found))
+                    .find_map(|(contract, pinned)| implementation_refusal(contract, pinned, &found))
                 });
             match refusal {
                 Some(reason) => {
@@ -305,7 +305,7 @@ impl HanjiReader {
 
     /// Why a market whose proxy names `wiring` is not served whatever its contracts run: it names
     /// another CLOB than the deployment's or other quoters than the pinned ones.
-    fn refused_wiring(&self, market: &Market, wiring: &Wiring) -> Option<String> {
+    fn wiring_refusal(&self, market: &Market, wiring: &Wiring) -> Option<String> {
         let quoters = self.deployment.quoters;
         let pinned =
             Wiring { lob: market.clob, quoter: quoters.fast, contract_quoter: quoters.contract };
@@ -454,7 +454,7 @@ impl HanjiReader {
 
 /// Why `contract` is not served given the implementations `found`: `None` when it runs
 /// `pinned`.
-fn refused_implementation(
+fn implementation_refusal(
     contract: Address,
     pinned: Address,
     found: &HashMap<Address, Address>,
@@ -619,10 +619,10 @@ mod tests {
         let (pinned, other) = (Address::repeat_byte(1), Address::repeat_byte(2));
         let found = |implementation| HashMap::from([(contract, implementation)]);
 
-        let changed = refused_implementation(contract, pinned, &found(other)).unwrap();
-        let unread = refused_implementation(contract, pinned, &HashMap::new()).unwrap();
+        let changed = implementation_refusal(contract, pinned, &found(other)).unwrap();
+        let unread = implementation_refusal(contract, pinned, &HashMap::new()).unwrap();
 
-        assert_eq!(refused_implementation(contract, pinned, &found(pinned)), None);
+        assert_eq!(implementation_refusal(contract, pinned, &found(pinned)), None);
         assert!(changed.contains("not the pinned"), "{changed}");
         assert!(unread.contains("was not read"), "{unread}");
     }

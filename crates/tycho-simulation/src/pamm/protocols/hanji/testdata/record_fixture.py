@@ -36,6 +36,8 @@ import sys
 import urllib.request
 
 API = "https://api-base.hanji.io/aggregators/markets"
+# Seconds an RPC call or the API may take before the recording fails.
+HTTP_TIMEOUT = 60
 WRAPPED_NATIVE = "0x4200000000000000000000000000000000000006"
 # Tycho's router on Base, whose whitelist status is recorded.
 TYCHO_ROUTER = "0xd374c00614f95492d816b5957e3797ce3f0c445c"
@@ -112,7 +114,7 @@ class Node:
             body.encode(),
             {"Content-Type": "application/json", "User-Agent": "curl/8"},
         )
-        out = json.load(urllib.request.urlopen(request))
+        out = json.load(urllib.request.urlopen(request, timeout=HTTP_TIMEOUT))
         if "error" in out:
             raise RuntimeError(f"{method}: {out['error']}")
         return out["result"]
@@ -406,8 +408,7 @@ def main() -> None:
     head = int(node.rpc("eth_blockNumber", []), 16)
     block = hex(int(sys.argv[1])) if len(sys.argv) > 1 else hex(head - 1)
     header = node.rpc("eth_getBlockByNumber", [block, False])
-    request = urllib.request.Request(API, headers={"User-Agent": "curl/8"})
-    markets = json.load(urllib.request.urlopen(request))
+    markets = json.load(urllib.request.urlopen(API, timeout=HTTP_TIMEOUT))
     recorder = Recorder(node, block)
     records = [record_market(recorder, market) for market in markets]
     contracts = [LP_MANAGER]

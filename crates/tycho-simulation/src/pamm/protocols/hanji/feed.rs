@@ -43,9 +43,9 @@ use crate::{
 /// a synced node's latest block already trails the clock by up to a second; past that, the node
 /// is lagging. The quoters' books empty about 3 s after their keepers last pushed a price, and
 /// they push several times a second. With [`MAX_SNAPSHOT_AGE`], a book is withdrawn at most
-/// 3.5 s, plus the poll's two round trips (the read, then the batch of implementations), after its
-/// block's timestamp: up to about half a second past the point where a book whose keepers stopped
-/// at that block would have emptied.
+/// 3.5 s after its block's timestamp plus the poll's two round trips (the read, then the batch of
+/// implementations), each up to the request timeout: half a second plus those round trips past
+/// the point where a book whose keepers stopped at that block would have emptied.
 const MAX_READ_LAG_MS: u64 = 1_500;
 
 /// How long a book is served after the poll that read it, unless a later poll replaces it.
@@ -96,9 +96,8 @@ impl HanjiFeedBuilder {
     }
 
     /// The feed tuning a new builder starts from, set by the quoters' freshness: a poll every
-    /// second, given 2 s, and a book withdrawn [`MAX_SNAPSHOT_AGE`] after the poll that read it,
-    /// so that with the read lag allowed it is gone about when the quoters stop quoting without a
-    /// newer price (see [`MAX_READ_LAG_MS`]).
+    /// second, given 2 s, and a book withdrawn 2 s after the poll that read it, so that with the
+    /// read lag allowed it is gone about when the quoters stop quoting without a newer price.
     pub fn default_feed_config() -> HttpFeedConfig {
         HttpFeedConfig {
             poll_interval: Duration::from_secs(1),

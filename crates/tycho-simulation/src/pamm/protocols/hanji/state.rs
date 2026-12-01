@@ -55,7 +55,7 @@ pub(super) struct Level {
 /// Prices exact-input swaps wei for wei as the proxy orderbook fills them at that block (see the
 /// module docs for the rules), including the input left unused below one share or one share's
 /// cost, which the quote does not count as spent and which stays with the caller. Every state,
-/// deserialized ones included, passes the checks of [`HanjiState::validated`], and its arithmetic
+/// deserialized ones included, passes the state's validation checks, and its arithmetic
 /// is checked, so a book no contract would report fails its quotes instead of wrapping.
 #[derive(Clone, derive_more::Debug, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "UncheckedHanjiState")]
@@ -548,9 +548,10 @@ impl ProtocolSim for HanjiState {
 
     /// Both constraints are closed form over the book: the crate's generic search probes amounts
     /// below one share, which `get_amount_out` refuses, and reads the spot price of states whose
-    /// walked side a swap has emptied. See [`HanjiState::trade_limit_swap`] and
-    /// [`HanjiState::target_price_swap`]. `min_amount_in` and `max_amount_in` are ignored, as the
-    /// generic search ignores them.
+    /// walked side a swap has emptied. `TradeLimitPrice` is the largest swap whose rate clears the
+    /// limit; `PoolTargetPrice` fills whole levels while the level after them is still at the
+    /// target or better. `min_amount_in` and `max_amount_in` are ignored, as the generic search
+    /// ignores them.
     fn query_pool_swap(&self, params: &QueryPoolSwapParams) -> Result<PoolSwap, SimulationError> {
         let (token_in, token_out) = (params.token_in(), params.token_out());
         match params.swap_constraint() {
