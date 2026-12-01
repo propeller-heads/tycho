@@ -244,7 +244,7 @@ fn search(
 
 /// Calculates the trade price as `amount_out / amount_in`, adjusted for decimal differences.
 #[inline]
-fn calculate_trade_price(
+pub(crate) fn calculate_trade_price(
     amount_in: f64,
     amount_out: f64,
     decimals_in: u32,

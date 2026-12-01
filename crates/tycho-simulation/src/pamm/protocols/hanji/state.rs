@@ -8,7 +8,10 @@ use tycho_common::{
     models::token::Token,
     simulation::{
         errors::{SimulationError, TransitionError},
-        protocol_sim::{Balances, GetAmountOutResult, PoolSwap, ProtocolSim, QueryPoolSwapParams},
+        protocol_sim::{
+            Balances, GetAmountOutResult, PoolSwap, ProtocolSim, QueryPoolSwapParams,
+            SwapConstraint,
+        },
     },
     Bytes,
 };
@@ -18,9 +21,12 @@ use crate::{
         component::PairState,
         sim::{self, SwapDirection},
     },
-    evm::protocol::{
-        safe_math::{safe_add_u256, safe_mul_u256, safe_sub_u256},
-        u256_num::{biguint_to_uint, u256_to_biguint, u256_to_f64},
+    evm::{
+        protocol::{
+            safe_math::{safe_add_u256, safe_mul_u256, safe_sub_u256},
+            u256_num::{biguint_to_uint, u256_to_biguint, u256_to_f64},
+        },
+        query_pool_swap::{calculate_trade_price, price_to_f64_with_decimals},
     },
 };
 
@@ -280,9 +286,19 @@ impl HanjiState {
     /// zero both ways for a side with no levels or whose whole fill pays out nothing. Every input
     /// up to it of at least one share fills, and none past it.
     fn limits(&self, direction: SwapDirection) -> Result<(U256, U256), SimulationError> {
+        self.fill_of(direction, self.side(direction))
+    }
+
+    /// The input that fills exactly `levels`, the leading levels of the side a swap in
+    /// `direction` walks, and what it pays out; zero both ways when that pays out nothing.
+    fn fill_of(
+        &self,
+        direction: SwapDirection,
+        levels: &[Level],
+    ) -> Result<(U256, U256), SimulationError> {
         let mut value = U256::ZERO;
         let mut shares = U256::ZERO;
-        for level in self.side(direction) {
+        for level in levels {
             value = safe_add_u256(value, safe_mul_u256(level.price, level.shares)?)?;
             shares = safe_add_u256(shares, level.shares)?;
         }
@@ -299,6 +315,145 @@ impl HanjiState {
             return Ok((U256::ZERO, U256::ZERO));
         }
         Ok((input, output))
+    }
+}
+
+impl HanjiState {
+    /// The rate of a swap in `direction`, selling `token_in` for `token_out`, at `level`: out per
+    /// in, decimal adjusted, fee included.
+    fn rate_at(
+        &self,
+        direction: SwapDirection,
+        level: &Level,
+        token_in: &Token,
+        token_out: &Token,
+    ) -> Result<f64, SimulationError> {
+        // Quote atoms per base atom at the level, before the fee.
+        let atomic =
+            u256_to_f64(level.price)? * u256_to_f64(self.scaling_y)? / u256_to_f64(self.scaling_x)?;
+        let rate = ProtocolSim::fee(self);
+        let decimals = 10f64.powf(f64::from(token_in.decimals) - f64::from(token_out.decimals));
+        Ok(match direction {
+            SwapDirection::BaseToQuote => atomic * decimals * (1.0 - rate),
+            SwapDirection::QuoteToBase => decimals / (atomic * (1.0 + rate)),
+        })
+    }
+
+    /// The largest swap whose rate, out per in, decimal adjusted and fee included, is `limit` or
+    /// better; a zero swap when even the smallest fill is worse. The rate falls as a fill walks
+    /// the book, so the swap takes whole levels while they clear `limit`, then the most shares of
+    /// the next level that still do, found by bisection with the arithmetic `get_amount_out` uses.
+    fn trade_limit_swap(
+        &self,
+        limit: f64,
+        token_in: &Token,
+        token_out: &Token,
+    ) -> Result<PoolSwap, SimulationError> {
+        let direction = SwapDirection::require(
+            &self.base_token,
+            &self.quote_token,
+            &token_in.address,
+            &token_out.address,
+        )?;
+        let clears = |levels: &[Level]| -> Result<bool, SimulationError> {
+            let (input, output) = self.fill_of(direction, levels)?;
+            if input.is_zero() {
+                return Ok(false);
+            }
+            let rate = calculate_trade_price(
+                u256_to_f64(input)?,
+                u256_to_f64(output)?,
+                token_in.decimals,
+                token_out.decimals,
+            );
+            Ok(rate >= limit)
+        };
+        let side = self.side(direction);
+        let mut whole = 0;
+        while whole < side.len() && clears(&side[..=whole])? {
+            whole += 1;
+        }
+        let mut levels = side[..whole].to_vec();
+        if let Some(next) = side.get(whole) {
+            // `low` shares of `next` clear the limit (none trivially), `high` do not.
+            let (mut low, mut high) = (U256::ZERO, next.shares);
+            while high - low > U256::from(1) {
+                let middle = low + (high - low) / U256::from(2);
+                let mut probe = levels.clone();
+                probe.push(Level { price: next.price, shares: middle });
+                if clears(&probe)? {
+                    low = middle;
+                } else {
+                    high = middle;
+                }
+            }
+            if !low.is_zero() {
+                levels.push(Level { price: next.price, shares: low });
+            }
+        }
+        self.swap_filling(direction, &levels, token_in, token_out)
+    }
+
+    /// The swap that fills exactly `levels` of the side a swap in `direction` walks; a zero swap,
+    /// leaving the state as it is, when they pay out nothing.
+    fn swap_filling(
+        &self,
+        direction: SwapDirection,
+        levels: &[Level],
+        token_in: &Token,
+        token_out: &Token,
+    ) -> Result<PoolSwap, SimulationError> {
+        let (input, _) = self.fill_of(direction, levels)?;
+        if input.is_zero() {
+            return Ok(PoolSwap::new(BigUint::ZERO, BigUint::ZERO, self.clone_box(), None));
+        }
+        let amount_in = u256_to_biguint(input);
+        let result = self.get_amount_out(amount_in.clone(), token_in, token_out)?;
+        Ok(PoolSwap::new(amount_in, result.amount, result.new_state, None))
+    }
+
+    /// The swap that walks the book down to `target` (out per in, decimal adjusted): it fills
+    /// whole levels, best first, while the level after them is still at `target` or better, so
+    /// that the book's marginal rate after it, the next level's, is the closest to `target` from
+    /// above that whole levels reach; a zero swap when that is the best level. A target above the
+    /// best level, or below the last one, past which the side is empty, is refused. The state it
+    /// returns has the walked side emptied, as after any swap (see
+    /// [`ProtocolSim::get_amount_out`]).
+    fn target_price_swap(
+        &self,
+        target: f64,
+        token_in: &Token,
+        token_out: &Token,
+    ) -> Result<PoolSwap, SimulationError> {
+        let direction = SwapDirection::require(
+            &self.base_token,
+            &self.quote_token,
+            &token_in.address,
+            &token_out.address,
+        )?;
+        let side = self.side(direction);
+        let mut rates = Vec::with_capacity(side.len());
+        for level in side {
+            rates.push(self.rate_at(direction, level, token_in, token_out)?);
+        }
+        let (Some(best), Some(last)) = (rates.first(), rates.last()) else {
+            return Err(no_levels(direction));
+        };
+        if target > *best {
+            return Err(invalid(format!("target {target} is above the best level's {best}")));
+        }
+        if target < *last {
+            return Err(invalid(format!(
+                "target {target} is below the last level's {last}, past which the book is empty"
+            )));
+        }
+        // Rates fall level by level and the last one is at `target` or below, so this is the
+        // last level at `target` or better: the one the swap stops before.
+        let stop = rates
+            .iter()
+            .rposition(|rate| *rate >= target)
+            .unwrap_or(0);
+        self.swap_filling(direction, &side[..stop], token_in, token_out)
     }
 }
 
@@ -339,15 +494,7 @@ impl ProtocolSim for HanjiState {
             .side(direction)
             .first()
             .ok_or_else(|| no_levels(direction))?;
-        // Quote atoms per base atom at the best level, before the fee.
-        let atomic =
-            u256_to_f64(best.price)? * u256_to_f64(self.scaling_y)? / u256_to_f64(self.scaling_x)?;
-        let rate = ProtocolSim::fee(self);
-        let decimals = 10f64.powf(f64::from(base.decimals) - f64::from(quote.decimals));
-        Ok(match direction {
-            SwapDirection::BaseToQuote => atomic * decimals * (1.0 - rate),
-            SwapDirection::QuoteToBase => decimals / (atomic * (1.0 + rate)),
-        })
+        self.rate_at(direction, best, base, quote)
     }
 
     fn get_amount_out(
@@ -426,8 +573,25 @@ impl ProtocolSim for HanjiState {
         ))
     }
 
+    /// Both constraints are closed form over the book: the crate's generic search probes amounts
+    /// below one share, which `get_amount_out` refuses, and reads the spot price of states whose
+    /// walked side a swap has emptied. See [`HanjiState::trade_limit_swap`] and
+    /// [`HanjiState::target_price_swap`]. `min_amount_in` and `max_amount_in` are ignored, as the
+    /// generic search ignores them.
     fn query_pool_swap(&self, params: &QueryPoolSwapParams) -> Result<PoolSwap, SimulationError> {
-        crate::evm::query_pool_swap::query_pool_swap(self, params)
+        let (token_in, token_out) = (params.token_in(), params.token_out());
+        match params.swap_constraint() {
+            SwapConstraint::TradeLimitPrice { limit, .. } => {
+                let limit =
+                    price_to_f64_with_decimals(limit, token_in.decimals, token_out.decimals)?;
+                self.trade_limit_swap(limit, token_in, token_out)
+            }
+            SwapConstraint::PoolTargetPrice { target, .. } => {
+                let target =
+                    price_to_f64_with_decimals(target, token_in.decimals, token_out.decimals)?;
+                self.target_price_swap(target, token_in, token_out)
+            }
+        }
     }
 
     fn clone_box(&self) -> Box<dyn ProtocolSim> {
@@ -451,7 +615,9 @@ impl ProtocolSim for HanjiState {
 mod tests {
     use std::str::FromStr;
 
+    use num_traits::{FromPrimitive, ToPrimitive};
     use rstest::rstest;
+    use tycho_common::simulation::protocol_sim::Price;
 
     use super::*;
     use crate::pamm::protocols::hanji::test_support::{
@@ -754,6 +920,184 @@ mod tests {
 
         assert_eq!((input, output), (U256::ZERO, U256::ZERO));
         assert!(matches!(selling, Err(SimulationError::InvalidInput(..))));
+    }
+
+    /// A `Price` for `rate`, out per in and decimal adjusted, as `query_pool_swap` takes it.
+    fn price_of(rate: f64, token_in: &Token, token_out: &Token) -> Price {
+        let decimals = f64::from(token_out.decimals) - f64::from(token_in.decimals);
+        let numerator = BigUint::from_f64(rate * 10f64.powf(decimals) * 1e30).unwrap();
+        Price::new(numerator, BigUint::from(10u8).pow(30))
+    }
+
+    fn target_swap(
+        state: &HanjiState,
+        sell_base: bool,
+        target: f64,
+    ) -> Result<PoolSwap, SimulationError> {
+        let (token_in, token_out) = tokens(state, sell_base);
+        let target = price_of(target, &token_in, &token_out);
+        let constraint = SwapConstraint::PoolTargetPrice {
+            target,
+            tolerance: 0.0,
+            min_amount_in: None,
+            max_amount_in: None,
+        };
+        state.query_pool_swap(&QueryPoolSwapParams::new(token_in, token_out, constraint))
+    }
+
+    /// Each level's rate on the side a swap walks, best first.
+    fn rates(state: &HanjiState, sell_base: bool) -> Vec<f64> {
+        let (token_in, token_out) = tokens(state, sell_base);
+        let direction = direction(sell_base);
+        let mut rates = Vec::new();
+        for level in state.side(direction) {
+            rates.push(
+                state
+                    .rate_at(direction, level, &token_in, &token_out)
+                    .unwrap(),
+            );
+        }
+        rates
+    }
+
+    /// A target between the second and third levels is reached by filling the first level whole:
+    /// the book's marginal rate is then the second level's, the closest to the target from above.
+    #[rstest]
+    fn a_target_price_fills_the_levels_before_the_last_one_above_it(
+        #[values(true, false)] sell_base: bool,
+    ) {
+        let state = state(ETH_USDC, Caller::Direct);
+        let rates = rates(&state, sell_base);
+        assert!(rates.len() >= 3, "{rates:?}");
+        let mut first_level_only = state.clone();
+        match direction(sell_base) {
+            SwapDirection::BaseToQuote => first_level_only.bids.truncate(1),
+            SwapDirection::QuoteToBase => first_level_only.asks.truncate(1),
+        }
+        let (first_level_in, first_level_out) = limits(&first_level_only, sell_base);
+
+        let swap = target_swap(&state, sell_base, (rates[1] + rates[2]) / 2.0).unwrap();
+
+        assert_eq!(biguint_to_uint::<256, 4>(swap.amount_in()).unwrap(), first_level_in);
+        assert_eq!(biguint_to_uint::<256, 4>(swap.amount_out()).unwrap(), first_level_out);
+        let (token_in, token_out) = tokens(&state, sell_base);
+        assert!(swap
+            .new_state()
+            .spot_price(&token_in, &token_out)
+            .is_err());
+    }
+
+    /// A target the second level is already below cannot be reached without passing it, so the
+    /// swap is empty and leaves the book as it is.
+    #[rstest]
+    fn a_target_above_the_second_level_is_a_zero_swap(#[values(true, false)] sell_base: bool) {
+        let state = state(ETH_USDC, Caller::Direct);
+        let rates = rates(&state, sell_base);
+
+        let swap = target_swap(&state, sell_base, (rates[0] + rates[1]) / 2.0).unwrap();
+
+        assert_eq!(swap.amount_in(), &BigUint::ZERO);
+        assert!(swap.new_state().eq(&state));
+    }
+
+    #[rstest]
+    #[case::above_the_best_level(|rates: &[f64]| rates[0] * 1.001)]
+    #[case::below_the_last_level(|rates: &[f64]| rates[rates.len() - 1] * 0.999)]
+    fn an_unreachable_target_price_is_refused(
+        #[values(true, false)] sell_base: bool,
+        #[case] target: fn(&[f64]) -> f64,
+    ) {
+        let state = state(ETH_USDC, Caller::Direct);
+        let target = target(&rates(&state, sell_base));
+
+        let swap = target_swap(&state, sell_base, target);
+
+        assert!(matches!(swap, Err(SimulationError::InvalidInput(..))), "{swap:?}");
+    }
+
+    fn trade_limit_swap(
+        state: &HanjiState,
+        sell_base: bool,
+        limit: f64,
+    ) -> Result<PoolSwap, SimulationError> {
+        let (token_in, token_out) = tokens(state, sell_base);
+        let constraint = SwapConstraint::TradeLimitPrice {
+            limit: price_of(limit, &token_in, &token_out),
+            tolerance: 0.0,
+            min_amount_in: None,
+            max_amount_in: None,
+        };
+        state.query_pool_swap(&QueryPoolSwapParams::new(token_in, token_out, constraint))
+    }
+
+    /// A limit at the last level's rate is cleared by the whole side, whose average rate is
+    /// above it, so the answer is the whole side.
+    #[rstest]
+    fn a_trade_limit_the_whole_side_clears_takes_it(#[values(true, false)] sell_base: bool) {
+        let state = state(ETH_USDC, Caller::Direct);
+        let rates = rates(&state, sell_base);
+
+        let swap = trade_limit_swap(&state, sell_base, rates[rates.len() - 1]).unwrap();
+
+        let (limit_in, limit_out) = limits(&state, sell_base);
+        assert_eq!(biguint_to_uint::<256, 4>(swap.amount_in()).unwrap(), limit_in);
+        assert_eq!(biguint_to_uint::<256, 4>(swap.amount_out()).unwrap(), limit_out);
+    }
+
+    /// A limit inside the book is searched for, and the trade found clears it: the search prices
+    /// its probes by their trades, not by the emptied state each swap leaves.
+    #[rstest]
+    fn a_trade_limit_inside_the_book_is_searched_for(#[values(true, false)] sell_base: bool) {
+        let state = state(ETH_USDC, Caller::Direct);
+        let rates = rates(&state, sell_base);
+        let limit = rates[1];
+
+        let swap = trade_limit_swap(&state, sell_base, limit).unwrap();
+
+        let (token_in, token_out) = tokens(&state, sell_base);
+        let (limit_in, _) = limits(&state, sell_base);
+        let amount_in = biguint_to_uint::<256, 4>(swap.amount_in()).unwrap();
+        assert!(amount_in > U256::ZERO && amount_in < limit_in, "{amount_in}");
+        let price = calculate_trade_price(
+            swap.amount_in().to_f64().unwrap(),
+            swap.amount_out().to_f64().unwrap(),
+            token_in.decimals,
+            token_out.decimals,
+        );
+        assert!(price >= limit, "{price} < {limit}");
+        // The input that fills one share more no longer clears the limit.
+        let shares = match direction(sell_base) {
+            SwapDirection::BaseToQuote => amount_in / state.scaling_x,
+            SwapDirection::QuoteToBase => {
+                biguint_to_uint::<256, 4>(swap.amount_out()).unwrap() / state.scaling_x
+            }
+        };
+        let (more_in, more_out) = fill_of_shares(&state, sell_base, shares + U256::from(1));
+        let more_price = calculate_trade_price(
+            u256_to_f64(more_in).unwrap(),
+            u256_to_f64(more_out).unwrap(),
+            token_in.decimals,
+            token_out.decimals,
+        );
+        assert!(more_price < limit, "{more_price} >= {limit}");
+    }
+
+    /// What filling the first `shares` shares of the side a swap walks takes in and pays out.
+    fn fill_of_shares(state: &HanjiState, sell_base: bool, shares: U256) -> (U256, U256) {
+        let direction = direction(sell_base);
+        let mut levels = Vec::new();
+        let mut left = shares;
+        for level in state.side(direction) {
+            let take = left.min(level.shares);
+            if take.is_zero() {
+                break;
+            }
+            levels.push(Level { price: level.price, shares: take });
+            left -= take;
+        }
+        state
+            .fill_of(direction, &levels)
+            .unwrap()
     }
 
     #[test]
