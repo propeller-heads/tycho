@@ -70,7 +70,7 @@ use crate::{
     evm::{
         protocol::{
             safe_math::{safe_add_u256, safe_div_u256, safe_mul_u256, safe_sub_u256},
-            u256_num::{biguint_to_u256, u256_to_biguint, u256_to_f64},
+            u256_num::{biguint_to_uint, u256_to_biguint, u256_to_f64},
             utils::solidity_math::mul_div_rounding_up,
         },
         query_pool_swap::{
@@ -776,8 +776,7 @@ impl SparkPsm3State {
         let Some(amount_in_cap) = constraint.capped_amount_in(u256_to_biguint(limit)) else {
             return Ok(None);
         };
-        // `amount_in_cap` is at most `limit`, a `U256`, so it fits 256 bits.
-        let amount_out = self.quote(direction, conversion, biguint_to_u256(&amount_in_cap))?;
+        let amount_out = self.quote(direction, conversion, biguint_to_uint(&amount_in_cap)?)?;
         if amount_out.is_zero() {
             return Ok(None);
         }
@@ -788,7 +787,7 @@ impl SparkPsm3State {
         if !constraint.is_met_by(&amount_in, &u256_to_biguint(amount_out)) {
             return Ok(None);
         }
-        Ok(Some((biguint_to_u256(&amount_in), amount_out)))
+        Ok(Some((biguint_to_uint(&amount_in)?, amount_out)))
     }
 }
 
@@ -842,8 +841,7 @@ impl ProtocolSim for SparkPsm3State {
                 token_out.symbol,
             )));
         }
-        // `max_amount_in` fits 256 bits, so `amount_in` does too.
-        let amount_in = biguint_to_u256(&amount_in);
+        let amount_in = biguint_to_uint(&amount_in)?;
         // An input whose output rounds to zero executes on chain without reverting, paying
         // nothing.
         let amount_out = self.quote(direction, conversion, amount_in)?;
@@ -1039,6 +1037,10 @@ mod tests {
         token, tokens, Deployment, ARB_PSM, BASE_PSM, BASE_USDC, BASE_USDS, EXTERNAL_POCKET,
     };
 
+    fn to_u256(value: &BigUint) -> U256 {
+        biguint_to_uint(value).unwrap()
+    }
+
     /// `getSUSDSData()` at Base blocks 28017700-28017849, before the update at 28017850.
     const BASE_BEFORE_SSR_UPDATE: SusdsData = SusdsData {
         ssr: 1_000_000_001_996_917_783_620_820_123,
@@ -1149,7 +1151,7 @@ mod tests {
         let (token_in, token_out) = pair(state, pair_name);
         state
             .get_amount_out(u256_to_biguint(amount_in), &token_in, &token_out)
-            .map(|result| biguint_to_u256(&result.amount))
+            .and_then(|result| biguint_to_uint(&result.amount))
     }
 
     /// `getConversionRate()` at the pinned blocks.
@@ -1534,10 +1536,7 @@ mod tests {
         let (reported, reported_out) = state
             .get_limits(token_in.address, token_out.address)
             .unwrap();
-        assert_eq!(
-            (biguint_to_u256(&reported), biguint_to_u256(&reported_out)),
-            (limit, balance_out)
-        );
+        assert_eq!((to_u256(&reported), to_u256(&reported_out)), (limit, balance_out));
         assert_eq!(amount_out(&state, pair_name, limit).unwrap(), out_now);
         assert_eq!(amount_out(&later, pair_name, limit).unwrap(), u(out_later));
         assert!(out_now <= balance_out && u(out_later) <= balance_out);
@@ -1622,8 +1621,8 @@ mod tests {
                 let (limit, max_out) = state
                     .get_limits(token_in.address, token_out.address)
                     .unwrap();
-                let limit = biguint_to_u256(&limit);
-                let max_out = biguint_to_u256(&max_out);
+                let limit = to_u256(&limit);
+                let max_out = to_u256(&max_out);
                 let direction = direction_of(&state, pair_name);
                 let asset_out = direction.asset_out();
                 let balance_out = state.holding(asset_out).balance;
@@ -1765,7 +1764,7 @@ mod tests {
             .downcast_ref::<SparkPsm3State>()
             .unwrap();
         assert_eq!(new_state.usdc.balance, state.usdc.balance + U256::from(1_350_864_900u64));
-        assert_eq!(new_state.susds.balance, state.susds.balance - biguint_to_u256(&result.amount));
+        assert_eq!(new_state.susds.balance, state.susds.balance - to_u256(&result.amount));
         assert_eq!(new_state.usds.balance, state.usds.balance);
         // The observed maximum, 75,630 (Arbitrum), plus 5%, rounded up to the next 100.
         assert_eq!(result.gas, BigUint::from(79_500u64));
