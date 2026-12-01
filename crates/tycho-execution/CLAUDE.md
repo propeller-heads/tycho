@@ -371,11 +371,9 @@ Constraints:
   address as `fallback_router` under its protocol in `protocol_specific_addresses.json`; the Native entry also needs
   `router_v6`, and the Liquorice entry `settlement_address` and `balance_manager_address`. Liquorice must allow a
   deployed `LiquoriceFallbackRouter` as a solver before it can settle.
-- The pAMM router and executor are deployed on Ethereum (router `0xA4bC389e87011fED8e902166bF421A29Fa6ef633`,
-  executor `0x355d1D7bd40330c235e1132de8D2314b956584c9`) and Base (router
-  `0xd38142E88f3d1011D8258737f257c709Dd0e2204`, executor `0x08f22285d13533d68aA8bE5949536322DB3538De`). They were
-  built before the base-router split, so their verified sources are named `TychoFallbackRouter` and
-  `FallbackExecutor`. A redeploy from `executor_deployments.json` builds `PropAMMFallbackExecutor` at a new address.
+- The pAMM router and executor are deployed on Ethereum (router `0x614c3e943dD8D3B907F99506d1c28a63117d4D11`,
+  executor `0x71990c2e2124e6A50283A2F906B3D2E7B9141804`) and Base (router
+  `0x096905c28C2FE0C78A120dC0B1dE723E678A324C`, executor `0xf4F3Bea9B64A9AC846a95607354B4911255db129`).
 - The contract holds no funds between transactions. A balance that does end up here (Curve rounding dust, a mistaken
   transfer) is claimable by anyone through the permissionless `swap` and is considered lost. A Curve exchange leaves its
   approval in place; the same reasoning covers it, since there is nothing here to take.
