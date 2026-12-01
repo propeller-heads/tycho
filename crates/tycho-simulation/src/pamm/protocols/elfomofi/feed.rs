@@ -1,6 +1,10 @@
 //! ElFomoFi's book feed and its builder.
 
-use std::{future::Future, sync::atomic::AtomicU64, time::Duration};
+use std::{
+    future::Future,
+    sync::atomic::{AtomicU32, AtomicU64},
+    time::Duration,
+};
 
 use crate::{
     book::{quote_tokens::usd_stablecoins_for_chain, BookFeedConfig, BookSnapshot, ReceivedAt},
@@ -43,6 +47,15 @@ impl ElfomofiFeedBuilder {
     /// without a refresh. Each poll is one `eth_call`; a quote holds only a few seconds after
     /// the operator's last push, so the cadence is as fast as one call allows and the
     /// withdrawal age is the chain's bound, also the most [`Self::build`] accepts.
+    ///
+    /// Unlike [`default_http_feed_config`], the withdrawal age does not outlast a poll that hangs
+    /// to its deadline, or one refused for read lag and retried after a backoff: either leaves the
+    /// book withdrawn until the next poll succeeds. That is deliberate. A snapshot is already up
+    /// to [`ElfomofiSupportedChain::max_snapshot_age`] old when it is published, so 2 s more puts
+    /// it at the 4 s after which Base and BSC prices worsen; an age above the timeout plus one
+    /// interval would serve books 5 s old or more, which on BSC is 75 bps worse, past the
+    /// encoder's default 50 bps floor. Measured refusal rates (0.2%, 1.2% and 1.6% of reads on
+    /// Base, BSC and Robinhood) make that a few dozen short withdrawals an hour.
     ///
     /// Spread from it to change one field:
     ///
@@ -100,6 +113,7 @@ impl ElfomofiFeedBuilder {
                 usd_quote_tokens,
                 max_read_lag: chain.max_read_lag(),
                 highest_block: AtomicU64::new(0),
+                order_refusals: AtomicU32::new(0),
             },
         })
     }

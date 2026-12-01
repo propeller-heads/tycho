@@ -75,7 +75,8 @@ impl ElfomofiClient {
             .map(drop)
     }
 
-    /// The helper's `getAllOrderbooks()` at the latest block, as returned.
+    /// The helper's `getAllOrderbooks()` at the latest block, as returned. The call names no
+    /// caller: the module docs say why the books do not depend on one.
     pub(super) async fn orderbooks(&self) -> Result<AlloyBytes, FeedError> {
         let request = TransactionRequest::default()
             .to(self.chain.helper())

@@ -3,7 +3,7 @@
 use std::{any::Any, collections::HashMap};
 
 use num_bigint::BigUint;
-use num_traits::{ToPrimitive, Zero};
+use num_traits::{CheckedSub, Zero};
 use serde::{Deserialize, Serialize};
 use tycho_common::{
     dto::ProtocolStateDelta,
@@ -21,7 +21,6 @@ use crate::{
         sim::{self, SwapDirection},
     },
     pamm::protocols::elfomofi::models::ElfomofiSupportedChain,
-    utils::decimals_scale,
 };
 
 /// One rung of a cumulative ladder: in total, `input` of the token sold buys `output` of the
@@ -158,27 +157,11 @@ impl Ladder {
     }
 }
 
-/// Which way a state's fill ran through its pair.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-enum FillDirection {
-    BaseToQuote,
-    QuoteToBase,
-}
-
-impl From<SwapDirection> for FillDirection {
-    fn from(direction: SwapDirection) -> Self {
-        match direction {
-            SwapDirection::BaseToQuote => FillDirection::BaseToQuote,
-            SwapDirection::QuoteToBase => FillDirection::QuoteToBase,
-        }
-    }
-}
-
 /// What a route has already taken from this state's book: the total input and output of the
 /// swaps it merged on one direction.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Fill {
-    direction: FillDirection,
+    direction: SwapDirection,
     input: BigUint,
     output: BigUint,
 }
@@ -274,7 +257,7 @@ impl ElfomofiState {
     fn filled(&self, direction: SwapDirection) -> Result<(BigUint, BigUint), SimulationError> {
         match &self.fill {
             None => Ok((BigUint::ZERO, BigUint::ZERO)),
-            Some(fill) if fill.direction == FillDirection::from(direction) => {
+            Some(fill) if fill.direction == direction => {
                 Ok((fill.input.clone(), fill.output.clone()))
             }
             Some(_) => Err(SimulationError::RecoverableError(
@@ -335,10 +318,13 @@ impl ProtocolSim for ElfomofiState {
         let direction = self.direction(&quote.address, &base.address)?;
         let (filled, _) = self.filled(direction)?;
         let no_liquidity = || {
-            SimulationError::RecoverableError(format!(
-                "ElFomoFi book has no liquidity selling {} for {}",
-                quote.symbol, base.symbol
-            ))
+            SimulationError::InvalidInput(
+                format!(
+                    "ElFomoFi book has no liquidity selling {} for {}",
+                    quote.symbol, base.symbol
+                ),
+                None,
+            )
         };
         if self.remaining(direction)?.0.is_zero() {
             return Err(no_liquidity());
@@ -348,10 +334,7 @@ impl ProtocolSim for ElfomofiState {
             .marginal_segment(&filled)
             .ok_or_else(no_liquidity)?;
         let (in_decimals, out_decimals) = direction.decimals(&self.base, &self.quote);
-        let human = |amount: &BigUint, decimals| {
-            amount.to_f64().unwrap_or(f64::INFINITY) / decimals_scale(decimals)
-        };
-        Ok(human(&span_in, in_decimals) / human(&span_out, out_decimals))
+        Ok(sim::to_human(&span_in, in_decimals) / sim::to_human(&span_out, out_decimals))
     }
 
     fn get_amount_out(
@@ -382,18 +365,25 @@ impl ProtocolSim for ElfomofiState {
                     "ElFomoFi book limit {total_in} lies past its own ladder"
                 ))
             })?;
-        let amount = &total_out - &filled_out;
+        let amount = total_out
+            .checked_sub(&filled_out)
+            .ok_or_else(|| {
+                SimulationError::FatalError(format!(
+                    "ElFomoFi fill of {filled_in} paying {filled_out} pays more than its ladder \
+                     does for {total_in} ({total_out})"
+                ))
+            })?;
         if amount.is_zero() {
             return Err(SimulationError::InvalidInput(
                 format!("ElFomoFi book pays nothing for {amount_in} {}", token_in.symbol),
                 None,
             ));
         }
-        // A continuation is merged into the swap that opened the fill, which already paid the gas.
+        // A continuation costs no gas of its own when the caller merges it into the swap that
+        // opened the fill, as the struct doc asks; the state cannot tell whether it does.
         let gas = if self.fill.is_none() { self.chain.swap_gas() } else { 0 };
         let mut new_state = self.clone();
-        new_state.fill =
-            Some(Fill { direction: direction.into(), input: total_in, output: total_out });
+        new_state.fill = Some(Fill { direction, input: total_in, output: total_out });
         Ok(GetAmountOutResult { amount, gas: BigUint::from(gas), new_state: Box::new(new_state) })
     }
 
@@ -567,6 +557,21 @@ mod tests {
         assert_eq!(state.directions(), vec![(weth().address, usdc().address)]);
     }
 
+    /// A hand-edited state whose fill pays more than its ladder does is refused, not underflowed.
+    #[test]
+    fn a_fill_paying_more_than_its_ladder_is_refused() {
+        let mut state = weth_usdc_state();
+        state.fill = Some(Fill {
+            direction: SwapDirection::BaseToQuote,
+            input: big(1),
+            output: big(5_000_000_000),
+        });
+
+        let error = sell_weth(&state, ONE_WETH).unwrap_err();
+
+        assert!(matches!(error, SimulationError::FatalError(_)), "{error}");
+    }
+
     #[test]
     fn a_fill_moves_the_spot_price_to_the_segment_it_reached() {
         let state = weth_usdc_state();
@@ -605,7 +610,7 @@ mod tests {
         let error = no_usdc
             .spot_price(&usdc(), &weth())
             .unwrap_err();
-        assert!(matches!(error, SimulationError::RecoverableError(_)), "{error}");
+        assert!(matches!(error, SimulationError::InvalidInput(..)), "{error}");
     }
 
     #[test]
@@ -614,9 +619,10 @@ mod tests {
         state.bids = Ladder::default();
 
         assert_eq!(state.directions(), vec![(usdc().address, weth().address)]);
-        assert!(state
+        let error = state
             .spot_price(&usdc(), &weth())
-            .is_err());
+            .unwrap_err();
+        assert!(matches!(error, SimulationError::InvalidInput(..)), "{error}");
         assert!(sell_weth(&state, ONE_WETH).is_err());
         assert_eq!(
             state

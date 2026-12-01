@@ -36,6 +36,11 @@
 //!   (measured on a Base fork); a continued fill priced on the pre-fill ladder does not include
 //!   that, and the floor absorbs it. How the opposite direction moves after a fill is not known, so
 //!   a state that has filled one way refuses the other.
+//! - The feed reads the books with no caller (`from` unset), and the books assume the caller does
+//!   not change the price. The router hands the caller to the venue's pricing, which may charge a
+//!   caller-dependent term; it was zero for the TychoRouter when measured (fork fills match the
+//!   books to the wei on Base and BSC, and within 1.5e-9 on Robinhood). A nonzero term would make
+//!   fills miss the floor and revert, not fill worse.
 
 mod client;
 pub mod feed;
@@ -58,7 +63,9 @@ mod tests {
     use std::sync::Arc;
 
     use num_bigint::BigUint;
-    use tycho_common::{models::protocol::ProtocolComponent, Bytes};
+    use tycho_common::{
+        models::protocol::ProtocolComponent, simulation::protocol_sim::ProtocolSim, Bytes,
+    };
     use tycho_execution::encoding::{
         evm::swap_encoder::swap_encoder_registry::SwapEncoderRegistry,
         models::{EncodingContext, Swap},
@@ -74,7 +81,8 @@ mod tests {
     }
 
     /// A swap priced on a state this module emits encodes with the floor re-quoted from that
-    /// state: one WETH buys 3,000 USDC on the test book, less the default 50 bps is 2,985.
+    /// state: one WETH buys 3,000 USDC on the test book, less the default 50 bps is 2,985. Its
+    /// input limit is the state's own.
     #[test]
     fn the_encoder_prices_its_floor_on_the_emitted_state() {
         let component = ProtocolComponent {
@@ -84,9 +92,13 @@ mod tests {
             tokens: vec![weth().address, usdc().address],
             ..Default::default()
         };
+        let state = weth_usdc_state();
+        let (limit, _) = state
+            .get_limits(weth().address, usdc().address)
+            .unwrap();
         let swap = Swap::new(component, weth(), usdc(), BigUint::ZERO)
             .with_estimated_amount_in(BigUint::from(1_000_000_000_000_000_000u64))
-            .with_protocol_state(Arc::new(weth_usdc_state()));
+            .with_protocol_state(Arc::new(state));
         let executors = format!(r#"{{"base": {{"{PROTOCOL_SYSTEM}": "{}"}}}}"#, Bytes::zero(20));
         let registry = SwapEncoderRegistry::new(tycho_common::models::Chain::Base)
             .add_default_encoders(Some(executors))
@@ -105,6 +117,7 @@ mod tests {
             .encode_swap(&swap, &context)
             .unwrap();
 
-        assert_eq!(BigUint::from_bytes_be(&data[72..]), BigUint::from(2_985_000_000u64));
+        assert_eq!(BigUint::from_bytes_be(&data[72..104]), BigUint::from(2_985_000_000u64));
+        assert_eq!(BigUint::from_bytes_be(&data[104..]), limit);
     }
 }

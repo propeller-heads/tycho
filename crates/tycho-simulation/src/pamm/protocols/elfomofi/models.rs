@@ -144,7 +144,9 @@ impl ElfomofiSupportedChain {
     /// Measured by tycho-execution's `Elfomofi.t.sol` (`testGas`, every account cold) selling the
     /// base token of one pair per chain, rounded up: WETH/USDC on Base, the highest of 345,778 to
     /// 352,258 at blocks 62,300,000 to 62,863,000; ETH/USDT on BSC at 134,869,000 (469,523); and
-    /// NVDA/USDG on Robinhood at 121,390,000 (375,375). Selling the quote token costs 7k to 16k
+    /// NVDA/USDG on Robinhood at 121,390,000 (375,375). Each `testGas` (`ElfomofiBaseGasTest` on
+    /// Base, at 62,863,000) asserts the swap stays within its chain's value here; change both
+    /// together. Selling the quote token costs 7k to 16k
     /// less. The cost moves with the venue's state as well as its code: the same Base swap took
     /// 451,930 at 61,817,000 with the same implementation. The venue's pricing reads reference
     /// pools that differ per pair, so other pairs cost somewhat more or less; re-measure after an
