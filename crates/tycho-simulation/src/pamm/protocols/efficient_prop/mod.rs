@@ -751,13 +751,13 @@ pub use state::{CreditGas, DirectionGas, EfficientPropState};
 /// Protocol system of the components sent direct to their doors, which tycho-execution keys the
 /// generic pAMM encoder on: every listing on Base and BNB Chain, a listing with a credit mode on
 /// Ethereum, and every listing of a feed built `without_fallback_router()`.
-pub const PROTOCOL_SYSTEM: &str = "efficient_prop";
+pub const PROTOCOL_SYSTEM: &str = "pamm:efficient_prop";
 
 /// The protocol system of components whose swaps settle through Tycho's `PropAMMFallbackRouter`,
 /// which quotes the listing door in the block the swap lands in and runs a solver-named fallback
 /// pool where the door quotes less or cannot fill. An Ethereum feed carries it instead of
 /// [`PROTOCOL_SYSTEM`] by default, on every listing but one with a credit mode.
-pub const FALLBACK_PROTOCOL_SYSTEM: &str = "fallback:efficient_prop";
+pub const FALLBACK_PROTOCOL_SYSTEM: &str = "fallback:pamm:efficient_prop";
 
 /// Component type stamped on every listing this integration emits.
 pub(crate) const PROTOCOL_TYPE: &str = "efficient_prop_listing";

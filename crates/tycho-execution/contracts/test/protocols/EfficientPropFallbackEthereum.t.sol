@@ -18,7 +18,7 @@ import {IEfficientPropDoor} from "./EfficientPropEthereum.t.sol";
 /// @notice Swaps through the PropAMMFallbackExecutor and the fallback router
 /// deployed on Ethereum, with an Efficient PropAMM listing door as the pAMM
 /// and a Uniswap V3 pool as the fallback, both directions: what a component
-/// of `fallback:efficient_prop` encodes to. The router asks the door for its
+/// of `fallback:pamm:efficient_prop` encodes to. The router asks the door for its
 /// `quote` in the block the swap lands in and fills there unless the pool
 /// quotes more; where the door quotes nothing it swaps on the pool.
 ///
@@ -28,7 +28,7 @@ import {IEfficientPropDoor} from "./EfficientPropEthereum.t.sol";
 /// (`EFFICIENT_PROP_ETH_BASE_IN`, `EFFICIENT_PROP_ETH_QUOTE_IN`) below the
 /// door, or a Uniswap V2 pair where `EFFICIENT_PROP_ETH_FALLBACK_V2_FEE_BPS`
 /// gives its fee, and is skipped without any of the three. Either branch
-/// costs its transaction at least what a `fallback:efficient_prop` swap is
+/// costs its transaction at least what a `fallback:pamm:efficient_prop` swap is
 /// charged: tycho-simulation's `FALLBACK_SWAP_GAS`, and the gas estimator's
 /// `FALLBACK_ROUTER_OVERHEAD_GAS` and `fallback_quote_gas` for the pool,
 /// held against this frame's gas less the refund the branch earns. In a block carrying the

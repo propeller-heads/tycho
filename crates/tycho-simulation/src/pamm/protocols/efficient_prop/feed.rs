@@ -1375,7 +1375,7 @@ mod tests {
 
         assert_eq!(books.len(), 1);
         let book = &books[&id(1).to_string()];
-        assert_eq!(book.component.protocol_system, "efficient_prop");
+        assert_eq!(book.component.protocol_system, "pamm:efficient_prop");
         assert_eq!(book.component.protocol_type_name, "efficient_prop_listing");
         assert_eq!(book.component.static_attributes["pamm_address"], bytes(door_of(1)));
         assert!(!book
@@ -4292,7 +4292,7 @@ mod tests {
             id.to_string(),
             format!(
                 "0x{}{}{}{}",
-                alloy::primitives::hex::encode("efficient_prop"),
+                alloy::primitives::hex::encode("pamm:efficient_prop"),
                 alloy::primitives::hex::encode(weth_address()),
                 alloy::primitives::hex::encode(usdc_address()),
                 alloy::primitives::hex::encode(FRONT),
@@ -5286,7 +5286,7 @@ mod tests {
             let books = source.fetch().await.unwrap().books;
 
             let book = books.values().next().unwrap();
-            assert_eq!(book.component.protocol_system, "fallback:efficient_prop");
+            assert_eq!(book.component.protocol_system, "fallback:pamm:efficient_prop");
             let state = book
                 .state
                 .as_any()

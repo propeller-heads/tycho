@@ -184,7 +184,11 @@ pub const BAIBAI_FALLBACK_PROTOCOL_SYSTEM: &str = "fallback:pamm:baibai";
 
 /// Protocol system of the Efficient PropAMM listing doors: one `IPropAMM` door per listing,
 /// executed through the generic `PropAMMExecutor`.
-pub const EFFICIENT_PROP_PROTOCOL_SYSTEM: &str = "efficient_prop";
+pub const EFFICIENT_PROP_PROTOCOL_SYSTEM: &str = "pamm:efficient_prop";
+
+/// Protocol system of the Efficient pools: one book per pool's hook pair, executed through the
+/// generic `PropAMMExecutor`.
+pub const FLAMM_PROTOCOL_SYSTEM: &str = "pamm:flamm";
 
 /// Static attribute under which pAMM components carry the venue address a swap goes to.
 pub const PAMM_ADDRESS_ATTRIBUTE: &str = "pamm_address";

@@ -12,8 +12,9 @@ use crate::encoding::{
 
 /// Encodes a swap on any pAMM implementing the standard `IPropAMM` interface pushed by Titan,
 /// whether its components come from the price level stream, are indexed natively (`biconomy`) or
-/// come from a book feed (`efficient_prop`, one listing door per component). Efficient pools
-/// (`flamm`, a book feed too) take the same `swap` call and implement nothing else of `IPropAMM`.
+/// come from a book feed (`pamm:efficient_prop`, one listing door per component). Efficient pools
+/// (`pamm:flamm`, a book feed too) take the same `swap` call and implement nothing else of
+/// `IPropAMM`.
 ///
 /// A single generic executor serves all such venues, so the pAMM address travels in the swap data
 /// (packed `pamm ++ token_in ++ token_out`), taken from the component's `pamm_address` static

@@ -8,12 +8,12 @@ use crate::encoding::{
         constants::{
             BAIBAI_FALLBACK_PROTOCOL_SYSTEM, BAIBAI_PROTOCOL_SYSTEM,
             BEBOP_FALLBACK_PROTOCOL_SYSTEM, DEFAULT_EXECUTORS_JSON, EFFICIENT_PROP_PROTOCOL_SYSTEM,
-            FALLBACK_KEY, FALLBACK_PREFIX, HASHFLOW_FALLBACK_PROTOCOL_SYSTEM,
-            LIQUORICE_FALLBACK_PROTOCOL_SYSTEM, METRIC_FALLBACK_PROTOCOL_SYSTEM,
-            NATIVE_FALLBACK_PROTOCOL_SYSTEM, NATIVE_WRAPPER_PROTOCOL_SYSTEM,
-            PRICE_LEVEL_STREAM_KEY, PRICE_LEVEL_STREAM_PREFIX, PROTOCOL_SPECIFIC_CONFIG,
-            SIGNED_QUOTE_FALLBACK_PROTOCOL_SYSTEMS, SLIPSTREAMS_FORKS, SUBSIDY_KEY,
-            UNISWAP_V2_FORKS, UNISWAP_V3_FORKS,
+            FALLBACK_KEY, FALLBACK_PREFIX, FLAMM_PROTOCOL_SYSTEM,
+            HASHFLOW_FALLBACK_PROTOCOL_SYSTEM, LIQUORICE_FALLBACK_PROTOCOL_SYSTEM,
+            METRIC_FALLBACK_PROTOCOL_SYSTEM, NATIVE_FALLBACK_PROTOCOL_SYSTEM,
+            NATIVE_WRAPPER_PROTOCOL_SYSTEM, PRICE_LEVEL_STREAM_KEY, PRICE_LEVEL_STREAM_PREFIX,
+            PROTOCOL_SPECIFIC_CONFIG, SIGNED_QUOTE_FALLBACK_PROTOCOL_SYSTEMS, SLIPSTREAMS_FORKS,
+            SUBSIDY_KEY, UNISWAP_V2_FORKS, UNISWAP_V3_FORKS,
         },
         subsidy::SubsidyEncoder,
         swap_encoder::{
@@ -293,9 +293,9 @@ impl SwapEncoderRegistry {
                 Box::new(PropAMMSwapEncoder::new(executor_address, self.chain, config)?)
             }
             // The Biconomy venue on Base implements the same IPropAMM interface, indexed natively
-            // instead of through the price level stream. Efficient pools (`flamm`) take the
+            // instead of through the price level stream. Efficient pools (`pamm:flamm`) take the
             // same route: each pool finds the input the router sends it.
-            "biconomy" | "flamm" => {
+            "biconomy" | FLAMM_PROTOCOL_SYSTEM => {
                 Box::new(PropAMMSwapEncoder::new(executor_address, self.chain, config)?)
             }
             // Each Efficient PropAMM listing door is its own IPropAMM venue, named by the
@@ -481,7 +481,7 @@ mod tests {
         }
     }
 
-    /// The listing doors published as `fallback:efficient_prop` resolve to Ethereum's deployed
+    /// The listing doors published as `fallback:pamm:efficient_prop` resolve to Ethereum's deployed
     /// fallback executor through the family entry, not to the doors' own PropAMMExecutor.
     #[test]
     fn test_efficient_prop_fallback_resolves_on_ethereum() {
@@ -498,7 +498,10 @@ mod tests {
             executor(&format!("{FALLBACK_PREFIX}{EFFICIENT_PROP_PROTOCOL_SYSTEM}")),
             Bytes::from_str("0x355d1D7bd40330c235e1132de8D2314b956584c9").unwrap()
         );
-        assert_ne!(executor("fallback:efficient_prop"), executor(EFFICIENT_PROP_PROTOCOL_SYSTEM));
+        assert_ne!(
+            executor("fallback:pamm:efficient_prop"),
+            executor(EFFICIENT_PROP_PROTOCOL_SYSTEM)
+        );
     }
 
     /// Base lists no executor for the Efficient pools yet: they are not served there, so Base's
@@ -508,7 +511,12 @@ mod tests {
     fn test_flamm_has_no_executor_on_base_yet() {
         let registry = SwapEncoderRegistry::new_with_defaults(Chain::Base).unwrap();
 
-        assert!(registry.get_encoder("flamm").is_none(), "Base lists an executor for flamm");
+        assert!(
+            registry
+                .get_encoder(FLAMM_PROTOCOL_SYSTEM)
+                .is_none(),
+            "Base lists an executor for pamm:flamm"
+        );
     }
 
     /// On Base the listing doors encode through the generic pAMM encoder against the
@@ -565,8 +573,8 @@ mod tests {
         assert_eq!(door, &addresses["base"][base]);
         assert_eq!(&listed[EFFICIENT_PROP_PROTOCOL_SYSTEM], door);
         assert_eq!(tests["base"][EFFICIENT_PROP_PROTOCOL_SYSTEM], tests["ethereum"][&ethereum[0]]);
-        assert!(addresses["base"]["flamm"].is_null());
-        assert!(listed["flamm"].is_null());
+        assert!(addresses["base"][FLAMM_PROTOCOL_SYSTEM].is_null());
+        assert!(listed[FLAMM_PROTOCOL_SYSTEM].is_null());
     }
 
     /// BNB Chain runs no PropAMMExecutor, and the generic pAMM encoder refuses the chain: its

@@ -79,7 +79,7 @@ contract MockPullingFLAMMPool is MockFLAMMPool {
     }
 }
 
-/// @dev The addresses the Rust `flamm` tests encode: the mock pools (their
+/// @dev The addresses the Rust `pamm:flamm` tests encode: the mock pools (their
 /// components' `pamm_address`), and ALICE's sale of `SALE_IN` sats for `SALE_OUT`
 /// USDC at `CBBTC_USDC_PRICE_WAD`, which then buys `ROUTE_OUT` WETH at
 /// `USDC_WETH_PRICE_WAD`.
@@ -203,7 +203,7 @@ contract PropAMMExecutorForFLAMMTest is TestUtils, Constants, FLAMMTestBase {
 contract TychoRouterForFLAMMTest is TychoRouterTestSetup, FLAMMTestBase {
     /// @dev The generic executor's address in the shared setup on Base. Two
     /// other places carry it and must move with `deployExecutors`: the
-    /// `base.flamm` entry of `config/test_executor_addresses.json`, and the
+    /// `base["pamm:flamm"]` entry of `config/test_executor_addresses.json`, and the
     /// `flamm` lines of `test/assets/calldata.txt` the Rust tests write from it.
     address internal constant FLAMM_TEST_EXECUTOR =
         0x92a6649Fdcc044DA968d94202465578a9371C7b1;

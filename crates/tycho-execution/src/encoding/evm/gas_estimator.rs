@@ -4,8 +4,9 @@ use tycho_common::models::Chain;
 use super::{
     constants::{
         BAIBAI_FALLBACK_PROTOCOL_SYSTEM, BAIBAI_PROTOCOL_SYSTEM, EFFICIENT_PROP_PROTOCOL_SYSTEM,
-        FALLBACK_PREFIX, METRIC_FALLBACK_PROTOCOL_SYSTEM, PRICE_LEVEL_STREAM_PREFIX,
-        SIGNED_QUOTE_FALLBACK_PROTOCOL_SYSTEMS, SLIPSTREAMS_FORKS, UNISWAP_V3_FORKS,
+        FALLBACK_PREFIX, FLAMM_PROTOCOL_SYSTEM, METRIC_FALLBACK_PROTOCOL_SYSTEM,
+        PRICE_LEVEL_STREAM_PREFIX, SIGNED_QUOTE_FALLBACK_PROTOCOL_SYSTEMS, SLIPSTREAMS_FORKS,
+        UNISWAP_V3_FORKS,
     },
     group_swaps::group_swaps,
     subsidy::encoded_subsidy,
@@ -65,7 +66,7 @@ pub fn is_callback_protocol(protocol_system: &str) -> bool {
 pub const PROTOCOLS_OPTIMIZABLE_TRANSFER_IN: &[&str] = &[
     "biconomy",
     EFFICIENT_PROP_PROTOCOL_SYSTEM,
-    "flamm",
+    FLAMM_PROTOCOL_SYSTEM,
     "erc4626",
     "maverick_v2",
     "uniswap_v2",
@@ -903,7 +904,7 @@ mod tests {
     fn test_single_flamm() {
         // An Efficient pool is paid directly and finds its input, so the router neither hops the
         // input through itself nor approves the pool.
-        let solution = make_solution(vec![make_swap("flamm")]);
+        let solution = make_solution(vec![make_swap(FLAMM_PROTOCOL_SYSTEM)]);
         let gas = estimate_gas_usage(&solution, Strategy::Single);
 
         // user transfer (TransferFrom)         40_000  ← DEFAULT_TOKEN_TRANSFER_GAS
@@ -916,7 +917,8 @@ mod tests {
     #[test]
     fn test_sequential_two_flamm_pools() {
         // One Efficient pool pays the next directly: no router hop and no approval on either.
-        let solution = make_solution(vec![make_swap("flamm"), make_swap("flamm")]);
+        let solution =
+            make_solution(vec![make_swap(FLAMM_PROTOCOL_SYSTEM), make_swap(FLAMM_PROTOCOL_SYSTEM)]);
         let gas = estimate_gas_usage(&solution, Strategy::Sequential);
 
         // user transfer (first hop, TransferFrom) 40_000  ← DEFAULT_TOKEN_TRANSFER_GAS

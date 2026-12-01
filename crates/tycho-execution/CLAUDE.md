@@ -263,8 +263,8 @@ The sections below describe `PropAMMFallbackRouter`; "pAMM" is the primary there
 A natively indexed `IPropAMM` venue uses the same pAMM lane: tycho-simulation publishes its
 components as `fallback:{protocol}` (`via_fallback_router`), the family `fallback` entry resolves
 the executor, and the encoder reads the component's `pamm_address`. The Efficient PropAMM listing
-doors take it as `fallback:efficient_prop` on Ethereum by default, all but a listing with a credit
-mode, which stays on `efficient_prop`
+doors take it as `fallback:pamm:efficient_prop` on Ethereum by default, all but a listing with a credit
+mode, which stays on `pamm:efficient_prop`
 (`contracts/test/protocols/EfficientPropFallbackEthereum.t.sol`).
 
 `FallbackExecutor` is the abstract executor for a fallback router: it declares `TransferType.Transfer` with the
@@ -540,7 +540,7 @@ e.g. `uniswap_v2`, `fluid_v1`), and `pricelevelstream:` (Titan pAMM price level 
 with the protocol name or, for auto-detected pAMMs, the protocol address). Price-level-stream protocols
 resolve generically: a single `pricelevelstream` config entry serves the whole family via a
 `get_encoder` fallback (shared generic `PropAMMSwapEncoder`/`PropAMMExecutor`), with exact
-`pricelevelstream:{protocol}` entries overriding per protocol. `flamm` (Efficient pools, a book
+`pricelevelstream:{protocol}` entries overriding per protocol. `pamm:flamm` (Efficient pools, a book
 feed) uses `PropAMMSwapEncoder` and `PropAMMExecutor` too: its components carry the pool as
 `pamm_address`, and each pool finds the input the router sends it, filling it whole or reverting.
 The pools take `IPropAMM`'s `swap` call and implement nothing else of it: `quote`, `isActive` and

@@ -78,7 +78,7 @@ pub use state::FlammPairState;
 
 /// Protocol system stamped on every pool pair; tycho-execution maps it to the generic
 /// `PropAMMSwapEncoder` and `PropAMMExecutor`.
-pub const PROTOCOL_SYSTEM: &str = "flamm";
+pub const PROTOCOL_SYSTEM: &str = "pamm:flamm";
 /// Component type stamped on every pool pair.
 pub(crate) const PROTOCOL_TYPE: &str = "flamm_pair";
 /// Static attribute the generic `PropAMMSwapEncoder` reads: the address the executor calls, here

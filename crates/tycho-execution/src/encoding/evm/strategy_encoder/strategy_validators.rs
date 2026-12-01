@@ -3,7 +3,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use tycho_common::{models::protocol::ProtocolComponent, Bytes};
 
 use crate::encoding::{
-    errors::EncodingError, evm::constants::PAMM_ADDRESS_ATTRIBUTE, models::Swap,
+    errors::EncodingError,
+    evm::constants::{FLAMM_PROTOCOL_SYSTEM, PAMM_ADDRESS_ATTRIBUTE},
+    models::Swap,
 };
 
 pub trait SwapValidator {
@@ -165,10 +167,10 @@ impl SplitSwapValidator {
 
 /// Protocols whose venue is the next hop's `fundsExpectedAddress` and rejects itself as a swap
 /// recipient, so a sequential route through the same venue twice in a row always reverts.
-const SELF_RECIPIENT_REJECTING_PROTOCOLS: &[&str] = &["biconomy", "flamm"];
+const SELF_RECIPIENT_REJECTING_PROTOCOLS: &[&str] = &["biconomy", FLAMM_PROTOCOL_SYSTEM];
 
 /// Whether two components trade on one venue: by their `pamm_address` where both carry one, else
-/// by id. A `flamm` component's id is its pool followed by its two tokens, so the address the
+/// by id. A `pamm:flamm` component's id is its pool followed by its two tokens, so the address the
 /// swap goes to is the attribute, not the id.
 fn same_venue(first: &ProtocolComponent, second: &ProtocolComponent) -> bool {
     match (
@@ -607,7 +609,7 @@ mod tests {
             Swap::new(
                 ProtocolComponent {
                     id: id.to_string(),
-                    protocol_system: "flamm".to_string(),
+                    protocol_system: FLAMM_PROTOCOL_SYSTEM.to_string(),
                     static_attributes: HashMap::from([("pamm_address".to_string(), pool.clone())]),
                     ..Default::default()
                 },

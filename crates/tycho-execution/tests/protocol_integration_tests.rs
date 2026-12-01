@@ -3856,7 +3856,7 @@ fn flamm_hop(pool: &Bytes, token_in: &Bytes, token_out: &Bytes) -> Swap {
             // The feed's id for a pool's pair: the pool and its two tokens, the lower address
             // first.
             id: format!("{pool}{}{}", hex::encode(lower), hex::encode(higher)),
-            protocol_system: String::from("flamm"),
+            protocol_system: String::from("pamm:flamm"),
             static_attributes,
             ..Default::default()
         },

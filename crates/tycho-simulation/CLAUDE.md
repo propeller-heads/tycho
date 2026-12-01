@@ -177,7 +177,7 @@ for any protocol indexed by Tycho.
   samples the doors at the head, Ethereum and BNB Chain at the next block): one `IPropAMM` door per
   listing and one book per door (the door in `pamm_address`, the listing's tip cap in
   `tip_cap_wei`), filled by the generic `PropAMMSwapEncoder` and `PropAMMExecutor`, or on Ethereum
-  by default through `PropAMMFallbackRouter` (`fallback:efficient_prop`). Nothing of the
+  by default through `PropAMMFallbackRouter` (`fallback:pamm:efficient_prop`). Nothing of the
   venue's pricing is ported: `reader.rs` finds the doors (the front's `doorView` scan, each door the
   factory's CREATE2 child) and samples each door's own `quote`; `overrides.rs` reads the next
   block's state maps (`titan_getPammStateOverrides`), since a maker's update lands only in a
@@ -197,7 +197,7 @@ for any protocol indexed by Tycho.
     left out (`has_gas`). On Ethereum every listing settles through the fallback router by
     default and is charged its cheaper branch (`FALLBACK_SWAP_GAS`), needing no figure of its own
     but a stock listing's named gas; a listing with a credit mode is always sent direct
-    (`efficient_prop`, its named gas), since the router's quote runs its route again;
+    (`pamm:efficient_prop`, its named gas), since the router's quote runs its route again;
     `without_fallback_router()` sends every listing direct, and Base and BNB Chain refuse the
     router (its figures are Ethereum's). The charge stays that floor: what a fill is expected to
     cost and what its call adds to a gas limit go out as data beside it (`expected_gas`,
