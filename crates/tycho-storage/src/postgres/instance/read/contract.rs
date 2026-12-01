@@ -84,7 +84,7 @@ impl PostgresGatewayNew {
         let Some(active) = active_instance_limits(protocol_system, conn).await? else {
             return Ok(WithTotal { entity: Vec::new(), total: Some(0) });
         };
-        let read = resolve_version(&active, at, conn).await?;
+        let read = resolve_version(&active, self.retention_horizon, at, conn).await?;
         let instance = active.id;
 
         let filtered = || {
@@ -250,7 +250,7 @@ impl PostgresGatewayNew {
         let Some(active) = active_instance_limits(protocol_system, conn).await? else {
             return Ok(HashMap::new());
         };
-        let read = resolve_version(&active, at, conn).await?;
+        let read = resolve_version(&active, self.retention_horizon, at, conn).await?;
         account_balances_at(chain, active.id, accounts, include_native, read, conn).await
     }
 }

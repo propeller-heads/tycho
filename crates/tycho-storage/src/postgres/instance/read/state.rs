@@ -55,7 +55,7 @@ impl PostgresGatewayNew {
             return Ok(HashMap::new());
         };
 
-        let read = resolve_version(&instance, at, conn).await?;
+        let read = resolve_version(&instance, self.retention_horizon, at, conn).await?;
 
         Ok(component_balances_at(instance.id, ids, read, conn)
             .await?
@@ -119,22 +119,24 @@ impl PostgresGatewayNew {
                 "protocol states are not paged: page the component ids".to_string(),
             ));
         }
-        states_of(&system, ids, at.as_ref(), retrieve_balances, conn).await
+        states_of(&system, ids, at.as_ref(), self.retention_horizon, retrieve_balances, conn).await
     }
 }
 
 /// Reads the states of the matching components of the active instance of `system`.
+/// `retention_horizon` is the gateway's, as [`resolve_version`] takes it.
 async fn states_of(
     system: &str,
     ids: Option<&[&str]>,
     at: Option<&Version>,
+    retention_horizon: Option<NaiveDateTime>,
     retrieve_balances: bool,
     conn: &mut AsyncPgConnection,
 ) -> Result<WithTotal<Vec<ProtocolComponentState>>, StorageError> {
     let Some(active) = active_instance_limits(system, conn).await? else {
         return Ok(WithTotal { entity: Vec::new(), total: None });
     };
-    let read = resolve_version(&active, at, conn).await?;
+    let read = resolve_version(&active, retention_horizon, at, conn).await?;
     let instance = active.id;
 
     let mut rows = current_state_rows(instance, ids, read.current_until(), conn).await?;
