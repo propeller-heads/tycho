@@ -14,8 +14,8 @@ interface IHanjiWhitelist {
     function setWhitelisted(address caller, bool allowed) external;
 }
 
-/// @dev A mock orderbook at scaling 1 trading `base` for `quote`, whose quote side is native ETH
-///      when `_nativeQuote` says so.
+/// @dev A mock orderbook trading `base` for `quote`, at scaling 1 unless `_scalingY` says
+///      otherwise, whose quote side is native ETH when `_nativeQuote` says so.
 abstract contract MockOrderbook {
     address public immutable base;
     address public immutable quote;
@@ -26,6 +26,10 @@ abstract contract MockOrderbook {
     }
 
     function _nativeQuote() internal view virtual returns (bool);
+
+    function _scalingY() internal pure virtual returns (uint256) {
+        return 1;
+    }
 
     function getConfig()
         external
@@ -48,7 +52,7 @@ abstract contract MockOrderbook {
     {
         return (
             1,
-            1,
+            _scalingY(),
             base,
             quote,
             _nativeQuote(),
@@ -112,6 +116,35 @@ contract ScriptedOrderbook is MockOrderbook {
         uint256
     ) external payable returns (uint128, uint128, uint128) {
         return (_shares, _value, _fee);
+    }
+}
+
+/// @dev A native-quote orderbook at a token Y scaling of 1,000 whose buy records the native value
+///      it was sent and reports spending its whole target, so a test can see what the executor
+///      sends.
+contract ValueRecordingOrderbook is MockOrderbook {
+    uint256 public received;
+
+    constructor(address base_, address quote_) MockOrderbook(base_, quote_) {}
+
+    function _nativeQuote() internal pure override returns (bool) {
+        return true;
+    }
+
+    function _scalingY() internal pure override returns (uint256) {
+        return 1000;
+    }
+
+    function placeMarketOrderWithTargetValue(
+        bool,
+        uint128 targetTokenYValue,
+        uint72,
+        uint128,
+        bool,
+        uint256
+    ) external payable returns (uint128, uint128, uint128) {
+        received = msg.value;
+        return (1, targetTokenYValue, 0);
     }
 }
 
@@ -497,6 +530,21 @@ contract HanjiTest is TychoRouterTestSetup {
             )
         );
         hanjiExecutor.swap(600, data, BOB);
+    }
+
+    /// @dev A native input sends the orderbook only its whole units of token Y value, not the
+    ///      remainder below one unit.
+    function testANativeInputSendsWholeUnitsOnly() public {
+        ValueRecordingOrderbook orderbook =
+            new ValueRecordingOrderbook(BASE_cbBTC, BASE_WETH);
+        bytes memory data =
+            abi.encodePacked(address(orderbook), ETH_ADDRESS, BASE_cbBTC);
+        uint256 amountIn = 5 * 1000 + 7;
+        vm.deal(address(hanjiExecutor), amountIn);
+
+        hanjiExecutor.swap(amountIn, data, BOB);
+
+        assertEq(orderbook.received(), 5 * 1000);
     }
 
     /// @dev A buy that reports no shares is refused as filling nothing, whatever it reports spent.

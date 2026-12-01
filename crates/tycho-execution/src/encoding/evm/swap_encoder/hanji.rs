@@ -162,7 +162,10 @@ mod tests {
          833589fcd6edb6e08f4c7c32d4f71b54bda02913\
          eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
     )]
-    fn test_encodes_the_orderbook_and_the_pair(#[case] sell_base: bool, #[case] expected: &str) {
+    fn test_hanji_encoder_encodes_the_orderbook_and_the_pair(
+        #[case] sell_base: bool,
+        #[case] expected: &str,
+    ) {
         let eth = eth();
         let (token_in, token_out) =
             if sell_base { (eth.as_str(), USDC) } else { (USDC, eth.as_str()) };
@@ -174,7 +177,7 @@ mod tests {
     }
 
     #[test]
-    fn test_a_token_outside_the_market_is_refused() {
+    fn test_hanji_encoder_refuses_a_token_outside_the_market() {
         let encoded = encode_with(component(Some(ORDERBOOK), &[&eth(), USDC]), OTHER, USDC);
 
         assert!(matches!(encoded, Err(EncodingError::InvalidInput(_))));
@@ -185,7 +188,7 @@ mod tests {
     #[case::short_orderbook(Some("0x6a6951db"), &[USDC, OTHER])]
     #[case::long_orderbook(Some("0x6a6951db3bb99f76a8ccb9f8a8399b613666298b00"), &[USDC, OTHER])]
     #[case::one_token(Some(ORDERBOOK), &[USDC])]
-    fn test_a_malformed_component_is_refused(
+    fn test_hanji_encoder_refuses_a_malformed_component(
         #[case] orderbook: Option<&str>,
         #[case] tokens: &[&str],
     ) {
@@ -195,7 +198,7 @@ mod tests {
     }
 
     #[test]
-    fn test_other_chains_are_refused() {
+    fn test_hanji_encoder_refuses_other_chains() {
         let encoder = HanjiSwapEncoder::new(Bytes::from("0x12"), Chain::Ethereum, None);
 
         assert!(matches!(encoder, Err(EncodingError::FatalError(_))));

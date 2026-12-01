@@ -7,7 +7,7 @@ import {ETH_ADDRESS} from "../../lib/NativeETH.sol";
 
 /// @dev From Hanji's aggregator documentation
 ///      (docs.hanji.io/for-developers/liquidity-source-integration). The proxy orderbooks' shells
-///      are verified on Sourcify; the implementations behind them are not (checked 2026-11-26).
+///      are verified on Sourcify; the implementations behind them are not.
 ///      Prices are `uint72`: the contract-API page's `uint56 price` is stale, and only the
 ///      `uint72` selectors (0xf513ef4c, 0xad73d32e) exist on the Base implementations.
 interface IHanjiOrderbook {
@@ -69,10 +69,10 @@ interface IHanjiOrderbook {
 /// @notice Executes exact-input swaps on a Hanji proxy orderbook: selling token X (the base) with
 ///         `placeOrder` and buying it with `placeMarketOrderWithTargetValue`.
 /// @dev Data is the proxy orderbook, the token in and the token out (20 bytes each, ETH_ADDRESS
-///      for native ETH). The orderbook is the caller's choice, so its `getConfig()` is not trusted
-///      to decide anything that moves the router's funds: the tokens and whether the input is
-///      native come from the data alone, and both `getTransferData` and `swap` revert unless the
-///      config names the same pair (with native ETH on the side the data has it). The config only
+///      for native ETH). The caller chooses the orderbook, so the executor trusts its `getConfig()`
+///      with nothing that moves the router's funds: the tokens and whether the input is native
+///      come from the data alone, and both `getTransferData` and `swap` revert unless the config
+///      names the same pair (with native ETH on the side the data has it). The config only
 ///      supplies the input's scaling and the direction. The orderbook pulls what it fills from the
 ///      router, which approves it (`ProtocolWillDebit`), or takes native ETH as `msg.value`, and
 ///      sends the output to its caller, the router.
@@ -80,8 +80,8 @@ interface IHanjiOrderbook {
 ///      The orderbook fills whole shares: selling X spends `amountIn` rounded down to a multiple of
 ///      `scalingFactorTokenX`, and buying X spends the value of the shares it buys plus their fee,
 ///      at most `amountIn` rounded down to a multiple of `scalingFactorTokenY`. What it does not
-///      spend stays at the router, where it is lost to the user; native ETH it does not spend it
-///      refunds there. It does not revert when its book cannot fill the input, so the executor
+///      spend stays at the router, where the user loses it; the orderbook refunds native ETH it
+///      does not spend there. It does not revert when its book cannot fill the input, so the executor
 ///      does: a sell must fill every share, and a buy must leave unspent less than the cost of
 ///      `_MAX_UNSPENT_SHARES` more shares at the fill's average price. What a swap leaves behind is
 ///      therefore less than one share of a sell's input, and less than the cost of two shares of a
@@ -98,8 +98,8 @@ contract HanjiExecutor is IExecutor {
     uint72 internal constant _MIN_PRICE = 1;
     /// @dev The highest price a buy accepts: any ask fills. Prices carry at most six significant
     ///      digits, and the largest the orderbooks accept is 999,999e15: 1e21 reverts with
-    ///      InvalidPriceRange (0x47ebe172). Measured on the ETH/USDC orderbook at Base block
-    ///      61,663,161; the price range check is the CLOB's, shared by every market.
+    ///      InvalidPriceRange (0x47ebe172). The price range check is the CLOB's, shared by every
+    ///      market.
     uint72 internal constant _MAX_PRICE = 999_999e15;
     /// @dev How many shares' cost, at the fill's average price, a buy may leave unspent: see
     ///      `_requireBuyFilled`.
@@ -130,6 +130,8 @@ contract HanjiExecutor is IExecutor {
         payable
     {
         Swap memory s = _decodeData(data);
+        // The input in the units the orderbook counts it in: shares of token X when selling, units
+        // of token Y value when buying.
         uint256 units = amountIn / s.scaling;
         if (units > type(uint128).max) revert HanjiExecutor__AmountTooLarge();
         // A native input is rounded down to whole units: the orderbook takes no more than that,
@@ -223,8 +225,13 @@ contract HanjiExecutor is IExecutor {
         if (executedShares == 0) {
             revert HanjiExecutor__NothingFilled();
         }
+        // Hanji's orderbook spends at most the target; one that reports more reverts here.
         uint256 unspent = target - spent;
-        if (unspent * executedShares >= _MAX_UNSPENT_SHARES * spent) {
+        // Both sides of `unspent < _MAX_UNSPENT_SHARES * (spent / executedShares)`, multiplied by
+        // the share count to keep the division out.
+        uint256 unspentTimesShares = unspent * executedShares;
+        uint256 allowedTimesShares = _MAX_UNSPENT_SHARES * spent;
+        if (unspentTimesShares >= allowedTimesShares) {
             revert HanjiExecutor__PartialFill(spent, target);
         }
     }

@@ -4526,7 +4526,9 @@ fn test_sequential_encoding_strategy_sky() {
 /// sells `amount` of the first swap's input for the last swap's output, with a minimum of 1.
 fn write_base_route(name: &str, amount: u64, swaps: Vec<Swap>) {
     let token_in = swaps[0].token_in().address.clone();
-    let token_out = swaps[swaps.len() - 1]
+    let token_out = swaps
+        .last()
+        .expect("a route has a swap")
         .token_out()
         .address
         .clone();
