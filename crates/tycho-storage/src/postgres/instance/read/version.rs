@@ -45,7 +45,8 @@ impl ReadAt {
 }
 
 /// Resolves the version `at` of `instance` to the rows that answer it. The head, the base and the
-/// history horizon are the ones the read looked up with the instance.
+/// history horizon are the ones the read looked up with the instance. `retention_horizon` is the
+/// gateway's `--retention-horizon`, `None` when the process has no flag.
 ///
 /// In this order:
 /// - `None` or the `Latest` block with kind `Last`: `Current`. Reads nothing.
@@ -53,11 +54,16 @@ impl ReadAt {
 /// - a timestamp before the history horizon: `Unsupported`, because older history is dropped.
 /// - a timestamp before the base block of the instance: `Unsupported`, because the instance has no
 ///   history before it.
+/// - a timestamp in a process without `--retention-horizon`: `Unsupported`, because the process
+///   cannot tell which history the writer archived.
+/// - a timestamp before `--retention-horizon`: `Unsupported`, because the writer does not archive a
+///   version that ends at or before it.
 /// - any other timestamp before the head: `Past { ts, head }`.
 ///
 /// A version kind other than `Last` is `Unsupported`.
 pub(super) async fn resolve_version(
     instance: &ActiveInstance,
+    retention_horizon: Option<NaiveDateTime>,
     at: Option<&Version>,
     conn: &mut AsyncPgConnection,
 ) -> Result<ReadAt, StorageError> {
@@ -83,6 +89,18 @@ pub(super) async fn resolve_version(
             "version {ts} is before the base block of instance {} at {base}: the instance has no \
              history before it",
             instance.id
+        )));
+    }
+    let Some(retention_horizon) = retention_horizon else {
+        return Err(StorageError::Unsupported(format!(
+            "version {ts} is before the head, and this process has no --retention-horizon: it \
+             cannot tell which history the writer archived"
+        )));
+    };
+    if ts < retention_horizon {
+        return Err(StorageError::Unsupported(format!(
+            "version {ts} is before the --retention-horizon {retention_horizon}: the writer does \
+             not archive a version that ends at or before it"
         )));
     }
     Ok(ReadAt::Past { ts, head })
