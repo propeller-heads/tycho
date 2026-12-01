@@ -34,11 +34,12 @@ use crate::{
 /// executed value.
 const RATE_DENOMINATOR: u64 = 1_000_000_000_000_000_000;
 
-/// What each price level a fill touches past the first adds to the proxy's gas: in the recording
-/// kept in `testdata/` (Base block 64,593,995), a contract's fill through more levels cost at most
-/// 289,901 more per further level, averaged over the levels it touched, so this sits 3% above it.
+/// What each price level a fill touches past the first adds to the proxy's gas after its refund:
+/// in the recording kept in `testdata/` (Base block 64,593,995), a contract's fill through more
+/// levels cost at most 275,491 more per further level, averaged over the levels it touched, so
+/// this sits 3% above it.
 /// The first level's gas is the market's (see [`super::BASE_DEPLOYMENT`]).
-const GAS_PER_FURTHER_LEVEL: u64 = 300_000;
+const GAS_PER_FURTHER_LEVEL: u64 = 285_000;
 
 /// One price level of a Hanji book, in the market's scaled units.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -662,8 +663,10 @@ mod tests {
         assert_eq!((priced, refused), (90, 18));
     }
 
-    /// The gas model covers every recorded fill within the book of a contract caller, whitelisted
-    /// (Tycho's router) or not, and overstates none by more than a quarter.
+    /// The gas model covers what every recorded fill within the book costs a contract caller,
+    /// whitelisted (Tycho's router) or not, once the refund is paid back, and overstates none by
+    /// more than a quarter. Each refund is under a fifth of the call's gas, so the 20% of a
+    /// transaction's gas that a refund may pay back never caps it.
     #[test]
     fn test_gas_covers_every_recorded_contract_fill() {
         let fixture = fixture();
@@ -682,8 +685,9 @@ mod tests {
                 }
                 let result = quote(&state, case.amount_in, case.direction()).unwrap();
                 let gas = u64::try_from(result.gas).unwrap();
-                assert!(gas >= case.gas, "{case:?}: modelled {gas}");
-                assert!(gas * 4 <= case.gas * 5, "{case:?}: modelled {gas}");
+                assert!((case.gas - case.net_gas) * 5 < case.gas, "{case:?}: refund over a fifth");
+                assert!(gas >= case.net_gas, "{case:?}: modelled {gas}");
+                assert!(gas * 4 <= case.net_gas * 5, "{case:?}: modelled {gas}");
                 checked += 1;
             }
         }

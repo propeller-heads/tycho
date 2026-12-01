@@ -17,9 +17,18 @@ fill:
 
 Each fill's `amount_out` is what the caller's balance of the output token gained, read from a
 `prestateTracer` diff of the call, so it measures the payout rather than restating the proxy's
-answer. Balances and allowances come from state overrides. The node must be an archive node that
-serves `debug_traceCall` with state overrides (call and prestate tracers). Foundry's `cast` must be
-on PATH: the script hashes with `cast keccak`.
+answer. Balances and allowances come from state overrides.
+
+Each fill's `gas` is the proxy call's own gas before refunds: for a direct caller, the
+transaction's less its intrinsic cost, which is after the refund already. Its `net_gas` is what
+the call costs once the refund is paid back: the quoter clears its virtual orders after the fill,
+and the storage it clears earns a refund. For a contract caller, `net_gas` is `gas` less the
+transaction's refund counter at its last step, read from a struct-log trace; the forwarding code
+writes no storage, so the whole refund is the proxy call's. For a direct caller it is `gas`.
+
+The node must be an archive node that serves `debug_traceCall` with state overrides (call and
+prestate tracers, and the default struct logger). Foundry's `cast` must be on PATH: the script
+hashes with `cast keccak`.
 
 Usage: BASE_RPC_URL=<rpc url> python3 -I record_fixture.py [block] > live_<block>.json
 
@@ -194,10 +203,11 @@ class Recorder:
         token_in: str | None,
         token_out: str | None,
         amount: int,
-    ) -> tuple[list[int], int, int]:
+    ) -> tuple[list[int], int, int, int]:
         """Sends a swap to `proxy` as `caller` ("direct", "contract" or "router"), paying `amount`
         of `token_in` for `token_out` (native ETH when None). Returns the proxy's answer, its
-        call's own gas, and what the caller's balance of `token_out` gained."""
+        call's own gas before and after its refund, and what the caller's balance of `token_out`
+        gained."""
         payer = {"direct": TAKER, "contract": FORWARDER, "router": TYCHO_ROUTER}[caller]
         overrides = {TAKER: {"balance": hex(amount + 10**20)}}
         if caller != "direct":
@@ -225,6 +235,9 @@ class Recorder:
         if caller == "direct":
             raw = bytes.fromhex(data)
             gas -= 21_000 + sum(16 if byte else 4 for byte in raw)
+            net_gas = gas
+        else:
+            net_gas = gas - self.refund(tx, overrides)
         diff_config = {
             "tracer": "prestateTracer",
             "tracerConfig": {"diffMode": True},
@@ -232,7 +245,20 @@ class Recorder:
         }
         diff = self.node.rpc("debug_traceCall", [tx, self.block, diff_config])
         received = balance_gain(diff, payer, token_out)
-        return words(bytes.fromhex(frame["output"][2:])), gas, received
+        return words(bytes.fromhex(frame["output"][2:])), gas, net_gas, received
+
+    def refund(self, tx: dict, overrides: dict) -> int:
+        """The refund counter at the last step of `tx`, from a struct-log trace that leaves out
+        the stack, storage and memory, which a 1M-gas swap would make hundreds of MB."""
+        config = {
+            "disableStack": True,
+            "disableStorage": True,
+            "enableMemory": False,
+            "enableReturnData": False,
+            "stateOverrides": overrides,
+        }
+        logs = self.node.rpc("debug_traceCall", [tx, self.block, config])["structLogs"]
+        return logs[-1].get("refund", 0)
 
     def implementation(self, proxy: str) -> str:
         word = self.node.rpc(
@@ -289,7 +315,7 @@ def sell_case(
     data += word(EXPIRES)
     token_in, token_out = sides(config)
     paid = quantity * scaling_x if token_in is None else amount_in
-    (_, shares, _, _), gas, received = recorder.fill(
+    (_, shares, _, _), gas, net_gas, received = recorder.fill(
         proxy, data, caller, token_in, token_out, paid
     )
     return {
@@ -299,6 +325,7 @@ def sell_case(
         "shares": str(shares),
         "amount_out": str(received),
         "gas": gas,
+        "net_gas": net_gas,
     }
 
 
@@ -320,7 +347,7 @@ def buy_case(
     )
     token_out, token_in = sides(config)
     paid = target * scaling_y if token_in is None else amount_in
-    (shares, _, _), gas, received = recorder.fill(
+    (shares, _, _), gas, net_gas, received = recorder.fill(
         proxy, data, caller, token_in, token_out, paid
     )
     return {
@@ -330,6 +357,7 @@ def buy_case(
         "shares": str(shares),
         "amount_out": str(received),
         "gas": gas,
+        "net_gas": net_gas,
     }
 
 

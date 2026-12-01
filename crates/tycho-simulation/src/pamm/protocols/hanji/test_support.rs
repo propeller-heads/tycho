@@ -144,8 +144,11 @@ pub(super) struct FixtureCase {
     /// The shares the proxy reported filled.
     pub shares: U256,
     pub amount_out: U256,
-    /// The proxy call's own gas: for a direct caller, the transaction's less its intrinsic cost.
+    /// The proxy call's own gas before refunds: for a direct caller, the transaction's less its
+    /// intrinsic cost, which is after the refund already.
     pub gas: u64,
+    /// The proxy call's gas once the refund the quoter earns by clearing its orders is paid back.
+    pub net_gas: u64,
 }
 
 pub(super) fn fixture() -> Fixture {
