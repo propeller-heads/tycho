@@ -114,7 +114,7 @@
 //! fixture with `testdata/record_fixture.py`, whose fills the state tests check across sizes.
 
 use alloy::primitives::{address, Address};
-use market::{Market, NativeSide};
+use market::{FillGas, Market, NativeSide};
 use tycho_common::models::Chain;
 
 pub mod feed;
@@ -170,16 +170,17 @@ const BASE_LP_MANAGER: Address = address!("69a9f156d5902191dce331ab348f3e9e96e48
 
 /// The Base deployment, as recorded in the fixture at Base block 64,593,995 (2026-12-01).
 ///
-/// Each market's first-level gas covers what the proxy call costs a contract caller once its
-/// refund is paid back, measured with `debug_traceCall` of both swap methods sent through a
-/// forwarding contract (the `net_gas` of the recording's "contract" and "router" cases). Most of
-/// the gas is the quoter placing and removing its virtual orders around the fill and re-reading
-/// the pools it prices from; clearing those orders earns a refund of 10% to 14% of the call's gas,
-/// under the 20% of a transaction's gas a refund may pay back. In the recording a first-level fill
-/// cost at most 919,606 on ETH/USDC, 1,097,234 on cbBTC/USDC and 1,367,593 on cbBTC/ETH after the
-/// refund, so the figures sit 3% above it. Tycho's router, whitelisted and served from FastQuoter,
-/// and a contract off the whitelist cost within 3% of each other, so the model does not tell the
-/// two apart. Re-measure when the recorded gas stops fitting
+/// Each market's gas covers what the proxy call costs a contract caller once its refund is paid
+/// back, measured with `debug_traceCall` of both swap methods sent through a forwarding contract
+/// (the `net_gas` of the recording's "contract" and "router" cases). Most of the gas is the quoter
+/// placing and removing its virtual orders around the fill and re-reading the pools it prices
+/// from; clearing those orders earns a refund of 10% to 14% of the call's gas, under the 20% of a
+/// transaction's gas a refund may pay back. In the recording, after the refund, a first-level fill
+/// cost at most 919,606 on ETH/USDC, 1,097,234 on cbBTC/USDC and 1,367,593 on cbBTC/ETH, and each
+/// further level at most 229,796, 275,491 and 224,922 more, averaged over the levels a fill
+/// touched; the figures sit 3% above those. Tycho's router, whitelisted and served from
+/// FastQuoter, and a contract off the whitelist cost within 3% of each other, so the model does not
+/// tell the two apart. Re-measure when the recorded gas stops fitting
 /// (`test_gas_covers_every_recorded_contract_fill`). The router's own transfers and approval are
 /// added on top by tycho-execution's gas estimator.
 pub(crate) const BASE_DEPLOYMENT: Deployment = Deployment {
@@ -194,7 +195,7 @@ pub(crate) const BASE_DEPLOYMENT: Deployment = Deployment {
             token_x: BASE_WETH,
             token_y: BASE_USDC,
             native: NativeSide::X,
-            first_level_gas: 950_000,
+            gas: FillGas { first_level: 950_000, per_further_level: 237_000 },
         },
         Market {
             name: "cbBTC/USDC",
@@ -205,7 +206,7 @@ pub(crate) const BASE_DEPLOYMENT: Deployment = Deployment {
             token_x: BASE_CBBTC,
             token_y: BASE_USDC,
             native: NativeSide::None,
-            first_level_gas: 1_130_000,
+            gas: FillGas { first_level: 1_130_000, per_further_level: 285_000 },
         },
         Market {
             name: "cbBTC/ETH",
@@ -216,7 +217,7 @@ pub(crate) const BASE_DEPLOYMENT: Deployment = Deployment {
             token_x: BASE_CBBTC,
             token_y: BASE_WETH,
             native: NativeSide::Y,
-            first_level_gas: 1_410_000,
+            gas: FillGas { first_level: 1_410_000, per_further_level: 232_000 },
         },
     ],
     shared: &[(BASE_LP_MANAGER, address!("836310b078f21872b353ae66a3fe4595db73e104"))],

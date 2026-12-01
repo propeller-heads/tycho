@@ -1,11 +1,12 @@
 //! The Hanji markets the feed serves, each pinned to what its fills were recorded against.
 
 use alloy::primitives::Address;
+use serde::{Deserialize, Serialize};
 use tycho_common::Bytes;
 
 /// One market the feed reads: its proxy orderbook and CLOB with the implementation each must
 /// run, its two tokens as the contracts name them, token X (the base) then token Y (the quote),
-/// which side if any is the native token, and the gas of a fill from its first level.
+/// which side if any is the native token, and the gas of its fills.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Market {
     /// For logs and failure messages, e.g. `ETH/USDC`.
@@ -20,9 +21,29 @@ pub struct Market {
     /// The side `getConfig()` names by the wrapped native token and the proxy pays and takes as
     /// native ETH.
     pub native: NativeSide,
-    /// Gas of the proxy's swap for a contract caller when it fills from the first price level;
-    /// each further level adds the state's per-level figure (see the module docs).
-    pub first_level_gas: u64,
+    /// What its fills cost a contract caller (see [`super::BASE_DEPLOYMENT`]).
+    pub gas: FillGas,
+}
+
+/// What the proxy's swap costs a contract caller once the refund the quoter earns by clearing its
+/// virtual orders is paid back, by how many price levels the fill touches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FillGas {
+    /// A fill from the first level only.
+    pub first_level: u64,
+    /// What each further level adds.
+    pub per_further_level: u64,
+}
+
+impl FillGas {
+    /// The gas of a fill that touches `levels` levels.
+    pub(super) fn of(self, levels: usize) -> u64 {
+        let further = u64::try_from(levels.saturating_sub(1)).unwrap_or(u64::MAX);
+        self.first_level.saturating_add(
+            self.per_further_level
+                .saturating_mul(further),
+        )
+    }
 }
 
 /// Which side of a market, if any, the native token is.
@@ -69,7 +90,7 @@ mod tests {
             token_x: CBBTC,
             token_y: Address::repeat_byte(0x42),
             native: NativeSide::Y,
-            first_level_gas: 1,
+            gas: FillGas { first_level: 1, per_further_level: 1 },
         };
         let usdc_market = Market { token_y: USDC, native: NativeSide::None, ..market };
 

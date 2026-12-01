@@ -360,7 +360,7 @@ impl HanjiBookAssembler {
             scaling_x: market_read.config.scaling_x,
             scaling_y: market_read.config.scaling_y,
             fee_rate: market_read.config.fee_rate,
-            first_level_gas: market.first_level_gas,
+            gas: market.gas,
             asks: market_read.asks.clone(),
             bids: market_read.bids.clone(),
         };

@@ -292,7 +292,7 @@ pub(super) fn state(orderbook: Address, caller: Caller) -> HanjiState {
         scaling_x: read.config.scaling_x,
         scaling_y: read.config.scaling_y,
         fee_rate: read.config.fee_rate,
-        first_level_gas: read.market.first_level_gas,
+        gas: read.market.gas,
         asks: read.asks,
         bids: read.bids,
     }
