@@ -53,7 +53,7 @@ where
     pool_manager: Address,
     limits_entrypoint: Option<String>,
     is_euler: bool,
-    /// `None` for confirmed state.
+    /// `None` for confirmed state that no quote returned.
     pending_overrides: Option<Arc<PendingOverrides>>,
 }
 
@@ -106,9 +106,8 @@ where
     /// hook that modifies a position in `afterSwap`. Bit layout of the first slot: v4-core
     /// `Slot0`.
     ///
-    /// The native swap starts from the indexed pool, not from changes that `beforeSwap` made to
-    /// it. So the price and liquidity written here replace any that `beforeSwap` wrote, and
-    /// `afterSwap` sees the pool that the quote comes from.
+    /// The native swap starts from the pool that `beforeSwap` left, so the liquidity written here
+    /// is the swap's result on that pool.
     fn store_pool_state_after_swap(
         &self,
         overwrites: &mut HashMap<Address, HashMap<U256, U256>>,
@@ -205,11 +204,12 @@ where
 
 /// The PoolManager's `pools` mapping, and the offsets of a pool's fields from the slot of its state
 /// (v4-core `StateLibrary`).
-const POOLS_SLOT: U256 = U256::from_limbs([6, 0, 0, 0]);
+pub(crate) const POOLS_SLOT: U256 = U256::from_limbs([6, 0, 0, 0]);
 const FEE_GROWTH_GLOBAL0_OFFSET: U256 = U256::from_limbs([1, 0, 0, 0]);
 const FEE_GROWTH_GLOBAL1_OFFSET: U256 = U256::from_limbs([2, 0, 0, 0]);
-const LIQUIDITY_OFFSET: U256 = U256::from_limbs([3, 0, 0, 0]);
-const TICKS_OFFSET: U256 = U256::from_limbs([4, 0, 0, 0]);
+pub(crate) const LIQUIDITY_OFFSET: U256 = U256::from_limbs([3, 0, 0, 0]);
+pub(crate) const TICKS_OFFSET: U256 = U256::from_limbs([4, 0, 0, 0]);
+pub(crate) const TICK_BITMAP_OFFSET: U256 = U256::from_limbs([5, 0, 0, 0]);
 /// The offsets of a tick's fee growth outside of token 0 and of token 1 from the slot of its info.
 const TICK_FEE_GROWTH_OUTSIDE0_OFFSET: U256 = U256::from_limbs([1, 0, 0, 0]);
 const TICK_FEE_GROWTH_OUTSIDE1_OFFSET: U256 = U256::from_limbs([2, 0, 0, 0]);
@@ -217,7 +217,7 @@ const TICK_FEE_GROWTH_OUTSIDE1_OFFSET: U256 = U256::from_limbs([2, 0, 0, 0]);
 const PROTOCOL_FEES_ACCRUED_SLOT: U256 = U256::from_limbs([1, 0, 0, 0]);
 
 /// The storage slot of `key` in a Solidity mapping at `slot`: `keccak256(abi.encode(key, slot))`.
-fn mapping_slot(key: impl alloy::sol_types::SolValue, slot: U256) -> U256 {
+pub(crate) fn mapping_slot(key: impl alloy::sol_types::SolValue, slot: U256) -> U256 {
     U256::from_be_bytes(keccak256(alloy::sol_types::SolValue::abi_encode(&(key, slot))).0)
 }
 
@@ -232,6 +232,10 @@ where
 
     fn needs_swap_fee_accrual(&self) -> bool {
         true
+    }
+
+    fn pool_manager(&self) -> Option<Address> {
+        Some(self.pool_manager)
     }
 
     fn before_swap(
@@ -321,9 +325,23 @@ where
     fn after_swap(
         &self,
         params: AfterSwapParameters,
-        overwrites: Option<HashMap<Address, HashMap<U256, U256>>>,
+        mut overwrites: Option<HashMap<Address, HashMap<U256, U256>>>,
         transient_storage: Option<HashMap<Address, HashMap<U256, U256>>>,
     ) -> Result<WithGasEstimate<AfterSwapDelta>, SimulationError> {
+        Ok(self
+            .after_swap_with_writes(params, &mut overwrites, transient_storage)?
+            .0)
+    }
+
+    fn after_swap_with_writes(
+        &self,
+        params: AfterSwapParameters,
+        overwrites: &mut Option<HashMap<Address, HashMap<U256, U256>>>,
+        transient_storage: Option<HashMap<Address, HashMap<U256, U256>>>,
+    ) -> Result<
+        (WithGasEstimate<AfterSwapDelta>, HashMap<Address, HashMap<U256, U256>>),
+        SimulationError,
+    > {
         let pending_overrides = self.pending_overrides.as_deref();
         let mut transient_storage_params = self.unlock_pool_manager();
         // What beforeSwap left holds the unlock flag too, so replacing the PoolManager map keeps
@@ -340,10 +358,11 @@ where
             })?,
             self.address,
         );
-        let mut overwrites =
-            over_pending_storage(pending_overrides, overwrites.unwrap_or_default());
+        let storage =
+            over_pending_storage(pending_overrides, overwrites.take().unwrap_or_default());
+        let overwrites = overwrites.insert(storage);
         self.store_pool_state_after_swap(
-            &mut overwrites,
+            overwrites,
             keccak256(alloy::sol_types::SolValue::abi_encode(&pool_key)),
             &params,
         )?;
@@ -363,7 +382,7 @@ where
         let res = self.contract.call(
             selector,
             args,
-            Some(overwrites),
+            Some(overwrites.clone()),
             Some(self.pool_manager),
             U256::from(0u64),
             Some(transient_storage_params),
@@ -375,12 +394,21 @@ where
             SimulationError::FatalError(format!("Failed to decode before swap return value: {e:?}"))
         })?;
 
-        Ok(WithGasEstimate {
-            gas_estimate: res.simulation_result.gas_used,
-            result: I128::try_from(decoded.delta).map_err(|e| {
-                SimulationError::FatalError(format!("Failed to convert delta: {e:?}"))
-            })?,
-        })
+        let writes = res
+            .simulation_result
+            .state_updates
+            .into_iter()
+            .filter_map(|(address, update)| Some((address, update.storage?)))
+            .collect();
+        Ok((
+            WithGasEstimate {
+                gas_estimate: res.simulation_result.gas_used,
+                result: I128::try_from(decoded.delta).map_err(|e| {
+                    SimulationError::FatalError(format!("Failed to convert delta: {e:?}"))
+                })?,
+            },
+            writes,
+        ))
     }
 
     fn fee(&self, _context: &UniswapV4State, _params: SwapParams) -> Result<f64, SimulationError> {

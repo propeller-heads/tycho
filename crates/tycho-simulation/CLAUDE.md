@@ -286,7 +286,8 @@ hooked pool prices from its hook's storage. It sets them only on pools whose pro
 the extractor's key in `pending_deltas`, so the extractor's indexer must emit the writes to every
 account those pools read. Without this rule, a write to a token contract linked to Curve, V4 hooks
 and Fluid pools would make the decoder rebuild every Fluid pool from confirmed state, one EVM call
-per pool. Another extractor's override set would also replace a V4 pool's own.
+per pool. Another extractor's override set would also replace a V4 pool's own. A V4 quote also
+sets `PendingOverrides` on the state it returns, holding the storage that its hook calls left.
 
 ## Features
 
