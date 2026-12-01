@@ -2175,8 +2175,8 @@ fn test_single_encoding_strategy_slipstreams() {
         static_attributes,
         ..Default::default()
     };
-    let token_in = Bytes::from("0x4200000000000000000000000000000000000006");
-    let token_out = Bytes::from("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
+    let token_in = weth_on_base();
+    let token_out = usdc_on_base();
     let swap = Swap::new(
         slipstreams_pool,
         default_token(token_in.clone()),
@@ -2230,8 +2230,8 @@ fn test_single_encoding_strategy_aero_cl() {
         )]),
         ..Default::default()
     };
-    let weth = Bytes::from("0x4200000000000000000000000000000000000006");
-    let cbbtc = Bytes::from("0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf");
+    let weth = weth_on_base();
+    let cbbtc = cbbtc_on_base();
     let swap =
         Swap::new(pool, default_token(weth.clone()), default_token(cbbtc.clone()), BigUint::ZERO);
 
@@ -2290,9 +2290,9 @@ fn test_sequential_encoding_strategy_aero_cl() {
         )]),
         ..Default::default()
     };
-    let weth = Bytes::from("0x4200000000000000000000000000000000000006");
-    let usdc = Bytes::from("0x833589fcd6edb6e08f4c7c32d4f71b54bda02913");
-    let cbbtc = Bytes::from("0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf");
+    let weth = weth_on_base();
+    let usdc = usdc_on_base();
+    let cbbtc = cbbtc_on_base();
     let swap1 = Swap::new(
         weth_usdc_pool,
         default_token(weth.clone()),
@@ -2352,8 +2352,8 @@ fn test_sequential_encoding_strategy_slipstreams() {
         )]),
         ..Default::default()
     };
-    let weth = Bytes::from("0x4200000000000000000000000000000000000006");
-    let usdc = Bytes::from("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
+    let weth = weth_on_base();
+    let usdc = usdc_on_base();
     let swap1 = Swap::new(
         slipstreams_weth_usdc_pool,
         default_token(weth.clone()),
@@ -2369,7 +2369,7 @@ fn test_sequential_encoding_strategy_slipstreams() {
         )]),
         ..Default::default()
     };
-    let btc = Bytes::from("0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf");
+    let btc = cbbtc_on_base();
     let swap2 = Swap::new(
         slipstreams_cbbtc_usdc_pool,
         default_token(usdc),
@@ -2533,8 +2533,8 @@ fn test_single_encoding_strategy_aero_basic() {
         protocol_system: String::from("aero_basic"),
         ..Default::default()
     };
-    let weth = Bytes::from("0x4200000000000000000000000000000000000006");
-    let usdc = Bytes::from("0x833589fcd6edb6e08f4c7c32d4f71b54bda02913");
+    let weth = weth_on_base();
+    let usdc = usdc_on_base();
     let swap = Swap::new(
         weth_usdc_pool,
         default_token(weth.clone()),
@@ -2590,8 +2590,8 @@ fn test_sequential_encoding_strategy_aero_basic() {
         ..Default::default()
     };
     let dola = Bytes::from("0x4621b7a9c75199271f773ebd9a499dbd165c3191");
-    let usdc = Bytes::from("0x833589fcd6edb6e08f4c7c32d4f71b54bda02913");
-    let weth = Bytes::from("0x4200000000000000000000000000000000000006");
+    let usdc = usdc_on_base();
+    let weth = weth_on_base();
     let swap1 = Swap::new(
         dola_usdc_pool,
         default_token(dola.clone()),
@@ -3791,22 +3791,22 @@ fn test_single_encoding_strategy_metric() {
     // WETH -> USDC via Metric RFQ on Base (WETH/USDC pool 0x600668, MetricOmm interface).
     // Under the heartbeat model the pool relies on its on-chain price at the fork block, so no
     // signed oracle update is encoded.
-    let weth_base = Bytes::from_str("0x4200000000000000000000000000000000000006").unwrap();
-    let usdc_base = Bytes::from_str("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913").unwrap();
+    let weth = weth_on_base();
+    let usdc = usdc_on_base();
 
     let metric_component = ProtocolComponent {
         id: String::from("0x600668566fc5E9d471A1A235937221e39aC0ed04"),
         protocol_system: String::from("rfq:metric"),
         // Token order must match the pool's token0/token1 so the encoder can
         // derive the swap direction (WETH = token0, USDC = token1).
-        tokens: vec![weth_base.clone(), usdc_base.clone()],
+        tokens: vec![weth.clone(), usdc.clone()],
         ..Default::default()
     };
 
     let swap = Swap::new(
         metric_component,
-        default_token(weth_base.clone()),
-        default_token(usdc_base.clone()),
+        default_token(weth.clone()),
+        default_token(usdc.clone()),
         BigUint::ZERO,
     );
 
@@ -3815,8 +3815,8 @@ fn test_single_encoding_strategy_metric() {
     let solution = Solution::new(
         Bytes::from_str("0xcd09f75E2BF2A4d11F3AB23f1389FcC1621c0cc2").unwrap(),
         Bytes::from_str("0xcd09f75E2BF2A4d11F3AB23f1389FcC1621c0cc2").unwrap(),
-        weth_base,
-        usdc_base,
+        weth,
+        usdc,
         // 1 WETH, well within the pool's USDC-side inventory at the fork block.
         BigUint::from_str("1_000000000000000000").unwrap(),
         BigUint::from_str("1000").unwrap(),
@@ -4524,7 +4524,7 @@ fn test_sequential_encoding_strategy_sky() {
 
 /// Writes the calldata of `swaps`, encoded as one route on Base for Bob, under `name`. The route
 /// sells `amount` of the first swap's input for the last swap's output, with a minimum of 1.
-fn write_base_route(name: &str, amount: u64, swaps: Vec<Swap>) {
+fn write_route_on_base(name: &str, amount: u64, swaps: Vec<Swap>) {
     let token_in = swaps[0].token_in().address.clone();
     let token_out = swaps
         .last()
@@ -4561,15 +4561,15 @@ fn write_base_route(name: &str, amount: u64, swaps: Vec<Swap>) {
     write_calldata_to_file(name, &encode(calldata));
 }
 
-fn base_weth() -> Bytes {
+fn weth_on_base() -> Bytes {
     Bytes::from("0x4200000000000000000000000000000000000006")
 }
 
-fn base_usdc() -> Bytes {
+fn usdc_on_base() -> Bytes {
     Bytes::from("0x833589fcd6edb6e08f4c7c32d4f71b54bda02913")
 }
 
-fn base_cbbtc() -> Bytes {
+fn cbbtc_on_base() -> Bytes {
     Bytes::from("0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf")
 }
 
@@ -4580,7 +4580,7 @@ fn baibai_swap(base: Bytes, token_in: Bytes, token_out: Bytes) -> Swap {
             protocol_system: "pamm:baibai".into(),
             static_attributes: HashMap::from([
                 ("base".into(), base),
-                ("quote".into(), base_usdc()),
+                ("quote".into(), usdc_on_base()),
             ]),
             ..Default::default()
         },
@@ -4592,31 +4592,31 @@ fn baibai_swap(base: Bytes, token_in: Bytes, token_out: Bytes) -> Swap {
 
 #[test]
 fn test_single_encoding_strategy_baibai_sell_base() {
-    write_base_route(
+    write_route_on_base(
         "test_single_encoding_strategy_baibai_sell_base",
         10_000_000_000_000_000,
-        vec![baibai_swap(base_weth(), base_weth(), base_usdc())],
+        vec![baibai_swap(weth_on_base(), weth_on_base(), usdc_on_base())],
     );
 }
 
 #[test]
 fn test_single_encoding_strategy_baibai_buy_base() {
-    write_base_route(
+    write_route_on_base(
         "test_single_encoding_strategy_baibai_buy_base",
         10_000_000,
-        vec![baibai_swap(base_weth(), base_usdc(), base_weth())],
+        vec![baibai_swap(weth_on_base(), usdc_on_base(), weth_on_base())],
     );
 }
 
 #[test]
 fn test_sequential_encoding_strategy_baibai() {
     // WETH -> (BaiBai WETH pair) -> USDC -> (BaiBai cbBTC pair) -> cbBTC
-    write_base_route(
+    write_route_on_base(
         "test_sequential_encoding_strategy_baibai",
         10_000_000_000_000_000,
         vec![
-            baibai_swap(base_weth(), base_weth(), base_usdc()),
-            baibai_swap(base_cbbtc(), base_usdc(), base_cbbtc()),
+            baibai_swap(weth_on_base(), weth_on_base(), usdc_on_base()),
+            baibai_swap(cbbtc_on_base(), usdc_on_base(), cbbtc_on_base()),
         ],
     );
 }
@@ -4648,57 +4648,57 @@ fn hanji_swap(orderbook: &str, base_token: Bytes, quote_token: Bytes, sell_base:
 
 #[test]
 fn test_single_encoding_strategy_hanji_sell_eth() {
-    write_base_route(
+    write_route_on_base(
         "test_single_encoding_strategy_hanji_sell_eth",
         1_000_000_000_000_000_000,
-        vec![hanji_swap(HANJI_ETH_USDC, eth(), base_usdc(), true)],
+        vec![hanji_swap(HANJI_ETH_USDC, eth(), usdc_on_base(), true)],
     );
 }
 
 #[test]
 fn test_single_encoding_strategy_hanji_buy_eth() {
-    write_base_route(
+    write_route_on_base(
         "test_single_encoding_strategy_hanji_buy_eth",
         1_000_000_000,
-        vec![hanji_swap(HANJI_ETH_USDC, eth(), base_usdc(), false)],
+        vec![hanji_swap(HANJI_ETH_USDC, eth(), usdc_on_base(), false)],
     );
 }
 
 #[test]
 fn test_single_encoding_strategy_hanji_sell_cbbtc() {
-    write_base_route(
+    write_route_on_base(
         "test_single_encoding_strategy_hanji_sell_cbbtc",
         1_000_000,
-        vec![hanji_swap(HANJI_CBBTC_USDC, base_cbbtc(), base_usdc(), true)],
+        vec![hanji_swap(HANJI_CBBTC_USDC, cbbtc_on_base(), usdc_on_base(), true)],
     );
 }
 
 #[test]
 fn test_single_encoding_strategy_hanji_buy_cbbtc() {
-    write_base_route(
+    write_route_on_base(
         "test_single_encoding_strategy_hanji_buy_cbbtc",
         1_000_000_000,
-        vec![hanji_swap(HANJI_CBBTC_USDC, base_cbbtc(), base_usdc(), false)],
+        vec![hanji_swap(HANJI_CBBTC_USDC, cbbtc_on_base(), usdc_on_base(), false)],
     );
 }
 
 /// cbBTC/ETH has native ETH as its quote: selling cbBTC pays out native ETH.
 #[test]
 fn test_single_encoding_strategy_hanji_sell_cbbtc_for_eth() {
-    write_base_route(
+    write_route_on_base(
         "test_single_encoding_strategy_hanji_sell_cbbtc_for_eth",
         1_000_000,
-        vec![hanji_swap(HANJI_CBBTC_ETH, base_cbbtc(), eth(), true)],
+        vec![hanji_swap(HANJI_CBBTC_ETH, cbbtc_on_base(), eth(), true)],
     );
 }
 
 /// Buying cbBTC with native ETH sends it as `msg.value`.
 #[test]
 fn test_single_encoding_strategy_hanji_buy_cbbtc_with_eth() {
-    write_base_route(
+    write_route_on_base(
         "test_single_encoding_strategy_hanji_buy_cbbtc_with_eth",
         100_000_000_000_000_000,
-        vec![hanji_swap(HANJI_CBBTC_ETH, base_cbbtc(), eth(), false)],
+        vec![hanji_swap(HANJI_CBBTC_ETH, cbbtc_on_base(), eth(), false)],
     );
 }
 
@@ -4706,12 +4706,12 @@ fn test_single_encoding_strategy_hanji_buy_cbbtc_with_eth() {
 /// the first hop's output at the router, which it approves to the second orderbook.
 #[test]
 fn test_sequential_encoding_strategy_hanji() {
-    write_base_route(
+    write_route_on_base(
         "test_sequential_encoding_strategy_hanji",
         1_000_000_000_000_000_000,
         vec![
-            hanji_swap(HANJI_ETH_USDC, eth(), base_usdc(), true),
-            hanji_swap(HANJI_CBBTC_USDC, base_cbbtc(), base_usdc(), false),
+            hanji_swap(HANJI_ETH_USDC, eth(), usdc_on_base(), true),
+            hanji_swap(HANJI_CBBTC_USDC, cbbtc_on_base(), usdc_on_base(), false),
         ],
     );
 }
@@ -4736,7 +4736,7 @@ fn test_single_encoding_strategy_pancakeswap_infinity_bin_eth_in() {
     //
     // Native input settles by value in the Vault callback. The Forge test runs a USDC -> ETH leg
     // first, since only the USDC it leaves in the pool lets ETH -> USDC fill at the fork block.
-    let base_usdc = Bytes::from("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
+    let usdc = usdc_on_base();
 
     // Live Base ETH/USDC Bin pool: LP fee 201, bin step 10.
     let swap = Swap::new(
@@ -4747,7 +4747,7 @@ fn test_single_encoding_strategy_pancakeswap_infinity_bin_eth_in() {
             ..Default::default()
         },
         default_token(eth()),
-        default_token(base_usdc.clone()),
+        default_token(usdc.clone()),
         BigUint::ZERO,
     );
 
@@ -4757,7 +4757,7 @@ fn test_single_encoding_strategy_pancakeswap_infinity_bin_eth_in() {
         bob_address(),
         bob_address(),
         eth(),
-        base_usdc,
+        usdc,
         BigUint::from(15_208_480_279_872u64),
         // The swap's output after the Forge test's first leg, so the replay must match it exactly.
         BigUint::from(49_999u64),
@@ -4798,8 +4798,8 @@ fn test_sequential_encoding_strategy_pancakeswap_infinity_cl_to_bin() {
     //
     // Two Infinity hops, so two vault locks back to back, ending in native ETH. The encoder
     // rebuilds each PoolKey from the static attributes; the component ids are not encoded.
-    let base_usdt = Bytes::from("0xfde4C96c8593536E31F229EA8f37b2ADa2699bb2");
-    let base_usdc = Bytes::from("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
+    let usdt = Bytes::from("0xfde4C96c8593536E31F229EA8f37b2ADa2699bb2");
+    let usdc = usdc_on_base();
 
     // Live Base USDC/USDT CL pool: LP fee 5, tick spacing 2.
     let cl_swap = Swap::new(
@@ -4809,8 +4809,8 @@ fn test_sequential_encoding_strategy_pancakeswap_infinity_cl_to_bin() {
             static_attributes: pancakeswap_infinity_attributes(5, 2),
             ..Default::default()
         },
-        default_token(base_usdt.clone()),
-        default_token(base_usdc.clone()),
+        default_token(usdt.clone()),
+        default_token(usdc.clone()),
         BigUint::ZERO,
     );
     // Live Base ETH/USDC Bin pool: LP fee 201, bin step 10.
@@ -4821,7 +4821,7 @@ fn test_sequential_encoding_strategy_pancakeswap_infinity_cl_to_bin() {
             static_attributes: pancakeswap_infinity_attributes(201, 10),
             ..Default::default()
         },
-        default_token(base_usdc),
+        default_token(usdc),
         default_token(eth()),
         BigUint::ZERO,
     );
@@ -4833,7 +4833,7 @@ fn test_sequential_encoding_strategy_pancakeswap_infinity_cl_to_bin() {
     let solution = Solution::new(
         alice_address(),
         bob_address(),
-        base_usdt,
+        usdt,
         eth(),
         BigUint::from(100_000u64),
         // The route's output at the Forge test's fork block, so the replay must match it exactly.
