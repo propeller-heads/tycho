@@ -931,3 +931,115 @@ fn subsidizing_inner(params: &Params, swap_index: u8) -> Result<Executor, Error>
             .filter(|executor| *executor != Executor::TychoSubsidizing),
     )?)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{log::NopLog, params::ParamsInner};
+
+    const ROUNDS_DOWN: ParamKey = ParamKey::SwapIndexed {
+        prefix: "IHanjiOrderbook.getConfig() scaling rounds the input down",
+        swap_index: 0,
+    };
+
+    /// The params of one Hanji swap on `orderbook` from `token_in` to `token_out`.
+    fn hanji_params(orderbook: Address, token_in: Address, token_out: Address) -> ParamsInner {
+        let mut params = ParamsInner::default();
+        params
+            .insert(ParamKey::ProtocolData { swap_index: 0, start: 0, end: 20 }, orderbook.into());
+        params
+            .insert(ParamKey::ProtocolData { swap_index: 0, start: 20, end: 40 }, token_in.into());
+        params
+            .insert(ParamKey::ProtocolData { swap_index: 0, start: 40, end: 60 }, token_out.into());
+        params
+    }
+
+    fn swap(params: ParamsInner, amount: i64) -> Result<State, Error> {
+        let mut state = State::default();
+        Executor::Hanji.swap(
+            &Params::from(params),
+            &mut state,
+            &mut Vault::default(),
+            &mut NopLog,
+            amount,
+            Address::Router,
+            0,
+        )?;
+        Ok(state)
+    }
+
+    #[test]
+    fn test_hanji_transfer_data_native_input() {
+        let params = hanji_params(Address::SenderControlled, Address::NativeETH, Address::WETH);
+
+        let data = Executor::Hanji
+            .get_transfer_data(&Params::from(params), &mut State::default(), 0)
+            .unwrap();
+
+        assert_eq!(data.transfer_type, TransferType::TransferNativeInExecutor);
+        assert_eq!(data.receiver, Address::SenderControlled);
+        assert_eq!((data.token_in, data.token_out), (Address::NativeETH, Address::WETH));
+        assert!(data.output_to_router);
+    }
+
+    #[test]
+    fn test_hanji_transfer_data_erc20_input() {
+        let params = hanji_params(Address::SenderControlled, Address::WETH, Address::NativeETH);
+
+        let data = Executor::Hanji
+            .get_transfer_data(&Params::from(params), &mut State::default(), 0)
+            .unwrap();
+
+        assert_eq!(data.transfer_type, TransferType::ProtocolWillDebit);
+        assert_eq!(data.receiver, Address::SenderControlled);
+        assert!(data.output_to_router);
+    }
+
+    /// A native input is sent to the orderbook whole, or rounded down to whole units, which
+    /// leaves the remainder at the router.
+    #[test]
+    fn test_hanji_swap_native_input() {
+        for (rounded_down, sent) in [(false, 1000), (true, 999)] {
+            let mut params =
+                hanji_params(Address::SenderControlled, Address::NativeETH, Address::WETH);
+            params.insert(ROUNDS_DOWN, rounded_down.into());
+
+            let state = swap(params, 1000).unwrap();
+
+            assert_eq!(
+                state
+                    .eth_balances()
+                    .get(&Address::Router),
+                Some(&-sent),
+                "{rounded_down}"
+            );
+            assert_eq!(
+                state
+                    .eth_balances()
+                    .get(&Address::SenderControlled),
+                Some(&sent),
+                "{rounded_down}"
+            );
+        }
+    }
+
+    /// An ERC20 input is pulled by the orderbook through the transfer data, so the swap itself
+    /// moves nothing and asks nothing about rounding.
+    #[test]
+    fn test_hanji_swap_erc20_input() {
+        let params = hanji_params(Address::SenderControlled, Address::WETH, Address::NativeETH);
+
+        let state = swap(params, 1000).unwrap();
+
+        assert!(state.eth_balances().is_empty());
+    }
+
+    #[test]
+    fn test_hanji_orderbook_not_sender_controlled() {
+        let params = hanji_params(Address::Router, Address::NativeETH, Address::WETH);
+
+        let result = swap(params, 1000);
+
+        assert!(matches!(result, Err(Error::Ignore { .. })), "{result:?}");
+    }
+}
