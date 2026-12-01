@@ -1,3 +1,47 @@
+## [0.546.4](https://github.com/propeller-heads/tycho/compare/0.546.3...0.546.4) (2026-12-01)
+
+
+### Bug Fixes
+
+* **erc4626:** estimate swap gas per vault ([4faade7](https://github.com/propeller-heads/tycho/commit/4faade713108505e98dfda7c7436080fe5161e9e))
+* **erc4626:** read the redeem limit from maxRedeem ([602d7ae](https://github.com/propeller-heads/tycho/commit/602d7ae0be1d91638c0f4b4910eb18e50f8c02fb))
+* **erc4626:** refuse quotes above maxDeposit and maxRedeem ([ac5c498](https://github.com/propeller-heads/tycho/commit/ac5c49809bd52e0422e1dc0bbaaa90410f637b37))
+
+## [0.546.3](https://github.com/propeller-heads/tycho/compare/0.546.2...0.546.3) (2026-12-01)
+
+
+### Bug Fixes
+
+* **integration-test:** count venue-wrapped StaleUpdate as stale quotes ([033bb43](https://github.com/propeller-heads/tycho/commit/033bb43d07ece6d573c98485b7b1288bf8407672))
+* **price-level-stream:** register venue 0xc72f21e1 with measured gas ([841a272](https://github.com/propeller-heads/tycho/commit/841a272512685523f85bf498894a980626532891))
+
+## [0.546.2](https://github.com/propeller-heads/tycho/compare/0.546.1...0.546.2) (2026-12-01)
+
+
+### Bug Fixes
+
+* **tycho-test:** keep test swaps' minAmountOut at least 1 wei ([0e945ca](https://github.com/propeller-heads/tycho/commit/0e945cae400cbc8f204dbf02f2c6d1fb31e75064))
+
+## [0.546.1](https://github.com/propeller-heads/tycho/compare/0.546.0...0.546.1) (2026-12-01)
+
+
+### Bug Fixes
+
+* **liquorice:** estimate settlement gas at 700k ([53b13ae](https://github.com/propeller-heads/tycho/commit/53b13ae2865cc4bfd3d58e02852c91d262951de6))
+
+## [0.546.0](https://github.com/propeller-heads/tycho/compare/0.545.1...0.546.0) (2026-11-30)
+
+
+### Features
+
+* **execution:** add KipseliExecutor for Kipseli PropAMM ([a9c2a37](https://github.com/propeller-heads/tycho/commit/a9c2a371142b341d4204e7a011e2725a182f0cab))
+
+
+### Bug Fixes
+
+* **execution:** keep pamm:kipseli as Kipseli's protocol system ([52491c5](https://github.com/propeller-heads/tycho/commit/52491c53a9305dd630890bde9228138f74b5a390))
+* **execution:** keep the default registry building with KipseliExecutor ([0fb47ff](https://github.com/propeller-heads/tycho/commit/0fb47ffc78fc87f52f7dad76edcb7e7bc1f7c0a3))
+
 ## [0.545.1](https://github.com/propeller-heads/tycho/compare/0.545.0...0.545.1) (2026-11-30)
 
 

@@ -202,8 +202,18 @@ pub fn create_solution(
     )
 }
 
-/// A one-swap solution whose minimum output is 80% of `quote`, with `router_expected` as the
-/// router's `expectedAmountOut`, or `quote` without it.
+/// The minimum output of a test swap: 80% of `quote`, and at least 1 wei.
+///
+/// These tests check whether the swap executes; the execution slippage is measured separately, so
+/// the bound is loose. The router rejects a zero `minAmountOut`, which 80% of a 1-wei quote rounds
+/// down to.
+pub fn min_amount_out(quote: &BigUint) -> BigUint {
+    let floor = quote * 8000u32 / 10_000u32;
+    floor.max(BigUint::from(1u32))
+}
+
+/// A one-swap solution whose minimum output is [`min_amount_out`] of `quote`, with
+/// `router_expected` as the router's `expectedAmountOut`, or `quote` without it.
 #[expect(
     clippy::too_many_arguments,
     reason = "each argument is an independent input of one swap encoding"
@@ -231,9 +241,7 @@ fn solution(
         swap
     };
 
-    // The widest tolerance the router accepts (20% below the quote) — these tests care about
-    // whether the swap executes, not about a tight slippage bound.
-    let min_amount_out = &quote * BigUint::from(8000u64) / BigUint::from(10_000u64);
+    let min_amount_out = min_amount_out(&quote);
 
     Ok(Solution::new(
         user_address.clone(),
@@ -851,6 +859,18 @@ mod tests {
             block_number: Some(1),
             block_timestamp: Some(12),
             built_at_ns: 0,
+        }
+    }
+
+    /// The minimum output is 80% of the quote, rounded down, and never below 1 wei.
+    #[test]
+    fn test_min_amount_out_is_80_percent_of_the_quote_and_at_least_one_wei() {
+        for (quote, expected) in [(1u32, 1u32), (2, 1), (4, 3), (5, 4), (1_000_000, 800_000)] {
+            assert_eq!(
+                min_amount_out(&BigUint::from(quote)),
+                BigUint::from(expected),
+                "quote {quote}"
+            );
         }
     }
 
