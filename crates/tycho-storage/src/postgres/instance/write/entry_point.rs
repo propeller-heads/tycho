@@ -369,8 +369,8 @@ impl PostgresGatewayNew {
 ///
 /// `NotFound` for the first external id that has no entry point in the instance. An external id
 /// alone is not a key: the key is (external id, target, signature). So `Unexpected` when one
-/// external id names two entry points of the instance. The lookup before the instance tables
-/// picked one of them.
+/// external id names two entry points of the instance, because the id of either one can be the
+/// wrong one.
 async fn entry_point_ids(
     instance: InstanceId,
     external_ids: &[&str],
