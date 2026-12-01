@@ -1,11 +1,11 @@
 # Off-Chain Priced Venues
 
-Some venues price off the chain. Instead of pool state Tycho reads from the chain and simulates against, they publish a complete **book** — the price levels they will trade at — over a WebSocket or an API, and republish it whenever it changes. Tycho streams those books, simulates against them, and executes them as part of multi-protocol swaps. Their components carry the `rfq:` protocol systems in the table below.
+Some venues price off the chain. Instead of pool state Tycho reads from the chain and simulates against, they publish a complete **book** — the price levels they will trade at — over a WebSocket or an API, and republish it whenever it changes. Tycho streams those books, simulates against them, and executes them as part of multi-protocol swaps. Their components carry the protocol systems in the table below.
 
 Two kinds share that shape, and the difference shows at execution:
 
 * **RFQ market makers** — Bebop, Hashflow, Liquorice and Native. The streamed book prices **indicatively**, for simulation; at encoding time the maker signs a **binding** quote, firm for a few seconds, and may decline the trade.
-* **Off-chain-priced pAMMs** — Metric. The book prices a pool you execute against directly: there is no quote to request and nothing to sign.
+* **Off-chain-priced pAMMs** — Metric and Hanji. The book prices a pool you execute against directly: there is no quote to request and nothing to sign. Hanji's feed reads its books from Base over JSON-RPC rather than from a venue API.
 
 | Protocol    | Kind | Simulation Time | Credentials | Chains                                            | Protocol system  |
 |-------------|------|-----------------|-------------|---------------------------------------------------|------------------|
@@ -14,6 +14,7 @@ Two kinds share that shape, and the difference shows at execution:
 | `liquorice` | RFQ  | 0.4 µs          | Required    | Ethereum, Arbitrum                                | `rfq:liquorice`  |
 | `native`    | RFQ  | 0.4 µs          | Required    | Ethereum, Base, Arbitrum, BSC, Robinhood          | `rfq:native`     |
 | `metric`    | pAMM | -               | Required    | Ethereum, BSC, Polygon, Base, Arbitrum, Robinhood | `rfq:metric`     |
+| `hanji`     | pAMM | -               | None        | Base                                              | `pamm:hanji`     |
 
 A feed runs wherever its venue prices, which is what the table lists. Settling a swap against one additionally needs a Tycho executor for that venue on that chain; `config/executor_addresses.json` in tycho-execution lists the deployments.
 
@@ -310,17 +311,15 @@ These values were measured on Base at block 53,545,000. The venue owner can chan
 {% endhint %}
 
 {% hint style="warning" %}
-**Hanji: books depend on the caller**
+**Hanji: what to expect**
 
-A Hanji orderbook fills the transaction's sender, and any contract it whitelists, against a narrower book than any other contract. At Base block 61,693,481 the other contracts' best bid sat 2 bps under the narrow book's on ETH/USDC and cbBTC/USDC, and 6 bps under on cbBTC/ETH. `FastQuoterHelper`, which Hanji's documentation points aggregators to, reports only the narrow book. Hanji whitelisted Tycho's router on every Base market on 2026-11-26. Hanji's feed reads both books and whether the taker is whitelisted, and publishes the one the orderbook fills the taker against. The taker defaults to Tycho's router on Base. Set `HanjiFeedBuilder::taker` when your swaps reach Hanji through another contract.
+`HanjiFeedBuilder` takes a Base RPC URL and needs no credentials. Keep these in mind when you route through Hanji:
 
-Hanji's quoters place their orders inside each swap, so a swap costs far more gas than a pool swap. Hanji's documentation quotes about 90k gas, which is the order match alone; the quoter computing, placing and removing its orders costs most of the rest. Tycho charges 1.10M to 1.57M for the first price level, by market, plus 0.30M for each further level: 5% to 14% over the most it measured on Base at block 61,693,481.
-
-Hanji quotes empty books about 3 seconds after its keepers last pushed a price (measured at block 61,595,000). The feed withdraws a book at most about 3.5 seconds after its block's timestamp, plus the two requests it takes to read it from the node. The orderbook does not revert when its book cannot fill your input, so the executor does: a sell must fill every share, and a buy must leave unspent less than two shares' cost at the fill's average price. This also refuses a route that lands after the book went empty. Within that, the orderbook fills whole shares, and what it does not spend stays in the router, where you lose it. That is less than one share of a sell's input (0.0001 ETH on ETH/USDC), and less than two shares' cost of a buy's (0.0002 ETH's worth of USDC on ETH/USDC).
-
-Hanji's contracts are upgradeable, and Hanji adjusts their on-chain quoting logic from time to time. The feed pins what Tycho measured the fills against: the implementation each market's orderbook and CLOB ran, that of the LPManager holding the quoters' shared inventory, and the two quoters every market names. It reads the implementations on every poll and withholds a market that runs anything else, and every market while the LPManager does, until Tycho has checked the change and updated the pins.
-
-The ETH/USDC, cbBTC/USDC and cbBTC/ETH markets share one inventory, and after every fill Hanji re-prices all three books, worse for a second fill that takes the same token out. On a fork of Base block 61,711,413, a second hop selling for USDC filled about 0.75 bps lower per $1k of USDC the first hop took (10.8 bps after $18k). The simulation leaves the side a swap walked empty, so a route cannot use one market twice in the same direction. It does not model the re-pricing of the other two markets: give a route through two of them that takes the same token out of both a slippage tolerance that covers it.
+* **The book depends on the caller.** A Hanji orderbook fills the transaction's sender and the contracts it whitelists against a narrower book than other contracts, about 2 to 6 bps tighter. Hanji whitelists Tycho's router, and the feed publishes the book the orderbook fills the router against. If your swaps reach Hanji through another contract, set `HanjiFeedBuilder::taker` to it.
+* **A swap costs about a million gas or more.** Hanji's quoter computes and places its orders inside each swap. Hanji's documentation quotes about 90k, which covers the order match alone. Use the gas the simulation reports: it includes the quoter's work.
+* **Books go stale within seconds.** Hanji's books empty about 3 seconds after its keepers last pushed a price, and the feed withdraws them on that schedule. A swap that lands after the book emptied, or that the book cannot fill in full, reverts. The orderbook fills whole shares and leaves the rest of your input in the router, where you lose it: less than one share of a sell's input, and less than two shares' cost of a buy's.
+* **A market can disappear after an upgrade.** Hanji changes its contracts from time to time. The feed checks every poll that each market still runs the contracts Tycho measured, and stops publishing a market that does not until Tycho has checked the change.
+* **Three markets share one inventory.** After every fill, Hanji re-prices ETH/USDC, cbBTC/USDC and cbBTC/ETH, worse for a second fill that takes the same token out. The simulation stops a route from using one market twice in the same direction, but it does not model the effect on the other two. Give a route that takes the same token out of two of them a slippage tolerance that covers about 0.75 bps per $1k the first hop took.
 {% endhint %}
 
 ## pAMM Price Level Stream
