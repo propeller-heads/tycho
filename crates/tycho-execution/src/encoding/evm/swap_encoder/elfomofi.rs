@@ -11,6 +11,7 @@ use crate::encoding::{
         utils::biguint_to_u256,
     },
     models::{EncodingContext, Swap},
+    serde_primitives::biguint_string,
     swap_encoder::SwapEncoder,
 };
 
@@ -28,7 +29,9 @@ const BPS_DENOMINATOR: u32 = 10_000;
 ///
 /// The venue fills an input past its book at the book's capped output and keeps the whole input,
 /// so every swap carries a floor, priced for the swap's `estimated_amount_in` and scaled by the
-/// executor to the input that actually arrives.
+/// executor to the input that actually arrives, and the most input the book takes: what the
+/// swap's `protocol_state` reports in `get_limits`, or `estimated_amount_in` for a swap without a
+/// state. The executor reverts on an input above it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum ElfomofiFloor {
@@ -37,11 +40,12 @@ pub enum ElfomofiFloor {
     SlippageBps(u32),
     /// This output, as a decimal string. Must be positive and, when the swap carries its
     /// `protocol_state`, no more than the state quotes.
-    MinAmountOut(String),
+    MinAmountOut(#[serde(with = "biguint_string")] BigUint),
 }
 
-/// Encodes an ElFomoFi swap as tokenIn (20 bytes), tokenOut (20), the reference input (32) and
-/// the minimum output for it (32), matching `ElfomofiExecutor`.
+/// Encodes an ElFomoFi swap as tokenIn (20 bytes), tokenOut (20), the reference input (32), the
+/// minimum output for it (32) and the most input the book takes (32), matching
+/// `ElfomofiExecutor`.
 #[derive(Clone)]
 pub struct ElfomofiSwapEncoder {
     executor_address: Bytes,
@@ -76,12 +80,14 @@ impl SwapEncoder for ElfomofiSwapEncoder {
                 invalid(swap, "needs a positive estimated_amount_in to price its floor")
             })?;
         let floor = Self::floor(swap, &reference_in)?;
+        let max_amount_in = Self::max_amount_in(swap, &reference_in)?;
 
-        let mut data = Vec::with_capacity(104);
+        let mut data = Vec::with_capacity(136);
         data.extend_from_slice(&swap.token_in().address);
         data.extend_from_slice(&swap.token_out().address);
-        data.extend_from_slice(&biguint_to_u256(&reference_in).to_be_bytes::<32>());
-        data.extend_from_slice(&biguint_to_u256(&floor).to_be_bytes::<32>());
+        data.extend_from_slice(&word(swap, "estimated_amount_in", &reference_in)?);
+        data.extend_from_slice(&word(swap, "min_amount_out", &floor)?);
+        data.extend_from_slice(&word(swap, "book limit", &max_amount_in)?);
         Ok(data)
     }
 
@@ -151,15 +157,9 @@ impl ElfomofiSwapEncoder {
                 let denominator = BigUint::from(BPS_DENOMINATOR);
                 Ok((quote * kept + &denominator - 1u8) / denominator)
             }
-            ElfomofiFloor::MinAmountOut(amount) => {
-                let floor: BigUint = amount
-                    .parse()
-                    .map_err(|e| invalid(swap, format!("min_amount_out {amount}: {e}")))?;
-                if floor == BigUint::ZERO || floor.bits() > 256 {
-                    return Err(invalid(
-                        swap,
-                        format!("min_amount_out {floor} must be positive and fit in 256 bits"),
-                    ));
+            ElfomofiFloor::MinAmountOut(floor) => {
+                if floor == BigUint::ZERO {
+                    return Err(invalid(swap, "min_amount_out must be positive"));
                 }
                 if let Some(quote) = quote(swap, reference_in)? {
                     if floor > quote {
@@ -173,6 +173,32 @@ impl ElfomofiSwapEncoder {
             }
         }
     }
+
+    /// The most input the book takes in the swap's direction, as its `protocol_state` reports
+    /// it; `reference_in` without a state, since nothing then says the book takes more.
+    fn max_amount_in(swap: &Swap, reference_in: &BigUint) -> Result<BigUint, EncodingError> {
+        let Some(state) = swap.protocol_state() else {
+            return Ok(reference_in.clone());
+        };
+        let (max_in, _) = state
+            .get_limits(swap.token_in().address.clone(), swap.token_out().address.clone())
+            .map_err(|e| invalid(swap, format!("cannot read the book's limits: {e}")))?;
+        if max_in < *reference_in {
+            return Err(invalid(
+                swap,
+                format!("estimated_amount_in {reference_in} is past the book's limit {max_in}"),
+            ));
+        }
+        Ok(max_in)
+    }
+}
+
+/// `value` as a 32-byte big-endian word; fails when it does not fit in 256 bits.
+fn word(swap: &Swap, name: &str, value: &BigUint) -> Result<[u8; 32], EncodingError> {
+    if value.bits() > 256 {
+        return Err(invalid(swap, format!("{name} {value} does not fit in 256 bits")));
+    }
+    Ok(biguint_to_u256(value).to_be_bytes::<32>())
 }
 
 /// What the swap's `protocol_state` pays for `amount_in`; `None` without a state.
@@ -219,6 +245,8 @@ mod tests {
     const ONE_WETH: u64 = 1_000_000_000_000_000_000;
     /// What the mock book pays for one WETH: 3,000 USDC.
     const QUOTE: u64 = 3_000_000_000;
+    /// The most WETH the mock book takes.
+    const BOOK_LIMIT: u64 = 2 * ONE_WETH;
 
     fn component() -> ProtocolComponent {
         ProtocolComponent {
@@ -238,10 +266,29 @@ mod tests {
             BigUint::ZERO,
         )
         .with_estimated_amount_in(BigUint::from(ONE_WETH))
-        .with_protocol_state(Arc::new(MockRFQState {
-            level_amount_out: Some(BigUint::from(QUOTE)),
+        .with_protocol_state(Arc::new(book(Some(BigUint::from(QUOTE)))))
+    }
+
+    fn book(level_amount_out: Option<BigUint>) -> MockRFQState {
+        MockRFQState {
+            level_amount_out,
+            limits: Some((BigUint::from(BOOK_LIMIT), BigUint::from(2 * QUOTE))),
             ..Default::default()
-        }))
+        }
+    }
+
+    fn stateless_swap(estimated_amount_in: BigUint) -> Swap {
+        Swap::new(
+            component(),
+            default_token(Bytes::from(WETH)),
+            default_token(Bytes::from(USDC)),
+            BigUint::ZERO,
+        )
+        .with_estimated_amount_in(estimated_amount_in)
+    }
+
+    fn min_amount_out(amount: u64) -> ElfomofiFloor {
+        ElfomofiFloor::MinAmountOut(BigUint::from(amount))
     }
 
     fn weth_for_usdc() -> Swap {
@@ -269,7 +316,8 @@ mod tests {
     }
 
     /// The default floor is the quote less 50 bps, rounded up: 3,000 USDC less 15 is 2,985
-    /// (0xb1eb7c40). One WETH is 0x0de0b6b3a7640000.
+    /// (0xb1eb7c40). One WETH is 0x0de0b6b3a7640000, and the book's limit of two WETH
+    /// 0x1bc16d674ec80000.
     #[test]
     fn test_encode_elfomofi_default_slippage() {
         let encoded = encode(&weth_for_usdc()).unwrap();
@@ -280,8 +328,17 @@ mod tests {
             String::from("4200000000000000000000000000000000000006") +
                 "833589fcd6edb6e08f4c7c32d4f71b54bda02913" +
                 "0000000000000000000000000000000000000000000000000de0b6b3a7640000" +
-                "00000000000000000000000000000000000000000000000000000000b1eb7c40"
+                "00000000000000000000000000000000000000000000000000000000b1eb7c40" +
+                "0000000000000000000000000000000000000000000000001bc16d674ec80000"
         );
+    }
+
+    /// Empty `user_data` is no rule, as missing `user_data` is.
+    #[test]
+    fn test_encode_elfomofi_empty_user_data_takes_the_default() {
+        let swap = weth_for_usdc().with_user_data(Bytes::new());
+
+        assert_eq!(encode(&swap).unwrap(), encode(&weth_for_usdc()).unwrap());
     }
 
     /// 100 bps off 3,000 USDC is 2,970 (0xb1069a80).
@@ -291,57 +348,78 @@ mod tests {
 
         let encoded = encode(&swap).unwrap();
 
-        assert_eq!(hex::encode(&encoded[72..]), format!("{:064x}", 2_970_000_000u64));
+        assert_eq!(hex::encode(&encoded[72..104]), format!("{:064x}", 2_970_000_000u64));
     }
 
     /// A quote of 1 wei less 1 bp rounds up to 1, never to a floor of 0.
     #[test]
     fn test_encode_elfomofi_slippage_rounds_up() {
-        let swap = with_rule(weth_for_usdc(), &ElfomofiFloor::SlippageBps(1)).with_protocol_state(
-            Arc::new(MockRFQState {
-                level_amount_out: Some(BigUint::from(1u8)),
-                ..Default::default()
-            }),
-        );
+        let swap = with_rule(weth_for_usdc(), &ElfomofiFloor::SlippageBps(1))
+            .with_protocol_state(Arc::new(book(Some(BigUint::from(1u8)))));
 
         let encoded = encode(&swap).unwrap();
 
-        assert_eq!(hex::encode(&encoded[72..]), format!("{:064x}", 1));
+        assert_eq!(hex::encode(&encoded[72..104]), format!("{:064x}", 1));
     }
 
     #[test]
     fn test_encode_elfomofi_min_amount_out() {
-        let swap = with_rule(weth_for_usdc(), &ElfomofiFloor::MinAmountOut("2900000000".into()));
+        let swap = with_rule(weth_for_usdc(), &min_amount_out(2_900_000_000));
 
         let encoded = encode(&swap).unwrap();
 
-        assert_eq!(hex::encode(&encoded[72..]), format!("{:064x}", 2_900_000_000u64));
+        assert_eq!(hex::encode(&encoded[72..104]), format!("{:064x}", 2_900_000_000u64));
     }
 
-    /// A serialized swap loses its state, so `min_amount_out` is its only rule.
+    /// A serialized swap loses its state, so `min_amount_out` is its only rule, and nothing
+    /// says the book takes more than `estimated_amount_in`, which becomes the limit.
     #[test]
     fn test_encode_elfomofi_min_amount_out_without_state() {
-        let swap = Swap::new(
-            component(),
-            default_token(Bytes::from(WETH)),
-            default_token(Bytes::from(USDC)),
-            BigUint::ZERO,
-        )
-        .with_estimated_amount_in(BigUint::from(ONE_WETH));
-        let ruled = with_rule(swap.clone(), &ElfomofiFloor::MinAmountOut("2900000000".into()));
+        let swap = stateless_swap(BigUint::from(ONE_WETH));
+        let ruled = with_rule(swap.clone(), &min_amount_out(2_900_000_000));
 
-        assert!(encode(&ruled).is_ok());
+        let encoded = encode(&ruled).unwrap();
+
+        assert_eq!(hex::encode(&encoded[104..]), format!("{ONE_WETH:064x}"));
         assert!(reason(encode(&swap)).contains("min_amount_out"));
     }
 
+    #[test]
+    fn test_encode_elfomofi_refuses_estimate_past_the_book() {
+        let swap = weth_for_usdc().with_estimated_amount_in(BigUint::from(BOOK_LIMIT + 1));
+
+        assert!(reason(encode(&swap)).contains("past the book's limit 2000000000000000000"));
+    }
+
+    #[test]
+    fn test_encode_elfomofi_refuses_unreadable_limits() {
+        let swap = weth_for_usdc().with_protocol_state(Arc::new(MockRFQState {
+            level_amount_out: Some(BigUint::from(QUOTE)),
+            ..Default::default()
+        }));
+
+        assert!(reason(encode(&swap)).contains("cannot read the book's limits"));
+    }
+
+    #[test]
+    fn test_encode_elfomofi_refuses_unquotable_swap() {
+        let swap = weth_for_usdc().with_protocol_state(Arc::new(book(None)));
+
+        assert!(reason(encode(&swap)).contains("cannot quote 1000000000000000000"));
+    }
+
+    #[test]
+    fn test_encode_elfomofi_refuses_an_estimate_past_256_bits() {
+        let swap =
+            with_rule(stateless_swap(BigUint::from(1u8) << 256u32), &min_amount_out(2_900_000_000));
+
+        assert!(reason(encode(&swap)).contains("estimated_amount_in"));
+        assert!(reason(encode(&swap)).contains("does not fit in 256 bits"));
+    }
+
     #[rstest]
-    #[case::above_the_quote(ElfomofiFloor::MinAmountOut("3000000001".into()), "above the book's quote")]
-    #[case::zero(ElfomofiFloor::MinAmountOut("0".into()), "must be positive")]
-    #[case::not_a_number(ElfomofiFloor::MinAmountOut("lots".into()), "min_amount_out lots")]
-    #[case::past_256_bits(
-        ElfomofiFloor::MinAmountOut(format!("{}", BigUint::from(1u8) << 256u32)),
-        "fit in 256 bits"
-    )]
+    #[case::above_the_quote(min_amount_out(QUOTE + 1), "above the book's quote")]
+    #[case::zero(min_amount_out(0), "must be positive")]
     #[case::whole_slippage(ElfomofiFloor::SlippageBps(10_000), "must be below")]
     fn test_encode_elfomofi_refuses_floor(#[case] rule: ElfomofiFloor, #[case] expected: &str) {
         let swap = with_rule(weth_for_usdc(), &rule);
@@ -352,9 +430,12 @@ mod tests {
         assert!(reason.contains("elfomofi-weth-usdc"), "{reason}");
     }
 
-    #[test]
-    fn test_encode_elfomofi_refuses_unknown_user_data() {
-        let swap = weth_for_usdc().with_user_data(Bytes::from(br#"{"floor":1}"#.to_vec()));
+    #[rstest]
+    #[case::unknown_rule(br#"{"floor":1}"#)]
+    #[case::not_a_number(br#"{"min_amount_out":"lots"}"#)]
+    #[case::not_a_string(br#"{"min_amount_out":5}"#)]
+    fn test_encode_elfomofi_refuses_unknown_user_data(#[case] user_data: &[u8]) {
+        let swap = weth_for_usdc().with_user_data(Bytes::from(user_data.to_vec()));
 
         assert!(reason(encode(&swap)).contains("not an ElFomoFi floor rule"));
     }
@@ -376,12 +457,19 @@ mod tests {
     #[case::other_chain(ProtocolComponent { chain: Chain::Bsc, ..component() }, WETH, USDC, "is on bsc")]
     #[case::token_outside_the_pair(component(), WETH, OTHER, "does not trade")]
     #[case::same_token(component(), WETH, WETH, "for itself")]
-    #[case::native_token(
+    #[case::zero_address(
         component(),
         "0x0000000000000000000000000000000000000000",
         USDC,
         "not an ERC20"
     )]
+    #[case::router_eth_marker(
+        component(),
+        "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE",
+        USDC,
+        "not an ERC20"
+    )]
+    #[case::not_an_address(component(), "0x4200", USDC, "not an ERC20")]
     fn test_encode_elfomofi_refuses_swap(
         #[case] component: ProtocolComponent,
         #[case] token_in: &str,
@@ -404,9 +492,10 @@ mod tests {
             serde_json::to_string(&ElfomofiFloor::SlippageBps(30)).unwrap(),
             r#"{"slippage_bps":30}"#
         );
+        assert_eq!(serde_json::to_string(&min_amount_out(5)).unwrap(), r#"{"min_amount_out":"5"}"#);
         assert_eq!(
-            serde_json::to_string(&ElfomofiFloor::MinAmountOut("5".into())).unwrap(),
-            r#"{"min_amount_out":"5"}"#
+            serde_json::from_str::<ElfomofiFloor>(r#"{"min_amount_out":"5"}"#).unwrap(),
+            min_amount_out(5)
         );
     }
 }

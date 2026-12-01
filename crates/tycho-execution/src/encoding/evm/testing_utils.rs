@@ -34,6 +34,9 @@ pub struct MockRFQState {
     /// `get_amount_out` fail.
     #[serde(default)]
     pub level_amount_out: Option<BigUint>,
+    /// What `get_limits` returns. `None` makes `get_limits` fail.
+    #[serde(default)]
+    pub limits: Option<(BigUint, BigUint)>,
     /// How long `request_signed_quote` waits before it answers, like a network round trip.
     #[serde(default)]
     pub delay: Duration,
@@ -79,7 +82,9 @@ impl ProtocolSim for MockRFQState {
         _sell_token: Bytes,
         _buy_token: Bytes,
     ) -> Result<(BigUint, BigUint), SimulationError> {
-        panic!("MockRFQState does not implement fee")
+        self.limits
+            .clone()
+            .ok_or_else(|| SimulationError::FatalError("MockRFQState has no limits".to_string()))
     }
 
     fn delta_transition(
@@ -154,6 +159,7 @@ pub fn recording_bebop_swap(
         quote_amount_in: None,
         quote_amount_out: BigUint::from(1_000u64),
         level_amount_out: None,
+        limits: None,
         quote_data: HashMap::from([
             ("calldata".to_string(), Bytes::from(vec![0x12, 0x34])),
             ("partial_fill_offset".to_string(), Bytes::from(12u64.to_be_bytes().to_vec())),

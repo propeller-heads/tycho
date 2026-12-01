@@ -4530,7 +4530,7 @@ fn test_single_encoding_strategy_elfomofi() {
     let weth = Bytes::from("0x4200000000000000000000000000000000000006");
     let usdc = Bytes::from("0x833589fcd6edb6e08f4c7c32d4f71b54bda02913");
     let amount_in = BigUint::from(100_000_000_000_000_000u64);
-    let floor = ElfomofiFloor::MinAmountOut("166000000".to_string());
+    let floor = ElfomofiFloor::MinAmountOut(BigUint::from(166_000_000u64));
     let swap = Swap::new(
         ProtocolComponent {
             protocol_system: "pamm:elfomofi".into(),
@@ -4583,25 +4583,24 @@ fn test_sequential_encoding_strategy_elfomofi() {
     let cbbtc = Bytes::from("0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf");
     let usdc = Bytes::from("0x833589fcd6edb6e08f4c7c32d4f71b54bda02913");
     let weth = Bytes::from("0x4200000000000000000000000000000000000006");
-    let hop =
-        |base: &Bytes, token_in: &Bytes, token_out: &Bytes, estimated_in: u64, floor: &str| {
-            let floor = ElfomofiFloor::MinAmountOut(floor.to_string());
-            Swap::new(
-                ProtocolComponent {
-                    protocol_system: "pamm:elfomofi".into(),
-                    chain: Chain::Base,
-                    tokens: vec![base.clone(), usdc.clone()],
-                    ..Default::default()
-                },
-                default_token(token_in.clone()),
-                default_token(token_out.clone()),
-                BigUint::ZERO,
-            )
-            .with_estimated_amount_in(BigUint::from(estimated_in))
-            .with_user_data(Bytes::from(serde_json::to_vec(&floor).unwrap()))
-        };
-    let sell_cbbtc = hop(&cbbtc, &cbbtc, &usdc, 1_000_000, "590000000");
-    let buy_weth = hop(&weth, &usdc, &weth, 600_000_000, "358000000000000000");
+    let hop = |base: &Bytes, token_in: &Bytes, token_out: &Bytes, estimated_in: u64, floor: u64| {
+        let floor = ElfomofiFloor::MinAmountOut(BigUint::from(floor));
+        Swap::new(
+            ProtocolComponent {
+                protocol_system: "pamm:elfomofi".into(),
+                chain: Chain::Base,
+                tokens: vec![base.clone(), usdc.clone()],
+                ..Default::default()
+            },
+            default_token(token_in.clone()),
+            default_token(token_out.clone()),
+            BigUint::ZERO,
+        )
+        .with_estimated_amount_in(BigUint::from(estimated_in))
+        .with_user_data(Bytes::from(serde_json::to_vec(&floor).unwrap()))
+    };
+    let sell_cbbtc = hop(&cbbtc, &cbbtc, &usdc, 1_000_000, 590_000_000);
+    let buy_weth = hop(&weth, &usdc, &weth, 600_000_000, 358_000_000_000_000_000);
     let solution = Solution::new(
         bob_address(),
         bob_address(),

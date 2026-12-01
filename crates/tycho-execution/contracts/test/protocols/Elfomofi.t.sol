@@ -69,13 +69,23 @@ contract ElfomofiExecutorTest is TestUtils, Constants {
         deal(TOKEN_OUT, address(router), 1e30);
     }
 
+    /// @dev Data whose book takes any input.
     function _data(uint256 referenceIn, uint256 referenceMinOut)
         internal
         pure
         returns (bytes memory)
     {
-        return
-            abi.encodePacked(TOKEN_IN, TOKEN_OUT, referenceIn, referenceMinOut);
+        return _data(referenceIn, referenceMinOut, type(uint256).max);
+    }
+
+    function _data(
+        uint256 referenceIn,
+        uint256 referenceMinOut,
+        uint256 maxAmountIn
+    ) internal pure returns (bytes memory) {
+        return abi.encodePacked(
+            TOKEN_IN, TOKEN_OUT, referenceIn, referenceMinOut, maxAmountIn
+        );
     }
 
     /// @dev Funds the router as the TychoRouter would, then swaps.
@@ -109,7 +119,7 @@ contract ElfomofiExecutorTest is TestUtils, Constants {
         bytes memory data = _data(1, 1);
         bytes[2] memory invalid = [
             abi.encodePacked(data, uint8(0)),
-            abi.encodePacked(TOKEN_IN, TOKEN_OUT, uint256(1))
+            abi.encodePacked(TOKEN_IN, TOKEN_OUT, uint256(1), uint256(1))
         ];
         for (uint256 i; i < invalid.length; ++i) {
             vm.expectRevert(
@@ -119,13 +129,23 @@ contract ElfomofiExecutorTest is TestUtils, Constants {
         }
     }
 
+    function _tokens(address tokenIn, address tokenOut)
+        internal
+        pure
+        returns (bytes memory)
+    {
+        return abi.encodePacked(
+            tokenIn, tokenOut, uint256(1), uint256(1), uint256(1)
+        );
+    }
+
     function testInvalidTokens() public {
         bytes[5] memory invalid = [
-            abi.encodePacked(TOKEN_IN, TOKEN_IN, uint256(1), uint256(1)),
-            abi.encodePacked(address(0), TOKEN_OUT, uint256(1), uint256(1)),
-            abi.encodePacked(TOKEN_IN, address(0), uint256(1), uint256(1)),
-            abi.encodePacked(NATIVE, TOKEN_OUT, uint256(1), uint256(1)),
-            abi.encodePacked(TOKEN_IN, NATIVE, uint256(1), uint256(1))
+            _tokens(TOKEN_IN, TOKEN_IN),
+            _tokens(address(0), TOKEN_OUT),
+            _tokens(TOKEN_IN, address(0)),
+            _tokens(NATIVE, TOKEN_OUT),
+            _tokens(TOKEN_IN, NATIVE)
         ];
         for (uint256 i; i < invalid.length; ++i) {
             vm.expectRevert(
@@ -142,6 +162,29 @@ contract ElfomofiExecutorTest is TestUtils, Constants {
         executor.swap(1, _data(0, 1), BOB);
         vm.expectRevert(ElfomofiExecutor.ElfomofiExecutor__ZeroAmount.selector);
         executor.swap(1, _data(1, 0), BOB);
+    }
+
+    function testMaxBelowTheReferenceIsRefused() public {
+        vm.expectRevert(
+            ElfomofiExecutor.ElfomofiExecutor__MaxBelowReference.selector
+        );
+        executor.swap(1, _data(3, 10, 2), BOB);
+    }
+
+    /// @dev An input up to the book's capacity fills on the absolute floor; one
+    /// unit more reverts before the venue is called.
+    function testInputPastTheBookReverts() public {
+        router.setPayout(10);
+        _swap(5, _data(3, 10, 5));
+        assertEq(router.amountIn(), 5);
+
+        deal(TOKEN_IN, address(router), 6);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                ElfomofiExecutor.ElfomofiExecutor__InputPastBook.selector, 6, 5
+            )
+        );
+        executor.swap(6, _data(3, 10, 5), BOB);
     }
 
     /// @dev A third of the reference input keeps a third of the floor, rounded
@@ -184,12 +227,32 @@ contract ElfomofiExecutorTest is TestUtils, Constants {
     }
 
     /// @dev The Rust encoder's bytes decode to what it priced: one WETH for at
-    /// least 2,985 USDC.
-    function testDecodesRustEncodedData() public view {
+    /// least 2,985 USDC, from a book that takes at most two WETH.
+    function testDecodesRustEncodedData() public {
+        address weth = 0x4200000000000000000000000000000000000006;
+        address usdc = 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913;
+        deployCodeTo("MockERC20.sol:MockERC20", weth);
+        deployCodeTo("MockERC20.sol:MockERC20", usdc);
+        deal(usdc, address(router), 1e30);
         bytes memory data = loadCallDataFromFile("test_encode_elfomofi");
         (,, address tokenIn, address tokenOut,) = executor.getTransferData(data);
-        assertEq(tokenIn, 0x4200000000000000000000000000000000000006);
-        assertEq(tokenOut, 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913);
+        assertEq(tokenIn, weth);
+        assertEq(tokenOut, usdc);
+
+        router.setPayout(2_985e6);
+        deal(weth, address(router), 1 ether);
+        executor.swap(1 ether, data, BOB);
+        assertEq(router.minAmountOut(), 2_985e6);
+
+        deal(weth, address(router), 2 ether + 1);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                ElfomofiExecutor.ElfomofiExecutor__InputPastBook.selector,
+                2 ether + 1,
+                2 ether
+            )
+        );
+        executor.swap(2 ether + 1, data, BOB);
     }
 }
 
@@ -328,7 +391,7 @@ abstract contract ElfomofiForkTest is TychoRouterTestSetup {
     ) internal returns (uint256 paid) {
         bytes memory swap = encodeSingleSwap(
             ELFOMOFI_EXECUTOR,
-            abi.encodePacked(tokenIn, tokenOut, amountIn, floor)
+            abi.encodePacked(tokenIn, tokenOut, amountIn, floor, amountIn)
         );
         uint256 minAmountOut = floor * 98 / 100;
         ClientFeeParams memory feeParams = makeClientFeeParams(
@@ -406,7 +469,8 @@ abstract contract ElfomofiForkTest is TychoRouterTestSetup {
         vm.startPrank(BOB);
         IERC20(base).approve(address(router), amountIn);
         bytes memory swap = encodeSingleSwap(
-            ELFOMOFI_EXECUTOR, abi.encodePacked(base, quote, amountIn, floor)
+            ELFOMOFI_EXECUTOR,
+            abi.encodePacked(base, quote, amountIn, floor, amountIn)
         );
         vm.expectRevert(
             abi.encodeWithSelector(
@@ -418,10 +482,113 @@ abstract contract ElfomofiForkTest is TychoRouterTestSetup {
         assertEq(IERC20(base).balanceOf(BOB), amountIn);
     }
 
+    /// @dev Sells `amountIn` of `tokenIn` with no client fee, the given floor
+    /// and input limit, and returns what the venue paid out of its vault and
+    /// took into it. The state is rolled back after, so each call sees the book
+    /// the test read.
+    function _sell(
+        address tokenIn,
+        address tokenOut,
+        uint256 amountIn,
+        uint256 floor,
+        uint256 maxAmountIn
+    ) internal returns (uint256 paid, uint256 taken) {
+        uint256 snapshot = vm.snapshotState();
+        bytes memory swap = encodeSingleSwap(
+            ELFOMOFI_EXECUTOR,
+            abi.encodePacked(tokenIn, tokenOut, amountIn, floor, maxAmountIn)
+        );
+        deal(tokenIn, BOB, amountIn);
+        uint256 vaultOut = IERC20(tokenOut).balanceOf(VAULT);
+        uint256 vaultIn = IERC20(tokenIn).balanceOf(VAULT);
+        vm.startPrank(BOB);
+        IERC20(tokenIn).approve(address(router), amountIn);
+        router.singleSwap(
+            amountIn, tokenIn, tokenOut, 1, 1, BOB, noClientFee(), swap
+        );
+        vm.stopPrank();
+        paid = vaultOut - IERC20(tokenOut).balanceOf(VAULT);
+        taken = IERC20(tokenIn).balanceOf(VAULT) - vaultIn;
+        vm.revertToState(snapshot);
+    }
+
+    /// @dev The venue fills an input past the end of its book on the book's
+    /// last output and keeps the whole input: twice the book's input, with the
+    /// limit lifted, buys what the book's input alone buys. With the limit at
+    /// the book's end, one unit more reverts and the user keeps it.
+    function _assertInputPastTheBookReverts(address base, address quote)
+        internal
+    {
+        IElfomofiHelper.PairOrderbook memory book = _book(base, quote);
+        IElfomofiHelper.CumulativeLevel memory last =
+            book.bidCumulativeLevels[book.bidCumulativeLevels.length - 1];
+        uint256 twice = 2 * last.amountIn;
+        (uint256 paid, uint256 taken) =
+            _sell(base, quote, twice, last.amountOut, twice);
+        assertEq(paid, last.amountOut);
+        assertEq(taken, twice);
+
+        uint256 amountIn = last.amountIn + 1;
+        bytes memory swap = encodeSingleSwap(
+            ELFOMOFI_EXECUTOR,
+            abi.encodePacked(
+                base, quote, last.amountIn, last.amountOut, last.amountIn
+            )
+        );
+        deal(base, BOB, amountIn);
+        vm.startPrank(BOB);
+        IERC20(base).approve(address(router), amountIn);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                ElfomofiExecutor.ElfomofiExecutor__InputPastBook.selector,
+                amountIn,
+                last.amountIn
+            )
+        );
+        router.singleSwap(amountIn, base, quote, 1, 1, BOB, noClientFee(), swap);
+        vm.stopPrank();
+        assertEq(IERC20(base).balanceOf(BOB), amountIn);
+    }
+
+    /// @dev Below the first rung the simulation interpolates from the origin.
+    /// Both directions of `base`/`quote` pay that, at least and at most
+    /// `maxExcess` above it, for inputs a millionth and a thousandth of the
+    /// first rung, each sold on the book as the test read it.
+    function _assertDust(address base, address quote, uint256 maxExcess)
+        internal
+    {
+        IElfomofiHelper.PairOrderbook memory book = _book(base, quote);
+        uint256[2] memory divisors = [uint256(1e6), 1e3];
+        for (uint256 i; i < divisors.length; ++i) {
+            _assertDustSale(
+                base, quote, book.bidCumulativeLevels, divisors[i], maxExcess
+            );
+            _assertDustSale(
+                quote, base, book.askCumulativeLevels, divisors[i], maxExcess
+            );
+        }
+    }
+
+    function _assertDustSale(
+        address tokenIn,
+        address tokenOut,
+        IElfomofiHelper.CumulativeLevel[] memory levels,
+        uint256 divisor,
+        uint256 maxExcess
+    ) internal {
+        uint256 amountIn = levels[0].amountIn / divisor;
+        uint256 expected = _interpolate(levels, amountIn);
+        assertGt(expected, 0);
+        (uint256 paid,) = _sell(tokenIn, tokenOut, amountIn, expected, amountIn);
+        assertGe(paid, expected);
+        assertApproxEqRel(paid, expected, maxExcess);
+    }
+
     /// @dev Gas of the executor's swap alone (the ElFomoFi router call and the
     /// executor around it), the protocol part the simulation reports, with the
-    /// input already at the ElFomoFi router as the TychoRouter leaves it.
-    function _measureGas(address base, address quote) internal {
+    /// input already at the ElFomoFi router as the TychoRouter leaves it. It
+    /// stays within `budget`, the chain's `swap_gas` in the simulation.
+    function _assertGas(address base, address quote, uint256 budget) internal {
         IElfomofiHelper.PairOrderbook memory book = _book(base, quote);
         uint256 amountIn = book.bidCumulativeLevels[0].amountIn / 3;
         deal(
@@ -429,10 +596,13 @@ abstract contract ElfomofiForkTest is TychoRouterTestSetup {
             ELFOMOFI_ROUTER,
             IERC20(base).balanceOf(ELFOMOFI_ROUTER) + amountIn
         );
-        bytes memory data = abi.encodePacked(base, quote, amountIn, uint256(1));
+        bytes memory data =
+            abi.encodePacked(base, quote, amountIn, uint256(1), amountIn);
         uint256 start = gasleft();
         elfomofiExecutor.swap(amountIn, data, BOB);
-        console.log("ElFomoFi protocol gas", start - gasleft());
+        uint256 used = start - gasleft();
+        console.log("ElFomoFi protocol gas", used);
+        assertLe(used, budget);
     }
 }
 
@@ -474,8 +644,12 @@ contract ElfomofiBaseTest is ElfomofiForkTest {
         _assertFloorReverts(WETH, USDC);
     }
 
-    function testGas() public {
-        _measureGas(WETH, USDC);
+    function testDustBothDirections() public {
+        _assertDust(WETH, USDC, 0);
+    }
+
+    function testInputPastTheBookReverts() public {
+        _assertInputPastTheBookReverts(WETH, USDC);
     }
 
     function testProductionRouterBothDirections() public {
@@ -527,8 +701,10 @@ contract ElfomofiBaseTest is ElfomofiForkTest {
         uint256 vaultCbbtc = IERC20(CBBTC).balanceOf(VAULT);
 
         bytes memory swaps = _splitSwaps(
-            abi.encodePacked(WETH, USDC, wethIn, wethOut),
-            abi.encodePacked(CBBTC, USDC, cbbtcReference, cbbtcFloor)
+            abi.encodePacked(WETH, USDC, wethIn, wethOut, wethIn),
+            abi.encodePacked(
+                CBBTC, USDC, cbbtcReference, cbbtcFloor, cbbtcReference
+            )
         );
         _fundBob(amountIn);
         vm.prank(BOB);
@@ -568,8 +744,8 @@ contract ElfomofiBaseTest is ElfomofiForkTest {
         assertGt(wethOut + cbbtcOut, vaultUsdc);
 
         bytes memory swaps = _splitSwaps(
-            abi.encodePacked(WETH, USDC, wethIn, wethOut),
-            abi.encodePacked(CBBTC, USDC, cbbtcIn, cbbtcOut * 99 / 100)
+            abi.encodePacked(WETH, USDC, wethIn, wethOut, wethIn),
+            abi.encodePacked(CBBTC, USDC, cbbtcIn, cbbtcOut * 99 / 100, cbbtcIn)
         );
         _fundBob(amountIn);
         vm.prank(BOB);
@@ -656,6 +832,34 @@ contract ElfomofiBaseTest is ElfomofiForkTest {
     }
 }
 
+/// @dev Base at the end of the range `swap_gas` was measured over (62,300,000
+/// to 62,863,000). The swap cost 451,930 at `ElfomofiBaseTest`'s block with the
+/// same implementation: the cost moves with the venue's state.
+contract ElfomofiBaseGasTest is ElfomofiForkTest {
+    address internal constant WETH = 0x4200000000000000000000000000000000000006;
+    address internal constant USDC = 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913;
+
+    function getChain() public pure override returns (string memory) {
+        return "base";
+    }
+
+    function getForkBlock() public pure override returns (uint256) {
+        return 62863000;
+    }
+
+    function productionRouter() internal pure override returns (address) {
+        return 0xd374c00614f95492D816b5957E3797ce3f0c445C;
+    }
+
+    function helper() internal pure override returns (address) {
+        return 0xc1b13606FC7227f2554067aFb3fb12De75C02d81;
+    }
+
+    function testGas() public {
+        _assertGas(WETH, USDC, 353_000);
+    }
+}
+
 contract ElfomofiBscTest is ElfomofiForkTest {
     address internal constant ETH = 0x2170Ed0880ac9A755fd29B2688956BD959F933F8;
     address internal constant USDT = 0x55d398326f99059fF775485246999027B3197955;
@@ -692,8 +896,17 @@ contract ElfomofiBscTest is ElfomofiForkTest {
         _assertFloorReverts(ETH, USDT);
     }
 
+    function testDustBothDirections() public {
+        _assertDust(ETH, USDT, 0);
+    }
+
+    function testInputPastTheBookReverts() public {
+        _assertInputPastTheBookReverts(ETH, USDT);
+    }
+
+    /// @dev `swap_gas` for BSC was measured at this block.
     function testGas() public {
-        _measureGas(ETH, USDT);
+        _assertGas(ETH, USDT, 470_000);
     }
 }
 
@@ -746,7 +959,16 @@ contract ElfomofiRobinhoodTest is ElfomofiForkTest {
         _assertFloorReverts(NVDA, USDG);
     }
 
+    function testDustBothDirections() public {
+        _assertDust(NVDA, USDG, 1e10);
+    }
+
+    function testInputPastTheBookReverts() public {
+        _assertInputPastTheBookReverts(NVDA, USDG);
+    }
+
+    /// @dev `swap_gas` for Robinhood was measured at this block.
     function testGas() public {
-        _measureGas(NVDA, USDG);
+        _assertGas(NVDA, USDG, 376_000);
     }
 }

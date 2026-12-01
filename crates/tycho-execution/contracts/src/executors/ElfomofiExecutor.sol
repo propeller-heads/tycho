@@ -4,6 +4,7 @@ pragma solidity ^0.8.26;
 import {IExecutor} from "@interfaces/IExecutor.sol";
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {TransferManager} from "../TransferManager.sol";
+import {ETH_ADDRESS} from "../../lib/NativeETH.sol";
 
 /// @dev ElFomoFi's router (`ElfomoFi`, the same non-upgradeable deployment
 ///      on Base, BSC and Robinhood). The function swaps the router's whole
@@ -28,25 +29,26 @@ interface IElfomofiRouter {
 /// `referenceIn`, and this executor scales it to the actual `amountIn`,
 /// rounding up, when the input is smaller (a split or an earlier hop that paid
 /// less than estimated). An input at or above `referenceIn` keeps the absolute
-/// floor.
+/// floor, and an input above `maxAmountIn`, the most the book took when the
+/// encoder quoted it, reverts: past the end of the book the venue would keep
+/// the excess and the floor would still pass.
 ///
-/// Data, 104 bytes: tokenIn (20) | tokenOut (20) | referenceIn (32) |
-/// referenceMinOut (32).
+/// Data, 136 bytes: tokenIn (20) | tokenOut (20) | referenceIn (32) |
+/// referenceMinOut (32) | maxAmountIn (32).
 contract ElfomofiExecutor is IExecutor {
     error ElfomofiExecutor__InvalidDataLength();
     error ElfomofiExecutor__InvalidToken();
     error ElfomofiExecutor__ZeroAmount();
     error ElfomofiExecutor__ZeroAddress();
+    error ElfomofiExecutor__MaxBelowReference();
+    error ElfomofiExecutor__InputPastBook(
+        uint256 amountIn, uint256 maxAmountIn
+    );
 
     /// @dev The partner id ElFomoFi assigned to Tycho. The router hands it,
     /// with the caller, to the venue's pricing contract when it quotes and
     /// settles the swap, and logs it in its swap events.
     uint256 public constant PARTNER_ID = 299;
-
-    /// @dev The native-token marker of the TychoRouter. ElFomoFi trades ERC20s
-    /// only.
-    address private constant _NATIVE_MARKER =
-        0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE;
 
     IElfomofiRouter public immutable elfomofiRouter;
 
@@ -80,8 +82,12 @@ contract ElfomofiExecutor is IExecutor {
             address tokenIn,
             address tokenOut,
             uint256 referenceIn,
-            uint256 referenceMinOut
+            uint256 referenceMinOut,
+            uint256 maxAmountIn
         ) = _decode(data);
+        if (amountIn > maxAmountIn) {
+            revert ElfomofiExecutor__InputPastBook(amountIn, maxAmountIn);
+        }
         uint256 floor = amountIn >= referenceIn
             ? referenceMinOut
             : Math.mulDiv(
@@ -104,7 +110,7 @@ contract ElfomofiExecutor is IExecutor {
             bool outputToRouter
         )
     {
-        (tokenIn, tokenOut,,) = _decode(data);
+        (tokenIn, tokenOut,,,) = _decode(data);
         return (
             TransferManager.TransferType.Transfer,
             address(elfomofiRouter),
@@ -121,25 +127,30 @@ contract ElfomofiExecutor is IExecutor {
             address tokenIn,
             address tokenOut,
             uint256 referenceIn,
-            uint256 referenceMinOut
+            uint256 referenceMinOut,
+            uint256 maxAmountIn
         )
     {
-        if (data.length != 104) {
+        if (data.length != 136) {
             revert ElfomofiExecutor__InvalidDataLength();
         }
         tokenIn = address(bytes20(data[0:20]));
         tokenOut = address(bytes20(data[20:40]));
         referenceIn = uint256(bytes32(data[40:72]));
         referenceMinOut = uint256(bytes32(data[72:104]));
+        maxAmountIn = uint256(bytes32(data[104:136]));
         if (
             tokenIn == tokenOut || tokenIn == address(0)
-                || tokenOut == address(0) || tokenIn == _NATIVE_MARKER
-                || tokenOut == _NATIVE_MARKER
+                || tokenOut == address(0) || tokenIn == ETH_ADDRESS
+                || tokenOut == ETH_ADDRESS
         ) {
             revert ElfomofiExecutor__InvalidToken();
         }
         if (referenceIn == 0 || referenceMinOut == 0) {
             revert ElfomofiExecutor__ZeroAmount();
+        }
+        if (maxAmountIn < referenceIn) {
+            revert ElfomofiExecutor__MaxBelowReference();
         }
     }
 }
