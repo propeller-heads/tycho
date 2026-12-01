@@ -93,6 +93,11 @@ instances. No table has a DEFAULT partition.
   version it replaces fails the batch. The old versioning (`postgres/versioning.rs`) compares a change only
   with the stored row. It skips a change that is not after that row. It does not compare the
   changes of one key inside a batch, so it applies two changes with the same start.
+- A read at a past version needs complete history. `resolve_version` refuses a version before the
+  history horizon (`now() - partition_retention()`), before the instance's base block, or before
+  the process's `--retention-horizon`: the writer does not archive a version that ends at or
+  before that flag. A process without the flag (`PostgresGatewayNew::retention_horizon` is
+  `None`) refuses every past version. ENG-6472 replaces the flag with a stored `history_from`.
 
 ## Architecture
 
