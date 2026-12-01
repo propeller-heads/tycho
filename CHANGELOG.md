@@ -1,3 +1,40 @@
+## [0.546.0](https://github.com/propeller-heads/tycho/compare/0.545.1...0.546.0) (2026-11-30)
+
+
+### Features
+
+* **execution:** add KipseliExecutor for Kipseli PropAMM ([a9c2a37](https://github.com/propeller-heads/tycho/commit/a9c2a371142b341d4204e7a011e2725a182f0cab))
+
+
+### Bug Fixes
+
+* **execution:** keep pamm:kipseli as Kipseli's protocol system ([52491c5](https://github.com/propeller-heads/tycho/commit/52491c53a9305dd630890bde9228138f74b5a390))
+* **execution:** keep the default registry building with KipseliExecutor ([0fb47ff](https://github.com/propeller-heads/tycho/commit/0fb47ffc78fc87f52f7dad76edcb7e7bc1f7c0a3))
+
+## [0.545.1](https://github.com/propeller-heads/tycho/compare/0.545.0...0.545.1) (2026-11-30)
+
+
+### Bug Fixes
+
+* **tycho-simulation:** quote nothing on a paused Fluid pool ([9d6e850](https://github.com/propeller-heads/tycho/commit/9d6e85090bb0972aef030916bab80f73142b5383))
+* **tycho-simulation:** report a paused Fluid pool as a recoverable error ([2be3296](https://github.com/propeller-heads/tycho/commit/2be329680e3e3b0d0cd8ec9ab3fdea76ba324ef0))
+* **tycho-simulation:** report a paused Montra pool as a recoverable error ([0c24823](https://github.com/propeller-heads/tycho/commit/0c248235972a945e73c97eb7515a6ab400720799))
+
+## [0.545.0](https://github.com/propeller-heads/tycho/compare/0.544.2...0.545.0) (2026-11-30)
+
+
+### Features
+
+* biguint_to_uint converts to any Uint width and refuses wider values ([6570bdf](https://github.com/propeller-heads/tycho/commit/6570bdf64da9cba39324713323738a5ec2602317))
+* property tests of protocol states ([7cab6ae](https://github.com/propeller-heads/tycho/commit/7cab6ae56e07f05b698120b8de7f7008f8e97baf))
+
+
+### Bug Fixes
+
+* reserve spot prices error on empty or unrepresentable prices ([581a36b](https://github.com/propeller-heads/tycho/commit/581a36b8b9de3ea0791418956f184b8318217696))
+* Uniswap V2 state models the pair's uint112 reserve bound ([65c4888](https://github.com/propeller-heads/tycho/commit/65c4888794d4aae3231ea6331d242ed17f71f84f))
+* Uniswap V2 state refuses amounts that buy no output ([c046860](https://github.com/propeller-heads/tycho/commit/c04686084bbb12c83ad1cd78b32a1025db729769))
+
 ## [0.544.2](https://github.com/propeller-heads/tycho/compare/0.544.1...0.544.2) (2026-11-27)
 
 

@@ -363,7 +363,7 @@ fn test_before_swap_on_a_paused_pool() {
     let err = paused
         .before_swap(before_swap_params(true, -1_000), None, None)
         .expect_err("paused");
-    assert!(matches!(err, SimulationError::InvalidInput(ref m, None) if m.contains("paused")));
+    assert!(matches!(err, SimulationError::RecoverableError(ref m) if m.contains("paused")));
     assert!(handler(PLAIN, 1_000).swaps_enabled());
 }
 
@@ -1653,7 +1653,7 @@ fn test_paused_pool_through_the_state() {
     );
     let quote = paused.get_amount_out(BigUint::from(1_000u32), &token0, &token1);
     assert!(
-        matches!(&quote, Err(SimulationError::InvalidInput(m, None)) if m.contains("paused")),
+        matches!(&quote, Err(SimulationError::RecoverableError(m)) if m.contains("paused")),
         "{quote:?}"
     );
     assert_eq!(
