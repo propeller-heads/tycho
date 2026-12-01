@@ -142,20 +142,24 @@ impl ElfomofiSupportedChain {
     /// `swapWithContractBalance`, as tycho-execution's gas estimator counts it.
     ///
     /// Measured by tycho-execution's `Elfomofi.t.sol` (`testGas`, every account cold) selling the
-    /// base token of one pair per chain, rounded up: WETH/USDC on Base, the highest of 345,778 to
-    /// 352,258 at blocks 62,300,000 to 62,863,000; ETH/USDT on BSC at 134,869,000 (469,523); and
-    /// NVDA/USDG on Robinhood at 121,390,000 (375,375). Each `testGas` (`ElfomofiBaseGasTest` on
-    /// Base, at 62,863,000) asserts the swap stays within its chain's value here; change both
-    /// together. Selling the quote token costs 7k to 16k
-    /// less. The cost moves with the venue's state as well as its code: the same Base swap took
-    /// 451,930 at 61,817,000 with the same implementation. The venue's pricing reads reference
-    /// pools that differ per pair, so other pairs cost somewhat more or less; re-measure after an
-    /// upgrade of the pricing contract.
+    /// base token of one pair per chain, rounded up: WETH/USDC on Base at 64,420,000 (435,067),
+    /// the highest of samples taken every 190,000 blocks from 62,900,000 to 64,610,000; ETH/USDT
+    /// on BSC at 134,869,000 (469,523; its book was empty at every later sample); and NVDA/USDG on
+    /// Robinhood at 126,465,000 (386,394), the highest of samples from 121,390,000 to
+    /// 127,190,000. Each chain's gas test asserts the swap stays within its value here; change both
+    /// together. Selling the quote token costs 7k to 25k less.
+    ///
+    /// The cost grows with the venue's state, not only its code. On every swap the pricing asks a
+    /// fee registry (the pricing proxy's slot 0x67) for a caller-dependent charge, and the registry
+    /// walks a list of rules (its slot 2) at about 9,200 gas each. On Base the list grew from 3
+    /// rules at 62,900,000 to 10 at 64,610,000, which took the swap from 356,680 to 432,157;
+    /// re-measure when it grows or the pricing contract is upgraded. The venue's pricing also
+    /// reads reference pools that differ per pair, so other pairs cost somewhat more or less.
     pub(super) fn swap_gas(self) -> u64 {
         match self {
-            ElfomofiSupportedChain::Base => 353_000,
+            ElfomofiSupportedChain::Base => 436_000,
             ElfomofiSupportedChain::Bsc => 470_000,
-            ElfomofiSupportedChain::Robinhood => 376_000,
+            ElfomofiSupportedChain::Robinhood => 387_000,
         }
     }
 }

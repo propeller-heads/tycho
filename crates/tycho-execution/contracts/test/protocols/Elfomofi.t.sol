@@ -832,9 +832,9 @@ contract ElfomofiBaseTest is ElfomofiForkTest {
     }
 }
 
-/// @dev Base at the end of the range `swap_gas` was measured over (62,300,000
-/// to 62,863,000). The swap cost 451,930 at `ElfomofiBaseTest`'s block with the
-/// same implementation: the cost moves with the venue's state.
+/// @dev Base where `swap_gas` was measured: the swap's cost grows with the
+/// venue's fee rules, so it is pinned at a recent block rather than at
+/// `ElfomofiBaseTest`'s.
 contract ElfomofiBaseGasTest is ElfomofiForkTest {
     address internal constant WETH = 0x4200000000000000000000000000000000000006;
     address internal constant USDC = 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913;
@@ -844,7 +844,7 @@ contract ElfomofiBaseGasTest is ElfomofiForkTest {
     }
 
     function getForkBlock() public pure override returns (uint256) {
-        return 62863000;
+        return 64420000;
     }
 
     function productionRouter() internal pure override returns (address) {
@@ -856,7 +856,7 @@ contract ElfomofiBaseGasTest is ElfomofiForkTest {
     }
 
     function testGas() public {
-        _assertGas(WETH, USDC, 353_000);
+        _assertGas(WETH, USDC, 436_000);
     }
 }
 
@@ -966,9 +966,39 @@ contract ElfomofiRobinhoodTest is ElfomofiForkTest {
     function testInputPastTheBookReverts() public {
         _assertInputPastTheBookReverts(NVDA, USDG);
     }
+}
 
-    /// @dev `swap_gas` for Robinhood was measured at this block.
+/// @dev Robinhood where `swap_gas` was measured, as for `ElfomofiBaseGasTest`.
+contract ElfomofiRobinhoodGasTest is ElfomofiForkTest {
+    address internal constant NVDA = 0xd0601CE157Db5bdC3162BbaC2a2C8aF5320D9EEC;
+    address internal constant USDG = 0x5fc5360D0400a0Fd4f2af552ADD042D716F1d168;
+
+    function setUp() public override {
+        super.setUp();
+        vm.mockCall(
+            address(0x64),
+            abi.encodeWithSignature("arbBlockNumber()"),
+            abi.encode(block.number)
+        );
+    }
+
+    function getChain() public pure override returns (string memory) {
+        return "robinhood";
+    }
+
+    function getForkBlock() public pure override returns (uint256) {
+        return 126465000;
+    }
+
+    function productionRouter() internal pure override returns (address) {
+        return 0x6F460540B03651d2Ad0ec28f777e4A0480A756a5;
+    }
+
+    function helper() internal pure override returns (address) {
+        return 0x20D24Ee45c9b338Ef7ACf2eEde75183B9E2C9E3c;
+    }
+
     function testGas() public {
-        _assertGas(NVDA, USDG, 376_000);
+        _assertGas(NVDA, USDG, 387_000);
     }
 }
