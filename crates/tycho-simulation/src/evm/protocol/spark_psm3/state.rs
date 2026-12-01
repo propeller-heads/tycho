@@ -192,18 +192,21 @@ impl Direction {
     ///
     /// Those swaps all ran with the pocket the PSM. While the pocket is external, the PSM pays USDC
     /// with `transferFrom(pocket)`, which also reads and spends the pocket's allowance, and no
-    /// such swap has run on chain. USDS -> USDC and sUSDS -> USDC then take the larger of the
-    /// observed maximum and the cold probe's external-pocket figure, plus 5%, rounded up to the
-    /// next 100. The cold probe (`SparkPsm3ColdGasProbe`, same file and forks) moves the pocket out
-    /// and approves it in an earlier transaction, then measures the swap as the first call of its
-    /// transaction, with the PSM, the oracle, both tokens and every slot cold and a receiver
+    /// such swap has run on chain. USDS -> USDC and sUSDS -> USDC then take the observed maximum
+    /// plus the gas the external pocket adds, plus 5%, rounded up to the next 100. The cold probe
+    /// (`SparkPsm3ColdGasProbe`, same file and forks) measures that increment: it moves the pocket
+    /// out and approves it in an earlier transaction, then measures the swap as the first call of
+    /// its transaction, with the PSM, the oracle, both tokens and every slot cold and a receiver
     /// holding no USDC (Base / Arbitrum; pocket the PSM, then external):
     /// - USDS -> USDC: 81,225 / 81,177, then 89,308 / 89,260.
     /// - sUSDS -> USDC: 91,014 / 91,748, then 99,097 / 99,831.
     ///
-    /// The external pocket adds about 8,100 gas on both chains. USDC paid in moves with
-    /// `transferFrom(sender, pocket)` whatever the pocket, so the other directions do not depend
-    /// on it.
+    /// The external pocket adds 8,083 gas in both directions on both chains, so:
+    /// - USDS -> USDC: (64,190 + 8,083) * 1.05 = 75,886.65, charged 75,900.
+    /// - sUSDS -> USDC: (88,273 + 8,083) * 1.05 = 101,173.8, charged 101,200.
+    ///
+    /// USDC paid in moves with `transferFrom(sender, pocket)` whatever the pocket, so the other
+    /// directions do not depend on it.
     ///
     /// Update the figures with the probes' when the PSM, the oracle or a token changes, and
     /// re-sample the swaps.
@@ -211,10 +214,10 @@ impl Direction {
         let external = matches!(usdc_custodian, UsdcCustodian::Pocket { .. });
         match self {
             Self::UsdcToUsds => 63_500,
-            Self::UsdsToUsdc if external => 93_800,
+            Self::UsdsToUsdc if external => 75_900,
             Self::UsdsToUsdc => 67_400,
             Self::UsdcToSusds => 79_500,
-            Self::SusdsToUsdc if external => 104_900,
+            Self::SusdsToUsdc if external => 101_200,
             Self::SusdsToUsdc => 92_700,
             Self::UsdsToSusds => 102_300,
             Self::SusdsToUsds => 101_800,
@@ -2304,9 +2307,9 @@ mod tests {
     /// Each direction's gas, by who pays the USDC out (see [`Direction::gas`]).
     #[rstest]
     #[case::usdc_to_usds("USDC->USDS", 63_500, 63_500)]
-    #[case::usds_to_usdc("USDS->USDC", 67_400, 93_800)]
+    #[case::usds_to_usdc("USDS->USDC", 67_400, 75_900)]
     #[case::usdc_to_susds("USDC->sUSDS", 79_500, 79_500)]
-    #[case::susds_to_usdc("sUSDS->USDC", 92_700, 104_900)]
+    #[case::susds_to_usdc("sUSDS->USDC", 92_700, 101_200)]
     #[case::usds_to_susds("USDS->sUSDS", 102_300, 102_300)]
     #[case::susds_to_usds("sUSDS->USDS", 101_800, 101_800)]
     fn test_gas_depends_on_who_pays_the_usdc(

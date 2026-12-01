@@ -178,8 +178,8 @@ contract SparkPsm3GasArbitrumTest is SparkPsm3GasTestBase {
 /// Measures a USDC payout in its coldest form: the swap is the first thing its transaction does,
 /// so the PSM, the oracle, both tokens and every slot the swap touches start cold, and the
 /// receiver holds no USDC. The input and its approval are set up in an earlier transaction,
-/// `setUp`. No swap has ever paid USDC out of an external pocket, so `Direction::gas` charges that
-/// path from these figures; with the pocket the PSM they lie above every swap observed.
+/// `setUp`. No swap has ever paid USDC out of an external pocket, so `Direction::gas` adds the
+/// external-pocket increment these figures measure to the largest swap observed.
 contract SparkPsm3ColdGasProbe {
     function approve(IPSM3 psm, address token, uint256 amount) external {
         IERC20(token).approve(address(psm), amount);
@@ -201,7 +201,7 @@ contract SparkPsm3ColdGasProbe {
 
 /// USDS -> USDC and sUSDS -> USDC on the cold basis, with the pocket either the PSM, which pays
 /// with `transfer`, or an external address, from which the PSM pays with `transferFrom(pocket)`.
-/// That reads and spends the pocket's allowance, about 8,100 gas more on both chains.
+/// That reads and spends the pocket's allowance, 8,083 gas more in both directions on both chains.
 abstract contract SparkPsm3ColdGasTestBase is SparkPsm3Deployments {
     SparkPsm3ColdGasProbe internal _probe;
     /// Holds no USDC on either chain at the fork blocks.
