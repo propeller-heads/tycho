@@ -203,7 +203,8 @@ fn hanji_leg_needs_approval(
     protocol_system: &str,
     token_in: &tycho_common::models::token::Token,
 ) -> bool {
-    protocol_system == HANJI_PROTOCOL_SYSTEM && !token_in.address.is_zero()
+    protocol_system == HANJI_PROTOCOL_SYSTEM &&
+        token_in.address != token_in.chain.native_token().address
 }
 
 pub const ROUTER_FEES_ACTIVE: bool = true;
@@ -364,7 +365,10 @@ pub fn estimate_transfer_overhead(
     // - Callback protocols handle it inside the callback (part of swap gas).
     // - Protocols that can have an optimizable transfer in should not be included here either
     //   because the extra transfer is skipped but only if the strategy is not Split
+    // - Hanji's orderbook pulls an ERC20 input inside the call its simulated gas was measured on,
+    //   and a native input travels as `msg.value`, with no transfer.
     if !is_callback_protocol(protocol_system) &&
+        protocol_system != HANJI_PROTOCOL_SYSTEM &&
         (!optimizable_transfer_in(protocol_system) || *strategy == Strategy::Split)
     {
         overhead += transfer_token_gas(token_in);
@@ -458,48 +462,27 @@ mod tests {
         assert_eq!(overhead(steth, wsteth), input_and_output + BigUint::from(TOKEN_APPROVAL_GAS));
     }
 
-    fn hanji_overhead(token_in: &[u8], token_out: &[u8]) -> BigUint {
-        let swap = Swap::new(
-            ProtocolComponent {
-                protocol_system: HANJI_PROTOCOL_SYSTEM.to_string(),
-                ..Default::default()
-            },
-            default_token(Bytes::from(token_in.to_vec())),
-            default_token(Bytes::from(token_out.to_vec())),
-            BigUint::ZERO,
-        );
-        estimate_transfer_overhead(
-            HANJI_PROTOCOL_SYSTEM,
-            swap.token_in(),
-            swap.token_out(),
-            &Strategy::Single,
-        )
-    }
+    /// Hanji's overhead on Base: no input transfer, since the orderbook pulls an ERC20 input
+    /// inside the call its gas was measured on and takes native ETH as `msg.value`; the router's
+    /// approval of an ERC20 input; and the output transfer, as every direction has
+    /// `outputToRouter = true`, priced from the token's own measured gas.
+    #[rstest]
+    #[case::erc20_input(Chain::Base.wrapped_native_token().unwrap().address, true)]
+    #[case::native_input(Chain::Base.native_token().address, false)]
+    fn test_hanji_overhead(
+        #[case] token_in: Bytes,
+        #[case] approved: bool,
+        #[values(Strategy::Single, Strategy::Sequential, Strategy::Split)] strategy: Strategy,
+    ) {
+        let mut token_in = default_token(token_in);
+        token_in.chain = Chain::Base;
+        let token_out = default_token(Bytes::from(vec![0x83; 20]));
+        let approval = if approved { TOKEN_APPROVAL_GAS } else { 0 };
 
-    /// Every Hanji direction has `outputToRouter = true`, so each pays an output transfer on top
-    /// of the input transfer, each priced from the token's own measured gas.
-    fn hanji_input_and_output_transfers_gas() -> BigUint {
-        let one_transfer = transfer_token_gas(&default_token(Bytes::from(vec![0u8; 20])));
-        &one_transfer + &one_transfer
-    }
+        let overhead =
+            estimate_transfer_overhead(HANJI_PROTOCOL_SYSTEM, &token_in, &token_out, &strategy);
 
-    /// The orderbook debits an ERC20 input, which the router approves first.
-    #[test]
-    fn test_hanji_overhead_charges_an_erc20_input_its_approval() {
-        let overhead = hanji_overhead(&[0x83; 20], &[0; 20]);
-
-        assert_eq!(
-            overhead,
-            hanji_input_and_output_transfers_gas() + BigUint::from(TOKEN_APPROVAL_GAS)
-        );
-    }
-
-    /// Native ETH goes to the orderbook as `msg.value`, with no approval.
-    #[test]
-    fn test_hanji_overhead_charges_no_approval_for_a_native_input() {
-        let overhead = hanji_overhead(&[0; 20], &[0x83; 20]);
-
-        assert_eq!(overhead, hanji_input_and_output_transfers_gas());
+        assert_eq!(overhead, transfer_token_gas(&token_out) + BigUint::from(approval));
     }
 
     fn make_swap(protocol: &str) -> Swap {
