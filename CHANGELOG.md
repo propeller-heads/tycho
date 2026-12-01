@@ -1,3 +1,12 @@
+## [0.546.4](https://github.com/propeller-heads/tycho/compare/0.546.3...0.546.4) (2026-12-01)
+
+
+### Bug Fixes
+
+* **erc4626:** estimate swap gas per vault ([4faade7](https://github.com/propeller-heads/tycho/commit/4faade713108505e98dfda7c7436080fe5161e9e))
+* **erc4626:** read the redeem limit from maxRedeem ([602d7ae](https://github.com/propeller-heads/tycho/commit/602d7ae0be1d91638c0f4b4910eb18e50f8c02fb))
+* **erc4626:** refuse quotes above maxDeposit and maxRedeem ([ac5c498](https://github.com/propeller-heads/tycho/commit/ac5c49809bd52e0422e1dc0bbaaa90410f637b37))
+
 ## [0.546.3](https://github.com/propeller-heads/tycho/compare/0.546.2...0.546.3) (2026-12-01)
 
 
