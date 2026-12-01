@@ -67,8 +67,8 @@ pub enum PammVenue {
     Metric,
     /// Base only. Reads its books from the chain over `--rpc-url`, so it needs no credentials.
     Baibai,
-    /// Base only. Lists its markets from Hanji's public API and reads their books from the chain
-    /// over `--rpc-url`, so it needs no credentials.
+    /// Base only. Reads the books of its pinned markets from the chain over `--rpc-url`, so it
+    /// needs no credentials.
     Hanji,
 }
 
@@ -787,12 +787,14 @@ mod tests {
 
     #[tokio::test]
     async fn a_listed_venue_off_its_chain_fails_the_run() {
-        let listed = PammSelection::Listed(vec![PammVenue::Baibai]);
-        let message = added_on(Chain::Ethereum, &listed, None)
-            .unwrap_err()
-            .to_string();
-        assert!(message.contains("--pamm"), "{message}");
-        assert!(message.contains(baibai::PROTOCOL_SYSTEM), "{message}");
+        for venue in [PammVenue::Baibai, PammVenue::Hanji] {
+            let listed = PammSelection::Listed(vec![venue]);
+            let message = added_on(Chain::Ethereum, &listed, None)
+                .unwrap_err()
+                .to_string();
+            assert!(message.contains("--pamm"), "{message}");
+            assert!(message.contains(&venue.to_string()), "{message}");
+        }
     }
 
     #[tokio::test]
