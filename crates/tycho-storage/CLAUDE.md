@@ -93,8 +93,8 @@ instances. No table has a DEFAULT partition.
   writes nothing. It writes blocks, tokens, components, protocol state, component balances,
   accounts, contract code, storage, account balances, entry points, tracing params, traced
   results and `tycho.extraction_state`. `UpdateTokens` fails the whole batch with
-  `StorageError::Unsupported`. At cut-over, the old gateway
-  is deleted and `PostgresGatewayNew` is renamed.
+  `StorageError::Unsupported`. At cut-over, the old gateway is deleted and `PostgresGatewayNew` is
+  renamed.
 - `PostgresGatewayNew::write_versions` versions the rows of an entity that implements
   `instance::write::versioning::VersionedRowNew` (protocol state, component balances, contract
   code, contract storage and account balances). The module doc of `write/versioning.rs` has the
