@@ -87,7 +87,8 @@ interface IHanjiOrderbook {
 ///      therefore less than one share of a sell's input, and less than the cost of two shares of a
 ///      buy's.
 contract HanjiExecutor is IExecutor {
-    error HanjiExecutor__InvalidData();
+    error HanjiExecutor__InvalidDataLength();
+    error HanjiExecutor__ZeroOrderbook();
     error HanjiExecutor__InvalidConfig();
     error HanjiExecutor__TokenMismatch();
     error HanjiExecutor__AmountTooLarge();
@@ -243,12 +244,12 @@ contract HanjiExecutor is IExecutor {
         view
         returns (Swap memory s)
     {
-        if (data.length != 60) revert HanjiExecutor__InvalidData();
+        if (data.length != 60) revert HanjiExecutor__InvalidDataLength();
         s.orderbook = IHanjiOrderbook(address(bytes20(data[:20])));
         s.tokenIn = address(bytes20(data[20:40]));
         s.tokenOut = address(bytes20(data[40:60]));
         if (address(s.orderbook) == address(0)) {
-            revert HanjiExecutor__InvalidData();
+            revert HanjiExecutor__ZeroOrderbook();
         }
         // slither-disable-next-line unused-return The pair, native side and scaling are all a swap needs.
         (
