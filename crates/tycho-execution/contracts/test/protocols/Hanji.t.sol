@@ -2,6 +2,7 @@
 pragma solidity ^0.8.26;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {stdError} from "forge-std/StdError.sol";
 import {Constants} from "../Constants.sol";
 import {TestUtils} from "../TestUtils.sol";
 import {TychoRouterTestSetup} from "../TychoRouterTestSetup.sol";
@@ -329,6 +330,21 @@ contract HanjiExecutorTest is Constants, TestUtils {
         orderbook.script(0, 0, 1);
 
         vm.expectRevert(HanjiExecutor.HanjiExecutor__NothingFilled.selector);
+        hanjiExecutor.swap(
+            600,
+            abi.encodePacked(address(orderbook), BASE_USDC, BASE_cbBTC),
+            BOB
+        );
+    }
+
+    /// @dev A buy that reports spending more than its target (value plus fee 601 of 600) reverts
+    ///      on the underflow rather than passing the unspent check.
+    function testBuyOverspent() public {
+        ScriptedOrderbook orderbook =
+            new ScriptedOrderbook(BASE_cbBTC, BASE_USDC, 1, 1);
+        orderbook.script(10, 600, 1);
+
+        vm.expectRevert(stdError.arithmeticError);
         hanjiExecutor.swap(
             600,
             abi.encodePacked(address(orderbook), BASE_USDC, BASE_cbBTC),
