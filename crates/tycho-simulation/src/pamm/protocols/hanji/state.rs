@@ -20,7 +20,7 @@ use crate::{
     },
     evm::protocol::{
         safe_math::{safe_add_u256, safe_mul_u256, safe_sub_u256},
-        u256_num::{biguint_to_u256, u256_to_biguint, u256_to_f64},
+        u256_num::{biguint_to_uint, u256_to_biguint, u256_to_f64},
     },
 };
 
@@ -363,13 +363,10 @@ impl ProtocolSim for HanjiState {
             &token_in.address,
             &token_out.address,
         )?;
-        if amount_in.bits() > 256 {
-            return Err(invalid("amount exceeds uint256"));
-        }
+        let input = biguint_to_uint(&amount_in)?;
         if self.side(direction).is_empty() {
             return Err(no_levels(direction));
         }
-        let input = biguint_to_u256(&amount_in);
         let (limit, _) = self.limits(direction)?;
         if input > limit {
             return Err(invalid(format!("input {input} exceeds the book's {limit}")));
@@ -484,7 +481,7 @@ mod tests {
         let (input, output) = state
             .get_limits(token_in.address, token_out.address)
             .unwrap();
-        (biguint_to_u256(&input), biguint_to_u256(&output))
+        (biguint_to_uint(&input).unwrap(), biguint_to_uint(&output).unwrap())
     }
 
     /// Every recorded fill on the three markets, both directions, for both kinds of caller,
@@ -509,7 +506,11 @@ mod tests {
                     refused += 1;
                     continue;
                 }
-                assert_eq!(biguint_to_u256(&result.unwrap().amount), case.amount_out, "{case:?}");
+                assert_eq!(
+                    biguint_to_uint(&result.unwrap().amount).unwrap(),
+                    case.amount_out,
+                    "{case:?}"
+                );
                 priced += 1;
             }
         }
@@ -558,7 +559,7 @@ mod tests {
         let at_limit = quote(&state, input, sell_base).unwrap();
         let past_limit = quote(&state, input + U256::from(1), sell_base);
 
-        assert_eq!(biguint_to_u256(&at_limit.amount), output);
+        assert_eq!(biguint_to_uint::<256, 4>(&at_limit.amount).unwrap(), output);
         let next = at_limit
             .new_state
             .as_any()
