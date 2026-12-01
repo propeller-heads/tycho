@@ -4,7 +4,12 @@
 //! each store their own copy.
 use std::collections::{hash_map::Entry, HashMap, HashSet};
 
-use diesel::{prelude::*, upsert::excluded};
+use diesel::{
+    prelude::*,
+    sql_query,
+    sql_types::{Array, BigInt, Int4, Jsonb, Nullable},
+    upsert::excluded,
+};
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use tycho_common::{
     models::{
@@ -29,6 +34,7 @@ use crate::postgres::{
             entry_point, entry_point_tracing_params, entry_point_tracing_params_calls_account,
             entry_point_tracing_result, protocol_component_has_entry_point_tracing_params,
             protocol_component_uses_entry_point,
+            sql_types::EntryPointTracingType as EntryPointTracingTypeSql,
         },
         InstanceId,
     },
@@ -400,11 +406,27 @@ async fn entry_point_ids(
 /// Stored tracing params as (data, id), by entry point id and tracing type.
 type StoredParams = HashMap<(i64, EntryPointTracingType), Vec<(Option<serde_json::Value>, i64)>>;
 
+/// A stored tracing params that matches one of the wanted keys.
+#[derive(QueryableByName)]
+struct StoredParamsRow {
+    #[diesel(sql_type = BigInt)]
+    entry_point_id: i64,
+    #[diesel(sql_type = EntryPointTracingTypeSql)]
+    tracing_type: EntryPointTracingType,
+    #[diesel(sql_type = Nullable<Jsonb>)]
+    data: Option<serde_json::Value>,
+    #[diesel(sql_type = BigInt)]
+    id: i64,
+}
+
 /// Returns the id of the tracing params of each (entry point external id, params) pair, in the
 /// instance.
 ///
-/// The params are found by their JSON, compared in Rust, because the unique key holds a hash
-/// that a trigger computes. `NotFound` for the first pair that the instance does not have.
+/// The params are found by the unique key (entry point, tracing type, data hash). Postgres
+/// computes the hash of each wanted JSON with the function of the trigger that sets the stored
+/// hash, so the two hashes are equal. Then the JSON of each row is compared with the wanted
+/// params. Only matching rows are read, also when an entry point has many params. `NotFound`
+/// for the first pair that the instance does not have.
 async fn tracing_params_ids(
     instance: InstanceId,
     wanted: &[(EntryPointId, TracingParams)],
@@ -420,47 +442,53 @@ async fn tracing_params_ids(
         .into_iter()
         .collect();
     let entry_point_ids = entry_point_ids(instance, &external_ids, conn).await?;
-    let rows: Vec<(i64, EntryPointTracingType, Option<serde_json::Value>, i64)> =
-        entry_point_tracing_params::table
-            .filter(entry_point_tracing_params::instance_id.eq(instance))
-            .filter(
-                entry_point_tracing_params::entry_point_id
-                    .eq_any(entry_point_ids.values().copied()),
-            )
-            .select((
-                entry_point_tracing_params::entry_point_id,
-                entry_point_tracing_params::tracing_type,
-                entry_point_tracing_params::data,
-                entry_point_tracing_params::id,
-            ))
-            .load(conn)
-            .await
-            .map_err(|err| {
-                storage_error_from_diesel(
-                    err,
-                    "EntryPointTracingParams",
-                    &instance.to_string(),
-                    None,
-                )
-            })?;
+    let mut key_entry_points = Vec::with_capacity(wanted.len());
+    let mut key_types = Vec::with_capacity(wanted.len());
+    let mut key_data = Vec::with_capacity(wanted.len());
+    for (entry_point, params) in wanted {
+        key_entry_points.push(entry_point_ids[entry_point]);
+        key_types.push(EntryPointTracingType::from(params));
+        key_data.push(tracing_params_data(params)?);
+    }
+    let rows: Vec<StoredParamsRow> = sql_query(
+        "SELECT p.entry_point_id, p.tracing_type, p.data, p.id \
+         FROM tycho.entry_point_tracing_params p \
+         JOIN unnest($2::int8[], $3::public.entry_point_tracing_type[], $4::jsonb[]) \
+             AS k(entry_point_id, tracing_type, data) \
+         ON p.entry_point_id = k.entry_point_id \
+             AND p.tracing_type = k.tracing_type \
+             AND p.data_hash = public.compute_data_hash(k.data) \
+         WHERE p.instance_id = $1",
+    )
+    .bind::<Int4, _>(instance)
+    .bind::<Array<BigInt>, _>(&key_entry_points)
+    .bind::<Array<EntryPointTracingTypeSql>, _>(&key_types)
+    .bind::<Array<Jsonb>, _>(&key_data)
+    .load(conn)
+    .await
+    .map_err(|err| {
+        storage_error_from_diesel(err, "EntryPointTracingParams", &instance.to_string(), None)
+    })?;
     let mut stored: StoredParams = HashMap::new();
-    for (entry_point_id, tracing_type, data, id) in rows {
+    for row in rows {
         stored
-            .entry((entry_point_id, tracing_type))
+            .entry((row.entry_point_id, row.tracing_type))
             .or_default()
-            .push((data, id));
+            .push((row.data, row.id));
     }
 
     let mut ids = HashMap::with_capacity(wanted.len());
-    for (entry_point, params) in wanted {
-        let data = Some(tracing_params_data(params)?);
-        let key = (entry_point_ids[entry_point], EntryPointTracingType::from(params));
-        let Some(id) = stored.get(&key).and_then(|candidates| {
-            candidates
-                .iter()
-                .find(|(stored_data, _)| *stored_data == data)
-                .map(|(_, id)| *id)
-        }) else {
+    for (index, (entry_point, params)) in wanted.iter().enumerate() {
+        let data = &key_data[index];
+        let Some(id) = stored
+            .get(&(key_entry_points[index], key_types[index]))
+            .and_then(|candidates| {
+                candidates
+                    .iter()
+                    .find(|(stored_data, _)| stored_data.as_ref() == Some(data))
+                    .map(|(_, id)| *id)
+            })
+        else {
             return Err(StorageError::NotFound(
                 "EntryPointTracingParams".to_string(),
                 format!("{entry_point}, {params:?}"),
