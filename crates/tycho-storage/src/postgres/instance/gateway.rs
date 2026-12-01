@@ -55,7 +55,7 @@ impl PostgresGatewayNew {
         Self {
             chain_id_cache: Arc::new(chain_id_cache),
             protocol_system_id_cache: Arc::new(protocol_system_id_cache),
-            retention_horizon: NaiveDateTime::default(),
+            retention_horizon: Some(NaiveDateTime::default()),
         }
     }
 
@@ -88,7 +88,7 @@ mod tests {
                 db_fixtures::insert_protocol_system(&mut conn, "vm:curve".to_string()).await;
             }
 
-            let gateway = PostgresGatewayNew::new(pool, NaiveDateTime::default())
+            let gateway = PostgresGatewayNew::new(pool, Some(NaiveDateTime::default()))
                 .await
                 .expect("creating the gateway failed");
 

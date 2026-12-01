@@ -479,7 +479,7 @@ mod tests {
     #[tokio::test]
     async fn test_version_ending_before_the_horizon_is_not_archived() {
         let mut setup = setup().await;
-        setup.gateway.retention_horizon = minutes_ago(0);
+        setup.gateway.retention_horizon = Some(minutes_ago(0));
 
         let change = update(&setup, "reserve", 2, origin(minutes_ago(1), 0));
 
