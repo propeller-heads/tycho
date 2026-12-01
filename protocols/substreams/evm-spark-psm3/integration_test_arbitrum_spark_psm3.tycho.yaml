@@ -5,8 +5,8 @@ protocol_system: "spark_psm3"
 protocol_type_names:
   - "spark_psm3"
 module_name: "map_protocol_changes"
-# The PSM holds USDS and sUSDS, and its pocket holds USDC. The pocket is the PSM itself in this range
-# (`pocket()` at blocks 525335272 and 525361768).
+# The PSM holds USDS and sUSDS, and its pocket holds USDC. The pocket is the PSM itself in this
+# range (`pocket()` at blocks 525335272 and 525361768).
 balance_lens: ComponentIdBalances
 # Every direction is bounded by the holder's balance of the token out. Settlement reverts
 # with SafeERC20/transfer-failed one wei past it.
@@ -20,7 +20,8 @@ limits:
     reason: *one_second_later
 tests:
   # 143 swaps (USDC -> sUSDS, sUSDS -> USDC, USDS -> USDC, USDC -> USDS), three withdrawals and
-  # one deposit (block 525357775, tx 0x58b461c118e8919588f588e851fe2e73e858fad705fbb7d1b79120ec0fa136b0).
+  # one deposit (block 525357775, tx
+  # 0x58b461c118e8919588f588e851fe2e73e858fad705fbb7d1b79120ec0fa136b0).
   # The oracle's SetSUSDSData at block 525356442 is followed by sUSDS -> USDC and USDC -> sUSDS
   # swaps. No USDS <-> sUSDS swap on Arbitrum is known; the Base test covers those directions.
   - name: test_arbitrum_swaps_and_oracle_update

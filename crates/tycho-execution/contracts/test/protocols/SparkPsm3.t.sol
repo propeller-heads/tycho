@@ -22,6 +22,8 @@ interface IPSM3Preview {
         uint256 amountIn
     ) external view returns (uint256);
     function pocket() external view returns (address);
+    function owner() external view returns (address);
+    function setPocket(address newPocket) external;
 }
 
 /// The PSM3 deployments and their tokens, and the blocks the tests fork at, where both PSMs hold
@@ -48,6 +50,11 @@ abstract contract SparkPsm3Deployments is Constants {
     ///      (config/test_executor_addresses.json) keeps addressing it.
     address internal constant SPARK_PSM3_EXECUTOR =
         address(uint160(uint256(keccak256("tycho.test.SparkPsm3Executor"))));
+
+    /// The external pocket the tests move the pocket to: an address with no code and, on either
+    /// chain at the fork blocks, no USDC.
+    address internal constant EXTERNAL_POCKET =
+        0x00000000000000000000000000000000000fE7E1;
 
     /// The PSM of the test's chain and its `[USDC, USDS, sUSDS]`, indexed by `Asset`.
     address internal _psm;
@@ -85,6 +92,22 @@ abstract contract SparkPsm3Deployments is Constants {
         SparkPsm3Executor.Asset assetOut
     ) internal pure returns (bytes memory) {
         return abi.encodePacked(uint8(assetIn), uint8(assetOut));
+    }
+
+    /// Moves the pocket to `pocket` as the PSM's owner does (`setPocket`, which moves the PSM's
+    /// USDC there) and has it approve the PSM for `allowance`. The PSM then pays USDC with
+    /// `transferFrom(pocket, receiver)`. Returns the pocket's USDC balance.
+    function _moveThePocketTo(address pocket, uint256 allowance)
+        internal
+        returns (uint256 balance)
+    {
+        IPSM3Preview psm = IPSM3Preview(_psm);
+        vm.prank(psm.owner());
+        psm.setPocket(pocket);
+        assertEq(psm.pocket(), pocket);
+        vm.prank(pocket);
+        IERC20(_token(SparkPsm3Executor.Asset.Usdc)).approve(_psm, allowance);
+        balance = IERC20(_token(SparkPsm3Executor.Asset.Usdc)).balanceOf(pocket);
     }
 }
 

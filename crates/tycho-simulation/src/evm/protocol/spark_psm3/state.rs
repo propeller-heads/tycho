@@ -11,10 +11,11 @@
 //!
 //! # Limits
 //!
-//! `get_limits` reports an input whose swap pays at most the custodian's balance, and so does not
-//! revert, whether it lands at the observed timestamp or one second later. The rate only rises
-//! between oracle updates, so each limit is the custodian's exact bound at the second whose rate
-//! pays the most for the input:
+//! `get_limits` reports an input whose swap pays at most what the PSM can pay out of the token out,
+//! and so does not revert, whether it lands at the observed timestamp or one second later. What
+//! the PSM can pay out is the custodian's balance and, for USDC while the pocket is not the PSM,
+//! at most the pocket's allowance to the PSM. The rate only rises between oracle updates, so each
+//! limit is the exact bound on the input at the second whose rate pays the most for it:
 //! - into sUSDS (USDC -> sUSDS, USDS -> sUSDS), where a lower rate pays more, the observed
 //!   timestamp;
 //! - out of sUSDS (sUSDS -> USDC, sUSDS -> USDS), where a higher rate pays more, one second later.
@@ -45,9 +46,9 @@
 //!   `ssr` cut put the rate 1.27e-7 below the extrapolation (1.2e-7 below block 28017849's rate).
 //!   The state cannot see an update before its block.
 //! - The pocket's allowance to the PSM is the indexer's read after each block that can change it.
-//!   The indexer emits it in the block that moves the pocket, so a pocket moved off the PSM never
-//!   meets a stale allowance, and the state ignores the allowance while the pocket is the PSM.
-//!   USDC's own controls (a blacklisted pocket, a paused USDC) are not modelled.
+//!   The indexer emits it in the block that moves the pocket, and a delta that moves the pocket to
+//!   a new external address without it fails. USDC's own controls (a blacklisted pocket, a paused
+//!   USDC) are not modelled.
 use std::{any::Any, collections::HashMap};
 
 use alloy::primitives::{uint, Address, U256};
@@ -189,13 +190,31 @@ impl Direction {
     /// - sUSDS -> USDS: 43,117 / 43,839; 96,894, Arbitrum
     ///   0x0d85ba615886775a999be6345354141ddb52cf94334c6d2a76b69b05cf70a4f3.
     ///
-    /// Update the figures with the probe's when the PSM, the oracle or a token changes, and
+    /// Those swaps all ran with the pocket the PSM. While the pocket is external, the PSM pays USDC
+    /// with `transferFrom(pocket)`, which also reads and spends the pocket's allowance, and no
+    /// such swap has run on chain. USDS -> USDC and sUSDS -> USDC then take the larger of the
+    /// observed maximum and the cold probe's external-pocket figure, plus 5%, rounded up to the
+    /// next 100. The cold probe (`SparkPsm3ColdGasProbe`, same file and forks) moves the pocket out
+    /// and approves it in an earlier transaction, then measures the swap as the first call of its
+    /// transaction, with the PSM, the oracle, both tokens and every slot cold and a receiver
+    /// holding no USDC (Base / Arbitrum; pocket the PSM, then external):
+    /// - USDS -> USDC: 81,225 / 81,177, then 89,308 / 89,260.
+    /// - sUSDS -> USDC: 91,014 / 91,748, then 99,097 / 99,831.
+    ///
+    /// The external pocket adds about 8,100 gas on both chains. USDC paid in moves with
+    /// `transferFrom(sender, pocket)` whatever the pocket, so the other directions do not depend
+    /// on it.
+    ///
+    /// Update the figures with the probes' when the PSM, the oracle or a token changes, and
     /// re-sample the swaps.
-    fn gas(self) -> u64 {
+    fn gas(self, usdc_custodian: UsdcCustodian) -> u64 {
+        let external = matches!(usdc_custodian, UsdcCustodian::Pocket { .. });
         match self {
             Self::UsdcToUsds => 63_500,
+            Self::UsdsToUsdc if external => 93_800,
             Self::UsdsToUsdc => 67_400,
             Self::UsdcToSusds => 79_500,
+            Self::SusdsToUsdc if external => 104_900,
             Self::SusdsToUsdc => 92_700,
             Self::UsdsToSusds => 102_300,
             Self::SusdsToUsds => 101_800,
@@ -259,7 +278,8 @@ struct Holding {
     token: Token,
     /// `10 ** decimals`, the asset's precision in `PSM3`.
     precision: U256,
-    /// The custodian's balance of the token, which bounds every swap paying it out.
+    /// The custodian's balance of the token, which bounds every swap paying it out
+    /// ([`SparkPsm3State::payout_bound`]).
     balance: U256,
 }
 
@@ -424,20 +444,15 @@ pub(super) fn decode_balance(token: &Bytes, balance: &Bytes) -> Result<U256, Str
 /// USDC and USDS trade 1:1 after decimal rescaling. Legs with sUSDS trade at the oracle's
 /// conversion rate. The oracle extrapolates that rate from its `SUSDSData` to the block
 /// timestamp, and the state prices at the observed timestamp (see the module documentation).
-/// What the PSM can pay out of the token out bounds every direction ([`Self::payout_bound`]): the
-/// custodian's balance, and while the pocket is not the PSM, for USDC, also the pocket's allowance
-/// to the PSM, since the PSM then pays USDC with `transferFrom(pocket)`.
+/// What the PSM can pay out of the token out bounds every direction: the custodian's balance, and
+/// while the pocket is not the PSM, for USDC, also the pocket's allowance to the PSM, since the PSM
+/// then pays USDC with `transferFrom(pocket)`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SparkPsm3State {
     /// The PSM's address, from which the component id derives ([`component_id`]).
     psm: Address,
-    /// `PSM3.pocket`, the custodian of the USDC.
-    pocket: Address,
-    /// USDC `allowance(pocket, PSM)`, which bounds USDC payouts while the pocket is not the PSM.
-    /// The state ignores it while the pocket is the PSM. A state serialized before the field
-    /// existed reads zero.
-    #[serde(default)]
-    usdc_pocket_allowance: U256,
+    /// `PSM3.pocket`, the custodian of the USDC, and how the PSM pays USDC out of it.
+    usdc_custodian: UsdcCustodian,
     usdc: Holding,
     usds: Holding,
     susds: Holding,
@@ -445,6 +460,78 @@ pub struct SparkPsm3State {
     /// Unix timestamp of the observed block: the block the state was decoded at, then each
     /// block `apply_block` observes. The rate grows every second, so this tracks the chain head.
     observed_timestamp: u64,
+}
+
+/// The custodian of the PSM's USDC, `PSM3.pocket`, and how the PSM pays USDC out of it
+/// (`PSM3._pushAsset`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+enum UsdcCustodian {
+    /// The pocket is the PSM, which pays USDC with `transfer`.
+    Psm,
+    /// The pocket is `address`, from which the PSM pays USDC with `transferFrom(pocket,
+    /// receiver)`. FiatToken refuses a payout past `allowance`, USDC `allowance(pocket, PSM)`, and
+    /// spends it by each payout.
+    Pocket { address: Address, allowance: U256 },
+}
+
+impl UsdcCustodian {
+    /// The custodian of the PSM at `psm` whose pocket is `pocket`, with `allowance` the pocket's
+    /// allowance to the PSM, which means nothing while the pocket is the PSM.
+    fn new(psm: Address, pocket: Address, allowance: U256) -> Self {
+        if pocket == psm {
+            Self::Psm
+        } else {
+            Self::Pocket { address: pocket, allowance }
+        }
+    }
+
+    /// The custodian after a delta that carries `pocket` and `allowance` where they changed.
+    ///
+    /// # Errors
+    /// When the delta moves the pocket to another address than the PSM and the current pocket
+    /// without its allowance, which the indexer emits in every block that moves the pocket.
+    fn after_delta(
+        self,
+        psm: Address,
+        pocket: Option<Address>,
+        allowance: Option<U256>,
+    ) -> Result<Self, String> {
+        let current = match self {
+            Self::Psm => psm,
+            Self::Pocket { address, .. } => address,
+        };
+        let pocket = pocket.unwrap_or(current);
+        if pocket == psm {
+            return Ok(Self::Psm);
+        }
+        let allowance = match (allowance, self) {
+            (Some(allowance), _) => allowance,
+            (None, Self::Pocket { allowance, .. }) if pocket == current => allowance,
+            (None, _) => {
+                return Err(format!(
+                "the pocket moves to {pocket} without attribute {USDC_POCKET_ALLOWANCE_ATTRIBUTE}"
+            ))
+            }
+        };
+        Ok(Self::Pocket { address: pocket, allowance })
+    }
+
+    /// The allowance that bounds a USDC payout: the pocket's while it is not the PSM, `None`
+    /// while the PSM pays USDC itself.
+    fn allowance(self) -> Option<U256> {
+        match self {
+            Self::Psm => None,
+            Self::Pocket { allowance, .. } => Some(allowance),
+        }
+    }
+
+    /// Spends `amount` of the pocket's allowance, as a USDC payout of `amount` does.
+    fn spend(&mut self, amount: U256) -> Result<(), SimulationError> {
+        if let Self::Pocket { allowance, .. } = self {
+            *allowance = safe_sub_u256(*allowance, amount)?;
+        }
+        Ok(())
+    }
 }
 
 /// A PSM's three tokens by role, each with the balance its custodian holds.
@@ -460,9 +547,9 @@ pub struct PsmHoldings {
 
 impl SparkPsm3State {
     /// Builds the state of the PSM at `psm` from its tokens and their custodians' balances.
-    /// `usdc_pocket_allowance` is USDC `allowance(pocket, PSM)`, read only while `pocket` is not
-    /// `psm`. `observed_timestamp` is the timestamp of the block the state is decoded at, which it
-    /// prices at until `apply_block` observes a later one.
+    /// `usdc_pocket_allowance` is USDC `allowance(pocket, PSM)`, which the state ignores while
+    /// `pocket` is `psm`. `observed_timestamp` is the timestamp of the block the state is decoded
+    /// at, which it prices at until `apply_block` observes a later one.
     ///
     /// # Errors
     /// `InvalidSnapshotError::ValueError` when a token's `10 ** decimals` does not fit 256 bits.
@@ -480,8 +567,7 @@ impl SparkPsm3State {
         };
         Ok(Self {
             psm,
-            pocket,
-            usdc_pocket_allowance,
+            usdc_custodian: UsdcCustodian::new(psm, pocket, usdc_pocket_allowance),
             usdc: holding(holdings.usdc)?,
             usds: holding(holdings.usds)?,
             susds: holding(holdings.susds)?,
@@ -535,10 +621,9 @@ impl SparkPsm3State {
     /// refuses past the allowance.
     fn payout_bound(&self, asset_out: Asset) -> U256 {
         let balance = self.holding(asset_out).balance;
-        if asset_out == Asset::Usdc && self.pocket != self.psm {
-            balance.min(self.usdc_pocket_allowance)
-        } else {
-            balance
+        match (asset_out, self.usdc_custodian.allowance()) {
+            (Asset::Usdc, Some(allowance)) => balance.min(allowance),
+            _ => balance,
         }
     }
 
@@ -575,7 +660,7 @@ impl SparkPsm3State {
     }
 
     /// The limit of `direction` (see `# Limits` in the module documentation) and its conversion at
-    /// the observed timestamp. Out of sUSDS the limit is the custodian bound a second after the
+    /// the observed timestamp. Out of sUSDS the limit is the bound on the input a second after the
     /// observed block, whose rate pays more.
     ///
     /// # Errors
@@ -598,12 +683,13 @@ impl SparkPsm3State {
             }
             Conversion::OneToOne | Conversion::ToSusds(_) => observed,
         };
-        Ok((self.custodian_bound_in(direction, worst)?, observed))
+        Ok((self.payout_bound_in(direction, worst)?, observed))
     }
 
     /// The largest input whose quote at `conversion` pays at most [`Self::payout_bound`] of the
-    /// token out: the bound the PSM enforces.
-    fn custodian_bound_in(
+    /// token out. Past it the payout reverts: the token refuses to move more than the custodian
+    /// holds, and FiatToken a `transferFrom` past the pocket's allowance.
+    fn payout_bound_in(
         &self,
         direction: Direction,
         conversion: Conversion,
@@ -670,8 +756,8 @@ impl SparkPsm3State {
         paid_in.balance = safe_add_u256(paid_in.balance, amount_in)?;
         let paid_out = next.holding_mut(asset_out);
         paid_out.balance = safe_sub_u256(paid_out.balance, amount_out)?;
-        if asset_out == Asset::Usdc && next.pocket != next.psm {
-            next.usdc_pocket_allowance = safe_sub_u256(next.usdc_pocket_allowance, amount_out)?;
+        if asset_out == Asset::Usdc {
+            next.usdc_custodian.spend(amount_out)?;
         }
         Ok(next)
     }
@@ -727,7 +813,8 @@ impl ProtocolSim for SparkPsm3State {
     ///
     /// # Errors
     /// `InvalidInput` for a token the PSM does not hold, the same token twice or a zero input; a
-    /// `RecoverableError` for an input above the custodian's bound ([`Self::payout_bound`]), an
+    /// `RecoverableError` for an input paying more than the PSM can pay out of the token out (the
+    /// custodian's balance and, for USDC from an external pocket, its allowance to the PSM), an
     /// oracle revert or a zero rate.
     fn get_amount_out(
         &self,
@@ -743,7 +830,7 @@ impl ProtocolSim for SparkPsm3State {
             ));
         }
         let conversion = self.conversion(direction)?;
-        let max_amount_in = self.custodian_bound_in(direction, conversion)?;
+        let max_amount_in = self.payout_bound_in(direction, conversion)?;
         if amount_in > u256_to_biguint(max_amount_in) {
             return Err(SimulationError::RecoverableError(format!(
                 "amount in {amount_in} exceeds {max_amount_in}, the largest input paying at most \
@@ -759,21 +846,21 @@ impl ProtocolSim for SparkPsm3State {
         let amount_out = self.quote(direction, conversion, amount_in)?;
         Ok(GetAmountOutResult {
             amount: u256_to_biguint(amount_out),
-            gas: BigUint::from(direction.gas()),
+            gas: BigUint::from(direction.gas(self.usdc_custodian)),
             new_state: Box::new(self.after_swap(direction, amount_in, amount_out)?),
         })
     }
 
     /// The limit of the direction (see `# Limits` in the module documentation) and what the PSM can
-    /// pay out of the token out ([`Self::payout_bound`]): the custodian's balance, and for USDC
-    /// while the pocket is not the PSM, at most the pocket's allowance to the PSM.
+    /// pay out of the token out: the custodian's balance, and for USDC while the pocket is not the
+    /// PSM, at most the pocket's allowance to the PSM.
     ///
     /// That bound is an upper bound on the output, which the limit input may fall short of by
-    /// dust. The PSM floors each output, so no input pays exactly the balance when the output is
+    /// dust. The PSM floors each output, so no input pays exactly the bound when the output is
     /// quantised (USDC -> sUSDS pays multiples of 1e12 wei). Out of sUSDS, the limit is priced a
     /// second after the observed block, so the state's own quote at the limit falls short of the
-    /// balance by up to `ssr - 1` of the output. The balance is what bounds the venue; the dust
-    /// below it is not reachable capacity.
+    /// bound by up to `ssr - 1` of the output. The bound is what limits the venue; the dust below
+    /// it is not reachable capacity.
     ///
     /// # Errors
     /// `InvalidInput` for a token the PSM does not hold or the same token twice; a
@@ -793,6 +880,10 @@ impl ProtocolSim for SparkPsm3State {
     /// Applies the oracle's `ssr`, `chi` and `rho`, the `pocket`, the `usdc_pocket_allowance` and
     /// the component balances that `delta` and `balances` carry, all or none. Ignores every other
     /// attribute.
+    ///
+    /// # Errors
+    /// A `DecodeError` for a value of the wrong width, or for a delta that moves the pocket to an
+    /// address other than the PSM and the current pocket without its `usdc_pocket_allowance`.
     fn delta_transition(
         &mut self,
         delta: ProtocolStateDelta,
@@ -819,11 +910,14 @@ impl ProtocolSim for SparkPsm3State {
         }
 
         let AttributeValues { ssr, chi, rho, pocket, usdc_pocket_allowance } = values;
+        let usdc_custodian = self
+            .usdc_custodian
+            .after_delta(self.psm, pocket, usdc_pocket_allowance)
+            .map_err(TransitionError::DecodeError)?;
         self.oracle.ssr = ssr.unwrap_or(self.oracle.ssr);
         self.oracle.chi = chi.unwrap_or(self.oracle.chi);
         self.oracle.rho = rho.unwrap_or(self.oracle.rho);
-        self.pocket = pocket.unwrap_or(self.pocket);
-        self.usdc_pocket_allowance = usdc_pocket_allowance.unwrap_or(self.usdc_pocket_allowance);
+        self.usdc_custodian = usdc_custodian;
         for (asset, balance) in new_balances {
             self.holding_mut(asset).balance = balance;
         }
@@ -939,7 +1033,7 @@ mod tests {
 
     use super::*;
     use crate::evm::protocol::spark_psm3::test_fixtures::{
-        token, tokens, Deployment, ARB_PSM, BASE_PSM, BASE_USDC, BASE_USDS,
+        token, tokens, Deployment, ARB_PSM, BASE_PSM, BASE_USDC, BASE_USDS, EXTERNAL_POCKET,
     };
 
     /// `getSUSDSData()` at Base blocks 28017700-28017849, before the update at 28017850.
@@ -1417,7 +1511,7 @@ mod tests {
         let exact_in = u(exact_in);
         assert_eq!(
             state
-                .custodian_bound_in(direction, conversion)
+                .payout_bound_in(direction, conversion)
                 .unwrap(),
             exact_in
         );
@@ -1486,11 +1580,13 @@ mod tests {
         }
     }
 
-    /// For random oracle data, timestamps and balances, in every direction: the quote at the
-    /// exact bound pays at most the balance, the quote one unit past it pays more,
-    /// `get_amount_out` agrees on both sides, and the smallest input paying the at-bound output
-    /// pays exactly it. `get_limits` reports the exact bound of the second whose rate pays the
-    /// most, and its quote pays at most the balance at the observed timestamp and a second later.
+    /// For random oracle data, timestamps, balances and, in half the states, an external pocket
+    /// with a random allowance, in every direction: the quote at the exact bound pays at most what
+    /// the PSM can pay out, the quote one unit past it pays more, `get_amount_out` agrees on both
+    /// sides, and the smallest input paying the at-bound output pays exactly it. `get_limits`
+    /// reports that payout bound and the exact bound on the input at the second whose rate pays
+    /// the most, whose quote pays at most the payout bound at the observed timestamp and a second
+    /// later.
     #[test]
     fn test_limits_bound_quotes_exactly_on_random_states() {
         let mut rng = SplitMix(7);
@@ -1509,8 +1605,14 @@ mod tests {
             let rho = 1_700_000_000 + rng.next() % 100_000_000;
             let elapsed = rng.next() % 3_000_000;
             let balances = [rng.below_bits(48), rng.below_bits(90), rng.below_bits(90)];
-            let state =
+            let mut state =
                 psm_state(Deployment::Base, SusdsData { ssr, chi, rho }, rho + elapsed, balances);
+            if rng.next() % 2 == 0 {
+                state.usdc_custodian = UsdcCustodian::Pocket {
+                    address: Address::from_str(EXTERNAL_POCKET).unwrap(),
+                    allowance: rng.below_bits(48),
+                };
+            }
             let later = a_second_later(&state);
             for pair_name in pair_names {
                 let (token_in, token_out) = pair(&state, pair_name);
@@ -1520,9 +1622,20 @@ mod tests {
                 let limit = biguint_to_u256(&limit);
                 let max_out = biguint_to_u256(&max_out);
                 let direction = direction_of(&state, pair_name);
+                let asset_out = direction.asset_out();
+                let balance_out = state.holding(asset_out).balance;
+                assert_eq!(
+                    max_out,
+                    match (asset_out, state.usdc_custodian) {
+                        (Asset::Usdc, UsdcCustodian::Pocket { allowance, .. }) =>
+                            balance_out.min(allowance),
+                        _ => balance_out,
+                    },
+                    "{pair_name}"
+                );
                 let conversion = state.conversion(direction).unwrap();
                 let max_in = state
-                    .custodian_bound_in(direction, conversion)
+                    .payout_bound_in(direction, conversion)
                     .unwrap();
                 // The limit is the exact bound at the second whose rate pays the most: the
                 // quote there pays at most the balance, and one unit more pays past it.
@@ -1769,6 +1882,7 @@ mod tests {
                     Bytes::from(u("1000000001395766281313196627").to_be_bytes_trimmed_vec()),
                 ),
                 (POCKET_ATTRIBUTE.to_string(), Bytes::from_str(new_pocket).unwrap()),
+                (USDC_POCKET_ALLOWANCE_ATTRIBUTE.to_string(), Bytes::from(vec![5u8])),
                 ("block_timestamp".to_string(), Bytes::from(vec![1u8])),
             ]),
             deleted_attributes: HashSet::new(),
@@ -1787,7 +1901,13 @@ mod tests {
             state.oracle,
             SusdsData { ssr: 1_000_000_001_395_766_281_313_196_627, ..BASE_PIN }
         );
-        assert_eq!(state.pocket, Address::from_str(new_pocket).unwrap());
+        assert_eq!(
+            state.usdc_custodian,
+            UsdcCustodian::Pocket {
+                address: Address::from_str(new_pocket).unwrap(),
+                allowance: U256::from(5u8)
+            }
+        );
         assert_eq!(state.usds.balance, U256::from(7u8));
         assert_eq!(state.usdc.balance, u("999981318284"));
         assert_eq!(state.susds.balance, u("3626009143756592620727718"));
@@ -1808,7 +1928,7 @@ mod tests {
         state
             .delta_transition(delta, &HashMap::new(), &Balances::default())
             .unwrap();
-        assert_eq!(state.usdc_pocket_allowance, U256::from(1_000_000u32));
+        assert_eq!(state.usdc_custodian.allowance(), Some(U256::from(1_000_000u32)));
         let (usds, usdc) = pair(&state, "USDS->USDC");
         assert_eq!(
             state
@@ -1902,24 +2022,29 @@ mod tests {
         assert_eq!(state, before);
     }
 
-    /// The external pocket of the fork replays (`.claude/integrations/spark-psm3/fork/`).
-    const FORK_POCKET: &str = "0x00000000000000000000000000000000000fe7e1";
+    /// Stands for the PSM's own address as a pocket in the custodian cases.
+    const PSM_POCKET: &str = "psm";
+    /// Another external pocket.
+    const OTHER_POCKET: &str = "0x00000000000000000000000000000000000000aa";
 
-    /// The pinned state with its pocket moved to `FORK_POCKET`, holding the PSM's USDC, and that
-    /// pocket's allowance to the PSM set to `allowance`: the state of the fork replays.
+    /// The pinned state with its pocket moved to `EXTERNAL_POCKET`, holding the PSM's USDC, and
+    /// that pocket's allowance to the PSM set to `allowance`: the state of the external-pocket
+    /// fork tests.
     fn with_external_pocket(deployment: Deployment, allowance: &str) -> SparkPsm3State {
         let mut state = pinned(deployment);
-        state.pocket = Address::from_str(FORK_POCKET).unwrap();
-        state.usdc_pocket_allowance = u(allowance);
+        state.usdc_custodian = UsdcCustodian::Pocket {
+            address: Address::from_str(EXTERNAL_POCKET).unwrap(),
+            allowance: u(allowance),
+        };
         state
     }
 
-    /// USDC payouts from an external pocket against the fork replays of
-    /// `.claude/integrations/spark-psm3/fork/fork_allowance.py` (Base 62720000, Arbitrum
-    /// 527850000, every block at the fork block's timestamp): the PSM owner calls `setPocket`, the
-    /// pocket approves the PSM for `allowance`, and `swapExactIn` pays `received` for 1000 tokens
-    /// (`below`) and for `at_bound`, the largest input paying at most min(pocket USDC, allowance),
-    /// and reverts one unit past it. The pocket's USDC equals the pinned USDC balance. The state
+    /// USDC payouts from an external pocket against the fork tests of `SparkPsm3Pocket.t.sol`
+    /// (crates/tycho-execution/contracts/test/protocols; Base 62720000, Arbitrum 527850000), which
+    /// assert the same amounts: the PSM owner calls `setPocket`, the pocket approves the PSM for
+    /// `allowance`, and `swapExactIn` pays `received` for 1000 tokens (`below`) and for
+    /// `at_bound`, the largest input paying at most min(pocket USDC, allowance), and reverts one
+    /// unit past it. The pocket's USDC equals the pinned USDC balance. The state
     /// quotes the same amounts, refuses one unit past the bound, spends the allowance by the
     /// payout, and reports min(balance, allowance) as the maximum output.
     #[rstest]
@@ -2047,7 +2172,7 @@ mod tests {
             .as_any()
             .downcast_ref::<SparkPsm3State>()
             .unwrap();
-        assert_eq!(after.usdc_pocket_allowance, u(allowance) - u(received_at_bound));
+        assert_eq!(after.usdc_custodian.allowance(), Some(u(allowance) - u(received_at_bound)));
         assert!(matches!(
             state.get_amount_out(&at_bound + 1u8, &token_in, &token_out),
             Err(SimulationError::RecoverableError(ref message)) if message.contains("exceeds")
@@ -2092,27 +2217,117 @@ mod tests {
             .is_ok());
     }
 
-    /// While the pocket is the PSM the allowance means nothing, so a stale value, which the
-    /// indexer leaves at zero but a delta could carry, does not bound USDC payouts.
+    /// While the pocket is the PSM the allowance means nothing: `try_new` drops it, and it does not
+    /// bound USDC payouts.
     #[test]
-    fn test_the_allowance_is_ignored_while_the_pocket_is_the_psm() {
-        let mut state = pinned(Deployment::Base);
-        state.usdc_pocket_allowance = U256::from(5u8);
+    fn test_the_allowance_is_dropped_while_the_pocket_is_the_psm() {
+        let psm = Address::from_str(BASE_PSM).unwrap();
+        let state = SparkPsm3State::try_new(
+            psm,
+            psm,
+            U256::from(5u8),
+            holdings(tokens(Deployment::Base), [u("999981318284"), U256::ZERO, U256::ZERO]),
+            BASE_PIN,
+            BASE_PIN_TS,
+        )
+        .unwrap();
+        assert_eq!(state.usdc_custodian, UsdcCustodian::Psm);
         let (usds, usdc) = pair(&state, "USDS->USDC");
         let (max_in, max_out) = state
-            .get_limits(usds.address.clone(), usdc.address.clone())
+            .get_limits(usds.address, usdc.address)
             .unwrap();
         assert_eq!(max_out, BigUint::from(999_981_318_284u64));
         assert_eq!(max_in, u256_to_biguint(u("999981318284999999999999")));
-        let after = state
-            .get_amount_out(max_in, &usds, &usdc)
-            .unwrap()
-            .new_state;
-        let after = after
-            .as_any()
-            .downcast_ref::<SparkPsm3State>()
-            .unwrap();
-        assert_eq!(after.usdc_pocket_allowance, U256::from(5u8));
+    }
+
+    /// A delta sets the custodian from the pocket and allowance it carries, keeping what it does
+    /// not carry, and fails when it moves the pocket to a new external address without its
+    /// allowance, leaving the state as it was.
+    #[rstest]
+    #[case::allowance_while_the_psm(PSM_POCKET, None, Some(5), Ok(None))]
+    #[case::out_with_allowance(PSM_POCKET, Some(EXTERNAL_POCKET), Some(5), Ok(Some((EXTERNAL_POCKET, 5))))]
+    #[case::out_without_allowance(PSM_POCKET, Some(EXTERNAL_POCKET), None, Err(()))]
+    #[case::allowance_only(EXTERNAL_POCKET, None, Some(5), Ok(Some((EXTERNAL_POCKET, 5))))]
+    #[case::same_pocket_keeps_allowance(EXTERNAL_POCKET, Some(EXTERNAL_POCKET), None, Ok(Some((EXTERNAL_POCKET, 7))))]
+    #[case::moved_without_allowance(EXTERNAL_POCKET, Some(OTHER_POCKET), None, Err(()))]
+    #[case::moved_with_allowance(EXTERNAL_POCKET, Some(OTHER_POCKET), Some(5), Ok(Some((OTHER_POCKET, 5))))]
+    #[case::back_to_the_psm(EXTERNAL_POCKET, Some(PSM_POCKET), None, Ok(None))]
+    fn test_delta_transition_sets_the_usdc_custodian(
+        #[case] pocket: &str,
+        #[case] new_pocket: Option<&str>,
+        #[case] new_allowance: Option<u8>,
+        #[case] expected: Result<Option<(&str, u8)>, ()>,
+    ) {
+        let custodian = |pocket: &str, allowance: u8| match pocket {
+            PSM_POCKET => UsdcCustodian::Psm,
+            _ => UsdcCustodian::Pocket {
+                address: Address::from_str(pocket).unwrap(),
+                allowance: U256::from(allowance),
+            },
+        };
+        let mut state = pinned(Deployment::Base);
+        state.usdc_custodian = custodian(pocket, 7);
+        let before = state.clone();
+        let mut attributes = HashMap::new();
+        if let Some(new_pocket) = new_pocket {
+            let address = if new_pocket == PSM_POCKET { BASE_PSM } else { new_pocket };
+            attributes.insert(POCKET_ATTRIBUTE.to_string(), Bytes::from_str(address).unwrap());
+        }
+        if let Some(allowance) = new_allowance {
+            attributes
+                .insert(USDC_POCKET_ALLOWANCE_ATTRIBUTE.to_string(), Bytes::from(vec![allowance]));
+        }
+        let delta = ProtocolStateDelta {
+            component_id: BASE_PSM.to_string(),
+            updated_attributes: attributes,
+            deleted_attributes: HashSet::new(),
+        };
+        let result = state.delta_transition(delta, &HashMap::new(), &Balances::default());
+        match expected {
+            Ok(expected) => {
+                result.unwrap();
+                let expected = expected
+                    .map_or(UsdcCustodian::Psm, |(pocket, allowance)| custodian(pocket, allowance));
+                assert_eq!(state.usdc_custodian, expected);
+            }
+            Err(()) => {
+                assert!(
+                    matches!(result, Err(TransitionError::DecodeError(ref message))
+                        if message.contains(USDC_POCKET_ALLOWANCE_ATTRIBUTE)),
+                    "{result:?}"
+                );
+                assert_eq!(state, before);
+            }
+        }
+    }
+
+    /// Each direction's gas, by who pays the USDC out (see [`Direction::gas`]).
+    #[rstest]
+    #[case::usdc_to_usds("USDC->USDS", 63_500, 63_500)]
+    #[case::usds_to_usdc("USDS->USDC", 67_400, 93_800)]
+    #[case::usdc_to_susds("USDC->sUSDS", 79_500, 79_500)]
+    #[case::susds_to_usdc("sUSDS->USDC", 92_700, 104_900)]
+    #[case::usds_to_susds("USDS->sUSDS", 102_300, 102_300)]
+    #[case::susds_to_usds("sUSDS->USDS", 101_800, 101_800)]
+    fn test_gas_depends_on_who_pays_the_usdc(
+        #[case] pair_name: &str,
+        #[case] psm_pocket: u64,
+        #[case] external_pocket: u64,
+    ) {
+        for (state, gas) in [
+            (pinned(Deployment::Base), psm_pocket),
+            (with_external_pocket(Deployment::Base, "99998131828"), external_pocket),
+        ] {
+            let (token_in, token_out) = pair(&state, pair_name);
+            let result = state
+                .get_amount_out(
+                    BigUint::from(10u8).pow(token_in.decimals + 3),
+                    &token_in,
+                    &token_out,
+                )
+                .unwrap();
+            assert_eq!(result.gas, BigUint::from(gas));
+        }
     }
 
     /// USDC paid in to an external pocket raises its balance but leaves its allowance.
@@ -2129,7 +2344,7 @@ mod tests {
             .downcast_ref::<SparkPsm3State>()
             .unwrap();
         assert_eq!(after.usdc.balance, u("999982318284"));
-        assert_eq!(after.usdc_pocket_allowance, u("99998131828"));
+        assert_eq!(after.usdc_custodian.allowance(), Some(u("99998131828")));
     }
 
     #[rstest]
@@ -2441,9 +2656,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_serde_round_trips() {
-        let state = pinned(Deployment::Arbitrum);
+    #[rstest]
+    #[case::psm_pocket(pinned(Deployment::Arbitrum))]
+    #[case::external_pocket(with_external_pocket(Deployment::Arbitrum, "999959565347"))]
+    fn test_serde_round_trips(#[case] state: SparkPsm3State) {
         let boxed: Box<dyn ProtocolSim> = Box::new(state.clone());
         let json = serde_json::to_string(&boxed).unwrap();
         let back: Box<dyn ProtocolSim> = serde_json::from_str(&json).unwrap();

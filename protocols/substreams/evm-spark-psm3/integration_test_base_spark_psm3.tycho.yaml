@@ -5,8 +5,8 @@ protocol_system: "spark_psm3"
 protocol_type_names:
   - "spark_psm3"
 module_name: "map_protocol_changes"
-# The PSM holds USDS and sUSDS, and its pocket holds USDC. The pocket is the PSM itself in this range
-# (`pocket()` at blocks 28017699 and 28017950).
+# The PSM holds USDS and sUSDS, and its pocket holds USDC. The pocket is the PSM itself in this
+# range (`pocket()` at blocks 28017699 and 28017950).
 balance_lens: ComponentIdBalances
 # Every direction is bounded by the holder's balance of the token out. Settlement reverts
 # with SafeERC20/transfer-failed one wei past it.
