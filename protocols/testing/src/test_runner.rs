@@ -20,7 +20,7 @@ use tycho_execution::encoding::evm::utils::bytes_to_address;
 use tycho_simulation::{
     evm::{
         protocol::{
-            u256_num::bytes_to_u256,
+            checkable::LimitKind, u256_num::bytes_to_u256,
             uniswap_v4::hooks::hook_handler_creator::initialize_hook_handlers,
         },
         stream::ProtocolStreamBuilder,
@@ -58,7 +58,7 @@ use crate::{
     balances,
     config::{
         component_directions, DeclaredTolerance, Direction, ExecutionTolerances, Harness,
-        IntegrationTest, IntegrationTestsConfig, LimitKind, ProtocolComponentWithTestConfig, Skip,
+        IntegrationTest, IntegrationTestsConfig, ProtocolComponentWithTestConfig, Skip,
     },
     execution,
     report::{CheckId, Checks, Finished, Report},
@@ -2161,10 +2161,7 @@ mod tests {
     use tycho_simulation::tycho_common::{
         models::protocol::ProtocolComponentState, simulation::protocol_sim::ProtocolSim, Bytes,
     };
-    use tycho_test::{
-        execution::models::Transaction,
-        expectations::{DeclaredBy, LimitKind},
-    };
+    use tycho_test::{execution::models::Transaction, expectations::DeclaredBy};
 
     use super::*;
     use crate::{
@@ -2256,12 +2253,13 @@ mod tests {
         pools_update_over(ids, ["0x01", "0x02"])
     }
 
-    /// An update with a uniswap v2 pool for each id, all over `tokens`.
+    /// An update with a constant-product pool for each id, all over `tokens`: an Aerodrome V1
+    /// volatile pool, whose limit is soft.
     fn pools_update_over(
         ids: &[&str],
         tokens: [&str; 2],
     ) -> (Update, HashMap<String, ProtocolComponentModel>) {
-        use tycho_simulation::evm::protocol::uniswap_v2::state::UniswapV2State;
+        use tycho_simulation::evm::protocol::aerodrome_v1::state::AerodromeV1State;
         let token = |address: &str| {
             Token::new(&Bytes::from_str(address).unwrap(), "T", 18, 0, &[], Chain::Ethereum, 100)
         };
@@ -2269,7 +2267,10 @@ mod tests {
         let mut components = HashMap::new();
         for id in ids {
             let reserve = U256::from(1_000_000u64);
-            states.insert(id.to_string(), Box::new(UniswapV2State::new(reserve, reserve)));
+            states.insert(
+                id.to_string(),
+                Box::new(AerodromeV1State::new(reserve, reserve, false, 30, 18, 18)),
+            );
             components.insert(
                 id.to_string(),
                 ProtocolComponentModel::new(
@@ -2374,9 +2375,10 @@ tests:
             components.remove(id);
         }
         if let Some(id) = empty {
-            update
-                .states
-                .insert(id.to_string(), Box::new(UniswapV2State::new(U256::ZERO, U256::ZERO)));
+            update.states.insert(
+                id.to_string(),
+                Box::new(UniswapV2State::new(Default::default(), Default::default())),
+            );
         }
         let no_skips = HashMap::new();
         ladder::run_ladder(

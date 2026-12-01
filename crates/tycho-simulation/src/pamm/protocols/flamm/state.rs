@@ -20,7 +20,7 @@ use crate::{
         sim::{self, SwapDirection},
     },
     evm::{
-        protocol::u256_num::{biguint_to_u256, u256_to_biguint},
+        protocol::u256_num::{biguint_to_uint, u256_to_biguint},
         query_pool_swap::query_pool_swap,
     },
     pamm::protocols::flamm::{gas::SideGas, ladder::Ladder},
@@ -165,7 +165,7 @@ impl ProtocolSim for FlammPairState {
             &token_in.address,
             &token_out.address,
         )?;
-        let input = biguint_to_u256(&amount_in);
+        let input: U256 = biguint_to_uint(&amount_in)?;
         let ladder = self.ladder(direction);
         let Some(output) = ladder.output(input) else {
             let below = ladder

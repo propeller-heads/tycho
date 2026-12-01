@@ -101,6 +101,7 @@ pub const PROTOCOLS_NEEDING_APPROVAL: &[&str] = &[
     "ring_swap_v2",
     "sky",
     BAIBAI_PROTOCOL_SYSTEM,
+    "pamm:kipseli",
 ];
 
 /// Whether the router must approve the protocol before swapping (see
@@ -173,8 +174,15 @@ pub const SUBSIDY_GAS: u64 = 65_000;
 
 /// `outputToRouter = true`: the pool sends output to the router, which then does an extra
 /// `_transferOut` to the receiver.
-pub const PROTOCOLS_OUTPUT_TO_ROUTER: &[&str] =
-    &["vm:curve", "rocketpool", "fluid_v1", "native_wrapper", "lido_v4", "rfq:euclid"];
+pub const PROTOCOLS_OUTPUT_TO_ROUTER: &[&str] = &[
+    "vm:curve",
+    "rocketpool",
+    "fluid_v1",
+    "native_wrapper",
+    "lido_v4",
+    "rfq:euclid",
+    "pamm:kipseli",
+];
 
 /// Mainnet stETH, the only Lido input token whose leg the router has to approve. Lido is
 /// configured on mainnet only, so a plain constant is enough.

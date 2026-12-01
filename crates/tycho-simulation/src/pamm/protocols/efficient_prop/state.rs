@@ -18,7 +18,7 @@ use crate::{
         component::PairState,
         sim::{self, SwapDirection},
     },
-    evm::protocol::u256_num::{biguint_to_u256, u256_to_biguint},
+    evm::protocol::u256_num::{biguint_to_uint, u256_to_biguint},
     pamm::protocols::efficient_prop::ladder::{FillPath, Ladder, Refusal},
 };
 
@@ -887,7 +887,7 @@ impl ProtocolSim for EfficientPropState {
         if amount_in.bits() > 256 {
             return Err(SimulationError::InvalidInput("amount exceeds uint256".into(), None));
         }
-        let asked = biguint_to_u256(&amount_in);
+        let asked: U256 = biguint_to_uint(&amount_in)?;
         match self.side(direction).quote(asked) {
             Ok((output, path)) => Ok(GetAmountOutResult::new(
                 u256_to_biguint(output),

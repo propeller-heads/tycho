@@ -7587,7 +7587,7 @@ mod tests {
                 },
                 slots::{HeadWords, SLOT_RULE},
             };
-            use crate::evm::protocol::u256_num::{biguint_to_u256, u256_to_biguint};
+            use crate::evm::protocol::u256_num::{biguint_to_uint, u256_to_biguint};
 
             /// BaseTime's address, unpadded and lower-case, as calldata and parameters carry it.
             const BASE_TIME_HEX: &str = "4200000000000000000000000000000000000030";
@@ -7807,7 +7807,11 @@ mod tests {
                         .into_iter()
                         .filter(|amount| !amount.is_zero())
                         .map(|amount| {
-                            (amount, book_out(amount).map(|result| biguint_to_u256(&result.amount)))
+                            (
+                                amount,
+                                book_out(amount)
+                                    .map(|result| biguint_to_uint(&result.amount).unwrap()),
+                            )
                         })
                         .collect();
                     sides.push(SideRead {
