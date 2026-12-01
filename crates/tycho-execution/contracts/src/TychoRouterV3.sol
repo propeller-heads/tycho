@@ -22,6 +22,7 @@ import {
     ReentrancyGuard
 } from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import {Pausable} from "@openzeppelin/contracts/utils/Pausable.sol";
+import {LowLevelCall} from "@openzeppelin/contracts/utils/LowLevelCall.sol";
 import {Dispatcher} from "./Dispatcher.sol";
 import {LibSwap} from "../lib/LibSwap.sol";
 import {ETH_ADDRESS} from "../lib/NativeETH.sol";
@@ -83,6 +84,7 @@ error TychoRouter__ExpiredClientSignature(
     uint256 deadline, uint256 blockTimestamp
 );
 error TychoRouter__ZeroInput();
+error TychoRouter__InvalidRouteSelector(bytes4 selector);
 
 struct ClientFeeParams {
     uint32 clientFeeBps;
@@ -144,6 +146,9 @@ contract TychoRouterV3 is
         address indexed oldCalculator, address indexed newCalculator
     );
     event FeesTaken(address indexed token, FeeRecipient[] fees);
+    /// @notice The primary route reverted with `primaryError` and the
+    ///         fallback route ran.
+    event FallbackRouteUsed(bytes primaryError);
 
     /**
      * @param permit2_ The Permit2 contract.
@@ -538,6 +543,53 @@ contract TychoRouterV3 is
             clientFeeParams,
             swapData
         );
+    }
+
+    /**
+     * @notice Runs `primaryRoute`. If it reverts, runs `fallbackRoute`
+     *         instead.
+     * @dev Each route is an encoded call to one of this router's swap
+     *      functions. It runs with the caller's `msg.sender` and `msg.value`
+     *      and with that function's own checks. Only one route keeps its
+     *      effects. The gas limit must cover a failed primary route plus the
+     *      fallback route.
+     */
+    function swapWithFallback(
+        bytes calldata primaryRoute,
+        bytes calldata fallbackRoute
+    ) external payable returns (uint256) {
+        _validateRouteSelector(primaryRoute);
+        _validateRouteSelector(fallbackRoute);
+        // No lock or pause check here: the swap function called has both,
+        // and a lock held here would make it revert.
+        // forge-lint: disable-next-item(low-level-calls) Solidity has no high-level delegatecall.
+        (bool success, bytes memory result) =
+            address(this).delegatecall(primaryRoute);
+        if (!success) {
+            // slither-disable-next-line reentrancy-events The call before it reverted, so none of that call's events remain.
+            emit FallbackRouteUsed(result);
+            // forge-lint: disable-next-item(low-level-calls) Solidity has no high-level delegatecall.
+            (success, result) = address(this).delegatecall(fallbackRoute);
+            if (!success) {
+                LowLevelCall.bubbleRevert(result);
+            }
+        }
+        return abi.decode(result, (uint256));
+    }
+
+    /// @dev Reverts unless `route` calls one of the six swap functions.
+    function _validateRouteSelector(bytes calldata route) internal pure {
+        bytes4 selector = bytes4(route[:4]);
+        if (
+            selector != this.singleSwap.selector
+                && selector != this.singleSwapPermit2.selector
+                && selector != this.sequentialSwap.selector
+                && selector != this.sequentialSwapPermit2.selector
+                && selector != this.splitSwap.selector
+                && selector != this.splitSwapPermit2.selector
+        ) {
+            revert TychoRouter__InvalidRouteSelector(selector);
+        }
     }
 
     /**

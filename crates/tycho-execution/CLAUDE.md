@@ -40,7 +40,7 @@ Entry (e.g. splitSwap)
 
 | Contract                       | Purpose                                                                                                                                                                                                                                                        |
 |--------------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `TychoRouterV3.sol`              | Entry point. 3 swap strategies (single/sequential/split) x 2 funding modes (transferFrom/Permit2) = 6 public methods. `_finalizeSwap()` takes fees, transfers the final output to the receiver and checks it against `minAmountOut`. The receiver cannot be the router |
+| `TychoRouterV3.sol`              | Entry point. 3 swap strategies (single/sequential/split) x 2 funding modes (transferFrom/Permit2) = 6 public methods, plus `swapWithFallback`, which runs one of them and a second one if the first reverts (see "Route fallback"). `_finalizeSwap()` takes fees, transfers the final output to the receiver and checks it against `minAmountOut`. The receiver cannot be the router |
 | `Dispatcher.sol`               | Executor dispatch. Executors passed to the router constructor are active at deployment; ones added later with `setExecutors` wait 1 day. Balance-diff verification of swap outputs. Queries transfer data via staticcall, executes swaps via delegatecall                                                                                           |
 | `TransferManager.sol`          | Caps transferFrom to the declared input amount. `_transferOut` for output transfers (handles FoT/rebasing tokens via balance-diff). 5 transfer scenarios depending on context                                                                                  |
 | `FeeCalculator.sol`            | Dual fee system: router fee on output + router fee on client fee. Per-client custom rates. Upgradeable without redeploying router                                                                                                                              |
@@ -67,6 +67,22 @@ reverts with `TychoRouter__NegativeSlippage` when it is below `minAmountOut`.
 
 **Fee accounting**: `_takeFees()` transfers each fee to its recipient (`safeTransfer`, or `sendValue` for native ETH).
 A recipient that cannot accept the token reverts the swap.
+
+### Route fallback (`swapWithFallback`)
+
+`swapWithFallback(primaryRoute, fallbackRoute)` takes two encoded calls to the six swap methods. It delegatecalls the
+router itself with the first. If that call reverts for any reason, it emits `FallbackRouteUsed` with the revert data
+and delegatecalls the router with the second.
+
+- The delegatecall keeps `msg.sender` and `msg.value`, so each route passes the swap method's own checks (lock, pause,
+  client signature, `msg.value`, Permit2) as a direct call does. `swapWithFallback` MUST NOT take the lock itself: the
+  swap method would then revert.
+- Only one route keeps its effects. `msg.value` is spent once, and both routes can carry the same Permit2 permit.
+- Each route carries its own `expectedAmountOut`, `minAmountOut` and client signature.
+- Both routes MUST call one of the six swap methods. Any other selector reverts
+  `TychoRouter__InvalidRouteSelector` before either route runs.
+- The transaction gas limit MUST cover a failed primary route plus the fallback route. `eth_estimateGas` on a route
+  whose primary succeeds returns less.
 
 ### Fee System (`FeeCalculator.sol`)
 
