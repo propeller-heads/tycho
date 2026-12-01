@@ -551,9 +551,13 @@ fn tracing_params_data(params: &TracingParams) -> Result<serde_json::Value, Stor
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use diesel_async::AsyncPgConnection;
     use tycho_common::models::{
-        blockchain::{Block, EntryPointWithTracingParams, RPCTracerParams},
+        blockchain::{
+            AccountOverrides, Block, EntryPointWithTracingParams, RPCTracerParams, StorageOverride,
+        },
         Chain,
     };
 
@@ -988,6 +992,91 @@ mod tests {
                 "EntryPointTracingParams".to_string(),
                 format!("ep, {:?}", params(9))
             ))
+        );
+    }
+
+    /// Id of the stored params of the instance whose data is the data of `params`.
+    async fn stored_params_id(
+        conn: &mut AsyncPgConnection,
+        instance: InstanceId,
+        params: &TracingParams,
+    ) -> i64 {
+        entry_point_tracing_params::table
+            .filter(entry_point_tracing_params::instance_id.eq(instance))
+            .filter(entry_point_tracing_params::data.eq(tracing_params_data(params).unwrap()))
+            .select(entry_point_tracing_params::id)
+            .first(conn)
+            .await
+            .expect("loading the params id failed")
+    }
+
+    #[tokio::test]
+    async fn test_tracing_params_ids_finds_params_above_the_index_row_limit() {
+        let (mut conn, gateway, instance) = setup_with_entry_point().await;
+        // Larger than the 2704 bytes of a btree index row, with overrides whose JSON keys
+        // Postgres stores in another order than serde writes them.
+        let overrides = AccountOverrides {
+            slots: Some(StorageOverride::Diff(BTreeMap::from([
+                (Bytes::from(vec![0x01]), Bytes::from(vec![0x0a])),
+                (Bytes::from(vec![0x02]), Bytes::from(vec![0x0b])),
+            ]))),
+            native_balance: Some(Bytes::from(vec![0x64])),
+            code: None,
+        };
+        let large = TracingParams::RPCTracer(
+            RPCTracerParams::new(Some(account(1)), Bytes::from(vec![0xab; 4096]))
+                .with_state_overrides(BTreeMap::from([(account(2), overrides)])),
+        );
+        gateway
+            .insert_entry_point_tracing_params(
+                instance,
+                &HashMap::from([(
+                    "ep".to_string(),
+                    HashSet::from([(large.clone(), "pool_a".to_string())]),
+                )]),
+                &mut conn,
+            )
+            .await
+            .expect("inserting the tracing params failed");
+
+        let ids = tracing_params_ids(instance, &[("ep".to_string(), large.clone())], &mut conn)
+            .await
+            .expect("looking the params up failed");
+
+        assert_eq!(
+            ids,
+            HashMap::from([(
+                ("ep".to_string(), large.clone()),
+                stored_params_id(&mut conn, instance, &large).await
+            )])
+        );
+    }
+
+    #[tokio::test]
+    async fn test_tracing_params_ids_finds_one_params_among_many() {
+        let (mut conn, gateway, instance) = setup_with_entry_point().await;
+        let all: HashSet<(TracingParams, ComponentId)> = (0..50)
+            .map(|calldata| (params(calldata), "pool_a".to_string()))
+            .collect();
+        gateway
+            .insert_entry_point_tracing_params(
+                instance,
+                &HashMap::from([("ep".to_string(), all)]),
+                &mut conn,
+            )
+            .await
+            .expect("inserting the tracing params failed");
+
+        let ids = tracing_params_ids(instance, &[("ep".to_string(), params(7))], &mut conn)
+            .await
+            .expect("looking the params up failed");
+
+        assert_eq!(
+            ids,
+            HashMap::from([(
+                ("ep".to_string(), params(7)),
+                stored_params_id(&mut conn, instance, &params(7)).await
+            )])
         );
     }
 
