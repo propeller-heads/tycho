@@ -58,7 +58,7 @@ mod tests {
 
     /// The native side is published as the chain's native token, the other side as is.
     #[test]
-    fn the_native_side_is_published_as_the_native_token() {
+    fn test_published_tokens_native_side() {
         let native = Bytes::from(vec![0; 20]);
         let market = Market {
             name: "cbBTC/ETH",

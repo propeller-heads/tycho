@@ -35,9 +35,9 @@ use crate::{
 const RATE_DENOMINATOR: u64 = 1_000_000_000_000_000_000;
 
 /// What each price level a fill touches past the first adds to the proxy's gas: in the recording
-/// kept in `testdata/` (Base block 61,693,481), a fill through more levels cost at most 266,798
-/// more per further level, averaged over the levels it touched, so this sits 12% above it. The
-/// first level's gas is the market's (see [`super::BASE_DEPLOYMENT`]).
+/// kept in `testdata/` (Base block 64,593,995), a contract's fill through more levels cost at most
+/// 289,901 more per further level, averaged over the levels it touched, so this sits 3% above it.
+/// The first level's gas is the market's (see [`super::BASE_DEPLOYMENT`]).
 const GAS_PER_FURTHER_LEVEL: u64 = 300_000;
 
 /// One price level of a Hanji book, in the market's scaled units.
@@ -598,46 +598,46 @@ mod tests {
         cbbtc, eth, fixture, state, usdc, Caller, CBBTC_ETH, CBBTC_USDC, ETH_USDC,
     };
 
-    /// The state's tokens a recorded case sells and buys.
-    fn tokens(state: &HanjiState, sell_base: bool) -> (Token, Token) {
-        if sell_base {
-            (state.base_token.clone(), state.quote_token.clone())
-        } else {
-            (state.quote_token.clone(), state.base_token.clone())
+    /// The state's tokens a swap in `direction` sells and buys.
+    fn tokens(state: &HanjiState, direction: SwapDirection) -> (Token, Token) {
+        match direction {
+            SwapDirection::BaseToQuote => (state.base_token.clone(), state.quote_token.clone()),
+            SwapDirection::QuoteToBase => (state.quote_token.clone(), state.base_token.clone()),
         }
     }
 
     fn quote(
         state: &HanjiState,
         amount_in: U256,
-        sell_base: bool,
+        direction: SwapDirection,
     ) -> Result<GetAmountOutResult, SimulationError> {
-        let (token_in, token_out) = tokens(state, sell_base);
+        let (token_in, token_out) = tokens(state, direction);
         state.get_amount_out(u256_to_biguint(amount_in), &token_in, &token_out)
     }
 
-    fn limits(state: &HanjiState, sell_base: bool) -> (U256, U256) {
-        let (token_in, token_out) = tokens(state, sell_base);
+    fn limits(state: &HanjiState, direction: SwapDirection) -> (U256, U256) {
+        let (token_in, token_out) = tokens(state, direction);
         let (input, output) = state
             .get_limits(token_in.address, token_out.address)
             .unwrap();
         (biguint_to_uint(&input).unwrap(), biguint_to_uint(&output).unwrap())
     }
 
-    /// Every recorded fill on the three markets, both directions, for both kinds of caller,
-    /// priced wei for wei from the book that caller gets against what the caller's balance
-    /// gained; the recorded sizes past a side's depth, which the proxy fills in part, are refused,
-    /// and what the proxy paid for them is the limit's output.
+    /// Every recorded fill on the three markets, both directions, for every kind of caller, Tycho's
+    /// whitelisted router included, priced wei for wei from the book that caller gets against what
+    /// the caller's balance gained; the recorded sizes past a side's depth, which the proxy fills
+    /// in part, are refused, and what the proxy paid for them is the limit's output. The shares
+    /// the proxy reported filled are the input's whole shares on a sell and the output's on a buy.
     #[test]
-    fn quotes_match_the_proxy_wei_for_wei() {
+    fn test_quotes_match_recorded_fills() {
         let fixture = fixture();
         let (mut priced, mut refused) = (0, 0);
         for orderbook in [ETH_USDC, CBBTC_USDC, CBBTC_ETH] {
             for case in &fixture.market(orderbook).cases {
                 let state = state(orderbook, case.caller);
                 let amount_in = case.amount_in;
-                let (limit, limit_out) = limits(&state, case.sell_base);
-                let result = quote(&state, amount_in, case.sell_base);
+                let (limit, limit_out) = limits(&state, case.direction());
+                let result = quote(&state, amount_in, case.direction());
                 if amount_in > limit {
                     // The proxy fills such an input only up to its book, which pays out exactly
                     // what the limit says the whole side does.
@@ -646,6 +646,11 @@ mod tests {
                     refused += 1;
                     continue;
                 }
+                let shares = match case.direction() {
+                    SwapDirection::BaseToQuote => amount_in / state.scaling_x,
+                    SwapDirection::QuoteToBase => case.amount_out / state.scaling_x,
+                };
+                assert_eq!(shares, case.shares, "{case:?}");
                 assert_eq!(
                     biguint_to_uint(&result.unwrap().amount).unwrap(),
                     case.amount_out,
@@ -654,49 +659,49 @@ mod tests {
                 priced += 1;
             }
         }
-        assert_eq!((priced, refused), (60, 12));
+        assert_eq!((priced, refused), (90, 18));
     }
 
-    /// The gas model covers every recorded fill of a contract caller within the book, the path
-    /// Tycho's router takes, and overstates none by more than a quarter.
+    /// The gas model covers every recorded fill within the book of a contract caller, whitelisted
+    /// (Tycho's router) or not, and overstates none by more than a quarter.
     #[test]
-    fn the_gas_covers_every_recorded_contract_fill() {
+    fn test_gas_covers_every_recorded_contract_fill() {
         let fixture = fixture();
         let mut checked = 0;
         for orderbook in [ETH_USDC, CBBTC_USDC, CBBTC_ETH] {
-            let state = state(orderbook, Caller::Contract);
             for case in fixture
                 .market(orderbook)
                 .cases
                 .iter()
-                .filter(|case| case.caller == Caller::Contract)
+                .filter(|case| case.caller != Caller::Direct)
             {
-                let (limit, _) = limits(&state, case.sell_base);
+                let state = state(orderbook, case.caller);
+                let (limit, _) = limits(&state, case.direction());
                 if case.amount_in > limit {
                     continue;
                 }
-                let result = quote(&state, case.amount_in, case.sell_base).unwrap();
+                let result = quote(&state, case.amount_in, case.direction()).unwrap();
                 let gas = u64::try_from(result.gas).unwrap();
                 assert!(gas >= case.gas, "{case:?}: modelled {gas}");
                 assert!(gas * 4 <= case.gas * 5, "{case:?}: modelled {gas}");
                 checked += 1;
             }
         }
-        assert_eq!(checked, 30, "the recording's contract fills within the book");
+        assert_eq!(checked, 60, "the recording's contract fills within the book");
     }
 
     /// The limit is exactly what get_amount_out fills: the whole side at the limit, and an
     /// error one wei past it.
     #[rstest]
-    fn the_limit_is_the_largest_input_that_fills(
+    fn test_limit_is_largest_fillable_input(
         #[values(ETH_USDC, CBBTC_USDC, CBBTC_ETH)] orderbook: Address,
-        #[values(true, false)] sell_base: bool,
+        #[values(SwapDirection::BaseToQuote, SwapDirection::QuoteToBase)] direction: SwapDirection,
     ) {
         let state = state(orderbook, Caller::Contract);
-        let (input, output) = limits(&state, sell_base);
+        let (input, output) = limits(&state, direction);
 
-        let at_limit = quote(&state, input, sell_base).unwrap();
-        let past_limit = quote(&state, input + U256::from(1), sell_base);
+        let at_limit = quote(&state, input, direction).unwrap();
+        let past_limit = quote(&state, input + U256::from(1), direction);
 
         assert_eq!(biguint_to_uint::<256, 4>(&at_limit.amount).unwrap(), output);
         let next = at_limit
@@ -704,33 +709,23 @@ mod tests {
             .as_any()
             .downcast_ref::<HanjiState>()
             .unwrap();
-        assert!(next
-            .side(direction(sell_base))
-            .is_empty());
+        assert!(next.side(direction).is_empty());
         assert!(matches!(past_limit, Err(SimulationError::InvalidInput(..))));
     }
 
-    fn direction(sell_base: bool) -> SwapDirection {
-        if sell_base {
-            SwapDirection::BaseToQuote
-        } else {
-            SwapDirection::QuoteToBase
-        }
-    }
-
     #[test]
-    fn input_below_one_share_is_refused() {
+    fn test_input_below_one_share() {
         let state = state(ETH_USDC, Caller::Contract);
 
-        let selling = quote(&state, state.scaling_x - U256::from(1), true);
-        let buying = quote(&state, U256::from(1000), false);
+        let selling = quote(&state, state.scaling_x - U256::from(1), SwapDirection::BaseToQuote);
+        let buying = quote(&state, U256::from(1000), SwapDirection::QuoteToBase);
 
         assert!(matches!(selling, Err(SimulationError::InvalidInput(..))));
         assert!(matches!(buying, Err(SimulationError::InvalidInput(..))));
     }
 
     #[test]
-    fn zero_and_foreign_tokens_are_refused() {
+    fn test_zero_input_and_foreign_token() {
         let state = state(CBBTC_USDC, Caller::Contract);
 
         let zero = state.get_amount_out(BigUint::ZERO, &cbbtc(), &usdc());
@@ -743,11 +738,11 @@ mod tests {
     /// A swap that fills part of the bids leaves none in the next state, which then refuses a
     /// second sell, and keeps the asks.
     #[test]
-    fn a_swap_empties_the_side_it_walked() {
+    fn test_swap_empties_walked_side() {
         let state = state(CBBTC_USDC, Caller::Contract);
         let amount = U256::from(10) * state.scaling_x;
 
-        let result = quote(&state, amount, true).unwrap();
+        let result = quote(&state, amount, SwapDirection::BaseToQuote).unwrap();
         let next = result
             .new_state
             .as_any()
@@ -756,13 +751,16 @@ mod tests {
 
         assert!(next.bids.is_empty());
         assert_eq!(next.asks, state.asks);
-        assert!(matches!(quote(next, amount, true), Err(SimulationError::InvalidInput(..))));
+        assert!(matches!(
+            quote(next, amount, SwapDirection::BaseToQuote),
+            Err(SimulationError::InvalidInput(..))
+        ));
     }
 
     /// The fee on a value rounds up, as the proxy charges it: 1 bp of 12,345 is 1.2345, charged
     /// as 2.
     #[test]
-    fn the_fee_rounds_up() {
+    fn test_fee_rounds_up() {
         let state = state(CBBTC_USDC, Caller::Contract);
 
         assert_eq!(state.fee_rate, 100_000_000_000_000);
@@ -789,7 +787,7 @@ mod tests {
     #[case::between_fee_steps(10_002, 10_000)]
     #[case::exactly_two_fee_steps(20_002, 20_000)]
     #[case::two_fee_steps_and_one_over(20_004, 20_001)]
-    fn the_affordable_value_is_the_largest_that_fits(#[case] target: u64, #[case] value: u64) {
+    fn test_affordable_value(#[case] target: u64, #[case] value: u64) {
         let state = state(CBBTC_USDC, Caller::Contract);
 
         let affordable = state
@@ -809,7 +807,7 @@ mod tests {
     /// The best bid of ETH/USDC, less the fee, in USDC per ETH, and its inverse on the ask
     /// side in ETH per USDC.
     #[test]
-    fn the_spot_price_is_the_best_level_net_of_the_fee() {
+    fn test_spot_price() {
         let state = state(ETH_USDC, Caller::Contract);
         let best_bid = f64::from(u32::try_from(state.bids[0].price).unwrap()) / 100.0;
         let best_ask = f64::from(u32::try_from(state.asks[0].price).unwrap()) / 100.0;
@@ -826,13 +824,13 @@ mod tests {
     }
 
     #[test]
-    fn a_one_sided_book_trades_one_way() {
+    fn test_one_sided_book() {
         let mut state = state(CBBTC_USDC, Caller::Contract);
         state.asks.clear();
 
         let directions = state.directions();
-        let (input, output) = limits(&state, false);
-        let buying = quote(&state, U256::from(1_000_000), false);
+        let (input, output) = limits(&state, SwapDirection::QuoteToBase);
+        let buying = quote(&state, U256::from(1_000_000), SwapDirection::QuoteToBase);
 
         assert_eq!(directions, vec![(cbbtc().address, usdc().address)]);
         assert_eq!((input, output), (U256::ZERO, U256::ZERO));
@@ -848,7 +846,7 @@ mod tests {
     #[case::empty_level(|state: &mut HanjiState| state.bids[1].shares = U256::ZERO)]
     #[case::asks_out_of_order(|state: &mut HanjiState| state.asks.swap(0, 1))]
     #[case::bids_out_of_order(|state: &mut HanjiState| state.bids.swap(0, 1))]
-    fn a_malformed_book_is_refused(#[case] break_it: fn(&mut HanjiState)) {
+    fn test_malformed_book(#[case] break_it: fn(&mut HanjiState)) {
         let mut state = state(CBBTC_USDC, Caller::Contract);
         break_it(&mut state);
 
@@ -858,7 +856,7 @@ mod tests {
     /// Deserializing runs the same checks as building a state, so a recorded state no contract
     /// would report is refused instead of failing later inside a quote.
     #[test]
-    fn a_malformed_serialized_state_is_refused() {
+    fn test_malformed_serialized_state() {
         let mut state = state(CBBTC_ETH, Caller::Contract);
         state.asks[0].price = U256::ZERO;
         let json = serde_json::to_string(&state).unwrap();
@@ -870,11 +868,11 @@ mod tests {
 
     /// A book whose values overflow 256 bits fails its quotes and limits instead of wrapping.
     #[test]
-    fn an_overflowing_book_fails_instead_of_wrapping() {
+    fn test_overflowing_book() {
         let mut state = state(CBBTC_USDC, Caller::Contract);
         state.scaling_y = U256::MAX;
 
-        let selling = quote(&state, U256::from(1_000_000), true);
+        let selling = quote(&state, U256::from(1_000_000), SwapDirection::BaseToQuote);
         let limits = state.get_limits(cbbtc().address, usdc().address);
 
         assert!(selling.is_err());
@@ -884,12 +882,12 @@ mod tests {
     /// A one-share bid at price 1 is worth one unit, all of it fee (the fee rounds up), so selling
     /// into it pays nothing: the side offers no limit, as get_amount_out refuses it.
     #[test]
-    fn a_side_whose_fee_takes_its_whole_value_has_no_limit() {
+    fn test_side_worth_only_its_fee() {
         let mut state = state(CBBTC_USDC, Caller::Contract);
         state.bids = vec![Level { price: U256::from(1), shares: U256::from(1) }];
 
-        let (input, output) = limits(&state, true);
-        let selling = quote(&state, state.scaling_x, true);
+        let (input, output) = limits(&state, SwapDirection::BaseToQuote);
+        let selling = quote(&state, state.scaling_x, SwapDirection::BaseToQuote);
 
         assert_eq!((input, output), (U256::ZERO, U256::ZERO));
         assert!(matches!(selling, Err(SimulationError::InvalidInput(..))));
@@ -904,10 +902,10 @@ mod tests {
 
     fn target_swap(
         state: &HanjiState,
-        sell_base: bool,
+        direction: SwapDirection,
         target: f64,
     ) -> Result<PoolSwap, SimulationError> {
-        let (token_in, token_out) = tokens(state, sell_base);
+        let (token_in, token_out) = tokens(state, direction);
         let target = price_of(target, &token_in, &token_out);
         let constraint = SwapConstraint::PoolTargetPrice {
             target,
@@ -919,9 +917,8 @@ mod tests {
     }
 
     /// Each level's rate on the side a swap walks, best first.
-    fn rates(state: &HanjiState, sell_base: bool) -> Vec<f64> {
-        let (token_in, token_out) = tokens(state, sell_base);
-        let direction = direction(sell_base);
+    fn rates(state: &HanjiState, direction: SwapDirection) -> Vec<f64> {
+        let (token_in, token_out) = tokens(state, direction);
         let mut rates = Vec::new();
         for level in state.side(direction) {
             rates.push(
@@ -936,24 +933,24 @@ mod tests {
     /// A target between the second and third levels is reached by filling the first level whole:
     /// the book's marginal rate is then the second level's, the closest to the target from above.
     #[rstest]
-    fn a_target_price_fills_the_levels_before_the_last_one_above_it(
-        #[values(true, false)] sell_base: bool,
+    fn test_target_price_between_levels(
+        #[values(SwapDirection::BaseToQuote, SwapDirection::QuoteToBase)] direction: SwapDirection,
     ) {
         let state = state(ETH_USDC, Caller::Direct);
-        let rates = rates(&state, sell_base);
+        let rates = rates(&state, direction);
         assert!(rates.len() >= 3, "{rates:?}");
         let mut first_level_only = state.clone();
-        match direction(sell_base) {
+        match direction {
             SwapDirection::BaseToQuote => first_level_only.bids.truncate(1),
             SwapDirection::QuoteToBase => first_level_only.asks.truncate(1),
         }
-        let (first_level_in, first_level_out) = limits(&first_level_only, sell_base);
+        let (first_level_in, first_level_out) = limits(&first_level_only, direction);
 
-        let swap = target_swap(&state, sell_base, (rates[1] + rates[2]) / 2.0).unwrap();
+        let swap = target_swap(&state, direction, (rates[1] + rates[2]) / 2.0).unwrap();
 
         assert_eq!(biguint_to_uint::<256, 4>(swap.amount_in()).unwrap(), first_level_in);
         assert_eq!(biguint_to_uint::<256, 4>(swap.amount_out()).unwrap(), first_level_out);
-        let (token_in, token_out) = tokens(&state, sell_base);
+        let (token_in, token_out) = tokens(&state, direction);
         assert!(swap
             .new_state()
             .spot_price(&token_in, &token_out)
@@ -963,11 +960,13 @@ mod tests {
     /// A target the second level is already below cannot be reached without passing it, so the
     /// swap is empty and leaves the book as it is.
     #[rstest]
-    fn a_target_above_the_second_level_is_a_zero_swap(#[values(true, false)] sell_base: bool) {
+    fn test_target_price_above_second_level(
+        #[values(SwapDirection::BaseToQuote, SwapDirection::QuoteToBase)] direction: SwapDirection,
+    ) {
         let state = state(ETH_USDC, Caller::Direct);
-        let rates = rates(&state, sell_base);
+        let rates = rates(&state, direction);
 
-        let swap = target_swap(&state, sell_base, (rates[0] + rates[1]) / 2.0).unwrap();
+        let swap = target_swap(&state, direction, (rates[0] + rates[1]) / 2.0).unwrap();
 
         assert_eq!(swap.amount_in(), &BigUint::ZERO);
         assert!(swap.new_state().eq(&state));
@@ -976,24 +975,24 @@ mod tests {
     #[rstest]
     #[case::above_the_best_level(|rates: &[f64]| rates[0] * 1.001)]
     #[case::below_the_last_level(|rates: &[f64]| rates[rates.len() - 1] * 0.999)]
-    fn an_unreachable_target_price_is_refused(
-        #[values(true, false)] sell_base: bool,
+    fn test_target_price_unreachable(
+        #[values(SwapDirection::BaseToQuote, SwapDirection::QuoteToBase)] direction: SwapDirection,
         #[case] target: fn(&[f64]) -> f64,
     ) {
         let state = state(ETH_USDC, Caller::Direct);
-        let target = target(&rates(&state, sell_base));
+        let target = target(&rates(&state, direction));
 
-        let swap = target_swap(&state, sell_base, target);
+        let swap = target_swap(&state, direction, target);
 
         assert!(matches!(swap, Err(SimulationError::InvalidInput(..))), "{swap:?}");
     }
 
     fn trade_limit_swap(
         state: &HanjiState,
-        sell_base: bool,
+        direction: SwapDirection,
         limit: f64,
     ) -> Result<PoolSwap, SimulationError> {
-        let (token_in, token_out) = tokens(state, sell_base);
+        let (token_in, token_out) = tokens(state, direction);
         let constraint = SwapConstraint::TradeLimitPrice {
             limit: price_of(limit, &token_in, &token_out),
             tolerance: 0.0,
@@ -1006,13 +1005,15 @@ mod tests {
     /// A limit at the last level's rate is cleared by the whole side, whose average rate is
     /// above it, so the answer is the whole side.
     #[rstest]
-    fn a_trade_limit_the_whole_side_clears_takes_it(#[values(true, false)] sell_base: bool) {
+    fn test_trade_limit_cleared_by_whole_side(
+        #[values(SwapDirection::BaseToQuote, SwapDirection::QuoteToBase)] direction: SwapDirection,
+    ) {
         let state = state(ETH_USDC, Caller::Direct);
-        let rates = rates(&state, sell_base);
+        let rates = rates(&state, direction);
 
-        let swap = trade_limit_swap(&state, sell_base, rates[rates.len() - 1]).unwrap();
+        let swap = trade_limit_swap(&state, direction, rates[rates.len() - 1]).unwrap();
 
-        let (limit_in, limit_out) = limits(&state, sell_base);
+        let (limit_in, limit_out) = limits(&state, direction);
         assert_eq!(biguint_to_uint::<256, 4>(swap.amount_in()).unwrap(), limit_in);
         assert_eq!(biguint_to_uint::<256, 4>(swap.amount_out()).unwrap(), limit_out);
     }
@@ -1020,15 +1021,17 @@ mod tests {
     /// A limit inside the book is searched for, and the trade found clears it: the search prices
     /// its probes by their trades, not by the emptied state each swap leaves.
     #[rstest]
-    fn a_trade_limit_inside_the_book_is_searched_for(#[values(true, false)] sell_base: bool) {
+    fn test_trade_limit_inside_book(
+        #[values(SwapDirection::BaseToQuote, SwapDirection::QuoteToBase)] direction: SwapDirection,
+    ) {
         let state = state(ETH_USDC, Caller::Direct);
-        let rates = rates(&state, sell_base);
+        let rates = rates(&state, direction);
         let limit = rates[1];
 
-        let swap = trade_limit_swap(&state, sell_base, limit).unwrap();
+        let swap = trade_limit_swap(&state, direction, limit).unwrap();
 
-        let (token_in, token_out) = tokens(&state, sell_base);
-        let (limit_in, _) = limits(&state, sell_base);
+        let (token_in, token_out) = tokens(&state, direction);
+        let (limit_in, _) = limits(&state, direction);
         let amount_in = biguint_to_uint::<256, 4>(swap.amount_in()).unwrap();
         assert!(amount_in > U256::ZERO && amount_in < limit_in, "{amount_in}");
         let price = calculate_trade_price(
@@ -1039,13 +1042,13 @@ mod tests {
         );
         assert!(price >= limit, "{price} < {limit}");
         // The input that fills one share more no longer clears the limit.
-        let shares = match direction(sell_base) {
+        let shares = match direction {
             SwapDirection::BaseToQuote => amount_in / state.scaling_x,
             SwapDirection::QuoteToBase => {
                 biguint_to_uint::<256, 4>(swap.amount_out()).unwrap() / state.scaling_x
             }
         };
-        let (more_in, more_out) = fill_of_shares(&state, sell_base, shares + U256::from(1));
+        let (more_in, more_out) = fill_of_shares(&state, direction, shares + U256::from(1));
         let more_price = calculate_trade_price(
             u256_to_f64(more_in).unwrap(),
             u256_to_f64(more_out).unwrap(),
@@ -1056,8 +1059,7 @@ mod tests {
     }
 
     /// What filling the first `shares` shares of the side a swap walks takes in and pays out.
-    fn fill_of_shares(state: &HanjiState, sell_base: bool, shares: U256) -> (U256, U256) {
-        let direction = direction(sell_base);
+    fn fill_of_shares(state: &HanjiState, direction: SwapDirection, shares: U256) -> (U256, U256) {
         let mut levels = Vec::new();
         let mut left = shares;
         for level in state.side(direction) {
@@ -1074,7 +1076,7 @@ mod tests {
     }
 
     #[test]
-    fn a_state_survives_serialization() {
+    fn test_state_serialization_roundtrip() {
         let state = state(CBBTC_ETH, Caller::Contract);
 
         let json = serde_json::to_string(&state).unwrap();

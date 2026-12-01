@@ -11,7 +11,9 @@ fill:
 
 - "direct": a call from a fresh address, so the caller is the transaction's sender;
 - "contract": the same call sent through a forwarding contract planted by a state override, so the
-  caller is a contract that is not the transaction's sender and not whitelisted.
+  caller is a contract that is not the transaction's sender and not whitelisted;
+- "router": the same forwarding code planted at Tycho's router, so the caller is the router as
+  it calls the proxy in a swap, filled against the book its whitelist status gets.
 
 Each fill's `amount_out` is what the caller's balance of the output token gained, read from a
 `prestateTracer` diff of the call, so it measures the payout rather than restating the proxy's
@@ -22,7 +24,7 @@ on PATH: the script hashes with `cast keccak`.
 Usage: BASE_RPC_URL=<rpc url> python3 -I record_fixture.py [block] > live_<block>.json
 
 The RPC URL is read from the environment, not the command line, since it usually carries a key.
-The constants below mirror the feed's (`reader.rs`, `mod.rs`); `testdata_constants_match` in the
+The constants below mirror the feed's (`reader.rs`, `mod.rs`); `test_recorder_constants_match` in the
 Rust tests keeps them in step.
 
 The Rust tests read one recording by name and pin its counts and gas figures, so a new recording
@@ -39,7 +41,7 @@ API = "https://api-base.hanji.io/aggregators/markets"
 # Seconds an RPC call or the API may take before the recording fails.
 HTTP_TIMEOUT = 60
 WRAPPED_NATIVE = "0x4200000000000000000000000000000000000006"
-# Tycho's router on Base, whose whitelist status is recorded.
+# Tycho's router on Base: its whitelist status is recorded, and the "router" fills are sent from it.
 TYCHO_ROUTER = "0xd374c00614f95492d816b5957e3797ce3f0c445c"
 TAKER = "0x1111111111111111111111111111111111111234"
 FORWARDER = "0x2222222222222222222222222222222222225678"
@@ -193,18 +195,18 @@ class Recorder:
         token_out: str | None,
         amount: int,
     ) -> tuple[list[int], int, int]:
-        """Sends a swap to `proxy` as `caller` ("direct" or "contract"), paying `amount` of
-        `token_in` for `token_out` (native ETH when None). Returns the proxy's answer, its call's
-        own gas, and what the caller's balance of `token_out` gained."""
-        payer = TAKER if caller == "direct" else FORWARDER
+        """Sends a swap to `proxy` as `caller` ("direct", "contract" or "router"), paying `amount`
+        of `token_in` for `token_out` (native ETH when None). Returns the proxy's answer, its
+        call's own gas, and what the caller's balance of `token_out` gained."""
+        payer = {"direct": TAKER, "contract": FORWARDER, "router": TYCHO_ROUTER}[caller]
         overrides = {TAKER: {"balance": hex(amount + 10**20)}}
-        if caller == "contract":
-            overrides[FORWARDER] = {"code": forwarder_code(proxy)}
+        if caller != "direct":
+            overrides[payer] = {"code": forwarder_code(proxy)}
         if token_in is not None:
             overrides.update(erc20_overrides(token_in, payer, amount, proxy))
         tx = {
             "from": TAKER,
-            "to": proxy if caller == "direct" else FORWARDER,
+            "to": proxy if caller == "direct" else payer,
             "data": "0x" + data,
             "gas": hex(30_000_000),
             # No gas price, so a native balance moves only by what the swap pays and receives.
@@ -381,7 +383,8 @@ def record_market(recorder: Recorder, market: dict) -> dict:
     }
     if not fundable(config):
         return record
-    for caller, book in books.items():
+    router_book = books["direct"] if wiring["router_whitelisted"] else books["contract"]
+    for caller, book in (*books.items(), ("router", router_book)):
         if book is None:
             continue
         bid_depth = sum(int(shares) for _, shares in book["bids"]) * int(

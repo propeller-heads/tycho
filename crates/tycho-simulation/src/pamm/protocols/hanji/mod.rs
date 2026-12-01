@@ -10,7 +10,7 @@
 //! `Multicall3.aggregate3` (see `reader.rs`). Hanji's aggregator API (`/aggregators/markets`)
 //! lists more markets, but the feed does not read it: a market it adds can only be served once
 //! its fills are recorded and its contracts pinned here, and the live test
-//! `live_the_deployment_lists_every_market_hanji_serves` reports one the deployment lacks.
+//! `test_live_deployment_lists_served_markets` reports one the deployment lacks.
 //! Events cannot rebuild these books: the quoter places its orders inside the swap and removes them
 //! after, so no event ever records them.
 //!
@@ -20,14 +20,13 @@
 //! callers on the proxy's whitelist (`whitelisted(address)`) get its FastQuoter
 //! (`0x598877e528437c0b4429e910d0bba850708cd98c` on the three ETH and cbBTC markets); any other
 //! contract, such as Tycho's router, gets a second quoter
-//! (`0x611c491d84469c4498b2c4ffd56fd3adc7ce5a1f`) whose book is wider: at Base block 61,693,481
-//! its best bid sat 2.0 bps under FastQuoter's on ETH/USDC, 2.2 bps on cbBTC/USDC and 6.2 bps on
+//! (`0x611c491d84469c4498b2c4ffd56fd3adc7ce5a1f`) whose book is wider: at Base block 64,593,995
+//! its best bid sat 2.0 bps under FastQuoter's on ETH/USDC, 2.1 bps on cbBTC/USDC and 6.2 bps on
 //! cbBTC/ETH. FastQuoterHelper, which Hanji's documentation points aggregators to, reports only
 //! FastQuoter's book. The feed reads both quoters' books, and whether its taker (Tycho's router
 //! unless [`HanjiFeedBuilder::taker`] says otherwise) is whitelisted, and publishes the book the
-//! proxy will fill the taker against. The router was not whitelisted on any market at that block;
-//! Hanji whitelisted it on every Base market at about block 62,515,500 (2026-11-26), from when it
-//! is filled against FastQuoter's book.
+//! proxy will fill the taker against. Hanji whitelisted Tycho's router on every Base market at
+//! about block 62,515,500 (2026-11-26), so it is filled against FastQuoter's book.
 //! The tokenized-equity markets name no second quoter and run other implementations, and their
 //! fills and gas were not recorded, so the deployment does not list them. A paused
 //! proxy reverts every fill while its quoters still report a book, so a paused market is left out.
@@ -62,9 +61,9 @@
 //!
 //! A market trades token X (the base) against token Y (the quote). Prices are Y units per X unit
 //! (`shares`), both scaled by the market's `scalingFactorTokenX`/`scalingFactorTokenY`. Recorded
-//! at Base block 61,693,481 (`testdata/`) for both kinds of caller, with each output measured as
-//! the caller's balance gain, and matched wei for wei by [`HanjiState`] against the book each kind
-//! gets:
+//! at Base block 64,593,995 (`testdata/`) for the transaction's sender, for a contract off the
+//! whitelist and for Tycho's whitelisted router, with each output measured as the caller's balance
+//! gain, and matched wei for wei by [`HanjiState`] against the book each one gets:
 //!
 //! - Selling X sends `placeOrder` with `floor(amountIn / scalingX)` shares. They fill best bid
 //!   first, and the taker receives `(value - fee) * scalingY`, where `value` is the sum of `shares
@@ -169,18 +168,18 @@ const BASE_CLOB_IMPLEMENTATION: Address = address!("f1466addf635bf0ba0a0c4bb9fec
 /// Hanji's LPManager on Base, which holds the quoters' shared inventory.
 const BASE_LP_MANAGER: Address = address!("69a9f156d5902191dce331ab348f3e9e96e48b22");
 
-/// The Base deployment, as recorded in the fixture at Base block 61,693,481; the implementations
-/// and quoters were the same at 62,975,718 (2026-11-27).
+/// The Base deployment, as recorded in the fixture at Base block 64,593,995 (2026-12-01).
 ///
 /// Each market's first-level gas covers the proxy call's own gas for a contract caller, measured
 /// with `debug_traceCall` of both swap methods sent through a forwarding contract (the `gas` of
-/// the recording's "contract" cases): in the recording a first-level fill cost at most 1,046,021
-/// on ETH/USDC, 1,150,851 on cbBTC/USDC and 1,381,075 on cbBTC/ETH, so the figures sit 5% to 14%
-/// above it. Most of it is the quoter placing and removing its virtual orders around the fill and
-/// re-reading the pools it prices from. A whitelisted caller, served from FastQuoter, pays within
-/// 2% of that on the same basis, so the model does not tell the two apart. Re-measure when the
-/// recorded gas stops fitting (`the_gas_covers_every_recorded_contract_fill`). The router's own
-/// transfers and approval are added on top by tycho-execution's gas estimator.
+/// the recording's "contract" and "router" cases): in the recording a first-level fill cost a
+/// contract off the whitelist at most 1,063,583 on ETH/USDC, 1,242,134 on cbBTC/USDC and
+/// 1,512,493 on cbBTC/ETH, so the figures sit 3% to 4% above it. Tycho's router, whitelisted and
+/// served from FastQuoter, paid 2% to 3% less, so the model does not tell the two apart. Most of
+/// the gas is the quoter placing and removing its virtual orders around the fill and re-reading
+/// the pools it prices from. Re-measure when the recorded gas stops fitting
+/// (`test_gas_covers_every_recorded_contract_fill`). The router's own transfers and approval are
+/// added on top by tycho-execution's gas estimator.
 pub(crate) const BASE_DEPLOYMENT: Deployment = Deployment {
     chain: Chain::Base,
     markets: &[
@@ -242,7 +241,7 @@ mod tests {
 
     /// By default the books are read for the router tycho-execution encodes Hanji swaps through.
     #[test]
-    fn the_books_are_read_for_the_base_router_by_default() {
+    fn test_default_taker_is_base_router() {
         let router = get_router_address(&Chain::Base).unwrap();
 
         assert_eq!(router.as_ref(), BASE_ROUTER.as_slice());
@@ -253,7 +252,7 @@ mod tests {
     /// each shared contract ran its pinned implementation; and every market with recorded fills
     /// is listed, each proxy once.
     #[test]
-    fn the_deployment_is_what_the_fixture_recorded() {
+    fn test_deployment_matches_fixture() {
         let fixture = test_support::fixture();
         let recorded_implementation = |contract: Address| fixture.implementations.get(&contract);
 
@@ -308,7 +307,7 @@ mod tests {
     /// The tokens the deployment names are the chain's: Base's wrapped native token, and the USDC
     /// and cbBTC of the test universe.
     #[test]
-    fn the_deployment_names_the_chains_tokens() {
+    fn test_deployment_tokens_match_chain() {
         let weth = Chain::Base
             .wrapped_native_token()
             .unwrap();
@@ -321,7 +320,7 @@ mod tests {
     /// tycho-execution keys Hanji's encoder on the protocol system and reads the orderbook from
     /// the attribute, keeping its own copy of each; this holds the two crates to one spelling.
     #[test]
-    fn the_component_carries_the_names_the_encoder_reads() {
+    fn test_component_names_match_encoder() {
         assert_eq!(PROTOCOL_SYSTEM, HANJI_PROTOCOL_SYSTEM);
         assert_eq!(ORDERBOOK_ATTRIBUTE, HANJI_ORDERBOOK_ATTRIBUTE);
     }

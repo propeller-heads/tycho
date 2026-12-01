@@ -5,7 +5,7 @@ use std::{
     collections::{HashMap, HashSet},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, Mutex, PoisonError,
+        Arc, Mutex, MutexGuard, PoisonError,
     },
     time::Duration,
 };
@@ -29,7 +29,7 @@ use tycho_common::{
 };
 
 use crate::{
-    book::BookFeedConfig,
+    book::{sim::SwapDirection, BookFeedConfig},
     pamm::protocols::hanji::{
         feed::{HanjiBookAssembler, HanjiBookSource},
         market::Market,
@@ -46,12 +46,12 @@ use crate::{
     },
 };
 
-/// Recorded by `testdata/record_fixture.py` at Base block 61,693,481: the API's eight markets,
+/// Recorded by `testdata/record_fixture.py` at Base block 64,593,995: the API's eight markets,
 /// both quoters' books of each, and twelve fills per kind of caller on each of the three whose
 /// tokens can be funded (ETH/USDC, cbBTC/USDC and cbBTC/ETH), each fill's output measured as the
-/// caller's balance gain, and the implementation every proxy, CLOB and the LPManager ran. Tycho's
-/// router was not whitelisted on any market.
-const RECORDING: &str = include_str!("testdata/live_61693481.json");
+/// caller's balance gain, and the implementation every proxy, CLOB and the LPManager ran. Every
+/// market had whitelisted Tycho's router.
+const RECORDING: &str = include_str!("testdata/live_64593995.json");
 
 /// Hanji's aggregator market list on Base, which `testdata/record_fixture.py` records from and
 /// the live test compares with the deployment.
@@ -65,14 +65,17 @@ pub(super) const CBBTC_ETH: Address = address!("f455b3c0756908c6a2f44a7f7390053c
 /// The NVDAc/USDC market, one of the tokenized equities, which have no contract quoter.
 pub(super) const NVDA_USDC: Address = address!("30bfa3b501c8f83114c1a789febb6281a0bcd751");
 
-/// Which quoter's book a recorded fill or state is of.
+/// Who a recorded fill was sent by, which decides the quoter whose book fills it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(super) enum Caller {
-    /// The transaction's sender, or a whitelisted caller: the FastQuoter's book.
+    /// The transaction's sender: the FastQuoter's book.
     Direct,
-    /// Any other contract: the contract quoter's book.
+    /// A contract that is neither the sender nor whitelisted: the contract quoter's book.
     Contract,
+    /// Tycho's router, as it calls the proxy in a swap: the FastQuoter's book where the market
+    /// has whitelisted it, the contract quoter's otherwise.
+    Router,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -138,6 +141,8 @@ pub(super) struct FixtureCase {
     pub caller: Caller,
     pub sell_base: bool,
     pub amount_in: U256,
+    /// The shares the proxy reported filled.
+    pub shares: U256,
     pub amount_out: U256,
     /// The proxy call's own gas: for a direct caller, the transaction's less its intrinsic cost.
     pub gas: u64,
@@ -153,11 +158,12 @@ pub(super) fn levels(side: &[[U256; 2]]) -> Vec<Level> {
         .collect()
 }
 
-impl FixtureBooks {
-    pub(super) fn of(&self, caller: Caller) -> Option<&FixtureBook> {
-        match caller {
-            Caller::Direct => Some(&self.direct),
-            Caller::Contract => self.contract.as_ref(),
+impl FixtureCase {
+    pub(super) fn direction(&self) -> SwapDirection {
+        if self.sell_base {
+            SwapDirection::BaseToQuote
+        } else {
+            SwapDirection::QuoteToBase
         }
     }
 }
@@ -183,10 +189,25 @@ impl FixtureMarket {
             .copied()
     }
 
+    /// The book the proxy fills `caller` against, or `None` where the market has no contract
+    /// quoter and that caller would get its book.
+    pub(super) fn book(&self, caller: Caller) -> Option<&FixtureBook> {
+        let fast_quoter = match caller {
+            Caller::Direct => true,
+            Caller::Contract => false,
+            Caller::Router => self.wiring.router_whitelisted,
+        };
+        if fast_quoter {
+            Some(&self.books.direct)
+        } else {
+            self.books.contract.as_ref()
+        }
+    }
+
     /// The market as a read for `caller` reports it, or `None` where the deployment does not list
     /// it or it has no book for that caller.
     pub(super) fn read(&self, caller: Caller) -> Option<MarketRead> {
-        let book = self.books.of(caller)?;
+        let book = self.book(caller)?;
         Some(MarketRead {
             market: self.deployed()?,
             config: MarketConfig {
@@ -339,14 +360,15 @@ impl FakeNode {
         }
     }
 
-    /// Has every proxy whitelist Tycho's router.
-    pub(super) fn whitelist_the_router_everywhere(&self) {
-        let mut whitelisting = self
-            .whitelisting
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+    /// Has every proxy put Tycho's router on its whitelist, or take it off.
+    pub(super) fn whitelist_the_router_everywhere(&self, whitelisted: bool) {
+        let mut whitelisting = locked(&self.whitelisting);
         for market in &self.fixture.markets {
-            whitelisting.insert(market.orderbook());
+            if whitelisted {
+                whitelisting.insert(market.orderbook());
+            } else {
+                whitelisting.remove(&market.orderbook());
+            }
         }
     }
 
@@ -364,10 +386,7 @@ impl FakeNode {
             "the reader sends eth_call and batched slot reads"
         );
         assert_eq!(request["params"][0]["to"], serde_json::json!(MULTICALL3_ADDRESS));
-        let delay = *self
-            .node_delay
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let delay = *locked(&self.node_delay);
         MockResponse { status: "200 OK", body: self.answer_call(&request).to_string(), delay }
     }
 
@@ -431,10 +450,7 @@ impl FakeNode {
             "an implementation is read at the read's block"
         );
         let proxy: Address = serde_json::from_value(params[0].clone()).unwrap();
-        let implementation = self
-            .implementations
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        let implementation = locked(&self.implementations)
             .get(&proxy)
             .copied()
             .unwrap_or_default();
@@ -450,9 +466,7 @@ impl FakeNode {
     }
 
     fn contract_quoter(&self, orderbook: Address, market: &FixtureMarket) -> Address {
-        self.rewired
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        locked(&self.rewired)
             .get(&orderbook)
             .copied()
             .unwrap_or(market.wiring.contract_quoter)
@@ -481,9 +495,7 @@ impl FakeNode {
         match selector {
             LOB_SELECTOR if self.unwired.contains(&target) => None,
             LOB_SELECTOR => Some(
-                self.relinked
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
+                locked(&self.relinked)
                     .get(&target)
                     .copied()
                     .unwrap_or(market.wiring.lob)
@@ -499,10 +511,7 @@ impl FakeNode {
                     .unwrap()
                     .caller;
                 assert_eq!(caller, BASE_ROUTER, "the books are read for the configured taker");
-                let whitelisting = self
-                    .whitelisting
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
+                let whitelisting = locked(&self.whitelisting);
                 Some(
                     whitelisting
                         .contains(&target)
@@ -613,12 +622,19 @@ fn config_answer(
     })
 }
 
+/// The guard of a lock a panicking test thread may have poisoned: the node's state stays usable.
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
 /// A source reading `server` as the node, for Tycho's router, its clock at `now_ms` (Unix
 /// milliseconds).
 pub(super) fn source(server: &MockHttpServer, now_ms: u64) -> HanjiBookSource {
     HanjiBookSource {
         reader: HanjiReader::new(Url::parse(&server.url()).unwrap(), BASE_DEPLOYMENT, BASE_ROUTER),
-        assembler: HanjiBookAssembler { book_config: book_config() },
+        assembler: HanjiBookAssembler::new(book_config()),
         clock: Arc::new(move || now_ms),
         last_block: Arc::new(AtomicU64::new(0)),
     }

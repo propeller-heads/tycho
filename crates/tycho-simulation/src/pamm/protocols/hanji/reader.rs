@@ -147,6 +147,9 @@ pub(super) struct MarketRead {
     pub bids: Vec<Level>,
 }
 
+/// A market whose calls could not be decoded, and why.
+type MarketFailure = (&'static Market, String);
+
 /// Everything one read returned, at one block.
 #[derive(Debug, Clone)]
 pub(super) struct BookRead {
@@ -170,6 +173,9 @@ pub(super) struct HanjiReader {
     /// logged once each way.
     #[debug(skip)]
     withheld: Arc<Mutex<HashSet<Address>>>,
+    /// The proxies whose market's calls the last read could not decode, likewise.
+    #[debug(skip)]
+    failing: Arc<Mutex<HashSet<Address>>>,
 }
 
 impl HanjiReader {
@@ -180,15 +186,16 @@ impl HanjiReader {
             deployment,
             taker,
             withheld: Arc::new(Mutex::new(HashSet::new())),
+            failing: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
     /// Reads every market of the deployment at the latest block. A market whose calls revert or
     /// whose config names other tokens or another native side than the deployment is left out,
-    /// and the read logs how many with the first reason; it fails when every market was left out
-    /// that way, and fails fatally when the node serves another chain. A paused market, and one
-    /// that runs or names anything the deployment does not pin, is left out without failing
-    /// anything; a node that cannot report the implementations fails the read.
+    /// logged with its reason when that starts and again when it reads; the read fails when every
+    /// market was left out that way, and fails fatally when the node serves another chain. A paused
+    /// market, and one that runs or names anything the deployment does not pin, is left out without
+    /// failing anything; a node that cannot report the implementations fails the read.
     pub(super) async fn read(&self) -> Result<BookRead, FeedError> {
         let markets = self.deployment.markets;
         let mut calls = vec![
@@ -202,34 +209,60 @@ impl HanjiReader {
         let answers = self.aggregate(calls).await?;
         let (head, market_answers) = answers.split_at(HEAD_CALLS);
         let mut read = self.decode_head(head)?;
-        let mut failures: Vec<(&Market, String)> = Vec::new();
-        let mut decoded: Vec<(MarketRead, Wiring)> = Vec::new();
-        // `aggregate` checked the answer count, so the chunks are whole and one per market.
-        let (market_answers, _) = market_answers.as_chunks::<MARKET_CALLS>();
-        for (market, answers) in markets.iter().zip(market_answers) {
-            match Self::decode_market(*market, answers) {
-                Ok(Some(decoded_market)) => decoded.push(decoded_market),
-                Ok(None) => {}
-                Err(reason) => failures.push((market, reason)),
+        let (decoded, first_failure) = self.decode_markets(market_answers);
+        if decoded.is_empty() {
+            if let Some((market, reason)) = first_failure {
+                return Err(FeedError::Parsing(format!(
+                    "Hanji: none of the {} markets read cleanly; {} ({}) failed with: {reason}",
+                    markets.len(),
+                    market.name,
+                    market.orderbook
+                )));
             }
         }
-        let decoded_any = !decoded.is_empty();
         read.markets = self
             .withhold_unpinned(read.block_number, decoded)
             .await?;
-        let Some((market, reason)) = failures.first() else {
-            return Ok(read);
-        };
-        if !decoded_any {
-            return Err(FeedError::Parsing(format!(
-                "Hanji: none of the {} markets read cleanly; {} ({}) failed with: {reason}",
-                markets.len(),
-                market.name,
-                market.orderbook
-            )));
-        }
-        warn!(skipped = failures.len(), market = market.name, orderbook = %market.orderbook, %reason, "skipping Hanji markets");
         Ok(read)
+    }
+
+    /// Each market's answers decoded, in the deployment's order, with the first market that
+    /// failed and why. A market is logged when it starts failing, with its reason, and when it
+    /// decodes again.
+    fn decode_markets(
+        &self,
+        market_answers: &[Call3Result],
+    ) -> (Vec<(MarketRead, Wiring)>, Option<MarketFailure>) {
+        let mut decoded = Vec::new();
+        let mut first_failure = None;
+        let mut failing = self
+            .failing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        // `aggregate` checked the answer count, so the chunks are whole and one per market.
+        let (market_answers, _) = market_answers.as_chunks::<MARKET_CALLS>();
+        for (market, answers) in self
+            .deployment
+            .markets
+            .iter()
+            .zip(market_answers)
+        {
+            match Self::decode_market(*market, answers) {
+                Ok(decoded_market) => {
+                    if failing.remove(&market.orderbook) {
+                        info!(market = market.name, orderbook = %market.orderbook, "Hanji market reads again");
+                    }
+                    decoded.extend(decoded_market);
+                }
+                Err(reason) => {
+                    if failing.insert(market.orderbook) {
+                        warn!(market = market.name, orderbook = %market.orderbook, %reason, "skipping Hanji market whose calls do not read");
+                    }
+                    first_failure.get_or_insert((market, reason));
+                }
+            }
+        }
+        (decoded, first_failure)
     }
 
     /// The markets of `decoded` (each with the wiring its proxy named) that run and name what the
@@ -564,9 +597,10 @@ fn decode<C: SolCall>(answer: &Call3Result, what: &str) -> Result<C::Return, Fee
 }
 
 fn to_u64(value: U256, what: &str) -> Result<u64, FeedError> {
+    // ruint's error says only that the value does not fit, which the message states.
     value
         .try_into()
-        .map_err(|e| FeedError::Parsing(format!("Hanji {what} {value}: {e}")))
+        .map_err(|_too_large| FeedError::Parsing(format!("Hanji {what} {value} exceeds 64 bits")))
 }
 
 #[cfg(test)]
@@ -585,7 +619,7 @@ mod tests {
     }
 
     #[test]
-    fn wiring_names_the_clob_and_both_quoters() {
+    fn test_decode_wiring() {
         let wiring = decode_wiring(&address_answer(1), &address_answer(2), &address_answer(3));
 
         assert_eq!(
@@ -602,7 +636,7 @@ mod tests {
     #[case::clob_reverts(answer(false, Vec::new()), address_answer(2), "CLOB getter reverted")]
     #[case::quoter_reverts(address_answer(1), answer(false, Vec::new()), "quoter getter reverted")]
     #[case::no_code(address_answer(1), answer(true, Vec::new()), "quoter did not decode")]
-    fn wiring_that_does_not_decode_is_refused(
+    fn test_decode_wiring_undecodable(
         #[case] lob: Call3Result,
         #[case] quoter: Call3Result,
         #[case] reason: &str,
@@ -614,7 +648,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_pinned_implementation_is_served() {
+    fn test_implementation_refusal() {
         let contract = Address::repeat_byte(9);
         let (pinned, other) = (Address::repeat_byte(1), Address::repeat_byte(2));
         let found = |implementation| HashMap::from([(contract, implementation)]);
@@ -628,14 +662,14 @@ mod tests {
     }
 
     #[test]
-    fn the_implementation_slot_is_eip_1967s() {
+    fn test_implementation_slot_is_eip_1967() {
         let slot = U256::from_be_bytes(keccak256("eip1967.proxy.implementation").0) - U256::from(1);
 
         assert_eq!(B256::from(slot), IMPLEMENTATION_SLOT);
     }
 
     #[test]
-    fn a_side_with_more_prices_than_share_counts_is_refused() {
+    fn test_decode_levels_length_mismatch() {
         let side = assembleOrderbookFromOrdersCall::abi_encode_returns(
             &assembleOrderbookFromOrdersReturn {
                 arrayPrices: vec![U72::from(2), U72::from(1)],
@@ -651,7 +685,7 @@ mod tests {
     /// `testdata/record_fixture.py` records what the feed reads: the same depth, getters, router
     /// and LPManager, from the market list the live test compares with the deployment.
     #[test]
-    fn testdata_constants_match() {
+    fn test_recorder_constants_match() {
         let script = include_str!("testdata/record_fixture.py");
         let expected = [
             format!("DEPTH = {}", MAX_PRICE_LEVELS),

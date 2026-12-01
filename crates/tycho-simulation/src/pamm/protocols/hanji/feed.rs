@@ -6,7 +6,7 @@ use std::{
     future::Future,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc,
+        Arc, Mutex, PoisonError,
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -14,18 +14,19 @@ use std::{
 use alloy::primitives::Address;
 use chrono::DateTime;
 use reqwest::Url;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 use tycho_common::{simulation::errors::SimulationError, Bytes};
 
 use crate::{
     book::{
         component::{maker_component_id, pair_book},
-        levels::{Levels, PriceLevel},
+        levels::{InvalidLevel, Levels, PriceLevel},
         quote_tokens::usd_stablecoins_for_chain,
+        sim,
         tvl::tvl_in_usd,
         BookFeedConfig, BookSnapshot, Books, ReceivedAt,
     },
-    evm::protocol::u256_num::u256_to_f64,
+    evm::protocol::u256_num::u256_to_biguint,
     pamm::protocols::hanji::{
         reader::{BookRead, HanjiReader, MarketRead},
         state::{HanjiState, Level},
@@ -127,7 +128,7 @@ impl HanjiFeedBuilder {
         Ok(HanjiFeed {
             source: HanjiBookSource {
                 reader: HanjiReader::new(rpc_url, deployment, taker),
-                assembler: HanjiBookAssembler { book_config: self.book_config },
+                assembler: HanjiBookAssembler::new(self.book_config),
                 clock: Arc::new(unix_now_ms),
                 last_block: Arc::new(AtomicU64::new(0)),
             },
@@ -206,58 +207,97 @@ fn unix_now_ms() -> u64 {
 #[derive(Debug, Clone)]
 pub(super) struct HanjiBookAssembler {
     pub(super) book_config: BookFeedConfig,
+    /// The proxies whose market the last read reported malformed, so that the change is logged
+    /// once each way.
+    malformed: Arc<Mutex<HashSet<Address>>>,
+}
+
+/// A served market's state, with both sides of its book in whole tokens.
+struct ServedMarket<'r> {
+    market_read: &'r MarketRead,
+    state: HanjiState,
+    asks: Levels,
+    bids: Levels,
 }
 
 impl HanjiBookAssembler {
-    /// Every market of `read` that is served, with its state: those between served tokens whose
-    /// book has a level and reads as one the contracts could report. Fails when every market
-    /// read is malformed, which is a change in what the chain reports rather than in its books.
-    fn states<'r>(
-        &self,
-        read: &'r BookRead,
-    ) -> Result<Vec<(&'r MarketRead, HanjiState)>, FeedError> {
+    pub(super) fn new(book_config: BookFeedConfig) -> Self {
+        Self { book_config, malformed: Arc::new(Mutex::new(HashSet::new())) }
+    }
+
+    /// Every market of `read` that is served: those between served tokens whose book has a level
+    /// and reads as one the contracts could report. A malformed market is logged when it starts
+    /// and stops being one. Fails when every market read is malformed, which is a change in what
+    /// the chain reports rather than in its books.
+    fn served<'r>(&self, read: &'r BookRead) -> Result<Vec<ServedMarket<'r>>, FeedError> {
         let native = self
             .book_config
             .chain
             .native_token()
             .address;
-        let mut states = Vec::new();
-        let mut malformed = Vec::new();
+        let mut served = Vec::new();
+        let mut first_malformed = None;
+        let mut malformed_count = 0;
+        let mut malformed = self
+            .malformed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         for market_read in &read.markets {
-            match self.state(market_read, &native) {
-                Ok(Some(state)) => states.push((market_read, state)),
-                Ok(None) => {}
-                Err(error) => malformed.push((market_read.market.orderbook, error)),
+            let market = &market_read.market;
+            match self.served_market(market_read, &native) {
+                Ok(served_market) => {
+                    if malformed.remove(&market.orderbook) {
+                        info!(market = market.name, orderbook = %market.orderbook, "Hanji market reads as well-formed again");
+                    }
+                    served.extend(served_market);
+                }
+                Err(error) => {
+                    if malformed.insert(market.orderbook) {
+                        warn!(market = market.name, orderbook = %market.orderbook, %error, "skipping Hanji market the chain reports malformed");
+                    }
+                    malformed_count += 1;
+                    first_malformed.get_or_insert((market, error));
+                }
             }
         }
-        if let Some((orderbook, error)) = malformed.first() {
-            if malformed.len() == read.markets.len() {
+        if let Some((market, error)) = first_malformed {
+            if malformed_count == read.markets.len() {
                 return Err(FeedError::Parsing(format!(
-                    "Hanji: all {} markets read are malformed; {orderbook}: {error}",
-                    malformed.len()
+                    "Hanji: all {malformed_count} markets read are malformed; {} ({}): {error}",
+                    market.name, market.orderbook
                 )));
             }
-            warn!(skipped = malformed.len(), %orderbook, %error, "skipping Hanji markets the chain reports malformed");
         }
-        Ok(states)
+        Ok(served)
     }
 
-    /// The books of `read`'s served markets that clear the TVL floor: see [`Self::states`].
+    /// The books of `read`'s served markets that clear the TVL floor: see [`Self::served`].
     pub(super) fn books(&self, read: &BookRead) -> Result<Books, FeedError> {
-        let states = self.states(read)?;
+        let served = self.served(read)?;
         let usd_tokens = usd_stablecoins_for_chain(self.book_config.chain).unwrap_or_default();
-        let bids: Vec<(Bytes, Bytes, Levels)> = states
+        let bids: Vec<(&Bytes, &Bytes, &Levels)> = served
             .iter()
-            .filter_map(|(_, state)| {
-                let levels = human_levels(state, &state.bids)?;
-                Some((state.base_token.address.clone(), state.quote_token.address.clone(), levels))
+            .filter(|market| !market.bids.is_empty())
+            .map(|market| {
+                (&market.state.base_token.address, &market.state.quote_token.address, &market.bids)
             })
             .collect();
         let updated_at = i64::try_from(read.timestamp)
             .ok()
             .and_then(|seconds| DateTime::from_timestamp(seconds, 0));
+        let mut priced = Vec::with_capacity(served.len());
+        for market in &served {
+            let raw_tvl = market.asks.notional() + market.bids.notional();
+            let tvl = tvl_in_usd(
+                raw_tvl,
+                &market.state.quote_token.address,
+                &usd_tokens,
+                bids.iter().copied(),
+            );
+            priced.push(tvl);
+        }
         let mut books = Books::new();
-        for (market_read, state) in states {
+        for (ServedMarket { market_read, state, .. }, tvl) in served.into_iter().zip(priced) {
             let orderbook = market_read.market.orderbook;
             // A pair could be listed on two proxies, each its own market, so the proxy is part of
             // the id.
@@ -267,7 +307,7 @@ impl HanjiBookAssembler {
                 &state.quote_token.address,
                 &orderbook.to_string(),
             );
-            let Some(tvl) = tvl_usd(&state, &usd_tokens, &bids) else {
+            let Some(tvl) = tvl else {
                 debug!(%component_id, "skipping Hanji market whose quote token has no USD price");
                 continue;
             };
@@ -293,13 +333,13 @@ impl HanjiBookAssembler {
         Ok(books)
     }
 
-    /// The market's state; `None`, logged, when its tokens are not served or neither side of its
-    /// book holds a level; an error when the chain reports it malformed.
-    fn state(
+    /// The market's state and levels; `None`, logged, when its tokens are not served or neither
+    /// side of its book holds a level; an error when the chain reports it malformed.
+    fn served_market<'r>(
         &self,
-        market_read: &MarketRead,
+        market_read: &'r MarketRead,
         native: &Bytes,
-    ) -> Result<Option<HanjiState>, SimulationError> {
+    ) -> Result<Option<ServedMarket<'r>>, SimulationError> {
         let market = &market_read.market;
         let (base, quote) = market.published_tokens(native);
         let Some((base_token, quote_token)) = self
@@ -324,55 +364,38 @@ impl HanjiBookAssembler {
             asks: market_read.asks.clone(),
             bids: market_read.bids.clone(),
         };
-        state.validated().map(Some)
+        let state = state.validated()?;
+        let level_error = |error: InvalidLevel| {
+            SimulationError::InvalidInput(format!("Hanji level: {error}"), None)
+        };
+        let asks = human_levels(&state, &state.asks).map_err(level_error)?;
+        let bids = human_levels(&state, &state.bids).map_err(level_error)?;
+        Ok(Some(ServedMarket { market_read, state, asks, bids }))
     }
 }
 
-/// One side of `state`'s book in whole tokens: base quantities, priced in quote per base. `None`
-/// for an empty side or one that does not convert.
-fn human_levels(state: &HanjiState, side: &[Level]) -> Option<Levels> {
-    let base_unit = 10f64.powf(f64::from(state.base_token.decimals));
-    let quote_unit = 10f64.powf(f64::from(state.quote_token.decimals));
-    let scaling_x = u256_to_f64(state.scaling_x).ok()?;
-    let scaling_y = u256_to_f64(state.scaling_y).ok()?;
-    let levels = side
-        .iter()
-        .map(|level| {
-            Some(PriceLevel {
-                quantity: u256_to_f64(level.shares).ok()? * scaling_x / base_unit,
-                price: u256_to_f64(level.price).ok()? * scaling_y / quote_unit * base_unit /
-                    scaling_x,
-            })
-        })
-        .collect::<Option<Vec<_>>>()?;
+/// One side of `state`'s book in whole tokens: base quantities, priced in quote per base. The
+/// book's depth in USD is valued from these: in its quote token, then converted through the bids
+/// of a market that sells the quote token for a USD stablecoin (see [`tvl_in_usd`]).
+fn human_levels(state: &HanjiState, side: &[Level]) -> Result<Levels, InvalidLevel> {
+    let scaling_x = u256_to_biguint(state.scaling_x);
+    let scaling_y = u256_to_biguint(state.scaling_y);
+    let base_per_share = sim::to_human(&scaling_x, state.base_token.decimals);
+    let mut levels = Vec::with_capacity(side.len());
+    for level in side {
+        let base = u256_to_biguint(level.shares) * &scaling_x;
+        let quote_per_share = u256_to_biguint(level.price) * &scaling_y;
+        levels.push(PriceLevel {
+            quantity: sim::to_human(&base, state.base_token.decimals),
+            price: sim::to_human(&quote_per_share, state.quote_token.decimals) / base_per_share,
+        });
+    }
     Levels::new(levels)
-        .ok()
-        .filter(|levels| !levels.is_empty())
-}
-
-/// The book's depth on both sides, in USD: valued in its quote token, then converted through the
-/// bids of a market that sells the quote token for a USD stablecoin (see [`tvl_in_usd`]). `None`
-/// when the quote token is neither a stablecoin nor sold for one in `bids`.
-fn tvl_usd(
-    state: &HanjiState,
-    usd_tokens: &HashSet<Bytes>,
-    bids: &[(Bytes, Bytes, Levels)],
-) -> Option<f64> {
-    let notional =
-        |side: &[Level]| human_levels(state, side).map_or(0.0, |levels| levels.notional());
-    let raw_tvl = notional(&state.asks) + notional(&state.bids);
-    tvl_in_usd(
-        raw_tvl,
-        &state.quote_token.address,
-        usd_tokens,
-        bids.iter()
-            .map(|(base, quote, levels)| (base, quote, levels)),
-    )
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::Ordering;
+    use std::sync::{atomic::Ordering, Mutex};
 
     use rstest::rstest;
     use tycho_common::models::{token::Token, Chain};
@@ -396,8 +419,7 @@ mod tests {
         levels(
             &fixture
                 .market(orderbook)
-                .books
-                .of(caller)
+                .book(caller)
                 .unwrap()
                 .bids,
         )
@@ -427,10 +449,10 @@ mod tests {
 
     /// A poll at the recorded block publishes the three markets whose tokens the universe holds,
     /// with ETH as the native token on whichever side it is, the proxy each trades through, and
-    /// the book of the contract quoter, which Tycho's router gets while it is not whitelisted, as
-    /// at the recorded block.
+    /// the book the proxy fills Tycho's router against: FastQuoter's, since every market had
+    /// whitelisted it at the recorded block.
     #[tokio::test]
-    async fn a_poll_publishes_the_markets_of_served_tokens() {
+    async fn test_poll_publishes_served_markets() {
         let (_node, source, _server) = served(FakeNode::new()).await;
 
         let snapshot = source.fetch().await.unwrap();
@@ -448,7 +470,7 @@ mod tests {
                 book.component.static_attributes[ORDERBOOK_ATTRIBUTE],
                 Bytes::from(orderbook.to_vec())
             );
-            assert_eq!(published_bids(&snapshot, id), recorded_bids(*orderbook, Caller::Contract));
+            assert_eq!(published_bids(&snapshot, id), recorded_bids(*orderbook, Caller::Router));
         }
         let eth_usdc = &snapshot.books[&expected[0].0].component;
         assert_eq!(eth_usdc.tokens, vec![eth(), usdc()]);
@@ -458,17 +480,12 @@ mod tests {
     /// against, field for field: both scalings, the taker's rate (the aggressive commission plus
     /// the passive payout, not the passive commission), and both sides from the same quoter.
     #[rstest]
-    #[case::contract_taker(false, Caller::Contract)]
-    #[case::whitelisted_taker(true, Caller::Direct)]
+    #[case::whitelisted_taker(Caller::Direct)]
+    #[case::contract_taker(Caller::Contract)]
     #[tokio::test]
-    async fn a_published_state_is_the_config_and_the_takers_book(
-        #[case] whitelisted: bool,
-        #[case] book: Caller,
-    ) {
+    async fn test_published_state(#[case] book: Caller) {
         let node = FakeNode { rates: Some(Rates::DISTINCT), ..FakeNode::new() };
-        if whitelisted {
-            node.whitelist_the_router_everywhere();
-        }
+        node.whitelist_the_router_everywhere(book == Caller::Direct);
         let (_node, source, _server) = served(node).await;
 
         let snapshot = source.fetch().await.unwrap();
@@ -492,11 +509,11 @@ mod tests {
     /// ETH/USDC's bids. At the recorded block every book is worth more than 100k USD and less
     /// than 100M.
     #[test]
-    fn the_tvl_floor_is_applied_in_usd() {
+    fn test_tvl_floor_in_usd() {
         let fixture = fixture();
-        let read = fixture.read(Caller::Contract);
+        let read = fixture.read(Caller::Router);
         let published = |min_tvl_usd| {
-            HanjiBookAssembler { book_config: BookFeedConfig { min_tvl_usd, ..book_config() } }
+            HanjiBookAssembler::new(BookFeedConfig { min_tvl_usd, ..book_config() })
                 .books(&read)
                 .unwrap()
                 .into_map()
@@ -510,32 +527,32 @@ mod tests {
     /// A read whose every market is malformed fails rather than publishing nothing; one malformed
     /// market among others is left out.
     #[test]
-    fn a_read_of_malformed_markets_fails() {
+    fn test_assembler_malformed_markets() {
         let fixture = fixture();
-        let assembler = HanjiBookAssembler { book_config: book_config() };
-        let mut read = fixture.read(Caller::Contract);
+        let assembler = HanjiBookAssembler::new(book_config());
+        let mut read = fixture.read(Caller::Router);
         read.markets[0].config.scaling_x = alloy::primitives::U256::ZERO;
-        let served = assembler.states(&read).unwrap().len();
+        let served = assembler.served(&read).unwrap().len();
         for market in &mut read.markets {
             market.config.scaling_x = alloy::primitives::U256::ZERO;
         }
 
-        let all_malformed = assembler.states(&read);
+        let all_malformed = assembler.served(&read);
 
         assert_eq!(served, 2);
         assert!(matches!(all_malformed, Err(FeedError::Parsing(_))));
     }
 
     #[test]
-    fn a_market_with_an_empty_book_is_not_published() {
+    fn test_assembler_empty_book() {
         let fixture = fixture();
-        let mut read = fixture.read(Caller::Contract);
+        let mut read = fixture.read(Caller::Router);
         for market in &mut read.markets {
             market.asks.clear();
             market.bids.clear();
         }
 
-        let books = HanjiBookAssembler { book_config: book_config() }
+        let books = HanjiBookAssembler::new(book_config())
             .books(&read)
             .unwrap();
 
@@ -548,7 +565,7 @@ mod tests {
     #[case::at_the_allowed_lag(MAX_READ_LAG_MS, true)]
     #[case::past_the_allowed_lag(MAX_READ_LAG_MS + 1, false)]
     #[tokio::test]
-    async fn a_lagging_node_fails_the_poll(#[case] lag_ms: u64, #[case] published: bool) {
+    async fn test_poll_node_lag(#[case] lag_ms: u64, #[case] published: bool) {
         let node = Arc::new(FakeNode::new());
         let server = Arc::clone(&node).serve().await;
         let source = source(&server, node.fixture.timestamp * 1_000 + lag_ms);
@@ -562,7 +579,7 @@ mod tests {
     /// The lag is measured just before the read is sent: a read that takes 500 ms to answer does
     /// not count, so a node 250 ms inside the allowed lag when the read leaves is published.
     #[tokio::test]
-    async fn the_lag_is_measured_when_the_read_is_sent() {
+    async fn test_poll_lag_measured_at_send() {
         let node = Arc::new(FakeNode::new());
         *node.node_delay.lock().unwrap() = Duration::from_millis(500);
         let server = Arc::clone(&node).serve().await;
@@ -578,7 +595,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_node_answering_from_an_older_block_fails_the_poll() {
+    async fn test_poll_older_block() {
         let (node, source, _server) = served(FakeNode::new()).await;
         source.fetch().await.unwrap();
 
@@ -590,7 +607,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_node_on_another_chain_ends_the_feed() {
+    async fn test_poll_other_chain() {
         let (_node, source, _server) = served(FakeNode { chain_id: 1, ..FakeNode::new() }).await;
 
         let result = source.fetch().await;
@@ -598,39 +615,135 @@ mod tests {
         assert!(matches!(result, Err(FeedError::Fatal(_))));
     }
 
-    /// One market's proxy reverting leaves it out; the others are still published.
-    #[tokio::test]
-    async fn a_reverting_market_is_left_out() {
-        let mut node = FakeNode::new();
-        node.reverting.insert(CBBTC_USDC);
-        let (_node, source, _server) = served(node).await;
-
-        let snapshot = source.fetch().await.unwrap();
-
-        assert_eq!(snapshot.books.len(), 2);
-        assert!(!snapshot
-            .books
-            .contains_key(&component_id(&cbbtc(), &usdc(), CBBTC_USDC)));
+    /// What a test makes one proxy report.
+    #[derive(Debug, Clone, Copy)]
+    enum Fault {
+        /// `getConfig()` reverts.
+        Reverting,
+        /// `getConfig()` puts native ETH on the other side than the deployment.
+        NativeFlipped,
+        /// `getConfig()` names other tokens than the deployment.
+        Misreporting,
+        /// The CLOB getter reverts.
+        Unwired,
+        /// The proxy is paused: it fills nothing, though its quoters still report a book.
+        Paused,
     }
 
-    /// A proxy whose config puts native ETH on the other side than the deployment is left out.
+    /// A market whose proxy reports `fault` is left out; the others are still published.
+    #[rstest]
+    #[case::reverting(Fault::Reverting)]
+    #[case::native_flipped(Fault::NativeFlipped)]
+    #[case::misreporting(Fault::Misreporting)]
+    #[case::unwired(Fault::Unwired)]
+    #[case::paused(Fault::Paused)]
     #[tokio::test]
-    async fn a_market_whose_config_moves_the_native_side_is_left_out() {
+    async fn test_faulty_market_is_left_out(#[case] fault: Fault) {
         let mut node = FakeNode::new();
-        node.native_flipped.insert(CBBTC_ETH);
+        let faulty = match fault {
+            Fault::Reverting => &mut node.reverting,
+            Fault::NativeFlipped => &mut node.native_flipped,
+            Fault::Misreporting => &mut node.misreporting,
+            Fault::Unwired => &mut node.unwired,
+            Fault::Paused => &mut node.paused,
+        };
+        faulty.insert(CBBTC_ETH);
         let (_node, source, _server) = served(node).await;
 
         let snapshot = source.fetch().await.unwrap();
 
-        assert_eq!(snapshot.books.len(), 2);
-        assert!(!snapshot
-            .books
-            .contains_key(&component_id(&cbbtc(), &eth(), CBBTC_ETH)));
+        assert_left_out(&snapshot, &component_id(&cbbtc(), &eth(), CBBTC_ETH));
+    }
+
+    /// Only the market `id` is missing from the snapshot of the three.
+    fn assert_left_out(snapshot: &BookSnapshot<ReceivedAt>, id: &str) {
+        assert_eq!(snapshot.books.len(), 2, "{:?}", snapshot.books.keys());
+        assert!(!snapshot.books.contains_key(id));
+    }
+
+    fn next_block(node: &FakeNode) {
+        node.block
+            .fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Collects the warnings logged on this thread while it is alive.
+    struct CapturedWarnings {
+        logs: Arc<Mutex<Vec<u8>>>,
+        _guard: tracing::subscriber::DefaultGuard,
+    }
+
+    struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CaptureWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .map_err(|e| std::io::Error::other(e.to_string()))?
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl CapturedWarnings {
+        fn start() -> Self {
+            let logs = Arc::new(Mutex::new(Vec::new()));
+            let writer = Arc::clone(&logs);
+            let subscriber = tracing_subscriber::fmt()
+                .with_env_filter(tracing_subscriber::EnvFilter::new("warn"))
+                .with_writer(move || CaptureWriter(Arc::clone(&writer)))
+                .with_ansi(false)
+                .finish();
+            Self { logs, _guard: tracing::subscriber::set_default(subscriber) }
+        }
+
+        /// How many logged lines contain `message`.
+        fn count(&self, message: &str) -> usize {
+            let logs = String::from_utf8(self.logs.lock().unwrap().clone()).unwrap();
+            logs.lines()
+                .filter(|line| line.contains(message))
+                .count()
+        }
+    }
+
+    /// A market that keeps failing to read is warned about once, not on every poll.
+    #[tokio::test]
+    async fn test_failing_market_warned_once() {
+        let mut node = FakeNode::new();
+        node.unwired.insert(CBBTC_ETH);
+        let (node, source, _server) = served(node).await;
+        let warnings = CapturedWarnings::start();
+
+        for _ in 0..3 {
+            source.fetch().await.unwrap();
+            next_block(&node);
+        }
+
+        assert_eq!(warnings.count("skipping Hanji market whose calls do not read"), 1);
+    }
+
+    /// A market the chain keeps reporting malformed is warned about once, not on every read.
+    #[test]
+    fn test_malformed_market_warned_once() {
+        let fixture = fixture();
+        let assembler = HanjiBookAssembler::new(book_config());
+        let mut read = fixture.read(Caller::Router);
+        read.markets[0].config.scaling_x = alloy::primitives::U256::ZERO;
+        let warnings = CapturedWarnings::start();
+
+        for _ in 0..3 {
+            assembler.books(&read).unwrap();
+        }
+
+        assert_eq!(warnings.count("skipping Hanji market the chain reports malformed"), 1);
     }
 
     /// A poll where no market reads cleanly fails instead of publishing nothing.
     #[tokio::test]
-    async fn a_poll_where_no_market_reads_fails() {
+    async fn test_poll_no_market_reads() {
         let mut node = FakeNode::new();
         node.reverting = BASE_DEPLOYMENT
             .markets
@@ -642,40 +755,10 @@ mod tests {
         assert!(matches!(source.fetch().await, Err(FeedError::Parsing(_))));
     }
 
-    /// A proxy whose CLOB getter reverts is left out; the others are still published.
-    #[tokio::test]
-    async fn a_market_whose_wiring_does_not_read_is_left_out() {
-        let mut node = FakeNode::new();
-        node.unwired.insert(CBBTC_USDC);
-        let (_node, source, _server) = served(node).await;
-
-        let snapshot = source.fetch().await.unwrap();
-
-        assert_eq!(snapshot.books.len(), 2);
-        assert!(!snapshot
-            .books
-            .contains_key(&component_id(&cbbtc(), &usdc(), CBBTC_USDC)));
-    }
-
-    /// A proxy whose config names other tokens than the deployment is left out.
-    #[tokio::test]
-    async fn a_market_whose_config_disagrees_with_the_deployment_is_left_out() {
-        let mut node = FakeNode::new();
-        node.misreporting.insert(CBBTC_USDC);
-        let (_node, source, _server) = served(node).await;
-
-        let snapshot = source.fetch().await.unwrap();
-
-        assert_eq!(snapshot.books.len(), 2);
-        assert!(!snapshot
-            .books
-            .contains_key(&component_id(&cbbtc(), &usdc(), CBBTC_USDC)));
-    }
-
     /// Every poll asks the node twice: once for the read and once for the batch of
     /// implementations.
     #[tokio::test]
-    async fn each_poll_reads_the_node_twice() {
+    async fn test_poll_request_count() {
         let (_node, source, server) = served(FakeNode::new()).await;
 
         for _ in 0..3 {
@@ -685,27 +768,26 @@ mod tests {
         assert_eq!(server.request_count(), 3 * 2);
     }
 
-    /// Once the proxies whitelist the taker, they fill it against FastQuoter's book, and the feed
-    /// publishes that one from the next poll.
+    /// Once the proxies take the taker off their whitelist, they fill it against the contract
+    /// quoter's book, and the feed publishes that one from the next poll.
     #[tokio::test]
-    async fn a_whitelisted_taker_gets_the_fastquoter_book() {
+    async fn test_whitelist_change() {
         let (node, source, _server) = served(FakeNode::new()).await;
         let id = component_id(&eth(), &usdc(), ETH_USDC);
         let before = source.fetch().await.unwrap();
 
-        node.whitelist_the_router_everywhere();
-        node.block
-            .fetch_add(1, Ordering::SeqCst);
+        node.whitelist_the_router_everywhere(false);
+        next_block(&node);
         let after = source.fetch().await.unwrap();
 
-        assert_eq!(published_bids(&before, &id), recorded_bids(ETH_USDC, Caller::Contract));
-        assert_eq!(published_bids(&after, &id), recorded_bids(ETH_USDC, Caller::Direct));
+        assert_eq!(published_bids(&before, &id), recorded_bids(ETH_USDC, Caller::Direct));
+        assert_eq!(published_bids(&after, &id), recorded_bids(ETH_USDC, Caller::Contract));
     }
 
     /// A market the deployment does not list (the tokenized equities) is not published, even
     /// with its tokens served.
     #[tokio::test]
-    async fn a_market_the_deployment_does_not_list_is_not_published() {
+    async fn test_poll_unlisted_market() {
         let (_node, mut source, _server) = served(FakeNode::new()).await;
         let nvda = Token::new(
             &Bytes::from("0xb20000000000000000000078ee7ce2fe4908108c"),
@@ -728,22 +810,6 @@ mod tests {
         assert_eq!(snapshot.books.len(), 3);
     }
 
-    /// A paused proxy fills nothing, though its quoters still report a book: it is left out, and
-    /// the others are still published.
-    #[tokio::test]
-    async fn a_paused_market_is_left_out() {
-        let mut node = FakeNode::new();
-        node.paused.insert(CBBTC_USDC);
-        let (_node, source, _server) = served(node).await;
-
-        let snapshot = source.fetch().await.unwrap();
-
-        assert_eq!(snapshot.books.len(), 2);
-        assert!(!snapshot
-            .books
-            .contains_key(&component_id(&cbbtc(), &usdc(), CBBTC_USDC)));
-    }
-
     /// A proxy that starts naming another quoter or CLOB is withheld from the read that sees
     /// the change, while the others are published, and published again from the read that sees
     /// it name the pinned ones.
@@ -752,9 +818,7 @@ mod tests {
     #[case::no_contract_quoter(Wiring::NoContractQuoter)]
     #[case::another_clob(Wiring::Clob)]
     #[tokio::test]
-    async fn a_rewired_market_is_withheld_until_it_names_the_pinned_contracts(
-        #[case] change: Wiring,
-    ) {
+    async fn test_rewired_market_withheld(#[case] change: Wiring) {
         let (node, source, _server) = served(FakeNode::new()).await;
         let id = component_id(&cbbtc(), &usdc(), CBBTC_USDC);
         let other = node
@@ -785,19 +849,16 @@ mod tests {
                     .insert(CBBTC_USDC, other);
             }
         }
-        node.block
-            .fetch_add(1, Ordering::SeqCst);
+        next_block(&node);
         let changed = source.fetch().await.unwrap();
         node.rewired.lock().unwrap().clear();
         node.relinked.lock().unwrap().clear();
-        node.block
-            .fetch_add(1, Ordering::SeqCst);
+        next_block(&node);
         let restored = source.fetch().await.unwrap();
 
         assert!(before.books.contains_key(&id));
-        assert_eq!(changed.books.len(), 2);
-        assert!(!changed.books.contains_key(&id));
-        assert_eq!(published_bids(&restored, &id), recorded_bids(CBBTC_USDC, Caller::Contract));
+        assert_left_out(&changed, &id);
+        assert_eq!(published_bids(&restored, &id), recorded_bids(CBBTC_USDC, Caller::Router));
     }
 
     /// What a test changes in a proxy's wiring.
@@ -815,9 +876,7 @@ mod tests {
     #[case::proxy(false)]
     #[case::clob(true)]
     #[tokio::test]
-    async fn an_upgraded_market_is_withheld_until_it_runs_the_pinned_implementation(
-        #[case] clob: bool,
-    ) {
+    async fn test_upgraded_market_withheld(#[case] clob: bool) {
         let (node, source, _server) = served(FakeNode::new()).await;
         let id = component_id(&cbbtc(), &usdc(), CBBTC_USDC);
         let market = BASE_DEPLOYMENT.markets[1];
@@ -833,27 +892,24 @@ mod tests {
             .lock()
             .unwrap()
             .insert(upgraded, Address::repeat_byte(0x11));
-        node.block
-            .fetch_add(1, Ordering::SeqCst);
+        next_block(&node);
         let withheld = source.fetch().await.unwrap();
         node.implementations
             .lock()
             .unwrap()
             .insert(upgraded, pinned);
-        node.block
-            .fetch_add(1, Ordering::SeqCst);
+        next_block(&node);
         let restored = source.fetch().await.unwrap();
 
         assert!(before.books.contains_key(&id));
-        assert_eq!(withheld.books.len(), 2);
-        assert!(!withheld.books.contains_key(&id));
+        assert_left_out(&withheld, &id);
         assert!(restored.books.contains_key(&id));
     }
 
     /// The LPManager holds every market's inventory: while it runs an implementation not pinned,
     /// every market is withheld.
     #[tokio::test]
-    async fn an_upgraded_lp_manager_withholds_every_market() {
+    async fn test_upgraded_lp_manager_withholds_all() {
         let node = FakeNode::new();
         let (lp_manager, _) = BASE_DEPLOYMENT.shared[0];
         node.implementations
@@ -870,7 +926,7 @@ mod tests {
     /// Withholding the markets that read cleanly publishes nothing rather than failing the poll,
     /// which would only back the feed off, even when the other markets failed to read.
     #[tokio::test]
-    async fn a_poll_whose_readable_markets_are_upgraded_publishes_nothing() {
+    async fn test_poll_all_readable_markets_upgraded() {
         let mut node = FakeNode::new();
         node.reverting.insert(CBBTC_USDC);
         for implementation in node
@@ -891,7 +947,7 @@ mod tests {
     /// A node that cannot report the implementations fails the poll: nothing is published that
     /// could not be checked.
     #[tokio::test]
-    async fn unreadable_implementations_fail_the_poll() {
+    async fn test_poll_unreadable_implementations() {
         let node = FakeNode::new();
         node.storage_failing
             .store(true, Ordering::SeqCst);
@@ -906,7 +962,7 @@ mod tests {
     /// proxy and CLOB still run and name what is pinned.
     #[tokio::test]
     #[ignore = "reads Base mainnet; set BASE_RPC_URL"]
-    async fn live_markets_run_the_pinned_implementations() {
+    async fn test_live_markets_run_pinned_implementations() {
         let url = std::env::var("BASE_RPC_URL").expect("BASE_RPC_URL not set");
         let feed = HanjiFeedBuilder::new(book_config(), url)
             .build()
@@ -930,7 +986,7 @@ mod tests {
     /// equities name no contract quoter and are not served.
     #[tokio::test]
     #[ignore = "reads Hanji's API and Base mainnet; set BASE_RPC_URL"]
-    async fn live_the_deployment_lists_every_market_hanji_serves() {
+    async fn test_live_deployment_lists_served_markets() {
         use alloy::{
             providers::{Provider, RootProvider},
             rpc::types::{TransactionInput, TransactionRequest},
@@ -955,12 +1011,11 @@ mod tests {
         let address = |value: &serde_json::Value| -> Address {
             serde_json::from_value(value.clone()).unwrap()
         };
-        let weth = Address::from_slice(
-            &Chain::Base
-                .wrapped_native_token()
-                .unwrap()
-                .address,
-        );
+        let weth = Chain::Base
+            .wrapped_native_token()
+            .unwrap()
+            .address;
+        let weth = Address::try_from(weth.as_ref()).unwrap();
 
         let mut missing = Vec::new();
         let mut listed_orderbooks = Vec::new();
@@ -1015,7 +1070,7 @@ mod tests {
     }
 
     #[test]
-    fn the_builder_refuses_other_chains_and_bad_input() {
+    fn test_builder_invalid_input() {
         let rpc = "http://localhost:8545".to_string();
         let on_ethereum = BookFeedConfig { chain: Chain::Ethereum, ..book_config() };
 
@@ -1036,7 +1091,7 @@ mod tests {
     /// The RPC URL commonly carries a key: neither the feed's `Debug` output nor a failed poll's
     /// error repeats it.
     #[tokio::test]
-    async fn the_rpc_url_stays_out_of_debug_output_and_errors() {
+    async fn test_rpc_url_redacted() {
         let rpc = "http://127.0.0.1:1/secret-key".to_string();
         let feed = HanjiFeedBuilder::new(book_config(), rpc)
             .build()
