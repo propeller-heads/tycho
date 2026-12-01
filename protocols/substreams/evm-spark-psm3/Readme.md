@@ -52,11 +52,19 @@ State attributes:
   PSM, it pays its own USDC with `transfer`, and the attribute is zero and means nothing.
 - The package emits `usdc_pocket_allowance` at creation, and updates it in a block with a
   `PocketSet` (zero for a pocket set back to the PSM) and, while the pocket is not the PSM, in a
-  block where USDC logs a `Transfer` from or to the pocket or an `Approval` owned by the pocket.
-  Those events cover every writer of the allowance in USDC's FiatToken (`approve`,
-  `increaseAllowance`, `decreaseAllowance` and `permit` emit `Approval`, and `transferFrom`
-  emits `Transfer`). Each update reads the allowance after the block by one eth_call, and the
-  package makes no call while the pocket is the PSM.
+  block where USDC logs a `Transfer` from the pocket or an `Approval` owned by the pocket. Each
+  update reads the allowance after the block by one eth_call, and the package makes no call while
+  the pocket is the PSM.
+- Those events cover every writer of `allowed[pocket][PSM]` in USDC's implementation,
+  FiatTokenV2_2 (`version()` "2"; Base `0x2ce6311ddae708829bc0784c967b7d77d19fd779`, Arbitrum
+  `0x86e721b43d4ecfa71119dd38c0f938a75fdb57b3`, both at the integration's fork blocks): `_approve`,
+  reached from `approve`, `increaseAllowance`, `decreaseAllowance` and both `permit`s, emits
+  `Approval`, and `transferFrom`, which spends the allowance with no `Approval`, emits a
+  `Transfer` from the pocket. A `transferFrom` to the pocket itself spends it too and moves no
+  balance.
+- USDC is a `FiatTokenProxy`, so its admin can swap the implementation. The writer list holds for
+  FiatTokenV2_2 only: after an upgrade, re-check it against the new implementation before
+  trusting the attribute. The package does not watch the implementation slot.
 
 ## Balances
 
@@ -117,6 +125,9 @@ release the `test-*` manifests.
 
 ## Known limitations
 
+- The USDC balance is the pocket's, which can exceed what the PSM can pay out while the pocket is
+  not the PSM: payouts are also bounded by `usdc_pocket_allowance`. Consumers of the balance alone,
+  such as TVL, overstate USDC capacity then.
 - The `PocketSet` and allowance reads need eth_call support on the chain's Substreams endpoint.
 - The package does not index USDC's own controls. A USDC blacklisting of the PSM or pocket, or a
   USDC-wide pause (`whenNotPaused` on `transfer` and `transferFrom`), halts every USDC leg.

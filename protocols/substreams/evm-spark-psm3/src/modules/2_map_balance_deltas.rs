@@ -1,5 +1,5 @@
 use alloy_primitives::Address;
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use substreams::store::{StoreGet, StoreGetRaw};
 use substreams_ethereum::{pb::eth, Event};
 use tycho_substreams::{abi::erc20::events::Transfer, prelude::*};
@@ -7,6 +7,7 @@ use tycho_substreams::{abi::erc20::events::Transfer, prelude::*};
 use crate::{
     abi::psm3::events::PocketSet,
     config::Config,
+    modules::store_pocket::{require_pocket, stored_pocket},
     tracking::{tracked_events, Tracking},
 };
 
@@ -23,28 +24,13 @@ pub fn map_balance_deltas(
     pocket_store: StoreGetRaw,
 ) -> Result<BlockBalanceDeltas> {
     let config = Config::parse(&params)?;
-    let id = config.component_id();
-    // `store_pocket` holds the pocket after this block, or nothing before the anchor
-    // transaction.
-    let pocket = pocket_store
-        .get_last(&id)
-        .map(|bytes| pocket_address(&id, &bytes))
-        .transpose()?;
+    let pocket = stored_pocket(&config, &pocket_store)?;
     Ok(BlockBalanceDeltas { balance_deltas: balance_deltas(&config, &block, pocket)? })
-}
-
-/// The stored pocket of component `id` as an address. Fails when `bytes` is not 20 bytes long.
-pub(crate) fn pocket_address(id: &str, bytes: &[u8]) -> Result<Address> {
-    Address::try_from(bytes).map_err(|_not_an_address| {
-        anyhow!("stored pocket of {id} has {} bytes, not 20", bytes.len())
-    })
 }
 
 /// The block's transfer deltas, in log order. `pocket` is the pocket after `block`. Fails when
 /// the anchor block lacks the anchor transaction, or when `block` is at or after the anchor
-/// block but `pocket` is `None`. That happens only when the modules' `initialBlock` is past the
-/// anchor block (for example, overridden by a test's `start_block`): `store_pocket` then never
-/// saw the anchor.
+/// block but `pocket` is `None` (see [`require_pocket`]).
 fn balance_deltas(
     config: &Config,
     block: &eth::v2::Block,
@@ -54,13 +40,7 @@ fn balance_deltas(
     if let Tracking::BeforeAnchor = tracking {
         return Ok(vec![]);
     }
-    let pocket = pocket.ok_or_else(|| {
-        anyhow!(
-            "no pocket recorded at block {}: the modules' initialBlock must be the anchor block {}",
-            block.number,
-            config.creation_block
-        )
-    })?;
+    let pocket = require_pocket(config, block, pocket)?;
     let pocket_moves = tracked_events::<PocketSet>(block, &config.psm, tracking)
         .next()
         .is_some();
@@ -286,14 +266,5 @@ mod tests {
     fn test_side_of_a_log_with_too_few_topics_is_none() {
         let log = transfer_log(USDS, PSM, USER, 1, 0);
         assert_eq!(side_of(&log.topics[..2], PSM.into()), None);
-    }
-
-    #[rstest]
-    #[case::twenty_bytes(NEW_POCKET.to_vec(), Ok(Address::from(NEW_POCKET)))]
-    #[case::too_short(vec![0x9a; 19], Err("stored pocket of 0xid has 19 bytes, not 20"))]
-    #[case::a_padded_word(vec![0; 32], Err("stored pocket of 0xid has 32 bytes, not 20"))]
-    fn test_pocket_address(#[case] bytes: Vec<u8>, #[case] expected: Result<Address, &str>) {
-        let got = pocket_address("0xid", &bytes).map_err(|err| err.to_string());
-        assert_eq!(got, expected.map_err(str::to_string));
     }
 }

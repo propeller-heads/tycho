@@ -21,7 +21,10 @@ use crate::{
     abi::{psm3::events::PocketSet, ssr_oracle::events::SetSusdsData},
     config::Config,
     encoding::{u256_to_bigint, uint_bytes},
-    modules::{map_balance_deltas::pocket_address, store_component_balances::parse_balance_key},
+    modules::{
+        store_component_balances::parse_balance_key,
+        store_pocket::{require_pocket, stored_pocket},
+    },
     tracking::{tracked_events, Tracking},
 };
 
@@ -34,7 +37,7 @@ const USDC_POCKET_ALLOWANCE: &str = "usdc_pocket_allowance";
 /// 20-byte address, the anchor block lacks the anchor transaction, no pocket is stored at or after
 /// the anchor block, a created component has no transaction, a balance entry has no transaction,
 /// a store delta has no entry at its ordinal, or a store delta does not parse; panics when the
-/// eth_call for the allowance fails.
+/// eth_call for the allowance reverts or its output does not decode.
 #[substreams::handlers::map]
 pub fn map_protocol_changes(
     params: String,
@@ -46,13 +49,7 @@ pub fn map_protocol_changes(
     pocket_store: StoreGetRaw,
 ) -> Result<BlockChanges> {
     let config = Config::parse(&params)?;
-    let id = config.component_id();
-    // `store_pocket` holds the pocket after this block, or nothing before the anchor
-    // transaction.
-    let pocket = pocket_store
-        .get_last(&id)
-        .map(|bytes| pocket_address(&id, &bytes))
-        .transpose()?;
+    let pocket = stored_pocket(&config, &pocket_store)?;
     let changes = protocol_changes(
         &config,
         &block,
@@ -68,14 +65,19 @@ pub fn map_protocol_changes(
     Ok(BlockChanges { block: Some((&block).into()), changes, storage_changes: vec![] })
 }
 
-/// `usdc.allowance(owner, psm)` after the current block, by eth_call. Panics when the call fails,
-/// a provider fault.
+/// `usdc.allowance(owner, psm)` after the current block, by eth_call. Panics when the call
+/// reverts or its output does not decode, which FiatToken's plain `allowance` view never does.
 fn usdc_allowance_to_psm(config: &Config, owner: Address) -> BigInt {
-    let call = Allowance { owner: owner.to_vec(), spender: config.psm.to_vec() };
+    let call = allowance_to_psm(config, owner);
     call.call(config.usdc.to_vec())
         .unwrap_or_else(|| {
             panic!("USDC allowance(0x{}, PSM) eth_call failed", hex::encode(&call.owner))
         })
+}
+
+/// The `allowance(owner, psm)` call.
+fn allowance_to_psm(config: &Config, owner: Address) -> Allowance {
+    Allowance { owner: owner.to_vec(), spender: config.psm.to_vec() }
 }
 
 /// The block's transaction changes, ordered by transaction index. `balance_entries` are the
@@ -97,11 +99,17 @@ fn protocol_changes(
 ) -> Result<Vec<TransactionChanges>> {
     let mut builders: HashMap<u64, TransactionChangesBuilder> = HashMap::new();
     let tracking = Tracking::of(config, block)?;
-    // Read at most once a block, and only when an attribute needs it: zero while the pocket is
-    // the PSM, without a call.
+    // Nothing is tracked before the anchor transaction, so no pocket is needed there.
+    let pocket = match tracking {
+        Tracking::BeforeAnchor => None,
+        _ => Some(require_pocket(config, block, pocket)?),
+    };
+    // The pocket's allowance after the block, read at most once a block, and only when an
+    // attribute needs it: zero while the pocket is the PSM, without a call.
     let mut allowance: Option<BigInt> = None;
-    let mut allowance_after_block = |pocket: Address| -> BigInt {
-        allowance
+    let mut allowance_after_block = || -> Result<BigInt> {
+        let pocket = pocket.context("a component created before the anchor transaction")?;
+        Ok(allowance
             .get_or_insert_with(|| {
                 if pocket == config.psm {
                     BigInt::zero()
@@ -109,7 +117,7 @@ fn protocol_changes(
                     allowance_of(config, pocket)
                 }
             })
-            .clone()
+            .clone())
     };
 
     for tx_components in components.tx_components {
@@ -124,7 +132,7 @@ fn protocol_changes(
                 ChangeType::Creation,
             );
             attributes.push(pocket_attribute(config.pocket.to_vec(), ChangeType::Creation));
-            let value = allowance_after_block(require_pocket(config, block, pocket)?);
+            let value = allowance_after_block()?;
             attributes.push(attribute(
                 USDC_POCKET_ALLOWANCE,
                 uint_bytes(&value),
@@ -154,19 +162,16 @@ fn protocol_changes(
         );
     }
 
-    if !matches!(tracking, Tracking::BeforeAnchor) {
-        let pocket = require_pocket(config, block, pocket)?;
-        if let Some(tx) = allowance_update(config, block, tracking, pocket) {
-            let value = allowance_after_block(pocket);
-            builder(&mut builders, &tx).add_entity_change(&EntityChanges {
-                component_id: id.clone(),
-                attributes: vec![attribute(
-                    USDC_POCKET_ALLOWANCE,
-                    uint_bytes(&value),
-                    ChangeType::Update,
-                )],
-            });
-        }
+    if let Some(tx) = pocket.and_then(|pocket| allowance_update(config, block, tracking, pocket)) {
+        let value = allowance_after_block()?;
+        builder(&mut builders, &tx).add_entity_change(&EntityChanges {
+            component_id: id.clone(),
+            attributes: vec![attribute(
+                USDC_POCKET_ALLOWANCE,
+                uint_bytes(&value),
+                ChangeType::Update,
+            )],
+        });
     }
 
     let tx_by_ordinal: HashMap<u64, Transaction> = balance_entries
@@ -194,65 +199,44 @@ fn protocol_changes(
         .collect())
 }
 
-/// `pocket`, which `store_pocket` holds at or after the anchor block. Fails when it is `None`:
-/// the modules' `initialBlock` is then past the anchor block, so `store_pocket` never saw it.
-fn require_pocket(
-    config: &Config,
-    block: &eth::v2::Block,
-    pocket: Option<Address>,
-) -> Result<Address> {
-    pocket.ok_or_else(|| {
-        anyhow!(
-            "no pocket recorded at block {}: the modules' initialBlock must be the anchor block {}",
-            block.number,
-            config.creation_block
-        )
-    })
-}
-
 /// The transaction to file the block's `usdc_pocket_allowance` update under, or `None` when the
-/// block leaves the attribute as it was. `pocket` is the pocket after `block`.
+/// block leaves the attribute as it was: the transaction of the block's last tracked trigger.
+/// `pocket` is the pocket after `block`.
 ///
 /// The attribute is USDC `allowance(pocket, PSM)` after the block while the pocket is not the
 /// PSM, and zero while it is: the PSM pays its own USDC with `transfer`, which no allowance
-/// bounds. It is updated in a block with a tracked `PocketSet` (to the new pocket's allowance, or
-/// to zero for a pocket set back to the PSM), and, while the pocket is not the PSM, in a block
-/// where USDC logs a `Transfer` from or to the pocket or an `Approval` whose owner is the pocket.
-/// Those events cover every writer of the allowance in USDC's FiatToken: `approve`,
-/// `increaseAllowance`, `decreaseAllowance` and `permit` emit `Approval`, and `transferFrom`,
-/// which spends it, emits `Transfer`. A transfer in or out of the pocket does not change the
-/// allowance, but it is the pocket's balance moving, so the read follows the balance. The update
-/// goes under the transaction of the block's last trigger.
+/// bounds. The triggers are a `PocketSet` (to the new pocket's allowance, or to zero for a pocket
+/// set back to the PSM) and, while the pocket is not the PSM, a USDC log that can change the
+/// allowance: an `Approval` the pocket owns, or a `Transfer` from the pocket, which `transferFrom`
+/// logs as it spends the allowance (a `transferFrom` to the pocket itself spends it without
+/// moving its balance). Readme.md, Component, lists the writers these cover.
 fn allowance_update(
     config: &Config,
     block: &eth::v2::Block,
     tracking: Tracking,
     pocket: Address,
 ) -> Option<Transaction> {
-    let pocket_word = pocket.into_word();
-    let mut last = None;
-    for view in block.logs() {
-        let log = view.log;
-        if !tracking.covers(log.ordinal) {
-            continue;
-        }
-        let triggers = if log.address == config.psm.as_slice() {
-            PocketSet::match_log(log)
-        } else if log.address == config.usdc.as_slice() && pocket != config.psm {
-            let [_, first, second, ..] = log.topics.as_slice() else {
-                continue;
-            };
-            let touches = |topic: &Vec<u8>| topic.as_slice() == pocket_word.as_slice();
-            (Transfer::match_log(log) && (touches(first) || touches(second))) ||
-                (Approval::match_log(log) && touches(first))
-        } else {
-            false
-        };
-        if triggers {
-            last = Some(view.receipt.transaction);
-        }
+    block
+        .logs()
+        .filter(|view| tracking.covers(view.log.ordinal) && triggers(config, pocket, view.log))
+        .last()
+        .map(|view| view.receipt.transaction.into())
+}
+
+/// Whether `log` can change the pocket's USDC allowance to the PSM (see [`allowance_update`]).
+fn triggers(config: &Config, pocket: Address, log: &eth::v2::Log) -> bool {
+    if log.address == config.psm.as_slice() {
+        return PocketSet::match_log(log);
     }
-    last.map(Into::into)
+    if log.address != config.usdc.as_slice() || pocket == config.psm {
+        return false;
+    }
+    // `Transfer` and `Approval` both index the owner, the pocket here, first.
+    let Some(owner) = log.topics.get(1) else {
+        return false;
+    };
+    owner.as_slice() == pocket.into_word().as_slice() &&
+        (Transfer::match_log(log) || Approval::match_log(log))
 }
 
 /// The balance a `store_component_balances` delta leaves. `store_value` is the `set_sum` store's
@@ -340,6 +324,24 @@ mod tests {
             calls.set(calls.get() + 1);
             BigInt::from(777)
         }
+    }
+
+    /// The changes of `block` with no components created and no balances moved, the pocket after
+    /// it `pocket` and its allowance read by `allowance_of`.
+    fn changes_for(
+        block: &eth::v2::Block,
+        pocket: Option<Address>,
+        allowance_of: impl Fn(&Config, Address) -> BigInt,
+    ) -> Result<Vec<TransactionChanges>> {
+        protocol_changes(
+            &base_config(),
+            block,
+            Default::default(),
+            Default::default(),
+            std::iter::empty(),
+            pocket,
+            allowance_of,
+        )
     }
 
     /// The `usdc_pocket_allowance` attributes of `changes`, as (transaction index, value).
@@ -451,7 +453,6 @@ mod tests {
 
     #[test]
     fn test_oracle_update_sets_the_whole_triple() {
-        let config = base_config();
         // The SetSUSDSData of Base tx 0x551fdd26…d689d (block 28017850). Its fields equal
         // getSUSDSData() at that block: 1000000001395766281313196627,
         // 1044909862541734816608955747 and 1742824835.
@@ -465,16 +466,7 @@ mod tests {
         // The same event from another contract is not the oracle's.
         let forged = set_susds_data_log(USER, 1, 2, 3, 6);
         let update = block(28017850, vec![tx(hash(9), 4, 0, 9, vec![log, forged])]);
-        let changes = protocol_changes(
-            &config,
-            &update,
-            Default::default(),
-            Default::default(),
-            std::iter::empty(),
-            psm(),
-            no_allowance_call,
-        )
-        .unwrap();
+        let changes = changes_for(&update, psm(), no_allowance_call).unwrap();
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].tx.as_ref().unwrap().index, 4);
         let update_change = ChangeType::Update as i32;
@@ -523,7 +515,6 @@ mod tests {
 
     #[test]
     fn test_events_before_the_anchor_are_ignored() {
-        let config = base_config();
         let earlier = block(
             21452621,
             vec![tx(
@@ -537,49 +528,35 @@ mod tests {
                 ],
             )],
         );
-        let changes = protocol_changes(
-            &config,
-            &earlier,
-            Default::default(),
-            Default::default(),
-            std::iter::empty(),
-            None,
-            no_allowance_call,
-        )
-        .unwrap();
+        let changes = changes_for(&earlier, None, no_allowance_call).unwrap();
         assert!(changes.is_empty());
     }
 
-    /// While the pocket is not the PSM, a USDC `Transfer` from or to it, or an `Approval` it
-    /// owns, updates the allowance to its value after the block, under that transaction.
+    /// While the pocket is not the PSM, a USDC `Transfer` from it, a transfer to itself (which
+    /// spends the allowance without moving the balance) included, or an `Approval` it owns,
+    /// updates the allowance to its value after the block, under that transaction.
     #[rstest]
     #[case::transfer_out(transfer_log(USDC, NEW_POCKET, USER, 5, 11))]
-    #[case::transfer_in(transfer_log(USDC, USER, NEW_POCKET, 5, 11))]
+    #[case::self_transfer(transfer_log(USDC, NEW_POCKET, NEW_POCKET, 5, 11))]
     #[case::approval(approval_log(USDC, NEW_POCKET, PSM, 5, 11))]
     fn test_a_pocket_usdc_event_updates_the_allowance(#[case] log: Log) {
-        let config = base_config();
         let later = block(30_000_000, vec![tx(hash(5), 3, 10, 19, vec![log])]);
         let calls = Cell::new(0);
-        let changes = protocol_changes(
-            &config,
-            &later,
-            Default::default(),
-            Default::default(),
-            std::iter::empty(),
-            Some(Address::from(NEW_POCKET)),
-            counted_allowance(&calls),
-        )
-        .unwrap();
+        let changes =
+            changes_for(&later, Some(Address::from(NEW_POCKET)), counted_allowance(&calls))
+                .unwrap();
         assert_eq!(allowance_updates(&changes), vec![(3, hex!("0309").to_vec())]);
         assert_eq!(calls.get(), 1);
     }
 
-    /// USDC logs that do not move the pocket's balance or allowance leave the attribute alone:
-    /// a transfer between others, an approval by another owner, an approval to the pocket, and a
-    /// pocket event of another token.
+    /// Logs that cannot change the pocket's allowance leave the attribute alone: a USDC transfer
+    /// between others, a USDC transfer to the pocket, a USDC approval by another owner, a USDC
+    /// approval to the pocket, a USDC log with too few topics to name an owner, and a pocket
+    /// event of another token.
     #[test]
-    fn test_usdc_events_not_of_the_pocket_leave_the_allowance() {
-        let config = base_config();
+    fn test_logs_that_cannot_change_the_allowance_leave_it() {
+        let mut short = transfer_log(USDC, NEW_POCKET, USER, 5, 16);
+        short.topics.truncate(1);
         let later = block(
             30_000_000,
             vec![tx(
@@ -589,29 +566,61 @@ mod tests {
                 19,
                 vec![
                     transfer_log(USDC, USER, PSM, 5, 11),
-                    approval_log(USDC, USER, PSM, 5, 12),
-                    approval_log(USDC, USER, NEW_POCKET, 5, 13),
-                    transfer_log(USDS, NEW_POCKET, USER, 5, 14),
+                    transfer_log(USDC, USER, NEW_POCKET, 5, 12),
+                    approval_log(USDC, USER, PSM, 5, 13),
+                    approval_log(USDC, USER, NEW_POCKET, 5, 14),
+                    transfer_log(USDS, NEW_POCKET, USER, 5, 15),
+                    short,
                 ],
             )],
         );
+        let changes =
+            changes_for(&later, Some(Address::from(NEW_POCKET)), no_allowance_call).unwrap();
+        assert!(allowance_updates(&changes).is_empty());
+    }
+
+    /// In the anchor block, a pocket event before the anchor transaction is untracked: only the
+    /// creation reads the allowance.
+    #[test]
+    fn test_a_trigger_before_the_anchor_transaction_is_ignored() {
+        let creation = block(
+            21452622,
+            vec![
+                tx(hash(1), 2, 10, 19, vec![transfer_log(USDC, NEW_POCKET, USER, 5, 11)]),
+                tx(CREATION_TX, 87, 20, 39, vec![]),
+            ],
+        );
+        let calls = Cell::new(0);
         let changes = protocol_changes(
-            &config,
-            &later,
-            Default::default(),
+            &base_config(),
+            &creation,
+            created_psm(Some(Transaction { index: 87, ..Default::default() })),
             Default::default(),
             std::iter::empty(),
             Some(Address::from(NEW_POCKET)),
-            no_allowance_call,
+            counted_allowance(&calls),
         )
         .unwrap();
-        assert!(allowance_updates(&changes).is_empty());
+        assert_eq!(allowance_updates(&changes), vec![(87, hex!("0309").to_vec())]);
+        assert_eq!(calls.get(), 1);
+    }
+
+    /// The eth_call asks USDC's `allowance(owner, spender)` (selector 0xdd62ed3e) with the pocket
+    /// as owner and the PSM as spender.
+    #[test]
+    fn test_the_allowance_call_names_the_pocket_then_the_psm() {
+        let encoded = allowance_to_psm(&base_config(), Address::from(NEW_POCKET)).encode();
+        let mut expected = hex!("dd62ed3e").to_vec();
+        expected.extend([0u8; 12]);
+        expected.extend(NEW_POCKET);
+        expected.extend([0u8; 12]);
+        expected.extend(PSM);
+        assert_eq!(encoded, expected);
     }
 
     /// While the pocket is the PSM, its own USDC events make no call and no update.
     #[test]
     fn test_no_allowance_call_while_the_pocket_is_the_psm() {
-        let config = base_config();
         let later = block(
             30_000_000,
             vec![tx(
@@ -626,16 +635,7 @@ mod tests {
                 ],
             )],
         );
-        let changes = protocol_changes(
-            &config,
-            &later,
-            Default::default(),
-            Default::default(),
-            std::iter::empty(),
-            psm(),
-            no_allowance_call,
-        )
-        .unwrap();
+        let changes = changes_for(&later, psm(), no_allowance_call).unwrap();
         assert!(allowance_updates(&changes).is_empty());
     }
 
@@ -664,7 +664,6 @@ mod tests {
     /// Several triggers in one block make one call, filed under the last trigger's transaction.
     #[test]
     fn test_several_triggers_make_one_call() {
-        let config = base_config();
         let later = block(
             30_000_000,
             vec![
@@ -674,16 +673,9 @@ mod tests {
             ],
         );
         let calls = Cell::new(0);
-        let changes = protocol_changes(
-            &config,
-            &later,
-            Default::default(),
-            Default::default(),
-            std::iter::empty(),
-            Some(Address::from(NEW_POCKET)),
-            counted_allowance(&calls),
-        )
-        .unwrap();
+        let changes =
+            changes_for(&later, Some(Address::from(NEW_POCKET)), counted_allowance(&calls))
+                .unwrap();
         assert_eq!(allowance_updates(&changes), vec![(4, hex!("0309").to_vec())]);
         assert_eq!(calls.get(), 1);
     }
