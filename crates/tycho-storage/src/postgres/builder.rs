@@ -15,7 +15,7 @@ use crate::{
 pub struct GatewayBuilder {
     database_url: String,
     protocol_systems: Vec<String>,
-    retention_horizon: NaiveDateTime,
+    retention_horizon: Option<NaiveDateTime>,
     chains: Vec<Chain>,
     token_cache: bool,
     component_index: bool,
@@ -51,7 +51,7 @@ impl GatewayBuilder {
     }
 
     pub fn set_retention_horizon(mut self, horizon: NaiveDateTime) -> Self {
-        self.retention_horizon = horizon;
+        self.retention_horizon = Some(horizon);
         self
     }
 

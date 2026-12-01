@@ -41,9 +41,8 @@ pub struct ActiveInstance {
     /// history days are dropped.
     ///
     /// This holds only when the writer archived every version that ends after this point, so when
-    /// its `--retention-horizon` is not later than this point. With a later `--retention-horizon`,
-    /// a past read between the two leaves out every key that changed after the version, with no
-    /// error.
+    /// its `--retention-horizon` is not later than this point. `resolve_version` therefore also
+    /// refuses a version before the process's `--retention-horizon` (ENG-6472).
     pub history_horizon: NaiveDateTime,
 }
 

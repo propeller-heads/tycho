@@ -45,7 +45,8 @@ impl ReadAt {
 }
 
 /// Resolves the version `at` of `instance` to the rows that answer it. The head, the base and the
-/// history horizon are the ones the read looked up with the instance.
+/// history horizon are the ones the read looked up with the instance. `retention_horizon` is the
+/// gateway's `--retention-horizon`, `None` when the process has no flag.
 ///
 /// In this order:
 /// - `None` or the `Latest` block with kind `Last`: `Current`. Reads nothing.
@@ -53,11 +54,16 @@ impl ReadAt {
 /// - a timestamp before the history horizon: `Unsupported`, because older history is dropped.
 /// - a timestamp before the base block of the instance: `Unsupported`, because the instance has no
 ///   history before it.
+/// - a timestamp in a process without `--retention-horizon`: `Unsupported`, because the process
+///   cannot tell which history the writer archived.
+/// - a timestamp before `--retention-horizon`: `Unsupported`, because the writer does not archive a
+///   version that ends at or before it.
 /// - any other timestamp before the head: `Past { ts, head }`.
 ///
 /// A version kind other than `Last` is `Unsupported`.
 pub(super) async fn resolve_version(
     instance: &ActiveInstance,
+    retention_horizon: Option<NaiveDateTime>,
     at: Option<&Version>,
     conn: &mut AsyncPgConnection,
 ) -> Result<ReadAt, StorageError> {
@@ -83,6 +89,18 @@ pub(super) async fn resolve_version(
             "version {ts} is before the base block of instance {} at {base}: the instance has no \
              history before it",
             instance.id
+        )));
+    }
+    let Some(retention_horizon) = retention_horizon else {
+        return Err(StorageError::Unsupported(format!(
+            "version {ts} is before the head, and this process has no --retention-horizon: it \
+             cannot tell which history the writer archived"
+        )));
+    };
+    if ts < retention_horizon {
+        return Err(StorageError::Unsupported(format!(
+            "version {ts} is before the --retention-horizon {retention_horizon}: the writer does \
+             not archive a version that ends at or before it"
         )));
     }
     Ok(ReadAt::Past { ts, head })
@@ -197,26 +215,55 @@ mod tests {
     }
 
     #[rstest]
-    #[case::no_version(Some(day(5)), None, None, Ok(ReadAt::Current))]
-    #[case::latest(Some(day(5)), None, Some(latest()), Ok(ReadAt::Current))]
-    #[case::at_head(Some(day(5)), None, Some(at(day(5))), Ok(ReadAt::Current))]
-    #[case::after_head(Some(day(5)), None, Some(at(day(6))), Ok(ReadAt::Current))]
-    #[case::without_head(None, None, Some(at(day(1))), Ok(ReadAt::Current))]
-    #[case::before_head(Some(day(5)), None, Some(at(day(3))), Ok(ReadAt::Past { ts: day(3), head: day(5) }))]
-    #[case::at_horizon(Some(day(5)), None, Some(at(day(2))), Ok(ReadAt::Past { ts: day(2), head: day(5) }))]
-    #[case::at_base(Some(day(5)), Some(day(3)), Some(at(day(3))), Ok(ReadAt::Past { ts: day(3), head: day(5) }))]
-    #[case::before_horizon(Some(day(5)), None, Some(at(day(1))), Err("history horizon"))]
-    #[case::before_base(Some(day(5)), Some(day(4)), Some(at(day(3))), Err("base block"))]
+    #[case::no_version(Some(day(5)), None, None, None, Ok(ReadAt::Current))]
+    #[case::latest(Some(day(5)), None, None, Some(latest()), Ok(ReadAt::Current))]
+    #[case::at_head(Some(day(5)), None, None, Some(at(day(5))), Ok(ReadAt::Current))]
+    #[case::after_head(Some(day(5)), None, None, Some(at(day(6))), Ok(ReadAt::Current))]
+    #[case::without_head(None, None, None, Some(at(day(1))), Ok(ReadAt::Current))]
+    #[case::before_head(Some(day(5)), None, Some(day(1)), Some(at(day(3))), Ok(ReadAt::Past { ts: day(3), head: day(5) }))]
+    #[case::at_horizon(Some(day(5)), None, Some(day(1)), Some(at(day(2))), Ok(ReadAt::Past { ts: day(2), head: day(5) }))]
+    #[case::at_base(Some(day(5)), Some(day(3)), Some(day(1)), Some(at(day(3))), Ok(ReadAt::Past { ts: day(3), head: day(5) }))]
+    #[case::at_retention_horizon(Some(day(5)), None, Some(day(3)), Some(at(day(3))), Ok(ReadAt::Past { ts: day(3), head: day(5) }))]
+    #[case::before_horizon(
+        Some(day(5)),
+        None,
+        Some(day(1)),
+        Some(at(day(1))),
+        Err("history horizon")
+    )]
+    #[case::before_base(
+        Some(day(5)),
+        Some(day(4)),
+        Some(day(1)),
+        Some(at(day(3))),
+        Err("base block")
+    )]
+    #[case::before_retention_horizon(
+        Some(day(5)),
+        None,
+        Some(day(4)),
+        Some(at(day(3))),
+        Err("before the --retention-horizon")
+    )]
+    #[case::past_without_retention_horizon(
+        Some(day(5)),
+        None,
+        None,
+        Some(at(day(3))),
+        Err("no --retention-horizon")
+    )]
     #[tokio::test]
     async fn test_resolve_version(
         #[case] head: Option<NaiveDateTime>,
         #[case] base: Option<NaiveDateTime>,
+        #[case] retention_horizon: Option<NaiveDateTime>,
         #[case] at: Option<Version>,
         #[case] expected: Result<ReadAt, &str>,
     ) {
         let mut conn = instance_test_connection().await;
 
-        let result = resolve_version(&instance(head, base), at.as_ref(), &mut conn).await;
+        let result =
+            resolve_version(&instance(head, base), retention_horizon, at.as_ref(), &mut conn).await;
 
         match (result, expected) {
             (Ok(read), Ok(expected)) => assert_eq!(read, expected),

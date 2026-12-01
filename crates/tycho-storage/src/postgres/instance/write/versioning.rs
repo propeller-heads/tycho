@@ -216,7 +216,13 @@ impl PostgresGatewayNew {
             .into_iter()
             .collect();
         let stored = R::load_current(instance, &keys, conn).await?;
-        let writes = plan_writes(instance, stored, changes, self.retention_horizon)?;
+        let writes = plan_writes(
+            instance,
+            stored,
+            changes,
+            self.retention_horizon
+                .unwrap_or_default(),
+        )?;
 
         if !writes.history.is_empty() {
             R::insert_history(&writes.history, conn).await?;

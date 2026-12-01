@@ -18,9 +18,13 @@ use crate::postgres::{ChainEnumCache, FromConnection, ProtocolSystemEnumCache};
 pub struct PostgresGatewayNew {
     pub(super) chain_id_cache: Arc<ChainEnumCache>,
     pub(super) protocol_system_id_cache: Arc<ProtocolSystemEnumCache>,
-    /// The start of the retention period. History keeps only versions that end after this time,
-    /// so `write_versions` does not archive a version that ends at or before it.
-    pub(super) retention_horizon: NaiveDateTime,
+    /// The indexer's `--retention-horizon`: the start of the retention period. History keeps only
+    /// versions that end after this time, so `write_versions` does not archive a version that ends
+    /// at or before it.
+    ///
+    /// `None` when the process has no `--retention-horizon`. `write_versions` then archives every
+    /// version.
+    pub(super) retention_horizon: Option<NaiveDateTime>,
 }
 
 impl PostgresGatewayNew {
@@ -29,7 +33,7 @@ impl PostgresGatewayNew {
     /// A name added to the database later is unknown to this gateway.
     pub async fn new(
         pool: Pool<AsyncPgConnection>,
-        retention_horizon: NaiveDateTime,
+        retention_horizon: Option<NaiveDateTime>,
     ) -> Result<Self, StorageError> {
         let chain_id_cache = ChainEnumCache::from_pool(pool.clone()).await?;
         let protocol_system_id_cache = ProtocolSystemEnumCache::from_pool(pool).await?;
@@ -51,7 +55,7 @@ impl PostgresGatewayNew {
         Self {
             chain_id_cache: Arc::new(chain_id_cache),
             protocol_system_id_cache: Arc::new(protocol_system_id_cache),
-            retention_horizon: NaiveDateTime::default(),
+            retention_horizon: Some(NaiveDateTime::default()),
         }
     }
 
@@ -84,7 +88,7 @@ mod tests {
                 db_fixtures::insert_protocol_system(&mut conn, "vm:curve".to_string()).await;
             }
 
-            let gateway = PostgresGatewayNew::new(pool, NaiveDateTime::default())
+            let gateway = PostgresGatewayNew::new(pool, Some(NaiveDateTime::default()))
                 .await
                 .expect("creating the gateway failed");
 
