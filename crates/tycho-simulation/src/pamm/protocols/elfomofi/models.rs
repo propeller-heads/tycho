@@ -149,12 +149,16 @@ impl ElfomofiSupportedChain {
     /// 127,190,000. Each chain's gas test asserts the swap stays within its value here; change both
     /// together. Selling the quote token costs 7k to 25k less.
     ///
-    /// The cost grows with the venue's state, not only its code. On every swap the pricing asks a
-    /// fee registry (the pricing proxy's slot 0x67) for a caller-dependent charge, and the registry
-    /// walks a list of rules (its slot 2) at about 9,200 gas each. On Base the list grew from 3
-    /// rules at 62,900,000 to 10 at 64,610,000, which took the swap from 356,680 to 432,157;
-    /// re-measure when it grows or the pricing contract is upgraded. The venue's pricing also
-    /// reads reference pools that differ per pair, so other pairs cost somewhat more or less.
+    /// These values go stale without a code change: the cost grows with the venue's state. On
+    /// every swap the pricing asks a fee registry (the pricing proxy's slot 0x67) for a
+    /// caller-dependent charge, and the registry loops over an array it keeps in its slot 2, at
+    /// about 9,200 gas per element. What the elements mean is not known: the registry is
+    /// unverified, and every element tried as the caller or the origin was charged nothing. On
+    /// Base the array grew from 3 elements at 62,900,000 to 10 at 64,610,000 (2026-11-27 to
+    /// 2026-12-01), which took the swap from 356,680 to 432,157. Re-measure when it grows (its
+    /// length is the registry's slot 2), when the proxy points at another registry, or when the
+    /// pricing contract is upgraded. The venue's pricing also reads reference pools that differ per
+    /// pair, so other pairs cost somewhat more or less.
     pub(super) fn swap_gas(self) -> u64 {
         match self {
             ElfomofiSupportedChain::Base => 436_000,

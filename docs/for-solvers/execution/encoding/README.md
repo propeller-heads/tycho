@@ -163,6 +163,9 @@ What to expect from the venue:
   other.
 - The venue can charge an extra, caller-dependent price term; it was zero on all three chains when last measured, and
   fills deviate from the books while it is not.
+- The gas Tycho reports for an ElFomoFi swap is a constant measured on a fork. The real cost changes with the venue's
+  state: on Base it rose about 20% in the four days from 2026-11-27 to 2026-12-01 as the venue's fee registry grew. Set the
+  transaction's gas limit from an estimate of the transaction itself, not from the reported gas.
 - A load-balanced or reorging RPC can briefly serve an older block. The feed refuses blocks older than one it already
   read and withdraws books after a few seconds, and the floor covers the rest.
 

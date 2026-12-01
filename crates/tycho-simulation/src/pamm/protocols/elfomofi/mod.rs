@@ -36,6 +36,11 @@
 //!   (measured on a Base fork); a continued fill priced on the pre-fill ladder does not include
 //!   that, and the floor absorbs it. How the opposite direction moves after a fill is not known, so
 //!   a state that has filled one way refuses the other.
+//! - The gas a swap reports (`models::ElfomofiSupportedChain::swap_gas`) is a measured constant,
+//!   and the real cost drifts with the venue's state: on Base it rose about 20% in the four days
+//!   from 2026-11-27 to 2026-12-01 as the venue's fee registry grew. The estimate only ranks
+//!   routes; the transaction's gas limit comes from the node, so a stale value makes ElFomoFi look
+//!   cheaper or dearer than it is, not revert.
 //! - The feed reads the books with no caller (`from` unset), and the books assume the caller does
 //!   not change the price. The router hands the caller to the venue's pricing, which may charge a
 //!   caller-dependent term; it was zero for the TychoRouter when measured (fork fills match the
