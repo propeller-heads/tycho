@@ -1,4 +1,10 @@
-use std::{any::Any, borrow::Cow, collections::HashMap, fmt, sync::Arc};
+use std::{
+    any::Any,
+    borrow::Cow,
+    collections::HashMap,
+    fmt,
+    sync::{Arc, OnceLock},
+};
 
 use alloy::{
     primitives::{keccak256, Address, Sign, I256, U256},
@@ -147,6 +153,10 @@ pub struct UniswapV4State {
     /// `clone_post_swap` replace the cache with an empty one, and any other code that changes
     /// those fields must do the same.
     step_cache: SwapStepCache,
+    /// The slot of the pool's `Pool.State` in the PoolManager, and the slot of each of its
+    /// `tickBitmap` words mapped to the word. Built by the first quote that reads a hook's pool
+    /// writes, and shared by this state's clones.
+    bitmap_word_slots: Arc<OnceLock<(U256, HashMap<U256, i32>)>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -302,6 +312,7 @@ impl UniswapV4State {
             hook: None,
             pending_overrides: None,
             step_cache: SwapStepCache::default(),
+            bitmap_word_slots: Arc::default(),
         })
     }
 
@@ -371,9 +382,32 @@ impl UniswapV4State {
             .collect();
         // Ticks the hook initialized are set bits of the bitmap words it wrote.
         let spacing = self.tick_spacing;
-        for word in (MIN_TICK.div_euclid(spacing) >> 8)..=(MAX_TICK.div_euclid(spacing) >> 8) {
-            let slot = mapping_slot(I256::unchecked_from(word), pool_slot + TICK_BITMAP_OFFSET);
-            let Some(bits) = read(slot) else { continue };
+        let all_word_slots = || {
+            let words = (MIN_TICK.div_euclid(spacing) >> 8)..=(MAX_TICK.div_euclid(spacing) >> 8);
+            words
+                .map(|word| {
+                    let slot =
+                        mapping_slot(I256::unchecked_from(word), pool_slot + TICK_BITMAP_OFFSET);
+                    (slot, word)
+                })
+                .collect()
+        };
+        let (cached_pool_slot, cached) = self
+            .bitmap_word_slots
+            .get_or_init(|| (pool_slot, all_word_slots()));
+        let uncached;
+        let word_slots = if *cached_pool_slot == pool_slot {
+            cached
+        } else {
+            uncached = all_word_slots();
+            &uncached
+        };
+        let mut words: Vec<(i32, U256)> = writes
+            .iter()
+            .filter_map(|(slot, &bits)| Some((*word_slots.get(slot)?, bits)))
+            .collect();
+        words.sort_unstable_by_key(|&(word, _)| word);
+        for (word, bits) in words {
             for bit in (0..256u16).filter(|&bit| bits.bit(usize::from(bit))) {
                 let tick = ((word << 8) + i32::from(bit)) * spacing;
                 ticks.extend(tick_net(tick).map(|net| (tick, net)));
@@ -3153,6 +3187,26 @@ mod tests {
             .unwrap();
 
         assert_eq!(res.amount, without_order.amount);
+    }
+
+    /// The bitmap word slots a state caches for one pool do not hide the words of another.
+    #[test]
+    fn test_hook_bitmap_word_cache() {
+        let fees = UniswapV4Fees::new(0, 0, 3000);
+        let sqrt_price = get_sqrt_ratio_at_tick(0).unwrap();
+        let pool = UniswapV4State::new(0, sqrt_price, fees, 0, 10, vec![]).unwrap();
+        for pool_slot in [U256::from(1u8), U256::from(2u8)] {
+            // Bit 1 of word 0 is tick 10 at spacing 10.
+            let word = mapping_slot(I256::ZERO, pool_slot + TICK_BITMAP_OFFSET);
+            let tick = mapping_slot(I256::unchecked_from(10), pool_slot + TICKS_OFFSET);
+            let writes =
+                HashMap::from([(word, U256::from(2u8)), (tick, U256::from(5u8) << 128usize)]);
+            let patched = pool
+                .with_pool_writes(pool_slot, Some(&writes))
+                .unwrap()
+                .expect("the hook initialized tick 10");
+            assert_eq!(patched.ticks.ticks(), [TickInfo::new(10, 5).unwrap()]);
+        }
     }
 
     fn after_swap_test_hook(hook_options: &[HookOptions]) -> Box<dyn HookHandler> {
