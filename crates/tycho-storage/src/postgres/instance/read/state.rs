@@ -988,6 +988,45 @@ mod tests {
         assert!(msg.contains("base block"), "{msg}");
     }
 
+    /// `a` has `x` = 0x01 from `recent(1)` and 0x02 from `recent(3)`, with its history row, and
+    /// the head at `recent(5)`.
+    async fn state_with_history(conn: &mut AsyncPgConnection, s: &Setup) {
+        let a = db_fixtures::insert_instance_component(conn, s.curve, "a", &[b("0x01")]).await;
+        state_version(conn, s, a, "x", "0x01", recent(1), Some(recent(3))).await;
+        state_version(conn, s, a, "x", "0x02", recent(3), None).await;
+        db_fixtures::set_instance_head(conn, s.curve, recent(5)).await;
+    }
+
+    #[tokio::test]
+    async fn test_states_before_the_retention_horizon_are_unsupported() {
+        let mut conn = instance_test_connection().await;
+        let mut s = setup(&mut conn).await;
+        state_with_history(&mut conn, &s).await;
+        s.gateway.retention_horizon = Some(recent(3));
+
+        let result = curve_states_at(&s, &mut conn, None, recent(2)).await;
+
+        let Err(StorageError::Unsupported(msg)) = result else {
+            panic!("expected Unsupported, got {result:?}");
+        };
+        assert!(msg.contains("before the --retention-horizon"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn test_states_at_a_past_version_without_a_retention_horizon_are_unsupported() {
+        let mut conn = instance_test_connection().await;
+        let mut s = setup(&mut conn).await;
+        state_with_history(&mut conn, &s).await;
+        s.gateway.retention_horizon = None;
+
+        let result = curve_states_at(&s, &mut conn, None, recent(4)).await;
+
+        let Err(StorageError::Unsupported(msg)) = result else {
+            panic!("expected Unsupported, got {result:?}");
+        };
+        assert!(msg.contains("no --retention-horizon"), "{msg}");
+    }
+
     /// Inserts a version of the attribute `name` of a component of curve.
     async fn state_version(
         conn: &mut AsyncPgConnection,
@@ -1380,9 +1419,14 @@ mod tests {
                                 .await
                                 .unwrap()
                                 .expect("vm:curve has an active instance");
-                            let read = resolve_version(&active, Some(&at(recent(2))), reader)
-                                .await
-                                .unwrap();
+                            let read = resolve_version(
+                                &active,
+                                s.gateway.retention_horizon,
+                                Some(&at(recent(2))),
+                                reader,
+                            )
+                            .await
+                            .unwrap();
                             let (ts, head) = (recent(2), recent(3));
                             assert_eq!(read, ReadAt::Past { ts, head });
                             if gap == Gap::BeforeCurrentQuery {

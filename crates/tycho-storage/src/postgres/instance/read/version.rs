@@ -215,26 +215,55 @@ mod tests {
     }
 
     #[rstest]
-    #[case::no_version(Some(day(5)), None, None, Ok(ReadAt::Current))]
-    #[case::latest(Some(day(5)), None, Some(latest()), Ok(ReadAt::Current))]
-    #[case::at_head(Some(day(5)), None, Some(at(day(5))), Ok(ReadAt::Current))]
-    #[case::after_head(Some(day(5)), None, Some(at(day(6))), Ok(ReadAt::Current))]
-    #[case::without_head(None, None, Some(at(day(1))), Ok(ReadAt::Current))]
-    #[case::before_head(Some(day(5)), None, Some(at(day(3))), Ok(ReadAt::Past { ts: day(3), head: day(5) }))]
-    #[case::at_horizon(Some(day(5)), None, Some(at(day(2))), Ok(ReadAt::Past { ts: day(2), head: day(5) }))]
-    #[case::at_base(Some(day(5)), Some(day(3)), Some(at(day(3))), Ok(ReadAt::Past { ts: day(3), head: day(5) }))]
-    #[case::before_horizon(Some(day(5)), None, Some(at(day(1))), Err("history horizon"))]
-    #[case::before_base(Some(day(5)), Some(day(4)), Some(at(day(3))), Err("base block"))]
+    #[case::no_version(Some(day(5)), None, None, None, Ok(ReadAt::Current))]
+    #[case::latest(Some(day(5)), None, None, Some(latest()), Ok(ReadAt::Current))]
+    #[case::at_head(Some(day(5)), None, None, Some(at(day(5))), Ok(ReadAt::Current))]
+    #[case::after_head(Some(day(5)), None, None, Some(at(day(6))), Ok(ReadAt::Current))]
+    #[case::without_head(None, None, None, Some(at(day(1))), Ok(ReadAt::Current))]
+    #[case::before_head(Some(day(5)), None, Some(day(1)), Some(at(day(3))), Ok(ReadAt::Past { ts: day(3), head: day(5) }))]
+    #[case::at_horizon(Some(day(5)), None, Some(day(1)), Some(at(day(2))), Ok(ReadAt::Past { ts: day(2), head: day(5) }))]
+    #[case::at_base(Some(day(5)), Some(day(3)), Some(day(1)), Some(at(day(3))), Ok(ReadAt::Past { ts: day(3), head: day(5) }))]
+    #[case::at_retention_horizon(Some(day(5)), None, Some(day(3)), Some(at(day(3))), Ok(ReadAt::Past { ts: day(3), head: day(5) }))]
+    #[case::before_horizon(
+        Some(day(5)),
+        None,
+        Some(day(1)),
+        Some(at(day(1))),
+        Err("history horizon")
+    )]
+    #[case::before_base(
+        Some(day(5)),
+        Some(day(4)),
+        Some(day(1)),
+        Some(at(day(3))),
+        Err("base block")
+    )]
+    #[case::before_retention_horizon(
+        Some(day(5)),
+        None,
+        Some(day(4)),
+        Some(at(day(3))),
+        Err("before the --retention-horizon")
+    )]
+    #[case::past_without_retention_horizon(
+        Some(day(5)),
+        None,
+        None,
+        Some(at(day(3))),
+        Err("no --retention-horizon")
+    )]
     #[tokio::test]
     async fn test_resolve_version(
         #[case] head: Option<NaiveDateTime>,
         #[case] base: Option<NaiveDateTime>,
+        #[case] retention_horizon: Option<NaiveDateTime>,
         #[case] at: Option<Version>,
         #[case] expected: Result<ReadAt, &str>,
     ) {
         let mut conn = instance_test_connection().await;
 
-        let result = resolve_version(&instance(head, base), at.as_ref(), &mut conn).await;
+        let result =
+            resolve_version(&instance(head, base), retention_horizon, at.as_ref(), &mut conn).await;
 
         match (result, expected) {
             (Ok(read), Ok(expected)) => assert_eq!(read, expected),
