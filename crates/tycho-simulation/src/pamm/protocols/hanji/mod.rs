@@ -5,12 +5,12 @@
 //!
 //! # Where the books come from
 //!
-//! Hanji's aggregator API (`/aggregators/markets`) lists the markets and the proxy orderbook of
-//! each. The feed reads that list on its first poll and again every
-//! [`HanjiFeedBuilder::market_refresh`] after, in the background so no poll waits for the API; a
-//! refresh that fails keeps the last list. Every poll
-//! then reads each listed market over JSON-RPC, all at one block in one `Multicall3.aggregate3`
-//! (see `reader.rs`), after a multicall that resolves the wiring of markets not yet resolved.
+//! The feed serves the markets `BASE_DEPLOYMENT` lists, each with the contracts and tokens its
+//! fills were recorded against. Every poll reads them all over JSON-RPC, at one block in one
+//! `Multicall3.aggregate3` (see `reader.rs`). Hanji's aggregator API (`/aggregators/markets`)
+//! lists more markets, but the feed does not read it: a market it adds can only be served once
+//! its fills are recorded and its contracts pinned here, and the live test
+//! `live_the_deployment_lists_every_market_hanji_serves` reports one the deployment lacks.
 //! Events cannot rebuild these books: the quoter places its orders inside the swap and removes them
 //! after, so no event ever records them.
 //!
@@ -29,7 +29,7 @@
 //! Hanji whitelisted it on every Base market at about block 62,515,500 (2026-11-26), from when it
 //! is filled against FastQuoter's book.
 //! The tokenized-equity markets name no second quoter and run other implementations, and their
-//! fills and gas were not recorded, so the feed does not read them, whoever the taker. A paused
+//! fills and gas were not recorded, so the deployment does not list them. A paused
 //! proxy reverts every fill while its quoters still report a book, so a paused market is left out.
 //!
 //! # One inventory, re-priced on every fill
@@ -98,23 +98,24 @@
 //! 59,531,787, and Hanji says it adjusts the on-chain quoting logic from time to time. Beside what
 //! Hanji documents (the API's market list, `getConfig()`, `assembleOrderbookFromOrders` and the
 //! two swap methods), the feed calls three unnamed getters of the proxies, identified by what they
-//! return (`reader.rs`), and `whitelisted(address)`. The fill rules and the choice of quoter were
-//! measured rather than read from source, so an upgrade can break the quotes without failing any
-//! read. The feed therefore pins what the fills were recorded against: the implementation each
-//! proxy and CLOB ran, and that of the LPManager
+//! return (`reader.rs`), and `whitelisted(address)`; it does not call the API. The fill rules and
+//! the choice of quoter were measured rather than read from source, so an upgrade can break the
+//! quotes without failing any read. The feed therefore pins what the fills were recorded against:
+//! the implementation each proxy and CLOB ran, and that of the LPManager
 //! (`0x69a9f156d5902191dce331ab348f3e9e96e48b22`), a UUPS proxy of the same owner that holds the
-//! quoters' shared inventory and is an immutable of both ([`Deployment::implementations`]), and
-//! the two quoters every market names ([`Deployment::quoters`]). The quoters are not proxies, and
-//! the other Hanji contracts their code names have no `DELEGATECALL`, so their code cannot
-//! change; the owner can only point a proxy at another quoter, which the quoter pins catch. Every
-//! poll reads the implementations from their EIP-1967 slots, in one batch at the read's block: a
-//! market whose proxy or CLOB runs another implementation or one not pinned, or that names other
-//! quoters, is withheld until the pins are updated, and every market is withheld while the
-//! LPManager runs another. The fixture records the implementations it ran against, and the tests
-//! check the pins against it, so updating a pin means re-recording the fixture with
+//! quoters' shared inventory and is an immutable of both (`Deployment::shared`); the CLOB each
+//! proxy names; and the two quoters every market names (`Deployment::quoters`). The quoters are
+//! not proxies, and the other Hanji contracts their code names have no `DELEGATECALL`, so their
+//! code cannot change; the owner can only point a proxy at another CLOB or quoter, which every read
+//! checks. Every poll reads the implementations from their EIP-1967 slots, in one batch at the
+//! read's block: a market whose proxy or CLOB runs another implementation, or that names another
+//! CLOB or other quoters, is withheld until the pins are updated, and every market is withheld
+//! while the LPManager runs another. The fixture records the implementations it ran against, and
+//! the tests check the pins against it, so updating a pin means re-recording the fixture with
 //! `testdata/record_fixture.py`, whose fills the state tests check across sizes.
 
 use alloy::primitives::{address, Address};
+use market::{Market, NativeSide};
 use tycho_common::models::Chain;
 
 pub mod feed;
@@ -135,18 +136,15 @@ pub(crate) const PROTOCOL_TYPE: &str = "hanji_orderbook";
 /// Static attribute holding the market's proxy orderbook, which the encoder calls.
 pub const ORDERBOOK_ATTRIBUTE: &str = "orderbook";
 
-/// Where one chain's Hanji markets are listed and read.
+/// One chain's Hanji markets and what they all depend on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Deployment {
     pub chain: Chain,
-    /// The aggregator API's market list.
-    pub markets_url: &'static str,
-    /// The implementation each served proxy and CLOB, and each of [`Self::shared`], must run, as
-    /// (proxy, implementation): those the fill rules were recorded against (see the module docs).
-    pub implementations: &'static [(Address, Address)],
-    /// Proxies beyond its own proxy and CLOB that every market's quotes depend on, so that one
-    /// running another implementation withholds every market.
-    pub shared: &'static [Address],
+    /// The markets served, each pinned to what its fills were recorded against.
+    pub markets: &'static [Market],
+    /// Proxies every market's quotes depend on beyond its own proxy and CLOB, as (proxy,
+    /// implementation): one running another implementation withholds every market.
+    pub shared: &'static [(Address, Address)],
     /// The quoters every served market must name: those the fill rules were recorded against.
     pub quoters: Quoters,
 }
@@ -160,62 +158,67 @@ pub(crate) struct Quoters {
     pub contract: Address,
 }
 
-impl Deployment {
-    /// The implementation `proxy` must run, or `None` for a contract not pinned.
-    pub(crate) fn pinned_implementation(&self, proxy: Address) -> Option<Address> {
-        self.implementations
-            .iter()
-            .find(|(pinned, _)| *pinned == proxy)
-            .map(|(_, implementation)| *implementation)
-    }
+/// Base's wrapped native token, which `getConfig()` names for a native side.
+const BASE_WETH: Address = address!("4200000000000000000000000000000000000006");
+const BASE_USDC: Address = address!("833589fcd6edb6e08f4c7c32d4f71b54bda02913");
+const BASE_CBBTC: Address = address!("cbb7c0000ab88b473b1f5afd9ef808440eed33bf");
 
-    /// The token the API and `getConfig()` name for the native side of a native market: the
-    /// chain's wrapped native token, if Tycho knows one.
-    pub(crate) fn wrapped_native(&self) -> Option<Address> {
-        self.chain
-            .wrapped_native_token()
-            .map(|token| Address::from_slice(&token.address))
-    }
-}
+/// The CLOB implementation all three markets' CLOBs run.
+const BASE_CLOB_IMPLEMENTATION: Address = address!("f1466addf635bf0ba0a0c4bb9fecaa03b0945510");
 
 /// Hanji's LPManager on Base, which holds the quoters' shared inventory.
 const BASE_LP_MANAGER: Address = address!("69a9f156d5902191dce331ab348f3e9e96e48b22");
 
-/// The Base deployment, as recorded in the fixture at Base block 61,693,481. The implementations
+/// The Base deployment, as recorded in the fixture at Base block 61,693,481; the implementations
 /// and quoters were the same at 62,975,718 (2026-11-27).
+///
+/// Each market's first-level gas covers the proxy call's own gas for a contract caller, measured
+/// with `debug_traceCall` of both swap methods sent through a forwarding contract (the `gas` of
+/// the recording's "contract" cases): in the recording a first-level fill cost at most 1,046,021
+/// on ETH/USDC, 1,150,851 on cbBTC/USDC and 1,381,075 on cbBTC/ETH, so the figures sit 5% to 14%
+/// above it. Most of it is the quoter placing and removing its virtual orders around the fill and
+/// re-reading the pools it prices from. A whitelisted caller, served from FastQuoter, pays within
+/// 2% of that on the same basis, so the model does not tell the two apart. Re-measure when the
+/// recorded gas stops fitting (`the_gas_covers_every_recorded_contract_fill`). The router's own
+/// transfers and approval are added on top by tycho-execution's gas estimator.
 pub(crate) const BASE_DEPLOYMENT: Deployment = Deployment {
     chain: Chain::Base,
-    markets_url: "https://api-base.hanji.io/aggregators/markets",
-    implementations: &[
-        // ETH/USDC, cbBTC/USDC and cbBTC/ETH proxies, each on its own implementation.
-        (
-            address!("6a6951db3bb99f76a8ccb9f8a8399b613666298b"),
-            address!("d6e13dfc6730d6eafbb0d1c605e78d97767fc3a3"),
-        ),
-        (
-            address!("15c8cb4e336b1e478d155d813830129fb225eee3"),
-            address!("8a5417c47d3c56dadb232cb8b40ecb135752737c"),
-        ),
-        (
-            address!("f455b3c0756908c6a2f44a7f7390053cfe354eea"),
-            address!("db613bf573977aa8948b43e5ab794c980e812d02"),
-        ),
-        // Their CLOBs, in the same order, on one shared implementation.
-        (
-            address!("7c976801c8589d924ce93bbcce6966d34edf91bf"),
-            address!("f1466addf635bf0ba0a0c4bb9fecaa03b0945510"),
-        ),
-        (
-            address!("84792a7e7d80e20404d8ebb77574cfdf91093bfd"),
-            address!("f1466addf635bf0ba0a0c4bb9fecaa03b0945510"),
-        ),
-        (
-            address!("b6e72302898ec065038cefacf014b45f0b7e8498"),
-            address!("f1466addf635bf0ba0a0c4bb9fecaa03b0945510"),
-        ),
-        (BASE_LP_MANAGER, address!("836310b078f21872b353ae66a3fe4595db73e104")),
+    markets: &[
+        Market {
+            name: "ETH/USDC",
+            orderbook: address!("6a6951db3bb99f76a8ccb9f8a8399b613666298b"),
+            orderbook_implementation: address!("d6e13dfc6730d6eafbb0d1c605e78d97767fc3a3"),
+            clob: address!("7c976801c8589d924ce93bbcce6966d34edf91bf"),
+            clob_implementation: BASE_CLOB_IMPLEMENTATION,
+            token_x: BASE_WETH,
+            token_y: BASE_USDC,
+            native: NativeSide::X,
+            first_level_gas: 1_100_000,
+        },
+        Market {
+            name: "cbBTC/USDC",
+            orderbook: address!("15c8cb4e336b1e478d155d813830129fb225eee3"),
+            orderbook_implementation: address!("8a5417c47d3c56dadb232cb8b40ecb135752737c"),
+            clob: address!("84792a7e7d80e20404d8ebb77574cfdf91093bfd"),
+            clob_implementation: BASE_CLOB_IMPLEMENTATION,
+            token_x: BASE_CBBTC,
+            token_y: BASE_USDC,
+            native: NativeSide::None,
+            first_level_gas: 1_290_000,
+        },
+        Market {
+            name: "cbBTC/ETH",
+            orderbook: address!("f455b3c0756908c6a2f44a7f7390053cfe354eea"),
+            orderbook_implementation: address!("db613bf573977aa8948b43e5ab794c980e812d02"),
+            clob: address!("b6e72302898ec065038cefacf014b45f0b7e8498"),
+            clob_implementation: BASE_CLOB_IMPLEMENTATION,
+            token_x: BASE_CBBTC,
+            token_y: BASE_WETH,
+            native: NativeSide::Y,
+            first_level_gas: 1_570_000,
+        },
     ],
-    shared: &[BASE_LP_MANAGER],
+    shared: &[(BASE_LP_MANAGER, address!("836310b078f21872b353ae66a3fe4595db73e104"))],
     quoters: Quoters {
         fast: address!("598877e528437c0b4429e910d0bba850708cd98c"),
         contract: address!("611c491d84469c4498b2c4ffd56fd3adc7ce5a1f"),
@@ -245,42 +248,74 @@ mod tests {
         assert_eq!(router.as_ref(), BASE_ROUTER.as_slice());
     }
 
-    /// The pins are what the fixture was recorded against: each pinned implementation is the one
-    /// recorded, each shared contract is pinned, and every market with recorded fills has its
-    /// proxy and CLOB pinned and names the pinned quoters.
+    /// Each market is what the fixture recorded at its proxy: the implementations of its proxy and
+    /// CLOB, the CLOB and quoters it names, and the tokens and native side of its `getConfig()`;
+    /// each shared contract ran its pinned implementation; and every market with recorded fills
+    /// is listed, each proxy once.
     #[test]
-    fn the_pins_are_what_the_fixture_recorded() {
+    fn the_deployment_is_what_the_fixture_recorded() {
         let fixture = test_support::fixture();
+        let recorded_implementation = |contract: Address| fixture.implementations.get(&contract);
 
-        for (contract, implementation) in BASE_DEPLOYMENT.implementations {
-            let recorded = fixture.implementations.get(contract);
-            assert_eq!(recorded, Some(implementation), "{contract}");
-        }
-        for shared in BASE_DEPLOYMENT.shared {
-            assert!(
-                BASE_DEPLOYMENT
-                    .pinned_implementation(*shared)
-                    .is_some(),
-                "{shared}"
+        for market in BASE_DEPLOYMENT.markets {
+            let recorded = fixture.market(market.orderbook);
+            let config = &recorded.config;
+            let native = match (config.supports_native_eth, config.is_token_x_weth) {
+                (false, _) => NativeSide::None,
+                (true, true) => NativeSide::X,
+                (true, false) => NativeSide::Y,
+            };
+            assert_eq!(
+                recorded_implementation(market.orderbook),
+                Some(&market.orderbook_implementation),
+                "{}",
+                market.name
+            );
+            assert_eq!(
+                recorded_implementation(market.clob),
+                Some(&market.clob_implementation),
+                "{}",
+                market.name
+            );
+            assert_eq!(recorded.wiring.lob, market.clob, "{}", market.name);
+            let quoters =
+                Quoters { fast: recorded.wiring.quoter, contract: recorded.wiring.contract_quoter };
+            assert_eq!(quoters, BASE_DEPLOYMENT.quoters, "{}", market.name);
+            assert_eq!(
+                (config.token_x, config.token_y, native),
+                (market.token_x, market.token_y, market.native),
+                "{}",
+                market.name
             );
         }
-        for market in fixture
+        for (contract, implementation) in BASE_DEPLOYMENT.shared {
+            assert_eq!(recorded_implementation(*contract), Some(implementation), "{contract}");
+        }
+        for recorded in fixture
             .markets
             .iter()
             .filter(|market| !market.cases.is_empty())
         {
-            let wiring = &market.wiring;
-            for contract in [market.market().orderbook, wiring.lob] {
-                assert!(
-                    BASE_DEPLOYMENT
-                        .pinned_implementation(contract)
-                        .is_some(),
-                    "{contract}"
-                );
-            }
-            let quoters = Quoters { fast: wiring.quoter, contract: wiring.contract_quoter };
-            assert_eq!(quoters, BASE_DEPLOYMENT.quoters);
+            let listed = BASE_DEPLOYMENT
+                .markets
+                .iter()
+                .filter(|market| market.orderbook == recorded.orderbook())
+                .count();
+            assert_eq!(listed, 1, "{}", recorded.orderbook());
         }
+    }
+
+    /// The tokens the deployment names are the chain's: Base's wrapped native token, and the USDC
+    /// and cbBTC of the test universe.
+    #[test]
+    fn the_deployment_names_the_chains_tokens() {
+        let weth = Chain::Base
+            .wrapped_native_token()
+            .unwrap();
+
+        assert_eq!(weth.address.as_ref(), BASE_WETH.as_slice());
+        assert_eq!(BASE_USDC, test_support::USDC);
+        assert_eq!(BASE_CBBTC, test_support::CBBTC);
     }
 
     /// tycho-execution keys Hanji's encoder on the protocol system and reads the orderbook from

@@ -1,14 +1,14 @@
-//! Hanji's book feed: polls every listed market over JSON-RPC and publishes every poll as a
-//! complete [`BookSnapshot`].
+//! Hanji's book feed: polls every market of the deployment over JSON-RPC and publishes every poll
+//! as a complete [`BookSnapshot`].
 
 use std::{
     collections::HashSet,
     future::Future,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Mutex, PoisonError,
+        Arc,
     },
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use alloy::primitives::Address;
@@ -27,7 +27,6 @@ use crate::{
     },
     evm::protocol::u256_num::u256_to_f64,
     pamm::protocols::hanji::{
-        market::{fetch_markets, Market},
         reader::{BookRead, HanjiReader, MarketRead},
         state::{HanjiState, Level},
         BASE_DEPLOYMENT, BASE_ROUTER, ORDERBOOK_ATTRIBUTE, PROTOCOL_SYSTEM, PROTOCOL_TYPE,
@@ -52,18 +51,6 @@ const MAX_READ_LAG_MS: u64 = 1_500;
 /// How long a book is served after the poll that read it, unless a later poll replaces it.
 const MAX_SNAPSHOT_AGE: Duration = Duration::from_secs(2);
 
-/// How often the market list is fetched again by default.
-const DEFAULT_MARKET_REFRESH: Duration = Duration::from_secs(300);
-
-/// How long a failed market-list refresh waits before the API is asked again. The list fetched
-/// before keeps being read meanwhile.
-const MARKET_RETRY: Duration = Duration::from_secs(30);
-
-/// How long a market-list refresh may take. A refresh runs beside the polls, which read the last
-/// list meanwhile, so it can wait out a slow API: Hanji's answered in 0.85–1.05 s on 2026-11-30,
-/// longer than a poll can spare.
-const MARKET_REFRESH_TIMEOUT: Duration = Duration::from_secs(10);
-
 /// Hanji's book feed. Built through [`HanjiFeedBuilder`]. Neither its `Debug` output nor its
 /// errors carry the RPC URL, which commonly carries a key.
 #[derive(Debug, Clone)]
@@ -73,14 +60,12 @@ pub struct HanjiFeed {
 }
 
 /// Builds a [`HanjiFeed`] from the shared [`BookFeedConfig`] and a Base JSON-RPC URL. A poll sends
-/// one `eth_call` at the latest block, a second when a market's wiring is resolved, and one batch
-/// of `eth_getStorageAt` at the read's block for the implementations it pins, so a full node that
-/// serves recent state is enough; the market list comes from Hanji's aggregator API.
+/// one `eth_call` at the latest block and one batch of `eth_getStorageAt` at the read's block for
+/// the implementations it pins, so a full node that serves recent state is enough.
 pub struct HanjiFeedBuilder {
     book_config: BookFeedConfig,
     rpc_url: String,
     taker: Bytes,
-    market_refresh: Duration,
     feed_config: HttpFeedConfig,
 }
 
@@ -90,7 +75,6 @@ impl HanjiFeedBuilder {
             book_config,
             rpc_url,
             taker: Bytes::from(BASE_ROUTER.to_vec()),
-            market_refresh: DEFAULT_MARKET_REFRESH,
             feed_config: Self::default_feed_config(),
         }
     }
@@ -100,16 +84,6 @@ impl HanjiFeedBuilder {
     /// and the books are read for this one, so set it when swaps go through another router.
     pub fn taker(mut self, taker: Bytes) -> Self {
         self.taker = taker;
-        self
-    }
-
-    /// How long a fetched market list is used before the API is asked again;
-    /// [`DEFAULT_MARKET_REFRESH`] unless set. A refresh runs in the background while the polls read
-    /// the list fetched before it. One that fails, or that the API does not answer within
-    /// [`MARKET_REFRESH_TIMEOUT`], keeps that list and is retried [`MARKET_RETRY`] later. The
-    /// first fetch, with no list to read yet, runs inside the poll within its request timeout.
-    pub fn market_refresh(mut self, market_refresh: Duration) -> Self {
-        self.market_refresh = market_refresh;
         self
     }
 
@@ -135,9 +109,8 @@ impl HanjiFeedBuilder {
     }
 
     /// The feed. Fails for a chain other than Base, the only Tycho chain Hanji is deployed on, for
-    /// an RPC URL that is not one, for a zero `market_refresh`, and for a taker that is not an
-    /// address. The node's chain is checked on every poll, which fails fatally when the node
-    /// serves another one.
+    /// an RPC URL that is not one, and for a taker that is not an address. The node's chain is
+    /// checked on every poll, which fails fatally when the node serves another one.
     pub fn build(self) -> Result<HanjiFeed, FeedError> {
         let deployment = BASE_DEPLOYMENT;
         if self.book_config.chain != deployment.chain {
@@ -148,30 +121,12 @@ impl HanjiFeedBuilder {
         }
         let rpc_url = Url::parse(&self.rpc_url)
             .map_err(|e| FeedError::InvalidInput(format!("Hanji RPC URL: {e}")))?;
-        if self.market_refresh.is_zero() {
-            return Err(FeedError::InvalidInput("Hanji market_refresh must not be zero".into()));
-        }
         // The slice error says only that the length is not 20 bytes, which the message states.
         let taker = Address::try_from(self.taker.as_ref()).map_err(|_wrong_length| {
             FeedError::InvalidInput(format!("Hanji taker {} is not a 20-byte address", self.taker))
         })?;
-        let wrapped_native = deployment
-            .wrapped_native()
-            .ok_or_else(|| {
-                FeedError::InvalidInput(format!(
-                    "Hanji: Tycho knows no wrapped native token on {}",
-                    deployment.chain
-                ))
-            })?;
         Ok(HanjiFeed {
             source: HanjiBookSource {
-                markets: MarketList::new(
-                    deployment.markets_url.to_string(),
-                    wrapped_native,
-                    self.market_refresh,
-                    MARKET_REFRESH_TIMEOUT,
-                    self.feed_config.request_timeout,
-                ),
                 reader: HanjiReader::new(rpc_url, deployment, taker),
                 assembler: HanjiBookAssembler { book_config: self.book_config },
                 clock: Arc::new(unix_now_ms),
@@ -194,153 +149,9 @@ impl SnapshotFeed for HanjiFeed {
     }
 }
 
-/// The market list, fetched from the API and kept for `refresh`.
-#[derive(Clone, derive_more::Debug)]
-pub(super) struct MarketList {
-    url: String,
-    wrapped_native: Address,
-    refresh: Duration,
-    /// How long a refresh may take. It runs in the background, so no poll waits for it.
-    refresh_timeout: Duration,
-    /// How long the first fetch may take. The poll waits for it: there is no list to read yet.
-    first_fetch_timeout: Duration,
-    #[debug(skip)]
-    client: reqwest::Client,
-    #[debug(skip)]
-    state: Arc<Mutex<ListState>>,
-}
-
-/// The list the polls read.
-#[derive(Default)]
-enum ListState {
-    #[default]
-    Unfetched,
-    Listed {
-        markets: Vec<Market>,
-        refresh: Refresh,
-    },
-}
-
-/// When a held list is fetched again.
-#[derive(Debug, Clone, Copy)]
-enum Refresh {
-    DueAt(Instant),
-    Running,
-}
-
-impl MarketList {
-    pub(super) fn new(
-        url: String,
-        wrapped_native: Address,
-        refresh: Duration,
-        refresh_timeout: Duration,
-        first_fetch_timeout: Duration,
-    ) -> Self {
-        Self {
-            url,
-            wrapped_native,
-            refresh,
-            refresh_timeout,
-            first_fetch_timeout,
-            client: reqwest::Client::new(),
-            state: Arc::new(Mutex::new(ListState::default())),
-        }
-    }
-
-    /// The markets to read. With no list yet, the poll fetches one within `first_fetch_timeout`,
-    /// and its failure fails the poll. Once a list is held, it is returned straight away. When it
-    /// is due (`refresh` after the last fetch, [`MARKET_RETRY`] after a failed refresh), a refresh
-    /// starts in the background, so a slow or failing API never delays a poll.
-    pub(super) async fn current(&self) -> Result<Vec<Market>, FeedError> {
-        let held = {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            match &mut *state {
-                ListState::Unfetched => None,
-                ListState::Listed { markets, refresh } => {
-                    if let Refresh::DueAt(due) = *refresh {
-                        if Instant::now() >= due {
-                            *refresh = Refresh::Running;
-                            self.spawn_refresh();
-                        }
-                    }
-                    Some(markets.clone())
-                }
-            }
-        };
-        if let Some(markets) = held {
-            return Ok(markets);
-        }
-        let markets =
-            fetch_markets(&self.client, &self.url, self.first_fetch_timeout, self.wrapped_native)
-                .await?;
-        *self
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = ListState::Listed {
-            markets: markets.clone(),
-            refresh: Refresh::DueAt(Instant::now() + self.refresh),
-        };
-        Ok(markets)
-    }
-
-    /// Fetches the list within `refresh_timeout` and replaces the held one with it. A refresh
-    /// that fails keeps the held list, logged, and is retried [`MARKET_RETRY`] later.
-    fn spawn_refresh(&self) {
-        let list = self.clone();
-        tokio::spawn(async move {
-            let fetched =
-                fetch_markets(&list.client, &list.url, list.refresh_timeout, list.wrapped_native)
-                    .await;
-            let mut state = list
-                .state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            match fetched {
-                Ok(markets) => {
-                    *state = ListState::Listed {
-                        markets,
-                        refresh: Refresh::DueAt(Instant::now() + list.refresh),
-                    };
-                }
-                Err(error) => {
-                    warn!(%error, retry_in = ?MARKET_RETRY, "keeping the last Hanji market list");
-                    if let ListState::Listed { refresh, .. } = &mut *state {
-                        *refresh = Refresh::DueAt(Instant::now() + MARKET_RETRY);
-                    }
-                }
-            }
-        });
-    }
-
-    /// Waits until no refresh is running.
-    #[cfg(test)]
-    pub(super) async fn settled(&self) {
-        loop {
-            let running = match &*self
-                .state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-            {
-                ListState::Listed { refresh: Refresh::Running, .. } => true,
-                ListState::Listed { refresh: Refresh::DueAt(_), .. } | ListState::Unfetched => {
-                    false
-                }
-            };
-            if !running {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    }
-}
-
-/// One poll: the market list, every listed market read from the chain and turned into books.
+/// One poll: every market of the deployment read from the chain and turned into books.
 #[derive(Clone, derive_more::Debug)]
 pub(super) struct HanjiBookSource {
-    pub(super) markets: MarketList,
     pub(super) reader: HanjiReader,
     pub(super) assembler: HanjiBookAssembler,
     /// The current Unix time in milliseconds.
@@ -358,13 +169,9 @@ impl HttpSource for HanjiBookSource {
     /// lagging node would otherwise roll the books back or publish books the quoters no longer
     /// quote.
     async fn fetch(&self) -> Result<BookSnapshot<ReceivedAt>, FeedError> {
-        let markets = self.markets.current().await?;
-        self.reader
-            .resolve_wiring(&markets)
-            .await?;
         // Read just before the read is sent, so the lag measures the node and not round trips.
         let now_ms = (self.clock)();
-        let read = self.reader.read(&markets).await?;
+        let read = self.reader.read().await?;
         let block_ms = read.timestamp.saturating_mul(1_000);
         if now_ms > block_ms.saturating_add(MAX_READ_LAG_MS) {
             return Err(FeedError::Connection(format!(
@@ -514,6 +321,7 @@ impl HanjiBookAssembler {
             scaling_x: market_read.config.scaling_x,
             scaling_y: market_read.config.scaling_y,
             fee_rate: market_read.config.fee_rate,
+            first_level_gas: market.first_level_gas,
             asks: market_read.asks.clone(),
             bids: market_read.bids.clone(),
         };
@@ -575,11 +383,9 @@ mod tests {
         state::Level,
         test_support::{
             book_config, cbbtc, eth, fixture, levels, source, state, usdc, Caller, FakeNode, Rates,
-            CBBTC_ETH, CBBTC_USDC, ETH_USDC, NVDA_USDC, TEST_REFRESH_TIMEOUT,
+            CBBTC_ETH, CBBTC_USDC, ETH_USDC, MARKETS_API, NVDA_USDC,
         },
     };
-
-    const REFRESH: Duration = Duration::from_secs(300);
 
     fn component_id(base: &Token, quote: &Token, orderbook: Address) -> String {
         maker_component_id(PROTOCOL_SYSTEM, &base.address, &quote.address, &orderbook.to_string())
@@ -612,12 +418,11 @@ mod tests {
     /// talk through.
     async fn served(
         node: FakeNode,
-        market_refresh: Duration,
     ) -> (Arc<FakeNode>, HanjiBookSource, crate::snapshot_feed::http::test_support::MockHttpServer)
     {
         let node = Arc::new(node);
         let server = Arc::clone(&node).serve().await;
-        let source = source(&server, node.fixture.timestamp * 1_000, market_refresh);
+        let source = source(&server, node.fixture.timestamp * 1_000);
         (node, source, server)
     }
 
@@ -627,7 +432,7 @@ mod tests {
     /// at the recorded block.
     #[tokio::test]
     async fn a_poll_publishes_the_markets_of_served_tokens() {
-        let (_node, source, _server) = served(FakeNode::new(), REFRESH).await;
+        let (_node, source, _server) = served(FakeNode::new()).await;
 
         let snapshot = source.fetch().await.unwrap();
 
@@ -665,7 +470,7 @@ mod tests {
         if whitelisted {
             node.whitelist_the_router_everywhere();
         }
-        let (_node, source, _server) = served(node, REFRESH).await;
+        let (_node, source, _server) = served(node).await;
 
         let snapshot = source.fetch().await.unwrap();
 
@@ -747,7 +552,7 @@ mod tests {
     async fn a_lagging_node_fails_the_poll(#[case] lag_ms: u64, #[case] published: bool) {
         let node = Arc::new(FakeNode::new());
         let server = Arc::clone(&node).serve().await;
-        let source = source(&server, node.fixture.timestamp * 1_000 + lag_ms, REFRESH);
+        let source = source(&server, node.fixture.timestamp * 1_000 + lag_ms);
 
         let result = source.fetch().await;
 
@@ -755,34 +560,27 @@ mod tests {
         assert!(result.is_ok() || matches!(result, Err(FeedError::Connection(_))));
     }
 
-    /// The lag is measured just before the read is sent. A read that takes 300 ms to answer does
-    /// not count; the 300 ms spent resolving wiring before it does, since the node's latest block
-    /// has not moved meanwhile.
-    #[rstest]
-    #[case::the_answer_is_slow(MAX_READ_LAG_MS - 400, true)]
-    #[case::the_node_fell_behind_while_wiring_resolved(MAX_READ_LAG_MS - 200, false)]
+    /// The lag is measured just before the read is sent: a read that takes 500 ms to answer does
+    /// not count, so a node 250 ms inside the allowed lag when the read leaves is published.
     #[tokio::test]
-    async fn the_lag_is_measured_when_the_read_is_sent(
-        #[case] lag_at_start_ms: u64,
-        #[case] published: bool,
-    ) {
+    async fn the_lag_is_measured_when_the_read_is_sent() {
         let node = Arc::new(FakeNode::new());
-        *node.node_delay.lock().unwrap() = Duration::from_millis(300);
+        *node.node_delay.lock().unwrap() = Duration::from_millis(500);
         let server = Arc::clone(&node).serve().await;
-        let started = Instant::now();
-        let start_ms = node.fixture.timestamp * 1_000 + lag_at_start_ms;
-        let mut source = source(&server, start_ms, REFRESH);
+        let started = std::time::Instant::now();
+        let start_ms = node.fixture.timestamp * 1_000 + MAX_READ_LAG_MS - 250;
+        let mut source = source(&server, start_ms);
         source.clock =
             Arc::new(move || start_ms + u64::try_from(started.elapsed().as_millis()).unwrap());
 
         let result = source.fetch().await;
 
-        assert_eq!(result.is_ok(), published, "{result:?}");
+        assert!(result.is_ok(), "{result:?}");
     }
 
     #[tokio::test]
     async fn a_node_answering_from_an_older_block_fails_the_poll() {
-        let (node, source, _server) = served(FakeNode::new(), REFRESH).await;
+        let (node, source, _server) = served(FakeNode::new()).await;
         source.fetch().await.unwrap();
 
         node.block
@@ -794,8 +592,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_node_on_another_chain_ends_the_feed() {
-        let (_node, source, _server) =
-            served(FakeNode { chain_id: 1, ..FakeNode::new() }, REFRESH).await;
+        let (_node, source, _server) = served(FakeNode { chain_id: 1, ..FakeNode::new() }).await;
 
         let result = source.fetch().await;
 
@@ -807,7 +604,7 @@ mod tests {
     async fn a_reverting_market_is_left_out() {
         let mut node = FakeNode::new();
         node.reverting.insert(CBBTC_USDC);
-        let (_node, source, _server) = served(node, REFRESH).await;
+        let (_node, source, _server) = served(node).await;
 
         let snapshot = source.fetch().await.unwrap();
 
@@ -817,12 +614,12 @@ mod tests {
             .contains_key(&component_id(&cbbtc(), &usdc(), CBBTC_USDC)));
     }
 
-    /// A proxy whose config puts native ETH on the other side than the market list is left out.
+    /// A proxy whose config puts native ETH on the other side than the deployment is left out.
     #[tokio::test]
     async fn a_market_whose_config_moves_the_native_side_is_left_out() {
         let mut node = FakeNode::new();
         node.native_flipped.insert(CBBTC_ETH);
-        let (_node, source, _server) = served(node, REFRESH).await;
+        let (_node, source, _server) = served(node).await;
 
         let snapshot = source.fetch().await.unwrap();
 
@@ -832,37 +629,26 @@ mod tests {
             .contains_key(&component_id(&cbbtc(), &eth(), CBBTC_ETH)));
     }
 
-    /// A poll where no listed market is served, or none reads cleanly, fails instead of
-    /// publishing nothing.
+    /// A poll where no market reads cleanly fails instead of publishing nothing.
     #[tokio::test]
-    async fn a_poll_with_nothing_to_serve_fails() {
-        let node = FakeNode::new();
-        {
-            let mut rewired = node.rewired.lock().unwrap();
-            for market in &node.fixture.markets {
-                rewired.insert(market.market().orderbook, Address::ZERO);
-            }
-        }
-        let (_node, unserved, _server) = served(node, REFRESH).await;
+    async fn a_poll_where_no_market_reads_fails() {
         let mut node = FakeNode::new();
-        node.reverting = node
-            .fixture
+        node.reverting = BASE_DEPLOYMENT
             .markets
             .iter()
-            .map(|market| market.market().orderbook)
+            .map(|market| market.orderbook)
             .collect();
-        let (_other, unreadable, _other_server) = served(node, REFRESH).await;
+        let (_node, source, _server) = served(node).await;
 
-        assert!(matches!(unserved.fetch().await, Err(FeedError::Parsing(_))));
-        assert!(matches!(unreadable.fetch().await, Err(FeedError::Parsing(_))));
+        assert!(matches!(source.fetch().await, Err(FeedError::Parsing(_))));
     }
 
-    /// A proxy whose config names other tokens than the market list is left out.
+    /// A proxy whose CLOB getter reverts is left out; the others are still published.
     #[tokio::test]
-    async fn a_market_whose_config_disagrees_with_the_list_is_left_out() {
+    async fn a_market_whose_wiring_does_not_read_is_left_out() {
         let mut node = FakeNode::new();
-        node.misreporting.insert(CBBTC_USDC);
-        let (_node, source, _server) = served(node, REFRESH).await;
+        node.unwired.insert(CBBTC_USDC);
+        let (_node, source, _server) = served(node).await;
 
         let snapshot = source.fetch().await.unwrap();
 
@@ -872,113 +658,39 @@ mod tests {
             .contains_key(&component_id(&cbbtc(), &usdc(), CBBTC_USDC)));
     }
 
+    /// A proxy whose config names other tokens than the deployment is left out.
     #[tokio::test]
-    async fn the_api_down_at_start_fails_the_poll() {
-        let node = FakeNode::new();
-        node.api_down
-            .store(true, Ordering::SeqCst);
-        let (_node, source, _server) = served(node, REFRESH).await;
+    async fn a_market_whose_config_disagrees_with_the_deployment_is_left_out() {
+        let mut node = FakeNode::new();
+        node.misreporting.insert(CBBTC_USDC);
+        let (_node, source, _server) = served(node).await;
 
-        let result = source.fetch().await;
+        let snapshot = source.fetch().await.unwrap();
 
-        assert!(matches!(result, Err(FeedError::Connection(_))));
-    }
-
-    /// Once a list was fetched, a refresh the API fails keeps it, and the API is not asked again
-    /// before the retry interval.
-    #[tokio::test]
-    async fn a_failed_refresh_keeps_the_list_and_waits_to_retry() {
-        let (node, source, _server) = served(FakeNode::new(), Duration::from_nanos(1)).await;
-        source.fetch().await.unwrap();
-
-        node.api_down
-            .store(true, Ordering::SeqCst);
-        for _ in 0..3 {
-            let snapshot = source.fetch().await.unwrap();
-            assert_eq!(snapshot.books.len(), 3);
-            source.markets.settled().await;
-        }
-
-        assert_eq!(node.api_requests.load(Ordering::SeqCst), 2, "the first fetch and one refresh");
-    }
-
-    /// A refresh that succeeds replaces the list from the poll after it.
-    #[tokio::test]
-    async fn a_refresh_replaces_the_list() {
-        let (node, source, _server) = served(FakeNode::new(), Duration::from_nanos(1)).await;
-        source.fetch().await.unwrap();
-
-        node.delisted
-            .lock()
-            .unwrap()
-            .insert(CBBTC_USDC);
-        let during = source.fetch().await.unwrap();
-        source.markets.settled().await;
-        let after = source.fetch().await.unwrap();
-
-        assert_eq!(during.books.len(), 3, "the poll that starts the refresh reads the held list");
-        assert_eq!(after.books.len(), 2);
-        assert!(!after
+        assert_eq!(snapshot.books.len(), 2);
+        assert!(!snapshot
             .books
             .contains_key(&component_id(&cbbtc(), &usdc(), CBBTC_USDC)));
     }
 
-    /// The first fetch has no list to fall back on, so it waits past the refresh timeout for a
-    /// slow API.
-    #[tokio::test]
-    async fn a_slow_api_still_gives_the_first_list() {
-        let node = FakeNode::new();
-        *node.api_delay.lock().unwrap() = TEST_REFRESH_TIMEOUT * 2;
-        let (_node, source, _server) = served(node, REFRESH).await;
-
-        let snapshot = source.fetch().await.unwrap();
-
-        assert_eq!(snapshot.books.len(), 3);
-    }
-
-    /// A refresh the API does not answer runs beside the polls: each poll reads the held list
-    /// without waiting for it, no second refresh starts while it runs, and it gives up within
-    /// its timeout.
-    #[tokio::test]
-    async fn a_hanging_api_does_not_delay_a_poll() {
-        let (node, source, _server) = served(FakeNode::new(), Duration::from_nanos(1)).await;
-        source.fetch().await.unwrap();
-
-        *node.api_delay.lock().unwrap() = Duration::from_secs(10);
-        for _ in 0..3 {
-            let poll = tokio::time::timeout(TEST_REFRESH_TIMEOUT / 2, source.fetch()).await;
-            let snapshot = poll
-                .expect("the poll does not wait for the API")
-                .unwrap();
-            assert_eq!(snapshot.books.len(), 3);
-        }
-        tokio::time::timeout(TEST_REFRESH_TIMEOUT * 5, source.markets.settled())
-            .await
-            .expect("the refresh gives up within its timeout");
-
-        assert_eq!(node.api_requests.load(Ordering::SeqCst), 2, "the first fetch and one refresh");
-    }
-
-    /// Within the refresh interval the list is not fetched again: the API is asked once, and the
-    /// node once for the wiring and, per poll, once for the read and once for the batch of
+    /// Every poll asks the node twice: once for the read and once for the batch of
     /// implementations.
     #[tokio::test]
-    async fn the_market_list_is_fetched_once_per_refresh() {
-        let (node, source, server) = served(FakeNode::new(), REFRESH).await;
+    async fn each_poll_reads_the_node_twice() {
+        let (_node, source, server) = served(FakeNode::new()).await;
 
         for _ in 0..3 {
             source.fetch().await.unwrap();
         }
 
-        assert_eq!(node.api_requests.load(Ordering::SeqCst), 1);
-        assert_eq!(server.request_count(), 1 + 1 + 3 * 2);
+        assert_eq!(server.request_count(), 3 * 2);
     }
 
     /// Once the proxies whitelist the taker, they fill it against FastQuoter's book, and the feed
     /// publishes that one from the next poll.
     #[tokio::test]
     async fn a_whitelisted_taker_gets_the_fastquoter_book() {
-        let (node, source, _server) = served(FakeNode::new(), REFRESH).await;
+        let (node, source, _server) = served(FakeNode::new()).await;
         let id = component_id(&eth(), &usdc(), ETH_USDC);
         let before = source.fetch().await.unwrap();
 
@@ -991,11 +703,11 @@ mod tests {
         assert_eq!(published_bids(&after, &id), recorded_bids(ETH_USDC, Caller::Direct));
     }
 
-    /// A market whose proxy names no contract quoter (the tokenized equities) is not read, even
-    /// for a whitelisted taker: its fills and gas were not recorded.
+    /// A market the deployment does not list (the tokenized equities) is not published, even
+    /// with its tokens served.
     #[tokio::test]
-    async fn a_market_without_a_contract_quoter_is_not_served() {
-        let (node, mut source, _server) = served(FakeNode::new(), REFRESH).await;
+    async fn a_market_the_deployment_does_not_list_is_not_published() {
+        let (_node, mut source, _server) = served(FakeNode::new()).await;
         let nvda = Token::new(
             &Bytes::from("0xb20000000000000000000078ee7ce2fe4908108c"),
             "NVDAc",
@@ -1008,16 +720,13 @@ mod tests {
         let mut tokens = (*book_config().tokens).clone();
         tokens.insert(nvda.address.clone(), nvda.clone());
         source.assembler.book_config.tokens = Arc::new(tokens);
-        let id = component_id(&nvda, &usdc(), NVDA_USDC);
 
-        let contract = source.fetch().await.unwrap();
-        node.whitelist_the_router_everywhere();
-        node.block
-            .fetch_add(1, Ordering::SeqCst);
-        let whitelisted = source.fetch().await.unwrap();
+        let snapshot = source.fetch().await.unwrap();
 
-        assert!(!contract.books.contains_key(&id));
-        assert!(!whitelisted.books.contains_key(&id));
+        assert!(!snapshot
+            .books
+            .contains_key(&component_id(&nvda, &usdc(), NVDA_USDC)));
+        assert_eq!(snapshot.books.len(), 3);
     }
 
     /// A paused proxy fills nothing, though its quoters still report a book: it is left out, and
@@ -1026,7 +735,7 @@ mod tests {
     async fn a_paused_market_is_left_out() {
         let mut node = FakeNode::new();
         node.paused.insert(CBBTC_USDC);
-        let (_node, source, _server) = served(node, REFRESH).await;
+        let (_node, source, _server) = served(node).await;
 
         let snapshot = source.fetch().await.unwrap();
 
@@ -1036,74 +745,68 @@ mod tests {
             .contains_key(&component_id(&cbbtc(), &usdc(), CBBTC_USDC)));
     }
 
-    /// A market whose wiring does not resolve, whether a getter reverts or it names no contract
-    /// quoter, is not asked for it again on the next poll.
+    /// A proxy that starts naming another quoter or CLOB is withheld from the read that sees
+    /// the change, while the others are published, and published again from the read that sees
+    /// it name the pinned ones.
     #[rstest]
-    #[case::getter_reverts(true)]
-    #[case::no_contract_quoter(false)]
+    #[case::another_contract_quoter(Wiring::ContractQuoter)]
+    #[case::no_contract_quoter(Wiring::NoContractQuoter)]
+    #[case::another_clob(Wiring::Clob)]
     #[tokio::test]
-    async fn an_unresolved_market_is_not_asked_again_at_once(#[case] reverts: bool) {
-        let mut node = FakeNode::new();
-        if reverts {
-            node.unwired.insert(CBBTC_USDC);
-        } else {
-            node.rewired
-                .get_mut()
-                .unwrap()
-                .insert(CBBTC_USDC, Address::ZERO);
-        }
-        let (node, source, server) = served(node, REFRESH).await;
-
-        source.fetch().await.unwrap();
-        let after_first = server.request_count();
-        node.block
-            .fetch_add(1, Ordering::SeqCst);
-        let snapshot = source.fetch().await.unwrap();
-
-        // The read and the batch of implementations.
-        assert_eq!(server.request_count(), after_first + 2, "no wiring request");
-        assert!(!snapshot
-            .books
-            .contains_key(&component_id(&cbbtc(), &usdc(), CBBTC_USDC)));
-    }
-
-    /// A proxy that starts naming another contract quoter is left out of the read that sees the
-    /// change, and stays withheld once its wiring is resolved anew, until it names the pinned
-    /// quoters again.
-    #[tokio::test]
-    async fn a_rewired_market_is_withheld_until_it_names_the_pinned_quoters() {
-        let (node, source, _server) = served(FakeNode::new(), REFRESH).await;
+    async fn a_rewired_market_is_withheld_until_it_names_the_pinned_contracts(
+        #[case] change: Wiring,
+    ) {
+        let (node, source, _server) = served(FakeNode::new()).await;
         let id = component_id(&cbbtc(), &usdc(), CBBTC_USDC);
-        source.fetch().await.unwrap();
-        let fastquoter = node
+        let other = node
             .fixture
-            .market(CBBTC_USDC)
+            .market(CBBTC_ETH)
             .wiring
-            .quoter;
+            .lob;
+        let before = source.fetch().await.unwrap();
 
-        node.rewired
-            .lock()
-            .unwrap()
-            .insert(CBBTC_USDC, fastquoter);
+        match change {
+            Wiring::ContractQuoter => {
+                let fastquoter = BASE_DEPLOYMENT.quoters.fast;
+                node.rewired
+                    .lock()
+                    .unwrap()
+                    .insert(CBBTC_USDC, fastquoter);
+            }
+            Wiring::NoContractQuoter => {
+                node.rewired
+                    .lock()
+                    .unwrap()
+                    .insert(CBBTC_USDC, Address::ZERO);
+            }
+            Wiring::Clob => {
+                node.relinked
+                    .lock()
+                    .unwrap()
+                    .insert(CBBTC_USDC, other);
+            }
+        }
         node.block
             .fetch_add(1, Ordering::SeqCst);
         let changed = source.fetch().await.unwrap();
-        node.block
-            .fetch_add(1, Ordering::SeqCst);
-        let resolved = source.fetch().await.unwrap();
         node.rewired.lock().unwrap().clear();
-        node.block
-            .fetch_add(1, Ordering::SeqCst);
-        // This read sees the wiring change back and resolves it again for the next.
-        source.fetch().await.unwrap();
+        node.relinked.lock().unwrap().clear();
         node.block
             .fetch_add(1, Ordering::SeqCst);
         let restored = source.fetch().await.unwrap();
 
+        assert!(before.books.contains_key(&id));
+        assert_eq!(changed.books.len(), 2);
         assert!(!changed.books.contains_key(&id));
-        assert_eq!(resolved.books.len(), 2);
-        assert!(!resolved.books.contains_key(&id));
         assert_eq!(published_bids(&restored, &id), recorded_bids(CBBTC_USDC, Caller::Contract));
+    }
+
+    /// What a test changes in a proxy's wiring.
+    #[derive(Debug, Clone, Copy)]
+    enum Wiring {
+        ContractQuoter,
+        NoContractQuoter,
+        Clob,
     }
 
     /// A market whose proxy or CLOB is upgraded to an implementation not pinned is withheld from
@@ -1116,19 +819,15 @@ mod tests {
     async fn an_upgraded_market_is_withheld_until_it_runs_the_pinned_implementation(
         #[case] clob: bool,
     ) {
-        let (node, source, _server) = served(FakeNode::new(), REFRESH).await;
+        let (node, source, _server) = served(FakeNode::new()).await;
         let id = component_id(&cbbtc(), &usdc(), CBBTC_USDC);
-        let upgraded = if clob {
-            node.fixture
-                .market(CBBTC_USDC)
-                .wiring
-                .lob
+        let market = BASE_DEPLOYMENT.markets[1];
+        assert_eq!(market.orderbook, CBBTC_USDC);
+        let (upgraded, pinned) = if clob {
+            (market.clob, market.clob_implementation)
         } else {
-            CBBTC_USDC
+            (market.orderbook, market.orderbook_implementation)
         };
-        let pinned = BASE_DEPLOYMENT
-            .pinned_implementation(upgraded)
-            .unwrap();
         let before = source.fetch().await.unwrap();
 
         node.implementations
@@ -1157,12 +856,12 @@ mod tests {
     #[tokio::test]
     async fn an_upgraded_lp_manager_withholds_every_market() {
         let node = FakeNode::new();
-        let lp_manager = BASE_DEPLOYMENT.shared[0];
+        let (lp_manager, _) = BASE_DEPLOYMENT.shared[0];
         node.implementations
             .lock()
             .unwrap()
             .insert(lp_manager, Address::repeat_byte(0x11));
-        let (_node, source, _server) = served(node, REFRESH).await;
+        let (_node, source, _server) = served(node).await;
 
         let snapshot = source.fetch().await.unwrap();
 
@@ -1183,7 +882,7 @@ mod tests {
         {
             *implementation = Address::repeat_byte(0x11);
         }
-        let (_node, source, _server) = served(node, REFRESH).await;
+        let (_node, source, _server) = served(node).await;
 
         let snapshot = source.fetch().await.unwrap();
 
@@ -1197,17 +896,17 @@ mod tests {
         let node = FakeNode::new();
         node.storage_failing
             .store(true, Ordering::SeqCst);
-        let (_node, source, _server) = served(node, REFRESH).await;
+        let (_node, source, _server) = served(node).await;
 
         let result = source.fetch().await;
 
         assert!(matches!(result, Err(FeedError::Connection(_))), "{result:?}");
     }
 
-    /// Against Base mainnet: a poll publishes the three crypto markets, so each one's proxy and
-    /// CLOB still run the pinned implementations.
+    /// Against Base mainnet: a poll publishes every market of the deployment, so each one's
+    /// proxy and CLOB still run and name what is pinned.
     #[tokio::test]
-    #[ignore = "reads Base mainnet and Hanji's API; set BASE_RPC_URL"]
+    #[ignore = "reads Base mainnet; set BASE_RPC_URL"]
     async fn live_markets_run_the_pinned_implementations() {
         let url = std::env::var("BASE_RPC_URL").expect("BASE_RPC_URL not set");
         let feed = HanjiFeedBuilder::new(book_config(), url)
@@ -1216,25 +915,118 @@ mod tests {
 
         let snapshot = feed.source.fetch().await.unwrap();
 
-        assert_eq!(snapshot.books.len(), 3, "{:?}", snapshot.books.keys());
+        assert_eq!(
+            snapshot.books.len(),
+            BASE_DEPLOYMENT.markets.len(),
+            "{:?}",
+            snapshot.books.keys()
+        );
+    }
+
+    /// Against Hanji's aggregator API and Base mainnet: every market the API lists whose proxy
+    /// names the pinned contract quoter, as the deployment's markets do, is in the deployment
+    /// with the tokens and native side the API gives it, and every market of the deployment is
+    /// still listed. A market the API adds fails this test until its fills are recorded and it
+    /// is pinned; one the API drops fails it until the deployment drops it. The tokenized
+    /// equities name no contract quoter and are not served.
+    #[tokio::test]
+    #[ignore = "reads Hanji's API and Base mainnet; set BASE_RPC_URL"]
+    async fn live_the_deployment_lists_every_market_hanji_serves() {
+        use alloy::{
+            providers::{Provider, RootProvider},
+            rpc::types::{TransactionInput, TransactionRequest},
+            sol_types::SolValue,
+        };
+
+        use crate::pamm::protocols::hanji::{market::NativeSide, reader::CONTRACT_QUOTER_SELECTOR};
+
+        let url = std::env::var("BASE_RPC_URL").expect("BASE_RPC_URL not set");
+        let provider: RootProvider = RootProvider::new_http(url.parse().unwrap());
+        let listed: Vec<serde_json::Value> = reqwest::Client::new()
+            .get(MARKETS_API)
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let address = |value: &serde_json::Value| -> Address {
+            serde_json::from_value(value.clone()).unwrap()
+        };
+        let weth = Address::from_slice(
+            &Chain::Base
+                .wrapped_native_token()
+                .unwrap()
+                .address,
+        );
+
+        let mut missing = Vec::new();
+        let mut listed_orderbooks = Vec::new();
+        for entry in &listed {
+            let orderbook = address(&entry["orderbookAddress"]);
+            listed_orderbooks.push(orderbook);
+            let request = TransactionRequest::default()
+                .to(orderbook)
+                .input(TransactionInput::new(CONTRACT_QUOTER_SELECTOR.to_vec().into()));
+            let answer = provider.call(request).await.unwrap();
+            let contract_quoter = Address::abi_decode(&answer).unwrap();
+            if contract_quoter != BASE_DEPLOYMENT.quoters.contract {
+                continue;
+            }
+            let Some(market) = BASE_DEPLOYMENT
+                .markets
+                .iter()
+                .find(|market| market.orderbook == orderbook)
+            else {
+                missing.push(entry.clone());
+                continue;
+            };
+            let (base, quote) = (&entry["baseToken"], &entry["quoteToken"]);
+            let native = match (base["isNative"].as_bool(), quote["isNative"].as_bool()) {
+                (Some(true), _) => NativeSide::X,
+                (_, Some(true)) => NativeSide::Y,
+                _ => NativeSide::None,
+            };
+            assert_eq!(
+                (address(&base["contractAddress"]), address(&quote["contractAddress"]), native),
+                (market.token_x, market.token_y, market.native),
+                "{}: the API lists it differently",
+                market.name
+            );
+            let native_token = match native {
+                NativeSide::None => None,
+                NativeSide::X => Some(market.token_x),
+                NativeSide::Y => Some(market.token_y),
+            };
+            assert!(native_token.is_none_or(|token| token == weth), "{}", market.name);
+        }
+
+        assert!(missing.is_empty(), "the API lists markets the deployment lacks: {missing:#?}");
+        for market in BASE_DEPLOYMENT.markets {
+            assert!(
+                listed_orderbooks.contains(&market.orderbook),
+                "{} ({}) is no longer listed",
+                market.name,
+                market.orderbook
+            );
+        }
     }
 
     #[test]
-    fn the_builder_refuses_other_chains_and_a_zero_refresh() {
+    fn the_builder_refuses_other_chains_and_bad_input() {
         let rpc = "http://localhost:8545".to_string();
         let on_ethereum = BookFeedConfig { chain: Chain::Ethereum, ..book_config() };
 
         let other_chain = HanjiFeedBuilder::new(on_ethereum, rpc.clone()).build();
-        let zero_refresh = HanjiFeedBuilder::new(book_config(), rpc.clone())
-            .market_refresh(Duration::ZERO)
-            .build();
         let bad_url = HanjiFeedBuilder::new(book_config(), "not a url".into()).build();
         let bad_taker = HanjiFeedBuilder::new(book_config(), rpc.clone())
             .taker(Bytes::from("0x1234"))
             .build();
 
         assert!(matches!(other_chain, Err(FeedError::InvalidInput(_))));
-        assert!(matches!(zero_refresh, Err(FeedError::InvalidInput(_))));
         assert!(matches!(bad_url, Err(FeedError::InvalidInput(_))));
         assert!(matches!(bad_taker, Err(FeedError::InvalidInput(_))));
         assert!(HanjiFeedBuilder::new(book_config(), rpc)
@@ -1251,11 +1043,10 @@ mod tests {
             .build()
             .unwrap();
         let reader = feed.source.reader.clone();
-        let markets = vec![fixture().market(ETH_USDC).market()];
 
         let debug = format!("{feed:?}");
         let error = reader
-            .resolve_wiring(&markets)
+            .read()
             .await
             .unwrap_err()
             .to_string();

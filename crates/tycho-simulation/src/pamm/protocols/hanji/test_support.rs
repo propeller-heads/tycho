@@ -1,10 +1,10 @@
 //! Fixtures shared by the Hanji tests: a recording of the Base markets, the states and reads it
-//! describes, and a JSON-RPC node and aggregator API that serve it.
+//! describes, and a JSON-RPC node that serves it.
 
 use std::{
     collections::{HashMap, HashSet},
     sync::{
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex, PoisonError,
     },
     time::Duration,
@@ -31,8 +31,8 @@ use tycho_common::{
 use crate::{
     book::BookFeedConfig,
     pamm::protocols::hanji::{
-        feed::{HanjiBookAssembler, HanjiBookSource, MarketList},
-        market::{ApiMarket, Market},
+        feed::{HanjiBookAssembler, HanjiBookSource},
+        market::Market,
         reader::{
             assembleOrderbookFromOrdersCall, assembleOrderbookFromOrdersReturn, getConfigCall,
             getConfigReturn, pausedCall, whitelistedCall, BookRead, HanjiReader, MarketConfig,
@@ -52,6 +52,10 @@ use crate::{
 /// caller's balance gain, and the implementation every proxy, CLOB and the LPManager ran. Tycho's
 /// router was not whitelisted on any market.
 const RECORDING: &str = include_str!("testdata/live_61693481.json");
+
+/// Hanji's aggregator market list on Base, which `testdata/record_fixture.py` records from and
+/// the live test compares with the deployment.
+pub(super) const MARKETS_API: &str = "https://api-base.hanji.io/aggregators/markets";
 
 pub(super) const USDC: Address = address!("833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
 pub(super) const CBBTC: Address = address!("cbB7C0000aB88B473b1f5aFd9ef808440eed33Bf");
@@ -165,22 +169,26 @@ impl FixtureConfig {
 }
 
 impl FixtureMarket {
-    pub(super) fn market(&self) -> Market {
-        let entry: ApiMarket = serde_json::from_value(self.api.clone()).expect("an API entry");
-        Market::from_api(
-            &entry,
-            BASE_DEPLOYMENT
-                .wrapped_native()
-                .unwrap(),
-        )
-        .expect("a tradable market")
+    /// The market's proxy orderbook, from its API entry.
+    pub(super) fn orderbook(&self) -> Address {
+        serde_json::from_value(self.api["orderbookAddress"].clone()).expect("an orderbook")
     }
 
-    /// The market as a read for `caller` reports it, or `None` where it has no book for it.
+    /// The deployment's entry for the market, or `None` where the deployment does not list it.
+    pub(super) fn deployed(&self) -> Option<Market> {
+        BASE_DEPLOYMENT
+            .markets
+            .iter()
+            .find(|market| market.orderbook == self.orderbook())
+            .copied()
+    }
+
+    /// The market as a read for `caller` reports it, or `None` where the deployment does not list
+    /// it or it has no book for that caller.
     pub(super) fn read(&self, caller: Caller) -> Option<MarketRead> {
         let book = self.books.of(caller)?;
         Some(MarketRead {
-            market: self.market(),
+            market: self.deployed()?,
             config: MarketConfig {
                 scaling_x: self.config.scaling_x,
                 scaling_y: self.config.scaling_y,
@@ -196,7 +204,7 @@ impl Fixture {
     pub(super) fn market(&self, orderbook: Address) -> &FixtureMarket {
         self.markets
             .iter()
-            .find(|market| market.market().orderbook == orderbook)
+            .find(|market| market.orderbook() == orderbook)
             .expect("a recorded market")
     }
 
@@ -260,6 +268,7 @@ pub(super) fn state(orderbook: Address, caller: Caller) -> HanjiState {
         scaling_x: read.config.scaling_x,
         scaling_y: read.config.scaling_y,
         fee_rate: read.config.fee_rate,
+        first_level_gas: read.market.first_level_gas,
         asks: read.asks,
         bids: read.bids,
     }
@@ -267,8 +276,8 @@ pub(super) fn state(orderbook: Address, caller: Caller) -> HanjiState {
     .expect("a recorded state validates")
 }
 
-/// A JSON-RPC node and aggregator API serving the recording: the API lists its eight markets,
-/// and the node answers the reader's multicalls from their configs, wiring and books.
+/// A JSON-RPC node serving the recording: it answers the reader's multicalls from the recorded
+/// markets' configs, wiring and books, and its slot reads from the recorded implementations.
 pub(super) struct FakeNode {
     pub fixture: Fixture,
     pub chain_id: u64,
@@ -290,16 +299,10 @@ pub(super) struct FakeNode {
     pub whitelisting: Mutex<HashSet<Address>>,
     /// Contract quoters a test has swapped in, by proxy.
     pub rewired: Mutex<HashMap<Address, Address>>,
-    /// Whether the API answers with a server error.
-    pub api_down: AtomicBool,
-    /// Proxies the API no longer lists.
-    pub delisted: Mutex<HashSet<Address>>,
-    /// How long the API takes to answer.
-    pub api_delay: Mutex<Duration>,
+    /// CLOBs a test has swapped in, by proxy.
+    pub relinked: Mutex<HashMap<Address, Address>>,
     /// How long the node takes to answer a call.
     pub node_delay: Mutex<Duration>,
-    /// How many requests reached the API.
-    pub api_requests: AtomicUsize,
     /// The implementation in each proxy's EIP-1967 slot: those recorded unless a test upgrades
     /// one, so that a pin the fixture was not recorded against withholds its market.
     pub implementations: Mutex<HashMap<Address, Address>>,
@@ -314,7 +317,7 @@ impl FakeNode {
             .markets
             .iter()
             .filter(|market| market.wiring.router_whitelisted)
-            .map(|market| market.market().orderbook)
+            .map(FixtureMarket::orderbook)
             .collect();
         let implementations = Mutex::new(fixture.implementations.clone());
         FakeNode {
@@ -329,11 +332,8 @@ impl FakeNode {
             paused: HashSet::new(),
             whitelisting: Mutex::new(whitelisting),
             rewired: Mutex::new(HashMap::new()),
-            api_down: AtomicBool::new(false),
-            delisted: Mutex::new(HashSet::new()),
-            api_delay: Mutex::new(Duration::ZERO),
+            relinked: Mutex::new(HashMap::new()),
             node_delay: Mutex::new(Duration::ZERO),
-            api_requests: AtomicUsize::new(0),
             implementations,
             storage_failing: AtomicBool::new(false),
         }
@@ -346,22 +346,15 @@ impl FakeNode {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         for market in &self.fixture.markets {
-            whitelisting.insert(market.market().orderbook);
+            whitelisting.insert(market.orderbook());
         }
     }
 
-    /// Serves the node and the API from one server: the API under its path, the node at `/`.
     pub(super) async fn serve(self: Arc<Self>) -> MockHttpServer {
         spawn_http_server(move |request: &MockRequest| Some(self.answer(request))).await
     }
 
     fn answer(&self, request: &MockRequest) -> MockResponse {
-        if request
-            .target
-            .ends_with("/aggregators/markets")
-        {
-            return self.answer_api();
-        }
         let request: serde_json::Value = serde_json::from_str(&request.body).unwrap();
         if let Some(batch) = request.as_array() {
             return self.answer_storage(batch);
@@ -376,34 +369,6 @@ impl FakeNode {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         MockResponse { status: "200 OK", body: self.answer_call(&request).to_string(), delay }
-    }
-
-    fn answer_api(&self) -> MockResponse {
-        self.api_requests
-            .fetch_add(1, Ordering::SeqCst);
-        let delay = *self
-            .api_delay
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if self.api_down.load(Ordering::SeqCst) {
-            return MockResponse { status: "503 Service Unavailable", body: "down".into(), delay };
-        }
-        let delisted = self
-            .delisted
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let markets: Vec<_> = self
-            .fixture
-            .markets
-            .iter()
-            .map(|market| market.api.clone())
-            .filter(|api| {
-                let orderbook: Address =
-                    serde_json::from_value(api["orderbookAddress"].clone()).unwrap();
-                !delisted.contains(&orderbook)
-            })
-            .collect();
-        MockResponse { status: "200 OK", body: serde_json::to_string(&markets).unwrap(), delay }
     }
 
     fn answer_call(&self, request: &serde_json::Value) -> serde_json::Value {
@@ -481,7 +446,7 @@ impl FakeNode {
         self.fixture
             .markets
             .iter()
-            .find(|market| market.market().orderbook == orderbook)
+            .find(|market| market.orderbook() == orderbook)
     }
 
     fn contract_quoter(&self, orderbook: Address, market: &FixtureMarket) -> Address {
@@ -515,7 +480,15 @@ impl FakeNode {
         let market = self.market(target)?;
         match selector {
             LOB_SELECTOR if self.unwired.contains(&target) => None,
-            LOB_SELECTOR => Some(market.wiring.lob.abi_encode()),
+            LOB_SELECTOR => Some(
+                self.relinked
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(&target)
+                    .copied()
+                    .unwrap_or(market.wiring.lob)
+                    .abi_encode(),
+            ),
             QUOTER_SELECTOR => Some(market.wiring.quoter.abi_encode()),
             CONTRACT_QUOTER_SELECTOR => Some(
                 self.contract_quoter(target, market)
@@ -639,30 +612,10 @@ fn config_answer(
     })
 }
 
-/// How long the source under test gives a market-list refresh, short enough that a test of a
-/// hanging API stays fast.
-pub(super) const TEST_REFRESH_TIMEOUT: Duration = Duration::from_millis(200);
-
-/// How long the source under test gives the market API for its first list.
-pub(super) const TEST_FIRST_FETCH_TIMEOUT: Duration = Duration::from_secs(2);
-
-/// A source reading `server` as both the API and the node for Tycho's router, its clock at
-/// `now_ms` (Unix milliseconds).
-pub(super) fn source(
-    server: &MockHttpServer,
-    now_ms: u64,
-    market_refresh: Duration,
-) -> HanjiBookSource {
+/// A source reading `server` as the node, for Tycho's router, its clock at `now_ms` (Unix
+/// milliseconds).
+pub(super) fn source(server: &MockHttpServer, now_ms: u64) -> HanjiBookSource {
     HanjiBookSource {
-        markets: MarketList::new(
-            format!("{}/aggregators/markets", server.url()),
-            BASE_DEPLOYMENT
-                .wrapped_native()
-                .unwrap(),
-            market_refresh,
-            TEST_REFRESH_TIMEOUT,
-            TEST_FIRST_FETCH_TIMEOUT,
-        ),
         reader: HanjiReader::new(Url::parse(&server.url()).unwrap(), BASE_DEPLOYMENT, BASE_ROUTER),
         assembler: HanjiBookAssembler { book_config: book_config() },
         clock: Arc::new(move || now_ms),

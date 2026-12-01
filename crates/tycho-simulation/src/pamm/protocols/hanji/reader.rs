@@ -1,4 +1,5 @@
-//! Reads every listed Hanji market over JSON-RPC, all at one block, in one multicall.
+//! Reads every Hanji market the deployment lists over JSON-RPC, all at one block, in one
+//! multicall.
 //!
 //! A proxy orderbook trades against virtual orders that one of two quoters places for the caller:
 //! its FastQuoter for the transaction's sender and for callers on its whitelist, and a second
@@ -13,26 +14,22 @@
 //!
 //! A read is one `eth_call` of `Multicall3.aggregate3` at the latest block: the block's number,
 //! timestamp and chain id, then for each market its proxy's `getConfig()`, whether it is paused,
-//! its wiring (CLOB and quoters), whether the taker is whitelisted, and both quoters' books. The
-//! wiring is resolved once per market, by a multicall of its own before the first read that lists
-//! the market, and checked on every read after; a market whose wiring changed is left out of that
-//! read and resolved again before the next. A market whose wiring does not resolve, or that names
-//! no contract quoter, is not read, and its wiring is asked for again [`UNSERVED_RETRY`] later.
+//! its wiring (CLOB and quoters), whether the taker is whitelisted, and both pinned quoters' books
+//! of the pinned CLOB. The deployment names each market's CLOB and the quoters, so the books are
+//! asked for in the same multicall as the getters that check them.
 //!
 //! After the multicall, the reader checks each market against what the deployment pins (see the
-//! module docs). A market that names other quoters than [`Deployment::quoters`], or whose proxy or
-//! CLOB has no pin, is left out without reading anything more. For the rest, it reads the EIP-1967
-//! implementation slot of each one's proxy and CLOB and of each [`Deployment::shared`] contract,
-//! in one JSON-RPC batch of `eth_getStorageAt` at the read's block, since no call can read another
-//! contract's storage. A market whose proxy or CLOB runs another implementation than
-//! [`Deployment::implementations`] pins is left out of the read, and so is every market while a
-//! shared contract does; each market left out is logged once when that starts and once when it
-//! ends.
+//! module docs). A market that names another CLOB than its [`Market::clob`] or other quoters than
+//! [`Deployment::quoters`] is left out without reading anything more. For the rest, it reads the
+//! EIP-1967 implementation slot of each one's proxy and CLOB and of each [`Deployment::shared`]
+//! contract, in one JSON-RPC batch of `eth_getStorageAt` at the read's block, since no call can
+//! read another contract's storage. A market whose proxy or CLOB runs another implementation than
+//! the one pinned is left out of the read, and so is every market while a shared contract does;
+//! each market left out is logged once when that starts and once when it ends.
 
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, Mutex, PoisonError},
-    time::{Duration, Instant},
 };
 
 use alloy::{
@@ -59,7 +56,7 @@ use crate::{
     pamm::protocols::hanji::{
         market::{Market, NativeSide},
         state::Level,
-        Deployment, Quoters,
+        Deployment,
     },
     snapshot_feed::errors::FeedError,
 };
@@ -117,33 +114,17 @@ const HEAD_CALLS: usize = 3;
 /// entry, then asks and bids from the quoter and from the contract quoter.
 const MARKET_CALLS: usize = 10;
 
-/// Calls per market in a wiring resolution: see [`wiring_calls`].
-const WIRING_CALLS: usize = 3;
-
-/// How long a market that is not read, because its wiring did not resolve or it names no
-/// contract quoter, waits before its wiring is asked for again.
-const UNSERVED_RETRY: Duration = Duration::from_secs(30);
-
 /// EIP-1967's implementation slot, `keccak256("eip1967.proxy.implementation") - 1`.
 const IMPLEMENTATION_SLOT: B256 =
     b256!("360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc");
 
-/// Where a market's virtual orders come from.
+/// Where a market's virtual orders come from, as its proxy's getters name them: the CLOB and
+/// both quoters, the contract quoter zero where the proxy names none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Wiring {
     pub lob: Address,
     pub quoter: Address,
     pub contract_quoter: Address,
-}
-
-/// A market's wiring as last resolved.
-#[derive(Debug, Clone, Copy)]
-enum Resolution {
-    Wired(Wiring),
-    /// Not read until `retry_at`: see [`UNSERVED_RETRY`].
-    Unserved {
-        retry_at: Instant,
-    },
 }
 
 /// A market's config as the reader uses it.
@@ -155,8 +136,8 @@ pub(super) struct MarketConfig {
     pub fee_rate: u64,
 }
 
-/// One market as the chain reported it, checked against the market list, with the book its
-/// proxy quotes the taker.
+/// One market as the chain reported it, checked against the deployment, with the book its proxy
+/// quotes the taker.
 #[derive(Debug, Clone)]
 pub(super) struct MarketRead {
     pub market: Market,
@@ -185,9 +166,6 @@ pub(super) struct HanjiReader {
     deployment: Deployment,
     /// The caller whose book is read: Tycho's router unless the feed was built for another.
     taker: Address,
-    /// Each proxy's wiring, as last resolved.
-    #[debug(skip)]
-    wiring: Arc<Mutex<HashMap<Address, Resolution>>>,
     /// The proxies whose market the last read left out for what it runs, so that the change is
     /// logged once each way.
     #[debug(skip)]
@@ -201,70 +179,63 @@ impl HanjiReader {
             provider: RootProvider::new_http(rpc_url),
             deployment,
             taker,
-            wiring: Arc::new(Mutex::new(HashMap::new())),
             withheld: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
-    /// Reads `markets` at the latest block, those whose wiring [`Self::resolve_wiring`] resolved.
-    /// A market whose calls revert, whose config names other tokens or another native side than
-    /// the list, or whose wiring changed is left out, and the read logs how many with the first
-    /// reason; it fails when every market was left out that way or none is served (see the module
-    /// docs), and fails fatally when the node serves another chain. A paused market, and one that
-    /// runs anything the deployment does not pin, is left out without failing anything; a node
-    /// that cannot report the implementations fails the read.
-    pub(super) async fn read(&self, markets: &[Market]) -> Result<BookRead, FeedError> {
-        let wired = self.wired(markets);
-        if wired.is_empty() {
-            return Err(FeedError::Parsing(format!(
-                "Hanji: none of the {} listed markets is served: each one's wiring failed to \
-                 resolve or names no contract quoter",
-                markets.len()
-            )));
-        }
+    /// Reads every market of the deployment at the latest block. A market whose calls revert or
+    /// whose config names other tokens or another native side than the deployment is left out,
+    /// and the read logs how many with the first reason; it fails when every market was left out
+    /// that way, and fails fatally when the node serves another chain. A paused market, and one
+    /// that runs or names anything the deployment does not pin, is left out without failing
+    /// anything; a node that cannot report the implementations fails the read.
+    pub(super) async fn read(&self) -> Result<BookRead, FeedError> {
+        let markets = self.deployment.markets;
         let mut calls = vec![
             call(MULTICALL3_ADDRESS, getBlockNumberCall {}.abi_encode()),
             call(MULTICALL3_ADDRESS, getCurrentBlockTimestampCall {}.abi_encode()),
             call(MULTICALL3_ADDRESS, getChainIdCall {}.abi_encode()),
         ];
-        for (market, wiring) in &wired {
-            calls.extend(self.market_calls(market.orderbook, wiring));
+        for market in markets {
+            calls.extend(self.market_calls(market));
         }
         let answers = self.aggregate(calls).await?;
         let (head, market_answers) = answers.split_at(HEAD_CALLS);
         let mut read = self.decode_head(head)?;
-        let mut failures: Vec<(Address, String)> = Vec::new();
+        let mut failures: Vec<(&Market, String)> = Vec::new();
         let mut decoded: Vec<(MarketRead, Wiring)> = Vec::new();
         // `aggregate` checked the answer count, so the chunks are whole and one per market.
         let (market_answers, _) = market_answers.as_chunks::<MARKET_CALLS>();
-        for ((market, wiring), answers) in wired.iter().zip(market_answers) {
-            match self.decode_market(*market, wiring, answers) {
-                Ok(Some(market_read)) => decoded.push((market_read, *wiring)),
+        for (market, answers) in markets.iter().zip(market_answers) {
+            match Self::decode_market(*market, answers) {
+                Ok(Some(decoded_market)) => decoded.push(decoded_market),
                 Ok(None) => {}
-                Err(reason) => failures.push((market.orderbook, reason)),
+                Err(reason) => failures.push((market, reason)),
             }
         }
         let decoded_any = !decoded.is_empty();
         read.markets = self
             .pinned(read.block_number, decoded)
             .await?;
-        let Some((orderbook, reason)) = failures.first() else {
+        let Some((market, reason)) = failures.first() else {
             return Ok(read);
         };
         if !decoded_any {
             return Err(FeedError::Parsing(format!(
-                "Hanji: none of the {} markets read cleanly; {orderbook} failed with: {reason}",
-                wired.len()
+                "Hanji: none of the {} markets read cleanly; {} ({}) failed with: {reason}",
+                markets.len(),
+                market.name,
+                market.orderbook
             )));
         }
-        warn!(skipped = failures.len(), %orderbook, %reason, "skipping Hanji markets");
+        warn!(skipped = failures.len(), market = market.name, orderbook = %market.orderbook, %reason, "skipping Hanji markets");
         Ok(read)
     }
 
-    /// The markets of `decoded` (each with its wiring) that run what the deployment pins. A market
-    /// whose wiring the pins refuse is left out before anything is read; the implementations of
-    /// the others' proxies and CLOBs, and of the shared contracts, are read in one batch at
-    /// `block`.
+    /// The markets of `decoded` (each with the wiring its proxy named) that run and name what the
+    /// deployment pins. A market whose wiring differs from the pins is left out before anything
+    /// is read; the implementations of the others' proxies and CLOBs, and of the shared
+    /// contracts, are read in one batch at `block`.
     async fn pinned(
         &self,
         block: u64,
@@ -272,14 +243,17 @@ impl HanjiReader {
     ) -> Result<Vec<MarketRead>, FeedError> {
         let shared = self.deployment.shared;
         let mut refusals: HashMap<Address, String> = HashMap::new();
-        let mut contracts: Vec<Address> = shared.to_vec();
+        let mut contracts: Vec<Address> = shared
+            .iter()
+            .map(|(contract, _)| *contract)
+            .collect();
         for (market_read, wiring) in &decoded {
-            let orderbook = market_read.market.orderbook;
-            match self.refused_wiring(orderbook, wiring) {
+            let market = &market_read.market;
+            match self.refused_wiring(market, wiring) {
                 Some(reason) => {
-                    refusals.insert(orderbook, reason);
+                    refusals.insert(market.orderbook, reason);
                 }
-                None => contracts.extend([orderbook, wiring.lob]),
+                None => contracts.extend([market.orderbook, market.clob]),
             }
         }
         let found = if contracts.len() > shared.len() {
@@ -290,33 +264,37 @@ impl HanjiReader {
         };
         let shared_refusal = shared
             .iter()
-            .find_map(|contract| self.refused_implementation(*contract, &found));
+            .find_map(|(contract, pinned)| refused_implementation(*contract, *pinned, &found));
         let mut withheld = self
             .withheld
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let mut pinned = Vec::new();
-        for (market_read, wiring) in decoded {
-            let orderbook = market_read.market.orderbook;
+        for (market_read, _) in decoded {
+            let market = market_read.market;
+            let orderbook = market.orderbook;
             let refusal = refusals
                 .remove(&orderbook)
                 .or_else(|| shared_refusal.clone())
                 .or_else(|| {
-                    [orderbook, wiring.lob]
-                        .into_iter()
-                        .find_map(|contract| self.refused_implementation(contract, &found))
+                    [
+                        (orderbook, market.orderbook_implementation),
+                        (market.clob, market.clob_implementation),
+                    ]
+                    .into_iter()
+                    .find_map(|(contract, pinned)| refused_implementation(contract, pinned, &found))
                 });
             match refusal {
                 Some(reason) => {
                     if withheld.insert(orderbook) {
-                        error!(%orderbook, block, %reason, "withholding Hanji market: it does not \
-                            run what its fills were recorded against");
+                        error!(market = market.name, %orderbook, block, %reason, "withholding \
+                            Hanji market: it does not run what its fills were recorded against");
                     }
                 }
                 None => {
                     if withheld.remove(&orderbook) {
-                        info!(%orderbook, block, "Hanji market runs what its fills were recorded \
-                            against again");
+                        info!(market = market.name, %orderbook, block, "Hanji market runs what \
+                            its fills were recorded against again");
                     }
                     pinned.push(market_read);
                 }
@@ -325,40 +303,13 @@ impl HanjiReader {
         Ok(pinned)
     }
 
-    /// Why a market wired as `wiring` is not served whatever its contracts run: it names other
-    /// quoters than the pinned ones, or its proxy or CLOB has no pinned implementation.
-    fn refused_wiring(&self, orderbook: Address, wiring: &Wiring) -> Option<String> {
-        let quoters = Quoters { fast: wiring.quoter, contract: wiring.contract_quoter };
-        let pinned = self.deployment.quoters;
-        if quoters != pinned {
-            return Some(format!("names quoters {quoters:?}, not the pinned {pinned:?}"));
-        }
-        [orderbook, wiring.lob]
-            .into_iter()
-            .find(|contract| {
-                self.deployment
-                    .pinned_implementation(*contract)
-                    .is_none()
-            })
-            .map(|contract| format!("{contract} has no pinned implementation"))
-    }
-
-    /// Why `contract` is not served given the implementations `found`: `None` when it runs its
-    /// pinned one.
-    fn refused_implementation(
-        &self,
-        contract: Address,
-        found: &HashMap<Address, Address>,
-    ) -> Option<String> {
-        let Some(found) = found.get(&contract) else {
-            return Some(format!("{contract}'s implementation was not read"));
-        };
-        let reason = unpinned(
-            self.deployment
-                .pinned_implementation(contract),
-            *found,
-        )?;
-        Some(format!("{contract} {reason}"))
+    /// Why a market whose proxy names `wiring` is not served whatever its contracts run: it names
+    /// another CLOB than the deployment's or other quoters than the pinned ones.
+    fn refused_wiring(&self, market: &Market, wiring: &Wiring) -> Option<String> {
+        let quoters = self.deployment.quoters;
+        let pinned =
+            Wiring { lob: market.clob, quoter: quoters.fast, contract_quoter: quoters.contract };
+        (*wiring != pinned).then(|| format!("names {wiring:?}, not the pinned {pinned:?}"))
     }
 
     /// The implementation in each of `contracts`' EIP-1967 slot at `block`, read in one batch.
@@ -391,96 +342,22 @@ impl HanjiReader {
         Ok(found)
     }
 
-    /// The markets whose wiring is resolved and served, with it.
-    fn wired(&self, markets: &[Market]) -> Vec<(Market, Wiring)> {
-        let cache = self
-            .wiring
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        markets
-            .iter()
-            .filter_map(|market| match cache.get(&market.orderbook)? {
-                Resolution::Wired(wiring) => Some((*market, *wiring)),
-                Resolution::Unserved { retry_at: _ } => None,
-            })
-            .collect()
-    }
-
-    /// Resolves, in one multicall, the wiring of every market not yet resolved or whose
-    /// [`UNSERVED_RETRY`] has passed. A market whose getters revert, or that names no contract
-    /// quoter, is left out of the reads until then.
-    pub(super) async fn resolve_wiring(&self, markets: &[Market]) -> Result<(), FeedError> {
-        let now = Instant::now();
-        let unresolved: Vec<Address> = {
-            let cache = self
-                .wiring
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            markets
-                .iter()
-                .map(|market| market.orderbook)
-                .filter(|orderbook| match cache.get(orderbook) {
-                    None => true,
-                    Some(Resolution::Wired(_)) => false,
-                    Some(Resolution::Unserved { retry_at }) => now >= *retry_at,
-                })
-                .collect()
-        };
-        if unresolved.is_empty() {
-            return Ok(());
-        }
-        // The chain id goes first: on another chain the proxies have no code, so their getters
-        // answer nothing and every market would look unserved rather than misconfigured.
-        let mut calls = vec![call(MULTICALL3_ADDRESS, getChainIdCall {}.abi_encode())];
-        calls.extend(
-            unresolved
-                .iter()
-                .flat_map(|orderbook| wiring_calls(*orderbook)),
-        );
-        let answers = self.aggregate(calls).await?;
-        let (chain_id, answers) = answers.split_at(1);
-        self.check_chain(&chain_id[0])?;
-        // `aggregate` checked the answer count, so the chunks are whole and one per market.
-        let (answers, _) = answers.as_chunks::<WIRING_CALLS>();
-        let unserved = Resolution::Unserved { retry_at: now + UNSERVED_RETRY };
-        let mut cache = self
-            .wiring
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        for (orderbook, [lob, quoter, contract_quoter]) in unresolved.iter().zip(answers) {
-            let resolution = match decode_wiring(lob, quoter, contract_quoter) {
-                Ok(Some(wiring)) => Resolution::Wired(wiring),
-                Ok(None) => {
-                    debug!(%orderbook, retry_in = ?UNSERVED_RETRY, "not reading Hanji market \
-                        with no contract quoter");
-                    unserved
-                }
-                Err(reason) => {
-                    warn!(%orderbook, %reason, retry_in = ?UNSERVED_RETRY, "cannot resolve \
-                        Hanji market's wiring");
-                    unserved
-                }
-            };
-            cache.insert(*orderbook, resolution);
-        }
-        Ok(())
-    }
-
     /// The market's calls in the order [`Self::decode_market`] reads them. Each may revert, so
     /// that one market's revert leaves the others' answers standing.
-    fn market_calls(&self, orderbook: Address, wiring: &Wiring) -> [Call3; MARKET_CALLS] {
-        let [lob, quoter, contract] = wiring_calls(orderbook);
+    fn market_calls(&self, market: &Market) -> [Call3; MARKET_CALLS] {
+        let orderbook = market.orderbook;
+        let quoters = self.deployment.quoters;
         [
             call(orderbook, getConfigCall {}.abi_encode()),
             call(orderbook, pausedCall {}.abi_encode()),
-            lob,
-            quoter,
-            contract,
+            call(orderbook, LOB_SELECTOR.to_vec()),
+            call(orderbook, QUOTER_SELECTOR.to_vec()),
+            call(orderbook, CONTRACT_QUOTER_SELECTOR.to_vec()),
             call(orderbook, whitelistedCall { caller: self.taker }.abi_encode()),
-            call(wiring.quoter, book_call(wiring.lob, true)),
-            call(wiring.quoter, book_call(wiring.lob, false)),
-            call(wiring.contract_quoter, book_call(wiring.lob, true)),
-            call(wiring.contract_quoter, book_call(wiring.lob, false)),
+            call(quoters.fast, book_call(market.clob, true)),
+            call(quoters.fast, book_call(market.clob, false)),
+            call(quoters.contract, book_call(market.clob, true)),
+            call(quoters.contract, book_call(market.clob, false)),
         ]
     }
 
@@ -513,41 +390,30 @@ impl HanjiReader {
         Ok(())
     }
 
-    /// One market's answers: `Ok(None)`, logged, when the proxy is paused, `Err` when it cannot
-    /// be served from them. A changed wiring is forgotten, to be resolved again.
+    /// One market's answers, with the wiring its proxy named: `Ok(None)`, logged, when the proxy
+    /// is paused, `Err` when it cannot be served from them.
     fn decode_market(
-        &self,
         market: Market,
-        wiring: &Wiring,
         answers: &[Call3Result; MARKET_CALLS],
-    ) -> Result<Option<MarketRead>, String> {
+    ) -> Result<Option<(MarketRead, Wiring)>, String> {
         let [config, paused, lob, quoter, contract, whitelisted, quoter_asks, quoter_bids, contract_asks, contract_bids] =
             answers;
-        let found = decode_wiring(lob, quoter, contract);
-        if found != Ok(Some(*wiring)) {
-            self.wiring
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(&market.orderbook);
-            return Err(match found {
-                Ok(found) => format!("its wiring changed from {wiring:?} to {found:?}"),
-                Err(reason) => format!("its wiring no longer resolves: {reason}"),
-            });
-        }
+        let wiring = decode_wiring(lob, quoter, contract)?;
         let config = decode_config(market, config)?;
         if decode_answer::<pausedCall>(paused, "paused")? {
-            debug!(orderbook = %market.orderbook, "skipping paused Hanji market");
+            debug!(market = market.name, orderbook = %market.orderbook, "skipping paused Hanji market");
             return Ok(None);
         }
         let whitelisted = decode_answer::<whitelistedCall>(whitelisted, "whitelisted")?;
         let (asks, bids) =
             if whitelisted { (quoter_asks, quoter_bids) } else { (contract_asks, contract_bids) };
-        Ok(Some(MarketRead {
+        let market_read = MarketRead {
             market,
             config,
             asks: decode_levels(asks, "asks")?,
             bids: decode_levels(bids, "bids")?,
-        }))
+        };
+        Ok(Some((market_read, wiring)))
     }
 
     async fn aggregate(&self, calls: Vec<Call3>) -> Result<Vec<Call3Result>, FeedError> {
@@ -586,25 +452,29 @@ impl HanjiReader {
     }
 }
 
-/// Why a contract running `found` is not served, given the implementation pinned for it: `None`
-/// when it runs the pinned one.
-fn unpinned(pinned: Option<Address>, found: Address) -> Option<String> {
-    match pinned {
-        None => Some(format!("runs implementation {found}, and none is pinned for it")),
-        Some(pinned) if pinned != found => {
-            Some(format!("runs implementation {found}, not the pinned {pinned}"))
+/// Why `contract` is not served given the implementations `found`: `None` when it runs
+/// `pinned`.
+fn refused_implementation(
+    contract: Address,
+    pinned: Address,
+    found: &HashMap<Address, Address>,
+) -> Option<String> {
+    match found.get(&contract) {
+        None => Some(format!("{contract}'s implementation was not read")),
+        Some(found) if *found != pinned => {
+            Some(format!("{contract} runs implementation {found}, not the pinned {pinned}"))
         }
         Some(_) => None,
     }
 }
 
-/// The market's config, checked against the list: the same tokens with the native token on
-/// the same side (which `Market::from_api` has checked is the wrapped native).
+/// The market's config, checked against the deployment: the same tokens with the native token on
+/// the same side.
 fn decode_config(market: Market, answer: &Call3Result) -> Result<MarketConfig, String> {
     let config = decode_answer::<getConfigCall>(answer, "getConfig")?;
     if (config.tokenX, config.tokenY) != (market.token_x, market.token_y) {
         return Err(format!(
-            "getConfig trades {} against {}, the market list {} against {}",
+            "getConfig trades {} against {}, the deployment {} against {}",
             config.tokenX, config.tokenY, market.token_x, market.token_y
         ));
     }
@@ -615,7 +485,7 @@ fn decode_config(market: Market, answer: &Call3Result) -> Result<MarketConfig, S
     };
     if native != market.native {
         return Err(format!(
-            "getConfig makes {native:?} the native side, the market list {:?}",
+            "getConfig makes {native:?} the native side, the deployment {:?}",
             market.native
         ));
     }
@@ -630,22 +500,12 @@ fn decode_config(market: Market, answer: &Call3Result) -> Result<MarketConfig, S
     })
 }
 
-/// The proxy's CLOB, quoter and contract quoter getters, in the order [`decode_wiring`] reads
-/// them.
-fn wiring_calls(orderbook: Address) -> [Call3; WIRING_CALLS] {
-    [
-        call(orderbook, LOB_SELECTOR.to_vec()),
-        call(orderbook, QUOTER_SELECTOR.to_vec()),
-        call(orderbook, CONTRACT_QUOTER_SELECTOR.to_vec()),
-    ]
-}
-
-/// The wiring the getters answered, `None` where the proxy names no contract quoter.
+/// The wiring the getters answered.
 fn decode_wiring(
     lob: &Call3Result,
     quoter: &Call3Result,
     contract_quoter: &Call3Result,
-) -> Result<Option<Wiring>, String> {
+) -> Result<Wiring, String> {
     let address = |answer: &Call3Result, what: &str| -> Result<Address, String> {
         if !answer.success {
             return Err(format!("its {what} getter reverted"));
@@ -653,16 +513,11 @@ fn decode_wiring(
         Address::abi_decode(&answer.returnData)
             .map_err(|e| format!("its {what} did not decode: {e}"))
     };
-    let lob = address(lob, "CLOB")?;
-    if lob.is_zero() {
-        return Err("it names no CLOB".into());
-    }
-    let quoter = address(quoter, "quoter")?;
-    if quoter.is_zero() {
-        return Err("it names no quoter".into());
-    }
-    let contract_quoter = address(contract_quoter, "contract quoter")?;
-    Ok((!contract_quoter.is_zero()).then_some(Wiring { lob, quoter, contract_quoter }))
+    Ok(Wiring {
+        lob: address(lob, "CLOB")?,
+        quoter: address(quoter, "quoter")?,
+        contract_quoter: address(contract_quoter, "contract quoter")?,
+    })
 }
 
 fn book_call(lob: Address, is_ask: bool) -> Vec<u8> {
@@ -735,28 +590,19 @@ mod tests {
 
         assert_eq!(
             wiring,
-            Ok(Some(Wiring {
+            Ok(Wiring {
                 lob: Address::repeat_byte(1),
                 quoter: Address::repeat_byte(2),
                 contract_quoter: Address::repeat_byte(3),
-            }))
+            })
         );
-    }
-
-    #[test]
-    fn wiring_without_a_contract_quoter_is_not_served() {
-        let wiring = decode_wiring(&address_answer(1), &address_answer(2), &address_answer(0));
-
-        assert_eq!(wiring, Ok(None));
     }
 
     #[rstest]
     #[case::clob_reverts(answer(false, Vec::new()), address_answer(2), "CLOB getter reverted")]
-    #[case::no_clob(address_answer(0), address_answer(2), "names no CLOB")]
     #[case::quoter_reverts(address_answer(1), answer(false, Vec::new()), "quoter getter reverted")]
-    #[case::no_quoter(address_answer(1), address_answer(0), "names no quoter")]
     #[case::no_code(address_answer(1), answer(true, Vec::new()), "quoter did not decode")]
-    fn wiring_that_names_no_book_is_refused(
+    fn wiring_that_does_not_decode_is_refused(
         #[case] lob: Call3Result,
         #[case] quoter: Call3Result,
         #[case] reason: &str,
@@ -769,14 +615,16 @@ mod tests {
 
     #[test]
     fn only_the_pinned_implementation_is_served() {
+        let contract = Address::repeat_byte(9);
         let (pinned, other) = (Address::repeat_byte(1), Address::repeat_byte(2));
+        let found = |implementation| HashMap::from([(contract, implementation)]);
 
-        let changed = unpinned(Some(pinned), other).unwrap();
-        let not_pinned = unpinned(None, other).unwrap();
+        let changed = refused_implementation(contract, pinned, &found(other)).unwrap();
+        let unread = refused_implementation(contract, pinned, &HashMap::new()).unwrap();
 
-        assert_eq!(unpinned(Some(pinned), pinned), None);
+        assert_eq!(refused_implementation(contract, pinned, &found(pinned)), None);
         assert!(changed.contains("not the pinned"), "{changed}");
-        assert!(not_pinned.contains("none is pinned"), "{not_pinned}");
+        assert!(unread.contains("was not read"), "{unread}");
     }
 
     #[test]
@@ -801,7 +649,7 @@ mod tests {
     }
 
     /// `testdata/record_fixture.py` records what the feed reads: the same depth, getters, router
-    /// and market list.
+    /// and LPManager, from the market list the live test compares with the deployment.
     #[test]
     fn testdata_constants_match() {
         let script = include_str!("testdata/record_fixture.py");
@@ -811,11 +659,11 @@ mod tests {
             format!("QUOTER_SELECTOR = \"{}\"", hex::encode(QUOTER_SELECTOR)),
             format!("CONTRACT_QUOTER_SELECTOR = \"{}\"", hex::encode(CONTRACT_QUOTER_SELECTOR)),
             format!("TYCHO_ROUTER = \"{:#x}\"", crate::pamm::protocols::hanji::BASE_ROUTER),
-            format!("API = \"{}\"", crate::pamm::protocols::hanji::BASE_DEPLOYMENT.markets_url),
+            format!("API = \"{}\"", crate::pamm::protocols::hanji::test_support::MARKETS_API),
             format!("IMPLEMENTATION_SLOT = \"{IMPLEMENTATION_SLOT}\""),
             format!(
                 "LP_MANAGER = \"{:#x}\"",
-                crate::pamm::protocols::hanji::BASE_DEPLOYMENT.shared[0]
+                crate::pamm::protocols::hanji::BASE_DEPLOYMENT.shared[0].0
             ),
         ];
         for line in expected {

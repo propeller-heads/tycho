@@ -1,6 +1,6 @@
 use std::{any::Any, collections::HashMap};
 
-use alloy::primitives::{address, Address, U256};
+use alloy::primitives::{Address, U256};
 use num_bigint::BigUint;
 use serde::{Deserialize, Serialize};
 use tycho_common::{
@@ -34,39 +34,10 @@ use crate::{
 /// executed value.
 const RATE_DENOMINATOR: u64 = 1_000_000_000_000_000_000;
 
-/// Gas of the proxy orderbook's swap for a contract caller when it fills from the first price
-/// level, per market, and what each further level filled adds. Measured with `debug_traceCall`
-/// of both swap methods sent through a forwarding contract (the proxy call's own gas, the `gas` of
-/// the recording's "contract" cases). In the recording kept in `testdata/` (Base block 61,693,481)
-/// a first-level fill cost at most 1,046,021 on ETH/USDC, 1,150,851 on cbBTC/USDC and 1,381,075
-/// on cbBTC/ETH, and a fill through more levels at most 266,798 more per further level, averaged
-/// over the levels it touched. The constants were set over an earlier recording (block
-/// 61,672,816, not kept) whose fills cost up to 7% more, so they sit 5% (ETH/USDC) to 14% over the
-/// kept one's first levels and 12% over its further levels. Most of it is the quoter placing and
-/// removing its virtual orders around the fill and re-reading the pools it prices from. A caller
-/// the proxy serves from its FastQuoter (a whitelisted taker, as Tycho's router is since about
-/// block 62,515,500) pays within 2% of that, measured on the same basis, so the model does not
-/// tell the two apart. A market not listed here is charged the largest first-level cost.
-/// Re-measure when the recorded gas stops fitting (`the_gas_covers_every_recorded_contract_fill`).
-/// The router's own transfers and approval are added on top by tycho-execution's gas estimator.
-const FIRST_LEVEL_GAS: [(Address, u64); 3] = [
-    (address!("6a6951db3bb99f76a8ccb9f8a8399b613666298b"), 1_100_000),
-    (address!("15c8cb4e336b1e478d155d813830129fb225eee3"), 1_290_000),
-    (address!("f455b3c0756908c6a2f44a7f7390053cfe354eea"), 1_570_000),
-];
-/// The first-level gas of a market [`FIRST_LEVEL_GAS`] does not list: the largest it lists.
-const UNMEASURED_MARKET_FIRST_LEVEL_GAS: u64 = {
-    let mut largest = 0;
-    let mut i = 0;
-    while i < FIRST_LEVEL_GAS.len() {
-        if FIRST_LEVEL_GAS[i].1 > largest {
-            largest = FIRST_LEVEL_GAS[i].1;
-        }
-        i += 1;
-    }
-    largest
-};
-/// See [`FIRST_LEVEL_GAS`].
+/// What each price level a fill touches past the first adds to the proxy's gas: in the recording
+/// kept in `testdata/` (Base block 61,693,481), a fill through more levels cost at most 266,798
+/// more per further level, averaged over the levels it touched, so this sits 12% above it. The
+/// first level's gas is the market's (see [`super::BASE_DEPLOYMENT`]).
 const GAS_PER_FURTHER_LEVEL: u64 = 300_000;
 
 /// One price level of a Hanji book, in the market's scaled units.
@@ -102,6 +73,8 @@ pub struct HanjiState {
     /// The taker's fee per 1e18 of the executed value: `totalAggressiveCommissionRate` plus
     /// `passiveOrderPayoutRate`.
     pub(super) fee_rate: u64,
+    /// The proxy's gas for a fill from the first level: the market's measured figure.
+    pub(super) first_level_gas: u64,
     /// Best (lowest price) first.
     #[debug("{} levels", asks.len())]
     pub(super) asks: Vec<Level>,
@@ -119,6 +92,7 @@ struct UncheckedHanjiState {
     scaling_x: U256,
     scaling_y: U256,
     fee_rate: u64,
+    first_level_gas: u64,
     asks: Vec<Level>,
     bids: Vec<Level>,
 }
@@ -134,6 +108,7 @@ impl TryFrom<UncheckedHanjiState> for HanjiState {
             scaling_x,
             scaling_y,
             fee_rate,
+            first_level_gas,
             asks,
             bids,
         } = state;
@@ -144,6 +119,7 @@ impl TryFrom<UncheckedHanjiState> for HanjiState {
             scaling_x,
             scaling_y,
             fee_rate,
+            first_level_gas,
             asks,
             bids,
         }
@@ -274,12 +250,9 @@ impl HanjiState {
 
     /// The proxy's gas for a fill that touches `levels` levels.
     fn gas(&self, levels: usize) -> u64 {
-        let first_level = FIRST_LEVEL_GAS
-            .iter()
-            .find(|(orderbook, _)| *orderbook == self.orderbook)
-            .map_or(UNMEASURED_MARKET_FIRST_LEVEL_GAS, |(_, gas)| *gas);
         let further = u64::try_from(levels.saturating_sub(1)).unwrap_or(u64::MAX);
-        first_level.saturating_add(GAS_PER_FURTHER_LEVEL.saturating_mul(further))
+        self.first_level_gas
+            .saturating_add(GAS_PER_FURTHER_LEVEL.saturating_mul(further))
     }
 
     /// The input that fills the whole side a swap in `direction` walks, and what it pays out;
@@ -684,8 +657,7 @@ mod tests {
     }
 
     /// The gas model covers every recorded fill of a contract caller within the book, the path
-    /// Tycho's router takes, and overstates none by more than a quarter: the constants carry the
-    /// largest figures of two recordings 7% apart.
+    /// Tycho's router takes, and overstates none by more than a quarter.
     #[test]
     fn the_gas_covers_every_recorded_contract_fill() {
         let fixture = fixture();
