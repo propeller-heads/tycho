@@ -2917,6 +2917,177 @@ mod test_serial_db {
         .await;
     }
 
+    /// Inserts a component with the state attribute "reserve" and a balance of its token.
+    async fn insert_component_with_state_and_balance(
+        pool: &Pool<AsyncPgConnection>,
+        instance: InstanceId,
+        external_id: &str,
+        value: &str,
+    ) {
+        let mut conn = pool
+            .get()
+            .await
+            .expect("Failed to get a connection from the pool");
+        let id = db_fixtures::insert_instance_component(
+            &mut conn,
+            instance,
+            external_id,
+            &[Bytes::from("0x01")],
+        )
+        .await;
+        db_fixtures::insert_instance_state(&mut conn, instance, id, "reserve", Bytes::from(value))
+            .await;
+        db_fixtures::insert_instance_component_balance(
+            &mut conn,
+            instance,
+            id,
+            Bytes::from("0x01"),
+            Bytes::from(value),
+            1.0,
+        )
+        .await;
+    }
+
+    /// Sets the head of the instance to 2020-01-02 and returns a version of 2020-01-01, which is
+    /// before the head.
+    async fn version_before_head(pool: &Pool<AsyncPgConnection>, instance: InstanceId) -> Version {
+        let mut conn = pool
+            .get()
+            .await
+            .expect("Failed to get a connection from the pool");
+        let day = |d| {
+            chrono::NaiveDate::from_ymd_opt(2020, 1, d)
+                .and_then(|date| date.and_hms_opt(0, 0, 0))
+                .expect("a valid date")
+        };
+        db_fixtures::set_instance_head(&mut conn, instance, day(2)).await;
+        Version(BlockOrTimestamp::Timestamp(day(1)), tycho_common::storage::VersionKind::Last)
+    }
+
+    /// The error of a past read that reached the instance gateway: the version is before the
+    /// history horizon. The stub of the old gateway returns another message.
+    fn assert_history_horizon_error<T: std::fmt::Debug>(result: Result<T, StorageError>) {
+        match result {
+            Err(StorageError::Unsupported(message)) => {
+                assert!(message.contains("history horizon"), "{message}")
+            }
+            other => panic!("expected the history horizon error, got {other:?}"),
+        }
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_get_protocol_states_reads_the_active_instance() {
+        run_against_db(|connection_pool| async move {
+            let s = setup_read_gateway(&connection_pool).await;
+            insert_component_with_state_and_balance(&connection_pool, s.curve, "a", "0x0a").await;
+            insert_component_with_state_and_balance(
+                &connection_pool,
+                s.curve_inactive,
+                "b",
+                "0x0b",
+            )
+            .await;
+            insert_component_with_state_and_balance(&connection_pool, s.uniswap_v4, "u", "0x0c")
+                .await;
+
+            let states = s
+                .gateway
+                .get_protocol_states(
+                    &Chain::Ethereum,
+                    None,
+                    Some("vm:curve".to_owned()),
+                    None,
+                    true,
+                    None,
+                )
+                .await
+                .expect("reading the states of a protocol failed");
+
+            let expected = ProtocolComponentState::new(
+                "a",
+                HashMap::from([("reserve".to_owned(), Bytes::from("0x0a"))]),
+                HashMap::from([(Bytes::from("0x01"), Bytes::from("0x0a"))]),
+            );
+            assert_eq!(states.entity, [expected]);
+        })
+        .await;
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_get_component_balances_reads_the_active_instance() {
+        run_against_db(|connection_pool| async move {
+            let s = setup_read_gateway(&connection_pool).await;
+            insert_component_with_state_and_balance(&connection_pool, s.curve, "a", "0x0a").await;
+            insert_component_with_state_and_balance(
+                &connection_pool,
+                s.curve_inactive,
+                "b",
+                "0x0b",
+            )
+            .await;
+            insert_component_with_state_and_balance(&connection_pool, s.uniswap_v4, "u", "0x0c")
+                .await;
+
+            let balances = s
+                .gateway
+                .get_component_balances(&Chain::Ethereum, "vm:curve", None, None)
+                .await
+                .expect("reading the balances of a protocol failed");
+
+            let balance_of = |component: &str| {
+                balances.get(component).map(|by_token| {
+                    by_token[&Bytes::from("0x01")]
+                        .balance
+                        .clone()
+                })
+            };
+            assert_eq!(balances.len(), 1);
+            assert_eq!(balance_of("a"), Some(Bytes::from("0x0a")));
+        })
+        .await;
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_get_protocol_states_with_a_version_reaches_the_new_gateway() {
+        run_against_db(|connection_pool| async move {
+            let s = setup_read_gateway(&connection_pool).await;
+            insert_component_with_state_and_balance(&connection_pool, s.curve, "a", "0x0a").await;
+            let before_head = version_before_head(&connection_pool, s.curve).await;
+
+            let result = s
+                .gateway
+                .get_protocol_states(
+                    &Chain::Ethereum,
+                    Some(before_head),
+                    Some("vm:curve".to_owned()),
+                    None,
+                    true,
+                    None,
+                )
+                .await;
+
+            assert_history_horizon_error(result);
+        })
+        .await;
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_get_component_balances_with_a_version_reaches_the_new_gateway() {
+        run_against_db(|connection_pool| async move {
+            let s = setup_read_gateway(&connection_pool).await;
+            insert_component_with_state_and_balance(&connection_pool, s.curve, "a", "0x0a").await;
+            let before_head = version_before_head(&connection_pool, s.curve).await;
+
+            let result = s
+                .gateway
+                .get_component_balances(&Chain::Ethereum, "vm:curve", None, Some(&before_head))
+                .await;
+
+            assert_history_horizon_error(result);
+        })
+        .await;
+    }
+
     /// Hashes of the stored blocks.
     async fn stored_block_hashes(conn: &mut AsyncPgConnection) -> Vec<Bytes> {
         schema::block::table
