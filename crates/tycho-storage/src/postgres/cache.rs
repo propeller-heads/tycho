@@ -959,7 +959,11 @@ impl ContractStateGateway for CachedGateway {
         version: Option<&Version>,
         include_slots: bool,
     ) -> Result<Account, StorageError> {
-        Err(old_gateway_off("get_contract"))
+        self.read(|gw, conn| {
+            gw.get_contract(id, protocol_system, version, include_slots, conn)
+                .scope_boxed()
+        })
+        .await
     }
 
     #[instrument(skip_all)]
@@ -972,7 +976,19 @@ impl ContractStateGateway for CachedGateway {
         include_slots: bool,
         pagination_params: Option<&PaginationParams>,
     ) -> Result<WithTotal<Vec<Account>>, StorageError> {
-        Err(old_gateway_off("get_contracts"))
+        self.read(|gw, conn| {
+            gw.get_contracts(
+                chain,
+                protocol_system,
+                addresses,
+                version,
+                include_slots,
+                pagination_params,
+                conn,
+            )
+            .scope_boxed()
+        })
+        .await
     }
 
     #[instrument(skip_all)]
@@ -1022,7 +1038,11 @@ impl ContractStateGateway for CachedGateway {
         addresses: Option<&[Address]>,
         version: Option<&Version>,
     ) -> Result<HashMap<Address, HashMap<Address, AccountBalance>>, StorageError> {
-        Err(old_gateway_off("get_account_balances"))
+        self.read(|gw, conn| {
+            gw.get_account_balances(chain, protocol_system, addresses, version, false, conn)
+                .scope_boxed()
+        })
+        .await
     }
 }
 
