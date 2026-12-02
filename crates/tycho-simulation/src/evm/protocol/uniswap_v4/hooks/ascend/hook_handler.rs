@@ -160,12 +160,12 @@ const ASCEND_SELL_REPEAT_AFTER_SWAP_GAS: u64 = 10_660;
 /// [`HookHandler::handler_after_swap`] carries those writes into the state a quote returns, so a
 /// later swap of the same route reads them.
 ///
-/// The timestamp a quote uses is the decoder's estimate of the next block's. Elysium makes blocks
-/// about every 100 ms with whole-second timestamps, so the next block often carries the
-/// timestamp of the latest one, and a quote is then one second ahead of the block the swap lands
-/// in: its EMA has moved one second further and its discount decayed one second more. A swap
-/// that lands in the second of the pool's last observation (`dt == 0`) on a pool whose price
-/// moved since then does not fill, which a quote one second later may.
+/// The timestamp a quote uses is the decoder's projection of the next block's. Elysium makes
+/// blocks about every 100 ms with whole-second timestamps, and the projection can be a second
+/// off (25 of 871 recorded Elysium blocks). A quote a second late has its EMA moved one second
+/// further and its discount decayed one second more than the swap; a second early, one second
+/// less. A swap that lands in the second of the pool's last observation (`dt == 0`) on a pool
+/// whose price moved since then does not fill, which a quote for the following second may.
 ///
 /// Only a sell on a pool with bid inventory has an amount that depends on `block.timestamp`
 /// (through the EMA, the decay of the discount and the 600 s window); [`HookHandler::apply_block`]

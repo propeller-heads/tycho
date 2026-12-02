@@ -195,6 +195,7 @@ The stream created emits `Update` messages which consist of:
 * `removed_pairs`- components no longer tracked (either deleted due to a reorg or no longer meeting filter criteria)
 * `states`- the updated `ProtocolSim` states for all components modified in this block
 * `sync_states`- the synchronization state of every protocol (see SynchronizerState in [Tycho Client](indexer/tycho-client/README.md))
+* `execution_block`- the block (number and timestamp) the states are priced for, which a quote from them targets: for a full block, the decoder's projection of the next block; for a partial or pending block, that block itself. The stream projects the next block's timestamp from the recent block timestamps, because on chains with sub-second or fractional block times the next block often keeps the latest block's second or gains two
 
 The first message received will contain states for all protocol components registered to. Thereafter, further block updates will only contain data for updated or new components.
 
