@@ -1,15 +1,34 @@
 use std::collections::HashMap;
 
+use diesel::{
+    prelude::*,
+    sql_types::{Nullable, Text},
+};
+use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use tracing::{instrument, warn};
 use tycho_common::{
-    models::blockchain::{
-        EntryPointWithTracingParams, RPCTracerParams, TracedEntryPoints, TracingParams,
-        TracingResult,
+    models::{
+        blockchain::{
+            EntryPointWithTracingParams, RPCTracerParams, TracedEntryPoints, TracingParams,
+            TracingResult,
+        },
+        PaginationParams,
     },
-    storage::{StorageError, WithTotal},
+    storage::{EntryPointFilter, StorageError, WithTotal},
 };
 
-use crate::postgres::instance::orm::{EntryPoint, EntryPointTracingType};
+use crate::postgres::{
+    instance::{
+        active::active_instance,
+        gateway::PostgresGatewayNew,
+        orm::{EntryPoint, EntryPointTracingType},
+        schema::tycho::{
+            entry_point, entry_point_tracing_params, entry_point_tracing_result,
+            protocol_component, protocol_component_has_entry_point_tracing_params,
+        },
+    },
+    storage_error_from_diesel,
+};
 
 /// A component id, an entry point, its tracing type, its tracing params JSON and its tracing
 /// result JSON.
@@ -20,6 +39,125 @@ pub type TracedEntryPointRow =
 pub struct TracedEntryPointRows {
     pub total: Option<i64>,
     pub rows: Vec<TracedEntryPointRow>,
+}
+
+impl PostgresGatewayNew {
+    /// Loads the traced entry point rows of the components of the active instance of
+    /// `filter.protocol_system`.
+    ///
+    /// Each row holds a component, an entry point with tracing params linked to the component,
+    /// and the tracing result of those params if one exists. The JSON columns are loaded as text:
+    /// use [`decode_traced_entry_points`] to parse them, after the connection is back in the
+    /// pool.
+    ///
+    /// - `filter.component_ids`: only these components. The total ignores it.
+    /// - `pagination_params`: the page of components to load, ordered by component id. Without it,
+    ///   the total is `None`.
+    ///
+    /// `NotFound` for an unknown protocol system. A protocol system without an active instance has
+    /// no rows; the total of a page is then `Some(0)`.
+    ///
+    /// The pagination applies to components, not to entry points, so a component is never split
+    /// between two pages.
+    #[instrument(skip_all)]
+    pub(crate) async fn load_traced_entry_point_rows(
+        &self,
+        filter: EntryPointFilter,
+        pagination_params: Option<&PaginationParams>,
+        conn: &mut AsyncPgConnection,
+    ) -> Result<TracedEntryPointRows, StorageError> {
+        use entry_point as ep;
+        use entry_point_tracing_params as eptp;
+        use entry_point_tracing_result as eptr;
+        use protocol_component as pc;
+        use protocol_component_has_entry_point_tracing_params as pcheptp;
+
+        self.get_protocol_system_id(&filter.protocol_system)?;
+        let Some(instance) = active_instance(&filter.protocol_system, conn).await? else {
+            return Ok(TracedEntryPointRows {
+                total: pagination_params.map(|_| 0),
+                rows: Vec::new(),
+            });
+        };
+        let load_error = |err| {
+            storage_error_from_diesel(
+                err,
+                "TracedEntryPoint",
+                "None",
+                Some(format!("protocol: {:?}", filter.protocol_system)),
+            )
+        };
+
+        let mut component_query = pc::table
+            .filter(pc::instance_id.eq(instance))
+            .select(pc::id)
+            .into_boxed();
+
+        if let Some(component_ids) = &filter.component_ids {
+            component_query = component_query.filter(pc::external_id.eq_any(component_ids));
+        }
+
+        let total = match pagination_params {
+            Some(pagination_params) => {
+                component_query = component_query
+                    .order_by(pc::id)
+                    .limit(pagination_params.page_size)
+                    .offset(pagination_params.offset());
+
+                Some(
+                    pc::table
+                        .filter(pc::instance_id.eq(instance))
+                        .count()
+                        .get_result::<i64>(conn)
+                        .await
+                        .map_err(load_error)?,
+                )
+            }
+            None => None,
+        };
+
+        // Start from the component -> params link table, so that only the params of the requested
+        // components are loaded. Entry points can be shared by many components (e.g. one hook
+        // used by thousands of pools), so loading results by entry point would load the results
+        // of all those components too.
+        let rows = pcheptp::table
+            .inner_join(
+                pc::table.on(pcheptp::instance_id
+                    .eq(pc::instance_id)
+                    .and(pcheptp::protocol_component_id.eq(pc::id))),
+            )
+            .inner_join(
+                eptp::table.on(pcheptp::instance_id
+                    .eq(eptp::instance_id)
+                    .and(pcheptp::entry_point_tracing_params_id.eq(eptp::id))),
+            )
+            .inner_join(
+                ep::table.on(eptp::instance_id
+                    .eq(ep::instance_id)
+                    .and(eptp::entry_point_id.eq(ep::id))),
+            )
+            .left_join(
+                eptr::table.on(eptr::instance_id
+                    .eq(eptp::instance_id)
+                    .and(eptr::entry_point_tracing_params_id.eq(eptp::id))),
+            )
+            .filter(pcheptp::instance_id.eq(instance))
+            .filter(pc::id.eq_any(component_query))
+            .select((
+                pc::external_id,
+                EntryPoint::as_select(),
+                eptp::tracing_type,
+                eptp::data.cast::<Nullable<Text>>(),
+                eptr::detection_data
+                    .nullable()
+                    .cast::<Nullable<Text>>(),
+            ))
+            .load::<TracedEntryPointRow>(conn)
+            .await
+            .map_err(load_error)?;
+
+        Ok(TracedEntryPointRows { total, rows })
+    }
 }
 
 /// Decode traced entry point rows into the traced entry points of each component.
