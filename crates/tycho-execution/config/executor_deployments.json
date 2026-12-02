@@ -192,6 +192,7 @@
       "contract": "BaibaiFallbackExecutor",
       "args": ["0x3A57167E95a00c31fa86D93aDa39484CaD590Fb4"]
     },
+    "pamm:hanji": { "contract": "HanjiExecutor", "args": [] },
     "pamm:kipseli": {
       "contract": "KipseliExecutor",
       "args": ["0x71C2Ed90CC288229Be59F26b8B3EEF3C07d7ab99"]

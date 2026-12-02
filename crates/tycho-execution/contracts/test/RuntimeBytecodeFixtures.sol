@@ -91,6 +91,7 @@ abstract contract RuntimeBytecodeFixtures is CommonBase, StdCheats {
         _executor("Elfomofi", "base", "pamm:elfomofi");
         _executor("FermiSwap", "ethereum", "vm:fermiswap");
         _executor("FluidV1", "ethereum", "fluid_v1");
+        _executor("Hanji", "base", "pamm:hanji");
         _executor("Kipseli", "base", "pamm:kipseli");
         _executor("LidoV4", "ethereum", "lido_v4");
         _executor("LiquidityParty", "ethereum", "vm:liquidityparty");

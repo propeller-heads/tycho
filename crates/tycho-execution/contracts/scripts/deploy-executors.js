@@ -62,6 +62,7 @@ const deploy_protocols = {
         "biconomy",
         "pamm:baibai",
         "pamm:elfomofi",
+        "pamm:hanji",
         "pamm:kipseli",
         "rfq:metric",
         "rfq:native",

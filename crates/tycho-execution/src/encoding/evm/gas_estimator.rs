@@ -4,8 +4,9 @@ use tycho_common::models::Chain;
 use super::{
     constants::{
         BAIBAI_FALLBACK_PROTOCOL_SYSTEM, BAIBAI_PROTOCOL_SYSTEM, ELFOMOFI_PROTOCOL_SYSTEM,
-        FALLBACK_PREFIX, METRIC_FALLBACK_PROTOCOL_SYSTEM, PRICE_LEVEL_STREAM_PREFIX,
-        SIGNED_QUOTE_FALLBACK_PROTOCOL_SYSTEMS, SLIPSTREAMS_FORKS, UNISWAP_V3_FORKS,
+        FALLBACK_PREFIX, HANJI_PROTOCOL_SYSTEM, METRIC_FALLBACK_PROTOCOL_SYSTEM,
+        PRICE_LEVEL_STREAM_PREFIX, SIGNED_QUOTE_FALLBACK_PROTOCOL_SYSTEMS, SLIPSTREAMS_FORKS,
+        UNISWAP_V3_FORKS,
     },
     group_swaps::group_swaps,
     subsidy::encoded_subsidy,
@@ -180,6 +181,7 @@ pub const PROTOCOLS_OUTPUT_TO_ROUTER: &[&str] = &[
     "native_wrapper",
     "lido_v4",
     "rfq:euclid",
+    HANJI_PROTOCOL_SYSTEM,
     "pamm:kipseli",
 ];
 
@@ -195,6 +197,16 @@ fn lido_leg_needs_approval(
     token_in: &tycho_common::models::token::Token,
 ) -> bool {
     protocol_system == "lido_v4" && token_in.address.as_ref() == LIDO_STETH_ADDRESS
+}
+
+/// Hanji's orderbook debits an ERC20 input, which the router approves, and takes native ETH as
+/// `msg.value`, which needs no approval.
+fn hanji_leg_needs_approval(
+    protocol_system: &str,
+    token_in: &tycho_common::models::token::Token,
+) -> bool {
+    protocol_system == HANJI_PROTOCOL_SYSTEM &&
+        token_in.address != token_in.chain.native_token().address
 }
 
 pub const ROUTER_FEES_ACTIVE: bool = true;
@@ -355,13 +367,19 @@ pub fn estimate_transfer_overhead(
     // - Callback protocols handle it inside the callback (part of swap gas).
     // - Protocols that can have an optimizable transfer in should not be included here either
     //   because the extra transfer is skipped but only if the strategy is not Split
+    // - Hanji's orderbook pulls an ERC20 input inside the call its simulated gas was measured on,
+    //   and a native input travels as `msg.value`, with no transfer.
     if !is_callback_protocol(protocol_system) &&
+        protocol_system != HANJI_PROTOCOL_SYSTEM &&
         (!optimizable_transfer_in(protocol_system) || *strategy == Strategy::Split)
     {
         overhead += transfer_token_gas(token_in);
     }
 
-    if needs_approval(protocol_system) || lido_leg_needs_approval(protocol_system, token_in) {
+    if needs_approval(protocol_system) ||
+        lido_leg_needs_approval(protocol_system, token_in) ||
+        hanji_leg_needs_approval(protocol_system, token_in)
+    {
         overhead += BigUint::from(TOKEN_APPROVAL_GAS);
     }
 
@@ -444,6 +462,29 @@ mod tests {
         assert_eq!(overhead(eth, wsteth.clone()), input_and_output);
         assert_eq!(overhead(wsteth.clone(), steth.clone()), input_and_output);
         assert_eq!(overhead(steth, wsteth), input_and_output + BigUint::from(TOKEN_APPROVAL_GAS));
+    }
+
+    /// Hanji's overhead on Base: no input transfer, since the orderbook pulls an ERC20 input
+    /// inside the call its gas was measured on and takes native ETH as `msg.value`; the router's
+    /// approval of an ERC20 input; and the output transfer, as every direction has
+    /// `outputToRouter = true`, priced from the token's own measured gas.
+    #[rstest]
+    #[case::erc20_input(Chain::Base.wrapped_native_token().unwrap().address, true)]
+    #[case::native_input(Chain::Base.native_token().address, false)]
+    fn test_hanji_overhead(
+        #[case] token_in: Bytes,
+        #[case] approved: bool,
+        #[values(Strategy::Single, Strategy::Sequential, Strategy::Split)] strategy: Strategy,
+    ) {
+        let mut token_in = default_token(token_in);
+        token_in.chain = Chain::Base;
+        let token_out = default_token(Bytes::from(vec![0x83; 20]));
+        let approval = if approved { TOKEN_APPROVAL_GAS } else { 0 };
+
+        let overhead =
+            estimate_transfer_overhead(HANJI_PROTOCOL_SYSTEM, &token_in, &token_out, &strategy);
+
+        assert_eq!(overhead, transfer_token_gas(&token_out) + BigUint::from(approval));
     }
 
     fn make_swap(protocol: &str) -> Swap {

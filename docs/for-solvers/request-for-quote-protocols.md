@@ -5,7 +5,7 @@ Some venues price off the chain. Instead of pool state Tycho reads from the chai
 Two kinds share that shape, and the difference shows at execution:
 
 * **RFQ market makers** — Bebop, Hashflow, Liquorice and Native. The streamed book prices **indicatively**, for simulation; at encoding time the maker signs a **binding** quote, firm for a few seconds, and may decline the trade.
-* **Off-chain-priced pAMMs** — Metric and ElFomoFi. The book prices a pool you execute against directly: there is no quote to request and nothing to sign.
+* **Off-chain-priced pAMMs** — Metric, ElFomoFi and Hanji. The book prices a pool you execute against directly: there is no quote to request and nothing to sign. Hanji's feed reads its books from Base over JSON-RPC rather than from a venue API.
 
 | Protocol    | Kind | Simulation Time | Credentials | Chains                                            | Protocol system  |
 |-------------|------|-----------------|-------------|---------------------------------------------------|------------------|
@@ -15,6 +15,7 @@ Two kinds share that shape, and the difference shows at execution:
 | `native`    | RFQ  | 0.4 µs          | Required    | Ethereum, Base, Arbitrum, BSC, Robinhood          | `rfq:native`     |
 | `metric`    | pAMM | -               | Required    | Ethereum, BSC, Polygon, Base, Arbitrum, Robinhood | `rfq:metric`     |
 | `elfomofi`  | pAMM | -               | RPC node    | Base, BSC, Robinhood                              | `pamm:elfomofi`  |
+| `hanji`     | pAMM | -               | None        | Base                                              | `pamm:hanji`     |
 
 A feed runs wherever its venue prices, which is what the table lists. Settling a swap against one additionally needs a Tycho executor for that venue on that chain; `config/executor_addresses.json` in tycho-execution lists the deployments.
 
@@ -310,6 +311,18 @@ BaiBai's entrypoint withholds part of a swap's output when the transaction's pri
 BaiBai books do not include it, because the priority fee is set when the transaction is sent, not when it is quoted. A route through BaiBai sent with a higher tip receives up to 50 bps less than simulated, and reverts if its minimum amount out is tighter than that. Send BaiBai routes with a priority fee of at most 0.002 gwei, or widen the slippage tolerance by the surcharge the tip implies.
 
 These values were measured on Base at block 53,545,000. The venue owner can change the threshold and the cap without a contract upgrade, and Tycho does not read them.
+{% endhint %}
+
+{% hint style="warning" %}
+**Hanji: what to expect**
+
+`HanjiFeedBuilder` takes a Base RPC URL and needs no credentials. Keep these in mind when you route through Hanji:
+
+* **The book depends on the caller.** A Hanji orderbook fills the transaction's sender and the contracts it whitelists against a narrower book than other contracts, about 2 to 6 bps tighter. Hanji whitelists Tycho's router, and the feed publishes the book the orderbook fills the router against. If your swaps reach Hanji through another contract, set `HanjiFeedBuilder::taker` to it.
+* **A swap costs about a million gas or more.** Hanji's quoter computes and places its orders inside each swap. Hanji's documentation quotes about 90k, which covers the order match alone. Use the gas the simulation reports: it includes the quoter's work.
+* **Books go stale within seconds.** Hanji's books empty about 3 seconds after its keepers last pushed a price, and the feed withdraws them on that schedule. A swap that lands after the book emptied, or that the book cannot fill in full, reverts. The orderbook fills whole shares and leaves the rest of your input in the router, where you lose it: less than one share of a sell's input, and less than two shares' cost of a buy's.
+* **A market can disappear after an upgrade.** Hanji changes its contracts from time to time. The feed checks every poll that each market still runs the contracts Tycho measured, and stops publishing a market that does not until Tycho has checked the change.
+* **Three markets share one inventory.** After every fill, Hanji re-prices ETH/USDC, cbBTC/USDC and cbBTC/ETH, worse for a second fill that takes the same token out. The simulation stops a route from using one market twice in the same direction, but it does not model the effect on the other two. Give a route that takes the same token out of two of them a slippage tolerance that covers about 0.75 bps per $1k the first hop took.
 {% endhint %}
 
 ## pAMM Price Level Stream
