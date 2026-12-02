@@ -734,4 +734,25 @@ mod tests {
         assert_eq!(swap.split(), 0.5);
         assert_eq!(swap.user_data(), &Some(user_data));
     }
+
+    #[test]
+    fn test_solution_with_min_amount_out() {
+        let origin = Bytes::from("0xcc");
+        let solution = Solution::new(
+            Bytes::from("0xaa"),
+            Bytes::from("0xbb"),
+            Bytes::from("0x12"),
+            Bytes::from("0x34"),
+            BigUint::from(1_000u64),
+            BigUint::from(1_000u64),
+            BigUint::from(990u64),
+            vec![],
+        )
+        .with_origin(origin.clone())
+        .with_min_amount_out(BigUint::from(995u64));
+
+        assert_eq!(solution.min_amount_out(), &BigUint::from(995u64));
+        assert_eq!(solution.expected_amount_out(), &BigUint::from(1_000u64));
+        assert_eq!(solution.origin(), Some(&origin));
+    }
 }
