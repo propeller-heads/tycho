@@ -60,11 +60,8 @@ shows up as a failure.
     `ProtocolSim::apply_block` (number + 1, timestamp + `block_time_secs`). Their quotes move
     with time, so a full block's swaps execute in that next block's context
     (`simulate_swap_transaction_next_block`). Add a protocol to the first list when its state
-    implements `apply_block` on every chain and prices at the execution block
-    (`BlockContext::number`/`timestamp`). Add a chain and protocol pair to the second when only
-    that chain's components do. A state that prices at the observed block
-    (`BlockContext::observed_timestamp`, e.g. `spark_psm3`) stays out of both: it prices at the
-    update's block, where its swaps already execute
+    implements `apply_block` on every chain. Add a chain and protocol pair to the second when
+    only that chain's components do
   - `book_stream_processor.rs`: Handles the off-chain book feeds in one processor. RFQ and pAMM
     are selected and checked separately: `RfqSelection` (each RFQ venue whose credentials are
     set, off with `--disable-rfq`) and `PammSelection` (`--pamm`, `PammVenue`, off with
