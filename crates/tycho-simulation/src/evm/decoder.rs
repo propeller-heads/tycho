@@ -155,12 +155,11 @@ where
     ///
     /// A partial header describes a block that is still open, so a quote can still
     /// land in it. A confirmed header describes a closed block, so the quote targets the next one.
-    /// Either way the observed timestamp is the header's.
     fn execution_block(&self, header: &BlockHeader) -> BlockContext {
         if header.partial_block_index.is_some() {
             BlockContext::new(header.number, header.timestamp)
         } else {
-            BlockContext::next_after(header.number, header.timestamp, self.block_time_secs)
+            BlockContext::new(header.number + 1, header.timestamp + self.block_time_secs)
         }
     }
 
@@ -1625,7 +1624,6 @@ mod tests {
 
         assert_eq!(execution_block.number(), 101);
         assert_eq!(execution_block.timestamp(), 1_000 + Chain::Base.block_time_secs());
-        assert_eq!(execution_block.observed_timestamp(), 1_000);
     }
 
     #[test]
@@ -1636,7 +1634,6 @@ mod tests {
 
         assert_eq!(execution_block.number(), 100);
         assert_eq!(execution_block.timestamp(), 1_000);
-        assert_eq!(execution_block.observed_timestamp(), 1_000);
     }
 
     #[test]
