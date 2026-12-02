@@ -62,8 +62,7 @@ impl PriceLevelStreamConfig {
 pub const DEFAULT_AUTO_DETECTED_GAS_COST: u64 = 335_000;
 
 /// The pAMMs known to be served by the Titan price level stream (as of 2026-12-02): FermiSwap,
-/// Kipseli, Metric, Bebop, TaurusFi, Tempest, Goliath, Stelaxis, ElZorro, Wilbrr, and a venue
-/// without a public name.
+/// Kipseli, Metric, Bebop, TaurusFi, Tempest, Goliath, Stelaxis, ElZorro, Wilbrr, and Jolt.
 ///
 /// Registered on a builder via
 /// [`with_known_pamms`](super::stream::PriceLevelStreamBuilder::with_known_pamms), so their
@@ -124,15 +123,12 @@ pub fn default_served_pamms() -> Vec<PriceLevelStreamConfig> {
         // overhead (2026-12-01, all storage cold): ~117k-157k, p50 ~134k. Traced fills, whose
         // senders warm storage first, cost less: p50 ~59k, max ~99k over 24 transactions.
         ("wilbrr", "0x5f4ae506d1ae7531544d7f6c6548ad598176c685", 140_000u64),
-        // A venue without a public name, named by its address as auto-detection names it. Gas
-        // over 276 traced swap calls on the implementation live since 2026-11-26 (blocks
-        // 26,500,287-26,526,966): p50 ~124k, p90 ~160k, max ~194k. The integration test measures
-        // ~190k, all storage cold.
-        (
-            "0xc72f21e158b62658fdcb745d786a43a205030f3c",
-            "0xc72f21e158b62658fdcb745d786a43a205030f3c",
-            200_000u64,
-        ),
+        // The Jolt router, which the stream keys its books by: an ERC-1967 proxy that emits the
+        // pAMM swap event. Titan's venue docs do not list it; its public quote stream names the
+        // maker at this address Jolt. Gas over 276 traced swap calls on the implementation live
+        // since 2026-11-26 (blocks 26,500,287-26,526,966): p50 ~124k, p90 ~160k, max ~194k. The
+        // integration test measures ~190k, all storage cold.
+        ("jolt", "0xc72f21e158b62658fdcb745d786a43a205030f3c", 200_000u64),
     ];
     pamms
         .into_iter()

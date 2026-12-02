@@ -2313,9 +2313,8 @@ const FEED_STALLED_SELECTOR: &str = "9a0423af";
 const VENUE_FRESHNESS_ERRORS: &[(&str, &str, &str)] = &[
     // Stelaxis's oracle reverts `StaleBook()` when the registry reverts `StaleUpdate()`.
     ("stelaxis", "StaleBook", "9c3d724b"),
-    // The venue without a public name reverts `Inactive()` when its `isActive` check finds the
-    // registry's lane stale.
-    ("0xc72f21e158b62658fdcb745d786a43a205030f3c", "Inactive", "2e8acb0d"),
+    // Jolt reverts `Inactive()` when its `isActive` check finds the registry's lane stale.
+    ("jolt", "Inactive", "2e8acb0d"),
     // Wilbrr reverts `InactivePair(address,address)` in any block its executor has not posted
     // the pair's levels in: each update records its block number and `isActive` holds for that
     // block only.
@@ -2607,10 +2606,7 @@ mod tests {
     #[case::feed_stalled_name("metric", "execution reverted: FeedStalled()")]
     #[case::stale_book_bare_selector("stelaxis", "execution reverted: 0x9c3d724b")]
     #[case::stale_book_name("stelaxis", "execution reverted: StaleBook()")]
-    #[case::inactive_bare_selector(
-        "0xc72f21e158b62658fdcb745d786a43a205030f3c",
-        "execution reverted: 0x2e8acb0d"
-    )]
+    #[case::inactive_bare_selector("jolt", "execution reverted: 0x2e8acb0d")]
     #[case::inactive_pair_bare_selector("wilbrr", "execution reverted: 0xb830c139")]
     #[case::inactive_pair_name(
         "wilbrr",
@@ -2628,10 +2624,7 @@ mod tests {
     #[case::feed_stalled_on_non_metric_pamm("fermiswap", "execution reverted: FeedStalled()")]
     #[case::stale_book_on_another_pamm("goliath", "execution reverted: 0x9c3d724b")]
     #[case::inactive_on_another_pamm("stelaxis", "execution reverted: Inactive()")]
-    #[case::inactive_pair_on_another_pamm(
-        "0xc72f21e158b62658fdcb745d786a43a205030f3c",
-        "0xb830c139"
-    )]
+    #[case::inactive_pair_on_another_pamm("jolt", "0xb830c139")]
     fn other_reverts_stay_real_failures(#[case] pamm: &str, #[case] reason: &str) {
         assert!(!is_oracle_stale_revert(pamm, reason));
     }
