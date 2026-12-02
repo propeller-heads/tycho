@@ -21,8 +21,7 @@ impl TryFromWithBlock<ComponentWithState, BlockHeader> for SparkPsm3State {
     /// (unsigned big-endian), the 20-byte `pocket` and the unsigned big-endian
     /// `usdc_pocket_allowance`, which the state ignores while the pocket is the PSM, and it carries
     /// a balance for each token.
-    /// The state prices at `block`'s timestamp until `apply_block` moves it to a later observed
-    /// block.
+    /// The state prices at `block`'s timestamp until `apply_block` passes it an execution block.
     ///
     /// # Errors
     /// `MissingAttribute` for an absent attribute; `ValueError` for an id that is not a lowercase

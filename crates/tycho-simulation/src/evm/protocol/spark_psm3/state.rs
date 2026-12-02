@@ -3,41 +3,53 @@
 //! # Pricing moment
 //!
 //! The PSM prices every leg with sUSDS at the oracle's conversion rate, which grows every second
-//! between oracle updates. The state prices at the observed timestamp: that of the latest block
-//! header the decoder has seen ([`BlockContext::observed_timestamp`]), not that of the projected
-//! execution block. The next block keeps the observed block's second in 80% of Base blocks
-//! (62719000-62720000) and 69% of Arbitrum blocks (527849000-527850000), while the decoder projects
-//! a whole second ahead.
+//! between oracle updates. Like other states, the state prices at the timestamp of the execution
+//! block that `apply_block` passes ([`BlockContext::timestamp`]). For a confirmed header that is
+//! the decoder's projection: the header's timestamp plus the chain's `block_time_secs`, one second
+//! on Base and Arbitrum. Most trades land a second before it: the next block keeps the observed
+//! header's second in 80% of Base blocks (62719000-62720000) and 69% of Arbitrum blocks
+//! (527849000-527850000).
 //!
 //! # Limits
 //!
 //! `get_limits` reports an input whose swap pays at most what the PSM can pay out of the token out,
-//! and so does not revert, whether it lands at the observed timestamp or one second later. What
-//! the PSM can pay out is the custodian's balance and, for USDC while the pocket is not the PSM,
-//! at most the pocket's allowance to the PSM. The rate only rises between oracle updates, so each
-//! limit is the exact bound on the input at the second whose rate pays the most for it:
-//! - into sUSDS (USDC -> sUSDS, USDS -> sUSDS), where a lower rate pays more, the observed
-//!   timestamp;
-//! - out of sUSDS (sUSDS -> USDC, sUSDS -> USDS), where a higher rate pays more, one second later.
-//!   That limit does not revert at the observed timestamp either, and is `ssr - 1` of the input
-//!   below the bound there;
+//! and so does not revert, whether it lands at the projected timestamp or a second either side of
+//! it. What the PSM can pay out is the custodian's balance and, for USDC while the pocket is not
+//! the PSM, at most the pocket's allowance to the PSM. The rate only rises between oracle updates,
+//! so each limit is the exact bound on the input at the neighbouring second whose rate pays the
+//! most for it:
+//! - into sUSDS (USDC -> sUSDS, USDS -> sUSDS), where a lower rate pays more, one second before the
+//!   projected timestamp: the observed header's second for a confirmed header. It is never taken
+//!   before the oracle's `rho`, where the oracle reverts and which the state has already seen;
+//! - out of sUSDS (sUSDS -> USDC, sUSDS -> USDS), where a higher rate pays more, one second after
+//!   it. That limit is `ssr - 1` of the input below the bound at the projected timestamp, and gives
+//!   up two seconds of rate growth, `2 * (ssr - 1)`, at the observed header's second, where most
+//!   trades land;
 //! - USDC <-> USDS does not use the rate: its limit is the exact bound.
+//!
+//! `get_amount_out` quotes at the projected timestamp, and refuses an input that would not settle
+//! there or a second before it. Into sUSDS it thus refuses every input past the limit, which is the
+//! exact boundary of its quotes; out of sUSDS it quotes up to the bound at the projected timestamp,
+//! above the limit.
 //!
 //! # Known gaps
 //!
 //! The figures on block shares assume the trade lands in the block after the observed one; a
 //! trade included later lands later still.
-//! - The state cannot know which second a trade lands in. When it lands in the next one (20% of
-//!   Base blocks and 31% of Arbitrum blocks in the ranges of `# Pricing moment`), the rate has
-//!   grown by `ssr - 1` (1.18e-9 at the `ssr` both chains carry at Base 62720000 and Arbitrum
-//!   527850000; 2.0e-9 and 1.4e-9 in the Base test range). X -> sUSDS quotes then overstate the
-//!   output by up to that fraction, and sUSDS -> X quotes understate it by as much.
-//! - For the same reason the sUSDS -> USDC and sUSDS -> USDS limits are conservative (see `#
+//! - The state cannot know which second a trade lands in. When it lands in the observed header's
+//!   second (80% of Base blocks and 69% of Arbitrum blocks in the ranges of `# Pricing moment`),
+//!   the rate is `ssr - 1` per second lower than the state prices at (1.18e-9 at the `ssr` both
+//!   chains carry at Base 62720000 and Arbitrum 527850000; 2.0e-9 and 1.4e-9 in the Base test
+//!   range). X -> sUSDS quotes then understate the output by up to that fraction, and sUSDS -> X
+//!   quotes overstate it by as much.
+//! - For the same reason every limit with sUSDS is conservative at the projected timestamp, and the
+//!   sUSDS -> USDC and sUSDS -> USDS limits by two seconds of growth at the observed one (see `#
 //!   Limits`).
-//! - An out-of-sUSDS trade at the limit that lands two or more seconds after the observed block
-//!   pays more than the limit allows for and can revert. 2 of the Arbitrum blocks
-//!   527849000-527850000 came two seconds after their parent; none of the Base ones did, though
-//!   Base made 2-second blocks at its test range (28017700-28017950).
+//! - An out-of-sUSDS trade at the limit that lands two or more seconds after the projected
+//!   timestamp, three after the observed header, pays more than the limit allows for and can
+//!   revert. 2 of the Arbitrum blocks 527849000-527850000 came two seconds after their parent,
+//!   within the limit; none of the Base ones did, though Base made 2-second blocks at its test
+//!   range (28017700-28017950).
 //! - An oracle update (`setSUSDSData`) can step the rate down, below the extrapolation the state
 //!   prices at, so a trade at an into-sUSDS limit taken in the block before an update can pay more
 //!   sUSDS than the PSM holds after it. USDS -> sUSDS at the limit of Arbitrum 525356441 pays 102
@@ -446,7 +458,7 @@ pub(super) fn decode_balance(token: &Bytes, balance: &Bytes) -> Result<U256, Str
 ///
 /// USDC and USDS trade 1:1 after decimal rescaling. Legs with sUSDS trade at the oracle's
 /// conversion rate. The oracle extrapolates that rate from its `SUSDSData` to the block
-/// timestamp, and the state prices at the observed timestamp (see the module documentation).
+/// timestamp, and the state prices at the execution block's (see the module documentation).
 /// What the PSM can pay out of the token out bounds every direction: the custodian's balance, and
 /// while the pocket is not the PSM, for USDC, also the pocket's allowance to the PSM, since the PSM
 /// then pays USDC with `transferFrom(pocket)`.
@@ -460,9 +472,9 @@ pub struct SparkPsm3State {
     usds: Holding,
     susds: Holding,
     oracle: SusdsData,
-    /// Unix timestamp of the observed block: the block the state was decoded at, then each
-    /// block `apply_block` observes. The rate grows every second, so this tracks the chain head.
-    observed_timestamp: u64,
+    /// Unix timestamp the state prices at: the decoded block's, then that of each execution block
+    /// `apply_block` passes. The rate grows every second, so this tracks the chain head.
+    timestamp: u64,
 }
 
 /// The custodian of the PSM's USDC, `PSM3.pocket`, and how the PSM pays USDC out of it
@@ -551,8 +563,8 @@ pub struct PsmHoldings {
 impl SparkPsm3State {
     /// Builds the state of the PSM at `psm` from its tokens and their custodians' balances.
     /// `usdc_pocket_allowance` is USDC `allowance(pocket, PSM)`, which the state ignores while
-    /// `pocket` is `psm`. `observed_timestamp` is the timestamp of the block the state is decoded
-    /// at, which it prices at until `apply_block` observes a later one.
+    /// `pocket` is `psm`. `timestamp` is the timestamp of the block the state is decoded at, which
+    /// it prices at until `apply_block` passes another.
     ///
     /// # Errors
     /// `InvalidSnapshotError::ValueError` when a token's `10 ** decimals` does not fit 256 bits.
@@ -562,7 +574,7 @@ impl SparkPsm3State {
         usdc_pocket_allowance: U256,
         holdings: PsmHoldings,
         oracle: SusdsData,
-        observed_timestamp: u64,
+        timestamp: u64,
     ) -> Result<Self, InvalidSnapshotError> {
         let holding = |(token, balance)| {
             Holding::try_from(TokenBalance { token, balance })
@@ -575,7 +587,7 @@ impl SparkPsm3State {
             usds: holding(holdings.usds)?,
             susds: holding(holdings.susds)?,
             oracle,
-            observed_timestamp,
+            timestamp,
         })
     }
 
@@ -630,9 +642,9 @@ impl SparkPsm3State {
         }
     }
 
-    /// The conversion of `direction` at the observed timestamp.
+    /// The conversion of `direction` at the state's timestamp.
     fn conversion(&self, direction: Direction) -> Result<Conversion, SimulationError> {
-        self.conversion_at(direction, self.observed_timestamp)
+        self.conversion_at(direction, self.timestamp)
     }
 
     /// The conversion of `direction` at `timestamp`, reading the oracle only for a leg with sUSDS.
@@ -663,30 +675,40 @@ impl SparkPsm3State {
     }
 
     /// The limit of `direction` (see `# Limits` in the module documentation) and its conversion at
-    /// the observed timestamp. Out of sUSDS the limit is the bound on the input a second after the
-    /// observed block, whose rate pays more.
+    /// the state's timestamp. The limit is the bound on the input at the neighbouring second whose
+    /// rate pays more: into sUSDS the second before the state's timestamp, but not before the
+    /// oracle's `rho`; out of sUSDS the second after it.
     ///
     /// # Errors
-    /// A `FatalError` for an observed timestamp with no next second, `u64::MAX`; the errors of
-    /// [`Self::conversion_at`].
+    /// A `FatalError` for a timestamp with no previous second, `0`, into sUSDS, or with no next
+    /// second, `u64::MAX`, out of sUSDS; the errors of [`Self::conversion_at`].
     fn limit(&self, direction: Direction) -> Result<(U256, Conversion), SimulationError> {
-        let observed = self.conversion(direction)?;
-        let worst = match observed {
+        let current = self.conversion(direction)?;
+        let no_second = |which: &str| {
+            SimulationError::FatalError(format!(
+                "timestamp {} has no {which} second",
+                self.timestamp
+            ))
+        };
+        let worst = match current {
+            Conversion::ToSusds(_) => {
+                let previous_second = self
+                    .timestamp
+                    .checked_sub(1)
+                    .ok_or_else(|| no_second("previous"))?;
+                // The oracle reverts before `rho`, and the state has seen the update at `rho`.
+                self.conversion_at(direction, previous_second.max(self.oracle.rho))?
+            }
             Conversion::FromSusds(_) => {
                 let next_second = self
-                    .observed_timestamp
+                    .timestamp
                     .checked_add(1)
-                    .ok_or_else(|| {
-                        SimulationError::FatalError(format!(
-                            "observed timestamp {} has no next second",
-                            self.observed_timestamp
-                        ))
-                    })?;
+                    .ok_or_else(|| no_second("next"))?;
                 self.conversion_at(direction, next_second)?
             }
-            Conversion::OneToOne | Conversion::ToSusds(_) => observed,
+            Conversion::OneToOne => current,
         };
-        Ok((self.payout_bound_in(direction, worst)?, observed))
+        Ok((self.payout_bound_in(direction, worst)?, current))
     }
 
     /// The largest input whose quote at `conversion` pays at most [`Self::payout_bound`] of the
@@ -810,14 +832,15 @@ impl ProtocolSim for SparkPsm3State {
         self.conversion(direction)?.price()
     }
 
-    /// The output `PSM3.swapExactIn` pays for `amount_in` at the observed timestamp, with the
+    /// The output `PSM3.swapExactIn` pays for `amount_in` at the state's timestamp, with the
     /// state after the swap.
     ///
     /// # Errors
     /// `InvalidInput` for a token the PSM does not hold, the same token twice or a zero input; a
     /// `RecoverableError` for an input paying more than the PSM can pay out of the token out (the
-    /// custodian's balance and, for USDC from an external pocket, its allowance to the PSM), an
-    /// oracle revert or a zero rate.
+    /// custodian's balance and, for USDC from an external pocket, its allowance to the PSM) at the
+    /// state's timestamp or a second before it (into sUSDS, past the limit), an oracle revert or a
+    /// zero rate; a `FatalError` into sUSDS at a timestamp of `0`.
     fn get_amount_out(
         &self,
         amount_in: BigUint,
@@ -832,11 +855,18 @@ impl ProtocolSim for SparkPsm3State {
             ));
         }
         let conversion = self.conversion(direction)?;
-        let max_amount_in = self.payout_bound_in(direction, conversion)?;
+        // The largest input that settles both at the state's timestamp and a second before it,
+        // where most trades land: into sUSDS, where the earlier second pays more, the limit.
+        let max_amount_in = match conversion {
+            Conversion::ToSusds(_) => self.limit(direction)?.0,
+            Conversion::OneToOne | Conversion::FromSusds(_) => {
+                self.payout_bound_in(direction, conversion)?
+            }
+        };
         if amount_in > u256_to_biguint(max_amount_in) {
             return Err(SimulationError::RecoverableError(format!(
                 "amount in {amount_in} exceeds {max_amount_in}, the largest input paying at most \
-                 {} {}, what the PSM can pay out",
+                 {} {}, what the PSM can pay out, at the state's timestamp and a second before it",
                 self.payout_bound(direction.asset_out()),
                 token_out.symbol,
             )));
@@ -858,16 +888,16 @@ impl ProtocolSim for SparkPsm3State {
     ///
     /// That bound is an upper bound on the output, which the limit input may fall short of by
     /// dust. The PSM floors each output, so no input pays exactly the bound when the output is
-    /// quantised (USDC -> sUSDS pays multiples of 1e12 wei). Out of sUSDS, the limit is priced a
-    /// second after the observed block, so the state's own quote at the limit falls short of the
-    /// bound by up to `ssr - 1` of the output. The bound is what limits the venue; the dust below
-    /// it is not reachable capacity.
+    /// quantised (USDC -> sUSDS pays multiples of 1e12 wei). With sUSDS, the limit is priced a
+    /// second either side of the state's timestamp, so the state's own quote at the limit falls
+    /// short of the bound by up to `ssr - 1` of the output. The bound is what limits the venue; the
+    /// dust below it is not reachable capacity.
     ///
     /// # Errors
     /// `InvalidInput` for a token the PSM does not hold or the same token twice; a
     /// `RecoverableError` when the oracle reverts or its rate is zero; a `FatalError` when the
-    /// observed timestamp is
-    /// `u64::MAX`, which leaves no later second to price the limit at.
+    /// state's timestamp leaves no neighbouring second to price the limit at: `0` into sUSDS,
+    /// `u64::MAX` out of it.
     fn get_limits(
         &self,
         sell_token: Bytes,
@@ -943,8 +973,8 @@ impl ProtocolSim for SparkPsm3State {
     /// non-finite tolerance, `min_amount_in` above `max_amount_in`, a token the PSM does not hold
     /// or the same token twice; a `RecoverableError` when the oracle's rate cannot be computed.
     ///
-    /// - `TradeLimitPrice`: a `FatalError` when the observed timestamp leaves no later second to
-    ///   price the limit at, and the arithmetic errors of the quote.
+    /// - `TradeLimitPrice`: a `FatalError` when the state's timestamp leaves no neighbouring second
+    ///   to price the limit at, and the arithmetic errors of the quote.
     /// - `PoolTargetPrice`: the errors of converting the target price, and `InvalidInput` for a
     ///   target outside the tolerance of the pool's price.
     fn query_pool_swap(&self, params: &QueryPoolSwapParams) -> Result<PoolSwap, SimulationError> {
@@ -1001,19 +1031,19 @@ impl ProtocolSim for SparkPsm3State {
         other.as_any().downcast_ref::<Self>() == Some(self)
     }
 
-    /// Moves the state to the observed block's timestamp, not to the projected execution block's
-    /// (see the module documentation). Returns whether the conversion rate changed, which it does
-    /// every second while `ssr` is above one ray.
+    /// Moves the state to the execution block's timestamp, for a confirmed header the decoder's
+    /// projection (see the module documentation). Returns whether the conversion rate changed,
+    /// which it does every second while `ssr` is above one ray.
     fn apply_block(&mut self, block: &BlockContext) -> bool {
-        let timestamp = block.observed_timestamp();
-        if timestamp == self.observed_timestamp {
+        let timestamp = block.timestamp();
+        if timestamp == self.timestamp {
             return false;
         }
         let before = self
             .oracle
-            .conversion_rate(self.observed_timestamp)
+            .conversion_rate(self.timestamp)
             .ok();
-        self.observed_timestamp = timestamp;
+        self.timestamp = timestamp;
         before !=
             self.oracle
                 .conversion_rate(timestamp)
@@ -1373,16 +1403,17 @@ mod tests {
     }
 
     /// The custodian's exact bound and the `get_limits` input at the pinned blocks, every value
-    /// `previewSwapExactIn` at Base 62720000 and 62720005 (a second later) or Arbitrum 527850000
-    /// and 527850002:
-    /// - `exact_in` is the exact bound at the observed timestamp: it pays `out_at_exact`, within
-    ///   the balance, and one unit more pays `out_past_exact`, above it;
-    /// - `limit` is `get_limits`' input and what it pays at the observed timestamp, given only out
-    ///   of sUSDS, where it is the exact bound a second later; elsewhere it is `exact_in`;
-    /// - `out_later` is what the limit pays a second later, within the balance.
+    /// `previewSwapExactIn` at Base 62720000, 62719996 (a second earlier) and 62720005 (a second
+    /// later) or Arbitrum 527850000, 527849996 and 527850002:
+    /// - `exact_in` is the exact bound at the state's timestamp: it pays `out_at_exact`, within the
+    ///   balance, and one unit more pays `out_past_exact`, above it;
+    /// - `limit` is `get_limits`' input and what it pays at the state's timestamp, given only with
+    ///   sUSDS, where it is the exact bound a second earlier (into sUSDS) or later (out of sUSDS);
+    ///   elsewhere it is `exact_in`;
+    /// - `out_at_worst` is what the limit pays at that second, within the balance.
     ///
-    /// Out of sUSDS one unit past the limit still pays at most the balance at the observed
-    /// timestamp (`under_cap`), but not a second later.
+    /// With sUSDS one unit past the limit still pays at most the balance at the state's timestamp,
+    /// but not at that second. Into sUSDS `get_amount_out` refuses it; out of sUSDS it quotes it.
     #[rstest]
     #[case::base_usdc_to_usds(
         Deployment::Base,
@@ -1408,8 +1439,8 @@ mod tests {
         "4052904667077",
         "3626009143756000000000000",
         "3626009143757000000000000",
-        None,
-        "3626009139468000000000000"
+        Some(("4052904662284", "3626009139468000000000000")),
+        "3626009143756000000000000"
     )]
     #[case::base_susds_to_usdc(
         Deployment::Base,
@@ -1426,8 +1457,8 @@ mod tests {
         "4052904667077180002153373",
         "3626009143756592620727718",
         "3626009143756592620727719",
-        None,
-        "3626009139468323454560310"
+        Some(("4052904662284046441757216", "3626009139468323454560309")),
+        "3626009143756592620727718"
     )]
     #[case::base_susds_to_usds(
         Deployment::Base,
@@ -1462,8 +1493,8 @@ mod tests {
         "80717110760589",
         "72215124873980000000000000",
         "72215124873981000000000000",
-        None,
-        "72215124788576000000000000"
+        Some(("80717110665129", "72215124788575000000000000")),
+        "72215124873980000000000000"
     )]
     #[case::arbitrum_susds_to_usdc(
         Deployment::Arbitrum,
@@ -1480,8 +1511,8 @@ mod tests {
         "80717110760589035178179917",
         "72215124873980773557486661",
         "72215124873980773557486662",
-        None,
-        "72215124788576164509206524"
+        Some(("80717110665129624146978996", "72215124788576164509206524")),
+        "72215124873980773557486661"
     )]
     #[case::arbitrum_susds_to_usds(
         Deployment::Arbitrum,
@@ -1492,16 +1523,17 @@ mod tests {
         Some(("21875943960761792141760", "24451428904327154827589")),
         "24451428933244431261850"
     )]
-    fn test_limits_are_exact_bounds_that_hold_a_second_later(
+    fn test_limits_are_exact_bounds_that_hold_a_second_either_side(
         #[case] deployment: Deployment,
         #[case] pair_name: &str,
         #[case] exact_in: &str,
         #[case] out_at_exact: &str,
         #[case] out_past_exact: &str,
         #[case] limit: Option<(&str, &str)>,
-        #[case] out_later: &str,
+        #[case] out_at_worst: &str,
     ) {
         let state = pinned(deployment);
+        let earlier = a_second_earlier(&state);
         let later = a_second_later(&state);
         let (token_in, token_out) = pair(&state, pair_name);
         let direction = direction_of(&state, pair_name);
@@ -1520,7 +1552,12 @@ mod tests {
                 .unwrap(),
             exact_in
         );
-        assert_eq!(amount_out(&state, pair_name, exact_in).unwrap(), u(out_at_exact));
+        assert_eq!(
+            state
+                .quote(direction, conversion, exact_in)
+                .unwrap(),
+            u(out_at_exact)
+        );
         let past_exact = exact_in + U256::from(1u8);
         assert_eq!(
             state
@@ -1538,21 +1575,57 @@ mod tests {
             .unwrap();
         assert_eq!((to_u256(&reported), to_u256(&reported_out)), (limit, balance_out));
         assert_eq!(amount_out(&state, pair_name, limit).unwrap(), out_now);
-        assert_eq!(amount_out(&later, pair_name, limit).unwrap(), u(out_later));
-        assert!(out_now <= balance_out && u(out_later) <= balance_out);
-        if matches!(conversion, Conversion::FromSusds(_)) {
-            let past = limit + U256::from(1u8);
-            assert!(amount_out(&state, pair_name, past).unwrap() <= balance_out, "{pair_name}");
-            assert!(refused(amount_out(&later, pair_name, past)), "{pair_name}");
+        // What the PSM pays at `at`'s second, which `get_amount_out` there may refuse.
+        let pays = |at: &SparkPsm3State, amount_in: U256| {
+            at.quote(direction, at.conversion(direction).unwrap(), amount_in)
+                .unwrap()
+        };
+        let worst = match conversion {
+            Conversion::ToSusds(_) => &earlier,
+            Conversion::FromSusds(_) => &later,
+            Conversion::OneToOne => &state,
+        };
+        assert_eq!(pays(worst, limit), u(out_at_worst));
+        assert!(out_now <= balance_out && u(out_at_worst) <= balance_out);
+        for at in [&earlier, &later] {
+            assert!(pays(at, limit) <= balance_out, "{pair_name}");
+        }
+        let past = limit + U256::from(1u8);
+        assert!(pays(worst, past) > balance_out, "{pair_name}");
+        match conversion {
+            // `get_amount_out` refuses past the limit, which pays more than the PSM holds a
+            // second earlier, though not at the state's timestamp.
+            Conversion::ToSusds(_) => {
+                assert!(pays(&state, past) <= balance_out, "{pair_name}");
+                assert!(refused(amount_out(&state, pair_name, past)), "{pair_name}");
+            }
+            // One unit past the limit still quotes, within the balance at the state's
+            // timestamp (`under_cap`), but not a second later.
+            Conversion::FromSusds(_) => {
+                assert!(amount_out(&state, pair_name, past).unwrap() <= balance_out, "{pair_name}");
+                assert!(refused(amount_out(&later, pair_name, past)), "{pair_name}");
+            }
+            Conversion::OneToOne => {
+                assert!(refused(amount_out(&state, pair_name, past)), "{pair_name}")
+            }
         }
     }
 
-    /// The state one second after `state`, as the next confirmed block would observe it.
+    /// The state one second after `state`, as the decoder projects the next confirmed block.
     fn a_second_later(state: &SparkPsm3State) -> SparkPsm3State {
-        let mut later = state.clone();
-        let timestamp = state.observed_timestamp + 1;
-        later.apply_block(&BlockContext::new(1, timestamp));
-        later
+        at_timestamp(state, state.timestamp + 1)
+    }
+
+    /// The state one second before `state`, but not before the oracle's `rho`: where a trade
+    /// lands in the observed header's second, and where an into-sUSDS limit is priced.
+    fn a_second_earlier(state: &SparkPsm3State) -> SparkPsm3State {
+        at_timestamp(state, (state.timestamp - 1).max(state.oracle.rho))
+    }
+
+    fn at_timestamp(state: &SparkPsm3State, timestamp: u64) -> SparkPsm3State {
+        let mut moved = state.clone();
+        moved.apply_block(&BlockContext::new(1, timestamp));
+        moved
     }
 
     /// SplitMix64, for reproducible random states.
@@ -1586,9 +1659,9 @@ mod tests {
     /// with a random allowance, in every direction: the quote at the exact bound pays at most what
     /// the PSM can pay out, the quote one unit past it pays more, `get_amount_out` agrees on both
     /// sides, and the smallest input paying the at-bound output pays exactly it. `get_limits`
-    /// reports that payout bound and the exact bound on the input at the second whose rate pays
-    /// the most, whose quote pays at most the payout bound at the observed timestamp and a second
-    /// later.
+    /// reports that payout bound and the exact bound on the input at the neighbouring second whose
+    /// rate pays the most, whose quote pays at most the payout bound at the state's timestamp and
+    /// a second either side of it.
     #[test]
     fn test_limits_bound_quotes_exactly_on_random_states() {
         let mut rng = SplitMix(7);
@@ -1615,6 +1688,7 @@ mod tests {
                     allowance: rng.below_bits(48),
                 };
             }
+            let earlier = a_second_earlier(&state);
             let later = a_second_later(&state);
             for pair_name in pair_names {
                 let (token_in, token_out) = pair(&state, pair_name);
@@ -1639,10 +1713,13 @@ mod tests {
                 let max_in = state
                     .payout_bound_in(direction, conversion)
                     .unwrap();
-                // The limit is the exact bound at the second whose rate pays the most: the
-                // quote there pays at most the balance, and one unit more pays past it.
-                let exact_at =
-                    if matches!(conversion, Conversion::FromSusds(_)) { &later } else { &state };
+                // The limit is the exact bound at the neighbouring second whose rate pays the
+                // most: the quote there pays at most the balance, and one unit more pays past it.
+                let exact_at = match conversion {
+                    Conversion::ToSusds(_) => &earlier,
+                    Conversion::FromSusds(_) => &later,
+                    Conversion::OneToOne => &state,
+                };
                 let exact_conversion = exact_at.conversion(direction).unwrap();
                 assert!(
                     exact_at
@@ -1651,7 +1728,7 @@ mod tests {
                         max_out,
                     "{pair_name}"
                 );
-                for at in [&state, &later] {
+                for at in [&earlier, &state, &later] {
                     let conversion = at.conversion(direction).unwrap();
                     assert!(
                         at.quote(direction, conversion, limit)
@@ -1672,10 +1749,15 @@ mod tests {
                         max_out,
                     "{pair_name}"
                 );
-                if !max_in.is_zero() {
-                    assert!(amount_out(&state, pair_name, max_in).is_ok(), "{pair_name}");
+                // `get_amount_out` quotes up to the bound at the state's timestamp, but into sUSDS
+                // only up to the limit.
+                let max_quoted =
+                    if matches!(conversion, Conversion::ToSusds(_)) { limit } else { max_in };
+                if !max_quoted.is_zero() {
+                    assert!(amount_out(&state, pair_name, max_quoted).is_ok(), "{pair_name}");
                 }
-                assert!(amount_out(&state, pair_name, past).is_err(), "{pair_name}");
+                let past_quoted = max_quoted + U256::from(1u8);
+                assert!(amount_out(&state, pair_name, past_quoted).is_err(), "{pair_name}");
                 let min_in = state
                     .input_for(direction, conversion, out_at_max, InputBound::SmallestPayingAtLeast)
                     .unwrap();
@@ -1844,20 +1926,19 @@ mod tests {
     }
 
     #[test]
-    fn test_apply_block_prices_at_the_observed_timestamp() {
+    fn test_apply_block_prices_at_the_execution_block_timestamp() {
         let mut pinned_state = pinned(Deployment::Base);
         let sold = u("1000000000000000000000000");
         let quoted = u("1117731507670253161161207");
         assert_eq!(amount_out(&pinned_state, "sUSDS->USDS", sold).unwrap(), quoted);
-        // The decoder projects confirmed block 62720000 to the next block, a second later: the
-        // state stays at the observed block's timestamp.
-        let projected = BlockContext::next_after(62_720_000, BASE_PIN_TS, 1);
-        assert!(!pinned_state.apply_block(&projected));
+        // The same timestamp, as a partial block of the same second passes it, changes nothing.
+        assert!(!pinned_state.apply_block(&BlockContext::new(62_720_000, BASE_PIN_TS)));
         assert_eq!(amount_out(&pinned_state, "sUSDS->USDS", sold).unwrap(), quoted);
-        // The next confirmed block, a second later, moves it.
-        let next = BlockContext::next_after(62_720_001, BASE_PIN_TS + 1, 1);
-        assert!(pinned_state.apply_block(&next));
-        assert!(!pinned_state.apply_block(&next));
+        // The decoder projects confirmed block 62720000 to the next block, a second later: the
+        // state moves to it.
+        let projected = BlockContext::new(62_720_001, BASE_PIN_TS + 1);
+        assert!(pinned_state.apply_block(&projected));
+        assert!(!pinned_state.apply_block(&projected));
         assert_eq!(
             amount_out(&pinned_state, "sUSDS->USDS", sold).unwrap(),
             u("1117731508992128913823807")
@@ -2402,7 +2483,7 @@ mod tests {
     /// Out of sUSDS the limit reads the next second's rate, which a timestamp of `u64::MAX` has
     /// not got.
     #[test]
-    fn test_an_observed_timestamp_without_a_next_second_has_no_limit_out_of_susds() {
+    fn test_a_timestamp_without_a_next_second_has_no_limit_out_of_susds() {
         let flat = SusdsData { ssr: 10u128.pow(27), ..BASE_PIN };
         let state = psm_state(Deployment::Base, flat, u64::MAX, deep());
         let (susds, usds) = pair(&state, "sUSDS->USDS");
@@ -2420,6 +2501,44 @@ mod tests {
                 BigUint::from(10u8).pow(30)
             )
         );
+    }
+
+    /// Into sUSDS the limit reads the previous second's rate, which a timestamp of `0` has not
+    /// got.
+    #[test]
+    fn test_a_timestamp_without_a_previous_second_has_no_limit_into_susds() {
+        let flat = SusdsData { ssr: 10u128.pow(27), rho: 0, ..BASE_PIN };
+        let state = psm_state(Deployment::Base, flat, 0, deep());
+        let (usds, susds) = pair(&state, "USDS->sUSDS");
+        assert!(matches!(
+            state.get_limits(usds.address.clone(), susds.address.clone()),
+            Err(SimulationError::FatalError(ref message)) if message.contains("no previous second")
+        ));
+        assert!(state
+            .get_limits(susds.address, usds.address)
+            .is_ok());
+    }
+
+    /// At the oracle's `rho` the into-sUSDS limit is the exact bound at `rho` itself: the oracle
+    /// reverts a second earlier, and no trade lands before an update the state has seen.
+    #[test]
+    fn test_an_into_susds_limit_is_not_priced_before_rho() {
+        let state = psm_state(Deployment::Base, BASE_PIN, BASE_PIN.rho, deep());
+        for pair_name in ["USDC->sUSDS", "USDS->sUSDS"] {
+            let (token_in, token_out) = pair(&state, pair_name);
+            let direction = direction_of(&state, pair_name);
+            let conversion = state.conversion(direction).unwrap();
+            let (limit, _) = state
+                .get_limits(token_in.address, token_out.address)
+                .unwrap();
+            assert_eq!(
+                to_u256(&limit),
+                state
+                    .payout_bound_in(direction, conversion)
+                    .unwrap(),
+                "{pair_name}"
+            );
+        }
     }
 
     #[test]
@@ -2500,15 +2619,15 @@ mod tests {
 
     /// At the exact achievable price, `amount_out / amount_in` of the smallest input paying the
     /// at-limit output, `TradeLimitPrice` returns that input and output; one unit of the limit's
-    /// numerator higher, a zero swap. Out of sUSDS the at-limit input is the `get_limits` one, a
+    /// numerator higher, a zero swap. With sUSDS the at-limit input is the `get_limits` one, a
     /// second's growth below the exact bound. The values are `previewSwapExactIn` at Base
     /// 62720000: the input pays the output and the input less one pays less.
     #[rstest]
     #[case::usdc_to_usds("USDC->USDS", "1397174881735", "1397174881735000000000000")]
     #[case::usds_to_usdc("USDS->USDC", "999981318284000000000000", "999981318284")]
-    #[case::usdc_to_susds("USDC->sUSDS", "4052904667077", "3626009143756000000000000")]
+    #[case::usdc_to_susds("USDC->sUSDS", "4052904662284", "3626009139468000000000000")]
     #[case::susds_to_usdc("sUSDS->USDC", "894652526335518531717258", "999981317102")]
-    #[case::usds_to_susds("USDS->sUSDS", "4052904667077180002153373", "3626009143756592620727718")]
+    #[case::usds_to_susds("USDS->sUSDS", "4052904662284046441757215", "3626009139468323454560309")]
     #[case::susds_to_usds("sUSDS->USDS", "1250009389996648750500075", "1397174880082927677972562")]
     fn test_trade_limit_price_fills_at_the_exact_achievable_price(
         #[case] pair_name: &str,
