@@ -3682,7 +3682,7 @@ mod test {
     }
 
     #[rstest]
-    // state2 is on Starknet, state3 is deleted, unknown was never indexed.
+    // state2 is on Starknet, state3 is deleted, and unknown was never indexed.
     #[case::ethereum(
         Chain::Ethereum,
         &["state1", "state2", "state3", "unknown"],

@@ -1,7 +1,7 @@
 //! Admin endpoints that pause, unpause and list paused components on this indexer's chain.
 //!
-//! The endpoints only write the pause table. Each process's pause refresher re-reads the table, so
-//! a change reaches every process within one refresh interval.
+//! The endpoints write only the pause table. Each process's pause refresher re-reads the table, so
+//! every process sees a change within one refresh interval.
 
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
@@ -33,13 +33,13 @@ pub enum AdminError {
     #[error("Unknown protocol system: {0}")]
     UnknownProtocolSystem(String),
 
-    /// Components are indexed or paused under another protocol system: 409. A pause of an
-    /// indexed id would never apply, and a pause or unpause of a paused id would disagree with
-    /// its open pause about the system. Lists each id with the other system.
+    /// Some ids are indexed or paused under another protocol system: 409. A pause under the wrong
+    /// system never applies, and an unpause under the wrong system leaves the pause in place.
+    /// Lists each such id with its other system.
     #[error("Components are indexed or paused under another protocol system: {}", list_conflicts(.0))]
     ProtocolSystemConflict(Vec<(ComponentId, ProtocolSystem)>),
 
-    /// Reading or writing storage failed and nothing was changed: 500.
+    /// Reading or writing storage failed, and nothing changed: 500.
     #[error("Storage error: {0}")]
     Storage(#[from] StorageError),
 }
@@ -63,7 +63,7 @@ fn list_conflicts(conflicts: &[(ComponentId, ProtocolSystem)]) -> String {
         .join(", ")
 }
 
-/// Answers the admin pause endpoints for one chain.
+/// Handles the admin pause endpoints for one chain.
 pub struct AdminHandler<G> {
     gateway: G,
     chain: Chain,
@@ -74,17 +74,17 @@ impl<G> AdminHandler<G>
 where
     G: ProtocolGateway + ComponentPauseGateway,
 {
-    /// Creates a handler for `chain` that accepts requests for `protocol_systems`, the systems
-    /// this indexer runs.
+    /// Creates a handler for `chain` that accepts requests only for `protocol_systems`, the
+    /// systems this indexer runs.
     pub fn new(gateway: G, chain: Chain, protocol_systems: Vec<ProtocolSystem>) -> Self {
         Self { gateway, chain, protocol_systems: protocol_systems.into_iter().collect() }
     }
 
     /// Pauses the requested components, including ids that are not indexed yet.
     ///
-    /// The protocol system check reads storage before the write, so it is best-effort: when two
-    /// requests pause one id under different systems at the same time, both can pass it, and the
-    /// later one reports the id as already paused.
+    /// The protocol system check reads storage before the write, so it can race. When two
+    /// requests pause one id under different systems at the same time, both can pass the check.
+    /// The later one then reports the id as already paused.
     async fn pause_components(
         &self,
         request: &dto::PauseComponentsRequestBody,
@@ -129,9 +129,9 @@ where
 
     /// Unpauses the requested components that are paused under the protocol system.
     ///
-    /// An id paused under another system fails the request, because unpausing under the
-    /// requested system would leave that pause in effect. This check is best-effort in the same
-    /// way as the one in `pause_components`.
+    /// Fails if an id is paused under another system, because unpausing under the requested
+    /// system would leave that pause in place. This check can race like the one in
+    /// `pause_components`.
     async fn unpause_components(
         &self,
         request: &dto::UnpauseComponentsRequestBody,
@@ -157,7 +157,7 @@ where
         Ok(dto::UnpauseComponentsRequestResponse { unpaused, already_unpaused })
     }
 
-    /// Lists the pauses in effect, only of `params.protocol_system` when it is set.
+    /// Lists the pauses in effect. When `params.protocol_system` is set, lists only its pauses.
     async fn list_component_pauses(
         &self,
         params: &dto::ComponentPausesParams,
@@ -190,8 +190,8 @@ where
     }
 }
 
-/// Fails with `ProtocolSystemConflict` if any of `ids` is indexed, or has an open pause, under a
-/// protocol system other than `system`. `indexed_under` maps indexed ids to their system.
+/// Fails with `ProtocolSystemConflict` if any of `ids` is indexed or paused under a protocol
+/// system other than `system`. `indexed_under` maps each indexed id to its system.
 fn ensure_no_other_system_for_ids(
     system: &str,
     ids: &[&str],
@@ -215,7 +215,7 @@ fn ensure_no_other_system_for_ids(
     }
 }
 
-/// The requested ids without repeats, in request order. Returns `EmptyComponentIds` if `ids` is
+/// Returns `ids` without repeats, in request order. Fails with `EmptyComponentIds` if `ids` is
 /// empty.
 fn non_empty_unique_ids(ids: &[ComponentId]) -> Result<Vec<&str>, AdminError> {
     if ids.is_empty() {
@@ -229,7 +229,7 @@ fn non_empty_unique_ids(ids: &[ComponentId]) -> Result<Vec<&str>, AdminError> {
         .collect())
 }
 
-/// Splits `ids`, keeping their order, into those in `set` and the rest.
+/// Splits `ids` into those in `set` and the rest, keeping their order.
 fn partition_by_membership(
     ids: &[&str],
     set: &HashSet<ComponentId>,
@@ -239,8 +239,7 @@ fn partition_by_membership(
         .partition(|id| set.contains(id))
 }
 
-/// Logs a request whose body or query string does not parse, then answers it with the
-/// extractor's 400.
+/// Logs a request whose body or query string does not parse, then returns actix's 400 for it.
 fn log_rejected<E>(error: E, request: &HttpRequest) -> actix_web::Error
 where
     E: Display + Into<actix_web::Error>,
@@ -249,8 +248,8 @@ where
     error.into()
 }
 
-/// Registers the admin endpoints under `/{prefix}/admin`. Each request needs `api_key`, and
-/// `handler` answers it.
+/// Registers the admin endpoints under `/{prefix}/admin`, behind `api_key`. `handler` serves
+/// every request.
 pub fn register_admin_endpoints<G>(
     cfg: &mut web::ServiceConfig,
     prefix: &str,
@@ -381,7 +380,7 @@ mod test {
         }
     }
 
-    /// Answers component lookups with `indexed`, pairs of id and protocol system.
+    /// Makes component lookups return `indexed`, a list of id and protocol system pairs.
     fn expect_indexed(gw: &mut MockGateway, indexed: &'static [(&'static str, &'static str)]) {
         gw.expect_get_component_protocol_systems()
             .returning(move |_, _| {
@@ -444,7 +443,8 @@ mod test {
     async fn test_pause() {
         let mut gw = MockGateway::new();
         expect_indexed(&mut gw, &[("c1", SYSTEM), ("c2", SYSTEM)]);
-        // `c9` is paused under `OTHER_SYSTEM` but not requested, so it is no conflict.
+        // `c9` is paused under `OTHER_SYSTEM`, but the request does not name it, so it is no
+        // conflict.
         expect_pauses(&mut gw, vec![stored_pause(SYSTEM, "c2"), stored_pause(OTHER_SYSTEM, "c9")]);
         gw.expect_pause_components()
             .return_once(|_, _, _| Ok(vec!["c3".to_owned(), "c1".to_owned()]));

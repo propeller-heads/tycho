@@ -303,8 +303,8 @@ pub trait ProtocolGateway {
     /// - `ids` The external ids of the components.
     ///
     /// # Returns
-    /// The protocol system of each id that has a component on the chain. Ids with no component,
-    /// or whose component was deleted, are left out. Err if storage access failed.
+    /// The protocol system of each id that has a component on the chain. Leaves out ids with no
+    /// component and ids whose component was deleted. Err if storage access failed.
     async fn get_component_protocol_systems(
         &self,
         chain: &Chain,
@@ -554,7 +554,7 @@ pub trait ComponentPauseGateway {
 
     /// Ends admin pauses of components.
     ///
-    /// Ended pauses stay stored as history. Ids that are not paused under `system` are ignored.
+    /// Ended pauses stay in storage as history. Ids with no pause under `system` are skipped.
     ///
     /// # Parameters
     /// - `chain` The chain of the components.
@@ -563,8 +563,8 @@ pub trait ComponentPauseGateway {
     /// - `unpause` Who ended the pauses and why, stored on every pause this call ends.
     ///
     /// # Returns
-    /// The ids of the components whose pause this call ended. Err if the protocol system is
-    /// unknown or storage access failed.
+    /// The ids whose pause this call ended. Err if the protocol system is unknown or storage
+    /// access failed.
     async fn unpause_components(
         &self,
         chain: &Chain,

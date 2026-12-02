@@ -90,7 +90,7 @@ pub struct ServicesBuilder<G> {
     shutdown: Option<tokio::sync::watch::Receiver<bool>>,
     /// Notified whenever the set of paused components changes.
     pause_changes: watch::Receiver<()>,
-    /// The chain the admin endpoints act on, or `None` when they are not served.
+    /// The chain whose pauses the admin endpoints manage. `None` leaves the endpoints off.
     admin_chain: Option<Chain>,
 }
 
@@ -574,7 +574,7 @@ mod test {
             .port()
     }
 
-    /// Sends a `GET` without an API key to `path` on the local server at `port`, and returns the
+    /// Sends a `GET` without an API key to `path` on the local server at `port` and returns the
     /// response's status code.
     async fn status_of(port: u16, path: &str) -> u16 {
         let mut stream = TcpStream::connect(("127.0.0.1", port))

@@ -2162,7 +2162,7 @@ pub struct PauseComponentsRequestBody {
     pub component_ids: Vec<ComponentId>,
     /// Why the components are paused.
     pub reason: Option<String>,
-    /// Who asks for the pause: an operator, or the calling service.
+    /// Who asks for the pause, such as an operator or the calling service.
     pub actor: Option<String>,
     /// Link to evidence for the pause, such as a failing quote or an incident report.
     pub evidence_url: Option<String>,
@@ -2173,10 +2173,10 @@ pub struct PauseComponentsRequestBody {
 pub struct PauseComponentsRequestResponse {
     /// Ids this request paused.
     pub paused: Vec<ComponentId>,
-    /// Ids that were paused before this request; their existing pause is kept.
+    /// Ids paused before this request. Their existing pause stays unchanged.
     pub already_paused: Vec<ComponentId>,
-    /// Requested ids with no indexed component in the protocol system. Each is also in `paused`
-    /// or `already_paused`, and its pause applies once the component is indexed.
+    /// Requested ids with no indexed component in the protocol system. Each also appears in
+    /// `paused` or `already_paused`. Its pause applies once the component is indexed.
     pub not_indexed: Vec<ComponentId>,
 }
 
@@ -2188,7 +2188,7 @@ pub struct UnpauseComponentsRequestBody {
     pub protocol_system: String,
     /// Ids to unpause.
     pub component_ids: Vec<ComponentId>,
-    /// Who ends the pauses: an operator, or the calling service.
+    /// Who ends the pauses, such as an operator or the calling service.
     pub actor: Option<String>,
     /// Why the pauses end.
     pub reason: Option<String>,
@@ -2199,7 +2199,7 @@ pub struct UnpauseComponentsRequestBody {
 pub struct UnpauseComponentsRequestResponse {
     /// Ids whose pause this request ended.
     pub unpaused: Vec<ComponentId>,
-    /// Ids that were not paused under the protocol system.
+    /// Ids with no pause under the protocol system, which this request left unchanged.
     pub already_unpaused: Vec<ComponentId>,
 }
 
@@ -2207,7 +2207,7 @@ pub struct UnpauseComponentsRequestResponse {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ComponentPausesParams {
-    /// The protocol system to list pauses of, or every system when absent.
+    /// The protocol system whose pauses to list. When absent, the response lists every system's.
     pub protocol_system: Option<String>,
 }
 
@@ -2227,7 +2227,7 @@ pub struct ComponentPause {
     pub component_id: ComponentId,
     /// Why the component is paused.
     pub reason: Option<String>,
-    /// Who asked for the pause: an operator, or the calling service.
+    /// Who asked for the pause, such as an operator or the calling service.
     pub actor: Option<String>,
     /// Link to evidence for the pause, such as a failing quote or an incident report.
     pub evidence_url: Option<String>,
