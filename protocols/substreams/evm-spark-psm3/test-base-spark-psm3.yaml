@@ -1,0 +1,95 @@
+# Test-only manifest for integration_test_base_spark_psm3.tycho.yaml. Do not publish it.
+specVersion: v0.1.0
+package:
+  name: "base_spark_psm3_test"
+  version: v0.1.0
+  url: "https://github.com/propeller-heads/tycho/tree/main/protocols/substreams/evm-spark-psm3"
+  description: "Spark PSM3 on Base, anchored at the integration test range"
+
+network: base
+
+protobuf:
+  files:
+    - tycho/evm/v1/common.proto
+    - tycho/evm/v1/utils.proto
+  importPaths:
+    - ../../../proto/
+  excludePaths:
+    - google
+    - sf/substreams
+    - tycho
+
+binaries:
+  default:
+    type: wasm/rust-v1
+    file: ../target/wasm32-unknown-unknown/release/evm_spark_psm3.wasm
+
+modules:
+  - name: map_protocol_components
+    kind: map
+    initialBlock: &start_block 28017700
+    inputs:
+      - params: string
+      - source: sf.ethereum.type.v2.Block
+    output:
+      type: proto:tycho.evm.v1.BlockTransactionProtocolComponents
+
+  - name: store_pocket
+    kind: store
+    initialBlock: *start_block
+    updatePolicy: set
+    valueType: bytes
+    inputs:
+      - params: string
+      - source: sf.ethereum.type.v2.Block
+
+  - name: map_balance_deltas
+    kind: map
+    initialBlock: *start_block
+    inputs:
+      - params: string
+      - source: sf.ethereum.type.v2.Block
+      - store: store_pocket
+    output:
+      type: proto:tycho.evm.v1.BlockBalanceDeltas
+
+  - name: map_absolute_balances
+    kind: map
+    initialBlock: *start_block
+    inputs:
+      - params: string
+      - source: sf.ethereum.type.v2.Block
+    output:
+      type: proto:tycho.evm.v1.BlockBalanceDeltas
+
+  - name: store_component_balances
+    kind: store
+    initialBlock: *start_block
+    updatePolicy: set_sum
+    valueType: bigint
+    inputs:
+      - map: map_balance_deltas
+      - map: map_absolute_balances
+
+  - name: map_protocol_changes
+    kind: map
+    initialBlock: *start_block
+    inputs:
+      - params: string
+      - source: sf.ethereum.type.v2.Block
+      - map: map_protocol_components
+      - store: store_component_balances
+        mode: deltas
+      - map: map_balance_deltas
+      - map: map_absolute_balances
+      - store: store_pocket
+    output:
+      type: proto:tycho.evm.v1.BlockChanges
+
+params:
+  # The anchor and seeds: see Readme.md, Anchors.
+  map_protocol_components: &config "psm=0x1601843c5e9bc251a3272907010afa41fa18347e&oracle=0x65d946e533748a998b1f0e430803e39a6388f7a1&usdc=0x833589fcd6edb6e08f4c7c32d4f71b54bda02913&usds=0x820c137fa70c8691f0e44dc420a5e53c168921dc&susds=0x5875eee11cf8398102fdad704c9e96607675467a&creation_block=28017700&creation_tx=0xb16335041c06ad59cb8a0a644c68c4ec10e680e5482d3085d68663319f814ced&pocket=0x1601843c5e9bc251a3272907010afa41fa18347e&ssr=1000000001996917783620820123&chi=1044355266539765343073421532&rho=1742558975&usdc_balance=14670320194501&usds_balance=43812041404210942952623289&susds_balance=38029108316681190765972843"
+  store_pocket: *config
+  map_balance_deltas: *config
+  map_absolute_balances: *config
+  map_protocol_changes: *config

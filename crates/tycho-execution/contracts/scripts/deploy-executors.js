@@ -72,6 +72,7 @@ const deploy_protocols = {
         "fallback:pamm:baibai",
         "pancakeswap_infinity_cl",
         "subsidy",
+        "spark_psm3",
     ],
     "unichain": [
         "uniswap_v2",
@@ -91,6 +92,7 @@ const deploy_protocols = {
         "rfq:native",
         "fallback:rfq:metric",
         "fallback:rfq:native",
+        "spark_psm3",
     ],
     "polygon": [
         "uniswap_v2",

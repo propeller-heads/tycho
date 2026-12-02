@@ -98,6 +98,8 @@ static CLONE_TO_BASE_PROTOCOL: LazyLock<HashMap<&str, &str>> = LazyLock::new(|| 
         ("robinhood-uniswap-v4-with-hooks", "ethereum-uniswap-v4/with-hooks"),
         ("elysium-uniswap-v4-with-hooks", "ethereum-uniswap-v4/with-hooks"),
         ("bsc-ring-swap-v2", "ethereum-ring-swap-v2"),
+        ("base-spark-psm3", "evm-spark-psm3"),
+        ("arbitrum-spark-psm3", "evm-spark-psm3"),
     ])
 });
 
@@ -2977,6 +2979,50 @@ tests:
                 .and_then(|name| name.to_str()),
             Some("integration_test_bsc_ring_swap_v2.tycho.yaml")
         );
+    }
+
+    #[test]
+    fn test_base_spark_psm3_uses_shared_package_config() {
+        spark_psm3_clone_uses_shared_package_config(
+            Chain::Base,
+            "base-spark-psm3",
+            "integration_test_base_spark_psm3.tycho.yaml",
+        );
+    }
+
+    #[test]
+    fn test_arbitrum_spark_psm3_uses_shared_package_config() {
+        spark_psm3_clone_uses_shared_package_config(
+            Chain::Arbitrum,
+            "arbitrum-spark-psm3",
+            "integration_test_arbitrum_spark_psm3.tycho.yaml",
+        );
+    }
+
+    /// A spark-psm3 clone resolves to the `evm-spark-psm3` package and to its own test yaml, and
+    /// that yaml exists in the package.
+    fn spark_psm3_clone_uses_shared_package_config(chain: Chain, clone: &str, config_file: &str) {
+        let runner = get_mocked_runner_for(chain, clone, "http://localhost:8545".to_string());
+
+        assert!(
+            runner
+                .substreams_path
+                .ends_with("substreams/evm-spark-psm3"),
+            "unexpected substreams_path: {}",
+            runner.substreams_path.display()
+        );
+        assert_eq!(
+            runner
+                .config_file_path
+                .file_name()
+                .and_then(|name| name.to_str()),
+            Some(config_file)
+        );
+        // The mocked runner's root is the current directory, so check the file in the repo.
+        let yaml = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../substreams/evm-spark-psm3")
+            .join(config_file);
+        assert!(yaml.exists(), "missing {}", yaml.display());
     }
 
     #[test]

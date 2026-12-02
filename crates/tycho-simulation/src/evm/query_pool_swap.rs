@@ -256,6 +256,107 @@ pub(crate) fn calculate_trade_price(
     (amount_out / amount_in) * (decimals_scale(decimals_in) / decimals_scale(decimals_out))
 }
 
+/// Which kind of [`SwapConstraint`] a [`CheckedConstraint`] was read from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConstraintKind {
+    TradeLimitPrice,
+    PoolTargetPrice,
+}
+
+/// A [`SwapConstraint`] whose price and bounds [`CheckedConstraint::try_new`] checks once, for a
+/// closed-form `query_pool_swap`.
+#[derive(Debug)]
+pub(crate) struct CheckedConstraint<'a> {
+    kind: ConstraintKind,
+    price: &'a Price,
+    tolerance: f64,
+    min_amount_in: Option<&'a BigUint>,
+    max_amount_in: Option<&'a BigUint>,
+}
+
+impl<'a> CheckedConstraint<'a> {
+    /// Reads and checks `constraint`.
+    ///
+    /// # Errors
+    /// `InvalidInput`, naming the cause, for a zero numerator or denominator, a tolerance that is
+    /// negative or not finite, or a `min_amount_in` above `max_amount_in`.
+    pub(crate) fn try_new(constraint: &'a SwapConstraint) -> Result<Self, SimulationError> {
+        let (kind, price, tolerance, min_amount_in, max_amount_in) = match constraint {
+            SwapConstraint::TradeLimitPrice { limit, tolerance, min_amount_in, max_amount_in } => (
+                ConstraintKind::TradeLimitPrice,
+                limit,
+                *tolerance,
+                min_amount_in.as_ref(),
+                max_amount_in.as_ref(),
+            ),
+            SwapConstraint::PoolTargetPrice { target, tolerance, min_amount_in, max_amount_in } => {
+                (
+                    ConstraintKind::PoolTargetPrice,
+                    target,
+                    *tolerance,
+                    min_amount_in.as_ref(),
+                    max_amount_in.as_ref(),
+                )
+            }
+        };
+        let invalid = |message: String| Err(SimulationError::InvalidInput(message, None));
+        if price.numerator.is_zero() {
+            return invalid("the price's numerator is zero".to_owned());
+        }
+        if price.denominator.is_zero() {
+            return invalid("the price's denominator is zero".to_owned());
+        }
+        if !tolerance.is_finite() || tolerance < 0.0 {
+            return invalid(format!("tolerance {tolerance} is not a finite non-negative number"));
+        }
+        if let (Some(min), Some(max)) = (min_amount_in, max_amount_in) {
+            if min > max {
+                return invalid(format!("min_amount_in {min} is above max_amount_in {max}"));
+            }
+        }
+        Ok(Self { kind, price, tolerance, min_amount_in, max_amount_in })
+    }
+
+    pub(crate) fn kind(&self) -> ConstraintKind {
+        self.kind
+    }
+
+    /// The limit of a `TradeLimitPrice`, the target of a `PoolTargetPrice`.
+    pub(crate) fn price(&self) -> &'a Price {
+        self.price
+    }
+
+    pub(crate) fn tolerance(&self) -> f64 {
+        self.tolerance
+    }
+
+    /// `amount_in` capped at `max_amount_in`; `None` when the cap is below `min_amount_in`.
+    pub(crate) fn capped_amount_in(&self, amount_in: BigUint) -> Option<BigUint> {
+        let capped = match self.max_amount_in {
+            Some(max) if max < &amount_in => max.clone(),
+            _ => amount_in,
+        };
+        match self.min_amount_in {
+            Some(min) if &capped < min => None,
+            _ => Some(capped),
+        }
+    }
+
+    /// `amount_in` raised to `min_amount_in`.
+    pub(crate) fn raised_to_min_amount_in(&self, amount_in: BigUint) -> BigUint {
+        match self.min_amount_in {
+            Some(min) if &amount_in < min => min.clone(),
+            _ => amount_in,
+        }
+    }
+
+    /// Whether `amount_out` for `amount_in` meets the price, compared in integers:
+    /// `amount_out / amount_in >= numerator / denominator`, in raw units.
+    pub(crate) fn is_met_by(&self, amount_in: &BigUint, amount_out: &BigUint) -> bool {
+        amount_out * &self.price.denominator >= &self.price.numerator * amount_in
+    }
+}
+
 /// Returns true if `actual` is within `[target, target * (1 + tolerance)]`.
 #[inline]
 pub(crate) fn is_within_tolerance(actual: f64, target: f64, tolerance: f64) -> bool {
@@ -416,6 +517,115 @@ mod tests {
         *,
     };
     use crate::evm::protocol::uniswap_v2::state::UniswapV2State;
+
+    fn trade_limit(
+        limit: Price,
+        tolerance: f64,
+        min_amount_in: Option<u32>,
+        max_amount_in: Option<u32>,
+    ) -> SwapConstraint {
+        SwapConstraint::TradeLimitPrice {
+            limit,
+            tolerance,
+            min_amount_in: min_amount_in.map(BigUint::from),
+            max_amount_in: max_amount_in.map(BigUint::from),
+        }
+    }
+
+    #[rstest]
+    // `Price::new` panics on a zero, so a caller can only build one through the public fields.
+    #[case::zero_numerator(trade_limit(Price { numerator: 0u8.into(), denominator: 1u8.into() }, 0.0, None, None), "numerator is zero")]
+    #[case::zero_denominator(trade_limit(Price { numerator: 1u8.into(), denominator: 0u8.into() }, 0.0, None, None), "denominator is zero")]
+    #[case::negative_tolerance(trade_limit(Price::new(1u8.into(), 1u8.into()), -0.1, None, None), "tolerance -0.1")]
+    #[case::nan_tolerance(trade_limit(Price::new(1u8.into(), 1u8.into()), f64::NAN, None, None), "tolerance NaN")]
+    #[case::min_above_max(trade_limit(Price::new(1u8.into(), 1u8.into()), 0.0, Some(3), Some(2)), "min_amount_in 3 is above max_amount_in 2")]
+    fn test_checked_constraint_rejects_invalid_input(
+        #[case] constraint: SwapConstraint,
+        #[case] cause: &str,
+    ) {
+        let err = CheckedConstraint::try_new(&constraint).unwrap_err();
+        assert!(
+            matches!(err, SimulationError::InvalidInput(ref message, None) if message.contains(cause)),
+            "{err:?}"
+        );
+    }
+
+    #[rstest]
+    #[case::trade_limit_price(
+        trade_limit(Price::new(2u8.into(), 3u8.into()), 0.5, Some(2), Some(5)),
+        ConstraintKind::TradeLimitPrice
+    )]
+    #[case::pool_target_price(
+        SwapConstraint::PoolTargetPrice {
+            target: Price::new(2u8.into(), 3u8.into()),
+            tolerance: 0.5,
+            min_amount_in: Some(BigUint::from(2u8)),
+            max_amount_in: Some(BigUint::from(5u8)),
+        },
+        ConstraintKind::PoolTargetPrice
+    )]
+    fn test_checked_constraint_reads_both_kinds(
+        #[case] constraint: SwapConstraint,
+        #[case] kind: ConstraintKind,
+    ) {
+        let checked = CheckedConstraint::try_new(&constraint).unwrap();
+        assert_eq!(checked.kind(), kind);
+        assert_eq!(*checked.price(), Price::new(2u8.into(), 3u8.into()));
+        assert_eq!(checked.tolerance(), 0.5);
+        // The min (2) raises an input of 0 and the max (5) caps one of 10.
+        assert_eq!(checked.raised_to_min_amount_in(BigUint::ZERO), BigUint::from(2u8));
+        assert_eq!(checked.capped_amount_in(BigUint::from(10u8)), Some(BigUint::from(5u8)));
+    }
+
+    #[rstest]
+    #[case::within_both_bounds(7, Some(2), Some(9), Some(7))]
+    #[case::capped_at_max(7, Some(2), Some(5), Some(5))]
+    #[case::below_min(1, Some(2), Some(5), None)]
+    #[case::unbounded(7, None, None, Some(7))]
+    fn test_checked_constraint_caps_the_amount_in(
+        #[case] amount_in: u32,
+        #[case] min_amount_in: Option<u32>,
+        #[case] max_amount_in: Option<u32>,
+        #[case] expected: Option<u32>,
+    ) {
+        let constraint =
+            trade_limit(Price::new(2u8.into(), 3u8.into()), 0.0, min_amount_in, max_amount_in);
+        let checked = CheckedConstraint::try_new(&constraint).unwrap();
+        assert_eq!(checked.capped_amount_in(BigUint::from(amount_in)), expected.map(BigUint::from));
+    }
+
+    #[rstest]
+    #[case::below_min(1, Some(4), 4)]
+    #[case::above_min(6, Some(4), 6)]
+    #[case::no_min(1, None, 1)]
+    fn test_checked_constraint_raises_the_amount_in_to_the_min(
+        #[case] amount_in: u32,
+        #[case] min_amount_in: Option<u32>,
+        #[case] expected: u32,
+    ) {
+        let constraint = trade_limit(Price::new(2u8.into(), 3u8.into()), 0.0, min_amount_in, None);
+        let checked = CheckedConstraint::try_new(&constraint).unwrap();
+        assert_eq!(
+            checked.raised_to_min_amount_in(BigUint::from(amount_in)),
+            BigUint::from(expected)
+        );
+    }
+
+    /// The price 2/3: 2 out for 3 in meets it exactly, 2 out for 2 in beats it, 1 out for 3 in
+    /// misses it.
+    #[rstest]
+    #[case::exactly(3, 2, true)]
+    #[case::above(2, 2, true)]
+    #[case::below(3, 1, false)]
+    fn test_checked_constraint_compares_the_average_price(
+        #[case] amount_in: u32,
+        #[case] amount_out: u32,
+        #[case] met: bool,
+    ) {
+        let constraint = trade_limit(Price::new(2u8.into(), 3u8.into()), 0.0, None, None);
+        let checked = CheckedConstraint::try_new(&constraint).unwrap();
+        assert_eq!(checked.is_met_by(&BigUint::from(amount_in), &BigUint::from(amount_out)), met);
+    }
 
     fn create_token(address: &str, symbol: &str, decimals: u32) -> Token {
         Token::new(

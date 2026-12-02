@@ -40,6 +40,9 @@ const BICONOMY_BYTECODE_JSON: &str = include_str!("../fixtures/Biconomy.runtime.
 const LUNARBASE_BYTECODE_JSON: &str = include_str!("../fixtures/LunarBase.runtime.json");
 const SKY_BYTECODE_JSON: &str = include_str!("../fixtures/Sky.runtime.json");
 const SLIPSTREAMS_BYTECODE_JSON: &str = include_str!("../fixtures/Slipstreams.runtime.json");
+const SPARK_PSM3_BASE_BYTECODE_JSON: &str = include_str!("../fixtures/SparkPsm3.runtime.json");
+const SPARK_PSM3_ARBITRUM_BYTECODE_JSON: &str =
+    include_str!("../fixtures/SparkPsm3Arbitrum.runtime.json");
 const LIDO_V4_BYTECODE_JSON: &str = include_str!("../fixtures/LidoV4.runtime.json");
 const PANCAKESWAP_INFINITY_BYTECODE_JSON: &str =
     include_str!("../fixtures/PancakeswapInfinity.runtime.json");
@@ -102,6 +105,10 @@ static CHAIN_SPECIFIC_EXECUTORS: LazyLock<HashMap<(Chain, &'static str), &'stati
                 (Chain::Robinhood, "pancakeswap_infinity_cl"),
                 PANCAKESWAP_INFINITY_CL_ROBINHOOD_BYTECODE_JSON,
             ),
+            // The executor holds its chain's PSM as an immutable, so `spark_psm3` has no
+            // chain-agnostic entry in EXECUTOR_MAPPING.
+            ((Chain::Base, "spark_psm3"), SPARK_PSM3_BASE_BYTECODE_JSON),
+            ((Chain::Arbitrum, "spark_psm3"), SPARK_PSM3_ARBITRUM_BYTECODE_JSON),
         ])
     });
 
@@ -113,9 +120,7 @@ fn get_executor_bytecode_json(chain: Chain, protocol_system: &str) -> miette::Re
     EXECUTOR_MAPPING
         .get(protocol_system)
         .copied()
-        .ok_or_else(|| {
-            miette!("Unknown protocol system '{}' - no matching executor found", protocol_system)
-        })
+        .ok_or_else(|| miette!("No executor for protocol system '{protocol_system}' on {chain}"))
 }
 
 /// Decode the `runtimeBytecode` field from a `*.runtime.json` fixture string.
@@ -238,6 +243,34 @@ mod tests {
         let bsc = load_executor_bytecode(Chain::Bsc, "ring_swap_v2").unwrap();
 
         assert_ne!(ethereum, bsc);
+    }
+
+    /// Whether `bytecode` holds the 20 bytes of `address` (a PSM the executor keeps as an
+    /// immutable).
+    fn contains_address(bytecode: &[u8], address: &str) -> bool {
+        let address = hex::decode(address).unwrap();
+        bytecode
+            .windows(address.len())
+            .any(|window| window == address.as_slice())
+    }
+
+    #[test]
+    fn test_spark_psm3_executor_holds_its_chains_psm() {
+        const BASE_PSM: &str = "1601843c5e9bc251a3272907010afa41fa18347e";
+        const ARBITRUM_PSM: &str = "2b05f8e1cacc6974fd79a673a341fe1f58d27266";
+        let base = load_executor_bytecode(Chain::Base, "spark_psm3").unwrap();
+        let arbitrum = load_executor_bytecode(Chain::Arbitrum, "spark_psm3").unwrap();
+
+        assert!(contains_address(&base, BASE_PSM));
+        assert!(!contains_address(&base, ARBITRUM_PSM));
+        assert!(contains_address(&arbitrum, ARBITRUM_PSM));
+        assert!(!contains_address(&arbitrum, BASE_PSM));
+    }
+
+    #[test]
+    fn test_spark_psm3_has_no_executor_on_other_chains() {
+        let err = load_executor_bytecode(Chain::Ethereum, "spark_psm3").unwrap_err();
+        assert_eq!(err.to_string(), "No executor for protocol system 'spark_psm3' on ethereum");
     }
 
     #[test]

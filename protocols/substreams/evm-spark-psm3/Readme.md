@@ -1,0 +1,133 @@
+# evm-spark-psm3
+
+Indexes Spark's PSM3 as protocol system `spark_psm3`. PSM3 (`sparkdotfi/spark-psm@6a5a579`,
+`src/PSM3.sol`) is a feeless, fixed-rate swap venue between USDC, USDS and sUSDS that holds its own
+inventory. The deployed code matches that source outside immutables. USDC and USDS trade 1:1 after
+decimal rescaling. The PSM prices legs with sUSDS through its rate provider, an SSRAuthOracle
+(`sparkdotfi/xchain-ssr-oracle@dc9fc30`, `src/SSRAuthOracle.sol` and `src/SSROracleBase.sol`). The
+oracle extrapolates `chi` from `(ssr, chi, rho)` to the block timestamp. The PSM has no pause, fee
+or upgrade path.
+
+| Manifest | Chain | Integration test |
+|---|---|---|
+| `base-spark-psm3.yaml` | Base | — |
+| `arbitrum-spark-psm3.yaml` | Arbitrum | — |
+| `test-base-spark-psm3.yaml` | Base, test-only (see Anchors) | `integration_test_base_spark_psm3.tycho.yaml` |
+| `test-arbitrum-spark-psm3.yaml` | Arbitrum, test-only | `integration_test_arbitrum_spark_psm3.tycho.yaml` |
+
+Each manifest's params hold its PSM, oracle and token addresses, its anchor and its seeds. The
+test runner reaches the package through the clone names `base-spark-psm3` and
+`arbitrum-spark-psm3`, so their chain prefixes select the chain.
+
+## Component
+
+Each manifest creates one component from its params, with no factory:
+
+- The id is the PSM's lowercase address.
+- The tokens are `[USDC, USDS, sUSDS]`, in that order. Tycho stores the order
+  (`crates/tycho-storage/migrations/2026-02-18_pc_token_ordering`), so a simulation may read the
+  tokens by position.
+- The implementation type is `Custom` and the financial type `Swap`.
+
+The PSM is not a proxy. Its tokens and rate provider are immutables.
+
+State attributes:
+
+- `ssr` (ray per second), `chi` (ray) and `rho` (seconds) hold the oracle's `SUSDSData`, as
+  minimal big-endian unsigned integers. The oracle emits the whole struct in every
+  `SetSUSDSData((uint96,uint120,uint40))`, and the package updates all three attributes from
+  each event.
+- The oracle's `setSUSDSData` is the only writer of the struct. It accepts an unchanged `rho`
+  (`require(nextData.rho >= previousData.rho)`), and the package emits such a re-set like any
+  other update.
+- The oracle's deployer revoked its own `DEFAULT_ADMIN_ROLE` at deployment (`RoleRevoked` at Base
+  block 20237206 and Arbitrum block 302345226). So the `DATA_PROVIDER_ROLE` holder cannot change.
+- `pocket` (20-byte address) holds the PSM's `pocket()`, the holder of its USDC
+  (`_getAssetCustodian`). `PocketSet` updates it, and `setPocket` is its only writer after the
+  constructor.
+- `usdc_pocket_allowance` (minimal big-endian unsigned integer) holds USDC
+  `allowance(pocket, PSM)` after the block while the pocket is not the PSM, and zero while it is.
+  While the pocket is not the PSM, the PSM pays USDC with `transferFrom(pocket)`, so the smaller
+  of the pocket's USDC balance and this allowance bounds USDC payouts. While the pocket is the
+  PSM, it pays its own USDC with `transfer`, and the attribute is zero and means nothing.
+- The package emits `usdc_pocket_allowance` at creation, and updates it in a block with a
+  `PocketSet` (zero for a pocket set back to the PSM) and, while the pocket is not the PSM, in a
+  block where USDC logs a `Transfer` from the pocket or an `Approval` owned by the pocket. Each
+  update reads the allowance after the block by one eth_call, and the package makes no call while
+  the pocket is the PSM.
+- Those events cover every writer of `allowed[pocket][PSM]` in USDC's implementation,
+  FiatTokenV2_2 (`version()` "2"; Base `0x2ce6311ddae708829bc0784c967b7d77d19fd779`, Arbitrum
+  `0x86e721b43d4ecfa71119dd38c0f938a75fdb57b3`, both at the integration's fork blocks): `_approve`,
+  reached from `approve`, `increaseAllowance`, `decreaseAllowance` and both `permit`s, emits
+  `Approval`, and `transferFrom`, which spends the allowance with no `Approval`, emits a
+  `Transfer` from the pocket. A `transferFrom` to the pocket itself spends it too and moves no
+  balance.
+- USDC is a `FiatTokenProxy`, so its admin can swap the implementation. The writer list holds for
+  FiatTokenV2_2 only: after an upgrade, re-check it against the new implementation before
+  trusting the attribute. The package does not watch the implementation slot.
+
+## Balances
+
+All three balances are payable inventory, since the PSM keeps no internal accounting. The PSM
+holds USDS and sUSDS, and its pocket holds USDC (`_getAssetCustodian`). The package follows
+ERC-20 `Transfer` logs of the three tokens into and out of those holders, so donations count. A
+self-transfer nets to zero. None of the three tokens rebases.
+
+`setPocket` moves the old pocket's whole USDC balance to the new pocket, which may already hold
+USDC. So in a block with a `PocketSet`, the package skips USDC transfers and sets the USDC balance
+to the new pocket's post-block `balanceOf`, read by eth_call. Besides the allowance reads (see
+Component, `usdc_pocket_allowance`), this is the package's only RPC call. No `PocketSet` was
+emitted on either chain up to Base block 62724798 and Arbitrum block 527853203.
+
+The balance store is a `set_sum` store: the seeds and the `PocketSet` read set a balance, and
+transfers add to it.
+
+## Anchors
+
+The anchor is the transaction that creates the component, given by the params `creation_block`
+and `creation_tx`. Each manifest's `initialBlock` is its anchor block. The seeds in the params
+(`pocket`, `ssr`, `chi`, `rho`, `usdc_balance`, `usds_balance`, `susds_balance`) are the state
+just before the anchor transaction. The package applies every tracked event from the anchor
+transaction on. This is exact when no tracked event precedes the anchor transaction in its
+block: a transfer touching the PSM or pocket, an oracle log or a PSM log.
+
+- The production manifests anchor at the PSM's deployment transaction. Before it, the PSM holds
+  no tokens and is its own pocket.
+- A range test sets every module's `initialBlock` to its start block. The test manifests
+  therefore anchor at a transaction in their test range's first block, with the state of the
+  block before as seeds.
+
+A request that starts later than `initialBlock` works, since Substreams builds the stores from
+`initialBlock`. When `initialBlock` itself is past the anchor block, `store_pocket` never sees the
+anchor, and `map_balance_deltas` fails.
+
+## Module graph
+
+The file prefix is the module's depth in the graph.
+
+- `1_map_protocol_components`: the component, in the anchor transaction.
+- `1_map_absolute_balances`: the seeds, and the new pocket's USDC at the block's last `PocketSet`.
+- `1_store_pocket`: the pocket per component id, set at the anchor and by each `PocketSet`.
+- `2_map_balance_deltas`: transfer deltas at the PSM (USDS, sUSDS) and the pocket (USDC).
+- `3_store_component_balances`: applies the absolute balances and deltas in ordinal order.
+- `4_map_protocol_changes`: the component and its attributes, the oracle and pocket updates, the
+  pocket's USDC allowance (reading the pocket from `1_store_pocket`), and the absolute balances
+  per transaction.
+
+`build.rs` generates `src/abi/` from `abi/` when a file is missing, and patches the output (see
+`build.rs`).
+
+## Release
+
+The directory name names no chain, so `release.sh` cannot infer a manifest from it. Release each
+chain with its manifest name as `config_file`: `base-spark-psm3` and `arbitrum-spark-psm3`. Never
+release the `test-*` manifests.
+
+## Known limitations
+
+- The USDC balance is the pocket's, which can exceed what the PSM can pay out while the pocket is
+  not the PSM: payouts are also bounded by `usdc_pocket_allowance`. Consumers of the balance alone,
+  such as TVL, overstate USDC capacity then.
+- The `PocketSet` and allowance reads need eth_call support on the chain's Substreams endpoint.
+- The package does not index USDC's own controls. A USDC blacklisting of the PSM or pocket, or a
+  USDC-wide pause (`whenNotPaused` on `transfer` and `transferFrom`), halts every USDC leg.

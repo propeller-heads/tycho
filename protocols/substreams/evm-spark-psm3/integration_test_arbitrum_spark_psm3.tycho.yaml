@@ -1,0 +1,70 @@
+harness: strict
+# A test-only manifest anchored at the test range: see Readme.md, Anchors.
+substreams_yaml_path: ./test-arbitrum-spark-psm3.yaml
+protocol_system: "spark_psm3"
+protocol_type_names:
+  - "spark_psm3"
+module_name: "map_protocol_changes"
+# The PSM holds USDS and sUSDS, and its pocket holds USDC. The pocket is the PSM itself in this
+# range (`pocket()` at blocks 525335272 and 525361768).
+balance_lens: ComponentIdBalances
+# Every direction is bounded by the holder's balance of the token out. Settlement reverts
+# with SafeERC20/transfer-failed one wei past it. The into-sUSDS limits are the exact bound one
+# second before the projected timestamp: the observed block's second, where the harness executes.
+execution_tolerance:
+  bps: 0.01
+  reason: "spark_psm3 prices sUSDS legs at the decoder's projected timestamp (header + 1 s), while the harness executes at the observed block; the gap is ssr - 1 per second, about 1.2e-9 to 2e-9 relative (1.18e-9 here), far below 0.01 bps, the harness minimum; USDC <-> USDS is exact. At most 0.000012 bps (1.2e-9, sUSDS -> USDC, on both sides of the update), blocks 525335273-525361768 (range --report)"
+limits:
+  default: {kind: hard}
+  "0xddb46999f8891663a8f2828d25298f70416d7610->0xaf88d065e77c8cc2239327c5edb3a432268e5831":
+    kind: under_cap
+    reason: &one_second_after_projected "get_limits reports the exact bound one second after the projected timestamp (header + 1 s), so the swap still settles if it lands up to two seconds after the observed block, as the rate only rises between oracle updates (SparkPsm3State::get_limits); at the observed block, where the harness executes, it gives up two seconds of rate growth, 2 * (ssr - 1) (2.36e-9 on both sides of the oracle update at 525356442), of the input"
+  "0xddb46999f8891663a8f2828d25298f70416d7610->0x6491c05a82219b8d1479057361ff1654749b876b":
+    kind: under_cap
+    reason: *one_second_after_projected
+tests:
+  # 143 swaps (USDC -> sUSDS, sUSDS -> USDC, USDS -> USDC, USDC -> USDS), three withdrawals and
+  # one deposit (block 525357775, tx
+  # 0x58b461c118e8919588f588e851fe2e73e858fad705fbb7d1b79120ec0fa136b0).
+  # The oracle's SetSUSDSData at block 525356442 is followed by sUSDS -> USDC and USDC -> sUSDS
+  # swaps. No USDS <-> sUSDS swap on Arbitrum is known; the Base test covers those directions.
+  - name: test_arbitrum_swaps_and_oracle_update
+    start_block: 525335273
+    stop_block: 525361768
+    expected_components:
+      - id: "0x2b05f8e1cacc6974fd79a673a341fe1f58d27266"
+        tokens:
+          - "0xaf88d065e77c8cC2239327C5EDb3A432268e5831" # USDC
+          - "0x6491c05A82219b8D1479057361ff1654749b876b" # USDS
+          - "0xdDb46999F8891663a8F2828d25298f70416d7610" # sUSDS
+        # getSUSDSData() at block 525361768, set by the update at 525356442.
+        state_attributes:
+          ssr: "0x033b2e3cb03a167c715dfc4f"
+          chi: "0x039bc75d067e8a7b29044623"
+          rho: "0x6afdbe6b"
+          pocket: "0x2b05f8e1cacc6974fd79a673a341fe1f58d27266"
+          # Zero while the pocket is the PSM (Readme.md, Component).
+          usdc_pocket_allowance: "0x00"
+        # The test manifest's anchor transaction, a PSM swap and the second of block 525335273.
+        creation_tx: "0x8a2bbfb97b6242ca6455d78eb3d0d3ca56b5a90366864749630629282f4c560b"
+  # The same range stopped before the oracle update at 525356442, so the ladder and the limits run
+  # on the ssr, chi and rho the update replaces. The indexer may commit the block after the stop
+  # block, so the stop block is two before the update.
+  - name: test_arbitrum_before_oracle_update
+    start_block: 525335273
+    stop_block: 525356440
+    expected_components:
+      - id: "0x2b05f8e1cacc6974fd79a673a341fe1f58d27266"
+        tokens:
+          - "0xaf88d065e77c8cC2239327C5EDb3A432268e5831" # USDC
+          - "0x6491c05A82219b8D1479057361ff1654749b876b" # USDS
+          - "0xdDb46999F8891663a8F2828d25298f70416d7610" # sUSDS
+        # The oracle's slot 1 at blocks 525356440 and 525356441.
+        state_attributes:
+          ssr: "0x033b2e3cb03a167c715dfc4f"
+          chi: "0x039a762de4da7784ef9da49e"
+          rho: "0x6aeb55a7"
+          pocket: "0x2b05f8e1cacc6974fd79a673a341fe1f58d27266"
+          # Zero while the pocket is the PSM (Readme.md, Component).
+          usdc_pocket_allowance: "0x00"
+        creation_tx: "0x8a2bbfb97b6242ca6455d78eb3d0d3ca56b5a90366864749630629282f4c560b"
