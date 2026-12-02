@@ -3307,6 +3307,187 @@ mod test_serial_db {
         .await;
     }
 
+    /// Inserts a token without a hex prefix in `address`. Returns its id.
+    async fn insert_token(pool: &Pool<AsyncPgConnection>, address: &str, symbol: &str) -> i64 {
+        let mut conn = pool
+            .get()
+            .await
+            .expect("Failed to get a connection from the pool");
+        db_fixtures::insert_token(&mut conn, address, symbol, 18, Some(100)).await
+    }
+
+    /// Inserts a component of the instance with a balance of `token`, a hex string with a prefix.
+    async fn insert_component_with_token_balance(
+        pool: &Pool<AsyncPgConnection>,
+        instance: InstanceId,
+        external_id: &str,
+        token: &str,
+        balance: &str,
+    ) {
+        let mut conn = pool
+            .get()
+            .await
+            .expect("Failed to get a connection from the pool");
+        let id = db_fixtures::insert_instance_component(
+            &mut conn,
+            instance,
+            external_id,
+            &[Bytes::from(token)],
+        )
+        .await;
+        db_fixtures::insert_instance_component_balance(
+            &mut conn,
+            instance,
+            id,
+            Bytes::from(token),
+            Bytes::from(balance),
+            1.0,
+        )
+        .await;
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_get_tokens_reads_the_token_rows() {
+        run_against_db(|connection_pool| async move {
+            let s = setup_read_gateway(&connection_pool).await;
+            insert_token(&connection_pool, "a1", "A").await;
+            insert_token(&connection_pool, "b1", "B").await;
+            let wanted = Bytes::from("0xb1");
+
+            let all = s
+                .gateway
+                .get_tokens(Chain::Ethereum, None, QualityRange::None(), None, None)
+                .await
+                .expect("reading all tokens failed");
+            let by_address = s
+                .gateway
+                .get_tokens(Chain::Ethereum, Some(&[&wanted]), QualityRange::None(), None, None)
+                .await
+                .expect("reading a token by address failed");
+
+            assert_eq!(all.entity.len(), 2);
+            assert_eq!(all.total, Some(2));
+            assert_eq!(by_address.entity.len(), 1);
+            assert_eq!(by_address.entity[0].address, wanted);
+        })
+        .await;
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_get_tokens_traded_filter_reads_the_active_instances() {
+        run_against_db(|connection_pool| async move {
+            let s = setup_read_gateway(&connection_pool).await;
+            insert_token(&connection_pool, "a1", "A").await;
+            insert_token(&connection_pool, "b1", "B").await;
+            insert_component_with_token_balance(&connection_pool, s.curve, "a", "0xa1", "0x01")
+                .await;
+            insert_component_with_token_balance(
+                &connection_pool,
+                s.curve_inactive,
+                "b",
+                "0xb1",
+                "0x01",
+            )
+            .await;
+            let before_balances = chrono::NaiveDate::from_ymd_opt(2019, 12, 31)
+                .and_then(|date| date.and_hms_opt(0, 0, 0))
+                .expect("a valid date");
+
+            let traded = s
+                .gateway
+                .get_tokens(
+                    Chain::Ethereum,
+                    None,
+                    QualityRange::None(),
+                    Some(before_balances),
+                    None,
+                )
+                .await
+                .expect("reading the traded tokens failed");
+
+            let addresses: Vec<_> = traded
+                .entity
+                .iter()
+                .map(|token| token.address.clone())
+                .collect();
+            assert_eq!(addresses, [Bytes::from("0xa1")]);
+            assert_eq!(traded.total, Some(1));
+        })
+        .await;
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_get_token_prices_reads_the_price_rows() {
+        run_against_db(|connection_pool| async move {
+            let s = setup_read_gateway(&connection_pool).await;
+            let a = insert_token(&connection_pool, "a1", "A").await;
+            insert_token(&connection_pool, "b1", "B").await;
+            let mut conn = connection_pool
+                .get()
+                .await
+                .expect("Failed to get a connection from the pool");
+            db_fixtures::insert_token_prices(&[(a, 1.5)], &mut conn).await;
+
+            let prices = s
+                .gateway
+                .get_token_prices(&Chain::Ethereum)
+                .await
+                .expect("reading the token prices failed");
+
+            assert_eq!(prices, HashMap::from([(Bytes::from("0xa1"), 1.5)]));
+        })
+        .await;
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_get_token_owners_reads_the_active_instances() {
+        run_against_db(|connection_pool| async move {
+            let s = setup_read_gateway(&connection_pool).await;
+            insert_component_with_token_balance(&connection_pool, s.curve, "a", "0xa1", "0x01")
+                .await;
+            insert_component_with_token_balance(
+                &connection_pool,
+                s.curve_inactive,
+                "b",
+                "0xa1",
+                "0xff",
+            )
+            .await;
+            insert_component_with_token_balance(
+                &connection_pool,
+                s.uniswap_v4,
+                "u",
+                "0xb1",
+                "0x02",
+            )
+            .await;
+
+            let owners = s
+                .gateway
+                .get_token_owners(
+                    &Chain::Ethereum,
+                    &[Bytes::from("0xa1"), Bytes::from("0xb1")],
+                    None,
+                )
+                .await
+                .expect("reading the token owners failed");
+
+            let owner = |system: &str, component: &str, balance: &str| TokenOwner {
+                protocol_system: system.to_owned(),
+                component_id: component.to_owned(),
+                balance: Bytes::from(balance),
+            };
+            assert_eq!(
+                owners,
+                HashMap::from([
+                    (Bytes::from("0xa1"), owner("vm:curve", "a", "0x01")),
+                    (Bytes::from("0xb1"), owner("uniswap_v4", "u", "0x02")),
+                ])
+            );
+        })
+        .await;
+    }
+
     /// Hashes of the stored blocks.
     async fn stored_block_hashes(conn: &mut AsyncPgConnection) -> Vec<Bytes> {
         schema::block::table
