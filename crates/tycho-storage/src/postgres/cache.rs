@@ -2758,6 +2758,149 @@ mod test_serial_db {
         .await;
     }
 
+    struct ReadSetup {
+        gateway: CachedGateway,
+        curve: InstanceId,
+        curve_inactive: InstanceId,
+        uniswap_v4: InstanceId,
+    }
+
+    /// A gateway on "vm:curve" and "uniswap_v4", each with an active instance, and a second,
+    /// inactive instance of "vm:curve". Its write executor does not run.
+    async fn setup_read_gateway(connection_pool: &Pool<AsyncPgConnection>) -> ReadSetup {
+        let mut conn = connection_pool
+            .get()
+            .await
+            .expect("Failed to get a connection from the pool");
+        db_fixtures::insert_chain(&mut conn, "ethereum").await;
+        let curve_system_id =
+            db_fixtures::insert_protocol_system(&mut conn, "vm:curve".to_owned()).await;
+        let uniswap_v4_system_id =
+            db_fixtures::insert_protocol_system(&mut conn, "uniswap_v4".to_owned()).await;
+        let curve = db_fixtures::insert_instance(&mut conn, curve_system_id, "1").await;
+        let curve_inactive = db_fixtures::insert_instance(&mut conn, curve_system_id, "2").await;
+        let uniswap_v4 = db_fixtures::insert_instance(&mut conn, uniswap_v4_system_id, "1").await;
+        db_fixtures::set_active_instance(&mut conn, curve_system_id, Some(curve)).await;
+        db_fixtures::set_active_instance(&mut conn, uniswap_v4_system_id, Some(uniswap_v4)).await;
+        let instance_gw = Arc::new(PostgresGatewayNew::from_connection(&mut conn).await);
+        let (tx, _rx) = mpsc::channel(10);
+        let gateway = CachedGateway::new(tx, connection_pool.clone(), instance_gw);
+        ReadSetup { gateway, curve, curve_inactive, uniswap_v4 }
+    }
+
+    /// Inserts a component with a token and a TVL. Returns the component id.
+    async fn insert_component_with_tvl(
+        pool: &Pool<AsyncPgConnection>,
+        instance: InstanceId,
+        external_id: &str,
+        tvl: f64,
+    ) -> i64 {
+        let mut conn = pool
+            .get()
+            .await
+            .expect("Failed to get a connection from the pool");
+        let id = db_fixtures::insert_instance_component(
+            &mut conn,
+            instance,
+            external_id,
+            &[Bytes::from("0x01")],
+        )
+        .await;
+        db_fixtures::insert_instance_tvl(&mut conn, instance, id, tvl).await;
+        id
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_get_protocol_components_reads_the_active_instance() {
+        run_against_db(|connection_pool| async move {
+            let s = setup_read_gateway(&connection_pool).await;
+            insert_component_with_tvl(&connection_pool, s.curve, "a", 1.0).await;
+            insert_component_with_tvl(&connection_pool, s.curve_inactive, "b", 2.0).await;
+            insert_component_with_tvl(&connection_pool, s.uniswap_v4, "u", 3.0).await;
+
+            let of_curve = s
+                .gateway
+                .get_protocol_components(
+                    &Chain::Ethereum,
+                    Some("vm:curve".to_owned()),
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .expect("reading the components of a protocol failed");
+            let all = s
+                .gateway
+                .get_protocol_components(&Chain::Ethereum, None, None, None, None)
+                .await
+                .expect("reading all components failed");
+
+            let ids_of_curve: Vec<_> = of_curve
+                .entity
+                .iter()
+                .map(|c| c.id.as_str())
+                .collect();
+            let mut all_ids: Vec<_> = all
+                .entity
+                .iter()
+                .map(|c| c.id.as_str())
+                .collect();
+            all_ids.sort_unstable();
+            assert_eq!(ids_of_curve, ["a"]);
+            assert_eq!(of_curve.total, Some(1));
+            assert_eq!(all_ids, ["a", "u"]);
+            assert_eq!(all.total, Some(2));
+        })
+        .await;
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_get_component_tvls_reads_the_active_instance() {
+        run_against_db(|connection_pool| async move {
+            let s = setup_read_gateway(&connection_pool).await;
+            insert_component_with_tvl(&connection_pool, s.curve, "a", 1.0).await;
+            insert_component_with_tvl(&connection_pool, s.curve_inactive, "b", 2.0).await;
+            insert_component_with_tvl(&connection_pool, s.uniswap_v4, "u", 3.0).await;
+
+            let of_curve = s
+                .gateway
+                .get_component_tvls(&Chain::Ethereum, Some("vm:curve".to_owned()), None, None, None)
+                .await
+                .expect("reading the TVLs of a protocol failed");
+            let all = s
+                .gateway
+                .get_component_tvls(&Chain::Ethereum, None, None, None, None)
+                .await
+                .expect("reading all TVLs failed");
+
+            assert_eq!(of_curve.entity, HashMap::from([("a".to_owned(), 1.0)]));
+            assert_eq!(of_curve.total, Some(1));
+            assert_eq!(all.entity, HashMap::from([("a".to_owned(), 1.0), ("u".to_owned(), 3.0)]));
+            assert_eq!(all.total, Some(2));
+        })
+        .await;
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_get_component_tvls_without_a_protocol_keep_to_the_allowed_protocols() {
+        run_against_db(|connection_pool| async move {
+            let s = setup_read_gateway(&connection_pool).await;
+            insert_component_with_tvl(&connection_pool, s.curve, "a", 1.0).await;
+            insert_component_with_tvl(&connection_pool, s.uniswap_v4, "u", 3.0).await;
+            let allowed = HashSet::from(["uniswap_v4".to_owned()]);
+
+            let tvls = s
+                .gateway
+                .get_component_tvls(&Chain::Ethereum, None, Some(&allowed), None, None)
+                .await
+                .expect("reading the allowed TVLs failed");
+
+            assert_eq!(tvls.entity, HashMap::from([("u".to_owned(), 3.0)]));
+            assert_eq!(tvls.total, Some(1));
+        })
+        .await;
+    }
+
     /// Hashes of the stored blocks.
     async fn stored_block_hashes(conn: &mut AsyncPgConnection) -> Vec<Bytes> {
         schema::block::table
