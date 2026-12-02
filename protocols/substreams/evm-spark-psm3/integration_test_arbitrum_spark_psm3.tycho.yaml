@@ -9,15 +9,19 @@ module_name: "map_protocol_changes"
 # range (`pocket()` at blocks 525335272 and 525361768).
 balance_lens: ComponentIdBalances
 # Every direction is bounded by the holder's balance of the token out. Settlement reverts
-# with SafeERC20/transfer-failed one wei past it.
+# with SafeERC20/transfer-failed one wei past it. The into-sUSDS limits are the exact bound one
+# second before the projected timestamp: the observed block's second, where the harness executes.
+execution_tolerance:
+  bps: 0.01
+  reason: "spark_psm3 prices sUSDS legs at the decoder's projected timestamp (header + 1 s), while the harness executes at the observed block; the gap is ssr - 1 per second, about 1.2e-9 to 2e-9 relative (1.18e-9 here), far below 0.01 bps, the harness minimum; USDC <-> USDS is exact. At most 0.000012 bps (1.2e-9, sUSDS -> USDC, on both sides of the update), blocks 525335273-525361768 (range --report)"
 limits:
   default: {kind: hard}
   "0xddb46999f8891663a8f2828d25298f70416d7610->0xaf88d065e77c8cc2239327c5edb3a432268e5831":
     kind: under_cap
-    reason: &one_second_later "get_limits reports the exact bound one second after the observed block, so the swap still settles if it lands a second later, as the rate only rises between oracle updates (SparkPsm3State::get_limits); gives up one second of rate growth, ssr - 1 (1.18e-9 on both sides of the oracle update at 525356442), of the input"
+    reason: &one_second_after_projected "get_limits reports the exact bound one second after the projected timestamp (header + 1 s), so the swap still settles if it lands up to two seconds after the observed block, as the rate only rises between oracle updates (SparkPsm3State::get_limits); at the observed block, where the harness executes, it gives up two seconds of rate growth, 2 * (ssr - 1) (2.36e-9 on both sides of the oracle update at 525356442), of the input"
   "0xddb46999f8891663a8f2828d25298f70416d7610->0x6491c05a82219b8d1479057361ff1654749b876b":
     kind: under_cap
-    reason: *one_second_later
+    reason: *one_second_after_projected
 tests:
   # 143 swaps (USDC -> sUSDS, sUSDS -> USDC, USDS -> USDC, USDC -> USDS), three withdrawals and
   # one deposit (block 525357775, tx
