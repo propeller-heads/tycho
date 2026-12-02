@@ -62,8 +62,8 @@ impl PriceLevelStreamConfig {
 pub const DEFAULT_AUTO_DETECTED_GAS_COST: u64 = 335_000;
 
 /// The pAMMs known to be served by the Titan price level stream (as of 2026-12-02): FermiSwap,
-/// Kipseli, Metric, Bebop, TaurusFi, Tempest, Goliath, Stelaxis, ElZorro, Wilbrr and a venue
-/// without a public name; the last two are registered under their addresses.
+/// Kipseli, Metric, Bebop, TaurusFi, Tempest, Goliath, Stelaxis, ElZorro, Wilbrr, and a venue
+/// without a public name.
 ///
 /// Registered on a builder via
 /// [`with_known_pamms`](super::stream::PriceLevelStreamBuilder::with_known_pamms), so their
@@ -118,16 +118,12 @@ pub fn default_served_pamms() -> Vec<PriceLevelStreamConfig> {
         // The ElZorro router, which the stream keys its books by: a minimal proxy that emits the
         // pAMM swap event. Gas over 71 traced fills (2026-10-19): p50 ~35k, p90 ~68k, max ~97k.
         ("elzorro", "0xcf211b4dd0d2be5c173ea57bcf938fc61d1d3bd3", 105_000u64),
-        // Wilbrr, per Titan's venue docs, named by its address as auto-detection names it: an
+        // The Wilbrr router, per Titan's venue docs, which the stream keys its books by: an
         // ERC-1967 proxy that emits the pAMM swap event. It replaced 0x6e27bb69…, which has had no
         // swap since block 26,486,058. Gas is the integration test's router call less the router
         // overhead (2026-12-01, all storage cold): ~117k-157k, p50 ~134k. Traced fills, whose
         // senders warm storage first, cost less: p50 ~59k, max ~99k over 24 transactions.
-        (
-            "0x5f4ae506d1ae7531544d7f6c6548ad598176c685",
-            "0x5f4ae506d1ae7531544d7f6c6548ad598176c685",
-            140_000u64,
-        ),
+        ("wilbrr", "0x5f4ae506d1ae7531544d7f6c6548ad598176c685", 140_000u64),
         // A venue without a public name, named by its address as auto-detection names it. Gas
         // over 276 traced swap calls on the implementation live since 2026-11-26 (blocks
         // 26,500,287-26,526,966): p50 ~124k, p90 ~160k, max ~194k. The integration test measures

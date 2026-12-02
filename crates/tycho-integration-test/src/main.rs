@@ -2319,7 +2319,7 @@ const VENUE_FRESHNESS_ERRORS: &[(&str, &str, &str)] = &[
     // Wilbrr reverts `InactivePair(address,address)` in any block its executor has not posted
     // the pair's levels in: each update records its block number and `isActive` holds for that
     // block only.
-    ("0x5f4ae506d1ae7531544d7f6c6548ad598176c685", "InactivePair", "b830c139"),
+    ("wilbrr", "InactivePair", "b830c139"),
 ];
 
 /// The bare venue name of a pAMM component, or `None` for any other protocol system.
@@ -2611,12 +2611,9 @@ mod tests {
         "0xc72f21e158b62658fdcb745d786a43a205030f3c",
         "execution reverted: 0x2e8acb0d"
     )]
-    #[case::inactive_pair_bare_selector(
-        "0x5f4ae506d1ae7531544d7f6c6548ad598176c685",
-        "execution reverted: 0xb830c139"
-    )]
+    #[case::inactive_pair_bare_selector("wilbrr", "execution reverted: 0xb830c139")]
     #[case::inactive_pair_name(
-        "0x5f4ae506d1ae7531544d7f6c6548ad598176c685",
+        "wilbrr",
         "execution reverted: InactivePair(0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48, \
          0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2)"
     )]
