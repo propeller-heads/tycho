@@ -129,6 +129,11 @@ pub use state::HanjiState;
 /// Hanji's encoder on it.
 pub const PROTOCOL_SYSTEM: &str = "pamm:hanji";
 
+/// Protocol system stamped instead of [`PROTOCOL_SYSTEM`] by a feed built
+/// [`with_fallback_router`](HanjiFeedBuilder::with_fallback_router), which settles swaps through
+/// Hanji's fallback router.
+pub const FALLBACK_PROTOCOL_SYSTEM: &str = "fallback:pamm:hanji";
+
 /// Component type stamped on every market this integration emits.
 pub(crate) const PROTOCOL_TYPE: &str = "hanji_orderbook";
 
@@ -237,7 +242,8 @@ mod test_support;
 #[cfg(test)]
 mod tests {
     use tycho_execution::encoding::evm::{
-        get_router_address, HANJI_ORDERBOOK_ATTRIBUTE, HANJI_PROTOCOL_SYSTEM,
+        get_router_address, HANJI_FALLBACK_PROTOCOL_SYSTEM, HANJI_ORDERBOOK_ATTRIBUTE,
+        HANJI_PROTOCOL_SYSTEM,
     };
 
     use super::*;
@@ -325,6 +331,7 @@ mod tests {
     #[test]
     fn test_component_names_match_encoder() {
         assert_eq!(PROTOCOL_SYSTEM, HANJI_PROTOCOL_SYSTEM);
+        assert_eq!(FALLBACK_PROTOCOL_SYSTEM, HANJI_FALLBACK_PROTOCOL_SYSTEM);
         assert_eq!(ORDERBOOK_ATTRIBUTE, HANJI_ORDERBOOK_ATTRIBUTE);
     }
 }
