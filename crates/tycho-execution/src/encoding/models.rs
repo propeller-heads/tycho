@@ -240,6 +240,13 @@ impl Solution {
         self.origin = Some(origin);
         self
     }
+
+    /// Sets the smallest output the swap may return. `TychoRouter` rejects zero or a value above
+    /// `expected_amount_out`; encoding does not check either.
+    pub fn with_min_amount_out(mut self, min_amount_out: BigUint) -> Self {
+        self.min_amount_out = min_amount_out;
+        self
+    }
 }
 
 #[cfg(feature = "evm")]
@@ -251,9 +258,10 @@ impl Solution {
     /// Pays a signed subsidy on top of the swap output, through the subsidizing executor.
     ///
     /// - `expected_amount_out` must include the subsidy, or positive slippage capture takes it.
-    /// - `min_amount_out` must exclude it, so the swap fills when the payer skips the subsidy.
-    ///   Encoding does not check this: on a swap group before the last the subsidy is in another
-    ///   token, which the later swaps convert.
+    /// - `min_amount_out` may include it or not. Excluding it, the swap fills when the payer skips
+    ///   the subsidy. Including it, a skipped subsidy leaves the swap its slippage less the subsidy
+    ///   before it reverts. Encoding does not check either: on a swap group before the last the
+    ///   subsidy is in another token, which the later swaps convert.
     /// - Router and client fees apply to the subsidy.
     /// - Until [`EncodedSolution::write_subsidy_signature`], the swaps fill without the subsidy.
     /// - A cyclical solution (`token_in == token_out`) encodes without the subsidy, and its
