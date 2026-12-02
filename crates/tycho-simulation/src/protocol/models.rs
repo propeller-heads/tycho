@@ -257,7 +257,8 @@ pub struct Update {
     pub removed_pairs: HashMap<String, ProtocolComponent>,
     /// The block this update's states are priced for, when its producer prices them for one: the
     /// block they pass to `ProtocolSim::apply_block`. A quote from these states targets it.
-    /// `None` when absent from a serialized update.
+    /// `None` from a producer that prices for no block (the price level stream, or a header type
+    /// whose `HeaderLike::block` is `None`), and when absent from a serialized update.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_block: Option<BlockContext>,
 }

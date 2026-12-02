@@ -102,14 +102,15 @@ pub(crate) const MONTRA_HOOK_DISPATCH_GAS: u64 = 2_680;
 /// compute before or after the move.
 ///
 /// That block's timestamp is the decoder's projection of the next block's. Elysium makes blocks
-/// about every 100 ms with whole-second timestamps; on 871 recorded Elysium blocks the projection
-/// was a second early for 17 and a second late for 8. Inside an anti-snipe window the buy rate
-/// falls by `(start - total) / window` pips per second, so a buy quoted a second late is quoted at
-/// a rate up to one second's decay below what it pays (97,000 pips for a 10-second window from
-/// 990,000 to 20,000; about 540 for 1,800 seconds), and its output is overstated by that much; a
-/// second early, understated. A quote a second late can have the LP fee on before it switches
-/// on, which understates it; a second early, off after it switched on, which overstates it.
-/// Outside a window and an LP hold the timestamp changes nothing.
+/// about every 100 ms with whole-second timestamps, so the projection can be a second early or
+/// late, and early by a halt's length after one (`ExecutionBlockProjector`). Inside an anti-snipe
+/// window the buy rate falls by `(start - total) / window` pips per second, so a buy priced by a
+/// projection a second late is quoted at a rate up to one second's decay below what it pays (97,000
+/// pips for a 10-second window from 990,000 to 20,000; about 540 for 1,800 seconds), and its output
+/// is overstated by that much; by a projection a second early, understated. A projection a second
+/// late can have the LP fee on before it switches on, which understates the quote; one a second
+/// early, off after it switched on, which overstates it. Outside a window and an LP hold the
+/// timestamp changes nothing.
 ///
 /// The hook refuses a swap the pool cannot fill in full (`PartialFillRejected`) and a sell that
 /// leaves the price past the pool's opening tick (`PastOpening`); `check_swap_outcome` refuses

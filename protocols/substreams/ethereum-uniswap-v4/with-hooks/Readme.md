@@ -93,11 +93,13 @@ totals 5000 to 100000 pips), and without a window it accepts only a start rate o
 ### Quotes in the next block
 
 The decoder prices every state for its projection of the next block. Elysium makes a block about
-every 100 ms and timestamps whole seconds; on 871 recorded Elysium blocks the projection was a
-second early for 17 and a second late for 8. A second late, a buy inside an anti-snipe window is
-quoted at up to one second's decay below the rate it pays (97,000 pips for a 10-second window
-from 990,000 to 20,000), and a pool holding past its LP line can be quoted with its LP fee on one
-second early; a second early, the reverse. Outside those windows the timestamp changes nothing.
+every 100 ms and timestamps whole seconds, so the projection can be a second early or late, and
+early by a halt's length after one. With
+a projection a second late, a buy inside an anti-snipe window is quoted at up to one second's
+decay below the rate it pays (97,000 pips for a 10-second window from 990,000 to 20,000), and a
+pool holding past its LP line can be quoted with its LP fee on a second before it switches on;
+with a projection a second early, the reverse. Outside those windows the timestamp changes
+nothing.
 
 ## Ascend on Elysium
 
@@ -211,8 +213,8 @@ the hook that no attribute reads.
 ### Quotes in the next block for Ascend
 
 A sell on a pool with bid inventory depends on the block timestamp through the observation and the
-600 s window. The decoder prices its projection of the next block, which can be a second off on
-Elysium (25 of 871 recorded blocks). A swap that lands in the second of the pool's last
-observation, on a pool whose price moved since, rejects the fill, while a quote for the following
-second re-observes and may include it. The difference reaches only sells on the 45 pools funded to
-block 8364931, and the route's minimum output bounds it.
+600 s window. The decoder prices its projection of the next block, which can be a second early or
+late on Elysium, and early by a halt's length after one. A swap that lands in the second of the pool's last observation, on a pool whose
+price moved since, rejects the fill, while a quote for the following second re-observes and may
+include it. The difference reaches only sells on the 45 pools funded to block 8364931, and the
+route's minimum output bounds it.
