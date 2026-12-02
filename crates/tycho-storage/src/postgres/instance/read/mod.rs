@@ -1,3 +1,4 @@
+mod block;
 mod component;
 mod contract;
 mod state;
