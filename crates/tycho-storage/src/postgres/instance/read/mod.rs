@@ -1,6 +1,14 @@
 mod block;
 mod component;
 mod contract;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the cached gateway decodes traced entry points in the next commit"
+    )
+)]
+mod entry_point;
 mod extraction_state;
 mod pause;
 mod protocol_system;
