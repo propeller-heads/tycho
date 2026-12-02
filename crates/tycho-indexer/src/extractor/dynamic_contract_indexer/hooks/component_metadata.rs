@@ -417,7 +417,6 @@ impl MetadataGeneratorRegistry {
         }
     }
 
-    #[cfg(test)]
     pub(super) fn register_hook_generator(
         &mut self,
         hook_address: Address,
