@@ -406,14 +406,21 @@ where
         let mut contracts_map = HashMap::new();
         let mut msg_failed_components = HashSet::new();
 
+        // The block the client advanced the chain to. A round that advanced none carries only
+        // the messages of extractors behind the others, and takes the newest of their headers.
         let header = msg
-            .state_msgs
-            .values()
-            .next()
-            .ok_or_else(|| StreamDecodeError::Fatal("Missing block!".into()))?
-            .header
-            .clone();
-
+            .round_header()
+            .or_else(|| {
+                msg.state_msgs
+                    .values()
+                    .map(|state_msg| &state_msg.header)
+                    .max_by_key(|header| {
+                        (*header)
+                            .clone()
+                            .block_number_or_timestamp()
+                    })
+            })
+            .ok_or_else(|| StreamDecodeError::Fatal("Missing block!".into()))?;
         let block_number = header
             .clone()
             .block_number_or_timestamp();
@@ -1206,9 +1213,9 @@ where
         }
 
         // `header` is the block being built, so it already *is* the execution block — unlike
-        // `decode`, there is nothing to project forward here. Only the delta-applied clones need
-        // advancing: this path is read-only, and the stored states were already advanced to this
-        // block by `decode()` on the confirmed stream.
+        // `decode`, there is nothing to project forward here. Only the delta-applied clones are
+        // advanced: this path is read-only. The stored states stay at the block `decode()`
+        // projected from the confirmed stream, whose timestamp can differ from this header's.
         let execution_block = current_block
             .as_ref()
             .map(|header| BlockContext::new(header.number, header.timestamp));
@@ -1575,21 +1582,10 @@ mod tests {
     use alloy::primitives::{address, aliases::U112};
     use mockall::predicate::*;
     use rstest::*;
-    use tycho_client::feed::BlockHeader;
+    use tycho_client::feed::{BlockHeader, SynchronizerState};
     use tycho_common::{models::Chain, Bytes};
 
     use super::*;
-
-    fn header_at(number: u64, timestamp: u64, partial: Option<u32>) -> BlockHeader {
-        BlockHeader {
-            hash: Bytes::from([0u8; 32]),
-            number,
-            parent_hash: Bytes::from([0u8; 32]),
-            revert: false,
-            timestamp,
-            partial_block_index: partial,
-        }
-    }
 
     /// A block-sensitive state whose execution timestamp we can read back.
     fn block_sensitive_state() -> Box<dyn ProtocolSim> {
@@ -1833,6 +1829,86 @@ mod tests {
         // The snapshot (block 21284145, 1732771799) and the delta (block 21284148, 1732771835) are
         // three blocks and 36 seconds apart: the next block is 12 seconds after the delta.
         assert_eq!(update.execution_block, Some(BlockContext::new(21_284_149, 1_732_771_847)));
+    }
+
+    /// The delta round of `uniswap_v2` at block 21_284_148, with a second extractor whose
+    /// message carries `lagging` and whose synchronizer is Delayed at it.
+    fn round_with_a_lagging_extractor(lagging: BlockHeader) -> FeedMessage<BlockHeader> {
+        let mut msg = load_test_msg("uniswap_v2_delta");
+        let mut lagging_msg = msg
+            .state_msgs
+            .values()
+            .next()
+            .expect("the delta carries one extractor's message")
+            .clone();
+        lagging_msg.header = lagging.clone();
+        lagging_msg.deltas = None;
+        lagging_msg.snapshots = Default::default();
+        lagging_msg.removed_components = Default::default();
+        msg.state_msgs
+            .insert("lagging_extractor".to_owned(), lagging_msg);
+        msg.sync_states
+            .insert("lagging_extractor".to_owned(), SynchronizerState::Delayed(lagging));
+        msg
+    }
+
+    #[tokio::test]
+    async fn test_decode_takes_the_header_the_round_advanced_to() {
+        let decoder = setup_decoder(true).await;
+        decoder
+            .decode(&load_test_msg("uniswap_v2_snapshot"))
+            .await
+            .expect("decode failure");
+        let msg = round_with_a_lagging_extractor(BlockHeader {
+            number: 21_284_147,
+            timestamp: 1_732_771_823,
+            ..Default::default()
+        });
+
+        let update = decoder
+            .decode(&msg)
+            .await
+            .expect("decode failure");
+
+        assert_eq!(update.block_number, 21_284_148);
+        // Ethereum steps 12 s from the header's 1_732_771_835.
+        assert_eq!(update.execution_block, Some(BlockContext::new(21_284_149, 1_732_771_847)));
+    }
+
+    #[tokio::test]
+    async fn test_decode_takes_the_revert_over_a_lagging_extractors_newer_header() {
+        let decoder = setup_decoder(true).await;
+        decoder
+            .decode(&load_test_msg("uniswap_v2_snapshot"))
+            .await
+            .expect("decode failure");
+        // `uniswap_v2` reverts to block 21_284_147, while the lagging extractor still sends block
+        // 21_284_148 of the abandoned fork.
+        let mut msg = round_with_a_lagging_extractor(BlockHeader {
+            number: 21_284_148,
+            timestamp: 1_732_771_835,
+            ..Default::default()
+        });
+        let revert = BlockHeader {
+            number: 21_284_147,
+            timestamp: 1_732_771_823,
+            revert: true,
+            ..Default::default()
+        };
+        msg.state_msgs
+            .get_mut("uniswap_v2")
+            .expect("the delta's extractor")
+            .header = revert.clone();
+        msg.sync_states
+            .insert("uniswap_v2".to_owned(), SynchronizerState::Ready(revert));
+
+        let update = decoder
+            .decode(&msg)
+            .await
+            .expect("decode failure");
+
+        assert_eq!(update.block_number, 21_284_147);
+        assert_eq!(update.execution_block, Some(BlockContext::new(21_284_148, 1_732_771_835)));
     }
 
     #[tokio::test]
@@ -2525,7 +2601,7 @@ mod tests {
             state_msgs: HashMap::from([(
                 "uniswap_v4_hooks".to_string(),
                 StateSyncMessage {
-                    header: header_at(1, 1_000, None),
+                    header: BlockHeader { number: 1, timestamp: 1_000, ..Default::default() },
                     snapshots: Snapshot {
                         states: HashMap::from([(id.to_string(), snapshot)]),
                         vm_storage: HashMap::new(),
