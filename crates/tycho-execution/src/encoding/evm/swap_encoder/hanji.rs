@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use alloy::sol_types::SolValue;
+use alloy::{primitives::Address, sol_types::SolValue};
 use tycho_common::{models::Chain, Bytes};
 
 use crate::encoding::{
@@ -43,35 +43,9 @@ impl SwapEncoder for HanjiSwapEncoder {
         swap: &Swap,
         _context: &EncodingContext,
     ) -> Result<Vec<u8>, EncodingError> {
-        let component = swap.component();
-        let orderbook = get_static_attribute(swap, HANJI_ORDERBOOK_ATTRIBUTE).map_err(|e| {
-            EncodingError::FatalError(format!("Hanji component {}: {e}", component.id))
-        })?;
-        let orderbook = bytes_to_address(&Bytes::from(orderbook)).map_err(|e| {
-            EncodingError::FatalError(format!(
-                "Hanji component {}: attribute {HANJI_ORDERBOOK_ATTRIBUTE}: {e}",
-                component.id
-            ))
-        })?;
-        let [base, quote] = component.tokens.as_slice() else {
-            return Err(EncodingError::FatalError(format!(
-                "Hanji component {} lists {} tokens, not a base and a quote",
-                component.id,
-                component.tokens.len()
-            )));
-        };
-        let token_in = &swap.token_in().address;
-        let token_out = &swap.token_out().address;
-        let in_market =
-            (token_in == base && token_out == quote) || (token_in == quote && token_out == base);
-        if !in_market {
-            return Err(EncodingError::InvalidInput(format!(
-                "Hanji component {} trades {base} against {quote}, not {token_in} for {token_out}",
-                component.id
-            )));
-        }
-        let token_in = convert_to_router_token(bytes_to_address(token_in)?);
-        let token_out = convert_to_router_token(bytes_to_address(token_out)?);
+        let orderbook = orderbook_of_market(swap)?;
+        let token_in = convert_to_router_token(bytes_to_address(&swap.token_in().address)?);
+        let token_out = convert_to_router_token(bytes_to_address(&swap.token_out().address)?);
         Ok((orderbook, token_in, token_out).abi_encode_packed())
     }
 
@@ -82,6 +56,38 @@ impl SwapEncoder for HanjiSwapEncoder {
     fn clone_box(&self) -> Box<dyn SwapEncoder> {
         Box::new(self.clone())
     }
+}
+
+/// The proxy orderbook of the swap's Hanji component, once the swap's tokens are checked to be the
+/// component's pair, in either direction. The component's tokens are the base then the quote.
+pub(super) fn orderbook_of_market(swap: &Swap) -> Result<Address, EncodingError> {
+    let component = swap.component();
+    let orderbook = get_static_attribute(swap, HANJI_ORDERBOOK_ATTRIBUTE)
+        .map_err(|e| EncodingError::FatalError(format!("Hanji component {}: {e}", component.id)))?;
+    let orderbook = bytes_to_address(&Bytes::from(orderbook)).map_err(|e| {
+        EncodingError::FatalError(format!(
+            "Hanji component {}: attribute {HANJI_ORDERBOOK_ATTRIBUTE}: {e}",
+            component.id
+        ))
+    })?;
+    let [base, quote] = component.tokens.as_slice() else {
+        return Err(EncodingError::FatalError(format!(
+            "Hanji component {} lists {} tokens, not a base and a quote",
+            component.id,
+            component.tokens.len()
+        )));
+    };
+    let token_in = &swap.token_in().address;
+    let token_out = &swap.token_out().address;
+    let in_market =
+        (token_in == base && token_out == quote) || (token_in == quote && token_out == base);
+    if !in_market {
+        return Err(EncodingError::InvalidInput(format!(
+            "Hanji component {} trades {base} against {quote}, not {token_in} for {token_out}",
+            component.id
+        )));
+    }
+    Ok(orderbook)
 }
 
 #[cfg(test)]

@@ -212,9 +212,11 @@ Each concrete router has its own executor, and each executor holds one router ad
 | `NativeFallbackRouter` | `NativeFallbackExecutor` | none: runs first | `[tokenIn: 20][tokenOut: 20][nativeDataLength: 4][nativeData][fallback]` |
 | `LiquoriceFallbackRouter` | `LiquoriceFallbackExecutor` | none: runs first | `[tokenIn: 20][tokenOut: 20][calldataLength: 4][settlement calldata][fallback]` |
 | `BaibaiFallbackRouter` | `BaibaiFallbackExecutor` | `quoteFor` with the router as taker | `[tokenIn: 20][tokenOut: 20][fallback]` |
+| `HanjiFallbackRouter` | `HanjiFallbackExecutor` | none: runs first | `[tokenIn: 20][tokenOut: 20][orderbook: 20][fallback]` |
 
-A router whose `_runsPrimaryFirst()` is true has its price signed off-chain: the primary runs first, neither side is
-quoted, and the fallback runs only when the primary fails.
+A router whose `_runsPrimaryFirst()` is true runs the primary first, quotes neither side, and runs the fallback only
+when the primary fails: the signed-quote routers, whose price is signed off-chain, and `HanjiFallbackRouter`, whose
+primary has no quote a contract caller can trust.
 
 `MetricFallbackRouter` quotes the pool by simulation: `simulatePrimary` runs the pool's swap and reverts with the
 amount the receiver got. A pool revert (a stale oracle, say) quotes zero. Metric's quoters do not fit: the v1
@@ -262,6 +264,18 @@ for its quotes to match the direct executor's. A revert, fewer than two words re
 and the quote token quote zero. The router approves the entrypoint for `amountIn`, calls `swapExactAmountIn` with a
 zero minimum and the receiver as recipient, and revokes the approval. Input the entrypoint does not pull goes back
 to the caller, as for Bebop.
+
+`HanjiFallbackRouter` runs one Hanji proxy orderbook, the caller-chosen address in the swap data, first and unquoted.
+Hanji's quoter helper reads only the book whitelisted callers get, a simulated fill costs as much as the fill, and the
+book's usual failure is going empty a few seconds after its keepers stop pushing prices, which running it first
+catches. The swap is in ERC20s: where a market trades native ETH, the swap names the router's immutable `weth`, and the
+router unwraps an input before the fill and wraps a native output (and a buy's native refund) after it. `swap` reads
+the orderbook's `getConfig` and requires the swap's pair, with `weth` on the native side. The fill checks are
+`HanjiExecutor`'s: a sell must fill every share, and a buy must leave unspent less than the cost of two more shares; a
+fill that fails them reverts inside `executePrimary`, so the fallback gets the whole input. The router approves an ERC20
+input for the whole units the orderbook takes and revokes it, forwards the output to the receiver, and returns input
+the orderbook did not take to the caller, as for Bebop. Hanji fills a contract off its whitelist against a wider
+book, so Hanji should whitelist the router.
 
 The sections below describe `PropAMMFallbackRouter`; "pAMM" is the primary there.
 
@@ -363,16 +377,16 @@ Constraints:
   on execution); a zero quoter quotes Uniswap V3 by simulation. Every other protocol is addressed per swap, so no chain
   needs a variant of the contract -- a protocol a chain needs is a new byte in the shared enum.
 - `scripts/deploy-fallback-router.js` deploys the router `FALLBACK_ROUTER` names (`propamm`, the default, `metric`,
-  `bebop`, `hashflow`, `native`, `liquorice` or `baibai`) through the CREATE2 factory, reading `poolManager` and
+  `bebop`, `hashflow`, `native`, `liquorice`, `baibai` or `hanji`) through the CREATE2 factory, reading `poolManager` and
   `fluidLiquidity` from the chain's `uniswap_v4` and `fluid_v1` entries in `config/executor_deployments.json` and the static quoter from the script's own
   `STATIC_QUOTERS` map (Eden Network's deployments), zeroing whichever is missing. Bebop adds the `rfq:bebop` settlement and router; Hashflow adds
   the `rfq:hashflow` router; Native adds the `rfq:native` router; Liquorice adds the `rfq:liquorice` settlement
-  and balance manager; BaiBai adds the `pamm:baibai` entrypoint.
+  and balance manager; BaiBai adds the `pamm:baibai` entrypoint; Hanji adds the `native_wrapper` wrapped native token.
 - The executor then goes through `deploy-executors.js` like any executor: add an entry with the printed router address
   to `executor_deployments.json` and list it under the chain (`fallback` for `PropAMMFallbackExecutor`,
   `fallback:rfq:metric` for `MetricFallbackExecutor`, `fallback:rfq:bebop` for `BebopFallbackExecutor`,
   `fallback:rfq:hashflow` for `HashflowFallbackExecutor`, `fallback:rfq:native` for `NativeFallbackExecutor`,
-  `fallback:rfq:liquorice` for `LiquoriceFallbackExecutor`, `fallback:pamm:baibai` for `BaibaiFallbackExecutor`). An entry holds the zero address until its router is
+  `fallback:rfq:liquorice` for `LiquoriceFallbackExecutor`, `fallback:pamm:baibai` for `BaibaiFallbackExecutor`, `fallback:pamm:hanji` for `HanjiFallbackExecutor`). An entry holds the zero address until its router is
   deployed; the executor constructor rejects it. A Bebop, Hashflow, Native or Liquorice router also needs its
   address as `fallback_router` under its protocol in `protocol_specific_addresses.json`; the Native entry also needs
   `router_v6`, and the Liquorice entry `settlement_address` and `balance_manager_address`. Liquorice must allow a

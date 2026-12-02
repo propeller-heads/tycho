@@ -18,6 +18,7 @@ pub use fallback::{FallbackProtocol, FallbackSwapData};
 mod fermiswap;
 mod fluid_v1;
 mod hanji;
+mod hanji_fallback;
 mod hashflow;
 mod hashflow_fallback;
 mod lido_v4;

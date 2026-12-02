@@ -11,7 +11,7 @@ use tycho_execution::encoding::{
     evm::{
         testing_utils::MockRFQState,
         utils::{biguint_to_u256, write_calldata_to_file},
-        HANJI_ORDERBOOK_ATTRIBUTE, HANJI_PROTOCOL_SYSTEM,
+        HANJI_FALLBACK_PROTOCOL_SYSTEM, HANJI_ORDERBOOK_ATTRIBUTE, HANJI_PROTOCOL_SYSTEM,
     },
     models::{default_token, Solution, Swap, UserTransferType},
 };
@@ -4712,6 +4712,86 @@ fn test_sequential_encoding_strategy_hanji() {
         vec![
             hanji_swap(HANJI_ETH_USDC, eth(), usdc_on_base(), true),
             hanji_swap(HANJI_CBBTC_USDC, cbbtc_on_base(), usdc_on_base(), false),
+        ],
+    );
+}
+
+/// A swap through `HanjiFallbackRouter` on the Hanji market behind `orderbook`, whose tokens are
+/// `base_token` then `quote_token` (WETH for a native side, as a feed built for the fallback router
+/// publishes it), selling the base token when `sell_base`, with the Uniswap V3 `pool` as fallback.
+fn hanji_fallback_swap(
+    orderbook: &str,
+    base_token: Bytes,
+    quote_token: Bytes,
+    sell_base: bool,
+    pool: &str,
+) -> Swap {
+    let swap = hanji_swap(orderbook, base_token, quote_token, sell_base);
+    let mut market = swap.component().clone();
+    market.protocol_system = HANJI_FALLBACK_PROTOCOL_SYSTEM.into();
+    Swap::new(market, swap.token_in().clone(), swap.token_out().clone(), BigUint::ZERO)
+        .with_user_data(Bytes::from(
+            format!(r#"{{"fallback_protocol":"uniswap_v3","pool":"{pool}"}}"#).as_bytes(),
+        ))
+}
+
+const BASE_USDC_WETH_USV3: &str = "0xd0b53d9277642d899df5c87a3966a349a798f224";
+const BASE_CBBTC_USDC_USV3: &str = "0xfbb6eed8e7aa03b138556eedaf5d271a5e1e43ef";
+
+/// Selling 0.5 WETH for USDC: the fallback router unwraps it and sends native ETH.
+#[test]
+fn test_single_encoding_strategy_hanji_fallback_sell_weth() {
+    write_route_on_base(
+        "test_single_encoding_strategy_hanji_fallback_sell_weth",
+        500_000_000_000_000_000,
+        vec![hanji_fallback_swap(
+            HANJI_ETH_USDC,
+            weth_on_base(),
+            usdc_on_base(),
+            true,
+            BASE_USDC_WETH_USV3,
+        )],
+    );
+}
+
+/// Buying WETH with 1,000 USDC: the fallback router wraps the native ETH it receives.
+#[test]
+fn test_single_encoding_strategy_hanji_fallback_buy_weth() {
+    write_route_on_base(
+        "test_single_encoding_strategy_hanji_fallback_buy_weth",
+        1_000_000_000,
+        vec![hanji_fallback_swap(
+            HANJI_ETH_USDC,
+            weth_on_base(),
+            usdc_on_base(),
+            false,
+            BASE_USDC_WETH_USV3,
+        )],
+    );
+}
+
+/// WETH -> (Hanji ETH/USDC) -> USDC -> (Hanji cbBTC/USDC) -> cbBTC, both through the fallback
+/// router: the second hop is funded by the first hop's output.
+#[test]
+fn test_sequential_encoding_strategy_hanji_fallback() {
+    write_route_on_base(
+        "test_sequential_encoding_strategy_hanji_fallback",
+        500_000_000_000_000_000,
+        vec![
+            hanji_fallback_swap(
+                HANJI_ETH_USDC,
+                weth_on_base(),
+                usdc_on_base(),
+                true,
+                BASE_USDC_WETH_USV3,
+            ),
+            hanji_fallback_swap(
+                HANJI_CBBTC_USDC,
+                cbbtc_on_base(),
+                usdc_on_base(),
+                false,
+                BASE_CBBTC_USDC_USV3,
+            ),
         ],
     );
 }

@@ -70,6 +70,7 @@ const deploy_protocols = {
         "fallback:rfq:bebop",
         "fallback:rfq:native",
         "fallback:pamm:baibai",
+        "fallback:pamm:hanji",
         "pancakeswap_infinity_cl",
         "subsidy",
     ],

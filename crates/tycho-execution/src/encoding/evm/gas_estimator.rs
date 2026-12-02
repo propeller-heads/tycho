@@ -4,8 +4,9 @@ use tycho_common::models::Chain;
 use super::{
     constants::{
         BAIBAI_FALLBACK_PROTOCOL_SYSTEM, BAIBAI_PROTOCOL_SYSTEM, FALLBACK_PREFIX,
-        HANJI_PROTOCOL_SYSTEM, METRIC_FALLBACK_PROTOCOL_SYSTEM, PRICE_LEVEL_STREAM_PREFIX,
-        SIGNED_QUOTE_FALLBACK_PROTOCOL_SYSTEMS, SLIPSTREAMS_FORKS, UNISWAP_V3_FORKS,
+        HANJI_FALLBACK_PROTOCOL_SYSTEM, HANJI_PROTOCOL_SYSTEM, METRIC_FALLBACK_PROTOCOL_SYSTEM,
+        PRICE_LEVEL_STREAM_PREFIX, SIGNED_QUOTE_FALLBACK_PROTOCOL_SYSTEMS, SLIPSTREAMS_FORKS,
+        UNISWAP_V3_FORKS,
     },
     group_swaps::group_swaps,
     subsidy::encoded_subsidy,
@@ -158,11 +159,22 @@ fn fallback_quote_gas(swap: &Swap) -> u64 {
 }
 
 /// Whether the fallback router quotes the fallback before it picks a side. The signed-quote
-/// routers run their primary first, unquoted.
+/// routers and `HanjiFallbackRouter` run their primary first, unquoted.
 fn quotes_fallback(protocol_system: &str) -> bool {
     protocol_system.starts_with(FALLBACK_PREFIX) &&
+        protocol_system != HANJI_FALLBACK_PROTOCOL_SYSTEM &&
         !SIGNED_QUOTE_FALLBACK_PROTOCOL_SYSTEMS.contains(&protocol_system)
 }
+
+/// Gas `HanjiFallbackRouter` adds to a Hanji fill on top of `FALLBACK_ROUTER_OVERHEAD_GAS`: reading
+/// the orderbook's config, approving and revoking an ERC20 input or unwrapping a native one,
+/// wrapping a native output, forwarding the output and returning the unfilled input. Measured on a
+/// Base fork as the router's swap minus the same fill by a contract calling the orderbook directly,
+/// for 0.5 WETH, 1,000 USDC or 0.01 cbBTC in each direction of the three markets: 70k selling WETH
+/// for USDC, 133k buying WETH with USDC, 82k selling and 111k buying cbBTC for USDC, 105k selling
+/// cbBTC for WETH and 106k buying it with WETH, a median of 106k. One budget for all of them: the
+/// estimate ranks routes, and this is the typical cost.
+const HANJI_FALLBACK_ROUTER_GAS: u64 = 65_000;
 
 /// Gas for the entrypoint's `quoteFor`, which `BaibaiFallbackRouter` calls on top of the fallback
 /// quote. It costs about 40k on Base but warms the entrypoint, so the BaiBai swap after it costs
@@ -393,6 +405,10 @@ pub fn estimate_transfer_overhead(
     // `BaibaiFallbackRouter` approves the entrypoint itself, which pays the receiver directly.
     if protocol_system == BAIBAI_FALLBACK_PROTOCOL_SYSTEM {
         overhead += BigUint::from(TOKEN_APPROVAL_GAS);
+    }
+
+    if protocol_system == HANJI_FALLBACK_PROTOCOL_SYSTEM {
+        overhead += BigUint::from(HANJI_FALLBACK_ROUTER_GAS);
     }
 
     // The signed-quote routers approve the venue themselves and forward the output.
@@ -684,6 +700,23 @@ mod tests {
         // entrypoint approval                  25_000  ← TOKEN_APPROVAL_GAS
         // quoteFor                             10_000  ← BAIBAI_QUOTE_FOR_GAS
         // fallback quote (Uniswap V3)          30_000  ← fallback_quote_gas
+        // pool gas                            100_000
+        // fee output transfer                  60_000
+        assert_eq!(gas, BigUint::from(305_000u64));
+    }
+
+    /// `HanjiFallbackRouter` runs the orderbook first, so it quotes no fallback.
+    #[test]
+    fn test_single_hanji_fallback_router() {
+        let solution = make_solution(vec![make_fallback_swap(
+            HANJI_FALLBACK_PROTOCOL_SYSTEM,
+            &uniswap_v3_fallback(),
+        )]);
+        let gas = estimate_gas_usage(&solution, Strategy::Single);
+
+        // user transfer (TransferFrom)         40_000  ← DEFAULT_TOKEN_TRANSFER_GAS
+        // fallback router overhead             40_000  ← FALLBACK_ROUTER_OVERHEAD_GAS
+        // Hanji router work                    65_000  ← HANJI_FALLBACK_ROUTER_GAS
         // pool gas                            100_000
         // fee output transfer                  60_000
         assert_eq!(gas, BigUint::from(305_000u64));
