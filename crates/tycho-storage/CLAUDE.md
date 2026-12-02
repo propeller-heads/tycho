@@ -26,8 +26,12 @@ each connection.
 These reads use the instance tables: `get_protocol_components`, `get_component_tvls`,
 `get_protocol_states`, `get_component_balances`, `get_contract`, `get_contracts`,
 `get_account_balances` (no native balance), `get_tokens`, `get_token_prices`, `get_token_owners`,
-`get_block` (the shared `public.block` table) and `get_state` (the extraction state of the bound
-instance; an unbound gateway returns `StorageError::Unexpected`).
+`get_block` (the shared `public.block` table), `get_state` (the extraction state of the bound
+instance; an unbound gateway returns `StorageError::Unexpected`), `get_protocol_systems` (the names
+of the protocols with an active instance), `get_component_pauses` (the open pauses of the chain,
+from the shared `public.component_pause` table; the pause writes stay off) and
+`get_traced_entry_points_by_component` (the traced entry points of the active instance of the
+protocol, paged by component).
 
 These calls still fail with `StorageError::Unsupported` (`old_gateway_off`), and so does a batch
 without an instance:
@@ -37,7 +41,6 @@ without an instance:
 | `delete_contract`, `delete_protocol_components`, `pause_components`, `unpause_components`, `upsert_component_tvl` | write path (WS1) |
 | `get_entry_points`, `get_entry_points_tracing_params`, `get_traced_entry_points` | DCI startup reads: a later read path PR (WS2, PR 9d) |
 | `state_snapshot` | entity cache startup snapshot (WS3) |
-| `get_protocol_systems`, `get_component_pauses`, `get_traced_entry_points_by_component` | next read path PR (9b) |
 | `get_delta`, `get_accounts_delta`, `get_protocol_states_delta`, `get_balance_deltas`, `get_tx` | none: no plan to port |
 
 `GatewayBuilder::enable_token_cache` and `set_component_index` still set their flags, but nothing
@@ -80,7 +83,10 @@ postgres/
     │   ├── block.rs    — blocks from the shared `public.block` table
     │   ├── component.rs — protocol components and their TVL from the active instance of each protocol
     │   ├── contract.rs — contracts, slots and account balances of a protocol's active instance at a version within the history retention and not before the base block of the instance
+    │   ├── entry_point.rs — traced entry points of a protocol's active instance, paged by component
     │   ├── extraction_state.rs — cursor, block hash and attributes of one instance
+    │   ├── pause.rs    — open component pauses of a chain, from the shared `public.component_pause` table
+    │   ├── protocol_system.rs — names of the protocols with an active instance
     │   ├── state.rs    — protocol state and component balances of the active instance at a version within the history retention and not before the base block of the instance
     │   ├── token.rs    — tokens, prices and token owners; tokens by `token.address`, owners and the traded filter from the active instances
     │   └── version.rs  — `resolve_version`: which rows answer a version (`ReadAt`: current, or current and history); the one-row-per-key rule (`unique_by_key`, `unique_by_key_nested`)
