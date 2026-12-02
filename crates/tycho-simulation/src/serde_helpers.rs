@@ -322,4 +322,27 @@ mod tests {
         assert!(roundtripped.states.is_empty());
         assert!(roundtripped.new_pairs.is_empty());
     }
+
+    #[test]
+    fn update_serializes_its_execution_block() {
+        use tycho_common::simulation::protocol_sim::BlockContext;
+
+        let update = Update::new(100, HashMap::new(), HashMap::new())
+            .set_execution_block(BlockContext::new(101, 1_000));
+
+        let json = serde_json::to_value(&update).unwrap();
+
+        assert_eq!(json["execution_block"], serde_json::json!({"number": 101, "timestamp": 1_000}));
+        let roundtripped: Update = serde_json::from_value(json).unwrap();
+        assert_eq!(roundtripped.execution_block, Some(BlockContext::new(101, 1_000)));
+    }
+
+    #[test]
+    fn update_without_an_execution_block_omits_the_field() {
+        let update = Update::new(100, HashMap::new(), HashMap::new());
+
+        let json = serde_json::to_value(&update).unwrap();
+
+        assert!(json.get("execution_block").is_none());
+    }
 }

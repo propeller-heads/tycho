@@ -14,7 +14,7 @@ use tokio_retry2::{
     strategy::{jitter, ExponentialFactorBackoff},
     Retry, RetryError,
 };
-use tycho_common::Bytes;
+use tycho_common::{simulation::protocol_sim::BlockContext, Bytes};
 use tycho_execution::encoding::evm::utils::bytes_to_address;
 use tycho_simulation::evm::protocol::u256_num::u256_to_biguint;
 
@@ -97,25 +97,25 @@ pub async fn simulate_swap_transaction_before_block(
     .await
 }
 
-/// [`simulate_swap_transaction`], but in the context of the block after `block`: the next number,
-/// and a timestamp `block_time_secs` later. A swap quoted on `block`'s state executes there at the
-/// earliest, and the tycho-simulation decoder prices states that implement
-/// `ProtocolSim::apply_block` for that block, so their time-dependent quotes are compared against
-/// the execution they predict. A pending block, whose hash is zero, simulates on the pending state
-/// as [`simulate_swap_transaction`] does.
+/// [`simulate_swap_transaction`], but in the context of `execution_block`, the block after `block`.
+/// A swap quoted on `block`'s state executes there at the earliest, and the tycho-simulation
+/// decoder prices states that implement `ProtocolSim::apply_block` for that block
+/// (`Update::execution_block`), so their time-dependent quotes are compared against the execution
+/// they predict. A pending block, whose hash is zero, simulates on the pending state as
+/// [`simulate_swap_transaction`] does.
 pub async fn simulate_swap_transaction_next_block(
     rpc_tools: &RPCTools,
     execution_info: HashMap<String, TychoExecutionInput>,
     block: &Block,
     router_overwrites_data: RouterOverwritesData,
-    block_time_secs: u64,
+    execution_block: BlockContext,
 ) -> SwapSimulationResult {
     simulate_swap_transaction_on(
         rpc_tools,
         execution_info,
         block,
         router_overwrites_data,
-        SimulationBase::NextBlock { block_time_secs },
+        SimulationBase::NextBlock { execution_block },
     )
     .await
 }
@@ -926,15 +926,16 @@ mod tests {
         assert_eq!(call, (BlockId::from(PARENT_HASH), Some(number_and_time())));
     }
 
-    /// In the block after a mined block, a simulation reads the mined block's state with the next
-    /// number and a timestamp one block time later.
+    /// In the block after a mined block, a simulation reads the mined block's state with the
+    /// execution block's number and timestamp.
     #[tokio::test]
-    async fn in_the_next_block_the_simulation_reads_the_state_one_block_time_later() {
-        let call = traced_call(SimulationBase::NextBlock { block_time_secs: 2 }, true).await;
+    async fn in_the_next_block_the_simulation_runs_in_the_execution_block() {
+        let execution_block = BlockContext::new(NUMBER + 1, TIMESTAMP + 1);
+        let call = traced_call(SimulationBase::NextBlock { execution_block }, true).await;
 
         let next_block = BlockOverrides {
             number: Some(U256::from(NUMBER + 1)),
-            time: Some(TIMESTAMP + 2),
+            time: Some(TIMESTAMP + 1),
             ..Default::default()
         };
         assert_eq!(call, (BlockId::from(NUMBER), Some(next_block)));
@@ -945,7 +946,8 @@ mod tests {
     async fn a_pending_block_reads_the_pending_state_whatever_the_base() {
         let after = traced_call(SimulationBase::AfterBlock, false).await;
         let before = traced_call(SimulationBase::BeforeBlock, false).await;
-        let next = traced_call(SimulationBase::NextBlock { block_time_secs: 2 }, false).await;
+        let execution_block = BlockContext::new(NUMBER + 1, TIMESTAMP + 1);
+        let next = traced_call(SimulationBase::NextBlock { execution_block }, false).await;
 
         let pending = (BlockId::from(BlockNumberOrTag::Pending), None);
         assert_eq!(after, pending);

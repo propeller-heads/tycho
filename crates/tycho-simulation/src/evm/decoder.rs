@@ -1094,17 +1094,19 @@ where
                 .contains(id)
         });
 
-        if let Some(header) = current_block.as_ref() {
-            let execution_block = state_guard
+        let execution_block = current_block.as_ref().map(|header| {
+            state_guard
                 .execution_block
-                .project(header);
+                .project(header)
+        });
+        if let Some(execution_block) = &execution_block {
             let decoder_state = &mut *state_guard;
             Self::refresh_execution_block(
                 &mut updated_states,
                 &mut decoder_state.states,
                 &decoder_state.failed_components,
                 &removed_pairs,
-                &execution_block,
+                execution_block,
             );
         }
 
@@ -1135,10 +1137,14 @@ where
         }
 
         // Send the tick with all updated states
-        Ok(Update::new(block_number, updated_states, new_pairs)
+        let update = Update::new(block_number, updated_states, new_pairs)
             .set_is_partial(is_partial)
             .set_removed_pairs(removed_pairs)
-            .set_sync_states(msg.sync_states.clone()))
+            .set_sync_states(msg.sync_states.clone());
+        Ok(match execution_block {
+            Some(execution_block) => update.set_execution_block(execution_block),
+            None => update,
+        })
     }
 
     /// Applies pending deltas from one or more `TxDeltaIndexer`s against the current confirmed
@@ -1208,14 +1214,20 @@ where
         // `decode`, there is nothing to project forward here. Only the delta-applied clones need
         // advancing: this path is read-only, and the stored states were already advanced to this
         // block by `decode()` on the confirmed stream.
-        if let Some(header) = current_block.as_ref() {
-            let execution_block = BlockContext::new(header.number, header.timestamp);
+        let execution_block = current_block
+            .as_ref()
+            .map(|header| BlockContext::new(header.number, header.timestamp));
+        if let Some(execution_block) = &execution_block {
             for state in updated_states.values_mut() {
-                state.apply_block(&execution_block);
+                state.apply_block(execution_block);
             }
         }
 
-        Ok(Update::new(block_number, updated_states, HashMap::new()))
+        let update = Update::new(block_number, updated_states, HashMap::new());
+        Ok(match execution_block {
+            Some(execution_block) => update.set_execution_block(execution_block),
+            None => update,
+        })
     }
 
     /// Sets one extractor's account deltas as overrides on each pool that has the extractor's
@@ -1814,6 +1826,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_decode_reports_the_execution_block() {
+        let decoder = setup_decoder(true).await;
+        decoder
+            .decode(&load_test_msg("uniswap_v2_snapshot"))
+            .await
+            .expect("decode failure");
+
+        let update = decoder
+            .decode(&load_test_msg("uniswap_v2_delta"))
+            .await
+            .expect("decode failure");
+
+        // The snapshot (block 21284145, 1732771799) and the delta (block 21284148, 1732771835) are
+        // three blocks and 36 seconds apart: the next block is 12 seconds after the delta.
+        assert_eq!(update.execution_block, Some(BlockContext::new(21_284_149, 1_732_771_847)));
+    }
+
+    #[tokio::test]
     async fn test_decode_token_creation_delta_with_existing_proxy() {
         let decoder = setup_decoder(true).await;
         let msg = load_test_msg("uniswap_v2_delta_token_creation");
@@ -2264,6 +2294,19 @@ mod tests {
             .unwrap();
 
         assert!(update.states.contains_key(pool_id));
+    }
+
+    #[tokio::test]
+    async fn test_apply_deltas_ephemeral_reports_the_pending_block_as_the_execution_block() {
+        let decoder = setup_decoder(true).await;
+        let header = BlockHeader { number: 10, timestamp: 1_000, ..Default::default() };
+
+        let update = decoder
+            .apply_deltas_ephemeral(&HashMap::new(), header)
+            .await
+            .unwrap();
+
+        assert_eq!(update.execution_block, Some(BlockContext::new(10, 1_000)));
     }
 
     /// When an extractor writes an account linked to a pool of another protocol system, or to a
