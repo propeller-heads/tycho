@@ -474,7 +474,7 @@ where
 
             if let Some(admin_data) = admin_data.clone() {
                 app = app.configure(|cfg| {
-                    admin::configure(cfg, &self.prefix, &self.api_key, admin_data)
+                    admin::register_admin_endpoints(cfg, &self.prefix, &self.api_key, admin_data)
                 });
             }
 

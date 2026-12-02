@@ -85,7 +85,7 @@ where
     /// The protocol system check reads storage before the write, so it is best-effort: when two
     /// requests pause one id under different systems at the same time, both can pass it, and the
     /// later one reports the id as already paused.
-    async fn pause(
+    async fn pause_components(
         &self,
         request: &dto::PauseComponentsRequestBody,
     ) -> Result<dto::PauseComponentsRequestResponse, AdminError> {
@@ -100,7 +100,7 @@ where
             .gateway
             .get_component_pauses(&self.chain)
             .await?;
-        ensure_no_other_system(system, &ids, &indexed_under, &open_pauses)?;
+        ensure_no_other_system_for_ids(system, &ids, &indexed_under, &open_pauses)?;
 
         let pauses: Vec<PauseRecord> = ids
             .iter()
@@ -131,8 +131,8 @@ where
     ///
     /// An id paused under another system fails the request, because unpausing under the
     /// requested system would leave that pause in effect. This check is best-effort in the same
-    /// way as the one in `pause`.
-    async fn unpause(
+    /// way as the one in `pause_components`.
+    async fn unpause_components(
         &self,
         request: &dto::UnpauseComponentsRequestBody,
     ) -> Result<dto::UnpauseComponentsRequestResponse, AdminError> {
@@ -143,7 +143,7 @@ where
             .gateway
             .get_component_pauses(&self.chain)
             .await?;
-        ensure_no_other_system(system, &ids, &HashMap::new(), &open_pauses)?;
+        ensure_no_other_system_for_ids(system, &ids, &HashMap::new(), &open_pauses)?;
 
         let record = UnpauseRecord { reason: request.reason.clone(), actor: request.actor.clone() };
         let unpaused: HashSet<ComponentId> = self
@@ -158,7 +158,7 @@ where
     }
 
     /// Lists the pauses in effect, only of `params.protocol_system` when it is set.
-    async fn list_pauses(
+    async fn list_component_pauses(
         &self,
         params: &dto::ComponentPausesParams,
     ) -> Result<dto::ComponentPausesRequestResponse, AdminError> {
@@ -192,7 +192,7 @@ where
 
 /// Fails with `ProtocolSystemConflict` if any of `ids` is indexed, or has an open pause, under a
 /// protocol system other than `system`. `indexed_under` maps indexed ids to their system.
-fn ensure_no_other_system(
+fn ensure_no_other_system_for_ids(
     system: &str,
     ids: &[&str],
     indexed_under: &HashMap<ComponentId, ProtocolSystem>,
@@ -251,7 +251,7 @@ where
 
 /// Registers the admin endpoints under `/{prefix}/admin`. Each request needs `api_key`, and
 /// `handler` answers it.
-pub fn configure<G>(
+pub fn register_admin_endpoints<G>(
     cfg: &mut web::ServiceConfig,
     prefix: &str,
     api_key: &str,
@@ -265,20 +265,20 @@ pub fn configure<G>(
             .app_data(web::JsonConfig::default().error_handler(log_rejected))
             .app_data(web::QueryConfig::default().error_handler(log_rejected))
             .wrap(AccessControl::new(api_key))
-            .route("/pause", web::post().to(pause::<G>))
-            .route("/unpause", web::post().to(unpause::<G>))
-            .route("/paused", web::get().to(list_pauses::<G>)),
+            .route("/pause", web::post().to(pause_components::<G>))
+            .route("/unpause", web::post().to(unpause_components::<G>))
+            .route("/paused", web::get().to(list_component_pauses::<G>)),
     );
 }
 
-async fn pause<G>(
+async fn pause_components<G>(
     body: web::Json<dto::PauseComponentsRequestBody>,
     handler: web::Data<AdminHandler<G>>,
 ) -> Result<HttpResponse, AdminError>
 where
     G: ProtocolGateway + ComponentPauseGateway,
 {
-    let result = handler.pause(&body).await;
+    let result = handler.pause_components(&body).await;
     let (system, requested, actor) = (&body.protocol_system, body.component_ids.len(), &body.actor);
     match &result {
         Ok(response) => info!(
@@ -298,14 +298,14 @@ where
     Ok(HttpResponse::Ok().json(result?))
 }
 
-async fn unpause<G>(
+async fn unpause_components<G>(
     body: web::Json<dto::UnpauseComponentsRequestBody>,
     handler: web::Data<AdminHandler<G>>,
 ) -> Result<HttpResponse, AdminError>
 where
     G: ProtocolGateway + ComponentPauseGateway,
 {
-    let result = handler.unpause(&body).await;
+    let result = handler.unpause_components(&body).await;
     let (system, requested, actor) = (&body.protocol_system, body.component_ids.len(), &body.actor);
     match &result {
         Ok(response) => info!(
@@ -324,14 +324,16 @@ where
     Ok(HttpResponse::Ok().json(result?))
 }
 
-async fn list_pauses<G>(
+async fn list_component_pauses<G>(
     params: web::Query<dto::ComponentPausesParams>,
     handler: web::Data<AdminHandler<G>>,
 ) -> Result<HttpResponse, AdminError>
 where
     G: ProtocolGateway + ComponentPauseGateway,
 {
-    let result = handler.list_pauses(&params).await;
+    let result = handler
+        .list_component_pauses(&params)
+        .await;
     let system = &params.protocol_system;
     match &result {
         Ok(response) => {
@@ -405,9 +407,10 @@ mod test {
     async fn call(gw: MockGateway, request: test::TestRequest) -> ServiceResponse {
         let systems = vec![SYSTEM.to_owned(), OTHER_SYSTEM.to_owned()];
         let handler = web::Data::new(AdminHandler::new(gw, Chain::Ethereum, systems));
-        let app =
-            test::init_service(App::new().configure(|cfg| configure(cfg, "v1", KEY, handler)))
-                .await;
+        let app = test::init_service(
+            App::new().configure(|cfg| register_admin_endpoints(cfg, "v1", KEY, handler)),
+        )
+        .await;
         test::call_service(&app, request.to_request()).await
     }
 
