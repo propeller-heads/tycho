@@ -90,8 +90,10 @@ pub struct ServicesBuilder<G> {
     shutdown: Option<tokio::sync::watch::Receiver<bool>>,
     /// Notified whenever the set of paused components changes.
     pause_changes: watch::Receiver<()>,
-    /// The chain whose pauses the admin endpoints manage. `None` leaves the endpoints off.
-    admin_chain: Option<Chain>,
+    /// The chain this server serves.
+    chain: Chain,
+    /// Serves the admin endpoints that pause, unpause and list paused components.
+    admin_endpoints: bool,
 }
 
 /// Resolves with the first error either service task produces, or with `Ok` once both end
@@ -113,13 +115,15 @@ impl<G> ServicesBuilder<G>
 where
     G: Gateway + ComponentPauseGateway + Clone + Send + Sync + 'static,
 {
-    /// Creates a builder. `pause_changes` is notified whenever the set of paused components
-    /// changes; each notification clears the response caches that depend on it.
+    /// Creates a builder for a server that serves `chain`. `pause_changes` is notified whenever
+    /// the set of paused components changes; each notification clears the response caches that
+    /// depend on it.
     pub fn new(
         db_gateway: G,
         rpc: EthereumRpcClient,
         api_key: String,
         pause_changes: watch::Receiver<()>,
+        chain: Chain,
     ) -> Self {
         Self {
             prefix: "v1".to_owned(),
@@ -141,7 +145,8 @@ where
             ready_head_tolerance: rpc::DEFAULT_READY_HEAD_TOLERANCE,
             shutdown: None,
             pause_changes,
-            admin_chain: None,
+            chain,
+            admin_endpoints: false,
         }
     }
 
@@ -152,9 +157,9 @@ where
         self
     }
 
-    /// Turns on the admin endpoints that pause, unpause and list paused components of `chain`.
-    pub fn admin_endpoints(mut self, chain: Chain) -> Self {
-        self.admin_chain = Some(chain);
+    /// Turns on the admin endpoints that pause, unpause and list paused components.
+    pub fn admin_endpoints(mut self) -> Self {
+        self.admin_endpoints = true;
         self
     }
 
@@ -366,10 +371,10 @@ where
         if !self.disabled_rpc_caches.is_empty() {
             info!(disabled = ?self.disabled_rpc_caches, "RPC response caches turned off");
         }
-        let admin_data = self.admin_chain.map(|chain| {
+        let admin_data = self.admin_endpoints.then(|| {
             web::Data::new(admin::AdminHandler::new(
                 self.db_gateway.clone(),
-                chain,
+                self.chain,
                 self.protocol_systems.clone(),
             ))
         });
@@ -609,11 +614,12 @@ mod test {
         let (_pause_tx, pause_changes) = watch::channel(());
         let rpc = EthereumRpcClient::new("http://127.0.0.1:1").expect("rpc client");
         let port = free_port();
-        let mut builder = ServicesBuilder::new(gw, rpc, "secret".to_owned(), pause_changes)
-            .bind("127.0.0.1")
-            .port(port);
+        let mut builder =
+            ServicesBuilder::new(gw, rpc, "secret".to_owned(), pause_changes, Chain::Ethereum)
+                .bind("127.0.0.1")
+                .port(port);
         if admin_on {
-            builder = builder.admin_endpoints(Chain::Ethereum);
+            builder = builder.admin_endpoints();
         }
         let (server, _task) = builder.run().expect("server starts");
 
