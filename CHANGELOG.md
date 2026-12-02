@@ -1,3 +1,80 @@
+## [0.547.0](https://github.com/propeller-heads/tycho/compare/0.546.4...0.547.0) (2026-12-01)
+
+
+### Features
+
+* **execution:** execute swaps on Hanji orderbooks ([4568bca](https://github.com/propeller-heads/tycho/commit/4568bca3dcc086bb8f18c61cd90ef899f506ba0a))
+* **hanji:** check each market's fills against its book once a minute ([1de3dfc](https://github.com/propeller-heads/tycho/commit/1de3dfcdf54281db764bb6b6f3f02975d0299586))
+* **hanji:** pin the LPManager and quoters, batch slot reads ([f96f410](https://github.com/propeller-heads/tycho/commit/f96f41099011c146386a1dd8885a6e55b4dfa9f2))
+* **hanji:** rename the protocol system to pamm:hanji ([26760d0](https://github.com/propeller-heads/tycho/commit/26760d03b059fc1705974810e744f1ef50f62cc7))
+* **hanji:** withhold markets whose implementation is not pinned ([855f60c](https://github.com/propeller-heads/tycho/commit/855f60cf57e48a9e507195a94a24020fe3b1f8c7))
+* **integration-test:** run the Hanji feed and document it for solvers ([9edd8cb](https://github.com/propeller-heads/tycho/commit/9edd8cb3a3d7982cb9bbe05de790a5184a404290))
+* **simulation:** add Hanji orderbook feed on Base ([ba3bced](https://github.com/propeller-heads/tycho/commit/ba3bced2bbbcb7b9fb20d626cc6e8f7fb59c8a34))
+
+
+### Bug Fixes
+
+* **execution:** charge Hanji legs no input transfer ([bbe43f7](https://github.com/propeller-heads/tycho/commit/bbe43f78f723a1b2ffdeb7b8729e6160583a5ca1))
+* **hanji:** measure read lag from before the call, check the chain first ([5527b8d](https://github.com/propeller-heads/tycho/commit/5527b8d5fdb97b331c5db5c4c7a3a507b963666b))
+* **hanji:** sample the clock after wiring resolution, just before the read ([dcdd02e](https://github.com/propeller-heads/tycho/commit/dcdd02e91a81c2ca5cfc146ae62830b6a8c38f34))
+* **simulation:** answer Hanji price queries in closed form ([2a99e3b](https://github.com/propeller-heads/tycho/commit/2a99e3b44b802855bf1e6c2f1df84a442aab3829))
+* **simulation:** key Hanji's per-level gas by market ([f1c2685](https://github.com/propeller-heads/tycho/commit/f1c26851552e64c3cf68e64a7b0573cc6679756e))
+* **simulation:** model Hanji gas after the quoter's refund ([d41d805](https://github.com/propeller-heads/tycho/commit/d41d8058db5f0b2228025c4261917782b8d9bc26))
+* **simulation:** refresh the Hanji market list in the background ([f5d4a2d](https://github.com/propeller-heads/tycho/commit/f5d4a2d5b1c3d93cf4716967a1f366ae09b7d16e))
+
+## [0.546.4](https://github.com/propeller-heads/tycho/compare/0.546.3...0.546.4) (2026-12-01)
+
+
+### Bug Fixes
+
+* **erc4626:** estimate swap gas per vault ([4faade7](https://github.com/propeller-heads/tycho/commit/4faade713108505e98dfda7c7436080fe5161e9e))
+* **erc4626:** read the redeem limit from maxRedeem ([602d7ae](https://github.com/propeller-heads/tycho/commit/602d7ae0be1d91638c0f4b4910eb18e50f8c02fb))
+* **erc4626:** refuse quotes above maxDeposit and maxRedeem ([ac5c498](https://github.com/propeller-heads/tycho/commit/ac5c49809bd52e0422e1dc0bbaaa90410f637b37))
+
+## [0.546.3](https://github.com/propeller-heads/tycho/compare/0.546.2...0.546.3) (2026-12-01)
+
+
+### Bug Fixes
+
+* **integration-test:** count venue-wrapped StaleUpdate as stale quotes ([033bb43](https://github.com/propeller-heads/tycho/commit/033bb43d07ece6d573c98485b7b1288bf8407672))
+* **price-level-stream:** register venue 0xc72f21e1 with measured gas ([841a272](https://github.com/propeller-heads/tycho/commit/841a272512685523f85bf498894a980626532891))
+
+## [0.546.2](https://github.com/propeller-heads/tycho/compare/0.546.1...0.546.2) (2026-12-01)
+
+
+### Bug Fixes
+
+* **tycho-test:** keep test swaps' minAmountOut at least 1 wei ([0e945ca](https://github.com/propeller-heads/tycho/commit/0e945cae400cbc8f204dbf02f2c6d1fb31e75064))
+
+## [0.546.1](https://github.com/propeller-heads/tycho/compare/0.546.0...0.546.1) (2026-12-01)
+
+
+### Bug Fixes
+
+* **liquorice:** estimate settlement gas at 700k ([53b13ae](https://github.com/propeller-heads/tycho/commit/53b13ae2865cc4bfd3d58e02852c91d262951de6))
+
+## [0.546.0](https://github.com/propeller-heads/tycho/compare/0.545.1...0.546.0) (2026-11-30)
+
+
+### Features
+
+* **execution:** add KipseliExecutor for Kipseli PropAMM ([a9c2a37](https://github.com/propeller-heads/tycho/commit/a9c2a371142b341d4204e7a011e2725a182f0cab))
+
+
+### Bug Fixes
+
+* **execution:** keep pamm:kipseli as Kipseli's protocol system ([52491c5](https://github.com/propeller-heads/tycho/commit/52491c53a9305dd630890bde9228138f74b5a390))
+* **execution:** keep the default registry building with KipseliExecutor ([0fb47ff](https://github.com/propeller-heads/tycho/commit/0fb47ffc78fc87f52f7dad76edcb7e7bc1f7c0a3))
+
+## [0.545.1](https://github.com/propeller-heads/tycho/compare/0.545.0...0.545.1) (2026-11-30)
+
+
+### Bug Fixes
+
+* **tycho-simulation:** quote nothing on a paused Fluid pool ([9d6e850](https://github.com/propeller-heads/tycho/commit/9d6e85090bb0972aef030916bab80f73142b5383))
+* **tycho-simulation:** report a paused Fluid pool as a recoverable error ([2be3296](https://github.com/propeller-heads/tycho/commit/2be329680e3e3b0d0cd8ec9ab3fdea76ba324ef0))
+* **tycho-simulation:** report a paused Montra pool as a recoverable error ([0c24823](https://github.com/propeller-heads/tycho/commit/0c248235972a945e73c97eb7515a6ab400720799))
+
 ## [0.545.0](https://github.com/propeller-heads/tycho/compare/0.544.2...0.545.0) (2026-11-30)
 
 

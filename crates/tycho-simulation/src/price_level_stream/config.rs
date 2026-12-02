@@ -61,8 +61,8 @@ impl PriceLevelStreamConfig {
 /// [`auto_detected_gas_cost`](super::stream::PriceLevelStreamBuilder::auto_detected_gas_cost).
 pub const DEFAULT_AUTO_DETECTED_GAS_COST: u64 = 335_000;
 
-/// The pAMMs known to be served by the Titan price level stream (as of 2026-11-17): FermiSwap,
-/// Kipseli, Metric, Bebop, TaurusFi, Tempest, Goliath, Stelaxis, ElZorro, and one venue without a
+/// The pAMMs known to be served by the Titan price level stream (as of 2026-11-30): FermiSwap,
+/// Kipseli, Metric, Bebop, TaurusFi, Tempest, Goliath, Stelaxis, ElZorro, and two venues without a
 /// public name.
 ///
 /// Registered on a builder via
@@ -125,6 +125,15 @@ pub fn default_served_pamms() -> Vec<PriceLevelStreamConfig> {
             "0x6e27bb694393840e253262361b79187d4899e9cf",
             "0x6e27bb694393840e253262361b79187d4899e9cf",
             145_000u64,
+        ),
+        // A venue without a public name, named by its address as auto-detection names it. Gas
+        // over 276 traced swap calls on the implementation live since 2026-11-26 (blocks
+        // 26,500,287-26,526,966): p50 ~124k, p90 ~160k, max ~194k. The integration test measures
+        // ~190k, all storage cold.
+        (
+            "0xc72f21e158b62658fdcb745d786a43a205030f3c",
+            "0xc72f21e158b62658fdcb745d786a43a205030f3c",
+            200_000u64,
         ),
     ];
     pamms
