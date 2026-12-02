@@ -2194,13 +2194,13 @@ pub struct UnpauseComponentsRequestBody {
     pub reason: Option<String>,
 }
 
-/// Outcome of an unpause request. Every requested id is in `unpaused` or `not_paused`.
+/// Outcome of an unpause request. Every requested id is in `unpaused` or `already_unpaused`.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct UnpauseComponentsRequestResponse {
     /// Ids whose pause this request ended.
     pub unpaused: Vec<ComponentId>,
     /// Ids that were not paused under the protocol system.
-    pub not_paused: Vec<ComponentId>,
+    pub already_unpaused: Vec<ComponentId>,
 }
 
 /// Query parameters for listing the admin pauses in effect on the indexer's chain.

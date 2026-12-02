@@ -153,8 +153,8 @@ where
             .into_iter()
             .collect();
 
-        let (unpaused, not_paused) = partition_by_membership(&ids, &unpaused);
-        Ok(dto::UnpauseComponentsRequestResponse { unpaused, not_paused })
+        let (unpaused, already_unpaused) = partition_by_membership(&ids, &unpaused);
+        Ok(dto::UnpauseComponentsRequestResponse { unpaused, already_unpaused })
     }
 
     /// Lists the pauses in effect, only of `params.protocol_system` when it is set.
@@ -313,7 +313,7 @@ where
             requested,
             ?actor,
             unpaused = response.unpaused.len(),
-            not_paused = response.not_paused.len(),
+            already_unpaused = response.already_unpaused.len(),
             "Admin unpause succeeded"
         ),
         Err(error) if error.status_code().is_server_error() => {
@@ -593,7 +593,7 @@ mod test {
             body,
             dto::UnpauseComponentsRequestResponse {
                 unpaused: vec!["c1".to_owned()],
-                not_paused: vec!["c2".to_owned()],
+                already_unpaused: vec!["c2".to_owned()],
             }
         );
     }
