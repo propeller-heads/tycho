@@ -3,6 +3,7 @@ use crate::extractor::dynamic_contract_indexer::hooks::component_metadata::{
 };
 
 pub(super) mod euler;
+pub(super) mod kipseli;
 
 pub(super) fn register_integrations(
     generator_registry: &mut MetadataGeneratorRegistry,
@@ -10,6 +11,12 @@ pub(super) fn register_integrations(
     provider_registry: &mut ProviderRegistry,
     rpc_url: String,
 ) {
+    kipseli::register_kipseli_integrations(
+        generator_registry,
+        parser_registry,
+        provider_registry,
+        &rpc_url,
+    );
     euler::register_euler_integrations(
         generator_registry,
         parser_registry,
