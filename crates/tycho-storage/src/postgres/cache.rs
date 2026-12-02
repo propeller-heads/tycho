@@ -1318,7 +1318,11 @@ impl ComponentPauseGateway for CachedGateway {
         &self,
         chain: &Chain,
     ) -> Result<Vec<ComponentPause>, StorageError> {
-        Err(old_gateway_off("get_component_pauses"))
+        self.read(|gw, conn| {
+            gw.get_component_pauses(chain, conn)
+                .scope_boxed()
+        })
+        .await
     }
 }
 

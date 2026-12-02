@@ -2,6 +2,7 @@ mod block;
 mod component;
 mod contract;
 mod extraction_state;
+mod pause;
 mod protocol_system;
 mod state;
 mod token;
