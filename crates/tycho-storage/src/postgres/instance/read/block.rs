@@ -12,10 +12,6 @@ impl PostgresGatewayNew {
     /// Returns the block with this identifier from the shared block table.
     ///
     /// `NotFound` when no block matches.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the cached gateway calls it in a later commit")
-    )]
     pub async fn get_block(
         &self,
         id: &BlockIdentifier,

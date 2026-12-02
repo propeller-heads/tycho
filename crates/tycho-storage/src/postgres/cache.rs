@@ -906,12 +906,20 @@ impl CachedGateway {
     }
 }
 
-#[expect(unused_variables, reason = "the old gateway that served these methods is off")]
 #[async_trait]
 impl ExtractionStateGateway for CachedGateway {
     #[instrument(skip_all)]
     async fn get_state(&self, name: &str, chain: &Chain) -> Result<ExtractionState, StorageError> {
-        Err(old_gateway_off("get_state"))
+        let Some(instance) = self.instance else {
+            return Err(StorageError::Unexpected(
+                "get_state needs a gateway bound to an instance".into(),
+            ));
+        };
+        self.read(|gw, conn| {
+            gw.get_state(instance, name, chain, conn)
+                .scope_boxed()
+        })
+        .await
     }
     #[instrument(skip_all)]
     async fn save_state(&self, new: &ExtractionState) -> Result<(), StorageError> {
@@ -933,7 +941,8 @@ impl ChainGateway for CachedGateway {
 
     #[instrument(skip_all)]
     async fn get_block(&self, id: &BlockIdentifier) -> Result<Block, StorageError> {
-        Err(old_gateway_off("get_block"))
+        self.read(|gw, conn| gw.get_block(id, conn).scope_boxed())
+            .await
     }
 
     async fn upsert_tx(&self, new: &[Transaction]) -> Result<(), StorageError> {

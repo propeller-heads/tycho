@@ -244,10 +244,6 @@ where
     /// # Arguments
     ///
     /// * `id` - The database ID to lookup.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the cached gateway reads blocks through it in a later commit")
-    )]
     fn try_get_value(&self, id: &i64) -> Result<E, StorageError> {
         self.map_enum
             .get(id)

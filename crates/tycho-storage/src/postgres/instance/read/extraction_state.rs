@@ -20,10 +20,6 @@ impl PostgresGatewayNew {
     /// result as given.
     ///
     /// `NotFound` when `instance` has no saved state.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the cached gateway calls it in a later commit")
-    )]
     pub async fn get_state(
         &self,
         instance: InstanceId,
