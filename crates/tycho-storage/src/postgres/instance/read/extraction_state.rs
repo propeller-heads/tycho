@@ -46,3 +46,121 @@ impl PostgresGatewayNew {
         ))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use diesel_async::AsyncPgConnection;
+    use tycho_common::{
+        models::{blockchain::Block, Chain},
+        Bytes,
+    };
+
+    use super::*;
+    use crate::postgres::{
+        db_fixtures::{self, yesterday_one_am},
+        instance::origins::BatchOrigins,
+        testing::instance_test_connection,
+    };
+
+    struct Setup {
+        conn: AsyncPgConnection,
+        gateway: PostgresGatewayNew,
+        instance: InstanceId,
+        block: Block,
+    }
+
+    /// An instance of `vm:curve` and a stored block, on ethereum.
+    async fn setup() -> Setup {
+        let mut conn = instance_test_connection().await;
+        let chain_id = db_fixtures::insert_chain(&mut conn, "ethereum").await;
+        db_fixtures::insert_blocks(&mut conn, chain_id).await;
+        let system = db_fixtures::insert_protocol_system(&mut conn, "vm:curve".to_string()).await;
+        let instance = db_fixtures::insert_instance(&mut conn, system, "0.0.2").await;
+        let gateway = PostgresGatewayNew::from_connection(&mut conn).await;
+        let block = Block::new(
+            1,
+            Chain::Ethereum,
+            Bytes::from(vec![1; 32]),
+            Bytes::from(vec![0; 32]),
+            yesterday_one_am(),
+        );
+        gateway
+            .upsert_block(std::slice::from_ref(&block), &mut conn)
+            .await
+            .expect("storing the block failed");
+        Setup { conn, gateway, instance, block }
+    }
+
+    fn state(block: &Block, cursor: &str) -> ExtractionState {
+        ExtractionState::new(
+            "vm:curve".to_string(),
+            Chain::Ethereum,
+            Some(serde_json::json!({"key": cursor})),
+            cursor.as_bytes(),
+            block.hash.clone(),
+        )
+    }
+
+    #[tokio::test]
+    async fn test_get_state_reads_saved_state() {
+        let mut setup = setup().await;
+        let saved = state(&setup.block, "c1");
+        setup
+            .gateway
+            .save_state(setup.instance, &BatchOrigins::default(), &saved, &mut setup.conn)
+            .await
+            .expect("saving the state failed");
+
+        let read = setup
+            .gateway
+            .get_state(setup.instance, "vm:curve", &Chain::Ethereum, &mut setup.conn)
+            .await
+            .unwrap();
+
+        assert_eq!(read, saved);
+    }
+
+    #[tokio::test]
+    async fn test_get_state_does_not_read_other_instance() {
+        let mut setup = setup().await;
+        let system =
+            db_fixtures::insert_protocol_system(&mut setup.conn, "uniswap_v4".to_string()).await;
+        let other = db_fixtures::insert_instance(&mut setup.conn, system, "3").await;
+        setup
+            .gateway
+            .save_state(
+                other,
+                &BatchOrigins::default(),
+                &state(&setup.block, "other"),
+                &mut setup.conn,
+            )
+            .await
+            .expect("saving the state failed");
+        let saved = state(&setup.block, "c1");
+        setup
+            .gateway
+            .save_state(setup.instance, &BatchOrigins::default(), &saved, &mut setup.conn)
+            .await
+            .expect("saving the state failed");
+
+        let read = setup
+            .gateway
+            .get_state(setup.instance, "vm:curve", &Chain::Ethereum, &mut setup.conn)
+            .await
+            .unwrap();
+
+        assert_eq!(read, saved);
+    }
+
+    #[tokio::test]
+    async fn test_get_state_without_row_is_not_found() {
+        let mut setup = setup().await;
+
+        let result = setup
+            .gateway
+            .get_state(setup.instance, "vm:curve", &Chain::Ethereum, &mut setup.conn)
+            .await;
+
+        assert!(matches!(result, Err(StorageError::NotFound(..))), "{result:?}");
+    }
+}
