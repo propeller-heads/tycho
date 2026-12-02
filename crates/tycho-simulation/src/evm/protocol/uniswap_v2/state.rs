@@ -12,7 +12,7 @@ use tycho_common::{
         errors::{SimulationError, TransitionError},
         protocol_sim::{
             Balances, GetAmountOutResult, PoolSwap, ProtocolSim, QueryPoolSwapParams,
-            SwapConstraint,
+            SwapConstraint, U256Limbs,
         },
     },
     Bytes,
@@ -25,7 +25,8 @@ use crate::evm::protocol::checkable::generator::{
 use crate::evm::protocol::{
     checkable::{CheckableState, LimitKind},
     cpmm::protocol::{
-        cpmm_fee, cpmm_get_amount_out, cpmm_spot_price, cpmm_swap_to_price, ProtocolFee,
+        cpmm_fee, cpmm_get_amount_out, cpmm_spot_price, cpmm_swap_to_price,
+        cpmm_swap_to_price_u256, ProtocolFee,
     },
     u256_num::{biguint_to_uint, u256_to_biguint},
     utils::add_fee_markup,
@@ -232,6 +233,37 @@ impl ProtocolSim for UniswapV2State {
                 None,
             )),
         }
+    }
+
+    fn query_supply_to_price(
+        &self,
+        token_in: &Token,
+        token_out: &Token,
+        target_num: U256Limbs,
+        target_den: U256Limbs,
+    ) -> Result<Option<(U256Limbs, U256Limbs)>, SimulationError> {
+        let (reserve_in, reserve_out) = self.reserves(token_in.address < token_out.address);
+        let (reserve_in, reserve_out) = (U256::from(reserve_in), U256::from(reserve_out));
+        let fee = ProtocolFee::new(FEE_NUMERATOR, FEE_PRECISION);
+        let Some(amount_in) = cpmm_swap_to_price_u256(
+            reserve_in,
+            reserve_out,
+            U256::from_limbs(target_num),
+            U256::from_limbs(target_den),
+            fee,
+        )?
+        else {
+            return Ok(None);
+        };
+        // The pair reverts when the new reserve passes uint112, so that target is unreachable.
+        if reserve_in + amount_in > U256::from(U112::MAX) {
+            return Ok(None);
+        }
+        let amount_out = cpmm_get_amount_out(amount_in, reserve_in, reserve_out, fee)?;
+        if amount_out.is_zero() {
+            return Ok(None);
+        }
+        Ok(Some((*amount_in.as_limbs(), *amount_out.as_limbs())))
     }
 
     fn clone_box(&self) -> Box<dyn ProtocolSim> {
