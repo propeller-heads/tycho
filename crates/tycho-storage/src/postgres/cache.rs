@@ -45,7 +45,7 @@ use tycho_common::{
 use super::{
     instance::{
         active::active_protocols, ensure_instance, gateway::PostgresGatewayNew,
-        origins::BatchOrigins,
+        origins::BatchOrigins, read::entry_point::decode_traced_entry_points,
     },
     is_transaction_conflict,
     pool::{self, EXTRACTION_POOL},
@@ -1392,7 +1392,13 @@ impl EntryPointGateway for CachedGateway {
         filter: EntryPointFilter,
         pagination_params: Option<&PaginationParams>,
     ) -> Result<WithTotal<TracedEntryPoints>, StorageError> {
-        Err(old_gateway_off("get_traced_entry_points_by_component"))
+        let rows = self
+            .read(|gw, conn| {
+                gw.load_traced_entry_point_rows(filter, pagination_params, conn)
+                    .scope_boxed()
+            })
+            .await?;
+        decode_traced_entry_points(rows)
     }
 }
 
