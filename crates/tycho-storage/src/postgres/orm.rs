@@ -1933,7 +1933,6 @@ impl NewComponentPause<'_> {
 }
 
 /// An open `component_pause` row joined with its protocol system name.
-#[cfg(old_gateway)]
 #[derive(Queryable, Debug)]
 pub struct OpenComponentPause {
     pub protocol_system: String,
