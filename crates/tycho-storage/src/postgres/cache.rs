@@ -1352,8 +1352,8 @@ mod test_serial_db {
     #[cfg(old_gateway)]
     use crate::postgres::orm;
     use crate::postgres::{
-        db_fixtures, db_fixtures::yesterday_one_am, instance::schema::tycho as instance_schema,
-        schema, testing::run_against_db,
+        builder::GatewayBuilder, db_fixtures, db_fixtures::yesterday_one_am,
+        instance::schema::tycho as instance_schema, schema, testing::run_against_db,
     };
 
     #[cfg(old_gateway)]
@@ -2631,6 +2631,122 @@ mod test_serial_db {
             assert!(stored_block_hashes(&mut connection)
                 .await
                 .is_empty());
+        })
+        .await;
+    }
+
+    #[derive(diesel::QueryableByName)]
+    struct Setting {
+        #[diesel(sql_type = diesel::sql_types::Text)]
+        value: String,
+    }
+
+    /// Value of the Postgres setting `name` on `conn`.
+    async fn setting(conn: &mut AsyncPgConnection, name: &str) -> Result<String, StorageError> {
+        diesel::sql_query("SELECT current_setting($1) AS value")
+            .bind::<diesel::sql_types::Text, _>(name)
+            .get_result::<Setting>(conn)
+            .await
+            .map(|row| row.value)
+            .map_err(|e| StorageError::Unexpected(e.to_string()))
+    }
+
+    async fn backend_pid(conn: &mut AsyncPgConnection) -> Result<String, StorageError> {
+        diesel::sql_query("SELECT pg_backend_pid()::text AS value")
+            .get_result::<Setting>(conn)
+            .await
+            .map(|row| row.value)
+            .map_err(|e| StorageError::Unexpected(e.to_string()))
+    }
+
+    /// Plan mode, read-only flag and backend pid that a read of `gw` sees.
+    async fn read_settings(gw: &CachedGateway) -> (String, String, String) {
+        gw.read(|_, conn| {
+            async move {
+                Ok((
+                    setting(conn, "plan_cache_mode").await?,
+                    setting(conn, "transaction_read_only").await?,
+                    backend_pid(conn).await?,
+                ))
+            }
+            .scope_boxed()
+        })
+        .await
+        .expect("the read failed")
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_read_on_extraction_pool_forces_custom_plans_in_a_read_only_snapshot() {
+        run_against_db(|connection_pool| async move {
+            let (cached_gw, _instance, handle) = setup_instance_gateway(&connection_pool).await;
+            // One connection, so the read and the later query share it.
+            cached_gw.pool().resize(1);
+
+            let (plan_mode, read_only, read_pid) = read_settings(&cached_gw).await;
+            let mut conn = cached_gw
+                .pool()
+                .get()
+                .await
+                .expect("Failed to get a connection from the pool");
+            let after = setting(&mut conn, "plan_cache_mode")
+                .await
+                .expect("reading the setting failed");
+            let later_pid = backend_pid(&mut conn)
+                .await
+                .expect("reading the backend pid failed");
+            handle.abort();
+
+            assert_eq!(plan_mode, "force_custom_plan");
+            assert_eq!(read_only, "on");
+            assert_eq!(read_pid, later_pid);
+            assert_eq!(after, "auto");
+        })
+        .await;
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_read_on_rpc_pool_forces_custom_plans_from_the_pool() {
+        run_against_db(|_| async move {
+            let db_url = std::env::var("DATABASE_URL").expect("Database URL must be set");
+            let (_extraction_gw, rpc_gw, handle) = GatewayBuilder::new(&db_url)
+                .set_chains(&[Chain::Ethereum])
+                .build_with_rpc_gateway()
+                .await
+                .expect("gateways should build");
+
+            let (plan_mode, read_only, _) = read_settings(&rpc_gw).await;
+            handle.abort();
+
+            assert_eq!(plan_mode, "force_custom_plan");
+            assert_eq!(read_only, "on");
+        })
+        .await;
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_read_cannot_write() {
+        run_against_db(|connection_pool| async move {
+            let (cached_gw, _instance, handle) = setup_instance_gateway(&connection_pool).await;
+
+            let res = cached_gw
+                .read(|_, conn| {
+                    async move {
+                        diesel::sql_query("UPDATE chain SET name = name")
+                            .execute(conn)
+                            .await
+                            .map_err(|e| StorageError::Unexpected(e.to_string()))
+                    }
+                    .scope_boxed()
+                })
+                .await;
+            handle.abort();
+
+            let err = res.expect_err("the write inside a read must fail");
+            assert!(
+                err.to_string()
+                    .contains("read-only transaction"),
+                "{err}"
+            );
         })
         .await;
     }
