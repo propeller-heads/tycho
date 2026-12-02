@@ -66,7 +66,7 @@ struct DecoderState {
     // The block number of the last confirmed block decoded via `decode()`.
     current_block_number: u64,
     // Projects the block quotes decoded from a header are expected to execute in.
-    execution_block: ExecutionBlockProjector,
+    projector: ExecutionBlockProjector,
 }
 
 impl DecoderState {
@@ -79,7 +79,7 @@ impl DecoderState {
             proxy_token_addresses: HashMap::new(),
             failed_components: HashSet::new(),
             current_block_number: 0,
-            execution_block: ExecutionBlockProjector::new(chain),
+            projector: ExecutionBlockProjector::new(chain),
         }
     }
 }
@@ -1094,11 +1094,9 @@ where
                 .contains(id)
         });
 
-        let execution_block = current_block.as_ref().map(|header| {
-            state_guard
-                .execution_block
-                .project(header)
-        });
+        let execution_block = current_block
+            .as_ref()
+            .map(|header| state_guard.projector.project(header));
         if let Some(execution_block) = &execution_block {
             let decoder_state = &mut *state_guard;
             Self::refresh_execution_block(
@@ -1137,14 +1135,11 @@ where
         }
 
         // Send the tick with all updated states
-        let update = Update::new(block_number, updated_states, new_pairs)
+        Ok(Update::new(block_number, updated_states, new_pairs)
             .set_is_partial(is_partial)
             .set_removed_pairs(removed_pairs)
-            .set_sync_states(msg.sync_states.clone());
-        Ok(match execution_block {
-            Some(execution_block) => update.set_execution_block(execution_block),
-            None => update,
-        })
+            .set_sync_states(msg.sync_states.clone())
+            .set_execution_block(execution_block))
     }
 
     /// Applies pending deltas from one or more `TxDeltaIndexer`s against the current confirmed
@@ -1223,11 +1218,8 @@ where
             }
         }
 
-        let update = Update::new(block_number, updated_states, HashMap::new());
-        Ok(match execution_block {
-            Some(execution_block) => update.set_execution_block(execution_block),
-            None => update,
-        })
+        Ok(Update::new(block_number, updated_states, HashMap::new())
+            .set_execution_block(execution_block))
     }
 
     /// Sets one extractor's account deltas as overrides on each pool that has the extractor's

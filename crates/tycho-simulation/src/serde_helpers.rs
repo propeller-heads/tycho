@@ -328,7 +328,7 @@ mod tests {
         use tycho_common::simulation::protocol_sim::BlockContext;
 
         let update = Update::new(100, HashMap::new(), HashMap::new())
-            .set_execution_block(BlockContext::new(101, 1_000));
+            .set_execution_block(Some(BlockContext::new(101, 1_000)));
 
         let json = serde_json::to_value(&update).unwrap();
 
