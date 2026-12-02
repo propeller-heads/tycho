@@ -1979,6 +1979,12 @@ impl From<EntryPoint> for models::blockchain::EntryPoint {
     }
 }
 
+impl From<crate::postgres::instance::orm::EntryPoint> for models::blockchain::EntryPoint {
+    fn from(value: crate::postgres::instance::orm::EntryPoint) -> Self {
+        Self { external_id: value.external_id, target: value.target, signature: value.signature }
+    }
+}
+
 impl EntryPoint {
     /// Retrieves the database ids of entry points from a list of external ids.
     #[cfg(old_gateway)]
