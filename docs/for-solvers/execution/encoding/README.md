@@ -133,20 +133,28 @@ via `.with_split(...)` on the builder.
 ElFomoFi (`pamm:elfomofi`, on Base, BSC and Robinhood) fills an input larger than its book at the book's capped output
 and keeps the whole input, so every ElFomoFi swap carries its own minimum output. The encoder prices that floor for the
 swap's `estimated_amount_in`, which it requires, and the executor scales it down, rounding up, when less input arrives.
-The swap also carries the most input the book takes: what the swap's `protocol_state` reports in `get_limits`, or
-`estimated_amount_in` itself when the swap has no state. The executor reverts when more input arrives, since the venue
-would keep the excess and the floor would still pass. A swap without a state therefore reverts on any input above its
-estimate.
-Set the rule in the swap's `user_data` as JSON (`ElfomofiFloor` in `tycho_execution::encoding::evm::swap_encoder`):
+The swap also carries the most input it may receive, and the executor reverts when more arrives, since the venue would
+keep the excess and the floor would still pass. That limit is `max_amount_in` when you set it, otherwise what the swap's
+`protocol_state` reports in `get_limits`, otherwise `estimated_amount_in` itself.
+
+Set both in the swap's `user_data` as JSON (`ElfomofiUserData` in `tycho_execution::encoding::evm::swap_encoder`), with
+amounts as decimal strings in raw token units. The floor takes one of two rules:
 
 - `{"slippage_bps":30}`: the encoder re-quotes `estimated_amount_in` on the swap's `protocol_state` and allows that many
-  basis points below the quote. Without `user_data`, the encoder applies this rule with 50 basis points; set
-  `user_data` on the swap to use another value.
-- `{"min_amount_out":"1250000000"}`: the floor itself, in raw units of the output token. It must be positive, and the
-  encoder rejects it when the swap's `protocol_state` quotes less.
+  basis points below the quote. Without `user_data`, or with no floor rule in it, the encoder applies this rule with 50
+  basis points.
+- `{"min_amount_out":"1250000000"}`: the floor itself. It must be positive, and the encoder rejects it when the swap's
+  `protocol_state` quotes less.
+
+Add `"max_amount_in"` next to either rule, e.g. `{"min_amount_out":"1250000000","max_amount_in":"1100000000000000000"}`.
+It must be at least `estimated_amount_in`, and no more than the `protocol_state`'s limit when the swap carries one.
 
 `Swap` skips `protocol_state` when it serializes, so a swap you send to the encoder as JSON (the binary, or any other
-process) arrives without it: use `min_amount_out` there.
+process) arrives without it: use `min_amount_out` there. Without a state and without `max_amount_in`, the swap reverts on
+any input above its estimate. A later hop of a sequential route, or the remainder leg of a split (`split` 0), receives
+what the swaps before it actually paid, which is often a little more than estimated: set `max_amount_in` on such a swap.
+Above its estimate the floor stays the one priced for the estimate, so a higher `max_amount_in` does not weaken it; keep
+it within the book's real depth, since the venue keeps any input past the end of its book.
 
 What to expect from the venue:
 

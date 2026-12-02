@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, str::FromStr};
 
 use num_bigint::BigUint;
 use serde::{Deserialize, Serialize};
@@ -11,7 +11,6 @@ use crate::encoding::{
         utils::biguint_to_u256,
     },
     models::{EncodingContext, Swap},
-    serde_primitives::biguint_string,
     swap_encoder::SwapEncoder,
 };
 
@@ -23,24 +22,98 @@ const DEFAULT_SLIPPAGE_BPS: u32 = 50;
 
 const BPS_DENOMINATOR: u32 = 10_000;
 
-/// How the minimum output of an ElFomoFi swap is set, passed as the swap's `user_data` JSON,
-/// e.g. `{"slippage_bps":30}` or `{"min_amount_out":"1250000000"}`. Without `user_data` the
-/// encoder applies `slippage_bps` of 50.
+/// An ElFomoFi swap's `user_data`, as JSON: a floor rule, `{"slippage_bps":30}` or
+/// `{"min_amount_out":"1250000000"}`, and optionally the most input the swap may receive, e.g.
+/// `{"min_amount_out":"1250000000","max_amount_in":"1100000000000000000"}`. Amounts are decimal
+/// strings. Missing or empty `user_data` is a `slippage_bps` of 50 with no `max_amount_in`.
 ///
 /// The venue fills an input past its book at the book's capped output and keeps the whole input,
 /// so every swap carries a floor, priced for the swap's `estimated_amount_in` and scaled by the
-/// executor to the input that actually arrives, and the most input the book takes: what the
-/// swap's `protocol_state` reports in `get_limits`, or `estimated_amount_in` for a swap without a
-/// state. The executor reverts on an input above it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
+/// executor to the input that actually arrives, and a most input, above which the executor
+/// reverts.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(try_from = "UserDataJson", into = "UserDataJson")]
+pub struct ElfomofiUserData {
+    /// How the minimum output is set.
+    pub floor: ElfomofiFloor,
+    /// The most input the swap may receive. It must be at least `estimated_amount_in` and, when
+    /// the swap carries its `protocol_state`, at most the input limit that state reports. Without
+    /// it, the encoder takes that limit, or `estimated_amount_in` for a swap without a state: set
+    /// it on such a swap when it may receive more than its estimate, as a later hop of a route or
+    /// a split's remainder leg does whenever an earlier hop pays more than estimated.
+    pub max_amount_in: Option<BigUint>,
+}
+
+/// How the minimum output of an ElFomoFi swap is set.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ElfomofiFloor {
     /// Re-quote `estimated_amount_in` on the swap's `protocol_state` and allow this many basis
     /// points below it. Needs the state, which a serialized swap does not carry.
     SlippageBps(u32),
-    /// This output, as a decimal string. Must be positive and, when the swap carries its
-    /// `protocol_state`, no more than the state quotes.
-    MinAmountOut(#[serde(with = "biguint_string")] BigUint),
+    /// This output. Must be positive and, when the swap carries its `protocol_state`, no more than
+    /// the state quotes.
+    MinAmountOut(BigUint),
+}
+
+impl Default for ElfomofiFloor {
+    fn default() -> Self {
+        Self::SlippageBps(DEFAULT_SLIPPAGE_BPS)
+    }
+}
+
+/// The JSON form of [`ElfomofiUserData`].
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UserDataJson {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    slippage_bps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    min_amount_out: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_amount_in: Option<String>,
+}
+
+impl TryFrom<UserDataJson> for ElfomofiUserData {
+    type Error = String;
+
+    fn try_from(json: UserDataJson) -> Result<Self, Self::Error> {
+        let floor = match (json.slippage_bps, json.min_amount_out) {
+            (Some(_), Some(_)) => {
+                return Err("names both slippage_bps and min_amount_out".to_string())
+            }
+            (Some(bps), None) => ElfomofiFloor::SlippageBps(bps),
+            (None, Some(amount)) => {
+                ElfomofiFloor::MinAmountOut(decimal("min_amount_out", &amount)?)
+            }
+            (None, None) => ElfomofiFloor::default(),
+        };
+        let max_amount_in = json
+            .max_amount_in
+            .map(|amount| decimal("max_amount_in", &amount))
+            .transpose()?;
+        Ok(Self { floor, max_amount_in })
+    }
+}
+
+impl From<ElfomofiUserData> for UserDataJson {
+    fn from(user_data: ElfomofiUserData) -> Self {
+        let (slippage_bps, min_amount_out) = match user_data.floor {
+            ElfomofiFloor::SlippageBps(bps) => (Some(bps), None),
+            ElfomofiFloor::MinAmountOut(amount) => (None, Some(amount.to_string())),
+        };
+        Self {
+            slippage_bps,
+            min_amount_out,
+            max_amount_in: user_data
+                .max_amount_in
+                .map(|amount| amount.to_string()),
+        }
+    }
+}
+
+/// `value` read as a decimal amount named `name`.
+fn decimal(name: &str, value: &str) -> Result<BigUint, String> {
+    BigUint::from_str(value).map_err(|e| format!("{name} {value:?} is not a decimal amount: {e}"))
 }
 
 /// Encodes an ElFomoFi swap as tokenIn (20 bytes), tokenOut (20), the reference input (32), the
@@ -79,15 +152,16 @@ impl SwapEncoder for ElfomofiSwapEncoder {
             .ok_or_else(|| {
                 invalid(swap, "needs a positive estimated_amount_in to price its floor")
             })?;
-        let floor = Self::floor(swap, &reference_in)?;
-        let max_amount_in = Self::max_amount_in(swap, &reference_in)?;
+        let user_data = Self::user_data(swap)?;
+        let floor = Self::floor(swap, user_data.floor, &reference_in)?;
+        let max_amount_in = Self::max_amount_in(swap, user_data.max_amount_in, &reference_in)?;
 
         let mut data = Vec::with_capacity(136);
         data.extend_from_slice(&swap.token_in().address);
         data.extend_from_slice(&swap.token_out().address);
         data.extend_from_slice(&word(swap, "estimated_amount_in", &reference_in)?);
         data.extend_from_slice(&word(swap, "min_amount_out", &floor)?);
-        data.extend_from_slice(&word(swap, "book limit", &max_amount_in)?);
+        data.extend_from_slice(&word(swap, "max_amount_in", &max_amount_in)?);
         Ok(data)
     }
 
@@ -131,18 +205,25 @@ impl ElfomofiSwapEncoder {
         Ok(())
     }
 
-    /// The minimum output for `reference_in`, by the rule the swap names.
-    fn floor(swap: &Swap, reference_in: &BigUint) -> Result<BigUint, EncodingError> {
-        let rule = match swap
+    /// The swap's `user_data`; the default for missing or empty `user_data`.
+    fn user_data(swap: &Swap) -> Result<ElfomofiUserData, EncodingError> {
+        let Some(bytes) = swap
             .user_data()
             .as_ref()
             .filter(|bytes| !bytes.is_empty())
-        {
-            Some(bytes) => serde_json::from_slice(bytes).map_err(|e| {
-                invalid(swap, format!("user_data is not an ElFomoFi floor rule: {e}"))
-            })?,
-            None => ElfomofiFloor::SlippageBps(DEFAULT_SLIPPAGE_BPS),
+        else {
+            return Ok(ElfomofiUserData::default());
         };
+        serde_json::from_slice(bytes)
+            .map_err(|e| invalid(swap, format!("user_data is not valid ElFomoFi user_data: {e}")))
+    }
+
+    /// The minimum output for `reference_in`, by the swap's `rule`.
+    fn floor(
+        swap: &Swap,
+        rule: ElfomofiFloor,
+        reference_in: &BigUint,
+    ) -> Result<BigUint, EncodingError> {
         match rule {
             ElfomofiFloor::SlippageBps(bps) => {
                 check_slippage(bps).map_err(|e| invalid(swap, e))?;
@@ -174,22 +255,49 @@ impl ElfomofiSwapEncoder {
         }
     }
 
-    /// The most input the book takes in the swap's direction, as its `protocol_state` reports
-    /// it; `reference_in` without a state, since nothing then says the book takes more.
-    fn max_amount_in(swap: &Swap, reference_in: &BigUint) -> Result<BigUint, EncodingError> {
-        let Some(state) = swap.protocol_state() else {
-            return Ok(reference_in.clone());
+    /// The most input the swap may receive: `requested` when the swap names one, else the input
+    /// limit its `protocol_state` reports, else `reference_in`. Fails when `reference_in` or
+    /// `requested` is past the state's limit, or `requested` is below `reference_in`.
+    fn max_amount_in(
+        swap: &Swap,
+        requested: Option<BigUint>,
+        reference_in: &BigUint,
+    ) -> Result<BigUint, EncodingError> {
+        let book_limit = match swap.protocol_state() {
+            Some(state) => {
+                let (max_in, _) = state
+                    .get_limits(swap.token_in().address.clone(), swap.token_out().address.clone())
+                    .map_err(|e| invalid(swap, format!("cannot read the book's limits: {e}")))?;
+                if *reference_in > max_in {
+                    return Err(invalid(
+                        swap,
+                        format!(
+                            "estimated_amount_in {reference_in} is past the book's limit {max_in}"
+                        ),
+                    ));
+                }
+                Some(max_in)
+            }
+            None => None,
         };
-        let (max_in, _) = state
-            .get_limits(swap.token_in().address.clone(), swap.token_out().address.clone())
-            .map_err(|e| invalid(swap, format!("cannot read the book's limits: {e}")))?;
-        if max_in < *reference_in {
+        let Some(requested) = requested else {
+            return Ok(book_limit.unwrap_or_else(|| reference_in.clone()));
+        };
+        if requested < *reference_in {
             return Err(invalid(
                 swap,
-                format!("estimated_amount_in {reference_in} is past the book's limit {max_in}"),
+                format!("max_amount_in {requested} is below estimated_amount_in {reference_in}"),
             ));
         }
-        Ok(max_in)
+        if let Some(limit) = book_limit {
+            if requested > limit {
+                return Err(invalid(
+                    swap,
+                    format!("max_amount_in {requested} is past the book's limit {limit}"),
+                ));
+            }
+        }
+        Ok(requested)
     }
 }
 
@@ -287,15 +395,27 @@ mod tests {
         .with_estimated_amount_in(estimated_amount_in)
     }
 
-    fn min_amount_out(amount: u64) -> ElfomofiFloor {
-        ElfomofiFloor::MinAmountOut(BigUint::from(amount))
+    fn rule(floor: ElfomofiFloor) -> ElfomofiUserData {
+        ElfomofiUserData { floor, max_amount_in: None }
+    }
+
+    fn min_amount_out(amount: u64) -> ElfomofiUserData {
+        rule(ElfomofiFloor::MinAmountOut(BigUint::from(amount)))
+    }
+
+    fn slippage(bps: u32) -> ElfomofiUserData {
+        rule(ElfomofiFloor::SlippageBps(bps))
+    }
+
+    fn capped(user_data: ElfomofiUserData, max_amount_in: u64) -> ElfomofiUserData {
+        ElfomofiUserData { max_amount_in: Some(BigUint::from(max_amount_in)), ..user_data }
     }
 
     fn weth_for_usdc() -> Swap {
         swap(component(), WETH, USDC)
     }
 
-    fn with_rule(swap: Swap, rule: &ElfomofiFloor) -> Swap {
+    fn with_rule(swap: Swap, rule: &ElfomofiUserData) -> Swap {
         swap.with_user_data(Bytes::from(serde_json::to_vec(rule).unwrap()))
     }
 
@@ -344,7 +464,7 @@ mod tests {
     /// 100 bps off 3,000 USDC is 2,970 (0xb1069a80).
     #[test]
     fn test_encode_elfomofi_slippage_from_user_data() {
-        let swap = with_rule(weth_for_usdc(), &ElfomofiFloor::SlippageBps(100));
+        let swap = with_rule(weth_for_usdc(), &slippage(100));
 
         let encoded = encode(&swap).unwrap();
 
@@ -354,7 +474,7 @@ mod tests {
     /// A quote of 1 wei less 1 bp rounds up to 1, never to a floor of 0.
     #[test]
     fn test_encode_elfomofi_slippage_rounds_up() {
-        let swap = with_rule(weth_for_usdc(), &ElfomofiFloor::SlippageBps(1))
+        let swap = with_rule(weth_for_usdc(), &slippage(1))
             .with_protocol_state(Arc::new(book(Some(BigUint::from(1u8)))));
 
         let encoded = encode(&swap).unwrap();
@@ -371,8 +491,9 @@ mod tests {
         assert_eq!(hex::encode(&encoded[72..104]), format!("{:064x}", 2_900_000_000u64));
     }
 
-    /// A serialized swap loses its state, so `min_amount_out` is its only rule, and nothing
-    /// says the book takes more than `estimated_amount_in`, which becomes the limit.
+    /// A serialized swap loses its state, so `min_amount_out` is its only rule, and without
+    /// `max_amount_in` nothing says the book takes more than `estimated_amount_in`, which becomes
+    /// the limit.
     #[test]
     fn test_encode_elfomofi_min_amount_out_without_state() {
         let swap = stateless_swap(BigUint::from(ONE_WETH));
@@ -382,6 +503,55 @@ mod tests {
 
         assert_eq!(hex::encode(&encoded[104..]), format!("{ONE_WETH:064x}"));
         assert!(reason(encode(&swap)).contains("min_amount_out"));
+    }
+
+    /// A swap without a state takes the `max_amount_in` it names, so it fills an input above its
+    /// estimate.
+    #[test]
+    fn test_encode_elfomofi_max_amount_in_without_state() {
+        let swap = with_rule(
+            stateless_swap(BigUint::from(ONE_WETH)),
+            &capped(min_amount_out(2_900_000_000), 3 * ONE_WETH),
+        );
+
+        let encoded = encode(&swap).unwrap();
+
+        assert_eq!(hex::encode(&encoded[40..72]), format!("{ONE_WETH:064x}"));
+        assert_eq!(hex::encode(&encoded[104..]), format!("{:064x}", 3 * ONE_WETH));
+    }
+
+    /// With a state, `max_amount_in` may lower the book's limit, down to the estimate.
+    #[rstest]
+    #[case::below_the_book(ONE_WETH + 1)]
+    #[case::at_the_estimate(ONE_WETH)]
+    #[case::at_the_book(BOOK_LIMIT)]
+    fn test_encode_elfomofi_max_amount_in_with_state(#[case] max_amount_in: u64) {
+        let swap = with_rule(weth_for_usdc(), &capped(slippage(50), max_amount_in));
+
+        let encoded = encode(&swap).unwrap();
+
+        assert_eq!(hex::encode(&encoded[104..]), format!("{max_amount_in:064x}"));
+    }
+
+    #[rstest]
+    #[case::below_the_estimate(
+        stateless_swap(BigUint::from(ONE_WETH)),
+        capped(min_amount_out(2_900_000_000), ONE_WETH - 1),
+        "max_amount_in 999999999999999999 is below estimated_amount_in 1000000000000000000"
+    )]
+    #[case::past_the_book(
+        weth_for_usdc(),
+        capped(slippage(50), BOOK_LIMIT + 1),
+        "max_amount_in 2000000000000000001 is past the book's limit 2000000000000000000"
+    )]
+    fn test_encode_elfomofi_refuses_max_amount_in(
+        #[case] swap: Swap,
+        #[case] user_data: ElfomofiUserData,
+        #[case] expected: &str,
+    ) {
+        let reason = reason(encode(&with_rule(swap, &user_data)));
+
+        assert!(reason.contains(expected), "{reason}");
     }
 
     #[test]
@@ -420,8 +590,8 @@ mod tests {
     #[rstest]
     #[case::above_the_quote(min_amount_out(QUOTE + 1), "above the book's quote")]
     #[case::zero(min_amount_out(0), "must be positive")]
-    #[case::whole_slippage(ElfomofiFloor::SlippageBps(10_000), "must be below")]
-    fn test_encode_elfomofi_refuses_floor(#[case] rule: ElfomofiFloor, #[case] expected: &str) {
+    #[case::whole_slippage(slippage(10_000), "must be below")]
+    fn test_encode_elfomofi_refuses_floor(#[case] rule: ElfomofiUserData, #[case] expected: &str) {
         let swap = with_rule(weth_for_usdc(), &rule);
 
         let reason = reason(encode(&swap));
@@ -431,13 +601,30 @@ mod tests {
     }
 
     #[rstest]
-    #[case::unknown_rule(br#"{"floor":1}"#)]
-    #[case::not_a_number(br#"{"min_amount_out":"lots"}"#)]
-    #[case::not_a_string(br#"{"min_amount_out":5}"#)]
-    fn test_encode_elfomofi_refuses_unknown_user_data(#[case] user_data: &[u8]) {
+    #[case::unknown_field(br#"{"floor":1}"#, "unknown field `floor`")]
+    #[case::not_a_number(
+        br#"{"min_amount_out":"lots"}"#,
+        "min_amount_out \"lots\" is not a decimal"
+    )]
+    #[case::not_a_string(br#"{"min_amount_out":5}"#, "invalid type")]
+    #[case::max_not_a_number(
+        br#"{"max_amount_in":"1e18"}"#,
+        "max_amount_in \"1e18\" is not a decimal"
+    )]
+    #[case::two_floors(
+        br#"{"slippage_bps":30,"min_amount_out":"5"}"#,
+        "names both slippage_bps and min_amount_out"
+    )]
+    fn test_encode_elfomofi_refuses_unknown_user_data(
+        #[case] user_data: &[u8],
+        #[case] expected: &str,
+    ) {
         let swap = weth_for_usdc().with_user_data(Bytes::from(user_data.to_vec()));
 
-        assert!(reason(encode(&swap)).contains("not an ElFomoFi floor rule"));
+        let reason = reason(encode(&swap));
+
+        assert!(reason.contains("not valid ElFomoFi user_data"), "{reason}");
+        assert!(reason.contains(expected), "{reason}");
     }
 
     #[test]
@@ -486,16 +673,23 @@ mod tests {
         assert!(ElfomofiSwapEncoder::new(Bytes::zero(20), Chain::Ethereum, None).is_err());
     }
 
-    #[test]
-    fn test_elfomofi_floor_json_shape() {
-        assert_eq!(
-            serde_json::to_string(&ElfomofiFloor::SlippageBps(30)).unwrap(),
-            r#"{"slippage_bps":30}"#
-        );
-        assert_eq!(serde_json::to_string(&min_amount_out(5)).unwrap(), r#"{"min_amount_out":"5"}"#);
-        assert_eq!(
-            serde_json::from_str::<ElfomofiFloor>(r#"{"min_amount_out":"5"}"#).unwrap(),
-            min_amount_out(5)
-        );
+    #[rstest]
+    #[case::slippage(slippage(30), r#"{"slippage_bps":30}"#)]
+    #[case::min_amount_out(min_amount_out(5), r#"{"min_amount_out":"5"}"#)]
+    #[case::capped(capped(min_amount_out(5), 7), r#"{"min_amount_out":"5","max_amount_in":"7"}"#)]
+    fn test_elfomofi_user_data_json_shape(#[case] user_data: ElfomofiUserData, #[case] json: &str) {
+        assert_eq!(serde_json::to_string(&user_data).unwrap(), json);
+        assert_eq!(serde_json::from_str::<ElfomofiUserData>(json).unwrap(), user_data);
+    }
+
+    /// A JSON object without a floor rule takes the default one.
+    #[rstest]
+    #[case::empty("{}", ElfomofiUserData::default())]
+    #[case::cap_only(r#"{"max_amount_in":"7"}"#, capped(slippage(DEFAULT_SLIPPAGE_BPS), 7))]
+    fn test_elfomofi_user_data_default_floor(
+        #[case] json: &str,
+        #[case] expected: ElfomofiUserData,
+    ) {
+        assert_eq!(serde_json::from_str::<ElfomofiUserData>(json).unwrap(), expected);
     }
 }

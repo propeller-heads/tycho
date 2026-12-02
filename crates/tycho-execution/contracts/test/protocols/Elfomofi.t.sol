@@ -812,6 +812,71 @@ contract ElfomofiBaseTest is ElfomofiForkTest {
         assertEq(IERC20(WETH).balanceOf(tychoRouterAddr), 0);
     }
 
+    /// @dev The Rust-encoded route of `testRustEncodedSequentialRoute` with
+    /// the second hop estimated at 590 USDC, less than the first hop pays. Its
+    /// `max_amount_in` of 700 USDC lets the extra input through, and the floor
+    /// it was priced for stays absolute above the estimate.
+    function testRustEncodedSequentialRouteAboveTheEstimate() public {
+        IElfomofiHelper.PairOrderbook memory cbbtc = _book(CBBTC, USDC);
+        IElfomofiHelper.PairOrderbook memory weth = _book(WETH, USDC);
+        uint256 usdc = _interpolate(cbbtc.bidCumulativeLevels, 1e6);
+        uint256 expected = _interpolate(weth.askCumulativeLevels, usdc);
+        assertGt(usdc, 590e6);
+        assertLt(usdc, 700e6);
+        assertLt(0.35 ether, expected);
+        uint256 bobWeth = IERC20(WETH).balanceOf(BOB);
+        deal(CBBTC, BOB, 1e6);
+        vm.startPrank(BOB);
+        IERC20(CBBTC).approve(tychoRouterAddr, 1e6);
+        (bool success, bytes memory result) = tychoRouterAddr.call(
+            loadCallDataFromFile(
+                "test_sequential_encoding_strategy_elfomofi_above_the_estimate"
+            )
+        );
+        vm.stopPrank();
+
+        assertTrue(success, "Rust-encoded ElFomoFi route failed");
+        assertEq(abi.decode(result, (uint256)), expected);
+        assertEq(IERC20(WETH).balanceOf(BOB) - bobWeth, expected);
+        assertEq(IERC20(USDC).balanceOf(tychoRouterAddr), 0);
+    }
+
+    /// @dev The same route capped at the second hop's estimate, as a swap
+    /// without a state and without `max_amount_in` is: the first hop pays more
+    /// than that estimate, so the second reverts and the route with it.
+    function testSequentialRouteCappedAtTheEstimateReverts() public {
+        IElfomofiHelper.PairOrderbook memory cbbtc = _book(CBBTC, USDC);
+        uint256 usdc = _interpolate(cbbtc.bidCumulativeLevels, 1e6);
+        assertGt(usdc, 590e6);
+        bytes[] memory swaps = new bytes[](2);
+        swaps[0] = encodeSequentialSwap(
+            ELFOMOFI_EXECUTOR,
+            abi.encodePacked(
+                CBBTC, USDC, uint256(1e6), uint256(590e6), uint256(1e6)
+            )
+        );
+        swaps[1] = encodeSequentialSwap(
+            ELFOMOFI_EXECUTOR,
+            abi.encodePacked(
+                USDC, WETH, uint256(590e6), uint256(0.35 ether), uint256(590e6)
+            )
+        );
+        deal(CBBTC, BOB, 1e6);
+        vm.startPrank(BOB);
+        IERC20(CBBTC).approve(tychoRouterAddr, 1e6);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                ElfomofiExecutor.ElfomofiExecutor__InputPastBook.selector,
+                usdc,
+                590e6
+            )
+        );
+        tychoRouter.sequentialSwap(
+            1e6, CBBTC, WETH, 1, 1, BOB, noClientFee(), pleEncode(swaps)
+        );
+        vm.stopPrank();
+    }
+
     /// @dev The Rust-encoded router call sells 0.1 WETH with a floor the
     /// encoder took from `min_amount_out`.
     function testRustEncodedRouterCall() public {

@@ -9,7 +9,7 @@ use tycho_common::{
 };
 use tycho_execution::encoding::{
     evm::{
-        swap_encoder::ElfomofiFloor,
+        swap_encoder::{ElfomofiFloor, ElfomofiUserData},
         testing_utils::MockRFQState,
         utils::{biguint_to_u256, write_calldata_to_file},
         HANJI_ORDERBOOK_ATTRIBUTE, HANJI_PROTOCOL_SYSTEM,
@@ -4523,55 +4523,53 @@ fn test_sequential_encoding_strategy_sky() {
     write_calldata_to_file("test_sequential_encoding_strategy_sky", hex_calldata.as_str());
 }
 
-/// Sells 0.1 WETH for USDC on ElFomoFi's Base book. The swap carries no state, as a serialized
-/// one would not, so its floor comes from `min_amount_out`: 166 USDC, under the 167.29 the book
-/// quotes at the Foundry test's fork block.
-#[test]
-fn test_single_encoding_strategy_elfomofi() {
-    let weth = Bytes::from("0x4200000000000000000000000000000000000006");
-    let usdc = Bytes::from("0x833589fcd6edb6e08f4c7c32d4f71b54bda02913");
-    let amount_in = BigUint::from(100_000_000_000_000_000u64);
-    let floor = ElfomofiFloor::MinAmountOut(BigUint::from(166_000_000u64));
-    let swap = Swap::new(
+/// A swap on ElFomoFi's Base book of `base` against USDC, selling `token_in` for `token_out`. It
+/// carries no state, as a serialized one would not, so its floor comes from `min_amount_out`.
+fn elfomofi_swap(
+    base: Bytes,
+    token_in: Bytes,
+    token_out: Bytes,
+    estimated_in: u64,
+    user_data: &ElfomofiUserData,
+) -> Swap {
+    Swap::new(
         ProtocolComponent {
             protocol_system: "pamm:elfomofi".into(),
             chain: Chain::Base,
-            tokens: vec![weth.clone(), usdc.clone()],
+            tokens: vec![base, usdc_on_base()],
             ..Default::default()
         },
-        default_token(weth.clone()),
-        default_token(usdc.clone()),
+        default_token(token_in),
+        default_token(token_out),
         BigUint::ZERO,
     )
-    .with_estimated_amount_in(amount_in.clone())
-    .with_user_data(Bytes::from(serde_json::to_vec(&floor).unwrap()));
-    let solution = Solution::new(
-        bob_address(),
-        bob_address(),
-        weth,
-        usdc,
-        amount_in,
-        BigUint::from(1u8),
-        BigUint::from(1u8),
-        vec![swap],
+    .with_estimated_amount_in(BigUint::from(estimated_in))
+    .with_user_data(Bytes::from(serde_json::to_vec(user_data).unwrap()))
+}
+
+/// `min_amount_out` as ElFomoFi user data, with `max_amount_in` when given.
+fn elfomofi_floor(min_amount_out: u64, max_amount_in: Option<u64>) -> ElfomofiUserData {
+    ElfomofiUserData {
+        floor: ElfomofiFloor::MinAmountOut(BigUint::from(min_amount_out)),
+        max_amount_in: max_amount_in.map(BigUint::from),
+    }
+}
+
+/// Sells 0.1 WETH for USDC on ElFomoFi's Base book with a floor of 166 USDC, under the 167.29 the
+/// book quotes at the Foundry test's fork block.
+#[test]
+fn test_single_encoding_strategy_elfomofi() {
+    write_route_on_base(
+        "test_single_encoding_strategy_elfomofi",
+        100_000_000_000_000_000,
+        vec![elfomofi_swap(
+            weth_on_base(),
+            weth_on_base(),
+            usdc_on_base(),
+            100_000_000_000_000_000,
+            &elfomofi_floor(166_000_000, None),
+        )],
     );
-    let encoded = get_tycho_router_encoder(Chain::Base)
-        .encode_solutions(vec![solution.clone()])
-        .unwrap()
-        .remove(0);
-    let calldata = encode_tycho_router_call(
-        Chain::Base.id(),
-        &encoded,
-        &solution,
-        &eth(),
-        None,
-        0,
-        &Bytes::zero(20),
-        &BigUint::ZERO,
-    )
-    .unwrap()
-    .data;
-    write_calldata_to_file("test_single_encoding_strategy_elfomofi", &encode(calldata));
 }
 
 /// Sells 0.01 cbBTC for USDC on ElFomoFi's Base cbBTC book, then that USDC for WETH on its WETH
@@ -4581,54 +4579,54 @@ fn test_single_encoding_strategy_elfomofi() {
 /// the executor scales the floor down to the input that arrives.
 #[test]
 fn test_sequential_encoding_strategy_elfomofi() {
-    let cbbtc = Bytes::from("0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf");
-    let usdc = Bytes::from("0x833589fcd6edb6e08f4c7c32d4f71b54bda02913");
-    let weth = Bytes::from("0x4200000000000000000000000000000000000006");
-    let hop = |base: &Bytes, token_in: &Bytes, token_out: &Bytes, estimated_in: u64, floor: u64| {
-        let floor = ElfomofiFloor::MinAmountOut(BigUint::from(floor));
-        Swap::new(
-            ProtocolComponent {
-                protocol_system: "pamm:elfomofi".into(),
-                chain: Chain::Base,
-                tokens: vec![base.clone(), usdc.clone()],
-                ..Default::default()
-            },
-            default_token(token_in.clone()),
-            default_token(token_out.clone()),
-            BigUint::ZERO,
-        )
-        .with_estimated_amount_in(BigUint::from(estimated_in))
-        .with_user_data(Bytes::from(serde_json::to_vec(&floor).unwrap()))
-    };
-    let sell_cbbtc = hop(&cbbtc, &cbbtc, &usdc, 1_000_000, 590_000_000);
-    let buy_weth = hop(&weth, &usdc, &weth, 600_000_000, 358_000_000_000_000_000);
-    let solution = Solution::new(
-        bob_address(),
-        bob_address(),
-        cbbtc,
-        weth,
-        BigUint::from(1_000_000u64),
-        BigUint::from(1u8),
-        BigUint::from(1u8),
-        vec![sell_cbbtc, buy_weth],
+    write_route_on_base(
+        "test_sequential_encoding_strategy_elfomofi",
+        1_000_000,
+        vec![
+            elfomofi_swap(
+                cbbtc_on_base(),
+                cbbtc_on_base(),
+                usdc_on_base(),
+                1_000_000,
+                &elfomofi_floor(590_000_000, None),
+            ),
+            elfomofi_swap(
+                weth_on_base(),
+                usdc_on_base(),
+                weth_on_base(),
+                600_000_000,
+                &elfomofi_floor(358_000_000_000_000_000, None),
+            ),
+        ],
     );
-    let encoded = get_tycho_router_encoder(Chain::Base)
-        .encode_solutions(vec![solution.clone()])
-        .unwrap()
-        .remove(0);
-    let calldata = encode_tycho_router_call(
-        Chain::Base.id(),
-        &encoded,
-        &solution,
-        &eth(),
-        None,
-        0,
-        &Bytes::zero(20),
-        &BigUint::ZERO,
-    )
-    .unwrap()
-    .data;
-    write_calldata_to_file("test_sequential_encoding_strategy_elfomofi", &encode(calldata));
+}
+
+/// The route of `test_sequential_encoding_strategy_elfomofi` with the second hop estimated at
+/// 590 USDC, below the 596.71 USDC the first hop pays at the Foundry test's fork block. Its
+/// `max_amount_in` of 700 USDC lets it take the extra input; at its estimate alone it would
+/// revert. Its floor, 0.35 WETH for 590 USDC, stays absolute above the estimate.
+#[test]
+fn test_sequential_encoding_strategy_elfomofi_above_the_estimate() {
+    write_route_on_base(
+        "test_sequential_encoding_strategy_elfomofi_above_the_estimate",
+        1_000_000,
+        vec![
+            elfomofi_swap(
+                cbbtc_on_base(),
+                cbbtc_on_base(),
+                usdc_on_base(),
+                1_000_000,
+                &elfomofi_floor(590_000_000, None),
+            ),
+            elfomofi_swap(
+                weth_on_base(),
+                usdc_on_base(),
+                weth_on_base(),
+                590_000_000,
+                &elfomofi_floor(350_000_000_000_000_000, Some(700_000_000)),
+            ),
+        ],
+    );
 }
 
 /// Writes the calldata of `swaps`, encoded as one route on Base for Bob, under `name`. The route
