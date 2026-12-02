@@ -40,10 +40,6 @@ use super::PostgresError;
 use super::{schema, PostgresGateway, MAX_TS};
 
 /// A read-only `REPEATABLE READ` transaction, so every read in it sees the same database snapshot.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "no public gateway reads the instance tables yet")
-)]
 pub fn snapshot_transaction(
     conn: &mut AsyncPgConnection,
 ) -> TransactionBuilder<'_, AsyncPgConnection> {

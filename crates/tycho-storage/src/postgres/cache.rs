@@ -9,8 +9,9 @@ use std::{
 use async_trait::async_trait;
 use chrono::NaiveDateTime;
 use diesel_async::{
-    pooled_connection::deadpool::Pool, scoped_futures::ScopedFutureExt, AsyncConnection,
-    AsyncPgConnection,
+    pooled_connection::deadpool::Pool,
+    scoped_futures::{ScopedBoxFuture, ScopedFutureExt},
+    AsyncConnection, AsyncPgConnection,
 };
 use tokio::{
     sync::{mpsc, oneshot, Mutex},
@@ -48,6 +49,7 @@ use super::{
     },
     is_transaction_conflict,
     pool::{self, EXTRACTION_POOL},
+    snapshot::{force_custom_plans, snapshot_transaction},
     InstanceId, PostgresError,
 };
 
@@ -848,6 +850,38 @@ impl CachedGateway {
     #[cfg(old_gateway)]
     async fn checkout(&self) -> Result<PooledConnection, StorageError> {
         pool::checkout(&self.pool, self.pool_label).await
+    }
+
+    /// Runs `read` on one connection of this gateway's pool, in one read-only snapshot. On the
+    /// extraction pool the transaction plans every statement for its values: that pool keeps
+    /// generic plans for the writer, and a generic plan locks every instance leaf.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the next commits connect the reads to it"))]
+    async fn read<'b, T, F>(&'b self, read: F) -> Result<T, StorageError>
+    where
+        T: Send + 'b,
+        F: for<'r> FnOnce(
+                &'b PostgresGatewayNew,
+                &'r mut AsyncPgConnection,
+            ) -> ScopedBoxFuture<'b, 'r, Result<T, StorageError>>
+            + Send
+            + 'b,
+    {
+        let mut conn = pool::checkout(&self.pool, self.pool_label).await?;
+        let custom_plans = self.pool_label == EXTRACTION_POOL;
+        snapshot_transaction(&mut conn)
+            .run(|conn| {
+                async move {
+                    if custom_plans {
+                        force_custom_plans(conn).await?;
+                    }
+                    read(&self.instance_gateway, conn)
+                        .await
+                        .map_err(PostgresError::from)
+                }
+                .scope_boxed()
+            })
+            .await
+            .map_err(StorageError::from)
     }
 
     #[cfg(test)]
