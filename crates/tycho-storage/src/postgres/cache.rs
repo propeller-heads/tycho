@@ -3108,6 +3108,193 @@ mod test_serial_db {
         .await;
     }
 
+    /// Inserts an account with code, a native balance of 0x01 and a balance of `token_balance` in
+    /// the token 0x02.
+    async fn insert_contract_with_balances(
+        pool: &Pool<AsyncPgConnection>,
+        instance: InstanceId,
+        address: &str,
+        token_balance: &str,
+    ) {
+        let mut conn = pool
+            .get()
+            .await
+            .expect("Failed to get a connection from the pool");
+        let native = Chain::Ethereum.native_token().address;
+        let id =
+            db_fixtures::insert_instance_account(&mut conn, instance, Bytes::from(address)).await;
+        db_fixtures::insert_instance_account_balance(
+            &mut conn,
+            instance,
+            id,
+            native,
+            Bytes::from("0x01"),
+        )
+        .await;
+        db_fixtures::insert_instance_account_balance(
+            &mut conn,
+            instance,
+            id,
+            Bytes::from("0x02"),
+            Bytes::from(token_balance),
+        )
+        .await;
+        db_fixtures::insert_instance_code(
+            &mut conn,
+            instance,
+            id,
+            Bytes::from("0xc0de"),
+            Bytes::from("0xc1"),
+            Bytes::from("0xc2"),
+        )
+        .await;
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_get_contracts_reads_the_active_instance() {
+        run_against_db(|connection_pool| async move {
+            let s = setup_read_gateway(&connection_pool).await;
+            insert_contract_with_balances(&connection_pool, s.curve, "0xaa", "0x0a").await;
+            insert_contract_with_balances(&connection_pool, s.curve_inactive, "0xbb", "0x0b").await;
+            insert_contract_with_balances(&connection_pool, s.uniswap_v4, "0xcc", "0x0c").await;
+
+            let contracts = s
+                .gateway
+                .get_contracts(&Chain::Ethereum, "vm:curve", None, None, false, None)
+                .await
+                .expect("reading the contracts of a protocol failed");
+
+            let addresses: Vec<_> = contracts
+                .entity
+                .iter()
+                .map(|account| account.address.clone())
+                .collect();
+            assert_eq!(addresses, [Bytes::from("0xaa")]);
+            assert_eq!(contracts.total, Some(1));
+        })
+        .await;
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_get_contract_reads_the_active_instance() {
+        run_against_db(|connection_pool| async move {
+            let s = setup_read_gateway(&connection_pool).await;
+            insert_contract_with_balances(&connection_pool, s.curve, "0xaa", "0x0a").await;
+            insert_contract_with_balances(&connection_pool, s.curve_inactive, "0xbb", "0x0b").await;
+            let found = ContractId::new(Chain::Ethereum, Bytes::from("0xaa"));
+            let other_instance = ContractId::new(Chain::Ethereum, Bytes::from("0xbb"));
+
+            let account = s
+                .gateway
+                .get_contract(&found, "vm:curve", None, false)
+                .await
+                .expect("reading a contract failed");
+            let missing = s
+                .gateway
+                .get_contract(&other_instance, "vm:curve", None, false)
+                .await;
+
+            assert_eq!(account.address, Bytes::from("0xaa"));
+            assert_eq!(account.code, Bytes::from("0xc0de"));
+            assert!(matches!(missing, Err(StorageError::NotFound(_, _))), "{missing:?}");
+        })
+        .await;
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_get_account_balances_reads_the_active_instance() {
+        run_against_db(|connection_pool| async move {
+            let s = setup_read_gateway(&connection_pool).await;
+            insert_contract_with_balances(&connection_pool, s.curve, "0xaa", "0x0a").await;
+            insert_contract_with_balances(&connection_pool, s.curve_inactive, "0xbb", "0x0b").await;
+            insert_contract_with_balances(&connection_pool, s.uniswap_v4, "0xcc", "0x0c").await;
+
+            let balances = s
+                .gateway
+                .get_account_balances(&Chain::Ethereum, "vm:curve", None, None)
+                .await
+                .expect("reading the account balances of a protocol failed");
+
+            let token_balance = &balances[&Bytes::from("0xaa")][&Bytes::from("0x02")];
+            assert_eq!(balances.len(), 1);
+            assert_eq!(token_balance.balance, Bytes::from("0x0a"));
+        })
+        .await;
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_get_account_balances_leaves_out_the_native_balance() {
+        run_against_db(|connection_pool| async move {
+            let s = setup_read_gateway(&connection_pool).await;
+            insert_contract_with_balances(&connection_pool, s.curve, "0xaa", "0x0a").await;
+
+            let balances = s
+                .gateway
+                .get_account_balances(&Chain::Ethereum, "vm:curve", None, None)
+                .await
+                .expect("reading the account balances of a protocol failed");
+
+            let tokens: Vec<_> = balances[&Bytes::from("0xaa")]
+                .keys()
+                .cloned()
+                .collect();
+            assert_eq!(tokens, [Bytes::from("0x02")]);
+        })
+        .await;
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_get_contracts_with_a_version_reaches_the_new_gateway() {
+        run_against_db(|connection_pool| async move {
+            let s = setup_read_gateway(&connection_pool).await;
+            insert_contract_with_balances(&connection_pool, s.curve, "0xaa", "0x0a").await;
+            let before_head = version_before_head(&connection_pool, s.curve).await;
+
+            let result = s
+                .gateway
+                .get_contracts(&Chain::Ethereum, "vm:curve", None, Some(&before_head), false, None)
+                .await;
+
+            assert_history_horizon_error(result);
+        })
+        .await;
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_get_contract_with_a_version_reaches_the_new_gateway() {
+        run_against_db(|connection_pool| async move {
+            let s = setup_read_gateway(&connection_pool).await;
+            insert_contract_with_balances(&connection_pool, s.curve, "0xaa", "0x0a").await;
+            let before_head = version_before_head(&connection_pool, s.curve).await;
+            let id = ContractId::new(Chain::Ethereum, Bytes::from("0xaa"));
+
+            let result = s
+                .gateway
+                .get_contract(&id, "vm:curve", Some(&before_head), false)
+                .await;
+
+            assert_history_horizon_error(result);
+        })
+        .await;
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_get_account_balances_with_a_version_reaches_the_new_gateway() {
+        run_against_db(|connection_pool| async move {
+            let s = setup_read_gateway(&connection_pool).await;
+            insert_contract_with_balances(&connection_pool, s.curve, "0xaa", "0x0a").await;
+            let before_head = version_before_head(&connection_pool, s.curve).await;
+
+            let result = s
+                .gateway
+                .get_account_balances(&Chain::Ethereum, "vm:curve", None, Some(&before_head))
+                .await;
+
+            assert_history_horizon_error(result);
+        })
+        .await;
+    }
+
     /// Hashes of the stored blocks.
     async fn stored_block_hashes(conn: &mut AsyncPgConnection) -> Vec<Bytes> {
         schema::block::table
