@@ -22,7 +22,6 @@
 //! No public gateway reads these tables yet. A `CachedGateway` bound to an instance writes its
 //! batches into them; an op they don't take yet fails the whole batch.
 
-#[cfg_attr(not(test), expect(dead_code, reason = "no read of the instance tables uses them yet"))]
 pub mod active;
 pub mod cache;
 mod create;

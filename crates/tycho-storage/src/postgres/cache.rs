@@ -1093,7 +1093,19 @@ impl ProtocolGateway for CachedGateway {
         retrieve_balances: bool,
         pagination_params: Option<&PaginationParams>,
     ) -> Result<WithTotal<Vec<ProtocolComponentState>>, StorageError> {
-        Err(old_gateway_off("get_protocol_states"))
+        self.read(|gw, conn| {
+            gw.get_protocol_states(
+                chain,
+                at,
+                system,
+                ids,
+                retrieve_balances,
+                pagination_params,
+                conn,
+            )
+            .scope_boxed()
+        })
+        .await
     }
 
     #[instrument(skip_all)]
@@ -1183,7 +1195,11 @@ impl ProtocolGateway for CachedGateway {
         ids: Option<&[&str]>,
         version: Option<&Version>,
     ) -> Result<HashMap<String, HashMap<Bytes, ComponentBalance>>, StorageError> {
-        Err(old_gateway_off("get_component_balances"))
+        self.read(|gw, conn| {
+            gw.get_component_balances(chain, system, ids, version, conn)
+                .scope_boxed()
+        })
+        .await
     }
 
     #[instrument(skip_all)]
