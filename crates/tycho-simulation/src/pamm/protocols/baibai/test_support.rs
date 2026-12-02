@@ -1,10 +1,10 @@
-//! Fixtures shared by the BaiBai state and feed tests: recordings of the Base deployment, the
-//! states they describe, and a JSON-RPC node that serves one.
+//! Fixtures shared by the BaiBai v2.2 state and feed tests: live Base mainnet recordings, the
+//! states they describe, and a fake JSON-RPC node that serves one.
 
 use std::{collections::HashMap, sync::Arc};
 
 use alloy::{
-    primitives::{aliases::U48, Address, U256},
+    primitives::{address, aliases::U40, Address, Bytes as AlloyBytes, B256, I256, U256},
     providers::{
         bindings::IMulticall3::{
             aggregate3Call, getBlockNumberCall, getChainIdCall, getCurrentBlockTimestampCall,
@@ -14,7 +14,7 @@ use alloy::{
     },
     sol_types::{SolCall, SolValue},
 };
-use serde::Deserialize;
+use serde::{de, Deserialize, Deserializer};
 use tycho_common::{
     models::{token::Token, Chain},
     Bytes,
@@ -23,77 +23,155 @@ use tycho_common::{
 use crate::{
     book::BookFeedConfig,
     pamm::protocols::baibai::{
-        math::{Knot, Side},
         reader::{
-            availableLiquidityCall, cUnitCall, curveBookCall, custodianCall, knotCall, pairCall,
-            quoteTokenCall, ttlCall, validUntilCall, PairView, SideView, IMPLEMENTATION_SLOT,
+            callerSurchargePipsCall, factoryCall, getPairStateCall, isApprovedVaultCall,
+            isFactoryVaultCall, quoteTokenCall, routedBasesCall, vaultsForCall, DEFAULT_PRICERCall,
+            PairStateView, QUOTE_TOKENCall, ROUTERCall, TokenState, IMPLEMENTATION_SLOT,
         },
-        state::BaibaiState,
-        Deployment, BASE_DEPLOYMENT, BASE_LISTED_BASES, BASE_ROUTER,
+        state::{BaibaiState, VaultPairState},
+        Deployment, BASE_DEPLOYMENT, BASE_ROUTER, KINKED_CURVE_PRICER_VERSION,
     },
     snapshot_feed::http::test_support::{spawn_http_server, MockHttpServer, MockRequest},
 };
 
-/// Recorded by `testdata/record_fixture.py` at four Base blocks. The first, after the router's
-/// zero-fee whitelist and the Entrypoint upgrade, has every cursor at zero. The other three
-/// predate both and carry the default fee of 50 millionths: every cursor at zero, then WETH's ask
-/// partly filled, then its bid partly filled.
-const RECORDINGS: [&str; 4] = [
-    include_str!("testdata/live_53545000.json"),
-    include_str!("testdata/live_53234728.json"),
-    include_str!("testdata/live_53234783.json"),
-    include_str!("testdata/live_53236603.json"),
-];
+/// Recorded by `testdata/record_fixture.py` on Base mainnet after the BaiBai v2.2 cutover:
+/// 1. Block 64,740,000 (US market hours): both WETH (`MajorsVault`) and NVDAc (`StocksVault`, B20)
+///    are live and actively quoting, with kink crossings and `quoteAt` age-cliff / tip vectors.
+/// 2. Block 64,978,876 (after market hours): WETH live at `age > 0`, NVDAc paused/expired, and cNGN
+///    registered with a zero quote word.
+const RECORDINGS: [&str; 2] =
+    [include_str!("testdata/live_64740000.json"), include_str!("testdata/live_64978876.json")];
+
+const BASE_WETH: Address = address!("4200000000000000000000000000000000000006");
+const BASE_NVDAC: Address = address!("b20000000000000000000078ee7ce2fE4908108C");
+const BASE_CNGN: Address = address!("46C85152bFe9f96829aA94755D9f915F9B10EF5F");
+const BASE_CBBTC: Address = address!("cbB7C0000aB88B473b1f5aFd9ef808440eed33Bf");
+
+fn de_i128<'de, D: Deserializer<'de>>(d: D) -> Result<i128, D::Error> {
+    let s = String::deserialize(d)?;
+    s.parse::<i128>()
+        .map_err(de::Error::custom)
+}
+
+fn de_u128<'de, D: Deserializer<'de>>(d: D) -> Result<u128, D::Error> {
+    let s = String::deserialize(d)?;
+    s.parse::<u128>()
+        .map_err(de::Error::custom)
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub(super) struct Fixture {
     pub block: u64,
     pub timestamp: u64,
-    pub ttl: u64,
-    pub c_unit: U256,
-    pub available_quote: U256,
+    pub taker: Address,
+    pub entrypoint: Address,
+    pub entrypoint_implementation: Address,
+    pub factory: Address,
+    pub default_pricer: Address,
+    pub quote: Address,
     pub pairs: Vec<FixturePair>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub(super) struct FixturePair {
     pub base: Address,
-    pub valid_until: u64,
-    pub available_base: U256,
-    pub fee_pips: u32,
-    pub pair: FixtureView,
+    pub symbol: String,
+    pub vaults: Vec<FixtureVault>,
     pub cases: Vec<FixtureCase>,
+    pub quote_at_cases: Vec<FixtureQuoteAtCase>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub(super) struct FixtureView {
-    pub seq: u64,
-    pub fill_seq: u64,
-    pub last_update_at: u64,
-    pub mid: U256,
-    pub q_unit: U256,
-    pub ask: FixtureSide,
-    pub bid: FixtureSide,
+pub(super) struct FixtureVault {
+    pub vault: Address,
+    pub is_factory_vault: bool,
+    pub is_approved_vault: bool,
+    pub caller_surcharge_pips: u32,
+    pub max_in_sell: U256,
+    pub max_in_buy: U256,
+    pub state: FixturePairState,
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub(super) struct FixtureSide {
-    pub spread_bps: i16,
-    pub depth_bps: u16,
-    pub filled: U256,
-    pub knots: Vec<[u64; 2]>,
+pub(super) struct FixturePairState {
+    pub config: FixturePairConfig,
+    pub base_state: FixtureTokenState,
+    pub quote_state: FixtureTokenState,
+    pub word: U256,
+    pub net_atoms: I256,
+    pub free_base_balance: U256,
+    pub free_quote_balance: U256,
+    pub b20_paused: bool,
+    pub quote_data: AlloyBytes,
 }
 
-/// One recorded quote: `quoteFor`'s net output for the router and the raw curve's output.
+#[derive(Debug, Clone, Deserialize)]
+pub(super) struct FixturePairConfig {
+    pub quote_store: Address,
+    pub ref_sqrt_x96: U256,
+    pub ref_epoch: u8,
+    pub band_ppm: u32,
+    pub offset_step_ppb: u32,
+    #[serde(deserialize_with = "de_u128")]
+    pub lot: u128,
+    pub age_step_pips: u16,
+    pub age_slope_pips_per_block: u16,
+    pub protocol_fee_pips: u16,
+    pub oracle: Address,
+    pub oracle_kind: u8,
+    pub oracle_max_age: u32,
+    pub b20_registry: Address,
+    pub cached_multiplier: U256,
+    pub base_decimals: u8,
+    pub quote_decimals: u8,
+    pub listed: bool,
+    pub paused: bool,
+    pub min_cliff_blocks: u16,
+    pub max_age_blocks: u16,
+    pub priority_tip_floor_mwei: u16,
+    pub priority_pips_per_mwei: u16,
+    pub priority_cap_pips: u16,
+    pub pending_protocol_fee_pips: u16,
+    pub has_pending_protocol_fee: bool,
+    pub last_ref_update_ts: u64,
+    pub pricer: Address,
+    pub pricer_version: u16,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(super) struct FixtureTokenState {
+    #[serde(deserialize_with = "de_i128")]
+    pub cum_atoms: i128,
+    #[serde(deserialize_with = "de_u128")]
+    pub protocol_fees_owed: u128,
+    #[serde(deserialize_with = "de_u128")]
+    pub bucket_avail: u128,
+    #[serde(deserialize_with = "de_u128")]
+    pub bucket_cap: u128,
+    pub refill_rate_per_sec: u64,
+    pub last_refill_ts: u64,
+}
+
+/// One recorded `Entrypoint.quoteFor` check.
 #[derive(Debug, Clone, Deserialize)]
 pub(super) struct FixtureCase {
     pub sell_base: bool,
     pub amount_in: U256,
     pub amount_out: U256,
-    pub curve_out: U256,
+    pub fee: U256,
 }
 
-/// Every recording.
+/// One recorded `PropVault.quoteAt` check across block ages and priority tips.
+#[derive(Debug, Clone, Deserialize)]
+pub(super) struct FixtureQuoteAtCase {
+    pub sell_base: bool,
+    pub amount_in: U256,
+    pub block_number: u64,
+    pub tip_wei: U256,
+    pub amount_out: U256,
+    pub fee: U256,
+}
+
 pub(super) fn fixtures() -> Vec<Fixture> {
     RECORDINGS
         .iter()
@@ -101,13 +179,13 @@ pub(super) fn fixtures() -> Vec<Fixture> {
         .collect()
 }
 
-/// The 53,545,000 recording, with every cursor at zero and the router's fee at zero.
+/// The block 64,740,000 recording, where both WETH and NVDAc are live.
 pub(super) fn fixture() -> Fixture {
     serde_json::from_str(RECORDINGS[0]).unwrap()
 }
 
-/// The 53,234,728 recording, with every cursor at zero, which charges the router 50 millionths.
-pub(super) fn fee_charging_fixture() -> Fixture {
+/// The block 64,978,876 recording, with WETH live, NVDAc paused/expired, and cNGN unquoted.
+pub(super) fn mixed_fixture() -> Fixture {
     serde_json::from_str(RECORDINGS[1]).unwrap()
 }
 
@@ -116,117 +194,138 @@ pub(super) fn bytes(address: Address) -> Bytes {
 }
 
 pub(super) fn weth() -> Address {
-    BASE_LISTED_BASES[0]
+    BASE_WETH
 }
 
-pub(super) fn cbbtc() -> Address {
-    BASE_LISTED_BASES[1]
+pub(super) fn nvdac() -> Address {
+    BASE_NVDAC
 }
 
 pub(super) fn token(address: Address) -> Token {
     let (symbol, decimals) = match address {
-        a if a == weth() => ("WETH", 18),
-        a if a == cbbtc() => ("cbBTC", 8),
+        a if a == BASE_WETH => ("WETH", 18),
+        a if a == BASE_NVDAC => ("NVDAc", 8),
+        a if a == BASE_CNGN => ("cNGN", 6),
+        a if a == BASE_CBBTC => ("cbBTC", 8),
         a if a == BASE_DEPLOYMENT.quote => ("USDC", 6),
         _ => ("TKN", 18),
     };
     Token::new(&bytes(address), symbol, decimals, 0, &[Some(10_000)], Chain::Base, 100)
 }
 
-/// The recorded deployment's tokens on Base, with no TVL floor.
+/// The recorded deployment's Base tokens, with no TVL floor.
 pub(super) fn book_config() -> BookFeedConfig {
-    let tokens: HashMap<Bytes, Token> = [weth(), cbbtc(), BASE_DEPLOYMENT.quote]
-        .into_iter()
-        .map(|address| (bytes(address), token(address)))
-        .collect();
+    let tokens: HashMap<Bytes, Token> =
+        [BASE_WETH, BASE_NVDAC, BASE_CNGN, BASE_CBBTC, BASE_DEPLOYMENT.quote]
+            .into_iter()
+            .map(|address| (bytes(address), token(address)))
+            .collect();
     BookFeedConfig { chain: Chain::Base, tokens: Arc::new(tokens), min_tvl_usd: 0.0 }
 }
 
-fn side(side: &FixtureSide) -> Side {
-    Side {
-        spread_bps: side.spread_bps,
-        depth_bps: side.depth_bps,
-        filled: side.filled,
-        knots: side
-            .knots
-            .iter()
-            .map(|[q, extra]| Knot { q: *q, extra: *extra })
-            .collect(),
+/// Builds the live [`BaibaiState`] for `pair` at `fixture.block`, or `None` if no vault is live
+/// and valid (matching the assembler's filtering of paused/expired/unquoted pairs).
+pub(super) fn state(fixture: &Fixture, pair: &FixturePair) -> Option<BaibaiState> {
+    let mut vaults = Vec::new();
+    for v in &pair.vaults {
+        let cfg = &v.state.config;
+        if !v.is_factory_vault ||
+            !v.is_approved_vault ||
+            !cfg.listed ||
+            cfg.paused ||
+            v.state.b20_paused ||
+            v.state.word.is_zero() ||
+            cfg.pricer != BASE_DEPLOYMENT.kinked_curve_pricer ||
+            cfg.pricer_version != KINKED_CURVE_PRICER_VERSION
+        {
+            continue;
+        }
+        let vs = VaultPairState {
+            vault: v.vault,
+            pricer: cfg.pricer,
+            pricer_version: cfg.pricer_version,
+            has_b20: cfg.b20_registry != Address::ZERO,
+            ref_sqrt_x96: cfg.ref_sqrt_x96,
+            ref_epoch: cfg.ref_epoch,
+            band_ppm: cfg.band_ppm,
+            offset_step_ppb: cfg.offset_step_ppb,
+            lot: cfg.lot,
+            min_cliff_blocks: cfg.min_cliff_blocks,
+            max_age_blocks: cfg.max_age_blocks,
+            age_step_pips: cfg.age_step_pips,
+            age_slope_pips_per_block: cfg.age_slope_pips_per_block,
+            protocol_fee_pips: cfg.protocol_fee_pips,
+            priority_tip_floor_mwei: cfg.priority_tip_floor_mwei,
+            priority_pips_per_mwei: cfg.priority_pips_per_mwei,
+            priority_cap_pips: cfg.priority_cap_pips,
+            caller_surcharge_pips: v.caller_surcharge_pips,
+            cum_atoms: v.state.base_state.cum_atoms,
+            protocol_fees_owed: v.state.quote_state.protocol_fees_owed,
+            base_bucket_avail: U256::from(v.state.base_state.bucket_avail),
+            quote_bucket_avail: U256::from(v.state.quote_state.bucket_avail),
+            free_base: v.state.free_base_balance,
+            free_quote: v.state.free_quote_balance,
+            word: v.state.word,
+        };
+        if vs.validated(fixture.block).is_ok() {
+            vaults.push(vs);
+        }
     }
-}
-
-/// The state the recording describes for `pair`.
-pub(super) fn state(fixture: &Fixture, pair: &FixturePair) -> BaibaiState {
+    if vaults.is_empty() {
+        return None;
+    }
     BaibaiState {
         base_token: token(pair.base),
-        quote_token: token(BASE_DEPLOYMENT.quote),
-        mid: pair.pair.mid,
-        q_unit: pair.pair.q_unit,
-        c_unit: fixture.c_unit,
-        ask: side(&pair.pair.ask),
-        bid: side(&pair.pair.bid),
-        available: [pair.available_base, fixture.available_quote],
-        fee_pips: pair.fee_pips,
+        quote_token: token(fixture.quote),
+        block_number: fixture.block,
+        vaults,
     }
     .validated()
-    .unwrap()
+    .ok()
 }
 
-/// The 53,545,000 recording's WETH pair.
 pub(super) fn weth_state() -> BaibaiState {
-    let fixture = fixture();
-    state(&fixture, &fixture.pairs[0])
+    let f = fixture();
+    state(&f, &f.pairs[0]).unwrap()
 }
 
-/// The entrypoint's taker fee view as it answers on chain: written out here rather than taken from
-/// the reader, so a reader asking with another selector finds no answer, as it would on chain.
-pub(super) const TAKER_FEE_SELECTOR: [u8; 4] = [0xa5, 0xcb, 0xd1, 0xb7];
+pub(super) fn nvdac_state() -> BaibaiState {
+    let f = fixture();
+    state(&f, &f.pairs[1]).unwrap()
+}
 
-/// A JSON-RPC node serving a recording, with knobs for what a test wants it to get wrong. Like
-/// the chain, the custodian reverts for an address that is not a token, and a revert in a call
-/// that may not fail reverts the whole `aggregate3`.
+/// A fake Base JSON-RPC node serving a v2.2 recording, with knobs for fault injection in tests.
 #[derive(Clone)]
 pub(super) struct FakeNode {
     pub fixture: Fixture,
-    /// What the entrypoint answers `curveBook()` with.
-    pub entrypoint_curve_book: Address,
-    /// Overrides the block timestamp, to age every curve.
-    pub timestamp: u64,
-    /// Addresses with no token behind them, which the custodian reverts for. Any other token the
-    /// recording does not list reads as zero custody.
-    pub not_tokens: Vec<Address>,
-    /// The chain Multicall3 reports.
-    pub chain_id: u64,
-    /// Selectors of the deployment's getters that revert, as after an upgrade that removed them.
-    pub reverting: Vec<[u8; 4]>,
-    /// The block a read sees, to replay an older one.
     pub block: u64,
-    /// The only taker the entrypoint expects its fee asked for.
+    pub timestamp: u64,
+    pub chain_id: u64,
     pub taker: Address,
-    /// The implementation each proxy's EIP-1967 slot holds, keyed by proxy.
-    pub implementations: HashMap<Address, Address>,
-    /// Fails every `eth_getStorageAt`, as a node that cannot serve one.
+    pub entrypoint_implementation: Address,
+    pub entrypoint_factory: Address,
+    pub factory_default_pricer: Address,
+    pub reverting: Vec<[u8; 4]>,
     pub storage_fails: bool,
 }
 
 impl FakeNode {
     pub(super) fn new() -> Self {
-        let fixture = fixture();
+        Self::from_fixture(fixture())
+    }
+
+    pub(super) fn from_fixture(fixture: Fixture) -> Self {
         Self {
-            timestamp: fixture.timestamp,
             block: fixture.block,
-            fixture,
-            entrypoint_curve_book: BASE_DEPLOYMENT.curve_book,
-            not_tokens: Vec::new(),
+            timestamp: fixture.timestamp,
             chain_id: BASE_DEPLOYMENT.chain.id(),
-            reverting: Vec::new(),
             taker: BASE_ROUTER,
-            implementations: BASE_DEPLOYMENT
-                .proxies()
-                .into_iter()
-                .map(|(_, proxy, implementation)| (proxy, implementation))
-                .collect(),
+            entrypoint_implementation: BASE_DEPLOYMENT.entrypoint_implementation,
+            entrypoint_factory: BASE_DEPLOYMENT.factory,
+            factory_default_pricer: BASE_DEPLOYMENT.kinked_curve_pricer,
+            reverting: Vec::new(),
             storage_fails: false,
+            fixture,
         }
     }
 
@@ -234,7 +333,14 @@ impl FakeNode {
         spawn_http_server(move |request| Some(("200 OK", self.answer(request)))).await
     }
 
-    /// Answers one request or a batch of them, each by its method.
+    pub(super) async fn spawn_shared(shared: Arc<std::sync::RwLock<Self>>) -> MockHttpServer {
+        spawn_http_server(move |request| {
+            let guard = shared.read().unwrap();
+            Some(("200 OK", guard.answer(request)))
+        })
+        .await
+    }
+
     fn answer(&self, request: &MockRequest) -> String {
         let request: serde_json::Value = serde_json::from_str(&request.body).unwrap();
         let answer = match request.as_array() {
@@ -255,7 +361,6 @@ impl FakeNode {
         }
     }
 
-    /// The implementation slot of a proxy, the only storage a read asks for.
     fn answer_storage(&self, request: &serde_json::Value) -> serde_json::Value {
         let params = &request["params"];
         assert_eq!(params[2], "latest", "a read asks for the latest block");
@@ -263,20 +368,19 @@ impl FakeNode {
         assert_eq!(
             slot,
             U256::from_be_bytes(IMPLEMENTATION_SLOT.0),
-            "only the implementation slot"
+            "only the EIP-1967 implementation slot"
         );
         if self.storage_fails {
             let error = serde_json::json!({ "code": -32000, "message": "header not found" });
             return serde_json::json!({ "jsonrpc": "2.0", "id": request["id"], "error": error });
         }
         let proxy: Address = serde_json::from_value(params[0].clone()).unwrap();
-        let implementation = self
-            .implementations
-            .get(&proxy)
-            .copied()
-            .unwrap_or_default();
-        let result = implementation.into_word();
-        serde_json::json!({ "jsonrpc": "2.0", "id": request["id"], "result": result })
+        let implementation = if proxy == BASE_DEPLOYMENT.entrypoint {
+            self.entrypoint_implementation
+        } else {
+            Address::ZERO
+        };
+        serde_json::json!({ "jsonrpc": "2.0", "id": request["id"], "result": implementation.into_word() })
     }
 
     fn answer_call(&self, request: &serde_json::Value) -> serde_json::Value {
@@ -307,16 +411,28 @@ impl FakeNode {
         serde_json::json!({ "jsonrpc": "2.0", "id": request["id"], "result": result })
     }
 
-    fn pair(&self, base: Address) -> Option<&FixturePair> {
+    fn find_vault(&self, vault: Address, base: Address) -> Option<&FixtureVault> {
         self.fixture
             .pairs
             .iter()
-            .find(|pair| pair.base == base)
+            .find(|p| p.base == base)
+            .and_then(|p| {
+                p.vaults
+                    .iter()
+                    .find(|v| v.vault == vault)
+            })
     }
 
-    /// The answer to one call, or `None` where the chain reverts.
+    fn find_any_vault(&self, vault: Address) -> Option<&FixtureVault> {
+        self.fixture
+            .pairs
+            .iter()
+            .flat_map(|p| p.vaults.iter())
+            .find(|v| v.vault == vault)
+    }
+
     fn call(&self, target: Address, data: &[u8]) -> Option<Vec<u8>> {
-        let Deployment { entrypoint, curve_book, custodian, quote, .. } = BASE_DEPLOYMENT;
+        let Deployment { entrypoint, factory, quote, .. } = BASE_DEPLOYMENT;
         let Ok(selector) = <[u8; 4]>::try_from(&data[..4]) else {
             panic!("a call to {target} carries no selector");
         };
@@ -333,97 +449,131 @@ impl FakeNode {
             (t, getCurrentBlockTimestampCall::SELECTOR) if t == MULTICALL3_ADDRESS => {
                 U256::from(self.timestamp).abi_encode()
             }
-            (t, curveBookCall::SELECTOR) if t == entrypoint => {
-                self.entrypoint_curve_book.abi_encode()
+            (t, factoryCall::SELECTOR) if t == entrypoint => self.entrypoint_factory.abi_encode(),
+            (t, quoteTokenCall::SELECTOR) if t == entrypoint => quote.abi_encode(),
+            (t, routedBasesCall::SELECTOR) if t == entrypoint => {
+                let bases: Vec<Address> = self
+                    .fixture
+                    .pairs
+                    .iter()
+                    .map(|p| p.base)
+                    .collect();
+                routedBasesCall::abi_encode_returns(&bases)
             }
-            (t, custodianCall::SELECTOR) if t == entrypoint => custodian.abi_encode(),
-            (t, quoteTokenCall::SELECTOR) if t == entrypoint || t == curve_book => {
-                quote.abi_encode()
-            }
-            (t, ttlCall::SELECTOR) if t == curve_book => self.fixture.ttl.abi_encode(),
-            (t, cUnitCall::SELECTOR) if t == curve_book => self.fixture.c_unit.abi_encode(),
-            (t, pairCall::SELECTOR) if t == curve_book => {
-                let base = pairCall::abi_decode(data).unwrap().base;
-                pairCall::abi_encode_returns(&self.view(base))
-            }
-            (t, validUntilCall::SELECTOR) if t == curve_book => {
-                let base = validUntilCall::abi_decode(data)
+            (t, vaultsForCall::SELECTOR) if t == entrypoint => {
+                let base = vaultsForCall::abi_decode(data)
                     .unwrap()
                     .base;
-                self.pair(base)
-                    .map_or(0, |pair| pair.valid_until)
-                    .abi_encode()
+                let vaults: Vec<Address> = self
+                    .fixture
+                    .pairs
+                    .iter()
+                    .find(|p| p.base == base)
+                    .map(|p| {
+                        p.vaults
+                            .iter()
+                            .map(|v| v.vault)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                vaultsForCall::abi_encode_returns(&vaults)
             }
-            (t, knotCall::SELECTOR) if t == curve_book => {
-                let call = knotCall::abi_decode(data).unwrap();
-                // Like the curve book, an index past the side's knots reverts
-                // (`InvalidLevelIndex`), and so does any index of an unlisted base.
-                let pair = self.pair(call.base)?;
-                let side = if call.side == 0 { &pair.pair.ask } else { &pair.pair.bid };
-                let [q, extra] = side
-                    .knots
-                    .get(call.index.to::<usize>())?;
-                (U48::from(*q), U48::from(*extra)).abi_encode_params()
+            (t, ROUTERCall::SELECTOR) if t == factory => entrypoint.abi_encode(),
+            (t, QUOTE_TOKENCall::SELECTOR) if t == factory => quote.abi_encode(),
+            (t, DEFAULT_PRICERCall::SELECTOR) if t == factory => {
+                self.factory_default_pricer.abi_encode()
             }
-            (t, _) if t == entrypoint && data[..4] == TAKER_FEE_SELECTOR => {
-                let (taker, base) = <(Address, Address)>::abi_decode_params(&data[4..]).unwrap();
-                assert_eq!(taker, self.taker, "the books are priced for the configured taker");
-                // Only Tycho's router is whitelisted; other callers pay the venue default.
-                let whitelisted = self
-                    .pair(base)
-                    .filter(|_| taker == BASE_ROUTER);
-                whitelisted
-                    .map_or(50u32, |pair| pair.fee_pips)
-                    .abi_encode()
-            }
-            (t, availableLiquidityCall::SELECTOR) if t == custodian => {
-                let token = availableLiquidityCall::abi_decode(data)
+            (t, isFactoryVaultCall::SELECTOR) if t == factory => {
+                let vault = isFactoryVaultCall::abi_decode(data)
                     .unwrap()
-                    .token;
-                if token == quote {
-                    self.fixture
-                        .available_quote
-                        .abi_encode()
-                } else if self.not_tokens.contains(&token) {
-                    return None;
-                } else {
-                    self.pair(token)
-                        .map_or(U256::ZERO, |pair| pair.available_base)
-                        .abi_encode()
-                }
+                    .vault;
+                let ok = self
+                    .find_any_vault(vault)
+                    .is_some_and(|v| v.is_factory_vault);
+                ok.abi_encode()
+            }
+            (t, isApprovedVaultCall::SELECTOR) if t == factory => {
+                let vault = isApprovedVaultCall::abi_decode(data)
+                    .unwrap()
+                    .vault;
+                let ok = self
+                    .find_any_vault(vault)
+                    .is_some_and(|v| v.is_approved_vault);
+                ok.abi_encode()
+            }
+            (vault, getPairStateCall::SELECTOR) => {
+                let base = getPairStateCall::abi_decode(data)
+                    .unwrap()
+                    .base;
+                let fv = self.find_vault(vault, base)?;
+                getPairStateCall::abi_encode_returns(&to_sol_pair_state(&fv.state))
+            }
+            (vault, callerSurchargePipsCall::SELECTOR) => {
+                let call = callerSurchargePipsCall::abi_decode(data).unwrap();
+                assert_eq!(call.caller, self.taker, "books are priced for the configured taker");
+                let fv = self.find_vault(vault, call.base)?;
+                fv.caller_surcharge_pips.abi_encode()
             }
             _ => panic!("the fake node does not answer {selector:?} on {target}"),
         };
         Some(answer)
     }
+}
 
-    fn view(&self, base: Address) -> PairView {
-        let empty = SideView { spreadBps: 0, depthBps: 0, filled: U256::ZERO, knotCount: 0 };
-        let Some(pair) = self.pair(base) else {
-            return PairView {
-                seq: 0,
-                fillSeq: 0,
-                lastUpdateAt: 0,
-                mid: Default::default(),
-                qUnit: U256::ZERO,
-                ask: empty.clone(),
-                bid: empty,
-            };
-        };
-        let side = |side: &FixtureSide| SideView {
-            spreadBps: side.spread_bps,
-            depthBps: side.depth_bps,
-            filled: side.filled,
-            knotCount: u8::try_from(side.knots.len()).unwrap(),
-        };
-        PairView {
-            seq: pair.pair.seq,
-            fillSeq: pair.pair.fill_seq,
-            lastUpdateAt: pair.pair.last_update_at,
-            mid: pair.pair.mid.to(),
-            qUnit: pair.pair.q_unit,
-            ask: side(&pair.pair.ask),
-            bid: side(&pair.pair.bid),
-        }
+fn to_sol_token_state(t: &FixtureTokenState) -> TokenState {
+    TokenState {
+        cumAtoms: t.cum_atoms,
+        protocolFeesOwed: t.protocol_fees_owed,
+        bucketAvail: t.bucket_avail,
+        bucketCap: t.bucket_cap,
+        refillRatePerSec: t.refill_rate_per_sec,
+        lastRefillTs: U40::from(t.last_refill_ts),
+    }
+}
+
+fn to_sol_pair_state(s: &FixturePairState) -> PairStateView {
+    let c = &s.config;
+    let u = |v: U256| B256::from(v.to_be_bytes::<32>());
+    let b = |v: bool| u(U256::from(u8::from(v)));
+    let config: [B256; 28] = [
+        c.quote_store.into_word(),
+        u(c.ref_sqrt_x96),
+        u(U256::from(c.ref_epoch)),
+        u(U256::from(c.band_ppm)),
+        u(U256::from(c.offset_step_ppb)),
+        u(U256::from(c.lot)),
+        u(U256::from(c.age_step_pips)),
+        u(U256::from(c.age_slope_pips_per_block)),
+        u(U256::from(c.protocol_fee_pips)),
+        c.oracle.into_word(),
+        u(U256::from(c.oracle_kind)),
+        u(U256::from(c.oracle_max_age)),
+        c.b20_registry.into_word(),
+        u(c.cached_multiplier),
+        u(U256::from(c.base_decimals)),
+        u(U256::from(c.quote_decimals)),
+        b(c.listed),
+        b(c.paused),
+        u(U256::from(c.min_cliff_blocks)),
+        u(U256::from(c.max_age_blocks)),
+        u(U256::from(c.priority_tip_floor_mwei)),
+        u(U256::from(c.priority_pips_per_mwei)),
+        u(U256::from(c.priority_cap_pips)),
+        u(U256::from(c.pending_protocol_fee_pips)),
+        b(c.has_pending_protocol_fee),
+        u(U256::from(c.last_ref_update_ts)),
+        c.pricer.into_word(),
+        u(U256::from(c.pricer_version)),
+    ];
+    PairStateView {
+        config,
+        baseState: to_sol_token_state(&s.base_state),
+        quoteState: to_sol_token_state(&s.quote_state),
+        word: s.word,
+        netAtoms: s.net_atoms,
+        freeBaseBalance: s.free_base_balance,
+        freeQuoteBalance: s.free_quote_balance,
+        b20Paused: s.b20_paused,
+        quoteData: s.quote_data.clone(),
     }
 }

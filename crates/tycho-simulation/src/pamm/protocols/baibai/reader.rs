@@ -1,13 +1,19 @@
-//! Reads every configured BaiBai pair over JSON-RPC: the pair data all at one block, from one
-//! multicall.
+//! Reads BaiBai v2.2 pairs over JSON-RPC: all pair data at one block, from one multicall.
 //!
-//! A read is one JSON-RPC batch, sent as one HTTP request, at the latest block. It holds one
-//! `Multicall3.aggregate3` call: the block's number, timestamp and chain id, the deployment's
-//! wiring, the book's settings, custody and, for each pair, its parameters, taker fee and every
-//! knot index a side can hold. The curve book reverts for an index past the side's knot count, so
-//! only the first `knotCount` answers of each side are kept. Beside it, one `eth_getStorageAt` per
-//! proxy reads its EIP-1967 implementation slot, which no contract can read for Multicall3; an
-//! implementation other than the pinned one fails the read before any answer is decoded.
+//! Each steady-state poll is one JSON-RPC batch sent as one HTTP request at the latest block:
+//! - One `eth_getStorageAt` reading `BaibaiEntrypoint`'s EIP-1967 implementation slot, checked
+//!   against the pinned `BaibaiRouterV2` implementation before any multicall answer is decoded.
+//! - One `Multicall3.aggregate3` reading the block number, timestamp, chain id, wiring between
+//!   `BaibaiEntrypoint` and `PropVaultFactory` (`factory`, `quoteToken`, `ROUTER`, `QUOTE_TOKEN`,
+//!   `DEFAULT_PRICER`), the routing table (`routedBases` when auto-discovering, plus `vaultsFor`
+//!   for every tracked base), and for each registered `(base, vault)` its `isFactoryVault`,
+//!   `isApprovedVault`, `getPairState(base)` and `callerSurchargePips(taker, base)`.
+//!
+//! When the routing table is uncached (first poll) or changes between polls (a base or vault is
+//! registered or deregistered), the reader refreshes the routes and re-runs the single atomic
+//! multicall so every returned snapshot comes from one block.
+
+use std::sync::{Arc, RwLock};
 
 use alloy::{
     eips::BlockId,
@@ -24,16 +30,13 @@ use alloy::{
         types::{TransactionInput, TransactionRequest},
     },
     sol,
-    sol_types::{SolCall, SolValue},
+    sol_types::SolCall,
 };
 use reqwest::Url;
 use tracing::debug;
 
 use crate::{
-    pamm::protocols::baibai::{
-        math::{Knot, Side, MAX_KNOTS},
-        Deployment,
-    },
+    pamm::protocols::baibai::{Deployment, MAX_VAULTS_PER_BASE},
     snapshot_feed::errors::FeedError,
 };
 
@@ -41,75 +44,196 @@ use crate::{
 pub(super) const IMPLEMENTATION_SLOT: B256 =
     b256!("360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc");
 
-// The CurveBook, Entrypoint and Custodian getters, as documented at
-// <https://docs.baibai.cx/takers/quoting-and-swapping>.
+/// Maximum topology-refresh loops inside a single poll before yielding a transient connection
+/// error to retry on the next poll.
+const MAX_TOPOLOGY_RETRIES: usize = 3;
+
+/// Number of header/wiring calls at the start of every multicall (`SETTINGS_CALLS`).
+const SETTINGS_CALLS: usize = 8;
+
+/// Number of per-`(base, vault)` calls in a state multicall.
+const VAULT_CALLS: usize = 4;
+
+// BaiBai v2.2 router, factory and PropVault views (`IBaibaiV2.sol`).
+//
+// `PairConfig` has 28 static fields, exceeding `alloy::sol!`'s 24-element tuple bound. Because
+// every field of `PairConfig` is static, its ABI encoding is 28 contiguous 32-byte words —
+// wire-identical to `bytes32[28]` — which `DecodedPairConfig::from_words` decodes with explicit
+// width checks.
 sol! {
     #[derive(Debug)]
-    struct SideView {
-        int16 spreadBps;
-        uint16 depthBps;
-        uint256 filled;
-        uint8 knotCount;
+    struct TokenState {
+        int128 cumAtoms;
+        uint128 protocolFeesOwed;
+        uint128 bucketAvail;
+        uint128 bucketCap;
+        uint64 refillRatePerSec;
+        uint40 lastRefillTs;
     }
 
     #[derive(Debug)]
-    struct PairView {
-        uint64 seq;
-        uint64 fillSeq;
-        uint64 lastUpdateAt;
-        uint80 mid;
-        uint256 qUnit;
-        SideView ask;
-        SideView bid;
+    struct PairStateView {
+        bytes32[28] config;
+        TokenState baseState;
+        TokenState quoteState;
+        uint256 word;
+        int256 netAtoms;
+        uint256 freeBaseBalance;
+        uint256 freeQuoteBalance;
+        bool b20Paused;
+        bytes quoteData;
     }
 
-    function pair(address base) external view returns (PairView memory);
-    function knot(address base, uint8 side, uint256 index) external view returns (uint48 q, uint48 extra);
-    function ttl() external view returns (uint64);
-    function validUntil(address base) external view returns (uint64);
-    function cUnit() external view returns (uint256);
+    function factory() external view returns (address);
     function quoteToken() external view returns (address);
-    function curveBook() external view returns (address);
-    function custodian() external view returns (address);
-    function availableLiquidity(address token) external view returns (uint256);
+    function routedBases() external view returns (address[] memory);
+    function vaultsFor(address base) external view returns (address[] memory);
+    function ROUTER() external view returns (address);
+    function QUOTE_TOKEN() external view returns (address);
+    function DEFAULT_PRICER() external view returns (address);
+    function isFactoryVault(address vault) external view returns (bool);
+    function isApprovedVault(address vault) external view returns (bool);
+    function getPairState(address base) external view returns (PairStateView memory);
+    function callerSurchargePips(address caller, address base) external view returns (uint32);
 }
 
-/// The entrypoint's fee for a taker and base, in millionths of the gross output: an unnamed view
-/// of the unverified implementation, taking `(address taker, address base)` and identified by its
-/// storage reads matching `quoteFor`'s fee lookup.
-const TAKER_FEE_SELECTOR: [u8; 4] = [0xa5, 0xcb, 0xd1, 0xb7];
+/// Fields of `IBaibaiV2Types.PairConfig` read by the feed, decoded from its 28 static ABI words.
+struct DecodedPairConfig {
+    ref_sqrt_x96: U256,
+    ref_epoch: u8,
+    band_ppm: u32,
+    offset_step_ppb: u32,
+    lot: u128,
+    age_step_pips: u16,
+    age_slope_pips_per_block: u16,
+    protocol_fee_pips: u16,
+    b20_registry: Address,
+    listed: bool,
+    paused: bool,
+    min_cliff_blocks: u16,
+    max_age_blocks: u16,
+    priority_tip_floor_mwei: u16,
+    priority_pips_per_mwei: u16,
+    priority_cap_pips: u16,
+    pricer: Address,
+    pricer_version: u16,
+}
 
-/// `CurveBook.knot`'s side index of the ask and the bid.
-const ASK_SIDE: u8 = 0;
-const BID_SIDE: u8 = 1;
+impl DecodedPairConfig {
+    fn from_words(w: &[B256; 28]) -> Result<Self, FeedError> {
+        let addr = |idx: usize, name: &str| -> Result<Address, FeedError> {
+            let word = w[idx];
+            if word[..12].iter().any(|&b| b != 0) {
+                return Err(FeedError::Parsing(format!(
+                    "BaiBai PairConfig.{name} has dirty upper bytes"
+                )));
+            }
+            Ok(Address::from_word(word))
+        };
+        let uint = |idx: usize, bits: usize, name: &str| -> Result<U256, FeedError> {
+            let v = U256::from_be_bytes(w[idx].0);
+            if bits < 256 && v >= (U256::from(1u8) << bits) {
+                return Err(FeedError::Parsing(format!(
+                    "BaiBai PairConfig.{name} overflows uint{bits}"
+                )));
+            }
+            Ok(v)
+        };
+        let flag = |idx: usize, name: &str| -> Result<bool, FeedError> {
+            match uint(idx, 256, name)? {
+                v if v.is_zero() => Ok(false),
+                v if v == U256::from(1u8) => Ok(true),
+                v => Err(FeedError::Parsing(format!("BaiBai PairConfig.{name} invalid bool {v}"))),
+            }
+        };
+        Ok(Self {
+            ref_sqrt_x96: uint(1, 160, "refSqrtX96")?,
+            ref_epoch: uint(2, 8, "refEpoch")?.to::<u8>(),
+            band_ppm: uint(3, 32, "bandPpm")?.to::<u32>(),
+            offset_step_ppb: uint(4, 32, "offsetStepPpb")?.to::<u32>(),
+            lot: uint(5, 96, "lot")?.to::<u128>(),
+            age_step_pips: uint(6, 16, "ageStepPips")?.to::<u16>(),
+            age_slope_pips_per_block: uint(7, 16, "ageSlopePipsPerBlock")?.to::<u16>(),
+            protocol_fee_pips: uint(8, 16, "protocolFeePips")?.to::<u16>(),
+            b20_registry: addr(12, "b20Registry")?,
+            listed: flag(16, "listed")?,
+            paused: flag(17, "paused")?,
+            min_cliff_blocks: uint(18, 16, "minCliffBlocks")?.to::<u16>(),
+            max_age_blocks: uint(19, 16, "maxAgeBlocks")?.to::<u16>(),
+            priority_tip_floor_mwei: uint(20, 16, "priorityTipFloorMwei")?.to::<u16>(),
+            priority_pips_per_mwei: uint(21, 16, "priorityPipsPerMwei")?.to::<u16>(),
+            priority_cap_pips: uint(22, 16, "priorityCapPips")?.to::<u16>(),
+            pricer: addr(26, "pricer")?,
+            pricer_version: uint(27, 16, "pricerVersion")?.to::<u16>(),
+        })
+    }
+}
 
-/// The chain's answer for one listed pair, decoded but not yet validated.
+/// Pair availability status reported by `PropVault.getPairState`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum VaultAvailability {
+    Live,
+    Unlisted,
+    Paused,
+    B20Paused,
+}
+
+/// One registered vault's snapshot for one base token at the read's block.
+#[derive(Debug, Clone)]
+pub(super) struct VaultPairRead {
+    pub vault: Address,
+    pub approved: bool,
+    pub availability: VaultAvailability,
+    pub pricer: Address,
+    pub pricer_version: u16,
+    pub b20_registry: Address,
+    pub ref_sqrt_x96: U256,
+    pub ref_epoch: u8,
+    pub band_ppm: u32,
+    pub offset_step_ppb: u32,
+    pub lot: u128,
+    pub min_cliff_blocks: u16,
+    pub max_age_blocks: u16,
+    pub age_step_pips: u16,
+    pub age_slope_pips_per_block: u16,
+    pub protocol_fee_pips: u16,
+    pub priority_tip_floor_mwei: u16,
+    pub priority_pips_per_mwei: u16,
+    pub priority_cap_pips: u16,
+    pub caller_surcharge_pips: u32,
+    pub cum_atoms: i128,
+    pub protocol_fees_owed: u128,
+    pub base_bucket_avail: U256,
+    pub quote_bucket_avail: U256,
+    pub free_base: U256,
+    pub free_quote: U256,
+    pub word: U256,
+    pub quote_data_len: usize,
+}
+
+/// All registered vaults for one base token, in router registration order.
 #[derive(Debug, Clone)]
 pub(super) struct PairRead {
     pub base: Address,
-    pub last_update_at: u64,
-    pub valid_until: u64,
-    /// Quote atoms per 10^18 base atoms, before each side's spread.
-    pub mid: U256,
-    pub q_unit: U256,
-    pub available_base: U256,
-    /// The entrypoint's fee for the reader's taker, in millionths of the gross output; `u32::MAX`
-    /// when the chain reports one that does not fit.
-    pub fee_pips: u32,
-    pub ask: Side,
-    pub bid: Side,
+    pub vaults: Vec<VaultPairRead>,
 }
 
-/// Everything one read returned, at one block.
+/// Everything one atomic read returned, at one block.
 #[derive(Debug, Clone)]
 pub(super) struct BookRead {
     pub block_number: u64,
     pub timestamp: u64,
-    pub ttl: u64,
-    pub c_unit: U256,
-    pub available_quote: U256,
-    /// The listed pairs among the configured bases, in the configured order.
     pub pairs: Vec<PairRead>,
+}
+
+type RouteTable = Vec<(Address, Vec<Address>)>;
+
+enum ReadOutcome {
+    Complete(BookRead),
+    /// The set of routed bases changed; discover `vaultsFor` for these bases.
+    BasesChanged(Vec<Address>),
+    /// The vaults registered for one or more tracked bases changed.
+    VaultsChanged(RouteTable),
 }
 
 #[derive(Clone, derive_more::Debug)]
@@ -120,16 +244,22 @@ pub(super) struct BaibaiReader {
     #[debug(skip)]
     rpc_url: String,
     deployment: Deployment,
-    bases: Vec<Address>,
-    /// The caller whose fee is read: the entrypoint charges each caller its own.
+    /// Explicit base tokens configured by the caller, or `None` to discover from
+    /// `BaibaiRouterV2.routedBases()`.
+    bases: Option<Vec<Address>>,
+    /// The caller whose `callerSurchargePips(taker, base)` is read on each vault.
     taker: Address,
+    /// Cached `(base, vaults)` routing table verified on every poll so steady-state polls need
+    /// only one HTTP request.
+    #[debug(skip)]
+    cached_routes: Arc<RwLock<Option<RouteTable>>>,
 }
 
 impl BaibaiReader {
     pub(super) fn new(
         rpc_url: Url,
         deployment: Deployment,
-        bases: Vec<Address>,
+        bases: Option<Vec<Address>>,
         taker: Address,
     ) -> Self {
         Self {
@@ -138,66 +268,214 @@ impl BaibaiReader {
             deployment,
             bases,
             taker,
+            cached_routes: Arc::new(RwLock::new(None)),
         }
     }
 
-    /// Reads every configured base at the latest block. A base the book has never listed is left
-    /// out; the other pairs are read. Fails fatally when a proxy runs an implementation other than
-    /// its pin, when the node serves another chain, or when the deployment no longer answers the
-    /// way this integration was built for (its contracts point elsewhere, a getter it depends on
-    /// reverts, or a side holds more knots than [`MAX_KNOTS`]), since no later read will either.
+    /// Reads every routed (or configured) base at the latest block. Fails fatally when the
+    /// entrypoint proxy runs an unpinned implementation, when the node serves another chain, or
+    /// when the deployment's wiring or getters no longer match BaiBai v2.2.
     pub(super) async fn read(&self) -> Result<BookRead, FeedError> {
-        let mut calls = Vec::new();
-        calls.extend(self.settings_calls());
-        for base in &self.bases {
-            calls.extend(self.pair_calls(*base));
-        }
-        let answers = self.aggregate(calls).await?;
-        let (settings_answers, pair_answers) = answers.split_at(SETTINGS_CALLS);
-        let mut read = self.decode_settings(settings_answers)?;
-        for (base, answers) in self
-            .bases
-            .iter()
-            .zip(pair_answers.chunks(PAIR_CALLS))
-        {
-            if let Some(pair) = decode_pair(*base, answers)? {
-                read.pairs.push(pair);
+        for _ in 0..MAX_TOPOLOGY_RETRIES {
+            let routes = {
+                self.cached_routes
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+            };
+            let routes = match routes {
+                Some(routes) => routes,
+                None => {
+                    let discovered = self.discover_routes(None).await?;
+                    *self
+                        .cached_routes
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(discovered.clone());
+                    discovered
+                }
+            };
+            match self.read_with_routes(&routes).await? {
+                ReadOutcome::Complete(book) => return Ok(book),
+                ReadOutcome::BasesChanged(new_bases) => {
+                    debug!(
+                        bases = new_bases.len(),
+                        "BaiBai routedBases changed; refreshing vault topology"
+                    );
+                    let discovered = self
+                        .discover_routes(Some(new_bases))
+                        .await?;
+                    *self
+                        .cached_routes
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(discovered);
+                }
+                ReadOutcome::VaultsChanged(new_routes) => {
+                    debug!("BaiBai vaultsFor changed; re-reading snapshot with updated routes");
+                    *self
+                        .cached_routes
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(new_routes);
+                }
             }
         }
-        Ok(read)
+        Err(FeedError::Connection("BaiBai routing topology changed repeatedly during poll".into()))
     }
 
-    /// The block and chain, the deployment's wiring, the book's settings and the quote token's
-    /// custody, in the order [`Self::decode_settings`] destructures their answers. Multicall3's
-    /// own views cannot revert; the deployment's may, after an upgrade, and are allowed to so that
-    /// a revert is told apart from a node that failed.
+    /// Discovers `(base, vaults)` from `BaibaiRouterV2`. If `known_bases` is `None` and no
+    /// explicit bases were configured, reads `routedBases()` first.
+    async fn discover_routes(
+        &self,
+        known_bases: Option<Vec<Address>>,
+    ) -> Result<RouteTable, FeedError> {
+        let bases = match known_bases.or_else(|| self.bases.clone()) {
+            Some(bases) => bases,
+            None => self.read_routed_bases().await?,
+        };
+        if bases.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut calls = Vec::with_capacity(SETTINGS_CALLS + bases.len());
+        calls.extend(self.settings_calls());
+        for &base in &bases {
+            calls.push(call(self.deployment.entrypoint, vaultsForCall { base }.abi_encode(), true));
+        }
+        let answers = self.aggregate(calls).await?;
+        let (settings_answers, route_answers) = answers.split_at(SETTINGS_CALLS);
+        let _ = self.decode_settings(settings_answers)?;
+        let mut table = Vec::with_capacity(bases.len());
+        for (base, answer) in bases.into_iter().zip(route_answers) {
+            let vaults = decode_vaults_for(base, answer)?;
+            table.push((base, vaults));
+        }
+        Ok(table)
+    }
+
+    async fn read_routed_bases(&self) -> Result<Vec<Address>, FeedError> {
+        let mut calls = Vec::with_capacity(SETTINGS_CALLS + 1);
+        calls.extend(self.settings_calls());
+        calls.push(call(self.deployment.entrypoint, routedBasesCall {}.abi_encode(), true));
+        let answers = self.aggregate(calls).await?;
+        let (settings_answers, rest) = answers.split_at(SETTINGS_CALLS);
+        let _ = self.decode_settings(settings_answers)?;
+        let [bases_answer] = rest else {
+            return Err(FeedError::Parsing("BaiBai multicall answered too few calls".into()));
+        };
+        setting::<routedBasesCall>(bases_answer, "entrypoint's routedBases")
+    }
+
+    /// One atomic multicall verifying settings, topology (`routedBases` / `vaultsFor`), factory
+    /// membership/approval, and every `(base, vault)` state at the latest block.
+    async fn read_with_routes(&self, routes: &RouteTable) -> Result<ReadOutcome, FeedError> {
+        let auto_discover = self.bases.is_none();
+        let vault_pairs: usize = routes
+            .iter()
+            .map(|(_, vaults)| vaults.len())
+            .sum();
+        let mut calls = Vec::with_capacity(
+            SETTINGS_CALLS + usize::from(auto_discover) + routes.len() + vault_pairs * VAULT_CALLS,
+        );
+        calls.extend(self.settings_calls());
+        if auto_discover {
+            calls.push(call(self.deployment.entrypoint, routedBasesCall {}.abi_encode(), true));
+        }
+        for (base, _) in routes {
+            calls.push(call(
+                self.deployment.entrypoint,
+                vaultsForCall { base: *base }.abi_encode(),
+                true,
+            ));
+        }
+        for (base, vaults) in routes {
+            for &vault in vaults {
+                calls.extend(self.vault_calls(*base, vault));
+            }
+        }
+
+        let answers = self.aggregate(calls).await?;
+        let (settings_answers, rest) = answers.split_at(SETTINGS_CALLS);
+        let (block_number, timestamp) = self.decode_settings(settings_answers)?;
+
+        let rest = if auto_discover {
+            let Some((bases_answer, tail)) = rest.split_first() else {
+                return Err(FeedError::Parsing("BaiBai multicall answered too few calls".into()));
+            };
+            let current_bases =
+                setting::<routedBasesCall>(bases_answer, "entrypoint's routedBases")?;
+            let cached_bases: Vec<Address> = routes
+                .iter()
+                .map(|(base, _)| *base)
+                .collect();
+            if current_bases != cached_bases {
+                return Ok(ReadOutcome::BasesChanged(current_bases));
+            }
+            tail
+        } else {
+            rest
+        };
+
+        let (vaults_for_answers, state_answers) = rest.split_at(routes.len());
+        let mut updated_routes = Vec::with_capacity(routes.len());
+        let mut routes_changed = false;
+        for ((base, cached_vaults), answer) in routes.iter().zip(vaults_for_answers) {
+            let current_vaults = decode_vaults_for(*base, answer)?;
+            if &current_vaults != cached_vaults {
+                routes_changed = true;
+            }
+            updated_routes.push((*base, current_vaults));
+        }
+        if routes_changed {
+            return Ok(ReadOutcome::VaultsChanged(updated_routes));
+        }
+
+        let mut cursor = state_answers;
+        let mut pairs = Vec::with_capacity(routes.len());
+        for (base, vaults) in routes {
+            if vaults.is_empty() {
+                debug!(%base, "skipping base with no registered BaiBai vaults");
+                continue;
+            }
+            let mut decoded_vaults = Vec::with_capacity(vaults.len());
+            for &vault in vaults {
+                if cursor.len() < VAULT_CALLS {
+                    return Err(FeedError::Parsing(
+                        "BaiBai multicall answered too few vault calls".into(),
+                    ));
+                }
+                let (chunk, next) = cursor.split_at(VAULT_CALLS);
+                cursor = next;
+                decoded_vaults.push(decode_vault_pair(*base, vault, chunk)?);
+            }
+            pairs.push(PairRead { base: *base, vaults: decoded_vaults });
+        }
+
+        Ok(ReadOutcome::Complete(BookRead { block_number, timestamp, pairs }))
+    }
+
+    /// Block, timestamp, chain id, and the v2.2 wiring between `BaibaiEntrypoint` and
+    /// `PropVaultFactory`.
     fn settings_calls(&self) -> [Call3; SETTINGS_CALLS] {
-        let Deployment { entrypoint, curve_book, custodian, quote, .. } = self.deployment;
+        let Deployment { entrypoint, factory, .. } = self.deployment;
         [
             call(MULTICALL3_ADDRESS, getBlockNumberCall {}.abi_encode(), false),
             call(MULTICALL3_ADDRESS, getCurrentBlockTimestampCall {}.abi_encode(), false),
             call(MULTICALL3_ADDRESS, getChainIdCall {}.abi_encode(), false),
-            call(entrypoint, curveBookCall {}.abi_encode(), true),
-            call(entrypoint, custodianCall {}.abi_encode(), true),
+            call(entrypoint, factoryCall {}.abi_encode(), true),
             call(entrypoint, quoteTokenCall {}.abi_encode(), true),
-            call(curve_book, quoteTokenCall {}.abi_encode(), true),
-            call(curve_book, ttlCall {}.abi_encode(), true),
-            call(curve_book, cUnitCall {}.abi_encode(), true),
-            call(custodian, availableLiquidityCall { token: quote }.abi_encode(), true),
+            call(factory, ROUTERCall {}.abi_encode(), true),
+            call(factory, QUOTE_TOKENCall {}.abi_encode(), true),
+            call(factory, DEFAULT_PRICERCall {}.abi_encode(), true),
         ]
     }
 
-    /// The read's block and book-wide values, with no pairs yet. The chain id is checked before
-    /// any of the deployment's getters is decoded: on another chain they answer from addresses
-    /// with no code, successfully and with no data.
-    fn decode_settings(&self, answers: &[Call3Result]) -> Result<BookRead, FeedError> {
-        let Deployment { chain, curve_book, custodian, quote, .. } = self.deployment;
-        let too_few = || FeedError::Parsing("BaiBai multicall answered too few calls".into());
-        let [block_number, timestamp, chain_id, wiring @ .., ttl, c_unit, custody] = answers else {
-            return Err(too_few());
-        };
-        let [entry_book, entry_custodian, entry_quote, book_quote] = wiring else {
-            return Err(too_few());
+    /// Checks chain id first (on another chain the deployment addresses have no code), then
+    /// verifies all v2.2 wiring against `self.deployment`, returning `(block_number, timestamp)`.
+    fn decode_settings(&self, answers: &[Call3Result]) -> Result<(u64, u64), FeedError> {
+        let Deployment { chain, entrypoint, factory, kinked_curve_pricer, quote, .. } =
+            self.deployment;
+        let [block_number, timestamp, chain_id, ep_factory, ep_quote, fac_router, fac_quote, fac_pricer] =
+            answers
+        else {
+            return Err(FeedError::Parsing("BaiBai multicall answered too few calls".into()));
         };
         let served = to_u64(setting::<getChainIdCall>(chain_id, "chain id")?, "chain id")?;
         if served != chain.id() {
@@ -206,48 +484,30 @@ impl BaibaiReader {
                 chain.id()
             )));
         }
-        wired::<curveBookCall>(entry_book, "entrypoint's curveBook", curve_book)?;
-        wired::<custodianCall>(entry_custodian, "entrypoint's custodian", custodian)?;
-        wired::<quoteTokenCall>(entry_quote, "entrypoint's quoteToken", quote)?;
-        wired::<quoteTokenCall>(book_quote, "curve book's quoteToken", quote)?;
+        wired::<factoryCall>(ep_factory, "entrypoint's factory", factory)?;
+        wired::<quoteTokenCall>(ep_quote, "entrypoint's quoteToken", quote)?;
+        wired::<ROUTERCall>(fac_router, "factory's ROUTER", entrypoint)?;
+        wired::<QUOTE_TOKENCall>(fac_quote, "factory's QUOTE_TOKEN", quote)?;
+        wired::<DEFAULT_PRICERCall>(fac_pricer, "factory's DEFAULT_PRICER", kinked_curve_pricer)?;
         let block_number = setting::<getBlockNumberCall>(block_number, "block number")?;
         let timestamp = setting::<getCurrentBlockTimestampCall>(timestamp, "timestamp")?;
-        Ok(BookRead {
-            block_number: to_u64(block_number, "block number")?,
-            timestamp: to_u64(timestamp, "timestamp")?,
-            ttl: setting::<ttlCall>(ttl, "curve book's ttl")?,
-            c_unit: setting::<cUnitCall>(c_unit, "curve book's cUnit")?,
-            available_quote: setting::<availableLiquidityCall>(
-                custody,
-                "custodian's availableLiquidity",
-            )?,
-            pairs: Vec::new(),
-        })
+        Ok((to_u64(block_number, "block number")?, to_u64(timestamp, "timestamp")?))
     }
 
-    /// The pair's parameters, validity, custody and taker fee, then [`MAX_KNOTS`] knot calls for
-    /// the ask side and as many for the bid side: [`PAIR_CALLS`] in all.
-    fn pair_calls(&self, base: Address) -> Vec<Call3> {
-        let Deployment { entrypoint, curve_book, custodian, .. } = self.deployment;
-        let mut calls = vec![
-            call(curve_book, pairCall { base }.abi_encode(), true),
-            call(curve_book, validUntilCall { base }.abi_encode(), true),
-            call(custodian, availableLiquidityCall { token: base }.abi_encode(), true),
-            call(entrypoint, taker_fee_call(self.taker, base), true),
-        ];
-        for side in [ASK_SIDE, BID_SIDE] {
-            for index in 0..MAX_KNOTS {
-                let knot = knotCall { base, side, index: U256::from(index) };
-                calls.push(call(curve_book, knot.abi_encode(), true));
-            }
-        }
-        calls
+    /// Factory membership/approval + vault pair state + taker surcharge for one `(base, vault)`.
+    fn vault_calls(&self, base: Address, vault: Address) -> [Call3; VAULT_CALLS] {
+        let factory = self.deployment.factory;
+        [
+            call(factory, isFactoryVaultCall { vault }.abi_encode(), true),
+            call(factory, isApprovedVaultCall { vault }.abi_encode(), true),
+            call(vault, getPairStateCall { base }.abi_encode(), true),
+            call(vault, callerSurchargePipsCall { caller: self.taker, base }.abi_encode(), true),
+        ]
     }
 
-    /// Sends `calls` in one `aggregate3` at the latest block, batched with a read of each proxy's
-    /// implementation slot. Fails fatally when a proxy runs an implementation other than its pin,
-    /// before the multicall's answer is looked at: after an upgrade, that answer may well fail in
-    /// a way that hides the cause.
+    /// Sends `calls` in one `aggregate3` at the latest block, batched with a read of
+    /// `BaibaiEntrypoint`'s EIP-1967 implementation slot. Fails fatally when the proxy runs an
+    /// implementation other than its pin before decoding the multicall.
     async fn aggregate(&self, calls: Vec<Call3>) -> Result<Vec<Call3Result>, FeedError> {
         let expected = calls.len();
         let request = TransactionRequest::default()
@@ -263,27 +523,32 @@ impl BaibaiReader {
         let multicall = batch
             .add_call::<_, AlloyBytes>("eth_call", &(request, latest))
             .map_err(|e| self.connection_error("multicall", e))?;
-        let mut slots = Vec::new();
-        for (_, proxy, _) in self.deployment.proxies() {
-            let slot = U256::from_be_bytes(IMPLEMENTATION_SLOT.0);
-            let read = batch
-                .add_call::<_, U256>("eth_getStorageAt", &(proxy, slot, latest))
-                .map_err(|e| self.connection_error("implementation slot", e))?;
-            slots.push(read);
-        }
+        let slot = U256::from_be_bytes(IMPLEMENTATION_SLOT.0);
+        let impl_read = batch
+            .add_call::<_, U256>("eth_getStorageAt", &(self.deployment.entrypoint, slot, latest))
+            .map_err(|e| self.connection_error("implementation slot", e))?;
         batch
             .send()
             .await
             .map_err(|e| self.connection_error("batch", e))?;
 
-        let mut found = Vec::with_capacity(slots.len());
-        for slot in slots {
-            let word = slot
-                .await
-                .map_err(|e| self.connection_error("implementation slot", e))?;
-            found.push(Address::from_word(B256::from(word)));
+        let word = impl_read
+            .await
+            .map_err(|e| self.connection_error("implementation slot", e))?;
+        let found = Address::from_word(B256::from(word));
+        if found !=
+            self.deployment
+                .entrypoint_implementation
+        {
+            return Err(FeedError::Fatal(format!(
+                "BaiBai: the Entrypoint proxy {} runs implementation {found}, not the pinned {}; \
+                 the deployment was upgraded and the integration needs verifying against the new \
+                 implementation",
+                self.deployment.entrypoint,
+                self.deployment
+                    .entrypoint_implementation
+            )));
         }
-        self.check_implementations(&found)?;
 
         let raw = multicall
             .await
@@ -299,25 +564,6 @@ impl BaibaiReader {
         Ok(answers)
     }
 
-    /// Fails fatally when a proxy runs an implementation other than the one it is pinned to.
-    fn check_implementations(&self, found: &[Address]) -> Result<(), FeedError> {
-        for ((name, proxy, pinned), found) in self
-            .deployment
-            .proxies()
-            .into_iter()
-            .zip(found)
-        {
-            if *found != pinned {
-                return Err(FeedError::Fatal(format!(
-                    "BaiBai: the {name} proxy {proxy} runs implementation {found}, not the pinned \
-                     {pinned}; the deployment was upgraded and the integration needs verifying \
-                     against the new implementation"
-                )));
-            }
-        }
-        Ok(())
-    }
-
     /// A transport failure, with the RPC URL removed: it commonly carries a key, and the HTTP
     /// client's errors quote the URL they failed on.
     fn connection_error(&self, what: &str, error: impl std::fmt::Display) -> FeedError {
@@ -328,118 +574,100 @@ impl BaibaiReader {
     }
 }
 
-/// Calls before the pairs' in the multicall: see [`BaibaiReader::settings_calls`].
-const SETTINGS_CALLS: usize = 10;
-
-/// Calls per configured base before its knots: see [`BaibaiReader::pair_calls`].
-const PAIR_HEAD_CALLS: usize = 4;
-
-/// Calls per configured base: see [`BaibaiReader::pair_calls`].
-const PAIR_CALLS: usize = PAIR_HEAD_CALLS + 2 * MAX_KNOTS;
-
-/// The entrypoint's fee for `taker` on `base`, as calldata.
-pub(super) fn taker_fee_call(taker: Address, base: Address) -> Vec<u8> {
-    let mut data = TAKER_FEE_SELECTOR.to_vec();
-    data.extend((taker, base).abi_encode_params());
-    data
-}
-
 fn call(target: Address, data: Vec<u8>, allow_failure: bool) -> Call3 {
     Call3 { target, allowFailure: allow_failure, callData: AlloyBytes::from(data) }
 }
 
-/// One configured base's pair with its knots; `None` when the book has not listed it.
-///
-/// The curve book answers `pair` and `validUntil` for any address, with zeros for one it has not
-/// listed, and the custodian reverts only for an address that is no token, which the book cannot
-/// have listed. So a revert of `pair` or `validUntil` for any base, or of custody, the taker fee
-/// or a knot within the side's count for a listed base, means the deployment changed and fails
-/// fatally; so does a side holding more knots than [`MAX_KNOTS`]. A knot past the count reverts
-/// by design and is ignored.
-fn decode_pair(base: Address, answers: &[Call3Result]) -> Result<Option<PairRead>, FeedError> {
-    let (head, knots) = answers.split_at(PAIR_HEAD_CALLS);
-    let [pair, valid_until, available, fee] = head else {
-        return Err(FeedError::Parsing("BaiBai multicall answered too few calls".into()));
-    };
-    let (ask_knots, bid_knots) = knots.split_at(MAX_KNOTS);
-    for (getter, answer) in [("curve book's pair", pair), ("curve book's validUntil", valid_until)]
-    {
-        if !answer.success {
-            return Err(deployment_changed(format!("the {getter} getter reverted for {base}")));
-        }
+fn decode_vaults_for(base: Address, answer: &Call3Result) -> Result<Vec<Address>, FeedError> {
+    if !answer.success {
+        return Err(deployment_changed(format!(
+            "the entrypoint's vaultsFor getter reverted for {base}"
+        )));
     }
-    let view = decode::<pairCall>(pair, "pair")?;
-    if view.qUnit == U256::ZERO {
-        debug!(%base, "skipping base the BaiBai curve book has not listed");
-        return Ok(None);
+    let vaults = decode::<vaultsForCall>(answer, "vaultsFor")?;
+    if vaults.len() > MAX_VAULTS_PER_BASE {
+        return Err(deployment_changed(format!(
+            "{base} has {} registered vaults, more than MAX_VAULTS ({MAX_VAULTS_PER_BASE})",
+            vaults.len()
+        )));
     }
-    for (getter, answer) in
-        [("custodian's availableLiquidity", available), ("entrypoint's taker fee", fee)]
-    {
-        if !answer.success {
-            return Err(deployment_changed(format!(
-                "the {getter} getter reverted for listed base {base}"
-            )));
-        }
-    }
-    for (name, side) in [("ask", &view.ask), ("bid", &view.bid)] {
-        if usize::from(side.knotCount) > MAX_KNOTS {
-            return Err(deployment_changed(format!(
-                "{base}'s {name} side holds {} knots, more than the {MAX_KNOTS} read",
-                side.knotCount
-            )));
-        }
-    }
-    let fee = U256::abi_decode(&fee.returnData)
-        .map_err(|e| FeedError::Parsing(format!("BaiBai taker fee: {e}")))?;
-    let ask = read_knots(base, "ask", ask_knots, view.ask.knotCount)?;
-    let bid = read_knots(base, "bid", bid_knots, view.bid.knotCount)?;
-    let side = |side: &SideView, knots: Vec<Knot>| Side {
-        spread_bps: side.spreadBps,
-        depth_bps: side.depthBps,
-        filled: side.filled,
-        knots,
-    };
-    let pair = PairRead {
-        base,
-        last_update_at: view.lastUpdateAt,
-        valid_until: decode::<validUntilCall>(valid_until, "validUntil")?,
-        mid: U256::from(view.mid),
-        q_unit: view.qUnit,
-        available_base: decode::<availableLiquidityCall>(available, "availableLiquidity")?,
-        fee_pips: fee.try_into().unwrap_or(u32::MAX),
-        ask: side(&view.ask, ask),
-        bid: side(&view.bid, bid),
-    };
-    Ok(Some(pair))
+    Ok(vaults)
 }
 
-/// The first `count` of one side's knot answers. The answers past `count` revert at the curve
-/// book and are ignored; one within it reverting means the deployment changed.
-fn read_knots(
+fn decode_vault_pair(
     base: Address,
-    side: &str,
+    vault: Address,
     answers: &[Call3Result],
-    count: u8,
-) -> Result<Vec<Knot>, FeedError> {
-    let mut knots = Vec::with_capacity(usize::from(count));
-    for (index, answer) in answers[..usize::from(count)]
-        .iter()
-        .enumerate()
-    {
+) -> Result<VaultPairRead, FeedError> {
+    let [is_factory_ans, is_approved_ans, state_ans, surcharge_ans] = answers else {
+        return Err(FeedError::Parsing("BaiBai multicall answered too few vault calls".into()));
+    };
+    for (getter, answer) in [
+        ("factory's isFactoryVault", is_factory_ans),
+        ("factory's isApprovedVault", is_approved_ans),
+        ("vault's getPairState", state_ans),
+        ("vault's callerSurchargePips", surcharge_ans),
+    ] {
         if !answer.success {
             return Err(deployment_changed(format!(
-                "the curve book's knot getter reverted for {base}'s {side} knot {index} of {count}"
+                "the {getter} getter reverted for vault {vault} base {base}"
             )));
         }
-        let knot = decode::<knotCall>(answer, "knot")?;
-        knots.push(Knot { q: knot.q.to(), extra: knot.extra.to() });
     }
-    Ok(knots)
+    let is_factory = decode::<isFactoryVaultCall>(is_factory_ans, "isFactoryVault")?;
+    if !is_factory {
+        return Err(deployment_changed(format!(
+            "entrypoint routed base {base} to non-factory vault {vault}"
+        )));
+    }
+    let approved = decode::<isApprovedVaultCall>(is_approved_ans, "isApprovedVault")?;
+    let view = decode::<getPairStateCall>(state_ans, "getPairState")?;
+    let caller_surcharge_pips =
+        decode::<callerSurchargePipsCall>(surcharge_ans, "callerSurchargePips")?;
+
+    let cfg = DecodedPairConfig::from_words(&view.config)?;
+    let availability = if !cfg.listed {
+        VaultAvailability::Unlisted
+    } else if cfg.paused {
+        VaultAvailability::Paused
+    } else if view.b20Paused {
+        VaultAvailability::B20Paused
+    } else {
+        VaultAvailability::Live
+    };
+
+    Ok(VaultPairRead {
+        vault,
+        approved,
+        availability,
+        pricer: cfg.pricer,
+        pricer_version: cfg.pricer_version,
+        b20_registry: cfg.b20_registry,
+        ref_sqrt_x96: cfg.ref_sqrt_x96,
+        ref_epoch: cfg.ref_epoch,
+        band_ppm: cfg.band_ppm,
+        offset_step_ppb: cfg.offset_step_ppb,
+        lot: cfg.lot,
+        min_cliff_blocks: cfg.min_cliff_blocks,
+        max_age_blocks: cfg.max_age_blocks,
+        age_step_pips: cfg.age_step_pips,
+        age_slope_pips_per_block: cfg.age_slope_pips_per_block,
+        protocol_fee_pips: cfg.protocol_fee_pips,
+        priority_tip_floor_mwei: cfg.priority_tip_floor_mwei,
+        priority_pips_per_mwei: cfg.priority_pips_per_mwei,
+        priority_cap_pips: cfg.priority_cap_pips,
+        caller_surcharge_pips,
+        cum_atoms: view.baseState.cumAtoms,
+        protocol_fees_owed: view.quoteState.protocolFeesOwed,
+        base_bucket_avail: U256::from(view.baseState.bucketAvail),
+        quote_bucket_avail: U256::from(view.quoteState.bucketAvail),
+        free_base: view.freeBaseBalance,
+        free_quote: view.freeQuoteBalance,
+        word: view.word,
+        quote_data_len: view.quoteData.len(),
+    })
 }
 
-/// One setting's answer, decoded; fails fatally when its getter reverted, which only the
-/// deployment's can.
 fn setting<C: SolCall>(answer: &Call3Result, what: &str) -> Result<C::Return, FeedError> {
     if !answer.success {
         return Err(deployment_changed(format!("the {what} getter reverted")));
@@ -447,7 +675,6 @@ fn setting<C: SolCall>(answer: &Call3Result, what: &str) -> Result<C::Return, Fe
     decode::<C>(answer, what)
 }
 
-/// One wiring getter's answer, checked against the address this integration was built for.
 fn wired<C: SolCall<Return = Address>>(
     answer: &Call3Result,
     what: &str,
@@ -460,7 +687,6 @@ fn wired<C: SolCall<Return = Address>>(
     Ok(())
 }
 
-/// The fatal error for a deployment that no longer answers the way this integration was built for.
 fn deployment_changed(what: impl std::fmt::Display) -> FeedError {
     FeedError::Fatal(format!(
         "BaiBai: {what}; the deployment changed and the integration needs updating"

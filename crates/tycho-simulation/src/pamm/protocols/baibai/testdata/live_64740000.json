@@ -1,0 +1,882 @@
+{
+ "block": 64740000,
+ "timestamp": 1796138375,
+ "taker": "0xd374c00614f95492D816b5957E3797ce3f0c445C",
+ "entrypoint": "0x98c1D9E102Eb2806D902b13186BDc7892aC4fFBa",
+ "entrypoint_implementation": "0x53f5337c24df3c99701490935b86a5bd222f77f6",
+ "factory": "0x2363121350056E9E278E457a543CA3BE65FfDa0C",
+ "default_pricer": "0x300eF1f776184bf0d191ed81C70A98963eb720cb",
+ "quote": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+ "pairs": [
+  {
+   "base": "0x4200000000000000000000000000000000000006",
+   "symbol": "WETH",
+   "decimals": 18,
+   "vaults": [
+    {
+     "vault": "0x96386042B06da6886a0d815c56Dc52f5500c3F5c",
+     "is_factory_vault": true,
+     "is_approved_vault": true,
+     "caller_surcharge_pips": 0,
+     "max_in_sell": "16093708417440379138",
+     "max_in_buy": "33828472154",
+     "state": {
+      "config": {
+       "quote_store": "0xae1d9382252493e2139f3a3125e2f7f7380e10ec",
+       "ref_sqrt_x96": "3265557290010556913608948",
+       "ref_epoch": 6,
+       "band_ppm": 25000,
+       "offset_step_ppb": 625,
+       "lot": "100000000000000",
+       "age_step_pips": 200,
+       "age_slope_pips_per_block": 200,
+       "protocol_fee_pips": 0,
+       "oracle": "0x71041dddad3595f9ced3dccfbe3d1f4b0a16bb70",
+       "oracle_kind": 1,
+       "oracle_max_age": 3600,
+       "b20_registry": "0x0000000000000000000000000000000000000000",
+       "cached_multiplier": "0",
+       "base_decimals": 18,
+       "quote_decimals": 6,
+       "listed": true,
+       "paused": false,
+       "min_cliff_blocks": 17,
+       "max_age_blocks": 24,
+       "priority_tip_floor_mwei": 25,
+       "priority_pips_per_mwei": 100,
+       "priority_cap_pips": 2500,
+       "pending_protocol_fee_pips": 0,
+       "has_pending_protocol_fee": false,
+       "last_ref_update_ts": 0,
+       "pricer": "0x300ef1f776184bf0d191ed81c70a98963eb720cb",
+       "pricer_version": 1
+      },
+      "base_state": {
+       "cum_atoms": "-21015650537177623209",
+       "protocol_fees_owed": "0",
+       "bucket_avail": "20000000000000000000",
+       "bucket_cap": "20000000000000000000",
+       "refill_rate_per_sec": 5555555555555555,
+       "last_refill_ts": 1796138375
+      },
+      "quote_state": {
+       "cum_atoms": "0",
+       "protocol_fees_owed": "0",
+       "bucket_avail": "40000000000",
+       "bucket_cap": "40000000000",
+       "refill_rate_per_sec": 11111111,
+       "last_refill_ts": 1796138375
+      },
+      "word": "0x03dbdaa0f0f1010902ce6ca367606bd90011fffffffffffccb14060000000000",
+      "net_atoms": "-50537177623209",
+      "free_base_balance": "35895953729459663902",
+      "free_quote_balance": "27186653039",
+      "b20_paused": false,
+      "quote_data": "0x03dbdaa0f0f1010902ce6ca367606bd90011fffffffffffccb14060000000000"
+     }
+    }
+   ],
+   "cases": [
+    {
+     "sell_base": true,
+     "amount_in": "1",
+     "amount_out": "0",
+     "fee": "0"
+    },
+    {
+     "sell_base": true,
+     "amount_in": "1000000000000",
+     "amount_out": "1688",
+     "fee": "2"
+    },
+    {
+     "sell_base": true,
+     "amount_in": "100000000000000",
+     "amount_out": "168945",
+     "fee": "122"
+    },
+    {
+     "sell_base": true,
+     "amount_in": "10000000000000000",
+     "amount_out": "16894610",
+     "fee": "12140"
+    },
+    {
+     "sell_base": true,
+     "amount_in": "100000000000000000",
+     "amount_out": "168946065",
+     "fee": "121391"
+    },
+    {
+     "sell_base": true,
+     "amount_in": "1000000000000000000",
+     "amount_out": "1689455516",
+     "fee": "1213901"
+    },
+    {
+     "sell_base": true,
+     "amount_in": "4023427104360094784",
+     "amount_out": "6797331623",
+     "fee": "4883991"
+    },
+    {
+     "sell_base": true,
+     "amount_in": "4436045632959938560",
+     "amount_out": "7494414688",
+     "fee": "5384857"
+    },
+    {
+     "sell_base": true,
+     "amount_in": "5000000000000000000",
+     "amount_out": "8447163326",
+     "fee": "6069422"
+    },
+    {
+     "sell_base": true,
+     "amount_in": "8046854208720189569",
+     "amount_out": "13594478294",
+     "fee": "9767849"
+    },
+    {
+     "sell_base": true,
+     "amount_in": "8872091265919877119",
+     "amount_out": "14988604546",
+     "fee": "10769551"
+    },
+    {
+     "sell_base": true,
+     "amount_in": "8872091265919877120",
+     "amount_out": "14988604546",
+     "fee": "10769551"
+    },
+    {
+     "sell_base": true,
+     "amount_in": "8872091265919877121",
+     "amount_out": "14988604546",
+     "fee": "10769551"
+    },
+    {
+     "sell_base": true,
+     "amount_in": "12070281313080284353",
+     "amount_out": "20391133286",
+     "fee": "14651354"
+    },
+    {
+     "sell_base": true,
+     "amount_in": "16093708417440379137",
+     "amount_out": "27186653039",
+     "fee": "19534043"
+    },
+    {
+     "sell_base": true,
+     "amount_in": "16093708417440379138",
+     "amount_out": "27186653039",
+     "fee": "19534043"
+    },
+    {
+     "sell_base": true,
+     "amount_in": "16093708417440379139",
+     "amount_out": "0",
+     "fee": "0"
+    },
+    {
+     "sell_base": true,
+     "amount_in": "17744182531839754240",
+     "amount_out": "0",
+     "fee": "0"
+    },
+    {
+     "sell_base": true,
+     "amount_in": "20000000000000000000",
+     "amount_out": "0",
+     "fee": "0"
+    },
+    {
+     "sell_base": true,
+     "amount_in": "32187416834880758276",
+     "amount_out": "0",
+     "fee": "0"
+    },
+    {
+     "sell_base": true,
+     "amount_in": "100000000000000000000",
+     "amount_out": "0",
+     "fee": "0"
+    },
+    {
+     "sell_base": false,
+     "amount_in": "1",
+     "amount_out": "0",
+     "fee": "0"
+    },
+    {
+     "sell_base": false,
+     "amount_in": "10",
+     "amount_out": "5323317187",
+     "fee": "1"
+    },
+    {
+     "sell_base": false,
+     "amount_in": "1000",
+     "amount_out": "590888207794",
+     "fee": "1"
+    },
+    {
+     "sell_base": false,
+     "amount_in": "100000",
+     "amount_out": "59131998784904",
+     "fee": "27"
+    },
+    {
+     "sell_base": false,
+     "amount_in": "1000000",
+     "amount_out": "591322944183338",
+     "fee": "265"
+    },
+    {
+     "sell_base": false,
+     "amount_in": "100000000",
+     "amount_out": "59132282712803050",
+     "fee": "26500"
+    },
+    {
+     "sell_base": false,
+     "amount_in": "1000000000",
+     "amount_out": "591321762990988376",
+     "fee": "265000"
+    },
+    {
+     "sell_base": false,
+     "amount_in": "5000000000",
+     "amount_out": "2956585167696807213",
+     "fee": "1325000"
+    },
+    {
+     "sell_base": false,
+     "amount_in": "8457118038",
+     "amount_out": "5000803381565836598",
+     "fee": "2241137"
+    },
+    {
+     "sell_base": false,
+     "amount_in": "10000000000",
+     "amount_out": "5913111218312141231",
+     "fee": "2650000"
+    },
+    {
+     "sell_base": false,
+     "amount_in": "16914236077",
+     "amount_out": "10001414998151128088",
+     "fee": "4482273"
+    },
+    {
+     "sell_base": false,
+     "amount_in": "20000000000",
+     "amount_out": "11825831082262889179",
+     "fee": "5300000"
+    },
+    {
+     "sell_base": false,
+     "amount_in": "25371354115",
+     "amount_out": "15001235789591003885",
+     "fee": "6723409"
+    },
+    {
+     "sell_base": false,
+     "amount_in": "33828472153",
+     "amount_out": "19999999999097354080",
+     "fee": "8964546"
+    },
+    {
+     "sell_base": false,
+     "amount_in": "33828472154",
+     "amount_out": "19999999999688520112",
+     "fee": "8964546"
+    },
+    {
+     "sell_base": false,
+     "amount_in": "33828472155",
+     "amount_out": "0",
+     "fee": "0"
+    },
+    {
+     "sell_base": false,
+     "amount_in": "50000000000",
+     "amount_out": "0",
+     "fee": "0"
+    },
+    {
+     "sell_base": false,
+     "amount_in": "67656944308",
+     "amount_out": "0",
+     "fee": "0"
+    }
+   ],
+   "quote_at_cases": [
+    {
+     "sell_base": true,
+     "amount_in": "1000000000000000000",
+     "block_number": 64740016,
+     "tip_wei": "0",
+     "amount_out": "1689455516",
+     "fee": "1213901"
+    },
+    {
+     "sell_base": true,
+     "amount_in": "1000000000000000000",
+     "block_number": 64740017,
+     "tip_wei": "0",
+     "amount_out": "1689117382",
+     "fee": "1552035"
+    },
+    {
+     "sell_base": true,
+     "amount_in": "1000000000000000000",
+     "block_number": 64740020,
+     "tip_wei": "0",
+     "amount_out": "1688102980",
+     "fee": "2566437"
+    },
+    {
+     "sell_base": true,
+     "amount_in": "1000000000000000000",
+     "block_number": 64740024,
+     "tip_wei": "0",
+     "amount_out": "1686750445",
+     "fee": "3918972"
+    },
+    {
+     "sell_base": true,
+     "amount_in": "1000000000000000000",
+     "block_number": 64740025,
+     "tip_wei": "0",
+     "amount_out": "0",
+     "fee": "0"
+    },
+    {
+     "sell_base": true,
+     "amount_in": "1000000000000000000",
+     "block_number": 64740000,
+     "tip_wei": "25000000",
+     "amount_out": "1689455516",
+     "fee": "1213901"
+    },
+    {
+     "sell_base": true,
+     "amount_in": "1000000000000000000",
+     "block_number": 64740000,
+     "tip_wei": "30500000",
+     "amount_out": "1688525648",
+     "fee": "2143769"
+    },
+    {
+     "sell_base": true,
+     "amount_in": "1000000000000000000",
+     "block_number": 64740000,
+     "tip_wei": "125000000",
+     "amount_out": "1685228842",
+     "fee": "5440575"
+    },
+    {
+     "sell_base": false,
+     "amount_in": "1000000000",
+     "block_number": 64740016,
+     "tip_wei": "0",
+     "amount_out": "591321762990988376",
+     "fee": "265000"
+    },
+    {
+     "sell_base": false,
+     "amount_in": "1000000000",
+     "block_number": 64740017,
+     "tip_wei": "0",
+     "amount_out": "591203467526519260",
+     "fee": "465000"
+    },
+    {
+     "sell_base": false,
+     "amount_in": "1000000000",
+     "block_number": 64740020,
+     "tip_wei": "0",
+     "amount_out": "590848581132544071",
+     "fee": "1065000"
+    },
+    {
+     "sell_base": false,
+     "amount_in": "1000000000",
+     "block_number": 64740024,
+     "tip_wei": "0",
+     "amount_out": "590375399272585530",
+     "fee": "1865000"
+    },
+    {
+     "sell_base": false,
+     "amount_in": "1000000000",
+     "block_number": 64740025,
+     "tip_wei": "0",
+     "amount_out": "0",
+     "fee": "0"
+    },
+    {
+     "sell_base": false,
+     "amount_in": "1000000000",
+     "block_number": 64740000,
+     "tip_wei": "25000000",
+     "amount_out": "591321762990988376",
+     "fee": "265000"
+    },
+    {
+     "sell_base": false,
+     "amount_in": "1000000000",
+     "block_number": 64740000,
+     "tip_wei": "30500000",
+     "amount_out": "590996450463470579",
+     "fee": "815000"
+    },
+    {
+     "sell_base": false,
+     "amount_in": "1000000000",
+     "block_number": 64740000,
+     "tip_wei": "125000000",
+     "amount_out": "589843069678322186",
+     "fee": "2765000"
+    }
+   ]
+  },
+  {
+   "base": "0xb20000000000000000000078ee7ce2fE4908108C",
+   "symbol": "NVDAc",
+   "decimals": 8,
+   "vaults": [
+    {
+     "vault": "0x647D31709e9DB2c77d98990dD4F8544AD9d570b3",
+     "is_factory_vault": true,
+     "is_approved_vault": true,
+     "caller_surcharge_pips": 0,
+     "max_in_sell": "5810032992",
+     "max_in_buy": "14503256101",
+     "state": {
+      "config": {
+       "quote_store": "0x0e8ab076f3b499dd41acfda9f6d90cd1ad5b6796",
+       "ref_sqrt_x96": "99469765893355823292944073614",
+       "ref_epoch": 7,
+       "band_ppm": 100000,
+       "offset_step_ppb": 2500,
+       "lot": "10000",
+       "age_step_pips": 200,
+       "age_slope_pips_per_block": 100,
+       "protocol_fee_pips": 0,
+       "oracle": "0x48d9731af6cc55b879fe76a4bd1a6c2c0bdaf944",
+       "oracle_kind": 1,
+       "oracle_max_age": 93600,
+       "b20_registry": "0x3f3e8cf41cdd3b1d118c16471ab0113dfddd5cad",
+       "cached_multiplier": "1000537939576369481",
+       "base_decimals": 8,
+       "quote_decimals": 6,
+       "listed": true,
+       "paused": false,
+       "min_cliff_blocks": 17,
+       "max_age_blocks": 660,
+       "priority_tip_floor_mwei": 25,
+       "priority_pips_per_mwei": 100,
+       "priority_cap_pips": 2500,
+       "pending_protocol_fee_pips": 0,
+       "has_pending_protocol_fee": false,
+       "last_ref_update_ts": 0,
+       "pricer": "0x300ef1f776184bf0d191ed81c70a98963eb720cb",
+       "pricer_version": 1
+      },
+      "base_state": {
+       "cum_atoms": "-583626277",
+       "protocol_fees_owed": "0",
+       "bucket_avail": "10000000000",
+       "bucket_cap": "10000000000",
+       "refill_rate_per_sec": 2777777,
+       "last_refill_ts": 1796138375
+      },
+      "quote_state": {
+       "cum_atoms": "0",
+       "protocol_fees_owed": "0",
+       "bucket_avail": "10000000000",
+       "bucket_cap": "10000000000",
+       "refill_rate_per_sec": 2777777,
+       "last_refill_ts": 1796138375
+      },
+      "word": "0x03dbdaa0fdbf075f0796422d3ce625ca0098ffffffffffff1c06070000000000",
+      "net_atoms": "-6277",
+      "free_base_balance": "9084700915",
+      "free_quote_balance": "9037183804",
+      "b20_paused": false,
+      "quote_data": "0x03dbdaa0fdbf075f0796422d3ce625ca0098ffffffffffff1c06070000000000"
+     }
+    }
+   ],
+   "cases": [
+    {
+     "sell_base": true,
+     "amount_in": "1",
+     "amount_out": "0",
+     "fee": "0"
+    },
+    {
+     "sell_base": true,
+     "amount_in": "100",
+     "amount_out": "156",
+     "fee": "1"
+    },
+    {
+     "sell_base": true,
+     "amount_in": "10000",
+     "amount_out": "15685",
+     "fee": "31"
+    },
+    {
+     "sell_base": true,
+     "amount_in": "1000000",
+     "amount_out": "1568644",
+     "fee": "3053"
+    },
+    {
+     "sell_base": true,
+     "amount_in": "10000000",
+     "amount_out": "15686418",
+     "fee": "30523"
+    },
+    {
+     "sell_base": true,
+     "amount_in": "100000000",
+     "amount_out": "156860494",
+     "fee": "305216"
+    },
+    {
+     "sell_base": true,
+     "amount_in": "127139840",
+     "amount_out": "199430762",
+     "fee": "388049"
+    },
+    {
+     "sell_base": true,
+     "amount_in": "254279679",
+     "amount_out": "398848237",
+     "fee": "776071"
+    },
+    {
+     "sell_base": true,
+     "amount_in": "254279680",
+     "amount_out": "398848239",
+     "fee": "776071"
+    },
+    {
+     "sell_base": true,
+     "amount_in": "254279681",
+     "amount_out": "398848240",
+     "fee": "776071"
+    },
+    {
+     "sell_base": true,
+     "amount_in": "500000000",
+     "amount_out": "784096136",
+     "fee": "1525678"
+    },
+    {
+     "sell_base": true,
+     "amount_in": "508559360",
+     "amount_out": "797510397",
+     "fee": "1551779"
+    },
+    {
+     "sell_base": true,
+     "amount_in": "1452508248",
+     "amount_out": "2274657718",
+     "fee": "4425981"
+    },
+    {
+     "sell_base": true,
+     "amount_in": "2000000000",
+     "amount_out": "3129400327",
+     "fee": "6089121"
+    },
+    {
+     "sell_base": true,
+     "amount_in": "2905016496",
+     "amount_out": "4539093865",
+     "fee": "8832073"
+    },
+    {
+     "sell_base": true,
+     "amount_in": "4357524744",
+     "amount_out": "6793245926",
+     "fee": "13218154"
+    },
+    {
+     "sell_base": true,
+     "amount_in": "5810032991",
+     "amount_out": "9037183802",
+     "fee": "17584360"
+    },
+    {
+     "sell_base": true,
+     "amount_in": "5810032992",
+     "amount_out": "9037183804",
+     "fee": "17584360"
+    },
+    {
+     "sell_base": true,
+     "amount_in": "5810032993",
+     "amount_out": "0",
+     "fee": "0"
+    },
+    {
+     "sell_base": true,
+     "amount_in": "10000000000",
+     "amount_out": "0",
+     "fee": "0"
+    },
+    {
+     "sell_base": true,
+     "amount_in": "11620065984",
+     "amount_out": "0",
+     "fee": "0"
+    },
+    {
+     "sell_base": false,
+     "amount_in": "1",
+     "amount_out": "0",
+     "fee": "0"
+    },
+    {
+     "sell_base": false,
+     "amount_in": "10",
+     "amount_out": "5",
+     "fee": "1"
+    },
+    {
+     "sell_base": false,
+     "amount_in": "1000",
+     "amount_out": "634",
+     "fee": "2"
+    },
+    {
+     "sell_base": false,
+     "amount_in": "100000",
+     "amount_out": "63505",
+     "fee": "189"
+    },
+    {
+     "sell_base": false,
+     "amount_in": "1000000",
+     "amount_out": "635053",
+     "fee": "1887"
+    },
+    {
+     "sell_base": false,
+     "amount_in": "100000000",
+     "amount_out": "63504325",
+     "fee": "188700"
+    },
+    {
+     "sell_base": false,
+     "amount_in": "1000000000",
+     "amount_out": "634758203",
+     "fee": "1887000"
+    },
+    {
+     "sell_base": false,
+     "amount_in": "3625814025",
+     "amount_out": "2295717907",
+     "fee": "6841912"
+    },
+    {
+     "sell_base": false,
+     "amount_in": "5000000000",
+     "amount_out": "3161501421",
+     "fee": "9435000"
+    },
+    {
+     "sell_base": false,
+     "amount_in": "7251628050",
+     "amount_out": "4574998392",
+     "fee": "13683823"
+    },
+    {
+     "sell_base": false,
+     "amount_in": "10000000000",
+     "amount_out": "6291796533",
+     "fee": "18870000"
+    },
+    {
+     "sell_base": false,
+     "amount_in": "10877442075",
+     "amount_out": "6837934334",
+     "fee": "20525734"
+    },
+    {
+     "sell_base": false,
+     "amount_in": "14503256100",
+     "amount_out": "9084700914",
+     "fee": "27367645"
+    },
+    {
+     "sell_base": false,
+     "amount_in": "14503256101",
+     "amount_out": "9084700915",
+     "fee": "27367645"
+    },
+    {
+     "sell_base": false,
+     "amount_in": "14503256102",
+     "amount_out": "0",
+     "fee": "0"
+    },
+    {
+     "sell_base": false,
+     "amount_in": "20000000000",
+     "amount_out": "0",
+     "fee": "0"
+    },
+    {
+     "sell_base": false,
+     "amount_in": "29006512202",
+     "amount_out": "0",
+     "fee": "0"
+    },
+    {
+     "sell_base": false,
+     "amount_in": "50000000000",
+     "amount_out": "0",
+     "fee": "0"
+    }
+   ],
+   "quote_at_cases": [
+    {
+     "sell_base": true,
+     "amount_in": "100000000",
+     "block_number": 64740151,
+     "tip_wei": "0",
+     "amount_out": "156860494",
+     "fee": "305216"
+    },
+    {
+     "sell_base": true,
+     "amount_in": "100000000",
+     "block_number": 64740152,
+     "tip_wei": "0",
+     "amount_out": "156829061",
+     "fee": "336649"
+    },
+    {
+     "sell_base": true,
+     "amount_in": "100000000",
+     "block_number": 64740155,
+     "tip_wei": "0",
+     "amount_out": "156781911",
+     "fee": "383799"
+    },
+    {
+     "sell_base": true,
+     "amount_in": "100000000",
+     "block_number": 64740660,
+     "tip_wei": "0",
+     "amount_out": "148845042",
+     "fee": "8320668"
+    },
+    {
+     "sell_base": true,
+     "amount_in": "100000000",
+     "block_number": 64740661,
+     "tip_wei": "0",
+     "amount_out": "0",
+     "fee": "0"
+    },
+    {
+     "sell_base": true,
+     "amount_in": "100000000",
+     "block_number": 64740000,
+     "tip_wei": "25000000",
+     "amount_out": "156860494",
+     "fee": "305216"
+    },
+    {
+     "sell_base": true,
+     "amount_in": "100000000",
+     "block_number": 64740000,
+     "tip_wei": "30500000",
+     "amount_out": "156774053",
+     "fee": "391657"
+    },
+    {
+     "sell_base": true,
+     "amount_in": "100000000",
+     "block_number": 64740000,
+     "tip_wei": "125000000",
+     "amount_out": "156467579",
+     "fee": "698131"
+    },
+    {
+     "sell_base": false,
+     "amount_in": "1000000000",
+     "block_number": 64740151,
+     "tip_wei": "0",
+     "amount_out": "634758203",
+     "fee": "1887000"
+    },
+    {
+     "sell_base": false,
+     "amount_in": "1000000000",
+     "block_number": 64740152,
+     "tip_wei": "0",
+     "amount_out": "634631121",
+     "fee": "2087000"
+    },
+    {
+     "sell_base": false,
+     "amount_in": "1000000000",
+     "block_number": 64740155,
+     "tip_wei": "0",
+     "amount_out": "634440499",
+     "fee": "2387000"
+    },
+    {
+     "sell_base": false,
+     "amount_in": "1000000000",
+     "block_number": 64740660,
+     "tip_wei": "0",
+     "amount_out": "602350737",
+     "fee": "52887000"
+    },
+    {
+     "sell_base": false,
+     "amount_in": "1000000000",
+     "block_number": 64740661,
+     "tip_wei": "0",
+     "amount_out": "0",
+     "fee": "0"
+    },
+    {
+     "sell_base": false,
+     "amount_in": "1000000000",
+     "block_number": 64740000,
+     "tip_wei": "25000000",
+     "amount_out": "634758203",
+     "fee": "1887000"
+    },
+    {
+     "sell_base": false,
+     "amount_in": "1000000000",
+     "block_number": 64740000,
+     "tip_wei": "30500000",
+     "amount_out": "634408728",
+     "fee": "2437000"
+    },
+    {
+     "sell_base": false,
+     "amount_in": "1000000000",
+     "block_number": 64740000,
+     "tip_wei": "125000000",
+     "amount_out": "633169679",
+     "fee": "4387000"
+    }
+   ]
+  }
+ ]
+}
