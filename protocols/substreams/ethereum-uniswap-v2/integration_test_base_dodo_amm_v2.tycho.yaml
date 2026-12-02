@@ -1,0 +1,27 @@
+harness: strict
+substreams_yaml_path: ./base-dodo-amm-v2.yaml
+protocol_system: "dodo_amm_v2"
+protocol_type_names:
+  - "dodo_amm_v2_pool"
+module_name: "map_pool_events"
+# The pair contract holds its own reserves, so its balance is the pair's own `balanceOf`.
+balance_lens: ComponentIdBalances
+# The pair's `_update` reverts with `UniswapV2: OVERFLOW` once a token balance exceeds uint112,
+# so the simulated limit is the room left below it, and one unit more is refused. This holds at
+# every feeRate.
+limits:
+  kind: hard
+tests:
+  # WETH / NEMESIS (feeRate 30). The pair is created and funded at 37504504, then traded in both
+  # directions in 49 blocks up to 37509409; no other DODO AMM V2 pair has an event in the range.
+  - name: test_weth_nemesis_pool
+    start_block: 37504504
+    stop_block: 37509504
+    expected_components:
+      - id: "0x7291d6e8017387260b69c1b2deee55cdb43001cf"
+        tokens:
+          - "0x4200000000000000000000000000000000000006"
+          - "0xb235cf255b48500df4459475e054e7beb25cb772"
+        static_attributes:
+          fee: "0x1e"
+        creation_tx: "0x738bfca067d29303ced8fdcbb1a0890c846e2cfa0f3bc09e124dd2947796b31e"

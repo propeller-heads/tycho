@@ -72,6 +72,7 @@ use crate::{
 static CLONE_TO_BASE_PROTOCOL: LazyLock<HashMap<&str, &str>> = LazyLock::new(|| {
     HashMap::from([
         ("base-sushiswap-v2", "ethereum-uniswap-v2"),
+        ("base-dodo-amm-v2", "ethereum-uniswap-v2"),
         ("bsc-lunarbase", "base-lunarbase"),
         ("ethereum-pancakeswap-v2", "ethereum-uniswap-v2"),
         ("arc-uniswap-v2", "ethereum-uniswap-v2"),
