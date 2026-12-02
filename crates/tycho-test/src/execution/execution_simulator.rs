@@ -199,6 +199,11 @@ impl SimulationBase {
             SimulationBase::AfterBlock => return None,
             SimulationBase::BeforeBlock => (block.number(), block.header.timestamp),
             SimulationBase::NextBlock { execution_block } => {
+                debug_assert_eq!(
+                    execution_block.number(),
+                    block.number() + 1,
+                    "the execution block follows the simulated block"
+                );
                 (execution_block.number(), execution_block.timestamp())
             }
         };

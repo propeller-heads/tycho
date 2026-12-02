@@ -30,10 +30,7 @@ use tokio::{signal, sync::Semaphore};
 use tracing::{debug, error, info, warn};
 use tracing_subscriber::EnvFilter;
 use tycho_client::feed::SynchronizerState;
-use tycho_common::{
-    simulation::protocol_sim::{BlockContext, ProtocolSim},
-    Bytes,
-};
+use tycho_common::{simulation::protocol_sim::ProtocolSim, Bytes};
 use tycho_execution::encoding::evm::{
     get_router_address, swap_encoder::swap_encoder_registry::SwapEncoderRegistry,
     utils::bytes_to_address, PRICE_LEVEL_STREAM_PREFIX,
@@ -1489,14 +1486,22 @@ async fn process_update(
         .clone()
         .into_iter()
         .partition(|(_, info)| simulates_before_block(&info.protocol_system));
-    let full_block_update = match &update.payload {
-        StreamUpdatePayload::Protocol(protocol_update) => !protocol_update.is_partial,
-        StreamUpdatePayload::Book { .. } | StreamUpdatePayload::PriceLevelStream(_) => false,
+    // The decoder reports the block it priced a full block's update for.
+    let execution_block = match &update.payload {
+        StreamUpdatePayload::Protocol(protocol_update) if protocol_update.is_partial => None,
+        StreamUpdatePayload::Protocol(protocol_update) => Some(
+            protocol_update
+                .execution_block
+                .ok_or_else(|| {
+                    miette!("the update of block {} has no execution block", block.number())
+                })?,
+        ),
+        StreamUpdatePayload::Book { .. } | StreamUpdatePayload::PriceLevelStream(_) => None,
     };
     let (next_block, after_block): (HashMap<_, _>, HashMap<_, _>) = after_block
         .into_iter()
         .partition(|(_, info)| {
-            full_block_update && executes_in_next_block(chain, &info.protocol_system)
+            execution_block.is_some() && executes_in_next_block(chain, &info.protocol_system)
         });
     record_swaps_without_simulation_overrides(&before_block);
     // A batch that fails ends the update: the probes of the batches before it are judged, and
@@ -1517,13 +1522,13 @@ async fn process_update(
         .map_err(|(e, _, _)| batch_failed(e, &results))?;
         results.extend(batch);
     }
-    if !next_block.is_empty() {
+    if let (false, Some(execution_block)) = (next_block.is_empty(), execution_block) {
         let batch = simulate_swap_transaction_next_block(
             &rpc_tools,
             next_block,
             &block,
             router_overwrites_data.clone(),
-            execution_block(update, &block, chain),
+            execution_block,
         )
         .await
         .map_err(|(e, _, _)| batch_failed(e, &results))?;
@@ -2356,19 +2361,6 @@ fn executes_in_next_block(chain: Chain, protocol_system: &str) -> bool {
         NEXT_BLOCK_CHAIN_PROTOCOLS.contains(&(chain, protocol_system))
 }
 
-/// The block after `block`, where a swap quoted on `block`'s state executes at the earliest: the
-/// block the decoder priced the protocol update for, else the next number at `block`'s timestamp
-/// plus the chain's block time.
-fn execution_block(update: &StreamUpdate, block: &Block, chain: Chain) -> BlockContext {
-    let priced_for = match &update.payload {
-        StreamUpdatePayload::Protocol(protocol_update) => protocol_update.execution_block,
-        StreamUpdatePayload::Book { .. } | StreamUpdatePayload::PriceLevelStream(_) => None,
-    };
-    priced_for.unwrap_or_else(|| {
-        BlockContext::new(block.number() + 1, block.header.timestamp + chain.block_time_secs())
-    })
-}
-
 /// The block a Tenderly link replays a swap of `block` in. `None` keeps the link's default, the
 /// block after `block`, which matches a simulation on `block`'s own state. A swap simulated before
 /// `block` replays in `block` itself, on its parent's state.
@@ -2532,55 +2524,18 @@ fn format_error_chain(e: &miette::Error) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, str::FromStr, time::Duration};
+    use std::str::FromStr;
 
-    use alloy::rpc::types::Block;
     use clap::Parser;
     use rstest::rstest;
-    use tycho_common::{models::token::Token, simulation::protocol_sim::BlockContext, Bytes};
-    use tycho_simulation::{protocol::models::Update, tycho_common::models::Chain};
+    use tycho_common::{models::token::Token, Bytes};
+    use tycho_simulation::tycho_common::models::Chain;
 
     use super::{
-        book_swap_directions, categorize_error, executes_in_next_block, execution_block,
-        is_oracle_stale_revert, is_stale_quote, pamm_venue, sample_swap_directions,
-        should_fetch_block_by_number, Cli, ErrorCategory, PammVenue, TychoState,
+        book_swap_directions, categorize_error, executes_in_next_block, is_oracle_stale_revert,
+        is_stale_quote, pamm_venue, sample_swap_directions, should_fetch_block_by_number, Cli,
+        ErrorCategory, PammVenue, TychoState,
     };
-    use crate::stream_processor::{StreamUpdate, StreamUpdatePayload};
-
-    fn protocol_update(update: Update) -> StreamUpdate {
-        StreamUpdate {
-            payload: StreamUpdatePayload::Protocol(update),
-            is_first_update: false,
-            received_at: Duration::ZERO,
-        }
-    }
-
-    fn block_at(number: u64, timestamp: u64) -> Block {
-        let mut block: Block = Block::default();
-        block.header.number = number;
-        block.header.timestamp = timestamp;
-        block
-    }
-
-    #[test]
-    fn the_execution_block_is_the_one_the_decoder_priced_for() {
-        let update = Update::new(100, HashMap::new(), HashMap::new())
-            .set_execution_block(BlockContext::new(101, 1_000));
-
-        let block = execution_block(&protocol_update(update), &block_at(100, 1_000), Chain::Base);
-
-        assert_eq!(block, BlockContext::new(101, 1_000));
-    }
-
-    #[test]
-    fn without_a_priced_block_the_execution_block_is_one_block_time_later() {
-        let update = Update::new(100, HashMap::new(), HashMap::new());
-
-        let block =
-            execution_block(&protocol_update(update), &block_at(100, 1_000), Chain::Ethereum);
-
-        assert_eq!(block, BlockContext::new(101, 1_012));
-    }
 
     #[test]
     fn a_node_error_on_one_call_is_its_own_category() {
