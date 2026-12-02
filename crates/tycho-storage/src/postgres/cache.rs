@@ -2817,6 +2817,7 @@ mod test_serial_db {
 
     struct ReadSetup {
         gateway: CachedGateway,
+        chain_id: i64,
         curve: InstanceId,
         curve_inactive: InstanceId,
         uniswap_v4: InstanceId,
@@ -2829,7 +2830,7 @@ mod test_serial_db {
             .get()
             .await
             .expect("Failed to get a connection from the pool");
-        db_fixtures::insert_chain(&mut conn, "ethereum").await;
+        let chain_id = db_fixtures::insert_chain(&mut conn, "ethereum").await;
         let curve_system_id =
             db_fixtures::insert_protocol_system(&mut conn, "vm:curve".to_owned()).await;
         let uniswap_v4_system_id =
@@ -2842,7 +2843,7 @@ mod test_serial_db {
         let instance_gw = Arc::new(PostgresGatewayNew::from_connection(&mut conn).await);
         let (tx, _rx) = mpsc::channel(10);
         let gateway = CachedGateway::new(tx, connection_pool.clone(), instance_gw);
-        ReadSetup { gateway, curve, curve_inactive, uniswap_v4 }
+        ReadSetup { gateway, chain_id, curve, curve_inactive, uniswap_v4 }
     }
 
     /// Inserts a component with a token and a TVL. Returns the component id.
@@ -3493,6 +3494,105 @@ mod test_serial_db {
                     (Bytes::from("0xb1"), owner("uniswap_v4", "u", "0x02")),
                 ])
             );
+        })
+        .await;
+    }
+
+    const BLOCK_1_HASH: &str = "0x88e96d4537bea4d9c05d12549907b32561d3bf31f45aae734cdc119f13406cb6";
+    const BLOCK_1_PARENT: &str =
+        "0xd4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3";
+
+    #[test_log::test(tokio::test)]
+    async fn test_get_block_reads_a_stored_block() {
+        run_against_db(|connection_pool| async move {
+            let s = setup_read_gateway(&connection_pool).await;
+            let mut conn = connection_pool
+                .get()
+                .await
+                .expect("Failed to get a connection from the pool");
+            db_fixtures::insert_blocks(&mut conn, s.chain_id).await;
+
+            let block = s
+                .gateway
+                .get_block(&BlockIdentifier::Number((Chain::Ethereum, 1)))
+                .await
+                .expect("reading the block failed");
+
+            assert_eq!(
+                block,
+                Block::new(
+                    1,
+                    Chain::Ethereum,
+                    Bytes::from(BLOCK_1_HASH),
+                    Bytes::from(BLOCK_1_PARENT),
+                    db_fixtures::yesterday_midnight(),
+                )
+            );
+        })
+        .await;
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_get_state_reads_the_state_of_the_bound_instance() {
+        run_against_db(|connection_pool| async move {
+            let s = setup_read_gateway(&connection_pool).await;
+            let mut conn = connection_pool
+                .get()
+                .await
+                .expect("Failed to get a connection from the pool");
+            db_fixtures::insert_blocks(&mut conn, s.chain_id).await;
+            let saved = ExtractionState::new(
+                "vm:curve".to_owned(),
+                Chain::Ethereum,
+                Some(serde_json::json!({"key": "c1"})),
+                b"c1",
+                Bytes::from(BLOCK_1_HASH),
+            );
+            PostgresGatewayNew::from_connection(&mut conn)
+                .await
+                .save_state(s.curve, &BatchOrigins::default(), &saved, &mut conn)
+                .await
+                .expect("saving the state failed");
+
+            let read = s
+                .gateway
+                .for_instance(s.curve)
+                .get_state("vm:curve", &Chain::Ethereum)
+                .await
+                .expect("reading the state failed");
+
+            assert_eq!(read, saved);
+        })
+        .await;
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_get_state_of_a_bound_gateway_without_a_row_is_not_found() {
+        run_against_db(|connection_pool| async move {
+            let s = setup_read_gateway(&connection_pool).await;
+
+            let result = s
+                .gateway
+                .for_instance(s.curve)
+                .get_state("vm:curve", &Chain::Ethereum)
+                .await;
+
+            assert!(matches!(result, Err(StorageError::NotFound(..))), "{result:?}");
+        })
+        .await;
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_get_state_of_an_unbound_gateway_is_unexpected() {
+        run_against_db(|connection_pool| async move {
+            let s = setup_read_gateway(&connection_pool).await;
+
+            let result = s
+                .gateway
+                .get_state("vm:curve", &Chain::Ethereum)
+                .await;
+
+            assert!(matches!(result, Err(StorageError::Unexpected(_))), "{result:?}");
         })
         .await;
     }
