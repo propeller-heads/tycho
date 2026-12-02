@@ -13,7 +13,7 @@ use tycho_common::{
     Bytes,
 };
 
-use super::fill::{exact_fill_inside_bin, marginal_price_inside_bin, Bin, BookSide};
+use super::fill::{average_price, exact_fill_inside_bin, price_inside_bin, Bin, BookSide};
 use crate::{
     book::{component::PairState, sim},
     pamm::protocols::metric::models::{MetricBidAskResponse, MetricDepthBin, MetricMetadata},
@@ -176,20 +176,18 @@ impl MetricState {
         }
     }
 
-    /// The price of the next unit after the fill, on the curve of the bin the fill stopped in. A
-    /// bin without a curve is priced at its average. An invalid-input error once the fill used up
-    /// the side.
+    /// The price of the next unit after the fill, in token1 per token0: the price inside the bin
+    /// the fill stopped in (see `fill::price_inside_bin`), or the bin's average when the inventory
+    /// cap cuts that bin short, since the walk charges such a bin pro rata. An invalid-input error
+    /// once the fill used up the side.
     fn price_after_fill(&self, fill: &MetricFill) -> Result<f64, SimulationError> {
         let Some(side) = self.tradable_side(fill.direction)? else {
             return Err(SimulationError::InvalidInput(NO_TRADABLE_SIDE.into(), None));
         };
-        if fill.amount_out >= self.max_output(fill.direction)? {
+        let output_cap = side.output_cap(&self.max_output(fill.direction)?);
+        if fill.amount_out >= output_cap {
             return Err(SimulationError::InvalidInput(USED_UP_BY_FILL.into(), None));
         }
-        let (in_decimals, out_decimals) = match fill.direction {
-            MetricDirection::ZeroForOne => (side.decimals.0, side.decimals.1),
-            MetricDirection::OneForZero => (side.decimals.1, side.decimals.0),
-        };
         let mut previous_output = BigUint::ZERO;
         let mut previous_input = BigUint::ZERO;
         for bin in side.bins {
@@ -211,19 +209,13 @@ impl MetricState {
                 ));
             }
             if bin.cumulative_input_volume > fill.amount_in {
-                let remaining = saturating_sub(&fill.amount_in, &previous_input);
                 let curve = Bin { input: &input, output: &output, price: &bin.price };
-                if let Some(price) =
-                    marginal_price_inside_bin(curve, side.side, &remaining, side.decimals)
-                {
-                    return Ok(price);
+                if bin.cumulative_volume > output_cap {
+                    return Ok(average_price(curve, side.side, side.decimals));
                 }
-                let input = sim::to_human(&input, in_decimals);
-                let output = sim::to_human(&output, out_decimals);
-                return Ok(match fill.direction {
-                    MetricDirection::ZeroForOne => output / input,
-                    MetricDirection::OneForZero => input / output,
-                });
+                // The loop passed only bins whose cumulative input is at most the fill's.
+                let remaining = &fill.amount_in - &previous_input;
+                return Ok(price_inside_bin(curve, side.side, &remaining, side.decimals));
             }
             previous_output = bin.cumulative_volume.clone();
             previous_input = bin.cumulative_input_volume.clone();
@@ -306,17 +298,21 @@ struct TradableSide<'a> {
 }
 
 impl TradableSide<'_> {
+    /// The most output a swap on this side can pay: the side's depth, capped by `max_output`.
+    fn output_cap(&self, max_output: &BigUint) -> BigUint {
+        self.last_bin
+            .cumulative_volume
+            .clone()
+            .min(max_output.clone())
+    }
+
     /// The output `amount_in` buys walking this side's bins, capped by `max_output`.
     fn quote(
         &self,
         amount_in: &BigUint,
         max_output: &BigUint,
     ) -> Result<DepthQuote, SimulationError> {
-        let effective_max_output = self
-            .last_bin
-            .cumulative_volume
-            .clone()
-            .min(max_output.clone());
+        let effective_max_output = self.output_cap(max_output);
         let depth_fill = depth_output_for_input(
             self.bins,
             self.side,
@@ -1082,9 +1078,9 @@ mod tests {
     fn depth_bin(cumulative_volume: &str, cumulative_input_volume: &str) -> MetricDepthBin {
         MetricDepthBin {
             bin_idx: 0,
-            // 2900 * 2^64. A bin's closing price is read only when the walk ends inside it, and
-            // this one is not the average price of its own volume and input, so the tests that
-            // end inside a bin built with this helper set their own price.
+            // 2900 * 2^64. A bin's closing price is read only when the walk ends inside it. On bids
+            // a bin whose average is above 2900 is curved, which the curved-bid tests use; other
+            // tests that end inside a bin built with this helper set their own price.
             price: big("53495557813757699686400"),
             cumulative_volume: big(cumulative_volume),
             cumulative_input_volume: big(cumulative_input_volume),
@@ -1725,76 +1721,186 @@ mod tests {
         assert!(matches!(price(&all), Err(SimulationError::InvalidInput(_, None))));
     }
 
-    /// The bin buys 1 WETH for 2950 USDC and closes at 2900, so it is curved: after a dust fill
-    /// the next unit pays about 3001.7 USDC per WETH, not the bin's average of 2950.
-    #[test]
-    fn spot_price_after_a_fill_on_a_curved_bid_bin_is_the_next_units_price() {
-        let mut state = state();
-        state.bid_ask.depth.bids = vec![depth_bin("2950000000", "1000000000000000000")];
+    /// How far the price a small swap after a fill pays may fall from the spot price after that
+    /// fill. A 1e-4 WETH sale pays about 0.3 USDC, so a unit or two of the walk's rounding moves
+    /// its price by about 7e-6, and the curve moves it by about as much again over the sale.
+    const NEXT_SWAP_TOLERANCE: f64 = 3e-5;
 
-        let filled = sell_weth(&state, 1_000_000_000_000).unwrap();
-        let spot = metric_state(&filled)
-            .spot_price(&weth(), &usdc())
-            .unwrap();
-
-        let next = sell_weth(metric_state(&filled), 100_000_000_000_000).unwrap();
-        let next_price = next
-            .amount
-            .to_string()
-            .parse::<f64>()
-            .unwrap() /
-            1e6 /
-            1e-4;
-        assert!((spot - next_price).abs() / next_price < 1e-4, "spot {spot}, next {next_price}");
+    /// The price `next` paid per unit of `amount_in`, in human units.
+    fn paid_per_unit(next: &GetAmountOutResult, amount_in: f64, out_decimals: u32) -> f64 {
+        sim::to_human(&next.amount, out_decimals) / amount_in
     }
 
-    /// Halfway along the same curved bin the next unit is priced on the curve at that point, which
-    /// is lower than at the open.
-    #[test]
-    fn spot_price_mid_curved_bid_bin_is_the_next_units_price() {
+    /// One bid bin buying 1 WETH for 2950 USDC and closing at 2900, so it is curved. Its curve
+    /// reaches the bin's whole output at `I - E` = 2850 / 2900 WETH.
+    fn curved_bid_state() -> MetricState {
         let mut state = state();
         state.bid_ask.depth.bids = vec![depth_bin("2950000000", "1000000000000000000")];
-
-        let filled = sell_weth(&state, 500_000_000_000_000_000).unwrap();
-        let spot = metric_state(&filled)
-            .spot_price(&weth(), &usdc())
-            .unwrap();
-
-        let next = sell_weth(metric_state(&filled), 100_000_000_000_000).unwrap();
-        let next_price = next
-            .amount
-            .to_string()
-            .parse::<f64>()
-            .unwrap() /
-            1e6 /
-            1e-4;
-        assert!((spot - next_price).abs() / next_price < 1e-4, "spot {spot}, next {next_price}");
+        state
     }
 
-    /// The ask bin sells 1 WETH for 3000 USDC and closes at 3100, so it is curved: after a small
-    /// buy the next USDC buys about 1 / 2900 WETH, not the bin's average of 1 / 3000.
-    #[test]
-    fn spot_price_after_a_fill_on_a_curved_ask_bin_is_the_next_units_price() {
+    /// One ask bin selling 1 WETH for 3000 USDC and closing at 3100, so it is curved: `E` is 100
+    /// USDC.
+    fn curved_ask_state() -> MetricState {
         let mut state = state();
         state.bid_ask.depth.asks = vec![MetricDepthBin {
             // 3100 * 2^64
             price: big("57184906628499610009600"),
             ..depth_bin("1000000000000000000", "3000000000")
         }];
+        state
+    }
 
-        let bought = buy_weth(&state, 1_000_000).unwrap();
+    /// After a dust fill the next unit of the curved bid bin pays about 3001.7 USDC per WETH, and
+    /// halfway along it about 2949.3, not the bin's average of 2950.
+    #[rstest::rstest]
+    #[case::dust(1_000_000_000_000)]
+    #[case::mid_bin(500_000_000_000_000_000)]
+    fn spot_price_inside_a_curved_bid_bin_is_the_next_units_price(#[case] filled: u128) {
+        let filled = sell_weth(&curved_bid_state(), filled).unwrap();
+        let spot = metric_state(&filled)
+            .spot_price(&weth(), &usdc())
+            .unwrap();
+
+        let next = sell_weth(metric_state(&filled), 100_000_000_000_000).unwrap();
+        let next_price = paid_per_unit(&next, 1e-4, 6);
+        assert!(
+            (spot - next_price).abs() / next_price < NEXT_SWAP_TOLERANCE,
+            "spot {spot}, next {next_price}"
+        );
+        assert!((spot - 2950.0).abs() > 0.5, "spot {spot} is the bin's average");
+    }
+
+    /// A fill that ends exactly at the end of a flat bin leaves the next unit at the opening price
+    /// of the curved bin after it: `O / (I - E)` = 2950 / (2850 / 2900) USDC per WETH.
+    #[test]
+    fn spot_price_at_the_start_of_a_curved_bid_bin_is_its_opening_price() {
+        let mut state = state();
+        state.bid_ask.depth.bids = vec![
+            MetricDepthBin {
+                // 3000 * 2^64, the bin's average, so the bin is flat.
+                price: big("55340232221128654848000"),
+                ..depth_bin("3000000000", "1000000000000000000")
+            },
+            depth_bin("5950000000", "2000000000000000000"),
+        ];
+
+        let filled = sell_weth(&state, 1_000_000_000_000_000_000).unwrap();
+        let spot = metric_state(&filled)
+            .spot_price(&weth(), &usdc())
+            .unwrap();
+
+        let opening = 2950.0 * 2900.0 / 2850.0;
+        assert!((spot - opening).abs() / opening < 1e-9, "spot {spot}");
+        let next = sell_weth(metric_state(&filled), 100_000_000_000_000).unwrap();
+        let next_price = paid_per_unit(&next, 1e-4, 6);
+        assert!(
+            (spot - next_price).abs() / next_price < NEXT_SWAP_TOLERANCE,
+            "spot {spot}, next {next_price}"
+        );
+    }
+
+    /// Past `I - E` the walk pays the bin's proportional share, so the next unit pays the bin's
+    /// average of 2950 USDC per WETH.
+    #[test]
+    fn spot_price_past_the_curve_of_a_bid_bin_is_its_average() {
+        let filled = sell_weth(&curved_bid_state(), 990_000_000_000_000_000).unwrap();
+        let spot = metric_state(&filled)
+            .spot_price(&weth(), &usdc())
+            .unwrap();
+
+        assert!((spot - 2950.0).abs() / 2950.0 < 1e-9, "spot {spot}");
+        let next = sell_weth(metric_state(&filled), 1_000_000_000_000_000).unwrap();
+        let next_price = paid_per_unit(&next, 1e-3, 6);
+        assert!(
+            (spot - next_price).abs() / next_price < NEXT_SWAP_TOLERANCE,
+            "spot {spot}, next {next_price}"
+        );
+    }
+
+    /// The bin buys 1 WETH for 3000 USDC and closes at 1800, so steeply that the walk's fill falls
+    /// as its input grows from about a quarter of the bin. The next unit is priced at the bin's
+    /// average, not at the walk's negative slope.
+    #[test]
+    fn spot_price_inside_a_steep_bid_bin_is_its_average() {
+        let mut state = state();
+        state.bid_ask.depth.bids = vec![MetricDepthBin {
+            // 1800 * 2^64
+            price: big("33204139332677192908800"),
+            ..depth_bin("3000000000", "1000000000000000000")
+        }];
+
+        let filled = sell_weth(&state, 300_000_000_000_000_000).unwrap();
+        let spot = metric_state(&filled)
+            .spot_price(&weth(), &usdc())
+            .unwrap();
+
+        assert!((spot - 3000.0).abs() / 3000.0 < 1e-9, "spot {spot}");
+    }
+
+    /// With 1500 USDC of inventory the walk charges the curved bid bin pro rata, so the next unit
+    /// pays the bin's average of 2950 USDC per WETH, not the curve's price.
+    #[test]
+    fn spot_price_inside_a_bid_bin_the_inventory_cuts_is_its_average() {
+        let mut state = curved_bid_state();
+        state.bid_ask.total_token1_available = Some(big("1500000000"));
+
+        let filled = sell_weth(&state, 100_000_000_000_000_000).unwrap();
+        let spot = metric_state(&filled)
+            .spot_price(&weth(), &usdc())
+            .unwrap();
+
+        assert!((spot - 2950.0).abs() / 2950.0 < 1e-9, "spot {spot}");
+        let next = sell_weth(metric_state(&filled), 1_000_000_000_000_000).unwrap();
+        let next_price = paid_per_unit(&next, 1e-3, 6);
+        assert!(
+            (spot - next_price).abs() / next_price < NEXT_SWAP_TOLERANCE,
+            "spot {spot}, next {next_price}"
+        );
+    }
+
+    /// With 0.5 WETH of inventory the walk charges the curved ask bin pro rata, so the next USDC
+    /// buys 1 / 3000 WETH, the bin's average.
+    #[test]
+    fn spot_price_inside_an_ask_bin_the_inventory_cuts_is_its_average() {
+        let mut state = curved_ask_state();
+        state.bid_ask.total_token0_available = Some(big("500000000000000000"));
+
+        let bought = buy_weth(&state, 300_000_000).unwrap();
         let spot = metric_state(&bought)
             .spot_price(&usdc(), &weth())
             .unwrap();
 
+        assert!((spot * 3000.0 - 1.0).abs() < 1e-9, "spot {spot}");
         let next = buy_weth(metric_state(&bought), 1_000_000).unwrap();
-        let next_price = next
-            .amount
-            .to_string()
-            .parse::<f64>()
-            .unwrap() /
-            1e18;
-        assert!((spot - next_price).abs() / next_price < 1e-4, "spot {spot}, next {next_price}");
+        let next_price = paid_per_unit(&next, 1.0, 18);
+        assert!(
+            (spot - next_price).abs() / next_price < NEXT_SWAP_TOLERANCE,
+            "spot {spot}, next {next_price}"
+        );
+    }
+
+    /// After `r` USDC the next USDC buys 1 / sqrt(2900² + 4·100·r) WETH: about 1 / 2900 after
+    /// 1 USDC, and 1 / 3001.67 after 1500 USDC, not the bin's average of 1 / 3000.
+    #[rstest::rstest]
+    #[case::small(1_000_000, 2_900.068_964_697_219)]
+    #[case::mid_bin(1_500_000_000, 3_001.666_203_960_727)]
+    fn spot_price_inside_a_curved_ask_bin_is_the_next_units_price(
+        #[case] bought: u128,
+        #[case] price: f64,
+    ) {
+        let bought = buy_weth(&curved_ask_state(), bought).unwrap();
+        let spot = metric_state(&bought)
+            .spot_price(&usdc(), &weth())
+            .unwrap();
+
+        assert!((spot * price - 1.0).abs() < 1e-9, "spot {spot}");
+        let next = buy_weth(metric_state(&bought), 100_000).unwrap();
+        let next_price = paid_per_unit(&next, 0.1, 18);
+        assert!(
+            (spot - next_price).abs() / next_price < NEXT_SWAP_TOLERANCE,
+            "spot {spot}, next {next_price}"
+        );
     }
 
     #[test]
