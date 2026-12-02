@@ -31,6 +31,81 @@ one layer cannot find a break in that contract, so these checks look across them
 A protocol is matched across layers by its `protocol_system`. In a registry or config that lists
 many protocols, only the entries the change edits count as touched.
 
+## Choosing an integration type
+
+A new on-chain venue makes two choices that cut across the layers: how its quotes run (native,
+hybrid or VM) and, separately, how the contracts or values a quote depends on reach the indexer
+(attributes, the component's `contracts`, or DCI). Make both from the venue's pricing path, traced
+on chain, before writing code; the tycho-integrate research brief
+(`.claude/skills/tycho-integrate/briefs/research.md`, step 3) records the facts they need. The
+patterns are described in `crates/tycho-simulation/CLAUDE.md` § Simulation Approaches and
+`.claude/CODEBASE.md` § Implementation types; `simulation-prefer-native` is the rule a review
+applies.
+
+**Quote path.** Take the first answer that holds:
+
+1. **Off-chain price** (a signed quote, an API, a maker's order book): not this choice. It is an
+   RFQ venue (`offchain.md`) or a pAMM (below).
+2. **The math can be ported and every input can be indexed as attributes** (reserves, fees, ticks,
+   config, a dependency's values decoded from its storage writes or events): **native**. Time and
+   block dependence is no obstacle; it comes from the block environment
+   (`simulation-time-from-block-env`). A recognisable fork of a natively supported protocol reuses
+   that implementation.
+3. **The math can be ported, but the state it reads is impractical to decode into attributes**
+   (many contracts, nested mappings, layouts that change with upgrades): **hybrid**. Indexing is
+   VM-shaped (full contract storage); the quote is native Rust reading that storage through
+   `SimulationDB` (Fluid V1, Balancer V3, Curve). A new hybrid takes a `protocol_system` without
+   the `vm:` prefix.
+4. **The math cannot reasonably be ported** (opaque or frequently upgraded logic, arbitrary
+   external calls such as hooks or pluggable rate providers): **VM**, a Solidity adapter under
+   `protocols/adapter-integration/`, keyed `vm:<protocol>`. Settle caller-dependent pricing first
+   (`simulation-caller-dependent-quotes`).
+
+**Dependencies of the quote** (hybrid and VM, and a native quote that needs a contract's storage):
+
+- A contract whose creation the package sees, or whose address is fixed and known: attach it to the
+  component's `contracts` (`vm-swap-path-contracts-attached`).
+- A contract deployed before the start block, or one the protocol can re-point (oracle, rate
+  provider, base pool, resolver, hook): **DCI**, with entrypoints and every block's storage changes
+  (`indexing.md` § DCI; `dci-emits-block-storage-changes`, `dependency-change-emits-new-entrypoint`).
+- **DCI only where the chain's production archive RPC serves `debug_storageRangeAt`**
+  (`dci-only-where-rpc-serves-storage-range`; reth chains such as Base and Unichain do not). On
+  other chains decode the dependency's values from its storage writes or events into attributes and
+  quote natively, or do not create the components that need it.
+
+**pAMMs.** A pAMM (proprietary AMM) is a pool that is itself the counterparty and fills any taker
+who arrives with fresh price data; a venue where a maker can decline a specific trade after
+pricing it is an RFQ instead (`crates/tycho-simulation/src/pamm/mod.rs`). The path follows from
+where the executable price lives:
+
+1. **The venue is in Titan's price level stream and implements `IPropAMM`:** no integration
+   package. Register it in `price_level_stream/config.rs` (`with_known_pamms`, plus an entry in
+   `PAMM_ADDRESS_ALIASES` when it streams under a different address than a swap goes to). Its
+   components are `pricelevelstream:{pamm}`, published as `fallback:{pamm}` by default, and execute
+   through the generic `PropAMMExecutor`.
+2. **The price is off chain, served as a book by an API or readable as a curve or book over
+   JSON-RPC each poll:** a book feed under `crates/tycho-simulation/src/pamm/` (Metric polls an
+   API; BaiBai and Hanji read the chain). No binding quote: the state does not implement
+   `IndicativelyPriced` (`offchain-binding-quote-only-when-signed`) and the encoder makes no network
+   call (`encoder-no-network-for-unsigned-venue`). BaiBai and Hanji are `pamm:<venue>`, Metric is
+   `rfq:metric`. `offchain.md` applies.
+3. **The price is on chain, pushed by the maker in storage the package can index:** an on-chain
+   venue; choose the quote path above (Biconomy, `base-biconomy`, is native). When the pushed price
+   also changes within a block, a VM pool can take per-block storage and block-environment
+   overrides from a side channel registered with `ProtocolStreamBuilder::with_override_provider`
+   (`evm/override_stream/`, Titan's provider; FermiSwap, `vm:fermiswap`), with the provider's
+   `FailurePolicy` deciding whether a failed overridden simulation falls back to indexed state.
+
+For execution, a venue implementing `IPropAMM` reuses `PropAMMExecutor`
+(`reuse-propamm-executor`); a natively indexed one is routed through the PropAMM fallback router
+with `ProtocolStreamBuilder::via_fallback_router(name)` (`fallback:{name}`). The same liquidity can
+reach consumers through more than one path (the price level stream and `vm:fermiswap`), so a new
+path for an already served venue says how consumers deduplicate it.
+
+Record the choice and the evidence for it (the pricing path's external calls, what each reads, the
+target chains' RPC support) in the design note or PR description, so a review can check it against
+the code.
+
 ## Rules
 
 Each rule is a record: its id, which review findings cite; the rule; why it matters; how to spot a

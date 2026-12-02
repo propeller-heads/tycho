@@ -67,7 +67,7 @@ Applies: rust, rust-test · look first at lines matching `block|timestamp|time|n
 Checked by: ast-grep `wall-clock-in-protocolsim`; ast-grep `sim-two-current-block-fields`
 
 ### simulation-prefer-native
-Source: `crates/tycho-simulation/CLAUDE.md` § Simulation Approaches; `.claude/CODEBASE.md` § Key Architectural Patterns › Implementation types
+Source: `crates/tycho-simulation/CLAUDE.md` § Simulation Approaches; `.claude/CODEBASE.md` § Key Architectural Patterns › Implementation types; `architecture.md` § Choosing an integration type
 Spot: A new `vm:<protocol>` integration whose contracts are a recognisable fork of a natively supported protocol; a new hybrid (native quote path) registered under a `vm:` key; a rename of an existing protocol_system bundled into an unrelated change.
 Applies: rust, solidity, config, integration-test, substreams, docs · look first at lines matching `vm[:_]|protocol_system|protocol_type|native|adapter`
 
