@@ -14,7 +14,7 @@ use tokio_retry2::{
     strategy::{jitter, ExponentialFactorBackoff},
     Retry, RetryError,
 };
-use tycho_common::{simulation::protocol_sim::BlockContext, Bytes};
+use tycho_common::Bytes;
 use tycho_execution::encoding::evm::utils::bytes_to_address;
 use tycho_simulation::evm::protocol::u256_num::u256_to_biguint;
 
@@ -97,25 +97,25 @@ pub async fn simulate_swap_transaction_before_block(
     .await
 }
 
-/// [`simulate_swap_transaction`], but in the context of `execution_block`, the block after `block`.
+/// [`simulate_swap_transaction`], but in the context of the block after `block`, at `timestamp`.
 /// A swap quoted on `block`'s state executes there at the earliest, and the tycho-simulation
 /// decoder prices states that implement `ProtocolSim::apply_block` for that block
-/// (`Update::execution_block`), so their time-dependent quotes are compared against the execution
-/// they predict. A pending block, whose hash is zero, simulates on the pending state as
-/// [`simulate_swap_transaction`] does.
+/// (`Update::execution_block`), so passing its timestamp compares their time-dependent quotes
+/// against the execution they predict. A pending block, whose hash is zero, simulates on the
+/// pending state as [`simulate_swap_transaction`] does.
 pub async fn simulate_swap_transaction_next_block(
     rpc_tools: &RPCTools,
     execution_info: HashMap<String, TychoExecutionInput>,
     block: &Block,
     router_overwrites_data: RouterOverwritesData,
-    execution_block: BlockContext,
+    timestamp: u64,
 ) -> SwapSimulationResult {
     simulate_swap_transaction_on(
         rpc_tools,
         execution_info,
         block,
         router_overwrites_data,
-        SimulationBase::NextBlock { execution_block },
+        SimulationBase::NextBlock { timestamp },
     )
     .await
 }
@@ -930,8 +930,7 @@ mod tests {
     /// execution block's number and timestamp.
     #[tokio::test]
     async fn in_the_next_block_the_simulation_runs_in_the_execution_block() {
-        let execution_block = BlockContext::new(NUMBER + 1, TIMESTAMP + 1);
-        let call = traced_call(SimulationBase::NextBlock { execution_block }, true).await;
+        let call = traced_call(SimulationBase::NextBlock { timestamp: TIMESTAMP + 1 }, true).await;
 
         let next_block = BlockOverrides {
             number: Some(U256::from(NUMBER + 1)),
@@ -946,8 +945,7 @@ mod tests {
     async fn a_pending_block_reads_the_pending_state_whatever_the_base() {
         let after = traced_call(SimulationBase::AfterBlock, false).await;
         let before = traced_call(SimulationBase::BeforeBlock, false).await;
-        let execution_block = BlockContext::new(NUMBER + 1, TIMESTAMP + 1);
-        let next = traced_call(SimulationBase::NextBlock { execution_block }, false).await;
+        let next = traced_call(SimulationBase::NextBlock { timestamp: TIMESTAMP + 1 }, false).await;
 
         let pending = (BlockId::from(BlockNumberOrTag::Pending), None);
         assert_eq!(after, pending);
