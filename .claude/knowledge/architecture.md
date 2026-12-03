@@ -36,9 +36,7 @@ many protocols, only the entries the change edits count as touched.
 A new on-chain venue makes two choices that cut across the layers: how its quotes run (native,
 hybrid or VM) and, separately, how the contracts or values a quote depends on reach the indexer
 (attributes, the component's `contracts`, or DCI). Make both from the venue's pricing path, traced
-on chain, before writing code; the tycho-integrate research brief
-(`.claude/skills/tycho-integrate/briefs/research.md`, step 3) records the facts they need. The
-patterns are described in `crates/tycho-simulation/CLAUDE.md` § Simulation Approaches and
+on chain, before writing code. The patterns are described in `crates/tycho-simulation/CLAUDE.md` § Simulation Approaches and
 `.claude/CODEBASE.md` § Implementation types; `simulation-prefer-native` is the rule a review
 applies.
 
@@ -56,10 +54,15 @@ applies.
    VM-shaped (full contract storage); the quote is native Rust reading that storage through
    `SimulationDB` (Fluid V1, Balancer V3, Curve). A new hybrid takes a `protocol_system` without
    the `vm:` prefix.
-4. **The math cannot reasonably be ported** (opaque or frequently upgraded logic, arbitrary
-   external calls such as hooks or pluggable rate providers): **VM**, a Solidity adapter under
-   `protocols/adapter-integration/`, keyed `vm:<protocol>`. Settle caller-dependent pricing first
-   (`simulation-caller-dependent-quotes`).
+4. **The core math can be ported, but pools call pluggable hooks or plugins:** quote natively,
+   with a native handler per known hook registered per `(Chain, hook address)`, and send unknown
+   hooks to a generic VM fallback. Uniswap V4 does this (`hook_handler_creator.rs`; the VM fallback
+   runs only on the chains in `GENERIC_VM_HOOK_CHAINS`, Ethereum and Unichain), and Algebra
+   Integral follows the same shape for its plugins. State which chains have the VM fallback; on the
+   others, pools with an unregistered hook are not quoted.
+5. **The core math cannot be ported** (opaque or frequently upgraded logic): **VM**, a Solidity
+   adapter under `protocols/adapter-integration/`, keyed `vm:<protocol>`. Settle caller-dependent
+   pricing first (`simulation-caller-dependent-quotes`).
 
 **Dependencies of the quote** (hybrid and VM, and a native quote that needs a contract's storage):
 
@@ -79,16 +82,24 @@ pricing it is an RFQ instead (`crates/tycho-simulation/src/pamm/mod.rs`). The pa
 where the executable price lives:
 
 1. **The venue is in Titan's price level stream and implements `IPropAMM`:** no integration
-   package. Register it in `price_level_stream/config.rs` (`with_known_pamms`, plus an entry in
-   `PAMM_ADDRESS_ALIASES` when it streams under a different address than a swap goes to). Its
-   components are `pricelevelstream:{pamm}`, published as `fallback:{pamm}` by default, and execute
-   through the generic `PropAMMExecutor`.
+   package. Before adding it to `default_served_pamms()` in `price_level_stream/config.rs` (which
+   `PriceLevelStreamBuilder::with_known_pamms` in `stream.rs` registers), confirm its swaps execute
+   through `PropAMMExecutor` in the integration test; add an entry in `PAMM_ADDRESS_ALIASES` when
+   it streams under a different address than a swap goes to. A venue that streams valid-looking
+   books but whose swaps revert goes in `default_denied_pamms()` with the revert and the failure
+   count, since serving it advertises liquidity no routed swap can fill. Its components are
+   `pricelevelstream:{pamm}`, published as `fallback:{pamm}` by default, and execute through the
+   generic `PropAMMExecutor`.
 2. **The price is off chain, served as a book by an API or readable as a curve or book over
    JSON-RPC each poll:** a book feed under `crates/tycho-simulation/src/pamm/` (Metric polls an
    API; BaiBai and Hanji read the chain). No binding quote: the state does not implement
    `IndicativelyPriced` (`offchain-binding-quote-only-when-signed`) and the encoder makes no network
    call (`encoder-no-network-for-unsigned-venue`). BaiBai and Hanji are `pamm:<venue>`, Metric is
-   `rfq:metric`. `offchain.md` applies.
+   `rfq:metric`. `offchain.md` applies. A book feed also offers a fallback variant:
+   `with_fallback_router()` on BaiBai's and Metric's feeds switches the components to
+   `fallback:pamm:baibai` / `fallback:rfq:metric`, settles through the venue's own
+   `BaibaiFallbackRouter` / `MetricFallbackRouter`, and changes the taker the books are priced for
+   (for BaiBai also the fee). A new book feed adds the same variant.
 3. **The price is on chain, pushed by the maker in storage the package can index:** an on-chain
    venue; choose the quote path above (Biconomy, `base-biconomy`, is native). When the pushed price
    also changes within a block, a VM pool can take per-block storage and block-environment
@@ -98,7 +109,8 @@ where the executable price lives:
 
 For execution, a venue implementing `IPropAMM` reuses `PropAMMExecutor`
 (`reuse-propamm-executor`); a natively indexed one is routed through the PropAMM fallback router
-with `ProtocolStreamBuilder::via_fallback_router(name)` (`fallback:{name}`). The same liquidity can
+with `ProtocolStreamBuilder::via_fallback_router(name)` (`fallback:{name}`); a book feed settles
+through its own fallback router via `with_fallback_router()` (above). The same liquidity can
 reach consumers through more than one path (the price level stream and `vm:fermiswap`), so a new
 path for an already served venue says how consumers deduplicate it.
 
