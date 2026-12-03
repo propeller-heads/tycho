@@ -48,6 +48,8 @@ modules:
       type: proto:tycho.evm.v1.BlockChanges
 
 params:
-  # DODO AMM V2 emits its own PairCreated, with the pair's fee (feeRate, in bps). Pairs with a
-  # feeRate above max_fee are not indexed.
+  # DODO AMM V2 emits its own PairCreated, with the pair's fee (feeRate, in bps).
+  # map_pools_created skips pairs whose feeRate is above max_fee. max_fee=1000 (10%) is a product
+  # decision, not the venue's bound (10000): on Base the pairs above it charge 1500, 2000 or 4900
+  # bps, and they are test or junk pools.
   map_pools_created: factory_address=1909B6842964030aF3897bdf8ba760bD91439463&protocol_type_name=dodo_amm_v2_pool&pair_created_kind=dodo&max_fee=1000

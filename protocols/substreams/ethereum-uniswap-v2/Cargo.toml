@@ -22,6 +22,9 @@ serde = "1.0.204"
 [target.wasm32-unknown-unknown.dependencies]
 getrandom = { version = "0.2", features = ["custom"] }
 
+[dev-dependencies]
+rstest = "0.24.0"
+
 [build-dependencies]
 anyhow = "1.0.75"
 substreams-ethereum = "0.9.9"
