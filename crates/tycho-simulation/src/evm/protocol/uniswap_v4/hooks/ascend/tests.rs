@@ -39,8 +39,8 @@ use crate::{
                     HookHandlerCreator,
                 },
                 models::{
-                    AfterSwapParameters, BalanceDelta, BeforeSwapParameters, StateContext,
-                    SwapOutcome, SwapParams,
+                    AfterSwapParameters, BalanceDelta, BeforeSwapParameters, PoolAfterSwap,
+                    StateContext, SwapOutcome, SwapParams,
                 },
                 test_hook::ExtensionTestHook,
             },
@@ -2161,6 +2161,7 @@ fn after_swap_gas(pool: &UniswapV4State, zero_for_one: bool, amount: i128, amm_o
             I128::try_from(amount1).unwrap(),
         ),
         hook_data: Bytes::new(),
+        pool_after_swap: PoolAfterSwap::default(),
     };
     hook_of(pool)
         .after_swap(params, None, None)
