@@ -34,7 +34,9 @@ const NO_TRADABLE_SIDE: &str =
 const USED_UP_BY_FILL: &str = "Metric side is used up by earlier fills in this route";
 
 /// The error for a continuation the depth pays less for, as a whole, than earlier swaps on the
-/// direction were paid: on a steep bid bin the walk's output falls as its input grows.
+/// direction were paid. On a steep bid bin the walk's output falls as its input grows; on any
+/// curved bid bin the walk's rounding can drop it by a raw unit for a continuation of a few raw
+/// units.
 const PAYS_LESS_THAN_PAID: &str =
     "Metric depth pays less for the merged swap than earlier swaps in this route were paid";
 
@@ -269,18 +271,18 @@ impl MetricState {
     }
 }
 
-/// The refusal for a swap of `amount_in` that fills less than its whole input. `max_output` is
+/// The refusal for a swap of `amount_in` that fills less than its whole input. `output_cap` is
 /// the merged swap's bound and `taken_out` the output earlier swaps on the direction already
 /// paid, which comes off the bound so the message gives this swap's share.
 fn depth_shortfall_message(
     amount_in: &BigUint,
-    max_output: &BigUint,
+    output_cap: &BigUint,
     taken_out: &BigUint,
 ) -> String {
     format!(
         "Metric pool depth exhausted. Input {amount_in} cannot be fully filled; tradable depth \
          caps output at {}",
-        saturating_sub(max_output, taken_out)
+        saturating_sub(output_cap, taken_out)
     )
 }
 
@@ -1887,6 +1889,27 @@ mod tests {
 
     /// With 1500 USDC of inventory the walk charges the curved bid bin pro rata, so the next unit
     /// pays the bin's average of 2950 USDC per WETH, not the curve's price.
+    /// The bin buys 1 WETH for 3000 USDC and closes at 2150: curved, but not steep enough for the
+    /// walk's fill to fall. After 0.3575 WETH the walk's rounding still pays a raw unit less for
+    /// one more wei, so that continuation is refused, while a continuation of 1 gwei is priced.
+    #[test]
+    fn dust_continuation_the_rounding_pays_less_for_is_refused() {
+        let mut state = state();
+        state.bid_ask.depth.bids = vec![MetricDepthBin {
+            // 2150 * 2^64
+            price: big("39660499758475535974400"),
+            ..depth_bin("3000000000", "1000000000000000000")
+        }];
+        let first = sell_weth(&state, 357_500_000_000_000_000).unwrap();
+
+        let Err(SimulationError::InvalidInput(message, None)) = sell_weth(metric_state(&first), 1)
+        else {
+            panic!("a continuation the depth pays less for must be refused");
+        };
+        assert_eq!(message, PAYS_LESS_THAN_PAID);
+        assert!(sell_weth(metric_state(&first), 1_000_000_000).is_ok());
+    }
+
     #[test]
     fn spot_price_inside_a_bid_bin_the_inventory_cuts_is_its_average() {
         let mut state = curved_bid_state();
