@@ -1,3 +1,47 @@
+## [0.549.0](https://github.com/propeller-heads/tycho/compare/0.548.1...0.549.0) (2026-12-03)
+
+
+### Features
+
+* **execution:** enable Slipstreams fallbacks where the forks run ([809001e](https://github.com/propeller-heads/tycho/commit/809001e4a30c077ad04b71d3f3c2e4661d8cf857))
+* **execution:** list the redeployed fallback executors ([f0ac2fd](https://github.com/propeller-heads/tycho/commit/f0ac2fd4465ada3ec3912b6973583a6d86831bcd))
+* **execution:** list the Uniswap V3 fallback forks explicitly ([5664036](https://github.com/propeller-heads/tycho/commit/56640360b1cc7ee3f9e852af6e0bc5138f8c104c))
+* **execution:** quote Slipstreams fallbacks by simulation ([d90e5c3](https://github.com/propeller-heads/tycho/commit/d90e5c390d9b6df3c0b8d2e9a21a69300b8d498c))
+* **execution:** register the redeployed fallback routers and executors ([782765f](https://github.com/propeller-heads/tycho/commit/782765fb08a7861781179f9228003a4b8f047a5f))
+* **execution:** simulate a fallback the static quoter cannot price ([0bdfeaa](https://github.com/propeller-heads/tycho/commit/0bdfeaa490900e248c4e7054219b051055f3ab73))
+
+
+### Bug Fixes
+
+* point Base fallback references at the redeployed routers ([4b33638](https://github.com/propeller-heads/tycho/commit/4b336382ed9fb9ffcbd28993eed86d1c67e4e587))
+
+
+### Reverts
+
+* Revert "feat(execution): simulate a fallback the static quoter cannot price" ([637b1dd](https://github.com/propeller-heads/tycho/commit/637b1dd6392666586e82a7a8ad8250d141b934ba))
+
+## [0.548.1](https://github.com/propeller-heads/tycho/compare/0.548.0...0.548.1) (2026-12-02)
+
+
+### Performance Improvements
+
+* **tycho-simulation:** add zero-alloc query_supply_to_price and pre-sqrt CLMM fast reject ([e7cca28](https://github.com/propeller-heads/tycho/commit/e7cca28ba8df3a1eaca0b5c297ba3eb15e592c89))
+* **tycho-simulation:** use SwapStepCache for price-limited CLMM swaps ([81c3021](https://github.com/propeller-heads/tycho/commit/81c302157e75319bb7d828a0f7a720af9cfb6a90))
+
+## [0.548.0](https://github.com/propeller-heads/tycho/compare/0.547.0...0.548.0) (2026-12-02)
+
+
+### Features
+
+* **price-level-stream:** serve venue 0xc72f21e1 as Jolt ([2b76787](https://github.com/propeller-heads/tycho/commit/2b76787ababc3a66595e640b00945b9a42187acb))
+* **price-level-stream:** serve Wilbrr as a named venue ([5289599](https://github.com/propeller-heads/tycho/commit/528959946070660400248dfcd2ad86b8495f0849))
+
+
+### Bug Fixes
+
+* **integration-test:** count Wilbrr's InactivePair reverts as stale quotes ([8b37304](https://github.com/propeller-heads/tycho/commit/8b37304f87a687ba828ce6fe342e97773f8115d8))
+* **price-level-stream:** register Wilbrr's new address with measured gas ([cff37cc](https://github.com/propeller-heads/tycho/commit/cff37cc3846e3ca3b75dbdcc53622bc5b5a42c90))
+
 ## [0.547.0](https://github.com/propeller-heads/tycho/compare/0.546.4...0.547.0) (2026-12-01)
 
 

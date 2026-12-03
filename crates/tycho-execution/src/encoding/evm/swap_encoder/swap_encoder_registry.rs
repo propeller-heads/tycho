@@ -413,7 +413,7 @@ mod tests {
 
         assert_eq!(
             resolved.executor_address(),
-            &Bytes::from_str("0x08f22285d13533d68aA8bE5949536322DB3538De").unwrap()
+            &Bytes::from_str("0xf4F3Bea9B64A9AC846a95607354B4911255db129").unwrap()
         );
     }
 
