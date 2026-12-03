@@ -6,20 +6,22 @@ use tycho_common::{models::Chain, Bytes};
 
 use crate::encoding::{
     errors::EncodingError,
-    evm::utils::bytes_to_address,
+    evm::utils::{bytes_to_address, get_static_attribute},
     models::{EncodingContext, Swap},
     swap_encoder::SwapEncoder,
 };
 
 /// The largest fee a DODO AMM V2 pair accepts, in basis points: the factory's `createPair`
-/// reverts `FEE_RATE_OVERFLOW` above it.
+/// reverts `FEE_RATE_OVERFLOW` above it (DODOEX/Uniswap-v2-core@54887d9f,
+/// UniswapV2Factory.sol:26).
 const MAX_FEE_BPS: u16 = 10_000;
 
 /// Encodes a swap on a DODO AMM V2 pair, a Uniswap V2 pair whose fee is set per pair at creation.
 ///
-/// The swap data is `pool (20) | tokenIn (20) | tokenOut (20) | feeBps (uint16, 2)`. The fee is
-/// the component's static `fee` attribute, in basis points; `DodoAmmV2Executor` checks that the
-/// pool is the factory's CREATE2 pair for the two tokens and that fee.
+/// The swap data is the pool, the two tokens and the fee, packed in the layout
+/// `DodoAmmV2Executor._decodeData` reads. The fee is the component's static `fee` attribute, in
+/// basis points; `DodoAmmV2Executor` checks that the pool is the factory's CREATE2 pair for the
+/// two tokens and that fee.
 ///
 /// # Fields
 /// * `executor_address` - The address of the executor contract that will perform the swap.
@@ -74,19 +76,14 @@ impl SwapEncoder for DodoAmmV2SwapEncoder {
 /// the factory's bound is an `InvalidInput`.
 fn fee_bps(swap: &Swap) -> Result<u16, EncodingError> {
     let id = &swap.component().id;
-    let raw = swap
-        .component()
-        .static_attributes
-        .get("fee")
-        .ok_or_else(|| {
-            EncodingError::InvalidInput(format!("DODO AMM V2 component {id} has no fee attribute"))
-        })?;
+    let raw = get_static_attribute(swap, "fee")
+        .map_err(|e| EncodingError::InvalidInput(format!("DODO AMM V2 component {id}: {e}")))?;
     if raw.is_empty() {
         return Err(EncodingError::InvalidInput(format!(
             "DODO AMM V2 component {id} has an empty fee attribute"
         )));
     }
-    let fee = BigInt::from_signed_bytes_be(raw);
+    let fee = BigInt::from_signed_bytes_be(&raw);
     u16::try_from(&fee)
         .ok()
         .filter(|fee| *fee <= MAX_FEE_BPS)
@@ -116,13 +113,17 @@ mod tests {
     const FEE_5_PAIR: &str = "0x4c02826fB6b8c385074cA959eEA42BebEE322231";
 
     fn swap_with_fee(fee: Option<Bytes>, token_in: &str, token_out: &str) -> Swap {
+        swap_on(FEE_5_PAIR, fee, token_in, token_out)
+    }
+
+    fn swap_on(component_id: &str, fee: Option<Bytes>, token_in: &str, token_out: &str) -> Swap {
         let mut static_attributes = HashMap::new();
         if let Some(fee) = fee {
             static_attributes.insert("fee".to_string(), fee);
         }
         Swap::new(
             ProtocolComponent {
-                id: FEE_5_PAIR.to_string(),
+                id: component_id.to_string(),
                 protocol_system: "dodo_amm_v2".to_string(),
                 static_attributes,
                 ..Default::default()
@@ -218,6 +219,18 @@ mod tests {
         let result = encode_swap(&swap);
 
         assert!(matches!(result, Err(EncodingError::InvalidInput(_))), "{result:?}");
+    }
+
+    #[test]
+    fn test_encode_dodo_amm_v2_rejects_invalid_component_id() {
+        let swap = swap_on("not-a-pair", Some(fee_attribute(5)), ZBTC, POLYMARKET);
+
+        let result = encode_swap(&swap);
+
+        assert!(
+            matches!(&result, Err(EncodingError::FatalError(msg)) if msg.contains("not-a-pair")),
+            "{result:?}"
+        );
     }
 
     #[test]

@@ -18,10 +18,13 @@ error DodoAmmV2Executor__ZeroInitCodeHash();
 /// is set per pair when the factory creates it.
 /// @dev Follows UniswapV2Executor's flow: the router transfers the input to the pair, and the
 /// executor asks the pair for the Uniswap V2 formula's output, sent straight to the receiver.
-/// The fee comes from the swap data instead of an immutable. The pair is checked to be the
-/// factory's CREATE2 address for the two tokens and that fee: the factory salts each pair with
-/// `keccak256(abi.encodePacked(token0, token1, feeRate))` and sets `feeRate` only in
-/// `createPair`, so a pair that verifies proves the data's fee is the pair's fee.
+/// The fee comes from the swap data instead of an immutable. The executor checks that the pair
+/// is the factory's CREATE2 address for the two tokens and that fee. The factory salts each pair
+/// with `keccak256(abi.encodePacked(token0, token1, feeRate))` and sets `feeRate` only in
+/// `createPair` (DODOEX/Uniswap-v2-core commit 54887d9f, UniswapV2Factory.sol:23-40; the pair's
+/// `setFeeRate` is `onlyFactory`, UniswapV2Pair.sol:85-89). So a pair that verifies proves the
+/// data's fee is the pair's fee. The factory is unverified on Sourcify; `initCodeHash` and
+/// `testPairForMatchesFactory` tie the deployed factory to that source.
 contract DodoAmmV2Executor is IExecutor {
     // pool (20) + tokenIn (20) + tokenOut (20) + feeBps (2)
     uint256 private constant _DATA_LENGTH = 62;
@@ -132,8 +135,9 @@ contract DodoAmmV2Executor is IExecutor {
     }
 
     /// @dev The pair's exact-input output: Uniswap V2's formula with `feeBps` in place of 30.
-    /// A fee above 10000 underflows and reverts; the pair verification already rejects it, since
-    /// the factory creates no pair with such a fee.
+    /// Reverts `DodoAmmV2Executor__InsufficientLiquidity` if either reserve is 0, and underflows
+    /// for a fee above 10000. It keeps its own copy of `UniswapV2Math.getAmountOut`: calling the
+    /// library after this zero-reserve check costs about 70 gas more per swap.
     function _getAmountOut(
         uint256 amountIn,
         uint112 reserveIn,

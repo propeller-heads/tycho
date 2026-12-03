@@ -171,7 +171,7 @@ Dispatcher/TransferManager.
 
 Supported: UniswapV2, UniswapV3, UniswapV4, PancakeswapInfinity, BalancerV2, BalancerV3, Curve, Ekubo, EkuboV3,
 Slipstreams, MaverickV2, AerodromeV1, LiquidityParty, BopAMM, FermiSwap, LunarBase, BaiBai, Hanji, RingSwapV2, Sky,
-DodoAmmV2 (a Uniswap V2 fork with a per-pair fee in the swap data, pair checked by CREATE2), Bebop (RFQ), Hashflow (RFQ), Liquorice (RFQ), Euclid (RFQ), Metric (RFQ), Kipseli (pAMM, signed quotes), FluidV1, Rocketpool,
+DodoAmmV2, Bebop (RFQ), Hashflow (RFQ), Liquorice (RFQ), Euclid (RFQ), Metric (RFQ), Kipseli (pAMM, signed quotes), FluidV1, Rocketpool,
 ERC4626, Etherfi,
 NativeWrap (ETH↔WETH and other native wrappers), PropAMM (a single generic executor shared by all pAMMs implementing
 the standard `IPropAMM` interface; the pAMM address travels in the swap data), Fallback (runs one leg through

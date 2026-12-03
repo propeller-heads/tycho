@@ -2,7 +2,7 @@
 pragma solidity ^0.8.26;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
-import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
+import {ERC20Mock} from "@openzeppelin/contracts/mocks/token/ERC20Mock.sol";
 import {
     IUniswapV2Pair
 } from "@uniswap-v2/contracts/interfaces/IUniswapV2Pair.sol";
@@ -43,6 +43,8 @@ interface IDodoAmmV2Pair {
 /// @dev Base addresses and the fork block shared by the executor and router tests.
 abstract contract DodoAmmV2Base is BaseConstants {
     address constant DODO_FACTORY = 0x1909B6842964030aF3897bdf8ba760bD91439463;
+    /// keccak256 of the pair creation code embedded in the factory's runtime code; every pair's
+    /// address on Base matches CREATE2 with it (UniswapV2Factory.sol:29-33, commit 54887d9f).
     bytes32 constant DODO_INIT_CODE_HASH =
         0x2ebf1082215ab683deab4ee8ff50d42205db2059829b641717ab3f61f18d481a;
 
@@ -119,10 +121,6 @@ contract DodoAmmV2ExecutorExposed is DodoAmmV2Executor {
     }
 }
 
-contract DodoAmmV2TestToken is ERC20 {
-    constructor(string memory name) ERC20(name, name) {}
-}
-
 /// @dev Executor tests without the router, on a Base fork.
 contract DodoAmmV2ExecutorTest is Test, TestUtils, DodoAmmV2Base {
     DodoAmmV2ExecutorExposed executor;
@@ -134,9 +132,12 @@ contract DodoAmmV2ExecutorTest is Test, TestUtils, DodoAmmV2Base {
             new DodoAmmV2ExecutorExposed(DODO_FACTORY, DODO_INIT_CODE_HASH);
     }
 
-    function testConstructorRejectsZeroArguments() public {
+    function testConstructorRejectsZeroFactory() public {
         vm.expectRevert(DodoAmmV2Executor__ZeroFactory.selector);
         new DodoAmmV2Executor(address(0), DODO_INIT_CODE_HASH);
+    }
+
+    function testConstructorRejectsZeroInitCodeHash() public {
         vm.expectRevert(DodoAmmV2Executor__ZeroInitCodeHash.selector);
         new DodoAmmV2Executor(DODO_FACTORY, bytes32(0));
     }
@@ -251,8 +252,9 @@ contract DodoAmmV2ExecutorTest is Test, TestUtils, DodoAmmV2Base {
         _assertFormulaPlusOneReverts(POLYMARKET, 1e22, false);
     }
 
-    /// @dev Each direction from the fork state: an input left in the pair by a reverted swap
-    ///      would count as input to the next one.
+    /// @dev Sends `amountIn` to the pair and checks that asking for one more than the formula
+    ///      reverts K and the formula itself succeeds. Runs from a snapshot, because an input left
+    ///      in the pair by a reverted swap would count as input to the next one.
     function _assertFormulaPlusOneReverts(
         address tokenIn,
         uint256 amountIn,
@@ -268,7 +270,7 @@ contract DodoAmmV2ExecutorTest is Test, TestUtils, DodoAmmV2Base {
         } else {
             IUniswapV2Pair(PAIR_FEE_5).swap(out + 1, 0, RECEIVER, "");
         }
-        // The formula itself settles.
+        // The formula's output succeeds.
         if (zeroForOne) {
             IUniswapV2Pair(PAIR_FEE_5).swap(0, out, RECEIVER, "");
         } else {
@@ -287,6 +289,20 @@ contract DodoAmmV2ExecutorTest is Test, TestUtils, DodoAmmV2Base {
             executor.swap(
                 1e15,
                 abi.encodePacked(PAIR_FEE_5, ZBTC, POLYMARKET, wrongFees[i]),
+                RECEIVER
+            );
+        }
+    }
+
+    /// @dev A fee above the factory's bound of 10000 names no pair the factory can create, so
+    ///      the CREATE2 check refuses it before the fee reaches the formula.
+    function testFeeAboveFactoryBoundRevertsInvalidTarget() public {
+        uint16[2] memory fees = [uint16(10001), type(uint16).max];
+        for (uint256 i; i < fees.length; ++i) {
+            vm.expectRevert(DodoAmmV2Executor__InvalidTarget.selector);
+            executor.swap(
+                1e15,
+                abi.encodePacked(PAIR_FEE_5, ZBTC, POLYMARKET, fees[i]),
                 RECEIVER
             );
         }
@@ -321,8 +337,8 @@ contract DodoAmmV2ExecutorTest is Test, TestUtils, DodoAmmV2Base {
     ///      through the real factory on the fork, with liquidity added, swap at the formula in
     ///      both directions.
     function testSwapOnPairsCreatedByTheFactory() public {
-        DodoAmmV2TestToken tokenA = new DodoAmmV2TestToken("A");
-        DodoAmmV2TestToken tokenB = new DodoAmmV2TestToken("B");
+        ERC20Mock tokenA = new ERC20Mock();
+        ERC20Mock tokenB = new ERC20Mock();
         uint16[3] memory fees = [uint16(1000), 0, 777];
         for (uint256 i; i < fees.length; ++i) {
             address pair = IDodoAmmV2Factory(DODO_FACTORY)
@@ -347,8 +363,8 @@ contract DodoAmmV2ExecutorTest is Test, TestUtils, DodoAmmV2Base {
     /// @dev Anyone can create a pair, so a pair the factory created but nobody funded passes
     ///      the CREATE2 check with reserves (0, 0), and the executor refuses it.
     function testUnfundedPairRevertsInsufficientLiquidity() public {
-        DodoAmmV2TestToken tokenA = new DodoAmmV2TestToken("A");
-        DodoAmmV2TestToken tokenB = new DodoAmmV2TestToken("B");
+        ERC20Mock tokenA = new ERC20Mock();
+        ERC20Mock tokenB = new ERC20Mock();
         address pair = IDodoAmmV2Factory(DODO_FACTORY)
             .createPair(address(tokenA), address(tokenB), 30);
         deal(address(tokenA), pair, 1e18);
