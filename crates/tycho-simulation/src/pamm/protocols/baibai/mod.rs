@@ -21,11 +21,13 @@
 //! `BaibaiEntrypoint` keeps the v1 taker ABI (`quoteToken`, `quoteFor`, `swapExactAmountIn`), so
 //! `tycho-execution`'s `BaibaiExecutor` and `BaibaiFallbackRouter` settle against v2.2 unchanged.
 //!
-//! Every poll reads the `BaibaiEntrypoint` proxy's EIP-1967 implementation slot alongside the
-//! multicall and checks the wiring between `BaibaiEntrypoint`, `PropVaultFactory` and
-//! `KinkedCurvePricer`: an unpinned implementation or rewired deployment ends the feed fatally.
-//! Pairs whose vault is not factory-approved or whose configured pricer differs from the pinned
-//! `KinkedCurvePricer` v1 fail closed and are withheld rather than mispriced.
+//! Every poll reads the `BaibaiEntrypoint` proxy's EIP-1967 implementation slot and each
+//! registered `(vault, base)`'s `_pairs[base]` word 0 (slot 4) alongside the multicall, and checks
+//! the wiring between `BaibaiEntrypoint`, `PropVaultFactory` and `KinkedCurvePricer`: an unpinned
+//! implementation or rewired deployment ends the feed fatally. Pairs whose vault is not
+//! factory-approved, has `_CUSTOM_PRICER` (`0x80`) set in its status byte, or whose configured
+//! pricer differs from the pinned `KinkedCurvePricer` v1 fail closed and are withheld rather than
+//! mispriced.
 //!
 //! # Priority surcharge
 //!
@@ -43,8 +45,9 @@
 //! effective cliff `effCliff = max(word.cliff, pair.minCliffBlocks)`, and a hard expiry
 //! `maxAgeBlocks`. Quotes aged `effCliff..=maxAgeBlocks` add
 //! `ageStepPips + (age - effCliff) * ageSlopePipsPerBlock` pips to the side fee; quotes older than
-//! `maxAgeBlocks` revert (`QuoteExpired`). The feed withdraws vaults whose quote will expire
-//! within the fill margin.
+//! `maxAgeBlocks` revert (`QuoteExpired`). The feed prices each published state at
+//! `read.block_number + 1` (the earliest block a swap can execute) and withdraws vaults whose
+//! quote will expire within the fill margin.
 //!
 //! Reference: <https://docs.baibai.cx/takers/quoting-and-swapping>
 

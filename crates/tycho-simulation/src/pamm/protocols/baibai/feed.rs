@@ -23,7 +23,7 @@ use crate::{
     },
     pamm::protocols::baibai::{
         math::{block_age, unpack_word},
-        reader::{BaibaiReader, BookRead, PairRead, VaultAvailability},
+        reader::{BaibaiReader, BookRead, PairRead, VaultAvailability, STATUS_CUSTOM_PRICER},
         state::{BaibaiState, VaultPairState},
         Deployment, BASE_ATTRIBUTE, BASE_DEPLOYMENT, BASE_FALLBACK_ROUTER, BASE_ROUTER,
         FALLBACK_PROTOCOL_SYSTEM, KINKED_CURVE_PRICER_VERSION, PROTOCOL_SYSTEM, PROTOCOL_TYPE,
@@ -56,9 +56,10 @@ pub struct BaibaiFeed {
 }
 
 /// Builds a [`BaibaiFeed`] from the shared [`BookFeedConfig`] and a Base JSON-RPC URL. Every
-/// steady-state poll sends one JSON-RPC batch at the latest block (one `eth_call` to Multicall3
-/// and one `eth_getStorageAt` for `BaibaiEntrypoint`'s EIP-1967 implementation slot), so a full
-/// node is enough.
+/// steady-state poll sends one JSON-RPC batch at the latest block (one `eth_call` to Multicall3,
+/// one `eth_getStorageAt` for `BaibaiEntrypoint`'s EIP-1967 implementation slot, and one
+/// `eth_getStorageAt` per `(vault, base)` for `PropVaultBase._pairs[base]` status flags), so a
+/// full node is enough.
 pub struct BaibaiFeedBuilder {
     book_config: BookFeedConfig,
     rpc_url: String,
@@ -117,7 +118,7 @@ impl BaibaiFeedBuilder {
     ///
     /// Posters refresh quotes roughly every second and each pair enforces a hard block expiry
     /// (`maxAgeBlocks`, e.g. 24 blocks / ~4.8 s for WETH). The feed polls every second, gives a
-    /// poll 2 s, and withdraws books 5 s after their last refresh.
+    /// poll 2 s, and withdraws books 4 s after their last refresh.
     pub fn default_feed_config() -> HttpFeedConfig {
         HttpFeedConfig {
             poll_interval: Duration::from_secs(1),
@@ -313,16 +314,21 @@ impl BaibaiBookAssembler {
                 return None;
             }
             if v.availability != VaultAvailability::Unlisted {
-                if v.pricer != self.deployment.kinked_curve_pricer ||
+                // `PropVaultBase._prepare` picks the custom pricing path from the `_CUSTOM_PRICER`
+                // flag (`status & 0x80` in `_pairs[base]` slot 0), not from `Pair.pricer`. Check
+                // both the status flag and the configured pricer/version.
+                if (v.pair_status & STATUS_CUSTOM_PRICER) != 0 ||
+                    v.pricer != self.deployment.kinked_curve_pricer ||
                     v.pricer_version != KINKED_CURVE_PRICER_VERSION
                 {
                     warn!(
                         %base,
                         vault = %v.vault,
+                        status = format_args!("{:#04x}", v.pair_status),
                         pricer = %v.pricer,
                         pricer_version = v.pricer_version,
                         block = read.block_number,
-                        "skipping pair with unsupported BaiBai pricer"
+                        "skipping pair with custom or unsupported BaiBai pricer"
                     );
                     return None;
                 }
@@ -339,6 +345,11 @@ impl BaibaiBookAssembler {
             }
         }
 
+        // Swaps quoted from this snapshot execute at `read.block_number + 1` at the earliest
+        // (matching `TychoStreamDecoder`'s convention for block-sensitive states), so pricing at
+        // `execution_block` avoids over-quoting across `effCliff`. The `projected_age` filter below
+        // already includes `FILL_MARGIN_SECS` (10 blocks) on top of `read.block_number`.
+        let execution_block = read.block_number.saturating_add(1);
         let lag_blocks = now
             .saturating_sub(read.timestamp)
             .saturating_mul(BASE_BLOCKS_PER_SEC);
@@ -403,11 +414,11 @@ impl BaibaiBookAssembler {
                 free_quote: v.free_quote,
                 word: v.word,
             };
-            if let Err(error) = vault_state.validated(read.block_number) {
+            if let Err(error) = vault_state.validated(execution_block) {
                 warn!(
                     %base,
                     vault = %v.vault,
-                    block = read.block_number,
+                    block = execution_block,
                     %error,
                     "skipping vault the chain reports malformed"
                 );
@@ -420,10 +431,19 @@ impl BaibaiBookAssembler {
         if live_vaults.is_empty() {
             return None;
         }
+        // Each routed `(base, USDC)` pair is published as its own component matching
+        // `BaibaiRouterV2.swapExactAmountIn(base, ...)` and `BaibaiSwapEncoder`. Note that inside
+        // a `PropVault`, the quote-token account (`free_quote`, `quote_bucket_avail`,
+        // `protocol_fees_owed`) is shared across every pair that vault lists. Today every deployed
+        // v2.2 vault lists a single base, so no two published components share a quote account; if
+        // a vault later lists multiple bases, two base-selling legs through that vault in the same
+        // transaction would share its USDC balance and outflow bucket (modelling shared USDC state
+        // in simulation would require vault-level multi-token components routed via
+        // `BaibaiRouterV2.swapVault`).
         let state = match (BaibaiState {
             base_token: base_token.clone(),
             quote_token: quote_token.clone(),
-            block_number: read.block_number,
+            block_number: execution_block,
             vaults: live_vaults,
         }
         .validated())
@@ -432,7 +452,7 @@ impl BaibaiBookAssembler {
             Err(error) => {
                 warn!(
                     %base,
-                    block = read.block_number,
+                    block = execution_block,
                     %error,
                     "skipping pair the chain reports malformed"
                 );
@@ -465,7 +485,7 @@ mod tests {
                 IMPLEMENTATION_SLOT,
             },
             test_support::{
-                book_config, bytes, mixed_fixture, nvdac, state, token, weth, FakeNode,
+                book_config, bytes, mixed_fixture, nvdac, state_at, token, weth, FakeNode,
             },
             MAX_VAULTS_PER_BASE,
         },
@@ -521,9 +541,88 @@ mod tests {
             assert_eq!(book.component.protocol_system, PROTOCOL_SYSTEM);
             assert_eq!(book.component.static_attributes[BASE_ATTRIBUTE], base);
             assert_eq!(book.component.static_attributes[QUOTE_ATTRIBUTE], quote_token().address);
-            let expected = state(&fixture, pair).unwrap();
+            let expected = state_at(&fixture, pair, fixture.block + 1).unwrap();
             assert!(book.state.eq(&expected), "{:?}", book.state);
         }
+    }
+
+    /// Quotes are priced for `read.block_number + 1`, the earliest block a swap can execute. When
+    /// the word's age crosses `effCliff` between the read block and the next block, the published
+    /// book already includes `age_step_pips` instead of over-quoting by +2 bps.
+    #[tokio::test]
+    async fn books_are_priced_for_next_block_across_age_cliff() {
+        use alloy::primitives::U256;
+        use num_bigint::BigUint;
+
+        use crate::evm::protocol::u256_num::u256_to_biguint;
+
+        let mut node = FakeNode::new();
+        // Keep NVDAc/WETH well inside `maxAgeBlocks` by raising WETH's max_age_blocks for this
+        // test so age = effCliff - 1 (16) clears the 10-block fill margin, then step `node.block`
+        // to `block_stamp + 16` (one block before WETH's `effCliff = 17`).
+        let weth_vault = &mut node.fixture.pairs[0].vaults[0];
+        let word = unpack_word(weth_vault.state.word);
+        let eff_cliff = word
+            .cliff
+            .max(weth_vault.state.config.min_cliff_blocks);
+        weth_vault.state.config.max_age_blocks = eff_cliff + 20;
+        let read_block = u64::from(word.block_stamp) + u64::from(eff_cliff) - 1;
+        node.block = read_block;
+        let fixture = node.fixture.clone();
+
+        let published = books(node, book_config()).await;
+        let weth_id = pair_component_id(PROTOCOL_SYSTEM, &bytes(weth()), &quote_token().address);
+        let book = &published[&weth_id.to_string()];
+
+        let weth_token = token(weth());
+        let amount_in = U256::from(100_000_000_000_000_000u64); // 0.1 WETH
+        let sim_out = book
+            .state
+            .get_amount_out(u256_to_biguint(amount_in), &weth_token, &quote_token())
+            .unwrap()
+            .amount;
+
+        let at_read = state_at(&fixture, &fixture.pairs[0], read_block).unwrap();
+        let out_at_read = at_read
+            .quote_at(amount_in, &weth_token, &quote_token(), read_block, U256::ZERO)
+            .unwrap()
+            .1
+            .amount_out;
+        let out_at_next = at_read
+            .quote_at(amount_in, &weth_token, &quote_token(), read_block + 1, U256::ZERO)
+            .unwrap()
+            .1
+            .amount_out;
+
+        assert!(out_at_next < out_at_read, "expected age cliff step to lower output at read + 1");
+        assert_eq!(sim_out, u256_to_biguint(out_at_next));
+        assert_eq!(
+            book.state
+                .as_any()
+                .downcast_ref::<BaibaiState>()
+                .unwrap()
+                .block_number,
+            read_block + 1
+        );
+        // Verify buy direction too (300 USDC).
+        let usdc_in = BigUint::from(300_000_000u64);
+        let buy_sim = book
+            .state
+            .get_amount_out(usdc_in, &quote_token(), &weth_token)
+            .unwrap()
+            .amount;
+        let buy_next = at_read
+            .quote_at(
+                U256::from(300_000_000u64),
+                &quote_token(),
+                &weth_token,
+                read_block + 1,
+                U256::ZERO,
+            )
+            .unwrap()
+            .1
+            .amount_out;
+        assert_eq!(buy_sim, u256_to_biguint(buy_next));
     }
 
     /// The post-hours fixture carries one live pair (WETH), one paused/expired pair (NVDAc), and
@@ -679,9 +778,12 @@ mod tests {
         }
     }
 
-    /// A pair whose vault uses an unknown pricer or version, or loses factory approval, fails
-    /// closed (is withheld) without breaking other live pairs.
+    /// A pair whose vault sets `_CUSTOM_PRICER`, uses an unknown pricer or version, or loses
+    /// factory approval, fails closed (is withheld) without breaking other live pairs.
     #[rstest]
+    #[case::custom_pricer_flag(|n: &mut FakeNode| {
+        n.fixture.pairs[0].vaults[0].pair_status |= STATUS_CUSTOM_PRICER;
+    })]
     #[case::unknown_pricer(|n: &mut FakeNode| {
         n.fixture.pairs[0].vaults[0].state.config.pricer = Address::repeat_byte(0x88);
     })]
@@ -726,7 +828,8 @@ mod tests {
         assert!(err.is_fatal(), "{err}");
     }
 
-    /// After an upgrade that removes a getter the feed reads, no later poll can succeed.
+    /// After an upgrade that removes a router or factory getter the feed reads, no later poll can
+    /// succeed.
     #[rstest]
     #[case::factory_getter(factoryCall::SELECTOR)]
     #[case::default_pricer_getter(DEFAULT_PRICERCall::SELECTOR)]
@@ -734,10 +837,8 @@ mod tests {
     #[case::vaults_for_getter(vaultsForCall::SELECTOR)]
     #[case::is_factory_vault_getter(isFactoryVaultCall::SELECTOR)]
     #[case::is_approved_vault_getter(isApprovedVaultCall::SELECTOR)]
-    #[case::pair_state_getter(getPairStateCall::SELECTOR)]
-    #[case::surcharge_getter(callerSurchargePipsCall::SELECTOR)]
     #[tokio::test]
-    async fn a_reverting_getter_ends_the_feed(#[case] selector: [u8; 4]) {
+    async fn a_reverting_deployment_getter_ends_the_feed(#[case] selector: [u8; 4]) {
         let mut node = FakeNode::new();
         node.reverting.push(selector);
 
@@ -746,6 +847,45 @@ mod tests {
             .unwrap_err();
 
         assert!(error.is_fatal(), "{error}");
+    }
+
+    /// A reverting per-pair vault getter (for example, a base token whose `balanceOf` reverts
+    /// inside `getPairState`) skips only that pair instead of tearing down the whole feed.
+    #[rstest]
+    #[case::pair_state_getter(getPairStateCall::SELECTOR)]
+    #[case::surcharge_getter(callerSurchargePipsCall::SELECTOR)]
+    #[tokio::test]
+    async fn a_reverting_vault_getter_skips_only_that_pair(#[case] selector: [u8; 4]) {
+        let mut node = FakeNode::new();
+        let weth_vault = node.fixture.pairs[0].vaults[0].vault;
+        node.reverting_vaults
+            .push((weth_vault, selector));
+
+        let books = books(node, book_config()).await;
+
+        assert_eq!(books.len(), 1);
+        let nvdac_id = pair_component_id(PROTOCOL_SYSTEM, &bytes(nvdac()), &quote_token().address);
+        assert!(books.contains_key(&nvdac_id.to_string()));
+    }
+
+    /// On a multi-vault pair, a reverting getter on one registered vault withholds the whole pair
+    /// (fail-closed) without affecting other bases.
+    #[tokio::test]
+    async fn a_reverting_vault_getter_on_one_of_multiple_vaults_skips_whole_pair() {
+        let mut node = FakeNode::new();
+        let mut second_vault = node.fixture.pairs[0].vaults[0].clone();
+        second_vault.vault = Address::repeat_byte(0x44);
+        node.fixture.pairs[0]
+            .vaults
+            .push(second_vault);
+        node.reverting_vaults
+            .push((Address::repeat_byte(0x44), getPairStateCall::SELECTOR));
+
+        let books = books(node, book_config()).await;
+
+        assert_eq!(books.len(), 1);
+        let nvdac_id = pair_component_id(PROTOCOL_SYSTEM, &bytes(nvdac()), &quote_token().address);
+        assert!(books.contains_key(&nvdac_id.to_string()));
     }
 
     #[tokio::test]

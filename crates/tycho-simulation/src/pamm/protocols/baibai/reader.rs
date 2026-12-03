@@ -3,6 +3,8 @@
 //! Each steady-state poll is one JSON-RPC batch sent as one HTTP request at the latest block:
 //! - One `eth_getStorageAt` reading `BaibaiEntrypoint`'s EIP-1967 implementation slot, checked
 //!   against the pinned `BaibaiRouterV2` implementation before any multicall answer is decoded.
+//! - One `eth_getStorageAt` per registered `(base, vault)` reading word 0 of
+//!   `PropVaultBase._pairs[base]` (slot 4) to check the `_CUSTOM_PRICER` status flag (`0x80`).
 //! - One `Multicall3.aggregate3` reading the block number, timestamp, chain id, wiring between
 //!   `BaibaiEntrypoint` and `PropVaultFactory` (`factory`, `quoteToken`, `ROUTER`, `QUOTE_TOKEN`,
 //!   `DEFAULT_PRICER`), the routing table (`routedBases` when auto-discovering, plus `vaultsFor`
@@ -11,13 +13,13 @@
 //!
 //! When the routing table is uncached (first poll) or changes between polls (a base or vault is
 //! registered or deregistered), the reader refreshes the routes and re-runs the single atomic
-//! multicall so every returned snapshot comes from one block.
+//! batch so every returned snapshot comes from one block.
 
 use std::sync::{Arc, RwLock};
 
 use alloy::{
     eips::BlockId,
-    primitives::{b256, Address, Bytes as AlloyBytes, B256, U256},
+    primitives::{b256, keccak256, Address, Bytes as AlloyBytes, B256, U256},
     providers::{
         bindings::IMulticall3::{
             aggregate3Call, getBlockNumberCall, getChainIdCall, getCurrentBlockTimestampCall,
@@ -33,7 +35,7 @@ use alloy::{
     sol_types::SolCall,
 };
 use reqwest::Url;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::{
     pamm::protocols::baibai::{Deployment, MAX_VAULTS_PER_BASE},
@@ -43,6 +45,27 @@ use crate::{
 /// EIP-1967's implementation slot, `keccak256("eip1967.proxy.implementation") - 1`.
 pub(super) const IMPLEMENTATION_SLOT: B256 =
     b256!("360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc");
+
+/// Storage slot of `PropVaultBase._pairs` (`mapping(address base => Pair)`).
+pub(super) const PAIRS_MAPPING_SLOT: u64 = 4;
+
+/// `PropVaultBase._CUSTOM_PRICER` bit (bit 7) in `Pair.status` (bits 168..175 of `_pairs[base]`
+/// word 0). `PropVaultBase._prepare` branches on this flag rather than `Pair.pricer`.
+pub(super) const STATUS_CUSTOM_PRICER: u8 = 0x80;
+
+/// Storage slot of `PropVaultBase._pairs[base]` word 0 (`keccak256(abi.encode(base, 4))`).
+pub(super) fn pair_storage_slot(base: Address) -> B256 {
+    let mut buf = [0u8; 64];
+    buf[12..32].copy_from_slice(base.as_slice());
+    buf[56..64].copy_from_slice(&PAIRS_MAPPING_SLOT.to_be_bytes());
+    keccak256(buf)
+}
+
+/// Extracts `Pair.status` (bits 168..175) from word 0 of `PropVaultBase._pairs[base]`.
+pub(super) fn pair_status_from_word(word: U256) -> u8 {
+    let shifted: U256 = word >> 168usize;
+    (shifted & U256::from(0xFFu8)).to::<u8>()
+}
 
 /// Maximum topology-refresh loops inside a single poll before yielding a transient connection
 /// error to retry on the next poll.
@@ -184,6 +207,7 @@ pub(super) struct VaultPairRead {
     pub vault: Address,
     pub approved: bool,
     pub availability: VaultAvailability,
+    pub pair_status: u8,
     pub pricer: Address,
     pub pricer_version: u16,
     pub b20_registry: Address,
@@ -339,7 +363,7 @@ impl BaibaiReader {
         for &base in &bases {
             calls.push(call(self.deployment.entrypoint, vaultsForCall { base }.abi_encode(), true));
         }
-        let answers = self.aggregate(calls).await?;
+        let (answers, _) = self.aggregate(calls, &[]).await?;
         let (settings_answers, route_answers) = answers.split_at(SETTINGS_CALLS);
         let _ = self.decode_settings(settings_answers)?;
         let mut table = Vec::with_capacity(bases.len());
@@ -354,7 +378,7 @@ impl BaibaiReader {
         let mut calls = Vec::with_capacity(SETTINGS_CALLS + 1);
         calls.extend(self.settings_calls());
         calls.push(call(self.deployment.entrypoint, routedBasesCall {}.abi_encode(), true));
-        let answers = self.aggregate(calls).await?;
+        let (answers, _) = self.aggregate(calls, &[]).await?;
         let (settings_answers, rest) = answers.split_at(SETTINGS_CALLS);
         let _ = self.decode_settings(settings_answers)?;
         let [bases_answer] = rest else {
@@ -363,8 +387,9 @@ impl BaibaiReader {
         setting::<routedBasesCall>(bases_answer, "entrypoint's routedBases")
     }
 
-    /// One atomic multicall verifying settings, topology (`routedBases` / `vaultsFor`), factory
-    /// membership/approval, and every `(base, vault)` state at the latest block.
+    /// One atomic batch verifying settings, topology (`routedBases` / `vaultsFor`), factory
+    /// membership/approval, `_pairs[base]` status flags, and every `(base, vault)` state at the
+    /// latest block.
     async fn read_with_routes(&self, routes: &RouteTable) -> Result<ReadOutcome, FeedError> {
         let auto_discover = self.bases.is_none();
         let vault_pairs: usize = routes
@@ -374,6 +399,7 @@ impl BaibaiReader {
         let mut calls = Vec::with_capacity(
             SETTINGS_CALLS + usize::from(auto_discover) + routes.len() + vault_pairs * VAULT_CALLS,
         );
+        let mut storage_reads = Vec::with_capacity(vault_pairs);
         calls.extend(self.settings_calls());
         if auto_discover {
             calls.push(call(self.deployment.entrypoint, routedBasesCall {}.abi_encode(), true));
@@ -386,12 +412,16 @@ impl BaibaiReader {
             ));
         }
         for (base, vaults) in routes {
+            let slot = pair_storage_slot(*base);
             for &vault in vaults {
                 calls.extend(self.vault_calls(*base, vault));
+                storage_reads.push((vault, slot));
             }
         }
 
-        let answers = self.aggregate(calls).await?;
+        let (answers, status_words) = self
+            .aggregate(calls, &storage_reads)
+            .await?;
         let (settings_answers, rest) = answers.split_at(SETTINGS_CALLS);
         let (block_number, timestamp) = self.decode_settings(settings_answers)?;
 
@@ -428,6 +458,7 @@ impl BaibaiReader {
         }
 
         let mut cursor = state_answers;
+        let mut status_cursor = status_words.as_slice();
         let mut pairs = Vec::with_capacity(routes.len());
         for (base, vaults) in routes {
             if vaults.is_empty() {
@@ -435,17 +466,27 @@ impl BaibaiReader {
                 continue;
             }
             let mut decoded_vaults = Vec::with_capacity(vaults.len());
+            let mut pair_reverted = false;
             for &vault in vaults {
-                if cursor.len() < VAULT_CALLS {
+                if cursor.len() < VAULT_CALLS || status_cursor.is_empty() {
                     return Err(FeedError::Parsing(
                         "BaiBai multicall answered too few vault calls".into(),
                     ));
                 }
                 let (chunk, next) = cursor.split_at(VAULT_CALLS);
                 cursor = next;
-                decoded_vaults.push(decode_vault_pair(*base, vault, chunk)?);
+                let (&status_word, next_status) = status_cursor.split_first().unwrap();
+                status_cursor = next_status;
+                match decode_vault_pair(*base, vault, chunk, status_word)? {
+                    Some(decoded) => decoded_vaults.push(decoded),
+                    // Fail closed for the whole pair when any registered vault's getter reverts,
+                    // without tearing down the feed for other healthy bases.
+                    None => pair_reverted = true,
+                }
             }
-            pairs.push(PairRead { base: *base, vaults: decoded_vaults });
+            if !pair_reverted {
+                pairs.push(PairRead { base: *base, vaults: decoded_vaults });
+            }
         }
 
         Ok(ReadOutcome::Complete(BookRead { block_number, timestamp, pairs }))
@@ -506,9 +547,14 @@ impl BaibaiReader {
     }
 
     /// Sends `calls` in one `aggregate3` at the latest block, batched with a read of
-    /// `BaibaiEntrypoint`'s EIP-1967 implementation slot. Fails fatally when the proxy runs an
-    /// implementation other than its pin before decoding the multicall.
-    async fn aggregate(&self, calls: Vec<Call3>) -> Result<Vec<Call3Result>, FeedError> {
+    /// `BaibaiEntrypoint`'s EIP-1967 implementation slot and any per-`(vault, base)` storage reads
+    /// (`_pairs[base]` word 0). Fails fatally when the proxy runs an implementation other than its
+    /// pin before decoding the multicall or storage answers.
+    async fn aggregate(
+        &self,
+        calls: Vec<Call3>,
+        storage_reads: &[(Address, B256)],
+    ) -> Result<(Vec<Call3Result>, Vec<U256>), FeedError> {
         let expected = calls.len();
         let request = TransactionRequest::default()
             .to(MULTICALL3_ADDRESS)
@@ -527,6 +573,14 @@ impl BaibaiReader {
         let impl_read = batch
             .add_call::<_, U256>("eth_getStorageAt", &(self.deployment.entrypoint, slot, latest))
             .map_err(|e| self.connection_error("implementation slot", e))?;
+        let mut extra_reads = Vec::with_capacity(storage_reads.len());
+        for &(target, storage_slot) in storage_reads {
+            let slot_u256 = U256::from_be_bytes(storage_slot.0);
+            let read = batch
+                .add_call::<_, U256>("eth_getStorageAt", &(target, slot_u256, latest))
+                .map_err(|e| self.connection_error("pair status slot", e))?;
+            extra_reads.push(read);
+        }
         batch
             .send()
             .await
@@ -561,7 +615,14 @@ impl BaibaiReader {
                 answers.len()
             )));
         }
-        Ok(answers)
+        let mut words = Vec::with_capacity(extra_reads.len());
+        for read in extra_reads {
+            words.push(
+                read.await
+                    .map_err(|e| self.connection_error("pair status slot", e))?,
+            );
+        }
+        Ok((answers, words))
     }
 
     /// A transport failure, with the RPC URL removed: it commonly carries a key, and the HTTP
@@ -598,15 +659,14 @@ fn decode_vault_pair(
     base: Address,
     vault: Address,
     answers: &[Call3Result],
-) -> Result<VaultPairRead, FeedError> {
+    status_word: U256,
+) -> Result<Option<VaultPairRead>, FeedError> {
     let [is_factory_ans, is_approved_ans, state_ans, surcharge_ans] = answers else {
         return Err(FeedError::Parsing("BaiBai multicall answered too few vault calls".into()));
     };
     for (getter, answer) in [
         ("factory's isFactoryVault", is_factory_ans),
         ("factory's isApprovedVault", is_approved_ans),
-        ("vault's getPairState", state_ans),
-        ("vault's callerSurchargePips", surcharge_ans),
     ] {
         if !answer.success {
             return Err(deployment_changed(format!(
@@ -621,6 +681,22 @@ fn decode_vault_pair(
         )));
     }
     let approved = decode::<isApprovedVaultCall>(is_approved_ans, "isApprovedVault")?;
+    // Vaults are immutable and deployment wiring is verified above; a reverting per-pair vault
+    // getter (e.g. a base token whose `balanceOf` reverts inside `getPairState`) skips only this
+    // pair instead of tearing down the whole feed.
+    for (getter, answer) in
+        [("vault's getPairState", state_ans), ("vault's callerSurchargePips", surcharge_ans)]
+    {
+        if !answer.success {
+            warn!(
+                %base,
+                %vault,
+                getter,
+                "skipping BaiBai pair after vault getter reverted"
+            );
+            return Ok(None);
+        }
+    }
     let view = decode::<getPairStateCall>(state_ans, "getPairState")?;
     let caller_surcharge_pips =
         decode::<callerSurchargePipsCall>(surcharge_ans, "callerSurchargePips")?;
@@ -636,10 +712,11 @@ fn decode_vault_pair(
         VaultAvailability::Live
     };
 
-    Ok(VaultPairRead {
+    Ok(Some(VaultPairRead {
         vault,
         approved,
         availability,
+        pair_status: pair_status_from_word(status_word),
         pricer: cfg.pricer,
         pricer_version: cfg.pricer_version,
         b20_registry: cfg.b20_registry,
@@ -665,7 +742,7 @@ fn decode_vault_pair(
         free_quote: view.freeQuoteBalance,
         word: view.word,
         quote_data_len: view.quoteData.len(),
-    })
+    }))
 }
 
 fn setting<C: SolCall>(answer: &Call3Result, what: &str) -> Result<C::Return, FeedError> {
@@ -702,4 +779,38 @@ fn to_u64(value: U256, what: &str) -> Result<u64, FeedError> {
 fn decode<C: SolCall>(answer: &Call3Result, what: &str) -> Result<C::Return, FeedError> {
     C::abi_decode_returns(&answer.returnData)
         .map_err(|e| FeedError::Parsing(format!("BaiBai {what}: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy::primitives::{address, uint};
+
+    use super::*;
+
+    #[test]
+    fn pair_storage_slot_and_status_match_on_chain_layout() {
+        let weth = address!("4200000000000000000000000000000000000006");
+        let nvdac = address!("b20000000000000000000078ee7ce2fE4908108C");
+        assert_eq!(
+            pair_storage_slot(weth),
+            b256!("3f674467df582d3de9c81a51d703d3b3f62f0ca41078e222c2b763fb3b660de8")
+        );
+        assert_eq!(
+            pair_storage_slot(nvdac),
+            b256!("2383c32a78a8d2f7ee4137581dae95ca8647f225cf4600851110362dff765396")
+        );
+        // Live Base block 64,740,000 `_pairs[base]` word 0 for WETH (status 0x09) and NVDAc (0x0d).
+        let weth_word =
+            uint!(0x00c800c80018001100000906ae1d9382252493e2139f3a3125e2f7f7380e10ec_U256);
+        let nvdac_word =
+            uint!(0x006400c80294001100000d070e8ab076f3b499dd41acfda9f6d90cd1ad5b6796_U256);
+        assert_eq!(pair_status_from_word(weth_word), 0x09);
+        assert_eq!(pair_status_from_word(nvdac_word), 0x0d);
+        assert_eq!(pair_status_from_word(weth_word) & STATUS_CUSTOM_PRICER, 0);
+        assert_eq!(
+            pair_status_from_word(weth_word | (U256::from(STATUS_CUSTOM_PRICER) << 168)) &
+                STATUS_CUSTOM_PRICER,
+            STATUS_CUSTOM_PRICER
+        );
+    }
 }

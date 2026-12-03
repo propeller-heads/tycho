@@ -37,6 +37,7 @@ BASE_ROUTER = "0xd374c00614f95492D816b5957E3797ce3f0c445C"
 IMPLEMENTATION_SLOT = (
     "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc"
 )
+PAIRS_MAPPING_SLOT = "4"
 PAIR_STATE_SIG = (
     "getPairState(address)"
     "(((address,uint160,uint8,uint32,uint32,uint96,uint16,uint16,uint16,"
@@ -303,6 +304,9 @@ def main() -> None:
         for vault in vaults:
             is_factory = call_bool(block, FACTORY, "isFactoryVault(address)(bool)", vault)
             is_approved = call_bool(block, FACTORY, "isApprovedVault(address)(bool)", vault)
+            pair_slot = cast("index", "address", base, PAIRS_MAPPING_SLOT)
+            pair_word = int(cast("storage", "--block", str(block), vault, pair_slot), 16)
+            pair_status = (pair_word >> 168) & 0xFF
             surcharge = call_ints(
                 block,
                 vault,
@@ -323,6 +327,7 @@ def main() -> None:
                     "vault": vault,
                     "is_factory_vault": is_factory,
                     "is_approved_vault": is_approved,
+                    "pair_status": pair_status,
                     "caller_surcharge_pips": surcharge,
                     "max_in_sell": str(max_sell),
                     "max_in_buy": str(max_buy),

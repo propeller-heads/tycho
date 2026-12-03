@@ -168,9 +168,11 @@ for any protocol indexed by Tycho.
   Metric polls the venue's API; BaiBai reads its v2.2 `PropVault` state over JSON-RPC (one
   steady-state batch per poll: a Multicall3 call verifying `BaibaiRouterV2` / `PropVaultFactory`
   wiring and routes plus each vault's `getPairState` and `callerSurchargePips`, beside
-  `BaibaiEntrypoint`'s EIP-1967 implementation slot checked against its pin) and prices swaps with
-  `KinkedCurvePricer` v1's exact arithmetic (failing closed on unknown pricers or unapproved
-  vaults), for Tycho's Base router unless `BaibaiFeedBuilder::taker` sets another. BaiBai has no
+  `BaibaiEntrypoint`'s EIP-1967 implementation slot checked against its pin and each
+  `(vault, base)`'s `_pairs[base]` slot-4 status byte checked for `_CUSTOM_PRICER`) and prices
+  swaps at `read.block_number + 1` with `KinkedCurvePricer` v1's exact arithmetic (failing closed
+  per pair on custom/unknown pricers, reverting vault getters, or unapproved vaults), for Tycho's
+  Base router unless `BaibaiFeedBuilder::taker` sets another. BaiBai has no
   venue API, so instead of the per-provider `client.rs`/`source.rs`/`models.rs` split it has
   `reader.rs` (the batch read and its decoding), `math.rs` (`PropVaultMath` / `KinkedCurvePricer`
   arithmetic) and `feed.rs` (the feed, its builder and the book assembly), beside `state.rs`; its

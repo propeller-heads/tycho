@@ -25,8 +25,9 @@ use crate::{
     pamm::protocols::baibai::{
         reader::{
             callerSurchargePipsCall, factoryCall, getPairStateCall, isApprovedVaultCall,
-            isFactoryVaultCall, quoteTokenCall, routedBasesCall, vaultsForCall, DEFAULT_PRICERCall,
-            PairStateView, QUOTE_TOKENCall, ROUTERCall, TokenState, IMPLEMENTATION_SLOT,
+            isFactoryVaultCall, pair_storage_slot, quoteTokenCall, routedBasesCall, vaultsForCall,
+            DEFAULT_PRICERCall, PairStateView, QUOTE_TOKENCall, ROUTERCall, TokenState,
+            IMPLEMENTATION_SLOT, STATUS_CUSTOM_PRICER,
         },
         state::{BaibaiState, VaultPairState},
         Deployment, BASE_DEPLOYMENT, BASE_ROUTER, KINKED_CURVE_PRICER_VERSION,
@@ -45,7 +46,6 @@ const RECORDINGS: [&str; 2] =
 const BASE_WETH: Address = address!("4200000000000000000000000000000000000006");
 const BASE_NVDAC: Address = address!("b20000000000000000000078ee7ce2fE4908108C");
 const BASE_CNGN: Address = address!("46C85152bFe9f96829aA94755D9f915F9B10EF5F");
-const BASE_CBBTC: Address = address!("cbB7C0000aB88B473b1f5aFd9ef808440eed33Bf");
 
 fn de_i128<'de, D: Deserializer<'de>>(d: D) -> Result<i128, D::Error> {
     let s = String::deserialize(d)?;
@@ -86,6 +86,7 @@ pub(super) struct FixtureVault {
     pub vault: Address,
     pub is_factory_vault: bool,
     pub is_approved_vault: bool,
+    pub pair_status: u8,
     pub caller_surcharge_pips: u32,
     pub max_in_sell: U256,
     pub max_in_buy: U256,
@@ -206,7 +207,6 @@ pub(super) fn token(address: Address) -> Token {
         a if a == BASE_WETH => ("WETH", 18),
         a if a == BASE_NVDAC => ("NVDAc", 8),
         a if a == BASE_CNGN => ("cNGN", 6),
-        a if a == BASE_CBBTC => ("cbBTC", 8),
         a if a == BASE_DEPLOYMENT.quote => ("USDC", 6),
         _ => ("TKN", 18),
     };
@@ -215,22 +215,32 @@ pub(super) fn token(address: Address) -> Token {
 
 /// The recorded deployment's Base tokens, with no TVL floor.
 pub(super) fn book_config() -> BookFeedConfig {
-    let tokens: HashMap<Bytes, Token> =
-        [BASE_WETH, BASE_NVDAC, BASE_CNGN, BASE_CBBTC, BASE_DEPLOYMENT.quote]
-            .into_iter()
-            .map(|address| (bytes(address), token(address)))
-            .collect();
+    let tokens: HashMap<Bytes, Token> = [BASE_WETH, BASE_NVDAC, BASE_CNGN, BASE_DEPLOYMENT.quote]
+        .into_iter()
+        .map(|address| (bytes(address), token(address)))
+        .collect();
     BookFeedConfig { chain: Chain::Base, tokens: Arc::new(tokens), min_tvl_usd: 0.0 }
 }
 
 /// Builds the live [`BaibaiState`] for `pair` at `fixture.block`, or `None` if no vault is live
 /// and valid (matching the assembler's filtering of paused/expired/unquoted pairs).
 pub(super) fn state(fixture: &Fixture, pair: &FixturePair) -> Option<BaibaiState> {
+    state_at(fixture, pair, fixture.block)
+}
+
+/// Builds the live [`BaibaiState`] for `pair` priced at `block_number`, or `None` if no vault is
+/// live and valid.
+pub(super) fn state_at(
+    fixture: &Fixture,
+    pair: &FixturePair,
+    block_number: u64,
+) -> Option<BaibaiState> {
     let mut vaults = Vec::new();
     for v in &pair.vaults {
         let cfg = &v.state.config;
         if !v.is_factory_vault ||
             !v.is_approved_vault ||
+            (v.pair_status & STATUS_CUSTOM_PRICER) != 0 ||
             !cfg.listed ||
             cfg.paused ||
             v.state.b20_paused ||
@@ -267,7 +277,7 @@ pub(super) fn state(fixture: &Fixture, pair: &FixturePair) -> Option<BaibaiState
             free_quote: v.state.free_quote_balance,
             word: v.state.word,
         };
-        if vs.validated(fixture.block).is_ok() {
+        if vs.validated(block_number).is_ok() {
             vaults.push(vs);
         }
     }
@@ -277,7 +287,7 @@ pub(super) fn state(fixture: &Fixture, pair: &FixturePair) -> Option<BaibaiState
     BaibaiState {
         base_token: token(pair.base),
         quote_token: token(fixture.quote),
-        block_number: fixture.block,
+        block_number,
         vaults,
     }
     .validated()
@@ -306,6 +316,7 @@ pub(super) struct FakeNode {
     pub entrypoint_factory: Address,
     pub factory_default_pricer: Address,
     pub reverting: Vec<[u8; 4]>,
+    pub reverting_vaults: Vec<(Address, [u8; 4])>,
     pub storage_fails: bool,
 }
 
@@ -324,6 +335,7 @@ impl FakeNode {
             entrypoint_factory: BASE_DEPLOYMENT.factory,
             factory_default_pricer: BASE_DEPLOYMENT.kinked_curve_pricer,
             reverting: Vec::new(),
+            reverting_vaults: Vec::new(),
             storage_fails: false,
             fixture,
         }
@@ -364,23 +376,44 @@ impl FakeNode {
     fn answer_storage(&self, request: &serde_json::Value) -> serde_json::Value {
         let params = &request["params"];
         assert_eq!(params[2], "latest", "a read asks for the latest block");
-        let slot: U256 = serde_json::from_value(params[1].clone()).unwrap();
-        assert_eq!(
-            slot,
-            U256::from_be_bytes(IMPLEMENTATION_SLOT.0),
-            "only the EIP-1967 implementation slot"
-        );
         if self.storage_fails {
             let error = serde_json::json!({ "code": -32000, "message": "header not found" });
             return serde_json::json!({ "jsonrpc": "2.0", "id": request["id"], "error": error });
         }
-        let proxy: Address = serde_json::from_value(params[0].clone()).unwrap();
-        let implementation = if proxy == BASE_DEPLOYMENT.entrypoint {
-            self.entrypoint_implementation
-        } else {
-            Address::ZERO
-        };
-        serde_json::json!({ "jsonrpc": "2.0", "id": request["id"], "result": implementation.into_word() })
+        let target: Address = serde_json::from_value(params[0].clone()).unwrap();
+        let slot: U256 = serde_json::from_value(params[1].clone()).unwrap();
+        let slot_b256 = B256::from(slot);
+        if slot_b256 == IMPLEMENTATION_SLOT {
+            let implementation = if target == BASE_DEPLOYMENT.entrypoint {
+                self.entrypoint_implementation
+            } else {
+                Address::ZERO
+            };
+            return serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": request["id"],
+                "result": implementation.into_word()
+            });
+        }
+        for pair in &self.fixture.pairs {
+            if slot_b256 == pair_storage_slot(pair.base) {
+                if let Some(fv) = pair
+                    .vaults
+                    .iter()
+                    .find(|v| v.vault == target)
+                {
+                    let word = U256::from_be_slice(fv.state.config.quote_store.as_slice()) |
+                        (U256::from(fv.state.config.ref_epoch) << 160) |
+                        (U256::from(fv.pair_status) << 168);
+                    return serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": request["id"],
+                        "result": B256::from(word)
+                    });
+                }
+            }
+        }
+        panic!("the fake node does not serve storage slot {slot_b256} on {target}");
     }
 
     fn answer_call(&self, request: &serde_json::Value) -> serde_json::Value {
@@ -436,7 +469,11 @@ impl FakeNode {
         let Ok(selector) = <[u8; 4]>::try_from(&data[..4]) else {
             panic!("a call to {target} carries no selector");
         };
-        if target != MULTICALL3_ADDRESS && self.reverting.contains(&selector) {
+        if target != MULTICALL3_ADDRESS &&
+            (self.reverting.contains(&selector) ||
+                self.reverting_vaults
+                    .contains(&(target, selector)))
+        {
             return None;
         }
         let answer = match (target, selector) {
