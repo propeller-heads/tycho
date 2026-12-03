@@ -38,7 +38,6 @@ use crate::encoding::{
 /// but the transaction reverts on chain instead of filling at another amount.
 #[derive(Clone)]
 pub struct Aqua0SwapEncoder {
-    executor_address: Bytes,
     v4: UniswapV4SwapEncoder,
     runtime_handle: Handle,
     #[expect(
@@ -54,9 +53,9 @@ impl SwapEncoder for Aqua0SwapEncoder {
         chain: Chain,
         config: Option<HashMap<String, String>>,
     ) -> Result<Self, EncodingError> {
-        let v4 = UniswapV4SwapEncoder::new(executor_address.clone(), chain, config)?;
+        let v4 = UniswapV4SwapEncoder::new(executor_address, chain, config)?;
         let (runtime_handle, runtime) = create_encoding_runtime()?;
-        Ok(Self { executor_address, v4, runtime_handle, runtime })
+        Ok(Self { v4, runtime_handle, runtime })
     }
 
     fn encode_swap(
@@ -66,7 +65,7 @@ impl SwapEncoder for Aqua0SwapEncoder {
     ) -> Result<Vec<u8>, EncodingError> {
         // Only what this swap shows is checked here; the route-level rules are in the doc comment.
         if encoding_context.group_token_in != swap.token_in().address {
-            return Err(EncodingError::FatalError(
+            return Err(EncodingError::InvalidInput(
                 "Aqua0 must be the first swap because its JIT authorization binds exact input"
                     .into(),
             ));
@@ -173,7 +172,7 @@ impl SwapEncoder for Aqua0SwapEncoder {
     }
 
     fn executor_address(&self) -> &Bytes {
-        &self.executor_address
+        self.v4.executor_address()
     }
 
     fn blocks_on_quote(&self) -> bool {
@@ -239,12 +238,37 @@ mod tests {
     /// The quote requests a mock state received, one per request.
     type Quotes = Arc<std::sync::Mutex<Vec<Option<Bytes>>>>;
 
-    /// A first-hop WETH -> USDC swap on a V4 pool with a hook, and the encoder for it.
+    /// A first-hop WETH -> USDC swap of 1,000 on a V4 pool with a hook, and the encoder for it.
     fn fixture(
         static_attributes: HashMap<String, Bytes>,
         level_amount_out: Option<BigUint>,
         deadline: u64,
         user_data: Option<&str>,
+    ) -> (Swap, EncodingContext, Aqua0SwapEncoder, Quotes) {
+        build_fixture(
+            static_attributes,
+            level_amount_out,
+            deadline,
+            user_data,
+            BigUint::from(1_000u32),
+        )
+    }
+
+    /// As [`fixture`], with a signed quote for `quote_amount_in`.
+    fn fixture_with_quote(
+        static_attributes: HashMap<String, Bytes>,
+        level_amount_out: Option<BigUint>,
+        quote_amount_in: BigUint,
+    ) -> (Swap, EncodingContext, Aqua0SwapEncoder, Quotes) {
+        build_fixture(static_attributes, level_amount_out, u64::MAX, None, quote_amount_in)
+    }
+
+    fn build_fixture(
+        static_attributes: HashMap<String, Bytes>,
+        level_amount_out: Option<BigUint>,
+        deadline: u64,
+        user_data: Option<&str>,
+        quote_amount_in: BigUint,
     ) -> (Swap, EncodingContext, Aqua0SwapEncoder, Quotes) {
         let token_in = Bytes::from("0x4200000000000000000000000000000000000006");
         let token_out = Bytes::from("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
@@ -254,7 +278,7 @@ mod tests {
             ..Default::default()
         };
         let state = MockRFQState {
-            quote_amount_in: Some(BigUint::from(1_000u32)),
+            quote_amount_in: Some(quote_amount_in),
             quote_amount_out: BigUint::from(2_000u32),
             quote_data: quote_data(Bytes::from("0xdeadbeef"), deadline),
             level_amount_out,
@@ -377,58 +401,17 @@ mod tests {
 
     #[test]
     fn forwards_backend_hook_data_through_the_existing_v4_encoding() {
-        let token_in = Bytes::from("0x4200000000000000000000000000000000000006");
-        let token_out = Bytes::from("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
-        let hook = Bytes::from("0xACaF2945890AB6caea62bDa459d1922532A500C8");
-        let hook_data = Bytes::from("0xdeadbeef");
-        let mut static_attributes = HashMap::new();
-        static_attributes
-            .insert("key_lp_fee".into(), Bytes::from(BigInt::from(3000).to_signed_bytes_be()));
-        static_attributes
-            .insert("tick_spacing".into(), Bytes::from(BigInt::from(60).to_signed_bytes_be()));
-        static_attributes.insert("hooks".into(), hook.clone());
-        let component = ProtocolComponent {
-            protocol_system: "rfq:aqua0".into(),
-            static_attributes,
-            ..Default::default()
-        };
-        let amount_in = BigUint::from(1_000u32);
-        let state = MockRFQState {
-            quote_amount_in: Some(amount_in.clone()),
-            quote_amount_out: BigUint::from(2_000u32),
-            quote_data: quote_data(hook_data.clone(), u64::MAX),
-            level_amount_out: Some(BigUint::from(2_000u32)),
-            delay: Default::default(),
-            received_origins: Default::default(),
-        };
-        let swap = Swap::new(
-            component,
-            default_token(token_in.clone()),
-            default_token(token_out.clone()),
-            BigUint::ZERO,
-        )
-        .with_protocol_state(Arc::new(state))
-        .with_estimated_amount_in(amount_in);
-        let context = EncodingContext {
-            router_address: Some(Bytes::from("0x9bA632d83e9eF57571256Cf4cc951b8aF1158e9C")),
-            group_token_in: token_in,
-            group_token_out: token_out,
-            origin: None,
-        };
-        let encoder = Aqua0SwapEncoder::new(
-            Bytes::from("0x78db9684220541601E9215bB16b219e5DF6cF0fb"),
-            Chain::Base,
-            None,
-        )
-        .unwrap();
+        let (swap, context, encoder, _) =
+            fixture(pool_attributes(), Some(BigUint::from(2_000u32)), u64::MAX, None);
         let encoded = encoder
             .encode_swap(&swap, &context)
             .unwrap();
 
         // The packed V4 pool tail is hook address | uint16 hookData length | hookData.
+        let hook_data = Bytes::from("0xdeadbeef");
         assert!(encoded.ends_with(
             &[
-                hook.as_ref(),
+                pool_attributes()["hooks"].as_ref(),
                 &u16::try_from(hook_data.len())
                     .unwrap()
                     .to_be_bytes(),
@@ -440,44 +423,10 @@ mod tests {
 
     #[test]
     fn refuses_a_hook_that_is_not_an_address_before_requesting_a_quote() {
-        let token_in = Bytes::from("0x4200000000000000000000000000000000000006");
-        let token_out = Bytes::from("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
-        let mut static_attributes = HashMap::new();
-        static_attributes.insert("hooks".into(), Bytes::from("0x1234"));
-        let component = ProtocolComponent {
-            protocol_system: "rfq:aqua0".into(),
-            static_attributes,
-            ..Default::default()
-        };
-        let state = MockRFQState {
-            quote_amount_in: Some(BigUint::from(1_000u32)),
-            quote_amount_out: BigUint::from(2_000u32),
-            quote_data: quote_data(Bytes::from("0xdeadbeef"), u64::MAX),
-            level_amount_out: Some(BigUint::from(2_000u32)),
-            delay: Default::default(),
-            received_origins: Default::default(),
-        };
-        let quotes = Arc::clone(&state.received_origins);
-        let swap = Swap::new(
-            component,
-            default_token(token_in.clone()),
-            default_token(token_out.clone()),
-            BigUint::ZERO,
-        )
-        .with_protocol_state(Arc::new(state))
-        .with_estimated_amount_in(BigUint::from(1_000u32));
-        let context = EncodingContext {
-            router_address: Some(Bytes::from("0x9bA632d83e9eF57571256Cf4cc951b8aF1158e9C")),
-            group_token_in: token_in,
-            group_token_out: token_out,
-            origin: None,
-        };
-        let encoder = Aqua0SwapEncoder::new(
-            Bytes::from("0x78db9684220541601E9215bB16b219e5DF6cF0fb"),
-            Chain::Base,
-            None,
-        )
-        .unwrap();
+        let mut attributes = pool_attributes();
+        attributes.insert("hooks".into(), Bytes::from("0x1234"));
+        let (swap, context, encoder, quotes) =
+            fixture(attributes, Some(BigUint::from(2_000u32)), u64::MAX, None);
         assert!(encoder
             .encode_swap(&swap, &context)
             .unwrap_err()
@@ -486,8 +435,27 @@ mod tests {
         assert!(quotes.lock().unwrap().is_empty(), "no quote was requested");
     }
 
+    /// A signed quote for another input than the swap's is refused, even when its output passes
+    /// the price-level check.
     #[test]
-    fn rejects_a_dynamic_later_hop() {
+    fn refuses_a_signed_quote_for_another_amount() {
+        let (swap, context, encoder, _) = fixture_with_quote(
+            pool_attributes(),
+            Some(BigUint::from(2_000u32)),
+            BigUint::from(999u32),
+        );
+        let error = encoder
+            .encode_swap(&swap, &context)
+            .unwrap_err();
+        assert!(
+            matches!(error, EncodingError::FatalError(ref message)
+                if message.contains("does not match the encoded swap")),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn refuses_a_swap_that_is_not_first_in_its_group() {
         let token_in = Bytes::from("0x4200000000000000000000000000000000000006");
         let token_out = Bytes::from("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
         let swap = Swap::new(
@@ -508,10 +476,9 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(encoder
-            .encode_swap(&swap, &context)
-            .unwrap_err()
-            .to_string()
-            .contains("first swap"));
+        assert!(matches!(
+            encoder.encode_swap(&swap, &context),
+            Err(EncodingError::InvalidInput(message)) if message.contains("first swap")
+        ));
     }
 }

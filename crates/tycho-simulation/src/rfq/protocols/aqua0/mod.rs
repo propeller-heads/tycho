@@ -9,8 +9,6 @@ pub mod revert;
 mod source;
 pub mod state;
 
-pub use client::AQUA0_API_URL;
-
 /// Protocol system stamped on every component this integration emits. tycho-execution resolves
 /// the Aqua0 encoder by this string.
 pub const PROTOCOL_SYSTEM: &str = "rfq:aqua0";

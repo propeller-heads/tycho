@@ -3,7 +3,7 @@
 use alloy::{
     primitives::{Address, Bytes, FixedBytes},
     sol,
-    sol_types::{sol_data, SolError, SolInterface, SolType},
+    sol_types::{sol_data, Revert, SolError, SolInterface, SolType},
 };
 
 sol! {
@@ -54,8 +54,6 @@ sol! {
 
 pub use Aqua0Hook::Aqua0HookErrors;
 
-/// `Error(string)`. The V4 executor puts the pool manager's raw revert bytes in its string.
-const ERROR_STRING: [u8; 4] = [0x08, 0xc3, 0x79, 0xa0];
 /// The hook's `beforeSwap` selector, as `WrappedError` names it.
 pub const BEFORE_SWAP: [u8; 4] = [0x57, 0x5e, 0x24, 0xb4];
 /// The hook's `afterSwap` selector, as `WrappedError` names it.
@@ -90,8 +88,9 @@ pub fn decode_revert(data: &[u8], hook: Address) -> Aqua0Revert {
     let mut from_hook = false;
     let mut last_was_string = false;
     for _ in 0..MAX_LAYERS {
-        if current.starts_with(&ERROR_STRING) {
-            // The string holds raw bytes, so read it as `bytes`, which is encoded the same way.
+        if current.starts_with(&Revert::SELECTOR) {
+            // The V4 executor puts the pool manager's raw revert bytes in an `Error(string)`, so
+            // read the string as `bytes`, which is encoded the same way.
             let Ok((inner,)) = <(sol_data::Bytes,)>::abi_decode_params(&current[4..]) else {
                 break;
             };
@@ -137,7 +136,9 @@ fn shared(error: &Aqua0HookErrors) -> bool {
             E::ECDSAInvalidSignatureS(_) |
             E::InvalidSignature(_) |
             E::NotPoolManager(_) |
-            E::InvalidTick(_)
+            E::InvalidTick(_) |
+            E::ZeroAmount(_) |
+            E::ZeroAddress(_)
     )
 }
 
@@ -199,24 +200,10 @@ impl Aqua0Revert {
     /// Aqua0's.
     pub fn name(&self) -> Option<&'static str> {
         match self {
-            Self::Hook { error, .. } => Some(error_name(error)),
+            Self::Hook { error, .. } => Aqua0HookErrors::name_by_selector(error.selector()),
             Self::Reason { .. } | Self::Other { .. } => None,
         }
     }
-}
-
-fn error_name(error: &Aqua0HookErrors) -> &'static str {
-    let selector = error.selector();
-    Aqua0HookErrors::SELECTORS
-        .iter()
-        .position(|known| *known == selector)
-        .and_then(|index| {
-            Aqua0HookErrors::SIGNATURES
-                .get(index)
-                .copied()
-        })
-        .and_then(|signature| signature.split('(').next())
-        .unwrap_or("unknown")
 }
 
 #[cfg(test)]
@@ -331,33 +318,9 @@ mod tests {
             details: hex!("a9e35b2f").to_vec().into(),
         }
         .abi_encode();
-        let mut outer = ERROR_STRING.to_vec();
+        let mut outer = Revert::SELECTOR.to_vec();
         outer.extend(<(sol_data::Bytes,)>::abi_encode_params(&(Bytes::from(wrapped),)));
         outer
-    }
-
-    #[test]
-    fn names_the_bare_hook_error() {
-        let decoded = decode_revert(&POSITION_NOT_ON_OUTPUT_SIDE, HOOK);
-        assert_eq!(decoded, Aqua0Revert::Hook { callback: FixedBytes::ZERO, error: expected() });
-        assert_eq!(decoded.name(), Some("PositionNotOnOutputSide"));
-    }
-
-    #[test]
-    fn looks_through_error_string_and_wrapped_error() {
-        let decoded = decode_revert(&wrap(BEFORE_SWAP, &POSITION_NOT_ON_OUTPUT_SIDE), HOOK);
-        assert_eq!(decoded, Aqua0Revert::Hook { callback: BEFORE_SWAP.into(), error: expected() });
-        assert!(decoded.cause().contains("pool moved"));
-    }
-
-    #[test]
-    fn decodes_the_full_router_revert() {
-        let data = hex::decode(ROUTER_POSITION_NOT_ON_OUTPUT_SIDE).unwrap();
-        assert_eq!(data, wrap(BEFORE_SWAP, &POSITION_NOT_ON_OUTPUT_SIDE));
-        assert_eq!(
-            decode_revert(&data, HOOK),
-            Aqua0Revert::Hook { callback: BEFORE_SWAP.into(), error: expected() }
-        );
     }
 
     #[test]
@@ -507,6 +470,11 @@ mod tests {
 
     #[test]
     fn every_error_round_trips() {
+        assert_eq!(
+            hex::decode(ROUTER_POSITION_NOT_ON_OUTPUT_SIDE).unwrap(),
+            wrap(BEFORE_SWAP, &POSITION_NOT_ON_OUTPUT_SIDE),
+            "wrap builds what the router returns"
+        );
         let errors = every_error();
         assert_eq!(errors.len(), Aqua0HookErrors::SELECTORS.len(), "one test value per error");
         for (name, selector, error) in errors {
@@ -567,11 +535,14 @@ mod tests {
     }
 
     /// The router's own pause, reentrancy guard and token transfers raise the same OpenZeppelin
-    /// errors; bare, they are the router's.
+    /// errors, and other protocols in a route raise `ZeroAmount` and `ZeroAddress`; bare, none of
+    /// them is Aqua0's.
     #[rstest]
     #[case::paused(H::EnforcedPause {}.abi_encode())]
     #[case::reentered(H::ReentrancyGuardReentrantCall {}.abi_encode())]
     #[case::transfer_failed(H::SafeERC20FailedOperation { token: LP }.abi_encode())]
+    #[case::zero_amount(H::ZeroAmount {}.abi_encode())]
+    #[case::zero_address(H::ZeroAddress {}.abi_encode())]
     fn a_bare_shared_error_is_not_aqua0s(#[case] data: Vec<u8>) {
         let decoded = decode_revert(&data, HOOK);
         assert_eq!(decoded, Aqua0Revert::Other { data: data.into() });
@@ -583,7 +554,7 @@ mod tests {
     fn a_reason_string_comes_back_as_text() {
         let reason = "ERC20: transfer amount exceeds balance";
         let token_revert = [
-            ERROR_STRING.as_slice(),
+            Revert::SELECTOR.as_slice(),
             &<(sol_data::String,)>::abi_encode_params(&(reason.to_string(),)),
         ]
         .concat();
@@ -601,6 +572,10 @@ mod tests {
 
     /// Real router reverts decode to the hook error inside, from `beforeSwap`.
     #[rstest]
+    #[case::moved_past_the_quoted_range(
+        &hex::decode(ROUTER_POSITION_NOT_ON_OUTPUT_SIDE).unwrap(),
+        expected()
+    )]
     #[case::same_direction_after_a_fill_it_was_not_priced_past(
         ROUTER_RANGE_NOT_SINGLE_SIDED,
         Aqua0HookErrors::RangeNotSingleSided(H::RangeNotSingleSided { lp: LP, position: 0 })

@@ -41,10 +41,17 @@ const STATE_CONCURRENCY: usize = 4;
 /// V4's largest static LP fee. A pool key fee above it is the dynamic-fee flag or invalid.
 const MAX_LP_FEE: u32 = 1_000_000;
 
+/// The market list and when it was read.
+type MarketList = Option<(Instant, Vec<Aqua0Market>)>;
+
+/// V4's largest tick spacing, `TickMath.MAX_TICK_SPACING` (`type(int16).max`).
+const MAX_TICK_SPACING: i32 = 32_767;
+
 /// Fetches every Aqua0 market on the chain once per poll: the market list on its own slower
 /// cadence, then each listed pool's state. Markets the backend stops listing, or that cannot be
-/// quoted right now, are left out of the snapshot, which removes them.
-#[derive(derive_more::Debug)]
+/// quoted right now, are left out of the snapshot, which removes them. A clone shares the client,
+/// the market list and its backoff.
+#[derive(Clone, derive_more::Debug)]
 pub struct Aqua0BookSource {
     pub(crate) client: Arc<Aqua0Client>,
     pub(crate) book_config: BookFeedConfig,
@@ -56,10 +63,10 @@ pub struct Aqua0BookSource {
     pub(crate) sample_sizes: Arc<HashMap<Bytes, Vec<BigUint>>>,
     pub(crate) markets_refresh: Duration,
     #[debug(skip)]
-    pub(crate) markets: Mutex<Option<(Instant, Vec<Aqua0Market>)>>,
+    pub(crate) markets: Arc<Mutex<MarketList>>,
     /// Failed market list reads in a row, and when the next read may go out.
     #[debug(skip)]
-    markets_retry: Mutex<(u32, Option<Instant>)>,
+    markets_retry: Arc<Mutex<(u32, Option<Instant>)>>,
 }
 
 impl Aqua0BookSource {
@@ -76,12 +83,12 @@ impl Aqua0BookSource {
             usd_quote_tokens,
             sample_sizes,
             markets_refresh,
-            markets: Mutex::new(None),
-            markets_retry: Mutex::new((0, None)),
+            markets: Arc::default(),
+            markets_retry: Arc::default(),
         }
     }
 
-    fn cached_markets(&self) -> Option<(Instant, Vec<Aqua0Market>)> {
+    fn cached_markets(&self) -> MarketList {
         self.markets
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -234,33 +241,39 @@ impl HttpSource for Aqua0BookSource {
 
         let now = unix_now().map_err(|error| FeedError::Fatal(error.to_string()))?;
         let mut books = Books::new();
-        // Markets with nothing to fill answer `NoLiquidity`; they neither count as failed nor
-        // keep a poll where every other market failed from counting as failed.
+        // Markets with nothing to fill neither count as failed nor keep a poll where every other
+        // market failed from counting as failed.
         let mut answered = 0;
         let mut failed = 0;
         for (market, token0, token1, answer) in answers {
-            if !matches!(answer, Ok(StateAnswer::NoLiquidity)) {
-                answered += 1;
-            }
-            match answer {
-                Ok(StateAnswer::Quotable(state)) => {
-                    let component_id = state.component_id.clone();
-                    let clears = self.clears_min_tvl(&state, &token0, &token1, &component_id);
-                    match book(&self.client, &market, *state, &token0, &token1, now) {
-                        Ok(book) if clears => books.insert(book),
-                        Ok(_) => {}
-                        Err(why) => {
-                            failed += 1;
-                            warn!(pool = %market.pool_id, %why, "skipping Aqua0 pool");
-                        }
-                    }
-                }
+            let state = match answer {
+                Ok(StateAnswer::Quotable(state)) => state,
                 Ok(StateAnswer::NoLiquidity) => {
-                    debug!(pool = %market.pool_id, "Aqua0 pool has no quotable liquidity")
+                    debug!(pool = %market.pool_id, "Aqua0 pool has no quotable liquidity");
+                    continue;
                 }
                 Err(error) => {
+                    answered += 1;
                     failed += 1;
                     warn!(pool = %market.pool_id, %error, "Aqua0 pool state unavailable");
+                    continue;
+                }
+            };
+            let clears = self.clears_min_tvl(&state, &token0, &token1, &state.component_id);
+            match book(&self.client, &market, *state, &token0, &token1, now) {
+                Ok(Some(book)) => {
+                    answered += 1;
+                    if clears {
+                        books.insert(book);
+                    }
+                }
+                Ok(None) => {
+                    debug!(pool = %market.pool_id, "Aqua0 pool has no fully backed level")
+                }
+                Err(why) => {
+                    answered += 1;
+                    failed += 1;
+                    warn!(pool = %market.pool_id, %why, "skipping Aqua0 pool");
                 }
             }
         }
@@ -337,7 +350,8 @@ pub fn v4_pool_id(
 }
 
 /// The book for one pool, after checking that `/state` describes exactly the listed market and
-/// that its pool key hashes to the listed pool id, so the fill goes to that pool and hook.
+/// that its pool key hashes to the listed pool id, so the fill goes to that pool and hook. `None`
+/// when no level is fully backed in either direction.
 fn book(
     client: &Arc<Aqua0Client>,
     market: &Aqua0Market,
@@ -345,7 +359,7 @@ fn book(
     token0: &Token,
     token1: &Token,
     now: u64,
-) -> Result<Book, String> {
+) -> Result<Option<Book>, String> {
     if state.schema_version != "aqua0-rfq-state-v1" ||
         state.protocol_system != PROTOCOL_SYSTEM ||
         state.protocol_type_name != PROTOCOL_TYPE
@@ -377,8 +391,11 @@ fn book(
     let hooks = address(&state.hooks)?;
     let pool_manager = address(&state.pool_manager)?;
     // A dynamic-fee pool (fee flag 0x800000) has no fee to report, and Aqua0 lists none.
-    if state.fee > MAX_LP_FEE || !(1..=0x7F_FFFF).contains(&state.tick_spacing) {
-        return Err("dynamic or out-of-range fee, or tickSpacing out of range".into());
+    if state.fee > MAX_LP_FEE {
+        return Err(format!("fee {} is the dynamic-fee flag or out of range", state.fee));
+    }
+    if !(1..=MAX_TICK_SPACING).contains(&state.tick_spacing) {
+        return Err(format!("tickSpacing {} is out of range", state.tick_spacing));
     }
     let pool_id = Bytes::from_str(&state.pool_id).map_err(|error| error.to_string())?;
     if pool_id.as_ref() != v4_pool_id(&currency0, &currency1, state.fee, state.tick_spacing, &hooks)
@@ -420,6 +437,9 @@ fn book(
         ("hooks".to_string(), hooks.clone()),
     ]);
     let directions = aqua0.directions();
+    if directions.is_empty() {
+        return Ok(None);
+    }
     if directions.len() < 2 {
         static_attributes
             .insert(SWAP_DIRECTIONS_ATTRIBUTE.to_string(), encode_swap_directions(&directions));
@@ -435,13 +455,13 @@ fn book(
         Bytes::default(),
         NaiveDateTime::default(),
     );
-    Ok(Book {
+    Ok(Some(Book {
         component,
         state: Arc::new(aqua0),
         updated_at: i64::try_from(state.generated_at)
             .ok()
             .and_then(|at| DateTime::from_timestamp(at, 0)),
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -488,16 +508,20 @@ pub mod tests {
         )
     }
 
-    fn polygon_book(state: Aqua0StateResponse) -> Result<Book, String> {
-        let market = market_of(&recorded(POLYGON_STATE));
+    /// The book for `state` as an answer for `market`, read at second 1.
+    fn book_for(market: &Aqua0Market, state: Aqua0StateResponse) -> Result<Option<Book>, String> {
         book(
             &client("http://localhost", 137),
-            &market,
+            market,
             state,
             &token(&market.tokens[0], Chain::Polygon),
             &token(&market.tokens[1], Chain::Polygon),
-            0,
+            1,
         )
+    }
+
+    fn polygon_book(state: Aqua0StateResponse) -> Result<Option<Book>, String> {
+        book_for(&market_of(&recorded(POLYGON_STATE)), state)
     }
 
     /// Production pool ids, as `/markets` lists them, from the key `/state` returns.
@@ -518,7 +542,9 @@ pub mod tests {
 
     #[test]
     fn a_recorded_state_becomes_an_encodable_book() {
-        let book = polygon_book(recorded(POLYGON_STATE)).unwrap();
+        let book = polygon_book(recorded(POLYGON_STATE))
+            .unwrap()
+            .unwrap();
         let attributes = &book.component.static_attributes;
         assert_eq!(book.component.id.to_string(), POLYGON_COMPONENT_ID);
         assert_eq!(book.component.protocol_system, "rfq:aqua0");
@@ -536,7 +562,7 @@ pub mod tests {
     #[test]
     fn a_state_that_does_not_match_its_market_is_refused() {
         type Change = fn(&mut Aqua0StateResponse);
-        let changes: [(&str, Change); 9] = [
+        let changes: [(&str, Change); 10] = [
             ("hook swapped", |s| s.hooks = format!("0x{}", "ab".repeat(20))),
             ("fee changed", |s| s.fee = 3000),
             ("tick spacing", |s| s.tick_spacing = 60),
@@ -546,6 +572,7 @@ pub mod tests {
             ("other class", |s| s.class_id = "7".into()),
             ("component id", |s| s.component_id = format!("0x{}", "22".repeat(32))),
             ("bad level", |s| s.directions.one_for_zero[0].amount_out = "x".into()),
+            ("expired", |s| s.expires_at = 1),
         ];
         for (what, change) in changes {
             let mut state = recorded(POLYGON_STATE);
@@ -560,12 +587,10 @@ pub mod tests {
     async fn a_poll_publishes_quotable_markets_and_skips_the_rest() {
         let polygon = recorded(POLYGON_STATE);
         let good = market_of(&polygon);
-        let empty_pool = format!("0x{}", "33".repeat(32));
         let broken_pool = format!("0x{}", "44".repeat(32));
         let quiet_pool = format!("0x{}", "55".repeat(32));
         let markets = serde_json::json!({ "markets": [
             { "chainId": 137, "poolId": good.pool_id, "classId": good.class_id, "tokens": good.tokens },
-            { "chainId": 137, "poolId": empty_pool, "classId": "1", "tokens": good.tokens },
             { "chainId": 137, "poolId": broken_pool, "classId": "1", "tokens": good.tokens },
             { "chainId": 137, "poolId": quiet_pool, "classId": "1", "tokens": good.tokens },
             { "chainId": "137", "poolId": 7 },
@@ -581,13 +606,6 @@ pub mod tests {
             if target.starts_with("/markets") {
                 reads.fetch_add(1, Ordering::SeqCst);
                 return Some(("200 OK", markets.clone()));
-            }
-            if target.contains(&empty_pool) {
-                return Some((
-                    "400 Bad Request",
-                    r#"{"error":"RFQ_REFUSED","code":"RFQ_REFUSED","message":"no quotable Aqua0 JIT liquidity for pool"}"#
-                        .to_string(),
-                ));
             }
             if target.contains(&quiet_pool) {
                 let mut quiet = serde_json::from_str::<serde_json::Value>(POLYGON_STATE).unwrap();
@@ -631,7 +649,8 @@ pub mod tests {
         let server = spawn_http_server(|_| {
             Some((
                 "429 Too Many Requests",
-                r#"{"code":"RATE_LIMITED","retryAfterSeconds":60}"#.to_string(),
+                r#"{"error":"RATE_LIMITED","code":"RATE_LIMITED","message":"rate limited"}"#
+                    .to_string(),
             ))
         })
         .await;
@@ -752,14 +771,15 @@ pub mod tests {
             .is_empty());
     }
 
-    /// A poll keeps exactly `STATE_CONCURRENCY` `/state` requests in flight, and still reads every
-    /// pool.
+    /// A poll keeps exactly `STATE_CONCURRENCY` `/state` requests in flight, and a slow answer
+    /// holds up only its own slot: every other pool is read before it comes back.
     #[tokio::test]
-    async fn a_poll_bounds_its_state_requests_in_flight() {
+    async fn a_poll_bounds_its_state_requests_and_a_slow_one_holds_only_its_slot() {
         let good = market_of(&recorded(POLYGON_STATE));
         let pools: Vec<String> = (0..10)
             .map(|index| format!("0x{index:064x}"))
             .collect();
+        let slow_pool = pools[0].clone();
         let markets = serde_json::json!({ "markets": pools
             .iter()
             .map(|pool| serde_json::json!({
@@ -769,7 +789,7 @@ pub mod tests {
         .to_string();
         let arrivals = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&arrivals);
-        let delay = Duration::from_millis(300);
+        let (fast, slow) = (Duration::from_millis(200), Duration::from_millis(1_500));
         let server = spawn_http_server(move |request| {
             if request.target.starts_with("/markets") {
                 return Some(("200 OK", markets.clone()).into());
@@ -780,6 +800,7 @@ pub mod tests {
             let mut state: serde_json::Value = serde_json::from_str(POLYGON_STATE).unwrap();
             state["quotable"] = false.into();
             state["directions"] = serde_json::json!({ "zeroForOne": [], "oneForZero": [] });
+            let delay = if request.target.contains(&slow_pool) { slow } else { fast };
             Some(MockResponse { status: "200 OK", body: state.to_string(), delay })
         })
         .await;
@@ -788,24 +809,28 @@ pub mod tests {
 
         let arrivals = arrivals.lock().unwrap();
         assert_eq!(arrivals.len(), pools.len(), "every pool is read");
-        // Every answer takes `delay`, so the requests that start before the first one answers are
-        // the ones in flight at once.
+        // No answer comes back sooner than `fast`, so the requests that start within `fast` of
+        // the first are the ones in flight at once.
         let first_round = arrivals
             .iter()
-            .filter(|at| at.duration_since(arrivals[0]) < delay)
+            .filter(|at| at.duration_since(arrivals[0]) < fast)
             .count();
         assert_eq!(first_round, STATE_CONCURRENCY);
+        let last = arrivals.iter().max().unwrap();
+        assert!(last.duration_since(arrivals[0]) < slow, "the other pools waited for the slow one");
     }
 
-    /// Markets with no liquidity do not count: one empty market and one that fails its checks
-    /// make a failed poll.
+    /// Markets with no liquidity do not count: one empty market, one with no fully backed level
+    /// and one that fails its checks make a failed poll.
     #[tokio::test]
     async fn an_empty_market_does_not_hide_a_poll_where_the_rest_fail() {
         let good = market_of(&recorded(POLYGON_STATE));
         let empty_pool = format!("0x{}", "33".repeat(32));
+        let unbacked_class = format!("classId={}", good.class_id);
         let markets = serde_json::json!({ "markets": [
-            { "chainId": 137, "poolId": good.pool_id, "classId": good.class_id, "tokens": good.tokens },
+            { "chainId": 137, "poolId": good.pool_id, "classId": "1", "tokens": good.tokens },
             { "chainId": 137, "poolId": empty_pool, "classId": "1", "tokens": good.tokens },
+            { "chainId": 137, "poolId": good.pool_id, "classId": good.class_id, "tokens": good.tokens },
         ]})
         .to_string();
         let server = spawn_http_server(move |request| {
@@ -817,9 +842,15 @@ pub mod tests {
             if request.target.contains(&empty_pool) {
                 state["quotable"] = false.into();
                 state["directions"] = serde_json::json!({ "zeroForOne": [], "oneForZero": [] });
-            } else {
-                state["hooks"] = format!("0x{}", "ab".repeat(20)).into();
+            } else if request.target.contains(&unbacked_class) {
+                for level in state["directions"]["oneForZero"]
+                    .as_array_mut()
+                    .unwrap()
+                {
+                    level["fullySupported"] = false.into();
+                }
             }
+            // The first market lists class 1, which the recorded state does not describe.
             Some(("200 OK", state.to_string()))
         })
         .await;
@@ -953,11 +984,46 @@ pub mod tests {
         assert!(!floor(1.0, HashSet::new()));
     }
 
-    #[test]
-    fn a_dynamic_fee_pool_is_refused() {
+    /// The recorded state after `change`, with the pool id and component id its changed key
+    /// hashes to, so only the fee and tick spacing bounds can refuse it.
+    fn rekeyed(change: fn(&mut Aqua0StateResponse)) -> Aqua0StateResponse {
         let mut state = recorded(POLYGON_STATE);
-        state.fee = 0x80_0000;
-        assert!(polygon_book(state).is_err());
+        change(&mut state);
+        let pool_id = v4_pool_id(
+            &address(&state.tokens[0]).unwrap(),
+            &address(&state.tokens[1]).unwrap(),
+            state.fee,
+            state.tick_spacing,
+            &address(&state.hooks).unwrap(),
+        );
+        state.pool_id = Bytes::from(pool_id.to_vec()).to_string();
+        state.component_id =
+            backend_component_id(state.chain_id, &state.pool_id, &state.class_id).unwrap();
+        state
+    }
+
+    fn rekeyed_book(change: fn(&mut Aqua0StateResponse)) -> Result<Option<Book>, String> {
+        let state = rekeyed(change);
+        book_for(&market_of(&state), state)
+    }
+
+    /// A dynamic-fee pool and a tick spacing V4 cannot have are refused, even with a pool id that
+    /// matches the key.
+    #[test]
+    fn the_pool_key_fee_and_tick_spacing_are_bounded() {
+        let refused = |change: fn(&mut Aqua0StateResponse), field: &str| {
+            let why = rekeyed_book(change).unwrap_err();
+            assert!(why.contains(field), "{why}");
+        };
+        refused(|state| state.fee = 0x80_0000, "fee");
+        refused(|state| state.tick_spacing = 32_768, "tickSpacing");
+        refused(|state| state.tick_spacing = 0, "tickSpacing");
+        assert!(rekeyed_book(|state| state.tick_spacing = 32_767)
+            .unwrap()
+            .is_some());
+        assert!(rekeyed_book(|state| state.fee = 1_000_000)
+            .unwrap()
+            .is_some());
     }
 
     #[test]

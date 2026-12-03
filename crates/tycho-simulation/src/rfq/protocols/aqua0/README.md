@@ -9,26 +9,26 @@ binding approval that the existing Router V3 and Uniswap V4 executor carry to th
 ```rust,ignore
 use tycho_simulation::{
     book::{quote_tokens::usd_stablecoins_for_chain, BookFeedConfig},
-    rfq::protocols::aqua0::feed::Aqua0FeedBuilder,
+    rfq::protocols::aqua0::{self, feed::Aqua0FeedBuilder},
 };
 
 // Polygon and Arc have no curated set; pass your own there (e.g. USDC), or every pair
 // clears only a zero `min_tvl_usd`.
 let usd = usd_stablecoins_for_chain(chain).unwrap_or_default();
 let feed = Aqua0FeedBuilder::new(BookFeedConfig { chain, tokens, min_tvl_usd }, usd).build()?;
-feeds.add("aqua0", feed);
+feeds.add(aqua0::PROTOCOL_SYSTEM, feed).expect("one feed per protocol system");
 ```
 
 The feed takes a chain and the token universe. Every poll it reads `GET /markets?chainId=`
 (refreshed every minute, `markets_refresh`), then `GET /state` for each listed market whose tokens
 are in the universe, and publishes one component per market. A market the backend stops listing,
 or that has no quotable liquidity right now, is left out of the snapshot, which removes it. Aqua0
-prices each pool when asked, so a poll reads four pools at a time rather than all of them at once.
+prices each pool when asked, so a poll reads a few pools at a time rather than all of them at once.
 A slow answer holds up only its own slot.
 
 Each token is sampled at 1, 10, 100, 1,000 and 10,000 whole units unless `sample_sizes` names
-other sizes. Levels expire 10 seconds after the backend prices them. Gas per level is Aqua0's
-estimate from its recent fills on the chain with the same number of JIT ranges.
+other sizes. Levels expire shortly after the backend prices them, and the feed withdraws a snapshot
+once they have. Gas per level is the backend's `gasEstimate` for that size.
 
 Besides the requested samples, `/state` adds a level at or just above Aqua0's minimum trade size,
 and one at 98% of the largest size Aqua0 can fully back at that moment, so a hold placed after the
@@ -54,14 +54,14 @@ and `/markets` agree with each other, not that the hook is Aqua0's.
 
 ## Binding quotes
 
-`POST /quote` returns signed `hookData` for one exact-input fill. A quote can be filled for 45
-seconds, and it reserves LP backing for a while longer; the Aqua0 section of the
+`POST /quote` returns signed `hookData` for one exact-input fill. A quote can be filled for a
+limited time and reserves LP backing while it is open; the Aqua0 section of the
 [solver docs](../../../../../../docs/for-solvers/request-for-quote-protocols.md) says how long. It
 is requested inside `encode_solutions`, so encode an Aqua0 route only to execute it. If anything
 in front of the API answers `429`, the client stops requesting approvals and publishes no Aqua0
 markets until `Retry-After` has passed (at most five minutes), and an encode in the meantime fails
 with a recoverable error. There is no call to release a quote; its hold ends on its own, or at once
-if Aqua0 refuses the quote.
+if Aqua0 declines to sign it.
 
 Before it asks for the quote, the encoder prices the amount on the state (positive, within the
 backed sizes) and runs the V4 encoding once without hook data, so a swap that cannot be encoded
@@ -85,18 +85,15 @@ The encoder checks only what it sees in its own swap: it is first in its group, 
 its `estimated_amount_in` is non-zero. The route-level rules are the solver's to keep. A route that
 breaks them still gets a binding quote, which holds backing until its hold ends, and then reverts on
 chain instead of filling at another amount. In simulation, the state a fill returns quotes nothing
-more, so the same market cannot fill twice in a route.
+more, so the same market cannot fill twice in a route. Simulation does not stop a route through two
+different Aqua0 markets; such a route encodes, reserves backing on both, and reverts on chain.
 
 How several open quotes on one market are priced, and which landing orders fill, is in the same
 Aqua0 section of the solver docs. A quote that lands out of order reverts in `beforeSwap` with
 `RangeNotSingleSided` or `PositionNotOnOutputSide` (same direction) or `PositionOverdrawn`
 (other direction). A quote that reverts or goes unused keeps its backing held until its hold ends.
 
-Set the gas limit at least 30% above Tycho's gas estimate, or use `eth_estimateGas` on the encoded
-transaction. The fill adds and removes its JIT ranges inside the swap, so it needs more gas while
-it runs than it is billed for after the refund. The recorded one-range fill on Arbitrum is
-estimated at about 758k gas and billed about 731k, but reverts with a gas limit below about 920k.
-That was measured on a one-range fill, so for fills with more ranges `eth_estimateGas` is safer.
+Set the gas limit as the Aqua0 section of the solver docs says.
 
 ## Hook errors
 
@@ -109,8 +106,9 @@ the market's hook, the component's `hooks` attribute. A `WrappedError` from any 
 Aqua0's. Other contracts in the route, the router among them, raise some of the same errors:
 `EnforcedPause`, `ReentrancyGuardReentrantCall`, `SafeERC20FailedOperation`,
 `AccessControlUnauthorizedAccount` and the `ECDSA` errors from OpenZeppelin, `NotPoolManager` and
-`InvalidTick` from Uniswap V4, and `InvalidSignature`, which Permit2 also defines. These count as
-Aqua0's only inside a `WrappedError` from `hook`. An `Error(string)` with a text reason, such as a
+`InvalidTick` from Uniswap V4, `InvalidSignature`, which Permit2 also defines, and `ZeroAmount` and
+`ZeroAddress`, which many protocols define. These count as Aqua0's only inside a `WrappedError`
+from `hook`. An `Error(string)` with a text reason, such as a
 token's revert inside the fill, comes back as that text.
 
 Raised in either callback:
@@ -135,7 +133,7 @@ Raised in `beforeSwap`:
 | `JitSwapMismatch()` | `0x2ecbaf3f` | The swap's direction, exact input or price limit differs from the quote. |
 | `JitExecutorMismatch(address,address)` | `0xa2f78b35` | The swap came through another router than the quote names. |
 | `ClassNotPool(bytes32,uint256)` | `0xa1380257` | The quote's strategy is not this pool's. |
-| `ExpiredDeadline(uint256,uint256)` | `0xc1f738dc` | The quote's 45 second deadline passed. |
+| `ExpiredDeadline(uint256,uint256)` | `0xc1f738dc` | The quote's deadline passed. |
 | `ECDSAInvalidSignature()` | `0xf645eedf` | Malformed signature. |
 | `ECDSAInvalidSignatureLength(uint256)` | `0xfce698f7` | Malformed signature. |
 | `ECDSAInvalidSignatureS(bytes32)` | `0xd78bce0c` | Malformed signature. |
@@ -166,8 +164,8 @@ Anything else, such as a pool manager error or an empty revert, comes back as ra
 
 ## Chains
 
-- Chains: Base, Arbitrum, Polygon, Robinhood and Arc. Each has an `rfq:aqua0` entry in
-  tycho-execution's `config/executor_addresses.json`.
+- Chains: those in the solver docs table. Each has an `rfq:aqua0` entry in tycho-execution's
+  `config/executor_addresses.json`.
 - That entry is the chain's `uniswap_v4` executor; there is no Aqua0 executor contract to deploy.
 
 ```bash

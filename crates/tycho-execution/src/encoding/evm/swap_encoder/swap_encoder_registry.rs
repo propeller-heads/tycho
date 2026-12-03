@@ -239,9 +239,6 @@ impl SwapEncoderRegistry {
                     config,
                 )?))
             }
-            "rfq:aqua0" => {
-                Ok(Box::new(Aqua0SwapEncoder::new(executor_address, self.chain, config)?))
-            }
             "ekubo_v2" => {
                 Ok(Box::new(EkuboSwapEncoder::new(executor_address, self.chain, config)?))
             }
@@ -259,6 +256,9 @@ impl SwapEncoderRegistry {
             }
             "vm:balancer_v3" => {
                 Ok(Box::new(BalancerV3SwapEncoder::new(executor_address, self.chain, config)?))
+            }
+            "rfq:aqua0" => {
+                Ok(Box::new(Aqua0SwapEncoder::new(executor_address, self.chain, config)?))
             }
             "rfq:bebop" => {
                 Ok(Box::new(BebopSwapEncoder::new(executor_address, self.chain, config)?))
@@ -616,11 +616,19 @@ mod tests {
             .is_none());
     }
 
-    /// Aqua0 has no executor of its own: its `executor_addresses.json` entry is the chain's Uniswap
-    /// V4 executor.
+    /// Aqua0 has no executor of its own: on every chain with an `rfq:aqua0` entry in
+    /// `executor_addresses.json`, that entry is the chain's Uniswap V4 executor.
     #[test]
     fn aqua0_reuses_the_existing_v4_executor() {
-        for chain in [Chain::Base, Chain::Arbitrum, Chain::Polygon, Chain::Robinhood, Chain::Arc] {
+        let executors: HashMap<Chain, HashMap<String, String>> =
+            serde_json::from_str(DEFAULT_EXECUTORS_JSON).unwrap();
+        let chains: Vec<Chain> = executors
+            .into_iter()
+            .filter(|(_, protocols)| protocols.contains_key("rfq:aqua0"))
+            .map(|(chain, _)| chain)
+            .collect();
+        assert!(!chains.is_empty());
+        for chain in chains {
             let registry = SwapEncoderRegistry::new_with_defaults(chain).unwrap();
             let aqua0 = registry
                 .get_encoder("rfq:aqua0")

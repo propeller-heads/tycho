@@ -24,14 +24,6 @@ pub struct Aqua0Market {
     pub tokens: [String; 2],
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Aqua0Range {
-    pub tick_lower: i32,
-    pub tick_upper: i32,
-    pub liquidity: String,
-}
-
 /// One sampled exact-input fill. `amount_in` is what the binding quote for that size signs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -39,11 +31,9 @@ pub struct Aqua0Level {
     pub amount_in: String,
     pub amount_out: String,
     pub fully_supported: bool,
-    /// The JIT ranges the fill draws on; the swap's gas grows with their count.
-    pub ranges: Vec<Aqua0Range>,
-    /// Gas of a fill this size, measured by the backend from its recent fills on the chain.
-    #[serde(default)]
-    pub gas_estimate: Option<String>,
+    /// Gas of the swap at this size, the backend's estimate. It leaves out the router's own
+    /// transfers, which Tycho's gas estimator adds.
+    pub gas_estimate: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -70,24 +60,11 @@ pub struct Aqua0StateResponse {
     pub tick_spacing: i32,
     pub hooks: String,
     /// False when the market has nothing to fill right now.
-    #[serde(default)]
-    pub quotable: Option<bool>,
+    pub quotable: bool,
     pub directions: Aqua0Directions,
     pub generated_at: u64,
     pub expires_at: u64,
     pub state_version: String,
-}
-
-/// The body of an Aqua0 error answer. Every refusal carries a machine `code`.
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Aqua0ErrorBody {
-    #[serde(default)]
-    pub code: Option<String>,
-    #[serde(default)]
-    pub message: Option<String>,
-    #[serde(default)]
-    pub retry_after_seconds: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize)]

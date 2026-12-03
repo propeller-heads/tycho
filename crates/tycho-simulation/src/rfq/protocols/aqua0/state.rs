@@ -1,10 +1,4 @@
-use std::{
-    any::Any,
-    collections::HashMap,
-    str::FromStr,
-    sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::{any::Any, collections::HashMap, str::FromStr, sync::Arc};
 
 use async_trait::async_trait;
 use num_bigint::BigUint;
@@ -27,24 +21,13 @@ use tycho_common::{
 use crate::{
     book::sim,
     rfq::protocols::aqua0::{
-        client::{Aqua0Client, Aqua0Pool},
+        client::{unix_now, Aqua0Client, Aqua0Pool},
         models::Aqua0Level,
     },
 };
 
-/// Gas for one Aqua0 fill when the backend sends no measured estimate: the V4 executor's swap,
-/// with the hook adding and removing each JIT range. In `Aqua0.t.sol` the executor's part of a
-/// one-range fill used 759,825 of the router call's 842,899; the router's own transfers are
-/// charged by the gas estimator.
-const SWAP_GAS_BASE: u64 = 560_000;
-const SWAP_GAS_PER_RANGE: u64 = 200_000;
-
-fn swap_gas(ranges: usize) -> BigUint {
-    BigUint::from(SWAP_GAS_BASE) + BigUint::from(SWAP_GAS_PER_RANGE) * BigUint::from(ranges.max(1))
-}
-
-/// One fully backed sample: what the binding quote for `amount_in` signs, and how many JIT
-/// ranges it draws on.
+/// One fully backed sample: what the binding quote for `amount_in` signs, and the gas of that
+/// fill.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Point {
     amount_in: BigUint,
@@ -63,11 +46,9 @@ fn points(levels: &[Aqua0Level]) -> Result<Vec<Point>, String> {
                     .map_err(|error| format!("invalid amountIn {}: {error}", level.amount_in))?,
                 amount_out: BigUint::from_str(&level.amount_out)
                     .map_err(|error| format!("invalid amountOut {}: {error}", level.amount_out))?,
-                gas: match &level.gas_estimate {
-                    Some(gas) => BigUint::from_str(gas)
-                        .map_err(|error| format!("invalid gasEstimate {gas}: {error}"))?,
-                    None => swap_gas(level.ranges.len()),
-                },
+                gas: BigUint::from_str(&level.gas_estimate).map_err(|error| {
+                    format!("invalid gasEstimate {}: {error}", level.gas_estimate)
+                })?,
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -162,11 +143,7 @@ impl Aqua0State {
                 None,
             ));
         }
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|error| SimulationError::FatalError(error.to_string()))?
-            .as_secs();
-        if self.expires_at <= now {
+        if self.expires_at <= unix_now()? {
             return Err(SimulationError::RecoverableError("Aqua0 RFQ snapshot is expired".into()));
         }
         Ok(())
@@ -413,22 +390,17 @@ mod tests {
     use tycho_common::{models::Chain, simulation::protocol_sim::Price};
 
     use super::*;
-    use crate::rfq::protocols::aqua0::models::Aqua0Range;
 
     fn token(address: &str, symbol: &str, decimals: u32) -> Token {
         Token::new(&Bytes::from_str(address).unwrap(), symbol, decimals, 0, &[], Chain::Base, 100)
     }
 
-    fn level(amount_in: &str, amount_out: &str, ranges: usize) -> Aqua0Level {
+    fn level(amount_in: &str, amount_out: &str, gas: u32) -> Aqua0Level {
         Aqua0Level {
             amount_in: amount_in.into(),
             amount_out: amount_out.into(),
             fully_supported: true,
-            ranges: vec![
-                Aqua0Range { tick_lower: -60, tick_upper: 60, liquidity: "10".into() };
-                ranges
-            ],
-            gas_estimate: None,
+            gas_estimate: gas.to_string(),
         }
     }
 
@@ -453,13 +425,13 @@ mod tests {
             "v1".into(),
             u64::MAX,
             zero_for_one,
-            vec![level("100", "25", 1)],
+            vec![level("100", "25", 700_000)],
             Arc::new(client),
         )
     }
 
     fn state() -> Aqua0State {
-        state_with(vec![level("100", "300", 1), level("200", "500", 2)]).unwrap()
+        state_with(vec![level("100", "300", 700_000), level("200", "500", 900_000)]).unwrap()
     }
 
     #[test]
@@ -471,8 +443,9 @@ mod tests {
         assert_eq!(result.amount, BigUint::from(400u32));
     }
 
+    /// An amount takes the backend's gas estimate of the level at or above it.
     #[test]
-    fn gas_grows_with_the_ranges_the_fill_draws_on() {
+    fn gas_is_the_estimate_of_the_level_at_or_above_the_amount() {
         let state = state();
         let gas = |amount: u32| {
             state
@@ -480,19 +453,9 @@ mod tests {
                 .unwrap()
                 .gas
         };
-        assert_eq!(gas(100), BigUint::from(760_000u32));
-        assert_eq!(gas(150), BigUint::from(960_000u32));
-    }
-
-    #[test]
-    fn a_measured_gas_estimate_wins_over_the_range_model() {
-        let mut measured = level("100", "300", 1);
-        measured.gas_estimate = Some("612345".into());
-        let state = state_with(vec![measured]).unwrap();
-        let result = state
-            .get_amount_out(BigUint::from(100u32), &state.token0, &state.token1)
-            .unwrap();
-        assert_eq!(result.gas, BigUint::from(612_345u32));
+        assert_eq!(gas(100), BigUint::from(700_000u32));
+        assert_eq!(gas(150), BigUint::from(900_000u32));
+        assert_eq!(gas(200), BigUint::from(900_000u32));
     }
 
     #[test]
@@ -554,6 +517,9 @@ mod tests {
     fn malformed_levels_never_make_a_state() {
         assert!(state_with(vec![level("x", "1", 1)]).is_err());
         assert!(state_with(vec![level("100", "300", 1), level("200", "200", 1)]).is_err());
+        let mut no_gas = level("100", "300", 1);
+        no_gas.gas_estimate = "unknown".into();
+        assert!(state_with(vec![no_gas]).is_err());
     }
 
     #[test]

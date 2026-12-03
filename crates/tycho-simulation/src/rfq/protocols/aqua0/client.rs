@@ -17,8 +17,8 @@ use crate::{
     rfq::{
         errors::RFQError,
         protocols::aqua0::models::{
-            Aqua0ErrorBody, Aqua0Level, Aqua0Market, Aqua0MarketsResponse, Aqua0QuoteRequest,
-            Aqua0QuoteResponse, Aqua0StateResponse,
+            Aqua0Market, Aqua0MarketsResponse, Aqua0QuoteRequest, Aqua0QuoteResponse,
+            Aqua0StateResponse,
         },
     },
     snapshot_feed::{errors::FeedError, http::fetch_json},
@@ -30,7 +30,7 @@ pub const AQUA0_API_URL: &str = "https://api.aqua0.xyz/api/tycho/rfq";
 /// Sent on every request. Aqua0's production API refuses requests that carry no `User-Agent`.
 const USER_AGENT: &str = concat!("tycho-simulation/", env!("CARGO_PKG_VERSION"), " (rfq:aqua0)");
 
-/// How long approvals stay paused after a 429 that names no wait of its own.
+/// How long approvals stay paused after a 429 without a `Retry-After`.
 const DEFAULT_PAUSE: Duration = Duration::from_secs(60);
 
 /// The longest pause a 429 can ask for; a larger `Retry-After` is cut to this.
@@ -45,7 +45,7 @@ fn refuses_the_chain(body: &str) -> bool {
 #[derive(Debug)]
 pub enum StateAnswer {
     Quotable(Box<Aqua0StateResponse>),
-    /// The pool is listed but no sampled size can be fully backed right now.
+    /// The pool is listed but has nothing to fill right now.
     NoLiquidity,
 }
 
@@ -156,7 +156,7 @@ impl Aqua0Client {
         amount0_samples: &str,
         amount1_samples: &str,
     ) -> Result<StateAnswer, FeedError> {
-        let response = self
+        let request = self
             .http
             .get(format!("{}/state", self.base_url))
             .timeout(self.request_timeout)
@@ -166,47 +166,13 @@ impl Aqua0Client {
                 ("classId", market.class_id.clone()),
                 ("amount0Samples", amount0_samples.to_string()),
                 ("amount1Samples", amount1_samples.to_string()),
-            ])
-            .send()
-            .await
-            .map_err(|error| FeedError::Connection(format!("Aqua0 state request: {error}")))?;
-        let status = response.status();
-        let body = response
-            .bytes()
-            .await
-            .map_err(|error| FeedError::Connection(format!("Aqua0 state response: {error}")))?;
-        if status.is_success() {
-            let state: Aqua0StateResponse = serde_json::from_slice(&body)
-                .map_err(|error| FeedError::Parsing(format!("Aqua0 state: {error}")))?;
-            // `quotable: false`, or no fully backed level in either direction, is the same
-            // answer as the refusal older backends send below.
-            let backed = |levels: &[Aqua0Level]| {
-                levels
-                    .iter()
-                    .any(|level| level.fully_supported)
-            };
-            if state.quotable == Some(false) ||
-                !(backed(&state.directions.zero_for_one) ||
-                    backed(&state.directions.one_for_zero))
-            {
-                return Ok(StateAnswer::NoLiquidity);
-            }
-            return Ok(StateAnswer::Quotable(Box::new(state)));
-        }
-        let error: Aqua0ErrorBody = serde_json::from_slice(&body).unwrap_or_default();
-        if status == StatusCode::BAD_REQUEST &&
-            error.code.as_deref() == Some("RFQ_REFUSED") &&
-            error
-                .message
-                .as_deref()
-                .is_some_and(|message| message.contains("no quotable"))
-        {
+            ]);
+        let state: Aqua0StateResponse =
+            fetch_json(request, "Aqua0 state", refuses_the_chain).await?;
+        if !state.quotable {
             return Ok(StateAnswer::NoLiquidity);
         }
-        Err(FeedError::Connection(format!(
-            "Aqua0 state HTTP error {status}: {}",
-            String::from_utf8_lossy(&body)
-        )))
+        Ok(StateAnswer::Quotable(Box::new(state)))
     }
 
     /// Requests a binding approval for one exact-input fill through `params.sender`, the Tycho
@@ -242,17 +208,11 @@ impl Aqua0Client {
             .await?;
         let status = response.status();
         if status == StatusCode::TOO_MANY_REQUESTS {
-            let header = response
+            let wait = response
                 .headers()
                 .get(RETRY_AFTER)
                 .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.trim().parse::<u64>().ok());
-            let body: Aqua0ErrorBody = response
-                .json()
-                .await
-                .unwrap_or_default();
-            let wait = header
-                .or(body.retry_after_seconds)
+                .and_then(|value| value.trim().parse::<u64>().ok())
                 .map_or(DEFAULT_PAUSE, Duration::from_secs)
                 .min(MAX_PAUSE);
             return Err(self.paused_by(wait));
@@ -316,12 +276,6 @@ fn check_binding_quote(
     if quote.chain_id != request.chain_id {
         return Err(mismatch("chainId"));
     }
-    if !same(&quote.token_in, &request.token_in) || !same(&quote.token_out, &request.token_out) {
-        return Err(mismatch("token"));
-    }
-    if quote.amount_in != request.amount_in {
-        return Err(mismatch("amountIn"));
-    }
     if !same(&quote.router, &request.expected_router) ||
         !same(&quote.executor, &request.expected_router)
     {
@@ -335,11 +289,11 @@ fn check_binding_quote(
         .map_err(|error| RFQError::ParsingError(format!("Invalid Aqua0 tokenOut: {error}")))?;
     let amount_in = BigUint::from_str(&quote.amount_in)
         .map_err(|error| RFQError::ParsingError(format!("Invalid Aqua0 amountIn: {error}")))?;
-    if base_token != params.token_in ||
-        quote_token != params.token_out ||
-        amount_in != params.amount_in
-    {
-        return Err(mismatch("swap"));
+    if base_token != params.token_in || quote_token != params.token_out {
+        return Err(mismatch("token"));
+    }
+    if amount_in != params.amount_in {
+        return Err(mismatch("amountIn"));
     }
     let amount_out = BigUint::from_str(&quote.amount_out)
         .map_err(|error| RFQError::ParsingError(format!("Invalid Aqua0 amountOut: {error}")))?;
@@ -435,6 +389,20 @@ mod tests {
         }
     }
 
+    /// The `/quote` answer to `body`, a quote request: the exact fill it asked for, with hook data
+    /// and a deadline far in the future.
+    fn quote_answer(body: &serde_json::Value) -> String {
+        serde_json::json!({
+            "schemaVersion": "aqua0-rfq-quote-v1", "requestId": body["requestId"],
+            "componentId": body["componentId"], "chainId": 42161,
+            "tokenIn": body["tokenIn"], "tokenOut": body["tokenOut"],
+            "amountIn": body["amountIn"], "amountOut": "200",
+            "router": body["expectedRouter"], "executor": body["expectedRouter"],
+            "hookData": "0xdeadbeef", "deadline": "4102444800",
+        })
+        .to_string()
+    }
+
     /// The backend's id for a production Polygon market, read from its `/state` answer.
     #[test]
     fn component_id_matches_the_backend() {
@@ -527,14 +495,15 @@ mod tests {
     /// A 429 asking for more than five minutes pauses approvals for five minutes.
     #[tokio::test]
     async fn a_429_pauses_approvals_without_another_request() {
-        let server = spawn_http_server(|_| {
-            Some((
-                "429 Too Many Requests",
-                r#"{"error":"RATE_LIMITED","code":"RATE_LIMITED","message":"banned","retryAfterSeconds":900}"#
-                    .to_string(),
-            ))
-        })
-        .await;
+        let mut server = mockito::Server::new_async().await;
+        let quote = server
+            .mock("POST", "/quote")
+            .with_status(429)
+            .with_header("retry-after", "900")
+            .with_body(r#"{"error":"RATE_LIMITED","code":"RATE_LIMITED","message":"rate limited"}"#)
+            .expect(1)
+            .create_async()
+            .await;
         let client =
             Aqua0Client::new(&server.url(), 42161, Duration::from_secs(5), Duration::from_secs(5))
                 .unwrap();
@@ -552,7 +521,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(second, RFQError::QuoteNotFound(ref m) if m.contains("paused")));
-        assert_eq!(server.request_count(), 1, "a paused client does not ask again");
+        quote.assert_async().await;
     }
 
     #[tokio::test]
@@ -581,19 +550,7 @@ mod tests {
         let server = spawn_http_server(|request| {
             assert!(request.target.starts_with("/quote"), "{}", request.target);
             let body: serde_json::Value = serde_json::from_str(&request.body).unwrap();
-            Some((
-                "200 OK",
-                serde_json::json!({
-                    "schemaVersion": "aqua0-rfq-quote-v1", "requestId": body["requestId"],
-                    "componentId": body["componentId"], "chainId": 42161,
-                    "tokenIn": body["tokenIn"], "tokenOut": body["tokenOut"],
-                    "amountIn": body["amountIn"], "amountOut": "200",
-                    "router": body["expectedRouter"], "executor": body["expectedRouter"],
-                    "hookData": "0xdeadbeef", "swapId": format!("0x{}", "22".repeat(32)),
-                    "nonce": "1", "deadline": "4102444800", "ranges": [],
-                })
-                .to_string(),
-            ))
+            Some(("200 OK", quote_answer(&body)))
         })
         .await;
         let client =
@@ -647,16 +604,7 @@ mod tests {
             .with_body_from_request(|request| {
                 let body: serde_json::Value =
                     serde_json::from_slice(request.body().unwrap()).unwrap();
-                serde_json::json!({
-                    "schemaVersion": "aqua0-rfq-quote-v1", "requestId": body["requestId"],
-                    "componentId": body["componentId"], "chainId": 42161,
-                    "tokenIn": body["tokenIn"], "tokenOut": body["tokenOut"],
-                    "amountIn": body["amountIn"], "amountOut": "200",
-                    "router": body["expectedRouter"], "executor": body["expectedRouter"],
-                    "hookData": "0xdeadbeef", "deadline": "4102444800",
-                })
-                .to_string()
-                .into()
+                quote_answer(&body).into()
             })
             .create_async()
             .await;

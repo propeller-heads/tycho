@@ -28,8 +28,7 @@ export NATIVE_API_KEY=<your-native-api-key>
 # Euclid's gateway is public and needs no key
 export EUCLID_ENABLED=true
 
-# Aqua0's API is public and needs no key. It serves Base, Arbitrum, Polygon, Robinhood and Arc,
-# so run with --chain base or another of those.
+# Aqua0's API is public and needs no key. Run it with --chain base (see Credentials below).
 export AQUA0_ENABLED=true
 
 export METRIC_API_KEY=<your-metric-trading-key>
@@ -84,9 +83,15 @@ export RPC_URL=<your-rpc-url>
 - **Credentials**: Contact each venue directly to obtain API credentials for accessing its live
   book. Euclid's is public: `EUCLID_ENABLED=true` turns it on, and `EUCLID_API_URL` points it
   at another gateway. Aqua0's is public too: `AQUA0_ENABLED=true` turns it on, and
-  `AQUA0_API_URL` points it at another deployment. Aqua0 serves Base, Arbitrum, Polygon,
-  Robinhood and Arc, so pass `--chain base` or another of those; on the default `ethereum` its
-  feed stops after the first poll. The pAMM feeds need only `METRIC_API_KEY`; `--disable-pamm` leaves them out.
+  `AQUA0_API_URL` points it at another deployment. Aqua0 serves the chains in the solver docs
+  table, not the default `ethereum`, where its feed stops after the first poll. Run it with
+  `--chain base`, which has default tokens. On Arbitrum and Robinhood, also pass `--sell-token`
+  and `--buy-token` for a pair Aqua0 lists, such as USDC
+  (`0xaf88d065e77c8cC2239327C5EDb3A432268e5831`) to DAI
+  (`0xDA10009cBd5D07dd0CeCc66161FC93D7c9000da1`) on Arbitrum. Polygon and Arc have no curated USD
+  stablecoins, so the example skips every RFQ feed there. Which Aqua0 markets can fill, and how
+  much, changes with LP backing; a lower `--tvl-threshold` shows the thin ones. The pAMM feeds
+  need only `METRIC_API_KEY`; `--disable-pamm` leaves them out.
 
 ## What you'll see
 

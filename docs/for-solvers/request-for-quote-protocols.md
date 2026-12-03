@@ -4,12 +4,12 @@ Some venues price off the chain. Instead of pool state Tycho reads from the chai
 
 Two kinds share that shape, and the difference shows at execution:
 
-* **RFQ market makers** — Aqua0, Bebop, Hashflow, Liquorice and Native. The streamed book prices **indicatively**, for simulation; at encoding time the maker signs a **binding** quote, firm for a few seconds (45 seconds for Aqua0), and may decline the trade.
+* **RFQ market makers** — Aqua0, Bebop, Hashflow, Liquorice and Native. The streamed book prices **indicatively**, for simulation; at encoding time the maker signs a **binding** quote, firm for a few seconds (longer for Aqua0, see below), and may decline the trade.
 * **Off-chain-priced pAMMs** — Metric. The book prices a pool you execute against directly: there is no quote to request and nothing to sign.
 
 | Protocol    | Kind | Simulation Time | Credentials | Chains                                            | Protocol system  |
 |-------------|------|-----------------|-------------|---------------------------------------------------|------------------|
-| `aqua0`     | RFQ  | -               | None        | Base, Arbitrum, Polygon, Robinhood, Arc           | `rfq:aqua0`      |
+| `aqua0`     | RFQ  | 3.6 µs          | None        | Base, Arbitrum, Polygon, Robinhood, Arc           | `rfq:aqua0`      |
 | `bebop`     | RFQ  | 0.5 µs          | Required    | Ethereum, BSC, Polygon, Base, Arbitrum, Robinhood | `rfq:bebop`      |
 | `hashflow`  | RFQ  | 0.4 µs          | Required    | Ethereum, BSC, Polygon, Base, Arbitrum            | `rfq:hashflow`   |
 | `liquorice` | RFQ  | 0.4 µs          | Required    | Ethereum, Arbitrum                                | `rfq:liquorice`  |
@@ -24,7 +24,7 @@ On Ethereum, Metric is also available as a pAMM venue on the [pAMM price level s
 
 The book-feed quickstart is similar to the other protocols [quickstart](../).
 
-See the code <a href="https://github.com/propeller-heads/tycho-indexer/tree/main/crates/tycho-simulation/examples/book_quickstart" target="_blank" rel="noopener noreferrer">here</a>. As of now, Aqua0, <a href="https://docs.bebop.xyz/bebop/bebop-api-pmm-rfq/pmm-rfq-api-intro" target="_blank" rel="noopener noreferrer">Bebop</a>, <a href="https://docs.hashflow.com/hashflow/taker/getting-started-api-v3" target="_blank" rel="noopener noreferrer">Hashflow</a>, <a href="https://liquorice.tech/" target="_blank" rel="noopener noreferrer">Liquorice</a>, <a href="https://docs.native.org/" target="_blank" rel="noopener noreferrer">Native</a> and <a href="https://docs.metric.xyz/" target="_blank" rel="noopener noreferrer">Metric</a> are the only supported providers.
+See the code <a href="https://github.com/propeller-heads/tycho-indexer/tree/main/crates/tycho-simulation/examples/book_quickstart" target="_blank" rel="noopener noreferrer">here</a>. As of now, <a href="https://docs.aqua0.xyz/docs/developers/tycho-rfq" target="_blank" rel="noopener noreferrer">Aqua0</a>, <a href="https://docs.bebop.xyz/bebop/bebop-api-pmm-rfq/pmm-rfq-api-intro" target="_blank" rel="noopener noreferrer">Bebop</a>, <a href="https://docs.hashflow.com/hashflow/taker/getting-started-api-v3" target="_blank" rel="noopener noreferrer">Hashflow</a>, <a href="https://liquorice.tech/" target="_blank" rel="noopener noreferrer">Liquorice</a>, <a href="https://docs.native.org/" target="_blank" rel="noopener noreferrer">Native</a> and <a href="https://docs.metric.xyz/" target="_blank" rel="noopener noreferrer">Metric</a> are the only supported providers.
 
 The feed builders take credentials as plain arguments; how you obtain them is up to your application. The example reads them from the environment, so set the ones for the providers you want, plus your private key if you wish to execute against the Tycho Router:
 
@@ -231,7 +231,7 @@ For the RFQ venues, Swap **requires** two fields (Metric needs neither — its e
 This mechanism also makes RFQs composable with other on-chain swaps. That enables hybrid routing strategies, such as a path like **Uniswap → RFQ → Curve**, seamlessly combining RFQ-based and traditional on-chain routes.
 
 {% hint style="warning" %}
-After encoding, a signed RFQ quote is valid for only 1–3 seconds (Aqua0's for 45 seconds, see below). Execution must follow immediately, otherwise the transaction will revert.
+After encoding, a signed RFQ quote is valid for only 1–3 seconds (Aqua0's for longer, see below). Execution must follow immediately, otherwise the transaction will revert.
 {% endhint %}
 
 {% hint style="info" %}
@@ -243,19 +243,19 @@ After encoding, a signed RFQ quote is valid for only 1–3 seconds (Aqua0's for 
 
 A route that breaks one of these still encodes and reserves Aqua0 liquidity, then reverts on chain.
 
-An Aqua0 quote can be filled for 45 seconds. Its liquidity stays reserved for about 60 seconds, until 15 seconds after that deadline. Encode an Aqua0 route only to execute it.
+An Aqua0 quote can be filled for 45 seconds. Its liquidity stays reserved for about 60 seconds, until 15 seconds after that deadline. Aqua0 publishes these times in its <a href="https://docs.aqua0.xyz/docs/developers/tycho-rfq#quotes" target="_blank" rel="noopener noreferrer">Tycho RFQ docs</a>, and its live <a href="https://api.aqua0.xyz/openapi.json" target="_blank" rel="noopener noreferrer">API reference</a> (`POST /api/tycho/rfq/quote`) is the current source. Encode an Aqua0 route only to execute it.
 
-Each new quote on an Aqua0 market is priced as if the open quotes before it in the same direction fill, so a later quote is priced past the earlier ones. Same-direction quotes from separate `encode_solutions` calls, made one after another, all fill when they land in the order they were signed. Two cases revert in the hook's `beforeSwap`: an earlier same-direction quote that lands after a later one, and a quote in the other direction that lands after a fill it was signed before.
+Aqua0 prices each new quote on a market as if the open quotes before it in the same direction fill, so it prices a later quote past the earlier ones. Same-direction quotes from separate `encode_solutions` calls, made one after another, all fill when they land in the order they were signed. Two cases revert in the hook's `beforeSwap`: an earlier same-direction quote that lands after a later one, and a quote in the other direction that lands after a fill it was signed before.
 
 Within one `encode_solutions` call, put at most one solution through a given Aqua0 market. Tycho quotes the solutions of one call in parallel, and `EncodedSolution` does not say which quote was signed first, so you cannot land them in signing order. Two quotes in opposite directions from one call are both signed before either fills, so the second to land reverts.
 
-Quotes also compete for liquidity, also from the same caller. A quote that does not fit the liquidity the open quotes leave is refused, and then the whole call fails. A quote that reverts or goes unused keeps its liquidity held until its hold ends.
+Quotes also compete for liquidity, also from the same caller. Aqua0 declines a quote that does not fit the liquidity the open quotes leave, and then the whole call fails. A quote that reverts or goes unused keeps its liquidity held until its hold ends.
 
-Because a later quote is priced past the open ones, it can come in below the price of the snapshot you simulated on. If it lands below your min amount out (0.25% under the simulated amount in the example above), the swap reverts at the router's slippage check, after its liquidity was reserved. Set `with_max_signed_quote_shortfall_bps` on the swap: the Aqua0 encoder then refuses a quote that comes in further below the price levels than that, before anything goes on chain. A refused quote still holds its liquidity until its hold ends.
+Because Aqua0 prices a later quote past the open ones, it can come in below the price of the snapshot you simulated on. If it lands below your min amount out (0.25% under the simulated amount in the example above), the swap reverts at the router's slippage check, after Aqua0 reserved its liquidity. Set `with_max_signed_quote_shortfall_bps` on the swap: the Aqua0 encoder then refuses a quote that comes in further below the price levels than that, before anything goes on chain. A quote the encoder refuses still holds its liquidity until its hold ends.
 
 The Aqua0 module's README lists the hook's errors, and `aqua0::revert::decode_revert` names the error in a failed fill's revert data, given the market's hook address (the component's `hooks` attribute).
 
-Set the gas limit at least 30% above Tycho's gas estimate, or use `eth_estimateGas` on the encoded transaction. The fill adds and removes its liquidity inside the swap, so it needs more gas while it runs than it is billed for after the refund. The recorded one-range fill on Arbitrum is estimated at about 758k gas and billed about 731k, but reverts with a gas limit below about 920k. For fills with more ranges, `eth_estimateGas` is safer.
+Set the gas limit from `eth_estimateGas` on the encoded transaction, not from Tycho's gas estimate. The fill adds and removes its liquidity inside the swap, so it needs more gas while it runs than it is billed for after the refund, and a limit at Tycho's estimate can run out of gas.
 {% endhint %}
 
 #### Encode solution

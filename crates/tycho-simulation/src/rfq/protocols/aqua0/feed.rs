@@ -12,7 +12,10 @@ use crate::{
     book::{chain_id, BookFeedConfig, BookSnapshot, ReceivedAt},
     rfq::{
         constants::DEFAULT_QUOTE_TIMEOUT,
-        protocols::aqua0::{client::Aqua0Client, source::Aqua0BookSource, AQUA0_API_URL},
+        protocols::aqua0::{
+            client::{Aqua0Client, AQUA0_API_URL},
+            source::Aqua0BookSource,
+        },
     },
     snapshot_feed::{
         errors::FeedError,
@@ -23,7 +26,7 @@ use crate::{
 
 /// Aqua0's book feed: every market Aqua0 lists on the chain whose tokens are in the configured
 /// universe, each priced from the backend's sampled fills. Built through [`Aqua0FeedBuilder`].
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Aqua0Feed {
     feed_config: HttpFeedConfig,
     source: Aqua0BookSource,
@@ -58,10 +61,14 @@ impl Aqua0FeedBuilder {
         }
     }
 
-    /// The shared HTTP feed tuning. Aqua0's levels expire 10 seconds after the backend prices
-    /// them, so a poll interval above that leaves gaps where nothing is quotable.
+    /// The shared HTTP feed tuning, with snapshots withdrawn after 10 seconds without a refresh:
+    /// Aqua0's levels expire 10 seconds after the backend prices them, so an older snapshot
+    /// refuses every amount. A poll interval above that leaves gaps where nothing is quotable.
     pub fn default_feed_config() -> HttpFeedConfig {
-        default_http_feed_config()
+        HttpFeedConfig {
+            max_snapshot_age: Some(Duration::from_secs(10)),
+            ..default_http_feed_config()
+        }
     }
 
     pub fn feed_config(mut self, feed_config: HttpFeedConfig) -> Self {
@@ -89,7 +96,8 @@ impl Aqua0FeedBuilder {
     }
 
     /// The input sizes, in the token's smallest unit, to sample when selling `token`; at most
-    /// eight. A token without an entry samples 1, 10, 100, 1,000 and 10,000 whole units.
+    /// eight, the most Aqua0's `/state` takes per direction. A token without an entry samples 1,
+    /// 10, 100, 1,000 and 10,000 whole units.
     pub fn sample_sizes(mut self, token: Bytes, sizes: Vec<BigUint>) -> Self {
         self.sample_sizes.insert(token, sizes);
         self
@@ -114,9 +122,9 @@ impl Aqua0FeedBuilder {
         if self.markets_refresh.is_zero() {
             return Err(FeedError::InvalidInput("markets_refresh must not be zero".into()));
         }
-        // Each `/state` request gets half the poll's deadline, so a hung pool times out with time
-        // left for the others, which keep running meanwhile. A hung request that starts late in
-        // the poll can still run the poll past its deadline.
+        // Each request gets half the poll's deadline, so a hung pool times out with time left for
+        // the others, which keep running meanwhile. A hung request that starts late in the poll
+        // can still run the poll past its deadline.
         let client = Aqua0Client::new(
             &self.base_url,
             chain_id,
@@ -145,5 +153,46 @@ impl SnapshotFeed for Aqua0Feed {
         publisher: Publisher<Self::Snapshot>,
     ) -> impl Future<Output = Result<(), FeedError>> + Send + 'static {
         run_http_poll_feed(self.feed_config, publisher, self.source)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use tycho_common::models::Chain;
+
+    use super::*;
+
+    fn builder() -> Aqua0FeedBuilder {
+        Aqua0FeedBuilder::new(
+            BookFeedConfig {
+                chain: Chain::Base,
+                tokens: Arc::new(HashMap::new()),
+                min_tvl_usd: 0.0,
+            },
+            HashSet::new(),
+        )
+    }
+
+    #[test]
+    fn build_refuses_invalid_samples_and_refresh() {
+        let token = Bytes::zero(20);
+        let one = BigUint::from(1u32);
+        for (what, builder) in [
+            ("no sizes", builder().sample_sizes(token.clone(), Vec::new())),
+            ("nine sizes", builder().sample_sizes(token.clone(), vec![one.clone(); 9])),
+            ("a zero size", builder().sample_sizes(token.clone(), vec![one, BigUint::default()])),
+            ("zero refresh", builder().markets_refresh(Duration::ZERO)),
+        ] {
+            assert!(
+                matches!(builder.build(), Err(FeedError::InvalidInput(_))),
+                "{what} was accepted"
+            );
+        }
+        assert!(builder()
+            .sample_sizes(token, vec![BigUint::from(1u32); 8])
+            .build()
+            .is_ok());
     }
 }

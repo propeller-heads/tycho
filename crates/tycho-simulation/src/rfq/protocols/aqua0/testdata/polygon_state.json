@@ -14,27 +14,25 @@
  "fee": 500,
  "tickSpacing": 10,
  "hooks": "0x246c81f41DAaaBD7e0f581112a4e072ef026A8c0",
+ "quotable": true,
  "directions": {
   "zeroForOne": [],
   "oneForZero": [
    {
-    "requestedAmountIn": "10000000",
-    "amountIn": "10000000",
-    "amountOut": "7705422",
+    "amountIn": "1297383",
+    "amountOut": "996607",
     "fullySupported": true,
-    "currentTick": 2538,
-    "sqrtPriceX96": "89950411434387885932947157651",
-    "ranges": [
-     {
-      "tickLower": 2540,
-      "tickUpper": 2670,
-      "liquidity": "1421601076"
-     }
-    ]
+    "gasEstimate": "893626"
+   },
+   {
+    "amountIn": "1688087",
+    "amountOut": "1295851",
+    "fullySupported": true,
+    "gasEstimate": "893626"
    }
   ]
  },
- "generatedAt": 1794583842,
- "expiresAt": 1794583852,
- "stateVersion": "0xeb67480823023176f5d59b7e2fadc4dab8667b71c86793fdb6070de005451993"
+ "generatedAt": 1796293907,
+ "expiresAt": 1796293917,
+ "stateVersion": "0x41435c3f937e3d826081f4089b485b595dc9b2041ed1429538de273f3289237c"
 }
