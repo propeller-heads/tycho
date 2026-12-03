@@ -2529,10 +2529,14 @@ mod test_serial_db {
     }
 
     #[test_log::test(tokio::test)]
-    async fn test_instance_batch_with_unsupported_op_writes_nothing() {
+    async fn test_instance_batch_with_failing_op_writes_nothing() {
         run_against_db(|connection_pool| async move {
             let (cached_gw, _instance, handle) = setup_instance_gateway(&connection_pool).await;
             let block_1 = get_sample_block(1);
+            let block_2 = get_sample_block(2);
+            // The state names block 2, which is neither in the batch nor stored.
+            let state =
+                ExtractionState { block_hash: block_2.hash.clone(), ..get_sample_extraction(1) };
 
             cached_gw
                 .start_transaction(&block_1, None)
@@ -2541,15 +2545,14 @@ mod test_serial_db {
                 .upsert_block(slice::from_ref(&block_1))
                 .await
                 .expect("Upsert block 1 ok");
-            // No public method stages it: `update_tokens` is a direct write.
             cached_gw
-                .add_op(WriteOp::UpdateTokens(Vec::new()))
+                .save_state(&state)
                 .await
-                .expect("Staging token updates ok");
+                .expect("Staging the state ok");
             let res = cached_gw.commit_transaction(0).await;
             handle.abort();
 
-            assert!(matches!(res, Err(StorageError::Unsupported(_))), "{res:?}");
+            assert!(matches!(res, Err(StorageError::NoRelatedEntity(_, _, _))), "{res:?}");
             let mut connection = connection_pool
                 .get()
                 .await
