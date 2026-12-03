@@ -33,6 +33,11 @@ const NO_TRADABLE_SIDE: &str =
 /// The error for a direction an earlier fill has used up.
 const USED_UP_BY_FILL: &str = "Metric side is used up by earlier fills in this route";
 
+/// The error for a continuation the depth pays less for, as a whole, than earlier swaps on the
+/// direction were paid: on a steep bid bin the walk's output falls as its input grows.
+const PAYS_LESS_THAN_PAID: &str =
+    "Metric depth pays less for the merged swap than earlier swaps in this route were paid";
+
 /// The error for a state that prices neither direction.
 const NO_LIQUIDITY: &str = "No liquidity";
 
@@ -220,7 +225,11 @@ impl MetricState {
             previous_output = bin.cumulative_volume.clone();
             previous_input = bin.cumulative_input_volume.clone();
         }
-        Err(SimulationError::InvalidInput("Metric depth holds no bin past this fill".into(), None))
+        // Only a fill deserialized with more input than its depth holds gets here.
+        Err(SimulationError::InvalidInput(
+            "Metric fill took more input than the depth holds".into(),
+            None,
+        ))
     }
 
     /// The limits of a swap in `direction` on the quoted book, before any fill.
@@ -232,17 +241,17 @@ impl MetricState {
             // An untradable side is no swap at any size, so there is no limit to report.
             return Err(SimulationError::InvalidInput(NO_TRADABLE_SIDE.into(), None));
         };
-        let aggregate = self.max_output(direction)?;
+        let output_cap = side.output_cap(&self.max_output(direction)?);
 
         // Metric's own accounting gives the exact input required to consume the whole book: the
         // last bin's cumulativeInputVolume. Prefer it over reconstructing the input from the
         // top-of-book price, which understates the limit by the cumulative price impact.
-        if side.last_bin.cumulative_volume <= aggregate {
+        if output_cap == side.last_bin.cumulative_volume {
             return Ok((
                 side.last_bin
                     .cumulative_input_volume
                     .clone(),
-                side.last_bin.cumulative_volume.clone(),
+                output_cap,
             ));
         }
 
@@ -254,9 +263,9 @@ impl MetricState {
             side.side,
             side.decimals,
             &side.last_bin.cumulative_input_volume,
-            &aggregate,
+            &output_cap,
         )?;
-        Ok((walk.consumed_input, aggregate))
+        Ok((walk.consumed_input, output_cap))
     }
 }
 
@@ -312,17 +321,12 @@ impl TradableSide<'_> {
         amount_in: &BigUint,
         max_output: &BigUint,
     ) -> Result<DepthQuote, SimulationError> {
-        let effective_max_output = self.output_cap(max_output);
-        let depth_fill = depth_output_for_input(
-            self.bins,
-            self.side,
-            self.decimals,
-            amount_in,
-            &effective_max_output,
-        )?;
+        let output_cap = self.output_cap(max_output);
+        let depth_fill =
+            depth_output_for_input(self.bins, self.side, self.decimals, amount_in, &output_cap)?;
         Ok(DepthQuote {
             amount_out: depth_fill.output,
-            max_output: effective_max_output,
+            output_cap,
             exhausted: depth_fill.exhausted,
         })
     }
@@ -336,7 +340,7 @@ enum MetricDirection {
 
 struct DepthQuote {
     amount_out: BigUint,
-    max_output: BigUint,
+    output_cap: BigUint,
     exhausted: bool,
 }
 
@@ -430,9 +434,12 @@ impl ProtocolSim for MetricState {
         // `depth_output_for_input` for the intra-bin rounding.
         let quote = side.quote(&merged_in, &max_output)?;
         let (amount, gas) = match previous {
-            Some(previous) => {
-                (saturating_sub(&quote.amount_out, &previous.amount_out), BigUint::ZERO)
+            // Recording less output than earlier swaps were paid would have the next swap pay the
+            // difference again.
+            Some(previous) if quote.amount_out < previous.amount_out => {
+                return Err(SimulationError::InvalidInput(PAYS_LESS_THAN_PAID.into(), None));
             }
+            Some(previous) => (&quote.amount_out - &previous.amount_out, BigUint::ZERO),
             None => (quote.amount_out.clone(), BigUint::from(METRIC_SWAP_GAS)),
         };
         // A partly filled swap records the merged input it was given, not the input the walk
@@ -449,7 +456,7 @@ impl ProtocolSim for MetricState {
         let result = GetAmountOutResult { amount, gas, new_state: Box::new(new_state) };
         if quote.exhausted {
             let taken_out = previous.map_or(BigUint::ZERO, |fill| fill.amount_out.clone());
-            let message = depth_shortfall_message(&amount_in, &quote.max_output, &taken_out);
+            let message = depth_shortfall_message(&amount_in, &quote.output_cap, &taken_out);
             return Err(SimulationError::InvalidInput(message, Some(result)));
         }
         Ok(result)
@@ -1078,9 +1085,10 @@ mod tests {
     fn depth_bin(cumulative_volume: &str, cumulative_input_volume: &str) -> MetricDepthBin {
         MetricDepthBin {
             bin_idx: 0,
-            // 2900 * 2^64. A bin's closing price is read only when the walk ends inside it. On bids
-            // a bin whose average is above 2900 is curved, which the curved-bid tests use; other
-            // tests that end inside a bin built with this helper set their own price.
+            // 2900 * 2^64. A bin's closing price is read only when the walk ends inside it, where
+            // it decides how the walk prices the bin, and tests that end inside a bin built with
+            // this helper rely on that: a bid bin averaging 2900 is flat and one averaging more is
+            // curved; an ask bin averaging more than 2900 has no curve.
             price: big("53495557813757699686400"),
             cumulative_volume: big(cumulative_volume),
             cumulative_input_volume: big(cumulative_input_volume),
@@ -1718,7 +1726,11 @@ mod tests {
             panic!("the other direction has no spot price after a fill");
         };
         assert_eq!(message, "Metric pool already quoted in this route");
-        assert!(matches!(price(&all), Err(SimulationError::InvalidInput(_, None))));
+        // The fill took the whole depth, which is below the inventory.
+        let Err(SimulationError::InvalidInput(message, None)) = price(&all) else {
+            panic!("a used-up side has no spot price");
+        };
+        assert_eq!(message, USED_UP_BY_FILL);
     }
 
     /// How far the price a small swap after a fill pays may fall from the spot price after that
@@ -1726,9 +1738,29 @@ mod tests {
     /// its price by about 7e-6, and the curve moves it by about as much again over the sale.
     const NEXT_SWAP_TOLERANCE: f64 = 3e-5;
 
-    /// The price `next` paid per unit of `amount_in`, in human units.
-    fn paid_per_unit(next: &GetAmountOutResult, amount_in: f64, out_decimals: u32) -> f64 {
-        sim::to_human(&next.amount, out_decimals) / amount_in
+    /// The WETH a further sale sells: 1e-4 WETH.
+    const NEXT_SALE: u128 = 100_000_000_000_000;
+
+    /// The USDC a further buy spends: 0.1 USDC.
+    const NEXT_BUY: u128 = 100_000;
+
+    /// The USDC per WETH a further sale on `state` pays.
+    fn next_sale_price(state: &MetricState) -> f64 {
+        let next = sell_weth(state, NEXT_SALE).unwrap();
+        sim::to_human(&next.amount, 6) / sim::to_human(&BigUint::from(NEXT_SALE), 18)
+    }
+
+    /// The WETH per USDC a further buy on `state` pays.
+    fn next_buy_price(state: &MetricState) -> f64 {
+        let next = buy_weth(state, NEXT_BUY).unwrap();
+        sim::to_human(&next.amount, 18) / sim::to_human(&BigUint::from(NEXT_BUY), 6)
+    }
+
+    fn assert_next_swap_pays(spot: f64, next_price: f64) {
+        assert!(
+            (spot - next_price).abs() / next_price < NEXT_SWAP_TOLERANCE,
+            "spot {spot}, next {next_price}"
+        );
     }
 
     /// One bid bin buying 1 WETH for 2950 USDC and closing at 2900, so it is curved. Its curve
@@ -1762,12 +1794,7 @@ mod tests {
             .spot_price(&weth(), &usdc())
             .unwrap();
 
-        let next = sell_weth(metric_state(&filled), 100_000_000_000_000).unwrap();
-        let next_price = paid_per_unit(&next, 1e-4, 6);
-        assert!(
-            (spot - next_price).abs() / next_price < NEXT_SWAP_TOLERANCE,
-            "spot {spot}, next {next_price}"
-        );
+        assert_next_swap_pays(spot, next_sale_price(metric_state(&filled)));
         assert!((spot - 2950.0).abs() > 0.5, "spot {spot} is the bin's average");
     }
 
@@ -1792,12 +1819,7 @@ mod tests {
 
         let opening = 2950.0 * 2900.0 / 2850.0;
         assert!((spot - opening).abs() / opening < 1e-9, "spot {spot}");
-        let next = sell_weth(metric_state(&filled), 100_000_000_000_000).unwrap();
-        let next_price = paid_per_unit(&next, 1e-4, 6);
-        assert!(
-            (spot - next_price).abs() / next_price < NEXT_SWAP_TOLERANCE,
-            "spot {spot}, next {next_price}"
-        );
+        assert_next_swap_pays(spot, next_sale_price(metric_state(&filled)));
     }
 
     /// Past `I - E` the walk pays the bin's proportional share, so the next unit pays the bin's
@@ -1810,32 +1832,57 @@ mod tests {
             .unwrap();
 
         assert!((spot - 2950.0).abs() / 2950.0 < 1e-9, "spot {spot}");
-        let next = sell_weth(metric_state(&filled), 1_000_000_000_000_000).unwrap();
-        let next_price = paid_per_unit(&next, 1e-3, 6);
-        assert!(
-            (spot - next_price).abs() / next_price < NEXT_SWAP_TOLERANCE,
-            "spot {spot}, next {next_price}"
-        );
+        assert_next_swap_pays(spot, next_sale_price(metric_state(&filled)));
     }
 
-    /// The bin buys 1 WETH for 3000 USDC and closes at 1800, so steeply that the walk's fill falls
-    /// as its input grows from about a quarter of the bin. The next unit is priced at the bin's
-    /// average, not at the walk's negative slope.
-    #[test]
-    fn spot_price_inside_a_steep_bid_bin_is_its_average() {
+    /// One bid bin buying 1 WETH for 3000 USDC and closing at 1800, so steeply that the walk's
+    /// fill falls as its input grows from about a quarter of the bin.
+    fn steep_bid_state() -> MetricState {
         let mut state = state();
         state.bid_ask.depth.bids = vec![MetricDepthBin {
             // 1800 * 2^64
             price: big("33204139332677192908800"),
             ..depth_bin("3000000000", "1000000000000000000")
         }];
+        state
+    }
 
-        let filled = sell_weth(&state, 300_000_000_000_000_000).unwrap();
+    /// Where the steep bin's fill falls, the spot price is the bin's average, not the walk's
+    /// negative slope, and a further sale is refused.
+    #[test]
+    fn spot_price_inside_a_steep_bid_bin_is_its_average() {
+        let filled = sell_weth(&steep_bid_state(), 300_000_000_000_000_000).unwrap();
         let spot = metric_state(&filled)
             .spot_price(&weth(), &usdc())
             .unwrap();
 
         assert!((spot - 3000.0).abs() / 3000.0 < 1e-9, "spot {spot}");
+        let Err(SimulationError::InvalidInput(message, None)) =
+            sell_weth(metric_state(&filled), NEXT_SALE)
+        else {
+            panic!("a sale the depth pays less for must be refused");
+        };
+        assert_eq!(message, PAYS_LESS_THAN_PAID);
+    }
+
+    /// After 0.25 WETH the steep bin pays 1285.71 USDC, and for 0.3 WETH only 1181.25, so a
+    /// further 0.05 WETH is refused instead of recording less than was paid, after which the next
+    /// leg would pay the difference again. Legs on the rising part still sum to the merged swap.
+    #[test]
+    fn continuation_the_steep_depth_pays_less_for_is_refused() {
+        let state = steep_bid_state();
+        let first = sell_weth(&state, 250_000_000_000_000_000).unwrap();
+
+        let Err(SimulationError::InvalidInput(message, None)) =
+            sell_weth(metric_state(&first), 50_000_000_000_000_000)
+        else {
+            panic!("a sale the depth pays less for must be refused");
+        };
+        assert_eq!(message, PAYS_LESS_THAN_PAID);
+
+        let second = sell_weth(metric_state(&first), 650_000_000_000_000_000).unwrap();
+        let merged = sell_weth(&state, 900_000_000_000_000_000).unwrap();
+        assert_eq!(first.amount + second.amount, merged.amount);
     }
 
     /// With 1500 USDC of inventory the walk charges the curved bid bin pro rata, so the next unit
@@ -1851,12 +1898,7 @@ mod tests {
             .unwrap();
 
         assert!((spot - 2950.0).abs() / 2950.0 < 1e-9, "spot {spot}");
-        let next = sell_weth(metric_state(&filled), 1_000_000_000_000_000).unwrap();
-        let next_price = paid_per_unit(&next, 1e-3, 6);
-        assert!(
-            (spot - next_price).abs() / next_price < NEXT_SWAP_TOLERANCE,
-            "spot {spot}, next {next_price}"
-        );
+        assert_next_swap_pays(spot, next_sale_price(metric_state(&filled)));
     }
 
     /// With 0.5 WETH of inventory the walk charges the curved ask bin pro rata, so the next USDC
@@ -1872,12 +1914,7 @@ mod tests {
             .unwrap();
 
         assert!((spot * 3000.0 - 1.0).abs() < 1e-9, "spot {spot}");
-        let next = buy_weth(metric_state(&bought), 1_000_000).unwrap();
-        let next_price = paid_per_unit(&next, 1.0, 18);
-        assert!(
-            (spot - next_price).abs() / next_price < NEXT_SWAP_TOLERANCE,
-            "spot {spot}, next {next_price}"
-        );
+        assert_next_swap_pays(spot, next_buy_price(metric_state(&bought)));
     }
 
     /// After `r` USDC the next USDC buys 1 / sqrt(2900² + 4·100·r) WETH: about 1 / 2900 after
@@ -1895,12 +1932,7 @@ mod tests {
             .unwrap();
 
         assert!((spot * price - 1.0).abs() < 1e-9, "spot {spot}");
-        let next = buy_weth(metric_state(&bought), 100_000).unwrap();
-        let next_price = paid_per_unit(&next, 0.1, 18);
-        assert!(
-            (spot - next_price).abs() / next_price < NEXT_SWAP_TOLERANCE,
-            "spot {spot}, next {next_price}"
-        );
+        assert_next_swap_pays(spot, next_buy_price(metric_state(&bought)));
     }
 
     #[test]
