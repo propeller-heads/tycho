@@ -166,15 +166,16 @@ fn quotes_fallback(protocol_system: &str) -> bool {
         !SIGNED_QUOTE_FALLBACK_PROTOCOL_SYSTEMS.contains(&protocol_system)
 }
 
-/// Gas `HanjiFallbackRouter` adds to a Hanji fill on top of `FALLBACK_ROUTER_OVERHEAD_GAS`: reading
-/// the orderbook's config, approving and revoking an ERC20 input or unwrapping a native one,
-/// wrapping a native output, forwarding the output and returning the unfilled input. Measured on a
-/// Base fork as the router's swap minus the same fill by a contract calling the orderbook directly,
-/// for 0.5 WETH, 1,000 USDC or 0.01 cbBTC in each direction of the three markets: 70k selling WETH
-/// for USDC, 133k buying WETH with USDC, 82k selling and 111k buying cbBTC for USDC, 105k selling
-/// cbBTC for WETH and 106k buying it with WETH, a median of 106k. One budget for all of them: the
-/// estimate ranks routes, and this is the typical cost.
-const HANJI_FALLBACK_ROUTER_GAS: u64 = 65_000;
+/// Gas a Hanji swap through `HanjiFallbackRouter` costs beyond the orderbook fill, the transfers
+/// and `FALLBACK_ROUTER_OVERHEAD_GAS`. The router's own work (reading the orderbook's config,
+/// approving and revoking an ERC20 input or unwrapping a native one, wrapping a native output and
+/// forwarding it) costs almost nothing net: zeroing its balance and the allowance earns refunds
+/// that pay for it. What remains is the TychoRouter's work the estimate does not itemise. Fitted to
+/// 504 swaps in all six directions of the three markets, simulated through the router on Base
+/// mainnet state between blocks 65,461,609 and 65,463,948: this value makes the median estimate
+/// equal the gas used, and 90% of the estimates fall within 2.5% of it. Fills that walk all five
+/// levels of a thin ETH side can cost up to 15% more than the estimate.
+const HANJI_FALLBACK_ROUTER_GAS: u64 = 58_000;
 
 /// Gas for the entrypoint's `quoteFor`, which `BaibaiFallbackRouter` calls on top of the fallback
 /// quote. It costs about 40k on Base but warms the entrypoint, so the BaiBai swap after it costs
@@ -716,10 +717,10 @@ mod tests {
 
         // user transfer (TransferFrom)         40_000  ← DEFAULT_TOKEN_TRANSFER_GAS
         // fallback router overhead             40_000  ← FALLBACK_ROUTER_OVERHEAD_GAS
-        // Hanji router work                    65_000  ← HANJI_FALLBACK_ROUTER_GAS
+        // Hanji router work                    58_000  ← HANJI_FALLBACK_ROUTER_GAS
         // pool gas                            100_000
         // fee output transfer                  60_000
-        assert_eq!(gas, BigUint::from(305_000u64));
+        assert_eq!(gas, BigUint::from(298_000u64));
     }
 
     #[test]
