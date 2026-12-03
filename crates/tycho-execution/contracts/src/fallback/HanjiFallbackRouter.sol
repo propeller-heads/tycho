@@ -21,10 +21,22 @@ error HanjiFallbackRouter__PartialFill(uint256 filled, uint256 requested);
 /// @title HanjiFallbackRouter
 /// @notice A `TychoFallbackRouter` whose primary is a Hanji proxy orderbook. The orderbook runs
 /// first, unquoted, and the fallback runs when it fails or fills too little.
-/// @dev Hanji has no quote a contract caller can trust: its quoter helper reads only the book
-/// whitelisted callers get, and a simulated fill costs as much as the fill itself. The book's
-/// usual failure is going empty a few seconds after its keepers stop pushing prices, which this
-/// router catches by running the orderbook first.
+/// @dev The fallback routers quote their primary on chain and run whichever of primary and
+/// fallback pays more. This router is the exception: it runs the orderbook first
+/// (`_runsPrimaryFirst`), for three reasons.
+/// - Hanji has no quote function that takes an amount. Its quoter helper returns only the
+///   levels of the book whitelisted callers get. A quote would mean re-implementing Hanji's fill
+///   rules here (whole shares, the market's scaling, a 1 bp fee rounded up), and Hanji changes its
+///   quoting logic from time to time behind unverified implementations.
+/// - Simulating the fill instead costs about as much as the fill: 840k to 1.29M gas.
+/// - The book's usual failure is going empty about 3 seconds after its keepers stop pushing
+///   prices. The fill then reverts or fails the fill checks below inside `executePrimary`, and
+///   the fallback runs anyway.
+///
+/// The cost: the orderbook fills even when the fallback pays more. Until Hanji whitelists this
+/// router, it also fills on the book for other contracts, which is about 2 bps wider on ETH/USDC
+/// and cbBTC/USDC and about 6 bps wider on cbBTC/ETH. Whitelisting the router removes that
+/// spread. Revisit if Hanji ships a quote function that takes an input amount.
 ///
 /// The swap is in ERC20s on both sides: where a market trades native ETH, the swap names `weth`,
 /// and the router unwraps an input and wraps an output. The swap's tokens must be the market's
@@ -97,6 +109,7 @@ contract HanjiFallbackRouter is TychoFallbackRouter {
         }
     }
 
+    /// @dev Hanji has no quote to compare with the fallback's: see the contract's notes.
     function _runsPrimaryFirst() internal pure override returns (bool) {
         return true;
     }
