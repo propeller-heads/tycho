@@ -108,6 +108,12 @@ library FallbackSwaps {
             uint8(TychoFallbackRouter.FallbackProtocol.AerodromeV1), pool
         );
     }
+
+    function slipstreams(address pool) internal pure returns (bytes memory) {
+        return abi.encodePacked(
+            uint8(TychoFallbackRouter.FallbackProtocol.Slipstreams), pool
+        );
+    }
 }
 
 error RevertingPool__Nope();
@@ -387,6 +393,7 @@ contract PropAMMFallbackRouterTest is PropAMMFallbackRouterTestBase {
         assertEq(uint8(TychoFallbackRouter.FallbackProtocol.Curve), 3);
         assertEq(uint8(TychoFallbackRouter.FallbackProtocol.FluidV1), 4);
         assertEq(uint8(TychoFallbackRouter.FallbackProtocol.AerodromeV1), 5);
+        assertEq(uint8(TychoFallbackRouter.FallbackProtocol.Slipstreams), 6);
     }
 
     /// 30 bps is the highest accepted fee; 31 reverts naming the value. The
@@ -434,13 +441,14 @@ contract PropAMMFallbackRouterTest is PropAMMFallbackRouterTestBase {
     function testProtocolDataLengthGuards() public {
         deal(USDC_ADDR, address(router), USDC_IN);
 
-        bytes[] memory entries = new bytes[](6);
+        bytes[] memory entries = new bytes[](7);
         entries[0] = FallbackSwaps.uniswapV2(USDC_WETH_USV2, 30);
         entries[1] = FallbackSwaps.uniswapV3(USDC_WETH_USV3);
         entries[2] = FallbackSwaps.uniswapV4(100, 1, address(0), bytes(""));
         entries[3] = FallbackSwaps.curve(TRIPOOL, 1, 0, 1);
         entries[4] = FallbackSwaps.fluidV1(FLUIDV1_LIQUIDITY, true);
         entries[5] = FallbackSwaps.aerodromeV1(USDC_WETH_USV2);
+        entries[6] = FallbackSwaps.slipstreams(USDC_WETH_USV3);
 
         TychoFallbackRouter.Swap memory swap_ =
             FallbackSwaps.swap(USDC_ADDR, WETH_ADDR, USDC_IN, BOB);
@@ -1237,7 +1245,7 @@ contract PropAMMFallbackRouterFluidTest is PropAMMFallbackRouterTestBase {
     }
 }
 
-/// @notice Aerodrome V1 lives on Base. Base has no Fluid, so this is also a deployment with
+/// @notice Aerodrome V1 and Slipstreams live on Base. Base has no Fluid, so this is also a deployment with
 /// that slot zeroed.
 contract PropAMMFallbackRouterAerodromeTest is
     PropAMMFallbackRouterTestBase,
@@ -1265,6 +1273,62 @@ contract PropAMMFallbackRouterAerodromeTest is
             IUniswapV3StaticQuoter(BASE_STATIC_QUOTER)
         );
         pamm = new MockPropAMM();
+    }
+
+    /// Eden's static quoter decodes `slot0` as seven words. A Slipstreams pool returns six.
+    function testUniswapV3QuoteOfSlipstreamsPool() public {
+        deal(BASE_WETH, address(router), 1 ether);
+
+        vm.expectRevert();
+        _quoteFallback(
+            FallbackSwaps.swap(BASE_WETH, BASE_USDC, 1 ether, BOB),
+            FallbackSwaps.uniswapV3(SLIPSTREAMS_WETH_USDC_POOL)
+        );
+    }
+
+    function testSlipstreamsQuoteMatchesFill() public {
+        uint256 amountIn = 1 ether;
+        TychoFallbackRouter.Swap memory swap_ =
+            FallbackSwaps.swap(BASE_WETH, BASE_USDC, amountIn, BOB);
+        bytes memory slipstreams =
+            FallbackSwaps.slipstreams(SLIPSTREAMS_WETH_USDC_POOL);
+        deal(BASE_WETH, address(router), amountIn);
+
+        uint256 quoted = _quoteFallback(swap_, slipstreams);
+        assertGt(quoted, 0);
+        // The simulation rolled back.
+        assertEq(IERC20(BASE_WETH).balanceOf(address(router)), amountIn);
+        assertEq(IERC20(BASE_USDC).balanceOf(BOB), 0);
+
+        router.swap(swap_, address(pamm), slipstreams);
+
+        assertEq(IERC20(BASE_USDC).balanceOf(BOB), quoted);
+        _assertRouterDrained(BASE_WETH, BASE_USDC);
+    }
+
+    function testSlipstreamsQuotedAbovePropAMM() public {
+        uint256 amountIn = 1 ether;
+        // 1 USDC per WETH.
+        pamm.setPrice(BASE_WETH, BASE_USDC, 1e6);
+        deal(BASE_USDC, address(pamm), 1e6);
+        deal(BASE_WETH, address(router), amountIn);
+
+        _expectFallbackSwap(
+            BASE_WETH,
+            BASE_USDC,
+            amountIn,
+            TychoFallbackRouter.FallbackProtocol.Slipstreams,
+            TychoFallbackRouter.FallbackReason.FallbackQuotedHigher
+        );
+        router.swap(
+            FallbackSwaps.swap(BASE_WETH, BASE_USDC, amountIn, BOB),
+            address(pamm),
+            FallbackSwaps.slipstreams(SLIPSTREAMS_WETH_USDC_POOL)
+        );
+
+        assertGt(IERC20(BASE_USDC).balanceOf(BOB), 1e6);
+        assertEq(IERC20(BASE_WETH).balanceOf(address(pamm)), 0);
+        _assertRouterDrained(BASE_WETH, BASE_USDC);
     }
 
     /// The pool's own quote is the fill: Solidly pools price their fee and
