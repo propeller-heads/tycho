@@ -16,6 +16,12 @@ use crate::encoding::{
 /// UniswapV2Factory.sol:26).
 const MAX_FEE_BPS: u16 = 10_000;
 
+/// The chains DODO AMM V2 is deployed on, the only ones the encoder builds for. Each has a
+/// `dodo_amm_v2` entry in `config/executor_deployments.json`, with the chain's factory as the
+/// executor's constructor argument.
+pub const DODO_AMM_V2_CHAINS: [Chain; 5] =
+    [Chain::Ethereum, Chain::Arbitrum, Chain::Base, Chain::Bsc, Chain::Polygon];
+
 /// Encodes a swap on a DODO AMM V2 pair, a Uniswap V2 pair whose fee is set per pair at creation.
 ///
 /// The swap data is the pool, the two tokens and the fee, packed in the layout
@@ -36,9 +42,9 @@ impl SwapEncoder for DodoAmmV2SwapEncoder {
         chain: Chain,
         _config: Option<HashMap<String, String>>,
     ) -> Result<Self, EncodingError> {
-        if chain != Chain::Base {
+        if !DODO_AMM_V2_CHAINS.contains(&chain) {
             return Err(EncodingError::FatalError(format!(
-                "DODO AMM V2 swaps are only supported on Base, not {chain}"
+                "DODO AMM V2 swaps are not supported on {chain}"
             )));
         }
         Ok(Self { executor_address })
@@ -233,10 +239,48 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_dodo_amm_v2_encoder_rejects_other_chains() {
-        let result = DodoAmmV2SwapEncoder::new(Bytes::zero(20), Chain::Ethereum, None);
+    #[rstest]
+    #[case::ethereum(Chain::Ethereum)]
+    #[case::arbitrum(Chain::Arbitrum)]
+    #[case::base(Chain::Base)]
+    #[case::bsc(Chain::Bsc)]
+    #[case::polygon(Chain::Polygon)]
+    fn test_dodo_amm_v2_encoder_builds_on_deployed_chains(#[case] chain: Chain) {
+        assert!(DodoAmmV2SwapEncoder::new(Bytes::zero(20), chain, None).is_ok());
+    }
+
+    #[rstest]
+    #[case::unichain(Chain::Unichain)]
+    #[case::plasma(Chain::Plasma)]
+    #[case::robinhood(Chain::Robinhood)]
+    #[case::arc(Chain::Arc)]
+    #[case::elysium(Chain::Elysium)]
+    fn test_dodo_amm_v2_encoder_rejects_other_chains(#[case] chain: Chain) {
+        let result = DodoAmmV2SwapEncoder::new(Bytes::zero(20), chain, None);
 
         assert!(matches!(result, Err(EncodingError::FatalError(_))));
+    }
+
+    /// The encoder builds exactly where the executor is configured for deployment.
+    #[test]
+    fn test_dodo_amm_v2_chains_match_executor_deployments() {
+        let deployments: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../config/executor_deployments.json"))
+                .unwrap();
+        let mut deployed: Vec<String> = deployments
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(_, protocols)| protocols.get("dodo_amm_v2").is_some())
+            .map(|(chain, _)| chain.clone())
+            .collect();
+        let mut supported: Vec<String> = DODO_AMM_V2_CHAINS
+            .iter()
+            .map(Chain::to_string)
+            .collect();
+        deployed.sort();
+        supported.sort();
+
+        assert_eq!(deployed, supported);
     }
 }

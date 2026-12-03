@@ -2,6 +2,9 @@
 pragma solidity ^0.8.26;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {
+    SafeERC20
+} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {ERC20Mock} from "@openzeppelin/contracts/mocks/token/ERC20Mock.sol";
 import {
     IUniswapV2Pair
@@ -651,5 +654,167 @@ contract DodoAmmV2RouterTest is TychoRouterTestSetup, DodoAmmV2Base {
             )
         );
         vm.stopPrank();
+    }
+}
+
+/// @dev The executor on the other chains DODO AMM V2 is deployed on, built with the constructor
+///      arguments `config/executor_deployments.json` deploys it with on that chain: one real pair
+///      per chain, on a fork where it holds reserves, swapped in both directions at the formula,
+///      and refused with any other fee.
+contract DodoAmmV2OtherChainsTest is Test, DodoAmmV2Base {
+    // Ethereum's USDT returns nothing from `transfer`.
+    using SafeERC20 for IERC20;
+
+    address constant RECEIVER = address(0xB0B);
+    string constant DEPLOYMENTS = "../config/executor_deployments.json";
+
+    /// @dev A pair, its fee, its two tokens and an input of each that the test sells.
+    struct ChainPair {
+        string chain;
+        uint256 forkBlock;
+        address pair;
+        uint16 fee;
+        address token0;
+        address token1;
+        uint256 amountIn0;
+        uint256 amountIn1;
+    }
+
+    DodoAmmV2ExecutorExposed executor;
+
+    /// @dev Forks `p.chain` at `p.forkBlock` and deploys the executor with that chain's
+    ///      `dodo_amm_v2` constructor arguments, then checks them against the factory: its
+    ///      registry returns the pair for the tokens and fee, and so does the executor's CREATE2.
+    function _deployOn(ChainPair memory p) internal {
+        vm.createSelectFork(vm.rpcUrl(p.chain), p.forkBlock);
+        string memory deployments = vm.readFile(DEPLOYMENTS);
+        string memory key = string.concat("$['", p.chain, "']['dodo_amm_v2']");
+        assertEq(
+            vm.parseJsonString(deployments, string.concat(key, ".contract")),
+            "DodoAmmV2Executor"
+        );
+        address factory =
+            vm.parseJsonAddress(deployments, string.concat(key, ".args[0]"));
+        bytes32 initCodeHash =
+            vm.parseJsonBytes32(deployments, string.concat(key, ".args[1]"));
+        assertEq(initCodeHash, DODO_INIT_CODE_HASH);
+        executor = new DodoAmmV2ExecutorExposed(factory, initCodeHash);
+
+        assertEq(
+            IDodoAmmV2Factory(factory).getPair(p.token0, p.token1, p.fee),
+            p.pair
+        );
+        assertEq(executor.pairFor(p.token0, p.token1, p.fee), p.pair);
+        assertEq(IDodoAmmV2Pair(p.pair).feeRate(), p.fee);
+        assertEq(IUniswapV2Pair(p.pair).token0(), p.token0);
+        assertEq(IUniswapV2Pair(p.pair).token1(), p.token1);
+    }
+
+    /// @dev Sends `amountIn` to the pair as the router would, swaps through the executor and
+    ///      checks the receiver got the formula's output at the pair's fee, an amount where one
+    ///      bps more or less floors to a different output.
+    function _swapAndCheck(
+        ChainPair memory p,
+        address tokenIn,
+        address tokenOut,
+        uint256 amountIn
+    ) internal {
+        uint256 expected = _quote(p.pair, tokenIn, amountIn, p.fee);
+        assertGt(expected, 0);
+        assertNotEq(expected, _quote(p.pair, tokenIn, amountIn, p.fee + 1));
+        assertNotEq(expected, _quote(p.pair, tokenIn, amountIn, p.fee - 1));
+
+        deal(tokenIn, address(this), amountIn);
+        IERC20(tokenIn).safeTransfer(p.pair, amountIn);
+        uint256 before = IERC20(tokenOut).balanceOf(RECEIVER);
+        executor.swap(
+            amountIn,
+            abi.encodePacked(p.pair, tokenIn, tokenOut, p.fee),
+            RECEIVER
+        );
+        assertEq(IERC20(tokenOut).balanceOf(RECEIVER) - before, expected);
+    }
+
+    /// @dev Both directions at the formula, then every other fee near the pair's, 0 and Base's
+    ///      default 30 are refused before the pair is called.
+    function _checkChain(ChainPair memory p) internal {
+        _deployOn(p);
+        _swapAndCheck(p, p.token0, p.token1, p.amountIn0);
+        _swapAndCheck(p, p.token1, p.token0, p.amountIn1);
+
+        uint16[4] memory wrongFees = [uint16(0), p.fee - 1, p.fee + 1, 10001];
+        for (uint256 i; i < wrongFees.length; ++i) {
+            vm.expectRevert(DodoAmmV2Executor__InvalidTarget.selector);
+            executor.swap(
+                p.amountIn0,
+                abi.encodePacked(p.pair, p.token0, p.token1, wrongFees[i]),
+                RECEIVER
+            );
+        }
+    }
+
+    /// @dev DODO/USDT, fee 30, at the stop block of the ethereum `test_dodo_usdt` range.
+    function testEthereumDodoUsdtFee30() public {
+        _checkChain(
+            ChainPair({
+                chain: "ethereum",
+                forkBlock: 22_948_000,
+                pair: 0xB5B61Dadc56539B162b4f1a5E89D454282ab934d,
+                fee: 30,
+                token0: 0x43Dfc4159D86F3A37A5A4B3D4580b888ad7d4DDd,
+                token1: 0xdAC17F958D2ee523a2206206994597C13D831ec7,
+                amountIn0: 1000e18,
+                amountIn1: 100e6
+            })
+        );
+    }
+
+    /// @dev UXLINK/WETH, fee 1000 (the indexer's largest), at the stop block of the arbitrum
+    ///      range.
+    function testArbitrumUxlinkWethFee1000() public {
+        _checkChain(
+            ChainPair({
+                chain: "arbitrum",
+                forkBlock: 382_081_000,
+                pair: 0x83f838015B6760efBb95c93e00cb4C9f5b0663FC,
+                fee: 1000,
+                token0: 0x1A6B3A62391ECcaaa992ade44cd4AFe6bEC8CfF1,
+                token1: 0x82aF49447D8a07e3bd95BD0d56f35241523fBab1,
+                amountIn0: 1e25,
+                amountIn1: 1e15
+            })
+        );
+    }
+
+    /// @dev BINA/NPW, fee 500, at the stop block of the bsc `test_bina_npw_fee500` range.
+    function testBscBinaNpwFee500() public {
+        _checkChain(
+            ChainPair({
+                chain: "bsc",
+                forkBlock: 63_847_267,
+                pair: 0x87726702af1aBac2bB6e2a6C13000586FDba9aC7,
+                fee: 500,
+                token0: 0x0c5429E9dd1362bfb55c31c01B7f0f38f5f64444,
+                token1: 0xf160A74B5F38DF9B9f33aBf982D5Ca0e33024444,
+                amountIn0: 10e18,
+                amountIn1: 100e18
+            })
+        );
+    }
+
+    /// @dev KVL/KIVOT, fee 30, at the stop block of the polygon `test_kivot_fee30` range.
+    function testPolygonKvlKivotFee30() public {
+        _checkChain(
+            ChainPair({
+                chain: "polygon",
+                forkBlock: 82_521_395,
+                pair: 0x4B51877f0e3AA2f9EB20F3ebFF1117E2ACc5b2C2,
+                fee: 30,
+                token0: 0xa7C33E20c03E811363d42f659cc9B42a30245736,
+                token1: 0xCE31C9ff421187da7A74B1aFa52ECFC2950b585A,
+                amountIn0: 1e18,
+                amountIn1: 1e18
+            })
+        );
     }
 }
