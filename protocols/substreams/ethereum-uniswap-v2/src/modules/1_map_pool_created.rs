@@ -16,8 +16,9 @@ use tycho_substreams::prelude::*;
 #[derive(Debug, Default, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 enum PairCreatedKind {
-    /// Uniswap V2: `PairCreated(address indexed, address indexed, address, uint256)`. Every pair
-    /// charges 30 bps.
+    /// Uniswap V2: `PairCreated(address indexed, address indexed, address, uint256)`. Each pair
+    /// gets the static `fee` 30 and its `pool_address`; the forks whose fee differs (PancakeSwap
+    /// V2 charges 25) do not read that `fee`.
     #[default]
     Uniswap,
     /// DODO AMM V2: `PairCreated(address indexed, address indexed, address, uint256 feeRate,
@@ -26,16 +27,32 @@ enum PairCreatedKind {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Params {
     factory_address: String,
     protocol_type_name: String,
-    /// Absent in every Uniswap V2 fork manifest, which keeps their output unchanged.
+    /// Defaults to `uniswap`, which every manifest but the DODO one uses.
     #[serde(default)]
     pair_created_kind: PairCreatedKind,
     /// DODO only: pairs whose feeRate is above this (in bps) are not indexed, so their Sync events
-    /// are ignored as well. The Uniswap branch ignores it.
+    /// are ignored as well. Setting it with the Uniswap kind is an error.
     #[serde(default)]
     max_fee: Option<u64>,
+}
+
+impl Params {
+    /// Parses the module's params, refusing unknown keys and a `max_fee` the kind cannot apply.
+    fn parse(params: &str) -> Result<Self, String> {
+        let parsed: Self = serde_qs::from_str(params)
+            .map_err(|err| format!("Invalid params {params:?}: {err}"))?;
+        if parsed.pair_created_kind == PairCreatedKind::Uniswap && parsed.max_fee.is_some() {
+            return Err(format!(
+                "Invalid params {params:?}: max_fee needs pair_created_kind=dodo, since Uniswap \
+                 pairs carry no fee to compare"
+            ));
+        }
+        Ok(parsed)
+    }
 }
 
 #[substreams::handlers::map]
@@ -45,7 +62,7 @@ pub fn map_pools_created(
 ) -> Result<BlockChanges, substreams::errors::Error> {
     let mut new_pools: Vec<TransactionChanges> = vec![];
 
-    let params: Params = serde_qs::from_str(params.as_str()).expect("Unable to deserialize params");
+    let params = Params::parse(&params).map_err(substreams::errors::Error::msg)?;
 
     get_pools(&block, &mut new_pools, &params);
 
@@ -97,7 +114,8 @@ fn get_pools(block: &eth::Block, new_pools: &mut Vec<TransactionChanges>, params
                         return;
                     }
                     // feeRate is in bps, the unit of the Uniswap branch's `fee`, and the factory
-                    // sets it only in createPair, so it is static for the pair's life.
+                    // sets it only in createPair, so it is static for the pair's life. No
+                    // `pool_address`: the component id is the pair address, and nothing reads it.
                     let static_att = vec![Attribute {
                         name: "fee".to_string(),
                         value: event.fee_rate.to_signed_bytes_be(),
@@ -242,15 +260,15 @@ mod tests {
     }
 
     fn run(block: &eth::Block, params: &str) -> Vec<TransactionChanges> {
-        let params: Params = serde_qs::from_str(params).unwrap();
+        let params = Params::parse(params).unwrap();
         let mut new_pools = vec![];
         get_pools(block, &mut new_pools, &params);
         new_pools
     }
 
-    /// The output the Uniswap branch produced before the DODO branch existed, written out as the
-    /// code on main built it.
-    fn uniswap_output_on_main(block: &eth::Block) -> TransactionChanges {
+    /// The Uniswap branch's output for the pair in `block`, written out field by field rather than
+    /// built through `pool_creation`.
+    fn expected_uniswap_output(block: &eth::Block) -> TransactionChanges {
         let tx = &block.transaction_traces[0];
         let pair = PAIR.to_vec();
         let tycho_tx: Transaction = tx.into();
@@ -312,28 +330,73 @@ mod tests {
         }
     }
 
-    fn dodo_static_fee(changes: &[TransactionChanges]) -> Vec<Attribute> {
-        assert_eq!(changes.len(), 1);
-        changes[0].component_changes[0]
-            .static_att
-            .clone()
-    }
-
     #[test]
-    fn test_uniswap_output_unchanged() {
+    fn test_uniswap_pair_output() {
         let block = uniswap_block();
         let params =
             "factory_address=5C69bEe701ef814a2B6a3EDD4B1652CB9cc5aA6f&protocol_type_name=uniswap_v2_pool";
 
-        assert_eq!(run(&block, params), vec![uniswap_output_on_main(&block)]);
+        assert_eq!(run(&block, params), vec![expected_uniswap_output(&block)]);
     }
 
     #[test]
-    fn test_uniswap_ignores_max_fee() {
-        let block = uniswap_block();
+    fn test_max_fee_with_uniswap_kind_is_rejected() {
         let params = "factory_address=5C69bEe701ef814a2B6a3EDD4B1652CB9cc5aA6f&protocol_type_name=uniswap_v2_pool&max_fee=10";
 
-        assert_eq!(run(&block, params), vec![uniswap_output_on_main(&block)]);
+        let err = Params::parse(params).unwrap_err();
+        assert!(err.contains("max_fee needs pair_created_kind=dodo"), "{err}");
+    }
+
+    #[test]
+    fn test_unknown_params_are_rejected() {
+        for typo in ["pair_create_kind=dodo", "maxfee=1000"] {
+            let params = format!("factory_address=1909B6842964030aF3897bdf8ba760bD91439463&protocol_type_name=dodo_amm_v2_pool&{typo}");
+
+            let err = Params::parse(&params).unwrap_err();
+            assert!(err.contains("unknown field"), "{typo}: {err}");
+        }
+    }
+
+    /// Every manifest of the package passes `map_pools_created` params that parse, and only the
+    /// DODO one sets the new keys.
+    #[test]
+    fn test_every_manifest_params_parse() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut manifests = 0;
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string();
+            if !name.ends_with(".yaml") ||
+                name == "buf.gen.yaml" ||
+                name.starts_with("integration_test")
+            {
+                continue;
+            }
+            let manifest = std::fs::read_to_string(&path).unwrap();
+            let lines: Vec<&str> = manifest
+                .lines()
+                .filter_map(|line| {
+                    line.trim()
+                        .strip_prefix("map_pools_created: ")
+                })
+                .collect();
+            assert_eq!(lines.len(), 1, "{name}");
+            let params = Params::parse(lines[0]).unwrap_or_else(|err| panic!("{name}: {err}"));
+            if name == "base-dodo-amm-v2.yaml" {
+                assert_eq!(params.pair_created_kind, PairCreatedKind::Dodo);
+                assert_eq!(params.max_fee, Some(1000));
+            } else {
+                assert_eq!(params.pair_created_kind, PairCreatedKind::Uniswap, "{name}");
+                assert_eq!(params.max_fee, None, "{name}");
+            }
+            manifests += 1;
+        }
+        assert_eq!(manifests, 14);
     }
 
     #[test]
@@ -348,15 +411,16 @@ mod tests {
 
     #[test]
     fn test_dodo_pair_gets_fee_rate() {
-        for fee_rate in [30u64, 1000] {
+        // Each feeRate with the bytes `BigInt::to_signed_bytes_be` writes for it.
+        for (fee_rate, fee_bytes) in [(30u64, vec![0x1e]), (1000, vec![0x03, 0xe8])] {
             let block = dodo_block(fee_rate);
             let changes = run(&block, DODO_PARAMS);
 
-            let mut expected = uniswap_output_on_main(&block);
+            let mut expected = expected_uniswap_output(&block);
             let component = &mut expected.component_changes[0];
             component.static_att = vec![Attribute {
                 name: "fee".to_string(),
-                value: BigInt::from(fee_rate).to_signed_bytes_be(),
+                value: fee_bytes,
                 change: ChangeType::Creation.into(),
             }];
             component
@@ -376,11 +440,20 @@ mod tests {
     }
 
     #[test]
-    fn test_dodo_without_max_fee_indexes_every_fee() {
+    fn test_dodo_without_max_fee_indexes_a_fee_above_1000() {
         let params = "factory_address=1909B6842964030aF3897bdf8ba760bD91439463&protocol_type_name=dodo_amm_v2_pool&pair_created_kind=dodo";
 
-        let static_att = dodo_static_fee(&run(&dodo_block(4900), params));
-        assert_eq!(static_att[0].value, BigInt::from(4900).to_signed_bytes_be());
+        let changes = run(&dodo_block(4900), params);
+
+        assert_eq!(changes.len(), 1);
+        assert_eq!(
+            changes[0].component_changes[0].static_att,
+            vec![Attribute {
+                name: "fee".to_string(),
+                value: vec![0x13, 0x24],
+                change: ChangeType::Creation.into(),
+            }]
+        );
     }
 
     #[test]
