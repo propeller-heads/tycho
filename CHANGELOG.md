@@ -1,3 +1,31 @@
+## [0.550.0](https://github.com/propeller-heads/tycho/compare/0.549.0...0.550.0) (2026-12-03)
+
+
+### ⚠ BREAKING CHANGES
+
+* **tycho-simulation:** code that makes `AfterSwapParameters` with a struct literal must set
+`pool_after_swap`. A handler that does not read the pool can use `PoolAfterSwap::default()`.
+
+### Features
+
+* **common:** add the admin pause request and response DTOs ([0ec6776](https://github.com/propeller-heads/tycho/commit/0ec6776bcdf1e7c223374d523b708cab96f07497))
+* **execution:** let a caller set a solution's min_amount_out ([038602c](https://github.com/propeller-heads/tycho/commit/038602ccc1a2e708303ee6bd7fcb1d316e7ecfb3))
+* **indexer:** answer admin requests to pause and unpause components ([f014a1a](https://github.com/propeller-heads/tycho/commit/f014a1a0a1363a510b4f3fcc10603c2712605647))
+* **indexer:** serve the admin pause endpoints from the indexer ([669035f](https://github.com/propeller-heads/tycho/commit/669035f7c0ea66050171ede440b0eb9ef0ea2831))
+* **storage:** look up the protocol system of components ([2c661fa](https://github.com/propeller-heads/tycho/commit/2c661fac3e5d7f97523dbbc54645312b23f7f3c0))
+* **storage:** unpause only the pauses of one protocol system ([dbbdd0f](https://github.com/propeller-heads/tycho/commit/dbbdd0fac486b01d295dea91c58b25e8b52f6883))
+* **tycho-simulation:** add types for the V4 pool after a swap ([e342272](https://github.com/propeller-heads/tycho/commit/e342272de2f0218cd3e98fdfd1babfaa00ab71d3))
+* **tycho-simulation:** carry the post-swap pool in AfterSwapParameters ([3c51e16](https://github.com/propeller-heads/tycho/commit/3c51e160c81ba803dbef219af60306645dc3e159))
+
+
+### Bug Fixes
+
+* **tycho-simulation:** give the hook handler the V4 pool after the swap ([6447f82](https://github.com/propeller-heads/tycho/commit/6447f82fa50e038bf40fd674facd526e4928efdd))
+* **tycho-simulation:** keep InvalidInput when afterSwap refuses a swap ([229589a](https://github.com/propeller-heads/tycho/commit/229589aa79880894d2db6184098feba501099792))
+* **tycho-simulation:** record the fees that a V4 swap accrues ([c0c6966](https://github.com/propeller-heads/tycho/commit/c0c6966b24a8c6d47cccbd77fdf9eaf84027d40e))
+* **tycho-simulation:** run generic V4 afterSwap on the post-swap price ([3032fd1](https://github.com/propeller-heads/tycho/commit/3032fd12f118f36ae2e20a607c82ed86af969c6a))
+* **tycho-simulation:** write the swap fee state before generic afterSwap ([54989c8](https://github.com/propeller-heads/tycho/commit/54989c8f3f27760ceafd91976ad25b7af848cdf4))
+
 ## [0.549.0](https://github.com/propeller-heads/tycho/compare/0.548.1...0.549.0) (2026-12-03)
 
 
