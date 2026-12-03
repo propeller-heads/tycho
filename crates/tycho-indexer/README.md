@@ -62,7 +62,7 @@ Tycho's RPC service allows clients to query historical data and current state in
 
 #### Protocol System Requirement
 
-`/contract_state`, `/protocol_state`, `/protocol_components` and `/traced_entry_points` require `protocol_system`. Use a name from `/v1/protocol_systems`. A request without the field gets a 400. On `/contract_state` and `/protocol_state`, an empty or blank value also gets a 400, and the response includes the changes of that protocol system that the server has not yet written to the database. On `/component_tvl` the field is optional: with it, the response holds the TVL of that protocol system's components; without it, the TVL of all active protocol systems, or of your plan's protocol systems if your plan limits them. An empty or blank value counts as no value.
+`/contract_state`, `/protocol_state`, `/protocol_components` and `/traced_entry_points` require `protocol_system`. Use a name from `/v1/protocol_systems`. A request without the field gets a 400. On `/contract_state` and `/protocol_state`, an empty or blank value also gets a 400. On `/contract_state`, `/protocol_state` and `/protocol_components`, the response includes the changes of that protocol system that the server has not yet written to the database. On `/component_tvl` the field is optional: with it, the response holds the TVL of that protocol system's components; without it, the TVL of all active protocol systems, or of your plan's protocol systems if your plan limits them. An empty or blank value counts as no value.
 
 #### Cache Management
 
