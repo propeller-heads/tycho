@@ -1,0 +1,25 @@
+{
+ "schemaVersion": "aqua0-rfq-state-v1",
+ "componentId": "0xbf028d2f0703dfdca04c3acfa262018f07aeb37bf21470c64c4d7fec55b8d525",
+ "protocolSystem": "rfq:aqua0",
+ "protocolTypeName": "aqua0_jit_pool",
+ "chainId": 42161,
+ "poolId": "0xd0c66cc0582655963e82a87d65ceb484e6125a90aec30c92bddf839ae129fa05",
+ "classId": "94431658798343993845680158105738677744077089452389695736664801547485817993733",
+ "poolManager": "0x360E68faCcca8cA495c1B759Fd9EEe466db9FB32",
+ "tokens": [
+  "0x004B506865409877C9fA29bfb1ebA929984B9bbC",
+  "0xaf88d065e77c8cC2239327C5EDb3A432268e5831"
+ ],
+ "fee": 100,
+ "tickSpacing": 1,
+ "hooks": "0x90a99a9c0B2Fe748e6600dc4A9A8b814292428C0",
+ "quotable": false,
+ "directions": {
+  "zeroForOne": [],
+  "oneForZero": []
+ },
+ "generatedAt": 1796293908,
+ "expiresAt": 1796293918,
+ "stateVersion": "0x075cc7551e10ddf459142ac8d074cc0c3577f325828f1c6092d9cda4b25e26bd"
+}
