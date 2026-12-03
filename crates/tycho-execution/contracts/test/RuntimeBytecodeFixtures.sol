@@ -90,6 +90,8 @@ abstract contract RuntimeBytecodeFixtures is CommonBase, StdCheats {
         _executor("EkuboV3Robinhood", "robinhood", "ekubo_v3");
         _executor("FermiSwap", "ethereum", "vm:fermiswap");
         _executor("FluidV1", "ethereum", "fluid_v1");
+        _executor("Hanji", "base", "pamm:hanji");
+        _executor("Kipseli", "base", "pamm:kipseli");
         _executor("LidoV4", "ethereum", "lido_v4");
         _executor("LiquidityParty", "ethereum", "vm:liquidityparty");
         _executor("LunarBase", "base", "lunarbase");
@@ -107,6 +109,7 @@ abstract contract RuntimeBytecodeFixtures is CommonBase, StdCheats {
         _executor("UniswapV2", "ethereum", "uniswap_v2");
         _executor("UniswapV3", "ethereum", "uniswap_v3");
         _executor("UniswapV4", "ethereum", "uniswap_v4");
+        _executor("UniswapV4Elysium", "elysium", "uniswap_v4");
         // Stands in for whichever hook executor uniswap_v4_hooks is tested against.
         _executor("UniswapV4Angstrom", "ethereum", "uniswap_v4");
         _executor("UniswapV4Robinhood", "robinhood", "uniswap_v4");
@@ -133,10 +136,19 @@ abstract contract RuntimeBytecodeFixtures is CommonBase, StdCheats {
         if (chain.eq(ETHEREUM)) return 23_000_000;
         // No BSC or Robinhood constructor reads chain state yet, and the one Base constructor
         // that does pins its own block; these only pin the fork. All are past every address the
-        // deployment config names on the chain, except BaiBai's entrypoint on Base.
+        // deployment config names on the chain, with two exceptions. BaiBai's entrypoint on Base
+        // has no code at this block; its fixture pins its own. Kipseli's router on BSC has no code
+        // at this block; its constructor only checks that the address is non-zero.
         if (chain.eq("base")) return 46_500_000;
         if (chain.eq("bsc")) return 46_793_446;
         if (chain.eq("robinhood")) return 80_000_000;
+        // No Elysium constructor among the fixtures (UniswapV4Executor alone) reads chain state;
+        // the block only pins the fork, past the PoolManager the fixture is built with. The
+        // executor's Angstrom argument from the elysium section of
+        // config/executor_deployments.json has no code on Elysium: the constructor only stores
+        // it, and the executor calls it only for a pool whose hook is that address, which no
+        // Elysium pool has.
+        if (chain.eq("elysium")) return 6_024_400;
         revert(
             string.concat(chain, " has no fork block; add one to _forkBlock")
         );

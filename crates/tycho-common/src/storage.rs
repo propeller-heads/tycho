@@ -296,6 +296,21 @@ pub trait ProtocolGateway {
         pagination_params: Option<&PaginationParams>,
     ) -> Result<WithTotal<Vec<ProtocolComponent>>, StorageError>;
 
+    /// Looks up the protocol system of components.
+    ///
+    /// # Parameters
+    /// - `chain` The chain of the components.
+    /// - `ids` The external ids of the components.
+    ///
+    /// # Returns
+    /// The protocol system of each id that has a component on the chain. Leaves out ids with no
+    /// component and ids whose component was deleted. Err if storage access failed.
+    async fn get_component_protocol_systems(
+        &self,
+        chain: &Chain,
+        ids: &[&str],
+    ) -> Result<HashMap<ComponentId, ProtocolSystem>, StorageError>;
+
     /// Retrieves owners of tokens
     ///
     /// Queries for owners (protocol components) of tokens that have a certain minimum
@@ -539,18 +554,21 @@ pub trait ComponentPauseGateway {
 
     /// Ends admin pauses of components.
     ///
-    /// Ended pauses stay stored as history. Ids that are not paused are ignored.
+    /// Ended pauses stay in storage as history. Ids with no pause under `system` are skipped.
     ///
     /// # Parameters
     /// - `chain` The chain of the components.
+    /// - `system` The protocol system the pauses were recorded under.
     /// - `component_ids` The external ids of the components to unpause.
     /// - `unpause` Who ended the pauses and why, stored on every pause this call ends.
     ///
     /// # Returns
-    /// The ids of the components whose pause this call ended. Err if storage access failed.
+    /// The ids whose pause this call ended. Err if the protocol system is unknown or storage
+    /// access failed.
     async fn unpause_components(
         &self,
         chain: &Chain,
+        system: &str,
         component_ids: &[&str],
         unpause: &UnpauseRecord,
     ) -> Result<Vec<ComponentId>, StorageError>;
@@ -561,8 +579,8 @@ pub trait ComponentPauseGateway {
     /// - `chain` The chain to read pauses for.
     ///
     /// # Returns
-    /// Every pause in effect on the chain, across all protocol systems. Err if storage access
-    /// failed.
+    /// Every pause in effect on the chain, across all protocol systems, ordered by protocol
+    /// system and then component id. Err if storage access failed.
     async fn get_component_pauses(
         &self,
         chain: &Chain,

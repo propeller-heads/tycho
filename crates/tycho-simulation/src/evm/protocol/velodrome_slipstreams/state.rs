@@ -22,7 +22,7 @@ use crate::evm::{
     protocol::{
         clmm::clmm_swap_to_price,
         safe_math::{safe_add_u256, safe_sub_u256},
-        u256_num::u256_to_biguint,
+        u256_num::{biguint_to_uint, u256_to_biguint},
         utils::{
             slipstreams::{dynamic_fee_module::ZERO_FEE_INDICATOR, raw_target_price},
             uniswap::{
@@ -209,10 +209,9 @@ impl VelodromeSlipstreamsState {
         let mut gas_used = U256::from(130_000);
 
         let fee = self.get_fee();
-        // Only exact-input swaps with no price limit use the step cache. The cache finds a step by
-        // its input, which an exact-output swap does not know. A cached step can also lie past a
-        // price limit.
-        let cache_key = if exact_input && sqrt_price_limit.is_none() {
+        // Only exact-input swaps use the step cache. The cache finds a step by its input and
+        // optional price limit, which an exact-output swap does not know.
+        let cache_key = if exact_input {
             StepCacheKey::new(self.sqrt_price, state.tick.value(), self.liquidity, fee, gas_used)
         } else {
             None
@@ -222,6 +221,7 @@ impl VelodromeSlipstreamsState {
             zero_for_one,
             cache_key,
             amount_specified.unsigned_abs(),
+            sqrt_price_limit,
         );
         if let Some(progress) = cache_run.apply_cached_progress(&mut state) {
             gas_used = progress.gas;
@@ -365,13 +365,11 @@ impl ProtocolSim for VelodromeSlipstreamsState {
         token_out: &Token,
     ) -> Result<GetAmountOutResult, SimulationError> {
         let zero_for_one = token_in < token_out;
-        let amount_specified = I256::checked_from_sign_and_abs(
-            Sign::Positive,
-            U256::from_be_slice(&amount_in.to_bytes_be()),
-        )
-        .ok_or_else(|| {
-            SimulationError::InvalidInput("I256 overflow: amount_in".to_string(), None)
-        })?;
+        let amount_specified =
+            I256::checked_from_sign_and_abs(Sign::Positive, biguint_to_uint(&amount_in)?)
+                .ok_or_else(|| {
+                    SimulationError::InvalidInput("I256 overflow: amount_in".to_string(), None)
+                })?;
 
         let result = self.swap(zero_for_one, amount_specified, None)?;
 

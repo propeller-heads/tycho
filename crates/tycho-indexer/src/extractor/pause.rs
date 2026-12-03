@@ -215,62 +215,7 @@ mod tests {
     use tycho_common::models::protocol::PauseRecord;
 
     use super::*;
-
-    #[expect(
-        clippy::allow_attributes,
-        reason = "mockall copies these attributes onto several generated items, so an #[expect] would go unfulfilled on some of them"
-    )]
-    mod gateway_mock {
-        use async_trait::async_trait;
-        use mockall::mock;
-        use tycho_common::models::protocol::{PauseRecord, UnpauseRecord};
-
-        use super::*;
-
-        mock! {
-            pub ComponentPauseGateway {}
-
-            #[async_trait]
-            impl ComponentPauseGateway for ComponentPauseGateway {
-                async fn pause_components(
-                    &self,
-                    chain: &Chain,
-                    system: &str,
-                    pauses: &[PauseRecord],
-                ) -> Result<Vec<ComponentId>, StorageError>;
-                #[allow(
-                    clippy::type_complexity,
-                    clippy::type_repetition_in_bounds,
-                    reason = "signature expanded from `async_trait` inside `mock!` input, which does not accept `expect`"
-                )]
-                fn unpause_components<'life0, 'life1, 'life2, 'life3, 'life4, 'async_trait>(
-                    &'life0 self,
-                    chain: &'life1 Chain,
-                    component_ids: &'life2 [&'life3 str],
-                    unpause: &'life4 UnpauseRecord,
-                ) -> ::core::pin::Pin<
-                    Box<
-                        dyn ::core::future::Future<Output = Result<Vec<ComponentId>, StorageError>>
-                            + ::core::marker::Send
-                            + 'async_trait,
-                    >,
-                >
-                where
-                    'life0: 'async_trait,
-                    'life1: 'async_trait,
-                    'life2: 'async_trait,
-                    'life3: 'async_trait,
-                    'life4: 'async_trait,
-                    Self: 'async_trait;
-                async fn get_component_pauses(
-                    &self,
-                    chain: &Chain,
-                ) -> Result<Vec<ComponentPause>, StorageError>;
-            }
-        }
-    }
-
-    use gateway_mock::MockComponentPauseGateway;
+    use crate::testing::MockGateway;
 
     const EXTRACTED: &str = "uniswap_v2";
 
@@ -288,8 +233,8 @@ mod tests {
     }
 
     /// A gateway whose reads return `reads` in order.
-    fn gateway(reads: Vec<Result<Vec<ComponentPause>, StorageError>>) -> MockComponentPauseGateway {
-        let mut gateway = MockComponentPauseGateway::new();
+    fn gateway(reads: Vec<Result<Vec<ComponentPause>, StorageError>>) -> MockGateway {
+        let mut gateway = MockGateway::new();
         let mut reads = reads.into_iter();
         gateway
             .expect_get_component_pauses()
@@ -307,7 +252,7 @@ mod tests {
     async fn refresher(
         first: Vec<ComponentPause>,
         rest: Vec<Result<Vec<ComponentPause>, StorageError>>,
-    ) -> PauseRefresher<MockComponentPauseGateway> {
+    ) -> PauseRefresher<MockGateway> {
         let registry = PauseRegistry::load(
             &gateway(vec![Ok(first)]),
             &Chain::Ethereum,
@@ -318,11 +263,7 @@ mod tests {
         PauseRefresher::new(gateway(rest), Chain::Ethereum, Arc::new(RwLock::new(registry)))
     }
 
-    fn is_paused(
-        refresher: &PauseRefresher<MockComponentPauseGateway>,
-        system: &str,
-        id: &str,
-    ) -> bool {
+    fn is_paused(refresher: &PauseRefresher<MockGateway>, system: &str, id: &str) -> bool {
         refresher
             .registry
             .read()
@@ -330,10 +271,7 @@ mod tests {
             .is_paused(system, id)
     }
 
-    fn drain_events(
-        refresher: &PauseRefresher<MockComponentPauseGateway>,
-        system: &str,
-    ) -> Vec<PauseEvent> {
+    fn drain_events(refresher: &PauseRefresher<MockGateway>, system: &str) -> Vec<PauseEvent> {
         refresher
             .registry
             .write()

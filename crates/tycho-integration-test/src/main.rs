@@ -117,11 +117,11 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     disable_pamm: bool,
 
-    /// pAMM book feeds to run, comma-separated (e.g. metric,baibai). Replaces the default list
-    /// (metric). BaiBai runs on Base only and reads its books over --rpc-url. A listed venue
-    /// missing its credentials, or whose feed fails to build, fails the run; a default venue
-    /// is skipped instead. A feed that builds but fails once it runs, for example on a chain
-    /// its venue does not serve, ends with a warning like any other feed.
+    /// pAMM book feeds to run, comma-separated (e.g. metric,baibai,hanji). Replaces the default
+    /// list (metric). BaiBai and Hanji run on Base only and read their books over --rpc-url. A
+    /// listed venue missing its credentials, or whose feed fails to build, fails the run; a
+    /// default venue is skipped instead. A feed that builds but fails once it runs, for example
+    /// on a chain its venue does not serve, ends with a warning like any other feed.
     #[arg(long, value_delimiter = ',', conflicts_with = "disable_pamm")]
     pamm: Option<Vec<PammVenue>>,
 
@@ -1477,9 +1477,10 @@ async fn process_update(
     // state the quote was priced on (`account_overwrites`) whenever the stream attached one. So
     // they are simulated the way a consumer tests the quote before that block exists: on the
     // quoted block's parent, with the quoted block's number and timestamp. A full block's update
-    // of a protocol in `NEXT_BLOCK_PROTOCOLS` is priced for the block after it, where a swap
-    // quoted on it executes at the earliest, so those swaps are simulated on the block's state in
-    // the next block's context. Every other swap, a pinned component's say, is simulated on the
+    // of a protocol in `NEXT_BLOCK_PROTOCOLS`, or of a chain and protocol pair in
+    // `NEXT_BLOCK_CHAIN_PROTOCOLS`, is priced for the block after it. A swap quoted on it
+    // executes there at the earliest. So those swaps are simulated on the block's state in the
+    // next block's context. Every other swap, a pinned component's say, is simulated on the
     // block's own state.
     let (before_block, after_block): (HashMap<_, _>, HashMap<_, _>) = block_execution_info
         .clone()
@@ -1491,7 +1492,9 @@ async fn process_update(
     };
     let (next_block, after_block): (HashMap<_, _>, HashMap<_, _>) = after_block
         .into_iter()
-        .partition(|(_, info)| full_block_update && executes_in_next_block(&info.protocol_system));
+        .partition(|(_, info)| {
+            full_block_update && executes_in_next_block(chain, &info.protocol_system)
+        });
     record_swaps_without_simulation_overrides(&before_block);
     // A batch that fails ends the update: the probes of the batches before it are judged, and
     // the others' checks are recorded as not run.
@@ -1887,7 +1890,7 @@ async fn process_state(
         );
 
         if let Some(package) = package {
-            match unprobeable(&component.protocol_system) {
+            match unprobeable(chain, &component.protocol_system) {
                 Some(reason) => {
                     limit_probes::not_probed(strict, &component, token_in, token_out, reason)
                 }
@@ -2042,10 +2045,10 @@ async fn process_state(
 /// Why a strict protocol's swaps cannot be probed, if they cannot: a price level venue quotes a
 /// block not built yet, a next-block protocol's quote moves with the block it executes in, and
 /// CoWAMM is not executed at all.
-fn unprobeable(protocol_system: &str) -> Option<NotRun> {
+fn unprobeable(chain: Chain, protocol_system: &str) -> Option<NotRun> {
     if simulates_before_block(protocol_system) {
         Some(NotRun::BookVenue)
-    } else if executes_in_next_block(protocol_system) {
+    } else if executes_in_next_block(chain, protocol_system) {
         Some(NotRun::NextBlock)
     } else if protocol_system == COWAMM_PROTOCOL_SYSTEM {
         Some(NotRun::NotExecutable)
@@ -2306,6 +2309,18 @@ const STALE_UPDATE_SELECTOR: &str = "666a2814";
 /// feed.
 const FEED_STALLED_SELECTOR: &str = "9a0423af";
 
+/// Venue-specific freshness errors, by the venue that raises each: its name and its selector.
+const VENUE_FRESHNESS_ERRORS: &[(&str, &str, &str)] = &[
+    // Stelaxis's oracle reverts `StaleBook()` when the registry reverts `StaleUpdate()`.
+    ("stelaxis", "StaleBook", "9c3d724b"),
+    // Jolt reverts `Inactive()` when its `isActive` check finds the registry's lane stale.
+    ("jolt", "Inactive", "2e8acb0d"),
+    // Wilbrr reverts `InactivePair(address,address)` in any block its executor has not posted
+    // the pair's levels in: each update records its block number and `isActive` holds for that
+    // block only.
+    ("wilbrr", "InactivePair", "b830c139"),
+];
+
 /// The bare venue name of a pAMM component, or `None` for any other protocol system.
 fn pamm_venue(protocol_system: &str) -> Option<&str> {
     protocol_system.strip_prefix(PRICE_LEVEL_STREAM_PREFIX)
@@ -2318,16 +2333,24 @@ fn simulates_before_block(protocol_system: &str) -> bool {
 }
 
 /// Protocol systems whose quotes move with the block they execute in and that the decoder prices
-/// for the block after the update's, via `ProtocolSim::apply_block`. The v4 families stay out
-/// although the `pancakeswap_clalpha` hook implements it: their pools with VM hooks are priced on
-/// the update's block.
+/// for the block after the update's, via `ProtocolSim::apply_block`. The v4 families whose pools
+/// can carry VM hooks stay out although the `pancakeswap_clalpha` hook implements it: their pools
+/// with VM hooks are priced on the update's block.
 const NEXT_BLOCK_PROTOCOLS: [&str; 5] =
     ["aerodrome_slipstreams", "biconomy", "etherfi", "lido_v4", "lunarbase"];
 
+/// Protocol systems that execute in the next block on one chain only. `uniswap_v4_hooks` on
+/// Elysium is in, which holds while two facts of `tycho-simulation` do: Elysium is not in its
+/// `GENERIC_VM_HOOK_CHAINS`, and the hooks there are the native handlers registered for Elysium
+/// in `hook_handler_creator.rs`, whose quotes depend on the block timestamp. Revisit the entry
+/// when either changes.
+const NEXT_BLOCK_CHAIN_PROTOCOLS: [(Chain, &str); 1] = [(Chain::Elysium, "uniswap_v4_hooks")];
+
 /// Whether a swap of `protocol_system` from a full block's update is simulated in the next block's
 /// context, the block its quote priced.
-fn executes_in_next_block(protocol_system: &str) -> bool {
-    NEXT_BLOCK_PROTOCOLS.contains(&protocol_system)
+fn executes_in_next_block(chain: Chain, protocol_system: &str) -> bool {
+    NEXT_BLOCK_PROTOCOLS.contains(&protocol_system) ||
+        NEXT_BLOCK_CHAIN_PROTOCOLS.contains(&(chain, protocol_system))
 }
 
 /// The block a Tenderly link replays a swap of `block` in. `None` keeps the link's default, the
@@ -2381,7 +2404,8 @@ fn is_stale_quote(pamm: &str, reason: &str, simulated_with_overrides: bool) -> b
 }
 
 /// Returns whether a revert reason is the freshness guard of `pamm`: `StaleUpdate()` for every
-/// pAMM, plus `FeedStalled()` for Metric.
+/// pAMM, `FeedStalled()` for Metric, and the venue's own freshness error (see
+/// [`VENUE_FRESHNESS_ERRORS`]).
 ///
 /// Selectors are matched without a `0x` prefix, because a wrapped error carries the inner
 /// selector as ABI-encoded bytes.
@@ -2389,7 +2413,17 @@ fn is_oracle_stale_revert(pamm: &str, reason: &str) -> bool {
     if reason.contains("StaleUpdate") || reason.contains(STALE_UPDATE_SELECTOR) {
         return true;
     }
-    pamm == "metric" && (reason.contains("FeedStalled") || reason.contains(FEED_STALLED_SELECTOR))
+    if pamm == "metric" &&
+        (reason.contains("FeedStalled") || reason.contains(FEED_STALLED_SELECTOR))
+    {
+        return true;
+    }
+    for (venue, name, selector) in VENUE_FRESHNESS_ERRORS {
+        if pamm == *venue && (reason.contains(name) || reason.contains(selector)) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Extract the error name from a revert reason string
@@ -2522,19 +2556,39 @@ mod tests {
     }
 
     #[rstest]
-    #[case::aerodrome_slipstreams("aerodrome_slipstreams", true)]
-    #[case::biconomy("biconomy", true)]
-    #[case::etherfi("etherfi", true)]
-    #[case::lido_v4("lido_v4", true)]
-    #[case::lunarbase("lunarbase", true)]
-    #[case::uniswap_v4("uniswap_v4", false)]
-    #[case::unlisted_native("uniswap_v3", false)]
-    #[case::vm("vm:curve", false)]
+    #[case::aerodrome_slipstreams(Chain::Ethereum, "aerodrome_slipstreams", true)]
+    #[case::biconomy(Chain::Ethereum, "biconomy", true)]
+    #[case::etherfi(Chain::Ethereum, "etherfi", true)]
+    #[case::lido_v4(Chain::Ethereum, "lido_v4", true)]
+    #[case::lunarbase(Chain::Ethereum, "lunarbase", true)]
+    #[case::uniswap_v4_hooks_on_elysium(Chain::Elysium, "uniswap_v4_hooks", true)]
+    #[case::uniswap_v4_hooks_on_ethereum(Chain::Ethereum, "uniswap_v4_hooks", false)]
+    #[case::uniswap_v4_hooks_on_robinhood(Chain::Robinhood, "uniswap_v4_hooks", false)]
+    #[case::uniswap_v4_on_elysium(Chain::Elysium, "uniswap_v4", false)]
+    #[case::uniswap_v4(Chain::Ethereum, "uniswap_v4", false)]
+    #[case::unlisted_native(Chain::Ethereum, "uniswap_v3", false)]
+    #[case::vm(Chain::Ethereum, "vm:curve", false)]
     fn only_listed_protocols_execute_in_the_next_block(
+        #[case] chain: Chain,
         #[case] protocol_system: &str,
         #[case] expected: bool,
     ) {
-        assert_eq!(executes_in_next_block(protocol_system), expected);
+        assert_eq!(executes_in_next_block(chain, protocol_system), expected);
+    }
+
+    /// The `uniswap_v4_hooks` entries of `NEXT_BLOCK_CHAIN_PROTOCOLS` hold only while their chain
+    /// prices hook pools with native handlers alone: a chain the generic VM hook handler serves
+    /// prices its VM hook pools on the update's block.
+    #[test]
+    fn next_block_hook_chains_have_no_generic_vm_hooks() {
+        use tycho_simulation::evm::protocol::uniswap_v4::hooks::hook_handler_creator::GENERIC_VM_HOOK_CHAINS;
+        for (chain, protocol_system) in super::NEXT_BLOCK_CHAIN_PROTOCOLS {
+            assert!(
+                protocol_system != "uniswap_v4_hooks" || !GENERIC_VM_HOOK_CHAINS.contains(&chain),
+                "{chain} serves generic VM hooks, so its uniswap_v4_hooks pools are not all \
+                 priced for the next block"
+            );
+        }
     }
 
     #[rstest]
@@ -2550,6 +2604,15 @@ mod tests {
          0x9a0423af00000000000000000000000000000000000000000000000000000000, 0x)"
     )]
     #[case::feed_stalled_name("metric", "execution reverted: FeedStalled()")]
+    #[case::stale_book_bare_selector("stelaxis", "execution reverted: 0x9c3d724b")]
+    #[case::stale_book_name("stelaxis", "execution reverted: StaleBook()")]
+    #[case::inactive_bare_selector("jolt", "execution reverted: 0x2e8acb0d")]
+    #[case::inactive_pair_bare_selector("wilbrr", "execution reverted: 0xb830c139")]
+    #[case::inactive_pair_name(
+        "wilbrr",
+        "execution reverted: InactivePair(0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48, \
+         0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2)"
+    )]
     fn stale_guard_reverts_are_expected(#[case] pamm: &str, #[case] reason: &str) {
         assert!(is_oracle_stale_revert(pamm, reason));
     }
@@ -2559,6 +2622,9 @@ mod tests {
     #[case::plain_revert("fermiswap", "execution reverted")]
     #[case::arithmetic("fermiswap", "arithmetic underflow or overflow")]
     #[case::feed_stalled_on_non_metric_pamm("fermiswap", "execution reverted: FeedStalled()")]
+    #[case::stale_book_on_another_pamm("goliath", "execution reverted: 0x9c3d724b")]
+    #[case::inactive_on_another_pamm("stelaxis", "execution reverted: Inactive()")]
+    #[case::inactive_pair_on_another_pamm("jolt", "0xb830c139")]
     fn other_reverts_stay_real_failures(#[case] pamm: &str, #[case] reason: &str) {
         assert!(!is_oracle_stale_revert(pamm, reason));
     }

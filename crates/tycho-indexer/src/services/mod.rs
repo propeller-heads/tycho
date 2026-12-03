@@ -11,7 +11,10 @@ use deltas_buffer::PendingDeltasBuffer;
 use futures03::future::try_join_all;
 use tokio::{sync::watch, task::JoinHandle};
 use tracing::info;
-use tycho_common::storage::Gateway;
+use tycho_common::{
+    models::Chain,
+    storage::{ComponentPauseGateway, Gateway},
+};
 use tycho_ethereum::{
     rpc::EthereumRpcClient, services::entrypoint_tracer::tracer::EVMEntrypointService,
 };
@@ -35,6 +38,7 @@ use crate::{
 };
 
 mod access_control;
+mod admin;
 mod api_docs;
 mod cache;
 mod client_metadata;
@@ -86,6 +90,10 @@ pub struct ServicesBuilder<G> {
     shutdown: Option<tokio::sync::watch::Receiver<bool>>,
     /// Notified whenever the set of paused components changes.
     pause_changes: watch::Receiver<()>,
+    /// The chain this server serves.
+    chain: Chain,
+    /// Serves the admin endpoints that pause, unpause and list paused components.
+    admin_endpoints: bool,
 }
 
 /// Resolves with the first error either service task produces, or with `Ok` once both end
@@ -105,15 +113,17 @@ async fn join_services(
 
 impl<G> ServicesBuilder<G>
 where
-    G: Gateway + Send + Sync + 'static,
+    G: Gateway + ComponentPauseGateway + Clone + Send + Sync + 'static,
 {
-    /// Creates a builder. `pause_changes` is notified whenever the set of paused components
-    /// changes; each notification clears the response caches that depend on it.
+    /// Creates a builder for a server that serves `chain`. `pause_changes` is notified whenever
+    /// the set of paused components changes; each notification clears the response caches that
+    /// depend on it.
     pub fn new(
         db_gateway: G,
         rpc: EthereumRpcClient,
         api_key: String,
         pause_changes: watch::Receiver<()>,
+        chain: Chain,
     ) -> Self {
         Self {
             prefix: "v1".to_owned(),
@@ -135,6 +145,8 @@ where
             ready_head_tolerance: rpc::DEFAULT_READY_HEAD_TOLERANCE,
             shutdown: None,
             pause_changes,
+            chain,
+            admin_endpoints: false,
         }
     }
 
@@ -142,6 +154,12 @@ where
     /// HTTP/1 connection after its next response, so that clients connect to another instance.
     pub fn close_connections_on(mut self, shutdown: tokio::sync::watch::Receiver<bool>) -> Self {
         self.shutdown = Some(shutdown);
+        self
+    }
+
+    /// Turns on the admin endpoints that pause, unpause and list paused components.
+    pub fn admin_endpoints(mut self) -> Self {
+        self.admin_endpoints = true;
         self
     }
 
@@ -353,6 +371,13 @@ where
         if !self.disabled_rpc_caches.is_empty() {
             info!(disabled = ?self.disabled_rpc_caches, "RPC response caches turned off");
         }
+        let admin_data = self.admin_endpoints.then(|| {
+            web::Data::new(admin::AdminHandler::new(
+                self.db_gateway.clone(),
+                self.chain,
+                self.protocol_systems.clone(),
+            ))
+        });
         let rpc_data = web::Data::new(
             rpc::RpcHandler::new(
                 self.db_gateway,
@@ -452,6 +477,12 @@ where
                 );
             }
 
+            if let Some(admin_data) = admin_data.clone() {
+                app = app.configure(|cfg| {
+                    admin::register_admin_endpoints(cfg, &self.prefix, &self.api_key, admin_data)
+                });
+            }
+
             if let Some(ws_data) = ws_data.clone() {
                 app = app.app_data(ws_data).service(
                     web::resource(format!("/{}/ws", self.prefix))
@@ -484,9 +515,16 @@ where
 
 #[cfg(test)]
 mod test {
-    use std::time::Duration;
+    use std::{net::TcpListener, time::Duration};
+
+    use rstest::rstest;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpStream,
+    };
 
     use super::*;
+    use crate::testing::MockGateway;
 
     fn never() -> JoinHandle<Result<(), ExtractionError>> {
         tokio::spawn(async {
@@ -532,5 +570,62 @@ mod test {
         let res = join_services([first, second]).await;
 
         assert!(res.is_ok());
+    }
+
+    fn free_port() -> u16 {
+        TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .expect("free local port")
+            .port()
+    }
+
+    /// Sends a `GET` without an API key to `path` on the local server at `port` and returns the
+    /// response's status code.
+    async fn status_of(port: u16, path: &str) -> u16 {
+        let mut stream = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect to the server");
+        let request =
+            format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        stream
+            .write_all(request.as_bytes())
+            .await
+            .expect("send the request");
+        let mut response = String::new();
+        stream
+            .read_to_string(&mut response)
+            .await
+            .expect("read the response");
+        response
+            .split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse().ok())
+            .expect("status line")
+    }
+
+    #[rstest]
+    #[case::off(false, 404)]
+    #[case::on(true, 401)]
+    #[tokio::test]
+    async fn test_admin_endpoints(#[case] admin_on: bool, #[case] expected_status: u16) {
+        let mut gw = MockGateway::new();
+        gw.expect_clone()
+            .returning(MockGateway::new);
+        let (_pause_tx, pause_changes) = watch::channel(());
+        let rpc = EthereumRpcClient::new("http://127.0.0.1:1").expect("rpc client");
+        let port = free_port();
+        let mut builder =
+            ServicesBuilder::new(gw, rpc, "secret".to_owned(), pause_changes, Chain::Ethereum)
+                .bind("127.0.0.1")
+                .port(port);
+        if admin_on {
+            builder = builder.admin_endpoints();
+        }
+        let (server, _task) = builder.run().expect("server starts");
+
+        let status = status_of(port, "/v1/admin/paused").await;
+
+        server.stop(false).await;
+        assert_eq!(status, expected_status);
     }
 }

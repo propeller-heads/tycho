@@ -33,8 +33,15 @@ for any protocol indexed by Tycho.
     `cpmm.rs` / `clmm.rs` / `safe_math.rs` / `u256_num.rs` / `utils.rs` are shared math helpers,
     not protocols. Uniswap V4 hook handlers register per `(Chain, hook address)` in
     `uniswap_v4/hooks/hook_handler_creator.rs`; the generic VM fallback covers only Ethereum and
-    Unichain, Pons V2 is the native handler for Robinhood, and PancakeSwap Infinity's
-    `CLAlphaHook` (`pancakeswap_clalpha/`) is the native handler on BSC. A registered handler is
+    Unichain, Pons V2 is the native handler for Robinhood, PancakeSwap Infinity's
+    `CLAlphaHook` (`pancakeswap_clalpha/`) is the native handler on BSC, and Montra's
+    `LaunchHook` (`montra/`, `uniswap_v4_hooks` pools of the with-hooks package's Elysium
+    manifest) is a native handler on Elysium, as is the Ascend launchpad hook (`ascend/`).
+    A handler can price itself without simulation
+    through the optional `HookHandler` methods `spot_fees`, `max_amount_in`, `check_swap_outcome`
+    and `swaps_from_empty_range`; their contracts, and which of them must be answered together,
+    are in `hooks/hook_handler.rs`, as is `handler_after_swap`, which carries a hook's own
+    storage writes into the state a quote returns. A registered handler is
     instantiated whatever the hook address bits say, and decides which callbacks run through
     `HookHandler::has_permission`, because Infinity keeps permissions in the pool key. The
     `pancakeswap_infinity_cl_hooks` system skips the address-bit check entirely, so its pools fail
@@ -87,10 +94,11 @@ for any protocol indexed by Tycho.
   complete book rather than as chain state. A feed publishes `BookSnapshot<A>` (a provider's whole
   set of `Book`s at one anchor — `ReceivedAt` for every feed here; a block-anchored feed would pick
   another `A`), and a `Book` is one book's simulate-ready component + state, plus the provider's
-  `updated_at` where it reports one: a pair for Bebop, Euclid, Native, Metric and BaiBai, a pair and one
-  market maker for Hashflow and Liquorice, whose firm quote comes from the maker it is asked of. A
-  provider's `*Feed` implements `SnapshotFeed` directly, with a `run` that calls one of the two
-  loops and nothing else. `BookFeedConfig` (chain, tokens, minimum book TVL in USD) is what every
+  `updated_at` where it reports one: a pair for Bebop, Euclid, Native, Metric and BaiBai, a market
+  (one proxy orderbook) for Hanji, a pair and one market maker for Hashflow and Liquorice, whose
+  firm quote comes from the maker it is asked of. A provider's `*Feed` implements `SnapshotFeed`
+  directly, with a `run` that calls one of the two loops and nothing else. `BookFeedConfig`
+  (chain, tokens, minimum book TVL in USD) is what every
   book feed needs whatever transport it runs on, and is the first argument of every feed builder;
   `BookFeedStreams`/`BookFeedEvent` are `SnapshotFeedStreams`/`SnapshotFeedEvent` with the book
   types filled in
@@ -155,7 +163,7 @@ for any protocol indexed by Tycho.
   fallback router; off by default. The Native and Liquorice routers are not deployed yet. The
   fallback routers trade ERC20s only, so Native's fallback feed offers no native-token books
 - **`pamm/`**: book feeds for pAMMs — venues priced off-chain but executed directly against
-  the pool, no binding quote (Metric and BaiBai; their states do not implement
+  the pool, no binding quote (Metric, BaiBai and Hanji; their states do not implement
   `IndicativelyPriced`, and each client is held by the feed alone rather than by every state).
   Metric polls the venue's API; BaiBai reads its on-chain curve over JSON-RPC (one batch per
   poll: a Multicall3 call, and each proxy's implementation slot, checked against the
@@ -166,6 +174,10 @@ for any protocol indexed by Tycho.
   its decoding), `math.rs` (the CurveBook's arithmetic) and `feed.rs` (the feed, its builder and
   the book assembly), beside `state.rs`; its tests run on `test_support.rs` (the recordings and a
   fake node) and `testdata/` (the recordings and `record_fixture.py`, which makes them).
+  Hanji follows the same layout without `math.rs` (its level walk lives in `state.rs`), plus
+  `market.rs` for the markets `BASE_DEPLOYMENT` pins (no API: a live test compares Hanji's market
+  list with them); `hanji/mod.rs` documents which book it reads for which taker and why the
+  deployment lists the markets it does.
   The line to `rfq/` is the counterparty: a maker who can decline a specific trade after pricing
   it makes an RFQ, a pool that fills any taker with fresh price data makes a pAMM
 - **`price_level_stream/`**: Titan pAMM price level stream — `PriceLevelStreamBuilder` turns the
@@ -302,6 +314,7 @@ per pool. Another extractor's override set would also replace a V4 pool's own.
 | `book-feeds` | yes | The off-chain book feeds: `snapshot_feed`'s transport loops, `book/`, `rfq/`, `pamm/` (implies `evm`). The `SnapshotFeed` trait is unconditional |
 | `price-level-stream` | yes | Titan pAMM price level stream client |
 | `network_tests` | no | Gates tests that require live network access |
+| `proptest` | no | The generators of `evm::protocol::checkable`, built on proptest: `StateCases`, the `Domain` trait with the shared domains, and each state's `StateCases` implementation. `LimitKind` and `CheckableState` sit beside them without the feature. `tycho-test/tests/state_properties.rs` checks the states its `state_properties!` call names |
 
 ## Conventions
 
