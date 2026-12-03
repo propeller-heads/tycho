@@ -12,7 +12,7 @@ use tycho_execution::encoding::{
         swap_encoder::{ElfomofiFloor, ElfomofiUserData},
         testing_utils::MockRFQState,
         utils::{biguint_to_u256, write_calldata_to_file},
-        HANJI_ORDERBOOK_ATTRIBUTE, HANJI_PROTOCOL_SYSTEM,
+        ELFOMOFI_FALLBACK_PROTOCOL_SYSTEM, HANJI_ORDERBOOK_ATTRIBUTE, HANJI_PROTOCOL_SYSTEM,
     },
     models::{default_token, Solution, Swap, UserTransferType},
 };
@@ -4623,6 +4623,102 @@ fn test_sequential_encoding_strategy_elfomofi_above_the_estimate() {
                 usdc_on_base(),
                 weth_on_base(),
                 590_000_000,
+                &elfomofi_floor(350_000_000_000_000_000, Some(700_000_000)),
+            ),
+        ],
+    );
+}
+
+/// Uniswap V3's USDC/WETH pool on Base at 0.05%, the fallback of the ElFomoFi WETH legs.
+const BASE_USDC_WETH_USV3: &str = "0xd0b53d9277642d899df5c87a3966a349a798f224";
+/// Uniswap V3's cbBTC/USDC pool on Base at 0.05%, the fallback of the ElFomoFi cbBTC legs.
+const BASE_CBBTC_USDC_USV3: &str = "0xfbb6eed8e7aa03b138556eedaf5d271a5e1e43ef";
+
+/// An ElFomoFi swap through its fallback router, on `base`'s book against USDC, with
+/// `user_data` naming the Uniswap V3 `pool` and the ElFomoFi floor and input limit.
+fn elfomofi_fallback_swap(
+    base: Bytes,
+    token_in: Bytes,
+    token_out: Bytes,
+    estimated_in: u64,
+    pool: &str,
+    user_data: &ElfomofiUserData,
+) -> Swap {
+    let mut fields = serde_json::to_value(user_data).unwrap();
+    fields["fallback_protocol"] = "uniswap_v3".into();
+    fields["pool"] = pool.into();
+    Swap::new(
+        ProtocolComponent {
+            protocol_system: ELFOMOFI_FALLBACK_PROTOCOL_SYSTEM.into(),
+            chain: Chain::Base,
+            tokens: vec![base, usdc_on_base()],
+            ..Default::default()
+        },
+        default_token(token_in),
+        default_token(token_out),
+        BigUint::ZERO,
+    )
+    .with_estimated_amount_in(BigUint::from(estimated_in))
+    .with_user_data(Bytes::from(serde_json::to_vec(&fields).unwrap()))
+}
+
+/// Sells 0.1 WETH for USDC through ElFomoFi's fallback router, with the floor of
+/// `test_single_encoding_strategy_elfomofi`.
+#[test]
+fn test_single_encoding_strategy_elfomofi_fallback_sell_weth() {
+    write_route_on_base(
+        "test_single_encoding_strategy_elfomofi_fallback_sell_weth",
+        100_000_000_000_000_000,
+        vec![elfomofi_fallback_swap(
+            weth_on_base(),
+            weth_on_base(),
+            usdc_on_base(),
+            100_000_000_000_000_000,
+            BASE_USDC_WETH_USV3,
+            &elfomofi_floor(166_000_000, None),
+        )],
+    );
+}
+
+/// Buys WETH with 300 USDC through ElFomoFi's fallback router, for at least 0.17 WETH.
+#[test]
+fn test_single_encoding_strategy_elfomofi_fallback_buy_weth() {
+    write_route_on_base(
+        "test_single_encoding_strategy_elfomofi_fallback_buy_weth",
+        300_000_000,
+        vec![elfomofi_fallback_swap(
+            weth_on_base(),
+            usdc_on_base(),
+            weth_on_base(),
+            300_000_000,
+            BASE_USDC_WETH_USV3,
+            &elfomofi_floor(170_000_000_000_000_000, None),
+        )],
+    );
+}
+
+/// The route of `test_sequential_encoding_strategy_elfomofi_above_the_estimate`, both hops
+/// through ElFomoFi's fallback router: the second hop is funded by the first hop's output.
+#[test]
+fn test_sequential_encoding_strategy_elfomofi_fallback() {
+    write_route_on_base(
+        "test_sequential_encoding_strategy_elfomofi_fallback",
+        1_000_000,
+        vec![
+            elfomofi_fallback_swap(
+                cbbtc_on_base(),
+                cbbtc_on_base(),
+                usdc_on_base(),
+                1_000_000,
+                BASE_CBBTC_USDC_USV3,
+                &elfomofi_floor(590_000_000, None),
+            ),
+            elfomofi_fallback_swap(
+                weth_on_base(),
+                usdc_on_base(),
+                weth_on_base(),
+                590_000_000,
+                BASE_USDC_WETH_USV3,
                 &elfomofi_floor(350_000_000_000_000_000, Some(700_000_000)),
             ),
         ],

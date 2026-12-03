@@ -144,25 +144,8 @@ impl SwapEncoder for ElfomofiSwapEncoder {
         swap: &Swap,
         _context: &EncodingContext,
     ) -> Result<Vec<u8>, EncodingError> {
-        self.check_swap(swap)?;
-        let reference_in = swap
-            .estimated_amount_in()
-            .clone()
-            .filter(|amount| *amount > BigUint::ZERO)
-            .ok_or_else(|| {
-                invalid(swap, "needs a positive estimated_amount_in to price its floor")
-            })?;
         let user_data = Self::user_data(swap)?;
-        let floor = Self::floor(swap, user_data.floor, &reference_in)?;
-        let max_amount_in = Self::max_amount_in(swap, user_data.max_amount_in, &reference_in)?;
-
-        let mut data = Vec::with_capacity(136);
-        data.extend_from_slice(&swap.token_in().address);
-        data.extend_from_slice(&swap.token_out().address);
-        data.extend_from_slice(&word(swap, "estimated_amount_in", &reference_in)?);
-        data.extend_from_slice(&word(swap, "min_amount_out", &floor)?);
-        data.extend_from_slice(&word(swap, "max_amount_in", &max_amount_in)?);
-        Ok(data)
+        encode_book_swap(swap, self.chain, ELFOMOFI_PROTOCOL_SYSTEM, user_data)
     }
 
     fn executor_address(&self) -> &Bytes {
@@ -174,18 +157,49 @@ impl SwapEncoder for ElfomofiSwapEncoder {
     }
 }
 
+/// The swap's tokens, the reference input, the minimum output for it and the most input the
+/// book takes: `ElfomofiExecutor`'s data, and the start of `ElfomofiFallbackExecutor`'s. The swap's
+/// component must belong to `protocol_system` on `chain`.
+pub(super) fn encode_book_swap(
+    swap: &Swap,
+    chain: Chain,
+    protocol_system: &str,
+    user_data: ElfomofiUserData,
+) -> Result<Vec<u8>, EncodingError> {
+    ElfomofiSwapEncoder::check_swap(swap, chain, protocol_system)?;
+    let reference_in = swap
+        .estimated_amount_in()
+        .clone()
+        .filter(|amount| *amount > BigUint::ZERO)
+        .ok_or_else(|| invalid(swap, "needs a positive estimated_amount_in to price its floor"))?;
+    let floor = ElfomofiSwapEncoder::floor(swap, user_data.floor, &reference_in)?;
+    let max_amount_in =
+        ElfomofiSwapEncoder::max_amount_in(swap, user_data.max_amount_in, &reference_in)?;
+
+    let mut data = Vec::with_capacity(BOOK_SWAP_LEN);
+    data.extend_from_slice(&swap.token_in().address);
+    data.extend_from_slice(&swap.token_out().address);
+    data.extend_from_slice(&word(swap, "estimated_amount_in", &reference_in)?);
+    data.extend_from_slice(&word(swap, "min_amount_out", &floor)?);
+    data.extend_from_slice(&word(swap, "max_amount_in", &max_amount_in)?);
+    Ok(data)
+}
+
+/// tokenIn (20) + tokenOut (20) + referenceIn (32) + referenceMinOut (32) + maxAmountIn (32).
+const BOOK_SWAP_LEN: usize = 136;
+
 impl ElfomofiSwapEncoder {
     /// Refuses a swap the executor or the venue would revert, or one priced on another venue.
-    fn check_swap(&self, swap: &Swap) -> Result<(), EncodingError> {
+    fn check_swap(swap: &Swap, chain: Chain, protocol_system: &str) -> Result<(), EncodingError> {
         let component = swap.component();
-        if component.protocol_system != ELFOMOFI_PROTOCOL_SYSTEM {
+        if component.protocol_system != protocol_system {
             return Err(invalid(
                 swap,
-                format!("belongs to {}, not {ELFOMOFI_PROTOCOL_SYSTEM}", component.protocol_system),
+                format!("belongs to {}, not {protocol_system}", component.protocol_system),
             ));
         }
-        if component.chain != self.chain {
-            return Err(invalid(swap, format!("is on {}, not {}", component.chain, self.chain)));
+        if component.chain != chain {
+            return Err(invalid(swap, format!("is on {}, not {chain}", component.chain)));
         }
         let (token_in, token_out) = (&swap.token_in().address, &swap.token_out().address);
         if token_in == token_out {

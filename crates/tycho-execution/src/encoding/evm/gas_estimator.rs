@@ -3,10 +3,10 @@ use tycho_common::models::Chain;
 
 use super::{
     constants::{
-        BAIBAI_FALLBACK_PROTOCOL_SYSTEM, BAIBAI_PROTOCOL_SYSTEM, ELFOMOFI_PROTOCOL_SYSTEM,
-        FALLBACK_PREFIX, HANJI_PROTOCOL_SYSTEM, METRIC_FALLBACK_PROTOCOL_SYSTEM,
-        PRICE_LEVEL_STREAM_PREFIX, SIGNED_QUOTE_FALLBACK_PROTOCOL_SYSTEMS, SLIPSTREAMS_FORKS,
-        UNISWAP_V3_FORKS,
+        BAIBAI_FALLBACK_PROTOCOL_SYSTEM, BAIBAI_PROTOCOL_SYSTEM, ELFOMOFI_FALLBACK_PROTOCOL_SYSTEM,
+        ELFOMOFI_PROTOCOL_SYSTEM, FALLBACK_PREFIX, HANJI_PROTOCOL_SYSTEM,
+        METRIC_FALLBACK_PROTOCOL_SYSTEM, PRICE_LEVEL_STREAM_PREFIX,
+        SIGNED_QUOTE_FALLBACK_PROTOCOL_SYSTEMS, SLIPSTREAMS_FORKS, UNISWAP_V3_FORKS,
     },
     group_swaps::group_swaps,
     subsidy::encoded_subsidy,
@@ -160,9 +160,10 @@ fn fallback_quote_gas(swap: &Swap) -> u64 {
 }
 
 /// Whether the fallback router quotes the fallback before it picks a side. The signed-quote
-/// routers run their primary first, unquoted.
+/// routers and `ElfomofiFallbackRouter` run their primary first, unquoted.
 fn quotes_fallback(protocol_system: &str) -> bool {
     protocol_system.starts_with(FALLBACK_PREFIX) &&
+        protocol_system != ELFOMOFI_FALLBACK_PROTOCOL_SYSTEM &&
         !SIGNED_QUOTE_FALLBACK_PROTOCOL_SYSTEMS.contains(&protocol_system)
 }
 
@@ -689,6 +690,24 @@ mod tests {
         // pool gas                            100_000
         // fee output transfer                  60_000
         assert_eq!(gas, BigUint::from(305_000u64));
+    }
+
+    /// `ElfomofiFallbackRouter` runs ElFomoFi first, so it quotes no fallback. Its own work,
+    /// funding the venue from the router included, measured 38k to 42k on a Base fork
+    /// (`testRouterGasOverhead`), which the shared router overhead covers.
+    #[test]
+    fn test_single_elfomofi_fallback_router() {
+        let solution = make_solution(vec![make_fallback_swap(
+            ELFOMOFI_FALLBACK_PROTOCOL_SYSTEM,
+            &uniswap_v3_fallback(),
+        )]);
+        let gas = estimate_gas_usage(&solution, Strategy::Single);
+
+        // user transfer (TransferFrom)         40_000  ← DEFAULT_TOKEN_TRANSFER_GAS
+        // fallback router overhead             40_000  ← FALLBACK_ROUTER_OVERHEAD_GAS
+        // pool gas                            100_000
+        // fee output transfer                  60_000
+        assert_eq!(gas, BigUint::from(240_000u64));
     }
 
     #[test]

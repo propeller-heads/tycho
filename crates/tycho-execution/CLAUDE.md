@@ -211,9 +211,11 @@ Each concrete router has its own executor, and each executor holds one router ad
 | `NativeFallbackRouter` | `NativeFallbackExecutor` | none: runs first | `[tokenIn: 20][tokenOut: 20][nativeDataLength: 4][nativeData][fallback]` |
 | `LiquoriceFallbackRouter` | `LiquoriceFallbackExecutor` | none: runs first | `[tokenIn: 20][tokenOut: 20][calldataLength: 4][settlement calldata][fallback]` |
 | `BaibaiFallbackRouter` | `BaibaiFallbackExecutor` | `quoteFor` with the router as taker | `[tokenIn: 20][tokenOut: 20][fallback]` |
+| `ElfomofiFallbackRouter` | `ElfomofiFallbackExecutor` | none: runs first | `[tokenIn: 20][tokenOut: 20][referenceIn: 32][referenceMinOut: 32][maxAmountIn: 32][fallback]` |
 
-A router whose `_runsPrimaryFirst()` is true has its price signed off-chain: the primary runs first, neither side is
-quoted, and the fallback runs only when the primary fails.
+A router whose `_runsPrimaryFirst()` is true runs the primary first, neither side is quoted, and the fallback runs
+only when the primary fails: the signed-quote routers, whose price is signed off-chain, and `ElfomofiFallbackRouter`,
+whose venue quotes at about the cost of a swap.
 
 `MetricFallbackRouter` quotes the pool by simulation: `simulatePrimary` runs the pool's swap and reverts with the
 amount the receiver got. A pool revert (a stale oracle, say) quotes zero. Metric's quoters do not fit: the v1
@@ -261,6 +263,16 @@ for its quotes to match the direct executor's. A revert, fewer than two words re
 and the quote token quote zero. The router approves the entrypoint for `amountIn`, calls `swapExactAmountIn` with a
 zero minimum and the receiver as recipient, and revokes the approval. Input the entrypoint does not pull goes back
 to the caller, as for Bebop.
+
+`ElfomofiFallbackRouter` runs ElFomoFi's router, an immutable, with `ElfomofiExecutor`'s three words as its primary
+data: `swap` checks them before anything runs (96 bytes, positive reference input and floor, a limit at or above the
+reference input), so data the encoder never writes reverts rather than falls back. The primary reverts an input above
+`maxAmountIn`, then transfers `amountIn` to ElFomoFi's router and calls `swapWithContractBalance` with the floor
+scaled as `ElfomofiExecutor` scales it (`elfomofiFloor`, shared with the executor) and the partner id
+(`ELFOMOFI_PARTNER_ID`, which covers every Tycho caller). A stale book, a vault short of the output and an input past
+the book all revert inside `executePrimary`, so the fallback fills the whole leg. The venue swaps its whole balance of
+the input, so nothing is returned to the caller. The router's own work, funding the venue included, measured 38k to
+42k on a Base fork, inside `FALLBACK_ROUTER_OVERHEAD_GAS`.
 
 The sections below describe `PropAMMFallbackRouter`; "pAMM" is the primary there.
 
@@ -362,16 +374,17 @@ Constraints:
   on execution); a zero quoter quotes Uniswap V3 by simulation. Every other protocol is addressed per swap, so no chain
   needs a variant of the contract -- a protocol a chain needs is a new byte in the shared enum.
 - `scripts/deploy-fallback-router.js` deploys the router `FALLBACK_ROUTER` names (`propamm`, the default, `metric`,
-  `bebop`, `hashflow`, `native`, `liquorice` or `baibai`) through the CREATE2 factory, reading `poolManager` and
+  `bebop`, `hashflow`, `native`, `liquorice`, `baibai` or `elfomofi`) through the CREATE2 factory, reading `poolManager` and
   `fluidLiquidity` from the chain's `uniswap_v4` and `fluid_v1` entries in `config/executor_deployments.json` and the static quoter from the script's own
   `STATIC_QUOTERS` map (Eden Network's deployments), zeroing whichever is missing. Bebop adds the `rfq:bebop` settlement and router; Hashflow adds
   the `rfq:hashflow` router; Native adds the `rfq:native` router; Liquorice adds the `rfq:liquorice` settlement
-  and balance manager; BaiBai adds the `pamm:baibai` entrypoint.
+  and balance manager; BaiBai adds the `pamm:baibai` entrypoint; ElFomoFi adds the `pamm:elfomofi` router.
 - The executor then goes through `deploy-executors.js` like any executor: add an entry with the printed router address
   to `executor_deployments.json` and list it under the chain (`fallback` for `PropAMMFallbackExecutor`,
   `fallback:rfq:metric` for `MetricFallbackExecutor`, `fallback:rfq:bebop` for `BebopFallbackExecutor`,
   `fallback:rfq:hashflow` for `HashflowFallbackExecutor`, `fallback:rfq:native` for `NativeFallbackExecutor`,
-  `fallback:rfq:liquorice` for `LiquoriceFallbackExecutor`, `fallback:pamm:baibai` for `BaibaiFallbackExecutor`). An entry holds the zero address until its router is
+  `fallback:rfq:liquorice` for `LiquoriceFallbackExecutor`, `fallback:pamm:baibai` for `BaibaiFallbackExecutor`,
+  `fallback:pamm:elfomofi` for `ElfomofiFallbackExecutor`). An entry holds the zero address until its router is
   deployed; the executor constructor rejects it. A Bebop, Hashflow, Native or Liquorice router also needs its
   address as `fallback_router` under its protocol in `protocol_specific_addresses.json`; the Native entry also needs
   `router_v6`, and the Liquorice entry `settlement_address` and `balance_manager_address`. Liquorice must allow a

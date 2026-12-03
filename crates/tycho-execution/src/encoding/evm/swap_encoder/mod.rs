@@ -11,6 +11,7 @@ mod curve;
 mod ekubo;
 mod ekubo_v3;
 mod elfomofi;
+mod elfomofi_fallback;
 pub use elfomofi::{ElfomofiFloor, ElfomofiUserData, ELFOMOFI_CHAINS};
 mod erc_4626;
 mod etherfi;

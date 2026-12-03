@@ -20,6 +20,27 @@ interface IElfomofiRouter {
     ) external;
 }
 
+/// @dev The partner id ElFomoFi assigned to Tycho, for every contract of
+/// Tycho's that calls its router. The router hands it, with the caller, to the
+/// venue's pricing contract when it quotes and settles the swap, and logs it
+/// in its swap events.
+uint256 constant ELFOMOFI_PARTNER_ID = 299;
+
+/// @dev The minimum output for `amountIn`, from the floor `referenceMinOut`
+/// priced for `referenceIn`: absolute at or above `referenceIn`, scaled down
+/// and rounded up below it.
+function elfomofiFloor(
+    uint256 amountIn,
+    uint256 referenceIn,
+    uint256 referenceMinOut
+) pure returns (uint256) {
+    return amountIn >= referenceIn
+        ? referenceMinOut
+        : Math.mulDiv(
+            amountIn, referenceMinOut, referenceIn, Math.Rounding.Ceil
+        );
+}
+
 /// @title ElfomofiExecutor
 /// @notice Swaps through ElFomoFi's router, which the TychoRouter funds with
 /// the input before this executor runs.
@@ -45,10 +66,7 @@ contract ElfomofiExecutor is IExecutor {
         uint256 amountIn, uint256 maxAmountIn
     );
 
-    /// @dev The partner id ElFomoFi assigned to Tycho. The router hands it,
-    /// with the caller, to the venue's pricing contract when it quotes and
-    /// settles the swap, and logs it in its swap events.
-    uint256 public constant PARTNER_ID = 299;
+    uint256 public constant PARTNER_ID = ELFOMOFI_PARTNER_ID;
 
     IElfomofiRouter public immutable elfomofiRouter;
 
@@ -88,13 +106,12 @@ contract ElfomofiExecutor is IExecutor {
         if (amountIn > maxAmountIn) {
             revert ElfomofiExecutor__InputPastBook(amountIn, maxAmountIn);
         }
-        uint256 floor = amountIn >= referenceIn
-            ? referenceMinOut
-            : Math.mulDiv(
-                amountIn, referenceMinOut, referenceIn, Math.Rounding.Ceil
-            );
         elfomofiRouter.swapWithContractBalance(
-            tokenIn, tokenOut, floor, receiver, PARTNER_ID
+            tokenIn,
+            tokenOut,
+            elfomofiFloor(amountIn, referenceIn, referenceMinOut),
+            receiver,
+            PARTNER_ID
         );
     }
 
