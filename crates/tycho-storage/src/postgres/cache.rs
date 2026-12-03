@@ -322,7 +322,7 @@ pub(crate) struct DBCacheWriteExecutor {
     name: String,
     pool: Pool<AsyncPgConnection>,
     /// Writes the batches of a gateway bound to an instance.
-    instance_gateway: PostgresGatewayNew,
+    instance_gateway: Arc<PostgresGatewayNew>,
     persisted_block: Option<models::blockchain::Block>,
     msg_receiver: mpsc::Receiver<DBCacheMessage>,
     max_retries: u64,
@@ -332,7 +332,7 @@ impl DBCacheWriteExecutor {
     pub(crate) async fn new(
         name: String,
         pool: Pool<AsyncPgConnection>,
-        instance_gateway: PostgresGatewayNew,
+        instance_gateway: Arc<PostgresGatewayNew>,
         msg_receiver: mpsc::Receiver<DBCacheMessage>,
     ) -> Self {
         Self { name, pool, instance_gateway, persisted_block: None, msg_receiver, max_retries: 3 }
@@ -679,6 +679,9 @@ pub struct CachedGateway {
     tx: mpsc::Sender<DBCacheMessage>,
     pool: Pool<AsyncPgConnection>,
     pool_label: &'static str,
+    /// Runs the writes that skip the batch. The write executor, when there is one, holds the same
+    /// gateway.
+    instance_gateway: Arc<PostgresGatewayNew>,
 }
 
 impl Clone for CachedGateway {
@@ -692,6 +695,7 @@ impl Clone for CachedGateway {
             tx: self.tx.clone(),
             pool: self.pool.clone(),
             pool_label: self.pool_label,
+            instance_gateway: self.instance_gateway.clone(),
         }
     }
 }
@@ -793,7 +797,11 @@ impl CachedGateway {
         }
     }
 
-    pub(crate) fn new(tx: mpsc::Sender<DBCacheMessage>, pool: Pool<AsyncPgConnection>) -> Self {
+    pub(crate) fn new(
+        tx: mpsc::Sender<DBCacheMessage>,
+        pool: Pool<AsyncPgConnection>,
+        instance_gateway: Arc<PostgresGatewayNew>,
+    ) -> Self {
         CachedGateway {
             tx,
             open_tx: Arc::new(Mutex::new(None)),
@@ -801,6 +809,7 @@ impl CachedGateway {
             flushed_block_height: AtomicU64::new(0),
             pool,
             pool_label: EXTRACTION_POOL,
+            instance_gateway,
         }
     }
 
@@ -821,6 +830,7 @@ impl CachedGateway {
             flushed_block_height: AtomicU64::new(0),
             pool: self.pool.clone(),
             pool_label: self.pool_label,
+            instance_gateway: self.instance_gateway.clone(),
         }
     }
 
