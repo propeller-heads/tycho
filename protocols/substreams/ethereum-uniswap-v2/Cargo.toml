@@ -1,6 +1,6 @@
 [package]
 name = "ethereum-uniswap-v2"
-version = "0.3.3"
+version = "0.4.0"
 edition = "2021"
 
 [lib]
@@ -21,6 +21,9 @@ serde = "1.0.204"
 
 [target.wasm32-unknown-unknown.dependencies]
 getrandom = { version = "0.2", features = ["custom"] }
+
+[dev-dependencies]
+rstest = "0.24.0"
 
 [build-dependencies]
 anyhow = "1.0.75"

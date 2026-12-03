@@ -25,6 +25,14 @@ const AERO_BASIC_BYTECODE_JSON: &str = include_str!("../fixtures/AeroBasic.runti
 const BALANCER_V2_BYTECODE_JSON: &str = include_str!("../fixtures/BalancerV2.runtime.json");
 const BALANCER_V3_BYTECODE_JSON: &str = include_str!("../fixtures/BalancerV3.runtime.json");
 const CURVE_BYTECODE_JSON: &str = include_str!("../fixtures/Curve.runtime.json");
+const DODO_AMM_V2_BYTECODE_JSON: &str = include_str!("../fixtures/DodoAmmV2.runtime.json");
+const DODO_AMM_V2_ARBITRUM_BYTECODE_JSON: &str =
+    include_str!("../fixtures/DodoAmmV2Arbitrum.runtime.json");
+const DODO_AMM_V2_BSC_BYTECODE_JSON: &str = include_str!("../fixtures/DodoAmmV2Bsc.runtime.json");
+const DODO_AMM_V2_ETHEREUM_BYTECODE_JSON: &str =
+    include_str!("../fixtures/DodoAmmV2Ethereum.runtime.json");
+const DODO_AMM_V2_POLYGON_BYTECODE_JSON: &str =
+    include_str!("../fixtures/DodoAmmV2Polygon.runtime.json");
 const FERMISWAP_BYTECODE_JSON: &str = include_str!("../fixtures/FermiSwap.runtime.json");
 const MAVERICK_V2_BYTECODE_JSON: &str = include_str!("../fixtures/MaverickV2.runtime.json");
 const EKUBO_V3_BYTECODE_JSON: &str = include_str!("../fixtures/EkuboV3.runtime.json");
@@ -93,6 +101,12 @@ static CHAIN_SPECIFIC_EXECUTORS: LazyLock<HashMap<(Chain, &'static str), &'stati
     LazyLock::new(|| {
         HashMap::from([
             ((Chain::Bsc, "ring_swap_v2"), RING_SWAP_V2_BSC_BYTECODE_JSON),
+            // The executor's factory immutable differs per chain, and it has no default chain.
+            ((Chain::Ethereum, "dodo_amm_v2"), DODO_AMM_V2_ETHEREUM_BYTECODE_JSON),
+            ((Chain::Arbitrum, "dodo_amm_v2"), DODO_AMM_V2_ARBITRUM_BYTECODE_JSON),
+            ((Chain::Base, "dodo_amm_v2"), DODO_AMM_V2_BYTECODE_JSON),
+            ((Chain::Bsc, "dodo_amm_v2"), DODO_AMM_V2_BSC_BYTECODE_JSON),
+            ((Chain::Polygon, "dodo_amm_v2"), DODO_AMM_V2_POLYGON_BYTECODE_JSON),
             ((Chain::Robinhood, "ekubo_v3"), EKUBO_V3_ROBINHOOD_BYTECODE_JSON),
             ((Chain::Robinhood, "uniswap_v4"), UNISWAP_V4_ROBINHOOD_BYTECODE_JSON),
             ((Chain::Robinhood, "uniswap_v4_hooks"), UNISWAP_V4_ROBINHOOD_BYTECODE_JSON),
@@ -246,5 +260,24 @@ mod tests {
         let bsc = load_executor_bytecode(Chain::Bsc, "uniswap_v2").unwrap();
 
         assert_eq!(ethereum, bsc);
+    }
+
+    /// Each chain's executor carries that chain's factory, and a chain without a deployment has
+    /// no executor rather than another chain's.
+    #[test]
+    fn dodo_amm_v2_uses_the_executor_with_each_chains_factory() {
+        let factories = [
+            (Chain::Ethereum, "7386f6f2375a38fbd1f4da1d3eb39cd8dd8d1b40"),
+            (Chain::Arbitrum, "38886ede1fc92886f9a11c37a1f5e75474858eaa"),
+            (Chain::Base, "1909b6842964030af3897bdf8ba760bd91439463"),
+            (Chain::Bsc, "562723560131c47417dfcd6bb1a089e4d7c7943c"),
+            (Chain::Polygon, "562723560131c47417dfcd6bb1a089e4d7c7943c"),
+        ];
+        for (chain, factory) in factories {
+            let bytecode = hex::encode(load_executor_bytecode(chain, "dodo_amm_v2").unwrap());
+            assert!(bytecode.contains(factory), "{chain}: factory {factory} not in the executor");
+        }
+
+        assert!(load_executor_bytecode(Chain::Unichain, "dodo_amm_v2").is_err());
     }
 }

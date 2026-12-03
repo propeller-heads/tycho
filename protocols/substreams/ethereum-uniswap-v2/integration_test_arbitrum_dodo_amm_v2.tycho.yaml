@@ -1,0 +1,38 @@
+harness: strict
+substreams_yaml_path: ./arbitrum-dodo-amm-v2.yaml
+protocol_system: "dodo_amm_v2"
+protocol_type_names:
+  - "dodo_amm_v2_pool"
+module_name: "map_pool_events"
+# The pair contract holds its own reserves, so its balance is the pair's own `balanceOf`.
+balance_lens: ComponentIdBalances
+# The pair's `_update` reverts with `UniswapV2: OVERFLOW` once a token balance exceeds uint112,
+# so the simulated limit is the room left below it, and one unit more is refused. This holds at
+# every feeRate.
+limits:
+  kind: hard
+# The range runner starts every module at the test's start_block, so each test starts at the
+# creation block of its first component: DODO AMM V2 pairs trade rarely, which makes the tests
+# short and several.
+tests:
+  # UXLINK / WETH at feeRate 1000 (the indexer's largest) and 400, created at 382072932 and
+  # 382080554, in 19 change blocks: the fee-1000 pair trades both ways, the fee-400 pair WETH ->
+  # UXLINK only. The stop is before the burns from 382081261 on that drain both pairs.
+  - name: test_uxlink_weth_fee_tiers
+    start_block: 382072932
+    stop_block: 382081000
+    expected_components:
+      - id: "0x83f838015b6760efbb95c93e00cb4c9f5b0663fc"
+        tokens:
+          - "0x1a6b3a62391eccaaa992ade44cd4afe6bec8cff1"
+          - "0x82af49447d8a07e3bd95bd0d56f35241523fbab1"
+        static_attributes:
+          fee: "0x03e8"
+        creation_tx: "0xd2a5ccdb368eadac4448c3c99cf3064da633f43a6ee7ff8f49953029840574d0"
+      - id: "0xcc57bc546bf4e492e9db26ac943bb9397bb1a8c8"
+        tokens:
+          - "0x1a6b3a62391eccaaa992ade44cd4afe6bec8cff1"
+          - "0x82af49447d8a07e3bd95bd0d56f35241523fbab1"
+        static_attributes:
+          fee: "0x0190"
+        creation_tx: "0x3532eff46679fddfb024f5aa4ed1c918949266fcadb1bb7b839e39d30de5f980"

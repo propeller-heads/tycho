@@ -1,0 +1,63 @@
+harness: strict
+substreams_yaml_path: ./base-dodo-amm-v2.yaml
+protocol_system: "dodo_amm_v2"
+protocol_type_names:
+  - "dodo_amm_v2_pool"
+module_name: "map_pool_events"
+# The pair contract holds its own reserves, so its balance is the pair's own `balanceOf`.
+balance_lens: ComponentIdBalances
+# The pair's `_update` reverts with `UniswapV2: OVERFLOW` once a token balance exceeds uint112,
+# so the simulated limit is the room left below it, and one unit more is refused. This holds at
+# every feeRate.
+limits:
+  kind: hard
+tests:
+  # WETH / NEMESIS (feeRate 30). The pair is created and funded at 37504504, then traded in both
+  # directions in 49 blocks up to 37509409; no other DODO AMM V2 pair has an event in the range.
+  - name: test_weth_nemesis_pool
+    start_block: 37504504
+    stop_block: 37509504
+    expected_components:
+      - id: "0x7291d6e8017387260b69c1b2deee55cdb43001cf"
+        tokens:
+          - "0x4200000000000000000000000000000000000006"
+          - "0xb235cf255b48500df4459475e054e7beb25cb772"
+        static_attributes:
+          fee: "0x1e"
+        creation_tx: "0x738bfca067d29303ced8fdcbb1a0890c846e2cfa0f3bc09e124dd2947796b31e"
+  # ZBTC / POLYMARKET at feeRate 30, 5, 1 and 100: the four pairs are created and funded at
+  # 46633472, 46633777, 46633819 and 46633855, and the fee-5 pair is traded at 46666195. The
+  # range also creates two xAI pairs (46639037, 46639071), left out: their token reports a
+  # balance for addresses it has never touched.
+  - name: test_zbtc_polymarket_fee_tiers
+    start_block: 46633472
+    stop_block: 46666200
+    expected_components:
+      - id: "0xbe62183c9879254e501ecaf4a6ab45397d634d22"
+        tokens:
+          - "0xa4ec5895bdcd4b48a86839aaf0a263125eab997d"
+          - "0xc8c247c166a25972ec0f6f8c1ea04a2141073b07"
+        static_attributes:
+          fee: "0x1e"
+        creation_tx: "0x53f208d310bbc4382f4bd3b9a20fb4840dd3a1075816b4d50aa3151c95d8c09b"
+      - id: "0x4c02826fb6b8c385074ca959eea42bebee322231"
+        tokens:
+          - "0xa4ec5895bdcd4b48a86839aaf0a263125eab997d"
+          - "0xc8c247c166a25972ec0f6f8c1ea04a2141073b07"
+        static_attributes:
+          fee: "0x05"
+        creation_tx: "0x2d17bc1bae95d17e17ab37a787b2dae1e0dbc27aa567ad8579177ff12f46b2b5"
+      - id: "0x9b2ed2b8578e105d94d1df36c5d836d54abdfaa9"
+        tokens:
+          - "0xa4ec5895bdcd4b48a86839aaf0a263125eab997d"
+          - "0xc8c247c166a25972ec0f6f8c1ea04a2141073b07"
+        static_attributes:
+          fee: "0x01"
+        creation_tx: "0x34db4eafe5e858d260daad17b6b6c3c075d138f9e314783696001a8a9b463b7a"
+      - id: "0xee68226a772b1d0d514d01f346de279748880bfd"
+        tokens:
+          - "0xa4ec5895bdcd4b48a86839aaf0a263125eab997d"
+          - "0xc8c247c166a25972ec0f6f8c1ea04a2141073b07"
+        static_attributes:
+          fee: "0x64"
+        creation_tx: "0xbdad0a89c09cc180085cdc109aec76d99819a5041b8cc72a8891df0195ceed9a"

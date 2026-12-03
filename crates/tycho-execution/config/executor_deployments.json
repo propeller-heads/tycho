@@ -141,6 +141,13 @@
         "0xDadEf1fFBFeaAB4f68A9fD181395F68b4e4E7Ae0"
       ]
     },
+    "dodo_amm_v2": {
+      "contract": "DodoAmmV2Executor",
+      "args": [
+        "0x7386F6F2375a38FBD1F4dA1d3eb39cd8dD8d1b40",
+        "0x2ebf1082215ab683deab4ee8ff50d42205db2059829b641717ab3f61f18d481a"
+      ]
+    },
     "subsidy": {
       "contract": "TychoSubsidizingExecutor",
       "args": ["0x08A2427C12Cf9e90Cb7EA57f8242A828c9dc4987"]
@@ -175,6 +182,13 @@
       "args": ["0x4200000000000000000000000000000000000006"]
     },
     "lunarbase": { "contract": "LunarBaseExecutor", "args": [] },
+    "dodo_amm_v2": {
+      "contract": "DodoAmmV2Executor",
+      "args": [
+        "0x1909B6842964030aF3897bdf8ba760bD91439463",
+        "0x2ebf1082215ab683deab4ee8ff50d42205db2059829b641717ab3f61f18d481a"
+      ]
+    },
     "biconomy": { "contract": "PropAMMExecutor", "args": [] },
     "fallback": {
       "contract": "PropAMMFallbackExecutor",
@@ -264,6 +278,13 @@
       "contract": "NativeWrapExecutor",
       "args": ["0x82aF49447D8a07e3bd95BD0d56f35241523fBab1"]
     },
+    "dodo_amm_v2": {
+      "contract": "DodoAmmV2Executor",
+      "args": [
+        "0x38886EDE1Fc92886F9a11C37a1f5e75474858eaa",
+        "0x2ebf1082215ab683deab4ee8ff50d42205db2059829b641717ab3f61f18d481a"
+      ]
+    },
     "rfq:native": {
       "contract": "NativeExecutor",
       "args": ["0x0183D055c77310aF03dCB397eFAA7E9cfB6dB59b"]
@@ -294,6 +315,13 @@
     "native_wrapper": {
       "contract": "NativeWrapExecutor",
       "args": ["0x0d500B1d8E8eF31E21C99d1Db9A6444d3ADf1270"]
+    },
+    "dodo_amm_v2": {
+      "contract": "DodoAmmV2Executor",
+      "args": [
+        "0x562723560131C47417dfcD6BB1A089E4D7C7943C",
+        "0x2ebf1082215ab683deab4ee8ff50d42205db2059829b641717ab3f61f18d481a"
+      ]
     },
     "rfq:metric": {
       "contract": "MetricExecutor",
@@ -355,6 +383,13 @@
       ]
     },
     "lunarbase": { "contract": "LunarBaseExecutor", "args": [] },
+    "dodo_amm_v2": {
+      "contract": "DodoAmmV2Executor",
+      "args": [
+        "0x562723560131C47417dfcD6BB1A089E4D7C7943C",
+        "0x2ebf1082215ab683deab4ee8ff50d42205db2059829b641717ab3f61f18d481a"
+      ]
+    },
     "pamm:kipseli": {
       "contract": "KipseliExecutor",
       "args": ["0x4cb2140C29518db6203f661B9F6dD60B68BB7f0d"]
