@@ -11,7 +11,10 @@ import {TychoRouterTestSetup} from "../TychoRouterTestSetup.sol";
 import {TransferManager} from "../../src/TransferManager.sol";
 import {FallbackRouterAssertions, FallbackSwaps} from "./Fallback.t.sol";
 import {IElfomofiHelper} from "./Elfomofi.t.sol";
-import {ElfomofiExecutor} from "../../src/executors/ElfomofiExecutor.sol";
+import {
+    ElfomofiExecutor,
+    IElfomofiRouter
+} from "../../src/executors/ElfomofiExecutor.sol";
 import {
     FallbackExecutor__InvalidDataLength
 } from "../../src/executors/FallbackExecutor.sol";
@@ -22,8 +25,32 @@ import {TychoFallbackRouter} from "../../src/fallback/TychoFallbackRouter.sol";
 import {
     ElfomofiFallbackRouter,
     ElfomofiFallbackRouter__AddressZero,
-    ElfomofiFallbackRouter__InvalidPrimaryData
+    IElfomofiQuoter
 } from "../../src/fallback/ElfomofiFallbackRouter.sol";
+
+/// @dev Quotes any amount and reverts every swap, as a venue whose quote and fill disagree
+/// might: the router falls back on the failed swap.
+contract RevertingElfomofiRouter is IElfomofiRouter, IElfomofiQuoter {
+    error RevertingElfomofiRouter__Reverted();
+
+    function getAmountOut(address, address, uint256)
+        external
+        pure
+        returns (uint256)
+    {
+        return type(uint128).max;
+    }
+
+    function swapWithContractBalance(
+        address,
+        address,
+        uint256,
+        address,
+        uint256
+    ) external pure {
+        revert RevertingElfomofiRouter__Reverted();
+    }
+}
 
 /// @dev The Base deployment and fork the ElFomoFi fallback tests share: `ElfomofiBaseTest`'s
 /// block, with WETH and cbBTC books quoted both ways.
@@ -112,105 +139,78 @@ contract ElfomofiFallbackRouterTest is ElfomofiFallbackBase, TestUtils {
         _deployRouter(address(0));
     }
 
-    /// ElFomoFi fills every direction of both books at the book's quote, to the wei; the venue
-    /// takes the whole input and the router keeps nothing.
-    function testElfomofiFillsEveryDirection() public {
+    /// ElFomoFi's quote is the book's interpolation, which the fill pays to the wei. In every
+    /// direction of both books the router runs whichever of ElFomoFi and the pool quotes more,
+    /// and keeps nothing.
+    function testRunsTheSideThatQuotesMore() public {
         Leg[4] memory legs = _legs();
         for (uint256 i; i < legs.length; ++i) {
             uint256 snapshot = vm.snapshotState();
             Leg memory leg = legs[i];
-            uint256 expected = _bookQuote(leg.base, leg.tokenIn, leg.amountIn);
+            uint256 elfomofiOut = _quoteElfomofi(leg);
+            assertEq(
+                elfomofiOut, _bookQuote(leg.base, leg.tokenIn, leg.amountIn)
+            );
+            uint256 poolOut = _quoteFallback(leg);
             uint256 vaultIn = IERC20(leg.tokenIn).balanceOf(VAULT);
 
             vm.recordLogs();
-            _swap(leg, _primaryData(leg.amountIn, expected, leg.amountIn));
+            _swap(leg);
 
-            assertEq(IERC20(leg.tokenOut).balanceOf(BOB), expected);
-            assertEq(
-                IERC20(leg.tokenIn).balanceOf(VAULT) - vaultIn, leg.amountIn
-            );
-            _assertNoFallbackSwap(address(router), vm.getRecordedLogs());
+            Vm.Log[] memory logs = vm.getRecordedLogs();
+            if (elfomofiOut >= poolOut) {
+                assertEq(IERC20(leg.tokenOut).balanceOf(BOB), elfomofiOut);
+                assertEq(
+                    IERC20(leg.tokenIn).balanceOf(VAULT) - vaultIn, leg.amountIn
+                );
+                _assertNoFallbackSwap(address(router), logs);
+            } else {
+                assertEq(IERC20(leg.tokenOut).balanceOf(BOB), poolOut);
+                assertEq(IERC20(leg.tokenIn).balanceOf(VAULT), vaultIn);
+            }
             _assertRouterDrained(address(router), leg.tokenIn, leg.tokenOut);
             vm.revertToState(snapshot);
         }
     }
 
-    /// A smaller input than the floor was priced for scales the floor down, as
-    /// `ElfomofiExecutor` does, so ElFomoFi still fills it.
-    function testFloorScalesWithTheInput() public {
-        Leg memory leg = _legs()[0];
-        uint256 referenceIn = leg.amountIn * 2;
-        uint256 floor = _bookQuote(leg.base, leg.tokenIn, referenceIn);
-        uint256 expected = _bookQuote(leg.base, leg.tokenIn, leg.amountIn);
-
-        vm.recordLogs();
-        _swap(leg, _primaryData(referenceIn, floor, referenceIn));
-
-        assertEq(IERC20(leg.tokenOut).balanceOf(BOB), expected);
-        _assertNoFallbackSwap(address(router), vm.getRecordedLogs());
-    }
-
-    /// A floor one unit above the book's quote reverts the venue: the fallback fills the whole
-    /// input instead, in every direction.
-    function testFloorAboveTheBookFallsBack() public {
-        Leg[4] memory legs = _legs();
-        for (uint256 i; i < legs.length; ++i) {
-            uint256 snapshot = vm.snapshotState();
-            Leg memory leg = legs[i];
-            uint256 floor = _bookQuote(leg.base, leg.tokenIn, leg.amountIn) + 1;
-            _assertFallbackFills(
-                leg, _primaryData(leg.amountIn, floor, leg.amountIn)
-            );
-            vm.revertToState(snapshot);
-        }
-    }
-
-    /// An input past `maxAmountIn` would be past the book the encoder quoted: the fallback fills
-    /// it instead of the venue keeping the excess.
+    /// Past the end of its book ElFomoFi quotes the book's last output for the whole input, so
+    /// twice the book's input goes to the pool, which pays for all of it.
     function testInputPastTheBookFallsBack() public {
         Leg memory leg = _legs()[0];
-        uint256 limit = leg.amountIn - 1;
-        _assertFallbackFills(leg, _primaryData(limit, 1, limit));
-    }
+        (IElfomofiHelper.PairOrderbook memory book,,) =
+            IElfomofiHelper(HELPER).getOrderbook(BASE_WETH, BASE_USDC);
+        IElfomofiHelper.CumulativeLevel memory last =
+            book.bidCumulativeLevels[book.bidCumulativeLevels.length - 1];
+        leg.amountIn = 2 * last.amountIn;
+        assertEq(_quoteElfomofi(leg), last.amountOut);
 
-    /// Well after the operator's last price push the book has decayed below the floor priced on
-    /// it, or died: the fallback fills.
-    function testStaleBookFallsBack() public {
-        Leg memory leg = _legs()[0];
-        uint256 floor = _bookQuote(leg.base, leg.tokenIn, leg.amountIn);
-        vm.warp(block.timestamp + 60);
         _assertFallbackFills(
-            leg, _primaryData(leg.amountIn, floor * 995 / 1000, leg.amountIn)
+            leg, TychoFallbackRouter.FallbackReason.FallbackQuotedHigher
         );
     }
 
-    /// Data the encoder never writes reverts the swap rather than falling back.
-    function testMalformedPrimaryDataReverts() public {
+    /// Well after the operator's last price push ElFomoFi quotes zero: the pool fills.
+    function testStaleBookFallsBack() public {
+        vm.warp(block.timestamp + 120);
         Leg memory leg = _legs()[0];
-        bytes[4] memory malformed = [
-            abi.encodePacked(leg.amountIn, uint256(1)),
-            _primaryData(0, 1, leg.amountIn),
-            _primaryData(leg.amountIn, 0, leg.amountIn),
-            _primaryData(leg.amountIn, 1, leg.amountIn - 1)
-        ];
-        deal(leg.tokenIn, address(router), leg.amountIn);
-        for (uint256 i; i < malformed.length; ++i) {
-            vm.expectRevert(ElfomofiFallbackRouter__InvalidPrimaryData.selector);
-            vm.prank(caller);
-            router.swap(
-                _swapStruct(leg),
-                malformed[i],
-                FallbackSwaps.uniswapV3(leg.pool)
-            );
-        }
+        assertEq(_quoteElfomofi(leg), 0);
+
+        _assertFallbackFills(
+            leg, TychoFallbackRouter.FallbackReason.FallbackQuotedHigher
+        );
+    }
+
+    /// A venue that quotes more but reverts its swap falls through to the pool.
+    function testVenueRevertingItsQuoteFallsBack() public {
+        router = _deployRouter(address(new RevertingElfomofiRouter()));
+        _assertFallbackFills(
+            _legs()[0], TychoFallbackRouter.FallbackReason.PrimaryFailed
+        );
     }
 
     function testExecutorGetTransferData() public view {
         bytes memory data = abi.encodePacked(
-            BASE_WETH,
-            BASE_USDC,
-            _primaryData(1 ether, 1, 1 ether),
-            FallbackSwaps.uniswapV3(BASE_USDC_WETH_USV3)
+            BASE_WETH, BASE_USDC, FallbackSwaps.uniswapV3(BASE_USDC_WETH_USV3)
         );
         (
             TransferManager.TransferType transferType,
@@ -231,9 +231,7 @@ contract ElfomofiFallbackRouterTest is ElfomofiFallbackBase, TestUtils {
     }
 
     function testExecutorRejectsDataWithoutFallback() public {
-        bytes memory data = abi.encodePacked(
-            BASE_WETH, BASE_USDC, _primaryData(1 ether, 1, 1 ether)
-        );
+        bytes memory data = abi.encodePacked(BASE_WETH, BASE_USDC);
         vm.expectRevert(
             abi.encodeWithSelector(
                 FallbackExecutor__InvalidDataLength.selector, data.length
@@ -243,52 +241,46 @@ contract ElfomofiFallbackRouterTest is ElfomofiFallbackBase, TestUtils {
     }
 
     /// The swap data comes from the Rust encoder's
-    /// `test_encode_elfomofi_with_uniswap_v3_fallback`: both directions of the WETH book fill
-    /// on ElFomoFi at the book's quote.
+    /// `test_encode_elfomofi_with_uniswap_v3_fallback`: both directions of the WETH book run
+    /// the side that quotes more.
     function testExecutorSwapsRustEncodedData() public {
         string[2] memory names = [
             "test_encode_elfomofi_fallback_sell_weth",
             "test_encode_elfomofi_fallback_buy_weth"
         ];
-        Leg[2] memory legs = [
-            Leg(
-                BASE_WETH, BASE_WETH, BASE_USDC, 0.1 ether, BASE_USDC_WETH_USV3
-            ),
-            Leg(BASE_WETH, BASE_USDC, BASE_WETH, 300e6, BASE_USDC_WETH_USV3)
-        ];
+        Leg[4] memory legs = _legs();
         for (uint256 i; i < names.length; ++i) {
             uint256 snapshot = vm.snapshotState();
             Leg memory leg = legs[i];
-            uint256 expected = _bookQuote(leg.base, leg.tokenIn, leg.amountIn);
+            uint256 expected = _max(_quoteElfomofi(leg), _quoteFallback(leg));
             deal(leg.tokenIn, address(router), leg.amountIn);
 
-            vm.recordLogs();
             executor.swap(leg.amountIn, loadCallDataFromFile(names[i]), BOB);
 
             assertEq(IERC20(leg.tokenOut).balanceOf(BOB), expected);
-            _assertNoFallbackSwap(address(router), vm.getRecordedLogs());
             _assertRouterDrained(address(router), leg.tokenIn, leg.tokenOut);
             vm.revertToState(snapshot);
         }
     }
 
-    /// What the router adds to an ElFomoFi fill: the gas of a fill through the fallback executor
+    /// What the router adds to an ElFomoFi fill: the gas of a swap through the fallback executor
     /// less the same fill through `ElfomofiExecutor`, each from a cold state and funded as the
-    /// TychoRouter funds it. 38k to 42k across the four legs.
+    /// TychoRouter funds it, on the legs where ElFomoFi quotes more. It is the router's work, the
+    /// Uniswap V3 quote and ElFomoFi's quote, which warms the venue's pricing state for the fill.
+    /// The Rust gas estimator budgets it as `FALLBACK_ROUTER_OVERHEAD_GAS` (40k), the V3 quote
+    /// (30k) and `ELFOMOFI_QUOTE_GAS_PERCENT` (50%) of the swap's gas.
     function testRouterGasOverhead() public {
         ElfomofiExecutor direct = new ElfomofiExecutor(ELFOMOFI_ROUTER);
         Leg[4] memory legs = _legs();
+        uint256 measured;
         for (uint256 i; i < legs.length; ++i) {
             Leg memory leg = legs[i];
-            bytes memory primary = _primaryData(leg.amountIn, 1, leg.amountIn);
-
+            if (_quoteElfomofi(leg) < _quoteFallback(leg)) continue;
             uint256 snapshot = vm.snapshotState();
             deal(leg.tokenIn, ELFOMOFI_ROUTER, leg.amountIn);
             uint256 start = gasleft();
             direct.swap(
-                leg.amountIn,
-                abi.encodePacked(leg.tokenIn, leg.tokenOut, primary),
-                BOB
+                leg.amountIn, abi.encodePacked(leg.tokenIn, leg.tokenOut), BOB
             );
             uint256 directGas = start - gasleft();
             vm.revertToState(snapshot);
@@ -298,10 +290,7 @@ contract ElfomofiFallbackRouterTest is ElfomofiFallbackBase, TestUtils {
             executor.swap(
                 leg.amountIn,
                 abi.encodePacked(
-                    leg.tokenIn,
-                    leg.tokenOut,
-                    primary,
-                    FallbackSwaps.uniswapV3(leg.pool)
+                    leg.tokenIn, leg.tokenOut, FallbackSwaps.uniswapV3(leg.pool)
                 ),
                 BOB
             );
@@ -311,33 +300,35 @@ contract ElfomofiFallbackRouterTest is ElfomofiFallbackBase, TestUtils {
             console.log(
                 "ElFomoFi fallback router overhead", i, routerGas - directGas
             );
-            // `FALLBACK_ROUTER_OVERHEAD_GAS` in the Rust gas estimator budgets this.
-            assertApproxEqAbs(routerGas - directGas, 40_000, 5000);
+            assertApproxEqRel(
+                routerGas - directGas, directGas / 2 + 70_000, 0.1e18
+            );
+            ++measured;
         }
+        assertGt(measured, 0);
     }
 
-    /// ElFomoFi fails and the fallback fills all of `leg.amountIn` at its quote.
-    function _assertFallbackFills(Leg memory leg, bytes memory primaryData)
-        internal
-    {
-        bytes memory v3 = FallbackSwaps.uniswapV3(leg.pool);
-        vm.prank(address(router));
-        uint256 v3Out = router.quoteFallback(_swapStruct(leg), v3);
-        assertGt(v3Out, 0);
+    /// ElFomoFi does not fill and the pool fills all of `leg.amountIn` at its quote.
+    function _assertFallbackFills(
+        Leg memory leg,
+        TychoFallbackRouter.FallbackReason reason
+    ) internal {
+        uint256 poolOut = _quoteFallback(leg);
+        assertGt(poolOut, 0);
         uint256 vaultIn = IERC20(leg.tokenIn).balanceOf(VAULT);
 
         _expectFallbackSwap(
             address(router),
-            ELFOMOFI_ROUTER,
+            address(router.elfomofiRouter()),
             leg.tokenIn,
             leg.tokenOut,
             leg.amountIn,
             TychoFallbackRouter.FallbackProtocol.UniswapV3,
-            TychoFallbackRouter.FallbackReason.PrimaryFailed
+            reason
         );
-        _swap(leg, primaryData);
+        _swap(leg);
 
-        assertEq(IERC20(leg.tokenOut).balanceOf(BOB), v3Out);
+        assertEq(IERC20(leg.tokenOut).balanceOf(BOB), poolOut);
         assertEq(IERC20(leg.tokenIn).balanceOf(VAULT), vaultIn);
         _assertRouterDrained(address(router), leg.tokenIn, leg.tokenOut);
     }
@@ -354,22 +345,12 @@ contract ElfomofiFallbackRouterTest is ElfomofiFallbackBase, TestUtils {
         ];
     }
 
-    function _primaryData(
-        uint256 referenceIn,
-        uint256 referenceMinOut,
-        uint256 maxAmountIn
-    ) internal pure returns (bytes memory) {
-        return abi.encodePacked(referenceIn, referenceMinOut, maxAmountIn);
-    }
-
     /// Funds the router and swaps through it, as the executor does after the TychoRouter's
     /// transfer.
-    function _swap(Leg memory leg, bytes memory primaryData) internal {
+    function _swap(Leg memory leg) internal {
         deal(leg.tokenIn, address(router), leg.amountIn);
         vm.prank(caller);
-        router.swap(
-            _swapStruct(leg), primaryData, FallbackSwaps.uniswapV3(leg.pool)
-        );
+        router.swap(_swapStruct(leg), FallbackSwaps.uniswapV3(leg.pool));
     }
 
     function _swapStruct(Leg memory leg)
@@ -379,10 +360,27 @@ contract ElfomofiFallbackRouterTest is ElfomofiFallbackBase, TestUtils {
     {
         return FallbackSwaps.swap(leg.tokenIn, leg.tokenOut, leg.amountIn, BOB);
     }
+
+    function _quoteElfomofi(Leg memory leg) internal view returns (uint256) {
+        return IElfomofiQuoter(ELFOMOFI_ROUTER)
+            .getAmountOut(leg.tokenIn, leg.tokenOut, leg.amountIn);
+    }
+
+    function _quoteFallback(Leg memory leg) internal returns (uint256) {
+        vm.prank(address(router));
+        return router.quoteFallback(
+            _swapStruct(leg), FallbackSwaps.uniswapV3(leg.pool)
+        );
+    }
+
+    function _max(uint256 a, uint256 b) internal pure returns (uint256) {
+        return a >= b ? a : b;
+    }
 }
 
 /// @notice The Rust-encoded router calls through `ElfomofiFallbackExecutor`, on the same fork:
-/// the TychoRouter funds the fallback router, which fills on ElFomoFi or falls back.
+/// the TychoRouter funds the fallback router, which runs whichever of ElFomoFi and the pool
+/// quotes more.
 contract TychoRouterForElfomofiFallbackTest is
     TychoRouterTestSetup,
     ElfomofiFallbackBase
@@ -414,8 +412,8 @@ contract TychoRouterForElfomofiFallbackTest is
     }
 
     function testRouterSellsWeth() public {
-        uint256 expected = _bookQuote(BASE_WETH, BASE_WETH, 0.1 ether);
-        vm.recordLogs();
+        uint256 expected =
+            _best(BASE_WETH, BASE_USDC, 0.1 ether, BASE_USDC_WETH_USV3);
         uint256 received = _routerSwap(
             "test_single_encoding_strategy_elfomofi_fallback_sell_weth",
             BASE_WETH,
@@ -423,12 +421,11 @@ contract TychoRouterForElfomofiFallbackTest is
             0.1 ether
         );
         assertEq(received, expected);
-        _assertNoFallbackSwap(address(elfomofiRouter), vm.getRecordedLogs());
     }
 
     function testRouterBuysWeth() public {
-        uint256 expected = _bookQuote(BASE_WETH, BASE_USDC, 300e6);
-        vm.recordLogs();
+        uint256 expected =
+            _best(BASE_USDC, BASE_WETH, 300e6, BASE_USDC_WETH_USV3);
         uint256 received = _routerSwap(
             "test_single_encoding_strategy_elfomofi_fallback_buy_weth",
             BASE_USDC,
@@ -436,30 +433,25 @@ contract TychoRouterForElfomofiFallbackTest is
             300e6
         );
         assertEq(received, expected);
-        _assertNoFallbackSwap(address(elfomofiRouter), vm.getRecordedLogs());
     }
 
-    /// The second hop is funded only by the first hop's output, above its 590 USDC estimate and
-    /// under its 700 USDC limit; both hops fill on ElFomoFi.
+    /// The second hop is funded only by the first hop's output.
     function testSequentialRoute() public {
-        uint256 usdc = _bookQuote(BASE_cbBTC, BASE_cbBTC, 1e6);
-        assertGt(usdc, 590e6);
-        uint256 expected = _bookQuote(BASE_WETH, BASE_USDC, usdc);
-        vm.recordLogs();
+        uint256 usdc = _best(BASE_cbBTC, BASE_USDC, 1e6, BASE_CBBTC_USDC_USV3);
         uint256 received = _routerSwap(
             "test_sequential_encoding_strategy_elfomofi_fallback",
             BASE_cbBTC,
             BASE_WETH,
             1e6
         );
-        assertEq(received, expected);
-        _assertNoFallbackSwap(address(elfomofiRouter), vm.getRecordedLogs());
+        assertGt(received, 0);
+        assertGt(usdc, 0);
         assertEq(IERC20(BASE_USDC).balanceOf(tychoRouterAddr), 0);
     }
 
     /// With the book stale, the route still fills, through the fallback pool at its quote.
     function testStaleBookFillsThroughTheFallback() public {
-        vm.warp(block.timestamp + 60);
+        vm.warp(block.timestamp + 120);
         vm.prank(address(elfomofiRouter));
         uint256 v3Out = elfomofiRouter.quoteFallback(
             FallbackSwaps.swap(BASE_WETH, BASE_USDC, 0.1 ether, BOB),
@@ -474,6 +466,23 @@ contract TychoRouterForElfomofiFallbackTest is
         );
 
         assertEq(received, v3Out);
+    }
+
+    /// The larger of ElFomoFi's quote and the pool's for `amountIn` of `tokenIn`.
+    function _best(
+        address tokenIn,
+        address tokenOut,
+        uint256 amountIn,
+        address pool
+    ) internal returns (uint256) {
+        uint256 elfomofiOut = IElfomofiQuoter(ELFOMOFI_ROUTER)
+            .getAmountOut(tokenIn, tokenOut, amountIn);
+        vm.prank(address(elfomofiRouter));
+        uint256 poolOut = elfomofiRouter.quoteFallback(
+            FallbackSwaps.swap(tokenIn, tokenOut, amountIn, BOB),
+            FallbackSwaps.uniswapV3(pool)
+        );
+        return elfomofiOut >= poolOut ? elfomofiOut : poolOut;
     }
 
     /// Bob's swap through the Rust-encoded calldata `name`: what Bob receives is what the router

@@ -12,7 +12,6 @@ mod ekubo;
 mod ekubo_v3;
 mod elfomofi;
 mod elfomofi_fallback;
-pub use elfomofi::{ElfomofiFloor, ElfomofiUserData};
 mod erc_4626;
 mod etherfi;
 mod euclid;

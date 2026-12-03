@@ -2,7 +2,6 @@
 pragma solidity ^0.8.26;
 
 import {IExecutor} from "@interfaces/IExecutor.sol";
-import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {TransferManager} from "../TransferManager.sol";
 import {ETH_ADDRESS} from "../../lib/NativeETH.sol";
 
@@ -26,43 +25,26 @@ interface IElfomofiRouter {
 /// in its swap events.
 uint256 constant ELFOMOFI_PARTNER_ID = 299;
 
-/// @dev The minimum output for `amountIn`, from the floor `referenceMinOut`
-/// priced for `referenceIn`: absolute at or above `referenceIn`, scaled down
-/// and rounded up below it.
-function elfomofiFloor(
-    uint256 amountIn,
-    uint256 referenceIn,
-    uint256 referenceMinOut
-) pure returns (uint256) {
-    return amountIn >= referenceIn
-        ? referenceMinOut
-        : Math.mulDiv(
-            amountIn, referenceMinOut, referenceIn, Math.Rounding.Ceil
-        );
-}
+/// @dev The minimum output every Tycho call passes to ElFomoFi's router: one
+/// unit, so a swap that pays nothing reverts. The route's `minAmountOut` is the
+/// price check, as for the other pAMMs.
+uint256 constant ELFOMOFI_MIN_AMOUNT_OUT = 1;
 
 /// @title ElfomofiExecutor
 /// @notice Swaps through ElFomoFi's router, which the TychoRouter funds with
 /// the input before this executor runs.
-/// @dev The venue caps its output at the end of its book and keeps the whole
-/// input when a swap exceeds the book, so the protocol-level minimum is not
-/// neutral: the swap carries the floor the encoder priced for
-/// `referenceIn`, and this executor scales it to the actual `amountIn`,
-/// rounding up, when the input is smaller (a split or an earlier hop that paid
-/// less than estimated). An input at or above `referenceIn` keeps the absolute
-/// floor. An input above `maxAmountIn`, the input limit the swap names,
-/// reverts: past the end of the book the venue would keep the excess and the
-/// floor would still pass.
+/// @dev The venue pays at most the output at the end of its book and keeps the
+/// whole input, so an input past the end of the book buys nothing more. The
+/// solver sizes each swap within the book's limit; the route's `minAmountOut`
+/// covers an input that grows past it, or a book that shrinks, before the swap
+/// lands.
 ///
-/// Data, 136 bytes: tokenIn (20) | tokenOut (20) | referenceIn (32) |
-/// referenceMinOut (32) | maxAmountIn (32).
+/// Data, 40 bytes: tokenIn (20) | tokenOut (20).
 contract ElfomofiExecutor is IExecutor {
     error ElfomofiExecutor__InvalidDataLength();
     error ElfomofiExecutor__InvalidToken();
     error ElfomofiExecutor__ZeroAmount();
     error ElfomofiExecutor__ZeroAddress();
-    error ElfomofiExecutor__MaxBelowReference();
-    error ElfomofiExecutor__InputPastMax(uint256 amountIn, uint256 maxAmountIn);
 
     uint256 public constant PARTNER_ID = ELFOMOFI_PARTNER_ID;
 
@@ -94,22 +76,9 @@ contract ElfomofiExecutor is IExecutor {
         payable
     {
         if (amountIn == 0) revert ElfomofiExecutor__ZeroAmount();
-        (
-            address tokenIn,
-            address tokenOut,
-            uint256 referenceIn,
-            uint256 referenceMinOut,
-            uint256 maxAmountIn
-        ) = _decode(data);
-        if (amountIn > maxAmountIn) {
-            revert ElfomofiExecutor__InputPastMax(amountIn, maxAmountIn);
-        }
+        (address tokenIn, address tokenOut) = _decode(data);
         elfomofiRouter.swapWithContractBalance(
-            tokenIn,
-            tokenOut,
-            elfomofiFloor(amountIn, referenceIn, referenceMinOut),
-            receiver,
-            PARTNER_ID
+            tokenIn, tokenOut, ELFOMOFI_MIN_AMOUNT_OUT, receiver, PARTNER_ID
         );
     }
 
@@ -125,7 +94,7 @@ contract ElfomofiExecutor is IExecutor {
             bool outputToRouter
         )
     {
-        (tokenIn, tokenOut,,,) = _decode(data);
+        (tokenIn, tokenOut) = _decode(data);
         return (
             TransferManager.TransferType.Transfer,
             address(elfomofiRouter),
@@ -138,34 +107,19 @@ contract ElfomofiExecutor is IExecutor {
     function _decode(bytes calldata data)
         internal
         pure
-        returns (
-            address tokenIn,
-            address tokenOut,
-            uint256 referenceIn,
-            uint256 referenceMinOut,
-            uint256 maxAmountIn
-        )
+        returns (address tokenIn, address tokenOut)
     {
-        if (data.length != 136) {
+        if (data.length != 40) {
             revert ElfomofiExecutor__InvalidDataLength();
         }
         tokenIn = address(bytes20(data[0:20]));
         tokenOut = address(bytes20(data[20:40]));
-        referenceIn = uint256(bytes32(data[40:72]));
-        referenceMinOut = uint256(bytes32(data[72:104]));
-        maxAmountIn = uint256(bytes32(data[104:136]));
         if (
             tokenIn == tokenOut || tokenIn == address(0)
                 || tokenOut == address(0) || tokenIn == ETH_ADDRESS
                 || tokenOut == ETH_ADDRESS
         ) {
             revert ElfomofiExecutor__InvalidToken();
-        }
-        if (referenceIn == 0 || referenceMinOut == 0) {
-            revert ElfomofiExecutor__ZeroAmount();
-        }
-        if (maxAmountIn < referenceIn) {
-            revert ElfomofiExecutor__MaxBelowReference();
         }
     }
 }

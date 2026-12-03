@@ -197,7 +197,7 @@ impl FallbackProtocol {
 /// `{"fallback_protocol":"uniswap_v3","pool":"0x…"}`.
 pub(super) struct FallbackSwap {
     pub(super) protocol: FallbackProtocol,
-    pub(super) data: FallbackSwapData,
+    data: FallbackSwapData,
 }
 
 impl FallbackSwap {

@@ -26,16 +26,17 @@
 //! - Quotes worsen in steps from 4-5 s after the block a poll reads and empty after 10-16 s
 //!   (`models::ElfomofiSupportedChain::max_read_lag` has the per-chain figures), and a pair
 //!   following a reference AMM pool drops to zero when that pool moves about 1%. The feed withdraws
-//!   books that are 2 s old, and the executor's floor turns a quote that went stale in flight into
-//!   a revert.
+//!   books that are 2 s old. A swap carries no minimum of its own, so a quote that goes stale in
+//!   flight fills worse until the route's `min_amount_out` reverts it; through the fallback router
+//!   the on-chain quote shows it and the fallback pool fills instead when it pays more.
 //! - Every pair's ladder is cut at the vault's whole balance of its output token, so pairs that
 //!   share a token each claim all of it. When two fills in one block together exceed it, the second
-//!   pays only what is left of the balance: below its floor it reverts, within the floor's slack it
-//!   fills at the worse amount, and with the vault empty the venue reverts it.
+//!   pays only what is left of the balance and keeps the whole input, which the route's
+//!   `min_amount_out` catches; with the vault empty the venue reverts it.
 //! - A fill moves the rest of the same-direction ladder about 0.1% worse at the next levels
 //!   (measured on a Base fork); a continued fill priced on the pre-fill ladder does not include
-//!   that, and the floor absorbs it. How the opposite direction moves after a fill is not known, so
-//!   a state that has filled one way refuses the other.
+//!   that, and the route's slippage absorbs it. How the opposite direction moves after a fill is
+//!   not known, so a state that has filled one way refuses the other.
 //! - The gas a swap reports (`models::ElfomofiSupportedChain::swap_gas`) is a measured constant,
 //!   and the real cost drifts with the venue's state: on Base it rose about 20% in the four days
 //!   from 2026-11-27 to 2026-12-01 as the venue's fee registry grew. The estimate only ranks
@@ -45,7 +46,7 @@
 //!   not change the price. The router hands the caller to the venue's pricing, which may charge a
 //!   caller-dependent term; it was zero for the TychoRouter when measured (fork fills match the
 //!   books to the wei on Base and BSC, and within 1.5e-9 on Robinhood). A nonzero term would make
-//!   fills miss the floor and revert, not fill worse.
+//!   fills worse than quoted, down to the route's `min_amount_out`.
 
 mod client;
 pub mod feed;
@@ -69,24 +70,18 @@ pub(crate) const PROTOCOL_TYPE: &str = "elfomofi_pair";
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
-    use num_bigint::BigUint;
-    use tycho_common::{
-        models::protocol::ProtocolComponent, simulation::protocol_sim::ProtocolSim, Bytes,
-    };
+    use tycho_common::{models::protocol::ProtocolComponent, Bytes};
     use tycho_execution::encoding::{
-        errors::EncodingError,
         evm::swap_encoder::swap_encoder_registry::SwapEncoderRegistry,
         models::{EncodingContext, Swap},
     };
 
     use super::*;
-    use crate::pamm::protocols::elfomofi::test_support::{usdc, weth, weth_usdc_state};
+    use crate::pamm::protocols::elfomofi::test_support::{usdc, weth};
 
-    /// tycho-execution's encoder registry keys the encoder on its own copy of this string.
+    /// tycho-execution's encoder registry keys the encoders on its own copies of these strings.
     #[test]
-    fn the_protocol_system_is_the_key_the_encoder_registry_expects() {
+    fn the_protocol_systems_are_the_keys_the_encoder_registry_expects() {
         assert_eq!(PROTOCOL_SYSTEM, tycho_execution::encoding::evm::ELFOMOFI_PROTOCOL_SYSTEM);
         assert_eq!(
             FALLBACK_PROTOCOL_SYSTEM,
@@ -94,128 +89,50 @@ mod tests {
         );
     }
 
-    /// A swap priced on a state this module emits encodes with the floor re-quoted from that
-    /// state: one WETH buys 3,000 USDC on the test book, less the default 50 bps is 2,985. Its
-    /// input limit is the state's own.
+    /// A component of either label encodes through the default registry: the tokens, then for
+    /// the fallback router the pool its `user_data` names.
     #[test]
-    fn the_encoder_prices_its_floor_on_the_emitted_state() {
-        let component = ProtocolComponent {
-            id: "elfomofi".to_string(),
-            protocol_system: PROTOCOL_SYSTEM.to_string(),
-            chain: tycho_common::models::Chain::Base,
-            tokens: vec![weth().address, usdc().address],
-            ..Default::default()
-        };
-        let state = weth_usdc_state();
-        let (limit, _) = state
-            .get_limits(weth().address, usdc().address)
-            .unwrap();
-        let swap = Swap::new(component, weth(), usdc(), BigUint::ZERO)
-            .with_estimated_amount_in(BigUint::from(1_000_000_000_000_000_000u64))
-            .with_protocol_state(Arc::new(state));
-        let executors = format!(r#"{{"base": {{"{PROTOCOL_SYSTEM}": "{}"}}}}"#, Bytes::zero(20));
-        let registry = SwapEncoderRegistry::new(tycho_common::models::Chain::Base)
-            .add_default_encoders(Some(executors))
-            .unwrap();
-        let encoder = registry
-            .get_encoder(PROTOCOL_SYSTEM)
-            .unwrap();
-        let context = EncodingContext {
-            router_address: None,
-            group_token_in: weth().address,
-            group_token_out: usdc().address,
-            origin: None,
-        };
-
-        let data = encoder
-            .encode_swap(&swap, &context)
-            .unwrap();
-
-        assert_eq!(BigUint::from_bytes_be(&data[72..104]), BigUint::from(2_985_000_000u64));
-        assert_eq!(BigUint::from_bytes_be(&data[104..]), limit);
-    }
-
-    /// A fallback swap priced on the same state takes the same floor and limit from it, then the
-    /// fallback pool its `user_data` names.
-    #[test]
-    fn the_fallback_encoder_prices_its_floor_on_the_emitted_state() {
+    fn components_of_both_labels_encode() {
         let pool = "0xd0b53d9277642d899df5c87a3966a349a798f224";
-        let component = ProtocolComponent {
-            id: "elfomofi".to_string(),
-            protocol_system: FALLBACK_PROTOCOL_SYSTEM.to_string(),
-            chain: tycho_common::models::Chain::Base,
-            tokens: vec![weth().address, usdc().address],
-            ..Default::default()
-        };
-        let state = weth_usdc_state();
-        let (limit, _) = state
-            .get_limits(weth().address, usdc().address)
-            .unwrap();
-        let swap = Swap::new(component, weth(), usdc(), BigUint::ZERO)
-            .with_estimated_amount_in(BigUint::from(1_000_000_000_000_000_000u64))
-            .with_protocol_state(Arc::new(state))
-            .with_user_data(Bytes::from(
-                format!(r#"{{"fallback_protocol":"uniswap_v3","pool":"{pool}"}}"#).as_bytes(),
-            ));
-        let executors =
-            format!(r#"{{"base": {{"{FALLBACK_PROTOCOL_SYSTEM}": "{}"}}}}"#, Bytes::zero(20));
-        let registry = SwapEncoderRegistry::new(tycho_common::models::Chain::Base)
-            .add_default_encoders(Some(executors))
-            .unwrap();
-        let context = EncodingContext {
-            router_address: None,
-            group_token_in: weth().address,
-            group_token_out: usdc().address,
-            origin: None,
-        };
+        let tokens = [weth().address.to_vec(), usdc().address.to_vec()].concat();
+        for (protocol_system, user_data, suffix) in [
+            (PROTOCOL_SYSTEM, None, Vec::new()),
+            (
+                FALLBACK_PROTOCOL_SYSTEM,
+                Some(format!(r#"{{"fallback_protocol":"uniswap_v3","pool":"{pool}"}}"#)),
+                [vec![1u8], Bytes::from(pool).to_vec()].concat(),
+            ),
+        ] {
+            let component = ProtocolComponent {
+                id: "elfomofi".to_string(),
+                protocol_system: protocol_system.to_string(),
+                chain: tycho_common::models::Chain::Base,
+                tokens: vec![weth().address, usdc().address],
+                ..Default::default()
+            };
+            let mut swap = Swap::new(component, weth(), usdc(), Default::default());
+            if let Some(user_data) = user_data {
+                swap = swap.with_user_data(Bytes::from(user_data.into_bytes()));
+            }
+            let executors =
+                format!(r#"{{"base": {{"{protocol_system}": "{}"}}}}"#, Bytes::zero(20));
+            let registry = SwapEncoderRegistry::new(tycho_common::models::Chain::Base)
+                .add_default_encoders(Some(executors))
+                .unwrap();
+            let context = EncodingContext {
+                router_address: None,
+                group_token_in: weth().address,
+                group_token_out: usdc().address,
+                origin: None,
+            };
 
-        let data = registry
-            .get_encoder(FALLBACK_PROTOCOL_SYSTEM)
-            .unwrap()
-            .encode_swap(&swap, &context)
-            .unwrap();
+            let data = registry
+                .get_encoder(protocol_system)
+                .unwrap()
+                .encode_swap(&swap, &context)
+                .unwrap();
 
-        assert_eq!(BigUint::from_bytes_be(&data[72..104]), BigUint::from(2_985_000_000u64));
-        assert_eq!(BigUint::from_bytes_be(&data[104..136]), limit);
-        assert_eq!(data[136], 1);
-        assert_eq!(Bytes::from(data[137..].to_vec()), Bytes::from(pool));
-    }
-
-    /// A state that filled one direction refuses the other with a recoverable error, and the
-    /// encoder keeps it recoverable: the swap may encode on a fresh book.
-    #[test]
-    fn the_encoder_keeps_a_refused_direction_recoverable() {
-        let component = ProtocolComponent {
-            id: "elfomofi".to_string(),
-            protocol_system: PROTOCOL_SYSTEM.to_string(),
-            chain: tycho_common::models::Chain::Base,
-            tokens: vec![weth().address, usdc().address],
-            ..Default::default()
-        };
-        let filled = weth_usdc_state()
-            .get_amount_out(BigUint::from(1_000_000_000_000_000_000u64), &weth(), &usdc())
-            .unwrap()
-            .new_state;
-        let swap = Swap::new(component, usdc(), weth(), BigUint::ZERO)
-            .with_estimated_amount_in(BigUint::from(1_000_000_000u64))
-            .with_protocol_state(Arc::from(filled));
-        let executors = format!(r#"{{"base": {{"{PROTOCOL_SYSTEM}": "{}"}}}}"#, Bytes::zero(20));
-        let registry = SwapEncoderRegistry::new(tycho_common::models::Chain::Base)
-            .add_default_encoders(Some(executors))
-            .unwrap();
-        let context = EncodingContext {
-            router_address: None,
-            group_token_in: usdc().address,
-            group_token_out: weth().address,
-            origin: None,
-        };
-
-        let error = registry
-            .get_encoder(PROTOCOL_SYSTEM)
-            .unwrap()
-            .encode_swap(&swap, &context)
-            .unwrap_err();
-
-        assert!(matches!(error, EncodingError::RecoverableError(_)), "{error}");
+            assert_eq!(data, [tokens.clone(), suffix].concat(), "{protocol_system}");
+        }
     }
 }

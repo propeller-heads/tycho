@@ -113,8 +113,9 @@ pub fn needs_approval(protocol_system: &str) -> bool {
 /// Extra gas a fallback router adds around a primary fill: the `executePrimary` try/catch
 /// self-call, paying the primary, the `nonReentrant` guard and the no-output balance check. The
 /// router is push-funded, so the input transfer is charged separately and this sits on top of it.
-/// `estimate_gas_usage` adds on top the fallback quote, budgeted by fallback protocol, Metric's
-/// and BaiBai's primary quotes, and the signed-quote routers' approval and output forward.
+/// `estimate_gas_usage` adds on top the fallback quote, budgeted by fallback protocol, Metric's,
+/// BaiBai's and ElFomoFi's primary quotes, and the signed-quote routers' approval and output
+/// forward.
 ///
 /// A swap that actually falls back pays for the fallback protocol on top.
 pub const FALLBACK_ROUTER_OVERHEAD_GAS: u64 = 40_000;
@@ -160,12 +161,19 @@ fn fallback_quote_gas(swap: &Swap) -> u64 {
 }
 
 /// Whether the fallback router quotes the fallback before it picks a side. The signed-quote
-/// routers and `ElfomofiFallbackRouter` run their primary first, unquoted.
+/// routers run their primary first, unquoted.
 fn quotes_fallback(protocol_system: &str) -> bool {
     protocol_system.starts_with(FALLBACK_PREFIX) &&
-        protocol_system != ELFOMOFI_FALLBACK_PROTOCOL_SYSTEM &&
         !SIGNED_QUOTE_FALLBACK_PROTOCOL_SYSTEMS.contains(&protocol_system)
 }
+
+/// Share of an ElFomoFi swap's gas that `ElfomofiFallbackRouter`'s quote of it adds, in percent.
+/// The router's `getAmountOut` runs the same pricing as the swap: alone it costs about 75% of the
+/// swap (324,714 against 425,847 on a Base fork at block 61,817,000), and it warms the pricing
+/// state, so the swap after it costs less. Through the router a 300 USDC buy of WETH cost 285,768
+/// more than the same fill through `ElfomofiExecutor` (442,374), which less the router's work and
+/// the Uniswap V3 quote leaves about half the swap.
+const ELFOMOFI_QUOTE_GAS_PERCENT: u32 = 50;
 
 /// Gas for the entrypoint's `quoteFor`, which `BaibaiFallbackRouter` calls on top of the fallback
 /// quote. It costs about 40k on Base but warms the entrypoint, so the BaiBai swap after it costs
@@ -261,6 +269,10 @@ pub fn estimate_gas_usage(solution: &Solution, strategy: Strategy) -> BigUint {
         }
         if group.protocol_system == BAIBAI_FALLBACK_PROTOCOL_SYSTEM {
             total_gas += BigUint::from(BAIBAI_QUOTE_FOR_GAS);
+        }
+        // `ElfomofiFallbackRouter` quotes ElFomoFi with the venue's own pricing.
+        if group.protocol_system == ELFOMOFI_FALLBACK_PROTOCOL_SYSTEM {
+            total_gas += &group.estimated_gas * ELFOMOFI_QUOTE_GAS_PERCENT / 100u32;
         }
     }
     if encoded_subsidy(solution).is_some() {
@@ -692,9 +704,7 @@ mod tests {
         assert_eq!(gas, BigUint::from(305_000u64));
     }
 
-    /// `ElfomofiFallbackRouter` runs ElFomoFi first, so it quotes no fallback. Its own work,
-    /// funding the venue from the router included, measured 38k to 42k on a Base fork
-    /// (`testRouterGasOverhead`), which the shared router overhead covers.
+    /// `ElfomofiFallbackRouter` quotes ElFomoFi, at half its swap gas, and the fallback.
     #[test]
     fn test_single_elfomofi_fallback_router() {
         let solution = make_solution(vec![make_fallback_swap(
@@ -705,9 +715,11 @@ mod tests {
 
         // user transfer (TransferFrom)         40_000  ← DEFAULT_TOKEN_TRANSFER_GAS
         // fallback router overhead             40_000  ← FALLBACK_ROUTER_OVERHEAD_GAS
+        // ElFomoFi quote                       50_000  ← ELFOMOFI_QUOTE_GAS_PERCENT of the pool gas
+        // fallback quote (Uniswap V3)          30_000  ← fallback_quote_gas
         // pool gas                            100_000
         // fee output transfer                  60_000
-        assert_eq!(gas, BigUint::from(240_000u64));
+        assert_eq!(gas, BigUint::from(320_000u64));
     }
 
     #[test]

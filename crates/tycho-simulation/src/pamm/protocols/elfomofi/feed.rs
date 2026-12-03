@@ -44,8 +44,8 @@ impl ElfomofiFeedBuilder {
         Self { book_config, rpc_url, feed_config: None, protocol_system: PROTOCOL_SYSTEM }
     }
 
-    /// Settles this venue's swaps through Tycho's `ElfomofiFallbackRouter`, which falls back to a
-    /// solver-named pool when ElFomoFi reverts. Components then carry
+    /// Settles this venue's swaps through Tycho's `ElfomofiFallbackRouter`, which quotes ElFomoFi
+    /// and a solver-named pool on chain and runs whichever pays more. Components then carry
     /// [`FALLBACK_PROTOCOL_SYSTEM`] rather than [`PROTOCOL_SYSTEM`], which is what selects the
     /// fallback encoder, and component ids of their own. The books are the same: ElFomoFi prices
     /// the router as it prices Tycho's router, under the partner id it assigned to Tycho. Off by
@@ -66,8 +66,8 @@ impl ElfomofiFeedBuilder {
     /// book withdrawn until the next poll succeeds. That is deliberate. A snapshot is already up
     /// to [`ElfomofiSupportedChain::max_snapshot_age`] old when it is published, so 2 s more puts
     /// it at the 4 s after which Base and BSC prices worsen; an age above the timeout plus one
-    /// interval would serve books 5 s old or more, which on BSC is 75 bps worse, past the
-    /// encoder's default 50 bps floor. Measured refusal rates (0.2%, 1.2% and 1.6% of reads on
+    /// interval would serve books 5 s old or more, which on BSC is 75 bps worse, more than a route
+    /// usually allows for slippage. Measured refusal rates (0.2%, 1.2% and 1.6% of reads on
     /// Base, BSC and Robinhood) make that a few dozen short withdrawals an hour.
     ///
     /// Spread from it to change one field:

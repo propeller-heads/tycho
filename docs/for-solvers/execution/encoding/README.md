@@ -60,7 +60,7 @@ A solution consists of one or more swaps. Each swap represents an operation on a
 
 The `Swap` struct has the following attributes:
 
-<table><thead><tr><th width="210" align="center">Attribute</th><th width="210" align="center">Type</th><th width="280">Description</th></tr></thead><tbody><tr><td align="center"><strong>component</strong></td><td align="center"><code>ProtocolComponent</code></td><td>Protocol component from <code>tycho-common</code></td></tr><tr><td align="center"><strong>token_in</strong></td><td align="center"><code>Token</code></td><td>The token you provide to the pool</td></tr><tr><td align="center"><strong>token_out</strong></td><td align="center"><code>Token</code></td><td>The token you expect from the pool</td></tr><tr><td align="center"><strong>split</strong></td><td align="center"><code>f64</code></td><td>Fraction of the input amount to route through this swap, as a decimal between 0 and 1 (e.g. <code>0.5</code> = 50%)</td></tr><tr><td align="center"><strong>user_data</strong></td><td align="center"><code>Option&#x3C;Bytes></code></td><td>Optional user data to be passed to encoding</td></tr><tr><td align="center"><strong>protocol_state</strong></td><td align="center"><code>Option&#x3C;Arc&#x3C;dyn ProtocolSim>></code></td><td>Optional protocol state used to perform the swap</td></tr><tr><td align="center"><strong>estimated_amount_in</strong></td><td align="center"><code>Option&#x3C;BigUint></code></td><td>Optional estimated amount in for this swap. Necessary for RFQ protocols, which use it to request the quote, and for ElFomoFi, whose floor the encoder prices for it.</td></tr><tr><td align="center"><strong>estimated_gas</strong></td><td align="center"><code>BigUint</code></td><td>Per-swap gas estimate from simulation</td></tr></tbody></table>
+<table><thead><tr><th width="210" align="center">Attribute</th><th width="210" align="center">Type</th><th width="280">Description</th></tr></thead><tbody><tr><td align="center"><strong>component</strong></td><td align="center"><code>ProtocolComponent</code></td><td>Protocol component from <code>tycho-common</code></td></tr><tr><td align="center"><strong>token_in</strong></td><td align="center"><code>Token</code></td><td>The token you provide to the pool</td></tr><tr><td align="center"><strong>token_out</strong></td><td align="center"><code>Token</code></td><td>The token you expect from the pool</td></tr><tr><td align="center"><strong>split</strong></td><td align="center"><code>f64</code></td><td>Fraction of the input amount to route through this swap, as a decimal between 0 and 1 (e.g. <code>0.5</code> = 50%)</td></tr><tr><td align="center"><strong>user_data</strong></td><td align="center"><code>Option&#x3C;Bytes></code></td><td>Optional user data to be passed to encoding</td></tr><tr><td align="center"><strong>protocol_state</strong></td><td align="center"><code>Option&#x3C;Arc&#x3C;dyn ProtocolSim>></code></td><td>Optional protocol state used to perform the swap</td></tr><tr><td align="center"><strong>estimated_amount_in</strong></td><td align="center"><code>Option&#x3C;BigUint></code></td><td>Optional estimated amount in for this swap. Necessary for RFQ protocols — used to request the quote.</td></tr><tr><td align="center"><strong>estimated_gas</strong></td><td align="center"><code>BigUint</code></td><td>Per-swap gas estimate from simulation</td></tr></tbody></table>
 
 #### Split Swaps
 
@@ -130,56 +130,41 @@ via `.with_split(...)` on the builder.
 
 #### ElFomoFi swaps <a href="#elfomofi-swaps" id="elfomofi-swaps"></a>
 
-ElFomoFi (`pamm:elfomofi`, on Base, BSC and Robinhood) fills an input larger than its book at the book's capped output
-and keeps the whole input, so every ElFomoFi swap carries its own minimum output. The encoder prices that floor for the
-swap's `estimated_amount_in`, which it requires, and the executor scales it down, rounding up, when less input arrives.
-The swap also carries an input limit, and the executor reverts when more input arrives, since past the end of its book
-the venue would keep the excess and the floor would still pass.
+ElFomoFi (`pamm:elfomofi`, on Base, BSC and Robinhood) needs no `user_data`. As with the other pAMMs, a swap carries
+no minimum of its own: the route's `min_amount_out` is the price check.
 
-Set both in the swap's `user_data` as JSON (`ElfomofiUserData` in `tycho_execution::encoding::evm::swap_encoder`), with
-amounts as decimal strings in raw token units. The floor takes one of two rules:
+ElFomoFi pays at most the output at the end of its book and keeps the whole input, so an input past the end of the
+book buys nothing more. Size each ElFomoFi swap within the input limit its `protocol_state` reports in `get_limits`.
+A later hop of a sequential route, or the remainder leg of a split (`split` 0), receives what the swaps before it
+actually paid, and the book can shrink before the transaction lands. Input that ends up past the book is lost unless
+the route's `min_amount_out` reverts the transaction, so keep that minimum as tight as your slippage allows.
 
-- `{"slippage_bps":30}`: the encoder re-quotes `estimated_amount_in` on the swap's `protocol_state` and allows that many
-  basis points below the quote. Without `user_data`, or with no floor rule in it, the encoder applies this rule with 50
-  basis points.
-- `{"min_amount_out":"1250000000"}`: the floor itself. It must be positive, and the encoder rejects it when the swap's
-  `protocol_state` quotes less.
-
-Add `"max_amount_in"` next to either rule to set the input limit, e.g.
-`{"min_amount_out":"1250000000","max_amount_in":"1100000000000000000"}`. It must be at least `estimated_amount_in`, and
-no more than the input limit the `protocol_state` reports in `get_limits` when the swap carries one. Without it, the
-limit is that `get_limits` value, or `estimated_amount_in` for a swap without a state.
-
-`Swap` skips `protocol_state` when it serializes, so a swap you send to the encoder as JSON (the binary, or any other
-process) arrives without it: use `min_amount_out` there. Without a state and without `max_amount_in`, the swap reverts on
-any input above its estimate. A later hop of a sequential route, or the remainder leg of a split (`split` 0), receives
-what the swaps before it actually paid, which is often a little more than estimated: set `max_amount_in` on such a swap.
-Above its estimate, the floor stays the one priced for the estimate: input above the estimate is protected only by the
-route's minimum output. If the book re-prices down in flight, the extra input can fill well below the quoted rate and
-still pass. So set `max_amount_in` near the input you expect rather than at the book's limit, and never above the
-limit `get_limits` reports when you encode, since the venue keeps any input past the end of its book.
+`fallback:pamm:elfomofi` runs the swap through `ElfomofiFallbackRouter`. Its `user_data` names the fallback pool, as
+for the other fallback venues, e.g. `{"fallback_protocol":"uniswap_v3","pool":"0x…"}`. The router quotes ElFomoFi on
+chain for the input that arrives, where a stale book quotes zero and an input past the book quotes the book's last
+output, and runs whichever of ElFomoFi and the pool quotes more. The quote costs about half an ElFomoFi swap's gas on
+top.
 
 What to expect from the venue:
 
 - ElFomoFi prices in unverified contracts that its operator can replace without an event. Tycho reads the books the
   venue's helper publishes and does not model the pricing; if a helper upgrade changes its answer's layout, the feed
   fails and publishes nothing rather than wrong books.
-- A quote can lapse within its block, for example when the reference pool a pair follows moves. The swap then reverts
-  on its floor.
+- A quote can lapse within its block, for example when the reference pool a pair follows moves. The swap then fills
+  worse, down to the route's `min_amount_out`, or reverts on it.
 - All pairs pay out of one vault. Each book counts the vault's whole balance of its output token, so when several
   ElFomoFi swaps in one solution or block together exceed that balance, the first ones fill and a later one pays only
-  what is left. When that is below its floor, the transaction reverts; when the shortfall is within the floor's slack
-  (50 bps by default), the swap fills at the worse amount.
+  what is left and keeps its whole input; the route's `min_amount_out` decides whether the transaction reverts.
 - A fill makes the next levels of the same direction slightly worse (about 0.1% measured), which a continued quote does
-  not include; the floor absorbs it. A book that the solution already filled in one direction refuses to quote the
-  other.
+  not include; the route's slippage absorbs it. A book that the solution already filled in one direction refuses to
+  quote the other.
 - The venue can charge an extra, caller-dependent price term; it was zero on all three chains when last measured, and
   fills deviate from the books while it is not.
 - The gas Tycho reports for an ElFomoFi swap is a constant measured on a fork. The real cost changes with the venue's
   state: on Base it rose about 20% in the four days from 2026-11-27 to 2026-12-01 as the venue's fee registry grew. Set the
   transaction's gas limit from an estimate of the transaction itself, not from the reported gas.
 - A load-balanced or reorging RPC can briefly serve an older block. The feed refuses blocks older than one it already
-  read and withdraws books after a few seconds, and the floor covers the rest.
+  read and withdraws books after a few seconds, and the route's `min_amount_out` covers the rest.
 
 ### Swap Group <a href="#swap-group" id="swap-group"></a>
 

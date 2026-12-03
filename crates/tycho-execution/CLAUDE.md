@@ -211,11 +211,10 @@ Each concrete router has its own executor, and each executor holds one router ad
 | `NativeFallbackRouter` | `NativeFallbackExecutor` | none: runs first | `[tokenIn: 20][tokenOut: 20][nativeDataLength: 4][nativeData][fallback]` |
 | `LiquoriceFallbackRouter` | `LiquoriceFallbackExecutor` | none: runs first | `[tokenIn: 20][tokenOut: 20][calldataLength: 4][settlement calldata][fallback]` |
 | `BaibaiFallbackRouter` | `BaibaiFallbackExecutor` | `quoteFor` with the router as taker | `[tokenIn: 20][tokenOut: 20][fallback]` |
-| `ElfomofiFallbackRouter` | `ElfomofiFallbackExecutor` | none: runs first | `[tokenIn: 20][tokenOut: 20][referenceIn: 32][referenceMinOut: 32][maxAmountIn: 32][fallback]` |
+| `ElfomofiFallbackRouter` | `ElfomofiFallbackExecutor` | ElFomoFi router's `getAmountOut` | `[tokenIn: 20][tokenOut: 20][fallback]` |
 
-A router whose `_runsPrimaryFirst()` is true runs the primary first, neither side is quoted, and the fallback runs
-only when the primary fails: the signed-quote routers, whose price is signed off-chain, and `ElfomofiFallbackRouter`,
-whose venue quotes at about the cost of a swap.
+A router whose `_runsPrimaryFirst()` is true has its price signed off-chain: the primary runs first, neither side is
+quoted, and the fallback runs only when the primary fails.
 
 `MetricFallbackRouter` quotes the pool by simulation: `simulatePrimary` runs the pool's swap and reverts with the
 amount the receiver got. A pool revert (a stale oracle, say) quotes zero. Metric's quoters do not fit: the v1
@@ -264,15 +263,15 @@ and the quote token quote zero. The router approves the entrypoint for `amountIn
 zero minimum and the receiver as recipient, and revokes the approval. Input the entrypoint does not pull goes back
 to the caller, as for Bebop.
 
-`ElfomofiFallbackRouter` runs ElFomoFi's router, an immutable, with `ElfomofiExecutor`'s three words as its primary
-data: `swap` checks them before anything runs (96 bytes, positive reference input and floor, a limit at or above the
-reference input), so data the encoder never writes reverts rather than falls back. The primary reverts an input above
-`maxAmountIn`, then transfers `amountIn` to ElFomoFi's router and calls `swapWithContractBalance` with the floor
-scaled as `ElfomofiExecutor` scales it (`elfomofiFloor`, shared with the executor) and the partner id
-(`ELFOMOFI_PARTNER_ID`, which covers every Tycho caller). A stale book, a vault short of the output and an input past
-the book all revert inside `executePrimary`, so the fallback fills the whole leg. The venue swaps its whole balance of
-the input, so nothing is returned to the caller. The router's own work, funding the venue included, measured 38k to
-42k on a Base fork, inside `FALLBACK_ROUTER_OVERHEAD_GAS`.
+`ElfomofiFallbackRouter` runs ElFomoFi's router, an immutable. The swap's tokens name the pair, so the swap data
+carries no primary. The quote is a low-level `staticcall` to the router's `getAmountOut`, which prices the swap as
+`swapWithContractBalance` fills it, for any caller and to the wei on a Base fork. A stale book quotes zero, and an
+input past the book's end quotes the book's last output, so the fallback wins whenever it pays more. A revert, or
+fewer than 32 bytes returned, quotes zero. The router transfers `amountIn` to ElFomoFi's router and calls
+`swapWithContractBalance` with a one-unit minimum (`ELFOMOFI_MIN_AMOUNT_OUT`, shared with `ElfomofiExecutor`) and the
+partner id (`ELFOMOFI_PARTNER_ID`, which covers every Tycho caller). The venue swaps its whole balance of the input, so
+nothing is returned to the caller. The quote warms the venue's pricing state for the fill, so it adds about half an
+ElFomoFi swap's gas (`ELFOMOFI_QUOTE_GAS_PERCENT`) on top of `FALLBACK_ROUTER_OVERHEAD_GAS` and the fallback quote.
 
 The sections below describe `PropAMMFallbackRouter`; "pAMM" is the primary there.
 

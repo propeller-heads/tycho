@@ -10,14 +10,10 @@ import {ElfomofiFallbackRouter} from "../fallback/ElfomofiFallbackRouter.sol";
 
 /// @title ElfomofiFallbackExecutor
 /// @notice Runs one swap through `ElfomofiFallbackRouter`.
-/// @dev Data: tokenIn (20) | tokenOut (20) | referenceIn (32) | referenceMinOut (32) |
-/// maxAmountIn (32) | fallback. The three words are `ElfomofiExecutor`'s, which the router
-/// checks and applies.
+/// @dev Data: tokenIn (20) | tokenOut (20) | fallback.
 contract ElfomofiFallbackExecutor is FallbackExecutor {
     // tokenIn (20) + tokenOut (20)
-    uint256 private constant _PRIMARY_DATA_START = 40;
-    // + referenceIn (32) + referenceMinOut (32) + maxAmountIn (32)
-    uint256 private constant _FALLBACK_SWAP_START = 136;
+    uint256 private constant _FALLBACK_SWAP_START = 40;
 
     constructor(address fallbackRouter_) FallbackExecutor(fallbackRouter_) {}
 
@@ -34,11 +30,7 @@ contract ElfomofiFallbackExecutor is FallbackExecutor {
             receiver: receiver
         });
         ElfomofiFallbackRouter(fallbackRouter)
-            .swap(
-                swap_,
-                data[_PRIMARY_DATA_START:fallbackOffset],
-                data[fallbackOffset:]
-            );
+            .swap(swap_, data[fallbackOffset:]);
     }
 
     function _fallbackOffset(bytes calldata data)

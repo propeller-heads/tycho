@@ -12,10 +12,14 @@ import {
     IElfomofiRouter
 } from "@src/executors/ElfomofiExecutor.sol";
 import {TransferManager} from "@src/TransferManager.sol";
-import {ClientFeeParams, TychoRouterV3} from "@src/TychoRouterV3.sol";
+import {
+    ClientFeeParams,
+    TychoRouterV3,
+    TychoRouter__NegativeSlippage
+} from "@src/TychoRouterV3.sol";
 
 /// @dev Records the call it gets and pays a fixed output from its own
-/// balance, reverting below the floor like ElFomoFi's router.
+/// balance, reverting below its minimum like ElFomoFi's router.
 contract MockElfomofiRouter is IElfomofiRouter {
     address public fromToken;
     address public toToken;
@@ -25,7 +29,9 @@ contract MockElfomofiRouter is IElfomofiRouter {
     uint256 public amountIn;
     uint256 public payout;
 
-    error MockElfomofiRouter__BelowFloor(uint256 payout, uint256 floor);
+    error MockElfomofiRouter__BelowMinimum(
+        uint256 payout, uint256 minAmountOut
+    );
 
     function setPayout(uint256 payout_) external {
         payout = payout_;
@@ -39,7 +45,7 @@ contract MockElfomofiRouter is IElfomofiRouter {
         uint256 partnerId_
     ) external {
         if (payout < minAmountOut_) {
-            revert MockElfomofiRouter__BelowFloor(payout, minAmountOut_);
+            revert MockElfomofiRouter__BelowMinimum(payout, minAmountOut_);
         }
         fromToken = fromToken_;
         toToken = toToken_;
@@ -69,29 +75,18 @@ contract ElfomofiExecutorTest is TestUtils, Constants {
         deal(TOKEN_OUT, address(router), 1e30);
     }
 
-    /// @dev Data whose book takes any input.
-    function _data(uint256 referenceIn, uint256 referenceMinOut)
+    function _data(address tokenIn, address tokenOut)
         internal
         pure
         returns (bytes memory)
     {
-        return _data(referenceIn, referenceMinOut, type(uint256).max);
-    }
-
-    function _data(
-        uint256 referenceIn,
-        uint256 referenceMinOut,
-        uint256 maxAmountIn
-    ) internal pure returns (bytes memory) {
-        return abi.encodePacked(
-            TOKEN_IN, TOKEN_OUT, referenceIn, referenceMinOut, maxAmountIn
-        );
+        return abi.encodePacked(tokenIn, tokenOut);
     }
 
     /// @dev Funds the router as the TychoRouter would, then swaps.
-    function _swap(uint256 amountIn, bytes memory data) internal {
+    function _swap(uint256 amountIn) internal {
         deal(TOKEN_IN, address(router), amountIn);
-        executor.swap(amountIn, data, BOB);
+        executor.swap(amountIn, _data(TOKEN_IN, TOKEN_OUT), BOB);
     }
 
     function testZeroRouterIsRefused() public {
@@ -106,7 +101,7 @@ contract ElfomofiExecutorTest is TestUtils, Constants {
             address tokenIn,
             address tokenOut,
             bool outputToRouter
-        ) = executor.getTransferData(_data(1, 1));
+        ) = executor.getTransferData(_data(TOKEN_IN, TOKEN_OUT));
         assertEq(uint8(kind), uint8(TransferManager.TransferType.Transfer));
         assertEq(receiver, address(router));
         assertEq(tokenIn, TOKEN_IN);
@@ -116,11 +111,9 @@ contract ElfomofiExecutorTest is TestUtils, Constants {
     }
 
     function testInvalidLength() public {
-        bytes memory data = _data(1, 1);
-        bytes[2] memory invalid = [
-            abi.encodePacked(data, uint8(0)),
-            abi.encodePacked(TOKEN_IN, TOKEN_OUT, uint256(1), uint256(1))
-        ];
+        bytes memory data = _data(TOKEN_IN, TOKEN_OUT);
+        bytes[2] memory invalid =
+            [abi.encodePacked(data, uint8(0)), abi.encodePacked(TOKEN_IN)];
         for (uint256 i; i < invalid.length; ++i) {
             vm.expectRevert(
                 ElfomofiExecutor.ElfomofiExecutor__InvalidDataLength.selector
@@ -129,23 +122,13 @@ contract ElfomofiExecutorTest is TestUtils, Constants {
         }
     }
 
-    function _tokens(address tokenIn, address tokenOut)
-        internal
-        pure
-        returns (bytes memory)
-    {
-        return abi.encodePacked(
-            tokenIn, tokenOut, uint256(1), uint256(1), uint256(1)
-        );
-    }
-
     function testInvalidTokens() public {
         bytes[5] memory invalid = [
-            _tokens(TOKEN_IN, TOKEN_IN),
-            _tokens(address(0), TOKEN_OUT),
-            _tokens(TOKEN_IN, address(0)),
-            _tokens(NATIVE, TOKEN_OUT),
-            _tokens(TOKEN_IN, NATIVE)
+            _data(TOKEN_IN, TOKEN_IN),
+            _data(address(0), TOKEN_OUT),
+            _data(TOKEN_IN, address(0)),
+            _data(NATIVE, TOKEN_OUT),
+            _data(TOKEN_IN, NATIVE)
         ];
         for (uint256 i; i < invalid.length; ++i) {
             vm.expectRevert(
@@ -155,106 +138,45 @@ contract ElfomofiExecutorTest is TestUtils, Constants {
         }
     }
 
-    function testZeroAmounts() public {
+    function testZeroAmountIsRefused() public {
         vm.expectRevert(ElfomofiExecutor.ElfomofiExecutor__ZeroAmount.selector);
-        executor.swap(0, _data(1, 1), BOB);
-        vm.expectRevert(ElfomofiExecutor.ElfomofiExecutor__ZeroAmount.selector);
-        executor.swap(1, _data(0, 1), BOB);
-        vm.expectRevert(ElfomofiExecutor.ElfomofiExecutor__ZeroAmount.selector);
-        executor.swap(1, _data(1, 0), BOB);
+        executor.swap(0, _data(TOKEN_IN, TOKEN_OUT), BOB);
     }
 
-    function testMaxBelowTheReferenceIsRefused() public {
-        vm.expectRevert(
-            ElfomofiExecutor.ElfomofiExecutor__MaxBelowReference.selector
-        );
-        executor.swap(1, _data(3, 10, 2), BOB);
-    }
-
-    /// @dev An input up to `maxAmountIn` fills on the absolute floor; one unit
-    /// more reverts before the venue is called.
-    function testInputPastTheMaxReverts() public {
-        router.setPayout(10);
-        _swap(5, _data(3, 10, 5));
-        assertEq(router.amountIn(), 5);
-
-        deal(TOKEN_IN, address(router), 6);
-        vm.expectRevert(
-            abi.encodeWithSelector(
-                ElfomofiExecutor.ElfomofiExecutor__InputPastMax.selector, 6, 5
-            )
-        );
-        executor.swap(6, _data(3, 10, 5), BOB);
-    }
-
-    /// @dev A third of the reference input keeps a third of the floor, rounded
-    /// up: 10 / 3 is 4.
-    function testFloorScalesDownRoundingUp() public {
-        router.setPayout(4);
-        _swap(1, _data(3, 10));
-        assertEq(router.minAmountOut(), 4);
-    }
-
-    /// @dev An input at or above the reference keeps the absolute floor.
-    function testFloorStaysAbsoluteAtOrAboveTheReference() public {
-        router.setPayout(10);
-        _swap(3, _data(3, 10));
-        assertEq(router.minAmountOut(), 10);
-        _swap(5, _data(3, 10));
-        assertEq(router.minAmountOut(), 10);
-    }
-
+    /// @dev The venue gets the swap's tokens, the receiver, partner id 299 and
+    /// a minimum of one unit: the route's `minAmountOut` is the price check.
     function testForwardsTheSwap() public {
         router.setPayout(7);
-        _swap(3, _data(3, 7));
+        _swap(3);
         assertEq(router.fromToken(), TOKEN_IN);
         assertEq(router.toToken(), TOKEN_OUT);
         assertEq(router.receiver(), BOB);
         assertEq(router.partnerId(), 299);
+        assertEq(router.minAmountOut(), 1);
         assertEq(router.amountIn(), 3);
         assertEq(IERC20(TOKEN_OUT).balanceOf(BOB), 7);
     }
 
-    function testOutputBelowTheFloorReverts() public {
-        router.setPayout(9);
+    /// @dev A venue that pays nothing reverts on the one-unit minimum.
+    function testZeroOutputReverts() public {
         deal(TOKEN_IN, address(router), 3);
         vm.expectRevert(
             abi.encodeWithSelector(
-                MockElfomofiRouter.MockElfomofiRouter__BelowFloor.selector,
-                9,
-                10
+                MockElfomofiRouter.MockElfomofiRouter__BelowMinimum.selector,
+                0,
+                1
             )
         );
-        executor.swap(3, _data(3, 10), BOB);
+        executor.swap(3, _data(TOKEN_IN, TOKEN_OUT), BOB);
     }
 
-    /// @dev The Rust encoder's bytes decode to what it priced: one WETH for at
-    /// least 2,985 USDC, from a book that takes at most two WETH.
-    function testDecodesRustEncodedData() public {
-        address weth = 0x4200000000000000000000000000000000000006;
-        address usdc = 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913;
-        deployCodeTo("MockERC20.sol:MockERC20", weth);
-        deployCodeTo("MockERC20.sol:MockERC20", usdc);
-        deal(usdc, address(router), 1e30);
-        bytes memory data = loadCallDataFromFile("test_encode_elfomofi");
-        (,, address tokenIn, address tokenOut,) = executor.getTransferData(data);
-        assertEq(tokenIn, weth);
-        assertEq(tokenOut, usdc);
-
-        router.setPayout(2_985e6);
-        deal(weth, address(router), 1 ether);
-        executor.swap(1 ether, data, BOB);
-        assertEq(router.minAmountOut(), 2_985e6);
-
-        deal(weth, address(router), 2 ether + 1);
-        vm.expectRevert(
-            abi.encodeWithSelector(
-                ElfomofiExecutor.ElfomofiExecutor__InputPastMax.selector,
-                2 ether + 1,
-                2 ether
-            )
+    /// @dev The Rust encoder's bytes decode to its tokens: WETH for USDC.
+    function testDecodesRustEncodedData() public view {
+        (,, address tokenIn, address tokenOut,) = executor.getTransferData(
+            loadCallDataFromFile("test_encode_elfomofi")
         );
-        executor.swap(2 ether + 1, data, BOB);
+        assertEq(tokenIn, 0x4200000000000000000000000000000000000006);
+        assertEq(tokenOut, 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913);
     }
 }
 
@@ -278,13 +200,6 @@ interface IElfomofiHelper {
         external
         view
         returns (PairOrderbook memory book, uint256 blockNumber, uint256 ts);
-}
-
-/// @dev ElFomoFi's router errors, as its fork traces decode them: an output
-/// under the floor, and a vault that cannot pay.
-interface IElfomofiErrors {
-    error InsufficientAmount(uint256 minAmountOut, uint256 amountOut);
-    error ExecutionFailed();
 }
 
 /// @dev Swaps through a TychoRouter on a fork, the shared setup's fresh one or
@@ -318,16 +233,12 @@ abstract contract ElfomofiForkTest is TychoRouterTestSetup {
     function productionRouter() internal pure virtual returns (address);
 
     /// @dev `ElfomofiExecutor`'s data for one swap.
-    function _data(
-        address tokenIn,
-        address tokenOut,
-        uint256 referenceIn,
-        uint256 referenceMinOut,
-        uint256 maxAmountIn
-    ) internal pure returns (bytes memory) {
-        return abi.encodePacked(
-            tokenIn, tokenOut, referenceIn, referenceMinOut, maxAmountIn
-        );
+    function _data(address tokenIn, address tokenOut)
+        internal
+        pure
+        returns (bytes memory)
+    {
+        return abi.encodePacked(tokenIn, tokenOut);
     }
 
     /// @dev Funds and approves `amountIn` of `tokenIn` for BOB, then sends
@@ -407,7 +318,7 @@ abstract contract ElfomofiForkTest is TychoRouterTestSetup {
         revert("past the ladder");
     }
 
-    /// @dev Sells `amountIn` through `router` with the given floor and a
+    /// @dev Sells `amountIn` through `router`, expecting `expected`, with a
     /// signed 1% client fee, the path most routes take, and returns what the
     /// venue paid out of its vault. Checks the venue paid the router, BOB got
     /// that less the fees, the router kept only the fees, and none of the
@@ -416,20 +327,19 @@ abstract contract ElfomofiForkTest is TychoRouterTestSetup {
         address tokenIn,
         address tokenOut,
         uint256 amountIn,
-        uint256 floor
+        uint256 expected
     ) internal returns (uint256 paid) {
         bytes memory swap = encodeSingleSwap(
-            ELFOMOFI_EXECUTOR,
-            _data(tokenIn, tokenOut, amountIn, floor, amountIn)
+            ELFOMOFI_EXECUTOR, _data(tokenIn, tokenOut)
         );
-        uint256 minAmountOut = floor * 98 / 100;
+        uint256 minAmountOut = expected * 98 / 100;
         ClientFeeParams memory feeParams = makeClientFeeParams(
             1_000_000,
             0,
             amountIn,
             tokenIn,
             tokenOut,
-            floor,
+            expected,
             minAmountOut,
             BOB,
             swap,
@@ -447,7 +357,7 @@ abstract contract ElfomofiForkTest is TychoRouterTestSetup {
             amountIn,
             tokenIn,
             tokenOut,
-            floor,
+            expected,
             minAmountOut,
             BOB,
             feeParams,
@@ -488,44 +398,49 @@ abstract contract ElfomofiForkTest is TychoRouterTestSetup {
         assertApproxEqRel(paidBase, expectedBase, maxExcess);
     }
 
-    /// @dev A floor one unit above the book reverts the whole swap and the
-    /// input stays with the user.
-    function _assertFloorReverts(address base, address quote) internal {
+    /// @dev A route minimum one unit above the book reverts the whole swap
+    /// on the router's slippage check, and the input stays with the user.
+    function _assertRouteMinimumReverts(address base, address quote) internal {
         IElfomofiHelper.PairOrderbook memory book = _book(base, quote);
         uint256 amountIn = book.bidCumulativeLevels[0].amountIn / 3;
-        uint256 floor = _interpolate(book.bidCumulativeLevels, amountIn) + 1;
+        uint256 minAmountOut =
+            _interpolate(book.bidCumulativeLevels, amountIn) + 1;
         deal(base, BOB, amountIn);
         vm.startPrank(BOB);
         IERC20(base).approve(address(router), amountIn);
-        bytes memory swap = encodeSingleSwap(
-            ELFOMOFI_EXECUTOR, _data(base, quote, amountIn, floor, amountIn)
-        );
+        bytes memory swap =
+            encodeSingleSwap(ELFOMOFI_EXECUTOR, _data(base, quote));
         vm.expectRevert(
             abi.encodeWithSelector(
-                IElfomofiErrors.InsufficientAmount.selector, floor, floor - 1
+                TychoRouter__NegativeSlippage.selector,
+                minAmountOut - 1,
+                minAmountOut
             )
         );
-        router.singleSwap(amountIn, base, quote, 1, 1, BOB, noClientFee(), swap);
+        router.singleSwap(
+            amountIn,
+            base,
+            quote,
+            minAmountOut,
+            minAmountOut,
+            BOB,
+            noClientFee(),
+            swap
+        );
         vm.stopPrank();
         assertEq(IERC20(base).balanceOf(BOB), amountIn);
     }
 
-    /// @dev Sells `amountIn` of `tokenIn` with no client fee, the given floor
-    /// and input limit, and returns what the venue paid out of its vault and
-    /// took into it. The state is rolled back after, so each call sees the book
-    /// the test read.
-    function _sell(
-        address tokenIn,
-        address tokenOut,
-        uint256 amountIn,
-        uint256 floor,
-        uint256 maxAmountIn
-    ) internal returns (uint256 paid, uint256 taken) {
+    /// @dev Sells `amountIn` of `tokenIn` with no client fee and returns what
+    /// the venue paid out of its vault and took into it. The state is rolled
+    /// back after, so each call sees the book the test read.
+    function _sell(address tokenIn, address tokenOut, uint256 amountIn)
+        internal
+        returns (uint256 paid, uint256 taken)
+    {
         uint256 snapshot = vm.snapshotState();
-        bytes memory swap = encodeSingleSwap(
-            ELFOMOFI_EXECUTOR,
-            _data(tokenIn, tokenOut, amountIn, floor, maxAmountIn)
-        );
+        bytes memory swap =
+            encodeSingleSwap(ELFOMOFI_EXECUTOR, _data(tokenIn, tokenOut));
         deal(tokenIn, BOB, amountIn);
         uint256 vaultOut = IERC20(tokenOut).balanceOf(VAULT);
         uint256 vaultIn = IERC20(tokenIn).balanceOf(VAULT);
@@ -541,39 +456,45 @@ abstract contract ElfomofiForkTest is TychoRouterTestSetup {
     }
 
     /// @dev The venue fills an input past the end of its book on the book's
-    /// last output and keeps the whole input: twice the book's input, with the
-    /// limit lifted, buys what the book's input alone buys. With the limit at
-    /// the book's end, one unit more reverts and the user keeps it.
-    function _assertInputPastTheBookReverts(address base, address quote)
+    /// last output and keeps the whole input: twice the book's input buys what
+    /// the book's input alone buys. The solver sizes swaps within the book; a
+    /// route minimum above the book's last output reverts one that grew past
+    /// it.
+    function _assertInputPastTheBookIsKept(address base, address quote)
         internal
     {
         IElfomofiHelper.PairOrderbook memory book = _book(base, quote);
         IElfomofiHelper.CumulativeLevel memory last =
             book.bidCumulativeLevels[book.bidCumulativeLevels.length - 1];
         uint256 twice = 2 * last.amountIn;
-        (uint256 paid, uint256 taken) =
-            _sell(base, quote, twice, last.amountOut, twice);
+        (uint256 paid, uint256 taken) = _sell(base, quote, twice);
         assertEq(paid, last.amountOut);
         assertEq(taken, twice);
 
-        uint256 amountIn = last.amountIn + 1;
-        bytes memory swap = encodeSingleSwap(
-            ELFOMOFI_EXECUTOR,
-            _data(base, quote, last.amountIn, last.amountOut, last.amountIn)
-        );
-        deal(base, BOB, amountIn);
+        bytes memory swap =
+            encodeSingleSwap(ELFOMOFI_EXECUTOR, _data(base, quote));
+        deal(base, BOB, twice);
         vm.startPrank(BOB);
-        IERC20(base).approve(address(router), amountIn);
+        IERC20(base).approve(address(router), twice);
         vm.expectRevert(
             abi.encodeWithSelector(
-                ElfomofiExecutor.ElfomofiExecutor__InputPastMax.selector,
-                amountIn,
-                last.amountIn
+                TychoRouter__NegativeSlippage.selector,
+                last.amountOut,
+                last.amountOut + 1
             )
         );
-        router.singleSwap(amountIn, base, quote, 1, 1, BOB, noClientFee(), swap);
+        router.singleSwap(
+            twice,
+            base,
+            quote,
+            last.amountOut + 1,
+            last.amountOut + 1,
+            BOB,
+            noClientFee(),
+            swap
+        );
         vm.stopPrank();
-        assertEq(IERC20(base).balanceOf(BOB), amountIn);
+        assertEq(IERC20(base).balanceOf(BOB), twice);
     }
 
     /// @dev Below the first rung the simulation interpolates from the origin.
@@ -605,7 +526,7 @@ abstract contract ElfomofiForkTest is TychoRouterTestSetup {
         uint256 amountIn = levels[0].amountIn / divisor;
         uint256 expected = _interpolate(levels, amountIn);
         assertGt(expected, 0);
-        (uint256 paid,) = _sell(tokenIn, tokenOut, amountIn, expected, amountIn);
+        (uint256 paid,) = _sell(tokenIn, tokenOut, amountIn);
         assertGe(paid, expected);
         assertApproxEqRel(paid, expected, maxExcess);
     }
@@ -622,7 +543,7 @@ abstract contract ElfomofiForkTest is TychoRouterTestSetup {
             ELFOMOFI_ROUTER,
             IERC20(base).balanceOf(ELFOMOFI_ROUTER) + amountIn
         );
-        bytes memory data = _data(base, quote, amountIn, uint256(1), amountIn);
+        bytes memory data = _data(base, quote);
         uint256 start = gasleft();
         elfomofiExecutor.swap(amountIn, data, BOB);
         uint256 used = start - gasleft();
@@ -665,16 +586,16 @@ contract ElfomofiBaseTest is ElfomofiForkTest {
         _assertBothDirections(CBBTC, USDC, 0);
     }
 
-    function testFloorAboveTheBookReverts() public {
-        _assertFloorReverts(WETH, USDC);
+    function testRouteMinimumAboveTheBookReverts() public {
+        _assertRouteMinimumReverts(WETH, USDC);
     }
 
     function testDustBothDirections() public {
         _assertDust(WETH, USDC, 0);
     }
 
-    function testInputPastTheBookReverts() public {
-        _assertInputPastTheBookReverts(WETH, USDC);
+    function testInputPastTheBookIsKept() public {
+        _assertInputPastTheBookIsKept(WETH, USDC);
     }
 
     function testProductionRouterBothDirections() public {
@@ -686,13 +607,10 @@ contract ElfomofiBaseTest is ElfomofiForkTest {
     /// swapped to cbBTC on Uniswap V3 and sold on the cbBTC book. Both legs pay
     /// USDC out of the one vault in the same transaction, the cbBTC leg funded
     /// only by the Uniswap leg's output.
-    function _splitSwaps(bytes memory wethLeg, bytes memory cbbtcLeg)
-        internal
-        view
-        returns (bytes memory)
-    {
+    function _splitSwaps() internal view returns (bytes memory) {
         bytes[] memory swaps = new bytes[](3);
-        swaps[0] = encodeSplitSwap(0, 2, HALF, ELFOMOFI_EXECUTOR, wethLeg);
+        swaps[0] =
+            encodeSplitSwap(0, 2, HALF, ELFOMOFI_EXECUTOR, _data(WETH, USDC));
         swaps[1] = encodeSplitSwap(
             0,
             1,
@@ -700,7 +618,8 @@ contract ElfomofiBaseTest is ElfomofiForkTest {
             address(usv3Executor),
             encodeUniswapV3Swap(WETH, CBBTC, WETH_CBBTC_USV3, true)
         );
-        swaps[2] = encodeSplitSwap(1, 2, 0, ELFOMOFI_EXECUTOR, cbbtcLeg);
+        swaps[2] =
+            encodeSplitSwap(1, 2, 0, ELFOMOFI_EXECUTOR, _data(CBBTC, USDC));
         return pleEncode(swaps);
     }
 
@@ -710,25 +629,18 @@ contract ElfomofiBaseTest is ElfomofiForkTest {
         IERC20(WETH).approve(tychoRouterAddr, amountIn);
     }
 
-    /// @dev The cbBTC leg's floor is priced for 0.02 cbBTC, more than the
-    /// Uniswap leg delivers, so the executor scales it down to what arrives.
-    /// The vault pays each book's interpolation for the input it got.
+    /// @dev The vault pays each book's interpolation for the input each leg
+    /// got, the cbBTC leg's being whatever the Uniswap leg delivered.
     function testSplitRouteThroughBothBooks() public {
         IElfomofiHelper.PairOrderbook memory weth = _book(WETH, USDC);
         IElfomofiHelper.PairOrderbook memory cbbtc = _book(CBBTC, USDC);
         uint256 amountIn = 1 ether;
         uint256 wethIn = amountIn * HALF / 0xffffff;
         uint256 wethOut = _interpolate(weth.bidCumulativeLevels, wethIn);
-        uint256 cbbtcReference = 2e6;
-        uint256 cbbtcFloor =
-            _interpolate(cbbtc.bidCumulativeLevels, cbbtcReference) * 99 / 100;
         uint256 vaultUsdc = IERC20(USDC).balanceOf(VAULT);
         uint256 vaultCbbtc = IERC20(CBBTC).balanceOf(VAULT);
 
-        bytes memory swaps = _splitSwaps(
-            _data(WETH, USDC, wethIn, wethOut, wethIn),
-            _data(CBBTC, USDC, cbbtcReference, cbbtcFloor, cbbtcReference)
-        );
+        bytes memory swaps = _splitSwaps();
         _fundBob(amountIn);
         vm.prank(BOB);
         uint256 received = tychoRouter.splitSwap(
@@ -737,7 +649,6 @@ contract ElfomofiBaseTest is ElfomofiForkTest {
 
         uint256 cbbtcIn = IERC20(CBBTC).balanceOf(VAULT) - vaultCbbtc;
         assertGt(cbbtcIn, 0);
-        assertLt(cbbtcIn, cbbtcReference);
         uint256 paid = vaultUsdc - IERC20(USDC).balanceOf(VAULT);
         assertEq(
             paid, wethOut + _interpolate(cbbtc.bidCumulativeLevels, cbbtcIn)
@@ -751,9 +662,10 @@ contract ElfomofiBaseTest is ElfomofiForkTest {
 
     /// @dev Each book counts the vault's whole USDC balance. Split 10 WETH:
     /// each leg alone fits in that balance but the two together do not. The
-    /// second leg the router runs then pays only what is left in the vault,
-    /// below its floor, and the whole transaction reverts on that floor.
-    function testSplitRoutePastTheSharedVaultRevertsOnTheFloor() public {
+    /// second leg the router runs then pays only what is left in the vault and
+    /// keeps its whole input. A route minimum priced on both books reverts the
+    /// transaction on the router's slippage check.
+    function testSplitRoutePastTheSharedVaultRevertsOnTheRouteMinimum() public {
         IElfomofiHelper.PairOrderbook memory weth = _book(WETH, USDC);
         IElfomofiHelper.PairOrderbook memory cbbtc = _book(CBBTC, USDC);
         uint256 amountIn = 10 ether;
@@ -765,70 +677,34 @@ contract ElfomofiBaseTest is ElfomofiForkTest {
         assertLt(wethOut, vaultUsdc);
         assertLt(cbbtcOut, vaultUsdc);
         assertGt(wethOut + cbbtcOut, vaultUsdc);
-
-        bytes memory swaps = _splitSwaps(
-            _data(WETH, USDC, wethIn, wethOut, wethIn),
-            _data(CBBTC, USDC, cbbtcIn, cbbtcOut * 99 / 100, cbbtcIn)
-        );
-        _fundBob(amountIn);
-        vm.prank(BOB);
-        vm.expectPartialRevert(IElfomofiErrors.InsufficientAmount.selector);
-        tychoRouter.splitSwap(
-            amountIn, WETH, USDC, 1, 1, 3, BOB, noClientFee(), swaps
-        );
-    }
-
-    /// @dev The cbBTC leg is the split's remainder (split 0), funded by what
-    /// the Uniswap leg actually pays, here more than its 99% estimate. With
-    /// `maxAmountIn` above that, it fills the whole input on the floor priced
-    /// for the estimate; capped at the estimate, it reverts.
-    function testSplitRemainderLegAboveTheEstimate() public {
-        IElfomofiHelper.PairOrderbook memory weth = _book(WETH, USDC);
-        IElfomofiHelper.PairOrderbook memory cbbtc = _book(CBBTC, USDC);
-        uint256 amountIn = 1 ether;
-        uint256 wethIn = amountIn * HALF / 0xffffff;
-        uint256 wethOut = _interpolate(weth.bidCumulativeLevels, wethIn);
-        uint256 cbbtcIn = _usv3CbbtcFor(amountIn - wethIn);
-        uint256 cbbtcEstimate = cbbtcIn * 99 / 100;
-        uint256 cbbtcFloor =
-            _interpolate(cbbtc.bidCumulativeLevels, cbbtcEstimate);
-        bytes memory wethLeg = _data(WETH, USDC, wethIn, wethOut, wethIn);
-        bytes memory capped = _splitSwaps(
-            wethLeg,
-            _data(CBBTC, USDC, cbbtcEstimate, cbbtcFloor, cbbtcEstimate)
-        );
-        bytes memory raised = _splitSwaps(
-            wethLeg, _data(CBBTC, USDC, cbbtcEstimate, cbbtcFloor, cbbtcIn * 2)
-        );
+        bytes memory swaps = _splitSwaps();
 
         uint256 snapshot = vm.snapshotState();
         _fundBob(amountIn);
         vm.prank(BOB);
-        vm.expectRevert(
-            abi.encodeWithSelector(
-                ElfomofiExecutor.ElfomofiExecutor__InputPastMax.selector,
-                cbbtcIn,
-                cbbtcEstimate
-            )
+        uint256 received = tychoRouter.splitSwap(
+            amountIn, WETH, USDC, 1, 1, 3, BOB, noClientFee(), swaps
         );
-        tychoRouter.splitSwap(
-            amountIn, WETH, USDC, 1, 1, 3, BOB, noClientFee(), capped
-        );
+        // The second leg pays what is left of the vault, short of its book.
+        assertLt(received, wethOut + cbbtcOut);
+        assertApproxEqAbs(received, vaultUsdc, 100);
         vm.revertToState(snapshot);
 
-        uint256 vaultUsdc = IERC20(USDC).balanceOf(VAULT);
+        uint256 minAmountOut = (wethOut + cbbtcOut) * 99 / 100;
         _fundBob(amountIn);
         vm.prank(BOB);
-        uint256 received = tychoRouter.splitSwap(
-            amountIn, WETH, USDC, 1, 1, 3, BOB, noClientFee(), raised
+        vm.expectPartialRevert(TychoRouter__NegativeSlippage.selector);
+        tychoRouter.splitSwap(
+            amountIn,
+            WETH,
+            USDC,
+            wethOut + cbbtcOut,
+            minAmountOut,
+            3,
+            BOB,
+            noClientFee(),
+            swaps
         );
-
-        uint256 cbbtcOut = _interpolate(cbbtc.bidCumulativeLevels, cbbtcIn);
-        assertGt(cbbtcOut, cbbtcFloor);
-        assertEq(received, wethOut + cbbtcOut);
-        assertEq(vaultUsdc - IERC20(USDC).balanceOf(VAULT), received);
-        assertEq(IERC20(CBBTC).balanceOf(tychoRouterAddr), 0);
-        assertEq(IERC20(USDC).balanceOf(tychoRouterAddr), 0);
     }
 
     /// @dev The cbBTC that `wethIn` buys on the Uniswap leg, from a swap that
@@ -856,51 +732,21 @@ contract ElfomofiBaseTest is ElfomofiForkTest {
     }
 
     /// @dev The Rust-encoded route sells 0.01 cbBTC on the cbBTC book and
-    /// buys WETH with the USDC on the WETH book. The second hop is funded only
-    /// by the first one's output, less than the 600 USDC its floor was priced
-    /// for: it fills because the executor scales that floor down.
+    /// buys WETH with the USDC on the WETH book, the second hop funded only by
+    /// the first one's output. BOB gets the second book's interpolation for
+    /// that output, the USDC the vault pays on the first hop comes straight
+    /// back on the second, and the router keeps nothing.
     function testRustEncodedSequentialRoute() public {
         uint256 usdc = _interpolate(_book(CBBTC, USDC).bidCumulativeLevels, 1e6);
         uint256 expected =
             _interpolate(_book(WETH, USDC).askCumulativeLevels, usdc);
-        assertLt(usdc, 600e6);
-        assertGt(0.358 ether, expected);
-
-        _assertRustEncodedSequentialRoute(
-            "test_sequential_encoding_strategy_elfomofi", expected
-        );
-    }
-
-    /// @dev The Rust-encoded route of `testRustEncodedSequentialRoute` with
-    /// the second hop estimated at 590 USDC, less than the first hop pays. Its
-    /// `max_amount_in` of 700 USDC lets the extra input through, and the floor
-    /// it was priced for stays absolute above the estimate.
-    function testRustEncodedSequentialRouteAboveTheEstimate() public {
-        uint256 usdc = _interpolate(_book(CBBTC, USDC).bidCumulativeLevels, 1e6);
-        uint256 expected =
-            _interpolate(_book(WETH, USDC).askCumulativeLevels, usdc);
-        assertGt(usdc, 590e6);
-        assertLt(usdc, 700e6);
-        assertLt(0.35 ether, expected);
-
-        _assertRustEncodedSequentialRoute(
-            "test_sequential_encoding_strategy_elfomofi_above_the_estimate",
-            expected
-        );
-    }
-
-    /// @dev Runs the Rust-encoded cbBTC -> USDC -> WETH route `name` for 0.01
-    /// cbBTC: BOB gets `expected` WETH, the USDC the vault pays on the first
-    /// hop comes straight back on the second, and the router keeps nothing.
-    function _assertRustEncodedSequentialRoute(
-        string memory name,
-        uint256 expected
-    ) internal {
         uint256 vaultUsdc = IERC20(USDC).balanceOf(VAULT);
         uint256 vaultWeth = IERC20(WETH).balanceOf(VAULT);
         uint256 bobWeth = IERC20(WETH).balanceOf(BOB);
 
-        (bool success, bytes memory result) = _callRustEncoded(name, CBBTC, 1e6);
+        (bool success, bytes memory result) = _callRustEncoded(
+            "test_sequential_encoding_strategy_elfomofi", CBBTC, 1e6
+        );
 
         assertTrue(success, "Rust-encoded ElFomoFi route failed");
         assertEq(abi.decode(result, (uint256)), expected);
@@ -912,52 +758,17 @@ contract ElfomofiBaseTest is ElfomofiForkTest {
         assertEq(IERC20(WETH).balanceOf(tychoRouterAddr), 0);
     }
 
-    /// @dev The same route capped at the second hop's estimate, as a swap
-    /// without a state and without `max_amount_in` is: the first hop pays more
-    /// than that estimate, so the second reverts and the route with it.
-    function testSequentialRouteCappedAtTheEstimateReverts() public {
-        IElfomofiHelper.PairOrderbook memory cbbtc = _book(CBBTC, USDC);
-        uint256 usdc = _interpolate(cbbtc.bidCumulativeLevels, 1e6);
-        assertGt(usdc, 590e6);
-        bytes[] memory swaps = new bytes[](2);
-        swaps[0] = encodeSequentialSwap(
-            ELFOMOFI_EXECUTOR,
-            _data(CBBTC, USDC, uint256(1e6), uint256(590e6), uint256(1e6))
-        );
-        swaps[1] = encodeSequentialSwap(
-            ELFOMOFI_EXECUTOR,
-            _data(
-                USDC, WETH, uint256(590e6), uint256(0.35 ether), uint256(590e6)
-            )
-        );
-        deal(CBBTC, BOB, 1e6);
-        vm.startPrank(BOB);
-        IERC20(CBBTC).approve(tychoRouterAddr, 1e6);
-        vm.expectRevert(
-            abi.encodeWithSelector(
-                ElfomofiExecutor.ElfomofiExecutor__InputPastMax.selector,
-                usdc,
-                590e6
-            )
-        );
-        tychoRouter.sequentialSwap(
-            1e6, CBBTC, WETH, 1, 1, BOB, noClientFee(), pleEncode(swaps)
-        );
-        vm.stopPrank();
-    }
-
-    /// @dev The Rust-encoded router call sells 0.1 WETH with a floor the
-    /// encoder took from `min_amount_out`.
+    /// @dev The Rust-encoded router call sells 0.1 WETH at the book's
+    /// interpolation.
     function testRustEncodedRouterCall() public {
-        (bool success,) = _callRustEncoded(
+        IElfomofiHelper.PairOrderbook memory book = _book(WETH, USDC);
+        uint256 expected = _interpolate(book.bidCumulativeLevels, 1e17);
+        (bool success, bytes memory result) = _callRustEncoded(
             "test_single_encoding_strategy_elfomofi", WETH, 1e17
         );
         assertTrue(success, "Rust-encoded ElFomoFi swap failed");
-        IElfomofiHelper.PairOrderbook memory book = _book(WETH, USDC);
-        assertGe(
-            IERC20(USDC).balanceOf(BOB),
-            _interpolate(book.bidCumulativeLevels, 1e17) * 99 / 100
-        );
+        assertEq(abi.decode(result, (uint256)), expected);
+        assertEq(IERC20(USDC).balanceOf(BOB), expected);
         assertEq(IERC20(WETH).balanceOf(tychoRouterAddr), 0);
     }
 }
@@ -1022,16 +833,16 @@ contract ElfomofiBscTest is ElfomofiForkTest {
         _assertBothDirections(ETH, USDT, 0);
     }
 
-    function testFloorAboveTheBookReverts() public {
-        _assertFloorReverts(ETH, USDT);
+    function testRouteMinimumAboveTheBookReverts() public {
+        _assertRouteMinimumReverts(ETH, USDT);
     }
 
     function testDustBothDirections() public {
         _assertDust(ETH, USDT, 0);
     }
 
-    function testInputPastTheBookReverts() public {
-        _assertInputPastTheBookReverts(ETH, USDT);
+    function testInputPastTheBookIsKept() public {
+        _assertInputPastTheBookIsKept(ETH, USDT);
     }
 
     /// @dev `swap_gas` for BSC was measured at this block.
@@ -1085,16 +896,16 @@ contract ElfomofiRobinhoodTest is ElfomofiForkTest {
         _assertBothDirections(NVDA, USDG, 1e10);
     }
 
-    function testFloorAboveTheBookReverts() public {
-        _assertFloorReverts(NVDA, USDG);
+    function testRouteMinimumAboveTheBookReverts() public {
+        _assertRouteMinimumReverts(NVDA, USDG);
     }
 
     function testDustBothDirections() public {
         _assertDust(NVDA, USDG, 1e10);
     }
 
-    function testInputPastTheBookReverts() public {
-        _assertInputPastTheBookReverts(NVDA, USDG);
+    function testInputPastTheBookIsKept() public {
+        _assertInputPastTheBookIsKept(NVDA, USDG);
     }
 }
 
