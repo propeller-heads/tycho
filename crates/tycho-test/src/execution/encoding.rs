@@ -27,7 +27,7 @@ use tycho_execution::encoding::{
     models::{ClientFeeParams, EncodedSolution, Solution, Swap},
 };
 use tycho_simulation::{
-    evm::protocol::u256_num::biguint_to_u256,
+    evm::protocol::u256_num::biguint_to_uint,
     price_level_stream::overrides::{
         AccountOverride as PammAccountOverride, PammSimulationOverrides,
     },
@@ -52,6 +52,15 @@ const GAS_RESERVE: U256 = alloy::uint!(1_000_000_000_000_000_000_000_U256);
 pub const EXECUTOR_ADDRESS: &str = "0xaE04CA7E9Ed79cBD988f6c536CE11C621166f41B";
 // Fixed address used to plant FeeCalculator bytecode in state overrides.
 pub const FEE_CALCULATOR_ADDRESS: &str = "0xfEEcA1C0fEEcA1C0fEEcA1C0fEEcA1C0fEEcA1C0";
+
+/// `TychoRouterV3`'s storage slot of the `executorsActivationTimestamp` mapping, from
+/// `forge inspect TychoRouterV3 storageLayout`.
+/// `TychoRouterTest.testStorageSlotsOfTychoTestOverrides` checks it against the router, so a layout
+/// change fails there rather than reverting every execution the harness simulates.
+pub const ROUTER_EXECUTORS_ACTIVATION_SLOT: u64 = 7;
+
+/// `TychoRouterV3`'s storage slot of `_feeCalculator`, checked the same way.
+pub const ROUTER_FEE_CALCULATOR_SLOT: u64 = 10;
 const FERMISWAP_REGISTRY_ADDRESS: &str = "0xDA7AFeEd01fe625cF15D187A19F94B45F00b8C5f";
 // The Fermi engine currently pointed at by the swapper's storage slot 2. Fermi migrates engines
 // by re-pointing the swapper (last: 2026-07-21, block 25581704); update this together with
@@ -168,7 +177,7 @@ fn encode_solution(
             .ok_or_else(|| miette!("Missing solution"))?
     };
     let transaction =
-        encoded_transaction(&encoded_solution, &solution, &chain.native_token().address);
+        encoded_transaction(&encoded_solution, &solution, &chain.native_token().address)?;
     Ok((solution, transaction))
 }
 
@@ -193,8 +202,18 @@ pub fn create_solution(
     )
 }
 
-/// A one-swap solution whose minimum output is 80% of `quote`, with `router_expected` as the
-/// router's `expectedAmountOut`, or `quote` without it.
+/// The minimum output of a test swap: 80% of `quote`, and at least 1 wei.
+///
+/// These tests check whether the swap executes; the execution slippage is measured separately, so
+/// the bound is loose. The router rejects a zero `minAmountOut`, which 80% of a 1-wei quote rounds
+/// down to.
+pub fn min_amount_out(quote: &BigUint) -> BigUint {
+    let floor = quote * 8000u32 / 10_000u32;
+    floor.max(BigUint::from(1u32))
+}
+
+/// A one-swap solution whose minimum output is [`min_amount_out`] of `quote`, with
+/// `router_expected` as the router's `expectedAmountOut`, or `quote` without it.
 #[expect(
     clippy::too_many_arguments,
     reason = "each argument is an independent input of one swap encoding"
@@ -222,9 +241,7 @@ fn solution(
         swap
     };
 
-    // The widest tolerance the router accepts (20% below the quote) — these tests care about
-    // whether the swap executes, not about a tight slippage bound.
-    let min_amount_out = &quote * BigUint::from(8000u64) / BigUint::from(10_000u64);
+    let min_amount_out = min_amount_out(&quote);
 
     Ok(Solution::new(
         user_address.clone(),
@@ -242,10 +259,10 @@ fn encoded_transaction(
     encoded_solution: &EncodedSolution,
     solution: &Solution,
     native_address: &Bytes,
-) -> Transaction {
-    let amount_in = biguint_to_u256(solution.amount_in());
-    let amount_out = biguint_to_u256(solution.expected_amount_out());
-    let min_amount_out = biguint_to_u256(solution.min_amount_out());
+) -> miette::Result<Transaction> {
+    let amount_in: U256 = biguint_to_uint(solution.amount_in()).into_diagnostic()?;
+    let amount_out: U256 = biguint_to_uint(solution.expected_amount_out()).into_diagnostic()?;
+    let min_amount_out: U256 = biguint_to_uint(solution.min_amount_out()).into_diagnostic()?;
     let router_eth = Address::from_slice(ROUTER_ETH_ADDRESS.as_ref());
     let to_router_address = |raw: Address| {
         if raw.as_slice() == native_address.as_ref() {
@@ -278,14 +295,14 @@ fn encoded_transaction(
     } else {
         BigUint::ZERO
     };
-    Transaction::new(
+    Ok(Transaction::new(
         encoded_solution
             .interacting_with()
             .clone(),
         value,
         contract_interaction,
         encoded_solution.estimated_gas().clone(),
-    )
+    ))
 }
 
 /// Encodes the input data for a function call to the given function selector.
@@ -407,13 +424,18 @@ pub(crate) async fn detect_token_slots(
 }
 
 /// Overwrites the sender's native balance so it covers `amount` sent as tx value plus gas.
-pub(crate) fn setup_native_user_overwrites(amount: &BigUint) -> AddressHashMap<AccountOverride> {
-    let user_address = Address::from_str(USER_ADDR).expect("Valid user address");
-    let native_balance = biguint_to_u256(amount) + GAS_RESERVE;
-    AddressHashMap::from_iter([(
+pub(crate) fn setup_native_user_overwrites(
+    amount: &BigUint,
+) -> miette::Result<AddressHashMap<AccountOverride>> {
+    let user_address = Address::from_str(USER_ADDR).into_diagnostic()?;
+    let native_balance = biguint_to_uint(amount)
+        .into_diagnostic()?
+        .checked_add(GAS_RESERVE)
+        .ok_or_else(|| miette!("{amount} plus the gas reserve exceeds uint256"))?;
+    Ok(AddressHashMap::from_iter([(
         user_address,
         AccountOverride::default().with_balance(native_balance),
-    )])
+    )]))
 }
 
 /// Set up all state overrides needed for simulation using pre-computed token slots.
@@ -426,12 +448,12 @@ pub(crate) fn setup_user_overwrites(
     token_address: &Bytes,
     amount: &BigUint,
     token_slots: &TokenSlots,
-) -> (AddressHashMap<AccountOverride>, OverwriteMetadata) {
+) -> miette::Result<(AddressHashMap<AccountOverride>, OverwriteMetadata)> {
     let mut overwrites: AddressHashMap<AccountOverride> = AddressHashMap::default();
     let mut metadata = OverwriteMetadata::new();
-    let user_address = Address::from_str(USER_ADDR).expect("Valid user address");
+    let user_address = Address::from_str(USER_ADDR).into_diagnostic()?;
     let spender_address = Address::from_slice(&to_address[..20]);
-    let token_amount = biguint_to_u256(amount);
+    let token_amount = biguint_to_uint(amount).into_diagnostic()?;
     let amount_slot_value = B256::from(token_amount.to_be_bytes::<32>());
 
     debug!(
@@ -470,7 +492,7 @@ pub(crate) fn setup_user_overwrites(
     }
     overwrites.insert(user_address, AccountOverride::default().with_balance(native_balance));
 
-    (overwrites, metadata)
+    Ok((overwrites, metadata))
 }
 
 pub(crate) fn swap_request(
@@ -526,15 +548,7 @@ pub fn calculate_executor_storage_slot(key: Address) -> FixedBytes<32> {
     let mut key_bytes = [0u8; 32];
     key_bytes[12..].copy_from_slice(key.as_slice());
 
-    // Storage layout (from `forge inspect TychoRouterV3 storageLayout`):
-    //   slot 0: _roles             (AccessControl)
-    //   slot 1: _balances          (ERC6909)
-    //   slot 2: _operatorApprovals (ERC6909)
-    //   slot 3: _allowances        (ERC6909)
-    //   slot 4: _paused            (Pausable)
-    //   slot 5: _vaultBalances     (Vault)
-    //   slot 6: executorsActivationTimestamp (Dispatcher)
-    let slot = U256::from(6);
+    let slot = U256::from(ROUTER_EXECUTORS_ACTIVATION_SLOT);
 
     // Convert U256 slot to 32-byte big-endian array
     let slot_bytes = slot.to_be_bytes::<32>();
@@ -769,8 +783,7 @@ pub fn setup_router_overwrites(
     // The FeeCalculator override returns zero fees for all clients, so it acts as a no-op.
     if let Some(fee_calculator_bytecode) = data.fee_calculator_bytecode {
         let fee_calculator_address = Address::from_str(FEE_CALCULATOR_ADDRESS).into_diagnostic()?;
-        // Storage layout slot 9 = _feeCalculator (see `forge inspect TychoRouterV3 storageLayout`)
-        let fee_calculator_slot = FixedBytes::<32>::from(U256::from(9));
+        let fee_calculator_slot = FixedBytes::<32>::from(U256::from(ROUTER_FEE_CALCULATOR_SLOT));
         let mut fee_calculator_slot_value = [0u8; 32];
         fee_calculator_slot_value[12..].copy_from_slice(fee_calculator_address.as_slice());
         router_state_diff
@@ -846,6 +859,18 @@ mod tests {
             block_number: Some(1),
             block_timestamp: Some(12),
             built_at_ns: 0,
+        }
+    }
+
+    /// The minimum output is 80% of the quote, rounded down, and never below 1 wei.
+    #[test]
+    fn test_min_amount_out_is_80_percent_of_the_quote_and_at_least_one_wei() {
+        for (quote, expected) in [(1u32, 1u32), (2, 1), (4, 3), (5, 4), (1_000_000, 800_000)] {
+            assert_eq!(
+                min_amount_out(&BigUint::from(quote)),
+                BigUint::from(expected),
+                "quote {quote}"
+            );
         }
     }
 
@@ -930,6 +955,7 @@ mod tests {
             &BigUint::from(5_000_000u64),
             slots,
         )
+        .expect("5,000,000 fits uint256")
     }
 
     #[test]
@@ -1139,7 +1165,7 @@ mod tests {
         let mut fee_calculator_slot_value = [0u8; 32];
         fee_calculator_slot_value[12..].copy_from_slice(fee_calculator.as_slice());
         assert_eq!(
-            state_diff.get(&FixedBytes::<32>::from(U256::from(9))),
+            state_diff.get(&FixedBytes::<32>::from(U256::from(ROUTER_FEE_CALCULATOR_SLOT))),
             Some(&FixedBytes::<32>::from(fee_calculator_slot_value)),
             "the router does not point at the overwritten fee calculator"
         );

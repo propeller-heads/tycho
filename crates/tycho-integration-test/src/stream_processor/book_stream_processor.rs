@@ -14,37 +14,46 @@ use tycho_execution::encoding::evm::get_router_address;
 use tycho_simulation::{
     book::{
         all_pairs::QuoteRule, quote_tokens::usd_stablecoins_for_chain, BookFeedConfig,
-        BookFeedEvent, BookFeedOutcome, BookFeedStreams, BookSnapshot,
+        BookFeedEvent, BookFeedOutcome, BookFeedStreams, BookSnapshot, ReceivedAt,
     },
     pamm::protocols::{
         baibai::{self, BaibaiFeedBuilder},
+        hanji::{self, HanjiFeedBuilder},
         metric::{self, feed::MetricFeedBuilder},
     },
     rfq::protocols::{
         bebop::{self, feed::BebopFeedBuilder},
+        euclid::{self, feed::EuclidFeedBuilder},
         hashflow::{self, feed::HashflowFeedBuilder},
         liquorice::{self, feed::LiquoriceFeedBuilder},
         native::{self, feed::NativeFeedBuilder},
     },
-    snapshot_feed::http::HttpFeedConfig,
+    snapshot_feed::{errors::FeedError, http::HttpFeedConfig, SnapshotFeed},
 };
 use tycho_test::execution::encoding::USER_ADDR;
 
 use crate::stream_processor::{StreamUpdate, StreamUpdatePayload};
 
 /// The venues that sign binding quotes. The pAMM venues are [`PammVenue`].
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RfqVenue {
     Bebop,
+    Euclid,
     Hashflow,
     Liquorice,
     Native,
+}
+
+impl RfqVenue {
+    /// The venues whose quotes need no credentials, so they run unless RFQ is disabled.
+    pub const KEYLESS: [RfqVenue; 1] = [RfqVenue::Euclid];
 }
 
 impl Display for RfqVenue {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             RfqVenue::Bebop => write!(f, "{}", bebop::PROTOCOL_SYSTEM),
+            RfqVenue::Euclid => write!(f, "{}", euclid::PROTOCOL_SYSTEM),
             RfqVenue::Hashflow => write!(f, "{}", hashflow::PROTOCOL_SYSTEM),
             RfqVenue::Liquorice => write!(f, "{}", liquorice::PROTOCOL_SYSTEM),
             RfqVenue::Native => write!(f, "{}", native::PROTOCOL_SYSTEM),
@@ -58,6 +67,9 @@ pub enum PammVenue {
     Metric,
     /// Base only. Reads its books from the chain over `--rpc-url`, so it needs no credentials.
     Baibai,
+    /// Base only. Reads the books of its pinned markets from the chain over `--rpc-url`, so it
+    /// needs no credentials.
+    Hanji,
 }
 
 impl PammVenue {
@@ -80,17 +92,20 @@ impl Display for PammVenue {
         match self {
             PammVenue::Metric => write!(f, "{}", metric::PROTOCOL_SYSTEM),
             PammVenue::Baibai => write!(f, "{}", baibai::PROTOCOL_SYSTEM),
+            PammVenue::Hanji => write!(f, "{}", hanji::PROTOCOL_SYSTEM),
         }
     }
 }
 
-/// Which RFQ venues the book stream runs: each venue whose credentials are set. A venue without
-/// them is skipped, since RFQ has no explicit venue list.
+/// Which RFQ venues the book stream runs: each venue whose credentials are set, and every venue
+/// that needs none ([`RfqVenue::KEYLESS`]). A venue without its credentials is skipped, since
+/// RFQ has no explicit venue list.
 #[derive(Clone, PartialEq, Eq)]
 pub enum RfqSelection {
     /// `--disable-rfq`: no RFQ venue.
     Disabled,
-    /// The venues whose credentials were found, possibly none.
+    /// The venues whose credentials were found, possibly none. The keyless venues run beside
+    /// them and are not listed.
     Credentials(HashMap<RfqVenue, (String, String)>),
 }
 
@@ -99,10 +114,13 @@ impl std::fmt::Debug for RfqSelection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             RfqSelection::Disabled => write!(f, "Disabled"),
-            RfqSelection::Credentials(credentials) => f
-                .debug_tuple("Credentials")
-                .field(&credentials.keys().collect::<Vec<_>>())
-                .finish(),
+            RfqSelection::Credentials(credentials) => {
+                let mut venues: Vec<_> = credentials.keys().collect();
+                venues.sort_by_key(ToString::to_string);
+                f.debug_tuple("Credentials")
+                    .field(&venues)
+                    .finish()
+            }
         }
     }
 }
@@ -150,15 +168,35 @@ impl RfqSelection {
         RfqSelection::Credentials(credentials)
     }
 
+    /// The venues to build a feed for, each with its credentials: the keyed venues whose
+    /// credentials were found, then the keyless ones with empty credentials.
+    fn venues(&self) -> Vec<(RfqVenue, String, String)> {
+        let RfqSelection::Credentials(credentials) = self else {
+            return Vec::new();
+        };
+        credentials
+            .iter()
+            .map(|(venue, (user, key))| (*venue, user.clone(), key.clone()))
+            .chain(
+                RfqVenue::KEYLESS
+                    .into_iter()
+                    .map(|venue| (venue, String::new(), String::new())),
+            )
+            .collect()
+    }
+
     /// Why this selection added no feed, for the warning when no book feed runs.
     fn why_empty(&self) -> &'static str {
         match self {
             RfqSelection::Disabled => "RFQ is disabled by --disable-rfq",
             RfqSelection::Credentials(credentials) if credentials.is_empty() => {
                 "no RFQ credentials are set (BEBOP_KEY, HASHFLOW_USER and HASHFLOW_KEY, \
-                 LIQUORICE_USER and LIQUORICE_KEY, or NATIVE_API_KEY)"
+                 LIQUORICE_USER and LIQUORICE_KEY, or NATIVE_API_KEY), and no keyless RFQ \
+                 venue serves this chain"
             }
-            RfqSelection::Credentials(_) => "no RFQ venue with credentials serves this chain",
+            RfqSelection::Credentials(_) => {
+                "no RFQ venue with credentials, nor any keyless one, serves this chain"
+            }
         }
     }
 }
@@ -268,12 +306,7 @@ impl BookStreamProcessor {
             env::var(name).ok()
         })?;
 
-        let no_credentials = HashMap::new();
-        let credentials = match &self.rfq {
-            RfqSelection::Disabled => &no_credentials,
-            RfqSelection::Credentials(credentials) => credentials,
-        };
-        for (protocol, (user, key)) in credentials {
+        for (protocol, user, key) in self.rfq.venues() {
             let Some(usd_quote_tokens) = &usd_quote_tokens else {
                 warn!(
                     "Skipping {protocol}: it prices its books' TVL in USD stablecoins, and none \
@@ -291,7 +324,7 @@ impl BookStreamProcessor {
                     let mut bebop_builder = BebopFeedBuilder::new(
                         book_config.clone(),
                         Arc::clone(usd_quote_tokens),
-                        key.clone(),
+                        key,
                     )
                     .origin_address(
                         Bytes::from_str(USER_ADDR)
@@ -320,8 +353,8 @@ impl BookStreamProcessor {
                     let mut builder = HashflowFeedBuilder::new(
                         book_config.clone(),
                         Arc::clone(usd_quote_tokens),
-                        user.clone(),
-                        key.clone(),
+                        user,
+                        key,
                     )
                     .feed_config(HttpFeedConfig {
                         poll_interval: Duration::from_secs(30),
@@ -344,8 +377,8 @@ impl BookStreamProcessor {
                     let mut builder = LiquoriceFeedBuilder::new(
                         book_config.clone(),
                         Arc::clone(usd_quote_tokens),
-                        user.clone(),
-                        key.clone(),
+                        user,
+                        key,
                     )
                     .feed_config(HttpFeedConfig {
                         poll_interval: Duration::from_secs(30),
@@ -364,13 +397,35 @@ impl BookStreamProcessor {
                         .add(liquorice::PROTOCOL_SYSTEM, liquorice_feed)
                         .expect("each provider is added once");
                 }
+                RfqVenue::Euclid => {
+                    // Euclid serves Ethereum; on any other chain the feed is skipped rather
+                    // than failing the whole processor.
+                    let mut builder =
+                        EuclidFeedBuilder::new(book_config.clone(), Arc::clone(usd_quote_tokens));
+                    if self.all_pairs {
+                        builder = builder.all_pairs();
+                    }
+                    match builder.build() {
+                        Ok(euclid_feed) => {
+                            feeds
+                                .add(euclid::PROTOCOL_SYSTEM, euclid_feed)
+                                .expect("each provider is added once");
+                        }
+                        Err(e) => {
+                            warn!(
+                                "Euclid RFQ not supported on chain {:?}, skipping: {e}",
+                                self.chain
+                            )
+                        }
+                    }
+                }
                 RfqVenue::Native => {
                     // Native serves a fixed set of chains; on any other chain the feed is
                     // skipped rather than failing the whole processor.
                     let mut builder = NativeFeedBuilder::new(
                         book_config.clone(),
                         Arc::clone(usd_quote_tokens),
-                        key.clone(),
+                        key,
                     )
                     .feed_config(HttpFeedConfig {
                         poll_interval: Duration::from_secs(30),
@@ -511,6 +566,21 @@ impl BookStreamProcessor {
     }
 }
 
+/// Adds the feed a builder `built` under `venue`'s name: `Ok(false)` when that name is taken.
+fn add_built<F>(
+    feeds: &mut BookFeedStreams,
+    venue: PammVenue,
+    built: Result<F, FeedError>,
+) -> Result<bool, Unavailable>
+where
+    F: SnapshotFeed<Snapshot = BookSnapshot<ReceivedAt>, Error = FeedError>,
+{
+    let feed = built.map_err(|e| Unavailable::BuildFailed(e.to_string()))?;
+    Ok(feeds
+        .add(venue.to_string(), feed)
+        .is_ok())
+}
+
 /// Adds the feed of each venue `selection` names. `rpc_url` is the node of the book config's
 /// chain, and `secret` looks up an environment variable.
 ///
@@ -533,24 +603,23 @@ fn add_pamm_feeds(
         let added = match venue {
             PammVenue::Metric => match secret("METRIC_API_KEY") {
                 // Metric's own defaults already set its cadence and withdrawal age.
-                Some(api_key) => MetricFeedBuilder::new(book_config.clone(), api_key)
-                    .build()
-                    .map_err(|e| Unavailable::BuildFailed(e.to_string()))
-                    .map(|feed| {
-                        feeds
-                            .add(venue.to_string(), feed)
-                            .is_ok()
-                    }),
+                Some(api_key) => add_built(
+                    feeds,
+                    venue,
+                    MetricFeedBuilder::new(book_config.clone(), api_key).build(),
+                ),
                 None => Err(Unavailable::MissingSecret("METRIC_API_KEY")),
             },
-            PammVenue::Baibai => BaibaiFeedBuilder::new(book_config.clone(), rpc_url.to_string())
-                .build()
-                .map_err(|e| Unavailable::BuildFailed(e.to_string()))
-                .map(|feed| {
-                    feeds
-                        .add(venue.to_string(), feed)
-                        .is_ok()
-                }),
+            PammVenue::Baibai => add_built(
+                feeds,
+                venue,
+                BaibaiFeedBuilder::new(book_config.clone(), rpc_url.to_string()).build(),
+            ),
+            PammVenue::Hanji => add_built(
+                feeds,
+                venue,
+                HanjiFeedBuilder::new(book_config.clone(), rpc_url.to_string()).build(),
+            ),
         };
         match added {
             Ok(true) => info!("Added {venue} feed"),
@@ -658,6 +727,8 @@ mod tests {
         assert_eq!(PammVenue::Metric.to_string(), metric::PROTOCOL_SYSTEM);
         assert_eq!(PammVenue::Baibai.cli_name(), "baibai");
         assert_eq!(PammVenue::Baibai.to_string(), baibai::PROTOCOL_SYSTEM);
+        assert_eq!(PammVenue::Hanji.cli_name(), "hanji");
+        assert_eq!(PammVenue::Hanji.to_string(), hanji::PROTOCOL_SYSTEM);
     }
 
     #[tokio::test]
@@ -702,6 +773,8 @@ mod tests {
     async fn a_listed_venue_that_needs_no_credentials_is_added_without_them() {
         let listed = PammSelection::Listed(vec![PammVenue::Baibai]);
         assert_eq!(added(&listed, None).unwrap(), [baibai::PROTOCOL_SYSTEM]);
+        let listed = PammSelection::Listed(vec![PammVenue::Hanji]);
+        assert_eq!(added(&listed, None).unwrap(), [hanji::PROTOCOL_SYSTEM]);
     }
 
     #[tokio::test]
@@ -714,12 +787,14 @@ mod tests {
 
     #[tokio::test]
     async fn a_listed_venue_off_its_chain_fails_the_run() {
-        let listed = PammSelection::Listed(vec![PammVenue::Baibai]);
-        let message = added_on(Chain::Ethereum, &listed, None)
-            .unwrap_err()
-            .to_string();
-        assert!(message.contains("--pamm"), "{message}");
-        assert!(message.contains(baibai::PROTOCOL_SYSTEM), "{message}");
+        for venue in [PammVenue::Baibai, PammVenue::Hanji] {
+            let listed = PammSelection::Listed(vec![venue]);
+            let message = added_on(Chain::Ethereum, &listed, None)
+                .unwrap_err()
+                .to_string();
+            assert!(message.contains("--pamm"), "{message}");
+            assert!(message.contains(&venue.to_string()), "{message}");
+        }
     }
 
     #[tokio::test]
@@ -777,6 +852,29 @@ mod tests {
         venues.sort();
         // Hashflow needs both its user and its key.
         assert_eq!(venues, [bebop::PROTOCOL_SYSTEM, native::PROTOCOL_SYSTEM]);
+    }
+
+    /// Euclid's gateway is public: it runs beside the keyed venues without credentials, and not
+    /// at all with RFQ disabled.
+    #[test]
+    fn the_keyless_venues_run_unless_rfq_is_disabled() {
+        let venues = |selection: RfqSelection| -> Vec<RfqVenue> {
+            selection
+                .venues()
+                .into_iter()
+                .map(|(venue, ..)| venue)
+                .collect()
+        };
+        assert_eq!(venues(RfqSelection::from_cli(false, secrets(&[]))), [RfqVenue::Euclid]);
+        assert_eq!(
+            venues(RfqSelection::from_cli(false, secrets(&[("BEBOP_KEY", "key")]))),
+            [RfqVenue::Bebop, RfqVenue::Euclid]
+        );
+        assert!(venues(RfqSelection::Disabled).is_empty());
+        // With no credentials, the warning still names the variables to set.
+        assert!(RfqSelection::from_cli(false, secrets(&[]))
+            .why_empty()
+            .contains("BEBOP_KEY"));
     }
 
     /// Runs the processor in the current-thread test runtime, which polls none of the spawned

@@ -17,7 +17,7 @@ use tycho_ethereum::BytesCodec;
 use crate::evm::protocol::{
     rocketpool::ETH_ADDRESS,
     safe_math::{safe_add_u256, safe_sub_u256},
-    u256_num::{biguint_to_u256, u256_to_biguint, u256_to_f64},
+    u256_num::{biguint_to_uint, u256_to_biguint, u256_to_f64},
     utils::solidity_math::mul_div,
 };
 
@@ -259,7 +259,7 @@ impl ProtocolSim for RocketpoolState {
         token_in: &Token,
         _token_out: &Token,
     ) -> Result<GetAmountOutResult, SimulationError> {
-        let amount_in = biguint_to_u256(&amount_in);
+        let amount_in = biguint_to_uint(&amount_in)?;
         let is_depositing_eth = RocketpoolState::is_depositing_eth(&token_in.address);
 
         let amount_out = if is_depositing_eth {
@@ -1072,8 +1072,9 @@ mod tests {
         state.deposit_contract_balance = U256::from(50e18);
         state.deposit_assigning_enabled = true;
         state.deposit_assign_maximum = U256::from(90u64);
-        state.megapool_queue_requested_total = U256::from(96e18); // 3 entries
-                                                                  // target = 200e18 * 10% / 1e18 = 20 ETH → shortfall = 20 - 0 = 20
+        // 3 entries
+        state.megapool_queue_requested_total = U256::from(96e18);
+        // target = 200e18 * 10% / 1e18 = 20 ETH → shortfall = 20 - 0 = 20
         state.target_reth_collateral_rate = U256::from(100_000_000_000_000_000u64); // 10%
 
         let res = state
