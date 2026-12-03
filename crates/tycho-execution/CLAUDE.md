@@ -318,6 +318,7 @@ bare address, so no length prefix is needed to find where the fallback starts. T
 | 3 | Curve | `[pool: 20][poolType: 1][i: 1][j: 1]` |
 | 4 | Fluid V1 | `[dex: 20][zero2one: 1]` |
 | 5 | Aerodrome V1 | `[pool: 20]` |
+| 6 | Slipstreams | `[pool: 20]` |
 
 `feeBps` above 30 reverts `TychoFallbackRouter__InvalidUniswapV2Fee`. The fee is per-call here so that one
 protocol byte serves fee-divergent V2 forks; `UniswapV2Executor` takes the same number as a deploy-time immutable and needs one
@@ -328,6 +329,11 @@ one that is today.
 
 Aerodrome V1 is Solidly-style: the pool prices the trade itself through `getAmountOut`, fee and stable curve included,
 so it cannot share byte 0's constant-fee V2 formula and has its own byte.
+
+Slipstreams swaps like Uniswap V3 but always quotes by simulation. Eden's static quoter decodes `slot0()` as Uniswap
+V3's seven words, and Aerodrome Slipstreams, Velodrome Slipstreams and AERO CL pools return six, so byte 1 cannot quote
+them on a chain with a static quoter. `SLIPSTREAMS_FALLBACK_FORKS` maps those three forks to byte 6. Ethereum, Base,
+Arbitrum, Robinhood and Elysium list it.
 
 Byte 1 (Uniswap V3) serves every V3-style fork, not just canonical Uniswap V3. A V3 pool pulls its input through a
 callback whose name it picks itself, and forks rename it (`pancakeV3SwapCallback`, `algebraSwapCallback`). The router
@@ -371,11 +377,9 @@ Constraints:
   address as `fallback_router` under its protocol in `protocol_specific_addresses.json`; the Native entry also needs
   `router_v6`, and the Liquorice entry `settlement_address` and `balance_manager_address`. Liquorice must allow a
   deployed `LiquoriceFallbackRouter` as a solver before it can settle.
-- The pAMM router and executor are deployed on Ethereum (router `0xA4bC389e87011fED8e902166bF421A29Fa6ef633`,
-  executor `0x355d1D7bd40330c235e1132de8D2314b956584c9`) and Base (router
-  `0xd38142E88f3d1011D8258737f257c709Dd0e2204`, executor `0x08f22285d13533d68aA8bE5949536322DB3538De`). They were
-  built before the base-router split, so their verified sources are named `TychoFallbackRouter` and
-  `FallbackExecutor`. A redeploy from `executor_deployments.json` builds `PropAMMFallbackExecutor` at a new address.
+- The pAMM router and executor are deployed on Ethereum (router `0x614c3e943dD8D3B907F99506d1c28a63117d4D11`,
+  executor `0x71990c2e2124e6A50283A2F906B3D2E7B9141804`) and Base (router
+  `0x096905c28C2FE0C78A120dC0B1dE723E678A324C`, executor `0xf4F3Bea9B64A9AC846a95607354B4911255db129`).
 - The contract holds no funds between transactions. A balance that does end up here (Curve rounding dust, a mistaken
   transfer) is claimable by anyone through the permissionless `swap` and is considered lost. A Curve exchange leaves its
   approval in place; the same reasoning covers it, since there is nothing here to take.
@@ -553,12 +557,13 @@ the generic pAMM encoders serve.
 `fallback:{protocol}` is the same liquidity executed through `PropAMMFallbackRouter` (see "protocol
 fallback" above): any pAMM qualifies, and the solver picks the fallback protocol per swap. It
 resolves the same way (family key `fallback`, `FallbackSwapEncoder`, `PropAMMFallbackExecutor`). The fallback protocol —
-one of Uniswap V2/V3/V4, Curve, Fluid V1 or Aerodrome V1 with its pool parameters — travels as JSON in the
+one of Uniswap V2/V3/V4, Curve, Fluid V1, Aerodrome V1 or Slipstreams with its pool parameters — travels as JSON in the
 swap's `user_data` and is required; the pAMM address comes from the component's `pamm_address`
 static attribute. The public `FallbackProtocol` enum (`swap_encoder::FallbackProtocol`) is the
 list other projects import: `from_protocol_system` maps a Tycho protocol name to the variant it
-encodes as (`UNISWAP_V2_FORKS`, `UNISWAP_V3_FORKS` and the Slipstreams deployments resolve to
-their base variant, `vm:curve` to Curve), `supported_on(chain)` says whether the chain's
+encodes as (`UNISWAP_V2_FORKS` and the explicit `UNISWAP_V3_FALLBACK_FORKS` resolve to their
+base variant, `vm:curve` to Curve). A Uniswap V3 fork added for swaps is not a fallback until it is
+added to `UNISWAP_V3_FALLBACK_FORKS`, after a fork test shows Eden's static quoter prices its pools, `supported_on(chain)` says whether the chain's
 `TychoFallbackRouter` runs it, and `user_data_name` is the tag to write. `FallbackSwapData`
 (`swap_encoder::FallbackSwapData`) is public too, one variant per protocol with the pool
 parameters the contract decodes: a solver builds the variant for the pool it picked and
@@ -603,7 +608,7 @@ Base, Robinhood, BSC, Arbitrum, Polygon and Elysium are listed today. On BSC, Pa
 with `fee_bps` 25 and PancakeSwap V3 pools as Uniswap V3, quoted by simulation since BSC has no
 static quoter. On Polygon, QuickSwap V2 pairs encode as Uniswap V2 with `fee_bps` 30, and Uniswap V3
 and Ramses V3 pools are quoted by Eden's static quoter. Elysium has no static quoter either, so its
-Uniswap V3 pools and V3 forks (Kleos, ElysPump, StockiumSwap, AERO CL) are quoted by simulation.
+Uniswap V3 pools and V3 forks (Kleos, ElysPump, StockiumSwap) are quoted by simulation.
 
 `FallbackProtocol` is `#[repr(u8)]`, so the discriminant is the protocol byte, and `strum` derives
 its snake-case variant name as the `user_data` tag, which the `FallbackSwapData` variant of the same

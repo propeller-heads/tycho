@@ -86,27 +86,27 @@
     "pricelevelstream": { "contract": "PropAMMExecutor", "args": [] },
     "fallback": {
       "contract": "PropAMMFallbackExecutor",
-      "args": ["0xA4bC389e87011fED8e902166bF421A29Fa6ef633"]
+      "args": ["0x614c3e943dD8D3B907F99506d1c28a63117d4D11"]
     },
     "fallback:rfq:metric": {
       "contract": "MetricFallbackExecutor",
-      "args": ["0xB5c9a380DC501440F26420CD8015a1586Fd6E9e1"]
+      "args": ["0x0B0c68870bE09E6849263a7925de6D87B59126b5"]
     },
     "fallback:rfq:bebop": {
       "contract": "BebopFallbackExecutor",
-      "args": ["0xE51A1f575671364f295f61F121992788631553a1"]
+      "args": ["0x9597748b778910B7DEBd229bbf07Ddb9AD19F3b5"]
     },
     "fallback:rfq:hashflow": {
       "contract": "HashflowFallbackExecutor",
-      "args": ["0x29D7A3cd3485710585d4f3bee5E43fE28633915F"]
+      "args": ["0xbB80e65C66775a6B0c35dd3A48916DB7d93eBd47"]
     },
     "fallback:rfq:native": {
       "contract": "NativeFallbackExecutor",
-      "args": ["0x5D4FA48eA95dca88E94549bf006B71B4fc956310"]
+      "args": ["0x23e5EF68CF1B6d4a19d7840ad729c8DA42FA012e"]
     },
     "fallback:rfq:liquorice": {
       "contract": "LiquoriceFallbackExecutor",
-      "args": ["0x60C0050d60Ca4ce90EB3E52CaE63F1d547b05d5A"]
+      "args": ["0x97ae425fa0416B9F7910424b52B934eC7b126000"]
     },
     "rfq:metric": {
       "contract": "MetricExecutor",
@@ -178,7 +178,7 @@
     "biconomy": { "contract": "PropAMMExecutor", "args": [] },
     "fallback": {
       "contract": "PropAMMFallbackExecutor",
-      "args": ["0xd38142E88f3d1011D8258737f257c709Dd0e2204"]
+      "args": ["0x096905c28C2FE0C78A120dC0B1dE723E678A324C"]
     },
     "pamm:baibai": {
       "contract": "BaibaiExecutor",
@@ -186,7 +186,7 @@
     },
     "fallback:pamm:baibai": {
       "contract": "BaibaiFallbackExecutor",
-      "args": ["0x3A57167E95a00c31fa86D93aDa39484CaD590Fb4"]
+      "args": ["0x6F3BE0FE10bF732dC7A9640a427489e5D72765b1"]
     },
     "pamm:hanji": { "contract": "HanjiExecutor", "args": [] },
     "pamm:kipseli": {
@@ -195,15 +195,15 @@
     },
     "fallback:rfq:metric": {
       "contract": "MetricFallbackExecutor",
-      "args": ["0x5aF3b30cF847Cd2149C8b39641EfBb13458E9909"]
+      "args": ["0x31121a2FD28aC5038615702B777e65aBD4f4ccd4"]
     },
     "fallback:rfq:bebop": {
       "contract": "BebopFallbackExecutor",
-      "args": ["0x4bB02166188132103fc608402B8993c0c0857708"]
+      "args": ["0xdcDc10e49b6edfe06a4Fa6C05BfBFD1F3C09051c"]
     },
     "fallback:rfq:native": {
       "contract": "NativeFallbackExecutor",
-      "args": ["0xBCBc2cFEd6fB0831deF1d39eB3ED6273f15f18e3"]
+      "args": ["0xC77ae9B4b75921611249b1F2618bd0E1121b1095"]
     },
     "pancakeswap_infinity_cl": {
       "contract": "PancakeswapInfinityExecutor",
@@ -274,11 +274,11 @@
     },
     "fallback:rfq:metric": {
       "contract": "MetricFallbackExecutor",
-      "args": ["0x92Ebf3AC5B8F53faA94471E3D1260D4d7492e4f5"]
+      "args": ["0x2659432fBC665915A7A509200E0ffbfc3603b254"]
     },
     "fallback:rfq:native": {
       "contract": "NativeFallbackExecutor",
-      "args": ["0xcCe5C292fF5e2C5F85Ff33b83D3B74d03c7DF852"]
+      "args": ["0xA172cD587B514C23317d2c1c40e83D140B0D0Fa4"]
     }
   },
   "polygon": {
@@ -407,11 +407,11 @@
     },
     "fallback:rfq:metric": {
       "contract": "MetricFallbackExecutor",
-      "args": ["0x6f37069B1dcd2e33595F1fF711559CfdDe5338E5"]
+      "args": ["0x8fCdc270BC32e76F7ceb093FC93fc03526d60A4B"]
     },
     "fallback:rfq:native": {
       "contract": "NativeFallbackExecutor",
-      "args": ["0x7b200EfFfC1a680aad250a0e5a66692E74386A9E"]
+      "args": ["0xD5Fdb5a9a2824C5b8f99240f7b50DBA5BBB90c74"]
     },
     "rfq:native": {
       "contract": "NativeExecutor",
@@ -479,7 +479,7 @@
     },
     "fallback:rfq:metric": {
       "contract": "MetricFallbackExecutor",
-      "args": ["0xF70E16dcc8f065143C4FDD0a42e29BBfcc96DE17"]
+      "args": ["0x672d389dd0B3CaF19d6Dbf32CC884Bee56DC8eF4"]
     }
   }
 }
