@@ -186,7 +186,8 @@ for any protocol indexed by Tycho.
   fill so a later swap on the same direction continues it (the caller merges swaps on one
   direction into one; the other direction is refused), and refuses to quote
   once its message is one slot old (`quotable_until`, monotonic, never serialized, ignored by
-  `eq`; `without_quote_guard` on the builder turns it off for slow quoters). A message carries one
+  `eq`; `without_quote_guard` on the builder turns it off for slow quoters), and carries the
+  block its message targets (`block_number()`, serialized, compared by `eq`). A message carries one
   flat `books` list — one book per venue and pair, priced in human units as float
   `price`/`cumVolume` levels, with both assets named by address in `token1Address`/`token2Address`
   — so `convert.rs` derives the integer quotes the states serve: `resolve_book_tokens` looks the

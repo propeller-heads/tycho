@@ -407,7 +407,8 @@ impl FreshnessTracker {
                     quotes_0_to_1,
                     quotes_1_to_0,
                     config.gas_cost.clone(),
-                );
+                )
+                .with_block_number(timing.block);
                 if let Some(until) = timing.quotable_until {
                     state = state.with_quotable_until(until);
                 }
@@ -1213,6 +1214,21 @@ mod tests {
         assert!(update
             .states
             .contains_key(&expected_id()));
+    }
+
+    #[test]
+    fn every_state_carries_its_message_block() {
+        let clock = Clock::new();
+        let mut tracker = tracker();
+        for (block, seconds) in [(100, 0), (101, 12)] {
+            let update = tracker
+                .on_price_level_message(
+                    message_at(block, seconds, wbtc_usdc_books()),
+                    clock.at(seconds),
+                )
+                .expect("update expected");
+            assert_eq!(state_of(&update).block_number(), Some(block));
+        }
     }
 
     #[test]
