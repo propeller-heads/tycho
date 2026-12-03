@@ -31,13 +31,17 @@ impl TryFromWithBlock<ComponentWithState, BlockHeader> for DodoAmmV2State {
 
     /// Decodes a `ComponentWithState` into a `DodoAmmV2State`. Errors with a
     /// `InvalidSnapshotError` if the reserve0 or reserve1 attribute or the static fee attribute is
-    /// missing, or holds a value the pair cannot have.
+    /// missing, or holds a value the pair cannot have, or if DODO AMM V2 is not supported on the
+    /// chain.
+    ///
+    /// The chain, which sets the swap gas, is `DecoderContext::chain`, which `TychoStreamDecoder`
+    /// always sets to its own chain; a context without one falls back to the component's chain.
     async fn try_from_with_header(
         snapshot: ComponentWithState,
         _block: BlockHeader,
         _account_balances: &HashMap<Bytes, HashMap<Bytes, Bytes>>,
         _all_tokens: &HashMap<Bytes, Token>,
-        _decoder_context: &DecoderContext,
+        decoder_context: &DecoderContext,
     ) -> Result<Self, Self::Error> {
         let reserve = |name: &str| snapshot_reserve(&snapshot.state.attributes, name);
         let fee = snapshot
@@ -46,7 +50,10 @@ impl TryFromWithBlock<ComponentWithState, BlockHeader> for DodoAmmV2State {
             .get("fee")
             .ok_or_else(|| InvalidSnapshotError::MissingAttribute("fee".to_string()))?;
         let fee_bps = decode_fee(fee).map_err(InvalidSnapshotError::ValueError)?;
-        Self::try_new(reserve("reserve0")?, reserve("reserve1")?, fee_bps)
+        let chain = decoder_context
+            .chain
+            .unwrap_or(snapshot.component.chain);
+        Self::try_new(reserve("reserve0")?, reserve("reserve1")?, fee_bps, chain)
             .map_err(InvalidSnapshotError::ValueError)
     }
 }
@@ -59,14 +66,20 @@ mod tests {
     use rstest::rstest;
     use tycho_client::feed::synchronizer::ComponentWithState;
     use tycho_common::{
-        models::protocol::{ProtocolComponent, ProtocolComponentState},
+        models::{
+            protocol::{ProtocolComponent, ProtocolComponentState},
+            Chain,
+        },
         Bytes,
     };
 
     use super::super::state::DodoAmmV2State;
     use crate::{
         evm::protocol::test_utils::try_decode_snapshot_with_defaults,
-        protocol::errors::InvalidSnapshotError,
+        protocol::{
+            errors::InvalidSnapshotError,
+            models::{DecoderContext, TryFromWithBlock},
+        },
     };
 
     fn snapshot(
@@ -116,7 +129,66 @@ mod tests {
 
         assert_eq!(
             state,
-            DodoAmmV2State::try_new(U112::from(1000), U112::from(2000), exp).unwrap()
+            DodoAmmV2State::try_new(U112::from(1000), U112::from(2000), exp, Chain::Ethereum)
+                .unwrap()
+        );
+    }
+
+    /// Decodes a fee-30 pair on `component_chain` with `context_chain` in the decoder context.
+    async fn decode_on(
+        component_chain: Chain,
+        context_chain: Option<Chain>,
+    ) -> Result<DodoAmmV2State, InvalidSnapshotError> {
+        let mut snapshot = snapshot(reserves(vec![0x03, 0xe8]), fee(vec![0x1e]));
+        snapshot.component.chain = component_chain;
+        let context = match context_chain {
+            Some(chain) => DecoderContext::new().chain(chain),
+            None => DecoderContext::new(),
+        };
+        DodoAmmV2State::try_from_with_header(
+            snapshot,
+            Default::default(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &context,
+        )
+        .await
+    }
+
+    /// The context's chain, which `TychoStreamDecoder` always sets, wins over the component's;
+    /// without one the component's chain is used.
+    #[rstest]
+    #[case::context_chain(Chain::Base, Some(Chain::Polygon), Chain::Polygon)]
+    #[case::component_chain_without_context(Chain::Arbitrum, None, Chain::Arbitrum)]
+    #[tokio::test]
+    async fn test_try_from_takes_the_chain_from_the_context(
+        #[case] component_chain: Chain,
+        #[case] context_chain: Option<Chain>,
+        #[case] expected: Chain,
+    ) {
+        let state = decode_on(component_chain, context_chain)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            state,
+            DodoAmmV2State::try_new(U112::from(1000), U112::from(2000), 30, expected).unwrap()
+        );
+    }
+
+    #[rstest]
+    #[case::from_context(Chain::Base, Some(Chain::Unichain))]
+    #[case::from_component(Chain::Robinhood, None)]
+    #[tokio::test]
+    async fn test_try_from_refuses_unsupported_chain(
+        #[case] component_chain: Chain,
+        #[case] context_chain: Option<Chain>,
+    ) {
+        let result = decode_on(component_chain, context_chain).await;
+
+        assert!(
+            matches!(&result, Err(InvalidSnapshotError::ValueError(e)) if e.contains("not supported on chain")),
+            "{result:?}"
         );
     }
 
@@ -361,17 +433,18 @@ mod tests {
             message(64909392, &snapshots, &json!({}), &json!({}))
         }
 
-        fn fields_of(state: &dyn ProtocolSim) -> (U112, U112, u32) {
+        fn fields_of(state: &dyn ProtocolSim) -> (U112, U112, u32, Chain) {
             let state = state
                 .as_any()
                 .downcast_ref::<DodoAmmV2State>()
                 .expect("a DodoAmmV2State");
-            (state.reserve0(), state.reserve1(), state.fee_bps())
+            (state.reserve0(), state.reserve1(), state.fee_bps(), state.chain())
         }
 
-        fn expected_fields(reserve0: &str, reserve1: &str) -> (U112, U112, u32) {
+        /// The decoder's chain reaches the state, which sets its gas.
+        fn expected_fields(reserve0: &str, reserve1: &str) -> (U112, U112, u32, Chain) {
             let parse = |hex: &str| U112::from_str_radix(&hex[2..], 16).unwrap();
-            (parse(reserve0), parse(reserve1), 5)
+            (parse(reserve0), parse(reserve1), 5, Chain::Base)
         }
 
         /// The swap's block: its `Sync` and the balances it moved.
@@ -522,7 +595,7 @@ mod tests {
 
             assert_eq!(
                 fields_of(update.states[PAIR].as_ref()),
-                (U112::from(1500u32), U112::from(2000u32), 5)
+                (U112::from(1500u32), U112::from(2000u32), 5, Chain::Base)
             );
         }
 

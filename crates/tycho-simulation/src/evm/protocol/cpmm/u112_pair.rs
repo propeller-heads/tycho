@@ -232,7 +232,7 @@ pub trait U112PairState: ProtocolSim + Clone + 'static {
     /// The state's type name, in errors.
     const NAME: &'static str;
     /// The gas `get_amount_out` reports for a swap.
-    const SWAP_GAS: u64;
+    fn swap_gas(&self) -> u64;
 
     /// Reserves of token 0 and token 1.
     fn reserves(&self) -> (U112, U112);
@@ -275,7 +275,7 @@ pub fn get_amount_out<S: U112PairState>(
     }
     Ok(GetAmountOutResult::new(
         u256_to_biguint(amount_out),
-        BigUint::from(S::SWAP_GAS),
+        BigUint::from(state.swap_gas()),
         Box::new(new_state),
     ))
 }

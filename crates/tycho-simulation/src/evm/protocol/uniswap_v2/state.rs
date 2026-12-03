@@ -57,7 +57,10 @@ impl UniswapV2State {
 
 impl U112PairState for UniswapV2State {
     const NAME: &'static str = "UniswapV2State";
-    const SWAP_GAS: u64 = SWAP_BASE_GAS;
+
+    fn swap_gas(&self) -> u64 {
+        SWAP_BASE_GAS
+    }
 
     fn reserves(&self) -> (U112, U112) {
         (self.reserve0, self.reserve1)

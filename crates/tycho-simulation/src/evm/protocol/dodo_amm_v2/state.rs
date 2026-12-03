@@ -5,7 +5,7 @@ use num_bigint::BigUint;
 use serde::{Deserialize, Serialize};
 use tycho_common::{
     dto::ProtocolStateDelta,
-    models::token::Token,
+    models::{token::Token, Chain},
     simulation::{
         errors::{SimulationError, TransitionError},
         protocol_sim::{
@@ -17,7 +17,10 @@ use tycho_common::{
 
 #[cfg(feature = "proptest")]
 use crate::evm::protocol::checkable::generator::{
-    proptest::prelude::{prop_oneof, Strategy},
+    proptest::{
+        prelude::{prop_oneof, Strategy},
+        sample::select,
+    },
     AnyTokens, AnyUint, Case, Domain, DomainExt, StateCases,
 };
 use crate::evm::protocol::{
@@ -29,24 +32,63 @@ use crate::evm::protocol::{
     utils::add_fee_markup,
 };
 
-/// Gas of the router's call into `DodoAmmV2Executor.swap` with the input already at the pair: the
-/// cold executor access, the executor's decoding and CREATE2 check, the pair's `getReserves` (cold
-/// pair) and its `swap`, which sends the output. It leaves out the 21,000 intrinsic transaction
-/// gas and the input transfer, which the gas estimator charges separately (`dodo_amm_v2` is in
-/// `PROTOCOLS_OPTIMIZABLE_TRANSFER_IN`).
+/// Gas of the router's call into `DodoAmmV2Executor.swap` with the input already at the pair, on
+/// each chain DODO AMM V2 is deployed on: the cold executor access, the executor's decoding and
+/// CREATE2 check, the pair's `getReserves` (cold pair) and its `swap`, which sends the output. It
+/// leaves out the 21,000 intrinsic transaction gas and the input transfer, which the gas estimator
+/// charges separately (`dodo_amm_v2` is in `PROTOCOLS_OPTIMIZABLE_TRANSFER_IN`).
 ///
-/// Measured with `debug_traceCall` from the Base TychoRouter at block 65371474, the executor's
-/// runtime code (`DodoAmmV2.runtime.json`) set by state override and the input credited to the
-/// pair's balance slot, on 5 pairs and 7 tokens (WETH, USDC, ZBTC, POLYMARKET, TOSHI, AETX, xAI) in
-/// both directions, with the input token cold or warm and the receiver's output balance zero or
-/// not, gross of the 2,800 lock refund. The cost is highest with a cold input and a receiver at
-/// zero balance: 82,150 to 97,987 for ordinary tokens (USDC -> AETX the most), down to 60,550 to
-/// 80,887 with a warm input or a funded receiver. The constant is that worst ordinary case rounded
-/// up to the next thousand. The xAI output leg (101,279) is left out: its 3,300 above the rest is
-/// xAI's own transfer, which writes a balance for a recipient it has never touched, and a single
-/// such token should not raise every DODO hop's price. Re-measure when the executor's or the
-/// pair's call sequence changes.
-const SWAP_BASE_GAS: u64 = 98_000;
+/// Measured per chain with `debug_traceCall` from a TychoRouter address, the executor's runtime
+/// code (`DodoAmmV2.runtime.json`, its factory and init code hash immutables set to the chain's)
+/// placed by state override, the input credited to the pair's balance slot, the input token cold
+/// and the receiver's output balance zero (the costliest case), gross of the 2,800 lock refund.
+/// Each constant is the chain's worst ordinary-token case rounded up to the next thousand. Tokens
+/// whose own transfer is far costlier than the rest (a phantom-balance, multi-contract or
+/// fee-on-transfer token) are left out, so that a single token does not raise every DODO hop's
+/// price on the chain. Re-measure when the executor's or the pair's call sequence changes, or when
+/// a chain reprices storage access.
+///
+/// Base, block 65371474: 5 pairs, 7 tokens, both directions, cold or warm input and zero or funded
+/// receiver; ordinary tokens 82,150 to 97,987 (USDC -> AETX), xAI's output leg (101,279, a balance
+/// written for a recipient it has never touched) left out.
+const BASE_SWAP_GAS: u64 = 98_000;
+/// Ethereum, block 26549405: 4 pairs, both directions, 82,473 to 94,493 (DODO -> USDT); LINA's legs
+/// (105,425 and 115,897, a proxy token whose state lives in a second contract) left out.
+const ETHEREUM_SWAP_GAS: u64 = 95_000;
+/// Arbitrum, block 529757651: 3 pairs, 91,027 to 100,142 (WETH -> USD₮0); ZQ's output leg
+/// (126,698) left out.
+const ARBITRUM_SWAP_GAS: u64 = 101_000;
+/// BSC, block 137184379: 9 pairs, both directions, 82,347 to 94,640 (USDT -> DRW); the legs of
+/// token 0x46d15a80… (119,342 and 155,150) left out.
+const BSC_SWAP_GAS: u64 = 95_000;
+/// Polygon, block 98395274: 7 pairs, 114,547 to 135,145 (BUSD/amilamini, fee 5). Polygon charges
+/// 5,460 gas for a cold `SLOAD` since block 87218600 (2,100 on the other chains), which puts every
+/// swap above the other chains' figures. The fee-on-transfer "POL" 0x94b95024… and EV charger
+/// 0x883eff2e… legs (up to 160,278) are left out.
+const POLYGON_SWAP_GAS: u64 = 136_000;
+
+/// The gas `get_amount_out` reports for a swap on `chain` (see `BASE_SWAP_GAS` for the method), or
+/// `None` on a chain DODO AMM V2 is not deployed on, where no gas has been measured.
+pub fn swap_gas(chain: Chain) -> Option<u64> {
+    match chain {
+        Chain::Ethereum => Some(ETHEREUM_SWAP_GAS),
+        Chain::Arbitrum => Some(ARBITRUM_SWAP_GAS),
+        Chain::Base => Some(BASE_SWAP_GAS),
+        Chain::Bsc => Some(BSC_SWAP_GAS),
+        Chain::Polygon => Some(POLYGON_SWAP_GAS),
+        Chain::Starknet |
+        Chain::ZkSync |
+        Chain::Unichain |
+        Chain::Plasma |
+        Chain::Robinhood |
+        Chain::Arc |
+        Chain::Elysium |
+        Chain::Custom(_) |
+        // `Chain` is `#[non_exhaustive]`: a chain added later has no measurement until its
+        // explicit arm is added here.
+        _ => None,
+    }
+}
 /// The pair's fee denominator: `feeRate` is in basis points, and `createPair` accepts 0 to 10000.
 const FEE_PRECISION_BPS: u32 = 10_000;
 const FEE_PRECISION: U256 = U256::from_limbs([FEE_PRECISION_BPS as u64, 0, 0, 0]);
@@ -59,6 +101,10 @@ pub struct DodoAmmV2State {
     reserve0: U112,
     reserve1: U112,
     fee_bps: u32,
+    chain: Chain,
+    /// `swap_gas(chain)`, which `try_new` checks exists. Derived, so not serialized.
+    #[serde(skip_serializing)]
+    swap_gas: u64,
 }
 
 /// The serialized fields of a `DodoAmmV2State`, deserialized through `DodoAmmV2State::try_new`.
@@ -67,13 +113,14 @@ struct DodoAmmV2StateData {
     reserve0: U112,
     reserve1: U112,
     fee_bps: u32,
+    chain: Chain,
 }
 
 impl TryFrom<DodoAmmV2StateData> for DodoAmmV2State {
     type Error = String;
 
     fn try_from(data: DodoAmmV2StateData) -> Result<Self, Self::Error> {
-        Self::try_new(data.reserve0, data.reserve1, data.fee_bps)
+        Self::try_new(data.reserve0, data.reserve1, data.fee_bps, data.chain)
     }
 }
 
@@ -85,18 +132,26 @@ impl DodoAmmV2State {
     /// * `reserve0` - Reserve of token 0.
     /// * `reserve1` - Reserve of token 1.
     /// * `fee_bps` - The pair's `feeRate`, in basis points.
+    /// * `chain` - The chain the pair is on, which sets the swap gas (`swap_gas`).
     ///
     /// # Errors
     ///
-    /// When `fee_bps` is above 10000, which no pair can have: `createPair` reverts
-    /// `UniswapV2: FEE_RATE_OVERFLOW`.
-    pub fn try_new(reserve0: U112, reserve1: U112, fee_bps: u32) -> Result<Self, String> {
+    /// When `fee_bps` is above 10000, which no pair can have (`createPair` reverts
+    /// `UniswapV2: FEE_RATE_OVERFLOW`), or when DODO AMM V2 is not deployed on `chain`.
+    pub fn try_new(
+        reserve0: U112,
+        reserve1: U112,
+        fee_bps: u32,
+        chain: Chain,
+    ) -> Result<Self, String> {
         if fee_bps > FEE_PRECISION_BPS {
             return Err(format!(
                 "Fee {fee_bps} bps is above {FEE_PRECISION_BPS}, which no pair can have"
             ));
         }
-        Ok(DodoAmmV2State { reserve0, reserve1, fee_bps })
+        let swap_gas = swap_gas(chain)
+            .ok_or_else(|| format!("DODO AMM V2 is not supported on chain {chain}"))?;
+        Ok(DodoAmmV2State { reserve0, reserve1, fee_bps, chain, swap_gas })
     }
 
     /// Reserve of token 0.
@@ -114,6 +169,11 @@ impl DodoAmmV2State {
         self.fee_bps
     }
 
+    /// The chain the pair is on.
+    pub fn chain(&self) -> Chain {
+        self.chain
+    }
+
     /// Refuses a fee of 10000, at which the pair keeps the whole input and no amount buys
     /// anything.
     fn check_fee_buys(&self) -> Result<(), SimulationError> {
@@ -129,7 +189,10 @@ impl DodoAmmV2State {
 
 impl U112PairState for DodoAmmV2State {
     const NAME: &'static str = "DodoAmmV2State";
-    const SWAP_GAS: u64 = SWAP_BASE_GAS;
+
+    fn swap_gas(&self) -> u64 {
+        self.swap_gas
+    }
 
     fn reserves(&self) -> (U112, U112) {
         (self.reserve0, self.reserve1)
@@ -252,6 +315,12 @@ impl CheckableState for DodoAmmV2State {
         if self.fee_bps > FEE_PRECISION_BPS {
             return Err(format!("Fee {} bps is above {FEE_PRECISION_BPS}", self.fee_bps));
         }
+        if swap_gas(self.chain) != Some(self.swap_gas) {
+            return Err(format!(
+                "Swap gas {} is not the gas measured on chain {}",
+                self.swap_gas, self.chain
+            ));
+        }
         Ok(())
     }
 
@@ -282,16 +351,39 @@ impl Domain for AnyFeeBps {
     }
 }
 
+/// The chains DODO AMM V2 is deployed on. The chain sets only the reported gas, never the maths,
+/// so one chain is the corner.
+#[cfg(feature = "proptest")]
+#[derive(Debug, Clone, Copy)]
+struct AnySupportedChain;
+
+#[cfg(feature = "proptest")]
+impl Domain for AnySupportedChain {
+    type Value = Chain;
+
+    fn corners(&self) -> Vec<Chain> {
+        vec![Chain::Base]
+    }
+
+    fn random(&self) -> impl Strategy<Value = Chain> {
+        select(vec![Chain::Ethereum, Chain::Arbitrum, Chain::Base, Chain::Bsc, Chain::Polygon])
+    }
+}
+
 #[cfg(feature = "proptest")]
 impl StateCases for DodoAmmV2State {
     type Tokens = [Token; 2];
 
-    /// Reserves anywhere in uint112, either of them possibly 0, at any fee a pair can have.
+    /// Reserves anywhere in uint112, either of them possibly 0, at any fee a pair can have, on any
+    /// chain the venue is deployed on.
     fn cases() -> impl Domain<Value = Case<Self, Self::Tokens>> {
-        (AnyUint, AnyUint, AnyFeeBps, AnyTokens).map(|(reserve0, reserve1, fee_bps, tokens)| Case {
-            state: Self { reserve0, reserve1, fee_bps },
-            tokens,
-        })
+        (AnyUint, AnyUint, (AnyFeeBps, AnySupportedChain), AnyTokens).map(
+            |(reserve0, reserve1, (fee_bps, chain), tokens)| Case {
+                state: Self::try_new(reserve0, reserve1, fee_bps, chain)
+                    .expect("the domains hold only fees and chains a pair can have"),
+                tokens,
+            },
+        )
     }
 }
 
@@ -326,7 +418,7 @@ mod tests {
 
     /// A state at fee 30, the fee the fixed expected numbers of several tests are worked at.
     fn fee_30(reserve0: U112, reserve1: U112) -> DodoAmmV2State {
-        DodoAmmV2State::try_new(reserve0, reserve1, 30).unwrap()
+        DodoAmmV2State::try_new(reserve0, reserve1, 30, Chain::Base).unwrap()
     }
 
     fn golden(fee_bps: u32) -> DodoAmmV2State {
@@ -334,6 +426,7 @@ mod tests {
             U112::from_str(GOLDEN_RESERVE0).unwrap(),
             U112::from_str(GOLDEN_RESERVE1).unwrap(),
             fee_bps,
+            Chain::Base,
         )
         .unwrap()
     }
@@ -506,8 +599,13 @@ mod tests {
         #[case] fee_bps: u32,
         #[case] smallest: u32,
     ) {
-        let state = DodoAmmV2State::try_new(U112::from(1_000_000u32), U112::from(1000u32), fee_bps)
-            .unwrap();
+        let state = DodoAmmV2State::try_new(
+            U112::from(1_000_000u32),
+            U112::from(1000u32),
+            fee_bps,
+            Chain::Base,
+        )
+        .unwrap();
 
         let dust = state.get_amount_out(BigUint::from(smallest - 1), &token_0(), &token_1());
         assert!(matches!(dust, Err(SimulationError::InvalidInput(..))), "fee {fee_bps}");
@@ -524,8 +622,8 @@ mod tests {
 
     #[test]
     fn test_try_new_refuses_fee_no_pair_can_have() {
-        assert!(DodoAmmV2State::try_new(U112::ZERO, U112::ZERO, 10_000).is_ok());
-        assert!(DodoAmmV2State::try_new(U112::ZERO, U112::ZERO, 10_001).is_err());
+        assert!(DodoAmmV2State::try_new(U112::ZERO, U112::ZERO, 10_000, Chain::Base).is_ok());
+        assert!(DodoAmmV2State::try_new(U112::ZERO, U112::ZERO, 10_001, Chain::Base).is_err());
     }
 
     #[test]
@@ -552,9 +650,101 @@ mod tests {
     #[case::fee_10001(10_001, false)]
     fn test_check_valid_refuses_fee_above_10000(#[case] fee_bps: u32, #[case] valid: bool) {
         // Built field by field: `try_new` refuses the fee `check_valid` must catch.
-        let state = DodoAmmV2State { reserve0: U112::ONE, reserve1: U112::ONE, fee_bps };
+        let state = DodoAmmV2State {
+            reserve0: U112::ONE,
+            reserve1: U112::ONE,
+            fee_bps,
+            chain: Chain::Base,
+            swap_gas: BASE_SWAP_GAS,
+        };
 
         assert_eq!(state.check_valid().is_ok(), valid);
+    }
+
+    #[test]
+    fn test_check_valid_refuses_gas_not_measured_on_the_chain() {
+        // Built field by field: `try_new` always derives the gas from the chain.
+        let state = DodoAmmV2State {
+            reserve0: U112::ONE,
+            reserve1: U112::ONE,
+            fee_bps: 30,
+            chain: Chain::Polygon,
+            swap_gas: BASE_SWAP_GAS,
+        };
+
+        assert!(state.check_valid().is_err());
+    }
+
+    /// Each chain's measured figure (see the constants' docs) is what `get_amount_out` reports.
+    #[rstest]
+    #[case::ethereum(Chain::Ethereum, 95_000)]
+    #[case::arbitrum(Chain::Arbitrum, 101_000)]
+    #[case::base(Chain::Base, 98_000)]
+    #[case::bsc(Chain::Bsc, 95_000)]
+    #[case::polygon(Chain::Polygon, 136_000)]
+    fn test_get_amount_out_reports_the_chain_gas(#[case] chain: Chain, #[case] gas: u32) {
+        let state = DodoAmmV2State::try_new(
+            U112::from_str(GOLDEN_RESERVE0).unwrap(),
+            U112::from_str(GOLDEN_RESERVE1).unwrap(),
+            5,
+            chain,
+        )
+        .unwrap();
+
+        let out = state
+            .get_amount_out(big("1000000000000000000"), &token_0(), &token_1())
+            .unwrap();
+
+        assert_eq!(state.chain(), chain);
+        assert_eq!(out.gas, BigUint::from(gas));
+        assert_eq!(
+            out.amount,
+            golden(5)
+                .get_amount_out(big("1000000000000000000"), &token_0(), &token_1())
+                .unwrap()
+                .amount,
+            "the chain changes the gas only"
+        );
+    }
+
+    /// Chains without a DODO AMM V2 deployment have no measured gas, so no state.
+    #[rstest]
+    #[case::starknet(Chain::Starknet)]
+    #[case::zksync(Chain::ZkSync)]
+    #[case::unichain(Chain::Unichain)]
+    #[case::plasma(Chain::Plasma)]
+    #[case::robinhood(Chain::Robinhood)]
+    #[case::arc(Chain::Arc)]
+    #[case::elysium(Chain::Elysium)]
+    fn test_try_new_refuses_unsupported_chain(#[case] chain: Chain) {
+        let result = DodoAmmV2State::try_new(U112::ONE, U112::ONE, 30, chain);
+
+        assert!(
+            result
+                .as_ref()
+                .is_err_and(|e| e.contains("not supported on chain")),
+            "{result:?}"
+        );
+        assert_eq!(swap_gas(chain), None);
+    }
+
+    #[test]
+    fn test_deserialize_derives_the_gas_from_the_chain() {
+        let state: Box<dyn ProtocolSim> = Box::new(golden(30));
+        let mut json = serde_json::to_value(&state).unwrap();
+        assert!(json["state"].get("swap_gas").is_none(), "{json}");
+
+        json["state"]["chain"] = serde_json::json!("polygon");
+        let polygon: Box<dyn ProtocolSim> = serde_json::from_value(json.clone()).unwrap();
+        let polygon = polygon
+            .as_any()
+            .downcast_ref::<DodoAmmV2State>()
+            .unwrap();
+        assert_eq!(polygon.chain(), Chain::Polygon);
+        assert_eq!(polygon.swap_gas, POLYGON_SWAP_GAS);
+
+        json["state"]["chain"] = serde_json::json!("unichain");
+        assert!(serde_json::from_value::<Box<dyn ProtocolSim>>(json).is_err());
     }
 
     #[test]
@@ -626,7 +816,8 @@ mod tests {
     #[test]
     fn test_delta_transition() {
         let mut state =
-            DodoAmmV2State::try_new(U112::from(1000u32), U112::from(1000u32), 5).unwrap();
+            DodoAmmV2State::try_new(U112::from(1000u32), U112::from(1000u32), 5, Chain::Base)
+                .unwrap();
 
         // The decoder adds the block number and timestamp to every delta; they are ignored.
         let res = state.delta_transition(
@@ -643,14 +834,16 @@ mod tests {
         assert!(res.is_ok());
         assert_eq!(
             state,
-            DodoAmmV2State::try_new(U112::from(1500u32), U112::from(2000u32), 5).unwrap()
+            DodoAmmV2State::try_new(U112::from(1500u32), U112::from(2000u32), 5, Chain::Base)
+                .unwrap()
         );
     }
 
     #[test]
     fn test_delta_transition_without_reserves_changes_nothing() {
         let mut state =
-            DodoAmmV2State::try_new(U112::from(1000u32), U112::from(1000u32), 5).unwrap();
+            DodoAmmV2State::try_new(U112::from(1000u32), U112::from(1000u32), 5, Chain::Base)
+                .unwrap();
         let before = state.clone();
 
         let res = state.delta_transition(
@@ -668,7 +861,8 @@ mod tests {
     #[case::only_reserve1("reserve1", "reserve0")]
     fn test_delta_transition_with_one_reserve_errors(#[case] present: &str, #[case] missing: &str) {
         let mut state =
-            DodoAmmV2State::try_new(U112::from(1000u32), U112::from(1000u32), 5).unwrap();
+            DodoAmmV2State::try_new(U112::from(1000u32), U112::from(1000u32), 5, Chain::Base)
+                .unwrap();
 
         let res = state.delta_transition(
             delta(&[(present, 1500)]),
@@ -682,7 +876,8 @@ mod tests {
     #[test]
     fn test_delta_transition_refuses_reserve_past_uint112() {
         let mut state =
-            DodoAmmV2State::try_new(U112::from(1000u32), U112::from(1000u32), 5).unwrap();
+            DodoAmmV2State::try_new(U112::from(1000u32), U112::from(1000u32), 5, Chain::Base)
+                .unwrap();
         let mut too_wide = delta(&[("reserve1", 1)]);
         too_wide
             .updated_attributes
@@ -760,19 +955,24 @@ mod tests {
     fn test_swap_to_price_uses_the_pair_fee() {
         let target_price = Price::new(BigUint::from(2u32), BigUint::from(5u32));
         let query = |fee_bps| {
-            DodoAmmV2State::try_new(U112::from(2_000_000u32), U112::from(1_000_000u32), fee_bps)
-                .unwrap()
-                .query_pool_swap(&QueryPoolSwapParams::new(
-                    token_0(),
-                    token_1(),
-                    SwapConstraint::PoolTargetPrice {
-                        target: target_price.clone(),
-                        tolerance: 0f64,
-                        min_amount_in: None,
-                        max_amount_in: None,
-                    },
-                ))
-                .unwrap()
+            DodoAmmV2State::try_new(
+                U112::from(2_000_000u32),
+                U112::from(1_000_000u32),
+                fee_bps,
+                Chain::Base,
+            )
+            .unwrap()
+            .query_pool_swap(&QueryPoolSwapParams::new(
+                token_0(),
+                token_1(),
+                SwapConstraint::PoolTargetPrice {
+                    target: target_price.clone(),
+                    tolerance: 0f64,
+                    min_amount_in: None,
+                    max_amount_in: None,
+                },
+            ))
+            .unwrap()
         };
 
         // The target is a price after the fee, and a lower fee starts the pair's price after it
@@ -806,9 +1006,13 @@ mod tests {
     #[case::fee_30(30)]
     #[case::fee_1000(1000)]
     fn test_swap_to_price_at_spot_price_is_zero(#[case] fee_bps: u32) {
-        let state =
-            DodoAmmV2State::try_new(U112::from(2_000_000u32), U112::from(1_000_000u32), fee_bps)
-                .unwrap();
+        let state = DodoAmmV2State::try_new(
+            U112::from(2_000_000u32),
+            U112::from(1_000_000u32),
+            fee_bps,
+            Chain::Base,
+        )
+        .unwrap();
         // The marginal price after the fee: (10000 - f) * reserve_out / (10000 * reserve_in).
         let spot_price_num = U256::from(1_000_000u32) * U256::from(10_000 - fee_bps);
         let spot_price_den = U256::from(2_000_000u32) * FEE_PRECISION;
