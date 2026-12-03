@@ -375,7 +375,7 @@ contract HanjiFallbackRouterTest is FallbackRouterAssertions, TestUtils {
                 true,
                 false,
                 true,
-                block.timestamp + 1
+                vm.getBlockTimestamp() + 1
             );
         } else {
             IHanjiOrderbook(leg.orderbook)
@@ -385,7 +385,7 @@ contract HanjiFallbackRouterTest is FallbackRouterAssertions, TestUtils {
                 MAX_PRICE,
                 type(uint128).max,
                 true,
-                block.timestamp + 1
+                vm.getBlockTimestamp() + 1
             );
         }
         fill.spent = inBefore - _balance(leg.tokenIn, taker, nativeIn);
