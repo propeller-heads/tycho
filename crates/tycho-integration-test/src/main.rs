@@ -2310,14 +2310,16 @@ const STALE_UPDATE_SELECTOR: &str = "666a2814";
 /// feed.
 const FEED_STALLED_SELECTOR: &str = "9a0423af";
 
-/// Venue-specific errors that wrap the registry's `StaleUpdate()`, by the venue that raises each:
-/// its name and its selector.
-const WRAPPED_STALE_UPDATE_ERRORS: &[(&str, &str, &str)] = &[
+/// Venue-specific freshness errors, by the venue that raises each: its name and its selector.
+const VENUE_FRESHNESS_ERRORS: &[(&str, &str, &str)] = &[
     // Stelaxis's oracle reverts `StaleBook()` when the registry reverts `StaleUpdate()`.
     ("stelaxis", "StaleBook", "9c3d724b"),
-    // The venue without a public name reverts `Inactive()` when its `isActive` check finds the
-    // registry's lane stale.
-    ("0xc72f21e158b62658fdcb745d786a43a205030f3c", "Inactive", "2e8acb0d"),
+    // Jolt reverts `Inactive()` when its `isActive` check finds the registry's lane stale.
+    ("jolt", "Inactive", "2e8acb0d"),
+    // Wilbrr reverts `InactivePair(address,address)` in any block its executor has not posted
+    // the pair's levels in: each update records its block number and `isActive` holds for that
+    // block only.
+    ("wilbrr", "InactivePair", "b830c139"),
 ];
 
 /// The bare venue name of a pAMM component, or `None` for any other protocol system.
@@ -2403,8 +2405,8 @@ fn is_stale_quote(pamm: &str, reason: &str, simulated_with_overrides: bool) -> b
 }
 
 /// Returns whether a revert reason is the freshness guard of `pamm`: `StaleUpdate()` for every
-/// pAMM, `FeedStalled()` for Metric, and the venue's own wrapper of `StaleUpdate()` (see
-/// [`WRAPPED_STALE_UPDATE_ERRORS`]).
+/// pAMM, `FeedStalled()` for Metric, and the venue's own freshness error (see
+/// [`VENUE_FRESHNESS_ERRORS`]).
 ///
 /// Selectors are matched without a `0x` prefix, because a wrapped error carries the inner
 /// selector as ABI-encoded bytes.
@@ -2417,7 +2419,7 @@ fn is_oracle_stale_revert(pamm: &str, reason: &str) -> bool {
     {
         return true;
     }
-    for (venue, name, selector) in WRAPPED_STALE_UPDATE_ERRORS {
+    for (venue, name, selector) in VENUE_FRESHNESS_ERRORS {
         if pamm == *venue && (reason.contains(name) || reason.contains(selector)) {
             return true;
         }
@@ -2605,9 +2607,12 @@ mod tests {
     #[case::feed_stalled_name("metric", "execution reverted: FeedStalled()")]
     #[case::stale_book_bare_selector("stelaxis", "execution reverted: 0x9c3d724b")]
     #[case::stale_book_name("stelaxis", "execution reverted: StaleBook()")]
-    #[case::inactive_bare_selector(
-        "0xc72f21e158b62658fdcb745d786a43a205030f3c",
-        "execution reverted: 0x2e8acb0d"
+    #[case::inactive_bare_selector("jolt", "execution reverted: 0x2e8acb0d")]
+    #[case::inactive_pair_bare_selector("wilbrr", "execution reverted: 0xb830c139")]
+    #[case::inactive_pair_name(
+        "wilbrr",
+        "execution reverted: InactivePair(0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48, \
+         0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2)"
     )]
     fn stale_guard_reverts_are_expected(#[case] pamm: &str, #[case] reason: &str) {
         assert!(is_oracle_stale_revert(pamm, reason));
@@ -2620,6 +2625,7 @@ mod tests {
     #[case::feed_stalled_on_non_metric_pamm("fermiswap", "execution reverted: FeedStalled()")]
     #[case::stale_book_on_another_pamm("goliath", "execution reverted: 0x9c3d724b")]
     #[case::inactive_on_another_pamm("stelaxis", "execution reverted: Inactive()")]
+    #[case::inactive_pair_on_another_pamm("jolt", "0xb830c139")]
     fn other_reverts_stay_real_failures(#[case] pamm: &str, #[case] reason: &str) {
         assert!(!is_oracle_stale_revert(pamm, reason));
     }

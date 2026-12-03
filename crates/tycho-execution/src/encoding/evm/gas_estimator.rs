@@ -153,6 +153,8 @@ fn fallback_quote_gas(swap: &Swap) -> u64 {
         Some(FallbackProtocol::FluidV1) => 36_000,
         // 27.1k in executed quotes on Base, about 26k for 0.01 tBTC on a Base fork.
         Some(FallbackProtocol::AerodromeV1) => 27_000,
+        // Simulated, 247k to 249k on a Base fork.
+        Some(FallbackProtocol::Slipstreams) => 250_000,
         Some(FallbackProtocol::UniswapV3) | None => FALLBACK_SIMULATED_QUOTE_GAS,
     }
 }
@@ -628,6 +630,10 @@ mod tests {
     #[case::aerodrome_v1(
         FallbackSwapData::AerodromeV1 { pool: Bytes::from(vec![0x0au8; 20]) },
         27_000
+    )]
+    #[case::slipstreams(
+        FallbackSwapData::Slipstreams { pool: Bytes::from(vec![0x0au8; 20]) },
+        250_000
     )]
     fn test_fallback_quote_gas_by_protocol(
         #[case] fallback: FallbackSwapData,
