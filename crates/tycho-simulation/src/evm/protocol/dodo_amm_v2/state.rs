@@ -3,7 +3,6 @@ use std::{any::Any, collections::HashMap};
 use alloy::primitives::{aliases::U112, U256};
 use num_bigint::BigUint;
 use num_traits::Zero;
-use ruint::UintTryFrom;
 use serde::{Deserialize, Serialize};
 use tycho_common::{
     dto::ProtocolStateDelta,
@@ -25,32 +24,60 @@ use crate::evm::protocol::checkable::generator::{
 };
 use crate::evm::protocol::{
     checkable::{CheckableState, LimitKind},
-    cpmm::protocol::{
-        cpmm_fee, cpmm_get_amount_out, cpmm_spot_price, cpmm_swap_to_price,
-        cpmm_swap_to_price_u256, ProtocolFee,
+    cpmm::{
+        protocol::{cpmm_fee, cpmm_spot_price, cpmm_swap_to_price, ProtocolFee},
+        u112_pair::{self, decode_reserve},
     },
     u256_num::{biguint_to_uint, u256_to_biguint},
     utils::add_fee_markup,
 };
 
-/// Gas of one swap on the pair, the larger of the two directions: 106,338 (1→0) plus 5%, rounded
-/// up to the next hundred. Measured from the `swap` frame gas of the 25 latest empty-data swaps
-/// per direction on Base up to block 65314935, plus the pair's account access (the 0→1 maximum
-/// is 76,699, 80,600 with the margin). The executor calls `getReserves` first, so the pair is warm
-/// by the swap, as in most of the measured swaps. Re-measure if the executor's call sequence
-/// changes.
-const SWAP_BASE_GAS: u64 = 111_700;
+/// Gas of the router's call into `DodoAmmV2Executor.swap` with the input already at the pair: the
+/// cold executor access, the executor's decoding and CREATE2 check, the pair's `getReserves` (cold
+/// pair) and its `swap`, which sends the output. It leaves out the 21,000 intrinsic transaction
+/// gas and the input transfer, which the gas estimator charges separately (`dodo_amm_v2` is in
+/// `PROTOCOLS_OPTIMIZABLE_TRANSFER_IN`).
+///
+/// Measured with `debug_traceCall` from the Base TychoRouter at block 65371474, the executor's
+/// runtime code (`DodoAmmV2.runtime.json`) set by state override and the input credited to the
+/// pair's balance slot, on 5 pairs and 7 tokens (WETH, USDC, ZBTC, POLYMARKET, TOSHI, AETX, xAI) in
+/// both directions, with the input token cold or warm and the receiver's output balance zero or
+/// not, gross of the 2,800 lock refund. The cost is highest with a cold input and a receiver at
+/// zero balance: 82,150 to 97,987 for ordinary tokens (USDC -> AETX the most), down to 60,550 to
+/// 80,887 with a warm input or a funded receiver. The constant is that worst ordinary case rounded
+/// up to the next thousand. The xAI output leg (101,279) is left out: its 3,300 above the rest is
+/// xAI's own transfer, which writes a balance for a recipient it has never touched, and a single
+/// such token should not raise every DODO hop's price. Re-measure when the executor's or the
+/// pair's call sequence changes.
+const SWAP_BASE_GAS: u64 = 98_000;
 /// The pair's fee denominator: `feeRate` is in basis points, and `createPair` accepts 0 to 10000.
-pub const FEE_PRECISION_BPS: u32 = 10_000;
+pub(super) const FEE_PRECISION_BPS: u32 = 10_000;
 const FEE_PRECISION: U256 = U256::from_limbs([FEE_PRECISION_BPS as u64, 0, 0, 0]);
 
 /// A DODO AMM V2 pair: a Uniswap V2 pair whose fee is set per pair at creation (`feeRate`, in basis
 /// points) rather than fixed at 30.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "DodoAmmV2StateData")]
 pub struct DodoAmmV2State {
     reserve0: U112,
     reserve1: U112,
     fee_bps: u32,
+}
+
+/// The serialized fields of a `DodoAmmV2State`, deserialized through `DodoAmmV2State::try_new`.
+#[derive(Deserialize)]
+struct DodoAmmV2StateData {
+    reserve0: U112,
+    reserve1: U112,
+    fee_bps: u32,
+}
+
+impl TryFrom<DodoAmmV2StateData> for DodoAmmV2State {
+    type Error = String;
+
+    fn try_from(data: DodoAmmV2StateData) -> Result<Self, Self::Error> {
+        Self::try_new(data.reserve0, data.reserve1, data.fee_bps)
+    }
 }
 
 impl DodoAmmV2State {
@@ -66,7 +93,7 @@ impl DodoAmmV2State {
     ///
     /// When `fee_bps` is above 10000, which no pair can have: `createPair` reverts
     /// `UniswapV2: FEE_RATE_OVERFLOW`.
-    pub fn new(reserve0: U112, reserve1: U112, fee_bps: u32) -> Result<Self, String> {
+    pub fn try_new(reserve0: U112, reserve1: U112, fee_bps: u32) -> Result<Self, String> {
         if fee_bps > FEE_PRECISION_BPS {
             return Err(format!(
                 "Fee {fee_bps} bps is above {FEE_PRECISION_BPS}, which no pair can have"
@@ -98,33 +125,11 @@ impl DodoAmmV2State {
         }
     }
 
-    /// The share of the input the pair prices, `(10000 - feeRate) / 10000`. `new` keeps the fee at
-    /// most 10000; a deserialized state above it saturates to a pair that keeps the whole input.
+    /// The share of the input the pair prices, `(10000 - feeRate) / 10000`. `try_new` keeps the
+    /// fee at most 10000.
     fn protocol_fee(&self) -> ProtocolFee {
-        ProtocolFee::new(U256::from(FEE_PRECISION_BPS.saturating_sub(self.fee_bps)), FEE_PRECISION)
+        ProtocolFee::new(U256::from(FEE_PRECISION_BPS - self.fee_bps), FEE_PRECISION)
     }
-
-    /// What the pair pays for `amount_in`, after its fee.
-    fn amount_out(
-        &self,
-        amount_in: U256,
-        reserve_in: U256,
-        reserve_out: U256,
-    ) -> Result<U256, SimulationError> {
-        cpmm_get_amount_out(amount_in, reserve_in, reserve_out, self.protocol_fee())
-    }
-}
-
-/// Reads a reserve attribute, refusing one wider than the pair's `uint112`. The package writes
-/// it as `BigInt::to_signed_bytes_be`, which prefixes a zero sign byte to a reserve whose top
-/// bit is set, so leading zeros are skipped.
-pub(super) fn decode_reserve(name: &str, value: &Bytes) -> Result<U112, String> {
-    let magnitude = &value[value
-        .iter()
-        .take_while(|byte| **byte == 0)
-        .count()..];
-    U112::try_from_be_slice(magnitude)
-        .ok_or_else(|| format!("{name} {value} does not fit the pair's uint112 reserve"))
 }
 
 #[typetag::serde]
@@ -155,39 +160,8 @@ impl ProtocolSim for DodoAmmV2State {
         let amount_in: U112 = biguint_to_uint(&amount_in)?;
         let zero2one = token_in.address < token_out.address;
         let (reserve_in, reserve_out) = self.reserves(zero2one);
-        let new_reserve_in = reserve_in
-            .checked_add(amount_in)
-            .ok_or_else(|| {
-                SimulationError::InvalidInput(
-                    format!(
-                        "Amount in {amount_in} takes reserve {reserve_in} past uint112, where \
-                         the pair reverts"
-                    ),
-                    None,
-                )
-            })?;
-        let amount_out = self.amount_out(
-            U256::from(amount_in),
-            U256::from(reserve_in),
-            U256::from(reserve_out),
-        )?;
-        if amount_out.is_zero() {
-            // The pair's swap requires a non-zero output: 'UniswapV2: INSUFFICIENT_OUTPUT_AMOUNT'.
-            return Err(SimulationError::InvalidInput(
-                format!("Amount in {amount_in} is too small to buy any output"),
-                None,
-            ));
-        }
-        // The constant-product output is below `reserve_out`, so it fits and the subtraction
-        // cannot underflow.
-        let new_reserve_out = U112::uint_try_from(amount_out)
-            .ok()
-            .and_then(|amount_out| reserve_out.checked_sub(amount_out))
-            .ok_or_else(|| {
-                SimulationError::FatalError(format!(
-                    "Amount out {amount_out} exceeds reserve {reserve_out}"
-                ))
-            })?;
+        let (amount_out, new_reserve_in, new_reserve_out) =
+            u112_pair::swap(amount_in, reserve_in, reserve_out, self.protocol_fee())?;
         let mut new_state = self.clone();
         if zero2one {
             new_state.reserve0 = new_reserve_in;
@@ -208,24 +182,8 @@ impl ProtocolSim for DodoAmmV2State {
         sell_token: Bytes,
         buy_token: Bytes,
     ) -> Result<(BigUint, BigUint), SimulationError> {
-        // The pair takes any input until the input reserve would pass uint112, so the limit is the
-        // room left below it. A limit that buys no output is zero: output grows with input, so no
-        // smaller amount buys any either.
         let (reserve_in, reserve_out) = self.reserves(sell_token < buy_token);
-        // FIXME: the pair checks its token balances against uint112, not its reserves, so tokens
-        // sent to it without a `sync` take up part of this room. The state holds only the reserves
-        // (the package indexes `Sync` events), so with such an excess the limit is too high by it,
-        // and `get_amount_out` accepts amounts the pair refuses with `UniswapV2: OVERFLOW`.
-        let room = U112::MAX - reserve_in;
-        if reserve_in.is_zero() || reserve_out.is_zero() || room.is_zero() {
-            return Ok((BigUint::ZERO, BigUint::ZERO));
-        }
-        let room = U256::from(room);
-        let max_out = self.amount_out(room, U256::from(reserve_in), U256::from(reserve_out))?;
-        if max_out.is_zero() {
-            return Ok((BigUint::ZERO, BigUint::ZERO));
-        }
-        Ok((u256_to_biguint(room), u256_to_biguint(max_out)))
+        u112_pair::limits(reserve_in, reserve_out, self.protocol_fee())
     }
 
     fn delta_transition(
@@ -297,27 +255,13 @@ impl ProtocolSim for DodoAmmV2State {
         target_den: U256Limbs,
     ) -> Result<Option<(U256Limbs, U256Limbs)>, SimulationError> {
         let (reserve_in, reserve_out) = self.reserves(token_in.address < token_out.address);
-        let (reserve_in, reserve_out) = (U256::from(reserve_in), U256::from(reserve_out));
-        let fee = self.protocol_fee();
-        let Some(amount_in) = cpmm_swap_to_price_u256(
+        u112_pair::supply_to_price(
             reserve_in,
             reserve_out,
-            U256::from_limbs(target_num),
-            U256::from_limbs(target_den),
-            fee,
-        )?
-        else {
-            return Ok(None);
-        };
-        // The pair reverts when the new reserve passes uint112, so that target is unreachable.
-        if reserve_in + amount_in > U256::from(U112::MAX) {
-            return Ok(None);
-        }
-        let amount_out = cpmm_get_amount_out(amount_in, reserve_in, reserve_out, fee)?;
-        if amount_out.is_zero() {
-            return Ok(None);
-        }
-        Ok(Some((*amount_in.as_limbs(), *amount_out.as_limbs())))
+            target_num,
+            target_den,
+            self.protocol_fee(),
+        )
     }
 
     fn clone_box(&self) -> Box<dyn ProtocolSim> {
@@ -346,7 +290,8 @@ impl CheckableState for DodoAmmV2State {
         LimitKind::Hard
     }
 
-    /// Valid when the fee is one `createPair` accepts. Any reserves are: `sync` writes the pair's
+    /// Valid when the fee is one `createPair` accepts, which `try_new` and deserialization
+    /// enforce. Any reserves are: `sync` writes the pair's
     /// token balances into its reserves whenever both fit `uint112`, and before the first mint
     /// anyone can send the pair any amounts and call it.
     fn check_valid(&self) -> Result<(), String> {
@@ -357,29 +302,11 @@ impl CheckableState for DodoAmmV2State {
     }
 
     /// The smallest input that buys any output, and one unit around it, where quoting turns from
-    /// an error into a quote of 1. For an input `a`, reserves `R_in` and `R_out`, and the fee
-    /// `F / P` (`(10000 - feeRate) / 10000`), the pair pays `floor(F a R_out / (P R_in + F a))`.
-    /// That is at least 1 exactly when `F a (R_out - 1) >= P R_in`, so with `R_out <= 1`, or
-    /// `F = 0` (a fee of 10000), no input buys any output.
+    /// an error into a quote of 1 (see `u112_pair::smallest_amounts`). At a fee of 10000 no input
+    /// buys any output.
     fn amounts(&self, sell_token: &Bytes, buy_token: &Bytes) -> Vec<BigUint> {
         let (reserve_in, reserve_out) = self.reserves(sell_token < buy_token);
-        let (reserve_in, reserve_out) = (U256::from(reserve_in), U256::from(reserve_out));
-        let fee = self.protocol_fee();
-        if reserve_out <= U256::ONE || fee.numerator.is_zero() {
-            return Vec::new();
-        }
-        // Both products fit a `U256`: the reserves are `uint112`, and `F` and `P` are at most
-        // `10000`, below `2^14`.
-        let smallest =
-            (reserve_in * fee.precision).div_ceil((reserve_out - U256::ONE) * fee.numerator);
-        let mut amounts = vec![smallest + U256::ONE, smallest];
-        if !smallest.is_zero() {
-            amounts.push(smallest - U256::ONE);
-        }
-        amounts
-            .into_iter()
-            .map(u256_to_biguint)
-            .collect()
+        u112_pair::smallest_amounts(reserve_in, reserve_out, self.protocol_fee())
     }
 }
 
@@ -444,13 +371,13 @@ mod tests {
     const GOLDEN_RESERVE0: &str = "7539105581721969097570";
     const GOLDEN_RESERVE1: &str = "3032232526433641449284424267";
 
-    /// A state at the fee uniswap_v2 has, so the tests copied from it keep their numbers.
+    /// A state at fee 30, the fee the fixed expected numbers of several tests are worked at.
     fn fee_30(reserve0: U112, reserve1: U112) -> DodoAmmV2State {
-        DodoAmmV2State::new(reserve0, reserve1, 30).unwrap()
+        DodoAmmV2State::try_new(reserve0, reserve1, 30).unwrap()
     }
 
     fn golden(fee_bps: u32) -> DodoAmmV2State {
-        DodoAmmV2State::new(
+        DodoAmmV2State::try_new(
             U112::from_str(GOLDEN_RESERVE0).unwrap(),
             U112::from_str(GOLDEN_RESERVE1).unwrap(),
             fee_bps,
@@ -549,7 +476,7 @@ mod tests {
         assert_eq!(out_1.amount, big(exp_one_for_zero));
         assert_eq!(out_0.amount, formula(&in_0, state.reserve0, state.reserve1, fee_bps));
         assert_eq!(out_1.amount, formula(&in_1, state.reserve1, state.reserve0, fee_bps));
-        assert_eq!(out_0.gas, BigUint::from(111_700u32));
+        assert_eq!(out_0.gas, BigUint::from(98_000u32));
     }
 
     #[test]
@@ -623,8 +550,8 @@ mod tests {
         #[case] fee_bps: u32,
         #[case] smallest: u32,
     ) {
-        let state =
-            DodoAmmV2State::new(U112::from(1_000_000u32), U112::from(1000u32), fee_bps).unwrap();
+        let state = DodoAmmV2State::try_new(U112::from(1_000_000u32), U112::from(1000u32), fee_bps)
+            .unwrap();
 
         let dust = state.get_amount_out(BigUint::from(smallest - 1), &token_0(), &token_1());
         assert!(matches!(dust, Err(SimulationError::InvalidInput(..))), "fee {fee_bps}");
@@ -640,9 +567,38 @@ mod tests {
     }
 
     #[test]
-    fn test_new_refuses_fee_no_pair_can_have() {
-        assert!(DodoAmmV2State::new(U112::ZERO, U112::ZERO, 10_000).is_ok());
-        assert!(DodoAmmV2State::new(U112::ZERO, U112::ZERO, 10_001).is_err());
+    fn test_try_new_refuses_fee_no_pair_can_have() {
+        assert!(DodoAmmV2State::try_new(U112::ZERO, U112::ZERO, 10_000).is_ok());
+        assert!(DodoAmmV2State::try_new(U112::ZERO, U112::ZERO, 10_001).is_err());
+    }
+
+    #[test]
+    fn test_deserialize_checks_the_fee() {
+        let state: Box<dyn ProtocolSim> = Box::new(golden(10_000));
+        let mut json = serde_json::to_value(&state).unwrap();
+        let round_trip: Box<dyn ProtocolSim> = serde_json::from_value(json.clone()).unwrap();
+        assert!(round_trip.eq(state.as_ref()));
+
+        assert_eq!(json["protocol"], "DodoAmmV2State");
+        json["state"]["fee_bps"] = serde_json::json!(10_001);
+        let Err(err) = serde_json::from_value::<Box<dyn ProtocolSim>>(json) else {
+            panic!("a fee above 10000 deserialized");
+        };
+        assert!(
+            err.to_string()
+                .contains("Fee 10001 bps is above 10000"),
+            "{err}"
+        );
+    }
+
+    #[rstest]
+    #[case::fee_10000(10_000, true)]
+    #[case::fee_10001(10_001, false)]
+    fn test_check_valid_refuses_fee_above_10000(#[case] fee_bps: u32, #[case] valid: bool) {
+        // Built field by field: `try_new` refuses the fee `check_valid` must catch.
+        let state = DodoAmmV2State { reserve0: U112::ONE, reserve1: U112::ONE, fee_bps };
+
+        assert_eq!(state.check_valid().is_ok(), valid);
     }
 
     #[test]
@@ -713,7 +669,8 @@ mod tests {
 
     #[test]
     fn test_delta_transition() {
-        let mut state = DodoAmmV2State::new(U112::from(1000u32), U112::from(1000u32), 5).unwrap();
+        let mut state =
+            DodoAmmV2State::try_new(U112::from(1000u32), U112::from(1000u32), 5).unwrap();
 
         // The decoder adds the block number and timestamp to every delta; they are ignored.
         let res = state.delta_transition(
@@ -730,13 +687,14 @@ mod tests {
         assert!(res.is_ok());
         assert_eq!(
             state,
-            DodoAmmV2State::new(U112::from(1500u32), U112::from(2000u32), 5).unwrap()
+            DodoAmmV2State::try_new(U112::from(1500u32), U112::from(2000u32), 5).unwrap()
         );
     }
 
     #[test]
     fn test_delta_transition_without_reserves_changes_nothing() {
-        let mut state = DodoAmmV2State::new(U112::from(1000u32), U112::from(1000u32), 5).unwrap();
+        let mut state =
+            DodoAmmV2State::try_new(U112::from(1000u32), U112::from(1000u32), 5).unwrap();
         let before = state.clone();
 
         let res = state.delta_transition(
@@ -753,7 +711,8 @@ mod tests {
     #[case::only_reserve0("reserve0", "reserve1")]
     #[case::only_reserve1("reserve1", "reserve0")]
     fn test_delta_transition_with_one_reserve_errors(#[case] present: &str, #[case] missing: &str) {
-        let mut state = DodoAmmV2State::new(U112::from(1000u32), U112::from(1000u32), 5).unwrap();
+        let mut state =
+            DodoAmmV2State::try_new(U112::from(1000u32), U112::from(1000u32), 5).unwrap();
 
         let res = state.delta_transition(
             delta(&[(present, 1500)]),
@@ -766,7 +725,8 @@ mod tests {
 
     #[test]
     fn test_delta_transition_refuses_reserve_past_uint112() {
-        let mut state = DodoAmmV2State::new(U112::from(1000u32), U112::from(1000u32), 5).unwrap();
+        let mut state =
+            DodoAmmV2State::try_new(U112::from(1000u32), U112::from(1000u32), 5).unwrap();
         let mut too_wide = delta(&[("reserve1", 1)]);
         too_wide
             .updated_attributes
@@ -844,7 +804,7 @@ mod tests {
     fn test_swap_to_price_uses_the_pair_fee() {
         let target_price = Price::new(BigUint::from(2u32), BigUint::from(5u32));
         let query = |fee_bps| {
-            DodoAmmV2State::new(U112::from(2_000_000u32), U112::from(1_000_000u32), fee_bps)
+            DodoAmmV2State::try_new(U112::from(2_000_000u32), U112::from(1_000_000u32), fee_bps)
                 .unwrap()
                 .query_pool_swap(&QueryPoolSwapParams::new(
                     token_0(),
@@ -891,7 +851,7 @@ mod tests {
     #[case::fee_1000(1000)]
     fn test_swap_to_price_at_spot_price_is_zero(#[case] fee_bps: u32) {
         let state =
-            DodoAmmV2State::new(U112::from(2_000_000u32), U112::from(1_000_000u32), fee_bps)
+            DodoAmmV2State::try_new(U112::from(2_000_000u32), U112::from(1_000_000u32), fee_bps)
                 .unwrap();
         // The marginal price after the fee: (10000 - f) * reserve_out / (10000 * reserve_in).
         let spot_price_num = U256::from(1_000_000u32) * U256::from(10_000 - fee_bps);
@@ -920,7 +880,7 @@ mod tests {
     #[case::fee_5(5)]
     #[case::fee_30(30)]
     #[case::fee_1000(1000)]
-    fn test_query_supply_to_price_matches_get_amount_out(#[case] fee_bps: u32) {
+    fn test_query_supply_to_price_reaches_the_target(#[case] fee_bps: u32) {
         let state = golden(fee_bps);
         // 80% of the current reserve price, token1 per token0: below the price after even the
         // 10% fee, so reachable at every fee here.
@@ -937,6 +897,17 @@ mod tests {
             .unwrap()
             .unwrap();
 
+        // The input that takes the constant-product price after the fee, (10000 - f) y' /
+        // (10000 x'), to the target: x' = sqrt(x y (10000 - f) target_den / (10000 target_num)),
+        // worked here in BigUint arithmetic.
+        let (x, y) = (
+            u256_to_biguint(U256::from(state.reserve0)),
+            u256_to_biguint(U256::from(state.reserve1)),
+        );
+        let new_x = (&x * &y * BigUint::from(10_000 - fee_bps) * u256_to_biguint(target_den) /
+            (BigUint::from(10_000u32) * u256_to_biguint(target_num)))
+        .sqrt();
+        assert_eq!(u256_to_biguint(U256::from_limbs(amount_in)), new_x - x);
         let quote = state
             .get_amount_out(u256_to_biguint(U256::from_limbs(amount_in)), &token_0(), &token_1())
             .unwrap();

@@ -1,10 +1,11 @@
 use std::collections::HashMap;
 
+use alloy::primitives::aliases::U32;
 use tycho_client::feed::{synchronizer::ComponentWithState, BlockHeader};
 use tycho_common::{models::token::Token, Bytes};
 
 use crate::{
-    evm::protocol::dodo_amm_v2::state::{decode_reserve, DodoAmmV2State, FEE_PRECISION_BPS},
+    evm::protocol::{cpmm::u112_pair::decode_reserve, dodo_amm_v2::state::DodoAmmV2State},
     protocol::{
         errors::InvalidSnapshotError,
         models::{DecoderContext, TryFromWithBlock},
@@ -13,26 +14,22 @@ use crate::{
 
 /// Reads the static `fee` attribute, the pair's `feeRate` in basis points. The package writes it
 /// as `BigInt::to_signed_bytes_be`, which prefixes a zero sign byte to a value whose top bit is
-/// set, so leading zeros are skipped; a set top bit is a negative fee. The pair's own bound is
-/// 10000 (`createPair` reverts above it), whatever the package's filter indexes.
+/// set, so leading zeros are skipped; a set top bit is a negative fee. `DodoAmmV2State::try_new`
+/// checks the pair's own bound, 10000.
 fn decode_fee(value: &Bytes) -> Result<u32, String> {
-    if value.is_empty() || value[0] & 0x80 != 0 {
-        return Err(format!("fee {value} is not a non-negative integer"));
+    let Some(first) = value.first() else {
+        return Err("fee is empty".to_string());
+    };
+    if first & 0x80 != 0 {
+        return Err(format!("fee {value} is negative"));
     }
     let magnitude = &value[value
         .iter()
         .take_while(|byte| **byte == 0)
         .count()..];
-    if magnitude.len() > 4 {
-        return Err(format!("fee {value} is wider than any fee a pair can have"));
-    }
-    let fee_bps = magnitude
-        .iter()
-        .fold(0u32, |fee, byte| (fee << 8) | u32::from(*byte));
-    if fee_bps > FEE_PRECISION_BPS {
-        return Err(format!("fee {fee_bps} bps is above {FEE_PRECISION_BPS}"));
-    }
-    Ok(fee_bps)
+    U32::try_from_be_slice(magnitude)
+        .map(|fee_bps| fee_bps.to::<u32>())
+        .ok_or_else(|| format!("fee {value} is wider than any fee a pair can have"))
 }
 
 impl TryFromWithBlock<ComponentWithState, BlockHeader> for DodoAmmV2State {
@@ -62,7 +59,7 @@ impl TryFromWithBlock<ComponentWithState, BlockHeader> for DodoAmmV2State {
             .get("fee")
             .ok_or_else(|| InvalidSnapshotError::MissingAttribute("fee".to_string()))?;
         let fee_bps = decode_fee(fee).map_err(InvalidSnapshotError::ValueError)?;
-        Self::new(reserve("reserve0")?, reserve("reserve1")?, fee_bps)
+        Self::try_new(reserve("reserve0")?, reserve("reserve1")?, fee_bps)
             .map_err(InvalidSnapshotError::ValueError)
     }
 }
@@ -130,7 +127,10 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(state, DodoAmmV2State::new(U112::from(1000), U112::from(2000), exp).unwrap());
+        assert_eq!(
+            state,
+            DodoAmmV2State::try_new(U112::from(1000), U112::from(2000), exp).unwrap()
+        );
     }
 
     #[rstest]
@@ -365,7 +365,7 @@ mod tests {
                         "contract_ids": [],
                         "static_attributes": { "fee": "0x05" },
                         "change": "Creation",
-                        "creation_tx": "0x2d17bc1bae000000000000000000000000000000000000000000000000000000",
+                        "creation_tx": "0x2d17bc1bae95d17e17ab37a787b2dae1e0dbc27aa567ad8579177ff12f46b2b5",
                         "created_at": "2025-06-01T00:00:00"
                     },
                     "entrypoints": []
@@ -374,7 +374,7 @@ mod tests {
             message(64909392, &snapshots, &json!({}), &json!({}))
         }
 
-        fn reserves_of(state: &dyn ProtocolSim) -> (U112, U112, u32) {
+        fn fields_of(state: &dyn ProtocolSim) -> (U112, U112, u32) {
             let state = state
                 .as_any()
                 .downcast_ref::<DodoAmmV2State>()
@@ -382,7 +382,7 @@ mod tests {
             (state.reserve0(), state.reserve1(), state.fee_bps())
         }
 
-        fn reserves(reserve0: &str, reserve1: &str) -> (U112, U112, u32) {
+        fn expected_fields(reserve0: &str, reserve1: &str) -> (U112, U112, u32) {
             let parse = |hex: &str| U112::from_str_radix(&hex[2..], 16).unwrap();
             (parse(reserve0), parse(reserve1), 5)
         }
@@ -398,8 +398,8 @@ mod tests {
                 .unwrap();
             assert!(update.new_pairs.contains_key(PAIR));
             assert_eq!(
-                reserves_of(update.states[PAIR].as_ref()),
-                reserves(RESERVE0_BEFORE, RESERVE1_BEFORE)
+                fields_of(update.states[PAIR].as_ref()),
+                expected_fields(RESERVE0_BEFORE, RESERVE1_BEFORE)
             );
 
             // 2. A confirmed block with the swap's `Sync` and the balances it moved.
@@ -417,8 +417,8 @@ mod tests {
                 .decode(&swap_block)
                 .await
                 .unwrap();
-            let after = reserves(RESERVE0_AFTER, RESERVE1_AFTER);
-            assert_eq!(reserves_of(update.states[PAIR].as_ref()), after);
+            let after = expected_fields(RESERVE0_AFTER, RESERVE1_AFTER);
+            assert_eq!(fields_of(update.states[PAIR].as_ref()), after);
             assert!(update.removed_pairs.is_empty());
 
             // 3. A confirmed block that changes only balances leaves the reserves.
@@ -432,7 +432,7 @@ mod tests {
                 .decode(&balance_only)
                 .await
                 .unwrap();
-            assert_eq!(reserves_of(update.states[PAIR].as_ref()), after);
+            assert_eq!(fields_of(update.states[PAIR].as_ref()), after);
             assert!(update.removed_pairs.is_empty());
 
             // 4. A pending block with another `Sync` and balances, applied to a clone.
@@ -477,7 +477,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(
-                reserves_of(update.states[PAIR].as_ref()),
+                fields_of(update.states[PAIR].as_ref()),
                 (U112::from(1500u32), U112::from(2000u32), 5)
             );
 
@@ -510,7 +510,7 @@ mod tests {
                 .await
                 .unwrap();
             let state = update.states[PAIR].as_ref();
-            assert_eq!(reserves_of(state), after);
+            assert_eq!(fields_of(state), after);
             let tokens = decoder_tokens();
             assert!(state
                 .get_amount_out(BigUint::from(10u64).pow(18), &tokens[0], &tokens[1])

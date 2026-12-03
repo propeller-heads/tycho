@@ -4,7 +4,7 @@ use tycho_client::feed::{synchronizer::ComponentWithState, BlockHeader};
 use tycho_common::{models::token::Token, Bytes};
 
 use crate::{
-    evm::protocol::uniswap_v2::state::{decode_reserve, UniswapV2State},
+    evm::protocol::{cpmm::u112_pair::decode_reserve, uniswap_v2::state::UniswapV2State},
     protocol::{
         errors::InvalidSnapshotError,
         models::{DecoderContext, TryFromWithBlock},
