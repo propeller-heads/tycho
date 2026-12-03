@@ -288,7 +288,7 @@ impl LimitCheckRecord {
     fn past_limit_unfailed(&self, at_limit_executed: bool) -> Outcome {
         let not_run = || Outcome::NotRun { reason: format!("{} failed", CheckId::LimitsAtLimit) };
         let quoted = !matches!(self.at_limit, AtLimit::QuoteFailed);
-        match limits::past_limit_in_simulation(quoted, self.capped, &self.limits) {
+        match limits::past_limit_in_simulation(quoted, self.capped, self.limits.kind()) {
             PastLimitInSimulation::AtLimitFailed => not_run(),
             PastLimitInSimulation::Capped => Outcome::NotRun {
                 reason: "the limit is at the int128::MAX execution cap, which is not the venue's \
@@ -677,7 +677,7 @@ fn ladder_component(
             );
             let input = execution_input(
                 &swap,
-                amount_in.clone(),
+                amount_in,
                 Quote { amount: amount_out_result.amount, gas: amount_out_result.gas },
             )?;
             part.executions
@@ -752,7 +752,7 @@ fn check_declared_limit(
         },
         &format!("{} -> {}", token_in.symbol, token_out.symbol),
         limit,
-        declared,
+        declared.kind(),
     );
     if let Some(rejection) = &checked.past_limit_rejection {
         info!(
@@ -1312,7 +1312,8 @@ mod tests {
             Bytes::default(),
             Default::default(),
         );
-        let reserve = alloy::primitives::U256::from(10u64).pow(alloy::primitives::U256::from(24));
+        let reserve = alloy::primitives::aliases::U112::from(10u64)
+            .pow(alloy::primitives::aliases::U112::from(24));
         let state: Box<dyn ProtocolSim> = Box::new(UniswapV2State::new(reserve, reserve));
         let components = HashMap::from([(id.to_string(), component)]);
         let update = Update::new(1, HashMap::from([(id.to_string(), state)]), components.clone());
