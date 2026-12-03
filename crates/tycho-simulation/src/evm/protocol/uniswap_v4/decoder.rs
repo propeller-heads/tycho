@@ -182,22 +182,17 @@ impl TryFromWithBlock<ComponentWithState, BlockHeader> for UniswapV4State {
                     .is_some_and(|chain| has_native_hook_handler(chain, address))
         });
 
-        let ticks = if ticks.is_empty() {
-            // An empty tick set is legitimate when the pool holds no active liquidity (a
-            // freshly-created or fully-drained pool) or when a hook manages swaps/liquidity.
-            // Active liquidity with no tick data, on the other hand, is a malformed snapshot.
-            if hook_address.is_some() || liquidity == 0 {
-                Vec::new()
-            } else {
-                return Err(InvalidSnapshotError::MissingAttribute("tick_liquidities".to_string()));
-            }
-        } else {
-            ticks
-                .into_iter()
-                .filter(|t| t.net_liquidity != 0)
-                .sorted_unstable_by_key(|t| t.index)
-                .collect()
-        };
+        // An empty tick set is legitimate when the pool holds no active liquidity (a
+        // freshly-created or fully-drained pool) or when a hook manages swaps/liquidity. Active
+        // liquidity with no tick data, on the other hand, is a malformed snapshot.
+        if ticks.is_empty() && hook_address.is_none() && liquidity != 0 {
+            return Err(InvalidSnapshotError::MissingAttribute("tick_liquidities".to_string()));
+        }
+        let ticks = ticks
+            .into_iter()
+            .filter(|t| t.net_liquidity != 0)
+            .sorted_unstable_by_key(|t| t.index)
+            .collect();
 
         let mut state = UniswapV4State::new(liquidity, sqrt_price, fees, tick, tick_spacing, ticks)
             .map_err(|err| {
@@ -476,6 +471,22 @@ mod tests {
         }
     }
 
+    fn usv4_snapshot(
+        component: ProtocolComponent,
+        attributes: HashMap<String, Bytes>,
+    ) -> ComponentWithState {
+        ComponentWithState {
+            state: ProtocolComponentState {
+                component_id: "State1".to_owned(),
+                attributes,
+                balances: HashMap::new(),
+            },
+            component,
+            component_tvl: None,
+            entrypoints: Vec::new(),
+        }
+    }
+
     fn usv4_attributes() -> HashMap<String, Bytes> {
         HashMap::from([
             ("liquidity".to_string(), Bytes::from(100_u64.to_be_bytes().to_vec())),
@@ -496,16 +507,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_usv4_try_from() {
-        let snapshot = ComponentWithState {
-            state: ProtocolComponentState {
-                component_id: "State1".to_owned(),
-                attributes: usv4_attributes(),
-                balances: HashMap::new(),
-            },
-            component: usv4_component(),
-            component_tvl: None,
-            entrypoints: Vec::new(),
-        };
+        let snapshot = usv4_snapshot(usv4_component(), usv4_attributes());
 
         let result = try_decode_snapshot_with_defaults::<UniswapV4State>(snapshot)
             .await
@@ -610,16 +612,7 @@ mod tests {
             .insert("hooks".to_string(), Bytes::from_str(hook).unwrap());
         component.tokens = vec![token0().address, token1().address];
 
-        ComponentWithState {
-            state: ProtocolComponentState {
-                component_id: "State1".to_owned(),
-                attributes: hookless_pool_attributes(),
-                balances: HashMap::new(),
-            },
-            component,
-            component_tvl: None,
-            entrypoints: Vec::new(),
-        }
+        usv4_snapshot(component, hookless_pool_attributes())
     }
 
     async fn decode_with_chain(
@@ -1017,16 +1010,7 @@ mod tests {
             Bytes::from(400_i128.to_be_bytes().to_vec()),
         );
 
-        let snapshot = ComponentWithState {
-            state: ProtocolComponentState {
-                component_id: "State1".to_owned(),
-                attributes,
-                balances: HashMap::new(),
-            },
-            component: usv4_component(),
-            component_tvl: None,
-            entrypoints: Vec::new(),
-        };
+        let snapshot = usv4_snapshot(usv4_component(), attributes);
 
         let result = try_decode_snapshot_with_defaults::<UniswapV4State>(snapshot).await;
         assert!(matches!(result, Err(InvalidSnapshotError::ValueError(_))));
@@ -1040,16 +1024,7 @@ mod tests {
         attributes.insert("liquidity".to_string(), Bytes::from(0_u64.to_be_bytes().to_vec()));
         attributes.remove("ticks/60/net_liquidity");
 
-        let snapshot = ComponentWithState {
-            state: ProtocolComponentState {
-                component_id: "State1".to_owned(),
-                attributes,
-                balances: HashMap::new(),
-            },
-            component: usv4_component(), // hooks = zero address
-            component_tvl: None,
-            entrypoints: Vec::new(),
-        };
+        let snapshot = usv4_snapshot(usv4_component(), attributes);
 
         let result = try_decode_snapshot_with_defaults::<UniswapV4State>(snapshot)
             .await
@@ -1065,6 +1040,24 @@ mod tests {
         )
         .unwrap();
         assert_eq!(result, expected);
+    }
+
+    #[tokio::test]
+    async fn test_usv4_hooked_pool_with_liquidity_and_no_ticks_decodes() {
+        // A hook may manage the pool's liquidity itself, so active liquidity without tick data
+        // is a valid hooked pool. The Pons fixture holds active liquidity.
+        initialize_hook_handlers().expect("hook handler registration should succeed");
+        let mut snapshot = pons_fixture::snapshot();
+        snapshot
+            .state
+            .attributes
+            .retain(|key, _| !key.starts_with("ticks/"));
+
+        let decoded = pons_fixture::decode_on(snapshot, Chain::Robinhood)
+            .await
+            .expect("a hooked pool with active liquidity and no ticks must decode");
+
+        assert!(decoded.hook.is_some());
     }
 
     #[tokio::test]
@@ -1091,28 +1084,11 @@ mod tests {
             attributes.remove("sqrt_price_x96");
         }
 
-        if missing_attribute == "key_lp_fee" {
-            component
-                .static_attributes
-                .remove("key_lp_fee");
-        }
+        component
+            .static_attributes
+            .remove(&missing_attribute);
 
-        if missing_attribute == "hooks" {
-            component
-                .static_attributes
-                .remove("hooks");
-        }
-
-        let snapshot = ComponentWithState {
-            state: ProtocolComponentState {
-                component_id: "State1".to_owned(),
-                attributes,
-                balances: HashMap::new(),
-            },
-            component,
-            component_tvl: None,
-            entrypoints: Vec::new(),
-        };
+        let snapshot = usv4_snapshot(component, attributes);
 
         let result = try_decode_snapshot_with_defaults::<UniswapV4State>(snapshot).await;
 

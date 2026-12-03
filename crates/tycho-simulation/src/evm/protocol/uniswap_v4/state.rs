@@ -2,7 +2,7 @@ use std::{any::Any, borrow::Cow, collections::HashMap, fmt, sync::Arc};
 
 use alloy::primitives::{Address, Sign, I256, U256};
 use num_bigint::BigUint;
-use num_traits::{CheckedSub, ToPrimitive, Zero};
+use num_traits::{CheckedSub, FromPrimitive, ToPrimitive, Zero};
 use revm::primitives::I128;
 use serde::{Deserialize, Serialize};
 use tracing::trace;
@@ -112,6 +112,10 @@ const MAX_SWAP_GAS: u64 = 16_700_000;
 // 1e30 makes the rounding smaller than an f64 can hold and still leaves room under U256::MAX for
 // the hook's own intermediate products.
 const HOOK_FEE_PROBE_EXP: u64 = 30;
+
+/// Raw units the smaller leg of the marginal-price probe aims for, so that rounding of at most
+/// one raw unit moves the price by at most one part in a million.
+const MARGINAL_PRICE_PROBE_LEG: u64 = 1_000_000;
 
 /// Only hookless pools serialize. Deserializing sets `hook: None` and checks the tick list.
 #[derive(Clone, Deserialize)]
@@ -319,50 +323,112 @@ impl UniswapV4State {
         state
     }
 
-    /// Marginal buy price of `base` denominated in `quote`, derived from `get_amount_out(quote ->
-    /// base)` at a negligibly small size. Unlike [`Self::core_spot_price`], this reflects the
-    /// hook's execution — the native `sqrt_price` is meaningless for hook-managed-liquidity pools
-    /// (e.g. Euler) — and is expressed as a buy price (`quote` per `base`) consistent with the
-    /// `spot_price` convention: the reciprocal of the marginal `base`-out per `quote`-in.
-    fn hook_marginal_buy_quote(&self, base: &Token, quote: &Token) -> Result<f64, SimulationError> {
-        // Two small quote-denominated probes approximate d(base_out)/d(quote_in).
-        let x1 = BigUint::from(10u64).pow(quote.decimals) / BigUint::from(100u64); // 0.01 quote
-        let x2 = &x1 + (&x1 / BigUint::from(100u64));
+    /// Whether the hook provides all of the pool's liquidity: the pool holds none and has no
+    /// ticks, and its `sqrt_price` is a placeholder rather than a price.
+    fn hook_manages_liquidity(&self) -> bool {
+        self.liquidity == 0 && self.has_no_initialized_ticks()
+    }
 
-        let base_out_1 = self
-            .get_amount_out(x1.clone(), quote, base)?
-            .amount;
-        let base_out_2 = self
-            .get_amount_out(x2.clone(), quote, base)?
-            .amount;
+    /// The `quote` input whose smaller leg is about [`MARGINAL_PRICE_PROBE_LEG`] raw units at the
+    /// pool's own price. The size only needs to be right to an order of magnitude, so the price is
+    /// read in raw units straight from `sqrt_price`, without the fee or any hook.
+    fn probe_sized_from_the_pool_price(
+        &self,
+        base: &Token,
+        quote: &Token,
+    ) -> Result<BigUint, SimulationError> {
+        let currency1_per_currency0 = sqrt_price_q96_to_f64(self.sqrt_price, 0, 0)?;
+        let quote_per_base =
+            if base < quote { currency1_per_currency0 } else { 1.0 / currency1_per_currency0 };
+        // Below one raw `quote` per raw `base` the input is the smaller leg, above it the output.
+        let amount = MARGINAL_PRICE_PROBE_LEG as f64 * quote_per_base.max(1.0);
+        BigUint::from_f64(amount.ceil()).ok_or_else(|| {
+            SimulationError::RecoverableError(format!(
+                "spot price: pool price {quote_per_base} raw quote per raw base gives no probe size"
+            ))
+        })
+    }
 
-        let delta_quote = x2.checked_sub(&x1).ok_or_else(|| {
-            SimulationError::FatalError("spot price: quote probe underflow".to_string())
-        })?;
-        let delta_base = base_out_2
-            .checked_sub(&base_out_1)
+    /// The probe of a pool whose `sqrt_price` carries no price: a hundredth of a `quote` token,
+    /// resized once in proportion to what it bought when its smaller leg is not within a factor of
+    /// ten above [`MARGINAL_PRICE_PROBE_LEG`]. Returns the input and the output it bought.
+    fn probe_sized_from_a_guess(
+        &self,
+        base: &Token,
+        quote: &Token,
+    ) -> Result<(BigUint, BigUint), SimulationError> {
+        let target_leg = BigUint::from(MARGINAL_PRICE_PROBE_LEG);
+        let guess = (BigUint::from(10u32).pow(quote.decimals) / 100u32).max(BigUint::from(1u32));
+        let guess_output = self
+            .get_amount_out(guess.clone(), quote, base)?
+            .amount;
+        if guess_output.is_zero() {
+            return Err(SimulationError::RecoverableError(format!(
+                "spot price: a probe of {guess} raw units of quote buys no base"
+            )));
+        }
+
+        let smaller_leg = (&guess).min(&guess_output);
+        if *smaller_leg >= target_leg && *smaller_leg < &target_leg * 10u32 {
+            return Ok((guess, guess_output));
+        }
+        let amount = &guess * &target_leg / smaller_leg + 1u32;
+        let output = self
+            .get_amount_out(amount.clone(), quote, base)?
+            .amount;
+        Ok((amount, output))
+    }
+
+    /// The price of buying `base` with `quote` at the margin: `quote` paid per `base` received,
+    /// read from `get_amount_out` so that it reflects the hook's execution.
+    ///
+    /// The probe sells `amount` and then `2 * amount` of `quote` and divides the extra `quote` by
+    /// the extra `base` it bought. Subtracting the two quotes cancels a constant per-swap take.
+    /// The probe is sized so that the smaller of its two legs is about
+    /// [`MARGINAL_PRICE_PROBE_LEG`] raw units, whatever the tokens' decimals and relative value:
+    /// the pool rounds the fee on the input and the output by up to one raw unit, which then moves
+    /// the price by at most one part in a million, and the probe stays too small for its own price
+    /// impact to show.
+    fn marginal_buy_price(&self, base: &Token, quote: &Token) -> Result<f64, SimulationError> {
+        let (amount, output) = if self.hook_manages_liquidity() {
+            self.probe_sized_from_a_guess(base, quote)?
+        } else {
+            let amount = self.probe_sized_from_the_pool_price(base, quote)?;
+            let output = self
+                .get_amount_out(amount.clone(), quote, base)?
+                .amount;
+            (amount, output)
+        };
+
+        let doubled_output = self
+            .get_amount_out(&amount * 2u32, quote, base)?
+            .amount;
+        let extra_output = doubled_output
+            .checked_sub(&output)
             .ok_or_else(|| {
                 SimulationError::RecoverableError(
                     "spot price: base output not monotonic in quote input".to_string(),
                 )
             })?;
-
-        if delta_base.is_zero() {
-            return Err(SimulationError::RecoverableError(
-                "spot price: zero base output delta".to_string(),
-            ));
+        if extra_output.is_zero() {
+            return Err(SimulationError::RecoverableError(format!(
+                "spot price: selling {amount} raw units of quote more buys no more base"
+            )));
         }
 
-        let delta_quote_f64 = delta_quote.to_f64().ok_or_else(|| {
-            SimulationError::FatalError("spot price: quote delta to f64".to_string())
-        })?;
-        let delta_base_f64 = delta_base.to_f64().ok_or_else(|| {
-            SimulationError::FatalError("spot price: base delta to f64".to_string())
-        })?;
-
-        // quote-per-base (human) = (Δquote_raw / Δbase_raw) * 10^(base.decimals - quote.decimals)
-        let token_correction = 10f64.powi(decimals_exponent(base.decimals, quote.decimals)?);
-        Ok(delta_quote_f64 / delta_base_f64 * token_correction)
+        // `BigUint::to_f64` saturates to infinity instead of returning `None`; the finiteness
+        // check below rejects that.
+        let to_f64 = |value: &BigUint| value.to_f64().unwrap_or(f64::INFINITY);
+        // `quote` per `base` in whole tokens: the raw ratio times 10^(base.decimals -
+        // quote.decimals).
+        let price = to_f64(&amount) / to_f64(&extra_output) *
+            10f64.powi(decimals_exponent(base.decimals, quote.decimals)?);
+        if !price.is_finite() || price <= 0.0 {
+            return Err(SimulationError::RecoverableError(format!(
+                "spot price: marginal buy price {price} is not finite and positive"
+            )));
+        }
+        Ok(price)
     }
 
     fn swap(
@@ -740,13 +806,10 @@ impl ProtocolSim for UniswapV4State {
             }
 
             return match hook.spot_price(base, quote) {
-                // The hook does not override spot pricing (e.g. the generic VM handler). Derive
-                // the price from `get_amount_out` so it reflects the hook's execution — the native
-                // `sqrt_price` is a placeholder for hook-managed-liquidity pools (e.g. Euler) — and
-                // express it as a buy price (see `hook_marginal_buy_quote`).
-                Err(SimulationError::RecoverableError(_)) => {
-                    self.hook_marginal_buy_quote(base, quote)
-                }
+                // The hook leaves the price to the pool (e.g. the generic VM handler). The native
+                // `sqrt_price` is a placeholder for hook-managed-liquidity pools (e.g. Euler), so
+                // the price comes from the hook's execution.
+                Err(SimulationError::RecoverableError(_)) => self.marginal_buy_price(base, quote),
                 result => result,
             };
         }
@@ -948,7 +1011,7 @@ impl ProtocolSim for UniswapV4State {
                 return Ok((BigUint::zero(), BigUint::zero()));
             }
             // Check if pool has no liquidity & ticks -> hook manages liquidity
-            if self.liquidity == 0 && self.has_no_initialized_ticks() {
+            if self.hook_manages_liquidity() {
                 // If the hook has a get_amount_ranges entrypoint, call it and return (0, limits[1])
                 match hook.get_amount_ranges(sell_token.clone(), buy_token.clone()) {
                     Ok(amount_ranges) => {
@@ -1310,40 +1373,6 @@ mod tests {
         },
         protocol::models::{DecoderContext, TryFromWithBlock},
     };
-
-    /// The `spot_price` hook fallback (`hook_marginal_buy_quote`) derives the price from
-    /// `get_amount_out`, so it reflects hook execution, and expresses it as a buy price — hence
-    /// the round-trip `spot(a,b) * spot(b,a)` equals `1/(1-fee)^2` (> 1). On an ordinary CL pool
-    /// the native curve is the execution path, so it also tracks the sqrt-price buy quote. Tested
-    /// directly (no hook needed) since the method only depends on `get_amount_out`.
-    #[test]
-    fn test_v4_hook_marginal_buy_quote_is_buy_price() {
-        let pool = create_basic_v4_test_pool();
-        let x = token_x();
-        let y = token_y();
-        let fee = pool.fees.lp_fee as f64 / 1_000_000.0;
-        let expected_buy = 1.0 / (1.0 - fee).powi(2);
-
-        let fwd = pool
-            .hook_marginal_buy_quote(&x, &y)
-            .unwrap();
-        let rev = pool
-            .hook_marginal_buy_quote(&y, &x)
-            .unwrap();
-        let product = fwd * rev;
-
-        assert!(product > 1.0, "round-trip {product} must be > 1 (buy-price convention)");
-        // Finite-difference of get_amount_out, so within probe tolerance of 1/(1-fee)^2.
-        assert!(
-            (product - expected_buy).abs() / expected_buy < 5e-3,
-            "round-trip {product} should be ~1/(1-fee)^2 {expected_buy}"
-        );
-
-        // On this ordinary CL pool the native curve is the execution path, so the execution-aware
-        // fallback tracks the sqrt-price buy quote.
-        assert!((fwd - pool.core_spot_price(&x, &y).unwrap()).abs() / fwd < 5e-3);
-        assert!((rev - pool.core_spot_price(&y, &x).unwrap()).abs() / rev < 5e-3);
-    }
 
     // Helper methods to create commonly used tokens
     fn usdc() -> Token {
@@ -2773,9 +2802,7 @@ mod tests {
     }
 
     /// A handler that does not price its fee analytically keeps the finite-difference fallback,
-    /// which reads the slope of two quotes and so cancels out a constant per-swap take. Buying
-    /// `base` sells `quote` into the pool, so the probes swap `quote` for `base` and the price is
-    /// the reciprocal slope: `quote` paid per `base` received at the margin.
+    /// which reads the slope of two quotes and so cancels out a constant per-swap take.
     #[rstest]
     #[case::base_is_currency0(true)]
     #[case::base_is_currency1(false)]
@@ -2789,28 +2816,112 @@ mod tests {
             HookOptions::AfterSwapReturnsDelta,
         ]));
 
-        let x1 = BigUint::from(10u64).pow(quote.decimals) / BigUint::from(100u64);
-        let x2 = &x1 + (&x1 / BigUint::from(100u64));
-        let y1 = hooked
-            .get_amount_out(x1.clone(), &quote, &base)
-            .expect("the smaller probe swap fits")
-            .amount;
-        let y2 = hooked
-            .get_amount_out(x2.clone(), &quote, &base)
-            .expect("the larger probe swap fits")
-            .amount;
-        let slope = (&x2 - &x1).to_f64().unwrap() / (&y2 - &y1).to_f64().unwrap() *
-            10f64.powi(decimals_exponent(base.decimals, quote.decimals).unwrap());
-
         let price = hooked
             .spot_price(&base, &quote)
             .expect("the fallback always prices");
 
-        assert_eq!(price, slope);
         let core = create_feeless_v4_test_pool(FEELESS_POOL_LIQUIDITY)
             .spot_price(&base, &quote)
             .expect("a hookless pool always prices");
         assert!((price / core - 1.0).abs() < 1e-3, "fallback {price} strayed from core {core}");
+    }
+
+    /// A hook that changes nothing about the swap and leaves the price to the pool: its
+    /// `afterSwap` delta is discarded without `AfterSwapReturnsDelta`.
+    fn price_deferring_test_hook() -> Box<dyn HookHandler> {
+        after_swap_test_hook(&[HookOptions::AfterSwap])
+    }
+
+    /// The fallback is a buy price: on a pool with an LP fee it is the mid price marked up by the
+    /// fee, not marked down as a sell rate would be.
+    #[rstest]
+    // 2 Y per X at the mid, divided by (1 - 0.003): 2 / 0.997.
+    #[case::base_is_currency0(true, 2.006_018_054_162_487)]
+    // 0.5 X per Y at the mid: 0.5 / 0.997.
+    #[case::base_is_currency1(false, 0.501_504_513_540_621_9)]
+    fn test_spot_price_falls_back_to_the_marginal_buy_price(
+        #[case] base_is_currency0: bool,
+        #[case] expected: f64,
+    ) {
+        let (base, quote) = basic_v4_test_pool_tokens(base_is_currency0);
+        let mut hooked = create_basic_v4_test_pool();
+        hooked.set_hook_handler(price_deferring_test_hook());
+
+        let price = hooked
+            .spot_price(&base, &quote)
+            .expect("the fallback prices a pool with liquidity");
+
+        assert!((price / expected - 1.0).abs() < 1e-6, "price {price}, expected {expected}");
+    }
+
+    /// A pool with a 0.3% LP fee and one full-range position, at `raw_price` raw units of
+    /// currency1 per raw unit of currency0.
+    fn full_range_fee_pool(raw_price: u64) -> UniswapV4State {
+        let sqrt_price = get_sqrt_price_q96(U256::from(raw_price), U256::from(1u64))
+            .expect("the price has a square root");
+        let tick = get_tick_at_sqrt_ratio(sqrt_price).expect("the sqrt price maps to a tick");
+        let liquidity: u128 = 1_000_000_000_000_000_000_000; // 1e21
+        let position = i128::try_from(liquidity).unwrap();
+
+        UniswapV4State::new(
+            liquidity,
+            sqrt_price,
+            UniswapV4Fees { zero_for_one: 0, one_for_zero: 0, lp_fee: 3000 },
+            tick,
+            60,
+            vec![
+                TickInfo::new(-887_220, position).unwrap(),
+                TickInfo::new(887_220, -position).unwrap(),
+            ],
+        )
+        .expect("the pool builds")
+    }
+
+    fn token_with_decimals(address: &str, symbol: &str, decimals: u32) -> Token {
+        Token::new(
+            &Bytes::from_str(address).unwrap(),
+            symbol,
+            decimals,
+            0,
+            &[Some(10_000)],
+            Default::default(),
+            100,
+        )
+    }
+
+    /// The fallback probe is sized from its output, so it prices pairs whose raw units differ
+    /// widely in value: a hundredth of a `quote` token can buy less than one raw unit of `base`.
+    /// Each expected price is the mid divided by (1 - 0.003).
+    #[rstest]
+    // 1 WBTC = 100,000 USDC: 1e5 * 1e6 / 1e8 = 1,000 raw USDC per raw WBTC.
+    #[case::wbtc_usdc_at_100k(1_000, 8, 6, true, 100_300.902_708_124_37)]
+    // 1 WBTC = 30,000 USDC: 300 raw USDC per raw WBTC.
+    #[case::wbtc_usdc_at_30k(300, 8, 6, true, 30_090.270_812_437_31)]
+    // USDC per WBTC bought: 1 / 30,000 / 0.997.
+    #[case::usdc_per_wbtc_at_30k(300, 8, 6, false, 0.000_033_433_667_669_341_36)]
+    // 1 USDC = 100,000 PEPE: 1e5 * 1e18 / 1e6 = 1e17 raw PEPE per raw USDC.
+    #[case::usdc_pepe_at_1e5(100_000_000_000_000_000, 6, 18, true, 100_300.902_708_124_37)]
+    fn test_spot_price_fallback_prices_mixed_decimals(
+        #[case] raw_price: u64,
+        #[case] decimals0: u32,
+        #[case] decimals1: u32,
+        #[case] base_is_currency0: bool,
+        #[case] expected: f64,
+    ) {
+        let currency0 =
+            token_with_decimals("0x0000000000000000000000000000000000000001", "T0", decimals0);
+        let currency1 =
+            token_with_decimals("0x0000000000000000000000000000000000000002", "T1", decimals1);
+        let (base, quote) =
+            if base_is_currency0 { (currency0, currency1) } else { (currency1, currency0) };
+        let mut hooked = full_range_fee_pool(raw_price);
+        hooked.set_hook_handler(price_deferring_test_hook());
+
+        let price = hooked
+            .spot_price(&base, &quote)
+            .expect("the fallback prices a pool with liquidity");
+
+        assert!((price / expected - 1.0).abs() < 1e-5, "price {price}, expected {expected}");
     }
 
     /// `get_limits` reports what a swapper actually receives, so the hook's cut comes off the

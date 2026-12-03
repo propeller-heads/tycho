@@ -90,8 +90,8 @@ pub fn pool_component(
         attribute("key_lp_fee", event.fee.to_signed_bytes_be()),
         attribute("parameters", event.parameters.to_vec()),
         attribute("pool_manager", pool_manager.to_vec()),
-        // Always zero: swap-hook pools are filtered above, so `UniswapV4State` treats every pool
-        // as hookless and accepts an empty tick set. The real hook, if any, is `hook_address`.
+        // Zero, so `UniswapV4State` treats the pool as hookless. The real hook, if any, is
+        // `hook_address`.
         attribute("hooks", vec![0u8; 20]),
     ];
     if event
