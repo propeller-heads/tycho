@@ -9,7 +9,7 @@ Two kinds share that shape, and the difference shows at execution:
 
 | Protocol    | Kind | Simulation Time | Credentials | Chains                                            | Protocol system  |
 |-------------|------|-----------------|-------------|---------------------------------------------------|------------------|
-| `aqua0`     | RFQ  | 3.6 µs          | None        | Base, Arbitrum, Polygon, Robinhood, Arc           | `rfq:aqua0`      |
+| `aqua0`     | RFQ  | -               | None        | Base, Arbitrum, Polygon, Robinhood, Arc           | `rfq:aqua0`      |
 | `bebop`     | RFQ  | 0.5 µs          | Required    | Ethereum, BSC, Polygon, Base, Arbitrum, Robinhood | `rfq:bebop`      |
 | `hashflow`  | RFQ  | 0.4 µs          | Required    | Ethereum, BSC, Polygon, Base, Arbitrum            | `rfq:hashflow`   |
 | `liquorice` | RFQ  | 0.4 µs          | Required    | Ethereum, Arbitrum                                | `rfq:liquorice`  |
@@ -243,7 +243,7 @@ After encoding, a signed RFQ quote is valid for only 1–3 seconds (Aqua0's for 
 
 A route that breaks one of these still encodes and reserves Aqua0 liquidity, then reverts on chain.
 
-An Aqua0 quote can be filled for 45 seconds. Its liquidity stays reserved for about 60 seconds, until 15 seconds after that deadline. Aqua0 publishes these times in its <a href="https://docs.aqua0.xyz/docs/developers/tycho-rfq#quotes" target="_blank" rel="noopener noreferrer">Tycho RFQ docs</a>, and its live <a href="https://api.aqua0.xyz/openapi.json" target="_blank" rel="noopener noreferrer">API reference</a> (`POST /api/tycho/rfq/quote`) is the current source. Encode an Aqua0 route only to execute it.
+An Aqua0 quote can be filled for 45 seconds. Its liquidity stays reserved for about 60 seconds, until 15 seconds after that deadline. Aqua0 publishes these times in its <a href="https://docs.aqua0.xyz/docs/developers/tycho-rfq#quotes" target="_blank" rel="noopener noreferrer">Tycho RFQ docs</a>, and its <a href="https://api.aqua0.xyz/openapi.json" target="_blank" rel="noopener noreferrer">API reference</a> states them for `POST /api/tycho/rfq/quote`. Encode an Aqua0 route only to execute it.
 
 Aqua0 prices each new quote on a market as if the open quotes before it in the same direction fill, so it prices a later quote past the earlier ones. Same-direction quotes from separate `encode_solutions` calls, made one after another, all fill when they land in the order they were signed. Two cases revert in the hook's `beforeSwap`: an earlier same-direction quote that lands after a later one, and a quote in the other direction that lands after a fill it was signed before.
 
