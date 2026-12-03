@@ -735,8 +735,8 @@ contract DodoAmmV2OtherChainsTest is Test, DodoAmmV2Base {
         assertEq(IERC20(tokenOut).balanceOf(RECEIVER) - before, expected);
     }
 
-    /// @dev Both directions at the formula, then every other fee near the pair's, 0 and Base's
-    ///      default 30 are refused before the pair is called.
+    /// @dev Both directions at the formula, then the fees 0, the pair's fee minus and plus one, and
+    ///      10001 (above the factory's bound) are refused before the pair is called.
     function _checkChain(ChainPair memory p) internal {
         _deployOn(p);
         _swapAndCheck(p, p.token0, p.token1, p.amountIn0);

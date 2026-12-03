@@ -58,9 +58,11 @@ const ETHEREUM_SWAP_GAS: u64 = 95_000;
 /// Arbitrum, block 529757651: 3 pairs, 91,027 to 100,142 (WETH -> USD₮0); ZQ's output leg
 /// (126,698) left out.
 const ARBITRUM_SWAP_GAS: u64 = 101_000;
-/// BSC, block 137184379: 9 pairs, both directions, 82,347 to 94,640 (USDT -> DRW); the legs of
-/// token 0x46d15a80… (119,342 and 155,150) left out.
-const BSC_SWAP_GAS: u64 = 95_000;
+/// BSC, blocks 137184379, 137244659 and 60381810: 9 pairs, both directions, 82,347 to 103,430
+/// (USDT -> ELON, the token of the BSC integration test); DRW, which burned 10% of each transfer
+/// out of its pair early in its history, and the legs of token 0x46d15a80… (119,342 and 155,150)
+/// left out.
+const BSC_SWAP_GAS: u64 = 104_000;
 /// Polygon, block 98395274: 7 pairs, 114,547 to 135,145 (BUSD/amilamini, fee 5). Polygon charges
 /// 5,460 gas for a cold `SLOAD` since block 87218600 (2,100 on the other chains), which puts every
 /// swap above the other chains' figures. The fee-on-transfer "POL" 0x94b95024… and EV charger
@@ -307,8 +309,9 @@ impl CheckableState for DodoAmmV2State {
         LimitKind::Hard
     }
 
-    /// Valid when the fee is one `createPair` accepts, which `try_new` and deserialization
-    /// enforce. Any reserves are: `sync` writes the pair's
+    /// Valid when the fee is one `createPair` accepts and the swap gas is the one measured for the
+    /// state's chain, both of which `try_new` and deserialization enforce. Any reserves are:
+    /// `sync` writes the pair's
     /// token balances into its reserves whenever both fit `uint112`, and before the first mint
     /// anyone can send the pair any amounts and call it.
     fn check_valid(&self) -> Result<(), String> {
@@ -680,7 +683,7 @@ mod tests {
     #[case::ethereum(Chain::Ethereum, 95_000)]
     #[case::arbitrum(Chain::Arbitrum, 101_000)]
     #[case::base(Chain::Base, 98_000)]
-    #[case::bsc(Chain::Bsc, 95_000)]
+    #[case::bsc(Chain::Bsc, 104_000)]
     #[case::polygon(Chain::Polygon, 136_000)]
     fn test_get_amount_out_reports_the_chain_gas(#[case] chain: Chain, #[case] gas: u32) {
         let state = DodoAmmV2State::try_new(

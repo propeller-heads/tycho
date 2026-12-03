@@ -17,9 +17,9 @@ limits:
 tests:
   # BUSD and USDT0 against amilamini, at feeRate 5, created at 97275904 and 97275990 and traded
   # both ways; the stop is before the BUSD pair's burn at 97330664. The AUSD/amilamini pair
-  # 0x544db821 (fee 5, created at 97275779) is indexed but not expected: AUSD's balance is not a
-  # plain mapping word, and every AUSD sale the execution check funds by a balance-slot write
-  # reverts AccountIsFrozen for the seller, so AUSD is not an ordinary ERC-20 here.
+  # 0x544db821 (fee 5, created at 97275779) is indexed but not expected: AUSD keeps balances
+  # outside a plain mapping word, so the harness cannot fund an AUSD seller by writing a balance
+  # slot, and every AUSD sale the execution check sends reverts AccountIsFrozen.
   - name: test_amilamini_fee5
     start_block: 97275779
     stop_block: 97330000
