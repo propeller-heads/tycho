@@ -12,7 +12,8 @@ use tycho_execution::encoding::{
         swap_encoder::{ElfomofiFloor, ElfomofiUserData},
         testing_utils::MockRFQState,
         utils::{biguint_to_u256, write_calldata_to_file},
-        ELFOMOFI_FALLBACK_PROTOCOL_SYSTEM, HANJI_ORDERBOOK_ATTRIBUTE, HANJI_PROTOCOL_SYSTEM,
+        ELFOMOFI_FALLBACK_PROTOCOL_SYSTEM, ELFOMOFI_PROTOCOL_SYSTEM, HANJI_ORDERBOOK_ATTRIBUTE,
+        HANJI_PROTOCOL_SYSTEM,
     },
     models::{default_token, Solution, Swap, UserTransferType},
 };
@@ -4534,7 +4535,7 @@ fn elfomofi_swap(
 ) -> Swap {
     Swap::new(
         ProtocolComponent {
-            protocol_system: "pamm:elfomofi".into(),
+            protocol_system: ELFOMOFI_PROTOCOL_SYSTEM.into(),
             chain: Chain::Base,
             tokens: vec![base, usdc_on_base()],
             ..Default::default()
@@ -4547,8 +4548,8 @@ fn elfomofi_swap(
     .with_user_data(Bytes::from(serde_json::to_vec(user_data).unwrap()))
 }
 
-/// `min_amount_out` as ElFomoFi user data, with `max_amount_in` when given.
-fn elfomofi_floor(min_amount_out: u64, max_amount_in: Option<u64>) -> ElfomofiUserData {
+/// ElFomoFi user data with the floor `min_amount_out`, and `max_amount_in` when given.
+fn elfomofi_user_data(min_amount_out: u64, max_amount_in: Option<u64>) -> ElfomofiUserData {
     ElfomofiUserData {
         floor: ElfomofiFloor::MinAmountOut(BigUint::from(min_amount_out)),
         max_amount_in: max_amount_in.map(BigUint::from),
@@ -4567,7 +4568,7 @@ fn test_single_encoding_strategy_elfomofi() {
             weth_on_base(),
             usdc_on_base(),
             100_000_000_000_000_000,
-            &elfomofi_floor(166_000_000, None),
+            &elfomofi_user_data(166_000_000, None),
         )],
     );
 }
@@ -4588,14 +4589,14 @@ fn test_sequential_encoding_strategy_elfomofi() {
                 cbbtc_on_base(),
                 usdc_on_base(),
                 1_000_000,
-                &elfomofi_floor(590_000_000, None),
+                &elfomofi_user_data(590_000_000, None),
             ),
             elfomofi_swap(
                 weth_on_base(),
                 usdc_on_base(),
                 weth_on_base(),
                 600_000_000,
-                &elfomofi_floor(358_000_000_000_000_000, None),
+                &elfomofi_user_data(358_000_000_000_000_000, None),
             ),
         ],
     );
@@ -4616,14 +4617,14 @@ fn test_sequential_encoding_strategy_elfomofi_above_the_estimate() {
                 cbbtc_on_base(),
                 usdc_on_base(),
                 1_000_000,
-                &elfomofi_floor(590_000_000, None),
+                &elfomofi_user_data(590_000_000, None),
             ),
             elfomofi_swap(
                 weth_on_base(),
                 usdc_on_base(),
                 weth_on_base(),
                 590_000_000,
-                &elfomofi_floor(350_000_000_000_000_000, Some(700_000_000)),
+                &elfomofi_user_data(350_000_000_000_000_000, Some(700_000_000)),
             ),
         ],
     );
@@ -4675,7 +4676,7 @@ fn test_single_encoding_strategy_elfomofi_fallback_sell_weth() {
             usdc_on_base(),
             100_000_000_000_000_000,
             BASE_USDC_WETH_USV3,
-            &elfomofi_floor(166_000_000, None),
+            &elfomofi_user_data(166_000_000, None),
         )],
     );
 }
@@ -4692,7 +4693,7 @@ fn test_single_encoding_strategy_elfomofi_fallback_buy_weth() {
             weth_on_base(),
             300_000_000,
             BASE_USDC_WETH_USV3,
-            &elfomofi_floor(170_000_000_000_000_000, None),
+            &elfomofi_user_data(170_000_000_000_000_000, None),
         )],
     );
 }
@@ -4711,7 +4712,7 @@ fn test_sequential_encoding_strategy_elfomofi_fallback() {
                 usdc_on_base(),
                 1_000_000,
                 BASE_CBBTC_USDC_USV3,
-                &elfomofi_floor(590_000_000, None),
+                &elfomofi_user_data(590_000_000, None),
             ),
             elfomofi_fallback_swap(
                 weth_on_base(),
@@ -4719,7 +4720,7 @@ fn test_sequential_encoding_strategy_elfomofi_fallback() {
                 weth_on_base(),
                 590_000_000,
                 BASE_USDC_WETH_USV3,
-                &elfomofi_floor(350_000_000_000_000_000, Some(700_000_000)),
+                &elfomofi_user_data(350_000_000_000_000_000, Some(700_000_000)),
             ),
         ],
     );

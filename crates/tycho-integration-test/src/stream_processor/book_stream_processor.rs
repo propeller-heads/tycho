@@ -799,7 +799,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_listed_venue_off_its_chain_fails_the_run() {
-        for venue in [PammVenue::Baibai, PammVenue::Hanji] {
+        for venue in [PammVenue::Baibai, PammVenue::Hanji, PammVenue::Elfomofi] {
             let listed = PammSelection::Listed(vec![venue]);
             let message = added_on(Chain::Ethereum, &listed, None)
                 .unwrap_err()
@@ -810,15 +810,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn elfomofi_is_added_on_its_chains_and_fails_the_run_elsewhere() {
+    async fn elfomofi_is_added_on_its_chains() {
         let listed = PammSelection::Listed(vec![PammVenue::Elfomofi]);
         for chain in [Chain::Base, Chain::Bsc, Chain::Robinhood] {
             assert_eq!(added_on(chain, &listed, None).unwrap(), [elfomofi::PROTOCOL_SYSTEM]);
         }
-        let message = added_on(Chain::Ethereum, &listed, None)
-            .unwrap_err()
-            .to_string();
-        assert!(message.contains(elfomofi::PROTOCOL_SYSTEM), "{message}");
     }
 
     #[tokio::test]

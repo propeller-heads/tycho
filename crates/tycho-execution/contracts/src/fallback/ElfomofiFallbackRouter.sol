@@ -16,7 +16,7 @@ import {TychoFallbackRouter} from "./TychoFallbackRouter.sol";
 
 error ElfomofiFallbackRouter__AddressZero();
 error ElfomofiFallbackRouter__InvalidPrimaryData();
-error ElfomofiFallbackRouter__InputPastBook(
+error ElfomofiFallbackRouter__InputPastMax(
     uint256 amountIn, uint256 maxAmountIn
 );
 
@@ -28,9 +28,10 @@ error ElfomofiFallbackRouter__InputPastBook(
 /// all revert inside `executePrimary`, which hands the whole input to the fallback:
 /// - a book that has gone stale since the solver read it quotes below the swap's floor, and the
 ///   venue reverts `InsufficientAmount`;
-/// - a vault that cannot pay the output reverts, or pays what it holds, which is below the floor;
-/// - an input past `maxAmountIn`, the end of the book the encoder quoted, reverts here, since the
-///   venue would keep the excess and pay only the book's last output.
+/// - a vault that cannot pay the output reverts, or pays what it holds, which reverts on the floor
+///   when it is below it;
+/// - an input past `maxAmountIn`, the input limit the swap names, reverts here, since past the end
+///   of its book the venue would keep the excess and pay only the book's last output.
 ///
 /// The floor is `ElfomofiExecutor`'s: priced for `referenceIn`, absolute at or above it and
 /// scaled down, rounding up, below it. The venue swaps its own whole balance of the input, so no
@@ -88,7 +89,7 @@ contract ElfomofiFallbackRouter is TychoFallbackRouter {
         (uint256 referenceIn, uint256 referenceMinOut, uint256 maxAmountIn) =
             _decodePrimaryData(primaryData);
         if (swap_.amountIn > maxAmountIn) {
-            revert ElfomofiFallbackRouter__InputPastBook(
+            revert ElfomofiFallbackRouter__InputPastMax(
                 swap_.amountIn, maxAmountIn
             );
         }

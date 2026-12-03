@@ -133,9 +133,8 @@ via `.with_split(...)` on the builder.
 ElFomoFi (`pamm:elfomofi`, on Base, BSC and Robinhood) fills an input larger than its book at the book's capped output
 and keeps the whole input, so every ElFomoFi swap carries its own minimum output. The encoder prices that floor for the
 swap's `estimated_amount_in`, which it requires, and the executor scales it down, rounding up, when less input arrives.
-The swap also carries the most input it may receive, and the executor reverts when more arrives, since the venue would
-keep the excess and the floor would still pass. That limit is `max_amount_in` when you set it, otherwise what the swap's
-`protocol_state` reports in `get_limits`, otherwise `estimated_amount_in` itself.
+The swap also carries an input limit, and the executor reverts when more input arrives, since past the end of its book
+the venue would keep the excess and the floor would still pass.
 
 Set both in the swap's `user_data` as JSON (`ElfomofiUserData` in `tycho_execution::encoding::evm::swap_encoder`), with
 amounts as decimal strings in raw token units. The floor takes one of two rules:
@@ -146,15 +145,19 @@ amounts as decimal strings in raw token units. The floor takes one of two rules:
 - `{"min_amount_out":"1250000000"}`: the floor itself. It must be positive, and the encoder rejects it when the swap's
   `protocol_state` quotes less.
 
-Add `"max_amount_in"` next to either rule, e.g. `{"min_amount_out":"1250000000","max_amount_in":"1100000000000000000"}`.
-It must be at least `estimated_amount_in`, and no more than the `protocol_state`'s limit when the swap carries one.
+Add `"max_amount_in"` next to either rule to set the input limit, e.g.
+`{"min_amount_out":"1250000000","max_amount_in":"1100000000000000000"}`. It must be at least `estimated_amount_in`, and
+no more than the input limit the `protocol_state` reports in `get_limits` when the swap carries one. Without it, the
+limit is that `get_limits` value, or `estimated_amount_in` for a swap without a state.
 
 `Swap` skips `protocol_state` when it serializes, so a swap you send to the encoder as JSON (the binary, or any other
 process) arrives without it: use `min_amount_out` there. Without a state and without `max_amount_in`, the swap reverts on
 any input above its estimate. A later hop of a sequential route, or the remainder leg of a split (`split` 0), receives
 what the swaps before it actually paid, which is often a little more than estimated: set `max_amount_in` on such a swap.
-Above its estimate the floor stays the one priced for the estimate, so a higher `max_amount_in` does not weaken it; keep
-it within the book's real depth, since the venue keeps any input past the end of its book.
+Above its estimate, the floor stays the one priced for the estimate: input above the estimate is protected only by the
+route's minimum output. If the book re-prices down in flight, the extra input can fill well below the quoted rate and
+still pass. So set `max_amount_in` near the input you expect rather than at the book's limit, and never above the
+limit `get_limits` reports when you encode, since the venue keeps any input past the end of its book.
 
 What to expect from the venue:
 
@@ -165,7 +168,8 @@ What to expect from the venue:
   on its floor.
 - All pairs pay out of one vault. Each book counts the vault's whole balance of its output token, so when several
   ElFomoFi swaps in one solution or block together exceed that balance, the first ones fill and a later one pays only
-  what is left, below its floor, and reverts the transaction.
+  what is left. When that is below its floor, the transaction reverts; when the shortfall is within the floor's slack
+  (50 bps by default), the swap fills at the worse amount.
 - A fill makes the next levels of the same direction slightly worse (about 0.1% measured), which a continued quote does
   not include; the floor absorbs it. A book that the solution already filled in one direction refuses to quote the
   other.

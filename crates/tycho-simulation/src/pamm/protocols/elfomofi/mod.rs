@@ -30,8 +30,8 @@
 //!   a revert.
 //! - Every pair's ladder is cut at the vault's whole balance of its output token, so pairs that
 //!   share a token each claim all of it. When two fills in one block together exceed it, the second
-//!   pays only what is left of the balance and reverts on its floor; with the vault empty, the
-//!   venue reverts it.
+//!   pays only what is left of the balance: below its floor it reverts, within the floor's slack it
+//!   fills at the worse amount, and with the vault empty the venue reverts it.
 //! - A fill moves the rest of the same-direction ladder about 0.1% worse at the next levels
 //!   (measured on a Base fork); a continued fill priced on the pre-fill ladder does not include
 //!   that, and the floor absorbs it. How the opposite direction moves after a fill is not known, so
@@ -76,6 +76,7 @@ mod tests {
         models::protocol::ProtocolComponent, simulation::protocol_sim::ProtocolSim, Bytes,
     };
     use tycho_execution::encoding::{
+        errors::EncodingError,
         evm::swap_encoder::swap_encoder_registry::SwapEncoderRegistry,
         models::{EncodingContext, Swap},
     };
@@ -178,5 +179,43 @@ mod tests {
         assert_eq!(BigUint::from_bytes_be(&data[104..136]), limit);
         assert_eq!(data[136], 1);
         assert_eq!(Bytes::from(data[137..].to_vec()), Bytes::from(pool));
+    }
+
+    /// A state that filled one direction refuses the other with a recoverable error, and the
+    /// encoder keeps it recoverable: the swap may encode on a fresh book.
+    #[test]
+    fn the_encoder_keeps_a_refused_direction_recoverable() {
+        let component = ProtocolComponent {
+            id: "elfomofi".to_string(),
+            protocol_system: PROTOCOL_SYSTEM.to_string(),
+            chain: tycho_common::models::Chain::Base,
+            tokens: vec![weth().address, usdc().address],
+            ..Default::default()
+        };
+        let filled = weth_usdc_state()
+            .get_amount_out(BigUint::from(1_000_000_000_000_000_000u64), &weth(), &usdc())
+            .unwrap()
+            .new_state;
+        let swap = Swap::new(component, usdc(), weth(), BigUint::ZERO)
+            .with_estimated_amount_in(BigUint::from(1_000_000_000u64))
+            .with_protocol_state(Arc::from(filled));
+        let executors = format!(r#"{{"base": {{"{PROTOCOL_SYSTEM}": "{}"}}}}"#, Bytes::zero(20));
+        let registry = SwapEncoderRegistry::new(tycho_common::models::Chain::Base)
+            .add_default_encoders(Some(executors))
+            .unwrap();
+        let context = EncodingContext {
+            router_address: None,
+            group_token_in: usdc().address,
+            group_token_out: weth().address,
+            origin: None,
+        };
+
+        let error = registry
+            .get_encoder(PROTOCOL_SYSTEM)
+            .unwrap()
+            .encode_swap(&swap, &context)
+            .unwrap_err();
+
+        assert!(matches!(error, EncodingError::RecoverableError(_)), "{error}");
     }
 }

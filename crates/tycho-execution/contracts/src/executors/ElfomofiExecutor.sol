@@ -50,9 +50,9 @@ function elfomofiFloor(
 /// `referenceIn`, and this executor scales it to the actual `amountIn`,
 /// rounding up, when the input is smaller (a split or an earlier hop that paid
 /// less than estimated). An input at or above `referenceIn` keeps the absolute
-/// floor, and an input above `maxAmountIn`, the most the book took when the
-/// encoder quoted it, reverts: past the end of the book the venue would keep
-/// the excess and the floor would still pass.
+/// floor. An input above `maxAmountIn`, the input limit the swap names,
+/// reverts: past the end of the book the venue would keep the excess and the
+/// floor would still pass.
 ///
 /// Data, 136 bytes: tokenIn (20) | tokenOut (20) | referenceIn (32) |
 /// referenceMinOut (32) | maxAmountIn (32).
@@ -62,9 +62,7 @@ contract ElfomofiExecutor is IExecutor {
     error ElfomofiExecutor__ZeroAmount();
     error ElfomofiExecutor__ZeroAddress();
     error ElfomofiExecutor__MaxBelowReference();
-    error ElfomofiExecutor__InputPastBook(
-        uint256 amountIn, uint256 maxAmountIn
-    );
+    error ElfomofiExecutor__InputPastMax(uint256 amountIn, uint256 maxAmountIn);
 
     uint256 public constant PARTNER_ID = ELFOMOFI_PARTNER_ID;
 
@@ -104,7 +102,7 @@ contract ElfomofiExecutor is IExecutor {
             uint256 maxAmountIn
         ) = _decode(data);
         if (amountIn > maxAmountIn) {
-            revert ElfomofiExecutor__InputPastBook(amountIn, maxAmountIn);
+            revert ElfomofiExecutor__InputPastMax(amountIn, maxAmountIn);
         }
         elfomofiRouter.swapWithContractBalance(
             tokenIn,
