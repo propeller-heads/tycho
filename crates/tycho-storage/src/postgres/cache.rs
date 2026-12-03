@@ -1855,13 +1855,18 @@ mod test_serial_db {
         let protocol_system_id =
             db_fixtures::insert_protocol_system(&mut connection, "vm:test".to_owned()).await;
         let instance = db_fixtures::insert_instance(&mut connection, protocol_system_id, "1").await;
-        let gateway = PostgresGatewayNew::from_connection(&mut connection).await;
+        let gateway = Arc::new(PostgresGatewayNew::from_connection(&mut connection).await);
         let (tx, rx) = mpsc::channel(10);
-        let write_executor =
-            DBCacheWriteExecutor::new("ethereum".to_owned(), connection_pool.clone(), gateway, rx)
-                .await;
+        let write_executor = DBCacheWriteExecutor::new(
+            "ethereum".to_owned(),
+            connection_pool.clone(),
+            gateway.clone(),
+            rx,
+        )
+        .await;
         let handle = write_executor.run();
-        let cached_gw = CachedGateway::new(tx, connection_pool.clone()).for_instance(instance);
+        let cached_gw =
+            CachedGateway::new(tx, connection_pool.clone(), gateway).for_instance(instance);
         (cached_gw, instance, handle)
     }
 
