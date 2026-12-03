@@ -114,7 +114,10 @@ impl PostgresGatewayNew {
                         .eq(component_tvl::instance_id)
                         .and(protocol_component::id.eq(component_tvl::protocol_component_id))),
                 )
+                // Postgres does not carry `= ANY` across the join to `protocol_component`, so
+                // without the second filter it plans and locks every component leaf.
                 .filter(component_tvl::instance_id.eq_any(&instances))
+                .filter(protocol_component::instance_id.eq_any(&instances))
                 .into_boxed::<Pg>();
             if let Some(ids) = component_ids {
                 query = query.filter(protocol_component::external_id.eq_any(ids));
