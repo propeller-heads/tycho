@@ -582,7 +582,7 @@ async fn run_rpc(
         start_pause_refresher(direct_gw.clone(), chain, HashSet::new()).await?;
 
     let (server_handle, server_task) =
-        ServicesBuilder::new(direct_gw.clone(), rpc_client.clone(), api_key, pause_changes)
+        ServicesBuilder::new(direct_gw.clone(), rpc_client.clone(), api_key, pause_changes, chain)
             .prefix(&global_args.server_version_prefix)
             .bind(&global_args.server_ip)
             .port(global_args.server_port)
@@ -739,7 +739,7 @@ async fn create_indexing_tasks(
     let (close_connections, connections_closed) = watch::channel(false);
 
     let (server_handle, server_task) =
-        ServicesBuilder::new(rpc_gw, rpc_client.clone(), api_key, pause_changes)
+        ServicesBuilder::new(rpc_gw, rpc_client.clone(), api_key, pause_changes, chain)
             .prefix(&global_args.server_version_prefix)
             .bind(&global_args.server_ip)
             .port(global_args.server_port)
@@ -765,6 +765,7 @@ async fn create_indexing_tasks(
                 global_args.ready_head_tolerance_secs,
             )))
             .close_connections_on(connections_closed)
+            .admin_endpoints()
             .run()?;
     info!(server_url, "Http and Ws server started");
 

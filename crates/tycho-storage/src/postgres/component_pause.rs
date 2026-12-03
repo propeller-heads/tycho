@@ -92,12 +92,13 @@ impl PostgresGateway {
         .map_err(StorageError::from)
     }
 
-    /// Closes the open pause rows of the given components.
+    /// Closes the open pause rows of the given components that were recorded under `system`.
     ///
     /// Returns the component ids of the closed rows.
     pub async fn unpause_components(
         &self,
         chain: &Chain,
+        system: &str,
         component_ids: &[&str],
         unpause: &UnpauseRecord,
         conn: &mut AsyncPgConnection,
@@ -105,11 +106,15 @@ impl PostgresGateway {
         use schema::component_pause::dsl as cp;
 
         let chain_id = self.get_chain_id(chain)?;
+        let system_id = self
+            .load_protocol_system_id(system, conn)
+            .await?;
         if component_ids.is_empty() {
             return Ok(Vec::new());
         }
         diesel::update(cp::component_pause)
             .filter(cp::chain_id.eq(chain_id))
+            .filter(cp::protocol_system_id.eq(system_id))
             .filter(cp::component_id.eq_any(component_ids))
             .filter(cp::unpaused_at.is_null())
             .set((
@@ -421,7 +426,7 @@ mod test_serial_db {
             insert_open_pause(&gw, &mut conn, &chain, "pool_a").await;
         }
 
-        gw.unpause_components(&Chain::Ethereum, &["pool_a"], &unpause(), &mut conn)
+        gw.unpause_components(&Chain::Ethereum, SYSTEM, &["pool_a"], &unpause(), &mut conn)
             .await
             .expect("unpause failed");
 
@@ -430,6 +435,33 @@ mod test_serial_db {
             .await
             .expect("reading pauses failed");
         assert_eq!(paused_ids(&paused), vec!["pool_a"]);
+    }
+
+    #[tokio::test]
+    async fn test_unpause_components_other_system() {
+        let mut conn = setup_db().await;
+        let gw = setup_pause_gateway(&mut conn).await;
+        insert_open_pause(&gw, &mut conn, &Chain::Ethereum, "pool_a").await;
+
+        let unpaused = gw
+            .unpause_components(&Chain::Ethereum, OTHER_SYSTEM, &["pool_a"], &unpause(), &mut conn)
+            .await
+            .expect("unpause failed");
+
+        assert!(unpaused.is_empty());
+        assert_eq!(stored_rows(&mut conn, "pool_a").await, vec![None]);
+    }
+
+    #[tokio::test]
+    async fn test_unpause_components_unknown_system() {
+        let mut conn = setup_db().await;
+        let gw = setup_pause_gateway(&mut conn).await;
+
+        let res = gw
+            .unpause_components(&Chain::Ethereum, "unknown", &["pool_a"], &unpause(), &mut conn)
+            .await;
+
+        assert!(matches!(res, Err(StorageError::NotFound(..))), "got {res:?}");
     }
 
     #[tokio::test]
@@ -443,6 +475,7 @@ mod test_serial_db {
         let first = gw
             .unpause_components(
                 &Chain::Ethereum,
+                SYSTEM,
                 &["pool_a", "never_paused"],
                 &unpause(),
                 &mut conn,
@@ -450,7 +483,7 @@ mod test_serial_db {
             .await
             .expect("first unpause failed");
         let second = gw
-            .unpause_components(&Chain::Ethereum, &["pool_a"], &unpause(), &mut conn)
+            .unpause_components(&Chain::Ethereum, SYSTEM, &["pool_a"], &unpause(), &mut conn)
             .await
             .expect("second unpause failed");
 
@@ -473,7 +506,7 @@ mod test_serial_db {
         let gw = setup_pause_gateway(&mut conn).await;
         insert_open_pause(&gw, &mut conn, &Chain::Ethereum, "pool_a").await;
 
-        gw.unpause_components(&Chain::Ethereum, &["pool_a"], &unpause(), &mut conn)
+        gw.unpause_components(&Chain::Ethereum, SYSTEM, &["pool_a"], &unpause(), &mut conn)
             .await
             .expect("unpause failed");
 
@@ -495,7 +528,7 @@ mod test_serial_db {
         gw.pause_components(&Chain::Ethereum, SYSTEM, &pauses, &mut conn)
             .await
             .expect("pause failed");
-        gw.unpause_components(&Chain::Ethereum, &["pool_a"], &unpause(), &mut conn)
+        gw.unpause_components(&Chain::Ethereum, SYSTEM, &["pool_a"], &unpause(), &mut conn)
             .await
             .expect("unpause failed");
 
@@ -579,7 +612,7 @@ mod test_serial_db {
         insert_open_pause(&gw, &mut conn, &Chain::Ethereum, "pool_a").await;
 
         let unpaused = gw
-            .unpause_components(&Chain::Ethereum, &[], &unpause(), &mut conn)
+            .unpause_components(&Chain::Ethereum, SYSTEM, &[], &unpause(), &mut conn)
             .await
             .expect("unpause failed");
 

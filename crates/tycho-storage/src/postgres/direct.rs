@@ -21,7 +21,7 @@ use tycho_common::{
         },
         token::Token,
         Address, Chain, ComponentId, ContractId, EntryPointId, ExtractionState, PaginationParams,
-        ProtocolType, TxHash,
+        ProtocolSystem, ProtocolType, TxHash,
     },
     storage::{
         BlockIdentifier, BlockOrTimestamp, ChainGateway, ComponentPauseGateway,
@@ -270,6 +270,18 @@ impl ProtocolGateway for DirectGateway {
         let mut conn = self.checkout().await?;
         self.state_gateway
             .get_protocol_components(chain, system, ids, min_tvl, pagination_params, &mut conn)
+            .await
+    }
+
+    #[instrument(skip_all)]
+    async fn get_component_protocol_systems(
+        &self,
+        chain: &Chain,
+        ids: &[&str],
+    ) -> Result<HashMap<ComponentId, ProtocolSystem>, StorageError> {
+        let mut conn = self.checkout().await?;
+        self.state_gateway
+            .get_component_protocol_systems(chain, ids, &mut conn)
             .await
     }
 
@@ -528,12 +540,13 @@ impl ComponentPauseGateway for DirectGateway {
     async fn unpause_components(
         &self,
         chain: &Chain,
+        system: &str,
         component_ids: &[&str],
         unpause: &UnpauseRecord,
     ) -> Result<Vec<ComponentId>, StorageError> {
         let mut conn = self.checkout().await?;
         self.state_gateway
-            .unpause_components(chain, component_ids, unpause, &mut conn)
+            .unpause_components(chain, system, component_ids, unpause, &mut conn)
             .await
     }
 
