@@ -331,10 +331,14 @@ async fn load_active_components(
                 protocol_system::table
                     .on(protocol_system::id.eq(protocol_instance::protocol_system_id)),
             )
+            // Postgres does not carry `= ANY` across the join to `component_tvl`, so without the
+            // `ON` filter it plans and locks every TVL leaf. A `WHERE` filter would drop components
+            // without a TVL row.
             .left_join(
                 component_tvl::table.on(component_tvl::instance_id
                     .eq(protocol_component::instance_id)
-                    .and(component_tvl::protocol_component_id.eq(protocol_component::id))),
+                    .and(component_tvl::protocol_component_id.eq(protocol_component::id))
+                    .and(component_tvl::instance_id.eq_any(&instances))),
             )
             .filter(protocol_component::instance_id.eq_any(&instances))
             .into_boxed::<Pg>();
