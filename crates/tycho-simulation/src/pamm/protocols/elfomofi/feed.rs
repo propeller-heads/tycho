@@ -10,6 +10,7 @@ use crate::{
     book::{quote_tokens::usd_stablecoins_for_chain, BookFeedConfig, BookSnapshot, ReceivedAt},
     pamm::protocols::elfomofi::{
         client::ElfomofiClient, models::ElfomofiSupportedChain, source::ElfomofiBookSource,
+        FALLBACK_PROTOCOL_SYSTEM, PROTOCOL_SYSTEM,
     },
     snapshot_feed::{
         errors::FeedError,
@@ -33,13 +34,25 @@ pub struct ElfomofiFeedBuilder {
     book_config: BookFeedConfig,
     rpc_url: String,
     feed_config: Option<HttpFeedConfig>,
+    protocol_system: &'static str,
 }
 
 impl ElfomofiFeedBuilder {
     /// The feed runs on [`Self::default_feed_config`] for the configured chain unless
     /// [`Self::feed_config`] says otherwise.
     pub fn new(book_config: BookFeedConfig, rpc_url: String) -> Self {
-        Self { book_config, rpc_url, feed_config: None }
+        Self { book_config, rpc_url, feed_config: None, protocol_system: PROTOCOL_SYSTEM }
+    }
+
+    /// Settles this venue's swaps through Tycho's `ElfomofiFallbackRouter`, which falls back to a
+    /// solver-named pool when ElFomoFi reverts. Components then carry
+    /// [`FALLBACK_PROTOCOL_SYSTEM`] rather than [`PROTOCOL_SYSTEM`], which is what selects the
+    /// fallback encoder, and component ids of their own. The books are the same: ElFomoFi prices
+    /// the router as it prices Tycho's router, under the partner id it assigned to Tycho. Off by
+    /// default.
+    pub fn with_fallback_router(mut self) -> Self {
+        self.protocol_system = FALLBACK_PROTOCOL_SYSTEM;
+        self
     }
 
     /// The feed tuning a new builder runs on for `chain`: a poll every second, given two seconds
@@ -110,6 +123,7 @@ impl ElfomofiFeedBuilder {
                 client,
                 chain,
                 book_config: self.book_config,
+                protocol_system: self.protocol_system,
                 usd_quote_tokens,
                 max_read_lag: chain.max_read_lag(),
                 highest_block: AtomicU64::new(0),

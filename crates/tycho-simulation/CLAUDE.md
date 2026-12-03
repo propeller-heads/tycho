@@ -182,7 +182,8 @@ for any protocol indexed by Tycho.
   TVL filters, components), `state.rs` (cumulative ladders interpolated in integers; a swap's
   state records its fill, so the same direction continues at zero gas and the other is refused)
   and `feed.rs`. Its tests run on `test_support.rs` (a fake node and hand-built books) and
-  `testdata/` (one helper answer per chain).
+  `testdata/` (one helper answer per chain). `ElfomofiFeedBuilder::with_fallback_router()` stamps
+  its components `fallback:pamm:elfomofi`, for `ElfomofiFallbackRouter`; the books are the same.
   Hanji follows the same layout without `math.rs` (its level walk lives in `state.rs`), plus
   `market.rs` for the markets `BASE_DEPLOYMENT` pins (no API: a live test compares Hanji's market
   list with them); `hanji/mod.rs` documents which book it reads for which taker and why the

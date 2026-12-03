@@ -60,6 +60,10 @@ pub use models::ElfomofiSupportedChain;
 /// Protocol system stamped on every component this integration emits.
 pub const PROTOCOL_SYSTEM: &str = "pamm:elfomofi";
 
+/// Protocol system of the components a feed built
+/// [`with_fallback_router`](feed::ElfomofiFeedBuilder::with_fallback_router) emits.
+pub const FALLBACK_PROTOCOL_SYSTEM: &str = "fallback:pamm:elfomofi";
+
 /// Component type stamped on every pair this integration emits.
 pub(crate) const PROTOCOL_TYPE: &str = "elfomofi_pair";
 
@@ -83,6 +87,10 @@ mod tests {
     #[test]
     fn the_protocol_system_is_the_key_the_encoder_registry_expects() {
         assert_eq!(PROTOCOL_SYSTEM, tycho_execution::encoding::evm::ELFOMOFI_PROTOCOL_SYSTEM);
+        assert_eq!(
+            FALLBACK_PROTOCOL_SYSTEM,
+            tycho_execution::encoding::evm::ELFOMOFI_FALLBACK_PROTOCOL_SYSTEM
+        );
     }
 
     /// A swap priced on a state this module emits encodes with the floor re-quoted from that
@@ -124,5 +132,51 @@ mod tests {
 
         assert_eq!(BigUint::from_bytes_be(&data[72..104]), BigUint::from(2_985_000_000u64));
         assert_eq!(BigUint::from_bytes_be(&data[104..]), limit);
+    }
+
+    /// A fallback swap priced on the same state takes the same floor and limit from it, then the
+    /// fallback pool its `user_data` names.
+    #[test]
+    fn the_fallback_encoder_prices_its_floor_on_the_emitted_state() {
+        let pool = "0xd0b53d9277642d899df5c87a3966a349a798f224";
+        let component = ProtocolComponent {
+            id: "elfomofi".to_string(),
+            protocol_system: FALLBACK_PROTOCOL_SYSTEM.to_string(),
+            chain: tycho_common::models::Chain::Base,
+            tokens: vec![weth().address, usdc().address],
+            ..Default::default()
+        };
+        let state = weth_usdc_state();
+        let (limit, _) = state
+            .get_limits(weth().address, usdc().address)
+            .unwrap();
+        let swap = Swap::new(component, weth(), usdc(), BigUint::ZERO)
+            .with_estimated_amount_in(BigUint::from(1_000_000_000_000_000_000u64))
+            .with_protocol_state(Arc::new(state))
+            .with_user_data(Bytes::from(
+                format!(r#"{{"fallback_protocol":"uniswap_v3","pool":"{pool}"}}"#).as_bytes(),
+            ));
+        let executors =
+            format!(r#"{{"base": {{"{FALLBACK_PROTOCOL_SYSTEM}": "{}"}}}}"#, Bytes::zero(20));
+        let registry = SwapEncoderRegistry::new(tycho_common::models::Chain::Base)
+            .add_default_encoders(Some(executors))
+            .unwrap();
+        let context = EncodingContext {
+            router_address: None,
+            group_token_in: weth().address,
+            group_token_out: usdc().address,
+            origin: None,
+        };
+
+        let data = registry
+            .get_encoder(FALLBACK_PROTOCOL_SYSTEM)
+            .unwrap()
+            .encode_swap(&swap, &context)
+            .unwrap();
+
+        assert_eq!(BigUint::from_bytes_be(&data[72..104]), BigUint::from(2_985_000_000u64));
+        assert_eq!(BigUint::from_bytes_be(&data[104..136]), limit);
+        assert_eq!(data[136], 1);
+        assert_eq!(Bytes::from(data[137..].to_vec()), Bytes::from(pool));
     }
 }

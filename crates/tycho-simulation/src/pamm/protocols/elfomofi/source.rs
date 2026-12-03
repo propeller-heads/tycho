@@ -22,7 +22,7 @@ use crate::{
         client::ElfomofiClient,
         models::{decode_orderbooks, ElfomofiSupportedChain, HelperRead, PairBook},
         state::{BookSides, ElfomofiState},
-        PROTOCOL_SYSTEM, PROTOCOL_TYPE,
+        PROTOCOL_TYPE,
     },
     snapshot_feed::{errors::FeedError, http::HttpSource},
     utils::decimals_scale,
@@ -34,6 +34,8 @@ pub(super) struct ElfomofiBookSource {
     pub(super) client: ElfomofiClient,
     pub(super) chain: ElfomofiSupportedChain,
     pub(super) book_config: BookFeedConfig,
+    /// The protocol system the published components carry, which selects their encoder.
+    pub(super) protocol_system: &'static str,
     #[debug(skip)]
     pub(super) usd_quote_tokens: HashSet<Bytes>,
     pub(super) max_read_lag: Duration,
@@ -147,7 +149,7 @@ impl ElfomofiBookSource {
                     quote_balance: pair.balance_quote.clone(),
                 },
             );
-            let id = canonical_pair_id(&pair.base, &pair.quote);
+            let id = canonical_pair_id(self.protocol_system, &pair.base, &pair.quote);
             let Some(tvl) = book_tvl(&state, pair, &self.usd_quote_tokens, &usd_prices) else {
                 debug!(book = %id, "skipping ElFomoFi book with no tradable side or no value in USD");
                 continue;
@@ -159,7 +161,7 @@ impl ElfomofiBookSource {
                 continue;
             }
             books.insert(pair_book(
-                PROTOCOL_SYSTEM,
+                self.protocol_system,
                 PROTOCOL_TYPE,
                 self.chain.chain(),
                 id,
@@ -186,11 +188,11 @@ impl ElfomofiBookSource {
 
 /// The component id of a pair, with the two addresses in byte order so it does not change when
 /// the helper flips the pair round.
-pub(super) fn canonical_pair_id(a: &Bytes, b: &Bytes) -> Bytes {
+pub(super) fn canonical_pair_id(protocol_system: &str, a: &Bytes, b: &Bytes) -> Bytes {
     if a <= b {
-        pair_component_id(PROTOCOL_SYSTEM, a, b)
+        pair_component_id(protocol_system, a, b)
     } else {
-        pair_component_id(PROTOCOL_SYSTEM, b, a)
+        pair_component_id(protocol_system, b, a)
     }
 }
 
@@ -255,6 +257,7 @@ mod tests {
             base_book_config, big, bytes, helper_answer, now_secs, usdc, weth, weth_usdc_wire,
             wire_book, FakeNode, ASKS, BIDS, CBBTC, USDC, WETH,
         },
+        FALLBACK_PROTOCOL_SYSTEM, PROTOCOL_SYSTEM,
     };
 
     fn source(url: String, min_tvl_usd: f64) -> ElfomofiBookSource {
@@ -290,11 +293,33 @@ mod tests {
 
         let snapshot = source.fetch().await.unwrap();
 
-        let id = canonical_pair_id(&bytes(WETH), &bytes(USDC));
+        let id = canonical_pair_id(PROTOCOL_SYSTEM, &bytes(WETH), &bytes(USDC));
         assert_eq!(ids(&snapshot), [id.to_string()]);
         let book = &snapshot.books[&id.to_string()];
         assert_eq!(book.component.protocol_system, PROTOCOL_SYSTEM);
         assert_eq!(book.component.tokens.len(), 2);
+    }
+
+    /// A feed built for the fallback router publishes the same books under the fallback's
+    /// protocol system, which selects the fallback encoder, and ids of its own.
+    #[tokio::test]
+    async fn a_fallback_router_feed_labels_its_pairs_for_the_router() {
+        let node = FakeNode::serving(vec![fresh(vec![weth_usdc_wire()], 10)])
+            .spawn()
+            .await;
+        let source = ElfomofiFeedBuilder::new(base_book_config(0.0), node.server.url())
+            .with_fallback_router()
+            .build()
+            .unwrap()
+            .source;
+
+        let snapshot = source.fetch().await.unwrap();
+
+        let id = canonical_pair_id(FALLBACK_PROTOCOL_SYSTEM, &bytes(WETH), &bytes(USDC));
+        assert_eq!(ids(&snapshot), [id.to_string()]);
+        assert_ne!(id, canonical_pair_id(PROTOCOL_SYSTEM, &bytes(WETH), &bytes(USDC)));
+        let book = &snapshot.books[&id.to_string()];
+        assert_eq!(book.component.protocol_system, FALLBACK_PROTOCOL_SYSTEM);
     }
 
     /// The published state sells WETH down the bids and USDC down the asks, each capped by the
@@ -308,8 +333,9 @@ mod tests {
 
         let snapshot = source.fetch().await.unwrap();
 
-        let state =
-            &snapshot.books[&canonical_pair_id(&bytes(WETH), &bytes(USDC)).to_string()].state;
+        let state = &snapshot.books
+            [&canonical_pair_id(PROTOCOL_SYSTEM, &bytes(WETH), &bytes(USDC)).to_string()]
+            .state;
         let one_weth = big(1_000_000_000_000_000_000);
         let sold_weth = state
             .get_amount_out(one_weth, &weth(), &usdc())
@@ -461,7 +487,10 @@ mod tests {
 
         let snapshot = source.fetch().await.unwrap();
 
-        assert_eq!(ids(&snapshot), [canonical_pair_id(&bytes(WETH), &bytes(USDC)).to_string()]);
+        assert_eq!(
+            ids(&snapshot),
+            [canonical_pair_id(PROTOCOL_SYSTEM, &bytes(WETH), &bytes(USDC)).to_string()]
+        );
     }
 
     /// The WETH/USDC book holds 100 WETH at about 3,000 USDC and 1,000,000 USDC: about 1.3M USD.
@@ -478,7 +507,10 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(ids(&snapshot), [canonical_pair_id(&bytes(WETH), &bytes(USDC)).to_string()]);
+        assert_eq!(
+            ids(&snapshot),
+            [canonical_pair_id(PROTOCOL_SYSTEM, &bytes(WETH), &bytes(USDC)).to_string()]
+        );
     }
 
     #[tokio::test]
