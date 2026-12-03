@@ -8,8 +8,8 @@ This quickstart guide enables you to:
 
 ## How to run
 
-The example loads the chain's token list from Tycho, and each venue but Euclid needs its own
-credentials to serve live pricing data:
+The example loads the chain's token list from Tycho, and each venue but Euclid and Aqua0 needs its
+own credentials to serve live pricing data:
 
 ```bash
 export TYCHO_URL=<tycho-api-url-for-chain>
@@ -28,7 +28,8 @@ export NATIVE_API_KEY=<your-native-api-key>
 # Euclid's gateway is public and needs no key
 export EUCLID_ENABLED=true
 
-# Aqua0's API is public and needs no key
+# Aqua0's API is public and needs no key. It serves Base, Arbitrum, Polygon, Robinhood and Arc,
+# so run with --chain base or another of those.
 export AQUA0_ENABLED=true
 
 export METRIC_API_KEY=<your-metric-trading-key>
@@ -50,8 +51,9 @@ so the example works with no RFQ credentials at all. Pass `--disable-pamm` to le
 cargo run --release --example book_quickstart -- --disable-pamm
 ```
 
-`--all-pairs` builds the five RFQ venues as one component per venue instead of one per book, which
-is the layout a router uses to hold a route to the quotes a venue will sign for it:
+`--all-pairs` builds Bebop, Euclid, Hashflow, Liquorice and Native as one component per venue
+instead of one per book, which is the layout a router uses to hold a route to the quotes a venue
+will sign for it. Aqua0 stays one component per market:
 
 ```bash
 cargo run --release --example book_quickstart -- --all-pairs
@@ -82,7 +84,9 @@ export RPC_URL=<your-rpc-url>
 - **Credentials**: Contact each venue directly to obtain API credentials for accessing its live
   book. Euclid's is public: `EUCLID_ENABLED=true` turns it on, and `EUCLID_API_URL` points it
   at another gateway. Aqua0's is public too: `AQUA0_ENABLED=true` turns it on, and
-  `AQUA0_API_URL` points it at another deployment. The pAMM feeds need only `METRIC_API_KEY`; `--disable-pamm` leaves them out.
+  `AQUA0_API_URL` points it at another deployment. Aqua0 serves Base, Arbitrum, Polygon,
+  Robinhood and Arc, so pass `--chain base` or another of those; on the default `ethereum` its
+  feed stops after the first poll. The pAMM feeds need only `METRIC_API_KEY`; `--disable-pamm` leaves them out.
 
 ## What you'll see
 

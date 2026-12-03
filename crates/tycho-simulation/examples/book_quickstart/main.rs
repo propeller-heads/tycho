@@ -294,8 +294,8 @@ async fn main() {
         if let Ok(api_url) = env::var("AQUA0_API_URL") {
             builder = builder.base_url(api_url);
         }
-        // Aqua0 serves Base, Arbitrum, Polygon, Robinhood and Arc; elsewhere its first poll
-        // ends the feed.
+        // Aqua0 serves Base, Arbitrum, Polygon, Robinhood and Arc; on any other chain, the
+        // default ethereum included, its first poll ends the feed.
         match builder.build() {
             Ok(aqua0_feed) => {
                 feeds

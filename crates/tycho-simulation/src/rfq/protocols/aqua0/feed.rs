@@ -1,7 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
     future::Future,
-    num::NonZeroUsize,
     sync::Arc,
     time::Duration,
 };
@@ -13,11 +12,7 @@ use crate::{
     book::{chain_id, BookFeedConfig, BookSnapshot, ReceivedAt},
     rfq::{
         constants::DEFAULT_QUOTE_TIMEOUT,
-        protocols::aqua0::{
-            client::Aqua0Client,
-            source::{Aqua0BookSource, DEFAULT_STATE_CONCURRENCY},
-            AQUA0_API_URL,
-        },
+        protocols::aqua0::{client::Aqua0Client, source::Aqua0BookSource, AQUA0_API_URL},
     },
     snapshot_feed::{
         errors::FeedError,
@@ -43,7 +38,6 @@ pub struct Aqua0FeedBuilder {
     feed_config: HttpFeedConfig,
     quote_timeout: Duration,
     markets_refresh: Duration,
-    state_concurrency: NonZeroUsize,
     sample_sizes: HashMap<Bytes, Vec<BigUint>>,
 }
 
@@ -60,7 +54,6 @@ impl Aqua0FeedBuilder {
             feed_config: Self::default_feed_config(),
             quote_timeout: DEFAULT_QUOTE_TIMEOUT,
             markets_refresh: Duration::from_secs(60),
-            state_concurrency: DEFAULT_STATE_CONCURRENCY,
             sample_sizes: HashMap::new(),
         }
     }
@@ -95,14 +88,6 @@ impl Aqua0FeedBuilder {
         self
     }
 
-    /// How many of a poll's `/state` requests run at once; four by default. Aqua0 prices each pool
-    /// when asked, so more at once makes each answer slower, and a poll reading many pools can
-    /// run past its `request_timeout`. Lower it to be gentler on the API.
-    pub fn state_concurrency(mut self, requests_in_flight: NonZeroUsize) -> Self {
-        self.state_concurrency = requests_in_flight;
-        self
-    }
-
     /// The input sizes, in the token's smallest unit, to sample when selling `token`; at most
     /// eight. A token without an entry samples 1, 10, 100, 1,000 and 10,000 whole units.
     pub fn sample_sizes(mut self, token: Bytes, sizes: Vec<BigUint>) -> Self {
@@ -129,7 +114,9 @@ impl Aqua0FeedBuilder {
         if self.markets_refresh.is_zero() {
             return Err(FeedError::InvalidInput("markets_refresh must not be zero".into()));
         }
-        // Half the poll's deadline per request, so one hung pool cannot fail the whole poll.
+        // Each `/state` request gets half the poll's deadline, so a hung pool times out with time
+        // left for the others, which keep running meanwhile. A hung request that starts late in
+        // the poll can still run the poll past its deadline.
         let client = Aqua0Client::new(
             &self.base_url,
             chain_id,
@@ -144,7 +131,6 @@ impl Aqua0FeedBuilder {
                 self.usd_quote_tokens,
                 Arc::new(self.sample_sizes),
                 self.markets_refresh,
-                self.state_concurrency,
             ),
         })
     }

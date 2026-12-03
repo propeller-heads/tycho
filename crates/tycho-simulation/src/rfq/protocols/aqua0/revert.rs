@@ -1,7 +1,7 @@
 //! Names the cause of a failed Aqua0 fill from the transaction's revert data.
 
 use alloy::{
-    primitives::{Bytes, FixedBytes},
+    primitives::{Address, Bytes, FixedBytes},
     sol,
     sol_types::{sol_data, SolError, SolInterface, SolType},
 };
@@ -11,8 +11,8 @@ sol! {
     #[derive(Debug, PartialEq, Eq)]
     error WrappedError(address target, bytes4 selector, bytes reason, bytes details);
 
-    /// Every error a fill through Aqua0's hook can end with: the hook's own and those of the asset
-    /// vaults it settles through in `afterSwap`.
+    /// Every error a fill through Aqua0's hook can end with: the hook's own, those of the asset
+    /// vaults it settles through in `afterSwap`, and those of the libraries both use.
     #[derive(Debug, PartialEq, Eq)]
     interface Aqua0Hook {
         error EnforcedPause();
@@ -48,6 +48,7 @@ sol! {
         error ZeroAmount();
         error ZeroAddress();
         error SafeERC20FailedOperation(address token);
+        error InvalidTick(int24 tick);
     }
 }
 
@@ -68,15 +69,26 @@ pub enum Aqua0Revert {
     /// The hook or a vault it settles through refused the fill. `callback` is `BEFORE_SWAP` or
     /// `AFTER_SWAP`, or zero when the data was the bare error.
     Hook { callback: FixedBytes<4>, error: Aqua0HookErrors },
+    /// An `Error(string)` with a text reason, such as a token's revert inside the fill. `callback`
+    /// is set as for `Hook` when the reason came from inside the hook, and is zero otherwise.
+    Reason { callback: FixedBytes<4>, reason: String },
     /// Anything else, unwrapped as far as it goes.
     Other { data: Bytes },
 }
 
 /// Looks through `Error(string)` and `WrappedError`, in any order and up to four layers, and names
-/// the Aqua0 error inside.
-pub fn decode_revert(data: &[u8]) -> Aqua0Revert {
+/// the Aqua0 error inside. `hook` is the Aqua0 hook of the market that was filled, its component's
+/// `hooks` attribute.
+///
+/// A `WrappedError` from any other target is not Aqua0's and comes back as `Other`. So do errors
+/// that the router or other contracts can raise themselves (the OpenZeppelin and Uniswap V4
+/// library errors, and `InvalidSignature`, which Permit2 also defines), unless they come from
+/// inside a `WrappedError` from `hook`.
+pub fn decode_revert(data: &[u8], hook: Address) -> Aqua0Revert {
     let mut current = Bytes::copy_from_slice(data);
     let mut callback = FixedBytes::ZERO;
+    let mut from_hook = false;
+    let mut last_was_string = false;
     for _ in 0..MAX_LAYERS {
         if current.starts_with(&ERROR_STRING) {
             // The string holds raw bytes, so read it as `bytes`, which is encoded the same way.
@@ -84,17 +96,55 @@ pub fn decode_revert(data: &[u8]) -> Aqua0Revert {
                 break;
             };
             current = inner;
+            last_was_string = true;
         } else if let Ok(wrapped) = WrappedError::abi_decode(&current) {
+            if wrapped.target != hook {
+                return Aqua0Revert::Other { data: current };
+            }
             callback = wrapped.selector;
+            from_hook = true;
             current = wrapped.reason;
+            last_was_string = false;
         } else {
             break;
         }
     }
-    match Aqua0HookErrors::abi_decode(&current) {
-        Ok(error) => Aqua0Revert::Hook { callback, error },
-        Err(_) => Aqua0Revert::Other { data: current },
+    if let Ok(error) = Aqua0HookErrors::abi_decode(&current) {
+        if from_hook || !shared(&error) {
+            return Aqua0Revert::Hook { callback, error };
+        }
+        return Aqua0Revert::Other { data: current };
     }
+    if last_was_string {
+        if let Some(reason) = text(&current) {
+            return Aqua0Revert::Reason { callback, reason };
+        }
+    }
+    Aqua0Revert::Other { data: current }
+}
+
+/// Errors that contracts other than Aqua0's also raise, so a bare one is not Aqua0's.
+fn shared(error: &Aqua0HookErrors) -> bool {
+    use Aqua0HookErrors as E;
+    matches!(
+        error,
+        E::EnforcedPause(_) |
+            E::ReentrancyGuardReentrantCall(_) |
+            E::SafeERC20FailedOperation(_) |
+            E::AccessControlUnauthorizedAccount(_) |
+            E::ECDSAInvalidSignature(_) |
+            E::ECDSAInvalidSignatureLength(_) |
+            E::ECDSAInvalidSignatureS(_) |
+            E::InvalidSignature(_) |
+            E::NotPoolManager(_) |
+            E::InvalidTick(_)
+    )
+}
+
+/// `data` as a reason string, if it is printable UTF-8.
+fn text(data: &[u8]) -> Option<String> {
+    let reason = std::str::from_utf8(data).ok()?;
+    (!reason.is_empty() && !reason.chars().any(char::is_control)).then(|| reason.to_string())
 }
 
 impl Aqua0Revert {
@@ -110,7 +160,7 @@ impl Aqua0Revert {
                     "swap differs from the quote (input amount, direction or price limit)"
                 }
                 E::PositionNotOnOutputSide(_) | E::RangeNotSingleSided(_) => {
-                    "pool moved since the quote: an earlier fill on this market landed first"
+                    "pool moved since the quote: a fill it was not priced past landed first"
                 }
                 E::PositionOverdrawn(_) => "backing used, or the pool moved, since the quote",
                 E::RanOutOfBacking(_) | E::InsufficientSharedIdle(_) => {
@@ -126,7 +176,8 @@ impl Aqua0Revert {
                 E::ClassNotPool(_) |
                 E::NoRanges(_) |
                 E::TooManyRanges(_) |
-                E::DrawsNotSorted(_) => "quote is malformed or not signed by Aqua0",
+                E::DrawsNotSorted(_) |
+                E::InvalidTick(_) => "quote is malformed or not signed by Aqua0",
                 E::TokenHasNoVault(_) |
                 E::TooManyDraws(_) |
                 E::ClassNotRegistered(_) |
@@ -139,6 +190,7 @@ impl Aqua0Revert {
                 E::ZeroAddress(_) |
                 E::SafeERC20FailedOperation(_) => "fill refused by the hook",
             },
+            Self::Reason { .. } => "reverted with a reason string",
             Self::Other { .. } => "not an Aqua0 hook error",
         }
     }
@@ -148,7 +200,7 @@ impl Aqua0Revert {
     pub fn name(&self) -> Option<&'static str> {
         match self {
             Self::Hook { error, .. } => Some(error_name(error)),
-            Self::Other { .. } => None,
+            Self::Reason { .. } | Self::Other { .. } => None,
         }
     }
 }
@@ -180,21 +232,22 @@ mod tests {
     const HOOK: Address = address!("90a99a9c0B2Fe748e6600dc4A9A8b814292428C0");
     const LP: Address = address!("9b080ef51af94d120ce7b23b9a375bc7b0f8a044");
 
-    /// Zach's revert from the hook's beforeSwap, Arbitrum fork at block 527056494 (PR #1372
-    /// review).
-    const ZACH_INNER: [u8; 68] = hex!(
+    /// `PositionNotOnOutputSide` from the hook's `beforeSwap`, on an Arbitrum fork at block
+    /// 527056494.
+    const POSITION_NOT_ON_OUTPUT_SIDE: [u8; 68] = hex!(
         "fbeb6447"
         "0000000000000000000000009b080ef51af94d120ce7b23b9a375bc7b0f8a044"
         "0000000000000000000000000000000000000000000000000000000000000000"
     );
 
-    /// Zach's error inside `WrappedError` inside `Error(string)`, rebuilt from v4-core's
+    /// The same error inside `WrappedError` inside `Error(string)`, rebuilt from v4-core's
     /// `CustomRevert` and Tycho's `UniswapV4Executor` and checked with `cast`.
-    const ZACH_WRAPPED: &str = "0x08c379a00000000000000000000000000000000000000000000000000000000000000020000000000000000000000000000000000000000000000000000000000000014490bfb86500000000000000000000000090a99a9c0b2fe748e6600dc4a9a8b814292428c0575e24b400000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000008000000000000000000000000000000000000000000000000000000000000001000000000000000000000000000000000000000000000000000000000000000044fbeb64470000000000000000000000009b080ef51af94d120ce7b23b9a375bc7b0f8a0440000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004a9e35b2f0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000";
+    const ROUTER_POSITION_NOT_ON_OUTPUT_SIDE: &str = "0x08c379a00000000000000000000000000000000000000000000000000000000000000020000000000000000000000000000000000000000000000000000000000000014490bfb86500000000000000000000000090a99a9c0b2fe748e6600dc4a9a8b814292428c0575e24b400000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000008000000000000000000000000000000000000000000000000000000000000001000000000000000000000000000000000000000000000000000000000000000044fbeb64470000000000000000000000009b080ef51af94d120ce7b23b9a375bc7b0f8a0440000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004a9e35b2f0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000";
 
     /// Router revert data captured through Tycho Router V3, the V4 executor and Aqua0's live hook
     /// on an Arbitrum fork at block 527174560, from binding quotes Aqua0 signed for that router
-    /// (never sent on chain): a second same-direction quote after the first filled.
+    /// (never sent on chain): a same-direction quote that lands after a fill it was not priced
+    /// past.
     const ROUTER_RANGE_NOT_SINGLE_SIDED: &[u8] = &hex!(
         "08c379a0"
         "0000000000000000000000000000000000000000000000000000000000000020"
@@ -212,7 +265,7 @@ mod tests {
         "0000000000000000000000000000000000000000000000000000000000000000"
     );
 
-    /// As above: an opposite-direction quote after the first filled.
+    /// As above: an opposite-direction quote that lands after a fill it was signed before.
     const ROUTER_POSITION_OVERDRAWN: &[u8] = &hex!(
         "08c379a0"
         "0000000000000000000000000000000000000000000000000000000000000020"
@@ -285,24 +338,24 @@ mod tests {
 
     #[test]
     fn names_the_bare_hook_error() {
-        let decoded = decode_revert(&ZACH_INNER);
+        let decoded = decode_revert(&POSITION_NOT_ON_OUTPUT_SIDE, HOOK);
         assert_eq!(decoded, Aqua0Revert::Hook { callback: FixedBytes::ZERO, error: expected() });
         assert_eq!(decoded.name(), Some("PositionNotOnOutputSide"));
     }
 
     #[test]
     fn looks_through_error_string_and_wrapped_error() {
-        let decoded = decode_revert(&wrap(BEFORE_SWAP, &ZACH_INNER));
+        let decoded = decode_revert(&wrap(BEFORE_SWAP, &POSITION_NOT_ON_OUTPUT_SIDE), HOOK);
         assert_eq!(decoded, Aqua0Revert::Hook { callback: BEFORE_SWAP.into(), error: expected() });
         assert!(decoded.cause().contains("pool moved"));
     }
 
     #[test]
     fn decodes_the_full_router_revert() {
-        let data = hex::decode(ZACH_WRAPPED).unwrap();
-        assert_eq!(data, wrap(BEFORE_SWAP, &ZACH_INNER));
+        let data = hex::decode(ROUTER_POSITION_NOT_ON_OUTPUT_SIDE).unwrap();
+        assert_eq!(data, wrap(BEFORE_SWAP, &POSITION_NOT_ON_OUTPUT_SIDE));
         assert_eq!(
-            decode_revert(&data),
+            decode_revert(&data, HOOK),
             Aqua0Revert::Hook { callback: BEFORE_SWAP.into(), error: expected() }
         );
     }
@@ -444,6 +497,11 @@ mod tests {
                 hex!("5274afe7"),
                 E::SafeERC20FailedOperation(H::SafeERC20FailedOperation { token: other }),
             ),
+            (
+                "InvalidTick",
+                hex!("8b86327a"),
+                E::InvalidTick(H::InvalidTick { tick: alloy::primitives::aliases::I24::MAX }),
+            ),
         ]
     }
 
@@ -455,7 +513,7 @@ mod tests {
             assert_eq!(error.selector(), selector, "{name} selector");
             let inner = error.abi_encode();
             for callback in [BEFORE_SWAP, AFTER_SWAP] {
-                let decoded = decode_revert(&wrap(callback, &inner));
+                let decoded = decode_revert(&wrap(callback, &inner), HOOK);
                 assert_eq!(decoded.name(), Some(name));
                 assert_eq!(
                     decoded,
@@ -463,11 +521,13 @@ mod tests {
                     "{name}"
                 );
             }
-            assert_eq!(
-                decode_revert(&inner),
-                Aqua0Revert::Hook { callback: FixedBytes::ZERO, error },
-                "{name} bare"
-            );
+            // Bare, only the errors no other contract raises are Aqua0's.
+            let bare = if shared(&error) {
+                Aqua0Revert::Other { data: inner.clone().into() }
+            } else {
+                Aqua0Revert::Hook { callback: FixedBytes::ZERO, error }
+            };
+            assert_eq!(decode_revert(&inner, HOOK), bare, "{name} bare");
         }
     }
 
@@ -477,7 +537,7 @@ mod tests {
     #[case::panic(hex!("4e487b710000000000000000000000000000000000000000000000000000000000000011").to_vec())]
     #[case::truncated_error_string(hex!("08c379a000").to_vec())]
     fn anything_else_comes_back_as_raw_bytes(#[case] data: Vec<u8>) {
-        let decoded = decode_revert(&data);
+        let decoded = decode_revert(&data, HOOK);
         assert_eq!(decoded, Aqua0Revert::Other { data: data.into() });
         assert_eq!(decoded.name(), None);
         assert_eq!(decoded.cause(), "not an Aqua0 hook error");
@@ -487,18 +547,65 @@ mod tests {
     fn an_unknown_error_inside_the_wrappers_is_unwrapped() {
         let inner = hex!("deadbeef");
         assert_eq!(
-            decode_revert(&wrap(AFTER_SWAP, &inner)),
+            decode_revert(&wrap(AFTER_SWAP, &inner), HOOK),
             Aqua0Revert::Other { data: inner.to_vec().into() }
+        );
+    }
+
+    /// Uniswap V4 wraps every hook's revert, so a `WrappedError` from another pool's hook in the
+    /// route is not Aqua0's, even when the error inside is one Aqua0 also raises.
+    #[test]
+    fn a_wrapped_error_from_another_hook_is_not_aqua0s() {
+        let other_hook = LP;
+        for inner in [POSITION_NOT_ON_OUTPUT_SIDE.to_vec(), H::EnforcedPause {}.abi_encode()] {
+            let Aqua0Revert::Other { data } = decode_revert(&wrap(AFTER_SWAP, &inner), other_hook)
+            else {
+                panic!("another hook's error decoded as Aqua0's");
+            };
+            assert!(data.starts_with(&WrappedError::SELECTOR));
+        }
+    }
+
+    /// The router's own pause, reentrancy guard and token transfers raise the same OpenZeppelin
+    /// errors; bare, they are the router's.
+    #[rstest]
+    #[case::paused(H::EnforcedPause {}.abi_encode())]
+    #[case::reentered(H::ReentrancyGuardReentrantCall {}.abi_encode())]
+    #[case::transfer_failed(H::SafeERC20FailedOperation { token: LP }.abi_encode())]
+    fn a_bare_shared_error_is_not_aqua0s(#[case] data: Vec<u8>) {
+        let decoded = decode_revert(&data, HOOK);
+        assert_eq!(decoded, Aqua0Revert::Other { data: data.into() });
+        assert_eq!(decoded.name(), None);
+    }
+
+    /// A token's `Error(string)` from inside the fill comes back as text, with the callback.
+    #[test]
+    fn a_reason_string_comes_back_as_text() {
+        let reason = "ERC20: transfer amount exceeds balance";
+        let token_revert = [
+            ERROR_STRING.as_slice(),
+            &<(sol_data::String,)>::abi_encode_params(&(reason.to_string(),)),
+        ]
+        .concat();
+        let decoded = decode_revert(&wrap(AFTER_SWAP, &token_revert), HOOK);
+        assert_eq!(
+            decoded,
+            Aqua0Revert::Reason { callback: AFTER_SWAP.into(), reason: reason.to_string() }
+        );
+        assert_eq!(decoded.cause(), "reverted with a reason string");
+        assert_eq!(
+            decode_revert(&token_revert, HOOK),
+            Aqua0Revert::Reason { callback: FixedBytes::ZERO, reason: reason.to_string() }
         );
     }
 
     /// Real router reverts decode to the hook error inside, from `beforeSwap`.
     #[rstest]
-    #[case::same_direction_after_a_fill(
+    #[case::same_direction_after_a_fill_it_was_not_priced_past(
         ROUTER_RANGE_NOT_SINGLE_SIDED,
         Aqua0HookErrors::RangeNotSingleSided(H::RangeNotSingleSided { lp: LP, position: 0 })
     )]
-    #[case::opposite_direction_after_a_fill(
+    #[case::opposite_direction_after_a_fill_it_was_signed_before(
         ROUTER_POSITION_OVERDRAWN,
         Aqua0HookErrors::PositionOverdrawn(H::PositionOverdrawn { lp: LP, position: 0 })
     )]
@@ -512,7 +619,10 @@ mod tests {
     )]
     #[case::no_quote(ROUTER_UNSIGNED_SWAP, Aqua0HookErrors::UnsignedSwap(H::UnsignedSwap {}))]
     fn decodes_captured_router_reverts(#[case] data: &[u8], #[case] error: Aqua0HookErrors) {
-        assert_eq!(decode_revert(data), Aqua0Revert::Hook { callback: BEFORE_SWAP.into(), error });
+        assert_eq!(
+            decode_revert(data, HOOK),
+            Aqua0Revert::Hook { callback: BEFORE_SWAP.into(), error }
+        );
     }
 
     /// The README's errors table lists every error the decoder knows, each with its selector,

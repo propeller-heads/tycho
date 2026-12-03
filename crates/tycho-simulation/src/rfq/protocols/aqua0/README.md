@@ -23,8 +23,8 @@ The feed takes a chain and the token universe. Every poll it reads `GET /markets
 (refreshed every minute, `markets_refresh`), then `GET /state` for each listed market whose tokens
 are in the universe, and publishes one component per market. A market the backend stops listing,
 or that has no quotable liquidity right now, is left out of the snapshot, which removes it. Aqua0
-prices each pool when asked, so a poll reads four pools at a time (`state_concurrency`) rather
-than all of them at once.
+prices each pool when asked, so a poll reads four pools at a time rather than all of them at once.
+A slow answer holds up only its own slot.
 
 Each token is sampled at 1, 10, 100, 1,000 and 10,000 whole units unless `sample_sizes` names
 other sizes. Levels expire 10 seconds after the backend prices them. Gas per level is Aqua0's
@@ -55,8 +55,9 @@ and `/markets` agree with each other, not that the hook is Aqua0's.
 ## Binding quotes
 
 `POST /quote` returns signed `hookData` for one exact-input fill. A quote can be filled for 45
-seconds. Its LP backing stays reserved for about 60 seconds, until 15 seconds after that deadline.
-It is requested inside `encode_solutions`, so encode an Aqua0 route only to execute it. If anything
+seconds, and it reserves LP backing for a while longer; the Aqua0 section of the
+[solver docs](../../../../../../docs/for-solvers/request-for-quote-protocols.md) says how long. It
+is requested inside `encode_solutions`, so encode an Aqua0 route only to execute it. If anything
 in front of the API answers `429`, the client stops requesting approvals and publishes no Aqua0
 markets until `Retry-After` has passed (at most five minutes), and an encode in the meantime fails
 with a recoverable error. There is no call to release a quote; its hold ends on its own, or at once
@@ -86,16 +87,10 @@ breaks them still gets a binding quote, which holds backing until its hold ends,
 chain instead of filling at another amount. In simulation, the state a fill returns quotes nothing
 more, so the same market cannot fill twice in a route.
 
-Several open quotes on one market are fine, from one `encode_solutions` call or several. Each new
-quote is priced as if the open quotes before it on that market fill: a later quote in the same
-direction is priced past the earlier ones, so each can fill when they land in the order they were
-signed. Two cases still revert in the hook's `beforeSwap`: an earlier same-direction quote that
-lands after a later one (`RangeNotSingleSided` or `PositionNotOnOutputSide`), and a quote in the
-other direction that lands after a fill it was signed before (`PositionOverdrawn`). Quotes also
-compete for backing, also when they come from the same caller, and Tycho encodes the solutions of
-one `encode_solutions` call in parallel. A quote that does not fit the backing left after the open
-ones is refused, and then the whole call fails. A quote that reverts or goes unused keeps its
-backing held until its hold ends.
+How several open quotes on one market are priced, and which landing orders fill, is in the same
+Aqua0 section of the solver docs. A quote that lands out of order reverts in `beforeSwap` with
+`RangeNotSingleSided` or `PositionNotOnOutputSide` (same direction) or `PositionOverdrawn`
+(other direction). A quote that reverts or goes unused keeps its backing held until its hold ends.
 
 Set the gas limit at least 30% above Tycho's gas estimate, or use `eth_estimateGas` on the encoded
 transaction. The fill adds and removes its JIT ranges inside the swap, so it needs more gas while
@@ -108,14 +103,32 @@ That was measured on a one-range fill, so for fills with more ranges `eth_estima
 A failed Aqua0 fill reverts with one of the hook's errors, or one of the asset vaults it settles
 through in `afterSwap`. It reaches the router inside Uniswap V4's
 `WrappedError(address,bytes4,bytes,bytes)`, which the V4 executor passes up inside an
-`Error(string)`. `revert::decode_revert` looks through both and returns the error with its
-arguments and the callback it came from; `cause()` names the cause in plain words.
+`Error(string)`. `revert::decode_revert(data, hook)` looks through both and returns the error with
+its arguments and the callback it came from; `cause()` names the cause in plain words. `hook` is
+the market's hook, the component's `hooks` attribute. A `WrappedError` from any other hook is not
+Aqua0's. Other contracts in the route, the router among them, raise some of the same errors:
+`EnforcedPause`, `ReentrancyGuardReentrantCall`, `SafeERC20FailedOperation`,
+`AccessControlUnauthorizedAccount` and the `ECDSA` errors from OpenZeppelin, `NotPoolManager` and
+`InvalidTick` from Uniswap V4, and `InvalidSignature`, which Permit2 also defines. These count as
+Aqua0's only inside a `WrappedError` from `hook`. An `Error(string)` with a text reason, such as a
+token's revert inside the fill, comes back as that text.
+
+Raised in either callback:
+
+| Error | Selector | When it fires |
+|---|---|---|
+| `EnforcedPause()` | `0xd93c0665` | The hook is paused, or in `afterSwap` a vault it settles through. |
+| `InvalidTick(int24)` | `0x8b86327a` | A quoted range has a tick outside Uniswap V4's bounds. |
+| `TokenHasNoVault(address)` | `0x0a057e82` | A pool token has no Aqua0 vault. |
+| `DrawsNotSorted(address,uint8)` | `0xa2e9ebdb` | The quote's positions are out of order. |
+| `RangeNotCommitted(uint256,address,uint8)` | `0x8f9dff3c` | The LP changed or removed its range since the quote. |
+| `ReentrancyGuardReentrantCall()` | `0x3ee5aeb5` | Re-entry. |
+| `NotPoolManager()` | `0xae18210a` | Something other than the pool manager called the hook. |
 
 Raised in `beforeSwap`:
 
 | Error | Selector | When it fires |
 |---|---|---|
-| `EnforcedPause()` | `0xd93c0665` | The hook is paused. A paused vault raises it in `afterSwap`. |
 | `UnsignedSwap()` | `0xfbdd5f9b` | The hook data carries no Aqua0 quote. |
 | `InvalidSignature()` | `0x8baa579f` | The quote names another pool, or Aqua0 did not sign it. |
 | `JitPositionPaused()` | `0x3c853ab7` | Aqua0 paused the pool. |
@@ -129,14 +142,9 @@ Raised in `beforeSwap`:
 | `NonceUsed(uint256)` | `0x1be5cb2f` | The quote already filled once. |
 | `NoRanges()` | `0x6a05e465` | The quote names no positions. |
 | `TooManyRanges(uint256,uint256)` | `0x34f94fea` | The quote names more positions than the hook allows. |
-| `DrawsNotSorted(address,uint8)` | `0xa2e9ebdb` | The quote's positions are out of order. |
-| `TokenHasNoVault(address)` | `0x0a057e82` | A pool token has no Aqua0 vault. |
-| `RangeNotCommitted(uint256,address,uint8)` | `0x8f9dff3c` | The LP changed or removed its range since the quote. |
-| `RangeNotSingleSided(address,uint8)` | `0x1a0fc9ca` | An earlier fill moved the pool's price into the quoted range. |
-| `PositionNotOnOutputSide(address,uint8)` | `0xfbeb6447` | An earlier fill moved the pool's price past the quoted range. |
+| `RangeNotSingleSided(address,uint8)` | `0x1a0fc9ca` | A fill the quote was not priced past moved the pool's price into the quoted range. |
+| `PositionNotOnOutputSide(address,uint8)` | `0xfbeb6447` | A fill the quote was not priced past moved the pool's price past the quoted range. |
 | `PositionOverdrawn(address,uint8)` | `0x9da84719` | The position no longer backs the quote at the pool's price: backing was used, or the pool moved. |
-| `ReentrancyGuardReentrantCall()` | `0x3ee5aeb5` | Re-entry. |
-| `NotPoolManager()` | `0xae18210a` | Something other than the pool manager called the hook. |
 
 Raised in `afterSwap`, by the hook or a vault it settles through:
 

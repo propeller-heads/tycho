@@ -1,6 +1,5 @@
 use std::{
     collections::{HashMap, HashSet},
-    num::NonZeroUsize,
     str::FromStr,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -35,10 +34,9 @@ const STALE_MARKETS_FACTOR: u32 = 5;
 /// The first wait before reading a failed market list again; it doubles up to `markets_refresh`.
 const MARKETS_RETRY: Duration = Duration::from_secs(5);
 
-/// How many `/state` requests a poll runs at once unless the builder says otherwise. Aqua0 prices
-/// each pool when asked, so asking for every listed pool at once slows each answer past its
-/// deadline.
-pub const DEFAULT_STATE_CONCURRENCY: NonZeroUsize = NonZeroUsize::new(4).unwrap();
+/// How many `/state` requests a poll runs at once. Aqua0 prices each pool when asked, so asking
+/// for every listed pool at once slows each answer past its deadline.
+const STATE_CONCURRENCY: usize = 4;
 
 /// V4's largest static LP fee. A pool key fee above it is the dynamic-fee flag or invalid.
 const MAX_LP_FEE: u32 = 1_000_000;
@@ -57,8 +55,6 @@ pub struct Aqua0BookSource {
     #[debug(skip)]
     pub(crate) sample_sizes: Arc<HashMap<Bytes, Vec<BigUint>>>,
     pub(crate) markets_refresh: Duration,
-    /// `/state` requests in flight at once.
-    pub(crate) state_concurrency: NonZeroUsize,
     #[debug(skip)]
     pub(crate) markets: Mutex<Option<(Instant, Vec<Aqua0Market>)>>,
     /// Failed market list reads in a row, and when the next read may go out.
@@ -73,7 +69,6 @@ impl Aqua0BookSource {
         usd_quote_tokens: Arc<HashSet<Bytes>>,
         sample_sizes: Arc<HashMap<Bytes, Vec<BigUint>>>,
         markets_refresh: Duration,
-        state_concurrency: NonZeroUsize,
     ) -> Self {
         Self {
             client,
@@ -81,7 +76,6 @@ impl Aqua0BookSource {
             usd_quote_tokens,
             sample_sizes,
             markets_refresh,
-            state_concurrency,
             markets: Mutex::new(None),
             markets_retry: Mutex::new((0, None)),
         }
@@ -172,13 +166,16 @@ impl Aqua0BookSource {
         }
     }
 
+    /// The market's `/state` answer, returned with the market it belongs to.
     async fn state_of(
         &self,
         (market, token0, token1): (Aqua0Market, Token, Token),
-    ) -> Result<StateAnswer, FeedError> {
-        self.client
+    ) -> (Aqua0Market, Token, Token, Result<StateAnswer, FeedError>) {
+        let answer = self
+            .client
             .fetch_state(&market, &self.samples(&token0), &self.samples(&token1))
-            .await
+            .await;
+        (market, token0, token1, answer)
     }
 
     fn samples(&self, token: &Token) -> String {
@@ -228,10 +225,10 @@ impl HttpSource for Aqua0BookSource {
             })
             .collect();
 
-        // In order, so each answer lines up with its market below.
-        let answers: Vec<_> = stream::iter(wanted.clone())
+        // A slow answer holds only its own slot; the others keep starting new requests.
+        let answers: Vec<_> = stream::iter(wanted)
             .map(|market| self.state_of(market))
-            .buffered(self.state_concurrency.get())
+            .buffer_unordered(STATE_CONCURRENCY)
             .collect()
             .await;
 
@@ -241,15 +238,15 @@ impl HttpSource for Aqua0BookSource {
         // keep a poll where every other market failed from counting as failed.
         let mut answered = 0;
         let mut failed = 0;
-        for ((market, token0, token1), answer) in wanted.iter().zip(answers) {
+        for (market, token0, token1, answer) in answers {
             if !matches!(answer, Ok(StateAnswer::NoLiquidity)) {
                 answered += 1;
             }
             match answer {
                 Ok(StateAnswer::Quotable(state)) => {
                     let component_id = state.component_id.clone();
-                    let clears = self.clears_min_tvl(&state, token0, token1, &component_id);
-                    match book(&self.client, market, *state, token0, token1, now) {
+                    let clears = self.clears_min_tvl(&state, &token0, &token1, &component_id);
+                    match book(&self.client, &market, *state, &token0, &token1, now) {
                         Ok(book) if clears => books.insert(book),
                         Ok(_) => {}
                         Err(why) => {
@@ -615,7 +612,6 @@ pub mod tests {
             Arc::new(HashSet::new()),
             Arc::new(HashMap::new()),
             Duration::from_secs(60),
-            DEFAULT_STATE_CONCURRENCY,
         );
 
         let books = source.fetch().await.unwrap().books;
@@ -668,7 +664,6 @@ pub mod tests {
             Arc::new(HashSet::new()),
             Arc::new(HashMap::new()),
             Duration::from_secs(60),
-            DEFAULT_STATE_CONCURRENCY,
         );
         assert!(source
             .fetch()
@@ -697,7 +692,6 @@ pub mod tests {
             Arc::new(usd),
             Arc::new(HashMap::new()),
             refresh,
-            DEFAULT_STATE_CONCURRENCY,
         )
     }
 
@@ -758,7 +752,8 @@ pub mod tests {
             .is_empty());
     }
 
-    /// A poll asks for at most `state_concurrency` pools at once, and still reads every pool.
+    /// A poll keeps exactly `STATE_CONCURRENCY` `/state` requests in flight, and still reads every
+    /// pool.
     #[tokio::test]
     async fn a_poll_bounds_its_state_requests_in_flight() {
         let good = market_of(&recorded(POLYGON_STATE));
@@ -793,10 +788,13 @@ pub mod tests {
 
         let arrivals = arrivals.lock().unwrap();
         assert_eq!(arrivals.len(), pools.len(), "every pool is read");
-        // The request after the first `limit` waits for one of them to answer, which load can only
-        // delay further.
-        let limit = DEFAULT_STATE_CONCURRENCY.get();
-        assert!(arrivals[limit].duration_since(arrivals[0]) >= delay);
+        // Every answer takes `delay`, so the requests that start before the first one answers are
+        // the ones in flight at once.
+        let first_round = arrivals
+            .iter()
+            .filter(|at| at.duration_since(arrivals[0]) < delay)
+            .count();
+        assert_eq!(first_round, STATE_CONCURRENCY);
     }
 
     /// Markets with no liquidity do not count: one empty market and one that fails its checks
@@ -974,7 +972,6 @@ pub mod tests {
             Arc::new(HashSet::new()),
             Arc::new(HashMap::from([(Bytes::zero(20), vec![BigUint::from(5u32)])])),
             Duration::from_secs(60),
-            DEFAULT_STATE_CONCURRENCY,
         );
         assert_eq!(
             source.samples(&token("0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359", Chain::Polygon)),
