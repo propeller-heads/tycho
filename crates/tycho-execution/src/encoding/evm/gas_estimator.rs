@@ -64,6 +64,7 @@ pub fn is_callback_protocol(protocol_system: &str) -> bool {
 /// [`optimizable_transfer_in`] for the full classification.
 pub const PROTOCOLS_OPTIMIZABLE_TRANSFER_IN: &[&str] = &[
     "biconomy",
+    "dodo_amm_v2",
     "erc4626",
     "maverick_v2",
     "uniswap_v2",
@@ -538,12 +539,14 @@ mod tests {
         Bytes::from(vec![0x03u8; 20])
     }
 
-    #[test]
-    fn test_single_optimizable_transfer_in() {
-        // uniswap_v2 is in PROTOCOLS_OPTIMIZABLE_TRANSFER_IN: the router-to-pool input transfer is
+    #[rstest]
+    #[case::uniswap_v2("uniswap_v2")]
+    #[case::dodo_amm_v2("dodo_amm_v2")]
+    fn test_single_optimizable_transfer_in(#[case] protocol_system: &str) {
+        // Both are in PROTOCOLS_OPTIMIZABLE_TRANSFER_IN: the router-to-pool input transfer is
         // skipped (tokens are sent directly). Only the user transfer and the fee path transfer
         // remain.
-        let solution = make_solution(vec![make_swap("uniswap_v2")]);
+        let solution = make_solution(vec![make_swap(protocol_system)]);
         let gas = estimate_gas_usage(&solution, Strategy::Single);
 
         // user transfer (TransferFrom)         40_000  ← DEFAULT_TOKEN_TRANSFER_GAS

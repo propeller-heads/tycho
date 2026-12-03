@@ -59,6 +59,7 @@ const deploy_protocols = {
         "aerodrome_v1",
         "native_wrapper",
         "lunarbase",
+        "dodo_amm_v2",
         "biconomy",
         "pamm:baibai",
         "pamm:hanji",

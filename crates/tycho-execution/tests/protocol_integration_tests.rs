@@ -4524,7 +4524,7 @@ fn test_sequential_encoding_strategy_sky() {
 
 /// Writes the calldata of `swaps`, encoded as one route on Base for Bob, under `name`. The route
 /// sells `amount` of the first swap's input for the last swap's output, with a minimum of 1.
-fn write_route_on_base(name: &str, amount: u64, swaps: Vec<Swap>) {
+fn write_route_on_base(name: &str, amount: u128, swaps: Vec<Swap>) {
     let token_in = swaps[0].token_in().address.clone();
     let token_out = swaps
         .last()
@@ -5177,5 +5177,100 @@ fn test_evm_single_encoding_strategy_montra_grouped_sell_then_buy(
             user_transfer_type: UserTransferType::TransferFromPermit2,
             client_fee_bps: 1_000_000,
         },
+    );
+}
+
+const DODO_WETH: &str = "0x4200000000000000000000000000000000000006";
+const DODO_ZBTC: &str = "0xa4ec5895bdcd4b48a86839aaf0a263125eab997d";
+const DODO_POLYMARKET: &str = "0xc8c247c166a25972ec0f6f8c1ea04a2141073b07";
+/// DODO AMM V2 pairs on Base: ZBTC/Polymarket at fees 1, 5 and 100 bps, and WETH/ZBTC at 30.
+const DODO_ZBTC_POLYMARKET_FEE_1: &str = "0x9b2ed2b8578e105d94d1df36c5d836d54abdfaa9";
+const DODO_ZBTC_POLYMARKET_FEE_5: &str = "0x4c02826fb6b8c385074ca959eea42bebee322231";
+const DODO_ZBTC_POLYMARKET_FEE_100: &str = "0xee68226a772b1d0d514d01f346de279748880bfd";
+const DODO_WETH_ZBTC_FEE_30: &str = "0x49412f7a4d33367a8101d3df2a94f0e84d987ccf";
+
+/// A swap on the DODO AMM V2 `pair` with fee `fee_bps`, selling `token_in` for `token_out`.
+fn dodo_amm_v2_swap(pair: &str, fee_bps: i64, token_in: &str, token_out: &str) -> Swap {
+    Swap::new(
+        ProtocolComponent {
+            id: pair.into(),
+            protocol_system: "dodo_amm_v2".into(),
+            static_attributes: HashMap::from([(
+                "fee".into(),
+                Bytes::from(BigInt::from(fee_bps).to_signed_bytes_be()),
+            )]),
+            ..Default::default()
+        },
+        default_token(Bytes::from(token_in)),
+        default_token(Bytes::from(token_out)),
+        BigUint::ZERO,
+    )
+}
+
+#[test]
+fn test_single_encoding_strategy_dodo_amm_v2_zero_for_one() {
+    // ZBTC -> (DODO AMM V2, fee 5) -> Polymarket
+    write_route_on_base(
+        "test_single_encoding_strategy_dodo_amm_v2_zero_for_one",
+        1_000_000_000_000_000,
+        vec![dodo_amm_v2_swap(DODO_ZBTC_POLYMARKET_FEE_5, 5, DODO_ZBTC, DODO_POLYMARKET)],
+    );
+}
+
+#[test]
+fn test_single_encoding_strategy_dodo_amm_v2_one_for_zero() {
+    // Polymarket -> (DODO AMM V2, fee 5) -> ZBTC
+    write_route_on_base(
+        "test_single_encoding_strategy_dodo_amm_v2_one_for_zero",
+        10_000_000_000_000_000_000_000,
+        vec![dodo_amm_v2_swap(DODO_ZBTC_POLYMARKET_FEE_5, 5, DODO_POLYMARKET, DODO_ZBTC)],
+    );
+}
+
+#[test]
+fn test_single_encoding_strategy_dodo_amm_v2_fee_1() {
+    // ZBTC -> (DODO AMM V2, fee 1) -> Polymarket
+    write_route_on_base(
+        "test_single_encoding_strategy_dodo_amm_v2_fee_1",
+        1_000_000_000_000_000,
+        vec![dodo_amm_v2_swap(DODO_ZBTC_POLYMARKET_FEE_1, 1, DODO_ZBTC, DODO_POLYMARKET)],
+    );
+}
+
+#[test]
+fn test_single_encoding_strategy_dodo_amm_v2_fee_100() {
+    // Polymarket -> (DODO AMM V2, fee 100) -> ZBTC
+    write_route_on_base(
+        "test_single_encoding_strategy_dodo_amm_v2_fee_100",
+        10_000_000_000_000_000_000_000,
+        vec![dodo_amm_v2_swap(DODO_ZBTC_POLYMARKET_FEE_100, 100, DODO_POLYMARKET, DODO_ZBTC)],
+    );
+}
+
+#[test]
+fn test_sequential_encoding_strategy_dodo_amm_v2() {
+    // WETH -> (DODO AMM V2, fee 30) -> ZBTC -> (DODO AMM V2, fee 5) -> Polymarket. The second hop
+    // is funded only by the first hop's output, which the first pair sends straight to the second.
+    write_route_on_base(
+        "test_sequential_encoding_strategy_dodo_amm_v2",
+        1_000_000_000_000_000,
+        vec![
+            dodo_amm_v2_swap(DODO_WETH_ZBTC_FEE_30, 30, DODO_WETH, DODO_ZBTC),
+            dodo_amm_v2_swap(DODO_ZBTC_POLYMARKET_FEE_5, 5, DODO_ZBTC, DODO_POLYMARKET),
+        ],
+    );
+}
+
+#[test]
+fn test_split_encoding_strategy_dodo_amm_v2() {
+    // ZBTC -> Polymarket, 40% through the fee 5 pair and the rest through the fee 1 pair.
+    write_route_on_base(
+        "test_split_encoding_strategy_dodo_amm_v2",
+        1_000_000_000_000_000,
+        vec![
+            dodo_amm_v2_swap(DODO_ZBTC_POLYMARKET_FEE_5, 5, DODO_ZBTC, DODO_POLYMARKET)
+                .with_split(0.4),
+            dodo_amm_v2_swap(DODO_ZBTC_POLYMARKET_FEE_1, 1, DODO_ZBTC, DODO_POLYMARKET),
+        ],
     );
 }

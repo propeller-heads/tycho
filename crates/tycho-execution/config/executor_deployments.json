@@ -175,6 +175,13 @@
       "args": ["0x4200000000000000000000000000000000000006"]
     },
     "lunarbase": { "contract": "LunarBaseExecutor", "args": [] },
+    "dodo_amm_v2": {
+      "contract": "DodoAmmV2Executor",
+      "args": [
+        "0x1909B6842964030aF3897bdf8ba760bD91439463",
+        "0x2ebf1082215ab683deab4ee8ff50d42205db2059829b641717ab3f61f18d481a"
+      ]
+    },
     "biconomy": { "contract": "PropAMMExecutor", "args": [] },
     "fallback": {
       "contract": "PropAMMFallbackExecutor",

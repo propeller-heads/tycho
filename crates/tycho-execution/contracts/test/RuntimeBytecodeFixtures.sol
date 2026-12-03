@@ -86,6 +86,7 @@ abstract contract RuntimeBytecodeFixtures is CommonBase, StdCheats {
         _executor("BalancerV3", "ethereum", "vm:balancer_v3");
         _executor("Biconomy", "base", "biconomy");
         _executor("Curve", "ethereum", "vm:curve");
+        _executor("DodoAmmV2", "base", "dodo_amm_v2");
         _executor("EkuboV3", "ethereum", "ekubo_v3");
         _executor("EkuboV3Robinhood", "robinhood", "ekubo_v3");
         _executor("FermiSwap", "ethereum", "vm:fermiswap");
@@ -204,8 +205,8 @@ abstract contract RuntimeBytecodeFixtures is CommonBase, StdCheats {
         );
         string memory contractName =
             vm.parseJsonString(_deployments, string.concat(key, ".contract"));
-        // `args` holds addresses and unsigned integers, which are all static types, so packing
-        // each one into a full word is their constructor encoding. A value that does not parse as
+        // `args` holds addresses, unsigned integers and bytes32 hex words, which are all static
+        // types, so packing each one into a full word is their constructor encoding. A value that does not parse as
         // uint256 reverts here; one too wide for its parameter reverts in the constructor.
         bytes memory constructorArgs = abi.encodePacked(
             vm.parseJsonUintArray(_deployments, string.concat(key, ".args"))
