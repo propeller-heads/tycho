@@ -1,0 +1,1659 @@
+{
+ "block": 64593995,
+ "timestamp": 1796109174,
+ "implementations": {
+  "0x69a9f156d5902191dce331ab348f3e9e96e48b22": "0x836310b078f21872b353ae66a3fe4595db73e104",
+  "0x30bfa3b501c8f83114c1a789febb6281a0bcd751": "0xdcfb1f9fc333b74e6d154aa68f666dd22cfbc991",
+  "0x20b7e6493c21bad1fe4f3775ef4b40536fa3907f": "0x82fb001eecf3eba6b119fb58403470fbb356b191",
+  "0x6a6951db3bb99f76a8ccb9f8a8399b613666298b": "0xd6e13dfc6730d6eafbb0d1c605e78d97767fc3a3",
+  "0x7c976801c8589d924ce93bbcce6966d34edf91bf": "0xf1466addf635bf0ba0a0c4bb9fecaa03b0945510",
+  "0x15c8cb4e336b1e478d155d813830129fb225eee3": "0x8a5417c47d3c56dadb232cb8b40ecb135752737c",
+  "0x84792a7e7d80e20404d8ebb77574cfdf91093bfd": "0xf1466addf635bf0ba0a0c4bb9fecaa03b0945510",
+  "0xf455b3c0756908c6a2f44a7f7390053cfe354eea": "0xdb613bf573977aa8948b43e5ab794c980e812d02",
+  "0xb6e72302898ec065038cefacf014b45f0b7e8498": "0xf1466addf635bf0ba0a0c4bb9fecaa03b0945510",
+  "0xb2cfad3880801012ca1beba290f095ebc0087c4b": "0x6ad62727aaa57d4900213dede656a8205dfd1800",
+  "0xc5a15bceeda90c487610b4c7254e352dfe4341f8": "0x82fb001eecf3eba6b119fb58403470fbb356b191",
+  "0xde1eb3cd7f55c71ccc312fdf257fb73a73c72d7f": "0x53ea010f2b08ff9ad00f2faa2a9f1d2599057f53",
+  "0xf0835b53a1bbf71e0f7a4330ad0cfe7955529d1a": "0x82fb001eecf3eba6b119fb58403470fbb356b191",
+  "0x44330b61f492dbebc137bd2e4f6c3f19855320e9": "0x13eb6b04f335f0e5883b866356aec5e346143fdb",
+  "0xf8f8f74a0f3d3b2fa947d5e5bbfa7a4b7cf309a9": "0x82fb001eecf3eba6b119fb58403470fbb356b191",
+  "0x1ae89451919cf82a5e83580f57f3856f5508f1c8": "0xba4cdd3872ecc5eef294364e97c18a758d61ba4b",
+  "0xfba50305727189f86faa4cf1e9b6882e07b756e1": "0x82fb001eecf3eba6b119fb58403470fbb356b191"
+ },
+ "markets": [
+  {
+   "api": {
+    "orderbookAddress": "0x30bfa3b501c8f83114c1a789febb6281a0bcd751",
+    "baseToken": {
+     "contractAddress": "0xb20000000000000000000078ee7ce2fe4908108c",
+     "decimals": 8,
+     "symbol": "NVDAc",
+     "isNative": false
+    },
+    "quoteToken": {
+     "contractAddress": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+     "decimals": 6,
+     "symbol": "USDC",
+     "isNative": false
+    },
+    "aggressiveFee": 0.0001
+   },
+   "config": {
+    "scaling_x": "10000",
+    "scaling_y": "1",
+    "token_x": "0xb20000000000000000000078ee7ce2fe4908108c",
+    "token_y": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+    "supports_native_eth": false,
+    "is_token_x_weth": false,
+    "aggressive_commission_rate": "100000000000000",
+    "passive_order_payout_rate": "0"
+   },
+   "wiring": {
+    "lob": "0x20b7e6493c21bad1fe4f3775ef4b40536fa3907f",
+    "quoter": "0x4f9c3d3ffc9c1b58be7579ed8a0f8337dcfd0f86",
+    "contract_quoter": "0x0000000000000000000000000000000000000000",
+    "router_whitelisted": true
+   },
+   "books": {
+    "direct": {
+     "asks": [
+      [
+       "15244",
+       "6671"
+      ],
+      [
+       "15252",
+       "6671"
+      ],
+      [
+       "15267",
+       "20013"
+      ],
+      [
+       "15297",
+       "30020"
+      ],
+      [
+       "15465",
+       "3335"
+      ]
+     ],
+     "bids": [
+      [
+       "15225",
+       "3"
+      ]
+     ]
+    },
+    "contract": null
+   },
+   "cases": []
+  },
+  {
+   "api": {
+    "orderbookAddress": "0x6a6951db3bb99f76a8ccb9f8a8399b613666298b",
+    "baseToken": {
+     "contractAddress": "0x4200000000000000000000000000000000000006",
+     "decimals": 18,
+     "symbol": "ETH",
+     "isNative": true
+    },
+    "quoteToken": {
+     "contractAddress": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+     "decimals": 6,
+     "symbol": "USDC",
+     "isNative": false
+    },
+    "aggressiveFee": 0.0001
+   },
+   "config": {
+    "scaling_x": "100000000000000",
+    "scaling_y": "1",
+    "token_x": "0x4200000000000000000000000000000000000006",
+    "token_y": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+    "supports_native_eth": true,
+    "is_token_x_weth": true,
+    "aggressive_commission_rate": "100000000000000",
+    "passive_order_payout_rate": "0"
+   },
+   "wiring": {
+    "lob": "0x7c976801c8589d924ce93bbcce6966d34edf91bf",
+    "quoter": "0x598877e528437c0b4429e910d0bba850708cd98c",
+    "contract_quoter": "0x611c491d84469c4498b2c4ffd56fd3adc7ce5a1f",
+    "router_whitelisted": true
+   },
+   "books": {
+    "direct": {
+     "asks": [
+      [
+       "170018",
+       "11763"
+      ],
+      [
+       "170021",
+       "29408"
+      ],
+      [
+       "170027",
+       "161076"
+      ],
+      [
+       "170033",
+       "241614"
+      ],
+      [
+       "185335",
+       "26846"
+      ]
+     ],
+     "bids": [
+      [
+       "170035",
+       "11762"
+      ],
+      [
+       "170032",
+       "29406"
+      ],
+      [
+       "170026",
+       "176443"
+      ],
+      [
+       "170020",
+       "352899"
+      ],
+      [
+       "154719",
+       "51140"
+      ]
+     ]
+    },
+    "contract": {
+     "asks": [
+      [
+       "170052",
+       "11761"
+      ],
+      [
+       "170055",
+       "29402"
+      ],
+      [
+       "170061",
+       "161076"
+      ],
+      [
+       "170067",
+       "241614"
+      ],
+      [
+       "185335",
+       "26846"
+      ]
+     ],
+     "bids": [
+      [
+       "170001",
+       "11764"
+      ],
+      [
+       "169998",
+       "29412"
+      ],
+      [
+       "169992",
+       "176478"
+      ],
+      [
+       "169986",
+       "352970"
+      ],
+      [
+       "154719",
+       "51140"
+      ]
+     ]
+    }
+   },
+   "cases": [
+    {
+     "caller": "direct",
+     "sell_base": true,
+     "amount_in": "6216500000012345",
+     "shares": "62",
+     "amount_out": "10541115",
+     "gas": 899135,
+     "net_gas": 899135
+    },
+    {
+     "caller": "direct",
+     "sell_base": true,
+     "amount_in": "186495000000012345",
+     "shares": "1864",
+     "amount_out": "316913545",
+     "gas": 899135,
+     "net_gas": 899135
+    },
+    {
+     "caller": "direct",
+     "sell_base": true,
+     "amount_in": "3108250000000012345",
+     "shares": "31082",
+     "amount_out": "5284441413",
+     "gas": 1112804,
+     "net_gas": 1112804
+    },
+    {
+     "caller": "direct",
+     "sell_base": true,
+     "amount_in": "18649500000000012345",
+     "shares": "186495",
+     "amount_out": "31706110235",
+     "gas": 1335381,
+     "net_gas": 1335381
+    },
+    {
+     "caller": "direct",
+     "sell_base": true,
+     "amount_in": "55948500000000012345",
+     "shares": "559485",
+     "amount_out": "95115715137",
+     "gas": 1563787,
+     "net_gas": 1563787
+    },
+    {
+     "caller": "direct",
+     "sell_base": true,
+     "amount_in": "74598000000000012345",
+     "shares": "621650",
+     "amount_out": "104901536617",
+     "gas": 1778642,
+     "net_gas": 1778642
+    },
+    {
+     "caller": "direct",
+     "sell_base": false,
+     "amount_in": "8056847",
+     "shares": "47",
+     "amount_out": "4700000000000000",
+     "gas": 900039,
+     "net_gas": 900039
+    },
+    {
+     "caller": "direct",
+     "sell_base": false,
+     "amount_in": "241347420",
+     "shares": "1419",
+     "amount_out": "141900000000000000",
+     "gas": 900039,
+     "net_gas": 900039
+    },
+    {
+     "caller": "direct",
+     "sell_base": false,
+     "amount_in": "4022263596",
+     "shares": "23655",
+     "amount_out": "2365500000000000000",
+     "gas": 1129835,
+     "net_gas": 1129835
+    },
+    {
+     "caller": "direct",
+     "sell_base": false,
+     "amount_in": "24133519852",
+     "shares": "141926",
+     "amount_out": "14192600000000000000",
+     "gas": 1351208,
+     "net_gas": 1351208
+    },
+    {
+     "caller": "direct",
+     "sell_base": false,
+     "amount_in": "72400534868",
+     "shares": "425769",
+     "amount_out": "42576900000000000000",
+     "gas": 1572436,
+     "net_gas": 1572436
+    },
+    {
+     "caller": "direct",
+     "sell_base": false,
+     "amount_in": "96534042376",
+     "shares": "470707",
+     "amount_out": "47070700000000000000",
+     "gas": 1787940,
+     "net_gas": 1787940
+    },
+    {
+     "caller": "contract",
+     "sell_base": true,
+     "amount_in": "6217640000012345",
+     "shares": "62",
+     "amount_out": "10539007",
+     "gas": 1063583,
+     "net_gas": 918683
+    },
+    {
+     "caller": "contract",
+     "sell_base": true,
+     "amount_in": "186529200000012345",
+     "shares": "1865",
+     "amount_out": "317020159",
+     "gas": 1063583,
+     "net_gas": 918683
+    },
+    {
+     "caller": "contract",
+     "sell_base": true,
+     "amount_in": "3108820000000012345",
+     "shares": "31088",
+     "amount_out": "5284404622",
+     "gas": 1291482,
+     "net_gas": 1132282
+    },
+    {
+     "caller": "contract",
+     "sell_base": true,
+     "amount_in": "18652920000000012345",
+     "shares": "186529",
+     "amount_out": "31705549243",
+     "gas": 1539588,
+     "net_gas": 1360488
+    },
+    {
+     "caller": "contract",
+     "sell_base": true,
+     "amount_in": "55958760000000012345",
+     "shares": "559587",
+     "amount_out": "95114031699",
+     "gas": 1780846,
+     "net_gas": 1581846
+    },
+    {
+     "caller": "contract",
+     "sell_base": true,
+     "amount_in": "74611680000000012345",
+     "shares": "621764",
+     "amount_out": "104901517995",
+     "gas": 2013064,
+     "net_gas": 1794164
+    },
+    {
+     "caller": "contract",
+     "sell_base": false,
+     "amount_in": "8058220",
+     "shares": "47",
+     "amount_out": "4700000000000000",
+     "gas": 1044606,
+     "net_gas": 919606
+    },
+    {
+     "caller": "contract",
+     "sell_base": false,
+     "amount_in": "241388612",
+     "shares": "1419",
+     "amount_out": "141900000000000000",
+     "gas": 1044606,
+     "net_gas": 919606
+    },
+    {
+     "caller": "contract",
+     "sell_base": false,
+     "amount_in": "4022950138",
+     "shares": "23654",
+     "amount_out": "2365400000000000000",
+     "gas": 1288632,
+     "net_gas": 1149332
+    },
+    {
+     "caller": "contract",
+     "sell_base": false,
+     "amount_in": "24137639104",
+     "shares": "141922",
+     "amount_out": "14192200000000000000",
+     "gas": 1529835,
+     "net_gas": 1370635
+    },
+    {
+     "caller": "contract",
+     "sell_base": false,
+     "amount_in": "72412892624",
+     "shares": "425756",
+     "amount_out": "42575600000000000000",
+     "gas": 1771002,
+     "net_gas": 1591902
+    },
+    {
+     "caller": "contract",
+     "sell_base": false,
+     "amount_in": "96550519384",
+     "shares": "470699",
+     "amount_out": "47069900000000000000",
+     "gas": 2004271,
+     "net_gas": 1805271
+    },
+    {
+     "caller": "router",
+     "sell_base": true,
+     "amount_in": "6216500000012345",
+     "shares": "62",
+     "amount_out": "10541115",
+     "gas": 1034438,
+     "net_gas": 889538
+    },
+    {
+     "caller": "router",
+     "sell_base": true,
+     "amount_in": "186495000000012345",
+     "shares": "1864",
+     "amount_out": "316913545",
+     "gas": 1034438,
+     "net_gas": 889538
+    },
+    {
+     "caller": "router",
+     "sell_base": true,
+     "amount_in": "3108250000000012345",
+     "shares": "31082",
+     "amount_out": "5284441413",
+     "gas": 1262407,
+     "net_gas": 1103207
+    },
+    {
+     "caller": "router",
+     "sell_base": true,
+     "amount_in": "18649500000000012345",
+     "shares": "186495",
+     "amount_out": "31706110235",
+     "gas": 1504884,
+     "net_gas": 1325784
+    },
+    {
+     "caller": "router",
+     "sell_base": true,
+     "amount_in": "55948500000000012345",
+     "shares": "559485",
+     "amount_out": "95115715137",
+     "gas": 1753190,
+     "net_gas": 1554190
+    },
+    {
+     "caller": "router",
+     "sell_base": true,
+     "amount_in": "74598000000000012345",
+     "shares": "621650",
+     "amount_out": "104901536617",
+     "gas": 1987964,
+     "net_gas": 1769064
+    },
+    {
+     "caller": "router",
+     "sell_base": false,
+     "amount_in": "8056847",
+     "shares": "47",
+     "amount_out": "4700000000000000",
+     "gas": 1032561,
+     "net_gas": 907561
+    },
+    {
+     "caller": "router",
+     "sell_base": false,
+     "amount_in": "241347420",
+     "shares": "1419",
+     "amount_out": "141900000000000000",
+     "gas": 1032561,
+     "net_gas": 907561
+    },
+    {
+     "caller": "router",
+     "sell_base": false,
+     "amount_in": "4022263596",
+     "shares": "23655",
+     "amount_out": "2365500000000000000",
+     "gas": 1276657,
+     "net_gas": 1137357
+    },
+    {
+     "caller": "router",
+     "sell_base": false,
+     "amount_in": "24133519852",
+     "shares": "141926",
+     "amount_out": "14192600000000000000",
+     "gas": 1517930,
+     "net_gas": 1358730
+    },
+    {
+     "caller": "router",
+     "sell_base": false,
+     "amount_in": "72400534868",
+     "shares": "425769",
+     "amount_out": "42576900000000000000",
+     "gas": 1759058,
+     "net_gas": 1579958
+    },
+    {
+     "caller": "router",
+     "sell_base": false,
+     "amount_in": "96534042376",
+     "shares": "470707",
+     "amount_out": "47070700000000000000",
+     "gas": 1994462,
+     "net_gas": 1795462
+    }
+   ]
+  },
+  {
+   "api": {
+    "orderbookAddress": "0x15c8cb4e336b1e478d155d813830129fb225eee3",
+    "baseToken": {
+     "contractAddress": "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf",
+     "decimals": 8,
+     "symbol": "cbBTC",
+     "isNative": false
+    },
+    "quoteToken": {
+     "contractAddress": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+     "decimals": 6,
+     "symbol": "USDC",
+     "isNative": false
+    },
+    "aggressiveFee": 0.0001
+   },
+   "config": {
+    "scaling_x": "100",
+    "scaling_y": "1",
+    "token_x": "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf",
+    "token_y": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+    "supports_native_eth": false,
+    "is_token_x_weth": false,
+    "aggressive_commission_rate": "100000000000000",
+    "passive_order_payout_rate": "0"
+   },
+   "wiring": {
+    "lob": "0x84792a7e7d80e20404d8ebb77574cfdf91093bfd",
+    "quoter": "0x598877e528437c0b4429e910d0bba850708cd98c",
+    "contract_quoter": "0x611c491d84469c4498b2c4ffd56fd3adc7ce5a1f",
+    "router_whitelisted": true
+   },
+   "books": {
+    "direct": {
+     "asks": [
+      [
+       "60599",
+       "33003"
+      ],
+      [
+       "60602",
+       "82505"
+      ],
+      [
+       "60604",
+       "395653"
+      ],
+      [
+       "60607",
+       "593480"
+      ],
+      [
+       "66060",
+       "65942"
+      ]
+     ],
+     "bids": [
+      [
+       "60607",
+       "32999"
+      ],
+      [
+       "60604",
+       "82502"
+      ],
+      [
+       "60602",
+       "495033"
+      ],
+      [
+       "60599",
+       "990115"
+      ],
+      [
+       "55146",
+       "143480"
+      ]
+     ]
+    },
+    "contract": {
+     "asks": [
+      [
+       "60612",
+       "32996"
+      ],
+      [
+       "60614",
+       "82489"
+      ],
+      [
+       "60616",
+       "395653"
+      ],
+      [
+       "60619",
+       "593480"
+      ],
+      [
+       "66060",
+       "65942"
+      ]
+     ],
+     "bids": [
+      [
+       "60594",
+       "33006"
+      ],
+      [
+       "60592",
+       "82519"
+      ],
+      [
+       "60590",
+       "495131"
+      ],
+      [
+       "60587",
+       "990311"
+      ],
+      [
+       "55146",
+       "143480"
+      ]
+     ]
+    }
+   },
+   "cases": [
+    {
+     "caller": "direct",
+     "sell_base": true,
+     "amount_in": "29786",
+     "shares": "297",
+     "amount_out": "17998478",
+     "gas": 1076303,
+     "net_gas": 1076303
+    },
+    {
+     "caller": "direct",
+     "sell_base": true,
+     "amount_in": "535583",
+     "shares": "5355",
+     "amount_out": "324518029",
+     "gas": 1076303,
+     "net_gas": 1076303
+    },
+    {
+     "caller": "direct",
+     "sell_base": true,
+     "amount_in": "8732990",
+     "shares": "87329",
+     "amount_out": "5292056454",
+     "gas": 1351794,
+     "net_gas": 1351794
+    },
+    {
+     "caller": "direct",
+     "sell_base": true,
+     "amount_in": "52336215",
+     "shares": "523362",
+     "amount_out": "31713942211",
+     "gas": 1619015,
+     "net_gas": 1619015
+    },
+    {
+     "caller": "direct",
+     "sell_base": true,
+     "amount_in": "156983955",
+     "shares": "1569839",
+     "amount_out": "95123321878",
+     "gas": 1886287,
+     "net_gas": 1886287
+    },
+    {
+     "caller": "direct",
+     "sell_base": true,
+     "amount_in": "209307825",
+     "shares": "1744129",
+     "amount_out": "104901747208",
+     "gas": 2146086,
+     "net_gas": 2146086
+    },
+    {
+     "caller": "direct",
+     "sell_base": false,
+     "amount_in": "7142669",
+     "shares": "117",
+     "amount_out": "11700",
+     "gas": 1077686,
+     "net_gas": 1077686
+    },
+    {
+     "caller": "direct",
+     "sell_base": false,
+     "amount_in": "213922071",
+     "shares": "3529",
+     "amount_out": "352900",
+     "gas": 1077686,
+     "net_gas": 1077686
+    },
+    {
+     "caller": "direct",
+     "sell_base": false,
+     "amount_in": "3565174449",
+     "shares": "58825",
+     "amount_out": "5882500",
+     "gas": 1336994,
+     "net_gas": 1336994
+    },
+    {
+     "caller": "direct",
+     "sell_base": false,
+     "amount_in": "21390984974",
+     "shares": "352933",
+     "amount_out": "35293300",
+     "gas": 1612269,
+     "net_gas": 1612269
+    },
+    {
+     "caller": "direct",
+     "sell_base": false,
+     "amount_in": "64172930234",
+     "shares": "1058761",
+     "amount_out": "105876100",
+     "gas": 1888812,
+     "net_gas": 1888812
+    },
+    {
+     "caller": "direct",
+     "sell_base": false,
+     "amount_in": "85563902863",
+     "shares": "1170583",
+     "amount_out": "117058300",
+     "gas": 2127757,
+     "net_gas": 2127757
+    },
+    {
+     "caller": "contract",
+     "sell_base": true,
+     "amount_in": "29789",
+     "shares": "297",
+     "amount_out": "17994618",
+     "gas": 1240751,
+     "net_gas": 1095851
+    },
+    {
+     "caller": "contract",
+     "sell_base": true,
+     "amount_in": "535679",
+     "shares": "5356",
+     "amount_out": "324509009",
+     "gas": 1240751,
+     "net_gas": 1095851
+    },
+    {
+     "caller": "contract",
+     "sell_base": true,
+     "amount_in": "8734580",
+     "shares": "87345",
+     "amount_out": "5291945004",
+     "gas": 1513372,
+     "net_gas": 1354172
+    },
+    {
+     "caller": "contract",
+     "sell_base": true,
+     "amount_in": "52345755",
+     "shares": "523457",
+     "amount_out": "31713385036",
+     "gas": 1800423,
+     "net_gas": 1621323
+    },
+    {
+     "caller": "contract",
+     "sell_base": true,
+     "amount_in": "157012575",
+     "shares": "1570125",
+     "amount_out": "95121779275",
+     "gas": 2110453,
+     "net_gas": 1911453
+    },
+    {
+     "caller": "contract",
+     "sell_base": true,
+     "amount_in": "209345985",
+     "shares": "1744447",
+     "amount_out": "104901773512",
+     "gas": 2380840,
+     "net_gas": 2161940
+    },
+    {
+     "caller": "contract",
+     "sell_base": false,
+     "amount_in": "7143858",
+     "shares": "117",
+     "amount_out": "11700",
+     "gas": 1242134,
+     "net_gas": 1097234
+    },
+    {
+     "caller": "contract",
+     "sell_base": false,
+     "amount_in": "213957755",
+     "shares": "3529",
+     "amount_out": "352900",
+     "gas": 1242134,
+     "net_gas": 1097234
+    },
+    {
+     "caller": "contract",
+     "sell_base": false,
+     "amount_in": "3565769179",
+     "shares": "58822",
+     "amount_out": "5882200",
+     "gas": 1515691,
+     "net_gas": 1356491
+    },
+    {
+     "caller": "contract",
+     "sell_base": false,
+     "amount_in": "21394553350",
+     "shares": "352921",
+     "amount_out": "35292100",
+     "gas": 1803525,
+     "net_gas": 1624425
+    },
+    {
+     "caller": "contract",
+     "sell_base": false,
+     "amount_in": "64183635362",
+     "shares": "1058728",
+     "amount_out": "105872800",
+     "gas": 2098654,
+     "net_gas": 1899654
+    },
+    {
+     "caller": "contract",
+     "sell_base": false,
+     "amount_in": "85578176368",
+     "shares": "1170560",
+     "amount_out": "117056000",
+     "gas": 2365928,
+     "net_gas": 2147028
+    },
+    {
+     "caller": "router",
+     "sell_base": true,
+     "amount_in": "29786",
+     "shares": "297",
+     "amount_out": "17998478",
+     "gas": 1211606,
+     "net_gas": 1066706
+    },
+    {
+     "caller": "router",
+     "sell_base": true,
+     "amount_in": "535583",
+     "shares": "5355",
+     "amount_out": "324518029",
+     "gas": 1211606,
+     "net_gas": 1066706
+    },
+    {
+     "caller": "router",
+     "sell_base": true,
+     "amount_in": "8732990",
+     "shares": "87329",
+     "amount_out": "5292056454",
+     "gas": 1501397,
+     "net_gas": 1342197
+    },
+    {
+     "caller": "router",
+     "sell_base": true,
+     "amount_in": "52336215",
+     "shares": "523362",
+     "amount_out": "31713942211",
+     "gas": 1788518,
+     "net_gas": 1609418
+    },
+    {
+     "caller": "router",
+     "sell_base": true,
+     "amount_in": "156983955",
+     "shares": "1569839",
+     "amount_out": "95123321878",
+     "gas": 2075690,
+     "net_gas": 1876690
+    },
+    {
+     "caller": "router",
+     "sell_base": true,
+     "amount_in": "209307825",
+     "shares": "1744129",
+     "amount_out": "104901747208",
+     "gas": 2355389,
+     "net_gas": 2136489
+    },
+    {
+     "caller": "router",
+     "sell_base": false,
+     "amount_in": "7142669",
+     "shares": "117",
+     "amount_out": "11700",
+     "gas": 1212989,
+     "net_gas": 1068089
+    },
+    {
+     "caller": "router",
+     "sell_base": false,
+     "amount_in": "213922071",
+     "shares": "3529",
+     "amount_out": "352900",
+     "gas": 1212989,
+     "net_gas": 1068089
+    },
+    {
+     "caller": "router",
+     "sell_base": false,
+     "amount_in": "3565174449",
+     "shares": "58825",
+     "amount_out": "5882500",
+     "gas": 1486597,
+     "net_gas": 1327397
+    },
+    {
+     "caller": "router",
+     "sell_base": false,
+     "amount_in": "21390984974",
+     "shares": "352933",
+     "amount_out": "35293300",
+     "gas": 1781772,
+     "net_gas": 1602672
+    },
+    {
+     "caller": "router",
+     "sell_base": false,
+     "amount_in": "64172930234",
+     "shares": "1058761",
+     "amount_out": "105876100",
+     "gas": 2078215,
+     "net_gas": 1879215
+    },
+    {
+     "caller": "router",
+     "sell_base": false,
+     "amount_in": "85563902863",
+     "shares": "1170583",
+     "amount_out": "117058300",
+     "gas": 2337060,
+     "net_gas": 2118160
+    }
+   ]
+  },
+  {
+   "api": {
+    "orderbookAddress": "0xf455b3c0756908c6a2f44a7f7390053cfe354eea",
+    "baseToken": {
+     "contractAddress": "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf",
+     "decimals": 8,
+     "symbol": "cbBTC",
+     "isNative": false
+    },
+    "quoteToken": {
+     "contractAddress": "0x4200000000000000000000000000000000000006",
+     "decimals": 18,
+     "symbol": "ETH",
+     "isNative": true
+    },
+    "aggressiveFee": 0.0001
+   },
+   "config": {
+    "scaling_x": "1",
+    "scaling_y": "1000000",
+    "token_x": "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf",
+    "token_y": "0x4200000000000000000000000000000000000006",
+    "supports_native_eth": true,
+    "is_token_x_weth": false,
+    "aggressive_commission_rate": "100000000000000",
+    "passive_order_payout_rate": "0"
+   },
+   "wiring": {
+    "lob": "0xb6e72302898ec065038cefacf014b45f0b7e8498",
+    "quoter": "0x598877e528437c0b4429e910d0bba850708cd98c",
+    "contract_quoter": "0x611c491d84469c4498b2c4ffd56fd3adc7ce5a1f",
+    "router_whitelisted": true
+   },
+   "books": {
+    "direct": {
+     "asks": [
+      [
+       "356417",
+       "3300175"
+      ],
+      [
+       "356426",
+       "8250231"
+      ],
+      [
+       "356444",
+       "39565355"
+      ],
+      [
+       "356467",
+       "59348032"
+      ],
+      [
+       "388468",
+       "6594225"
+      ]
+     ],
+     "bids": [
+      [
+       "356449",
+       "3299879"
+      ],
+      [
+       "356440",
+       "8249907"
+      ],
+      [
+       "356422",
+       "45192667"
+      ],
+      [
+       "356399",
+       "67793376"
+      ],
+      [
+       "324391",
+       "8275846"
+      ]
+     ]
+    },
+    "contract": {
+     "asks": [
+      [
+       "356637",
+       "3298140"
+      ],
+      [
+       "356646",
+       "8245142"
+      ],
+      [
+       "356664",
+       "39565355"
+      ],
+      [
+       "356687",
+       "59348032"
+      ],
+      [
+       "388629",
+       "6594225"
+      ]
+     ],
+     "bids": [
+      [
+       "356229",
+       "3301917"
+      ],
+      [
+       "356220",
+       "8255002"
+      ],
+      [
+       "356203",
+       "45220453"
+      ],
+      [
+       "356179",
+       "67835250"
+      ],
+      [
+       "324256",
+       "8279292"
+      ]
+     ]
+    }
+   },
+   "cases": [
+    {
+     "caller": "direct",
+     "sell_base": true,
+     "amount_in": "25626",
+     "shares": "25626",
+     "amount_out": "9133448637000000",
+     "gas": 1332513,
+     "net_gas": 1332513
+    },
+    {
+     "caller": "direct",
+     "sell_base": true,
+     "amount_in": "410780",
+     "shares": "410780",
+     "amount_out": "146407478007000000",
+     "gas": 1332513,
+     "net_gas": 1332513
+    },
+    {
+     "caller": "direct",
+     "sell_base": true,
+     "amount_in": "6652928",
+     "shares": "6652928",
+     "amount_out": "2371162215295000000",
+     "gas": 1538894,
+     "net_gas": 1538894
+    },
+    {
+     "caller": "direct",
+     "sell_base": true,
+     "amount_in": "39855847",
+     "shares": "39855847",
+     "amount_out": "14204317720663000000",
+     "gas": 1776614,
+     "net_gas": 1776614
+    },
+    {
+     "caller": "direct",
+     "sell_base": true,
+     "amount_in": "119542852",
+     "shares": "119542852",
+     "amount_out": "42602234931867000000",
+     "gas": 1998588,
+     "net_gas": 1998588
+    },
+    {
+     "caller": "direct",
+     "sell_base": true,
+     "amount_in": "159386355",
+     "shares": "132811675",
+     "amount_out": "47065890491279000000",
+     "gas": 2230269,
+     "net_gas": 2230269
+    },
+    {
+     "caller": "direct",
+     "sell_base": false,
+     "amount_in": "4193692902536845",
+     "shares": "11765",
+     "amount_out": "11765",
+     "gas": 1347270,
+     "net_gas": 1347270
+    },
+    {
+     "caller": "direct",
+     "sell_base": false,
+     "amount_in": "125810787075747353",
+     "shares": "352952",
+     "amount_out": "352952",
+     "gas": 1347270,
+     "net_gas": 1347270
+    },
+    {
+     "caller": "direct",
+     "sell_base": false,
+     "amount_in": "2096846451262262585",
+     "shares": "5882473",
+     "amount_out": "5882473",
+     "gas": 1556459,
+     "net_gas": 1556459
+    },
+    {
+     "caller": "direct",
+     "sell_base": false,
+     "amount_in": "12581078707573512249",
+     "shares": "35293225",
+     "amount_out": "35293225",
+     "gas": 1774362,
+     "net_gas": 1774362
+    },
+    {
+     "caller": "direct",
+     "sell_base": false,
+     "amount_in": "37743236122720514105",
+     "shares": "105874808",
+     "amount_out": "105874808",
+     "gas": 2009354,
+     "net_gas": 2009354
+    },
+    {
+     "caller": "direct",
+     "sell_base": false,
+     "amount_in": "50324314830294011961",
+     "shares": "117058018",
+     "amount_out": "117058018",
+     "gas": 2236722,
+     "net_gas": 2236722
+    },
+    {
+     "caller": "contract",
+     "sell_base": true,
+     "amount_in": "25634",
+     "shares": "25634",
+     "amount_out": "9130661028000000",
+     "gas": 1482636,
+     "net_gas": 1352836
+    },
+    {
+     "caller": "contract",
+     "sell_base": true,
+     "amount_in": "411020",
+     "shares": "411020",
+     "amount_out": "146402601855000000",
+     "gas": 1482636,
+     "net_gas": 1352836
+    },
+    {
+     "caller": "contract",
+     "sell_base": true,
+     "amount_in": "6656940",
+     "shares": "6656940",
+     "amount_out": "2371127747564000000",
+     "gas": 1703338,
+     "net_gas": 1559238
+    },
+    {
+     "caller": "contract",
+     "sell_base": true,
+     "amount_in": "39879919",
+     "shares": "39879919",
+     "amount_out": "14204152415135000000",
+     "gas": 1960998,
+     "net_gas": 1796998
+    },
+    {
+     "caller": "contract",
+     "sell_base": true,
+     "amount_in": "119615067",
+     "shares": "119615067",
+     "amount_out": "42601703194417000000",
+     "gas": 2211501,
+     "net_gas": 2027601
+    },
+    {
+     "caller": "contract",
+     "sell_base": true,
+     "amount_in": "159482641",
+     "shares": "132891914",
+     "amount_out": "47065890980090000000",
+     "gas": 2448664,
+     "net_gas": 2246864
+    },
+    {
+     "caller": "contract",
+     "sell_base": false,
+     "amount_in": "4195975200226445",
+     "shares": "11764",
+     "amount_out": "11764",
+     "gas": 1512493,
+     "net_gas": 1367593
+    },
+    {
+     "caller": "contract",
+     "sell_base": false,
+     "amount_in": "125879256006435353",
+     "shares": "352926",
+     "amount_out": "352926",
+     "gas": 1512493,
+     "net_gas": 1367593
+    },
+    {
+     "caller": "contract",
+     "sell_base": false,
+     "amount_in": "2097987600107062585",
+     "shares": "5882044",
+     "amount_out": "5882044",
+     "gas": 1736022,
+     "net_gas": 1576822
+    },
+    {
+     "caller": "contract",
+     "sell_base": false,
+     "amount_in": "12587925600642312249",
+     "shares": "35290650",
+     "amount_out": "35290650",
+     "gas": 1981117,
+     "net_gas": 1802017
+    },
+    {
+     "caller": "contract",
+     "sell_base": false,
+     "amount_in": "37763776801926918201",
+     "shares": "105867087",
+     "amount_out": "105867087",
+     "gas": 2225196,
+     "net_gas": 2026196
+    },
+    {
+     "caller": "contract",
+     "sell_base": false,
+     "amount_in": "50351702402569211961",
+     "shares": "117050894",
+     "amount_out": "117050894",
+     "gas": 2470216,
+     "net_gas": 2251316
+    },
+    {
+     "caller": "router",
+     "sell_base": true,
+     "amount_in": "25626",
+     "shares": "25626",
+     "amount_out": "9133448637000000",
+     "gas": 1469835,
+     "net_gas": 1340035
+    },
+    {
+     "caller": "router",
+     "sell_base": true,
+     "amount_in": "410780",
+     "shares": "410780",
+     "amount_out": "146407478007000000",
+     "gas": 1469835,
+     "net_gas": 1340035
+    },
+    {
+     "caller": "router",
+     "sell_base": true,
+     "amount_in": "6652928",
+     "shares": "6652928",
+     "amount_out": "2371162215295000000",
+     "gas": 1690516,
+     "net_gas": 1546416
+    },
+    {
+     "caller": "router",
+     "sell_base": true,
+     "amount_in": "39855847",
+     "shares": "39855847",
+     "amount_out": "14204317720663000000",
+     "gas": 1948136,
+     "net_gas": 1784136
+    },
+    {
+     "caller": "router",
+     "sell_base": true,
+     "amount_in": "119542852",
+     "shares": "119542852",
+     "amount_out": "42602234931867000000",
+     "gas": 2192810,
+     "net_gas": 2006110
+    },
+    {
+     "caller": "router",
+     "sell_base": true,
+     "amount_in": "159386355",
+     "shares": "132811675",
+     "amount_out": "47065890491279000000",
+     "gas": 2439591,
+     "net_gas": 2237791
+    },
+    {
+     "caller": "router",
+     "sell_base": false,
+     "amount_in": "4193692902536845",
+     "shares": "11765",
+     "amount_out": "11765",
+     "gas": 1482592,
+     "net_gas": 1337692
+    },
+    {
+     "caller": "router",
+     "sell_base": false,
+     "amount_in": "125810787075747353",
+     "shares": "352952",
+     "amount_out": "352952",
+     "gas": 1482592,
+     "net_gas": 1337692
+    },
+    {
+     "caller": "router",
+     "sell_base": false,
+     "amount_in": "2096846451262262585",
+     "shares": "5882473",
+     "amount_out": "5882473",
+     "gas": 1706081,
+     "net_gas": 1546881
+    },
+    {
+     "caller": "router",
+     "sell_base": false,
+     "amount_in": "12581078707573512249",
+     "shares": "35293225",
+     "amount_out": "35293225",
+     "gas": 1943884,
+     "net_gas": 1764784
+    },
+    {
+     "caller": "router",
+     "sell_base": false,
+     "amount_in": "37743236122720514105",
+     "shares": "105874808",
+     "amount_out": "105874808",
+     "gas": 2198776,
+     "net_gas": 1999776
+    },
+    {
+     "caller": "router",
+     "sell_base": false,
+     "amount_in": "50324314830294011961",
+     "shares": "117058018",
+     "amount_out": "117058018",
+     "gas": 2446044,
+     "net_gas": 2227144
+    }
+   ]
+  },
+  {
+   "api": {
+    "orderbookAddress": "0xb2cfad3880801012ca1beba290f095ebc0087c4b",
+    "baseToken": {
+     "contractAddress": "0xb2000000000000000000008bc8786b856e61707c",
+     "decimals": 8,
+     "symbol": "METAc",
+     "isNative": false
+    },
+    "quoteToken": {
+     "contractAddress": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+     "decimals": 6,
+     "symbol": "USDC",
+     "isNative": false
+    },
+    "aggressiveFee": 0.0001
+   },
+   "config": {
+    "scaling_x": "10000",
+    "scaling_y": "1",
+    "token_x": "0xb2000000000000000000008bc8786b856e61707c",
+    "token_y": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+    "supports_native_eth": false,
+    "is_token_x_weth": false,
+    "aggressive_commission_rate": "100000000000000",
+    "passive_order_payout_rate": "0"
+   },
+   "wiring": {
+    "lob": "0xc5a15bceeda90c487610b4c7254e352dfe4341f8",
+    "quoter": "0x05a5d0be3586021de9f9a0598f8bfb0554c3d89a",
+    "contract_quoter": "0x0000000000000000000000000000000000000000",
+    "router_whitelisted": true
+   },
+   "books": {
+    "direct": {
+     "asks": [],
+     "bids": []
+    },
+    "contract": null
+   },
+   "cases": []
+  },
+  {
+   "api": {
+    "orderbookAddress": "0xde1eb3cd7f55c71ccc312fdf257fb73a73c72d7f",
+    "baseToken": {
+     "contractAddress": "0xb2000000000000000000002d0ba3164cc74f58b7",
+     "decimals": 8,
+     "symbol": "GOOGLc",
+     "isNative": false
+    },
+    "quoteToken": {
+     "contractAddress": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+     "decimals": 6,
+     "symbol": "USDC",
+     "isNative": false
+    },
+    "aggressiveFee": 0.0001
+   },
+   "config": {
+    "scaling_x": "10000",
+    "scaling_y": "1",
+    "token_x": "0xb2000000000000000000002d0ba3164cc74f58b7",
+    "token_y": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+    "supports_native_eth": false,
+    "is_token_x_weth": false,
+    "aggressive_commission_rate": "100000000000000",
+    "passive_order_payout_rate": "0"
+   },
+   "wiring": {
+    "lob": "0xf0835b53a1bbf71e0f7a4330ad0cfe7955529d1a",
+    "quoter": "0x229b23f8ad60bd84387430dee86c2e4516f5887c",
+    "contract_quoter": "0x0000000000000000000000000000000000000000",
+    "router_whitelisted": true
+   },
+   "books": {
+    "direct": {
+     "asks": [
+      [
+       "29525",
+       "3432"
+      ],
+      [
+       "29540",
+       "3432"
+      ],
+      [
+       "29570",
+       "10296"
+      ],
+      [
+       "29629",
+       "15445"
+      ],
+      [
+       "29953",
+       "1716"
+      ]
+     ],
+     "bids": [
+      [
+       "29492",
+       "5"
+      ]
+     ]
+    },
+    "contract": null
+   },
+   "cases": []
+  },
+  {
+   "api": {
+    "orderbookAddress": "0x44330b61f492dbebc137bd2e4f6c3f19855320e9",
+    "baseToken": {
+     "contractAddress": "0xb200000000000000000000397293cb8cda9a10c5",
+     "decimals": 8,
+     "symbol": "SNDKc",
+     "isNative": false
+    },
+    "quoteToken": {
+     "contractAddress": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+     "decimals": 6,
+     "symbol": "USDC",
+     "isNative": false
+    },
+    "aggressiveFee": 0.0001
+   },
+   "config": {
+    "scaling_x": "10000",
+    "scaling_y": "1",
+    "token_x": "0xb200000000000000000000397293cb8cda9a10c5",
+    "token_y": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+    "supports_native_eth": false,
+    "is_token_x_weth": false,
+    "aggressive_commission_rate": "100000000000000",
+    "passive_order_payout_rate": "0"
+   },
+   "wiring": {
+    "lob": "0xf8f8f74a0f3d3b2fa947d5e5bbfa7a4b7cf309a9",
+    "quoter": "0xeab55681ef69f62ceffd9f7e103485c6d9fdecc9",
+    "contract_quoter": "0x0000000000000000000000000000000000000000",
+    "router_whitelisted": true
+   },
+   "books": {
+    "direct": {
+     "asks": [],
+     "bids": []
+    },
+    "contract": null
+   },
+   "cases": []
+  },
+  {
+   "api": {
+    "orderbookAddress": "0x1ae89451919cf82a5e83580f57f3856f5508f1c8",
+    "baseToken": {
+     "contractAddress": "0xb2000000000000000000007b9fcbd005511acbd5",
+     "decimals": 8,
+     "symbol": "SPCXc",
+     "isNative": false
+    },
+    "quoteToken": {
+     "contractAddress": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+     "decimals": 6,
+     "symbol": "USDC",
+     "isNative": false
+    },
+    "aggressiveFee": 0.0001
+   },
+   "config": {
+    "scaling_x": "10000",
+    "scaling_y": "1",
+    "token_x": "0xb2000000000000000000007b9fcbd005511acbd5",
+    "token_y": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+    "supports_native_eth": false,
+    "is_token_x_weth": false,
+    "aggressive_commission_rate": "100000000000000",
+    "passive_order_payout_rate": "0"
+   },
+   "wiring": {
+    "lob": "0xfba50305727189f86faa4cf1e9b6882e07b756e1",
+    "quoter": "0x17b565b47fe0992e7edd6573017494d2c0fa2242",
+    "contract_quoter": "0x0000000000000000000000000000000000000000",
+    "router_whitelisted": true
+   },
+   "books": {
+    "direct": {
+     "asks": [
+      [
+       "13807",
+       "69984"
+      ]
+     ],
+     "bids": [
+      [
+       "13791",
+       "5"
+      ]
+     ]
+    },
+    "contract": null
+   },
+   "cases": []
+  }
+ ]
+}

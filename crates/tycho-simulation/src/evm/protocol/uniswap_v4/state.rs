@@ -13,7 +13,7 @@ use tycho_common::{
         errors::{SimulationError, TransitionError},
         protocol_sim::{
             Balances, BlockContext, GetAmountOutResult, PoolSwap, ProtocolSim, QueryPoolSwapParams,
-            SwapConstraint,
+            SwapConstraint, U256Limbs,
         },
     },
     Bytes,
@@ -23,7 +23,7 @@ use super::hooks::utils::HookOptions;
 use crate::{
     evm::{
         protocol::{
-            clmm::clmm_swap_to_price,
+            clmm::{clmm_swap_to_price, clmm_swap_to_price_u256},
             safe_math::{safe_add_u256, safe_sub_u256},
             u256_num::{biguint_to_uint, u256_to_biguint, u256_to_f64},
             uniswap_v4::hooks::{
@@ -408,11 +408,9 @@ impl UniswapV4State {
         let mut gas_used = U256::from(self.gas_costs.base);
 
         // A hook's fee override holds for one swap only, so those swaps neither use nor add to the
-        // step cache.
-        // Only exact-input swaps with no price limit use the step cache. The cache finds a step by
-        // its input, which an exact-output swap does not know. A cached step can also lie past a
-        // price limit.
-        let cache_key = if exact_input && sqrt_price_limit.is_none() && lp_fee_override.is_none() {
+        // step cache. Only exact-input swaps use the step cache, which finds a step by its input
+        // and optional price limit.
+        let cache_key = if exact_input && lp_fee_override.is_none() {
             let fee_pips = self
                 .fees
                 .calculate_swap_fees_pips(zero_for_one, None)?;
@@ -431,6 +429,7 @@ impl UniswapV4State {
             zero_for_one,
             cache_key,
             amount_specified.unsigned_abs(),
+            sqrt_price_limit,
         );
         if let Some(progress) = cache_run.apply_cached_progress(&mut state) {
             gas_used = progress.gas;
@@ -783,6 +782,10 @@ impl UniswapV4State {
 /// contract reverts on. The generic VM hook returns it only from `coerce_error`
 /// (`vm/utils.rs`) for a call that ran out of gas, which a smaller input can avoid, so a refused
 /// amount does not stop consumers from simulating the pool.
+///
+/// `get_amount_out` does not call this for the `beforeSwap` of a hook that disables swaps
+/// ([`HookHandler::swaps_enabled`]): that hook's refusal passes through as it is, so a pause can
+/// report a `RecoverableError`.
 fn hook_call_error(stage: &str, error: SimulationError) -> SimulationError {
     match error {
         SimulationError::InvalidInput(..) => error,
@@ -980,7 +983,13 @@ impl ProtocolSim for UniswapV4State {
 
                 let before_swap_result = hook
                     .before_swap(before_swap_params, None, None)
-                    .map_err(|e| hook_call_error("BeforeSwap", e))?;
+                    .map_err(|e| {
+                        if hook.swaps_enabled() {
+                            hook_call_error("BeforeSwap", e)
+                        } else {
+                            e
+                        }
+                    })?;
 
                 before_swap_gas = before_swap_result.gas_estimate;
                 before_swap_delta = before_swap_result.result.amount_delta;
@@ -1448,6 +1457,40 @@ impl ProtocolSim for UniswapV4State {
                 Ok(PoolSwap::new(amount_in, amount_out, Box::new(new_state), None))
             }
         }
+    }
+
+    fn query_supply_to_price(
+        &self,
+        token_in: &Token,
+        token_out: &Token,
+        target_num: U256Limbs,
+        target_den: U256Limbs,
+    ) -> Result<Option<(U256Limbs, U256Limbs)>, SimulationError> {
+        let zero_for_one = token_in.address < token_out.address;
+        if let Some(hook) = &self.hook {
+            if !hook.swaps_enabled() || hook.spot_fees(zero_for_one)?.is_some() {
+                return Ok(None);
+            }
+        }
+        if self.liquidity == 0 {
+            return Ok(None);
+        }
+        let fee_pips = self
+            .fees
+            .calculate_swap_fees_pips(zero_for_one, None)?;
+        let res = clmm_swap_to_price_u256(
+            self.sqrt_price,
+            &token_in.address,
+            &token_out.address,
+            U256::from_limbs(target_num),
+            U256::from_limbs(target_den),
+            fee_pips,
+            Sign::Negative,
+            |zero_for_one, amount_specified, sqrt_price_limit| {
+                self.swap(zero_for_one, amount_specified, Some(sqrt_price_limit), None)
+            },
+        )?;
+        Ok(res.map(|(ai, ao)| (*ai.as_limbs(), *ao.as_limbs())))
     }
 
     /// Forwards the execution block to the pool's hook, the only part of a V4 pool whose quoting
