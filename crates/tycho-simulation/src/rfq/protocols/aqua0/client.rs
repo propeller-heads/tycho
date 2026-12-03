@@ -33,7 +33,7 @@ const USER_AGENT: &str = concat!("tycho-simulation/", env!("CARGO_PKG_VERSION"),
 /// How long approvals stay paused after a 429 without a `Retry-After`.
 const DEFAULT_PAUSE: Duration = Duration::from_secs(60);
 
-/// The longest pause a 429 can ask for; a larger `Retry-After` is cut to this.
+/// The longest pause a `Retry-After` can ask for; a larger one is cut to this.
 const MAX_PAUSE: Duration = Duration::from_secs(300);
 
 /// Whether Aqua0 refused the request because it does not execute on the chain.
@@ -83,8 +83,8 @@ pub struct Aqua0Client {
     http: Client,
     request_timeout: Duration,
     quote_timeout: Duration,
-    /// Set when `/quote` answers 429: no approval is requested, and no pool is published, until
-    /// then.
+    /// Set when `/quote` answers 429, or 503 with `Retry-After`: no approval is requested, and
+    /// no pool is published, until then.
     #[debug(skip)]
     paused_until: Mutex<Option<Instant>>,
 }
@@ -184,7 +184,7 @@ impl Aqua0Client {
     ) -> Result<SignedQuote, RFQError> {
         if let Some(left) = self.paused_for() {
             return Err(RFQError::QuoteNotFound(format!(
-                "Aqua0 approvals are paused for another {}s after a 429",
+                "Aqua0 approvals are paused for another {}s after a 429 or 503",
                 left.as_secs().max(1)
             )));
         }
@@ -207,7 +207,14 @@ impl Aqua0Client {
             .send()
             .await?;
         let status = response.status();
-        if status == StatusCode::TOO_MANY_REQUESTS {
+        // Aqua0 answers 503 with `Retry-After` while it cannot sign quotes, for example during
+        // maintenance, and keeps serving `/state` meanwhile.
+        if status == StatusCode::TOO_MANY_REQUESTS ||
+            (status == StatusCode::SERVICE_UNAVAILABLE &&
+                response
+                    .headers()
+                    .contains_key(RETRY_AFTER))
+        {
             let wait = response
                 .headers()
                 .get(RETRY_AFTER)
@@ -215,7 +222,7 @@ impl Aqua0Client {
                 .and_then(|value| value.trim().parse::<u64>().ok())
                 .map_or(DEFAULT_PAUSE, Duration::from_secs)
                 .min(MAX_PAUSE);
-            return Err(self.paused_by(wait));
+            return Err(self.paused_by(status, wait));
         }
         let body = response
             .bytes()
@@ -232,14 +239,15 @@ impl Aqua0Client {
         check_binding_quote(&quote, &request, params, unix_now()?)
     }
 
-    fn paused_by(&self, wait: Duration) -> RFQError {
+    fn paused_by(&self, status: StatusCode, wait: Duration) -> RFQError {
         warn!(
+            %status,
             wait_secs = wait.as_secs(),
-            "Aqua0 refused an approval with 429, pausing approvals and withdrawing its pools"
+            "Aqua0 refused an approval, pausing approvals and withdrawing its pools"
         );
         self.pause(wait);
         RFQError::QuoteNotFound(format!(
-            "Aqua0 refused the approval with 429; retry after {}s",
+            "Aqua0 refused the approval with {status}; retry after {}s",
             wait.as_secs()
         ))
     }

@@ -473,6 +473,7 @@ pub mod tests {
     use super::*;
     use crate::{
         book::decode_swap_directions,
+        rfq::errors::RFQError,
         snapshot_feed::http::test_support::{spawn_http_server, MockResponse},
     };
 
@@ -691,6 +692,75 @@ pub mod tests {
             .books
             .is_empty());
         assert_eq!(server.request_count(), 1, "only the refused quote reached the server");
+    }
+
+    /// A 503 with `Retry-After` from `/quote`, which Aqua0 sends while it cannot sign quotes,
+    /// pauses approvals like a 429: the next poll publishes nothing and reads nothing. A 503
+    /// without `Retry-After` is an ordinary failed quote.
+    #[tokio::test]
+    async fn a_503_with_retry_after_pauses_approvals_and_the_feed() {
+        let params = tycho_common::models::protocol::GetAmountOutParams {
+            amount_in: 1u32.into(),
+            token_in: Bytes::zero(20),
+            token_out: Bytes::zero(20),
+            sender: Bytes::zero(20),
+            receiver: Bytes::zero(20),
+            origin: None,
+        };
+        let pool = Aqua0Pool {
+            component_id: POLYGON_COMPONENT_ID.into(),
+            chain_id: 137,
+            pool_id: "0x00".into(),
+            class_id: "0".into(),
+        };
+        let body = r#"{"error":"MAINTENANCE","code":"MAINTENANCE","message":"maintenance"}"#;
+
+        let mut server = mockito::Server::new_async().await;
+        let quote = server
+            .mock("POST", "/quote")
+            .with_status(503)
+            .with_header("retry-after", "60")
+            .with_body(body)
+            .expect(1)
+            .create_async()
+            .await;
+        let markets = server
+            .mock("GET", "/markets")
+            .match_query(mockito::Matcher::Any)
+            .expect(0)
+            .create_async()
+            .await;
+        let source = polygon_source(&server.url(), 0.0, HashSet::new(), Duration::from_secs(60));
+        let error = source
+            .client
+            .request_binding_quote(&params, &pool)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, RFQError::QuoteNotFound(ref m) if m.contains("503")), "{error}");
+        let left = source.client.paused_for().unwrap();
+        assert!(left > Duration::from_secs(50) && left <= Duration::from_secs(60));
+        assert!(source
+            .fetch()
+            .await
+            .unwrap()
+            .books
+            .is_empty());
+        quote.assert_async().await;
+        markets.assert_async().await;
+
+        let mut plain = mockito::Server::new_async().await;
+        plain
+            .mock("POST", "/quote")
+            .with_status(503)
+            .with_body(body)
+            .create_async()
+            .await;
+        let client = client(&plain.url(), 137);
+        assert!(client
+            .request_binding_quote(&params, &pool)
+            .await
+            .is_err());
+        assert!(client.paused_for().is_none());
     }
 
     fn polygon_source(

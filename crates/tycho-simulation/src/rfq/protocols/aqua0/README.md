@@ -57,10 +57,10 @@ and `/markets` agree with each other, not that the hook is Aqua0's.
 `POST /quote` returns signed `hookData` for one exact-input fill. A quote can be filled for a
 limited time and reserves LP backing while it is open; the Aqua0 section of the
 [solver docs](../../../../../../docs/for-solvers/request-for-quote-protocols.md) says how long. It
-is requested inside `encode_solutions`, so encode an Aqua0 route only to execute it. If anything
-in front of the API answers `429`, the client stops requesting approvals and publishes no Aqua0
-markets until `Retry-After` has passed (at most five minutes), and an encode in the meantime fails
-with a recoverable error. There is no call to release a quote; its hold ends on its own, or at once
+is requested inside `encode_solutions`, so encode an Aqua0 route only to execute it. If `/quote`
+answers `429`, or `503` with `Retry-After` (Aqua0 does so while it cannot sign quotes), the client
+stops requesting approvals and publishes no Aqua0 markets until `Retry-After` has passed (at most
+five minutes), and an encode in the meantime fails with a recoverable error. There is no call to release a quote; its hold ends on its own, or at once
 if Aqua0 declines to sign it.
 
 Before it asks for the quote, the encoder prices the amount on the state (positive, within the
@@ -154,7 +154,7 @@ Raised in `afterSwap`, by the hook or a vault it settles through:
 | `TooManyDraws(uint256,uint256)` | `0x92fde8f4` | More positions than the vault settles in one fill. |
 | `ClassNotRegistered(uint256)` | `0xf1f99109` | The pool's strategy is not registered on the vault. |
 | `ClassIsPaused(uint256)` | `0x919a8006` | The strategy is paused on the vault. |
-| `StrategyVenueBound(uint256,address)` | `0x7dd3ea88` | The strategy is bound to another adapter. |
+| `StrategyVenueBound(uint256,address)` | `0x7dd3ea88` | The strategy is bound to another adapter, or the hook lacks the vault's settler role. |
 | `AccessControlUnauthorizedAccount(address,bytes32)` | `0xe2517d3f` | The hook lacks the vault's settler role. |
 | `ZeroAmount()` | `0x1f2a2005` | A zero draw or credit. |
 | `ZeroAddress()` | `0xd92e233d` | A zero recipient. |

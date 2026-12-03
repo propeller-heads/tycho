@@ -328,6 +328,28 @@ mod tests {
         assert_eq!(WrappedError::SELECTOR, hex!("90bfb865"));
     }
 
+    /// The nonce in the captured `NonceUsed` router revert.
+    fn captured_nonce() -> U256 {
+        U256::from_be_slice(&hex!(
+            "fce4fd4e4aae79729e35ac069c00b8c5b0f8dc9a7a286b426ff59708c49ea855"
+        ))
+    }
+
+    /// The router revert captured for an error, where there is one; each comes from `beforeSwap`
+    /// with the arguments `every_error` gives that error.
+    fn router_revert(name: &str) -> Option<Vec<u8>> {
+        match name {
+            "PositionNotOnOutputSide" => {
+                Some(hex::decode(ROUTER_POSITION_NOT_ON_OUTPUT_SIDE).unwrap())
+            }
+            "RangeNotSingleSided" => Some(ROUTER_RANGE_NOT_SINGLE_SIDED.to_vec()),
+            "PositionOverdrawn" => Some(ROUTER_POSITION_OVERDRAWN.to_vec()),
+            "NonceUsed" => Some(ROUTER_NONCE_USED.to_vec()),
+            "UnsignedSwap" => Some(ROUTER_UNSIGNED_SWAP.to_vec()),
+            _ => None,
+        }
+    }
+
     /// One value per error, with the selector the README lists for it.
     fn every_error() -> Vec<(&'static str, [u8; 4], Aqua0HookErrors)> {
         use Aqua0HookErrors as E;
@@ -370,7 +392,7 @@ mod tests {
                 hex!("d78bce0c"),
                 E::ECDSAInvalidSignatureS(H::ECDSAInvalidSignatureS { s: b }),
             ),
-            ("NonceUsed", hex!("1be5cb2f"), E::NonceUsed(H::NonceUsed { nonce: n })),
+            ("NonceUsed", hex!("1be5cb2f"), E::NonceUsed(H::NonceUsed { nonce: captured_nonce() })),
             ("NoRanges", hex!("6a05e465"), E::NoRanges(H::NoRanges {})),
             (
                 "TooManyRanges",
@@ -401,7 +423,7 @@ mod tests {
             (
                 "PositionOverdrawn",
                 hex!("9da84719"),
-                E::PositionOverdrawn(H::PositionOverdrawn { lp: LP, position: 3 }),
+                E::PositionOverdrawn(H::PositionOverdrawn { lp: LP, position: 0 }),
             ),
             (
                 "FillOutsideItsPositions",
@@ -468,17 +490,39 @@ mod tests {
         ]
     }
 
+    /// Every error the decoder knows: its selector and README row, its decoding from inside the
+    /// router's wrappers for both callbacks and bare, and the captured router revert where there
+    /// is one. The README lists nothing else.
     #[test]
-    fn every_error_round_trips() {
+    fn every_error_decodes_and_is_in_the_readme() {
         assert_eq!(
             hex::decode(ROUTER_POSITION_NOT_ON_OUTPUT_SIDE).unwrap(),
             wrap(BEFORE_SWAP, &POSITION_NOT_ON_OUTPUT_SIDE),
             "wrap builds what the router returns"
         );
+        let rows: Vec<&str> = include_str!("README.md")
+            .lines()
+            .filter(|line| line.starts_with("| `"))
+            .collect();
+        assert_eq!(rows.len(), Aqua0HookErrors::SIGNATURES.len(), "README lists other errors");
         let errors = every_error();
         assert_eq!(errors.len(), Aqua0HookErrors::SELECTORS.len(), "one test value per error");
+        let mut captured = 0;
         for (name, selector, error) in errors {
             assert_eq!(error.selector(), selector, "{name} selector");
+            let signature = Aqua0HookErrors::SELECTORS
+                .iter()
+                .zip(Aqua0HookErrors::SIGNATURES)
+                .find(|(known, _)| **known == selector)
+                .map(|(_, signature)| *signature)
+                .unwrap();
+            let row = format!("| `{signature}` | `0x{}` |", hex::encode(selector));
+            assert!(
+                rows.iter()
+                    .any(|line| line.starts_with(&row)),
+                "README misses {row}"
+            );
+
             let inner = error.abi_encode();
             for callback in [BEFORE_SWAP, AFTER_SWAP] {
                 let decoded = decode_revert(&wrap(callback, &inner), HOOK);
@@ -489,6 +533,14 @@ mod tests {
                     "{name}"
                 );
             }
+            if let Some(data) = router_revert(name) {
+                captured += 1;
+                assert_eq!(
+                    decode_revert(&data, HOOK),
+                    Aqua0Revert::Hook { callback: BEFORE_SWAP.into(), error: error.clone() },
+                    "{name} router revert"
+                );
+            }
             // Bare, only the errors no other contract raises are Aqua0's.
             let bare = if shared(&error) {
                 Aqua0Revert::Other { data: inner.clone().into() }
@@ -497,6 +549,7 @@ mod tests {
             };
             assert_eq!(decode_revert(&inner, HOOK), bare, "{name} bare");
         }
+        assert_eq!(captured, 5, "every captured router revert is checked");
     }
 
     #[rstest]
@@ -568,58 +621,5 @@ mod tests {
             decode_revert(&token_revert, HOOK),
             Aqua0Revert::Reason { callback: FixedBytes::ZERO, reason: reason.to_string() }
         );
-    }
-
-    /// Real router reverts decode to the hook error inside, from `beforeSwap`.
-    #[rstest]
-    #[case::moved_past_the_quoted_range(
-        &hex::decode(ROUTER_POSITION_NOT_ON_OUTPUT_SIDE).unwrap(),
-        expected()
-    )]
-    #[case::same_direction_after_a_fill_it_was_not_priced_past(
-        ROUTER_RANGE_NOT_SINGLE_SIDED,
-        Aqua0HookErrors::RangeNotSingleSided(H::RangeNotSingleSided { lp: LP, position: 0 })
-    )]
-    #[case::opposite_direction_after_a_fill_it_was_signed_before(
-        ROUTER_POSITION_OVERDRAWN,
-        Aqua0HookErrors::PositionOverdrawn(H::PositionOverdrawn { lp: LP, position: 0 })
-    )]
-    #[case::sent_twice(
-        ROUTER_NONCE_USED,
-        Aqua0HookErrors::NonceUsed(H::NonceUsed {
-            nonce: U256::from_be_slice(&hex!(
-                "fce4fd4e4aae79729e35ac069c00b8c5b0f8dc9a7a286b426ff59708c49ea855"
-            )),
-        })
-    )]
-    #[case::no_quote(ROUTER_UNSIGNED_SWAP, Aqua0HookErrors::UnsignedSwap(H::UnsignedSwap {}))]
-    fn decodes_captured_router_reverts(#[case] data: &[u8], #[case] error: Aqua0HookErrors) {
-        assert_eq!(
-            decode_revert(data, HOOK),
-            Aqua0Revert::Hook { callback: BEFORE_SWAP.into(), error }
-        );
-    }
-
-    /// The README's errors table lists every error the decoder knows, each with its selector,
-    /// and nothing else.
-    #[test]
-    fn the_readme_lists_every_error_with_its_selector() {
-        let readme = include_str!("README.md");
-        let rows: Vec<&str> = readme
-            .lines()
-            .filter(|line| line.starts_with("| `"))
-            .collect();
-        for (signature, selector) in Aqua0HookErrors::SIGNATURES
-            .iter()
-            .zip(Aqua0HookErrors::SELECTORS)
-        {
-            let row = format!("| `{signature}` | `0x{}` |", hex::encode(selector));
-            assert!(
-                rows.iter()
-                    .any(|line| line.starts_with(&row)),
-                "README misses {row}"
-            );
-        }
-        assert_eq!(rows.len(), Aqua0HookErrors::SIGNATURES.len(), "README lists other errors");
     }
 }
