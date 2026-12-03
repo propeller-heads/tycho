@@ -1,0 +1,73 @@
+harness: strict
+substreams_yaml_path: ./polygon-dodo-amm-v2.yaml
+protocol_system: "dodo_amm_v2"
+protocol_type_names:
+  - "dodo_amm_v2_pool"
+module_name: "map_pool_events"
+# The pair contract holds its own reserves, so its balance is the pair's own `balanceOf`.
+balance_lens: ComponentIdBalances
+# The pair's `_update` reverts with `UniswapV2: OVERFLOW` once a token balance exceeds uint112,
+# so the simulated limit is the room left below it, and one unit more is refused. This holds at
+# every feeRate.
+limits:
+  kind: hard
+# The range runner starts every module at the test's start_block, so each test starts at the
+# creation block of its first component: DODO AMM V2 pairs trade rarely, which makes the tests
+# short and several.
+tests:
+  # BUSD and USDT0 against amilamini, at feeRate 5, created at 97275904 and 97275990 and traded
+  # both ways; the stop is before the BUSD pair's burn at 97330664. The AUSD/amilamini pair
+  # 0x544db821 (fee 5, created at 97275779) is indexed but not expected: AUSD's balance is not a
+  # plain mapping word, and every AUSD sale the execution check funds by a balance-slot write
+  # reverts AccountIsFrozen for the seller, so AUSD is not an ordinary ERC-20 here.
+  - name: test_amilamini_fee5
+    start_block: 97275779
+    stop_block: 97330000
+    expected_components:
+      - id: "0x6168eb83787af0f4666f658505dbe7a306e3fd1f"
+        tokens:
+          - "0x9c9e5fd8bbc25984b178fdce6117defa39d2db39"
+          - "0xf624aa6ecc6abedfe8df3ac8bd2e8559119329a6"
+        static_attributes:
+          fee: "0x05"
+        creation_tx: "0x89ecc0055d01d2167281f8a85ab726025d3dbec432390385942d92eb37f60643"
+      - id: "0xd461ebbaff0f7d455527799cc3544d0b7b81b800"
+        tokens:
+          - "0xc2132d05d31c914a87c6611c10748aeb04b58e8f"
+          - "0xf624aa6ecc6abedfe8df3ac8bd2e8559119329a6"
+        static_attributes:
+          fee: "0x05"
+        creation_tx: "0xc95a86beae8f65405c55f63ef61c92648986cfc3953e160cee0711917289997a"
+  # KVL / KIVOT and KVS / KIVOT (feeRate 30), created at 82471395 and 82471450 and traded both
+  # ways in 22 blocks.
+  - name: test_kivot_fee30
+    start_block: 82471395
+    stop_block: 82521395
+    expected_components:
+      - id: "0x4b51877f0e3aa2f9eb20f3ebff1117e2acc5b2c2"
+        tokens:
+          - "0xa7c33e20c03e811363d42f659cc9b42a30245736"
+          - "0xce31c9ff421187da7a74b1afa52ecfc2950b585a"
+        static_attributes:
+          fee: "0x1e"
+        creation_tx: "0x08bd277cefe9a24691b48283a3335333941120a4fab4da4698ebb71823050055"
+      - id: "0xccf60cb8e65dd61829e1af1418465e80ada26f7b"
+        tokens:
+          - "0x2e837c45993a471416b58a7f85acc6d0fc320bfb"
+          - "0xce31c9ff421187da7a74b1afa52ecfc2950b585a"
+        static_attributes:
+          fee: "0x1e"
+        creation_tx: "0x0c22b893b0c3741b48890cab97bbcf4aa64db89570ac5d098ce740f95aa1b25d"
+  # USDC / EVT🚀 0x5725cc1a (feeRate 800), created at 91890103; its first swap is 54k blocks later,
+  # then 7 more, both ways.
+  - name: test_usdc_evt_fee800
+    start_block: 91890103
+    stop_block: 91990103
+    expected_components:
+      - id: "0xa8ffdbf30bda2845b85c657c63de1c494ca2f2a7"
+        tokens:
+          - "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359"
+          - "0x5725cc1ab3c3fdc8f1e85ca35ed59213641b99ca"
+        static_attributes:
+          fee: "0x0320"
+        creation_tx: "0x749bf0a90eacd6d5e3ddd17ab5a31946cb2079d1903513604c303ed126bf6ffd"

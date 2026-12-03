@@ -376,7 +376,7 @@ mod tests {
     }
 
     /// Every manifest of the package passes `map_pools_created` params that parse, and only the
-    /// DODO one sets `pair_created_kind` and `max_fee`.
+    /// DODO ones (one per chain) set `pair_created_kind` and `max_fee`.
     #[test]
     fn test_every_manifest_params_parse() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -405,7 +405,7 @@ mod tests {
                 .collect();
             assert_eq!(lines.len(), 1, "{name}");
             let params = Params::parse(lines[0]).unwrap_or_else(|err| panic!("{name}: {err}"));
-            if name == "base-dodo-amm-v2.yaml" {
+            if name.ends_with("-dodo-amm-v2.yaml") {
                 assert_eq!(params.pair_created_kind, PairCreatedKind::Dodo);
                 assert_eq!(params.max_fee, Some(1000));
             } else {
@@ -414,7 +414,7 @@ mod tests {
             }
             manifests += 1;
         }
-        assert_eq!(manifests, 14);
+        assert_eq!(manifests, 18);
     }
 
     #[test]

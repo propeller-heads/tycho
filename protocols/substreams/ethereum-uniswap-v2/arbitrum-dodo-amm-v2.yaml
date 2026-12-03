@@ -1,0 +1,55 @@
+specVersion: v0.1.0
+package:
+  name: "arbitrum_dodo_amm_v2"
+  version: v0.4.0
+  url: "https://github.com/propeller-heads/tycho/tree/main/protocols/substreams/ethereum-uniswap-v2"
+
+network: arbitrum-one
+
+protobuf:
+  files:
+    - tycho/evm/v1/common.proto
+    - uniswap.proto
+  importPaths:
+    - ./proto/v1
+    - ../../../proto/
+
+binaries:
+  default:
+    type: wasm/rust-v1
+    file: ../target/wasm32-unknown-unknown/release/ethereum_uniswap_v2.wasm
+
+modules:
+  - name: map_pools_created
+    kind: map
+    initialBlock: 331286628 # First PairCreated of the DODO AMM V2 factory (deployed at 324428727)
+    inputs:
+      - params: string
+      - source: sf.ethereum.type.v2.Block
+    output:
+      type: proto:tycho.evm.v1.BlockChanges
+
+  - name: store_pools
+    kind: store
+    initialBlock: 331286628
+    updatePolicy: set_if_not_exists
+    valueType: proto:tycho.evm.uniswap.v2.Pool
+    inputs:
+      - map: map_pools_created
+
+  - name: map_pool_events
+    kind: map
+    initialBlock: 331286628
+    inputs:
+      - source: sf.ethereum.type.v2.Block
+      - map: map_pools_created
+      - store: store_pools
+    output:
+      type: proto:tycho.evm.v1.BlockChanges
+
+params:
+  # DODO AMM V2 emits its own PairCreated, with the pair's fee (feeRate, in bps).
+  # map_pools_created skips pairs whose feeRate is above max_fee. max_fee=1000 (10%) is a product
+  # decision, not the venue's bound (10000), the same on every chain: the 2 of 7 pairs at block
+  # 529757651 above it charge 1200 and 2000 bps.
+  map_pools_created: factory_address=38886EDE1Fc92886F9a11C37a1f5e75474858eaa&protocol_type_name=dodo_amm_v2_pool&pair_created_kind=dodo&max_fee=1000
