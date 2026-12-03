@@ -67,15 +67,6 @@ pub(crate) enum WriteOp {
     InsertProtocolComponents(Vec<models::protocol::ProtocolComponent>),
     // Simply merge
     InsertTokens(Vec<models::token::Token>),
-    // Currently unused but supported, please see `CacheGateway.update_tokens` docs.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "handled by the cache writer but never constructed by the gateway"
-        )
-    )]
-    UpdateTokens(Vec<models::token::Token>),
     // Simply merge
     InsertComponentBalances(Vec<models::protocol::ComponentBalance>),
     // Simply merge
@@ -101,7 +92,6 @@ impl WriteOp {
             WriteOp::InsertAccountBalances(_) => "InsertAccountBalances",
             WriteOp::InsertProtocolComponents(_) => "InsertProtocolComponents",
             WriteOp::InsertTokens(_) => "InsertTokens",
-            WriteOp::UpdateTokens(_) => "UpdateTokens",
             WriteOp::InsertComponentBalances(_) => "InsertComponentBalances",
             WriteOp::UpsertProtocolState(_) => "UpsertProtocolState",
             WriteOp::InsertEntryPoints(_) => "InsertEntryPoints",
@@ -117,15 +107,14 @@ impl WriteOp {
             WriteOp::InsertContract(_) => 2,
             WriteOp::UpdateContracts(_) => 3,
             WriteOp::InsertTokens(_) => 4,
-            WriteOp::UpdateTokens(_) => 5,
-            WriteOp::InsertAccountBalances(_) => 6,
-            WriteOp::InsertProtocolComponents(_) => 7,
-            WriteOp::InsertComponentBalances(_) => 8,
-            WriteOp::UpsertProtocolState(_) => 9,
-            WriteOp::InsertEntryPoints(_) => 10,
-            WriteOp::InsertEntryPointTracingParams(_) => 11,
-            WriteOp::UpsertTracedEntryPoints(_) => 12,
-            WriteOp::SaveExtractionState(_) => 13,
+            WriteOp::InsertAccountBalances(_) => 5,
+            WriteOp::InsertProtocolComponents(_) => 6,
+            WriteOp::InsertComponentBalances(_) => 7,
+            WriteOp::UpsertProtocolState(_) => 8,
+            WriteOp::InsertEntryPoints(_) => 9,
+            WriteOp::InsertEntryPointTracingParams(_) => 10,
+            WriteOp::UpsertTracedEntryPoints(_) => 11,
+            WriteOp::SaveExtractionState(_) => 12,
         }
     }
 }
@@ -214,11 +203,6 @@ impl DBTransaction {
                     return;
                 }
                 (WriteOp::InsertTokens(l), WriteOp::InsertTokens(r)) => {
-                    self.size += r.len();
-                    l.extend(r.iter().cloned());
-                    return;
-                }
-                (WriteOp::UpdateTokens(l), WriteOp::InsertTokens(r)) => {
                     self.size += r.len();
                     l.extend(r.iter().cloned());
                     return;
@@ -506,11 +490,6 @@ impl DBCacheWriteExecutor {
                     .add_tokens(tokens.as_slice(), conn)
                     .await?
             }
-            WriteOp::UpdateTokens(tokens) => {
-                self.state_gateway
-                    .update_tokens(tokens.as_slice(), conn)
-                    .await?
-            }
             WriteOp::InsertComponentBalances(balances) => {
                 self.state_gateway
                     .add_component_balances(balances.as_slice(), &self.chain, conn)
@@ -556,7 +535,6 @@ impl DBCacheWriteExecutor {
     ///
     /// Stores no transactions: a versioned row takes the block and order of its change from
     /// `origins`.
-    /// Fails with [`StorageError::Unsupported`] for an op the instance tables don't take yet.
     #[instrument(skip_all, fields(op = operation.variant_name(), %instance))]
     async fn execute_instance_write_op(
         &self,
@@ -628,13 +606,6 @@ impl DBCacheWriteExecutor {
                 self.instance_gateway
                     .upsert_traced_entry_points(instance, origins, traced, conn)
                     .await?
-            }
-            WriteOp::UpdateTokens(_) => {
-                return Err(StorageError::Unsupported(format!(
-                    "{} for instance {instance}",
-                    operation.variant_name()
-                ))
-                .into());
             }
         };
         Ok(())
@@ -840,10 +811,9 @@ impl CachedGateway {
     /// Creates a fresh gateway, as [`CachedGateway::new_instance`] does, whose batches the write
     /// executor runs on `instance`.
     ///
-    /// A batch of this gateway fails when it holds an operation that the instance tables don't
-    /// support yet, and nothing of that batch is written. `upsert_tx` stores nothing: the write
-    /// executor reads the transactions of a batch only for the block and order of each versioned
-    /// change.
+    /// When an operation of a batch fails, nothing of that batch is written. `upsert_tx` stores
+    /// nothing: the write executor reads the transactions of a batch only for the block and order
+    /// of each versioned change.
     pub fn for_instance(&self, instance: InstanceId) -> Self {
         CachedGateway { instance: Some(instance), ..self.new_instance() }
     }
