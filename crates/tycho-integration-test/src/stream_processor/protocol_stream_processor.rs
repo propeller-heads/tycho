@@ -21,6 +21,7 @@ use tycho_simulation::{
             biconomy::BiconomyState,
             cowamm::state::CowAMMState,
             curve::CurveState,
+            dodo_amm_v2::state::DodoAmmV2State,
             ekubo::state::EkuboState,
             ekubo_v3::state::EkuboV3State,
             erc4626::state::ERC4626State,
@@ -309,6 +310,7 @@ impl ProtocolStreamProcessor {
                 "aero_basic".to_string(),
                 "biconomy".to_string(),
                 "pancakeswap_infinity_bin".to_string(),
+                "dodo_amm_v2".to_string(),
             ],
             Chain::Bsc => vec![
                 "uniswap_v2".to_string(),
@@ -388,6 +390,9 @@ impl ProtocolStreamProcessor {
             "sushiswap_v2" => {
                 stream =
                     stream.exchange::<UniswapV2State>("sushiswap_v2", tvl_filter.clone(), None);
+            }
+            "dodo_amm_v2" => {
+                stream = stream.exchange::<DodoAmmV2State>("dodo_amm_v2", tvl_filter.clone(), None);
             }
             "pancakeswap_v2" => {
                 stream = stream.exchange::<PancakeswapV2State>(

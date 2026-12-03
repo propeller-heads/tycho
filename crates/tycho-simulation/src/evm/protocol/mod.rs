@@ -8,6 +8,7 @@ mod clmm;
 pub mod cowamm;
 mod cpmm;
 pub mod curve;
+pub mod dodo_amm_v2;
 pub mod ekubo;
 mod ekubo_common;
 pub mod ekubo_v3;
