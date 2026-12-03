@@ -2,7 +2,6 @@ use std::{any::Any, collections::HashMap};
 
 use alloy::primitives::{aliases::U112, U256};
 use num_bigint::BigUint;
-use num_traits::Zero;
 use serde::{Deserialize, Serialize};
 use tycho_common::{
     dto::ProtocolStateDelta,
@@ -10,8 +9,7 @@ use tycho_common::{
     simulation::{
         errors::{SimulationError, TransitionError},
         protocol_sim::{
-            Balances, GetAmountOutResult, PoolSwap, ProtocolSim, QueryPoolSwapParams,
-            SwapConstraint, U256Limbs,
+            Balances, GetAmountOutResult, PoolSwap, ProtocolSim, QueryPoolSwapParams, U256Limbs,
         },
     },
     Bytes,
@@ -25,10 +23,9 @@ use crate::evm::protocol::checkable::generator::{
 use crate::evm::protocol::{
     checkable::{CheckableState, LimitKind},
     cpmm::{
-        protocol::{cpmm_fee, cpmm_spot_price, cpmm_swap_to_price, ProtocolFee},
-        u112_pair::{self, decode_reserve},
+        protocol::{cpmm_fee, cpmm_spot_price, ProtocolFee},
+        u112_pair::{self, decode_reserve, U112PairState},
     },
-    u256_num::{biguint_to_uint, u256_to_biguint},
     utils::add_fee_markup,
 };
 
@@ -51,7 +48,7 @@ use crate::evm::protocol::{
 /// pair's call sequence changes.
 const SWAP_BASE_GAS: u64 = 98_000;
 /// The pair's fee denominator: `feeRate` is in basis points, and `createPair` accepts 0 to 10000.
-pub(super) const FEE_PRECISION_BPS: u32 = 10_000;
+const FEE_PRECISION_BPS: u32 = 10_000;
 const FEE_PRECISION: U256 = U256::from_limbs([FEE_PRECISION_BPS as u64, 0, 0, 0]);
 
 /// A DODO AMM V2 pair: a Uniswap V2 pair whose fee is set per pair at creation (`feeRate`, in basis
@@ -117,12 +114,30 @@ impl DodoAmmV2State {
         self.fee_bps
     }
 
-    fn reserves(&self, zero_for_one: bool) -> (U112, U112) {
-        if zero_for_one {
-            (self.reserve0, self.reserve1)
-        } else {
-            (self.reserve1, self.reserve0)
+    /// Refuses a fee of 10000, at which the pair keeps the whole input and no amount buys
+    /// anything.
+    fn check_fee_buys(&self) -> Result<(), SimulationError> {
+        if self.fee_bps >= FEE_PRECISION_BPS {
+            return Err(SimulationError::InvalidInput(
+                format!("Fee {} bps keeps the whole input, so nothing can be bought", self.fee_bps),
+                None,
+            ));
         }
+        Ok(())
+    }
+}
+
+impl U112PairState for DodoAmmV2State {
+    const NAME: &'static str = "DodoAmmV2State";
+    const SWAP_GAS: u64 = SWAP_BASE_GAS;
+
+    fn reserves(&self) -> (U112, U112) {
+        (self.reserve0, self.reserve1)
+    }
+
+    fn set_reserves(&mut self, reserve0: U112, reserve1: U112) {
+        self.reserve0 = reserve0;
+        self.reserve1 = reserve1;
     }
 
     /// The share of the input the pair prices, `(10000 - feeRate) / 10000`. `try_new` keeps the
@@ -139,13 +154,7 @@ impl ProtocolSim for DodoAmmV2State {
     }
 
     fn spot_price(&self, base: &Token, quote: &Token) -> Result<f64, SimulationError> {
-        if self.fee_bps >= FEE_PRECISION_BPS {
-            // The pair keeps the whole input, so no amount buys anything.
-            return Err(SimulationError::InvalidInput(
-                format!("Fee {} bps keeps the whole input, so nothing can be bought", self.fee_bps),
-                None,
-            ));
-        }
+        self.check_fee_buys()?;
         let price =
             cpmm_spot_price(base, quote, U256::from(self.reserve0), U256::from(self.reserve1))?;
         Ok(add_fee_markup(price, self.fee()))
@@ -157,24 +166,8 @@ impl ProtocolSim for DodoAmmV2State {
         token_in: &Token,
         token_out: &Token,
     ) -> Result<GetAmountOutResult, SimulationError> {
-        let amount_in: U112 = biguint_to_uint(&amount_in)?;
-        let zero2one = token_in.address < token_out.address;
-        let (reserve_in, reserve_out) = self.reserves(zero2one);
-        let (amount_out, new_reserve_in, new_reserve_out) =
-            u112_pair::swap(amount_in, reserve_in, reserve_out, self.protocol_fee())?;
-        let mut new_state = self.clone();
-        if zero2one {
-            new_state.reserve0 = new_reserve_in;
-            new_state.reserve1 = new_reserve_out;
-        } else {
-            new_state.reserve0 = new_reserve_out;
-            new_state.reserve1 = new_reserve_in;
-        };
-        Ok(GetAmountOutResult::new(
-            u256_to_biguint(amount_out),
-            BigUint::from(SWAP_BASE_GAS),
-            Box::new(new_state),
-        ))
+        self.check_fee_buys()?;
+        u112_pair::get_amount_out(self, &amount_in, token_in, token_out)
     }
 
     fn get_limits(
@@ -182,8 +175,7 @@ impl ProtocolSim for DodoAmmV2State {
         sell_token: Bytes,
         buy_token: Bytes,
     ) -> Result<(BigUint, BigUint), SimulationError> {
-        let (reserve_in, reserve_out) = self.reserves(sell_token < buy_token);
-        u112_pair::limits(reserve_in, reserve_out, self.protocol_fee())
+        u112_pair::get_limits(self, &sell_token, &buy_token)
     }
 
     fn delta_transition(
@@ -213,38 +205,7 @@ impl ProtocolSim for DodoAmmV2State {
     }
 
     fn query_pool_swap(&self, params: &QueryPoolSwapParams) -> Result<PoolSwap, SimulationError> {
-        match params.swap_constraint() {
-            SwapConstraint::PoolTargetPrice {
-                target: price,
-                tolerance: _,
-                min_amount_in: _,
-                max_amount_in: _,
-            } => {
-                let zero2one = params.token_in().address < params.token_out().address;
-                let (reserve_in, reserve_out) = self.reserves(zero2one);
-                let (reserve_in, reserve_out) = (U256::from(reserve_in), U256::from(reserve_out));
-
-                let (amount_in, _) =
-                    cpmm_swap_to_price(reserve_in, reserve_out, price, self.protocol_fee())?;
-                if amount_in.is_zero() {
-                    return Ok(PoolSwap::new(
-                        BigUint::ZERO,
-                        BigUint::ZERO,
-                        Box::new(self.clone()),
-                        None,
-                    ));
-                }
-
-                let res =
-                    self.get_amount_out(amount_in.clone(), params.token_in(), params.token_out())?;
-                Ok(PoolSwap::new(amount_in, res.amount, res.new_state, None))
-            }
-            SwapConstraint::TradeLimitPrice { .. } => Err(SimulationError::InvalidInput(
-                "DodoAmmV2State does not support TradeLimitPrice constraint in query_pool_swap"
-                    .to_string(),
-                None,
-            )),
-        }
+        u112_pair::query_pool_swap(self, params)
     }
 
     fn query_supply_to_price(
@@ -254,14 +215,7 @@ impl ProtocolSim for DodoAmmV2State {
         target_num: U256Limbs,
         target_den: U256Limbs,
     ) -> Result<Option<(U256Limbs, U256Limbs)>, SimulationError> {
-        let (reserve_in, reserve_out) = self.reserves(token_in.address < token_out.address);
-        u112_pair::supply_to_price(
-            reserve_in,
-            reserve_out,
-            target_num,
-            target_den,
-            self.protocol_fee(),
-        )
+        u112_pair::query_supply_to_price(self, token_in, token_out, target_num, target_den)
     }
 
     fn clone_box(&self) -> Box<dyn ProtocolSim> {
@@ -302,11 +256,10 @@ impl CheckableState for DodoAmmV2State {
     }
 
     /// The smallest input that buys any output, and one unit around it, where quoting turns from
-    /// an error into a quote of 1 (see `u112_pair::smallest_amounts`). At a fee of 10000 no input
-    /// buys any output.
+    /// an error into a quote of 1 (see `OrientedPair::smallest_amounts`). At a fee of 10000 no
+    /// input buys any output.
     fn amounts(&self, sell_token: &Bytes, buy_token: &Bytes) -> Vec<BigUint> {
-        let (reserve_in, reserve_out) = self.reserves(sell_token < buy_token);
-        u112_pair::smallest_amounts(reserve_in, reserve_out, self.protocol_fee())
+        u112_pair::amounts(self, sell_token, buy_token)
     }
 }
 
@@ -359,12 +312,12 @@ mod tests {
         models::{token::Token, Chain},
         simulation::{
             errors::{SimulationError, TransitionError},
-            protocol_sim::{Balances, Price, ProtocolSim},
+            protocol_sim::{Balances, Price, ProtocolSim, SwapConstraint},
         },
     };
 
     use super::*;
-    use crate::evm::protocol::u256_num::biguint_to_uint;
+    use crate::evm::protocol::u256_num::{biguint_to_uint, u256_to_biguint};
 
     /// The fee-5 pair 0x4c02826fb6b8c385074ca959eea42bebee322231 on Base, at its `Sync` before
     /// block 64979499 (block 64909392).
@@ -485,7 +438,10 @@ mod tests {
 
         let res = state.get_amount_out(big("1000000000000000000"), &token_0(), &token_1());
 
-        assert!(matches!(res, Err(SimulationError::InvalidInput(..))));
+        assert!(
+            matches!(&res, Err(SimulationError::InvalidInput(msg, _)) if msg.contains("Fee 10000 bps")),
+            "{res:?}"
+        );
     }
 
     #[rstest]

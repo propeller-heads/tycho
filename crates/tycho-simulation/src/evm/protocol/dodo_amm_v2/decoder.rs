@@ -1,11 +1,10 @@
 use std::collections::HashMap;
 
-use alloy::primitives::aliases::U32;
 use tycho_client::feed::{synchronizer::ComponentWithState, BlockHeader};
 use tycho_common::{models::token::Token, Bytes};
 
 use crate::{
-    evm::protocol::{cpmm::u112_pair::decode_reserve, dodo_amm_v2::state::DodoAmmV2State},
+    evm::protocol::{cpmm::u112_pair::snapshot_reserve, dodo_amm_v2::state::DodoAmmV2State},
     protocol::{
         errors::InvalidSnapshotError,
         models::{DecoderContext, TryFromWithBlock},
@@ -13,9 +12,9 @@ use crate::{
 };
 
 /// Reads the static `fee` attribute, the pair's `feeRate` in basis points. The package writes it
-/// as `BigInt::to_signed_bytes_be`, which prefixes a zero sign byte to a value whose top bit is
-/// set, so leading zeros are skipped; a set top bit is a negative fee. `DodoAmmV2State::try_new`
-/// checks the pair's own bound, 10000.
+/// as `BigInt::to_signed_bytes_be`, so this refuses a set top bit as a negative fee, and
+/// `u32::try_from` drops the zero sign byte before a value whose top bit is set.
+/// `DodoAmmV2State::try_new` checks the pair's own bound, 10000.
 fn decode_fee(value: &Bytes) -> Result<u32, String> {
     let Some(first) = value.first() else {
         return Err("fee is empty".to_string());
@@ -23,13 +22,8 @@ fn decode_fee(value: &Bytes) -> Result<u32, String> {
     if first & 0x80 != 0 {
         return Err(format!("fee {value} is negative"));
     }
-    let magnitude = &value[value
-        .iter()
-        .take_while(|byte| **byte == 0)
-        .count()..];
-    U32::try_from_be_slice(magnitude)
-        .map(|fee_bps| fee_bps.to::<u32>())
-        .ok_or_else(|| format!("fee {value} is wider than any fee a pair can have"))
+    u32::try_from(value.clone())
+        .map_err(|e| format!("fee {value} is wider than any fee a pair can have: {e}"))
 }
 
 impl TryFromWithBlock<ComponentWithState, BlockHeader> for DodoAmmV2State {
@@ -45,14 +39,7 @@ impl TryFromWithBlock<ComponentWithState, BlockHeader> for DodoAmmV2State {
         _all_tokens: &HashMap<Bytes, Token>,
         _decoder_context: &DecoderContext,
     ) -> Result<Self, Self::Error> {
-        let reserve = |name: &str| {
-            let value = snapshot
-                .state
-                .attributes
-                .get(name)
-                .ok_or_else(|| InvalidSnapshotError::MissingAttribute(name.to_string()))?;
-            decode_reserve(name, value).map_err(InvalidSnapshotError::ValueError)
-        };
+        let reserve = |name: &str| snapshot_reserve(&snapshot.state.attributes, name);
         let fee = snapshot
             .component
             .static_attributes
@@ -387,23 +374,9 @@ mod tests {
             (parse(reserve0), parse(reserve1), 5)
         }
 
-        #[tokio::test]
-        async fn test_snapshot_then_confirmed_balance_only_and_pending_blocks() {
-            let decoder = decoder().await;
-
-            // 1. The snapshot decodes the pair at its fee.
-            let update = decoder
-                .decode(&snapshot_message())
-                .await
-                .unwrap();
-            assert!(update.new_pairs.contains_key(PAIR));
-            assert_eq!(
-                fields_of(update.states[PAIR].as_ref()),
-                expected_fields(RESERVE0_BEFORE, RESERVE1_BEFORE)
-            );
-
-            // 2. A confirmed block with the swap's `Sync` and the balances it moved.
-            let swap_block = message(
+        /// The swap's block: its `Sync` and the balances it moved.
+        fn swap_message() -> FeedMessage<BlockHeader> {
+            message(
                 64979499,
                 &json!({}),
                 &json!({ PAIR: {
@@ -412,36 +385,28 @@ mod tests {
                     "deleted_attributes": []
                 }}),
                 &balances(RESERVE0_AFTER, RESERVE1_AFTER),
-            );
-            let update = decoder
-                .decode(&swap_block)
+            )
+        }
+
+        /// A decoder that has decoded the snapshot and the swap's block.
+        async fn decoder_after_swap() -> TychoStreamDecoder<BlockHeader> {
+            let decoder = decoder().await;
+            decoder
+                .decode(&snapshot_message())
                 .await
                 .unwrap();
-            let after = expected_fields(RESERVE0_AFTER, RESERVE1_AFTER);
-            assert_eq!(fields_of(update.states[PAIR].as_ref()), after);
-            assert!(update.removed_pairs.is_empty());
-
-            // 3. A confirmed block that changes only balances leaves the reserves.
-            let balance_only = message(
-                64979500,
-                &json!({}),
-                &json!({}),
-                &balances(RESERVE0_BEFORE, RESERVE1_BEFORE),
-            );
-            let update = decoder
-                .decode(&balance_only)
+            decoder
+                .decode(&swap_message())
                 .await
                 .unwrap();
-            assert_eq!(fields_of(update.states[PAIR].as_ref()), after);
-            assert!(update.removed_pairs.is_empty());
+            decoder
+        }
 
-            // 4. A pending block with another `Sync` and balances, applied to a clone.
-            let pending_reserves = |reserve0: u64, reserve1: u64| {
-                HashMap::from([
-                    ("reserve0".to_string(), Bytes::from(reserve0.to_be_bytes().to_vec())),
-                    ("reserve1".to_string(), Bytes::from(reserve1.to_be_bytes().to_vec())),
-                ])
-            };
+        /// Pending changes for the pair: `reserves` as a `Sync` when given, and balances.
+        fn pending_changes(
+            reserves: Option<(u64, u64)>,
+            balances: (u64, u64),
+        ) -> HashMap<String, BlockAggregatedChanges> {
             let balance = |token: &str, amount: u64| {
                 let token = Bytes::from(token);
                 let balance = ComponentBalance::new(
@@ -453,53 +418,143 @@ mod tests {
                 );
                 (token, balance)
             };
-            let pending = HashMap::from([(
-                "dodo_amm_v2".to_string(),
-                BlockAggregatedChanges {
-                    state_deltas: HashMap::from([(
+            let state_deltas = reserves
+                .map(|(reserve0, reserve1)| {
+                    let updated_attributes = HashMap::from([
+                        ("reserve0".to_string(), Bytes::from(reserve0.to_be_bytes().to_vec())),
+                        ("reserve1".to_string(), Bytes::from(reserve1.to_be_bytes().to_vec())),
+                    ]);
+                    HashMap::from([(
                         PAIR.to_string(),
                         ProtocolComponentStateDelta {
                             component_id: PAIR.to_string(),
-                            updated_attributes: pending_reserves(1500, 2000),
+                            updated_attributes,
                             ..Default::default()
                         },
-                    )]),
+                    )])
+                })
+                .unwrap_or_default();
+            HashMap::from([(
+                "dodo_amm_v2".to_string(),
+                BlockAggregatedChanges {
+                    state_deltas,
                     component_balances: HashMap::from([(
                         PAIR.to_string(),
-                        HashMap::from([balance(TOKEN0, 1500), balance(TOKEN1, 2000)]),
+                        HashMap::from([balance(TOKEN0, balances.0), balance(TOKEN1, balances.1)]),
                     )]),
                     ..Default::default()
                 },
-            )]);
-            let header = BlockHeader { number: 64979501, ..Default::default() };
+            )])
+        }
+
+        fn pending_header() -> BlockHeader {
+            BlockHeader { number: 64979501, ..Default::default() }
+        }
+
+        #[tokio::test]
+        async fn test_snapshot_decodes_the_pair_at_its_fee() {
+            let decoder = decoder().await;
+
             let update = decoder
-                .apply_deltas_ephemeral(&pending, header.clone())
+                .decode(&snapshot_message())
                 .await
                 .unwrap();
+
+            assert!(update.new_pairs.contains_key(PAIR));
+            assert_eq!(
+                fields_of(update.states[PAIR].as_ref()),
+                expected_fields(RESERVE0_BEFORE, RESERVE1_BEFORE)
+            );
+        }
+
+        #[tokio::test]
+        async fn test_confirmed_sync_moves_the_reserves() {
+            let decoder = decoder().await;
+            decoder
+                .decode(&snapshot_message())
+                .await
+                .unwrap();
+
+            let update = decoder
+                .decode(&swap_message())
+                .await
+                .unwrap();
+
+            assert_eq!(
+                fields_of(update.states[PAIR].as_ref()),
+                expected_fields(RESERVE0_AFTER, RESERVE1_AFTER)
+            );
+            assert!(update.removed_pairs.is_empty());
+        }
+
+        #[tokio::test]
+        async fn test_confirmed_balance_only_block_keeps_the_reserves() {
+            let decoder = decoder_after_swap().await;
+
+            let update = decoder
+                .decode(&message(
+                    64979500,
+                    &json!({}),
+                    &json!({}),
+                    &balances(RESERVE0_BEFORE, RESERVE1_BEFORE),
+                ))
+                .await
+                .unwrap();
+
+            assert_eq!(
+                fields_of(update.states[PAIR].as_ref()),
+                expected_fields(RESERVE0_AFTER, RESERVE1_AFTER)
+            );
+            assert!(update.removed_pairs.is_empty());
+        }
+
+        #[tokio::test]
+        async fn test_pending_sync_moves_the_reserves() {
+            let decoder = decoder_after_swap().await;
+
+            let update = decoder
+                .apply_deltas_ephemeral(
+                    &pending_changes(Some((1500, 2000)), (1500, 2000)),
+                    pending_header(),
+                )
+                .await
+                .unwrap();
+
             assert_eq!(
                 fields_of(update.states[PAIR].as_ref()),
                 (U112::from(1500u32), U112::from(2000u32), 5)
             );
+        }
 
-            // A pending block that changes only balances leaves the pair out of the update.
-            let balance_only_pending = HashMap::from([(
-                "dodo_amm_v2".to_string(),
-                BlockAggregatedChanges {
-                    component_balances: HashMap::from([(
-                        PAIR.to_string(),
-                        HashMap::from([balance(TOKEN0, 1), balance(TOKEN1, 1)]),
-                    )]),
-                    ..Default::default()
-                },
-            )]);
+        #[tokio::test]
+        async fn test_pending_balance_only_block_leaves_the_pair_out() {
+            let decoder = decoder_after_swap().await;
+
             let update = decoder
-                .apply_deltas_ephemeral(&balance_only_pending, header)
+                .apply_deltas_ephemeral(&pending_changes(None, (1, 1)), pending_header())
                 .await
                 .unwrap();
-            assert!(!update.states.contains_key(PAIR));
 
-            // The pending blocks did not touch the confirmed state: the next confirmed block that
-            // changes only balances still returns the reserves of block 64979499, and quotes there.
+            assert!(!update.states.contains_key(PAIR));
+        }
+
+        /// After pending blocks, the next confirmed block that changes only balances still
+        /// returns the reserves of block 64979499, and quotes there.
+        #[tokio::test]
+        async fn test_pending_blocks_leave_the_confirmed_state() {
+            let decoder = decoder_after_swap().await;
+            decoder
+                .apply_deltas_ephemeral(
+                    &pending_changes(Some((1500, 2000)), (1500, 2000)),
+                    pending_header(),
+                )
+                .await
+                .unwrap();
+            decoder
+                .apply_deltas_ephemeral(&pending_changes(None, (1, 1)), pending_header())
+                .await
+                .unwrap();
+
             let update = decoder
                 .decode(&message(
                     64979501,
@@ -509,8 +564,9 @@ mod tests {
                 ))
                 .await
                 .unwrap();
+
             let state = update.states[PAIR].as_ref();
-            assert_eq!(fields_of(state), after);
+            assert_eq!(fields_of(state), expected_fields(RESERVE0_AFTER, RESERVE1_AFTER));
             let tokens = decoder_tokens();
             assert!(state
                 .get_amount_out(BigUint::from(10u64).pow(18), &tokens[0], &tokens[1])

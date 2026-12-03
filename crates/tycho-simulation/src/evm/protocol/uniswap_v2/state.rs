@@ -2,16 +2,16 @@ use std::{any::Any, collections::HashMap};
 
 use alloy::primitives::{aliases::U112, U256};
 use num_bigint::BigUint;
-use num_traits::Zero;
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
+use tycho_common::simulation::protocol_sim::SwapConstraint;
 use tycho_common::{
     dto::ProtocolStateDelta,
     models::token::Token,
     simulation::{
         errors::{SimulationError, TransitionError},
         protocol_sim::{
-            Balances, GetAmountOutResult, PoolSwap, ProtocolSim, QueryPoolSwapParams,
-            SwapConstraint, U256Limbs,
+            Balances, GetAmountOutResult, PoolSwap, ProtocolSim, QueryPoolSwapParams, U256Limbs,
         },
     },
     Bytes,
@@ -21,13 +21,14 @@ use tycho_common::{
 use crate::evm::protocol::checkable::generator::{
     AnyTokens, AnyUint, Case, Domain, DomainExt, StateCases,
 };
+#[cfg(test)]
+use crate::evm::protocol::u256_num::u256_to_biguint;
 use crate::evm::protocol::{
     checkable::{CheckableState, LimitKind},
     cpmm::{
-        protocol::{cpmm_fee, cpmm_spot_price, cpmm_swap_to_price, ProtocolFee},
-        u112_pair::{self, decode_reserve},
+        protocol::{cpmm_fee, cpmm_spot_price, ProtocolFee},
+        u112_pair::{self, decode_reserve, U112PairState},
     },
-    u256_num::{biguint_to_uint, u256_to_biguint},
     utils::add_fee_markup,
 };
 
@@ -52,19 +53,25 @@ impl UniswapV2State {
     pub fn new(reserve0: U112, reserve1: U112) -> Self {
         UniswapV2State { reserve0, reserve1 }
     }
-
-    fn reserves(&self, zero_for_one: bool) -> (U112, U112) {
-        if zero_for_one {
-            (self.reserve0, self.reserve1)
-        } else {
-            (self.reserve1, self.reserve0)
-        }
-    }
 }
 
-/// The share of the input the pair prices: 9970 / 10000.
-fn protocol_fee() -> ProtocolFee {
-    ProtocolFee::new(FEE_NUMERATOR, FEE_PRECISION)
+impl U112PairState for UniswapV2State {
+    const NAME: &'static str = "UniswapV2State";
+    const SWAP_GAS: u64 = SWAP_BASE_GAS;
+
+    fn reserves(&self) -> (U112, U112) {
+        (self.reserve0, self.reserve1)
+    }
+
+    fn set_reserves(&mut self, reserve0: U112, reserve1: U112) {
+        self.reserve0 = reserve0;
+        self.reserve1 = reserve1;
+    }
+
+    /// The share of the input the pair prices: `FEE_NUMERATOR / FEE_PRECISION`.
+    fn protocol_fee(&self) -> ProtocolFee {
+        ProtocolFee::new(FEE_NUMERATOR, FEE_PRECISION)
+    }
 }
 
 #[typetag::serde]
@@ -85,24 +92,7 @@ impl ProtocolSim for UniswapV2State {
         token_in: &Token,
         token_out: &Token,
     ) -> Result<GetAmountOutResult, SimulationError> {
-        let amount_in: U112 = biguint_to_uint(&amount_in)?;
-        let zero2one = token_in.address < token_out.address;
-        let (reserve_in, reserve_out) = self.reserves(zero2one);
-        let (amount_out, new_reserve_in, new_reserve_out) =
-            u112_pair::swap(amount_in, reserve_in, reserve_out, protocol_fee())?;
-        let mut new_state = self.clone();
-        if zero2one {
-            new_state.reserve0 = new_reserve_in;
-            new_state.reserve1 = new_reserve_out;
-        } else {
-            new_state.reserve0 = new_reserve_out;
-            new_state.reserve1 = new_reserve_in;
-        };
-        Ok(GetAmountOutResult::new(
-            u256_to_biguint(amount_out),
-            BigUint::from(SWAP_BASE_GAS),
-            Box::new(new_state),
-        ))
+        u112_pair::get_amount_out(self, &amount_in, token_in, token_out)
     }
 
     fn get_limits(
@@ -110,8 +100,7 @@ impl ProtocolSim for UniswapV2State {
         sell_token: Bytes,
         buy_token: Bytes,
     ) -> Result<(BigUint, BigUint), SimulationError> {
-        let (reserve_in, reserve_out) = self.reserves(sell_token < buy_token);
-        u112_pair::limits(reserve_in, reserve_out, protocol_fee())
+        u112_pair::get_limits(self, &sell_token, &buy_token)
     }
 
     fn delta_transition(
@@ -135,38 +124,7 @@ impl ProtocolSim for UniswapV2State {
     }
 
     fn query_pool_swap(&self, params: &QueryPoolSwapParams) -> Result<PoolSwap, SimulationError> {
-        match params.swap_constraint() {
-            SwapConstraint::PoolTargetPrice {
-                target: price,
-                tolerance: _,
-                min_amount_in: _,
-                max_amount_in: _,
-            } => {
-                let zero2one = params.token_in().address < params.token_out().address;
-                let (reserve_in, reserve_out) = self.reserves(zero2one);
-                let (reserve_in, reserve_out) = (U256::from(reserve_in), U256::from(reserve_out));
-
-                let (amount_in, _) =
-                    cpmm_swap_to_price(reserve_in, reserve_out, price, protocol_fee())?;
-                if amount_in.is_zero() {
-                    return Ok(PoolSwap::new(
-                        BigUint::ZERO,
-                        BigUint::ZERO,
-                        Box::new(self.clone()),
-                        None,
-                    ));
-                }
-
-                let res =
-                    self.get_amount_out(amount_in.clone(), params.token_in(), params.token_out())?;
-                Ok(PoolSwap::new(amount_in, res.amount, res.new_state, None))
-            }
-            SwapConstraint::TradeLimitPrice { .. } => Err(SimulationError::InvalidInput(
-                "UniswapV2State does not support TradeLimitPrice constraint in query_pool_swap"
-                    .to_string(),
-                None,
-            )),
-        }
+        u112_pair::query_pool_swap(self, params)
     }
 
     fn query_supply_to_price(
@@ -176,8 +134,7 @@ impl ProtocolSim for UniswapV2State {
         target_num: U256Limbs,
         target_den: U256Limbs,
     ) -> Result<Option<(U256Limbs, U256Limbs)>, SimulationError> {
-        let (reserve_in, reserve_out) = self.reserves(token_in.address < token_out.address);
-        u112_pair::supply_to_price(reserve_in, reserve_out, target_num, target_den, protocol_fee())
+        u112_pair::query_supply_to_price(self, token_in, token_out, target_num, target_den)
     }
 
     fn clone_box(&self) -> Box<dyn ProtocolSim> {
@@ -218,10 +175,9 @@ impl CheckableState for UniswapV2State {
     }
 
     /// The smallest input that buys any output, and one unit around it, where quoting turns from
-    /// an error into a quote of 1 (see `u112_pair::smallest_amounts`).
+    /// an error into a quote of 1 (see `OrientedPair::smallest_amounts`).
     fn amounts(&self, sell_token: &Bytes, buy_token: &Bytes) -> Vec<BigUint> {
-        let (reserve_in, reserve_out) = self.reserves(sell_token < buy_token);
-        u112_pair::smallest_amounts(reserve_in, reserve_out, protocol_fee())
+        u112_pair::amounts(self, sell_token, buy_token)
     }
 }
 

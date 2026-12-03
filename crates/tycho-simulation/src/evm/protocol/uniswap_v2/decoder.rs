@@ -4,7 +4,7 @@ use tycho_client::feed::{synchronizer::ComponentWithState, BlockHeader};
 use tycho_common::{models::token::Token, Bytes};
 
 use crate::{
-    evm::protocol::{cpmm::u112_pair::decode_reserve, uniswap_v2::state::UniswapV2State},
+    evm::protocol::{cpmm::u112_pair::snapshot_reserve, uniswap_v2::state::UniswapV2State},
     protocol::{
         errors::InvalidSnapshotError,
         models::{DecoderContext, TryFromWithBlock},
@@ -23,14 +23,7 @@ impl TryFromWithBlock<ComponentWithState, BlockHeader> for UniswapV2State {
         _all_tokens: &HashMap<Bytes, Token>,
         _decoder_context: &DecoderContext,
     ) -> Result<Self, Self::Error> {
-        let reserve = |name: &str| {
-            let value = snapshot
-                .state
-                .attributes
-                .get(name)
-                .ok_or_else(|| InvalidSnapshotError::MissingAttribute(name.to_string()))?;
-            decode_reserve(name, value).map_err(InvalidSnapshotError::ValueError)
-        };
+        let reserve = |name: &str| snapshot_reserve(&snapshot.state.attributes, name);
         Ok(Self::new(reserve("reserve0")?, reserve("reserve1")?))
     }
 }
