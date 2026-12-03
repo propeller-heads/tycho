@@ -6,7 +6,7 @@ use tycho_common::{models::Chain, Bytes};
 
 use crate::encoding::{
     errors::EncodingError,
-    evm::utils::{bytes_to_address, get_static_attribute},
+    evm::utils::bytes_to_address,
     models::{EncodingContext, Swap},
     swap_encoder::SwapEncoder,
 };
@@ -50,7 +50,10 @@ impl SwapEncoder for DodoAmmV2SwapEncoder {
         let token_in_address = bytes_to_address(&swap.token_in().address)?;
         let token_out_address = bytes_to_address(&swap.token_out().address)?;
         let component_id = Address::from_str(&swap.component().id).map_err(|e| {
-            EncodingError::FatalError(format!("Invalid DODO AMM V2 component id: {e}"))
+            EncodingError::FatalError(format!(
+                "Invalid DODO AMM V2 component id {}: {e}",
+                swap.component().id
+            ))
         })?;
         let fee_bps = fee_bps(swap)?;
 
@@ -67,20 +70,29 @@ impl SwapEncoder for DodoAmmV2SwapEncoder {
 }
 
 /// The pair's fee in basis points, from the component's static `fee` attribute (a signed
-/// big-endian integer, as the indexer writes it). Missing, negative or above the factory's bound
-/// is an `InvalidInput`.
+/// big-endian integer, as the indexer writes it, never empty). Missing, empty, negative or above
+/// the factory's bound is an `InvalidInput`.
 fn fee_bps(swap: &Swap) -> Result<u16, EncodingError> {
-    let raw = get_static_attribute(swap, "fee").map_err(|e| {
-        EncodingError::InvalidInput(format!("DODO AMM V2 component {}: {e}", swap.component().id))
-    })?;
-    let fee = BigInt::from_signed_bytes_be(&raw);
+    let id = &swap.component().id;
+    let raw = swap
+        .component()
+        .static_attributes
+        .get("fee")
+        .ok_or_else(|| {
+            EncodingError::InvalidInput(format!("DODO AMM V2 component {id} has no fee attribute"))
+        })?;
+    if raw.is_empty() {
+        return Err(EncodingError::InvalidInput(format!(
+            "DODO AMM V2 component {id} has an empty fee attribute"
+        )));
+    }
+    let fee = BigInt::from_signed_bytes_be(raw);
     u16::try_from(&fee)
         .ok()
         .filter(|fee| *fee <= MAX_FEE_BPS)
         .ok_or_else(|| {
             EncodingError::InvalidInput(format!(
-                "DODO AMM V2 component {} has fee {fee}, outside 0..={MAX_FEE_BPS} bps",
-                swap.component().id
+                "DODO AMM V2 component {id} has fee {fee}, outside 0..={MAX_FEE_BPS} bps"
             ))
         })
 }
@@ -198,6 +210,7 @@ mod tests {
     #[case::negative(Some(fee_attribute(-1)))]
     #[case::above_bound(Some(fee_attribute(10_001)))]
     #[case::above_uint16(Some(fee_attribute(70_000)))]
+    #[case::empty(Some(Bytes::new()))]
     #[case::missing(None)]
     fn test_encode_dodo_amm_v2_rejects_fee(#[case] fee: Option<Bytes>) {
         let swap = swap_with_fee(fee, ZBTC, POLYMARKET);

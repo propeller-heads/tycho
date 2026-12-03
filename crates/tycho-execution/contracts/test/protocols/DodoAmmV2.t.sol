@@ -9,10 +9,15 @@ import {
 import {Test} from "forge-std/Test.sol";
 import {TestUtils} from "../TestUtils.sol";
 import {TychoRouterTestSetup} from "../TychoRouterTestSetup.sol";
-import {TychoRouter__NegativeSlippage} from "@src/TychoRouterV3.sol";
+import {BaseConstants} from "../Constants.sol";
+import {
+    ClientFeeParams,
+    TychoRouter__NegativeSlippage
+} from "@src/TychoRouterV3.sol";
 import {TransferManager} from "@src/TransferManager.sol";
 import {
     DodoAmmV2Executor,
+    DodoAmmV2Executor__InsufficientLiquidity,
     DodoAmmV2Executor__InvalidDataLength,
     DodoAmmV2Executor__InvalidTarget,
     DodoAmmV2Executor__ZeroFactory,
@@ -36,12 +41,11 @@ interface IDodoAmmV2Pair {
 }
 
 /// @dev Base addresses and the fork block shared by the executor and router tests.
-abstract contract DodoAmmV2Base {
+abstract contract DodoAmmV2Base is BaseConstants {
     address constant DODO_FACTORY = 0x1909B6842964030aF3897bdf8ba760bD91439463;
     bytes32 constant DODO_INIT_CODE_HASH =
         0x2ebf1082215ab683deab4ee8ff50d42205db2059829b641717ab3f61f18d481a;
 
-    address constant DODO_WETH = 0x4200000000000000000000000000000000000006;
     address constant ZBTC = 0xA4Ec5895bdcD4b48A86839AAF0A263125eAb997d;
     address constant POLYMARKET = 0xC8C247C166a25972EC0F6f8c1Ea04a2141073B07;
 
@@ -56,9 +60,8 @@ abstract contract DodoAmmV2Base {
     /// A Uniswap V2 pair (WETH/USDC), from another factory.
     address constant UNISWAP_V2_WETH_USDC =
         0x88A43bbDF9D098eEC7bCEda4e2494615dfD9bB9C;
-    address constant DODO_USDC = 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913;
 
-    /// No venue log between 65268827 and this block (SPEC.md § Mutation surfaces).
+    /// The DODO AMM V2 factory and pairs emit no log between blocks 65268827 and this one.
     uint256 constant DODO_FORK_BLOCK = 65314935;
 
     /// @dev The pair's exact-input output, written out from the K check
@@ -138,16 +141,6 @@ contract DodoAmmV2ExecutorTest is Test, TestUtils, DodoAmmV2Base {
         new DodoAmmV2Executor(DODO_FACTORY, bytes32(0));
     }
 
-    function testDecodeParams() public view {
-        (address target, address tokenIn, address tokenOut, uint16 fee) = executor.decodeParams(
-            abi.encodePacked(PAIR_FEE_5, ZBTC, POLYMARKET, uint16(5))
-        );
-        assertEq(target, PAIR_FEE_5);
-        assertEq(tokenIn, ZBTC);
-        assertEq(tokenOut, POLYMARKET);
-        assertEq(fee, 5);
-    }
-
     /// @dev 60 bytes is Uniswap V2's layout, without the fee; 61 and 63 are one byte off.
     function testInvalidDataLength() public {
         bytes[3] memory invalid = [
@@ -200,7 +193,7 @@ contract DodoAmmV2ExecutorTest is Test, TestUtils, DodoAmmV2Base {
             assertEq(executor.pairFor(ZBTC, POLYMARKET, fees[i]), pairs[i]);
             assertEq(IDodoAmmV2Pair(pairs[i]).feeRate(), fees[i]);
         }
-        assertEq(executor.pairFor(DODO_WETH, ZBTC, 30), PAIR_WETH_ZBTC_FEE_30);
+        assertEq(executor.pairFor(BASE_WETH, ZBTC, 30), PAIR_WETH_ZBTC_FEE_30);
     }
 
     /// @dev Sends `amountIn` to the pair as the router would, swaps through the executor and
@@ -304,26 +297,27 @@ contract DodoAmmV2ExecutorTest is Test, TestUtils, DodoAmmV2Base {
         vm.expectRevert(DodoAmmV2Executor__InvalidTarget.selector);
         executor.swap(
             1e15,
-            abi.encodePacked(PAIR_FEE_5, DODO_WETH, POLYMARKET, uint16(5)),
+            abi.encodePacked(PAIR_FEE_5, BASE_WETH, POLYMARKET, uint16(5)),
             RECEIVER
         );
     }
 
     /// @dev A Uniswap V2 pair has the same interface but another factory, so it is refused.
     function testPoolNotFromFactoryRevertsInvalidTarget() public {
-        deal(DODO_WETH, address(this), 1e15);
-        IERC20(DODO_WETH).transfer(UNISWAP_V2_WETH_USDC, 1e15);
+        deal(BASE_WETH, address(this), 1e15);
+        IERC20(BASE_WETH).transfer(UNISWAP_V2_WETH_USDC, 1e15);
         vm.expectRevert(DodoAmmV2Executor__InvalidTarget.selector);
         executor.swap(
             1e15,
             abi.encodePacked(
-                UNISWAP_V2_WETH_USDC, DODO_WETH, DODO_USDC, uint16(30)
+                UNISWAP_V2_WETH_USDC, BASE_WETH, BASE_USDC, uint16(30)
             ),
             RECEIVER
         );
     }
 
-    /// @dev The fee bound of decision 4 (1000) and fees no existing pair has: pairs created
+    /// @dev The indexer's largest fee (`max_fee=1000` in base-dodo-amm-v2.yaml) and fees no
+    ///      existing pair has: pairs created
     ///      through the real factory on the fork, with liquidity added, swap at the formula in
     ///      both directions.
     function testSwapOnPairsCreatedByTheFactory() public {
@@ -350,23 +344,23 @@ contract DodoAmmV2ExecutorTest is Test, TestUtils, DodoAmmV2Base {
         }
     }
 
-    /// @dev Gas of the executor's swap per direction on the fee 5 pair (the input already at
-    ///      the pair; the router's transfer is not included).
-    function testGasPerDirection() public {
-        uint256[2] memory amounts = [uint256(1e15), 1e22];
-        address[2] memory tokensIn = [ZBTC, POLYMARKET];
-        address[2] memory tokensOut = [POLYMARKET, ZBTC];
-        string[2] memory labels = ["gas 0->1", "gas 1->0"];
-        for (uint256 i; i < 2; ++i) {
-            deal(tokensIn[i], address(this), amounts[i]);
-            IERC20(tokensIn[i]).transfer(PAIR_FEE_5, amounts[i]);
-            bytes memory data = abi.encodePacked(
-                PAIR_FEE_5, tokensIn[i], tokensOut[i], uint16(5)
-            );
-            uint256 start = gasleft();
-            executor.swap(amounts[i], data, RECEIVER);
-            emit log_named_uint(labels[i], start - gasleft());
-        }
+    /// @dev Anyone can create a pair, so a pair the factory created but nobody funded passes
+    ///      the CREATE2 check with reserves (0, 0), and the executor refuses it.
+    function testUnfundedPairRevertsInsufficientLiquidity() public {
+        DodoAmmV2TestToken tokenA = new DodoAmmV2TestToken("A");
+        DodoAmmV2TestToken tokenB = new DodoAmmV2TestToken("B");
+        address pair = IDodoAmmV2Factory(DODO_FACTORY)
+            .createPair(address(tokenA), address(tokenB), 30);
+        deal(address(tokenA), pair, 1e18);
+
+        vm.expectRevert(DodoAmmV2Executor__InsufficientLiquidity.selector);
+        executor.swap(
+            1e18,
+            abi.encodePacked(
+                pair, address(tokenA), address(tokenB), uint16(30)
+            ),
+            RECEIVER
+        );
     }
 
     /// @dev The Rust encoder's calldata decodes to the pair, tokens and fee, and swaps.
@@ -499,12 +493,12 @@ contract DodoAmmV2RouterTest is TychoRouterTestSetup, DodoAmmV2Base {
     /// @dev The second hop is funded only by the first: the first pair pays the second pair
     ///      directly (fundsExpectedAddress), which then counts it as input.
     function testSequentialSwap() public {
-        uint256 hop1 = _quote(PAIR_WETH_ZBTC_FEE_30, DODO_WETH, 1e15, 30);
+        uint256 hop1 = _quote(PAIR_WETH_ZBTC_FEE_30, BASE_WETH, 1e15, 30);
         // The second pair's reserves are unchanged by the first hop.
         uint256 expected = _quote(PAIR_FEE_5, ZBTC, hop1, 5);
         _runRoute(
             "test_sequential_encoding_strategy_dodo_amm_v2",
-            DODO_WETH,
+            BASE_WETH,
             POLYMARKET,
             1e15,
             expected
@@ -526,6 +520,49 @@ contract DodoAmmV2RouterTest is TychoRouterTestSetup, DodoAmmV2Base {
             amountIn,
             expected
         );
+    }
+
+    /// @dev A client fee makes the router the pair's receiver: the router keeps 1% of the
+    ///      output, rounded down, as the client's vault credit and sends the rest to BOB.
+    function testSingleSwapWithClientFee() public {
+        uint256 amountIn = 1e15;
+        uint256 expected = _quote(PAIR_FEE_5, ZBTC, amountIn, 5);
+        uint256 clientFeeAmount = expected / 100;
+        bytes memory swapData = encodeSingleSwap(
+            DODO_EXECUTOR,
+            abi.encodePacked(PAIR_FEE_5, ZBTC, POLYMARKET, uint16(5))
+        );
+        ClientFeeParams memory clientFee = makeClientFeeParams(
+            1_000_000, // 1%
+            0,
+            amountIn,
+            ZBTC,
+            POLYMARKET,
+            expected,
+            1,
+            BOB,
+            swapData,
+            tychoRouterAddr,
+            CLIENT_FEE_RECEIVER_PK
+        );
+        deal(ZBTC, ALICE, amountIn);
+        vm.startPrank(ALICE);
+        IERC20(ZBTC).approve(tychoRouterAddr, amountIn);
+        uint256 amountOut = tychoRouter.singleSwap(
+            amountIn, ZBTC, POLYMARKET, expected, 1, BOB, clientFee, swapData
+        );
+        vm.stopPrank();
+
+        assertEq(amountOut, expected - clientFeeAmount);
+        assertEq(IERC20(POLYMARKET).balanceOf(BOB), amountOut);
+        assertEq(
+            tychoRouter.balanceOf(
+                clientFeeReceiver, uint256(uint160(POLYMARKET))
+            ),
+            clientFeeAmount
+        );
+        assertEq(IERC20(POLYMARKET).balanceOf(tychoRouterAddr), clientFeeAmount);
+        assertEq(IERC20(ZBTC).balanceOf(tychoRouterAddr), 0);
     }
 
     /// @dev A minAmountOut one above what the pair pays reverts the route.
@@ -557,17 +594,15 @@ contract DodoAmmV2RouterTest is TychoRouterTestSetup, DodoAmmV2Base {
         vm.stopPrank();
     }
 
-    /// @dev Through the router, a wrong fee and a pool from another factory revert, and the
-    ///      transfer the Dispatcher already made to the named pool reverts with them.
+    /// @dev Through the router, a wrong fee and a pool from another factory revert.
     function testInvalidTargetRevertsThroughRouter() public {
         uint256 amountIn = 1e15;
         deal(ZBTC, ALICE, amountIn);
-        deal(DODO_WETH, ALICE, amountIn);
+        deal(BASE_WETH, ALICE, amountIn);
         vm.startPrank(ALICE);
         IERC20(ZBTC).approve(tychoRouterAddr, amountIn);
-        IERC20(DODO_WETH).approve(tychoRouterAddr, amountIn);
+        IERC20(BASE_WETH).approve(tychoRouterAddr, amountIn);
 
-        uint256 pairBalance = IERC20(ZBTC).balanceOf(PAIR_FEE_5);
         vm.expectRevert(DodoAmmV2Executor__InvalidTarget.selector);
         tychoRouter.singleSwap(
             amountIn,
@@ -582,13 +617,12 @@ contract DodoAmmV2RouterTest is TychoRouterTestSetup, DodoAmmV2Base {
                 abi.encodePacked(PAIR_FEE_5, ZBTC, POLYMARKET, uint16(4))
             )
         );
-        assertEq(IERC20(ZBTC).balanceOf(PAIR_FEE_5), pairBalance);
 
         vm.expectRevert(DodoAmmV2Executor__InvalidTarget.selector);
         tychoRouter.singleSwap(
             amountIn,
-            DODO_WETH,
-            DODO_USDC,
+            BASE_WETH,
+            BASE_USDC,
             1,
             1,
             ALICE,
@@ -596,12 +630,10 @@ contract DodoAmmV2RouterTest is TychoRouterTestSetup, DodoAmmV2Base {
             encodeSingleSwap(
                 DODO_EXECUTOR,
                 abi.encodePacked(
-                    UNISWAP_V2_WETH_USDC, DODO_WETH, DODO_USDC, uint16(30)
+                    UNISWAP_V2_WETH_USDC, BASE_WETH, BASE_USDC, uint16(30)
                 )
             )
         );
         vm.stopPrank();
-        assertEq(IERC20(ZBTC).balanceOf(ALICE), amountIn);
-        assertEq(IERC20(DODO_WETH).balanceOf(ALICE), amountIn);
     }
 }

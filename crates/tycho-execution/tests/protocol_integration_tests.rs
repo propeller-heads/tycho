@@ -5180,17 +5180,24 @@ fn test_evm_single_encoding_strategy_montra_grouped_sell_then_buy(
     );
 }
 
-const DODO_WETH: &str = "0x4200000000000000000000000000000000000006";
 const DODO_ZBTC: &str = "0xa4ec5895bdcd4b48a86839aaf0a263125eab997d";
 const DODO_POLYMARKET: &str = "0xc8c247c166a25972ec0f6f8c1ea04a2141073b07";
-/// DODO AMM V2 pairs on Base: ZBTC/Polymarket at fees 1, 5 and 100 bps, and WETH/ZBTC at 30.
+/// The DODO AMM V2 ZBTC/Polymarket pair on Base at fee 1 bps.
 const DODO_ZBTC_POLYMARKET_FEE_1: &str = "0x9b2ed2b8578e105d94d1df36c5d836d54abdfaa9";
+/// The DODO AMM V2 ZBTC/Polymarket pair on Base at fee 5 bps.
 const DODO_ZBTC_POLYMARKET_FEE_5: &str = "0x4c02826fb6b8c385074ca959eea42bebee322231";
+/// The DODO AMM V2 ZBTC/Polymarket pair on Base at fee 100 bps.
 const DODO_ZBTC_POLYMARKET_FEE_100: &str = "0xee68226a772b1d0d514d01f346de279748880bfd";
+/// The DODO AMM V2 WETH/ZBTC pair on Base at fee 30 bps.
 const DODO_WETH_ZBTC_FEE_30: &str = "0x49412f7a4d33367a8101d3df2a94f0e84d987ccf";
 
 /// A swap on the DODO AMM V2 `pair` with fee `fee_bps`, selling `token_in` for `token_out`.
-fn dodo_amm_v2_swap(pair: &str, fee_bps: i64, token_in: &str, token_out: &str) -> Swap {
+fn dodo_amm_v2_swap(
+    pair: &str,
+    fee_bps: i64,
+    token_in: impl Into<Bytes>,
+    token_out: impl Into<Bytes>,
+) -> Swap {
     Swap::new(
         ProtocolComponent {
             id: pair.into(),
@@ -5201,8 +5208,8 @@ fn dodo_amm_v2_swap(pair: &str, fee_bps: i64, token_in: &str, token_out: &str) -
             )]),
             ..Default::default()
         },
-        default_token(Bytes::from(token_in)),
-        default_token(Bytes::from(token_out)),
+        default_token(token_in.into()),
+        default_token(token_out.into()),
         BigUint::ZERO,
     )
 }
@@ -5255,7 +5262,7 @@ fn test_sequential_encoding_strategy_dodo_amm_v2() {
         "test_sequential_encoding_strategy_dodo_amm_v2",
         1_000_000_000_000_000,
         vec![
-            dodo_amm_v2_swap(DODO_WETH_ZBTC_FEE_30, 30, DODO_WETH, DODO_ZBTC),
+            dodo_amm_v2_swap(DODO_WETH_ZBTC_FEE_30, 30, weth_on_base(), DODO_ZBTC),
             dodo_amm_v2_swap(DODO_ZBTC_POLYMARKET_FEE_5, 5, DODO_ZBTC, DODO_POLYMARKET),
         ],
     );

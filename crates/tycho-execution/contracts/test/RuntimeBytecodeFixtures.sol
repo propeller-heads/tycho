@@ -206,8 +206,9 @@ abstract contract RuntimeBytecodeFixtures is CommonBase, StdCheats {
         string memory contractName =
             vm.parseJsonString(_deployments, string.concat(key, ".contract"));
         // `args` holds addresses, unsigned integers and bytes32 hex words, which are all static
-        // types, so packing each one into a full word is their constructor encoding. A value that does not parse as
-        // uint256 reverts here; one too wide for its parameter reverts in the constructor.
+        // types, so packing each one into a full word is their constructor encoding. A value
+        // that does not parse as uint256 reverts here; one too wide for its parameter reverts in
+        // the constructor.
         bytes memory constructorArgs = abi.encodePacked(
             vm.parseJsonUintArray(_deployments, string.concat(key, ".args"))
         );

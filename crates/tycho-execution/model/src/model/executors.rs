@@ -1085,8 +1085,20 @@ mod tests {
         assert!(state.eth_balances().is_empty());
     }
 
+    /// The params of one DODO AMM V2 swap on `pair` from `token_in` to `token_out`. The swap
+    /// data's trailing feeBps is left out: the model reads no fee.
+    fn dodo_amm_v2_params(pair: Address, token_in: Address, token_out: Address) -> ParamsInner {
+        let mut params = ParamsInner::default();
+        params.insert(ParamKey::ProtocolData { swap_index: 0, start: 0, end: 20 }, pair.into());
+        params
+            .insert(ParamKey::ProtocolData { swap_index: 0, start: 20, end: 40 }, token_in.into());
+        params
+            .insert(ParamKey::ProtocolData { swap_index: 0, start: 40, end: 60 }, token_out.into());
+        params
+    }
+
     fn dodo_amm_v2_swap(pair: Address) -> Result<State, Error> {
-        let params = hanji_params(pair, Address::WETH, Address::SenderControlled);
+        let params = dodo_amm_v2_params(pair, Address::WETH, Address::SenderControlled);
         let mut state = State::default();
         Executor::DodoAmmV2.swap(
             &Params::from(params),
@@ -1105,7 +1117,7 @@ mod tests {
     #[test]
     fn test_dodo_amm_v2_transfer_data() {
         for pair in [Address::SenderControlled, DODO_AMM_V2_FACTORY_PAIR] {
-            let params = hanji_params(pair, Address::WETH, Address::SenderControlled);
+            let params = dodo_amm_v2_params(pair, Address::WETH, Address::SenderControlled);
             let params = Params::from(params);
 
             let data = Executor::DodoAmmV2
