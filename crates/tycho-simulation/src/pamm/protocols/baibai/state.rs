@@ -1,6 +1,6 @@
 use std::{any::Any, collections::HashMap};
 
-use alloy::primitives::{address, Address, I256, U256};
+use alloy::primitives::{Address, I256, U256};
 use num_bigint::BigUint;
 use serde::{Deserialize, Serialize};
 use tycho_common::{
@@ -21,38 +21,37 @@ use crate::{
     evm::protocol::u256_num::{biguint_to_uint, u256_to_biguint},
     pamm::protocols::baibai::{
         math::{
-            block_age, invalid, net_atoms_from_ack, priority_fee_pips, sqrt_q96_to_atomic_price,
-            unpack_word, CurveV2, QuoteWord, FEE_DENOMINATOR, FLAG_ASK_PAUSED, FLAG_BID_PAUSED,
-            MAX_CALLER_SURCHARGE_PIPS, MAX_PROTOCOL_FEE_PIPS, MAX_TOTAL_FEE_PIPS,
+            block_age, invalid, max_for_proto_fee, net_atoms_from_ack, priority_fee_pips,
+            sqrt_q96_to_atomic_price, unpack_word, CurveV2, QuoteWord, FEE_DENOMINATOR,
+            FLAG_ASK_PAUSED, FLAG_BID_PAUSED, MAX_CALLER_SURCHARGE_PIPS, MAX_PROTOCOL_FEE_PIPS,
+            MAX_TOTAL_FEE_PIPS,
         },
         BASE_DEPLOYMENT, KINKED_CURVE_PRICER_VERSION, MAX_VAULTS_PER_BASE,
     },
 };
 
-/// Cold swap gas of `BaibaiExecutor.swap` -> `BaibaiRouterV2.swapExactAmountIn` ->
-/// `PropVault.swapFromRouter` for a single non-B20 vault within the inner segment.
+/// Swap gas of `BaibaiExecutor.swap` -> `BaibaiRouterV2.swapExactAmountIn` ->
+/// `PropVault.swapFromRouter` for a single non-B20 vault within the inner segment, assuming the
+/// receiver already holds `tokenOut` (warm balance slot, matching Tycho's typical-cost route
+/// ranking convention; an empty receiver adds ~17.1k for the 0 -> non-0 slot write, ~110.4k total).
 ///
-/// Measured cold on a Base mainnet fork at block 64,740,000 for WETH (`MajorsVault`):
-/// 102,304 gas selling and 104,214 gas buying inside the kink (+775 selling and +1,531 buying when
-/// crossing the kink into the outer segment). Rounded up with ~1k margin for `BaibaiExecutor`'s
-/// wrapper; the router's own transfers and approval are added on top by `tycho-execution`.
-const BASE_SWAP_GAS: u64 = 106_000;
+/// Measured on a Base mainnet fork (executor -> entrypoint -> vault) with `tokenIn` warmed by the
+/// router's transfer/approval: ~93.3k inside the kink (~1.6k more when crossing the kink into the
+/// outer segment). Rounded up to 95,000; the router's own transfers and approval are added on top
+/// by `tycho-execution`.
+const BASE_SWAP_GAS: u64 = 95_000;
 const KINK_CROSSING_GAS: u64 = 1_600;
 
 /// Extra gas for a Coinbase B20 tokenized equity pair (`b20Registry != address(0)`), selling base
-/// then buying it: covers `IB20OracleRegistry.getOracleParams` plus B20 proxy transfer overhead.
-/// Measured on the block 64,740,000 fork on NVDAc (`StocksVault`): +21,154 selling, +37,092 buying.
+/// then buying it: covers `IB20OracleRegistry.getOracleParams` plus B20 transfer overhead, using
+/// the same warm-receiver convention as [`BASE_SWAP_GAS`] (~+19.3k selling, ~+18.0k buying).
 const B20_SELL_GAS: u64 = 22_000;
-const B20_BUY_GAS: u64 = 38_000;
+const B20_BUY_GAS: u64 = 19_000;
 
 /// Extra gas when `BaibaiRouterV2` runs best-of-N quoting across multiple registered vaults:
-/// warming overhead on the winner plus one capped `vault.quote` per additional candidate.
+/// warming overhead on the winner plus one capped `vault.quote` (~43k) per additional candidate.
 const MULTI_VAULT_BASE_GAS: u64 = 20_000;
-const MULTI_VAULT_PER_EXTRA_GAS: u64 = 55_000;
-
-/// Extra transfer gas for non-B20 proxy base tokens over WETH (selling base, buying base).
-const BASE_TRANSFER_GAS: [(Address, u64, u64); 1] =
-    [(address!("cbB7C0000aB88B473b1f5aFd9ef808440eed33Bf"), 17_100, 15_400)];
+const MULTI_VAULT_PER_EXTRA_GAS: u64 = 43_000;
 
 /// Exact quote outcome for one `PropVault`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -313,6 +312,9 @@ impl VaultPairState {
             next.base_bucket_avail -= res.amount_out;
             next.free_base -= res.amount_out;
             next.protocol_fees_owed = new_owed;
+            // `PropVault` preserves `USDC.balanceOf(vault) >= protocolFeesOwed` across `swap`,
+            // `withdraw`, `rebalance`, and `claimProtocolFees`, and USDC is non-rebasing, so
+            // `free_quote == balance - protocol_fees_owed` holds before and after every fill.
             next.free_quote += net_free_delta;
         }
 
@@ -351,12 +353,14 @@ impl VaultPairState {
             return U256::ZERO;
         };
         let proto = u32::from(self.protocol_fee_pips);
+        let owed_room = U256::from(u128::MAX - self.protocol_fees_owed);
 
-        let mut mx = if base_in {
+        let mx = if base_in {
             let Ok(curve_mx) = curve.max_in_sell(
                 start,
                 self.quote_bucket_avail,
                 self.free_quote,
+                owed_room,
                 total_fee_pips,
                 proto,
             ) else {
@@ -381,34 +385,14 @@ impl VaultPairState {
                 return U256::ZERO;
             };
             let quote_room = U256::MAX - quote_bal;
-            curve_mx.min(quote_room)
+            curve_mx
+                .min(quote_room)
+                .min(max_for_proto_fee(owed_room, proto))
         };
 
-        if mx.is_zero() {
-            return U256::ZERO;
-        }
-        // Check full vault accounting (including protocolFeesOwed u128 bound); if that bound ever
-        // bites, narrow by binary search over [0, mx].
-        if self
-            .quote(direction, mx, block_number, tip_wei)
-            .is_ok()
-        {
-            return mx;
-        }
-        let mut lo = U256::ZERO;
-        let mut hi = mx - U256::from(1u8);
-        while lo < hi {
-            let mid = lo + (hi - lo).div_ceil(U256::from(2u8));
-            if self
-                .quote(direction, mid, block_number, tip_wei)
-                .is_ok()
-            {
-                lo = mid;
-            } else {
-                hi = mid - U256::from(1u8);
-            }
-        }
-        mx = lo;
+        // Every vault accounting bound is applied in closed form above. If clamping below
+        // `curve_mx` leaves a dust input whose output rounds to zero, monotonicity guarantees no
+        // smaller positive input produces a non-zero output either.
         if mx.is_zero() ||
             self.quote(direction, mx, block_number, tip_wei)
                 .is_err()
@@ -513,13 +497,14 @@ impl VaultPairState {
     }
 }
 
-/// One BaiBai v2.2 pair as `BaibaiRouterV2` holds it at the snapshot block: the approved
+/// One BaiBai v2.2 pair as `BaibaiRouterV2` holds it, priced at `block_number` (which the feed
+/// sets to `read.block_number + 1`, the earliest block a swap can execute): the approved
 /// `PropVault`s registered for `base_token` (in registration order, up to 4).
 ///
 /// Prices exact-input swaps wei for wei as `Entrypoint.quoteFor(base, tokenIn, amountIn, taker)`
-/// does at that block (selecting the vault with the strictly greatest output, lowest registration
-/// index on ties). Does not price the optional priority-fee surcharge above each vault's
-/// `priorityTipFloorMwei`: see the module docs.
+/// does at `block_number` (selecting the vault with the strictly greatest output, lowest
+/// registration index on ties). Does not price the optional priority-fee surcharge above each
+/// vault's `priorityTipFloorMwei`: see the module docs.
 #[derive(Clone, derive_more::Debug, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "UncheckedBaibaiState")]
 pub struct BaibaiState {
@@ -628,14 +613,6 @@ impl BaibaiState {
             total += match direction {
                 SwapDirection::BaseToQuote => B20_SELL_GAS,
                 SwapDirection::QuoteToBase => B20_BUY_GAS,
-            };
-        } else if let Some((_, selling, buying)) = BASE_TRANSFER_GAS
-            .iter()
-            .find(|(base, _, _)| self.base_token.address.as_ref() == base.as_slice())
-        {
-            total += match direction {
-                SwapDirection::BaseToQuote => *selling,
-                SwapDirection::QuoteToBase => *buying,
             };
         }
         if self.vaults.len() > 1 {
@@ -968,6 +945,10 @@ mod tests {
         v.protocol_fee_pips = 500;
         v.caller_surcharge_pips = 1_000;
         v.free_quote = U256::from(5_000_000_000u64);
+    })]
+    #[case::protocol_fees_owed_near_u128_max(|v: &mut VaultPairState| {
+        v.protocol_fee_pips = 1_000;
+        v.protocol_fees_owed = u128::MAX - 5_000;
     })]
     fn limits_remain_tight_under_vault_constraints(#[case] mutate: fn(&mut VaultPairState)) {
         let mut state = weth_state();

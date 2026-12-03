@@ -234,6 +234,15 @@ pub(super) fn gross_max_with_reserve(
     Ok(g)
 }
 
+/// Greatest amount `x` with `floor(x * proto_pips / D) <= owed_room`, saturated at `U256::MAX`.
+pub(super) fn max_for_proto_fee(owed_room: U256, proto_pips: u32) -> U256 {
+    if proto_pips == 0 {
+        return U256::MAX;
+    }
+    let num = (widen(owed_room) + U512::from(1u8)) * U512::from(FEE_DENOMINATOR) - U512::from(1u8);
+    narrow(num / U512::from(proto_pips)).unwrap_or(U256::MAX)
+}
+
 /// Signed `netAtoms` with the exact 64-bit wrapping lot difference
 /// (`PropVaultMath.netAtomsFromAck`):
 /// `q, r = truncdivmod(cum, lot)`, `netLots = int64(uint64(q) - uint64(ack))`,
@@ -775,13 +784,15 @@ impl CurveV2 {
     }
 
     /// Exact largest accepted `baseIn <= u128::MAX` for a sell with `quoteOut <=
-    /// quote_bucket_avail` and `quoteOut + protoFee <= free_quote` (`PropVaultMath.maxInSell`).
-    /// Returns `0` when no positive fill is possible.
+    /// quote_bucket_avail`, `quoteOut + protoFee <= free_quote`, and `protoFee <= owed_room`
+    /// (`PropVaultMath.maxInSell` with the `protocolFeesOwed` u128 headroom). Returns `0` when no
+    /// positive fill is possible.
     pub(super) fn max_in_sell(
         &self,
         start: I256,
         quote_bucket_avail: U256,
         free_quote: U256,
+        owed_room: U256,
         total_fee_pips: u32,
         proto_fee_pips: u32,
     ) -> Result<U256, SimulationError> {
@@ -793,11 +804,9 @@ impl CurveV2 {
         {
             return Ok(U256::ZERO);
         }
-        let g = gross_max(quote_bucket_avail, total_fee_pips)?.min(gross_max_with_reserve(
-            free_quote,
-            total_fee_pips,
-            proto_fee_pips,
-        )?);
+        let g = gross_max(quote_bucket_avail, total_fee_pips)?
+            .min(gross_max_with_reserve(free_quote, total_fee_pips, proto_fee_pips)?)
+            .min(max_for_proto_fee(owed_room, proto_fee_pips));
         let room = to_u256(sub_i256(start, self.pos_min)?)?;
         if room.is_zero() {
             return Ok(U256::ZERO);
@@ -895,6 +904,18 @@ mod tests {
                 debit(g + U256::from(1u8)) > free_u,
                 "free={free} fee={fee} proto={proto} g={g}"
             );
+        }
+    }
+
+    #[test]
+    fn max_for_proto_fee_is_tight() {
+        assert_eq!(max_for_proto_fee(U256::ZERO, 0), U256::MAX);
+        for (owed_room, proto) in [(0u64, 1_000u32), (1, 1_000), (5, 250), (123_456, 777)] {
+            let room = U256::from(owed_room);
+            let x = max_for_proto_fee(room, proto);
+            let pf = |v: U256| mul_div(v, U256::from(proto), fee_denom()).unwrap();
+            assert!(pf(x) <= room, "owed_room={owed_room} proto={proto} x={x}");
+            assert!(pf(x + U256::from(1u8)) > room, "owed_room={owed_room} proto={proto} x={x}");
         }
     }
 }
