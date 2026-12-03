@@ -7,7 +7,7 @@ use std::collections::{hash_map::Entry, HashMap, HashSet};
 use diesel::{
     prelude::*,
     sql_query,
-    sql_types::{Array, BigInt, Int4, Jsonb, Nullable},
+    sql_types::{Array, BigInt, Int4, Jsonb},
     upsert::excluded,
 };
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
@@ -403,18 +403,12 @@ async fn entry_point_ids(
     Ok(ids)
 }
 
-/// Stored tracing params as (data, id), by entry point id and tracing type.
-type StoredParams = HashMap<(i64, EntryPointTracingType), Vec<(Option<serde_json::Value>, i64)>>;
-
-/// A stored tracing params that matches one of the wanted keys.
+/// The id of a stored tracing params, with the position of the wanted params that it matches.
 #[derive(QueryableByName)]
 struct StoredParamsRow {
+    /// Position in the wanted list, from 1.
     #[diesel(sql_type = BigInt)]
-    entry_point_id: i64,
-    #[diesel(sql_type = EntryPointTracingTypeSql)]
-    tracing_type: EntryPointTracingType,
-    #[diesel(sql_type = Nullable<Jsonb>)]
-    data: Option<serde_json::Value>,
+    position: i64,
     #[diesel(sql_type = BigInt)]
     id: i64,
 }
@@ -424,9 +418,9 @@ struct StoredParamsRow {
 ///
 /// The params are found by the unique key (entry point, tracing type, data hash). Postgres
 /// computes the hash of each wanted JSON with the function of the trigger that sets the stored
-/// hash, so the two hashes are equal. Then the JSON of each row is compared with the wanted
-/// params. Only matching rows are read, also when an entry point has many params. `NotFound`
-/// for the first pair that the instance does not have.
+/// hash, so the two hashes are equal. Postgres also compares the JSON of the row it finds with the
+/// wanted JSON, and returns only the id and the position of the wanted params. `NotFound` for the
+/// first pair that the instance does not have.
 async fn tracing_params_ids(
     instance: InstanceId,
     wanted: &[(EntryPointId, TracingParams)],
@@ -451,13 +445,14 @@ async fn tracing_params_ids(
         key_data.push(tracing_params_data(params)?);
     }
     let rows: Vec<StoredParamsRow> = sql_query(
-        "SELECT p.entry_point_id, p.tracing_type, p.data, p.id \
+        "SELECT k.position, p.id \
          FROM tycho.entry_point_tracing_params p \
          JOIN unnest($2::int8[], $3::public.entry_point_tracing_type[], $4::jsonb[]) \
-             AS k(entry_point_id, tracing_type, data) \
+             WITH ORDINALITY AS k(entry_point_id, tracing_type, data, position) \
          ON p.entry_point_id = k.entry_point_id \
              AND p.tracing_type = k.tracing_type \
              AND p.data_hash = public.compute_data_hash(k.data) \
+             AND p.data = k.data \
          WHERE p.instance_id = $1",
     )
     .bind::<Int4, _>(instance)
@@ -469,26 +464,14 @@ async fn tracing_params_ids(
     .map_err(|err| {
         storage_error_from_diesel(err, "EntryPointTracingParams", &instance.to_string(), None)
     })?;
-    let mut stored: StoredParams = HashMap::new();
-    for row in rows {
-        stored
-            .entry((row.entry_point_id, row.tracing_type))
-            .or_default()
-            .push((row.data, row.id));
-    }
+    let ids_by_position: HashMap<i64, i64> = rows
+        .into_iter()
+        .map(|row| (row.position, row.id))
+        .collect();
 
     let mut ids = HashMap::with_capacity(wanted.len());
-    for (index, (entry_point, params)) in wanted.iter().enumerate() {
-        let data = &key_data[index];
-        let Some(id) = stored
-            .get(&(key_entry_points[index], key_types[index]))
-            .and_then(|candidates| {
-                candidates
-                    .iter()
-                    .find(|(stored_data, _)| stored_data.as_ref() == Some(data))
-                    .map(|(_, id)| *id)
-            })
-        else {
+    for (position, (entry_point, params)) in (1..).zip(wanted) {
+        let Some(&id) = ids_by_position.get(&position) else {
             return Err(StorageError::NotFound(
                 "EntryPointTracingParams".to_string(),
                 format!("{entry_point}, {params:?}"),
