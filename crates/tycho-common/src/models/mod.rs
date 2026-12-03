@@ -5,12 +5,12 @@ pub mod error;
 pub mod protocol;
 pub mod token;
 
-use std::{collections::HashMap, fmt::Display, str::FromStr};
+use std::{collections::HashMap, fmt::Display, str::FromStr, time::Duration};
 
 pub use blockchain::{BlockChanges, TxWithContractChanges};
 use chain_config::{
-    chain_registry, ChainConfigError, ChainConfigRegistry, CustomChainConfig, CustomChainId,
-    TvlThresholdTier,
+    chain_registry, BlockTiming, ChainConfigError, ChainConfigRegistry, CustomChainConfig,
+    CustomChainId, TvlThresholdTier,
 };
 use deepsize::DeepSizeOf;
 use serde::{Deserialize, Serialize};
@@ -653,32 +653,40 @@ impl Chain {
         })
     }
 
-    /// Returns the expected block time in seconds for the chain. Panics if a custom chain has no
-    /// registered config; use [`Chain::try_block_time_secs`] for a non-panicking variant.
-    pub fn block_time_secs(&self) -> u64 {
-        expect_registered(self.try_block_time_secs())
+    /// How the chain spaces its blocks in time. Panics if a custom chain has no registered config;
+    /// use [`Chain::try_block_timing`] for a non-panicking variant.
+    pub fn block_timing(&self) -> BlockTiming {
+        expect_registered(self.try_block_timing())
     }
 
-    /// Like [`Chain::block_time_secs`] but returns [`ChainConfigError::UnknownChain`] when a custom
+    /// Like [`Chain::block_timing`] but returns [`ChainConfigError::UnknownChain`] when a custom
     /// chain has no registered config.
-    pub fn try_block_time_secs(&self) -> Result<u64, ChainConfigError> {
+    pub fn try_block_timing(&self) -> Result<BlockTiming, ChainConfigError> {
+        let exact = |millis| BlockTiming::Exact { interval: Duration::from_millis(millis) };
+        let slotted = |millis| BlockTiming::Slotted { interval: Duration::from_millis(millis) };
+        let minimum = |millis| BlockTiming::Minimum { interval: Duration::from_millis(millis) };
+        let variable = |millis| BlockTiming::Variable { average: Duration::from_millis(millis) };
         Ok(match self {
-            Chain::Ethereum => 12,
-            Chain::Starknet => 2,
-            Chain::ZkSync => 3,
-            Chain::Arbitrum => 1,
-            // Base produces 200 ms blocks; same integer-second ceiling.
-            Chain::Base => 1,
-            Chain::Bsc => 1,
-            Chain::Unichain => 1,
-            Chain::Polygon => 2,
-            Chain::Plasma => 1,
-            Chain::Robinhood => 1,
-            // Arc produces sub-second blocks; integer-second APIs use the one-second ceiling.
-            Chain::Arc => 1,
-            // Elysium produces 100 ms blocks; same integer-second ceiling.
-            Chain::Elysium => 1,
-            Chain::Custom(id) => try_resolve_custom(id, chain_registry())?.block_time_secs,
+            // Beacon chain: genesis time plus the slot times 12 s; a slot can stay empty.
+            Chain::Ethereum => slotted(12_000),
+            // OP Stack: genesis time plus the block number times the block time, 200 ms since the
+            // Denim upgrade.
+            Chain::Base => exact(200),
+            // OP Stack, as Base.
+            Chain::Unichain => exact(1_000),
+            // Bor: the parent's timestamp plus the period, later for a backup producer.
+            Chain::Polygon => minimum(1_500),
+            // BEP-520 (millisecond timestamps) and BEP-619 (450 ms blocks), later for an
+            // out-of-turn validator.
+            Chain::Bsc => minimum(450),
+            Chain::Starknet => variable(1_700),
+            Chain::ZkSync => variable(4_700),
+            Chain::Arbitrum => variable(250),
+            Chain::Plasma => variable(1_000),
+            Chain::Robinhood => variable(100),
+            Chain::Arc => variable(500),
+            Chain::Elysium => variable(100),
+            Chain::Custom(id) => try_resolve_custom(id, chain_registry())?.block_timing,
         })
     }
 }
@@ -860,7 +868,7 @@ mod tests {
         CustomChainConfig::try_new(
             "testchain",
             9999,
-            5,
+            BlockTiming::Minimum { interval: Duration::from_secs(5) },
             ChainTokenConfig::try_new("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "TST", 18)
                 .unwrap(),
             ChainTokenConfig::try_new("0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "WTST", 18)
@@ -924,7 +932,10 @@ mod tests {
         init_test_registry();
         let chain = Chain::custom("testchain").unwrap();
         assert_eq!(chain.try_id().unwrap(), 9999);
-        assert_eq!(chain.try_block_time_secs().unwrap(), 5);
+        assert_eq!(
+            chain.try_block_timing().unwrap(),
+            BlockTiming::Minimum { interval: Duration::from_secs(5) }
+        );
         assert_eq!(
             chain
                 .try_default_tvl_threshold(TvlThresholdTier::Low)
@@ -1006,7 +1017,7 @@ mod tests {
         let config = CustomChainConfig::try_new(
             "nativeonly",
             9998,
-            5,
+            BlockTiming::Minimum { interval: Duration::from_secs(5) },
             ChainTokenConfig::try_new(address, "TST", 18).unwrap(),
             ChainTokenConfig::try_new(address, "WTST", 18).unwrap(),
             TvlThresholds::new(50.0, 500.0),
@@ -1074,16 +1085,6 @@ mod tests {
     }
 
     #[test]
-    fn test_robinhood_block_time_secs() {
-        assert_eq!(Chain::Robinhood.block_time_secs(), 1);
-    }
-
-    #[test]
-    fn test_base_block_time_secs() {
-        assert_eq!(Chain::Base.block_time_secs(), 1);
-    }
-
-    #[test]
     fn test_arc_chain_identity_and_dto_round_trip() {
         assert_eq!(Chain::Arc.id(), 5042);
         assert_eq!(Chain::Arc.to_string(), "arc");
@@ -1114,7 +1115,6 @@ mod tests {
             Bytes::from_str("0x3600000000000000000000000000000000000000").unwrap()
         );
 
-        assert_eq!(Chain::Arc.block_time_secs(), 1);
         assert_eq!(Chain::Arc.default_tvl_threshold(TvlThresholdTier::Low), 20_000.0);
         assert_eq!(Chain::Arc.default_tvl_threshold(TvlThresholdTier::Medium), 200_000.0);
     }
@@ -1171,7 +1171,6 @@ mod tests {
         assert!(matches!(asset, NativeAsset::Wrapper { .. }));
         assert_eq!(asset.representations().count(), 2);
 
-        assert_eq!(Chain::Elysium.block_time_secs(), 1);
         assert_eq!(Chain::Elysium.default_tvl_threshold(TvlThresholdTier::Low), 250.0);
         assert_eq!(Chain::Elysium.default_tvl_threshold(TvlThresholdTier::Medium), 2_500.0);
     }

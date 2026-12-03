@@ -222,7 +222,7 @@ impl ExtractorFactory {
         let chain_state = ChainState::new(
             chrono::Local::now().naive_utc(),
             block_number,
-            chain.block_time_secs(),
+            chain.block_timing().expected_interval(),
         );
 
         Ok(Self {

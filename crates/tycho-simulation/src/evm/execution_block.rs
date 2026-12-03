@@ -94,7 +94,7 @@ pub struct ExecutionBlockProjector {
     /// The last [`WINDOW`] confirmed headers, oldest first.
     samples: VecDeque<Sample>,
     /// Rate used until the window spans a block.
-    configured_block_time_secs: u64,
+    configured_block_micros: u64,
 }
 
 impl ExecutionBlockProjector {
@@ -106,7 +106,13 @@ impl ExecutionBlockProjector {
     pub fn new(chain: Chain) -> Self {
         Self {
             samples: VecDeque::with_capacity(WINDOW),
-            configured_block_time_secs: chain.block_time_secs(),
+            configured_block_micros: u64::try_from(
+                chain
+                    .block_timing()
+                    .expected_interval()
+                    .as_micros(),
+            )
+            .expect("a block interval fits in u64 microseconds"),
         }
     }
 
@@ -162,7 +168,7 @@ impl ExecutionBlockProjector {
     fn step_micros(&self, blocks: u64) -> u64 {
         match self.measured_rate() {
             Some((elapsed_secs, span)) => elapsed_secs * MICROS_PER_SEC * blocks / span,
-            None => self.configured_block_time_secs * MICROS_PER_SEC * blocks,
+            None => self.configured_block_micros * blocks,
         }
     }
 
@@ -253,7 +259,8 @@ mod tests {
     }
 
     #[rstest]
-    #[case::one_second_chain(Chain::Base, 1_001)]
+    // 200 ms from an unknown phase stays in the second for 4 of 5 phases.
+    #[case::sub_second_chain(Chain::Base, 1_000)]
     #[case::twelve_second_chain(Chain::Ethereum, 1_012)]
     fn a_first_header_projects_one_configured_block_time_ahead(
         #[case] chain: Chain,
