@@ -57,9 +57,9 @@ pub(super) struct Level {
 pub struct HanjiState {
     /// The proxy orderbook the market is quoted and traded through.
     pub(super) orderbook: Address,
-    /// Token X, or the native token where X is.
+    /// Token X, or the token the feed names for the native side where X is.
     pub(super) base_token: Token,
-    /// Token Y, or the native token where Y is.
+    /// Token Y, or the token the feed names for the native side where Y is.
     pub(super) quote_token: Token,
     /// Atoms of token X per share.
     pub(super) scaling_x: U256,
@@ -650,12 +650,12 @@ mod tests {
         assert_eq!((priced, refused), (90, 18));
     }
 
-    /// The gas model covers what every recorded fill within the book costs a contract caller,
-    /// whitelisted (Tycho's router) or not, once the refund is paid back, and overstates none by
-    /// more than a quarter. Each refund is under a fifth of the call's gas, so the 20% of a
-    /// transaction's gas that a refund may pay back never caps it.
+    /// The gas model is within 4% of what every recorded fill within the book costs a contract
+    /// caller, whitelisted (Tycho's router) or not, once the refund is paid back. Each refund is
+    /// under a fifth of the call's gas, so the 20% of a transaction's gas that a refund may pay
+    /// back never caps it.
     #[test]
-    fn test_gas_covers_every_recorded_contract_fill() {
+    fn test_gas_fits_every_recorded_contract_fill() {
         let fixture = fixture();
         let mut checked = 0;
         for orderbook in [ETH_USDC, CBBTC_USDC, CBBTC_ETH] {
@@ -673,8 +673,10 @@ mod tests {
                 let result = quote(&state, case.amount_in, case.direction()).unwrap();
                 let gas = u64::try_from(result.gas).unwrap();
                 assert!((case.gas - case.net_gas) * 5 < case.gas, "{case:?}: refund over a fifth");
-                assert!(gas >= case.net_gas, "{case:?}: modelled {gas}");
-                assert!(gas * 4 <= case.net_gas * 5, "{case:?}: modelled {gas}");
+                assert!(
+                    gas.abs_diff(case.net_gas) * 25 <= case.net_gas,
+                    "{case:?}: modelled {gas}"
+                );
                 checked += 1;
             }
         }

@@ -190,6 +190,8 @@ pub const ELFOMOFI_FALLBACK_PROTOCOL_SYSTEM: &str = "fallback:pamm:elfomofi";
 pub const HANJI_PROTOCOL_SYSTEM: &str = "pamm:hanji";
 /// Static attribute of a Hanji component holding the market's proxy orderbook.
 pub const HANJI_ORDERBOOK_ATTRIBUTE: &str = "orderbook";
+/// Hanji components executed through `HanjiFallbackRouter`.
+pub const HANJI_FALLBACK_PROTOCOL_SYSTEM: &str = "fallback:pamm:hanji";
 
 /// Metric components executed through `MetricFallbackRouter`.
 pub const METRIC_FALLBACK_PROTOCOL_SYSTEM: &str = "fallback:rfq:metric";
