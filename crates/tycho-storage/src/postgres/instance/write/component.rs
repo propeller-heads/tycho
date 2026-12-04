@@ -5,7 +5,11 @@ use diesel::prelude::*;
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use metrics::counter;
 use tracing::warn;
-use tycho_common::{models::protocol::ProtocolComponent, storage::StorageError, Bytes};
+use tycho_common::{
+    models::{protocol::ProtocolComponent, ProtocolType},
+    storage::StorageError,
+    Bytes,
+};
 
 use super::token::check_tokens_stored;
 use crate::postgres::{
@@ -22,6 +26,7 @@ use crate::postgres::{
         },
         InstanceId,
     },
+    orm::NewProtocolType,
     schema::{protocol_system, protocol_type},
     storage_error_from_diesel,
 };
@@ -339,6 +344,34 @@ fn check_links_unique(component: &ProtocolComponent) -> Result<(), StorageError>
         }
     }
     Ok(())
+}
+
+impl PostgresGatewayNew {
+    /// Stores the protocol types in the shared `public.protocol_type` table. A stored type with
+    /// the same name keeps its row.
+    pub(crate) async fn add_protocol_types(
+        &self,
+        types: &[ProtocolType],
+        conn: &mut AsyncPgConnection,
+    ) -> Result<(), StorageError> {
+        let rows: Vec<NewProtocolType> = types
+            .iter()
+            .map(|new_type| NewProtocolType {
+                name: new_type.name.clone(),
+                financial_type: new_type.financial_type.clone().into(),
+                attribute_schema: new_type.attribute_schema.clone(),
+                implementation: new_type.implementation.clone().into(),
+            })
+            .collect();
+        diesel::insert_into(protocol_type::table)
+            .values(&rows)
+            .on_conflict(protocol_type::name)
+            .do_nothing()
+            .execute(conn)
+            .await
+            .map_err(|err| storage_error_from_diesel(err, "ProtocolType", "batch", None))?;
+        Ok(())
+    }
 }
 
 /// Fails with `NotFound` for the first of `type_names` that is not a stored protocol type.
