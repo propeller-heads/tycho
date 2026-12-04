@@ -170,13 +170,12 @@ simple: they just call the protocol. All balance tracking, output verification, 
 Dispatcher/TransferManager.
 
 Supported: UniswapV2, UniswapV3, UniswapV4, PancakeswapInfinity, BalancerV2, BalancerV3, Curve, Ekubo, EkuboV3,
-Slipstreams, MaverickV2, AerodromeV1, LiquidityParty, BopAMM, FermiSwap, LunarBase, BaiBai, Hanji, RingSwapV2, Sky,
-Bebop (RFQ), Hashflow (RFQ), Liquorice (RFQ), Euclid (RFQ), Metric (RFQ), Kipseli (pAMM, signed quotes), FluidV1, Rocketpool,
-ERC4626, Etherfi,
-NativeWrap (ETH↔WETH and other native wrappers), PropAMM (a single generic executor shared by all pAMMs implementing
-the standard `IPropAMM` interface; the pAMM address travels in the swap data), Fallback (runs one leg through
-`TychoFallbackRouter` -- see "Protocol fallback"), and TychoSubsidizing (runs one hop through an inner executor and
-pays a signed subsidy -- see "Subsidies").
+Slipstreams, MaverickV2, AerodromeV1, LiquidityParty, BopAMM, FermiSwap, LunarBase, BaiBai, ElFomoFi, Hanji,
+RingSwapV2, Sky, Bebop (RFQ), Hashflow (RFQ), Liquorice (RFQ), Euclid (RFQ), Metric (RFQ), Kipseli (pAMM, signed
+quotes), FluidV1, Rocketpool, ERC4626, Etherfi, NativeWrap (ETH↔WETH and other native wrappers), PropAMM (a single
+generic executor shared by all pAMMs implementing the standard `IPropAMM` interface; the pAMM address travels in the
+swap data), Fallback (runs one leg through `TychoFallbackRouter` -- see "Protocol fallback"), and TychoSubsidizing
+(runs one hop through an inner executor and pays a signed subsidy -- see "Subsidies").
 
 Hanji's orderbook fills whole shares and pulls only what it fills, and `HanjiExecutor` runs by delegatecall, so the
 input it does not spend stays at TychoRouter and is lost to the user: less than one share of a sell's input, and less
@@ -213,6 +212,7 @@ Each concrete router has its own executor, and each executor holds one router ad
 | `LiquoriceFallbackRouter` | `LiquoriceFallbackExecutor` | none: runs first | `[tokenIn: 20][tokenOut: 20][calldataLength: 4][settlement calldata][fallback]` |
 | `BaibaiFallbackRouter` | `BaibaiFallbackExecutor` | `quoteFor` with the router as taker | `[tokenIn: 20][tokenOut: 20][fallback]` |
 | `HanjiFallbackRouter` | `HanjiFallbackExecutor` | none: runs first | `[tokenIn: 20][tokenOut: 20][orderbook: 20][fallback]` |
+| `ElfomofiFallbackRouter` | `ElfomofiFallbackExecutor` | ElFomoFi router's `getAmountOut` | `[tokenIn: 20][tokenOut: 20][fallback]` |
 
 A router whose `_runsPrimaryFirst()` is true runs the primary first, quotes neither side, and runs the fallback only
 when the primary fails: the signed-quote routers, whose price is signed off-chain, and `HanjiFallbackRouter`, whose
@@ -276,6 +276,16 @@ fill that fails them reverts inside `executePrimary`, so the fallback gets the w
 input for the whole units the orderbook takes and revokes it, forwards the output to the receiver, and returns input
 the orderbook did not take to the caller, as for Bebop. Hanji fills a contract off its whitelist against a wider
 book, so Hanji should whitelist the router.
+
+`ElfomofiFallbackRouter` runs ElFomoFi's router, an immutable. The swap's tokens name the pair, so the swap data
+carries no primary. The quote is a low-level `staticcall` to the router's `getAmountOut`, which prices the swap as
+`swapWithContractBalance` fills it, for any caller and to the wei on a Base fork. A stale book quotes zero, and an
+input past the book's end quotes the book's last output, so the fallback wins whenever it pays more. A revert, or
+fewer than 32 bytes returned, quotes zero. The router transfers `amountIn` to ElFomoFi's router and calls
+`swapWithContractBalance` with a one-unit minimum (`ELFOMOFI_MIN_AMOUNT_OUT`, shared with `ElfomofiExecutor`) and the
+partner id (`ELFOMOFI_PARTNER_ID`, which covers every Tycho caller). The venue swaps its whole balance of the input, so
+nothing is returned to the caller. The quote warms the venue's pricing state for the fill, so it adds about half an
+ElFomoFi swap's gas (`ELFOMOFI_QUOTE_GAS_PERCENT`) on top of `FALLBACK_ROUTER_OVERHEAD_GAS` and the fallback quote.
 
 The sections below describe `PropAMMFallbackRouter`; "pAMM" is the primary there.
 
@@ -377,16 +387,18 @@ Constraints:
   on execution); a zero quoter quotes Uniswap V3 by simulation. Every other protocol is addressed per swap, so no chain
   needs a variant of the contract -- a protocol a chain needs is a new byte in the shared enum.
 - `scripts/deploy-fallback-router.js` deploys the router `FALLBACK_ROUTER` names (`propamm`, the default, `metric`,
-  `bebop`, `hashflow`, `native`, `liquorice`, `baibai` or `hanji`) through the CREATE2 factory, reading `poolManager` and
+  `bebop`, `hashflow`, `native`, `liquorice`, `baibai`, `hanji` or `elfomofi`) through the CREATE2 factory, reading `poolManager` and
   `fluidLiquidity` from the chain's `uniswap_v4` and `fluid_v1` entries in `config/executor_deployments.json` and the static quoter from the script's own
   `STATIC_QUOTERS` map (Eden Network's deployments), zeroing whichever is missing. Bebop adds the `rfq:bebop` settlement and router; Hashflow adds
   the `rfq:hashflow` router; Native adds the `rfq:native` router; Liquorice adds the `rfq:liquorice` settlement
-  and balance manager; BaiBai adds the `pamm:baibai` entrypoint; Hanji adds the `native_wrapper` wrapped native token.
+  and balance manager; BaiBai adds the `pamm:baibai` entrypoint; Hanji adds the `native_wrapper` wrapped native token;
+  ElFomoFi adds the `pamm:elfomofi` router.
 - The executor then goes through `deploy-executors.js` like any executor: add an entry with the printed router address
   to `executor_deployments.json` and list it under the chain (`fallback` for `PropAMMFallbackExecutor`,
   `fallback:rfq:metric` for `MetricFallbackExecutor`, `fallback:rfq:bebop` for `BebopFallbackExecutor`,
   `fallback:rfq:hashflow` for `HashflowFallbackExecutor`, `fallback:rfq:native` for `NativeFallbackExecutor`,
-  `fallback:rfq:liquorice` for `LiquoriceFallbackExecutor`, `fallback:pamm:baibai` for `BaibaiFallbackExecutor`, `fallback:pamm:hanji` for `HanjiFallbackExecutor`). An entry holds the zero address until its router is
+  `fallback:rfq:liquorice` for `LiquoriceFallbackExecutor`, `fallback:pamm:baibai` for `BaibaiFallbackExecutor`,
+  `fallback:pamm:hanji` for `HanjiFallbackExecutor`, `fallback:pamm:elfomofi` for `ElfomofiFallbackExecutor`). An entry holds the zero address until its router is
   deployed; the executor constructor rejects it. A Bebop, Hashflow, Native or Liquorice router also needs its
   address as `fallback_router` under its protocol in `protocol_specific_addresses.json`; the Native entry also needs
   `router_v6`, and the Liquorice entry `settlement_address` and `balance_manager_address`. Liquorice must allow a
@@ -449,7 +461,7 @@ is the exception: `TychoFallbackRouter` transfers to the protocol itself, outsid
 
 | Category                   | Executors                                                                                                                                       | `outputToRouter` | Behavior                                                                                         |
 |----------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------|------------------|--------------------------------------------------------------------------------------------------|
-| **Direct-to-receiver**     | UniswapV2, UniswapV3, UniswapV4, PancakeswapInfinity, BalancerV2, BalancerV3, Ekubo, EkuboV3, Slipstreams, MaverickV2, AerodromeV1, LiquidityParty, ERC4626, FluidV1, BopAMM, FermiSwap, LunarBase, BaiBai, RingSwapV2, Sky, Metric, Fallback | `false`          | Dispatcher measures balance at receiver                                                          |
+| **Direct-to-receiver**     | UniswapV2, UniswapV3, UniswapV4, PancakeswapInfinity, BalancerV2, BalancerV3, Ekubo, EkuboV3, Slipstreams, MaverickV2, AerodromeV1, LiquidityParty, ERC4626, FluidV1, BopAMM, FermiSwap, LunarBase, BaiBai, ElFomoFi, RingSwapV2, Sky, Metric, Fallback | `false`          | Dispatcher measures balance at receiver                                                          |
 | **Output-lands-at-router** | Curve, NativeWrap, Rocketpool, Etherfi, Bebop, Hashflow, Liquorice, Euclid, Hanji, Kipseli                                                      | `true`           | Dispatcher measures at `address(this)`, then forwards via `_transferOut()` if receiver != router |
 
 **Two input categories**:

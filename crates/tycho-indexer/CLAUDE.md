@@ -59,6 +59,7 @@ services/
   cache.rs                  HTTP response cache
   api_docs.rs               OpenAPI schema generation (utoipa)
   access_control.rs         API-key authentication middleware
+  admin.rs                  Admin endpoints that pause, unpause and list paused components (write only the pause table; served only by indexing commands; not in OpenAPI)
   client_metadata.rs        Parses the X-Tycho-Client-Metadata header into allowlisted Prometheus labels
   debug.rs                  heap_profile handler behind the `jemalloc` feature
   middleware/
@@ -454,6 +455,9 @@ All POST under `/{version_prefix}/` (default `/v1/`), except where noted.
 | `/component_tvl` | Component TVL estimates |
 | `/health` | GET — liveness check; 503 when the leader stopped confirming its lock |
 | `/ready` | GET — readiness check; 503 when unhealthy or while a follower is behind the chain head |
+| `/admin/pause` | Pause components of one protocol system (API key; indexing commands only) |
+| `/admin/unpause` | Unpause components of one protocol system (API key; indexing commands only) |
+| `/admin/paused` | GET — list the admin pauses in effect, optionally filtered by `protocol_system` (API key; indexing commands only) |
 | `/ws` | GET — WebSocket upgrade for delta subscriptions (exact match; `/ws/` 404s) |
 
 Registered outside the version prefix: `GET /docs/{...}` (Swagger UI, schema at

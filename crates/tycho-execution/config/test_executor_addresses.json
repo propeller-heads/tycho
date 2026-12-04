@@ -33,6 +33,8 @@
   },
   "base": {
     "pamm:baibai": "0x59605549B978cAd5473A72c077FC6b5d113c6264",
+    "pamm:elfomofi": "0xf9DfD7C0A2F1B5C0fc20a26892741B329a46C2E8",
+    "fallback:pamm:elfomofi": "0xF71d46D003790B3BDeFbCB197886126cfc958b6f",
     "pamm:hanji": "0x5A95De3B67d7289623AF30441ffb12633fA6136D",
     "fallback:pamm:hanji": "0x8c0B5dEb8DC7005eB1a5f9afc8F461898D53dc7c",
     "aerodrome_slipstreams": "0x2a07706473244BC757E10F2a9E86fB532828afe3",

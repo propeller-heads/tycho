@@ -61,6 +61,7 @@ const deploy_protocols = {
         "lunarbase",
         "biconomy",
         "pamm:baibai",
+        "pamm:elfomofi",
         "pamm:hanji",
         "pamm:kipseli",
         "rfq:metric",
@@ -115,6 +116,7 @@ const deploy_protocols = {
         "fallback:rfq:metric",
         "fallback:rfq:native",
         "lunarbase",
+        "pamm:elfomofi",
         "pamm:kipseli",
         "subsidy",
     ],
@@ -136,6 +138,7 @@ const deploy_protocols = {
         "rfq:native",
         "fallback:rfq:metric",
         "fallback:rfq:native",
+        "pamm:elfomofi",
         "pamm:kipseli",
     ],
     "arc": [

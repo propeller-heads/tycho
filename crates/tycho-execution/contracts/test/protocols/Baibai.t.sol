@@ -54,6 +54,12 @@ interface IBaibaiCurveBook {
 error CurveStale();
 
 contract BaibaiTest is TychoRouterTestSetup {
+    /// @dev The Rust-encoded single-swap calldata per direction, read once in `setUp`: each read
+    ///      parses the whole calldata file into memory that a test never frees, so a test that
+    ///      swaps many times ran out of gas as the file grew.
+    bytes private _sellBaseCallData;
+    bytes private _buyBaseCallData;
+
     BaibaiExecutor public baibaiExecutor;
     address internal constant BAIBAI_ENTRYPOINT =
         0x98c1D9E102Eb2806D902b13186BDc7892aC4fFBa;
@@ -77,6 +83,12 @@ contract BaibaiTest is TychoRouterTestSetup {
             BAIBAI_EXECUTOR
         );
         baibaiExecutor = BaibaiExecutor(BAIBAI_EXECUTOR);
+        _sellBaseCallData = loadCallDataFromFile(
+            "test_single_encoding_strategy_baibai_sell_base"
+        );
+        _buyBaseCallData = loadCallDataFromFile(
+            "test_single_encoding_strategy_baibai_buy_base"
+        );
     }
 
     function getChain() public pure override returns (string memory) {
@@ -180,12 +192,9 @@ contract BaibaiTest is TychoRouterTestSetup {
         uint256 custodyBefore = IERC20(input).balanceOf(CUSTODIAN);
         vm.startPrank(BOB);
         IERC20(input).approve(tychoRouterAddr, amount);
-        bytes memory callData = loadCallDataFromFile(
-            sellBase
-                ? "test_single_encoding_strategy_baibai_sell_base"
-                : "test_single_encoding_strategy_baibai_buy_base"
+        (bool success, bytes memory result) = tychoRouterAddr.call(
+            sellBase ? _sellBaseCallData : _buyBaseCallData
         );
-        (bool success, bytes memory result) = tychoRouterAddr.call(callData);
         assertTrue(success, "Rust-encoded BaiBai swap failed");
         received = abi.decode(result, (uint256));
         vm.stopPrank();
