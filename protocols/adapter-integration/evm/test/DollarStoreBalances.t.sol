@@ -5,9 +5,17 @@ import "forge-std/Test.sol";
 import {IBalanceLens} from "src/balance-lenses/IBalanceLens.sol";
 import {DollarStoreBalances} from "src/dollarstore/DollarStoreBalances.sol";
 
+interface IDollarStoreQuote {
+    function getSwapQuote(address offerAsset, address wantAsset, uint256 amount)
+        external
+        view
+        returns (uint256);
+}
+
 /// The balances the package's Readme quotes in its Balances section, read on
 /// chain. `ethereum-dollarstore/src/tests.rs`
-/// (`balances_match_the_readme_scenarios`) derives the same numbers from the
+/// (`balances_match_the_readme_scenarios`,
+/// `balances_equal_the_unbounded_quote`) derives the same numbers from the
 /// recorded storage.
 contract DollarStoreBalancesTest is Test {
     address constant STORE = 0x825e1e13D804816b8ccdA405F1a7B7915461dDc4;
@@ -15,6 +23,11 @@ contract DollarStoreBalancesTest is Test {
     address constant USDS = 0xdC035D45d973E3EC169d2276DDab16f1e407384F;
     address constant USDG = 0xe343167631d89B6Ffc58B88d6b7fB0228795491D;
     address constant PYUSD = 0x6c3ea9036406852006290770BEdFcAbA0e23A0e8;
+    /// `QueueStorage` (erc7201:dollarstore.storage.queue): +1 queues,
+    /// +2 positions.
+    uint256 constant QUEUE =
+        0xfbabd0aa65a6bff5e4ec944816eb089ff547bf5b8c1c45635a7a10ce2c5cc500;
+    uint256 constant FIRST_POSITION = 1001;
 
     DollarStoreBalances lens;
 
@@ -24,21 +37,107 @@ contract DollarStoreBalancesTest is Test {
         lens = new DollarStoreBalances();
     }
 
+    /// The pair's balances, with both queues empty in its attributes.
     function balances(address a, address b)
         internal
         view
         returns (uint256, uint256)
     {
-        address[] memory tokens = new address[](2);
-        tokens[0] = a;
-        tokens[1] = b;
-        IBalanceLens.Attribute[] memory attributes =
-            new IBalanceLens.Attribute[](1);
-        attributes[0] =
-            IBalanceLens.Attribute("balance_owner", abi.encodePacked(STORE));
-        uint256[] memory amounts = lens.balances("", tokens, attributes);
+        return balances(a, b, new IBalanceLens.Attribute[](0));
+    }
+
+    /// The pair's balances, with `queues` (queue heads and position links).
+    function balances(
+        address a,
+        address b,
+        IBalanceLens.Attribute[] memory queues
+    ) internal view returns (uint256, uint256) {
+        uint256[] memory amounts =
+            lens.balances("", pair(a, b), attributesWith(queues));
         assertEq(amounts.length, 2);
         return (amounts[0], amounts[1]);
+    }
+
+    function pair(address a, address b)
+        internal
+        pure
+        returns (address[] memory tokens)
+    {
+        tokens = new address[](2);
+        tokens[0] = a;
+        tokens[1] = b;
+    }
+
+    /// The store as `balance_owner`, both queues empty, then `queues`, which
+    /// take precedence as later entries.
+    function attributesWith(IBalanceLens.Attribute[] memory queues)
+        internal
+        pure
+        returns (IBalanceLens.Attribute[] memory attributes)
+    {
+        attributes = new IBalanceLens.Attribute[](3 + queues.length);
+        attributes[0] =
+            IBalanceLens.Attribute("balance_owner", abi.encodePacked(STORE));
+        attributes[1] = IBalanceLens.Attribute("q01_head", hex"00");
+        attributes[2] = IBalanceLens.Attribute("q10_head", hex"00");
+        for (uint256 i = 0; i < queues.length; i++) {
+            attributes[3 + i] = queues[i];
+        }
+    }
+
+    /// Writes positions `FIRST_POSITION`, `FIRST_POSITION + 1`, ... holding
+    /// `amounts` (units) into the hub's `offer` -> `want` queue, linked in
+    /// order, as `fetch_quote_parity_dataset.py`'s `queued` does, and returns
+    /// the attributes the package derives for them.
+    function queued(
+        address offer,
+        address want,
+        string memory queue,
+        uint256[] memory amounts
+    ) internal returns (IBalanceLens.Attribute[] memory attributes) {
+        bytes32 key = keccak256(abi.encode(offer, want, uint16(0)));
+        uint256 base = uint256(keccak256(abi.encode(key, QUEUE + 1)));
+        uint256 last = FIRST_POSITION + amounts.length - 1;
+        uint256 depth;
+        attributes = new IBalanceLens.Attribute[](1 + amounts.length);
+        attributes[0] = IBalanceLens.Attribute(
+            string.concat(queue, "_head"), abi.encodePacked(FIRST_POSITION)
+        );
+        for (uint256 i = 0; i < amounts.length; i++) {
+            uint256 id = FIRST_POSITION + i;
+            uint256 next = id == last ? 0 : id + 1;
+            uint256 pos = uint256(keccak256(abi.encode(id, QUEUE + 2)));
+            // owner (a placeholder), poolId 0 in bytes 21-22
+            store(pos, 0xA11CE);
+            store(pos + 1, uint256(uint160(offer)));
+            store(pos + 2, uint256(uint160(want)));
+            store(pos + 3, amounts[i]);
+            store(pos + 5, next);
+            store(pos + 6, i == 0 ? 0 : id - 1);
+            depth += amounts[i];
+            attributes[1 + i] = IBalanceLens.Attribute(
+                string.concat("pos_", vm.toString(id), "_next"),
+                abi.encodePacked(next)
+            );
+        }
+        store(base, FIRST_POSITION);
+        store(base + 1, last);
+        store(base + 2, amounts.length);
+        store(base + 3, depth);
+    }
+
+    function store(uint256 slot, uint256 value) internal {
+        vm.store(STORE, bytes32(slot), bytes32(value));
+    }
+
+    /// `getSwapQuote` of an unbounded swap of `offer` for `want`.
+    function unboundedQuote(address offer, address want)
+        internal
+        view
+        returns (uint256)
+    {
+        return IDollarStoreQuote(STORE)
+            .getSwapQuote(offer, want, type(uint256).max);
     }
 
     /// Block 26400200: the hub's USDC, uncapped through USDC/USDS and capped
@@ -60,10 +159,13 @@ contract DollarStoreBalancesTest is Test {
     }
 
     /// Block 26299700: 49 USDG of reserve, plus 101 escrowed by a queued
-    /// USDG -> USDC position, which only USDC -> USDG swaps fill.
+    /// USDG -> USDC position (id 2), which only USDC -> USDG swaps fill.
     function testEscrowBelongsToOnePairAt26299700() public {
         at(26299700);
-        (, uint256 usdg) = balances(USDC, USDG);
+        IBalanceLens.Attribute[] memory queue = new IBalanceLens.Attribute[](2);
+        queue[0] = IBalanceLens.Attribute("q10_head", hex"02");
+        queue[1] = IBalanceLens.Attribute("pos_2_next", hex"00");
+        (, uint256 usdg) = balances(USDC, USDG, queue);
         assertEq(usdg, 150e6);
         (, uint256 usdgReserveOnly) = balances(USDS, USDG);
         assertEq(usdgReserveOnly, 49e6);
@@ -75,5 +177,65 @@ contract DollarStoreBalancesTest is Test {
         (uint256 usdg, uint256 usdc) = balances(USDG, USDC);
         assertEq(usdg, 890_317_625_761);
         assertEq(usdc, 1_109_731_054_239);
+    }
+
+    /// Two queued USDS -> USDC positions (100,000 and 200,000) settle from the
+    /// hub's USDC before a USDS -> USDC swap reaches it.
+    function testQueuedPositionsSettleFirst() public {
+        at(26400200);
+        uint256[] memory amounts = new uint256[](2);
+        amounts[0] = 100_000e6;
+        amounts[1] = 200_000e6;
+        IBalanceLens.Attribute[] memory queue =
+            queued(USDS, USDC, "q10", amounts);
+        (uint256 usdc,) = balances(USDC, USDS, queue);
+        assertEq(usdc, 2_198_271_499_674);
+        assertEq(usdc, unboundedQuote(USDS, USDC));
+    }
+
+    /// The second of two queued positions (1,000,000 then 2,000,000) does not
+    /// fit in the hub's USDC, so a USDS -> USDC swap gets none of it.
+    function testAPositionThatDoesNotFitBlocksTheReserve() public {
+        at(26400200);
+        uint256[] memory amounts = new uint256[](2);
+        amounts[0] = 1_000_000e6;
+        amounts[1] = 2_000_000e6;
+        IBalanceLens.Attribute[] memory queue =
+            queued(USDS, USDC, "q10", amounts);
+        (uint256 usdc,) = balances(USDC, USDS, queue);
+        assertEq(usdc, 0);
+        assertEq(unboundedQuote(USDS, USDC), 0);
+    }
+
+    /// Nine queued positions: more than a swap settles before the reserve.
+    function testNinePositionsBlockTheReserve() public {
+        at(26400200);
+        uint256[] memory amounts = new uint256[](9);
+        for (uint256 i = 0; i < 9; i++) {
+            amounts[i] = 1_000e6;
+        }
+        IBalanceLens.Attribute[] memory queue =
+            queued(USDS, USDC, "q10", amounts);
+        (uint256 usdc,) = balances(USDC, USDS, queue);
+        assertEq(usdc, 0);
+        assertEq(unboundedQuote(USDS, USDC), 0);
+    }
+
+    /// Attributes that leave out a queued position make the lens revert
+    /// rather than report the reserve.
+    function testAQueueTheAttributesCutShortReverts() public {
+        at(26400200);
+        uint256[] memory amounts = new uint256[](2);
+        amounts[0] = 100_000e6;
+        amounts[1] = 200_000e6;
+        IBalanceLens.Attribute[] memory queue =
+            queued(USDS, USDC, "q10", amounts);
+        queue[1] = IBalanceLens.Attribute("pos_1001_next", hex"00");
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                DollarStoreBalances.QueueMismatch.selector, USDS, USDC, 0
+            )
+        );
+        lens.balances("", pair(USDC, USDS), attributesWith(queue));
     }
 }

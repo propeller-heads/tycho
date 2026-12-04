@@ -36,7 +36,7 @@ offering token 0 for token 1, `q10` the reverse; values are big-endian integers)
 
 | Attribute | Store state |
 |---|---|
-| `paused` | Tycho's pause model: `[1]` while the pair cannot trade at all (the store is paused, or the implementation is not reviewed), deleted when it can |
+| `paused` | Tycho's pause model: `[1]` while the pair cannot trade at all (Tradability, below), deleted when it can |
 | `store_paused` | the global pause (`PausableUpgradeable`) |
 | `hub_paused` | `pools[0].paused` |
 | `peg_tolerance`, `max_staleness` | `CoreStorage` |
@@ -60,8 +60,13 @@ A swap's gas is 200,000, plus 81,000 for each queued position it settles (a toke
 position's owner and the queue writes), as measured cold by `testGasOfSettledPositions` in
 `tycho-execution/contracts/test/protocols/DollarStore.t.sol`.
 
-Only a pair that cannot trade at all carries Tycho's `paused` attribute. The pool, asset and feed
-gates refuse one direction of a pair while the other may still trade, so they are simulation state.
+Only a pair that cannot trade at all carries Tycho's `paused` attribute: the store is paused, the
+implementation is not reviewed, or the store's own state refuses both directions. A direction is
+refused by the route (either token unlisted, the spoke paused, or a spoke offered while it winds
+down) or by the offered token's deposits or pool being paused. A paused hub pool, for instance,
+pauses a hub-hub pair, but a hub-spoke pair only together with a winding-down spoke. The feed
+gates depend on the block's time, so they are simulation state, as is every gate that leaves one
+direction trading.
 
 ## Upgrade boundary
 
@@ -83,11 +88,18 @@ USDC and USDS are hub assets; USDG and PYUSD are spokes.
 
 Each pair's balance of a token is what a swapper could get out of the pair in that token now:
 
-- the reserve the store pays from in that direction;
-- plus the escrow of queued positions on the other side of the same pair, which a swap fills first.
+- the escrow of queued positions on the other side of the same pair, which a swap fills first;
+- plus the reserve the store pays from in that direction, once the swap has settled up to eight
+  earlier positions queued in the same direction from it. If those positions do not clear (more
+  than eight, or one larger than what is left), the swap gets nothing from the reserve, and
+  neither does the balance.
 
-The balance lens (`adapter-integration/evm/src/dollarstore/DollarStoreBalances.sol`) reads the
-same from the store's views. Balances leave out the pause, deposit and feed gates: a pair that
+That is what `getSwapQuote` returns for an unbounded swap, without the gates; `src/tests.rs`
+(`balances_equal_the_unbounded_quote`) checks it against every recorded quote. The balance lens
+(`adapter-integration/evm/src/dollarstore/DollarStoreBalances.sol`) reads the same from the
+store's views. The store has no view of a queue's order, so the lens takes the queued position ids
+from the pair's `q*_head` and `pos_<id>_next` attributes, reads each position from the store, and
+reverts if the ids do not account for the queue's depth. Balances leave out the pause, deposit and feed gates: a pair that
 cannot trade still reports what it would pay, and its limits are zero. Both balances are zero
 while either token is unlisted.
 

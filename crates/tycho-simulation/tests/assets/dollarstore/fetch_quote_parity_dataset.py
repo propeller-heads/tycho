@@ -232,6 +232,22 @@ def quote(chain: Chain, offer: str, want: str, amount: int) -> int:
     return int(out, 16)
 
 
+def refused(attrs: dict, i: int) -> bool:
+    """Whether the store's own state refuses offering token `i` of a pair: `classifyRoute` (a token
+    unlisted, the spoke paused, a spoke offered while it winds down) or `canInflow`'s storage gates
+    (the offered token's deposits or pool paused). Feed gates depend on time and are left out.
+    Tycho's pause model marks a pair `paused` only while both of its directions are refused."""
+    spoke_paused = attrs.get("spoke_paused", 0)
+    pool = attrs[f"t{i}_pool_id"]
+    return bool(
+        not (attrs["t0_listed"] and attrs["t1_listed"])
+        or spoke_paused
+        or (pool and attrs.get("spoke_status") == 1)
+        or attrs[f"t{i}_deposit_paused"]
+        or (spoke_paused if pool else attrs["hub_paused"])
+    )
+
+
 def pair_entry(chain: Chain, tokens: list[str], configs: dict, globals_: dict) -> dict:
     t = sorted(tokens)
     spoke_pool = max(configs[a]["pool_id"] for a in t)
@@ -263,6 +279,8 @@ def pair_entry(chain: Chain, tokens: list[str], configs: dict, globals_: dict) -
         attrs |= {f"{name}_{k}": v for k, v in q.items()}
         for pid, pos in positions.items():
             attrs |= {f"pos_{pid}_amount": pos["amount"], f"pos_{pid}_next": pos["next"]}
+    if attrs["store_paused"] or not attrs["impl_reviewed"] or (refused(attrs, 0) and refused(attrs, 1)):
+        attrs["paused"] = 1
 
     quotes = []
     for offer, want in ((t[0], t[1]), (t[1], t[0])):
@@ -306,9 +324,6 @@ def record(rpc: str, name: str, block: int, storage_overrides=None, feed_overrid
         "max_staleness": chain.slot(CORE + 6),
         "impl_reviewed": reviewed,
     }
-    # Tycho's pause model: present only while the pair cannot trade at all.
-    if store_paused or not reviewed:
-        globals_["paused"] = 1
     pool_count = chain.slot(REGISTRY + 1)
     hub = pool_assets(chain, 0)
     spokes = []

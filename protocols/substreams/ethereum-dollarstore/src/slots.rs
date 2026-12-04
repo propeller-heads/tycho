@@ -42,6 +42,11 @@ pub const IMPLEMENTATION: Word =
 const POOL_SLOTS: u64 = 38;
 /// `QueueStorage.MAX_QUEUE_POSITIONS`: no queue walk goes further.
 pub const MAX_QUEUE_POSITIONS: usize = 150;
+/// `SwapRouteLib.MAX_INLINE_SETTLE`: same-direction positions a swap settles from reserves before
+/// it may fill from them.
+pub const MAX_INLINE_SETTLE: usize = 8;
+/// `RegistryStorage.PoolStatus.WindingDown`: a spoke that refuses spoke to hub swaps.
+pub const POOL_STATUS_WINDING_DOWN: u128 = 1;
 
 pub fn keccak(parts: &[&[u8]]) -> Word {
     let mut hasher = Keccak::v256();

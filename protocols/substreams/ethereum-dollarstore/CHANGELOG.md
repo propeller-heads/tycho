@@ -8,5 +8,7 @@
   and hub-spoke pair, created when the pair's second asset is listed. The proxy's storage is
   decoded into the attributes the native simulation quotes from, each asset's Chainlink round
   follows its aggregator's `AnswerUpdated` events, and each pair's balances are what it can pay
-  out, derived from the same state. Pairs carry Tycho's `paused` attribute while the store is paused or the proxy points
-  at an implementation not in `reviewed_implementations`.
+  out, derived from the same state, including the reserve a waiting same-direction queue keeps
+  from a swap. Pairs carry Tycho's `paused` attribute while they cannot trade in either direction:
+  the store is paused, the proxy points at an implementation not in `reviewed_implementations`, or
+  the store's listing, pool and deposit state refuses both directions.

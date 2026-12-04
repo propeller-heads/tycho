@@ -413,12 +413,160 @@ fn balances_match_the_readme_scenarios() {
     assert_eq!(balances("launch_queue_blocks_reserves", USDS, USDG).1, n(49_000_000));
 }
 
+/// A pair's balance of a token is `getSwapQuote` of an unbounded swap for it without the gates:
+/// wherever the recorded chain quotes such a swap above zero, the two agree exactly. Where a
+/// same-direction queue waits that the reserve cannot settle within eight positions, the reserve
+/// is not payable and the balance is the opposite escrow alone.
+#[test]
+fn balances_equal_the_unbounded_quote() {
+    let max = "115792089237316195423570985008687907853269984665640564039457584007913129639935";
+    let dataset = quote_parity_dataset();
+    let mut compared = 0;
+    let balance_of = |case_name: &str, sell: &str, buy: &str| -> Option<BigInt> {
+        let case = dataset["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == case_name)
+            .unwrap();
+        let (sell, buy) = (addr(sell), addr(buy));
+        let pair = case["pairs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| tokens_of(p).contains(&sell) && tokens_of(p).contains(&buy))?;
+        let attrs = pair["attributes"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| (k.clone(), trimmed(&hex_value(v.as_str().unwrap()))))
+            .collect();
+        Some(pair_balances(&attrs)[usize::from(tokens_of(pair)[0] != buy)].clone())
+    };
+    for case in dataset["cases"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        for pair in case["pairs"].as_array().unwrap() {
+            for quote in pair["quotes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|q| q["amount"] == max && q["quote"] != "0")
+            {
+                let [sell, buy] = ["sell", "buy"].map(|k| &quote[k].as_str().unwrap()[2..]);
+                let chain: BigInt = quote["quote"]
+                    .as_str()
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                assert_eq!(balance_of(name, sell, buy), Some(chain), "{name}: {sell} -> {buy}");
+                compared += 1;
+            }
+        }
+    }
+    assert!(compared > 40, "only {compared} directions compared");
+    // USDS -> USDC with two queued USDS -> USDC positions ahead (100,000 and 200,000 units): both
+    // settle from the hub's 2,498,271.499674 USDC, leaving 2,198,271.499674.
+    assert_eq!(
+        balance_of("two_positions_settle", USDS, USDC),
+        Some(BigInt::from(2_198_271_499_674u64))
+    );
+    // The second of two positions (1,000,000 then 2,000,000) does not fit in the reserve.
+    assert_eq!(balance_of("second_position_blocks", USDS, USDC), Some(BigInt::zero()));
+    // Nine positions of 1,000 units: more than a swap settles before reaching the reserve.
+    assert_eq!(balance_of("nine_positions_block", USDS, USDC), Some(BigInt::zero()));
+}
+
+/// A `0x`-prefixed hex integer of any length as big-endian bytes.
+fn hex_value(value: &str) -> Vec<u8> {
+    let digits = &value[2..];
+    let padded = if digits.len() % 2 == 1 { format!("0{digits}") } else { digits.to_string() };
+    hex::decode(padded).unwrap()
+}
+
+#[test]
+fn a_pause_that_refuses_both_directions_marks_the_pair_paused() {
+    let dataset = slot_dataset();
+    let reviewed = vec![addr(REVIEWED)];
+    let paused = |case_name: &str, a: &str, b: &str| {
+        let case = dataset["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == case_name)
+            .unwrap();
+        let mut tokens = [addr(a), addr(b)];
+        tokens.sort();
+        pair_attributes(&recorded(case), &tokens, &reviewed).contains_key("paused")
+    };
+    // A paused spoke refuses both directions of its pairs (`classifyRoute`).
+    assert!(paused("spoke_pool_paused", USDC, USDG));
+    assert!(paused("spoke_pool_paused", USDS, USDG));
+    assert!(!paused("spoke_pool_paused", USDC, USDS));
+    // A paused hub pool fails the inflow check of both tokens of a hub-hub pair only; a spoke's
+    // token still trades into the hub.
+    assert!(paused("hub_pool_paused", USDC, USDS));
+    assert!(!paused("hub_pool_paused", USDC, USDG));
+    // An unlisted token refuses both directions.
+    let case = dataset["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "after_queue_fills")
+        .unwrap();
+    let mut state = recorded(case);
+    let mut config = state.slot(&slots::asset_config(&addr(USDG)));
+    config[0] = 0;
+    state
+        .slots
+        .insert(slots::asset_config(&addr(USDG)), config);
+    let mut tokens = [addr(USDC), addr(USDG)];
+    tokens.sort();
+    assert!(pair_attributes(&state, &tokens, &reviewed).contains_key("paused"));
+
+    // Gates that each refuse one direction pause the pair together.
+    let at = |edits: &[(Word, Word)], a: &str, b: &str| {
+        let mut state = recorded(case);
+        for (slot, value) in edits {
+            state.slots.insert(*slot, *value);
+        }
+        let mut tokens = [addr(a), addr(b)];
+        tokens.sort();
+        pair_attributes(&state, &tokens, &reviewed).contains_key("paused")
+    };
+    let mut hub_paused = [0u8; 32];
+    hub_paused[30] = 1; // byte 1: paused
+    let mut winding_down = state_slot(case, &slots::add(&slots::pool(1), 5));
+    winding_down[11] = 1; // byte 20: status WindingDown
+    let hub = (slots::pool(0), hub_paused);
+    let spoke = (slots::add(&slots::pool(1), 5), winding_down);
+    // The hub's pause refuses USDC -> USDG, the spoke winding down USDG -> USDC.
+    assert!(!at(&[hub], USDC, USDG));
+    assert!(!at(&[spoke], USDC, USDG));
+    assert!(at(&[hub, spoke], USDC, USDG));
+    // Deposits of both tokens paused.
+    let deposits_paused = slots::uint_word(1);
+    let usdc_deposits = (slots::add(&slots::asset_config(&addr(USDC)), 1), deposits_paused);
+    let usds_deposits = (slots::add(&slots::asset_config(&addr(USDS)), 1), deposits_paused);
+    assert!(!at(&[usdc_deposits], USDC, USDS));
+    assert!(at(&[usdc_deposits, usds_deposits], USDC, USDS));
+}
+
+/// A slot's recorded value in `case`, zero if it was not read.
+fn state_slot(case: &serde_json::Value, slot: &Word) -> Word {
+    recorded(case).slot(slot)
+}
+
 #[test]
 fn an_unreviewed_implementation_or_a_store_pause_marks_every_pair_paused() {
     let reviewed = addr("921b754eed24a38834ee2addc96fdd60f500b2d9");
     let tokens = [addr(USDC), addr(USDS)];
     let at = |implementation: &[u8], paused: bool| {
         let mut slots = HashMap::new();
+        for token in &tokens {
+            let mut listed = [0u8; 32];
+            listed[0] = 1;
+            slots.insert(slots::asset_config(token), listed);
+        }
         slots.insert(slots::IMPLEMENTATION, slots::address_word(implementation));
         if paused {
             slots.insert(slots::PAUSABLE, slots::uint_word(1));

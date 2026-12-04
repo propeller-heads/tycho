@@ -108,7 +108,8 @@ pub struct DollarStoreState {
     /// The store's global pause.
     pub store_paused: bool,
     /// Tycho's `paused` attribute: the package marks a pair that cannot trade at all (the store
-    /// paused, or the implementation not reviewed).
+    /// paused, the implementation not reviewed, or the store's listing, pool and deposit state
+    /// refusing both directions).
     pub paused: bool,
     pub hub_paused: bool,
     pub spoke: Option<Spoke>,

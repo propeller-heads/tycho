@@ -72,23 +72,23 @@ pub(crate) fn pair_attributes(
     let store_paused = slots::field(&state.slot(&slots::PAUSABLE), 0, 1) != 0;
     attrs.insert("impl_reviewed".to_string(), uint(reviewed as u128));
     attrs.insert("store_paused".to_string(), uint(store_paused as u128));
-    // Tycho's pause model: `paused` is present ([1]) while the pair cannot trade at all, and
-    // deleted when it can again. The pool, asset and feed gates refuse one direction at a time,
-    // so the simulation reads them instead.
-    if store_paused || !reviewed {
-        attrs.insert("paused".to_string(), vec![1]);
-    }
-    attrs.insert("hub_paused".to_string(), uint(slots::field(&state.slot(&slots::pool(0)), 1, 1)));
+    let hub_paused = slots::field(&state.slot(&slots::pool(0)), 1, 1) != 0;
+    attrs.insert("hub_paused".to_string(), uint(hub_paused as u128));
     attrs.insert("peg_tolerance".to_string(), trimmed(&state.slot(&slots::add(&slots::CORE, 5))));
     attrs.insert("max_staleness".to_string(), trimmed(&state.slot(&slots::add(&slots::CORE, 6))));
 
     let mut spoke_pool = 0u16;
+    let mut both_listed = true;
+    // Per token: its pool, and whether its deposits are paused.
+    let mut offers = [(0u16, false); 2];
     for (i, token) in tokens.iter().enumerate() {
         let p = format!("t{i}_");
         let config_slot = slots::asset_config(token);
         let config = slots::decode_asset_config(&state.slot(&config_slot));
         let deposit_paused = slots::field(&state.slot(&slots::add(&config_slot, 1)), 0, 1);
         spoke_pool = spoke_pool.max(config.pool_id);
+        both_listed &= config.listed;
+        offers[i] = (config.pool_id, deposit_paused != 0);
         let reserve = state.slot(&slots::reserve(config.pool_id, token));
         attrs.insert(p.clone() + "pool_id", uint(config.pool_id as u128));
         attrs.insert(p.clone() + "scaling", uint(config.scaling as u128));
@@ -109,17 +109,39 @@ pub(crate) fn pair_attributes(
         }
     }
 
+    let mut spoke_paused = false;
+    let mut spoke_winding_down = false;
     if spoke_pool != 0 {
         let base = slots::pool(spoke_pool);
         let slot0 = state.slot(&base);
-        attrs.insert("spoke_paused".to_string(), uint(slots::field(&slot0, 1, 1)));
+        spoke_paused = slots::field(&slot0, 1, 1) != 0;
+        attrs.insert("spoke_paused".to_string(), uint(spoke_paused as u128));
         let status = slots::field(&state.slot(&slots::add(&base, 5)), 20, 1);
+        spoke_winding_down = status == slots::POOL_STATUS_WINDING_DOWN;
         attrs.insert("spoke_status".to_string(), uint(status));
         attrs.insert("spoke_dlrs_reserve".to_string(), trimmed(&state.slot(&slots::add(&base, 2))));
         attrs.insert(
             "spoke_min_dlrs_reserve".to_string(),
             trimmed(&state.slot(&slots::add(&base, 3))),
         );
+    }
+
+    // Tycho's pause model: `paused` is present ([1]) while the pair cannot trade at all, and
+    // deleted when it can again: the store is paused, the implementation is not reviewed, or the
+    // store's own state refuses both directions. A direction is refused by `classifyRoute` (a
+    // token unlisted, the spoke paused, or a spoke offered while it winds down) or by
+    // `canInflow`'s storage gates on the offered token (its deposits or its pool paused). The
+    // feed gates depend on the block's time, so the simulation reads them instead.
+    let refused = |(pool, deposit_paused): (u16, bool)| {
+        let pool_paused = if pool == 0 { hub_paused } else { spoke_paused };
+        !both_listed ||
+            spoke_paused ||
+            (pool != 0 && spoke_winding_down) ||
+            deposit_paused ||
+            pool_paused
+    };
+    if store_paused || !reviewed || (refused(offers[0]) && refused(offers[1])) {
+        attrs.insert("paused".to_string(), vec![1]);
     }
 
     for (name, offer, want) in [("q01", &tokens[0], &tokens[1]), ("q10", &tokens[1], &tokens[0])] {
@@ -173,9 +195,11 @@ pub(crate) fn attribute_changes(
     changes
 }
 
-/// What the pair can pay out in each of its tokens, in token units: for token `i`, the reserve a
-/// swap of the other token for it pays from, and the escrow of the queue offering token `i`, which
-/// such a swap fills first. The reserve is `wantReserveAvailable` without the gates: a spoke to hub
+/// What the pair can pay out in each of its tokens, in token units, as `fillableUnits` computes it
+/// for an unbounded swap of the other token without the gates: for token `i`, the escrow of the
+/// queue offering token `i`, which the swap fills first, plus the reserve it pays from once up to
+/// `MAX_INLINE_SETTLE` earlier same-direction positions are settled from that reserve, or nothing
+/// from the reserve if they do not clear. The reserve is `wantReserveAvailable`: a spoke to hub
 /// swap is capped by the spoke's DLRS reserve above its minimum. Both are zero while either token
 /// is unlisted, as `getQueueDepth` reports a delisted pair's queues. Several pairs can pay from one
 /// reserve, and each reports all of it (Readme, Known limitations).
@@ -196,6 +220,22 @@ pub(crate) fn pair_balances(attrs: &BTreeMap<String, Vec<u8>>) -> [BigInt; 2] {
         if pool(i).is_zero() && !pool(other).is_zero() {
             let above_min = num("spoke_dlrs_reserve") - num("spoke_min_dlrs_reserve");
             reserve = reserve.min(above_min.max(BigInt::zero()));
+        }
+        // The same-direction queue, offering the other token for token `i`, is settled first.
+        let mut current = num(&format!("q{other}{i}_head"));
+        for _ in 0..slots::MAX_INLINE_SETTLE {
+            if current.is_zero() {
+                break;
+            }
+            let amount = num(&format!("pos_{current}_amount"));
+            if amount > reserve {
+                break;
+            }
+            reserve = reserve - amount;
+            current = num(&format!("pos_{current}_next"));
+        }
+        if !current.is_zero() {
+            reserve = BigInt::zero();
         }
         let escrow = num(&format!("q{i}{other}_depth"));
         (reserve + escrow) * num(&format!("t{i}_scaling"))
