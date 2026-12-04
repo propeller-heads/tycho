@@ -15,6 +15,7 @@ on:
       - 'crates/tycho-execution/config/executor_deployments.json'
       - 'protocols/adapter-integration/evm/**'
       - 'crates/tycho-simulation/token-proxy-contracts/**'
+      - 'crates/tycho-simulation/src/evm/protocol/dollarstore/assets/gas.json'
       - 'protocols/testing/fixtures/**'
   workflow_dispatch:
 
@@ -45,6 +46,7 @@ jobs:
 
       # `executor_deployments.json` and `protocols/testing/fixtures` feed
       # `RuntimeBytecodeFixtures.t.sol`, which forge test runs with the rest.
+      # DollarStore's `gas.json` is the figure `DollarStore.t.sol` checks.
       - uses: tj-actions/changed-files@48d8f15b2aaa3d255ca5af3eba4870f807ce6b3c  # v45
         id: filter
         with:
@@ -53,6 +55,7 @@ jobs:
             crates/tycho-execution/config/executor_deployments.json
             protocols/adapter-integration/evm/**
             crates/tycho-simulation/token-proxy-contracts/**
+            crates/tycho-simulation/src/evm/protocol/dollarstore/assets/gas.json
             protocols/testing/fixtures/**
             mise.toml
             mise.lock

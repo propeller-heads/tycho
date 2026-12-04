@@ -18,7 +18,8 @@ use tycho_execution::encoding::{
 
 use crate::common::{
     alice_address, bob_address, client_fee_receiver, dai, encoding::encode_tycho_router_call, eth,
-    eth_chain, get_signer, get_tycho_router_encoder, ondo, pepe, usdc, usdt, wbtc, weth,
+    eth_chain, get_signer, get_tycho_router_encoder, ondo, pepe, usdc, usdg, usds, usdt, wbtc,
+    weth,
 };
 
 #[test]
@@ -1730,6 +1731,189 @@ fn test_single_encoding_strategy_bopamm_weth_usdc() {
     .data;
     let hex_calldata = encode(&calldata);
     write_calldata_to_file("test_single_encoding_strategy_bopamm_weth_usdc", hex_calldata.as_str());
+}
+
+fn dollarstore_component(id: &str) -> ProtocolComponent {
+    ProtocolComponent {
+        id: String::from(id),
+        protocol_system: String::from("dollarstore"),
+        ..Default::default()
+    }
+}
+
+/// keccak256(store, USDC, USDG): the USDC/USDG pair on the DollarStore spoke.
+const DOLLARSTORE_USDC_USDG: &str =
+    "0x097cc630397efe83d759e75de6f9f996bb350abdd015a099f837a2a69c42d5e4";
+/// keccak256(store, USDC, USDS): the USDC/USDS pair on the DollarStore hub.
+const DOLLARSTORE_USDC_USDS: &str =
+    "0x48883064a1a16978e8857f235d726998fd83be81c77ef5303f7b5d151b7e0b1a";
+
+/// Writes the router calldata for `hops` (a DollarStore pair and the tokens in and out of each
+/// hop), from Alice to Alice, with an optional 1% client fee (1_000_000 fee units). The expected
+/// output is the route's output before any client fee; DollarStore swaps whole units 1:1.
+fn write_dollarstore_calldata(
+    name: &str,
+    hops: Vec<(&str, Bytes, Bytes)>,
+    amount_in: BigUint,
+    expected_amount_out: BigUint,
+    min_amount_out: BigUint,
+    client_fee: bool,
+) {
+    let token_in = hops[0].1.clone();
+    let token_out = hops[hops.len() - 1].2.clone();
+    let swaps = hops
+        .into_iter()
+        .map(|(pair, hop_in, hop_out)| {
+            Swap::new(
+                dollarstore_component(pair),
+                default_token(hop_in),
+                default_token(hop_out),
+                BigUint::ZERO,
+            )
+        })
+        .collect();
+    let tokens = (token_in, token_out);
+    let amounts = (amount_in, expected_amount_out, min_amount_out);
+    write_alice_calldata(name, tokens, amounts, swaps, client_fee);
+}
+
+/// Writes the router calldata for `swaps` from `tokens.0` to `tokens.1`, from Alice to Alice:
+/// `amounts` is the input, the expected output and the minimum output.
+fn write_alice_calldata(
+    name: &str,
+    (token_in, token_out): (Bytes, Bytes),
+    (amount_in, expected_amount_out, min_amount_out): (BigUint, BigUint, BigUint),
+    swaps: Vec<Swap>,
+    client_fee: bool,
+) {
+    let solution = Solution::new(
+        alice_address(),
+        alice_address(),
+        token_in,
+        token_out,
+        amount_in,
+        expected_amount_out,
+        min_amount_out,
+        swaps,
+    );
+    let encoded_solution = get_tycho_router_encoder(Chain::Ethereum)
+        .encode_solutions(vec![solution.clone()])
+        .unwrap()
+        .remove(0);
+    let (signer, fee_bps, fee_receiver) = if client_fee {
+        (Some(get_signer()), 1_000_000, client_fee_receiver())
+    } else {
+        (None, 0, Bytes::zero(20))
+    };
+    let calldata = encode_tycho_router_call(
+        eth_chain().id(),
+        &encoded_solution,
+        &solution,
+        &eth(),
+        signer,
+        fee_bps,
+        &fee_receiver,
+        &BigUint::ZERO,
+    )
+    .unwrap()
+    .data;
+    write_calldata_to_file(name, &encode(calldata));
+}
+
+#[test]
+fn test_single_encoding_strategy_dollarstore_usdc_usdg() {
+    // USDC -> (DollarStore) -> USDG, 1:1, so the minimum is the whole amount.
+    write_dollarstore_calldata(
+        "test_single_encoding_strategy_dollarstore_usdc_usdg",
+        vec![(DOLLARSTORE_USDC_USDG, usdc(), usdg())],
+        BigUint::from(10_000_000_000_u64),
+        BigUint::from(10_000_000_000_u64),
+        BigUint::from(10_000_000_000_u64),
+        false,
+    );
+}
+
+#[test]
+fn test_single_encoding_strategy_dollarstore_usds_usdc_sub_unit() {
+    // USDS -> (DollarStore hub) -> USDC with 123 wei past whole units; the store takes the whole
+    // units and the remainder stays at the router.
+    write_dollarstore_calldata(
+        "test_single_encoding_strategy_dollarstore_usds_usdc_sub_unit",
+        vec![(DOLLARSTORE_USDC_USDS, usds(), usdc())],
+        BigUint::from_str("10000000000000000000123").unwrap(),
+        BigUint::from(10_000_000_000_u64),
+        BigUint::from(10_000_000_000_u64),
+        false,
+    );
+}
+
+#[test]
+fn test_sequential_encoding_strategy_dollarstore_usds_usdc_usdg() {
+    // USDS -> (DollarStore hub) -> USDC -> (DollarStore spoke) -> USDG
+    write_dollarstore_calldata(
+        "test_sequential_encoding_strategy_dollarstore_usds_usdc_usdg",
+        vec![(DOLLARSTORE_USDC_USDS, usds(), usdc()), (DOLLARSTORE_USDC_USDG, usdc(), usdg())],
+        BigUint::from_str("10000000000000000000000").unwrap(),
+        BigUint::from(10_000_000_000_u64),
+        BigUint::from(10_000_000_000_u64),
+        false,
+    );
+}
+
+/// USDC -> (DollarStore) -> USDG, 10,000 USDC in and out, with the client taking 1% (100 USDG)
+/// into the router's vault. The minimum output is exactly what Alice then receives, so the
+/// slippage check binds: `binding_min` writes it, and `one_above` asks for one unit more, which the
+/// router refuses.
+#[rstest::rstest]
+#[case::binding_min(
+    "test_single_encoding_strategy_dollarstore_usdc_usdg_with_client_fee",
+    9_900_000_000
+)]
+#[case::one_above(
+    "test_single_encoding_strategy_dollarstore_usdc_usdg_min_out_one_above",
+    9_900_000_001
+)]
+fn test_single_encoding_strategy_dollarstore_client_fee(
+    #[case] name: &str,
+    #[case] min_amount_out: u64,
+) {
+    write_dollarstore_calldata(
+        name,
+        vec![(DOLLARSTORE_USDC_USDG, usdc(), usdg())],
+        BigUint::from(10_000_000_000_u64),
+        BigUint::from(10_000_000_000_u64),
+        BigUint::from(min_amount_out),
+        true,
+    );
+}
+
+/// USDC -> USDS, 10,000 USDC split 60% through the DollarStore hub and the rest through Sky's
+/// `UsdsPsmWrapper`; both pay 1:1, so the minimum is the whole 10,000 USDS.
+#[test]
+fn test_split_encoding_strategy_dollarstore_sky_usdc_usds() {
+    let wrapper = sky_component(
+        "0xa188eec8f81263234da3622a406892f3d630f98c",
+        "psm_wrapper",
+        "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+    );
+    let swaps = vec![
+        Swap::new(
+            dollarstore_component(DOLLARSTORE_USDC_USDS),
+            default_token(usdc()),
+            default_token(usds()),
+            BigUint::ZERO,
+        )
+        .with_split(0.6),
+        Swap::new(wrapper, default_token(usdc()), default_token(usds()), BigUint::ZERO),
+    ];
+    let out = BigUint::from_str("10000000000000000000000").unwrap();
+    write_alice_calldata(
+        "test_split_encoding_strategy_dollarstore_sky_usdc_usds",
+        (usdc(), usds()),
+        (BigUint::from(10_000_000_000_u64), out.clone(), out),
+        swaps,
+        false,
+    );
 }
 
 fn ring_swap_v2_component() -> ProtocolComponent {

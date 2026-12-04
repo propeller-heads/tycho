@@ -31,6 +31,9 @@ fs_permissions = [
     # tycho-simulation's MEVCapture v2.1 gas model is fitted to, and rewrites
     # them when MEV_CAPTURE_V21_GAS_WRITE is set.
     { access = "read-write", path = "../../tycho-simulation/src/evm/protocol/ekubo_v3/assets/mev_capture_v21_gas.json" },
+    # `test/protocols/DollarStore.t.sol` checks the gas tycho-simulation's DollarStore state
+    # charges, which it reads from this file.
+    { access = "read", path = "../../tycho-simulation/src/evm/protocol/dollarstore/assets/gas.json" },
 ]
 
 [profile.production]
