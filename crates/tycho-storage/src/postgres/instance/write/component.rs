@@ -410,7 +410,10 @@ mod tests {
     use rstest::rstest;
     use serde_json::json;
     use tycho_common::{
-        models::{protocol::ProtocolComponent as DomainComponent, Chain, ChangeType},
+        models::{
+            protocol::ProtocolComponent as DomainComponent, Chain, ChangeType, FinancialType,
+            ImplementationType, ProtocolType,
+        },
         storage::StorageError,
         Bytes,
     };
@@ -428,6 +431,8 @@ mod tests {
             },
             InstanceId,
         },
+        orm,
+        schema::protocol_type,
         testing::instance_test_connection,
     };
 
@@ -514,6 +519,113 @@ mod tests {
             result,
             Err(StorageError::NotFound("ProtocolType".to_string(), "missing".to_string()))
         );
+    }
+
+    type StoredType =
+        (String, orm::FinancialType, Option<serde_json::Value>, orm::ImplementationType);
+
+    async fn stored_types(conn: &mut AsyncPgConnection) -> Vec<StoredType> {
+        protocol_type::table
+            .order(protocol_type::name)
+            .select((
+                protocol_type::name,
+                protocol_type::financial_type,
+                protocol_type::attribute_schema,
+                protocol_type::implementation,
+            ))
+            .load(conn)
+            .await
+            .expect("reading the protocol types failed")
+    }
+
+    #[tokio::test]
+    async fn test_add_protocol_types_stores_every_field() {
+        let mut conn = instance_test_connection().await;
+        let gateway = PostgresGatewayNew::from_connection(&mut conn).await;
+        let schema = json!({"fee": "u32"});
+
+        gateway
+            .add_protocol_types(
+                &[ProtocolType::new(
+                    "pool".to_string(),
+                    FinancialType::Debt,
+                    Some(schema.clone()),
+                    ImplementationType::Vm,
+                )],
+                &mut conn,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            stored_types(&mut conn).await,
+            vec![(
+                "pool".to_string(),
+                orm::FinancialType::Debt,
+                Some(schema),
+                orm::ImplementationType::Vm
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_add_protocol_types_keeps_a_stored_type() {
+        let mut conn = instance_test_connection().await;
+        db_fixtures::insert_protocol_type(&mut conn, "pool", None, None, None).await;
+        let gateway = PostgresGatewayNew::from_connection(&mut conn).await;
+
+        gateway
+            .add_protocol_types(
+                &[
+                    ProtocolType::new(
+                        "pool".to_string(),
+                        FinancialType::Debt,
+                        None,
+                        ImplementationType::Vm,
+                    ),
+                    ProtocolType::new(
+                        "vault".to_string(),
+                        FinancialType::Psm,
+                        None,
+                        ImplementationType::Custom,
+                    ),
+                ],
+                &mut conn,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            stored_types(&mut conn).await,
+            vec![
+                (
+                    "pool".to_string(),
+                    orm::FinancialType::Swap,
+                    None,
+                    orm::ImplementationType::Custom
+                ),
+                (
+                    "vault".to_string(),
+                    orm::FinancialType::Psm,
+                    None,
+                    orm::ImplementationType::Custom
+                ),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_add_protocol_types_writes_nothing_for_no_types() {
+        let mut conn = instance_test_connection().await;
+        let gateway = PostgresGatewayNew::from_connection(&mut conn).await;
+        let before = stored_types(&mut conn).await;
+
+        gateway
+            .add_protocol_types(&[], &mut conn)
+            .await
+            .unwrap();
+
+        assert_eq!(stored_types(&mut conn).await, before);
     }
 
     /// A batch of block 10 at second 10 with the transaction `0xa1` at index 1, and of block 11 at
