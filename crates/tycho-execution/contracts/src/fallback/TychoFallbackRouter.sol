@@ -225,8 +225,8 @@ abstract contract TychoFallbackRouter is
         }
     }
 
-    /// @notice True for a primary whose price is signed off-chain: it runs first, unquoted, and
-    /// the fallback runs only when it fails.
+    /// @notice True for a primary that runs first, unquoted, with the fallback running only when
+    /// it fails: one whose price is signed off-chain, or one with no quote that takes an amount.
     function _runsPrimaryFirst() internal pure virtual returns (bool) {
         return false;
     }

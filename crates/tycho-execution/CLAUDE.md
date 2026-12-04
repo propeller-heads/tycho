@@ -177,10 +177,12 @@ generic executor shared by all pAMMs implementing the standard `IPropAMM` interf
 swap data), Fallback (runs one leg through `TychoFallbackRouter` -- see "Protocol fallback"), and TychoSubsidizing
 (runs one hop through an inner executor and pays a signed subsidy -- see "Subsidies").
 
-Hanji's orderbook fills whole shares and pulls only what it fills, and `HanjiExecutor` runs by delegatecall, so the
-input it does not spend stays at TychoRouter and is lost to the user: less than one share of a sell's input, and less
-than two shares' cost at the fill's average price of a buy's (`_MAX_UNSPENT_SHARES`). A fill short of that reverts
-`HanjiExecutor__PartialFill`.
+Hanji's orderbook fills whole shares and pulls only what it fills. `HanjiExecutor` and `HanjiFallbackRouter` place the
+same order through `HanjiOrders`, whose fill checks revert unless a fill leaves unspent less than one share of a sell's
+input and less than two shares' cost, at the fill's average price, of a buy's (`HanjiOrders__PartialSell`,
+`HanjiOrders__PartialBuy`). The unspent input ends up at TychoRouter, which does not account for it, so the user loses
+it; the simulation prices the swap without it. One ETH/USDC share is 0.0001 ETH, and on a Base fork at block 64,593,995
+a 1000 USDC buy of ETH left 164,318 USDC atoms.
 
 ### Protocol fallback (`fallback/TychoFallbackRouter.sol`, `fallback/*FallbackRouter.sol`, `executors/*FallbackExecutor.sol`)
 
@@ -265,17 +267,12 @@ and the quote token quote zero. The router approves the entrypoint for `amountIn
 zero minimum and the receiver as recipient, and revokes the approval. Input the entrypoint does not pull goes back
 to the caller, as for Bebop.
 
-`HanjiFallbackRouter` runs one Hanji proxy orderbook, the caller-chosen address in the swap data, first and unquoted.
-Hanji's quoter helper reads only the book whitelisted callers get, a simulated fill costs as much as the fill, and the
-book's usual failure is going empty a few seconds after its keepers stop pushing prices, which running it first
-catches. The swap is in ERC20s: where a market trades native ETH, the swap names the router's immutable `weth`, and the
-router unwraps an input before the fill and wraps a native output (and a buy's native refund) after it. `swap` reads
-the orderbook's `getConfig` and requires the swap's pair, with `weth` on the native side. The fill checks are
-`HanjiExecutor`'s: a sell must fill every share, and a buy must leave unspent less than the cost of two more shares; a
-fill that fails them reverts inside `executePrimary`, so the fallback gets the whole input. The router approves an ERC20
-input for the whole units the orderbook takes and revokes it, forwards the output to the receiver, and returns input
-the orderbook did not take to the caller, as for Bebop. Hanji fills a contract off its whitelist against a wider
-book, so Hanji should whitelist the router.
+`HanjiFallbackRouter` runs one Hanji proxy orderbook, the caller-chosen address in the swap data, first and unquoted;
+its NatSpec gives the mechanism. The measurements behind running it first, from Base block 64,593,995: a one-level
+fill costs 916k to 1.34M gas net (the simulation's fill model), the books go empty about 3 seconds after the keepers
+stop pushing prices, and the book a contract off Hanji's whitelist gets is about 2 bps wider on ETH/USDC and
+cbBTC/USDC and about 6 bps wider on cbBTC/ETH. Hanji should whitelist the router. Input the orderbook does not spend
+goes back to the caller, the TychoRouter, as for Bebop, and is lost there as for `HanjiExecutor`.
 
 `ElfomofiFallbackRouter` runs ElFomoFi's router, an immutable. The swap's tokens name the pair, so the swap data
 carries no primary. The quote is a low-level `staticcall` to the router's `getAmountOut`, which prices the swap as

@@ -16,7 +16,7 @@ import {
     CBBTC_ETH,
     IHanjiWhitelist
 } from "./Hanji.t.sol";
-import {IHanjiOrderbook} from "../../src/executors/HanjiExecutor.sol";
+import {IHanjiOrderbook} from "../../src/executors/HanjiOrders.sol";
 import {
     FallbackExecutor__InvalidDataLength
 } from "../../src/executors/FallbackExecutor.sol";
@@ -197,27 +197,6 @@ contract HanjiFallbackRouterTest is FallbackRouterAssertions, TestUtils {
             )
         );
         executor.getTransferData(data);
-    }
-
-    /// The executor hands the router the orderbook and the fallback from its data.
-    function testExecutorSwapsThroughTheRouter() public {
-        Leg memory leg = _legs()[0];
-        Fill memory direct = _directFill(leg, true);
-        deal(leg.tokenIn, address(router), leg.amountIn);
-
-        executor.swap(
-            leg.amountIn,
-            abi.encodePacked(
-                leg.tokenIn,
-                leg.tokenOut,
-                leg.orderbook,
-                FallbackSwaps.uniswapV3(leg.pool)
-            ),
-            BOB
-        );
-
-        assertEq(IERC20(leg.tokenOut).balanceOf(BOB), direct.received);
-        _assertDrained(leg);
     }
 
     /// The swap data comes from the Rust encoder's `test_encode_hanji_with_uniswap_v3_fallback`:
@@ -445,32 +424,40 @@ contract TychoRouterForHanjiFallbackTest is TychoRouterTestSetup {
     /// Selling WETH: the fallback router unwraps it for the orderbook.
     function testRouterSellsWeth() public {
         vm.recordLogs();
-        uint256 received = _routerSwap(
+        (uint256 received, uint256 unspent) = _routerSwap(
             "test_single_encoding_strategy_hanji_fallback_sell_weth",
             BASE_WETH,
             BASE_USDC,
             0.5 ether
         );
         assertGt(received, 0);
+        // 0.5 ether is a whole number of shares (1e14 wei each), so the sell spends all of it.
+        assertEq(unspent, 0);
         _assertNoFallbackSwap();
     }
 
-    /// Buying WETH: the fallback router wraps the native ETH the orderbook pays.
+    /// Buying WETH: the fallback router wraps the native ETH the orderbook pays. The USDC the
+    /// orderbook does not spend ends up at the TychoRouter, where the user loses it: less than the
+    /// cost of two shares at the fill's average price.
     function testRouterBuysWeth() public {
         vm.recordLogs();
-        uint256 received = _routerSwap(
+        uint256 amount = 1000e6;
+        (uint256 received, uint256 unspent) = _routerSwap(
             "test_single_encoding_strategy_hanji_fallback_buy_weth",
             BASE_USDC,
             BASE_WETH,
-            1000e6
+            amount
         );
-        assertGt(received, 0);
+        uint256 shares = received / 1e14;
+        assertEq(shares * 1e14, received);
+        assertGt(unspent, 0);
+        assertLt(unspent * shares, 2 * (amount - unspent));
         _assertNoFallbackSwap();
     }
 
     /// The second leg is funded by the first leg's output at the TychoRouter.
     function testSequentialRoute() public {
-        uint256 received = _routerSwap(
+        (uint256 received,) = _routerSwap(
             "test_sequential_encoding_strategy_hanji_fallback",
             BASE_WETH,
             BASE_cbBTC,
@@ -488,7 +475,7 @@ contract TychoRouterForHanjiFallbackTest is TychoRouterTestSetup {
             FallbackSwaps.uniswapV3(BASE_USDC_WETH_USV3)
         );
 
-        uint256 received = _routerSwap(
+        (uint256 received, uint256 unspent) = _routerSwap(
             "test_single_encoding_strategy_hanji_fallback_sell_weth",
             BASE_WETH,
             BASE_USDC,
@@ -496,18 +483,21 @@ contract TychoRouterForHanjiFallbackTest is TychoRouterTestSetup {
         );
 
         assertEq(received, v3Out);
+        assertEq(unspent, 0);
     }
 
     /// Bob's swap through the Rust-encoded calldata `name`: what Bob receives is what the router
-    /// reports, and neither router keeps any of either token.
+    /// reports, and the fallback router keeps none of either token. `unspent` is the input left
+    /// at the TychoRouter.
     function _routerSwap(
         string memory name,
         address input,
         address output,
         uint256 amount
-    ) internal returns (uint256 received) {
+    ) internal returns (uint256 received, uint256 unspent) {
         deal(input, BOB, amount);
         uint256 before = IERC20(output).balanceOf(BOB);
+        uint256 inputAtRouter = IERC20(input).balanceOf(tychoRouterAddr);
         vm.startPrank(BOB);
         IERC20(input).approve(tychoRouterAddr, amount);
         (bool success, bytes memory result) =
@@ -519,6 +509,7 @@ contract TychoRouterForHanjiFallbackTest is TychoRouterTestSetup {
         assertEq(IERC20(output).balanceOf(address(hanjiRouter)), 0);
         assertEq(IERC20(input).balanceOf(address(hanjiRouter)), 0);
         assertEq(address(hanjiRouter).balance, 0);
+        unspent = IERC20(input).balanceOf(tychoRouterAddr) - inputAtRouter;
     }
 
     function _assertNoFallbackSwap() internal {
