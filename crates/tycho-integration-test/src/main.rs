@@ -118,10 +118,11 @@ struct Cli {
     disable_pamm: bool,
 
     /// pAMM book feeds to run, comma-separated (e.g. metric,baibai,hanji). Replaces the default
-    /// list (metric). BaiBai and Hanji run on Base only and read their books over --rpc-url. A
-    /// listed venue missing its credentials, or whose feed fails to build, fails the run; a
-    /// default venue is skipped instead. A feed that builds but fails once it runs, for example
-    /// on a chain its venue does not serve, ends with a warning like any other feed.
+    /// list (metric). BaiBai and Hanji run on Base only; ElFomoFi runs on Base, BSC and Robinhood.
+    /// All three read their books over --rpc-url. A listed venue missing its credentials, or
+    /// whose feed fails to build, fails the run; a default venue is skipped instead. A feed that
+    /// builds but fails once it runs, for example on a chain its venue does not serve, ends with
+    /// a warning like any other feed.
     #[arg(long, value_delimiter = ',', conflicts_with = "disable_pamm")]
     pamm: Option<Vec<PammVenue>>,
 
