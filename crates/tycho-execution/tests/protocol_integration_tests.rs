@@ -4756,13 +4756,25 @@ const HANJI_CBBTC_ETH: &str = "0xf455b3c0756908c6a2f44a7f7390053cfe354eea";
 /// `quote_token` (native ETH as the zero address, as the book feed publishes it), selling the base
 /// token when `sell_base`.
 fn hanji_swap(orderbook: &str, base_token: Bytes, quote_token: Bytes, sell_base: bool) -> Swap {
+    hanji_swap_as(HANJI_PROTOCOL_SYSTEM, orderbook, base_token, quote_token, sell_base)
+}
+
+/// A swap on the Hanji market behind `orderbook` labelled `protocol_system`, whose tokens are
+/// `base_token` then `quote_token`, selling the base token when `sell_base`.
+fn hanji_swap_as(
+    protocol_system: &str,
+    orderbook: &str,
+    base_token: Bytes,
+    quote_token: Bytes,
+    sell_base: bool,
+) -> Swap {
     let (token_in, token_out) = if sell_base {
         (base_token.clone(), quote_token.clone())
     } else {
         (quote_token.clone(), base_token.clone())
     };
     let market = ProtocolComponent {
-        protocol_system: HANJI_PROTOCOL_SYSTEM.into(),
+        protocol_system: protocol_system.into(),
         tokens: vec![base_token, quote_token],
         static_attributes: HashMap::from([(
             HANJI_ORDERBOOK_ATTRIBUTE.into(),
@@ -4853,10 +4865,7 @@ fn hanji_fallback_swap(
     sell_base: bool,
     pool: &str,
 ) -> Swap {
-    let swap = hanji_swap(orderbook, base_token, quote_token, sell_base);
-    let mut market = swap.component().clone();
-    market.protocol_system = HANJI_FALLBACK_PROTOCOL_SYSTEM.into();
-    Swap::new(market, swap.token_in().clone(), swap.token_out().clone(), BigUint::ZERO)
+    hanji_swap_as(HANJI_FALLBACK_PROTOCOL_SYSTEM, orderbook, base_token, quote_token, sell_base)
         .with_user_data(Bytes::from(
             format!(r#"{{"fallback_protocol":"uniswap_v3","pool":"{pool}"}}"#).as_bytes(),
         ))

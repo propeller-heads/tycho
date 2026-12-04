@@ -186,17 +186,26 @@ mod tests {
     }
 
     /// A component that names native ETH comes from a feed built for Tycho's router, not for the
-    /// fallback router, which never sends or receives native ETH.
+    /// fallback router, whose swap tokens are ERC20s: it trades WETH and unwraps and wraps around
+    /// the fill. Native ETH is refused on either side.
     #[test]
     fn test_rejects_native_eth() {
         let eth = "0000000000000000000000000000000000000000";
 
-        let err = encode_swap(Chain::Base, [eth, USDC], eth, USDC, Some(&uniswap_v3_fallback()))
+        for (token_in, token_out) in [(eth, USDC), (USDC, eth)] {
+            let err = encode_swap(
+                Chain::Base,
+                [eth, USDC],
+                token_in,
+                token_out,
+                Some(&uniswap_v3_fallback()),
+            )
             .unwrap_err();
 
-        assert!(
-            matches!(err, EncodingError::InvalidInput(message) if message.contains("native ETH"))
-        );
+            assert!(
+                matches!(err, EncodingError::InvalidInput(message) if message.contains("native ETH"))
+            );
+        }
     }
 
     #[test]

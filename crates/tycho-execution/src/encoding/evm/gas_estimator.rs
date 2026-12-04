@@ -114,8 +114,8 @@ pub fn needs_approval(protocol_system: &str) -> bool {
 /// self-call, paying the primary, the `nonReentrant` guard and the no-output balance check. The
 /// router is push-funded, so the input transfer is charged separately and this sits on top of it.
 /// `estimate_gas_usage` adds on top the fallback quote, budgeted by fallback protocol, Metric's,
-/// BaiBai's and ElFomoFi's primary quotes, and the signed-quote routers' approval and output
-/// forward.
+/// BaiBai's and ElFomoFi's primary quotes, the signed-quote routers' approval and output forward,
+/// and `HANJI_FALLBACK_ROUTER_GAS`.
 ///
 /// A swap that actually falls back pays for the fallback protocol on top.
 pub const FALLBACK_ROUTER_OVERHEAD_GAS: u64 = 40_000;
@@ -173,15 +173,17 @@ fn runs_primary_first(protocol_system: &str) -> bool {
         SIGNED_QUOTE_FALLBACK_PROTOCOL_SYSTEMS.contains(&protocol_system)
 }
 
-/// Gas a Hanji swap through `HanjiFallbackRouter` costs beyond the orderbook fill, the transfers
-/// and `FALLBACK_ROUTER_OVERHEAD_GAS`. The router's own work (reading the orderbook's config,
-/// approving and revoking an ERC20 input or unwrapping a native one, wrapping a native output and
-/// forwarding it) costs almost nothing net: zeroing its balance and the allowance earns refunds
-/// that pay for it. What remains is the TychoRouter's work the estimate does not itemise. Fitted to
-/// 504 swaps in all six directions of the three markets, simulated through the router on Base
-/// mainnet state between blocks 65,461,609 and 65,463,948: this value makes the median estimate
-/// equal the gas used, and 90% of the estimates fall within 2.5% of it. Fills that walk all five
-/// levels of a thin ETH side can cost up to 15% more than the estimate.
+/// Gas a Hanji swap through `HanjiFallbackRouter` costs beyond the itemised terms: the orderbook
+/// fill (the simulation's fill model, fitted to direct fills), the transfers and
+/// `FALLBACK_ROUTER_OVERHEAD_GAS`. It is a fitted residual, not the cost of one step. The router's
+/// own work (reading the orderbook's config, approving and revoking an ERC20 input or unwrapping a
+/// native one, wrapping a native output and forwarding it) is not what it pays for: zeroing the
+/// router's balance and the allowance earns refunds that cover that work. Fitted to 504 swaps in
+/// all six directions of the three markets, simulated through the router on Base mainnet state
+/// between blocks 65,461,609 and 65,463,948: this value makes the median estimate equal the gas
+/// used, and 90% of the estimates fall within 2.5% of it. Fills that walk all five levels of a thin
+/// ETH side can cost up to 15% more than the estimate. Re-fit when the router, the fallback
+/// executor or the fill model changes.
 const HANJI_FALLBACK_ROUTER_GAS: u64 = 58_000;
 
 /// Share of an ElFomoFi swap's gas that `ElfomofiFallbackRouter`'s quote of it adds, in percent.
@@ -736,7 +738,7 @@ mod tests {
 
         // user transfer (TransferFrom)         40_000  ← DEFAULT_TOKEN_TRANSFER_GAS
         // fallback router overhead             40_000  ← FALLBACK_ROUTER_OVERHEAD_GAS
-        // TychoRouter work not itemised        58_000  ← HANJI_FALLBACK_ROUTER_GAS
+        // fitted residual                      58_000  ← HANJI_FALLBACK_ROUTER_GAS
         // pool gas                            100_000
         // fee output transfer                  60_000
         assert_eq!(gas, BigUint::from(298_000u64));

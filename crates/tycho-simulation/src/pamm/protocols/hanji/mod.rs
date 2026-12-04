@@ -178,12 +178,12 @@ const BASE_LP_MANAGER: Address = address!("69a9f156d5902191dce331ab348f3e9e96e48
 
 /// The Base deployment, as recorded in the fixture at Base block 64,593,995 (2026-12-01).
 ///
-/// Each market's gas covers what the proxy call costs a contract caller once its refund is paid
-/// back, measured with `debug_traceCall` of both swap methods sent through a forwarding contract
-/// (the `net_gas` of the recording's "contract" and "router" cases). Most of the gas is the quoter
-/// placing and removing its virtual orders around the fill and re-reading the pools it prices
-/// from; clearing those orders earns a refund of 10% to 14% of the call's gas, under the 20% of a
-/// transaction's gas a refund may pay back. The figures are a median fit to the recording's 24
+/// Each market's gas is the typical cost of the proxy call to a contract caller once its refund is
+/// paid back, measured with `debug_traceCall` of both swap methods sent through a forwarding
+/// contract (the `net_gas` of the recording's "contract" and "router" cases). Most of the gas is
+/// the quoter placing and removing its virtual orders around the fill and re-reading the pools it
+/// prices from; clearing those orders earns a refund of 10% to 14% of the call's gas, under the 20%
+/// of a transaction's gas a refund may pay back. The figures are a median fit to the recording's 24
 /// contract fills per market: the per-level figure is the median of the slopes between every two
 /// fills, and the first-level figure the median of what remains. Every recorded fill is within
 /// 3.1% of the model, above or below. Tycho's router, whitelisted and served from FastQuoter, and a
