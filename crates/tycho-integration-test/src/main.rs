@@ -1413,6 +1413,22 @@ async fn process_update(
     // Process all components (updated and stale) in parallel
     let semaphore = Arc::new(Semaphore::new(cli.parallel_simulations as usize));
     let max_swap_directions = cli.max_simulations as usize;
+    let next_block_timestamp = match &update.payload {
+        StreamUpdatePayload::Protocol(protocol_update) if protocol_update.is_partial => None,
+        StreamUpdatePayload::Protocol(protocol_update) => Some(
+            protocol_update
+                .execution_block
+                .ok_or_else(|| {
+                    miette!(
+                        "the update of block {} has no execution block",
+                        protocol_update.block_number
+                    )
+                })?
+                .timestamp(),
+        ),
+        StreamUpdatePayload::Book { .. } | StreamUpdatePayload::PriceLevelStream(_) => None,
+    };
+
     let mut tasks = Vec::new();
 
     for (id, component, state) in components_to_process {
@@ -1486,14 +1502,10 @@ async fn process_update(
         .clone()
         .into_iter()
         .partition(|(_, info)| simulates_before_block(&info.protocol_system));
-    let full_block_update = match &update.payload {
-        StreamUpdatePayload::Protocol(protocol_update) => !protocol_update.is_partial,
-        StreamUpdatePayload::Book { .. } | StreamUpdatePayload::PriceLevelStream(_) => false,
-    };
     let (next_block, after_block): (HashMap<_, _>, HashMap<_, _>) = after_block
         .into_iter()
         .partition(|(_, info)| {
-            full_block_update && executes_in_next_block(chain, &info.protocol_system)
+            next_block_timestamp.is_some() && executes_in_next_block(chain, &info.protocol_system)
         });
     record_swaps_without_simulation_overrides(&before_block);
     // A batch that fails ends the update: the probes of the batches before it are judged, and
@@ -1514,13 +1526,13 @@ async fn process_update(
         .map_err(|(e, _, _)| batch_failed(e, &results))?;
         results.extend(batch);
     }
-    if !next_block.is_empty() {
+    if let Some(timestamp) = next_block_timestamp.filter(|_| !next_block.is_empty()) {
         let batch = simulate_swap_transaction_next_block(
             &rpc_tools,
             next_block,
             &block,
             router_overwrites_data.clone(),
-            next_block_secs(chain),
+            timestamp,
         )
         .await
         .map_err(|(e, _, _)| batch_failed(e, &results))?;
@@ -2348,13 +2360,6 @@ const NEXT_BLOCK_CHAIN_PROTOCOLS: [(Chain, &str); 1] = [(Chain::Elysium, "uniswa
 
 /// Whether a swap of `protocol_system` from a full block's update is simulated in the next block's
 /// context, the block its quote priced.
-/// Whole seconds from a block to the next one, as the decoder projects it: the chain's expected
-/// block interval, rounded up.
-fn next_block_secs(chain: Chain) -> u64 {
-    let interval = chain.block_timing().expected_interval();
-    interval.as_secs() + u64::from(interval.subsec_nanos() > 0)
-}
-
 fn executes_in_next_block(chain: Chain, protocol_system: &str) -> bool {
     NEXT_BLOCK_PROTOCOLS.contains(&protocol_system) ||
         NEXT_BLOCK_CHAIN_PROTOCOLS.contains(&(chain, protocol_system))

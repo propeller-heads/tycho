@@ -669,6 +669,46 @@ where
     ) -> Self {
         Self { state_msgs, sync_states }
     }
+
+    /// The header of the block this round advanced the chain to, as the synchronizer picked it:
+    /// among the synchronizers that are Ready, a revert wins over new blocks, the deepest if there
+    /// are several; otherwise the newest block, and of its partials the latest. `None` when no
+    /// synchronizer was Ready, so the round advanced nothing (it carries only lagging
+    /// synchronizers' messages), or when the Ready one sent no message.
+    pub fn round_header(&self) -> Option<&H> {
+        round_key(
+            self.sync_states
+                .iter()
+                .filter_map(|(name, state)| ready_header(state).map(|header| (name, header))),
+        )
+        .and_then(|name| self.state_msgs.get(name))
+        .map(|state_msg| &state_msg.header)
+    }
+}
+
+/// The header of a synchronizer that is Ready, the only state whose header is the next step from
+/// the current tip, read this round. A Delayed one holds a header the chain has already passed.
+fn ready_header(state: &SynchronizerState) -> Option<&BlockHeader> {
+    match state {
+        SynchronizerState::Ready(header) => Some(header),
+        SynchronizerState::Started |
+        SynchronizerState::Delayed(_) |
+        SynchronizerState::Stale(_) |
+        SynchronizerState::Advanced(_) |
+        SynchronizerState::Ended(_) => None,
+    }
+}
+
+/// Picks, among the Ready synchronizers' headers, the key of the one a round advances the block
+/// history by. A revert wins over new blocks, the deepest if there are several; otherwise the
+/// newest block, and of its partials the latest.
+fn round_key<'a, K>(ready: impl Iterator<Item = (K, &'a BlockHeader)> + Clone) -> Option<K> {
+    ready
+        .clone()
+        .filter(|(_, header)| header.revert)
+        .min_by_key(|(_, header)| header.number)
+        .or_else(|| ready.max_by_key(|(_, header)| (header.number, header.partial_block_index)))
+        .map(|(key, _)| key)
 }
 
 impl<S> BlockSynchronizer<S>
@@ -997,7 +1037,12 @@ where
             .any(SynchronizerStream::is_advanced)
         {
             *block_history = Self::reinit_block_history(sync_streams, block_history)?;
-        } else if let Some(header) = Self::round_header(sync_streams) {
+        } else if let Some(header) = round_key(
+            sync_streams
+                .iter()
+                .filter_map(|stream| ready_header(&stream.state))
+                .map(|header| (header, header)),
+        ) {
             if header.revert {
                 info!(%header, "RevertApplied");
             }
@@ -1119,29 +1164,6 @@ where
                 }
             });
         Ok(new_block_history)
-    }
-
-    /// Picks the header the block history advances by this round.
-    ///
-    /// Only Ready streams count: each one's header is the next step from the current tip, read
-    /// this round. A stream that is Delayed holds a header the history has already passed, so it
-    /// must not move the tip. A revert wins over new blocks, the deepest if there are several.
-    fn round_header(sync_streams: &[SynchronizerStream]) -> Option<&BlockHeader> {
-        let ready = sync_streams
-            .iter()
-            .filter_map(|stream| match &stream.state {
-                SynchronizerState::Ready(header) => Some(header),
-                SynchronizerState::Started |
-                SynchronizerState::Delayed(_) |
-                SynchronizerState::Stale(_) |
-                SynchronizerState::Advanced(_) |
-                SynchronizerState::Ended(_) => None,
-            });
-        ready
-            .clone()
-            .filter(|header| header.revert)
-            .min_by_key(|header| header.number)
-            .or_else(|| ready.max_by_key(|header| (header.number, header.partial_block_index)))
     }
 
     /// Startup check: fails if no synchronizer is active (all Stale or Ended at init time).

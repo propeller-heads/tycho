@@ -57,9 +57,8 @@ shows up as a failure.
     Swaps are executed on the update block's state, in that block's context. Two lists are the
     exception: `NEXT_BLOCK_PROTOCOLS` (`main.rs`) and, for the protocols of one chain,
     `NEXT_BLOCK_CHAIN_PROTOCOLS`. The decoder prices their pools for the next block through
-    `ProtocolSim::apply_block` (number + 1, timestamp + the chain's expected block interval rounded
-    up to whole seconds). Their quotes move with time, so a full block's swaps execute in that
-    next block's context
+    `ProtocolSim::apply_block` and reports that block as `Update::execution_block`. Their quotes
+    move with time, so a full block's swaps execute in that block's context
     (`simulate_swap_transaction_next_block`). Add a protocol to the first list when its state
     implements `apply_block` on every chain. Add a chain and protocol pair to the second when
     only that chain's components do
