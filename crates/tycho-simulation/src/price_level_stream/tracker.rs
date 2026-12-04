@@ -1727,6 +1727,7 @@ mod tests {
             .on_price_level_message(message_at(100, 25, wbtc_usdc_books()), clock.at(25))
             .expect("update expected");
         assert_eq!(update.block_number, 100);
+        assert_eq!(state_of(&update).block_number(), Some(100));
         assert!(update
             .new_pairs
             .contains_key(&expected_id()));
@@ -2411,10 +2412,9 @@ mod tests {
         ];
         without.sort();
         assert_eq!(ids_with_overrides(&update, false), without);
-        assert_eq!(
-            state_at(&update, &pair_id(GOLIATH, WETH, USDC)).simulation_overrides(),
-            Some(&test_overrides())
-        );
+        let goliath = state_at(&update, &pair_id(GOLIATH, WETH, USDC));
+        assert_eq!(goliath.simulation_overrides(), Some(&test_overrides()));
+        assert_eq!(goliath.block_number(), Some(CAPTURED_BLOCK));
         let metric = state_at(&update, &pair_id(METRIC, WETH, USDC))
             .simulation_overrides()
             .expect("Metric's WETH/USDC overrides");

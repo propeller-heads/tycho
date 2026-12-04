@@ -88,8 +88,8 @@ pub struct PriceLevelStreamState {
     /// Monotonic instant from which this state refuses every query. `None` means the state never
     /// expires. The field is never serialized and deserializes as `None`, so a replayed
     /// recording always quotes. Only [`with_quotable_until`](Self::with_quotable_until) sets it,
-    /// and equality ignores it: two states carrying the same quotes compare equal whichever
-    /// messages they came from.
+    /// and equality ignores it: two states carrying the same quotes for the same block compare
+    /// equal whatever their deadlines.
     #[serde(skip)]
     quotable_until: Option<Instant>,
     /// The account state Titan priced these quotes on, when the tracker matched a quote stream
@@ -1113,7 +1113,7 @@ mod tests {
             .is_ok());
     }
 
-    /// Two messages carrying the same quotes yield equal states, whatever their guards.
+    /// The same quotes for the same block compare equal, whatever their guards.
     #[test]
     fn eq_ignores_quotable_until() {
         let until = Instant::now() + Duration::from_secs(60);
@@ -1387,10 +1387,12 @@ mod tests {
         assert_eq!(read.block_number(), None);
     }
 
-    /// A state without overrides writes the legacy shape, so a consumer built before the field
-    /// existed can read a recording made now.
-    #[test]
-    fn a_state_without_overrides_serializes_without_the_key() {
+    /// A state without overrides or a block number writes the legacy shape, so a consumer built
+    /// before those fields existed can read a recording made now.
+    #[rstest]
+    fn a_state_without_overrides_or_block_serializes_without_their_keys(
+        #[values("overrides", "block_number")] key: &str,
+    ) {
         let typed = serde_json::to_value(state()).expect("serializes");
         let boxed = serde_json::to_value(&state() as &dyn ProtocolSim).expect("serializes");
 
@@ -1398,7 +1400,7 @@ mod tests {
             assert!(json
                 .as_object()
                 .expect("an object")
-                .get("overrides")
+                .get(key)
                 .is_none());
         }
     }
