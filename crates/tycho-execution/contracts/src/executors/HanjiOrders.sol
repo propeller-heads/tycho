@@ -63,17 +63,16 @@ interface IHanjiOrderbook {
 }
 
 /// @title HanjiOrders
-/// @notice The exact-input market order on a Hanji proxy orderbook that `HanjiExecutor` and
-/// `HanjiFallbackRouter` both place: selling token X (the base) with `placeOrder`, buying it with
-/// `placeMarketOrderWithTargetValue`.
+/// @notice An exact-input market order on a Hanji proxy orderbook: selling token X (the base) with
+/// the orderbook's `placeOrder`, buying it with its `placeMarketOrderWithTargetValue`.
 /// @dev The orderbook fills whole shares: selling X spends the input rounded down to a multiple of
 /// `scalingFactorTokenX`, and buying X spends the value of the shares it buys plus their fee, at
 /// most the input rounded down to a multiple of `scalingFactorTokenY`. It pulls only what it
 /// fills, refunds native ETH it does not spend to its caller, and sends the output to its caller.
-/// It does not revert when its book cannot fill the input, so `placeOrder` does: a sell must fill
-/// every share, and a buy must leave unspent less than the cost of `_MAX_UNSPENT_SHARES` more
-/// shares at the fill's average price. What a fill leaves unspent is therefore less than one
-/// share of a sell's input, and less than the cost of two shares of a buy's.
+/// It does not revert when its book cannot fill the input, so `fill` does: a sell must fill every
+/// share, and a buy must leave unspent less than the cost of `_MAX_UNSPENT_SHARES` more shares at
+/// the fill's average price. What a fill leaves unspent is therefore less than one share of a
+/// sell's input, and less than the cost of two shares of a buy's.
 library HanjiOrders {
     error HanjiOrders__InvalidConfig();
     error HanjiOrders__TokenMismatch();
@@ -146,21 +145,33 @@ library HanjiOrders {
 
     /// @dev `amountIn` in the units the orderbook counts it in: shares of token X when selling,
     ///      units of token Y value when buying.
-    function units(Order memory o, uint256 amountIn)
+    function toUnits(Order memory o, uint256 amountIn)
         internal
         pure
-        returns (uint256 u)
+        returns (uint256 units)
     {
-        u = amountIn / o.scaling;
-        if (u > type(uint128).max) revert HanjiOrders__AmountTooLarge();
+        units = amountIn / o.scaling;
+        if (units > type(uint128).max) revert HanjiOrders__AmountTooLarge();
     }
 
-    /// @dev Places the market order for `units_` and reverts unless it fills them. A native input
-    ///      goes along as `msg.value`, rounded down to whole units, so the orderbook refunds
-    ///      nothing for the rounding. The orderbook pulls an ERC20 input from, and sends the
-    ///      output to, the calling contract.
-    function placeOrder(Order memory o, uint256 units_) internal {
-        uint256 nativeValue = o.nativeIn ? units_ * o.scaling : 0;
+    /// @dev The input `units` whole units are, in atoms: what the orderbook can take.
+    function spendable(Order memory o, uint256 units)
+        internal
+        pure
+        returns (uint256)
+    {
+        return units * o.scaling;
+    }
+
+    /// @dev Places the market order for `units` and reverts unless its fill passes the checks: a
+    ///      sell must fill all `units` shares, and a buy must spend all but less than two shares'
+    ///      cost of `units` value. A native input goes along as `msg.value`, rounded down to
+    ///      whole units, so the orderbook refunds nothing for the rounding. The orderbook pulls an
+    ///      ERC20 input from, and sends the output to, the calling contract.
+    function fill(Order memory o, uint256 units) internal {
+        // The orderbook is the one the swap names; the TychoRouter's minAmountOut checks what
+        // comes back for the native input sent to it.
+        uint256 nativeValue = o.nativeIn ? spendable(o, units) : 0;
         // The orderbook requires expires > block.timestamp, so this is "now"; the TychoRouter's
         // minAmountOut is the price check.
         uint256 expires = block.timestamp + 1;
@@ -170,8 +181,8 @@ library HanjiOrders {
             (, uint128 executedShares,,) = o.orderbook
             .placeOrder{value: nativeValue}(
                 true,
-                // forge-lint: disable-next-line(unsafe-typecast) `units` checks it against uint128.
-                uint128(units_),
+                // forge-lint: disable-next-line(unsafe-typecast) `toUnits` checks it against uint128.
+                uint128(units),
                 _MIN_PRICE,
                 type(uint128).max,
                 true,
@@ -179,7 +190,7 @@ library HanjiOrders {
                 true,
                 expires
             );
-            _requireSellFilled(executedShares, units_);
+            _requireSellFilled(executedShares, units);
         } else {
             (
                 uint128 executedShares,
@@ -187,15 +198,15 @@ library HanjiOrders {
                 uint128 aggressiveFee
             ) = o.orderbook.placeMarketOrderWithTargetValue{value: nativeValue}(
                 false,
-                // forge-lint: disable-next-line(unsafe-typecast) `units` checks it against uint128.
-                uint128(units_),
+                // forge-lint: disable-next-line(unsafe-typecast) `toUnits` checks it against uint128.
+                uint128(units),
                 _MAX_PRICE,
                 type(uint128).max,
                 true,
                 expires
             );
             _requireBuyFilled(
-                executedShares, uint256(executedValue) + aggressiveFee, units_
+                executedShares, uint256(executedValue) + aggressiveFee, units
             );
         }
     }

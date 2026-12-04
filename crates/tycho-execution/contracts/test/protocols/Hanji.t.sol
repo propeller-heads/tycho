@@ -116,8 +116,8 @@ contract FlippingOrderbook is MockOrderbook {
     }
 }
 
-/// @dev An ERC20 orderbook whose buy reports the fill the test scripted, so the executor's fill
-///      check can be driven to its boundary. It moves no tokens.
+/// @dev An ERC20 orderbook whose sell and buy report the fill the test scripted, so the executor's
+///      fill checks can be driven to their boundaries. It moves no tokens.
 contract ScriptedOrderbook is MockOrderbook {
     uint128 internal _shares;
     uint128 internal _value;
@@ -132,6 +132,19 @@ contract ScriptedOrderbook is MockOrderbook {
 
     function script(uint128 shares, uint128 value, uint128 fee) external {
         (_shares, _value, _fee) = (shares, value, fee);
+    }
+
+    function placeOrder(
+        bool,
+        uint128,
+        uint72,
+        uint128,
+        bool,
+        bool,
+        bool,
+        uint256
+    ) external payable returns (uint64, uint128, uint128, uint128) {
+        return (0, _shares, _value, _fee);
     }
 
     function placeMarketOrderWithTargetValue(
@@ -322,6 +335,40 @@ contract HanjiExecutorTest is Constants, TestUtils {
             )
         );
         hanjiExecutor.swap(600, data, BOB);
+    }
+
+    /// @dev A sell must fill every share: 9 of 10 is refused, 10 of 10 passes.
+    function testSellUnfilledShare() public {
+        ScriptedOrderbook orderbook =
+            new ScriptedOrderbook(BASE_cbBTC, BASE_USDC, 1, 1);
+        bytes memory data =
+            abi.encodePacked(address(orderbook), BASE_cbBTC, BASE_USDC);
+
+        orderbook.script(10, 0, 0);
+        hanjiExecutor.swap(10, data, BOB);
+
+        orderbook.script(9, 0, 0);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                HanjiOrders.HanjiOrders__PartialSell.selector, 9, 10
+            )
+        );
+        hanjiExecutor.swap(10, data, BOB);
+    }
+
+    /// @dev A config that lists ETH_ADDRESS as an ERC20 matches the data's pair, but the router
+    ///      would treat the input as native ETH and the orderbook would not get it: refused.
+    function testEthAddressAsErc20() public {
+        ScriptedOrderbook orderbook =
+            new ScriptedOrderbook(ETH_ADDRESS, BASE_USDC, 1, 1);
+        vm.expectRevert(HanjiOrders.HanjiOrders__TokenMismatch.selector);
+        hanjiExecutor.getTransferData(
+            abi.encodePacked(address(orderbook), ETH_ADDRESS, BASE_USDC)
+        );
+        vm.expectRevert(HanjiOrders.HanjiOrders__TokenMismatch.selector);
+        hanjiExecutor.swap(
+            1, abi.encodePacked(address(orderbook), BASE_USDC, ETH_ADDRESS), BOB
+        );
     }
 
     /// @dev A buy that reports no shares is refused as filling nothing, whatever it reports spent.

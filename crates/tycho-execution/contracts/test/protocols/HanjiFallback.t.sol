@@ -30,6 +30,86 @@ import {
     HanjiFallbackRouter__UnexpectedEth
 } from "../../src/fallback/HanjiFallbackRouter.sol";
 
+/// @dev An orderbook the swap data names that is not Hanji's: its config is WETH/USDC at Hanji's
+///      ETH/USDC scaling, and its sell pulls the input, reports every share filled and pays
+///      nothing. With `reenter` it also calls the router's `swap` from inside the fill.
+contract HostileOrderbook {
+    address immutable weth;
+    address immutable usdc;
+    HanjiFallbackRouter immutable router;
+    address immutable pool;
+    bool immutable reenter;
+
+    constructor(
+        address weth_,
+        address usdc_,
+        HanjiFallbackRouter router_,
+        address pool_,
+        bool reenter_
+    ) {
+        (weth, usdc, router, pool, reenter) =
+        (weth_, usdc_, router_, pool_, reenter_);
+    }
+
+    function getConfig()
+        external
+        view
+        returns (
+            uint256,
+            uint256,
+            address,
+            address,
+            bool,
+            bool,
+            address,
+            address,
+            uint64,
+            uint64,
+            uint64,
+            uint64,
+            bool
+        )
+    {
+        return (
+            1e14,
+            1,
+            weth,
+            usdc,
+            false,
+            false,
+            address(0),
+            address(0),
+            0,
+            0,
+            0,
+            0,
+            false
+        );
+    }
+
+    function placeOrder(
+        bool,
+        uint128 quantity,
+        uint72,
+        uint128,
+        bool,
+        bool,
+        bool,
+        uint256
+    ) external payable returns (uint64, uint128, uint128, uint128) {
+        IERC20(weth)
+            .transferFrom(msg.sender, address(this), uint256(quantity) * 1e14);
+        if (reenter) {
+            router.swap(
+                FallbackSwaps.swap(weth, usdc, 1e14, address(this)),
+                address(this),
+                FallbackSwaps.uniswapV3(pool)
+            );
+        }
+        return (0, quantity, 0, 0);
+    }
+}
+
 /// @notice Runs the router as `deploy-fallback-router.js` deploys it on Base, against Hanji's
 /// proxy orderbooks with the pair's Uniswap V3 pool as fallback. The router is not on the
 /// orderbooks' whitelist, so it fills against the book Hanji gives other contracts.
@@ -154,6 +234,49 @@ contract HanjiFallbackRouterTest is FallbackRouterAssertions, TestUtils {
                 BASE_CBBTC_USDC_USV3
             )
         );
+    }
+
+    /// An input under one share fills nothing on the orderbook, so the fallback fills it.
+    function testDustInputFallsBack() public {
+        _assertFallbackFills(
+            Leg(ETH_USDC, BASE_WETH, BASE_USDC, 1e13, BASE_USDC_WETH_USV3)
+        );
+    }
+
+    /// An orderbook that takes the input and pays nothing delivers no output, so its fill is
+    /// undone, its allowance ends at zero and the fallback fills the whole input.
+    function testOrderbookThatPaysNothingFallsBack() public {
+        HostileOrderbook orderbook = new HostileOrderbook(
+            BASE_WETH, BASE_USDC, router, BASE_USDC_WETH_USV3, false
+        );
+        _assertFallbackFills(
+            Leg(
+                address(orderbook),
+                BASE_WETH,
+                BASE_USDC,
+                0.5 ether,
+                BASE_USDC_WETH_USV3
+            )
+        );
+        assertEq(IERC20(BASE_WETH).balanceOf(address(orderbook)), 0);
+    }
+
+    /// An orderbook that calls the router's `swap` from inside its fill hits the reentrancy
+    /// guard, and the fallback fills the whole input.
+    function testReentrantOrderbookFallsBack() public {
+        HostileOrderbook orderbook = new HostileOrderbook(
+            BASE_WETH, BASE_USDC, router, BASE_USDC_WETH_USV3, true
+        );
+        _assertFallbackFills(
+            Leg(
+                address(orderbook),
+                BASE_WETH,
+                BASE_USDC,
+                0.5 ether,
+                BASE_USDC_WETH_USV3
+            )
+        );
+        assertEq(IERC20(BASE_WETH).balanceOf(address(orderbook)), 0);
     }
 
     /// Tokens that are not the orderbook's pair, with `weth` on its native side, fail the
@@ -457,22 +580,24 @@ contract TychoRouterForHanjiFallbackTest is TychoRouterTestSetup {
             BASE_WETH,
             amount
         );
-        uint256 shares = received / 1e14;
-        assertEq(shares * 1e14, received);
-        assertGt(unspent, 0);
-        assertLt(unspent * shares, 2 * (amount - unspent));
+        assertEq(received, 587_900_000_000_000_000);
+        assertEq(unspent, 164_318);
         _assertNoFallbackSwap();
     }
 
-    /// The second leg is funded by the first leg's output at the TychoRouter.
+    /// The second leg is funded by the first leg's output at the TychoRouter. Both legs fill on
+    /// the orderbook; the second, a buy, leaves the USDC it does not spend at the TychoRouter.
     function testSequentialRoute() public {
+        vm.recordLogs();
         (uint256 received,) = _routerSwap(
             "test_sequential_encoding_strategy_hanji_fallback",
             BASE_WETH,
             BASE_cbBTC,
             0.5 ether
         );
-        assertGt(received, 0);
+        assertEq(received, 1_402_000);
+        assertEq(IERC20(BASE_USDC).balanceOf(tychoRouterAddr), 40_759);
+        _assertNoFallbackSwap();
     }
 
     /// With the book stale, the route still fills, through the fallback pool at its quote.

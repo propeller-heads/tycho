@@ -18,8 +18,8 @@ import {HanjiOrders, IHanjiOrderbook} from "./HanjiOrders.sol";
 ///      sends the output to its caller, the router.
 ///
 ///      The order and its fill checks are `HanjiOrders`'. The executor runs by delegatecall, so
-///      the input the orderbook does not spend stays at the router, where the user loses it: less
-///      than one share of a sell's input, and less than the cost of two shares of a buy's.
+///      the input the orderbook does not spend stays at the router, where the user loses it,
+///      within the bound `HanjiOrders` states.
 contract HanjiExecutor is IExecutor {
     error HanjiExecutor__InvalidDataLength();
     error HanjiExecutor__ZeroOrderbook();
@@ -46,7 +46,7 @@ contract HanjiExecutor is IExecutor {
         payable
     {
         HanjiOrders.Order memory o = _decodeData(data).order;
-        HanjiOrders.placeOrder(o, HanjiOrders.units(o, amountIn));
+        HanjiOrders.fill(o, HanjiOrders.toUnits(o, amountIn));
     }
 
     /// @inheritdoc IExecutor
@@ -87,5 +87,13 @@ contract HanjiExecutor is IExecutor {
         }
         s.order =
             HanjiOrders.order(orderbook, s.tokenIn, s.tokenOut, ETH_ADDRESS);
+        // The transfer type follows the data's ETH_ADDRESS and the native value the config: a
+        // config that lists ETH_ADDRESS as an ERC20 would make them disagree.
+        if (
+            (s.tokenIn == ETH_ADDRESS) != s.order.nativeIn
+                || (s.tokenOut == ETH_ADDRESS) != s.order.nativeOut
+        ) {
+            revert HanjiOrders.HanjiOrders__TokenMismatch();
+        }
     }
 }

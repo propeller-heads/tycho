@@ -8,7 +8,7 @@ import {
 import {IPoolManager} from "@uniswap/v4-core/src/interfaces/IPoolManager.sol";
 import {IUniswapV3StaticQuoter} from "@interfaces/IUniswapV3StaticQuoter.sol";
 import {HanjiOrders, IHanjiOrderbook} from "../executors/HanjiOrders.sol";
-import {IWrapped} from "../executors/NativeWrapExecutor.sol";
+import {IWETH} from "../../lib/IWETH.sol";
 import {TychoFallbackRouter} from "./TychoFallbackRouter.sol";
 
 error HanjiFallbackRouter__AddressZero();
@@ -37,13 +37,12 @@ error HanjiFallbackRouter__UnexpectedEth();
 /// The order and its fill checks are `HanjiOrders`'. A fill that fails them reverts inside
 /// `executePrimary`, so the fallback gets the whole input. Input the orderbook does not spend goes
 /// back to the caller. Called through `FallbackExecutor`, the caller is the TychoRouter, which
-/// does not account for it, so the user loses it: less than one share of a sell's input, and less
-/// than the cost of two shares of a buy's.
+/// does not account for it, so the user loses it, within the bound `HanjiOrders` states.
 contract HanjiFallbackRouter is TychoFallbackRouter {
     using SafeERC20 for IERC20;
 
     /// @notice The wrapped native token the swap names in place of a market's native ETH.
-    IWrapped public immutable weth;
+    IWETH public immutable weth;
 
     constructor(
         IPoolManager poolManager_,
@@ -58,7 +57,7 @@ contract HanjiFallbackRouter is TychoFallbackRouter {
         if (weth_ == address(0)) {
             revert HanjiFallbackRouter__AddressZero();
         }
-        weth = IWrapped(weth_);
+        weth = IWETH(weth_);
     }
 
     /// @notice Native ETH comes from the orderbook, which pays a native output and refunds a
@@ -105,9 +104,8 @@ contract HanjiFallbackRouter is TychoFallbackRouter {
             swap_.tokenOut,
             address(weth)
         );
-        uint256 units = HanjiOrders.units(o, swap_.amountIn);
-        // The input the orderbook can take: whole units.
-        uint256 spendable = units * o.scaling;
+        uint256 units = HanjiOrders.toUnits(o, swap_.amountIn);
+        uint256 spendable = HanjiOrders.spendable(o, units);
         uint256 ethBefore = address(this).balance;
         if (o.nativeIn) {
             weth.withdraw(spendable);
@@ -118,7 +116,7 @@ contract HanjiFallbackRouter is TychoFallbackRouter {
         IERC20 tokenOut = IERC20(swap_.tokenOut);
         uint256 outBefore =
             o.nativeOut ? ethBefore : tokenOut.balanceOf(address(this));
-        HanjiOrders.placeOrder(o, units);
+        HanjiOrders.fill(o, units);
         if (o.nativeIn) {
             // A buy refunds the native input it does not spend; wrapped again, it goes back to
             // the caller with the rest of the remainder.
