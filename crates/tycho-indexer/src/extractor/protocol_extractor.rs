@@ -3924,7 +3924,11 @@ mod test {
             .times(1)
             .returning(|_| Ok(Block::default()));
         let mut extractor = create_extractor(gw).await;
-        extractor.chain_state = ChainState::new(chrono::Local::now().naive_utc(), estimate, 1);
+        extractor.chain_state = ChainState::new(
+            chrono::Local::now().naive_utc(),
+            estimate,
+            std::time::Duration::from_secs(1),
+        );
         extractor
     }
 

@@ -4,6 +4,7 @@ use std::{
     future::Future,
     pin::Pin,
     sync::Arc,
+    time::Duration,
 };
 
 use alloy::primitives::{Address, U256};
@@ -111,11 +112,16 @@ where
     /// is unaffected: states still decode with the exchange's registered decoder.
     component_labels: HashMap<String, String>,
     /// Seconds between blocks, used to project a confirmed block header onto the next block when
-    /// deriving the execution block for block-sensitive states.
+    /// deriving the execution block for block-sensitive states. The chain's expected block
+    /// interval, rounded up to whole seconds.
     block_time_secs: u64,
     /// Chain every component this decoder handles lives on. Stamped into each registered
     /// [`DecoderContext`] so chain-specific decoders cannot be pointed at the wrong chain.
     chain: Chain,
+}
+
+fn whole_secs_rounded_up(duration: Duration) -> u64 {
+    duration.as_secs() + u64::from(duration.subsec_nanos() > 0)
 }
 
 /// Curve migrated from the generic VM adapter (`EVMPoolState`) to the native [`CurveState`]
@@ -146,7 +152,7 @@ where
             protocols_skip_unknown_tokens: HashSet::new(),
             override_providers: HashMap::new(),
             component_labels: HashMap::new(),
-            block_time_secs: chain.block_time_secs(),
+            block_time_secs: whole_secs_rounded_up(chain.block_timing().expected_interval()),
             chain,
         }
     }
@@ -1623,7 +1629,7 @@ mod tests {
         let execution_block = decoder.execution_block(&header_at(100, 1_000, None));
 
         assert_eq!(execution_block.number(), 101);
-        assert_eq!(execution_block.timestamp(), 1_000 + Chain::Base.block_time_secs());
+        assert_eq!(execution_block.timestamp(), 1_001);
     }
 
     #[test]

@@ -176,12 +176,13 @@ impl TychoStreamBuilder {
             Chain::Base => (1, 5, 20, 100),     // Typically closer to 0.2s
             Chain::Bsc => (1, 12, 50, 50),
             Chain::Unichain => (1, 10, 20, 100),
-            Chain::Polygon => (2, 12, 50, 100),  // ~2s block time
-            Chain::Plasma => (1, 10, 20, 100),   // ~1s block time
+            Chain::Polygon => (2, 12, 50, 100), // 1.5 s block time
+            Chain::Plasma => (1, 10, 20, 100),  // ~1s block time
             Chain::Robinhood => (1, 5, 20, 100), // Typically closer to 0.1s
-            Chain::Arc => (1, 5, 20, 100),       // Typically closer to 0.5s
+            Chain::Arc => (1, 5, 20, 100),      // Typically closer to 0.5s
             Chain::Custom(_) | _ => {
-                let block_time = chain.block_time_secs();
+                let interval = chain.block_timing().expected_interval();
+                let block_time = interval.as_secs() + u64::from(interval.subsec_nanos() > 0);
                 (block_time, block_time * 3, 50, block_time * 50)
             }
         }
@@ -671,6 +672,11 @@ mod tests {
     use tokio::{net::TcpListener, sync::oneshot};
 
     use super::*;
+
+    #[test]
+    fn a_sub_second_chain_without_its_own_timing_waits_whole_seconds() {
+        assert_eq!(TychoStreamBuilder::default_timing(&Chain::Elysium), (1, 3, 50, 50));
+    }
 
     /// Accepts one websocket connection and reports when the client closes it.
     async fn mock_ws_reporting_close() -> (SocketAddr, oneshot::Receiver<()>) {
