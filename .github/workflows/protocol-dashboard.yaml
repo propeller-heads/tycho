@@ -2,8 +2,8 @@ name: Protocol dashboard
 
 # Builds the protocol integration dashboard (one HTML page, one tab per chain) from the
 # "Protocol Integrations" org project, main, and the dev and prod Tycho indexers, and publishes
-# it to the artifact host as `integration-process` (`integration-process-preview` from a pull
-# request). See scripts/protocol_dashboard/build.py.
+# it to the artifact host as `integration-process`. Pull request runs build it without
+# publishing. See scripts/protocol_dashboard/build.py.
 on:
   schedule:
     - cron: "0 3 * * *"
@@ -65,12 +65,12 @@ jobs:
           export MAIN_SHA="$(git -C main rev-parse HEAD)"
           python3 workflow/scripts/protocol_dashboard/build.py
 
-      # Pull request runs publish to a separate preview so they never replace the real dashboard.
       - name: Publish the dashboard
+        if: github.event_name != 'pull_request'
         env:
           TOKEN: ${{ secrets.ARTIFACT_TOKEN }}
           ARTIFACT_HOST: ${{ secrets.ARTIFACT_HOST }}
-          NAME: ${{ github.event_name == 'pull_request' && 'integration-process-preview' || 'integration-process' }}
+          NAME: "integration-process"
         run: |
           cd out
           zip -r ../${NAME}.zip .
