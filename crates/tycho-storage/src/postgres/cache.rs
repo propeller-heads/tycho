@@ -9,7 +9,8 @@ use std::{
 use async_trait::async_trait;
 use chrono::NaiveDateTime;
 use diesel_async::{
-    pooled_connection::deadpool::Pool, scoped_futures::ScopedFutureExt, AsyncPgConnection,
+    pooled_connection::deadpool::Pool, scoped_futures::ScopedFutureExt, AsyncConnection,
+    AsyncPgConnection,
 };
 use tokio::{
     sync::{mpsc, oneshot, Mutex},
@@ -1122,18 +1123,24 @@ impl ProtocolGateway for CachedGateway {
         Ok(())
     }
 
-    /// Updates tokens without using the write cache.
+    /// Updates the tokens at once, in one database transaction, without a batch.
     ///
-    /// This method is currently only used by the tycho-ethereum job and therefore does
-    /// not use the write cache. It creates a single transaction and executes all
-    /// updates immediately.
-    ///
-    /// ## Note
-    /// This is a short term solution. Ideally we should have a simple gateway version
-    /// for these use cases that creates a single transactions and emits them immediately.
+    /// Tokens are shared by all instances and the method takes no block, so the update skips the
+    /// batch and needs no instance.
     #[instrument(skip_all)]
     async fn update_tokens(&self, tokens: &[Token]) -> Result<(), StorageError> {
-        Err(old_gateway_off("update_tokens"))
+        let mut conn = pool::checkout(&self.pool, self.pool_label).await?;
+        conn.transaction(|conn| {
+            async {
+                self.instance_gateway
+                    .update_tokens(tokens, conn)
+                    .await?;
+                Result::<(), PostgresError>::Ok(())
+            }
+            .scope_boxed()
+        })
+        .await
+        .map_err(Into::into)
     }
 
     #[instrument(skip_all)]

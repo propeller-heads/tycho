@@ -3,6 +3,7 @@ use std::collections::HashSet;
 
 use diesel::{ExpressionMethods, QueryDsl};
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
+use tracing::warn;
 use tycho_common::{models::token::Token, storage::StorageError, Bytes};
 
 use crate::postgres::{
@@ -32,6 +33,43 @@ impl PostgresGatewayNew {
         }
         Ok(())
     }
+
+    /// Sets the symbol, decimals, tax, gas and quality of the stored tokens, found by address. The
+    /// tokens that are not stored are skipped, with one warning that lists them.
+    pub(crate) async fn update_tokens(
+        &self,
+        tokens: &[Token],
+        conn: &mut AsyncPgConnection,
+    ) -> Result<(), StorageError> {
+        let stored = stored_addresses(tokens.iter().map(|t| &t.address), conn).await?;
+        let (known, unknown): (Vec<&Token>, Vec<&Token>) = tokens
+            .iter()
+            .partition(|t| stored.contains(&t.address));
+        if !unknown.is_empty() {
+            let missing: Vec<String> = unknown
+                .iter()
+                .map(|t| t.address.to_string())
+                .collect();
+            warn!(
+                missing_count = missing.len(),
+                ?missing,
+                "Skipped the update of tokens that are not stored"
+            );
+        }
+        for new in known {
+            let row = NewToken::from_token(new).map_err(|err| {
+                StorageError::DecodeError(format!("token {}: {err}", new.address))
+            })?;
+            diesel::update(token::table.filter(token::address.eq(&row.address)))
+                .set(&row)
+                .execute(conn)
+                .await
+                .map_err(|err| {
+                    storage_error_from_diesel(err, "Token", &row.address.to_string(), None)
+                })?;
+        }
+        Ok(())
+    }
 }
 
 /// Fails with `NotFound` for the first of `addresses` that is not a stored token.
@@ -41,15 +79,7 @@ pub(super) async fn check_tokens_stored(
     addresses: &[&Bytes],
     conn: &mut AsyncPgConnection,
 ) -> Result<(), StorageError> {
-    let unique: HashSet<&Bytes> = addresses.iter().copied().collect();
-    let stored: HashSet<Bytes> = token::table
-        .filter(token::address.eq_any(&unique))
-        .select(token::address)
-        .load::<Bytes>(conn)
-        .await
-        .map_err(|err| storage_error_from_diesel(err, "Token", "batch", None))?
-        .into_iter()
-        .collect();
+    let stored = stored_addresses(addresses.iter().copied(), conn).await?;
     if let Some(missing) = addresses
         .iter()
         .find(|address| !stored.contains(**address))
@@ -57,6 +87,22 @@ pub(super) async fn check_tokens_stored(
         return Err(StorageError::NotFound("Token".to_string(), missing.to_string()));
     }
     Ok(())
+}
+
+/// The addresses among `addresses` that are stored tokens.
+async fn stored_addresses(
+    addresses: impl IntoIterator<Item = &Bytes>,
+    conn: &mut AsyncPgConnection,
+) -> Result<HashSet<Bytes>, StorageError> {
+    let unique: HashSet<&Bytes> = addresses.into_iter().collect();
+    Ok(token::table
+        .filter(token::address.eq_any(&unique))
+        .select(token::address)
+        .load::<Bytes>(conn)
+        .await
+        .map_err(|err| storage_error_from_diesel(err, "Token", "batch", None))?
+        .into_iter()
+        .collect())
 }
 
 #[cfg(test)]
