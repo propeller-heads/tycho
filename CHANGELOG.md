@@ -1,3 +1,10 @@
+## [0.550.1](https://github.com/propeller-heads/tycho/compare/0.550.0...0.550.1) (2026-12-04)
+
+
+### Bug Fixes
+
+* **test runner:** price each ladder direction as the trade it tests ([7b68506](https://github.com/propeller-heads/tycho/commit/7b6850666930867ad62365010c63263aa24d438e))
+
 ## [0.550.0](https://github.com/propeller-heads/tycho/compare/0.549.0...0.550.0) (2026-12-03)
 
 
