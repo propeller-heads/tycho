@@ -55,8 +55,9 @@ pub enum NativeSide {
 }
 
 impl Market {
-    /// The market's base and quote as components carry them: `native` (the chain's native token)
-    /// for the native side, the contract's address for the other.
+    /// The market's base and quote as components carry them: `native` (the chain's native token,
+    /// or its wrapped native token for the fallback router) for the native side, the contract's
+    /// address for the other.
     pub(super) fn published_tokens(&self, native: &Bytes) -> (Bytes, Bytes) {
         let side = |token: Address, is_native: bool| {
             if is_native {

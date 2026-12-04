@@ -57,9 +57,9 @@ pub(super) struct Level {
 pub struct HanjiState {
     /// The proxy orderbook the market is quoted and traded through.
     pub(super) orderbook: Address,
-    /// Token X, or the native token where X is.
+    /// Token X, or the token the feed names for the native side where X is.
     pub(super) base_token: Token,
-    /// Token Y, or the native token where Y is.
+    /// Token Y, or the token the feed names for the native side where Y is.
     pub(super) quote_token: Token,
     /// Atoms of token X per share.
     pub(super) scaling_x: U256,

@@ -68,14 +68,14 @@ pub struct HanjiFeedBuilder {
     book_config: BookFeedConfig,
     rpc_url: String,
     taker: Bytes,
-    settlement: Settlement,
+    caller: OrderbookCaller,
     feed_config: HttpFeedConfig,
 }
 
-/// Which Tycho contract settles the swaps, and so how components are labelled and which token
+/// Which Tycho contract calls the orderbooks, and so how components are labelled and which token
 /// they name for a market's native side.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Settlement {
+enum OrderbookCaller {
     /// Tycho's router calls the orderbook: components carry [`PROTOCOL_SYSTEM`] and name the
     /// native side as the chain's native token.
     TychoRouter,
@@ -85,7 +85,7 @@ pub(super) enum Settlement {
     FallbackRouter,
 }
 
-impl Settlement {
+impl OrderbookCaller {
     fn protocol_system(self) -> &'static str {
         match self {
             Self::TychoRouter => PROTOCOL_SYSTEM,
@@ -111,7 +111,7 @@ impl HanjiFeedBuilder {
             book_config,
             rpc_url,
             taker: Bytes::from(BASE_ROUTER.to_vec()),
-            settlement: Settlement::TychoRouter,
+            caller: OrderbookCaller::TychoRouter,
             feed_config: Self::default_feed_config(),
         }
     }
@@ -132,7 +132,7 @@ impl HanjiFeedBuilder {
     /// wider ones until Hanji whitelists it. A later [`taker`](Self::taker) overrides the taker.
     /// Off by default.
     pub fn with_fallback_router(mut self, router: Bytes) -> Self {
-        self.settlement = Settlement::FallbackRouter;
+        self.caller = OrderbookCaller::FallbackRouter;
         self.taker = router;
         self
     }
@@ -174,20 +174,11 @@ impl HanjiFeedBuilder {
         let taker = Address::try_from(self.taker.as_ref()).map_err(|_wrong_length| {
             FeedError::InvalidInput(format!("Hanji taker {} is not a 20-byte address", self.taker))
         })?;
-        if self
-            .settlement
-            .native_side_token(deployment.chain)
-            .is_none()
-        {
-            return Err(FeedError::InvalidInput(format!(
-                "Hanji's fallback router needs a wrapped native token on {}",
-                deployment.chain
-            )));
-        }
+        let assembler = HanjiBookAssembler::new(self.book_config).called_by(self.caller)?;
         Ok(HanjiFeed {
             source: HanjiBookSource {
                 reader: HanjiReader::new(rpc_url, deployment, taker),
-                assembler: HanjiBookAssembler::new(self.book_config).settled_by(self.settlement),
+                assembler,
                 clock: Arc::new(unix_now_ms),
                 last_block: Arc::new(AtomicU64::new(0)),
             },
@@ -266,7 +257,10 @@ fn unix_now_ms() -> u64 {
 #[derive(Debug, Clone)]
 pub(super) struct HanjiBookAssembler {
     pub(super) book_config: BookFeedConfig,
-    settlement: Settlement,
+    /// The protocol system components carry.
+    protocol_system: &'static str,
+    /// The token components name for a market's native side.
+    native: Bytes,
     /// The proxies whose market the last read reported malformed, so that the change is logged
     /// once each way.
     malformed: Arc<Mutex<HashSet<Address>>>,
@@ -281,18 +275,29 @@ struct ServedMarket<'r> {
 }
 
 impl HanjiBookAssembler {
-    /// An assembler for swaps Tycho's router settles.
+    /// An assembler for swaps Tycho's router makes.
     pub(super) fn new(book_config: BookFeedConfig) -> Self {
         Self {
+            native: book_config.chain.native_token().address,
+            protocol_system: OrderbookCaller::TychoRouter.protocol_system(),
             book_config,
-            settlement: Settlement::TychoRouter,
             malformed: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
-    pub(super) fn settled_by(mut self, settlement: Settlement) -> Self {
-        self.settlement = settlement;
-        self
+    /// The assembler for swaps `caller` makes. Fails when the fallback router is the caller on a
+    /// chain without a wrapped native token for it to trade.
+    fn called_by(mut self, caller: OrderbookCaller) -> Result<Self, FeedError> {
+        let chain = self.book_config.chain;
+        self.native = caller
+            .native_side_token(chain)
+            .ok_or_else(|| {
+                FeedError::InvalidInput(format!(
+                    "Hanji's fallback router needs a wrapped native token on {chain}"
+                ))
+            })?;
+        self.protocol_system = caller.protocol_system();
+        Ok(self)
     }
 
     /// Every market of `read` that is served: those between served tokens whose book has a level
@@ -300,13 +305,6 @@ impl HanjiBookAssembler {
     /// and stops being one. Fails when every market read is malformed, which is a change in what
     /// the chain reports rather than in its books.
     fn served<'r>(&self, read: &'r BookRead) -> Result<Vec<ServedMarket<'r>>, FeedError> {
-        let chain = self.book_config.chain;
-        let native = self
-            .settlement
-            .native_side_token(chain)
-            .ok_or_else(|| {
-                FeedError::InvalidInput(format!("Hanji: no wrapped native token on {chain}"))
-            })?;
         let mut served = Vec::new();
         let mut first_malformed = None;
         let mut malformed_count = 0;
@@ -316,7 +314,7 @@ impl HanjiBookAssembler {
             .unwrap_or_else(PoisonError::into_inner);
         for market_read in &read.markets {
             let market = &market_read.market;
-            match self.served_market(market_read, &native) {
+            match self.served_market(market_read, &self.native) {
                 Ok(served_market) => {
                     if malformed.remove(&market.orderbook) {
                         info!(market = market.name, orderbook = %market.orderbook, "Hanji market reads as well-formed again");
@@ -373,9 +371,8 @@ impl HanjiBookAssembler {
             let orderbook = market_read.market.orderbook;
             // A pair could be listed on two proxies, each its own market, so the proxy is part of
             // the id.
-            let protocol_system = self.settlement.protocol_system();
             let component_id = maker_component_id(
-                protocol_system,
+                self.protocol_system,
                 &state.base_token.address,
                 &state.quote_token.address,
                 &orderbook.to_string(),
@@ -391,7 +388,7 @@ impl HanjiBookAssembler {
                 continue;
             }
             let mut book = pair_book(
-                protocol_system,
+                self.protocol_system,
                 PROTOCOL_TYPE,
                 self.book_config.chain,
                 component_id,
@@ -631,7 +628,8 @@ mod tests {
         let read = fixture().read(Caller::Contract);
 
         let books = HanjiBookAssembler::new(config)
-            .settled_by(Settlement::FallbackRouter)
+            .called_by(OrderbookCaller::FallbackRouter)
+            .unwrap()
             .books(&read)
             .unwrap();
 
@@ -672,7 +670,8 @@ mod tests {
         let read = fixture().read(Caller::Contract);
 
         let books = HanjiBookAssembler::new(book_config())
-            .settled_by(Settlement::FallbackRouter)
+            .called_by(OrderbookCaller::FallbackRouter)
+            .unwrap()
             .books(&read)
             .unwrap();
 

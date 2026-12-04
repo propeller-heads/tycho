@@ -23,10 +23,11 @@
 //! (`0x611c491d84469c4498b2c4ffd56fd3adc7ce5a1f`) whose book is wider: at Base block 64,593,995
 //! its best bid sat 2.0 bps under FastQuoter's on ETH/USDC, 2.1 bps on cbBTC/USDC and 6.2 bps on
 //! cbBTC/ETH. FastQuoterHelper, which Hanji's documentation points aggregators to, reports only
-//! FastQuoter's book. The feed reads both quoters' books, and whether its taker (Tycho's router
-//! unless [`HanjiFeedBuilder::taker`] says otherwise) is whitelisted, and publishes the book the
-//! proxy will fill the taker against. Hanji whitelisted Tycho's router on every Base market at
-//! about block 62,515,500 (2026-11-26), so it is filled against FastQuoter's book.
+//! FastQuoter's book. The feed reads both quoters' books, and whether its taker (Tycho's router,
+//! the fallback router [`HanjiFeedBuilder::with_fallback_router`] names, or the address
+//! [`HanjiFeedBuilder::taker`] sets) is whitelisted, and publishes the book the proxy will fill
+//! the taker against. Hanji whitelisted Tycho's router on every Base market at about block
+//! 62,515,500 (2026-11-26), so it is filled against FastQuoter's book.
 //! The tokenized-equity markets name no second quoter and run other implementations, and their
 //! fills and gas were not recorded, so the deployment does not list them. A paused
 //! proxy reverts every fill while its quoters still report a book, so a paused market is left out.
@@ -85,7 +86,9 @@
 //!
 //! On a market that trades ETH (`supportsNativeEth`), the ETH side is always paid out as native
 //! ETH, whichever side it is, and taken as `msg.value`. Components therefore carry the chain's
-//! native token (the zero address) in place of WETH, which the API lists for it.
+//! native token (the zero address) in place of WETH, which the API lists for it. With
+//! [`HanjiFeedBuilder::with_fallback_router`] they carry WETH instead: the fallback router trades
+//! ERC20s and unwraps and wraps around the fill.
 //!
 //! # What this integration depends on
 //!
