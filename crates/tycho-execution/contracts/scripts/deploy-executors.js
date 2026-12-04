@@ -188,7 +188,7 @@ async function main() {
         }
         const {contract: contractName, args} = deployment;
         const Executor = await ethers.getContractFactory(contractName);
-        // The Blockscout verification path needs the fully qualified name.
+        // The ETHERSCAN_API_NETWORKS verification path needs the fully qualified name.
         const {sourceName} = await hre.artifacts.readArtifact(contractName);
 
         // Get bytecode with constructor arguments
