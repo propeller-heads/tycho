@@ -60,6 +60,10 @@ impl SwapEncoder for HanjiSwapEncoder {
 
 /// The proxy orderbook of the swap's Hanji component, once the swap's tokens are checked to be the
 /// component's pair, in either direction. The component's tokens are the base then the quote.
+///
+/// Fails with `FatalError` when the component's orderbook attribute is missing or not an address,
+/// or it lists other than two tokens, and with `InvalidInput` when the swap's tokens are not its
+/// pair.
 pub(super) fn orderbook_of_market(swap: &Swap) -> Result<Address, EncodingError> {
     let component = swap.component();
     let orderbook = get_static_attribute(swap, HANJI_ORDERBOOK_ATTRIBUTE)

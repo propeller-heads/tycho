@@ -104,7 +104,8 @@ mod tests {
         Bytes::from(format!("0x{hex}").as_str())
     }
 
-    /// The ETH/USDC market as a feed built for the fallback router publishes it: WETH, then USDC.
+    /// Encodes a swap on the ETH/USDC orderbook's component, which lists `tokens`. A feed built
+    /// for the fallback router lists WETH, then USDC.
     fn encode_swap(
         chain: Chain,
         tokens: [&str; 2],
@@ -200,7 +201,11 @@ mod tests {
 
     #[test]
     fn test_rejects_missing_fallback() {
-        assert!(encode_swap(Chain::Base, [WETH, USDC], WETH, USDC, None).is_err());
+        let err = encode_swap(Chain::Base, [WETH, USDC], WETH, USDC, None).unwrap_err();
+
+        assert!(
+            matches!(err, EncodingError::InvalidInput(message) if message.contains("user_data"))
+        );
     }
 
     #[test]
@@ -221,6 +226,10 @@ mod tests {
 
     #[test]
     fn test_refuses_other_chains() {
-        assert!(HanjiFallbackSwapEncoder::new(Bytes::zero(20), Chain::Ethereum, None).is_err());
+        let err = HanjiFallbackSwapEncoder::new(Bytes::zero(20), Chain::Ethereum, None)
+            .err()
+            .unwrap();
+
+        assert!(matches!(err, EncodingError::FatalError(message) if message.contains("Base")));
     }
 }

@@ -160,12 +160,17 @@ fn fallback_quote_gas(swap: &Swap) -> u64 {
     }
 }
 
-/// Whether the fallback router quotes the fallback before it picks a side. The signed-quote
-/// routers and `HanjiFallbackRouter` run their primary first, unquoted.
+/// Whether the fallback router quotes the fallback before it picks a side.
 fn quotes_fallback(protocol_system: &str) -> bool {
-    protocol_system.starts_with(FALLBACK_PREFIX) &&
-        protocol_system != HANJI_FALLBACK_PROTOCOL_SYSTEM &&
-        !SIGNED_QUOTE_FALLBACK_PROTOCOL_SYSTEMS.contains(&protocol_system)
+    protocol_system.starts_with(FALLBACK_PREFIX) && !runs_primary_first(protocol_system)
+}
+
+/// Whether the fallback router runs its primary first, unquoted, and the fallback only when the
+/// primary fails: the signed-quote routers and `HanjiFallbackRouter`, whose orderbook has no quote
+/// that takes an amount.
+fn runs_primary_first(protocol_system: &str) -> bool {
+    protocol_system == HANJI_FALLBACK_PROTOCOL_SYSTEM ||
+        SIGNED_QUOTE_FALLBACK_PROTOCOL_SYSTEMS.contains(&protocol_system)
 }
 
 /// Gas a Hanji swap through `HanjiFallbackRouter` costs beyond the orderbook fill, the transfers
@@ -731,7 +736,7 @@ mod tests {
 
         // user transfer (TransferFrom)         40_000  ← DEFAULT_TOKEN_TRANSFER_GAS
         // fallback router overhead             40_000  ← FALLBACK_ROUTER_OVERHEAD_GAS
-        // Hanji router work                    58_000  ← HANJI_FALLBACK_ROUTER_GAS
+        // TychoRouter work not itemised        58_000  ← HANJI_FALLBACK_ROUTER_GAS
         // pool gas                            100_000
         // fee output transfer                  60_000
         assert_eq!(gas, BigUint::from(298_000u64));
