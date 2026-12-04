@@ -141,6 +141,12 @@ async function main() {
         args.push(entrypoint);
     }
     if (kind === "hanji") {
+        if (!deployments["pamm:hanji"]) {
+            throw new Error(
+                `No pamm:hanji entry for network '${base}' in ` +
+                "executor_deployments.json: Hanji is not integrated there"
+            );
+        }
         const weth = deployments["native_wrapper"]?.args?.[0];
         if (!weth) {
             throw new Error(
