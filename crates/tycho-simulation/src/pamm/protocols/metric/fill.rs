@@ -8,8 +8,6 @@
 use num_bigint::BigUint;
 use num_traits::{One, Zero};
 
-use crate::book::sim;
-
 /// The side of the book an order walks: bids sell token0, asks buy it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum BookSide {
@@ -52,129 +50,6 @@ pub(super) fn exact_fill_inside_bin(
             .max(proportional_floor)
             .min(bin.output.clone()),
     )
-}
-
-/// The price of the next unit once `remaining` input is taken inside `bin`, in token1 per token0
-/// and human units: output per input on bids, input per output on asks.
-///
-/// The slope of the bin's curve where it is a positive number, otherwise the bin's average price.
-/// The average applies to a bin the walk does not price along a curve (no curve, or a curve that
-/// opens at a price of zero, as on an ask bin closing at twice its input), to a bid bin the fill
-/// has entered past `I - E` (see `bid_marginal_price`), and to a steep bid bin, where the walk's
-/// fill falls as its input grows and the slope turns negative.
-pub(super) fn price_inside_bin(
-    bin: Bin<'_>,
-    side: BookSide,
-    remaining: &BigUint,
-    decimals: (u32, u32),
-) -> f64 {
-    marginal_price_inside_bin(bin, side, remaining, decimals)
-        .filter(|price| price.is_finite() && *price > 0.0)
-        .unwrap_or_else(|| average_price(bin, side, decimals))
-}
-
-/// The bin's average price, in token1 per token0 and human units.
-pub(super) fn average_price(bin: Bin<'_>, side: BookSide, decimals: (u32, u32)) -> f64 {
-    let (input_decimals, output_decimals) = input_output_decimals(side, decimals);
-    let input = sim::to_human(bin.input, input_decimals);
-    let output = sim::to_human(bin.output, output_decimals);
-    match side {
-        BookSide::Bids => output / input,
-        BookSide::Asks => input / output,
-    }
-}
-
-/// The decimals of the token `side` takes in and of the token it pays out.
-fn input_output_decimals(side: BookSide, (decimals0, decimals1): (u32, u32)) -> (u32, u32) {
-    match side {
-        BookSide::Bids => (decimals0, decimals1),
-        BookSide::Asks => (decimals1, decimals0),
-    }
-}
-
-/// The slope of the bin's curve at `remaining` input, or `None` where the walk does not price the
-/// bin along its curve, or the bid walk pays the proportional share there.
-///
-/// On asks `exact_fill_inside_bin` solves `(I - E)·t + E·t² = in` for `t = x / O`, so the price
-/// is the slope `((I - E) + 2·E·t) / O`, which is `sqrt((I - E)² + 4·E·in) / O`.
-fn marginal_price_inside_bin(
-    bin: Bin<'_>,
-    side: BookSide,
-    remaining: &BigUint,
-    decimals: (u32, u32),
-) -> Option<f64> {
-    let extra = bin_extra_input(bin, side, decimals)?;
-    // `exact_fill_inside_bin` takes the proportional share where this is zero.
-    lowest_price(bin, side, &extra)?;
-    match side {
-        BookSide::Asks => {
-            let (input_decimals, output_decimals) = input_output_decimals(side, decimals);
-            let net = sim::to_human(&(bin.input - &extra), input_decimals);
-            let extra = sim::to_human(&extra, input_decimals);
-            let remaining = sim::to_human(remaining, input_decimals);
-            let bin_output = sim::to_human(bin.output, output_decimals);
-            Some((net * net + 4.0 * extra * remaining).sqrt() / bin_output)
-        }
-        BookSide::Bids => {
-            let decimals = input_output_decimals(side, decimals);
-            bid_marginal_price(bin, &extra, remaining, decimals)
-        }
-    }
-}
-
-/// The slope of the walk's bid fill at `remaining` input. The walk pays its guess
-/// `G = O·r / (I - E)` while the guess costs at most `r`, so the slope is `O / (I - E)`, and
-/// `G·r / C(G)` otherwise, so the slope is that expression's derivative.
-///
-/// On the continuous curve `C(G)` exceeds `r` for every positive `r`. The walk floors its guess,
-/// so the guess costs at most `r` for a dust fill, and at the bin's boundary, where `r` is zero
-/// and the slope is the bin's opening price.
-///
-/// `None` when the next raw unit of input takes the guess to the bin's whole output. The walk
-/// clamps the guess there, and for any `remaining` from `I - E` up to the bin's input it pays the
-/// proportional share `O·r/I`, the bin's average price. Metric's estimate does the same for an
-/// exact input on bids
-/// (<https://docs.metric.xyz/integrate/integrate-metric-liquidity/estimate-a-fill-from-depth>).
-/// The marginal price therefore changes at `r = I - E`: the slope just below it comes from the
-/// correction, and the slope from it on is `O / I`. A bin whose `I - E` is one raw unit is in
-/// this tail from its boundary on.
-fn bid_marginal_price(
-    bin: Bin<'_>,
-    extra: &BigUint,
-    remaining: &BigUint,
-    (input_decimals, output_decimals): (u32, u32),
-) -> Option<f64> {
-    let (next_guess, _) = bid_guess_and_cost(bin, extra, &(remaining + 1u8));
-    if next_guess == *bin.output {
-        return None;
-    }
-    let (guess, cost) = bid_guess_and_cost(bin, extra, remaining);
-    let net = sim::to_human(&(bin.input - extra), input_decimals);
-    let bin_output = sim::to_human(bin.output, output_decimals);
-    let opening_slope = bin_output / net;
-    if cost <= *remaining {
-        return Some(opening_slope);
-    }
-    let remaining = sim::to_human(remaining, input_decimals);
-    let guess = sim::to_human(&guess, output_decimals);
-    let cost = sim::to_human(&cost, input_decimals);
-    let extra = sim::to_human(extra, input_decimals);
-    let cost_slope = bid_input_slope(net, extra, bin_output, guess);
-    Some(
-        (opening_slope * remaining + guess) / cost -
-            remaining * guess * cost_slope * opening_slope / (cost * cost),
-    )
-}
-
-/// The derivative in `taken` of the input the pool charges for `taken` output of the bin on bids,
-/// the continuous form of `bid_input_for_output`, in human units. `net` is `I - E`.
-fn bid_input_slope(net: f64, extra: f64, bin_output: f64, taken: f64) -> f64 {
-    // `(I + E)·O`, the scale `bid_input_for_output` measures `taken` against.
-    let scale = (net + 2.0 * extra) * bin_output;
-    let numerator =
-        scale * scale - 2.0 * extra * scale * taken + 2.0 * extra * extra * taken * taken;
-    let denominator = scale - 2.0 * extra * taken;
-    net * numerator / (bin_output * denominator * denominator)
 }
 
 /// `E`: what the whole bin would cost at its closing price, minus what it costs, the bin's
@@ -242,20 +117,13 @@ fn output_for_input_on_asks(bin: Bin<'_>, extra: &BigUint, remaining: &BigUint) 
 /// Exact input on bids: fills at the opening price, then corrects once against the cost the pool
 /// charges for that output, as the pool does.
 fn output_for_input_on_bids(bin: Bin<'_>, extra: &BigUint, remaining: &BigUint) -> BigUint {
-    let (guess, cost) = bid_guess_and_cost(bin, extra, remaining);
+    let guess = ((bin.output * remaining) / (bin.input - extra)).min(bin.output.clone());
+    let cost = bid_input_for_output(bin, extra, &guess);
     if cost <= *remaining {
         guess
     } else {
         guess * remaining / cost
     }
-}
-
-/// The walk's first fill on bids: the output `remaining` buys at the bin's opening price, at most
-/// the bin's output, and the input the pool charges for that output.
-fn bid_guess_and_cost(bin: Bin<'_>, extra: &BigUint, remaining: &BigUint) -> (BigUint, BigUint) {
-    let guess = ((bin.output * remaining) / (bin.input - extra)).min(bin.output.clone());
-    let cost = bid_input_for_output(bin, extra, &guess);
-    (guess, cost)
 }
 
 /// The input the pool charges for `output` of the bin on bids, rounded up.
@@ -313,33 +181,5 @@ mod tests {
         let bin = Bin { input: &input, output: &output, price: &flat };
 
         assert_eq!(exact_fill_inside_bin(bin, BookSide::Asks, &fixed(47_500), (0, 0)), None);
-    }
-
-    /// An ask bin closing at exactly twice its input has `E = I`, so its curve opens at a price of
-    /// zero and the walk charges it pro rata. Inside it the next unit is priced at the bin's
-    /// average, at its boundary and past it.
-    #[rstest::rstest]
-    #[case::at_the_boundary(0)]
-    #[case::inside(50_000)]
-    fn ask_bin_opening_at_zero_is_priced_at_its_average(#[case] remaining: u128) {
-        let input = fixed(100_000);
-        let output = fixed(100_000);
-        let closing = fixed(2) << 64usize;
-        let bin = Bin { input: &input, output: &output, price: &closing };
-
-        assert_eq!(price_inside_bin(bin, BookSide::Asks, &fixed(remaining), (0, 0)), 1.0);
-    }
-
-    /// A bid bin whose `I - E` is one raw unit: the walk's guess reaches the bin's whole output
-    /// from the first unit of input, so even at the bin's boundary the next unit is priced at the
-    /// bin's average, not at the opening price `O / 1`.
-    #[test]
-    fn bid_bin_one_unit_short_of_twice_its_input_is_priced_at_its_average() {
-        let input = fixed(100_000);
-        let output = fixed(199_999);
-        let closing = BigUint::one() << 64usize;
-        let bin = Bin { input: &input, output: &output, price: &closing };
-
-        assert_eq!(price_inside_bin(bin, BookSide::Bids, &BigUint::ZERO, (0, 0)), 1.99999);
     }
 }
