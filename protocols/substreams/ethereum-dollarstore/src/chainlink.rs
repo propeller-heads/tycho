@@ -11,13 +11,14 @@
 //! with no `aggregator()` is not followed, and its asset is refused: a bare aggregator may be
 //! access controlled, readable by this package's calls but not by the store.
 //!
-//! `eth_call`, batched, reads what no event carries: the source, and the round as it stands. It
-//! runs when a listing names the feed (so a round from before the package's start block is seen),
-//! when the feed writes storage (`confirmAggregator` moves a proxy to a new aggregator and phase),
-//! and when the source writes storage in a transaction without an `AnswerUpdated` this module can
-//! read (an aggregator that records rounds some other way, reconfigures, or emits a round out of
-//! range). An OCR aggregator's `transmit` both writes and emits, so a feed in steady state is
-//! followed from its events alone.
+//! `eth_call`, batched, reads what no event carries: the source, and the round as it stands at the
+//! end of the block, so a package needs at most one read per feed and block. It runs when a
+//! listing names the feed (so a round from before the package's start block is seen), when the
+//! feed writes storage (`confirmAggregator` moves a proxy to a new aggregator and phase), and when
+//! the source writes storage in a transaction without an `AnswerUpdated` this module can read (an
+//! aggregator that records rounds some other way, reconfigures, or emits a round out of range). An
+//! OCR aggregator's `transmit` both writes and emits, so a feed in steady state is followed from
+//! its events alone.
 use substreams::scalar::BigInt;
 use substreams_ethereum::{
     pb::eth::{

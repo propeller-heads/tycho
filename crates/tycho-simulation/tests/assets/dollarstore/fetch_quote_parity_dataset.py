@@ -235,13 +235,14 @@ def quote(chain: Chain, offer: str, want: str, amount: int) -> int:
 
 def refused(attrs: dict, i: int) -> bool:
     """Whether the store's own state refuses offering token `i` of a pair: `classifyRoute` (a token
-    unlisted, the spoke paused, a spoke offered while it winds down) or `canInflow`'s storage gates
+    unlisted, both tokens spokes, the spoke paused, a spoke offered while it winds down) or `canInflow`'s storage gates
     (the offered token's deposits or pool paused). Feed gates depend on time and are left out.
     Tycho's pause model marks a pair `paused` only while both of its directions are refused."""
     spoke_paused = attrs.get("spoke_paused", 0)
     pool = attrs[f"t{i}_pool_id"]
     return bool(
         not (attrs["t0_listed"] and attrs["t1_listed"])
+        or (attrs["t0_pool_id"] and attrs["t1_pool_id"])
         or spoke_paused
         or (pool and attrs.get("spoke_status") == 1)
         or attrs[f"t{i}_deposit_paused"]

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::Result;
 use itertools::Itertools;
@@ -43,11 +43,14 @@ fn map_protocol_changes(
         }
     }
 
-    // State and balances: re-derive every pair before and after each transaction that can change
-    // it, and emit the difference. A pair created in the transaction starts from no attributes and
-    // no balances.
-    // Storage writes of the store or a feed proxy, a log of a feed's aggregator (its rounds), or a
-    // listing can change a pair.
+    // State and balances: re-derive every pair after each transaction that can change it, and emit
+    // the difference from the pair before it. A pair created in the transaction starts from no
+    // attributes and no balances.
+    // Storage writes of the store, a feed proxy or its aggregator, a log of a feed's aggregator
+    // (its rounds), a listing or a pair's creation can change a pair, and every store this module
+    // reads is written only in such a transaction. So a pair's state before a transaction is its
+    // state after the previous one that changed anything, kept in `last`; only the first is
+    // derived at its begin ordinal.
     let followed = followed_feeds(assets.get_last(ASSETS_KEY));
     let mut written: HashSet<Vec<u8>> = HashSet::from([dollar_store.clone()]);
     let mut aggregators: HashSet<Vec<u8>> = HashSet::new();
@@ -61,36 +64,44 @@ fn map_protocol_changes(
         }
     }
     let listed = new_feeds(&block, dollar_store);
+    let mut last: HashMap<[Vec<u8>; 2], BTreeMap<String, Vec<u8>>> = HashMap::new();
     for tx in block.transactions() {
-        let writes = tx
-            .calls
-            .iter()
-            .filter(|call| !call.state_reverted)
+        let calls = || {
+            tx.calls
+                .iter()
+                .filter(|call| !call.state_reverted)
+        };
+        let changes_state = calls()
             .flat_map(|call| call.storage_changes.iter())
-            .any(|change| written.contains(&change.address));
-        let rounds_change = tx
-            .logs_with_calls()
-            .any(|(log, _)| aggregators.contains(&log.address));
-        let lists = listed
-            .values()
-            .any(|ord| (tx.begin_ordinal..=tx.end_ordinal).contains(ord));
-        if !writes && !rounds_change && !lists && !created_in.contains_key(&(tx.index as u64)) {
+            .any(|change| written.contains(&change.address)) ||
+            listed
+                .values()
+                .any(|ord| (tx.begin_ordinal..=tx.end_ordinal).contains(ord)) ||
+            created_in.contains_key(&(tx.index as u64)) ||
+            calls()
+                .flat_map(|call| call.logs.iter())
+                .any(|log| aggregators.contains(&log.address));
+        if !changes_state {
             continue;
         }
         let at = |ordinal| StateAt { slots: &slot_store, rounds: &rounds, ordinal };
-        let (before_state, after_state) = (at(tx.begin_ordinal), at(tx.end_ordinal));
-        let before_pairs = pairs(&parse_assets(assets.get_at(tx.begin_ordinal, ASSETS_KEY)));
-        let after_pairs = pairs(&parse_assets(assets.get_at(tx.end_ordinal, ASSETS_KEY)));
+        let after_state = at(tx.end_ordinal);
+        let before_pairs = pairs(assets.get_at(tx.begin_ordinal, ASSETS_KEY));
+        let after_pairs = pairs(assets.get_at(tx.end_ordinal, ASSETS_KEY));
         let builder = changes
             .entry(tx.index as u64)
             .or_insert_with(|| TransactionChangesBuilder::new(&Transaction::from(tx)));
-        for tokens in &after_pairs {
-            let before = before_pairs
-                .contains(tokens)
-                .then(|| pair_attributes(&before_state, tokens, &config.reviewed_implementations));
-            let after = pair_attributes(&after_state, tokens, &config.reviewed_implementations);
+        for tokens in after_pairs {
+            let before = before_pairs.contains(&tokens).then(|| {
+                last.remove(&tokens).unwrap_or_else(|| {
+                    let before_state = at(tx.begin_ordinal);
+                    pair_attributes(&before_state, &tokens, &config.reviewed_implementations)
+                })
+            });
+            let after = pair_attributes(&after_state, &tokens, &config.reviewed_implementations);
             let component_id = pair_id(dollar_store, &tokens[0], &tokens[1]);
-            emit_pair_changes(builder, &component_id, tokens, before.as_ref(), &after);
+            emit_pair_changes(builder, &component_id, &tokens, before.as_ref(), &after);
+            last.insert(tokens, after);
         }
     }
 

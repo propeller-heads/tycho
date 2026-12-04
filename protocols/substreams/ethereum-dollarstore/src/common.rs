@@ -73,7 +73,7 @@ pub(crate) enum PoolKind {
     Spoke,
 }
 
-/// A listed asset, the kind of pool it was first listed in, and its current price feed.
+/// A listed asset, the kind of pool it was last listed in, and its current price feed.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Asset {
     pub(crate) address: Vec<u8>,
@@ -150,25 +150,26 @@ fn entries(entries: Option<Vec<String>>) -> impl Iterator<Item = AssetEntry> {
         .map(|entry| AssetEntry::decode(&entry))
 }
 
-/// Every asset ever listed, each once, in order of first listing, with the pool kind of its first
-/// listing and its latest feed.
-pub(crate) fn parse_assets(stored: Option<Vec<String>>) -> Vec<Asset> {
-    let mut assets: Vec<Asset> = vec![];
-    for entry in entries(stored) {
-        match assets
-            .iter_mut()
-            .find(|a| a.address == entry.asset)
-        {
-            Some(asset) => asset.feed = entry.feed,
-            // A feed change is only accepted for a listed asset, so it never comes first.
-            None => assets.push(Asset {
-                address: entry.asset,
-                kind: entry.kind.unwrap_or(PoolKind::Spoke),
-                feed: entry.feed,
-            }),
+/// Applies one `store_assets` entry: a listing sets the asset's kind and feed, a feed change its
+/// feed.
+fn apply(assets: &mut Vec<Asset>, entry: AssetEntry) {
+    match assets
+        .iter_mut()
+        .find(|a| a.address == entry.asset)
+    {
+        Some(asset) => {
+            asset.feed = entry.feed;
+            if let Some(kind) = entry.kind {
+                asset.kind = kind;
+            }
         }
+        // A feed change is only accepted for a listed asset, so it never comes first.
+        None => assets.push(Asset {
+            address: entry.asset,
+            kind: entry.kind.unwrap_or(PoolKind::Spoke),
+            feed: entry.feed,
+        }),
     }
-    assets
 }
 
 /// Every feed an asset has ever had, so a feed replaced and later restored is still current.
@@ -196,17 +197,54 @@ pub(crate) fn partners<'a>(
     })
 }
 
-/// Every pair the listings so far created, as sorted token pairs.
-pub(crate) fn pairs(assets: &[Asset]) -> Vec<[Vec<u8>; 2]> {
-    let mut out = vec![];
-    for (i, asset) in assets.iter().enumerate() {
-        for other in partners(asset, &assets[..i]) {
-            let mut tokens = [asset.address.clone(), other.address.clone()];
-            tokens.sort();
-            out.push(tokens);
+/// Every pair the listings so far created, as sorted token pairs, each once, in order of creation.
+/// A listing pairs the asset, in the kind of pool it is listed in, with each asset listed before
+/// it that it forms a one-leg pair with. An asset listed again in another kind gains the pairs of
+/// the new kind and keeps those of the old: Tycho cannot delete a component, and a pair that no
+/// longer routes is paused (`pair_state::pair_attributes`).
+pub(crate) fn pairs(stored: Option<Vec<String>>) -> Vec<[Vec<u8>; 2]> {
+    let mut assets: Vec<Asset> = vec![];
+    let mut out: Vec<[Vec<u8>; 2]> = vec![];
+    for entry in entries(stored) {
+        if let Some(kind) = entry.kind {
+            let listed = Asset { address: entry.asset.clone(), kind, feed: entry.feed.clone() };
+            for other in partners(&listed, &assets) {
+                let mut tokens = [listed.address.clone(), other.address.clone()];
+                tokens.sort();
+                if !out.contains(&tokens) {
+                    out.push(tokens);
+                }
+            }
         }
+        apply(&mut assets, entry);
     }
     out
+}
+
+/// The round to set for each `(feed, ordinal)`, as `(ordinal, feed, round)`, calling `round_of` at
+/// most once per feed: a read returns the round at the end of the block, so every ordinal of a
+/// feed gets the same one.
+pub(crate) fn read_once(
+    reads: Vec<(Vec<u8>, u64)>,
+    mut round_of: impl FnMut(&[u8]) -> Vec<u8>,
+) -> Vec<(u64, Vec<u8>, Vec<u8>)> {
+    let mut rounds: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+    reads
+        .into_iter()
+        .map(|(feed, ordinal)| {
+            let round = rounds
+                .entry(feed.clone())
+                .or_insert_with(|| round_of(&feed))
+                .clone();
+            (ordinal, feed, round)
+        })
+        .collect()
+}
+
+/// The `store_feed_sources` key of the round its read of `feed` returned, which
+/// `store_feed_rounds` reuses so that a feed is read at most once per block.
+pub(crate) fn feed_read_key(feed: &[u8]) -> String {
+    format!("read:{}", hex::encode(feed))
 }
 
 pub(crate) fn new_feeds(block: &eth::Block, dollar_store: &[u8]) -> HashMap<Vec<u8>, u64> {

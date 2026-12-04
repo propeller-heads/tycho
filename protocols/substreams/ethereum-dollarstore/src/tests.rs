@@ -47,7 +47,7 @@ fn pair_id_matches_chain() {
 }
 
 #[test]
-fn parse_assets_keeps_first_kind_and_latest_feed() {
+fn every_feed_an_asset_had_is_followed() {
     let old_feed = "1111111111111111111111111111111111111111";
     let entries = vec![
         format!("{USDC}:h:{USDG_FEED}"),
@@ -55,12 +55,9 @@ fn parse_assets_keeps_first_kind_and_latest_feed() {
         format!("{USDG}:h:{old_feed}"),
         format!("{USDG}:f:{USDG_FEED}"),
     ];
-    assert_eq!(
-        parse_assets(Some(entries.clone())),
-        vec![asset(USDC, PoolKind::Hub), asset(USDG, PoolKind::Spoke)]
-    );
     assert_eq!(followed_feeds(Some(entries)), vec![addr(USDG_FEED), addr(old_feed)]);
-    assert!(parse_assets(None).is_empty());
+    assert!(followed_feeds(None).is_empty());
+    assert!(pairs(None).is_empty());
 }
 
 #[test]
@@ -78,7 +75,65 @@ fn pairs_exclude_spoke_to_spoke() {
     };
     assert_eq!(of(0), vec![USDS, USDG, PYUSD]);
     assert_eq!(of(2), vec![USDC, USDS]);
-    assert_eq!(pairs(&assets).len(), 5);
+    let listings = vec![
+        format!("{USDC}:h:{USDG_FEED}"),
+        format!("{USDS}:h:{USDG_FEED}"),
+        format!("{USDG}:s:{USDG_FEED}"),
+        format!("{PYUSD}:s:{USDG_FEED}"),
+    ];
+    assert_eq!(pairs(Some(listings)).len(), 5);
+}
+
+/// Sorted token pair.
+fn pair_of(a: &str, b: &str) -> [Vec<u8>; 2] {
+    let mut tokens = [addr(a), addr(b)];
+    tokens.sort();
+    tokens
+}
+
+#[test]
+fn a_relisting_in_another_kind_adds_its_pairs_and_keeps_the_old_ones() {
+    let listed = |entries: &[String]| pairs(Some(entries.to_vec()));
+    let mut entries = vec![
+        format!("{USDC}:h:{USDG_FEED}"),
+        format!("{USDG}:s:{USDG_FEED}"),
+        format!("{PYUSD}:s:{USDG_FEED}"),
+    ];
+    assert_eq!(listed(&entries), vec![pair_of(USDG, USDC), pair_of(PYUSD, USDC)]);
+    // USDG removed and listed again as a hub: it gains a pair with the PYUSD spoke.
+    entries.push(format!("{USDG}:h:{USDG_FEED}"));
+    assert_eq!(
+        listed(&entries),
+        vec![pair_of(USDG, USDC), pair_of(PYUSD, USDC), pair_of(USDG, PYUSD)]
+    );
+    // Back to a spoke: no pair is created or lost; USDG/PYUSD stays, now spoke to spoke.
+    entries.push(format!("{USDG}:s:{USDG_FEED}"));
+    assert_eq!(listed(&entries).len(), 3);
+    // A hub listed later pairs with every asset, whatever kinds they had before.
+    entries.push(format!("{USDS}:h:{USDG_FEED}"));
+    assert_eq!(listed(&entries).len(), 6);
+    // Listing again in the same kind creates nothing.
+    entries.push(format!("{USDS}:h:{USDG_FEED}"));
+    assert_eq!(listed(&entries).len(), 6);
+}
+
+#[test]
+fn a_spoke_to_spoke_pair_is_paused() {
+    // Two listed spokes, as a hub relisted as a spoke leaves its pairs with other spokes.
+    let spoke = |pool: u16| {
+        let mut config0 = [0u8; 32];
+        config0[0] = 1; // listed
+        config0[30..32].copy_from_slice(&pool.to_be_bytes());
+        config0
+    };
+    let mut slots = HashMap::new();
+    slots.insert(slots::IMPLEMENTATION, slots::address_word(&addr(REVIEWED)));
+    slots.insert(slots::asset_config(&addr(USDG)), spoke(1));
+    slots.insert(slots::asset_config(&addr(PYUSD)), spoke(2));
+    let state = Recorded { slots, rounds: HashMap::new() };
+    let mut tokens = [addr(USDG), addr(PYUSD)];
+    tokens.sort();
+    assert!(pair_attributes(&state, &tokens, &[addr(REVIEWED)]).contains_key("paused"));
 }
 
 fn asset_listed_log(emitter: &str, pool_id: u8) -> eth::Log {
@@ -736,21 +791,20 @@ fn a_feed_is_read_at_its_last_listing_or_write() {
 fn listings_in_one_transaction_share_its_components_entry() {
     use crate::modules::map_components::listing_components;
     // `asset_listed_log` lists USDG; list it as a spoke against two hubs already listed.
-    let hubs = vec![asset(USDC, PoolKind::Hub), asset(USDS, PoolKind::Hub)];
+    let hubs = vec![format!("{USDC}:h:{USDG_FEED}"), format!("{USDS}:h:{USDG_FEED}")];
     let listing = |ordinal| with_ordinal(asset_listed_log(STORE, 1), ordinal);
     let one_tx = eth::Block {
         transaction_traces: vec![tx_at(0, vec![listing(1), listing(2)], USDC, &[])],
         ..Default::default()
     };
-    // The second listing of the same asset sees it listed and creates nothing.
-    let assets_before = |ordinal: u64| {
-        let mut assets = hubs.clone();
-        if ordinal > 1 {
-            assets.push(asset(USDG, PoolKind::Spoke));
-        }
-        assets
+    // store_assets has the listing at its log's ordinal. The second listing of the same asset in
+    // the same kind creates nothing.
+    let stored_at = |ordinal: u64| {
+        let mut entries = hubs.clone();
+        entries.extend((1..=ordinal.min(2)).map(|_| format!("{USDG}:s:{USDG_FEED}")));
+        Some(entries)
     };
-    let components = listing_components(&one_tx, &addr(STORE), assets_before);
+    let components = listing_components(&one_tx, &addr(STORE), stored_at);
     assert_eq!(components.len(), 1);
     assert_eq!(components[0].components.len(), 2);
     let ids: Vec<_> = components[0]
@@ -775,7 +829,18 @@ fn listings_in_one_transaction_share_its_components_entry() {
         ],
         ..Default::default()
     };
-    let components = listing_components(&two_txs, &addr(STORE), |_| hubs.clone());
+    let stored_at = |ordinal: u64| {
+        let mut entries = hubs.clone();
+        // USDG listed as a spoke at 1, a PYUSD spoke at 4 (no log in this block), USDG relisted
+        // as a hub at 5.
+        for (at, entry) in [(1, USDG_SPOKE), (4, PYUSD_SPOKE), (5, USDG_HUB)] {
+            if ordinal >= at {
+                entries.push(entry.replace("{feed}", USDG_FEED));
+            }
+        }
+        Some(entries)
+    };
+    let components = listing_components(&two_txs, &addr(STORE), stored_at);
     assert_eq!(components.len(), 2);
     assert_eq!(
         components
@@ -784,7 +849,19 @@ fn listings_in_one_transaction_share_its_components_entry() {
             .collect::<Vec<_>>(),
         vec![0, 1]
     );
+    // The relisting as a hub adds the one pair it lacked, with the PYUSD spoke.
+    assert_eq!(components[0].components.len(), 2);
+    let relisted: Vec<_> = components[1]
+        .components
+        .iter()
+        .map(|c| c.id.clone())
+        .collect();
+    assert_eq!(relisted, vec![pair_id(&addr(STORE), &addr(USDG), &addr(PYUSD))]);
 }
+
+const USDG_SPOKE: &str = "e343167631d89b6ffc58b88d6b7fb0228795491d:s:{feed}";
+const USDG_HUB: &str = "e343167631d89b6ffc58b88d6b7fb0228795491d:h:{feed}";
+const PYUSD_SPOKE: &str = "6c3ea9036406852006290770bedfcaba0e23a0e8:s:{feed}";
 
 #[test]
 fn a_new_pair_emits_both_balances_and_an_existing_one_what_changed() {
@@ -820,4 +897,23 @@ fn a_new_pair_emits_both_balances_and_an_existing_one_what_changed() {
     assert_eq!(moved.balance_changes[0].token, addr(USDC));
     assert_eq!(moved.balance_changes[0].balance, vec![12]);
     assert_eq!(moved.entity_changes[0].attributes.len(), 1);
+}
+
+#[test]
+fn each_feed_is_read_once_per_block() {
+    let (a, b) = (addr(USDG_FEED), addr(USDC));
+    let mut calls = vec![];
+    let sets = read_once(vec![(a.clone(), 3), (b.clone(), 4), (a.clone(), 9)], |feed| {
+        calls.push(feed.to_vec());
+        feed[..1].to_vec()
+    });
+    assert_eq!(calls, vec![a.clone(), b.clone()]);
+    assert_eq!(
+        sets,
+        vec![
+            (3, a.clone(), a[..1].to_vec()),
+            (4, b.clone(), b[..1].to_vec()),
+            (9, a.clone(), a[..1].to_vec())
+        ]
+    );
 }

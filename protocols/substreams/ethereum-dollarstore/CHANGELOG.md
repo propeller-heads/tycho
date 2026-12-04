@@ -5,7 +5,8 @@
 ### Added
 
 - Index DollarStore on Ethereum as the native protocol `dollarstore`: one component per hub-hub
-  and hub-spoke pair, created when the pair's second asset is listed. The proxy's storage is
+  and hub-spoke pair, created by the listing that first pairs its assets, a relisting in another
+  kind of pool included. The proxy's storage is
   decoded into the attributes the native simulation quotes from, each asset's Chainlink round
   follows its aggregator's `AnswerUpdated` events, and each pair's balances are what it can pay
   out, derived from the same state, including the reserve a waiting same-direction queue keeps

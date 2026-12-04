@@ -13,8 +13,9 @@ Assets sit in the hub pool (pool 0) or in spoke pools (one asset each). `getSwap
 - id: `keccak256(store ++ token0 ++ token1)` with `token0 < token1`.
 - tokens: the two assets, sorted.
 - static attribute `balance_owner`: the store, whose views the balance lens reads.
-- created by the `AssetListed` event of the pair's second asset. An asset listed again (after its
-  spoke pool is removed) creates nothing new.
+- created by the `AssetListed` event that first pairs its two assets. An asset listed again (after
+  its spoke pool is removed) in another kind of pool creates the pairs that kind adds; its earlier
+  pairs stay, paused while they cannot trade, since Tycho cannot delete a component.
 
 ## What is indexed
 
@@ -23,13 +24,13 @@ Every module starts at the proxy's creation block, 26294489.
 | Data | Source |
 |---|---|
 | Pair state (attributes below) | the proxy's storage writes, every slot, kept in `store_slots` and decoded per pair (`src/slots.rs`) |
-| Price feed rounds | the `AnswerUpdated` events of the feed's aggregator (a feed with no `aggregator()` is refused; see Known limitations); a batched `eth_call` of `aggregator()`, `latestRoundData()` and `decimals()` when a listing names the feed, when the feed writes storage (a proxy changing aggregator), and when the aggregator writes storage without emitting a round (`src/chainlink.rs`) |
+| Price feed rounds | the `AnswerUpdated` events of the feed's aggregator (a feed with no `aggregator()` is refused; see Known limitations); a batched `eth_call` of `aggregator()`, `latestRoundData()` and `decimals()` when a listing names the feed, when the feed writes storage (a proxy changing aggregator), and when the aggregator writes storage without emitting a round, at most once per feed and block (`src/chainlink.rs`) |
 | Component balances | what the pair can pay out in each token, derived from the same storage as the attributes (`src/pair_state.rs`); see Balances below |
 
-Each transaction that writes the proxy's storage, writes a followed feed proxy's storage, or logs
-from a feed's aggregator re-derives every pair before and after it and emits the attributes and
-balances that changed. The store's state comes from storage writes rather than events, so no writer of it is
-missed.
+Each transaction that writes the storage of the proxy, a followed feed proxy or its aggregator,
+logs from a feed's aggregator, lists an asset or creates a pair re-derives every pair after it and
+emits the attributes and balances that changed since the pair was last derived. The store's state
+comes from storage writes rather than events, so no writer of it is missed.
 
 Attributes, as the simulation reads them (`t0`/`t1` are the sorted tokens; `q01` is the line
 offering token 0 for token 1, `q10` the reverse; values are big-endian integers):
@@ -165,8 +166,6 @@ and `DollarStoreBalances.t.sol` check these numbers against the recorded and the
 - The package reads feeds as an outside caller. A feed's access list is not followed: if a feed
   stops serving the store (an access change) while it still answers outside callers and keeps
   emitting rounds, the package keeps quoting the asset while the store refuses it.
-- An asset listed first as a spoke and later relisted as a hub gets no new pairs with the other
-  spokes.
 - A removed spoke's asset stays in the package's asset list, so a hub asset listed later gets a pair
-  with it. That pair refuses to trade until the asset is relisted, and then trades with no new
+  with it. That pair is paused until the asset is listed again, and then trades with no new
   component.

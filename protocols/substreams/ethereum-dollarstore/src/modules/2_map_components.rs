@@ -1,5 +1,4 @@
 use anyhow::Result;
-use itertools::Itertools;
 use substreams::{prelude::*, store::StoreGetArray};
 use substreams_ethereum::pb::eth::v2::{self as eth};
 use tycho_substreams::prelude::*;
@@ -13,37 +12,31 @@ fn map_components(
     assets: StoreGetArray<String>,
 ) -> Result<BlockTransactionProtocolComponents> {
     let config = config(&params)?;
-    // store_assets writes a listing at its log's ordinal, so read just before it.
     let tx_components = listing_components(&block, &config.dollar_store, |ordinal| {
-        parse_assets(assets.get_at(ordinal - 1, ASSETS_KEY))
+        assets.get_at(ordinal, ASSETS_KEY)
     });
     Ok(BlockTransactionProtocolComponents { tx_components })
 }
 
-/// The components each `AssetListed` of the block creates, grouped by transaction: one pair with
-/// each partner listed before it. `assets_before` gives the listed assets just before an ordinal.
+/// The components each `AssetListed` of the block creates, grouped by transaction: the pairs the
+/// listing adds to `pairs`, those no earlier listing created. `stored_at` gives the `store_assets`
+/// entries at an ordinal; a listing is written at its log's ordinal.
 pub(crate) fn listing_components(
     block: &eth::Block,
     dollar_store: &[u8],
-    assets_before: impl Fn(u64) -> Vec<Asset>,
+    stored_at: impl Fn(u64) -> Option<Vec<String>>,
 ) -> Vec<TransactionProtocolComponents> {
     let mut tx_components: Vec<TransactionProtocolComponents> = vec![];
     for log in block.logs() {
-        let Some((asset, _)) = asset_listed(log.log, dollar_store) else { continue };
-        let before = assets_before(log.ordinal());
-        if before
-            .iter()
-            .any(|a| a.address == asset.address)
-        {
+        if asset_listed(log.log, dollar_store).is_none() {
             continue;
         }
-        let components = partners(&asset, &before)
-            .map(|other| {
-                let tokens = [&asset.address, &other.address]
-                    .into_iter()
-                    .sorted()
-                    .collect::<Vec<_>>();
-                ProtocolComponent::new(&pair_id(dollar_store, &asset.address, &other.address))
+        let before = pairs(stored_at(log.ordinal() - 1));
+        let components = pairs(stored_at(log.ordinal()))
+            .into_iter()
+            .filter(|tokens| !before.contains(tokens))
+            .map(|tokens| {
+                ProtocolComponent::new(&pair_id(dollar_store, &tokens[0], &tokens[1]))
                     .with_tokens(&tokens)
                     // The store: the balance lens reads the pair's reserves and queues from it.
                     .with_attributes(&[("balance_owner", dollar_store)])
