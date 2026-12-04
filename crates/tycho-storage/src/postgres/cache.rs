@@ -2447,6 +2447,88 @@ mod test_serial_db {
         .await;
     }
 
+    /// Stores `addresses` as tokens of quality 100 and returns a gateway with no instance.
+    async fn setup_token_gateway(
+        connection_pool: &Pool<AsyncPgConnection>,
+        addresses: &[&str],
+    ) -> CachedGateway {
+        let mut connection = connection_pool
+            .get()
+            .await
+            .expect("Failed to get a connection from the pool");
+        db_fixtures::insert_chain(&mut connection, "ethereum").await;
+        for address in addresses {
+            db_fixtures::insert_token(&mut connection, address, "TKN", 18, Some(100)).await;
+        }
+        let gateway = Arc::new(PostgresGatewayNew::from_connection(&mut connection).await);
+        let (tx, _rx) = mpsc::channel(1);
+        CachedGateway::new(tx, connection_pool.clone(), gateway)
+    }
+
+    async fn stored_quality(conn: &mut AsyncPgConnection, address: &Bytes) -> i32 {
+        schema::token::table
+            .filter(schema::token::address.eq(address))
+            .select(schema::token::quality)
+            .first(conn)
+            .await
+            .expect("reading the token failed")
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_update_tokens_writes_without_an_instance() {
+        run_against_db(|connection_pool| async move {
+            let address = "0000000000000000000000000000000000000000";
+            let cached_gw = setup_token_gateway(&connection_pool, &[address]).await;
+            let address = Bytes::from_str(address).expect("valid address");
+
+            cached_gw
+                .update_tokens(&[Token::new(
+                    &address,
+                    "TKN",
+                    18,
+                    0,
+                    &[Some(21_000)],
+                    Chain::Ethereum,
+                    51,
+                )])
+                .await
+                .expect("Updating tokens ok");
+
+            let mut connection = connection_pool
+                .get()
+                .await
+                .expect("Failed to get a connection from the pool");
+            assert_eq!(stored_quality(&mut connection, &address).await, 51);
+        })
+        .await;
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_failed_token_update_writes_nothing() {
+        run_against_db(|connection_pool| async move {
+            let first = "0000000000000000000000000000000000000001";
+            let second = "0000000000000000000000000000000000000002";
+            let cached_gw = setup_token_gateway(&connection_pool, &[first, second]).await;
+            let first = Bytes::from_str(first).expect("valid address");
+            let second = Bytes::from_str(second).expect("valid address");
+            let valid = Token::new(&first, "TKN", 18, 0, &[], Chain::Ethereum, 51);
+            // A tax that does not fit the column fails after the first token is updated.
+            let invalid = Token::new(&second, "TKN", 18, u64::MAX, &[], Chain::Ethereum, 51);
+
+            let res = cached_gw
+                .update_tokens(&[valid, invalid])
+                .await;
+
+            assert!(matches!(res, Err(StorageError::DecodeError(_))), "{res:?}");
+            let mut connection = connection_pool
+                .get()
+                .await
+                .expect("Failed to get a connection from the pool");
+            assert_eq!(stored_quality(&mut connection, &first).await, 100);
+        })
+        .await;
+    }
+
     #[test_log::test(tokio::test)]
     async fn test_instance_batch_with_unsupported_op_writes_nothing() {
         run_against_db(|connection_pool| async move {

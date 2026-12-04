@@ -133,9 +133,9 @@ mod tests {
         Token::new(&address(), symbol, 18, 10, &[Some(30_000)], Chain::Ethereum, 100)
     }
 
-    async fn stored(conn: &mut AsyncPgConnection) -> Vec<orm::Token> {
+    async fn stored_at(conn: &mut AsyncPgConnection, address: &Bytes) -> Vec<orm::Token> {
         token::table
-            .filter(token::address.eq(address()))
+            .filter(token::address.eq(address))
             .select(orm::Token::as_select())
             .load(conn)
             .await
@@ -151,7 +151,7 @@ mod tests {
             .await
             .unwrap();
 
-        let stored = stored(&mut conn).await;
+        let stored = stored_at(&mut conn, &address()).await;
         assert_eq!(stored.len(), 1);
         let row = &stored[0];
         assert_eq!(
@@ -173,7 +173,7 @@ mod tests {
             .await
             .unwrap();
 
-        let stored = stored(&mut conn).await;
+        let stored = stored_at(&mut conn, &address()).await;
         assert_eq!(stored.len(), 1);
         assert_eq!(stored[0].symbol, "OLD");
     }
@@ -187,7 +187,7 @@ mod tests {
             .await
             .unwrap();
 
-        let stored = stored(&mut conn).await;
+        let stored = stored_at(&mut conn, &address()).await;
         assert_eq!(stored.len(), 1);
         assert_eq!(stored[0].symbol, "A");
     }
@@ -202,6 +202,110 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(stored(&mut conn).await[0].symbol, "a".repeat(254));
+        assert_eq!(stored_at(&mut conn, &address()).await[0].symbol, "a".repeat(254));
+    }
+
+    fn other_address() -> Bytes {
+        Bytes::from("0x00000000000000000000000000000000000000b2")
+    }
+
+    #[tokio::test]
+    async fn test_update_sets_the_fields_of_the_stored_token() {
+        let (mut conn, gateway) = setup().await;
+        gateway
+            .insert_tokens(&[new_token("OLD")], &mut conn)
+            .await
+            .unwrap();
+        let updated =
+            Token::new(&address(), "NEW", 6, 25, &[Some(40_000), None], Chain::Ethereum, 5);
+
+        gateway
+            .update_tokens(&[updated], &mut conn)
+            .await
+            .unwrap();
+
+        let stored = stored_at(&mut conn, &address()).await;
+        assert_eq!(stored.len(), 1);
+        let row = &stored[0];
+        assert_eq!(
+            (row.symbol.as_str(), row.decimals, row.tax, &row.gas, row.quality),
+            ("NEW", 6, 25, &vec![Some(40_000), None], 5)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_update_skips_a_token_that_is_not_stored() {
+        let (mut conn, gateway) = setup().await;
+        gateway
+            .insert_tokens(&[new_token("OLD")], &mut conn)
+            .await
+            .unwrap();
+        let unknown = Token::new(&other_address(), "B", 18, 0, &[], Chain::Ethereum, 100);
+
+        gateway
+            .update_tokens(&[unknown, new_token("NEW")], &mut conn)
+            .await
+            .unwrap();
+
+        assert!(stored_at(&mut conn, &other_address())
+            .await
+            .is_empty());
+        assert_eq!(stored_at(&mut conn, &address()).await[0].symbol, "NEW");
+    }
+
+    #[tokio::test]
+    async fn test_update_leaves_the_other_tokens() {
+        let (mut conn, gateway) = setup().await;
+        let other = Token::new(&other_address(), "B", 18, 0, &[], Chain::Ethereum, 100);
+        gateway
+            .insert_tokens(&[new_token("OLD"), other], &mut conn)
+            .await
+            .unwrap();
+
+        gateway
+            .update_tokens(&[new_token("NEW")], &mut conn)
+            .await
+            .unwrap();
+
+        let others = stored_at(&mut conn, &other_address()).await;
+        assert_eq!((others[0].symbol.as_str(), others[0].quality), ("B", 100));
+    }
+
+    #[tokio::test]
+    async fn test_update_cuts_a_long_symbol_at_a_char_boundary() {
+        let (mut conn, gateway) = setup().await;
+        gateway
+            .insert_tokens(&[new_token("OLD")], &mut conn)
+            .await
+            .unwrap();
+        let symbol = format!("{}éb", "a".repeat(254));
+
+        gateway
+            .update_tokens(&[new_token(&symbol)], &mut conn)
+            .await
+            .unwrap();
+
+        assert_eq!(stored_at(&mut conn, &address()).await[0].symbol, "a".repeat(254));
+    }
+
+    #[tokio::test]
+    async fn test_update_names_the_token_whose_value_is_out_of_range() {
+        let (mut conn, gateway) = setup().await;
+        gateway
+            .insert_tokens(&[new_token("OLD")], &mut conn)
+            .await
+            .unwrap();
+        let too_high_tax = Token::new(&address(), "NEW", 18, u64::MAX, &[], Chain::Ethereum, 100);
+
+        let err = gateway
+            .update_tokens(&[too_high_tax], &mut conn)
+            .await
+            .unwrap_err();
+
+        assert!(
+            err.to_string()
+                .contains(&address().to_string()),
+            "{err}"
+        );
     }
 }
