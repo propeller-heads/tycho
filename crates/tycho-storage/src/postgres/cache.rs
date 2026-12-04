@@ -1329,6 +1329,7 @@ mod test_serial_db {
     use diesel_async::RunQueryDsl;
     #[cfg(old_gateway)]
     use tycho_common::models::ChangeType;
+    use tycho_common::models::{FinancialType, ImplementationType};
 
     use super::*;
     #[cfg(old_gateway)]
@@ -2404,6 +2405,36 @@ mod test_serial_db {
             handle.abort();
 
             assert_eq!(cached_gw.new_instance().instance, Some(instance));
+        })
+        .await;
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_add_protocol_types_writes_without_a_batch() {
+        run_against_db(|connection_pool| async move {
+            let (cached_gw, _instance, handle) = setup_instance_gateway(&connection_pool).await;
+
+            cached_gw
+                .add_protocol_types(&[ProtocolType::new(
+                    "test_pool".to_string(),
+                    FinancialType::Swap,
+                    None,
+                    ImplementationType::Vm,
+                )])
+                .await
+                .expect("Adding protocol types ok");
+            handle.abort();
+
+            let mut connection = connection_pool
+                .get()
+                .await
+                .expect("Failed to get a connection from the pool");
+            let names: Vec<String> = schema::protocol_type::table
+                .select(schema::protocol_type::name)
+                .load(&mut connection)
+                .await
+                .expect("reading the protocol types failed");
+            assert_eq!(names, vec!["test_pool".to_string()]);
         })
         .await;
     }
