@@ -840,7 +840,8 @@ impl CachedGateway {
     /// A batch of this gateway fails when it holds an operation that the instance tables don't
     /// support yet, and nothing of that batch is written. `upsert_tx` stores nothing: the write
     /// executor reads the transactions of a batch only for the block and order of each versioned
-    /// change. A gateway with no instance writes nothing: the old gateway is off.
+    /// change. A gateway with no instance writes no batch, because the old gateway is off; its
+    /// `add_protocol_types` works.
     pub fn for_instance(&self, instance: InstanceId) -> Self {
         CachedGateway { instance: Some(instance), ..self.new_instance() }
     }
@@ -1061,7 +1062,11 @@ impl ProtocolGateway for CachedGateway {
         &self,
         new_protocol_types: &[ProtocolType],
     ) -> Result<(), StorageError> {
-        Err(old_gateway_off("add_protocol_types"))
+        // Not block data, so it skips the batch.
+        let mut conn = pool::checkout(&self.pool, self.pool_label).await?;
+        self.instance_gateway
+            .add_protocol_types(new_protocol_types, &mut conn)
+            .await
     }
 
     #[instrument(skip_all)]
