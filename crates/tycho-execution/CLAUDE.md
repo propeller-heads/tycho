@@ -185,8 +185,7 @@ than two shares' cost at the fill's average price of a buy's (`_MAX_UNSPENT_SHAR
 
 DollarStore also leaves input at TychoRouter: the store trades whole 6-decimal units and pulls only
 those, so up to one unit less one wei of an input with more than 6 decimals (below 10^12 wei of
-USDS) stays at the router. `get_limits` reports the largest input including that dust, and
-`get_amount_out` pays for the whole units.
+USDS) stays at the router.
 
 ### Protocol fallback (`fallback/TychoFallbackRouter.sol`, `fallback/*FallbackRouter.sol`, `executors/*FallbackExecutor.sol`)
 

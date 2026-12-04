@@ -9,7 +9,7 @@ pub use store_slots::store_slots;
 mod store_assets;
 
 #[path = "2_map_components.rs"]
-pub(crate) mod map_components;
+mod map_components;
 
 #[path = "3_store_slots.rs"]
 mod store_slots;
@@ -21,4 +21,4 @@ mod store_feed_sources;
 mod store_feed_rounds;
 
 #[path = "6_map_protocol_changes.rs"]
-pub(crate) mod map_protocol_changes;
+mod map_protocol_changes;

@@ -73,8 +73,8 @@ impl CheckableState for DollarStoreState {
         Ok(())
     }
 
-    /// Around one unit of the offered token, where quoting turns from an error into one unit out
-    /// and where the sub-unit dust starts.
+    /// Amounts around one unit of the offered token: below one unit `get_amount_out` refuses, at
+    /// one unit it pays one unit out, and above it the input carries sub-unit dust.
     fn amounts(&self, sell_token: &Bytes, _buy_token: &Bytes) -> Vec<BigUint> {
         let Some(asset) = self
             .tokens
@@ -87,9 +87,7 @@ impl CheckableState for DollarStoreState {
         if one.is_zero() {
             return Vec::new();
         }
-        let mut amounts = vec![one, one + U256::from(1u8), one * U256::from(2u8) - U256::from(1u8)];
-        amounts.push(one - U256::from(1u8));
-        amounts
+        [one - U256::from(1u8), one, one + U256::from(1u8), one * U256::from(2u8) - U256::from(1u8)]
             .into_iter()
             .map(u256_to_biguint)
             .collect()
@@ -106,12 +104,13 @@ mod cases {
         Bytes,
     };
 
-    use super::super::state::{Asset, DollarStoreState, FeedRound, Position, Queue, Spoke};
+    use super::super::{
+        fixtures::{link_queue, listed_asset, NOW},
+        state::{Asset, DollarStoreState, Position, Queue, Spoke},
+    };
     use crate::evm::protocol::checkable::generator::{
         proptest::prelude::*, AnyUint, Case, Domain, DomainExt, SetOf, StateCases,
     };
-
-    const NOW: u64 = 1_800_000_000;
 
     /// A fixed set of values: all of them are corners.
     #[derive(Debug, Clone)]
@@ -149,10 +148,10 @@ mod cases {
     /// The pools of token 0 and token 1: hub-hub, hub-spoke and spoke-hub.
     const LAYOUTS: [(u16, u16); 3] = [(0, 0), (0, 1), (1, 0)];
 
-    /// Decimals of token 0 and token 1, one of them 6, as in every pair listed today (only USDS
-    /// has more). With both above 6, `quote_at_most_spot_after` fails: an input that is not
-    /// whole units buys only its whole units, and the sub-unit dust the store leaves with the
-    /// caller is larger than the one-wei rounding the property allows on such an output.
+    /// Decimals of token 0 and token 1, one of them 6, as in every pair listed at block 26517900
+    /// (only USDS has more). With both above 6, `quote_at_most_spot_after` fails: an input that is
+    /// not whole units buys only its whole units, and the sub-unit dust the store leaves with
+    /// the caller is larger than the one-wei rounding the property allows on such an output.
     const DECIMALS: [(u8, u8); 4] = [(6, 6), (6, 18), (18, 6), (8, 6)];
 
     /// A gate that refuses one direction or both, or none.
@@ -178,21 +177,12 @@ mod cases {
     }
 
     fn asset(token: &Token, pool_id: u16, reserve: u64) -> Asset {
-        Asset {
-            address: token.address.clone(),
+        listed_asset(
+            token.address.clone(),
             pool_id,
-            scaling: U256::from(10u8).pow(U256::from(token.decimals - 6)),
-            listed: true,
-            deposit_paused: false,
-            reserve: U256::from(reserve),
-            feed: Some(FeedRound {
-                round_id: U256::from(7u8),
-                answer: U256::from(100_000_000u64),
-                updated_at: U256::from(NOW - 60),
-                answered_in_round: U256::from(7u8),
-                decimals: U256::from(8u8),
-            }),
-        }
+            U256::from(10u8).pow(U256::from(token.decimals - 6)),
+            U256::from(reserve),
+        )
     }
 
     /// Links `amounts` (zeros dropped: the store queues none) into a queue, with ids from
@@ -203,22 +193,13 @@ mod cases {
             .copied()
             .filter(|a| *a != 0)
             .collect();
-        let ids: Vec<u64> = (0..amounts.len() as u64)
-            .map(|i| *next_id + i)
+        let queued: Vec<(u64, u64)> = amounts
+            .iter()
+            .enumerate()
+            .map(|(i, &amount)| (*next_id + i as u64, amount))
             .collect();
         *next_id += amounts.len() as u64;
-        for (i, (&id, &amount)) in ids.iter().zip(&amounts).enumerate() {
-            let next = ids.get(i + 1).copied().unwrap_or(0);
-            positions.insert(id, Position { amount: U256::from(amount), next });
-        }
-        Queue {
-            head: ids.first().copied().unwrap_or(0),
-            count: U256::from(ids.len()),
-            depth: amounts
-                .iter()
-                .map(|a| U256::from(*a))
-                .sum(),
-        }
+        link_queue(positions, &queued)
     }
 
     impl StateCases for DollarStoreState {
@@ -273,7 +254,6 @@ mod cases {
                             Queue::default()
                         };
                         let mut state = DollarStoreState {
-                            component_id: "pair".to_string(),
                             tokens: [
                                 asset(&tokens[0], layout.0, reserves.0.to::<u64>()),
                                 asset(&tokens[1], layout.1, reserves.1.to::<u64>()),

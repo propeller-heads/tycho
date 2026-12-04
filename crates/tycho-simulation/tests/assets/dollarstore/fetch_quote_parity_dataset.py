@@ -105,6 +105,10 @@ def mapping_slot(key_word: str, base: int) -> int:
     return keccak("0x" + key_word + word(base))
 
 
+class Reverted(RuntimeError):
+    """The called contract reverted."""
+
+
 class Chain:
     def __init__(self, rpc: str, block: int, storage_overrides: dict[int, int], feed_overrides):
         self.rpc = rpc
@@ -117,7 +121,9 @@ class Chain:
     def request(self, method: str, params: list):
         body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
         req = urllib.request.Request(
-            self.rpc, data=body, headers={"Content-Type": "application/json", "User-Agent": "curl/8"}
+            self.rpc,
+            data=body,
+            headers={"Content-Type": "application/json", "User-Agent": "curl/8"},
         )
         for attempt in range(5):
             try:
@@ -129,7 +135,15 @@ class Chain:
                     raise
                 time.sleep(2**attempt)
         if "error" in out:
-            raise RuntimeError(f"{method}: {out['error']}")
+            error = out["error"]
+            # An EVM revert is an answer of the called contract; anything else (rate limits, a
+            # node error) is not and must not be recorded as one. Nodes report a revert as
+            # JSON-RPC code 3, except geth, which sends code -32000 with the message "execution
+            # reverted", so only a message naming a revert is matched; no structured field
+            # separates it from geth's other -32000 errors.
+            if error.get("code") == 3 or "revert" in str(error.get("message", "")).lower():
+                raise Reverted(f"{method}: {error}")
+            raise RuntimeError(f"{method}: {error}")
         return out["result"]
 
     def slot(self, slot: int) -> int:
@@ -156,11 +170,13 @@ class Chain:
         return override
 
     def call(self, to: str, data: str) -> str | None:
+        """The call's return data, or None if the called contract reverts. Any other error of the
+        node is raised, so a failed request is never recorded as a contract's answer."""
         try:
             return self.request(
                 "eth_call", [{"to": to, "data": data}, self.block, self.state_override()]
             )
-        except RuntimeError:
+        except Reverted:
             return None
 
     def timestamp(self) -> int:
@@ -234,10 +250,11 @@ def quote(chain: Chain, offer: str, want: str, amount: int) -> int:
 
 
 def refused(attrs: dict, i: int) -> bool:
-    """Whether the store's own state refuses offering token `i` of a pair: `classifyRoute` (a token
-    unlisted, both tokens spokes, the spoke paused, a spoke offered while it winds down) or `canInflow`'s storage gates
-    (the offered token's deposits or pool paused). Feed gates depend on time and are left out.
-    Tycho's pause model marks a pair `paused` only while both of its directions are refused."""
+    """Whether the store's own state refuses offering token `i` of a pair: `classifyRoute` (a
+    token unlisted, both tokens spokes, the spoke paused, a spoke offered while it winds down)
+    or `canInflow`'s storage gates (the offered token's deposits or pool paused). It leaves out
+    the feed gates, which depend on time. Tycho's pause model marks a pair `paused` only while
+    both of its directions are refused."""
     spoke_paused = attrs.get("spoke_paused", 0)
     pool = attrs[f"t{i}_pool_id"]
     return bool(
@@ -281,7 +298,11 @@ def pair_entry(chain: Chain, tokens: list[str], configs: dict, globals_: dict) -
         attrs |= {f"{name}_{k}": v for k, v in q.items()}
         for pid, pos in positions.items():
             attrs |= {f"pos_{pid}_amount": pos["amount"], f"pos_{pid}_next": pos["next"]}
-    if attrs["store_paused"] or not attrs["impl_reviewed"] or (refused(attrs, 0) and refused(attrs, 1)):
+    if (
+        attrs["store_paused"]
+        or not attrs["impl_reviewed"]
+        or (refused(attrs, 0) and refused(attrs, 1))
+    ):
         attrs["paused"] = 1
 
     quotes = []
@@ -291,10 +312,19 @@ def pair_entry(chain: Chain, tokens: list[str], configs: dict, globals_: dict) -
         limit_units = limit // configs[want]["scaling"]
         amounts = {unit, unit - 1, (limit_units + 1) * unit, 7 * unit + unit // 2}
         if limit_units:
-            amounts |= {limit_units * unit, (limit_units // 2) * unit, limit_units * unit + unit - 1}
+            amounts |= {
+                limit_units * unit,
+                (limit_units // 2) * unit,
+                limit_units * unit + unit - 1,
+            }
         quotes.append({"sell": offer, "buy": want, "amount": str(MAX), "quote": str(limit)})
         quotes += [
-            {"sell": offer, "buy": want, "amount": str(a), "quote": str(quote(chain, offer, want, a))}
+            {
+                "sell": offer,
+                "buy": want,
+                "amount": str(a),
+                "quote": str(quote(chain, offer, want, a)),
+            }
             for a in sorted(amounts)
             if a > 0
         ]
@@ -397,7 +427,7 @@ def main() -> None:
         record(rpc, "launch_queue_blocks_reserves", 26_299_700),
         record(rpc, "queued_position_open", 26_300_000),
         record(rpc, "pyusd_listed", 26_310_000),
-        record(rpc, "mid_november", 26_350_000),
+        record(rpc, "early_november", 26_350_000),
         record(rpc, "after_queue_fills", LIQUID),
         record(rpc, "usds_deposit_paused", 26_451_930),
         record(rpc, "recent", RECENT),
@@ -409,7 +439,12 @@ def main() -> None:
         record(rpc, "usdc_feed_off_peg", LIQUID, feed_overrides={usdc_feed: off_peg}),
         record(rpc, "usdg_feed_off_peg", RECENT, feed_overrides={usdg_feed: off_peg}),
         # The USDS -> USDC line holds positions ahead of a swapper; reserves pay them first.
-        record(rpc, "two_positions_settle", LIQUID, queued(USDS, USDC, 0, [100_000 * 10**6, 200_000 * 10**6])),
+        record(
+            rpc,
+            "two_positions_settle",
+            LIQUID,
+            queued(USDS, USDC, 0, [100_000 * 10**6, 200_000 * 10**6]),
+        ),
         record(rpc, "second_position_blocks", LIQUID, queued(USDS, USDC, 0, [10**12, 2 * 10**12])),
         record(rpc, "nine_positions_block", LIQUID, queued(USDS, USDC, 0, [1_000 * 10**6] * 9)),
         # The PYUSD spoke (pool 2) never held liquidity on mainnet: fund its PYUSD reserve and its

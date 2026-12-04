@@ -18,6 +18,6 @@ fn store_slots(params: String, block: eth::Block, slots: StoreSetRaw) {
         .collect();
     writes.sort_by_key(|change| change.ordinal);
     for change in writes {
-        slots.set(change.ordinal, hex::encode(&change.key), &change.new_value);
+        slots.set(change.ordinal, slot_key(&change.key), &change.new_value);
     }
 }

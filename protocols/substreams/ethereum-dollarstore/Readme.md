@@ -24,13 +24,13 @@ Every module starts at the proxy's creation block, 26294489.
 | Data | Source |
 |---|---|
 | Pair state (attributes below) | the proxy's storage writes, every slot, kept in `store_slots` and decoded per pair (`src/slots.rs`) |
-| Price feed rounds | the `AnswerUpdated` events of the feed's aggregator (a feed with no `aggregator()` is refused; see Known limitations); a batched `eth_call` of `aggregator()`, `latestRoundData()` and `decimals()` when a listing names the feed, when the feed writes storage (a proxy changing aggregator), and when the aggregator writes storage without emitting a round, at most once per feed and block (`src/chainlink.rs`) |
+| Price feed rounds | the `AnswerUpdated` events of the feed's aggregator (a feed with no `aggregator()` is refused; see Known limitations); a batched `eth_call` of `aggregator()`, `latestRoundData()` and `decimals()` when a store `AssetListed` or `PriceFeedUpdated` names the feed, when the feed writes storage (a proxy changing aggregator), and when the aggregator writes storage without emitting a round, at most once per feed and block (`src/chainlink.rs`) |
 | Component balances | what the pair can pay out in each token, derived from the same storage as the attributes (`src/pair_state.rs`); see Balances below |
 
-Each transaction that writes the storage of the proxy, a followed feed proxy or its aggregator,
-logs from a feed's aggregator, lists an asset or creates a pair re-derives every pair after it and
-emits the attributes and balances that changed since the pair was last derived. The store's state
-comes from storage writes rather than events, so no writer of it is missed.
+`map_protocol_changes` re-derives every pair after each transaction that can change it
+(`changes_pairs` lists them) and emits the attributes and balances that changed since the pair
+was last derived. The store's state comes from storage writes rather than events, so no writer
+of it is missed.
 
 Attributes, as the simulation reads them (`t0`/`t1` are the sorted tokens; `q01` is the line
 offering token 0 for token 1, `q10` the reverse; values are big-endian integers):
@@ -57,20 +57,21 @@ the offered asset fails the inflow check (deposits paused, its pool paused, or i
 stale against the block's timestamp, or off peg). Otherwise it fills from the opposite queue, then,
 once up to eight earlier same-direction positions are settled from reserves, from reserves.
 
-A swap's gas is 155,000, plus 81,000 for each queued position it settles (a token transfer to the
-position's owner and the queue writes), as measured by `testGasOfSettledPositions` in
-`tycho-execution/contracts/test/protocols/DollarStore.t.sol`: the executor's call inside a route,
-with the store cold and the tokens as the router's transfer and approval leave them. The gas
-estimator charges that transfer and approval on their own.
+A swap's gas is a fixed amount, plus a further amount for each queued position it settles (a token
+transfer to the position's owner and the queue writes). The simulation's `SWAP_GAS` and
+`SETTLE_GAS` hold them. `testGasOfSettledPositions` in
+`tycho-execution/contracts/test/protocols/DollarStore.t.sol` measures them as `RoutedSwapMeter`
+describes, against `tycho-simulation/src/evm/protocol/dollarstore/assets/gas.json`, which a Rust
+test ties to the constants.
 
 Only a pair that cannot trade at all carries Tycho's `paused` attribute: the store is paused, the
 implementation is not reviewed, or the store's own state refuses both directions. A direction is
 refused by the route (either token unlisted, the spoke paused, or a spoke offered while it winds
 down) or by the offered token's deposits or pool being paused. A paused hub pool, for instance,
 pauses a hub-hub pair, but a hub-spoke pair only together with a gate on the spoke token's
-direction (the spoke winding down, or the spoke token's deposits paused). The feed
-gates depend on the block's time, so they are simulation state, as is every gate that leaves one
-direction trading.
+direction (the spoke winding down, or the spoke token's deposits paused). The feed gates depend
+on the block's time, so they are simulation state, as is every gate that leaves one direction
+trading.
 
 ## Upgrade boundary
 
@@ -102,11 +103,11 @@ Each pair's balance of a token is what a swapper could get out of the pair in th
   neither does the balance.
 
 That is what `getSwapQuote` returns for an unbounded swap, without the gates; `src/tests.rs`
-(`balances_equal_the_unbounded_quote`) checks it against every recorded unbounded quote above
-zero. The balance lens (`adapter-integration/evm/src/balance-lenses/DollarStoreBalances.sol`)
-reads the same from the store's views. The store has no view of a queue's order, so the lens
-takes the queued position ids from the pair's `q*_head` and `pos_<id>_next` attributes, reads each
-position from the store, and reverts if the ids do not account for the queue's depth.
+(`test_balances_equal_the_unbounded_quote`) checks it against every recorded unbounded quote above
+zero. The balance lens (`adapter-integration/evm/src/balance-lenses/DollarStoreBalances.sol`) reads
+the same from the store's views. The store has no view of a queue's order, so the lens takes the
+queued position ids from the pair's `q*_head` and `pos_<id>_next` attributes, reads each position
+from the store, and reverts if the ids do not account for the queue's depth.
 
 Balances leave out the gates: the pauses, deposits paused, the feeds, and a winding-down spoke
 refusing spoke to hub swaps. A pair that cannot trade still reports what it would pay, and its
@@ -146,10 +147,10 @@ the spoke reserve and 101 escrowed by a queued USDG → USDC position.
 - Only the 49 of reserve is counted twice: the pairs report 199 against 150 held.
 
 In general, a token's summed balance can exceed the store's holdings by up to its shared reserve
-times one less than the number of pairs that pay from it. Escrow is never counted twice. The
-escrow of a parked position (one whose payout the token refused) stays in the store but in no
-pair's balance, since no swap pays from it. `src/tests.rs` (`balances_match_the_readme_scenarios`)
-and `DollarStoreBalances.t.sol` check these numbers against the recorded and the on-chain state.
+times one less than the number of pairs that pay from it. Escrow is never counted twice. The escrow
+of a parked position (one whose payout the token refused) stays in the store but in no pair's
+balance, since no swap pays from it. `src/tests.rs` (`test_balances_match_the_readme_scenarios`) and
+`DollarStoreBalances.t.sol` check these numbers against the recorded and the on-chain state.
 
 ## Known limitations
 
@@ -166,16 +167,16 @@ and `DollarStoreBalances.t.sol` check these numbers against the recorded and the
 - Pairs that pay out the same asset draw on one reserve, and each reports the whole reserve as its
   limit. A swap simulated on one pair does not lower the other's limit, so an order split across
   both can exceed the reserve and revert on chain.
-- A feed that cannot be read (`aggregator()`, `latestRoundData()` or `decimals()` fails) is stored
-  with an empty source and round, so the pairs that offer its asset refuse to trade. It is read
-  again in a block where a listing or `PriceFeedUpdated` names it or it writes storage, and once
-  its source is known, its next `AnswerUpdated` gives a round again. A feed that is not an
-  `EACAggregatorProxy` is refused this way, since a bare aggregator may be access controlled. It
-  stays followed, so every block in which it writes storage (for a bare aggregator, every round)
-  costs one failing read and a re-derivation of every pair. None of the four listed feeds is one:
-  all are proxies at block 26553623. A round read by `eth_call` is the round at the end of its
-  block.
-- The package reads feeds as an outside caller. A feed's access list is not followed: if a feed
+- When a feed cannot be read (`aggregator()`, `latestRoundData()` or `decimals()` fails), the
+  package stores an empty source and round for it, so the pairs that offer its asset refuse to
+  trade. The package reads it again in a block where a store `AssetListed` or `PriceFeedUpdated`
+  names it or it writes storage, and once its source is known, its next `AnswerUpdated` gives a
+  round again. A feed that is not an `EACAggregatorProxy` is refused this way, since a bare
+  aggregator may be access controlled. It stays followed. Each block in which it writes storage (for
+  a bare aggregator, every round) costs one failing read, and each transaction that writes it
+  re-derives every pair. None of the four listed feeds is one: all are proxies at block 26553623. A
+  round read by `eth_call` is the round at the end of its block.
+- The package reads feeds as an outside caller and does not follow a feed's access list: if a feed
   stops serving the store (an access change) while it still answers outside callers and keeps
   emitting rounds, the package keeps quoting the asset while the store refuses it.
 - A removed spoke's asset stays in the package's asset list, so a hub asset listed later gets a pair

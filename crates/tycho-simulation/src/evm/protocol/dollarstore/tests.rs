@@ -5,33 +5,30 @@ use std::{
 
 use alloy::primitives::U256;
 use num_bigint::BigUint;
-use tycho_client::feed::{synchronizer::ComponentWithState, BlockHeader};
+use tycho_client::feed::synchronizer::ComponentWithState;
 use tycho_common::{
     dto::ProtocolStateDelta,
-    models::{
-        protocol::{ProtocolComponent, ProtocolComponentState},
-        token::Token,
-        Chain,
-    },
+    models::{token::Token, Chain},
     simulation::{
-        errors::SimulationError,
+        errors::{SimulationError, TransitionError},
         protocol_sim::{
-            Balances, BlockContext, Price, ProtocolSim, QueryPoolSwapParams, SwapConstraint,
+            Balances, BlockContext, PoolSwap, Price, ProtocolSim, QueryPoolSwapParams,
+            SwapConstraint,
         },
     },
     Bytes,
 };
 
-use super::state::{
-    Asset, DollarStoreState, FeedRound, Position, Queue, Spoke, SETTLE_GAS, SWAP_GAS,
+use super::{
+    fixtures::{decode_at, link_queue, listed_asset, snapshot_of, NOW},
+    state::{Asset, DollarStoreState, FeedRound, Queue, Spoke, SETTLE_GAS, SWAP_GAS},
 };
-use crate::protocol::models::TryFromWithBlock;
+use crate::protocol::errors::InvalidSnapshotError;
 
 // Sorted: USDC < USDS < USDG.
 const USDC: &str = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48";
 const USDS: &str = "0xdc035d45d973e3ec169d2276ddab16f1e407384f";
 const USDG: &str = "0xe343167631d89b6ffc58b88d6b7fb0228795491d";
-const NOW: u64 = 1_800_000_000;
 const UNIT6: u64 = 1_000_000;
 
 fn token(address: &str, decimals: u32) -> Token {
@@ -58,32 +55,18 @@ fn usdg() -> Token {
     token(USDG, 6)
 }
 
-fn feed() -> FeedRound {
-    FeedRound {
-        round_id: U256::from(7u8),
-        answer: U256::from(100_000_000u64),
-        updated_at: U256::from(NOW - 60),
-        answered_in_round: U256::from(7u8),
-        decimals: U256::from(8u8),
-    }
-}
-
 fn asset(address: &str, pool_id: u16, scaling: u64, reserve: u64) -> Asset {
-    Asset {
-        address: Bytes::from_str(address).unwrap(),
+    listed_asset(
+        Bytes::from_str(address).unwrap(),
         pool_id,
-        scaling: U256::from(scaling),
-        listed: true,
-        deposit_paused: false,
-        reserve: U256::from(reserve),
-        feed: Some(feed()),
-    }
+        U256::from(scaling),
+        U256::from(reserve),
+    )
 }
 
 /// USDC (hub, 6 decimals) / USDS (hub, 18 decimals), with `usdc` and `usds` reserve units.
 fn hub_pair(usdc_reserve: u64, usds_reserve: u64) -> DollarStoreState {
     DollarStoreState {
-        component_id: "hub".to_string(),
         tokens: [asset(USDC, 0, 1, usdc_reserve), asset(USDS, 0, 1_000_000_000_000, usds_reserve)],
         store_paused: false,
         paused: false,
@@ -108,24 +91,19 @@ fn spoke_pair(usdc_reserve: u64, usdg_reserve: u64, dlrs: u64, min_dlrs: u64) ->
             dlrs_reserve: U256::from(dlrs),
             min_dlrs_reserve: U256::from(min_dlrs),
         }),
-        component_id: "spoke".to_string(),
         ..hub_pair(0, 0)
     }
 }
 
 /// Puts positions `ids` with `amounts` into queue `q`, in order.
 fn enqueue(state: &mut DollarStoreState, q: usize, ids: &[u64], amounts: &[u64]) {
-    for (i, (&id, &amount)) in ids.iter().zip(amounts).enumerate() {
-        let next = ids.get(i + 1).copied().unwrap_or(0);
-        state
-            .positions
-            .insert(id, Position { amount: U256::from(amount), next });
-    }
-    state.queues[q] = Queue {
-        head: ids.first().copied().unwrap_or(0),
-        count: U256::from(ids.len()),
-        depth: U256::from(amounts.iter().sum::<u64>()),
-    };
+    let queued: Vec<(u64, u64)> = ids
+        .iter()
+        .copied()
+        .zip(amounts.iter().copied())
+        .collect();
+    assert_eq!(ids.len(), amounts.len(), "one amount per id");
+    state.queues[q] = link_queue(&mut state.positions, &queued);
 }
 
 fn out(
@@ -163,7 +141,7 @@ fn new_state(
 }
 
 #[test]
-fn swaps_one_unit_for_one_across_decimals() {
+fn test_swaps_one_unit_for_one_across_decimals() {
     let state = hub_pair(1_000 * UNIT6, 1_000 * UNIT6);
     assert_eq!(
         out(&state, 5 * 10u128.pow(18), &usds(), &usdc()).unwrap(),
@@ -183,15 +161,23 @@ fn swaps_one_unit_for_one_across_decimals() {
 }
 
 #[test]
-fn sub_unit_input_is_left_over_and_below_one_unit_is_refused() {
+fn test_sub_unit_input_pays_only_the_whole_units() {
     let state = hub_pair(1_000 * UNIT6, 0);
     // One unit of USDS is 10^12 wei: 1.5 units pays out one unit (10^-6) of USDC.
     assert_eq!(out(&state, 15 * 10u128.pow(11), &usds(), &usdc()).unwrap(), BigUint::from(1u8));
-    assert!(out(&state, 10u128.pow(12) - 1, &usds(), &usdc()).is_err());
 }
 
 #[test]
-fn limit_is_the_reserve_and_one_unit_more_is_refused() {
+fn test_input_below_one_unit_is_refused() {
+    let state = hub_pair(1_000 * UNIT6, 0);
+    assert!(matches!(
+        state.get_amount_out(BigUint::from(10u128.pow(12) - 1), &usds(), &usdc()),
+        Err(SimulationError::InvalidInput(..))
+    ));
+}
+
+#[test]
+fn test_the_limit_is_exactly_the_reserve() {
     let state = hub_pair(100 * UNIT6, 0);
     let (max_in, max_out) = limits(&state, &usds(), &usdc());
     assert_eq!(max_out, BigUint::from(100 * UNIT6));
@@ -204,79 +190,77 @@ fn limit_is_the_reserve_and_one_unit_more_is_refused() {
 }
 
 #[test]
-fn swap_moves_reserves_in_the_new_state() {
+fn test_swap_moves_reserves_in_the_new_state() {
     let state = hub_pair(100 * UNIT6, 0);
     let next = new_state(&state, 40u128 * 10u128.pow(18), &usds(), &usdc());
     assert_eq!(next.tokens[0].reserve, U256::from(60 * UNIT6));
     assert_eq!(next.tokens[1].reserve, U256::from(40 * UNIT6));
 }
 
-#[test]
-fn each_refusal_zeroes_limits_and_fails_quotes() {
-    type Refusal = fn(&mut DollarStoreState);
-    fn feed(s: &mut DollarStoreState) -> &mut FeedRound {
-        s.tokens[1].feed.as_mut().unwrap()
-    }
-    // The last field: whether the refusal also stops USDC -> USDS.
-    let cases: [(&str, Refusal, bool); 15] = [
-        ("store paused", |s| s.store_paused = true, true),
-        ("not reviewed", |s| s.impl_reviewed = false, true),
-        ("delisted", |s| s.tokens[1].listed = false, true),
-        ("deposit paused", |s| s.tokens[1].deposit_paused = true, false),
-        ("hub paused", |s| s.hub_paused = true, true),
-        ("no feed", |s| s.tokens[1].feed = None, false),
-        ("stale", |s| feed(s).updated_at = U256::from(NOW - 90_001), false),
-        ("future", |s| feed(s).updated_at = U256::from(NOW + 1), false),
-        ("off peg", |s| feed(s).answer = U256::from(99_400_000u64), false),
-        // At a 100% tolerance the band starts at 0, so only the sign check refuses a zero answer.
-        // A negative answer cannot be isolated: with the sign bit set it is past any band.
-        (
-            "zero answer",
-            |s| {
-                s.peg_tolerance = U256::from(10_000u32);
-                feed(s).answer = U256::ZERO;
-            },
-            false,
-        ),
-        // Answered after the round, so only the uint80 check refuses it. Its `round_id` half
-        // cannot be isolated, as in `PegLib.canInflow`: a round id past uint80 is either answered
-        // before the round (the stale check) or answered past uint80 too (this case).
-        (
-            "answered in round past uint80",
-            |s| feed(s).answered_in_round = U256::from(1u8) << 80,
-            false,
-        ),
-        ("answered before the round", |s| feed(s).answered_in_round = U256::from(6u8), false),
-        ("more than 18 decimals", |s| feed(s).decimals = U256::from(19u8), false),
-        ("peg tolerance overflows", |s| s.peg_tolerance = U256::MAX, true),
-        ("peg tolerance past 100%", |s| s.peg_tolerance = U256::from(10_001u32), true),
-    ];
-    for (name, refuse, both) in cases {
-        let mut state = hub_pair(100 * UNIT6, 100 * UNIT6);
-        refuse(&mut state);
-        assert_eq!(limits(&state, &usds(), &usdc()), (BigUint::ZERO, BigUint::ZERO), "{name}");
-        assert!(out(&state, 10u128.pow(18), &usds(), &usdc()).is_err(), "{name}");
-        assert_eq!(limits(&state, &usdc(), &usds()).1 == BigUint::ZERO, both, "{name}");
-        // USDC priced in USDS is the refused trade USDS -> USDC; USDS priced in USDC is
-        // USDC -> USDS, refused only when both directions are.
-        assert!(
-            state
-                .spot_price(&usdc(), &usds())
-                .is_err(),
-            "{name}"
-        );
-        assert_eq!(
-            state
-                .spot_price(&usds(), &usdc())
-                .is_err(),
-            both,
-            "{name}"
-        );
-    }
+/// USDS's feed round in `hub_pair`.
+fn usds_round(s: &mut DollarStoreState) -> &mut FeedRound {
+    s.tokens[1].feed.as_mut().unwrap()
+}
+
+/// Each refusal of USDS -> USDC. `both` is whether it also stops USDC -> USDS.
+#[rstest::rstest]
+#[case::store_paused(|s: &mut DollarStoreState| s.store_paused = true, true)]
+#[case::not_reviewed(|s: &mut DollarStoreState| s.impl_reviewed = false, true)]
+#[case::delisted(|s: &mut DollarStoreState| s.tokens[1].listed = false, true)]
+#[case::deposit_paused(|s: &mut DollarStoreState| s.tokens[1].deposit_paused = true, false)]
+#[case::hub_paused(|s: &mut DollarStoreState| s.hub_paused = true, true)]
+#[case::no_feed(|s: &mut DollarStoreState| s.tokens[1].feed = None, false)]
+#[case::stale(|s: &mut DollarStoreState| usds_round(s).updated_at = U256::from(NOW - 90_001), false)]
+#[case::future(|s: &mut DollarStoreState| usds_round(s).updated_at = U256::from(NOW + 1), false)]
+#[case::off_peg(|s: &mut DollarStoreState| usds_round(s).answer = U256::from(99_400_000u64), false)]
+// At a 100% tolerance the band starts at 0, so only the sign check refuses a zero answer. A
+// negative answer cannot be isolated: with the sign bit set it is past any band.
+#[case::zero_answer(
+    |s: &mut DollarStoreState| {
+        s.peg_tolerance = U256::from(10_000u32);
+        usds_round(s).answer = U256::ZERO;
+    },
+    false
+)]
+// Answered after the round, so only the uint80 check refuses it. Its `round_id` half cannot be
+// isolated, as in `PegLib.canInflow`: a round id past uint80 is either answered before the round
+// (the stale check) or answered past uint80 too (this case).
+#[case::answered_in_round_past_uint80(
+    |s: &mut DollarStoreState| usds_round(s).answered_in_round = U256::from(1u8) << 80,
+    false
+)]
+#[case::answered_before_the_round(|s: &mut DollarStoreState| usds_round(s).answered_in_round = U256::from(6u8), false)]
+#[case::more_than_18_decimals(|s: &mut DollarStoreState| usds_round(s).decimals = U256::from(19u8), false)]
+#[case::peg_tolerance_overflows(|s: &mut DollarStoreState| s.peg_tolerance = U256::MAX, true)]
+#[case::peg_tolerance_past_100_percent(|s: &mut DollarStoreState| s.peg_tolerance = U256::from(10_001u32), true)]
+fn test_each_refusal_stops_the_direction(
+    #[case] refuse: fn(&mut DollarStoreState),
+    #[case] both: bool,
+) {
+    let mut state = hub_pair(100 * UNIT6, 100 * UNIT6);
+    refuse(&mut state);
+    assert_eq!(limits(&state, &usds(), &usdc()), (BigUint::ZERO, BigUint::ZERO));
+    // A refusal, not a broken state.
+    assert!(matches!(
+        state.get_amount_out(BigUint::from(10u128.pow(18)), &usds(), &usdc()),
+        Err(SimulationError::RecoverableError(_))
+    ));
+    assert_eq!(limits(&state, &usdc(), &usds()).1 == BigUint::ZERO, both);
+    // USDC priced in USDS is the refused trade USDS -> USDC; USDS priced in USDC is USDC -> USDS,
+    // refused only when both directions are.
+    assert!(state
+        .spot_price(&usdc(), &usds())
+        .is_err());
+    assert_eq!(
+        state
+            .spot_price(&usds(), &usdc())
+            .is_err(),
+        both
+    );
 }
 
 #[test]
-fn peg_band_edges_are_inside() {
+fn test_peg_band_edges_are_inside() {
     let mut state = hub_pair(100 * UNIT6, 100 * UNIT6);
     for answer in [99_500_000u64, 100_500_000] {
         state.tokens[1]
@@ -295,7 +279,7 @@ fn peg_band_edges_are_inside() {
 }
 
 #[test]
-fn only_the_offered_asset_is_gated() {
+fn test_only_the_offered_asset_is_gated() {
     let mut state = hub_pair(100 * UNIT6, 100 * UNIT6);
     state.tokens[0].feed = None;
     // Selling USDS for USDC checks only USDS.
@@ -304,7 +288,7 @@ fn only_the_offered_asset_is_gated() {
 }
 
 #[test]
-fn winding_down_spoke_blocks_spoke_to_hub_only() {
+fn test_winding_down_spoke_blocks_spoke_to_hub_only() {
     let mut state = spoke_pair(100 * UNIT6, 100 * UNIT6, 100 * UNIT6, 0);
     state.spoke.as_mut().unwrap().status = 1;
     assert_eq!(limits(&state, &usdg(), &usdc()), (BigUint::ZERO, BigUint::ZERO));
@@ -314,7 +298,7 @@ fn winding_down_spoke_blocks_spoke_to_hub_only() {
 }
 
 #[test]
-fn spoke_to_hub_keeps_the_minimum_dlrs_reserve() {
+fn test_spoke_to_hub_keeps_the_minimum_dlrs_reserve() {
     let state = spoke_pair(100 * UNIT6, 0, 30 * UNIT6, 10 * UNIT6);
     assert_eq!(limits(&state, &usdg(), &usdc()).1, BigUint::from(20 * UNIT6));
     let next = new_state(&state, 20 * UNIT6 as u128, &usdg(), &usdc());
@@ -325,7 +309,7 @@ fn spoke_to_hub_keeps_the_minimum_dlrs_reserve() {
 }
 
 #[test]
-fn hub_to_spoke_grows_the_dlrs_reserve() {
+fn test_hub_to_spoke_grows_the_dlrs_reserve() {
     let state = spoke_pair(0, 50 * UNIT6, 0, 0);
     let next = new_state(&state, 50 * UNIT6 as u128, &usdc(), &usdg());
     assert_eq!(next.spoke.unwrap().dlrs_reserve, U256::from(50 * UNIT6));
@@ -334,7 +318,7 @@ fn hub_to_spoke_grows_the_dlrs_reserve() {
 }
 
 #[test]
-fn opposite_queue_raises_the_limit_and_is_consumed() {
+fn test_a_swap_fills_from_the_opposite_queue_first() {
     // No USDC reserve; 30 units of USDC queued for USDS (queue q01).
     let mut state = hub_pair(0, 0);
     enqueue(&mut state, 0, &[3, 5], &[10 * UNIT6, 20 * UNIT6]);
@@ -351,7 +335,7 @@ fn opposite_queue_raises_the_limit_and_is_consumed() {
 }
 
 #[test]
-fn same_direction_queue_settles_before_the_swapper() {
+fn test_same_direction_queue_settles_before_the_swapper() {
     // 100 units of USDC reserve; 30 units of USDS already queued for USDC (queue q10).
     let mut state = hub_pair(100 * UNIT6, 0);
     enqueue(&mut state, 1, &[2], &[30 * UNIT6]);
@@ -364,14 +348,14 @@ fn same_direction_queue_settles_before_the_swapper() {
 }
 
 #[test]
-fn a_position_larger_than_the_reserve_blocks_reserves() {
+fn test_a_position_larger_than_the_reserve_blocks_reserves() {
     let mut state = hub_pair(100 * UNIT6, 0);
     enqueue(&mut state, 1, &[2], &[150 * UNIT6]);
     assert_eq!(limits(&state, &usds(), &usdc()), (BigUint::ZERO, BigUint::ZERO));
 }
 
 #[test]
-fn more_than_eight_queued_positions_block_reserves() {
+fn test_more_than_eight_queued_positions_block_reserves() {
     let mut state = hub_pair(100 * UNIT6, 0);
     let ids: Vec<u64> = (1..=9).collect();
     enqueue(&mut state, 1, &ids, &[UNIT6; 9]);
@@ -382,7 +366,7 @@ fn more_than_eight_queued_positions_block_reserves() {
 }
 
 #[test]
-fn opposite_queue_alone_fills_while_the_same_line_blocks() {
+fn test_opposite_queue_alone_fills_while_the_same_line_blocks() {
     let mut state = hub_pair(100 * UNIT6, 0);
     enqueue(&mut state, 1, &[2], &[150 * UNIT6]);
     enqueue(&mut state, 0, &[4], &[10 * UNIT6]);
@@ -394,7 +378,7 @@ fn opposite_queue_alone_fills_while_the_same_line_blocks() {
 }
 
 #[test]
-fn apply_block_reports_a_feed_going_stale() {
+fn test_apply_block_reports_a_feed_going_stale() {
     let mut state = hub_pair(100 * UNIT6, 100 * UNIT6);
     assert!(!state.apply_block(&BlockContext::new(1, NOW)));
     assert!(!state.apply_block(&BlockContext::new(2, NOW + 12)));
@@ -406,25 +390,43 @@ fn bytes(value: u64) -> Bytes {
     Bytes::from(U256::from(value).to_be_bytes_vec())
 }
 
+/// Applies a delta that updates `updated` and deletes `deleted`, as the stream would.
+fn apply_delta(
+    state: &mut DollarStoreState,
+    updated: Vec<(&str, Bytes)>,
+    deleted: &[&str],
+) -> Result<(), TransitionError> {
+    let delta = ProtocolStateDelta {
+        component_id: "pair".to_string(),
+        updated_attributes: updated
+            .into_iter()
+            .map(|(name, value)| (name.to_string(), value))
+            .collect(),
+        deleted_attributes: deleted
+            .iter()
+            .map(|name| name.to_string())
+            .collect(),
+    };
+    state.delta_transition(delta, &HashMap::new(), &Balances::default())
+}
+
 #[test]
-fn delta_transition_updates_fields_and_deletes_positions() {
+fn test_delta_transition_applies_the_delta() {
     let mut state = hub_pair(0, 0);
     enqueue(&mut state, 0, &[3], &[10 * UNIT6]);
-    let delta = ProtocolStateDelta {
-        component_id: "hub".to_string(),
-        updated_attributes: HashMap::from([
-            ("t0_reserve".to_string(), bytes(5 * UNIT6)),
-            ("store_paused".to_string(), bytes(1)),
-            ("q01_head".to_string(), bytes(0)),
-            ("q01_count".to_string(), bytes(0)),
-            ("q01_depth".to_string(), bytes(0)),
-            ("t1_feed_answer".to_string(), bytes(99_000_000)),
-        ]),
-        deleted_attributes: ["pos_3_amount".to_string(), "pos_3_next".to_string()].into(),
-    };
-    state
-        .delta_transition(delta, &HashMap::new(), &Balances::default())
-        .unwrap();
+    apply_delta(
+        &mut state,
+        vec![
+            ("t0_reserve", bytes(5 * UNIT6)),
+            ("store_paused", bytes(1)),
+            ("q01_head", bytes(0)),
+            ("q01_count", bytes(0)),
+            ("q01_depth", bytes(0)),
+            ("t1_feed_answer", bytes(99_000_000)),
+        ],
+        &["pos_3_amount", "pos_3_next"],
+    )
+    .unwrap();
     assert_eq!(state.tokens[0].reserve, U256::from(5 * UNIT6));
     assert!(state.store_paused);
     assert!(state.positions.is_empty());
@@ -439,65 +441,49 @@ fn delta_transition_updates_fields_and_deletes_positions() {
 }
 
 #[test]
-fn delta_transition_ignores_names_it_does_not_read() {
+fn test_delta_transition_ignores_names_it_does_not_read() {
     // A later package release may add attributes before clients update.
     let mut state = hub_pair(100 * UNIT6, 0);
     let before = state.clone();
-    let delta = ProtocolStateDelta {
-        component_id: "hub".to_string(),
-        updated_attributes: [
-            "t0_mystery",
-            "spoke_mystery",
-            "t1_feed_mystery",
-            "q01_tail",
-            "pos_9_owner",
-            "block_number",
-            "new_global",
-        ]
-        .into_iter()
-        .map(|name| (name.to_string(), bytes(1)))
-        .collect(),
-        deleted_attributes: Default::default(),
-    };
-    state
-        .delta_transition(delta, &HashMap::new(), &Balances::default())
-        .unwrap();
+    let unread: Vec<_> = [
+        "t0_mystery",
+        "spoke_mystery",
+        "t1_feed_mystery",
+        "q01_tail",
+        "pos_9_owner",
+        "block_number",
+        "new_global",
+    ]
+    .into_iter()
+    .map(|name| (name, bytes(1)))
+    .collect();
+    apply_delta(&mut state, unread, &[]).unwrap();
     // No spoke, feed or position appears for a name the state does not read.
     assert_eq!(state, before);
 }
 
+/// A USDC/USDS snapshot with `attributes`, its tokens deliberately unsorted: the decoder sorts.
 fn snapshot(attributes: &[(&str, u64)]) -> ComponentWithState {
-    ComponentWithState {
-        state: ProtocolComponentState {
-            component_id: "hub".to_string(),
-            attributes: attributes
-                .iter()
-                .map(|(k, v)| (k.to_string(), bytes(*v)))
-                .collect(),
-            balances: HashMap::new(),
-        },
-        component: ProtocolComponent {
-            id: "hub".to_string(),
-            // Deliberately unsorted: the decoder sorts.
-            tokens: vec![Bytes::from_str(USDS).unwrap(), Bytes::from_str(USDC).unwrap()],
-            ..Default::default()
-        },
-        component_tvl: None,
-        entrypoints: Vec::new(),
-    }
+    snapshot_of(
+        vec![Bytes::from_str(USDS).unwrap(), Bytes::from_str(USDC).unwrap()],
+        attributes
+            .iter()
+            .map(|(k, v)| (k.to_string(), bytes(*v)))
+            .collect(),
+    )
 }
 
 async fn decode(snapshot: ComponentWithState) -> Result<DollarStoreState, String> {
-    DollarStoreState::try_from_with_header(
-        snapshot,
-        BlockHeader { timestamp: NOW, ..Default::default() },
-        &HashMap::new(),
-        &HashMap::new(),
-        &Default::default(),
-    )
-    .await
-    .map_err(|e| e.to_string())
+    decode_at(snapshot, NOW).await
 }
+
+/// The spoke pool's attributes, which a pair with a spoke asset carries.
+const SPOKE_ATTRIBUTES: [(&str, u64); 4] = [
+    ("spoke_paused", 0),
+    ("spoke_status", 0),
+    ("spoke_dlrs_reserve", 0),
+    ("spoke_min_dlrs_reserve", 0),
+];
 
 fn hub_attributes() -> Vec<(&'static str, u64)> {
     vec![
@@ -533,7 +519,7 @@ fn hub_attributes() -> Vec<(&'static str, u64)> {
 }
 
 #[tokio::test]
-async fn decodes_a_snapshot_into_a_quoting_state() {
+async fn test_decodes_a_snapshot_into_a_quoting_state() {
     let state = decode(snapshot(&hub_attributes()))
         .await
         .unwrap();
@@ -542,101 +528,70 @@ async fn decodes_a_snapshot_into_a_quoting_state() {
     assert_eq!(limits(&state, &usds(), &usdc()).1, BigUint::from(100 * UNIT6));
 }
 
+#[rstest::rstest]
+#[case::impl_reviewed("impl_reviewed")]
+#[case::store_paused("store_paused")]
+#[case::t0_scaling("t0_scaling")]
+#[case::t1_listed("t1_listed")]
+#[case::q10_depth("q10_depth")]
 #[tokio::test]
-async fn decoding_needs_the_core_attributes() {
-    for missing in ["impl_reviewed", "store_paused", "t0_scaling", "t1_listed", "q10_depth"] {
-        let attributes: Vec<_> = hub_attributes()
-            .into_iter()
-            .filter(|(k, _)| *k != missing)
-            .collect();
-        assert!(
-            decode(snapshot(&attributes))
-                .await
-                .is_err(),
-            "{missing}"
-        );
-    }
+async fn test_decoding_needs_the_core_attributes(#[case] missing: &str) {
+    let attributes: Vec<_> = hub_attributes()
+        .into_iter()
+        .filter(|(k, _)| *k != missing)
+        .collect();
+    assert_eq!(
+        decode(snapshot(&attributes)).await,
+        Err(InvalidSnapshotError::MissingAttribute(missing.to_string()).to_string())
+    );
 }
 
 #[test]
-fn delta_transition_accepts_the_block_the_stream_decoder_adds() {
+fn test_delta_transition_accepts_the_block_the_stream_decoder_adds() {
     // The decoder adds both to every delta as 8-byte big-endian integers.
     let mut state = hub_pair(0, 0);
-    let delta = ProtocolStateDelta {
-        component_id: "hub".to_string(),
-        updated_attributes: HashMap::from([
-            ("block_number".to_string(), Bytes::from(24_000_000u64.to_be_bytes().to_vec())),
-            ("block_timestamp".to_string(), Bytes::from((NOW + 24).to_be_bytes().to_vec())),
-            ("t0_reserve".to_string(), bytes(5 * UNIT6)),
-        ]),
-        deleted_attributes: Default::default(),
-    };
-    state
-        .delta_transition(delta, &HashMap::new(), &Balances::default())
-        .unwrap();
+    apply_delta(
+        &mut state,
+        vec![
+            ("block_number", Bytes::from(24_000_000u64.to_be_bytes().to_vec())),
+            ("block_timestamp", Bytes::from((NOW + 24).to_be_bytes().to_vec())),
+            ("t0_reserve", bytes(5 * UNIT6)),
+        ],
+        &[],
+    )
+    .unwrap();
     assert_eq!(state.timestamp, NOW + 24);
     assert_eq!(state.tokens[0].reserve, U256::from(5 * UNIT6));
     // An older block's time does not move the clock back.
-    let delta = ProtocolStateDelta {
-        component_id: "hub".to_string(),
-        updated_attributes: HashMap::from([(
-            "block_timestamp".to_string(),
-            Bytes::from(NOW.to_be_bytes().to_vec()),
-        )]),
-        deleted_attributes: Default::default(),
-    };
-    state
-        .delta_transition(delta, &HashMap::new(), &Balances::default())
-        .unwrap();
+    apply_delta(
+        &mut state,
+        vec![("block_timestamp", Bytes::from(NOW.to_be_bytes().to_vec()))],
+        &[],
+    )
+    .unwrap();
     assert_eq!(state.timestamp, NOW + 24);
 }
 
 #[test]
-fn tychos_paused_attribute_stops_the_pair() {
+fn test_tychos_paused_attribute_stops_the_pair() {
     let mut state = hub_pair(100 * UNIT6, 100 * UNIT6);
-    let delta = |updated: Vec<(&str, Bytes)>, deleted: Vec<&str>| ProtocolStateDelta {
-        component_id: "hub".to_string(),
-        updated_attributes: updated
-            .into_iter()
-            .map(|(k, v)| (k.to_string(), v))
-            .collect(),
-        deleted_attributes: deleted
-            .into_iter()
-            .map(String::from)
-            .collect(),
-    };
-    state
-        .delta_transition(
-            delta(vec![("paused", Bytes::from(vec![1u8]))], vec![]),
-            &HashMap::new(),
-            &Balances::default(),
-        )
-        .unwrap();
+    apply_delta(&mut state, vec![("paused", Bytes::from(vec![1u8]))], &[]).unwrap();
     assert_eq!(limits(&state, &usds(), &usdc()), (BigUint::ZERO, BigUint::ZERO));
     assert!(state
         .spot_price(&usdc(), &usds())
         .is_err());
-    state
-        .delta_transition(delta(vec![], vec!["paused"]), &HashMap::new(), &Balances::default())
-        .unwrap();
+    apply_delta(&mut state, vec![], &["paused"]).unwrap();
     assert_eq!(limits(&state, &usds(), &usdc()).1, BigUint::from(100 * UNIT6));
 }
 
 #[test]
-fn a_value_longer_than_a_word_is_a_decode_error() {
+fn test_a_value_longer_than_a_word_is_a_decode_error() {
     let mut state = hub_pair(0, 0);
-    let delta = ProtocolStateDelta {
-        component_id: "hub".to_string(),
-        updated_attributes: HashMap::from([("t0_reserve".to_string(), Bytes::from(vec![1u8; 33]))]),
-        deleted_attributes: Default::default(),
-    };
-    assert!(state
-        .delta_transition(delta, &HashMap::new(), &Balances::default())
-        .is_err());
+    assert!(apply_delta(&mut state, vec![("t0_reserve", Bytes::from(vec![1u8; 33]))], &[]).is_err());
 }
 
 #[test]
-fn queue_totals_that_miss_a_position_fail_instead_of_wrapping() {
+fn test_queue_totals_that_miss_a_position_fail_instead_of_wrapping() {
     // The indexed depth says the opposite queue is empty while position 3 holds 100 units.
     let mut state = hub_pair(100 * UNIT6, 0);
     enqueue(&mut state, 0, &[3], &[100 * UNIT6]);
@@ -649,65 +604,170 @@ fn queue_totals_that_miss_a_position_fail_instead_of_wrapping() {
 }
 
 #[test]
-fn a_listed_asset_without_a_scaling_factor_is_a_broken_state() {
+fn test_a_listed_asset_without_a_scaling_factor_is_a_broken_state() {
     let mut state = hub_pair(100 * UNIT6, 100 * UNIT6);
     state.tokens[1].scaling = U256::ZERO;
-    assert!(matches!(
-        state.get_amount_out(BigUint::from(10u128.pow(18)), &usds(), &usdc()),
-        Err(SimulationError::FatalError(_))
-    ));
+    // Every method reports it, rather than refusing the direction.
+    let fatal = |result: Result<(), SimulationError>| {
+        assert!(
+            matches!(&result, Err(SimulationError::FatalError(m)) if m.contains(USDS)),
+            "{result:?}"
+        )
+    };
+    fatal(
+        state
+            .get_amount_out(BigUint::from(10u128.pow(18)), &usds(), &usdc())
+            .map(|_| ()),
+    );
+    fatal(
+        state
+            .get_limits(usds().address, usdc().address)
+            .map(|_| ()),
+    );
+    fatal(
+        state
+            .get_limits(usdc().address, usds().address)
+            .map(|_| ()),
+    );
+    fatal(
+        state
+            .spot_price(&usdc(), &usds())
+            .map(|_| ()),
+    );
+    let par = Price::new(BigUint::from(UNIT6), BigUint::from(10u128.pow(18)));
+    fatal(usds_for_usdc_at_limit(&state, par).map(|_| ()));
+}
+
+/// Amounts past 256 bits, which no token supply reaches, are a broken state, not wrapped.
+#[test]
+fn test_an_amount_past_256_bits_is_a_broken_state() {
+    let fatal = |result: Result<(), SimulationError>, what: &str| {
+        assert!(
+            matches!(&result, Err(SimulationError::FatalError(m)) if m.contains(what)),
+            "{what}: {result:?}"
+        )
+    };
+    // Opposite escrow plus a reserve past 256 bits.
+    let mut state = hub_pair(0, 0);
+    state.queues[0].depth = U256::from(1u8);
+    state.tokens[0].reserve = U256::MAX;
+    fatal(
+        state
+            .get_limits(usds().address, usdc().address)
+            .map(|_| ()),
+        "queue depth plus reserve",
+    );
+    // A USDS limit whose raw amount needs more than 256 bits.
+    let mut state = hub_pair(0, 0);
+    state.tokens[1].reserve = U256::MAX / U256::from(10u64.pow(12)) + U256::from(1u8);
+    fatal(
+        state
+            .get_limits(usdc().address, usds().address)
+            .map(|_| ()),
+        "raw amount",
+    );
+    // A USDS limit whose raw amount fits, but not with the sub-unit dust added: 2^256 - 1 is not a
+    // whole number of USDS units.
+    let mut state = hub_pair(0, 0);
+    state.tokens[0].reserve = U256::MAX / U256::from(10u64.pow(12));
+    fatal(
+        state
+            .get_limits(usds().address, usdc().address)
+            .map(|_| ()),
+        "largest input",
+    );
+    // A reserve that the swap's input takes past 256 bits.
+    let mut state = hub_pair(100 * UNIT6, 0);
+    state.tokens[1].reserve = U256::MAX;
+    fatal(out_result(&state, 10u128.pow(18), &usds(), &usdc()), "reserve paid in");
+    // A spoke's DLRS reserve that a hub to spoke swap takes past 256 bits.
+    let mut state = spoke_pair(100 * UNIT6, 100 * UNIT6, 0, 0);
+    state
+        .spoke
+        .as_mut()
+        .unwrap()
+        .dlrs_reserve = U256::MAX;
+    fatal(out_result(&state, UNIT6 as u128, &usdc(), &usdg()), "spoke DLRS reserve");
+}
+
+fn out_result(
+    state: &DollarStoreState,
+    amount: u128,
+    sell: &Token,
+    buy: &Token,
+) -> Result<(), SimulationError> {
+    state
+        .get_amount_out(BigUint::from(amount), sell, buy)
+        .map(|_| ())
+}
+
+/// `query_pool_swap` of USDS -> USDC at a trade-limit price of `limit`.
+fn usds_for_usdc_at_limit(
+    state: &DollarStoreState,
+    limit: Price,
+) -> Result<PoolSwap, SimulationError> {
+    state.query_pool_swap(&QueryPoolSwapParams::new(
+        usds(),
+        usdc(),
+        SwapConstraint::TradeLimitPrice {
+            limit,
+            tolerance: 0.0,
+            min_amount_in: None,
+            max_amount_in: None,
+        },
+    ))
 }
 
 #[test]
-fn a_trade_limit_price_takes_whole_units_at_the_flat_price() {
+fn test_a_trade_limit_price_takes_whole_units_at_the_flat_price() {
     let state = hub_pair(100 * UNIT6, 0);
-    let swap = |limit: Price| {
-        state
-            .query_pool_swap(&QueryPoolSwapParams::new(
-                usds(),
-                usdc(),
-                SwapConstraint::TradeLimitPrice {
-                    limit,
-                    tolerance: 0.0,
-                    min_amount_in: None,
-                    max_amount_in: None,
-                },
-            ))
-            .unwrap()
-    };
     // A limit of exactly 1 USDC per USDS: the whole limit, priced at exactly 1.
-    let at_par = swap(Price::new(BigUint::from(UNIT6), BigUint::from(10u128.pow(18))));
+    let at_par = usds_for_usdc_at_limit(
+        &state,
+        Price::new(BigUint::from(UNIT6), BigUint::from(10u128.pow(18))),
+    )
+    .unwrap();
     assert_eq!(at_par.amount_in(), &BigUint::from(100u128 * 10u128.pow(18)));
     assert_eq!(at_par.amount_out(), &BigUint::from(100 * UNIT6));
+    // The new state paid the USDC reserve out and took the USDS in.
+    let after = at_par
+        .new_state()
+        .as_any()
+        .downcast_ref::<DollarStoreState>()
+        .unwrap();
+    assert_eq!(after.tokens[0].reserve, U256::ZERO);
+    assert_eq!(after.tokens[1].reserve, U256::from(100 * UNIT6));
     // A limit above 1 cannot be met.
-    let above = swap(Price::new(BigUint::from(UNIT6 + 1), BigUint::from(10u128.pow(18))));
+    let above = usds_for_usdc_at_limit(
+        &state,
+        Price::new(BigUint::from(UNIT6 + 1), BigUint::from(10u128.pow(18))),
+    )
+    .unwrap();
     assert_eq!(above.amount_in(), &BigUint::ZERO);
 }
 
 #[tokio::test]
-async fn a_spoke_pair_needs_its_spoke_pool() {
+async fn test_a_spoke_pair_needs_its_spoke_pool() {
     let mut attributes = hub_attributes();
     for (name, value) in attributes.iter_mut() {
         if *name == "t1_pool_id" {
             *value = 1;
         }
     }
-    assert!(decode(snapshot(&attributes))
-        .await
-        .is_err());
-    attributes.extend([
-        ("spoke_paused", 0),
-        ("spoke_status", 0),
-        ("spoke_dlrs_reserve", 0),
-        ("spoke_min_dlrs_reserve", 0),
-    ]);
+    assert_eq!(
+        decode(snapshot(&attributes))
+            .await
+            .err(),
+        Some(InvalidSnapshotError::MissingAttribute("spoke_paused".to_string()).to_string())
+    );
+    attributes.extend(SPOKE_ATTRIBUTES);
     assert!(decode(snapshot(&attributes))
         .await
         .is_ok());
 }
 
 #[test]
-fn exactly_eight_queued_positions_settle_and_the_swap_fills() {
+fn test_exactly_eight_queued_positions_settle_before_the_swap() {
     // SwapRouteLib settles up to eight same-direction positions before the swapper; the ninth
     // would block reserves.
     let mut state = hub_pair(100 * UNIT6, 0);
@@ -720,7 +780,7 @@ fn exactly_eight_queued_positions_settle_and_the_swap_fills() {
 }
 
 #[tokio::test]
-async fn a_value_longer_than_a_word_in_a_snapshot_is_an_error() {
+async fn test_a_value_longer_than_a_word_in_a_snapshot_is_an_error() {
     let mut snap = snapshot(&hub_attributes());
     snap.state
         .attributes
@@ -729,23 +789,13 @@ async fn a_value_longer_than_a_word_in_a_snapshot_is_an_error() {
 }
 
 #[test]
-fn an_unread_name_with_a_long_value_is_ignored() {
+fn test_an_unread_name_with_a_long_value_is_ignored() {
     let mut state = hub_pair(0, 0);
-    let delta = ProtocolStateDelta {
-        component_id: "hub".to_string(),
-        updated_attributes: HashMap::from([(
-            "future_blob".to_string(),
-            Bytes::from(vec![1u8; 64]),
-        )]),
-        deleted_attributes: Default::default(),
-    };
-    assert!(state
-        .delta_transition(delta, &HashMap::new(), &Balances::default())
-        .is_ok());
+    assert!(apply_delta(&mut state, vec![("future_blob", Bytes::from(vec![1u8; 64]))], &[]).is_ok());
 }
 
 #[test]
-fn spoke_to_spoke_and_an_unindexed_spoke_are_refused() {
+fn test_spoke_to_spoke_is_refused() {
     // USDC in another spoke pool than USDG: the store routes no spoke to spoke pair.
     let mut state = spoke_pair(100 * UNIT6, 100 * UNIT6, 100 * UNIT6, 0);
     state.tokens[0].pool_id = 2;
@@ -754,7 +804,10 @@ fn spoke_to_spoke_and_an_unindexed_spoke_are_refused() {
         assert!(out(&state, UNIT6 as u128, &sell, &buy).is_err());
         assert!(state.spot_price(&buy, &sell).is_err());
     }
-    // A spoke asset without its spoke pool's state.
+}
+
+#[test]
+fn test_a_spoke_pair_without_its_spoke_pool_state_is_refused() {
     let mut state = spoke_pair(100 * UNIT6, 100 * UNIT6, 100 * UNIT6, 0);
     state.spoke = None;
     assert_eq!(limits(&state, &usdc(), &usdg()), (BigUint::ZERO, BigUint::ZERO));
@@ -762,7 +815,7 @@ fn spoke_to_spoke_and_an_unindexed_spoke_are_refused() {
 }
 
 #[test]
-fn spot_price_follows_the_direction_it_prices() {
+fn test_spot_price_follows_the_direction_it_prices() {
     // USDS deposits paused: USDC -> USDS trades, USDS -> USDC does not.
     let mut state = hub_pair(100 * UNIT6, 100 * UNIT6);
     state.tokens[1].deposit_paused = true;
@@ -779,7 +832,7 @@ fn spot_price_follows_the_direction_it_prices() {
 }
 
 #[test]
-fn each_settled_position_adds_its_gas() {
+fn test_each_settled_position_adds_its_gas() {
     let gas = |state: &DollarStoreState, amount: u128| {
         state
             .get_amount_out(BigUint::from(amount), &usds(), &usdc())
@@ -801,7 +854,7 @@ fn each_settled_position_adds_its_gas() {
 /// `testGasOfSettledPositions` in `tycho-execution/contracts/test/protocols/DollarStore.t.sol`
 /// checks the gas in `assets/gas.json` against the chain, so the constants must equal it.
 #[test]
-fn gas_constants_match_the_gas_file() {
+fn test_gas_constants_match_the_gas_file() {
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     struct GasFile {
@@ -814,60 +867,34 @@ fn gas_constants_match_the_gas_file() {
 }
 
 #[test]
-fn a_limit_price_one_part_in_10_pow_20_above_par_is_refused() {
+fn test_a_limit_price_one_part_in_10_pow_20_above_par_is_refused() {
     // f64 cannot tell this limit from 1, so the comparison must be exact.
     let state = hub_pair(100 * UNIT6, 0);
     let scale = BigUint::from(10u8).pow(20);
     let limit =
         Price::new(BigUint::from(UNIT6) * &scale + 1u8, BigUint::from(10u128.pow(18)) * &scale);
-    let swap = state
-        .query_pool_swap(&QueryPoolSwapParams::new(
-            usds(),
-            usdc(),
-            SwapConstraint::TradeLimitPrice {
-                limit,
-                tolerance: 0.0,
-                min_amount_in: None,
-                max_amount_in: None,
-            },
-        ))
-        .unwrap();
+    let swap = usds_for_usdc_at_limit(&state, limit).unwrap();
     assert_eq!(swap.amount_in(), &BigUint::ZERO);
 }
 
 #[tokio::test]
-async fn deleted_round_and_spoke_attributes_match_a_snapshot_without_them() {
+async fn test_deleted_round_and_spoke_attributes_match_a_snapshot_without_them() {
     // A pair whose USDS round and spoke pool attributes are deleted (as when its spoke asset is
     // relisted in the hub), against a snapshot that never had them.
     let mut attributes = hub_attributes();
-    attributes.extend([
-        ("spoke_paused", 0),
-        ("spoke_status", 0),
-        ("spoke_dlrs_reserve", 0),
-        ("spoke_min_dlrs_reserve", 0),
-    ]);
+    attributes.extend(SPOKE_ATTRIBUTES);
     let mut from_deltas = decode(snapshot(&attributes))
         .await
         .unwrap();
-    let deleted: Vec<String> = attributes
+    let deleted: Vec<&str> = attributes
         .iter()
-        .map(|(name, _)| name.to_string())
+        .map(|&(name, _)| name)
         .filter(|name| name.starts_with("t1_feed_") || name.starts_with("spoke_"))
         .collect();
-    from_deltas
-        .delta_transition(
-            ProtocolStateDelta {
-                component_id: "hub".to_string(),
-                updated_attributes: HashMap::new(),
-                deleted_attributes: deleted.iter().cloned().collect(),
-            },
-            &HashMap::new(),
-            &Balances::default(),
-        )
-        .unwrap();
+    apply_delta(&mut from_deltas, vec![], &deleted).unwrap();
     let kept: Vec<_> = attributes
         .into_iter()
-        .filter(|(name, _)| !deleted.iter().any(|d| d == name))
+        .filter(|(name, _)| !deleted.contains(name))
         .collect();
     let from_snapshot = decode(snapshot(&kept)).await.unwrap();
     assert!(from_deltas.tokens[1].feed.is_none());

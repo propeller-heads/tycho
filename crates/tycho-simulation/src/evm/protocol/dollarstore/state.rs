@@ -26,20 +26,17 @@ use crate::evm::{
     query_pool_swap::{is_within_tolerance, price_to_f64_with_decimals},
 };
 
-/// Gas of the executor's `swap` inside a routed swap that settles no queued position: the input
-/// and output tokens and the router's balance and allowance are warm, as the router's transfer,
-/// its approval and the Dispatcher's balance check leave them, and the store is cold. The gas
-/// estimator charges the user's transfer and the approval on their own.
-/// `testGasOfSettledPositions` in `tycho-execution/contracts/test/protocols/DollarStore.t.sol`
-/// measures every route kind (run it with `-vv` for the figures) and fails if this is below the
-/// dearest or more than 5,000 above it. It reads the figure from `assets/gas.json`, and
-/// `gas_constants_match_the_gas_file` fails if this differs from that file.
+/// Gas of the executor's `swap` inside a routed swap that settles no queued position, on the
+/// dearest route kind, as `RoutedSwapMeter` in
+/// `tycho-execution/contracts/test/protocols/DollarStore.t.sol` measures it. Cheaper routes are
+/// charged the same. `testGasOfSettledPositions` there checks the figure in `assets/gas.json`
+/// against every route kind (run it with `-vv` for the measurements), and
+/// `test_gas_constants_match_the_gas_file` checks that this constant equals that file.
 pub(super) const SWAP_GAS: u64 = 155_000;
 /// Gas each queued position a swap settles adds above `SWAP_GAS`: the token transfer to its owner
-/// and the queue writes. The same test settles 1, 2, 4 and 8 positions, from the opposite queue and
-/// from reserves, paying USDC to owners that held none, and fails if `SWAP_GAS + n * SETTLE_GAS`
-/// is below a swap that settles `n`, or this is more than 5,000 above the most one position adds.
-/// It is `settle_gas` in `assets/gas.json`.
+/// and the queue writes. The same test settles 1, 2, 4 and 8 positions, from the opposite queue
+/// and from reserves, paying USDC to owners that held none. It is `settle_gas` in
+/// `assets/gas.json`.
 pub(super) const SETTLE_GAS: u64 = 81_000;
 /// `SwapRouteLib.MAX_INLINE_SETTLE`: same-direction positions settled before a swap reaches
 /// reserves.
@@ -107,7 +104,6 @@ pub(super) struct Position {
     reason = "the store's pause, the hub's pause and the upgrade guard are separate switches the simulation checks, and Tycho's `paused` is a fourth attribute the package derives from them and the listing and spoke state"
 )]
 pub struct DollarStoreState {
-    pub(super) component_id: String,
     pub(super) tokens: [Asset; 2],
     /// The store's global pause.
     pub(super) store_paused: bool,
@@ -146,6 +142,12 @@ fn refused(reason: &str) -> SimulationError {
     SimulationError::RecoverableError(format!("DollarStore refuses the swap: {reason}"))
 }
 
+/// An amount past 256 bits, which no real token supply reaches: the indexed state is broken. It
+/// names the amount, which the shared `safe_math::safe_*_u256` helpers' messages do not.
+fn overflow(what: &str) -> SimulationError {
+    SimulationError::FatalError(format!("DollarStore {what} overflows"))
+}
+
 impl DollarStoreState {
     fn index_of(&self, token: &Bytes) -> Option<usize> {
         self.tokens
@@ -164,13 +166,11 @@ impl DollarStoreState {
     }
 
     /// `classifyRoute` and `canInflow(offer)`, behind the store's global pause and the upgrade
-    /// guard. An error names the refusal; every method refuses the same directions.
+    /// guard. A refusal is a `RecoverableError` naming it, and every method refuses the same
+    /// directions; a state the store cannot hold is a `FatalError`.
     fn route(&self, offer: usize, want: usize) -> Result<Route, SimulationError> {
         if !self.impl_reviewed {
             return Err(refused("the implementation changed and is not reviewed"));
-        }
-        if self.paused {
-            return Err(refused("the pair is marked paused"));
         }
         if self.store_paused {
             return Err(refused("the store is paused"));
@@ -181,10 +181,14 @@ impl DollarStoreState {
         }
         // The store sets a listed asset's scaling factor when it lists it, so zero means the
         // indexed state is broken, not that the store refuses; it would also divide by zero.
-        if o.scaling.is_zero() || w.scaling.is_zero() {
-            return Err(SimulationError::FatalError(
-                "DollarStore lists an asset with no scaling factor".to_string(),
-            ));
+        if let Some(asset) = [o, w]
+            .into_iter()
+            .find(|asset| asset.scaling.is_zero())
+        {
+            return Err(SimulationError::FatalError(format!(
+                "DollarStore lists {} with no scaling factor",
+                asset.address
+            )));
         }
         let kind = match (o.pool_id, w.pool_id) {
             (0, 0) => RouteKind::HubToHub,
@@ -205,7 +209,26 @@ impl DollarStoreState {
             }
         }
         self.can_inflow(o)?;
+        // Every condition the package marks `paused` for is refused above with its own reason,
+        // so this only refuses a pair marked paused for a reason the state does not hold.
+        if self.paused {
+            return Err(refused("the pair is marked paused"));
+        }
         Ok(Route { offer, want, kind })
+    }
+
+    /// The route of a direction the store trades, `None` for one it refuses. A broken state is
+    /// still an error.
+    fn route_unless_refused(
+        &self,
+        offer: usize,
+        want: usize,
+    ) -> Result<Option<Route>, SimulationError> {
+        match self.route(offer, want) {
+            Ok(route) => Ok(Some(route)),
+            Err(SimulationError::RecoverableError(_)) => Ok(None),
+            Err(broken) => Err(broken),
+        }
     }
 
     /// `PegLib.canInflow` for the offered asset.
@@ -256,16 +279,13 @@ impl DollarStoreState {
         let lower = one
             .checked_sub(band)
             .ok_or_else(|| refused("the peg tolerance exceeds 100%"))?;
+        // `lower` held, so `band` is at most `one` and this cannot overflow.
         let upper = one + band;
         // Compared as price <= upper / scale first, as on chain, so price * scale cannot overflow.
         if feed.answer > upper / scale || feed.answer * scale < lower {
             return Err(refused("the offered asset is off peg"));
         }
         Ok(())
-    }
-
-    fn queue_index(route: &Route) -> usize {
-        route.offer
     }
 
     /// `wantReserveAvailable`: the want asset's reserve, capped for spoke to hub by the spoke's
@@ -299,12 +319,14 @@ impl DollarStoreState {
         if units.is_zero() {
             return Ok(U256::ZERO);
         }
-        let mut filled = self.queues[1 - Self::queue_index(route)].depth;
+        // Queue `i` offers token `i`, so the opposite queue offers the wanted token and the
+        // same-direction queue the offered one.
+        let mut filled = self.queues[route.want].depth;
         if filled >= units {
             return Ok(units);
         }
         let mut available = self.reserve_available(route);
-        let mut current = self.queues[Self::queue_index(route)].head;
+        let mut current = self.queues[route.offer].head;
         let mut n = 0;
         while current != 0 && n < MAX_INLINE_SETTLE {
             let position = self.position(current)?;
@@ -318,7 +340,9 @@ impl DollarStoreState {
             n += 1;
         }
         if current == 0 {
-            filled += available;
+            filled = filled
+                .checked_add(available)
+                .ok_or_else(|| overflow("queue depth plus reserve"))?;
         }
         Ok(filled.min(units))
     }
@@ -358,24 +382,35 @@ impl DollarStoreState {
         Ok(())
     }
 
-    /// `applyReserveFill`.
-    fn apply_reserve_fill(&mut self, route: &Route, fill: U256) {
+    /// `applyReserveFill`. Both callers clamp `fill` to `reserve_available`, which is at most the
+    /// want reserve and, spoke to hub, the spoke's DLRS reserve, so the subtractions cannot wrap;
+    /// the additions fail on a state past 256 bits.
+    fn apply_reserve_fill(&mut self, route: &Route, fill: U256) -> Result<(), SimulationError> {
         self.tokens[route.want].reserve -= fill;
-        self.tokens[route.offer].reserve += fill;
+        let offer = &mut self.tokens[route.offer].reserve;
+        *offer = offer
+            .checked_add(fill)
+            .ok_or_else(|| overflow("reserve paid in"))?;
         if let Some(spoke) = &mut self.spoke {
             match route.kind {
                 RouteKind::HubToHub => {}
-                RouteKind::HubToSpoke => spoke.dlrs_reserve += fill,
+                RouteKind::HubToSpoke => {
+                    spoke.dlrs_reserve = spoke
+                        .dlrs_reserve
+                        .checked_add(fill)
+                        .ok_or_else(|| overflow("spoke DLRS reserve"))?;
+                }
                 RouteKind::SpokeToHub => spoke.dlrs_reserve -= fill,
             }
         }
+        Ok(())
     }
 
     /// `fillDirected` with every payout succeeding: the opposite queue, then up to eight
     /// same-direction positions from reserves, then reserves if that line is now empty. Returns the
     /// units filled and the number of queued positions paid out, in full or in part.
     fn fill(&mut self, route: &Route, units: U256) -> Result<(U256, u64), SimulationError> {
-        let (same, opposite) = (Self::queue_index(route), 1 - Self::queue_index(route));
+        let (same, opposite) = (route.offer, route.want);
         let mut remaining = units;
         let mut settled = 0;
         while self.queues[opposite].head != 0 && !remaining.is_zero() {
@@ -400,7 +435,7 @@ impl DollarStoreState {
                     .position(self.queues[same].head)?
                     .amount;
                 let fill = amount.min(available);
-                self.apply_reserve_fill(route, fill);
+                self.apply_reserve_fill(route, fill)?;
                 self.take_from_head(same, fill)?;
                 settled += 1;
             }
@@ -408,11 +443,34 @@ impl DollarStoreState {
                 let fill = self
                     .reserve_available(route)
                     .min(remaining);
-                self.apply_reserve_fill(route, fill);
+                self.apply_reserve_fill(route, fill)?;
                 remaining -= fill;
             }
         }
         Ok((units - remaining, settled))
+    }
+
+    /// The raw amount of `units` units of token `token_index`.
+    fn raw_amount(&self, token_index: usize, units: U256) -> Result<U256, SimulationError> {
+        units
+            .checked_mul(self.tokens[token_index].scaling)
+            .ok_or_else(|| overflow("raw amount"))
+    }
+
+    /// The swap of `units` along `route`, which the caller has checked the store fills.
+    fn swap(&self, route: &Route, units: U256) -> Result<GetAmountOutResult, SimulationError> {
+        let mut new_state = self.clone();
+        let (filled, settled) = new_state.fill(route, units)?;
+        if filled != units {
+            return Err(SimulationError::FatalError(format!(
+                "DollarStore fill of {filled} units does not match its quote of {units}"
+            )));
+        }
+        Ok(GetAmountOutResult {
+            amount: u256_to_biguint(self.raw_amount(route.want, units)?),
+            gas: BigUint::from(SWAP_GAS + SETTLE_GAS * settled),
+            new_state: Box::new(new_state),
+        })
     }
 
     /// Whether each direction can trade now, for `apply_block`.
@@ -462,42 +520,32 @@ impl ProtocolSim for DollarStoreState {
                 None,
             ));
         }
-        let mut new_state = self.clone();
-        let (filled, settled) = new_state.fill(&route, units)?;
-        if filled != units {
-            return Err(SimulationError::FatalError(format!(
-                "DollarStore fill of {filled} units does not match its quote of {units}"
-            )));
-        }
-        Ok(GetAmountOutResult {
-            amount: u256_to_biguint(units * self.tokens[want].scaling),
-            gas: BigUint::from(SWAP_GAS + SETTLE_GAS * settled),
-            new_state: Box::new(new_state),
-        })
+        self.swap(&route, units)
     }
 
     /// `getSwapQuote(sell, buy, max)`: the most the store pays out now, and the largest input
     /// that pays it: the whole units, plus the sub-unit dust the store leaves with the caller.
     /// One more wei is one more unit, which the store cannot fill. Refused directions have zero
-    /// limits.
+    /// limits; a broken state is an error.
     fn get_limits(
         &self,
         sell_token: Bytes,
         buy_token: Bytes,
     ) -> Result<(BigUint, BigUint), SimulationError> {
         let (offer, want) = self.direction(&sell_token, &buy_token)?;
-        let Ok(route) = self.route(offer, want) else {
+        let Some(route) = self.route_unless_refused(offer, want)? else {
             return Ok((BigUint::ZERO, BigUint::ZERO));
         };
         let units = self.max_units(&route)?;
         if units.is_zero() {
             return Ok((BigUint::ZERO, BigUint::ZERO));
         }
-        let scaling = self.tokens[offer].scaling;
-        Ok((
-            u256_to_biguint(units * scaling + scaling - U256::from(1u8)),
-            u256_to_biguint(units * self.tokens[want].scaling),
-        ))
+        let dust = self.tokens[offer].scaling - U256::from(1u8);
+        let max_in = self
+            .raw_amount(offer, units)?
+            .checked_add(dust)
+            .ok_or_else(|| overflow("largest input"))?;
+        Ok((u256_to_biguint(max_in), u256_to_biguint(self.raw_amount(want, units)?)))
     }
 
     fn delta_transition(
@@ -546,16 +594,26 @@ impl ProtocolSim for DollarStoreState {
     /// Closed form, as for Sky: the price is flat up to the limit, so a trade-limit price is met
     /// by the whole limit or by nothing, and a target price only where the pool already is. The
     /// limit is compared exactly: the flat price pays `want_scaling` per `offer_scaling`.
-    /// `min_amount_in`/`max_amount_in` are ignored, as Sky ignores them.
+    /// It answers both kinds of query without a search, so it ignores `min_amount_in`,
+    /// `max_amount_in` and a trade limit's `tolerance`, as Sky does. A trade limit's
+    /// `min_amount_in` is a requirement in `SwapConstraint`'s docs; the flat price meets it with
+    /// the whole limit or with nothing, so it changes no answer.
     fn query_pool_swap(&self, params: &QueryPoolSwapParams) -> Result<PoolSwap, SimulationError> {
         let token_in = params.token_in();
         let token_out = params.token_out();
         let zero_swap =
             || PoolSwap::new(BigUint::from(0u8), BigUint::from(0u8), self.clone_box(), None);
         match params.swap_constraint() {
-            SwapConstraint::TradeLimitPrice { limit, .. } => {
+            SwapConstraint::TradeLimitPrice {
+                limit,
+                tolerance: _,
+                min_amount_in: _,
+                max_amount_in: _,
+            } => {
                 let (offer, want) = self.direction(&token_in.address, &token_out.address)?;
-                let Ok(route) = self.route(offer, want) else { return Ok(zero_swap()) };
+                let Some(route) = self.route_unless_refused(offer, want)? else {
+                    return Ok(zero_swap());
+                };
                 let units = self.max_units(&route)?;
                 let (offer_scaling, want_scaling) = (
                     u256_to_biguint(self.tokens[offer].scaling),
@@ -570,11 +628,16 @@ impl ProtocolSim for DollarStoreState {
                 }
                 // Whole units only, so the trade is exactly at the flat price; `get_limits`'s
                 // largest input adds dust the store leaves with the caller.
-                let amount_in = u256_to_biguint(units * self.tokens[offer].scaling);
-                let result = self.get_amount_out(amount_in.clone(), token_in, token_out)?;
+                let amount_in = u256_to_biguint(self.raw_amount(offer, units)?);
+                let result = self.swap(&route, units)?;
                 Ok(PoolSwap::new(amount_in, result.amount, result.new_state, None))
             }
-            SwapConstraint::PoolTargetPrice { target, tolerance, .. } => {
+            SwapConstraint::PoolTargetPrice {
+                target,
+                tolerance,
+                min_amount_in: _,
+                max_amount_in: _,
+            } => {
                 let target =
                     price_to_f64_with_decimals(target, token_in.decimals, token_out.decimals)?;
                 // The price is 1 either way; asked as `spot_price(token_out, token_in)` so a

@@ -9,6 +9,7 @@ use tycho_substreams::prelude::*;
 
 use crate::{
     chainlink,
+    common::{feed_key, slot_key},
     slots::{self, Word},
 };
 
@@ -32,7 +33,7 @@ impl State for StateAt<'_> {
         let mut out = [0u8; 32];
         if let Some(value) = self
             .slots
-            .get_at(self.ordinal, hex::encode(slot))
+            .get_at(self.ordinal, slot_key(slot))
         {
             let n = value.len().min(32);
             out[32 - n..].copy_from_slice(&value[value.len() - n..]);
@@ -42,7 +43,7 @@ impl State for StateAt<'_> {
 
     fn round(&self, feed: &[u8]) -> Option<Vec<u8>> {
         self.rounds
-            .get_at(self.ordinal, hex::encode(feed))
+            .get_at(self.ordinal, feed_key(feed))
             .filter(|round| round.len() == 32 * chainlink::ROUND_WORDS)
     }
 }
@@ -127,12 +128,12 @@ pub(crate) fn pair_attributes(
     }
 
     // Tycho's pause model: `paused` is present ([1]) while the pair cannot trade at all, and
-    // deleted when it can again: the store is paused, the implementation is not reviewed, or the
-    // store's own state refuses both directions. A direction is refused by `classifyRoute` (a
-    // token unlisted, the spoke paused, or a spoke offered while it winds down) or by
-    // `canInflow`'s storage gates on the offered token (its deposits or its pool paused). Both
-    // tokens spokes refuses both as well; only spokes are ever unlisted, so no relisting leaves
-    // such a pair, and the check only guards a state the reviewed implementation cannot reach.
+    // deleted when it can again. A pair cannot trade while the store is paused, while the
+    // implementation is not reviewed, or while the store's own state refuses both directions.
+    // `classifyRoute` refuses a direction for an unlisted token, a paused spoke, or a spoke
+    // offered while it winds down. `canInflow` refuses it when the offered token's deposits or
+    // pool are paused. Two spoke tokens are refused both ways too. The store never leaves such a
+    // pair, as it unlists only spokes. The check guards a state it cannot reach.
     // The feed gates depend on the block's time, so the simulation reads them instead.
     let spoke_to_spoke = offers[0].0 != 0 && offers[1].0 != 0;
     let refused = |(pool, deposit_paused): (u16, bool)| {
@@ -283,4 +284,218 @@ pub(crate) fn emit_pair_changes(
 pub(crate) fn balance_bytes(balance: &BigInt) -> Vec<u8> {
     // num-bigint writes no leading zeros, and zero as one zero byte.
     balance.to_bytes_be().1
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use itertools::Itertools;
+
+    use super::*;
+    use crate::tests::*;
+
+    #[test]
+    fn test_a_spoke_to_spoke_pair_is_paused() {
+        // Two listed spokes: no listing makes such a pair on chain, as only spokes are unlisted,
+        // but the pause covers it.
+        let spoke = |pool: u16| {
+            let mut config0 = [0u8; 32];
+            config0[0] = 1; // listed
+            config0[30..32].copy_from_slice(&pool.to_be_bytes());
+            config0
+        };
+        let mut slots = HashMap::new();
+        slots.insert(slots::IMPLEMENTATION, slots::address_word(&addr(REVIEWED)));
+        slots.insert(slots::asset_config(&addr(USDG)), spoke(1));
+        slots.insert(slots::asset_config(&addr(PYUSD)), spoke(2));
+        let state = Recorded { slots, rounds: HashMap::new() };
+        let mut tokens = [addr(USDG), addr(PYUSD)];
+        tokens.sort();
+        assert!(pair_attributes(&state, &tokens, &[addr(REVIEWED)]).contains_key("paused"));
+    }
+
+    #[test]
+    fn test_trimmed_keeps_one_byte() {
+        assert_eq!(trimmed(&[0, 0, 1, 2]), vec![1, 2]);
+        assert_eq!(trimmed(&[0, 0]), vec![0]);
+        assert_eq!(uint(0), vec![0]);
+    }
+
+    #[test]
+    fn test_attribute_changes_create_update_and_delete() {
+        let before = BTreeMap::from([
+            ("a".to_string(), vec![1]),
+            ("b".to_string(), vec![2]),
+            ("gone".to_string(), vec![3]),
+        ]);
+        let after = BTreeMap::from([
+            ("a".to_string(), vec![1]),
+            ("b".to_string(), vec![9]),
+            ("new".to_string(), vec![4]),
+        ]);
+        let changes: Vec<(String, i32)> = attribute_changes(&before, &after)
+            .into_iter()
+            .map(|a| (a.name, a.change))
+            .collect();
+        assert_eq!(
+            changes,
+            vec![
+                ("b".to_string(), ChangeType::Update.into()),
+                ("new".to_string(), ChangeType::Creation.into()),
+                ("gone".to_string(), ChangeType::Deletion.into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_a_pair_reports_its_payout_reserve_and_the_escrow_a_swap_fills_first() {
+        // Hub-hub: each token's own reserve, plus the queue offering it, in token units.
+        let hub = listed_pair((0, 0), &[("t0_reserve", 10), ("t1_reserve", 20), ("q01_depth", 3)]);
+        assert_eq!(
+            pair_balances(&hub),
+            [BigInt::from(13), BigInt::from(20) * BigInt::from(1_000_000_000_000u64)]
+        );
+        // Hub token 0 paid for spoke token 1: capped by the spoke's DLRS reserve above its minimum.
+        let spoke = |min: u128| {
+            listed_pair(
+                (0, 1),
+                &[
+                    ("t0_reserve", 100),
+                    ("spoke_dlrs_reserve", 30),
+                    ("spoke_min_dlrs_reserve", min),
+                    ("q01_depth", 5),
+                ],
+            )
+        };
+        assert_eq!(pair_balances(&spoke(10))[0], BigInt::from(25));
+        // A minimum above the DLRS reserve leaves only the escrow.
+        assert_eq!(pair_balances(&spoke(40))[0], BigInt::from(5));
+        // Unlisted: nothing, as getQueueDepth reports.
+        let mut delisted = hub.clone();
+        delisted.insert("t1_listed".to_string(), uint(0));
+        assert_eq!(pair_balances(&delisted), [BigInt::zero(), BigInt::zero()]);
+        assert_eq!(balance_bytes(&BigInt::zero()), vec![0]);
+    }
+
+    #[test]
+    fn test_an_unreviewed_implementation_or_a_store_pause_marks_every_pair_paused() {
+        let reviewed = addr(REVIEWED);
+        let tokens = [addr(USDC), addr(USDS)];
+        let at = |implementation: &[u8], paused: bool| {
+            let mut slots = HashMap::new();
+            for token in &tokens {
+                let mut listed = [0u8; 32];
+                listed[0] = 1;
+                slots.insert(slots::asset_config(token), listed);
+            }
+            slots.insert(slots::IMPLEMENTATION, slots::address_word(implementation));
+            if paused {
+                slots.insert(slots::PAUSABLE, slots::uint_word(1));
+            }
+            pair_attributes(
+                &Recorded { slots, rounds: HashMap::new() },
+                &tokens,
+                std::slice::from_ref(&reviewed),
+            )
+        };
+        let normal = at(&reviewed, false);
+        assert_eq!(normal["impl_reviewed"], vec![1]);
+        assert!(!normal.contains_key("paused"));
+
+        let upgraded = at(&addr(USDG), false);
+        assert_eq!(upgraded["impl_reviewed"], vec![0]);
+        assert_eq!(upgraded["paused"], vec![1]);
+
+        let paused = at(&reviewed, true);
+        assert_eq!(paused["store_paused"], vec![1]);
+        assert_eq!(paused["paused"], vec![1]);
+
+        // Unpausing deletes the attribute, as Tycho's pause model asks.
+        let changes = attribute_changes(&paused, &normal);
+        let unpause = changes
+            .iter()
+            .find(|a| a.name == "paused")
+            .unwrap();
+        assert_eq!(unpause.change, i32::from(ChangeType::Deletion));
+    }
+
+    #[test]
+    fn test_feed_round_words_map_to_their_attributes() {
+        // Every recorded round has answeredInRound == roundId, so tell them apart here.
+        let usdg_feed = addr(USDG_FEED);
+        let mut config0 = [0u8; 32];
+        config0[0] = 1; // listed
+        config0[1..21].copy_from_slice(&usdg_feed);
+        config0[21..29].copy_from_slice(&1u64.to_be_bytes()); // scaling 1
+        let mut slots = HashMap::new();
+        slots.insert(slots::asset_config(&addr(USDG)), config0);
+        let words: Vec<u8> = [1u64, 2, 3, 4, 5, 6]
+            .iter()
+            .flat_map(|w| slots::uint_word(*w))
+            .collect();
+        let rounds = HashMap::from([(usdg_feed, words)]);
+        let attributes = pair_attributes(
+            &Recorded { slots, rounds },
+            &[addr(USDC), addr(USDG)],
+            &[addr(REVIEWED)],
+        );
+        for (name, value) in [
+            ("t1_feed_round_id", 1u8),
+            ("t1_feed_answer", 2),
+            ("t1_feed_updated_at", 4),
+            ("t1_feed_answered_in_round", 5),
+            ("t1_feed_decimals", 6),
+        ] {
+            assert_eq!(attributes[name], vec![value], "{name}");
+        }
+    }
+
+    #[test]
+    fn test_a_new_pair_emits_every_attribute_and_both_balances() {
+        let created = emitted(None, &usdc_reserve_pair(10)).unwrap();
+        // The zero balance included.
+        let balances: Vec<_> = created
+            .balance_changes
+            .iter()
+            .map(|b| (b.token.clone(), b.balance.clone()))
+            .sorted()
+            .collect();
+        assert_eq!(balances, vec![(addr(USDC), vec![10]), (addr(USDS), vec![0])]);
+        let after = usdc_reserve_pair(10);
+        let attributes = &created.entity_changes[0].attributes;
+        let names: Vec<_> = attributes
+            .iter()
+            .map(|a| a.name.clone())
+            .sorted()
+            .collect();
+        assert_eq!(
+            names,
+            after
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>()
+        );
+        assert!(attributes
+            .iter()
+            .all(|a| a.change == i32::from(ChangeType::Creation)));
+    }
+
+    #[test]
+    fn test_an_existing_pair_emits_only_what_changed() {
+        assert!(emitted(Some(&usdc_reserve_pair(10)), &usdc_reserve_pair(10)).is_none());
+        let moved = emitted(Some(&usdc_reserve_pair(10)), &usdc_reserve_pair(12)).unwrap();
+        let balances: Vec<_> = moved
+            .balance_changes
+            .iter()
+            .map(|b| (b.token.clone(), b.balance.clone()))
+            .collect();
+        assert_eq!(balances, vec![(addr(USDC), vec![12])]);
+        let names: Vec<_> = moved.entity_changes[0]
+            .attributes
+            .iter()
+            .map(|a| a.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["t0_reserve"]);
+    }
 }

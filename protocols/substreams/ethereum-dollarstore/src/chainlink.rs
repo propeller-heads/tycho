@@ -12,14 +12,19 @@
 //! access controlled, readable by this package's calls but not by the store. A package that keeps
 //! following such a feed reads it again whenever it writes storage.
 //!
-//! `eth_call`, batched, reads what no event carries: the source, and the round as it stands at the
-//! end of the block, so a package needs at most one read per feed and block. It runs when a
-//! listing names the feed (so a round from before the package's start block is seen), when the
-//! feed writes storage (`confirmAggregator` moves a proxy to a new aggregator and phase), and when
-//! the source writes storage in a transaction without an `AnswerUpdated` this module can read (an
-//! aggregator that records rounds some other way, reconfigures, or emits a round out of range). An
-//! OCR aggregator's `transmit` both writes and emits, so a feed in steady state is followed from
-//! its events alone.
+//! A batched `eth_call` reads what no event carries: the source, and the round as it stands at the
+//! end of the block. A package therefore needs at most one read per feed and block. It reads:
+//! - when a store `AssetListed` or `PriceFeedUpdated` names the feed, so a round from before the
+//!   package started following it is seen;
+//! - when the feed writes storage, as `confirmAggregator` does when it moves a proxy to a new
+//!   aggregator and phase;
+//! - when the source writes storage in a transaction without an `AnswerUpdated` this module can
+//!   read: an aggregator that records rounds some other way, reconfigures, or emits a round out of
+//!   range.
+//!
+//! An OCR2 aggregator's `transmit` both writes its round and emits `AnswerUpdated`
+//! (`OCR2Aggregator._report`, in the verified source of each listed feed's aggregator), so a feed
+//! in steady state is followed from its events alone.
 use substreams_ethereum::{
     pb::eth::{
         rpc::{RpcCall, RpcCalls, RpcResponse},
@@ -36,15 +41,15 @@ use crate::{
 };
 
 /// A round as stored: roundId, answer, startedAt (0), updatedAt, answeredInRound, decimals.
-pub const ROUND_WORDS: usize = 6;
+pub(crate) const ROUND_WORDS: usize = 6;
 
 /// A feed's source as stored: its address (20 bytes), phase (8 bytes) and decimals (32 bytes).
-pub const SOURCE_LEN: usize = 20 + 8 + 32;
+pub(crate) const SOURCE_LEN: usize = 20 + 8 + 32;
 
 /// Why a feed could not be read. Every cause leaves the feed without a source or round, so the
 /// pairs offering its asset refuse to trade.
 #[derive(Debug, PartialEq)]
-pub enum FeedReadError {
+pub(crate) enum FeedReadError {
     /// `aggregator()` failed: the feed is not an `EACAggregatorProxy`, which this module refuses
     /// (a bare aggregator may be access controlled) for as long as `aggregator()` fails.
     NotAProxy,
@@ -65,13 +70,13 @@ impl std::fmt::Display for FeedReadError {
 }
 
 /// Reads the feed's source and its latest round in one batch.
-pub fn read_feed(feed: &[u8]) -> Result<(Vec<u8>, Vec<u8>), FeedReadError> {
+pub(crate) fn read_feed(feed: &[u8]) -> Result<(Vec<u8>, Vec<u8>), FeedReadError> {
     parse_feed(&eth_call(&feed_calls(feed)).responses)
 }
 
 /// The batch `read_feed` sends: `aggregator()`, `latestRoundData()` and `decimals()`, in the order
 /// `parse_feed` reads their answers.
-pub fn feed_calls(feed: &[u8]) -> RpcCalls {
+pub(crate) fn feed_calls(feed: &[u8]) -> RpcCalls {
     RpcCalls {
         calls: [
             functions::Aggregator {}.encode(),
@@ -85,7 +90,7 @@ pub fn feed_calls(feed: &[u8]) -> RpcCalls {
 }
 
 /// The source and the latest round, as stored, from the answers to `feed_calls`, in its order.
-pub fn parse_feed(responses: &[RpcResponse]) -> Result<(Vec<u8>, Vec<u8>), FeedReadError> {
+pub(crate) fn parse_feed(responses: &[RpcResponse]) -> Result<(Vec<u8>, Vec<u8>), FeedReadError> {
     let answered = |i: usize, len: usize| {
         responses
             .get(i)
@@ -106,15 +111,16 @@ pub fn parse_feed(responses: &[RpcResponse]) -> Result<(Vec<u8>, Vec<u8>), FeedR
     Ok((source, latest))
 }
 
-/// The address whose `AnswerUpdated` events carry a stored source's rounds.
-pub fn source_address(source: &[u8]) -> Option<&[u8]> {
+/// The address whose `AnswerUpdated` events carry a stored source's rounds; `None` for a stored
+/// value that is not a source, such as the empty value of a feed that could not be read.
+pub(crate) fn source_address(source: &[u8]) -> Option<&[u8]> {
     (source.len() == SOURCE_LEN).then(|| &source[..20])
 }
 
-/// The round a feed reports after its source's `AnswerUpdated`, if `log` is one. An event whose
-/// round or time does not fit in 64 bits (no Chainlink aggregator emits one) is logged and
-/// skipped, and `needs_read` then re-reads the round.
-pub fn round_from_event(source: &[u8], log: &Log) -> Option<Vec<u8>> {
+/// The round a feed reports after its source's `AnswerUpdated`, if `log` is one. This function
+/// logs and skips an event whose round or time does not fit in 64 bits (no Chainlink aggregator
+/// emits one), and `needs_read` then re-reads the round.
+pub(crate) fn round_from_event(source: &[u8], log: &Log) -> Option<Vec<u8>> {
     if source_address(source)? != log.address.as_slice() {
         return None;
     }
@@ -125,7 +131,11 @@ pub fn round_from_event(source: &[u8], log: &Log) -> Option<Vec<u8>> {
         substreams::log::info!("AnswerUpdated out of range from {}", hex::encode(&log.address));
         return None;
     };
-    let phase = u64::from_be_bytes(source[20..28].try_into().ok()?);
+    let phase = u64::from_be_bytes(
+        source[20..28]
+            .try_into()
+            .expect("source_address checked the source's length"),
+    );
     let mut round_id = [0u8; 32];
     round_id[16..24].copy_from_slice(&phase.to_be_bytes());
     round_id[24..].copy_from_slice(&aggregator_round.to_be_bytes());
@@ -148,43 +158,27 @@ pub fn round_from_event(source: &[u8], log: &Log) -> Option<Vec<u8>> {
 
 /// Whether the transaction leaves the feed's round unknown to the events: the source writes
 /// storage but logs no `AnswerUpdated` that `round_from_event` reads.
-pub fn needs_read(tx: &TransactionTrace, source: &[u8]) -> bool {
+pub(crate) fn needs_read(tx: &TransactionTrace, source: &[u8]) -> bool {
     let Some(address) = source_address(source) else { return false };
     trace::storage_writes(tx).any(|change| change.address == address) &&
         !trace::logs(tx).any(|log| round_from_event(source, log).is_some())
 }
 
 /// The word `index` of a stored round.
-pub fn round_word(round: &[u8], index: usize) -> &[u8] {
+pub(crate) fn round_word(round: &[u8], index: usize) -> &[u8] {
     &round[32 * index..32 * (index + 1)]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn h(s: &str) -> Vec<u8> {
-        hex::decode(s).unwrap()
-    }
-
-    // The USDC / USD feed at block 26517900: its round is 0x40000000000000004f (phase 4,
-    // aggregator round 79), answer 99986000, updatedAt 1795863647, decimals 8, from
-    // `cast call <feed> latestRoundData()`. The aggregator's AnswerUpdated at block 26513291 gives
-    // answer 99986000, round 79, updatedAt 1795863647 (`cast logs`).
-    const AGGREGATOR: &str = "54bcc589d9743e521c64233706fc8cb36d275b07";
-
-    fn source() -> Vec<u8> {
-        let mut source = h(AGGREGATOR);
-        source.extend_from_slice(&4u64.to_be_bytes());
-        source.extend_from_slice(&uint_word(8));
-        source
-    }
+    use crate::tests::{addr, usdc_feed_source, AGGREGATOR};
 
     fn answer_updated(answer: u32, round: &[u8], updated_at: &[u8]) -> Log {
         let mut word = [0u8; 32];
         word[28..].copy_from_slice(&answer.to_be_bytes());
         Log {
-            address: h(AGGREGATOR),
+            address: addr(AGGREGATOR),
             topics: vec![
                 crate::slots::keccak(&[b"AnswerUpdated(int256,uint256,uint256)"]).to_vec(),
                 word.to_vec(),
@@ -196,18 +190,18 @@ mod tests {
     }
 
     #[test]
-    fn an_answer_updated_event_gives_the_proxy_round() {
+    fn test_an_answer_updated_event_gives_the_proxy_round() {
         let log = answer_updated(99_986_000, &uint_word(79), &uint_word(1_795_863_647));
-        let round = round_from_event(&source(), &log).unwrap();
-        let round_id = h("000000000000000000000000000000000000000000000004000000000000004f");
+        let round = round_from_event(&usdc_feed_source(), &log).unwrap();
+        let round_id = addr("000000000000000000000000000000000000000000000004000000000000004f");
         assert_eq!(round_word(&round, 0), round_id.as_slice());
         assert_eq!(round_word(&round, 1), &log.topics[1][..]);
         assert_eq!(round_word(&round, 3), uint_word(1_795_863_647).as_slice());
         assert_eq!(round_word(&round, 4), round_id.as_slice());
         assert_eq!(round_word(&round, 5), uint_word(8).as_slice());
         // Another contract's event is not this feed's.
-        let other = Log { address: h(&"11".repeat(20)), ..log };
-        assert_eq!(round_from_event(&source(), &other), None);
+        let other = Log { address: addr(&"11".repeat(20)), ..log };
+        assert_eq!(round_from_event(&usdc_feed_source(), &other), None);
     }
 
     /// The USDC / USD feed's answers at block 26517900 (`cast call --block 26517900`).
@@ -222,16 +216,16 @@ mod tests {
             "0000000000000000000000000000000000000000000000000000000000000008",
         ]
         .into_iter()
-        .map(|raw| RpcResponse { raw: h(&raw.replace(' ', "")), failed: false })
+        .map(|raw| RpcResponse { raw: addr(&raw.replace(' ', "")), failed: false })
         .collect()
     }
 
     #[test]
-    fn a_feed_read_gives_the_source_and_the_round() {
+    fn test_a_feed_read_gives_the_source_and_the_round() {
         let (source_read, round) = parse_feed(&responses()).unwrap();
         // The aggregator, the phase from the round id's bytes 16-23, the decimals.
-        assert_eq!(source_read, source());
-        let round_id = h("000000000000000000000000000000000000000000000004000000000000004f");
+        assert_eq!(source_read, usdc_feed_source());
+        let round_id = addr("000000000000000000000000000000000000000000000004000000000000004f");
         assert_eq!(round_word(&round, 0), round_id.as_slice());
         assert_eq!(round_word(&round, 1), uint_word(99_986_000).as_slice());
         // startedAt is not kept.
@@ -245,8 +239,8 @@ mod tests {
     }
 
     #[test]
-    fn the_batch_asks_in_the_order_the_answers_are_read() {
-        let feed = h(AGGREGATOR);
+    fn test_the_batch_asks_in_the_order_the_answers_are_read() {
+        let feed = addr(AGGREGATOR);
         let calls = feed_calls(&feed).calls;
         let selectors: Vec<&[u8]> = calls
             .iter()
@@ -267,7 +261,7 @@ mod tests {
     }
 
     #[test]
-    fn each_failed_feed_call_is_named() {
+    fn test_each_failed_feed_call_is_named() {
         let failed = |i: usize| {
             let mut responses = responses();
             responses[i].failed = true;
@@ -283,18 +277,18 @@ mod tests {
     }
 
     #[test]
-    fn an_event_beyond_64_bits_is_skipped() {
+    fn test_an_event_beyond_64_bits_is_skipped() {
         let huge = [0xffu8; 32];
         let log = answer_updated(1, &huge, &uint_word(1));
-        assert_eq!(round_from_event(&source(), &log), None);
+        assert_eq!(round_from_event(&usdc_feed_source(), &log), None);
         let log = answer_updated(1, &uint_word(1), &huge);
-        assert_eq!(round_from_event(&source(), &log), None);
+        assert_eq!(round_from_event(&usdc_feed_source(), &log), None);
     }
 
     fn tx(writes_source: bool, logs: Vec<Log>) -> TransactionTrace {
         use substreams_ethereum::pb::eth::v2::{Call, StorageChange, TransactionReceipt};
         let storage_changes = if writes_source {
-            vec![StorageChange { address: h(AGGREGATOR), ..Default::default() }]
+            vec![StorageChange { address: addr(AGGREGATOR), ..Default::default() }]
         } else {
             vec![]
         };
@@ -306,16 +300,16 @@ mod tests {
     }
 
     #[test]
-    fn a_source_write_without_a_readable_round_needs_a_read() {
+    fn test_a_source_write_without_a_readable_round_needs_a_read() {
         let event = answer_updated(1, &uint_word(80), &uint_word(1));
         let out_of_range = answer_updated(1, &[0xffu8; 32], &uint_word(1));
         // An OCR transmit: the aggregator writes and emits.
-        assert!(!needs_read(&tx(true, vec![event.clone()]), &source()));
+        assert!(!needs_read(&tx(true, vec![event.clone()]), &usdc_feed_source()));
         // A write with no round, or with one this module cannot read.
-        assert!(needs_read(&tx(true, vec![]), &source()));
-        assert!(needs_read(&tx(true, vec![out_of_range]), &source()));
+        assert!(needs_read(&tx(true, vec![]), &usdc_feed_source()));
+        assert!(needs_read(&tx(true, vec![out_of_range]), &usdc_feed_source()));
         // No write: nothing changed.
-        assert!(!needs_read(&tx(false, vec![]), &source()));
+        assert!(!needs_read(&tx(false, vec![]), &usdc_feed_source()));
         // No source: the feed is not followed.
         assert!(!needs_read(&tx(true, vec![]), &[]));
     }

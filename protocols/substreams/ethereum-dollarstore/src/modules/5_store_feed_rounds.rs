@@ -5,12 +5,13 @@ use substreams_ethereum::pb::eth::v2 as eth;
 
 use crate::{chainlink, common::*};
 
-/// Each followed feed's latest round, keyed by the feed in hex; empty when it cannot be read.
-/// Built from its source's `AnswerUpdated` events, and read with `eth_call` when a listing names
-/// the feed, when the feed writes storage, or when the source writes storage without emitting a
-/// round (src/chainlink.rs). A read returns the round at the end of the block, so each feed is
-/// read at most once per block: `store_feed_sources` already read the feeds a listing names or
-/// whose proxy writes, and this module reuses that round.
+/// Each followed feed's latest round, keyed by `feed_key`; empty when it cannot be read. This
+/// module builds it from its source's `AnswerUpdated` events. It reads it with `eth_call` where a
+/// store `AssetListed` or `PriceFeedUpdated` names the feed, where the feed writes storage, or
+/// where the source writes storage without emitting a round (src/chainlink.rs). A read returns
+/// the round at the end of the block, so each feed is read at most once per block.
+/// `store_feed_sources` has already read the feeds of the first two reasons, and this module
+/// reuses that round.
 #[substreams::handlers::store]
 fn store_feed_rounds(
     params: String,
@@ -21,11 +22,11 @@ fn store_feed_rounds(
 ) {
     let config = config(&params).expect("invalid params");
     let followed = followed_feeds(assets.get_last(ASSETS_KEY));
-    let mut reads = feed_reads(&block, &config.dollar_store, followed.clone());
+    let mut reads = feed_reads(&block, &config.dollar_store, &followed);
     let watched: Vec<(Vec<u8>, Vec<u8>)> = followed
         .into_iter()
         .filter_map(|feed| {
-            let source = sources.get_last(hex::encode(&feed))?;
+            let source = sources.get_last(feed_key(&feed))?;
             chainlink::source_address(&source)?;
             Some((feed, source))
         })
@@ -64,6 +65,6 @@ fn store_feed_rounds(
     }
     sets.sort_by_key(|(ordinal, _, _)| *ordinal);
     for (ordinal, feed, round) in sets {
-        rounds.set(ordinal, hex::encode(&feed), &round);
+        rounds.set(ordinal, feed_key(&feed), &round);
     }
 }

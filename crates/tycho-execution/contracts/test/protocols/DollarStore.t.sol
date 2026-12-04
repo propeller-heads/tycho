@@ -2,10 +2,12 @@ pragma solidity ^0.8.26;
 
 import "../TychoRouterTestSetup.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {
     DollarStoreExecutor,
     DollarStoreExecutor__InvalidDataLength,
-    DollarStoreExecutor__ZeroStoreAddress
+    DollarStoreExecutor__ZeroStoreAddress,
+    IDollarStore
 } from "../../src/executors/DollarStoreExecutor.sol";
 import {TransferManager} from "../../src/TransferManager.sol";
 import {TychoRouter__NegativeSlippage} from "@src/TychoRouterV3.sol";
@@ -22,7 +24,9 @@ contract DollarStoreExecutorExposed is DollarStoreExecutor {
     }
 }
 
-interface IDollarStoreView {
+/// The store as the tests use it: the executor's `swapExactInput`, and the
+/// quote, errors and queueing swap the tests check it against.
+interface IDollarStoreTested is IDollarStore {
     error AssetNotListed(address asset);
     error InsufficientLiquidity(
         address wantAsset, uint256 fillableAmountOut, uint256 requestedAmountOut
@@ -32,10 +36,7 @@ interface IDollarStoreView {
         external
         view
         returns (uint256);
-}
 
-/// What the gas test needs from the store beyond the quote.
-interface IDollarStoreQueue {
     function swapOrQueue(
         address offerAsset,
         address wantAsset,
@@ -50,33 +51,28 @@ interface IDollarStoreQueue {
             uint256 amountInQueued,
             uint256 positionId
         );
-
-    function swapExactInput(
-        address offerAsset,
-        address wantAsset,
-        uint256 amount,
-        uint256 minAmountOut,
-        address recipient,
-        uint256 deadline
-    ) external returns (uint256 amountIn, uint256 amountOut);
 }
 
 /// Stands in for TychoRouter around one `executor.swap`: it touches what the
 /// router has touched by the time the executor runs, then measures the swap.
 /// Both happen in one external call. Forge runs each call from a test contract
-/// as its own transaction: `isolate` is on by default, and foundry.toml leaves
-/// it. So accounts warmed by one call are cold again in the next.
+/// as its own transaction: `isolate` is on by default, and foundry.toml does
+/// not set it. So accounts warmed by one call are cold again in the next.
 contract RoutedSwapMeter {
     /// Gas of `executor.swap(amountIn, tokenIn -> tokenOut)` paying
-    /// `receiver`. The router's `transferFrom` of the user's input (or, on a
-    /// later hop, the previous hop's output check) has warmed the input token
-    /// and the router's balance in it, its approval of the store the
-    /// allowance, and the Dispatcher's balance check the output token and the
-    /// receiver's balance. A vault-funded first hop leaves the router's input
-    /// balance cold, but its approval wrote the allowance in the same
-    /// transaction, which makes the store's allowance update cheaper by about
-    /// as much. The gas estimator charges the transfer and the approval on
-    /// their own. The store's own balances stay cold.
+    /// `receiver`, after the three reads below warm what the router has
+    /// warmed by then:
+    /// - the input token and the router's balance in it, which the router's
+    ///   `transferFrom` of the user's input reads (on a later hop, the
+    ///   previous hop's output check);
+    /// - the router's allowance to the store, which its approval writes;
+    /// - the output token and the receiver's balance, which the Dispatcher's
+    ///   balance check reads.
+    /// A vault-funded first hop leaves the router's input balance cold. Its
+    /// approval writes the allowance in the same transaction, though, which
+    /// makes the store's allowance update cheaper by about as much. The gas
+    /// estimator charges the transfer and the approval on their own. The
+    /// store's own balances stay cold.
     function measure(
         DollarStoreExecutor executor,
         address tokenIn,
@@ -93,8 +89,9 @@ contract RoutedSwapMeter {
     }
 }
 
-/// Foundry's `cool` cheatcode, which this forge-std's `Vm` does not declare:
-/// marks an account and all its storage slots cold.
+/// Foundry's `cool` cheatcode, which marks an account and all its storage slots
+/// cold. A stopgap: the vendored forge-std's `Vm` does not declare it yet;
+/// remove this once it does and call `vm.cool`.
 interface IVmCool {
     function cool(address target) external;
 }
@@ -193,13 +190,13 @@ contract DollarStoreExecutorTest is TestUtils, Constants {
     }
 
     function testSwapRevertsWhenNotFullyFillable() public {
-        uint256 max = IDollarStoreView(DOLLARSTORE)
+        uint256 max = IDollarStoreTested(DOLLARSTORE)
             .getSwapQuote(USDC_ADDR, USDG_ADDR, type(uint256).max);
         _fund(USDC_ADDR, max + 1);
         // swapExactInput never queues: it fills everything or reverts.
         vm.expectRevert(
             abi.encodeWithSelector(
-                IDollarStoreView.InsufficientLiquidity.selector,
+                IDollarStoreTested.InsufficientLiquidity.selector,
                 USDG_ADDR,
                 max,
                 max + 1
@@ -212,7 +209,7 @@ contract DollarStoreExecutorTest is TestUtils, Constants {
         _fund(WETH_ADDR, 1 ether);
         vm.expectRevert(
             abi.encodeWithSelector(
-                IDollarStoreView.AssetNotListed.selector, WETH_ADDR
+                IDollarStoreTested.AssetNotListed.selector, WETH_ADDR
             )
         );
         executor.swap(1 ether, abi.encodePacked(WETH_ADDR, USDC_ADDR), BOB);
@@ -249,7 +246,8 @@ contract DollarStoreExecutorTest is TestUtils, Constants {
         emit log_named_uint("reserve only, spoke to hub", toHub);
         emit log_named_uint("reserve only, USDS to USDC", hubUsdc);
         emit log_named_uint("reserve only, USDC to USDS", hubUsds);
-        uint256 dearest = _max(_max(toSpoke, toHub), _max(hubUsdc, hubUsds));
+        uint256 dearest =
+            Math.max(Math.max(toSpoke, toHub), Math.max(hubUsdc, hubUsds));
         assertLe(dearest, swapGas);
         assertGe(dearest + GAS_SLACK, swapGas);
         uint256 mostPerPosition;
@@ -286,12 +284,12 @@ contract DollarStoreExecutorTest is TestUtils, Constants {
     /// Drains the hub's USDC, then queues `k` positions of 1,000 USDS for
     /// USDC, each from its own owner.
     function _queueUsdsForUsdc(uint256 k) internal {
-        uint256 hubUsdc = IDollarStoreView(DOLLARSTORE)
+        uint256 hubUsdc = IDollarStoreTested(DOLLARSTORE)
             .getSwapQuote(USDS_ADDR, USDC_ADDR, type(uint256).max);
         address drainer = address(0xD4A1);
         _pay(drainer, USDS_ADDR, hubUsdc * 1e12);
         vm.prank(drainer);
-        IDollarStoreQueue(DOLLARSTORE)
+        IDollarStoreTested(DOLLARSTORE)
             .swapExactInput(
                 USDS_ADDR,
                 USDC_ADDR,
@@ -304,7 +302,7 @@ contract DollarStoreExecutorTest is TestUtils, Constants {
             address owner = address(uint160(0xA000 + i));
             _pay(owner, USDS_ADDR, 1_000e18);
             vm.prank(owner);
-            (,, uint256 queued, uint256 positionId) = IDollarStoreQueue(
+            (,, uint256 queued, uint256 positionId) = IDollarStoreTested(
                     DOLLARSTORE
                 )
                 .swapOrQueue(USDS_ADDR, USDC_ADDR, 1_000e18, 0, block.timestamp);
@@ -319,7 +317,7 @@ contract DollarStoreExecutorTest is TestUtils, Constants {
         address refiller = address(0xF111);
         _pay(refiller, USDC_ADDR, amount);
         vm.prank(refiller);
-        IDollarStoreQueue(DOLLARSTORE)
+        IDollarStoreTested(DOLLARSTORE)
             .swapExactInput(
                 USDC_ADDR, USDG_ADDR, amount, 0, refiller, block.timestamp
             );
@@ -352,10 +350,6 @@ contract DollarStoreExecutorTest is TestUtils, Constants {
         vm.startStateDiffRecording();
     }
 
-    function _max(uint256 a, uint256 b) internal pure returns (uint256) {
-        return a > b ? a : b;
-    }
-
     function _cool(address account) internal {
         if (account != address(vm) && account != address(this)) {
             IVmCool(address(vm)).cool(account);
@@ -365,9 +359,7 @@ contract DollarStoreExecutorTest is TestUtils, Constants {
     /// Mirrors ProtocolWillDebit: the router holds the input and approves the
     /// store; here the executor plays the router.
     function _fund(address token, uint256 amount) internal {
-        deal(token, address(executor), amount);
-        vm.prank(address(executor));
-        IERC20(token).approve(DOLLARSTORE, amount);
+        _pay(address(executor), token, amount);
     }
 }
 

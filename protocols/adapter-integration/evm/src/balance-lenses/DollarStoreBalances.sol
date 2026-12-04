@@ -40,32 +40,43 @@ interface IDollarStoreViews {
 
 /// @title DollarStoreBalances
 /// @notice What a DollarStore pair can pay out in each of its tokens: what
-/// `getSwapQuote` gives for an unbounded swap of the other token, without the
-/// gates the package's README lists under Balances. That is the escrow of the
-/// queue offering the
-/// token, which the swap fills first, plus the reserve it pays from once up to
-/// eight earlier same-direction positions are settled from that reserve, or
-/// nothing from the reserve if they do not clear (`fillableUnits`). A spoke to
-/// hub swap's reserve is capped by the spoke's DLRS reserve above its minimum.
-/// Both amounts are 0 while either token is unlisted. Pairs that pay from one
-/// reserve each report all of it. The store is the pair's `balance_owner`
-/// attribute.
+/// `getSwapQuote` gives for an unbounded swap of the other token, as the
+/// store's `fillableUnits` computes it, without the gates the package's README
+/// lists under Balances. That is the escrow of the queue offering the token,
+/// which the swap fills first, plus the reserve the swap pays from once it has
+/// settled up to `MAX_INLINE_SETTLE` earlier same-direction positions from it.
+/// When those positions do not clear, the swap gets the escrow alone. A spoke
+/// to hub swap's reserve is capped by the spoke's DLRS reserve above its
+/// minimum. Both amounts are 0 while either token is unlisted. Pairs that
+/// pay from one reserve each report all of it. The store is the pair's
+/// `balance_owner` attribute.
 /// @dev The store has no view of a queue's order, so the walk takes position
 /// ids from the pair's `q01_head`/`q10_head` and `pos_<id>_next` attributes.
-/// Everything else comes from the store: each position's amount, line and
-/// parked flag, and, when the walk clears the queue, its depth, which must
-/// equal the amounts walked. Ids that do not match the store revert with
-/// `QueueMismatch`.
+/// It reads everything else from the store: each position's amount, line and
+/// parked flag, and the queue's depth once the walk clears it. The lens
+/// reverts with `DollarStoreBalances__QueueMismatch` when an id names no
+/// position of the queue, and, when the walk clears the queue, with
+/// `DollarStoreBalances__QueueDepthMismatch` when the ids leave out positions
+/// the store holds.
 contract DollarStoreBalances is BalanceLens {
     /// @notice `SwapRouteLib.MAX_INLINE_SETTLE`.
     uint256 private constant MAX_INLINE_SETTLE = 8;
 
     /// @notice The component does not have exactly two tokens.
-    error NotTwoTokens(uint256 count);
+    error DollarStoreBalances__NotTwoTokens(uint256 count);
 
     /// @notice The queue attributes name a position that is not in the
-    /// `offer` -> `want` queue, or leave out positions it holds.
-    error QueueMismatch(address offer, address want, uint256 positionId);
+    /// `offer` -> `want` queue.
+    error DollarStoreBalances__QueueMismatch(
+        address offer, address want, uint256 positionId
+    );
+
+    /// @notice The positions the queue attributes name, walked to the end of
+    /// the `offer` -> `want` queue, hold `walked` units, but the store reports
+    /// `depth`: the attributes leave out positions it holds.
+    error DollarStoreBalances__QueueDepthMismatch(
+        address offer, address want, uint256 walked, uint256 depth
+    );
 
     function balances(
         bytes calldata,
@@ -76,7 +87,7 @@ contract DollarStoreBalances is BalanceLens {
             toAddress(attribute(attributes, "balance_owner"))
         );
         if (tokens.length != 2) {
-            revert NotTwoTokens(tokens.length);
+            revert DollarStoreBalances__NotTwoTokens(tokens.length);
         }
         amounts = new uint256[](2);
         if (!store.isAssetListed(tokens[0]) || !store.isAssetListed(tokens[1]))
@@ -135,7 +146,7 @@ contract DollarStoreBalances is BalanceLens {
                 o != offer || w != want || pool != line
                     || store.isQueuePositionParked(current)
             ) {
-                revert QueueMismatch(offer, want, current);
+                revert DollarStoreBalances__QueueMismatch(offer, want, current);
             }
             if (amount > available) {
                 return 0;
@@ -152,8 +163,11 @@ contract DollarStoreBalances is BalanceLens {
         if (current != 0) {
             return 0;
         }
-        if (walked != store.getQueueDepth(offer, want)) {
-            revert QueueMismatch(offer, want, 0);
+        uint256 depth = store.getQueueDepth(offer, want);
+        if (walked != depth) {
+            revert DollarStoreBalances__QueueDepthMismatch(
+                offer, want, walked, depth
+            );
         }
         return available;
     }

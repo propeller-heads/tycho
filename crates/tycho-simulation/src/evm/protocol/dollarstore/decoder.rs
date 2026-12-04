@@ -16,7 +16,8 @@ use crate::protocol::{
 impl TryFromWithBlock<ComponentWithState, BlockHeader> for DollarStoreState {
     type Error = InvalidSnapshotError;
 
-    /// Builds the pair's state from its attributes; the block's timestamp is where quotes start.
+    /// Builds the pair's state from its attributes, with the block's timestamp as the time its feed
+    /// staleness checks start from.
     async fn try_from_with_header(
         snapshot: ComponentWithState,
         block: BlockHeader,
@@ -42,7 +43,6 @@ impl TryFromWithBlock<ComponentWithState, BlockHeader> for DollarStoreState {
             feed: None,
         };
         let mut state = DollarStoreState {
-            component_id: snapshot.component.id.to_string(),
             tokens: [asset(&tokens[0]), asset(&tokens[1])],
             store_paused: false,
             paused: false,
@@ -56,15 +56,12 @@ impl TryFromWithBlock<ComponentWithState, BlockHeader> for DollarStoreState {
             timestamp: block.timestamp,
         };
         let attrs = &snapshot.state.attributes;
-        let require = |names: Vec<String>| match names
-            .into_iter()
-            .find(|name| !attrs.contains_key(name))
-        {
+        let require = |missing: Option<String>| match missing {
             Some(name) => Err(InvalidSnapshotError::MissingAttribute(name)),
             None => Ok(()),
         };
         // Every attribute the package emits for every pair: none may default.
-        require(attributes::required(false))?;
+        require(attributes::missing_pair_attribute(attrs))?;
         for (name, value) in attrs {
             attributes::apply(&mut state, name, Some(value))
                 .map_err(|e| InvalidSnapshotError::ValueError(format!("{e:?}")))?;
@@ -75,7 +72,7 @@ impl TryFromWithBlock<ComponentWithState, BlockHeader> for DollarStoreState {
             .iter()
             .any(|t| t.pool_id != 0)
         {
-            require(attributes::required(true))?;
+            require(attributes::missing_spoke_attribute(attrs))?;
         }
         Ok(state)
     }

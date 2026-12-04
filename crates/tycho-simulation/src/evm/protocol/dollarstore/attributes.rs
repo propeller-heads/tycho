@@ -16,8 +16,10 @@
 //! built from deltas equals one built from a snapshot of the same attributes.
 //!
 //! `block_timestamp`, which the stream decoder adds to every delta, moves the staleness clock
-//! forward. Every other name, `block_number` included, is ignored, so a package release that adds
-//! an attribute does not break clients that do not read it yet.
+//! forward. `apply` ignores every other name, `block_number` included, so a package release that
+//! adds an attribute does not break clients that do not read it yet.
+use std::collections::HashMap;
+
 use alloy::primitives::U256;
 use tycho_common::{simulation::errors::TransitionError, Bytes};
 
@@ -245,32 +247,34 @@ fn target(name: &str) -> Option<Target> {
     Some(Target::Position(id.parse().ok()?, find(&POSITION, rest)?))
 }
 
-/// The attributes every snapshot of a pair carries; with `spoke`, also the spoke pool's.
-pub(super) fn required(spoke: bool) -> Vec<String> {
-    let names = |prefix: &str, fields: &[&'static str]| {
-        fields
-            .iter()
-            .map(|f| format!("{prefix}{f}"))
-            .collect::<Vec<_>>()
-    };
-    fn required_names<T>(fields: &[Field<T>]) -> Vec<&'static str> {
-        fields
-            .iter()
-            .filter(|f| f.required)
-            .map(|f| f.name)
-            .collect()
-    }
-    let mut out = names("", &required_names(&GLOBAL));
-    for prefix in TOKENS {
-        out.extend(names(prefix, &required_names(&TOKEN)));
-    }
-    for prefix in QUEUES {
-        out.extend(names(prefix, &required_names(&QUEUE)));
-    }
-    if spoke {
-        out.extend(names(SPOKE_PREFIX, &required_names(&SPOKE)));
-    }
-    out
+/// The first attribute every snapshot of a pair carries that `attrs` lacks.
+pub(super) fn missing_pair_attribute(attrs: &HashMap<String, Bytes>) -> Option<String> {
+    missing(attrs, "", &GLOBAL)
+        .or_else(|| {
+            TOKENS
+                .iter()
+                .find_map(|prefix| missing(attrs, prefix, &TOKEN))
+        })
+        .or_else(|| {
+            QUEUES
+                .iter()
+                .find_map(|prefix| missing(attrs, prefix, &QUEUE))
+        })
+}
+
+/// The first attribute of the spoke pool, which a pair with a spoke asset carries, that `attrs`
+/// lacks.
+pub(super) fn missing_spoke_attribute(attrs: &HashMap<String, Bytes>) -> Option<String> {
+    missing(attrs, SPOKE_PREFIX, &SPOKE)
+}
+
+/// The first required field of `fields` that `attrs` lacks under `prefix`.
+fn missing<T>(attrs: &HashMap<String, Bytes>, prefix: &str, fields: &[Field<T>]) -> Option<String> {
+    fields
+        .iter()
+        .filter(|f| f.required)
+        .map(|f| format!("{prefix}{}", f.name))
+        .find(|name| !attrs.contains_key(name))
 }
 
 /// Sets the field `name` names from `value`; `None` is a deleted attribute. A name the state does

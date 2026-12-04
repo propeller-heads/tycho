@@ -10,92 +10,75 @@
 //! - Any other amount: where the chain quotes the whole input, `get_amount_out` returns the same
 //!   amount; where it quotes less (past the limit, or below one unit), `get_amount_out` refuses
 //!   with `InvalidInput` or `RecoverableError`, since `swapExactInput` reverts there.
-use std::{collections::HashMap, fs, path::PathBuf, str::FromStr};
+use std::{collections::HashMap, fs, path::PathBuf};
 
 use alloy::primitives::U256;
-use serde_json::Value;
-use tycho_client::feed::{synchronizer::ComponentWithState, BlockHeader};
+use serde::Deserialize;
 use tycho_common::{
-    models::{
-        protocol::{ProtocolComponent, ProtocolComponentState},
-        token::Token,
-        Chain,
-    },
+    models::{token::Token, Chain},
     simulation::{errors::SimulationError, protocol_sim::ProtocolSim},
     Bytes,
 };
 
-use super::state::DollarStoreState;
-use crate::{evm::protocol::u256_num::u256_to_biguint, protocol::models::TryFromWithBlock};
+use super::fixtures::{decode_at, snapshot_of};
+use crate::evm::protocol::u256_num::u256_to_biguint;
 
 const DATASET: &str = "tests/assets/dollarstore/quote_parity_dataset.json";
 
-fn text<'a>(value: &'a Value, field: &str) -> &'a str {
-    value[field]
-        .as_str()
-        .unwrap_or_else(|| panic!("`{field}` must be a string"))
+/// The dataset `fetch_quote_parity_dataset.py` writes.
+#[derive(Deserialize)]
+struct Dataset {
+    cases: Vec<Case>,
 }
 
-fn uint(value: &Value, field: &str) -> U256 {
-    U256::from_str(text(value, field)).unwrap()
+#[derive(Deserialize)]
+struct Case {
+    name: String,
+    timestamp: u64,
+    pairs: Vec<Pair>,
 }
 
-fn token(address: &str) -> Token {
-    Token::new(&Bytes::from_str(address).unwrap(), "T", 18, 0, &[None], Chain::Ethereum, 100)
+#[derive(Deserialize)]
+struct Pair {
+    tokens: Vec<Bytes>,
+    /// The package's attributes, each a `0x`-prefixed hex integer, which `U256` reads.
+    attributes: HashMap<String, U256>,
+    quotes: Vec<Quote>,
 }
 
-async fn decode(pair: &Value, timestamp: u64) -> DollarStoreState {
-    let attributes: HashMap<String, Bytes> = pair["attributes"]
-        .as_object()
-        .unwrap()
-        .iter()
-        .map(|(k, v)| {
-            let hex = v.as_str().unwrap();
-            let value = U256::from_str_radix(&hex[2..], 16).unwrap();
-            (k.clone(), Bytes::from(value.to_be_bytes_vec()))
-        })
-        .collect();
-    let tokens: Vec<Bytes> = pair["tokens"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|t| Bytes::from_str(t.as_str().unwrap()).unwrap())
-        .collect();
-    let snapshot = ComponentWithState {
-        state: ProtocolComponentState {
-            component_id: "pair".to_string(),
-            attributes,
-            balances: HashMap::new(),
-        },
-        component: ProtocolComponent { id: "pair".to_string(), tokens, ..Default::default() },
-        component_tvl: None,
-        entrypoints: Vec::new(),
-    };
-    DollarStoreState::try_from_with_header(
-        snapshot,
-        BlockHeader { timestamp, ..Default::default() },
-        &HashMap::new(),
-        &HashMap::new(),
-        &Default::default(),
-    )
-    .await
-    .expect("the dataset's attributes decode")
+/// What `getSwapQuote(sell, buy, amount)` returned on chain; `U256` reads the decimal strings.
+#[derive(Deserialize)]
+struct Quote {
+    sell: Bytes,
+    buy: Bytes,
+    amount: U256,
+    quote: U256,
+}
+
+fn token(address: &Bytes) -> Token {
+    Token::new(address, "T", 18, 0, &[None], Chain::Ethereum, 100)
 }
 
 #[tokio::test]
-async fn native_quotes_match_get_swap_quote_on_chain() {
+async fn test_native_quotes_match_get_swap_quote_on_chain() {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(DATASET);
     let raw = fs::read_to_string(&path).unwrap_or_else(|e| panic!("cannot read {path:?}: {e}"));
-    let root: Value = serde_json::from_str(&raw).expect("dataset is not valid JSON");
+    let dataset: Dataset = serde_json::from_str(&raw).expect("dataset has the expected shape");
     let mut checked = 0;
-    for case in root["cases"].as_array().unwrap() {
-        let name = text(case, "name");
-        let timestamp = case["timestamp"].as_u64().unwrap();
-        for pair in case["pairs"].as_array().unwrap() {
-            let state = decode(pair, timestamp).await;
-            for q in pair["quotes"].as_array().unwrap() {
-                let (sell, buy) = (token(text(q, "sell")), token(text(q, "buy")));
-                let (amount, quote) = (uint(q, "amount"), uint(q, "quote"));
+    for case in dataset.cases {
+        let name = &case.name;
+        for pair in case.pairs {
+            let attributes = pair
+                .attributes
+                .into_iter()
+                .map(|(name, value)| (name, Bytes::from(value.to_be_bytes_vec())))
+                .collect();
+            let state = decode_at(snapshot_of(pair.tokens, attributes), case.timestamp)
+                .await
+                .expect("the dataset's attributes decode");
+            for q in pair.quotes {
+                let (sell, buy) = (token(&q.sell), token(&q.buy));
+                let (amount, quote) = (q.amount, q.quote);
                 let at = format!("{name}: {} -> {} for {amount}", sell.address, buy.address);
                 let (offer, want) = if state.tokens[0].address == sell.address {
                     (&state.tokens[0], &state.tokens[1])
@@ -123,8 +106,9 @@ async fn native_quotes_match_get_swap_quote_on_chain() {
                         assert_eq!(out.amount, u256_to_biguint(quote), "{at}");
                     } else {
                         assert!(quote <= whole, "{at}: the chain quoted more than the input");
-                        // A refusal, never a broken state: a missing position, queue totals that
-                        // miss a position or a fill that disagrees with the quote is fatal.
+                        // A refusal, never a broken state, which is fatal: a missing position,
+                        // queue totals that miss a position, a fill that disagrees with the quote,
+                        // a listed asset without a scaling factor, or an amount past 256 bits.
                         assert!(
                             matches!(
                                 native,

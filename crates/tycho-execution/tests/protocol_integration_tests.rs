@@ -17,8 +17,9 @@ use tycho_execution::encoding::{
 };
 
 use crate::common::{
-    alice_address, bob_address, client_fee_receiver, dai, encoding::encode_tycho_router_call, eth,
-    eth_chain, get_signer, get_tycho_router_encoder, ondo, pepe, usdc, usdg, usds, usdt, wbtc,
+    alice_address, bob_address, dai,
+    encoding::{encode_tycho_router_call, write_solution_calldata, ONE_PERCENT_IN_FEE_UNITS},
+    eth, eth_chain, get_signer, get_tycho_router_encoder, ondo, pepe, usdc, usdg, usds, usdt, wbtc,
     weth,
 };
 
@@ -1748,16 +1749,23 @@ const DOLLARSTORE_USDC_USDG: &str =
 const DOLLARSTORE_USDC_USDS: &str =
     "0x48883064a1a16978e8857f235d726998fd83be81c77ef5303f7b5d151b7e0b1a";
 
-/// Writes the router calldata for `hops` (a DollarStore pair and the tokens in and out of each
-/// hop), from Alice to Alice, with an optional 1% client fee (1_000_000 fee units). The expected
-/// output is the route's output before any client fee; DollarStore swaps whole units 1:1.
+/// Writes the router calldata of `solution` on Ethereum. A `client_fee_units` fee has its terms
+/// signed by `get_signer()`; `None` takes no fee and signs nothing.
+fn write_ethereum_calldata(name: &str, solution: &Solution, client_fee_units: Option<u32>) {
+    let signer = client_fee_units.map(|_| get_signer());
+    write_solution_calldata(name, eth_chain(), solution, signer, client_fee_units.unwrap_or(0));
+}
+
+/// Writes, with `write_ethereum_calldata`, a route from Alice to Alice through `hops`: a
+/// DollarStore pair and the tokens in and out of each hop. The expected output is the route's
+/// output before any client fee; DollarStore swaps whole units 1:1.
 fn write_dollarstore_calldata(
     name: &str,
     hops: Vec<(&str, Bytes, Bytes)>,
     amount_in: BigUint,
     expected_amount_out: BigUint,
     min_amount_out: BigUint,
-    client_fee: bool,
+    client_fee_units: Option<u32>,
 ) {
     let token_in = hops[0].1.clone();
     let token_out = hops[hops.len() - 1].2.clone();
@@ -1772,20 +1780,6 @@ fn write_dollarstore_calldata(
             )
         })
         .collect();
-    let tokens = (token_in, token_out);
-    let amounts = (amount_in, expected_amount_out, min_amount_out);
-    write_alice_calldata(name, tokens, amounts, swaps, client_fee);
-}
-
-/// Writes the router calldata for `swaps` from `tokens.0` to `tokens.1`, from Alice to Alice:
-/// `amounts` is the input, the expected output and the minimum output.
-fn write_alice_calldata(
-    name: &str,
-    (token_in, token_out): (Bytes, Bytes),
-    (amount_in, expected_amount_out, min_amount_out): (BigUint, BigUint, BigUint),
-    swaps: Vec<Swap>,
-    client_fee: bool,
-) {
     let solution = Solution::new(
         alice_address(),
         alice_address(),
@@ -1796,67 +1790,44 @@ fn write_alice_calldata(
         min_amount_out,
         swaps,
     );
-    let encoded_solution = get_tycho_router_encoder(Chain::Ethereum)
-        .encode_solutions(vec![solution.clone()])
-        .unwrap()
-        .remove(0);
-    let (signer, fee_bps, fee_receiver) = if client_fee {
-        (Some(get_signer()), 1_000_000, client_fee_receiver())
-    } else {
-        (None, 0, Bytes::zero(20))
-    };
-    let calldata = encode_tycho_router_call(
-        eth_chain().id(),
-        &encoded_solution,
-        &solution,
-        &eth(),
-        signer,
-        fee_bps,
-        &fee_receiver,
-        &BigUint::ZERO,
-    )
-    .unwrap()
-    .data;
-    write_calldata_to_file(name, &encode(calldata));
+    write_ethereum_calldata(name, &solution, client_fee_units);
 }
 
-#[test]
-fn test_single_encoding_strategy_dollarstore_usdc_usdg() {
-    // USDC -> (DollarStore) -> USDG, 1:1, so the minimum is the whole amount.
+/// DollarStore routes without a client fee. Each pays 10,000 out 1:1, so the minimum is the whole
+/// output.
+#[rstest::rstest]
+// USDC -> (DollarStore spoke) -> USDG.
+#[case::usdc_usdg(
+    "test_single_encoding_strategy_dollarstore_usdc_usdg",
+    vec![(DOLLARSTORE_USDC_USDG, usdc(), usdg())],
+    "10000000000"
+)]
+// USDS -> (DollarStore hub) -> USDC with 123 wei past whole units: the store takes the whole units
+// and the remainder stays at the router.
+#[case::usds_usdc_sub_unit(
+    "test_single_encoding_strategy_dollarstore_usds_usdc_sub_unit",
+    vec![(DOLLARSTORE_USDC_USDS, usds(), usdc())],
+    "10000000000000000000123"
+)]
+// USDS -> (DollarStore hub) -> USDC -> (DollarStore spoke) -> USDG.
+#[case::usds_usdc_usdg(
+    "test_sequential_encoding_strategy_dollarstore_usds_usdc_usdg",
+    vec![(DOLLARSTORE_USDC_USDS, usds(), usdc()), (DOLLARSTORE_USDC_USDG, usdc(), usdg())],
+    "10000000000000000000000"
+)]
+fn test_encoding_strategy_dollarstore(
+    #[case] name: &str,
+    #[case] hops: Vec<(&str, Bytes, Bytes)>,
+    #[case] amount_in: &str,
+) {
+    let out = BigUint::from(10_000_000_000_u64);
     write_dollarstore_calldata(
-        "test_single_encoding_strategy_dollarstore_usdc_usdg",
-        vec![(DOLLARSTORE_USDC_USDG, usdc(), usdg())],
-        BigUint::from(10_000_000_000_u64),
-        BigUint::from(10_000_000_000_u64),
-        BigUint::from(10_000_000_000_u64),
-        false,
-    );
-}
-
-#[test]
-fn test_single_encoding_strategy_dollarstore_usds_usdc_sub_unit() {
-    // USDS -> (DollarStore hub) -> USDC with 123 wei past whole units; the store takes the whole
-    // units and the remainder stays at the router.
-    write_dollarstore_calldata(
-        "test_single_encoding_strategy_dollarstore_usds_usdc_sub_unit",
-        vec![(DOLLARSTORE_USDC_USDS, usds(), usdc())],
-        BigUint::from_str("10000000000000000000123").unwrap(),
-        BigUint::from(10_000_000_000_u64),
-        BigUint::from(10_000_000_000_u64),
-        false,
-    );
-}
-
-#[test]
-fn test_sequential_encoding_strategy_dollarstore_usds_usdc_usdg() {
-    // USDS -> (DollarStore hub) -> USDC -> (DollarStore spoke) -> USDG
-    write_dollarstore_calldata(
-        "test_sequential_encoding_strategy_dollarstore_usds_usdc_usdg",
-        vec![(DOLLARSTORE_USDC_USDS, usds(), usdc()), (DOLLARSTORE_USDC_USDG, usdc(), usdg())],
-        BigUint::from_str("10000000000000000000000").unwrap(),
-        BigUint::from(10_000_000_000_u64),
-        BigUint::from(10_000_000_000_u64),
-        false,
+        name,
+        hops,
+        BigUint::from_str(amount_in).unwrap(),
+        out.clone(),
+        out,
+        None,
     );
 }
 
@@ -1883,7 +1854,7 @@ fn test_single_encoding_strategy_dollarstore_client_fee(
         BigUint::from(10_000_000_000_u64),
         BigUint::from(10_000_000_000_u64),
         BigUint::from(min_amount_out),
-        true,
+        Some(ONE_PERCENT_IN_FEE_UNITS),
     );
 }
 
@@ -1907,12 +1878,20 @@ fn test_split_encoding_strategy_dollarstore_sky_usdc_usds() {
         Swap::new(wrapper, default_token(usdc()), default_token(usds()), BigUint::ZERO),
     ];
     let out = BigUint::from_str("10000000000000000000000").unwrap();
-    write_alice_calldata(
-        "test_split_encoding_strategy_dollarstore_sky_usdc_usds",
-        (usdc(), usds()),
-        (BigUint::from(10_000_000_000_u64), out.clone(), out),
+    let solution = Solution::new(
+        alice_address(),
+        alice_address(),
+        usdc(),
+        usds(),
+        BigUint::from(10_000_000_000_u64),
+        out.clone(),
+        out,
         swaps,
-        false,
+    );
+    write_ethereum_calldata(
+        "test_split_encoding_strategy_dollarstore_sky_usdc_usds",
+        &solution,
+        None,
     );
 }
 
@@ -4726,23 +4705,7 @@ fn write_route_on_base(name: &str, amount: u64, swaps: Vec<Swap>) {
         BigUint::from(1u8),
         swaps,
     );
-    let encoded = get_tycho_router_encoder(Chain::Base)
-        .encode_solutions(vec![solution.clone()])
-        .unwrap()
-        .remove(0);
-    let calldata = encode_tycho_router_call(
-        Chain::Base.id(),
-        &encoded,
-        &solution,
-        &eth(),
-        None,
-        0,
-        &Bytes::zero(20),
-        &BigUint::ZERO,
-    )
-    .unwrap()
-    .data;
-    write_calldata_to_file(name, &encode(calldata));
+    write_solution_calldata(name, Chain::Base, &solution, None, 0);
 }
 
 fn weth_on_base() -> Bytes {
@@ -5187,8 +5150,8 @@ struct MontraTrade {
     /// `None`: 1% below the expected output, which a correct swap clears with room to spare.
     min_amount_out: Option<&'static str>,
     user_transfer_type: UserTransferType,
-    /// In the router's fee units, 100_000_000 = 100%.
-    client_fee_bps: u32,
+    /// In the router's fee units (`ONE_PERCENT_IN_FEE_UNITS` is 1%).
+    client_fee_units: u32,
 }
 
 /// Writes the router calldata of `trade` under `name`, for UniswapV4Montra.t.sol, which runs it
@@ -5226,25 +5189,13 @@ fn write_montra_trade(name: &str, trade: MontraTrade) {
         swaps,
     )
     .with_user_transfer_type(trade.user_transfer_type);
-    let encoded = get_tycho_router_encoder(Chain::Elysium)
-        .encode_solutions(vec![solution.clone()])
-        .unwrap()
-        .remove(0);
-    let client_fee_receiver =
-        if trade.client_fee_bps == 0 { Bytes::zero(20) } else { client_fee_receiver() };
-    let calldata = encode_tycho_router_call(
-        Chain::Elysium.id(),
-        &encoded,
+    write_solution_calldata(
+        name,
+        Chain::Elysium,
         &solution,
-        &Chain::Elysium.native_token().address,
         Some(get_signer()),
-        trade.client_fee_bps,
-        &client_fee_receiver,
-        &BigUint::ZERO,
-    )
-    .unwrap()
-    .data;
-    write_calldata_to_file(name, &encode(calldata));
+        trade.client_fee_units,
+    );
 }
 
 fn hype() -> Bytes {
@@ -5262,7 +5213,7 @@ fn test_single_encoding_strategy_montra_native_quote_buy() {
             expected_amount_out: "22658136496415342153969658",
             min_amount_out: None,
             user_transfer_type: UserTransferType::TransferFrom,
-            client_fee_bps: 0,
+            client_fee_units: 0,
         },
     );
 }
@@ -5282,7 +5233,7 @@ fn test_evm_single_encoding_strategy_montra_native_quote_sell() {
             expected_amount_out: "5092761962617617745",
             min_amount_out: None,
             user_transfer_type: UserTransferType::TransferFromPermit2,
-            client_fee_bps: 0,
+            client_fee_units: 0,
         },
     );
 }
@@ -5302,7 +5253,7 @@ fn test_evm_single_encoding_strategy_montra_erc20_quote_sell() {
             expected_amount_out: "22834129896015656",
             min_amount_out: None,
             user_transfer_type: UserTransferType::TransferFromPermit2,
-            client_fee_bps: 0,
+            client_fee_units: 0,
         },
     );
 }
@@ -5323,7 +5274,7 @@ fn test_evm_single_encoding_strategy_montra_erc20_quote_buy() {
             expected_amount_out: "428563952001316776957803",
             min_amount_out: None,
             user_transfer_type: UserTransferType::TransferFromPermit2,
-            client_fee_bps: 0,
+            client_fee_units: 0,
         },
     );
 }
@@ -5331,7 +5282,7 @@ fn test_evm_single_encoding_strategy_montra_erc20_quote_buy() {
 /// launch token ───(Montra 0x35bd0e6a, sell)──> HYPE ───(Montra 0x850fd929, buy)──> launch token
 ///
 /// Both hops are one grouped Uniswap V4 swap, so the second Montra hop is a non-first hop of the
-/// group, settled inside the same unlock. The client takes 1% (1_000_000 fee units) of the
+/// group, settled inside the same unlock. The client takes 1% (`ONE_PERCENT_IN_FEE_UNITS`) of the
 /// 105599768801641583489401170 output, 1055997688016415834894011, and the minimum output is
 /// exactly what Alice then receives, so the slippage check binds: `binding_min` writes it, and
 /// `one_above` asks for one unit more, which the router refuses.
@@ -5359,7 +5310,7 @@ fn test_evm_single_encoding_strategy_montra_grouped_sell_then_buy(
             expected_amount_out: "105599768801641583489401170",
             min_amount_out: Some(min_amount_out),
             user_transfer_type: UserTransferType::TransferFromPermit2,
-            client_fee_bps: 1_000_000,
+            client_fee_units: ONE_PERCENT_IN_FEE_UNITS,
         },
     );
 }
