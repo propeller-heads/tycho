@@ -12,6 +12,7 @@ import {IWrapped} from "../executors/NativeWrapExecutor.sol";
 import {TychoFallbackRouter} from "./TychoFallbackRouter.sol";
 
 error HanjiFallbackRouter__AddressZero();
+error HanjiFallbackRouter__UnexpectedEth();
 
 /// @title HanjiFallbackRouter
 /// @notice A `TychoFallbackRouter` whose primary is a Hanji proxy orderbook. The orderbook runs
@@ -61,8 +62,13 @@ contract HanjiFallbackRouter is TychoFallbackRouter {
     }
 
     /// @notice Native ETH comes from the orderbook, which pays a native output and refunds a
-    /// native input it does not spend, and from `weth`, which unwraps a native input.
-    receive() external payable {}
+    /// native input it does not spend, and from `weth`, which unwraps a native input. Both happen
+    /// during a swap; ETH sent at any other time would be locked here, so it reverts.
+    receive() external payable {
+        if (!_reentrancyGuardEntered()) {
+            revert HanjiFallbackRouter__UnexpectedEth();
+        }
+    }
 
     /// @notice Runs `orderbook`, and `fallbackSwap` when the orderbook fails. Input the
     /// orderbook does not spend goes back to the caller.

@@ -26,7 +26,8 @@ import {
 import {TychoFallbackRouter} from "../../src/fallback/TychoFallbackRouter.sol";
 import {
     HanjiFallbackRouter,
-    HanjiFallbackRouter__AddressZero
+    HanjiFallbackRouter__AddressZero,
+    HanjiFallbackRouter__UnexpectedEth
 } from "../../src/fallback/HanjiFallbackRouter.sol";
 
 /// @notice Runs the router as `deploy-fallback-router.js` deploys it on Base, against Hanji's
@@ -76,6 +77,14 @@ contract HanjiFallbackRouterTest is FallbackRouterAssertions, TestUtils {
     function testRejectsZeroWeth() public {
         vm.expectRevert(HanjiFallbackRouter__AddressZero.selector);
         _deployRouter(address(0));
+    }
+
+    /// ETH sent outside a swap would be locked in the router, so it is refused.
+    function testRejectsEthOutsideASwap() public {
+        vm.deal(BOB, 1 ether);
+        vm.prank(BOB);
+        vm.expectRevert(HanjiFallbackRouter__UnexpectedEth.selector);
+        payable(address(router)).transfer(1 ether);
     }
 
     /// The orderbook fills every direction of every market, native sides included, as it fills
