@@ -682,7 +682,8 @@ def main() -> int:
         lines = [
             "### Protocol dashboard",
             "",
-            "Download the `protocol-dashboard` artifact from this run and open `index.html`.",
+            "Published to the artifact host as `integration-process` "
+            "(`integration-process-preview` from a pull request).",
             "",
             "Sources: " + ", ".join(f"{k} {v}" for k, v in sources.items()),
             "",
