@@ -16,7 +16,8 @@ fn store_feed_rounds(
     rounds: StoreSetRaw,
 ) {
     let config = config(&params).expect("invalid params");
-    let mut reads = feed_reads(&block, &config.dollar_store, &assets);
+    let mut reads =
+        feed_reads(&block, &config.dollar_store, followed_feeds(assets.get_last(ASSETS_KEY)));
     let watched: Vec<(Vec<u8>, Vec<u8>)> = followed_feeds(assets.get_last(ASSETS_KEY))
         .into_iter()
         .filter_map(|feed| {
@@ -35,9 +36,9 @@ fn store_feed_rounds(
     let mut sets: Vec<(u64, Vec<u8>, Vec<u8>)> = vec![];
     for (feed, ordinal) in reads {
         let round = match chainlink::read_feed(&feed) {
-            Some((_, round)) => round,
-            None => {
-                substreams::log::info!("cannot read feed {}", hex::encode(&feed));
+            Ok((_, round)) => round,
+            Err(error) => {
+                substreams::log::info!("cannot read feed {}: {error}", hex::encode(&feed));
                 vec![]
             }
         };

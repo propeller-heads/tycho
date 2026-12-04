@@ -13,12 +13,24 @@ fn map_components(
     assets: StoreGetArray<String>,
 ) -> Result<BlockTransactionProtocolComponents> {
     let config = config(&params)?;
-    let dollar_store = &config.dollar_store;
+    // store_assets writes a listing at its log's ordinal, so read just before it.
+    let tx_components = listing_components(&block, &config.dollar_store, |ordinal| {
+        parse_assets(assets.get_at(ordinal - 1, ASSETS_KEY))
+    });
+    Ok(BlockTransactionProtocolComponents { tx_components })
+}
+
+/// The components each `AssetListed` of the block creates, grouped by transaction: one pair with
+/// each partner listed before it. `assets_before` gives the listed assets just before an ordinal.
+pub(crate) fn listing_components(
+    block: &eth::Block,
+    dollar_store: &[u8],
+    assets_before: impl Fn(u64) -> Vec<Asset>,
+) -> Vec<TransactionProtocolComponents> {
     let mut tx_components: Vec<TransactionProtocolComponents> = vec![];
     for log in block.logs() {
         let Some((asset, _)) = asset_listed(log.log, dollar_store) else { continue };
-        // store_assets wrote this listing at the log's ordinal, so read just before it.
-        let before = parse_assets(assets.get_at(log.ordinal() - 1, ASSETS_KEY));
+        let before = assets_before(log.ordinal());
         if before
             .iter()
             .any(|a| a.address == asset.address)
@@ -34,7 +46,7 @@ fn map_components(
                 ProtocolComponent::new(&pair_id(dollar_store, &asset.address, &other.address))
                     .with_tokens(&tokens)
                     // The store: the balance lens reads the pair's reserves and queues from it.
-                    .with_attributes(&[("balance_owner", dollar_store.as_slice())])
+                    .with_attributes(&[("balance_owner", dollar_store)])
                     .as_swap_type(PROTOCOL_TYPE, ImplementationType::Custom)
             })
             .collect::<Vec<_>>();
@@ -47,5 +59,5 @@ fn map_components(
             _ => tx_components.push(TransactionProtocolComponents { tx: Some(tx), components }),
         }
     }
-    Ok(BlockTransactionProtocolComponents { tx_components })
+    tx_components
 }

@@ -4,10 +4,7 @@ use std::collections::HashMap;
 use anyhow::{anyhow, Result};
 use itertools::Itertools;
 use serde::Deserialize;
-use substreams::{
-    scalar::BigInt,
-    store::{StoreGet, StoreGetArray},
-};
+use substreams::scalar::BigInt;
 use substreams_ethereum::{pb::eth::v2 as eth, Event};
 
 use crate::{
@@ -230,10 +227,10 @@ pub(crate) fn new_feeds(block: &eth::Block, dollar_store: &[u8]) -> HashMap<Vec<
 pub(crate) fn feed_reads(
     block: &eth::Block,
     dollar_store: &[u8],
-    assets: &StoreGetArray<String>,
+    followed: Vec<Vec<u8>>,
 ) -> Vec<(Vec<u8>, u64)> {
     let listed = new_feeds(block, dollar_store);
-    followed_feeds(assets.get_last(ASSETS_KEY))
+    followed
         .into_iter()
         .filter_map(|feed| {
             let ordinal = listed

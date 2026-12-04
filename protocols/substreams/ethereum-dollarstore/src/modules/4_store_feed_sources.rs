@@ -14,11 +14,13 @@ fn store_feed_sources(
     sources: StoreSetRaw,
 ) {
     let config = config(&params).expect("invalid params");
-    for (feed, ordinal) in feed_reads(&block, &config.dollar_store, &assets) {
+    for (feed, ordinal) in
+        feed_reads(&block, &config.dollar_store, followed_feeds(assets.get_last(ASSETS_KEY)))
+    {
         let source = match chainlink::read_feed(&feed) {
-            Some((source, _)) => source,
-            None => {
-                substreams::log::info!("cannot read feed {}", hex::encode(&feed));
+            Ok((source, _)) => source,
+            Err(error) => {
+                substreams::log::info!("cannot read feed {}: {error}", hex::encode(&feed));
                 vec![]
             }
         };

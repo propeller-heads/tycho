@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
 use itertools::Itertools;
@@ -85,31 +85,12 @@ fn map_protocol_changes(
             .entry(tx.index as u64)
             .or_insert_with(|| TransactionChangesBuilder::new(&Transaction::from(tx)));
         for tokens in &after_pairs {
-            let existed = before_pairs.contains(tokens);
-            let before = if existed {
-                pair_attributes(&before_state, tokens, &config.reviewed_implementations)
-            } else {
-                BTreeMap::new()
-            };
+            let before = before_pairs
+                .contains(tokens)
+                .then(|| pair_attributes(&before_state, tokens, &config.reviewed_implementations));
             let after = pair_attributes(&after_state, tokens, &config.reviewed_implementations);
             let component_id = pair_id(dollar_store, &tokens[0], &tokens[1]);
-            let attributes = attribute_changes(&before, &after);
-            if !attributes.is_empty() {
-                builder.add_entity_change(&EntityChanges {
-                    component_id: component_id.clone(),
-                    attributes,
-                });
-            }
-            let (old, new) = (pair_balances(&before), pair_balances(&after));
-            for (i, token) in tokens.iter().enumerate() {
-                if !existed || old[i] != new[i] {
-                    builder.add_balance_change(&BalanceChange {
-                        token: token.clone(),
-                        balance: balance_bytes(&new[i]),
-                        component_id: component_id.clone().into_bytes(),
-                    });
-                }
-            }
+            emit_pair_changes(builder, &component_id, tokens, before.as_ref(), &after);
         }
     }
 

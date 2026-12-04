@@ -21,7 +21,7 @@
 use substreams::scalar::BigInt;
 use substreams_ethereum::{
     pb::eth::{
-        rpc::{RpcCall, RpcCalls},
+        rpc::{RpcCall, RpcCalls, RpcResponse},
         v2::{Block, Log, TransactionTrace},
     },
     rpc::eth_call,
@@ -39,9 +39,31 @@ pub const ROUND_WORDS: usize = 6;
 /// A feed's source as stored: its address (20 bytes), phase (8 bytes) and decimals (32 bytes).
 pub const SOURCE_LEN: usize = 20 + 8 + 32;
 
-/// Reads the feed's source and its latest round in one batch. `None` if a call fails or returns
-/// too little.
-pub fn read_feed(feed: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+/// Why a feed could not be read. Every cause leaves the feed without a source or round, so the
+/// pairs offering its asset refuse to trade.
+#[derive(Debug, PartialEq)]
+pub enum FeedReadError {
+    /// `aggregator()` failed: the feed is not an `EACAggregatorProxy`, which this module refuses
+    /// for good (a bare aggregator may be access controlled).
+    NotAProxy,
+    /// `latestRoundData()` failed or returned fewer than five words.
+    NoRound,
+    /// `decimals()` failed or returned less than a word.
+    NoDecimals,
+}
+
+impl std::fmt::Display for FeedReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NotAProxy => "aggregator() failed: not an EACAggregatorProxy",
+            Self::NoRound => "latestRoundData() failed or returned too little",
+            Self::NoDecimals => "decimals() failed or returned too little",
+        })
+    }
+}
+
+/// Reads the feed's source and its latest round in one batch.
+pub fn read_feed(feed: &[u8]) -> Result<(Vec<u8>, Vec<u8>), FeedReadError> {
     let calls = RpcCalls {
         calls: [
             functions::Aggregator {}.encode(),
@@ -52,26 +74,30 @@ pub fn read_feed(feed: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
         .map(|data| RpcCall { to_addr: feed.to_vec(), data })
         .collect(),
     };
-    let responses = eth_call(&calls).responses;
-    let [aggregator, round, decimals] = responses.as_slice() else { return None };
-    if aggregator.failed ||
-        round.failed ||
-        decimals.failed ||
-        aggregator.raw.len() < 32 ||
-        round.raw.len() < 5 * 32 ||
-        decimals.raw.len() < 32
-    {
-        return None;
-    }
-    let mut source = aggregator.raw[12..32].to_vec();
+    parse_feed(&eth_call(&calls).responses)
+}
+
+/// The source and the latest round, as stored, from the responses to `aggregator()`,
+/// `latestRoundData()` and `decimals()`, in that order.
+pub fn parse_feed(responses: &[RpcResponse]) -> Result<(Vec<u8>, Vec<u8>), FeedReadError> {
+    let answered = |i: usize, len: usize| {
+        responses
+            .get(i)
+            .filter(|r| !r.failed && r.raw.len() >= len)
+            .map(|r| r.raw.as_slice())
+    };
+    let aggregator = answered(0, 32).ok_or(FeedReadError::NotAProxy)?;
+    let round = answered(1, 5 * 32).ok_or(FeedReadError::NoRound)?;
+    let decimals = answered(2, 32).ok_or(FeedReadError::NoDecimals)?;
+    let mut source = aggregator[12..32].to_vec();
     // The round id is `phase << 64 | aggregator round`: bytes 16-23 of its word.
-    source.extend_from_slice(&round.raw[16..24]);
-    source.extend_from_slice(&decimals.raw[..32]);
-    let mut latest = round.raw[..64].to_vec();
+    source.extend_from_slice(&round[16..24]);
+    source.extend_from_slice(&decimals[..32]);
+    let mut latest = round[..64].to_vec();
     latest.extend_from_slice(&[0u8; 32]);
-    latest.extend_from_slice(&round.raw[96..160]);
-    latest.extend_from_slice(&decimals.raw[..32]);
-    Some((source, latest))
+    latest.extend_from_slice(&round[96..160]);
+    latest.extend_from_slice(&decimals[..32]);
+    Ok((source, latest))
 }
 
 /// The address whose `AnswerUpdated` events carry a stored source's rounds.
@@ -214,6 +240,56 @@ mod tests {
         // Another contract's event is not this feed's.
         let other = Log { address: h(&"11".repeat(20)), ..log };
         assert_eq!(round_from_event(&source(), &other), None);
+    }
+
+    /// The USDC / USD feed's answers at block 26517900 (`cast call --block 26517900`).
+    fn responses() -> Vec<RpcResponse> {
+        [
+            "00000000000000000000000054bcc589d9743e521c64233706fc8cb36d275b07",
+            "000000000000000000000000000000000000000000000004000000000000004f\
+             0000000000000000000000000000000000000000000000000000000005f5aa50\
+             000000000000000000000000000000000000000000000000000000006b0ab449\
+             000000000000000000000000000000000000000000000000000000006b0ab45f\
+             000000000000000000000000000000000000000000000004000000000000004f",
+            "0000000000000000000000000000000000000000000000000000000000000008",
+        ]
+        .into_iter()
+        .map(|raw| RpcResponse { raw: h(&raw.replace(' ', "")), failed: false })
+        .collect()
+    }
+
+    #[test]
+    fn a_feed_read_gives_the_source_and_the_round() {
+        let (source_read, round) = parse_feed(&responses()).unwrap();
+        // The aggregator, the phase from the round id's bytes 16-23, the decimals.
+        assert_eq!(source_read, source());
+        let round_id = h("000000000000000000000000000000000000000000000004000000000000004f");
+        assert_eq!(round_word(&round, 0), round_id.as_slice());
+        assert_eq!(round_word(&round, 1), uint_word(99_986_000).as_slice());
+        // startedAt is not kept.
+        assert_eq!(round_word(&round, 2), [0u8; 32].as_slice());
+        assert_eq!(round_word(&round, 3), uint_word(1_795_863_647).as_slice());
+        assert_eq!(round_word(&round, 4), round_id.as_slice());
+        assert_eq!(round_word(&round, 5), uint_word(8).as_slice());
+        // The same round as the AnswerUpdated it follows from.
+        let log = answer_updated(99_986_000, &uint_word(79), &uint_word(1_795_863_647));
+        assert_eq!(round_from_event(&source_read, &log), Some(round));
+    }
+
+    #[test]
+    fn each_failed_feed_call_is_named() {
+        let failed = |i: usize| {
+            let mut responses = responses();
+            responses[i].failed = true;
+            parse_feed(&responses)
+        };
+        assert_eq!(failed(0), Err(FeedReadError::NotAProxy));
+        assert_eq!(failed(1), Err(FeedReadError::NoRound));
+        assert_eq!(failed(2), Err(FeedReadError::NoDecimals));
+        let mut short = responses();
+        short[1].raw.truncate(4 * 32);
+        assert_eq!(parse_feed(&short), Err(FeedReadError::NoRound));
+        assert_eq!(parse_feed(&[]), Err(FeedReadError::NotAProxy));
     }
 
     #[test]

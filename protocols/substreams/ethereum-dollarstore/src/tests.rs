@@ -1,6 +1,7 @@
 //! Tests across the modules.
 use std::collections::{BTreeMap, HashMap};
 
+use itertools::Itertools;
 use substreams::scalar::BigInt;
 use substreams_ethereum::pb::eth::v2 as eth;
 use tycho_substreams::prelude::*;
@@ -638,4 +639,185 @@ fn the_changes_module_needs_reviewed_implementations() {
     ))
     .unwrap();
     assert!(require_reviewed(&both).is_ok());
+}
+
+#[test]
+fn an_address_must_be_20_bytes() {
+    // Valid hex of the wrong length reaches the length check.
+    let short = address(&USDC[..38]).unwrap_err();
+    assert!(
+        short
+            .to_string()
+            .contains("not a 20-byte address"),
+        "{short}"
+    );
+    assert!(address(&format!("{USDC}00")).is_err());
+    assert_eq!(address(USDC).unwrap(), addr(USDC));
+    assert!(
+        config(&format!("dollar_store={STORE}&reviewed_implementations={}", &USDC[..38])).is_err()
+    );
+}
+
+/// A successful transaction with `logs` in its receipt and one call per `(ordinal, reverted)`
+/// writing `account`'s storage.
+fn tx_at(
+    index: u32,
+    logs: Vec<eth::Log>,
+    account: &str,
+    writes: &[(u64, bool)],
+) -> eth::TransactionTrace {
+    eth::TransactionTrace {
+        index,
+        status: 1,
+        hash: vec![index as u8; 32],
+        receipt: Some(eth::TransactionReceipt { logs, ..Default::default() }),
+        calls: writes
+            .iter()
+            .map(|(ordinal, reverted)| eth::Call {
+                state_reverted: *reverted,
+                storage_changes: vec![eth::StorageChange {
+                    address: addr(account),
+                    ordinal: *ordinal,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    }
+}
+
+fn with_ordinal(log: eth::Log, ordinal: u64) -> eth::Log {
+    eth::Log { ordinal, ..log }
+}
+
+#[test]
+fn a_feed_is_read_at_its_last_listing_or_write() {
+    let listing = with_ordinal(asset_listed_log(STORE, 1), 5);
+    let block = eth::Block {
+        transaction_traces: vec![
+            // Lists USDG with USDG_FEED at 5; the feed proxy writes at 9; a reverted call at 20.
+            tx_at(0, vec![listing.clone()], USDG_FEED, &[(9, false), (20, true)]),
+            // A failed transaction's writes do not count.
+            eth::TransactionTrace { status: 2, ..tx_at(1, vec![], USDG_FEED, &[(30, false)]) },
+        ],
+        ..Default::default()
+    };
+    assert_eq!(crate::chainlink::last_write_ordinal(&block, &addr(USDG_FEED)), Some(9));
+    assert_eq!(crate::chainlink::last_write_ordinal(&block, &addr(USDC)), None);
+    let other_feed = addr(&"22".repeat(20));
+    assert_eq!(
+        feed_reads(&block, &addr(STORE), vec![addr(USDG_FEED), other_feed.clone()]),
+        vec![(addr(USDG_FEED), 9)]
+    );
+    // Listed but not written: read at the listing.
+    let listed_only = eth::Block {
+        transaction_traces: vec![tx_at(0, vec![listing], USDC, &[(9, false)])],
+        ..Default::default()
+    };
+    assert_eq!(
+        feed_reads(&listed_only, &addr(STORE), vec![addr(USDG_FEED)]),
+        vec![(addr(USDG_FEED), 5)]
+    );
+    // A listing by another contract is not the store's.
+    let foreign = eth::Block {
+        transaction_traces: vec![tx_at(
+            0,
+            vec![with_ordinal(asset_listed_log(USDC, 1), 5)],
+            USDC,
+            &[],
+        )],
+        ..Default::default()
+    };
+    assert_eq!(feed_reads(&foreign, &addr(STORE), vec![addr(USDG_FEED)]), vec![]);
+}
+
+#[test]
+fn listings_in_one_transaction_share_its_components_entry() {
+    use crate::modules::map_components::listing_components;
+    // `asset_listed_log` lists USDG; list it as a spoke against two hubs already listed.
+    let hubs = vec![asset(USDC, PoolKind::Hub), asset(USDS, PoolKind::Hub)];
+    let listing = |ordinal| with_ordinal(asset_listed_log(STORE, 1), ordinal);
+    let one_tx = eth::Block {
+        transaction_traces: vec![tx_at(0, vec![listing(1), listing(2)], USDC, &[])],
+        ..Default::default()
+    };
+    // The second listing of the same asset sees it listed and creates nothing.
+    let assets_before = |ordinal: u64| {
+        let mut assets = hubs.clone();
+        if ordinal > 1 {
+            assets.push(asset(USDG, PoolKind::Spoke));
+        }
+        assets
+    };
+    let components = listing_components(&one_tx, &addr(STORE), assets_before);
+    assert_eq!(components.len(), 1);
+    assert_eq!(components[0].components.len(), 2);
+    let ids: Vec<_> = components[0]
+        .components
+        .iter()
+        .map(|c| c.id.clone())
+        .collect();
+    assert_eq!(
+        ids,
+        vec![
+            pair_id(&addr(STORE), &addr(USDG), &addr(USDC)),
+            pair_id(&addr(STORE), &addr(USDG), &addr(USDS))
+        ]
+    );
+    assert_eq!(components[0].components[0].static_att[0].value, addr(STORE));
+
+    // Listings in two transactions: one entry each.
+    let two_txs = eth::Block {
+        transaction_traces: vec![
+            tx_at(0, vec![listing(1)], USDC, &[]),
+            tx_at(1, vec![listing(5)], USDC, &[]),
+        ],
+        ..Default::default()
+    };
+    let components = listing_components(&two_txs, &addr(STORE), |_| hubs.clone());
+    assert_eq!(components.len(), 2);
+    assert_eq!(
+        components
+            .iter()
+            .map(|c| c.tx.as_ref().unwrap().index)
+            .collect::<Vec<_>>(),
+        vec![0, 1]
+    );
+}
+
+#[test]
+fn a_new_pair_emits_both_balances_and_an_existing_one_what_changed() {
+    let tokens = [addr(USDC), addr(USDS)];
+    let pair = |reserve: u128| listed_pair((0, 0), &[("t0_reserve", reserve), ("t1_reserve", 0)]);
+    let changes = |before: Option<&BTreeMap<String, Vec<u8>>>,
+                   after: &BTreeMap<String, Vec<u8>>| {
+        let mut builder = TransactionChangesBuilder::new(&Transaction {
+            hash: vec![1; 32],
+            ..Default::default()
+        });
+        emit_pair_changes(&mut builder, "pair", &tokens, before, after);
+        builder.build()
+    };
+    // Created: every attribute and both balances, the zero one included.
+    let created = changes(None, &pair(10)).unwrap();
+    let balances: Vec<_> = created
+        .balance_changes
+        .iter()
+        .map(|b| (b.token.clone(), b.balance.clone()))
+        .sorted()
+        .collect();
+    assert_eq!(balances, vec![(addr(USDC), vec![10]), (addr(USDS), vec![0])]);
+    assert!(created.entity_changes[0]
+        .attributes
+        .iter()
+        .all(|a| a.change == i32::from(ChangeType::Creation)));
+    // Unchanged: nothing.
+    assert!(changes(Some(&pair(10)), &pair(10)).is_none());
+    // One reserve moved: its attribute and its balance only.
+    let moved = changes(Some(&pair(10)), &pair(12)).unwrap();
+    assert_eq!(moved.balance_changes.len(), 1);
+    assert_eq!(moved.balance_changes[0].token, addr(USDC));
+    assert_eq!(moved.balance_changes[0].balance, vec![12]);
+    assert_eq!(moved.entity_changes[0].attributes.len(), 1);
 }

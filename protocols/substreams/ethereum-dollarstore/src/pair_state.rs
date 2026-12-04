@@ -242,6 +242,39 @@ pub(crate) fn pair_balances(attrs: &BTreeMap<String, Vec<u8>>) -> [BigInt; 2] {
     })
 }
 
+/// Emits the pair's attribute and balance changes from `before` to `after`. A pair created in the
+/// transaction has no `before`: every attribute is a creation and both balances are emitted, zero
+/// included. An existing pair emits only what changed.
+pub(crate) fn emit_pair_changes(
+    builder: &mut TransactionChangesBuilder,
+    component_id: &str,
+    tokens: &[Vec<u8>; 2],
+    before: Option<&BTreeMap<String, Vec<u8>>>,
+    after: &BTreeMap<String, Vec<u8>>,
+) {
+    let attributes = attribute_changes(before.unwrap_or(&BTreeMap::new()), after);
+    if !attributes.is_empty() {
+        builder.add_entity_change(&EntityChanges {
+            component_id: component_id.to_string(),
+            attributes,
+        });
+    }
+    let old = before.map(pair_balances);
+    let new = pair_balances(after);
+    for (i, token) in tokens.iter().enumerate() {
+        if old
+            .as_ref()
+            .is_none_or(|old| old[i] != new[i])
+        {
+            builder.add_balance_change(&BalanceChange {
+                token: token.clone(),
+                balance: balance_bytes(&new[i]),
+                component_id: component_id.as_bytes().to_vec(),
+            });
+        }
+    }
+}
+
 /// A balance as Tycho stores it: big-endian, at least one byte.
 pub(crate) fn balance_bytes(balance: &BigInt) -> Vec<u8> {
     trimmed(&balance.to_bytes_be().1)

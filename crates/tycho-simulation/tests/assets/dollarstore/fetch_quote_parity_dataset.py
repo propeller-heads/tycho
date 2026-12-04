@@ -80,6 +80,7 @@ USDG = "0xe343167631d89b6ffc58b88d6b7fb0228795491d"
 
 REVIEWED_IMPLEMENTATION = "0x921b754eed24a38834ee2addc96fdd60f500b2d9"
 USDS = "0xdc035d45d973e3ec169d2276ddab16f1e407384f"
+PYUSD = "0x6c3ea9036406852006290770bedfcaba0e23a0e8"
 
 RECENT = 26_517_900
 # Every hub direction has liquidity here, so pausing the hub or staling the USDC feed shows.
@@ -367,6 +368,10 @@ def queued(offer: str, want: str, pool: int, amounts: list[int], first_id: int =
     return out
 
 
+def reserve_slot(pool: int, asset: str) -> int:
+    return mapping_slot(address_word(asset), mapping_slot(word(pool), REGISTRY + 2))
+
+
 def feed_of(rpc: str, block: int, asset: str) -> str:
     return asset_config(Chain(rpc, block, {}, {}), asset)["feed"]
 
@@ -406,6 +411,14 @@ def main() -> None:
         record(rpc, "two_positions_settle", LIQUID, queued(USDS, USDC, 0, [100_000 * 10**6, 200_000 * 10**6])),
         record(rpc, "second_position_blocks", LIQUID, queued(USDS, USDC, 0, [10**12, 2 * 10**12])),
         record(rpc, "nine_positions_block", LIQUID, queued(USDS, USDC, 0, [1_000 * 10**6] * 9)),
+        # The PYUSD spoke (pool 2) never held liquidity on mainnet: fund its PYUSD reserve and its
+        # DLRS reserve with amounts no other pool holds, so a slot read from the wrong pool shows.
+        record(
+            rpc,
+            "pyusd_funded",
+            RECENT,
+            {reserve_slot(2, PYUSD): 500_000 * 10**6, pool_base(2) + 2: 300_000 * 10**6},
+        ),
     ]
     slots = [
         {k: case.pop(k) for k in ("name", "block", "slots", "rounds")}
