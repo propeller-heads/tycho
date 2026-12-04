@@ -902,11 +902,6 @@ impl ChainGateway for CachedGateway {
     async fn get_tx(&self, hash: &TxHash) -> Result<Transaction, StorageError> {
         Err(old_gateway_off("get_tx"))
     }
-
-    #[instrument(skip_all)]
-    async fn revert_state(&self, to: &BlockIdentifier) -> Result<(), StorageError> {
-        Err(old_gateway_off("revert_state"))
-    }
 }
 
 #[expect(unused_variables, reason = "the old gateway that served these methods is off")]
