@@ -1613,6 +1613,57 @@ mod tests {
         assert_eq!(message, USED_UP_BY_FILL);
     }
 
+    /// A fill that stops at a bin's end skips the empty bins after it to the next bin with
+    /// liquidity. With 1500 USDC of inventory, a fill one unit short of the cap leaves the next
+    /// unit in the capped bin, and a fill that reaches the cap leaves the side used up.
+    #[test]
+    fn spot_price_after_a_fill_skips_empty_bins_and_ends_at_the_cap() {
+        let mut state = two_bin_bid_state();
+        let end_of_bin_1 = state.bid_ask.depth.bids[0].clone();
+        state
+            .bid_ask
+            .depth
+            .bids
+            .insert(1, end_of_bin_1.clone());
+        state
+            .bid_ask
+            .depth
+            .bids
+            .insert(1, end_of_bin_1);
+        let mut capped = two_bin_bid_state();
+        capped.bid_ask.total_token1_available = Some(big("1500000000"));
+
+        let past_empty_bins = sell_weth(&state, 1_000_000_000_000_000_000).unwrap();
+        let short_of_the_cap = sell_weth(&capped, 499_999_999_999_999_999).unwrap();
+        let at_the_cap = sell_weth(&capped, 500_000_000_000_000_000).unwrap();
+        let price = |result: &GetAmountOutResult| metric_state(result).spot_price(&weth(), &usdc());
+
+        assert_eq!(price(&past_empty_bins).unwrap(), 2000.0);
+        assert_eq!(price(&short_of_the_cap).unwrap(), 3000.0);
+        let Err(SimulationError::InvalidInput(message, None)) = price(&at_the_cap) else {
+            panic!("a side filled to the cap has no spot price");
+        };
+        assert_eq!(message, USED_UP_BY_FILL);
+    }
+
+    /// A fill on a side Metric no longer prices, as a hand-built state can carry, has no spot
+    /// price.
+    #[test]
+    fn spot_price_after_a_fill_refuses_an_untradable_side() {
+        let mut state = state_without_bid();
+        state.fill = Some(MetricFill {
+            direction: MetricDirection::ZeroForOne,
+            amount_in: big("1000000000000000000"),
+            amount_out: big("3000000000"),
+        });
+
+        let Err(SimulationError::InvalidInput(message, None)) = state.spot_price(&weth(), &usdc())
+        else {
+            panic!("an untradable side has no spot price");
+        };
+        assert_eq!(message, NO_TRADABLE_SIDE);
+    }
+
     /// The USDC per WETH a sale of 1e-4 WETH on `state` pays.
     fn next_sale_price(state: &MetricState) -> f64 {
         let sold = 100_000_000_000_000u128;
@@ -1712,8 +1763,9 @@ mod tests {
 
     /// A bid bin of 1 WETH for 3000 USDC closing at 1800 is far steeper than Metric's bins: its
     /// price would run from 9000 down to 1800, and the walk pays less for 0.3 WETH than for 0.25. A
-    /// continuation into that dip pays nothing and the fill keeps the larger output, so the legs
-    /// still sum to the merged swap.
+    /// continuation into that dip pays nothing and the fill keeps the larger output, so no output
+    /// is paid twice. Legs that end in the dip pay more than one merged swap of their total; a leg
+    /// that leaves the dip brings the total back to the merged swap.
     #[test]
     fn continuation_the_depth_pays_less_for_pays_nothing() {
         let mut state = state();
@@ -1727,13 +1779,9 @@ mod tests {
         let second = sell_weth(metric_state(&first), 50_000_000_000_000_000).unwrap();
         let third = sell_weth(metric_state(&second), 600_000_000_000_000_000).unwrap();
         let merged = sell_weth(&state, 900_000_000_000_000_000).unwrap();
+        let merged_in_the_dip = sell_weth(&state, 300_000_000_000_000_000).unwrap();
 
-        assert!(
-            sell_weth(&state, 300_000_000_000_000_000)
-                .unwrap()
-                .amount <
-                first.amount
-        );
+        assert!(merged_in_the_dip.amount < first.amount);
         assert_eq!(second.amount, BigUint::ZERO);
         assert_eq!(second.gas, BigUint::ZERO);
         assert_eq!(first.amount + second.amount + third.amount, merged.amount);
