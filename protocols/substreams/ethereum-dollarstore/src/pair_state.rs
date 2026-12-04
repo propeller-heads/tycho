@@ -129,10 +129,11 @@ pub(crate) fn pair_attributes(
     // Tycho's pause model: `paused` is present ([1]) while the pair cannot trade at all, and
     // deleted when it can again: the store is paused, the implementation is not reviewed, or the
     // store's own state refuses both directions. A direction is refused by `classifyRoute` (a
-    // token unlisted, both tokens spokes, which a relisting can leave, the spoke paused, or a spoke
-    // offered while it winds down) or by
-    // `canInflow`'s storage gates on the offered token (its deposits or its pool paused). The
-    // feed gates depend on the block's time, so the simulation reads them instead.
+    // token unlisted, the spoke paused, or a spoke offered while it winds down) or by
+    // `canInflow`'s storage gates on the offered token (its deposits or its pool paused). Both
+    // tokens spokes refuses both as well; only spokes are ever unlisted, so no relisting leaves
+    // such a pair, and the check only guards a state the reviewed implementation cannot reach.
+    // The feed gates depend on the block's time, so the simulation reads them instead.
     let spoke_to_spoke = offers[0].0 != 0 && offers[1].0 != 0;
     let refused = |(pool, deposit_paused): (u16, bool)| {
         let pool_paused = if pool == 0 { hub_paused } else { spoke_paused };
@@ -280,5 +281,6 @@ pub(crate) fn emit_pair_changes(
 
 /// A balance as Tycho stores it: big-endian, at least one byte.
 pub(crate) fn balance_bytes(balance: &BigInt) -> Vec<u8> {
-    trimmed(&balance.to_bytes_be().1)
+    // num-bigint writes no leading zeros, and zero as one zero byte.
+    balance.to_bytes_be().1
 }

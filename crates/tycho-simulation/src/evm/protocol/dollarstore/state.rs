@@ -32,14 +32,14 @@ use crate::evm::{
 /// estimator charges the user's transfer and the approval on their own.
 /// `testGasOfSettledPositions` in `tycho-execution/contracts/test/protocols/DollarStore.t.sol`
 /// measures every route kind (run it with `-vv` for the figures) and fails if this is below the
-/// dearest or more than 5,000 above it; `gas_constants_match_the_forge_test` fails if this and
-/// `DOLLARSTORE_SWAP_GAS` there differ.
+/// dearest or more than 5,000 above it. It reads the figure from `assets/gas.json`, and
+/// `gas_constants_match_the_gas_file` fails if this differs from that file.
 pub(super) const SWAP_GAS: u64 = 155_000;
 /// Gas each queued position a swap settles adds above `SWAP_GAS`: the token transfer to its owner
 /// and the queue writes. The same test settles 1, 2, 4 and 8 positions, from the opposite queue and
 /// from reserves, paying USDC to owners that held none, and fails if `SWAP_GAS + n * SETTLE_GAS`
 /// is below a swap that settles `n`, or this is more than 5,000 above the most one position adds.
-/// It is `DOLLARSTORE_SETTLE_GAS` there.
+/// It is `settle_gas` in `assets/gas.json`.
 pub(super) const SETTLE_GAS: u64 = 81_000;
 /// `SwapRouteLib.MAX_INLINE_SETTLE`: same-direction positions settled before a swap reaches
 /// reserves.
@@ -52,7 +52,7 @@ const STATUS_WINDING_DOWN: u8 = 1;
 
 /// The latest round of an asset's price feed, as `latestRoundData()` and `decimals()` return it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FeedRound {
+pub(super) struct FeedRound {
     pub(super) round_id: U256,
     /// The answer as a raw two's-complement `int256` word.
     pub(super) answer: U256,
@@ -63,7 +63,7 @@ pub struct FeedRound {
 
 /// One token of the pair, from its `assetConfig`, its reserve in its own pool and its feed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Asset {
+pub(super) struct Asset {
     pub(super) address: Bytes,
     pub(super) pool_id: u16,
     pub(super) scaling: U256,
@@ -77,7 +77,7 @@ pub struct Asset {
 
 /// The spoke pool of a hub-spoke pair.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Spoke {
+pub(super) struct Spoke {
     pub(super) paused: bool,
     pub(super) status: u8,
     pub(super) dlrs_reserve: U256,
@@ -86,7 +86,7 @@ pub struct Spoke {
 
 /// A directed queue of the pair.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Queue {
+pub(super) struct Queue {
     pub(super) head: u64,
     pub(super) count: U256,
     pub(super) depth: U256,
@@ -94,13 +94,13 @@ pub struct Queue {
 
 /// A queued position: its remaining escrow in units and the next position of its queue.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Position {
+pub(super) struct Position {
     pub(super) amount: U256,
     pub(super) next: u64,
 }
 
-/// State of one DollarStore pair. `tokens[0] < tokens[1]`; queue `queues[0]` offers token 0 for
-/// token 1 and `queues[1]` the reverse.
+/// State of one DollarStore pair: its two tokens in address order, and the queue offering each
+/// for the other.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[expect(
     clippy::struct_excessive_bools,
@@ -176,10 +176,15 @@ impl DollarStoreState {
             return Err(refused("the store is paused"));
         }
         let (o, w) = (&self.tokens[offer], &self.tokens[want]);
-        // A listed asset always has a scaling factor; the check keeps unit maths from dividing
-        // by zero on a partial snapshot.
-        if !o.listed || !w.listed || o.scaling.is_zero() || w.scaling.is_zero() {
+        if !o.listed || !w.listed {
             return Err(refused("an asset is not listed"));
+        }
+        // The store sets a listed asset's scaling factor when it lists it, so zero means the
+        // indexed state is broken, not that the store refuses; it would also divide by zero.
+        if o.scaling.is_zero() || w.scaling.is_zero() {
+            return Err(SimulationError::FatalError(
+                "DollarStore lists an asset with no scaling factor".to_string(),
+            ));
         }
         let kind = match (o.pool_id, w.pool_id) {
             (0, 0) => RouteKind::HubToHub,
@@ -208,6 +213,8 @@ impl DollarStoreState {
         if asset.deposit_paused {
             return Err(refused("deposits of the offered asset are paused"));
         }
+        // `route` already refuses a paused spoke, so only the hub arm can refuse here; the spoke
+        // arm mirrors `PegLib.canInflow`, which checks the offered asset's pool whatever it is.
         let pool_paused = if asset.pool_id == 0 {
             self.hub_paused
         } else {

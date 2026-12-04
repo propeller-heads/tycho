@@ -8,8 +8,9 @@
 //! Rounds come from `AnswerUpdated` events. For an `EACAggregatorProxy` the source is its current
 //! aggregator, and the proxy reports the aggregator's round `r` as round `phase << 64 | r`, the
 //! answer and `updatedAt` as the event gives them, and the same id as `answeredInRound`. A feed
-//! with no `aggregator()` is not followed, and its asset is refused: a bare aggregator may be
-//! access controlled, readable by this package's calls but not by the store.
+//! with no `aggregator()` gets no source, and its asset is refused: a bare aggregator may be
+//! access controlled, readable by this package's calls but not by the store. A package that keeps
+//! following such a feed reads it again whenever it writes storage.
 //!
 //! `eth_call`, batched, reads what no event carries: the source, and the round as it stands at the
 //! end of the block, so a package needs at most one read per feed and block. It runs when a
@@ -19,11 +20,10 @@
 //! aggregator that records rounds some other way, reconfigures, or emits a round out of range). An
 //! OCR aggregator's `transmit` both writes and emits, so a feed in steady state is followed from
 //! its events alone.
-use substreams::scalar::BigInt;
 use substreams_ethereum::{
     pb::eth::{
         rpc::{RpcCall, RpcCalls, RpcResponse},
-        v2::{Block, Log, TransactionTrace},
+        v2::{Log, TransactionTrace},
     },
     rpc::eth_call,
     Event,
@@ -32,6 +32,7 @@ use substreams_ethereum::{
 use crate::{
     abi::chainlink_feed::{events::AnswerUpdated, functions},
     slots::uint_word,
+    trace,
 };
 
 /// A round as stored: roundId, answer, startedAt (0), updatedAt, answeredInRound, decimals.
@@ -45,7 +46,7 @@ pub const SOURCE_LEN: usize = 20 + 8 + 32;
 #[derive(Debug, PartialEq)]
 pub enum FeedReadError {
     /// `aggregator()` failed: the feed is not an `EACAggregatorProxy`, which this module refuses
-    /// for good (a bare aggregator may be access controlled).
+    /// (a bare aggregator may be access controlled) for as long as `aggregator()` fails.
     NotAProxy,
     /// `latestRoundData()` failed or returned fewer than five words.
     NoRound,
@@ -65,7 +66,13 @@ impl std::fmt::Display for FeedReadError {
 
 /// Reads the feed's source and its latest round in one batch.
 pub fn read_feed(feed: &[u8]) -> Result<(Vec<u8>, Vec<u8>), FeedReadError> {
-    let calls = RpcCalls {
+    parse_feed(&eth_call(&feed_calls(feed)).responses)
+}
+
+/// The batch `read_feed` sends: `aggregator()`, `latestRoundData()` and `decimals()`, in the order
+/// `parse_feed` reads their answers.
+pub fn feed_calls(feed: &[u8]) -> RpcCalls {
+    RpcCalls {
         calls: [
             functions::Aggregator {}.encode(),
             functions::LatestRoundData {}.encode(),
@@ -74,12 +81,10 @@ pub fn read_feed(feed: &[u8]) -> Result<(Vec<u8>, Vec<u8>), FeedReadError> {
         .into_iter()
         .map(|data| RpcCall { to_addr: feed.to_vec(), data })
         .collect(),
-    };
-    parse_feed(&eth_call(&calls).responses)
+    }
 }
 
-/// The source and the latest round, as stored, from the responses to `aggregator()`,
-/// `latestRoundData()` and `decimals()`, in that order.
+/// The source and the latest round, as stored, from the answers to `feed_calls`, in its order.
 pub fn parse_feed(responses: &[RpcResponse]) -> Result<(Vec<u8>, Vec<u8>), FeedReadError> {
     let answered = |i: usize, len: usize| {
         responses
@@ -106,22 +111,6 @@ pub fn source_address(source: &[u8]) -> Option<&[u8]> {
     (source.len() == SOURCE_LEN).then(|| &source[..20])
 }
 
-/// A non-negative event integer that fits in 64 bits.
-fn small(value: &BigInt) -> Option<u64> {
-    if *value < BigInt::zero() {
-        return None;
-    }
-    let (_, bytes) = value.to_bytes_be();
-    if bytes.len() > 8 {
-        return None;
-    }
-    Some(
-        bytes
-            .iter()
-            .fold(0u64, |acc, b| (acc << 8) | *b as u64),
-    )
-}
-
 /// The round a feed reports after its source's `AnswerUpdated`, if `log` is one. An event whose
 /// round or time does not fit in 64 bits (no Chainlink aggregator emits one) is logged and
 /// skipped, and `needs_read` then re-reads the round.
@@ -131,7 +120,7 @@ pub fn round_from_event(source: &[u8], log: &Log) -> Option<Vec<u8>> {
     }
     let event = AnswerUpdated::match_and_decode(log)?;
     let (Some(aggregator_round), Some(updated_at)) =
-        (small(&event.round_id), small(&event.updated_at))
+        (u64::try_from(&event.round_id).ok(), u64::try_from(&event.updated_at).ok())
     else {
         substreams::log::info!("AnswerUpdated out of range from {}", hex::encode(&log.address));
         return None;
@@ -157,39 +146,17 @@ pub fn round_from_event(source: &[u8], log: &Log) -> Option<Vec<u8>> {
     Some(round)
 }
 
-/// Whether a non-reverted call of the transaction writes `account`'s storage.
-pub fn writes(tx: &TransactionTrace, account: &[u8]) -> bool {
-    tx.calls
-        .iter()
-        .filter(|call| !call.state_reverted)
-        .flat_map(|call| call.storage_changes.iter())
-        .any(|change| change.address == account)
-}
-
 /// Whether the transaction leaves the feed's round unknown to the events: the source writes
 /// storage but logs no `AnswerUpdated` that `round_from_event` reads.
 pub fn needs_read(tx: &TransactionTrace, source: &[u8]) -> bool {
     let Some(address) = source_address(source) else { return false };
-    writes(tx, address) &&
-        !tx.logs_with_calls()
-            .any(|(log, _)| round_from_event(source, log).is_some())
+    trace::storage_writes(tx).any(|change| change.address == address) &&
+        !trace::logs(tx).any(|log| round_from_event(source, log).is_some())
 }
 
 /// The word `index` of a stored round.
 pub fn round_word(round: &[u8], index: usize) -> &[u8] {
     &round[32 * index..32 * (index + 1)]
-}
-
-/// The last ordinal at which a non-reverted call of the block writes `account`'s storage.
-pub fn last_write_ordinal(block: &Block, account: &[u8]) -> Option<u64> {
-    block
-        .transactions()
-        .flat_map(|tx| tx.calls.iter())
-        .filter(|call| !call.state_reverted)
-        .flat_map(|call| call.storage_changes.iter())
-        .filter(|change| change.address == account)
-        .map(|change| change.ordinal)
-        .max()
 }
 
 #[cfg(test)]
@@ -278,6 +245,28 @@ mod tests {
     }
 
     #[test]
+    fn the_batch_asks_in_the_order_the_answers_are_read() {
+        let feed = h(AGGREGATOR);
+        let calls = feed_calls(&feed).calls;
+        let selectors: Vec<&[u8]> = calls
+            .iter()
+            .map(|call| &call.data[..4])
+            .collect();
+        let selector = |signature: &[u8]| crate::slots::keccak(&[signature])[..4].to_vec();
+        assert_eq!(
+            selectors,
+            vec![
+                selector(b"aggregator()").as_slice(),
+                selector(b"latestRoundData()").as_slice(),
+                selector(b"decimals()").as_slice(),
+            ]
+        );
+        assert!(calls
+            .iter()
+            .all(|call| call.to_addr == feed));
+    }
+
+    #[test]
     fn each_failed_feed_call_is_named() {
         let failed = |i: usize| {
             let mut responses = responses();
@@ -303,14 +292,15 @@ mod tests {
     }
 
     fn tx(writes_source: bool, logs: Vec<Log>) -> TransactionTrace {
-        use substreams_ethereum::pb::eth::v2::{Call, StorageChange};
+        use substreams_ethereum::pb::eth::v2::{Call, StorageChange, TransactionReceipt};
         let storage_changes = if writes_source {
             vec![StorageChange { address: h(AGGREGATOR), ..Default::default() }]
         } else {
             vec![]
         };
         TransactionTrace {
-            calls: vec![Call { storage_changes, logs, ..Default::default() }],
+            calls: vec![Call { storage_changes, ..Default::default() }],
+            receipt: Some(TransactionReceipt { logs, ..Default::default() }),
             ..Default::default()
         }
     }

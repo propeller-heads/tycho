@@ -3,7 +3,7 @@ pragma solidity ^0.8.13;
 
 import "forge-std/Test.sol";
 import {IBalanceLens} from "src/balance-lenses/IBalanceLens.sol";
-import {DollarStoreBalances} from "src/dollarstore/DollarStoreBalances.sol";
+import {DollarStoreBalances} from "src/balance-lenses/DollarStoreBalances.sol";
 
 interface IDollarStoreQuote {
     function getSwapQuote(address offerAsset, address wantAsset, uint256 amount)
@@ -28,6 +28,10 @@ contract DollarStoreBalancesTest is Test {
     uint256 constant QUEUE =
         0xfbabd0aa65a6bff5e4ec944816eb089ff547bf5b8c1c45635a7a10ce2c5cc500;
     uint256 constant FIRST_POSITION = 1001;
+    /// `RegistryStorage` (erc7201:dollarstore.storage.registry): +0
+    /// assetConfig, whose first slot holds `listed` in its top byte.
+    uint256 constant REGISTRY =
+        0xcd62d958bde512a10a72d01f1689da2c81a5ee45a5235501c7bc17aa3a0b8c00;
 
     DollarStoreBalances lens;
 
@@ -209,16 +213,22 @@ contract DollarStoreBalancesTest is Test {
 
     /// Nine queued positions: more than a swap settles before the reserve.
     function testNinePositionsBlockTheReserve() public {
+        assertEq(usdcAfterQueuedThousands(9), 0);
+        assertEq(unboundedQuote(USDS, USDC), 0);
+    }
+
+    /// The USDC balance of USDC/USDS at block 26400200 with `count` queued
+    /// USDS -> USDC positions of 1,000 units each.
+    function usdcAfterQueuedThousands(uint256 count)
+        internal
+        returns (uint256 usdc)
+    {
         at(26400200);
-        uint256[] memory amounts = new uint256[](9);
-        for (uint256 i = 0; i < 9; i++) {
+        uint256[] memory amounts = new uint256[](count);
+        for (uint256 i = 0; i < count; i++) {
             amounts[i] = 1_000e6;
         }
-        IBalanceLens.Attribute[] memory queue =
-            queued(USDS, USDC, "q10", amounts);
-        (uint256 usdc,) = balances(USDC, USDS, queue);
-        assertEq(usdc, 0);
-        assertEq(unboundedQuote(USDS, USDC), 0);
+        (usdc,) = balances(USDC, USDS, queued(USDS, USDC, "q10", amounts));
     }
 
     /// Attributes that leave out a queued position make the lens revert
@@ -237,5 +247,45 @@ contract DollarStoreBalancesTest is Test {
             )
         );
         lens.balances("", pair(USDC, USDS), attributesWith(queue));
+    }
+
+    /// A pair has two tokens; any other count is not a DollarStore component.
+    function testAComponentWithoutTwoTokensReverts() public {
+        at(26400200);
+        address[] memory three = new address[](3);
+        three[0] = USDC;
+        three[1] = USDS;
+        three[2] = USDG;
+        vm.expectRevert(
+            abi.encodeWithSelector(DollarStoreBalances.NotTwoTokens.selector, 3)
+        );
+        lens.balances(
+            "", three, attributesWith(new IBalanceLens.Attribute[](0))
+        );
+    }
+
+    /// Exactly eight queued positions that the reserve covers all settle, so
+    /// a USDS -> USDC swap still reaches what is left of the hub's USDC.
+    function testEightPositionsThatFitSettleFirst() public {
+        uint256 usdc = usdcAfterQueuedThousands(8);
+        assertEq(usdc, 2_498_271_499_674 - 8_000e6);
+        assertEq(usdc, unboundedQuote(USDS, USDC));
+    }
+
+    /// A pair with an unlisted token pays nothing whatever its reserves hold,
+    /// as the store quotes nothing for it, in either order of the tokens.
+    function testAPairWithAnUnlistedTokenPaysNothing() public {
+        at(26400200);
+        bytes32 config = keccak256(abi.encode(USDG, REGISTRY));
+        uint256 slot0 = uint256(vm.load(STORE, config));
+        // Clear `listed`, the top byte.
+        vm.store(STORE, config, bytes32(slot0 & (type(uint256).max >> 8)));
+        (uint256 usdc, uint256 usdg) = balances(USDC, USDG);
+        assertEq(usdc, 0);
+        assertEq(usdg, 0);
+        (usdg, usdc) = balances(USDG, USDC);
+        assertEq(usdg, 0);
+        assertEq(usdc, 0);
+        assertEq(unboundedQuote(USDC, USDG), 0);
     }
 }

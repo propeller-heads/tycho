@@ -30,7 +30,7 @@ fn topic(address: &str) -> Vec<u8> {
 }
 
 fn asset(address: &str, kind: PoolKind) -> Asset {
-    Asset { address: addr(address), kind, feed: addr(USDG_FEED) }
+    Asset { address: addr(address), kind }
 }
 
 #[test]
@@ -106,7 +106,8 @@ fn a_relisting_in_another_kind_adds_its_pairs_and_keeps_the_old_ones() {
         listed(&entries),
         vec![pair_of(USDG, USDC), pair_of(PYUSD, USDC), pair_of(USDG, PYUSD)]
     );
-    // Back to a spoke: no pair is created or lost; USDG/PYUSD stays, now spoke to spoke.
+    // Listed again as a spoke (the package's logic only: the store unlists spokes alone, so it
+    // cannot happen on chain), no pair is created or lost.
     entries.push(format!("{USDG}:s:{USDG_FEED}"));
     assert_eq!(listed(&entries).len(), 3);
     // A hub listed later pairs with every asset, whatever kinds they had before.
@@ -119,7 +120,8 @@ fn a_relisting_in_another_kind_adds_its_pairs_and_keeps_the_old_ones() {
 
 #[test]
 fn a_spoke_to_spoke_pair_is_paused() {
-    // Two listed spokes, as a hub relisted as a spoke leaves its pairs with other spokes.
+    // Two listed spokes: no listing makes such a pair on chain, as only spokes are unlisted, but
+    // the pause covers it.
     let spoke = |pool: u16| {
         let mut config0 = [0u8; 32];
         config0[0] = 1; // listed
@@ -291,10 +293,12 @@ fn asset_entries_round_trip() {
     );
 }
 
-/// Mainnet state recorded by
-/// `crates/tycho-simulation/tests/assets/dollarstore/fetch_quote_parity_dataset.py`: the raw
-/// slots and feed rounds each case read, and the attributes that script derived from them on
-/// its own. The same attributes feed the simulation's quote parity test.
+/// State recorded by
+/// `crates/tycho-simulation/tests/assets/dollarstore/fetch_quote_parity_dataset.py` at mainnet
+/// blocks, some cases under a storage or feed override that mainnet never had (a pause,
+/// a stale feed, queued positions, a funded PYUSD spoke): the raw slots and feed rounds each case
+/// read, and the attributes that script derived from them on its own. The same attributes feed the
+/// simulation's quote parity test.
 struct Recorded {
     slots: HashMap<Word, Word>,
     rounds: HashMap<Vec<u8>, Vec<u8>>,
@@ -758,8 +762,8 @@ fn a_feed_is_read_at_its_last_listing_or_write() {
         ],
         ..Default::default()
     };
-    assert_eq!(crate::chainlink::last_write_ordinal(&block, &addr(USDG_FEED)), Some(9));
-    assert_eq!(crate::chainlink::last_write_ordinal(&block, &addr(USDC)), None);
+    assert_eq!(crate::trace::last_write_ordinal(&block, &addr(USDG_FEED)), Some(9));
+    assert_eq!(crate::trace::last_write_ordinal(&block, &addr(USDC)), None);
     let other_feed = addr(&"22".repeat(20));
     assert_eq!(
         feed_reads(&block, &addr(STORE), vec![addr(USDG_FEED), other_feed.clone()]),
@@ -916,4 +920,63 @@ fn each_feed_is_read_once_per_block() {
             (9, a.clone(), a[..1].to_vec())
         ]
     );
+}
+
+#[test]
+fn a_transaction_changes_pairs_by_each_trigger_and_only_by_them() {
+    use std::collections::HashSet;
+
+    use crate::modules::map_protocol_changes::changes_pairs;
+    let aggregator = "54bcc589d9743e521c64233706fc8cb36d275b07";
+    let written: HashSet<Vec<u8>> = [addr(STORE), addr(USDG_FEED), addr(aggregator)].into();
+    let aggregators: HashSet<Vec<u8>> = [addr(aggregator)].into();
+    let no_listing = HashMap::new();
+    let ranged = |tx: eth::TransactionTrace| eth::TransactionTrace {
+        begin_ordinal: 10,
+        end_ordinal: 20,
+        ..tx
+    };
+    let selects = |tx: &eth::TransactionTrace, listed: &HashMap<Vec<u8>, u64>| {
+        changes_pairs(tx, &written, &aggregators, listed)
+    };
+    // A storage write of the store, of a feed proxy, or of an aggregator.
+    for account in [STORE, USDG_FEED, aggregator] {
+        assert!(selects(&ranged(tx_at(0, vec![], account, &[(12, false)])), &no_listing));
+    }
+    // Reverted, or of another account: not a trigger.
+    assert!(!selects(&ranged(tx_at(0, vec![], STORE, &[(12, true)])), &no_listing));
+    assert!(!selects(&ranged(tx_at(0, vec![], USDC, &[(12, false)])), &no_listing));
+    // A round logged by an aggregator; a log of any other contract is not one.
+    let logging = |emitter: &str| {
+        let log = eth::Log { address: addr(emitter), ..Default::default() };
+        ranged(tx_at(0, vec![log], USDC, &[]))
+    };
+    assert!(selects(&logging(aggregator), &no_listing));
+    assert!(!selects(&logging(USDG_FEED), &no_listing));
+    // A listing or feed change inside the transaction's ordinals.
+    let quiet = ranged(tx_at(0, vec![], USDC, &[]));
+    assert!(selects(&quiet, &HashMap::from([(addr(USDG_FEED), 15)])));
+    assert!(!selects(&quiet, &HashMap::from([(addr(USDG_FEED), 25)])));
+    assert!(!selects(&quiet, &no_listing));
+}
+
+#[test]
+fn every_followed_feed_and_its_source_are_triggers() {
+    use crate::modules::map_protocol_changes::triggers;
+    let aggregator = addr("54bcc589d9743e521c64233706fc8cb36d275b07");
+    let mut source = aggregator.clone();
+    source.extend_from_slice(&4u64.to_be_bytes());
+    source.extend_from_slice(&slots::uint_word(8));
+    let unread = addr(&"33".repeat(20));
+    let (written, aggregators) =
+        triggers(&addr(STORE), &[addr(USDG_FEED), unread.clone()], |feed| {
+            if feed == addr(USDG_FEED).as_slice() {
+                Some(source.clone())
+            } else {
+                // A feed that could not be read is stored with an empty source.
+                Some(vec![])
+            }
+        });
+    assert_eq!(written, [addr(STORE), addr(USDG_FEED), unread, aggregator.clone()].into());
+    assert_eq!(aggregators, [aggregator].into());
 }

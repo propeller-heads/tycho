@@ -1749,11 +1749,13 @@ const DOLLARSTORE_USDC_USDS: &str =
     "0x48883064a1a16978e8857f235d726998fd83be81c77ef5303f7b5d151b7e0b1a";
 
 /// Writes the router calldata for `hops` (a DollarStore pair and the tokens in and out of each
-/// hop), from Alice to Alice, with an optional 1% client fee (1_000_000 fee units).
+/// hop), from Alice to Alice, with an optional 1% client fee (1_000_000 fee units). The expected
+/// output is the route's output before any client fee; DollarStore swaps whole units 1:1.
 fn write_dollarstore_calldata(
     name: &str,
     hops: Vec<(&str, Bytes, Bytes)>,
     amount_in: BigUint,
+    expected_amount_out: BigUint,
     min_amount_out: BigUint,
     client_fee: bool,
 ) {
@@ -1770,9 +1772,8 @@ fn write_dollarstore_calldata(
             )
         })
         .collect();
-    // 1:1 with no fee, so the router expects the whole amount in output units.
     let tokens = (token_in, token_out);
-    let amounts = (amount_in, BigUint::from(10_000_000_000_u64), min_amount_out);
+    let amounts = (amount_in, expected_amount_out, min_amount_out);
     write_alice_calldata(name, tokens, amounts, swaps, client_fee);
 }
 
@@ -1827,6 +1828,7 @@ fn test_single_encoding_strategy_dollarstore_usdc_usdg() {
         vec![(DOLLARSTORE_USDC_USDG, usdc(), usdg())],
         BigUint::from(10_000_000_000_u64),
         BigUint::from(10_000_000_000_u64),
+        BigUint::from(10_000_000_000_u64),
         false,
     );
 }
@@ -1840,6 +1842,7 @@ fn test_single_encoding_strategy_dollarstore_usds_usdc_sub_unit() {
         vec![(DOLLARSTORE_USDC_USDS, usds(), usdc())],
         BigUint::from_str("10000000000000000000123").unwrap(),
         BigUint::from(10_000_000_000_u64),
+        BigUint::from(10_000_000_000_u64),
         false,
     );
 }
@@ -1851,6 +1854,7 @@ fn test_sequential_encoding_strategy_dollarstore_usds_usdc_usdg() {
         "test_sequential_encoding_strategy_dollarstore_usds_usdc_usdg",
         vec![(DOLLARSTORE_USDC_USDS, usds(), usdc()), (DOLLARSTORE_USDC_USDG, usdc(), usdg())],
         BigUint::from_str("10000000000000000000000").unwrap(),
+        BigUint::from(10_000_000_000_u64),
         BigUint::from(10_000_000_000_u64),
         false,
     );
@@ -1876,6 +1880,7 @@ fn test_single_encoding_strategy_dollarstore_client_fee(
     write_dollarstore_calldata(
         name,
         vec![(DOLLARSTORE_USDC_USDG, usdc(), usdg())],
+        BigUint::from(10_000_000_000_u64),
         BigUint::from(10_000_000_000_u64),
         BigUint::from(min_amount_out),
         true,

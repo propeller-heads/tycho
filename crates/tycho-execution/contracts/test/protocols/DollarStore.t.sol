@@ -63,8 +63,9 @@ interface IDollarStoreQueue {
 
 /// Stands in for TychoRouter around one `executor.swap`: it touches what the
 /// router has touched by the time the executor runs, then measures the swap.
-/// Both happen in one external call, because each call from a test contract
-/// starts with every account and slot cold again.
+/// Both happen in one external call. Forge runs each call from a test contract
+/// as its own transaction: `isolate` is on by default, and foundry.toml leaves
+/// it. So accounts warmed by one call are cold again in the next.
 contract RoutedSwapMeter {
     /// Gas of `executor.swap(amountIn, tokenIn -> tokenOut)` paying
     /// `receiver`. The router's `transferFrom` of the user's input (or, on a
@@ -98,13 +99,13 @@ interface IVmCool {
     function cool(address target) external;
 }
 
-// `DollarStoreState`'s gas (crates/tycho-simulation/.../dollarstore/state.rs):
-// a swap that settles no queued position, and each position it settles.
+// The gas `DollarStoreState` charges (`SWAP_GAS` for a swap that settles no
+// queued position, `SETTLE_GAS` for each position it settles), from the file
+// the simulation's own test checks its constants against.
 // `testGasOfSettledPositions` fails if either is below what it measures, or
-// more than `GAS_SLACK` above. The Rust test
-// `gas_constants_match_the_forge_test` pins the same values: change both.
-uint256 constant DOLLARSTORE_SWAP_GAS = 155_000;
-uint256 constant DOLLARSTORE_SETTLE_GAS = 81_000;
+// more than `GAS_SLACK` above.
+string constant DOLLARSTORE_GAS_FILE =
+    "../../tycho-simulation/src/evm/protocol/dollarstore/assets/gas.json";
 uint256 constant GAS_SLACK = 5_000;
 
 // Hub: ~1.46M USDC, ~0.62M USDS. USDG spoke: ~1.93M USDG. Every feed fresh
@@ -233,6 +234,9 @@ contract DollarStoreExecutorTest is TestUtils, Constants {
     /// swap refills the hub's USDC) before its own fill. Each swap is measured
     /// as it runs inside a route (`_routedGas`).
     function testGasOfSettledPositions() public {
+        string memory gasJson = vm.readFile(DOLLARSTORE_GAS_FILE);
+        uint256 swapGas = vm.parseJsonUint(gasJson, ".swap_gas");
+        uint256 settleGas = vm.parseJsonUint(gasJson, ".settle_gas");
         vm.startStateDiffRecording();
         // No queued position, on each route kind: hub to spoke, spoke to hub
         // (which also reads the spoke's minimum DLRS reserve), and hub to hub
@@ -246,8 +250,8 @@ contract DollarStoreExecutorTest is TestUtils, Constants {
         emit log_named_uint("reserve only, USDS to USDC", hubUsdc);
         emit log_named_uint("reserve only, USDC to USDS", hubUsds);
         uint256 dearest = _max(_max(toSpoke, toHub), _max(hubUsdc, hubUsds));
-        assertLe(dearest, DOLLARSTORE_SWAP_GAS);
-        assertGe(dearest + GAS_SLACK, DOLLARSTORE_SWAP_GAS);
+        assertLe(dearest, swapGas);
+        assertGe(dearest + GAS_SLACK, swapGas);
         uint256 mostPerPosition;
         uint8[4] memory counts = [1, 2, 4, 8];
         for (uint256 i = 0; i < counts.length; i++) {
@@ -265,22 +269,18 @@ contract DollarStoreExecutorTest is TestUtils, Constants {
             emit log_named_uint("  same direction", same);
             for (uint256 j = 0; j < 2; j++) {
                 uint256 measured = j == 0 ? opposite : same;
-                assertLe(
-                    measured, DOLLARSTORE_SWAP_GAS + k * DOLLARSTORE_SETTLE_GAS
-                );
+                assertLe(measured, swapGas + k * settleGas);
                 // What each position costs above the base the simulation
                 // charges, so `SWAP_GAS + k * SETTLE_GAS` covers the swap.
-                assertGt(
-                    measured, DOLLARSTORE_SWAP_GAS, "settling cost nothing"
-                );
-                uint256 perPosition = (measured - DOLLARSTORE_SWAP_GAS) / k;
+                assertGt(measured, swapGas, "settling cost nothing");
+                uint256 perPosition = (measured - swapGas) / k;
                 if (perPosition > mostPerPosition) {
                     mostPerPosition = perPosition;
                 }
             }
         }
         emit log_named_uint("most per position", mostPerPosition);
-        assertGe(mostPerPosition + GAS_SLACK, DOLLARSTORE_SETTLE_GAS);
+        assertGe(mostPerPosition + GAS_SLACK, settleGas);
     }
 
     /// Drains the hub's USDC, then queues `k` positions of 1,000 USDS for

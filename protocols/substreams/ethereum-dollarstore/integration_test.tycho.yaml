@@ -4,9 +4,9 @@ protocol_system: "dollarstore"
 module_name: "map_protocol_changes"
 protocol_type_names:
   - "dollarstore_pair"
-# Each pair's balance of a token is what it can pay out in it: the reserve that direction pays
-# from, plus the escrow of the queue offering it. The lens reads both from the store's views, at
-# the `balance_owner` attribute (adapter-integration/evm/src/dollarstore/DollarStoreBalances.sol).
+# Each pair's balance of a token is what it can pay out in it (Readme, Balances). The lens reads the
+# same from the store at the `balance_owner` attribute
+# (adapter-integration/evm/src/balance-lenses/DollarStoreBalances.sol).
 balance_lens: DollarStoreBalances
 # swapExactInput fills fully or reverts (SwapRouteLib.sol:131), and the limit is the largest input
 # getSwapQuote(.., max) fills, plus the sub-unit dust the store leaves with the caller. One wei

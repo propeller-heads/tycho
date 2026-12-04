@@ -7,5 +7,6 @@ mod pair_state;
 mod slots;
 #[cfg(test)]
 mod tests;
+mod trace;
 
 pub use modules::*;

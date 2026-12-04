@@ -9,7 +9,7 @@ use substreams_ethereum::{pb::eth::v2 as eth, Event};
 
 use crate::{
     abi::dollar_store::events::{AssetListed, PriceFeedUpdated},
-    chainlink, slots,
+    slots, trace,
 };
 
 pub(crate) const PROTOCOL_TYPE: &str = "dollarstore_pair";
@@ -73,12 +73,11 @@ pub(crate) enum PoolKind {
     Spoke,
 }
 
-/// A listed asset, the kind of pool it was last listed in, and its current price feed.
+/// A listed asset and the kind of pool it was last listed in.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Asset {
     pub(crate) address: Vec<u8>,
     pub(crate) kind: PoolKind,
-    pub(crate) feed: Vec<u8>,
 }
 
 /// The asset and its price feed, if the log is the store's `AssetListed`.
@@ -89,8 +88,7 @@ pub(crate) fn asset_listed(log: &eth::Log, dollar_store: &[u8]) -> Option<(Asset
     let event = AssetListed::match_and_decode(log)?;
     // Pool 0 is the hub.
     let kind = if event.pool_id == BigInt::zero() { PoolKind::Hub } else { PoolKind::Spoke };
-    let feed = event.price_feed;
-    Some((Asset { address: event.asset, kind, feed: feed.clone() }, feed))
+    Some((Asset { address: event.asset, kind }, event.price_feed))
 }
 
 /// The asset and its new price feed, if the log is the store's `PriceFeedUpdated`.
@@ -150,28 +148,6 @@ fn entries(entries: Option<Vec<String>>) -> impl Iterator<Item = AssetEntry> {
         .map(|entry| AssetEntry::decode(&entry))
 }
 
-/// Applies one `store_assets` entry: a listing sets the asset's kind and feed, a feed change its
-/// feed.
-fn apply(assets: &mut Vec<Asset>, entry: AssetEntry) {
-    match assets
-        .iter_mut()
-        .find(|a| a.address == entry.asset)
-    {
-        Some(asset) => {
-            asset.feed = entry.feed;
-            if let Some(kind) = entry.kind {
-                asset.kind = kind;
-            }
-        }
-        // A feed change is only accepted for a listed asset, so it never comes first.
-        None => assets.push(Asset {
-            address: entry.asset,
-            kind: entry.kind.unwrap_or(PoolKind::Spoke),
-            feed: entry.feed,
-        }),
-    }
-}
-
 /// Every feed an asset has ever had, so a feed replaced and later restored is still current.
 pub(crate) fn followed_feeds(stored: Option<Vec<String>>) -> Vec<Vec<u8>> {
     entries(stored)
@@ -199,24 +175,30 @@ pub(crate) fn partners<'a>(
 
 /// Every pair the listings so far created, as sorted token pairs, each once, in order of creation.
 /// A listing pairs the asset, in the kind of pool it is listed in, with each asset listed before
-/// it that it forms a one-leg pair with. An asset listed again in another kind gains the pairs of
-/// the new kind and keeps those of the old: Tycho cannot delete a component, and a pair that no
-/// longer routes is paused (`pair_state::pair_attributes`).
+/// it that it forms a one-leg pair with. An asset listed again in another kind (a removed spoke
+/// listed as a hub) gains the pairs of the new kind and keeps those of the old, since Tycho cannot
+/// delete a component.
 pub(crate) fn pairs(stored: Option<Vec<String>>) -> Vec<[Vec<u8>; 2]> {
     let mut assets: Vec<Asset> = vec![];
     let mut out: Vec<[Vec<u8>; 2]> = vec![];
     for entry in entries(stored) {
-        if let Some(kind) = entry.kind {
-            let listed = Asset { address: entry.asset.clone(), kind, feed: entry.feed.clone() };
-            for other in partners(&listed, &assets) {
-                let mut tokens = [listed.address.clone(), other.address.clone()];
-                tokens.sort();
-                if !out.contains(&tokens) {
-                    out.push(tokens);
-                }
+        // A feed change pairs nothing; the store accepts one only for a listed asset.
+        let Some(kind) = entry.kind else { continue };
+        let listed = Asset { address: entry.asset, kind };
+        for other in partners(&listed, &assets) {
+            let mut tokens = [listed.address.clone(), other.address.clone()];
+            tokens.sort();
+            if !out.contains(&tokens) {
+                out.push(tokens);
             }
         }
-        apply(&mut assets, entry);
+        match assets
+            .iter_mut()
+            .find(|a| a.address == listed.address)
+        {
+            Some(asset) => asset.kind = kind,
+            None => assets.push(listed),
+        }
     }
     out
 }
@@ -275,7 +257,7 @@ pub(crate) fn feed_reads(
                 .get(&feed)
                 .copied()
                 .into_iter()
-                .chain(chainlink::last_write_ordinal(block, &feed))
+                .chain(trace::last_write_ordinal(block, &feed))
                 .max()?;
             Some((feed, ordinal))
         })

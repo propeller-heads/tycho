@@ -9,10 +9,9 @@ use substreams::{
 use substreams_ethereum::pb::eth::v2::{self as eth};
 use tycho_substreams::prelude::*;
 
-use crate::{chainlink, common::*, pair_state::*};
+use crate::{chainlink, common::*, pair_state::*, trace};
 
 #[substreams::handlers::map]
-#[allow(clippy::too_many_arguments)]
 fn map_protocol_changes(
     params: String,
     block: eth::Block,
@@ -46,42 +45,17 @@ fn map_protocol_changes(
     // State and balances: re-derive every pair after each transaction that can change it, and emit
     // the difference from the pair before it. A pair created in the transaction starts from no
     // attributes and no balances.
-    // Storage writes of the store, a feed proxy or its aggregator, a log of a feed's aggregator
-    // (its rounds), a listing or a pair's creation can change a pair, and every store this module
+    // Only the transactions `changes_pairs` selects can change a pair, and every store this module
     // reads is written only in such a transaction. So a pair's state before a transaction is its
     // state after the previous one that changed anything, kept in `last`; only the first is
     // derived at its begin ordinal.
     let followed = followed_feeds(assets.get_last(ASSETS_KEY));
-    let mut written: HashSet<Vec<u8>> = HashSet::from([dollar_store.clone()]);
-    let mut aggregators: HashSet<Vec<u8>> = HashSet::new();
-    for feed in &followed {
-        written.insert(feed.clone());
-        if let Some(source) = sources.get_last(hex::encode(feed)) {
-            if let Some(address) = chainlink::source_address(&source) {
-                aggregators.insert(address.to_vec());
-                written.insert(address.to_vec());
-            }
-        }
-    }
+    let (written, aggregators) =
+        triggers(dollar_store, &followed, |feed| sources.get_last(hex::encode(feed)));
     let listed = new_feeds(&block, dollar_store);
     let mut last: HashMap<[Vec<u8>; 2], BTreeMap<String, Vec<u8>>> = HashMap::new();
     for tx in block.transactions() {
-        let calls = || {
-            tx.calls
-                .iter()
-                .filter(|call| !call.state_reverted)
-        };
-        let changes_state = calls()
-            .flat_map(|call| call.storage_changes.iter())
-            .any(|change| written.contains(&change.address)) ||
-            listed
-                .values()
-                .any(|ord| (tx.begin_ordinal..=tx.end_ordinal).contains(ord)) ||
-            created_in.contains_key(&(tx.index as u64)) ||
-            calls()
-                .flat_map(|call| call.logs.iter())
-                .any(|log| aggregators.contains(&log.address));
-        if !changes_state {
+        if !changes_pairs(tx, &written, &aggregators, &listed) {
             continue;
         }
         let at = |ordinal| StateAt { slots: &slot_store, rounds: &rounds, ordinal };
@@ -114,4 +88,44 @@ fn map_protocol_changes(
             .collect(),
         ..Default::default()
     })
+}
+
+/// The accounts whose storage writes can change a pair (the store, every followed feed proxy and
+/// each feed's current source) and the sources, whose logs carry the feeds' rounds. `source_of`
+/// gives a feed's stored source; a feed that cannot be read has none, and stays in the first set
+/// so that the write that makes it readable again is seen.
+pub(crate) fn triggers(
+    dollar_store: &[u8],
+    followed: &[Vec<u8>],
+    source_of: impl Fn(&[u8]) -> Option<Vec<u8>>,
+) -> (HashSet<Vec<u8>>, HashSet<Vec<u8>>) {
+    let mut written: HashSet<Vec<u8>> = HashSet::from([dollar_store.to_vec()]);
+    let mut aggregators: HashSet<Vec<u8>> = HashSet::new();
+    for feed in followed {
+        written.insert(feed.clone());
+        if let Some(source) = source_of(feed) {
+            if let Some(address) = chainlink::source_address(&source) {
+                aggregators.insert(address.to_vec());
+                written.insert(address.to_vec());
+            }
+        }
+    }
+    (written, aggregators)
+}
+
+/// Whether the transaction can change a pair: a non-reverted call writes the storage of an account
+/// in `written`, a store log in it lists an asset or changes a feed (`listed` holds the last such
+/// ordinal per feed), or it logs from one of the `aggregators`. A listing that creates pairs
+/// always writes the store. The logs are scanned only when nothing else already qualifies it.
+pub(crate) fn changes_pairs(
+    tx: &eth::TransactionTrace,
+    written: &HashSet<Vec<u8>>,
+    aggregators: &HashSet<Vec<u8>>,
+    listed: &HashMap<Vec<u8>, u64>,
+) -> bool {
+    trace::storage_writes(tx).any(|change| written.contains(&change.address)) ||
+        listed
+            .values()
+            .any(|ordinal| (tx.begin_ordinal..=tx.end_ordinal).contains(ordinal)) ||
+        trace::logs(tx).any(|log| aggregators.contains(&log.address))
 }

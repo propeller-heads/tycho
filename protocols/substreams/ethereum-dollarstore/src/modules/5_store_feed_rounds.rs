@@ -20,9 +20,9 @@ fn store_feed_rounds(
     rounds: StoreSetRaw,
 ) {
     let config = config(&params).expect("invalid params");
-    let mut reads =
-        feed_reads(&block, &config.dollar_store, followed_feeds(assets.get_last(ASSETS_KEY)));
-    let watched: Vec<(Vec<u8>, Vec<u8>)> = followed_feeds(assets.get_last(ASSETS_KEY))
+    let followed = followed_feeds(assets.get_last(ASSETS_KEY));
+    let mut reads = feed_reads(&block, &config.dollar_store, followed.clone());
+    let watched: Vec<(Vec<u8>, Vec<u8>)> = followed
         .into_iter()
         .filter_map(|feed| {
             let source = sources.get_last(hex::encode(&feed))?;
@@ -46,7 +46,7 @@ fn store_feed_rounds(
         if read_by_sources.contains(feed) {
             return sources
                 .get_last(feed_read_key(feed))
-                .unwrap_or_default();
+                .expect("store_feed_sources keeps the round of every feed it reads");
         }
         chainlink::read_feed(feed)
             .map(|(_, round)| round)

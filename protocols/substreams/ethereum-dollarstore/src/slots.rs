@@ -4,40 +4,23 @@
 //! and OpenZeppelin's namespaced `PausableUpgradeable`, behind an ERC-1967 proxy. The constants and
 //! offsets below follow the verified implementation `0x921b754eed24a38834ee2addc96fdd60f500b2d9`;
 //! the tests pin them to values read from mainnet with `cast storage`.
+use ethabi::ethereum_types::U256;
+use substreams::hex;
 use tiny_keccak::{Hasher, Keccak};
 
 pub type Word = [u8; 32];
 
-const fn word(hex: &str) -> Word {
-    let bytes = hex.as_bytes();
-    let mut out = [0u8; 32];
-    let mut i = 0;
-    while i < 32 {
-        out[i] = (nibble(bytes[2 * i]) << 4) | nibble(bytes[2 * i + 1]);
-        i += 1;
-    }
-    out
-}
-
-const fn nibble(c: u8) -> u8 {
-    match c {
-        b'0'..=b'9' => c - b'0',
-        b'a'..=b'f' => c - b'a' + 10,
-        _ => panic!("lowercase hex expected"),
-    }
-}
-
 /// `CoreStorage` (erc7201:dollarstore.storage.core): +5 pegTolerance, +6 maxStaleness.
-pub const CORE: Word = word("c72eb56e05ced7e0a40e05cca6aa6995ee70ea8f0f95a16f21cb4c65ab532d00");
+pub const CORE: Word = hex!("c72eb56e05ced7e0a40e05cca6aa6995ee70ea8f0f95a16f21cb4c65ab532d00");
 /// `RegistryStorage` (erc7201:dollarstore.storage.registry): +0 assetConfig, +1 pools, +2 reserves.
-pub const REGISTRY: Word = word("cd62d958bde512a10a72d01f1689da2c81a5ee45a5235501c7bc17aa3a0b8c00");
+pub const REGISTRY: Word = hex!("cd62d958bde512a10a72d01f1689da2c81a5ee45a5235501c7bc17aa3a0b8c00");
 /// `QueueStorage` (erc7201:dollarstore.storage.queue): +1 queues, +2 positions.
-pub const QUEUE: Word = word("fbabd0aa65a6bff5e4ec944816eb089ff547bf5b8c1c45635a7a10ce2c5cc500");
+pub const QUEUE: Word = hex!("fbabd0aa65a6bff5e4ec944816eb089ff547bf5b8c1c45635a7a10ce2c5cc500");
 /// OpenZeppelin `PausableUpgradeable` (erc7201:openzeppelin.storage.Pausable): `_paused`, byte 0.
-pub const PAUSABLE: Word = word("cd5ed15c6e187e77e9aee88184c21f4f2182ab5827cb3b7e07fbedcd63f03300");
+pub const PAUSABLE: Word = hex!("cd5ed15c6e187e77e9aee88184c21f4f2182ab5827cb3b7e07fbedcd63f03300");
 /// ERC-1967 implementation slot of the proxy.
 pub const IMPLEMENTATION: Word =
-    word("360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc");
+    hex!("360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc");
 /// `RegistryStorage.Pool` is six fields and a `uint256[32]` gap.
 const POOL_SLOTS: u64 = 38;
 /// `QueueStorage.MAX_QUEUE_POSITIONS`: no queue walk goes further.
@@ -60,16 +43,9 @@ pub fn keccak(parts: &[&[u8]]) -> Word {
 
 /// `slot + n`, wrapping as the EVM does.
 pub fn add(slot: &Word, n: u64) -> Word {
-    let mut out = *slot;
-    let mut carry = n as u128;
-    for byte in out.iter_mut().rev() {
-        if carry == 0 {
-            break;
-        }
-        let sum = *byte as u128 + (carry & 0xff);
-        *byte = sum as u8;
-        carry = (carry >> 8) + (sum >> 8);
-    }
+    let (sum, _) = U256::from_big_endian(slot).overflowing_add(U256::from(n));
+    let mut out = [0u8; 32];
+    sum.to_big_endian(&mut out);
     out
 }
 
@@ -153,8 +129,11 @@ pub fn decode_asset_config(slot0: &Word) -> AssetConfig {
 mod tests {
     use super::*;
 
-    fn w(hex: &str) -> Word {
-        word(hex.strip_prefix("0x").unwrap())
+    fn w(value: &str) -> Word {
+        hex::decode(value.strip_prefix("0x").unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap()
     }
 
     const USDC: &str = "a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48";
@@ -198,7 +177,7 @@ mod tests {
 
     #[test]
     fn pool_slots() {
-        // Spoke pool 1 at block 26400200: kind 1, dlrsReserve 1109731.909855, min 1.
+        // Spoke pool 1 at block 26400200: kind 1, dlrsReserve 1109732.054239, min 1.
         let base = pool(1);
         assert_eq!(base, w("0xabcd37381c40bb8eb6d5d5113aa5268e6695a9d2900ad2628ca71a9f2c9831b8"));
         let slot0 = w("0x0000000000000000000000000000000000000000000000000000000000000001");
@@ -208,7 +187,7 @@ mod tests {
 
     #[test]
     fn reserve_slot() {
-        // reserves[0][USDC] = 2498271.237530 at block 26400200.
+        // reserves[0][USDC] = 2498271.499674 at block 26400200.
         assert_eq!(
             reserve(0, &addr(USDC)),
             w("0x00c3033b15b38a5ee5297f7797325d50bfa7ae59988bb91bb4e19cc680393f0c")

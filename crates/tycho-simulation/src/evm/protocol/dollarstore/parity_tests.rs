@@ -2,7 +2,7 @@
 //! package's attributes, and what `getSwapQuote` returned on chain at the same block, for both
 //! directions at a spread of amounts. Some cases run under a state override (the store or a
 //! pool paused, a winding-down spoke, a stale or off-peg feed, positions queued ahead of a
-//! swapper); see the script that records them,
+//! swapper, a funded PYUSD spoke); see the script that records them,
 //! `tests/assets/dollarstore/fetch_quote_parity_dataset.py`.
 //!
 //! - An unbounded amount: `get_limits` returns the quote as its output, and the largest input that
@@ -139,5 +139,5 @@ async fn native_quotes_match_get_swap_quote_on_chain() {
             }
         }
     }
-    assert!(checked > 400, "only {checked} quotes checked");
+    assert!(checked > 700, "only {checked} quotes checked");
 }

@@ -13,8 +13,11 @@ use tycho_common::{
         token::Token,
         Chain,
     },
-    simulation::protocol_sim::{
-        Balances, BlockContext, Price, ProtocolSim, QueryPoolSwapParams, SwapConstraint,
+    simulation::{
+        errors::SimulationError,
+        protocol_sim::{
+            Balances, BlockContext, Price, ProtocolSim, QueryPoolSwapParams, SwapConstraint,
+        },
     },
     Bytes,
 };
@@ -235,7 +238,9 @@ fn each_refusal_zeroes_limits_and_fails_quotes() {
             },
             false,
         ),
-        // Answered after the round, so only the uint80 check refuses it.
+        // Answered after the round, so only the uint80 check refuses it. Its `round_id` half
+        // cannot be isolated, as in `PegLib.canInflow`: a round id past uint80 is either answered
+        // before the round (the stale check) or answered past uint80 too (this case).
         (
             "answered in round past uint80",
             |s| feed(s).answered_in_round = U256::from(1u8) << 80,
@@ -636,9 +641,21 @@ fn queue_totals_that_miss_a_position_fail_instead_of_wrapping() {
     let mut state = hub_pair(100 * UNIT6, 0);
     enqueue(&mut state, 0, &[3], &[100 * UNIT6]);
     state.queues[0].depth = U256::ZERO;
-    assert!(state
-        .get_amount_out(BigUint::from(50u128 * 10u128.pow(18)), &usds(), &usdc())
-        .is_err());
+    // A broken state, not a refusal: the parity test tells the two apart.
+    assert!(matches!(
+        state.get_amount_out(BigUint::from(50u128 * 10u128.pow(18)), &usds(), &usdc()),
+        Err(SimulationError::FatalError(_))
+    ));
+}
+
+#[test]
+fn a_listed_asset_without_a_scaling_factor_is_a_broken_state() {
+    let mut state = hub_pair(100 * UNIT6, 100 * UNIT6);
+    state.tokens[1].scaling = U256::ZERO;
+    assert!(matches!(
+        state.get_amount_out(BigUint::from(10u128.pow(18)), &usds(), &usdc()),
+        Err(SimulationError::FatalError(_))
+    ));
 }
 
 #[test]
@@ -769,7 +786,7 @@ fn each_settled_position_adds_its_gas() {
             .unwrap()
             .gas
     };
-    let settles = |n: u64| BigUint::from(155_000 + n * 81_000);
+    let settles = |n: u64| BigUint::from(SWAP_GAS + n * SETTLE_GAS);
     assert_eq!(gas(&hub_pair(100 * UNIT6, 0), 10u128.pow(18)), settles(0));
     // Opposite queue: three positions, the last filled in part.
     let mut state = hub_pair(0, 0);
@@ -781,13 +798,19 @@ fn each_settled_position_adds_its_gas() {
     assert_eq!(gas(&state, 10u128.pow(18)), settles(2));
 }
 
-/// The forge test that measures the gas keeps its own copies, `DOLLARSTORE_SWAP_GAS` and
-/// `DOLLARSTORE_SETTLE_GAS` in `tycho-execution/contracts/test/protocols/DollarStore.t.sol`, and
-/// checks them against the chain. A change here must change them too, and pass that test.
+/// `testGasOfSettledPositions` in `tycho-execution/contracts/test/protocols/DollarStore.t.sol`
+/// checks the gas in `assets/gas.json` against the chain, so the constants must equal it.
 #[test]
-fn gas_constants_match_the_forge_test() {
-    assert_eq!(SWAP_GAS, 155_000, "DOLLARSTORE_SWAP_GAS in DollarStore.t.sol");
-    assert_eq!(SETTLE_GAS, 81_000, "DOLLARSTORE_SETTLE_GAS in DollarStore.t.sol");
+fn gas_constants_match_the_gas_file() {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct GasFile {
+        swap_gas: u64,
+        settle_gas: u64,
+    }
+    let file: GasFile = serde_json::from_str(include_str!("assets/gas.json")).unwrap();
+    assert_eq!(file.swap_gas, SWAP_GAS, "swap_gas in assets/gas.json");
+    assert_eq!(file.settle_gas, SETTLE_GAS, "settle_gas in assets/gas.json");
 }
 
 #[test]
@@ -844,7 +867,7 @@ async fn deleted_round_and_spoke_attributes_match_a_snapshot_without_them() {
         .unwrap();
     let kept: Vec<_> = attributes
         .into_iter()
-        .filter(|(name, _)| !deleted.contains(&name.to_string()))
+        .filter(|(name, _)| !deleted.iter().any(|d| d == name))
         .collect();
     let from_snapshot = decode(snapshot(&kept)).await.unwrap();
     assert!(from_deltas.tokens[1].feed.is_none());

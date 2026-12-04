@@ -2,7 +2,7 @@
 pragma solidity ^0.8.13;
 
 import {Strings} from "openzeppelin-contracts/contracts/utils/Strings.sol";
-import {BalanceLens} from "../balance-lenses/BalanceLens.sol";
+import {BalanceLens} from "./BalanceLens.sol";
 
 /// @dev The DollarStore views the lens reads. Reserves, queue depths and
 /// position amounts are in normalized 6-decimal units; a token amount is units
@@ -41,7 +41,8 @@ interface IDollarStoreViews {
 /// @title DollarStoreBalances
 /// @notice What a DollarStore pair can pay out in each of its tokens: what
 /// `getSwapQuote` gives for an unbounded swap of the other token, without the
-/// pause, deposit and feed gates. That is the escrow of the queue offering the
+/// gates the package's README lists under Balances. That is the escrow of the
+/// queue offering the
 /// token, which the swap fills first, plus the reserve it pays from once up to
 /// eight earlier same-direction positions are settled from that reserve, or
 /// nothing from the reserve if they do not clear (`fillableUnits`). A spoke to
@@ -59,6 +60,9 @@ contract DollarStoreBalances is BalanceLens {
     /// @notice `SwapRouteLib.MAX_INLINE_SETTLE`.
     uint256 private constant MAX_INLINE_SETTLE = 8;
 
+    /// @notice The component does not have exactly two tokens.
+    error NotTwoTokens(uint256 count);
+
     /// @notice The queue attributes name a position that is not in the
     /// `offer` -> `want` queue, or leave out positions it holds.
     error QueueMismatch(address offer, address want, uint256 positionId);
@@ -71,11 +75,12 @@ contract DollarStoreBalances is BalanceLens {
         IDollarStoreViews store = IDollarStoreViews(
             toAddress(attribute(attributes, "balance_owner"))
         );
-        amounts = new uint256[](tokens.length);
-        if (
-            tokens.length != 2 || !store.isAssetListed(tokens[0])
-                || !store.isAssetListed(tokens[1])
-        ) {
+        if (tokens.length != 2) {
+            revert NotTwoTokens(tokens.length);
+        }
+        amounts = new uint256[](2);
+        if (!store.isAssetListed(tokens[0]) || !store.isAssetListed(tokens[1]))
+        {
             return amounts;
         }
         amounts[0] = payable_(store, attributes, tokens[1], tokens[0]);

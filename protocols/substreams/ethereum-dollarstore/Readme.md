@@ -67,7 +67,8 @@ Only a pair that cannot trade at all carries Tycho's `paused` attribute: the sto
 implementation is not reviewed, or the store's own state refuses both directions. A direction is
 refused by the route (either token unlisted, the spoke paused, or a spoke offered while it winds
 down) or by the offered token's deposits or pool being paused. A paused hub pool, for instance,
-pauses a hub-hub pair, but a hub-spoke pair only together with a winding-down spoke. The feed
+pauses a hub-hub pair, but a hub-spoke pair only together with a gate on the spoke token's
+direction (the spoke winding down, or the spoke token's deposits paused). The feed
 gates depend on the block's time, so they are simulation state, as is every gate that leaves one
 direction trading.
 
@@ -82,7 +83,9 @@ direction trading.
 | Aggregator type behind each feed | not checked: the package takes a feed's latest round to be the last `AnswerUpdated` its aggregator emitted, which holds for `AccessControlledOCR2Aggregator 1.0.0`, the type behind all four listed feeds at block 26553623 (`typeAndVersion()`). A feed moved to an aggregator of another type needs this checked before its rounds can be trusted |
 | Event `AssetListed` | component discovery |
 
-DollarStore upgrades through a timelock, so there is notice before an upgrade lands. DollarStore
+DollarStore upgrades through a timelock, so there is notice before an upgrade lands: the store's
+`upgrader()` is `0x9240F61f843276cF9d269eDB2C846DdE96184712`, whose `getMinDelay()` is 1,209,600
+seconds (14 days), with no pending upgrader, at block 26553623. DollarStore
 (contact@dollarstore.xyz) tells the Tycho team when an upgrade is queued, so the native simulation
 can be checked against the new implementation before it executes.
 
@@ -99,13 +102,15 @@ Each pair's balance of a token is what a swapper could get out of the pair in th
   neither does the balance.
 
 That is what `getSwapQuote` returns for an unbounded swap, without the gates; `src/tests.rs`
-(`balances_equal_the_unbounded_quote`) checks it against every recorded quote. The balance lens
-(`adapter-integration/evm/src/dollarstore/DollarStoreBalances.sol`) reads the same from the
-store's views. The store has no view of a queue's order, so the lens takes the queued position ids
-from the pair's `q*_head` and `pos_<id>_next` attributes, reads each position from the store, and
-reverts if the ids do not account for the queue's depth. Balances leave out the pause, deposit and feed gates: a pair that
-cannot trade still reports what it would pay, and its limits are zero. Both balances are zero
-while either token is unlisted.
+(`balances_equal_the_unbounded_quote`) checks it against every recorded unbounded quote above
+zero. The balance lens (`adapter-integration/evm/src/balance-lenses/DollarStoreBalances.sol`)
+reads the same from the store's views. The store has no view of a queue's order, so the lens
+takes the queued position ids from the pair's `q*_head` and `pos_<id>_next` attributes, reads each
+position from the store, and reverts if the ids do not account for the queue's depth.
+
+Balances leave out the gates: the pauses, deposits paused, the feeds, and a winding-down spoke
+refusing spoke to hub swaps. A pair that cannot trade still reports what it would pay, and its
+limits are zero. Both balances are zero while either token is unlisted.
 
 **Shared reserves are counted in full by every pair that pays from them.** Several pairs can pay
 from the same reserve. Each of them reports the whole reserve, because a swapper can take all of it
@@ -155,14 +160,21 @@ and `DollarStoreBalances.t.sol` check these numbers against the recorded and the
   chain, but the simulation still quotes them: the package follows the store's state, not the
   tokens'.
 - tycho-simulation assumes every payout to a queued counterparty succeeds. On chain, a payout the
-  token refuses (a frozen owner) is parked, the store fills less, and `swapExactInput` reverts.
+  token refuses (a frozen owner) parks the position: it leaves the queue with its escrow, and the
+  swap fills from the later positions or the reserve instead. The swap then succeeds with another
+  state than simulated, or falls short and reverts.
 - Pairs that pay out the same asset draw on one reserve, and each reports the whole reserve as its
   limit. A swap simulated on one pair does not lower the other's limit, so an order split across
   both can exceed the reserve and revert on chain.
-- A feed whose `aggregator()`, `latestRoundData()` or `decimals()` cannot be read gets no round,
-  so the pairs that offer its asset refuse to trade, until the feed next writes storage. A feed
-  that is not an `EACAggregatorProxy` is refused this way, since a bare aggregator may be access
-  controlled. A round read by `eth_call` is the round at the end of its block.
+- A feed that cannot be read (`aggregator()`, `latestRoundData()` or `decimals()` fails) is stored
+  with an empty source and round, so the pairs that offer its asset refuse to trade. It is read
+  again in a block where a listing or `PriceFeedUpdated` names it or it writes storage, and once
+  its source is known, its next `AnswerUpdated` gives a round again. A feed that is not an
+  `EACAggregatorProxy` is refused this way, since a bare aggregator may be access controlled. It
+  stays followed, so every block in which it writes storage (for a bare aggregator, every round)
+  costs one failing read and a re-derivation of every pair. None of the four listed feeds is one:
+  all are proxies at block 26553623. A round read by `eth_call` is the round at the end of its
+  block.
 - The package reads feeds as an outside caller. A feed's access list is not followed: if a feed
   stops serving the store (an access change) while it still answers outside callers and keeps
   emitting rounds, the package keeps quoting the asset while the store refuses it.
