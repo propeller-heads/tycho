@@ -1,3 +1,10 @@
+## [0.551.1](https://github.com/propeller-heads/tycho/compare/0.551.0...0.551.1) (2026-12-04)
+
+
+### Bug Fixes
+
+* **price-level-stream:** register ElZorro's new address with measured gas ([36858a7](https://github.com/propeller-heads/tycho/commit/36858a7baf7dda58348cba9d3edf9dbb3888d954))
+
 ## [0.551.0](https://github.com/propeller-heads/tycho/compare/0.550.1...0.551.0) (2026-12-04)
 
 
