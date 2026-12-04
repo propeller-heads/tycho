@@ -11,8 +11,12 @@ their tests are marked `#[cfg(old_gateway)]`. That cfg is never set, so this cod
 The cut-over deletes it.
 
 `CachedGateway` keeps the buffered write path and sends every batch to
-`execute_instance_write_op`. These fail with `StorageError::Unsupported`: a batch without an
-instance, every read, and every direct write that only the old gateway served.
+`execute_instance_write_op`. Two writes skip the batch and run at once on a connection of the
+gateway's pool, with its `PostgresGatewayNew` (`GatewayBuilder::build` gives the write executor
+the same one): `add_protocol_types` (extractor start) and `update_tokens` (token analysis job, one
+database transaction per call). Neither needs an instance. These fail with
+`StorageError::Unsupported`: a batch without an instance, every read, and every other direct write
+that only the old gateway served.
 `GatewayBuilder::enable_token_cache` and `set_component_index` still set their flags, but nothing
 reads them until the token cache and the component index are ported. The module map
 and the Architecture section below still describe the old gateway.
@@ -54,14 +58,14 @@ postgres/
     │   ├── account_balance.rs — account balances (native and token): their key, history row and table writes for versioning
     │   ├── balance.rs  — component balances of a batch, and their key, history row and table writes for versioning
     │   ├── block.rs    — blocks, in the shared `public.block` table; the old gateway calls its SQL too
-    │   ├── component.rs — components of a batch with their token and contract links (a re-sent component is skipped with its links; one with another creation tx is logged and counted); the component id of each external id, in one instance; the protocol type and protocol system checks
+    │   ├── component.rs — components of a batch with their token and contract links (a re-sent component is skipped with its links; one with another creation tx is logged and counted); the component id of each external id, in one instance; the protocol type and protocol system checks; protocol types in the shared `public.protocol_type` table
     │   ├── contract.rs — accounts of a batch (the first creation wins), account deltas and token balances; the account id of each address, in one instance
     │   ├── contract_code.rs — contract code rows: their key, history row and table writes for versioning; the same hash adds no version
     │   ├── contract_storage.rs — contract storage rows: their key, history row and table writes for versioning
     │   ├── entry_point.rs — entry points, tracing params and traced results of a batch, with their component and account links; traced results merge with the stored one and keep their detection block inline; one external id with two entry points fails
     │   ├── extraction_state.rs — cursor and last block of each instance
     │   ├── state.rs    — state deltas of a batch, and protocol state rows: their key, history row and table writes for versioning
-    │   ├── token.rs    — tokens in the shared `public.token` table, by address; the first writer of a token wins; the stored-token check of balance writes
+    │   ├── token.rs    — tokens in the shared `public.token` table, by address; the first writer of a token wins; token updates by address; the stored-token check of balance writes
     │   └── versioning.rs — VersionedRowNew (renamed to VersionedRow at cut-over) + write_versions(): latest version in the current table, replaced versions in history
     ├── orm.rs          — Diesel row and insert structs for every `tycho` table
     ├── schema.rs       — auto-generated (`[print_schema.instance]` in diesel.toml)
@@ -92,9 +96,8 @@ instances. No table has a DEFAULT partition.
   take their block timestamp and tx index from the batch (`instance::origins`), and `UpsertTx`
   writes nothing. It writes blocks, tokens, components, protocol state, component balances,
   accounts, contract code, storage, account balances, entry points, tracing params, traced
-  results and `tycho.extraction_state`. `UpdateTokens` fails the whole batch with
-  `StorageError::Unsupported`. At cut-over, the old gateway is deleted and `PostgresGatewayNew` is
-  renamed.
+  results and `tycho.extraction_state`. Every write op is served; an op that fails fails the
+  whole batch. At cut-over, the old gateway is deleted and `PostgresGatewayNew` is renamed.
 - `PostgresGatewayNew::write_versions` versions the rows of an entity that implements
   `instance::write::versioning::VersionedRowNew` (protocol state, component balances, contract
   code, contract storage and account balances). The module doc of `write/versioning.rs` has the
@@ -159,7 +162,7 @@ during a decode.
 `DBCacheWriteExecutor` flushes ops in this fixed sequence to satisfy FK constraints:
 
 1. `UpsertBlock` → `UpsertTx` → `InsertContract` → `UpdateContracts`
-2. `InsertTokens` → `UpdateTokens` → `InsertAccountBalances`
+2. `InsertTokens` → `InsertAccountBalances`
 3. `InsertProtocolComponents` → `InsertComponentBalances` → `UpsertProtocolState`
 4. `InsertEntryPoints` → `InsertEntryPointTracingParams` → `UpsertTracedEntryPoints`
 5. `SaveExtractionState`

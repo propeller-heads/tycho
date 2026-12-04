@@ -3,6 +3,7 @@ use std::collections::HashSet;
 
 use diesel::{ExpressionMethods, QueryDsl};
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
+use tracing::warn;
 use tycho_common::{models::token::Token, storage::StorageError, Bytes};
 
 use crate::postgres::{
@@ -32,6 +33,37 @@ impl PostgresGatewayNew {
         }
         Ok(())
     }
+
+    /// Sets the symbol, decimals, tax, gas and quality of the stored tokens, found by address. A
+    /// token that is not stored is skipped with a warning.
+    pub(crate) async fn update_tokens(
+        &self,
+        tokens: &[Token],
+        conn: &mut AsyncPgConnection,
+    ) -> Result<(), StorageError> {
+        let stored = stored_addresses(tokens.iter().map(|t| &t.address), conn).await?;
+        for new in tokens {
+            if !stored.contains(&new.address) {
+                warn!(address = %new.address, "Skipped the update of a token that is not stored");
+                continue;
+            }
+            let row = NewToken::from_token(new)?;
+            diesel::update(token::table.filter(token::address.eq(&row.address)))
+                .set((
+                    token::symbol.eq(&row.symbol),
+                    token::decimals.eq(row.decimals),
+                    token::tax.eq(row.tax),
+                    token::gas.eq(&row.gas),
+                    token::quality.eq(row.quality),
+                ))
+                .execute(conn)
+                .await
+                .map_err(|err| {
+                    storage_error_from_diesel(err, "Token", &row.address.to_string(), None)
+                })?;
+        }
+        Ok(())
+    }
 }
 
 /// Fails with `NotFound` for the first of `addresses` that is not a stored token.
@@ -41,15 +73,7 @@ pub(super) async fn check_tokens_stored(
     addresses: &[&Bytes],
     conn: &mut AsyncPgConnection,
 ) -> Result<(), StorageError> {
-    let unique: HashSet<&Bytes> = addresses.iter().copied().collect();
-    let stored: HashSet<Bytes> = token::table
-        .filter(token::address.eq_any(&unique))
-        .select(token::address)
-        .load::<Bytes>(conn)
-        .await
-        .map_err(|err| storage_error_from_diesel(err, "Token", "batch", None))?
-        .into_iter()
-        .collect();
+    let stored = stored_addresses(addresses.iter().copied(), conn).await?;
     if let Some(missing) = addresses
         .iter()
         .find(|address| !stored.contains(**address))
@@ -57,6 +81,22 @@ pub(super) async fn check_tokens_stored(
         return Err(StorageError::NotFound("Token".to_string(), missing.to_string()));
     }
     Ok(())
+}
+
+/// The addresses among `addresses` that are stored tokens.
+async fn stored_addresses(
+    addresses: impl IntoIterator<Item = &Bytes>,
+    conn: &mut AsyncPgConnection,
+) -> Result<HashSet<Bytes>, StorageError> {
+    let unique: HashSet<&Bytes> = addresses.into_iter().collect();
+    Ok(token::table
+        .filter(token::address.eq_any(&unique))
+        .select(token::address)
+        .load::<Bytes>(conn)
+        .await
+        .map_err(|err| storage_error_from_diesel(err, "Token", "batch", None))?
+        .into_iter()
+        .collect())
 }
 
 #[cfg(test)]
@@ -153,6 +193,98 @@ mod tests {
 
         gateway
             .insert_tokens(&[new_token(&symbol)], &mut conn)
+            .await
+            .unwrap();
+
+        assert_eq!(stored(&mut conn).await[0].symbol, "a".repeat(254));
+    }
+
+    fn other_address() -> Bytes {
+        Bytes::from("0x00000000000000000000000000000000000000b2")
+    }
+
+    async fn stored_at(conn: &mut AsyncPgConnection, address: &Bytes) -> Vec<orm::Token> {
+        token::table
+            .filter(token::address.eq(address))
+            .select(orm::Token::as_select())
+            .load(conn)
+            .await
+            .expect("reading the tokens failed")
+    }
+
+    #[tokio::test]
+    async fn test_update_sets_the_fields_of_the_stored_token() {
+        let (mut conn, gateway) = setup().await;
+        gateway
+            .insert_tokens(&[new_token("OLD")], &mut conn)
+            .await
+            .unwrap();
+        let updated =
+            Token::new(&address(), "NEW", 6, 25, &[Some(40_000), None], Chain::Ethereum, 5);
+
+        gateway
+            .update_tokens(&[updated], &mut conn)
+            .await
+            .unwrap();
+
+        let stored = stored(&mut conn).await;
+        assert_eq!(stored.len(), 1);
+        let row = &stored[0];
+        assert_eq!(
+            (row.symbol.as_str(), row.decimals, row.tax, &row.gas, row.quality),
+            ("NEW", 6, 25, &vec![Some(40_000), None], 5)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_update_skips_a_token_that_is_not_stored() {
+        let (mut conn, gateway) = setup().await;
+        gateway
+            .insert_tokens(&[new_token("OLD")], &mut conn)
+            .await
+            .unwrap();
+        let unknown = Token::new(&other_address(), "B", 18, 0, &[], Chain::Ethereum, 100);
+
+        gateway
+            .update_tokens(&[unknown, new_token("NEW")], &mut conn)
+            .await
+            .unwrap();
+
+        assert!(stored_at(&mut conn, &other_address())
+            .await
+            .is_empty());
+        assert_eq!(stored(&mut conn).await[0].symbol, "NEW");
+    }
+
+    #[tokio::test]
+    async fn test_update_leaves_the_other_tokens() {
+        let (mut conn, gateway) = setup().await;
+        let other = Token::new(&other_address(), "B", 18, 0, &[], Chain::Ethereum, 100);
+        gateway
+            .insert_tokens(&[new_token("OLD"), other], &mut conn)
+            .await
+            .unwrap();
+
+        gateway
+            .update_tokens(&[new_token("NEW")], &mut conn)
+            .await
+            .unwrap();
+
+        let others = stored_at(&mut conn, &other_address()).await;
+        assert_eq!((others[0].symbol.as_str(), others[0].quality), ("B", 100));
+    }
+
+    #[tokio::test]
+    async fn test_update_cuts_a_long_symbol_at_a_char_boundary() {
+        let (mut conn, gateway) = setup().await;
+        gateway
+            .insert_tokens(&[new_token("OLD")], &mut conn)
+            .await
+            .unwrap();
+        let symbol = format!("{}éb", "a".repeat(254));
+
+        gateway
+            .update_tokens(&[new_token(&symbol)], &mut conn)
             .await
             .unwrap();
 

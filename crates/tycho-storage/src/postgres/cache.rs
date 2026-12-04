@@ -9,7 +9,8 @@ use std::{
 use async_trait::async_trait;
 use chrono::NaiveDateTime;
 use diesel_async::{
-    pooled_connection::deadpool::Pool, scoped_futures::ScopedFutureExt, AsyncPgConnection,
+    pooled_connection::deadpool::Pool, scoped_futures::ScopedFutureExt, AsyncConnection,
+    AsyncPgConnection,
 };
 use tokio::{
     sync::{mpsc, oneshot, Mutex},
@@ -66,15 +67,6 @@ pub(crate) enum WriteOp {
     InsertProtocolComponents(Vec<models::protocol::ProtocolComponent>),
     // Simply merge
     InsertTokens(Vec<models::token::Token>),
-    // Currently unused but supported, please see `CacheGateway.update_tokens` docs.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "handled by the cache writer but never constructed by the gateway"
-        )
-    )]
-    UpdateTokens(Vec<models::token::Token>),
     // Simply merge
     InsertComponentBalances(Vec<models::protocol::ComponentBalance>),
     // Simply merge
@@ -100,7 +92,6 @@ impl WriteOp {
             WriteOp::InsertAccountBalances(_) => "InsertAccountBalances",
             WriteOp::InsertProtocolComponents(_) => "InsertProtocolComponents",
             WriteOp::InsertTokens(_) => "InsertTokens",
-            WriteOp::UpdateTokens(_) => "UpdateTokens",
             WriteOp::InsertComponentBalances(_) => "InsertComponentBalances",
             WriteOp::UpsertProtocolState(_) => "UpsertProtocolState",
             WriteOp::InsertEntryPoints(_) => "InsertEntryPoints",
@@ -116,15 +107,14 @@ impl WriteOp {
             WriteOp::InsertContract(_) => 2,
             WriteOp::UpdateContracts(_) => 3,
             WriteOp::InsertTokens(_) => 4,
-            WriteOp::UpdateTokens(_) => 5,
-            WriteOp::InsertAccountBalances(_) => 6,
-            WriteOp::InsertProtocolComponents(_) => 7,
-            WriteOp::InsertComponentBalances(_) => 8,
-            WriteOp::UpsertProtocolState(_) => 9,
-            WriteOp::InsertEntryPoints(_) => 10,
-            WriteOp::InsertEntryPointTracingParams(_) => 11,
-            WriteOp::UpsertTracedEntryPoints(_) => 12,
-            WriteOp::SaveExtractionState(_) => 13,
+            WriteOp::InsertAccountBalances(_) => 5,
+            WriteOp::InsertProtocolComponents(_) => 6,
+            WriteOp::InsertComponentBalances(_) => 7,
+            WriteOp::UpsertProtocolState(_) => 8,
+            WriteOp::InsertEntryPoints(_) => 9,
+            WriteOp::InsertEntryPointTracingParams(_) => 10,
+            WriteOp::UpsertTracedEntryPoints(_) => 11,
+            WriteOp::SaveExtractionState(_) => 12,
         }
     }
 }
@@ -213,11 +203,6 @@ impl DBTransaction {
                     return;
                 }
                 (WriteOp::InsertTokens(l), WriteOp::InsertTokens(r)) => {
-                    self.size += r.len();
-                    l.extend(r.iter().cloned());
-                    return;
-                }
-                (WriteOp::UpdateTokens(l), WriteOp::InsertTokens(r)) => {
                     self.size += r.len();
                     l.extend(r.iter().cloned());
                     return;
@@ -322,7 +307,7 @@ pub(crate) struct DBCacheWriteExecutor {
     name: String,
     pool: Pool<AsyncPgConnection>,
     /// Writes the batches of a gateway bound to an instance.
-    instance_gateway: PostgresGatewayNew,
+    instance_gateway: Arc<PostgresGatewayNew>,
     persisted_block: Option<models::blockchain::Block>,
     msg_receiver: mpsc::Receiver<DBCacheMessage>,
     max_retries: u64,
@@ -332,7 +317,7 @@ impl DBCacheWriteExecutor {
     pub(crate) async fn new(
         name: String,
         pool: Pool<AsyncPgConnection>,
-        instance_gateway: PostgresGatewayNew,
+        instance_gateway: Arc<PostgresGatewayNew>,
         msg_receiver: mpsc::Receiver<DBCacheMessage>,
     ) -> Self {
         Self { name, pool, instance_gateway, persisted_block: None, msg_receiver, max_retries: 3 }
@@ -505,11 +490,6 @@ impl DBCacheWriteExecutor {
                     .add_tokens(tokens.as_slice(), conn)
                     .await?
             }
-            WriteOp::UpdateTokens(tokens) => {
-                self.state_gateway
-                    .update_tokens(tokens.as_slice(), conn)
-                    .await?
-            }
             WriteOp::InsertComponentBalances(balances) => {
                 self.state_gateway
                     .add_component_balances(balances.as_slice(), &self.chain, conn)
@@ -555,7 +535,6 @@ impl DBCacheWriteExecutor {
     ///
     /// Stores no transactions: a versioned row takes the block and order of its change from
     /// `origins`.
-    /// Fails with [`StorageError::Unsupported`] for an op the instance tables don't take yet.
     #[instrument(skip_all, fields(op = operation.variant_name(), %instance))]
     async fn execute_instance_write_op(
         &self,
@@ -628,13 +607,6 @@ impl DBCacheWriteExecutor {
                     .upsert_traced_entry_points(instance, origins, traced, conn)
                     .await?
             }
-            WriteOp::UpdateTokens(_) => {
-                return Err(StorageError::Unsupported(format!(
-                    "{} for instance {instance}",
-                    operation.variant_name()
-                ))
-                .into());
-            }
         };
         Ok(())
     }
@@ -679,6 +651,9 @@ pub struct CachedGateway {
     tx: mpsc::Sender<DBCacheMessage>,
     pool: Pool<AsyncPgConnection>,
     pool_label: &'static str,
+    /// Runs the writes that skip the batch. The write executor, when there is one, holds the same
+    /// gateway.
+    instance_gateway: Arc<PostgresGatewayNew>,
 }
 
 impl Clone for CachedGateway {
@@ -692,6 +667,7 @@ impl Clone for CachedGateway {
             tx: self.tx.clone(),
             pool: self.pool.clone(),
             pool_label: self.pool_label,
+            instance_gateway: self.instance_gateway.clone(),
         }
     }
 }
@@ -793,7 +769,11 @@ impl CachedGateway {
         }
     }
 
-    pub(crate) fn new(tx: mpsc::Sender<DBCacheMessage>, pool: Pool<AsyncPgConnection>) -> Self {
+    pub(crate) fn new(
+        tx: mpsc::Sender<DBCacheMessage>,
+        pool: Pool<AsyncPgConnection>,
+        instance_gateway: Arc<PostgresGatewayNew>,
+    ) -> Self {
         CachedGateway {
             tx,
             open_tx: Arc::new(Mutex::new(None)),
@@ -801,6 +781,7 @@ impl CachedGateway {
             flushed_block_height: AtomicU64::new(0),
             pool,
             pool_label: EXTRACTION_POOL,
+            instance_gateway,
         }
     }
 
@@ -821,16 +802,17 @@ impl CachedGateway {
             flushed_block_height: AtomicU64::new(0),
             pool: self.pool.clone(),
             pool_label: self.pool_label,
+            instance_gateway: self.instance_gateway.clone(),
         }
     }
 
     /// Creates a fresh gateway, as [`CachedGateway::new_instance`] does, whose writes go to the
     /// tables of `instance` instead of the shared tables.
     ///
-    /// A batch of this gateway fails when it holds an operation that the instance tables don't
-    /// support yet, and nothing of that batch is written. `upsert_tx` stores nothing: the write
-    /// executor reads the transactions of a batch only for the block and order of each versioned
-    /// change. A gateway with no instance writes nothing: the old gateway is off.
+    /// When an operation of a batch fails, nothing of that batch is written. `upsert_tx` stores
+    /// nothing: the write executor reads the transactions of a batch only for the block and order
+    /// of each versioned change. A gateway with no instance writes no batch, because the old
+    /// gateway is off; its writes outside a batch (`add_protocol_types`, `update_tokens`) work.
     pub fn for_instance(&self, instance: InstanceId) -> Self {
         CachedGateway { instance: Some(instance), ..self.new_instance() }
     }
@@ -919,11 +901,6 @@ impl ChainGateway for CachedGateway {
     #[instrument(skip_all)]
     async fn get_tx(&self, hash: &TxHash) -> Result<Transaction, StorageError> {
         Err(old_gateway_off("get_tx"))
-    }
-
-    #[instrument(skip_all)]
-    async fn revert_state(&self, to: &BlockIdentifier) -> Result<(), StorageError> {
-        Err(old_gateway_off("revert_state"))
     }
 }
 
@@ -1051,7 +1028,11 @@ impl ProtocolGateway for CachedGateway {
         &self,
         new_protocol_types: &[ProtocolType],
     ) -> Result<(), StorageError> {
-        Err(old_gateway_off("add_protocol_types"))
+        // Not block data, so it skips the batch.
+        let mut conn = pool::checkout(&self.pool, self.pool_label).await?;
+        self.instance_gateway
+            .add_protocol_types(new_protocol_types, &mut conn)
+            .await
     }
 
     #[instrument(skip_all)]
@@ -1106,18 +1087,24 @@ impl ProtocolGateway for CachedGateway {
         Ok(())
     }
 
-    /// Updates tokens without using the write cache.
+    /// Updates the tokens at once, in one database transaction, without a batch.
     ///
-    /// This method is currently only used by the tycho-ethereum job and therefore does
-    /// not use the write cache. It creates a single transaction and executes all
-    /// updates immediately.
-    ///
-    /// ## Note
-    /// This is a short term solution. Ideally we should have a simple gateway version
-    /// for these use cases that creates a single transactions and emits them immediately.
+    /// Tokens are shared by all instances and the method takes no block, so the update skips the
+    /// batch and needs no instance.
     #[instrument(skip_all)]
     async fn update_tokens(&self, tokens: &[Token]) -> Result<(), StorageError> {
-        Err(old_gateway_off("update_tokens"))
+        let mut conn = pool::checkout(&self.pool, self.pool_label).await?;
+        conn.transaction(|conn| {
+            async {
+                self.instance_gateway
+                    .update_tokens(tokens, conn)
+                    .await?;
+                Result::<(), PostgresError>::Ok(())
+            }
+            .scope_boxed()
+        })
+        .await
+        .map_err(Into::into)
     }
 
     #[instrument(skip_all)]
@@ -1314,6 +1301,7 @@ mod test_serial_db {
     use diesel_async::RunQueryDsl;
     #[cfg(old_gateway)]
     use tycho_common::models::ChangeType;
+    use tycho_common::models::{FinancialType, ImplementationType};
 
     use super::*;
     #[cfg(old_gateway)]
@@ -1845,13 +1833,18 @@ mod test_serial_db {
         let protocol_system_id =
             db_fixtures::insert_protocol_system(&mut connection, "vm:test".to_owned()).await;
         let instance = db_fixtures::insert_instance(&mut connection, protocol_system_id, "1").await;
-        let gateway = PostgresGatewayNew::from_connection(&mut connection).await;
+        let gateway = Arc::new(PostgresGatewayNew::from_connection(&mut connection).await);
         let (tx, rx) = mpsc::channel(10);
-        let write_executor =
-            DBCacheWriteExecutor::new("ethereum".to_owned(), connection_pool.clone(), gateway, rx)
-                .await;
+        let write_executor = DBCacheWriteExecutor::new(
+            "ethereum".to_owned(),
+            connection_pool.clone(),
+            gateway.clone(),
+            rx,
+        )
+        .await;
         let handle = write_executor.run();
-        let cached_gw = CachedGateway::new(tx, connection_pool.clone()).for_instance(instance);
+        let cached_gw =
+            CachedGateway::new(tx, connection_pool.clone(), gateway).for_instance(instance);
         (cached_gw, instance, handle)
     }
 
@@ -2389,10 +2382,126 @@ mod test_serial_db {
     }
 
     #[test_log::test(tokio::test)]
-    async fn test_instance_batch_with_unsupported_op_writes_nothing() {
+    async fn test_add_protocol_types_writes_without_a_batch() {
+        run_against_db(|connection_pool| async move {
+            let (cached_gw, _instance, handle) = setup_instance_gateway(&connection_pool).await;
+
+            cached_gw
+                .add_protocol_types(&[ProtocolType::new(
+                    "test_pool".to_string(),
+                    FinancialType::Swap,
+                    None,
+                    ImplementationType::Vm,
+                )])
+                .await
+                .expect("Adding protocol types ok");
+            handle.abort();
+
+            let mut connection = connection_pool
+                .get()
+                .await
+                .expect("Failed to get a connection from the pool");
+            let names: Vec<String> = schema::protocol_type::table
+                .select(schema::protocol_type::name)
+                .load(&mut connection)
+                .await
+                .expect("reading the protocol types failed");
+            assert_eq!(names, vec!["test_pool".to_string()]);
+        })
+        .await;
+    }
+
+    /// Stores `addresses` as tokens of quality 100 and returns a gateway with no instance.
+    async fn setup_token_gateway(
+        connection_pool: &Pool<AsyncPgConnection>,
+        addresses: &[&str],
+    ) -> CachedGateway {
+        let mut connection = connection_pool
+            .get()
+            .await
+            .expect("Failed to get a connection from the pool");
+        db_fixtures::insert_chain(&mut connection, "ethereum").await;
+        for address in addresses {
+            db_fixtures::insert_token(&mut connection, address, "TKN", 18, Some(100)).await;
+        }
+        let gateway = Arc::new(PostgresGatewayNew::from_connection(&mut connection).await);
+        let (tx, _rx) = mpsc::channel(1);
+        CachedGateway::new(tx, connection_pool.clone(), gateway)
+    }
+
+    async fn stored_quality(conn: &mut AsyncPgConnection, address: &Bytes) -> i32 {
+        schema::token::table
+            .filter(schema::token::address.eq(address))
+            .select(schema::token::quality)
+            .first(conn)
+            .await
+            .expect("reading the token failed")
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_update_tokens_writes_without_an_instance() {
+        run_against_db(|connection_pool| async move {
+            let address = "0000000000000000000000000000000000000000";
+            let cached_gw = setup_token_gateway(&connection_pool, &[address]).await;
+            let address = Bytes::from_str(address).expect("valid address");
+
+            cached_gw
+                .update_tokens(&[Token::new(
+                    &address,
+                    "TKN",
+                    18,
+                    0,
+                    &[Some(21_000)],
+                    Chain::Ethereum,
+                    51,
+                )])
+                .await
+                .expect("Updating tokens ok");
+
+            let mut connection = connection_pool
+                .get()
+                .await
+                .expect("Failed to get a connection from the pool");
+            assert_eq!(stored_quality(&mut connection, &address).await, 51);
+        })
+        .await;
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_failed_token_update_writes_nothing() {
+        run_against_db(|connection_pool| async move {
+            let first = "0000000000000000000000000000000000000001";
+            let second = "0000000000000000000000000000000000000002";
+            let cached_gw = setup_token_gateway(&connection_pool, &[first, second]).await;
+            let first = Bytes::from_str(first).expect("valid address");
+            let second = Bytes::from_str(second).expect("valid address");
+            let valid = Token::new(&first, "TKN", 18, 0, &[], Chain::Ethereum, 51);
+            // A tax that does not fit the column fails after the first token is updated.
+            let invalid = Token::new(&second, "TKN", 18, u64::MAX, &[], Chain::Ethereum, 51);
+
+            let res = cached_gw
+                .update_tokens(&[valid, invalid])
+                .await;
+
+            assert!(matches!(res, Err(StorageError::DecodeError(_))), "{res:?}");
+            let mut connection = connection_pool
+                .get()
+                .await
+                .expect("Failed to get a connection from the pool");
+            assert_eq!(stored_quality(&mut connection, &first).await, 100);
+        })
+        .await;
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_instance_batch_with_failing_op_writes_nothing() {
         run_against_db(|connection_pool| async move {
             let (cached_gw, _instance, handle) = setup_instance_gateway(&connection_pool).await;
             let block_1 = get_sample_block(1);
+            let block_2 = get_sample_block(2);
+            // The state names block 2, which is neither in the batch nor stored.
+            let state =
+                ExtractionState { block_hash: block_2.hash.clone(), ..get_sample_extraction(1) };
 
             cached_gw
                 .start_transaction(&block_1, None)
@@ -2401,15 +2510,14 @@ mod test_serial_db {
                 .upsert_block(slice::from_ref(&block_1))
                 .await
                 .expect("Upsert block 1 ok");
-            // No public method stages it: `update_tokens` is a direct write.
             cached_gw
-                .add_op(WriteOp::UpdateTokens(Vec::new()))
+                .save_state(&state)
                 .await
-                .expect("Staging token updates ok");
+                .expect("Staging the state ok");
             let res = cached_gw.commit_transaction(0).await;
             handle.abort();
 
-            assert!(matches!(res, Err(StorageError::Unsupported(_))), "{res:?}");
+            assert!(matches!(res, Err(StorageError::NoRelatedEntity(_, _, _))), "{res:?}");
             let mut connection = connection_pool
                 .get()
                 .await
