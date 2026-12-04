@@ -755,7 +755,7 @@ fn each_settled_position_adds_its_gas() {
             .unwrap()
             .gas
     };
-    let settles = |n: u64| BigUint::from(SWAP_GAS + n * SETTLE_GAS);
+    let settles = |n: u64| BigUint::from(155_000 + n * 81_000);
     assert_eq!(gas(&hub_pair(100 * UNIT6, 0), 10u128.pow(18)), settles(0));
     // Opposite queue: three positions, the last filled in part.
     let mut state = hub_pair(0, 0);
@@ -765,6 +765,15 @@ fn each_settled_position_adds_its_gas() {
     let mut state = hub_pair(100 * UNIT6, 0);
     enqueue(&mut state, 1, &[6, 7], &[UNIT6, UNIT6]);
     assert_eq!(gas(&state, 10u128.pow(18)), settles(2));
+}
+
+/// The forge test that measures the gas keeps its own copies, `DOLLARSTORE_SWAP_GAS` and
+/// `DOLLARSTORE_SETTLE_GAS` in `tycho-execution/contracts/test/protocols/DollarStore.t.sol`, and
+/// checks them against the chain. A change here must change them too, and pass that test.
+#[test]
+fn gas_constants_match_the_forge_test() {
+    assert_eq!(SWAP_GAS, 155_000, "DOLLARSTORE_SWAP_GAS in DollarStore.t.sol");
+    assert_eq!(SETTLE_GAS, 81_000, "DOLLARSTORE_SETTLE_GAS in DollarStore.t.sol");
 }
 
 #[test]

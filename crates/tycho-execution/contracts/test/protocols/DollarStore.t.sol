@@ -61,6 +61,37 @@ interface IDollarStoreQueue {
     ) external returns (uint256 amountIn, uint256 amountOut);
 }
 
+/// Stands in for TychoRouter around one `executor.swap`: it touches what the
+/// router has touched by the time the executor runs, then measures the swap.
+/// Both happen in one external call, because each call from a test contract
+/// starts with every account and slot cold again.
+contract RoutedSwapMeter {
+    /// Gas of `executor.swap(amountIn, tokenIn -> tokenOut)` paying
+    /// `receiver`. The router's `transferFrom` of the user's input (or, on a
+    /// later hop, the previous hop's output check) has warmed the input token
+    /// and the router's balance in it, its approval of the store the
+    /// allowance, and the Dispatcher's balance check the output token and the
+    /// receiver's balance. A vault-funded first hop leaves the router's input
+    /// balance cold, but its approval wrote the allowance in the same
+    /// transaction, which makes the store's allowance update cheaper by about
+    /// as much. The gas estimator charges the transfer and the approval on
+    /// their own. The store's own balances stay cold.
+    function measure(
+        DollarStoreExecutor executor,
+        address tokenIn,
+        address tokenOut,
+        uint256 amountIn,
+        address receiver
+    ) external returns (uint256 gasUsed) {
+        IERC20(tokenIn).balanceOf(address(executor));
+        IERC20(tokenIn).allowance(address(executor), address(executor.store()));
+        IERC20(tokenOut).balanceOf(receiver);
+        uint256 before = gasleft();
+        executor.swap(amountIn, abi.encodePacked(tokenIn, tokenOut), receiver);
+        gasUsed = before - gasleft();
+    }
+}
+
 /// Foundry's `cool` cheatcode, which this forge-std's `Vm` does not declare:
 /// marks an account and all its storage slots cold.
 interface IVmCool {
@@ -70,8 +101,9 @@ interface IVmCool {
 // `DollarStoreState`'s gas (crates/tycho-simulation/.../dollarstore/state.rs):
 // a swap that settles no queued position, and each position it settles.
 // `testGasOfSettledPositions` fails if either is below what it measures, or
-// more than `GAS_SLACK` above.
-uint256 constant DOLLARSTORE_SWAP_GAS = 200_000;
+// more than `GAS_SLACK` above. The Rust test
+// `gas_constants_match_the_forge_test` pins the same values: change both.
+uint256 constant DOLLARSTORE_SWAP_GAS = 155_000;
 uint256 constant DOLLARSTORE_SETTLE_GAS = 81_000;
 uint256 constant GAS_SLACK = 5_000;
 
@@ -81,10 +113,12 @@ uint256 constant DOLLARSTORE_FORK_BLOCK = 26424000;
 
 contract DollarStoreExecutorTest is TestUtils, Constants {
     DollarStoreExecutorExposed executor;
+    RoutedSwapMeter meter;
 
     function setUp() public {
         vm.createSelectFork(vm.rpcUrl("mainnet"), DOLLARSTORE_FORK_BLOCK);
         executor = new DollarStoreExecutorExposed(DOLLARSTORE);
+        meter = new RoutedSwapMeter();
     }
 
     function testConstructorConfig() public view {
@@ -196,17 +230,17 @@ contract DollarStoreExecutorTest is TestUtils, Constants {
     /// position is paid on. USDS -> USDC positions are queued behind a drained
     /// hub USDC reserve; a USDC -> USDS swap fills them as the opposite queue,
     /// and a USDS -> USDC swap settles them from reserves (after a USDC -> USDG
-    /// swap refills the hub's USDC) before its own fill. Each swap runs with
-    /// every account the setup touched cold, as a solver's first swap would.
+    /// swap refills the hub's USDC) before its own fill. Each swap is measured
+    /// as it runs inside a route (`_routedGas`).
     function testGasOfSettledPositions() public {
         vm.startStateDiffRecording();
         // No queued position, on each route kind: hub to spoke, spoke to hub
         // (which also reads the spoke's minimum DLRS reserve), and hub to hub
         // both ways. The base is the dearest.
-        uint256 toSpoke = _coldGas(USDC_ADDR, USDG_ADDR, 1_000e6);
-        uint256 toHub = _coldGas(USDG_ADDR, USDC_ADDR, 1_000e6);
-        uint256 hubUsdc = _coldGas(USDS_ADDR, USDC_ADDR, 1_000e18);
-        uint256 hubUsds = _coldGas(USDC_ADDR, USDS_ADDR, 1_000e6);
+        uint256 toSpoke = _routedGas(USDC_ADDR, USDG_ADDR, 1_000e6);
+        uint256 toHub = _routedGas(USDG_ADDR, USDC_ADDR, 1_000e6);
+        uint256 hubUsdc = _routedGas(USDS_ADDR, USDC_ADDR, 1_000e18);
+        uint256 hubUsds = _routedGas(USDC_ADDR, USDS_ADDR, 1_000e6);
         emit log_named_uint("reserve only, hub to spoke", toSpoke);
         emit log_named_uint("reserve only, spoke to hub", toHub);
         emit log_named_uint("reserve only, USDS to USDC", hubUsdc);
@@ -220,11 +254,11 @@ contract DollarStoreExecutorTest is TestUtils, Constants {
             uint256 k = counts[i];
             uint256 snapshot = vm.snapshotState();
             _queueUsdsForUsdc(k);
-            uint256 opposite = _coldGas(USDC_ADDR, USDS_ADDR, k * 1_000e6);
+            uint256 opposite = _routedGas(USDC_ADDR, USDS_ADDR, k * 1_000e6);
             vm.revertToState(snapshot);
             _queueUsdsForUsdc(k);
             _refillHubUsdc(k * 1_000e6 + 10_000e6);
-            uint256 same = _coldGas(USDS_ADDR, USDC_ADDR, 1_000e18);
+            uint256 same = _routedGas(USDS_ADDR, USDC_ADDR, 1_000e18);
             vm.revertToState(snapshot);
             emit log_named_uint("positions", k);
             emit log_named_uint("  opposite queue", opposite);
@@ -236,6 +270,9 @@ contract DollarStoreExecutorTest is TestUtils, Constants {
                 );
                 // What each position costs above the base the simulation
                 // charges, so `SWAP_GAS + k * SETTLE_GAS` covers the swap.
+                assertGt(
+                    measured, DOLLARSTORE_SWAP_GAS, "settling cost nothing"
+                );
                 uint256 perPosition = (measured - DOLLARSTORE_SWAP_GAS) / k;
                 if (perPosition > mostPerPosition) {
                     mostPerPosition = perPosition;
@@ -294,9 +331,12 @@ contract DollarStoreExecutorTest is TestUtils, Constants {
         IERC20(token).approve(DOLLARSTORE, amount);
     }
 
-    /// Gas of `executor.swap(amountIn, tokenIn -> tokenOut)` with every account
-    /// touched since the test started recording cold. Recording resumes after.
-    function _coldGas(address tokenIn, address tokenOut, uint256 amountIn)
+    /// Gas of `executor.swap(amountIn, tokenIn -> tokenOut)` as it runs inside
+    /// a routed swap (`RoutedSwapMeter`), with every account the setup touched
+    /// cold, as a solver's first swap on the store would find it. The accounts
+    /// are cooled explicitly too, so the measurement does not depend on forge
+    /// starting each call cold. Recording resumes after.
+    function _routedGas(address tokenIn, address tokenOut, uint256 amountIn)
         internal
         returns (uint256 gasUsed)
     {
@@ -308,9 +348,7 @@ contract DollarStoreExecutorTest is TestUtils, Constants {
                 _cool(accesses[i].storageAccesses[j].account);
             }
         }
-        uint256 before = gasleft();
-        executor.swap(amountIn, abi.encodePacked(tokenIn, tokenOut), BOB);
-        gasUsed = before - gasleft();
+        gasUsed = meter.measure(executor, tokenIn, tokenOut, amountIn, BOB);
         vm.startStateDiffRecording();
     }
 

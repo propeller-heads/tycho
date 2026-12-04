@@ -56,9 +56,11 @@ the offered asset fails the inflow check (deposits paused, its pool paused, or i
 stale against the block's timestamp, or off peg). Otherwise it fills from the opposite queue, then,
 once up to eight earlier same-direction positions are settled from reserves, from reserves.
 
-A swap's gas is 200,000, plus 81,000 for each queued position it settles (a token transfer to the
-position's owner and the queue writes), as measured cold by `testGasOfSettledPositions` in
-`tycho-execution/contracts/test/protocols/DollarStore.t.sol`.
+A swap's gas is 155,000, plus 81,000 for each queued position it settles (a token transfer to the
+position's owner and the queue writes), as measured by `testGasOfSettledPositions` in
+`tycho-execution/contracts/test/protocols/DollarStore.t.sol`: the executor's call inside a route,
+with the store cold and the tokens as the router's transfer and approval leave them. The gas
+estimator charges that transfer and approval on their own.
 
 Only a pair that cannot trade at all carries Tycho's `paused` attribute: the store is paused, the
 implementation is not reviewed, or the store's own state refuses both directions. A direction is

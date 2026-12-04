@@ -26,16 +26,20 @@ use crate::evm::{
     query_pool_swap::{is_within_tolerance, price_to_f64_with_decimals},
 };
 
-/// Gas of a `swapExactInput` through the executor that settles no queued position, with every
-/// account cold: at block 26424000 the dearest route kind, spoke to hub, takes about 199,100 (hub
-/// to spoke about 198,800; hub to hub about 161,400 and 179,600). `testGasOfSettledPositions` in
-/// `tycho-execution/contracts/test/protocols/DollarStore.t.sol` measures every route kind and fails
-/// if this is below the dearest or more than 5,000 above it.
-pub(super) const SWAP_GAS: u64 = 200_000;
+/// Gas of the executor's `swap` inside a routed swap that settles no queued position: the input
+/// and output tokens and the router's balance and allowance are warm, as the router's transfer,
+/// its approval and the Dispatcher's balance check leave them, and the store is cold. The gas
+/// estimator charges the user's transfer and the approval on their own.
+/// `testGasOfSettledPositions` in `tycho-execution/contracts/test/protocols/DollarStore.t.sol`
+/// measures every route kind (run it with `-vv` for the figures) and fails if this is below the
+/// dearest or more than 5,000 above it; `gas_constants_match_the_forge_test` fails if this and
+/// `DOLLARSTORE_SWAP_GAS` there differ.
+pub(super) const SWAP_GAS: u64 = 155_000;
 /// Gas each queued position a swap settles adds above `SWAP_GAS`: the token transfer to its owner
 /// and the queue writes. The same test settles 1, 2, 4 and 8 positions, from the opposite queue and
-/// from reserves, paying USDC to owners that held none; the most one position added above
-/// `SWAP_GAS` was about 78,100 (8 from reserves).
+/// from reserves, paying USDC to owners that held none, and fails if `SWAP_GAS + n * SETTLE_GAS`
+/// is below a swap that settles `n`, or this is more than 5,000 above the most one position adds.
+/// It is `DOLLARSTORE_SETTLE_GAS` there.
 pub(super) const SETTLE_GAS: u64 = 81_000;
 /// `SwapRouteLib.MAX_INLINE_SETTLE`: same-direction positions settled before a swap reaches
 /// reserves.
