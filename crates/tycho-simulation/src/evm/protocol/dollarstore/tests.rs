@@ -225,8 +225,22 @@ fn each_refusal_zeroes_limits_and_fails_quotes() {
         ("stale", |s| feed(s).updated_at = U256::from(NOW - 90_001), false),
         ("future", |s| feed(s).updated_at = U256::from(NOW + 1), false),
         ("off peg", |s| feed(s).answer = U256::from(99_400_000u64), false),
-        ("negative", |s| feed(s).answer = U256::MAX, false),
-        ("round id past uint80", |s| feed(s).round_id = U256::from(1u8) << 80, false),
+        // At a 100% tolerance the band starts at 0, so only the sign check refuses a zero answer.
+        // A negative answer cannot be isolated: with the sign bit set it is past any band.
+        (
+            "zero answer",
+            |s| {
+                s.peg_tolerance = U256::from(10_000u32);
+                feed(s).answer = U256::ZERO;
+            },
+            false,
+        ),
+        // Answered after the round, so only the uint80 check refuses it.
+        (
+            "answered in round past uint80",
+            |s| feed(s).answered_in_round = U256::from(1u8) << 80,
+            false,
+        ),
         ("answered before the round", |s| feed(s).answered_in_round = U256::from(6u8), false),
         ("more than 18 decimals", |s| feed(s).decimals = U256::from(19u8), false),
         ("peg tolerance overflows", |s| s.peg_tolerance = U256::MAX, true),

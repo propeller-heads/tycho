@@ -291,7 +291,6 @@ impl ProtocolStreamProcessor {
                 "vm:liquidityparty".to_string(),
                 "vm:fermiswap".to_string(),
                 "vm:bopamm".to_string(),
-                "dollarstore".to_string(),
                 "ring_swap_v2".to_string(),
                 "vm:balancer_v3".to_string(),
                 "aero_cl".to_string(),

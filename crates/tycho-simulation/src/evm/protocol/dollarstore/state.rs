@@ -53,50 +53,50 @@ const STATUS_WINDING_DOWN: u8 = 1;
 /// The latest round of an asset's price feed, as `latestRoundData()` and `decimals()` return it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FeedRound {
-    pub round_id: U256,
+    pub(super) round_id: U256,
     /// The answer as a raw two's-complement `int256` word.
-    pub answer: U256,
-    pub updated_at: U256,
-    pub answered_in_round: U256,
-    pub decimals: U256,
+    pub(super) answer: U256,
+    pub(super) updated_at: U256,
+    pub(super) answered_in_round: U256,
+    pub(super) decimals: U256,
 }
 
 /// One token of the pair, from its `assetConfig`, its reserve in its own pool and its feed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Asset {
-    pub address: Bytes,
-    pub pool_id: u16,
-    pub scaling: U256,
-    pub listed: bool,
-    pub deposit_paused: bool,
+    pub(super) address: Bytes,
+    pub(super) pool_id: u16,
+    pub(super) scaling: U256,
+    pub(super) listed: bool,
+    pub(super) deposit_paused: bool,
     /// `reserves[pool_id][address]`, in units.
-    pub reserve: U256,
+    pub(super) reserve: U256,
     /// `None` when the asset has no feed, or its round is not indexed yet.
-    pub feed: Option<FeedRound>,
+    pub(super) feed: Option<FeedRound>,
 }
 
 /// The spoke pool of a hub-spoke pair.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Spoke {
-    pub paused: bool,
-    pub status: u8,
-    pub dlrs_reserve: U256,
-    pub min_dlrs_reserve: U256,
+    pub(super) paused: bool,
+    pub(super) status: u8,
+    pub(super) dlrs_reserve: U256,
+    pub(super) min_dlrs_reserve: U256,
 }
 
 /// A directed queue of the pair.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Queue {
-    pub head: u64,
-    pub count: U256,
-    pub depth: U256,
+    pub(super) head: u64,
+    pub(super) count: U256,
+    pub(super) depth: U256,
 }
 
 /// A queued position: its remaining escrow in units and the next position of its queue.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Position {
-    pub amount: U256,
-    pub next: u64,
+    pub(super) amount: U256,
+    pub(super) next: u64,
 }
 
 /// State of one DollarStore pair. `tokens[0] < tokens[1]`; queue `queues[0]` offers token 0 for
@@ -104,27 +104,27 @@ pub struct Position {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[expect(
     clippy::struct_excessive_bools,
-    reason = "four independent switches: the store's pause, the hub's pause, Tycho's pause attribute and the upgrade guard"
+    reason = "the store's pause, the hub's pause and the upgrade guard are separate switches the simulation checks, and Tycho's `paused` is a fourth attribute the package derives from them and the listing and spoke state"
 )]
 pub struct DollarStoreState {
-    pub component_id: String,
-    pub tokens: [Asset; 2],
+    pub(super) component_id: String,
+    pub(super) tokens: [Asset; 2],
     /// The store's global pause.
-    pub store_paused: bool,
+    pub(super) store_paused: bool,
     /// Tycho's `paused` attribute: the package marks a pair that cannot trade at all (the store
     /// paused, the implementation not reviewed, or the store's listing, pool and deposit state
     /// refusing both directions).
-    pub paused: bool,
-    pub hub_paused: bool,
-    pub spoke: Option<Spoke>,
-    pub peg_tolerance: U256,
-    pub max_staleness: U256,
+    pub(super) paused: bool,
+    pub(super) hub_paused: bool,
+    pub(super) spoke: Option<Spoke>,
+    pub(super) peg_tolerance: U256,
+    pub(super) max_staleness: U256,
     /// False after an upgrade to an implementation the native math was not checked against.
-    pub impl_reviewed: bool,
-    pub queues: [Queue; 2],
-    pub positions: BTreeMap<u64, Position>,
+    pub(super) impl_reviewed: bool,
+    pub(super) queues: [Queue; 2],
+    pub(super) positions: BTreeMap<u64, Position>,
     /// Timestamp of the block quotes execute in, for the feed staleness check.
-    pub timestamp: u64,
+    pub(super) timestamp: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -539,6 +539,7 @@ impl ProtocolSim for DollarStoreState {
     /// Closed form, as for Sky: the price is flat up to the limit, so a trade-limit price is met
     /// by the whole limit or by nothing, and a target price only where the pool already is. The
     /// limit is compared exactly: the flat price pays `want_scaling` per `offer_scaling`.
+    /// `min_amount_in`/`max_amount_in` are ignored, as Sky ignores them.
     fn query_pool_swap(&self, params: &QueryPoolSwapParams) -> Result<PoolSwap, SimulationError> {
         let token_in = params.token_in();
         let token_out = params.token_out();

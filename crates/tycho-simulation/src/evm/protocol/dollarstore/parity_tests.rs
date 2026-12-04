@@ -8,8 +8,8 @@
 //! - An unbounded amount: `get_limits` returns the quote as its output, and the largest input that
 //!   buys it.
 //! - Any other amount: where the chain quotes the whole input, `get_amount_out` returns the same
-//!   amount; where it quotes less (past the limit, or below one unit), `get_amount_out` refuses,
-//!   since `swapExactInput` reverts there.
+//!   amount; where it quotes less (past the limit, or below one unit), `get_amount_out` refuses
+//!   with `InvalidInput` or `RecoverableError`, since `swapExactInput` reverts there.
 use std::{collections::HashMap, fs, path::PathBuf, str::FromStr};
 
 use alloy::primitives::U256;
@@ -21,7 +21,7 @@ use tycho_common::{
         token::Token,
         Chain,
     },
-    simulation::protocol_sim::ProtocolSim,
+    simulation::{errors::SimulationError, protocol_sim::ProtocolSim},
     Bytes,
 };
 
@@ -123,7 +123,16 @@ async fn native_quotes_match_get_swap_quote_on_chain() {
                         assert_eq!(out.amount, u256_to_biguint(quote), "{at}");
                     } else {
                         assert!(quote <= whole, "{at}: the chain quoted more than the input");
-                        assert!(native.is_err(), "{at}: the chain fills only {quote}");
+                        // A refusal, never a broken state: a missing position, queue totals that
+                        // miss a position or a fill that disagrees with the quote is fatal.
+                        assert!(
+                            matches!(
+                                native,
+                                Err(SimulationError::InvalidInput(..) |
+                                    SimulationError::RecoverableError(..))
+                            ),
+                            "{at}: the chain fills only {quote}, got {native:?}"
+                        );
                     }
                 }
                 checked += 1;

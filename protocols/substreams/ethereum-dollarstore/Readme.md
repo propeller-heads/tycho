@@ -78,6 +78,7 @@ direction trading.
 | Swap library linked into the implementation | part of the implementation's code, so covered by the same check |
 | Storage layout (`CoreStorage`, `RegistryStorage`, `QueueStorage`) | `src/slots.rs`; a new implementation that moves state needs a package change |
 | Price feed per asset | `PriceFeedUpdated`, or listing the asset again, names the new feed; its aggregator changes are followed by `aggregator()` |
+| Aggregator type behind each feed | not checked: the package takes a feed's latest round to be the last `AnswerUpdated` its aggregator emitted, which holds for `AccessControlledOCR2Aggregator 1.0.0`, the type behind all four listed feeds at block 26553623 (`typeAndVersion()`). A feed moved to an aggregator of another type needs this checked before its rounds can be trusted |
 | Event `AssetListed` | component discovery |
 
 DollarStore upgrades through a timelock, so there is notice before an upgrade lands. DollarStore
