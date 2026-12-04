@@ -192,6 +192,10 @@
       "contract": "BaibaiFallbackExecutor",
       "args": ["0x6F3BE0FE10bF732dC7A9640a427489e5D72765b1"]
     },
+    "fallback:pamm:elfomofi": {
+      "contract": "ElfomofiFallbackExecutor",
+      "args": ["0x3a2C3C20b47C6e0189CcfB0e711455a9b4154436"]
+    },
     "pamm:hanji": { "contract": "HanjiExecutor", "args": [] },
     "pamm:kipseli": {
       "contract": "KipseliExecutor",
@@ -313,6 +317,10 @@
       "contract": "ElfomofiExecutor",
       "args": ["0xf0f0F0F0FB0d738452EfD03A28e8be14C76d5f73"]
     },
+    "fallback:pamm:elfomofi": {
+      "contract": "ElfomofiFallbackExecutor",
+      "args": ["0x38d71cfdE0844A17f44888276a5b5c4adE485D89"]
+    },
     "uniswap_v2": { "contract": "UniswapV2Executor", "args": [30] },
     "ring_swap_v2": {
       "contract": "RingSwapV2Executor",
@@ -394,6 +402,10 @@
     "pamm:elfomofi": {
       "contract": "ElfomofiExecutor",
       "args": ["0xf0f0F0F0FB0d738452EfD03A28e8be14C76d5f73"]
+    },
+    "fallback:pamm:elfomofi": {
+      "contract": "ElfomofiFallbackExecutor",
+      "args": ["0x6FDbf0E0A36B94E182861741F56205c907976cb4"]
     },
     "aero_basic": { "contract": "AeroBasicExecutor", "args": [] },
     "uniswap_v2": { "contract": "UniswapV2Executor", "args": [30] },
