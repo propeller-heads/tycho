@@ -310,8 +310,8 @@ pub struct Swap {
     /// Optional protocol state used to perform the swap.
     #[serde(skip)]
     protocol_state: Option<Arc<dyn ProtocolSim>>,
-    /// Optional estimated amount in for this Swap. This is necessary for RFQ protocols. This value
-    /// is used to request the quote
+    /// Optional estimated amount in for this Swap. RFQ protocols need it to request the quote, and
+    /// ElFomoFi to price the swap's floor.
     estimated_amount_in: Option<BigUint>,
     /// Estimated gas usage for this swap by simulation
     estimated_gas: BigUint,

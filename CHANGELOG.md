@@ -1,3 +1,40 @@
+## [0.551.1](https://github.com/propeller-heads/tycho/compare/0.551.0...0.551.1) (2026-12-04)
+
+
+### Bug Fixes
+
+* **price-level-stream:** register ElZorro's new address with measured gas ([36858a7](https://github.com/propeller-heads/tycho/commit/36858a7baf7dda58348cba9d3edf9dbb3888d954))
+
+## [0.551.0](https://github.com/propeller-heads/tycho/compare/0.550.1...0.551.0) (2026-12-04)
+
+
+### Features
+
+* **execution:** cap ElFomoFi input at the book's limit ([cad221b](https://github.com/propeller-heads/tycho/commit/cad221b08830e9d65287a8f5b6856eb3d6ef0e0a))
+* **execution:** execute ElFomoFi swaps ([bf5167e](https://github.com/propeller-heads/tycho/commit/bf5167eb674e2ee93021b3c377feff965e5ed8c6))
+* **execution:** execute ElFomoFi through a fallback router ([468c8ec](https://github.com/propeller-heads/tycho/commit/468c8ece26991cdbe5863298585a66c7759a7f96))
+* **execution:** let ElFomoFi swaps name their input limit ([fe0f3ea](https://github.com/propeller-heads/tycho/commit/fe0f3ea693cb404f838e77a72ed872219ee1deec))
+* **execution:** use ElFomoFi partner id 299 ([ee29f42](https://github.com/propeller-heads/tycho/commit/ee29f42e5b04c559dc986c89ff0a96b48d58a6b4))
+* **integration-test:** add the ElFomoFi pAMM venue ([082e0a2](https://github.com/propeller-heads/tycho/commit/082e0a2cec5d5724aae29c9c3d71fa4a49873a5f))
+* **simulation:** publish ElFomoFi books for its fallback router ([82b4ca5](https://github.com/propeller-heads/tycho/commit/82b4ca5fc8811d8b6f46e9a51833d7f7218ca4e1))
+* **simulation:** stream ElFomoFi books as pAMM states ([edff68c](https://github.com/propeller-heads/tycho/commit/edff68c8a746de4c7d56881df14e387ab0f81d82))
+
+
+### Bug Fixes
+
+* **execution:** drop the ElFomoFi slippage_bps encoder config ([0804ad9](https://github.com/propeller-heads/tycho/commit/0804ad926f27f50179f648d2dc465edebfdc90b5))
+* **simulation:** charge ElFomoFi swaps on Base their current gas ([45fc538](https://github.com/propeller-heads/tycho/commit/45fc538e554ef727bf64ce639fc2dcfe8379922f))
+* **simulation:** ElFomoFi review follow-ups ([f6cdf14](https://github.com/propeller-heads/tycho/commit/f6cdf14ea9e4f3c98fe5a87992aff5595e023945))
+* **simulation:** raise ElFomoFi gas to its current cost on Base and Robinhood ([a96e8b6](https://github.com/propeller-heads/tycho/commit/a96e8b6d9a0b1b44fcfbcac66402d4c515f93195))
+* **simulation:** use up an ElFomoFi direction once its output is paid ([b15bb4d](https://github.com/propeller-heads/tycho/commit/b15bb4db8a8ba0aa3a1c4019910a1432fa821d49))
+
+## [0.550.1](https://github.com/propeller-heads/tycho/compare/0.550.0...0.550.1) (2026-12-04)
+
+
+### Bug Fixes
+
+* **test runner:** price each ladder direction as the trade it tests ([7b68506](https://github.com/propeller-heads/tycho/commit/7b6850666930867ad62365010c63263aa24d438e))
+
 ## [0.550.0](https://github.com/propeller-heads/tycho/compare/0.549.0...0.550.0) (2026-12-03)
 
 

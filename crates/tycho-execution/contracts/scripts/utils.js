@@ -7,18 +7,6 @@ const fs = require("fs");
 const path = require("path");
 const roles = require("./roles.json");
 
-// Chains whose explorer is a Blockscout instance rather than an Etherscan one.
-// Verification goes through Blockscout's native v2 API because hardhat-verify
-// and forge verify-contract cannot set a browser User-Agent, and the instance
-// sits behind Cloudflare (see USER_AGENT). No API key is required.
-const BLOCKSCOUT_NETWORKS = {
-    robinhood: {
-        chainId: 4663,
-        apiBase: "https://robinhoodchain.blockscout.com/api/v2",
-        browserUrl: "https://robinhoodchain.blockscout.com/",
-    },
-};
-
 // Chains whose Blockscout takes verification only through its
 // Etherscan-compatible API. hardhat-verify cannot reach it: one `apiKey` sends
 // every chain to the Etherscan v2 API.
@@ -34,19 +22,6 @@ const ETHERSCAN_API_NETWORKS = {
 const USER_AGENT =
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 " +
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-
-async function blockscoutGet(url) {
-    const res = await fetch(url, {
-        headers: {"user-agent": USER_AGENT, accept: "application/json"},
-    });
-    // Cloudflare answers with an HTML challenge page rather than JSON.
-    const text = await res.text();
-    try {
-        return {ok: res.ok, body: JSON.parse(text)};
-    } catch {
-        return {ok: false, body: null};
-    }
-}
 
 function artifactPath(contractsDir, contractFqn, extension) {
     const [sourceName, contractName] = contractFqn.split(":");
@@ -98,126 +73,6 @@ function getHardhatStandardJsonInput(contractsDir, contractFqn) {
         standardJson: JSON.stringify(info.input),
         compilerVersion: `v${info.solcLongVersion}`,
     };
-}
-
-/**
- * Blockscout's verification endpoints answer HTTP 500 for any address it does
- * not hold as a contract, so check the two reasons that happens up front.
- *
- * @returns {boolean} whether Blockscout already holds the contract as verified.
- *     Submitting again for such an address is rejected, and deploy scripts are
- *     meant to be re-runnable.
- */
-async function checkVerifiable(config, address) {
-    if ((await ethers.provider.getCode(address)) === "0x") {
-        throw new Error(
-            `No contract deployed at ${address}. The address is derived from ` +
-            "the current artifact bytecode, so a recompile since deployment " +
-            "moves it. Check out the deployed commit and recompile."
-        );
-    }
-
-    const {ok, body} = await blockscoutGet(
-        `${config.apiBase}/addresses/${address}`
-    );
-    if (ok && body.is_contract === false) {
-        throw new Error(
-            `Blockscout has not indexed ${address} as a contract yet, and it ` +
-            "rejects verification for unknown addresses. CREATE2 deployments " +
-            "reach Blockscout through internal transactions, which this " +
-            "instance indexes behind the chain head. Check " +
-            `${config.browserUrl}address/${address} and retry once the ` +
-            "contract creation shows up."
-        );
-    }
-
-    return ok && body.is_verified === true;
-}
-
-/**
- * Wait for the submitted verification to land.
- *
- * `is_verified` is the only signal available: Blockscout's v2 smart-contract
- * response carries no verification status field, and it pushes the outcome of a
- * submission over a websocket rather than over HTTP. A rejected verification is
- * therefore indistinguishable from a slow queue, and surfaces as this timeout.
- */
-async function pollBlockscoutVerification(config, address) {
-    const url = `${config.apiBase}/smart-contracts/${address}`;
-
-    for (let attempt = 0; attempt < 30; attempt++) {
-        const {ok, body} = await blockscoutGet(url);
-        if (ok && body.is_verified) {
-            return;
-        }
-        await new Promise(resolve => setTimeout(resolve, 5000));
-    }
-    throw new Error(
-        "Timed out waiting for Blockscout verification. It reports the reason " +
-        "for a rejected submission only in its UI: see " +
-        `${config.browserUrl}address/${address}#code`
-    );
-}
-
-/**
- * Verify on a Blockscout instance via its native v2 standard-input API.
- * Compiler settings come from the artifact's own build-info, so they match the
- * deployment by construction.
- */
-async function verifyOnBlockscout({network, address, contractFqn, constructorArgs}) {
-    const config = BLOCKSCOUT_NETWORKS[network];
-    if (!config) {
-        throw new Error(`No Blockscout config for network "${network}"`);
-    }
-
-    console.log(`Verifying on Blockscout (chain ${config.chainId})...`);
-    if (await checkVerifiable(config, address)) {
-        console.log(`Already verified: ${config.browserUrl}address/${address}#code`);
-        return;
-    }
-
-    const contractsDir = path.resolve(__dirname, "..");
-    const constructorArgsHex = encodeConstructorArgs(
-        contractsDir,
-        contractFqn,
-        constructorArgs
-    );
-
-    const {standardJson, compilerVersion} = getHardhatStandardJsonInput(
-        contractsDir,
-        contractFqn
-    );
-
-    const form = new FormData();
-    form.append("compiler_version", compilerVersion);
-    form.append("contract_name", contractFqn.split(":")[1]);
-    form.append(
-        "files[0]",
-        new Blob([standardJson], {type: "application/json"}),
-        "standard-input.json"
-    );
-    form.append("autodetect_constructor_args", "false");
-    form.append("constructor_args", constructorArgsHex);
-    form.append("license_type", "none");
-
-    const verifyUrl =
-        `${config.apiBase}/smart-contracts/${address}` +
-        "/verification/via/standard-input";
-    const res = await fetch(verifyUrl, {
-        method: "POST",
-        headers: {"user-agent": USER_AGENT, accept: "application/json"},
-        body: form,
-    });
-    const body = await res.text();
-    if (!res.ok) {
-        throw new Error(
-            `HTTP ${res.status} from ${verifyUrl}: ${body.slice(0, 500)}`
-        );
-    }
-
-    console.log(`Verification submitted: ${body.trim()}`);
-    await pollBlockscoutVerification(config, address);
-    console.log(`Verified: ${config.browserUrl}address/${address}#code`);
 }
 
 /**
@@ -289,26 +144,18 @@ async function verifyOnEtherscanApi({network, address, contractFqn, constructorA
 }
 
 /**
- * Verify on whichever explorer the network uses: Blockscout's native v2 API for
- * Blockscout chains, an Etherscan-compatible API for chains listed in
- * ETHERSCAN_API_NETWORKS, hardhat-verify's Etherscan flow everywhere else.
+ * Verify on whichever explorer the network uses: an Etherscan-compatible API
+ * for chains listed in ETHERSCAN_API_NETWORKS, hardhat-verify's Etherscan v2
+ * flow everywhere else.
  *
  * @param {string} network Hardhat network name
  * @param {string} address Deployed contract address
  * @param {string} contractFqn Source path and contract name, `src/X.sol:X`.
- *     Used by the Blockscout path; hardhat-verify detects it from the bytecode.
+ *     Used by the ETHERSCAN_API_NETWORKS path; hardhat-verify detects it from
+ *     the bytecode.
  * @param {Array} constructorArgs Constructor arguments, in declaration order
  */
 async function verifyOnExplorer({network, address, contractFqn, constructorArgs}) {
-    if (BLOCKSCOUT_NETWORKS[network]) {
-        await verifyOnBlockscout({
-            network,
-            address,
-            contractFqn,
-            constructorArgs,
-        });
-        return;
-    }
     if (ETHERSCAN_API_NETWORKS[network]) {
         await verifyOnEtherscanApi({
             network,

@@ -128,6 +128,44 @@ via `.with_split(...)` on the builder.
 
 </details>
 
+#### ElFomoFi swaps <a href="#elfomofi-swaps" id="elfomofi-swaps"></a>
+
+ElFomoFi (`pamm:elfomofi`, on Base, BSC and Robinhood) needs no `user_data`. As with the other pAMMs, a swap carries
+no minimum of its own: the route's `min_amount_out` is the price check.
+
+ElFomoFi pays at most the output at the end of its book and keeps the whole input, so an input past the end of the
+book buys nothing more. Size each ElFomoFi swap within the input limit its `protocol_state` reports in `get_limits`.
+A later hop of a sequential route, or the remainder leg of a split (`split` 0), receives what the swaps before it
+actually paid, and the book can shrink before the transaction lands. Input that ends up past the book is lost unless
+the route's `min_amount_out` reverts the transaction, so keep that minimum as tight as your slippage allows.
+
+`fallback:pamm:elfomofi` runs the swap through `ElfomofiFallbackRouter`. Its `user_data` names the fallback pool, as
+for the other fallback venues, e.g. `{"fallback_protocol":"uniswap_v3","pool":"0x…"}`. The router quotes ElFomoFi on
+chain for the input that arrives, where a stale book quotes zero and an input past the book quotes the book's last
+output, and runs whichever of ElFomoFi and the pool quotes more. The quote costs about half an ElFomoFi swap's gas on
+top.
+
+What to expect from the venue:
+
+- ElFomoFi prices in unverified contracts that its operator can replace without an event. Tycho reads the books the
+  venue's helper publishes and does not model the pricing; if a helper upgrade changes its answer's layout, the feed
+  fails and publishes nothing rather than wrong books.
+- A quote can lapse within its block, for example when the reference pool a pair follows moves. The swap then fills
+  worse, down to the route's `min_amount_out`, or reverts on it.
+- All pairs pay out of one vault. Each book counts the vault's whole balance of its output token, so when several
+  ElFomoFi swaps in one solution or block together exceed that balance, the first ones fill and a later one pays only
+  what is left and keeps its whole input; the route's `min_amount_out` decides whether the transaction reverts.
+- A fill makes the next levels of the same direction slightly worse (about 0.1% measured), which a continued quote does
+  not include; the route's slippage absorbs it. A book that the solution already filled in one direction refuses to
+  quote the other.
+- The venue can charge an extra, caller-dependent price term; it was zero on all three chains when last measured, and
+  fills deviate from the books while it is not.
+- The gas Tycho reports for an ElFomoFi swap is a constant measured on a fork. The real cost changes with the venue's
+  state: on Base it rose about 20% in the four days from 2026-11-27 to 2026-12-01 as the venue's fee registry grew. Set the
+  transaction's gas limit from an estimate of the transaction itself, not from the reported gas.
+- A load-balanced or reorging RPC can briefly serve an older block. The feed refuses blocks older than one it already
+  read and withdraws books after a few seconds, and the route's `min_amount_out` covers the rest.
+
 ### Swap Group <a href="#swap-group" id="swap-group"></a>
 
 Protocols like Uniswap V4 eliminate token transfers between consecutive swaps through flash accounting. If your solution
