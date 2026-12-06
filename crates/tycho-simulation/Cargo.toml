@@ -110,6 +110,7 @@ tokio-tungstenite = { version = "0.28.0", features = [
 ], optional = true }
 
 [dev-dependencies]
+sha2 = "0.10"
 tycho-execution = { workspace = true }
 tokio-test = "0.4.4"
 metrics-util = { version = "0.20", features = ["debugging"] }

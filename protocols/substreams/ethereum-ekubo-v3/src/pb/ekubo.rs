@@ -222,6 +222,9 @@ pub mod block_transaction_events {
                 pub has_time_rate_deltas: bool,
                 #[prost(bool, tag="7")]
                 pub is_mev_capture_v21: bool,
+                /// start, rate, initial/final fee (u64), installed bounds (i32), big-endian
+                #[prost(bytes="vec", tag="8")]
+                pub launch_config: ::prost::alloc::vec::Vec<u8>,
             }
             #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
