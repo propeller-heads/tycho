@@ -357,8 +357,8 @@ mod tests {
     /// (2**64 - 1), in sequence: one raw quote unit buys nothing, one whole
     /// unit buys `bought`, the exact-output buy of that amount costs 2**64 and
     /// selling everything held returns nothing. The executor fork tests
-    /// (`EkuboV3Launch.t.sol`) execute the same trades on Ethereum, Base and
-    /// Robinhood.
+    /// (`EkuboV3Launch.t.sol`) execute the same trades on Ethereum, Base, BNB
+    /// Smart Chain and Robinhood.
     #[test]
     fn frozen_maximum_fee_trades() {
         for (i, (unit, bought)) in [(1_000_000_000_000_000_000_i128, 53239), (1_000_000, 53324)]

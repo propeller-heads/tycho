@@ -507,6 +507,14 @@ contract EkuboV3LaunchBaseForkTest is EkuboV3LaunchRoutes {
     }
 }
 
+/// The deployed contracts on BNB Smart Chain (extension block 137798202).
+contract EkuboV3LaunchBscForkTest is EkuboV3LaunchRoutes {
+    function setUp() public {
+        vm.createSelectFork(vm.rpcUrl("bsc"), 137798300);
+        _setUpRoutes();
+    }
+}
+
 /// The deployed contracts on Robinhood (extension block 106030313), through
 /// the Robinhood executor.
 contract EkuboV3LaunchRobinhoodForkTest is EkuboV3LaunchRoutes {

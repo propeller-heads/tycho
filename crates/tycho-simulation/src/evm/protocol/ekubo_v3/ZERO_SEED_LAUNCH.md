@@ -55,8 +55,9 @@ unsettled, so the swap reverts atomically.
   noncanonical integer encodings.
 - `EkuboV3Launch.t.sol` runs the same frozen trades, maximum-fee sequences and
   partial-fill rejection through the executor against locally compiled contracts
-  and against the deployed Core, extension and periphery on Ethereum, Base and
-  Robinhood forks (launches created on the fork through the periphery), checking
+  and against the deployed Core, extension and periphery on Ethereum, Base, BNB
+  Smart Chain and Robinhood forks (launches created on the fork through the
+  periphery), checking
   amounts, creator-fee ledgers and the `LaunchSwapped` event.
   `TychoRouterForEkuboV3LaunchTest` executes the Rust encoder's ETH -> launch
   token route through TychoRouter on the Ethereum fork, with the frozen amount
