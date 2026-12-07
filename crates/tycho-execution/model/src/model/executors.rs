@@ -1141,7 +1141,13 @@ mod tests {
         for pair in [Address::Sender, Address::SenderControlled] {
             let result = dodo_amm_v2_swap(pair);
 
-            assert!(matches!(result, Err(Error::Revert { .. })), "{pair:?}: {result:?}");
+            assert!(
+                matches!(
+                    &result,
+                    Err(Error::Revert { reason }) if reason == "DodoAmmV2Executor__InvalidTarget"
+                ),
+                "{pair:?}: {result:?}"
+            );
         }
     }
 

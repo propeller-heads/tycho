@@ -25,9 +25,9 @@ const AERO_BASIC_BYTECODE_JSON: &str = include_str!("../fixtures/AeroBasic.runti
 const BALANCER_V2_BYTECODE_JSON: &str = include_str!("../fixtures/BalancerV2.runtime.json");
 const BALANCER_V3_BYTECODE_JSON: &str = include_str!("../fixtures/BalancerV3.runtime.json");
 const CURVE_BYTECODE_JSON: &str = include_str!("../fixtures/Curve.runtime.json");
-const DODO_AMM_V2_BYTECODE_JSON: &str = include_str!("../fixtures/DodoAmmV2.runtime.json");
 const DODO_AMM_V2_ARBITRUM_BYTECODE_JSON: &str =
     include_str!("../fixtures/DodoAmmV2Arbitrum.runtime.json");
+const DODO_AMM_V2_BASE_BYTECODE_JSON: &str = include_str!("../fixtures/DodoAmmV2Base.runtime.json");
 const DODO_AMM_V2_BSC_BYTECODE_JSON: &str = include_str!("../fixtures/DodoAmmV2Bsc.runtime.json");
 const DODO_AMM_V2_ETHEREUM_BYTECODE_JSON: &str =
     include_str!("../fixtures/DodoAmmV2Ethereum.runtime.json");
@@ -104,7 +104,7 @@ static CHAIN_SPECIFIC_EXECUTORS: LazyLock<HashMap<(Chain, &'static str), &'stati
             // The executor's factory immutable differs per chain, and it has no default chain.
             ((Chain::Ethereum, "dodo_amm_v2"), DODO_AMM_V2_ETHEREUM_BYTECODE_JSON),
             ((Chain::Arbitrum, "dodo_amm_v2"), DODO_AMM_V2_ARBITRUM_BYTECODE_JSON),
-            ((Chain::Base, "dodo_amm_v2"), DODO_AMM_V2_BYTECODE_JSON),
+            ((Chain::Base, "dodo_amm_v2"), DODO_AMM_V2_BASE_BYTECODE_JSON),
             ((Chain::Bsc, "dodo_amm_v2"), DODO_AMM_V2_BSC_BYTECODE_JSON),
             ((Chain::Polygon, "dodo_amm_v2"), DODO_AMM_V2_POLYGON_BYTECODE_JSON),
             ((Chain::Robinhood, "ekubo_v3"), EKUBO_V3_ROBINHOOD_BYTECODE_JSON),

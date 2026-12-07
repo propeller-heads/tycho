@@ -6,10 +6,10 @@ import {
     IUniswapV2Pair
 } from "@uniswap-v2/contracts/interfaces/IUniswapV2Pair.sol";
 import {TransferManager} from "../TransferManager.sol";
+import {UniswapV2Math} from "../../lib/UniswapV2Math.sol";
 
 error DodoAmmV2Executor__InvalidDataLength();
 error DodoAmmV2Executor__InvalidTarget();
-error DodoAmmV2Executor__InsufficientLiquidity();
 error DodoAmmV2Executor__ZeroFactory();
 error DodoAmmV2Executor__ZeroInitCodeHash();
 
@@ -20,15 +20,14 @@ error DodoAmmV2Executor__ZeroInitCodeHash();
 /// executor asks the pair for the Uniswap V2 formula's output, sent straight to the receiver.
 /// The fee comes from the swap data instead of an immutable. The executor checks that the pair
 /// is the factory's CREATE2 address for the two tokens and that fee. The factory salts each pair
-/// with `keccak256(abi.encodePacked(token0, token1, feeRate))` and sets `feeRate` only in
-/// `createPair` (DODOEX/Uniswap-v2-core commit 54887d9f, UniswapV2Factory.sol:23-40; the pair's
-/// `setFeeRate` is `onlyFactory`, UniswapV2Pair.sol:85-89). So a pair that verifies proves the
-/// data's fee is the pair's fee. The factory is unverified on Sourcify; `initCodeHash` and
-/// `testPairForMatchesFactory` tie the deployed factory to that source.
+/// with `keccak256(abi.encodePacked(token0, token1, feeRate))` (DODOEX/Uniswap-v2-core commit
+/// 54887d9f, UniswapV2Factory.sol:23-40). The factory sets `feeRate` only in `createPair`. The
+/// pair's `setFeeRate` is `onlyFactory` (UniswapV2Pair.sol:85-89). The factories on all five
+/// chains run this source: their runtime is its build, apart from the metadata hash. So a pair
+/// that passes the CREATE2 check has the fee the swap data names.
 contract DodoAmmV2Executor is IExecutor {
     // pool (20) + tokenIn (20) + tokenOut (20) + feeBps (2)
     uint256 private constant _DATA_LENGTH = 62;
-    uint256 private constant _BPS_DENOMINATOR = 10000;
 
     /// @notice The DODO AMM V2 factory whose pairs this executor swaps on.
     address public immutable factory;
@@ -88,7 +87,7 @@ contract DodoAmmV2Executor is IExecutor {
         uint112 reserveOut = zeroForOne ? reserve1 : reserve0;
 
         uint256 calculatedAmount =
-            _getAmountOut(amountIn, reserveIn, reserveOut, feeBps);
+            UniswapV2Math.getAmountOut(amountIn, reserveIn, reserveOut, feeBps);
 
         if (zeroForOne) {
             pool.swap(0, calculatedAmount, receiver, "");
@@ -132,27 +131,6 @@ contract DodoAmmV2Executor is IExecutor {
         tokenIn = address(bytes20(data[20:40]));
         tokenOut = address(bytes20(data[40:60]));
         feeBps = uint16(bytes2(data[60:62]));
-    }
-
-    /// @dev The pair's exact-input output: Uniswap V2's formula with `feeBps` in place of 30.
-    /// Reverts `DodoAmmV2Executor__InsufficientLiquidity` if either reserve is 0, and underflows
-    /// for a fee above 10000. It keeps its own copy of `UniswapV2Math.getAmountOut`: calling the
-    /// library after this zero-reserve check costs about 70 gas more per swap.
-    function _getAmountOut(
-        uint256 amountIn,
-        uint112 reserveIn,
-        uint112 reserveOut,
-        uint256 feeBps
-    ) internal pure returns (uint256 amount) {
-        require(
-            reserveIn > 0 && reserveOut > 0,
-            DodoAmmV2Executor__InsufficientLiquidity()
-        );
-        uint256 amountInWithFee = amountIn * (_BPS_DENOMINATOR - feeBps);
-        uint256 numerator = amountInWithFee * uint256(reserveOut);
-        uint256 denominator =
-            (uint256(reserveIn) * _BPS_DENOMINATOR) + amountInWithFee;
-        amount = numerator / denominator;
     }
 
     function getTransferData(bytes calldata data)

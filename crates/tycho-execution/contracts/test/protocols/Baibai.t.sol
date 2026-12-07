@@ -193,10 +193,8 @@ contract BaibaiTest is TychoRouterTestSetup {
         assertEq(IERC20(input).allowance(tychoRouterAddr, BAIBAI_ENTRYPOINT), 0);
     }
 
-    /// @dev The Rust-encoded single-swap calldata for one direction. The shared calldata file
-    ///      is parsed in an external call, whose memory is freed on return: parsed inline, each
-    ///      read keeps the whole file in memory for the rest of the test, and the tests that
-    ///      swap in a loop run out of memory gas as the file grows.
+    /// @dev The Rust-encoded single-swap calldata for one direction, read through
+    ///      `readCallData`.
     function _singleCallData(bool sellBase)
         internal
         view
@@ -209,7 +207,10 @@ contract BaibaiTest is TychoRouterTestSetup {
         );
     }
 
-    /// @dev External so `_singleCallData` parses the file in its own call frame.
+    /// @dev Parses the shared calldata file in its own call frame, and the EVM frees that
+    ///      frame's memory on return. A parse in the test's own frame keeps the whole file in
+    ///      memory for the rest of the test, so the tests that swap in a loop would run out of
+    ///      memory gas as the file grows. External, so that a call reaches its own frame.
     function readCallData(string calldata testName)
         external
         view

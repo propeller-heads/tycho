@@ -20,12 +20,12 @@ import {
 import {TransferManager} from "@src/TransferManager.sol";
 import {
     DodoAmmV2Executor,
-    DodoAmmV2Executor__InsufficientLiquidity,
     DodoAmmV2Executor__InvalidDataLength,
     DodoAmmV2Executor__InvalidTarget,
     DodoAmmV2Executor__ZeroFactory,
     DodoAmmV2Executor__ZeroInitCodeHash
 } from "@src/executors/DodoAmmV2Executor.sol";
+import {UniswapV2Math__ZeroReserves} from "../../lib/UniswapV2Math.sol";
 
 /// @dev The DODO AMM V2 factory's own entrypoints (DODOEX/Uniswap-v2-core, feat/protocol-fee).
 interface IDodoAmmV2Factory {
@@ -124,11 +124,46 @@ contract DodoAmmV2ExecutorExposed is DodoAmmV2Executor {
     }
 }
 
-/// @dev Executor tests without the router, on a Base fork.
-contract DodoAmmV2ExecutorTest is Test, TestUtils, DodoAmmV2Base {
-    DodoAmmV2ExecutorExposed executor;
+/// @dev The executor under test and the swap check the executor tests share.
+abstract contract DodoAmmV2SwapCheck is Test, DodoAmmV2Base {
+    // Ethereum's USDT returns nothing from `transfer`.
+    using SafeERC20 for IERC20;
+
     address constant RECEIVER = address(0xB0B);
 
+    DodoAmmV2ExecutorExposed executor;
+
+    /// @dev Sends `amountIn` to the pair as the router would, swaps through the executor and
+    ///      checks the receiver got the formula's output at the pair's fee. Asserts the amount
+    ///      is one where a fee one bps higher or lower floors to a different output, so the
+    ///      check proves the executor priced with this fee.
+    function _swapAndCheck(
+        address pair,
+        uint16 fee,
+        address tokenIn,
+        address tokenOut,
+        uint256 amountIn
+    ) internal returns (uint256 amountOut) {
+        uint256 expected = _quote(pair, tokenIn, amountIn, fee);
+        assertGt(expected, 0);
+        assertNotEq(expected, _quote(pair, tokenIn, amountIn, fee + 1));
+        if (fee > 0) {
+            assertNotEq(expected, _quote(pair, tokenIn, amountIn, fee - 1));
+        }
+
+        deal(tokenIn, address(this), amountIn);
+        IERC20(tokenIn).safeTransfer(pair, amountIn);
+        uint256 before = IERC20(tokenOut).balanceOf(RECEIVER);
+        executor.swap(
+            amountIn, abi.encodePacked(pair, tokenIn, tokenOut, fee), RECEIVER
+        );
+        amountOut = IERC20(tokenOut).balanceOf(RECEIVER) - before;
+        assertEq(amountOut, expected);
+    }
+}
+
+/// @dev Executor tests without the router, on a Base fork.
+contract DodoAmmV2ExecutorTest is TestUtils, DodoAmmV2SwapCheck {
     function setUp() public {
         vm.createSelectFork(vm.rpcUrl("base"), DODO_FORK_BLOCK);
         executor =
@@ -198,34 +233,6 @@ contract DodoAmmV2ExecutorTest is Test, TestUtils, DodoAmmV2Base {
             assertEq(IDodoAmmV2Pair(pairs[i]).feeRate(), fees[i]);
         }
         assertEq(executor.pairFor(BASE_WETH, ZBTC, 30), PAIR_WETH_ZBTC_FEE_30);
-    }
-
-    /// @dev Sends `amountIn` to the pair as the router would, swaps through the executor and
-    ///      checks the receiver got the formula's output at the pair's fee. Asserts the amount
-    ///      is one where a fee one bps higher or lower floors to a different output, so the
-    ///      check proves the executor priced with this fee.
-    function _swapAndCheck(
-        address pair,
-        uint16 fee,
-        address tokenIn,
-        address tokenOut,
-        uint256 amountIn
-    ) internal returns (uint256 amountOut) {
-        uint256 expected = _quote(pair, tokenIn, amountIn, fee);
-        assertGt(expected, 0);
-        assertNotEq(expected, _quote(pair, tokenIn, amountIn, fee + 1));
-        if (fee > 0) {
-            assertNotEq(expected, _quote(pair, tokenIn, amountIn, fee - 1));
-        }
-
-        deal(tokenIn, address(this), amountIn);
-        IERC20(tokenIn).transfer(pair, amountIn);
-        uint256 before = IERC20(tokenOut).balanceOf(RECEIVER);
-        executor.swap(
-            amountIn, abi.encodePacked(pair, tokenIn, tokenOut, fee), RECEIVER
-        );
-        amountOut = IERC20(tokenOut).balanceOf(RECEIVER) - before;
-        assertEq(amountOut, expected);
     }
 
     function testSwapFee1BothDirections() public {
@@ -335,10 +342,9 @@ contract DodoAmmV2ExecutorTest is Test, TestUtils, DodoAmmV2Base {
         );
     }
 
-    /// @dev The indexer's largest fee (`max_fee=1000` in base-dodo-amm-v2.yaml) and fees no
-    ///      existing pair has: pairs created
-    ///      through the real factory on the fork, with liquidity added, swap at the formula in
-    ///      both directions.
+    /// @dev Pairs at fees 1000, 0 and 777, created through the real factory on
+    ///      the fork and given liquidity, swap at the formula in both
+    ///      directions.
     function testSwapOnPairsCreatedByTheFactory() public {
         ERC20Mock tokenA = new ERC20Mock();
         ERC20Mock tokenB = new ERC20Mock();
@@ -365,14 +371,14 @@ contract DodoAmmV2ExecutorTest is Test, TestUtils, DodoAmmV2Base {
 
     /// @dev Anyone can create a pair, so a pair the factory created but nobody funded passes
     ///      the CREATE2 check with reserves (0, 0), and the executor refuses it.
-    function testUnfundedPairRevertsInsufficientLiquidity() public {
+    function testUnfundedPairRevertsZeroReserves() public {
         ERC20Mock tokenA = new ERC20Mock();
         ERC20Mock tokenB = new ERC20Mock();
         address pair = IDodoAmmV2Factory(DODO_FACTORY)
             .createPair(address(tokenA), address(tokenB), 30);
         deal(address(tokenA), pair, 1e18);
 
-        vm.expectRevert(DodoAmmV2Executor__InsufficientLiquidity.selector);
+        vm.expectRevert(UniswapV2Math__ZeroReserves.selector);
         executor.swap(
             1e18,
             abi.encodePacked(
@@ -661,11 +667,7 @@ contract DodoAmmV2RouterTest is TychoRouterTestSetup, DodoAmmV2Base {
 ///      arguments `config/executor_deployments.json` deploys it with on that chain: one real pair
 ///      per chain, on a fork where it holds reserves, swapped in both directions at the formula,
 ///      and refused with any other fee.
-contract DodoAmmV2OtherChainsTest is Test, DodoAmmV2Base {
-    // Ethereum's USDT returns nothing from `transfer`.
-    using SafeERC20 for IERC20;
-
-    address constant RECEIVER = address(0xB0B);
+contract DodoAmmV2OtherChainsTest is DodoAmmV2SwapCheck {
     string constant DEPLOYMENTS = "../config/executor_deployments.json";
 
     /// @dev A pair, its fee, its two tokens and an input of each that the test sells.
@@ -679,8 +681,6 @@ contract DodoAmmV2OtherChainsTest is Test, DodoAmmV2Base {
         uint256 amountIn0;
         uint256 amountIn1;
     }
-
-    DodoAmmV2ExecutorExposed executor;
 
     /// @dev Forks `p.chain` at `p.forkBlock` and deploys the executor with that chain's
     ///      `dodo_amm_v2` constructor arguments, then checks them against the factory: its
@@ -710,37 +710,12 @@ contract DodoAmmV2OtherChainsTest is Test, DodoAmmV2Base {
         assertEq(IUniswapV2Pair(p.pair).token1(), p.token1);
     }
 
-    /// @dev Sends `amountIn` to the pair as the router would, swaps through the executor and
-    ///      checks the receiver got the formula's output at the pair's fee, an amount where one
-    ///      bps more or less floors to a different output.
-    function _swapAndCheck(
-        ChainPair memory p,
-        address tokenIn,
-        address tokenOut,
-        uint256 amountIn
-    ) internal {
-        uint256 expected = _quote(p.pair, tokenIn, amountIn, p.fee);
-        assertGt(expected, 0);
-        assertNotEq(expected, _quote(p.pair, tokenIn, amountIn, p.fee + 1));
-        assertNotEq(expected, _quote(p.pair, tokenIn, amountIn, p.fee - 1));
-
-        deal(tokenIn, address(this), amountIn);
-        IERC20(tokenIn).safeTransfer(p.pair, amountIn);
-        uint256 before = IERC20(tokenOut).balanceOf(RECEIVER);
-        executor.swap(
-            amountIn,
-            abi.encodePacked(p.pair, tokenIn, tokenOut, p.fee),
-            RECEIVER
-        );
-        assertEq(IERC20(tokenOut).balanceOf(RECEIVER) - before, expected);
-    }
-
     /// @dev Both directions at the formula, then the fees 0, the pair's fee minus and plus one, and
     ///      10001 (above the factory's bound) are refused before the pair is called.
     function _checkChain(ChainPair memory p) internal {
         _deployOn(p);
-        _swapAndCheck(p, p.token0, p.token1, p.amountIn0);
-        _swapAndCheck(p, p.token1, p.token0, p.amountIn1);
+        _swapAndCheck(p.pair, p.fee, p.token0, p.token1, p.amountIn0);
+        _swapAndCheck(p.pair, p.fee, p.token1, p.token0, p.amountIn1);
 
         uint16[4] memory wrongFees = [uint16(0), p.fee - 1, p.fee + 1, 10001];
         for (uint256 i; i < wrongFees.length; ++i) {
@@ -769,7 +744,7 @@ contract DodoAmmV2OtherChainsTest is Test, DodoAmmV2Base {
         );
     }
 
-    /// @dev UXLINK/WETH, fee 1000 (the indexer's largest), at the stop block of the arbitrum
+    /// @dev UXLINK/WETH, fee 1000, at the stop block of the arbitrum
     ///      range.
     function testArbitrumUxlinkWethFee1000() public {
         _checkChain(

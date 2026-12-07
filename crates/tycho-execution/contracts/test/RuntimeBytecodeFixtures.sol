@@ -87,7 +87,7 @@ abstract contract RuntimeBytecodeFixtures is CommonBase, StdCheats {
         _executor("Biconomy", "base", "biconomy");
         _executor("Curve", "ethereum", "vm:curve");
         // One per chain: the factory is a constructor immutable.
-        _executor("DodoAmmV2", "base", "dodo_amm_v2");
+        _executor("DodoAmmV2Base", "base", "dodo_amm_v2");
         _executor("DodoAmmV2Arbitrum", "arbitrum", "dodo_amm_v2");
         _executor("DodoAmmV2Bsc", "bsc", "dodo_amm_v2");
         _executor("DodoAmmV2Ethereum", "ethereum", "dodo_amm_v2");
