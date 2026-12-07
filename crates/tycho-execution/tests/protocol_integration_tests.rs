@@ -4651,6 +4651,12 @@ fn test_sequential_encoding_strategy_elfomofi_fallback() {
 /// Writes the calldata of `swaps`, encoded as one route on Base for Bob, under `name`. The route
 /// sells `amount` of the first swap's input for the last swap's output, with a minimum of 1.
 fn write_route_on_base(name: &str, amount: u64, swaps: Vec<Swap>) {
+    write_route(Chain::Base, name, amount, swaps);
+}
+
+/// Writes the calldata of `swaps`, encoded as one route on `chain` for Bob, under `name`. The
+/// route sells `amount` of the first swap's input for the last swap's output, with a minimum of 1.
+fn write_route(chain: Chain, name: &str, amount: u64, swaps: Vec<Swap>) {
     let token_in = swaps[0].token_in().address.clone();
     let token_out = swaps
         .last()
@@ -4668,12 +4674,12 @@ fn write_route_on_base(name: &str, amount: u64, swaps: Vec<Swap>) {
         BigUint::from(1u8),
         swaps,
     );
-    let encoded = get_tycho_router_encoder(Chain::Base)
+    let encoded = get_tycho_router_encoder(chain)
         .encode_solutions(vec![solution.clone()])
         .unwrap()
         .remove(0);
     let calldata = encode_tycho_router_call(
-        Chain::Base.id(),
+        chain.id(),
         &encoded,
         &solution,
         &eth(),
@@ -5304,4 +5310,52 @@ fn test_evm_single_encoding_strategy_montra_grouped_sell_then_buy(
             client_fee_bps: 1_000_000,
         },
     );
+}
+
+/// A swap on the UniPool V3 pair `pair`, whose tokens are `token0` then `token1` in the pair's own
+/// order.
+fn unipool_v3_swap(pair: &str, [token0, token1]: [&str; 2], is_token0_out: bool) -> Swap {
+    let component = ProtocolComponent {
+        id: pair.to_string(),
+        protocol_system: "unipool_v3".to_string(),
+        tokens: vec![Bytes::from(token0), Bytes::from(token1)],
+        ..Default::default()
+    };
+    let (token_in, token_out) = if is_token0_out { (token1, token0) } else { (token0, token1) };
+    let token = |address: &str| default_token(Bytes::from(address));
+    Swap::new(component, token(token_in), token(token_out), BigUint::ZERO)
+}
+
+/// USDT for USDC, with the pair's hint as `user_data`.
+#[test]
+fn test_single_encoding_strategy_unipool_v3() {
+    let usdc_usdt = unipool_v3_swap(
+        "0x61e35fabdd47d136d8684aa7886c435979c5a5f9",
+        [
+            "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+            "0xdac17f958d2ee523a2206206994597c13d831ec7",
+        ],
+        true,
+    )
+    .with_user_data(Bytes::from(vec![0x00, 0x01]));
+    let name = "test_single_encoding_strategy_unipool_v3";
+    write_route(Chain::Ethereum, name, 2_500_000_000, vec![usdc_usdt]);
+}
+
+/// USD₮0 for WETH, then WETH for EV.
+#[test]
+fn test_sequential_encoding_strategy_unipool_v3_arbitrum() {
+    let weth = "0x82af49447d8a07e3bd95bd0d56f35241523fbab1";
+    let usdt0_weth = unipool_v3_swap(
+        "0xd3c4fb4c2e5d7b833d1cdd13414bc9ee8b0e2341",
+        ["0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9", weth],
+        false,
+    );
+    let ev_weth = unipool_v3_swap(
+        "0x701733b745c5313512331cb5dc42da3db657e625",
+        ["0xe7e7e741c23a4767831a56a8c99f522c5ac1e7e7", weth],
+        true,
+    );
+    let name = "test_sequential_encoding_strategy_unipool_v3_arbitrum";
+    write_route(Chain::Arbitrum, name, 1_000_000, vec![usdt0_weth, ev_weth]);
 }

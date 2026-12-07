@@ -278,6 +278,12 @@ fn known<'a>(fields: &[&str], field: &'a str) -> Option<&'a str> {
     fields.contains(&field).then_some(field)
 }
 
+/// Whether `apply` sets a field for the attribute `name`.
+#[cfg(test)]
+pub(super) fn is_read(name: &str) -> bool {
+    target(name).is_some()
+}
+
 /// Sets the field an attribute names; an attribute this version does not know sets none.
 pub(super) fn apply(state: &mut State, name: &str, value: &[u8]) -> Result<(), AttributeError> {
     let Some(target) = target(name) else { return Ok(()) };
