@@ -1,3 +1,10 @@
+## [0.553.0](https://github.com/propeller-heads/tycho/compare/0.552.2...0.553.0) (2026-12-07)
+
+
+### Features
+
+* **price-level-stream:** carry the Titan block on each ladder state ([6cb65ef](https://github.com/propeller-heads/tycho/commit/6cb65ef70f08f358f9b0270c16f3dc8cb7f780ed))
+
 ## [0.552.2](https://github.com/propeller-heads/tycho/compare/0.552.1...0.552.2) (2026-12-07)
 
 
