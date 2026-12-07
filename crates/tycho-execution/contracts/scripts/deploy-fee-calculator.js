@@ -1,7 +1,7 @@
 require('dotenv').config();
 const {ethers} = require("hardhat");
 const hre = require("hardhat");
-const {resolveRolesNetwork, verifyOnExplorer} = require("./utils");
+const {resolveRolesNetwork, verifyOnExplorer, verifyOnSourcify} = require("./utils");
 
 // Fee units: 100_000_000 = 100%.
 const ROUTER_FEE_ON_CLIENT_FEE = 20_000_000;
@@ -142,6 +142,7 @@ async function main() {
     // which matters when verification has to be retried.
     const deployed =
         (await ethers.provider.getCode(computedAddress)) !== "0x";
+    let creationTxHash;
     if (deployed) {
         console.log("FeeCalculator already deployed, skipping deployment");
     } else {
@@ -152,6 +153,7 @@ async function main() {
             gasLimit: 3_000_000,
         });
         await tx.wait();
+        creationTxHash = tx.hash;
         console.log(`FeeCalculator deployed to: ${computedAddress}`);
         await waitUntil(
             async () => (await ethers.provider.getCode(computedAddress)) !== "0x",
@@ -196,6 +198,16 @@ async function main() {
             "Error during blockchain explorer verification:",
             error
         );
+    }
+
+    try {
+        await verifyOnSourcify({
+            address: computedAddress,
+            contractFqn: "src/FeeCalculator.sol:FeeCalculator",
+            creationTxHash,
+        });
+    } catch (error) {
+        console.error("Error during Sourcify verification:", error);
     }
 }
 
