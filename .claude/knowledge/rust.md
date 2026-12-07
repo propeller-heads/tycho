@@ -149,9 +149,9 @@ Applies: rust, rust-test, substreams · look first at lines matching `zip|\[\d|i
 Checked by: ast-grep `zip-over-const-table`
 
 ### narrowest-visibility
-Visibility is the narrowest that current users need: a module whose items are all crate-internal is itself `pub(crate)` rather than `pub`, and `pub(crate)` or `pub` on a module or item needs a caller outside its parent. Items not reachable from the crate root are `pub(crate)` (`private-module-items-pub-crate`).
+Visibility is the narrowest that current users need, stated once at the module that bounds it: items inside a restricted module are plain `pub` (or private) rather than repeating `pub(crate)`/`pub(super)`, a module whose items are all crate-internal is itself `pub(crate)` rather than `pub`, and `pub` on a module or item needs a caller outside its parent.
 Why: Widened visibility without a user invites coupling; restating a restriction on every item is noise that a reader has to check for consistency, and it has to be edited item by item when the boundary moves, whereas one module-level restriction is the single place that decides who can reach the code.
-Spot: A `pub mod` whose items are all `pub(crate)`; a new `pub(crate) mod`/`pub mod` among private sibling modules; widened visibility with no caller outside the parent.
+Spot: A `pub mod` whose items are all `pub(crate)`; a new `pub(crate) mod`/`pub mod` among private sibling modules; a `pub` module or item with no caller outside its parent.
 Applies: rust, rust-test, substreams · look first at lines matching `pub|mod\b`
 Checked by: clippy `clippy::redundant_pub_crate`
 
@@ -368,12 +368,6 @@ Why: A unit-returning apply method must either panic or swallow a bad input, and
 Spot: A trait method like `fn apply(&mut self, input: &..)` with no return type whose input comes from outside the process.
 Applies: rust, rust-test, substreams · look first at lines matching `fn |&mut self|apply|trait`
 Checked by: ast-grep `apply-without-result`
-
-### private-module-items-pub-crate
-Every `pub` item is reachable from the crate root; items inside a private or pub(crate) module are marked pub(crate) themselves, so a new `pub` is new public API.
-Why: The item's reach is readable at the item, and in a published crate a `pub` in a diff always means public API.
-Spot: pub items inside a restricted module.
-Applies: rust, rust-test, substreams · look first at lines matching `pub|mod\b`
 
 ### same-concept-same-name-across-layers
 Types that are the same concept in two layers (a wire DTO and its domain model) share one name in their own modules, and code that needs both disambiguates by module path (`dto::Foo`, `synchronizer::Foo`) rather than by import aliases (`Foo as ModelFoo`) or name affixes (`FooDto`).
