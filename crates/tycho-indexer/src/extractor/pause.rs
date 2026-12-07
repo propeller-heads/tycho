@@ -15,19 +15,15 @@ use tokio::{
 };
 use tracing::{info, warn};
 use tycho_common::{
-    models::{protocol::ComponentPause, Chain, ComponentId, ProtocolSystem},
+    models::{
+        protocol::{ComponentPause, PauseEvent},
+        Chain, ComponentId, ProtocolSystem,
+    },
     storage::{ComponentPauseGateway, StorageError},
 };
 
 /// How often [`PauseRefresher`] re-reads the pause table.
 const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
-
-/// A component's admin pause starting or ending.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum PauseEvent {
-    Pause(ComponentId),
-    Unpause(ComponentId),
-}
 
 /// The admin pauses this process knows of: the paused components of each protocol system, and
 /// the pause events not yet sent to clients.
