@@ -107,6 +107,8 @@ abstract contract RuntimeBytecodeFixtures is CommonBase, StdCheats {
         _executor("RingSwapV2Bsc", "bsc", "ring_swap_v2");
         _executor("Sky", "ethereum", "sky");
         _executor("Slipstreams", "base", "aerodrome_slipstreams");
+        // The factory has the same address on Arbitrum, so the bytecode serves both chains.
+        _executor("UniPoolV3", "ethereum", "unipool_v3");
         _executor("UniswapV2", "ethereum", "uniswap_v2");
         _executor("UniswapV3", "ethereum", "uniswap_v3");
         _executor("UniswapV4", "ethereum", "uniswap_v4");

@@ -49,6 +49,8 @@ pub enum Executor {
     /// The caller names the proxy orderbook and the tokens, which the orderbook's config must
     /// match.
     Hanji,
+    /// The caller names the pair, which the executor's factory must have created.
+    UniPoolV3,
     TychoSubsidizing,
 }
 
@@ -70,7 +72,7 @@ pub struct CallbackTransferData {
 
 impl Executor {
     /// Array containing all [Executor]s.
-    pub const VARIANTS: [Executor; 14] = [
+    pub const VARIANTS: [Executor; 15] = [
         Executor::Curve,
         Executor::ERC4626,
         Executor::FluidV1,
@@ -84,6 +86,7 @@ impl Executor {
         Executor::LunarBase,
         Executor::PropAMM,
         Executor::Hanji,
+        Executor::UniPoolV3,
         Executor::TychoSubsidizing,
     ];
 
@@ -378,6 +381,15 @@ impl Executor {
                     token_in,
                     token_out,
                     output_to_router: true,
+                })
+            }
+            // https://github.com/propeller-heads/tycho/blob/main/crates/tycho-execution/contracts/src/executors/UniPoolV3Executor.sol
+            Self::UniPoolV3 => {
+                if unipool_v3_pair(params, swap_index)?.is_sender_controlled() {
+                    return Err(Error::revert("UniPoolV3.get_transfer_data: !factory.isPair(pair)"));
+                }
+                Err(Error::Ignore {
+                    reason: "unipool v3 pair created by the factory. not low hanging fruit. would require simulating real pair".into(),
                 })
             }
             // https://github.com/propeller-heads/tycho/blob/main/crates/tycho-execution/contracts/src/executors/TychoSubsidizingExecutor.sol
@@ -711,6 +723,20 @@ impl Executor {
                 // the orderbook is sender controlled, so the actual swap logic doesn't matter
                 Ok(())
             }
+            // https://github.com/propeller-heads/tycho/blob/main/crates/tycho-execution/contracts/src/executors/UniPoolV3Executor.sol
+            // The executor's swap does not ask the factory again; get_transfer_data, which the
+            // dispatcher calls first, does.
+            Self::UniPoolV3 => {
+                if unipool_v3_pair(params, swap_index)?.is_sender_controlled() {
+                    // if the sender controls the pair,
+                    // the actual swap logic doesn't matter
+                    Ok(())
+                } else {
+                    Err(Error::Ignore {
+                        reason: "unipool v3 pair created by the factory. not low hanging fruit. would require simulating real pair".into(),
+                    })
+                }
+            }
             // https://github.com/propeller-heads/tycho/blob/main/crates/tycho-execution/contracts/src/executors/TychoSubsidizingExecutor.sol
             // The subsidy payer is not modeled: it pays from its own balance.
             Self::TychoSubsidizing => {
@@ -773,6 +799,9 @@ impl Executor {
                 Err(Error::warning("PropAMM.get_callback_transfer_data is not modeled"))
             }
             Self::Hanji => Err(Error::warning("Hanji.get_callback_transfer_data is not modeled")),
+            Self::UniPoolV3 => {
+                Err(Error::warning("UniPoolV3.get_callback_transfer_data is not modeled"))
+            }
             Self::TychoSubsidizing => Err(Error::warning(
                 "TychoSubsidizing points the callback slot at its inner executor",
             )),
@@ -809,6 +838,7 @@ impl Executor {
             Self::LunarBase => Err(Error::warning("LunarBase doesn't use callbacks")),
             Self::PropAMM => Err(Error::warning("PropAMM doesn't use callbacks")),
             Self::Hanji => Err(Error::warning("Hanji doesn't use callbacks")),
+            Self::UniPoolV3 => Err(Error::warning("UniPoolV3 doesn't use callbacks")),
             Self::TychoSubsidizing => Err(Error::warning(
                 "TychoSubsidizing points the callback slot at its inner executor",
             )),
@@ -882,6 +912,8 @@ impl Executor {
             )?,
             // https://github.com/propeller-heads/tycho/blob/main/crates/tycho-execution/contracts/src/executors/HanjiExecutor.sol
             Self::Hanji => Address::Router,
+            // https://github.com/propeller-heads/tycho/blob/main/crates/tycho-execution/contracts/src/executors/UniPoolV3Executor.sol
+            Self::UniPoolV3 => Address::Router,
             // https://github.com/propeller-heads/tycho/blob/main/crates/tycho-execution/contracts/src/executors/TychoSubsidizingExecutor.sol
             Self::TychoSubsidizing => subsidizing_inner(params, swap_index)?
                 .funds_expected_address(params, _state, swap_index)?,
@@ -916,6 +948,23 @@ fn hanji_market(params: &Params, swap_index: u8) -> Result<(Address, Address, Ad
         Address::POSSIBLY_ERC20_AND_NATIVE,
     )?;
     Ok((orderbook, token_in, token_out))
+}
+
+/// The pair the caller names in a [Executor::UniPoolV3] swap's data. `getTransferData` reverts
+/// unless the executor's factory answers `isPair(pair)`, which holds only for pairs the factory
+/// created in `createPairWithConfig`, and only its `PAIR_CREATOR_ROLE` may call that, as the
+/// factory's interface documents it (`IUniPoolFactory.sol`, in the pair implementation's verified
+/// source). So no sender-controlled pair passes `getTransferData`, which the dispatcher calls
+/// before it approves, transfers to or calls the pair. A pair the factory created is not sender
+/// controlled and is not modeled: its swap logic would need simulating the real pair.
+fn unipool_v3_pair(params: &Params, swap_index: u8) -> Result<Address, Error> {
+    Ok(params.request(
+        ParamKey::ProtocolData { swap_index, start: 0, end: 20 },
+        // trying more variants might find some very obscure bugs
+        // in the future but slows down simulation a lot
+        // and currently is ignored anyway
+        Address::SENDER_CONTROLLED,
+    )?)
 }
 
 /// The inner executor the caller names in a [Executor::TychoSubsidizing] swap's data. The
@@ -1041,5 +1090,67 @@ mod tests {
         let result = swap(params, 1000);
 
         assert!(matches!(result, Err(Error::Ignore { .. })), "{result:?}");
+    }
+
+    /// The params of one UniPool V3 swap on `pair`.
+    fn unipool_v3_params(pair: Address) -> Params {
+        let mut params = ParamsInner::default();
+        params.insert(ParamKey::ProtocolData { swap_index: 0, start: 0, end: 20 }, pair.into());
+        Params::from(params)
+    }
+
+    fn unipool_v3_swap(params: &Params, state: &mut State) -> Result<(), Error> {
+        Executor::UniPoolV3.swap(
+            params,
+            state,
+            &mut Vault::default(),
+            &mut NopLog,
+            1000,
+            Address::Router,
+            0,
+        )
+    }
+
+    /// The router model draws every swap's executor from `VARIANTS`.
+    #[test]
+    fn test_unipool_v3_is_a_variant() {
+        assert!(Executor::VARIANTS.contains(&Executor::UniPoolV3));
+    }
+
+    #[test]
+    fn test_unipool_v3_funds_expected_at_router() {
+        let params = unipool_v3_params(Address::SenderControlled);
+
+        let receiver =
+            Executor::UniPoolV3.funds_expected_address(&params, &mut State::default(), 0);
+
+        assert_eq!(receiver.ok(), Some(Address::Router));
+    }
+
+    /// The factory's `isPair` is false for a pair the sender controls: the transfer data reverts
+    /// before the router approves or calls it, and the swap itself moves nothing.
+    #[test]
+    fn test_unipool_v3_sender_controlled_pair_reverts() {
+        let params = unipool_v3_params(Address::SenderControlled);
+        let mut state = State::default();
+
+        let transfer = Executor::UniPoolV3.get_transfer_data(&params, &mut state, 0);
+        let swap = unipool_v3_swap(&params, &mut state);
+
+        assert!(matches!(transfer, Err(Error::Revert { .. })), "{:?}", transfer.err());
+        assert!(swap.is_ok(), "{swap:?}");
+        assert!(state.eth_balances().is_empty());
+    }
+
+    #[test]
+    fn test_unipool_v3_factory_pair_is_not_modeled() {
+        let params = unipool_v3_params(Address::Named("unipool-v3-factory-pair"));
+        let mut state = State::default();
+
+        let transfer = Executor::UniPoolV3.get_transfer_data(&params, &mut state, 0);
+        let swap = unipool_v3_swap(&params, &mut state);
+
+        assert!(matches!(transfer, Err(Error::Ignore { .. })), "{:?}", transfer.err());
+        assert!(matches!(swap, Err(Error::Ignore { .. })), "{swap:?}");
     }
 }
