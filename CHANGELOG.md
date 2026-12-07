@@ -1,3 +1,10 @@
+## [0.552.0](https://github.com/propeller-heads/tycho/compare/0.551.2...0.552.0) (2026-12-07)
+
+
+### Features
+
+* **execution:** register the Kipseli executor on Base ([f92c190](https://github.com/propeller-heads/tycho/commit/f92c190f463ac668bca255617961f2add358157f))
+
 ## [0.551.2](https://github.com/propeller-heads/tycho/compare/0.551.1...0.551.2) (2026-12-04)
 
 
