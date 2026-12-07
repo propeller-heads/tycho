@@ -20,9 +20,13 @@ fs_permissions = [
     # `loadCallDataFromFile` (test/TestUtils.sol) reads the calldata fixtures that the rust
     # encoding tests generate.
     { access = "read", path = "./test/assets" },
+    # `ExecutorAddresses.t.sol` checks the executor addresses the rust encoders are configured
+    # with.
+    { access = "read", path = "../config/test_executor_addresses.json" },
+    # `ExecutorAddresses.t.sol` reads which protocols each chain deploys, and
     # `test/RuntimeBytecodeFixtures.sol`, `test/protocols/Kipseli.t.sol` and
-    # `test/protocols/PancakeswapInfinity.t.sol` read the constructor arguments the executors
-    # deploy with.
+    # `test/protocols/PancakeswapInfinity.t.sol` the constructor arguments the executors deploy
+    # with.
     { access = "read", path = "../config/executor_deployments.json" },
     # `test/RuntimeBytecodeFixtures.t.sol` checks the runtime bytecode fixtures protocol-testing
     # plants, `test/RuntimeBytecodeFixturesExecution.t.sol` runs the Uniswap V4 ones, and

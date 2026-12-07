@@ -13,6 +13,7 @@ on:
     paths:
       - 'crates/tycho-execution/contracts/**'
       - 'crates/tycho-execution/config/executor_deployments.json'
+      - 'crates/tycho-execution/config/test_executor_addresses.json'
       - 'protocols/adapter-integration/evm/**'
       - 'crates/tycho-simulation/token-proxy-contracts/**'
       - 'protocols/testing/fixtures/**'
@@ -43,14 +44,15 @@ jobs:
           persist-credentials: false
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
-      # `executor_deployments.json` and `protocols/testing/fixtures` feed
-      # `RuntimeBytecodeFixtures.t.sol`, which forge test runs with the rest.
+      # Files outside a project that its forge tests read are listed under
+      # `fs_permissions` in the project's `foundry.toml`.
       - uses: tj-actions/changed-files@48d8f15b2aaa3d255ca5af3eba4870f807ce6b3c  # v45
         id: filter
         with:
           files: |
             crates/tycho-execution/contracts/**
             crates/tycho-execution/config/executor_deployments.json
+            crates/tycho-execution/config/test_executor_addresses.json
             protocols/adapter-integration/evm/**
             crates/tycho-simulation/token-proxy-contracts/**
             protocols/testing/fixtures/**

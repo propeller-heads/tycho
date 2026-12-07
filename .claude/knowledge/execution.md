@@ -156,6 +156,7 @@ A new or renamed executor gets `contracts/test/deployments/<Name>.sol`, keyed by
 Why: A test executor's address depends only on its protocol system, so a pin keyed by the wrong system, or an executor placed by hand, silently diverges from the address the Rust-encoded calldata names.
 Spot: `deployCodeTo` or `new` of an executor inside a router test; addresses derived from an arbitrary string; a new encoder without a deployment file or a pin.
 Applies: solidity-test, config
+Checked by: forge test `ExecutorAddressesTest`
 
 ### encode-without-runtime
 Source: `crates/tycho-execution/CLAUDE.md` § Rust Encoding Pipeline › Strategy encoders; `crates/tycho-execution/CLAUDE.md` § Rust Encoding Pipeline › Angstrom attestations
