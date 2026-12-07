@@ -357,15 +357,16 @@ contract HanjiExecutorTest is Constants, TestUtils {
     }
 
     /// @dev A config that lists ETH_ADDRESS as an ERC20 matches the data's pair, but the router
-    ///      would treat the input as native ETH and the orderbook would not get it: refused.
+    ///      would treat the input as native ETH and the orderbook would not get it: refused as an
+    ///      invalid config.
     function testEthAddressAsErc20() public {
         ScriptedOrderbook orderbook =
             new ScriptedOrderbook(ETH_ADDRESS, BASE_USDC, 1, 1);
-        vm.expectRevert(HanjiOrders.HanjiOrders__TokenMismatch.selector);
+        vm.expectRevert(HanjiOrders.HanjiOrders__InvalidConfig.selector);
         hanjiExecutor.getTransferData(
             abi.encodePacked(address(orderbook), ETH_ADDRESS, BASE_USDC)
         );
-        vm.expectRevert(HanjiOrders.HanjiOrders__TokenMismatch.selector);
+        vm.expectRevert(HanjiOrders.HanjiOrders__InvalidConfig.selector);
         hanjiExecutor.swap(
             1, abi.encodePacked(address(orderbook), BASE_USDC, ETH_ADDRESS), BOB
         );

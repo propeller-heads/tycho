@@ -93,7 +93,7 @@ contract HanjiExecutor is IExecutor {
             (s.tokenIn == ETH_ADDRESS) != s.order.nativeIn
                 || (s.tokenOut == ETH_ADDRESS) != s.order.nativeOut
         ) {
-            revert HanjiOrders.HanjiOrders__TokenMismatch();
+            revert HanjiOrders.HanjiOrders__InvalidConfig();
         }
     }
 }
