@@ -701,24 +701,31 @@ where
         &self,
         msg: &mut BlockAggregatedChanges,
     ) -> Result<(), ExtractionError> {
+        // Events are rarely queued, so check under the read lock and take the write lock, which
+        // blocks every other extractor, only to drain them.
         let events = {
-            let mut registry = self
+            let registry = self
                 .pause_registry
-                .write()
+                .read()
                 .unwrap_or_else(PoisonError::into_inner);
-            let events = registry.drain_events(&self.protocol_system);
-            for event in &events {
-                event
-                    .clone()
-                    .apply(&mut msg.paused_components, &mut msg.unpaused_components);
-            }
-            for id in msg.new_protocol_components.keys() {
-                if registry.is_paused(&self.protocol_system, id) {
-                    PauseEvent::Pause(id.clone())
+            if registry.has_pending_events(&self.protocol_system) {
+                drop(registry);
+                let mut registry = self
+                    .pause_registry
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let events = registry.drain_events(&self.protocol_system);
+                for event in &events {
+                    event
+                        .clone()
                         .apply(&mut msg.paused_components, &mut msg.unpaused_components);
                 }
+                self.add_paused_new_components(&registry, msg);
+                events
+            } else {
+                self.add_paused_new_components(&registry, msg);
+                Vec::new()
             }
-            events
         };
         if msg.paused_components.is_empty() && msg.unpaused_components.is_empty() {
             return Ok(());
@@ -751,6 +758,20 @@ where
 
         self.report_pause_events(msg);
         Ok(())
+    }
+
+    /// Adds a pause for each new component of `msg` that is already paused.
+    fn add_paused_new_components(
+        &self,
+        registry: &PauseRegistry,
+        msg: &mut BlockAggregatedChanges,
+    ) {
+        for id in msg.new_protocol_components.keys() {
+            if registry.is_paused(&self.protocol_system, id) {
+                PauseEvent::Pause(id.clone())
+                    .apply(&mut msg.paused_components, &mut msg.unpaused_components);
+            }
+        }
     }
 
     fn report_pause_events(&self, msg: &BlockAggregatedChanges) {

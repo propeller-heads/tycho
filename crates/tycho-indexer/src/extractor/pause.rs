@@ -74,6 +74,13 @@ impl PauseRegistry {
             .is_some_and(|pauses| pauses.paused.contains(id))
     }
 
+    /// Whether protocol `system` has queued events.
+    pub fn has_pending_events(&self, system: &str) -> bool {
+        self.systems
+            .get(system)
+            .is_some_and(|pauses| !pauses.pending.is_empty())
+    }
+
     /// Removes and returns the queued events of protocol `system`, oldest first.
     pub fn drain_events(&mut self, system: &str) -> Vec<PauseEvent> {
         self.systems
