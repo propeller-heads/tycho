@@ -179,8 +179,7 @@ swap data), Fallback (runs one leg through `TychoFallbackRouter` -- see "Protoco
 
 `HanjiExecutor` and `HanjiFallbackRouter` place the same order through `HanjiOrders`, whose NatSpec gives the fill
 rules and the bound on what a fill leaves unspent. The unspent input ends up at TychoRouter, which does not account for
-it, so the user loses it; the simulation prices the swap without it. On a Base fork at block 64,593,995 a 1000 USDC buy
-of ETH left 164,318 USDC atoms.
+it, so the user loses it; the simulation prices the swap without it.
 
 ### Protocol fallback (`fallback/TychoFallbackRouter.sol`, `fallback/*FallbackRouter.sol`, `executors/*FallbackExecutor.sol`)
 
@@ -216,7 +215,8 @@ Each concrete router has its own executor, and each executor holds one router ad
 
 A router whose `_runsPrimaryFirst()` is true runs the primary first, quotes neither side, and runs the fallback only
 when the primary fails: the signed-quote routers, whose price is signed off-chain, and `HanjiFallbackRouter`, whose
-orderbook has no quote that takes an amount.
+orderbook has no quote that takes an amount (its NatSpec says why it does not check the fill against the fallback's
+quote either).
 
 `MetricFallbackRouter` quotes the pool by simulation: `simulatePrimary` runs the pool's swap and reverts with the
 amount the receiver got. A pool revert (a stale oracle, say) quotes zero. Metric's quoters do not fit: the v1
@@ -266,10 +266,9 @@ zero minimum and the receiver as recipient, and revokes the approval. Input the 
 to the caller, as for Bebop.
 
 `HanjiFallbackRouter` runs one Hanji proxy orderbook, the caller-chosen address in the swap data, first and unquoted;
-its NatSpec gives the mechanism. Simulating a fill would cost about as much gas as the fill, and the books go empty
-about 3 seconds after the keepers stop pushing prices. The fill gas and the wider book a contract off Hanji's whitelist
-gets are in tycho-simulation's `pamm/protocols/hanji/mod.rs`. Hanji should whitelist the router. Input the orderbook
-does not spend goes back to the caller, the TychoRouter, as for Bebop, and is lost there as for `HanjiExecutor`.
+its NatSpec gives the mechanism and the reasons. The fill gas and the wider book a contract off Hanji's whitelist gets
+are in tycho-simulation's `pamm/protocols/hanji/mod.rs`. Hanji should whitelist the router. Input the orderbook does
+not spend goes back to the caller, the TychoRouter, as for Bebop, and is lost there as for `HanjiExecutor`.
 
 `ElfomofiFallbackRouter` runs ElFomoFi's router, an immutable. The swap's tokens name the pair, so the swap data
 carries no primary. The quote is a low-level `staticcall` to the router's `getAmountOut`, which prices the swap as
@@ -614,11 +613,13 @@ same `FallbackSwapData` `user_data`:
   fields and keeps the settlement calldata.
 
 The Metric router is deployed on Ethereum, Base, BSC, Robinhood, Arbitrum, Polygon and Elysium, Bebop's on Ethereum and Base,
-and Hashflow's on Ethereum. The Native and Liquorice routers are not deployed, so no chain lists their entries yet.
+and Hashflow's on Ethereum. The Native, Liquorice and Hanji routers are not deployed, so no chain lists their entries
+yet.
 The gas estimator charges every leg whose router quotes the fallback a budget for that quote, by fallback protocol
 and chain (`fallback_quote_gas`). It also charges a Metric leg its pool gas twice (the simulation runs the pool's
-swap), a BaiBai leg the entrypoint's `quoteFor`, and a Bebop, Hashflow, Native or Liquorice leg the router's
-approval and output forward.
+swap), a BaiBai leg the entrypoint's `quoteFor`, a Bebop, Hashflow, Native or Liquorice leg the router's
+approval and output forward, and a Hanji leg a residual fitted to swaps through its router
+(`HANJI_FALLBACK_ROUTER_GAS`).
 
 `SUPPORTED_PROTOCOLS` in `fallback.rs` lists the fallback protocols per chain, and `supported_on`
 reads it. A chain lists a protocol when its router has the protocol's singleton (Uniswap V4, Fluid

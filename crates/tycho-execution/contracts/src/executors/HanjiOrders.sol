@@ -169,8 +169,6 @@ library HanjiOrders {
     ///      whole units, so the orderbook refunds nothing for the rounding. The orderbook pulls an
     ///      ERC20 input from, and sends the output to, the calling contract.
     function fill(Order memory o, uint256 units) internal {
-        // The orderbook is the one the swap names; the TychoRouter's minAmountOut checks what
-        // comes back for the native input sent to it.
         uint256 nativeValue = o.nativeIn ? spendable(o, units) : 0;
         // The orderbook requires expires > block.timestamp, so this is "now"; the TychoRouter's
         // minAmountOut is the price check.
