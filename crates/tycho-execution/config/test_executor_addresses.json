@@ -3,6 +3,7 @@
     "uniswap_v2": "0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f",
     "sushiswap_v2": "0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f",
     "ring_swap_v2": "0x796f2974e3C1af763252512dd6d521E9E984726C",
+    "unipool_v3": "0x4BD33F84100A12bF6B0f4eF9E6B5804075FeeCcC",
     "pancakeswap_v2": "0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f",
     "uniswap_v3": "0x2e234DAe75C793f67A35089C9d99245E1C58470b",
     "pancakeswap_v3": "0x5991A2dF15A8F6A256D3Ec51E99254Cd3fb576A9",
@@ -46,6 +47,7 @@
     "pancakeswap_infinity_cl": "0xe54a55121A47451c5727ADBAF9b9FC1643477e25"
   },
   "arbitrum": {
+    "unipool_v3": "0x4BD33F84100A12bF6B0f4eF9E6B5804075FeeCcC",
     "uniswap_v3": "0x2e234DAe75C793f67A35089C9d99245E1C58470b",
     "rfq:native": "0xDA5A5ADC64C8013d334A0DA9e711B364Af7A4C2d"
   },

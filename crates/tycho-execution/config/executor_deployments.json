@@ -1,6 +1,10 @@
 {
   "ethereum": {
     "aero_basic": { "contract": "AeroBasicExecutor", "args": [] },
+    "unipool_v3": {
+      "contract": "UniPoolV3Executor",
+      "args": ["0x4bD8A625EcF080Ba815bAeC7107CCc0021A25b85"]
+    },
     "uniswap_v2": { "contract": "UniswapV2Executor", "args": [30] },
     "ring_swap_v2": {
       "contract": "RingSwapV2Executor",
@@ -255,6 +259,10 @@
   },
   "arbitrum": {
     "aero_basic": { "contract": "AeroBasicExecutor", "args": [] },
+    "unipool_v3": {
+      "contract": "UniPoolV3Executor",
+      "args": ["0x4bD8A625EcF080Ba815bAeC7107CCc0021A25b85"]
+    },
     "uniswap_v2": { "contract": "UniswapV2Executor", "args": [30] },
     "uniswap_v3": { "contract": "UniswapV3Executor", "args": [] },
     "uniswap_v4": {
