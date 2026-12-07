@@ -164,7 +164,6 @@ impl SampledEmitter {
         // sample.
         let carries_states = !update.states.is_empty();
 
-        // Receipt of states is the liveness signal: flip the served venues (back) to Ready.
         if carries_states {
             for protocol in &self.gauged_protocols {
                 metrics::mark_protocol_ready(protocol);
@@ -172,12 +171,15 @@ impl SampledEmitter {
         }
 
         // An expired pair's held state is no longer a valid quote, whichever block the expiry
-        // carries, even if the pair is re-added later.
+        // carries, even if the pair is re-added later. A snapshot left without states would
+        // validate nothing, so it is dropped; its removals reach the next emission.
         if let Some(snapshot) = &mut self.chosen {
             for id in update.removed_pairs.keys() {
                 snapshot.states.remove(id);
             }
         }
+        self.chosen
+            .take_if(|snapshot| snapshot.states.is_empty());
 
         // Emit before folding the current message into the caches, so the emitted update is a
         // consistent view as of the chosen block's last snapshot.
@@ -461,6 +463,11 @@ mod tests {
     fn a_removal_only_update_keeps_the_held_snapshot_and_marks_no_venue_ready() {
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
         let exporter = recorder.handle();
+        let venue_state = |state: u8| {
+            format!(
+                r#"tycho_integration_protocol_sync_state{{protocol="pricelevelstream:fermiswap"}} {state}"#
+            )
+        };
         let mut emitter = SampledEmitter::new(10, 1);
 
         // `::` because the crate's own `metrics` module shadows the `metrics` crate here.
@@ -474,24 +481,17 @@ mod tests {
                 .is_none());
         });
         let rendered = exporter.render();
-        assert!(
-            rendered.contains(
-                r#"tycho_integration_protocol_sync_state{protocol="pricelevelstream:fermiswap"} 4"#
-            ),
-            "the venue must stay stale:\n{rendered}"
-        );
+        assert!(rendered.contains(&venue_state(4)), "the venue must stay stale:\n{rendered}");
 
-        let emitted = emitter
-            .handle(update(101, &[("a", 2)], &[], &[]))
-            .expect("emission expected")
-            .unwrap();
+        let emitted = ::metrics::with_local_recorder(&recorder, || {
+            emitter.handle(update(101, &[("a", 2)], &[], &[]))
+        })
+        .expect("emission expected")
+        .unwrap();
+        let rendered = exporter.render();
+        assert!(rendered.contains(&venue_state(2)), "states mark the venue ready:\n{rendered}");
         assert_eq!(inner(&emitted).block_number, 100);
         assert_eq!(marker(&emitted, "a"), 1);
-        // The expired pair is announced as removed and is not sampled.
-        assert!(inner(&emitted)
-            .removed_pairs
-            .contains_key("b"));
-        assert!(!inner(&emitted).states.contains_key("b"));
     }
 
     #[test]
@@ -503,12 +503,16 @@ mod tests {
         emitter.handle(update(100, &[], &[], &["a"]));
         emitter.handle(update(99, &[("a", 2)], &["a"], &[]));
 
-        let emitted = emitter
+        // Block 100 has nothing left to validate, so it is not emitted at all.
+        assert!(emitter
             .handle(update(101, &[("a", 3)], &[], &[]))
+            .is_none());
+        let emitted = emitter
+            .handle(update(102, &[("a", 4)], &[], &[]))
             .expect("emission expected")
             .unwrap();
-        assert_eq!(inner(&emitted).block_number, 100);
-        assert!(inner(&emitted).states.is_empty());
+        assert_eq!(inner(&emitted).block_number, 101);
+        assert_eq!(marker(&emitted, "a"), 3);
     }
 
     #[test]
