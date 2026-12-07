@@ -28,6 +28,7 @@ use crate::{
         dynamic_contract_indexer::{
             dci::DynamicContractIndexer, hooks::hook_dci::UniswapV4HookDCI,
         },
+        pause::PartialPauseEvents,
         DeltaCommand, ExtractionError, Extractor, ExtractorExtension, ExtractorMsg,
     },
     pb::sf::substreams::rpc::v2::BlockScopedData,
@@ -295,11 +296,18 @@ pub(crate) fn drop_in_background<T: Send + 'static>(
 
 pub(crate) type SubscriptionsMap = HashMap<u64, Subscriber>;
 
+/// The state a supervisor keeps across the restarts of its runner.
+#[derive(Clone, Default)]
+pub(crate) struct RunnerState {
+    pub(crate) subscriptions: Arc<Mutex<SubscriptionsMap>>,
+    pub(crate) partial_pause_events: Arc<Mutex<PartialPauseEvents>>,
+}
+
 pub struct ExtractorRunner {
     extractor: Arc<dyn Extractor>,
     substreams: SubstreamsStream,
-    /// Subscribers — managed by the supervisor, shared across restarts.
-    subscriptions: Arc<Mutex<SubscriptionsMap>>,
+    /// Subscribers and pause events of partial messages, kept by the supervisor across restarts.
+    state: RunnerState,
     /// Oneshot stop signal from the supervisor.
     stop_rx: oneshot::Receiver<()>,
     /// Handle of the tokio runtime on which the extraction tasks will be run.
@@ -309,22 +317,15 @@ pub struct ExtractorRunner {
 }
 
 impl ExtractorRunner {
-    pub fn new(
+    pub(crate) fn new(
         extractor: Arc<dyn Extractor>,
         substreams: SubstreamsStream,
-        subscriptions: Arc<Mutex<SubscriptionsMap>>,
+        state: RunnerState,
         stop_rx: oneshot::Receiver<()>,
         runtime_handle: Option<Handle>,
         partial_blocks: bool,
     ) -> Self {
-        ExtractorRunner {
-            extractor,
-            substreams,
-            subscriptions,
-            stop_rx,
-            runtime_handle,
-            partial_blocks,
-        }
+        ExtractorRunner { extractor, substreams, state, stop_rx, runtime_handle, partial_blocks }
     }
 
     pub fn run(mut self) -> JoinHandle<Result<(), ExtractionError>> {
@@ -433,10 +434,13 @@ impl ExtractorRunner {
                                     tracing::Span::current().record("otel.status_code", "error");
                                     err
                                 })?;
+                                let mut partial_pause_events = self.state.partial_pause_events.lock().await;
                                 for msg in msgs {
                                     trace!("Propagating block data message.");
-                                    Self::propagate_msg(&self.subscriptions, msg, &slow_client_removals).await;
+                                    let msg = Self::route_pause_events(&mut partial_pause_events, msg);
+                                    Self::propagate_msg(&self.state.subscriptions, msg, &slow_client_removals).await;
                                 }
+                                drop(partial_pause_events);
 
                                 let duration_ms = start_time.elapsed().as_millis() as f64;
                                 let block_type = match (data.is_partial, data.is_last_partial) {
@@ -458,7 +462,8 @@ impl ExtractorRunner {
                                 match self.extractor.handle_revert(undo_signal.clone()).await {
                                     Ok(Some(msg)) => {
                                         trace!("Propagating block undo message.");
-                                        Self::propagate_msg(&self.subscriptions, msg, &slow_client_removals).await;
+                                        let msg = Self::route_pause_events(&mut *self.state.partial_pause_events.lock().await, msg);
+                                        Self::propagate_msg(&self.state.subscriptions, msg, &slow_client_removals).await;
                                     }
                                     Ok(None) => {
                                         trace!("No message to propagate.");
@@ -543,6 +548,22 @@ impl ExtractorRunner {
         }
 
         Ok(msgs)
+    }
+
+    /// Records the pause events of a partial message, or adds the recorded ones to a full message.
+    ///
+    /// A full revert also reaches partial-block subscribers, so they receive the recorded events a
+    /// second time.
+    fn route_pause_events(
+        partial_pause_events: &mut PartialPauseEvents,
+        mut msg: ExtractorMsg,
+    ) -> ExtractorMsg {
+        if msg.partial_block_index.is_some() {
+            partial_pause_events.record(&msg);
+        } else if !partial_pause_events.is_empty() {
+            partial_pause_events.add_to(Arc::make_mut(&mut msg));
+        }
+        msg
     }
 
     /// Returns a copy of the message with partial_block_index set to Some(0).
@@ -715,7 +736,7 @@ mod test {
         let runner = ExtractorRunner::new(
             Arc::new(mock),
             stream,
-            Arc::new(Mutex::new(HashMap::new())),
+            RunnerState::default(),
             stop_rx,
             None,
             false,

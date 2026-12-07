@@ -16,6 +16,7 @@ use tokio::{
 use tracing::{info, warn};
 use tycho_common::{
     models::{
+        blockchain::BlockAggregatedChanges,
         protocol::{ComponentPause, PauseEvent},
         Chain, ComponentId, ProtocolSystem,
     },
@@ -166,6 +167,59 @@ impl PauseRegistry {
             PauseEvent::Unpause(id) => now_paused.remove(&id),
         };
         pauses.replace_paused(now_paused, true);
+    }
+}
+
+/// The pause events sent on partial messages since the last full message, with the TVL each
+/// unpaused component was sent with.
+///
+/// Clients that subscribe to full blocks receive no partial messages, so these events go out again
+/// on the next full message.
+#[derive(Debug, Default)]
+pub(crate) struct PartialPauseEvents {
+    paused: HashSet<ComponentId>,
+    unpaused: HashSet<ComponentId>,
+    unpaused_tvl: HashMap<ComponentId, f64>,
+}
+
+impl PartialPauseEvents {
+    /// Records the pause events of partial message `msg`.
+    pub(crate) fn record(&mut self, msg: &BlockAggregatedChanges) {
+        for id in &msg.paused_components {
+            PauseEvent::Pause(id.clone()).apply(&mut self.paused, &mut self.unpaused);
+        }
+        for id in &msg.unpaused_components {
+            PauseEvent::Unpause(id.clone()).apply(&mut self.paused, &mut self.unpaused);
+            if let Some(tvl) = msg.component_tvl.get(id) {
+                self.unpaused_tvl
+                    .insert(id.clone(), *tvl);
+            }
+        }
+    }
+
+    /// Adds the recorded events to full message `msg` and forgets them. The events of `msg` are
+    /// newer, so they win over the recorded ones, and so does a TVL that `msg` carries.
+    pub(crate) fn add_to(&mut self, msg: &mut BlockAggregatedChanges) {
+        let Self { mut paused, mut unpaused, unpaused_tvl } = std::mem::take(self);
+        for id in msg.paused_components.drain() {
+            PauseEvent::Pause(id).apply(&mut paused, &mut unpaused);
+        }
+        for id in msg.unpaused_components.drain() {
+            PauseEvent::Unpause(id).apply(&mut paused, &mut unpaused);
+        }
+        for (id, tvl) in unpaused_tvl {
+            if unpaused.contains(&id) {
+                msg.component_tvl
+                    .entry(id)
+                    .or_insert(tvl);
+            }
+        }
+        msg.paused_components = paused;
+        msg.unpaused_components = unpaused;
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.paused.is_empty() && self.unpaused.is_empty()
     }
 }
 

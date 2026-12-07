@@ -10,10 +10,7 @@ use aws_sdk_s3::Client;
 use chrono::Duration;
 use prost::Message;
 use serde::Deserialize;
-use tokio::{
-    runtime::Handle,
-    sync::{oneshot, Mutex},
-};
+use tokio::{runtime::Handle, sync::oneshot};
 use tracing::info;
 use tycho_common::{
     models::{
@@ -42,7 +39,7 @@ use crate::{
         post_processors::POST_PROCESSOR_REGISTRY,
         protocol_cache::ProtocolMemoryCache,
         protocol_extractor::{ExtractorPgGateway, ProtocolExtractor, ResumeFrom},
-        runner::{compute_start_block, DCIPlugin, ExtractorRunner, SubscriptionsMap},
+        runner::{compute_start_block, DCIPlugin, ExtractorRunner, RunnerState},
         writer_status::WriterStatus,
         ExtractionError, Extractor,
     },
@@ -289,9 +286,9 @@ impl ExtractorFactory {
     /// Creates a fresh gateway instance, constructs the DCI plugin if configured, and establishes
     /// the Substreams stream from the last committed block (or the config start block on first
     /// run). The protocol cache and chain state are reused from factory construction.
-    pub async fn build_runner(
+    pub(crate) async fn build_runner(
         &self,
-        subscriptions: Arc<Mutex<SubscriptionsMap>>,
+        runner_state: RunnerState,
         stop_rx: oneshot::Receiver<()>,
     ) -> Result<ExtractorRunner, ExtractionError> {
         let fresh_gw = self.cached_gw.new_instance();
@@ -482,7 +479,7 @@ impl ExtractorFactory {
         Ok(ExtractorRunner::new(
             extractor,
             stream,
-            subscriptions,
+            runner_state,
             stop_rx,
             self.runtime_handle.clone(),
             self.partial_blocks,
