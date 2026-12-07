@@ -31,7 +31,7 @@ use tycho_common::{
 use crate::{
     book::{sim::SwapDirection, BookFeedConfig},
     pamm::protocols::hanji::{
-        feed::{HanjiBookAssembler, HanjiBookSource, OrderbookCaller},
+        feed::{HanjiBookAssembler, HanjiBookSource},
         market::Market,
         reader::{
             assembleOrderbookFromOrdersCall, assembleOrderbookFromOrdersReturn, getConfigCall,
@@ -39,7 +39,7 @@ use crate::{
             MarketRead, CONTRACT_QUOTER_SELECTOR, LOB_SELECTOR, MAX_PRICE_LEVELS, QUOTER_SELECTOR,
         },
         state::{HanjiState, Level},
-        BASE_DEPLOYMENT, BASE_ROUTER,
+        BASE_DEPLOYMENT, BASE_ROUTER, PROTOCOL_SYSTEM,
     },
     snapshot_feed::http::test_support::{
         spawn_http_server, MockHttpServer, MockRequest, MockResponse,
@@ -637,7 +637,7 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub(super) fn source(server: &MockHttpServer, now_ms: u64) -> HanjiBookSource {
     HanjiBookSource {
         reader: HanjiReader::new(Url::parse(&server.url()).unwrap(), BASE_DEPLOYMENT, BASE_ROUTER),
-        assembler: HanjiBookAssembler::new(book_config(), OrderbookCaller::TychoRouter).unwrap(),
+        assembler: HanjiBookAssembler::new(book_config(), PROTOCOL_SYSTEM),
         clock: Arc::new(move || now_ms),
         last_block: Arc::new(AtomicU64::new(0)),
     }

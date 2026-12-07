@@ -650,10 +650,10 @@ mod tests {
         assert_eq!((priced, refused), (90, 18));
     }
 
-    /// The gas model is within 4% of what every recorded fill within the book costs a contract
-    /// caller, whitelisted (Tycho's router) or not, once the refund is paid back. Each refund is
-    /// under a fifth of the call's gas, so the 20% of a transaction's gas that a refund may pay
-    /// back never caps it.
+    /// The gas model stays within 4% of what every recorded fill within the book costs a contract
+    /// caller (the fit is within 3.1%; the rest is slack for re-measuring), whitelisted (Tycho's
+    /// router) or not, once the refund is paid back. Each refund is under a fifth of the call's
+    /// gas, so the 20% of a transaction's gas that a refund may pay back never caps it.
     #[test]
     fn test_gas_fits_every_recorded_contract_fill() {
         let fixture = fixture();

@@ -85,10 +85,11 @@
 //! # Native ETH
 //!
 //! On a market that trades ETH (`supportsNativeEth`), the ETH side is always paid out as native
-//! ETH, whichever side it is, and taken as `msg.value`. Components therefore carry the chain's
+//! ETH, whichever side it is, and taken either as `msg.value` or, approved, as WETH, the token
+//! `getConfig()` names for it. Tycho's router pays native ETH, so components carry the chain's
 //! native token (the zero address) in place of WETH, which the API lists for it. With
-//! [`HanjiFeedBuilder::with_fallback_router`] they carry WETH instead: the fallback router trades
-//! ERC20s and unwraps and wraps around the fill.
+//! [`HanjiFeedBuilder::with_fallback_router`] they carry WETH: the fallback router trades ERC20s,
+//! pays a native side's input in WETH and wraps the native ETH it is paid.
 //!
 //! # What this integration depends on
 //!
@@ -128,8 +129,8 @@ pub mod state;
 pub use feed::{HanjiFeed, HanjiFeedBuilder};
 pub use state::HanjiState;
 
-/// Protocol system stamped on every component this integration emits; tycho-execution keys
-/// Hanji's encoder on it.
+/// Protocol system stamped on the components of a feed that settles swaps through Tycho's router;
+/// tycho-execution keys Hanji's encoder on it.
 pub const PROTOCOL_SYSTEM: &str = "pamm:hanji";
 
 /// Protocol system stamped instead of [`PROTOCOL_SYSTEM`] by a feed built

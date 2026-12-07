@@ -15,7 +15,7 @@ use alloy::primitives::Address;
 use chrono::DateTime;
 use reqwest::Url;
 use tracing::{debug, info, warn};
-use tycho_common::{models::Chain, simulation::errors::SimulationError, Bytes};
+use tycho_common::{simulation::errors::SimulationError, Bytes};
 
 use crate::{
     book::{
@@ -68,41 +68,11 @@ pub struct HanjiFeedBuilder {
     book_config: BookFeedConfig,
     rpc_url: String,
     taker: Bytes,
-    caller: OrderbookCaller,
+    /// The protocol system components carry: [`PROTOCOL_SYSTEM`], or
+    /// [`FALLBACK_PROTOCOL_SYSTEM`] once [`with_fallback_router`](Self::with_fallback_router) is
+    /// set.
+    protocol_system: &'static str,
     feed_config: HttpFeedConfig,
-}
-
-/// Which Tycho contract calls the orderbooks, and so how components are labelled and which token
-/// they name for a market's native side.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum OrderbookCaller {
-    /// Tycho's router calls the orderbook: components carry [`PROTOCOL_SYSTEM`] and name the
-    /// native side as the chain's native token.
-    TychoRouter,
-    /// `HanjiFallbackRouter` calls the orderbook and falls back when it fails: components carry
-    /// [`FALLBACK_PROTOCOL_SYSTEM`] and name the native side as the chain's wrapped native token,
-    /// which the router unwraps and wraps around the fill.
-    FallbackRouter,
-}
-
-impl OrderbookCaller {
-    fn protocol_system(self) -> &'static str {
-        match self {
-            Self::TychoRouter => PROTOCOL_SYSTEM,
-            Self::FallbackRouter => FALLBACK_PROTOCOL_SYSTEM,
-        }
-    }
-
-    /// The token components name for a market's native side; `None` when the chain has no
-    /// wrapped native token for the fallback router to trade.
-    fn native_side_token(self, chain: Chain) -> Option<Bytes> {
-        match self {
-            Self::TychoRouter => Some(chain.native_token().address),
-            Self::FallbackRouter => chain
-                .wrapped_native_token()
-                .map(|token| token.address),
-        }
-    }
 }
 
 impl HanjiFeedBuilder {
@@ -111,7 +81,7 @@ impl HanjiFeedBuilder {
             book_config,
             rpc_url,
             taker: Bytes::from(BASE_ROUTER.to_vec()),
-            caller: OrderbookCaller::TychoRouter,
+            protocol_system: PROTOCOL_SYSTEM,
             feed_config: Self::default_feed_config(),
         }
     }
@@ -127,12 +97,12 @@ impl HanjiFeedBuilder {
     /// Settles this venue's swaps through Tycho's `HanjiFallbackRouter` deployed at `router`,
     /// which falls back to a solver-named pool when the orderbook fails. Components then carry
     /// [`FALLBACK_PROTOCOL_SYSTEM`] rather than [`PROTOCOL_SYSTEM`], which is what selects the
-    /// fallback encoder, and name a market's native side as the wrapped native token, which the
-    /// router trades in its place. The books are read for `router` as the taker, so they are the
-    /// wider ones until Hanji whitelists it. A later [`taker`](Self::taker) overrides the taker.
-    /// Off by default.
+    /// fallback encoder, and name a market's native side as the wrapped native token
+    /// `getConfig()` names, which the router trades in its place. The books are read for `router`
+    /// as the taker, so they are the wider ones until Hanji whitelists it. A later
+    /// [`taker`](Self::taker) overrides the taker. Off by default.
     pub fn with_fallback_router(mut self, router: Bytes) -> Self {
-        self.caller = OrderbookCaller::FallbackRouter;
+        self.protocol_system = FALLBACK_PROTOCOL_SYSTEM;
         self.taker = router;
         self
     }
@@ -174,7 +144,7 @@ impl HanjiFeedBuilder {
         let taker = Address::try_from(self.taker.as_ref()).map_err(|_wrong_length| {
             FeedError::InvalidInput(format!("Hanji taker {} is not a 20-byte address", self.taker))
         })?;
-        let assembler = HanjiBookAssembler::new(self.book_config, self.caller)?;
+        let assembler = HanjiBookAssembler::new(self.book_config, self.protocol_system);
         Ok(HanjiFeed {
             source: HanjiBookSource {
                 reader: HanjiReader::new(rpc_url, deployment, taker),
@@ -259,8 +229,10 @@ pub(super) struct HanjiBookAssembler {
     pub(super) book_config: BookFeedConfig,
     /// The protocol system components carry.
     protocol_system: &'static str,
-    /// The token components name for a market's native side.
-    native: Bytes,
+    /// The chain's native token, which components name for a market's native side in place of
+    /// the wrapped native token `getConfig()` names; `None` keeps the wrapped native token, which
+    /// the fallback router trades.
+    native: Option<Bytes>,
     /// The proxies whose market the last read reported malformed, so that the change is logged
     /// once each way.
     malformed: Arc<Mutex<HashSet<Address>>>,
@@ -275,26 +247,17 @@ struct ServedMarket<'r> {
 }
 
 impl HanjiBookAssembler {
-    /// The assembler for swaps `caller` makes. Fails when the fallback router is the caller on a
-    /// chain without a wrapped native token for it to trade.
-    pub(super) fn new(
-        book_config: BookFeedConfig,
-        caller: OrderbookCaller,
-    ) -> Result<Self, FeedError> {
-        let chain = book_config.chain;
-        let native = caller
-            .native_side_token(chain)
-            .ok_or_else(|| {
-                FeedError::InvalidInput(format!(
-                    "Hanji's fallback router needs a wrapped native token on {chain}"
-                ))
-            })?;
-        Ok(Self {
+    /// The assembler for components labelled `protocol_system`: Tycho's router takes a native
+    /// side in native ETH, the fallback router in the wrapped native token.
+    pub(super) fn new(book_config: BookFeedConfig, protocol_system: &'static str) -> Self {
+        let native =
+            (protocol_system == PROTOCOL_SYSTEM).then(|| book_config.chain.native_token().address);
+        Self {
             book_config,
-            protocol_system: caller.protocol_system(),
+            protocol_system,
             native,
             malformed: Arc::new(Mutex::new(HashSet::new())),
-        })
+        }
     }
 
     /// Every market of `read` that is served: those between served tokens whose book has a level
@@ -407,7 +370,7 @@ impl HanjiBookAssembler {
         market_read: &'r MarketRead,
     ) -> Result<Option<ServedMarket<'r>>, SimulationError> {
         let market = &market_read.market;
-        let (base, quote) = market.published_tokens(&self.native);
+        let (base, quote) = market.published_tokens(self.native.as_ref());
         let Some((base_token, quote_token)) = self
             .book_config
             .pair_tokens(&base, &quote)
@@ -464,7 +427,7 @@ mod tests {
     use std::sync::{atomic::Ordering, Mutex};
 
     use rstest::rstest;
-    use tycho_common::models::token::Token;
+    use tycho_common::models::{token::Token, Chain};
 
     use super::*;
     use crate::pamm::protocols::hanji::{
@@ -581,9 +544,8 @@ mod tests {
         let published = |min_tvl_usd| {
             HanjiBookAssembler::new(
                 BookFeedConfig { min_tvl_usd, ..book_config() },
-                OrderbookCaller::TychoRouter,
+                PROTOCOL_SYSTEM,
             )
-            .unwrap()
             .books(&read)
             .unwrap()
             .into_map()
@@ -599,8 +561,7 @@ mod tests {
     #[test]
     fn test_assembler_malformed_markets() {
         let fixture = fixture();
-        let assembler =
-            HanjiBookAssembler::new(book_config(), OrderbookCaller::TychoRouter).unwrap();
+        let assembler = HanjiBookAssembler::new(book_config(), PROTOCOL_SYSTEM);
         let mut read = fixture.read(Caller::Router);
         read.markets[0].config.scaling_x = alloy::primitives::U256::ZERO;
         let served = assembler.served(&read).unwrap().len();
@@ -628,8 +589,7 @@ mod tests {
         config.tokens = Arc::new(tokens);
         let read = fixture().read(Caller::Contract);
 
-        let books = HanjiBookAssembler::new(config, OrderbookCaller::FallbackRouter)
-            .unwrap()
+        let books = HanjiBookAssembler::new(config, FALLBACK_PROTOCOL_SYSTEM)
             .books(&read)
             .unwrap();
 
@@ -669,8 +629,7 @@ mod tests {
     fn test_fallback_router_needs_weth_served() {
         let read = fixture().read(Caller::Contract);
 
-        let books = HanjiBookAssembler::new(book_config(), OrderbookCaller::FallbackRouter)
-            .unwrap()
+        let books = HanjiBookAssembler::new(book_config(), FALLBACK_PROTOCOL_SYSTEM)
             .books(&read)
             .unwrap();
 
@@ -696,8 +655,7 @@ mod tests {
             market.bids.clear();
         }
 
-        let books = HanjiBookAssembler::new(book_config(), OrderbookCaller::TychoRouter)
-            .unwrap()
+        let books = HanjiBookAssembler::new(book_config(), PROTOCOL_SYSTEM)
             .books(&read)
             .unwrap();
 
@@ -874,8 +832,7 @@ mod tests {
     #[test]
     fn test_malformed_market_warned_once() {
         let fixture = fixture();
-        let assembler =
-            HanjiBookAssembler::new(book_config(), OrderbookCaller::TychoRouter).unwrap();
+        let assembler = HanjiBookAssembler::new(book_config(), PROTOCOL_SYSTEM);
         let mut read = fixture.read(Caller::Router);
         read.markets[0].config.scaling_x = alloy::primitives::U256::ZERO;
         let warnings = CapturedWarnings::start();
@@ -1234,8 +1191,9 @@ mod tests {
             .is_ok());
     }
 
-    /// `with_fallback_router` labels the feed's components for the fallback encoder, names WETH
-    /// for the native side and makes the router the taker whose book is read.
+    /// `with_fallback_router` labels the feed's components for the fallback encoder, keeps the
+    /// wrapped native token for the native side and makes the router the taker whose book is
+    /// read.
     #[test]
     fn test_builder_with_fallback_router() {
         let router = Bytes::from("0x00000000000000000000000000000000000000aa");
@@ -1247,13 +1205,7 @@ mod tests {
 
         let assembler = &feed.source.assembler;
         assert_eq!(assembler.protocol_system, FALLBACK_PROTOCOL_SYSTEM);
-        assert_eq!(
-            assembler.native,
-            Chain::Base
-                .wrapped_native_token()
-                .unwrap()
-                .address
-        );
+        assert_eq!(assembler.native, None);
     }
 
     /// The RPC URL commonly carries a key: neither the feed's `Debug` output nor a failed poll's
