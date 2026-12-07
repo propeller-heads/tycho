@@ -11,12 +11,21 @@ import {
     IKipseliRouter
 } from "@src/executors/KipseliExecutor.sol";
 import {TransferManager} from "@src/TransferManager.sol";
+import {
+    ALICE,
+    BASE_USDC,
+    BASE_WETH,
+    BASE_cbBTC,
+    CLIENT_FEE_RECEIVER_PK
+} from "../Constants.sol";
+import {KIPSELI_ROUTER, KipseliDeployment} from "../deployments/Kipseli.sol";
+import {UniswapV3Deployment} from "../deployments/UniswapV3.sol";
 
 /// @dev Executor tests that need no signed quote: decoding of the swap data, the transfer data,
 ///      the length check and the call the executor makes to the Kipseli Router.
 contract KipseliExecutorTest is TestUtils {
     /// Any address: these tests never reach a deployed Kipseli Router.
-    address constant KIPSELI_ROUTER = address(0x4B1B5E11);
+    address constant MOCK_KIPSELI_ROUTER = address(0x4B1B5E11);
     address constant WETH = 0x4200000000000000000000000000000000000006;
     address constant USDC = 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913;
     /// The sender the placeholder quote names.
@@ -27,7 +36,7 @@ contract KipseliExecutorTest is TestUtils {
     KipseliExecutor executor;
 
     function setUp() public {
-        executor = new KipseliExecutor(KIPSELI_ROUTER);
+        executor = new KipseliExecutor(MOCK_KIPSELI_ROUTER);
     }
 
     /// @dev Placeholder verification data shaped like the API's: fee 0, originRate 0 (as in
@@ -75,19 +84,19 @@ contract KipseliExecutorTest is TestUtils {
             uint8(transferType),
             uint8(TransferManager.TransferType.ProtocolWillDebit)
         );
-        assertEq(receiver, KIPSELI_ROUTER, "the Kipseli Router pulls");
+        assertEq(receiver, MOCK_KIPSELI_ROUTER, "the Kipseli Router pulls");
         assertEq(tokenIn, expectedTokenIn);
         assertEq(tokenOut, expectedTokenOut);
         assertTrue(outputToRouter, "the Kipseli Router pays its caller");
 
         uint256 amountIn = 1234;
         vm.mockCall(
-            KIPSELI_ROUTER,
+            MOCK_KIPSELI_ROUTER,
             abi.encodeWithSelector(IKipseliRouter.swap.selector),
             abi.encode(uint256(1))
         );
         vm.expectCall(
-            KIPSELI_ROUTER,
+            MOCK_KIPSELI_ROUTER,
             abi.encodeCall(
                 IKipseliRouter.swap,
                 (
@@ -153,9 +162,11 @@ contract KipseliExecutorTest is TestUtils {
 ///        swaps; without it the swap reverts inside the venue.
 ///      Kipseli's contracts are not source-verified: the mapping slots were found from the
 ///      storage the venue reads in call traces of a whitelisted swap at the fork block.
-contract TychoRouterForKipseliTest is TychoRouterTestSetup {
-    address constant KIPSELI_ROUTER =
-        0x71C2Ed90CC288229Be59F26b8B3EEF3C07d7ab99;
+contract TychoRouterForKipseliTest is
+    TychoRouterTestSetup,
+    KipseliDeployment,
+    UniswapV3Deployment
+{
     /// @dev Kipseli's Verifier, which maps a whitelisted sender (slot 3) to its signer.
     address constant KIPSELI_VERIFIER =
         0xCa369e97cc161c3c3a7368f9bC55A47F36a0A91E;
@@ -178,10 +189,6 @@ contract TychoRouterForKipseliTest is TychoRouterTestSetup {
     uint256 constant USDC_CBBTC_QUOTE_TIMESTAMP = 1795781083;
     bytes constant USDC_CBBTC_VERIFICATION_DATA =
         hex"000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000006bc529dc7b81a031828ddce2bc419d01ff268c66000000000000000000000000000000000000000000000000000000000000008000000000000000000000000000000000000000000000000000000000000000411a5b212f382d41529375e81c2d3d8c58df76a6a72cea32bb4f2f0b0c4c5044755604d33f319bc9351544bec179ebea839a85474937075d863795e3b15d26e2691c00000000000000000000000000000000000000000000000000000000000000";
-    /// @dev Derived from the name, so deployments the shared setup adds do not move it.
-    address constant KIPSELI_EXECUTOR =
-        address(uint160(uint256(keccak256("tycho.test.KipseliExecutor"))));
-
     uint24 constant SIXTY_PERCENT = uint24(uint256(0xffffff) * 60 / 100);
     uint256 constant WETH_IN = 1e16;
     uint256 constant USDC_IN = 35e6;
@@ -195,21 +202,15 @@ contract TychoRouterForKipseliTest is TychoRouterTestSetup {
 
     function setUp() public override {
         super.setUp();
-        // The executor gets the router the Base deployment gets. The key has a `:`, so the
-        // path quotes it rather than going through `executorDeploymentArgs`.
-        address router = vm.parseJsonAddressArray(
-            vm.readFile("../config/executor_deployments.json"),
-            "$.base['pamm:kipseli'].args"
-        )[0];
+        // The executor gets the router the Base deployment gets.
         assertEq(
-            router, KIPSELI_ROUTER, "deployment config names another router"
+            vm.parseJsonAddressArray(
+                vm.readFile("../config/executor_deployments.json"),
+                "$.base['pamm:kipseli'].args"
+            )[0],
+            KIPSELI_ROUTER,
+            "deployment config names another router"
         );
-        deployExecutorAt(
-            "KipseliExecutor.sol:KipseliExecutor",
-            abi.encode(router),
-            KIPSELI_EXECUTOR
-        );
-
         _copyKipseliWhitelist(KIPSELI_VERIFIER, 3, PROD_ROUTER, tychoRouterAddr);
         _copyKipseliWhitelist(
             KIPSELI_VERIFIER,
@@ -309,7 +310,7 @@ contract TychoRouterForKipseliTest is TychoRouterTestSetup {
             1,
             BOB,
             noClientFee(),
-            encodeSingleSwap(KIPSELI_EXECUTOR, swapData)
+            encodeSingleSwap(_kipseliExecutor, swapData)
         );
         vm.stopPrank();
         _assertSettled(tokenIn, tokenOut, amountOut, expectedOut, beforeBalance);
@@ -335,8 +336,8 @@ contract TychoRouterForKipseliTest is TychoRouterTestSetup {
     ///      Kipseli Router paid to the TychoRouter.
     function testSequentialSwapNonFirstHop() public {
         bytes[] memory swaps = new bytes[](2);
-        swaps[0] = encodeSequentialSwap(KIPSELI_EXECUTOR, _wethUsdcSwapData());
-        swaps[1] = encodeSequentialSwap(KIPSELI_EXECUTOR, _usdcCbbtcSwapData());
+        swaps[0] = encodeSequentialSwap(_kipseliExecutor, _wethUsdcSwapData());
+        swaps[1] = encodeSequentialSwap(_kipseliExecutor, _usdcCbbtcSwapData());
         deal(BASE_WETH, BOB, WETH_IN);
         uint256 beforeBalance = IERC20(BASE_cbBTC).balanceOf(BOB);
         vm.startPrank(BOB);
@@ -364,13 +365,13 @@ contract TychoRouterForKipseliTest is TychoRouterTestSetup {
     function testSplitSwap() public {
         bytes[] memory swaps = new bytes[](2);
         swaps[0] = encodeSplitSwap(
-            0, 1, SIXTY_PERCENT, KIPSELI_EXECUTOR, _wethUsdcSwapData()
+            0, 1, SIXTY_PERCENT, _kipseliExecutor, _wethUsdcSwapData()
         );
         swaps[1] = encodeSplitSwap(
             0,
             1,
             0,
-            address(usv3Executor),
+            _uniswapV3Executor,
             encodeUniswapV3Swap(BASE_WETH, BASE_USDC, WETH_USDC_USV3, true)
         );
         deal(BASE_WETH, ALICE, WETH_IN);
@@ -403,8 +404,8 @@ contract TychoRouterForKipseliTest is TychoRouterTestSetup {
     function testReusedQuoteReverts() public {
         bytes memory data = _wethUsdcSwapData();
         bytes[] memory swaps = new bytes[](2);
-        swaps[0] = encodeSplitSwap(0, 1, SIXTY_PERCENT, KIPSELI_EXECUTOR, data);
-        swaps[1] = encodeSplitSwap(0, 1, 0, KIPSELI_EXECUTOR, data);
+        swaps[0] = encodeSplitSwap(0, 1, SIXTY_PERCENT, _kipseliExecutor, data);
+        swaps[1] = encodeSplitSwap(0, 1, 0, _kipseliExecutor, data);
         deal(BASE_WETH, ALICE, WETH_IN);
         vm.startPrank(ALICE);
         IERC20(BASE_WETH).approve(tychoRouterAddr, WETH_IN);
@@ -427,7 +428,7 @@ contract TychoRouterForKipseliTest is TychoRouterTestSetup {
     ///      receiver's vault credit.
     function testSingleSwapWithClientFee() public {
         bytes memory swapData =
-            encodeSingleSwap(KIPSELI_EXECUTOR, _wethUsdcSwapData());
+            encodeSingleSwap(_kipseliExecutor, _wethUsdcSwapData());
         uint32 clientFeeBps = 1_000_000; // 1%
         uint256 expected = WETH_USDC_OUT;
         ClientFeeParams memory clientFee = makeClientFeeParams(
@@ -463,7 +464,7 @@ contract TychoRouterForKipseliTest is TychoRouterTestSetup {
     /// @dev The route's minAmountOut binds: a minimum above what Kipseli pays reverts.
     function testMinAmountOutBinds() public {
         bytes memory swapData =
-            encodeSingleSwap(KIPSELI_EXECUTOR, _wethUsdcSwapData());
+            encodeSingleSwap(_kipseliExecutor, _wethUsdcSwapData());
         deal(BASE_WETH, ALICE, WETH_IN);
         vm.startPrank(ALICE);
         IERC20(BASE_WETH).approve(tychoRouterAddr, WETH_IN);
