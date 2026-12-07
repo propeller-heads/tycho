@@ -111,6 +111,7 @@ async function verifyOnEtherscanApi({network, address, contractFqn, constructorA
         },
         body,
     });
+    const submitted = await res.json();
     if (submitted.status !== "1") {
         if (/already verified/i.test(submitted.result)) {
             console.log(`Already verified: ${config.browserUrl}address/${address}?tab=contract`);
