@@ -42,7 +42,7 @@ tycho-execution        = { path = "crates/tycho-execution",        version = "0.
 
 # --- Serialization/Deserialization ---
 serde = { version = "1.0.204", features = ["rc", "derive"] }
-serde_json = "1.0.120"
+serde_json = "1.0.157"
 serde_with = "3.16.1"
 toml = "0.8"
 typetag = "0.2.21"
