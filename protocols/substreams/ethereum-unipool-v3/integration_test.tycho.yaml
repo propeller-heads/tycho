@@ -1,0 +1,28 @@
+harness: strict
+substreams_yaml_path: ./ethereum-unipool-v3.yaml
+protocol_system: "unipool_v3"
+protocol_type_names:
+  - "unipool_v3_pair"
+module_name: "map_protocol_changes"
+# Native simulation reads no contract storage, so no account is snapshotted (and the suite needs
+# no debug_storageRangeAt).
+initialized_accounts:
+# A pair holds its own tokens.
+balance_lens: ComponentIdBalances
+limits:
+  kind: under_cap
+  reason: "a pair's acceptance is not monotone in the input near its largest one, so get_limits stops at an accepted input whose successor is accepted too when one lies within 256 inputs under the edge its bisection finds, and at that edge otherwise: EV/WETH selling EV at Arbitrum block 529476092 accepts 29820195981163480216147, refuses the next three inputs and accepts the two after them (eth_call of swapWithHint; UniPoolPairExcessiveSpread); gives up less than 0.01% of the largest accepted input on every state measured"
+tests:
+  # USDC/USDT from its creation to its transaction at block 26553131 (4 December 2026): created
+  # paused, unpaused, ten swaps in both directions, two of them filling orders that flip to the
+  # other side, a limit order, a supply, two mints, a deposit into 16 cells and settings changed.
+  - name: test_usdc_usdt_history
+    start_block: 26527061
+    stop_block: 26553140
+    expected_components:
+      - id: "0x61e35fabdd47d136d8684aa7886c435979c5a5f9"
+        tokens:
+          - "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48" # USDC
+          - "0xdac17f958d2ee523a2206206994597c13d831ec7" # USDT
+        static_attributes:
+        creation_tx: "0xb9f03053ed1655e0ec5a67598c315a9ebedd6c241a3538ad240bcaa72021dc6d"

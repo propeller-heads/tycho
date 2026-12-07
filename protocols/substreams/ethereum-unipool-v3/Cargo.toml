@@ -1,0 +1,30 @@
+[package]
+name = "ethereum-unipool-v3"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "ethereum_unipool_v3"
+crate-type = ["cdylib"]
+
+[dependencies]
+anyhow = "1.0.75"
+ethabi = "18.0.0"
+hex = "0.4.3"
+hex-literal = "0.4.1"
+prost = "0.11"
+substreams = "0.5.22"
+substreams-ethereum = "0.9.9"
+tiny-keccak = { version = "2", features = ["keccak"] }
+tycho-substreams = "0.8.2"
+
+[dev-dependencies]
+serde = { version = "1.0.204", features = ["derive"] }
+serde_json = "1.0.120"
+
+[target.wasm32-unknown-unknown.dependencies]
+getrandom = { version = "0.2", features = ["custom"] }
+
+[build-dependencies]
+anyhow = "1.0.75"
+substreams-ethereum = "0.9.9"
