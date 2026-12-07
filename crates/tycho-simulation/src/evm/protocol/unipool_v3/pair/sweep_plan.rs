@@ -107,6 +107,7 @@ impl Call<'_> {
         n_ticks: u64,
         p: Pass,
     ) -> Result<(u64, U256, U256, U256)> {
+        crate::evm::protocol::unipool_v3::gas::count(|work| &mut work.books);
         let mut ctx = ctx;
         let mut plan = open_plan(&mut ctx, ticks, start, n_ticks, &p)?;
         if plan.count == 0 {
@@ -274,6 +275,7 @@ impl Call<'_> {
         p: &Pass,
         k0: u64,
     ) -> Result<(u64, U256)> {
+        crate::evm::protocol::unipool_v3::gas::count(|work| &mut work.boundaries);
         if k0 > plan.good && k0 < plan.bad {
             self.probe_det(ctx, input_side, ticks, plan, p, k0, false)?;
         }

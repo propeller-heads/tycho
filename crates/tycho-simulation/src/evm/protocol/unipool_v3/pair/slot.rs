@@ -106,6 +106,8 @@ impl ExecBucket {
         custody_debit: U256,
         is_lent: bool,
     ) -> Result<()> {
+        crate::evm::protocol::unipool_v3::gas::filling(self, kept_proceeds, is_lent);
+        crate::evm::protocol::unipool_v3::gas::count(|work| &mut work.partials);
         assert_live(self.filled_yield_value)?;
         self.filled_yield_value =
             fixedpoint::zero_floor_sub(self.filled_yield_value, custody_debit);
@@ -119,6 +121,8 @@ impl ExecBucket {
     ///
     /// port of UniPoolPairSlot._writeFreshCustody (UniPoolPairSlot.sol:182).
     pub(super) fn write_fresh_custody(&mut self, custody_debit: U256) -> Result<()> {
+        crate::evm::protocol::unipool_v3::gas::fresh_custody(self, custody_debit);
+        crate::evm::protocol::unipool_v3::gas::count(|work| &mut work.partials);
         assert_live(self.filled_yield_value)?;
         self.filled_yield_value = fixedpoint::zero_floor_sub(self.pot_norm, custody_debit);
         Ok(())
@@ -128,6 +132,7 @@ impl ExecBucket {
     ///
     /// port of UniPoolPairSlot._joinPot (UniPoolPairSlot.sol:295).
     pub(super) fn join_pot(&mut self, custody: U256) -> Result<()> {
+        crate::evm::protocol::unipool_v3::gas::count(|work| &mut work.joins);
         assert_live(self.filled_yield_value)?;
         self.filled_yield_value = fixedpoint::add(self.filled_yield_value, custody)?;
         Ok(())
@@ -176,6 +181,7 @@ pub(super) fn close(
     custody_debit: U256,
     is_lent: bool,
 ) -> Result<()> {
+    crate::evm::protocol::unipool_v3::gas::count(|work| &mut work.closes);
     assert_live(bucket.filled_yield_value)?;
     let pot = fixedpoint::add(bucket.output_owed, kept_proceeds)?;
     // acc = accBefore + _advance(bucket, keptProceeds, isLent)
@@ -204,6 +210,7 @@ pub(super) fn drain(
     custody_debit: U256,
     fresh: bool,
 ) -> Result<()> {
+    crate::evm::protocol::unipool_v3::gas::count(|work| &mut work.drains);
     assert_live(bucket.filled_yield_value)?;
     let custody = if fresh { bucket.pot_norm } else { bucket.filled_yield_value };
     let residue = fixedpoint::zero_floor_sub(custody, custody_debit);

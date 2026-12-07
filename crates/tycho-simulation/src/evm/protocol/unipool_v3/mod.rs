@@ -3,4 +3,5 @@
 //!
 //! A quote is the pair's whole swap (`pair`, its Solidity ported line by line) on the storage the
 //! package indexes, at the block it executes in.
+mod gas;
 mod pair;

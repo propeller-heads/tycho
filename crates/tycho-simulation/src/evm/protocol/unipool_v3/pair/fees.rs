@@ -55,6 +55,7 @@ fn total_swap_fee_pips(
 ///
 /// port of UniPoolPairFees._lpFeePips (UniPoolPairFees.sol:478).
 fn lp_fee_pips(c: &curve::State, i: usize, amount_in: U256, fees: &FeeParams) -> Result<U256> {
+    crate::evm::protocol::unipool_v3::gas::dynamic_fee(fees.swap_fee_gamma);
     if fees.swap_fee_gamma == 0 {
         return Ok(word(fees.lp_swap_fee_pips));
     }

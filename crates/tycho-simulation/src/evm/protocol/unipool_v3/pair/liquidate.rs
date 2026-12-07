@@ -403,6 +403,10 @@ impl Call<'_> {
         result: &mut LiquidationResult,
         state: &UpdatedState,
     ) -> Result<(Priceability, i32, i32)> {
+        crate::evm::protocol::unipool_v3::gas::loan_sides(
+            self.has_loans(Side::Token0),
+            self.has_loans(Side::Token1),
+        );
         result.reserve0 = self.token(Side::Token0).pricing_reserve;
         result.reserve1 = self.token(Side::Token1).pricing_reserve;
         let loans0 = self.has_loans(Side::Token0);
@@ -1076,6 +1080,7 @@ impl Call<'_> {
         tick: i32,
         effects: &mut LiquidationEffects,
     ) -> Result<bool> {
+        crate::evm::protocol::unipool_v3::gas::count(|work| &mut work.loan_ticks);
         let loan = self.s.loans_mut(side).tick_mut(tick);
         // ONE storage->memory copy of the closing tick
         let td = loan.data;

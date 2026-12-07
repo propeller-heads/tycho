@@ -409,6 +409,8 @@ impl Call<'_> {
     ///
     /// port of UniPoolPairPriceEma._cachedSpotSolve (UniPoolPairPriceEma.sol:1148).
     fn cached_spot_solve(&self, key: &SpotKey) -> (bool, Priceability, U256, U256) {
+        crate::evm::protocol::unipool_v3::gas::spot_miss(self.s.tx.spot_cache.as_ref(), key);
+        crate::evm::protocol::unipool_v3::gas::count(|work| &mut work.spot_lookups);
         // an empty cache holds the zero key, which no keccak256 of a preimage equals
         match &self.s.tx.spot_cache {
             Some(sc) if sc.key == *key => (true, sc.status, sc.d, sc.live_spot_wad),

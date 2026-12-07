@@ -529,6 +529,7 @@ fn falsi(w: &FastSolve) -> Result<U256> {
 ///
 /// port of UniPoolPairEffectiveState._fastPoint (UniPoolPairEffectiveState.sol:552).
 fn fast_point(c: &FastCtx, u: U256) -> Result<FastPt> {
+    crate::evm::protocol::unipool_v3::gas::count(|work| &mut work.target_points);
     let r = FastPt::default();
     if u.is_zero() || u > c.d_sq4 {
         return Ok(r);

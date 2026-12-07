@@ -309,6 +309,7 @@ impl Call<'_> {
         ctx: &mut Ctx,
         p: &mut Pass,
     ) -> Result<bool> {
+        crate::evm::protocol::unipool_v3::gas::count(|work| &mut work.budgets);
         let receivable_room;
         (
             p.dead_budget,
@@ -412,6 +413,7 @@ impl Call<'_> {
         n_ticks: u64,
         p: &mut Pass,
     ) -> Result<()> {
+        crate::evm::protocol::unipool_v3::gas::collected(n_ticks);
         // STALE prefix (B at-or-past spot0 against the direction, inclusive): stale fills never
         // touch p.curve
         let mut k = 0;
@@ -577,6 +579,7 @@ impl Call<'_> {
         b: U256,
         p: &mut Pass,
     ) -> Result<()> {
+        crate::evm::protocol::unipool_v3::gas::count(|work| &mut work.order_ticks);
         let resting_dead = self.fill_sub_bucket(ctx, input_side, tick, b, p, false)?;
         let resting_lent = self.fill_sub_bucket(ctx, input_side, tick, b, p, true)?;
         // un-set the shared bitmap bit only once BOTH sub-buckets are empty
@@ -700,6 +703,8 @@ impl Call<'_> {
         tick: i32,
         is_lent: bool,
     ) -> Result<()> {
+        crate::evm::protocol::unipool_v3::gas::claiming(self.s, ctx.is_token0_out, o);
+        crate::evm::protocol::unipool_v3::gas::lent_leg(is_lent, o);
         if o.filled_input.is_zero() && o.maker_output.is_zero() {
             return Ok(());
         }
@@ -794,6 +799,7 @@ impl Call<'_> {
         grid: TickGrid,
         ticks: &mut Vec<i32>,
     ) -> u64 {
+        crate::evm::protocol::unipool_v3::gas::walk(self.s.pair.max_fill_ticks);
         let populated = self
             .s
             .exec(side)
