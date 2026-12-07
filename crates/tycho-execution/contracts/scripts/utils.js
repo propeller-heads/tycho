@@ -111,7 +111,6 @@ async function verifyOnEtherscanApi({network, address, contractFqn, constructorA
         },
         body,
     });
-    const submitted = await res.json();
     if (submitted.status !== "1") {
         if (/already verified/i.test(submitted.result)) {
             console.log(`Already verified: ${config.browserUrl}address/${address}?tab=contract`);
@@ -171,6 +170,21 @@ async function verifyOnExplorer({network, address, contractFqn, constructorArgs}
 
 const SOURCIFY_API = "https://sourcify.dev/server";
 
+// Sourcify answers errors such as `already_verified` (409) with a JSON body,
+// so the status alone does not decide. A body that is not JSON, such as a
+// proxy's 429 or 502 page, is reported with its status.
+async function fetchSourcifyJson(url, options) {
+    const res = await fetch(url, options);
+    const text = await res.text();
+    try {
+        return JSON.parse(text);
+    } catch {
+        throw new Error(
+            `Sourcify answered ${url} with HTTP ${res.status}: ${text.slice(0, 200)}`
+        );
+    }
+}
+
 /**
  * Verify on Sourcify with the artifact's own build-info, then wait for the
  * result. Some integrators route only through contracts whose source Sourcify
@@ -195,7 +209,7 @@ async function verifyOnSourcify({address, contractFqn, creationTxHash}) {
         contractsDir,
         contractFqn
     );
-    const res = await fetch(`${SOURCIFY_API}/v2/verify/${chainId}/${address}`, {
+    const submitted = await fetchSourcifyJson(`${SOURCIFY_API}/v2/verify/${chainId}/${address}`, {
         method: "POST",
         headers: {"content-type": "application/json"},
         body: JSON.stringify({
@@ -205,7 +219,6 @@ async function verifyOnSourcify({address, contractFqn, creationTxHash}) {
             ...(creationTxHash && {creationTransactionHash: creationTxHash}),
         }),
     });
-    const submitted = await res.json();
     if (!submitted.verificationId) {
         // An exact match answers the submission at once, without a job.
         if (submitted.customCode === "already_verified") {
@@ -220,7 +233,7 @@ async function verifyOnSourcify({address, contractFqn, creationTxHash}) {
     const jobUrl = `${SOURCIFY_API}/v2/verify/${submitted.verificationId}`;
     for (let attempt = 0; attempt < 60; attempt++) {
         await new Promise(resolve => setTimeout(resolve, 5000));
-        const job = await (await fetch(jobUrl)).json();
+        const job = await fetchSourcifyJson(jobUrl);
         if (!job.isJobCompleted) {
             continue;
         }

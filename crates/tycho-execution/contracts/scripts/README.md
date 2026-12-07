@@ -43,8 +43,18 @@ Every deploy script also verifies on [Sourcify](https://sourcify.dev) (no API ke
 integrators route only through contracts Sourcify holds, including the fallback routers an executor
 calls. It submits the contract's Hardhat build-info with the creation transaction, which gives an
 exact match. A re-run that skips the deployment has no creation transaction to send: Sourcify then
-looks for it, and without it matches the runtime bytecode only. Pass the creation transaction to
-`verifyOnSourcify` in `scripts/utils.js` to upgrade such a match.
+looks for it, and without it matches the runtime bytecode only. To upgrade such a match, pass the
+creation transaction from a Hardhat console:
+
+```
+npx hardhat console --network NETWORK
+> const {verifyOnSourcify} = require("./scripts/utils")
+> await verifyOnSourcify({
+    address: "<address>",
+    contractFqn: "src/X.sol:X",
+    creationTxHash: "<tx-hash>",
+  })
+```
 
 ## Deploy Tycho Router
 
