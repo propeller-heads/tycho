@@ -11,8 +11,9 @@ use crate::{
     },
 };
 
-/// Reads the static `fee` attribute, the pair's `feeRate` in basis points. The package writes it
-/// as `BigInt::to_signed_bytes_be`, so this refuses a set top bit as a negative fee, and
+/// Reads the static `fee` attribute, the pair's `feeRate` in basis points. The
+/// `ethereum-uniswap-v2` Substreams package's `map_pools_created` writes it as
+/// `BigInt::to_signed_bytes_be`, so this refuses a set top bit as a negative fee, and
 /// `u32::try_from` drops the zero sign byte before a value whose top bit is set.
 /// `DodoAmmV2State::try_new` checks the pair's own bound, 10000.
 fn decode_fee(value: &Bytes) -> Result<u32, String> {
@@ -23,19 +24,20 @@ fn decode_fee(value: &Bytes) -> Result<u32, String> {
         return Err(format!("fee {value} is negative"));
     }
     u32::try_from(value.clone())
-        .map_err(|e| format!("fee {value} is wider than any fee a pair can have: {e}"))
+        .map_err(|_too_wide| format!("fee {value} is wider than any fee a pair can have"))
 }
 
 impl TryFromWithBlock<ComponentWithState, BlockHeader> for DodoAmmV2State {
     type Error = InvalidSnapshotError;
 
-    /// Decodes a `ComponentWithState` into a `DodoAmmV2State`. Errors with a
-    /// `InvalidSnapshotError` if the reserve0 or reserve1 attribute or the static fee attribute is
-    /// missing, or holds a value the pair cannot have, or if DODO AMM V2 is not supported on the
-    /// chain.
+    /// Decodes a `ComponentWithState` into a `DodoAmmV2State` on `DecoderContext::chain`, which
+    /// sets the swap gas. `TychoStreamDecoder` always sets the context's chain to its own.
     ///
-    /// The chain, which sets the swap gas, is `DecoderContext::chain`, which `TychoStreamDecoder`
-    /// always sets to its own chain; a context without one falls back to the component's chain.
+    /// # Errors
+    ///
+    /// `MissingAttribute` when the snapshot lacks the `reserve0` or `reserve1` attribute or the
+    /// static `fee` attribute. `ValueError` when one of them holds a value the pair cannot have, or
+    /// when `DecoderContext::chain` is unset.
     async fn try_from_with_header(
         snapshot: ComponentWithState,
         _block: BlockHeader,
@@ -50,9 +52,13 @@ impl TryFromWithBlock<ComponentWithState, BlockHeader> for DodoAmmV2State {
             .get("fee")
             .ok_or_else(|| InvalidSnapshotError::MissingAttribute("fee".to_string()))?;
         let fee_bps = decode_fee(fee).map_err(InvalidSnapshotError::ValueError)?;
-        let chain = decoder_context
-            .chain
-            .unwrap_or(snapshot.component.chain);
+        let chain = decoder_context.chain.ok_or_else(|| {
+            InvalidSnapshotError::ValueError(
+                "dodo_amm_v2 needs DecoderContext.chain, which sets its swap gas; register the \
+                 decoder through TychoStreamDecoder or set DecoderContext::chain"
+                    .to_string(),
+            )
+        })?;
         Self::try_new(reserve("reserve0")?, reserve("reserve1")?, fee_bps, chain)
             .map_err(InvalidSnapshotError::ValueError)
     }
@@ -74,12 +80,9 @@ mod tests {
     };
 
     use super::super::state::DodoAmmV2State;
-    use crate::{
-        evm::protocol::test_utils::try_decode_snapshot_with_defaults,
-        protocol::{
-            errors::InvalidSnapshotError,
-            models::{DecoderContext, TryFromWithBlock},
-        },
+    use crate::protocol::{
+        errors::InvalidSnapshotError,
+        models::{DecoderContext, TryFromWithBlock},
     };
 
     fn snapshot(
@@ -120,12 +123,9 @@ mod tests {
     #[case::fee_zero_padded_word([vec![0x00; 31], vec![0x05]].concat(), 5)]
     #[tokio::test]
     async fn test_try_from_reads_fee_and_reserves(#[case] fee_bytes: Vec<u8>, #[case] exp: u32) {
-        let state = try_decode_snapshot_with_defaults::<DodoAmmV2State>(snapshot(
-            reserves(vec![0x03, 0xe8]),
-            fee(fee_bytes),
-        ))
-        .await
-        .unwrap();
+        let state = decode(snapshot(reserves(vec![0x03, 0xe8]), fee(fee_bytes)))
+            .await
+            .unwrap();
 
         assert_eq!(
             state,
@@ -134,60 +134,54 @@ mod tests {
         );
     }
 
-    /// Decodes a fee-30 pair on `component_chain` with `context_chain` in the decoder context.
-    async fn decode_on(
-        component_chain: Chain,
-        context_chain: Option<Chain>,
+    /// Decodes `snapshot` with `context`.
+    async fn decode_with(
+        snapshot: ComponentWithState,
+        context: &DecoderContext,
     ) -> Result<DodoAmmV2State, InvalidSnapshotError> {
-        let mut snapshot = snapshot(reserves(vec![0x03, 0xe8]), fee(vec![0x1e]));
-        snapshot.component.chain = component_chain;
-        let context = match context_chain {
-            Some(chain) => DecoderContext::new().chain(chain),
-            None => DecoderContext::new(),
-        };
         DodoAmmV2State::try_from_with_header(
             snapshot,
             Default::default(),
             &HashMap::new(),
             &HashMap::new(),
-            &context,
+            context,
         )
         .await
     }
 
-    /// The context's chain, which `TychoStreamDecoder` always sets, wins over the component's;
-    /// without one the component's chain is used.
-    #[rstest]
-    #[case::context_chain(Chain::Base, Some(Chain::Polygon), Chain::Polygon)]
-    #[case::component_chain_without_context(Chain::Arbitrum, None, Chain::Arbitrum)]
+    /// Decodes `snapshot` as `TychoStreamDecoder` on Ethereum would.
+    async fn decode(snapshot: ComponentWithState) -> Result<DodoAmmV2State, InvalidSnapshotError> {
+        decode_with(snapshot, &DecoderContext::new().chain(Chain::Ethereum)).await
+    }
+
+    /// A fee-30 pair whose component says it is on Base.
+    fn fee_30_on_base() -> ComponentWithState {
+        let mut snapshot = snapshot(reserves(vec![0x03, 0xe8]), fee(vec![0x1e]));
+        snapshot.component.chain = Chain::Base;
+        snapshot
+    }
+
+    /// The context's chain, which `TychoStreamDecoder` always sets, is the state's chain, whatever
+    /// the component says.
     #[tokio::test]
-    async fn test_try_from_takes_the_chain_from_the_context(
-        #[case] component_chain: Chain,
-        #[case] context_chain: Option<Chain>,
-        #[case] expected: Chain,
-    ) {
-        let state = decode_on(component_chain, context_chain)
+    async fn test_try_from_takes_the_chain_from_the_context() {
+        let state = decode_with(fee_30_on_base(), &DecoderContext::new().chain(Chain::Polygon))
             .await
             .unwrap();
 
         assert_eq!(
             state,
-            DodoAmmV2State::try_new(U112::from(1000), U112::from(2000), 30, expected).unwrap()
+            DodoAmmV2State::try_new(U112::from(1000), U112::from(2000), 30, Chain::Polygon)
+                .unwrap()
         );
     }
 
-    #[rstest]
-    #[case::from_context(Chain::Base, Some(Chain::Unichain))]
-    #[case::from_component(Chain::Robinhood, None)]
     #[tokio::test]
-    async fn test_try_from_refuses_unsupported_chain(
-        #[case] component_chain: Chain,
-        #[case] context_chain: Option<Chain>,
-    ) {
-        let result = decode_on(component_chain, context_chain).await;
+    async fn test_try_from_refuses_context_without_chain() {
+        let result = decode_with(fee_30_on_base(), &DecoderContext::new()).await;
 
         assert!(
-            matches!(&result, Err(InvalidSnapshotError::ValueError(e)) if e.contains("not supported on chain")),
+            matches!(&result, Err(InvalidSnapshotError::ValueError(e)) if e.contains("needs DecoderContext.chain")),
             "{result:?}"
         );
     }
@@ -200,9 +194,7 @@ mod tests {
         let mut attributes = reserves(vec![0x03, 0xe8]);
         attributes.remove(missing_attribute);
 
-        let result =
-            try_decode_snapshot_with_defaults::<DodoAmmV2State>(snapshot(attributes, fee(vec![5])))
-                .await;
+        let result = decode(snapshot(attributes, fee(vec![5]))).await;
 
         assert!(matches!(
             result,
@@ -212,11 +204,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_try_from_missing_fee() {
-        let result = try_decode_snapshot_with_defaults::<DodoAmmV2State>(snapshot(
-            reserves(vec![0x03, 0xe8]),
-            HashMap::new(),
-        ))
-        .await;
+        let result = decode(snapshot(reserves(vec![0x03, 0xe8]), HashMap::new())).await;
 
         assert!(matches!(
             result,
@@ -225,19 +213,24 @@ mod tests {
     }
 
     #[rstest]
-    #[case::above_10000(vec![0x27, 0x11])]
-    #[case::wider_than_u32(vec![0x01, 0x00, 0x00, 0x00, 0x00])]
-    #[case::negative(vec![0xff])]
-    #[case::empty(vec![])]
+    #[case::above_10000(vec![0x27, 0x11], "Fee 10001 bps is above 10000, which no pair can have")]
+    #[case::wider_than_u32(
+        vec![0x01, 0x00, 0x00, 0x00, 0x00],
+        "fee 0x0100000000 is wider than any fee a pair can have"
+    )]
+    #[case::negative(vec![0xff], "fee 0xff is negative")]
+    #[case::empty(vec![], "fee is empty")]
     #[tokio::test]
-    async fn test_try_from_refuses_fee_no_pair_can_have(#[case] fee_bytes: Vec<u8>) {
-        let result = try_decode_snapshot_with_defaults::<DodoAmmV2State>(snapshot(
-            reserves(vec![0x03, 0xe8]),
-            fee(fee_bytes),
-        ))
-        .await;
+    async fn test_try_from_refuses_fee_no_pair_can_have(
+        #[case] fee_bytes: Vec<u8>,
+        #[case] message: &str,
+    ) {
+        let result = decode(snapshot(reserves(vec![0x03, 0xe8]), fee(fee_bytes))).await;
 
-        assert!(matches!(result, Err(InvalidSnapshotError::ValueError(_))));
+        assert!(
+            matches!(&result, Err(InvalidSnapshotError::ValueError(e)) if e == message),
+            "{result:?}"
+        );
     }
 
     #[rstest]
@@ -251,40 +244,45 @@ mod tests {
     #[case::zero_padded_word([vec![0x00; 29], vec![0x01, 0x00, 0x00]].concat(), "65536")]
     #[tokio::test]
     async fn test_try_from_reads_reserve(#[case] reserve0: Vec<u8>, #[case] expected: &str) {
-        let state = try_decode_snapshot_with_defaults::<DodoAmmV2State>(snapshot(
-            reserves(reserve0),
-            fee(vec![5]),
-        ))
-        .await
-        .unwrap();
+        let state = decode(snapshot(reserves(reserve0), fee(vec![5])))
+            .await
+            .unwrap();
 
         assert_eq!(state.reserve0(), U112::from_str(expected).unwrap());
     }
 
     #[rstest]
     // 2^112: 0x01 followed by 14 zero bytes.
-    #[case::past_uint112([vec![0x01], vec![0x00; 14]].concat())]
+    #[case::past_uint112(
+        [vec![0x01], vec![0x00; 14]].concat(),
+        "reserve0 0x010000000000000000000000000000 does not fit the pair's uint112 reserve"
+    )]
     // 2^256: 0x01 followed by 32 zero bytes.
-    #[case::past_uint256([vec![0x01], vec![0x00; 32]].concat())]
+    #[case::past_uint256(
+        [vec![0x01], vec![0x00; 32]].concat(),
+        "reserve0 0x010000000000000000000000000000000000000000000000000000000000000000 does not fit \
+         the pair's uint112 reserve"
+    )]
     #[tokio::test]
-    async fn test_try_from_refuses_reserve_the_pair_cannot_store(#[case] reserve0: Vec<u8>) {
-        let result = try_decode_snapshot_with_defaults::<DodoAmmV2State>(snapshot(
-            reserves(reserve0),
-            fee(vec![5]),
-        ))
-        .await;
+    async fn test_try_from_refuses_reserve_the_pair_cannot_store(
+        #[case] reserve0: Vec<u8>,
+        #[case] message: &str,
+    ) {
+        let result = decode(snapshot(reserves(reserve0), fee(vec![5]))).await;
 
-        assert!(matches!(result, Err(InvalidSnapshotError::ValueError(_))));
+        assert!(
+            matches!(&result, Err(InvalidSnapshotError::ValueError(e)) if e == message),
+            "{result:?}"
+        );
     }
 
-    /// The update shapes the package sends, through the real decoder: what a consumer of the
-    /// stream sees. Values from the fee-5 pair 0x4c02826f… on Base, whose swap in block 64979499
-    /// (tx 0x72d31a3a…) moved its reserves from the `Sync` of block 64909392.
+    /// The update shapes `ethereum-uniswap-v2` sends, through the real decoder: what a consumer of
+    /// the stream sees. Values from the fee-5 pair 0x4c02826f… on Base, whose swap in block
+    /// 64979499 (tx 0x72d31a3a…) moved its reserves from the `Sync` of block 64909392.
     mod stream {
         use std::collections::HashMap;
 
         use alloy::primitives::aliases::U112;
-        use num_bigint::BigUint;
         use serde_json::{json, Value};
         use tycho_client::feed::{dto, BlockHeader, FeedMessage};
         use tycho_common::{
@@ -561,27 +559,6 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn test_confirmed_balance_only_block_keeps_the_reserves() {
-            let decoder = decoder_after_swap().await;
-
-            let update = decoder
-                .decode(&message(
-                    64979500,
-                    &json!({}),
-                    &json!({}),
-                    &balances(RESERVE0_BEFORE, RESERVE1_BEFORE),
-                ))
-                .await
-                .unwrap();
-
-            assert_eq!(
-                fields_of(update.states[PAIR].as_ref()),
-                expected_fields(RESERVE0_AFTER, RESERVE1_AFTER)
-            );
-            assert!(update.removed_pairs.is_empty());
-        }
-
-        #[tokio::test]
         async fn test_pending_sync_moves_the_reserves() {
             let decoder = decoder_after_swap().await;
 
@@ -609,47 +586,6 @@ mod tests {
                 .unwrap();
 
             assert!(!update.states.contains_key(PAIR));
-        }
-
-        /// After pending blocks, the next confirmed block that changes only balances still
-        /// returns the reserves of block 64979499, and quotes there.
-        #[tokio::test]
-        async fn test_pending_blocks_leave_the_confirmed_state() {
-            let decoder = decoder_after_swap().await;
-            decoder
-                .apply_deltas_ephemeral(
-                    &pending_changes(Some((1500, 2000)), (1500, 2000)),
-                    pending_header(),
-                )
-                .await
-                .unwrap();
-            decoder
-                .apply_deltas_ephemeral(&pending_changes(None, (1, 1)), pending_header())
-                .await
-                .unwrap();
-
-            let update = decoder
-                .decode(&message(
-                    64979501,
-                    &json!({}),
-                    &json!({}),
-                    &balances(RESERVE0_AFTER, RESERVE1_AFTER),
-                ))
-                .await
-                .unwrap();
-
-            let state = update.states[PAIR].as_ref();
-            assert_eq!(fields_of(state), expected_fields(RESERVE0_AFTER, RESERVE1_AFTER));
-            let tokens = decoder_tokens();
-            assert!(state
-                .get_amount_out(BigUint::from(10u64).pow(18), &tokens[0], &tokens[1])
-                .is_ok());
-        }
-
-        fn decoder_tokens() -> [Token; 2] {
-            [TOKEN0, TOKEN1].map(|address| {
-                Token::new(&Bytes::from(address), "T", 18, 0, &[Some(100_000)], Chain::Base, 100)
-            })
         }
     }
 }

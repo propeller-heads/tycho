@@ -30,8 +30,11 @@ for any protocol indexed by Tycho.
     `aerodrome_slipstreams/` also serves Robinhood `up_v3` and AERO v1.1 `aero_cl` pools; for
     `aero_cl` the fee comes from the pool's swap hook (`utils/slipstreams/aero_hook_fee.rs`)
     instead of a dynamic fee module.
-    `cpmm.rs` / `clmm.rs` / `safe_math.rs` / `u256_num.rs` / `utils.rs` are shared math helpers,
-    not protocols. Uniswap V4 hook handlers register per `(Chain, hook address)` in
+    `cpmm/` / `clmm.rs` / `safe_math.rs` / `u256_num.rs` / `utils/` are shared math helpers,
+    not protocols. `cpmm/u112_pair.rs` holds the reserve decoding and the delta, swap, limit
+    and price-target logic that the states of pairs with `uint112` reserves share, behind the
+    `U112PairState` trait.
+    Uniswap V4 hook handlers register per `(Chain, hook address)` in
     `uniswap_v4/hooks/hook_handler_creator.rs`; the generic VM fallback covers only Ethereum and
     Unichain, Pons V2 is the native handler for Robinhood, PancakeSwap Infinity's
     `CLAlphaHook` (`pancakeswap_clalpha/`) is the native handler on BSC, and Montra's

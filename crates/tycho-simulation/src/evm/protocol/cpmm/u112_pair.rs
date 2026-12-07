@@ -10,9 +10,10 @@ use num_bigint::BigUint;
 use num_traits::Zero;
 use ruint::UintTryFrom;
 use tycho_common::{
+    dto::ProtocolStateDelta,
     models::token::Token,
     simulation::{
-        errors::SimulationError,
+        errors::{SimulationError, TransitionError},
         protocol_sim::{
             GetAmountOutResult, PoolSwap, Price, ProtocolSim, QueryPoolSwapParams, SwapConstraint,
             U256Limbs,
@@ -31,9 +32,10 @@ use crate::{
     protocol::errors::InvalidSnapshotError,
 };
 
-/// Reads a reserve attribute, refusing one wider than the pair's `uint112`. The package writes
-/// it as `BigInt::to_signed_bytes_be`, which prefixes a zero sign byte to a reserve whose top
-/// bit is set, so leading zeros are skipped.
+/// Reads a reserve attribute, refusing one wider than the pair's `uint112`. The
+/// `ethereum-uniswap-v2` Substreams package's `map_pool_events` writes it as
+/// `BigInt::to_signed_bytes_be`, which prefixes a zero sign byte to a reserve whose top bit is set,
+/// so leading zeros are skipped.
 pub fn decode_reserve(name: &str, value: &Bytes) -> Result<U112, String> {
     let magnitude = &value[value
         .iter()
@@ -136,8 +138,8 @@ impl OrientedPair {
         // smaller amount buys any either.
         // FIXME: the pair checks its token balances against uint112, not its reserves, so tokens
         // sent to it without a `sync` take up part of this room. The state holds only the reserves
-        // (the package indexes `Sync` events), so with such an excess the limit is too high by it,
-        // and `get_amount_out` accepts amounts the pair refuses with `UniswapV2: OVERFLOW`.
+        // (`map_pool_events` indexes `Sync` events), so with such an excess the limit is too high
+        // by it, and `get_amount_out` accepts amounts the pair refuses with `UniswapV2: OVERFLOW`.
         let room = U112::MAX - reserve_in;
         if reserve_in.is_zero() || reserve_out.is_zero() || room.is_zero() {
             return Ok((BigUint::ZERO, BigUint::ZERO));
@@ -250,6 +252,29 @@ pub trait U112PairState: ProtocolSim + Clone + 'static {
     }
 }
 
+/// `ProtocolSim::delta_transition`: the reserves the delta carries. `map_pool_events` writes both
+/// on every `Sync`, and nothing else changes the pair's price, so any other attribute is ignored.
+///
+/// # Errors
+///
+/// `MissingAttribute` when the delta lacks either reserve, and `DecodeError` when one does not fit
+/// `uint112`.
+pub fn delta_transition<S: U112PairState>(
+    state: &mut S,
+    delta: &ProtocolStateDelta,
+) -> Result<(), TransitionError> {
+    let reserve = |name: &str| {
+        let value = delta
+            .updated_attributes
+            .get(name)
+            .ok_or_else(|| TransitionError::MissingAttribute(name.to_string()))?;
+        decode_reserve(name, value).map_err(TransitionError::DecodeError)
+    };
+    let (reserve0, reserve1) = (reserve("reserve0")?, reserve("reserve1")?);
+    state.set_reserves(reserve0, reserve1);
+    Ok(())
+}
+
 /// `ProtocolSim::get_amount_out`: the swap's output, and a copy of the state with the reserves
 /// after it. Token 0 has the lower address.
 ///
@@ -360,4 +385,220 @@ pub fn amounts<S: U112PairState>(state: &S, sell_token: &Bytes, buy_token: &Byte
     state
         .oriented(sell_token < buy_token)
         .smallest_amounts()
+}
+
+/// The two tokens of a pair the u112 pair states' tests trade: token 0 has the lower address.
+#[cfg(test)]
+pub mod test_tokens {
+    use std::str::FromStr;
+
+    use tycho_common::{
+        models::{token::Token, Chain},
+        Bytes,
+    };
+
+    pub fn token_0() -> Token {
+        Token::new(
+            &Bytes::from_str("0x0000000000000000000000000000000000000000").unwrap(),
+            "T0",
+            18,
+            0,
+            &[Some(10_000)],
+            Chain::Ethereum,
+            100,
+        )
+    }
+
+    pub fn token_1() -> Token {
+        Token::new(
+            &Bytes::from_str("0x0000000000000000000000000000000000000001").unwrap(),
+            "T1",
+            18,
+            0,
+            &[Some(10_000)],
+            Chain::Ethereum,
+            100,
+        )
+    }
+}
+
+/// The functions above, run on a `UniswapV2State`, whose fee is 30 bps.
+#[cfg(test)]
+mod tests {
+    use std::str::FromStr;
+
+    use num_traits::One;
+    use rstest::rstest;
+
+    use super::{
+        test_tokens::{token_0, token_1},
+        *,
+    };
+    use crate::evm::protocol::uniswap_v2::state::UniswapV2State;
+
+    fn pool_target_price(target: Price) -> QueryPoolSwapParams {
+        QueryPoolSwapParams::new(
+            token_0(),
+            token_1(),
+            SwapConstraint::PoolTargetPrice {
+                target,
+                tolerance: 0f64,
+                min_amount_in: None,
+                max_amount_in: None,
+            },
+        )
+    }
+
+    #[rstest]
+    // The smallest amount wider than uint112, which no reserve has room for.
+    #[case::two_pow_112(BigUint::one() << 112)]
+    #[case::two_pow_256(BigUint::one() << 256)]
+    fn test_get_amount_out_refuses_amount_wider_than_uint112(#[case] amount_in: BigUint) {
+        let state = UniswapV2State::new(U112::ZERO, U112::from(2000u32));
+
+        let res = get_amount_out(&state, &amount_in, &token_0(), &token_1());
+
+        assert!(matches!(res, Err(SimulationError::InvalidInput(..))));
+    }
+
+    #[test]
+    fn test_get_limits_is_zero_when_a_reserve_is_empty_or_full() {
+        let max = U112::from_str("5192296858534827628530496329220095").unwrap();
+        for (reserve0, reserve1) in [(U112::ZERO, U112::from(2000u32)), (max, U112::from(2000u32))]
+        {
+            let state = UniswapV2State::new(reserve0, reserve1);
+
+            let limits = get_limits(&state, &token_0().address, &token_1().address).unwrap();
+
+            assert_eq!(limits, (BigUint::ZERO, BigUint::ZERO), "{reserve0} / {reserve1}");
+        }
+    }
+
+    #[test]
+    fn test_get_limits_is_zero_when_no_amount_buys_output() {
+        // An output of reserve_out = 1 or more needs the whole reserve, and the pair pays less
+        // than its reserve, so nothing can be bought.
+        let state = UniswapV2State::new(U112::from(1000u32), U112::from(1u32));
+
+        let limits = get_limits(&state, &token_0().address, &token_1().address).unwrap();
+
+        assert_eq!(limits, (BigUint::ZERO, BigUint::ZERO));
+    }
+
+    #[test]
+    fn test_swap_to_price_below_spot() {
+        // Price: reserve1 / reserve0 = 1000000 / 2000000 = 0.5 token 1 per token 0. Selling token
+        // 0 lowers it, down to the target of 2 / 5 = 0.4.
+        let state = UniswapV2State::new(U112::from(2_000_000u32), U112::from(1_000_000u32));
+        let target_price = Price::new(BigUint::from(2u32), BigUint::from(5u32));
+
+        let pool_swap = query_pool_swap(&state, &pool_target_price(target_price)).unwrap();
+
+        assert_eq!(*pool_swap.amount_in(), BigUint::from(232711u32));
+        assert_eq!(*pool_swap.amount_out(), BigUint::from(103947u32));
+        // At a price of 0.4, reserve0 / reserve1 is 2.5, up to the fee and rounding.
+        let new_state = pool_swap
+            .new_state()
+            .as_any()
+            .downcast_ref::<UniswapV2State>()
+            .unwrap();
+        let new_reserve_ratio =
+            new_state.reserve0.to::<u128>() as f64 / new_state.reserve1.to::<u128>() as f64;
+        assert!(
+            (new_reserve_ratio - 2.5).abs() < 0.01,
+            "New reserve ratio {new_reserve_ratio} should be close to 2.5"
+        );
+    }
+
+    #[test]
+    fn test_swap_to_price_unreachable() {
+        // Selling token 0 lowers the price of 0.5 token 1 per token 0, so it never reaches 1.
+        let state = UniswapV2State::new(U112::from(2_000_000u32), U112::from(1_000_000u32));
+        let target_price = Price::new(BigUint::from(1u32), BigUint::from(1u32));
+
+        let result = query_pool_swap(&state, &pool_target_price(target_price));
+
+        assert!(
+            matches!(
+                &result,
+                Err(SimulationError::InvalidInput(msg, None))
+                    if msg == "Target price is unreachable (already below current spot price)"
+            ),
+            "{result:?}"
+        );
+    }
+
+    fn delta(attributes: &[(&str, Bytes)]) -> ProtocolStateDelta {
+        ProtocolStateDelta {
+            component_id: "State1".to_owned(),
+            updated_attributes: attributes
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.clone()))
+                .collect(),
+            deleted_attributes: Default::default(),
+        }
+    }
+
+    #[test]
+    fn test_delta_transition_sets_the_reserves() {
+        let mut state = UniswapV2State::new(U112::from(1000u32), U112::from(1000u32));
+
+        // The decoder adds the block number and timestamp to every delta; they are ignored.
+        delta_transition(
+            &mut state,
+            &delta(&[
+                ("reserve0", Bytes::from(1500u64.to_be_bytes().to_vec())),
+                ("reserve1", Bytes::from(2000u64.to_be_bytes().to_vec())),
+                ("block_number", Bytes::from(64979499u64.to_be_bytes().to_vec())),
+                ("block_timestamp", Bytes::from(1_700_000_000u64.to_be_bytes().to_vec())),
+            ]),
+        )
+        .unwrap();
+
+        assert_eq!(state, UniswapV2State::new(U112::from(1500u32), U112::from(2000u32)));
+    }
+
+    #[rstest]
+    #[case::only_reserve0(&["reserve0"], "reserve1")]
+    #[case::only_reserve1(&["reserve1"], "reserve0")]
+    #[case::neither(&["block_number"], "reserve0")]
+    fn test_delta_transition_without_a_reserve_errors(
+        #[case] names: &[&str],
+        #[case] missing: &str,
+    ) {
+        let mut state = UniswapV2State::new(U112::from(1000u32), U112::from(1000u32));
+        let attributes: Vec<_> = names
+            .iter()
+            .map(|name| (*name, Bytes::from(1500u64.to_be_bytes().to_vec())))
+            .collect();
+
+        let res = delta_transition(&mut state, &delta(&attributes));
+
+        assert!(
+            matches!(&res, Err(TransitionError::MissingAttribute(x)) if x == missing),
+            "{res:?}"
+        );
+        assert_eq!(state, UniswapV2State::new(U112::from(1000u32), U112::from(1000u32)));
+    }
+
+    #[test]
+    fn test_delta_transition_refuses_reserve_past_uint112() {
+        let mut state = UniswapV2State::new(U112::from(1000u32), U112::from(1000u32));
+        // 2^112: 0x01 followed by 14 zero bytes.
+        let too_wide = delta(&[
+            ("reserve0", Bytes::from([vec![0x01], vec![0x00; 14]].concat())),
+            ("reserve1", Bytes::from(vec![0x01])),
+        ]);
+
+        let res = delta_transition(&mut state, &too_wide);
+
+        assert!(
+            matches!(
+                &res,
+                Err(TransitionError::DecodeError(msg))
+                    if msg == "reserve0 0x010000000000000000000000000000 does not fit the pair's uint112 reserve"
+            ),
+            "{res:?}"
+        );
+    }
 }
