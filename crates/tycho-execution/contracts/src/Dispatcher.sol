@@ -43,7 +43,14 @@ contract Dispatcher is TransferManager {
     using TransientSlot for TransientSlot.Uint256Slot;
     using SafeERC20 for IERC20;
 
-    mapping(address => uint256) public executorsActivationTimestamp;
+    /// @custom:storage-location erc7201:tycho.storage.Dispatcher
+    struct DispatcherStorage {
+        mapping(address executor => uint256) executorsActivationTimestamp;
+    }
+
+    // keccak256(abi.encode(uint256(keccak256("tycho.storage.Dispatcher")) - 1)) & ~bytes32(uint256(0xff))
+    bytes32 private constant _DISPATCHER_STORAGE_LOCATION =
+        0x49e5a32d71add56def1ce503c8da74f1b7543da48aea7de6bc2104c685839700;
 
     TransientSlot.BooleanSlot private constant _IS_SPLIT_SWAP_SLOT =
         TransientSlot.BooleanSlot
@@ -66,6 +73,28 @@ contract Dispatcher is TransferManager {
     constructor(address permit2_) TransferManager(permit2_) {}
 
     /**
+     * @notice When `executor` can first run, or 0 if it is not approved.
+     */
+    function executorsActivationTimestamp(address executor)
+        external
+        view
+        returns (uint256)
+    {
+        return _getDispatcherStorage().executorsActivationTimestamp[executor];
+    }
+
+    function _getDispatcherStorage()
+        private
+        pure
+        returns (DispatcherStorage storage $)
+    {
+        // forge-lint: disable-next-line(inline-assembly) Solidity cannot point a storage struct at a fixed slot.
+        assembly {
+            $.slot := _DISPATCHER_STORAGE_LOCATION
+        }
+    }
+
+    /**
      * @dev Adds an approved executor contract address if it is a contract.
      * @param target address of the executor contract
      * @param delay seconds until the executor can be used
@@ -76,13 +105,14 @@ contract Dispatcher is TransferManager {
             revert Dispatcher__NonContractExecutor();
         }
 
-        if (executorsActivationTimestamp[target] != 0) {
+        DispatcherStorage storage $ = _getDispatcherStorage();
+        if ($.executorsActivationTimestamp[target] != 0) {
             // forge-lint: disable-next-line(require-revert-in-loop) An executor batch applies completely or not at all.
             revert Dispatcher__ExecutorAlreadyExists(target);
         }
 
         uint256 timelockExpiresAt = block.timestamp + delay;
-        executorsActivationTimestamp[target] = timelockExpiresAt;
+        $.executorsActivationTimestamp[target] = timelockExpiresAt;
         emit ExecutorSet(target, timelockExpiresAt);
     }
 
@@ -91,7 +121,7 @@ contract Dispatcher is TransferManager {
      * @param target address of the executor contract
      */
     function _removeExecutor(address target) internal {
-        delete executorsActivationTimestamp[target];
+        delete _getDispatcherStorage().executorsActivationTimestamp[target];
         emit ExecutorRemoved(target);
     }
 
@@ -265,7 +295,8 @@ contract Dispatcher is TransferManager {
     }
 
     function _validateExecutor(address executor) private view {
-        uint256 activationTimestamp = executorsActivationTimestamp[executor];
+        uint256 activationTimestamp =
+            _getDispatcherStorage().executorsActivationTimestamp[executor];
 
         if (activationTimestamp == 0) {
             // forge-lint: disable-next-line(require-revert-in-loop) A hop through an unapproved executor fails the route.

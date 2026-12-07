@@ -5,6 +5,10 @@ const {resolveRolesNetwork, verifyOnExplorer} = require("./utils");
 const executorAddresses = require("../../config/executor_addresses.json");
 const deploymentRegistry = require("../../config/deployment_registry.json");
 
+// Deterministic Deployment Proxy
+// More info: https://getfoundry.sh/guides/deterministic-deployments-using-create2/
+const CREATE2_FACTORY = "0x4e59b44847b379578588920cA78FbF26c0B4956C";
+
 // The executors the router approves at deployment, without the timelock that
 // applies to executors added later.
 function resolveExecutors(network) {
@@ -18,8 +22,8 @@ function resolveExecutors(network) {
         );
     }
     // Several protocols share one executor, and the router rejects duplicates.
-    // Sorting keeps the constructor arguments, and so the CREATE2 address,
-    // stable for the same set of executors.
+    // Sorting keeps the initialize arguments, and so the proxy's CREATE2
+    // address, stable for the same set of executors.
     const unique = new Set(
         Object.values(byProtocol).map((address) => ethers.utils.getAddress(address))
     );
@@ -39,6 +43,52 @@ async function assertDeployed(addresses) {
             "Deploy them with deploy-executors.js first, or fix " +
             "config/executor_addresses.json."
         );
+    }
+}
+
+// Deploys `name` with `args` through the CREATE2 factory. The address follows
+// from the bytecode and the arguments, so an existing contract there is this
+// exact build. Skipping the deployment makes the script re-runnable, which
+// matters when verification has to be retried.
+async function deployWithCreate2(deployer, name, args, salt) {
+    const factory = await ethers.getContractFactory(name);
+    const bytecode = factory.getDeployTransaction(...args).data;
+    const address = ethers.utils.getCreate2Address(
+        CREATE2_FACTORY, salt, ethers.utils.keccak256(bytecode)
+    );
+    console.log(`${name} will be deployed to: ${address}`);
+
+    const alreadyDeployed = (await ethers.provider.getCode(address)) !== "0x";
+    if (alreadyDeployed) {
+        console.log(`${name} already deployed, skipping deployment`);
+    } else {
+        const tx = await deployer.sendTransaction({
+            to: CREATE2_FACTORY,
+            data: ethers.utils.concat([salt, bytecode]),
+        });
+        await tx.wait();
+        console.log(`${name} deployed to: ${address}`);
+    }
+    return {name, address, args, alreadyDeployed};
+}
+
+async function verify(network, {name, address, args}) {
+    try {
+        await hre.tenderly.verify({name, address});
+        console.log(`${name} verified on Tenderly`);
+    } catch (error) {
+        console.error(`Error during ${name} verification on Tenderly:`, error);
+    }
+    try {
+        await verifyOnExplorer({
+            network,
+            address,
+            contractFqn: `src/${name}.sol:${name}`,
+            constructorArgs: args,
+        });
+        console.log(`${name} verified on the block explorer`);
+    } catch (error) {
+        console.error(`Error during ${name} verification on the block explorer:`, error);
     }
 }
 
@@ -68,104 +118,65 @@ async function main() {
     const executors = resolveExecutors(network);
     await assertDeployed(executors);
 
-    console.log(`Deploying TychoRouterV3 to ${network} with:`);
+    console.log(`Deploying TychoRouterV3 behind a proxy to ${network} with:`);
     console.log(`- permit2: ${permit2}`);
     console.log(`- feeCalculator: ${feeCalculator}`);
     console.log(`- executors (${executors.length}):`);
     executors.forEach((executor) => console.log(`    ${executor}`));
-    console.log(`- pausers (${pausers.length}):`);
+    console.log(`- pausers, also the upgrade cancellers (${pausers.length}):`);
     pausers.forEach((pauser) => console.log(`    ${pauser}`));
-    console.log(`- unpauserAdmin: ${unpauser}`);
-    console.log(`- executorSetterAdmin: ${executorSetter}`);
-    console.log(`- routerFeeSetterAdmin: ${routerFeeSetter}`);
+    console.log(`- unpauser, also the canceller admin: ${unpauser}`);
+    console.log(`- executorSetter, also the upgrade proposer: ${executorSetter}`);
+    console.log(`- routerFeeSetter: ${routerFeeSetter}`);
 
     const [deployer] = await ethers.getSigners();
     console.log(`Deploying with account: ${deployer.address}`);
     console.log(`Account balance: ${ethers.utils.formatEther(await deployer.getBalance())} ETH`);
 
-    // Deterministic Deployment Proxy
-    // More info: https://getfoundry.sh/guides/deterministic-deployments-using-create2/
-    const create2FactoryAddress = "0x4e59b44847b379578588920cA78FbF26c0B4956C";
-    console.log(`Using CREATE2 factory at: ${create2FactoryAddress}`);
+    // 1. The timelock that will own the proxy's ProxyAdmin. The executor setter
+    // proposes and executes upgrades, the pausers cancel them, and the
+    // unpauser grants and revokes cancellers.
+    const timelock = await deployWithCreate2(
+        deployer,
+        "TychoUpgradeTimelock",
+        [[executorSetter], pausers, unpauser],
+        ethers.utils.id(`TychoUpgradeTimelock-${network}`)
+    );
 
-    // Get TychoRouterV3 bytecode with constructor arguments
+    // 2. The implementation. Permit2 is its only constructor argument, because
+    // it is an immutable: every other value is proxy storage.
+    const implementation = await deployWithCreate2(
+        deployer,
+        "TychoRouterV3",
+        [permit2],
+        ethers.utils.id(`TychoRouterV3-implementation-${network}`)
+    );
+
+    // 3. The proxy, at the router's address. Its constructor runs initialize,
+    // so nobody can initialize the router first, and deploys a ProxyAdmin
+    // owned by the timelock.
     const TychoRouterV3 = await ethers.getContractFactory("TychoRouterV3");
-    const deployTx = TychoRouterV3.getDeployTransaction(
-        permit2,
+    const initializeCall = TychoRouterV3.interface.encodeFunctionData("initialize", [
         feeCalculator,
         executors,
-        pausers,
-        unpauser,
-        executorSetter,
-        routerFeeSetter
+        {pausers, unpauser, executorSetter, routerFeeSetter},
+    ]);
+    const router = await deployWithCreate2(
+        deployer,
+        "TychoRouterProxy",
+        [implementation.address, timelock.address, initializeCall],
+        ethers.utils.id(`TychoRouterV3-${network}`)
     );
-    const bytecode = deployTx.data;
+    console.log(`Router address: ${router.address}`);
 
-    // Use a salt based on network and contract name for deterministic addresses
-    const salt = ethers.utils.id(`TychoRouterV3-${network}`);
-
-    // Compute the address where the contract will be deployed
-    // CREATE2 address = keccak256(0xff ++ factory_address ++ salt ++ keccak256(bytecode))[12:]
-    const bytecodeHash = ethers.utils.keccak256(bytecode);
-    const computedAddress = ethers.utils.getCreate2Address(create2FactoryAddress, salt, bytecodeHash);
-    console.log(`TychoRouterV3 will be deployed to: ${computedAddress}`);
-
-    // The address is derived from the bytecode and the constructor arguments, so
-    // an existing contract there is this exact build. Skipping the deployment
-    // makes the script re-runnable, which matters when verification has to be
-    // retried.
-    const deployed =
-        (await ethers.provider.getCode(computedAddress)) !== "0x";
-    if (deployed) {
-        console.log("TychoRouterV3 already deployed, skipping deployment");
-    } else {
-        const deploymentData = ethers.utils.concat([salt, bytecode]);
-        const tx = await deployer.sendTransaction({
-            to: create2FactoryAddress,
-            data: deploymentData,
-        });
-        await tx.wait();
-        console.log(`TychoRouterV3 deployed to: ${computedAddress}`);
-    }
-
-    // Verify on Tenderly
-    try {
-        console.log("Verifying contract on Tenderly...");
-        await hre.tenderly.verify({
-            name: "TychoRouterV3",
-            address: computedAddress,
-        });
-        console.log("Contract verified successfully on Tenderly");
-    } catch (error) {
-        console.error("Error during contract verification:", error);
-    }
-
-    if (!deployed) {
-        console.log("Waiting for 1 minute before verifying the contract...");
+    const deployments = [timelock, implementation, router];
+    if (deployments.some((deployment) => !deployment.alreadyDeployed)) {
+        console.log("Waiting for 1 minute before verifying the contracts...");
         await new Promise(resolve => setTimeout(resolve, 60000));
     }
-
-    // Verify on the block explorer
-    try {
-        await verifyOnExplorer({
-            network,
-            address: computedAddress,
-            contractFqn: "src/TychoRouterV3.sol:TychoRouterV3",
-            constructorArgs: [
-                permit2,
-                feeCalculator,
-                executors,
-                pausers,
-                unpauser,
-                executorSetter,
-                routerFeeSetter,
-            ],
-        });
-        console.log(`TychoRouterV3 verified successfully on blockchain explorer!`);
-    } catch (error) {
-        console.error(`Error during blockchain explorer verification:`, error);
+    for (const deployment of deployments) {
+        await verify(network, deployment);
     }
-
 }
 
 main()
