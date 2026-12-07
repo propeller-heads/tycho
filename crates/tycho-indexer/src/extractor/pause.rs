@@ -81,6 +81,19 @@ impl PauseRegistry {
             .unwrap_or_default()
     }
 
+    /// Puts drained `events` of protocol `system` back at the front of its queue, ahead of any
+    /// queued since, for events that never reached clients.
+    pub fn requeue_events(&mut self, system: &str, events: Vec<PauseEvent>) {
+        let pending = &mut self
+            .systems
+            .entry(system.to_string())
+            .or_default()
+            .pending;
+        for event in events.into_iter().rev() {
+            pending.push_front(event);
+        }
+    }
+
     /// Replaces the paused set of every system with `now_paused`. For each extracted system,
     /// queues one event for each component whose pause started or ended.
     ///

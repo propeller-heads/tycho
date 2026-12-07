@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, HashSet},
     slice,
     str::FromStr,
-    sync::{Arc, RwLock},
+    sync::{Arc, PoisonError, RwLock},
 };
 
 use async_trait::async_trait;
@@ -20,7 +20,7 @@ use tycho_common::{
         },
         contract::{Account, AccountBalance, AccountDelta},
         protocol::{
-            ComponentBalance, ProtocolComponent, ProtocolComponentState,
+            ComponentBalance, PauseEvent, ProtocolComponent, ProtocolComponentState,
             ProtocolComponentStateDelta,
         },
         token::{Token, TokenOwnerStore},
@@ -685,6 +685,95 @@ where
         msg.component_tvl = tvl_updates;
 
         Ok(())
+    }
+
+    /// Adds the admin pause events queued for this extractor's protocol system to `msg`, and a
+    /// pause for each new component of `msg` that is already paused.
+    ///
+    /// Each unpaused component also gets its stored TVL, unless `msg` carries a newer one, since
+    /// clients that filter by TVL need one to track the component again. A component without a
+    /// stored TVL gets one with its next balance change.
+    ///
+    /// # Errors
+    /// Returns the storage error if the stored TVL cannot be read. The drained events go back on
+    /// the queue, so the next message carries them.
+    async fn add_pause_events(
+        &self,
+        msg: &mut BlockAggregatedChanges,
+    ) -> Result<(), ExtractionError> {
+        let events = {
+            let mut registry = self
+                .pause_registry
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            let events = registry.drain_events(&self.protocol_system);
+            for event in &events {
+                event
+                    .clone()
+                    .apply(&mut msg.paused_components, &mut msg.unpaused_components);
+            }
+            for id in msg.new_protocol_components.keys() {
+                if registry.is_paused(&self.protocol_system, id) {
+                    PauseEvent::Pause(id.clone())
+                        .apply(&mut msg.paused_components, &mut msg.unpaused_components);
+                }
+            }
+            events
+        };
+        if msg.paused_components.is_empty() && msg.unpaused_components.is_empty() {
+            return Ok(());
+        }
+
+        let without_tvl = msg
+            .unpaused_components
+            .iter()
+            .filter(|id| !msg.component_tvl.contains_key(*id))
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        if !without_tvl.is_empty() {
+            let stored_tvl = match self
+                .gateway
+                .inner
+                .get_component_tvls(&without_tvl)
+                .await
+            {
+                Ok(stored_tvl) => stored_tvl,
+                Err(err) => {
+                    self.pause_registry
+                        .write()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .requeue_events(&self.protocol_system, events);
+                    return Err(err.into());
+                }
+            };
+            msg.component_tvl.extend(stored_tvl);
+        }
+
+        self.report_pause_events(msg);
+        Ok(())
+    }
+
+    fn report_pause_events(&self, msg: &BlockAggregatedChanges) {
+        let block_number = msg.block.number;
+        for (direction, ids) in
+            [("pause", &msg.paused_components), ("unpause", &msg.unpaused_components)]
+        {
+            for component_id in ids {
+                info!(
+                    extractor = %self.name,
+                    block_number,
+                    component_id,
+                    direction,
+                    "Adding an admin pause event to the message"
+                );
+            }
+            counter!(
+                "pause_events_emitted",
+                "extractor" => self.name.clone(),
+                "direction" => direction,
+            )
+            .increment(ids.len() as u64);
+        }
     }
 
     /// Returns component balances at the tip of the reorg buffer.
@@ -1614,6 +1703,8 @@ where
             let mut changes = msg.into_aggregated(committed_block_height)?;
             self.handle_tvl_changes(&mut changes)
                 .await?;
+            self.add_pause_events(&mut changes)
+                .await?;
 
             debug!(
                 new_components = changes.new_protocol_components.len(),
@@ -1627,9 +1718,15 @@ where
             return Ok(Some(Arc::new(changes)));
         };
 
-        return self
+        let Some(mut changes) = self
             .process_full_block_message(msg, inp.cursor, inp.final_block_height)
-            .await;
+            .await?
+        else {
+            return Ok(None);
+        };
+        self.add_pause_events(Arc::make_mut(&mut changes))
+            .await?;
+        Ok(Some(changes))
     }
 
     async fn collect_and_process_full_block(
@@ -1649,6 +1746,8 @@ where
                     "Could not fetch full block data: partial block buffer is empty at block {block_num}"
                 ))
             })?;
+        // Partial-block subscribers do not receive this message, so the queued pause events stay
+        // queued for the next message they do receive.
         self.process_full_block_message(msg, cursor, final_block_height)
             .await
             .map(|opt| {
@@ -2247,7 +2346,7 @@ where
             .block_update
             .finalized_block_height;
 
-        let revert_message = BlockAggregatedChanges {
+        let mut revert_message = BlockAggregatedChanges {
             extractor: self.name.clone(),
             chain: self.chain,
             block: new_latest_block.clone(),
@@ -2267,6 +2366,8 @@ where
             paused_components: HashSet::new(),
             unpaused_components: HashSet::new(),
         };
+        self.add_pause_events(&mut revert_message)
+            .await?;
 
         debug!("Successfully retrieved all previous states during revert!");
 
