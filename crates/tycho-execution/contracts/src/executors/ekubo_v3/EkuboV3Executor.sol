@@ -52,10 +52,18 @@ address constant MEV_CAPTURE_ADDRESS =
 // address on a chain without the deployment.
 address constant MEV_CAPTURE_V21_ADDRESS =
     0x51f831c23fa4051862881Ef8EfC0c3C37905Ce49;
+// The final zero-seed launch extension, deployed with the deterministic CREATE2
+// deployer at this address on every chain with Core. It only accepts swaps
+// forwarded through Core with `abi.encode(poolKey, params)`, clamps the price
+// limit to the launch range and returns `abi.encode(balanceUpdate,
+// stateAfter)`. A partially filled hop leaves an unpaid debt, so the lock
+// reverts instead of settling it.
+address constant ZERO_SEED_LAUNCH_ADDRESS =
+    0x517621Ea1bf51F31826819b118fa4dfEb4D198D2;
 
-/// Chain-agnostic Ekubo V3 executor. MEVCapture and MEVCapture v2.1, each at
-/// one deterministic address on every chain it is deployed to, are handled
-/// here.
+/// Chain-agnostic Ekubo V3 executor. MEVCapture, MEVCapture v2.1 and the
+/// zero-seed launch extension, each at one deterministic address on every chain
+/// it is deployed to, are handled here.
 /// SignedExclusiveSwap is deployed per chain, so its address is a constructor
 /// argument. Extensions whose address differs per deployment (Ve33) live in
 /// per-chain executors, which override `_swapHop` — and `_hopEnd` when their
@@ -272,6 +280,7 @@ contract EkuboV3Executor is IExecutor, ICallback {
         } else if (
             extension == MEV_CAPTURE_ADDRESS
                 || extension == MEV_CAPTURE_V21_ADDRESS
+                || extension == ZERO_SEED_LAUNCH_ADDRESS
         ) {
             (balanceUpdate,) = abi.decode(
                 CORE.forward(extension, abi.encode(poolKey, swapParameters)),

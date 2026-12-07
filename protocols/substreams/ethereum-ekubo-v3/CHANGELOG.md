@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.3.1
+
+- Join the final zero-seed `LaunchCreated` event
+  (`0x517621Ea1bf51F31826819b118fa4dfEb4D198D2`) to Core initialization by pool
+  ID and emit the immutable tick-rate schedule and installed position bounds as
+  the `launch_config` static attribute for block-timestamp-pinned simulation.
+  The extension is deployed at the same address on every chain with Core, so it
+  is recognised by address on every manifest without a module parameter. Each
+  manifest's initial block precedes its chain's extension deployment.
+
 ## v0.3.0
 
 - Track MEVCapture v2.1 pools (Ethereum, `0x51f831…Ce49`), selected by the

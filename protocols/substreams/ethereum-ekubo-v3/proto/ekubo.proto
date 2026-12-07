@@ -115,6 +115,7 @@ message BlockTransactionEvents {
         bytes sqrt_ratio = 5; // uint192
         bool has_time_rate_deltas = 6;
         bool is_mev_capture_v21 = 7;
+        bytes launch_config = 8; // start, rate, initial/final fee (u64), installed bounds (i32), big-endian
       }
 
       message VirtualExecution {

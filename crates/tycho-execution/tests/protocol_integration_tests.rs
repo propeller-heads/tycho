@@ -3291,6 +3291,79 @@ fn test_single_encoding_strategy_ekubo_v3_mev_capture_v21() {
 }
 
 #[test]
+fn test_single_encoding_strategy_ekubo_v3_zero_seed_launch() {
+    //   ETH ──(EKUBO V3, zero-seed launch)──> launch token
+    //
+    // The Solidity test creates the launch on an Ethereum fork through the deployed periphery,
+    // with the parameters of Ekubo's frozen launch vectors; the checked amount is the frozen
+    // vector (and tycho-simulation quote) for 1 ETH in at the trading start, so any shortfall
+    // reverts.
+
+    let token_in = eth();
+    let token_out = Bytes::from_str("0xF0fC679048BC2AF87ccDCb62B98e7e52fc5F9d94").unwrap();
+
+    let static_attributes = HashMap::from([
+        ("fee".to_string(), Bytes::from(0_u64)),
+        ("pool_type_config".to_string(), Bytes::from_str("0x80004646").unwrap()), /* tick spacing = 17990 */
+        (
+            "extension".to_string(),
+            Bytes::from_str("0x517621Ea1bf51F31826819b118fa4dfEb4D198D2").unwrap(), /* zero-seed
+                                                                                     * launch */
+        ),
+    ]);
+
+    let component = ProtocolComponent {
+        protocol_system: "ekubo_v3".to_string(),
+        static_attributes,
+        ..Default::default()
+    };
+
+    let swap = Swap::new(
+        component,
+        default_token(token_in.clone()),
+        default_token(token_out.clone()),
+        BigUint::ZERO,
+    );
+
+    let encoder = get_tycho_router_encoder(Chain::Ethereum);
+
+    let amount_out = BigUint::from_str("932986871256060603067126").unwrap();
+    let solution = Solution::new(
+        Bytes::from_str("0xcd09f75E2BF2A4d11F3AB23f1389FcC1621c0cc2").unwrap(),
+        Bytes::from_str("0xcd09f75E2BF2A4d11F3AB23f1389FcC1621c0cc2").unwrap(),
+        token_in,
+        token_out,
+        BigUint::from_str("1_000000000000000000").unwrap(),
+        amount_out.clone(),
+        amount_out,
+        vec![swap],
+    );
+
+    let encoded_solution = encoder
+        .encode_solutions(vec![solution.clone()])
+        .unwrap()[0]
+        .clone();
+
+    let calldata = encode_tycho_router_call(
+        eth_chain().id(),
+        &encoded_solution,
+        &solution,
+        &eth(),
+        None,
+        0,
+        &Bytes::zero(20),
+        &BigUint::ZERO,
+    )
+    .unwrap()
+    .data;
+    let hex_calldata = encode(&calldata);
+    write_calldata_to_file(
+        "test_single_encoding_strategy_ekubo_v3_zero_seed_launch",
+        hex_calldata.as_str(),
+    );
+}
+
+#[test]
 fn test_single_ekubo_v3_grouped_swap() {
     // Test multi-hop Ekubo V3 swap (grouped swaps)
     //
