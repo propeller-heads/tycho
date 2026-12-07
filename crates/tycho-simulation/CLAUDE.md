@@ -94,11 +94,11 @@ for any protocol indexed by Tycho.
   complete book rather than as chain state. A feed publishes `BookSnapshot<A>` (a provider's whole
   set of `Book`s at one anchor — `ReceivedAt` for every feed here; a block-anchored feed would pick
   another `A`), and a `Book` is one book's simulate-ready component + state, plus the provider's
-  `updated_at` where it reports one: a pair for Bebop, Euclid, Native, Metric and BaiBai, a market
-  (one proxy orderbook) for Hanji, a pair and one market maker for Hashflow and Liquorice, whose
-  firm quote comes from the maker it is asked of. A provider's `*Feed` implements `SnapshotFeed`
-  directly, with a `run` that calls one of the two loops and nothing else. `BookFeedConfig`
-  (chain, tokens, minimum book TVL in USD) is what every
+  `updated_at` where it reports one: a pair for Bebop, Euclid, Native, Metric, BaiBai and ElFomoFi, a
+  market (one proxy orderbook) for Hanji, a pair and one market maker for Hashflow and Liquorice,
+  whose firm quote comes from the maker it is asked of. A provider's `*Feed` implements
+  `SnapshotFeed` directly, with a `run` that calls one of the two loops and nothing else.
+  `BookFeedConfig` (chain, tokens, minimum book TVL in USD) is what every
   book feed needs whatever transport it runs on, and is the first argument of every feed builder;
   `BookFeedStreams`/`BookFeedEvent` are `SnapshotFeedStreams`/`SnapshotFeedEvent` with the book
   types filled in
@@ -163,7 +163,7 @@ for any protocol indexed by Tycho.
   fallback router; off by default. The Native and Liquorice routers are not deployed yet. The
   fallback routers trade ERC20s only, so Native's fallback feed offers no native-token books
 - **`pamm/`**: book feeds for pAMMs — venues priced off-chain but executed directly against
-  the pool, no binding quote (Metric, BaiBai and Hanji; their states do not implement
+  the pool, no binding quote (Metric, BaiBai, ElFomoFi and Hanji; their states do not implement
   `IndicativelyPriced`, and each client is held by the feed alone rather than by every state).
   Metric polls the venue's API; BaiBai reads its on-chain curve over JSON-RPC (one batch per
   poll: a Multicall3 call, and each proxy's implementation slot, checked against the
@@ -174,6 +174,16 @@ for any protocol indexed by Tycho.
   its decoding), `math.rs` (the CurveBook's arithmetic) and `feed.rs` (the feed, its builder and
   the book assembly), beside `state.rs`; its tests run on `test_support.rs` (the recordings and a
   fake node) and `testdata/` (the recordings and `record_fixture.py`, which makes them).
+  ElFomoFi (Base, BSC, Robinhood) reads every book from one helper view per poll (`eth_call`
+  of `getAllOrderbooks()` at latest, the node's chain id checked once) and keeps the per-provider
+  split: `client.rs` (the RPC calls, the URL kept out of `Debug` and errors), `models.rs` (the
+  ABI, `ElfomofiSupportedChain` with each chain's helper, freshness bounds and gas, and the checks
+  each book passes), `source.rs` (the read's lag against the local clock, block order, token and
+  TVL filters, components), `state.rs` (cumulative ladders interpolated in integers; a swap's
+  state records its fill, so the same direction continues at zero gas and the other is refused)
+  and `feed.rs`. Its tests run on `test_support.rs` (a fake node and hand-built books) and
+  `testdata/` (one helper answer per chain). `ElfomofiFeedBuilder::with_fallback_router()` stamps
+  its components `fallback:pamm:elfomofi`, for `ElfomofiFallbackRouter`; the books are the same.
   Hanji follows the same layout without `math.rs` (its level walk lives in `state.rs`), plus
   `market.rs` for the markets `BASE_DEPLOYMENT` pins (no API: a live test compares Hanji's market
   list with them); `hanji/mod.rs` documents which book it reads for which taker and why the

@@ -13,7 +13,8 @@ use tycho_execution::encoding::{
         swap_encoder::swap_encoder_registry::SwapEncoderRegistry,
         testing_utils::MockRFQState,
         utils::{biguint_to_u256, write_calldata_to_file},
-        HANJI_ORDERBOOK_ATTRIBUTE, HANJI_PROTOCOL_SYSTEM,
+        ELFOMOFI_FALLBACK_PROTOCOL_SYSTEM, ELFOMOFI_PROTOCOL_SYSTEM, HANJI_ORDERBOOK_ATTRIBUTE,
+        HANJI_PROTOCOL_SYSTEM,
     },
     models::{default_token, Solution, Swap, UserTransferType},
 };
@@ -4613,6 +4614,131 @@ fn test_sequential_encoding_strategy_sky() {
     .data;
     let hex_calldata = encode(&calldata);
     write_calldata_to_file("test_sequential_encoding_strategy_sky", hex_calldata.as_str());
+}
+
+/// A swap on ElFomoFi's Base book of `base` against USDC, selling `token_in` for `token_out`, as
+/// `protocol_system` labels it, with `user_data` when given.
+fn elfomofi_swap_as(
+    protocol_system: &str,
+    base: Bytes,
+    token_in: Bytes,
+    token_out: Bytes,
+    user_data: Option<String>,
+) -> Swap {
+    let swap = Swap::new(
+        ProtocolComponent {
+            protocol_system: protocol_system.into(),
+            chain: Chain::Base,
+            tokens: vec![base, usdc_on_base()],
+            ..Default::default()
+        },
+        default_token(token_in),
+        default_token(token_out),
+        BigUint::ZERO,
+    );
+    match user_data {
+        Some(data) => swap.with_user_data(Bytes::from(data.into_bytes())),
+        None => swap,
+    }
+}
+
+/// A swap on ElFomoFi's Base book of `base` against USDC through `ElfomofiExecutor`.
+fn elfomofi_swap(base: Bytes, token_in: Bytes, token_out: Bytes) -> Swap {
+    elfomofi_swap_as(ELFOMOFI_PROTOCOL_SYSTEM, base, token_in, token_out, None)
+}
+
+/// Sells 0.1 WETH for USDC on ElFomoFi's Base book.
+#[test]
+fn test_single_encoding_strategy_elfomofi() {
+    write_route_on_base(
+        "test_single_encoding_strategy_elfomofi",
+        100_000_000_000_000_000,
+        vec![elfomofi_swap(weth_on_base(), weth_on_base(), usdc_on_base())],
+    );
+}
+
+/// Sells 0.01 cbBTC for USDC on ElFomoFi's Base cbBTC book, then that USDC for WETH on its WETH
+/// book: the second hop is funded by the first hop's output.
+#[test]
+fn test_sequential_encoding_strategy_elfomofi() {
+    write_route_on_base(
+        "test_sequential_encoding_strategy_elfomofi",
+        1_000_000,
+        vec![
+            elfomofi_swap(cbbtc_on_base(), cbbtc_on_base(), usdc_on_base()),
+            elfomofi_swap(weth_on_base(), usdc_on_base(), weth_on_base()),
+        ],
+    );
+}
+
+/// Uniswap V3's USDC/WETH pool on Base at 0.05%, the fallback of the ElFomoFi WETH legs.
+const BASE_USDC_WETH_USV3: &str = "0xd0b53d9277642d899df5c87a3966a349a798f224";
+/// Uniswap V3's cbBTC/USDC pool on Base at 0.05%, the fallback of the ElFomoFi cbBTC legs.
+const BASE_CBBTC_USDC_USV3: &str = "0xfbb6eed8e7aa03b138556eedaf5d271a5e1e43ef";
+
+/// An ElFomoFi swap through its fallback router, with `user_data` naming the Uniswap V3 `pool`.
+fn elfomofi_fallback_swap(base: Bytes, token_in: Bytes, token_out: Bytes, pool: &str) -> Swap {
+    elfomofi_swap_as(
+        ELFOMOFI_FALLBACK_PROTOCOL_SYSTEM,
+        base,
+        token_in,
+        token_out,
+        Some(format!(r#"{{"fallback_protocol":"uniswap_v3","pool":"{pool}"}}"#)),
+    )
+}
+
+/// Sells 0.1 WETH for USDC through ElFomoFi's fallback router.
+#[test]
+fn test_single_encoding_strategy_elfomofi_fallback_sell_weth() {
+    write_route_on_base(
+        "test_single_encoding_strategy_elfomofi_fallback_sell_weth",
+        100_000_000_000_000_000,
+        vec![elfomofi_fallback_swap(
+            weth_on_base(),
+            weth_on_base(),
+            usdc_on_base(),
+            BASE_USDC_WETH_USV3,
+        )],
+    );
+}
+
+/// Buys WETH with 300 USDC through ElFomoFi's fallback router.
+#[test]
+fn test_single_encoding_strategy_elfomofi_fallback_buy_weth() {
+    write_route_on_base(
+        "test_single_encoding_strategy_elfomofi_fallback_buy_weth",
+        300_000_000,
+        vec![elfomofi_fallback_swap(
+            weth_on_base(),
+            usdc_on_base(),
+            weth_on_base(),
+            BASE_USDC_WETH_USV3,
+        )],
+    );
+}
+
+/// The route of `test_sequential_encoding_strategy_elfomofi`, both hops through ElFomoFi's
+/// fallback router: the second hop is funded by the first hop's output.
+#[test]
+fn test_sequential_encoding_strategy_elfomofi_fallback() {
+    write_route_on_base(
+        "test_sequential_encoding_strategy_elfomofi_fallback",
+        1_000_000,
+        vec![
+            elfomofi_fallback_swap(
+                cbbtc_on_base(),
+                cbbtc_on_base(),
+                usdc_on_base(),
+                BASE_CBBTC_USDC_USV3,
+            ),
+            elfomofi_fallback_swap(
+                weth_on_base(),
+                usdc_on_base(),
+                weth_on_base(),
+                BASE_USDC_WETH_USV3,
+            ),
+        ],
+    );
 }
 
 /// Writes the calldata of `swaps`, encoded as one route on Base for Bob, under `name`. The route

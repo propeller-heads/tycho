@@ -61,6 +61,7 @@ const deploy_protocols = {
         "lunarbase",
         "biconomy",
         "pamm:baibai",
+        "pamm:elfomofi",
         "pamm:hanji",
         "pamm:kipseli",
         "rfq:metric",
@@ -114,6 +115,7 @@ const deploy_protocols = {
         "fallback:rfq:metric",
         "fallback:rfq:native",
         "lunarbase",
+        "pamm:elfomofi",
         "pamm:kipseli",
         "subsidy",
     ],
@@ -135,6 +137,7 @@ const deploy_protocols = {
         "rfq:native",
         "fallback:rfq:metric",
         "fallback:rfq:native",
+        "pamm:elfomofi",
         "pamm:kipseli",
     ],
     "arc": [
@@ -185,7 +188,7 @@ async function main() {
         }
         const {contract: contractName, args} = deployment;
         const Executor = await ethers.getContractFactory(contractName);
-        // The Blockscout verification path needs the fully qualified name.
+        // The ETHERSCAN_API_NETWORKS verification path needs the fully qualified name.
         const {sourceName} = await hre.artifacts.readArtifact(contractName);
 
         // Get bytecode with constructor arguments

@@ -628,15 +628,16 @@ fn ladder_component(
         // price data by swap direction, so a venue that quotes only one ordering
         // leaves them without a price for a direction that does trade. Asked after
         // the zero-limit skip, so a direction the venue does not trade is not
-        // required to have a price either.
+        // required to have a price either. `spot_price(base, quote)` is what one `base` costs in
+        // `quote`, so this direction is priced with `token_out` as the base.
         let spot_price = state
-            .spot_price(token_in, token_out)
+            .spot_price(token_out, token_in)
             .into_diagnostic()
             .wrap_err(format!(
                 "Error calculating spot price for Pool {id:?} for in token: {}, and out token: {}",
                 token_in.address, token_out.address
             ))?;
-        info!("[{}] Spot price {}/{}: {:?}", id, token_in.symbol, token_out.symbol, spot_price);
+        info!("[{}] Spot price {}/{}: {:?}", id, token_out.symbol, token_in.symbol, spot_price);
 
         // The limit sizes the ladder: a venue may revert at 10 or at 10 million USDC, and a
         // fraction of its own limit is safe for it.
@@ -976,11 +977,18 @@ pub fn judge_limits(
 
 #[cfg(test)]
 mod tests {
-    use std::str::FromStr;
+    use std::{any::Any, str::FromStr};
 
     use tycho_simulation::{
         evm::protocol::uniswap_v2::state::UniswapV2State,
-        tycho_common::{simulation::protocol_sim::ProtocolSim, Bytes},
+        tycho_common::{
+            dto::ProtocolStateDelta,
+            simulation::{
+                errors::{SimulationError, TransitionError},
+                protocol_sim::{Balances, GetAmountOutResult, ProtocolSim},
+            },
+            Bytes,
+        },
     };
 
     use super::*;
@@ -1510,5 +1518,115 @@ mod tests {
                 Outcome::NotRun { reason: format!("{} failed", CheckId::SimLadder) }
             );
         }
+    }
+
+    /// A uniswap v2 pool that refuses to sell B for A, as a venue with deposits of A paused
+    /// does: no limit, no quote and no price for that trade. A -> B trades as usual.
+    #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+    struct RefusesBToA {
+        pool: UniswapV2State,
+        a: Bytes,
+    }
+
+    impl RefusesBToA {
+        fn refused() -> SimulationError {
+            SimulationError::InvalidInput("B -> A is refused".to_string(), None)
+        }
+    }
+
+    #[typetag::serde]
+    impl ProtocolSim for RefusesBToA {
+        fn fee(&self) -> f64 {
+            self.pool.fee()
+        }
+
+        fn spot_price(&self, base: &Token, quote: &Token) -> Result<f64, SimulationError> {
+            // Buying A with B is the trade B -> A.
+            if base.address == self.a {
+                return Err(Self::refused());
+            }
+            self.pool.spot_price(base, quote)
+        }
+
+        fn get_amount_out(
+            &self,
+            amount_in: BigUint,
+            token_in: &Token,
+            token_out: &Token,
+        ) -> Result<GetAmountOutResult, SimulationError> {
+            if token_out.address == self.a {
+                return Err(Self::refused());
+            }
+            self.pool
+                .get_amount_out(amount_in, token_in, token_out)
+        }
+
+        fn get_limits(
+            &self,
+            sell_token: Bytes,
+            buy_token: Bytes,
+        ) -> Result<(BigUint, BigUint), SimulationError> {
+            if buy_token == self.a {
+                return Ok((BigUint::zero(), BigUint::zero()));
+            }
+            self.pool
+                .get_limits(sell_token, buy_token)
+        }
+
+        fn delta_transition(
+            &mut self,
+            delta: ProtocolStateDelta,
+            tokens: &HashMap<Bytes, Token>,
+            balances: &Balances,
+        ) -> Result<(), TransitionError> {
+            self.pool
+                .delta_transition(delta, tokens, balances)
+        }
+
+        fn clone_box(&self) -> Box<dyn ProtocolSim> {
+            Box::new(self.clone())
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+
+        fn eq(&self, other: &dyn ProtocolSim) -> bool {
+            other
+                .as_any()
+                .downcast_ref::<Self>()
+                .is_some_and(|other| self == other)
+        }
+    }
+
+    #[test]
+    fn a_direction_that_trades_is_priced_although_its_reverse_is_refused() {
+        let (update, components) = mixed_case_pool();
+        let id = "0xAbCd000000000000000000000000000000000001";
+        let pool = update.states[id]
+            .as_any()
+            .downcast_ref::<UniswapV2State>()
+            .unwrap()
+            .clone();
+        let a = Bytes::from_str("0x00000000000000000000000000000000000000a1").unwrap();
+        let state: Box<dyn ProtocolSim> = Box::new(RefusesBToA { pool, a });
+        let update = Update::new(1, HashMap::from([(id.to_string(), state)]), components.clone());
+
+        // Execution is skipped: the ladder runs in simulation only.
+        let skip = HashMap::from([(id.to_lowercase(), "simulation only")]);
+        let output = run_ladder(
+            Chain::Ethereum,
+            &update,
+            &components,
+            Skips { simulation: &HashMap::new(), execution: &skip },
+            "uniswap_v2",
+            None,
+        );
+        assert!(output.failure().is_none(), "{:?}", output.failure());
+        assert!(output.untraded_components.is_empty());
     }
 }
