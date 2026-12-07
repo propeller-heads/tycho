@@ -11,6 +11,10 @@ for any protocol indexed by Tycho.
 - **`evm/engine_db/`**: Database backends (`SimulationDB` in-memory, `TychoDB` RPC-backed)
 - **`evm/decoder.rs`**: `TychoStreamDecoder` — turns feed snapshots into `ProtocolSim` instances.
   **A new protocol must be registered here** to be decodable
+- **`evm/execution_block.rs`**: `ExecutionBlockProjector` — projects the block a quote executes in
+  from the stream's headers, stepping by the chain's `BlockTiming`, and scores each projection in
+  `execution_block_projections_total`. The decoder holds one and reports its result as
+  `Update::execution_block`
 - **`evm/stream.rs`**: Tycho feed integration — wires the decoder onto a live `FeedMessage` stream.
   Rounds that carry no block (empty `state_msgs`) are skipped after the `StreamEndPolicy` check
   and never reach the decoder, which fails on them

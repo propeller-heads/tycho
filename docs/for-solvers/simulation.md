@@ -195,6 +195,9 @@ The stream created emits `Update` messages which consist of:
 * `removed_pairs`- components no longer tracked (either deleted due to a reorg or no longer meeting filter criteria)
 * `states`- the updated `ProtocolSim` states for all components modified in this block
 * `sync_states`- the synchronization state of every protocol (see SynchronizerState in [Tycho Client](indexer/tycho-client/README.md))
+* `execution_block`- the block (number and timestamp) the states are priced for, which a quote from them targets. For a full block, it is the next block, with a projected timestamp. For a partial block, it is the block being built. When a revert drops only partials, it is the block still open after the sealed block the update names, again with a projected timestamp. The projection follows the chain's block timing. A block on schedule is projected at most a second off; a block that comes late (a missed slot, a halt) is projected early by its delay. Updates of the price level stream, and serialized updates that do not carry the field, leave it out
+
+The decoder scores each projection from a full block against the header of the block it names, in the `execution_block_projections_total` counter, labelled by `chain` and by `outcome`: `exact`, `early` or `late`. Each chain's three series start at zero, and reach any recorder your application installs for the <a href="https://docs.rs/metrics" target="_blank" rel="noopener noreferrer">metrics</a> crate.
 
 The first message received will contain states for all protocol components registered to. Thereafter, further block updates will only contain data for updated or new components.
 

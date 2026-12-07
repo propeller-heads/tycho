@@ -32,7 +32,7 @@ use tokio::sync::watch;
 use tycho_client::feed::{HeaderLike, SynchronizerState};
 use tycho_common::{
     models::{token::Token, Chain},
-    simulation::protocol_sim::ProtocolSim,
+    simulation::protocol_sim::{BlockContext, ProtocolSim},
     Bytes,
 };
 
@@ -255,6 +255,12 @@ pub struct Update {
     pub new_pairs: HashMap<String, ProtocolComponent>,
     /// The pairs that were removed in this block
     pub removed_pairs: HashMap<String, ProtocolComponent>,
+    /// The block this update's states are priced for, when its producer prices them for one: the
+    /// block they pass to `ProtocolSim::apply_block`. A quote from these states targets it.
+    /// `None` from a producer that prices for no block (the price level stream, or a header type
+    /// whose `HeaderLike::block` is `None`), and when absent from a serialized update.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_block: Option<BlockContext>,
 }
 
 impl Update {
@@ -270,6 +276,7 @@ impl Update {
             states,
             new_pairs,
             removed_pairs: HashMap::new(),
+            execution_block: None,
         }
     }
 
@@ -285,6 +292,11 @@ impl Update {
 
     pub fn set_sync_states(mut self, sync_states: HashMap<String, SynchronizerState>) -> Self {
         self.sync_states = sync_states;
+        self
+    }
+
+    pub fn set_execution_block(mut self, execution_block: Option<BlockContext>) -> Self {
+        self.execution_block = execution_block;
         self
     }
 
