@@ -110,7 +110,10 @@ The example will:
 2. Stream each venue's complete book for your specified token pair, republished whenever it
    changes
 3. Display the best available quotes with pricing information
-4. Allow you to simulate or execute swaps when a private key is provided
+4. Allow you to simulate or execute swaps when a private key is provided. An Aqua0 swap is not
+   simulated on chain, because encoding it requests a binding quote that holds Aqua0 liquidity
+   (see the solver docs for how long). Its simulation is the book's price, and executing it sets
+   the gas limit from `eth_estimateGas`
 
 See [here](https://docs.propellerheads.xyz/tycho/for-solvers/request-for-quote-protocols) a complete guide to the
 book feeds.

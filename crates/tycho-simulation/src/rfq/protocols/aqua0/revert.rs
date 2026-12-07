@@ -350,84 +350,117 @@ mod tests {
         }
     }
 
-    /// One value per error, with the selector the README lists for it.
-    fn every_error() -> Vec<(&'static str, [u8; 4], Aqua0HookErrors)> {
+    /// Bare, other contracts also raise the error, so it is not Aqua0's.
+    const SHARED: bool = true;
+    /// Bare, only Aqua0 raises the error.
+    const OWN: bool = false;
+
+    /// One value per error, with the selector the README lists for it and whether it is shared.
+    fn every_error() -> Vec<(&'static str, [u8; 4], bool, Aqua0HookErrors)> {
         use Aqua0HookErrors as E;
         let n = U256::from(7u64);
         let b = b256!("1111111111111111111111111111111111111111111111111111111111111111");
         let other = address!("1b82e8c16ce8e17535c9b6b8ad107f61b0b192b5");
         vec![
-            ("EnforcedPause", hex!("d93c0665"), E::EnforcedPause(H::EnforcedPause {})),
-            ("UnsignedSwap", hex!("fbdd5f9b"), E::UnsignedSwap(H::UnsignedSwap {})),
-            ("InvalidSignature", hex!("8baa579f"), E::InvalidSignature(H::InvalidSignature {})),
-            ("JitPositionPaused", hex!("3c853ab7"), E::JitPositionPaused(H::JitPositionPaused {})),
-            ("JitSwapMismatch", hex!("2ecbaf3f"), E::JitSwapMismatch(H::JitSwapMismatch {})),
+            ("EnforcedPause", hex!("d93c0665"), SHARED, E::EnforcedPause(H::EnforcedPause {})),
+            ("UnsignedSwap", hex!("fbdd5f9b"), OWN, E::UnsignedSwap(H::UnsignedSwap {})),
+            (
+                "InvalidSignature",
+                hex!("8baa579f"),
+                SHARED,
+                E::InvalidSignature(H::InvalidSignature {}),
+            ),
+            (
+                "JitPositionPaused",
+                hex!("3c853ab7"),
+                OWN,
+                E::JitPositionPaused(H::JitPositionPaused {}),
+            ),
+            ("JitSwapMismatch", hex!("2ecbaf3f"), OWN, E::JitSwapMismatch(H::JitSwapMismatch {})),
             (
                 "JitExecutorMismatch",
                 hex!("a2f78b35"),
+                OWN,
                 E::JitExecutorMismatch(H::JitExecutorMismatch { sender: other, executor: HOOK }),
             ),
             (
                 "ClassNotPool",
                 hex!("a1380257"),
+                OWN,
                 E::ClassNotPool(H::ClassNotPool { poolId: b, classId: n }),
             ),
             (
                 "ExpiredDeadline",
                 hex!("c1f738dc"),
+                OWN,
                 E::ExpiredDeadline(H::ExpiredDeadline { deadline: n, timestamp: n + U256::ONE }),
             ),
             (
                 "ECDSAInvalidSignature",
                 hex!("f645eedf"),
+                SHARED,
                 E::ECDSAInvalidSignature(H::ECDSAInvalidSignature {}),
             ),
             (
                 "ECDSAInvalidSignatureLength",
                 hex!("fce698f7"),
+                SHARED,
                 E::ECDSAInvalidSignatureLength(H::ECDSAInvalidSignatureLength { length: n }),
             ),
             (
                 "ECDSAInvalidSignatureS",
                 hex!("d78bce0c"),
+                SHARED,
                 E::ECDSAInvalidSignatureS(H::ECDSAInvalidSignatureS { s: b }),
             ),
-            ("NonceUsed", hex!("1be5cb2f"), E::NonceUsed(H::NonceUsed { nonce: captured_nonce() })),
-            ("NoRanges", hex!("6a05e465"), E::NoRanges(H::NoRanges {})),
+            (
+                "NonceUsed",
+                hex!("1be5cb2f"),
+                OWN,
+                E::NonceUsed(H::NonceUsed { nonce: captured_nonce() }),
+            ),
+            ("NoRanges", hex!("6a05e465"), OWN, E::NoRanges(H::NoRanges {})),
             (
                 "TooManyRanges",
                 hex!("34f94fea"),
+                OWN,
                 E::TooManyRanges(H::TooManyRanges { provided: n, max: U256::from(4u64) }),
             ),
             (
                 "DrawsNotSorted",
                 hex!("a2e9ebdb"),
+                OWN,
                 E::DrawsNotSorted(H::DrawsNotSorted { lp: LP, position: 1 }),
             ),
             (
                 "TokenHasNoVault",
                 hex!("0a057e82"),
+                OWN,
                 E::TokenHasNoVault(H::TokenHasNoVault { token: other }),
             ),
             (
                 "RangeNotCommitted",
                 hex!("8f9dff3c"),
+                OWN,
                 E::RangeNotCommitted(H::RangeNotCommitted { strategyId: n, lp: LP, position: 2 }),
             ),
             (
                 "RangeNotSingleSided",
                 hex!("1a0fc9ca"),
+                OWN,
                 E::RangeNotSingleSided(H::RangeNotSingleSided { lp: LP, position: 0 }),
             ),
-            ("PositionNotOnOutputSide", hex!("fbeb6447"), expected()),
+            ("PositionNotOnOutputSide", hex!("fbeb6447"), OWN, expected()),
             (
                 "PositionOverdrawn",
                 hex!("9da84719"),
+                OWN,
                 E::PositionOverdrawn(H::PositionOverdrawn { lp: LP, position: 0 }),
             ),
             (
                 "FillOutsideItsPositions",
                 hex!("8bf35716"),
+                OWN,
                 E::FillOutsideItsPositions(H::FillOutsideItsPositions {
                     sqrtPriceX96: U160::from(1u64) << 96,
                 }),
@@ -435,11 +468,13 @@ mod tests {
             (
                 "RanOutOfBacking",
                 hex!("dc7c66a9"),
+                OWN,
                 E::RanOutOfBacking(H::RanOutOfBacking { strategyId: n, shortfall: n }),
             ),
             (
                 "InsufficientSharedIdle",
                 hex!("0135bcdc"),
+                OWN,
                 E::InsufficientSharedIdle(H::InsufficientSharedIdle {
                     requested: n,
                     available: U256::ZERO,
@@ -448,22 +483,31 @@ mod tests {
             (
                 "TooManyDraws",
                 hex!("92fde8f4"),
+                OWN,
                 E::TooManyDraws(H::TooManyDraws { count: n, max: U256::from(4u64) }),
             ),
             (
                 "ClassNotRegistered",
                 hex!("f1f99109"),
+                OWN,
                 E::ClassNotRegistered(H::ClassNotRegistered { classId: n }),
             ),
-            ("ClassIsPaused", hex!("919a8006"), E::ClassIsPaused(H::ClassIsPaused { classId: n })),
+            (
+                "ClassIsPaused",
+                hex!("919a8006"),
+                OWN,
+                E::ClassIsPaused(H::ClassIsPaused { classId: n }),
+            ),
             (
                 "StrategyVenueBound",
                 hex!("7dd3ea88"),
+                OWN,
                 E::StrategyVenueBound(H::StrategyVenueBound { strategyId: n, venue: other }),
             ),
             (
                 "AccessControlUnauthorizedAccount",
                 hex!("e2517d3f"),
+                SHARED,
                 E::AccessControlUnauthorizedAccount(H::AccessControlUnauthorizedAccount {
                     account: HOOK,
                     role: b,
@@ -472,19 +516,22 @@ mod tests {
             (
                 "ReentrancyGuardReentrantCall",
                 hex!("3ee5aeb5"),
+                SHARED,
                 E::ReentrancyGuardReentrantCall(H::ReentrancyGuardReentrantCall {}),
             ),
-            ("NotPoolManager", hex!("ae18210a"), E::NotPoolManager(H::NotPoolManager {})),
-            ("ZeroAmount", hex!("1f2a2005"), E::ZeroAmount(H::ZeroAmount {})),
-            ("ZeroAddress", hex!("d92e233d"), E::ZeroAddress(H::ZeroAddress {})),
+            ("NotPoolManager", hex!("ae18210a"), SHARED, E::NotPoolManager(H::NotPoolManager {})),
+            ("ZeroAmount", hex!("1f2a2005"), SHARED, E::ZeroAmount(H::ZeroAmount {})),
+            ("ZeroAddress", hex!("d92e233d"), SHARED, E::ZeroAddress(H::ZeroAddress {})),
             (
                 "SafeERC20FailedOperation",
                 hex!("5274afe7"),
+                SHARED,
                 E::SafeERC20FailedOperation(H::SafeERC20FailedOperation { token: other }),
             ),
             (
                 "InvalidTick",
                 hex!("8b86327a"),
+                SHARED,
                 E::InvalidTick(H::InvalidTick { tick: alloy::primitives::aliases::I24::MAX }),
             ),
         ]
@@ -492,7 +539,9 @@ mod tests {
 
     /// Every error the decoder knows: its selector and README row, its decoding from inside the
     /// router's wrappers for both callbacks and bare, and the captured router revert where there
-    /// is one. The README lists nothing else.
+    /// is one. The README lists nothing else. Bare, a shared error is not Aqua0's: the router's own
+    /// pause, reentrancy guard and token transfers raise the same OpenZeppelin errors, and other
+    /// protocols in a route raise the signature, pool manager, tick and zero-value ones.
     #[test]
     fn every_error_decodes_and_is_in_the_readme() {
         assert_eq!(
@@ -508,7 +557,7 @@ mod tests {
         let errors = every_error();
         assert_eq!(errors.len(), Aqua0HookErrors::SELECTORS.len(), "one test value per error");
         let mut captured = 0;
-        for (name, selector, error) in errors {
+        for (name, selector, shared, error) in errors {
             assert_eq!(error.selector(), selector, "{name} selector");
             let signature = Aqua0HookErrors::SELECTORS
                 .iter()
@@ -541,13 +590,17 @@ mod tests {
                     "{name} router revert"
                 );
             }
-            // Bare, only the errors no other contract raises are Aqua0's.
-            let bare = if shared(&error) {
-                Aqua0Revert::Other { data: inner.clone().into() }
+            let bare = decode_revert(&inner, HOOK);
+            if shared {
+                assert_eq!(bare, Aqua0Revert::Other { data: inner.into() }, "{name} bare");
+                assert_eq!(bare.name(), None, "{name} bare");
             } else {
-                Aqua0Revert::Hook { callback: FixedBytes::ZERO, error }
-            };
-            assert_eq!(decode_revert(&inner, HOOK), bare, "{name} bare");
+                assert_eq!(
+                    bare,
+                    Aqua0Revert::Hook { callback: FixedBytes::ZERO, error },
+                    "{name} bare"
+                );
+            }
         }
         assert_eq!(captured, 5, "every captured router revert is checked");
     }
@@ -585,21 +638,6 @@ mod tests {
             };
             assert!(data.starts_with(&WrappedError::SELECTOR));
         }
-    }
-
-    /// The router's own pause, reentrancy guard and token transfers raise the same OpenZeppelin
-    /// errors, and other protocols in a route raise `ZeroAmount` and `ZeroAddress`; bare, none of
-    /// them is Aqua0's.
-    #[rstest]
-    #[case::paused(H::EnforcedPause {}.abi_encode())]
-    #[case::reentered(H::ReentrancyGuardReentrantCall {}.abi_encode())]
-    #[case::transfer_failed(H::SafeERC20FailedOperation { token: LP }.abi_encode())]
-    #[case::zero_amount(H::ZeroAmount {}.abi_encode())]
-    #[case::zero_address(H::ZeroAddress {}.abi_encode())]
-    fn a_bare_shared_error_is_not_aqua0s(#[case] data: Vec<u8>) {
-        let decoded = decode_revert(&data, HOOK);
-        assert_eq!(decoded, Aqua0Revert::Other { data: data.into() });
-        assert_eq!(decoded.name(), None);
     }
 
     /// A token's `Error(string)` from inside the fill comes back as text, with the callback.

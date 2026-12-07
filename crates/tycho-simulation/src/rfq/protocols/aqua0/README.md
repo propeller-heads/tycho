@@ -31,11 +31,12 @@ other sizes. Levels expire shortly after the backend prices them, and the feed w
 once they have. Gas per level is the backend's `gasEstimate` for that size.
 
 Besides the requested samples, `/state` adds a level at or just above Aqua0's minimum trade size,
-and one at 98% of the largest size Aqua0 can fully back at that moment, so a hold placed after the
-poll rarely makes it fail. Prices are linear between backed levels. An amount below the smallest
-backed level is refused, and so is one above the largest. `min_tvl_usd` compares the largest
-backed fill each way, valued in whichever token of the pair is in the builder's USD stablecoins; a
-pair with neither clears only a zero floor.
+and one a little under the largest size Aqua0 can fully back at that moment, so a hold placed after
+the poll rarely makes it fail. The margin is in
+[Aqua0's docs](https://docs.aqua0.xyz/docs/developers/tycho-rfq#quotes). Prices are linear between
+backed levels. An amount below the smallest backed level is refused, and so is one above the
+largest. `min_tvl_usd` compares the largest backed fill each way, valued in whichever token of the
+pair is in the builder's USD stablecoins; a pair with neither clears only a zero floor.
 
 A malformed entry in `/markets` is skipped with one warning for the list, and a list where every
 entry is malformed is a failed read. While `/markets` fails, the last list is used for up to five
@@ -60,8 +61,8 @@ limited time and reserves LP backing while it is open; the Aqua0 section of the
 is requested inside `encode_solutions`, so encode an Aqua0 route only to execute it. If `/quote`
 answers `429`, or `503` with `Retry-After` (Aqua0 does so while it cannot sign quotes), the client
 stops requesting approvals and publishes no Aqua0 markets until `Retry-After` has passed (at most
-five minutes), and an encode in the meantime fails with a recoverable error. There is no call to release a quote; its hold ends on its own, or at once
-if Aqua0 declines to sign it.
+five minutes), and an encode in the meantime fails with a recoverable error. There is no call to
+release a quote; its hold ends on its own, or at once if Aqua0 declines to sign it.
 
 Before it asks for the quote, the encoder prices the amount on the state (positive, within the
 backed sizes) and runs the V4 encoding once without hook data, so a swap that cannot be encoded
@@ -83,10 +84,13 @@ The hook binds the exact input, so a route with an Aqua0 swap must keep these ru
 
 The encoder checks only what it sees in its own swap: it is first in its group, it is not split, and
 its `estimated_amount_in` is non-zero. The route-level rules are the solver's to keep. A route that
-breaks them still gets a binding quote, which holds backing until its hold ends, and then reverts on
-chain instead of filling at another amount. In simulation, the state a fill returns quotes nothing
-more, so the same market cannot fill twice in a route. Simulation does not stop a route through two
-different Aqua0 markets; such a route encodes, reserves backing on both, and reverts on chain.
+breaks them still reserves backing until its quotes' holds end. Most such routes encode and then
+revert on chain instead of filling at another amount. When two Aqua0 markets split one input, the
+encoder refuses the split one and the call fails, but the route's swap groups are encoded in
+parallel, so the other market's quote is still requested. In simulation, the state a fill returns
+quotes nothing more, so the same market cannot fill twice in a route. Simulation does not stop a
+route through two different Aqua0 markets; such a route encodes, reserves backing on both, and
+reverts on chain.
 
 How several open quotes on one market are priced, and which landing orders fill, is in the same
 Aqua0 section of the solver docs. A quote that lands out of order reverts in `beforeSwap` with

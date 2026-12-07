@@ -323,7 +323,19 @@ pub(crate) fn check_signed_quote(
             return Ok(());
         }
     };
-    let deviation_bps = deviation_bps(&price_level_amount_out, &signed_quote.amount_out);
+    check_signed_quote_against_levels(swap, &price_level_amount_out, signed_quote)
+}
+
+/// As [`check_signed_quote`], against `price_level_amount_out`, what the price levels gave for
+/// `signed_quote.amount_in` when the caller priced it before requesting the quote.
+pub(crate) fn check_signed_quote_against_levels(
+    swap: &Swap,
+    price_level_amount_out: &BigUint,
+    signed_quote: &SignedQuote,
+) -> Result<(), EncodingError> {
+    let component = swap.component();
+    let labels = [("protocol", component.protocol_system.clone())];
+    let deviation_bps = deviation_bps(price_level_amount_out, &signed_quote.amount_out);
     debug!(
         target: "rfq_signed_quote",
         protocol = %component.protocol_system,
@@ -342,7 +354,7 @@ pub(crate) fn check_signed_quote(
     }
     let Some(max_shortfall_bps) = swap.max_signed_quote_shortfall_bps() else { return Ok(()) };
     match exceeds_shortfall_tolerance_by(
-        &price_level_amount_out,
+        price_level_amount_out,
         &signed_quote.amount_out,
         max_shortfall_bps,
     ) {

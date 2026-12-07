@@ -575,6 +575,12 @@ async fn main() {
 
                         match choice {
                             "simulate" => {
+                                // Encoding requests Aqua0's binding quote, which holds its
+                                // liquidity, so an Aqua0 swap is simulated only on its book.
+                                if component.protocol_system == aqua0::PROTOCOL_SYSTEM {
+                                    println!("\nAqua0 reserves liquidity for every quote it signs, so this example does not simulate Aqua0 swaps on chain. The price above is from its book. Choose Execute to fill it.\n");
+                                    continue;
+                                }
                                 println!("\nSimulating RFQ swap...");
                                 println!("Step 1: Encoding the permit2 transaction...");
                                 let approve_function_signature = "approve(address,uint256)";
@@ -818,7 +824,7 @@ async fn main() {
                                 )
                                 .expect("Failed to encode router call");
 
-                                let swap_request = TransactionRequest {
+                                let mut swap_request = TransactionRequest {
                                     to: Some(TxKind::Call(Address::from_slice(&swap_tx.to))),
                                     from: Some(signer.address()),
                                     value: Some(biguint_to_u256(&swap_tx.value)),
@@ -833,6 +839,23 @@ async fn main() {
                                     nonce: Some(nonce + 1),
                                     ..Default::default()
                                 };
+                                // An Aqua0 fill adds and removes its liquidity inside the swap,
+                                // so its gas limit comes from eth_estimateGas.
+                                if component.protocol_system == aqua0::PROTOCOL_SYSTEM {
+                                    swap_request.gas = None;
+                                    match provider
+                                        .estimate_gas(swap_request.clone())
+                                        .await
+                                    {
+                                        Ok(gas) => swap_request.gas = Some(gas),
+                                        Err(e) => {
+                                            eprintln!(
+                                                "\nFailed to estimate the swap's gas: {e:?}\n"
+                                            );
+                                            continue;
+                                        }
+                                    }
+                                }
 
                                 let swap_receipt = match provider
                                     .send_transaction(swap_request)

@@ -55,6 +55,12 @@ Then run the example:
 cargo run --release --example book_quickstart
 ```
 
+Aqua0 serves only the chains in the table above, not the example's default `ethereum`, so with `AQUA0_ENABLED=true` pick one of them:
+
+```rust
+cargo run --release --example book_quickstart -- --chain base
+```
+
 {% hint style="info" %}
 You’ll need to request credentials directly from each provider.
 {% endhint %}
@@ -245,9 +251,9 @@ After encoding, a signed RFQ quote is valid for only 1–3 seconds (Aqua0's for 
 * The route has one Aqua0 swap and no splits.
 * Its `estimated_amount_in` is exactly the solution's input, not a padded amount.
 
-A route that breaks one of these still encodes and reserves Aqua0 liquidity, then reverts on chain.
+A route that breaks one of these still reserves Aqua0 liquidity. Most such routes encode and then revert on chain. When two Aqua0 markets split one input, the encoder refuses the split one and the call fails, but Tycho encodes a route's swap groups in parallel, so the other market's quote is still requested and holds its liquidity.
 
-An Aqua0 quote can be filled for 45 seconds. Its liquidity stays reserved for about 60 seconds, until 15 seconds after that deadline, or until it fills. Aqua0 publishes these times in its <a href="https://docs.aqua0.xyz/docs/developers/tycho-rfq#quotes" target="_blank" rel="noopener noreferrer">Tycho RFQ docs</a>, and its <a href="https://api.aqua0.xyz/openapi.json" target="_blank" rel="noopener noreferrer">API reference</a> states them for `POST /api/tycho/rfq/quote`. Encode an Aqua0 route only to execute it.
+An Aqua0 quote can be filled for longer than the other venues' quotes, and its liquidity stays reserved a little past that, or until it fills. Aqua0's <a href="https://docs.aqua0.xyz/docs/developers/tycho-rfq#quotes" target="_blank" rel="noopener noreferrer">Tycho RFQ docs</a> give both times. Encode an Aqua0 route only to execute it.
 
 Aqua0 prices each new quote on a market as if the open quotes before it in the same direction fill, so it prices a later quote past the earlier ones. Same-direction quotes from separate `encode_solutions` calls, made one after another, all fill when they land in the order they were signed. Two cases revert in the hook's `beforeSwap`: an earlier same-direction quote that lands after a later one, and a quote in the other direction that lands after a fill it was signed before.
 
@@ -315,7 +321,7 @@ cargo run --release --example book_quickstart
 
 Once the best swap is found you can:
 
-1. **Simulate the swap:** Tests the swap without executing it on-chain. It simulates an approval (for permit2) and a swap transaction on the node. If the status is `false`, the simulation has failed. You can print the full simulation output for detailed failure information.
+1. **Simulate the swap:** Tests the swap without executing it on-chain. It simulates an approval (for permit2) and a swap transaction on the node. If the status is `false`, the simulation has failed. You can print the full simulation output for detailed failure information. An Aqua0 swap is not simulated on chain, because encoding it requests a binding quote that holds Aqua0 liquidity, so the example shows only its book price.
 2. **Execute the swap:** Performs the swap on-chain using your real funds. The process performs an approval (for permit2) and a swap transaction. You'll receive transaction hashes and statuses. After a successful execution, the program will exit. If the transaction fails, the program continues to stream new price updates.
 3. **Skip this swap:** Ignores this swap. Then the program resumes listening for price updates.
 

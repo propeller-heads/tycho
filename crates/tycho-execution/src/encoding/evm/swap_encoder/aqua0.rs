@@ -14,8 +14,8 @@ use super::uniswap_v4::{UniswapV4SwapEncoder, UniswapV4UserData};
 use crate::encoding::{
     errors::EncodingError,
     evm::utils::{
-        check_signed_quote, create_encoding_runtime, get_static_attribute, on_blocking_thread,
-        SafeRuntime,
+        check_signed_quote_against_levels, create_encoding_runtime, get_static_attribute,
+        on_blocking_thread, SafeRuntime,
     },
     models::{EncodingContext, Swap},
     swap_encoder::SwapEncoder,
@@ -34,8 +34,9 @@ use crate::encoding::{
 /// - the route has no splits,
 /// - its `estimated_amount_in` equals the solution's `amount_in`.
 ///
-/// A route that breaks one of these is still encoded, and its binding quote reserves Aqua0 backing,
-/// but the transaction reverts on chain instead of filling at another amount.
+/// A route that breaks one of these still reserves Aqua0 backing. Most such routes encode and then
+/// revert on chain instead of filling at another amount. When this encoder refuses a split Aqua0
+/// swap, the route's other swap groups, encoded in parallel, still request their quotes.
 #[derive(Clone)]
 pub struct Aqua0SwapEncoder {
     v4: UniswapV4SwapEncoder,
@@ -116,8 +117,11 @@ impl SwapEncoder for Aqua0SwapEncoder {
 
         // The binding quote reserves backing, so everything that can be checked without it is
         // checked first: a positive amount within the backed sizes, then every static check of
-        // the V4 encoding.
-        protocol_state.get_amount_out(amount_in.clone(), swap.token_in(), swap.token_out())?;
+        // the V4 encoding. The signed quote is compared with this price, since the levels can
+        // expire while the quote is requested.
+        let level_amount_out = protocol_state
+            .get_amount_out(amount_in.clone(), swap.token_in(), swap.token_out())?
+            .amount;
         self.v4.encode_swap(
             &swap
                 .clone()
@@ -142,7 +146,6 @@ impl SwapEncoder for Aqua0SwapEncoder {
                     .await
             })
         })??;
-        check_signed_quote(swap, protocol_state.as_ref(), &signed_quote)?;
         if signed_quote.base_token != swap.token_in().address ||
             signed_quote.quote_token != swap.token_out().address ||
             signed_quote.amount_in != amount_in
@@ -151,6 +154,7 @@ impl SwapEncoder for Aqua0SwapEncoder {
                 "Aqua0 binding quote does not match the encoded swap".into(),
             ));
         }
+        check_signed_quote_against_levels(swap, &level_amount_out, &signed_quote)?;
         check_deadline(&signed_quote.quote_attributes)?;
         user_data.hook_data = signed_quote
             .quote_attributes
@@ -245,22 +249,15 @@ mod tests {
         deadline: u64,
         user_data: Option<&str>,
     ) -> (Swap, EncodingContext, Aqua0SwapEncoder, Quotes) {
-        build_fixture(
-            static_attributes,
-            level_amount_out,
-            deadline,
-            user_data,
-            BigUint::from(1_000u32),
-        )
+        build_fixture(static_attributes, level_amount_out, deadline, user_data, |_| {})
     }
 
-    /// As [`fixture`], with a signed quote for `quote_amount_in`.
-    fn fixture_with_quote(
-        static_attributes: HashMap<String, Bytes>,
+    /// As [`fixture`], with `change` applied to the state that signs the quote.
+    fn fixture_with_state(
         level_amount_out: Option<BigUint>,
-        quote_amount_in: BigUint,
+        change: impl FnOnce(&mut MockRFQState),
     ) -> (Swap, EncodingContext, Aqua0SwapEncoder, Quotes) {
-        build_fixture(static_attributes, level_amount_out, u64::MAX, None, quote_amount_in)
+        build_fixture(pool_attributes(), level_amount_out, u64::MAX, None, change)
     }
 
     fn build_fixture(
@@ -268,7 +265,7 @@ mod tests {
         level_amount_out: Option<BigUint>,
         deadline: u64,
         user_data: Option<&str>,
-        quote_amount_in: BigUint,
+        change: impl FnOnce(&mut MockRFQState),
     ) -> (Swap, EncodingContext, Aqua0SwapEncoder, Quotes) {
         let token_in = Bytes::from("0x4200000000000000000000000000000000000006");
         let token_out = Bytes::from("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
@@ -277,14 +274,13 @@ mod tests {
             static_attributes,
             ..Default::default()
         };
-        let state = MockRFQState {
-            quote_amount_in: Some(quote_amount_in),
+        let mut state = MockRFQState {
             quote_amount_out: BigUint::from(2_000u32),
             quote_data: quote_data(Bytes::from("0xdeadbeef"), deadline),
             level_amount_out,
-            delay: Default::default(),
-            received_origins: Default::default(),
+            ..Default::default()
         };
+        change(&mut state);
         let quotes = Arc::clone(&state.received_origins);
         let mut swap = Swap::new(
             component,
@@ -439,11 +435,10 @@ mod tests {
     /// the price-level check.
     #[test]
     fn refuses_a_signed_quote_for_another_amount() {
-        let (swap, context, encoder, _) = fixture_with_quote(
-            pool_attributes(),
-            Some(BigUint::from(2_000u32)),
-            BigUint::from(999u32),
-        );
+        let (swap, context, encoder, _) =
+            fixture_with_state(Some(BigUint::from(2_000u32)), |state| {
+                state.quote_amount_in = Some(BigUint::from(999u32))
+            });
         let error = encoder
             .encode_swap(&swap, &context)
             .unwrap_err();
@@ -452,6 +447,34 @@ mod tests {
                 if message.contains("does not match the encoded swap")),
             "{error}"
         );
+    }
+
+    /// A quote signed further below the price levels than `max_signed_quote_shortfall_bps` allows
+    /// is refused. The price is the one taken before the quote was requested, so the limit holds
+    /// when the levels expire while the quote is in flight.
+    #[test]
+    fn refuses_a_signed_quote_below_the_allowed_shortfall() {
+        for levels_expire_on_quote in [false, true] {
+            let encode = |max_shortfall_bps| {
+                let (swap, context, encoder, _) =
+                    fixture_with_state(Some(BigUint::from(2_000u32)), |state| {
+                        // 50 bps under the 2,000 the levels give.
+                        state.quote_amount_out = BigUint::from(1_990u32);
+                        state.levels_expire_on_quote = levels_expire_on_quote;
+                    });
+                encoder.encode_swap(
+                    &swap.with_max_signed_quote_shortfall_bps(max_shortfall_bps),
+                    &context,
+                )
+            };
+            let refused = encode(49);
+            assert!(
+                matches!(refused, Err(EncodingError::RecoverableError(ref message))
+                    if message.contains("signed 50 bps below its price levels")),
+                "levels expire on quote: {levels_expire_on_quote}, {refused:?}"
+            );
+            assert!(encode(50).is_ok(), "levels expire on quote: {levels_expire_on_quote}");
+        }
     }
 
     #[test]

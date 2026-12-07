@@ -560,6 +560,51 @@ pub mod tests {
         );
     }
 
+    /// One full `/state` answer, every field Aqua0 sends kept as recorded, becomes a book that
+    /// prices its levels and carries their gas.
+    #[test]
+    fn a_full_recorded_state_becomes_a_book() {
+        let raw: serde_json::Value = serde_json::from_str(ARBITRUM_STATE).unwrap();
+        let level = &raw["directions"]["zeroForOne"][0];
+        assert!(raw["gasEstimateSource"].is_string(), "the recording is trimmed");
+        assert!(
+            level["routePlan"].is_object() && level["ranges"].is_array(),
+            "the recording is trimmed"
+        );
+
+        let state = recorded(ARBITRUM_STATE);
+        let market = market_of(&state);
+        let usdc = token(&market.tokens[0], Chain::Arbitrum);
+        let dai = Token::new(
+            &Bytes::from_str(&market.tokens[1]).unwrap(),
+            "DAI",
+            18,
+            0,
+            &[Some(10_000)],
+            Chain::Arbitrum,
+            100,
+        );
+        let book = book(&client("http://localhost", 42161), &market, state, &usdc, &dai, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            book.component.id.to_string(),
+            "0x3fa34f9eb61c1e9e5f5d18740b2cca6a071377f37f81c84635b41d0207c99abe"
+        );
+        // Only USDC -> DAI is backed in this recording.
+        assert_eq!(
+            decode_swap_directions(&book.component.static_attributes[SWAP_DIRECTIONS_ATTRIBUTE])
+                .unwrap(),
+            vec![(usdc.address.clone(), dai.address.clone())]
+        );
+        let fill = book
+            .state
+            .get_amount_out(BigUint::from(10_000_000u32), &usdc, &dai)
+            .unwrap();
+        assert_eq!(fill.amount, BigUint::from(9_997_482_803_695_462_804u64));
+        assert_eq!(fill.gas, BigUint::from(718_399u32));
+    }
+
     #[test]
     fn a_state_that_does_not_match_its_market_is_refused() {
         type Change = fn(&mut Aqua0StateResponse);
