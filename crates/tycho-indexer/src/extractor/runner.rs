@@ -642,7 +642,10 @@ pub(crate) fn compute_start_block(
 
 #[cfg(test)]
 mod test {
-    use std::{collections::BTreeMap, time::Duration};
+    use std::{
+        collections::{BTreeMap, HashSet},
+        time::Duration,
+    };
 
     use metrics_util::{
         debugging::{DebugValue, DebuggingRecorder, Snapshotter},
@@ -836,6 +839,85 @@ mod test {
             .await
             .unwrap();
         assert_eq!(msgs.len(), 1);
+    }
+
+    fn pause_msg(
+        partial_block_index: Option<u32>,
+        paused: &[&str],
+        unpaused: &[&str],
+        component_tvl: &[(&str, f64)],
+    ) -> ExtractorMsg {
+        let ids = |ids: &[&str]| {
+            ids.iter()
+                .map(ToString::to_string)
+                .collect()
+        };
+        Arc::new(BlockAggregatedChanges {
+            partial_block_index,
+            paused_components: ids(paused),
+            unpaused_components: ids(unpaused),
+            component_tvl: component_tvl
+                .iter()
+                .map(|(id, tvl)| (id.to_string(), *tvl))
+                .collect(),
+            ..Default::default()
+        })
+    }
+
+    fn route(partial_pause_events: &mut PartialPauseEvents, msg: ExtractorMsg) -> ExtractorMsg {
+        ExtractorRunner::route_pause_events(partial_pause_events, msg)
+    }
+
+    #[test]
+    fn test_route_pause_events_partial_then_full() {
+        let mut partial_pause_events = PartialPauseEvents::default();
+        let partial = pause_msg(Some(0), &["a"], &["b"], &[("b", 5.0)]);
+
+        let sent_partial = route(&mut partial_pause_events, Arc::clone(&partial));
+        let full = route(&mut partial_pause_events, pause_msg(None, &[], &[], &[]));
+
+        assert_eq!(sent_partial, partial);
+        assert_eq!(full, pause_msg(None, &["a"], &["b"], &[("b", 5.0)]));
+    }
+
+    #[test]
+    fn test_route_pause_events_full_message_wins() {
+        let mut partial_pause_events = PartialPauseEvents::default();
+        route(
+            &mut partial_pause_events,
+            pause_msg(Some(0), &["a"], &["b", "c"], &[("b", 5.0), ("c", 6.0)]),
+        );
+
+        let full = route(
+            &mut partial_pause_events,
+            pause_msg(None, &["c"], &["a"], &[("a", 1.0), ("b", 9.0)]),
+        );
+
+        assert_eq!(full, pause_msg(None, &["c"], &["a", "b"], &[("a", 1.0), ("b", 9.0)]));
+    }
+
+    #[test]
+    fn test_route_pause_events_full_revert() {
+        let mut partial_pause_events = PartialPauseEvents::default();
+        route(&mut partial_pause_events, pause_msg(Some(0), &["a"], &[], &[]));
+        let mut revert = BlockAggregatedChanges::clone(&pause_msg(None, &[], &[], &[]));
+        revert.revert = true;
+
+        let sent = route(&mut partial_pause_events, Arc::new(revert));
+
+        assert!(sent.revert);
+        assert_eq!(sent.paused_components, HashSet::from(["a".to_string()]));
+    }
+
+    #[test]
+    fn test_route_pause_events_second_full_message() {
+        let mut partial_pause_events = PartialPauseEvents::default();
+        route(&mut partial_pause_events, pause_msg(Some(0), &["a"], &[], &[]));
+        route(&mut partial_pause_events, pause_msg(None, &[], &[], &[]));
+
+        let second = route(&mut partial_pause_events, pause_msg(None, &[], &[], &[]));
+
+        assert_eq!(second, pause_msg(None, &[], &[], &[]));
     }
 
     #[test]
