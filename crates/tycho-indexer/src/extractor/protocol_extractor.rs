@@ -5553,7 +5553,7 @@ mod test {
         block: u64,
         finality: u64,
         txs: Vec<TransactionChanges>,
-    ) {
+    ) -> ExtractorMsg {
         let cursor = format!("cursor@{block}");
         extractor
             .handle_tick_scoped_data(pb_fixtures::pb_block_scoped_data(
@@ -5567,7 +5567,7 @@ mod test {
             ))
             .await
             .unwrap()
-            .unwrap();
+            .unwrap()
     }
 
     async fn partial_block(
@@ -5576,7 +5576,7 @@ mod test {
         partial_index: u32,
         finality: u64,
         txs: Vec<TransactionChanges>,
-    ) {
+    ) -> ExtractorMsg {
         let cursor = format!("cursor@{block}_p{partial_index}");
         let mut partial = pb_fixtures::pb_block_scoped_data(
             &PbBlockChanges {
@@ -5593,7 +5593,7 @@ mod test {
             .handle_tick_scoped_data(partial)
             .await
             .unwrap()
-            .unwrap();
+            .unwrap()
     }
 
     fn component_creation_tx(
@@ -5703,6 +5703,224 @@ mod test {
         gw.expect_flushed_block_height()
             .returning(|| None);
         gw
+    }
+
+    async fn create_extractor_with_pause_registry(
+        gw: MockExtractorGateway,
+        pause_registry: Arc<RwLock<PauseRegistry>>,
+    ) -> TestExtractor {
+        create_extractor(gw)
+            .await
+            .with_pause_registry(pause_registry)
+    }
+
+    fn queue_pause_event(registry: &RwLock<PauseRegistry>, event: PauseEvent) {
+        registry
+            .write()
+            .unwrap()
+            .apply_for_test(TEST_PROTOCOL, event);
+    }
+
+    fn component_ids(ids: &[&str]) -> HashSet<ComponentId> {
+        ids.iter()
+            .map(ToString::to_string)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn test_pause_events_pause_and_unpause() {
+        let mut gw = revert_test_gateway();
+        gw.expect_get_component_tvls()
+            .times(1)
+            .returning(|_| Ok(HashMap::new()));
+        let registry = Arc::<RwLock<PauseRegistry>>::default();
+        let extractor = create_extractor_with_pause_registry(gw, Arc::clone(&registry)).await;
+
+        queue_pause_event(&registry, PauseEvent::Pause("pool".into()));
+        let paused = full_block(&extractor, 1, 1, vec![]).await;
+        queue_pause_event(&registry, PauseEvent::Unpause("pool".into()));
+        let unpaused = full_block(&extractor, 2, 1, vec![]).await;
+
+        assert_eq!(paused.paused_components, component_ids(&["pool"]));
+        assert!(paused.unpaused_components.is_empty());
+        assert!(unpaused.paused_components.is_empty());
+        assert_eq!(unpaused.unpaused_components, component_ids(&["pool"]));
+        assert!(unpaused.component_tvl.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_pause_events_unpause_tvl() {
+        let mut gw = revert_test_gateway();
+        gw.expect_get_component_tvls()
+            .withf(|ids| ids == ["pool"])
+            .times(1)
+            .returning(|_| Ok(HashMap::from([("pool".to_string(), 12.5)])));
+        let registry = Arc::<RwLock<PauseRegistry>>::default();
+        let extractor = create_extractor_with_pause_registry(gw, Arc::clone(&registry)).await;
+        queue_pause_event(&registry, PauseEvent::Pause("pool".into()));
+        queue_pause_event(&registry, PauseEvent::Unpause("pool".into()));
+
+        let msg = full_block(&extractor, 1, 1, vec![]).await;
+
+        assert_eq!(msg.unpaused_components, component_ids(&["pool"]));
+        assert_eq!(msg.component_tvl, HashMap::from([("pool".to_string(), 12.5)]));
+    }
+
+    #[tokio::test]
+    async fn test_pause_events_new_component_already_paused() {
+        let registry = Arc::<RwLock<PauseRegistry>>::default();
+        let extractor =
+            create_extractor_with_pause_registry(revert_test_gateway(), Arc::clone(&registry))
+                .await;
+        queue_pause_event(&registry, PauseEvent::Pause("pool".into()));
+        let before_creation = full_block(&extractor, 1, 1, vec![]).await;
+
+        let creation =
+            full_block(&extractor, 2, 1, vec![component_creation_tx(2, 1, "pool", &[])]).await;
+
+        assert_eq!(before_creation.paused_components, component_ids(&["pool"]));
+        assert!(creation
+            .new_protocol_components
+            .contains_key("pool"));
+        assert_eq!(creation.paused_components, component_ids(&["pool"]));
+    }
+
+    #[tokio::test]
+    async fn test_pause_events_partial_blocks() {
+        let registry = Arc::<RwLock<PauseRegistry>>::default();
+        let extractor =
+            create_extractor_with_pause_registry(revert_test_gateway(), Arc::clone(&registry))
+                .await;
+
+        queue_pause_event(&registry, PauseEvent::Pause("a".into()));
+        let first = partial_block(&extractor, 1, 0, 1, vec![]).await;
+        let second = partial_block(&extractor, 1, 1, 1, vec![]).await;
+        queue_pause_event(&registry, PauseEvent::Pause("b".into()));
+        let third = partial_block(&extractor, 1, 2, 1, vec![]).await;
+        queue_pause_event(&registry, PauseEvent::Pause("c".into()));
+        let full = extractor
+            .collect_and_process_full_block("cursor@1".to_string(), 1, None)
+            .await
+            .unwrap()
+            .unwrap();
+        let next = partial_block(&extractor, 2, 0, 1, vec![]).await;
+
+        assert_eq!(first.paused_components, component_ids(&["a"]));
+        assert!(second.paused_components.is_empty());
+        assert_eq!(third.paused_components, component_ids(&["b"]));
+        assert!(full.paused_components.is_empty());
+        assert_eq!(next.paused_components, component_ids(&["c"]));
+    }
+
+    #[tokio::test]
+    async fn test_pause_events_full_revert() {
+        let registry = Arc::<RwLock<PauseRegistry>>::default();
+        let extractor =
+            create_extractor_with_pause_registry(revert_test_gateway(), Arc::clone(&registry))
+                .await;
+        full_block(&extractor, 1, 1, vec![]).await;
+        full_block(&extractor, 2, 1, vec![]).await;
+        queue_pause_event(&registry, PauseEvent::Pause("pool".into()));
+
+        let revert = extractor
+            .handle_revert(undo_to(1))
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert!(revert.revert);
+        assert_eq!(revert.paused_components, component_ids(&["pool"]));
+    }
+
+    #[tokio::test]
+    async fn test_pause_events_partial_revert() {
+        let registry = Arc::<RwLock<PauseRegistry>>::default();
+        let extractor =
+            create_extractor_with_pause_registry(revert_test_gateway(), Arc::clone(&registry))
+                .await;
+        full_block(&extractor, 1, 1, vec![]).await;
+        partial_block(&extractor, 2, 0, 1, vec![]).await;
+        queue_pause_event(&registry, PauseEvent::Pause("pool".into()));
+
+        let revert = extractor
+            .handle_revert(undo_to(1))
+            .await
+            .unwrap()
+            .unwrap();
+        let partial = partial_block(&extractor, 2, 0, 1, vec![]).await;
+        let full = extractor
+            .collect_and_process_full_block("cursor@2".to_string(), 1, None)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(revert.partial_block_index, Some(0));
+        assert_eq!(revert.paused_components, component_ids(&["pool"]));
+        assert!(partial.paused_components.is_empty());
+        assert!(full.paused_components.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_pause_events_unpause_with_new_tvl() {
+        let mut gw = revert_test_gateway();
+        gw.expect_get_component_tvls().times(0);
+        let registry = Arc::<RwLock<PauseRegistry>>::default();
+        let extractor = create_extractor_with_pause_registry(gw, Arc::clone(&registry)).await;
+        queue_pause_event(&registry, PauseEvent::Pause("pool".into()));
+        queue_pause_event(&registry, PauseEvent::Unpause("pool".into()));
+        let mut msg = BlockAggregatedChanges {
+            component_tvl: HashMap::from([("pool".to_string(), 7.0)]),
+            ..Default::default()
+        };
+
+        extractor
+            .add_pause_events(&mut msg)
+            .await
+            .unwrap();
+
+        assert_eq!(msg.unpaused_components, component_ids(&["pool"]));
+        assert_eq!(msg.component_tvl, HashMap::from([("pool".to_string(), 7.0)]));
+    }
+
+    #[tokio::test]
+    async fn test_pause_events_tvl_read_error() {
+        let mut gw = revert_test_gateway();
+        gw.expect_get_component_tvls()
+            .times(1)
+            .returning(|_| Err(StorageError::Unexpected("db down".to_string())));
+        gw.expect_get_component_tvls()
+            .times(1)
+            .returning(|_| Ok(HashMap::new()));
+        let registry = Arc::<RwLock<PauseRegistry>>::default();
+        let extractor = create_extractor_with_pause_registry(gw, Arc::clone(&registry)).await;
+        queue_pause_event(&registry, PauseEvent::Pause("pool".into()));
+        queue_pause_event(&registry, PauseEvent::Unpause("pool".into()));
+        let mut failed = BlockAggregatedChanges::default();
+        let mut next = BlockAggregatedChanges::default();
+
+        let failed_result = extractor
+            .add_pause_events(&mut failed)
+            .await;
+        extractor
+            .add_pause_events(&mut next)
+            .await
+            .unwrap();
+
+        assert!(failed_result.is_err());
+        assert_eq!(next.unpaused_components, component_ids(&["pool"]));
+    }
+
+    #[tokio::test]
+    async fn test_pause_events_nothing_paused() {
+        let extractor =
+            create_extractor_with_pause_registry(revert_test_gateway(), Arc::default()).await;
+
+        let msg =
+            full_block(&extractor, 1, 1, vec![component_creation_tx(1, 1, "pool", &[])]).await;
+
+        assert!(msg.paused_components.is_empty());
+        assert!(msg.unpaused_components.is_empty());
+        assert!(msg.component_tvl.is_empty());
     }
 
     #[tokio::test]

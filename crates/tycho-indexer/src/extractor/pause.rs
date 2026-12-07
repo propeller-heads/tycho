@@ -152,6 +152,23 @@ impl SystemPauses {
     }
 }
 
+#[cfg(test)]
+impl PauseRegistry {
+    /// Pauses or unpauses a component of protocol `system` as a refresh would, queuing the event.
+    pub(crate) fn apply_for_test(&mut self, system: &str, event: PauseEvent) {
+        let pauses = self
+            .systems
+            .entry(system.to_string())
+            .or_default();
+        let mut now_paused = pauses.paused.clone();
+        match event {
+            PauseEvent::Pause(id) => now_paused.insert(id),
+            PauseEvent::Unpause(id) => now_paused.remove(&id),
+        };
+        pauses.replace_paused(now_paused, true);
+    }
+}
+
 fn group_by_system(pauses: Vec<ComponentPause>) -> HashMap<ProtocolSystem, HashSet<ComponentId>> {
     let mut grouped: HashMap<ProtocolSystem, HashSet<ComponentId>> = HashMap::new();
     for pause in pauses {
@@ -438,5 +455,25 @@ mod tests {
 
         assert_eq!(first, vec![PauseEvent::Pause("a".to_string())]);
         assert!(second.is_empty());
+    }
+
+    #[test]
+    fn test_requeue_events() {
+        let mut registry = PauseRegistry::default();
+        registry.apply_for_test(EXTRACTED, PauseEvent::Pause("a".to_string()));
+        registry.apply_for_test(EXTRACTED, PauseEvent::Pause("b".to_string()));
+        let drained = registry.drain_events(EXTRACTED);
+        registry.apply_for_test(EXTRACTED, PauseEvent::Pause("c".to_string()));
+
+        registry.requeue_events(EXTRACTED, drained);
+
+        assert_eq!(
+            registry.drain_events(EXTRACTED),
+            vec![
+                PauseEvent::Pause("a".to_string()),
+                PauseEvent::Pause("b".to_string()),
+                PauseEvent::Pause("c".to_string())
+            ]
+        );
     }
 }
