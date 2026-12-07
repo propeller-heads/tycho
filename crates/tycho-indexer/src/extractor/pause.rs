@@ -519,6 +519,18 @@ mod tests {
     }
 
     #[test]
+    fn test_has_pending_events() {
+        let mut registry = PauseRegistry::default();
+        assert!(!registry.has_pending_events(EXTRACTED));
+
+        registry.apply_for_test(EXTRACTED, PauseEvent::Pause("a".to_string()));
+        assert!(registry.has_pending_events(EXTRACTED));
+
+        registry.drain_events(EXTRACTED);
+        assert!(!registry.has_pending_events(EXTRACTED));
+    }
+
+    #[test]
     fn test_requeue_events() {
         let mut registry = PauseRegistry::default();
         registry.apply_for_test(EXTRACTED, PauseEvent::Pause("a".to_string()));
