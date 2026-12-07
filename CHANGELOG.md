@@ -1,3 +1,18 @@
+## [0.552.0](https://github.com/propeller-heads/tycho/compare/0.551.2...0.552.0) (2026-12-07)
+
+
+### Features
+
+* **execution:** register the Kipseli executor on Base ([f92c190](https://github.com/propeller-heads/tycho/commit/f92c190f463ac668bca255617961f2add358157f))
+
+## [0.551.2](https://github.com/propeller-heads/tycho/compare/0.551.1...0.551.2) (2026-12-04)
+
+
+### Bug Fixes
+
+* **simulation:** raise LunarBase gas estimate to 240k ([8d812bb](https://github.com/propeller-heads/tycho/commit/8d812bbdecee77a3d3de5d007483bbea15fe8a07))
+* **simulation:** set LunarBase gas estimate to 150k ([d9e64d7](https://github.com/propeller-heads/tycho/commit/d9e64d7595e0f89333fada76c2013c044ec1f253))
+
 ## [0.551.1](https://github.com/propeller-heads/tycho/compare/0.551.0...0.551.1) (2026-12-04)
 
 

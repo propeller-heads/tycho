@@ -230,9 +230,6 @@ Records look like this (`.claude/knowledge/*.md`, below each file's `<!-- pieces
    the pass that sees every layer of the change; when no pass does, run a contract pass of its own
    with `architecture.md` and the files of every layer. Give each earlier finding to the pass whose
    records cover it (by the rule it cites, else by subject and file; else the pass owning the file).
-   For a PR that touches a Substreams package, list the open PRs on the same package
-   (`gh pr list --state open --search <package path>`) for the pass, which checks
-   `bundle-fixes-sharing-a-resync`; for a stack, leave out the stack's own PRs.
 
 ## Review (all at once)
 
