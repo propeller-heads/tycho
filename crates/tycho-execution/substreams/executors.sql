@@ -72,6 +72,7 @@ INSERT INTO executors (chain, address, protocol_systems) VALUES
     ('base', '0xb8644a264a4b765e60c4a65fb8049eae1a791d97', ARRAY['rfq:metric']),
     ('base', '0xbf9b925b6f5f6a5919f70e62d56403948f27f882', ARRAY['pancakeswap_v3', 'uniswap_v3']),
     ('base', '0xbfb5fbfd4c4182d3a1df91ced45335c543bed3f0', ARRAY['rfq:bebop']),
+    ('base', '0xc1717fe386a3597cfdddd5b3ad9273209b6ddb0a', ARRAY['pamm:kipseli']),
     ('base', '0xcdf4e28676b9f2e8c6a722eb163e0c2f9c0716b7', ARRAY['rfq:bebop']),
     ('base', '0xd17dde2936e24eacb7076f23ceff36fc165c9fae', ARRAY['subsidy']),
     ('base', '0xd689b184c250e543eb3938d524733ff6b4cfc296', ARRAY['uniswap_v2']),
