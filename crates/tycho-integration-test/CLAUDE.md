@@ -55,7 +55,7 @@ shows up as a failure.
   - `protocol_stream_processor.rs`: Handles on-chain protocol updates — applies deltas to
     `ProtocolSim` instances, runs `get_amount_out` simulations, validates via RPC execution.
     Swaps are executed on the update block's state, in that block's context. Two lists are the
-    exception: `NEXT_BLOCK_PROTOCOLS` (`main.rs`) and, for the protocols of one chain,
+    exception: `NEXT_BLOCK_PROTOCOLS` (`tycho_test::execution`) and, for the protocols of one chain,
     `NEXT_BLOCK_CHAIN_PROTOCOLS`. The decoder prices their pools for the next block through
     `ProtocolSim::apply_block` (number + 1, timestamp + `block_time_secs`). Their quotes move
     with time, so a full block's swaps execute in that next block's context
