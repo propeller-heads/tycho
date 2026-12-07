@@ -2448,6 +2448,16 @@ pub trait ExtractorGateway: Send + Sync {
         &self,
         accounts: &[Address],
     ) -> Result<HashMap<Address, HashMap<Address, AccountBalance>>, StorageError>;
+
+    /// Returns the stored TVL of each component in `component_ids`. Components without a stored
+    /// TVL are left out of the map.
+    ///
+    /// # Errors
+    /// Returns a [`StorageError`] only on an underlying store failure, never for missing ids.
+    async fn get_component_tvls<'a>(
+        &self,
+        component_ids: &[&'a str],
+    ) -> Result<HashMap<ComponentId, f64>, StorageError>;
 }
 
 impl ExtractorPgGateway {
@@ -2801,6 +2811,17 @@ impl ExtractorGateway for ExtractorPgGateway {
         self.state_gateway
             .get_account_balances(&self.chain, Some(accounts), None)
             .await
+    }
+
+    /// Component ids are unique per chain, so the protocol system is left unconstrained.
+    async fn get_component_tvls<'a>(
+        &self,
+        component_ids: &[&'a str],
+    ) -> Result<HashMap<ComponentId, f64>, StorageError> {
+        self.state_gateway
+            .get_component_tvls(&self.chain, None, Some(component_ids), None)
+            .await
+            .map(|tvls| tvls.entity)
     }
 }
 
