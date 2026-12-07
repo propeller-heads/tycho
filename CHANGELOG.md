@@ -1,3 +1,10 @@
+## [0.552.2](https://github.com/propeller-heads/tycho/compare/0.552.1...0.552.2) (2026-12-07)
+
+
+### Bug Fixes
+
+* **execution:** restore the Etherscan-API response parse ([4e12b9e](https://github.com/propeller-heads/tycho/commit/4e12b9ed433c344678ca23f86c7ccea995bfb05b))
+
 ## [0.552.1](https://github.com/propeller-heads/tycho/compare/0.552.0...0.552.1) (2026-12-07)
 
 
