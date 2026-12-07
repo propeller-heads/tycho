@@ -69,10 +69,7 @@ function getHardhatStandardJsonInput(contractsDir, contractFqn) {
     const buildInfoPath = path.resolve(path.dirname(dbgPath), buildInfo);
     const info = JSON.parse(fs.readFileSync(buildInfoPath, "utf8"));
 
-    return {
-        standardJson: JSON.stringify(info.input),
-        compilerVersion: `v${info.solcLongVersion}`,
-    };
+    return {input: info.input, solcLongVersion: info.solcLongVersion};
 }
 
 /**
@@ -87,7 +84,7 @@ async function verifyOnEtherscanApi({network, address, contractFqn, constructorA
 
     console.log(`Verifying on ${config.apiUrl} (chain ${config.chainId})...`);
     const contractsDir = path.resolve(__dirname, "..");
-    const {standardJson, compilerVersion} = getHardhatStandardJsonInput(
+    const {input, solcLongVersion} = getHardhatStandardJsonInput(
         contractsDir,
         contractFqn
     );
@@ -97,8 +94,8 @@ async function verifyOnEtherscanApi({network, address, contractFqn, constructorA
         codeformat: "solidity-standard-json-input",
         contractaddress: address,
         contractname: contractFqn,
-        compilerversion: compilerVersion,
-        sourceCode: standardJson,
+        compilerversion: `v${solcLongVersion}`,
+        sourceCode: JSON.stringify(input),
         // The misspelling is the Etherscan API's own parameter name.
         constructorArguements: encodeConstructorArgs(
             contractsDir,
@@ -170,6 +167,93 @@ async function verifyOnExplorer({network, address, contractFqn, constructorArgs}
         address,
         constructorArguments: constructorArgs,
     });
+}
+
+const SOURCIFY_API = "https://sourcify.dev/server";
+
+// Sourcify answers errors such as `already_verified` (409) with a JSON body,
+// so the status alone does not decide. A body that is not JSON, such as a
+// proxy's 429 or 502 page, is reported with its status.
+async function fetchSourcifyJson(url, options) {
+    const res = await fetch(url, options);
+    const text = await res.text();
+    try {
+        return JSON.parse(text);
+    } catch {
+        throw new Error(
+            `Sourcify answered ${url} with HTTP ${res.status}: ${text.slice(0, 200)}`
+        );
+    }
+}
+
+/**
+ * Verify on Sourcify with the artifact's own build-info, then wait for the
+ * result. Some integrators route only through contracts whose source Sourcify
+ * holds, including the fallback routers an executor calls.
+ *
+ * The build-info is the compile that produced the deployed bytecode, so the
+ * match is exact, metadata hash included. Without `creationTxHash` Sourcify
+ * looks for the creation transaction itself and may match the runtime bytecode
+ * only, which its UI flags as an unchecked constructor.
+ *
+ * @param {string} address Deployed contract address
+ * @param {string} contractFqn Source path and contract name, `src/X.sol:X`
+ * @param {string} [creationTxHash] The transaction that created the contract
+ */
+async function verifyOnSourcify({address, contractFqn, creationTxHash}) {
+    const {chainId} = await ethers.provider.getNetwork();
+    const repoUrl = `https://repo.sourcify.dev/${chainId}/${address}`;
+    console.log(`Verifying on Sourcify (chain ${chainId})...`);
+
+    const contractsDir = path.resolve(__dirname, "..");
+    const {input, solcLongVersion} = getHardhatStandardJsonInput(
+        contractsDir,
+        contractFqn
+    );
+    const submitted = await fetchSourcifyJson(`${SOURCIFY_API}/v2/verify/${chainId}/${address}`, {
+        method: "POST",
+        headers: {"content-type": "application/json"},
+        body: JSON.stringify({
+            stdJsonInput: input,
+            compilerVersion: solcLongVersion,
+            contractIdentifier: contractFqn,
+            ...(creationTxHash && {creationTransactionHash: creationTxHash}),
+        }),
+    });
+    if (!submitted.verificationId) {
+        // An exact match answers the submission at once, without a job.
+        if (submitted.customCode === "already_verified") {
+            console.log(`Already verified: ${repoUrl}`);
+            return;
+        }
+        throw new Error(
+            `Sourcify rejected the submission: ${submitted.message}`
+        );
+    }
+
+    const jobUrl = `${SOURCIFY_API}/v2/verify/${submitted.verificationId}`;
+    for (let attempt = 0; attempt < 60; attempt++) {
+        await new Promise(resolve => setTimeout(resolve, 5000));
+        const job = await fetchSourcifyJson(jobUrl);
+        if (!job.isJobCompleted) {
+            continue;
+        }
+        if (job.error) {
+            // A partial match is not upgraded when the new job matches no
+            // better.
+            if (job.error.customCode === "already_verified") {
+                console.log(`Already verified: ${repoUrl}`);
+                return;
+            }
+            throw new Error(`Sourcify verification failed: ${job.error.message}`);
+        }
+        const {creationMatch, runtimeMatch} = job.contract;
+        console.log(
+            `Sourcify creation ${creationMatch}, runtime ${runtimeMatch}: ${repoUrl}`
+        );
+        return;
+    }
+    throw new Error(`Timed out waiting for Sourcify job ${jobUrl}`);
 }
 
 const txServiceUrls = {
@@ -274,6 +358,7 @@ async function deployCreate2({contractName, contractFqn, args, network}) {
     console.log(`${contractName} will be deployed to: ${address}`);
 
     const deployed = (await ethers.provider.getCode(address)) !== "0x";
+    let creationTxHash;
     if (deployed) {
         console.log(`${contractName} already deployed, skipping deployment`);
     } else {
@@ -283,6 +368,7 @@ async function deployCreate2({contractName, contractFqn, args, network}) {
             gasLimit: 3_000_000,
         });
         await tx.wait();
+        creationTxHash = tx.hash;
         console.log(`${contractName} deployed to: ${address}`);
     }
 
@@ -312,6 +398,12 @@ async function deployCreate2({contractName, contractFqn, args, network}) {
         console.error(`Error during blockchain explorer verification:`, error);
     }
 
+    try {
+        await verifyOnSourcify({address, contractFqn, creationTxHash});
+    } catch (error) {
+        console.error("Error during Sourcify verification:", error);
+    }
+
     return address;
 }
 
@@ -320,4 +412,5 @@ module.exports = {
     proposeOrSendTransaction,
     resolveRolesNetwork,
     verifyOnExplorer,
+    verifyOnSourcify,
 }
