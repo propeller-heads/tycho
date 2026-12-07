@@ -11,6 +11,9 @@ balance_lens: ComponentIdBalances
 # every feeRate.
 limits:
   kind: hard
+# The range runner starts every module at the test's start_block, so each test starts at the
+# creation block of its first component: DODO AMM V2 pairs trade rarely, which makes the tests
+# short and several.
 tests:
   # WETH / NEMESIS (feeRate 30). The pair is created and funded at 37504504, then traded in both
   # directions in 49 blocks up to 37509409; no other DODO AMM V2 pair has an event in the range.

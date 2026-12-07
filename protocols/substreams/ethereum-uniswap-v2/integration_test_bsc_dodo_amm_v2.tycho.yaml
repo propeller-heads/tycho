@@ -30,8 +30,8 @@ tests:
         static_attributes:
           fee: "0x1e"
         creation_tx: "0x321213df930723ce5860570d425c38473972bb68427acff07a297661fde37be5"
-  # USDT / Q at feeRate 1000 (the indexer's largest) and USDT / SOMI at 500, created at 59752828
-  # and 59768078; the fee-1000 pair trades Q -> USDT only, the fee-500 pair both ways.
+  # USDT / Q at feeRate 1000 and USDT / SOMI at 500, created at 59752828 and 59768078; the
+  # fee-1000 pair trades Q -> USDT only, the fee-500 pair both ways.
   - name: test_usdt_q_somi
     start_block: 59752828
     stop_block: 59802828

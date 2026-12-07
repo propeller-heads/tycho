@@ -1,5 +1,3 @@
-use std::str::FromStr;
-
 use ethabi::ethereum_types::Address;
 use serde::Deserialize;
 use substreams::prelude::BigInt;
@@ -16,42 +14,28 @@ use tycho_substreams::prelude::*;
 #[derive(Debug, Default, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 enum PairCreatedKind {
-    /// Uniswap V2: `PairCreated(address indexed, address indexed, address, uint256)`. Each pair
-    /// gets the static `fee` 30 and its `pool_address`.
+    /// Uniswap V2: `PairCreated(address indexed, address indexed, address, uint256)`.
     #[default]
     Uniswap,
     /// DODO AMM V2: `PairCreated(address indexed, address indexed, address, uint256 feeRate,
-    /// uint256)`, with a per-pair fee in bps that the factory fixes at creation.
+    /// uint256)`.
     Dodo,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Params {
-    factory_address: String,
+    factory_address: Address,
     protocol_type_name: String,
     /// Defaults to `uniswap`.
     #[serde(default)]
     pair_created_kind: PairCreatedKind,
-    /// DODO only: `map_pools_created` skips pairs whose feeRate is above this (in bps), so
-    /// `map_pool_events` ignores their Sync events as well. Setting it with the Uniswap kind is an
-    /// error.
-    #[serde(default)]
-    max_fee: Option<u64>,
 }
 
 impl Params {
-    /// Parses the module's params, refusing unknown keys and a `max_fee` the kind cannot apply.
+    /// Parses the module's params, refusing unknown keys.
     fn parse(params: &str) -> Result<Self, String> {
-        let parsed: Self = serde_qs::from_str(params)
-            .map_err(|err| format!("Invalid params {params:?}: {err}"))?;
-        if parsed.pair_created_kind == PairCreatedKind::Uniswap && parsed.max_fee.is_some() {
-            return Err(format!(
-                "Invalid params {params:?}: max_fee needs pair_created_kind=dodo, since Uniswap \
-                 pairs carry no fee to compare"
-            ));
-        }
-        Ok(parsed)
+        serde_qs::from_str(params).map_err(|err| format!("Invalid params {params:?}: {err}"))
     }
 }
 
@@ -77,25 +61,17 @@ fn get_pools(block: &eth::Block, new_pools: &mut Vec<TransactionChanges>, params
             // Extract new pools from PairCreated events
             let mut on_pair_created =
                 |event: PairCreated, tx: &eth::TransactionTrace, _log: &eth::Log| {
-                    let static_att = vec![
+                    let static_att = [
                         // Trading Fee is hardcoded to 0.3%, saved as int in bps (basis points)
-                        Attribute {
-                            name: "fee".to_string(),
-                            value: BigInt::from(30).to_signed_bytes_be(),
-                            change: ChangeType::Creation.into(),
-                        },
-                        Attribute {
-                            name: "pool_address".to_string(),
-                            value: event.pair.clone(),
-                            change: ChangeType::Creation.into(),
-                        },
+                        ("fee", BigInt::from(30).to_signed_bytes_be()),
+                        ("pool_address", event.pair.clone()),
                     ];
                     new_pools.push(pool_creation(
                         tx,
-                        &event.pair,
+                        event.pair,
                         event.token0,
                         event.token1,
-                        static_att,
+                        &static_att,
                         &params.protocol_type_name,
                     ));
                 };
@@ -104,31 +80,20 @@ fn get_pools(block: &eth::Block, new_pools: &mut Vec<TransactionChanges>, params
             eh.handle_events();
         }
         PairCreatedKind::Dodo => {
-            let fee_cap = params.max_fee.map(BigInt::from);
             let mut on_pair_created =
                 |event: DodoPairCreated, tx: &eth::TransactionTrace, _log: &eth::Log| {
-                    if fee_cap
-                        .as_ref()
-                        .is_some_and(|cap| event.fee_rate > *cap)
-                    {
-                        return;
-                    }
                     // feeRate is in bps, the unit of the Uniswap branch's `fee`. The factory sets
                     // it only in createPair, so it is static for the pair's life
                     // (DODOEX/Uniswap-v2-core@54887d9f, UniswapV2Factory.sol:23-40; the pair's
                     // setFeeRate is onlyFactory, UniswapV2Pair.sol:85-89). No `pool_address`:
                     // the component id is the pair address, and nothing reads it.
-                    let static_att = vec![Attribute {
-                        name: "fee".to_string(),
-                        value: event.fee_rate.to_signed_bytes_be(),
-                        change: ChangeType::Creation.into(),
-                    }];
+                    let static_att = [("fee", event.fee_rate.to_signed_bytes_be())];
                     new_pools.push(pool_creation(
                         tx,
-                        &event.pair,
+                        event.pair,
                         event.token0,
                         event.token1,
-                        static_att,
+                        &static_att,
                         &params.protocol_type_name,
                     ));
                 };
@@ -143,21 +108,21 @@ fn get_pools(block: &eth::Block, new_pools: &mut Vec<TransactionChanges>, params
 /// topics.
 fn factory_event_handler<'a>(block: &'a eth::Block, params: &Params) -> EventHandler<'a> {
     let mut eh = EventHandler::new(block);
-    eh.filter_by_address(vec![Address::from_str(&params.factory_address).unwrap()]);
+    eh.filter_by_address(vec![params.factory_address]);
     eh
 }
 
 /// The changes that create one pair: the component with zero reserves and zero balances.
 fn pool_creation(
     tx: &eth::TransactionTrace,
-    pair: &[u8],
+    pair: Vec<u8>,
     token0: Vec<u8>,
     token1: Vec<u8>,
-    static_att: Vec<Attribute>,
+    static_att: &[(&str, Vec<u8>)],
     protocol_type_name: &str,
 ) -> TransactionChanges {
     let tycho_tx: Transaction = tx.into();
-    let id = pair.to_vec().to_hex();
+    let id = pair.to_hex();
 
     TransactionChanges {
         tx: Some(tycho_tx.clone()),
@@ -177,20 +142,10 @@ fn pool_creation(
                 },
             ],
         }],
-        component_changes: vec![ProtocolComponent {
-            id: id.clone(),
-            tokens: vec![token0.clone(), token1.clone()],
-            contracts: vec![],
-            static_att,
-            change: i32::from(ChangeType::Creation),
-            protocol_type: Some(ProtocolType {
-                name: protocol_type_name.to_string(),
-                financial_type: FinancialType::Swap.into(),
-                attribute_schema: vec![],
-                implementation_type: ImplementationType::Custom.into(),
-            }),
-            tx: Some(tycho_tx),
-        }],
+        component_changes: vec![ProtocolComponent::new(&id, &tycho_tx)
+            .with_tokens(&[&token0, &token1])
+            .with_attributes(static_att)
+            .as_swap_type(protocol_type_name, ImplementationType::Custom)],
         balance_changes: vec![
             BalanceChange {
                 token: token0,
@@ -288,13 +243,14 @@ mod tests {
     /// built through `pool_creation`.
     fn expected_uniswap_output(block: &eth::Block) -> TransactionChanges {
         let tx = &block.transaction_traces[0];
-        let pair = PAIR.to_vec();
+        // `PAIR` as Tycho's component id: lowercase hex with a `0x` prefix.
+        let id = "0x7291d6e8017387260b69c1b2deee55cdb43001cf";
         let tycho_tx: Transaction = tx.into();
         TransactionChanges {
             tx: Some(tycho_tx.clone()),
             contract_changes: vec![],
             entity_changes: vec![EntityChanges {
-                component_id: pair.to_hex(),
+                component_id: id.to_string(),
                 attributes: vec![
                     Attribute {
                         name: "reserve0".to_string(),
@@ -309,7 +265,7 @@ mod tests {
                 ],
             }],
             component_changes: vec![ProtocolComponent {
-                id: pair.to_hex(),
+                id: id.to_string(),
                 tokens: vec![TOKEN0.to_vec(), TOKEN1.to_vec()],
                 contracts: vec![],
                 static_att: vec![
@@ -320,7 +276,7 @@ mod tests {
                     },
                     Attribute {
                         name: "pool_address".to_string(),
-                        value: pair.clone(),
+                        value: PAIR.to_vec(),
                         change: ChangeType::Creation.into(),
                     },
                 ],
@@ -337,12 +293,12 @@ mod tests {
                 BalanceChange {
                     token: TOKEN0.to_vec(),
                     balance: BigInt::from(0).to_signed_bytes_be(),
-                    component_id: pair.to_hex().as_bytes().to_vec(),
+                    component_id: id.as_bytes().to_vec(),
                 },
                 BalanceChange {
                     token: TOKEN1.to_vec(),
                     balance: BigInt::from(0).to_signed_bytes_be(),
-                    component_id: pair.to_hex().as_bytes().to_vec(),
+                    component_id: id.as_bytes().to_vec(),
                 },
             ],
         }
@@ -357,30 +313,48 @@ mod tests {
         assert_eq!(run(&block, params), vec![expected_uniswap_output(&block)]);
     }
 
-    #[test]
-    fn test_max_fee_with_uniswap_kind_is_rejected() {
-        let params = "factory_address=5C69bEe701ef814a2B6a3EDD4B1652CB9cc5aA6f&protocol_type_name=uniswap_v2_pool&max_fee=10";
+    #[rstest]
+    #[case::pair_create_kind("pair_create_kind", "dodo")]
+    // A fee cap the params do not have: every DODO pair is indexed.
+    #[case::max_fee("max_fee", "1000")]
+    fn test_unknown_params_are_rejected(#[case] key: &str, #[case] value: &str) {
+        let params = format!("factory_address=1909B6842964030aF3897bdf8ba760bD91439463&protocol_type_name=dodo_amm_v2_pool&{key}={value}");
 
-        let err = Params::parse(params).unwrap_err();
-        assert!(err.contains("max_fee needs pair_created_kind=dodo"), "{err}");
+        let err = Params::parse(&params).unwrap_err();
+        assert!(err.contains(&format!("unknown field `{key}`")), "{err}");
     }
 
     #[rstest]
-    #[case::pair_create_kind("pair_create_kind=dodo")]
-    #[case::maxfee("maxfee=1000")]
-    fn test_unknown_params_are_rejected(#[case] typo: &str) {
-        let params = format!("factory_address=1909B6842964030aF3897bdf8ba760bD91439463&protocol_type_name=dodo_amm_v2_pool&{typo}");
+    #[case::odd_length(
+        "1909B6842964030aF3897bdf8ba760bD9143946",
+        "invalid length 39, expected a (both 0x-prefixed or not) hex string or byte array \
+         containing 20 bytes"
+    )]
+    #[case::not_hex("1909B6842964030aF3897bdf8ba760bD9143946Z", "invalid hex character: Z, at 39")]
+    #[case::too_short(
+        "1909B6842964030aF3897bdf8ba760bD914394",
+        "invalid length 38, expected a (both 0x-prefixed or not) hex string or byte array \
+         containing 20 bytes"
+    )]
+    #[case::padded(
+        "%201909B6842964030aF3897bdf8ba760bD91439463",
+        "invalid length 41, expected a (both 0x-prefixed or not) hex string or byte array \
+         containing 20 bytes"
+    )]
+    fn test_malformed_factory_address_is_rejected(#[case] address: &str, #[case] reason: &str) {
+        let params = format!("factory_address={address}&protocol_type_name=uniswap_v2_pool");
 
         let err = Params::parse(&params).unwrap_err();
-        assert!(err.contains("unknown field"), "{err}");
+        assert_eq!(err, format!("Invalid params {params:?}: {reason}"));
     }
 
     /// Every manifest of the package passes `map_pools_created` params that parse, and only the
-    /// DODO ones (one per chain) set `pair_created_kind` and `max_fee`.
+    /// DODO ones set `pair_created_kind`: one per chain DODO AMM V2 is deployed on. The others are
+    /// Uniswap V2 and its forks without a fee per pair.
     #[test]
     fn test_every_manifest_params_parse() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let mut manifests = 0;
+        let (mut uniswap_kind, mut dodo_kind) = (0, 0);
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
             let name = path
@@ -407,30 +381,24 @@ mod tests {
             let params = Params::parse(lines[0]).unwrap_or_else(|err| panic!("{name}: {err}"));
             if name.ends_with("-dodo-amm-v2.yaml") {
                 assert_eq!(params.pair_created_kind, PairCreatedKind::Dodo);
-                assert_eq!(params.max_fee, Some(1000));
+                dodo_kind += 1;
             } else {
                 assert_eq!(params.pair_created_kind, PairCreatedKind::Uniswap, "{name}");
-                assert_eq!(params.max_fee, None, "{name}");
+                uniswap_kind += 1;
             }
-            manifests += 1;
         }
-        assert_eq!(manifests, 18);
+        assert_eq!((uniswap_kind, dodo_kind), (13, 5));
     }
 
-    #[test]
-    fn test_uniswap_ignores_dodo_event() {
-        let params =
-            "factory_address=1909B6842964030aF3897bdf8ba760bD91439463&protocol_type_name=uniswap_v2_pool";
-
-        assert!(run(&dodo_block(30), params).is_empty());
-    }
-
-    const DODO_PARAMS: &str = "factory_address=1909B6842964030aF3897bdf8ba760bD91439463&protocol_type_name=dodo_amm_v2_pool&pair_created_kind=dodo&max_fee=1000";
+    const DODO_PARAMS: &str = "factory_address=1909B6842964030aF3897bdf8ba760bD91439463&protocol_type_name=dodo_amm_v2_pool&pair_created_kind=dodo";
 
     /// Each feeRate with the bytes `BigInt::to_signed_bytes_be` writes for it.
     #[rstest]
     #[case::fee_30(30, vec![0x1e])]
     #[case::fee_1000(1000, vec![0x03, 0xe8])]
+    #[case::fee_4900(4900, vec![0x13, 0x24])]
+    // The largest feeRate createPair accepts.
+    #[case::fee_10000(10000, vec![0x27, 0x10])]
     fn test_dodo_pair_gets_fee_rate(#[case] fee_rate: u64, #[case] fee_bytes: Vec<u8>) {
         let block = dodo_block(fee_rate);
         let changes = run(&block, DODO_PARAMS);
@@ -450,46 +418,25 @@ mod tests {
         assert_eq!(changes, vec![expected]);
     }
 
+    /// A log the params' factory and pair-created kind do not match creates nothing.
     #[rstest]
-    #[case::fee_1001(1001)]
-    #[case::fee_1500(1500)]
-    #[case::fee_4900(4900)]
-    fn test_dodo_fee_above_max_fee_is_not_indexed(#[case] fee_rate: u64) {
-        assert!(run(&dodo_block(fee_rate), DODO_PARAMS).is_empty());
-    }
-
-    #[test]
-    fn test_dodo_without_max_fee_indexes_a_fee_above_1000() {
-        let params = "factory_address=1909B6842964030aF3897bdf8ba760bD91439463&protocol_type_name=dodo_amm_v2_pool&pair_created_kind=dodo";
-
-        let changes = run(&dodo_block(4900), params);
-
-        assert_eq!(changes.len(), 1);
-        assert_eq!(
-            changes[0].component_changes[0].static_att,
-            vec![Attribute {
-                name: "fee".to_string(),
-                value: vec![0x13, 0x24],
-                change: ChangeType::Creation.into(),
-            }]
-        );
-    }
-
-    #[test]
-    fn test_dodo_ignores_other_factories() {
-        let block = block_with_log(
+    #[case::uniswap_ignores_dodo_event(
+        dodo_block(30),
+        "factory_address=1909B6842964030aF3897bdf8ba760bD91439463&protocol_type_name=uniswap_v2_pool"
+    )]
+    #[case::dodo_ignores_other_factories(
+        block_with_log(
             &hex!("155e23cd2e372680620628cb7715f3f000468b34"),
             DODO_PAIR_CREATED_TOPIC,
             dodo_data(30),
-        );
-
-        assert!(run(&block, DODO_PARAMS).is_empty());
-    }
-
-    #[test]
-    fn test_dodo_ignores_uniswap_event() {
-        let block = block_with_log(&DODO_FACTORY, UNISWAP_PAIR_CREATED_TOPIC, uniswap_data());
-
-        assert!(run(&block, DODO_PARAMS).is_empty());
+        ),
+        DODO_PARAMS
+    )]
+    #[case::dodo_ignores_uniswap_event(
+        block_with_log(&DODO_FACTORY, UNISWAP_PAIR_CREATED_TOPIC, uniswap_data()),
+        DODO_PARAMS
+    )]
+    fn test_unmatched_log_creates_nothing(#[case] block: eth::Block, #[case] params: &str) {
+        assert!(run(&block, params).is_empty());
     }
 }

@@ -49,7 +49,4 @@ modules:
 
 params:
   # DODO AMM V2 emits its own PairCreated, with the pair's fee (feeRate, in bps).
-  # map_pools_created skips pairs whose feeRate is above max_fee. max_fee=1000 (10%) is a product
-  # decision, not the venue's bound (10000), the same on every chain: 15 of the 33 pairs at block
-  # 26549405 charge 3000 to 9900 bps.
-  map_pools_created: factory_address=7386F6F2375a38FBD1F4dA1d3eb39cd8dD8d1b40&protocol_type_name=dodo_amm_v2_pool&pair_created_kind=dodo&max_fee=1000
+  map_pools_created: factory_address=7386F6F2375a38FBD1F4dA1d3eb39cd8dD8d1b40&protocol_type_name=dodo_amm_v2_pool&pair_created_kind=dodo

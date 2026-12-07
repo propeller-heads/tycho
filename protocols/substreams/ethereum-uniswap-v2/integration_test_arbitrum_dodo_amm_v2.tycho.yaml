@@ -15,9 +15,9 @@ limits:
 # creation block of its first component: DODO AMM V2 pairs trade rarely, which makes the tests
 # short and several.
 tests:
-  # UXLINK / WETH at feeRate 1000 (the indexer's largest) and 400, created at 382072932 and
-  # 382080554, in 19 change blocks: the fee-1000 pair trades both ways, the fee-400 pair WETH ->
-  # UXLINK only. The stop is before the burns from 382081261 on that drain both pairs.
+  # UXLINK / WETH at feeRate 1000 and 400, created at 382072932 and 382080554, in 19 change
+  # blocks: the fee-1000 pair trades both ways, the fee-400 pair WETH -> UXLINK only. The stop is
+  # before the burns from 382081261 on that drain both pairs.
   - name: test_uxlink_weth_fee_tiers
     start_block: 382072932
     stop_block: 382081000
