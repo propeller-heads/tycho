@@ -26,13 +26,18 @@ error HanjiFallbackRouter__UnexpectedEth();
 /// - The book's usual failure is going empty after its keepers stop pushing prices. The fill then
 ///   reverts or fails the fill checks inside `executePrimary`, and the fallback runs anyway.
 ///
-/// The cost: the orderbook fills even when the fallback pays more. Until Hanji whitelists this
-/// router, it also fills on the wider book Hanji gives other contracts. Revisit if Hanji ships a
-/// quote function that takes an input amount.
+/// The router does not compare the fill with the fallback's quote either. That quote would cost
+/// every orderbook leg gas, a whole swap for a fallback quoted by simulation, and the gas estimate
+/// that ranks routes would carry it; a fill that lost would be paid for twice. It would guard only
+/// against a fill that pays less than the fallback, yet the route chose the orderbook over the
+/// fallback at simulation, and the TychoRouter's minAmountOut bounds what the user receives.
 ///
-/// The swap is in ERC20s on both sides: where a market trades native ETH, the swap names `weth`,
-/// and the router unwraps an input and wraps an output. The swap's tokens must be the market's
-/// pair, in either direction, with `weth` on the native side.
+/// A contract off Hanji's whitelist fills on the wider book Hanji gives other contracts.
+///
+/// The swap is in ERC20s on both sides: where a market trades native ETH, the swap names `weth`.
+/// The orderbook takes `weth` as an ERC20 on a native side, so the router approves every input
+/// alike; a native output arrives as ETH, which the router wraps. The swap's tokens must be the
+/// market's pair, in either direction, with `weth` on the native side.
 ///
 /// The order and its fill checks are `HanjiOrders`'. A fill that fails them reverts inside
 /// `executePrimary`, so the fallback gets the whole input. Input the orderbook does not spend goes
@@ -60,9 +65,8 @@ contract HanjiFallbackRouter is TychoFallbackRouter {
         weth = IWETH(weth_);
     }
 
-    /// @notice Native ETH comes from the orderbook, which pays a native output and refunds a
-    /// native input it does not spend, and from `weth`, which unwraps a native input. Both happen
-    /// during a swap; ETH sent at any other time would be locked here, so it reverts.
+    /// @notice Native ETH comes from the orderbook, which pays a native output during a swap; ETH
+    /// sent at any other time would be locked here, so it reverts.
     receive() external payable {
         if (!_reentrancyGuardEntered()) {
             revert HanjiFallbackRouter__UnexpectedEth();
@@ -104,36 +108,30 @@ contract HanjiFallbackRouter is TychoFallbackRouter {
             swap_.tokenOut,
             address(weth)
         );
+        // The router pays a native side's input in `weth`, which the orderbook pulls like any
+        // ERC20, so the order carries no native value.
+        o.nativeIn = false;
         uint256 units = HanjiOrders.toUnits(o, swap_.amountIn);
-        uint256 spendable = HanjiOrders.spendable(o, units);
-        uint256 ethBefore = address(this).balance;
-        if (o.nativeIn) {
-            weth.withdraw(spendable);
-        } else {
-            IERC20(swap_.tokenIn).forceApprove(orderbook, spendable);
-        }
+        IERC20 tokenIn = IERC20(swap_.tokenIn);
+        tokenIn.forceApprove(orderbook, HanjiOrders.spendable(o, units));
 
         IERC20 tokenOut = IERC20(swap_.tokenOut);
-        uint256 outBefore =
-            o.nativeOut ? ethBefore : tokenOut.balanceOf(address(this));
+        uint256 outBefore = _outBalance(tokenOut, o.nativeOut);
         HanjiOrders.fill(o, units);
-        if (o.nativeIn) {
-            // A buy refunds the native input it does not spend; wrapped again, it goes back to
-            // the caller with the rest of the remainder.
-            uint256 refund = address(this).balance - ethBefore;
-            if (refund > 0) weth.deposit{value: refund}();
-        } else {
-            IERC20(swap_.tokenIn).forceApprove(orderbook, 0);
-        }
+        tokenIn.forceApprove(orderbook, 0);
 
-        if (o.nativeOut) {
-            uint256 received = address(this).balance - outBefore;
-            weth.deposit{value: received}();
-            tokenOut.safeTransfer(swap_.receiver, received);
-        } else {
-            tokenOut.safeTransfer(
-                swap_.receiver, tokenOut.balanceOf(address(this)) - outBefore
-            );
-        }
+        uint256 received = _outBalance(tokenOut, o.nativeOut) - outBefore;
+        if (o.nativeOut) weth.deposit{value: received}();
+        tokenOut.safeTransfer(swap_.receiver, received);
+    }
+
+    /// @dev The router's balance of the output: native ETH where the market pays it.
+    function _outBalance(IERC20 tokenOut, bool native)
+        private
+        view
+        returns (uint256)
+    {
+        return
+            native ? address(this).balance : tokenOut.balanceOf(address(this));
     }
 }

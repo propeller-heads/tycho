@@ -186,8 +186,8 @@ mod tests {
     }
 
     /// A component that names native ETH comes from a feed built for Tycho's router, not for the
-    /// fallback router, whose swap tokens are ERC20s: it trades WETH and unwraps and wraps around
-    /// the fill. Native ETH is refused on either side.
+    /// fallback router, whose swap tokens are ERC20s: it trades WETH on a native side. Native ETH
+    /// is refused on either side.
     #[test]
     fn test_rejects_native_eth() {
         let eth = "0000000000000000000000000000000000000000";
