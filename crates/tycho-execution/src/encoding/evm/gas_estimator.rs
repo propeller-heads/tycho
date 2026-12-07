@@ -250,6 +250,12 @@ fn hanji_leg_needs_approval(
 
 pub const ROUTER_FEES_ACTIVE: bool = true;
 
+/// Gas the router's proxy adds to each transaction: it reads the implementation address and
+/// forwards the call with `DELEGATECALL`, both cold at the start of a transaction. A single
+/// Uniswap V2 swap costs 5_030 more through the proxy on a mainnet fork; the rest covers longer
+/// calldata.
+pub const ROUTER_PROXY_GAS: u64 = 5_100;
+
 /// Estimates the total gas cost for executing a `Solution`.
 ///
 /// Groups consecutive swaps on the same groupable protocol (UniswapV4, BalancerV3, Ekubo) via
@@ -267,6 +273,7 @@ pub const ROUTER_FEES_ACTIVE: bool = true;
 ///   nothing extra. Non-callback protocols add the full user transfer cost. For split swaps, funds
 ///   always go through the router first, so the full user input transfer is always added regardless
 ///   of protocol type.
+/// - **Router proxy**: `ROUTER_PROXY_GAS`, once per solution.
 /// - **Fallback quotes**: the fallback quote of every fallback router that quotes before it picks a
 ///   side, budgeted by fallback protocol and by the chain of the swap's input token (Uniswap V3
 ///   quotes cheaply only where the router has a static quoter), plus Metric's and BaiBai's primary
@@ -276,7 +283,7 @@ pub const ROUTER_FEES_ACTIVE: bool = true;
     reason = "public API; taking `&Strategy` is a breaking change"
 )]
 pub fn estimate_gas_usage(solution: &Solution, strategy: Strategy) -> BigUint {
-    let mut total_gas = BigUint::ZERO;
+    let mut total_gas = BigUint::from(ROUTER_PROXY_GAS);
     let swap_groups = group_swaps(solution.swaps());
     for group in &swap_groups {
         let first_swap = &group.swaps[0];
@@ -596,7 +603,7 @@ mod tests {
         // input transfer                            0  ← optimizable, skip router→pool hop
         // pool gas                            100_000
         // fee output transfer                  60_000  ← not in OUTPUT_TO_ROUTER, fee path adds it
-        assert_eq!(gas, BigUint::from(200_000u64));
+        assert_eq!(gas, BigUint::from(200_000 + ROUTER_PROXY_GAS));
     }
 
     #[test]
@@ -611,7 +618,7 @@ mod tests {
         // input transfer                            0  ← push-payment, funds sent directly
         // pool gas                            100_000
         // fee output transfer                  60_000  ← not in OUTPUT_TO_ROUTER
-        assert_eq!(gas, BigUint::from(200_000u64));
+        assert_eq!(gas, BigUint::from(200_000 + ROUTER_PROXY_GAS));
     }
 
     #[test]
@@ -628,7 +635,7 @@ mod tests {
         // fallback quote (Uniswap V3)          30_000  ← fallback_quote_gas
         // pool gas                            100_000
         // fee output transfer                  60_000  ← not in OUTPUT_TO_ROUTER
-        assert_eq!(gas, BigUint::from(270_000u64));
+        assert_eq!(gas, BigUint::from(270_000 + ROUTER_PROXY_GAS));
     }
 
     #[test]
@@ -645,7 +652,7 @@ mod tests {
         // pool gas                            100_000
         // simulated quote                     100_000  ← the pool gas again
         // fee output transfer                  60_000
-        assert_eq!(gas, BigUint::from(370_000u64));
+        assert_eq!(gas, BigUint::from(370_000 + ROUTER_PROXY_GAS));
     }
 
     #[rstest]
@@ -732,7 +739,7 @@ mod tests {
         // fallback quote (Uniswap V3)          30_000  ← fallback_quote_gas
         // pool gas                            100_000
         // fee output transfer                  60_000
-        assert_eq!(gas, BigUint::from(317_000u64));
+        assert_eq!(gas, BigUint::from(317_000 + ROUTER_PROXY_GAS));
     }
 
     /// `HanjiFallbackRouter` runs the orderbook first, so it quotes no fallback.
@@ -749,7 +756,7 @@ mod tests {
         // fitted residual                      58_000  ← HANJI_FALLBACK_ROUTER_GAS
         // pool gas                            100_000
         // fee output transfer                  60_000
-        assert_eq!(gas, BigUint::from(298_000u64));
+        assert_eq!(gas, BigUint::from(298_000 + ROUTER_PROXY_GAS));
     }
 
     /// `ElfomofiFallbackRouter` quotes ElFomoFi, at half its swap gas, and the fallback.
@@ -767,7 +774,7 @@ mod tests {
         // fallback quote (Uniswap V3)          30_000  ← fallback_quote_gas
         // pool gas                            100_000
         // fee output transfer                  60_000
-        assert_eq!(gas, BigUint::from(320_000u64));
+        assert_eq!(gas, BigUint::from(320_000 + ROUTER_PROXY_GAS));
     }
 
     #[test]
@@ -781,7 +788,7 @@ mod tests {
         // output forward                       60_000  ← TOKEN_GAS
         // pool gas                            100_000
         // fee output transfer                  60_000
-        assert_eq!(gas, BigUint::from(325_000u64));
+        assert_eq!(gas, BigUint::from(325_000 + ROUTER_PROXY_GAS));
     }
 
     #[rstest]
@@ -793,7 +800,7 @@ mod tests {
         let gas = estimate_gas_usage(&solution, Strategy::Single);
 
         // The same charges as the Bebop fallback router.
-        assert_eq!(gas, BigUint::from(325_000u64));
+        assert_eq!(gas, BigUint::from(325_000 + ROUTER_PROXY_GAS));
     }
 
     #[test]
@@ -814,7 +821,7 @@ mod tests {
         // leg2 input transfer                  60_000  ← Split reintroduces the router hop
         // leg2 pool gas                       100_000
         // extra output transfer (→ router)     60_000  ← TOKEN_GAS
-        assert_eq!(gas, BigUint::from(490_000u64));
+        assert_eq!(gas, BigUint::from(490_000 + ROUTER_PROXY_GAS));
     }
 
     #[test]
@@ -827,7 +834,7 @@ mod tests {
         // approval (ProtocolWillDebit)         25_000  ← TOKEN_APPROVAL_GAS
         // pool gas                            100_000
         // fee output transfer                  60_000  ← measured token gas
-        assert_eq!(gas, BigUint::from(285_000u64));
+        assert_eq!(gas, BigUint::from(285_000 + ROUTER_PROXY_GAS));
     }
 
     #[rstest]
@@ -883,7 +890,7 @@ mod tests {
         // input transfer                            0  ← callback, in pool gas
         // pool gas                            100_000
         // fee output transfer                  60_000  ← TOKEN_GAS, fee path adds _transferOut
-        assert_eq!(gas, BigUint::from(160_000u64));
+        assert_eq!(gas, BigUint::from(160_000 + ROUTER_PROXY_GAS));
     }
 
     #[test]
@@ -897,7 +904,7 @@ mod tests {
             let solution = make_solution(vec![make_swap(protocol_system)]);
             let gas = estimate_gas_usage(&solution, Strategy::Single);
 
-            assert_eq!(gas, BigUint::from(160_000u64), "{protocol_system}");
+            assert_eq!(gas, BigUint::from(160_000 + ROUTER_PROXY_GAS), "{protocol_system}");
         }
     }
 
@@ -914,7 +921,7 @@ mod tests {
         // input transfer (router → pool)       60_000  ← TOKEN_GAS
         // pool gas                            100_000
         // fee output transfer                  60_000  ← TOKEN_GAS
-        assert_eq!(gas, BigUint::from(325_000u64));
+        assert_eq!(gas, BigUint::from(325_000 + ROUTER_PROXY_GAS));
     }
 
     #[test]
@@ -932,7 +939,7 @@ mod tests {
         // hop2 input transfer                       0  ← callback
         // hop2 pool gas                        100_000
         // fee output transfer (last hop)        60_000  ← not in OUTPUT_TO_ROUTER
-        assert_eq!(gas, BigUint::from(300_000u64));
+        assert_eq!(gas, BigUint::from(300_000 + ROUTER_PROXY_GAS));
     }
 
     #[test]
@@ -951,7 +958,7 @@ mod tests {
         // hop2 pool gas                        100_000
         // hop2 input transfer                       0  ← uniswap_v2 is optimizable
         // fee output transfer (last hop)        60_000  ← uniswap_v2 not in OUTPUT_TO_ROUTER
-        assert_eq!(gas, BigUint::from(445_000u64));
+        assert_eq!(gas, BigUint::from(445_000 + ROUTER_PROXY_GAS));
     }
 
     #[test]
@@ -969,7 +976,7 @@ mod tests {
         // hop2 pool gas                        100_000
         // hop2 input transfer                       0  ← uniswap_v2 is optimizable
         // fee output transfer (last hop)        60_000  ← uniswap_v2 not in OUTPUT_TO_ROUTER
-        assert_eq!(gas, BigUint::from(445_000u64));
+        assert_eq!(gas, BigUint::from(445_000 + ROUTER_PROXY_GAS));
     }
 
     #[test]
@@ -987,7 +994,7 @@ mod tests {
         // transfer overhead: 0 (callback protocol)
         // user transfer: 0 (callback + TransferFrom)
         // fee output transfer: 60_000 (not in OUTPUT_TO_ROUTER)
-        assert_eq!(gas, BigUint::from(140_000u64));
+        assert_eq!(gas, BigUint::from(140_000 + ROUTER_PROXY_GAS));
     }
 
     #[test]
@@ -1007,7 +1014,7 @@ mod tests {
         // group2 transfer overhead: 0 (optimizable transfer in)
         // user transfer: 0 (first group is callback + TransferFrom)
         // fee output transfer: 60_000 (last swap is uniswap_v2, not in OUTPUT_TO_ROUTER)
-        assert_eq!(gas, BigUint::from(240_000u64));
+        assert_eq!(gas, BigUint::from(240_000 + ROUTER_PROXY_GAS));
     }
 
     #[test]
@@ -1025,6 +1032,6 @@ mod tests {
         // leg1 pool gas                        100_000
         // leg2 pool gas                        100_000
         // extra output transfer (→ router)       60_000  ← TOKEN_GAS
-        assert_eq!(gas, BigUint::from(360_000u64));
+        assert_eq!(gas, BigUint::from(360_000 + ROUTER_PROXY_GAS));
     }
 }

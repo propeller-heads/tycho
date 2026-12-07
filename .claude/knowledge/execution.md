@@ -285,6 +285,13 @@ Why: Forcing extraction into a shared library changes deployed executors' byteco
 Spot: A review asking to extract shared venue code where the other caller is a deployed executor.
 Applies: solidity
 
+### router-upgrade-keeps-storage
+TychoRouterV3 runs behind a `TransparentUpgradeableProxy` (`TychoRouterProxy`), so its address stays the same across upgrades. A `TychoUpgradeTimelock` with a 3-day delay owns the proxy's `ProxyAdmin`: the executor setter proposes and executes upgrades, the pausers cancel them, and the unpauser grants and revokes cancellers. The implementation sets state only in `initialize`, keeps immutables only in its constructor, and keeps every storage field in an ERC-7201 namespaced struct (`tycho.storage.TychoRouter`, `tycho.storage.Dispatcher`). A new field goes at the end of its struct.
+Why: The proxy holds the state and the implementation code reads it. A moved, retyped or removed field makes the new implementation read the old values as something else. A constructor write lands in the implementation's own storage, which the proxy never reads.
+Spot: A new state variable outside a namespaced struct; a field inserted before others, retyped or removed; a constructor that writes storage; a change to `storage-layout/TychoRouterV3.json` other than added entries.
+Applies: solidity, config, script · look first at lines matching `storage|struct|constructor|initialize|initializer|slot|proxy|upgrade`
+Checked by: ci `scripts/check-storage-layout.sh`; forge test `TychoRouterTest.testStorageSlotsOfTychoTestOverrides`
+
 ### auxiliary-step-never-reverts-swap
 An auxiliary on-chain step that runs inside a user's swap transaction (a subsidy payment, a reward) never reverts the swap: every failure, including being paused, an invalid signature or a failed transfer, skips that step with a recorded reason.
 Why: A revert in the auxiliary step (e.g. a whenNotPaused modifier) takes down every swap that touches it when the side system is paused or misconfigured.

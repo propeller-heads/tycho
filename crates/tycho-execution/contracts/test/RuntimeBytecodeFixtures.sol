@@ -27,7 +27,7 @@ abstract contract RuntimeBytecodeFixtures is CommonBase, StdCheats {
     string constant ETHEREUM = "ethereum";
 
     address constant PERMIT2 = 0x000000000022D473030F116dDEE9F6B43aC78BA3;
-    /// Stands in for every role admin and fee receiver: those land in storage, not in bytecode.
+    /// Stands in for the fee calculator's setter and receiver: those land in storage, not in bytecode.
     address constant PLACEHOLDER_ADMIN = address(1);
 
     /// Keep aligned with EXECUTOR_ADDRESS in crates/tycho-test/src/execution/encoding.rs.
@@ -53,23 +53,10 @@ abstract contract RuntimeBytecodeFixtures is CommonBase, StdCheats {
     function _listFixtures() internal {
         _deployments = vm.readFile(DEPLOYMENTS);
 
-        // TychoRouterV3(permit2, feeCalculator, executors, pausers, unpauserAdmin,
-        // executorSetterAdmin, routerFeeSetterAdmin): permit2 is the only immutable, so it has to
-        // be the canonical Permit2. feeCalculator only needs deployed code, so Permit2 stands in —
-        // simulation points the router at a planted one through storage. Executors live in
-        // storage too, so none are passed.
-        _contract(
-            "TychoRouterV3",
-            abi.encode(
-                PERMIT2,
-                PERMIT2,
-                new address[](0),
-                new address[](0),
-                PLACEHOLDER_ADMIN,
-                PLACEHOLDER_ADMIN,
-                PLACEHOLDER_ADMIN
-            )
-        );
+        // TychoRouterV3(permit2): the implementation, which protocol-testing plants at the router's
+        // address in place of the proxy. Permit2 is its only immutable, so it has to be the
+        // canonical Permit2. Everything else is namespaced storage, which simulation writes.
+        _contract("TychoRouterV3", abi.encode(PERMIT2));
         // FeeCalculator(routerFeeSetter, routerFeeReceiver): the receiver may not be zero.
         _contract(
             "FeeCalculator", abi.encode(PLACEHOLDER_ADMIN, PLACEHOLDER_ADMIN)

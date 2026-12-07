@@ -1,0 +1,62 @@
+[
+  {
+    "label": "_nameFallback",
+    "slot": "0",
+    "offset": 0,
+    "type": "string"
+  },
+  {
+    "label": "_versionFallback",
+    "slot": "1",
+    "offset": 0,
+    "type": "string"
+  },
+  {
+    "label": "openzeppelin.storage.Initializable._initialized",
+    "slot": "108904022758810753673719992590105913556127789646572562039383141376366747609600",
+    "offset": 0,
+    "type": "uint64"
+  },
+  {
+    "label": "openzeppelin.storage.Initializable._initializing",
+    "slot": "108904022758810753673719992590105913556127789646572562039383141376366747609600",
+    "offset": 8,
+    "type": "bool"
+  },
+  {
+    "label": "openzeppelin.storage.AccessControl._roles",
+    "slot": "1295953201772911215391058989745868821651057887752387839782086074958115661824",
+    "offset": 0,
+    "type": "mapping(bytes32 => struct AccessControlUpgradeable.RoleData)"
+  },
+  {
+    "label": "openzeppelin.storage.Pausable._paused",
+    "slot": "92891662540554778686986514950364265630913525426840345632122912437671245656832",
+    "offset": 0,
+    "type": "bool"
+  },
+  {
+    "label": "tycho.storage.Dispatcher.executorsActivationTimestamp",
+    "slot": "33424572134236623244925032527110688878972506666081073010811132974874933565184",
+    "offset": 0,
+    "type": "mapping(address => uint256)"
+  },
+  {
+    "label": "tycho.storage.TychoRouter.feeCalculator",
+    "slot": "94229303695184947648096965073981472724601300100316239617879595383020736459008",
+    "offset": 0,
+    "type": "address"
+  },
+  {
+    "label": "tycho.storage.TychoRouter.pendingFeeCalculator",
+    "slot": "94229303695184947648096965073981472724601300100316239617879595383020736459009",
+    "offset": 0,
+    "type": "address"
+  },
+  {
+    "label": "tycho.storage.TychoRouter.feeCalculatorActivationTimestamp",
+    "slot": "94229303695184947648096965073981472724601300100316239617879595383020736459009",
+    "offset": 20,
+    "type": "uint48"
+  }
+]

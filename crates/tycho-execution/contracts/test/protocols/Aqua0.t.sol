@@ -4,6 +4,7 @@ pragma solidity ^0.8.26;
 import {IERC20} from "forge-std/interfaces/IERC20.sol";
 import {TestUtils} from "../TestUtils.sol";
 import {TychoRouterV3} from "../../src/TychoRouterV3.sol";
+import {TychoRouterProxy} from "../../src/TychoRouterProxy.sol";
 
 /// Replays a binding quote Aqua0 signed for the live Arbitrum Tycho Router, through that router,
 /// the Uniswap V4 executor and Aqua0's live hook, at the block it was signed for. The quote was
@@ -94,15 +95,19 @@ contract Aqua0RecordedQuoteTest is TestUtils {
         deal(USDG, ALICE, AMOUNT_IN);
         address[] memory executors = new address[](1);
         executors[0] = UNISWAP_V4_EXECUTOR;
+        TychoRouterV3.InitialRoles memory roles = TychoRouterV3.InitialRoles({
+            pausers: new address[](0),
+            unpauser: address(this),
+            executorSetter: address(this),
+            routerFeeSetter: address(this)
+        });
         address other = address(
-            new TychoRouterV3(
-                PERMIT2,
-                FEE_CALCULATOR,
-                executors,
-                new address[](0),
+            new TychoRouterProxy(
+                address(new TychoRouterV3(PERMIT2)),
                 address(this),
-                address(this),
-                address(this)
+                abi.encodeCall(
+                    TychoRouterV3.initialize, (FEE_CALCULATOR, executors, roles)
+                )
             )
         );
 
