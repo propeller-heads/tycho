@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, HashSet},
     slice,
     str::FromStr,
-    sync::Arc,
+    sync::{Arc, RwLock},
 };
 
 use async_trait::async_trait;
@@ -41,6 +41,7 @@ use crate::{
     extractor::{
         chain_state::ChainState,
         models::BlockChanges,
+        pause::PauseRegistry,
         protocol_cache::{ProtocolDataCache, ProtocolMemoryCache},
         reorg_buffer::{PurgeOutcome, ReorgBuffer},
         writer_status::{Role, WriterStatus},
@@ -241,6 +242,7 @@ pub struct ProtocolExtractor<G, T, E> {
     dci_plugin: Option<Arc<Mutex<E>>>,
     writer: WriterStatus,
     commit_mode: Mutex<CommitMode>,
+    pause_registry: Arc<RwLock<PauseRegistry>>,
 }
 
 impl<G, T, E> ProtocolExtractor<G, T, E>
@@ -343,6 +345,7 @@ where
             dci_plugin: None,
             writer,
             commit_mode: Mutex::new(commit_mode),
+            pause_registry: Arc::default(),
         };
 
         res.ensure_protocol_types().await?;
@@ -357,6 +360,13 @@ where
     /// the two reads.
     pub fn with_dci_plugin(mut self, plugin: E) -> Self {
         self.dci_plugin = Some(Arc::new(Mutex::new(plugin)));
+        self
+    }
+
+    /// Reads admin pause events from `registry`, which the other extractors of the process share.
+    /// Without it, the extractor reads them from a registry of its own that nothing fills.
+    pub fn with_pause_registry(mut self, registry: Arc<RwLock<PauseRegistry>>) -> Self {
+        self.pause_registry = registry;
         self
     }
 
