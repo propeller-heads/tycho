@@ -410,7 +410,11 @@ mod tests {
 
     use crate::postgres::{
         db_fixtures,
-        instance::{gateway::PostgresGatewayNew, InstanceId},
+        instance::{
+            gateway::PostgresGatewayNew,
+            read::testing::{before_retention, recent},
+            InstanceId,
+        },
         testing::instance_test_connection,
     };
 
@@ -602,15 +606,143 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_account_balances_before_head_are_unsupported() {
+    async fn test_account_balances_before_retention_are_unsupported() {
         let mut conn = instance_test_connection().await;
         let s = setup(&mut conn).await;
         account_with_balances(&mut conn, s.curve, "0xaa", "0x01", "0x05").await;
-        db_fixtures::set_instance_head(&mut conn, s.curve, day(2)).await;
+        db_fixtures::set_instance_head(&mut conn, s.curve, recent(5)).await;
 
-        let result = balances(&s.gateway, &mut conn, "vm:curve", true, Some(&at(day(1)))).await;
+        let result = balances(
+            &s.gateway,
+            &mut conn,
+            "vm:curve",
+            true,
+            Some(&at(before_retention(recent(5)))),
+        )
+        .await;
 
-        assert!(matches!(result, Err(StorageError::Unsupported(_))), "{result:?}");
+        let Err(StorageError::Unsupported(msg)) = result else {
+            panic!("expected Unsupported, got {result:?}");
+        };
+        assert!(msg.contains("retention"), "{msg}");
+    }
+
+    /// Inserts a version of the balance of `token` in an account of curve.
+    async fn balance_version(
+        conn: &mut AsyncPgConnection,
+        s: &Setup,
+        account: i64,
+        token: Address,
+        value: &str,
+        valid_from: NaiveDateTime,
+        valid_to: Option<NaiveDateTime>,
+    ) {
+        db_fixtures::insert_instance_account_balance_version(
+            conn,
+            s.curve,
+            account,
+            token,
+            b(value),
+            valid_from,
+            valid_to,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_account_balances_at_a_past_version() {
+        let mut conn = instance_test_connection().await;
+        let s = setup(&mut conn).await;
+        let id = db_fixtures::insert_instance_account(&mut conn, s.curve, b("0xaa")).await;
+        db_fixtures::insert_instance_account_balance(&mut conn, s.curve, id, eth(), b("0x01"))
+            .await;
+        balance_version(&mut conn, &s, id, b("0x02"), "0x04", recent(1), Some(recent(3))).await;
+        balance_version(&mut conn, &s, id, b("0x02"), "0x05", recent(3), None).await;
+        db_fixtures::set_instance_head(&mut conn, s.curve, recent(5)).await;
+
+        for (ts, token_balance) in [(recent(2), "0x04"), (recent(4), "0x05")] {
+            let result = balances(&s.gateway, &mut conn, "vm:curve", true, Some(&at(ts)))
+                .await
+                .unwrap();
+
+            assert_eq!(
+                result,
+                [(
+                    b("0xaa"),
+                    [balance("0xaa", eth(), "0x01"), balance("0xaa", b("0x02"), token_balance)]
+                        .into()
+                )]
+                .into(),
+                "{ts}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_account_balances_at_a_past_version_skip_other_instances() {
+        let mut conn = instance_test_connection().await;
+        let s = setup(&mut conn).await;
+        let id = db_fixtures::insert_instance_account(&mut conn, s.curve, b("0xaa")).await;
+        balance_version(&mut conn, &s, id, b("0x02"), "0x04", recent(1), Some(recent(3))).await;
+        db_fixtures::insert_instance_account_balance_version(
+            &mut conn,
+            s.uniswap_v4,
+            id,
+            b("0x02"),
+            b("0x06"),
+            recent(1),
+            Some(recent(3)),
+        )
+        .await;
+        db_fixtures::set_instance_head(&mut conn, s.curve, recent(5)).await;
+
+        let result = balances(&s.gateway, &mut conn, "vm:curve", true, Some(&at(recent(2))))
+            .await
+            .unwrap();
+
+        assert_eq!(result, [(b("0xaa"), [balance("0xaa", b("0x02"), "0x04")].into())].into());
+    }
+
+    #[tokio::test]
+    async fn test_account_balances_at_a_past_version_skip_the_native_token() {
+        let mut conn = instance_test_connection().await;
+        let s = setup(&mut conn).await;
+        let id = db_fixtures::insert_instance_account(&mut conn, s.curve, b("0xaa")).await;
+        balance_version(&mut conn, &s, id, eth(), "0x01", recent(1), Some(recent(3))).await;
+        balance_version(&mut conn, &s, id, b("0x02"), "0x04", recent(1), Some(recent(3))).await;
+        db_fixtures::set_instance_head(&mut conn, s.curve, recent(5)).await;
+
+        let result = balances(&s.gateway, &mut conn, "vm:curve", false, Some(&at(recent(2))))
+            .await
+            .unwrap();
+
+        assert_eq!(result, [(b("0xaa"), [balance("0xaa", b("0x02"), "0x04")].into())].into());
+    }
+
+    #[tokio::test]
+    async fn test_account_balances_at_a_past_version_of_some_accounts() {
+        let mut conn = instance_test_connection().await;
+        let s = setup(&mut conn).await;
+        let aa = db_fixtures::insert_instance_account(&mut conn, s.curve, b("0xaa")).await;
+        let bb = db_fixtures::insert_instance_account(&mut conn, s.curve, b("0xbb")).await;
+        balance_version(&mut conn, &s, aa, b("0x02"), "0x04", recent(1), Some(recent(3))).await;
+        balance_version(&mut conn, &s, bb, b("0x02"), "0x06", recent(1), Some(recent(3))).await;
+        db_fixtures::set_instance_head(&mut conn, s.curve, recent(5)).await;
+
+        let result = s
+            .gateway
+            .get_account_balances(
+                &Chain::Ethereum,
+                "vm:curve",
+                Some(&[b("0xbb")]),
+                Some(&at(recent(2))),
+                true,
+                &mut conn,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(result, [(b("0xbb"), [balance("0xbb", b("0x02"), "0x06")].into())].into());
     }
 
     /// Inserts an account at `address` with the code `code`, code hash `0xc1`, code tx `0xc2`, the
