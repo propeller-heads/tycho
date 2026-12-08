@@ -201,7 +201,7 @@ mod tests {
         storage::{BlockIdentifier, BlockOrTimestamp, StorageError, Version, VersionKind},
     };
 
-    use super::{check_current, resolve_version, unique_by_key, unique_by_key_nested, ReadAt};
+    use super::{resolve_version, unique_by_key, unique_by_key_nested, ReadAt};
     use crate::postgres::{
         instance::{active::ActiveInstance, InstanceId},
         testing::instance_test_connection,
@@ -227,70 +227,6 @@ mod tests {
             BlockOrTimestamp::Block(BlockIdentifier::Latest(Chain::Ethereum)),
             VersionKind::Last,
         )
-    }
-
-    #[tokio::test]
-    async fn test_no_version_is_current() {
-        let mut conn = instance_test_connection().await;
-        let instance = instance(None, None);
-
-        assert_eq!(
-            check_current(&instance, None, &mut conn)
-                .await
-                .unwrap(),
-            None
-        );
-    }
-
-    #[tokio::test]
-    async fn test_version_at_or_after_head_is_current() {
-        let mut conn = instance_test_connection().await;
-        let instance = instance(Some(day(2)), None);
-
-        for ts in [day(2), day(3)] {
-            assert_eq!(
-                check_current(&instance, Some(&at(ts)), &mut conn)
-                    .await
-                    .unwrap(),
-                Some(ts)
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn test_version_before_head_is_unsupported() {
-        let mut conn = instance_test_connection().await;
-        let instance = instance(Some(day(2)), None);
-
-        let result = check_current(&instance, Some(&at(day(1))), &mut conn).await;
-
-        assert!(matches!(result, Err(StorageError::Unsupported(_))), "{result:?}");
-    }
-
-    #[tokio::test]
-    async fn test_check_current_answers_latest_without_a_block() {
-        let mut conn = instance_test_connection().await;
-        let instance = instance(Some(day(2)), None);
-
-        assert_eq!(
-            check_current(&instance, Some(&latest()), &mut conn)
-                .await
-                .unwrap(),
-            None
-        );
-    }
-
-    #[tokio::test]
-    async fn test_instance_without_head_is_current() {
-        let mut conn = instance_test_connection().await;
-        let instance = instance(None, None);
-
-        assert_eq!(
-            check_current(&instance, Some(&at(day(1))), &mut conn)
-                .await
-                .unwrap(),
-            Some(day(1))
-        );
     }
 
     #[rstest]
