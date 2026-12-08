@@ -1,3 +1,12 @@
+## [0.553.1](https://github.com/propeller-heads/tycho/compare/0.553.0...0.553.1) (2026-12-08)
+
+
+### Bug Fixes
+
+* **client:** count consecutive failed reconnects only ([5ca855e](https://github.com/propeller-heads/tycho/commit/5ca855eecb18e904b8a698d93600dfde976a7464))
+* **client:** mark streams far behind the tip stale, and warn ([f6bc8be](https://github.com/propeller-heads/tycho/commit/f6bc8beeced81e58af4e6fa5110fb182d53b823f))
+* **client:** treat a stream restarting behind the tip as stale ([418edd8](https://github.com/propeller-heads/tycho/commit/418edd89c81792d6f2955a81639307c181754789))
+
 ## [0.553.0](https://github.com/propeller-heads/tycho/compare/0.552.2...0.553.0) (2026-12-07)
 
 
