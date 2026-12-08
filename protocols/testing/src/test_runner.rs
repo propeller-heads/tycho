@@ -58,7 +58,8 @@ use crate::{
     balances,
     config::{
         component_directions, DeclaredTolerance, Direction, ExecutionTolerances, Harness,
-        IntegrationTest, IntegrationTestsConfig, ProtocolComponentWithTestConfig, Skip,
+        InitializedAccount, IntegrationTest, IntegrationTestsConfig,
+        ProtocolComponentWithTestConfig, Skip,
     },
     execution,
     report::{CheckId, Checks, Finished, Report},
@@ -537,8 +538,10 @@ impl TestRunner {
                 .wrap_err("Failed to build spkg")?;
         let initialized_accounts = config
             .initialized_accounts
-            .clone()
-            .unwrap_or_default();
+            .iter()
+            .flatten()
+            .map(InitializedAccount::indexer_spec)
+            .collect();
 
         // Use tycho-indexer's Index command which handles both continuous syncing and RPC server
         let tycho_runner = self
@@ -940,15 +943,13 @@ impl TestRunner {
 
         for (idx, test) in tests.iter().enumerate() {
             info!("TEST {}: {}", idx + 1, test.name);
-            let mut initialized_accounts = config
+            let initialized_accounts = config
                 .initialized_accounts
-                .clone()
-                .unwrap_or_default();
-            initialized_accounts.extend(
-                test.initialized_accounts
-                    .clone()
-                    .unwrap_or_default(),
-            );
+                .iter()
+                .chain(&test.initialized_accounts)
+                .flatten()
+                .map(InitializedAccount::indexer_spec)
+                .collect();
             let tycho_runner = self
                 .runtime
                 .block_on(self.tycho_runner(initialized_accounts))?;

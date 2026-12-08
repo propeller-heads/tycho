@@ -244,13 +244,35 @@ impl ProtocolComponentExpectation {
     }
 }
 
+/// An account the indexer writes at the test's start block, for a contract created before it.
+///
+/// An address alone reads the account's full storage with `debug_storageRangeAt`. The map form
+/// reads only the listed `slots` with `eth_getStorageAt` (an empty list reads none), for nodes
+/// that do not serve `debug_storageRangeAt`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum InitializedAccount {
+    Address(String),
+    Slots { address: String, slots: Vec<String> },
+}
+
+impl InitializedAccount {
+    /// The account as `tycho-indexer` reads it: `<address>` or `<address>:<slot>:<slot>`.
+    pub fn indexer_spec(&self) -> String {
+        match self {
+            Self::Address(address) => address.clone(),
+            Self::Slots { address, slots } => format!("{address}:{}", slots.join(":")),
+        }
+    }
+}
+
 /// Configuration for an individual test
 #[derive(Debug, Clone, Deserialize)]
 pub struct IntegrationTest {
     pub name: String,
     pub start_block: u64,
     pub stop_block: u64,
-    pub initialized_accounts: Option<Vec<String>>,
+    pub initialized_accounts: Option<Vec<InitializedAccount>>,
     pub expected_components: Vec<ProtocolComponentWithTestConfig>,
     #[serde(default)]
     pub excluded_components: Vec<String>,
@@ -265,7 +287,7 @@ pub struct IntegrationTestsConfig {
     pub adapter_contract: Option<String>,
     pub adapter_build_signature: Option<String>,
     pub adapter_build_args: Option<String>,
-    pub initialized_accounts: Option<Vec<String>>,
+    pub initialized_accounts: Option<Vec<InitializedAccount>>,
     /// Off by default. Strict mode rejects it: the package declares its `balance_lens`, and a
     /// component its lens cannot read sets its own `skip_balance_check`.
     #[serde(default)]
@@ -753,6 +775,26 @@ tests:
 
     fn parse(yaml: &str) -> miette::Result<IntegrationTestsConfig> {
         IntegrationTestsConfig::from_yaml(yaml.as_bytes(), "test.yaml")
+    }
+
+    #[test]
+    fn initialized_accounts_take_an_address_or_listed_slots() {
+        let accounts = r#"initialized_accounts:
+  - "0x01"
+  - address: "0x02"
+    slots: []
+  - address: "0x03"
+    slots: ["0x5", "0x6"]"#;
+        for mode in ["", STRICT_WITH_LIMITS] {
+            let config = parse(&yaml(&format!("{mode}\n{accounts}"), "")).unwrap();
+            let specs: Vec<String> = config
+                .initialized_accounts
+                .iter()
+                .flatten()
+                .map(InitializedAccount::indexer_spec)
+                .collect();
+            assert_eq!(specs, ["0x01", "0x02:", "0x03:0x5:0x6"], "mode: {mode:?}");
+        }
     }
 
     #[test]
