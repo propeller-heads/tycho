@@ -179,7 +179,6 @@ where
         plans_config: PlansConfig,
         dci_protocols: Vec<String>,
         protocol_systems: Vec<String>,
-        writer_status: Option<WriterStatus>,
     ) -> Self {
         const ONE_MB: u64 = 1_024 * 1_024;
         const HUNDRED_MB: u64 = ONE_MB * 100;
@@ -221,10 +220,18 @@ where
             protocol_systems,
             state_service: EntityCacheSetup::Off,
             off_worker: OffWorker::new(),
-            writer_status,
+            writer_status: None,
             ready_head_tolerance: DEFAULT_READY_HEAD_TOLERANCE,
             shutdown: None,
         }
+    }
+
+    /// Sets the role of this process as database writer, which the health and readiness
+    /// endpoints read. Leave it `None`, the default, for a process that never writes extraction
+    /// results.
+    pub(crate) fn with_writer_status(mut self, writer_status: Option<WriterStatus>) -> Self {
+        self.writer_status = writer_status;
+        self
     }
 
     /// Sets how old the newest block of a streamed extractor may be on a ready follower.
@@ -2105,7 +2112,6 @@ mod tests {
             PlansConfig::default(),
             vec![],
             vec![],
-            None,
         );
 
         let request = dto::StateRequestBody {
@@ -2161,7 +2167,6 @@ mod tests {
             PlansConfig::default(),
             vec![],
             vec![],
-            None,
         )
         .with_state_service(EntityCacheSetup::Serve(Arc::new(service)));
 
@@ -2233,7 +2238,6 @@ mod tests {
             PlansConfig::default(),
             vec![],
             vec![],
-            None,
         )
         .with_state_service(setup)
     }
@@ -2255,7 +2259,6 @@ mod tests {
             PlansConfig::default(),
             vec![],
             vec![],
-            None,
         );
 
         let result = handler
@@ -2302,7 +2305,6 @@ mod tests {
             PlansConfig::default(),
             vec![],
             vec![],
-            None,
         )
         .with_state_service(EntityCacheSetup::Shadow(Shadow::new(service, Sampler::new(rate))))
     }
@@ -2356,7 +2358,6 @@ mod tests {
             PlansConfig::default(),
             vec![],
             vec![],
-            None,
         )
         .with_state_service(state_service);
 
@@ -2911,7 +2912,6 @@ mod tests {
             PlansConfig::default(),
             vec![],
             vec![],
-            None,
         ));
         let request = dto::ProtocolComponentsRequestBody {
             protocol_system: "ex".to_string(),
@@ -3109,7 +3109,6 @@ mod tests {
             PlansConfig::default(),
             vec![],
             vec![],
-            None,
         )
         .with_state_service(EntityCacheSetup::Serve(Arc::new(service)))
     }
@@ -3225,7 +3224,6 @@ mod tests {
             PlansConfig::default(),
             vec![],
             vec![],
-            None,
         );
 
         let request = dto::StateRequestBody {
@@ -3546,7 +3544,6 @@ mod tests {
             PlansConfig::default(),
             vec![],
             vec![],
-            None,
         );
         let response = req_handler
             .add_entry_points(&req_body)
@@ -3621,8 +3618,7 @@ mod tests {
             expected_upserted_tracing_results,
         );
 
-        let req_handler =
-            RpcHandler::new(gw, None, tracer, PlansConfig::default(), vec![], vec![], None);
+        let req_handler = RpcHandler::new(gw, None, tracer, PlansConfig::default(), vec![], vec![]);
         let response = req_handler
             .add_entry_points(&req_body)
             .await
@@ -3740,7 +3736,6 @@ mod tests {
             PlansConfig::default(),
             vec![],
             vec![],
-            None,
         );
 
         // Request for two protocol components
@@ -3914,7 +3909,6 @@ mod tests {
             PlansConfig::default(),
             vec![],
             vec![],
-            None,
         );
 
         // request for 2 tokens that are in the DB (WETH and USDC)
@@ -3970,7 +3964,6 @@ mod tests {
             PlansConfig::default(),
             vec![],
             vec![],
-            None,
         )
         .with_disabled_caches(&[RpcCacheKind::ProtocolComponents]);
 
@@ -4031,7 +4024,6 @@ mod tests {
             PlansConfig::default(),
             vec![],
             vec![],
-            None,
         );
 
         let request = dto::ProtocolStateRequestBody {
@@ -4120,7 +4112,6 @@ mod tests {
             PlansConfig::default(),
             vec![],
             vec![],
-            None,
         );
 
         let request = dto::ProtocolComponentsRequestBody {
@@ -4221,7 +4212,6 @@ mod tests {
             PlansConfig::default(),
             vec![],
             vec![],
-            None,
         );
 
         let request = dto::ProtocolComponentsRequestBody {
@@ -4308,7 +4298,6 @@ mod tests {
             plans_config_with_restrictions(),
             vec![],
             vec![],
-            None,
         );
 
         let app = test::init_service(
@@ -4375,7 +4364,6 @@ mod tests {
             plans_config_with_restrictions(),
             vec![],
             vec![],
-            None,
         );
 
         let app = test::init_service(
@@ -4427,15 +4415,8 @@ plans:
         let config: PlansConfig = serde_yaml::from_str(yaml).unwrap();
 
         let gw_free = MockGateway::new();
-        let handler_free = RpcHandler::new(
-            gw_free,
-            None,
-            MockEntryPointTracer::new(),
-            config,
-            vec![],
-            vec![],
-            None,
-        );
+        let handler_free =
+            RpcHandler::new(gw_free, None, MockEntryPointTracer::new(), config, vec![], vec![]);
 
         let restrictions = handler_free
             .resolve_plan_restrictions(
@@ -4489,7 +4470,6 @@ plans:
             PlansConfig::default(),
             dci_protocols.clone(),
             protocol_systems,
-            None,
         );
 
         let request = dto::ProtocolSystemsRequestBody {
@@ -4522,7 +4502,6 @@ plans:
             PlansConfig::default(),
             vec![],
             protocol_systems,
-            None,
         );
 
         let allowed: HashSet<String> =
@@ -4558,7 +4537,6 @@ plans:
             PlansConfig::default(),
             vec![],
             protocol_systems,
-            None,
         );
 
         let allowed: HashSet<String> = HashSet::from([
@@ -4607,7 +4585,6 @@ plans:
             PlansConfig::default(),
             vec![],
             protocol_systems,
-            None,
         );
 
         let request = dto::ProtocolSystemsRequestBody {
@@ -4636,7 +4613,6 @@ plans:
             plans_config_with_restrictions(),
             vec![],
             active_systems,
-            None,
         );
 
         let app = test::init_service(
@@ -4727,7 +4703,6 @@ plans:
             plans_config_restricted_history(),
             vec![],
             vec![],
-            None,
         );
 
         let app = test::init_service(
@@ -4798,7 +4773,6 @@ plans:
             plans_config_restricted_history(),
             vec![],
             vec![],
-            None,
         );
 
         let app = test::init_service(
@@ -4876,8 +4850,8 @@ mod health_tests {
             PlansConfig::default(),
             vec![],
             vec![],
-            writer_status,
-        );
+        )
+        .with_writer_status(writer_status);
         let app = test::init_service(
             App::new()
                 .app_data(web::Data::new(handler))
@@ -4958,8 +4932,8 @@ mod health_tests {
             PlansConfig::default(),
             vec![],
             vec![],
-            writer_status,
         )
+        .with_writer_status(writer_status)
         .with_ready_head_tolerance(tolerance);
         let app = test::init_service(
             App::new()

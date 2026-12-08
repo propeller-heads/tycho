@@ -62,7 +62,6 @@ mod tests {
             PlansConfig::default(),
             vec![],
             vec![],
-            None,
         )
         .with_shutdown_signal(shutdown)
     }

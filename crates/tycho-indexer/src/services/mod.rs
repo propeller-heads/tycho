@@ -386,8 +386,8 @@ where
                 self.plans_config,
                 self.dci_protocols,
                 self.protocol_systems,
-                self.writer_status,
             )
+            .with_writer_status(self.writer_status)
             .with_disabled_caches(&self.disabled_rpc_caches)
             .with_ready_head_tolerance(self.ready_head_tolerance)
             .with_shutdown_signal(self.shutdown.clone())
