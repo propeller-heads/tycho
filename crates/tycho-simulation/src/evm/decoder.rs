@@ -2882,4 +2882,50 @@ mod tests {
 
         assert_eq!(blocks, HashSet::from([2_000]));
     }
+
+    /// Ready streams on partials of the same block: the highest partial index sets the block.
+    #[test]
+    fn test_round_header_ready_partials() {
+        let lower = header_at(101, 1_212, Some(1));
+        let higher = BlockHeader { hash: Bytes::from([1u8; 32]), ..header_at(101, 1_212, Some(2)) };
+
+        // Each message has its own `HashMap` seed, so the iteration order of its streams varies.
+        for _ in 0..20 {
+            let msg = round_msg(&[
+                ("uniswap_v2", lower.clone(), SynchronizerState::Ready(lower.clone())),
+                ("ekubo_v3", higher.clone(), SynchronizerState::Ready(higher.clone())),
+            ]);
+            assert_eq!(TychoStreamDecoder::<BlockHeader>::round_header(&msg), Some(&higher));
+        }
+    }
+
+    /// A Ready stream's revert wins over another Ready stream's new block.
+    #[tokio::test]
+    async fn test_decode_ready_revert_and_new_block() {
+        let revert = BlockHeader { revert: true, ..header_at(98, 1_176, None) };
+        let next = header_at(101, 1_212, None);
+
+        let blocks = decoded_blocks(&[
+            ("uniswap_v2", revert.clone(), SynchronizerState::Ready(revert)),
+            ("ekubo_v3", next.clone(), SynchronizerState::Ready(next)),
+        ])
+        .await;
+
+        assert_eq!(blocks, HashSet::from([98]));
+    }
+
+    /// Ready streams reverting to different blocks: the deepest revert sets the block.
+    #[tokio::test]
+    async fn test_decode_ready_reverts_of_different_depths() {
+        let deep = BlockHeader { revert: true, ..header_at(97, 1_164, None) };
+        let shallow = BlockHeader { revert: true, ..header_at(99, 1_188, None) };
+
+        let blocks = decoded_blocks(&[
+            ("uniswap_v2", shallow.clone(), SynchronizerState::Ready(shallow)),
+            ("ekubo_v3", deep.clone(), SynchronizerState::Ready(deep)),
+        ])
+        .await;
+
+        assert_eq!(blocks, HashSet::from([97]));
+    }
 }
