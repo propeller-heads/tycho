@@ -1,7 +1,7 @@
 //! This module contains Tycho RPC implementation
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, RwLock},
+    sync::{Arc, PoisonError, RwLock},
 };
 
 use actix_web::{http::StatusCode, web, HttpResponse, ResponseError};
@@ -1014,6 +1014,9 @@ where
             .get(request.clone(), |r| async {
                 self.get_protocol_components_inner(r)
                     .await
+                    // The paused ids are cached with the response; every admin pause change
+                    // clears this cache.
+                    .map(|res| self.flag_paused_components(res))
                     .map(|res| {
                         // If component ids were specified, check if we have all requested
                         // components are in the response (should cache)
@@ -1031,6 +1034,25 @@ where
                     })
             })
             .await
+    }
+
+    /// Flags the paused components of `response` by listing their ids in
+    /// `paused_component_ids`, in response order.
+    fn flag_paused_components(
+        &self,
+        mut response: dto::ProtocolComponentRequestResponse,
+    ) -> dto::ProtocolComponentRequestResponse {
+        let registry = self
+            .pause_registry
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        response.paused_component_ids = response
+            .protocol_components
+            .iter()
+            .filter(|component| registry.is_paused(&component.protocol_system, &component.id))
+            .map(|component| component.id.clone())
+            .collect();
+        response
     }
 
     async fn get_protocol_components_inner(
