@@ -812,4 +812,26 @@ mod test {
             (21_500_000, 1_736_000_000),
         );
     }
+
+    #[test]
+    #[ignore = "Requires RPC_URL set to a Base node in environment variables or .env file"]
+    fn differential_base_4pool_stableswap_v2() {
+        // Base plain-pool factory pool (plain4basic), USDC(0) -> crvUSD(3) and back.
+        let pool = "0xf6c5f01c7f3148891ad0e19df78743d31e390d1f";
+        let block = (67_275_568, 1_796_645_489);
+        assert_stable_matches_onchain(
+            pool,
+            CurveVariant::StableSwapV2,
+            4,
+            (0, 3, U256::from(10_000_000_000u64)),
+            block,
+        );
+        assert_stable_matches_onchain(
+            pool,
+            CurveVariant::StableSwapV2,
+            4,
+            (3, 0, U256::from(10_000_000_000_000_000_000_000u128)),
+            block,
+        );
+    }
 }

@@ -45,6 +45,13 @@ impl TryFromWithBlock<ComponentWithState, BlockHeader> for CurveState {
             ))
         })?;
 
+        let chain = decoder_context.chain.ok_or_else(|| {
+            InvalidSnapshotError::ValueError(format!(
+                "Curve pool {pool_address}: the decoder context has no chain, which the factory \
+                 table needs to resolve the pool's math variant"
+            ))
+        })?;
+
         let coins = parse_coins(&snapshot.component.static_attributes)?;
         if coins.len() < 2 {
             return Err(InvalidSnapshotError::ValueError(format!(
@@ -75,6 +82,7 @@ impl TryFromWithBlock<ComponentWithState, BlockHeader> for CurveState {
         vm::load_math_contract(&engine, &pool_alloy).await?;
 
         let resolved = variant::resolve_variant(
+            chain,
             &snapshot.component.static_attributes,
             &pool_alloy,
             coins.len(),

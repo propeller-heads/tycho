@@ -9,7 +9,7 @@ use std::{collections::HashMap, fmt::Debug};
 
 use alloy::primitives::{address, Address as AlloyAddress};
 use revm::DatabaseRef;
-use tycho_common::{simulation::errors::SimulationError, Bytes};
+use tycho_common::{models::Chain, simulation::errors::SimulationError, Bytes};
 
 use crate::evm::{
     engine_db::engine_db_interface::EngineDatabaseInterface,
@@ -21,50 +21,112 @@ use crate::evm::{
 };
 
 // Ethereum Curve factories (from `protocols/substreams/ethereum-curve/ethereum-params.json`).
-const CRYPTO_POOL_FACTORY: AlloyAddress = address!("f18056bbd320e96a48e3fbf8bc061322531aac99");
-const META_POOL_FACTORY: AlloyAddress = address!("b9fc157394af804a3578134a6585c0dc9cc990d4");
-const CRYPTO_SWAP_NG_FACTORY: AlloyAddress = address!("6a8cbed756804b16e05e741edabd5cb544ae21bf");
-const TRICRYPTO_FACTORY: AlloyAddress = address!("0c0e5f2ff0ff18a3be9b835635039256dc4b4963");
-const TWOCRYPTO_FACTORY: AlloyAddress = address!("98ee851a00abee0d95d08cf4ca2bdce32aeaaf7f");
-const STABLESWAP_FACTORY: AlloyAddress = address!("4f8846ae9380b90d2e71d5e3d042dff3e7ebb40d");
+const ETHEREUM_CRYPTO_POOL_FACTORY: AlloyAddress =
+    address!("f18056bbd320e96a48e3fbf8bc061322531aac99");
+const ETHEREUM_META_POOL_FACTORY: AlloyAddress =
+    address!("b9fc157394af804a3578134a6585c0dc9cc990d4");
+const ETHEREUM_CRYPTO_SWAP_NG_FACTORY: AlloyAddress =
+    address!("6a8cbed756804b16e05e741edabd5cb544ae21bf");
+const ETHEREUM_TRICRYPTO_FACTORY: AlloyAddress =
+    address!("0c0e5f2ff0ff18a3be9b835635039256dc4b4963");
+const ETHEREUM_TWOCRYPTO_FACTORY: AlloyAddress =
+    address!("98ee851a00abee0d95d08cf4ca2bdce32aeaaf7f");
+const ETHEREUM_STABLESWAP_FACTORY: AlloyAddress =
+    address!("4f8846ae9380b90d2e71d5e3d042dff3e7ebb40d");
+
+// Base Curve factories (from `protocols/substreams/ethereum-curve/base-params.json`).
+const BASE_CRYPTO_POOL_FACTORY: AlloyAddress = address!("5ef72230578b3e399e6c6f4f6360edf95e83bbfd");
+const BASE_PLAIN_POOL_FACTORY: AlloyAddress = address!("3093f9b57a428f3eb6285a589cb35bea6e78c336");
+const BASE_STABLESWAP_NG_FACTORY: AlloyAddress =
+    address!("d2002373543ce3527023c75e7518c274a51ce712");
+const BASE_TRICRYPTO_FACTORY: AlloyAddress = address!("a5961898870943c68037f6848d2d866ed2016bcb");
+const BASE_TWOCRYPTO_FACTORY: AlloyAddress = address!("c9fe0c63af9a39402e8a5514f9c43af0322b665f");
 
 /// MATH contract of the legacy `v0.1.0` TwoCrypto deployment (StableSwap math, gamma ignored).
 const TWOCRYPTO_CUSTOM_MATH: AlloyAddress = address!("79839c2d74531a8222c0f555865aac1834e82e51");
 
-// Manually admitted legacy pools (no factory) that need an explicit variant.
-const POOL_3POOL: AlloyAddress = address!("bebc44782c7db0a1a60cb6fe97d0b483032ff1c7");
-const POOL_STETH: AlloyAddress = address!("dc24316b9ae028f1497c275eb9192a3ea0f67022");
-const POOL_TRICRYPTO2: AlloyAddress = address!("d51a44d3fae010294c616388b506acda1bfaae46");
-const POOL_FRAXUSDC: AlloyAddress = address!("dcef968d416a41cdac0ed8702fac8128a64241a2");
+// Manually admitted legacy Ethereum pools (no factory) that need an explicit variant.
+const ETHEREUM_POOL_3POOL: AlloyAddress = address!("bebc44782c7db0a1a60cb6fe97d0b483032ff1c7");
+const ETHEREUM_POOL_STETH: AlloyAddress = address!("dc24316b9ae028f1497c275eb9192a3ea0f67022");
+const ETHEREUM_POOL_TRICRYPTO2: AlloyAddress = address!("d51a44d3fae010294c616388b506acda1bfaae46");
+const ETHEREUM_POOL_FRAXUSDC: AlloyAddress = address!("dcef968d416a41cdac0ed8702fac8128a64241a2");
 
-/// Factories that deploy a single, unambiguous math variant. The TwoCrypto factory is intentionally
-/// absent (NG vs Stable needs the MATH contract — see [`resolve_twocrypto`]), as are unknown
-/// factories (resolved by on-chain probing).
-const FACTORY_VARIANTS: &[(AlloyAddress, CurveVariant)] = &[
-    (CRYPTO_POOL_FACTORY, CurveVariant::TwoCryptoV1),
-    (CRYPTO_SWAP_NG_FACTORY, CurveVariant::StableSwapNG),
-    (STABLESWAP_FACTORY, CurveVariant::StableSwapNG),
-    // This factory deploys plain pools and metapools, but only its plain-pool branch is live in
-    // the substreams, and plain pools are the base template. Should the metapool branch be
-    // enabled, its pools need `StableSwapMeta` and this entry becomes wrong for them: the factory
-    // table is consulted before the probing that is the only source of `StableSwapMeta`.
-    (META_POOL_FACTORY, CurveVariant::StableSwapV2),
-    (TRICRYPTO_FACTORY, CurveVariant::TriCryptoNG),
-];
+/// The Curve deployments of one chain that resolve a pool's variant without probing.
+struct ChainDeployments {
+    /// Factories that deploy a single, unambiguous math variant. The TwoCrypto factory is absent
+    /// (NG vs Stable needs the MATH contract — see [`resolve_twocrypto`]), as are unknown
+    /// factories (resolved by on-chain probing).
+    factory_variants: &'static [(AlloyAddress, CurveVariant)],
+    /// The TwoCrypto factory, whose pools split into NG and Stable by their MATH contract.
+    twocrypto_factory: Option<AlloyAddress>,
+    /// Pools deployed without a recognised factory, mapped to their known math variant.
+    legacy_pool_variants: &'static [(AlloyAddress, CurveVariant)],
+}
 
-/// Legacy pools deployed without a recognised factory, mapped to their known math variant.
-const LEGACY_POOL_VARIANTS: &[(AlloyAddress, CurveVariant)] = &[
-    (POOL_3POOL, CurveVariant::StableSwapV1),
-    (POOL_STETH, CurveVariant::StableSwapSTETH),
-    (POOL_TRICRYPTO2, CurveVariant::TriCryptoV1),
-    (POOL_FRAXUSDC, CurveVariant::StableSwapV2),
-];
+const ETHEREUM: ChainDeployments = ChainDeployments {
+    factory_variants: &[
+        (ETHEREUM_CRYPTO_POOL_FACTORY, CurveVariant::TwoCryptoV1),
+        (ETHEREUM_CRYPTO_SWAP_NG_FACTORY, CurveVariant::StableSwapNG),
+        (ETHEREUM_STABLESWAP_FACTORY, CurveVariant::StableSwapNG),
+        // This factory deploys plain pools and metapools, but only its plain-pool branch is live
+        // in the substreams, and plain pools are the base template. Should the metapool branch be
+        // enabled, its pools need `StableSwapMeta` and this entry becomes wrong for them: the
+        // factory table is consulted before the probing that is the only source of
+        // `StableSwapMeta`.
+        (ETHEREUM_META_POOL_FACTORY, CurveVariant::StableSwapV2),
+        (ETHEREUM_TRICRYPTO_FACTORY, CurveVariant::TriCryptoNG),
+    ],
+    twocrypto_factory: Some(ETHEREUM_TWOCRYPTO_FACTORY),
+    legacy_pool_variants: &[
+        (ETHEREUM_POOL_3POOL, CurveVariant::StableSwapV1),
+        (ETHEREUM_POOL_STETH, CurveVariant::StableSwapSTETH),
+        (ETHEREUM_POOL_TRICRYPTO2, CurveVariant::TriCryptoV1),
+        (ETHEREUM_POOL_FRAXUSDC, CurveVariant::StableSwapV2),
+    ],
+};
 
-/// Resolve the variant for `pool` from `static_attributes`, probing on-chain only when needed.
+const BASE: ChainDeployments = ChainDeployments {
+    factory_variants: &[
+        (BASE_CRYPTO_POOL_FACTORY, CurveVariant::TwoCryptoV1),
+        (BASE_STABLESWAP_NG_FACTORY, CurveVariant::StableSwapNG),
+        // The plain-pool factory's metapools need DCI, so the Base manifest never emits them.
+        (BASE_PLAIN_POOL_FACTORY, CurveVariant::StableSwapV2),
+        (BASE_TRICRYPTO_FACTORY, CurveVariant::TriCryptoNG),
+    ],
+    twocrypto_factory: Some(BASE_TWOCRYPTO_FACTORY),
+    legacy_pool_variants: &[],
+};
+
+/// Chains without a factory table: every pool's variant is probed on chain.
+const PROBE_ONLY: ChainDeployments =
+    ChainDeployments { factory_variants: &[], twocrypto_factory: None, legacy_pool_variants: &[] };
+
+fn chain_deployments(chain: Chain) -> &'static ChainDeployments {
+    match chain {
+        Chain::Ethereum => &ETHEREUM,
+        Chain::Base => &BASE,
+        Chain::Starknet |
+        Chain::ZkSync |
+        Chain::Arbitrum |
+        Chain::Bsc |
+        Chain::Unichain |
+        Chain::Polygon |
+        Chain::Plasma |
+        Chain::Robinhood |
+        Chain::Arc |
+        Chain::Elysium |
+        Chain::Custom(_) |
+        _ => &PROBE_ONLY,
+    }
+}
+
+/// Resolve the variant for `pool` on `chain` from `static_attributes`, probing on-chain only when
+/// needed.
 ///
 /// Returns the matched [`CurveVariant`], or a [`SimulationError`] if probing fails to classify the
 /// pool.
 pub fn resolve_variant<D: EngineDatabaseInterface + Clone + Debug>(
+    chain: Chain,
     static_attributes: &HashMap<String, Bytes>,
     pool: &AlloyAddress,
     n_coins: usize,
@@ -74,25 +136,25 @@ where
     <D as DatabaseRef>::Error: Debug,
     <D as EngineDatabaseInterface>::Error: Debug,
 {
-    let factory = attr_address(static_attributes, "factory");
-
-    if let Some(f) = factory {
-        if let Some(variant) = factory_variant(f) {
+    let deployments = chain_deployments(chain);
+    if let Some(factory) = attr_address(static_attributes, "factory") {
+        if let Some(variant) = factory_variant(deployments, factory) {
             return Ok(variant);
         }
-        if f == TWOCRYPTO_FACTORY {
+        if deployments.twocrypto_factory == Some(factory) {
             return Ok(resolve_twocrypto(engine, pool));
         }
     }
-    resolve_legacy_or_probe(engine, pool, n_coins)
+    resolve_legacy_or_probe(deployments, engine, pool, n_coins)
 }
 
 /// Deterministic factory → variant mapping for factories that emit a single math variant.
 ///
 /// Returns `None` for the TwoCrypto factory (NG vs Stable needs the MATH contract) and unknown
 /// factories (require on-chain probing).
-fn factory_variant(factory: AlloyAddress) -> Option<CurveVariant> {
-    FACTORY_VARIANTS
+fn factory_variant(deployments: &ChainDeployments, factory: AlloyAddress) -> Option<CurveVariant> {
+    deployments
+        .factory_variants
         .iter()
         .find(|(addr, _)| *addr == factory)
         .map(|(_, variant)| *variant)
@@ -128,6 +190,7 @@ where
 
 /// Resolve pools without a recognised factory: known legacy addresses first, then on-chain probing.
 fn resolve_legacy_or_probe<D: EngineDatabaseInterface + Clone + Debug>(
+    deployments: &ChainDeployments,
     engine: &SimulationEngine<D>,
     pool: &AlloyAddress,
     n_coins: usize,
@@ -136,7 +199,8 @@ where
     <D as DatabaseRef>::Error: Debug,
     <D as EngineDatabaseInterface>::Error: Debug,
 {
-    if let Some((_, variant)) = LEGACY_POOL_VARIANTS
+    if let Some((_, variant)) = deployments
+        .legacy_pool_variants
         .iter()
         .find(|(addr, _)| addr == pool)
     {
@@ -171,7 +235,7 @@ mod tests {
     #[test]
     fn attr_address_decodes_ascii_hex() {
         let m = attrs("0xf18056bbd320e96a48e3fbf8bc061322531aac99");
-        assert_eq!(attr_address(&m, "factory"), Some(CRYPTO_POOL_FACTORY));
+        assert_eq!(attr_address(&m, "factory"), Some(ETHEREUM_CRYPTO_POOL_FACTORY));
     }
 
     #[test]
@@ -184,22 +248,77 @@ mod tests {
     fn legacy_addresses_map_to_known_variants() {
         let three_pool =
             AlloyAddress::from_str("0xbebc44782c7db0a1a60cb6fe97d0b483032ff1c7").unwrap();
-        assert_eq!(three_pool, POOL_3POOL);
+        assert_eq!(three_pool, ETHEREUM_POOL_3POOL);
     }
 
     #[test]
-    fn factory_variant_maps_unambiguous_factories() {
-        assert_eq!(factory_variant(CRYPTO_POOL_FACTORY), Some(CurveVariant::TwoCryptoV1));
-        assert_eq!(factory_variant(CRYPTO_SWAP_NG_FACTORY), Some(CurveVariant::StableSwapNG));
-        assert_eq!(factory_variant(STABLESWAP_FACTORY), Some(CurveVariant::StableSwapNG));
-        assert_eq!(factory_variant(META_POOL_FACTORY), Some(CurveVariant::StableSwapV2));
-        assert_eq!(factory_variant(TRICRYPTO_FACTORY), Some(CurveVariant::TriCryptoNG));
+    fn factory_variant_maps_unambiguous_ethereum_factories() {
+        let ethereum = chain_deployments(Chain::Ethereum);
+        assert_eq!(
+            factory_variant(ethereum, ETHEREUM_CRYPTO_POOL_FACTORY),
+            Some(CurveVariant::TwoCryptoV1)
+        );
+        assert_eq!(
+            factory_variant(ethereum, ETHEREUM_CRYPTO_SWAP_NG_FACTORY),
+            Some(CurveVariant::StableSwapNG)
+        );
+        assert_eq!(
+            factory_variant(ethereum, ETHEREUM_STABLESWAP_FACTORY),
+            Some(CurveVariant::StableSwapNG)
+        );
+        assert_eq!(
+            factory_variant(ethereum, ETHEREUM_META_POOL_FACTORY),
+            Some(CurveVariant::StableSwapV2)
+        );
+        assert_eq!(
+            factory_variant(ethereum, ETHEREUM_TRICRYPTO_FACTORY),
+            Some(CurveVariant::TriCryptoNG)
+        );
+    }
+
+    #[test]
+    fn factory_variant_maps_unambiguous_base_factories() {
+        let base = chain_deployments(Chain::Base);
+        assert_eq!(
+            factory_variant(base, BASE_CRYPTO_POOL_FACTORY),
+            Some(CurveVariant::TwoCryptoV1)
+        );
+        assert_eq!(
+            factory_variant(base, BASE_STABLESWAP_NG_FACTORY),
+            Some(CurveVariant::StableSwapNG)
+        );
+        assert_eq!(
+            factory_variant(base, BASE_PLAIN_POOL_FACTORY),
+            Some(CurveVariant::StableSwapV2)
+        );
+        assert_eq!(factory_variant(base, BASE_TRICRYPTO_FACTORY), Some(CurveVariant::TriCryptoNG));
     }
 
     #[test]
     fn factory_variant_none_for_twocrypto_and_unknown() {
         // TwoCrypto needs the MATH contract to disambiguate NG vs Stable.
-        assert_eq!(factory_variant(TWOCRYPTO_FACTORY), None);
-        assert_eq!(factory_variant(AlloyAddress::ZERO), None);
+        for chain in [Chain::Ethereum, Chain::Base] {
+            let deployments = chain_deployments(chain);
+            let twocrypto = deployments.twocrypto_factory.unwrap();
+            assert_eq!(factory_variant(deployments, twocrypto), None);
+            assert_eq!(factory_variant(deployments, AlloyAddress::ZERO), None);
+        }
+    }
+
+    #[test]
+    fn factory_tables_do_not_cross_chains() {
+        // The same factory address on another chain is a different contract.
+        assert_eq!(
+            factory_variant(chain_deployments(Chain::Base), ETHEREUM_CRYPTO_POOL_FACTORY),
+            None
+        );
+        assert_eq!(
+            factory_variant(chain_deployments(Chain::Ethereum), BASE_CRYPTO_POOL_FACTORY),
+            None
+        );
+        assert_eq!(
+            factory_variant(chain_deployments(Chain::Unichain), ETHEREUM_CRYPTO_POOL_FACTORY),
+            None
+        );
     }
 }
