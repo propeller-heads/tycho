@@ -1887,7 +1887,7 @@ mod tests {
                 TracingParams, TracingResult,
             },
             contract::{Account, AccountBalance, AccountDelta},
-            protocol::{ProtocolComponent, ProtocolComponentState},
+            protocol::{PauseEvent, ProtocolComponent, ProtocolComponentState},
             token::Token,
             ChangeType,
         },
@@ -2921,39 +2921,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_clear_caches_on_pause_change() {
-        let mut gw = MockGateway::new();
-        gw.expect_get_protocol_components()
-            .returning(|_, _, _, _, _| {
-                let component = ProtocolComponent::new(
-                    "c1",
-                    "ex",
-                    "pool",
-                    Chain::Ethereum,
-                    vec![],
-                    vec![],
-                    HashMap::new(),
-                    ChangeType::Creation,
-                    Bytes::default(),
-                    NaiveDateTime::default(),
-                );
-                Box::pin(async move { Ok(WithTotal { entity: vec![component], total: Some(1) }) })
-            });
-        let handler = web::Data::new(RpcHandler::new(
-            gw,
-            None,
-            MockEntryPointTracer::new(),
-            PlansConfig::default(),
-            vec![],
-            vec![],
-            Arc::default(),
-        ));
-        let request = dto::ProtocolComponentsRequestBody {
-            protocol_system: "ex".to_string(),
-            component_ids: Some(vec!["c1".to_string()]),
-            tvl_gt: None,
-            chain: dto::Chain::Ethereum,
-            pagination: dto::PaginationParams { page: 0, page_size: 10 },
-        };
+        let (handler, request) = paused_components_handler(Arc::default());
+        let handler = web::Data::new(handler);
         let (changes, receiver) = watch::channel(());
         let task = tokio::spawn(clear_caches_on_pause_change(handler.clone(), receiver));
 
@@ -2978,6 +2947,121 @@ mod tests {
 
         assert_eq!(cleared, vec![true, true]);
         assert!(ended.is_ok(), "the task outlived its sender");
+    }
+
+    /// A handler that reads admin pauses from `registry` and serves components `c1` and `c2` of
+    /// protocol `ex` from its database, and a request for both.
+    fn paused_components_handler(
+        registry: Arc<RwLock<PauseRegistry>>,
+    ) -> (RpcHandler<MockGateway, MockEntryPointTracer>, dto::ProtocolComponentsRequestBody) {
+        let mut gw = MockGateway::new();
+        gw.expect_get_protocol_components()
+            .returning(|_, _, _, _, _| {
+                let components = ["c1", "c2"]
+                    .map(|id| {
+                        ProtocolComponent::new(
+                            id,
+                            "ex",
+                            "pool",
+                            Chain::Ethereum,
+                            vec![],
+                            vec![],
+                            HashMap::new(),
+                            ChangeType::Creation,
+                            Bytes::default(),
+                            NaiveDateTime::default(),
+                        )
+                    })
+                    .to_vec();
+                Box::pin(async move { Ok(WithTotal { entity: components, total: Some(2) }) })
+            });
+        let handler = RpcHandler::new(
+            gw,
+            None,
+            MockEntryPointTracer::new(),
+            PlansConfig::default(),
+            vec![],
+            vec![],
+            registry,
+        );
+        let request = dto::ProtocolComponentsRequestBody {
+            protocol_system: "ex".to_string(),
+            component_ids: Some(vec!["c1".to_string(), "c2".to_string()]),
+            tvl_gt: None,
+            chain: dto::Chain::Ethereum,
+            pagination: dto::PaginationParams { page: 0, page_size: 10 },
+        };
+        (handler, request)
+    }
+
+    fn apply_pause_event(registry: &RwLock<PauseRegistry>, event: PauseEvent) {
+        registry
+            .write()
+            .unwrap()
+            .apply_for_test("ex", event);
+    }
+
+    #[tokio::test]
+    async fn test_get_protocol_components_paused() {
+        let registry = Arc::<RwLock<PauseRegistry>>::default();
+        apply_pause_event(&registry, PauseEvent::Pause("c1".to_string()));
+        let (handler, request) = paused_components_handler(registry);
+
+        let response = handler
+            .get_protocol_components(&request)
+            .await
+            .unwrap();
+
+        let returned: Vec<_> = response
+            .protocol_components
+            .iter()
+            .map(|component| component.id.as_str())
+            .collect();
+        assert_eq!(returned, vec!["c1", "c2"]);
+        assert_eq!(response.paused_component_ids, vec!["c1".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn test_get_protocol_components_after_unpause() {
+        let registry = Arc::<RwLock<PauseRegistry>>::default();
+        apply_pause_event(&registry, PauseEvent::Pause("c1".to_string()));
+        let (handler, request) = paused_components_handler(Arc::clone(&registry));
+        let paused = handler
+            .get_protocol_components(&request)
+            .await
+            .unwrap();
+        assert_eq!(paused.paused_component_ids, vec!["c1".to_string()]);
+
+        apply_pause_event(&registry, PauseEvent::Unpause("c1".to_string()));
+        handler.clear_pause_dependent_caches();
+        let unpaused = handler
+            .get_protocol_components(&request)
+            .await
+            .unwrap();
+
+        assert!(unpaused.paused_component_ids.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_get_protocol_components_poisoned_registry() {
+        let registry = Arc::<RwLock<PauseRegistry>>::default();
+        apply_pause_event(&registry, PauseEvent::Pause("c1".to_string()));
+        let poisoner = Arc::clone(&registry);
+        std::thread::spawn(move || {
+            let _guard = poisoner.write().unwrap();
+            panic!("poison the registry lock");
+        })
+        .join()
+        .expect_err("the thread panics");
+        assert!(registry.is_poisoned());
+        let (handler, request) = paused_components_handler(registry);
+
+        let response = handler
+            .get_protocol_components(&request)
+            .await
+            .unwrap();
+
+        assert_eq!(response.paused_component_ids, vec!["c1".to_string()]);
     }
 
     /// The `db_path_requests` counters that moved since the last snapshot, as

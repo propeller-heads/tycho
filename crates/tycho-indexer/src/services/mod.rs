@@ -518,12 +518,21 @@ where
 
 #[cfg(test)]
 mod test {
-    use std::{net::TcpListener, sync::RwLock, time::Duration};
+    use std::{collections::HashMap, net::TcpListener, sync::RwLock, time::Duration};
 
+    use chrono::NaiveDateTime;
     use rstest::rstest;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpStream,
+    };
+    use tycho_common::{
+        models::{
+            protocol::{PauseEvent, ProtocolComponent},
+            ChangeType,
+        },
+        storage::WithTotal,
+        Bytes,
     };
 
     use super::*;
@@ -591,14 +600,11 @@ mod test {
             .watch()
     }
 
-    /// Sends a `GET` without an API key to `path` on the local server at `port` and returns the
-    /// response's status code.
-    async fn status_of(port: u16, path: &str) -> u16 {
+    /// Sends the raw HTTP `request` to the local server at `port` and returns the raw response.
+    async fn send(port: u16, request: &str) -> String {
         let mut stream = TcpStream::connect(("127.0.0.1", port))
             .await
             .expect("connect to the server");
-        let request =
-            format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
         stream
             .write_all(request.as_bytes())
             .await
@@ -609,6 +615,15 @@ mod test {
             .await
             .expect("read the response");
         response
+    }
+
+    /// Sends a `GET` without an API key to `path` on the local server at `port` and returns the
+    /// response's status code.
+    async fn status_of(port: u16, path: &str) -> u16 {
+        let request =
+            format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        send(port, &request)
+            .await
             .split_whitespace()
             .nth(1)
             .and_then(|code| code.parse().ok())
@@ -639,5 +654,53 @@ mod test {
 
         server.stop(false).await;
         assert_eq!(status, expected_status);
+    }
+
+    #[tokio::test]
+    async fn test_protocol_components_paused() {
+        let mut gw = MockGateway::new();
+        gw.expect_get_protocol_components()
+            .returning(|_, _, _, _, _| {
+                let component = ProtocolComponent::new(
+                    "c1",
+                    "ex",
+                    "pool",
+                    Chain::Ethereum,
+                    vec![],
+                    vec![],
+                    HashMap::new(),
+                    ChangeType::Creation,
+                    Bytes::default(),
+                    NaiveDateTime::default(),
+                );
+                Box::pin(async move { Ok(WithTotal { entity: vec![component], total: Some(1) }) })
+            });
+        let mut registry = PauseRegistry::default();
+        registry.apply_for_test("ex", PauseEvent::Pause("c1".to_string()));
+        let rpc = EthereumRpcClient::new("http://127.0.0.1:1").expect("rpc client");
+        let port = free_port();
+        let (server, _task) = ServicesBuilder::new(
+            gw,
+            rpc,
+            "secret".to_owned(),
+            pauses_of(registry),
+            Chain::Ethereum,
+        )
+        .bind("127.0.0.1")
+        .port(port)
+        .run()
+        .expect("server starts");
+        let body = r#"{"protocol_system":"ex","component_ids":["c1"]}"#;
+        let request = format!(
+            "POST /v1/protocol_components HTTP/1.1\r\nHost: localhost\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n\
+             {body}",
+            body.len()
+        );
+
+        let response = send(port, &request).await;
+
+        server.stop(false).await;
+        assert!(response.contains(r#""paused_component_ids":["c1"]"#), "{response}");
     }
 }
