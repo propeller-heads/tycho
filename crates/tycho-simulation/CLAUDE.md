@@ -187,7 +187,10 @@ for any protocol indexed by Tycho.
   Hanji follows the same layout without `math.rs` (its level walk lives in `state.rs`), plus
   `market.rs` for the markets `BASE_DEPLOYMENT` pins (no API: a live test compares Hanji's market
   list with them); `hanji/mod.rs` documents which book it reads for which taker and why the
-  deployment lists the markets it does.
+  deployment lists the markets it does. `HanjiFeedBuilder::with_fallback_router(router)` stamps
+  `fallback:pamm:hanji`, names a market's native side as the wrapped native token (Hanji's fallback
+  router trades it in place of native ETH) and reads the books for `router` as the taker; it takes
+  the address because the fallback routers are redeployed together.
   The line to `rfq/` is the counterparty: a maker who can decline a specific trade after pricing
   it makes an RFQ, a pool that fills any taker with fresh price data makes a pAMM
 - **`price_level_stream/`**: Titan pAMM price level stream — `PriceLevelStreamBuilder` turns the

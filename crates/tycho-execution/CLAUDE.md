@@ -177,10 +177,9 @@ generic executor shared by all pAMMs implementing the standard `IPropAMM` interf
 swap data), Fallback (runs one leg through `TychoFallbackRouter` -- see "Protocol fallback"), and TychoSubsidizing
 (runs one hop through an inner executor and pays a signed subsidy -- see "Subsidies").
 
-Hanji's orderbook fills whole shares and pulls only what it fills, and `HanjiExecutor` runs by delegatecall, so the
-input it does not spend stays at TychoRouter and is lost to the user: less than one share of a sell's input, and less
-than two shares' cost at the fill's average price of a buy's (`_MAX_UNSPENT_SHARES`). A fill short of that reverts
-`HanjiExecutor__PartialFill`.
+`HanjiExecutor` and `HanjiFallbackRouter` place the same order through `HanjiOrders`, whose NatSpec gives the fill
+rules and the bound on what a fill leaves unspent. The unspent input ends up at TychoRouter, which does not account for
+it, so the user loses it; the simulation prices the swap without it.
 
 ### Protocol fallback (`fallback/TychoFallbackRouter.sol`, `fallback/*FallbackRouter.sol`, `executors/*FallbackExecutor.sol`)
 
@@ -211,10 +210,13 @@ Each concrete router has its own executor, and each executor holds one router ad
 | `NativeFallbackRouter` | `NativeFallbackExecutor` | none: runs first | `[tokenIn: 20][tokenOut: 20][nativeDataLength: 4][nativeData][fallback]` |
 | `LiquoriceFallbackRouter` | `LiquoriceFallbackExecutor` | none: runs first | `[tokenIn: 20][tokenOut: 20][calldataLength: 4][settlement calldata][fallback]` |
 | `BaibaiFallbackRouter` | `BaibaiFallbackExecutor` | `quoteFor` with the router as taker | `[tokenIn: 20][tokenOut: 20][fallback]` |
+| `HanjiFallbackRouter` | `HanjiFallbackExecutor` | none: runs first | `[tokenIn: 20][tokenOut: 20][orderbook: 20][fallback]` |
 | `ElfomofiFallbackRouter` | `ElfomofiFallbackExecutor` | ElFomoFi router's `getAmountOut` | `[tokenIn: 20][tokenOut: 20][fallback]` |
 
-A router whose `_runsPrimaryFirst()` is true has its price signed off-chain: the primary runs first, neither side is
-quoted, and the fallback runs only when the primary fails.
+A router whose `_runsPrimaryFirst()` is true runs the primary first, quotes neither side, and runs the fallback only
+when the primary fails: the signed-quote routers, whose price is signed off-chain, and `HanjiFallbackRouter`, whose
+orderbook has no quote that takes an amount (its NatSpec says why it does not check the fill against the fallback's
+quote either).
 
 `MetricFallbackRouter` quotes the pool by simulation: `simulatePrimary` runs the pool's swap and reverts with the
 amount the receiver got. A pool revert (a stale oracle, say) quotes zero. Metric's quoters do not fit: the v1
@@ -262,6 +264,11 @@ for its quotes to match the direct executor's. A revert, fewer than two words re
 and the quote token quote zero. The router approves the entrypoint for `amountIn`, calls `swapExactAmountIn` with a
 zero minimum and the receiver as recipient, and revokes the approval. Input the entrypoint does not pull goes back
 to the caller, as for Bebop.
+
+`HanjiFallbackRouter` runs one Hanji proxy orderbook, the caller-chosen address in the swap data, first and unquoted;
+its NatSpec gives the mechanism and the reasons. The fill gas and the wider book a contract off Hanji's whitelist gets
+are in tycho-simulation's `pamm/protocols/hanji/mod.rs`. Hanji should whitelist the router. Input the orderbook does
+not spend goes back to the caller, the TychoRouter, as for Bebop, and is lost there as for `HanjiExecutor`.
 
 `ElfomofiFallbackRouter` runs ElFomoFi's router, an immutable. The swap's tokens name the pair, so the swap data
 carries no primary. The quote is a low-level `staticcall` to the router's `getAmountOut`, which prices the swap as
@@ -373,18 +380,19 @@ Constraints:
   on execution); a zero quoter quotes Uniswap V3 by simulation. Every other protocol is addressed per swap, so no chain
   needs a variant of the contract -- a protocol a chain needs is a new byte in the shared enum.
 - `scripts/deploy-fallback-router.js` deploys the router `FALLBACK_ROUTER` names (`propamm`, the default, `metric`,
-  `bebop`, `hashflow`, `native`, `liquorice`, `baibai` or `elfomofi`) through the CREATE2 factory, reading `poolManager` and
+  `bebop`, `hashflow`, `native`, `liquorice`, `baibai`, `hanji` or `elfomofi`) through the CREATE2 factory, reading `poolManager` and
   `fluidLiquidity` from the chain's `uniswap_v4` and `fluid_v1` entries in `config/executor_deployments.json` and the static quoter from the script's own
   `STATIC_QUOTERS` map (Eden Network's deployments), zeroing whichever is missing. Bebop adds the `rfq:bebop` settlement and router; Hashflow adds
   the `rfq:hashflow` router; Native adds the `rfq:native` router; Liquorice adds the `rfq:liquorice` settlement
-  and balance manager; BaiBai adds the `pamm:baibai` entrypoint; ElFomoFi adds the `pamm:elfomofi` router.
+  and balance manager; BaiBai adds the `pamm:baibai` entrypoint; Hanji adds the `native_wrapper` wrapped native token;
+  ElFomoFi adds the `pamm:elfomofi` router.
 - The executor then goes through `deploy-executors.js` like any executor: add an entry with the printed router address
   to `executor_deployments.json` and list it under the chain (`fallback` for `PropAMMFallbackExecutor`,
   `fallback:rfq:metric` for `MetricFallbackExecutor`, `fallback:rfq:bebop` for `BebopFallbackExecutor`,
   `fallback:rfq:hashflow` for `HashflowFallbackExecutor`, `fallback:rfq:native` for `NativeFallbackExecutor`,
   `fallback:rfq:liquorice` for `LiquoriceFallbackExecutor`, `fallback:pamm:baibai` for `BaibaiFallbackExecutor`,
-  `fallback:pamm:elfomofi` for `ElfomofiFallbackExecutor`). An entry holds the zero address until its router is
-  deployed; the executor constructor rejects it. A Bebop, Hashflow, Native or Liquorice router also needs its
+  `fallback:pamm:hanji` for `HanjiFallbackExecutor`, `fallback:pamm:elfomofi` for `ElfomofiFallbackExecutor`). Both
+  are added once the router is deployed; the executor constructor rejects the zero address. A Bebop, Hashflow, Native or Liquorice router also needs its
   address as `fallback_router` under its protocol in `protocol_specific_addresses.json`; the Native entry also needs
   `router_v6`, and the Liquorice entry `settlement_address` and `balance_manager_address`. Liquorice must allow a
   deployed `LiquoriceFallbackRouter` as a solver before it can settle.
@@ -605,11 +613,13 @@ same `FallbackSwapData` `user_data`:
   fields and keeps the settlement calldata.
 
 The Metric router is deployed on Ethereum, Base, BSC, Robinhood, Arbitrum, Polygon and Elysium, Bebop's on Ethereum and Base,
-and Hashflow's on Ethereum. The Native and Liquorice routers are not deployed, so no chain lists their entries yet.
+and Hashflow's on Ethereum. The Native, Liquorice and Hanji routers are not deployed, so no chain lists their entries
+yet.
 The gas estimator charges every leg whose router quotes the fallback a budget for that quote, by fallback protocol
 and chain (`fallback_quote_gas`). It also charges a Metric leg its pool gas twice (the simulation runs the pool's
-swap), a BaiBai leg the entrypoint's `quoteFor`, and a Bebop, Hashflow, Native or Liquorice leg the router's
-approval and output forward.
+swap), a BaiBai leg the entrypoint's `quoteFor`, a Bebop, Hashflow, Native or Liquorice leg the router's
+approval and output forward, and a Hanji leg a residual fitted to swaps through its router
+(`HANJI_FALLBACK_ROUTER_GAS`).
 
 `SUPPORTED_PROTOCOLS` in `fallback.rs` lists the fallback protocols per chain, and `supported_on`
 reads it. A chain lists a protocol when its router has the protocol's singleton (Uniswap V4, Fluid
