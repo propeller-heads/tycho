@@ -125,7 +125,7 @@ pub(super) async fn resolve_version(
 /// same outer and inner key: two rows of `entity` are then valid at one version, which the writer
 /// must prevent. The error names the `instance` and the version of `read`, and
 /// `storage_overlapping_versions{entity}` counts it.
-pub(super) fn unique_by_key<O, I, V>(
+pub(super) fn unique_by_key_nested<O, I, V>(
     entity: &'static str,
     instance: InstanceId,
     read: ReadAt,
