@@ -10,20 +10,17 @@
 //! by an id list: Postgres caps bind parameters at 65,535 and a chain can hold more components
 //! than that.
 //!
-//! While the old gateway is off, only [`snapshot_transaction`] and [`force_custom_plans`] are
-//! compiled.
+//! While the old gateway is off, only [`snapshot_transaction`] and the session settings of a
+//! snapshot read ([`bound_snapshot_reads`], [`force_custom_plans`]) are compiled.
 
 #[cfg(old_gateway)]
 use std::collections::HashMap;
 
 #[cfg(old_gateway)]
 use chrono::NaiveDateTime;
+use diesel::sql_types::Text;
 #[cfg(old_gateway)]
-use diesel::{
-    pg::Pg,
-    sql_types::{BigInt, Text},
-    BoolExpressionMethods, ExpressionMethods, QueryDsl,
-};
+use diesel::{pg::Pg, sql_types::BigInt, BoolExpressionMethods, ExpressionMethods, QueryDsl};
 use diesel_async::{pg::TransactionBuilder, AsyncPgConnection, RunQueryDsl};
 #[cfg(old_gateway)]
 use tycho_common::{
@@ -55,21 +52,19 @@ pub fn snapshot_transaction(
         .repeatable_read()
 }
 
-#[cfg(old_gateway)]
 /// Longest one snapshot read may run before Postgres cancels it.
 const SNAPSHOT_STATEMENT_TIMEOUT: &str = "10min";
 
-#[cfg(old_gateway)]
 /// How often Postgres checks that the client is still connected while a snapshot read runs. A read
 /// that builds a hash or sorts writes nothing to the socket, so without this check it keeps running
 /// after the client is gone.
 const SNAPSHOT_CONNECTION_CHECK_INTERVAL: &str = "10s";
 
-#[cfg(old_gateway)]
 /// Bounds every later read of the current transaction: a statement is cancelled after
 /// [`SNAPSHOT_STATEMENT_TIMEOUT`], and stops within [`SNAPSHOT_CONNECTION_CHECK_INTERVAL`] of the
 /// client disconnecting. The settings end with the transaction, so the pooled connection keeps its
 /// own.
+#[cfg_attr(not(test), expect(dead_code, reason = "no read cache calls it until cut-over"))]
 pub async fn bound_snapshot_reads(conn: &mut AsyncPgConnection) -> Result<(), PostgresError> {
     for (name, value) in [
         ("statement_timeout", SNAPSHOT_STATEMENT_TIMEOUT),
