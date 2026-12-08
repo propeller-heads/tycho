@@ -530,7 +530,10 @@ mod test {
     };
 
     sol! {
-        function get_dy_stable(int128 i, int128 j, uint256 dx) external view returns (uint256);
+        /// StableSwap `get_dy`, whose coin indices are `int128`.
+        interface IStableSwapQuote {
+            function get_dy(int128 i, int128 j, uint256 dx) external view returns (uint256);
+        }
         function coins(uint256 i) external view returns (address);
         function decimals() external view returns (uint8);
     }
@@ -593,7 +596,7 @@ mod test {
             .expect("get_amount_out returned None");
 
         let onchain: U256 = PoolReader::new(&engine, &PendingOverrides::default())
-            .call(&pool, &get_dy_stableCall { i: i as i128, j: j as i128, dx })
+            .call(&pool, &IStableSwapQuote::get_dyCall { i: i as i128, j: j as i128, dx })
             .expect("on-chain get_dy failed");
 
         assert_eq!(ours, onchain, "curve quote diverged from on-chain get_dy");
