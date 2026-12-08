@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use alloy::primitives::U256;
 use tycho_common::Bytes;
 
-use super::state::{Asset, FeedRound, Position, Queue};
+use super::state::{Asset, DollarStoreState, FeedRound, Position, Queue, Spoke};
 
 /// The block timestamp the fixtures quote at.
 pub(super) const NOW: u64 = 1_800_000_000;
@@ -30,6 +30,25 @@ pub(super) fn listed_asset(address: Bytes, pool_id: u16, scaling: U256, reserve:
         deposit_paused: false,
         reserve,
         feed: Some(fresh_feed()),
+    }
+}
+
+/// A pair of `tokens` that trades: nothing paused, a reviewed implementation, a peg tolerance and
+/// staleness window the store uses, and empty queues, at `NOW`. `spoke` is the spoke pool of a
+/// pair with a spoke asset.
+pub(super) fn healthy_pair(tokens: [Asset; 2], spoke: Option<Spoke>) -> DollarStoreState {
+    DollarStoreState {
+        tokens,
+        store_paused: false,
+        paused: false,
+        hub_paused: false,
+        spoke,
+        peg_tolerance: U256::from(50u8),
+        max_staleness: U256::from(90_000u32),
+        impl_reviewed: true,
+        queues: [Queue::default(), Queue::default()],
+        positions: BTreeMap::new(),
+        timestamp: NOW,
     }
 }
 

@@ -27,17 +27,17 @@ use crate::evm::{
 };
 
 /// Gas of the executor's `swap` inside a routed swap that settles no queued position, on the
-/// dearest route kind, as `RoutedSwapMeter` in
-/// `tycho-execution/contracts/test/protocols/DollarStore.t.sol` measures it. Cheaper routes are
-/// charged the same. `testGasOfSettledPositions` there checks the figure in `assets/gas.json`
-/// against every route kind (run it with `-vv` for the measurements), and
-/// `test_gas_constants_match_the_gas_file` checks that this constant equals that file.
-pub(super) const SWAP_GAS: u64 = 155_000;
+/// dearest route kind, with the input transferred in or as a first hop funded from the router's
+/// vault, as `RoutedSwapMeter` in `tycho-execution/contracts/test/protocols/DollarStore.t.sol`
+/// measures it. Cheaper routes are charged the same. `testGasOfSettledPositions` there checks the
+/// figure in `test/assets/dollarstore_gas.json` against every case (run it with `-vv` for the
+/// measurements), and `test_gas_constants_match_the_gas_file` checks that this constant equals
+/// that file.
+pub(super) const SWAP_GAS: u64 = 145_000;
 /// Gas each queued position a swap settles adds above `SWAP_GAS`: the token transfer to its owner
-/// and the queue writes. The same test settles 1, 2, 4 and 8 positions, from the opposite queue
-/// and from reserves, paying USDC to owners that held none. It is `settle_gas` in
-/// `assets/gas.json`.
-pub(super) const SETTLE_GAS: u64 = 81_000;
+/// and the queue writes. It is `settle_gas` in the same file, and the same test checks it against
+/// the dearest position it settles; its lines and paths are listed there.
+pub(super) const SETTLE_GAS: u64 = 85_000;
 /// `SwapRouteLib.MAX_INLINE_SETTLE`: same-direction positions settled before a swap reaches
 /// reserves.
 const MAX_INLINE_SETTLE: usize = 8;

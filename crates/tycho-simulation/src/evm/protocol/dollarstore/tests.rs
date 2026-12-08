@@ -1,7 +1,4 @@
-use std::{
-    collections::{BTreeMap, HashMap},
-    str::FromStr,
-};
+use std::{collections::HashMap, str::FromStr};
 
 use alloy::primitives::U256;
 use num_bigint::BigUint;
@@ -20,7 +17,7 @@ use tycho_common::{
 };
 
 use super::{
-    fixtures::{decode_at, link_queue, listed_asset, snapshot_of, NOW},
+    fixtures::{decode_at, healthy_pair, link_queue, listed_asset, snapshot_of, NOW},
     state::{Asset, DollarStoreState, FeedRound, Queue, Spoke, SETTLE_GAS, SWAP_GAS},
 };
 use crate::protocol::errors::InvalidSnapshotError;
@@ -66,33 +63,23 @@ fn asset(address: &str, pool_id: u16, scaling: u64, reserve: u64) -> Asset {
 
 /// USDC (hub, 6 decimals) / USDS (hub, 18 decimals), with `usdc` and `usds` reserve units.
 fn hub_pair(usdc_reserve: u64, usds_reserve: u64) -> DollarStoreState {
-    DollarStoreState {
-        tokens: [asset(USDC, 0, 1, usdc_reserve), asset(USDS, 0, 1_000_000_000_000, usds_reserve)],
-        store_paused: false,
-        paused: false,
-        hub_paused: false,
-        spoke: None,
-        peg_tolerance: U256::from(50u8),
-        max_staleness: U256::from(90_000u32),
-        impl_reviewed: true,
-        queues: [Queue::default(), Queue::default()],
-        positions: BTreeMap::new(),
-        timestamp: NOW,
-    }
+    healthy_pair(
+        [asset(USDC, 0, 1, usdc_reserve), asset(USDS, 0, 1_000_000_000_000, usds_reserve)],
+        None,
+    )
 }
 
 /// USDC (hub) / USDG (spoke pool 1): token 0 is USDC, token 1 is USDG.
 fn spoke_pair(usdc_reserve: u64, usdg_reserve: u64, dlrs: u64, min_dlrs: u64) -> DollarStoreState {
-    DollarStoreState {
-        tokens: [asset(USDC, 0, 1, usdc_reserve), asset(USDG, 1, 1, usdg_reserve)],
-        spoke: Some(Spoke {
+    healthy_pair(
+        [asset(USDC, 0, 1, usdc_reserve), asset(USDG, 1, 1, usdg_reserve)],
+        Some(Spoke {
             paused: false,
             status: 0,
             dlrs_reserve: U256::from(dlrs),
             min_dlrs_reserve: U256::from(min_dlrs),
         }),
-        ..hub_pair(0, 0)
-    }
+    )
 }
 
 /// Puts positions `ids` with `amounts` into queue `q`, in order.
@@ -520,9 +507,13 @@ fn hub_attributes() -> Vec<(&'static str, u64)> {
 
 #[tokio::test]
 async fn test_decodes_a_snapshot_into_a_quoting_state() {
-    let state = decode(snapshot(&hub_attributes()))
-        .await
-        .unwrap();
+    let mut snapshot = snapshot(&hub_attributes());
+    // The package emits the store as `balance_owner`, for the indexer; the state does not read it.
+    snapshot.state.attributes.insert(
+        "balance_owner".to_string(),
+        Bytes::from_str("0x825e1e13d804816b8ccda405f1a7b7915461ddc4").unwrap(),
+    );
+    let state = decode(snapshot).await.unwrap();
     assert_eq!(state.tokens[0].address, Bytes::from_str(USDC).unwrap());
     assert_eq!(state.timestamp, NOW);
     assert_eq!(limits(&state, &usds(), &usdc()).1, BigUint::from(100 * UNIT6));
@@ -852,7 +843,8 @@ fn test_each_settled_position_adds_its_gas() {
 }
 
 /// `testGasOfSettledPositions` in `tycho-execution/contracts/test/protocols/DollarStore.t.sol`
-/// checks the gas in `assets/gas.json` against the chain, so the constants must equal it.
+/// checks the gas in its `test/assets/dollarstore_gas.json` against the chain, so the constants
+/// must equal that file.
 #[test]
 fn test_gas_constants_match_the_gas_file() {
     #[derive(serde::Deserialize)]
@@ -861,9 +853,12 @@ fn test_gas_constants_match_the_gas_file() {
         swap_gas: u64,
         settle_gas: u64,
     }
-    let file: GasFile = serde_json::from_str(include_str!("assets/gas.json")).unwrap();
-    assert_eq!(file.swap_gas, SWAP_GAS, "swap_gas in assets/gas.json");
-    assert_eq!(file.settle_gas, SETTLE_GAS, "settle_gas in assets/gas.json");
+    let file: GasFile = serde_json::from_str(include_str!(
+        "../../../../../tycho-execution/contracts/test/assets/dollarstore_gas.json"
+    ))
+    .unwrap();
+    assert_eq!(file.swap_gas, SWAP_GAS, "swap_gas in dollarstore_gas.json");
+    assert_eq!(file.settle_gas, SETTLE_GAS, "settle_gas in dollarstore_gas.json");
 }
 
 #[test]

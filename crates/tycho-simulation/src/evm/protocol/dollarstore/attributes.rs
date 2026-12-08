@@ -10,7 +10,8 @@
 //! - a spoke pair's spoke pool, `spoke_`: `paused`, `status`, `dlrs_reserve`, `min_dlrs_reserve`
 //! - queues `q01_` (token 0 for token 1) and `q10_`: `head`, `count`, `depth`
 //! - each position in either queue, `pos_<id>_`: `amount`, `next`; deleted when the position leaves
-//!   the queues.
+//!   the queues
+//! - `balance_owner`: the store, for the indexer's balance lookups; the state does not read it.
 //!
 //! A deleted round, spoke or position attribute removes the round, spoke or position, so a state
 //! built from deltas equals one built from a snapshot of the same attributes.

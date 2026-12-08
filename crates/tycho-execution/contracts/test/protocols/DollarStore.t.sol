@@ -2,6 +2,9 @@ pragma solidity ^0.8.26;
 
 import "../TychoRouterTestSetup.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {
+    IERC20Metadata
+} from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {
     DollarStoreExecutor,
@@ -21,6 +24,12 @@ contract DollarStoreExecutorExposed is DollarStoreExecutor {
         returns (address tokenIn, address tokenOut)
     {
         return _decodeData(data);
+    }
+
+    /// Approves the store for `amount` of `token`, as the Dispatcher does
+    /// for a `ProtocolWillDebit` executor before it runs.
+    function approveStore(address token, uint256 amount) external {
+        IERC20(token).approve(address(store), amount);
     }
 }
 
@@ -53,40 +62,55 @@ interface IDollarStoreTested is IDollarStore {
         );
 }
 
-/// Stands in for TychoRouter around one `executor.swap`: it touches what the
-/// router has touched by the time the executor runs, then measures the swap.
-/// Both happen in one external call. Forge runs each call from a test contract
-/// as its own transaction: `isolate` is on by default, and foundry.toml does
-/// not set it. So accounts warmed by one call are cold again in the next.
+/// Stands in for TychoRouter around one `executor.swap`: in one external
+/// call, it does what the router has done by the time the executor runs, then
+/// measures the swap. With `isolate` on, as `testGasOfSettledPositions` pins
+/// it, forge runs each call from a test contract as its own transaction, so
+/// the meter's call starts cold.
 contract RoutedSwapMeter {
     /// Gas of `executor.swap(amountIn, tokenIn -> tokenOut)` paying
-    /// `receiver`, after the three reads below warm what the router has
-    /// warmed by then:
-    /// - the input token and the router's balance in it, which the router's
-    ///   `transferFrom` of the user's input reads (on a later hop, the
-    ///   previous hop's output check);
-    /// - the router's allowance to the store, which its approval writes;
-    /// - the output token and the receiver's balance, which the Dispatcher's
-    ///   balance check reads.
-    /// A vault-funded first hop leaves the router's input balance cold. Its
-    /// approval writes the allowance in the same transaction, though, which
-    /// makes the store's allowance update cheaper by about as much. The gas
-    /// estimator charges the transfer and the approval on their own. The
-    /// store's own balances stay cold.
+    /// `receiver`, after the steps a routed swap takes before it, in the same
+    /// transaction:
+    /// - unless `fromVault`, the input reaches the router (here a transfer
+    ///   from the meter; in a route the user's `transferFrom` or the previous
+    ///   hop's payout), which writes the router's balance of the input token.
+    ///   A first hop funded from the router's vault moves no token in, so the
+    ///   store's debit is the first write to that balance: for it the caller
+    ///   funds the executor beforehand instead;
+    /// - the Dispatcher calls the executor (`getTransferData`), which warms
+    ///   it, and approves the store (`forceApprove`), which writes the
+    ///   router's allowance; here `approveStore` does both;
+    /// - the Dispatcher reads the receiver's balance of the output token.
+    /// The gas estimator charges the transfer and the approval on their own;
+    /// the store's own balances stay cold.
     function measure(
-        DollarStoreExecutor executor,
+        DollarStoreExecutorExposed executor,
         address tokenIn,
         address tokenOut,
         uint256 amountIn,
-        address receiver
+        address receiver,
+        bool fromVault
     ) external returns (uint256 gasUsed) {
-        IERC20(tokenIn).balanceOf(address(executor));
-        IERC20(tokenIn).allowance(address(executor), address(executor.store()));
+        if (!fromVault) {
+            IERC20(tokenIn).transfer(address(executor), amountIn);
+        }
+        executor.approveStore(tokenIn, amountIn);
         IERC20(tokenOut).balanceOf(receiver);
         uint256 before = gasleft();
         executor.swap(amountIn, abi.encodePacked(tokenIn, tokenOut), receiver);
         gasUsed = before - gasleft();
     }
+}
+
+/// A line of queued positions offering `offer` for `want`, and the swap of
+/// `refillIn` for `refillOut` that refills what a same-direction swap settles
+/// them from: the reserve of `want` on a line that pays from it, or, on a
+/// spoke-to-hub line, the spoke's DLRS reserve, which caps what it pays.
+struct SettleLine {
+    address offer;
+    address want;
+    address refillIn;
+    address refillOut;
 }
 
 /// Foundry's `cool` cheatcode, which marks an account and all its storage slots
@@ -97,12 +121,11 @@ interface IVmCool {
 }
 
 // The gas `DollarStoreState` charges (`SWAP_GAS` for a swap that settles no
-// queued position, `SETTLE_GAS` for each position it settles), from the file
-// the simulation's own test checks its constants against.
+// queued position, `SETTLE_GAS` for each position it settles). A test in
+// tycho-simulation checks its constants against this file.
 // `testGasOfSettledPositions` fails if either is below what it measures, or
 // more than `GAS_SLACK` above.
-string constant DOLLARSTORE_GAS_FILE =
-    "../../tycho-simulation/src/evm/protocol/dollarstore/assets/gas.json";
+string constant DOLLARSTORE_GAS_FILE = "test/assets/dollarstore_gas.json";
 uint256 constant GAS_SLACK = 5_000;
 
 // Hub: ~1.46M USDC, ~0.62M USDS. USDG spoke: ~1.93M USDG. Every feed fresh
@@ -225,11 +248,15 @@ contract DollarStoreExecutorTest is TestUtils, Constants {
 
     /// Measures the gas `DollarStoreState` charges: a swap that settles no
     /// queued position, then swaps that settle 1, 2, 4 and 8, on both paths a
-    /// position is paid on. USDS -> USDC positions are queued behind a drained
-    /// hub USDC reserve; a USDC -> USDS swap fills them as the opposite queue,
-    /// and a USDS -> USDC swap settles them from reserves (after a USDC -> USDG
-    /// swap refills the hub's USDC) before its own fill. Each swap is measured
-    /// as it runs inside a route (`_routedGas`).
+    /// position is paid on, on three lines: the hub's USDS -> USDC, which pays
+    /// USDC, and the USDG spoke's USDC -> USDG and USDG -> USDC. A USDG payout
+    /// costs more than a USDC one, and a spoke settle from reserves writes the
+    /// spoke's DLRS reserve. Positions are queued behind a drained reserve
+    /// (`_queue`); a swap the other way fills them as the opposite queue, and
+    /// a swap the same way settles them from reserves, after a refill, before
+    /// its own fill. Each swap is measured as it runs inside a route
+    /// (`_routedGas`).
+    /// forge-config: default.isolate = true
     function testGasOfSettledPositions() public {
         string memory gasJson = vm.readFile(DOLLARSTORE_GAS_FILE);
         uint256 swapGas = vm.parseJsonUint(gasJson, ".swap_gas");
@@ -237,30 +264,69 @@ contract DollarStoreExecutorTest is TestUtils, Constants {
         vm.startStateDiffRecording();
         // No queued position, on each route kind: hub to spoke, spoke to hub
         // (which also reads the spoke's minimum DLRS reserve), and hub to hub
-        // both ways. The base is the dearest.
-        uint256 toSpoke = _routedGas(USDC_ADDR, USDG_ADDR, 1_000e6);
-        uint256 toHub = _routedGas(USDG_ADDR, USDC_ADDR, 1_000e6);
-        uint256 hubUsdc = _routedGas(USDS_ADDR, USDC_ADDR, 1_000e18);
-        uint256 hubUsds = _routedGas(USDC_ADDR, USDS_ADDR, 1_000e6);
-        emit log_named_uint("reserve only, hub to spoke", toSpoke);
-        emit log_named_uint("reserve only, spoke to hub", toHub);
-        emit log_named_uint("reserve only, USDS to USDC", hubUsdc);
-        emit log_named_uint("reserve only, USDC to USDS", hubUsds);
-        uint256 dearest =
-            Math.max(Math.max(toSpoke, toHub), Math.max(hubUsdc, hubUsds));
+        // both ways, each with its input transferred in and as a first hop
+        // funded from the vault. The base is the dearest.
+        address[2][4] memory kinds = [
+            [USDC_ADDR, USDG_ADDR],
+            [USDG_ADDR, USDC_ADDR],
+            [USDS_ADDR, USDC_ADDR],
+            [USDC_ADDR, USDS_ADDR]
+        ];
+        uint256 dearest;
+        for (uint256 i = 0; i < kinds.length; i++) {
+            (address tokenIn, address tokenOut) = (kinds[i][0], kinds[i][1]);
+            uint256 amountIn = _tokens(tokenIn, 1_000);
+            uint256 transferred = _routedGas(tokenIn, tokenOut, amountIn, false);
+            uint256 fromVault = _routedGas(tokenIn, tokenOut, amountIn, true);
+            emit log_named_address("reserve only, from", tokenIn);
+            emit log_named_address("  to", tokenOut);
+            emit log_named_uint("  input transferred in", transferred);
+            emit log_named_uint("  first hop from the vault", fromVault);
+            dearest = Math.max(dearest, Math.max(transferred, fromVault));
+        }
+        emit log_named_uint("dearest", dearest);
         assertLe(dearest, swapGas);
         assertGe(dearest + GAS_SLACK, swapGas);
+        SettleLine[3] memory lines = [
+            SettleLine(USDS_ADDR, USDC_ADDR, USDC_ADDR, USDG_ADDR),
+            SettleLine(USDC_ADDR, USDG_ADDR, USDG_ADDR, USDS_ADDR),
+            SettleLine(USDG_ADDR, USDC_ADDR, USDS_ADDR, USDG_ADDR)
+        ];
         uint256 mostPerPosition;
+        for (uint256 l = 0; l < lines.length; l++) {
+            uint256 most = _settleGas(lines[l], swapGas, settleGas);
+            if (most > mostPerPosition) mostPerPosition = most;
+        }
+        emit log_named_uint("most per position", mostPerPosition);
+        assertGe(mostPerPosition + GAS_SLACK, settleGas);
+    }
+
+    /// Measures swaps settling 1, 2, 4 and 8 positions of `line` on both
+    /// paths, checks each against `swapGas + k * settleGas`, and returns the
+    /// most a position cost above `swapGas`.
+    function _settleGas(
+        SettleLine memory line,
+        uint256 swapGas,
+        uint256 settleGas
+    ) internal returns (uint256 mostPerPosition) {
+        (address offer, address want) = (line.offer, line.want);
+        emit log_named_address("line offering", offer);
+        emit log_named_address("  for", want);
         uint8[4] memory counts = [1, 2, 4, 8];
         for (uint256 i = 0; i < counts.length; i++) {
             uint256 k = counts[i];
             uint256 snapshot = vm.snapshotState();
-            _queueUsdsForUsdc(k);
-            uint256 opposite = _routedGas(USDC_ADDR, USDS_ADDR, k * 1_000e6);
+            _queue(offer, want, k);
+            uint256 opposite =
+                _routedGas(want, offer, _tokens(want, k * 1_000), false);
             vm.revertToState(snapshot);
-            _queueUsdsForUsdc(k);
-            _refillHubUsdc(k * 1_000e6 + 10_000e6);
-            uint256 same = _routedGas(USDS_ADDR, USDC_ADDR, 1_000e18);
+            _queue(offer, want, k);
+            _swap(
+                line.refillIn,
+                line.refillOut,
+                _tokens(line.refillIn, k * 1_000 + 10_000)
+            );
+            uint256 same = _routedGas(offer, want, _tokens(offer, 1_000), false);
             vm.revertToState(snapshot);
             emit log_named_uint("positions", k);
             emit log_named_uint("  opposite queue", opposite);
@@ -277,50 +343,56 @@ contract DollarStoreExecutorTest is TestUtils, Constants {
                 }
             }
         }
-        emit log_named_uint("most per position", mostPerPosition);
-        assertGe(mostPerPosition + GAS_SLACK, settleGas);
     }
 
-    /// Drains the hub's USDC, then queues `k` positions of 1,000 USDS for
-    /// USDC, each from its own owner.
-    function _queueUsdsForUsdc(uint256 k) internal {
-        uint256 hubUsdc = IDollarStoreTested(DOLLARSTORE)
-            .getSwapQuote(USDS_ADDR, USDC_ADDR, type(uint256).max);
-        address drainer = address(0xD4A1);
-        _pay(drainer, USDS_ADDR, hubUsdc * 1e12);
-        vm.prank(drainer);
-        IDollarStoreTested(DOLLARSTORE)
-            .swapExactInput(
-                USDS_ADDR,
-                USDC_ADDR,
-                hubUsdc * 1e12,
-                0,
-                drainer,
-                block.timestamp
-            );
+    /// Drains what the store pays out for `offer` -> `want`, then queues `k`
+    /// positions of 1,000 `offer` for `want`, each from its own owner.
+    function _queue(address offer, address want, uint256 k) internal {
+        // Every line pays out at the fork block, so there is always one.
+        uint256 fillable = IDollarStoreTested(DOLLARSTORE)
+            .getSwapQuote(offer, want, type(uint256).max);
+        _swap(
+            offer,
+            want,
+            fillable * 10 ** _decimals(offer) / 10 ** _decimals(want)
+        );
         for (uint256 i = 0; i < k; i++) {
             address owner = address(uint160(0xA000 + i));
-            _pay(owner, USDS_ADDR, 1_000e18);
+            uint256 amount = _tokens(offer, 1_000);
+            _pay(owner, offer, amount);
             vm.prank(owner);
             (,, uint256 queued, uint256 positionId) = IDollarStoreTested(
                     DOLLARSTORE
                 )
-                .swapOrQueue(USDS_ADDR, USDC_ADDR, 1_000e18, 0, block.timestamp);
-            assertEq(queued, 1_000e18);
+                .swapOrQueue(offer, want, amount, 0, vm.getBlockTimestamp());
+            assertEq(queued, amount);
             assertTrue(positionId != 0);
         }
     }
 
-    /// Adds `amount` of USDC to the hub reserve: a USDC -> USDG swap pays the
-    /// USDG spoke and leaves the USDC in the hub.
-    function _refillHubUsdc(uint256 amount) internal {
-        address refiller = address(0xF111);
-        _pay(refiller, USDC_ADDR, amount);
-        vm.prank(refiller);
+    /// Swaps `amount` of `tokenIn` for `tokenOut` on the store, outside any
+    /// measurement: it pays `tokenIn` into the store's reserve.
+    function _swap(address tokenIn, address tokenOut, uint256 amount) internal {
+        address swapper = address(0xF111);
+        _pay(swapper, tokenIn, amount);
+        vm.prank(swapper);
         IDollarStoreTested(DOLLARSTORE)
             .swapExactInput(
-                USDC_ADDR, USDG_ADDR, amount, 0, refiller, block.timestamp
+                tokenIn, tokenOut, amount, 0, swapper, vm.getBlockTimestamp()
             );
+    }
+
+    /// `whole` tokens of `token`, in its smallest unit.
+    function _tokens(address token, uint256 whole)
+        internal
+        view
+        returns (uint256)
+    {
+        return whole * 10 ** _decimals(token);
+    }
+
+    function _decimals(address token) internal view returns (uint256) {
+        return IERC20Metadata(token).decimals();
     }
 
     function _pay(address to, address token, uint256 amount) internal {
@@ -330,15 +402,20 @@ contract DollarStoreExecutorTest is TestUtils, Constants {
     }
 
     /// Gas of `executor.swap(amountIn, tokenIn -> tokenOut)` as it runs inside
-    /// a routed swap (`RoutedSwapMeter`), with every account the setup touched
-    /// cold, as a solver's first swap on the store would find it. The accounts
-    /// are cooled explicitly too, so the measurement does not depend on forge
-    /// starting each call cold. Recording resumes after.
-    function _routedGas(address tokenIn, address tokenOut, uint256 amountIn)
-        internal
-        returns (uint256 gasUsed)
-    {
-        _fund(tokenIn, amountIn);
+    /// a routed swap (`RoutedSwapMeter`), `fromVault` as a first hop funded
+    /// from the router's vault. It cools every account recorded since the
+    /// previous measurement, as a solver's first swap on the store finds
+    /// them; with `isolate` pinned, forge also starts the meter's call cold.
+    /// Recording resumes after.
+    function _routedGas(
+        address tokenIn,
+        address tokenOut,
+        uint256 amountIn,
+        bool fromVault
+    ) internal returns (uint256 gasUsed) {
+        // The router holds a vault-funded input already; otherwise `measure`
+        // moves it to the executor before it reads `gasleft()`.
+        deal(tokenIn, fromVault ? address(executor) : address(meter), amountIn);
         Vm.AccountAccess[] memory accesses = vm.stopAndReturnStateDiff();
         for (uint256 i = 0; i < accesses.length; i++) {
             _cool(accesses[i].account);
@@ -346,7 +423,9 @@ contract DollarStoreExecutorTest is TestUtils, Constants {
                 _cool(accesses[i].storageAccesses[j].account);
             }
         }
-        gasUsed = meter.measure(executor, tokenIn, tokenOut, amountIn, BOB);
+        gasUsed = meter.measure(
+            executor, tokenIn, tokenOut, amountIn, BOB, fromVault
+        );
         vm.startStateDiffRecording();
     }
 

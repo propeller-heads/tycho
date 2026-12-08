@@ -96,54 +96,18 @@ impl CheckableState for DollarStoreState {
 
 #[cfg(feature = "proptest")]
 mod cases {
-    use std::{collections::BTreeMap, fmt::Debug};
+    use std::collections::BTreeMap;
 
     use alloy::primitives::{Address, U256};
-    use tycho_common::{
-        models::{token::Token, Chain},
-        Bytes,
-    };
+    use tycho_common::models::token::Token;
 
     use super::super::{
-        fixtures::{link_queue, listed_asset, NOW},
+        fixtures::{healthy_pair, link_queue, listed_asset, NOW},
         state::{Asset, DollarStoreState, Position, Queue, Spoke},
     };
     use crate::evm::protocol::checkable::generator::{
-        proptest::prelude::*, AnyUint, Case, Domain, DomainExt, SetOf, StateCases,
+        token, AnyUint, Case, Corners, Domain, DomainExt, OneOf, SetOf, StateCases,
     };
-
-    /// A fixed set of values: all of them are corners.
-    #[derive(Debug, Clone)]
-    struct OneOf<T>(Vec<T>);
-
-    impl<T: Clone + Debug + 'static> Domain for OneOf<T> {
-        type Value = T;
-
-        fn corners(&self) -> Vec<T> {
-            self.0.clone()
-        }
-
-        fn random(&self) -> impl Strategy<Value = T> {
-            prop::sample::select(self.0.clone())
-        }
-    }
-
-    /// A domain whose random values come from `D`, with only `corners` swept every time: the
-    /// product of every part's corners would be thousands of pairs.
-    #[derive(Debug, Clone)]
-    struct Corners<D: Domain>(D, Vec<D::Value>);
-
-    impl<D: Domain> Domain for Corners<D> {
-        type Value = D::Value;
-
-        fn corners(&self) -> Vec<D::Value> {
-            self.1.clone()
-        }
-
-        fn random(&self) -> impl Strategy<Value = D::Value> {
-            self.0.random()
-        }
-    }
 
     /// The pools of token 0 and token 1: hub-hub, hub-spoke and spoke-hub.
     const LAYOUTS: [(u16, u16); 3] = [(0, 0), (0, 1), (1, 0)];
@@ -152,7 +116,7 @@ mod cases {
     /// (only USDS has more). With both above 6, `quote_at_most_spot_after` fails: an input that is
     /// not whole units buys only its whole units, and the sub-unit dust the store leaves with
     /// the caller is larger than the one-wei rounding the property allows on such an output.
-    const DECIMALS: [(u8, u8); 4] = [(6, 6), (6, 18), (18, 6), (8, 6)];
+    const DECIMALS: [(u32, u32); 4] = [(6, 6), (6, 18), (18, 6), (8, 6)];
 
     /// A gate that refuses one direction or both, or none.
     #[derive(Debug, Clone, Copy)]
@@ -164,23 +128,11 @@ mod cases {
         SpokeWindingDown,
     }
 
-    fn token(index: u8, decimals: u8) -> Token {
-        Token::new(
-            &Bytes::from(Address::with_last_byte(index + 1).as_slice()),
-            &format!("T{index}"),
-            u32::from(decimals),
-            0,
-            &[Some(100_000)],
-            Chain::Ethereum,
-            100,
-        )
-    }
-
-    fn asset(token: &Token, pool_id: u16, reserve: u64) -> Asset {
+    fn asset(listed: &Token, pool_id: u16, reserve: u64) -> Asset {
         listed_asset(
-            token.address.clone(),
+            listed.address.clone(),
             pool_id,
-            U256::from(10u8).pow(U256::from(token.decimals - 6)),
+            U256::from(10u8).pow(U256::from(listed.decimals - 6)),
             U256::from(reserve),
         )
     }
@@ -231,7 +183,8 @@ mod cases {
             )
                 .map(
                     |((layout, decimals, gate), reserves, (dlrs, min_kind), queues)| {
-                        let tokens = [token(0, decimals.0), token(1, decimals.1)];
+                        let tokens = [(0u8, decimals.0), (1, decimals.1)]
+                            .map(|(i, d)| token(i.into(), Address::with_last_byte(i + 1), d));
                         let dlrs = dlrs.to::<u64>();
                         // Below, at, or above the DLRS reserve.
                         let min_dlrs = match min_kind {
@@ -254,25 +207,20 @@ mod cases {
                             Queue::default()
                         };
                         let mut state = DollarStoreState {
-                            tokens: [
-                                asset(&tokens[0], layout.0, reserves.0.to::<u64>()),
-                                asset(&tokens[1], layout.1, reserves.1.to::<u64>()),
-                            ],
-                            store_paused: false,
-                            paused: false,
-                            hub_paused: false,
-                            spoke: (layout != (0, 0)).then(|| Spoke {
-                                paused: false,
-                                status: 0,
-                                dlrs_reserve: U256::from(dlrs),
-                                min_dlrs_reserve: U256::from(min_dlrs),
-                            }),
-                            peg_tolerance: U256::from(50u8),
-                            max_staleness: U256::from(90_000u32),
-                            impl_reviewed: true,
                             queues: [q0, q1],
                             positions,
-                            timestamp: NOW,
+                            ..healthy_pair(
+                                [
+                                    asset(&tokens[0], layout.0, reserves.0.to::<u64>()),
+                                    asset(&tokens[1], layout.1, reserves.1.to::<u64>()),
+                                ],
+                                (layout != (0, 0)).then(|| Spoke {
+                                    paused: false,
+                                    status: 0,
+                                    dlrs_reserve: U256::from(dlrs),
+                                    min_dlrs_reserve: U256::from(min_dlrs),
+                                }),
+                            )
                         };
                         match gate {
                             Gate::None => {}
