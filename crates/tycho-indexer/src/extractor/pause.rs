@@ -37,6 +37,29 @@ pub struct PauseRegistry {
     extracted_systems: HashSet<ProtocolSystem>,
 }
 
+/// The admin pause registry of this process and a receiver notified after each refresh that
+/// changes a paused set. Only [`PauseRefresher::watch`] builds one, so the receiver always
+/// belongs to the registry's refresher.
+#[derive(Debug)]
+pub struct PauseWatch {
+    /// The admin pauses of this process.
+    registry: Arc<RwLock<PauseRegistry>>,
+    /// Notified after each refresh that changes a paused set.
+    changes: watch::Receiver<()>,
+}
+
+impl PauseWatch {
+    /// The admin pauses of this process.
+    pub fn registry(&self) -> &Arc<RwLock<PauseRegistry>> {
+        &self.registry
+    }
+
+    /// Returns a receiver that is notified after each refresh that changes a paused set.
+    pub fn changes(&self) -> watch::Receiver<()> {
+        self.changes.clone()
+    }
+}
+
 #[derive(Debug, Default)]
 struct SystemPauses {
     /// Components paused right now.
@@ -258,6 +281,12 @@ impl<G: ComponentPauseGateway> PauseRefresher<G> {
     /// Returns a receiver that is notified after each refresh that changes a paused set.
     pub fn subscribe(&self) -> watch::Receiver<()> {
         self.changes.subscribe()
+    }
+
+    /// Returns this refresher's registry, with a receiver notified after each refresh that
+    /// changes a paused set.
+    pub fn watch(&self) -> PauseWatch {
+        PauseWatch { registry: self.registry.clone(), changes: self.subscribe() }
     }
 
     /// Refreshes the registry every [`REFRESH_INTERVAL`], forever.

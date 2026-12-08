@@ -1,7 +1,7 @@
 //! This module contains Tycho RPC implementation
 use std::{
     collections::{HashMap, HashSet},
-    sync::Arc,
+    sync::{Arc, RwLock},
 };
 
 use actix_web::{http::StatusCode, web, HttpResponse, ResponseError};
@@ -29,6 +29,7 @@ use tycho_storage::postgres::{count_to_i64, page_window};
 
 use crate::{
     extractor::{
+        pause::PauseRegistry,
         reorg_buffer::{BlockNumberOrTimestamp, CommitStatus},
         writer_status::WriterStatus,
     },
@@ -165,6 +166,8 @@ pub struct RpcHandler<G, T> {
     /// Turns `true` when the process starts to shut down. `None` for a process without a
     /// shutdown sequence.
     shutdown: Option<watch::Receiver<bool>>,
+    /// The admin pauses, read to flag paused components in `/protocol_components` responses.
+    pause_registry: Arc<RwLock<PauseRegistry>>,
 }
 
 impl<G, T> RpcHandler<G, T>
@@ -179,6 +182,7 @@ where
         plans_config: PlansConfig,
         dci_protocols: Vec<String>,
         protocol_systems: Vec<String>,
+        pause_registry: Arc<RwLock<PauseRegistry>>,
     ) -> Self {
         const ONE_MB: u64 = 1_024 * 1_024;
         const HUNDRED_MB: u64 = ONE_MB * 100;
@@ -223,6 +227,7 @@ where
             writer_status: None,
             ready_head_tolerance: DEFAULT_READY_HEAD_TOLERANCE,
             shutdown: None,
+            pause_registry,
         }
     }
 
@@ -2112,6 +2117,7 @@ mod tests {
             PlansConfig::default(),
             vec![],
             vec![],
+            Arc::default(),
         );
 
         let request = dto::StateRequestBody {
@@ -2167,6 +2173,7 @@ mod tests {
             PlansConfig::default(),
             vec![],
             vec![],
+            Arc::default(),
         )
         .with_state_service(EntityCacheSetup::Serve(Arc::new(service)));
 
@@ -2238,6 +2245,7 @@ mod tests {
             PlansConfig::default(),
             vec![],
             vec![],
+            Arc::default(),
         )
         .with_state_service(setup)
     }
@@ -2259,6 +2267,7 @@ mod tests {
             PlansConfig::default(),
             vec![],
             vec![],
+            Arc::default(),
         );
 
         let result = handler
@@ -2305,6 +2314,7 @@ mod tests {
             PlansConfig::default(),
             vec![],
             vec![],
+            Arc::default(),
         )
         .with_state_service(EntityCacheSetup::Shadow(Shadow::new(service, Sampler::new(rate))))
     }
@@ -2358,6 +2368,7 @@ mod tests {
             PlansConfig::default(),
             vec![],
             vec![],
+            Arc::default(),
         )
         .with_state_service(state_service);
 
@@ -2912,6 +2923,7 @@ mod tests {
             PlansConfig::default(),
             vec![],
             vec![],
+            Arc::default(),
         ));
         let request = dto::ProtocolComponentsRequestBody {
             protocol_system: "ex".to_string(),
@@ -3109,6 +3121,7 @@ mod tests {
             PlansConfig::default(),
             vec![],
             vec![],
+            Arc::default(),
         )
         .with_state_service(EntityCacheSetup::Serve(Arc::new(service)))
     }
@@ -3224,6 +3237,7 @@ mod tests {
             PlansConfig::default(),
             vec![],
             vec![],
+            Arc::default(),
         );
 
         let request = dto::StateRequestBody {
@@ -3544,6 +3558,7 @@ mod tests {
             PlansConfig::default(),
             vec![],
             vec![],
+            Arc::default(),
         );
         let response = req_handler
             .add_entry_points(&req_body)
@@ -3618,7 +3633,15 @@ mod tests {
             expected_upserted_tracing_results,
         );
 
-        let req_handler = RpcHandler::new(gw, None, tracer, PlansConfig::default(), vec![], vec![]);
+        let req_handler = RpcHandler::new(
+            gw,
+            None,
+            tracer,
+            PlansConfig::default(),
+            vec![],
+            vec![],
+            Arc::default(),
+        );
         let response = req_handler
             .add_entry_points(&req_body)
             .await
@@ -3736,6 +3759,7 @@ mod tests {
             PlansConfig::default(),
             vec![],
             vec![],
+            Arc::default(),
         );
 
         // Request for two protocol components
@@ -3909,6 +3933,7 @@ mod tests {
             PlansConfig::default(),
             vec![],
             vec![],
+            Arc::default(),
         );
 
         // request for 2 tokens that are in the DB (WETH and USDC)
@@ -3964,6 +3989,7 @@ mod tests {
             PlansConfig::default(),
             vec![],
             vec![],
+            Arc::default(),
         )
         .with_disabled_caches(&[RpcCacheKind::ProtocolComponents]);
 
@@ -4024,6 +4050,7 @@ mod tests {
             PlansConfig::default(),
             vec![],
             vec![],
+            Arc::default(),
         );
 
         let request = dto::ProtocolStateRequestBody {
@@ -4112,6 +4139,7 @@ mod tests {
             PlansConfig::default(),
             vec![],
             vec![],
+            Arc::default(),
         );
 
         let request = dto::ProtocolComponentsRequestBody {
@@ -4212,6 +4240,7 @@ mod tests {
             PlansConfig::default(),
             vec![],
             vec![],
+            Arc::default(),
         );
 
         let request = dto::ProtocolComponentsRequestBody {
@@ -4298,6 +4327,7 @@ mod tests {
             plans_config_with_restrictions(),
             vec![],
             vec![],
+            Arc::default(),
         );
 
         let app = test::init_service(
@@ -4364,6 +4394,7 @@ mod tests {
             plans_config_with_restrictions(),
             vec![],
             vec![],
+            Arc::default(),
         );
 
         let app = test::init_service(
@@ -4415,8 +4446,15 @@ plans:
         let config: PlansConfig = serde_yaml::from_str(yaml).unwrap();
 
         let gw_free = MockGateway::new();
-        let handler_free =
-            RpcHandler::new(gw_free, None, MockEntryPointTracer::new(), config, vec![], vec![]);
+        let handler_free = RpcHandler::new(
+            gw_free,
+            None,
+            MockEntryPointTracer::new(),
+            config,
+            vec![],
+            vec![],
+            Arc::default(),
+        );
 
         let restrictions = handler_free
             .resolve_plan_restrictions(
@@ -4470,6 +4508,7 @@ plans:
             PlansConfig::default(),
             dci_protocols.clone(),
             protocol_systems,
+            Arc::default(),
         );
 
         let request = dto::ProtocolSystemsRequestBody {
@@ -4502,6 +4541,7 @@ plans:
             PlansConfig::default(),
             vec![],
             protocol_systems,
+            Arc::default(),
         );
 
         let allowed: HashSet<String> =
@@ -4537,6 +4577,7 @@ plans:
             PlansConfig::default(),
             vec![],
             protocol_systems,
+            Arc::default(),
         );
 
         let allowed: HashSet<String> = HashSet::from([
@@ -4585,6 +4626,7 @@ plans:
             PlansConfig::default(),
             vec![],
             protocol_systems,
+            Arc::default(),
         );
 
         let request = dto::ProtocolSystemsRequestBody {
@@ -4613,6 +4655,7 @@ plans:
             plans_config_with_restrictions(),
             vec![],
             active_systems,
+            Arc::default(),
         );
 
         let app = test::init_service(
@@ -4703,6 +4746,7 @@ plans:
             plans_config_restricted_history(),
             vec![],
             vec![],
+            Arc::default(),
         );
 
         let app = test::init_service(
@@ -4773,6 +4817,7 @@ plans:
             plans_config_restricted_history(),
             vec![],
             vec![],
+            Arc::default(),
         );
 
         let app = test::init_service(
@@ -4850,6 +4895,7 @@ mod health_tests {
             PlansConfig::default(),
             vec![],
             vec![],
+            Arc::default(),
         )
         .with_writer_status(writer_status);
         let app = test::init_service(
@@ -4932,6 +4978,7 @@ mod health_tests {
             PlansConfig::default(),
             vec![],
             vec![],
+            Arc::default(),
         )
         .with_writer_status(writer_status)
         .with_ready_head_tolerance(tolerance);

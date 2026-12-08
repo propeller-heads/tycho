@@ -9,7 +9,7 @@ use actix_web::{dev::ServerHandle, http, middleware as actix_middleware, web, Ap
 use actix_web_opentelemetry::RequestTracing;
 use deltas_buffer::PendingDeltasBuffer;
 use futures03::future::try_join_all;
-use tokio::{sync::watch, task::JoinHandle};
+use tokio::task::JoinHandle;
 use tracing::info;
 use tycho_common::{
     models::Chain,
@@ -22,7 +22,9 @@ use utoipa::OpenApi;
 use utoipa_swagger_ui::SwaggerUi;
 
 use crate::{
-    extractor::{runner::ExtractorHandle, writer_status::WriterStatus, ExtractionError},
+    extractor::{
+        pause::PauseWatch, runner::ExtractorHandle, writer_status::WriterStatus, ExtractionError,
+    },
     services::{
         api_docs::ApiDoc,
         deltas_buffer::PendingDeltas,
@@ -88,8 +90,8 @@ pub struct ServicesBuilder<G> {
     /// Turns `true` when the process shuts down, which closes every websocket connection and
     /// ends the open HTTP/1 connections after their next response.
     shutdown: Option<tokio::sync::watch::Receiver<bool>>,
-    /// Notified whenever the set of paused components changes.
-    pause_changes: watch::Receiver<()>,
+    /// The admin pauses of this process.
+    pauses: PauseWatch,
     /// The chain this server serves.
     chain: Chain,
     /// Serves the admin endpoints that pause, unpause and list paused components.
@@ -115,14 +117,14 @@ impl<G> ServicesBuilder<G>
 where
     G: Gateway + ComponentPauseGateway + Clone + Send + Sync + 'static,
 {
-    /// Creates a builder for a server that serves `chain`. `pause_changes` is notified whenever
-    /// the set of paused components changes; each notification clears the response caches that
-    /// depend on it.
+    /// Creates a builder for a server that serves `chain`. Its `/protocol_components` responses
+    /// flag the components paused in `pauses`, and each change of `pauses` clears the response
+    /// caches that depend on it.
     pub fn new(
         db_gateway: G,
         rpc: EthereumRpcClient,
         api_key: String,
-        pause_changes: watch::Receiver<()>,
+        pauses: PauseWatch,
         chain: Chain,
     ) -> Self {
         Self {
@@ -144,7 +146,7 @@ where
             writer_status: None,
             ready_head_tolerance: rpc::DEFAULT_READY_HEAD_TOLERANCE,
             shutdown: None,
-            pause_changes,
+            pauses,
             chain,
             admin_endpoints: false,
         }
@@ -386,6 +388,7 @@ where
                 self.plans_config,
                 self.dci_protocols,
                 self.protocol_systems,
+                Arc::clone(self.pauses.registry()),
             )
             .with_writer_status(self.writer_status)
             .with_disabled_caches(&self.disabled_rpc_caches)
@@ -393,7 +396,7 @@ where
             .with_shutdown_signal(self.shutdown.clone())
             .with_state_service(state_service),
         );
-        tokio::spawn(rpc::clear_caches_on_pause_change(rpc_data.clone(), self.pause_changes));
+        tokio::spawn(rpc::clear_caches_on_pause_change(rpc_data.clone(), self.pauses.changes()));
 
         let server = HttpServer::new(move || {
             let cors = Cors::default()
@@ -515,7 +518,7 @@ where
 
 #[cfg(test)]
 mod test {
-    use std::{net::TcpListener, time::Duration};
+    use std::{net::TcpListener, sync::RwLock, time::Duration};
 
     use rstest::rstest;
     use tokio::{
@@ -524,7 +527,10 @@ mod test {
     };
 
     use super::*;
-    use crate::testing::MockGateway;
+    use crate::{
+        extractor::pause::{PauseRefresher, PauseRegistry},
+        testing::MockGateway,
+    };
 
     fn never() -> JoinHandle<Result<(), ExtractionError>> {
         tokio::spawn(async {
@@ -579,6 +585,12 @@ mod test {
             .port()
     }
 
+    /// Shares `registry` through a refresher that never runs, so the pauses never change.
+    fn pauses_of(registry: PauseRegistry) -> PauseWatch {
+        PauseRefresher::new(MockGateway::new(), Chain::Ethereum, Arc::new(RwLock::new(registry)))
+            .watch()
+    }
+
     /// Sends a `GET` without an API key to `path` on the local server at `port` and returns the
     /// response's status code.
     async fn status_of(port: u16, path: &str) -> u16 {
@@ -611,11 +623,11 @@ mod test {
         let mut gw = MockGateway::new();
         gw.expect_clone()
             .returning(MockGateway::new);
-        let (_pause_tx, pause_changes) = watch::channel(());
+        let pauses = pauses_of(PauseRegistry::default());
         let rpc = EthereumRpcClient::new("http://127.0.0.1:1").expect("rpc client");
         let port = free_port();
         let mut builder =
-            ServicesBuilder::new(gw, rpc, "secret".to_owned(), pause_changes, Chain::Ethereum)
+            ServicesBuilder::new(gw, rpc, "secret".to_owned(), pauses, Chain::Ethereum)
                 .bind("127.0.0.1")
                 .port(port);
         if admin_on {
