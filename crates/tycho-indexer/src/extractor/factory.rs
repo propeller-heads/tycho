@@ -1,4 +1,8 @@
-use std::{collections::HashMap, path::Path, sync::Arc};
+use std::{
+    collections::HashMap,
+    path::Path,
+    sync::{Arc, RwLock},
+};
 
 use anyhow::{format_err, Context};
 use aws_config::meta::region::RegionProviderChain;
@@ -6,10 +10,7 @@ use aws_sdk_s3::Client;
 use chrono::Duration;
 use prost::Message;
 use serde::Deserialize;
-use tokio::{
-    runtime::Handle,
-    sync::{oneshot, Mutex},
-};
+use tokio::{runtime::Handle, sync::oneshot};
 use tracing::info;
 use tycho_common::{
     models::{
@@ -34,10 +35,11 @@ use crate::{
         dynamic_contract_indexer::{
             dci::DynamicContractIndexer, hooks::hooks_dci_builder::UniswapV4HookDCIBuilder,
         },
+        pause::PauseRegistry,
         post_processors::POST_PROCESSOR_REGISTRY,
         protocol_cache::ProtocolMemoryCache,
         protocol_extractor::{ExtractorPgGateway, ProtocolExtractor, ResumeFrom},
-        runner::{compute_start_block, DCIPlugin, ExtractorRunner, SubscriptionsMap},
+        runner::{compute_start_block, DCIPlugin, ExtractorRunner, RunnerState},
         writer_status::WriterStatus,
         ExtractionError, Extractor,
     },
@@ -170,6 +172,7 @@ where
 /// - `cached_gw`: each `build_runner` call creates a fresh instance via `new_instance()` (fresh
 ///   `open_tx` and LRU cache; shared write channel to `DBCacheWriteExecutor`).
 /// - `token_pre_processor`, `rpc_client`: stateless RPC wrappers.
+/// - `pause_registry`: one per process, shared by every extractor.
 pub struct ExtractorFactory {
     pub(super) config: ExtractorConfig,
     endpoint_url: String,
@@ -188,6 +191,7 @@ pub struct ExtractorFactory {
     /// Where the next build resumes, taken by that build. A build without one reads its cursor
     /// from the database.
     next_resume: std::sync::Mutex<Option<ResumeFrom>>,
+    pause_registry: Arc<RwLock<PauseRegistry>>,
 }
 
 impl ExtractorFactory {
@@ -214,6 +218,7 @@ impl ExtractorFactory {
         partial_blocks: bool,
         runtime_handle: Option<Handle>,
         protocol_cache: ProtocolMemoryCache,
+        pause_registry: Arc<RwLock<PauseRegistry>>,
     ) -> Result<Self, ExtractionError> {
         let block_number = rpc_client
             .get_block_number()
@@ -241,6 +246,7 @@ impl ExtractorFactory {
             chain_state,
             writer_status: WriterStatus::leader(),
             next_resume: std::sync::Mutex::new(None),
+            pause_registry,
         })
     }
 
@@ -280,9 +286,9 @@ impl ExtractorFactory {
     /// Creates a fresh gateway instance, constructs the DCI plugin if configured, and establishes
     /// the Substreams stream from the last committed block (or the config start block on first
     /// run). The protocol cache and chain state are reused from factory construction.
-    pub async fn build_runner(
+    pub(crate) async fn build_runner(
         &self,
-        subscriptions: Arc<Mutex<SubscriptionsMap>>,
+        runner_state: RunnerState,
         stop_rx: oneshot::Receiver<()>,
     ) -> Result<ExtractorRunner, ExtractionError> {
         let fresh_gw = self.cached_gw.new_instance();
@@ -394,6 +400,7 @@ impl ExtractorFactory {
         if let Some(dci_plugin) = dci_plugin {
             extractor = extractor.with_dci_plugin(dci_plugin);
         }
+        extractor = extractor.with_pause_registry(self.pause_registry.clone());
         let extractor = Arc::new(extractor);
 
         // Ensure the spkg file is present (download from S3 if needed).
@@ -472,7 +479,7 @@ impl ExtractorFactory {
         Ok(ExtractorRunner::new(
             extractor,
             stream,
-            subscriptions,
+            runner_state,
             stop_rx,
             self.runtime_handle.clone(),
             self.partial_blocks,
