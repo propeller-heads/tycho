@@ -65,10 +65,18 @@ impl CurveSwapEncoder {
                 "0x4F8846Ae9380B90d2E71D5e3D042dff3E7ebb40d" => Ok(U8::from(1)),
                 // Unichain Tricrypto factory
                 "0x5702BDB1Ec244704E3cBBaAE11a0275aE5b07499" => Ok(U8::from(3)),
-                // Unichain Twocrypto factory
+                // Unichain and Base Twocrypto factory
                 "0xc9Fe0C63Af9A39402e8a5514f9c43Af0322b665F" => Ok(U8::from(2)),
                 // Unichain Core StableSwap factory
                 "0x604388Bb1159AFd21eB5191cE22b4DeCdEE2Ae22" => Ok(U8::from(1)),
+                // Base StableSwap-NG factory
+                "0xd2002373543Ce3527023C75e7518C274A51ce712" => Ok(U8::from(1)),
+                // Base plain pool factory
+                "0x3093f9B57A428F3EB6285a589cb35bEA6e78c336" => Ok(U8::from(1)),
+                // Base CryptoPool factory
+                "0x5EF72230578b3e399E6C6F4F6360edF95e83BBfd" => Ok(U8::from(2)),
+                // Base Tricrypto factory
+                "0xA5961898870943c68037F6848d2D866Ed2016bcB" => Ok(U8::from(3)),
                 _ => Err(EncodingError::FatalError(format!(
                     "Unsupported curve factory address: {factory_address}"
                 ))),
@@ -225,6 +233,17 @@ mod tests {
 
     fn curve_config() -> Option<HashMap<String, String>> {
         None
+    }
+
+    #[rstest]
+    #[case::stableswap_ng("0xd2002373543Ce3527023C75e7518C274A51ce712", 1)]
+    #[case::plain_pool("0x3093f9B57A428F3EB6285a589cb35bEA6e78c336", 1)]
+    #[case::crypto_pool("0x5EF72230578b3e399E6C6F4F6360edF95e83BBfd", 2)]
+    #[case::twocrypto("0xc9Fe0C63Af9A39402e8a5514f9c43Af0322b665F", 2)]
+    #[case::tricrypto("0xA5961898870943c68037F6848d2D866Ed2016bcB", 3)]
+    fn test_curve_pool_type_of_base_factories(#[case] factory: &str, #[case] pool_type: u8) {
+        let pool = "0x302A94E3C28c290EAF2a4605FC52e11Eb915f378";
+        assert_eq!(CurveSwapEncoder::get_pool_type(pool, factory), Ok(U8::from(pool_type)));
     }
 
     #[test]

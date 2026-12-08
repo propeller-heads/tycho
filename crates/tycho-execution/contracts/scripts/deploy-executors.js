@@ -73,6 +73,7 @@ const deploy_protocols = {
         "fallback:pamm:baibai",
         "pancakeswap_infinity_cl",
         "subsidy",
+        "vm:curve",
     ],
     "unichain": [
         "uniswap_v2",

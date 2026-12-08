@@ -147,6 +147,13 @@
     }
   },
   "base": {
+    "vm:curve": {
+      "contract": "CurveExecutor",
+      "args": [
+        "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE",
+        "0x0000000000000000000000000000000000000000"
+      ]
+    },
     "pamm:elfomofi": {
       "contract": "ElfomofiExecutor",
       "args": ["0xf0f0F0F0FB0d738452EfD03A28e8be14C76d5f73"]
