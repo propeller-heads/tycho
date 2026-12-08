@@ -398,24 +398,37 @@ where
     ///
     /// A message can hold blocks from several heights: a stream that is behind the others, such
     /// as one replaying an extractor that is still syncing, sends older blocks next to the newest
-    /// one. A Ready stream's header is the block the round reached. A message with no Ready
-    /// stream uses its newest header.
+    /// one. Only Ready streams hold the block the round reached, and they can still differ: one
+    /// can send a partial block while another sends a revert. Among them the deepest revert
+    /// wins, and otherwise the highest block and partial index, the same rule the block
+    /// synchronizer advances its history by. A message with no Ready stream uses its newest
+    /// header.
     fn round_header(msg: &FeedMessage<H>) -> Option<&H> {
-        let ready = msg.state_msgs.iter().find(|(name, _)| {
-            matches!(msg.sync_states.get(*name), Some(SynchronizerState::Ready(_)))
-        });
+        let ready = msg
+            .state_msgs
+            .iter()
+            .filter_map(|(name, state_msg)| {
+                let Some(SynchronizerState::Ready(block)) = msg.sync_states.get(name) else {
+                    return None;
+                };
+                Some((block, &state_msg.header))
+            });
         ready
+            .clone()
+            .filter(|(block, _)| block.revert)
+            .min_by_key(|(block, _)| block.number)
+            .or_else(|| ready.max_by_key(|(block, _)| (block.number, block.partial_block_index)))
+            .map(|(_, header)| header)
             .or_else(|| {
                 msg.state_msgs
-                    .iter()
-                    .max_by_key(|(_, state_msg)| {
-                        state_msg
-                            .header
+                    .values()
+                    .map(|state_msg| &state_msg.header)
+                    .max_by_key(|header| {
+                        (*header)
                             .clone()
                             .block_number_or_timestamp()
                     })
             })
-            .map(|(_, state_msg)| &state_msg.header)
     }
 
     /// Decodes a `FeedMessage` into a `BlockUpdate` containing the updated states of protocol
