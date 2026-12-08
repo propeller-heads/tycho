@@ -12,13 +12,14 @@ use tycho_common::{
     Bytes,
 };
 
-use super::version::{check_current, resolve_version, unique_by_key, ReadAt};
+use super::version::{resolve_version, unique_by_key, ReadAt};
 use crate::postgres::{
     instance::{
         active::active_instance_limits,
         gateway::PostgresGatewayNew,
         schema::tycho::{
             component_balance, component_balance_history, protocol_component, protocol_state,
+            protocol_state_history,
         },
         InstanceId,
     },
@@ -80,7 +81,9 @@ impl PostgresGatewayNew {
     /// Returns the state of the components of `system`'s active instance. The total is always
     /// `None`.
     ///
-    /// - `at`: the version. `Unsupported` for a version before the head of the instance.
+    /// - `at`: the version. Before the head of the instance, the history tables answer too.
+    ///   `Unsupported` for a version before the history horizon or before the base block of the
+    ///   instance.
     /// - `system`: the protocol system. Required: `None` is `Unsupported`. `NotFound` for an
     ///   unknown name. A protocol system without an active instance has no states.
     /// - `ids`: only components with these external ids.
@@ -88,7 +91,8 @@ impl PostgresGatewayNew {
     /// - `pagination_params`: `Unsupported` when set. Page the component ids instead.
     ///
     /// A component without state attributes is absent, even with balances. `NotFound` for an
-    /// unknown chain.
+    /// unknown chain. `Unexpected` when two rows of one attribute, or of one balance, are valid at
+    /// the version.
     #[expect(clippy::too_many_arguments, reason = "one argument per query filter")]
     pub async fn get_protocol_states(
         &self,
@@ -127,41 +131,23 @@ async fn states_of(
     let Some(active) = active_instance_limits(system, conn).await? else {
         return Ok(WithTotal { entity: Vec::new(), total: None });
     };
-    check_current(&active, at, conn).await?;
+    let read = resolve_version(&active, at, conn).await?;
     let instance = active.id;
 
-    let mut query = protocol_state::table
-        .inner_join(
-            protocol_component::table.on(protocol_component::instance_id
-                .eq(protocol_state::instance_id)
-                .and(protocol_component::id.eq(protocol_state::protocol_component_id))),
-        )
-        .filter(protocol_state::instance_id.eq(instance))
-        .filter(protocol_component::instance_id.eq(instance))
-        .select((
-            protocol_component::external_id,
-            protocol_state::attribute_name,
-            protocol_state::attribute_value,
-        ))
-        .into_boxed::<Pg>();
-    if let Some(ids) = ids {
-        query = query.filter(protocol_component::external_id.eq_any(ids));
+    let mut rows = current_state_rows(instance, ids, read.current_until(), conn).await?;
+    if let ReadAt::Past { ts, head } = read {
+        rows.extend(history_state_rows(instance, ids, ts, head, conn).await?);
     }
-    let rows: Vec<(ComponentId, String, Bytes)> = query
-        .load(conn)
-        .await
-        .map_err(PostgresError::from)?;
-
-    let mut attributes: HashMap<ComponentId, HashMap<String, Bytes>> = HashMap::new();
-    for (external_id, name, value) in rows {
-        attributes
-            .entry(external_id)
-            .or_default()
-            .insert(name, value);
-    }
+    let attributes = unique_by_key(
+        "protocol_state",
+        instance,
+        read,
+        rows.into_iter()
+            .map(|(external_id, name, value)| ((external_id, name), value)),
+    )?;
 
     let mut balances: HashMap<ComponentId, HashMap<Address, Balance>> = if retrieve_balances {
-        component_balances_at(instance, ids, ReadAt::Current, conn)
+        component_balances_at(instance, ids, read, conn)
             .await?
             .into_iter()
             .filter(|(external_id, _)| attributes.contains_key(external_id))
@@ -187,6 +173,79 @@ async fn states_of(
         })
         .collect();
     Ok(WithTotal { entity: states, total: None })
+}
+
+/// A state row: external id of the component, attribute name and value.
+type StateRow = (ComponentId, String, Bytes);
+
+/// Loads the current state rows of the components of `instance`.
+/// `ids`: only components with these external ids. `ts`: only rows with `valid_from <= ts`.
+async fn current_state_rows(
+    instance: InstanceId,
+    ids: Option<&[&str]>,
+    ts: Option<NaiveDateTime>,
+    conn: &mut AsyncPgConnection,
+) -> Result<Vec<StateRow>, StorageError> {
+    let mut query = protocol_state::table
+        .inner_join(
+            protocol_component::table.on(protocol_component::instance_id
+                .eq(protocol_state::instance_id)
+                .and(protocol_component::id.eq(protocol_state::protocol_component_id))),
+        )
+        .filter(protocol_state::instance_id.eq(instance))
+        .filter(protocol_component::instance_id.eq(instance))
+        .select((
+            protocol_component::external_id,
+            protocol_state::attribute_name,
+            protocol_state::attribute_value,
+        ))
+        .into_boxed::<Pg>();
+    if let Some(ts) = ts {
+        query = query.filter(protocol_state::valid_from.le(ts));
+    }
+    if let Some(ids) = ids {
+        query = query.filter(protocol_component::external_id.eq_any(ids));
+    }
+    Ok(query
+        .load(conn)
+        .await
+        .map_err(PostgresError::from)?)
+}
+
+/// Loads the history state rows of the components of `instance` that are valid at `ts`:
+/// `valid_from <= ts < valid_to`, with `valid_to <= head` (see [`ReadAt::Past`]).
+/// `ids`: only components with these external ids.
+async fn history_state_rows(
+    instance: InstanceId,
+    ids: Option<&[&str]>,
+    ts: NaiveDateTime,
+    head: NaiveDateTime,
+    conn: &mut AsyncPgConnection,
+) -> Result<Vec<StateRow>, StorageError> {
+    let mut query = protocol_state_history::table
+        .inner_join(
+            protocol_component::table.on(protocol_component::instance_id
+                .eq(protocol_state_history::instance_id)
+                .and(protocol_component::id.eq(protocol_state_history::protocol_component_id))),
+        )
+        .filter(protocol_state_history::instance_id.eq(instance))
+        .filter(protocol_component::instance_id.eq(instance))
+        .filter(protocol_state_history::valid_from.le(ts))
+        .filter(protocol_state_history::valid_to.gt(ts))
+        .filter(protocol_state_history::valid_to.le(head))
+        .select((
+            protocol_component::external_id,
+            protocol_state_history::attribute_name,
+            protocol_state_history::attribute_value,
+        ))
+        .into_boxed::<Pg>();
+    if let Some(ids) = ids {
+        query = query.filter(protocol_component::external_id.eq_any(ids));
+    }
+    Ok(query
+        .load(conn)
+        .await
+        .map_err(PostgresError::from)?)
 }
 
 /// A balance row: external id of the component, token, balance and its float value.
