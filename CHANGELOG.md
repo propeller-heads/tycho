@@ -1,3 +1,11 @@
+## [0.555.1](https://github.com/propeller-heads/tycho/compare/0.555.0...0.555.1) (2026-12-08)
+
+
+### Bug Fixes
+
+* **simulation:** pick the deepest revert or highest Ready block ([be1f46a](https://github.com/propeller-heads/tycho/commit/be1f46aa5aca719066b76739461fbfdcd88de282))
+* **simulation:** take the update block from a Ready stream ([b671a5c](https://github.com/propeller-heads/tycho/commit/b671a5c961125926e7be689e82d523887bd2bd41))
+
 ## [0.555.0](https://github.com/propeller-heads/tycho/compare/0.554.0...0.555.0) (2026-12-08)
 
 
