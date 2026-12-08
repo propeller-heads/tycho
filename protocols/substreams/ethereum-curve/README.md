@@ -11,6 +11,16 @@ directly in the bash/zsh compatible command here. If `python` is not ideal, the 
 $ substreams run -e mainnet.eth.streamingfast.io:443 substreams.yaml map_protocol_changes --start-block 11507454 --stop-block +100 -p map_components=`python params.py`
 ```
 
+## Chains without DCI
+
+`protocol_params[dci_enabled]` says whether the chain's extractor runs Dynamic Contract Indexing.
+Some pools price from contracts that only DCI tracks, and the package emits entrypoints for them:
+rebasing coins (`rebase_tokens`), metapools, `set_oracle` pools, StableSwap-NG pools with an oracle,
+rebasing or ERC4626 coin (`asset_types` other than 0), and pools holding rUSDY or stETH. When
+`dci_enabled` is false, `map_components` drops these pools, so the extractor needs no DCI plugin and
+every emitted pool simulates from its own storage. `ethereum-curve.yaml` and `unichain-curve.yaml`
+set it to true and `base-curve.yaml` sets it to false.
+
 ## `params.json`
 
 This json file is a top-level array containing objects that describe a specific `ProtocolComponent`. Each object

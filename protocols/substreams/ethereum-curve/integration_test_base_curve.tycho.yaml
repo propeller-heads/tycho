@@ -1,0 +1,53 @@
+substreams_yaml_path: ./base-curve.yaml
+protocol_system: "vm:curve"
+module_name: "map_protocol_changes"
+protocol_type_names:
+  - "curve_pool"
+adapter_contract: "CurveAdapter"
+skip_balance_check: true
+
+# Base runs without DCI (`dci_enabled=false`): only pools that need no DCI-tracked contract are
+# emitted. Execution is skipped until CurveExecutor is deployed on Base.
+tests:
+  - name: test_base_stableswap_ng_superoethb_weth
+    start_block: 25477825
+    stop_block: 25478825
+    initialized_accounts:
+      - "0xd2002373543Ce3527023C75e7518C274A51ce712"
+    expected_components:
+      - id: "0x302a94e3c28c290eaf2a4605fc52e11eb915f378"
+        tokens:
+          - "0x4200000000000000000000000000000000000006" # WETH
+          - "0xDBFeFD2e8460a6Ee4955A68582F85708BAEA60A3" # superOETHb
+        static_attributes:
+          pool_type: "0x706c61696e5f706f6f6c"
+          name: "0x73757065724f455448622f57455448"
+          factory_name: "0x63727970746f5f737761705f6e675f666163746f7279"
+          factory: "0x307864323030323337333534336365333532373032336337356537353138633237346135316365373132"
+          asset_types: "0x5b2230783030222c2230783030225d"
+          oracles: "0x5b22307830303030303030303030303030303030303030303030303030303030303030303030303030303030222c22307830303030303030303030303030303030303030303030303030303030303030303030303030303030225d"
+          method_ids: "0x5b2230783030303030303030222c2230783030303030303030225d"
+          coins: "0x5b22307834323030303030303030303030303030303030303030303030303030303030303030303030303036222c22307864626665666432653834363061366565343935356136383538326638353730386261656136306133225d"
+        creation_tx: "0x8c6bda80b37ff574215f7852f9f78a04b7e6b52f4e49a92bb0a3cad3bf86067d"
+        skip_simulation: false
+        skip_execution: true
+
+  - name: test_base_twocrypto_ng_lcap_eusd
+    start_block: 36930871
+    stop_block: 36931871
+    initialized_accounts:
+      - "0xc9Fe0C63Af9A39402e8a5514f9c43Af0322b665F"
+    expected_components:
+      - id: "0xba0c274085a078d19c46f2d902698a841cbfb289"
+        tokens:
+          - "0x4dA9A0f397dB1397902070f93a4D6ddBC0E0E6e8" # LCAP
+          - "0xCfA3Ef56d303AE4fAabA0592388F19d7C3399FB4" # eUSD
+        static_attributes:
+          pool_type: "0x74776f63727970746f"
+          name: "0x4c4341502f65555344"
+          factory_name: "0x74776f63727970746f5f666163746f7279"
+          factory: "0x307863396665306336336166396133393430326538613535313466396334336166303332326236363566"
+          coins: "0x5b22307834646139613066333937646231333937393032303730663933613464366464626330653065366538222c22307863666133656635366433303361653466616162613035393233383866313964376333333939666234225d"
+        creation_tx: "0x873ca5dda53a6920f25624ac6b0417109bd7f13e23921bb9ee9edd2a798908b3"
+        skip_simulation: false
+        skip_execution: true

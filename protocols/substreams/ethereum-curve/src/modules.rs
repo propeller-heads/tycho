@@ -16,7 +16,8 @@ use crate::{
     abi,
     abi::set_oracle_implementation::functions::SetOracle,
     consts::ZERO_ADDRESS,
-    params::{emit_specific_pools, parse_curve_params},
+    dci::requires_dci,
+    params::{emit_specific_pools, parse_curve_params, CurveParams},
     policy::{
         created_policies, created_policy_key, merge_attributes, policy_entity_changes,
         policy_state_writes, PolicyGrant,
@@ -69,16 +70,20 @@ pub fn map_components(params: String, block: eth::v2::Block) -> Result<BlockChan
                     call.call,
                     tx,
                 ) {
-                    entity_changes.append(&mut state);
-                    components.push(component);
+                    if is_indexable(&component, &curve_params) {
+                        entity_changes.append(&mut state);
+                        components.push(component);
+                    }
                 }
             }
 
             if let Some((component, mut state)) = emit_specific_pools(&params, tx).expect(
                 "An unexpected error occurred when parsing params for emitting specific pools",
             ) {
-                entity_changes.append(&mut state);
-                components.push(component);
+                if is_indexable(&component, &curve_params) {
+                    entity_changes.append(&mut state);
+                    components.push(component);
+                }
             }
 
             if components.is_empty() {
@@ -103,6 +108,13 @@ pub fn map_components(params: String, block: eth::v2::Block) -> Result<BlockChan
         .collect::<Vec<_>>();
 
     Ok(BlockChanges { block: None, changes, storage_changes: vec![] })
+}
+
+/// Whether `component` can be indexed on this chain: every pool when the extractor runs DCI, and
+/// only pools that need no DCI-tracked contract otherwise.
+fn is_indexable(component: &ProtocolComponent, curve_params: &CurveParams) -> bool {
+    curve_params.protocol_params.dci_enabled ||
+        !requires_dci(component, &curve_params.protocol_params)
 }
 
 /// Get result `map_components` and stores the created `ProtocolComponent`s with the pool id as the

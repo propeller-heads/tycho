@@ -1,0 +1,25 @@
+{
+  "protocol_params": {
+    "meta_registry": "87DD13Dd25a1DBde0E1EdcF5B8Fa6cfff7eABCaD",
+    "crypto_pool_factory": "5ef72230578b3e399e6c6f4f6360edf95e83bbfd",
+    "meta_pool_factory": "3093f9b57a428f3eb6285a589cb35bea6e78c336",
+    "crypto_swap_ng_factory": "d2002373543ce3527023c75e7518c274a51ce712",
+    "tricrypto_factory": "a5961898870943c68037f6848d2d866ed2016bcb",
+    "twocrypto_factory": "c9fe0c63af9a39402e8a5514f9c43af0322b665f",
+    "stableswap_factory": "",
+    "core_stableswap_factory": "",
+    "weth": "4200000000000000000000000000000000000006",
+    "steth": "",
+    "rusdy": "",
+    "rusdy_blocklist": "",
+    "old_susd": "",
+    "new_susd": "",
+    "tricrypto_2_lp": "",
+    "tricrypto_2_math": "",
+    "twocrypto_custom_view": "",
+    "twocrypto_custom_math": "",
+    "twocrypto_custom_implementation_ids": [],
+    "dci_enabled": false
+  },
+  "pools": []
+}

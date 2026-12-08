@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.6.0
+
+- Add the required `dci_enabled` protocol param. When it is false, `map_components` drops every
+  pool whose simulation needs a contract only Dynamic Contract Indexing tracks: pools with
+  `rebase_tokens`, metapools, `set_oracle` pools, StableSwap-NG pools with an oracle, rebasing or
+  ERC4626 coin, and pools holding rUSDY or stETH. Ethereum and Unichain set it to true, so their
+  output does not change.
+- Add the `base-curve.yaml` manifest for Base, with `dci_enabled=false`.
+
 ## v0.5.0
 
 - Add the `policy` state attribute to Twocrypto pools: the pool's policy contract, or the zero
