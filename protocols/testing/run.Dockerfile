@@ -44,6 +44,7 @@ RUN resolve_base() { \
             ethereum-pancakeswap-v2) echo "ethereum-uniswap-v2" ;; \
             ethereum-sushiswap-v2) echo "ethereum-uniswap-v2" ;; \
             unichain-curve) echo "ethereum-curve" ;; \
+            base-curve) echo "ethereum-curve" ;; \
             *) echo "$1" ;; \
         esac; \
     }; \
@@ -98,6 +99,7 @@ RUN resolve_base() { \
             ethereum-pancakeswap-v2) echo "ethereum-uniswap-v2" ;; \
             ethereum-sushiswap-v2) echo "ethereum-uniswap-v2" ;; \
             unichain-curve) echo "ethereum-curve" ;; \
+            base-curve) echo "ethereum-curve" ;; \
             *) echo "$1" ;; \
         esac; \
     }; \
