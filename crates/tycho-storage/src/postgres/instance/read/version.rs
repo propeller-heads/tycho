@@ -173,7 +173,7 @@ mod tests {
         storage::{BlockIdentifier, BlockOrTimestamp, StorageError, Version, VersionKind},
     };
 
-    use super::{check_current, resolve_version, unique_by_key, ReadAt};
+    use super::{check_current, resolve_version, unique_by_key_nested, ReadAt};
     use crate::postgres::{
         instance::{active::ActiveInstance, InstanceId},
         testing::instance_test_connection,
@@ -297,8 +297,8 @@ mod tests {
     }
 
     #[test]
-    fn test_unique_by_key_collects_rows() {
-        let map = unique_by_key(
+    fn test_unique_by_key_nested_collects_rows() {
+        let map = unique_by_key_nested(
             "protocol_state",
             InstanceId(7),
             ReadAt::Current,
@@ -318,8 +318,11 @@ mod tests {
     #[rstest]
     #[case::current(ReadAt::Current, "the head")]
     #[case::past(ReadAt::Past { ts: day(3), head: day(5) }, "version 2020-01-03 00:00:00")]
-    fn test_unique_by_key_fails_on_a_repeated_key(#[case] read: ReadAt, #[case] version: &str) {
-        let result = unique_by_key(
+    fn test_unique_by_key_nested_fails_on_a_repeated_key(
+        #[case] read: ReadAt,
+        #[case] version: &str,
+    ) {
+        let result = unique_by_key_nested(
             "protocol_state",
             InstanceId(7),
             read,
