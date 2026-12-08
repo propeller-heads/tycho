@@ -1,3 +1,39 @@
+## [0.554.0](https://github.com/propeller-heads/tycho/compare/0.553.1...0.554.0) (2026-12-08)
+
+
+### ⚠ BREAKING CHANGES
+
+* **client:** to the public RPCClient trait: both methods change
+return type, so code that iterated the result must choose between
+into_components() and into_not_paused(). The crate's tests compile
+again in the next commit.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+### Features
+
+* **client:** apply pauses the synchronizer skips while starting ([92acb6a](https://github.com/propeller-heads/tycho/commit/92acb6a4ce819187df209cf25aa9cfe88278dc97))
+* **client:** return paused ids with protocol components ([c40b1fc](https://github.com/propeller-heads/tycho/commit/c40b1fcac20deeee300e9a8393052a355919aaad))
+* **client:** skip paused components when fetching ones to track ([39a7245](https://github.com/propeller-heads/tycho/commit/39a72451b46acc359bce6f96ef9f5a3cda156d3b))
+* **client:** stop and resume tracking on pause and unpause events ([cb27303](https://github.com/propeller-heads/tycho/commit/cb2730311b6df7ec79ee3009df2d10fbb64d0174))
+* **indexer:** put admin pause events on outgoing block messages ([0efba08](https://github.com/propeller-heads/tycho/commit/0efba08e4078a05b4e8ed60f93021c255b46b4f0))
+* **indexer:** read stored component TVL in the extractor gateway ([4677a80](https://github.com/propeller-heads/tycho/commit/4677a80320ae5cab82f40032217b740323228e10))
+* **indexer:** send partial-block pause events to full-block clients ([524be14](https://github.com/propeller-heads/tycho/commit/524be1447c786a43f9c42f247e87ae56287054ba))
+
+
+### Bug Fixes
+
+* **client:** fetch again a component unpaused while its fetch ran ([c181a5a](https://github.com/propeller-heads/tycho/commit/c181a5a6da526a5f0949bc9c02c4021a5b773e0c))
+* **client:** fetch snapshots of components unpaused on a quick restart ([5bb8875](https://github.com/propeller-heads/tycho/commit/5bb88752f70f77c7054edad3b80b2e933862b27a))
+* **client:** keep pauses found while starting across failed attempts ([c870ffc](https://github.com/propeller-heads/tycho/commit/c870ffc8fc86b2131b9f1df07affbc3904639875))
+* **client:** let pause events win over the server's pause answers ([963d878](https://github.com/propeller-heads/tycho/commit/963d878c85dcf3d95278c1f1ce8217d947b6c710))
+* **client:** re-add components unpaused at startup under a TVL filter ([a91f9a5](https://github.com/propeller-heads/tycho/commit/a91f9a50a8f933df70b2c9001edf207773fc3997))
+
+
+### Performance Improvements
+
+* **indexer:** take the pause registry write lock only to drain events ([a173a93](https://github.com/propeller-heads/tycho/commit/a173a93ddb704679a097ba597b36011c10349e19))
+
 ## [0.553.1](https://github.com/propeller-heads/tycho/compare/0.553.0...0.553.1) (2026-12-08)
 
 
