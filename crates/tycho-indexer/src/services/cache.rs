@@ -198,6 +198,12 @@ where
             // Re-insert to update the weight in the cache
             self.cache
                 .insert(request.clone(), value.clone());
+            // A `clear` since the check above may have dropped the entry before this insert
+            // restored it. `clear` bumps the counter before it drops entries, so any `clear`
+            // this check misses still drops the answer.
+            if self.clears.load(Ordering::SeqCst) != clears_before {
+                self.cache.invalidate(&request);
+            }
             trace!("UpdatedPlaceholder")
         } else {
             drop(value_update_guard);
