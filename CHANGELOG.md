@@ -1,3 +1,17 @@
+## [0.555.0](https://github.com/propeller-heads/tycho/compare/0.554.0...0.555.0) (2026-12-08)
+
+
+### Features
+
+* **router-trades:** index arc and elysium trades ([6f48303](https://github.com/propeller-heads/tycho/commit/6f48303cbcc69ca180c0d76b5a1f72840c9ce570))
+* **router-trades:** pin the arc and elysium pricing tokens ([ac862e4](https://github.com/propeller-heads/tycho/commit/ac862e4189b8e20da4940968992676870e86808f))
+
+
+### Bug Fixes
+
+* **client:** stop a full buffer from stalling the connection for 5 s ([8711793](https://github.com/propeller-heads/tycho/commit/871179387d0b47eb9711ee6000d1b8cf37b8e4f1))
+* **router-trades:** name the arc executors missing from executors.sql ([a228f2a](https://github.com/propeller-heads/tycho/commit/a228f2af24c284f94940e8700dc785c195fe037c))
+
 ## [0.554.0](https://github.com/propeller-heads/tycho/compare/0.553.1...0.554.0) (2026-12-08)
 
 
