@@ -47,8 +47,6 @@ fn listing_components(
             .map(|tokens| {
                 ProtocolComponent::new(&pair_id(dollar_store, &tokens[0], &tokens[1]))
                     .with_tokens(tokens)
-                    // The store: the balance lens reads the pair's reserves and queues from it.
-                    .with_attributes(&[("balance_owner", dollar_store)])
                     .as_swap_type(PROTOCOL_TYPE, ImplementationType::Custom)
             })
             .collect::<Vec<_>>();
@@ -134,7 +132,8 @@ mod tests {
             component.id,
             "0x097cc630397efe83d759e75de6f9f996bb350abdd015a099f837a2a69c42d5e4"
         );
-        assert_eq!(component.static_att[0].value, addr(STORE));
+        // The balance owner is a state attribute, set when the pair is created (pair_state.rs).
+        assert!(component.static_att.is_empty());
     }
 
     #[test]

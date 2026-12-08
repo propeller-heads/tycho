@@ -9,7 +9,7 @@ use substreams::{
 use substreams_ethereum::pb::eth::v2::{self as eth};
 use tycho_substreams::prelude::*;
 
-use crate::{chainlink, common::*, pair_state::*, trace};
+use crate::{chainlink::Source, common::*, pair_state::*, trace};
 
 #[substreams::handlers::map]
 fn map_protocol_changes(
@@ -56,8 +56,7 @@ fn map_protocol_changes(
             let builder = changes
                 .entry(tx.index as u64)
                 .or_insert_with(|| TransactionChangesBuilder::new(&Transaction::from(tx)));
-            let component_id = pair_id(dollar_store, &tokens[0], &tokens[1]);
-            emit_pair_changes(builder, &component_id, tokens, before, after);
+            emit_pair_changes(builder, dollar_store, tokens, before, after);
         },
     );
 
@@ -86,11 +85,9 @@ fn triggers(
     let mut aggregators: HashSet<Vec<u8>> = HashSet::new();
     for feed in followed {
         written.insert(feed.clone());
-        if let Some(source) = source_of(feed) {
-            if let Some(address) = chainlink::source_address(&source) {
-                aggregators.insert(address.to_vec());
-                written.insert(address.to_vec());
-            }
+        if let Some(source) = source_of(feed).and_then(|source| Source::decode(&source)) {
+            aggregators.insert(source.address.to_vec());
+            written.insert(source.address.to_vec());
         }
     }
     (written, aggregators)
@@ -199,7 +196,7 @@ mod tests {
     #[test]
     fn test_every_followed_feed_and_its_source_are_triggers() {
         let aggregator = addr(AGGREGATOR);
-        let source = usdc_feed_source();
+        let source = usdc_feed_source().encode();
         let (unread, never_read) = (addr(&"33".repeat(20)), addr(&"44".repeat(20)));
         let followed = [addr(USDG_FEED), unread.clone(), never_read.clone()];
         let (written, aggregators) = triggers(&addr(STORE), &followed, |feed| {

@@ -8,8 +8,8 @@ use substreams::{
 use tycho_substreams::prelude::*;
 
 use crate::{
-    chainlink,
-    common::{feed_key, slot_key},
+    chainlink::Round,
+    common::{feed_key, pair_id, slot_key},
     slots::{self, Word},
 };
 
@@ -17,8 +17,8 @@ use crate::{
 pub(crate) trait State {
     /// The slot's value; zero for a slot never written.
     fn slot(&self, slot: &Word) -> Word;
-    /// The feed's round as `store_feed_rounds` keeps it (`chainlink::ROUND_WORDS` words), if any.
-    fn round(&self, feed: &[u8]) -> Option<Vec<u8>>;
+    /// The feed's round as `store_feed_rounds` keeps it, if any.
+    fn round(&self, feed: &[u8]) -> Option<Round>;
 }
 
 /// The stores' state at one ordinal.
@@ -41,10 +41,10 @@ impl State for StateAt<'_> {
         out
     }
 
-    fn round(&self, feed: &[u8]) -> Option<Vec<u8>> {
+    fn round(&self, feed: &[u8]) -> Option<Round> {
         self.rounds
             .get_at(self.ordinal, feed_key(feed))
-            .filter(|round| round.len() == 32 * chainlink::ROUND_WORDS)
+            .and_then(|round| Round::decode(&round))
     }
 }
 
@@ -68,15 +68,23 @@ pub(crate) fn pair_attributes(
     reviewed_implementations: &[Vec<u8>],
 ) -> BTreeMap<String, Vec<u8>> {
     let mut attrs = BTreeMap::new();
-    let implementation = state.slot(&slots::IMPLEMENTATION)[12..].to_vec();
+    let implementation = slots::ADDRESS
+        .bytes(&state.slot(&slots::IMPLEMENTATION))
+        .to_vec();
     let reviewed = reviewed_implementations.contains(&implementation);
-    let store_paused = slots::field(&state.slot(&slots::PAUSABLE), 0, 1) != 0;
+    let store_paused = slots::PAUSED.get(&state.slot(&slots::PAUSABLE)) != 0;
     attrs.insert("impl_reviewed".to_string(), uint(reviewed as u128));
     attrs.insert("store_paused".to_string(), uint(store_paused as u128));
-    let hub_paused = slots::field(&state.slot(&slots::pool(0)), 1, 1) != 0;
+    let hub_paused = slots::POOL_PAUSED.get(&state.slot(&slots::pool(0))) != 0;
     attrs.insert("hub_paused".to_string(), uint(hub_paused as u128));
-    attrs.insert("peg_tolerance".to_string(), trimmed(&state.slot(&slots::add(&slots::CORE, 5))));
-    attrs.insert("max_staleness".to_string(), trimmed(&state.slot(&slots::add(&slots::CORE, 6))));
+    attrs.insert(
+        "peg_tolerance".to_string(),
+        trimmed(&state.slot(&slots::add(&slots::CORE, slots::CORE_PEG_TOLERANCE))),
+    );
+    attrs.insert(
+        "max_staleness".to_string(),
+        trimmed(&state.slot(&slots::add(&slots::CORE, slots::CORE_MAX_STALENESS))),
+    );
 
     let mut spoke_pool = 0u16;
     let mut both_listed = true;
@@ -86,7 +94,8 @@ pub(crate) fn pair_attributes(
         let p = format!("t{i}_");
         let config_slot = slots::asset_config(token);
         let config = slots::decode_asset_config(&state.slot(&config_slot));
-        let deposit_paused = slots::field(&state.slot(&slots::add(&config_slot, 1)), 0, 1);
+        let deposit_paused = slots::DEPOSIT_PAUSED
+            .get(&state.slot(&slots::add(&config_slot, slots::ASSET_DEPOSIT_PAUSED)));
         spoke_pool = spoke_pool.max(config.pool_id);
         both_listed &= config.listed;
         offers[i] = (config.pool_id, deposit_paused != 0);
@@ -98,14 +107,8 @@ pub(crate) fn pair_attributes(
         attrs.insert(p.clone() + "reserve", trimmed(&reserve));
         attrs.insert(p.clone() + "feed", trimmed(&config.feed));
         if let Some(round) = state.round(&config.feed) {
-            for (name, index) in [
-                ("feed_round_id", 0),
-                ("feed_answer", 1),
-                ("feed_updated_at", 3),
-                ("feed_answered_in_round", 4),
-                ("feed_decimals", 5),
-            ] {
-                attrs.insert(p.clone() + name, trimmed(chainlink::round_word(&round, index)));
+            for (name, word) in round.attributes() {
+                attrs.insert(p.clone() + name, trimmed(word));
             }
         }
     }
@@ -115,15 +118,19 @@ pub(crate) fn pair_attributes(
     if spoke_pool != 0 {
         let base = slots::pool(spoke_pool);
         let slot0 = state.slot(&base);
-        spoke_paused = slots::field(&slot0, 1, 1) != 0;
+        spoke_paused = slots::POOL_PAUSED.get(&slot0) != 0;
         attrs.insert("spoke_paused".to_string(), uint(spoke_paused as u128));
-        let status = slots::field(&state.slot(&slots::add(&base, 5)), 20, 1);
+        let status = slots::POOL_STATUS
+            .get(&state.slot(&slots::add(&base, slots::POOL_RECEIPT_TOKEN_AND_STATUS)));
         spoke_winding_down = status == slots::POOL_STATUS_WINDING_DOWN;
         attrs.insert("spoke_status".to_string(), uint(status));
-        attrs.insert("spoke_dlrs_reserve".to_string(), trimmed(&state.slot(&slots::add(&base, 2))));
+        attrs.insert(
+            "spoke_dlrs_reserve".to_string(),
+            trimmed(&state.slot(&slots::add(&base, slots::POOL_DLRS_RESERVE))),
+        );
         attrs.insert(
             "spoke_min_dlrs_reserve".to_string(),
-            trimmed(&state.slot(&slots::add(&base, 3))),
+            trimmed(&state.slot(&slots::add(&base, slots::POOL_MIN_DLRS_RESERVE))),
         );
     }
 
@@ -153,18 +160,24 @@ pub(crate) fn pair_attributes(
         let base = slots::queue(offer, want, spoke_pool);
         let head = slots::low_u64(&state.slot(&base));
         attrs.insert(format!("{name}_head"), uint(head as u128));
-        attrs.insert(format!("{name}_count"), trimmed(&state.slot(&slots::add(&base, 2))));
-        attrs.insert(format!("{name}_depth"), trimmed(&state.slot(&slots::add(&base, 3))));
+        attrs.insert(
+            format!("{name}_count"),
+            trimmed(&state.slot(&slots::add(&base, slots::QUEUE_POSITION_COUNT))),
+        );
+        attrs.insert(
+            format!("{name}_depth"),
+            trimmed(&state.slot(&slots::add(&base, slots::QUEUE_TOTAL_DEPTH))),
+        );
         let mut current = head;
         for _ in 0..slots::MAX_QUEUE_POSITIONS {
             if current == 0 {
                 break;
             }
             let position = slots::position(current);
-            let next = slots::low_u64(&state.slot(&slots::add(&position, 5)));
+            let next = slots::low_u64(&state.slot(&slots::add(&position, slots::POSITION_NEXT)));
             attrs.insert(
                 format!("pos_{current}_amount"),
-                trimmed(&state.slot(&slots::add(&position, 3))),
+                trimmed(&state.slot(&slots::add(&position, slots::POSITION_OFFER_AMOUNT))),
             );
             attrs.insert(format!("pos_{current}_next"), uint(next as u128));
             current = next;
@@ -247,22 +260,37 @@ pub(crate) fn pair_balances(attrs: &BTreeMap<String, Vec<u8>>) -> [BigInt; 2] {
     })
 }
 
-/// Emits the pair's attribute and balance changes from `before` to `after`. A pair created in the
-/// transaction has no `before`: every attribute is a creation and both balances are emitted, zero
-/// included. An existing pair emits only what changed.
+/// Emits the attribute and balance changes of the store's pair `tokens` from `before` to `after`,
+/// under the pair's component id (`pair_id`). A pair created in the
+/// transaction has no `before`: every attribute is a creation, together with `balance_owner`, and
+/// both balances are emitted, zero included. An existing pair emits only what changed. Tycho's
+/// `paused` goes through `change_component_pause_state`, whenever it starts or stops.
 pub(crate) fn emit_pair_changes(
     builder: &mut TransactionChangesBuilder,
-    component_id: &str,
+    store: &[u8],
     tokens: &[Vec<u8>; 2],
     before: Option<&BTreeMap<String, Vec<u8>>>,
     after: &BTreeMap<String, Vec<u8>>,
 ) {
-    let attributes = attribute_changes(before.unwrap_or(&BTreeMap::new()), after);
-    if !attributes.is_empty() {
-        builder.add_entity_change(&EntityChanges {
-            component_id: component_id.to_string(),
-            attributes,
+    let component_id = pair_id(store, &tokens[0], &tokens[1]);
+    let mut attributes = attribute_changes(before.unwrap_or(&BTreeMap::new()), after);
+    attributes.retain(|attribute| attribute.name != "paused");
+    if before.is_none() {
+        // The store holds every pair's tokens. The indexer reads a component's balance owner from
+        // its state attributes, and the balance lens reads the pair's reserves and queues from it.
+        attributes.push(Attribute {
+            name: "balance_owner".to_string(),
+            value: store.to_vec(),
+            change: ChangeType::Creation.into(),
         });
+    }
+    if !attributes.is_empty() {
+        builder
+            .add_entity_change(&EntityChanges { component_id: component_id.clone(), attributes });
+    }
+    let paused = |attrs: &BTreeMap<String, Vec<u8>>| attrs.contains_key("paused");
+    if paused(after) != before.is_some_and(paused) {
+        builder.change_component_pause_state(&component_id, paused(after));
     }
     let old = before.map(pair_balances);
     let new = pair_balances(after);
@@ -301,8 +329,8 @@ mod tests {
         // but the pause covers it.
         let spoke = |pool: u16| {
             let mut config0 = [0u8; 32];
-            config0[0] = 1; // listed
-            config0[30..32].copy_from_slice(&pool.to_be_bytes());
+            slots::ASSET_LISTED.set(&mut config0, 1);
+            slots::ASSET_POOL_ID.set(&mut config0, pool.into());
             config0
         };
         let mut slots = HashMap::new();
@@ -425,9 +453,9 @@ mod tests {
         // Every recorded round has answeredInRound == roundId, so tell them apart here.
         let usdg_feed = addr(USDG_FEED);
         let mut config0 = [0u8; 32];
-        config0[0] = 1; // listed
-        config0[1..21].copy_from_slice(&usdg_feed);
-        config0[21..29].copy_from_slice(&1u64.to_be_bytes()); // scaling 1
+        slots::ASSET_LISTED.set(&mut config0, 1);
+        slots::ASSET_PRICE_FEED.set_bytes(&mut config0, &usdg_feed);
+        slots::ASSET_SCALING.set(&mut config0, 1);
         let mut slots = HashMap::new();
         slots.insert(slots::asset_config(&addr(USDG)), config0);
         let words: Vec<u8> = [1u64, 2, 3, 4, 5, 6]
@@ -469,13 +497,18 @@ mod tests {
             .map(|a| a.name.clone())
             .sorted()
             .collect();
-        assert_eq!(
-            names,
-            after
-                .keys()
-                .cloned()
-                .collect::<Vec<_>>()
-        );
+        let expected: Vec<_> = after
+            .keys()
+            .cloned()
+            .chain(["balance_owner".to_string()])
+            .sorted()
+            .collect();
+        assert_eq!(names, expected);
+        let owner = attributes
+            .iter()
+            .find(|a| a.name == "balance_owner")
+            .unwrap();
+        assert_eq!(owner.value, addr(STORE));
         assert!(attributes
             .iter()
             .all(|a| a.change == i32::from(ChangeType::Creation)));
@@ -497,5 +530,34 @@ mod tests {
             .map(|a| a.name.as_str())
             .collect();
         assert_eq!(names, vec!["t0_reserve"]);
+    }
+
+    #[test]
+    fn test_a_pause_starting_or_stopping_goes_through_the_pause_state() {
+        let paused = || {
+            let mut pair = usdc_reserve_pair(10);
+            pair.insert("paused".to_string(), vec![1]);
+            pair
+        };
+        let pause_change = |changes: TransactionChanges| {
+            changes.entity_changes[0]
+                .attributes
+                .iter()
+                .find(|a| a.name == "paused")
+                .map(|a| (a.value.clone(), a.change))
+        };
+        let creation = i32::from(ChangeType::Creation);
+        let deletion = i32::from(ChangeType::Deletion);
+        let pausing = emitted(Some(&usdc_reserve_pair(10)), &paused()).unwrap();
+        assert_eq!(pause_change(pausing), Some((vec![1], creation)));
+        let unpausing = emitted(Some(&paused()), &usdc_reserve_pair(10)).unwrap();
+        assert_eq!(pause_change(unpausing), Some((vec![0], deletion)));
+        // Staying paused emits nothing.
+        assert!(emitted(Some(&paused()), &paused()).is_none());
+        // A pair created paused starts paused; one created trading emits no `paused`.
+        let created_paused = emitted(None, &paused()).unwrap();
+        assert_eq!(pause_change(created_paused), Some((vec![1], creation)));
+        let created = emitted(None, &usdc_reserve_pair(10)).unwrap();
+        assert_eq!(pause_change(created), None);
     }
 }

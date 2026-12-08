@@ -29,9 +29,8 @@ tests:
         tokens:
           - "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48" # USDC
           - "0xdc035d45d973e3ec169d2276ddab16f1e407384f" # USDS
-        static_attributes:
-          balance_owner: "0x825e1e13d804816b8ccda405f1a7b7915461ddc4"
         state_attributes:
+          balance_owner: "0x825e1e13d804816b8ccda405f1a7b7915461ddc4"
           impl_reviewed: "0x01"
           store_paused: "0x00"
         creation_tx: "0xad9a76996483ee44b937796f9823d42d3c657412fb3787100dd9703fc59bcda6"
@@ -39,9 +38,8 @@ tests:
         tokens:
           - "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48" # USDC
           - "0xe343167631d89b6ffc58b88d6b7fb0228795491d" # USDG
-        static_attributes:
-          balance_owner: "0x825e1e13d804816b8ccda405f1a7b7915461ddc4"
         state_attributes:
+          balance_owner: "0x825e1e13d804816b8ccda405f1a7b7915461ddc4"
           impl_reviewed: "0x01"
           store_paused: "0x00"
         creation_tx: "0x78d3f8feca8c63400543e766e1007fca50b1a97447d3c54cebe19a4c053f29e7"
@@ -49,9 +47,8 @@ tests:
         tokens:
           - "0xdc035d45d973e3ec169d2276ddab16f1e407384f" # USDS
           - "0xe343167631d89b6ffc58b88d6b7fb0228795491d" # USDG
-        static_attributes:
-          balance_owner: "0x825e1e13d804816b8ccda405f1a7b7915461ddc4"
         state_attributes:
+          balance_owner: "0x825e1e13d804816b8ccda405f1a7b7915461ddc4"
           impl_reviewed: "0x01"
           store_paused: "0x00"
         creation_tx: "0x78d3f8feca8c63400543e766e1007fca50b1a97447d3c54cebe19a4c053f29e7"
@@ -68,9 +65,8 @@ tests:
         tokens:
           - "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48" # USDC
           - "0xdc035d45d973e3ec169d2276ddab16f1e407384f" # USDS
-        static_attributes:
-          balance_owner: "0x825e1e13d804816b8ccda405f1a7b7915461ddc4"
         state_attributes:
+          balance_owner: "0x825e1e13d804816b8ccda405f1a7b7915461ddc4"
           impl_reviewed: "0x01"
           store_paused: "0x00"
         creation_tx: "0xad9a76996483ee44b937796f9823d42d3c657412fb3787100dd9703fc59bcda6"
@@ -78,9 +74,8 @@ tests:
         tokens:
           - "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48" # USDC
           - "0xe343167631d89b6ffc58b88d6b7fb0228795491d" # USDG
-        static_attributes:
-          balance_owner: "0x825e1e13d804816b8ccda405f1a7b7915461ddc4"
         state_attributes:
+          balance_owner: "0x825e1e13d804816b8ccda405f1a7b7915461ddc4"
           impl_reviewed: "0x01"
           store_paused: "0x00"
         creation_tx: "0x78d3f8feca8c63400543e766e1007fca50b1a97447d3c54cebe19a4c053f29e7"
@@ -88,9 +83,8 @@ tests:
         tokens:
           - "0xdc035d45d973e3ec169d2276ddab16f1e407384f" # USDS
           - "0xe343167631d89b6ffc58b88d6b7fb0228795491d" # USDG
-        static_attributes:
-          balance_owner: "0x825e1e13d804816b8ccda405f1a7b7915461ddc4"
         state_attributes:
+          balance_owner: "0x825e1e13d804816b8ccda405f1a7b7915461ddc4"
           impl_reviewed: "0x01"
           store_paused: "0x00"
         creation_tx: "0x78d3f8feca8c63400543e766e1007fca50b1a97447d3c54cebe19a4c053f29e7"
@@ -98,9 +92,8 @@ tests:
         tokens:
           - "0x6c3ea9036406852006290770bedfcaba0e23a0e8" # PYUSD
           - "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48" # USDC
-        static_attributes:
-          balance_owner: "0x825e1e13d804816b8ccda405f1a7b7915461ddc4"
         state_attributes:
+          balance_owner: "0x825e1e13d804816b8ccda405f1a7b7915461ddc4"
           impl_reviewed: "0x01"
           store_paused: "0x00"
         creation_tx: "0x673df61db39c82a491bc2fc65857f1b8f6c8ad1a79bff59248876e3256d21067"
@@ -109,9 +102,8 @@ tests:
         tokens:
           - "0x6c3ea9036406852006290770bedfcaba0e23a0e8" # PYUSD
           - "0xdc035d45d973e3ec169d2276ddab16f1e407384f" # USDS
-        static_attributes:
-          balance_owner: "0x825e1e13d804816b8ccda405f1a7b7915461ddc4"
         state_attributes:
+          balance_owner: "0x825e1e13d804816b8ccda405f1a7b7915461ddc4"
           impl_reviewed: "0x01"
           store_paused: "0x00"
         creation_tx: "0x673df61db39c82a491bc2fc65857f1b8f6c8ad1a79bff59248876e3256d21067"
@@ -127,9 +119,8 @@ tests:
         tokens:
           - "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48" # USDC
           - "0xdc035d45d973e3ec169d2276ddab16f1e407384f" # USDS
-        static_attributes:
-          balance_owner: "0x825e1e13d804816b8ccda405f1a7b7915461ddc4"
         state_attributes:
+          balance_owner: "0x825e1e13d804816b8ccda405f1a7b7915461ddc4"
           t0_deposit_paused: "0x00"
           t1_deposit_paused: "0x01"
         creation_tx: "0xad9a76996483ee44b937796f9823d42d3c657412fb3787100dd9703fc59bcda6"
@@ -138,9 +129,8 @@ tests:
         tokens:
           - "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48" # USDC
           - "0xe343167631d89b6ffc58b88d6b7fb0228795491d" # USDG
-        static_attributes:
-          balance_owner: "0x825e1e13d804816b8ccda405f1a7b7915461ddc4"
         state_attributes:
+          balance_owner: "0x825e1e13d804816b8ccda405f1a7b7915461ddc4"
           t0_deposit_paused: "0x00"
           t1_deposit_paused: "0x00"
         creation_tx: "0x78d3f8feca8c63400543e766e1007fca50b1a97447d3c54cebe19a4c053f29e7"
@@ -148,10 +138,63 @@ tests:
         tokens:
           - "0xdc035d45d973e3ec169d2276ddab16f1e407384f" # USDS
           - "0xe343167631d89b6ffc58b88d6b7fb0228795491d" # USDG
-        static_attributes:
-          balance_owner: "0x825e1e13d804816b8ccda405f1a7b7915461ddc4"
         state_attributes:
+          balance_owner: "0x825e1e13d804816b8ccda405f1a7b7915461ddc4"
           t0_deposit_paused: "0x01"
           t1_deposit_paused: "0x00"
         creation_tx: "0x78d3f8feca8c63400543e766e1007fca50b1a97447d3c54cebe19a4c053f29e7"
         skip_simulation: "USDS deposits are paused (DepositsPausedSet at 26451925) and the hub holds no USDS, so both directions have zero limits; the state attributes assert the pause"
+
+  - name: test_usds_deposits_resume_and_pyusd_trades
+    # USDS deposits resume at 26539420 (DepositsPausedSet(USDS, false)), and the PYUSD spoke is
+    # funded at 26559316-26559321. At 26560000 the USDS pairs assert the unpause and all four PYUSD
+    # directions quote. USDC -> USDG and USDS -> USDG have zero limits: the USDG spoke has no USDG
+    # to pay out to the hub at that block.
+    start_block: 26294489
+    stop_block: 26560000
+    expected_components:
+      - id: "0x48883064a1a16978e8857f235d726998fd83be81c77ef5303f7b5d151b7e0b1a"
+        tokens:
+          - "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48" # USDC
+          - "0xdc035d45d973e3ec169d2276ddab16f1e407384f" # USDS
+        state_attributes:
+          balance_owner: "0x825e1e13d804816b8ccda405f1a7b7915461ddc4"
+          t0_deposit_paused: "0x00"
+          t1_deposit_paused: "0x00"
+        creation_tx: "0xad9a76996483ee44b937796f9823d42d3c657412fb3787100dd9703fc59bcda6"
+      - id: "0x097cc630397efe83d759e75de6f9f996bb350abdd015a099f837a2a69c42d5e4"
+        tokens:
+          - "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48" # USDC
+          - "0xe343167631d89b6ffc58b88d6b7fb0228795491d" # USDG
+        state_attributes:
+          balance_owner: "0x825e1e13d804816b8ccda405f1a7b7915461ddc4"
+          impl_reviewed: "0x01"
+          store_paused: "0x00"
+        creation_tx: "0x78d3f8feca8c63400543e766e1007fca50b1a97447d3c54cebe19a4c053f29e7"
+      - id: "0xc75d44634bc602c1fc11c34a06c53d64b96a06828594d761017663d63cc3f434"
+        tokens:
+          - "0xdc035d45d973e3ec169d2276ddab16f1e407384f" # USDS
+          - "0xe343167631d89b6ffc58b88d6b7fb0228795491d" # USDG
+        state_attributes:
+          balance_owner: "0x825e1e13d804816b8ccda405f1a7b7915461ddc4"
+          t0_deposit_paused: "0x00"
+          t1_deposit_paused: "0x00"
+        creation_tx: "0x78d3f8feca8c63400543e766e1007fca50b1a97447d3c54cebe19a4c053f29e7"
+      - id: "0x1d8c4506cfcdca9070c2a3b8e0b262de203397596719dd91305218a1d49cd82b"
+        tokens:
+          - "0x6c3ea9036406852006290770bedfcaba0e23a0e8" # PYUSD
+          - "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48" # USDC
+        state_attributes:
+          balance_owner: "0x825e1e13d804816b8ccda405f1a7b7915461ddc4"
+          impl_reviewed: "0x01"
+          store_paused: "0x00"
+        creation_tx: "0x673df61db39c82a491bc2fc65857f1b8f6c8ad1a79bff59248876e3256d21067"
+      - id: "0xb81360a6186373010776a09d768cad2e2a3bb3a621f6419b393a4c8882915ee9"
+        tokens:
+          - "0x6c3ea9036406852006290770bedfcaba0e23a0e8" # PYUSD
+          - "0xdc035d45d973e3ec169d2276ddab16f1e407384f" # USDS
+        state_attributes:
+          balance_owner: "0x825e1e13d804816b8ccda405f1a7b7915461ddc4"
+          impl_reviewed: "0x01"
+          store_paused: "0x00"
+        creation_tx: "0x673df61db39c82a491bc2fc65857f1b8f6c8ad1a79bff59248876e3256d21067"

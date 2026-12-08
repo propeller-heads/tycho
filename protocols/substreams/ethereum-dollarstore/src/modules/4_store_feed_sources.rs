@@ -19,10 +19,12 @@ fn store_feed_sources(
     for (feed, ordinal) in
         feed_reads(&block, &config.dollar_store, &followed_feeds(assets.get_last(ASSETS_KEY)))
     {
-        let (source, round) = chainlink::read_feed(&feed).unwrap_or_else(|error| {
-            substreams::log::info!("cannot read feed {}: {error}", hex::encode(&feed));
-            (vec![], vec![])
-        });
+        let (source, round) = chainlink::read_feed(&feed)
+            .map(|(source, round)| (source.encode(), round.encode()))
+            .unwrap_or_else(|error| {
+                substreams::log::info!("cannot read feed {}: {error}", hex::encode(&feed));
+                (vec![], vec![])
+            });
         sources.set(ordinal, feed_key(&feed), &source);
         sources.set(ordinal, feed_read_key(&feed), &round);
     }

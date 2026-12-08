@@ -12,7 +12,9 @@ Assets sit in the hub pool (pool 0) or in spoke pools (one asset each). `getSwap
 
 - id: `keccak256(store ++ token0 ++ token1)` with `token0 < token1`.
 - tokens: the two assets, sorted.
-- static attribute `balance_owner`: the store, whose views the balance lens reads.
+- state attribute `balance_owner`: the store. This package emits it with the pair's other
+  attributes in the transaction that creates the pair. The indexer reads a component's balance
+  owner from it, and the balance lens reads the store's views.
 - created by the `AssetListed` event that first pairs its two assets. An asset listed again (after
   its spoke pool is removed) in another kind of pool creates the pairs that kind adds; its earlier
   pairs stay, paused while they cannot trade, since Tycho cannot delete a component.
@@ -61,8 +63,8 @@ A swap's gas is a fixed amount, plus a further amount for each queued position i
 transfer to the position's owner and the queue writes). The simulation's `SWAP_GAS` and
 `SETTLE_GAS` hold them. `testGasOfSettledPositions` in
 `tycho-execution/contracts/test/protocols/DollarStore.t.sol` measures them as `RoutedSwapMeter`
-describes, against `tycho-simulation/src/evm/protocol/dollarstore/assets/gas.json`, which a Rust
-test ties to the constants.
+describes, against `tycho-execution/contracts/test/assets/dollarstore_gas.json`, which a Rust test
+ties to the constants.
 
 Only a pair that cannot trade at all carries Tycho's `paused` attribute: the store is paused, the
 implementation is not reviewed, or the store's own state refuses both directions. A direction is

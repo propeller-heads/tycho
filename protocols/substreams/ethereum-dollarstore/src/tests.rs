@@ -7,6 +7,7 @@ use substreams_ethereum::pb::eth::v2 as eth;
 use tycho_substreams::prelude::*;
 
 use crate::{
+    chainlink::{Round, Source},
     common::*,
     pair_state::*,
     slots::{self, Word},
@@ -27,13 +28,13 @@ pub(crate) const AGGREGATOR: &str = "54bcc589d9743e521c64233706fc8cb36d275b07";
 /// implementation behind the proxy (`slots.rs`'s module doc).
 pub(crate) const REVIEWED: &str = "921b754eed24a38834ee2addc96fdd60f500b2d9";
 
-/// The USDC / USD feed's source as `store_feed_sources` keeps it: `AGGREGATOR`, phase 4 and 8
-/// decimals.
-pub(crate) fn usdc_feed_source() -> Vec<u8> {
-    let mut source = addr(AGGREGATOR);
-    source.extend_from_slice(&4u64.to_be_bytes());
-    source.extend_from_slice(&slots::uint_word(8));
-    source
+/// The USDC / USD feed's source: `AGGREGATOR`, phase 4 and 8 decimals.
+pub(crate) fn usdc_feed_source() -> Source {
+    Source {
+        address: addr(AGGREGATOR).try_into().unwrap(),
+        phase: 4,
+        decimals: slots::uint_word(8),
+    }
 }
 
 pub(crate) fn addr(s: &str) -> Vec<u8> {
@@ -137,8 +138,13 @@ impl State for Recorded {
             .unwrap_or([0u8; 32])
     }
 
-    fn round(&self, feed: &[u8]) -> Option<Vec<u8>> {
-        self.rounds.get(feed).cloned()
+    /// A recorded round that does not decode is a broken dataset: it panics, naming the feed.
+    fn round(&self, feed: &[u8]) -> Option<Round> {
+        self.rounds.get(feed).map(|round| {
+            Round::decode(round).unwrap_or_else(|| {
+                panic!("the recorded round of feed {} does not decode", hex::encode(feed))
+            })
+        })
     }
 }
 
@@ -463,14 +469,14 @@ fn test_a_pause_that_refuses_both_directions_marks_the_pair_paused() {
     // An unlisted token refuses both directions.
     let usdg_config = slots::asset_config(&addr(USDG));
     let mut unlisted = case.state().slot(&usdg_config);
-    unlisted[0] = 0;
+    slots::ASSET_LISTED.set(&mut unlisted, 0);
     assert!(at(&[(usdg_config, unlisted)], USDC, USDG));
     // Gates that each refuse one direction pause the pair together.
     let mut hub_paused = [0u8; 32];
-    hub_paused[30] = 1; // byte 1: paused
-    let status_slot = slots::add(&slots::pool(1), 5);
+    slots::POOL_PAUSED.set(&mut hub_paused, 1);
+    let status_slot = slots::add(&slots::pool(1), slots::POOL_RECEIPT_TOKEN_AND_STATUS);
     let mut winding_down = case.state().slot(&status_slot);
-    winding_down[11] = 1; // byte 20: status WindingDown
+    slots::POOL_STATUS.set(&mut winding_down, slots::POOL_STATUS_WINDING_DOWN);
     let hub = (slots::pool(0), hub_paused);
     let spoke = (status_slot, winding_down);
     // The hub's pause refuses USDC -> USDG, the spoke winding down USDG -> USDC.
@@ -479,8 +485,14 @@ fn test_a_pause_that_refuses_both_directions_marks_the_pair_paused() {
     assert!(at(&[hub, spoke], USDC, USDG));
     // Deposits of both tokens paused.
     let deposits_paused = slots::uint_word(1);
-    let usdc_deposits = (slots::add(&slots::asset_config(&addr(USDC)), 1), deposits_paused);
-    let usds_deposits = (slots::add(&slots::asset_config(&addr(USDS)), 1), deposits_paused);
+    let usdc_deposits = (
+        slots::add(&slots::asset_config(&addr(USDC)), slots::ASSET_DEPOSIT_PAUSED),
+        deposits_paused,
+    );
+    let usds_deposits = (
+        slots::add(&slots::asset_config(&addr(USDS)), slots::ASSET_DEPOSIT_PAUSED),
+        deposits_paused,
+    );
     assert!(!at(&[usdc_deposits], USDC, USDS));
     assert!(at(&[usdc_deposits, usds_deposits], USDC, USDS));
 }
@@ -530,6 +542,6 @@ pub(crate) fn emitted(
 ) -> Option<TransactionChanges> {
     let mut builder =
         TransactionChangesBuilder::new(&Transaction { hash: vec![1; 32], ..Default::default() });
-    emit_pair_changes(&mut builder, "pair", &[addr(USDC), addr(USDS)], before, after);
+    emit_pair_changes(&mut builder, &addr(STORE), &[addr(USDC), addr(USDS)], before, after);
     builder.build()
 }

@@ -3,7 +3,10 @@ use std::collections::HashSet;
 use substreams::store::{StoreGet, StoreGetArray, StoreGetRaw, StoreNew, StoreSet, StoreSetRaw};
 use substreams_ethereum::pb::eth::v2 as eth;
 
-use crate::{chainlink, common::*};
+use crate::{
+    chainlink::{self, Source},
+    common::*,
+};
 
 /// Each followed feed's latest round, keyed by `feed_key`; empty when it cannot be read. This
 /// module builds it from its source's `AnswerUpdated` events. It reads it with `eth_call` where a
@@ -23,11 +26,10 @@ fn store_feed_rounds(
     let config = config(&params).expect("invalid params");
     let followed = followed_feeds(assets.get_last(ASSETS_KEY));
     let mut reads = feed_reads(&block, &config.dollar_store, &followed);
-    let watched: Vec<(Vec<u8>, Vec<u8>)> = followed
+    let watched: Vec<(Vec<u8>, Source)> = followed
         .into_iter()
         .filter_map(|feed| {
-            let source = sources.get_last(feed_key(&feed))?;
-            chainlink::source_address(&source)?;
+            let source = Source::decode(&sources.get_last(feed_key(&feed))?)?;
             Some((feed, source))
         })
         .collect();
@@ -50,7 +52,7 @@ fn store_feed_rounds(
                 .expect("store_feed_sources keeps the round of every feed it reads");
         }
         chainlink::read_feed(feed)
-            .map(|(_, round)| round)
+            .map(|(_, round)| round.encode())
             .unwrap_or_else(|error| {
                 substreams::log::info!("cannot read feed {}: {error}", hex::encode(feed));
                 vec![]
@@ -59,7 +61,7 @@ fn store_feed_rounds(
     for log in block.logs() {
         for (feed, source) in &watched {
             if let Some(round) = chainlink::round_from_event(source, log.log) {
-                sets.push((log.ordinal(), feed.clone(), round));
+                sets.push((log.ordinal(), feed.clone(), round.encode()));
             }
         }
     }
