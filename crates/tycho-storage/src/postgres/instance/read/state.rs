@@ -308,6 +308,7 @@ mod tests {
         db_fixtures,
         instance::{
             gateway::PostgresGatewayNew,
+            read::testing::{before_retention, recent},
             schema::tycho::{extraction_state, protocol_state},
             InstanceId,
         },
@@ -511,15 +512,170 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_balances_before_head_are_unsupported() {
+    async fn test_balances_before_retention_are_unsupported() {
         let mut conn = instance_test_connection().await;
         let s = setup(&mut conn).await;
         component_with_balance(&mut conn, s.curve, "a", "0x01").await;
-        db_fixtures::set_instance_head(&mut conn, s.curve, day(2)).await;
+        db_fixtures::set_instance_head(&mut conn, s.curve, recent(5)).await;
 
-        let result = balances(&s.gateway, &mut conn, "vm:curve", Some(&at(day(1)))).await;
+        let result =
+            balances(&s.gateway, &mut conn, "vm:curve", Some(&at(before_retention(recent(5)))))
+                .await;
 
-        assert!(matches!(result, Err(StorageError::Unsupported(_))), "{result:?}");
+        let Err(StorageError::Unsupported(msg)) = result else {
+            panic!("expected Unsupported, got {result:?}");
+        };
+        assert!(msg.contains("retention"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn test_balances_at_a_past_version_read_history() {
+        let mut conn = instance_test_connection().await;
+        let s = setup(&mut conn).await;
+        let a = db_fixtures::insert_instance_component(&mut conn, s.curve, "a", &[b("0x01")]).await;
+        db_fixtures::insert_instance_component_balance_version(
+            &mut conn,
+            s.curve,
+            a,
+            b("0x01"),
+            b("0x10"),
+            recent(1),
+            Some(recent(3)),
+        )
+        .await;
+        db_fixtures::insert_instance_component_balance_version(
+            &mut conn,
+            s.curve,
+            a,
+            b("0x01"),
+            b("0x20"),
+            recent(3),
+            None,
+        )
+        .await;
+        component_with_balance(&mut conn, s.curve, "c", "0x30").await;
+        db_fixtures::set_instance_head(&mut conn, s.curve, recent(5)).await;
+
+        for (ts, expected) in [(recent(2), "0x10"), (recent(4), "0x20")] {
+            let result = balances(&s.gateway, &mut conn, "vm:curve", Some(&at(ts)))
+                .await
+                .unwrap();
+
+            assert_eq!(result["a"].len(), 1, "{ts}");
+            assert_eq!(result["a"][&b("0x01")].balance, b(expected), "{ts}");
+            assert_eq!(result["c"][&b("0x01")].balance, b("0x30"), "{ts}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_balances_at_a_past_version_skip_deleted_balances() {
+        let mut conn = instance_test_connection().await;
+        let s = setup(&mut conn).await;
+        let a = db_fixtures::insert_instance_component(&mut conn, s.curve, "a", &[b("0x01")]).await;
+        db_fixtures::insert_instance_component_balance_version(
+            &mut conn,
+            s.curve,
+            a,
+            b("0x01"),
+            b("0x10"),
+            recent(1),
+            Some(recent(3)),
+        )
+        .await;
+        db_fixtures::set_instance_head(&mut conn, s.curve, recent(5)).await;
+
+        let before = balances(&s.gateway, &mut conn, "vm:curve", Some(&at(recent(2))))
+            .await
+            .unwrap();
+        let deleted = balances(&s.gateway, &mut conn, "vm:curve", Some(&at(recent(3))))
+            .await
+            .unwrap();
+
+        assert_eq!(before["a"][&b("0x01")].balance, b("0x10"));
+        assert!(deleted.is_empty(), "{deleted:?}");
+    }
+
+    /// Inserts a version of the balance of token 0x01 in `component` of "vm:curve".
+    async fn balance_version(
+        conn: &mut AsyncPgConnection,
+        s: &Setup,
+        component: i64,
+        balance: &str,
+        valid_from: NaiveDateTime,
+        valid_to: Option<NaiveDateTime>,
+    ) {
+        db_fixtures::insert_instance_component_balance_version(
+            conn,
+            s.curve,
+            component,
+            b("0x01"),
+            b(balance),
+            valid_from,
+            valid_to,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_balances_at_a_past_version_with_ids() {
+        let mut conn = instance_test_connection().await;
+        let s = setup(&mut conn).await;
+        let a = db_fixtures::insert_instance_component(&mut conn, s.curve, "a", &[b("0x01")]).await;
+        let c = db_fixtures::insert_instance_component(&mut conn, s.curve, "c", &[b("0x01")]).await;
+        balance_version(&mut conn, &s, a, "0x10", recent(1), Some(recent(3))).await;
+        balance_version(&mut conn, &s, c, "0x20", recent(1), Some(recent(3))).await;
+        db_fixtures::set_instance_head(&mut conn, s.curve, recent(5)).await;
+
+        let result = s
+            .gateway
+            .get_component_balances(
+                &Chain::Ethereum,
+                "vm:curve",
+                Some(&["a"]),
+                Some(&at(recent(2))),
+                &mut conn,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(result.keys().collect::<Vec<_>>(), vec!["a"]);
+        assert_eq!(result["a"][&b("0x01")].balance, b("0x10"));
+    }
+
+    #[tokio::test]
+    async fn test_balances_at_a_past_version_see_the_last_update_of_a_block() {
+        let mut conn = instance_test_connection().await;
+        let s = setup(&mut conn).await;
+        let a = db_fixtures::insert_instance_component(&mut conn, s.curve, "a", &[b("0x01")]).await;
+        balance_version(&mut conn, &s, a, "0x10", recent(1), Some(recent(2))).await;
+        balance_version(&mut conn, &s, a, "0x20", recent(2), Some(recent(2))).await;
+        balance_version(&mut conn, &s, a, "0x30", recent(2), None).await;
+        db_fixtures::set_instance_head(&mut conn, s.curve, recent(5)).await;
+
+        for (ts, expected) in [(recent(2), "0x30"), (recent(1), "0x10")] {
+            let result = balances(&s.gateway, &mut conn, "vm:curve", Some(&at(ts)))
+                .await
+                .unwrap();
+
+            assert_eq!(result["a"].len(), 1, "{ts}");
+            assert_eq!(result["a"][&b("0x01")].balance, b(expected), "{ts}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_balances_before_head_read_a_row_replaced_at_the_head() {
+        let mut conn = instance_test_connection().await;
+        let s = setup(&mut conn).await;
+        let a = db_fixtures::insert_instance_component(&mut conn, s.curve, "a", &[b("0x01")]).await;
+        balance_version(&mut conn, &s, a, "0x10", recent(1), Some(recent(5))).await;
+        balance_version(&mut conn, &s, a, "0x20", recent(5), None).await;
+        db_fixtures::set_instance_head(&mut conn, s.curve, recent(5)).await;
+
+        let result = balances(&s.gateway, &mut conn, "vm:curve", Some(&at(recent(4))))
+            .await
+            .unwrap();
+
+        assert_eq!(result["a"][&b("0x01")].balance, b("0x10"));
     }
 
     async fn states(
