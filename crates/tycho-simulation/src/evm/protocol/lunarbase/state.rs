@@ -23,7 +23,9 @@ use crate::{evm::protocol::u256_num::biguint_to_uint, utils::decimals_exponent};
 
 pub type Address = [u8; 20];
 // Pool-call estimate for routing, not a transaction gas limit.
-const DEFAULT_GAS: u64 = 100_000;
+// Measured on Base mainnet, the executor call uses about 145k gas at the median
+// and 170k at p90.
+const DEFAULT_GAS: u64 = 150_000;
 
 /// Native simulation of the linear anchor and immediate punishment mechanism.
 ///

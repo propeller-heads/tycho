@@ -407,7 +407,8 @@ impl FreshnessTracker {
                     quotes_0_to_1,
                     quotes_1_to_0,
                     config.gas_cost.clone(),
-                );
+                )
+                .with_block_number(timing.block);
                 if let Some(until) = timing.quotable_until {
                     state = state.with_quotable_until(until);
                 }
@@ -1216,6 +1217,21 @@ mod tests {
     }
 
     #[test]
+    fn every_state_carries_its_message_block() {
+        let clock = Clock::new();
+        let mut tracker = tracker();
+        for (block, seconds) in [(100, 0), (101, 12)] {
+            let update = tracker
+                .on_price_level_message(
+                    message_at(block, seconds, wbtc_usdc_books()),
+                    clock.at(seconds),
+                )
+                .expect("update expected");
+            assert_eq!(state_of(&update).block_number(), Some(block));
+        }
+    }
+
+    #[test]
     fn block_regression_is_rejected() {
         let clock = Clock::new();
         let mut tracker = tracker();
@@ -1711,6 +1727,7 @@ mod tests {
             .on_price_level_message(message_at(100, 25, wbtc_usdc_books()), clock.at(25))
             .expect("update expected");
         assert_eq!(update.block_number, 100);
+        assert_eq!(state_of(&update).block_number(), Some(100));
         assert!(update
             .new_pairs
             .contains_key(&expected_id()));
@@ -2301,7 +2318,7 @@ mod tests {
                 address: canonical_pamm_address(&config.address),
                 ..config
             })
-            .chain([recorded_fermiswap()])
+            .chain([recorded_fermiswap(), recorded_elzorro()])
             .collect();
         FreshnessTracker::new(TrackerSettings { tokens: captured_tokens(), ..settings(known) })
     }
@@ -2395,10 +2412,9 @@ mod tests {
         ];
         without.sort();
         assert_eq!(ids_with_overrides(&update, false), without);
-        assert_eq!(
-            state_at(&update, &pair_id(GOLIATH, WETH, USDC)).simulation_overrides(),
-            Some(&test_overrides())
-        );
+        let goliath = state_at(&update, &pair_id(GOLIATH, WETH, USDC));
+        assert_eq!(goliath.simulation_overrides(), Some(&test_overrides()));
+        assert_eq!(goliath.block_number(), Some(CAPTURED_BLOCK));
         let metric = state_at(&update, &pair_id(METRIC, WETH, USDC))
             .simulation_overrides()
             .expect("Metric's WETH/USDC overrides");

@@ -64,6 +64,12 @@ services:
   sink-robinhood:
     <<: *sink
     environment: { <<: *sink-env, CHAIN: robinhood, SPKG: /opt/router-trades/spkg/robinhood.spkg }
+  sink-arc:
+    <<: *sink
+    environment: { <<: *sink-env, CHAIN: arc, SPKG: /opt/router-trades/spkg/arc.spkg }
+  sink-elysium:
+    <<: *sink
+    environment: { <<: *sink-env, CHAIN: elysium, SPKG: /opt/router-trades/spkg/elysium.spkg }
 
   pricer:
     <<: *sink

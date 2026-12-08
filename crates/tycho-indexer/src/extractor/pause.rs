@@ -15,19 +15,16 @@ use tokio::{
 };
 use tracing::{info, warn};
 use tycho_common::{
-    models::{protocol::ComponentPause, Chain, ComponentId, ProtocolSystem},
+    models::{
+        blockchain::BlockAggregatedChanges,
+        protocol::{ComponentPause, PauseEvent},
+        Chain, ComponentId, ProtocolSystem,
+    },
     storage::{ComponentPauseGateway, StorageError},
 };
 
 /// How often [`PauseRefresher`] re-reads the pause table.
 const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
-
-/// A component's admin pause starting or ending.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum PauseEvent {
-    Pause(ComponentId),
-    Unpause(ComponentId),
-}
 
 /// The admin pauses this process knows of: the paused components of each protocol system, and
 /// the pause events not yet sent to clients.
@@ -77,12 +74,32 @@ impl PauseRegistry {
             .is_some_and(|pauses| pauses.paused.contains(id))
     }
 
+    /// Whether protocol `system` has queued events.
+    pub fn has_pending_events(&self, system: &str) -> bool {
+        self.systems
+            .get(system)
+            .is_some_and(|pauses| !pauses.pending.is_empty())
+    }
+
     /// Removes and returns the queued events of protocol `system`, oldest first.
     pub fn drain_events(&mut self, system: &str) -> Vec<PauseEvent> {
         self.systems
             .get_mut(system)
             .map(|pauses| pauses.pending.drain(..).collect())
             .unwrap_or_default()
+    }
+
+    /// Puts drained `events` of protocol `system` back at the front of its queue, ahead of any
+    /// queued since, for events that never reached clients.
+    pub fn requeue_events(&mut self, system: &str, events: Vec<PauseEvent>) {
+        let pending = &mut self
+            .systems
+            .entry(system.to_string())
+            .or_default()
+            .pending;
+        for event in events.into_iter().rev() {
+            pending.push_front(event);
+        }
     }
 
     /// Replaces the paused set of every system with `now_paused`. For each extracted system,
@@ -140,6 +157,76 @@ impl SystemPauses {
         }
         self.paused = now_paused;
         true
+    }
+}
+
+#[cfg(test)]
+impl PauseRegistry {
+    /// Pauses or unpauses a component of protocol `system` as a refresh would, queuing the event.
+    pub(crate) fn apply_for_test(&mut self, system: &str, event: PauseEvent) {
+        let pauses = self
+            .systems
+            .entry(system.to_string())
+            .or_default();
+        let mut now_paused = pauses.paused.clone();
+        match event {
+            PauseEvent::Pause(id) => now_paused.insert(id),
+            PauseEvent::Unpause(id) => now_paused.remove(&id),
+        };
+        pauses.replace_paused(now_paused, true);
+    }
+}
+
+/// The pause events sent on partial messages since the last full message, with the TVL each
+/// unpaused component was sent with.
+///
+/// Clients that subscribe to full blocks receive no partial messages, so these events go out again
+/// on the next full message.
+#[derive(Debug, Default)]
+pub(crate) struct PartialPauseEvents {
+    paused: HashSet<ComponentId>,
+    unpaused: HashSet<ComponentId>,
+    unpaused_tvl: HashMap<ComponentId, f64>,
+}
+
+impl PartialPauseEvents {
+    /// Records the pause events of partial message `msg`.
+    pub(crate) fn record(&mut self, msg: &BlockAggregatedChanges) {
+        for id in &msg.paused_components {
+            PauseEvent::Pause(id.clone()).apply(&mut self.paused, &mut self.unpaused);
+        }
+        for id in &msg.unpaused_components {
+            PauseEvent::Unpause(id.clone()).apply(&mut self.paused, &mut self.unpaused);
+            if let Some(tvl) = msg.component_tvl.get(id) {
+                self.unpaused_tvl
+                    .insert(id.clone(), *tvl);
+            }
+        }
+    }
+
+    /// Adds the recorded events to full message `msg` and forgets them. The events of `msg` are
+    /// newer, so they win over the recorded ones, and so does a TVL that `msg` carries.
+    pub(crate) fn add_to(&mut self, msg: &mut BlockAggregatedChanges) {
+        let Self { mut paused, mut unpaused, unpaused_tvl } = std::mem::take(self);
+        for id in msg.paused_components.drain() {
+            PauseEvent::Pause(id).apply(&mut paused, &mut unpaused);
+        }
+        for id in msg.unpaused_components.drain() {
+            PauseEvent::Unpause(id).apply(&mut paused, &mut unpaused);
+        }
+        for (id, tvl) in unpaused_tvl {
+            if unpaused.contains(&id) {
+                msg.component_tvl
+                    .entry(id)
+                    .or_insert(tvl);
+            }
+        }
+        msg.paused_components = paused;
+        msg.unpaused_components = unpaused;
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.paused.is_empty() && self.unpaused.is_empty()
     }
 }
 
@@ -429,5 +516,37 @@ mod tests {
 
         assert_eq!(first, vec![PauseEvent::Pause("a".to_string())]);
         assert!(second.is_empty());
+    }
+
+    #[test]
+    fn test_has_pending_events() {
+        let mut registry = PauseRegistry::default();
+        assert!(!registry.has_pending_events(EXTRACTED));
+
+        registry.apply_for_test(EXTRACTED, PauseEvent::Pause("a".to_string()));
+        assert!(registry.has_pending_events(EXTRACTED));
+
+        registry.drain_events(EXTRACTED);
+        assert!(!registry.has_pending_events(EXTRACTED));
+    }
+
+    #[test]
+    fn test_requeue_events() {
+        let mut registry = PauseRegistry::default();
+        registry.apply_for_test(EXTRACTED, PauseEvent::Pause("a".to_string()));
+        registry.apply_for_test(EXTRACTED, PauseEvent::Pause("b".to_string()));
+        let drained = registry.drain_events(EXTRACTED);
+        registry.apply_for_test(EXTRACTED, PauseEvent::Pause("c".to_string()));
+
+        registry.requeue_events(EXTRACTED, drained);
+
+        assert_eq!(
+            registry.drain_events(EXTRACTED),
+            vec![
+                PauseEvent::Pause("a".to_string()),
+                PauseEvent::Pause("b".to_string()),
+                PauseEvent::Pause("c".to_string())
+            ]
+        );
     }
 }

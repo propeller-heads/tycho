@@ -291,6 +291,30 @@ pub struct ComponentPause {
     pub paused_at: NaiveDateTime,
 }
 
+/// A component's admin pause starting or ending.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum PauseEvent {
+    Pause(ComponentId),
+    Unpause(ComponentId),
+}
+
+impl PauseEvent {
+    /// Records this event in a message's sets of paused and unpaused components. It replaces any
+    /// earlier event for the same component, so the component ends up in exactly one set.
+    pub fn apply(self, paused: &mut HashSet<ComponentId>, unpaused: &mut HashSet<ComponentId>) {
+        match self {
+            PauseEvent::Pause(id) => {
+                unpaused.remove(&id);
+                paused.insert(id);
+            }
+            PauseEvent::Unpause(id) => {
+                paused.remove(&id);
+                unpaused.insert(id);
+            }
+        }
+    }
+}
+
 /// Token quality range filter
 ///
 /// The quality range is considered inclusive and used as a filter, will be applied as such.
