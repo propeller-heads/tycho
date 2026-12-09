@@ -28,7 +28,6 @@ mod create;
 pub mod gateway;
 pub mod origins;
 pub mod orm;
-#[cfg_attr(not(test), expect(dead_code, reason = "no public gateway calls it until cut-over"))]
 mod read;
 pub mod schema;
 pub mod write;

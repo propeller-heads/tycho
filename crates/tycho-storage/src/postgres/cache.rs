@@ -1072,7 +1072,11 @@ impl ProtocolGateway for CachedGateway {
         tokens: &[Address],
         min_balance: Option<f64>,
     ) -> Result<HashMap<Address, TokenOwner>, StorageError> {
-        Err(old_gateway_off("get_token_owners"))
+        self.read(|gw, conn| {
+            gw.get_token_owners(chain, tokens, min_balance, conn)
+                .scope_boxed()
+        })
+        .await
     }
 
     #[instrument(skip_all)]
@@ -1147,7 +1151,11 @@ impl ProtocolGateway for CachedGateway {
         traded_n_days_ago: Option<NaiveDateTime>,
         pagination_params: Option<&PaginationParams>,
     ) -> Result<WithTotal<Vec<Token>>, StorageError> {
-        Err(old_gateway_off("get_tokens"))
+        self.read(|gw, conn| {
+            gw.get_tokens(chain, address, quality, traded_n_days_ago, pagination_params, conn)
+                .scope_boxed()
+        })
+        .await
     }
 
     #[instrument(skip_all)]
@@ -1224,7 +1232,11 @@ impl ProtocolGateway for CachedGateway {
 
     #[instrument(skip_all)]
     async fn get_token_prices(&self, chain: &Chain) -> Result<HashMap<Bytes, f64>, StorageError> {
-        Err(old_gateway_off("get_token_prices"))
+        self.read(|gw, conn| {
+            gw.get_token_prices(chain, conn)
+                .scope_boxed()
+        })
+        .await
     }
 
     /// TODO: add to transaction instead
