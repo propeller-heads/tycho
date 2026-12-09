@@ -7,7 +7,7 @@ import {IUniswapV3StaticQuoter} from "@interfaces/IUniswapV3StaticQuoter.sol";
 import {TestUtils} from "../TestUtils.sol";
 import {TransferManager} from "../../src/TransferManager.sol";
 import {FallbackRouterAssertions, FallbackSwaps} from "./Fallback.t.sol";
-import {IBaibaiFees} from "./Baibai.t.sol";
+import {IBaibaiRouterV2, IPropVault} from "./Baibai.t.sol";
 import {
     FallbackExecutor__InvalidDataLength
 } from "../../src/executors/FallbackExecutor.sol";
@@ -60,9 +60,9 @@ contract MockPartialBaibaiEntrypoint {
 /// @notice Runs the router as `deploy-fallback-router.js` deploys it on Base, against BaiBai's
 /// entrypoint with the chain's WETH/USDC Uniswap V3 pool as fallback.
 contract BaibaiFallbackRouterTest is FallbackRouterAssertions, TestUtils {
-    /// After the Entrypoint upgrade at 53492231, the block `BaibaiTest` forks.
-    uint256 constant FORK_BLOCK = 53_545_000;
-    address constant CUSTODIAN = 0xAaC48FEB93c5C97E0fb3c7C57E1633922A4ACDa3;
+    /// Post BaiBai v2.2 cutover, the block `BaibaiTest` forks.
+    uint256 constant FORK_BLOCK = 64_740_000;
+    address constant MAJORS_VAULT = 0x96386042B06da6886a0d815c56Dc52f5500c3F5c;
     address constant BASE_USDC_WETH_USV3 =
         0xd0b53D9277642d899DF5C87A3966A349A798F224;
     uint256 constant WETH_IN = 0.01 ether;
@@ -107,14 +107,15 @@ contract BaibaiFallbackRouterTest is FallbackRouterAssertions, TestUtils {
                 _direction(sellBase);
             uint256 quoted = _baibaiQuote(tokenIn, amountIn);
             assertGt(quoted, 0);
-            uint256 custodyBefore = IERC20(tokenIn).balanceOf(CUSTODIAN);
+            uint256 custodyBefore = IERC20(tokenIn).balanceOf(MAJORS_VAULT);
 
             vm.recordLogs();
             _swap(sellBase, FallbackSwaps.uniswapV3(address(0xdead)));
 
             assertEq(IERC20(tokenOut).balanceOf(BOB), quoted);
             assertEq(
-                IERC20(tokenIn).balanceOf(CUSTODIAN) - custodyBefore, amountIn
+                IERC20(tokenIn).balanceOf(MAJORS_VAULT) - custodyBefore,
+                amountIn
             );
             _assertNoFallbackSwap(address(router), vm.getRecordedLogs());
             _assertRouterDrained(address(router), tokenIn, tokenOut);
@@ -138,11 +139,11 @@ contract BaibaiFallbackRouterTest is FallbackRouterAssertions, TestUtils {
         _assertRouterDrained(address(router), BASE_WETH, BASE_USDC);
     }
 
-    /// A 10% taker fee for the router puts BaiBai's quote below the fallback's.
+    /// A 10% caller surcharge for the router puts BaiBai's quote below the fallback's.
     function testFallsBackWhenBaibaiQuotesLower() public {
-        vm.prank(IBaibaiFees(BAIBAI_ENTRYPOINT).owner());
-        IBaibaiFees(BAIBAI_ENTRYPOINT)
-            .setTakerFee(address(router), BASE_WETH, 1000);
+        vm.prank(IPropVault(MAJORS_VAULT).owner());
+        IPropVault(MAJORS_VAULT)
+            .setCallerSurcharge(address(router), BASE_WETH, 100_000);
         bytes memory v3 = FallbackSwaps.uniswapV3(BASE_USDC_WETH_USV3);
         uint256 v3Out = _quoteFallback(true, v3);
         assertLt(_baibaiQuote(BASE_WETH, WETH_IN), v3Out);
@@ -162,9 +163,9 @@ contract BaibaiFallbackRouterTest is FallbackRouterAssertions, TestUtils {
         _assertRouterDrained(address(router), BASE_WETH, BASE_USDC);
     }
 
-    /// A day later the curve is stale: `quoteFor` reverts, so BaiBai quotes zero.
+    /// Past `maxAgeBlocks` the quote expires: `quoteFor` returns zero, so the fallback runs.
     function testStaleCurveFallsBack() public {
-        vm.warp(block.timestamp + 1 days);
+        vm.roll(block.number + 100);
         bytes memory v3 = FallbackSwaps.uniswapV3(BASE_USDC_WETH_USV3);
         uint256 v3Out = _quoteFallback(true, v3);
 
@@ -279,7 +280,7 @@ contract BaibaiFallbackRouterTest is FallbackRouterAssertions, TestUtils {
 
         vm.expectCall(
             BAIBAI_ENTRYPOINT,
-            abi.encodeWithSelector(IBaibaiFees.quoteFor.selector),
+            abi.encodeWithSelector(IBaibaiRouterV2.quoteFor.selector),
             0
         );
         // Only BaiBai's part is under test: whatever the fallback does with these tokens.
@@ -395,7 +396,7 @@ contract BaibaiFallbackRouterTest is FallbackRouterAssertions, TestUtils {
         view
         returns (uint256 amountOut)
     {
-        (amountOut,) = IBaibaiFees(BAIBAI_ENTRYPOINT)
+        (amountOut,) = IBaibaiRouterV2(BAIBAI_ENTRYPOINT)
             .quoteFor(BASE_WETH, tokenIn, amountIn, address(router));
     }
 

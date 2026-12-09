@@ -4736,13 +4736,27 @@ fn test_single_encoding_strategy_baibai_buy_base() {
 
 #[test]
 fn test_sequential_encoding_strategy_baibai() {
-    // WETH -> (BaiBai WETH pair) -> USDC -> (BaiBai cbBTC pair) -> cbBTC
+    // cbBTC -> (Aerodrome Slipstreams cbBTC/USDC) -> USDC -> (BaiBai WETH/USDC) -> WETH
+    let slipstreams_cbbtc_usdc_pool = ProtocolComponent {
+        id: String::from("0x4e962BB3889Bf030368F56810A9c96B83CB3E778"),
+        protocol_system: String::from("aerodrome_slipstreams"),
+        static_attributes: HashMap::from([(
+            "tick_spacing".to_string(),
+            Bytes::from(BigInt::from(100).to_signed_bytes_be()),
+        )]),
+        ..Default::default()
+    };
     write_route_on_base(
         "test_sequential_encoding_strategy_baibai",
-        10_000_000_000_000_000,
+        100_000,
         vec![
-            baibai_swap(weth_on_base(), weth_on_base(), usdc_on_base()),
-            baibai_swap(cbbtc_on_base(), usdc_on_base(), cbbtc_on_base()),
+            Swap::new(
+                slipstreams_cbbtc_usdc_pool,
+                default_token(cbbtc_on_base()),
+                default_token(usdc_on_base()),
+                BigUint::ZERO,
+            ),
+            baibai_swap(weth_on_base(), usdc_on_base(), weth_on_base()),
         ],
     );
 }

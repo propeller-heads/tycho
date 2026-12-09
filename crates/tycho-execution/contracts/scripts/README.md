@@ -39,6 +39,23 @@ reach it, because a single `apiKey` sends every chain to the Etherscan v2 API.
 If verification reports that Blockscout has not indexed the contract, re-run the deploy script
 later. Re-running skips a deployment that already exists.
 
+Every deploy script also verifies on [Sourcify](https://sourcify.dev) (no API key), because some
+integrators route only through contracts Sourcify holds, including the fallback routers an executor
+calls. It submits the contract's Hardhat build-info with the creation transaction, which gives an
+exact match. A re-run that skips the deployment has no creation transaction to send: Sourcify then
+looks for it, and without it matches the runtime bytecode only. To upgrade such a match, pass the
+creation transaction from a Hardhat console:
+
+```
+npx hardhat console --network NETWORK
+> const {verifyOnSourcify} = require("./scripts/utils")
+> await verifyOnSourcify({
+    address: "<address>",
+    contractFqn: "src/X.sol:X",
+    creationTxHash: "<tx-hash>",
+  })
+```
+
 ## Deploy Tycho Router
 
 ### Deploy FeeCalculator

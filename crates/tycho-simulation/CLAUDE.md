@@ -165,15 +165,19 @@ for any protocol indexed by Tycho.
 - **`pamm/`**: book feeds for pAMMs — venues priced off-chain but executed directly against
   the pool, no binding quote (Metric, BaiBai, ElFomoFi and Hanji; their states do not implement
   `IndicativelyPriced`, and each client is held by the feed alone rather than by every state).
-  Metric polls the venue's API; BaiBai reads its on-chain curve over JSON-RPC (one batch per
-  poll: a Multicall3 call, and each proxy's implementation slot, checked against the
-  implementation it is pinned to) and prices it with the contract's arithmetic, at the fee the
-  entrypoint reports for the taker, read every poll: Tycho's Base router unless
-  `BaibaiFeedBuilder::taker` sets another. BaiBai has no venue API, so instead of the
-  per-provider `client.rs`/`source.rs`/`models.rs` split it has `reader.rs` (the batch read and
-  its decoding), `math.rs` (the CurveBook's arithmetic) and `feed.rs` (the feed, its builder and
-  the book assembly), beside `state.rs`; its tests run on `test_support.rs` (the recordings and a
-  fake node) and `testdata/` (the recordings and `record_fixture.py`, which makes them).
+  Metric polls the venue's API; BaiBai reads its v2.2 `PropVault` state over JSON-RPC (one
+  steady-state batch per poll: a Multicall3 call verifying `BaibaiRouterV2` / `PropVaultFactory`
+  wiring and routes plus each vault's `getPairState` and `callerSurchargePips`, beside
+  `BaibaiEntrypoint`'s EIP-1967 implementation slot checked against its pin and each
+  `(vault, base)`'s `_pairs[base]` slot-4 status byte checked for `_CUSTOM_PRICER`) and prices
+  swaps at `read.block_number + 1` with `KinkedCurvePricer` v1's exact arithmetic (failing closed
+  per pair on custom/unknown pricers, reverting vault getters, or unapproved vaults), for Tycho's
+  Base router unless `BaibaiFeedBuilder::taker` sets another. BaiBai has no
+  venue API, so instead of the per-provider `client.rs`/`source.rs`/`models.rs` split it has
+  `reader.rs` (the batch read and its decoding), `math.rs` (`PropVaultMath` / `KinkedCurvePricer`
+  arithmetic) and `feed.rs` (the feed, its builder and the book assembly), beside `state.rs`; its
+  tests run on `test_support.rs` (the recordings and a fake node) and `testdata/` (the recordings
+  and `record_fixture.py`, which makes them).
   ElFomoFi (Base, BSC, Robinhood) reads every book from one helper view per poll (`eth_call`
   of `getAllOrderbooks()` at latest, the node's chain id checked once) and keeps the per-provider
   split: `client.rs` (the RPC calls, the URL kept out of `Debug` and errors), `models.rs` (the
@@ -196,7 +200,8 @@ for any protocol indexed by Tycho.
   fill so a later swap on the same direction continues it (the caller merges swaps on one
   direction into one; the other direction is refused), and refuses to quote
   once its message is one slot old (`quotable_until`, monotonic, never serialized, ignored by
-  `eq`; `without_quote_guard` on the builder turns it off for slow quoters). A message carries one
+  `eq`; `without_quote_guard` on the builder turns it off for slow quoters), and carries the
+  block its message targets (`block_number()`, serialized, compared by `eq`). A message carries one
   flat `books` list — one book per venue and pair, priced in human units as float
   `price`/`cumVolume` levels, with both assets named by address in `token1Address`/`token2Address`
   — so `convert.rs` derives the integer quotes the states serve: `resolve_book_tokens` looks the

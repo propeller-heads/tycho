@@ -24,11 +24,12 @@ permissions:
 
 jobs:
   # Detects whether any Foundry-relevant paths changed in the PR, or in the
-  # merge queue group (diffed against the group's base on main).
+  # merge queue group (diffed against the group's base on main), and whether
+  # this workflow already passed on the group's PR for the same file tree.
   # On a PR or merge queue group, the matching skip-* jobs run in place of the
-  # real CI jobs only when this outputs foundry == 'false', producing green
-  # checks so branch protection rules that require "Foundry CI / <job-name>"
-  # are satisfied. An empty output (detection failed) runs the real jobs.
+  # real CI jobs only when this outputs foundry == 'false' or pr-run-passed ==
+  # 'true', producing green checks so branch protection rules that require
+  # "Foundry CI / <job-name>" are satisfied. An empty output (detection failed) runs the real jobs.
   # Outside a PR (push/workflow_dispatch) the real jobs always run.
   changes:
     name: Detect Foundry changes
@@ -36,8 +37,13 @@ jobs:
     # continue-on-error so non-PR triggers (push, workflow_dispatch) don't block
     # dependent jobs if changed-files has no base ref to compare against.
     continue-on-error: true
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
     outputs:
       foundry: ${{ steps.filter.outputs.any_changed }}
+      pr-run-passed: ${{ steps.pr-run.outputs.passed }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
         with:
@@ -60,10 +66,19 @@ jobs:
             mise.lock
             .github/workflows/ci-foundry.yaml
 
+      # A failed lookup leaves the output empty, which runs the real jobs.
+      - uses: ./.github/actions/pr-run-passed
+        id: pr-run
+        if: github.event_name == 'merge_group'
+        continue-on-error: true
+        with:
+          workflow: ci-foundry.yaml
+          pr-event: pull_request_target
+
   forge-test:
     name: Forge build, fmt, test (${{ matrix.project.path }})
     needs: [ changes ]
-    if: needs.changes.outputs.foundry != 'false' || !(github.event_name == 'pull_request_target' || github.event_name == 'merge_group')
+    if: (needs.changes.outputs.foundry != 'false' && needs.changes.outputs.pr-run-passed != 'true') || !(github.event_name == 'pull_request_target' || github.event_name == 'merge_group')
     runs-on: ubuntu-latest
     timeout-minutes: 30
     # forge test runs fork-controlled Solidity (and can shell out via ffi) with
@@ -132,31 +147,31 @@ jobs:
   forge-test-skip-execution:
     name: Forge build, fmt, test (crates/tycho-execution/contracts)
     needs: [ changes ]
-    if: needs.changes.outputs.foundry == 'false' && (github.event_name == 'pull_request_target' || github.event_name == 'merge_group')
+    if: (needs.changes.outputs.foundry == 'false' || needs.changes.outputs.pr-run-passed == 'true') && (github.event_name == 'pull_request_target' || github.event_name == 'merge_group')
     runs-on: ubuntu-latest
     steps:
-      - run: echo "No Foundry changes detected, skipping forge-test"
+      - run: echo "No Foundry changes, or the PR run passed on this tree; skipping forge-test"
 
   forge-test-skip-adapter:
     name: Forge build, fmt, test (protocols/adapter-integration/evm)
     needs: [ changes ]
-    if: needs.changes.outputs.foundry == 'false' && (github.event_name == 'pull_request_target' || github.event_name == 'merge_group')
+    if: (needs.changes.outputs.foundry == 'false' || needs.changes.outputs.pr-run-passed == 'true') && (github.event_name == 'pull_request_target' || github.event_name == 'merge_group')
     runs-on: ubuntu-latest
     steps:
-      - run: echo "No Foundry changes detected, skipping forge-test"
+      - run: echo "No Foundry changes, or the PR run passed on this tree; skipping forge-test"
 
   forge-test-skip-token-proxy:
     name: Forge build, fmt, test (crates/tycho-simulation/token-proxy-contracts)
     needs: [ changes ]
-    if: needs.changes.outputs.foundry == 'false' && (github.event_name == 'pull_request_target' || github.event_name == 'merge_group')
+    if: (needs.changes.outputs.foundry == 'false' || needs.changes.outputs.pr-run-passed == 'true') && (github.event_name == 'pull_request_target' || github.event_name == 'merge_group')
     runs-on: ubuntu-latest
     steps:
-      - run: echo "No Foundry changes detected, skipping forge-test"
+      - run: echo "No Foundry changes, or the PR run passed on this tree; skipping forge-test"
 
   slither:
     name: Slither static analysis
     needs: [ changes ]
-    if: needs.changes.outputs.foundry != 'false' || !(github.event_name == 'pull_request_target' || github.event_name == 'merge_group')
+    if: (needs.changes.outputs.foundry != 'false' && needs.changes.outputs.pr-run-passed != 'true') || !(github.event_name == 'pull_request_target' || github.event_name == 'merge_group')
     runs-on: ubuntu-latest
     timeout-minutes: 20
     # No secrets here, but it compiles fork code; gate for consistency.
@@ -188,7 +203,7 @@ jobs:
   slither-skip:
     name: Slither static analysis
     needs: [ changes ]
-    if: needs.changes.outputs.foundry == 'false' && (github.event_name == 'pull_request_target' || github.event_name == 'merge_group')
+    if: (needs.changes.outputs.foundry == 'false' || needs.changes.outputs.pr-run-passed == 'true') && (github.event_name == 'pull_request_target' || github.event_name == 'merge_group')
     runs-on: ubuntu-latest
     steps:
-      - run: echo "No Foundry changes detected, skipping Slither"
+      - run: echo "No Foundry changes, or the PR run passed on this tree; skipping Slither"

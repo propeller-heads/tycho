@@ -247,6 +247,12 @@
         "0x6F3BE0FE10bF732dC7A9640a427489e5D72765b1"
       ]
     },
+    "fallback:pamm:elfomofi": {
+      "contract": "ElfomofiFallbackExecutor",
+      "args": [
+        "0x3a2C3C20b47C6e0189CcfB0e711455a9b4154436"
+      ]
+    },
     "fallback:rfq:bebop": {
       "contract": "BebopFallbackExecutor",
       "args": [
@@ -475,6 +481,12 @@
         "0x550CFe1292d0D9c0d28f232b3F42Edb4439B1D09"
       ]
     },
+    "fallback:pamm:elfomofi": {
+      "contract": "ElfomofiFallbackExecutor",
+      "args": [
+        "0x38d71cfdE0844A17f44888276a5b5c4adE485D89"
+      ]
+    },
     "fallback:rfq:metric": {
       "contract": "MetricFallbackExecutor",
       "args": [
@@ -598,6 +610,12 @@
       "contract": "EkuboV3RobinhoodExecutor",
       "args": [
         "0x550CFe1292d0D9c0d28f232b3F42Edb4439B1D09"
+      ]
+    },
+    "fallback:pamm:elfomofi": {
+      "contract": "ElfomofiFallbackExecutor",
+      "args": [
+        "0x6FDbf0E0A36B94E182861741F56205c907976cb4"
       ]
     },
     "fallback:rfq:metric": {

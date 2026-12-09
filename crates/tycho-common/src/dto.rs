@@ -26,8 +26,8 @@ use uuid::Uuid;
 
 use crate::{
     models::{
-        self, chain_config::ChainConfigError, Address, Balance, Code, ComponentId, StoreKey,
-        StoreVal,
+        self, chain_config::ChainConfigError, protocol::PauseEvent, Address, Balance, Code,
+        ComponentId, StoreKey, StoreVal,
     },
     serde_primitives::{
         hex_bytes, hex_bytes_option, hex_hashmap_key, hex_hashmap_key_value, hex_hashmap_value,
@@ -464,14 +464,12 @@ impl BlockAggregatedChanges {
             .extend(other.new_protocol_components);
         self.deleted_protocol_components
             .extend(other.deleted_protocol_components);
-        // A later pause or unpause of the same component overrides the earlier one.
         for id in other.paused_components {
-            self.unpaused_components.remove(&id);
-            self.paused_components.insert(id);
+            PauseEvent::Pause(id).apply(&mut self.paused_components, &mut self.unpaused_components);
         }
         for id in other.unpaused_components {
-            self.paused_components.remove(&id);
-            self.unpaused_components.insert(id);
+            PauseEvent::Unpause(id)
+                .apply(&mut self.paused_components, &mut self.unpaused_components);
         }
         self.revert = other.revert;
         self.block = other.block;
