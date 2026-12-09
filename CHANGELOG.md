@@ -1,3 +1,10 @@
+## [0.556.0](https://github.com/propeller-heads/tycho/compare/0.555.1...0.556.0) (2026-12-09)
+
+
+### Features
+
+* **execution:** register the deployed ElFomoFi executors ([29c09a4](https://github.com/propeller-heads/tycho/commit/29c09a4fb2606fb697ccccc775131db00e12dfe3))
+
 ## [0.555.1](https://github.com/propeller-heads/tycho/compare/0.555.0...0.555.1) (2026-12-08)
 
 
