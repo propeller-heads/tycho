@@ -2938,6 +2938,50 @@ mod test_serial_db {
     }
 
     #[test_log::test(tokio::test)]
+    async fn test_get_component_pauses_returns_the_open_pauses() {
+        run_against_db(|connection_pool| async move {
+            let s = setup_read_gateway(&connection_pool).await;
+            let mut conn = connection_pool
+                .get()
+                .await
+                .expect("Failed to get a connection from the pool");
+            let system_id =
+                db_fixtures::insert_protocol_system(&mut conn, "ambient".to_owned()).await;
+            let paused_at = chrono::DateTime::from_timestamp(1_000, 0)
+                .expect("a valid timestamp")
+                .naive_utc();
+            for (component_id, unpaused_at) in [("open", None), ("closed", Some(paused_at))] {
+                diesel::insert_into(schema::component_pause::table)
+                    .values((
+                        schema::component_pause::chain_id.eq(s.chain_id),
+                        schema::component_pause::protocol_system_id.eq(system_id),
+                        schema::component_pause::component_id.eq(component_id),
+                        schema::component_pause::reason.eq("a reason"),
+                        schema::component_pause::actor.eq("operator"),
+                        schema::component_pause::paused_at.eq(paused_at),
+                        schema::component_pause::unpaused_at.eq(unpaused_at),
+                    ))
+                    .execute(&mut conn)
+                    .await
+                    .expect("inserting a pause row failed");
+            }
+            drop(conn);
+
+            let pauses = s
+                .gateway
+                .get_component_pauses(&Chain::Ethereum)
+                .await
+                .expect("reading the component pauses failed");
+
+            assert_eq!(pauses.len(), 1);
+            assert_eq!(pauses[0].protocol_system, "ambient");
+            assert_eq!(pauses[0].record.component_id, "open");
+            assert_eq!(pauses[0].paused_at, paused_at);
+        })
+        .await;
+    }
+
+    #[test_log::test(tokio::test)]
     async fn test_get_component_tvls_reads_the_active_instance() {
         run_against_db(|connection_pool| async move {
             let s = setup_read_gateway(&connection_pool).await;
