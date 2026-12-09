@@ -1207,18 +1207,23 @@ where
         let (page_offset, page_limit) = page_window(&pagination_params)?;
 
         // For consistency, we pre-apply pagination to the component ids to ensure it's
-        // predetermined which components will appear on which page.
-        let mut paginated_component_ids: Option<Vec<String>> = None;
-        if let Some(component_ids) = request.component_ids {
-            paginated_component_ids = Some(
-                component_ids
-                    .iter()
-                    .skip(page_offset)
-                    .take(page_limit)
-                    .cloned()
-                    .collect(),
-            );
-        }
+        // predetermined which components will appear on which page. The gateway then gets no
+        // pagination, because it would apply the offset to the paginated ids again.
+        let (paginated_component_ids, gateway_pagination, ids_total) = match request.component_ids {
+            Some(component_ids) => (
+                Some(
+                    component_ids
+                        .iter()
+                        .skip(page_offset)
+                        .take(page_limit)
+                        .cloned()
+                        .collect(),
+                ),
+                None,
+                Some(count_to_i64(component_ids.len())),
+            ),
+            None => (None, Some(&pagination_params), None),
+        };
 
         let filter = EntryPointFilter {
             protocol_system: request.protocol_system,
@@ -1227,7 +1232,7 @@ where
 
         let traced_entry_points = self
             .db_gateway
-            .get_traced_entry_points_by_component(filter, Some(&pagination_params))
+            .get_traced_entry_points_by_component(filter, gateway_pagination)
             .await
             .map_err(|err| {
                 error!(error = %err, "Error while getting traced entry points.");
@@ -1258,8 +1263,8 @@ where
             pagination: PaginationResponse::new(
                 request.pagination.page,
                 request.pagination.page_size,
-                traced_entry_points
-                    .total
+                ids_total
+                    .or(traced_entry_points.total)
                     .unwrap_or_default(),
             ),
         })
