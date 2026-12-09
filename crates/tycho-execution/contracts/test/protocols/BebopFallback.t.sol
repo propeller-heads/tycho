@@ -22,6 +22,12 @@ import {
     BebopFallbackRouter__InvalidSelector,
     BebopFallbackRouter__InvalidTarget
 } from "../../src/fallback/BebopFallbackRouter.sol";
+import {WBTC_ADDR, WETH_ADDR} from "../Constants.sol";
+import {BEBOP_ROUTER, BEBOP_SETTLEMENT} from "../deployments/Bebop.sol";
+import {FLUIDV1_LIQUIDITY} from "../deployments/FluidV1.sol";
+import {WETH_WBTC_POOL} from "../deployments/UniswapV2.sol";
+import {ETHEREUM_STATIC_QUOTER} from "../deployments/TychoFallbackRouter.sol";
+import {ETHEREUM_POOL_MANAGER} from "../deployments/UniswapV4.sol";
 
 /// @dev Uses `BebopExecutorTest.testSingleOrder`'s signed order, whose taker is `TAKER`.
 contract BebopFallbackRouterTest is FallbackRouterAssertions, TestUtils {
@@ -41,9 +47,9 @@ contract BebopFallbackRouterTest is FallbackRouterAssertions, TestUtils {
     function setUp() public {
         vm.createSelectFork(vm.rpcUrl("mainnet"), FORK_BLOCK);
         router = new BebopFallbackRouter(
-            IPoolManager(POOL_MANAGER),
+            IPoolManager(ETHEREUM_POOL_MANAGER),
             FLUIDV1_LIQUIDITY,
-            IUniswapV3StaticQuoter(UNISWAP_V3_STATIC_QUOTER),
+            IUniswapV3StaticQuoter(ETHEREUM_STATIC_QUOTER),
             BEBOP_SETTLEMENT,
             BEBOP_ROUTER
         );
@@ -153,9 +159,9 @@ contract BebopFallbackRouterTest is FallbackRouterAssertions, TestUtils {
     function testConstructorRejectsZeroAddress() public {
         vm.expectRevert(BebopFallbackRouter__AddressZero.selector);
         new BebopFallbackRouter(
-            IPoolManager(POOL_MANAGER),
+            IPoolManager(ETHEREUM_POOL_MANAGER),
             FLUIDV1_LIQUIDITY,
-            IUniswapV3StaticQuoter(UNISWAP_V3_STATIC_QUOTER),
+            IUniswapV3StaticQuoter(ETHEREUM_STATIC_QUOTER),
             BEBOP_SETTLEMENT,
             address(0)
         );

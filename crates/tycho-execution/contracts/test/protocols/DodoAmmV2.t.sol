@@ -12,7 +12,17 @@ import {
 import {Test} from "forge-std/Test.sol";
 import {TestUtils} from "../TestUtils.sol";
 import {TychoRouterTestSetup} from "../TychoRouterTestSetup.sol";
-import {BaseConstants} from "../Constants.sol";
+import {
+    ALICE,
+    BASE_USDC,
+    BASE_WETH,
+    CLIENT_FEE_RECEIVER_PK
+} from "../Constants.sol";
+import {
+    DODO_FACTORY,
+    DODO_INIT_CODE_HASH,
+    DodoAmmV2Deployment
+} from "../deployments/DodoAmmV2.sol";
 import {
     ClientFeeParams,
     TychoRouter__NegativeSlippage
@@ -44,13 +54,7 @@ interface IDodoAmmV2Pair {
 }
 
 /// @dev Base addresses and the fork block shared by the executor and router tests.
-abstract contract DodoAmmV2Base is BaseConstants {
-    address constant DODO_FACTORY = 0x1909B6842964030aF3897bdf8ba760bD91439463;
-    /// keccak256 of the pair creation code embedded in the factory's runtime code; every pair's
-    /// address on Base matches CREATE2 with it (UniswapV2Factory.sol:29-33, commit 54887d9f).
-    bytes32 constant DODO_INIT_CODE_HASH =
-        0x2ebf1082215ab683deab4ee8ff50d42205db2059829b641717ab3f61f18d481a;
-
+abstract contract DodoAmmV2Base {
     address constant ZBTC = 0xA4Ec5895bdcD4b48A86839AAF0A263125eAb997d;
     address constant POLYMARKET = 0xC8C247C166a25972EC0F6f8c1Ea04a2141073B07;
 
@@ -427,22 +431,11 @@ contract DodoAmmV2ExecutorTest is TestUtils, DodoAmmV2SwapCheck {
 
 /// @dev Router tests: calldata from the Rust encoder (tests/protocol_integration_tests.rs) runs
 ///      through TychoRouterV3, the Dispatcher and the executor on a Base fork.
-contract DodoAmmV2RouterTest is TychoRouterTestSetup, DodoAmmV2Base {
-    /// @dev Where the executor is placed: derived from its name, so deployments the shared
-    ///      setup adds do not move it, and the Rust-encoded calldata
-    ///      (config/test_executor_addresses.json) keeps addressing it.
-    address constant DODO_EXECUTOR =
-        address(uint160(uint256(keccak256("tycho.test.DodoAmmV2Executor"))));
-
-    function setUp() public override {
-        super.setUp();
-        deployExecutorAt(
-            "DodoAmmV2Executor.sol:DodoAmmV2Executor",
-            abi.encode(DODO_FACTORY, DODO_INIT_CODE_HASH),
-            DODO_EXECUTOR
-        );
-    }
-
+contract DodoAmmV2RouterTest is
+    TychoRouterTestSetup,
+    DodoAmmV2Deployment,
+    DodoAmmV2Base
+{
     function getChain() public pure override returns (string memory) {
         return "base";
     }
@@ -554,7 +547,7 @@ contract DodoAmmV2RouterTest is TychoRouterTestSetup, DodoAmmV2Base {
         uint256 expected = _quote(PAIR_FEE_5, ZBTC, amountIn, 5);
         uint256 clientFeeAmount = expected / 100;
         bytes memory swapData = encodeSingleSwap(
-            DODO_EXECUTOR,
+            _dodoAmmV2Executor,
             abi.encodePacked(PAIR_FEE_5, ZBTC, POLYMARKET, uint16(5))
         );
         ClientFeeParams memory clientFee = makeClientFeeParams(
@@ -598,7 +591,7 @@ contract DodoAmmV2RouterTest is TychoRouterTestSetup, DodoAmmV2Base {
         vm.startPrank(ALICE);
         IERC20(ZBTC).approve(tychoRouterAddr, amountIn);
         bytes memory swap = encodeSingleSwap(
-            DODO_EXECUTOR,
+            _dodoAmmV2Executor,
             abi.encodePacked(PAIR_FEE_5, ZBTC, POLYMARKET, uint16(5))
         );
         vm.expectRevert(
@@ -638,7 +631,7 @@ contract DodoAmmV2RouterTest is TychoRouterTestSetup, DodoAmmV2Base {
             ALICE,
             noClientFee(),
             encodeSingleSwap(
-                DODO_EXECUTOR,
+                _dodoAmmV2Executor,
                 abi.encodePacked(PAIR_FEE_5, ZBTC, POLYMARKET, uint16(4))
             )
         );
@@ -653,7 +646,7 @@ contract DodoAmmV2RouterTest is TychoRouterTestSetup, DodoAmmV2Base {
             ALICE,
             noClientFee(),
             encodeSingleSwap(
-                DODO_EXECUTOR,
+                _dodoAmmV2Executor,
                 abi.encodePacked(
                     UNISWAP_V2_WETH_USDC, BASE_WETH, BASE_USDC, uint16(30)
                 )

@@ -1,163 +1,29 @@
 require('dotenv').config();
 const {ethers} = require("hardhat");
 const hre = require("hardhat");
-const {verifyOnExplorer} = require("./utils");
+const {verifyOnExplorer, verifyOnSourcify} = require("./utils");
 
 // Constructor args for each executor live in the shared config.
 // See config/executor_deployments.json.
 const executorDeployments = require("../../config/executor_deployments.json");
 
-// Which protocols to deploy per network. Comment out the protocols you
-// don't want to deploy.
-const deploy_protocols = {
-    "ethereum": [
-        "aero_basic",
-        "uniswap_v2",
-        "ring_swap_v2",
-        "pancakeswap_v2",
-        "uniswap_v3",
-        "uniswap_v4",
-        "vm:balancer_v2",
-        "ekubo_v2",
-        "vm:curve",
-        "vm:maverick_v2",
-        "vm:balancer_v3",
-        "rfq:bebop",
-        "rfq:hashflow",
-        "fluid_v1",
-        "erc4626",
-        "rocketpool",
-        "ekubo_v3",
-        "native_wrapper",
-        "rfq:liquorice",
-        "vm:fermiswap",
-        "vm:liquidityparty",
-        "vm:bopamm",
-        "rfq:metric",
-        "pricelevelstream",
-        "rfq:native",
-        "rfq:euclid",
-        "sky",
-        "lido_v4",
-        "etherfi",
-        "dodo_amm_v2",
-        "fallback",
-        "fallback:rfq:metric",
-        "fallback:rfq:bebop",
-        "fallback:rfq:hashflow",
-        "fallback:rfq:native",
-        "fallback:rfq:liquorice",
-        "subsidy",
-    ],
-    "base": [
-        "aero_basic",
-        "uniswap_v2",
-        "uniswap_v3",
-        "uniswap_v4",
-        "ekubo_v3",
-        "rfq:bebop",
-        "aerodrome_slipstreams",
-        "aerodrome_v1",
-        "native_wrapper",
-        "lunarbase",
-        "dodo_amm_v2",
-        "biconomy",
-        "pamm:baibai",
-        "pamm:hanji",
-        "pamm:kipseli",
-        "rfq:metric",
-        "rfq:native",
-        "fallback",
-        "fallback:rfq:metric",
-        "fallback:rfq:bebop",
-        "fallback:rfq:native",
-        "fallback:pamm:baibai",
-        "pancakeswap_infinity_cl",
-        "subsidy",
-    ],
-    "unichain": [
-        "uniswap_v2",
-        "uniswap_v3",
-        "uniswap_v4",
-        "vm:curve",
-        "velodrome_slipstreams",
-        "native_wrapper",
-    ],
-    "arbitrum": [
-        "aero_basic",
-        "uniswap_v2",
-        "uniswap_v3",
-        "uniswap_v4",
-        "native_wrapper",
-        "dodo_amm_v2",
-        "rfq:metric",
-        "rfq:native",
-        "fallback:rfq:metric",
-        "fallback:rfq:native",
-    ],
-    "polygon": [
-        "uniswap_v2",
-        "uniswap_v3",
-        "uniswap_v4",
-        "native_wrapper",
-        "dodo_amm_v2",
-        "rfq:metric",
-        "fallback:rfq:metric"
-    ],
-    "bsc": [
-        "ring_swap_v2",
-        "uniswap_v2",
-        "pancakeswap_v2",
-        "uniswap_v3",
-        "uniswap_v4",
-        "ekubo_v3",
-        "native_wrapper",
-        "pancakeswap_infinity_cl",
-        "rfq:metric",
-        "rfq:native",
-        "fallback:rfq:metric",
-        "fallback:rfq:native",
-        "lunarbase",
-        "dodo_amm_v2",
-        "pamm:kipseli",
-        "subsidy",
-    ],
-    "plasma": [
-        "uniswap_v3",
-        "fluid_v1",
-        "vm:curve",
-        "native_wrapper",
-    ],
-    "robinhood": [
-        "aero_basic",
-        "uniswap_v2",
-        "uniswap_v3",
-        "uniswap_v4",
-        "ekubo_v3",
-        "pancakeswap_infinity_cl",
-        "native_wrapper",
-        "rfq:metric",
-        "rfq:native",
-        "fallback:rfq:metric",
-        "fallback:rfq:native",
-        "pamm:kipseli",
-    ],
-    "arc": [
-        "aero_basic",
-        "uniswap_v2",
-        "uniswap_v3",
-        "uniswap_v4",
-    ],
-    "elysium": [
-        "aero_basic",
-        "uniswap_v2",
-        "uniswap_v3",
-        "uniswap_v4",
-        "native_wrapper",
-        "rfq:metric",
-        "fallback:rfq:metric",
-    ],
-};
+// The protocols to deploy on the network: every one configured for it in
+// executor_deployments.json, or only those EXECUTORS lists, comma-separated, e.g.
+// EXECUTORS=uniswap_v2,rfq:bebop
+function protocolsToDeploy(network, networkDeployments) {
+    const configured = Object.keys(networkDeployments);
+    if (process.env.EXECUTORS === undefined) {
+        return configured;
+    }
+    const requested = process.env.EXECUTORS.split(",");
+    const unknown = requested.filter(name => !configured.includes(name));
+    if (unknown.length > 0) {
+        throw new Error(
+            `EXECUTORS names ${unknown.join(", ")} are not configured for network '${network}' in executor_deployments.json`
+        );
+    }
+    return requested;
+}
 
 async function main() {
     const network = hre.network.name;
@@ -172,25 +38,17 @@ async function main() {
     const create2FactoryAddress = "0x4e59b44847b379578588920cA78FbF26c0B4956C";
     console.log(`Using CREATE2 factory at: ${create2FactoryAddress}`);
 
-    const protocols = deploy_protocols[network];
-    if (!protocols) {
-        throw new Error(`No deploy protocols configured for network: ${network}`);
-    }
     const networkDeployments = executorDeployments[network];
     if (!networkDeployments) {
         throw new Error(`No executor deployments configured for network '${network}' in executor_deployments.json`);
     }
+    const protocols = protocolsToDeploy(network, networkDeployments);
+    console.log(`Deploying ${protocols.length} executors: ${protocols.join(", ")}`);
 
     for (const protocol of protocols) {
-        const deployment = networkDeployments[protocol];
-        if (!deployment) {
-            throw new Error(
-                `No deployment config for protocol '${protocol}' on network '${network}' in executor_deployments.json`
-            );
-        }
-        const {contract: contractName, args} = deployment;
+        const {contract: contractName, args} = networkDeployments[protocol];
         const Executor = await ethers.getContractFactory(contractName);
-        // The Blockscout verification path needs the fully qualified name.
+        // The ETHERSCAN_API_NETWORKS verification path needs the fully qualified name.
         const {sourceName} = await hre.artifacts.readArtifact(contractName);
 
         // Get bytecode with constructor arguments
@@ -212,6 +70,7 @@ async function main() {
         // when verification has to be retried.
         const deployed =
             (await ethers.provider.getCode(computedAddress)) !== "0x";
+        let creationTxHash;
         if (deployed) {
             console.log(`${contractName} already deployed, skipping deployment`);
         } else {
@@ -228,6 +87,7 @@ async function main() {
                 gasLimit: gasEstimate.mul(120).div(100),
             });
             await tx.wait();
+            creationTxHash = tx.hash;
             console.log(`${contractName} deployed to: ${computedAddress}`);
         }
 
@@ -259,6 +119,16 @@ async function main() {
         } catch (error) {
             console.error(`Error during blockchain explorer verification:`, error);
         }
+
+        try {
+            await verifyOnSourcify({
+                address: computedAddress,
+                contractFqn: `${sourceName}:${contractName}`,
+                creationTxHash,
+            });
+        } catch (error) {
+            console.error("Error during Sourcify verification:", error);
+        }
     }
 }
 
@@ -270,5 +140,3 @@ if (require.main === module) {
             process.exit(1);
         });
 }
-
-module.exports = {deploy_protocols, executorDeployments};

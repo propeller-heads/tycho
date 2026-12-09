@@ -57,7 +57,7 @@ For each `function test...` in these files, record:
 - `"test"`: the function name
 - `"file"`: the filename (not the full path)
 - `"router_function"`: the TychoRouter entry-point called — one of `singleSwap`, `singleSwapPermit2`, `singleSwapUsingVault`, `sequentialSwap`, `sequentialSwapPermit2`, `sequentialSwapUsingVault`, `splitSwap`, `splitSwapPermit2`, `splitSwapUsingVault`, `exposedSplitSwap`, `exposedSequentialSwap`
-- `"protocols"`: sorted, deduplicated list of protocol names used — infer from executor variable names (`usv2Executor` → `UniswapV2`, `usv3Executor` → `UniswapV3`, `usv4Executor` → `UniswapV4`, `balancerv2Executor` → `BalancerV2`, `balancerv3Executor` → `BalancerV3`, `curveExecutor` → `Curve`, `ekuboExecutor` → `Ekubo`, `rocketpoolExecutor` → `Rocketpool`, `bebopExecutor` → `Bebop`, `erc4626Executor` → `ERC4626`, `wethExecutor` → `WETH`) or from calldata file names loaded via `loadCallDataFromFile`
+- `"protocols"`: sorted, deduplicated list of protocol names used — infer from the `_<name>Executor` immutables used in the test body, each from a `<Name>Deployment` the test contract inherits (`contracts/test/deployments/<Name>.sol`), whose protocol is `<Name>`, or from calldata file names loaded via `loadCallDataFromFile`
 - `"skipped"`: `true` if the test uses `vm.skip(true)` (omit otherwise)
 
 Exclude:

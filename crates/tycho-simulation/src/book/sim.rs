@@ -19,7 +19,7 @@ use crate::{
 };
 
 /// The direction of a swap relative to a pair's `base`/`quote` orientation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SwapDirection {
     /// Sell base, receive quote.
     BaseToQuote,

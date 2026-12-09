@@ -6895,7 +6895,7 @@ dependencies = [
 
 [[package]]
 name = "protocol-testing"
-version = "0.550.0"
+version = "0.557.1"
 dependencies = [
  "alloy",
  "clap",
@@ -8302,10 +8302,11 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.149"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "83fc039473c5595ace860d8c4fafa220ff474b3fc6bfdb4293327f1a37e94d86"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
+ "foldhash 0.2.0",
  "indexmap 2.11.0",
  "itoa",
  "memchr",
@@ -9829,7 +9830,7 @@ checksum = "86a801b3cea342a06d468c8710662aa29e5e05e4f5c0d62f00bbb7f2ad7941c2"
 
 [[package]]
 name = "tycho"
-version = "0.550.0"
+version = "0.557.1"
 dependencies = [
  "tokio",
  "tycho-client",
@@ -9840,7 +9841,7 @@ dependencies = [
 
 [[package]]
 name = "tycho-client"
-version = "0.550.0"
+version = "0.557.1"
 dependencies = [
  "async-trait",
  "backoff",
@@ -9874,7 +9875,7 @@ dependencies = [
 
 [[package]]
 name = "tycho-common"
-version = "0.550.0"
+version = "0.557.1"
 dependencies = [
  "anyhow",
  "arrayvec",
@@ -9908,7 +9909,7 @@ dependencies = [
 
 [[package]]
 name = "tycho-ethereum"
-version = "0.550.0"
+version = "0.557.1"
 dependencies = [
  "alloy",
  "async-trait",
@@ -9932,7 +9933,7 @@ dependencies = [
 
 [[package]]
 name = "tycho-execution"
-version = "0.550.0"
+version = "0.557.1"
 dependencies = [
  "alloy",
  "async-trait",
@@ -9958,7 +9959,7 @@ dependencies = [
 
 [[package]]
 name = "tycho-indexer"
-version = "0.550.0"
+version = "0.557.1"
 dependencies = [
  "actix",
  "actix-cors",
@@ -10028,7 +10029,7 @@ dependencies = [
 
 [[package]]
 name = "tycho-integration-test"
-version = "0.550.0"
+version = "0.557.1"
 dependencies = [
  "actix-web",
  "alloy",
@@ -10059,7 +10060,7 @@ dependencies = [
 
 [[package]]
 name = "tycho-protobuf"
-version = "0.550.0"
+version = "0.557.1"
 dependencies = [
  "chrono",
  "num-bigint",
@@ -10083,7 +10084,7 @@ dependencies = [
 
 [[package]]
 name = "tycho-simulation"
-version = "0.550.0"
+version = "0.557.1"
 dependencies = [
  "alloy",
  "alloy-chains",
@@ -10154,7 +10155,7 @@ dependencies = [
 
 [[package]]
 name = "tycho-storage"
-version = "0.550.0"
+version = "0.557.1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -10181,7 +10182,7 @@ dependencies = [
 
 [[package]]
 name = "tycho-test"
-version = "0.550.0"
+version = "0.557.1"
 dependencies = [
  "alloy",
  "alloy-chains",
