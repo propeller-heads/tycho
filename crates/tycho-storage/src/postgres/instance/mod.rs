@@ -19,8 +19,9 @@
 //! Tables in `public` (tokens, blocks, protocol types and names) stay shared; instance tables
 //! refer to them by natural key, with no foreign key.
 //!
-//! No public gateway reads these tables yet. A `CachedGateway` bound to an instance writes its
-//! batches into them; an op they don't take yet fails the whole batch.
+//! `CachedGateway` reads these tables through [`gateway::PostgresGatewayNew`]. A `CachedGateway`
+//! bound to an instance also writes its batches into them; an op that fails fails the whole
+//! batch.
 
 pub mod active;
 pub mod cache;

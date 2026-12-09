@@ -656,8 +656,8 @@ pub struct CachedGateway {
     tx: mpsc::Sender<DBCacheMessage>,
     pool: Pool<AsyncPgConnection>,
     pool_label: &'static str,
-    /// Runs the writes that skip the batch. The write executor, when there is one, holds the same
-    /// gateway.
+    /// Serves the reads and runs the writes that skip the batch. The write executor, when there is
+    /// one, holds the same gateway.
     instance_gateway: Arc<PostgresGatewayNew>,
 }
 
