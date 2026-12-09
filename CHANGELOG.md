@@ -1,3 +1,16 @@
+## [0.558.0](https://github.com/propeller-heads/tycho/compare/0.557.2...0.558.0) (2026-12-09)
+
+
+### Features
+
+* **ekubo-v3:** add an Arbitrum manifest ([b9914cf](https://github.com/propeller-heads/tycho/commit/b9914cf9ce5b1c2f293bdc3bfba7e8b774551907))
+* **indexer:** flag paused components in protocol_components responses ([edd831f](https://github.com/propeller-heads/tycho/commit/edd831fe51cd7d5d490cdb9d39e22388ea5a1381))
+
+
+### Bug Fixes
+
+* **indexer:** drop a cached answer that a concurrent cache clear missed ([26cb9d4](https://github.com/propeller-heads/tycho/commit/26cb9d451483eadf9345c55cdab8f93cc209cb78))
+
 ## [0.557.2](https://github.com/propeller-heads/tycho/compare/0.557.1...0.557.2) (2026-12-09)
 
 
