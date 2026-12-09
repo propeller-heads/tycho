@@ -22,7 +22,7 @@ let price_level_stream = PriceLevelStreamBuilder::new()
 
 Every message carries a flat list of books, one per venue and pair, and the stream emits one component per venue and pair. A component id concatenates the venue address with the pair's two token addresses, sorted ascending, so it survives a venue rename. The `pamm_address` static attribute carries the venue address your encoder sends the swap to.
 
-`with_known_pamms()` registers the nine venues Tycho has measured — `bebop`, `elzorro`, `fermiswap`, `goliath`, `kipseli`, `metric`, `stelaxis`, `taurusfi` and `tempest` — each with its own per-swap gas estimate, and names their components after the venue. It also registers the measured venues without a public name, `0x6e27bb694393840e253262361b79187d4899e9cf` and `0xc72f21e158b62658fdcb745d786a43a205030f3c`, under their addresses, so they keep the names auto-detection gives them. Titan quotes neither every venue nor every pair at all times, so the live set is usually smaller.
+`with_known_pamms()` registers the eleven venues Tycho has measured — `bebop`, `elzorro`, `fermiswap`, `goliath`, `jolt`, `kipseli`, `metric`, `stelaxis`, `taurusfi`, `tempest` and `wilbrr` — each with its own per-swap gas estimate, and names their components after the venue. Titan quotes neither every venue nor every pair at all times, so the live set is usually smaller.
 
 `auto_detect(true)` additionally serves every other venue Titan streams, naming it by its full lowercase hex address (`pricelevelstream:0x5979…`) and quoting it with a conservative gas estimate — the maximum over the measured venues, which `auto_detected_gas_cost` overrides. A venue keeps its component ids and its `pamm_address` when a later release measures it and the name replaces the address.
 
@@ -72,6 +72,8 @@ The guard is deliberately loose. Between quoting and inclusion the builder usual
 ### Block numbers and partial updates
 
 Quotes target the block currently being built, so the stream marks every update partial: an update supersedes the previous one for the pairs it contains and says nothing about the pairs it omits. Each update carries the block its message targets, a removal the newest accepted block. That number never decreases while the stream serves something. Once every component has turned stale, the stream judges the next accepted message as a first message, which may carry a lower block — that is how it recovers from a message with an implausible block, and why you must not order updates by block number across such a gap.
+
+Each state carries its message's block too, as `block_number()`. The state a swap returns keeps it, and so does a recording. A recording made before the field existed reads back as `None`.
 
 `stale_after(duration)` overrides the window, up to one hour. Set it shorter than the age messages arrive with and the stream rejects every one of them as `too_old`, which the rejection counter and a WARN log both show.
 

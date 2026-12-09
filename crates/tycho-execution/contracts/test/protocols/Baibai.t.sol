@@ -71,6 +71,12 @@ interface IPropVault {
 error QuoteExpired(uint256 age, uint256 maxAge);
 
 contract BaibaiTest is TychoRouterTestSetup {
+    /// @dev The Rust-encoded single-swap calldata per direction, read once in `setUp`: each read
+    ///      parses the whole calldata file into memory that a test never frees, so a test that
+    ///      swaps many times ran out of gas as the file grew.
+    bytes private _sellBaseCallData;
+    bytes private _buyBaseCallData;
+
     BaibaiExecutor public baibaiExecutor;
     address internal constant BAIBAI_ENTRYPOINT =
         0x98c1D9E102Eb2806D902b13186BDc7892aC4fFBa;
@@ -92,6 +98,12 @@ contract BaibaiTest is TychoRouterTestSetup {
             BAIBAI_EXECUTOR
         );
         baibaiExecutor = BaibaiExecutor(BAIBAI_EXECUTOR);
+        _sellBaseCallData = loadCallDataFromFile(
+            "test_single_encoding_strategy_baibai_sell_base"
+        );
+        _buyBaseCallData = loadCallDataFromFile(
+            "test_single_encoding_strategy_baibai_buy_base"
+        );
     }
 
     function getChain() public pure override returns (string memory) {
@@ -177,12 +189,9 @@ contract BaibaiTest is TychoRouterTestSetup {
         internal
         returns (uint256 received)
     {
-        bytes memory callData = loadCallDataFromFile(
-            sellBase
-                ? "test_single_encoding_strategy_baibai_sell_base"
-                : "test_single_encoding_strategy_baibai_buy_base"
+        return _swapUncheckedWithCallData(
+            sellBase, amount, sellBase ? _sellBaseCallData : _buyBaseCallData
         );
-        return _swapUncheckedWithCallData(sellBase, amount, callData);
     }
 
     function _swapUncheckedWithCallData(
@@ -314,14 +323,9 @@ contract BaibaiTest is TychoRouterTestSetup {
                 expectedPips[t]
             );
         }
-        bytes memory sellCallData = loadCallDataFromFile(
-            "test_single_encoding_strategy_baibai_sell_base"
-        );
-        bytes memory buyCallData = loadCallDataFromFile(
-            "test_single_encoding_strategy_baibai_buy_base"
-        );
         for (uint8 sell; sell < 2; ++sell) {
-            bytes memory callData = sell == 1 ? sellCallData : buyCallData;
+            bytes memory callData =
+                sell == 1 ? _sellBaseCallData : _buyBaseCallData;
             for (uint256 b; b < basefees.length; ++b) {
                 for (uint256 t; t < tips.length; ++t) {
                     _assertPriorityTip(

@@ -116,7 +116,7 @@ pub(crate) const BASE_ROUTER: Address = address!("d374c00614f95492D816b5957E3797
 /// Tycho's `BaibaiFallbackRouter` on Base, the taker the books are priced for when the feed is
 /// built [`with_fallback_router`](BaibaiFeedBuilder::with_fallback_router).
 pub(crate) const BASE_FALLBACK_ROUTER: Address =
-    address!("3A57167E95a00c31fa86D93aDa39484CaD590Fb4");
+    address!("6F3BE0FE10bF732dC7A9640a427489e5D72765b1");
 
 #[cfg(test)]
 mod test_support;

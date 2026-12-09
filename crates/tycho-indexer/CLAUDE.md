@@ -59,6 +59,7 @@ services/
   cache.rs                  HTTP response cache
   api_docs.rs               OpenAPI schema generation (utoipa)
   access_control.rs         API-key authentication middleware
+  admin.rs                  Admin endpoints that pause, unpause and list paused components (write only the pause table; served only by indexing commands; not in OpenAPI)
   client_metadata.rs        Parses the X-Tycho-Client-Metadata header into allowlisted Prometheus labels
   debug.rs                  heap_profile handler behind the `jemalloc` feature
   middleware/
@@ -87,7 +88,8 @@ extension `E`. It is the single point that turns raw Substreams messages into ty
 5. Insert `BlockChanges` into `ReorgBuffer`.
 6. When `ReorgBuffer` has `>= commit_batch_size` blocks before `finalized_block_height`, drain them
    and schedule a DB write (see Persistence).
-7. Aggregate all tx-level deltas → `BlockAggregatedChanges`; compute TVL.
+7. Aggregate all tx-level deltas → `BlockAggregatedChanges`; compute TVL; add admin pause events
+   (see below).
 8. Broadcast `Arc<BlockAggregatedChanges>` to subscribers.
 
 ### Block timestamps
@@ -110,6 +112,21 @@ Some chains emit multiple partial messages per block. While
 `Option<BlockChanges>`). An aggregated message is broadcast immediately for WebSocket consumers,
 but the block is **not** inserted into `ReorgBuffer` or written to DB until the full-block signal
 arrives (clearing the buffer).
+
+### Admin pause events
+
+After computing TVL, the extractor adds the admin pause events that `PauseRegistry` queued for its
+protocol system to `paused_components` and `unpaused_components`. A new component that is
+already paused goes into `paused_components` in its creation block. Each unpaused component also
+gets its stored TVL from the `component_tvl` table, unless the message carries a newer one. Each
+event is logged and counted once in `pause_events_emitted{extractor, direction}`.
+
+Partial messages, partial reverts, full messages and full reverts drain the queue. A full message
+assembled from partials reaches only full-block subscribers, so it leaves the queue alone.
+Full-block subscribers receive no partial messages, so `ExtractorRunner` records the events of each
+partial message and adds them to the next full message or full revert. The supervisor keeps this
+record across extractor restarts. A full revert also reaches partial-block subscribers, who then
+receive those events a second time.
 
 ### DCI (Dynamic Contract Indexer) — optional
 
@@ -454,6 +471,9 @@ All POST under `/{version_prefix}/` (default `/v1/`), except where noted.
 | `/component_tvl` | Component TVL estimates |
 | `/health` | GET — liveness check; 503 when the leader stopped confirming its lock |
 | `/ready` | GET — readiness check; 503 when unhealthy or while a follower is behind the chain head |
+| `/admin/pause` | Pause components of one protocol system (API key; indexing commands only) |
+| `/admin/unpause` | Unpause components of one protocol system (API key; indexing commands only) |
+| `/admin/paused` | GET — list the admin pauses in effect, optionally filtered by `protocol_system` (API key; indexing commands only) |
 | `/ws` | GET — WebSocket upgrade for delta subscriptions (exact match; `/ws/` 404s) |
 
 Registered outside the version prefix: `GET /docs/{...}` (Swagger UI, schema at

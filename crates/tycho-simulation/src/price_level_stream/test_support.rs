@@ -46,6 +46,13 @@ pub(super) const FERMISWAP_ROUTER: &str = "0xf6d5b2fefec7b420d9990b95790adfd3d4c
 pub(super) fn recorded_fermiswap() -> PriceLevelStreamConfig {
     PriceLevelStreamConfig::new("fermiswap", Bytes::from_str(PAMM).unwrap(), 185_000u64.into())
 }
+
+/// The recorded ElZorro router registered as `elzorro`, which the default venues no longer name:
+/// the captures' ElZorro books stream under it.
+pub(super) fn recorded_elzorro() -> PriceLevelStreamConfig {
+    let router = Bytes::from_str("0xcf211b4dd0d2be5c173ea57bcf938fc61d1d3bd3").unwrap();
+    PriceLevelStreamConfig::new("elzorro", router, 105_000u64.into())
+}
 /// The KipseliPropAMMWrapper router: Kipseli's canonical public identity, and one of the default
 /// venues.
 pub(super) const KIPSELI: &str = "0x71e790dd841c8a9061487cb3e78c288e75ce0b3d";

@@ -26,8 +26,8 @@ use uuid::Uuid;
 
 use crate::{
     models::{
-        self, chain_config::ChainConfigError, Address, Balance, Code, ComponentId, StoreKey,
-        StoreVal,
+        self, chain_config::ChainConfigError, protocol::PauseEvent, Address, Balance, Code,
+        ComponentId, StoreKey, StoreVal,
     },
     serde_primitives::{
         hex_bytes, hex_bytes_option, hex_hashmap_key, hex_hashmap_key_value, hex_hashmap_value,
@@ -464,14 +464,12 @@ impl BlockAggregatedChanges {
             .extend(other.new_protocol_components);
         self.deleted_protocol_components
             .extend(other.deleted_protocol_components);
-        // A later pause or unpause of the same component overrides the earlier one.
         for id in other.paused_components {
-            self.unpaused_components.remove(&id);
-            self.paused_components.insert(id);
+            PauseEvent::Pause(id).apply(&mut self.paused_components, &mut self.unpaused_components);
         }
         for id in other.unpaused_components {
-            self.paused_components.remove(&id);
-            self.unpaused_components.insert(id);
+            PauseEvent::Unpause(id)
+                .apply(&mut self.paused_components, &mut self.unpaused_components);
         }
         self.revert = other.revert;
         self.block = other.block;
@@ -2150,6 +2148,102 @@ pub struct AddEntryPointRequestResponse {
     #[schema(value_type = HashMap<String, Vec<(EntryPointWithTracingParams, TracingResult)>>)]
     pub traced_entry_points:
         HashMap<ComponentId, Vec<(EntryPointWithTracingParams, TracingResult)>>,
+}
+
+/// Admin request to pause components of one protocol system on the indexer's chain.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PauseComponentsRequestBody {
+    /// The protocol system the components belong to.
+    pub protocol_system: String,
+    /// Ids to pause, including ids that are not indexed yet.
+    pub component_ids: Vec<ComponentId>,
+    /// Why the components are paused.
+    pub reason: Option<String>,
+    /// Who asks for the pause, such as an operator or the calling service.
+    pub actor: Option<String>,
+    /// Link to evidence for the pause, such as a failing quote or an incident report.
+    pub evidence_url: Option<String>,
+}
+
+/// Outcome of a pause request. Every requested id is in `paused` or `already_paused`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct PauseComponentsRequestResponse {
+    /// Ids this request paused.
+    pub paused: Vec<ComponentId>,
+    /// Ids paused before this request. Their existing pause stays unchanged.
+    pub already_paused: Vec<ComponentId>,
+    /// Requested ids with no indexed component in the protocol system. Each also appears in
+    /// `paused` or `already_paused`. Its pause applies once the component is indexed.
+    pub not_indexed: Vec<ComponentId>,
+}
+
+/// Admin request to unpause components of one protocol system on the indexer's chain.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct UnpauseComponentsRequestBody {
+    /// The protocol system the pauses were recorded under.
+    pub protocol_system: String,
+    /// Ids to unpause.
+    pub component_ids: Vec<ComponentId>,
+    /// Who ends the pauses, such as an operator or the calling service.
+    pub actor: Option<String>,
+    /// Why the pauses end.
+    pub reason: Option<String>,
+}
+
+/// Outcome of an unpause request. Every requested id is in `unpaused` or `already_unpaused`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct UnpauseComponentsRequestResponse {
+    /// Ids whose pause this request ended.
+    pub unpaused: Vec<ComponentId>,
+    /// Ids with no pause under the protocol system, which this request left unchanged.
+    pub already_unpaused: Vec<ComponentId>,
+}
+
+/// Query parameters for listing the admin pauses in effect on the indexer's chain.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ComponentPausesParams {
+    /// The protocol system whose pauses to list. When absent, the response lists every system's.
+    pub protocol_system: Option<String>,
+}
+
+/// The admin pauses in effect, ordered by protocol system and component id.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct ComponentPausesRequestResponse {
+    /// One entry per paused component.
+    pub pauses: Vec<ComponentPause>,
+}
+
+/// An admin pause in effect.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct ComponentPause {
+    /// The protocol system the pause was recorded under.
+    pub protocol_system: String,
+    /// The paused component.
+    pub component_id: ComponentId,
+    /// Why the component is paused.
+    pub reason: Option<String>,
+    /// Who asked for the pause, such as an operator or the calling service.
+    pub actor: Option<String>,
+    /// Link to evidence for the pause, such as a failing quote or an incident report.
+    pub evidence_url: Option<String>,
+    /// When the pause started.
+    pub paused_at: NaiveDateTime,
+}
+
+impl From<models::protocol::ComponentPause> for ComponentPause {
+    fn from(value: models::protocol::ComponentPause) -> Self {
+        Self {
+            protocol_system: value.protocol_system,
+            component_id: value.record.component_id,
+            reason: value.record.reason,
+            actor: value.record.actor,
+            evidence_url: value.record.evidence_url,
+            paused_at: value.paused_at,
+        }
+    }
 }
 
 #[cfg(test)]
