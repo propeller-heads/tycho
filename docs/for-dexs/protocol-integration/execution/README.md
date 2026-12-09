@@ -245,7 +245,8 @@ These helpers save and load the calldata to/from `contracts/test/assets/calldata
 
 * In `tests/protocol_integration_tests.rs`, write a Rust test that encodes a single swap and saves the calldata using `write_calldata_to_file()`.
 * Add `contracts/test/deployments/YourProtocol.sol` with your protocol system, your executor's contract name, the constructor arguments the tests deploy it with and your protocol's addresses the tests use (its singletons and pools), following the existing files. It defines the contract `YourProtocolDeployment`, which registers the deployment with `TychoRouterTestSetup` and holds the executor's address as `_yourProtocolExecutor`.
-* Add your executor's address to <a href="https://github.com/propeller-heads/tycho-indexer/blob/main/crates/tycho-execution/config/test_executor_addresses.json" target="_blank" rel="noopener noreferrer">config/test\_executor\_addresses.json</a>, under your protocol system. Enter a placeholder and run `ExecutorAddressesTest`, which prints the address to pin; it depends only on your protocol system. Don't copy a neighbouring entry: until your protocol is in `config/executor_deployments.json`, the test accepts the address of any executor deployed on that chain.
+* Declare the executor's deployment by adding its contract name and constructor arguments to <a href="https://github.com/propeller-heads/tycho-indexer/blob/main/crates/tycho-execution/config/executor_deployments.json" target="_blank" rel="noopener noreferrer">`config/executor_deployments.json`</a> (keyed by chain and protocol). `deploy-executors.js` deploys every protocol configured for the network, and the SDK test-fixture generation reads the constructor arguments from the same config.
+* Add your executor's address to <a href="https://github.com/propeller-heads/tycho-indexer/blob/main/crates/tycho-execution/config/test_executor_addresses.json" target="_blank" rel="noopener noreferrer">config/test\_executor\_addresses.json</a>, under your protocol system. Enter a placeholder and run `ExecutorAddressesTest`, which prints the address to pin; it depends only on your protocol system.
 * Create a new Solidity test contract that inherits from `TychoRouterTestSetup` and from the deployment of each executor its swaps go through. The setup deploys and registers those executors. For example:
 
 ```solidity
@@ -268,9 +269,8 @@ These tests ensure your integration works end-to-end within Tycho’s architectu
 
 Once your implementation is approved:
 
-1. **Declare the executor's deployment** by adding its contract name and constructor arguments to <a href="https://github.com/propeller-heads/tycho-indexer/blob/main/crates/tycho-execution/config/executor_deployments.json" target="_blank" rel="noopener noreferrer">`config/executor_deployments.json`</a> (keyed by chain and protocol). `deploy-executors.js` deploys every protocol configured for the network, and the SDK test-fixture generation reads the constructor arguments from the same config.
-2. **Deploy the executor contract** on the appropriate network (more <a href="https://github.com/propeller-heads/tycho-indexer/blob/main/crates/tycho-execution/contracts/scripts/README.md" target="_blank" rel="noopener noreferrer">here</a>).
-3. **Contact us** to whitelist the new executor address on our main router contract.
-4. **Update the configuration** by adding the new executor address to `executor_addresses.json` and register the `SwapEncoder` within the `SwapEncoderBuilder` .
+1. **Deploy the executor contract** on the appropriate network (more <a href="https://github.com/propeller-heads/tycho-indexer/blob/main/crates/tycho-execution/contracts/scripts/README.md" target="_blank" rel="noopener noreferrer">here</a>).
+2. **Contact us** to whitelist the new executor address on our main router contract.
+3. **Update the configuration** by adding the new executor address to `executor_addresses.json` and register the `SwapEncoder` within the `SwapEncoderBuilder` .
 
 By following these steps, your protocol will be fully integrated with Tycho.

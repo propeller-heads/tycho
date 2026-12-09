@@ -3,14 +3,14 @@ pragma solidity ^0.8.26;
 import {Test} from "forge-std/Test.sol";
 import {executorAddress} from "./ExecutorDeployment.sol";
 
-/// Checks that every address in `config/test_executor_addresses.json` is where the tests deploy an
-/// executor. A protocol `config/executor_deployments.json` deploys on that chain must pin its own
-/// protocol system's address. Any other protocol may also pin the address of a protocol deployed
+/// Checks that every address in `config/test_executor_addresses.json` is the address the tests
+/// would deploy that protocol's executor at. A protocol `config/executor_deployments.json` deploys
+/// on that chain must pin its own protocol system's address. Any other protocol may also pin the address of a protocol deployed
 /// on that chain, as one that runs on another's instance does (`sushiswap_v2` on `uniswap_v2`'s).
 /// Without this check a wrong pin shows up only as `Dispatcher__UnapprovedExecutor` in every test
 /// of that protocol.
 contract ExecutorAddressesTest is Test {
-    function testConfiguredAddressesAreDeployedExecutors() public {
+    function testConfiguredAddressesAreDeployedExecutors() public view {
         string memory addresses =
             vm.readFile("../config/test_executor_addresses.json");
         string memory deployments =
@@ -95,6 +95,9 @@ contract ExecutorAddressesTest is Test {
         string memory chainKey,
         address executor
     ) internal view returns (bool) {
+        if (!vm.keyExistsJson(deployments, chainKey)) {
+            return false;
+        }
         string[] memory deployed = vm.parseJsonKeys(deployments, chainKey);
         for (uint256 i = 0; i < deployed.length; i++) {
             if (executor == executorAddress(deployed[i])) return true;
