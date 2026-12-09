@@ -12,6 +12,16 @@
   token instead of listing it as ETH, so a swap no longer routes them through the native-ETH call
   they lack. Base lists implementation 1 and Unichain implementation 0; Ethereum's output does not
   change. This changes the Unichain output for Tricrypto pools holding WETH.
+- Index the Twocrypto factory's storage. `contracts_to_index` listed the Tricrypto factory twice
+  and the Twocrypto factory not at all, yet Twocrypto pools resolve their views contract with
+  `call:<twocrypto factory>:views_implementation()`, so the factory account never reached the
+  indexer and never updated. This changes the output on every chain: the factory's storage writes
+  are now emitted.
+  - **Check before releasing this version for Ethereum or Unichain.** An existing database must
+    already hold the factory account (Ethereum `0x98EE851a00abeE0d95D08cF4CA2BdCE32aeaAF7F`,
+    Unichain `0xc9Fe0C63Af9A39402e8a5514f9c43Af0322b665F`). Otherwise the indexer stops with
+    `Could not find Account` at the factory's next storage write, unless the extractor initializes
+    the account first.
 - Add the `base-curve.yaml` manifest for Base, with `dci_enabled=false`.
 
 ## v0.5.0

@@ -48,7 +48,7 @@ impl CurveParams {
             self.protocol_params.tricrypto_factory,
             self.protocol_params.tricrypto_2_lp,
             self.protocol_params.tricrypto_2_math,
-            self.protocol_params.tricrypto_factory,
+            self.protocol_params.twocrypto_factory,
             self.protocol_params
                 .core_stableswap_factory,
         ]
@@ -321,6 +321,39 @@ mod tests {
         assert!(contracts
             .iter()
             .all(|a| *a != ZERO_ADDRESS));
+    }
+
+    #[test]
+    fn test_contracts_to_index_lists_every_factory_read_through_a_call_directive() {
+        use super::*;
+
+        let params = ProtocolParams {
+            meta_registry: ZERO_ADDRESS,
+            crypto_pool_factory: ZERO_ADDRESS,
+            meta_pool_factory: ZERO_ADDRESS,
+            crypto_swap_ng_factory: [1u8; 20],
+            tricrypto_factory: [2u8; 20],
+            twocrypto_factory: [3u8; 20],
+            stableswap_factory: ZERO_ADDRESS,
+            core_stableswap_factory: [4u8; 20],
+            weth: ZERO_ADDRESS,
+            steth: ZERO_ADDRESS,
+            rusdy: ZERO_ADDRESS,
+            rusdy_blocklist: ZERO_ADDRESS,
+            old_susd: ZERO_ADDRESS,
+            new_susd: ZERO_ADDRESS,
+            tricrypto_2_lp: ZERO_ADDRESS,
+            tricrypto_2_math: ZERO_ADDRESS,
+            twocrypto_custom_view: ZERO_ADDRESS,
+            twocrypto_custom_math: ZERO_ADDRESS,
+            twocrypto_custom_implementation_ids: vec![],
+            tricrypto_no_native_eth_implementation_ids: vec![],
+            dci_enabled: true,
+        };
+
+        let curve = CurveParams { protocol_params: params, pool_params: None };
+
+        assert_eq!(curve.contracts_to_index(), vec![[1u8; 20], [2u8; 20], [3u8; 20], [4u8; 20]]);
     }
 
     #[test]
