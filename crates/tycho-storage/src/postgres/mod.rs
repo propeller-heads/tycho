@@ -916,6 +916,7 @@ pub mod testing {
             // put block early so most FKs cascade, it would
             // be better to find the correct order tough.
             "transaction_cleanup_progress",
+            "component_pause",
             "extraction_state",
             "block",
             "contract_storage",
