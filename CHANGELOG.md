@@ -1,3 +1,16 @@
+## [0.557.0](https://github.com/propeller-heads/tycho/compare/0.556.0...0.557.0) (2026-12-09)
+
+
+### Features
+
+* **baibai:** update BaiBai Base pAMM integration for v2.2 PropVaults ([3bf807d](https://github.com/propeller-heads/tycho/commit/3bf807d7230cf4c003e4871a688a34d20c512066))
+
+
+### Bug Fixes
+
+* **baibai:** price books at next block, check _CUSTOM_PRICER flag, and skip reverting pairs ([2271395](https://github.com/propeller-heads/tycho/commit/2271395ad8f058320c0a97959ab503ba8deb77bb))
+* **tycho-execution:** update BaiBai v2.2 quoteFor gas and fork tests to block 64,740,000 ([b093b8d](https://github.com/propeller-heads/tycho/commit/b093b8dd09be9ea9d40944f741b3e5b05033299c))
+
 ## [0.556.0](https://github.com/propeller-heads/tycho/compare/0.555.1...0.556.0) (2026-12-09)
 
 
