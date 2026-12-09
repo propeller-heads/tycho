@@ -6,7 +6,7 @@ use substreams_ethereum::{
 use crate::{
     abi,
     consts::{ETH_ADDRESS, ZERO_ADDRESS},
-    params::CurveParams,
+    params::{CurveParams, ProtocolParams},
     policy::initial_policy_attributes,
 };
 use tycho_substreams::{
@@ -37,6 +37,30 @@ fn swap_weth_for_eth(weth: [u8; 20], tokens: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
             .collect::<Vec<_>>()
     } else {
         tokens
+    }
+}
+
+/// The tokens of a Tricrypto factory pool. A pool deployed from an implementation that takes
+/// native ETH (`exchange(i, j, dx, min_dy, use_eth)`) lists WETH as ETH, like the other WETH
+/// factories. A pool from an implementation in `tricrypto_no_native_eth_implementation_ids` keeps
+/// WETH, since the executor's ETH path calls the `use_eth` overload those pools lack. Without the
+/// deploy call's `implementation_id`, the pool keeps WETH whenever that list is set.
+fn tricrypto_tokens(
+    params: &ProtocolParams,
+    implementation_id: Option<&str>,
+    coins: Vec<Vec<u8>>,
+) -> Vec<Vec<u8>> {
+    let no_native_eth = &params.tricrypto_no_native_eth_implementation_ids;
+    let takes_native_eth = match implementation_id {
+        Some(id) => !no_native_eth
+            .iter()
+            .any(|listed| listed == id),
+        None => no_native_eth.is_empty(),
+    };
+    if takes_native_eth {
+        swap_weth_for_eth(params.weth, coins)
+    } else {
+        coins
     }
 }
 
@@ -752,8 +776,19 @@ pub fn address_map(
             if let Some(pool_added) =
                 abi::tricrypto_factory::events::TricryptoPoolDeployed::match_and_decode(log)
             {
-                let tokens =
-                    swap_weth_for_eth(curve_params.protocol_params.weth, pool_added.coins.into());
+                let implementation_id =
+                    abi::tricrypto_factory::functions::DeployPool::match_and_decode(call).map(
+                        |deploy_pool| {
+                            deploy_pool
+                                .implementation_id
+                                .to_string()
+                        },
+                    );
+                let tokens = tricrypto_tokens(
+                    &curve_params.protocol_params,
+                    implementation_id.as_deref(),
+                    pool_added.coins.into(),
+                );
                 let id = hex::encode(&pool_added.pool);
 
                 Some((
@@ -1383,4 +1418,62 @@ fn extract_proxy_impl(call: &Call, tx: &TransactionTrace, index: usize) -> Optio
         .code_changes
         .first()?;
     Some(extract_eip1167_target_from_code(&code_change.new_code))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::params::parse_curve_params;
+
+    const WETH: [u8; 20] = [0x42; 20];
+    const TOKEN: [u8; 20] = [0x11; 20];
+
+    fn params(no_native_eth_ids: &str) -> ProtocolParams {
+        let query = format!(
+            "protocol_params[meta_registry]=&protocol_params[crypto_pool_factory]=\
+             &protocol_params[meta_pool_factory]=&protocol_params[crypto_swap_ng_factory]=\
+             &protocol_params[tricrypto_factory]=&protocol_params[twocrypto_factory]=\
+             &protocol_params[stableswap_factory]=&protocol_params[core_stableswap_factory]=\
+             &protocol_params[weth]={}&protocol_params[steth]=&protocol_params[rusdy]=\
+             &protocol_params[rusdy_blocklist]=&protocol_params[old_susd]=\
+             &protocol_params[new_susd]=&protocol_params[tricrypto_2_lp]=\
+             &protocol_params[tricrypto_2_math]=&protocol_params[twocrypto_custom_view]=\
+             &protocol_params[twocrypto_custom_math]=&protocol_params[dci_enabled]=false{}",
+            hex::encode(WETH),
+            no_native_eth_ids
+        );
+        parse_curve_params(&query)
+            .unwrap()
+            .protocol_params
+    }
+
+    fn coins() -> Vec<Vec<u8>> {
+        vec![TOKEN.to_vec(), WETH.to_vec()]
+    }
+
+    #[test]
+    fn test_tricrypto_tokens_list_weth_as_eth_for_a_native_eth_implementation() {
+        let base = params("&protocol_params[tricrypto_no_native_eth_implementation_ids][]=1");
+        assert_eq!(
+            tricrypto_tokens(&base, Some("0"), coins()),
+            vec![TOKEN.to_vec(), ETH_ADDRESS.to_vec()]
+        );
+    }
+
+    #[test]
+    fn test_tricrypto_tokens_keep_weth_for_a_listed_implementation() {
+        let base = params("&protocol_params[tricrypto_no_native_eth_implementation_ids][]=1");
+        assert_eq!(tricrypto_tokens(&base, Some("1"), coins()), coins());
+    }
+
+    #[test]
+    fn test_tricrypto_tokens_without_implementation_id() {
+        let ethereum = params("");
+        assert_eq!(
+            tricrypto_tokens(&ethereum, None, coins()),
+            vec![TOKEN.to_vec(), ETH_ADDRESS.to_vec()]
+        );
+        let base = params("&protocol_params[tricrypto_no_native_eth_implementation_ids][]=1");
+        assert_eq!(tricrypto_tokens(&base, None, coins()), coins());
+    }
 }

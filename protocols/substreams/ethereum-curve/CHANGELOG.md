@@ -7,6 +7,11 @@
   `rebase_tokens`, metapools, `set_oracle` pools, StableSwap-NG pools with an oracle, rebasing or
   ERC4626 coin, and pools holding rUSDY or stETH. Ethereum and Unichain set it to true, so their
   output does not change.
+- Add the `tricrypto_no_native_eth_implementation_ids` protocol param: Tricrypto factory
+  implementations whose pools have no native-ETH `exchange` overload. Their pools keep WETH as a
+  token instead of listing it as ETH, so a swap no longer routes them through the native-ETH call
+  they lack. Base lists implementation 1 and Unichain implementation 0; Ethereum's output does not
+  change. This changes the Unichain output for Tricrypto pools holding WETH.
 - Add the `base-curve.yaml` manifest for Base, with `dci_enabled=false`.
 
 ## v0.5.0

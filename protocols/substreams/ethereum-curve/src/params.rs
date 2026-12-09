@@ -126,6 +126,11 @@ pub struct ProtocolParams {
     #[serde(default)]
     pub twocrypto_custom_implementation_ids: Vec<String>,
 
+    /// Tricrypto factory implementation ids whose pools have no native-ETH `exchange` overload.
+    /// Their pools keep WETH as a token instead of ETH.
+    #[serde(default)]
+    pub tricrypto_no_native_eth_implementation_ids: Vec<String>,
+
     /// Whether the chain's extractor runs Dynamic Contract Indexing. When false, pools that need
     /// it (see `dci::requires_dci`) are not emitted.
     pub dci_enabled: bool,
@@ -305,6 +310,7 @@ mod tests {
             twocrypto_custom_view: ZERO_ADDRESS,
             twocrypto_custom_math: ZERO_ADDRESS,
             twocrypto_custom_implementation_ids: vec![],
+            tricrypto_no_native_eth_implementation_ids: vec![],
             dci_enabled: true,
         };
 
@@ -388,6 +394,10 @@ mod tests {
         assert!(parsed
             .protocol_params
             .twocrypto_custom_implementation_ids
+            .is_empty());
+        assert!(parsed
+            .protocol_params
+            .tricrypto_no_native_eth_implementation_ids
             .is_empty());
     }
 }
