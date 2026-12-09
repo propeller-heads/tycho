@@ -2917,6 +2917,23 @@ mod test_serial_db {
     }
 
     #[test_log::test(tokio::test)]
+    async fn test_get_protocol_systems_lists_protocols_with_an_active_instance() {
+        run_against_db(|connection_pool| async move {
+            let s = setup_read_gateway(&connection_pool).await;
+
+            let systems = s
+                .gateway
+                .get_protocol_systems(&Chain::Ethereum, None)
+                .await
+                .expect("reading the protocol systems failed");
+
+            assert_eq!(systems.entity, ["uniswap_v4", "vm:curve"]);
+            assert_eq!(systems.total, Some(2));
+        })
+        .await;
+    }
+
+    #[test_log::test(tokio::test)]
     async fn test_get_component_tvls_reads_the_active_instance() {
         run_against_db(|connection_pool| async move {
             let s = setup_read_gateway(&connection_pool).await;
