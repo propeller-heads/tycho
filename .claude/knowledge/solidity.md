@@ -1,33 +1,6 @@
 # Coding in Solidity (Foundry)
 
-## Commands
-
-During development, from `crates/tycho-execution/contracts/`:
-
-```bash
-forge build                                           # compile
-forge test -vvv                                       # run all tests (requires RPC_URL + BASE_RPC_URL)
-forge test -vvv --match-test foo                      # run a single test
-forge fmt                                             # auto-format
-forge fmt --check                                     # format check (CI)
-forge lint --report-unused-suppressions --deny notes  # lint (CI)
-forge snapshot                                        # update gas snapshots
-slither .                                             # static analysis (CI); mise installs Slither
-```
-
-forge lint is the primary linter (`[lint]` in `foundry.toml`); Slither runs the checks forge lacks
-or handles worse (`slither.config.json`, reasons in `slither.md`). Each check has one owner, so a
-finding is suppressed in the tool that reports it.
-
-After a task is done, run `forge fmt` and the tests covering what you changed (e.g.
-`forge test --match-contract TychoRouterTest`). Save the `/run-ci` skill for when you open a PR or
-change something workspace-wide.
-
-Executor conventions and the security checklists are rules in `execution.md`.
-
 ## Testing
-
-- Fork tests require `RPC_URL` (Ethereum mainnet) and `BASE_RPC_URL` env vars
 
 - Router tests inherit `TychoRouterTestSetup.sol` and the `<Name>Deployment` contract
   (`test/deployments/<Name>.sol`) of each executor they swap through; the setup deploys and
@@ -38,17 +11,16 @@ Executor conventions and the security checklists are rules in `execution.md`.
   (`contracts/test/TestUtils.sol`) and execute it on a fork, which checks Rust-encoded calldata end
   to end.
 
-## Project Config
-
-- Solidity dependencies managed as git submodules under `contracts/lib/` — always clone with
-  `--recursive`
-
 ## Rules
 
 Each rule is a record: its id, which review findings cite; the rule; why it matters; how to spot a
 violation in a diff (Spot); the kinds of files it applies to; and the tools that check it, in part
 or in full (`.claude/skills/tycho-review/SKILL.md` lists the file kinds). `forge fmt` and `forge
 lint` check formatting and part of the naming.
+
+forge lint is the primary linter (`[lint]` in `foundry.toml`); Slither runs the checks forge lacks
+or handles worse (`slither.config.json`, reasons in `slither.md`). Each check has one owner, so a
+finding is suppressed in the tool that reports it.
 
 <!-- pieces -->
 

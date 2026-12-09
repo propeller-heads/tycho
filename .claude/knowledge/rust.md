@@ -1,19 +1,5 @@
 # Coding in Rust
 
-## Commands
-
-During development, use simpler commands to help you iterate:
-
-```bash
-cargo check --all-features
-cargo test
-cargo clippy --all-features
-```
-
-After a task is done, run `cargo +"$RUST_NIGHTLY" fmt --all` and the tests that cover what you changed (e.g.
-`cargo nextest run -p tycho-indexer`). Save the `/run-ci` skill for when you open a PR or change
-something workspace-wide. See `.claude/skills/run-ci/SKILL.md` for the canonical commands.
-
 ## Rules
 
 The rules below are what reviews check Rust code against. Formatting is `rustfmt.toml`'s and lints

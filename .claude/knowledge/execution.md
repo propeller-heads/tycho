@@ -1,7 +1,6 @@
 # Execution: encoders, executors and the router
 
-Rules for `crates/tycho-execution`: the Rust encoders, the Solidity executors and the router. The
-build and test commands are in `solidity.md` and `rust.md`.
+Rules for `crates/tycho-execution`: the Rust encoders, the Solidity executors and the router.
 
 ## Rules
 
