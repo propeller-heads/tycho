@@ -279,7 +279,7 @@ impl<G: ComponentPauseGateway> PauseRefresher<G> {
     }
 
     /// Returns a receiver that is notified after each refresh that changes a paused set.
-    pub fn subscribe(&self) -> watch::Receiver<()> {
+    fn subscribe(&self) -> watch::Receiver<()> {
         self.changes.subscribe()
     }
 
