@@ -19,6 +19,12 @@ import {
     HashflowFallbackRouter__AddressZero,
     HashflowFallbackRouter__InvalidDataLength
 } from "../../src/fallback/HashflowFallbackRouter.sol";
+import {ALICE, USDC_ADDR, WETH_ADDR} from "../Constants.sol";
+import {HASHFLOW_ROUTER} from "../deployments/Hashflow.sol";
+import {FLUIDV1_LIQUIDITY} from "../deployments/FluidV1.sol";
+import {USDC_WETH_USV3} from "../deployments/UniswapV3.sol";
+import {ETHEREUM_STATIC_QUOTER} from "../deployments/TychoFallbackRouter.sol";
+import {ETHEREUM_POOL_MANAGER} from "../deployments/UniswapV4.sol";
 
 /// @dev Uses `HashflowExecutorECR20Test`'s signed quote, whose trader is `ALICE`.
 contract HashflowFallbackRouterTest is FallbackRouterAssertions, TestUtils {
@@ -36,9 +42,9 @@ contract HashflowFallbackRouterTest is FallbackRouterAssertions, TestUtils {
         deployCodeTo(
             "HashflowFallbackRouter.sol:HashflowFallbackRouter",
             abi.encode(
-                IPoolManager(POOL_MANAGER),
+                IPoolManager(ETHEREUM_POOL_MANAGER),
                 FLUIDV1_LIQUIDITY,
-                IUniswapV3StaticQuoter(UNISWAP_V3_STATIC_QUOTER),
+                IUniswapV3StaticQuoter(ETHEREUM_STATIC_QUOTER),
                 HASHFLOW_ROUTER
             ),
             ALICE
@@ -52,7 +58,7 @@ contract HashflowFallbackRouterTest is FallbackRouterAssertions, TestUtils {
         deal(WETH_ADDR, address(router), SIGNED_WETH_IN);
 
         vm.expectCall(
-            UNISWAP_V3_STATIC_QUOTER,
+            ETHEREUM_STATIC_QUOTER,
             abi.encodeWithSelector(IUniswapV3StaticQuoter.quote.selector),
             uint64(0)
         );
@@ -132,9 +138,9 @@ contract HashflowFallbackRouterTest is FallbackRouterAssertions, TestUtils {
     function testConstructorRejectsZeroAddress() public {
         vm.expectRevert(HashflowFallbackRouter__AddressZero.selector);
         new HashflowFallbackRouter(
-            IPoolManager(POOL_MANAGER),
+            IPoolManager(ETHEREUM_POOL_MANAGER),
             FLUIDV1_LIQUIDITY,
-            IUniswapV3StaticQuoter(UNISWAP_V3_STATIC_QUOTER),
+            IUniswapV3StaticQuoter(ETHEREUM_STATIC_QUOTER),
             address(0)
         );
     }
