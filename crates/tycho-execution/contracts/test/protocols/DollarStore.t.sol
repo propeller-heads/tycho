@@ -1,6 +1,13 @@
 pragma solidity ^0.8.26;
 
+import "../TestUtils.sol";
 import "../TychoRouterTestSetup.sol";
+import {ALICE, Constants, USDC_ADDR, USDS_ADDR} from "../Constants.sol";
+import {
+    DOLLARSTORE,
+    DollarStoreDeployment
+} from "../deployments/DollarStore.sol";
+import {SkyDeployment} from "../deployments/Sky.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {
     IERC20Metadata
@@ -14,6 +21,9 @@ import {
 } from "../../src/executors/DollarStoreExecutor.sol";
 import {TransferManager} from "../../src/TransferManager.sol";
 import {TychoRouter__NegativeSlippage} from "@src/TychoRouterV3.sol";
+
+address constant USDG_ADDR =
+    address(0xe343167631d89B6Ffc58B88d6b7fB0228795491D);
 
 contract DollarStoreExecutorExposed is DollarStoreExecutor {
     constructor(address store_) DollarStoreExecutor(store_) {}
@@ -442,7 +452,11 @@ contract DollarStoreExecutorTest is TestUtils, Constants {
     }
 }
 
-contract DollarStoreRouterTest is TychoRouterTestSetup {
+contract DollarStoreRouterTest is
+    TychoRouterTestSetup,
+    DollarStoreDeployment,
+    SkyDeployment
+{
     function getForkBlock() public pure override returns (uint256) {
         return DOLLARSTORE_FORK_BLOCK;
     }

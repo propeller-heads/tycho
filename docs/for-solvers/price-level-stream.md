@@ -73,6 +73,8 @@ The guard is deliberately loose. Between quoting and inclusion the builder usual
 
 Quotes target the block currently being built, so the stream marks every update partial: an update supersedes the previous one for the pairs it contains and says nothing about the pairs it omits. Each update carries the block its message targets, a removal the newest accepted block. That number never decreases while the stream serves something. Once every component has turned stale, the stream judges the next accepted message as a first message, which may carry a lower block — that is how it recovers from a message with an implausible block, and why you must not order updates by block number across such a gap.
 
+Each state carries its message's block too, as `block_number()`. The state a swap returns keeps it, and so does a recording. A recording made before the field existed reads back as `None`.
+
 `stale_after(duration)` overrides the window, up to one hour. Set it shorter than the age messages arrive with and the stream rejects every one of them as `too_old`, which the rejection counter and a WARN log both show.
 
 ## The V2 message

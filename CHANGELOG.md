@@ -1,3 +1,229 @@
+## [0.557.2](https://github.com/propeller-heads/tycho/compare/0.557.1...0.557.2) (2026-12-09)
+
+
+### Bug Fixes
+
+* **deps:** bump AWS SDK crates for RUSTSEC-2026-0661 ([1648e26](https://github.com/propeller-heads/tycho/commit/1648e26b8c4f08e5c4e44ca62fbd613c1cbf24ae))
+
+## [0.557.1](https://github.com/propeller-heads/tycho/compare/0.557.0...0.557.1) (2026-12-09)
+
+
+### Bug Fixes
+
+* **execution:** declare an executor's deployment in its integration PR ([37dccc4](https://github.com/propeller-heads/tycho/commit/37dccc409be6aab96e56cfab282002b8abe5d7b7))
+
+## [0.557.0](https://github.com/propeller-heads/tycho/compare/0.556.0...0.557.0) (2026-12-09)
+
+
+### Features
+
+* **baibai:** update BaiBai Base pAMM integration for v2.2 PropVaults ([3bf807d](https://github.com/propeller-heads/tycho/commit/3bf807d7230cf4c003e4871a688a34d20c512066))
+
+
+### Bug Fixes
+
+* **baibai:** price books at next block, check _CUSTOM_PRICER flag, and skip reverting pairs ([2271395](https://github.com/propeller-heads/tycho/commit/2271395ad8f058320c0a97959ab503ba8deb77bb))
+* **tycho-execution:** update BaiBai v2.2 quoteFor gas and fork tests to block 64,740,000 ([b093b8d](https://github.com/propeller-heads/tycho/commit/b093b8dd09be9ea9d40944f741b3e5b05033299c))
+
+## [0.556.0](https://github.com/propeller-heads/tycho/compare/0.555.1...0.556.0) (2026-12-09)
+
+
+### Features
+
+* **execution:** register the deployed ElFomoFi executors ([29c09a4](https://github.com/propeller-heads/tycho/commit/29c09a4fb2606fb697ccccc775131db00e12dfe3))
+
+## [0.555.1](https://github.com/propeller-heads/tycho/compare/0.555.0...0.555.1) (2026-12-08)
+
+
+### Bug Fixes
+
+* **simulation:** pick the deepest revert or highest Ready block ([be1f46a](https://github.com/propeller-heads/tycho/commit/be1f46aa5aca719066b76739461fbfdcd88de282))
+* **simulation:** take the update block from a Ready stream ([b671a5c](https://github.com/propeller-heads/tycho/commit/b671a5c961125926e7be689e82d523887bd2bd41))
+
+## [0.555.0](https://github.com/propeller-heads/tycho/compare/0.554.0...0.555.0) (2026-12-08)
+
+
+### Features
+
+* **router-trades:** index arc and elysium trades ([6f48303](https://github.com/propeller-heads/tycho/commit/6f48303cbcc69ca180c0d76b5a1f72840c9ce570))
+* **router-trades:** pin the arc and elysium pricing tokens ([ac862e4](https://github.com/propeller-heads/tycho/commit/ac862e4189b8e20da4940968992676870e86808f))
+
+
+### Bug Fixes
+
+* **client:** stop a full buffer from stalling the connection for 5 s ([8711793](https://github.com/propeller-heads/tycho/commit/871179387d0b47eb9711ee6000d1b8cf37b8e4f1))
+* **router-trades:** name the arc executors missing from executors.sql ([a228f2a](https://github.com/propeller-heads/tycho/commit/a228f2af24c284f94940e8700dc785c195fe037c))
+
+## [0.554.0](https://github.com/propeller-heads/tycho/compare/0.553.1...0.554.0) (2026-12-08)
+
+
+### ⚠ BREAKING CHANGES
+
+* **client:** to the public RPCClient trait: both methods change
+return type, so code that iterated the result must choose between
+into_components() and into_not_paused(). The crate's tests compile
+again in the next commit.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+### Features
+
+* **client:** apply pauses the synchronizer skips while starting ([92acb6a](https://github.com/propeller-heads/tycho/commit/92acb6a4ce819187df209cf25aa9cfe88278dc97))
+* **client:** return paused ids with protocol components ([c40b1fc](https://github.com/propeller-heads/tycho/commit/c40b1fcac20deeee300e9a8393052a355919aaad))
+* **client:** skip paused components when fetching ones to track ([39a7245](https://github.com/propeller-heads/tycho/commit/39a72451b46acc359bce6f96ef9f5a3cda156d3b))
+* **client:** stop and resume tracking on pause and unpause events ([cb27303](https://github.com/propeller-heads/tycho/commit/cb2730311b6df7ec79ee3009df2d10fbb64d0174))
+* **indexer:** put admin pause events on outgoing block messages ([0efba08](https://github.com/propeller-heads/tycho/commit/0efba08e4078a05b4e8ed60f93021c255b46b4f0))
+* **indexer:** read stored component TVL in the extractor gateway ([4677a80](https://github.com/propeller-heads/tycho/commit/4677a80320ae5cab82f40032217b740323228e10))
+* **indexer:** send partial-block pause events to full-block clients ([524be14](https://github.com/propeller-heads/tycho/commit/524be1447c786a43f9c42f247e87ae56287054ba))
+
+
+### Bug Fixes
+
+* **client:** fetch again a component unpaused while its fetch ran ([c181a5a](https://github.com/propeller-heads/tycho/commit/c181a5a6da526a5f0949bc9c02c4021a5b773e0c))
+* **client:** fetch snapshots of components unpaused on a quick restart ([5bb8875](https://github.com/propeller-heads/tycho/commit/5bb88752f70f77c7054edad3b80b2e933862b27a))
+* **client:** keep pauses found while starting across failed attempts ([c870ffc](https://github.com/propeller-heads/tycho/commit/c870ffc8fc86b2131b9f1df07affbc3904639875))
+* **client:** let pause events win over the server's pause answers ([963d878](https://github.com/propeller-heads/tycho/commit/963d878c85dcf3d95278c1f1ce8217d947b6c710))
+* **client:** re-add components unpaused at startup under a TVL filter ([a91f9a5](https://github.com/propeller-heads/tycho/commit/a91f9a50a8f933df70b2c9001edf207773fc3997))
+
+
+### Performance Improvements
+
+* **indexer:** take the pause registry write lock only to drain events ([a173a93](https://github.com/propeller-heads/tycho/commit/a173a93ddb704679a097ba597b36011c10349e19))
+
+## [0.553.1](https://github.com/propeller-heads/tycho/compare/0.553.0...0.553.1) (2026-12-08)
+
+
+### Bug Fixes
+
+* **client:** count consecutive failed reconnects only ([5ca855e](https://github.com/propeller-heads/tycho/commit/5ca855eecb18e904b8a698d93600dfde976a7464))
+* **client:** mark streams far behind the tip stale, and warn ([f6bc8be](https://github.com/propeller-heads/tycho/commit/f6bc8beeced81e58af4e6fa5110fb182d53b823f))
+* **client:** treat a stream restarting behind the tip as stale ([418edd8](https://github.com/propeller-heads/tycho/commit/418edd89c81792d6f2955a81639307c181754789))
+
+## [0.553.0](https://github.com/propeller-heads/tycho/compare/0.552.2...0.553.0) (2026-12-07)
+
+
+### Features
+
+* **price-level-stream:** carry the Titan block on each ladder state ([6cb65ef](https://github.com/propeller-heads/tycho/commit/6cb65ef70f08f358f9b0270c16f3dc8cb7f780ed))
+
+## [0.552.2](https://github.com/propeller-heads/tycho/compare/0.552.1...0.552.2) (2026-12-07)
+
+
+### Bug Fixes
+
+* **execution:** restore the Etherscan-API response parse ([4e12b9e](https://github.com/propeller-heads/tycho/commit/4e12b9ed433c344678ca23f86c7ccea995bfb05b))
+
+## [0.552.1](https://github.com/propeller-heads/tycho/compare/0.552.0...0.552.1) (2026-12-07)
+
+
+### Bug Fixes
+
+* **claude:** drop the open-PR listing from tycho-review step 7 ([498ed5f](https://github.com/propeller-heads/tycho/commit/498ed5fb9706c019efab34fede996739780503ab))
+* **deps:** bump serde_json to 1.0.157 for RUSTSEC advisories ([907ce48](https://github.com/propeller-heads/tycho/commit/907ce480df847abf9dbe4ab78b1dbd4da5b01bee))
+* **release:** stop linking libpq into the macOS client binary ([44f705c](https://github.com/propeller-heads/tycho/commit/44f705c0e3df042a5e8ee8b1b858d5ad6cd6690f)), closes [#1346](https://github.com/propeller-heads/tycho/issues/1346)
+
+## [0.552.0](https://github.com/propeller-heads/tycho/compare/0.551.2...0.552.0) (2026-12-07)
+
+
+### Features
+
+* **execution:** register the Kipseli executor on Base ([f92c190](https://github.com/propeller-heads/tycho/commit/f92c190f463ac668bca255617961f2add358157f))
+
+## [0.551.2](https://github.com/propeller-heads/tycho/compare/0.551.1...0.551.2) (2026-12-04)
+
+
+### Bug Fixes
+
+* **simulation:** raise LunarBase gas estimate to 240k ([8d812bb](https://github.com/propeller-heads/tycho/commit/8d812bbdecee77a3d3de5d007483bbea15fe8a07))
+* **simulation:** set LunarBase gas estimate to 150k ([d9e64d7](https://github.com/propeller-heads/tycho/commit/d9e64d7595e0f89333fada76c2013c044ec1f253))
+
+## [0.551.1](https://github.com/propeller-heads/tycho/compare/0.551.0...0.551.1) (2026-12-04)
+
+
+### Bug Fixes
+
+* **price-level-stream:** register ElZorro's new address with measured gas ([36858a7](https://github.com/propeller-heads/tycho/commit/36858a7baf7dda58348cba9d3edf9dbb3888d954))
+
+## [0.551.0](https://github.com/propeller-heads/tycho/compare/0.550.1...0.551.0) (2026-12-04)
+
+
+### Features
+
+* **execution:** cap ElFomoFi input at the book's limit ([cad221b](https://github.com/propeller-heads/tycho/commit/cad221b08830e9d65287a8f5b6856eb3d6ef0e0a))
+* **execution:** execute ElFomoFi swaps ([bf5167e](https://github.com/propeller-heads/tycho/commit/bf5167eb674e2ee93021b3c377feff965e5ed8c6))
+* **execution:** execute ElFomoFi through a fallback router ([468c8ec](https://github.com/propeller-heads/tycho/commit/468c8ece26991cdbe5863298585a66c7759a7f96))
+* **execution:** let ElFomoFi swaps name their input limit ([fe0f3ea](https://github.com/propeller-heads/tycho/commit/fe0f3ea693cb404f838e77a72ed872219ee1deec))
+* **execution:** use ElFomoFi partner id 299 ([ee29f42](https://github.com/propeller-heads/tycho/commit/ee29f42e5b04c559dc986c89ff0a96b48d58a6b4))
+* **integration-test:** add the ElFomoFi pAMM venue ([082e0a2](https://github.com/propeller-heads/tycho/commit/082e0a2cec5d5724aae29c9c3d71fa4a49873a5f))
+* **simulation:** publish ElFomoFi books for its fallback router ([82b4ca5](https://github.com/propeller-heads/tycho/commit/82b4ca5fc8811d8b6f46e9a51833d7f7218ca4e1))
+* **simulation:** stream ElFomoFi books as pAMM states ([edff68c](https://github.com/propeller-heads/tycho/commit/edff68c8a746de4c7d56881df14e387ab0f81d82))
+
+
+### Bug Fixes
+
+* **execution:** drop the ElFomoFi slippage_bps encoder config ([0804ad9](https://github.com/propeller-heads/tycho/commit/0804ad926f27f50179f648d2dc465edebfdc90b5))
+* **simulation:** charge ElFomoFi swaps on Base their current gas ([45fc538](https://github.com/propeller-heads/tycho/commit/45fc538e554ef727bf64ce639fc2dcfe8379922f))
+* **simulation:** ElFomoFi review follow-ups ([f6cdf14](https://github.com/propeller-heads/tycho/commit/f6cdf14ea9e4f3c98fe5a87992aff5595e023945))
+* **simulation:** raise ElFomoFi gas to its current cost on Base and Robinhood ([a96e8b6](https://github.com/propeller-heads/tycho/commit/a96e8b6d9a0b1b44fcfbcac66402d4c515f93195))
+* **simulation:** use up an ElFomoFi direction once its output is paid ([b15bb4d](https://github.com/propeller-heads/tycho/commit/b15bb4db8a8ba0aa3a1c4019910a1432fa821d49))
+
+## [0.550.1](https://github.com/propeller-heads/tycho/compare/0.550.0...0.550.1) (2026-12-04)
+
+
+### Bug Fixes
+
+* **test runner:** price each ladder direction as the trade it tests ([7b68506](https://github.com/propeller-heads/tycho/commit/7b6850666930867ad62365010c63263aa24d438e))
+
+## [0.550.0](https://github.com/propeller-heads/tycho/compare/0.549.0...0.550.0) (2026-12-03)
+
+
+### ⚠ BREAKING CHANGES
+
+* **tycho-simulation:** code that makes `AfterSwapParameters` with a struct literal must set
+`pool_after_swap`. A handler that does not read the pool can use `PoolAfterSwap::default()`.
+
+### Features
+
+* **common:** add the admin pause request and response DTOs ([0ec6776](https://github.com/propeller-heads/tycho/commit/0ec6776bcdf1e7c223374d523b708cab96f07497))
+* **execution:** let a caller set a solution's min_amount_out ([038602c](https://github.com/propeller-heads/tycho/commit/038602ccc1a2e708303ee6bd7fcb1d316e7ecfb3))
+* **indexer:** answer admin requests to pause and unpause components ([f014a1a](https://github.com/propeller-heads/tycho/commit/f014a1a0a1363a510b4f3fcc10603c2712605647))
+* **indexer:** serve the admin pause endpoints from the indexer ([669035f](https://github.com/propeller-heads/tycho/commit/669035f7c0ea66050171ede440b0eb9ef0ea2831))
+* **storage:** look up the protocol system of components ([2c661fa](https://github.com/propeller-heads/tycho/commit/2c661fac3e5d7f97523dbbc54645312b23f7f3c0))
+* **storage:** unpause only the pauses of one protocol system ([dbbdd0f](https://github.com/propeller-heads/tycho/commit/dbbdd0fac486b01d295dea91c58b25e8b52f6883))
+* **tycho-simulation:** add types for the V4 pool after a swap ([e342272](https://github.com/propeller-heads/tycho/commit/e342272de2f0218cd3e98fdfd1babfaa00ab71d3))
+* **tycho-simulation:** carry the post-swap pool in AfterSwapParameters ([3c51e16](https://github.com/propeller-heads/tycho/commit/3c51e160c81ba803dbef219af60306645dc3e159))
+
+
+### Bug Fixes
+
+* **tycho-simulation:** give the hook handler the V4 pool after the swap ([6447f82](https://github.com/propeller-heads/tycho/commit/6447f82fa50e038bf40fd674facd526e4928efdd))
+* **tycho-simulation:** keep InvalidInput when afterSwap refuses a swap ([229589a](https://github.com/propeller-heads/tycho/commit/229589aa79880894d2db6184098feba501099792))
+* **tycho-simulation:** record the fees that a V4 swap accrues ([c0c6966](https://github.com/propeller-heads/tycho/commit/c0c6966b24a8c6d47cccbd77fdf9eaf84027d40e))
+* **tycho-simulation:** run generic V4 afterSwap on the post-swap price ([3032fd1](https://github.com/propeller-heads/tycho/commit/3032fd12f118f36ae2e20a607c82ed86af969c6a))
+* **tycho-simulation:** write the swap fee state before generic afterSwap ([54989c8](https://github.com/propeller-heads/tycho/commit/54989c8f3f27760ceafd91976ad25b7af848cdf4))
+
+## [0.549.0](https://github.com/propeller-heads/tycho/compare/0.548.1...0.549.0) (2026-12-03)
+
+
+### Features
+
+* **execution:** enable Slipstreams fallbacks where the forks run ([809001e](https://github.com/propeller-heads/tycho/commit/809001e4a30c077ad04b71d3f3c2e4661d8cf857))
+* **execution:** list the redeployed fallback executors ([f0ac2fd](https://github.com/propeller-heads/tycho/commit/f0ac2fd4465ada3ec3912b6973583a6d86831bcd))
+* **execution:** list the Uniswap V3 fallback forks explicitly ([5664036](https://github.com/propeller-heads/tycho/commit/56640360b1cc7ee3f9e852af6e0bc5138f8c104c))
+* **execution:** quote Slipstreams fallbacks by simulation ([d90e5c3](https://github.com/propeller-heads/tycho/commit/d90e5c390d9b6df3c0b8d2e9a21a69300b8d498c))
+* **execution:** register the redeployed fallback routers and executors ([782765f](https://github.com/propeller-heads/tycho/commit/782765fb08a7861781179f9228003a4b8f047a5f))
+* **execution:** simulate a fallback the static quoter cannot price ([0bdfeaa](https://github.com/propeller-heads/tycho/commit/0bdfeaa490900e248c4e7054219b051055f3ab73))
+
+
+### Bug Fixes
+
+* point Base fallback references at the redeployed routers ([4b33638](https://github.com/propeller-heads/tycho/commit/4b336382ed9fb9ffcbd28993eed86d1c67e4e587))
+
+
+### Reverts
+
+* Revert "feat(execution): simulate a fallback the static quoter cannot price" ([637b1dd](https://github.com/propeller-heads/tycho/commit/637b1dd6392666586e82a7a8ad8250d141b934ba))
+
 ## [0.548.1](https://github.com/propeller-heads/tycho/compare/0.548.0...0.548.1) (2026-12-02)
 
 

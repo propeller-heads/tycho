@@ -26,20 +26,27 @@ env:
 
 jobs:
   # Detects whether any Rust-relevant paths changed in the PR, or in the merge
-  # queue group (diffed against the group's base on main).
+  # queue group (diffed against the group's base on main), and whether this
+  # workflow already passed on the group's PR for the same file tree.
   # On a PR or merge queue group, the matching skip-* jobs run in place of the
-  # real CI jobs only when this outputs rust == 'false', producing green checks
-  # so branch protection rules that require "Rust CI / <job-name>" are
-  # satisfied. An empty output (detection failed) runs the real jobs. Outside a
-  # PR (push/workflow_call/workflow_dispatch) the real jobs always run.
+  # real CI jobs only when this outputs rust == 'false' or pr-run-passed ==
+  # 'true', producing green checks so branch protection rules that require
+  # "Rust CI / <job-name>" are satisfied. An empty output (detection failed)
+  # runs the real jobs. Outside a PR (push/workflow_call/workflow_dispatch) the
+  # real jobs always run.
   changes:
     name: Detect Rust changes
     runs-on: ubuntu-latest
     # continue-on-error so non-PR triggers (workflow_call, push) don't block
     # dependent jobs if changed-files has no base ref to compare against.
     continue-on-error: true
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
     outputs:
       rust: ${{ steps.filter.outputs.any_changed }}
+      pr-run-passed: ${{ steps.pr-run.outputs.passed }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
         with:
@@ -58,10 +65,19 @@ jobs:
             mise.lock
             .github/workflows/ci-rust.yaml
 
+      # A failed lookup leaves the output empty, which runs the real jobs.
+      - uses: ./.github/actions/pr-run-passed
+        id: pr-run
+        if: github.event_name == 'merge_group'
+        continue-on-error: true
+        with:
+          workflow: ci-rust.yaml
+          pr-event: pull_request
+
   lint:
     name: Lint (fmt + clippy)
     needs: [changes]
-    if: needs.changes.outputs.rust != 'false' || !(github.event_name == 'pull_request' || github.event_name == 'merge_group')
+    if: (needs.changes.outputs.rust != 'false' && needs.changes.outputs.pr-run-passed != 'true') || !(github.event_name == 'pull_request' || github.event_name == 'merge_group')
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -90,15 +106,15 @@ jobs:
   lint-skip:
     name: Lint (fmt + clippy)
     needs: [changes]
-    if: needs.changes.outputs.rust == 'false' && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
+    if: (needs.changes.outputs.rust == 'false' || needs.changes.outputs.pr-run-passed == 'true') && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
     runs-on: ubuntu-latest
     steps:
-      - run: echo "No Rust changes detected, skipping lint"
+      - run: echo "No Rust changes, or the PR run passed on this tree; skipping lint"
 
   test-unit:
     name: Unit tests (no external deps)
     needs: [changes]
-    if: needs.changes.outputs.rust != 'false' || !(github.event_name == 'pull_request' || github.event_name == 'merge_group')
+    if: (needs.changes.outputs.rust != 'false' && needs.changes.outputs.pr-run-passed != 'true') || !(github.event_name == 'pull_request' || github.event_name == 'merge_group')
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -134,15 +150,15 @@ jobs:
   test-unit-skip:
     name: Unit tests (no external deps)
     needs: [changes]
-    if: needs.changes.outputs.rust == 'false' && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
+    if: (needs.changes.outputs.rust == 'false' || needs.changes.outputs.pr-run-passed == 'true') && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
     runs-on: ubuntu-latest
     steps:
-      - run: echo "No Rust changes detected, skipping unit tests"
+      - run: echo "No Rust changes, or the PR run passed on this tree; skipping unit tests"
 
   test-db:
     name: DB tests (postgres)
     needs: [changes]
-    if: needs.changes.outputs.rust != 'false' || !(github.event_name == 'pull_request' || github.event_name == 'merge_group')
+    if: (needs.changes.outputs.rust != 'false' && needs.changes.outputs.pr-run-passed != 'true') || !(github.event_name == 'pull_request' || github.event_name == 'merge_group')
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -230,15 +246,15 @@ jobs:
   test-db-skip:
     name: DB tests (postgres)
     needs: [changes]
-    if: needs.changes.outputs.rust == 'false' && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
+    if: (needs.changes.outputs.rust == 'false' || needs.changes.outputs.pr-run-passed == 'true') && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
     runs-on: ubuntu-latest
     steps:
-      - run: echo "No Rust changes detected, skipping DB tests"
+      - run: echo "No Rust changes, or the PR run passed on this tree; skipping DB tests"
 
   doc:
     name: Rustdoc
     needs: [changes]
-    if: needs.changes.outputs.rust != 'false' || !(github.event_name == 'pull_request' || github.event_name == 'merge_group')
+    if: (needs.changes.outputs.rust != 'false' && needs.changes.outputs.pr-run-passed != 'true') || !(github.event_name == 'pull_request' || github.event_name == 'merge_group')
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -261,15 +277,15 @@ jobs:
   doc-skip:
     name: Rustdoc
     needs: [changes]
-    if: needs.changes.outputs.rust == 'false' && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
+    if: (needs.changes.outputs.rust == 'false' || needs.changes.outputs.pr-run-passed == 'true') && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
     runs-on: ubuntu-latest
     steps:
-      - run: echo "No Rust changes detected, skipping doc check"
+      - run: echo "No Rust changes, or the PR run passed on this tree; skipping doc check"
 
   check-no-default-features:
     name: Check (no default features)
     needs: [changes]
-    if: needs.changes.outputs.rust != 'false' || !(github.event_name == 'pull_request' || github.event_name == 'merge_group')
+    if: (needs.changes.outputs.rust != 'false' && needs.changes.outputs.pr-run-passed != 'true') || !(github.event_name == 'pull_request' || github.event_name == 'merge_group')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -292,7 +308,7 @@ jobs:
   check-no-default-features-skip:
     name: Check (no default features)
     needs: [changes]
-    if: needs.changes.outputs.rust == 'false' && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
+    if: (needs.changes.outputs.rust == 'false' || needs.changes.outputs.pr-run-passed == 'true') && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
     runs-on: ubuntu-latest
     steps:
-      - run: echo "No Rust changes detected, skipping no-default-features check"
+      - run: echo "No Rust changes, or the PR run passed on this tree; skipping no-default-features check"

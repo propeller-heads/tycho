@@ -11,6 +11,8 @@ import {
     FermiSwapExecutor__InvalidDataLength
 } from "../../src/executors/FermiSwapExecutor.sol";
 import {TransferManager} from "../../src/TransferManager.sol";
+import {ALICE, USDC_ADDR, WETH_ADDR} from "../Constants.sol";
+import {FERMI_SWAPPER, FermiSwapDeployment} from "../deployments/FermiSwap.sol";
 
 contract FermiSwapExecutorExposed is FermiSwapExecutor {
     constructor(address fermiSwapper_) FermiSwapExecutor(fermiSwapper_) {}
@@ -117,7 +119,7 @@ contract FermiSwapExecutorTest is TestUtils, Constants {
     }
 }
 
-contract FermiSwapRouterTest is TychoRouterTestSetup {
+contract FermiSwapRouterTest is TychoRouterTestSetup, FermiSwapDeployment {
     // The state just before the real fill that FermiSwapExecutorTest replays, in block 26443801.
     bytes32 constant FILL_TX =
         0x16927066210ca504b19c8de4d97586594d27ae66e72228b629366b2fd604d436;

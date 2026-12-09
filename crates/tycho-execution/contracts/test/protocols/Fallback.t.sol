@@ -31,6 +31,32 @@ import {
 } from "../../src/fallback/PropAMMFallbackRouter.sol";
 import {UniswapV2Math__ZeroReserves} from "../../lib/UniswapV2Math.sol";
 import {IUniswapV3StaticQuoter} from "@interfaces/IUniswapV3StaticQuoter.sol";
+import {
+    ALICE,
+    DAI_ADDR,
+    USDC_ADDR,
+    USDE_ADDR,
+    USDT_ADDR,
+    WETH_ADDR
+} from "../Constants.sol";
+import {PropAMMFallbackDeployment} from "../deployments/PropAMMFallback.sol";
+import {
+    DAI_WETH_UNIV2_POOL,
+    UniswapV2Deployment,
+    USDC_WETH_USV2
+} from "../deployments/UniswapV2.sol";
+import {TRICRYPTO_POOL, TRIPOOL} from "../deployments/Curve.sol";
+import {FLUIDV1_LIQUIDITY} from "../deployments/FluidV1.sol";
+import {USDC_WETH_USV3} from "../deployments/UniswapV3.sol";
+import {
+    BASE_STATIC_QUOTER,
+    ETHEREUM_STATIC_QUOTER
+} from "../deployments/TychoFallbackRouter.sol";
+import {
+    BASE_POOL_MANAGER,
+    ETHEREUM_POOL_MANAGER
+} from "../deployments/UniswapV4.sol";
+import {SLIPSTREAMS_WETH_USDC_POOL} from "../deployments/Slipstreams.sol";
 
 /// @notice Builds the protocol entries `TychoFallbackRouter` decodes.
 library FallbackSwaps {
@@ -106,6 +132,12 @@ library FallbackSwaps {
     function aerodromeV1(address pool) internal pure returns (bytes memory) {
         return abi.encodePacked(
             uint8(TychoFallbackRouter.FallbackProtocol.AerodromeV1), pool
+        );
+    }
+
+    function slipstreams(address pool) internal pure returns (bytes memory) {
+        return abi.encodePacked(
+            uint8(TychoFallbackRouter.FallbackProtocol.Slipstreams), pool
         );
     }
 }
@@ -298,9 +330,9 @@ abstract contract PropAMMFallbackRouterTestBase is
     function setUp() public virtual {
         vm.createSelectFork(vm.rpcUrl("mainnet"), getForkBlock());
         router = new PropAMMFallbackRouter(
-            IPoolManager(POOL_MANAGER),
+            IPoolManager(ETHEREUM_POOL_MANAGER),
             FLUIDV1_LIQUIDITY,
-            IUniswapV3StaticQuoter(UNISWAP_V3_STATIC_QUOTER)
+            IUniswapV3StaticQuoter(ETHEREUM_STATIC_QUOTER)
         );
         pamm = new MockPropAMM();
     }
@@ -387,6 +419,7 @@ contract PropAMMFallbackRouterTest is PropAMMFallbackRouterTestBase {
         assertEq(uint8(TychoFallbackRouter.FallbackProtocol.Curve), 3);
         assertEq(uint8(TychoFallbackRouter.FallbackProtocol.FluidV1), 4);
         assertEq(uint8(TychoFallbackRouter.FallbackProtocol.AerodromeV1), 5);
+        assertEq(uint8(TychoFallbackRouter.FallbackProtocol.Slipstreams), 6);
     }
 
     /// 30 bps is the highest accepted fee; 31 reverts naming the value. The
@@ -434,13 +467,14 @@ contract PropAMMFallbackRouterTest is PropAMMFallbackRouterTestBase {
     function testProtocolDataLengthGuards() public {
         deal(USDC_ADDR, address(router), USDC_IN);
 
-        bytes[] memory entries = new bytes[](6);
+        bytes[] memory entries = new bytes[](7);
         entries[0] = FallbackSwaps.uniswapV2(USDC_WETH_USV2, 30);
         entries[1] = FallbackSwaps.uniswapV3(USDC_WETH_USV3);
         entries[2] = FallbackSwaps.uniswapV4(100, 1, address(0), bytes(""));
         entries[3] = FallbackSwaps.curve(TRIPOOL, 1, 0, 1);
         entries[4] = FallbackSwaps.fluidV1(FLUIDV1_LIQUIDITY, true);
         entries[5] = FallbackSwaps.aerodromeV1(USDC_WETH_USV2);
+        entries[6] = FallbackSwaps.slipstreams(USDC_WETH_USV3);
 
         TychoFallbackRouter.Swap memory swap_ =
             FallbackSwaps.swap(USDC_ADDR, WETH_ADDR, USDC_IN, BOB);
@@ -1045,7 +1079,7 @@ contract PropAMMFallbackRouterMultichainTest is PropAMMFallbackRouterTestBase {
         PropAMMFallbackRouter noV4 = new PropAMMFallbackRouter(
             IPoolManager(address(0)),
             FLUIDV1_LIQUIDITY,
-            IUniswapV3StaticQuoter(UNISWAP_V3_STATIC_QUOTER)
+            IUniswapV3StaticQuoter(ETHEREUM_STATIC_QUOTER)
         );
         TychoFallbackRouter.Swap memory swap_ =
             FallbackSwaps.swap(USDE_ADDR, USDT_ADDR, 100 ether, BOB);
@@ -1067,9 +1101,9 @@ contract PropAMMFallbackRouterMultichainTest is PropAMMFallbackRouterTestBase {
     /// Same for a chain without Fluid.
     function testFluidV1UnavailableWithoutLiquidity() public {
         PropAMMFallbackRouter noFluid = new PropAMMFallbackRouter(
-            IPoolManager(POOL_MANAGER),
+            IPoolManager(ETHEREUM_POOL_MANAGER),
             address(0),
-            IUniswapV3StaticQuoter(UNISWAP_V3_STATIC_QUOTER)
+            IUniswapV3StaticQuoter(ETHEREUM_STATIC_QUOTER)
         );
         deal(USDC_ADDR, address(noFluid), USDC_IN);
 
@@ -1237,19 +1271,12 @@ contract PropAMMFallbackRouterFluidTest is PropAMMFallbackRouterTestBase {
     }
 }
 
-/// @notice Aerodrome V1 lives on Base. Base has no Fluid, so this is also a deployment with
+/// @notice Aerodrome V1 and Slipstreams live on Base. Base has no Fluid, so this is also a deployment with
 /// that slot zeroed.
 contract PropAMMFallbackRouterAerodromeTest is
     PropAMMFallbackRouterTestBase,
     AerodromeV1TestBase
 {
-    /// Uniswap V4's PoolManager on Base, from `executor_deployments.json`.
-    address constant BASE_POOL_MANAGER =
-        0x498581fF718922c3f8e6A244956aF099B2652b2b;
-    /// Eden's Uniswap V3 static quoter on Base, from `deploy-fallback-router.js`.
-    address constant BASE_STATIC_QUOTER =
-        0x28aF629a9F3ECE3c8D9F0b7cCf6349708CeC8cFb;
-
     /// The block `AerodromeV1.t.sol` forks at, where both pools hold liquidity.
     uint256 constant FORK_BLOCK = 44_682_102;
 
@@ -1265,6 +1292,62 @@ contract PropAMMFallbackRouterAerodromeTest is
             IUniswapV3StaticQuoter(BASE_STATIC_QUOTER)
         );
         pamm = new MockPropAMM();
+    }
+
+    /// Eden's static quoter decodes `slot0` as seven words. A Slipstreams pool returns six.
+    function testUniswapV3QuoteOfSlipstreamsPool() public {
+        deal(BASE_WETH, address(router), 1 ether);
+
+        vm.expectRevert();
+        _quoteFallback(
+            FallbackSwaps.swap(BASE_WETH, BASE_USDC, 1 ether, BOB),
+            FallbackSwaps.uniswapV3(SLIPSTREAMS_WETH_USDC_POOL)
+        );
+    }
+
+    function testSlipstreamsQuoteMatchesFill() public {
+        uint256 amountIn = 1 ether;
+        TychoFallbackRouter.Swap memory swap_ =
+            FallbackSwaps.swap(BASE_WETH, BASE_USDC, amountIn, BOB);
+        bytes memory slipstreams =
+            FallbackSwaps.slipstreams(SLIPSTREAMS_WETH_USDC_POOL);
+        deal(BASE_WETH, address(router), amountIn);
+
+        uint256 quoted = _quoteFallback(swap_, slipstreams);
+        assertGt(quoted, 0);
+        // The simulation rolled back.
+        assertEq(IERC20(BASE_WETH).balanceOf(address(router)), amountIn);
+        assertEq(IERC20(BASE_USDC).balanceOf(BOB), 0);
+
+        router.swap(swap_, address(pamm), slipstreams);
+
+        assertEq(IERC20(BASE_USDC).balanceOf(BOB), quoted);
+        _assertRouterDrained(BASE_WETH, BASE_USDC);
+    }
+
+    function testSlipstreamsQuotedAbovePropAMM() public {
+        uint256 amountIn = 1 ether;
+        // 1 USDC per WETH.
+        pamm.setPrice(BASE_WETH, BASE_USDC, 1e6);
+        deal(BASE_USDC, address(pamm), 1e6);
+        deal(BASE_WETH, address(router), amountIn);
+
+        _expectFallbackSwap(
+            BASE_WETH,
+            BASE_USDC,
+            amountIn,
+            TychoFallbackRouter.FallbackProtocol.Slipstreams,
+            TychoFallbackRouter.FallbackReason.FallbackQuotedHigher
+        );
+        router.swap(
+            FallbackSwaps.swap(BASE_WETH, BASE_USDC, amountIn, BOB),
+            address(pamm),
+            FallbackSwaps.slipstreams(SLIPSTREAMS_WETH_USDC_POOL)
+        );
+
+        assertGt(IERC20(BASE_USDC).balanceOf(BOB), 1e6);
+        assertEq(IERC20(BASE_WETH).balanceOf(address(pamm)), 0);
+        _assertRouterDrained(BASE_WETH, BASE_USDC);
     }
 
     /// The pool's own quote is the fill: Solidly pools price their fee and
@@ -1376,7 +1459,11 @@ contract PropAMMFallbackRouterAerodromeTest is
 
 /// @notice The same claim through the whole TychoRouter: the swap's input lands at the fallback
 /// router, not at a pool, which is what makes the retry fundable.
-contract PropAMMFallbackExecutorTest is TychoRouterTestSetup {
+contract PropAMMFallbackExecutorTest is
+    TychoRouterTestSetup,
+    PropAMMFallbackDeployment,
+    UniswapV2Deployment
+{
     MockPropAMM pamm;
 
     /// Measured at getForkBlock() against the pools each test names, so the
@@ -1413,7 +1500,9 @@ contract PropAMMFallbackExecutorTest is TychoRouterTestSetup {
         assertTrue(success, "Call Failed");
         assertEq(IERC20(WETH_ADDR).balanceOf(ALICE), SINGLE_WETH_OUT);
         assertEq(IERC20(USDC_ADDR).balanceOf(tychoRouterAddr), 0);
-        assertEq(IERC20(USDC_ADDR).balanceOf(address(propAMMFallbackRouter)), 0);
+        assertEq(
+            IERC20(USDC_ADDR).balanceOf(address(_propAMMFallbackRouter)), 0
+        );
     }
 
     /// The `sushiswap_v2` fork name, encoded in Rust, fills through the Uniswap V2 fallback path
@@ -1433,7 +1522,9 @@ contract PropAMMFallbackExecutorTest is TychoRouterTestSetup {
         assertTrue(success, "Call Failed");
         assertEq(IERC20(WETH_ADDR).balanceOf(ALICE), SUSHI_WETH_OUT);
         assertEq(IERC20(USDC_ADDR).balanceOf(tychoRouterAddr), 0);
-        assertEq(IERC20(USDC_ADDR).balanceOf(address(propAMMFallbackRouter)), 0);
+        assertEq(
+            IERC20(USDC_ADDR).balanceOf(address(_propAMMFallbackRouter)), 0
+        );
     }
 
     function testGetTransferData() public view {
@@ -1443,12 +1534,13 @@ contract PropAMMFallbackExecutorTest is TychoRouterTestSetup {
             address tokenIn,
             address tokenOut,
             bool outputToRouter
-        ) = propAMMFallbackExecutor.getTransferData(_swapData());
+        ) = PropAMMFallbackExecutor(_propAMMFallbackExecutor)
+            .getTransferData(_swapData());
 
         assertEq(
             uint8(transferType), uint8(TransferManager.TransferType.Transfer)
         );
-        assertEq(receiver, address(propAMMFallbackRouter));
+        assertEq(receiver, address(_propAMMFallbackRouter));
         assertEq(tokenIn, USDC_ADDR);
         assertEq(tokenOut, WETH_ADDR);
         assertFalse(outputToRouter);
@@ -1456,8 +1548,9 @@ contract PropAMMFallbackExecutorTest is TychoRouterTestSetup {
 
     function testFundsExpectedAddress() public view {
         assertEq(
-            propAMMFallbackExecutor.fundsExpectedAddress(_swapData()),
-            address(propAMMFallbackRouter)
+            PropAMMFallbackExecutor(_propAMMFallbackExecutor)
+                .fundsExpectedAddress(_swapData()),
+            address(_propAMMFallbackRouter)
         );
     }
 
@@ -1467,9 +1560,8 @@ contract PropAMMFallbackExecutorTest is TychoRouterTestSetup {
                 FallbackExecutor__InvalidDataLength.selector, 40
             )
         );
-        propAMMFallbackExecutor.getTransferData(
-            abi.encodePacked(USDC_ADDR, WETH_ADDR)
-        );
+        PropAMMFallbackExecutor(_propAMMFallbackExecutor)
+            .getTransferData(abi.encodePacked(USDC_ADDR, WETH_ADDR));
     }
 
     function testConstructorRejectsZeroAddress() public {
@@ -1492,14 +1584,16 @@ contract PropAMMFallbackExecutorTest is TychoRouterTestSetup {
             1 ether,
             ALICE,
             noClientFee(),
-            encodeSingleSwap(address(propAMMFallbackExecutor), _swapData())
+            encodeSingleSwap(_propAMMFallbackExecutor, _swapData())
         );
         vm.stopPrank();
 
         assertEq(amountOut, SINGLE_WETH_OUT);
         assertEq(IERC20(WETH_ADDR).balanceOf(ALICE), amountOut);
         assertEq(IERC20(USDC_ADDR).balanceOf(tychoRouterAddr), 0);
-        assertEq(IERC20(USDC_ADDR).balanceOf(address(propAMMFallbackRouter)), 0);
+        assertEq(
+            IERC20(USDC_ADDR).balanceOf(address(_propAMMFallbackRouter)), 0
+        );
     }
 
     /// The whole swap when the pAMM quotes above the pool: the pAMM fills, measured by the
@@ -1520,14 +1614,16 @@ contract PropAMMFallbackExecutorTest is TychoRouterTestSetup {
             5 ether,
             ALICE,
             noClientFee(),
-            encodeSingleSwap(address(propAMMFallbackExecutor), _swapData())
+            encodeSingleSwap(_propAMMFallbackExecutor, _swapData())
         );
         vm.stopPrank();
 
         assertEq(amountOut, 5 ether);
         assertEq(IERC20(WETH_ADDR).balanceOf(ALICE), 5 ether);
         assertEq(IERC20(USDC_ADDR).balanceOf(address(pamm)), amountIn);
-        assertEq(IERC20(USDC_ADDR).balanceOf(address(propAMMFallbackRouter)), 0);
+        assertEq(
+            IERC20(USDC_ADDR).balanceOf(address(_propAMMFallbackRouter)), 0
+        );
     }
 
     /// The TychoRouter's `minAmountOut` is the swap's only price check.
@@ -1546,7 +1642,7 @@ contract PropAMMFallbackExecutorTest is TychoRouterTestSetup {
             1000 ether,
             ALICE,
             noClientFee(),
-            encodeSingleSwap(address(propAMMFallbackExecutor), _swapData())
+            encodeSingleSwap(_propAMMFallbackExecutor, _swapData())
         );
         vm.stopPrank();
     }
@@ -1557,10 +1653,9 @@ contract PropAMMFallbackExecutorTest is TychoRouterTestSetup {
         deal(USDC_ADDR, ALICE, amountIn);
 
         bytes[] memory swaps = new bytes[](2);
-        swaps[0] =
-            encodeSequentialSwap(address(propAMMFallbackExecutor), _swapData());
+        swaps[0] = encodeSequentialSwap(_propAMMFallbackExecutor, _swapData());
         swaps[1] = encodeSequentialSwap(
-            address(usv2Executor),
+            _uniswapV2Executor,
             encodeUniswapV2Swap(DAI_WETH_UNIV2_POOL, WETH_ADDR, DAI_ADDR)
         );
 
@@ -1580,7 +1675,9 @@ contract PropAMMFallbackExecutorTest is TychoRouterTestSetup {
 
         assertEq(amountOut, SEQUENTIAL_DAI_OUT);
         assertEq(IERC20(DAI_ADDR).balanceOf(ALICE), amountOut);
-        assertEq(IERC20(WETH_ADDR).balanceOf(address(propAMMFallbackRouter)), 0);
+        assertEq(
+            IERC20(WETH_ADDR).balanceOf(address(_propAMMFallbackRouter)), 0
+        );
     }
 
     /// The fallback as the second hop, which `TransferManager._transfer` funds
@@ -1592,11 +1689,11 @@ contract PropAMMFallbackExecutorTest is TychoRouterTestSetup {
 
         bytes[] memory swaps = new bytes[](2);
         swaps[0] = encodeSequentialSwap(
-            address(usv2Executor),
+            _uniswapV2Executor,
             encodeUniswapV2Swap(USDC_WETH_USV2, USDC_ADDR, WETH_ADDR)
         );
         swaps[1] = encodeSequentialSwap(
-            address(propAMMFallbackExecutor),
+            _propAMMFallbackExecutor,
             abi.encodePacked(
                 WETH_ADDR,
                 DAI_ADDR,
@@ -1621,8 +1718,10 @@ contract PropAMMFallbackExecutorTest is TychoRouterTestSetup {
 
         assertEq(amountOut, SEQUENTIAL_FALLBACK_SECOND_DAI_OUT);
         assertEq(IERC20(DAI_ADDR).balanceOf(ALICE), amountOut);
-        assertEq(IERC20(WETH_ADDR).balanceOf(address(propAMMFallbackRouter)), 0);
-        assertEq(IERC20(DAI_ADDR).balanceOf(address(propAMMFallbackRouter)), 0);
+        assertEq(
+            IERC20(WETH_ADDR).balanceOf(address(_propAMMFallbackRouter)), 0
+        );
+        assertEq(IERC20(DAI_ADDR).balanceOf(address(_propAMMFallbackRouter)), 0);
     }
 
     /// With fees active the swap's receiver is redirected to the router itself,
@@ -1646,7 +1745,7 @@ contract PropAMMFallbackExecutorTest is TychoRouterTestSetup {
             1 ether,
             ALICE,
             noClientFee(),
-            encodeSingleSwap(address(propAMMFallbackExecutor), _swapData())
+            encodeSingleSwap(_propAMMFallbackExecutor, _swapData())
         );
         vm.stopPrank();
 
@@ -1659,7 +1758,9 @@ contract PropAMMFallbackExecutorTest is TychoRouterTestSetup {
         assertEq(fee, (amountOut + fee) / 100);
         // The fee stays in the router as the vault balance's backing.
         assertEq(IERC20(WETH_ADDR).balanceOf(tychoRouterAddr), fee);
-        assertEq(IERC20(WETH_ADDR).balanceOf(address(propAMMFallbackRouter)), 0);
+        assertEq(
+            IERC20(WETH_ADDR).balanceOf(address(_propAMMFallbackRouter)), 0
+        );
     }
 
     /// A split swap sends a fraction of the input, the one place a
@@ -1675,14 +1776,14 @@ contract PropAMMFallbackExecutorTest is TychoRouterTestSetup {
             uint8(0),
             uint8(1),
             (0xffffff * 60) / 100, // 60%
-            address(propAMMFallbackExecutor),
+            _propAMMFallbackExecutor,
             _swapData()
         );
         swaps[1] = encodeSplitSwap(
             uint8(0),
             uint8(1),
             uint24(0), // remainder
-            address(usv2Executor),
+            _uniswapV2Executor,
             encodeUniswapV2Swap(USDC_WETH_USV2, USDC_ADDR, WETH_ADDR)
         );
 
@@ -1704,7 +1805,9 @@ contract PropAMMFallbackExecutorTest is TychoRouterTestSetup {
         assertEq(amountOut, SPLIT_WETH_OUT);
         assertEq(IERC20(WETH_ADDR).balanceOf(ALICE), amountOut);
         assertEq(IERC20(USDC_ADDR).balanceOf(tychoRouterAddr), 0);
-        assertEq(IERC20(USDC_ADDR).balanceOf(address(propAMMFallbackRouter)), 0);
+        assertEq(
+            IERC20(USDC_ADDR).balanceOf(address(_propAMMFallbackRouter)), 0
+        );
     }
 
     /// A fallback protocol that reports success but pays nothing is caught by the
@@ -1733,7 +1836,7 @@ contract PropAMMFallbackExecutorTest is TychoRouterTestSetup {
             1 ether,
             ALICE,
             noClientFee(),
-            encodeSingleSwap(address(propAMMFallbackExecutor), swapData)
+            encodeSingleSwap(_propAMMFallbackExecutor, swapData)
         );
         vm.stopPrank();
     }

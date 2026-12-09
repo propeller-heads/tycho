@@ -4,12 +4,17 @@ pragma solidity ^0.8.26;
 import "../TestUtils.sol";
 import "../TychoRouterTestSetup.sol";
 import "@src/executors/LiquoriceExecutor.sol";
-import {Constants} from "../Constants.sol";
+import {Constants, USDC_ADDR, WETH_ADDR} from "../Constants.sol";
 import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
 import {Permit2TestHelper} from "../Permit2TestHelper.sol";
 import {
     SafeERC20
 } from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import {
+    LIQUORICE_BALANCE_MANAGER,
+    LIQUORICE_SETTLEMENT,
+    LiquoriceDeployment
+} from "../deployments/Liquorice.sol";
 
 /// @dev Mirrors the deployed settlement at LIQUORICE_SETTLEMENT. The tuple shapes are what the
 ///      selectors are derived from, so they must match the deployed ABI field for field.
@@ -331,15 +336,15 @@ contract LiquoriceExecutorTest is
 {
     using SafeERC20 for IERC20;
 
-    LiquoriceExecutorExposed liquoriceExecutor;
+    LiquoriceExecutorExposed _liquoriceExecutor;
 
     function setUp() public {
         _setUpLiquorice(1 ether);
 
-        liquoriceExecutor = new LiquoriceExecutorExposed(
+        _liquoriceExecutor = new LiquoriceExecutorExposed(
             LIQUORICE_SETTLEMENT, LIQUORICE_BALANCE_MANAGER
         );
-        _allowSolver(address(liquoriceExecutor));
+        _allowSolver(address(_liquoriceExecutor));
     }
 
     /// @dev The balance manager the router approves must be the one this settlement pulls through.
@@ -377,7 +382,7 @@ contract LiquoriceExecutorTest is
         uint256 expectedAmountOut
     ) internal {
         deal(WETH_ADDR, maker, expectedAmountOut);
-        deal(USDC_ADDR, address(liquoriceExecutor), amountIn);
+        deal(USDC_ADDR, address(_liquoriceExecutor), amountIn);
 
         bytes memory params = abi.encodePacked(
             USDC_ADDR,
@@ -388,19 +393,20 @@ contract LiquoriceExecutorTest is
             liquoriceCalldata
         );
 
-        uint256 before = IERC20(WETH_ADDR).balanceOf(address(liquoriceExecutor));
-        vm.prank(address(liquoriceExecutor));
+        uint256 before =
+            IERC20(WETH_ADDR).balanceOf(address(_liquoriceExecutor));
+        vm.prank(address(_liquoriceExecutor));
         IERC20(USDC_ADDR).approve(LIQUORICE_BALANCE_MANAGER, amountIn);
 
-        liquoriceExecutor.swap(amountIn, params, address(liquoriceExecutor));
+        _liquoriceExecutor.swap(amountIn, params, address(_liquoriceExecutor));
 
         assertEq(
-            IERC20(WETH_ADDR).balanceOf(address(liquoriceExecutor)) - before,
+            IERC20(WETH_ADDR).balanceOf(address(_liquoriceExecutor)) - before,
             expectedAmountOut,
             "WETH should be at receiver"
         );
         assertEq(
-            IERC20(USDC_ADDR).balanceOf(address(liquoriceExecutor)),
+            IERC20(USDC_ADDR).balanceOf(address(_liquoriceExecutor)),
             0,
             "USDC left in executor"
         );
@@ -411,7 +417,7 @@ contract LiquoriceExecutorTest is
         uint256 amountOut = 1 ether;
         _runSwap(
             _encodeSettleSingle(
-                address(liquoriceExecutor), amountIn, amountOut
+                address(_liquoriceExecutor), amountIn, amountOut
             ),
             amountIn,
             amountOut
@@ -422,7 +428,7 @@ contract LiquoriceExecutorTest is
         uint256 amountIn = 3000e6;
         uint256 amountOut = 1 ether;
         _runSwap(
-            _encodeSettle(address(liquoriceExecutor), amountIn, amountOut),
+            _encodeSettle(address(_liquoriceExecutor), amountIn, amountOut),
             amountIn,
             amountOut
         );
@@ -453,7 +459,7 @@ contract LiquoriceExecutorTest is
             uint256 decodedOriginalAmount,
             uint256 decodedMinAmount,
             bytes memory decodedCalldata
-        ) = liquoriceExecutor.decodeData(params);
+        ) = _liquoriceExecutor.decodeData(params);
 
         assertEq(tokenIn, USDC_ADDR);
         assertEq(decodedPartialFillOffset, 5, "partialFillOffset mismatch");
@@ -475,7 +481,7 @@ contract LiquoriceExecutorTest is
         vm.expectRevert(
             LiquoriceExecutor.LiquoriceExecutor__InvalidDataLength.selector
         );
-        liquoriceExecutor.decodeData(tooShort);
+        _liquoriceExecutor.decodeData(tooShort);
     }
 
     function testInvalidSelector() public {
@@ -489,12 +495,12 @@ contract LiquoriceExecutorTest is
             USDC_ADDR, WETH_ADDR, uint32(0), amountIn, amountIn, badCalldata
         );
 
-        deal(USDC_ADDR, address(liquoriceExecutor), amountIn);
+        deal(USDC_ADDR, address(_liquoriceExecutor), amountIn);
 
         vm.expectRevert(
             LiquoriceExecutor.LiquoriceExecutor__InvalidSelector.selector
         );
-        liquoriceExecutor.swap(amountIn, params, address(liquoriceExecutor));
+        _liquoriceExecutor.swap(amountIn, params, address(_liquoriceExecutor));
     }
 
     /// @dev `settle` on the settlement deployment preceding LIQUORICE_SETTLEMENT. Its calldata
@@ -507,7 +513,7 @@ contract LiquoriceExecutorTest is
         uint256 amountIn = 1500e6;
         _runSwap(
             _encodeSettleSingle(
-                address(liquoriceExecutor), originalAmountIn, 1 ether
+                address(_liquoriceExecutor), originalAmountIn, 1 ether
             ),
             96,
             originalAmountIn,
@@ -522,7 +528,7 @@ contract LiquoriceExecutorTest is
         uint256 amountIn = 1500e6;
         _runSwap(
             _encodeSettle(
-                address(liquoriceExecutor), originalAmountIn, 1 ether
+                address(_liquoriceExecutor), originalAmountIn, 1 ether
             ),
             32,
             originalAmountIn,
@@ -543,12 +549,12 @@ contract LiquoriceExecutorTest is
             USDC_ADDR, WETH_ADDR, uint32(0), amountIn, amountIn, retiredCalldata
         );
 
-        deal(USDC_ADDR, address(liquoriceExecutor), amountIn);
+        deal(USDC_ADDR, address(_liquoriceExecutor), amountIn);
 
         vm.expectRevert(
             LiquoriceExecutor.LiquoriceExecutor__InvalidSelector.selector
         );
-        liquoriceExecutor.swap(amountIn, params, address(liquoriceExecutor));
+        _liquoriceExecutor.swap(amountIn, params, address(_liquoriceExecutor));
     }
 
     function testConstructor_NotAContract_Settlement() public {
@@ -566,12 +572,12 @@ contract LiquoriceExecutorTest is
     }
 
     function testClampAmount_WithinRange() public view {
-        uint256 result = liquoriceExecutor.clampAmount(500, 1000, 100);
+        uint256 result = _liquoriceExecutor.clampAmount(500, 1000, 100);
         assertEq(result, 500, "Should return givenAmount when within range");
     }
 
     function testClampAmount_ExceedsMax() public view {
-        uint256 result = liquoriceExecutor.clampAmount(1500, 1000, 100);
+        uint256 result = _liquoriceExecutor.clampAmount(1500, 1000, 100);
         assertEq(
             result,
             1000,
@@ -583,11 +589,14 @@ contract LiquoriceExecutorTest is
         vm.expectRevert(
             LiquoriceExecutor.LiquoriceExecutor__AmountBelowMinimum.selector
         );
-        liquoriceExecutor.clampAmount(50, 1000, 100);
+        _liquoriceExecutor.clampAmount(50, 1000, 100);
     }
 }
 
-contract TychoRouterForLiquoriceTest is TychoRouterTestSetup {
+contract TychoRouterForLiquoriceTest is
+    TychoRouterTestSetup,
+    LiquoriceDeployment
+{
     using SafeERC20 for IERC20;
 
     address constant MAKER = 0x06465bcEEaef280Bb7340A58D75dfc5E1F687058;

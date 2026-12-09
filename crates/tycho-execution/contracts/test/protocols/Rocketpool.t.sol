@@ -2,7 +2,7 @@ pragma solidity ^0.8.26;
 
 import "../TychoRouterTestSetup.sol";
 import {CommonBase} from "../../lib/forge-std/src/Base.sol";
-import {Constants} from "../Constants.sol";
+import {ALICE, Constants, ETH_ADDR, RETH_ADDR} from "../Constants.sol";
 import {TransferManager} from "../../src/TransferManager.sol";
 import {
     RocketpoolExecutor,
@@ -14,6 +14,10 @@ import {StdChains} from "../../lib/forge-std/src/StdChains.sol";
 import {StdCheats, StdCheatsSafe} from "../../lib/forge-std/src/StdCheats.sol";
 import {StdUtils} from "../../lib/forge-std/src/StdUtils.sol";
 import {TestUtils} from "../TestUtils.sol";
+import {
+    ROCKET_DEPOSIT_POOL,
+    RocketpoolDeployment
+} from "../deployments/Rocketpool.sol";
 
 contract RocketpoolExecutorExposed is RocketpoolExecutor {
     constructor(address _rocketDepositPool)
@@ -30,11 +34,11 @@ contract RocketpoolExecutorExposed is RocketpoolExecutor {
 }
 
 contract RocketpoolExecutorTest is TestUtils, Constants {
-    RocketpoolExecutorExposed rocketpoolExecutor;
+    RocketpoolExecutorExposed _rocketpoolExecutor;
 
     modifier setUpFork(uint256 blockNumber) {
         vm.createSelectFork(vm.rpcUrl("mainnet"), blockNumber);
-        rocketpoolExecutor = new RocketpoolExecutorExposed(ROCKET_DEPOSIT_POOL);
+        _rocketpoolExecutor = new RocketpoolExecutorExposed(ROCKET_DEPOSIT_POOL);
         _;
     }
 
@@ -45,7 +49,7 @@ contract RocketpoolExecutorTest is TestUtils, Constants {
             uint8(1) // isDeposit = true
         );
 
-        bool isDeposit = rocketpoolExecutor.decodeParams(params);
+        bool isDeposit = _rocketpoolExecutor.decodeParams(params);
 
         assertTrue(isDeposit);
     }
@@ -55,7 +59,7 @@ contract RocketpoolExecutorTest is TestUtils, Constants {
             uint8(0) // isDeposit = false (burn)
         );
 
-        bool isDeposit = rocketpoolExecutor.decodeParams(params);
+        bool isDeposit = _rocketpoolExecutor.decodeParams(params);
 
         assertFalse(isDeposit);
     }
@@ -64,7 +68,7 @@ contract RocketpoolExecutorTest is TestUtils, Constants {
         bytes memory invalidParams = abi.encodePacked(BOB);
 
         vm.expectRevert(RocketpoolExecutor__InvalidDataLength.selector);
-        rocketpoolExecutor.decodeParams(invalidParams);
+        _rocketpoolExecutor.decodeParams(invalidParams);
     }
 
     function testGetTransferData() public {
@@ -78,7 +82,7 @@ contract RocketpoolExecutorTest is TestUtils, Constants {
             address tokenIn,
             address tokenOut,
             bool outputToRouter
-        ) = rocketpoolExecutor.getTransferData(params);
+        ) = _rocketpoolExecutor.getTransferData(params);
 
         // receiver is msg.sender (this test contract) since getTransferData
         // is called via staticcall in production (msg.sender = TychoRouterV3)
@@ -103,7 +107,7 @@ contract RocketpoolExecutorTest is TestUtils, Constants {
             address tokenIn,
             address tokenOut,
             bool outputToRouter
-        ) = rocketpoolExecutor.getTransferData(params);
+        ) = _rocketpoolExecutor.getTransferData(params);
 
         // receiver is msg.sender (this test contract) since getTransferData
         // is called via staticcall in production (msg.sender = TychoRouterV3)
@@ -128,11 +132,11 @@ contract RocketpoolExecutorTest is TestUtils, Constants {
             uint8(1) // isDeposit = true
         );
 
-        vm.deal(address(rocketpoolExecutor), amountIn);
+        vm.deal(address(_rocketpoolExecutor), amountIn);
 
-        uint256 rethBalanceBefore = RETH.balanceOf(address(rocketpoolExecutor));
-        rocketpoolExecutor.swap(amountIn, protocolData, BOB);
-        uint256 rethBalanceAfter = RETH.balanceOf(address(rocketpoolExecutor));
+        uint256 rethBalanceBefore = RETH.balanceOf(address(_rocketpoolExecutor));
+        _rocketpoolExecutor.swap(amountIn, protocolData, BOB);
+        uint256 rethBalanceAfter = RETH.balanceOf(address(_rocketpoolExecutor));
 
         assertEq(
             rethBalanceAfter - rethBalanceBefore, 73_382_345_660_413_064_855
@@ -147,11 +151,11 @@ contract RocketpoolExecutorTest is TestUtils, Constants {
             uint8(0) // isDeposit = false (burn)
         );
 
-        deal(RETH_ADDR, address(rocketpoolExecutor), amountIn);
+        deal(RETH_ADDR, address(_rocketpoolExecutor), amountIn);
 
-        uint256 ethBalanceBefore = address(rocketpoolExecutor).balance;
-        rocketpoolExecutor.swap(amountIn, protocolData, BOB);
-        uint256 ethBalanceAfter = address(rocketpoolExecutor).balance;
+        uint256 ethBalanceBefore = address(_rocketpoolExecutor).balance;
+        _rocketpoolExecutor.swap(amountIn, protocolData, BOB);
+        uint256 ethBalanceAfter = address(_rocketpoolExecutor).balance;
 
         assertEq(ethBalanceAfter - ethBalanceBefore, 2_912_504_376_202_664_754);
     }
@@ -161,7 +165,7 @@ contract RocketpoolExecutorTest is TestUtils, Constants {
         bytes memory protocolData =
             loadCallDataFromFile("test_encode_rocketpool_deposit");
 
-        bool isDeposit = rocketpoolExecutor.decodeParams(protocolData);
+        bool isDeposit = _rocketpoolExecutor.decodeParams(protocolData);
 
         assertTrue(isDeposit);
     }
@@ -171,7 +175,7 @@ contract RocketpoolExecutorTest is TestUtils, Constants {
         bytes memory protocolData =
             loadCallDataFromFile("test_encode_rocketpool_burn");
 
-        bool isDeposit = rocketpoolExecutor.decodeParams(protocolData);
+        bool isDeposit = _rocketpoolExecutor.decodeParams(protocolData);
 
         assertFalse(isDeposit);
     }
@@ -188,11 +192,11 @@ contract RocketpoolExecutorTest is TestUtils, Constants {
         uint256 amountIn = 85 ether;
 
         // Fund the executor with ETH
-        vm.deal(address(rocketpoolExecutor), amountIn);
+        vm.deal(address(_rocketpoolExecutor), amountIn);
 
-        uint256 rethBalanceBefore = RETH.balanceOf(address(rocketpoolExecutor));
-        rocketpoolExecutor.swap(amountIn, protocolData, BOB);
-        uint256 rethBalanceAfter = RETH.balanceOf(address(rocketpoolExecutor));
+        uint256 rethBalanceBefore = RETH.balanceOf(address(_rocketpoolExecutor));
+        _rocketpoolExecutor.swap(amountIn, protocolData, BOB);
+        uint256 rethBalanceAfter = RETH.balanceOf(address(_rocketpoolExecutor));
 
         assertEq(
             rethBalanceAfter - rethBalanceBefore, 73_382_345_660_413_064_855
@@ -208,11 +212,11 @@ contract RocketpoolExecutorTest is TestUtils, Constants {
         uint256 amountIn = 1 ether;
 
         // Fund the executor with rETH
-        deal(RETH_ADDR, address(rocketpoolExecutor), amountIn);
+        deal(RETH_ADDR, address(_rocketpoolExecutor), amountIn);
 
-        uint256 ethBalanceBefore = address(rocketpoolExecutor).balance;
-        rocketpoolExecutor.swap(amountIn, protocolData, BOB);
-        uint256 ethBalanceAfter = address(rocketpoolExecutor).balance;
+        uint256 ethBalanceBefore = address(_rocketpoolExecutor).balance;
+        _rocketpoolExecutor.swap(amountIn, protocolData, BOB);
+        uint256 ethBalanceAfter = address(_rocketpoolExecutor).balance;
 
         // Check balances
         assertEq(ethBalanceAfter - ethBalanceBefore, 1157737589816937166);
@@ -224,7 +228,7 @@ contract RocketpoolExecutorTest is TestUtils, Constants {
 
 /// @notice Tests Rocketpool deposit (ETH -> rETH) via TychoRouterV3
 /// Tx 0xe0f1db165b621cb1e50b629af9d47e064be464fbcc7f2bcba3df1d27dbb916be at block 24480105contract
-contract RocketpoolDepositTest is TychoRouterTestSetup {
+contract RocketpoolDepositTest is TychoRouterTestSetup, RocketpoolDeployment {
     function getForkBlock() public pure override returns (uint256) {
         return 24480104;
     }
@@ -258,7 +262,7 @@ contract RocketpoolDepositTest is TychoRouterTestSetup {
 
 /// @notice Tests Rocketpool burn (rETH -> ETH) via TychoRouterV3
 /// Block 24481338: user burned 2515686112138065226
-contract RocketpoolBurnTest is TychoRouterTestSetup {
+contract RocketpoolBurnTest is TychoRouterTestSetup, RocketpoolDeployment {
     function getForkBlock() public pure override returns (uint256) {
         return 24481337;
     }

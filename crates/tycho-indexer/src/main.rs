@@ -578,11 +578,10 @@ async fn run_rpc(
     })?;
 
     let plans_config = PlansConfig::from_yaml("./plans.yaml").map_err(ExtractionError::Setup)?;
-    let (pause_changes, pause_task) =
-        start_pause_refresher(direct_gw.clone(), chain, HashSet::new()).await?;
+    let pauses = start_pause_refresher(direct_gw.clone(), chain, HashSet::new()).await?;
 
     let (server_handle, server_task) =
-        ServicesBuilder::new(direct_gw.clone(), rpc_client.clone(), api_key, pause_changes)
+        ServicesBuilder::new(direct_gw.clone(), rpc_client.clone(), api_key, pauses.changes, chain)
             .prefix(&global_args.server_version_prefix)
             .bind(&global_args.server_ip)
             .port(global_args.server_port)
@@ -605,12 +604,20 @@ async fn run_rpc(
         }
         .run(),
     );
-    let (res, _, _) = select_all([server_task, shutdown_task, pause_task]).await;
+    let (res, _, _) = select_all([server_task, shutdown_task, pauses.task]).await;
     res.map_err(|join_err| ExtractionError::Unknown(format!("Service task panicked: {join_err}")))?
 }
 
+/// The admin pause registry of this process and the task that keeps it current.
+struct PauseRefresherHandles {
+    registry: Arc<RwLock<PauseRegistry>>,
+    /// Notified on every change of a paused set.
+    changes: watch::Receiver<()>,
+    task: JoinHandle<Result<(), ExtractionError>>,
+}
+
 /// Loads the admin pauses of `chain` and starts refreshing them. Queues pause events for
-/// `extracted_systems`. Returns a receiver notified on every change, and the refresher's task.
+/// `extracted_systems`.
 ///
 /// A failed load is a setup error: a registry that started empty would treat every component as
 /// unpaused.
@@ -618,20 +625,21 @@ async fn start_pause_refresher<G>(
     gateway: G,
     chain: Chain,
     extracted_systems: HashSet<ProtocolSystem>,
-) -> Result<(watch::Receiver<()>, JoinHandle<Result<(), ExtractionError>>), ExtractionError>
+) -> Result<PauseRefresherHandles, ExtractionError>
 where
     G: ComponentPauseGateway + Send + Sync + 'static,
 {
     let registry = PauseRegistry::load(&gateway, &chain, extracted_systems)
         .await
         .map_err(|e| ExtractionError::Setup(format!("Failed to load admin pauses: {e}")))?;
-    let refresher = PauseRefresher::new(gateway, chain, Arc::new(RwLock::new(registry)));
+    let registry = Arc::new(RwLock::new(registry));
+    let refresher = PauseRefresher::new(gateway, chain, registry.clone());
     let changes = refresher.subscribe();
     let task = tokio::spawn(async move {
         refresher.run().await;
         Ok(())
     });
-    Ok((changes, task))
+    Ok(PauseRefresherHandles { registry, changes, task })
 }
 
 /// Creates extraction and server tasks.
@@ -671,7 +679,7 @@ async fn create_indexing_tasks(
         .first()
         .expect("No chain provided"); //TODO: handle multichain?
 
-    let (pause_changes, pause_task) = start_pause_refresher(
+    let pauses = start_pause_refresher(
         rpc_gw.clone(),
         chain,
         protocol_systems
@@ -721,6 +729,7 @@ async fn create_indexing_tasks(
         substreams_args.enable_partial_blocks,
         &writer_status,
         snapshot_cursors.as_ref(),
+        &pauses.registry,
     )
     .await
     .map_err(|e| ExtractionError::Setup(format!("Failed to create extractors: {e}")))?;
@@ -739,7 +748,7 @@ async fn create_indexing_tasks(
     let (close_connections, connections_closed) = watch::channel(false);
 
     let (server_handle, server_task) =
-        ServicesBuilder::new(rpc_gw, rpc_client.clone(), api_key, pause_changes)
+        ServicesBuilder::new(rpc_gw, rpc_client.clone(), api_key, pauses.changes, chain)
             .prefix(&global_args.server_version_prefix)
             .bind(&global_args.server_ip)
             .port(global_args.server_port)
@@ -765,6 +774,7 @@ async fn create_indexing_tasks(
                 global_args.ready_head_tolerance_secs,
             )))
             .close_connections_on(connections_closed)
+            .admin_endpoints()
             .run()?;
     info!(server_url, "Http and Ws server started");
 
@@ -804,7 +814,7 @@ async fn create_indexing_tasks(
         }
     });
 
-    Ok((supervisor_tasks, vec![server_task, shutdown_task, election_task, pause_task]))
+    Ok((supervisor_tasks, vec![server_task, shutdown_task, election_task, pauses.task]))
 }
 
 /// Writes the configured initial state of accounts. Only the database writer may call this.
@@ -919,6 +929,7 @@ async fn build_all_extractors(
     partial_blocks: bool,
     writer_status: &WriterStatus,
     snapshot_cursors: Option<&SnapshotCursors>,
+    pause_registry: &Arc<RwLock<PauseRegistry>>,
 ) -> Result<
     (
         Vec<ExtractorSupervisor>,
@@ -968,6 +979,7 @@ async fn build_all_extractors(
             partial_blocks,
             Some(runtime_handle),
             protocol_cache.clone(),
+            pause_registry.clone(),
         )
         .await?
         .with_writer_status(writer_status.clone());

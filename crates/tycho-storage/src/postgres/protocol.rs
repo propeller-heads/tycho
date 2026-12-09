@@ -20,7 +20,7 @@ use tycho_common::{
         },
         token::Token,
         Address, Balance, Chain, ChangeType, ComponentId, FinancialType, ImplementationType,
-        PaginationParams, ProtocolType, StoreVal, TxHash,
+        PaginationParams, ProtocolSystem, ProtocolType, StoreVal, TxHash,
     },
     storage::{BlockOrTimestamp, StorageError, Version, WithTotal},
     Bytes,
@@ -431,6 +431,34 @@ impl PostgresGateway {
                 ))
             })
             .collect()
+    }
+
+    /// Loads the protocol system name of each id that has a non-deleted component on `chain`.
+    #[instrument(level = Level::DEBUG, skip(self, ids, conn))]
+    pub async fn get_component_protocol_systems(
+        &self,
+        chain: &Chain,
+        ids: &[&str],
+        conn: &mut AsyncPgConnection,
+    ) -> Result<HashMap<ComponentId, ProtocolSystem>, StorageError> {
+        use schema::{protocol_component::dsl as pc, protocol_system::dsl as ps};
+
+        let chain_id = self.get_chain_id(chain)?;
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let rows: Vec<(ComponentId, ProtocolSystem)> = pc::protocol_component
+            .inner_join(ps::protocol_system)
+            .filter(pc::chain_id.eq(chain_id))
+            .filter(pc::external_id.eq_any(ids))
+            .filter(pc::deleted_at.is_null())
+            .select((pc::external_id, ps::name))
+            .load(conn)
+            .await
+            .map_err(|err| {
+                storage_error_from_diesel(err, "ProtocolComponent", &chain.to_string(), None)
+            })?;
+        Ok(rows.into_iter().collect())
     }
 
     #[instrument(level = Level::DEBUG, skip(self, tokens, conn))]
@@ -3651,6 +3679,43 @@ mod test {
         updated_timestamps
             .into_iter()
             .for_each(|ts| assert!(ts.is_some(), "Found None in updated_ts"));
+    }
+
+    #[rstest]
+    // state2 is on Starknet, state3 is deleted, and unknown was never indexed.
+    #[case::ethereum(
+        Chain::Ethereum,
+        &["state1", "state2", "state3", "unknown"],
+        &[("state1", "ambient")]
+    )]
+    #[case::starknet(Chain::Starknet, &["state1", "state2"], &[("state2", "zigzag")])]
+    #[tokio::test]
+    async fn test_get_component_protocol_systems(
+        #[case] chain: Chain,
+        #[case] ids: &[&str],
+        #[case] expected: &[(&str, &str)],
+    ) {
+        let mut conn = setup_db().await;
+        setup_data(&mut conn).await;
+        let gw = EVMGateway::from_connection(&mut conn).await;
+        gw.delete_protocol_components(
+            &[create_test_protocol_component("state3")],
+            Utc::now().naive_utc(),
+            &mut conn,
+        )
+        .await
+        .expect("failed to delete protocol components");
+
+        let systems = gw
+            .get_component_protocol_systems(&chain, ids, &mut conn)
+            .await
+            .expect("lookup failed");
+
+        let expected: HashMap<String, String> = expected
+            .iter()
+            .map(|(id, system)| ((*id).to_owned(), (*system).to_owned()))
+            .collect();
+        assert_eq!(systems, expected);
     }
 
     #[tokio::test]

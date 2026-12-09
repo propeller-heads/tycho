@@ -7,8 +7,9 @@ use crate::encoding::{
     evm::{
         constants::{
             BAIBAI_FALLBACK_PROTOCOL_SYSTEM, BAIBAI_PROTOCOL_SYSTEM,
-            BEBOP_FALLBACK_PROTOCOL_SYSTEM, DEFAULT_EXECUTORS_JSON, FALLBACK_KEY, FALLBACK_PREFIX,
-            HANJI_PROTOCOL_SYSTEM, HASHFLOW_FALLBACK_PROTOCOL_SYSTEM,
+            BEBOP_FALLBACK_PROTOCOL_SYSTEM, DEFAULT_EXECUTORS_JSON,
+            ELFOMOFI_FALLBACK_PROTOCOL_SYSTEM, ELFOMOFI_PROTOCOL_SYSTEM, FALLBACK_KEY,
+            FALLBACK_PREFIX, HANJI_PROTOCOL_SYSTEM, HASHFLOW_FALLBACK_PROTOCOL_SYSTEM,
             LIQUORICE_FALLBACK_PROTOCOL_SYSTEM, METRIC_FALLBACK_PROTOCOL_SYSTEM,
             NATIVE_FALLBACK_PROTOCOL_SYSTEM, NATIVE_WRAPPER_PROTOCOL_SYSTEM,
             PRICE_LEVEL_STREAM_KEY, PRICE_LEVEL_STREAM_PREFIX, PROTOCOL_SPECIFIC_CONFIG,
@@ -22,7 +23,8 @@ use crate::encoding::{
             balancer_v3::BalancerV3SwapEncoder, bebop::BebopSwapEncoder,
             bebop_fallback::BebopFallbackSwapEncoder, bopamm::BopAMMSwapEncoder,
             curve::CurveSwapEncoder, dollarstore::DollarStoreSwapEncoder, ekubo::EkuboSwapEncoder,
-            ekubo_v3::EkuboV3SwapEncoder, erc_4626::ERC4626SwapEncoder,
+            ekubo_v3::EkuboV3SwapEncoder, elfomofi::ElfomofiSwapEncoder,
+            elfomofi_fallback::ElfomofiFallbackSwapEncoder, erc_4626::ERC4626SwapEncoder,
             etherfi::EtherfiSwapEncoder, euclid::EuclidSwapEncoder, fallback::FallbackSwapEncoder,
             fermiswap::FermiSwapEncoder, fluid_v1::FluidV1SwapEncoder, hanji::HanjiSwapEncoder,
             hashflow::HashflowSwapEncoder, hashflow_fallback::HashflowFallbackSwapEncoder,
@@ -175,6 +177,7 @@ impl SwapEncoderRegistry {
             _ if protocol_system.starts_with(FALLBACK_PREFIX) &&
                 protocol_system != METRIC_FALLBACK_PROTOCOL_SYSTEM &&
                 protocol_system != BAIBAI_FALLBACK_PROTOCOL_SYSTEM &&
+                protocol_system != ELFOMOFI_FALLBACK_PROTOCOL_SYSTEM &&
                 !SIGNED_QUOTE_FALLBACK_PROTOCOL_SYSTEMS.contains(&protocol_system) =>
             {
                 FALLBACK_KEY
@@ -278,6 +281,9 @@ impl SwapEncoderRegistry {
             BAIBAI_PROTOCOL_SYSTEM => {
                 Box::new(BaibaiSwapEncoder::new(executor_address, self.chain, config)?)
             }
+            ELFOMOFI_PROTOCOL_SYSTEM => {
+                Box::new(ElfomofiSwapEncoder::new(executor_address, self.chain, config)?)
+            }
             HANJI_PROTOCOL_SYSTEM => {
                 Box::new(HanjiSwapEncoder::new(executor_address, self.chain, config)?)
             }
@@ -308,6 +314,9 @@ impl SwapEncoderRegistry {
             }
             BAIBAI_FALLBACK_PROTOCOL_SYSTEM => {
                 Box::new(BaibaiFallbackSwapEncoder::new(executor_address, self.chain, config)?)
+            }
+            ELFOMOFI_FALLBACK_PROTOCOL_SYSTEM => {
+                Box::new(ElfomofiFallbackSwapEncoder::new(executor_address, self.chain, config)?)
             }
             BEBOP_FALLBACK_PROTOCOL_SYSTEM => {
                 Box::new(BebopFallbackSwapEncoder::new(executor_address, self.chain, config)?)
@@ -380,7 +389,7 @@ mod tests {
             .add_default_encoders(Some(executors))
             .unwrap();
         let executor_address =
-            Bytes::from_str("0x89CA9F4f77B267778EB2eA0Ba1bEAdEe8523af36").unwrap();
+            Bytes::from_str("0xFEd4f910b27fCcaBE9C83D89220adbF066E784E8").unwrap();
 
         for protocol in [
             FALLBACK_KEY,
@@ -411,7 +420,7 @@ mod tests {
 
         assert_eq!(
             resolved.executor_address(),
-            &Bytes::from_str("0x08f22285d13533d68aA8bE5949536322DB3538De").unwrap()
+            &Bytes::from_str("0xf4F3Bea9B64A9AC846a95607354B4911255db129").unwrap()
         );
     }
 
@@ -449,6 +458,9 @@ mod tests {
             .is_none());
         assert!(registry
             .get_encoder(BAIBAI_FALLBACK_PROTOCOL_SYSTEM)
+            .is_none());
+        assert!(registry
+            .get_encoder(ELFOMOFI_FALLBACK_PROTOCOL_SYSTEM)
             .is_none());
     }
 
