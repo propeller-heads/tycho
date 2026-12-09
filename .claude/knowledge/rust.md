@@ -14,8 +14,6 @@ After a task is done, run `cargo +"$RUST_NIGHTLY" fmt --all` and the tests that 
 `cargo nextest run -p tycho-indexer`). Save the `/run-ci` skill for when you open a PR or change
 something workspace-wide. See `.claude/skills/run-ci/SKILL.md` for the canonical commands.
 
-Then check whether docs need updating with `/sync-docs`.
-
 ## Rules
 
 The rules below are what reviews check Rust code against. Formatting is `rustfmt.toml`'s and lints
@@ -113,6 +111,12 @@ Why: Values baked into messages cannot be filtered, `.as_secs()` truncates sub-s
 Spot: `format!`-interpolated ids/amounts in tracing messages; `*_secs = d.as_secs()` fields; `error!` inside a retry loop.
 Applies: rust, rust-test, substreams · look first at lines matching `tracing|info!|warn!|error!|debug!|trace!|log::|as_secs|event!`
 Checked by: ast-grep `tracing-format-interpolation`; ast-grep `tracing-as-secs-field`; ast-grep `error-log-in-retry-loop`
+
+### identifying-spans-at-error-level
+A `tracing` span whose fields identify what its events are about (a provider, a request) is created at `error` level; a span that only times work stays fieldless at `debug`.
+Why: A span the subscriber's filter rejects is never entered, so its fields attach to nothing and a `warn!` inside it prints without them.
+Spot: `debug_span!` or `info_span!` with identifying fields around code that logs warnings or errors.
+Applies: rust · look first at lines matching `span`
 
 ### one-outer-timeout
 Enforce an overall time budget with one outer `tokio::time::timeout` around the whole retry loop; the inner attempt does no elapsed-time arithmetic.
@@ -212,7 +216,8 @@ Applies: rust, rust-test, substreams · look first at lines matching `trait|impl
 Checked by: ast-grep `forwarding-builder-setter`
 
 ### network-tests-ignored
-Source: `crates/tycho-simulation/CLAUDE.md` § Conventions
+A test that reaches an external service (an RPC node, a venue API) is marked `#[ignore = "Requires RPC_URL ..."]`. A feature-gated ignore such as `#[cfg_attr(not(feature = "network_tests"), ignore)]` does not exclude it, because CI runs with `--all-features`.
+Why: CI runs every test that is not ignored, and a network test fails there without `RPC_URL`.
 Spot: New network tests using cfg_attr feature-based ignores or no ignore at all.
 Applies: rust-test, substreams
 Checked by: ast-grep `rust-network-test-feature-ignore` (full); ast-grep `rust-rpc-test-not-ignored`; clippy `clippy::ignore_without_reason`

@@ -23,15 +23,20 @@ After a task is done, run `forge fmt` and the tests covering what you changed (e
 `forge test --match-contract TychoRouterTest`). Save the `/run-ci` skill for when you open a PR or
 change something workspace-wide.
 
-Executor conventions (hardcoded transfer data, no amount handling in `swap()`) and the security
-checklists are in `crates/tycho-execution/CLAUDE.md`.
+Executor conventions and the security checklists are rules in `execution.md`.
 
 ## Testing
 
 - Fork tests require `RPC_URL` (Ethereum mainnet) and `BASE_RPC_URL` env vars
 
-How Rust-encoded calldata reaches the Solidity tests (one fixture file per test) is described in
-`crates/tycho-execution/CLAUDE.md` § Conventions › Testing.
+- Router tests inherit `TychoRouterTestSetup.sol` and the `<Name>Deployment` contract
+  (`test/deployments/<Name>.sol`) of each executor they swap through; the setup deploys and
+  registers only those. Tests that do not use the router have their own test contract.
+- Rust encoding tests write their calldata with `write_calldata_to_file(test_identifier,
+  hex_calldata)` (`src/encoding/evm/utils.rs`) to `contracts/test/assets/calldata/<test_identifier>`,
+  one file per test. The Solidity tests read it back with `loadCallDataFromFile(testName)`
+  (`contracts/test/TestUtils.sol`) and execute it on a fork, which checks Rust-encoded calldata end
+  to end.
 
 ## Project Config
 

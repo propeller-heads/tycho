@@ -10,7 +10,8 @@ helper, type or loop, search the workspace for an existing equivalent.
 ## Rules
 
 ### serial-db-tests
-Source: `.claude/CODEBASE.md` § Testing
+A test that uses the database has `serial_db` in its name, which `.config/nextest.toml` puts in the `serial-db` test group that runs it alone, and sets up and tears down through `run_against_db` (tycho-storage).
+Why: The database tests share one database, so tests run in parallel see each other's rows.
 Spot: New DB-backed tests without serial_db in the name or with hand-rolled setup/teardown.
 Applies: rust-test · look first at lines matching `db|database|postgres|serial|sql|conn|migrat|gateway`
 Checked by: ast-grep `rust-serial-db-test-name`

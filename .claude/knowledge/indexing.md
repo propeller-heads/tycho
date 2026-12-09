@@ -1,8 +1,8 @@
 # Indexing: Substreams packages
 
 Rules for the Substreams packages under `protocols/substreams/` and what they emit for the indexer.
-How a package is laid out, built, versioned and tested is in `protocols/substreams/CLAUDE.md`; the
-Substreams helpers to use are in `libraries-tycho.md`.
+How a package is released is in `protocols/substreams/Readme.md`; the Substreams helpers to use
+are in `libraries-tycho.md`.
 
 ## Rules
 
@@ -19,7 +19,8 @@ Spot: Requests to remove harmless dead code from a package whose spkg is already
 Applies: substreams
 
 ### substreams-version-policy
-Source: `protocols/substreams/CLAUDE.md` § Versioning and release
+A PR that changes what is built into a package's spkg (module code, generated code, ABIs, protos, an existing manifest, a dependency) bumps the package's version in its `Cargo.toml` and its manifests and adds a `CHANGELOG.md` entry. A fix that leaves the output unchanged is a patch bump; a change to the output, or a significant feature, is a minor bump while the version is 0.x, and from 1.0 on a breaking output change is a major bump. A PR that only touches the README, `Cargo.lock` or test yamls, or only adds a chain manifest (which publishes under a new spkg name), bumps nothing. A new package starts at `0.1.0` and keeps that version, adding to its `CHANGELOG.md` entry, until its spkg is first released.
+Why: Releases are immutable (the upload is an S3 conditional write that rejects an existing spkg), so new code ships only under a new version, and the bump tells consumers whether the output changed.
 Spot: Patch bump on a PR that adds or changes emitted attributes or messages; a new `<chain>-<protocol>.yaml` whose version differs from Cargo.toml; Cargo.toml bumped without the manifests; a new package at 0.1.1+ with no earlier CHANGELOG entry. Diffs under protocols/substreams/\<pkg>/ without Cargo.toml version and CHANGELOG.md changes.
 Applies: substreams
 Checked by: repo-script `substreams-version-agreement`; pr-script `substreams-pr-version-bump`
@@ -173,13 +174,21 @@ Spot: Integration PRs whose components don't cover payable `receive()`/fallback 
 Applies: substreams, solidity
 
 ### substreams-package-layout
-Source: `protocols/substreams/CLAUDE.md` § Layout; `protocols/substreams/CLAUDE.md` § Adding a new protocol
+A package directory is named `{chain}-{protocol}` after the chain it was first written for and holds one manifest per (chain, fork) it serves, named `{chain}-{protocol}.yaml` (the manifest name, not the directory, names the published spkg); its map and store modules under `src/`; an `integration_test.tycho.yaml` (plus `integration_test_{chain}_{protocol}.tycho.yaml` per further manifest); a `CHANGELOG.md`, which a release requires; and a `rust-toolchain.toml` pinning an exact toolchain, never `stable`. The package is listed in `members` of `protocols/substreams/Cargo.toml`. A new package starts from a copy of `ethereum-template-factory` (pool-factory pattern) or `ethereum-template-singleton` (single contract).
+Why: The release workflow and protocol-testing find a package's manifests, tests and changelog by these names, and release builds use the pinned toolchain to produce the same wasm from the same commit.
 Spot: New packages without these files/entries; rust-toolchain.toml set to stable.
 Applies: substreams, cargo, config
 Checked by: repo-script `substreams-package-layout` (full)
 
+### shared-crate-handlers-unique
+A package depends on a shared crate under `protocols/substreams/crates/` that defines handlers only when no handler name repeats in the resulting wasm.
+Why: Handlers are `#[no_mangle]` symbols and a wasm keeps every handler of every crate it links, so two handlers of one name cannot coexist in it.
+Spot: A new dependency of a package on a crate defining `#[substreams::handlers::map]` or `store` functions, where the package or another linked crate defines a handler of the same name.
+Applies: substreams, cargo
+
 ### finalized-only-versioned-writes
-Source: `crates/tycho-storage/CLAUDE.md` § Write Order; `crates/tycho-storage/CLAUDE.md` § Temporal Model; `.claude/CODEBASE.md` § Key Architectural Patterns › ReorgBuffer + finality
+Only finalized blocks reach the database: `ReorgBuffer` drains a block to `CachedGateway` once it is behind the finality horizon, so a revert never needs a database rollback. Every mutable row is versioned with `valid_from`/`valid_to` through `apply_versioning` or `apply_partitioned_versioning`: a new version closes the previous row, and a versioned row's data is never updated in place. `DBCacheWriteExecutor` flushes write ops in a fixed order that satisfies the foreign keys (block, transaction, contracts, tokens and account balances, components, component balances and state, entry points, extraction state), and a new `WriteOp` takes its place in that order.
+Why: The database is the canonical history that time-travel queries read: a non-final write needs a rollback on a reorg, an update in place erases a version, and an op out of order violates a foreign key.
 Spot: DB writes outside the ReorgBuffer drain path; UPDATEs of valid rows' data; new WriteOp variants not placed in DBCacheWriteExecutor's order.
 Applies: rust, rust-test, sql · look first at lines matching `versioning|write|update|insert|flush|WriteOp|ReorgBuffer|commit|upsert|delete|db|gateway`
 
@@ -198,7 +207,8 @@ Applies: substreams, rust, sql, config, integration-test, script · look first a
 Checked by: ast-grep `token-matched-by-symbol`
 
 ### delta-window-bound
-Source: `crates/tycho-indexer/CLAUDE.md` § Why extractor messages must be broadcast to the RPC service
+Code that merges database reads with a `DeltaWindow` bounds the window side by `db_committed + 1`. A window keeps a block until it is at or below `min(finalized, db_committed, tip - depth)`, so window contents and database rows overlap by up to `depth` blocks.
+Why: Without the bound a merged answer applies a committed block twice: absolute state values survive that, component lists and counts do not.
 Spot: New RPC/state code combining gateway reads with DeltaWindow contents without a db_committed bound.
 Applies: rust, rust-test · look first at lines matching `window|delta|db_committed|committed|gateway|merge`
 
