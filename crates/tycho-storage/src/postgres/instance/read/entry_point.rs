@@ -225,12 +225,19 @@ mod tests {
     use chrono::NaiveDateTime;
     use tycho_common::{
         keccak256,
-        models::{blockchain::AddressStorageLocation, StoreKey},
+        models::{
+            blockchain::{AddressStorageLocation, EntryPoint as ModelEntryPoint},
+            StoreKey,
+        },
         Bytes,
     };
 
     use super::*;
-    use crate::postgres::instance::InstanceId;
+    use crate::postgres::{
+        db_fixtures,
+        instance::{orm::ProtocolComponentHasEntryPointTracingParams, InstanceId},
+        testing::instance_test_connection,
+    };
 
     const EXTERNAL_ID: &str = "0xEdf63cce4bA70cbE74064b7687882E71ebB0e988:getRate()";
 
@@ -313,5 +320,307 @@ mod tests {
         let err = decode_traced_entry_points(rows).unwrap_err();
         let StorageError::DecodeError(msg) = &err else { panic!("{err:?}") };
         assert!(msg.contains(EXTERNAL_ID), "{msg}");
+    }
+
+    const SYSTEM: &str = "test_protocol";
+    /// A protocol system with an instance but no active one.
+    const IDLE: &str = "idle_protocol";
+
+    fn entry_point(version: u8) -> ModelEntryPoint {
+        match version {
+            0 => ModelEntryPoint::new(
+                EXTERNAL_ID.to_string(),
+                Bytes::from_str("0xEdf63cce4bA70cbE74064b7687882E71ebB0e988").unwrap(),
+                "getRate()".to_string(),
+            ),
+            _ => ModelEntryPoint::new(
+                "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2:totalSupply()".to_string(),
+                Bytes::from_str("0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2").unwrap(),
+                "totalSupply()".to_string(),
+            ),
+        }
+    }
+
+    fn tracing_params(version: u8) -> TracingParams {
+        let signature = if version == 0 { "getRate()" } else { "totalSupply()" };
+        TracingParams::RPCTracer(RPCTracerParams::new(
+            None,
+            Bytes::from(&keccak256(signature)[0..4]),
+        ))
+    }
+
+    /// A result that reads `slot` of the DAI token.
+    fn tracing_result(slot: u8) -> TracingResult {
+        let token = Bytes::from_str("0x6B175474E89094C44Da98b954EedeAC495271d0F").unwrap();
+        let slot = Bytes::from(vec![slot; 32]);
+        TracingResult::new(HashSet::new(), HashMap::from([(token, HashSet::from([slot]))]))
+    }
+
+    /// Inserts a component with an explicit id, as an import does.
+    async fn insert_component(
+        conn: &mut AsyncPgConnection,
+        instance_id: InstanceId,
+        id: i64,
+        external_id: &str,
+    ) {
+        use crate::postgres::instance::schema::tycho::protocol_component;
+
+        diesel::insert_into(protocol_component::table)
+            .values((
+                protocol_component::instance_id.eq(instance_id),
+                protocol_component::id.eq(id),
+                protocol_component::external_id.eq(external_id),
+                protocol_component::protocol_type.eq("pool"),
+                protocol_component::created_at.eq(NaiveDateTime::default()),
+                protocol_component::creation_block.eq(1),
+                protocol_component::creation_tx_hash.eq(Bytes::from("0x01")),
+            ))
+            .execute(conn)
+            .await
+            .unwrap();
+    }
+
+    /// Inserts an entry point of the instance with an explicit id.
+    async fn insert_entry_point(
+        conn: &mut AsyncPgConnection,
+        instance_id: InstanceId,
+        id: i64,
+        entry_point: &ModelEntryPoint,
+    ) {
+        use crate::postgres::instance::schema::tycho::entry_point as table;
+
+        diesel::insert_into(table::table)
+            .values((
+                table::instance_id.eq(instance_id),
+                table::id.eq(id),
+                table::external_id.eq(&entry_point.external_id),
+                table::target.eq(&entry_point.target),
+                table::signature.eq(&entry_point.signature),
+            ))
+            .execute(conn)
+            .await
+            .unwrap();
+    }
+
+    /// Inserts tracing params of the entry point, links them to the components and stores the
+    /// result if there is one. The params and their result take the same explicit id.
+    async fn insert_params(
+        conn: &mut AsyncPgConnection,
+        instance_id: InstanceId,
+        id: i64,
+        entry_point_id: i64,
+        params: &TracingParams,
+        components: &[i64],
+        result: Option<&TracingResult>,
+    ) {
+        use crate::postgres::instance::schema::tycho::{
+            entry_point_tracing_params as params_table, entry_point_tracing_result as result_table,
+            protocol_component_has_entry_point_tracing_params,
+        };
+
+        let TracingParams::RPCTracer(rpc_params) = params;
+        diesel::insert_into(params_table::table)
+            .values((
+                params_table::instance_id.eq(instance_id),
+                params_table::id.eq(id),
+                params_table::entry_point_id.eq(entry_point_id),
+                params_table::tracing_type.eq(EntryPointTracingType::RpcTracer),
+                params_table::data.eq(Some(serde_json::to_value(rpc_params).unwrap())),
+            ))
+            .execute(conn)
+            .await
+            .unwrap();
+        diesel::insert_into(protocol_component_has_entry_point_tracing_params::table)
+            .values(
+                components
+                    .iter()
+                    .map(|&component_id| ProtocolComponentHasEntryPointTracingParams {
+                        instance_id,
+                        protocol_component_id: component_id,
+                        entry_point_tracing_params_id: id,
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .execute(conn)
+            .await
+            .unwrap();
+        if let Some(result) = result {
+            diesel::insert_into(result_table::table)
+                .values((
+                    result_table::instance_id.eq(instance_id),
+                    result_table::id.eq(id),
+                    result_table::entry_point_tracing_params_id.eq(id),
+                    result_table::detection_block_number.eq(1),
+                    result_table::detection_block_hash.eq(Bytes::from(vec![1u8; 32])),
+                    result_table::detection_data.eq(serde_json::to_value(result).unwrap()),
+                ))
+                .execute(conn)
+                .await
+                .unwrap();
+        }
+    }
+
+    /// The protocol "test_protocol" with an active and an inactive instance, and the protocol
+    /// "other_protocol" with an active instance. Every instance has the components "pc_0",
+    /// "pc_1" and "pc_2", in this order.
+    ///
+    /// The instances hold the same ids, as imported instances do: component ids 1 to 3, entry
+    /// point ids 1 and 2, params and result ids 1 to 3.
+    ///
+    /// In the active instance, "pc_0" and "pc_1" share entry point 0 with different params and a
+    /// result each (slot 1 and 2). "pc_2" has untraced params of entry point 1.
+    ///
+    /// The inactive instance has the same external ids and ids with other results (slot 7 and 8)
+    /// and a fourth component "pc_3" with a result. The other protocol has a result for "pc_0".
+    async fn setup(conn: &mut AsyncPgConnection) -> PostgresGatewayNew {
+        db_fixtures::insert_chain(conn, "ethereum").await;
+        let system_id = db_fixtures::insert_protocol_system(conn, SYSTEM.to_string()).await;
+        let other_id =
+            db_fixtures::insert_protocol_system(conn, "other_protocol".to_string()).await;
+        let idle_id = db_fixtures::insert_protocol_system(conn, IDLE.to_string()).await;
+        db_fixtures::insert_instance(conn, idle_id, "0.0.1").await;
+        let active = db_fixtures::insert_instance(conn, system_id, "0.0.1").await;
+        let inactive = db_fixtures::insert_instance(conn, system_id, "0.0.2").await;
+        let other = db_fixtures::insert_instance(conn, other_id, "0.0.1").await;
+        db_fixtures::set_active_instance(conn, system_id, Some(active)).await;
+        db_fixtures::set_active_instance(conn, other_id, Some(other)).await;
+
+        for (instance, slots, extra) in
+            [(inactive, (7, 8), true), (active, (1, 2), false), (other, (3, 3), false)]
+        {
+            for (id, name) in [(1, "pc_0"), (2, "pc_1"), (3, "pc_2")] {
+                insert_component(conn, instance, id, name).await;
+            }
+            insert_entry_point(conn, instance, 1, &entry_point(0)).await;
+            insert_entry_point(conn, instance, 2, &entry_point(1)).await;
+            let (r0, r1) = (tracing_result(slots.0), tracing_result(slots.1));
+            // "pc_0" and "pc_1" share the entry point with different params.
+            insert_params(conn, instance, 1, 1, &tracing_params(0), &[1], Some(&r0)).await;
+            if instance != other {
+                insert_params(conn, instance, 2, 1, &tracing_params(1), &[2], Some(&r1)).await;
+                insert_params(conn, instance, 3, 2, &tracing_params(0), &[3], None).await;
+            }
+            if extra {
+                insert_component(conn, instance, 4, "pc_3").await;
+                insert_params(conn, instance, 4, 2, &tracing_params(1), &[4], Some(&r0)).await;
+            }
+        }
+        PostgresGatewayNew::from_connection(conn).await
+    }
+
+    async fn load(
+        gateway: &PostgresGatewayNew,
+        conn: &mut AsyncPgConnection,
+        filter: EntryPointFilter,
+        pagination: Option<&PaginationParams>,
+    ) -> WithTotal<TracedEntryPoints> {
+        let rows = gateway
+            .load_traced_entry_point_rows(filter, pagination, conn)
+            .await
+            .unwrap();
+        decode_traced_entry_points(rows).unwrap()
+    }
+
+    fn traced(version: u8, params: u8, slot: u8) -> (EntryPointWithTracingParams, TracingResult) {
+        (
+            EntryPointWithTracingParams::new(entry_point(version), tracing_params(params)),
+            tracing_result(slot),
+        )
+    }
+
+    #[tokio::test]
+    async fn test_load_traced_entry_points_reads_only_the_active_instance() {
+        let mut conn = instance_test_connection().await;
+        let gateway = setup(&mut conn).await;
+
+        let loaded =
+            load(&gateway, &mut conn, EntryPointFilter::new(SYSTEM.to_string()), None).await;
+
+        assert_eq!(loaded.total, None);
+        assert_eq!(
+            loaded.entity,
+            HashMap::from([
+                ("pc_0".to_string(), vec![traced(0, 0, 1)]),
+                ("pc_1".to_string(), vec![traced(0, 1, 2)]),
+                ("pc_2".to_string(), vec![]),
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn test_load_traced_entry_points_filters_components() {
+        let mut conn = instance_test_connection().await;
+        let gateway = setup(&mut conn).await;
+
+        let filter = EntryPointFilter::new(SYSTEM.to_string())
+            .with_component_ids(vec!["pc_0".to_string(), "pc_2".to_string()]);
+        let loaded = load(&gateway, &mut conn, filter, None).await;
+
+        // "pc_0" gets the result of its own params, not the one of "pc_1" on the same entry
+        // point.
+        assert_eq!(loaded.total, None);
+        assert_eq!(
+            loaded.entity,
+            HashMap::from([
+                ("pc_0".to_string(), vec![traced(0, 0, 1)]),
+                ("pc_2".to_string(), vec![]),
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn test_load_traced_entry_points_paginates_components() {
+        let mut conn = instance_test_connection().await;
+        let gateway = setup(&mut conn).await;
+
+        let filter = EntryPointFilter::new(SYSTEM.to_string());
+        let loaded = load(&gateway, &mut conn, filter, Some(&PaginationParams::new(1, 1))).await;
+
+        // The total counts the three components of the active instance, not the fourth one of
+        // the inactive instance.
+        assert_eq!(loaded.total, Some(3));
+        assert_eq!(loaded.entity, HashMap::from([("pc_1".to_string(), vec![traced(0, 1, 2)])]));
+    }
+
+    #[tokio::test]
+    async fn test_load_traced_entry_points_returns_untraced_params_as_empty_list() {
+        let mut conn = instance_test_connection().await;
+        let gateway = setup(&mut conn).await;
+
+        let filter =
+            EntryPointFilter::new(SYSTEM.to_string()).with_component_ids(vec!["pc_2".to_string()]);
+        let loaded = load(&gateway, &mut conn, filter, None).await;
+
+        assert_eq!(loaded.entity, HashMap::from([("pc_2".to_string(), vec![])]));
+    }
+
+    #[tokio::test]
+    async fn test_load_traced_entry_points_without_active_instance_returns_nothing() {
+        let mut conn = instance_test_connection().await;
+        let gateway = setup(&mut conn).await;
+
+        let filter = EntryPointFilter::new(IDLE.to_string());
+        let loaded = load(&gateway, &mut conn, filter.clone(), None).await;
+        assert_eq!((loaded.total, loaded.entity), (None, HashMap::new()));
+
+        let paged = load(&gateway, &mut conn, filter, Some(&PaginationParams::new(0, 10))).await;
+        assert_eq!((paged.total, paged.entity), (Some(0), HashMap::new()));
+    }
+
+    #[tokio::test]
+    async fn test_load_traced_entry_points_of_unknown_protocol_is_not_found() {
+        let mut conn = instance_test_connection().await;
+        let gateway = setup(&mut conn).await;
+
+        for pagination in [None, Some(PaginationParams::new(0, 10))] {
+            let result = gateway
+                .load_traced_entry_point_rows(
+                    EntryPointFilter::new("unknown".to_string()),
+                    pagination.as_ref(),
+                    &mut conn,
+                )
+                .await;
+            assert!(matches!(result, Err(StorageError::NotFound(..))), "{:?}", result.err());
+        }
     }
 }
