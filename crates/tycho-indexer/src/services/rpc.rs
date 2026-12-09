@@ -3997,6 +3997,116 @@ mod tests {
             2
         );
     }
+
+    #[test]
+    async fn test_get_traced_entry_points_pages_component_ids_once() {
+        let mut gw = MockGateway::new();
+        gw.expect_get_traced_entry_points_by_component()
+            .withf(|filter, pagination| {
+                filter.component_ids == Some(vec!["component_b".to_string()]) &&
+                    pagination.is_none()
+            })
+            .return_once(|_, _| {
+                Box::pin(async { Ok(WithTotal { entity: HashMap::new(), total: None }) })
+            });
+        let req_handler = RpcHandler::new(
+            gw,
+            None,
+            MockEntryPointTracer::new(),
+            PlansConfig::default(),
+            vec![],
+            vec![],
+            Arc::default(),
+        );
+
+        let request = dto::TracedEntryPointRequestBody {
+            chain: dto::Chain::Ethereum,
+            protocol_system: "uniswap_v2".to_string(),
+            component_ids: Some(vec![
+                "component_a".to_string(),
+                "component_b".to_string(),
+                "component_c".to_string(),
+            ]),
+            pagination: dto::PaginationParams { page: 1, page_size: 1 },
+        };
+
+        req_handler
+            .get_traced_entry_points(&request)
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    async fn test_get_traced_entry_points_total_is_number_of_component_ids() {
+        let mut gw = MockGateway::new();
+        gw.expect_get_traced_entry_points_by_component()
+            .return_once(|_, _| {
+                Box::pin(async { Ok(WithTotal { entity: HashMap::new(), total: Some(100) }) })
+            });
+        let req_handler = RpcHandler::new(
+            gw,
+            None,
+            MockEntryPointTracer::new(),
+            PlansConfig::default(),
+            vec![],
+            vec![],
+            Arc::default(),
+        );
+
+        let request = dto::TracedEntryPointRequestBody {
+            chain: dto::Chain::Ethereum,
+            protocol_system: "uniswap_v2".to_string(),
+            component_ids: Some(vec![
+                "component_a".to_string(),
+                "component_b".to_string(),
+                "component_c".to_string(),
+            ]),
+            pagination: dto::PaginationParams { page: 1, page_size: 1 },
+        };
+
+        let response = req_handler
+            .get_traced_entry_points(&request)
+            .await
+            .unwrap();
+
+        assert_eq!(response.pagination.total, 3);
+        assert_eq!(response.pagination.total_pages(), 3);
+    }
+
+    #[test]
+    async fn test_get_traced_entry_points_without_component_ids_passes_pagination() {
+        let mut gw = MockGateway::new();
+        gw.expect_get_traced_entry_points_by_component()
+            .withf(|filter, pagination| {
+                filter.component_ids.is_none() && *pagination == Some(&PaginationParams::new(2, 5))
+            })
+            .return_once(|_, _| {
+                Box::pin(async { Ok(WithTotal { entity: HashMap::new(), total: Some(11) }) })
+            });
+        let req_handler = RpcHandler::new(
+            gw,
+            None,
+            MockEntryPointTracer::new(),
+            PlansConfig::default(),
+            vec![],
+            vec![],
+            Arc::default(),
+        );
+
+        let request = dto::TracedEntryPointRequestBody {
+            chain: dto::Chain::Ethereum,
+            protocol_system: "uniswap_v2".to_string(),
+            component_ids: None,
+            pagination: dto::PaginationParams { page: 2, page_size: 5 },
+        };
+
+        let response = req_handler
+            .get_traced_entry_points(&request)
+            .await
+            .unwrap();
+
+        assert_eq!(response.pagination.total, 11);
+    }
     #[test]
     async fn test_msg() {
         // Define the contract address and endpoint
