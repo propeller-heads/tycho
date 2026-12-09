@@ -6,16 +6,84 @@ protocol_type_names:
 adapter_contract: "CurveAdapter"
 skip_balance_check: true
 
-# Base nodes do not serve debug_storageRangeAt, so a test cannot seed contracts with
-# `initialized_accounts`. The one test starts at the manifest's initialBlock, the first factory
-# deployment, and indexes every factory from its creation. It covers the pools created before
-# block 3567000.
+# Base nodes do not serve debug_storageRangeAt, so every factory deployed before a test's start
+# block is initialized from listed storage slots: the package tracks the factories' storage, so the
+# indexer needs the accounts to apply their writes. The listed slots back the getters the decoder
+# calls through the `stateless_contract_addr_*` attributes (`eth_createAccessList` on Base).
 # Base runs without DCI (`dci_enabled=false`): only pools that need no DCI-tracked contract are
 # emitted. Execution is skipped until CurveExecutor is deployed on Base.
 tests:
-  - name: test_base_pools_from_initial_block
-    start_block: 2368721
-    stop_block: 3567000 # 4pool first liquidity at 3566836
+  - name: test_base_stableswap_ng_superoethb_weth
+    start_block: 25477825
+    stop_block: 25486200 # first liquidity at 25485954
+    initialized_accounts:
+      - address: "0x5EF72230578b3e399E6C6F4F6360edF95e83BBfd" # CryptoPool factory
+        slots: []
+      - address: "0xA5961898870943c68037F6848d2D866Ed2016bcB" # Tricrypto factory
+        slots: ["0x4", "0x5"] # views_implementation, math_implementation
+      - address: "0x3093f9B57A428F3EB6285a589cb35bEA6e78c336" # old stable factory
+        slots: []
+      - address: "0xd2002373543Ce3527023C75e7518C274A51ce712" # StableSwap-NG factory
+        slots: ["0x20000000a", "0x20000000c"] # math_implementation, views_implementation
+      - address: "0xc9Fe0C63Af9A39402e8a5514f9c43Af0322b665F" # Twocrypto factory
+        slots: ["0x6"] # views_implementation
+    expected_components:
+      - id: "0x302a94e3c28c290eaf2a4605fc52e11eb915f378"
+        tokens:
+          - "0x4200000000000000000000000000000000000006" # WETH
+          - "0xDBFeFD2e8460a6Ee4955A68582F85708BAEA60A3" # superOETHb
+        static_attributes:
+          pool_type: "0x706c61696e5f706f6f6c"
+          name: "0x73757065724f455448622f57455448"
+          factory_name: "0x63727970746f5f737761705f6e675f666163746f7279"
+          factory: "0x307864323030323337333534336365333532373032336337356537353138633237346135316365373132"
+          asset_types: "0x5b2230783030222c2230783030225d"
+          oracles: "0x5b22307830303030303030303030303030303030303030303030303030303030303030303030303030303030222c22307830303030303030303030303030303030303030303030303030303030303030303030303030303030225d"
+          method_ids: "0x5b2230783030303030303030222c2230783030303030303030225d"
+          coins: "0x5b22307834323030303030303030303030303030303030303030303030303030303030303030303030303036222c22307864626665666432653834363061366565343935356136383538326638353730386261656136306133225d"
+        creation_tx: "0x8c6bda80b37ff574215f7852f9f78a04b7e6b52f4e49a92bb0a3cad3bf86067d"
+        skip_simulation: false
+        skip_execution: true
+
+  - name: test_base_twocrypto_ng_lcap_eusd
+    start_block: 36930871
+    stop_block: 36931871
+    initialized_accounts:
+      - address: "0x5EF72230578b3e399E6C6F4F6360edF95e83BBfd" # CryptoPool factory
+        slots: []
+      - address: "0xA5961898870943c68037F6848d2D866Ed2016bcB" # Tricrypto factory
+        slots: ["0x4", "0x5"] # views_implementation, math_implementation
+      - address: "0x3093f9B57A428F3EB6285a589cb35bEA6e78c336" # old stable factory
+        slots: []
+      - address: "0xd2002373543Ce3527023C75e7518C274A51ce712" # StableSwap-NG factory
+        slots: ["0x20000000a", "0x20000000c"] # math_implementation, views_implementation
+      - address: "0xc9Fe0C63Af9A39402e8a5514f9c43Af0322b665F" # Twocrypto factory
+        slots: ["0x6"] # views_implementation
+    expected_components:
+      - id: "0xba0c274085a078d19c46f2d902698a841cbfb289"
+        tokens:
+          - "0x4dA9A0f397dB1397902070f93a4D6ddBC0E0E6e8" # LCAP
+          - "0xCfA3Ef56d303AE4fAabA0592388F19d7C3399FB4" # eUSD
+        static_attributes:
+          pool_type: "0x74776f63727970746f"
+          name: "0x4c4341502f65555344"
+          factory_name: "0x74776f63727970746f5f666163746f7279"
+          factory: "0x307863396665306336336166396133393430326538613535313466396334336166303332326236363566"
+          coins: "0x5b22307834646139613066333937646231333937393032303730663933613464366464626330653065366538222c22307863666133656635366433303361653466616162613035393233383866313964376333333939666234225d"
+        creation_tx: "0x873ca5dda53a6920f25624ac6b0417109bd7f13e23921bb9ee9edd2a798908b3"
+        skip_simulation: false
+        skip_execution: true
+
+  - name: test_base_twocrypto_v1_cbeth_eth
+    start_block: 3235475
+    stop_block: 3236475
+    initialized_accounts:
+      - address: "0x5EF72230578b3e399E6C6F4F6360edF95e83BBfd" # CryptoPool factory
+        slots: []
+      - address: "0xA5961898870943c68037F6848d2D866Ed2016bcB" # Tricrypto factory
+        slots: ["0x4", "0x5"] # views_implementation, math_implementation
+      - address: "0x3093f9B57A428F3EB6285a589cb35bEA6e78c336" # old stable factory
+        slots: []
     expected_components:
       - id: "0x11c1fbd4b3de66bc0565779b35171a6cf3e71f59"
         tokens:
@@ -31,6 +99,18 @@ tests:
         creation_tx: "0x84c88e0ede672c79d89efd51bc128623f0fca6d27802475a38abf932d5b12952"
         skip_simulation: false
         skip_execution: true
+
+  - name: test_base_twocrypto_v1_crv_crvusd
+    start_block: 3327708
+    stop_block: 3328708
+    initialized_accounts:
+      - address: "0x5EF72230578b3e399E6C6F4F6360edF95e83BBfd" # CryptoPool factory
+        slots: []
+      - address: "0xA5961898870943c68037F6848d2D866Ed2016bcB" # Tricrypto factory
+        slots: ["0x4", "0x5"] # views_implementation, math_implementation
+      - address: "0x3093f9B57A428F3EB6285a589cb35bEA6e78c336" # old stable factory
+        slots: []
+    expected_components:
       - id: "0xde37e221442fa15c35dc19fbae11ed106ba52fb2"
         tokens:
           - "0x8Ee73c484A26e0A5df2Ee2a4960B789967dd0415" # CRV
@@ -45,6 +125,18 @@ tests:
         creation_tx: "0x4c3be582c52a17a4bbf52b76ba83fcb270d4c3b0d62402cf43b9223db134841f"
         skip_simulation: false
         skip_execution: true
+
+  - name: test_base_tricrypto_ng_crvusd_tbtc_eth
+    start_block: 3236991
+    stop_block: 3237991
+    initialized_accounts:
+      - address: "0x5EF72230578b3e399E6C6F4F6360edF95e83BBfd" # CryptoPool factory
+        slots: []
+      - address: "0xA5961898870943c68037F6848d2D866Ed2016bcB" # Tricrypto factory
+        slots: ["0x4", "0x5"] # views_implementation, math_implementation
+      - address: "0x3093f9B57A428F3EB6285a589cb35bEA6e78c336" # old stable factory
+        slots: []
+    expected_components:
       - id: "0x6e53131f68a034873b6bfa15502af094ef0c5854"
         tokens:
           - "0x417Ac0e078398C154EdFadD9Ef675d30Be60Af93" # crvUSD
@@ -59,6 +151,18 @@ tests:
         creation_tx: "0x3ab20ef6048b87d9a096114630281d2c83fbc642b049d637d180c5fae3fe2975"
         skip_simulation: false
         skip_execution: true
+
+  - name: test_base_stableswap_v2_4pool
+    start_block: 3480837
+    stop_block: 3567000 # first liquidity at 3566836
+    initialized_accounts:
+      - address: "0x5EF72230578b3e399E6C6F4F6360edF95e83BBfd" # CryptoPool factory
+        slots: []
+      - address: "0xA5961898870943c68037F6848d2D866Ed2016bcB" # Tricrypto factory
+        slots: ["0x4", "0x5"] # views_implementation, math_implementation
+      - address: "0x3093f9B57A428F3EB6285a589cb35bEA6e78c336" # old stable factory
+        slots: []
+    expected_components:
       - id: "0xf6c5f01c7f3148891ad0e19df78743d31e390d1f"
         tokens:
           - "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913" # USDC
