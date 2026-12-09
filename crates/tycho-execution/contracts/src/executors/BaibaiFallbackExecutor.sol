@@ -10,6 +10,7 @@ import {BaibaiFallbackRouter} from "../fallback/BaibaiFallbackRouter.sol";
 
 /// @title BaibaiFallbackExecutor
 /// @notice Runs one swap through `BaibaiFallbackRouter`.
+/// @dev Data: tokenIn (20) | tokenOut (20) | fallback.
 contract BaibaiFallbackExecutor is FallbackExecutor {
     // tokenIn (20) + tokenOut (20)
     uint256 private constant _FALLBACK_SWAP_START = 40;

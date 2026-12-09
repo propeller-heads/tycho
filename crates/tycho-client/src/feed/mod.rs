@@ -676,6 +676,10 @@ impl SynchronizerStream {
     }
 }
 
+/// One round of the block synchronizer.
+///
+/// `sync_states` holds every synchronizer. A round whose wait ends before any synchronizer
+/// delivers a block is still emitted, with an empty `state_msgs`.
 #[derive(Debug, PartialEq, Clone)]
 pub struct FeedMessage<H = BlockHeader>
 where

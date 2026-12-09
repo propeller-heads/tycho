@@ -30,6 +30,11 @@ error Vault__Paused();
  * @title Vault - ERC6909-compliant multi-token vault
  * @dev Implements ERC6909 for managing user token balances within the router.
  * Users can deposit tokens, use them for swaps, and withdraw them.
+ *
+ * Transient per-token deltas record every amount a swap moves into and out of
+ * the router. `_finalizeBalances` reverts unless they net out, so a route
+ * cannot spend tokens the router holds for vault users and fee receivers, and
+ * a vault-funded swap cannot debit more than its input.
  */
 abstract contract Vault is ERC6909, ReentrancyGuard, Pausable {
     // One directive per slot type: Slither 0.11.6 can fail to analyse a
@@ -276,7 +281,10 @@ abstract contract Vault is ERC6909, ReentrancyGuard, Pausable {
      * @dev Update delta accounting (transient storage)
      * @notice Only needs token since transient storage is scoped to current transaction's sender
      * @param token The token to update
-     * @param deltaChange The change to apply (positive to credit, negative to debit)
+     * @param deltaChange The change to apply (positive to credit, negative to debit).
+     * A `uint256` amount converts with `SafeCast.toInt256`, which reverts above
+     * `type(int256).max`: a raw cast wraps such an amount to the opposite sign,
+     * turning a debit into a credit for tokens the router never received.
      */
     function _updateDeltaAccounting(address token, int256 deltaChange)
         internal

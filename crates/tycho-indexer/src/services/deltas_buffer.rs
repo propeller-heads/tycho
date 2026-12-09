@@ -34,6 +34,9 @@ use crate::{
 /// Inserts full-block messages and folds evictable blocks into the sink; merges window deltas over
 /// database state; reports commit status so RPC handlers know whether to read the database, the
 /// window, or both.
+///
+/// Every extractor message reaches it, so state answers include the blocks that wait in the
+/// extractor's reorg buffer for finality and are not in the database yet.
 #[derive(Clone)]
 pub struct PendingDeltas {
     /// Keyed by protocol system name.

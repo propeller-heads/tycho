@@ -87,7 +87,11 @@ error TychoRouter__ZeroInput();
 
 struct ClientFeeParams {
     uint32 clientFeeBps;
+    // Receives the client fee and identifies the client for its custom
+    // router fees.
     address clientFeeReceiver;
+    // Most the client pays from its vault balance to lift an output below
+    // minAmountOut.
     uint256 maxClientContribution;
     uint256 deadline;
     // EIP-712 signature by clientFeeReceiver: a 65-byte ECDSA signature when
@@ -1165,7 +1169,8 @@ contract TychoRouterV3 is AccessControl, Dispatcher, EIP712 {
     }
 
     /**
-     * @dev Pauses the contract
+     * @dev Pauses the contract. `withdraw` stays open, so users can always
+     * take out their vault balances.
      */
     function pause() external onlyRole(PAUSER_ROLE) {
         _pause();
@@ -1180,7 +1185,9 @@ contract TychoRouterV3 is AccessControl, Dispatcher, EIP712 {
 
     /**
      * @notice Pauses deposits and swaps funded from vault balances (the
-     * `*UsingVault` entry points). Other swaps and withdrawals keep working.
+     * `*UsingVault` entry points). Other swaps and withdrawals keep working,
+     * and so do the vault credits and debits inside those swaps: fees,
+     * outputs to the router and client contributions.
      */
     function pauseVault() external onlyRole(PAUSER_ROLE) {
         _pauseVault();
@@ -1411,6 +1418,8 @@ contract TychoRouterV3 is AccessControl, Dispatcher, EIP712 {
     /**
      * @dev Verifies the client's EIP-712 signature over the fee parameters,
      *      the core swap parameters, and the encoded swap routing bytes.
+     *      Covering the swap binds the client's fee terms to this one swap,
+     *      so the signature cannot be replayed on another.
      *      When clientFeeReceiver is address(0), no signature is required.
      *      An EOA receiver signs with ECDSA; a contract receiver validates the
      *      signature itself through ERC-1271. Contract signatures are
