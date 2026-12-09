@@ -1,3 +1,10 @@
+## [0.557.2](https://github.com/propeller-heads/tycho/compare/0.557.1...0.557.2) (2026-12-09)
+
+
+### Bug Fixes
+
+* **deps:** bump AWS SDK crates for RUSTSEC-2026-0661 ([1648e26](https://github.com/propeller-heads/tycho/commit/1648e26b8c4f08e5c4e44ca62fbd613c1cbf24ae))
+
 ## [0.557.1](https://github.com/propeller-heads/tycho/compare/0.557.0...0.557.1) (2026-12-09)
 
 
