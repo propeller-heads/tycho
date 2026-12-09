@@ -1,3 +1,10 @@
+## [0.557.1](https://github.com/propeller-heads/tycho/compare/0.557.0...0.557.1) (2026-12-09)
+
+
+### Bug Fixes
+
+* **execution:** declare an executor's deployment in its integration PR ([37dccc4](https://github.com/propeller-heads/tycho/commit/37dccc409be6aab96e56cfab282002b8abe5d7b7))
+
 ## [0.557.0](https://github.com/propeller-heads/tycho/compare/0.556.0...0.557.0) (2026-12-09)
 
 
