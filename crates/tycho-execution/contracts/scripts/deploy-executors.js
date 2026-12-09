@@ -1,7 +1,7 @@
 require('dotenv').config();
 const {ethers} = require("hardhat");
 const hre = require("hardhat");
-const {verifyOnExplorer} = require("./utils");
+const {verifyOnExplorer, verifyOnSourcify} = require("./utils");
 
 // Constructor args for each executor live in the shared config.
 // See config/executor_deployments.json.
@@ -71,6 +71,7 @@ const deploy_protocols = {
         "fallback:rfq:bebop",
         "fallback:rfq:native",
         "fallback:pamm:baibai",
+        "fallback:pamm:elfomofi",
         "pancakeswap_infinity_cl",
         "subsidy",
     ],
@@ -114,6 +115,7 @@ const deploy_protocols = {
         "rfq:native",
         "fallback:rfq:metric",
         "fallback:rfq:native",
+        "fallback:pamm:elfomofi",
         "lunarbase",
         "pamm:elfomofi",
         "pamm:kipseli",
@@ -137,6 +139,7 @@ const deploy_protocols = {
         "rfq:native",
         "fallback:rfq:metric",
         "fallback:rfq:native",
+        "fallback:pamm:elfomofi",
         "pamm:elfomofi",
         "pamm:kipseli",
     ],
@@ -210,6 +213,7 @@ async function main() {
         // when verification has to be retried.
         const deployed =
             (await ethers.provider.getCode(computedAddress)) !== "0x";
+        let creationTxHash;
         if (deployed) {
             console.log(`${contractName} already deployed, skipping deployment`);
         } else {
@@ -226,6 +230,7 @@ async function main() {
                 gasLimit: gasEstimate.mul(120).div(100),
             });
             await tx.wait();
+            creationTxHash = tx.hash;
             console.log(`${contractName} deployed to: ${computedAddress}`);
         }
 
@@ -256,6 +261,16 @@ async function main() {
             console.log(`${contractName} verified successfully on blockchain explorer!`);
         } catch (error) {
             console.error(`Error during blockchain explorer verification:`, error);
+        }
+
+        try {
+            await verifyOnSourcify({
+                address: computedAddress,
+                contractFqn: `${sourceName}:${contractName}`,
+                creationTxHash,
+            });
+        } catch (error) {
+            console.error("Error during Sourcify verification:", error);
         }
     }
 }

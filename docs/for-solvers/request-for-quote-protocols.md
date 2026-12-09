@@ -336,13 +336,15 @@ Because the RFQ will only let you swap up to the amount of tokens specified in t
 {% endhint %}
 
 {% hint style="warning" %}
-**BaiBai: priority-fee surcharge**
+**BaiBai: priority-fee surcharge and age fee**
 
-BaiBai's entrypoint withholds part of a swap's output when the transaction's priority fee (gas price minus basefee) is above 0.002 gwei (2e6 wei): 0.01 bps per 1e4 wei above that, up to 50 bps, which is reached at 0.052 gwei. Below the threshold nothing is withheld.
+BaiBai v2.2 vaults apply two execution-time fees on top of the quoted side fee:
 
-BaiBai books do not include it, because the priority fee is set when the transaction is sent, not when it is quoted. A route through BaiBai sent with a higher tip receives up to 50 bps less than simulated, and reverts if its minimum amount out is tighter than that. Send BaiBai routes with a priority fee of at most 0.002 gwei, or widen the slippage tolerance by the surcharge the tip implies.
+* **Priority-fee surcharge:** No surcharge is charged for a transaction priority fee (`tx.gasprice - block.basefee`) up to 25 Mwei (0.025 gwei). Above 25 Mwei, the vault adds 1 bp (100 pips) per extra Mwei, capped at 25 bps (reached at 50 Mwei / 0.050 gwei). BaiBai books assume a priority tip at or below 25 Mwei because normal Base tips sit well below that floor and the priority fee is chosen when the transaction is sent. A route through BaiBai sent with a tip above 25 Mwei receives up to 25 bps less than simulated, and reverts if `minAmountOut` is tighter than that — keep the priority fee at or below 25 Mwei, or widen slippage tolerance accordingly.
+* **Block-based age fee:** Books are priced for the next block (`read.block_number + 1`), the earliest block a swap can execute. If a swap lands in a later block, once the quote's block age reaches `effCliff` the vault adds `ageStepPips` plus `ageSlope` (`ageSlopePipsPerBlock`) for each additional block of delay until `maxAgeBlocks`, after which the quote expires and reverts (`QuoteExpired`).
+* **Shared quote account per vault:** Inside a `PropVault`, USDC balance, the USDC outflow bucket, and `protocolFeesOwed` are shared across all bases that vault lists. Today each deployed vault lists a single base; if a vault later lists multiple bases, two base-selling legs hitting that same vault in one transaction share its USDC liquidity.
 
-These values were measured on Base at block 53,545,000. The venue owner can change the threshold and the cap without a contract upgrade, and Tycho does not read them.
+The priority-fee values above were measured on Base at block 64,740,000. `PropVault` enforces a protocol floor of at least 25 Mwei whenever the priority schedule is active, while vault owners can change the priority slope/cap and age-fee parameters per pair without an upgrade (Tycho reads the age-fee parameters on every poll).
 {% endhint %}
 
 {% hint style="warning" %}
