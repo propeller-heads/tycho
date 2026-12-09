@@ -7,11 +7,12 @@ adapter_contract: "CurveAdapter"
 skip_balance_check: true
 
 # Base nodes do not serve debug_storageRangeAt, so every factory deployed before a test's start
-# block is initialized from listed storage slots: the package tracks the factories' storage, so the
-# indexer needs the accounts to apply their writes. The listed slots back the getters the decoder
-# calls through the `stateless_contract_addr_*` attributes (`eth_createAccessList` on Base).
+# block is initialized from listed storage slots: components list their factory as a contract, and
+# the package tracks the storage of some factories, so the indexer needs the accounts. The listed
+# slots back the getters the decoder calls through the `stateless_contract_addr_*` attributes
+# (`eth_createAccessList` on Base).
 # Base runs without DCI (`dci_enabled=false`): only pools that need no DCI-tracked contract are
-# emitted. Execution is skipped until CurveExecutor is deployed on Base.
+# emitted.
 tests:
   - name: test_base_stableswap_ng_superoethb_weth
     start_block: 25477825
@@ -43,7 +44,7 @@ tests:
           coins: "0x5b22307834323030303030303030303030303030303030303030303030303030303030303030303030303036222c22307864626665666432653834363061366565343935356136383538326638353730386261656136306133225d"
         creation_tx: "0x8c6bda80b37ff574215f7852f9f78a04b7e6b52f4e49a92bb0a3cad3bf86067d"
         skip_simulation: false
-        skip_execution: true
+        skip_execution: false
 
   - name: test_base_twocrypto_ng_lcap_eusd
     start_block: 36930871
@@ -72,7 +73,7 @@ tests:
           coins: "0x5b22307834646139613066333937646231333937393032303730663933613464366464626330653065366538222c22307863666133656635366433303361653466616162613035393233383866313964376333333939666234225d"
         creation_tx: "0x873ca5dda53a6920f25624ac6b0417109bd7f13e23921bb9ee9edd2a798908b3"
         skip_simulation: false
-        skip_execution: true
+        skip_execution: false
 
   - name: test_base_twocrypto_v1_cbeth_eth
     start_block: 3235475
@@ -98,7 +99,7 @@ tests:
           coins: "0x5b22307865656565656565656565656565656565656565656565656565656565656565656565656565656565222c22307832616533663165633766316635303132636665616230313835626663376161336366306465633232225d"
         creation_tx: "0x84c88e0ede672c79d89efd51bc128623f0fca6d27802475a38abf932d5b12952"
         skip_simulation: false
-        skip_execution: true
+        skip_execution: false
 
   - name: test_base_twocrypto_v1_crv_crvusd
     start_block: 3327708
@@ -124,7 +125,7 @@ tests:
           coins: "0x5b22307838656537336334383461323665306135646632656532613439363062373839393637646430343135222c22307834313761633065303738333938633135346564666164643965663637356433306265363061663933225d"
         creation_tx: "0x4c3be582c52a17a4bbf52b76ba83fcb270d4c3b0d62402cf43b9223db134841f"
         skip_simulation: false
-        skip_execution: true
+        skip_execution: false
 
   - name: test_base_tricrypto_ng_crvusd_tbtc_eth
     start_block: 3236991
@@ -150,11 +151,15 @@ tests:
           coins: "0x5b22307834313761633065303738333938633135346564666164643965663637356433306265363061663933222c22307832333661613530393739643566336465336264316565623430653831313337663232616237393462222c22307865656565656565656565656565656565656565656565656565656565656565656565656565656565225d"
         creation_tx: "0x3ab20ef6048b87d9a096114630281d2c83fbc642b049d637d180c5fae3fe2975"
         skip_simulation: false
-        skip_execution: true
+        skip_execution: false
 
   - name: test_base_stableswap_v2_4pool
     start_block: 3480837
     stop_block: 3567000 # first liquidity at 3566836
+    # USD+/crvUSD, created at 3563351 from the rebasing (balances) plain implementation: it gets
+    # `rebase_tokens`, which needs DCI, so `dci_enabled=false` drops it.
+    excluded_components:
+      - "0xda3de145054ed30ee937865d31b500505c4bdfe7"
     initialized_accounts:
       - address: "0x5EF72230578b3e399E6C6F4F6360edF95e83BBfd" # CryptoPool factory
         slots: []
@@ -178,4 +183,4 @@ tests:
           set_oracle: "0x00"
         creation_tx: "0x6a3f6dd9e4e4a650eb3ee7a2083421199cf2e5180c75c8b94e0cad92773a2e2d"
         skip_simulation: false
-        skip_execution: true
+        skip_execution: false
