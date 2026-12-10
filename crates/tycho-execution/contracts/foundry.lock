@@ -20,6 +20,9 @@
   "lib/openzeppelin-contracts": {
     "rev": "a1a0a67a2050f5b0edac2bb64ba679cb07a88943"
   },
+  "lib/openzeppelin-contracts-upgradeable": {
+    "rev": "a96fb925cf5e3bc8a0167d5831e7f3c12f8f7921"
+  },
   "lib/permit2": {
     "rev": "cc56ad0f3439c502c246fc5cfcc3db92bb8b7219"
   },

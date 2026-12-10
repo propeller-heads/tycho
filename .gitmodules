@@ -14,6 +14,10 @@
     path = crates/tycho-execution/contracts/lib/openzeppelin-contracts
     url = https://github.com/OpenZeppelin/openzeppelin-contracts
 
+[submodule "crates/tycho-execution/contracts/lib/openzeppelin-contracts-upgradeable"]
+    path = crates/tycho-execution/contracts/lib/openzeppelin-contracts-upgradeable
+    url = https://github.com/OpenZeppelin/openzeppelin-contracts-upgradeable
+
 [submodule "crates/tycho-execution/contracts/lib/permit2"]
     path = crates/tycho-execution/contracts/lib/permit2
     url = https://github.com/uniswap/permit2

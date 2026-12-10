@@ -5,7 +5,12 @@ import {
     LibPrefixLengthEncodedByteArray
 } from "../lib/bytes/LibPrefixLengthEncodedByteArray.sol";
 
-import {AccessControl} from "@openzeppelin/contracts/access/AccessControl.sol";
+import {
+    AccessControlUpgradeable
+} from "@openzeppelin/contracts-upgradeable/access/AccessControlUpgradeable.sol";
+import {
+    Initializable
+} from "@openzeppelin/contracts/proxy/utils/Initializable.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {
     SafeERC20
@@ -21,7 +26,9 @@ import {
 import {
     ReentrancyGuard
 } from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
-import {Pausable} from "@openzeppelin/contracts/utils/Pausable.sol";
+import {
+    PausableUpgradeable
+} from "@openzeppelin/contracts-upgradeable/utils/PausableUpgradeable.sol";
 import {Dispatcher} from "./Dispatcher.sol";
 import {LibSwap} from "../lib/LibSwap.sol";
 import {ETH_ADDRESS} from "../lib/NativeETH.sol";
@@ -108,15 +115,35 @@ error TychoRouter__FeesExceedOutput(uint256 totalFees, uint256 actualAmountOut);
  *         swap can spend them. The swap receiver cannot be the router.
  */
 contract TychoRouterV3 is
-    AccessControl,
+    Initializable,
+    AccessControlUpgradeable,
     ReentrancyGuard,
-    Pausable,
+    PausableUpgradeable,
     Dispatcher,
     EIP712
 {
-    address private _feeCalculator; // Fee calculator contract
-    address private _pendingFeeCalculator;
-    uint48 private _feeCalculatorActivationTimestamp;
+    /// Role holders that `initialize` grants.
+    struct InitialRoles {
+        // Holders of `PAUSER_ROLE`. `UNPAUSER_ROLE` administers the role, so
+        // these wallets can pause but not grant or revoke it.
+        address[] pausers;
+        address unpauser;
+        address executorSetter;
+        address routerFeeSetter;
+    }
+
+    /// The router's state lives in the proxy, at a slot derived from a name,
+    /// so a later implementation that adds a field moves no existing one.
+    /// @custom:storage-location erc7201:tycho.storage.TychoRouter
+    struct RouterStorage {
+        address feeCalculator;
+        address pendingFeeCalculator;
+        uint48 feeCalculatorActivationTimestamp;
+    }
+
+    // keccak256(abi.encode(uint256(keccak256("tycho.storage.TychoRouter")) - 1)) & ~bytes32(uint256(0xff))
+    bytes32 private constant _ROUTER_STORAGE_LOCATION =
+        0xd053e55869671e6671056bb06f48e000a5ea975e89f23f5e473b2945ef47b100;
 
     using SafeERC20 for IERC20;
     using LibPrefixLengthEncodedByteArray for bytes;
@@ -146,30 +173,40 @@ contract TychoRouterV3 is
     event FeesTaken(address indexed token, FeeRecipient[] fees);
 
     /**
+     * @dev Runs once, for the implementation contract. The proxy never runs
+     *  it on its own storage, so only immutables belong here: they are part of
+     *  the implementation's code. `initialize` sets everything else.
      * @param permit2_ The Permit2 contract.
+     */
+    constructor(address permit2_)
+        Dispatcher(permit2_)
+        EIP712("TychoRouter", "1")
+    {
+        // Nobody can initialize the implementation contract itself.
+        _disableInitializers();
+    }
+
+    /**
+     * @notice Sets the proxy's first state. The proxy's constructor calls it,
+     *  so nobody can initialize the router before the deployer does.
      * @param feeCalculator The fee calculator, active from deployment.
      * @param executors Executors approved from deployment, without the
      *  timelock that applies to executors added later with `setExecutors`.
-     * @param pausers Holders of `PAUSER_ROLE`. `UNPAUSER_ROLE` administers
-     *  the role, so these wallets can pause but not grant or revoke it.
-     * @param unpauserAdmin Initial holder of `UNPAUSER_ROLE`.
-     * @param executorSetterAdmin Initial holder of `EXECUTOR_SETTER_ROLE`.
-     * @param routerFeeSetterAdmin Initial holder of `ROUTER_FEE_SETTER_ROLE`.
+     * @param roles The initial role holders.
      */
-    constructor(
-        address permit2_,
+    function initialize(
         // forge-lint: disable-next-line(missing-zero-check) The code-length check rejects address(0).
         address feeCalculator,
         address[] memory executors,
-        address[] memory pausers,
-        address unpauserAdmin,
-        address executorSetterAdmin,
-        address routerFeeSetterAdmin
-    ) Dispatcher(permit2_) EIP712("TychoRouter", "1") {
+        InitialRoles memory roles
+    ) external initializer {
+        __AccessControl_init();
+        __Pausable_init();
+
         if (feeCalculator.code.length == 0) {
             revert TychoRouter__NotAContract(feeCalculator);
         }
-        _feeCalculator = feeCalculator;
+        _getRouterStorage().feeCalculator = feeCalculator;
         for (uint256 i = 0; i < executors.length; i++) {
             _setExecutor(executors[i], 0);
         }
@@ -183,12 +220,23 @@ contract TychoRouterV3 is
         _setRoleAdmin(ROUTER_FEE_SETTER_ROLE, ROUTER_FEE_SETTER_ROLE);
 
         // Grant initial roles
-        for (uint256 i = 0; i < pausers.length; i++) {
-            _grantRole(PAUSER_ROLE, pausers[i]);
+        for (uint256 i = 0; i < roles.pausers.length; i++) {
+            _grantRole(PAUSER_ROLE, roles.pausers[i]);
         }
-        _grantRole(UNPAUSER_ROLE, unpauserAdmin);
-        _grantRole(EXECUTOR_SETTER_ROLE, executorSetterAdmin);
-        _grantRole(ROUTER_FEE_SETTER_ROLE, routerFeeSetterAdmin);
+        _grantRole(UNPAUSER_ROLE, roles.unpauser);
+        _grantRole(EXECUTOR_SETTER_ROLE, roles.executorSetter);
+        _grantRole(ROUTER_FEE_SETTER_ROLE, roles.routerFeeSetter);
+    }
+
+    function _getRouterStorage()
+        private
+        pure
+        returns (RouterStorage storage $)
+    {
+        // forge-lint: disable-next-line(inline-assembly) Solidity cannot point a storage struct at a fixed slot.
+        assembly {
+            $.slot := _ROUTER_STORAGE_LOCATION
+        }
     }
 
     /**
@@ -564,7 +612,7 @@ contract TychoRouterV3 is
         _validateAddresses(receiver, tokenIn, tokenOut);
 
         address client = clientFeeParams.clientFeeReceiver;
-        bool intercepting = IFeeCalculator(_feeCalculator)
+        bool intercepting = IFeeCalculator(_getRouterStorage().feeCalculator)
             .mustOutputThroughRouter(
                 clientFeeParams.clientFeeBps, client, tokenIn, tokenOut
             );
@@ -616,7 +664,7 @@ contract TychoRouterV3 is
         _validateAddresses(receiver, tokenIn, tokenOut);
 
         address client = clientFeeParams.clientFeeReceiver;
-        bool intercepting = IFeeCalculator(_feeCalculator)
+        bool intercepting = IFeeCalculator(_getRouterStorage().feeCalculator)
             .mustOutputThroughRouter(
                 clientFeeParams.clientFeeBps, client, tokenIn, tokenOut
             );
@@ -677,7 +725,7 @@ contract TychoRouterV3 is
         }
 
         address client = clientFeeParams.clientFeeReceiver;
-        bool intercepting = IFeeCalculator(_feeCalculator)
+        bool intercepting = IFeeCalculator(_getRouterStorage().feeCalculator)
             .mustOutputThroughRouter(
                 clientFeeParams.clientFeeBps, client, tokenIn, tokenOut
             );
@@ -985,9 +1033,10 @@ contract TychoRouterV3 is
 
         uint256 expiry = block.timestamp + DELAY_FEE_CALCULATOR_ACTIVATION;
 
-        _pendingFeeCalculator = feeCalculator;
+        RouterStorage storage $ = _getRouterStorage();
+        $.pendingFeeCalculator = feeCalculator;
         // forge-lint: disable-next-line(unsafe-typecast) expiry is a timestamp a day ahead, which fits uint48.
-        _feeCalculatorActivationTimestamp = uint48(expiry);
+        $.feeCalculatorActivationTimestamp = uint48(expiry);
         emit FeeCalculatorSet(feeCalculator, expiry);
     }
 
@@ -995,7 +1044,7 @@ contract TychoRouterV3 is
      * @dev Returns the current fee calculator address
      */
     function getFeeCalculator() external view returns (address) {
-        return _feeCalculator;
+        return _getRouterStorage().feeCalculator;
     }
 
     /**
@@ -1006,14 +1055,16 @@ contract TychoRouterV3 is
         view
         returns (address, uint256)
     {
-        return (_pendingFeeCalculator, _feeCalculatorActivationTimestamp);
+        RouterStorage storage $ = _getRouterStorage();
+        return ($.pendingFeeCalculator, $.feeCalculatorActivationTimestamp);
     }
 
     /**
      * @notice Activates the pending fee calculator once the timelock has expired.
      */
     function activateFeeCalculator() external onlyRole(ROUTER_FEE_SETTER_ROLE) {
-        uint48 activationTs = _feeCalculatorActivationTimestamp;
+        RouterStorage storage $ = _getRouterStorage();
+        uint48 activationTs = $.feeCalculatorActivationTimestamp;
         if (activationTs == 0) {
             revert TychoRouter__NoPendingFeeCalculator();
         }
@@ -1023,11 +1074,11 @@ contract TychoRouterV3 is
                 activationTs, block.timestamp
             );
         }
-        address oldCalc = _feeCalculator;
-        address pending = _pendingFeeCalculator;
-        _feeCalculator = pending;
-        _pendingFeeCalculator = address(0);
-        _feeCalculatorActivationTimestamp = 0;
+        address oldCalc = $.feeCalculator;
+        address pending = $.pendingFeeCalculator;
+        $.feeCalculator = pending;
+        $.pendingFeeCalculator = address(0);
+        $.feeCalculatorActivationTimestamp = 0;
         emit FeeCalculatorActivated(oldCalc, pending);
     }
 
@@ -1040,8 +1091,9 @@ contract TychoRouterV3 is
         internal
         returns (uint256 amountOutAfterFees)
     {
+        address feeCalculator = _getRouterStorage().feeCalculator;
         FeeRecipient[] memory fees =
-            IFeeCalculator(_feeCalculator).calculateFee(feeInput);
+            IFeeCalculator(feeCalculator).calculateFee(feeInput);
 
         uint256 totalFees = 0;
         for (uint256 i = 0; i < fees.length; i++) {
