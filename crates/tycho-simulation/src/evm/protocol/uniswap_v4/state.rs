@@ -565,6 +565,23 @@ impl UniswapV4State {
         self.hook = Some(handler);
     }
 
+    /// Fails for a dynamic-fee pool without a hook handler, which cannot be priced.
+    ///
+    /// The LP fee of a dynamic-fee pool is the one its hook last set through
+    /// `PoolManager.updateDynamicLPFee`, at any time and without an event, so the pool's
+    /// attributes don't carry it. Only a hook handler can supply that fee. Without one, any
+    /// assumed fee misprices the pool: a hook that set 5 bps makes a zero-fee quote 5 bps too
+    /// high.
+    pub(crate) fn ensure_lp_fee_known(&self) -> Result<(), SimulationError> {
+        if self.hook.is_none() && is_dynamic(self.fees.lp_fee) {
+            return Err(SimulationError::FatalError(
+                "dynamic-fee Uniswap V4 pool without a hook handler: its LP fee is unknown"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     fn get_sqrt_ratio_target(
         sqrt_price_next: U256,
         sqrt_price_limit: U256,
@@ -756,7 +773,7 @@ impl UniswapV4State {
     /// The pool's own spot buy price for `base` in units of `quote`: the amount of `quote` one
     /// `base` costs at the current price, marked up by the pool's swap fee at the LP fee
     /// `lp_fee_override` (`None`: the pool's own) and ignoring any hook fee.
-    fn core_spot_price(
+    pub(crate) fn core_spot_price(
         &self,
         base: &Token,
         quote: &Token,
@@ -918,6 +935,7 @@ impl ProtocolSim for UniswapV4State {
     }
 
     fn spot_price(&self, base: &Token, quote: &Token) -> Result<f64, SimulationError> {
+        self.ensure_lp_fee_known()?;
         if let Some(hook) = &self.hook {
             // Buying `base` means selling `quote` into the pool, so the hook sees a swap whose
             // input is `quote` and whose output is `base`. A hook that states the fees of that
@@ -1011,6 +1029,7 @@ impl ProtocolSim for UniswapV4State {
         token_in: &Token,
         token_out: &Token,
     ) -> Result<GetAmountOutResult, SimulationError> {
+        self.ensure_lp_fee_known()?;
         let zero_for_one = token_in < token_out;
         let amount_specified =
             I256::checked_from_sign_and_abs(Sign::Negative, biguint_to_uint(&amount_in)?)
@@ -1225,6 +1244,7 @@ impl ProtocolSim for UniswapV4State {
         sell_token: Bytes,
         buy_token: Bytes,
     ) -> Result<(BigUint, BigUint), SimulationError> {
+        self.ensure_lp_fee_known()?;
         if let Some(hook) = &self.hook {
             if !hook.swaps_enabled() {
                 return Ok((BigUint::zero(), BigUint::zero()));
@@ -1484,6 +1504,7 @@ impl ProtocolSim for UniswapV4State {
     /// fee and charges its own, which the query would leave out. It also fails as `spot_fees`
     /// fails.
     fn query_pool_swap(&self, params: &QueryPoolSwapParams) -> Result<PoolSwap, SimulationError> {
+        self.ensure_lp_fee_known()?;
         let zero_for_one = params.token_in().address < params.token_out().address;
         if let Some(hook) = &self.hook {
             if !hook.swaps_enabled() {
@@ -1563,6 +1584,7 @@ impl ProtocolSim for UniswapV4State {
         target_num: U256Limbs,
         target_den: U256Limbs,
     ) -> Result<Option<(U256Limbs, U256Limbs)>, SimulationError> {
+        self.ensure_lp_fee_known()?;
         let zero_for_one = token_in.address < token_out.address;
         if let Some(hook) = &self.hook {
             if !hook.swaps_enabled() || hook.spot_fees(zero_for_one)?.is_some() {
