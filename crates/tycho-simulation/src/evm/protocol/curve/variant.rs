@@ -1,10 +1,11 @@
 //! Resolves a Curve pool's [`CurveVariant`] from its static attributes, falling back to on-chain
 //! probing when the factory/address are unknown.
 //!
-//! Static attributes carry the deploying `factory` address and a coarse `pool_type`. The factory
-//! address determines the math variant for every factory-deployed pool; `pool_type` alone is
-//! insufficient because the same value (`plain_pool`) maps to different variants across factories.
-//! `twocrypto` factory pools split into NG vs Stable by their MATH contract.
+//! Static attributes carry the deploying `factory` address and a coarse `pool_type`. On a chain
+//! with a factory table, the factory address determines the math variant of every pool its listed
+//! factories deploy; elsewhere the variant is probed on chain. `pool_type` alone is insufficient
+//! because the same value (`plain_pool`) maps to different variants across factories. `twocrypto`
+//! factory pools split into NG vs Stable by their MATH contract.
 use std::{collections::HashMap, fmt::Debug};
 
 use alloy::primitives::{address, Address as AlloyAddress};
@@ -34,16 +35,19 @@ const ETHEREUM_TWOCRYPTO_FACTORY: AlloyAddress =
 const ETHEREUM_STABLESWAP_FACTORY: AlloyAddress =
     address!("4f8846ae9380b90d2e71d5e3d042dff3e7ebb40d");
 
-// Base Curve factories (from `protocols/substreams/ethereum-curve/base-params.json`).
+// Base Curve factories (from `protocols/substreams/ethereum-curve/base-params.json`), named after
+// their params keys like the Ethereum ones.
 const BASE_CRYPTO_POOL_FACTORY: AlloyAddress = address!("5ef72230578b3e399e6c6f4f6360edf95e83bbfd");
-const BASE_PLAIN_POOL_FACTORY: AlloyAddress = address!("3093f9b57a428f3eb6285a589cb35bea6e78c336");
-const BASE_STABLESWAP_NG_FACTORY: AlloyAddress =
+const BASE_META_POOL_FACTORY: AlloyAddress = address!("3093f9b57a428f3eb6285a589cb35bea6e78c336");
+const BASE_CRYPTO_SWAP_NG_FACTORY: AlloyAddress =
     address!("d2002373543ce3527023c75e7518c274a51ce712");
 const BASE_TRICRYPTO_FACTORY: AlloyAddress = address!("a5961898870943c68037f6848d2d866ed2016bcb");
 const BASE_TWOCRYPTO_FACTORY: AlloyAddress = address!("c9fe0c63af9a39402e8a5514f9c43af0322b665f");
 
-/// MATH contract of the legacy `v0.1.0` TwoCrypto deployment (StableSwap math, gamma ignored).
-const TWOCRYPTO_CUSTOM_MATH: AlloyAddress = address!("79839c2d74531a8222c0f555865aac1834e82e51");
+/// MATH contract of Ethereum's legacy `v0.1.0` TwoCrypto deployment (StableSwap math, gamma
+/// ignored). No other chain has code at this address.
+const ETHEREUM_TWOCRYPTO_CUSTOM_MATH: AlloyAddress =
+    address!("79839c2d74531a8222c0f555865aac1834e82e51");
 
 // Manually admitted legacy Ethereum pools (no factory) that need an explicit variant.
 const ETHEREUM_POOL_3POOL: AlloyAddress = address!("bebc44782c7db0a1a60cb6fe97d0b483032ff1c7");
@@ -88,9 +92,12 @@ const ETHEREUM: ChainDeployments = ChainDeployments {
 const BASE: ChainDeployments = ChainDeployments {
     factory_variants: &[
         (BASE_CRYPTO_POOL_FACTORY, CurveVariant::TwoCryptoV1),
-        (BASE_STABLESWAP_NG_FACTORY, CurveVariant::StableSwapNG),
-        // The plain-pool factory's metapools need DCI, so the Base manifest never emits them.
-        (BASE_PLAIN_POOL_FACTORY, CurveVariant::StableSwapV2),
+        (BASE_CRYPTO_SWAP_NG_FACTORY, CurveVariant::StableSwapNG),
+        // This factory deploys plain pools and metapools. Metapools need DCI, so `map_components`
+        // drops them while `dci_enabled` is false, and plain pools are the base template. Should
+        // Base enable DCI, its metapools need `StableSwapMeta` and this entry becomes wrong for
+        // them, as for the Ethereum metapool factory.
+        (BASE_META_POOL_FACTORY, CurveVariant::StableSwapV2),
         (BASE_TRICRYPTO_FACTORY, CurveVariant::TriCryptoNG),
     ],
     twocrypto_factory: Some(BASE_TWOCRYPTO_FACTORY),
@@ -181,7 +188,7 @@ where
         }
         return CurveVariant::TwoCryptoNG;
     }
-    if math == TWOCRYPTO_CUSTOM_MATH {
+    if math == ETHEREUM_TWOCRYPTO_CUSTOM_MATH {
         CurveVariant::TwoCryptoStable
     } else {
         CurveVariant::TwoCryptoNG
@@ -284,13 +291,10 @@ mod tests {
             Some(CurveVariant::TwoCryptoV1)
         );
         assert_eq!(
-            factory_variant(base, BASE_STABLESWAP_NG_FACTORY),
+            factory_variant(base, BASE_CRYPTO_SWAP_NG_FACTORY),
             Some(CurveVariant::StableSwapNG)
         );
-        assert_eq!(
-            factory_variant(base, BASE_PLAIN_POOL_FACTORY),
-            Some(CurveVariant::StableSwapV2)
-        );
+        assert_eq!(factory_variant(base, BASE_META_POOL_FACTORY), Some(CurveVariant::StableSwapV2));
         assert_eq!(factory_variant(base, BASE_TRICRYPTO_FACTORY), Some(CurveVariant::TriCryptoNG));
     }
 

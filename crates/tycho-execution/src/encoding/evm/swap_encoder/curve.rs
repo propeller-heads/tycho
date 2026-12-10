@@ -66,32 +66,33 @@ impl CurveSwapEncoder {
                 return Ok(U8::from(pool_type));
             }
         }
+        // Factories are named after their key in the chain's substreams params file.
         let pool_type = match (chain, factory_address) {
-            // CryptoSwapNG factory
+            // crypto_swap_ng_factory (StableSwap-NG)
             (Chain::Ethereum, "0x6A8cbed756804B16E05E741eDaBd5cB544AE21bf") => 1,
-            // Metapool factory
+            // meta_pool_factory
             (Chain::Ethereum, "0xB9fC157394Af804a3578134A6585C0dc9cc990d4") => 1,
-            // CryptoPool factory
+            // crypto_pool_factory
             (Chain::Ethereum, "0xF18056Bbd320E96A48e3Fbf8bC061322531aac99") => 2,
-            // Tricrypto factory
+            // tricrypto_factory
             (Chain::Ethereum, "0x0c0e5f2fF0ff18a3be9b835635039256dC4B4963") => 3,
-            // Twocrypto factory
+            // twocrypto_factory
             (Chain::Ethereum, "0x98EE851a00abeE0d95D08cF4CA2BdCE32aeaAF7F") => 2,
-            // StableSwap factory
+            // stableswap_factory
             (Chain::Ethereum, "0x4F8846Ae9380B90d2E71D5e3D042dff3E7ebb40d") => 1,
-            // Tricrypto factory
+            // tricrypto_factory
             (Chain::Unichain, "0x5702BDB1Ec244704E3cBBaAE11a0275aE5b07499") => 3,
-            // Core StableSwap factory
+            // core_stableswap_factory
             (Chain::Unichain, "0x604388Bb1159AFd21eB5191cE22b4DeCdEE2Ae22") => 1,
-            // Twocrypto factory: a separate deployment on each chain at the same address
+            // twocrypto_factory: a separate deployment on each chain at the same address
             (Chain::Unichain | Chain::Base, "0xc9Fe0C63Af9A39402e8a5514f9c43Af0322b665F") => 2,
-            // StableSwap-NG factory
+            // crypto_swap_ng_factory (StableSwap-NG)
             (Chain::Base, "0xd2002373543Ce3527023C75e7518C274A51ce712") => 1,
-            // Plain pool factory
+            // meta_pool_factory
             (Chain::Base, "0x3093f9B57A428F3EB6285a589cb35bEA6e78c336") => 1,
-            // CryptoPool factory
+            // crypto_pool_factory
             (Chain::Base, "0x5EF72230578b3e399E6C6F4F6360edF95e83BBfd") => 2,
-            // Tricrypto factory
+            // tricrypto_factory
             (Chain::Base, "0xA5961898870943c68037F6848d2D866Ed2016bcB") => 3,
             _ => {
                 return Err(EncodingError::FatalError(format!(
