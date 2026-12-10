@@ -46,7 +46,8 @@ pub trait ProtocolDataCache: Send + Sync {
     ) -> Result<(), StorageError>;
 
     /// Adds the components whose protocol has `instance` as its unit. Other components are
-    /// skipped.
+    /// skipped. Fails with `Unexpected`, and adds nothing, when the protocol of a component has
+    /// no instance in the cache.
     async fn add_instance_components<T: IntoIterator<Item = ProtocolComponent> + Send + Sync>(
         &self,
         instance: InstanceId,
@@ -375,6 +376,19 @@ impl ProtocolDataCache for ProtocolMemoryCache {
         instance: InstanceId,
         components: T,
     ) -> Result<(), StorageError> {
+        let components = components
+            .into_iter()
+            .collect::<Vec<_>>();
+        if let Some(pc) = components.iter().find(|pc| {
+            !self
+                .instances
+                .contains_key(&pc.protocol_system)
+        }) {
+            return Err(StorageError::Unexpected(format!(
+                "protocol {} has no instance in the protocol cache",
+                pc.protocol_system
+            )));
+        }
         let mut guard = self.components.write().await;
         let mut n_skipped = 0;
         components.into_iter().for_each(|pc| {
