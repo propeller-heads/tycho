@@ -170,8 +170,8 @@ simple: they just call the protocol. All balance tracking, output verification, 
 Dispatcher/TransferManager.
 
 Supported: UniswapV2, UniswapV3, UniswapV4, PancakeswapInfinity, BalancerV2, BalancerV3, Curve, Ekubo, EkuboV3,
-Slipstreams, MaverickV2, AerodromeV1, LiquidityParty, BopAMM, FermiSwap, LunarBase, BaiBai, ElFomoFi, Hanji,
-RingSwapV2, Sky, Bebop (RFQ), Hashflow (RFQ), Liquorice (RFQ), Euclid (RFQ), Metric (RFQ), Kipseli (pAMM, signed
+Slipstreams, MaverickV2, AerodromeV1, LiquidityParty, BopAMM, DollarStore, FermiSwap, LunarBase, BaiBai, ElFomoFi,
+Hanji, RingSwapV2, Sky, Bebop (RFQ), Hashflow (RFQ), Liquorice (RFQ), Euclid (RFQ), Metric (RFQ), Kipseli (pAMM, signed
 quotes), FluidV1, Rocketpool, ERC4626, Etherfi, NativeWrap (ETH↔WETH and other native wrappers), PropAMM (a single
 generic executor shared by all pAMMs implementing the standard `IPropAMM` interface; the pAMM address travels in the
 swap data), Fallback (runs one leg through `TychoFallbackRouter` -- see "Protocol fallback"), and TychoSubsidizing
@@ -181,6 +181,10 @@ Hanji's orderbook fills whole shares and pulls only what it fills, and `HanjiExe
 input it does not spend stays at TychoRouter and is lost to the user: less than one share of a sell's input, and less
 than two shares' cost at the fill's average price of a buy's (`_MAX_UNSPENT_SHARES`). A fill short of that reverts
 `HanjiExecutor__PartialFill`.
+
+DollarStore also leaves input at TychoRouter: the store trades whole 6-decimal units and pulls only
+those, so up to one unit less one wei of an input with more than 6 decimals (below 10^12 wei of
+USDS) stays at the router.
 
 ### Protocol fallback (`fallback/TychoFallbackRouter.sol`, `fallback/*FallbackRouter.sol`, `executors/*FallbackExecutor.sol`)
 
@@ -446,7 +450,7 @@ is the exception: `TychoFallbackRouter` transfers to the protocol itself, outsid
 
 | Category                   | Executors                                                                                                                                       | `outputToRouter` | Behavior                                                                                         |
 |----------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------|------------------|--------------------------------------------------------------------------------------------------|
-| **Direct-to-receiver**     | UniswapV2, UniswapV3, UniswapV4, PancakeswapInfinity, BalancerV2, BalancerV3, Ekubo, EkuboV3, Slipstreams, MaverickV2, AerodromeV1, LiquidityParty, ERC4626, FluidV1, BopAMM, FermiSwap, LunarBase, BaiBai, ElFomoFi, RingSwapV2, Sky, Metric, Fallback | `false`          | Dispatcher measures balance at receiver                                                          |
+| **Direct-to-receiver**     | UniswapV2, UniswapV3, UniswapV4, PancakeswapInfinity, BalancerV2, BalancerV3, Ekubo, EkuboV3, Slipstreams, MaverickV2, AerodromeV1, LiquidityParty, ERC4626, FluidV1, BopAMM, DollarStore, FermiSwap, LunarBase, BaiBai, ElFomoFi, RingSwapV2, Sky, Metric, Fallback | `false`          | Dispatcher measures balance at receiver                                                          |
 | **Output-lands-at-router** | Curve, NativeWrap, Rocketpool, Etherfi, Bebop, Hashflow, Liquorice, Euclid, Hanji, Kipseli                                                      | `true`           | Dispatcher measures at `address(this)`, then forwards via `_transferOut()` if receiver != router |
 
 **Two input categories**:

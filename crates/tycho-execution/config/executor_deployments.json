@@ -4,6 +4,10 @@
       "contract": "AeroBasicExecutor",
       "args": []
     },
+    "dollarstore": {
+      "contract": "DollarStoreExecutor",
+      "args": ["0x825e1e13D804816b8ccdA405F1a7B7915461dDc4"]
+    },
     "ekubo_v2": {
       "contract": "EkuboExecutor",
       "args": [
