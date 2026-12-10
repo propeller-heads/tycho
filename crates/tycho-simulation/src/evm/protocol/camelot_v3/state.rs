@@ -98,6 +98,9 @@ pub struct CamelotV3State {
     /// `globalState.feeZto` / `feeOtz`: the fees stored after the last recomputation.
     fee_zto: u16,
     fee_otz: u16,
+    /// `activeIncentive`: the farming virtual pool the pool calls on every swap and tick
+    /// crossing. Zero when the pool has none.
+    active_incentive: [u8; 20],
     /// `globalState.timepointIndex`: the ring index of the last written timepoint.
     timepoint_index: u16,
     /// `volumePerLiquidityInBlock`: volume accumulated since the last timepoint, which the
@@ -146,12 +149,13 @@ impl CamelotV3State {
             timepoints: Timepoints::new(timepoints),
             fee_config_zto,
             fee_config_otz,
+            active_incentive: [0u8; 20],
         };
         if state.is_initialized() {
             state
                 .timepoints
                 .check_last(timepoint_index)
-                .map_err(|err| state.with_pool(err))?;
+                .map_err(|err| state.with_pool(err.into()))?;
         }
         Ok(state)
     }
@@ -311,7 +315,7 @@ impl CamelotV3State {
     /// loop: the ring index advances and the block's volume accumulator restarts.
     fn commit_write(&mut self, pending: &PendingWrite) {
         self.timepoints
-            .upsert(pending.timepoint);
+            .commit(pending.timepoint);
         self.timepoint_index = pending.timepoint.index;
         self.fee_zto = pending.fee_zto;
         self.fee_otz = pending.fee_otz;
@@ -353,8 +357,9 @@ impl CamelotV3State {
         fee: u16,
         pending: Option<&PendingWrite>,
     ) -> Result<SwapResults, SimulationError> {
+        self.ensure_no_incentive()?;
         // Nothing to quote; the tick lookup below also indexes into the list unguarded.
-        if self.liquidity == 0 || self.ticks.is_empty() {
+        if self.ticks.is_empty() {
             return Err(SimulationError::RecoverableError("No liquidity".to_string()));
         }
         let price_limit = if let Some(limit) = sqrt_price_limit {
@@ -522,6 +527,27 @@ impl CamelotV3State {
         }
         Ok(())
     }
+    pub fn with_active_incentive(mut self, address: [u8; 20]) -> Self {
+        self.active_incentive = address;
+        self
+    }
+
+    pub fn active_incentive(&self) -> [u8; 20] {
+        self.active_incentive
+    }
+
+    /// A pool with an incentive calls its virtual pool on every swap and every initialized
+    /// tick it crosses. That is neither modelled nor priced in gas, and the call may revert,
+    /// so the pool is not quoted.
+    fn ensure_no_incentive(&self) -> Result<(), SimulationError> {
+        if self.active_incentive != [0u8; 20] {
+            return Err(self.with_pool(SimulationError::RecoverableError(format!(
+                "active incentive 0x{} is not modelled",
+                hex::encode(self.active_incentive)
+            ))));
+        }
+        Ok(())
+    }
 
     fn delete_attribute(&mut self, key: &str) -> Result<(), String> {
         if let Some(tick) = attributes::tick_of_key(key) {
@@ -607,7 +633,7 @@ impl ProtocolSim for CamelotV3State {
         token_in: Bytes,
         token_out: Bytes,
     ) -> Result<(BigUint, BigUint), SimulationError> {
-        if self.liquidity == 0 || self.ticks.is_empty() {
+        if self.ticks.is_empty() {
             return Ok((BigUint::zero(), BigUint::zero()));
         }
 
@@ -742,6 +768,7 @@ impl ProtocolSim for CamelotV3State {
     /// which on a pool with full-range positions is so large that its bisection never reaches
     /// a trade that small. It would answer zero where a trade qualifies.
     fn query_pool_swap(&self, params: &QueryPoolSwapParams) -> Result<PoolSwap, SimulationError> {
+        self.ensure_no_incentive()?;
         match params.swap_constraint() {
             SwapConstraint::TradeLimitPrice { .. } => Err(SimulationError::InvalidInput(
                 "Camelot V3 does not support TradeLimitPrice constraint in query_pool_swap"

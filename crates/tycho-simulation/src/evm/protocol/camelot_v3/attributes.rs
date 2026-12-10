@@ -20,6 +20,7 @@ pub(super) const FEE_CONFIG_OTZ: &str = "fee_config_otz";
 pub(super) const TICKS_PREFIX: &str = "ticks/";
 /// `timepoints/{index}`: the two storage words of the operator's `timepoints[index]`.
 pub(super) const TIMEPOINTS_PREFIX: &str = "timepoints/";
+pub const ACTIVE_INCENTIVE: &str = "active_incentive";
 
 /// Drops surplus leading bytes above `width`, which must all be the padding byte `pad`. An
 /// empty value is an error: every attribute is a fixed-width number at the source.

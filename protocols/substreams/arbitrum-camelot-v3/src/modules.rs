@@ -28,10 +28,11 @@ use crate::{
     abi::pool::events::{Burn, Mint},
     camelot::{
         attributes, contract_key, fee_config_attribute, global_state_attributes,
-        initial_attributes, liquidity_attributes, operator_slot_key, overwrites_a_kept_timepoint,
-        pools_created, slot_number, slot_word, tick_attribute, tick_slot, timepoint_attribute,
-        timepoint_header, timepoint_of_slot, timepoint_slots, unreachable_timepoints, word, Word,
-        DATA_STORAGE_OPERATOR_ATTRIBUTE, GLOBAL_STATE_SLOT, LIQUIDITY_SLOT,
+        incentive_attributes, initial_attributes, liquidity_attributes, operator_slot_key,
+        overwrites_a_kept_timepoint, pools_created, slot_number, slot_word, tick_attribute,
+        tick_slot, timepoint_attribute, timepoint_header, timepoint_of_slot, timepoint_slots,
+        unreachable_timepoints, word, Word, DATA_STORAGE_OPERATOR_ATTRIBUTE, GLOBAL_STATE_SLOT,
+        INCENTIVE_SLOT, LIQUIDITY_SLOT,
     },
     params::parse_factory,
 };
@@ -158,6 +159,15 @@ fn storage_changes(tx: &TransactionTrace) -> impl Iterator<Item = &StorageChange
 ///
 /// `map_protocol_changes` needs it to emit a timepoint whose two words did not both change in
 /// the same transaction, and to read timestamps by ring index when it prunes the ring.
+///
+/// The store is never pruned, but its size is bounded per pool. A ring has 65,536 slots of two
+/// words each, plus the two fee configurations, so once the ring has wrapped the store holds
+/// at most 131,074 entries (about 11 MB) for that operator and stays there. The emitted ring is
+/// pruned to what the fee can still read, but the store keeps the full ring because
+/// `WrittenRing::search` and `WrittenRing::new` read it as written: a missing entry counts as
+/// "not at or before the target", and a wrapped ring is detected from the slot after the
+/// newest one. Pruning the store therefore needs a kept-range start per operator that both
+/// read, and a module graph in which the module that deletes can see timestamps.
 #[substreams::handlers::store]
 fn store_operator_slots(
     block: Block,
@@ -239,6 +249,9 @@ fn pool_attributes(keyed: &BTreeMap<Word, (Word, Word)>, ticks: &[i32]) -> Vec<A
     if let Some((old, new)) = keyed.get(&slot_word(LIQUIDITY_SLOT)) {
         out.extend(liquidity_attributes(old, new, ChangeType::Update));
     }
+    if let Some((old, new)) = keyed.get(&slot_word(INCENTIVE_SLOT)) {
+        out.extend(incentive_attributes(old, new, ChangeType::Update));
+    }
     for tick in ticks.iter().unique() {
         if let Some((old, new)) = keyed.get(&tick_slot(*tick)) {
             out.extend(tick_attribute(*tick, old, new));
@@ -265,6 +278,14 @@ fn stored_word(store: &StoreGetRaw, operator: &[u8], slot: u64) -> Option<Word> 
 /// written and the deletions of timepoints the fee can no longer reach. `stored` reads the
 /// current value of one of the operator's slots: the word of a timepoint the transaction did
 /// not rewrite, and timestamps by ring index for the pruning.
+///
+/// This runs per transaction, but `stored` returns each slot's end-of-block value. That is
+/// correct only because the ring is written at most once per block timestamp:
+/// `DataStorage.write` returns early at a timestamp it already holds, and every transaction in
+/// a block shares that timestamp, so a ring slot never changes twice within a block. If the
+/// way `stored` reads a value changes (for example to per-transaction values), or if it is
+/// used for a slot that can be written more than once per block, this assumption must be
+/// revisited.
 fn operator_attributes(
     keyed: &BTreeMap<Word, (Word, Word)>,
     stored: impl Fn(u64) -> Option<Word>,
@@ -470,7 +491,7 @@ mod tests {
     const POOL: [u8; 20] = [0xb0; 20];
     const OPERATOR: [u8; 20] = [0x0b; 20];
     const OTHER: [u8; 20] = [0x0c; 20];
-
+    type Keyed = BTreeMap<Word, (Word, Word)>;
     fn component() -> ProtocolComponent {
         ProtocolComponent::new(&POOL.to_hex())
             .with_tokens(&[[1u8; 20].as_slice(), [2u8; 20].as_slice()])
@@ -675,9 +696,7 @@ mod tests {
     /// A wrapped ring where every slot is written, `step` seconds apart, and slot 10 was just
     /// overwritten: slot 11 holds the oldest timepoint. Returns the operator writes of that
     /// transaction and the end-of-block store.
-    fn wrapped_ring_write(
-        step: u32,
-    ) -> (BTreeMap<Word, (Word, Word)>, impl Fn(u64) -> Option<Word>) {
+    fn wrapped_ring_write(step: u32) -> (Keyed, impl Fn(u64) -> Option<Word>) {
         let ring = u32::from(u16::MAX) + 1;
         let timestamp = move |index: u16| {
             let position = (u32::from(index) + ring - 11) % ring;
@@ -823,8 +842,9 @@ mod tests {
         assert_eq!(value("tick"), vec![0u8; 3]);
         assert_eq!(value("timepoint_index"), vec![0u8; 2]);
         assert_eq!(value("volume_per_liquidity_in_block"), vec![0u8; 16]);
+        assert_eq!(value("active_incentive"), vec![0u8; 20]);
         assert_eq!(value("fee_config_zto"), vec![7u8; 32]);
-        assert_eq!(attributes.len(), 8);
+        assert_eq!(attributes.len(), 9);
         assert!(attributes
             .iter()
             .all(|a| a.change == i32::from(ChangeType::Creation)));

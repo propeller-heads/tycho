@@ -24,15 +24,15 @@ where
     if !quantity.is_finite() || quantity < 0.0 {
         return Err(serde::de::Error::custom(
             "price level quantity must be a non-negative finite number",
-        ))
+        ));
     }
     // Native may use zero-quantity placeholders such as [0, 0]. They are discarded when books are
     // grouped, so their price is irrelevant.
     if quantity == 0.0 {
-        return Ok(NativePriceLevel { quantity, price })
+        return Ok(NativePriceLevel { quantity, price });
     }
     if !price.is_finite() || price <= 0.0 {
-        return Err(serde::de::Error::custom("price level price must be a positive finite number"))
+        return Err(serde::de::Error::custom("price level price must be a positive finite number"));
     }
 
     Ok(NativePriceLevel { quantity, price })
@@ -59,7 +59,7 @@ where
 {
     let value = f64::deserialize(deserializer)?;
     if !value.is_finite() || value < 0.0 {
-        return Err(serde::de::Error::custom("expected a non-negative finite number"))
+        return Err(serde::de::Error::custom("expected a non-negative finite number"));
     }
     Ok(value)
 }
@@ -117,7 +117,7 @@ impl NativePriceData {
             (true, true) => 0.0,
         };
         if !total_tvl.is_finite() {
-            return None
+            return None;
         }
 
         if let Some(quote_data) = quote_price_data {
@@ -125,7 +125,7 @@ impl NativePriceData {
             let converted_tvl = total_tvl * price_of_quote_token;
             return converted_tvl
                 .is_finite()
-                .then_some(converted_tvl)
+                .then_some(converted_tvl);
         }
 
         Some(total_tvl)

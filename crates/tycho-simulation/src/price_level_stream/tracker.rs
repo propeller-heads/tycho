@@ -847,7 +847,8 @@ mod tests {
             tracker.on_frame(message_at(100, 5, wbtc_usdc_pairs()), clock.at(29)); // too_old
             tracker.on_frame(message_at(100, 45, wbtc_usdc_pairs()), clock.at(29)); // in_future
             tracker.on_frame(message_at(99, 6, wbtc_usdc_pairs()), clock.at(29)); // block_regression
-            tracker.on_frame(message_at(200, 6, wbtc_usdc_pairs()), clock.at(29)); // block_jump
+            tracker.on_frame(message_at(200, 6, wbtc_usdc_pairs()), clock.at(29));
+            // block_jump
         });
         assert_eq!(counter_value(&snapshot, FRAMES_ACCEPTED, &[]), 1);
         for reason in ["too_old", "in_future", "out_of_order", "block_regression", "block_jump"] {

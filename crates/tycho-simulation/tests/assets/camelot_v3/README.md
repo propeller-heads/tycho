@@ -27,10 +27,12 @@ Candidates are easy to find with `eth_getLogs`: every timepoint write emits `Fee
 from the pool, so the gap between a pool's writes shows how long it sat idle, and a `Swap` whose
 `liquidity` differs from the pool's liquidity at the parent block crossed an initialized tick.
 
-The script fetches the tick-table rows around the swap's path with a margin, plus the rows that
-hold full-range positions. When the pool has no position at or beyond a fetched boundary, it
-places a zero-net tick there (`stand_in_ticks`), so that a quote walking past the fetched rows
-stops with an error instead of treating unknown rows as empty.
+The script scans the whole tick table. A pool with at most 64 initialized ticks is dumped
+whole (`"ticks_complete": true`). A larger pool keeps only the tick-table rows around the
+swap's path, with a margin, plus the rows that hold full-range positions
+(`"ticks_complete": false`): positions between the fetched rows and the full-range ones are
+missing, so such a fixture can replay the swap but must not be used to test anything that
+walks past the fetched rows, such as `get_limits`.
 
 ## What each fixture covers
 

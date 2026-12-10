@@ -43,7 +43,7 @@ tests:
   # position is burned and the timepoint ring are all exercised.
   - name: test_pnp_weth_pool_swaps_crossing_ticks
     start_block: 103424089
-    stop_block: 103441600
+    stop_block: 103441800
     expected_components:
       - id: "0x13bc35d101b646cf1f566f95077e67a9f5b301a3"
         tokens:

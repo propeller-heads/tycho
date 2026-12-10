@@ -138,7 +138,7 @@ impl NativeClient {
         if poll_time.is_zero() {
             return Err(RFQError::InvalidInput(
                 "Native polling interval must be greater than zero".to_string(),
-            ))
+            ));
         }
         Ok(Self {
             chain,
@@ -442,7 +442,7 @@ impl NativeClient {
                     .filter(|level| level.quantity != 0.0)
                     .collect();
                 if levels.is_empty() {
-                    continue
+                    continue;
                 }
 
                 let is_direct =

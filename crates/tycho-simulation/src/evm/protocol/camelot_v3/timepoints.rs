@@ -11,7 +11,7 @@
 //! (`volatilityCumulative` "overflow after ~34800 years is desired"). Every operation below
 //! therefore wraps at the field's own width: int56, uint88, uint144, uint160, int24, uint32.
 
-use std::cmp::Reverse;
+use std::{cmp::Reverse, sync::Arc};
 
 use alloy::primitives::{I256, U256};
 use serde::{Deserialize, Serialize};
@@ -202,8 +202,10 @@ fn create_new_timepoint(
 /// The kept stretch of a pool's oracle ring, ordered by time.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Timepoints {
-    entries: Vec<Timepoint>,
+    entries: Arc<Vec<Timepoint>>,
+    pending: Option<Timepoint>,
 }
+// new(): Self { entries: Arc::new(timepoints), pending: None }
 
 impl Timepoints {
     /// Builds the ring from the indexed timepoints, in any order. A ring index given more than
@@ -213,46 +215,59 @@ impl Timepoints {
         timepoints.sort_by_key(|t| (t.index, Reverse(t.block_timestamp)));
         timepoints.dedup_by_key(|t| t.index);
         timepoints.sort_by_key(|t| (t.block_timestamp, t.index));
-        Self { entries: timepoints }
-    }
-
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        Self { entries: Arc::new(timepoints), pending: None }
     }
 
     pub fn get(&self, index: u16) -> Option<&Timepoint> {
-        self.entries
-            .iter()
-            .find(|t| t.index == index)
+        self.pending
+            .as_ref()
+            .filter(|t| t.index == index)
+            .or_else(|| {
+                self.entries
+                    .iter()
+                    .find(|t| t.index == index)
+            })
+    }
+    pub fn len(&self) -> usize {
+        self.entries.len() + usize::from(self.pending.is_some())
+    }
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty() && self.pending.is_none()
     }
 
     /// Inserts or replaces the timepoint at `timepoint.index`, keeping time order.
     pub fn upsert(&mut self, timepoint: Timepoint) {
-        self.remove(timepoint.index);
-        if !timepoint.initialized {
-            return;
+        if let Some(previous) = self.pending.take() {
+            if previous.index != timepoint.index {
+                upsert_sorted(Arc::make_mut(&mut self.entries), previous);
+            }
         }
-        let position = self
-            .entries
-            .partition_point(|t| t.block_timestamp <= timepoint.block_timestamp);
-        self.entries.insert(position, timepoint);
+        upsert_sorted(Arc::make_mut(&mut self.entries), timepoint);
     }
 
     pub fn remove(&mut self, index: u16) {
-        self.entries
-            .retain(|t| t.index != index);
+        if self
+            .pending
+            .is_some_and(|i| i.index == index)
+        {
+            self.pending = None;
+        }
+        if self
+            .entries
+            .iter()
+            .any(|t| t.index == index)
+        {
+            Arc::make_mut(&mut self.entries).retain(|t| t.index != index);
+        }
     }
 
     /// Checks the ring shape every write relies on: `index` names the newest timepoint, and
     /// the timepoint before it is present unless `index` is the first write of the ring.
-    pub fn check_last(&self, index: u16) -> Result<(), SimulationError> {
-        let ring = Ring::new(&self.entries, None);
-        ring.before(ring.last(index)?)
-            .map(|_| ())
+    pub fn check_last(&self, index: u16) -> Result<(), RingError> {
+        self.with_ring(None, |ring: &Ring<'_>| {
+            ring.before(ring.last(index)?)
+                .map(|_| ())
+        })
     }
 
     /// `DataStorage.write`: the timepoint the pool writes at `block_timestamp`, or `None` when
@@ -266,24 +281,25 @@ impl Timepoints {
         liquidity: u128,
         volume_per_liquidity: u128,
     ) -> Result<Option<Timepoint>, SimulationError> {
-        let ring = Ring::new(&self.entries, None);
-        let last = ring.last(index)?;
-        if last.block_timestamp == block_timestamp {
-            return Ok(None);
-        }
-        let average_tick = wrap_i24(ring.average_tick(block_timestamp, tick, last)?);
-        let prev_tick = ring.prev_tick(last, tick)?;
-        let mut timepoint = create_new_timepoint(
-            last,
-            block_timestamp,
-            tick,
-            prev_tick,
-            liquidity,
-            average_tick,
-            volume_per_liquidity,
-        );
-        timepoint.index = index.wrapping_add(1);
-        Ok(Some(timepoint))
+        self.with_ring(None, |ring: &Ring<'_>| -> Result<Option<Timepoint>, SimulationError> {
+            let last = ring.last(index)?;
+            if last.block_timestamp == block_timestamp {
+                return Ok(None);
+            }
+            let average_tick = wrap_i24(ring.average_tick(block_timestamp, tick, last)?);
+            let prev_tick = ring.prev_tick(last, tick)?;
+            let mut timepoint = create_new_timepoint(
+                last,
+                block_timestamp,
+                tick,
+                prev_tick,
+                liquidity,
+                average_tick,
+                volume_per_liquidity,
+            );
+            timepoint.index = index.wrapping_add(1);
+            Ok(Some(timepoint))
+        })
     }
 
     /// `DataStorage.getAverages`: the 1-day average volatility and volume per liquidity at
@@ -299,43 +315,81 @@ impl Timepoints {
         index: u16,
         liquidity: u128,
     ) -> Result<(u128, U256), SimulationError> {
-        let ring = Ring::new(&self.entries, appended);
-        let last = ring.last(index)?;
-        let oldest = ring.oldest()?;
-        let end_of_window = ring.single_timepoint(time, 0, tick, last, liquidity)?;
-        if lte(oldest.block_timestamp, time.wrapping_sub(WINDOW), time) {
-            let start_of_window = ring.single_timepoint(time, WINDOW, tick, last, liquidity)?;
-            Ok((
-                (end_of_window
-                    .volatility_cumulative
-                    .wrapping_sub(start_of_window.volatility_cumulative) &
-                    UINT88_MASK) /
-                    u128::from(WINDOW),
-                mask(
-                    end_of_window
-                        .volume_per_liquidity_cumulative
-                        .wrapping_sub(start_of_window.volume_per_liquidity_cumulative),
-                    144,
-                ) >> 57,
-            ))
-        } else if time != oldest.block_timestamp {
-            Ok((
-                (end_of_window
-                    .volatility_cumulative
-                    .wrapping_sub(oldest.volatility_cumulative) &
-                    UINT88_MASK) /
-                    u128::from(time.wrapping_sub(oldest.block_timestamp)),
-                mask(
-                    end_of_window
-                        .volume_per_liquidity_cumulative
-                        .wrapping_sub(oldest.volume_per_liquidity_cumulative),
-                    144,
-                ) >> 57,
-            ))
-        } else {
-            Ok((0, U256::ZERO))
+        self.with_ring(appended, |ring: &Ring<'_>| -> Result<(u128, U256), SimulationError> {
+            let last = ring.last(index)?;
+            let oldest = ring.oldest()?;
+            let end_of_window = ring.single_timepoint(time, 0, tick, last, liquidity)?;
+            if lte(oldest.block_timestamp, time.wrapping_sub(WINDOW), time) {
+                let start_of_window = ring.single_timepoint(time, WINDOW, tick, last, liquidity)?;
+                Ok((
+                    (end_of_window
+                        .volatility_cumulative
+                        .wrapping_sub(start_of_window.volatility_cumulative) &
+                        UINT88_MASK) /
+                        u128::from(WINDOW),
+                    mask(
+                        end_of_window
+                            .volume_per_liquidity_cumulative
+                            .wrapping_sub(start_of_window.volume_per_liquidity_cumulative),
+                        144,
+                    ) >> 57,
+                ))
+            } else if time != oldest.block_timestamp {
+                Ok((
+                    (end_of_window
+                        .volatility_cumulative
+                        .wrapping_sub(oldest.volatility_cumulative) &
+                        UINT88_MASK) /
+                        u128::from(time.wrapping_sub(oldest.block_timestamp)),
+                    mask(
+                        end_of_window
+                            .volume_per_liquidity_cumulative
+                            .wrapping_sub(oldest.volume_per_liquidity_cumulative),
+                        144,
+                    ) >> 57,
+                ))
+            } else {
+                Ok((0, U256::ZERO))
+            }
+        })
+    }
+    fn with_ring<R>(&self, appended: Option<&Timepoint>, f: impl FnOnce(&Ring) -> R) -> R {
+        match (self.pending.as_ref(), appended) {
+            // Rare: a state already holding a pending write is quoted in a later block.
+            // Ring holds only one extra timepoint, so fold pending in on a private copy.
+            (Some(p), Some(a)) => {
+                let mut entries = self.entries.to_vec();
+                upsert_sorted(&mut entries, *p);
+                f(&Ring::new(&entries, Some(a)))
+            }
+            // Normal: at most one of them is set; no copy.
+            (p, a) => f(&Ring::new(&self.entries, p.or(a))),
         }
     }
+    /// Quote path: records the write as an overlay. Never touches the shared ring unless an
+    /// earlier overlay has to be folded in first.
+    pub(crate) fn commit(&mut self, timepoint: Timepoint) {
+        if !timepoint.initialized {
+            return;
+        }
+        if let Some(previous) = self.pending.replace(timepoint) {
+            if previous.index != timepoint.index {
+                upsert_sorted(Arc::make_mut(&mut self.entries), previous);
+            }
+        }
+    }
+}
+/// Inserts or replaces the timepoint at `timepoint.index`, keeping `entries` sorted by time.
+/// An uninitialized timepoint only clears its slot.
+pub fn upsert_sorted(entries: &mut Vec<Timepoint>, timepoint: Timepoint) {
+    // Drop the old content of this ring slot.
+    entries.retain(|t| t.index != timepoint.index);
+    if !timepoint.initialized {
+        return;
+    }
+    // Insert after every entry with an equal or earlier timestamp.
+    let position = entries.partition_point(|t| t.block_timestamp <= timepoint.block_timestamp);
+    entries.insert(position, timepoint);
 }
 
 /// The ring as the contract sees it during one operation: the kept entries, optionally
@@ -343,6 +397,30 @@ impl Timepoints {
 struct Ring<'a> {
     entries: &'a [Timepoint],
     appended: Option<&'a Timepoint>,
+}
+
+/// Why the ring does not have the shape a write relies on.
+#[derive(Debug, PartialEq, Eq)]
+pub enum RingError {
+    /// The timepoint at this ring index is not in the ring.
+    Missing(u16),
+    /// The ring holds the timepoints in a shape the contract cannot produce.
+    Inconsistent(String),
+}
+
+impl std::fmt::Display for RingError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Missing(index) => write!(f, "oracle ring is missing timepoint {index}"),
+            Self::Inconsistent(reason) => f.write_str(reason),
+        }
+    }
+}
+
+impl From<RingError> for SimulationError {
+    fn from(err: RingError) -> Self {
+        SimulationError::FatalError(err.to_string())
+    }
 }
 
 impl<'a> Ring<'a> {
@@ -365,7 +443,7 @@ impl<'a> Ring<'a> {
     }
 
     /// The timepoint the pool's `timepointIndex` points at, which is the newest in the ring.
-    fn last(&self, index: u16) -> Result<&'a Timepoint, SimulationError> {
+    fn last(&self, index: u16) -> Result<&'a Timepoint, RingError> {
         if let Some(appended) = self
             .appended
             .filter(|t| t.index == index)
@@ -376,25 +454,20 @@ impl<'a> Ring<'a> {
             .entries
             .iter()
             .rposition(|t| t.index == index)
-            .ok_or_else(|| {
-                SimulationError::FatalError(format!(
-                    "oracle ring is missing the last written timepoint {index}"
-                ))
-            })?;
+            .ok_or(RingError::Missing(index))?;
         if position + 1 != self.entries.len() {
-            return Err(SimulationError::FatalError(format!(
+            return Err(RingError::Inconsistent(format!(
                 "oracle ring holds timepoints newer than the last written timepoint {index}"
             )));
         }
         Ok(&self.entries[position])
     }
-
     /// `self[index - 1]`: the timepoint before `last`, or `None` when `last` is the first
     /// write of a ring that has not wrapped, where the contract reads an empty slot.
     ///
     /// The indexer keeps that timepoint whenever the chain has one, so any other shape is
     /// inconsistent data: another timepoint right before `last`, or none at all.
-    fn before(&self, last: &Timepoint) -> Result<Option<&'a Timepoint>, SimulationError> {
+    fn before(&self, last: &Timepoint) -> Result<Option<&'a Timepoint>, RingError> {
         let previous = if self
             .appended
             .is_some_and(|t| t.index == last.index)
@@ -406,12 +479,7 @@ impl<'a> Ring<'a> {
                 .entries
                 .iter()
                 .rposition(|t| t.index == last.index)
-                .ok_or_else(|| {
-                    SimulationError::FatalError(format!(
-                        "oracle ring is missing the last written timepoint {}",
-                        last.index
-                    ))
-                })?;
+                .ok_or(RingError::Missing(last.index))?;
             position
                 .checked_sub(1)
                 .map(|p| &self.entries[p])
@@ -420,15 +488,12 @@ impl<'a> Ring<'a> {
         let timepoints = self.entries.len() + usize::from(self.appended.is_some());
         match previous {
             Some(previous) if previous.index == expected => Ok(Some(previous)),
-            Some(previous) => Err(SimulationError::FatalError(format!(
+            Some(previous) => Err(RingError::Inconsistent(format!(
                 "oracle ring holds timepoint {} before timepoint {}, not timepoint {expected}",
                 previous.index, last.index
             ))),
             None if last.index == 0 && timepoints == 1 => Ok(None),
-            None => Err(SimulationError::FatalError(format!(
-                "oracle ring is missing timepoint {expected} before timepoint {}",
-                last.index
-            ))),
+            None => Err(RingError::Missing(expected)),
         }
     }
 
@@ -620,6 +685,52 @@ mod tests {
             block_timestamp,
             tick_cumulative,
             ..Default::default()
+        }
+    }
+    fn ring_01() -> Timepoints {
+        Timepoints::new(vec![timepoint(0, 1_000, 0), timepoint(1, 2_000, 0)])
+    }
+
+    fn ring_order(t: &Timepoints) -> Vec<(u16, u32)> {
+        t.entries
+            .iter()
+            .map(|x| (x.index, x.block_timestamp))
+            .collect()
+    }
+    fn assert_consistent(t: &Timepoints) {
+        let e = &t.entries;
+
+        // 1. Sorted by time.
+        assert!(
+            e.windows(2)
+                .all(|w| w[0].block_timestamp <= w[1].block_timestamp),
+            "entries not sorted by time: {e:?}"
+        );
+
+        // 2. One entry per ring slot.
+        let mut ids: Vec<u16> = e.iter().map(|x| x.index).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), e.len(), "duplicate slot in entries: {e:?}");
+
+        // 3. Nothing uninitialized is stored.
+        assert!(e.iter().all(|x| x.initialized), "uninitialized entry stored: {e:?}");
+
+        // 4 and 5. Pending is a valid newest timepoint.
+        if let Some(p) = t.pending {
+            assert!(p.initialized, "uninitialized pending: {p:?}");
+            assert!(
+                e.iter()
+                    .all(|x| x.block_timestamp <= p.block_timestamp),
+                "pending older than an entry: {p:?} vs {e:?}"
+            );
+            // Only the stale oldest slot of a wrapped ring (entries[0]) may share pending's index.
+            assert!(
+                e.iter()
+                    .skip(1)
+                    .all(|x| x.index != p.index),
+                "pending slot duplicated in entries: {p:?} vs {e:?}"
+            );
         }
     }
 
@@ -874,5 +985,254 @@ mod tests {
                 .averages(Some(&written), time, 0, 2, 1)
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn commit_only_sets_pending_and_shares_the_ring() {
+        let original = ring_01();
+        let mut quoted = original.clone();
+        quoted.commit(timepoint(2, 3_000, 0));
+
+        // No copy of the ring: both states still point at the same allocation.
+        assert!(Arc::ptr_eq(&original.entries, &quoted.entries));
+        assert!(original.pending.is_none());
+        assert_eq!(quoted.pending.map(|p| p.index), Some(2));
+        assert_eq!(ring_order(&quoted), vec![(0, 1_000), (1, 2_000)]);
+    }
+
+    #[test]
+    fn commit_ignores_an_uninitialized_timepoint() {
+        let mut ring = ring_01();
+        ring.commit(Timepoint::default());
+        assert!(ring.pending.is_none());
+    }
+
+    #[test]
+    fn commit_folds_the_previous_pending_into_the_ring() {
+        let original = ring_01();
+        let mut quoted = original.clone();
+        quoted.commit(timepoint(2, 3_000, 0));
+        quoted.commit(timepoint(3, 4_000, 0));
+
+        assert_eq!(ring_order(&quoted), vec![(0, 1_000), (1, 2_000), (2, 3_000)]);
+        assert_eq!(quoted.pending.map(|p| p.index), Some(3));
+        // The fold copied on write, so the original is untouched.
+        assert!(!Arc::ptr_eq(&original.entries, &quoted.entries));
+        assert_eq!(ring_order(&original), vec![(0, 1_000), (1, 2_000)]);
+        assert!(original.pending.is_none());
+    }
+
+    #[test]
+    fn commit_of_the_same_index_replaces_pending_without_folding() {
+        let mut quoted = ring_01();
+        quoted.commit(timepoint(2, 3_000, 1));
+        quoted.commit(timepoint(2, 3_500, 2));
+
+        assert_eq!(quoted.entries.len(), 2);
+        assert_eq!(quoted.pending.unwrap().block_timestamp, 3_500);
+    }
+
+    // ---- reads that must see pending ----
+
+    #[test]
+    fn get_len_and_is_empty_include_pending() {
+        let mut ring = ring_01();
+        ring.commit(timepoint(2, 3_000, 9));
+        assert_eq!(ring.len(), 3);
+        assert_eq!(ring.get(2).unwrap().tick_cumulative, 9);
+        assert!(ring.get(1).is_some());
+
+        let mut only_pending = Timepoints::default();
+        assert!(only_pending.is_empty());
+        only_pending.commit(timepoint(0, 1_000, 0));
+        assert!(!only_pending.is_empty());
+        assert_eq!(only_pending.len(), 1);
+    }
+
+    #[test]
+    fn pending_is_read_like_a_stored_timepoint() {
+        // The same newest timepoint, once held as an overlay and once stored in the ring,
+        // must give identical writes, checks and averages.
+        let base = ring_01();
+        let written = base
+            .write(1, 3_000, 5, 1, 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(written.index, 2);
+
+        let mut quoted = base.clone();
+        quoted.commit(written);
+        let mut stored = base.clone();
+        stored.upsert(written);
+
+        assert!(quoted.check_last(2).is_ok());
+        assert_eq!(
+            quoted.write(2, 4_000, 5, 1, 0).unwrap(),
+            stored.write(2, 4_000, 5, 1, 0).unwrap()
+        );
+        assert_eq!(
+            quoted
+                .averages(None, 4_000, 5, 2, 1)
+                .unwrap(),
+            stored
+                .averages(None, 4_000, 5, 2, 1)
+                .unwrap()
+        );
+        // Reading never copied the ring.
+        assert!(Arc::ptr_eq(&base.entries, &quoted.entries));
+    }
+
+    #[test]
+    fn pending_and_appended_together_match_a_stored_ring() {
+        // A state that already carries a pending write is quoted in a later block: `Ring`
+        // has one extra slot, so `with_ring` must fold pending into a private copy.
+        let base = ring_01();
+        let first = base
+            .write(1, 3_000, 5, 1, 0)
+            .unwrap()
+            .unwrap();
+        let mut quoted = base.clone();
+        quoted.commit(first);
+        let mut stored = base.clone();
+        stored.upsert(first);
+
+        let second = quoted
+            .write(2, 4_000, 5, 1, 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.index, 3);
+        assert_eq!(
+            second,
+            stored
+                .write(2, 4_000, 5, 1, 0)
+                .unwrap()
+                .unwrap()
+        );
+
+        assert_eq!(
+            quoted
+                .averages(Some(&second), 4_000, 5, 3, 1)
+                .unwrap(),
+            stored
+                .averages(Some(&second), 4_000, 5, 3, 1)
+                .unwrap()
+        );
+        // The private copy never touched the shared ring or the overlay.
+        assert!(Arc::ptr_eq(&base.entries, &quoted.entries));
+        assert_eq!(quoted.pending.map(|p| p.index), Some(2));
+    }
+
+    // ---- upsert / remove: the decoder path ----
+
+    #[test]
+    fn upsert_folds_pending_and_clears_it() {
+        let mut ring = ring_01();
+        ring.commit(timepoint(2, 3_000, 0));
+        ring.upsert(timepoint(3, 4_000, 0));
+
+        assert!(ring.pending.is_none());
+        assert_eq!(ring_order(&ring), vec![(0, 1_000), (1, 2_000), (2, 3_000), (3, 4_000)]);
+    }
+
+    #[test]
+    fn upsert_of_the_pending_index_overwrites_it() {
+        let mut ring = ring_01();
+        ring.commit(timepoint(2, 3_000, 1));
+        ring.upsert(timepoint(2, 3_000, 9));
+
+        assert!(ring.pending.is_none());
+        assert_eq!(ring.len(), 3);
+        assert_eq!(ring.get(2).unwrap().tick_cumulative, 9);
+    }
+
+    #[test]
+    fn upsert_copies_on_write_and_leaves_clones_alone() {
+        let original = ring_01();
+        let mut updated = original.clone();
+        updated.upsert(timepoint(2, 3_000, 0));
+
+        assert_eq!(ring_order(&original), vec![(0, 1_000), (1, 2_000)]);
+        assert_eq!(updated.len(), 3);
+        assert!(!Arc::ptr_eq(&original.entries, &updated.entries));
+    }
+
+    #[test]
+    fn remove_clears_pending_only_for_its_own_index() {
+        let mut ring = ring_01();
+        ring.commit(timepoint(2, 3_000, 0));
+
+        ring.remove(0);
+        assert_eq!(ring.pending.map(|p| p.index), Some(2));
+        assert_eq!(ring.len(), 2);
+
+        ring.remove(2);
+        assert!(ring.pending.is_none());
+        assert!(ring.get(2).is_none());
+    }
+
+    #[test]
+    fn remove_of_a_missing_slot_does_not_copy_the_ring() {
+        let original = ring_01();
+        let mut other = original.clone();
+        other.remove(99);
+        assert!(Arc::ptr_eq(&original.entries, &other.entries));
+    }
+
+    #[test]
+    fn upsert_sorted_replaces_a_slot_and_deletes_when_uninitialized() {
+        let mut entries = vec![timepoint(0, 1_000, 0), timepoint(1, 2_000, 0)];
+        upsert_sorted(&mut entries, timepoint(0, 3_000, 5));
+        let order: Vec<_> = entries
+            .iter()
+            .map(|t| (t.index, t.block_timestamp))
+            .collect();
+        assert_eq!(order, vec![(1, 2_000), (0, 3_000)]);
+
+        upsert_sorted(&mut entries, Timepoint { index: 1, ..Default::default() });
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].index, 0);
+    }
+    #[test]
+    fn upsert_same_timestamp_as_the_oldest_entry_goes_after_it() {
+        let mut t = ring_01();
+        t.upsert(timepoint(7, 1_000, 0));
+
+        assert_consistent(&t);
+        assert_eq!(ring_order(&t), vec![(0, 1_000), (7, 1_000), (1, 2_000)]);
+    }
+
+    #[test]
+    fn upsert_same_slot_moving_onto_an_equal_timestamp_does_not_duplicate() {
+        // Slot 0 moves from t=1000 to t=2000, which slot 1 already has.
+        let mut t = ring_01();
+        t.upsert(timepoint(0, 2_000, 9));
+
+        assert_consistent(&t);
+        assert_eq!(ring_order(&t), vec![(1, 2_000), (0, 2_000)]);
+        assert_eq!(t.get(0).unwrap().tick_cumulative, 9);
+    }
+
+    #[test]
+    fn upsert_with_pending_same_timestamp_different_slot_keeps_both() {
+        let mut t = ring_01();
+        t.commit(timepoint(2, 3_000, 1));
+        t.upsert(timepoint(3, 3_000, 2));
+
+        assert_consistent(&t);
+        assert!(t.pending.is_none());
+        assert_eq!(ring_order(&t), vec![(0, 1_000), (1, 2_000), (2, 3_000), (3, 3_000)]);
+        assert_eq!(t.get(2).unwrap().tick_cumulative, 1);
+        assert_eq!(t.get(3).unwrap().tick_cumulative, 2);
+    }
+
+    #[test]
+    fn commit_same_timestamp_as_last_entry_is_accepted() {
+        // The debug_assert uses `<=`, so an equal timestamp must not panic.
+        let mut t = ring_01();
+        t.commit(timepoint(2, 2_000, 0));
+
+        assert_consistent(&t);
+        assert_eq!(t.pending.map(|p| p.index), Some(2));
+        assert_eq!(ring_order(&t), vec![(0, 1_000), (1, 2_000)]);
     }
 }

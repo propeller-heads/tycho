@@ -105,7 +105,7 @@ impl NativeState {
         amount_kind: &str,
     ) -> Result<(), SimulationError> {
         if minimum == 0.0 {
-            return Ok(())
+            return Ok(());
         }
 
         // Native Relay reports minimums in atomic units, matching `amount`. Round up defensively
@@ -118,7 +118,7 @@ impl NativeState {
         if amount < &minimum {
             return Err(SimulationError::RecoverableError(format!(
                 "Amount below minimum {amount_kind}. Amount: {amount}, min amount: {minimum}"
-            )))
+            )));
         }
 
         Ok(())
@@ -144,7 +144,7 @@ impl ProtocolSim for NativeState {
             return Err(SimulationError::RecoverableError(format!(
                 "Invalid token addresses: {}, {}",
                 base.address, quote.address
-            )))
+            )));
         };
 
         let best_bid = self
@@ -172,7 +172,7 @@ impl ProtocolSim for NativeState {
         if !spot_price.is_finite() || spot_price <= 0.0 {
             return Err(SimulationError::RecoverableError(
                 "Native spot price is not positive and finite".to_string(),
-            ))
+            ));
         }
 
         Ok(spot_price)

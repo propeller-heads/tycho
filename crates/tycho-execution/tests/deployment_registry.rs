@@ -41,10 +41,10 @@ fn is_evm_address(value: &Value) -> bool {
 
 fn validate_deployment_snapshot(deployment: &Value, context: &str) -> Result<(), String> {
     if !is_evm_address(&deployment["router"]["address"]) {
-        return Err(format!("{context}.router.address must be an EVM address"))
+        return Err(format!("{context}.router.address must be an EVM address"));
     }
     if !is_evm_address(&deployment["fee_calculator"]["address"]) {
-        return Err(format!("{context}.fee_calculator.address must be an EVM address"))
+        return Err(format!("{context}.fee_calculator.address must be an EVM address"));
     }
     let executors = deployment["executors"]
         .as_object()
@@ -54,7 +54,7 @@ fn validate_deployment_snapshot(deployment: &Value, context: &str) -> Result<(),
             .values()
             .any(|address| !is_evm_address(address))
     {
-        return Err(format!("{context}.executors must contain EVM addresses"))
+        return Err(format!("{context}.executors must contain EVM addresses"));
     }
 
     let dependencies = deployment["dependency_snapshot"]
@@ -68,7 +68,7 @@ fn validate_deployment_snapshot(deployment: &Value, context: &str) -> Result<(),
             .chars()
             .all(|character| character.is_ascii_hexdigit())
     {
-        return Err(format!("{context}.dependency_snapshot.source_commit must be a commit SHA"))
+        return Err(format!("{context}.dependency_snapshot.source_commit must be a commit SHA"));
     }
     for key in ["executor_deployments_path", "protocol_specific_addresses_path"] {
         dependencies[key]
@@ -88,30 +88,30 @@ fn validate_scheduled_successor(
     let successor = Value::Object(successor.clone());
     let context = format!("chains.{chain_name}.scheduled_successor");
     if successor["status"] != "scheduled" {
-        return Err(format!("{context}.status must be scheduled"))
+        return Err(format!("{context}.status must be scheduled"));
     }
 
     let notice = timestamp_at(&successor, "notice_published_at", &context)?;
     let effective = timestamp_at(&successor, "effective_at", &context)?;
     let deadline = timestamp_at(&successor, "migration_deadline", &context)?;
     if notice > effective {
-        return Err(format!("{context}.notice_published_at must not follow effective_at"))
+        return Err(format!("{context}.notice_published_at must not follow effective_at"));
     }
     if deadline != effective {
-        return Err(format!("{context}.migration_deadline must equal effective_at"))
+        return Err(format!("{context}.migration_deadline must equal effective_at"));
     }
     validate_deployment_snapshot(&successor, &context)?;
 
     let notice_period = effective.signed_duration_since(notice);
     if notice_period >= Duration::days(standard_notice_days) {
-        return Ok(())
+        return Ok(());
     }
 
     let exception = successor["notice_exception"]
         .as_object()
         .ok_or_else(|| format!("{context} needs a material-security notice exception"))?;
     if exception["kind"] != "material_security_risk" {
-        return Err(format!("{context}.notice_exception.kind is invalid"))
+        return Err(format!("{context}.notice_exception.kind is invalid"));
     }
     exception["reason"]
         .as_str()
@@ -126,10 +126,10 @@ fn validate_registry_lifecycle(registry: &Value) -> Result<(), String> {
         .as_i64()
         .ok_or_else(|| "notice_policy.standard_notice_days must be an integer".to_string())?;
     if standard_notice_days != 30 {
-        return Err("notice_policy.standard_notice_days must match Fynd License 1.0".to_string())
+        return Err("notice_policy.standard_notice_days must match Fynd License 1.0".to_string());
     }
     if registry["notice_policy"]["short_notice_exception"] != "material_security_risk" {
-        return Err("notice_policy.short_notice_exception must match Fynd License 1.0".to_string())
+        return Err("notice_policy.short_notice_exception must match Fynd License 1.0".to_string());
     }
 
     for (chain_name, chain) in object_at(registry, "chains") {
@@ -137,13 +137,13 @@ fn validate_registry_lifecycle(registry: &Value) -> Result<(), String> {
         let notice = timestamp_at(chain, "notice_published_at", &context)?;
         let effective = timestamp_at(chain, "effective_at", &context)?;
         if notice > effective {
-            return Err(format!("{context}.notice_published_at must not follow effective_at"))
+            return Err(format!("{context}.notice_published_at must not follow effective_at"));
         }
         if chain
             .get("scheduled_successor")
             .is_none()
         {
-            return Err(format!("{context}.scheduled_successor is required"))
+            return Err(format!("{context}.scheduled_successor is required"));
         }
         validate_deployment_snapshot(chain, &context)?;
         validate_scheduled_successor(chain_name, chain, standard_notice_days)?;

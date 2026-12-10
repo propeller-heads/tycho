@@ -42,7 +42,7 @@ pub mod attributes {
     pub const VOLUME_PER_LIQUIDITY_IN_BLOCK: &str = "volume_per_liquidity_in_block";
     pub const FEE_CONFIG_ZTO: &str = "fee_config_zto";
     pub const FEE_CONFIG_OTZ: &str = "fee_config_otz";
-
+    pub const ACTIVE_INCENTIVE: &str = "active_incentive";
     pub fn tick(tick: i32) -> String {
         format!("ticks/{tick}")
     }
@@ -71,6 +71,16 @@ pub const FEE_CONFIG_OTZ_SLOT: u64 = TIMEPOINT_WORDS + 1;
 /// `DataStorage.WINDOW`: the adaptive fee averages over one day.
 pub const WINDOW: u32 = 86_400;
 const RING_SIZE: u32 = 65_536;
+/// `activeIncentive` shares this slot with `liquidityCooldown`.
+pub const INCENTIVE_SLOT: u64 = 4;
+/// Bytes below `activeIncentive` in the slot, counted from the low end: `liquidityCooldown`.
+const INCENTIVE_OFFSET: usize = 4;
+
+/// The attributes that changed between two values of the pool's slot 4. A write to
+/// `liquidityCooldown` alone produces nothing.
+pub fn incentive_attributes(old: &Word, new: &Word, change: ChangeType) -> Vec<Attribute> {
+    changed_fields(old, new, &[(attributes::ACTIVE_INCENTIVE, INCENTIVE_OFFSET, 20)], change)
+}
 
 /// Store key of the component a pool or operator contract belongs to, by the contract's
 /// `0x`-prefixed lowercase hex address.
@@ -86,7 +96,7 @@ pub fn operator_slot_key(operator: &[u8], slot: u64) -> String {
 /// Returns a component for every pool the factory created in `tx`, in call order.
 ///
 /// Errors when a factory call emitted a `Pool` event but did not create exactly one contract
-/// itself: the created contract is the pool's `DataStorageOperator`, whose storage the package
+/// itself: the created contrac,t is the pool's `DataStorageOperator`, whose storage the package
 /// reads, so the shape is enforced rather than guessed around.
 pub fn pools_created(factory: &[u8], tx: &TransactionTrace) -> Result<Vec<ProtocolComponent>> {
     let mut components = Vec::new();
@@ -163,6 +173,7 @@ pub fn initial_attributes() -> Vec<Attribute> {
         (attributes::FEE_OTZ, 2),
         (attributes::TIMEPOINT_INDEX, 2),
         (attributes::VOLUME_PER_LIQUIDITY_IN_BLOCK, 16),
+        (attributes::ACTIVE_INCENTIVE, 20),
     ]
     .into_iter()
     .map(|(name, width)| Attribute {
@@ -364,13 +375,12 @@ pub fn unreachable_timepoints(
         // `initialize` wrote the first timepoint: nothing precedes it.
         return Vec::new();
     };
-    let keep_start = |timestamp: u32, before_last: u32| -> u32 {
+    let keep_start = |timestamp: u32| -> u32 {
         ring.search(timestamp.wrapping_sub(WINDOW))
             .unwrap_or(0)
-            .min(before_last)
     };
-    let new_start = keep_start(new_timestamp, ring.last_position.saturating_sub(1));
-    let prev_start = keep_start(ring.prev_timestamp, ring.last_position.saturating_sub(2));
+    let new_start = keep_start(new_timestamp);
+    let prev_start = keep_start(ring.prev_timestamp);
     (prev_start..new_start)
         .map(|position| ring.index_at(position))
         .collect()
@@ -517,6 +527,18 @@ mod tests {
     }
 
     #[test]
+    fn incentive_is_read_above_the_liquidity_cooldown() {
+        let mut old = [0u8; 32];
+        old[28..].copy_from_slice(&7u32.to_be_bytes()); // liquidityCooldown only
+        let mut new = old;
+        new[8..28].copy_from_slice(&[0xab; 20]); // activeIncentive set
+        assert!(incentive_attributes(&old, &old, ChangeType::Update).is_empty());
+        let changed = incentive_attributes(&old, &new, ChangeType::Update);
+        assert_eq!(changed.len(), 1);
+        assert_eq!(changed[0].value, vec![0xab; 20]);
+    }
+
+    #[test]
     fn discovers_pool_with_operator() {
         let components = pools_created(&FACTORY, &create_pool_tx()).unwrap();
 
@@ -590,7 +612,8 @@ mod tests {
                 "fee_zto",
                 "fee_otz",
                 "timepoint_index",
-                "volume_per_liquidity_in_block"
+                "volume_per_liquidity_in_block",
+                "active_incentive",
             ]
         );
     }

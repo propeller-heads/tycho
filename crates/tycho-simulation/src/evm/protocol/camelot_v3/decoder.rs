@@ -7,7 +7,10 @@ use super::{
     adaptive_fee::FeeConfiguration, attributes, state::CamelotV3State, timepoints::Timepoint,
 };
 use crate::{
-    evm::protocol::utils::uniswap::tick_list::TickInfo,
+    evm::protocol::{
+        camelot_v3::timepoints::{RingError, Timepoints},
+        utils::uniswap::tick_list::TickInfo,
+    },
     protocol::{
         errors::InvalidSnapshotError,
         models::{DecoderContext, TryFromWithBlock},
@@ -27,6 +30,14 @@ fn required<'a>(
 
 fn value_error(err: String) -> InvalidSnapshotError {
     InvalidSnapshotError::ValueError(err)
+}
+fn address_attr(name: &str, bytes: &[u8]) -> Result<[u8; 20], InvalidSnapshotError> {
+    if bytes.len() > 20 {
+        return Err(value_error(format!("{name} of {} bytes is not an address", bytes.len())));
+    }
+    let mut address = [0u8; 20];
+    address[20 - bytes.len()..].copy_from_slice(bytes);
+    Ok(address)
 }
 
 impl TryFromWithBlock<ComponentWithState, BlockHeader> for CamelotV3State {
@@ -63,6 +74,10 @@ impl TryFromWithBlock<ComponentWithState, BlockHeader> for CamelotV3State {
         let fee_otz =
             attributes::u16_attr(attributes::FEE_OTZ, required(&snapshot, attributes::FEE_OTZ)?)
                 .map_err(value_error)?;
+        let active_incentive = address_attr(
+            attributes::ACTIVE_INCENTIVE,
+            required(&snapshot, attributes::ACTIVE_INCENTIVE)?,
+        )?;
         let timepoint_index = attributes::u16_attr(
             attributes::TIMEPOINT_INDEX,
             required(&snapshot, attributes::TIMEPOINT_INDEX)?,
@@ -97,23 +112,15 @@ impl TryFromWithBlock<ComponentWithState, BlockHeader> for CamelotV3State {
             }
         }
         if !sqrt_price.is_zero() {
-            // The first swap of a block derives the previous tick from the timepoint before
-            // the last one, which exists unless the ring holds only its first write.
-            let mut required = vec![timepoint_index];
-            if !(timepoint_index == 0 && timepoints.len() == 1) {
-                required.push(timepoint_index.wrapping_sub(1));
-            }
-            for index in required {
-                if !timepoints
-                    .iter()
-                    .any(|t| t.index == index)
-                {
-                    return Err(InvalidSnapshotError::MissingAttribute(format!(
+            Timepoints::new(timepoints.clone())
+                .check_last(timepoint_index)
+                .map_err(|err| match err {
+                    RingError::Missing(index) => InvalidSnapshotError::MissingAttribute(format!(
                         "{}{index}",
                         attributes::TIMEPOINTS_PREFIX
-                    )));
-                }
-            }
+                    )),
+                    other => InvalidSnapshotError::ValueError(other.to_string()),
+                })?;
         }
 
         CamelotV3State::new(
@@ -133,6 +140,7 @@ impl TryFromWithBlock<ComponentWithState, BlockHeader> for CamelotV3State {
             fee_config_zto,
             fee_config_otz,
         )
+        .map(|state| state.with_active_incentive(active_incentive))
         .map_err(|err| value_error(err.to_string()))
     }
 }
@@ -151,9 +159,13 @@ mod tests {
         camelot_v3::timepoints::Timepoint, test_utils::try_decode_snapshot_with_defaults,
     };
 
-    /// `feeConfigZto`/`feeConfigOtz` slot of the WETH/USDC pool's operator.
-    const FEE_CONFIG_SLOT: [u8; 32] =
+    /// `feeConfigZto` slot of the WETH/USDC pool's operator.
+    const FEE_CONFIG_ZTO_SLOT: [u8; 32] =
         hex_literal::hex!("00000000000000000064000a000000002134003b0000ea60000002d002580000");
+    /// Differs from the zto word in `alpha2` (900) and `base_fee` (150), so a decoder that
+    /// swaps the two directions produces a different state.
+    const FEE_CONFIG_OTZ_SLOT: [u8; 32] =
+        hex_literal::hex!("00000000000000000096000a000000002134003b0000ea60000002d003840000");
 
     fn timepoint_attribute(index: u16, block_timestamp: u32) -> (String, Bytes) {
         let timepoint = Timepoint {
@@ -178,14 +190,15 @@ mod tests {
             ),
             ("tick".to_string(), Bytes::from((-197_230i32).to_be_bytes()[1..].to_vec())),
             ("fee_zto".to_string(), Bytes::from(100u16.to_be_bytes())),
-            ("fee_otz".to_string(), Bytes::from(100u16.to_be_bytes())),
+            ("fee_otz".to_string(), Bytes::from(250u16.to_be_bytes())),
             ("timepoint_index".to_string(), Bytes::from(48_648u16.to_be_bytes())),
             (
                 "volume_per_liquidity_in_block".to_string(),
                 Bytes::from(715_374_378_433_376u128.to_be_bytes()),
             ),
-            ("fee_config_zto".to_string(), Bytes::from(FEE_CONFIG_SLOT)),
-            ("fee_config_otz".to_string(), Bytes::from(FEE_CONFIG_SLOT)),
+            ("fee_config_zto".to_string(), Bytes::from(FEE_CONFIG_ZTO_SLOT)),
+            ("fee_config_otz".to_string(), Bytes::from(FEE_CONFIG_OTZ_SLOT)),
+            ("active_incentive".to_string(), Bytes::from([0u8; 20])),
             ("ticks/-197240".to_string(), Bytes::from(1_000i128.to_be_bytes())),
             ("ticks/-197220".to_string(), Bytes::from((-1_000i128).to_be_bytes())),
             timepoint_attribute(48_647, 1_790_273_000),
@@ -215,23 +228,54 @@ mod tests {
             U256::from(4_133_423_575_270_025_211_670_931u128),
             -197_230,
             100,
-            100,
+            250,
             48_648,
             715_374_378_433_376,
             vec![TickInfo::new(-197_240, 1_000).unwrap(), TickInfo::new(-197_220, -1_000).unwrap()],
             vec![
-                Timepoint::from_attribute(48_647, &timepoint_attribute(48_647, 1_790_273_000).1)
-                    .unwrap(),
-                Timepoint::from_attribute(48_648, &timepoint_attribute(48_648, 1_790_273_118).1)
-                    .unwrap(),
+                Timepoint {
+                    index: 48_647,
+                    initialized: true,
+                    block_timestamp: 1_790_273_000,
+                    average_tick: -197_230,
+                    ..Default::default()
+                },
+                Timepoint {
+                    index: 48_648,
+                    initialized: true,
+                    block_timestamp: 1_790_273_118,
+                    average_tick: -197_230,
+                    ..Default::default()
+                },
             ],
-            FeeConfiguration::from_slot(&FEE_CONFIG_SLOT).unwrap(),
-            FeeConfiguration::from_slot(&FEE_CONFIG_SLOT).unwrap(),
+            // Decoded by hand from FEE_CONFIG_ZTO_SLOT.
+            FeeConfiguration {
+                alpha1: 0,
+                alpha2: 600,
+                beta1: 720,
+                beta2: 60_000,
+                gamma1: 59,
+                gamma2: 8_500,
+                volume_beta: 0,
+                volume_gamma: 10,
+                base_fee: 100,
+            },
+            // Decoded by hand from FEE_CONFIG_OTZ_SLOT.
+            FeeConfiguration {
+                alpha1: 0,
+                alpha2: 900,
+                beta1: 720,
+                beta2: 60_000,
+                gamma1: 59,
+                gamma2: 8_500,
+                volume_beta: 0,
+                volume_gamma: 10,
+                base_fee: 150,
+            },
         )
         .unwrap();
         assert_eq!(decoded, expected);
     }
-
     #[tokio::test]
     async fn a_pool_without_positions_decodes() {
         let mut attributes = attributes();
@@ -259,7 +303,11 @@ mod tests {
         let decoded = try_decode_snapshot_with_defaults::<CamelotV3State>(snapshot(attributes))
             .await
             .expect("a pool before initialize should decode");
-        assert_eq!(decoded.fee(), 100.0 / 1_000_000.0, "stored fees, no recomputation");
+        assert_eq!(
+            decoded.fee(),
+            250.0 / 1_000_000.0,
+            "the larger stored fee (fee_otz), no recomputation"
+        );
         assert!(decoded
             .spot_price(
                 &Token::new(

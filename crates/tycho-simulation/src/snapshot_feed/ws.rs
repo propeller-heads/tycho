@@ -252,7 +252,7 @@ async fn read_next_snapshot<S: WsSource>(
             Ok(Some(snapshot)) => Ok(snapshot),
             Err(e) if e.is_fatal() => Err(e),
             Err(e) => Err(e.in_context("decode failed")),
-        }
+        };
     }
 }
 

@@ -176,17 +176,26 @@ class Pool:
         return uint(words[0:32]), sint(words[32:64])
 
 
-def initialized_ticks(pool: Pool, rows: list[int]) -> list[tuple[int, str, str]]:
-    ticks = []
+# Pools with at most this many initialized ticks are dumped whole.
+MAX_COMPLETE_TICKS = 64
+
+
+def initialized_tick_numbers(pool: Pool, rows: list[int]) -> list[int]:
+    numbers = []
     for row in rows:
         bitmap = pool.tick_row(row)
         for bit in range(256):
             if bitmap >> bit & 1:
-                tick = row * 256 + bit
-                total, delta = pool.tick(tick)
-                ticks.append((tick, str(total), str(delta)))
-    return sorted(ticks)
+                numbers.append(row * 256 + bit)
+    return sorted(numbers)
 
+
+def tick_infos(pool: Pool, numbers: list[int]) -> list[tuple[int, str, str]]:
+    infos = []
+    for tick in numbers:
+        total, delta = pool.tick(tick)
+        infos.append((tick, str(total), str(delta)))
+    return infos
 
 def timepoints_read_by_the_fee(pool: Pool, index: int, time: int) -> list[tuple[int, str]]:
     """The ring slots `getAverages` and `write` read for a write at `time` after `index`.
@@ -202,7 +211,10 @@ def timepoints_read_by_the_fee(pool: Pool, index: int, time: int) -> list[tuple[
     wanted.add(oldest)
 
     target = (time - WINDOW) % 2**32
-    if not lte(pool.timepoint_header(index)[1], target, time):
+    # As in `getAverages`, the window start is searched for only when the oldest timepoint
+    # reaches back that far. A younger ring averages from its oldest timepoint, already wanted.
+    oldest_reaches_window = lte(pool.timepoint_header(oldest)[1], target, time)
+   if oldest_reaches_window and not lte(pool.timepoint_header(index)[1], target, time):
         left = oldest
         right = index if index >= oldest else index + RING_SIZE
         while True:
@@ -294,7 +306,18 @@ def dump(rpc: Rpc, tx: str, pool_filter: str | None) -> dict:
     rows = set(range(first_row - TICK_ROW_MARGIN, last_row + TICK_ROW_MARGIN + 1))
     rows = {row for row in rows if MIN_TICK >> 8 <= row <= MAX_TICK >> 8}
     rows.update({MIN_TICK >> 8, MAX_TICK >> 8})
-    ticks = initialized_ticks(pre, sorted(rows))
+    # Scan every tick-table row once, so that we know whether the pool is small enough to be
+    # dumped whole.
+    all_numbers = initialized_tick_numbers(
+        pre, list(range(MIN_TICK >> 8, (MAX_TICK >> 8) + 1))
+    )
+    ticks_complete = len(all_numbers) <= MAX_COMPLETE_TICKS
+    if ticks_complete:
+        wanted = all_numbers
+    else:
+        # Only the rows the swap walked, with a margin, and the full-range rows.
+        wanted = [tick for tick in all_numbers if tick >> 8 in rows]
+    ticks = tick_infos(pre, wanted)
     # Without a position at or beyond the fetched rows, a zero-net tick marks the boundary,
     # so that a quote stops with an error there instead of walking into unknown ticks.
     lowest = max(first_row - TICK_ROW_MARGIN, MIN_TICK >> 8) * 256
@@ -342,7 +365,7 @@ def dump(rpc: Rpc, tx: str, pool_filter: str | None) -> dict:
             "fee_config_zto": pre.fee_config(FEE_CONFIG_ZTO_SLOT),
             "fee_config_otz": pre.fee_config(FEE_CONFIG_OTZ_SLOT),
             "ticks": ticks,
-            "stand_in_ticks": stand_in_ticks,
+            "stand_in_ticks": ticks_complete,
             "timepoints": timepoints_read_by_the_fee(
                 pre, state_before["timepoint_index"], timestamp
             ),
