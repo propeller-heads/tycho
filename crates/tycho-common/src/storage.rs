@@ -135,21 +135,6 @@ pub trait ChainGateway {
     /// # Returns
     /// - An Ok result containing the transaction. Might fail if the transaction does not exist yet.
     async fn get_tx(&self, hash: &TxHash) -> Result<Transaction, StorageError>;
-
-    /// Reverts the blockchain storage to a previous version.
-    ///
-    /// Reverting state signifies deleting database history. Only the main branch will be kept.
-    ///
-    /// Blocks that are greater than the provided block (`to`) are deleted and any versioned rows
-    /// which were invalidated in the deleted blocks are updated to be valid again.
-    ///
-    /// # Parameters
-    /// - `to` The version to revert to. Given a block uses VersionKind::Last behaviour.
-    /// - `db` The database gateway.
-    ///
-    /// # Returns
-    /// - An Ok if the revert is successful, or a `StorageError` if not.
-    async fn revert_state(&self, to: &BlockIdentifier) -> Result<(), StorageError>;
 }
 
 /// Store and retrieve state of Extractors.
