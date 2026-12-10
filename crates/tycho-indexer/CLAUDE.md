@@ -11,6 +11,7 @@ cli.rs                      Command definitions: Index, Run, AnalyzeTokens, Rpc
 ot.rs                       OpenTelemetry tracing configuration
 leadership.rs               Leader election: one process commits, the others follow; `elect` returns the WriterStatus + background task; a send on its `release` gives up the lock on shutdown
 testing.rs                  Test utilities
+admin_pause_tests.rs        serial_db test of admin pausing end to end: admin endpoints, refresher, extractor, protocol_components, restart
 
 extractor/
   protocol_extractor.rs     ProtocolExtractor — core message processor (see below)

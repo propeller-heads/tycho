@@ -85,6 +85,11 @@ Both delegate every actual SQL call to `PostgresGateway` (unexported). Domain lo
 `chain`, `contract`, `protocol`, `component_pause`, `entry_point`, `extraction_state`, and
 `snapshot`—each adding methods to `PostgresGateway` via `impl` blocks in their own file.
 
+The `component_pause` table keeps one row per admin pause. An unpause sets `unpaused_at` and keeps
+the row as history. A partial unique index allows one open pause per chain and component id.
+`component_id` is the component's external id, with no foreign key, so a pause can name a
+component that is not indexed yet.
+
 `versioning` is the only module without a DB table of its own; it provides the shared traits
 and utilities consumed by `contract` and `protocol`. Two paths: `apply_versioning()` for plain
 versioned tables, and `apply_partitioned_versioning()` for the partitioned ones — protocol state,
@@ -124,7 +129,7 @@ during a decode.
 
 ## Temporal Model
 
-Every mutable entity carries `valid_from` / `valid_to` timestamps enabling time-travel
+Every mutable entity except `component_pause` carries `valid_from` / `valid_to` timestamps enabling time-travel
 queries. `versioning::apply_versioning()` sets `valid_to` on the previous row when a new
 version is inserted. Historical rows are never mutated.
 
