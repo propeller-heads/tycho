@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-Fynd-License-1.1
 pragma solidity ^0.8.26;
 
+import {LowLevelCall} from "@openzeppelin/contracts/utils/LowLevelCall.sol";
 import {IExecutor} from "@interfaces/IExecutor.sol";
 import {TransferManager} from "../TransferManager.sol";
 import {ETH_ADDRESS} from "../../lib/NativeETH.sol";
@@ -97,9 +98,7 @@ contract LiquidfiExecutor is IExecutor {
         ) {}
         catch (bytes memory reason) {
             if (!_isVoucherRefusal(reason)) {
-                assembly ("memory-safe") {
-                    revert(add(reason, 32), mload(reason))
-                }
+                LowLevelCall.bubbleRevert(reason);
             }
             // slither-disable-next-line unused-return The Dispatcher derives the output from balance diffs, not from return values.
             liquidfiEntry.swapWithContractBalance(
@@ -137,6 +136,7 @@ contract LiquidfiExecutor is IExecutor {
         returns (bool)
     {
         if (reason.length != 4) return false;
+        // forge-lint: disable-next-line(unsafe-typecast) reason is exactly 4 bytes, checked above.
         bytes4 selector = bytes4(reason);
         return selector == ILiquidfiVoucherErrors.DiscountExpired.selector
             || selector == ILiquidfiVoucherErrors.DiscountExceedsCap.selector

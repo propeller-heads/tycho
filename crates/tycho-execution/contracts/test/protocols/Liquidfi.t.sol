@@ -398,18 +398,18 @@ abstract contract LiquidfiForkTest is TychoRouterTestSetup, LiquidfiDeployment {
         uint256 amountIn,
         uint256 pastCapacity
     ) internal {
-        uint256 standard = _quote(tokenIn, tokenOut, amountIn);
         bytes memory otherCaller = _voucher(
             address(0xBEEF), tokenIn, tokenOut, ONE_BP, block.timestamp + 100
         );
-        uint256 snapshot = vm.snapshotState();
+        uint256 standard = _quote(tokenIn, tokenOut, amountIn);
         assertEq(
             _voucherSwap(tokenIn, tokenOut, amountIn, otherCaller), standard
         );
-        vm.revertToState(snapshot);
+        // The first swap moved the curve, so the second is quoted afresh.
         bytes memory expired = _voucher(
             address(router), tokenIn, tokenOut, ONE_BP, block.timestamp - 1
         );
+        standard = _quote(tokenIn, tokenOut, amountIn);
         assertEq(_voucherSwap(tokenIn, tokenOut, amountIn, expired), standard);
 
         bytes memory valid = _voucher(
