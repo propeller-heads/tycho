@@ -1,3 +1,26 @@
+## [0.560.0](https://github.com/propeller-heads/tycho/compare/0.559.0...0.560.0) (2026-12-10)
+
+
+### Features
+
+* **rfq:** add Aqua0 JIT protocol integration ([b061600](https://github.com/propeller-heads/tycho/commit/b061600d2d6d6bec3dcc182f97e1926fb4361dbe)), closes [#1372](https://github.com/propeller-heads/tycho/issues/1372)
+* **rfq:** aqua0 user agent, revert decoder and round-5 review fixes ([4965409](https://github.com/propeller-heads/tycho/commit/49654093aa3d304176125b86abe6a1608b85b609))
+* **rfq:** port Aqua0 to the snapshot-feed framework ([8eb03a5](https://github.com/propeller-heads/tycho/commit/8eb03a521e942bfb0d71a181cb9f07eab801f19f))
+
+
+### Bug Fixes
+
+* **execution:** check Aqua0 swaps before reserving, keep user_data, add Arc ([b21e0ff](https://github.com/propeller-heads/tycho/commit/b21e0ff4acc87ade48d9e546ef14175345179d02))
+* **rfq:** Aqua0 /markets via SkipInvalidEntries, failed polls ignore empty markets ([8f72e71](https://github.com/propeller-heads/tycho/commit/8f72e713c942d39f3d5e01cfc422da7e17bc8fba))
+* **rfq:** Aqua0 fallback gas from the re-recorded fill ([7e0c9f6](https://github.com/propeller-heads/tycho/commit/7e0c9f6b3a8c6f6d7adcb64b89698611fcc476e7))
+* **rfq:** Aqua0 fallback gas from the replayed fill ([a98496e](https://github.com/propeller-heads/tycho/commit/a98496e8571581c0d84f7c3e8e5cda1dcc312797))
+* **rfq:** aqua0 pauses on a 503 with Retry-After and merges its error table tests ([25bb833](https://github.com/propeller-heads/tycho/commit/25bb8339d1864a2352f978972180c8c4173d9d6e))
+* **rfq:** aqua0 polls unordered, revert decoder checks the hook ([798b2f0](https://github.com/propeller-heads/tycho/commit/798b2f04286fd1b8e7201231e62fd6b9cc2e05d0))
+* **rfq:** aqua0 reads the current API shape and pins its checks ([2448e5b](https://github.com/propeller-heads/tycho/commit/2448e5b3a5a449ed957c901724b5365fddb3469f))
+* **rfq:** aqua0 shortfall limit uses the pre-quote price, quickstart skips its on-chain simulation ([e5ee9e2](https://github.com/propeller-heads/tycho/commit/e5ee9e223a65741dbf1ee33021670576a55e874a))
+* **rfq:** Aqua0 state refuses what the quote would, and the feed backs off ([900994f](https://github.com/propeller-heads/tycho/commit/900994f53ca0bf170dae73a56223661a1cb4c3b2))
+* **rfq:** read Aqua0's quotable flag and measured gas, satisfy clippy ([930ac55](https://github.com/propeller-heads/tycho/commit/930ac55456861f2a39f691527d5f3339569b4178))
+
 ## [0.559.0](https://github.com/propeller-heads/tycho/compare/0.558.0...0.559.0) (2026-12-10)
 
 
