@@ -105,6 +105,7 @@ where
     <D as EngineDatabaseInterface>::Error: Debug,
 {
     let state = fetch_pool_state(pool, resolver_address, vm)?;
+    let revenue_cut = read_revenue_cut(pool, vm)?;
     Ok(FluidV1::new(
         pool,
         token0,
@@ -115,7 +116,38 @@ where
         state.center_price,
         state.fee,
         state.sync_time,
-    ))
+    )
+    .with_revenue_cut(revenue_cut))
+}
+
+/// Storage slot of the dex's `dexVariables2`.
+const DEX_VARIABLES2_SLOT: U256 = U256::from_limbs([1, 0, 0, 0]);
+/// Bit offset and mask of the revenue cut (percent of the fee) in `dexVariables2`.
+const REVENUE_CUT_SHIFT: usize = 19;
+const REVENUE_CUT_MASK: U256 = U256::from_limbs([0x7f, 0, 0, 0]);
+
+/// Reads the dex's revenue cut, in percent of the fee, from its `dexVariables2` slot. The
+/// resolver reads that slot, so it is in the traced state the engine holds.
+pub(super) fn read_revenue_cut<D: EngineDatabaseInterface + Clone + Debug>(
+    pool: &Address,
+    engine: &SimulationEngine<D>,
+) -> Result<U256, SimulationError>
+where
+    <D as DatabaseRef>::Error: Debug,
+    <D as EngineDatabaseInterface>::Error: Debug,
+{
+    let address = alloy::primitives::Address::try_from(pool.as_ref()).map_err(|e| {
+        SimulationError::FatalError(format!("Fluid pool id 0x{pool:x} is not an address: {e}"))
+    })?;
+    let dex_variables2 = engine
+        .state
+        .storage_ref(address, DEX_VARIABLES2_SLOT)
+        .map_err(|e| {
+            SimulationError::FatalError(format!(
+                "Failed to read dexVariables2 of Fluid pool 0x{pool:x}: {e:?}"
+            ))
+        })?;
+    Ok((dex_variables2 >> REVENUE_CUT_SHIFT) & REVENUE_CUT_MASK)
 }
 
 /// State the resolver call runs against, overriding what the engine's database holds.
@@ -228,6 +260,8 @@ pub(super) fn decode_reserves(
             token1_imaginary_reserves: pool_w_reserves
                 .debtReserves
                 .token1ImaginaryReserves,
+            token0_debt: pool_w_reserves.debtReserves.token0Debt,
+            token1_debt: pool_w_reserves.debtReserves.token1Debt,
         },
         dex_limits: super::v1::DexLimits {
             borrowable_token0: super::v1::TokenLimit {
@@ -357,6 +391,8 @@ pub(super) fn sample_pool_state(sync_time: u64) -> FluidPoolState {
             token1_real_reserves: U256::from(14u64),
             token0_imaginary_reserves: U256::from(15u64),
             token1_imaginary_reserves: U256::from(16u64),
+            token0_debt: U256::from(11u64),
+            token1_debt: U256::from(12u64),
         },
         dex_limits: super::v1::DexLimits {
             borrowable_token0: super::v1::TokenLimit {
@@ -402,11 +438,13 @@ mod test {
         engine_db::{
             engine_db_interface::EngineDatabaseInterface,
             simulation_db::SimulationDB,
+            tycho_db::PreCachedDB,
             utils::{get_client, get_runtime},
         },
         protocol::fluid::vm::{
             call_resolver, decode_from_vm, decode_reserves, pending_state_attributes,
-            ResolverOverrides, BLOCK_TIMESTAMP_ATTRIBUTE, POOL_RESERVES_ADJUSTED_ATTRIBUTE,
+            read_revenue_cut, ResolverOverrides, BLOCK_TIMESTAMP_ATTRIBUTE,
+            POOL_RESERVES_ADJUSTED_ATTRIBUTE,
         },
         simulation::{BlockEnvOverrides, SimulationEngine},
     };
@@ -486,6 +524,29 @@ mod test {
             .expect("failed to init caller account");
         db.set_block(Some(BlockHeader { number: 1, timestamp: 2, ..Default::default() }));
         SimulationEngine::new(db, false)
+    }
+
+    #[test]
+    fn test_read_revenue_cut() {
+        let pool =
+            alloy::primitives::Address::from_str("0x3c0441b42195f4ad6aa9a0978e06096ea616cda7")
+                .unwrap();
+        // dexVariables2 of the WBTC/cbBTC dex at block 26598588: 25% revenue cut, 50 fee, both
+        // smart pools enabled, among other packed fields.
+        let dex_variables2 = U256::from(25u64) << 19 | U256::from(50u64) << 2 | U256::from(3u64);
+        let db = PreCachedDB::new().unwrap();
+        db.init_account(
+            pool,
+            AccountInfo::default(),
+            Some(HashMap::from([(U256::from(1u64), dex_variables2 | U256::ONE << 200)])),
+            true,
+        )
+        .expect("failed to init pool account");
+        let engine = SimulationEngine::new(db, false);
+
+        let revenue_cut = read_revenue_cut(&Bytes::from(pool.as_slice()), &engine).unwrap();
+
+        assert_eq!(revenue_cut, U256::from(25u64));
     }
 
     /// Returns the value pushed by `opcode` from the resolver execution environment.
