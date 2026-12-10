@@ -1307,18 +1307,16 @@ fn test_spot_price_matches_small_v4_quoter_quotes() {
             probe.pool.pool_id
         );
 
-        let mut feeless = state;
-        feeless.hook = None;
         assert!(
             spot_buy >
-                feeless
-                    .spot_price(&launch, &quote)
+                state
+                    .core_spot_price(&launch, &quote, Some(0))
                     .expect("prices")
         );
         assert!(
             spot_sell >
-                feeless
-                    .spot_price(&quote, &launch)
+                state
+                    .core_spot_price(&quote, &launch, Some(0))
                     .expect("prices")
         );
     }

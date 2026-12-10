@@ -253,6 +253,18 @@ impl TryFromWithBlock<ComponentWithState, BlockHeader> for UniswapV4State {
             state.set_hook_handler(hook_handler);
         };
 
+        // A pool whose LP fee is unknown decodes unpriced for the same reason as below: failing
+        // the decode would drop the pool or stop the stream. Every quote of it reports the
+        // refusal.
+        if let Err(err) = state.ensure_lp_fee_known() {
+            tracing::warn!(
+                pool_id = %snapshot.component.id,
+                error = %err,
+                "uniswap v4 pool decoded unpriced"
+            );
+            return Ok(state);
+        }
+
         // A pool whose hook refuses the pool's current terms (`spot_fees` fails with
         // `InvalidInput`) cannot price until a delta changes those terms, so it skips the probe
         // below and decodes: failing the decode would drop the pool, or stop the stream, and that
@@ -482,6 +494,7 @@ mod tests {
                 ExtensionTestHook, ExtensionTestHookCreator, SpotFeesAnswer, TEST_HOOK_CHAIN,
             },
         },
+        utils::uniswap::lp_fee::DYNAMIC_FEE_FLAG,
     };
 
     fn usv4_component() -> ProtocolComponent {
@@ -771,6 +784,62 @@ mod tests {
             "a hook without beforeSwap or afterSwap must not install a hook handler"
         );
         assert_quotes_like_the_hookless_reference(&decoded);
+    }
+
+    /// The hook of the Ethereum ALEO/USDT pool `0x85860823…7c53`. It carries only the
+    /// `afterInitialize` permission (bit 12) and set the pool's dynamic LP fee to 500 pips.
+    const AFTER_INITIALIZE_HOOK: &str = "0x5478f0d6cbb8942808060fab82b458d6a0551000";
+
+    /// A dynamic-fee pool without a hook handler decodes, so the stream keeps running, but refuses
+    /// every quote: its LP fee in force is not in the snapshot, and quoting it at any assumed fee
+    /// misprices it.
+    #[tokio::test]
+    #[rstest]
+    #[case::zero_hook(ZERO_HOOK)]
+    #[case::liquidity_only_hook(LIQUIDITY_ONLY_HOOK)]
+    #[case::after_initialize_hook(AFTER_INITIALIZE_HOOK)]
+    async fn dynamic_fee_pool_without_hook_handler_refuses_every_quote(#[case] hook: &str) {
+        let mut snapshot = hookless_snapshot_with_hook(hook);
+        snapshot
+            .component
+            .static_attributes
+            .insert("key_lp_fee".to_string(), Bytes::from(DYNAMIC_FEE_FLAG.to_be_bytes().to_vec()));
+
+        let decoded = decode_with_chain(snapshot, Some(Chain::Ethereum))
+            .await
+            .expect("a dynamic-fee pool without a hook handler must decode");
+        assert!(decoded.hook.is_none());
+
+        let (t0, t1) = (token0(), token1());
+        let is_refusal = |err: SimulationError| matches!(err, SimulationError::FatalError(_));
+        for (token_in, token_out) in [(&t0, &t1), (&t1, &t0)] {
+            assert!(is_refusal(
+                decoded
+                    .spot_price(token_in, token_out)
+                    .unwrap_err()
+            ));
+            assert!(is_refusal(
+                decoded
+                    .get_limits(token_in.address.clone(), token_out.address.clone())
+                    .unwrap_err()
+            ));
+            assert!(is_refusal(
+                decoded
+                    .get_amount_out(BigUint::from(1_000_000_u64), token_in, token_out)
+                    .unwrap_err()
+            ));
+            assert!(is_refusal(
+                decoded
+                    .query_supply_to_price(
+                        token_in,
+                        token_out,
+                        *U256::from(1_u8).as_limbs(),
+                        *U256::from(2_u8).as_limbs(),
+                    )
+                    .unwrap_err()
+            ));
+        }
+        assert!(is_refusal(query_one_percent_move(&decoded, &t0, &t1).unwrap_err()));
     }
 
     /// PancakeSwap Infinity `CLAlphaHook` `0xb0ba…4d0f`. Its address has the v4 `beforeSwap` bit
