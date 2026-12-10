@@ -14,6 +14,8 @@ pub mod state;
 /// so the indexed state does not carry the fee, and the pool would be priced with a fee of 0.
 ///
 /// A pool without a decodable `key_lp_fee` is kept, so that the decoder reports the problem.
+/// [`ProtocolStreamBuilder`](crate::evm::stream::ProtocolStreamBuilder) applies this filter to
+/// `uniswap_v4` alongside any filter function the caller passes.
 pub fn dynamic_fee_filter_fn(component: &ComponentWithState) -> bool {
     let Some(Ok(fee)) = component
         .component
