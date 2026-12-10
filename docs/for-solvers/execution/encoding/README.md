@@ -169,8 +169,14 @@ What to expect from the venue:
 #### LiquidFi swaps <a href="#liquidfi-swaps" id="liquidfi-swaps"></a>
 
 LiquidFi (`pamm:liquidfi`, PancakeSwap's pAMM on BSC and Base) needs no `user_data`. As with the other pAMMs, a swap
-carries no minimum of its own: the route's `min_amount_out` is the price check. Tycho does not attach LiquidFi discount
-vouchers, so every swap trades at the venue's standard price.
+carries no minimum of its own: the route's `min_amount_out` is the price check.
+
+A feed set up with discount vouchers puts one per direction in the component's static attributes
+(`voucher:<sold token>`), and its quotes for that direction include the discount. The encoder appends the voucher to the
+swap when the venue would accept it from the router encoding the swap: issued to that router, for the swap's direction,
+reusable, and with at least 15 seconds left. Otherwise the swap goes without it, at the standard price, at most the
+discount below the quote. A voucher the venue refuses would revert the whole swap rather than fall back to the standard
+price, so encode from a fresh snapshot.
 
 What to expect from the venue:
 

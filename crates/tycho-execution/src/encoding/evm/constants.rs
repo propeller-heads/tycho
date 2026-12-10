@@ -188,6 +188,10 @@ pub const ELFOMOFI_PROTOCOL_SYSTEM: &str = "pamm:elfomofi";
 pub const ELFOMOFI_FALLBACK_PROTOCOL_SYSTEM: &str = "fallback:pamm:elfomofi";
 /// Protocol system of LiquidFi components.
 pub const LIQUIDFI_PROTOCOL_SYSTEM: &str = "pamm:liquidfi";
+/// Prefix of the static attribute of a LiquidFi component holding a discount voucher's
+/// `pricingData` for one direction; the sold token's address follows, as `0x`-prefixed lowercase
+/// hex.
+pub const LIQUIDFI_VOUCHER_ATTRIBUTE_PREFIX: &str = "voucher:";
 /// Protocol system of Hanji components.
 pub const HANJI_PROTOCOL_SYSTEM: &str = "pamm:hanji";
 /// Static attribute of a Hanji component holding the market's proxy orderbook.

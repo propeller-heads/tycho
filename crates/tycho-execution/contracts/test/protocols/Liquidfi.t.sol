@@ -167,12 +167,41 @@ contract LiquidfiExecutorTest is TestUtils, Constants {
     }
 }
 
-/// @dev The entry's quote view.
+/// @dev The entry's quote views, without and with a discount voucher.
 interface ILiquidfiQuoter {
     function quoteExactInput(address fromToken, address toToken, uint256 amount)
         external
         view
         returns (uint256);
+
+    function quoteExactInput(
+        address fromToken,
+        address toToken,
+        uint256 amount,
+        bytes calldata data
+    ) external view returns (uint256);
+}
+
+/// @dev The pricing contract's public voucher functions, from its verified
+/// interface.
+interface ILiquidfiVoucherPricing {
+    struct DiscountVoucher {
+        address caller;
+        address origin;
+        address fromToken;
+        address toToken;
+        uint256 discountMillibps;
+        uint256 nonce;
+        uint256 deadline;
+    }
+
+    function setSigner(address[] calldata signers, bool[] calldata isSigners)
+        external;
+
+    function hashDiscountVoucher(DiscountVoucher calldata voucher)
+        external
+        view
+        returns (bytes32);
 }
 
 /// @dev Swaps through a TychoRouter on a fork, the shared setup's fresh one or
@@ -188,6 +217,20 @@ abstract contract LiquidfiForkTest is TychoRouterTestSetup, LiquidfiDeployment {
         0x613112ACD43d95d4bE257Dae562Fb8Ea4d7ED455;
     bytes4 internal constant EXCEEDS_CAPACITY =
         bytes4(keccak256("ExceedsCapacity()"));
+    bytes4 internal constant DISCOUNT_CALLER_MISMATCH =
+        bytes4(keccak256("DiscountCallerMismatch()"));
+    bytes4 internal constant DISCOUNT_EXPIRED =
+        bytes4(keccak256("DiscountExpired()"));
+    /// @dev The pricing contract and its owner on both chains, which can add
+    /// voucher signers.
+    address internal constant PRICING =
+        0x19F45175E813338fc79E972601a0ceC7182BdDc8;
+    address internal constant PRICING_OWNER =
+        0x0451b8C0079d4e515442dAEa146345Ae1C81CE4e;
+    /// @dev A voucher signer these tests register in place of PancakeSwap's.
+    uint256 internal constant SIGNER_PK = uint256(keccak256("liquidfi signer"));
+    /// @dev A discount of 1 bp, in the venue's unit (2000 per bp).
+    uint256 internal constant ONE_BP = 2000;
 
     /// @dev The router the swaps go through.
     TychoRouterV3 internal router;
@@ -221,6 +264,130 @@ abstract contract LiquidfiForkTest is TychoRouterTestSetup, LiquidfiDeployment {
     {
         return ILiquidfiQuoter(LIQUIDFI_ENTRY)
             .quoteExactInput(tokenIn, tokenOut, amountIn);
+    }
+
+    function _quote(
+        address tokenIn,
+        address tokenOut,
+        uint256 amountIn,
+        bytes memory pricingData
+    ) internal view returns (uint256) {
+        return ILiquidfiQuoter(LIQUIDFI_ENTRY)
+            .quoteExactInput(tokenIn, tokenOut, amountIn, pricingData);
+    }
+
+    /// @dev A reusable voucher (no origin, nonce zero) for `caller` selling
+    /// `tokenIn` for `tokenOut`, as the voucher service returns its
+    /// `pricingData`, signed by a signer the test registers on the pricing
+    /// contract through its owner.
+    function _voucher(
+        address caller,
+        address tokenIn,
+        address tokenOut,
+        uint256 discountMillibps,
+        uint256 deadline
+    ) internal returns (bytes memory) {
+        address[] memory signers = new address[](1);
+        signers[0] = vm.addr(SIGNER_PK);
+        bool[] memory enabled = new bool[](1);
+        enabled[0] = true;
+        vm.prank(PRICING_OWNER);
+        ILiquidfiVoucherPricing(PRICING).setSigner(signers, enabled);
+        ILiquidfiVoucherPricing.DiscountVoucher memory voucher =
+            ILiquidfiVoucherPricing.DiscountVoucher(
+                caller,
+                address(0),
+                tokenIn,
+                tokenOut,
+                discountMillibps,
+                0,
+                deadline
+            );
+        bytes32 digest =
+            ILiquidfiVoucherPricing(PRICING).hashDiscountVoucher(voucher);
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, digest);
+        return abi.encode(voucher, abi.encodePacked(r, s, v));
+    }
+
+    /// @dev Sells `amountIn` through the test router with `pricingData` after
+    /// the tokens, as the encoder sends a voucher, and returns what BOB got.
+    function _voucherSwap(
+        address tokenIn,
+        address tokenOut,
+        uint256 amountIn,
+        bytes memory pricingData
+    ) internal returns (uint256 received) {
+        bytes memory swap = encodeSingleSwap(
+            _liquidfiExecutor,
+            abi.encodePacked(_data(tokenIn, tokenOut), pricingData)
+        );
+        deal(tokenIn, BOB, amountIn);
+        vm.startPrank(BOB);
+        IERC20(tokenIn).approve(address(router), amountIn);
+        received = router.singleSwap(
+            amountIn, tokenIn, tokenOut, 1, 1, BOB, noClientFee(), swap
+        );
+        vm.stopPrank();
+    }
+
+    /// @dev A voucher for the router pays the entry's quote with that voucher,
+    /// more than the standard quote, and serves a second swap the same way.
+    function _assertVoucherPaysItsQuote(
+        address tokenIn,
+        address tokenOut,
+        uint256 amountIn
+    ) internal {
+        bytes memory voucher = _voucher(
+            address(router), tokenIn, tokenOut, ONE_BP, block.timestamp + 100
+        );
+        uint256 discounted = _quote(tokenIn, tokenOut, amountIn, voucher);
+        assertGt(discounted, _quote(tokenIn, tokenOut, amountIn));
+        assertEq(_voucherSwap(tokenIn, tokenOut, amountIn, voucher), discounted);
+        uint256 again = _quote(tokenIn, tokenOut, amountIn, voucher);
+        assertEq(_voucherSwap(tokenIn, tokenOut, amountIn, voucher), again);
+    }
+
+    /// @dev A voucher issued to another caller, or past its deadline, reverts
+    /// the whole swap: the venue does not fall back to the standard price.
+    function _assertInvalidVouchersRevert(
+        address tokenIn,
+        address tokenOut,
+        uint256 amountIn
+    ) internal {
+        bytes memory otherCaller = _voucher(
+            address(0xBEEF), tokenIn, tokenOut, ONE_BP, block.timestamp + 100
+        );
+        _assertSwapReverts(
+            tokenIn, tokenOut, amountIn, otherCaller, DISCOUNT_CALLER_MISMATCH
+        );
+        bytes memory expired = _voucher(
+            address(router), tokenIn, tokenOut, ONE_BP, block.timestamp - 1
+        );
+        _assertSwapReverts(
+            tokenIn, tokenOut, amountIn, expired, DISCOUNT_EXPIRED
+        );
+    }
+
+    function _assertSwapReverts(
+        address tokenIn,
+        address tokenOut,
+        uint256 amountIn,
+        bytes memory pricingData,
+        bytes4 error
+    ) internal {
+        bytes memory swap = encodeSingleSwap(
+            _liquidfiExecutor,
+            abi.encodePacked(_data(tokenIn, tokenOut), pricingData)
+        );
+        deal(tokenIn, BOB, amountIn);
+        vm.startPrank(BOB);
+        IERC20(tokenIn).approve(address(router), amountIn);
+        vm.expectRevert(error);
+        router.singleSwap(
+            amountIn, tokenIn, tokenOut, 1, 1, BOB, noClientFee(), swap
+        );
+        vm.stopPrank();
+        assertEq(IERC20(tokenIn).balanceOf(BOB), amountIn);
     }
 
     /// @dev Registers the executor on the chain's production router, before the
@@ -376,12 +543,37 @@ abstract contract LiquidfiForkTest is TychoRouterTestSetup, LiquidfiDeployment {
         uint256 amountIn,
         uint256 budget
     ) internal {
+        _assertGas(tokenIn, tokenOut, amountIn, "", budget);
+    }
+
+    /// @dev `_assertGas` for a swap carrying a voucher issued to the executor,
+    /// which calls the entry directly here.
+    function _assertVoucherGas(
+        address tokenIn,
+        address tokenOut,
+        uint256 amountIn,
+        uint256 budget
+    ) internal {
+        bytes memory voucher = _voucher(
+            _liquidfiExecutor, tokenIn, tokenOut, ONE_BP, block.timestamp + 100
+        );
+        _assertGas(tokenIn, tokenOut, amountIn, voucher, budget);
+    }
+
+    function _assertGas(
+        address tokenIn,
+        address tokenOut,
+        uint256 amountIn,
+        bytes memory pricingData,
+        uint256 budget
+    ) internal {
         deal(
             tokenIn,
             LIQUIDFI_ENTRY,
             IERC20(tokenIn).balanceOf(LIQUIDFI_ENTRY) + amountIn
         );
-        bytes memory data = _data(tokenIn, tokenOut);
+        bytes memory data =
+            abi.encodePacked(_data(tokenIn, tokenOut), pricingData);
         uint256 start = gasleft();
         LiquidfiExecutor(_liquidfiExecutor).swap(amountIn, data, BOB);
         uint256 used = start - gasleft();
@@ -393,6 +585,8 @@ abstract contract LiquidfiForkTest is TychoRouterTestSetup, LiquidfiDeployment {
 contract LiquidfiBscTest is LiquidfiForkTest {
     /// @dev The simulation's `swap_gas` on BSC; change both together.
     uint256 internal constant BSC_SWAP_GAS = 187_000;
+    /// @dev The simulation's `voucher_swap_gas` on BSC; change both together.
+    uint256 internal constant BSC_VOUCHER_SWAP_GAS = 210_000;
     address internal constant USDT = 0x55d398326f99059fF775485246999027B3197955;
     address internal constant WBNB = 0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c;
     address internal constant USDC = 0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d;
@@ -497,11 +691,40 @@ contract LiquidfiBscTest is LiquidfiForkTest {
     function testGasBuyUsdc() public {
         _assertGas(USDT, USDC, 50 ether, BSC_SWAP_GAS);
     }
+
+    function testVoucherPaysItsQuote() public {
+        _assertVoucherPaysItsQuote(WBNB, USDT, 0.05 ether);
+        _assertVoucherPaysItsQuote(USDT, USDC, 100 ether);
+    }
+
+    function testInvalidVouchersRevert() public {
+        _assertInvalidVouchersRevert(WBNB, USDT, 0.05 ether);
+    }
+
+    /// @dev As for the standard swaps, each direction in its own test;
+    /// `voucher_swap_gas` for BSC is the highest of the four, rounded up.
+    function testVoucherGasSellWbnb() public {
+        _assertVoucherGas(WBNB, USDT, 0.05 ether, BSC_VOUCHER_SWAP_GAS);
+    }
+
+    function testVoucherGasBuyWbnb() public {
+        _assertVoucherGas(USDT, WBNB, 50 ether, BSC_VOUCHER_SWAP_GAS);
+    }
+
+    function testVoucherGasSellUsdc() public {
+        _assertVoucherGas(USDC, USDT, 50 ether, BSC_VOUCHER_SWAP_GAS);
+    }
+
+    function testVoucherGasBuyUsdc() public {
+        _assertVoucherGas(USDT, USDC, 50 ether, BSC_VOUCHER_SWAP_GAS);
+    }
 }
 
 contract LiquidfiBaseTest is LiquidfiForkTest {
     /// @dev The simulation's `swap_gas` on Base; change both together.
     uint256 internal constant BASE_SWAP_GAS = 189_000;
+    /// @dev The simulation's `voucher_swap_gas` on Base; change both together.
+    uint256 internal constant BASE_VOUCHER_SWAP_GAS = 213_000;
     address internal constant WETH = 0x4200000000000000000000000000000000000006;
     address internal constant USDC = 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913;
 
@@ -545,5 +768,23 @@ contract LiquidfiBaseTest is LiquidfiForkTest {
 
     function testGasBuyWeth() public {
         _assertGas(USDC, WETH, 100e6, BASE_SWAP_GAS);
+    }
+
+    function testVoucherPaysItsQuote() public {
+        _assertVoucherPaysItsQuote(WETH, USDC, 0.1 ether);
+        _assertVoucherPaysItsQuote(USDC, WETH, 100e6);
+    }
+
+    function testInvalidVouchersRevert() public {
+        _assertInvalidVouchersRevert(WETH, USDC, 0.1 ether);
+    }
+
+    /// @dev `voucher_swap_gas` for Base is the higher of the two, rounded up.
+    function testVoucherGasSellWeth() public {
+        _assertVoucherGas(WETH, USDC, 0.1 ether, BASE_VOUCHER_SWAP_GAS);
+    }
+
+    function testVoucherGasBuyWeth() public {
+        _assertVoucherGas(USDC, WETH, 100e6, BASE_VOUCHER_SWAP_GAS);
     }
 }
