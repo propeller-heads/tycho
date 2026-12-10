@@ -200,8 +200,12 @@ for any protocol indexed by Tycho.
   direction at that block with `block.number` overridden to the next) and builds the samples into
   `pamm::ladder::Ladder`s, which `state.rs` interpolates as ElFomoFi's does. Its tests run on
   `test_support.rs`, a fake node that answers Multicall3 batches from a model of the venue; an
-  ignored live test checks the states against the entry's own quotes. ElFomoFi and LiquidFi share
-  `pamm::ladder` and `pamm::read_guard` (read lag and block order).
+  ignored live test checks the states against the entry's own quotes. With
+  `LiquidfiFeedBuilder::with_discount_vouchers`, `voucher.rs` holds one reusable voucher per
+  direction from PancakeSwap's voucher service (the API key held by its client), renews it before
+  its deadline, and the source quotes that direction with it and publishes it as the component's
+  `voucher:<sold token>` static attribute, which tycho-execution's encoder appends to the swap.
+  ElFomoFi and LiquidFi share `pamm::ladder` and `pamm::read_guard` (read lag and block order).
   The line to `rfq/` is the counterparty: a maker who can decline a specific trade after pricing
   it makes an RFQ, a pool that fills any taker with fresh price data makes a pAMM
 - **`price_level_stream/`**: Titan pAMM price level stream — `PriceLevelStreamBuilder` turns the

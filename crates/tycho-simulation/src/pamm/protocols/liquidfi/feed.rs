@@ -6,7 +6,10 @@ use crate::{
     book::{quote_tokens::usd_stablecoins_for_chain, BookFeedConfig, BookSnapshot, ReceivedAt},
     pamm::{
         protocols::liquidfi::{
-            client::LiquidfiClient, models::LiquidfiSupportedChain, source::LiquidfiBookSource,
+            client::LiquidfiClient,
+            models::LiquidfiSupportedChain,
+            source::LiquidfiBookSource,
+            voucher::{DiscountVouchers, VoucherClient, Vouchers},
         },
         read_guard::ReadGuard,
     },
@@ -32,13 +35,25 @@ pub struct LiquidfiFeedBuilder {
     book_config: BookFeedConfig,
     rpc_url: String,
     feed_config: Option<HttpFeedConfig>,
+    vouchers: Option<DiscountVouchers>,
 }
 
 impl LiquidfiFeedBuilder {
     /// The feed runs on [`Self::default_feed_config`] for the configured chain unless
     /// [`Self::feed_config`] says otherwise.
     pub fn new(book_config: BookFeedConfig, rpc_url: String) -> Self {
-        Self { book_config, rpc_url, feed_config: None }
+        Self { book_config, rpc_url, feed_config: None, vouchers: None }
+    }
+
+    /// Quotes with PancakeSwap's discount vouchers. The feed holds one reusable voucher per
+    /// direction, issued to `vouchers.caller`, asks for a new one shortly before it expires, and
+    /// samples that direction's quotes with it, so the states price the discount. Each published
+    /// component carries a direction's voucher in its static attributes, where tycho-execution's
+    /// encoder reads it. A direction the service declines, or whose voucher the entry refuses, is
+    /// quoted at the standard price. Off by default.
+    pub fn with_discount_vouchers(mut self, vouchers: DiscountVouchers) -> Self {
+        self.vouchers = Some(vouchers);
+        self
     }
 
     /// The feed tuning a new builder runs on for `chain`: a poll every second, given two seconds
@@ -79,8 +94,9 @@ impl LiquidfiFeedBuilder {
 
     /// Fails with [`FeedError::InvalidInput`] for a chain LiquidFi is not deployed on, an RPC URL
     /// that is not `http` or `https`, a zero poll interval or request timeout, a withdrawal age
-    /// that is unset, zero or longer than the chain's bound, or a TVL floor that is negative or
-    /// not finite.
+    /// that is unset, zero or longer than the chain's bound, a TVL floor that is negative or not
+    /// finite, or voucher settings with an empty key, a caller that is not an address or a service
+    /// URL that is not `http` or `https`.
     pub fn build(self) -> Result<LiquidfiFeed, FeedError> {
         let chain = LiquidfiSupportedChain::try_from(self.book_config.chain)?;
         let feed_config = self
@@ -94,6 +110,10 @@ impl LiquidfiFeedBuilder {
             )));
         }
         let client = LiquidfiClient::new(&self.rpc_url, chain)?;
+        let vouchers = self
+            .vouchers
+            .map(|config| VoucherClient::new(&config, chain).map(Vouchers::new))
+            .transpose()?;
         let usd_quote_tokens = usd_stablecoins_for_chain(chain.chain()).unwrap_or_default();
         Ok(LiquidfiFeed {
             feed_config,
@@ -104,6 +124,7 @@ impl LiquidfiFeedBuilder {
                 usd_quote_tokens,
                 read_guard: ReadGuard::new("LiquidFi", chain.max_read_lag()),
                 venue: Mutex::default(),
+                vouchers,
             },
         })
     }

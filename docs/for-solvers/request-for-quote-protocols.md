@@ -55,6 +55,8 @@ ElFomoFi needs no credentials. Its feed reads every book from ElFomoFi's helper 
 
 LiquidFi (PancakeSwap's pAMM) needs no credentials. Its feed reads each pair's capacity, cumulative input and vault balances and then quotes 16 sizes per direction through the venue's entry, in two `eth_call`s a second over an RPC node of the chain, which you pass to `LiquidfiFeedBuilder::new`; the node must accept block overrides on `eth_call`, since the quotes are read for the block after the latest. The example takes it from `RPC_URL` and adds the feed when you pass `--liquidfi` on BSC or Base. The feed refuses a read whose block is more than 2 seconds behind your clock and withdraws its books when they go 2 seconds without a refresh. A swap past a pair's `get_limits` reverts; [LiquidFi swaps](execution/encoding/README.md#liquidfi-swaps) covers what to expect at execution.
 
+With an API key from PancakeSwap, `LiquidfiFeedBuilder::with_discount_vouchers` makes the feed quote with LiquidFi's discount vouchers. Pass the key and the router your swaps settle through, which PancakeSwap registers for the key: the feed holds one reusable voucher per direction for that router, renews it before its deadline (about 100 seconds after issue), and quotes that direction with it, so the states price the discount. The component carries the voucher for the encoder. A direction without a voucher trades at the standard price.
+
 Then run the example:
 
 ```rust

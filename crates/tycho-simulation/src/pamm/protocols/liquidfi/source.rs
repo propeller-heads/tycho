@@ -27,11 +27,12 @@ use crate::{
             models::{
                 balanceOfCall, getBlockNumberCall, getCurrentBlockTimestampCall,
                 getPairCumulativesCall, getPairGlobalConfigCall, getSupportedPairsCall,
-                pricingCall, quoteExactInputCall, vaultCall, Call3, LiquidfiSupportedChain,
-                Result3,
+                pricingCall, quoteExactInputCall, vaultCall, Call3, IVoucherQuote,
+                LiquidfiSupportedChain, Result3,
             },
             state::LiquidfiState,
-            PROTOCOL_SYSTEM, PROTOCOL_TYPE,
+            voucher::{Direction, Vouchers},
+            PROTOCOL_SYSTEM, PROTOCOL_TYPE, VOUCHER_ATTRIBUTE_PREFIX,
         },
         read_guard::ReadGuard,
     },
@@ -49,7 +50,7 @@ pub(super) const SAMPLES_PER_DIRECTION: u32 = 16;
 const HEADER_CALLS: usize = 5;
 
 /// The calls the first read makes per pair: capacities, cumulatives, the vault's balance of each
-/// token and a probe quote each way.
+/// token and a probe quote each way. A direction with a voucher adds a probe quoted with it.
 const PAIR_CALLS: usize = 6;
 
 /// Polls one chain's entry and publishes every servable pair as a complete [`BookSnapshot`].
@@ -66,6 +67,8 @@ pub(super) struct LiquidfiBookSource {
     /// every pair in the same batch as the entry itself.
     #[debug(skip)]
     pub(super) venue: Mutex<Venue>,
+    /// The discount vouchers the feed quotes with, when it was built with them.
+    pub(super) vouchers: Option<Vouchers>,
 }
 
 /// The pricing contract and vault the entry delegates to, and the pairs it trades in their
@@ -97,8 +100,11 @@ struct PairRead {
     cumulative: PerDirection<U256>,
     /// The vault's balance of token0 and token1.
     balance: [U256; 2],
-    /// A small quote each way, as `(input, output)`; `None` where the entry refused it.
+    /// A small quote each way, as `(input, output)`, with the direction's voucher where it has
+    /// one; `None` where the entry refused it.
     probe: PerDirection<Option<(U256, U256)>>,
+    /// The `pricingData` each direction is quoted with, where the entry took it on the probe.
+    voucher: PerDirection<Option<Bytes>>,
 }
 
 /// What the first read returned.
@@ -118,6 +124,7 @@ impl HttpSource for LiquidfiBookSource {
     /// twice in a row.
     async fn fetch(&self) -> Result<BookSnapshot<ReceivedAt>, FeedError> {
         self.client.verify_chain().await?;
+        self.refresh_vouchers().await;
         let read = self.read_settled_venue().await?;
         self.read_guard
             .check(read.block_number, read.block_timestamp, SystemTime::now())?;
@@ -145,6 +152,27 @@ impl LiquidfiBookSource {
             ));
         }
         Ok(again)
+    }
+
+    /// Renews the vouchers of every direction of the pairs the last read found, as they near
+    /// their deadline; on the first poll there are none yet.
+    async fn refresh_vouchers(&self) {
+        let Some(vouchers) = &self.vouchers else {
+            return;
+        };
+        let directions: Vec<Direction> = self
+            .served_pairs(&self.known_venue())
+            .iter()
+            .flat_map(|pair| [tokens(pair, 0), tokens(pair, 1)])
+            .collect();
+        vouchers.refresh(&directions).await;
+    }
+
+    /// The voucher `direction` is quoted with, if any.
+    fn voucher(&self, direction: Direction) -> Option<Bytes> {
+        self.vouchers
+            .as_ref()?
+            .usable(direction)
     }
 
     fn known_venue(&self) -> Venue {
@@ -195,25 +223,50 @@ impl LiquidfiBookSource {
             call(entry, pricingCall {}.abi_encode()),
             call(entry, vaultCall {}.abi_encode()),
         ];
-        for pair in &served {
+        let vouchers: Vec<PerDirection<Option<Bytes>>> = served
+            .iter()
+            .map(|pair| [0, 1].map(|direction| self.voucher(tokens(pair, direction))))
+            .collect();
+        for (pair, vouchers) in served.iter().zip(&vouchers) {
             calls.extend(pair_calls(entry, venue, pair));
+            for (direction, voucher) in vouchers.iter().enumerate() {
+                if let Some(data) = voucher {
+                    let probe = probe_amount_of(pair, direction);
+                    calls.push(voucher_quote(entry, pair, direction, probe, data));
+                }
+            }
         }
         let results = self
             .client
             .aggregate(calls, ReadAt::Latest)
             .await?;
-        let (header, per_pair) = results.split_at(HEADER_CALLS);
+        let (header, mut rest) = results.split_at(HEADER_CALLS);
         let (block_number, block_timestamp, found) = decode_header(header)?;
 
         let mut pairs = Vec::with_capacity(served.len());
         let mut rejected = Vec::new();
-        for (pair, results) in served
-            .into_iter()
-            .zip(per_pair.chunks(PAIR_CALLS))
-        {
+        for (pair, vouchers) in served.into_iter().zip(vouchers) {
             let name = format!("{}/{}", pair.token0.symbol, pair.token1.symbol);
-            match decode_pair(pair, results) {
-                Ok(pair) => pairs.push(pair),
+            let count = PAIR_CALLS + vouchers.iter().flatten().count();
+            let Some((results, remaining)) = rest.split_at_checked(count) else {
+                rejected.push(format!("{name}: the batch answered too few calls"));
+                break;
+            };
+            rest = remaining;
+            let (plain, with_voucher) = results.split_at(PAIR_CALLS);
+            let mut with_voucher = with_voucher.iter();
+            let tried =
+                vouchers.map(|voucher| voucher.and_then(|data| Some((data, with_voucher.next()?))));
+            let directions = [tokens(&pair, 0), tokens(&pair, 1)];
+            match decode_pair(pair, plain, tried) {
+                Ok((pair, refused)) => {
+                    for (direction, refused) in directions.into_iter().zip(refused) {
+                        if let (true, Some(vouchers)) = (refused, &self.vouchers) {
+                            vouchers.forget(direction);
+                        }
+                    }
+                    pairs.push(pair);
+                }
                 Err(reason) => rejected.push(format!("{name}: {reason}")),
             }
         }
@@ -241,11 +294,18 @@ impl LiquidfiBookSource {
             for (direction, inputs) in directions.iter().enumerate() {
                 let (from, to) = tokens(&pair.pair, direction);
                 for input in inputs {
-                    calls.push(call(
-                        entry,
-                        quoteExactInputCall { fromToken: from, toToken: to, fromAmount: *input }
+                    calls.push(match &pair.voucher[direction] {
+                        Some(data) => voucher_quote(entry, &pair.pair, direction, *input, data),
+                        None => call(
+                            entry,
+                            quoteExactInputCall {
+                                fromToken: from,
+                                toToken: to,
+                                fromAmount: *input,
+                            }
                             .abi_encode(),
-                    ));
+                        ),
+                    });
                 }
             }
             planned.push(directions);
@@ -289,6 +349,11 @@ impl LiquidfiBookSource {
                     (read.block_number, read.block_timestamp),
                     (pair.pair.token0.clone(), pair.pair.token1.clone()),
                     (ladder(&name, sell_base), ladder(&name, sell_quote)),
+                )
+                .with_vouchers(
+                    pair.voucher
+                        .clone()
+                        .map(|voucher| voucher.is_some()),
                 );
                 (pair, state)
             })
@@ -312,14 +377,23 @@ impl LiquidfiBookSource {
             {
                 continue;
             }
-            books.insert(pair_book(
+            let mut book = pair_book(
                 PROTOCOL_SYSTEM,
                 PROTOCOL_TYPE,
                 self.chain.chain(),
                 id,
                 state.clone(),
                 None,
-            ));
+            );
+            for (direction, voucher) in pair.voucher.iter().enumerate() {
+                if let Some(data) = voucher {
+                    let sold = Bytes::from(tokens(&pair.pair, direction).0.to_vec());
+                    book.component
+                        .static_attributes
+                        .insert(format!("{VOUCHER_ATTRIBUTE_PREFIX}{sold}"), data.clone());
+                }
+            }
+            books.insert(book);
         }
         books
     }
@@ -360,6 +434,33 @@ fn pair_calls(entry: Address, venue: &Venue, pair: &ServedPair) -> [Call3; PAIR_
             .abi_encode(),
         ),
     ]
+}
+
+/// The probe size of `direction` (0 sells token0).
+fn probe_amount_of(pair: &ServedPair, direction: usize) -> U256 {
+    let sold = if direction == 0 { &pair.token0 } else { &pair.token1 };
+    probe_amount(sold.decimals)
+}
+
+/// The entry's quote for selling `amount` in `direction` with a voucher's `pricing_data`.
+fn voucher_quote(
+    entry: Address,
+    pair: &ServedPair,
+    direction: usize,
+    amount: U256,
+    pricing_data: &Bytes,
+) -> Call3 {
+    let (from, to) = tokens(pair, direction);
+    call(
+        entry,
+        IVoucherQuote::quoteExactInputCall {
+            fromToken: from,
+            toToken: to,
+            fromAmount: amount,
+            data: pricing_data.to_vec().into(),
+        }
+        .abi_encode(),
+    )
 }
 
 /// A thousandth of one token: small enough to fit any capacity the venue configures, large
@@ -424,9 +525,15 @@ fn decode_header(header: &[Result3]) -> Result<(u64, u64, Venue), FeedError> {
     Ok((to_u64(block, "block number")?, to_u64(timestamp, "block timestamp")?, venue))
 }
 
-/// One pair from the six results [`pair_calls`] asked for, or why it cannot be read. A refused
-/// probe is not an error: it leaves that direction without samples.
-fn decode_pair(pair: ServedPair, results: &[Result3]) -> Result<PairRead, String> {
+/// One pair from the six results [`pair_calls`] asked for and the voucher probes `tried`, or why
+/// it cannot be read; with, per direction, whether the entry refused its voucher while quoting
+/// without it. A refused probe is not an error: it leaves that direction without samples. A
+/// direction whose voucher the entry refused is quoted without it.
+fn decode_pair(
+    pair: ServedPair,
+    results: &[Result3],
+    tried: PerDirection<Option<(Bytes, &Result3)>>,
+) -> Result<(PairRead, PerDirection<bool>), String> {
     let [config, cumulatives, balance0, balance1, probe0, probe1] = results else {
         return Err(format!("{} results, not {PAIR_CALLS}", results.len()));
     };
@@ -439,18 +546,37 @@ fn decode_pair(pair: ServedPair, results: &[Result3]) -> Result<PairRead, String
         balanceOfCall::abi_decode_returns(&returned(result, "vault balance")?)
             .map_err(|e| format!("vault balance: {e}"))
     };
-    let probes = [
-        (probe_amount(pair.token0.decimals), probe0),
-        (probe_amount(pair.token1.decimals), probe1),
-    ]
-    .map(|(input, result)| decode_quote(result).map(|output| (input, output)));
-    Ok(PairRead {
+    let mut probe = [None, None];
+    let mut voucher = [None, None];
+    let mut refused = [false, false];
+    for (direction, (plain, tried)) in [probe0, probe1]
+        .into_iter()
+        .zip(tried)
+        .enumerate()
+    {
+        let input = probe_amount_of(&pair, direction);
+        let plain = decode_quote(plain);
+        match tried.map(|(data, result)| (data, decode_quote(result))) {
+            Some((data, Some(output))) => {
+                probe[direction] = Some((input, output));
+                voucher[direction] = Some(data);
+            }
+            Some((_, None)) => {
+                refused[direction] = plain.is_some();
+                probe[direction] = plain.map(|output| (input, output));
+            }
+            None => probe[direction] = plain.map(|output| (input, output)),
+        }
+    }
+    let read = PairRead {
         max_input: [config.maxInput0, config.maxInput1],
         cumulative: [cumulatives.input0Cumulative, cumulatives.input1Cumulative],
         balance: [balance(balance0)?, balance(balance1)?],
-        probe: probes,
+        probe,
+        voucher,
         pair,
-    })
+    };
+    Ok((read, refused))
 }
 
 /// A quote's output, `None` where the entry refused or the answer does not decode.
@@ -591,9 +717,10 @@ mod tests {
     use crate::pamm::protocols::liquidfi::{
         feed::LiquidfiFeedBuilder,
         test_support::{
-            bsc_book_config, bytes, now_secs, usdc, usdt, wbnb, FakeCall, FakeNodeHandle,
-            FakeVenue, ONE, USDC, USDT, WBNB,
+            bsc_book_config, bytes, now_secs, usdc, usdt, voucher_service, wbnb, FakeCall,
+            FakeNodeHandle, FakeVenue, ONE, ONE_BP, ROUTER, USDC, USDT, WBNB,
         },
+        DiscountVouchers,
     };
 
     fn source(url: String, config: BookFeedConfig) -> LiquidfiBookSource {
@@ -868,6 +995,114 @@ mod tests {
         assert!(!format!("{:?}", source(url, bsc_book_config(0.0))).contains("secret-api-key"));
     }
 
+    /// A feed with vouchers quotes every direction with its voucher from the second poll on (the
+    /// first finds the pairs): its states pay the discounted quote, charge the voucher's gas, and
+    /// carry the voucher for the encoder.
+    #[tokio::test]
+    async fn a_vouchered_direction_pays_the_discounted_quote() {
+        let node = FakeVenue::bsc().spawn().await;
+        let service = voucher_service(100, vec![USDC]).await;
+        let source = vouchered_source(node.server.url(), service.url());
+
+        source.fetch().await.unwrap();
+        let snapshot = source.fetch().await.unwrap();
+
+        let book = &snapshot.books[&id(USDT, WBNB)];
+        let state = state(&snapshot, WBNB);
+        let sold = BigUint::from(ONE);
+        let paid = state
+            .get_amount_out(sold.clone(), &wbnb(), &usdt())
+            .unwrap();
+        let venue = node.venue.lock().unwrap().clone();
+        let discounted = venue
+            .quote_with(WBNB, USDT, U256::from(ONE), ONE_BP)
+            .unwrap();
+        assert!(paid.amount <= u256_to_biguint(discounted));
+        assert!(paid.amount > venue_quote(&node, &sold, WBNB, USDT));
+        assert_eq!(paid.gas, BigUint::from(210_000u32));
+        for sold in [WBNB, USDT] {
+            let key = format!("{VOUCHER_ATTRIBUTE_PREFIX}{}", bytes(sold));
+            assert!(
+                book.component
+                    .static_attributes
+                    .contains_key(&key),
+                "{key}"
+            );
+        }
+        assert_eq!(service.request_count(), 1);
+    }
+
+    /// A direction the service declined is quoted at the standard price and carries no voucher.
+    #[tokio::test]
+    async fn a_declined_direction_is_quoted_without_a_voucher() {
+        let node = FakeVenue::bsc().spawn().await;
+        let service = voucher_service(100, vec![USDC]).await;
+        let source = vouchered_source(node.server.url(), service.url());
+
+        source.fetch().await.unwrap();
+        let snapshot = source.fetch().await.unwrap();
+
+        let book = &snapshot.books[&id(USDT, USDC)];
+        let key = format!("{VOUCHER_ATTRIBUTE_PREFIX}{}", bytes(USDC));
+        assert!(!book
+            .component
+            .static_attributes
+            .contains_key(&key));
+        let state = state(&snapshot, USDC);
+        let sold = BigUint::from(100 * ONE);
+        let paid = state
+            .get_amount_out(sold.clone(), &usdc(), &usdt())
+            .unwrap();
+        assert!(paid.amount <= venue_quote(&node, &sold, USDC, USDT));
+        assert_eq!(paid.gas, BigUint::from(187_000u32));
+    }
+
+    /// When the entry refuses the vouchers (revoked), every direction is quoted at the standard
+    /// price, no component carries one, and they are not used again.
+    #[tokio::test]
+    async fn refused_vouchers_fall_back_to_the_standard_price() {
+        let mut venue = FakeVenue::bsc();
+        venue.refuses_vouchers = true;
+        let node = venue.spawn().await;
+        let service = voucher_service(100, vec![]).await;
+        let source = vouchered_source(node.server.url(), service.url());
+
+        source.fetch().await.unwrap();
+        let snapshot = source.fetch().await.unwrap();
+
+        for book in snapshot.books.values() {
+            assert!(
+                !book
+                    .component
+                    .static_attributes
+                    .keys()
+                    .any(|key| key.starts_with(VOUCHER_ATTRIBUTE_PREFIX)),
+                "{}",
+                book.component.id
+            );
+        }
+        let state = state(&snapshot, WBNB);
+        let sold = BigUint::from(ONE);
+        let paid = state
+            .get_amount_out(sold.clone(), &wbnb(), &usdt())
+            .unwrap();
+        assert!(paid.amount <= venue_quote(&node, &sold, WBNB, USDT));
+        let vouchers = source.vouchers.as_ref().unwrap();
+        assert!(vouchers.usable((WBNB, USDT)).is_none());
+    }
+
+    fn vouchered_source(rpc_url: String, service_url: String) -> LiquidfiBookSource {
+        LiquidfiFeedBuilder::new(bsc_book_config(0.0), rpc_url)
+            .with_discount_vouchers(DiscountVouchers {
+                api_key: "key".to_string(),
+                caller: bytes(ROUTER),
+                base_url: Some(service_url),
+            })
+            .build()
+            .unwrap()
+            .source
+    }
+
     fn pair_read(probe: Option<(u128, u128)>, capacity: u128, balance_out: u128) -> PairRead {
         PairRead {
             pair: ServedPair { id: U256::from(1u8), token0: usdt(), token1: wbnb() },
@@ -875,6 +1110,7 @@ mod tests {
             cumulative: [U256::ZERO, U256::ZERO],
             balance: [U256::ZERO, U256::from(balance_out)],
             probe: [probe.map(|(input, output)| (U256::from(input), U256::from(output))), None],
+            voucher: [None, None],
         }
     }
 

@@ -53,6 +53,9 @@ pub struct LiquidfiState {
     quote: Token,
     sell_base: Ladder,
     sell_quote: Ladder,
+    /// Whether each direction, `[sell base, sell quote]`, was sampled with a discount voucher,
+    /// which a swap then carries at a higher gas cost.
+    vouchered: [bool; 2],
     fill: Option<Fill>,
 }
 
@@ -72,8 +75,15 @@ impl LiquidfiState {
             quote,
             sell_base,
             sell_quote,
+            vouchered: [false, false],
             fill: None,
         }
+    }
+
+    /// Marks the directions, `[sell base, sell quote]`, whose samples a discount voucher priced.
+    pub(crate) fn with_vouchers(mut self, vouchered: [bool; 2]) -> Self {
+        self.vouchered = vouchered;
+        self
     }
 
     /// The block the feed read; the samples price a swap in the block after it.
@@ -229,7 +239,15 @@ impl ProtocolSim for LiquidfiState {
         }
         // A continuation costs no gas of its own when the caller merges it into the swap that
         // opened the fill, as the struct doc asks; the state cannot tell whether it does.
-        let gas = if self.fill.is_none() { self.chain.swap_gas() } else { 0 };
+        let vouchered = match direction {
+            SwapDirection::BaseToQuote => self.vouchered[0],
+            SwapDirection::QuoteToBase => self.vouchered[1],
+        };
+        let gas = match (self.fill.is_none(), vouchered) {
+            (false, _) => 0,
+            (true, false) => self.chain.swap_gas(),
+            (true, true) => self.chain.voucher_swap_gas(),
+        };
         let mut new_state = self.clone();
         new_state.fill = Some(Fill { direction, input: total_in, output: total_out });
         Ok(GetAmountOutResult { amount, gas: BigUint::from(gas), new_state: Box::new(new_state) })
@@ -312,6 +330,18 @@ mod tests {
     }
 
     /// Between two samples the output is interpolated: 1.5 WBNB buys 600 + 297.5 USDT.
+    /// A direction sampled with a voucher charges the swap the voucher's check too.
+    #[test]
+    fn a_vouchered_direction_charges_the_vouchers_gas() {
+        let state = usdt_wbnb_state().with_vouchers([false, true]);
+
+        assert_eq!(sell_wbnb(&state, ONE).unwrap().gas, BigUint::from(210_000u32));
+        let buy = state
+            .get_amount_out(big(600 * ONE), &usdt(), &wbnb())
+            .unwrap();
+        assert_eq!(buy.gas, BigUint::from(BSC_GAS));
+    }
+
     #[test]
     fn a_swap_between_samples_is_interpolated() {
         let result = sell_wbnb(&usdt_wbnb_state(), 3 * ONE / 2).unwrap();

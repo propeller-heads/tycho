@@ -25,8 +25,8 @@ use crate::{
             models::{
                 aggregate3Call, balanceOfCall, getBlockNumberCall, getCurrentBlockTimestampCall,
                 getPairCumulativesCall, getPairGlobalConfigCall, getSupportedPairsCall,
-                pricingCall, quoteExactInputCall, vaultCall, LiquidfiSupportedChain, Result3,
-                TokenPair,
+                pricingCall, quoteExactInputCall, vaultCall, DiscountVoucher, IVoucherQuote,
+                LiquidfiSupportedChain, Result3, TokenPair,
             },
             state::LiquidfiState,
         },
@@ -39,6 +39,31 @@ pub(super) const WBNB: Address = address!("bb4cdb9cbd36b01bd1cbaebf2de08d9173bc0
 pub(super) const USDC: Address = address!("8ac76a51cc950d9822d68b83fe1ad97b32cd580d");
 pub(super) const PRICING: Address = address!("19f45175e813338fc79e972601a0cec7182bddc8");
 pub(super) const VAULT: Address = address!("8d6fcf96253cd9c828b7c5d37ebcc1e1f0d7aa5e");
+/// The TychoRouter on BSC, the caller the tests' vouchers are issued to.
+pub(super) const ROUTER: Address = address!("ee7ece626064bda1c6afdb8a281afe44eabd3242");
+/// A discount of 1 bp in the venue's unit (2000 per bp), which the fake venue takes off its spread
+/// as 100 ppm.
+pub(super) const ONE_BP: u64 = 2_000;
+
+/// A reusable voucher's `pricingData` for `caller` selling `from` for `to`, with a placeholder
+/// signature: the fake venue, like the feed, checks only the voucher's terms.
+pub(super) fn pricing_data(
+    caller: Address,
+    (from, to): (Address, Address),
+    discount: u64,
+    deadline: u64,
+) -> Bytes {
+    let voucher = DiscountVoucher {
+        caller,
+        origin: Address::ZERO,
+        fromToken: from,
+        toToken: to,
+        discountMillibps: U256::from(discount),
+        nonce: U256::ZERO,
+        deadline: U256::from(deadline),
+    };
+    Bytes::from((voucher, alloy::primitives::Bytes::from(vec![7u8; 65])).abi_encode_params())
+}
 
 /// One whole token of 18 decimals.
 pub(super) const ONE: u128 = 1_000_000_000_000_000_000;
@@ -136,6 +161,8 @@ pub(super) struct FakeVenue {
     pub balances: HashMap<Address, u128>,
     /// Every quote reverts, as for an expired price.
     pub stale: bool,
+    /// Every quote with a voucher reverts, as for a revoked one.
+    pub refuses_vouchers: bool,
 }
 
 /// One `eth_call` the fake node answered: the block it named, and the block number it was told
@@ -179,6 +206,7 @@ impl FakeVenue {
             ],
             balances: HashMap::from([(USDT, 30_000 * ONE), (WBNB, 50 * ONE), (USDC, 20_000 * ONE)]),
             stale: false,
+            refuses_vouchers: false,
         }
     }
 
@@ -186,6 +214,18 @@ impl FakeVenue {
     /// unknown pair, a stale price, an input past the pair's capacity or an output past the
     /// vault's balance.
     pub(super) fn quote(&self, from: Address, to: Address, amount: U256) -> Option<U256> {
+        self.quote_with(from, to, amount, 0)
+    }
+
+    /// [`Self::quote`] with a voucher of `discount`, which narrows the spread by `discount / 20`
+    /// ppm, down to nothing.
+    pub(super) fn quote_with(
+        &self,
+        from: Address,
+        to: Address,
+        amount: U256,
+        discount: u64,
+    ) -> Option<U256> {
         if self.stale || amount.is_zero() {
             return None;
         }
@@ -208,6 +248,7 @@ impl FakeVenue {
         let used = U256::from(pair.cumulative[direction]) + amount;
         let spread =
             U256::from(pair.base_spread) + U256::from(pair.growth) * used * used / (max * max);
+        let spread = spread.saturating_sub(U256::from(discount / 20));
         let gross = amount * U256::from(num) / U256::from(den);
         let output = gross * (million - spread) / million;
         let balance = U256::from(
@@ -244,6 +285,22 @@ impl FakeVenue {
             (t, quoteExactInputCall::SELECTOR) if t == entry => {
                 let call = quoteExactInputCall::abi_decode(data).ok()?;
                 let output = self.quote(call.fromToken, call.toToken, call.fromAmount)?;
+                Some(output.abi_encode())
+            }
+            (t, IVoucherQuote::quoteExactInputCall::SELECTOR) if t == entry => {
+                let call = IVoucherQuote::quoteExactInputCall::abi_decode(data).ok()?;
+                let (voucher, _signature) =
+                    <(DiscountVoucher, alloy::primitives::Bytes)>::abi_decode_params(&call.data)
+                        .ok()?;
+                let for_this_swap = voucher.fromToken == call.fromToken &&
+                    voucher.toToken == call.toToken &&
+                    voucher.deadline >= U256::from(self.timestamp);
+                if self.refuses_vouchers || !for_this_swap {
+                    return None;
+                }
+                let discount = u64::try_from(voucher.discountMillibps).ok()?;
+                let output =
+                    self.quote_with(call.fromToken, call.toToken, call.fromAmount, discount)?;
                 Some(output.abi_encode())
             }
             (t, getPairGlobalConfigCall::SELECTOR) if t == self.pricing => {
@@ -341,4 +398,39 @@ impl FakeVenue {
         .await;
         FakeNodeHandle { server, venue, calls, chain_id_calls }
     }
+}
+
+/// A voucher service that issues a voucher for `ROUTER`, lasting `lifetime` seconds, for every hop
+/// it is asked about except those selling a token in `declines`.
+pub(super) async fn voucher_service(lifetime: u64, declines: Vec<Address>) -> MockHttpServer {
+    spawn_http_server(move |request| {
+        let body: serde_json::Value = serde_json::from_str(&request.body).unwrap();
+        assert_eq!(body["caller"], body["recipient"], "the router receives the swap's output");
+        let hops: Vec<_> = body["hops"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|hop| {
+                let token = |name: &str| {
+                    hop[name]
+                        .as_str()
+                        .unwrap()
+                        .parse::<Address>()
+                        .unwrap()
+                };
+                let (from, to) = (token("fromToken"), token("toToken"));
+                if declines.contains(&from) {
+                    return serde_json::json!({ "entry": hop["entry"], "declined": "no_grant" });
+                }
+                let data = pricing_data(ROUTER, (from, to), ONE_BP, now_secs() + lifetime);
+                serde_json::json!({
+                    "entry": hop["entry"],
+                    "voucher": { "grantId": 1, "pricingData": data, "digest": "0x00" }
+                })
+            })
+            .collect();
+        let answer = serde_json::json!({ "chainId": 56, "signer": "0x00", "hops": hops });
+        Some(("200 OK", answer.to_string()))
+    })
+    .await
 }

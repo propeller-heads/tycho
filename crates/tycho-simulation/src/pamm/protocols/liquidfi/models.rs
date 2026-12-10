@@ -53,6 +53,29 @@ sol! {
         external view returns (uint256 input0Cumulative, uint256 input1Cumulative);
 
     function balanceOf(address account) external view returns (uint256 balance);
+
+    /// A discount voucher, the first half of the voucher service's `pricingData`; the
+    /// signature follows it.
+    #[derive(Debug)]
+    struct DiscountVoucher {
+        address caller;
+        address origin;
+        address fromToken;
+        address toToken;
+        uint256 discountMillibps;
+        uint256 nonce;
+        uint256 deadline;
+    }
+
+    /// The entry's quote with a voucher's `pricingData` as `data`.
+    interface IVoucherQuote {
+        function quoteExactInput(
+            address fromToken,
+            address toToken,
+            uint256 fromAmount,
+            bytes data
+        ) external view returns (uint256 toAmount);
+    }
 }
 
 /// A chain LiquidFi is deployed on, with the contracts the feed reads and its tuning there.
@@ -143,6 +166,17 @@ impl LiquidfiSupportedChain {
         match self {
             LiquidfiSupportedChain::Bsc => 187_000,
             LiquidfiSupportedChain::Base => 189_000,
+        }
+    }
+
+    /// [`Self::swap_gas`] for a swap carrying a discount voucher, which the venue checks against
+    /// its signers: about 23k more. Measured the same way (`testVoucherGas*`, vouchers signed by a
+    /// signer the test registers): on BSC up to 209,620 (buying USDC with USDT) and on Base up to
+    /// 212,190 (selling WETH), rounded up.
+    pub(super) fn voucher_swap_gas(self) -> u64 {
+        match self {
+            LiquidfiSupportedChain::Bsc => 210_000,
+            LiquidfiSupportedChain::Base => 213_000,
         }
     }
 }

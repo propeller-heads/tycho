@@ -51,10 +51,22 @@
 //! - A fill moves the rest of the same direction's curve, which a continued quote on the returned
 //!   state includes. How the opposite direction moves after a fill is not sampled, so a state that
 //!   has filled one way refuses the other.
-//! - The feed quotes with no caller and no discount voucher. The entry's pricing takes the caller
-//!   only to check a voucher, so the quotes hold for the TychoRouter, whose swaps carry none.
-//! - The gas a swap reports (`models::LiquidfiSupportedChain::swap_gas`) is a measured constant;
-//!   the estimate only ranks routes, and the transaction's gas limit comes from the node.
+//! - The feed quotes with no caller. The entry's pricing takes the caller only to check a discount
+//!   voucher, so the quotes hold for any router.
+//! - With discount vouchers (`feed::LiquidfiFeedBuilder::with_discount_vouchers`) the feed holds
+//!   one reusable voucher per direction, issued to the router the routes settle through, and asks
+//!   for a new one when less than 45 s of its roughly 100 s remain; the request names that router
+//!   as the recipient too. It quotes a direction with its voucher while 30 s or more remain, so the
+//!   samples include the discount, and publishes the voucher in the component's static attributes
+//!   (`voucher:<sold token>`) for the encoder. A direction the service declines, or whose voucher
+//!   the entry refuses on the probe (revoked), is quoted at the standard price and asked again a
+//!   minute later; a failed request is retried after 15 s. A voucher the entry refuses at execution
+//!   reverts the whole swap, and a route encoded with a voucher another router would call fails the
+//!   same way, so the encoder sends one only from the router it was issued to and with 15 s or more
+//!   left.
+//! - The gas a swap reports (`models::LiquidfiSupportedChain::swap_gas`, or `voucher_swap_gas` for
+//!   a direction quoted with a voucher) is a measured constant; the estimate only ranks routes, and
+//!   the transaction's gas limit comes from the node.
 
 mod client;
 pub mod feed;
@@ -63,14 +75,20 @@ mod source;
 pub mod state;
 #[cfg(test)]
 mod test_support;
+mod voucher;
 
 pub use models::LiquidfiSupportedChain;
+pub use voucher::{DiscountVouchers, DEFAULT_VOUCHER_URL};
 
 /// Protocol system stamped on every component this integration emits.
 pub const PROTOCOL_SYSTEM: &str = "pamm:liquidfi";
 
 /// Component type stamped on every pair this integration emits.
 pub(crate) const PROTOCOL_TYPE: &str = "liquidfi_pair";
+
+/// Prefix of the static attribute holding the `pricingData` of the voucher a direction was quoted
+/// with; the sold token's address follows, as `0x`-prefixed lowercase hex.
+pub(crate) const VOUCHER_ATTRIBUTE_PREFIX: &str = "voucher:";
 
 #[cfg(test)]
 mod tests {
@@ -87,6 +105,15 @@ mod tests {
     #[test]
     fn the_protocol_system_is_the_key_the_encoder_registry_expects() {
         assert_eq!(PROTOCOL_SYSTEM, tycho_execution::encoding::evm::LIQUIDFI_PROTOCOL_SYSTEM);
+    }
+
+    /// The encoder reads a direction's voucher under its own copy of this prefix.
+    #[test]
+    fn the_voucher_attribute_is_the_one_the_encoder_reads() {
+        assert_eq!(
+            VOUCHER_ATTRIBUTE_PREFIX,
+            tycho_execution::encoding::evm::LIQUIDFI_VOUCHER_ATTRIBUTE_PREFIX
+        );
     }
 
     /// A component this integration emits encodes through the default registry as its two
