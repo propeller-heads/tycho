@@ -80,10 +80,13 @@ struct TokenPrices {
 }
 
 impl ProtocolMemoryCache {
+    /// `instances` maps each protocol to its active instance at startup: the instance whose
+    /// components `add_instance_components` adds.
     pub fn new(
         chain: Chain,
         max_price_age: chrono::Duration,
         gateway: Arc<dyn ProtocolGateway + Send + Sync>,
+        instances: HashMap<String, InstanceId>,
     ) -> Self {
         Self {
             chain,
@@ -91,16 +94,10 @@ impl ProtocolMemoryCache {
             gateway,
             tokens: Arc::new(RwLock::new(HashMap::new())),
             components: Arc::new(RwLock::new(HashMap::new())),
-            instances: HashMap::new(),
+            instances,
             token_prices: Arc::new(RwLock::new(TokenPrices::default())),
             price_refresh: Arc::new(Mutex::new(())),
         }
-    }
-
-    /// Sets the instance of each protocol's components: its active instance at startup.
-    pub fn with_instances(mut self, instances: HashMap<String, InstanceId>) -> Self {
-        self.instances = instances;
-        self
     }
 
     #[instrument(skip_all)]

@@ -755,10 +755,18 @@ async fn build_all_extractors(
     // (several GB on large chains), so populating one per extractor multiplies both memory
     // and the bulk database read by the number of extractors.
     info!("Building protocol cache");
+    // Reads the active pointers: activation must run before this line, or the map misses the
+    // instances it activates.
+    let instances = cached_gw
+        .active_protocols()
+        .await?
+        .into_iter()
+        .collect();
     let protocol_cache = ProtocolMemoryCache::new(
         chain,
         chrono::Duration::seconds(900),
         Arc::new(cached_gw.clone()),
+        instances,
     );
     protocol_cache.populate().await?;
 
