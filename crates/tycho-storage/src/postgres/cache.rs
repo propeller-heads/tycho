@@ -41,7 +41,10 @@ use tycho_common::{
 };
 
 use super::{
-    instance::{ensure_instance, gateway::PostgresGatewayNew, origins::BatchOrigins},
+    instance::{
+        active::active_protocols, ensure_instance, gateway::PostgresGatewayNew,
+        origins::BatchOrigins,
+    },
     is_transaction_conflict,
     pool::{self, EXTRACTION_POOL},
     InstanceId, PostgresError,
@@ -844,6 +847,13 @@ impl CachedGateway {
     ) -> Result<(InstanceId, bool), StorageError> {
         let mut conn = pool::checkout(&self.pool, self.pool_label).await?;
         ensure_instance(protocol_system, label, &mut conn).await
+    }
+
+    /// Runs `instance::active::active_protocols` on a connection from this gateway's pool: each
+    /// protocol system that has an active instance, with that instance.
+    pub async fn active_protocols(&self) -> Result<Vec<(String, InstanceId)>, StorageError> {
+        let mut conn = pool::checkout(&self.pool, self.pool_label).await?;
+        active_protocols(&mut conn).await
     }
 
     /// Creates a gateway that shares this one's write channel and state caches but takes its
@@ -2384,6 +2394,38 @@ mod test_serial_db {
             handle.abort();
 
             assert_eq!(cached_gw.new_instance().instance, Some(instance));
+        })
+        .await;
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_active_protocols_reads_the_pointers() {
+        run_against_db(|connection_pool| async move {
+            let (cached_gw, instance, handle) = setup_instance_gateway(&connection_pool).await;
+            handle.abort();
+            let mut connection = connection_pool
+                .get()
+                .await
+                .expect("Failed to get a connection from the pool");
+            let system: i64 = schema::protocol_system::table
+                .filter(schema::protocol_system::name.eq("vm:test"))
+                .select(schema::protocol_system::id)
+                .get_result(&mut connection)
+                .await
+                .expect("the protocol system is stored");
+
+            let before = cached_gw
+                .active_protocols()
+                .await
+                .expect("reading the pointers failed");
+            db_fixtures::set_active_instance(&mut connection, system, Some(instance)).await;
+            let after = cached_gw
+                .active_protocols()
+                .await
+                .expect("reading the pointers failed");
+
+            assert_eq!(before, Vec::new());
+            assert_eq!(after, vec![("vm:test".to_string(), instance)]);
         })
         .await;
     }

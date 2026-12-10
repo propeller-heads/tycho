@@ -46,7 +46,8 @@ pub trait ProtocolDataCache: Send + Sync {
     ) -> Result<(), StorageError>;
 
     /// Adds the components whose protocol has `instance` as its unit. Other components are
-    /// skipped.
+    /// skipped. Fails with `Unexpected`, and adds nothing, when the protocol of a component has
+    /// no instance in the cache.
     async fn add_instance_components<T: IntoIterator<Item = ProtocolComponent> + Send + Sync>(
         &self,
         instance: InstanceId,
@@ -80,10 +81,13 @@ struct TokenPrices {
 }
 
 impl ProtocolMemoryCache {
+    /// `instances` maps each protocol to its active instance at startup: the instance whose
+    /// components `add_instance_components` adds.
     pub fn new(
         chain: Chain,
         max_price_age: chrono::Duration,
         gateway: Arc<dyn ProtocolGateway + Send + Sync>,
+        instances: HashMap<String, InstanceId>,
     ) -> Self {
         Self {
             chain,
@@ -91,16 +95,10 @@ impl ProtocolMemoryCache {
             gateway,
             tokens: Arc::new(RwLock::new(HashMap::new())),
             components: Arc::new(RwLock::new(HashMap::new())),
-            instances: HashMap::new(),
+            instances,
             token_prices: Arc::new(RwLock::new(TokenPrices::default())),
             price_refresh: Arc::new(Mutex::new(())),
         }
-    }
-
-    /// Sets the instance of each protocol's components: its active instance at startup.
-    pub fn with_instances(mut self, instances: HashMap<String, InstanceId>) -> Self {
-        self.instances = instances;
-        self
     }
 
     #[instrument(skip_all)]
@@ -378,6 +376,19 @@ impl ProtocolDataCache for ProtocolMemoryCache {
         instance: InstanceId,
         components: T,
     ) -> Result<(), StorageError> {
+        let components = components
+            .into_iter()
+            .collect::<Vec<_>>();
+        if let Some(pc) = components.iter().find(|pc| {
+            !self
+                .instances
+                .contains_key(&pc.protocol_system)
+        }) {
+            return Err(StorageError::Unexpected(format!(
+                "protocol {} has no instance in the protocol cache",
+                pc.protocol_system
+            )));
+        }
         let mut guard = self.components.write().await;
         let mut n_skipped = 0;
         components.into_iter().for_each(|pc| {
@@ -419,7 +430,8 @@ mod tests {
             .times(1)
             .return_once(move |_| Box::pin(async move { Ok(token_prices.clone()) }));
 
-        let cache = ProtocolMemoryCache::new(chain, max_price_age, Arc::new(gateway));
+        let cache =
+            ProtocolMemoryCache::new(chain, max_price_age, Arc::new(gateway), HashMap::new());
 
         let addresses = &[Bytes::from("0x01"), Bytes::from("0x02")];
         let prices = cache
@@ -436,6 +448,7 @@ mod tests {
             Chain::Ethereum,
             Duration::seconds(60),
             Arc::new(MockGateway::new()),
+            HashMap::new(),
         );
         let wait = std::time::Duration::from_millis(100);
 
@@ -476,7 +489,12 @@ mod tests {
                     Ok(HashMap::from([(Bytes::from("0x01"), 10.0)]))
                 })
             });
-        let cache = ProtocolMemoryCache::new(chain, Duration::seconds(60), Arc::new(gateway));
+        let cache = ProtocolMemoryCache::new(
+            chain,
+            Duration::seconds(60),
+            Arc::new(gateway),
+            HashMap::new(),
+        );
         {
             let mut token_prices = cache.token_prices.write().await;
             token_prices.prices = prices();
@@ -524,6 +542,7 @@ mod tests {
             Chain::Ethereum,
             Duration::seconds(60),
             Arc::new(MockGateway::new()),
+            HashMap::new(),
         );
         let mut other_system = components()[0].clone();
         other_system.protocol_system = "sys2".to_string();
@@ -562,7 +581,8 @@ mod tests {
             .return_once(|_, _, _, _, _| {
                 Box::pin(async move { Ok(WithTotal { entity: ret_tokens, total: Some(2) }) })
             });
-        let cache = ProtocolMemoryCache::new(chain, max_price_age, Arc::new(gateway));
+        let cache =
+            ProtocolMemoryCache::new(chain, max_price_age, Arc::new(gateway), HashMap::new());
 
         let addresses = tokens
             .iter()
@@ -647,8 +667,8 @@ mod tests {
             Chain::Ethereum,
             Duration::seconds(60),
             Arc::new(MockGateway::new()),
-        )
-        .with_instances(HashMap::from([("vm:curve".to_string(), InstanceId(1))]));
+            HashMap::from([("vm:curve".to_string(), InstanceId(1))]),
+        );
 
         cache
             .add_instance_components(InstanceId(1), [component_of("a", "vm:curve")])
@@ -665,18 +685,51 @@ mod tests {
             Chain::Ethereum,
             Duration::seconds(60),
             Arc::new(MockGateway::new()),
-        )
-        .with_instances(HashMap::from([("vm:curve".to_string(), InstanceId(1))]));
+            HashMap::from([("vm:curve".to_string(), InstanceId(1))]),
+        );
 
         cache
             .add_instance_components(InstanceId(2), [component_of("a", "vm:curve")])
             .await
             .unwrap();
-        cache
-            .add_instance_components(InstanceId(1), [component_of("b", "uniswap_v4")])
-            .await
-            .unwrap();
 
+        assert!(cache.components.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_add_instance_components_fails_for_a_protocol_without_an_instance() {
+        let cache = ProtocolMemoryCache::new(
+            Chain::Ethereum,
+            Duration::seconds(60),
+            Arc::new(MockGateway::new()),
+            HashMap::from([("vm:curve".to_string(), InstanceId(1))]),
+        );
+
+        let res = cache
+            .add_instance_components(
+                InstanceId(1),
+                [component_of("a", "vm:curve"), component_of("b", "uniswap_v4")],
+            )
+            .await;
+
+        assert!(matches!(res, Err(StorageError::Unexpected(_))), "{res:?}");
+        assert!(cache.components.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_add_instance_components_fails_with_an_empty_map() {
+        let cache = ProtocolMemoryCache::new(
+            Chain::Ethereum,
+            Duration::seconds(60),
+            Arc::new(MockGateway::new()),
+            HashMap::new(),
+        );
+
+        let res = cache
+            .add_instance_components(InstanceId(1), [component_of("a", "vm:curve")])
+            .await;
+
+        assert!(matches!(res, Err(StorageError::Unexpected(_))), "{res:?}");
         assert!(cache.components.read().await.is_empty());
     }
 
@@ -694,7 +747,8 @@ mod tests {
                 Box::pin(async { Ok(WithTotal { entity: ret_components, total: Some(10) }) })
             });
 
-        let cache = ProtocolMemoryCache::new(chain, max_price_age, Arc::new(gateway));
+        let cache =
+            ProtocolMemoryCache::new(chain, max_price_age, Arc::new(gateway), HashMap::new());
         let component_ids = components
             .iter()
             .map(|c| c.id.clone())
@@ -741,7 +795,8 @@ mod tests {
                 .or_default()
                 .insert(pc.id.clone(), pc);
         });
-        let cache = ProtocolMemoryCache::new(chain, max_price_age, Arc::new(gateway));
+        let cache =
+            ProtocolMemoryCache::new(chain, max_price_age, Arc::new(gateway), HashMap::new());
 
         cache.populate().await.unwrap();
 
