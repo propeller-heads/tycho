@@ -4,7 +4,10 @@
 //! be very simple and ideally not contain any business logic.
 //!
 //! Structs in here implement utoipa traits so they can be used to derive an OpenAPI schema.
-#![allow(deprecated)]
+#![expect(
+    deprecated,
+    reason = "DTOs that are deprecated for consumers are still defined and used within this module"
+)]
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fmt,
@@ -23,8 +26,8 @@ use uuid::Uuid;
 
 use crate::{
     models::{
-        self, chain_config::ChainConfigError, Address, Balance, Code, ComponentId, StoreKey,
-        StoreVal,
+        self, chain_config::ChainConfigError, protocol::PauseEvent, Address, Balance, Code,
+        ComponentId, StoreKey, StoreVal,
     },
     serde_primitives::{
         hex_bytes, hex_bytes_option, hex_hashmap_key, hex_hashmap_key_value, hex_hashmap_value,
@@ -48,6 +51,7 @@ pub enum Chain {
     Plasma,
     Robinhood,
     Arc,
+    Elysium,
     #[schema(value_type = String)]
     Custom(ArrayString<32>),
 }
@@ -117,6 +121,7 @@ impl From<models::Chain> for Chain {
             models::Chain::Plasma => Chain::Plasma,
             models::Chain::Robinhood => Chain::Robinhood,
             models::Chain::Arc => Chain::Arc,
+            models::Chain::Elysium => Chain::Elysium,
             models::Chain::Custom(id) => Chain::Custom(
                 ArrayString::from(id.as_str())
                     .expect("custom chain name is already within 32 bytes"),
@@ -262,7 +267,10 @@ pub enum Response {
 }
 
 /// A message sent from the server to the client
-#[allow(clippy::large_enum_variant)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "public API; boxing the large variant is a breaking change"
+)]
 #[derive(Serialize, Deserialize, Debug, Display, Clone)]
 #[serde(untagged)]
 pub enum WebSocketMessage {
@@ -354,10 +362,19 @@ pub struct BlockAggregatedChanges {
     /// The index of the partial block. None if it's a full block.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub partial_block_index: Option<u32>,
+    /// Components paused in this block. Clients should stop tracking them.
+    #[serde(default)]
+    pub paused_components: HashSet<ComponentId>,
+    /// Components unpaused in this block. Clients may track them again.
+    #[serde(default)]
+    pub unpaused_components: HashSet<ComponentId>,
 }
 
 impl BlockAggregatedChanges {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public API; grouping the arguments into a params struct or builder is a breaking change"
+    )]
     pub fn new(
         extractor: &str,
         chain: Chain,
@@ -391,6 +408,8 @@ impl BlockAggregatedChanges {
             component_tvl: HashMap::new(),
             dci_update,
             partial_block_index: None,
+            paused_components: HashSet::new(),
+            unpaused_components: HashSet::new(),
         }
     }
 
@@ -445,6 +464,13 @@ impl BlockAggregatedChanges {
             .extend(other.new_protocol_components);
         self.deleted_protocol_components
             .extend(other.deleted_protocol_components);
+        for id in other.paused_components {
+            PauseEvent::Pause(id).apply(&mut self.paused_components, &mut self.unpaused_components);
+        }
+        for id in other.unpaused_components {
+            PauseEvent::Unpause(id)
+                .apply(&mut self.paused_components, &mut self.unpaused_components);
+        }
         self.revert = other.revert;
         self.block = other.block;
 
@@ -496,6 +522,8 @@ impl BlockAggregatedChanges {
             component_tvl: self.component_tvl.clone(),
             dci_update: self.dci_update.clone(),
             partial_block_index: self.partial_block_index,
+            paused_components: self.paused_components.clone(),
+            unpaused_components: self.unpaused_components.clone(),
         }
     }
 
@@ -598,6 +626,8 @@ impl From<models::blockchain::BlockAggregatedChanges> for BlockAggregatedChanges
                 .collect(),
             component_tvl: value.component_tvl,
             partial_block_index: value.partial_block_index,
+            paused_components: value.paused_components,
+            unpaused_components: value.unpaused_components,
         }
     }
 }
@@ -707,21 +737,24 @@ pub struct ProtocolComponent {
 
 // Manual impl as `NaiveDateTime` structure referenced in `created_at` does not implement DeepSizeOf
 impl DeepSizeOf for ProtocolComponent {
-    fn deep_size_of_children(&self, ctx: &mut Context) -> usize {
-        self.id.deep_size_of_children(ctx) +
+    fn deep_size_of_children(&self, context: &mut Context) -> usize {
+        self.id.deep_size_of_children(context) +
             self.protocol_system
-                .deep_size_of_children(ctx) +
+                .deep_size_of_children(context) +
             self.protocol_type_name
-                .deep_size_of_children(ctx) +
-            self.chain.deep_size_of_children(ctx) +
-            self.tokens.deep_size_of_children(ctx) +
+                .deep_size_of_children(context) +
+            self.chain
+                .deep_size_of_children(context) +
+            self.tokens
+                .deep_size_of_children(context) +
             self.contract_ids
-                .deep_size_of_children(ctx) +
+                .deep_size_of_children(context) +
             self.static_attributes
-                .deep_size_of_children(ctx) +
-            self.change.deep_size_of_children(ctx) +
+                .deep_size_of_children(context) +
+            self.change
+                .deep_size_of_children(context) +
             self.creation_tx
-                .deep_size_of_children(ctx)
+                .deep_size_of_children(context)
     }
 }
 
@@ -948,6 +981,10 @@ impl StateRequestBody {
         Self { contract_ids, protocol_system, version, chain, pagination }
     }
 
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "public API; taking `&BlockParam` is a breaking change"
+    )]
     pub fn from_block(protocol_system: &str, block: BlockParam) -> Self {
         Self {
             contract_ids: None,
@@ -1033,7 +1070,10 @@ pub struct ResponseAccount {
 }
 
 impl ResponseAccount {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public API; grouping the arguments into a params struct or builder is a breaking change"
+    )]
     pub fn new(
         chain: Chain,
         address: Bytes,
@@ -1134,9 +1174,9 @@ pub struct VersionParam {
 }
 
 impl DeepSizeOf for VersionParam {
-    fn deep_size_of_children(&self, ctx: &mut Context) -> usize {
+    fn deep_size_of_children(&self, context: &mut Context) -> usize {
         if let Some(block) = &self.block {
-            return block.deep_size_of_children(ctx);
+            return block.deep_size_of_children(context);
         }
 
         0
@@ -1152,7 +1192,14 @@ impl VersionParam {
         Self::new(
             None,
             Some({
-                #[allow(deprecated)]
+                #[expect(
+                    deprecated,
+                    reason = "BlockParam is deprecated for consumers but still constructed by this crate"
+                )]
+                #[expect(
+                    clippy::cast_possible_wrap,
+                    reason = "public API; returning a Result for block numbers above i64::MAX is a breaking change"
+                )]
                 BlockParam { hash: None, chain: Some(chain), number: Some(block_number as i64) }
             }),
         )
@@ -1424,6 +1471,11 @@ impl ProtocolComponentRequestParameters {
 pub struct ProtocolComponentRequestResponse {
     pub protocol_components: Vec<ProtocolComponent>,
     pub pagination: PaginationResponse,
+    /// Ids of the components in `protocol_components` that are paused. Clients should not track
+    /// them.
+    #[serde(default)]
+    #[schema(value_type = Vec<String>)]
+    pub paused_component_ids: Vec<ComponentId>,
 }
 
 impl ProtocolComponentRequestResponse {
@@ -1431,7 +1483,7 @@ impl ProtocolComponentRequestResponse {
         protocol_components: Vec<ProtocolComponent>,
         pagination: PaginationResponse,
     ) -> Self {
-        Self { protocol_components, pagination }
+        Self { protocol_components, pagination, paused_component_ids: Vec::new() }
     }
 }
 
@@ -1997,7 +2049,9 @@ fn deserialize_retriggers_from_value(
                                 format!("Failed to deserialize AddressStorageLocation: {}", e)
                             })?
                         }
-                        _ => return Err("Invalid retrigger format".to_string()),
+                        Value::Null | Value::Bool(_) | Value::Number(_) | Value::Array(_) => {
+                            return Err("Invalid retrigger format".to_string())
+                        }
                     };
 
                     result.insert((key, addr_storage));
@@ -2094,6 +2148,102 @@ pub struct AddEntryPointRequestResponse {
     #[schema(value_type = HashMap<String, Vec<(EntryPointWithTracingParams, TracingResult)>>)]
     pub traced_entry_points:
         HashMap<ComponentId, Vec<(EntryPointWithTracingParams, TracingResult)>>,
+}
+
+/// Admin request to pause components of one protocol system on the indexer's chain.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PauseComponentsRequestBody {
+    /// The protocol system the components belong to.
+    pub protocol_system: String,
+    /// Ids to pause, including ids that are not indexed yet.
+    pub component_ids: Vec<ComponentId>,
+    /// Why the components are paused.
+    pub reason: Option<String>,
+    /// Who asks for the pause, such as an operator or the calling service.
+    pub actor: Option<String>,
+    /// Link to evidence for the pause, such as a failing quote or an incident report.
+    pub evidence_url: Option<String>,
+}
+
+/// Outcome of a pause request. Every requested id is in `paused` or `already_paused`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct PauseComponentsRequestResponse {
+    /// Ids this request paused.
+    pub paused: Vec<ComponentId>,
+    /// Ids paused before this request. Their existing pause stays unchanged.
+    pub already_paused: Vec<ComponentId>,
+    /// Requested ids with no indexed component in the protocol system. Each also appears in
+    /// `paused` or `already_paused`. Its pause applies once the component is indexed.
+    pub not_indexed: Vec<ComponentId>,
+}
+
+/// Admin request to unpause components of one protocol system on the indexer's chain.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct UnpauseComponentsRequestBody {
+    /// The protocol system the pauses were recorded under.
+    pub protocol_system: String,
+    /// Ids to unpause.
+    pub component_ids: Vec<ComponentId>,
+    /// Who ends the pauses, such as an operator or the calling service.
+    pub actor: Option<String>,
+    /// Why the pauses end.
+    pub reason: Option<String>,
+}
+
+/// Outcome of an unpause request. Every requested id is in `unpaused` or `already_unpaused`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct UnpauseComponentsRequestResponse {
+    /// Ids whose pause this request ended.
+    pub unpaused: Vec<ComponentId>,
+    /// Ids with no pause under the protocol system, which this request left unchanged.
+    pub already_unpaused: Vec<ComponentId>,
+}
+
+/// Query parameters for listing the admin pauses in effect on the indexer's chain.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ComponentPausesParams {
+    /// The protocol system whose pauses to list. When absent, the response lists every system's.
+    pub protocol_system: Option<String>,
+}
+
+/// The admin pauses in effect, ordered by protocol system and component id.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct ComponentPausesRequestResponse {
+    /// One entry per paused component.
+    pub pauses: Vec<ComponentPause>,
+}
+
+/// An admin pause in effect.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct ComponentPause {
+    /// The protocol system the pause was recorded under.
+    pub protocol_system: String,
+    /// The paused component.
+    pub component_id: ComponentId,
+    /// Why the component is paused.
+    pub reason: Option<String>,
+    /// Who asked for the pause, such as an operator or the calling service.
+    pub actor: Option<String>,
+    /// Link to evidence for the pause, such as a failing quote or an incident report.
+    pub evidence_url: Option<String>,
+    /// When the pause started.
+    pub paused_at: NaiveDateTime,
+}
+
+impl From<models::protocol::ComponentPause> for ComponentPause {
+    fn from(value: models::protocol::ComponentPause) -> Self {
+        Self {
+            protocol_system: value.protocol_system,
+            component_id: value.record.component_id,
+            reason: value.record.reason,
+            actor: value.record.actor,
+            evidence_url: value.record.evidence_url,
+            paused_at: value.paused_at,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2261,10 +2411,10 @@ mod test {
 
     #[rstest]
     #[case::legacy_format(None, None)]
-    #[case::full_block(Some(None), None)]
-    #[case::partial_block(Some(Some(1)), Some(1))]
+    #[case::full_block(Some(serde_json::Value::Null), None)]
+    #[case::partial_block(Some(serde_json::json!(1)), Some(1))]
     fn test_block_changes_is_partial_backward_compatibility(
-        #[case] has_partial_value: Option<Option<u32>>,
+        #[case] has_partial_value: Option<serde_json::Value>,
         #[case] expected: Option<u32>,
     ) {
         use serde_json::json;
@@ -2298,7 +2448,7 @@ mod test {
 
         // Add is_partial field only if specified
         if let Some(partial_value) = has_partial_value {
-            json_value["partial_block_index"] = json!(partial_value);
+            json_value["partial_block_index"] = partial_value;
         }
 
         let block_changes: BlockAggregatedChanges = serde_json::from_value(json_value)
@@ -2693,6 +2843,101 @@ mod test {
 
         // Deserialize the JSON back into a dto::BlockAggregatedChanges struct
         serde_json::from_str::<BlockAggregatedChanges>(&json_data).expect("parsing failed");
+    }
+
+    fn ids(ids: &[&str]) -> HashSet<ComponentId> {
+        ids.iter()
+            .map(|id| id.to_string())
+            .collect()
+    }
+
+    fn pause_changes(paused: &[&str], unpaused: &[&str]) -> BlockAggregatedChanges {
+        BlockAggregatedChanges {
+            paused_components: ids(paused),
+            unpaused_components: ids(unpaused),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_block_changes_pause_events_round_trip() {
+        let mut model = create_models_block_changes();
+        model.paused_components = ids(&["a"]);
+        model.unpaused_components = ids(&["b"]);
+        let json = serde_json::to_string(&model).expect("serialize model");
+
+        let dto: BlockAggregatedChanges = serde_json::from_str(&json).expect("deserialize dto");
+        let back = models::blockchain::BlockAggregatedChanges::from(dto.clone());
+        let dto_json = serde_json::to_string(&dto).expect("serialize dto");
+        let dto_again: BlockAggregatedChanges =
+            serde_json::from_str(&dto_json).expect("deserialize dto again");
+
+        assert_eq!(dto.paused_components, ids(&["a"]));
+        assert_eq!(dto.unpaused_components, ids(&["b"]));
+        assert_eq!(BlockAggregatedChanges::from(model), dto);
+        assert_eq!(back.paused_components, ids(&["a"]));
+        assert_eq!(back.unpaused_components, ids(&["b"]));
+        assert_eq!(dto_again, dto);
+    }
+
+    #[test]
+    fn test_block_changes_without_pause_events() {
+        let mut json = serde_json::to_value(create_models_block_changes()).expect("serialize");
+        let fields = json
+            .as_object_mut()
+            .expect("json object");
+        fields.remove("paused_components");
+        fields.remove("unpaused_components");
+
+        let dto: BlockAggregatedChanges = serde_json::from_value(json.clone()).expect("dto");
+        let model: models::blockchain::BlockAggregatedChanges =
+            serde_json::from_value(json).expect("model");
+
+        assert!(dto.paused_components.is_empty());
+        assert!(dto.unpaused_components.is_empty());
+        assert!(model.paused_components.is_empty());
+        assert!(model.unpaused_components.is_empty());
+    }
+
+    #[rstest]
+    #[case::pause_then_unpause(pause_changes(&["a"], &[]), pause_changes(&[], &["a"]), &[], &["a"])]
+    #[case::unpause_then_pause(pause_changes(&[], &["a"]), pause_changes(&["a"], &[]), &["a"], &[])]
+    #[case::disjoint_ids(pause_changes(&["a"], &["b"]), pause_changes(&["c"], &["d"]), &["a", "c"], &["b", "d"])]
+    fn test_block_changes_merge_pause_events(
+        #[case] earlier: BlockAggregatedChanges,
+        #[case] later: BlockAggregatedChanges,
+        #[case] expected_paused: &[&str],
+        #[case] expected_unpaused: &[&str],
+    ) {
+        let merged = earlier.merge(later);
+
+        assert_eq!(merged.paused_components, ids(expected_paused));
+        assert_eq!(merged.unpaused_components, ids(expected_unpaused));
+    }
+
+    #[test]
+    fn test_block_changes_drop_state_keeps_pause_events() {
+        let dropped = pause_changes(&["a"], &["b"]).drop_state();
+
+        assert_eq!(dropped.paused_components, ids(&["a"]));
+        assert_eq!(dropped.unpaused_components, ids(&["b"]));
+    }
+
+    #[rstest]
+    #[case::with_paused_ids(r#","paused_component_ids":["a"]"#, vec!["a".to_string()])]
+    #[case::without_paused_ids("", vec![])]
+    fn test_protocol_components_response_paused_ids(
+        #[case] paused_field: &str,
+        #[case] expected: Vec<ComponentId>,
+    ) {
+        let json = format!(
+            r#"{{"protocol_components":[],"pagination":{{"page":0,"page_size":20,"total":0}}{paused_field}}}"#
+        );
+
+        let response: ProtocolComponentRequestResponse =
+            serde_json::from_str(&json).expect("deserialize");
+
+        assert_eq!(response.paused_component_ids, expected);
     }
 
     #[test]
@@ -3250,7 +3495,7 @@ mod test {
         assert_eq!(error, deserialized);
 
         // Test SubscribeError serialization
-        let error = WebsocketError::SubscribeError(extractor_id.clone());
+        let error = WebsocketError::SubscribeError(extractor_id);
         let json = serde_json::to_string(&error).unwrap();
         let deserialized: WebsocketError = serde_json::from_str(&json).unwrap();
         assert_eq!(error, deserialized);
@@ -3354,8 +3599,8 @@ mod memory_size_tests {
         let create_response_with_slots = |slot_count: usize| {
             let mut slots = HashMap::new();
             for i in 0..slot_count {
-                let key = vec![i as u8; 32]; // 32-byte key
-                let value = vec![(i + 100) as u8; 32]; // 32-byte value
+                let key = vec![u8::try_from(i).unwrap(); 32]; // 32-byte key
+                let value = vec![u8::try_from(i + 100).unwrap(); 32]; // 32-byte value
                 slots.insert(key.into(), value.into());
             }
 

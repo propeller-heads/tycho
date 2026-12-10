@@ -17,6 +17,10 @@ pub struct StateContext {
     pub currency_1: Address,
     pub fees: UniswapV4Fees,
     pub tick_spacing: i32,
+    /// The pool's square-root price before the swap, as a Q64.96.
+    pub sqrt_price_x96: U256,
+    /// The pool's current tick before the swap.
+    pub tick: i32,
 }
 
 #[derive(Debug, Clone)]
@@ -104,10 +108,10 @@ impl BalanceDelta {
 impl Sub for BalanceDelta {
     type Output = BalanceDelta;
 
-    fn sub(self, other: BalanceDelta) -> BalanceDelta {
+    fn sub(self, rhs: BalanceDelta) -> BalanceDelta {
         // Extract the high and low 128-bit parts and perform subtraction
         let a = self.as_i256();
-        let b = other.as_i256();
+        let b = rhs.as_i256();
         // High 128 bits (arithmetic right shift)
         let a0 = a >> 128;
         let b0 = b >> 128;
@@ -137,6 +141,10 @@ pub struct BeforeSwapOutput {
 }
 
 impl BeforeSwapOutput {
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "public API; taking the sol output by reference is a breaking change"
+    )]
     pub fn new(
         before_swap_output: BeforeSwapSolOutput,
         overwrites: HashMap<Address, HashMap<U256, U256>>,
@@ -157,12 +165,59 @@ pub struct AfterSwapParameters {
     pub swap_params: SwapParams,
     pub delta: BalanceDelta,
     pub hook_data: Bytes,
+    pub pool_after_swap: PoolAfterSwap,
+}
+
+/// The pool state `Pool.swap` has stored when the PoolManager calls `afterSwap`, so a hook that
+/// reads the pool there sees these values.
+#[derive(Debug, Clone, Default)]
+pub struct PoolAfterSwap {
+    pub sqrt_price: U256,
+    pub tick: i32,
+    pub liquidity: u128,
+    /// The swap's fee accounting. Set only for a hook whose
+    /// [`HookHandler::needs_swap_fee_accrual`](super::hook_handler::HookHandler::needs_swap_fee_accrual)
+    /// is true.
+    pub fees: Option<SwapFeeAccrual>,
+}
+
+/// The fees a swap accrues, as `Pool.swap` accounts them, on the swap's input token.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SwapFeeAccrual {
+    /// What the swap adds to the pool's fee growth per unit of liquidity, in Q128.
+    pub fee_growth: U256,
+    /// Input owed to the protocol.
+    pub protocol_fee: U256,
+    /// The initialized ticks the swap crossed, in order, each with the fee growth the swap had
+    /// added when it crossed that tick.
+    pub crossed_ticks: Vec<(i32, U256)>,
 }
 
 #[derive(Debug, Clone)]
 pub struct WithGasEstimate<T> {
     pub gas_estimate: u64,
     pub result: T,
+}
+
+/// The fees a hook charges a marginal exact-input swap in one direction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HookSpotFees {
+    /// The LP fee in pips the pool charges the swap, which `beforeSwap` would return as its
+    /// override. `None` leaves the pool's own LP fee in place.
+    pub lp_fee_override: Option<u32>,
+    /// The hook's own fee in pips (1_000_000 = 100%), charged on the input or on the output.
+    pub hook_fee_pips: u32,
+}
+
+/// What the pool's swap math did with a swap, as a hook's `afterSwap` can read it back from the
+/// pool manager.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SwapOutcome {
+    /// The pool's square-root price after the swap, as a Q64.96.
+    pub sqrt_price_x96: U256,
+    /// The part of the specified amount the pool could not swap before reaching the swap's price
+    /// limit. Zero when the swap filled in full.
+    pub amount_unfilled: U256,
 }
 
 #[derive(Debug)]

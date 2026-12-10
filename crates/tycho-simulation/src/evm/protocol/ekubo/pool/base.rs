@@ -53,7 +53,9 @@ impl BasePool {
     const BASE_SWAP_GAS_COST: u64 = 24_000;
     const PAY_METHOD_GAS_COST: u64 = 46_000;
     const WITHDRAW_METHOD_GAS_COST: u64 = 20_000;
-    const GAS_COST_OF_ONE_TICK_SPACING_CROSSED: u64 = 4_000;
+    /// Core searches one tick bitmap word of 256 tick spacings per swap step.
+    const TICK_SPACINGS_PER_BITMAP_WORD: u32 = 256;
+    const GAS_COST_OF_ONE_BITMAP_WORD_CROSSED: u64 = 4_000;
     const GAS_COST_OF_ONE_INITIALIZED_TICK_CROSSED: u64 = 20_000;
 
     pub fn new(
@@ -79,7 +81,8 @@ impl BasePool {
     }
 
     pub(super) fn gas_costs(resources: BasePoolResources) -> u64 {
-        u64::from(resources.tick_spacings_crossed) * Self::GAS_COST_OF_ONE_TICK_SPACING_CROSSED +
+        u64::from(resources.tick_spacings_crossed / Self::TICK_SPACINGS_PER_BITMAP_WORD) *
+            Self::GAS_COST_OF_ONE_BITMAP_WORD_CROSSED +
             u64::from(resources.initialized_ticks_crossed) *
                 Self::GAS_COST_OF_ONE_INITIALIZED_TICK_CROSSED
     }
@@ -142,13 +145,13 @@ impl EkuboPool for BasePool {
         updated_attributes: HashMap<String, Bytes>,
         deleted_attributes: HashSet<String>,
     ) -> Result<(), TransitionError> {
-        let active_tick_update = updated_attributes
-            .get("tick")
-            .and_then(|updated_tick| {
-                let updated_tick = updated_tick.clone().into();
-
+        let active_tick_update = match updated_attributes.get("tick") {
+            Some(updated_tick) => {
+                let updated_tick = i32::try_from(updated_tick.clone())?;
                 (self.active_tick != Some(updated_tick)).then_some(updated_tick)
-            });
+            }
+            None => None,
+        };
 
         let changed_ticks = ticks_from_attributes(
             updated_attributes.into_iter().chain(
@@ -190,7 +193,7 @@ impl EkuboPool for BasePool {
             self.state.active_tick_index = find_nearest_initialized_tick_index(
                 new_initialized_ticks
                     .as_ref()
-                    .unwrap_or(self.imp.get_sorted_ticks()),
+                    .unwrap_or_else(|| self.imp.get_sorted_ticks()),
                 self.active_tick.ok_or_else(|| {
                     TransitionError::MissingAttribute(
                         "base state should always have an active tick during transitions"

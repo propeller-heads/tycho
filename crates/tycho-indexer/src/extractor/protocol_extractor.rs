@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, HashSet},
     slice,
     str::FromStr,
-    sync::Arc,
+    sync::{Arc, PoisonError, RwLock},
 };
 
 use async_trait::async_trait;
@@ -20,7 +20,7 @@ use tycho_common::{
         },
         contract::{Account, AccountBalance, AccountDelta},
         protocol::{
-            ComponentBalance, ProtocolComponent, ProtocolComponentState,
+            ComponentBalance, PauseEvent, ProtocolComponent, ProtocolComponentState,
             ProtocolComponentStateDelta,
         },
         token::{Token, TokenOwnerStore},
@@ -29,20 +29,22 @@ use tycho_common::{
     },
     storage::{
         BlockIdentifier, ChainGateway, ContractStateGateway, EntryPointGateway,
-        ExtractionStateGateway, ProtocolGateway, StorageError,
+        ExtractionStateGateway, ExtractorCursor, ProtocolGateway, StorageError,
     },
     traits::TokenPreProcessor,
     Bytes,
 };
 use tycho_protobuf::{convert::TryFromMessage, pb::tycho::evm::v1 as tycho_pb};
-use tycho_storage::postgres::cache::CachedGateway;
+use tycho_storage::postgres::cache::{CachedGateway, WritePriority};
 
 use crate::{
     extractor::{
         chain_state::ChainState,
         models::BlockChanges,
+        pause::PauseRegistry,
         protocol_cache::{ProtocolDataCache, ProtocolMemoryCache},
         reorg_buffer::{PurgeOutcome, ReorgBuffer},
+        writer_status::{Role, WriterStatus},
         BlockUpdateWithCursor, ExtractionError, Extractor, ExtractorExtension, ExtractorMsg,
     },
     pb::sf::substreams::{
@@ -51,9 +53,50 @@ use crate::{
     },
 };
 
+/// Where a new extractor resumes.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ResumeFrom {
+    /// When it is built, the extractor reads the writer role and then reads its cursor from the
+    /// database.
+    Database,
+    /// A cursor read earlier, and the writer role read before it. `cursor` is `None` when the
+    /// extractor had committed nothing.
+    Snapshot { role: Role, cursor: Option<ExtractorCursor> },
+}
+
+/// Reads the writer role and then the cursor of the extractor of `gateway`.
+///
+/// The role comes first. A role changes only from follower to leader, and a process increments
+/// the writer epoch before it switches to leader. So a leader role here means the former leader
+/// is already fenced, and no other process moves the cursor after this read. A process that
+/// becomes the leader after the role read builds the extractor as a follower. The extractor takes
+/// over on its next block and reads the cursor again then.
+async fn read_resume_point<G: ExtractorGateway>(
+    gateway: &G,
+    writer: &WriterStatus,
+) -> Result<(Role, Option<ExtractorCursor>), ExtractionError> {
+    let role = writer.role();
+    match gateway.get_cursor().await {
+        Err(StorageError::NotFound(_, _)) => Ok((role, None)),
+        Ok((cursor, block_hash)) => {
+            let block = gateway
+                .get_block(block_hash)
+                .await
+                .map_err(|err| {
+                    ExtractionError::Setup(format!("Failed to fetch latest block: {err}"))
+                })?;
+            Ok((role, Some(ExtractorCursor { cursor, block })))
+        }
+        Err(err) => Err(ExtractionError::Setup(err.to_string())),
+    }
+}
+
 pub struct Inner {
     cursor: Vec<u8>,
     last_processed_block: Option<Block>,
+    /// The final block height Substreams sent with the newest block, `None` before the first.
+    /// Blocks below it are final.
+    final_block_height: Option<u64>,
     /// Used to give more informative logs
     last_report_ts: NaiveDateTime,
     last_report_block_number: u64,
@@ -61,6 +104,111 @@ pub struct Inner {
 }
 
 type BatchCommitHandle = JoinHandle<Result<(), ExtractionError>>;
+
+/// A block drained from the reorg buffer, shared with the commit task.
+type DrainedBlock = Arc<BlockUpdateWithCursor<BlockChanges>>;
+
+/// Waits for a database commit task and returns its result.
+async fn join_commit_task(handle: BatchCommitHandle) -> Result<(), ExtractionError> {
+    match handle.await {
+        Ok(result) => result,
+        Err(join_err) => Err(ExtractionError::Storage(StorageError::Unexpected(format!(
+            "Failed to join database commit task: {join_err}"
+        )))),
+    }
+}
+
+/// Returns each token with a component balance change in `blocks`, paired with the timestamp of
+/// the newest block that changes its balance. The leader sets the token's `last_traded` to the
+/// same value when it writes the balance.
+fn last_traded_in(blocks: &[DrainedBlock]) -> Vec<(Address, NaiveDateTime)> {
+    let mut last_traded: HashMap<Address, NaiveDateTime> = HashMap::new();
+    for block in blocks {
+        let changes = block.block_update();
+        for tx in &changes.txs_with_update {
+            for token in tx
+                .balance_changes
+                .values()
+                .flat_map(HashMap::keys)
+            {
+                let ts = last_traded
+                    .entry(token.clone())
+                    .or_insert(changes.block.ts);
+                *ts = (*ts).max(changes.block.ts);
+            }
+        }
+    }
+    last_traded.into_iter().collect()
+}
+
+/// Most chain time the drained blocks of a following extractor may cover while they wait for the
+/// leader to commit them.
+///
+/// At this span the follower stops taking blocks until the leader's commits release some. This
+/// bounds its memory when the leader stops committing for this extractor after the follower
+/// opened its stream, for example while the leader's extractor waits in a restart backoff.
+///
+/// The limit is chain time and not a block count, so it means the same on chains with very
+/// different block times. It is larger than the finality delay of every chain (about 13 minutes
+/// on Ethereum). The leader commits only finalized blocks, so a follower at the head retains about
+/// one finality delay of blocks.
+///
+/// A follower opens an extractor's stream only while the leader's newest committed block is
+/// younger than this span (see [`WriterStatus::needs_stream`]). So it can retain every block from
+/// the leader's commit to the head, and it does not pause before it reaches the head.
+pub(crate) const FOLLOWER_RETENTION_SPAN: Duration = Duration::hours(1);
+
+/// How often a following extractor at its retention limit checks whether it can continue.
+const CAPACITY_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Age of an extractor's newest block above which its writes count as backfill. Backfill writes
+/// run after the writes of extractors at the chain head. The value is generous, so a head
+/// extractor that briefly lags keeps its priority, while an extractor that syncs history from an
+/// old snapshot is far past it.
+const BACKFILL_BLOCK_AGE: Duration = Duration::minutes(10);
+
+/// Returns the priority of the writes an extractor queues while `newest_block` is the newest
+/// block it has received: [`WritePriority::Backfill`] while the extractor syncs history, else
+/// [`WritePriority::Head`].
+///
+/// The priority depends on how far the extractor is behind the chain head, not on the age of the
+/// blocks it writes. The extractor writes only finalized blocks, and on many chains these are
+/// minutes old even at the head. Finality cannot decide it either, because on other chains a
+/// block at the head is already final.
+fn write_priority(newest_block: &Block, now: NaiveDateTime) -> WritePriority {
+    if now.signed_duration_since(newest_block.ts) > BACKFILL_BLOCK_AGE {
+        WritePriority::Backfill
+    } else {
+        WritePriority::Head
+    }
+}
+
+/// How an extractor handles the finalized blocks it drains from its reorg buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CommitMode {
+    /// Commits drained blocks to the database. Blocks at or below `floor` were committed by a
+    /// former leader before this process took over, so they are dropped instead.
+    Committing { floor: Option<u64> },
+    /// Retains drained blocks until the leader's commits cover them.
+    Following,
+}
+
+/// The drained blocks a following extractor retains for the leader to commit.
+#[derive(Clone, Copy, Debug)]
+struct Retention {
+    /// Chain time the retained blocks cover, `None` without retained blocks.
+    span: Option<Duration>,
+    blocks: usize,
+}
+
+impl Retention {
+    /// Returns whether the extractor may retain another block. It may not once the retained
+    /// blocks span [`FOLLOWER_RETENTION_SPAN`] or more.
+    fn has_capacity(&self) -> bool {
+        self.span
+            .is_none_or(|span| span < FOLLOWER_RETENTION_SPAN)
+    }
+}
 
 #[derive(Default)]
 struct GatewayInner<G> {
@@ -92,6 +240,9 @@ pub struct ProtocolExtractor<G, T, E> {
     reorg_buffer: Mutex<ReorgBuffer<BlockUpdateWithCursor<BlockChanges>>>,
     partial_block_buffer: Mutex<PartialBlockBuffer>,
     dci_plugin: Option<Arc<Mutex<E>>>,
+    writer: WriterStatus,
+    commit_mode: Mutex<CommitMode>,
+    pause_registry: Arc<RwLock<PauseRegistry>>,
 }
 
 impl<G, T, E> ProtocolExtractor<G, T, E>
@@ -100,7 +251,17 @@ where
     T: TokenPreProcessor,
     E: ExtractorExtension,
 {
-    #[allow(clippy::too_many_arguments)]
+    /// Builds an extractor that resumes after the block of its cursor, and commits or follows
+    /// according to the writer role read before that cursor. `resume` gives the cursor and the
+    /// role, or tells the extractor to read both now.
+    ///
+    /// # Errors
+    /// Returns an error when reading the cursor or its block fails, or when the protocol types
+    /// cannot be stored.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "takes each dependency of the extractor as a separate argument"
+    )]
     pub async fn new(
         gateway: G,
         database_insert_batch_size: usize,
@@ -112,9 +273,17 @@ where
         protocol_types: HashMap<String, ProtocolType>,
         token_pre_processor: T,
         post_processor: Option<fn(BlockChanges) -> BlockChanges>,
-        dci_plugin: Option<E>,
+        writer: WriterStatus,
+        resume: ResumeFrom,
     ) -> Result<Self, ExtractionError> {
-        let dci_plugin = dci_plugin.map(|plugin| Arc::new(Mutex::new(plugin)));
+        let (role, stored) = match resume {
+            ResumeFrom::Database => read_resume_point(&gateway, &writer).await?,
+            ResumeFrom::Snapshot { role, cursor } => (role, cursor),
+        };
+        let commit_mode = match role {
+            Role::Leader => CommitMode::Committing { floor: None },
+            Role::Follower => CommitMode::Following,
+        };
 
         // Register both label sets at zero so the first miss registers as a rise for
         // increase(); a series born at a nonzero value looks flat and no alert fires.
@@ -128,87 +297,77 @@ where
             .increment(0);
         }
 
-        // check if this extractor has state
-        let res = match gateway.get_cursor().await {
-            Err(StorageError::NotFound(_, _)) => {
+        let (cursor, last_processed_block) = match stored {
+            None => {
                 warn!(?name, ?chain, "No cursor found, starting from the beginning");
-                ProtocolExtractor {
-                    gateway: GatewayInner {
-                        inner: Arc::new(gateway),
-                        commit_handle: Default::default(),
-                        committed_block_height: Default::default(),
-                        commit_batch_size: database_insert_batch_size,
-                    },
-                    name: name.to_string(),
-                    chain,
-                    chain_state,
-                    protocol_system,
-                    token_pre_processor,
-                    protocol_cache,
-                    inner: Arc::new(Mutex::new(Inner {
-                        cursor: vec![],
-                        last_processed_block: None,
-                        last_report_ts: chrono::Utc::now().naive_utc(),
-                        last_report_block_number: 0,
-                        first_message_processed: false,
-                    })),
-                    protocol_types,
-                    post_processor,
-                    reorg_buffer: Mutex::new(ReorgBuffer::new()),
-                    partial_block_buffer: Mutex::new(None),
-                    dci_plugin,
-                }
+                (vec![], None)
             }
-            Ok((cursor, block_hash)) => {
-                let last_processed_block = gateway
-                    .get_block(block_hash)
-                    .await
-                    .map_err(|err| {
-                        ExtractionError::Setup(format!("Failed to fetch latest block: {err}"))
-                    })?;
-
-                let cursor_str = String::from_utf8_lossy(&cursor);
+            Some(ExtractorCursor { cursor, block }) => {
                 info!(
                     ?name,
                     ?chain,
-                    cursor = %cursor_str,
-                    block_number = last_processed_block.number,
+                    cursor = %String::from_utf8_lossy(&cursor),
+                    block_number = block.number,
                     "Found existing cursor! Resuming extractor.."
                 );
-                ProtocolExtractor {
-                    gateway: GatewayInner {
-                        inner: Arc::new(gateway),
-                        commit_handle: Default::default(),
-                        committed_block_height: Arc::new(Mutex::new(Some(
-                            last_processed_block.number,
-                        ))),
-                        commit_batch_size: database_insert_batch_size,
-                    },
-                    name: name.to_string(),
-                    chain,
-                    chain_state,
-                    inner: Arc::new(Mutex::new(Inner {
-                        cursor,
-                        last_processed_block: Some(last_processed_block),
-                        last_report_ts: chrono::Local::now().naive_utc(),
-                        last_report_block_number: 0,
-                        first_message_processed: false,
-                    })),
-                    protocol_system,
-                    protocol_cache,
-                    token_pre_processor,
-                    protocol_types,
-                    post_processor,
-                    reorg_buffer: Mutex::new(ReorgBuffer::new()),
-                    partial_block_buffer: Mutex::new(None),
-                    dci_plugin,
-                }
+                (cursor, Some(block))
             }
-            Err(err) => return Err(ExtractionError::Setup(err.to_string())),
+        };
+        let res = ProtocolExtractor {
+            gateway: GatewayInner {
+                inner: Arc::new(gateway),
+                commit_handle: Default::default(),
+                committed_block_height: Arc::new(Mutex::new(
+                    last_processed_block
+                        .as_ref()
+                        .map(|block| block.number),
+                )),
+                commit_batch_size: database_insert_batch_size,
+            },
+            name: name.to_string(),
+            chain,
+            chain_state,
+            protocol_system,
+            token_pre_processor,
+            protocol_cache,
+            inner: Arc::new(Mutex::new(Inner {
+                cursor,
+                last_processed_block,
+                final_block_height: None,
+                last_report_ts: chrono::Utc::now().naive_utc(),
+                last_report_block_number: 0,
+                first_message_processed: false,
+            })),
+            protocol_types,
+            post_processor,
+            reorg_buffer: Mutex::new(ReorgBuffer::new()),
+            partial_block_buffer: Mutex::new(None),
+            dci_plugin: None,
+            writer,
+            commit_mode: Mutex::new(commit_mode),
+            pause_registry: Arc::default(),
         };
 
         res.ensure_protocol_types().await?;
         Ok(res)
+    }
+
+    /// Makes `plugin` process each block before the extractor buffers it.
+    ///
+    /// Load the plugin's state from the database after [`Self::new`] has read the cursor. The
+    /// stream then starts at or below the block of the plugin's state. The plugin sees some blocks
+    /// its state already holds a second time, but it does not miss the blocks committed between
+    /// the two reads.
+    pub fn with_dci_plugin(mut self, plugin: E) -> Self {
+        self.dci_plugin = Some(Arc::new(Mutex::new(plugin)));
+        self
+    }
+
+    /// Reads admin pause events from `registry`, which the other extractors of the process share.
+    /// Without it, the extractor reads them from a registry of its own that nothing fills.
+    pub fn with_pause_registry(mut self, registry: Arc<RwLock<PauseRegistry>>) -> Self {
+        self.pause_registry = registry;
+        self
     }
 
     async fn update_cursor(&self, cursor: String) {
@@ -271,9 +430,20 @@ where
             .first_message_processed
     }
 
-    async fn update_last_processed_block(&self, block: Block) {
+    async fn update_last_processed_block(&self, block: Block, final_block_height: u64) {
         let mut state = self.inner.lock().await;
         state.last_processed_block = Some(block);
+        state.final_block_height = Some(final_block_height);
+    }
+
+    /// Sets the block that the first streamed block follows, before the stream starts. The
+    /// extractor stamps its first block after this block. The final block height stays unset
+    /// until the first message brings it.
+    pub(crate) async fn set_block_before_start(&self, block: Block) {
+        self.inner
+            .lock()
+            .await
+            .last_processed_block = Some(block);
     }
 
     /// Reports sync progress if a minute has passed since the last report.
@@ -284,20 +454,23 @@ where
         time_passed: i64,
     ) {
         let current_block = self.chain_state.current_block().await;
-        let distance_to_current = current_block - block.number;
-        let blocks_processed = block.number - last_report_block_number;
+        let distance_to_current = current_block.saturating_sub(block.number);
+        let blocks_processed = block
+            .number
+            .saturating_sub(last_report_block_number);
         let blocks_per_minute = blocks_processed as f64 * 60.0 / time_passed as f64;
 
         let extractor_id = self.get_id();
         gauge!(
             "extractor_sync_block_rate",
             "chain" => extractor_id.chain.to_string(),
-            "extractor" => extractor_id.name.to_string(),
+            "extractor" => extractor_id.name,
         )
         .set(blocks_per_minute);
 
+        let minutes_remaining = distance_to_current as f64 / blocks_per_minute;
         if let Some(time_remaining) =
-            Duration::try_minutes((distance_to_current as f64 / blocks_per_minute) as i64)
+            whole_minutes(minutes_remaining).and_then(Duration::try_minutes)
         {
             let hours = time_remaining.num_hours();
             let minutes = (time_remaining.num_minutes()) % 60;
@@ -311,10 +484,7 @@ where
                 name = "SyncProgress"
             );
         } else {
-            warn!(
-                "Failed to convert {} to a duration",
-                (distance_to_current as f64 / blocks_per_minute) as i64,
-            );
+            warn!("Failed to convert {} minutes to a duration", minutes_remaining,);
             info!(
                 extractor_id = self.name,
                 blocks_per_minute = format!("{blocks_per_minute:.2}"),
@@ -353,45 +523,74 @@ where
             drop(state); // Release the lock before doing potentially slow operations
 
             // Report the memory usage for all buffers and caches
+            let reorg_buffer_size = async {
+                self.reorg_buffer
+                    .lock()
+                    .await
+                    .deep_size_of()
+            }
+            .instrument(info_span!("reorg_buffer_size"))
+            .await;
             gauge!(
                 "extractor_reorg_buffer_size",
                 "chain" => self.chain.to_string(),
                 "extractor" => self.name.clone(),
             )
-            .set(
-                self.reorg_buffer
+            .set(reorg_buffer_size as f64);
+
+            let partial_block_buffer_size = async {
+                self.partial_block_buffer
                     .lock()
                     .await
-                    .deep_size_of() as f64,
-            );
+                    .deep_size_of()
+            }
+            .instrument(info_span!("partial_block_buffer_size"))
+            .await;
             gauge!(
                 "extractor_partial_block_buffer_size",
                 "chain" => self.chain.to_string(),
                 "extractor" => self.name.clone(),
             )
-            .set(
-                self.partial_block_buffer
-                    .lock()
-                    .await
-                    .deep_size_of() as f64,
-            );
+            .set(partial_block_buffer_size as f64);
 
-            // As the protocol cache is shared with other extractors, we only index it by chain
+            // As the protocol cache is shared with other extractors, we only index it by chain.
+            // Counts, not a deep size: a size walk visits every entry and takes about 1 s on a
+            // large cache, during which it blocks an extraction runtime thread.
             gauge!(
-                "protocol_cache_size",
+                "protocol_cache_tokens",
                 "chain" => self.chain.to_string(),
             )
-            .set(self.protocol_cache.size_of().await as f64);
+            .set(self.protocol_cache.token_count().await as f64);
+            gauge!(
+                "protocol_cache_components",
+                "chain" => self.chain.to_string(),
+            )
+            .set(
+                self.protocol_cache
+                    .component_count()
+                    .await as f64,
+            );
+            if let Some(price_age) = self.protocol_cache.price_age().await {
+                gauge!(
+                    "protocol_cache_price_age_seconds",
+                    "chain" => self.chain.to_string(),
+                )
+                .set(price_age.num_seconds() as f64);
+            }
 
             if let Some(dci_plugin) = &self.dci_plugin {
-                let dci = dci_plugin.lock().await;
-                gauge!(
-                    "dci_cache_size",
-                    "chain" => self.chain.to_string(),
-                    "extractor" => self.name.clone(),
-                )
-                .set(dci.cache_size() as f64);
-                dci.emit_cache_metrics(&self.chain.to_string(), &self.name);
+                async {
+                    let dci = dci_plugin.lock().await;
+                    gauge!(
+                        "dci_cache_size",
+                        "chain" => self.chain.to_string(),
+                        "extractor" => self.name.clone(),
+                    )
+                    .set(dci.cache_size() as f64);
+                    dci.emit_cache_metrics(&self.chain.to_string(), &self.name);
+                }
+                .instrument(info_span!("dci_cache_metrics"))
+                .await;
             }
         }
     }
@@ -486,6 +685,116 @@ where
         msg.component_tvl = tvl_updates;
 
         Ok(())
+    }
+
+    /// Adds the admin pause events queued for this extractor's protocol system to `msg`, and a
+    /// pause for each new component of `msg` that is already paused.
+    ///
+    /// Each unpaused component also gets its stored TVL, unless `msg` carries a newer one, since
+    /// clients that filter by TVL need one to track the component again. A component without a
+    /// stored TVL gets one with its next balance change.
+    ///
+    /// # Errors
+    /// Returns the storage error if the stored TVL cannot be read. The drained events go back on
+    /// the queue, so the next message carries them.
+    async fn add_pause_events(
+        &self,
+        msg: &mut BlockAggregatedChanges,
+    ) -> Result<(), ExtractionError> {
+        // Events are rarely queued, so check under the read lock and take the write lock, which
+        // blocks every other extractor, only to drain them.
+        let events = {
+            let registry = self
+                .pause_registry
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            if registry.has_pending_events(&self.protocol_system) {
+                drop(registry);
+                let mut registry = self
+                    .pause_registry
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let events = registry.drain_events(&self.protocol_system);
+                for event in &events {
+                    event
+                        .clone()
+                        .apply(&mut msg.paused_components, &mut msg.unpaused_components);
+                }
+                self.add_paused_new_components(&registry, msg);
+                events
+            } else {
+                self.add_paused_new_components(&registry, msg);
+                Vec::new()
+            }
+        };
+        if msg.paused_components.is_empty() && msg.unpaused_components.is_empty() {
+            return Ok(());
+        }
+
+        let without_tvl = msg
+            .unpaused_components
+            .iter()
+            .filter(|id| !msg.component_tvl.contains_key(*id))
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        if !without_tvl.is_empty() {
+            let stored_tvl = match self
+                .gateway
+                .inner
+                .get_component_tvls(&without_tvl)
+                .await
+            {
+                Ok(stored_tvl) => stored_tvl,
+                Err(err) => {
+                    self.pause_registry
+                        .write()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .requeue_events(&self.protocol_system, events);
+                    return Err(err.into());
+                }
+            };
+            msg.component_tvl.extend(stored_tvl);
+        }
+
+        self.report_pause_events(msg);
+        Ok(())
+    }
+
+    /// Adds a pause for each new component of `msg` that is already paused.
+    fn add_paused_new_components(
+        &self,
+        registry: &PauseRegistry,
+        msg: &mut BlockAggregatedChanges,
+    ) {
+        for id in msg.new_protocol_components.keys() {
+            if registry.is_paused(&self.protocol_system, id) {
+                PauseEvent::Pause(id.clone())
+                    .apply(&mut msg.paused_components, &mut msg.unpaused_components);
+            }
+        }
+    }
+
+    fn report_pause_events(&self, msg: &BlockAggregatedChanges) {
+        let block_number = msg.block.number;
+        for (direction, ids) in
+            [("pause", &msg.paused_components), ("unpause", &msg.unpaused_components)]
+        {
+            for component_id in ids {
+                info!(
+                    extractor = %self.name,
+                    block_number,
+                    component_id,
+                    direction,
+                    "Adding an admin pause event to the message"
+                );
+            }
+            counter!(
+                "pause_events_emitted",
+                "extractor" => self.name.clone(),
+                "direction" => direction,
+            )
+            .increment(ids.len() as u64);
+        }
     }
 
     /// Returns component balances at the tip of the reorg buffer.
@@ -655,7 +964,7 @@ where
         let new_token_addresses = msg
             .protocol_components()
             .into_iter()
-            .flat_map(|pc| pc.tokens.clone().into_iter())
+            .flat_map(|pc| pc.tokens.into_iter())
             .collect::<Vec<_>>();
 
         // Separate between known and unkown tokens
@@ -748,52 +1057,266 @@ where
         Ok(new_tokens)
     }
 
-    /// Process a full block
+    /// Returns how drained blocks are handled now, taking over database commits first when
+    /// this process became the leader since the previous block. The takeover's commit runs at
+    /// `priority`.
     ///
-    /// This includes updating the reorg buffer, committing to the database, emitting sync updates
-    /// and metrics and aggregating the changes).
-    #[instrument(skip_all, fields(block_number = msg.block.number, final_block_height))]
-    async fn process_full_block_message(
-        &self,
-        msg: BlockChanges,
-        cursor: String,
-        final_block_height: u64,
-    ) -> Result<Option<ExtractorMsg>, ExtractionError> {
-        let is_syncing = final_block_height == msg.block.number;
-        if final_block_height > msg.block.number {
-            return Err(ExtractionError::ReorgBufferError(format!(
-                "Final block height ({}) greater than block number ({}) are unsupported by the reorg buffer",
-                final_block_height, msg.block.number
-            )));
+    /// An extractor with a DCI plugin does not take over. It commits nothing and returns
+    /// [`ExtractionError::RestartToTakeOver`]. Its retained blocks and its DCI state come from
+    /// this process's own traces. A trace that failed here but not on the former leader, or the
+    /// opposite, would make them track other contracts than the database does.
+    async fn commit_mode(&self, priority: WritePriority) -> Result<CommitMode, ExtractionError> {
+        let mut mode = self.commit_mode.lock().await;
+        if *mode == CommitMode::Following && self.writer.role() == Role::Leader {
+            if self.dci_plugin.is_some() {
+                return Err(ExtractionError::RestartToTakeOver(self.name.clone()));
+            }
+            *mode = CommitMode::Committing { floor: self.take_over_commits(priority).await? };
         }
+        Ok(*mode)
+    }
 
+    /// Starts committing after this process became the leader.
+    ///
+    /// Reads the newest block the former leader committed for this extractor, drops the
+    /// retained blocks it covers and queues a commit of the remaining ones. Returns that
+    /// block's number, or `None` when no block was ever committed for this extractor.
+    ///
+    /// Returns [`ExtractionError::ReorgBufferError`] and commits nothing when the first remaining
+    /// block does not continue the former leader's newest block.
+    async fn take_over_commits(
+        &self,
+        priority: WritePriority,
+    ) -> Result<Option<u64>, ExtractionError> {
+        let floor_block = match self.gateway.inner.get_cursor().await {
+            Ok((_, block_hash)) => Some(
+                self.gateway
+                    .inner
+                    .get_block(block_hash)
+                    .await
+                    .map_err(ExtractionError::Storage)?,
+            ),
+            Err(StorageError::NotFound(_, _)) => None,
+            Err(err) => return Err(ExtractionError::Storage(err)),
+        };
+        let floor = floor_block
+            .as_ref()
+            .map(|block| block.number);
+        let (released, retained) = {
+            let mut reorg_buffer = self.reorg_buffer.lock().await;
+            let released = floor
+                .map(|height| reorg_buffer.release_committed(height))
+                .unwrap_or_default();
+            (released, reorg_buffer.committing_blocks())
+        };
+        self.cache_committed_tokens(&released);
+        if let (Some(floor), Some(first)) = (&floor_block, retained.first()) {
+            let first = &first.block_update().block;
+            if first.number != floor.number + 1 {
+                return Err(ExtractionError::ReorgBufferError(format!(
+                    "Cannot take over commits: the database ends at block {} but the \
+                     retained blocks start at {}. Restart the extractor from its cursor.",
+                    floor.number, first.number
+                )));
+            }
+            if first.parent_hash != floor.hash {
+                return Err(ExtractionError::ReorgBufferError(format!(
+                    "Cannot take over commits: the database ends at block {} ({}) but the \
+                     retained block {} has parent hash {}. Restart the extractor from its cursor.",
+                    floor.number, floor.hash, first.number, first.parent_hash
+                )));
+            }
+        }
+        if floor.is_some() {
+            *self
+                .gateway
+                .committed_block_height
+                .lock()
+                .await = floor;
+        }
+        info!(
+            extractor_id = self.name,
+            chain = %self.chain,
+            ?floor,
+            retained = retained.len(),
+            "TakingOverDatabaseCommits"
+        );
+        self.queue_commit(retained, false, priority)
+            .await?;
+        Ok(floor)
+    }
+
+    /// Buffers `msg` and returns the finalized blocks to commit once a batch is complete.
+    ///
+    /// Three heights decide what happens to a block:
+    /// - `final_block_height`, which Substreams sends with `msg`. Blocks below it are final. Once
+    ///   `commit_batch_size` of them are buffered, they move into the committing section and are
+    ///   returned for commit.
+    /// - The gateway's flushed height, the newest block whose write reached the database. It lags
+    ///   the drained blocks, because the commit runs in a background task and, during sync, the
+    ///   gateway holds writes across blocks until its batch is large enough. Until a block is
+    ///   flushed it stays in the committing section, so revert lookups still find it.
+    /// - `floor`, the newest block the former leader committed when this process took over from it,
+    ///   else `None`. A process that was behind the former leader drains blocks the database
+    ///   already holds, so these are dropped instead of returned.
+    ///
+    /// The database covers every block at or below the larger of the flushed height and `floor`,
+    /// so those leave the committing section.
+    async fn drain_for_commit(
+        &self,
+        msg: &BlockChanges,
+        cursor: &str,
+        final_block_height: u64,
+        floor: Option<u64>,
+    ) -> Result<Vec<DrainedBlock>, ExtractionError> {
         let flushed_block_height = self
             .gateway
             .inner
             .flushed_block_height()
             .await;
-        let blocks_to_commit = {
-            let mut reorg_buffer = self.reorg_buffer.lock().await;
-
-            if let Some(height) = flushed_block_height {
-                reorg_buffer.release_committed(height);
-            }
-
-            reorg_buffer
-                .insert_block(BlockUpdateWithCursor::new(msg.clone(), cursor.clone()))
+        let mut reorg_buffer = self.reorg_buffer.lock().await;
+        reorg_buffer
+            .insert_block(BlockUpdateWithCursor::new(msg.clone(), cursor.to_string()))
+            .map_err(ExtractionError::Storage)?;
+        let mut drained = Vec::new();
+        if reorg_buffer.count_blocks_before(final_block_height) >= self.gateway.commit_batch_size {
+            drained = reorg_buffer
+                .drain_into_committing(final_block_height)
                 .map_err(ExtractionError::Storage)?;
+        }
+        if let Some(covered) = flushed_block_height.max(floor) {
+            reorg_buffer.release_committed(covered);
+        }
+        if let Some(floor) = floor {
+            drained.retain(|block| block.block_update().block.number > floor);
+        }
+        Ok(drained)
+    }
 
+    /// Buffers `msg` like a committing extractor, but writes nothing.
+    ///
+    /// Drained blocks stay in the committing section until the leader's commits cover them.
+    /// Blocks the leader has already committed are dropped first, and their new tokens are cached.
+    async fn retain_until_leader_commits(
+        &self,
+        msg: &BlockChanges,
+        cursor: &str,
+        final_block_height: u64,
+    ) -> Result<(), ExtractionError> {
+        let released = {
+            let mut reorg_buffer = self.reorg_buffer.lock().await;
+            let released = self.release_leader_commits(&mut reorg_buffer);
+            reorg_buffer
+                .insert_block(BlockUpdateWithCursor::new(msg.clone(), cursor.to_string()))
+                .map_err(ExtractionError::Storage)?;
             if reorg_buffer.count_blocks_before(final_block_height) >=
                 self.gateway.commit_batch_size
             {
                 reorg_buffer
                     .drain_into_committing(final_block_height)
-                    .map_err(ExtractionError::Storage)?
-            } else {
-                Vec::new()
+                    .map_err(ExtractionError::Storage)?;
             }
+            released
         };
+        self.cache_committed_tokens(&released);
+        Ok(())
+    }
 
+    /// Returns the newest block the database holds for this extractor, as reported on outgoing
+    /// messages: the leader's committed height while following, else this process's own.
+    ///
+    /// The leader may have committed past the blocks this extractor has seen, both while it
+    /// follows and when it takes over. So the height never exceeds `final_block_height`.
+    async fn reported_committed_height(&self, final_block_height: u64) -> Option<u64> {
+        let commit_mode = self.commit_mode.lock().await;
+        let following = match *commit_mode {
+            CommitMode::Following => true,
+            CommitMode::Committing { .. } => false,
+        };
+        drop(commit_mode);
+        let committed = if following {
+            self.writer.committed_height(&self.name)
+        } else {
+            *self
+                .gateway
+                .committed_block_height
+                .lock()
+                .await
+        };
+        committed.map(|height| height.min(final_block_height))
+    }
+
+    /// Drops the retained blocks the leader has committed and returns them.
+    fn release_leader_commits(
+        &self,
+        reorg_buffer: &mut ReorgBuffer<BlockUpdateWithCursor<BlockChanges>>,
+    ) -> Vec<DrainedBlock> {
+        self.writer
+            .committed_height(&self.name)
+            .map(|height| reorg_buffer.release_committed(height))
+            .unwrap_or_default()
+    }
+
+    /// Releases the retained blocks the leader has committed since the last release, and caches
+    /// their new tokens. Does nothing when the extractor commits itself.
+    async fn release_blocks_the_leader_committed(&self) {
+        if *self.commit_mode.lock().await != CommitMode::Following {
+            return;
+        }
+        let released = {
+            let mut reorg_buffer = self.reorg_buffer.lock().await;
+            self.release_leader_commits(&mut reorg_buffer)
+        };
+        self.cache_committed_tokens(&released);
+    }
+
+    /// Returns what a following extractor retains for the leader, or `None` when the extractor
+    /// commits itself or this process became the leader.
+    async fn retention(&self) -> Option<Retention> {
+        if *self.commit_mode.lock().await != CommitMode::Following ||
+            self.writer.role() == Role::Leader
+        {
+            return None;
+        }
+        let reorg_buffer = self.reorg_buffer.lock().await;
+        Some(Retention {
+            span: reorg_buffer.committing_span(),
+            blocks: reorg_buffer.committing_len(),
+        })
+    }
+
+    /// Caches the new tokens of blocks the database now covers, and when each token with a
+    /// component balance change in them last traded. The leader's own writes update its token
+    /// cache in the same way when it commits a block. Doing the same here gives this process the
+    /// same tokens and the same "recently traded" filter at the same block.
+    fn cache_committed_tokens(&self, blocks: &[DrainedBlock]) {
+        let tokens: Vec<Token> = blocks
+            .iter()
+            .flat_map(|block| {
+                block
+                    .block_update()
+                    .new_tokens
+                    .values()
+                    .cloned()
+            })
+            .collect();
+        let last_traded = last_traded_in(blocks);
+        if tokens.is_empty() && last_traded.is_empty() {
+            return;
+        }
+        self.gateway
+            .inner
+            .cache_tokens(&tokens, &last_traded);
+    }
+
+    /// Commits `blocks_to_commit` at `priority` in a background task, after the previous commit
+    /// task ended.
+    async fn queue_commit(
+        &self,
+        blocks_to_commit: Vec<DrainedBlock>,
+        is_syncing: bool,
+        priority: WritePriority,
+    ) -> Result<(), ExtractionError> {
         if let Some(last_block) = blocks_to_commit.last() {
             let mut commit_handle_guard = self.gateway.commit_handle.lock().await;
             let gateway = self.gateway.inner.clone();
@@ -809,21 +1332,9 @@ where
                 let needs_await = !db_commit_handle_to_join.is_finished();
                 let now = chrono::Utc::now().naive_utc();
 
-                let result = db_commit_handle_to_join
+                join_commit_task(db_commit_handle_to_join)
                     .instrument(info_span!("await_previous_commit"))
-                    .await;
-
-                match result {
-                    Ok(Ok(())) => {}
-                    Ok(Err(storage_err)) => {
-                        return Err(storage_err);
-                    }
-                    Err(join_err) => {
-                        return Err(ExtractionError::Storage(StorageError::Unexpected(format!(
-                            "Failed to join database commit task: {join_err}"
-                        ))));
-                    }
-                }
+                    .await?;
 
                 if needs_await {
                     let wait_time = chrono::Utc::now()
@@ -857,7 +1368,7 @@ where
                             if is_syncing { false } else { it.peek().is_none() };
 
                         gateway
-                            .advance(block.block_update(), block.cursor(), force_db_commit)
+                            .advance(block.block_update(), block.cursor(), force_db_commit, priority)
                             .await
                             .map_err(ExtractionError::Storage)?;
                     }
@@ -883,8 +1394,101 @@ where
 
             trace!(batch_size, block_height = last_block_height, extractor_id = self.name.clone(), chain = %self.chain, "CommitTaskQueued");
         };
+        Ok(())
+    }
 
-        self.update_last_processed_block(msg.block.clone())
+    /// Commits every final block in the reorg buffer and every staged write, and waits until
+    /// the database holds them. Does nothing while following, because the leader commits those
+    /// blocks. Skips the blocks a former leader committed before this process took over.
+    async fn commit_final_blocks(&self) -> Result<(), ExtractionError> {
+        let CommitMode::Committing { floor } = *self.commit_mode.lock().await else {
+            return Ok(());
+        };
+        let Some(final_block_height) = self
+            .inner
+            .lock()
+            .await
+            .final_block_height
+        else {
+            return Ok(());
+        };
+        let mut drained = self
+            .reorg_buffer
+            .lock()
+            .await
+            .drain_into_committing(final_block_height)
+            .map_err(ExtractionError::Storage)?;
+        if let Some(floor) = floor {
+            drained.retain(|block| block.block_update().block.number > floor);
+        }
+        let drained_blocks = drained.len();
+        self.queue_commit(drained, false, WritePriority::Head)
+            .await?;
+        let commit_task = self
+            .gateway
+            .commit_handle
+            .lock()
+            .await
+            .take();
+        if let Some(commit_task) = commit_task {
+            join_commit_task(commit_task).await?;
+        }
+        self.gateway
+            .inner
+            .commit_open_transaction()
+            .await
+            .map_err(ExtractionError::Storage)?;
+        let flushed_block_height = self
+            .gateway
+            .inner
+            .flushed_block_height()
+            .await;
+        info!(
+            extractor_id = self.name,
+            chain = %self.chain,
+            drained_blocks,
+            final_block_height,
+            ?flushed_block_height,
+            "CommittedFinalBlocksBeforeStop"
+        );
+        Ok(())
+    }
+
+    /// Process a full block
+    ///
+    /// This includes updating the reorg buffer, committing finalized blocks or retaining them for
+    /// the leader, emitting sync updates and metrics, and aggregating the changes.
+    #[instrument(skip_all, fields(block_number = msg.block.number, final_block_height))]
+    async fn process_full_block_message(
+        &self,
+        msg: BlockChanges,
+        cursor: String,
+        final_block_height: u64,
+    ) -> Result<Option<ExtractorMsg>, ExtractionError> {
+        let is_syncing = final_block_height == msg.block.number;
+        if final_block_height > msg.block.number {
+            return Err(ExtractionError::ReorgBufferError(format!(
+                "Final block height ({}) greater than block number ({}) are unsupported by the reorg buffer",
+                final_block_height, msg.block.number
+            )));
+        }
+
+        let priority = write_priority(&msg.block, chrono::Utc::now().naive_utc());
+        match self.commit_mode(priority).await? {
+            CommitMode::Following => {
+                self.retain_until_leader_commits(&msg, &cursor, final_block_height)
+                    .await?;
+            }
+            CommitMode::Committing { floor } => {
+                let blocks_to_commit = self
+                    .drain_for_commit(&msg, &cursor, final_block_height, floor)
+                    .await?;
+                self.queue_commit(blocks_to_commit, is_syncing, priority)
+                    .await?;
+            }
+        }
+
+        self.update_last_processed_block(msg.block.clone(), final_block_height)
             .await;
 
         self.periodically_report_metrics(&msg, is_syncing)
@@ -892,10 +1496,8 @@ where
 
         self.update_cursor(cursor).await;
 
-        let committed_block_height = *self
-            .gateway
-            .committed_block_height
-            .lock()
+        let committed_block_height = self
+            .reported_committed_height(final_block_height)
             .await;
         let mut changes = msg.into_aggregated(committed_block_height)?;
         self.handle_tvl_changes(&mut changes)
@@ -927,7 +1529,22 @@ enum AttrRevert {
     CreatedInRange { alive: bool },
 }
 
+/// The whole minutes of `minutes`, or `None` when it is not finite or does not fit `i64`.
+fn whole_minutes(minutes: f64) -> Option<i64> {
+    // `i64::MAX as f64` rounds up to 2^63, which is itself out of range, hence the strict bound.
+    if !minutes.is_finite() || minutes.abs() >= i64::MAX as f64 {
+        return None;
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "minutes is finite and within the i64 range, checked above; the fraction is dropped"
+    )]
+    let whole = minutes as i64;
+    Some(whole)
+}
+
 /// One event on a (component, attribute) pair, in chronological order.
+#[derive(Clone, Copy)]
 enum AttrEvent {
     Created,
     Updated,
@@ -1101,13 +1718,13 @@ where
 
             self.update_cursor(inp.cursor).await;
 
-            let committed_block_height = *self
-                .gateway
-                .committed_block_height
-                .lock()
+            let committed_block_height = self
+                .reported_committed_height(inp.final_block_height)
                 .await;
             let mut changes = msg.into_aggregated(committed_block_height)?;
             self.handle_tvl_changes(&mut changes)
+                .await?;
+            self.add_pause_events(&mut changes)
                 .await?;
 
             debug!(
@@ -1122,9 +1739,15 @@ where
             return Ok(Some(Arc::new(changes)));
         };
 
-        return self
+        let Some(mut changes) = self
             .process_full_block_message(msg, inp.cursor, inp.final_block_height)
-            .await;
+            .await?
+        else {
+            return Ok(None);
+        };
+        self.add_pause_events(Arc::make_mut(&mut changes))
+            .await?;
+        Ok(Some(changes))
     }
 
     async fn collect_and_process_full_block(
@@ -1144,6 +1767,8 @@ where
                     "Could not fetch full block data: partial block buffer is empty at block {block_num}"
                 ))
             })?;
+        // Partial-block subscribers do not receive this message, so the queued pause events stay
+        // queued for the next message they do receive.
         self.process_full_block_message(msg, cursor, final_block_height)
             .await
             .map(|opt| {
@@ -1159,7 +1784,7 @@ where
         skip_all,
         fields(current_block, current_partial_block_index, target_hash, target_number)
     )]
-    #[allow(clippy::mutable_key_type)] // Clippy thinks that tuple with Bytes are a mutable type.
+    // Clippy thinks that tuple with Bytes are a mutable type.
     async fn handle_revert(
         &self,
         inp: BlockUndoSignal,
@@ -1178,14 +1803,14 @@ where
         let last_processed_block_number = self
             .get_last_processed_block()
             .await
-            .map_or("None".to_string(), |b| b.number.to_string());
+            .map_or_else(|| "None".to_string(), |b| b.number.to_string());
         let current_partial_block_index = self
             .partial_block_buffer
             .lock()
             .await
             .as_ref()
             .and_then(|b| b.partial_block_index)
-            .map_or("None".to_string(), |i| i.to_string());
+            .map_or_else(|| "None".to_string(), |i| i.to_string());
 
         tracing::Span::current().record("current_block", &last_processed_block_number);
         tracing::Span::current()
@@ -1217,7 +1842,7 @@ where
         // hash-miss paths handled below. Safe today because DCI cannot run on
         // partial-block chains (its block-layer validation needs parent-hash linkage,
         // which ephemeral partial hashes break), so a DCI extractor never reaches those
-        // paths. Revisit when DCI supports a flashblocks chain (e.g. Base).
+        // paths. Revisit when DCI supports a partial-block chain.
         if let Some(dci_plugin) = &self.dci_plugin {
             dci_plugin
                 .lock()
@@ -1636,7 +2261,7 @@ where
                         created_attributes: HashSet::new(),
                     })
                     .updated_attributes
-                    .insert(key.clone(), value);
+                    .insert(key, value);
                 acc
             });
 
@@ -1742,7 +2367,7 @@ where
             .block_update
             .finalized_block_height;
 
-        let revert_message = BlockAggregatedChanges {
+        let mut revert_message = BlockAggregatedChanges {
             extractor: self.name.clone(),
             chain: self.chain,
             block: new_latest_block.clone(),
@@ -1759,11 +2384,15 @@ where
             component_tvl: HashMap::new(),
             dci_update: DCIUpdate::default(), // TODO: get reverted entrypoint info?
             partial_block_index: revert_partial_block_index,
+            paused_components: HashSet::new(),
+            unpaused_components: HashSet::new(),
         };
+        self.add_pause_events(&mut revert_message)
+            .await?;
 
         debug!("Successfully retrieved all previous states during revert!");
 
-        self.update_last_processed_block(new_latest_block)
+        self.update_last_processed_block(new_latest_block, finalized_block_height)
             .await;
         self.update_cursor(inp.last_valid_cursor)
             .await;
@@ -1773,7 +2402,50 @@ where
 
     #[instrument(skip_all)]
     async fn handle_progress(&self, _inp: ModulesProgress) -> Result<(), ExtractionError> {
-        todo!()
+        Err(ExtractionError::Unknown(
+            "handle_progress is not supported by ProtocolExtractor".to_string(),
+        ))
+    }
+
+    /// Commits every final block in the reorg buffer and every staged write, unless the extractor
+    /// follows the leader. See [`ProtocolExtractor::commit_final_blocks`].
+    async fn shutdown(&self) -> Result<(), ExtractionError> {
+        self.commit_final_blocks().await
+    }
+
+    async fn wait_for_capacity(&self) {
+        let mut paused = false;
+        loop {
+            // A paused follower inserts no blocks, so only this release frees the blocks the
+            // leader commits meanwhile and ends the pause.
+            self.release_blocks_the_leader_committed()
+                .await;
+            let retention = self.retention().await;
+            if retention.is_none_or(|retention| retention.has_capacity()) {
+                if paused {
+                    info!(
+                        extractor_id = self.name,
+                        chain = %self.chain,
+                        retained_span = ?retention.and_then(|retention| retention.span),
+                        retained_blocks = retention.map_or(0, |retention| retention.blocks),
+                        "FollowerResumed"
+                    );
+                }
+                return;
+            }
+            if !paused {
+                warn!(
+                    extractor_id = self.name,
+                    chain = %self.chain,
+                    retained_span = ?retention.and_then(|retention| retention.span),
+                    retained_blocks = retention.map_or(0, |retention| retention.blocks),
+                    limit = %FOLLOWER_RETENTION_SPAN,
+                    "FollowerPaused: waiting for the leader to commit retained blocks"
+                );
+                paused = true;
+            }
+            tokio::time::sleep(CAPACITY_POLL_INTERVAL).await;
+        }
     }
 }
 pub struct ExtractorPgGateway {
@@ -1810,7 +2482,8 @@ pub trait ExtractorGateway: Send + Sync {
     ///
     /// All writes for the block are staged within one transaction. When `force_commit` is `true`
     /// the transaction is flushed to the store immediately; otherwise it is only flushed once
-    /// enough blocks have accumulated to reach the configured batch size.
+    /// enough blocks have accumulated to reach the configured batch size. `priority` orders the
+    /// transaction against the writes of other extractors.
     ///
     /// # Errors
     /// Returns a [`StorageError`] if any staged write or the commit fails. On error the block's
@@ -1820,11 +2493,23 @@ pub trait ExtractorGateway: Send + Sync {
         changes: &BlockChanges,
         new_cursor: &str,
         force_commit: bool,
+        priority: WritePriority,
     ) -> Result<(), StorageError>;
 
     /// Returns the height of the newest block whose staged writes reached the store, or
     /// `None` when nothing has been flushed since startup.
     async fn flushed_block_height(&self) -> Option<u64>;
+
+    /// Flushes the writes that [`ExtractorGateway::advance`] staged to the store, however few
+    /// they are, and waits for the write. Returns at once when no writes are staged.
+    ///
+    /// # Errors
+    /// Returns a [`StorageError`] if the write fails. The staged writes are then not committed.
+    async fn commit_open_transaction(&self) -> Result<(), StorageError>;
+
+    /// Makes `tokens` available to token queries of this process without persisting them, then
+    /// records when each token of `last_traded` last traded, for the "recently traded" filter.
+    fn cache_tokens(&self, tokens: &[Token], last_traded: &[(Address, NaiveDateTime)]);
 
     /// Returns the current state of the protocol components identified by `component_ids`.
     ///
@@ -1895,6 +2580,16 @@ pub trait ExtractorGateway: Send + Sync {
         &self,
         accounts: &[Address],
     ) -> Result<HashMap<Address, HashMap<Address, AccountBalance>>, StorageError>;
+
+    /// Returns the stored TVL of each component in `component_ids`. Components without a stored
+    /// TVL are left out of the map.
+    ///
+    /// # Errors
+    /// Returns a [`StorageError`] only on an underlying store failure, never for missing ids.
+    async fn get_component_tvls<'a>(
+        &self,
+        component_ids: &[&'a str],
+    ) -> Result<HashMap<ComponentId, f64>, StorageError>;
 }
 
 impl ExtractorPgGateway {
@@ -1964,10 +2659,20 @@ impl ExtractorGateway for ExtractorPgGateway {
         changes: &BlockChanges,
         new_cursor: &str,
         force_commit: bool,
+        priority: WritePriority,
     ) -> Result<(), StorageError> {
-        self.state_gateway
-            .start_transaction(&changes.block, Some(self.name.as_str()))
-            .await;
+        match priority {
+            WritePriority::Head => {
+                self.state_gateway
+                    .start_transaction(&changes.block, Some(self.name.as_str()))
+                    .await
+            }
+            WritePriority::Backfill => {
+                self.state_gateway
+                    .start_backfill_transaction(&changes.block, Some(self.name.as_str()))
+                    .await
+            }
+        }
 
         // Insert new tokens
         if !changes.new_tokens.is_empty() {
@@ -1996,7 +2701,6 @@ impl ExtractorGateway for ExtractorPgGateway {
         let mut account_changes: Vec<(Bytes, AccountDelta)> = vec![];
         let mut component_balance_changes: Vec<ComponentBalance> = vec![];
         let mut account_balance_changes: Vec<AccountBalance> = vec![];
-        let mut protocol_tokens: HashSet<Bytes> = HashSet::new();
         let mut new_entrypoints: HashMap<ComponentId, HashSet<EntryPoint>> = HashMap::new();
         let mut new_entrypoint_params: HashMap<
             EntryPointId,
@@ -2016,7 +2720,6 @@ impl ExtractorGateway for ExtractorPgGateway {
             // Map new protocol components
             for new_protocol_component in tx_update.protocol_components.values() {
                 new_protocol_components.push(new_protocol_component.clone());
-                protocol_tokens.extend(new_protocol_component.tokens.clone());
             }
 
             // Map new accounts/contracts
@@ -2184,6 +2887,18 @@ impl ExtractorGateway for ExtractorPgGateway {
             .flushed_block_height()
     }
 
+    async fn commit_open_transaction(&self) -> Result<(), StorageError> {
+        self.state_gateway
+            .commit_open_transaction()
+            .await
+    }
+
+    fn cache_tokens(&self, tokens: &[Token], last_traded: &[(Address, NaiveDateTime)]) {
+        self.state_gateway.cache_tokens(tokens);
+        self.state_gateway
+            .cache_last_traded(&self.chain, last_traded);
+    }
+
     async fn get_protocol_states<'a>(
         &self,
         component_ids: &[&'a str],
@@ -2229,6 +2944,17 @@ impl ExtractorGateway for ExtractorPgGateway {
             .get_account_balances(&self.chain, Some(accounts), None)
             .await
     }
+
+    /// Component ids are unique per chain, so the protocol system is left unconstrained.
+    async fn get_component_tvls<'a>(
+        &self,
+        component_ids: &[&'a str],
+    ) -> Result<HashMap<ComponentId, f64>, StorageError> {
+        self.state_gateway
+            .get_component_tvls(&self.chain, None, Some(component_ids), None)
+            .await
+            .map(|tvls| tvls.entity)
+    }
 }
 
 #[cfg(test)]
@@ -2250,12 +2976,13 @@ mod test {
     use futures03::FutureExt;
     use mockall::mock;
     use tycho_common::{models::blockchain::TxWithChanges, traits::TokenOwnerFinding};
+    use tycho_storage::postgres::cache::CommittedBlock;
 
     use super::*;
     use crate::{
-        extractor::MockExtractorExtension,
+        extractor::{factory::earlier_blocks_in_second, MockExtractorExtension},
         pb::sf::substreams::v1::BlockRef,
-        testing::{fixtures as pb_fixtures, MockGateway},
+        testing::{fixtures as pb_fixtures, mock_node::node, MockGateway},
     };
 
     mock! {
@@ -2274,10 +3001,22 @@ mod test {
 
     const EXTRACTOR_NAME: &str = "TestExtractor";
     const TEST_PROTOCOL: &str = "TestProtocol";
-    async fn create_extractor_with_chain_and_batch_size(
+    async fn create_extractor_with_writer(
         gw: MockExtractorGateway,
         batch_size: usize,
         chain: Chain,
+        writer: WriterStatus,
+    ) -> ProtocolExtractor<MockExtractorGateway, MockTokenPreProcessor, MockExtractorExtension>
+    {
+        create_resuming_extractor(gw, batch_size, chain, writer, ResumeFrom::Database).await
+    }
+
+    async fn create_resuming_extractor(
+        gw: MockExtractorGateway,
+        batch_size: usize,
+        chain: Chain,
+        writer: WriterStatus,
+        resume: ResumeFrom,
     ) -> ProtocolExtractor<MockExtractorGateway, MockTokenPreProcessor, MockExtractorExtension>
     {
         let protocol_types = HashMap::from([("pt_1".to_string(), ProtocolType::default())]);
@@ -2301,10 +3040,20 @@ mod test {
             protocol_types,
             preprocessor,
             None,
-            None,
+            writer,
+            resume,
         )
         .await
         .expect("Failed to create extractor")
+    }
+
+    async fn create_extractor_with_chain_and_batch_size(
+        gw: MockExtractorGateway,
+        batch_size: usize,
+        chain: Chain,
+    ) -> ProtocolExtractor<MockExtractorGateway, MockTokenPreProcessor, MockExtractorExtension>
+    {
+        create_extractor_with_writer(gw, batch_size, chain, WriterStatus::leader()).await
     }
 
     async fn create_extractor_with_batch_size(
@@ -2322,6 +3071,950 @@ mod test {
         // Default value that flushes the buffer once a single finalized block lands in the buffer.
         // This behavior is consistent with flushing on every finalized block.
         create_extractor_with_batch_size(gw, 1).await
+    }
+
+    /// Writer status channels a test drives: the role and the leader's committed blocks.
+    struct WriterChannels {
+        role: tokio::sync::watch::Sender<Role>,
+        heights: tokio::sync::watch::Sender<HashMap<String, CommittedBlock>>,
+    }
+
+    impl WriterChannels {
+        fn follower() -> (Self, WriterStatus) {
+            let (role, role_rx) = tokio::sync::watch::channel(Role::Follower);
+            let (heights, heights_rx) = tokio::sync::watch::channel(HashMap::new());
+            let (_, confirmed_rx) = tokio::sync::watch::channel(tokio::time::Instant::now());
+            (Self { role, heights }, WriterStatus::new(role_rx, heights_rx, confirmed_rx))
+        }
+
+        fn leader_committed(&self, height: u64) {
+            self.heights
+                .send(HashMap::from([(
+                    EXTRACTOR_NAME.to_string(),
+                    CommittedBlock { number: height, ts: crate::testing::block(height).ts },
+                )]))
+                .unwrap();
+        }
+
+        fn promote(&self) {
+            self.role.send(Role::Leader).unwrap();
+        }
+    }
+
+    /// An empty block `number` whose finalized height trails it by one block.
+    fn trailing_block(number: u64) -> BlockChanges {
+        BlockChanges::new(
+            EXTRACTOR_NAME.to_string(),
+            Chain::Ethereum,
+            crate::testing::block(number),
+            number - 1,
+            false,
+            vec![],
+            vec![],
+        )
+    }
+
+    async fn process_trailing_blocks(
+        extractor: &ProtocolExtractor<
+            MockExtractorGateway,
+            MockTokenPreProcessor,
+            MockExtractorExtension,
+        >,
+        numbers: std::ops::RangeInclusive<u64>,
+    ) -> Option<ExtractorMsg> {
+        let mut last = None;
+        for number in numbers {
+            let msg = trailing_block(number);
+            last = extractor
+                .process_full_block_message(msg, format!("cursor@{number}"), number - 1)
+                .await
+                .expect("block should process");
+        }
+        last
+    }
+
+    async fn committing_numbers(
+        extractor: &ProtocolExtractor<
+            MockExtractorGateway,
+            MockTokenPreProcessor,
+            MockExtractorExtension,
+        >,
+    ) -> Vec<u64> {
+        extractor
+            .reorg_buffer
+            .lock()
+            .await
+            .committing_blocks()
+            .iter()
+            .map(|block| block.block_update().block.number)
+            .collect()
+    }
+
+    /// A gateway whose cursor is missing at startup and points at block `takeover_height` when
+    /// read again, and that records the number of every block it is asked to commit.
+    fn takeover_gateway(
+        takeover_height: u64,
+    ) -> (MockExtractorGateway, Arc<std::sync::Mutex<Vec<u64>>>) {
+        takeover_gateway_at(crate::testing::block(takeover_height))
+    }
+
+    /// Like [`takeover_gateway`], with the cursor pointing at `floor`.
+    fn takeover_gateway_at(
+        floor: Block,
+    ) -> (MockExtractorGateway, Arc<std::sync::Mutex<Vec<u64>>>) {
+        let mut gw = MockExtractorGateway::new();
+        gw.expect_ensure_protocol_types()
+            .returning(|_| Ok(()));
+        let cursor_reads = AtomicUsize::new(0);
+        let floor_hash = floor.hash.clone();
+        gw.expect_get_cursor()
+            .returning(move || match cursor_reads.fetch_add(1, Ordering::SeqCst) {
+                0 => Err(StorageError::NotFound("ExtractionState".into(), EXTRACTOR_NAME.into())),
+                _ => Ok((b"cursor".to_vec(), floor_hash.clone())),
+            });
+        gw.expect_get_block()
+            .returning(move |_| Ok(floor.clone()));
+        gw.expect_flushed_block_height()
+            .returning(|| None);
+        let committed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let committed_clone = committed.clone();
+        gw.expect_advance()
+            .returning(move |changes, _, _, _| {
+                committed_clone
+                    .lock()
+                    .unwrap()
+                    .push(changes.block.number);
+                Ok(())
+            });
+        (gw, committed)
+    }
+
+    async fn wait_for_commits(
+        extractor: &ProtocolExtractor<
+            MockExtractorGateway,
+            MockTokenPreProcessor,
+            MockExtractorExtension,
+        >,
+    ) {
+        let handle = extractor
+            .gateway
+            .commit_handle
+            .lock()
+            .await
+            .take();
+        if let Some(handle) = handle {
+            handle
+                .await
+                .expect("commit task should not panic")
+                .expect("commit should succeed");
+        }
+    }
+
+    #[test]
+    fn test_extractor_behind_the_chain_head_writes_at_backfill_priority() {
+        let now: NaiveDateTime = "2026-10-05T12:00:00".parse().unwrap();
+        let block_at = |ts: NaiveDateTime| Block { ts, ..Default::default() };
+        let priority_at = |ts| write_priority(&block_at(ts), now);
+
+        assert_eq!(priority_at(now - Duration::days(3)), WritePriority::Backfill);
+        assert_eq!(
+            priority_at(now - BACKFILL_BLOCK_AGE - Duration::seconds(1)),
+            WritePriority::Backfill
+        );
+        assert_eq!(priority_at(now - BACKFILL_BLOCK_AGE), WritePriority::Head);
+        assert_eq!(priority_at(now - Duration::seconds(2)), WritePriority::Head);
+        assert_eq!(priority_at(now + Duration::seconds(2)), WritePriority::Head, "clock skew");
+    }
+
+    /// An empty block `number`, received `age` ago, whose finalized height trails it by one.
+    fn trailing_block_aged(number: u64, age: Duration) -> BlockChanges {
+        let mut msg = trailing_block(number);
+        msg.block.ts = chrono::Utc::now().naive_utc() - age;
+        msg
+    }
+
+    /// The number and the priority of every block a gateway was asked to commit.
+    type CommittedPriorities = Arc<std::sync::Mutex<Vec<(u64, WritePriority)>>>;
+
+    /// A gateway that records the number and the priority of every block it is asked to commit.
+    /// Its cursor is missing at startup and points at block `takeover_height` when read again.
+    fn priority_gateway(takeover_height: u64) -> (MockExtractorGateway, CommittedPriorities) {
+        let mut gw = MockExtractorGateway::new();
+        gw.expect_ensure_protocol_types()
+            .returning(|_| Ok(()));
+        let cursor_reads = AtomicUsize::new(0);
+        gw.expect_get_cursor()
+            .returning(move || match cursor_reads.fetch_add(1, Ordering::SeqCst) {
+                0 => Err(StorageError::NotFound("ExtractionState".into(), EXTRACTOR_NAME.into())),
+                _ => Ok((b"cursor".to_vec(), crate::testing::block(takeover_height).hash)),
+            });
+        gw.expect_get_block()
+            .returning(move |_| Ok(crate::testing::block(takeover_height)));
+        gw.expect_flushed_block_height()
+            .returning(|| None);
+        gw.expect_cache_tokens()
+            .returning(|_, _| ());
+        let committed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let committed_clone = committed.clone();
+        gw.expect_advance()
+            .returning(move |changes, _, _, priority| {
+                committed_clone
+                    .lock()
+                    .unwrap()
+                    .push((changes.block.number, priority));
+                Ok(())
+            });
+        (gw, committed)
+    }
+
+    #[tokio::test]
+    async fn test_extractor_at_the_chain_head_commits_old_finalized_blocks_at_head_priority() {
+        let (gw, committed) = priority_gateway(1);
+        let extractor = create_extractor(gw).await;
+        let finality_lag = Duration::minutes(18);
+
+        for (number, age) in [(1, finality_lag), (2, finality_lag), (3, Duration::seconds(5))] {
+            extractor
+                .process_full_block_message(
+                    trailing_block_aged(number, age),
+                    format!("cursor@{number}"),
+                    number - 1,
+                )
+                .await
+                .unwrap();
+        }
+        wait_for_commits(&extractor).await;
+
+        assert_eq!(*committed.lock().unwrap(), vec![(1, WritePriority::Head)]);
+    }
+
+    /// The number of every block a gateway was asked to commit, with whether the commit was
+    /// forced, and how many times it flushed its staged writes.
+    struct StopCommits {
+        advanced: Arc<std::sync::Mutex<Vec<(u64, bool)>>>,
+        staged_flushes: Arc<AtomicUsize>,
+    }
+
+    /// A gateway that records the blocks it commits and the flushes of its staged writes. Its
+    /// cursor is missing at startup and points at block `takeover_height` when read again.
+    fn stop_commit_gateway(takeover_height: u64) -> (MockExtractorGateway, StopCommits) {
+        let mut gw = MockExtractorGateway::new();
+        gw.expect_ensure_protocol_types()
+            .returning(|_| Ok(()));
+        let cursor_reads = AtomicUsize::new(0);
+        gw.expect_get_cursor()
+            .returning(move || match cursor_reads.fetch_add(1, Ordering::SeqCst) {
+                0 => Err(StorageError::NotFound("ExtractionState".into(), EXTRACTOR_NAME.into())),
+                _ => Ok((b"cursor".to_vec(), crate::testing::block(takeover_height).hash)),
+            });
+        gw.expect_get_block()
+            .returning(move |_| Ok(crate::testing::block(takeover_height)));
+        gw.expect_flushed_block_height()
+            .returning(|| None);
+        gw.expect_cache_tokens()
+            .returning(|_, _| ());
+        let commits = StopCommits {
+            advanced: Arc::new(std::sync::Mutex::new(Vec::new())),
+            staged_flushes: Arc::new(AtomicUsize::new(0)),
+        };
+        let advanced = commits.advanced.clone();
+        gw.expect_advance()
+            .returning(move |changes, _, force_commit, _| {
+                advanced
+                    .lock()
+                    .unwrap()
+                    .push((changes.block.number, force_commit));
+                Ok(())
+            });
+        let staged_flushes = commits.staged_flushes.clone();
+        gw.expect_commit_open_transaction()
+            .returning(move || {
+                staged_flushes.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            });
+        (gw, commits)
+    }
+
+    #[tokio::test]
+    async fn test_commit_final_blocks_commits_a_partial_batch() {
+        let (gw, commits) = stop_commit_gateway(1);
+        let extractor = create_extractor_with_batch_size(gw, 10).await;
+        process_trailing_blocks(&extractor, 1..=5).await;
+        assert!(
+            commits
+                .advanced
+                .lock()
+                .unwrap()
+                .is_empty(),
+            "the batch is not complete yet"
+        );
+
+        extractor
+            .commit_final_blocks()
+            .await
+            .expect("final blocks should commit");
+
+        // Block 5 carries final height 4, so blocks 1 to 3 are final and blocks 4 and 5 are not.
+        assert_eq!(
+            *commits.advanced.lock().unwrap(),
+            vec![(1, false), (2, false), (3, true)],
+            "the last final block forces the write"
+        );
+        assert_eq!(
+            commits
+                .staged_flushes
+                .load(Ordering::SeqCst),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn test_commit_final_blocks_skips_the_blocks_of_the_former_leader() {
+        let (gw, commits) = stop_commit_gateway(2);
+        let (channels, writer) = WriterChannels::follower();
+        let extractor = create_extractor_with_writer(gw, 10, Chain::Ethereum, writer).await;
+        process_trailing_blocks(&extractor, 1..=5).await;
+        channels.promote();
+        process_trailing_blocks(&extractor, 6..=6).await;
+
+        extractor
+            .commit_final_blocks()
+            .await
+            .expect("final blocks should commit");
+
+        // The former leader committed up to block 2. Block 6 makes blocks 1 to 4 final.
+        assert_eq!(*commits.advanced.lock().unwrap(), vec![(3, false), (4, true)]);
+    }
+
+    #[tokio::test]
+    async fn test_commit_final_blocks_writes_nothing_while_following() {
+        let (gw, commits) = stop_commit_gateway(1);
+        let (_channels, writer) = WriterChannels::follower();
+        let extractor = create_extractor_with_writer(gw, 10, Chain::Ethereum, writer).await;
+        process_trailing_blocks(&extractor, 1..=5).await;
+
+        extractor
+            .commit_final_blocks()
+            .await
+            .expect("a follower has nothing to commit");
+
+        assert!(commits
+            .advanced
+            .lock()
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            commits
+                .staged_flushes
+                .load(Ordering::SeqCst),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn test_commit_final_blocks_writes_nothing_before_the_first_block() {
+        let (gw, commits) = stop_commit_gateway(1);
+        let extractor = create_extractor_with_batch_size(gw, 10).await;
+
+        extractor
+            .commit_final_blocks()
+            .await
+            .expect("nothing to commit");
+
+        assert!(commits
+            .advanced
+            .lock()
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            commits
+                .staged_flushes
+                .load(Ordering::SeqCst),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn test_syncing_extractor_commits_at_backfill_priority() {
+        let (gw, committed) = priority_gateway(1);
+        let extractor = create_extractor(gw).await;
+        let age = Duration::days(3);
+
+        for number in 1..=3 {
+            extractor
+                .process_full_block_message(
+                    trailing_block_aged(number, age),
+                    format!("cursor@{number}"),
+                    number - 1,
+                )
+                .await
+                .unwrap();
+        }
+        wait_for_commits(&extractor).await;
+
+        assert_eq!(*committed.lock().unwrap(), vec![(1, WritePriority::Backfill)]);
+    }
+
+    #[tokio::test]
+    async fn test_promoted_follower_at_the_chain_head_takes_over_at_head_priority() {
+        let (gw, committed) = priority_gateway(1);
+        let (channels, writer) = WriterChannels::follower();
+        let extractor = create_extractor_with_writer(gw, 1, Chain::Ethereum, writer).await;
+        for number in 1..=4 {
+            extractor
+                .process_full_block_message(
+                    trailing_block_aged(number, Duration::minutes(18)),
+                    format!("cursor@{number}"),
+                    number - 1,
+                )
+                .await
+                .unwrap();
+        }
+
+        channels.promote();
+        extractor
+            .process_full_block_message(
+                trailing_block_aged(5, Duration::seconds(5)),
+                "cursor@5".into(),
+                4,
+            )
+            .await
+            .unwrap();
+        wait_for_commits(&extractor).await;
+
+        let committed = committed.lock().unwrap().clone();
+        assert_eq!(
+            committed
+                .iter()
+                .map(|(number, _)| *number)
+                .collect::<Vec<_>>(),
+            vec![2, 3]
+        );
+        assert!(
+            committed
+                .iter()
+                .all(|(_, priority)| *priority == WritePriority::Head),
+            "unexpected priorities: {committed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_follower_retains_drained_blocks_until_the_leader_commits_them() {
+        let mut gw = MockExtractorGateway::new();
+        gw.expect_ensure_protocol_types()
+            .returning(|_| Ok(()));
+        gw.expect_get_cursor()
+            .returning(|| Err(StorageError::NotFound("ExtractionState".into(), "x".into())));
+        gw.expect_advance().never();
+        gw.expect_cache_tokens().never();
+        let (channels, writer) = WriterChannels::follower();
+        let extractor = create_extractor_with_writer(gw, 1, Chain::Ethereum, writer).await;
+
+        let msg = process_trailing_blocks(&extractor, 1..=4)
+            .await
+            .unwrap();
+        assert_eq!(committing_numbers(&extractor).await, vec![1, 2]);
+        assert_eq!(msg.db_committed_block_height, None);
+
+        channels.leader_committed(1);
+        let msg = process_trailing_blocks(&extractor, 5..=5)
+            .await
+            .unwrap();
+
+        assert_eq!(committing_numbers(&extractor).await, vec![2, 3]);
+        assert_eq!(msg.db_committed_block_height, Some(1));
+    }
+
+    #[tokio::test]
+    async fn test_follower_caches_tokens_once_the_leader_commits_their_block() {
+        let mut gw = MockExtractorGateway::new();
+        gw.expect_ensure_protocol_types()
+            .returning(|_| Ok(()));
+        gw.expect_get_cursor()
+            .returning(|| Err(StorageError::NotFound("ExtractionState".into(), "x".into())));
+        gw.expect_advance().never();
+        let cached = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let cached_clone = cached.clone();
+        gw.expect_cache_tokens()
+            .returning(move |tokens, _| {
+                cached_clone
+                    .lock()
+                    .unwrap()
+                    .extend(tokens.iter().map(|t| t.symbol.clone()))
+            });
+        let (channels, writer) = WriterChannels::follower();
+        let extractor = create_extractor_with_writer(gw, 1, Chain::Ethereum, writer).await;
+        let mut first = trailing_block(1);
+        let usdc = Bytes::from_str("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48").unwrap();
+        first
+            .new_tokens
+            .insert(usdc.clone(), Token::new(&usdc, "USDC", 6, 0, &[], Chain::Ethereum, 100));
+
+        extractor
+            .process_full_block_message(first, "cursor@1".into(), 0)
+            .await
+            .unwrap();
+        process_trailing_blocks(&extractor, 2..=3).await;
+        assert!(cached.lock().unwrap().is_empty(), "tokens must wait for the leader's commit");
+
+        channels.leader_committed(1);
+        process_trailing_blocks(&extractor, 4..=4).await;
+
+        assert_eq!(*cached.lock().unwrap(), vec!["USDC".to_string()]);
+    }
+
+    /// A drained block whose only transaction changes the balance of each of `tokens`.
+    fn drained_block_with_balance_changes(number: u64, tokens: &[&Address]) -> DrainedBlock {
+        let mut block = trailing_block(number);
+        let tx = tycho_common::models::blockchain::Transaction::new(
+            Bytes::from(number).lpad(32, 0),
+            block.block.hash.clone(),
+            Bytes::zero(20),
+            None,
+            0,
+        );
+        let balances = tokens
+            .iter()
+            .map(|&token| {
+                let balance = ComponentBalance::new(
+                    token.clone(),
+                    Bytes::from(1u8),
+                    1.0,
+                    tx.hash.clone(),
+                    "pool",
+                );
+                (token.clone(), balance)
+            })
+            .collect();
+        block.txs_with_update = vec![TxWithChanges {
+            tx,
+            balance_changes: HashMap::from([("pool".to_string(), balances)]),
+            ..Default::default()
+        }];
+        Arc::new(BlockUpdateWithCursor::new(block, format!("cursor@{number}")))
+    }
+
+    #[test]
+    fn test_last_traded_in_takes_the_newest_block_of_each_token() {
+        let usdc = Bytes::from_str("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48").unwrap();
+        let weth = Bytes::from_str("c02aaa39b223fe8d0a0e5c4f27ead9083c756cc2").unwrap();
+        let blocks = [
+            drained_block_with_balance_changes(1, &[&usdc, &weth]),
+            drained_block_with_balance_changes(3, &[&weth]),
+            drained_block_with_balance_changes(2, &[&usdc]),
+            drained_block_with_balance_changes(4, &[]),
+        ];
+
+        let last_traded: HashMap<Address, NaiveDateTime> = last_traded_in(&blocks)
+            .into_iter()
+            .collect();
+
+        assert_eq!(
+            last_traded,
+            HashMap::from([
+                (usdc, crate::testing::block(2).ts),
+                (weth, crate::testing::block(3).ts),
+            ])
+        );
+    }
+
+    #[test]
+    fn test_last_traded_in_blocks_without_balance_changes_is_empty() {
+        let blocks = [Arc::new(BlockUpdateWithCursor::new(trailing_block(1), "cursor@1".into()))];
+
+        assert!(last_traded_in(&blocks).is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_promoted_follower_commits_only_blocks_above_the_former_leaders_height() {
+        let (gw, committed) = takeover_gateway(2);
+        let (channels, writer) = WriterChannels::follower();
+        let extractor = create_extractor_with_writer(gw, 1, Chain::Ethereum, writer).await;
+        process_trailing_blocks(&extractor, 1..=5).await;
+        assert_eq!(committing_numbers(&extractor).await, vec![1, 2, 3]);
+        assert!(committed.lock().unwrap().is_empty());
+
+        channels.promote();
+        process_trailing_blocks(&extractor, 6..=6).await;
+        wait_for_commits(&extractor).await;
+
+        assert_eq!(*committed.lock().unwrap(), vec![3, 4]);
+    }
+
+    #[tokio::test]
+    async fn test_extractor_promoted_during_its_cursor_read_takes_over_from_the_newer_cursor() {
+        let (channels, writer) = WriterChannels::follower();
+        let channels = Arc::new(channels);
+        let mut gw = MockExtractorGateway::new();
+        gw.expect_ensure_protocol_types()
+            .returning(|_| Ok(()));
+        let cursor_reads = AtomicUsize::new(0);
+        let promote_on_read = channels.clone();
+        gw.expect_get_cursor()
+            .returning(move || {
+                // The former leader commits blocks 2 and 3 after the first read.
+                let height = match cursor_reads.fetch_add(1, Ordering::SeqCst) {
+                    0 => {
+                        promote_on_read.promote();
+                        1
+                    }
+                    _ => 3,
+                };
+                Ok((b"cursor".to_vec(), crate::testing::block(height).hash))
+            });
+        gw.expect_get_block().returning(|hash| {
+            (1..=3)
+                .map(crate::testing::block)
+                .find(|block| block.hash == hash)
+                .ok_or_else(|| StorageError::NotFound("Block".into(), hash.to_string()))
+        });
+        gw.expect_flushed_block_height()
+            .returning(|| None);
+        let committed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let committed_clone = committed.clone();
+        gw.expect_advance()
+            .returning(move |changes, _, _, _| {
+                committed_clone
+                    .lock()
+                    .unwrap()
+                    .push(changes.block.number);
+                Ok(())
+            });
+        let extractor = create_extractor_with_writer(gw, 1, Chain::Ethereum, writer).await;
+
+        process_trailing_blocks(&extractor, 2..=6).await;
+        wait_for_commits(&extractor).await;
+
+        assert_eq!(*committed.lock().unwrap(), vec![4]);
+    }
+
+    #[tokio::test]
+    async fn test_extractor_resumes_from_the_snapshot_cursor_without_reading_the_database() {
+        let mut gw = MockExtractorGateway::new();
+        gw.expect_ensure_protocol_types()
+            .returning(|_| Ok(()));
+        gw.expect_get_cursor().never();
+        gw.expect_get_block().never();
+        let resume = ResumeFrom::Snapshot {
+            role: Role::Leader,
+            cursor: Some(ExtractorCursor {
+                cursor: b"snapshot".to_vec(),
+                block: crate::testing::block(5),
+            }),
+        };
+
+        let extractor =
+            create_resuming_extractor(gw, 1, Chain::Ethereum, WriterStatus::leader(), resume).await;
+
+        assert_eq!(extractor.get_cursor().await, "snapshot");
+        assert_eq!(
+            extractor
+                .get_last_processed_block()
+                .await,
+            Some(crate::testing::block(5))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_extractor_without_a_snapshot_cursor_starts_from_the_beginning() {
+        let mut gw = MockExtractorGateway::new();
+        gw.expect_ensure_protocol_types()
+            .returning(|_| Ok(()));
+        gw.expect_get_cursor().never();
+        let resume = ResumeFrom::Snapshot { role: Role::Leader, cursor: None };
+
+        let extractor =
+            create_resuming_extractor(gw, 1, Chain::Ethereum, WriterStatus::leader(), resume).await;
+
+        assert_eq!(extractor.get_cursor().await, "");
+        assert_eq!(
+            extractor
+                .get_last_processed_block()
+                .await,
+            None
+        );
+    }
+
+    /// The snapshot was read while the process was a follower, and the process became the leader
+    /// before the build. The extractor follows from the snapshot cursor and takes over from the
+    /// newer database cursor on its first block, so it does not commit the former leader's blocks
+    /// a second time.
+    #[tokio::test]
+    async fn test_extractor_read_as_a_follower_in_the_snapshot_takes_over_from_the_database_cursor()
+    {
+        let mut gw = MockExtractorGateway::new();
+        gw.expect_ensure_protocol_types()
+            .returning(|_| Ok(()));
+        gw.expect_get_cursor()
+            .returning(|| Ok((b"cursor".to_vec(), crate::testing::block(3).hash)));
+        gw.expect_get_block()
+            .returning(|_| Ok(crate::testing::block(3)));
+        gw.expect_flushed_block_height()
+            .returning(|| None);
+        let committed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let committed_clone = committed.clone();
+        gw.expect_advance()
+            .returning(move |changes, _, _, _| {
+                committed_clone
+                    .lock()
+                    .unwrap()
+                    .push(changes.block.number);
+                Ok(())
+            });
+        let resume = ResumeFrom::Snapshot {
+            role: Role::Follower,
+            cursor: Some(ExtractorCursor {
+                cursor: b"snapshot".to_vec(),
+                block: crate::testing::block(1),
+            }),
+        };
+        let extractor =
+            create_resuming_extractor(gw, 1, Chain::Ethereum, WriterStatus::leader(), resume).await;
+
+        process_trailing_blocks(&extractor, 2..=6).await;
+        wait_for_commits(&extractor).await;
+
+        assert_eq!(*committed.lock().unwrap(), vec![4]);
+    }
+
+    #[tokio::test]
+    async fn test_promoted_follower_with_a_dci_plugin_restarts_instead_of_taking_over() {
+        let mut gw = following_gateway();
+        gw.expect_get_block().never();
+        let mut dci_plugin = MockExtractorExtension::new();
+        dci_plugin
+            .expect_cache_size()
+            .returning(|| 0);
+        dci_plugin
+            .expect_emit_cache_metrics()
+            .returning(|_, _| ());
+        let (channels, writer) = WriterChannels::follower();
+        let extractor = create_extractor_with_writer(gw, 1, Chain::Ethereum, writer)
+            .await
+            .with_dci_plugin(dci_plugin);
+        process_trailing_blocks(&extractor, 1..=4).await;
+        let retained = committing_numbers(&extractor).await;
+
+        channels.promote();
+        let result = extractor
+            .process_full_block_message(trailing_block(5), "cursor@5".into(), 4)
+            .await;
+
+        assert!(
+            matches!(result, Err(ExtractionError::RestartToTakeOver(ref name)) if name == EXTRACTOR_NAME),
+            "unexpected result: {result:?}"
+        );
+        assert_eq!(committing_numbers(&extractor).await, retained);
+    }
+
+    fn following_gateway() -> MockExtractorGateway {
+        let mut gw = MockExtractorGateway::new();
+        gw.expect_ensure_protocol_types()
+            .returning(|_| Ok(()));
+        gw.expect_get_cursor()
+            .returning(|| Err(StorageError::NotFound("ExtractionState".into(), "x".into())));
+        gw.expect_advance().never();
+        gw.expect_cache_tokens()
+            .returning(|_, _| ());
+        gw
+    }
+
+    async fn has_capacity_within(
+        extractor: &ProtocolExtractor<
+            MockExtractorGateway,
+            MockTokenPreProcessor,
+            MockExtractorExtension,
+        >,
+        timeout: std::time::Duration,
+    ) -> bool {
+        tokio::time::timeout(timeout, extractor.wait_for_capacity())
+            .await
+            .is_ok()
+    }
+
+    /// Processes empty blocks `numbers`, each `interval` of chain time after the previous one,
+    /// with finality trailing by one block. A following extractor then retains every block except
+    /// the last two.
+    async fn process_blocks_every(
+        extractor: &ProtocolExtractor<
+            MockExtractorGateway,
+            MockTokenPreProcessor,
+            MockExtractorExtension,
+        >,
+        numbers: std::ops::RangeInclusive<u64>,
+        interval: Duration,
+    ) {
+        let start = crate::testing::block(1).ts;
+        for number in numbers {
+            let mut msg = trailing_block(number);
+            msg.block.ts = start + interval * i32::try_from(number - 1).unwrap();
+            extractor
+                .process_full_block_message(msg, format!("cursor@{number}"), number - 1)
+                .await
+                .expect("block should process");
+        }
+    }
+
+    async fn following_extractor() -> (
+        WriterChannels,
+        ProtocolExtractor<MockExtractorGateway, MockTokenPreProcessor, MockExtractorExtension>,
+    ) {
+        let (channels, writer) = WriterChannels::follower();
+        let extractor =
+            create_extractor_with_writer(following_gateway(), 1, Chain::Ethereum, writer).await;
+        (channels, extractor)
+    }
+
+    const SHORT_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
+    /// Longer than two capacity polls.
+    const LONG_WAIT: std::time::Duration = std::time::Duration::from_millis(1_200);
+
+    #[tokio::test]
+    async fn test_follower_without_retained_blocks_takes_blocks() {
+        let (_channels, extractor) = following_extractor().await;
+        process_blocks_every(&extractor, 1..=2, Duration::hours(1)).await;
+        assert!(committing_numbers(&extractor)
+            .await
+            .is_empty());
+
+        assert!(has_capacity_within(&extractor, SHORT_WAIT).await);
+    }
+
+    #[tokio::test]
+    async fn test_follower_retaining_many_blocks_of_a_short_span_takes_blocks() {
+        let (_channels, extractor) = following_extractor().await;
+
+        process_blocks_every(&extractor, 1..=2_002, Duration::milliseconds(100)).await;
+
+        assert_eq!(
+            committing_numbers(&extractor)
+                .await
+                .len(),
+            2_000
+        );
+        assert!(has_capacity_within(&extractor, SHORT_WAIT).await);
+    }
+
+    #[tokio::test]
+    async fn test_follower_retaining_just_below_the_span_takes_blocks() {
+        let (_channels, extractor) = following_extractor().await;
+
+        process_blocks_every(&extractor, 1..=4, FOLLOWER_RETENTION_SPAN - Duration::seconds(1))
+            .await;
+
+        assert_eq!(committing_numbers(&extractor).await, vec![1, 2]);
+        assert!(has_capacity_within(&extractor, SHORT_WAIT).await);
+    }
+
+    #[tokio::test]
+    async fn test_follower_at_the_retention_span_waits_for_the_leader() {
+        let (channels, extractor) = following_extractor().await;
+        process_blocks_every(&extractor, 1..=6, FOLLOWER_RETENTION_SPAN / 3).await;
+        assert_eq!(committing_numbers(&extractor).await, vec![1, 2, 3, 4]);
+
+        assert!(
+            !has_capacity_within(&extractor, LONG_WAIT).await,
+            "retained blocks spanning exactly the limit must pause the follower"
+        );
+
+        channels.leader_committed(1);
+        assert!(
+            has_capacity_within(&extractor, LONG_WAIT).await,
+            "the leader's commit must release the follower"
+        );
+        assert_eq!(committing_numbers(&extractor).await, vec![2, 3, 4]);
+    }
+
+    #[tokio::test]
+    async fn test_follower_at_the_retention_span_continues_once_promoted() {
+        let (channels, extractor) = following_extractor().await;
+        process_blocks_every(&extractor, 1..=4, FOLLOWER_RETENTION_SPAN).await;
+        assert!(!has_capacity_within(&extractor, SHORT_WAIT).await);
+
+        channels.promote();
+
+        assert!(has_capacity_within(&extractor, LONG_WAIT).await);
+    }
+
+    #[tokio::test]
+    async fn test_leader_never_waits_for_capacity() {
+        let mut gw = MockExtractorGateway::new();
+        gw.expect_ensure_protocol_types()
+            .returning(|_| Ok(()));
+        gw.expect_get_cursor()
+            .returning(|| Err(StorageError::NotFound("ExtractionState".into(), "x".into())));
+        let extractor = create_extractor(gw).await;
+
+        assert!(has_capacity_within(&extractor, std::time::Duration::from_millis(50)).await);
+    }
+
+    #[tokio::test]
+    async fn test_takeover_fails_when_retained_blocks_do_not_continue_the_database() {
+        let (gw, committed) = takeover_gateway(1);
+        let (channels, writer) = WriterChannels::follower();
+        let extractor = create_extractor_with_writer(gw, 1, Chain::Ethereum, writer).await;
+        process_trailing_blocks(&extractor, 1..=5).await;
+        // Drop block 2, so the database ends at block 1 and the retained blocks start at 3.
+        extractor
+            .reorg_buffer
+            .lock()
+            .await
+            .release_committed(2);
+
+        channels.promote();
+        let result = extractor
+            .process_full_block_message(trailing_block(6), "cursor@6".into(), 5)
+            .await;
+
+        assert!(
+            matches!(result, Err(ExtractionError::ReorgBufferError(ref msg)) if msg.contains("start at 3")),
+            "unexpected takeover result: {result:?}"
+        );
+        assert!(committed.lock().unwrap().is_empty(), "nothing may be written over a gap");
+    }
+
+    #[tokio::test]
+    async fn test_takeover_fails_when_retained_blocks_fork_from_the_database() {
+        let mut floor = crate::testing::block(2);
+        floor.hash = Bytes::from(0xdead_u64).lpad(32, 0);
+        let (gw, committed) = takeover_gateway_at(floor);
+        let (channels, writer) = WriterChannels::follower();
+        let extractor = create_extractor_with_writer(gw, 1, Chain::Ethereum, writer).await;
+        process_trailing_blocks(&extractor, 1..=5).await;
+
+        channels.promote();
+        let result = extractor
+            .process_full_block_message(trailing_block(6), "cursor@6".into(), 5)
+            .await;
+
+        assert!(
+            matches!(result, Err(ExtractionError::ReorgBufferError(ref msg)) if msg.contains("Cannot take over") && msg.contains("parent hash")),
+            "unexpected takeover result: {result:?}"
+        );
+        assert!(committed.lock().unwrap().is_empty(), "nothing may be written onto another fork");
+    }
+
+    #[tokio::test]
+    async fn test_promoted_lagging_follower_drops_blocks_the_former_leader_committed() {
+        let (gw, committed) = takeover_gateway(5);
+        let (channels, writer) = WriterChannels::follower();
+        let extractor = create_extractor_with_writer(gw, 1, Chain::Ethereum, writer).await;
+        process_trailing_blocks(&extractor, 1..=3).await;
+
+        channels.promote();
+        let msg = process_trailing_blocks(&extractor, 4..=4)
+            .await
+            .unwrap();
+        assert_eq!(
+            msg.db_committed_block_height,
+            Some(3),
+            "the reported commit never exceeds the message's finality"
+        );
+        process_trailing_blocks(&extractor, 5..=8).await;
+        wait_for_commits(&extractor).await;
+
+        assert_eq!(*committed.lock().unwrap(), vec![6]);
+        assert_eq!(committing_numbers(&extractor).await, vec![6]);
     }
 
     #[tokio::test]
@@ -2343,6 +4036,172 @@ mod test {
         assert_eq!(res, "cursor");
     }
 
+    struct LogBuffer(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuffer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn capture_logs() -> (tracing::subscriber::DefaultGuard, Arc<std::sync::Mutex<Vec<u8>>>) {
+        let logs = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || LogBuffer(writer.clone()))
+            .with_ansi(false)
+            .finish();
+        (tracing::subscriber::set_default(subscriber), logs)
+    }
+
+    async fn extractor_with_estimate(
+        estimate: u64,
+    ) -> ProtocolExtractor<MockExtractorGateway, MockTokenPreProcessor, MockExtractorExtension>
+    {
+        let mut gw = MockExtractorGateway::new();
+        gw.expect_ensure_protocol_types()
+            .times(1)
+            .returning(|_| Ok(()));
+        gw.expect_get_cursor()
+            .times(1)
+            .returning(|| Ok(("cursor".into(), Bytes::default())));
+        gw.expect_get_block()
+            .times(1)
+            .returning(|_| Ok(Block::default()));
+        let mut extractor = create_extractor(gw).await;
+        extractor.chain_state = ChainState::new(chrono::Local::now().naive_utc(), estimate, 1);
+        extractor
+    }
+
+    async fn sync_progress_logs(block_number: u64, last_report_block_number: u64) -> String {
+        let extractor = extractor_with_estimate(100).await;
+        let (_guard, logs) = capture_logs();
+        let block = Block { number: block_number, ..Default::default() };
+
+        extractor
+            .report_sync_progress(&block, last_report_block_number, 60)
+            .await;
+
+        let logs = logs.lock().unwrap().clone();
+        String::from_utf8(logs).unwrap()
+    }
+
+    #[tokio::test]
+    async fn sync_progress_above_the_estimate_does_not_wrap() {
+        let logs = sync_progress_logs(200, 150).await;
+
+        assert!(!logs.contains("Failed to convert"), "{logs}");
+        assert!(logs.contains("00h00m"), "{logs}");
+    }
+
+    #[tokio::test]
+    async fn sync_progress_at_the_estimate_logs_zero_remaining() {
+        let logs = sync_progress_logs(100, 50).await;
+
+        assert!(!logs.contains("Failed to convert"), "{logs}");
+        assert!(logs.contains("00h00m"), "{logs}");
+    }
+
+    #[tokio::test]
+    async fn sync_progress_below_the_last_report_does_not_wrap() {
+        let logs = sync_progress_logs(90, 95).await;
+
+        assert!(logs.contains("blocks_processed=0"), "{logs}");
+    }
+
+    /// Starts a new extractor at block `first` the way the factory does, with a node that serves
+    /// `seconds` as (number, second) pairs, then sends it the blocks from `first` to `last`.
+    async fn run_new_extractor(
+        seconds: &[(u64, i64)],
+        first: u64,
+        last: u64,
+    ) -> Vec<NaiveDateTime> {
+        let mut gw = MockExtractorGateway::new();
+        gw.expect_ensure_protocol_types()
+            .returning(|_| Ok(()));
+        gw.expect_get_cursor()
+            .returning(|| Err(StorageError::NotFound("ExtractionState".into(), "test".into())));
+        gw.expect_flushed_block_height()
+            .returning(|| None);
+        let extractor = create_extractor(gw).await;
+        let second_of = |number: u64| {
+            seconds
+                .iter()
+                .find(|(n, _)| *n == number)
+                .map(|(_, second)| *second)
+                .unwrap()
+        };
+
+        // The factory sets the block before `first` in its second as the last processed block.
+        let (_server, rpc) = node(seconds).await;
+        let blocks = earlier_blocks_in_second(&rpc, Chain::Ethereum, first)
+            .await
+            .unwrap();
+        let (_first, earlier) = blocks.split_last().unwrap();
+        if let Some(before) = earlier.last() {
+            extractor
+                .set_block_before_start(before.clone())
+                .await;
+        }
+
+        let mut stamps = Vec::new();
+        for number in first..=last {
+            extractor
+                .handle_tick_scoped_data(pb_fixtures::pb_block_scoped_data(
+                    &tycho_pb::BlockChanges {
+                        block: Some(tycho_pb::Block {
+                            number,
+                            hash: Bytes::from(number).lpad(32, 0).to_vec(),
+                            parent_hash: Bytes::from(number - 1)
+                                .lpad(32, 0)
+                                .to_vec(),
+                            ts: u64::try_from(second_of(number)).unwrap(),
+                        }),
+                        ..Default::default()
+                    },
+                    Some(&format!("cursor@{number}")),
+                    Some(1),
+                ))
+                .await
+                .unwrap();
+            stamps.push(
+                extractor
+                    .get_last_processed_block()
+                    .await
+                    .unwrap()
+                    .ts,
+            );
+        }
+        stamps
+    }
+
+    #[tokio::test]
+    async fn test_extractors_starting_at_different_blocks_stamp_the_same() {
+        // Blocks 8, 9 and 10 share one second; block 7 is in the second before.
+        const SECOND: i64 = 1_700_000_000;
+        let node = [(7, SECOND - 1), (8, SECOND), (9, SECOND), (10, SECOND)];
+        let at = |micros| {
+            chrono::DateTime::from_timestamp(SECOND, 0)
+                .unwrap()
+                .naive_utc() +
+                Duration::microseconds(micros)
+        };
+
+        let from_10 = run_new_extractor(&node, 10, 10).await;
+        let from_8 = run_new_extractor(&node, 8, 10).await;
+
+        assert_eq!(from_10, vec![at(2)]);
+        assert_eq!(from_8, vec![at(0), at(1), at(2)]);
+    }
+
     #[tokio::test]
     async fn test_handle_tick_scoped_data() {
         let mut gw = MockExtractorGateway::new();
@@ -2354,7 +4213,7 @@ mod test {
             .returning(|| Ok(("cursor".into(), Bytes::default())));
         gw.expect_advance()
             .times(1)
-            .returning(|_, _, _| Ok(()));
+            .returning(|_, _, _, _| Ok(()));
         gw.expect_flushed_block_height()
             .returning(|| None);
         gw.expect_get_block()
@@ -2365,7 +4224,7 @@ mod test {
 
         extractor
             .handle_tick_scoped_data(pb_fixtures::pb_block_scoped_data(
-                tycho_pb::BlockChanges {
+                &tycho_pb::BlockChanges {
                     block: Some(pb_fixtures::pb_blocks(1)),
                     ..Default::default()
                 },
@@ -2379,7 +4238,7 @@ mod test {
 
         extractor
             .handle_tick_scoped_data(pb_fixtures::pb_block_scoped_data(
-                tycho_pb::BlockChanges {
+                &tycho_pb::BlockChanges {
                     block: Some(pb_fixtures::pb_blocks(2)),
                     ..Default::default()
                 },
@@ -2414,7 +4273,7 @@ mod test {
         let call_count_clone = call_count.clone();
         gw.expect_advance()
             .times(4)
-            .returning(move |_, _, _| {
+            .returning(move |_, _, _, _| {
                 rx.recv().unwrap();
                 call_count_clone.fetch_add(1, Ordering::SeqCst);
                 Ok(())
@@ -2427,7 +4286,7 @@ mod test {
 
         let scoped = |n: u64, fin: u64| {
             pb_fixtures::pb_block_scoped_data(
-                tycho_pb::BlockChanges {
+                &tycho_pb::BlockChanges {
                     block: Some(pb_fixtures::pb_blocks(n)),
                     ..Default::default()
                 },
@@ -2562,7 +4421,7 @@ mod test {
         let flushed_writer = flushed.clone();
         gw.expect_advance()
             .times(2)
-            .returning(move |changes, _, _| {
+            .returning(move |changes, _, _, _| {
                 if changes.block.number <= flush_through {
                     flushed_writer.fetch_max(changes.block.number, Ordering::SeqCst);
                 }
@@ -2577,7 +4436,7 @@ mod test {
         let extractor = create_extractor_with_batch_size(gw, 2).await;
         let scoped = |n: u64| {
             pb_fixtures::pb_block_scoped_data(
-                tycho_pb::BlockChanges {
+                &tycho_pb::BlockChanges {
                     block: Some(pb_fixtures::pb_blocks(n)),
                     ..Default::default()
                 },
@@ -2687,14 +4546,14 @@ mod test {
             .returning(|| Ok(("cursor".into(), Bytes::default())));
         gw.expect_advance()
             .times(0)
-            .returning(|_, _, _| Ok(()));
+            .returning(|_, _, _, _| Ok(()));
         gw.expect_get_block()
             .times(1)
             .returning(|_| Ok(Block::default()));
 
         let extractor = create_extractor(gw).await;
 
-        let inp = pb_fixtures::pb_block_scoped_data((), None, None);
+        let inp = pb_fixtures::pb_block_scoped_data(&(), None, None);
         let res = extractor
             .handle_tick_scoped_data(inp)
             .await;
@@ -2702,7 +4561,7 @@ mod test {
         match res {
             Ok(Some(_)) => panic!("Expected Ok(None) but got Ok(Some(..))"),
             Ok(None) => (), // This is the expected case
-            Err(_) => panic!("Expected Ok(None) but got Err(..)"),
+            Err(e) => panic!("Expected Ok(None) but got Err({e:?})"),
         }
         assert_eq!(extractor.get_cursor().await, "cursor@420");
     }
@@ -2720,7 +4579,7 @@ mod test {
             .returning(|| Ok(("cursor".into(), Bytes::default())));
         gw.expect_advance()
             .times(1)
-            .returning(|_, _, _| Ok(()));
+            .returning(|_, _, _, _| Ok(()));
         gw.expect_flushed_block_height()
             .returning(|| None);
         gw.expect_get_block()
@@ -2739,7 +4598,7 @@ mod test {
 
         extractor
             .handle_tick_scoped_data(pb_fixtures::pb_block_scoped_data(
-                tycho_pb::BlockChanges { block: Some(block_1), ..Default::default() },
+                &tycho_pb::BlockChanges { block: Some(block_1), ..Default::default() },
                 Some(format!("cursor@{}", 1).as_str()),
                 Some(1),
             ))
@@ -2750,7 +4609,7 @@ mod test {
 
         extractor
             .handle_tick_scoped_data(pb_fixtures::pb_block_scoped_data(
-                tycho_pb::BlockChanges { block: Some(block_2), ..Default::default() },
+                &tycho_pb::BlockChanges { block: Some(block_2), ..Default::default() },
                 Some(format!("cursor@{}", 2).as_str()),
                 Some(2),
             ))
@@ -2773,7 +4632,7 @@ mod test {
 
         extractor
             .handle_tick_scoped_data(pb_fixtures::pb_block_scoped_data(
-                tycho_pb::BlockChanges { block: Some(block_3), ..Default::default() },
+                &tycho_pb::BlockChanges { block: Some(block_3), ..Default::default() },
                 Some(format!("cursor@{}", 3).as_str()),
                 Some(2),
             ))
@@ -2808,7 +4667,7 @@ mod test {
         let persisted_by_mock = Arc::clone(&persisted);
         gw.expect_advance()
             .times(2)
-            .returning(move |changes, _, _| {
+            .returning(move |changes, _, _, _| {
                 persisted_by_mock
                     .lock()
                     .unwrap()
@@ -2830,7 +4689,7 @@ mod test {
             block.ts = timestamp;
             let message = extractor
                 .handle_tick_scoped_data(pb_fixtures::pb_block_scoped_data(
-                    tycho_pb::BlockChanges { block: Some(block), ..Default::default() },
+                    &tycho_pb::BlockChanges { block: Some(block), ..Default::default() },
                     Some(format!("cursor@{number}").as_str()),
                     Some(number),
                 ))
@@ -2841,13 +4700,13 @@ mod test {
             broadcast.push(message.block.number);
         }
 
-        if let Some(handle) = extractor
+        let commit_handle = extractor
             .gateway
             .commit_handle
             .lock()
             .await
-            .take()
-        {
+            .take();
+        if let Some(handle) = commit_handle {
             handle.await.unwrap().unwrap();
         }
 
@@ -2965,6 +4824,10 @@ mod test {
             100,
         );
         let ret = vec![t3.clone()];
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the test runs on a multi-thread runtime (`flavor = \"multi_thread\"`)"
+        )]
         preprocessor
             .expect_get_tokens()
             .return_once(|_, balance_owner_store, _| {
@@ -3036,7 +4899,8 @@ mod test {
             HashMap::from([("pt_1".to_string(), ProtocolType::default())]),
             preprocessor,
             None,
-            None,
+            WriterStatus::leader(),
+            ResumeFrom::Database,
         )
         .await
         .expect("Extractor init failed");
@@ -3170,7 +5034,8 @@ mod test {
             HashMap::from([("pt_1".to_string(), ProtocolType::default())]),
             preprocessor,
             None,
-            None,
+            WriterStatus::leader(),
+            ResumeFrom::Database,
         )
         .await
         .expect("extractor init failed");
@@ -3196,7 +5061,9 @@ mod test {
     /// `pb_vm_block_changes(block_num)`. This method strips balance changes and token balances
     /// to avoid triggering TVL code paths, which would require the CachedGateway to be setup.
     fn make_partial_block_with_data(block_num: u64, partial_index: u32) -> BlockScopedData {
-        let mut msg = pb_fixtures::pb_vm_block_changes(block_num as u8 + partial_index as u8);
+        let mut msg = pb_fixtures::pb_vm_block_changes(
+            u8::try_from(block_num).unwrap() + u8::try_from(partial_index).unwrap(),
+        );
         msg.block = Some(pb_fixtures::pb_blocks(block_num));
         for tx in &mut msg.changes {
             // Rename a protocol type to be consistent with extractor fixtures.
@@ -3213,7 +5080,7 @@ mod test {
             }
         }
         let mut bsd = pb_fixtures::pb_block_scoped_data(
-            msg,
+            &msg,
             Some(&format!("cursor@{block_num}_p{partial_index}")),
             Some(block_num),
         );
@@ -3222,11 +5089,27 @@ mod test {
         bsd
     }
 
+    #[tokio::test]
+    async fn test_follower_partial_block_reports_the_leaders_committed_height() {
+        let (channels, writer) = WriterChannels::follower();
+        let extractor =
+            create_extractor_with_writer(following_gateway(), 1, Chain::Ethereum, writer).await;
+        channels.leader_committed(3);
+
+        let msg = extractor
+            .handle_tick_scoped_data(make_partial_block_with_data(5, 0))
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(msg.db_committed_block_height, Some(3));
+    }
+
     /// Helper: build a full `BlockScopedData` with complete block data from
     /// `pb_vm_block_changes(block_num)`. This method strips balance changes and token balances to
     /// avoid triggering TVL code paths, which would require the CachedGateway to be setup.
     fn make_full_block_with_data(block_num: u64, final_block_height: u64) -> BlockScopedData {
-        let mut msg = pb_fixtures::pb_vm_block_changes(block_num as u8);
+        let mut msg = pb_fixtures::pb_vm_block_changes(u8::try_from(block_num).unwrap());
         msg.block = Some(pb_fixtures::pb_blocks(block_num));
         for tx in &mut msg.changes {
             // Rename a protocol type to be consistent with extractor fixtures.
@@ -3243,7 +5126,7 @@ mod test {
             }
         }
         pb_fixtures::pb_block_scoped_data(
-            msg,
+            &msg,
             Some(&format!("cursor@{block_num}")),
             Some(final_block_height),
         )
@@ -3270,7 +5153,7 @@ mod test {
         // doesn't satisfy count_blocks_before(final_block_height) >= 1.
         gw.expect_advance()
             .times(0)
-            .returning(|_, _, _| Ok(()));
+            .returning(|_, _, _, _| Ok(()));
         gw.expect_flushed_block_height()
             .returning(|| None);
 
@@ -3386,7 +5269,7 @@ mod test {
             .returning(|_| Ok(Block::default()));
         gw.expect_advance()
             .times(0)
-            .returning(|_, _, _| Ok(()));
+            .returning(|_, _, _, _| Ok(()));
 
         let extractor = create_extractor(gw).await;
 
@@ -3414,7 +5297,7 @@ mod test {
             .returning(|_| Ok(Block::default()));
         gw.expect_advance()
             .times(0)
-            .returning(|_, _, _| Ok(()));
+            .returning(|_, _, _, _| Ok(()));
         gw.expect_flushed_block_height()
             .returning(|| None);
 
@@ -3423,7 +5306,7 @@ mod test {
         // Block 1
         extractor
             .handle_tick_scoped_data(pb_fixtures::pb_block_scoped_data(
-                tycho_pb::BlockChanges {
+                &tycho_pb::BlockChanges {
                     block: Some(pb_fixtures::pb_blocks(1)),
                     ..Default::default()
                 },
@@ -3460,7 +5343,7 @@ mod test {
             .returning(|_| Ok(Block::default()));
         gw.expect_advance()
             .times(0)
-            .returning(|_, _, _| Ok(()));
+            .returning(|_, _, _, _| Ok(()));
         // Revert lookups: contracts, protocol states, protocol components, component
         // balances, account balances.
         gw.expect_flushed_block_height()
@@ -3481,7 +5364,7 @@ mod test {
         // ── Block 1: empty anchor ──
         extractor
             .handle_tick_scoped_data(pb_fixtures::pb_block_scoped_data(
-                tycho_pb::BlockChanges {
+                &tycho_pb::BlockChanges {
                     block: Some(pb_fixtures::pb_blocks(1)),
                     ..Default::default()
                 },
@@ -3576,7 +5459,7 @@ mod test {
             .returning(|_| Ok(Block::default()));
         gw.expect_advance()
             .times(0)
-            .returning(|_, _, _| Ok(()));
+            .returning(|_, _, _, _| Ok(()));
         gw.expect_flushed_block_height()
             .returning(|| None);
         gw.expect_get_contracts()
@@ -3595,7 +5478,7 @@ mod test {
         // ── Block 1: empty anchor ──
         extractor
             .handle_tick_scoped_data(pb_fixtures::pb_block_scoped_data(
-                tycho_pb::BlockChanges {
+                &tycho_pb::BlockChanges {
                     block: Some(pb_fixtures::pb_blocks(1)),
                     ..Default::default()
                 },
@@ -3691,11 +5574,11 @@ mod test {
         block: u64,
         finality: u64,
         txs: Vec<TransactionChanges>,
-    ) {
+    ) -> ExtractorMsg {
         let cursor = format!("cursor@{block}");
         extractor
             .handle_tick_scoped_data(pb_fixtures::pb_block_scoped_data(
-                PbBlockChanges {
+                &PbBlockChanges {
                     block: Some(pb_fixtures::pb_blocks(block)),
                     changes: txs,
                     ..Default::default()
@@ -3705,7 +5588,7 @@ mod test {
             ))
             .await
             .unwrap()
-            .unwrap();
+            .unwrap()
     }
 
     async fn partial_block(
@@ -3714,10 +5597,10 @@ mod test {
         partial_index: u32,
         finality: u64,
         txs: Vec<TransactionChanges>,
-    ) {
+    ) -> ExtractorMsg {
         let cursor = format!("cursor@{block}_p{partial_index}");
         let mut partial = pb_fixtures::pb_block_scoped_data(
-            PbBlockChanges {
+            &PbBlockChanges {
                 block: Some(pb_fixtures::pb_blocks(block)),
                 changes: txs,
                 ..Default::default()
@@ -3731,7 +5614,7 @@ mod test {
             .handle_tick_scoped_data(partial)
             .await
             .unwrap()
-            .unwrap();
+            .unwrap()
     }
 
     fn component_creation_tx(
@@ -3809,7 +5692,7 @@ mod test {
             .returning(|_| Ok(Block::default()));
         gw.expect_advance()
             .times(0)
-            .returning(|_, _, _| Ok(()));
+            .returning(|_, _, _, _| Ok(()));
         gw.expect_flushed_block_height()
             .returning(|| None);
         gw.expect_get_contracts()
@@ -3843,6 +5726,224 @@ mod test {
         gw
     }
 
+    async fn create_extractor_with_pause_registry(
+        gw: MockExtractorGateway,
+        pause_registry: Arc<RwLock<PauseRegistry>>,
+    ) -> TestExtractor {
+        create_extractor(gw)
+            .await
+            .with_pause_registry(pause_registry)
+    }
+
+    fn queue_pause_event(registry: &RwLock<PauseRegistry>, event: PauseEvent) {
+        registry
+            .write()
+            .unwrap()
+            .apply_for_test(TEST_PROTOCOL, event);
+    }
+
+    fn component_ids(ids: &[&str]) -> HashSet<ComponentId> {
+        ids.iter()
+            .map(ToString::to_string)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn test_pause_events_pause_and_unpause() {
+        let mut gw = revert_test_gateway();
+        gw.expect_get_component_tvls()
+            .times(1)
+            .returning(|_| Ok(HashMap::new()));
+        let registry = Arc::<RwLock<PauseRegistry>>::default();
+        let extractor = create_extractor_with_pause_registry(gw, Arc::clone(&registry)).await;
+
+        queue_pause_event(&registry, PauseEvent::Pause("pool".into()));
+        let paused = full_block(&extractor, 1, 1, vec![]).await;
+        queue_pause_event(&registry, PauseEvent::Unpause("pool".into()));
+        let unpaused = full_block(&extractor, 2, 1, vec![]).await;
+
+        assert_eq!(paused.paused_components, component_ids(&["pool"]));
+        assert!(paused.unpaused_components.is_empty());
+        assert!(unpaused.paused_components.is_empty());
+        assert_eq!(unpaused.unpaused_components, component_ids(&["pool"]));
+        assert!(unpaused.component_tvl.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_pause_events_unpause_tvl() {
+        let mut gw = revert_test_gateway();
+        gw.expect_get_component_tvls()
+            .withf(|ids| ids == ["pool"])
+            .times(1)
+            .returning(|_| Ok(HashMap::from([("pool".to_string(), 12.5)])));
+        let registry = Arc::<RwLock<PauseRegistry>>::default();
+        let extractor = create_extractor_with_pause_registry(gw, Arc::clone(&registry)).await;
+        queue_pause_event(&registry, PauseEvent::Pause("pool".into()));
+        queue_pause_event(&registry, PauseEvent::Unpause("pool".into()));
+
+        let msg = full_block(&extractor, 1, 1, vec![]).await;
+
+        assert_eq!(msg.unpaused_components, component_ids(&["pool"]));
+        assert_eq!(msg.component_tvl, HashMap::from([("pool".to_string(), 12.5)]));
+    }
+
+    #[tokio::test]
+    async fn test_pause_events_new_component_already_paused() {
+        let registry = Arc::<RwLock<PauseRegistry>>::default();
+        let extractor =
+            create_extractor_with_pause_registry(revert_test_gateway(), Arc::clone(&registry))
+                .await;
+        queue_pause_event(&registry, PauseEvent::Pause("pool".into()));
+        let before_creation = full_block(&extractor, 1, 1, vec![]).await;
+
+        let creation =
+            full_block(&extractor, 2, 1, vec![component_creation_tx(2, 1, "pool", &[])]).await;
+
+        assert_eq!(before_creation.paused_components, component_ids(&["pool"]));
+        assert!(creation
+            .new_protocol_components
+            .contains_key("pool"));
+        assert_eq!(creation.paused_components, component_ids(&["pool"]));
+    }
+
+    #[tokio::test]
+    async fn test_pause_events_partial_blocks() {
+        let registry = Arc::<RwLock<PauseRegistry>>::default();
+        let extractor =
+            create_extractor_with_pause_registry(revert_test_gateway(), Arc::clone(&registry))
+                .await;
+
+        queue_pause_event(&registry, PauseEvent::Pause("a".into()));
+        let first = partial_block(&extractor, 1, 0, 1, vec![]).await;
+        let second = partial_block(&extractor, 1, 1, 1, vec![]).await;
+        queue_pause_event(&registry, PauseEvent::Pause("b".into()));
+        let third = partial_block(&extractor, 1, 2, 1, vec![]).await;
+        queue_pause_event(&registry, PauseEvent::Pause("c".into()));
+        let full = extractor
+            .collect_and_process_full_block("cursor@1".to_string(), 1, None)
+            .await
+            .unwrap()
+            .unwrap();
+        let next = partial_block(&extractor, 2, 0, 1, vec![]).await;
+
+        assert_eq!(first.paused_components, component_ids(&["a"]));
+        assert!(second.paused_components.is_empty());
+        assert_eq!(third.paused_components, component_ids(&["b"]));
+        assert!(full.paused_components.is_empty());
+        assert_eq!(next.paused_components, component_ids(&["c"]));
+    }
+
+    #[tokio::test]
+    async fn test_pause_events_full_revert() {
+        let registry = Arc::<RwLock<PauseRegistry>>::default();
+        let extractor =
+            create_extractor_with_pause_registry(revert_test_gateway(), Arc::clone(&registry))
+                .await;
+        full_block(&extractor, 1, 1, vec![]).await;
+        full_block(&extractor, 2, 1, vec![]).await;
+        queue_pause_event(&registry, PauseEvent::Pause("pool".into()));
+
+        let revert = extractor
+            .handle_revert(undo_to(1))
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert!(revert.revert);
+        assert_eq!(revert.paused_components, component_ids(&["pool"]));
+    }
+
+    #[tokio::test]
+    async fn test_pause_events_partial_revert() {
+        let registry = Arc::<RwLock<PauseRegistry>>::default();
+        let extractor =
+            create_extractor_with_pause_registry(revert_test_gateway(), Arc::clone(&registry))
+                .await;
+        full_block(&extractor, 1, 1, vec![]).await;
+        partial_block(&extractor, 2, 0, 1, vec![]).await;
+        queue_pause_event(&registry, PauseEvent::Pause("pool".into()));
+
+        let revert = extractor
+            .handle_revert(undo_to(1))
+            .await
+            .unwrap()
+            .unwrap();
+        let partial = partial_block(&extractor, 2, 0, 1, vec![]).await;
+        let full = extractor
+            .collect_and_process_full_block("cursor@2".to_string(), 1, None)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(revert.partial_block_index, Some(0));
+        assert_eq!(revert.paused_components, component_ids(&["pool"]));
+        assert!(partial.paused_components.is_empty());
+        assert!(full.paused_components.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_pause_events_unpause_with_new_tvl() {
+        let mut gw = revert_test_gateway();
+        gw.expect_get_component_tvls().times(0);
+        let registry = Arc::<RwLock<PauseRegistry>>::default();
+        let extractor = create_extractor_with_pause_registry(gw, Arc::clone(&registry)).await;
+        queue_pause_event(&registry, PauseEvent::Pause("pool".into()));
+        queue_pause_event(&registry, PauseEvent::Unpause("pool".into()));
+        let mut msg = BlockAggregatedChanges {
+            component_tvl: HashMap::from([("pool".to_string(), 7.0)]),
+            ..Default::default()
+        };
+
+        extractor
+            .add_pause_events(&mut msg)
+            .await
+            .unwrap();
+
+        assert_eq!(msg.unpaused_components, component_ids(&["pool"]));
+        assert_eq!(msg.component_tvl, HashMap::from([("pool".to_string(), 7.0)]));
+    }
+
+    #[tokio::test]
+    async fn test_pause_events_tvl_read_error() {
+        let mut gw = revert_test_gateway();
+        gw.expect_get_component_tvls()
+            .times(1)
+            .returning(|_| Err(StorageError::Unexpected("db down".to_string())));
+        gw.expect_get_component_tvls()
+            .times(1)
+            .returning(|_| Ok(HashMap::new()));
+        let registry = Arc::<RwLock<PauseRegistry>>::default();
+        let extractor = create_extractor_with_pause_registry(gw, Arc::clone(&registry)).await;
+        queue_pause_event(&registry, PauseEvent::Pause("pool".into()));
+        queue_pause_event(&registry, PauseEvent::Unpause("pool".into()));
+        let mut failed = BlockAggregatedChanges::default();
+        let mut next = BlockAggregatedChanges::default();
+
+        let failed_result = extractor
+            .add_pause_events(&mut failed)
+            .await;
+        extractor
+            .add_pause_events(&mut next)
+            .await
+            .unwrap();
+
+        assert!(failed_result.is_err());
+        assert_eq!(next.unpaused_components, component_ids(&["pool"]));
+    }
+
+    #[tokio::test]
+    async fn test_pause_events_nothing_paused() {
+        let extractor =
+            create_extractor_with_pause_registry(revert_test_gateway(), Arc::default()).await;
+
+        let msg =
+            full_block(&extractor, 1, 1, vec![component_creation_tx(1, 1, "pool", &[])]).await;
+
+        assert!(msg.paused_components.is_empty());
+        assert!(msg.unpaused_components.is_empty());
+        assert!(msg.component_tvl.is_empty());
+    }
+
     #[tokio::test]
     async fn test_revert_hash_miss_purges_from_target_height() {
         // Design rule 2: the undo names height 3 under a hash we never sealed. Our copy
@@ -3850,7 +5951,7 @@ mod test {
         let extractor = create_extractor_with_batch_size(revert_test_gateway(), 1).await;
         extractor
             .handle_tick_scoped_data(pb_fixtures::pb_block_scoped_data(
-                tycho_pb::BlockChanges {
+                &tycho_pb::BlockChanges {
                     block: Some(pb_fixtures::pb_blocks(1)),
                     ..Default::default()
                 },
@@ -3909,7 +6010,7 @@ mod test {
         let extractor = create_extractor(no_lookup_gateway()).await;
         extractor
             .handle_tick_scoped_data(pb_fixtures::pb_block_scoped_data(
-                tycho_pb::BlockChanges {
+                &tycho_pb::BlockChanges {
                     block: Some(pb_fixtures::pb_blocks(1)),
                     ..Default::default()
                 },
@@ -3966,7 +6067,7 @@ mod test {
         let extractor = create_extractor_with_batch_size(revert_test_gateway(), 1).await;
         extractor
             .handle_tick_scoped_data(pb_fixtures::pb_block_scoped_data(
-                tycho_pb::BlockChanges {
+                &tycho_pb::BlockChanges {
                     block: Some(pb_fixtures::pb_blocks(1)),
                     ..Default::default()
                 },
@@ -4043,7 +6144,7 @@ mod test {
         let extractor = create_extractor(no_lookup_gateway()).await;
         extractor
             .handle_tick_scoped_data(pb_fixtures::pb_block_scoped_data(
-                tycho_pb::BlockChanges {
+                &tycho_pb::BlockChanges {
                     block: Some(pb_fixtures::pb_blocks(1)),
                     ..Default::default()
                 },
@@ -4075,7 +6176,7 @@ mod test {
         let extractor = create_extractor(no_lookup_gateway()).await;
         extractor
             .handle_tick_scoped_data(pb_fixtures::pb_block_scoped_data(
-                tycho_pb::BlockChanges {
+                &tycho_pb::BlockChanges {
                     block: Some(pb_fixtures::pb_blocks(1)),
                     ..Default::default()
                 },
@@ -4119,7 +6220,7 @@ mod test {
         let extractor = create_extractor(no_lookup_gateway()).await;
         extractor
             .handle_tick_scoped_data(pb_fixtures::pb_block_scoped_data(
-                tycho_pb::BlockChanges {
+                &tycho_pb::BlockChanges {
                     block: Some(pb_fixtures::pb_blocks(1)),
                     ..Default::default()
                 },
@@ -4164,7 +6265,7 @@ mod test {
         let extractor = create_extractor_with_batch_size(revert_test_gateway(), 1).await;
         extractor
             .handle_tick_scoped_data(pb_fixtures::pb_block_scoped_data(
-                tycho_pb::BlockChanges {
+                &tycho_pb::BlockChanges {
                     block: Some(pb_fixtures::pb_blocks(1)),
                     ..Default::default()
                 },
@@ -4219,7 +6320,7 @@ mod test {
         let extractor = create_extractor(no_lookup_gateway()).await;
         extractor
             .handle_tick_scoped_data(pb_fixtures::pb_block_scoped_data(
-                tycho_pb::BlockChanges {
+                &tycho_pb::BlockChanges {
                     block: Some(pb_fixtures::pb_blocks(1)),
                     ..Default::default()
                 },
@@ -4792,7 +6893,7 @@ mod test {
             .returning(|_| Ok(Block::default()));
         gw.expect_advance()
             .times(0)
-            .returning(|_, _, _| Ok(()));
+            .returning(|_, _, _, _| Ok(()));
         gw.expect_flushed_block_height()
             .returning(|| None);
         gw.expect_get_contracts()
@@ -4837,7 +6938,7 @@ mod test {
             .times(1)
             .returning(|_| Ok(Block::default()));
         gw.expect_advance()
-            .returning(|_, _, _| Ok(()));
+            .returning(|_, _, _, _| Ok(()));
         // The write never lands: retention must keep the drained block reachable.
         gw.expect_flushed_block_height()
             .returning(|| None);
@@ -4919,7 +7020,7 @@ mod test {
             .returning(|_| Ok(Block::default()));
         let flushed_writer = flushed.clone();
         gw.expect_advance()
-            .returning(move |changes, _, _| {
+            .returning(move |changes, _, _, _| {
                 flushed_writer.fetch_max(changes.block.number, Ordering::SeqCst);
                 Ok(())
             });
@@ -5064,7 +7165,7 @@ mod test {
                     .returning(|_| Ok(Block::default()));
                 gw.expect_advance()
                     .times(0)
-                    .returning(|_, _, _| Ok(()));
+                    .returning(|_, _, _, _| Ok(()));
                 gw.expect_flushed_block_height()
                     .returning(|| None);
                 gw.expect_get_contracts()
@@ -5183,7 +7284,7 @@ mod test {
                     .times(1)
                     .returning(|_| Ok(Block::default()));
                 gw.expect_advance()
-                    .returning(|_, _, _| Ok(()));
+                    .returning(|_, _, _, _| Ok(()));
                 // The write never lands: the creation stays reachable in the committing
                 // section.
                 gw.expect_flushed_block_height()
@@ -5473,6 +7574,10 @@ mod test_serial_db {
             .build()
             .await
             .expect("failed to build postgres gateway");
+        cached_gw
+            .increment_writer_epoch()
+            .await
+            .expect("the epoch increment should succeed");
 
         let gw = ExtractorPgGateway::new("test", Chain::Ethereum, 1000, cached_gw);
         (gw, chain_id)
@@ -5714,7 +7819,7 @@ mod test_serial_db {
                                 balance: Bytes::from(&[0u8]),
                                 balance_float: 10.0,
                                 modify_tx: VM_TX_HASH_1.parse().unwrap(),
-                                component_id: component_id.clone(),
+                                component_id,
                             },
                         )]),
                     )]),
@@ -5738,7 +7843,7 @@ mod test_serial_db {
     }
 
     // Tests a forward call with a native contract creation and an account update
-    #[ignore]
+    #[ignore = "requires a running Postgres"]
     #[tokio::test]
     async fn test_forward_native_protocol() {
         run_against_db(|pool| async move {
@@ -5761,7 +7866,7 @@ mod test_serial_db {
                 ..Default::default()
             }];
 
-            gw.advance(&msg, "cursor@500", false)
+            gw.advance(&msg, "cursor@500", false, WritePriority::Head)
                 .await
                 .expect("upsert should succeed");
 
@@ -5791,7 +7896,7 @@ mod test_serial_db {
             let msg = vm_creation_and_update();
             let exp = vm_account(0);
 
-            gw.advance(&msg, "cursor@500", true)
+            gw.advance(&msg, "cursor@500", true, WritePriority::Head)
                 .await
                 .expect("upsert should succeed");
 
@@ -5824,7 +7929,7 @@ mod test_serial_db {
                     None,
                     &BlockOrTimestamp::Block(BlockIdentifier::Number((
                         Chain::Ethereum,
-                        msg.block.number as i64,
+                        i64::try_from(msg.block.number).unwrap(),
                     ))),
                 )
                 .await
@@ -5874,6 +7979,11 @@ mod test_serial_db {
                 .await
                 .unwrap();
 
+            cached_gw
+                .increment_writer_epoch()
+                .await
+                .expect("the epoch increment should succeed");
+
             let gw = ExtractorPgGateway::new(
                 "native_name",
                 Chain::Ethereum,
@@ -5905,7 +8015,8 @@ mod test_serial_db {
                 protocol_types,
                 get_mocked_token_pre_processor(),
                 None,
-                None,
+                WriterStatus::leader(),
+                ResumeFrom::Database,
             )
                 .await
                 .expect("Failed to create extractor");
@@ -5919,7 +8030,13 @@ mod test_serial_db {
             }
 
             // Wait for the extractor to finish processing
-            if let Some(handle) = extractor.gateway.commit_handle.lock().await.take() {
+            let commit_handle = extractor
+                .gateway
+                .commit_handle
+                .lock()
+                .await
+                .take();
+            if let Some(handle) = commit_handle {
                 handle.await.unwrap().unwrap();
             }
 
@@ -6060,6 +8177,11 @@ mod test_serial_db {
                 .await
                 .unwrap();
 
+            cached_gw
+                .increment_writer_epoch()
+                .await
+                .expect("the epoch increment should succeed");
+
             let gw = ExtractorPgGateway::new(
                 "vm_name",
                 Chain::Ethereum,
@@ -6091,7 +8213,8 @@ mod test_serial_db {
                 protocol_types,
                 preprocessor,
                 None,
-                None,
+                WriterStatus::leader(),
+                ResumeFrom::Database,
             )
                 .await
                 .expect("Failed to create extractor");
@@ -6105,7 +8228,13 @@ mod test_serial_db {
             }
 
             // Wait for the extractor to finish processing
-            if let Some(handle) = extractor.gateway.commit_handle.lock().await.take() {
+            let commit_handle = extractor
+                .gateway
+                .commit_handle
+                .lock()
+                .await
+                .take();
+            if let Some(handle) = commit_handle {
                 handle.await.unwrap().unwrap();
             }
 
@@ -6210,7 +8339,7 @@ mod test_serial_db {
                         token: Bytes::from_str(USDC_ADDRESS).unwrap(),
                         balance: Bytes::from("0x00000064"),
                         modify_tx:Bytes::from_str("0x0000000000000000000000000000000000000000000000000000000000007532").unwrap(),
-                        account: account1.clone(),
+                        account: account1,
                         }),
                     ])),
                     (account2.clone(), HashMap::from([
@@ -6218,7 +8347,7 @@ mod test_serial_db {
                         token: Bytes::from_str(USDC_ADDRESS).unwrap(),
                         balance: Bytes::from("0x00000001"),
                         modify_tx:Bytes::from_str("0x0000000000000000000000000000000000000000000000000000000000007531").unwrap(),
-                        account: account2.clone(),
+                        account: account2,
                         }),
                     ]))
                 ]),
@@ -6269,6 +8398,11 @@ mod test_serial_db {
                 .await
                 .unwrap();
 
+            cached_gw
+                .increment_writer_epoch()
+                .await
+                .expect("the epoch increment should succeed");
+
             let gw = ExtractorPgGateway::new("vm_name", Chain::Ethereum, 0, cached_gw.clone());
             let protocol_types = HashMap::from([
                 ("pt_1".to_string(), ProtocolType::default()),
@@ -6295,22 +8429,26 @@ mod test_serial_db {
                 protocol_types,
                 preprocessor,
                 None,
-                None,
+                WriterStatus::leader(),
+                ResumeFrom::Database,
             )
             .await
             .expect("Failed to create extractor");
 
             // Send a sequence of block scoped data with the same timestamp.
-            let base_ts = db_fixtures::yesterday_midnight()
-                .and_utc()
-                .timestamp() as u64;
+            let base_ts = u64::try_from(
+                db_fixtures::yesterday_midnight()
+                    .and_utc()
+                    .timestamp(),
+            )
+            .unwrap();
             let versions = [1, 2, 3, 4];
 
             let inp_sequence = versions
                 .into_iter()
                 .map(|version| {
                     pb_fixtures::pb_block_scoped_data(
-                        tycho_pb::BlockChanges {
+                        &tycho_pb::BlockChanges {
                             block: Some(tycho_pb::Block {
                                 number: version,
                                 hash: Bytes::from(version)
@@ -6344,13 +8482,13 @@ mod test_serial_db {
             }
 
             // Wait for the extractor to finish processing
-            if let Some(handle) = extractor
+            let commit_handle = extractor
                 .gateway
                 .commit_handle
                 .lock()
                 .await
-                .take()
-            {
+                .take();
+            if let Some(handle) = commit_handle {
                 handle.await.unwrap().unwrap();
             }
 
@@ -6371,7 +8509,7 @@ mod test_serial_db {
             // New block #4 should have the same timestamp as block #3.
             extractor
                 .handle_tick_scoped_data(pb_fixtures::pb_block_scoped_data(
-                    tycho_pb::BlockChanges {
+                    &tycho_pb::BlockChanges {
                         block: Some(tycho_pb::Block {
                             number: 4,
                             hash: Bytes::from(4_u64).lpad(32, 0).to_vec(),
@@ -6407,27 +8545,27 @@ mod test_serial_db {
     ) -> impl Iterator<Item = crate::pb::sf::substreams::rpc::v2::BlockScopedData> {
         vec![
             pb_fixtures::pb_block_scoped_data(
-                pb_fixtures::pb_native_block_changes(1),
+                &pb_fixtures::pb_native_block_changes(1),
                 Some(format!("cursor@{}", 1).as_str()),
                 Some(1), // Syncing (buffered)
             ),
             pb_fixtures::pb_block_scoped_data(
-                pb_fixtures::pb_native_block_changes(2),
+                &pb_fixtures::pb_native_block_changes(2),
                 Some(format!("cursor@{}", 2).as_str()),
                 Some(1), // Buffered
             ),
             pb_fixtures::pb_block_scoped_data(
-                pb_fixtures::pb_native_block_changes(3),
+                &pb_fixtures::pb_native_block_changes(3),
                 Some(format!("cursor@{}", 3).as_str()),
                 Some(1), // Buffered
             ),
             pb_fixtures::pb_block_scoped_data(
-                pb_fixtures::pb_native_block_changes(4),
+                &pb_fixtures::pb_native_block_changes(4),
                 Some(format!("cursor@{}", 4).as_str()),
                 Some(1), // Buffered
             ),
             pb_fixtures::pb_block_scoped_data(
-                pb_fixtures::pb_native_block_changes(5),
+                &pb_fixtures::pb_native_block_changes(5),
                 Some(format!("cursor@{}", 5).as_str()),
                 Some(3), // Buffered + flush 1 + 2
             ),
@@ -6439,27 +8577,27 @@ mod test_serial_db {
     ) -> impl Iterator<Item = crate::pb::sf::substreams::rpc::v2::BlockScopedData> {
         vec![
             pb_fixtures::pb_block_scoped_data(
-                pb_fixtures::pb_vm_block_changes(1),
+                &pb_fixtures::pb_vm_block_changes(1),
                 Some(format!("cursor@{}", 1).as_str()),
                 Some(1), // Syncing (buffered)
             ),
             pb_fixtures::pb_block_scoped_data(
-                pb_fixtures::pb_vm_block_changes(2),
+                &pb_fixtures::pb_vm_block_changes(2),
                 Some(format!("cursor@{}", 2).as_str()),
                 Some(1), // Buffered
             ),
             pb_fixtures::pb_block_scoped_data(
-                pb_fixtures::pb_vm_block_changes(3),
+                &pb_fixtures::pb_vm_block_changes(3),
                 Some(format!("cursor@{}", 3).as_str()),
                 Some(1), // Buffered
             ),
             pb_fixtures::pb_block_scoped_data(
-                pb_fixtures::pb_vm_block_changes(4),
+                &pb_fixtures::pb_vm_block_changes(4),
                 Some(format!("cursor@{}", 4).as_str()),
                 Some(1), // Buffered
             ),
             pb_fixtures::pb_block_scoped_data(
-                pb_fixtures::pb_vm_block_changes(5),
+                &pb_fixtures::pb_vm_block_changes(5),
                 Some(format!("cursor@{}", 5).as_str()),
                 Some(3), // Buffered + flush 1 + 2
             ),

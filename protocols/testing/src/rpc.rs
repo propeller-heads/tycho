@@ -2,9 +2,12 @@ use alloy::{
     contract::{ContractInstance, Interface},
     dyn_abi::DynSolValue,
     eips::{eip1898::BlockId, BlockNumberOrTag},
-    primitives::{address, Address, U256},
+    primitives::{address, Address, Bytes, U256},
     providers::{Provider, ProviderBuilder},
-    rpc::types::Block,
+    rpc::types::{
+        state::{AccountOverride, StateOverride},
+        Block, TransactionRequest,
+    },
     transports::http::reqwest::Url,
 };
 use miette::{IntoDiagnostic, WrapErr};
@@ -22,8 +25,8 @@ pub struct RPCProvider {
 }
 
 impl RPCProvider {
-    pub fn new(url: String) -> Self {
-        let url = url.as_str().parse().unwrap();
+    pub fn new(url: &str) -> Self {
+        let url = url.parse().unwrap();
         RPCProvider { url }
     }
 
@@ -71,6 +74,35 @@ impl RPCProvider {
         }
     }
 
+    /// The return data of an `eth_call` of `calldata`, at `block_number`, to an address whose
+    /// code a state override sets to `code`, so a contract runs against the chain's state without
+    /// being deployed.
+    pub async fn call_code(
+        &self,
+        code: Bytes,
+        calldata: Bytes,
+        block_number: u64,
+    ) -> miette::Result<Bytes> {
+        // An address no contract occupies; the override gives it `code`.
+        let to = address!("0x00000000000000000000000000000000ba1a4ce5");
+        let overrides: StateOverride =
+            [(to, AccountOverride { code: Some(code), ..AccountOverride::default() })]
+                .into_iter()
+                .collect();
+        let provider = ProviderBuilder::new().connect_http(self.url.clone());
+        provider
+            .call(
+                TransactionRequest::default()
+                    .to(to)
+                    .input(calldata.into()),
+            )
+            .overrides(overrides)
+            .block(BlockId::from(block_number))
+            .await
+            .into_diagnostic()
+            .wrap_err("eth_call with the code override failed")
+    }
+
     pub async fn get_block_header(&self, block_number: u64) -> miette::Result<Block> {
         let provider = ProviderBuilder::new().connect_http(self.url.clone());
         let block_id: BlockId = BlockId::from(block_number);
@@ -109,10 +141,23 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn call_code_runs_the_given_code_against_the_chain() {
+        let eth_rpc_url = env::var("RPC_URL").expect("Missing RPC_URL in environment");
+        let rpc_provider = RPCProvider::new(&eth_rpc_url);
+        // CHAINID PUSH1 0 MSTORE PUSH1 32 PUSH1 0 RETURN: returns the chain id as one word.
+        let code = Bytes::from_str("0x4660005260206000f3").unwrap();
+        let returned = rpc_provider
+            .call_code(code, Bytes::new(), 21998530)
+            .await
+            .unwrap();
+        assert_eq!(U256::from_be_slice(&returned), U256::from(1));
+    }
+
+    #[tokio::test]
     async fn get_token_balance_native_token() {
         let eth_rpc_url = env::var("RPC_URL").expect("Missing RPC_URL in environment");
 
-        let rpc_provider = RPCProvider::new(eth_rpc_url);
+        let rpc_provider = RPCProvider::new(&eth_rpc_url);
         let token_address = address!("0x0000000000000000000000000000000000000000");
         let wallet_address = address!("0x787B8840100d9BaAdD7463f4a73b5BA73B00C6cA");
         let block_number = 21998530;
@@ -132,7 +177,7 @@ mod tests {
     async fn get_token_balance_erc20_token() {
         let eth_rpc_url = env::var("RPC_URL").expect("Missing RPC_URL in environment");
 
-        let rpc_provider = RPCProvider::new(eth_rpc_url);
+        let rpc_provider = RPCProvider::new(&eth_rpc_url);
         let token_address = address!("0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
         let wallet_address = address!("0x787B8840100d9BaAdD7463f4a73b5BA73B00C6cA");
         let block_number = 21998530;
@@ -198,7 +243,7 @@ mod tests {
             }
         });
 
-        let rpc_provider = RPCProvider::new(format!("http://{address}"));
+        let rpc_provider = RPCProvider::new(&format!("http://{address}"));
         let component = address!("0x1111111111111111111111111111111111111111");
 
         assert_eq!(
@@ -242,7 +287,7 @@ mod tests {
     async fn get_block_header() {
         let eth_rpc_url = env::var("RPC_URL").expect("Missing RPC_URL in environment");
 
-        let rpc_provider = RPCProvider::new(eth_rpc_url);
+        let rpc_provider = RPCProvider::new(&eth_rpc_url);
         let block_number = 21998530;
 
         let block_header = rpc_provider

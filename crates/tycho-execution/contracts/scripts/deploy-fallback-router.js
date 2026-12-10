@@ -3,7 +3,7 @@ const hre = require("hardhat");
 const {deployCreate2} = require("./utils");
 
 // Deploys the fallback router named by FALLBACK_ROUTER: `propamm` (the default),
-// `metric`, `bebop` or `hashflow`.
+// `metric`, `bebop`, `hashflow`, `native`, `liquorice`, `baibai` or `elfomofi`.
 //
 // Every fallback router takes three per-chain singletons: Uniswap V4's PoolManager,
 // Fluid's liquidity layer and the Uniswap V3 static quoter. The first two come
@@ -15,14 +15,25 @@ const {deployCreate2} = require("./utils");
 //
 // BebopFallbackRouter also takes the Bebop settlement and router, from the chain's
 // `rfq:bebop` entry. HashflowFallbackRouter also takes the Hashflow router, from the
-// chain's `rfq:hashflow` entry.
+// chain's `rfq:hashflow` entry. NativeFallbackRouter also takes the Native router, from
+// the chain's `rfq:native` entry. LiquoriceFallbackRouter also takes the Liquorice
+// settlement and balance manager, from the chain's `rfq:liquorice` entry; Liquorice
+// must then allow the router as a solver. BaibaiFallbackRouter also takes the BaiBai
+// entrypoint, from the chain's `pamm:baibai` entry; BaiBai charges the router its own
+// taker fee, so it should whitelist the router. ElfomofiFallbackRouter also takes
+// ElFomoFi's router, from the chain's `pamm:elfomofi` entry; it calls it with the
+// partner id ElFomoFi assigned to Tycho, which covers any Tycho contract as the caller.
 //
-// Then deploy the matching executor with deploy-executors.js: add an entry with
-// the printed router address to executor_deployments.json (`fallback` for
+// Then deploy the matching executor with deploy-executors.js: add an entry with the
+// printed router address to executor_deployments.json (`fallback` for
 // PropAMMFallbackExecutor, `fallback:rfq:metric` for MetricFallbackExecutor,
 // `fallback:rfq:bebop` for BebopFallbackExecutor, `fallback:rfq:hashflow` for
-// HashflowFallbackExecutor). A Bebop or Hashflow router also needs its address as
-// `fallback_router` under its protocol in protocol_specific_addresses.json.
+// HashflowFallbackExecutor, `fallback:rfq:native` for NativeFallbackExecutor,
+// `fallback:rfq:liquorice` for LiquoriceFallbackExecutor, `fallback:pamm:baibai` for
+// BaibaiFallbackExecutor, `fallback:pamm:elfomofi` for ElfomofiFallbackExecutor). A
+// Bebop, Hashflow, Native or Liquorice router also needs its address as
+// `fallback_router` under its protocol in protocol_specific_addresses.json; Native
+// also needs `router_v6` there.
 const executorDeployments = require("../../config/executor_deployments.json");
 
 const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
@@ -32,13 +43,20 @@ const ROUTERS = {
     metric: "MetricFallbackRouter",
     bebop: "BebopFallbackRouter",
     hashflow: "HashflowFallbackRouter",
+    native: "NativeFallbackRouter",
+    liquorice: "LiquoriceFallbackRouter",
+    baibai: "BaibaiFallbackRouter",
+    elfomofi: "ElfomofiFallbackRouter",
 };
 
 // Eden Network's Uniswap V3 static quoter, per chain:
 // https://github.com/eden-network/uniswap-v3-static-quoter#deployments
+// `FALLBACK_STATIC_QUOTER_CHAINS` in the Rust gas estimator lists these chains, to budget
+// the Uniswap V3 fallback quote; change it with this map.
 const STATIC_QUOTERS = {
     ethereum: "0xc80f61d1bdAbD8f5285117e1558fDDf8C64870FE",
     base: "0x28aF629a9F3ECE3c8D9F0b7cCf6349708CeC8cFb",
+    polygon: "0x7637Aaeb5BD58269B782726680d83f72C651aE74",
 };
 
 async function main() {
@@ -86,6 +104,47 @@ async function main() {
         }
         args.push(hashflowRouter);
     }
+    if (kind === "native") {
+        const nativeRouter = deployments["rfq:native"]?.args?.[0];
+        if (!nativeRouter) {
+            throw new Error(
+                `No rfq:native entry for network '${base}' in ` +
+                "executor_deployments.json: the Native router is needed"
+            );
+        }
+        args.push(nativeRouter);
+    }
+    if (kind === "liquorice") {
+        const liquoriceArgs = deployments["rfq:liquorice"]?.args;
+        if (!liquoriceArgs) {
+            throw new Error(
+                `No rfq:liquorice entry for network '${base}' in ` +
+                "executor_deployments.json: the Liquorice settlement and balance " +
+                "manager are needed"
+            );
+        }
+        args.push(...liquoriceArgs);
+    }
+    if (kind === "baibai") {
+        const entrypoint = deployments["pamm:baibai"]?.args?.[0];
+        if (!entrypoint) {
+            throw new Error(
+                `No pamm:baibai entry for network '${base}' in ` +
+                "executor_deployments.json: the BaiBai entrypoint is needed"
+            );
+        }
+        args.push(entrypoint);
+    }
+    if (kind === "elfomofi") {
+        const elfomofiRouter = deployments["pamm:elfomofi"]?.args?.[0];
+        if (!elfomofiRouter) {
+            throw new Error(
+                `No pamm:elfomofi entry for network '${base}' in ` +
+                "executor_deployments.json: ElFomoFi's router is needed"
+            );
+        }
+        args.push(elfomofiRouter);
+    }
 
     console.log(`Deploying ${contractName} to ${network} with:`);
     console.log(
@@ -107,6 +166,19 @@ async function main() {
     }
     if (kind === "hashflow") {
         console.log(`- hashflowRouter: ${args[3]}`);
+    }
+    if (kind === "native") {
+        console.log(`- nativeRouterV6: ${args[3]}`);
+    }
+    if (kind === "liquorice") {
+        console.log(`- liquoriceSettlement: ${args[3]}`);
+        console.log(`- liquoriceBalanceManager: ${args[4]}`);
+    }
+    if (kind === "baibai") {
+        console.log(`- baibaiEntrypoint: ${args[3]}`);
+    }
+    if (kind === "elfomofi") {
+        console.log(`- elfomofiRouter: ${args[3]}`);
     }
 
     await deployCreate2({

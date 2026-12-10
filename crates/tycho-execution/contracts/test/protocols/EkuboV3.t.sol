@@ -8,7 +8,13 @@ import {
     IFlashAccountant,
     ILocker
 } from "@ekubo-v3/interfaces/IFlashAccountant.sol";
-import {Constants} from "../Constants.sol";
+import {
+    ALICE,
+    Constants,
+    USDC_ADDR,
+    USDT_ADDR,
+    WETH_ADDR
+} from "../Constants.sol";
 import {SafeTransferLib} from "@solady/utils/SafeTransferLib.sol";
 import {LibCall} from "@solady/utils/LibCall.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
@@ -29,6 +35,10 @@ import {
 import {
     SignedExclusiveSwap
 } from "@ekubo-v3/extensions/SignedExclusiveSwap.sol";
+import {
+    EKUBO_V3_SIGNED_EXCLUSIVE_SWAP,
+    EkuboV3Deployment
+} from "../deployments/EkuboV3.sol";
 
 // Handles callbacks directly and receives the native token directly.
 // Abstract so that only the most derived contract passes the
@@ -58,7 +68,8 @@ abstract contract EkuboV3StandaloneLocker is EkuboV3Executor, ILocker {
         uint256 amount = uint128(bytes16(msg.data[36:52]));
 
         if (tokenIn != ETH_ADDRESS) {
-            IERC20(tokenIn).transfer(receiver, amount);
+            // Safe transfer for tokens without a return value (USDT).
+            SafeTransferLib.safeTransfer(tokenIn, receiver, amount);
         }
         bytes memory res = handleCallback(msg.data);
         assembly ("memory-safe") {
@@ -126,14 +137,6 @@ contract EkuboV3ExecutorTest is Constants, TestUtils {
 
     modifier setUpFork(uint256 blockNumber) {
         vm.createSelectFork(vm.rpcUrl("mainnet"), blockNumber);
-        // TODO: remove once Foundry stable includes the Fusaka hardfork mapping.
-        // Forks use the chain's hardfork, not foundry.toml's evm_version.
-        // The current stable (Dec 2024) predates Fusaka (Dec 2025),
-        // so Osaka opcodes aren't enabled for post-Fusaka blocks.
-        // See: https://github.com/foundry-rs/foundry/issues/13040
-        address(vm)
-            .call(abi.encodeWithSignature("setEvmVersion(string)", "osaka"));
-
         _;
     }
 
@@ -426,14 +429,12 @@ contract LiquidityHelper {
         int128 liquidity
     ) external {
         // Start payment tracking before lock.
-        // slither-disable-next-line unused-return
         LibCall.callContract(
             CORE_ADDRESS,
             abi.encodeWithSelector(
                 IFlashAccountant.startPayments.selector, poolKey.token0
             )
         );
-        // slither-disable-next-line unused-return
         LibCall.callContract(
             CORE_ADDRESS,
             abi.encodeWithSelector(
@@ -441,7 +442,6 @@ contract LiquidityHelper {
             )
         );
 
-        // slither-disable-next-line unused-return
         LibCall.callContract(
             CORE_ADDRESS,
             abi.encodePacked(
@@ -478,14 +478,12 @@ contract LiquidityHelper {
             );
         }
 
-        // slither-disable-next-line unused-return
         LibCall.callContract(
             CORE_ADDRESS,
             abi.encodeWithSelector(
                 IFlashAccountant.completePayments.selector, poolKey.token0
             )
         );
-        // slither-disable-next-line unused-return
         LibCall.callContract(
             CORE_ADDRESS,
             abi.encodeWithSelector(
@@ -509,10 +507,6 @@ contract EkuboV3RobinhoodExecutorTest is Constants, TestUtils {
 
     modifier setUpFork(uint256 blockNumber) {
         vm.createSelectFork(vm.rpcUrl("robinhood"), blockNumber);
-        // Precautionary, mirroring the mainnet fork workaround; Foundry
-        // defaults unknown chains to the latest hardfork.
-        address(vm)
-            .call(abi.encodeWithSignature("setEvmVersion(string)", "osaka"));
         _;
     }
 
@@ -551,17 +545,13 @@ contract EkuboV3RobinhoodExecutorTest is Constants, TestUtils {
     }
 }
 
-contract TychoRouterForEkuboV3Test is TychoRouterTestSetup {
+contract TychoRouterForEkuboV3Test is TychoRouterTestSetup, EkuboV3Deployment {
     function getForkBlock() public pure override returns (uint256) {
         return 24218590;
     }
 
     function setUp() public virtual override {
         super.setUp();
-
-        // TODO: remove once Foundry stable includes the Fusaka hardfork mapping.
-        address(vm)
-            .call(abi.encodeWithSignature("setEvmVersion(string)", "osaka"));
 
         // Remove delegations
         vm.etch(ALICE, "");

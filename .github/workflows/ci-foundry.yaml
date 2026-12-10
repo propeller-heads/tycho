@@ -1,16 +1,19 @@
 name: Foundry CI
 
 on:
+  # No path filter on pull_request_target and merge_group. Path filtering is
+  # handled inside the `changes` job so that the skip-* jobs below always
+  # execute on every PR and merge queue group. GitHub branch protection
+  # requires a check to appear (pass or skip) on each commit — if the workflow
+  # never runs, required checks remain pending and block the PR.
   pull_request_target:
-  # No path filter here. Path filtering is handled inside the `changes` job so
-  # that the skip-* jobs below always execute on every PR. GitHub branch
-  # protection requires a check to appear (pass or skip) on each commit — if
-  # the workflow never runs, required checks remain pending and block the PR.
+  merge_group:
   push:
     branches: [ main ]
     paths:
       - 'crates/tycho-execution/contracts/**'
       - 'crates/tycho-execution/config/executor_deployments.json'
+      - 'crates/tycho-execution/config/test_executor_addresses.json'
       - 'protocols/adapter-integration/evm/**'
       - 'crates/tycho-simulation/token-proxy-contracts/**'
       - 'protocols/testing/fixtures/**'
@@ -20,42 +23,62 @@ permissions:
   contents: read
 
 jobs:
-  # Detects whether any Foundry-relevant paths changed in the PR.
-  # Real CI jobs run only when this outputs foundry == 'true', or when triggered
-  # outside a PR (push/workflow_dispatch). The matching skip-* jobs run otherwise,
-  # producing green checks so branch protection rules that require
-  # "Foundry CI / <job-name>" are satisfied on every PR.
+  # Detects whether any Foundry-relevant paths changed in the PR, or in the
+  # merge queue group (diffed against the group's base on main), and whether
+  # this workflow already passed on the group's PR for the same file tree.
+  # On a PR or merge queue group, the matching skip-* jobs run in place of the
+  # real CI jobs only when this outputs foundry == 'false' or pr-run-passed ==
+  # 'true', producing green checks so branch protection rules that require
+  # "Foundry CI / <job-name>" are satisfied. An empty output (detection failed) runs the real jobs.
+  # Outside a PR (push/workflow_dispatch) the real jobs always run.
   changes:
     name: Detect Foundry changes
     runs-on: ubuntu-latest
     # continue-on-error so non-PR triggers (push, workflow_dispatch) don't block
     # dependent jobs if changed-files has no base ref to compare against.
     continue-on-error: true
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
     outputs:
       foundry: ${{ steps.filter.outputs.any_changed }}
+      pr-run-passed: ${{ steps.pr-run.outputs.passed }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
         with:
           persist-credentials: false
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
-      # `executor_deployments.json` and `protocols/testing/fixtures` feed
-      # `RuntimeBytecodeFixtures.t.sol`, which forge test runs with the rest.
+      # Files outside a project that its forge tests read are listed under
+      # `fs_permissions` in the project's `foundry.toml`.
       - uses: tj-actions/changed-files@48d8f15b2aaa3d255ca5af3eba4870f807ce6b3c  # v45
         id: filter
         with:
           files: |
             crates/tycho-execution/contracts/**
             crates/tycho-execution/config/executor_deployments.json
+            crates/tycho-execution/config/test_executor_addresses.json
             protocols/adapter-integration/evm/**
             crates/tycho-simulation/token-proxy-contracts/**
             protocols/testing/fixtures/**
+            mise.toml
+            mise.lock
             .github/workflows/ci-foundry.yaml
+
+      # A failed lookup leaves the output empty, which runs the real jobs.
+      - uses: ./.github/actions/pr-run-passed
+        id: pr-run
+        if: github.event_name == 'merge_group'
+        continue-on-error: true
+        with:
+          workflow: ci-foundry.yaml
+          pr-event: pull_request_target
 
   forge-test:
     name: Forge build, fmt, test (${{ matrix.project.path }})
     needs: [ changes ]
-    if: needs.changes.outputs.foundry == 'true' || github.event_name != 'pull_request_target'
+    if: (needs.changes.outputs.foundry != 'false' && needs.changes.outputs.pr-run-passed != 'true') || !(github.event_name == 'pull_request_target' || github.event_name == 'merge_group')
     runs-on: ubuntu-latest
     timeout-minutes: 30
     # forge test runs fork-controlled Solidity (and can shell out via ffi) with
@@ -79,6 +102,7 @@ jobs:
       BSC_RPC_URL: ${{ secrets.BSC_RPC_URL_ARCHIVE }}
       POLYGON_RPC_URL: ${{ secrets.POLYGON_RPC_URL_ARCHIVE }}
       ROBINHOOD_RPC_URL: ${{ secrets.ROBINHOOD_RPC_URL_ARCHIVE }}
+      ELYSIUM_RPC_URL: ${{ secrets.ELYSIUM_RPC_URL_ARCHIVE }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
         with:
@@ -93,49 +117,61 @@ jobs:
             | grep "^${{ matrix.project.path }}/" \
             | xargs -r git submodule update --init --depth 1 --recursive --
 
-      - name: Install Foundry
-        uses: foundry-rs/foundry-toolchain@de808b1eea699e761c404bda44ba8f21aba30b2c  # v1
+      - uses: jdx/mise-action@82a612c5ab8bcda7cc5db6b7e81a8e7584c3dc6e  # v5.2.3
+        with:
+          version: 2026.10.25
+          install_args: foundry
+          cache_save: ${{ github.event_name != 'pull_request_target' }}
 
       - name: Check formatting
         run: forge fmt --check
 
+      - name: Lint
+        if: matrix.project.path == 'crates/tycho-execution/contracts'
+        run: forge lint --report-unused-suppressions --deny notes
+
       - name: Run tests
+        if: matrix.project.path != 'crates/tycho-execution/contracts'
         run: forge test -vvv
 
-      - name: Gas snapshot
-        run: NO_COLOR=1 forge snapshot >> "$GITHUB_STEP_SUMMARY"
+      # forge snapshot runs the whole suite and fails if any test fails, so it
+      # replaces forge test here instead of running the suite a second time.
+      - name: Run tests and gas snapshot
         if: matrix.project.path == 'crates/tycho-execution/contracts'
+        # bash adds pipefail, so a failing test still fails the step through tee.
+        shell: bash
+        run: NO_COLOR=1 forge snapshot -vvv | tee -a "$GITHUB_STEP_SUMMARY"
 
   # One skip job per matrix entry so each check name matches exactly what branch
   # protection requires ("Foundry CI / Forge build, fmt, test (<path>)").
   forge-test-skip-execution:
     name: Forge build, fmt, test (crates/tycho-execution/contracts)
     needs: [ changes ]
-    if: needs.changes.outputs.foundry != 'true' && github.event_name == 'pull_request_target'
+    if: (needs.changes.outputs.foundry == 'false' || needs.changes.outputs.pr-run-passed == 'true') && (github.event_name == 'pull_request_target' || github.event_name == 'merge_group')
     runs-on: ubuntu-latest
     steps:
-      - run: echo "No Foundry changes detected, skipping forge-test"
+      - run: echo "No Foundry changes, or the PR run passed on this tree; skipping forge-test"
 
   forge-test-skip-adapter:
     name: Forge build, fmt, test (protocols/adapter-integration/evm)
     needs: [ changes ]
-    if: needs.changes.outputs.foundry != 'true' && github.event_name == 'pull_request_target'
+    if: (needs.changes.outputs.foundry == 'false' || needs.changes.outputs.pr-run-passed == 'true') && (github.event_name == 'pull_request_target' || github.event_name == 'merge_group')
     runs-on: ubuntu-latest
     steps:
-      - run: echo "No Foundry changes detected, skipping forge-test"
+      - run: echo "No Foundry changes, or the PR run passed on this tree; skipping forge-test"
 
   forge-test-skip-token-proxy:
     name: Forge build, fmt, test (crates/tycho-simulation/token-proxy-contracts)
     needs: [ changes ]
-    if: needs.changes.outputs.foundry != 'true' && github.event_name == 'pull_request_target'
+    if: (needs.changes.outputs.foundry == 'false' || needs.changes.outputs.pr-run-passed == 'true') && (github.event_name == 'pull_request_target' || github.event_name == 'merge_group')
     runs-on: ubuntu-latest
     steps:
-      - run: echo "No Foundry changes detected, skipping forge-test"
+      - run: echo "No Foundry changes, or the PR run passed on this tree; skipping forge-test"
 
   slither:
     name: Slither static analysis
     needs: [ changes ]
-    if: needs.changes.outputs.foundry == 'true' || github.event_name != 'pull_request_target'
+    if: (needs.changes.outputs.foundry != 'false' && needs.changes.outputs.pr-run-passed != 'true') || !(github.event_name == 'pull_request_target' || github.event_name == 'merge_group')
     runs-on: ubuntu-latest
     timeout-minutes: 20
     # No secrets here, but it compiles fork code; gate for consistency.
@@ -154,15 +190,20 @@ jobs:
             | grep "^crates/tycho-execution/contracts/" \
             | xargs -r git submodule update --init --depth 1 --recursive --
 
-      - uses: crytic/slither-action@f197989dea5b53e986d0f88c60a034ddd77ec9a8  # v0.4.1
+      - uses: jdx/mise-action@82a612c5ab8bcda7cc5db6b7e81a8e7584c3dc6e  # v5.2.3
         with:
-          target: 'crates/tycho-execution/contracts/'
-          slither-args: '--filter-paths crates/tycho-execution/contracts/lib/ --exclude unindexed-event-address'
+          version: 2026.10.25
+          install_args: foundry python uv pipx:slither-analyzer
+          cache_save: ${{ github.event_name != 'pull_request_target' }}
+
+      - name: Slither
+        working-directory: crates/tycho-execution/contracts
+        run: slither .
 
   slither-skip:
     name: Slither static analysis
     needs: [ changes ]
-    if: needs.changes.outputs.foundry != 'true' && github.event_name == 'pull_request_target'
+    if: (needs.changes.outputs.foundry == 'false' || needs.changes.outputs.pr-run-passed == 'true') && (github.event_name == 'pull_request_target' || github.event_name == 'merge_group')
     runs-on: ubuntu-latest
     steps:
-      - run: echo "No Foundry changes detected, skipping Slither"
+      - run: echo "No Foundry changes, or the PR run passed on this tree; skipping Slither"

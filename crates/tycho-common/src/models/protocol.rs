@@ -12,7 +12,7 @@ use crate::{
     dto,
     models::{
         token::Token, Address, AttrStoreKey, Balance, Chain, ChangeType, ComponentId, MergeError,
-        StoreVal, TxHash,
+        ProtocolSystem, StoreVal, TxHash,
     },
     Bytes,
 };
@@ -46,7 +46,10 @@ impl<T> ProtocolComponent<T>
 where
     T: Into<Address> + Clone,
 {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public API; grouping the arguments into a params struct or builder is a breaking change"
+    )]
     pub fn new(
         id: &str,
         protocol_system: &str,
@@ -84,21 +87,24 @@ impl ProtocolComponent<Arc<Token>> {
 }
 
 impl DeepSizeOf for ProtocolComponent {
-    fn deep_size_of_children(&self, ctx: &mut Context) -> usize {
-        self.id.deep_size_of_children(ctx) +
+    fn deep_size_of_children(&self, context: &mut Context) -> usize {
+        self.id.deep_size_of_children(context) +
             self.protocol_system
-                .deep_size_of_children(ctx) +
+                .deep_size_of_children(context) +
             self.protocol_type_name
-                .deep_size_of_children(ctx) +
-            self.chain.deep_size_of_children(ctx) +
-            self.tokens.deep_size_of_children(ctx) +
+                .deep_size_of_children(context) +
+            self.chain
+                .deep_size_of_children(context) +
+            self.tokens
+                .deep_size_of_children(context) +
             self.contract_addresses
-                .deep_size_of_children(ctx) +
+                .deep_size_of_children(context) +
             self.static_attributes
-                .deep_size_of_children(ctx) +
-            self.change.deep_size_of_children(ctx) +
+                .deep_size_of_children(context) +
+            self.change
+                .deep_size_of_children(context) +
             self.creation_tx
-                .deep_size_of_children(ctx)
+                .deep_size_of_children(context)
     }
 }
 
@@ -145,6 +151,10 @@ impl ProtocolComponentState {
     /// Applies balance deltas to this state.
     ///
     /// This method assumes that the passed delta is "newer" than the current state.
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "public API; changing the signature is a breaking change"
+    )]
     pub fn apply_balance_delta(
         &mut self,
         delta: &HashMap<Bytes, ComponentBalance>,
@@ -248,6 +258,63 @@ impl ComponentBalance {
     }
 }
 
+/// An admin pause of one component, with optional audit details for operators.
+///
+/// `reason`, `actor` and `evidence_url` are notes for operators; no logic depends on them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PauseRecord {
+    /// External id of the component to pause.
+    pub component_id: ComponentId,
+    /// Why the component is paused.
+    pub reason: Option<String>,
+    /// Who asked for the pause: an operator, or the service that called the admin API.
+    pub actor: Option<String>,
+    /// Link to evidence for the pause, such as a failing quote or an incident report.
+    pub evidence_url: Option<String>,
+}
+
+/// The end of admin pauses, with optional audit details for operators.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnpauseRecord {
+    /// Why the pauses ended.
+    pub reason: Option<String>,
+    /// Who ended the pauses: an operator, or the service that called the admin API.
+    pub actor: Option<String>,
+}
+
+/// An admin pause that is in effect.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComponentPause {
+    pub protocol_system: ProtocolSystem,
+    pub record: PauseRecord,
+    /// When the pause started.
+    pub paused_at: NaiveDateTime,
+}
+
+/// A component's admin pause starting or ending.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum PauseEvent {
+    Pause(ComponentId),
+    Unpause(ComponentId),
+}
+
+impl PauseEvent {
+    /// Records this event in a message's sets of paused and unpaused components. It replaces any
+    /// earlier event for the same component, so the component ends up in exactly one set.
+    pub fn apply(self, paused: &mut HashSet<ComponentId>, unpaused: &mut HashSet<ComponentId>) {
+        match self {
+            PauseEvent::Pause(id) => {
+                unpaused.remove(&id);
+                paused.insert(id);
+            }
+            PauseEvent::Unpause(id) => {
+                paused.remove(&id);
+                unpaused.insert(id);
+            }
+        }
+    }
+}
+
 /// Token quality range filter
 ///
 /// The quality range is considered inclusive and used as a filter, will be applied as such.
@@ -266,7 +333,10 @@ impl QualityRange {
         Self { min: Some(min), max: None }
     }
 
-    #[allow(non_snake_case)]
+    #[expect(
+        non_snake_case,
+        reason = "named after the Option::None it stands for; renaming the public constructor is a breaking change"
+    )]
     pub fn None() -> Self {
         Self { min: None, max: None }
     }

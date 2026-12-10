@@ -19,8 +19,18 @@ use crate::{
             uniswap_v4::{
                 hooks::{
                     angstrom::hook_handler_creator::AngstromHookCreator,
+                    ascend::{
+                        hook_handler::ASCEND_HOOK_ELYSIUM, hook_handler_creator::AscendHookCreator,
+                    },
                     generic_vm_hook_handler::GenericVMHookHandler,
                     hook_handler::HookHandler,
+                    montra::{
+                        hook_handler::MONTRA_HOOK_ELYSIUM, hook_handler_creator::MontraHookCreator,
+                    },
+                    pancakeswap_clalpha::{
+                        hook_handler::CLALPHA_HOOKS_BSC,
+                        hook_handler_creator::PancakeswapClAlphaHookCreator,
+                    },
                     pons_v2::{
                         hook_handler::PONS_V2_HOOK_ROBINHOOD,
                         hook_handler_creator::PonsV2HookCreator,
@@ -39,21 +49,29 @@ pub struct HookCreationParams<'a> {
     hook_address: Address,
     account_balances: &'a HashMap<Bytes, HashMap<Bytes, Bytes>>,
     all_tokens: &'a HashMap<Bytes, Token>,
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "no hook handler reads it; removing it changes the public HookCreationParams::new, a breaking change"
+    )]
     state: UniswapV4State,
     /// Attributes of the component. If an attribute's value is a `bigint`,
     /// it will be encoded as a big endian signed hex string. See ResponseProtocolState for more
     /// details.
     pub(crate) attributes: &'a HashMap<String, Bytes>,
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "no hook handler reads it; removing it changes the public HookCreationParams::new, a breaking change"
+    )]
     /// Mapping from token address to big-endian encoded balance for this component.
     balances: &'a HashMap<Bytes, Bytes>,
     /// Show vm traces in simulations or not
     vm_traces: Option<bool>,
+    /// Timestamp of the block the snapshot was decoded at, for hooks whose behavior depends on
+    /// time. `None` when the caller has no block header.
+    block_timestamp: Option<u64>,
 }
 
 impl<'a> HookCreationParams<'a> {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         hook_address: Address,
         account_balances: &'a HashMap<Bytes, HashMap<Bytes, Bytes>>,
@@ -63,7 +81,27 @@ impl<'a> HookCreationParams<'a> {
         balances: &'a HashMap<Bytes, Bytes>,
         vm_traces: Option<bool>,
     ) -> Self {
-        Self { hook_address, account_balances, all_tokens, state, attributes, balances, vm_traces }
+        Self {
+            hook_address,
+            account_balances,
+            all_tokens,
+            state,
+            attributes,
+            balances,
+            vm_traces,
+            block_timestamp: None,
+        }
+    }
+
+    /// Records the timestamp of the block the snapshot was decoded at.
+    pub fn with_block_timestamp(mut self, timestamp: u64) -> Self {
+        self.block_timestamp = Some(timestamp);
+        self
+    }
+
+    /// Timestamp of the block the snapshot was decoded at, if the caller provided one.
+    pub fn block_timestamp(&self) -> Option<u64> {
+        self.block_timestamp
     }
 
     /// The address of the hook the pool was created with.
@@ -173,8 +211,8 @@ static DEFAULT_HANDLER: LazyLock<Box<dyn HookHandlerCreator>> =
 /// Calling it more than once is harmless: each registration replaces the previous one for the
 /// same chain and hook.
 pub fn initialize_hook_handlers() -> Result<(), SimulationError> {
-    let angstrom_hook_address = Address::from_str(ANGSTROM_HOOK_ADDRESS).map_err(|_| {
-        SimulationError::FatalError("Failed to parse Angstrom hook address".to_string())
+    let angstrom_hook_address = Address::from_str(ANGSTROM_HOOK_ADDRESS).map_err(|e| {
+        SimulationError::FatalError(format!("Failed to parse Angstrom hook address: {e}"))
     })?;
     // Angstrom's attributes are only produced by the Ethereum manifest, so the same address on
     // another chain is not an Angstrom pool.
@@ -183,6 +221,20 @@ pub fn initialize_hook_handlers() -> Result<(), SimulationError> {
     // Pons V2 is deployed on Robinhood alone, and only the Robinhood manifest emits the
     // `pons_*` attributes its creator reads.
     register_hook_handler(Chain::Robinhood, PONS_V2_HOOK_ROBINHOOD, Box::new(PonsV2HookCreator))?;
+
+    // PancakeSwap Infinity's CLAlphaHook. Infinity takes hook permissions from the pool key, not
+    // the address, so these hooks reach their handler only because they are registered.
+    for hook in CLALPHA_HOOKS_BSC {
+        register_hook_handler(Chain::Bsc, hook, Box::new(PancakeswapClAlphaHookCreator))?;
+    }
+
+    // Montra's LaunchHook is deployed on Elysium alone, and only the Elysium manifest of the
+    // with-hooks package emits the `montra_*` attributes its creator reads.
+    register_hook_handler(Chain::Elysium, MONTRA_HOOK_ELYSIUM, Box::new(MontraHookCreator))?;
+
+    // The Ascend launchpad hook is deployed on Elysium alone, and only the Elysium manifest of
+    // the with-hooks package emits the `ascend_*` attributes its creator reads.
+    register_hook_handler(Chain::Elysium, ASCEND_HOOK_ELYSIUM, Box::new(AscendHookCreator))?;
 
     Ok(())
 }
@@ -199,6 +251,16 @@ pub fn register_hook_handler(
         .map_err(|e| SimulationError::FatalError(e.to_string()))?
         .insert((chain, hook), handler);
     Ok(())
+}
+
+/// Whether a native handler is registered for `hook` on `chain`.
+///
+/// A registered hook is simulated by its handler whatever its address bits say, which matters for
+/// pool managers that do not encode hook permissions in the address.
+pub fn has_native_hook_handler(chain: Chain, hook: &Address) -> bool {
+    HANDLER_FACTORY
+        .read()
+        .is_ok_and(|factory| factory.contains_key(&(chain, *hook)))
 }
 
 /// Builds the [`HookHandler`] for `hook_address` on `chain`.
@@ -227,19 +289,16 @@ pub fn instantiate_hook_handler(
     )))
 }
 
+/// Test fixtures shared by the hook creators' tests.
 #[cfg(test)]
-mod tests {
-    use alloy::primitives::address;
-    use rstest::rstest;
-
+pub(super) mod test_fixtures {
     use super::*;
     use crate::evm::protocol::uniswap_v4::state::UniswapV4Fees;
 
     /// Owns the collections a [`HookCreationParams`] borrows, so a test can build params for an
-    /// arbitrary hook address with no attributes set. Every creator then fails on the first
-    /// attribute it needs, which identifies the creator that ran.
+    /// arbitrary hook address with only the attributes it sets, on a bare pool state.
     #[derive(Default)]
-    struct BareSnapshot {
+    pub struct BareSnapshot {
         account_balances: HashMap<Bytes, HashMap<Bytes, Bytes>>,
         all_tokens: HashMap<Bytes, Token>,
         attributes: HashMap<String, Bytes>,
@@ -247,7 +306,14 @@ mod tests {
     }
 
     impl BareSnapshot {
-        fn params(&self, hook: Address) -> HookCreationParams<'_> {
+        /// A snapshot carrying `attributes` and nothing else.
+        pub fn with_attributes(attributes: HashMap<String, Bytes>) -> Self {
+            Self { attributes, ..Default::default() }
+        }
+
+        /// Creation params for `hook` over this snapshot, on a pool state with no liquidity and
+        /// no block timestamp.
+        pub fn params(&self, hook: Address) -> HookCreationParams<'_> {
             let state = UniswapV4State::new(
                 0,
                 U256::from(1),
@@ -268,8 +334,17 @@ mod tests {
             )
         }
     }
+}
 
-    /// A creator whose only job is to be recognisable in the error it returns.
+#[cfg(test)]
+mod tests {
+    use alloy::primitives::address;
+    use rstest::rstest;
+
+    use super::{test_fixtures::BareSnapshot, *};
+
+    /// A creator that always fails with `ValueError("test creator")`, so the error names it as
+    /// the creator that ran.
     struct TestHookCreator;
 
     impl HookHandlerCreator for TestHookCreator {

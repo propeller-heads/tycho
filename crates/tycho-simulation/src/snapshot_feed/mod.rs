@@ -34,41 +34,13 @@ use tracing::{error_span, Instrument as _};
 pub use crate::snapshot_feed::publisher::Publisher;
 
 #[cfg(feature = "book-feeds")]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "nothing in this crate implements a book feed yet; the layer is exercised by its own tests"
-    )
-)]
 pub mod errors;
 #[cfg(feature = "book-feeds")]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "nothing in this crate implements a book feed yet; the layer is exercised by its own tests"
-    )
-)]
 mod failures;
 #[cfg(feature = "book-feeds")]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "nothing in this crate implements a book feed yet; the layer is exercised by its own tests"
-    )
-)]
 pub mod http;
 mod publisher;
 #[cfg(feature = "book-feeds")]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "nothing in this crate implements a book feed yet; the layer is exercised by its own tests"
-    )
-)]
 pub mod ws;
 
 /// A source that can be turned into a live snapshot feed.
@@ -686,7 +658,7 @@ mod tests {
             fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
                 self.0
                     .lock()
-                    .unwrap()
+                    .map_err(|e| std::io::Error::other(e.to_string()))?
                     .extend_from_slice(buf);
                 Ok(buf.len())
             }

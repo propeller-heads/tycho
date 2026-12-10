@@ -18,8 +18,8 @@ use crate::{
 /// The block a quote is expected to execute in.
 ///
 /// This is **not** the block a state was decoded from: a quote produced against block `N` is
-/// normally submitted for block `N + 1`, and a quote produced against a still-open (partial /
-/// flashblock) view of block `N` is submitted for block `N` itself. Protocols whose pricing
+/// normally submitted for block `N + 1`, and a quote produced against a still-open (partial)
+/// view of block `N` is submitted for block `N` itself. Protocols whose pricing
 /// depends on the execution block — Aerodrome Slipstream's initial-vs-dynamic fee branch, for
 /// instance — resolve it from this type rather than from the block they last observed.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -41,7 +41,7 @@ impl BlockContext {
 
     /// Unix timestamp of the block the quote is expected to execute in.
     ///
-    /// All flashblocks of one block share this value, matching `block.timestamp` on chain.
+    /// All partial blocks of one block share this value, matching `block.timestamp` on chain.
     pub fn timestamp(&self) -> u64 {
         self.timestamp
     }
@@ -194,6 +194,10 @@ impl PoolSwap {
         self.new_state.as_ref()
     }
 
+    #[expect(
+        clippy::ref_option,
+        reason = "public API; changing the signature is a breaking change"
+    )]
     pub fn price_points(&self) -> &Option<Vec<PricePoint>> {
         &self.price_points
     }
@@ -275,6 +279,12 @@ impl QueryPoolSwapParams {
         &self.swap_constraint
     }
 }
+
+/// A `U256` as its four 64-bit limbs, least significant first.
+///
+/// [`ProtocolSim::query_supply_to_price`] takes and returns raw limbs so callers can pass
+/// prices and amounts without converting through `BigUint`.
+pub type U256Limbs = [u64; 4];
 
 /// ProtocolSim trait
 /// This trait defines the methods that a protocol state must implement in order to be used
@@ -398,9 +408,61 @@ pub trait ProtocolSim: fmt::Debug + Send + Sync + 'static {
     /// * `Err(SimulationError)` - If:
     ///   - The calculation encounters numerical issues
     ///   - The method is not implemented for this protocol
-    #[allow(unused)]
-    fn query_pool_swap(&self, params: &QueryPoolSwapParams) -> Result<PoolSwap, SimulationError> {
+    fn query_pool_swap(&self, _params: &QueryPoolSwapParams) -> Result<PoolSwap, SimulationError> {
         Err(SimulationError::FatalError("query_pool_swap not implemented".into()))
+    }
+
+    /// Computes `(amount_in, amount_out)` required to move the pool's marginal price to
+    /// `target_num / target_den` (`token_out / token_in` in raw atomic units), without cloning
+    /// tokens or allocating a post-swap `Box<dyn ProtocolSim>`.
+    ///
+    /// Returns `Ok(None)` when the target price is unreachable or yields zero output.
+    fn query_supply_to_price(
+        &self,
+        token_in: &Token,
+        token_out: &Token,
+        target_num: U256Limbs,
+        target_den: U256Limbs,
+    ) -> Result<Option<(U256Limbs, U256Limbs)>, SimulationError> {
+        let mut num_bytes = [0u8; 32];
+        let mut den_bytes = [0u8; 32];
+        for i in 0..4 {
+            num_bytes[i * 8..(i + 1) * 8].copy_from_slice(&target_num[i].to_le_bytes());
+            den_bytes[i * 8..(i + 1) * 8].copy_from_slice(&target_den[i].to_le_bytes());
+        }
+        let price =
+            Price::new(BigUint::from_bytes_le(&num_bytes), BigUint::from_bytes_le(&den_bytes));
+        let params = QueryPoolSwapParams::new(
+            token_in.clone(),
+            token_out.clone(),
+            SwapConstraint::PoolTargetPrice {
+                target: price,
+                tolerance: 0.0,
+                min_amount_in: None,
+                max_amount_in: None,
+            },
+        );
+        match self.query_pool_swap(&params) {
+            Ok(swap) => {
+                let to_limbs = |v: &BigUint| -> [u64; 4] {
+                    let bytes = v.to_bytes_le();
+                    if bytes.len() > 32 {
+                        return [u64::MAX; 4];
+                    }
+                    let mut buf = [0u8; 32];
+                    buf[..bytes.len()].copy_from_slice(&bytes);
+                    [
+                        u64::from_le_bytes(buf[0..8].try_into().unwrap()),
+                        u64::from_le_bytes(buf[8..16].try_into().unwrap()),
+                        u64::from_le_bytes(buf[16..24].try_into().unwrap()),
+                        u64::from_le_bytes(buf[24..32].try_into().unwrap()),
+                    ]
+                };
+                Ok(Some((to_limbs(swap.amount_in()), to_limbs(swap.amount_out()))))
+            }
+            Err(SimulationError::InvalidInput(_, _)) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// Clones the protocol state as a trait object.
@@ -490,7 +552,7 @@ where
         token_in: &Token,
         token_out: &Token,
     ) -> Result<GetAmountOutResult, SimulationError> {
-        #[allow(deprecated)]
+        #[expect(deprecated, reason = "implements the deprecated get_amount_out on top of quote")]
         self.quote(
             QuoteParams::fixed_in(&token_in.address, &token_out.address, amount_in)?
                 .with_new_state(),
@@ -544,7 +606,10 @@ where
                 }
             }
         };
-        #[allow(deprecated)]
+        #[expect(
+            deprecated,
+            reason = "implements the deprecated query_pool_swap on top of query_swap"
+        )]
         self.query_swap(swap::QuerySwapParams::new(
             &params.token_in.address,
             &params.token_out.address,
@@ -572,7 +637,10 @@ where
     }
 
     fn clone_box(&self) -> Box<dyn ProtocolSim> {
-        #[allow(deprecated)]
+        #[expect(
+            deprecated,
+            reason = "to_protocol_sim is deprecated for consumers but is the clone implementation here"
+        )]
         self.to_protocol_sim()
     }
 
@@ -617,6 +685,7 @@ mod tests {
         }
 
         #[typetag::serde]
+        #[expect(clippy::todo, reason = "test double: the test only serializes it")]
         impl ProtocolSim for DummyProtocol {
             fn clone_box(&self) -> Box<dyn ProtocolSim> {
                 todo!()

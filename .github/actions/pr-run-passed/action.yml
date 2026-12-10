@@ -1,0 +1,34 @@
+name: 'PR run passed on this tree'
+description: >-
+  On a merge queue group, report whether the workflow already passed on its PR for the exact file
+  tree the group would merge, so the group can skip running it again.
+
+inputs:
+  workflow:
+    description: 'File name of the calling workflow under .github/workflows/, e.g. ci-rust.yaml'
+    required: true
+  pr-event:
+    description: 'Event the workflow runs on for PRs: pull_request or pull_request_target'
+    required: true
+
+outputs:
+  passed:
+    description: "'true' when a passing PR run covers this group; empty otherwise"
+    value: ${{ steps.check.outputs.passed }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Look for a passing PR run on the same tree
+      id: check
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        REPO: ${{ github.repository }}
+        WORKFLOW: ${{ inputs.workflow }}
+        PR_EVENT: ${{ inputs.pr-event }}
+        GROUP_REF: ${{ github.event.merge_group.head_ref }}
+        GROUP_SHA: ${{ github.event.merge_group.head_sha }}
+        GROUP_TREE: ${{ github.event.merge_group.head_commit.tree_id }}
+        BASE_SHA: ${{ github.event.merge_group.base_sha }}
+      run: '"$GITHUB_ACTION_PATH/pr-run-passed.sh"'

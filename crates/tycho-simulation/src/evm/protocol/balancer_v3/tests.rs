@@ -351,7 +351,7 @@ fn limits_bound_a_quotable_amount() {
         assert!(max_out > BigUint::ZERO, "limit must allow a non-zero output");
 
         let quoted = pool
-            .get_amount_out(max_in.clone(), &token_at(&pool, 0), &token_at(&pool, 1))
+            .get_amount_out(max_in, &token_at(&pool, 0), &token_at(&pool, 1))
             .expect("the reported limit must be quotable");
         assert_eq!(quoted.amount, max_out, "limit output must match a quote at the limit");
     }
@@ -881,7 +881,9 @@ fn reclamm_pool_with_a_zero_invariant_is_reported_not_panicked() {
             reason.contains("no usable price range"),
             "expected the price-range report, got: {reason}"
         ),
-        other => panic!("expected a recoverable error, got {other:?}"),
+        other @ (SimulationError::FatalError(_) | SimulationError::InvalidInput(..)) => {
+            panic!("expected a recoverable error, got {other:?}")
+        }
     }
 }
 
@@ -946,7 +948,7 @@ fn unknown_tokens_are_rejected() {
         .spot_price(&stranger, &known)
         .is_err());
     assert!(pool
-        .get_limits(stranger.address.clone(), known.address)
+        .get_limits(stranger.address, known.address)
         .is_err());
 }
 

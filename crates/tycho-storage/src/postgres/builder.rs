@@ -4,7 +4,12 @@ use tycho_common::{models::Chain, storage::StorageError};
 
 use crate::{
     postgres,
-    postgres::{cache::CachedGateway, direct::DirectGateway, PostgresGateway},
+    postgres::{
+        cache::CachedGateway,
+        direct::DirectGateway,
+        pool::{spawn_status_gauges, DIRECT_POOL, EXTRACTION_POOL, POOL_STATUS_PERIOD, RPC_POOL},
+        PostgresGateway,
+    },
 };
 
 #[derive(Default)]
@@ -78,6 +83,10 @@ impl GatewayBuilder {
         }
     }
 
+    /// Builds the gateway and starts its database write executor.
+    ///
+    /// The executor rejects every write until this process becomes the writer through
+    /// [`CachedGateway::increment_writer_epoch`].
     pub async fn build(self) -> Result<(CachedGateway, JoinHandle<()>), StorageError> {
         let chain = self.single_chain()?;
         let pool = postgres::connect(&self.database_url).await?;
@@ -100,6 +109,7 @@ impl GatewayBuilder {
         )
         .await?;
         spawn_refresh_tasks(&inner_gw, &pool);
+        spawn_status_gauges(pool.clone(), EXTRACTION_POOL, POOL_STATUS_PERIOD);
         let (tx, rx) = mpsc::channel(10);
         let write_executor = postgres::cache::DBCacheWriteExecutor::new(
             chain.to_string(),
@@ -124,7 +134,8 @@ impl GatewayBuilder {
     ) -> Result<(CachedGateway, CachedGateway, JoinHandle<()>), StorageError> {
         let rpc_pool = postgres::new_pool(&self.database_url)?;
         let (extraction_gw, writer) = self.build().await?;
-        let rpc_gw = extraction_gw.with_pool(rpc_pool);
+        spawn_status_gauges(rpc_pool.clone(), RPC_POOL, POOL_STATUS_PERIOD);
+        let rpc_gw = extraction_gw.with_pool(rpc_pool, RPC_POOL);
         Ok((extraction_gw, rpc_gw, writer))
     }
 
@@ -144,7 +155,7 @@ impl GatewayBuilder {
         spawn_refresh_tasks(&inner_gw, &pool);
         let (tx, _) = mpsc::channel(10);
 
-        let cached_gw = CachedGateway::new(tx, pool.clone(), inner_gw.clone());
+        let cached_gw = CachedGateway::new(tx, pool.clone(), inner_gw);
         Ok(cached_gw)
     }
 
@@ -170,8 +181,9 @@ impl GatewayBuilder {
         )
         .await?;
         spawn_refresh_tasks(&inner_gw, &pool);
+        spawn_status_gauges(pool.clone(), DIRECT_POOL, POOL_STATUS_PERIOD);
 
-        let direct_gw = DirectGateway::new(pool.clone(), inner_gw.clone(), chain);
+        let direct_gw = DirectGateway::new(pool.clone(), inner_gw, chain);
         Ok(direct_gw)
     }
 }
@@ -222,6 +234,10 @@ mod test_serial_db {
                         .expect("pool should connect")
                 }
             };
+            #[expect(
+                clippy::collection_is_never_read,
+                reason = "the vector keeps the connections checked out until the end of the test"
+            )]
             let mut held = Vec::new();
             for _ in 0..rpc_pool.status().max_size {
                 held.push(connect(rpc_pool).await);

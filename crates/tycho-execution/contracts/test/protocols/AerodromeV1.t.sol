@@ -7,9 +7,10 @@ import {
     AerodromeV1Executor__InvalidDataLength
 } from "@src/executors/AerodromeV1Executor.sol";
 import {IAerodromeV1Pool} from "@interfaces/IAerodromeV1Pool.sol";
-import {Constants} from "../Constants.sol";
+import {ALICE, Constants} from "../Constants.sol";
 import {TransferManager} from "@src/TransferManager.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {AerodromeV1Deployment} from "../deployments/AerodromeV1.sol";
 
 abstract contract AerodromeV1TestBase {
     address internal constant AERODROME_V1_VOLATILE_POOL =
@@ -210,7 +211,8 @@ contract AerodromeV1ExecutorTest is Constants, TestUtils, AerodromeV1TestBase {
 
 contract TychoRouterForAerodromeV1Test is
     TychoRouterTestSetup,
-    AerodromeV1TestBase
+    AerodromeV1TestBase,
+    AerodromeV1Deployment
 {
     function getChain() public pure override returns (string memory) {
         return "base";
@@ -246,7 +248,8 @@ contract TychoRouterForAerodromeV1Test is
         uint256 amountIn = 10 ether;
         uint256 intermediateAmountOut = IAerodromeV1Pool(
                 AERODROME_V1_STABLE_POOL
-            ).getAmountOut(amountIn, AERODROME_V1_DOLA);
+            )
+            .getAmountOut(amountIn, AERODROME_V1_DOLA);
         uint256 expectedAmountOut = IAerodromeV1Pool(AERODROME_V1_VOLATILE_POOL)
             .getAmountOut(intermediateAmountOut, AERODROME_V1_USDBC);
         deal(AERODROME_V1_DOLA, ALICE, amountIn);

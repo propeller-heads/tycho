@@ -407,6 +407,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "base-biconomy"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "getrandom 0.2.17",
+ "hex",
+ "substreams 0.5.22",
+ "substreams-ethereum 0.9.13",
+ "tiny-keccak",
+ "tycho-substreams 0.8.2 (registry+https://github.com/rust-lang/crates.io-index)",
+]
+
+[[package]]
 name = "base-lunarbase"
 version = "0.2.0"
 dependencies = [
@@ -422,8 +435,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "base-pancakeswap-infinity-bin"
+version = "0.1.1"
+dependencies = [
+ "anyhow",
+ "ethabi 18.0.0",
+ "getrandom 0.2.17",
+ "hex",
+ "itertools 0.13.0",
+ "pancakeswap-infinity-substreams",
+ "prost 0.11.9",
+ "rstest",
+ "substreams 0.5.22",
+ "substreams-ethereum 0.9.13",
+ "substreams-helper 0.0.2",
+ "tiny-keccak",
+ "tycho-substreams 0.8.2 (registry+https://github.com/rust-lang/crates.io-index)",
+]
+
+[[package]]
 name = "base-pancakeswap-infinity-cl"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "ethabi 18.0.0",
@@ -431,10 +463,9 @@ dependencies = [
  "hex",
  "itertools 0.13.0",
  "num-bigint",
+ "pancakeswap-infinity-substreams",
  "prost 0.11.9",
  "rstest",
- "serde",
- "serde_qs 0.13.0",
  "substreams 0.5.22",
  "substreams-ethereum 0.9.13",
  "substreams-helper 0.0.2",
@@ -526,6 +557,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bf88ba1141d185c399bee5288d850d63b8369520c1eafc32a0430b5b6c287bf4"
 dependencies = [
  "tinyvec",
+]
+
+[[package]]
+name = "bsc-pancakeswap-infinity-cl-hooks"
+version = "0.1.1"
+dependencies = [
+ "anyhow",
+ "base-pancakeswap-infinity-cl",
+ "ethabi 18.0.0",
+ "getrandom 0.2.17",
+ "hex",
+ "pancakeswap-infinity-substreams",
+ "rstest",
+ "serde",
+ "serde_qs 0.13.0",
+ "substreams 0.5.22",
+ "substreams-ethereum 0.9.13",
+ "substreams-helper 0.0.2",
+ "tiny-keccak",
+ "tycho-substreams 0.8.2 (registry+https://github.com/rust-lang/crates.io-index)",
 ]
 
 [[package]]
@@ -1011,7 +1062,7 @@ dependencies = [
 
 [[package]]
 name = "ethereum-curve"
-version = "0.3.10"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "ethabi 18.0.0",
@@ -1019,11 +1070,29 @@ dependencies = [
  "hex",
  "itertools 0.13.0",
  "num-bigint",
+ "rstest",
  "serde",
  "serde_json",
  "serde_qs 0.13.0",
  "substreams 0.5.22",
  "substreams-ethereum 0.9.13",
+ "tycho-substreams 0.8.2 (registry+https://github.com/rust-lang/crates.io-index)",
+]
+
+[[package]]
+name = "ethereum-dollarstore"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "ethabi 18.0.0",
+ "hex",
+ "itertools 0.10.5",
+ "serde",
+ "serde_json",
+ "serde_qs 0.13.0",
+ "substreams 0.5.22",
+ "substreams-ethereum 0.9.13",
+ "tiny-keccak",
  "tycho-substreams 0.8.2 (registry+https://github.com/rust-lang/crates.io-index)",
 ]
 
@@ -1048,7 +1117,7 @@ dependencies = [
 
 [[package]]
 name = "ethereum-ekubo-v3"
-version = "0.2.4"
+version = "0.3.0"
 dependencies = [
  "alloy-primitives",
  "anyhow",
@@ -1202,7 +1271,7 @@ dependencies = [
 
 [[package]]
 name = "ethereum-pancakeswap-v3"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "ethabi 18.0.0",
@@ -1397,7 +1466,7 @@ dependencies = [
 
 [[package]]
 name = "ethereum-uniswap-v3-logs-only"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "ethabi 18.0.0",
@@ -1449,7 +1518,7 @@ dependencies = [
 
 [[package]]
 name = "ethereum-uniswap-v4-with-hooks"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "ethabi 18.0.0",
@@ -1467,6 +1536,43 @@ dependencies = [
  "substreams-helper 0.0.2 (git+https://github.com/propeller-heads/tycho-protocol-sdk.git?tag=0.5.0)",
  "tiny-keccak",
  "tycho-substreams 0.6.0",
+]
+
+[[package]]
+name = "evm-aero-basic"
+version = "0.1.1"
+dependencies = [
+ "anyhow",
+ "ethabi 18.0.0",
+ "getrandom 0.2.17",
+ "hex",
+ "itertools 0.12.1",
+ "serde",
+ "serde_qs 0.13.0",
+ "substreams 0.5.22",
+ "substreams-ethereum 0.9.13",
+ "tycho-substreams 0.8.2 (registry+https://github.com/rust-lang/crates.io-index)",
+]
+
+[[package]]
+name = "evm-aero-cl"
+version = "0.1.1"
+dependencies = [
+ "anyhow",
+ "ethabi 18.0.0",
+ "getrandom 0.2.17",
+ "hex",
+ "hex-literal 0.4.1",
+ "itertools 0.10.5",
+ "num-bigint",
+ "prost 0.11.9",
+ "serde",
+ "serde_qs 0.13.0",
+ "substreams 0.5.22",
+ "substreams-ethereum 0.9.13",
+ "substreams-helper 0.0.2 (git+https://github.com/propeller-heads/tycho-protocol-sdk.git?tag=0.4.0)",
+ "tiny-keccak",
+ "tycho-substreams 0.2.2",
 ]
 
 [[package]]
@@ -2065,6 +2171,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "pancakeswap-infinity-substreams"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "hex",
+ "rstest",
+ "serde",
+ "serde_qs 0.13.0",
+ "tiny-keccak",
+]
+
+[[package]]
 name = "parity-scale-codec"
 version = "3.7.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2185,7 +2303,7 @@ dependencies = [
 
 [[package]]
 name = "polygon-ramses-v3"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "ethabi 18.0.0",
@@ -3195,7 +3313,6 @@ dependencies = [
 name = "substreams-helper"
 version = "0.0.2"
 dependencies = [
- "anyhow",
  "ethabi 18.0.0",
  "hex",
  "prost 0.11.9",

@@ -2,15 +2,18 @@ use tycho_simulation::{
     evm::{
         engine_db::tycho_db::PreCachedDB,
         protocol::{
-            aerodrome_slipstreams::state::AerodromeSlipstreamsState,
-            camelot_v3::state::CamelotV3State, ekubo::state::EkuboState,
+            aero_basic::state::AeroBasicState,
+            aerodrome_slipstreams::state::AerodromeSlipstreamsState, biconomy::BiconomyState,
+            dollarstore::state::DollarStoreState, ekubo::state::EkuboState,camelot_v3::state::CamelotV3State,
             ekubo_v3::state::EkuboV3State, etherfi::state::EtherfiState,
             filters::ekubo_v3_extension_filter, fluid::FluidV1, lido_v4::state::LidoV4State,
-            lunarbase::LunarBaseState, pancakeswap_v2::state::PancakeswapV2State,
-            ramses_v3::state::RamsesV3State, ring_swap_v2::state::RingSwapV2State,
-            rocketpool::state::RocketpoolState, sky::state::SkyState,
-            uniswap_v2::state::UniswapV2State, uniswap_v3::state::UniswapV3State,
-            uniswap_v4::state::UniswapV4State, vm::state::EVMPoolState,
+            lunarbase::LunarBaseState,
+            pancakeswap_infinity_bin::state::PancakeswapInfinityBinState,
+            pancakeswap_v2::state::PancakeswapV2State, ramses_v3::state::RamsesV3State,
+            ring_swap_v2::state::RingSwapV2State, rocketpool::state::RocketpoolState,
+            sky::state::SkyState, uniswap_v2::state::UniswapV2State,
+            uniswap_v3::state::UniswapV3State, uniswap_v4::state::UniswapV4State,
+            vm::state::EVMPoolState,
         },
         stream::ProtocolStreamBuilder,
     },
@@ -26,10 +29,11 @@ pub fn register_protocol(
     protocol_system: &str,
     chain: Chain,
     decoder_context: DecoderContext,
-) -> miette::Result<ProtocolStreamBuilder> {
+) -> ProtocolStreamBuilder {
     let tvl = chain.default_tvl_threshold(TvlThresholdTier::Medium);
     let tvl_filter = ComponentFilter::with_tvl_range(tvl, tvl);
-    let stream_builder = match protocol_system {
+
+    match protocol_system {
         "uniswap_v2" | "sushiswap_v2" => stream_builder
             .exchange_with_decoder_context::<UniswapV2State>(
                 protocol_system,
@@ -49,14 +53,14 @@ pub fn register_protocol(
             None,
             decoder_context,
         ),
-        "uniswap_v3" | "pancakeswap_v3" | "sushiswap_v3" | "robinswap_v3" | "gigadex_v3" => {
-            stream_builder.exchange_with_decoder_context::<UniswapV3State>(
-                protocol_system,
-                tvl_filter,
-                None,
-                decoder_context,
-            )
-        }
+        "uniswap_v3" | "pancakeswap_v3" | "sushiswap_v3" | "robinswap_v3" | "gigadex_v3" |
+        "swaphood_v3" | "kleos_v3" | "elyspump_v3" | "stockiumswap_v3" => stream_builder
+            .exchange_with_decoder_context::<UniswapV3State>(
+            protocol_system,
+            tvl_filter,
+            None,
+            decoder_context,
+        ),
         "ramses_v3" => stream_builder.exchange_with_decoder_context::<RamsesV3State>(
             protocol_system,
             tvl_filter,
@@ -77,14 +81,18 @@ pub fn register_protocol(
             None,
             decoder_context,
         ),
-        // PancakeSwap Infinity CL pools are Uniswap v4 pools with the same attribute schema.
-        "uniswap_v4" | "uniswap_v4_hooks" | "pancakeswap_infinity_cl" => stream_builder
+        // PancakeSwap Infinity CL pools are Uniswap v4 pools with the same attribute schema; the
+        // hooked ones carry their hook in `hooks` for the registered native handler.
+        "uniswap_v4" |
+        "uniswap_v4_hooks" |
+        "pancakeswap_infinity_cl" |
+        "pancakeswap_infinity_cl_hooks" => stream_builder
             .exchange_with_decoder_context::<UniswapV4State>(
-            protocol_system,
-            tvl_filter,
-            None,
-            decoder_context,
-        ),
+                protocol_system,
+                tvl_filter,
+                None,
+                decoder_context,
+            ),
         "fluid_v1" => stream_builder.exchange_with_decoder_context::<FluidV1>(
             protocol_system,
             tvl_filter,
@@ -109,6 +117,12 @@ pub fn register_protocol(
             None,
             decoder_context,
         ),
+        "dollarstore" => stream_builder.exchange_with_decoder_context::<DollarStoreState>(
+            protocol_system,
+            tvl_filter,
+            None,
+            decoder_context,
+        ),
         "sky" => stream_builder.exchange_with_decoder_context::<SkyState>(
             protocol_system,
             tvl_filter,
@@ -121,6 +135,12 @@ pub fn register_protocol(
             None,
             decoder_context,
         ),
+        "biconomy" => stream_builder.exchange_with_decoder_context::<BiconomyState>(
+            protocol_system,
+            tvl_filter,
+            None,
+            decoder_context,
+        ),
         "aerodrome_slipstreams" => stream_builder
             .exchange_with_decoder_context::<AerodromeSlipstreamsState>(
                 protocol_system,
@@ -128,18 +148,35 @@ pub fn register_protocol(
                 None,
                 decoder_context,
             ),
-        "up_v3" => stream_builder.exchange_with_decoder_context::<AerodromeSlipstreamsState>(
+        "aero_basic" => stream_builder.exchange_with_decoder_context::<AeroBasicState>(
             protocol_system,
             tvl_filter,
             None,
             decoder_context,
         ),
+<<<<<<< HEAD
         "camelot_v3" => stream_builder.exchange_with_decoder_context::<CamelotV3State>(
             protocol_system,
             tvl_filter,
             None,
             decoder_context,
         ),
+=======
+        "up_v3" | "aero_cl" => stream_builder
+            .exchange_with_decoder_context::<AerodromeSlipstreamsState>(
+                protocol_system,
+                tvl_filter,
+                None,
+                decoder_context,
+            ),
+        "pancakeswap_infinity_bin" => stream_builder
+            .exchange_with_decoder_context::<PancakeswapInfinityBinState>(
+                protocol_system,
+                tvl_filter,
+                None,
+                decoder_context,
+            ),
+>>>>>>> upstream/main
         // Default to EVMPoolState for all other protocols
         _ => stream_builder.exchange_with_decoder_context::<EVMPoolState<PreCachedDB>>(
             protocol_system,
@@ -147,7 +184,5 @@ pub fn register_protocol(
             None,
             decoder_context,
         ),
-    };
-
-    Ok(stream_builder)
+    }
 }

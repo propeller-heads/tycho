@@ -10,10 +10,8 @@ import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {
     SafeERC20
 } from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
-import {
-    ReentrancyGuard
-} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import {Address} from "@openzeppelin/contracts/utils/Address.sol";
+import {SafeCast} from "@openzeppelin/contracts/utils/math/SafeCast.sol";
 import {
     IAllowanceTransfer
 } from "@permit2/src/interfaces/IAllowanceTransfer.sol";
@@ -25,7 +23,6 @@ import {
 } from "@openzeppelin/contracts/utils/cryptography/SignatureChecker.sol";
 import {Dispatcher} from "./Dispatcher.sol";
 import {LibSwap} from "../lib/LibSwap.sol";
-import {TransferManager} from "./TransferManager.sol";
 import {ETH_ADDRESS} from "../lib/NativeETH.sol";
 import {FeeRecipient, FeeInput} from "../lib/FeeStructs.sol";
 import {IFeeCalculator} from "@interfaces/IFeeCalculator.sol";
@@ -77,7 +74,6 @@ error TychoRouter__MsgValueDoesNotMatchAmountIn(
     uint256 msgValue, uint256 amountIn
 );
 error TychoRouter__NegativeSlippage(uint256 amount, uint256 minAmount);
-error TychoRouter__InvalidDataLength();
 error TychoRouter__AmountOutZero();
 error TychoRouter__InvalidMinAmountOut(
     uint256 minAmountOut, uint256 expectedAmountOut
@@ -112,18 +108,16 @@ contract TychoRouterV3 is AccessControl, Dispatcher, EIP712 {
     uint48 private _feeCalculatorActivationTimestamp;
 
     using SafeERC20 for IERC20;
+    using SafeCast for uint256;
     using LibPrefixLengthEncodedByteArray for bytes;
     using LibSwap for bytes;
 
-    //keccak256("NAME_OF_ROLE") : save gas on deployment
     bytes32 public constant EXECUTOR_SETTER_ROLE =
-        0x6a1dd52dcad5bd732e45b6af4e7344fa284e2d7d4b23b5b09cb55d36b0685c87;
-    bytes32 public constant PAUSER_ROLE =
-        0x65d7a28e3265b37a6474929f336521b332c1681b933f6cb9f3376673440d862a;
-    bytes32 public constant UNPAUSER_ROLE =
-        0x427da25fe773164f88948d3e215c94b6554e2ed5e5f203a821c9f2f6131cf75a;
+        keccak256("EXECUTOR_SETTER_ROLE");
+    bytes32 public constant PAUSER_ROLE = keccak256("PAUSER_ROLE");
+    bytes32 public constant UNPAUSER_ROLE = keccak256("UNPAUSER_ROLE");
     bytes32 public constant ROUTER_FEE_SETTER_ROLE =
-        0x9939157be7760e9462f1d5a0dcad88b616ddc64138e317108b40b1cf55601348;
+        keccak256("ROUTER_FEE_SETTER_ROLE");
 
     uint256 public constant DELAY_FEE_CALCULATOR_ACTIVATION = 1 days;
 
@@ -145,10 +139,23 @@ contract TychoRouterV3 is AccessControl, Dispatcher, EIP712 {
     );
     event FeesTaken(address indexed token, FeeRecipient[] fees);
 
+    /**
+     * @param permit2_ The Permit2 contract.
+     * @param feeCalculator The fee calculator, active from deployment.
+     * @param executors Executors approved from deployment, without the
+     *  timelock that applies to executors added later with `setExecutors`.
+     * @param pausers Holders of `PAUSER_ROLE`. `UNPAUSER_ROLE` administers
+     *  the role, so these wallets can pause but not grant or revoke it.
+     * @param unpauserAdmin Initial holder of `UNPAUSER_ROLE`.
+     * @param executorSetterAdmin Initial holder of `EXECUTOR_SETTER_ROLE`.
+     * @param routerFeeSetterAdmin Initial holder of `ROUTER_FEE_SETTER_ROLE`.
+     */
     constructor(
         address permit2_,
+        // forge-lint: disable-next-line(missing-zero-check) The code-length check rejects address(0).
         address feeCalculator,
-        address pauserAdmin,
+        address[] memory executors,
+        address[] memory pausers,
         address unpauserAdmin,
         address executorSetterAdmin,
         address routerFeeSetterAdmin
@@ -157,18 +164,29 @@ contract TychoRouterV3 is AccessControl, Dispatcher, EIP712 {
             revert TychoRouter__NotAContract(feeCalculator);
         }
         _feeCalculator = feeCalculator;
+        for (uint256 i = 0; i < executors.length; i++) {
+            _setExecutor(executors[i], 0);
+        }
 
-        // Make each role its own admin so role holders can manage their own role
-        _setRoleAdmin(PAUSER_ROLE, PAUSER_ROLE);
+        // Make each role its own admin so role holders can manage their own
+        // role. Only unpausers grant and revoke PAUSER_ROLE, so a pauser key
+        // cannot add pausers or remove the other pausers.
+        _setRoleAdmin(PAUSER_ROLE, UNPAUSER_ROLE);
         _setRoleAdmin(UNPAUSER_ROLE, UNPAUSER_ROLE);
         _setRoleAdmin(EXECUTOR_SETTER_ROLE, EXECUTOR_SETTER_ROLE);
         _setRoleAdmin(ROUTER_FEE_SETTER_ROLE, ROUTER_FEE_SETTER_ROLE);
 
-        // Grant initial roles - only these ones are admin of the corresponding role
-        _grantRole(PAUSER_ROLE, pauserAdmin);
+        // Grant initial roles
+        for (uint256 i = 0; i < pausers.length; i++) {
+            _grantRole(PAUSER_ROLE, pausers[i]);
+        }
         _grantRole(UNPAUSER_ROLE, unpauserAdmin);
         _grantRole(EXECUTOR_SETTER_ROLE, executorSetterAdmin);
         _grantRole(ROUTER_FEE_SETTER_ROLE, routerFeeSetterAdmin);
+
+        // Vault deposits and vault-funded swaps start paused. An unpauser
+        // enables them with `unpauseVault`.
+        _pauseVault();
     }
 
     /**
@@ -216,7 +234,7 @@ contract TychoRouterV3 is AccessControl, Dispatcher, EIP712 {
         address receiver,
         ClientFeeParams calldata clientFeeParams,
         bytes calldata swaps
-    ) public payable whenNotPaused nonReentrant returns (uint256) {
+    ) public payable nonReentrant whenNotPaused returns (uint256) {
         _verifyClientSignature(
             clientFeeParams,
             amountIn,
@@ -274,7 +292,7 @@ contract TychoRouterV3 is AccessControl, Dispatcher, EIP712 {
         address receiver,
         ClientFeeParams calldata clientFeeParams,
         bytes calldata swaps
-    ) public whenNotPaused nonReentrant returns (uint256) {
+    ) public nonReentrant whenNotPaused whenVaultNotPaused returns (uint256) {
         _verifyClientSignature(
             clientFeeParams,
             amountIn,
@@ -335,7 +353,7 @@ contract TychoRouterV3 is AccessControl, Dispatcher, EIP712 {
         IAllowanceTransfer.PermitSingle calldata permitSingle,
         bytes calldata signature,
         bytes calldata swaps
-    ) external whenNotPaused nonReentrant returns (uint256) {
+    ) external nonReentrant whenNotPaused returns (uint256) {
         _verifyClientSignature(
             clientFeeParams,
             amountIn,
@@ -394,7 +412,7 @@ contract TychoRouterV3 is AccessControl, Dispatcher, EIP712 {
         address receiver,
         ClientFeeParams calldata clientFeeParams,
         bytes calldata swaps
-    ) public payable whenNotPaused nonReentrant returns (uint256) {
+    ) public payable nonReentrant whenNotPaused returns (uint256) {
         _verifyClientSignature(
             clientFeeParams,
             amountIn,
@@ -449,7 +467,7 @@ contract TychoRouterV3 is AccessControl, Dispatcher, EIP712 {
         address receiver,
         ClientFeeParams calldata clientFeeParams,
         bytes calldata swaps
-    ) public whenNotPaused nonReentrant returns (uint256) {
+    ) public nonReentrant whenNotPaused whenVaultNotPaused returns (uint256) {
         _verifyClientSignature(
             clientFeeParams,
             amountIn,
@@ -506,7 +524,7 @@ contract TychoRouterV3 is AccessControl, Dispatcher, EIP712 {
         IAllowanceTransfer.PermitSingle calldata permitSingle,
         bytes calldata signature,
         bytes calldata swaps
-    ) external whenNotPaused nonReentrant returns (uint256) {
+    ) external nonReentrant whenNotPaused returns (uint256) {
         _verifyClientSignature(
             clientFeeParams,
             amountIn,
@@ -564,7 +582,7 @@ contract TychoRouterV3 is AccessControl, Dispatcher, EIP712 {
         address receiver,
         ClientFeeParams calldata clientFeeParams,
         bytes calldata swapData
-    ) public payable whenNotPaused nonReentrant returns (uint256) {
+    ) public payable nonReentrant whenNotPaused returns (uint256) {
         _verifyClientSignature(
             clientFeeParams,
             amountIn,
@@ -618,7 +636,7 @@ contract TychoRouterV3 is AccessControl, Dispatcher, EIP712 {
         address receiver,
         ClientFeeParams calldata clientFeeParams,
         bytes calldata swapData
-    ) public whenNotPaused nonReentrant returns (uint256) {
+    ) public nonReentrant whenNotPaused whenVaultNotPaused returns (uint256) {
         _verifyClientSignature(
             clientFeeParams,
             amountIn,
@@ -675,7 +693,7 @@ contract TychoRouterV3 is AccessControl, Dispatcher, EIP712 {
         IAllowanceTransfer.PermitSingle calldata permitSingle,
         bytes calldata signature,
         bytes calldata swapData
-    ) external whenNotPaused nonReentrant returns (uint256) {
+    ) external nonReentrant whenNotPaused returns (uint256) {
         _verifyClientSignature(
             clientFeeParams,
             amountIn,
@@ -712,8 +730,7 @@ contract TychoRouterV3 is AccessControl, Dispatcher, EIP712 {
      * splitSwap() and splitSwapPermit2() functions.
      *
      */
-    // State writes in _takeFees after external calls are safe because all public entry points use nonReentrant modifier
-    // slither-disable-next-line reentrancy-benign
+    // slither-disable-next-line reentrancy-benign State writes after external calls are safe: every entry point is nonReentrant.
     function _splitSwapChecked(
         uint256 amountIn,
         address tokenIn,
@@ -731,6 +748,9 @@ contract TychoRouterV3 is AccessControl, Dispatcher, EIP712 {
         address client = clientFeeParams.clientFeeReceiver;
         // Stack pressure in this function prevents keeping finalReceiver in scope
         // outside the block, so we cache the interception decision as a bool instead.
+        // On the next router deployment, pass tokenIn and tokenOut here.
+        // Without them, any token pair fee makes every swap output pass
+        // through the router, which costs gas on swaps that pay no fee.
         bool intercepting = IFeeCalculator(_feeCalculator)
             .mustOutputThroughRouter(clientFeeParams.clientFeeBps, client);
 
@@ -771,8 +791,7 @@ contract TychoRouterV3 is AccessControl, Dispatcher, EIP712 {
      * singleSwap() and singleSwapPermit2() functions.
      *
      */
-    // State writes in _takeFees after external calls are safe because all public entry points use nonReentrant modifier
-    // slither-disable-next-line reentrancy-benign
+    // slither-disable-next-line reentrancy-benign State writes after external calls are safe: every entry point is nonReentrant.
     function _singleSwap(
         uint256 amountIn,
         address tokenIn,
@@ -787,6 +806,9 @@ contract TychoRouterV3 is AccessControl, Dispatcher, EIP712 {
         _validateAddresses(receiver, tokenIn, tokenOut);
 
         address client = clientFeeParams.clientFeeReceiver;
+        // On the next router deployment, pass tokenIn and tokenOut here.
+        // Without them, any token pair fee makes every swap output pass
+        // through the router, which costs gas on swaps that pay no fee.
         bool intercepting = IFeeCalculator(_feeCalculator)
             .mustOutputThroughRouter(clientFeeParams.clientFeeBps, client);
 
@@ -829,8 +851,7 @@ contract TychoRouterV3 is AccessControl, Dispatcher, EIP712 {
      * sequentialSwap() and sequentialSwapPermit2() functions.
      *
      */
-    // State writes in _takeFees after external calls are safe because all public entry points use nonReentrant modifier
-    // slither-disable-next-line reentrancy-benign
+    // slither-disable-next-line reentrancy-benign State writes after external calls are safe: every entry point is nonReentrant.
     function _sequentialSwapChecked(
         uint256 amountIn,
         address tokenIn,
@@ -848,6 +869,9 @@ contract TychoRouterV3 is AccessControl, Dispatcher, EIP712 {
         }
 
         address client = clientFeeParams.clientFeeReceiver;
+        // On the next router deployment, pass tokenIn and tokenOut here.
+        // Without them, any token pair fee makes every swap output pass
+        // through the router, which costs gas on swaps that pay no fee.
         bool intercepting = IFeeCalculator(_feeCalculator)
             .mustOutputThroughRouter(clientFeeParams.clientFeeBps, client);
 
@@ -964,7 +988,7 @@ contract TychoRouterV3 is AccessControl, Dispatcher, EIP712 {
     ) internal returns (uint256) {
         int256 outputDelta = _getDelta(tokenOut);
         if (outputDelta > 0) {
-            _updateDeltaAccounting(tokenOut, -int256(amountOut));
+            _updateDeltaAccounting(tokenOut, -amountOut.toInt256());
             // out tokens are still in the Router and need to be sent to the final receiver
             // or credited to the vault
             if (receiver == address(this)) {
@@ -1110,7 +1134,7 @@ contract TychoRouterV3 is AccessControl, Dispatcher, EIP712 {
                 receiver = finalReceiver;
             } else {
                 bytes calldata nextSwap;
-                // slither-disable-next-line unused-return
+                // slither-disable-next-line unused-return This only peeks at the next swap; the loop advances remainingSwaps itself.
                 (nextSwap,) = remainingSwaps.next();
                 (address nextExecutor, bytes calldata nextProtocolData) =
                     nextSwap.decodeSequentialSwap();
@@ -1155,7 +1179,23 @@ contract TychoRouterV3 is AccessControl, Dispatcher, EIP712 {
     }
 
     /**
-     * @dev Entrypoint to add or replace an approved executor contract address
+     * @notice Pauses deposits and swaps funded from vault balances (the
+     * `*UsingVault` entry points). Other swaps and withdrawals keep working.
+     */
+    function pauseVault() external onlyRole(PAUSER_ROLE) {
+        _pauseVault();
+    }
+
+    /**
+     * @notice Resumes deposits and swaps funded from vault balances.
+     */
+    function unpauseVault() external onlyRole(UNPAUSER_ROLE) {
+        _unpauseVault();
+    }
+
+    /**
+     * @dev Entrypoint to add approved executor contract addresses. Each
+     *  executor can be used once `DELAY_EXECUTOR_ACTIVATION` has passed.
      * @param targets address of the executor contract
      */
     function setExecutors(address[] memory targets)
@@ -1164,7 +1204,7 @@ contract TychoRouterV3 is AccessControl, Dispatcher, EIP712 {
         whenNotPaused
     {
         for (uint256 i = 0; i < targets.length; i++) {
-            _setExecutor(targets[i]);
+            _setExecutor(targets[i], DELAY_EXECUTOR_ACTIVATION);
         }
     }
 
@@ -1183,6 +1223,7 @@ contract TychoRouterV3 is AccessControl, Dispatcher, EIP712 {
      * @notice Queues a new fee calculator with a timelock delay.
      * @param feeCalculator The address of the fee calculator contract
      */
+    // forge-lint: disable-next-line(missing-zero-check) The code-length check rejects address(0).
     function setFeeCalculator(address feeCalculator)
         external
         onlyRole(ROUTER_FEE_SETTER_ROLE)
@@ -1195,6 +1236,7 @@ contract TychoRouterV3 is AccessControl, Dispatcher, EIP712 {
         uint256 expiry = block.timestamp + DELAY_FEE_CALCULATOR_ACTIVATION;
 
         _pendingFeeCalculator = feeCalculator;
+        // forge-lint: disable-next-line(unsafe-typecast) expiry is a timestamp a day ahead, which fits uint48.
         _feeCalculatorActivationTimestamp = uint48(expiry);
         emit FeeCalculatorSet(feeCalculator, expiry);
     }
@@ -1222,11 +1264,10 @@ contract TychoRouterV3 is AccessControl, Dispatcher, EIP712 {
      */
     function activateFeeCalculator() external onlyRole(ROUTER_FEE_SETTER_ROLE) {
         uint48 activationTs = _feeCalculatorActivationTimestamp;
-        // slither-disable-next-line incorrect-equality
         if (activationTs == 0) {
             revert TychoRouter__NoPendingFeeCalculator();
         }
-        // slither-disable-next-line timestamp
+        // forge-lint: disable-next-line(block-timestamp) A one-day timelock is unaffected by seconds of block-time drift.
         if (block.timestamp < activationTs) {
             revert TychoRouter__TimelockNotExpired(
                 activationTs, block.timestamp
@@ -1271,7 +1312,7 @@ contract TychoRouterV3 is AccessControl, Dispatcher, EIP712 {
                 // accounting without funds will result in an additional negative
                 // delta, and cause the _finalizeBalances method to revert.
                 _updateDeltaAccounting(
-                    feeInput.tokenOut, -int256(fees[i].feeAmount)
+                    feeInput.tokenOut, -fees[i].feeAmount.toInt256()
                 );
                 _creditVaultForFees(
                     fees[i].recipient, feeInput.tokenOut, fees[i].feeAmount
@@ -1288,7 +1329,9 @@ contract TychoRouterV3 is AccessControl, Dispatcher, EIP712 {
      * @dev Allows this contract to receive native token with empty msg.data from contracts
      */
     receive() external payable whenNotPaused {
-        require(msg.sender.code.length != 0);
+        require(
+            msg.sender.code.length != 0, TychoRouter__NotAContract(msg.sender)
+        );
     }
 
     /**
@@ -1304,7 +1347,7 @@ contract TychoRouterV3 is AccessControl, Dispatcher, EIP712 {
                     msg.value, amountIn
                 );
             }
-            _updateDeltaAccounting(ETH_ADDRESS, int256(msg.value));
+            _updateDeltaAccounting(ETH_ADDRESS, msg.value.toInt256());
         }
     }
 
@@ -1336,12 +1379,14 @@ contract TychoRouterV3 is AccessControl, Dispatcher, EIP712 {
                 // Output tokens are still in the Router. This could be because no
                 // output transfer has been performed yet, or the user has specified the
                 // receiver to be the router in order to rebalance their vault.
-                _updateDeltaAccounting(tokenOut, int256(requiredContribution));
-                // slither-disable-next-line incorrect-equality
+                _updateDeltaAccounting(
+                    tokenOut, requiredContribution.toInt256()
+                );
             } else if (outputDelta == 0) {
                 if (receiver == address(this)) {
                     _creditVault(msg.sender, tokenOut, requiredContribution);
                 } else if (tokenOut == ETH_ADDRESS) {
+                    // forge-lint: disable-next-line(arbitrary-send-eth) Pays the client's contribution to the swap's receiver.
                     Address.sendValue(payable(receiver), requiredContribution);
                 } else {
                     // Measure user balance before and after required contribution to
@@ -1396,7 +1441,7 @@ contract TychoRouterV3 is AccessControl, Dispatcher, EIP712 {
             }
             return;
         }
-        // slither-disable-next-line timestamp
+        // forge-lint: disable-next-line(block-timestamp) A signed deadline expires to the second; seconds of block-time drift are harmless.
         if (block.timestamp > p.deadline) {
             revert TychoRouter__ExpiredClientSignature(
                 p.deadline, block.timestamp
@@ -1423,7 +1468,7 @@ contract TychoRouterV3 is AccessControl, Dispatcher, EIP712 {
         // ECDSA runs before ERC-1271 so that an EOA carrying delegated code
         // (EIP-7702) keeps signing with its own key. tryRecover's third return
         // value only describes the error, which err already reports.
-        // slither-disable-next-line unused-return
+        // slither-disable-next-line unused-return tryRecover's third return value only describes the error, which err already reports.
         (address recovered, ECDSA.RecoverError err,) =
             ECDSA.tryRecoverCalldata(digest, p.clientSignature);
         if (

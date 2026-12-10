@@ -1,7 +1,7 @@
 //! Numeric methods for the U256 type
 use std::collections::HashMap;
 
-use alloy::primitives::{bytes::Bytes, U256};
+use alloy::primitives::{bytes::Bytes, Uint, U256};
 use num_bigint::BigUint;
 use tycho_common::simulation::errors::SimulationError;
 
@@ -33,14 +33,18 @@ pub fn u256_to_f64(x: U256) -> Result<f64, SimulationError> {
         return Ok(0.0);
     }
 
-    let x_bits = x.bit_len();
-    let n_shifts = 53i32 - x_bits as i32;
-    let mut exponent = (1023 + 52 - n_shifts) as u64;
+    // A U256 has at most 256 bits, so the shift and the exponent are small and the exponent is
+    // positive.
+    let n_shifts = i32::try_from(x.bit_len())
+        .map(|x_bits| 53i32 - x_bits)
+        .map_err(|e| SimulationError::FatalError(format!("Bit length of {x} out of range: {e}")))?;
+    let mut exponent = u64::try_from(1023 + 52 - n_shifts)
+        .map_err(|e| SimulationError::FatalError(format!("Exponent for {x} out of range: {e}")))?;
 
     let mut significant = if n_shifts >= 0 {
-        let shift = n_shifts as u32;
+        let shift = n_shifts.unsigned_abs();
         let shifted = x << shift;
-        u64::try_from(shifted).map_err(|_| {
+        u64::try_from(shifted).map_err(|_out_of_range| {
             SimulationError::FatalError(format!(
                 "Unable to convert shifted U256 value `{shifted}` into u64 when converting {x}"
             ))
@@ -73,7 +77,7 @@ pub fn u256_to_f64(x: U256) -> Result<f64, SimulationError> {
         };
 
         let rounded_towards_zero_u256 = x >> shift;
-        let rounded_towards_zero: u64 = rounded_towards_zero_u256.try_into().map_err(|_| {
+        let rounded_towards_zero: u64 = rounded_towards_zero_u256.try_into().map_err(|_out_of_range| {
             SimulationError::FatalError(format!(
                 "Unable to convert rounded U256 value `{rounded_towards_zero_u256}` into u64 when converting {x}"
             ))
@@ -108,21 +112,22 @@ pub fn u256_to_f64(x: U256) -> Result<f64, SimulationError> {
 
 #[inline]
 pub fn u256_to_biguint(value: U256) -> BigUint {
-    let digits = value
-        .as_limbs()
-        .map(|limb| [limb as u32, (limb >> 32) as u32]);
-    BigUint::from_slice(digits.as_flattened())
+    BigUint::from(value)
 }
 
-pub fn biguint_to_u256(value: &BigUint) -> U256 {
-    assert!(value.bits() <= 256, "BigUint value overflows U256");
-    let mut limbs = [0u64; 4];
-    for (i, digit) in value.iter_u64_digits().enumerate() {
-        limbs[i] = digit;
-    }
-    U256::from_limbs(limbs)
+/// Converts a `BigUint` to an unsigned integer of `BITS` bits, refusing a value wider than that.
+pub fn biguint_to_uint<const BITS: usize, const LIMBS: usize>(
+    value: &BigUint,
+) -> Result<Uint<BITS, LIMBS>, SimulationError> {
+    Uint::try_from(value).map_err(|_too_wide| {
+        SimulationError::InvalidInput(format!("{value} does not fit uint{BITS}"), None)
+    })
 }
 
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "public API; taking the bytes by reference is a breaking change"
+)]
 pub fn bytes_to_u256(bytes: Bytes) -> U256 {
     // Ensure the input is exactly 32 bytes
     let mut padded_bytes = [0u8; 32];
@@ -184,7 +189,27 @@ mod test {
             let converted = u256_to_biguint(value);
 
             assert_eq!(converted, BigUint::from_bytes_le(&value.to_le_bytes::<32>()));
-            assert_eq!(biguint_to_u256(&converted), value);
+            assert_eq!(biguint_to_uint(&converted).unwrap(), value);
         }
+    }
+
+    #[test]
+    fn test_biguint_to_uint_refuses_values_wider_than_256_bits() {
+        let max = BigUint::parse_bytes(
+            b"115792089237316195423570985008687907853269984665640564039457584007913129639935",
+            10,
+        )
+        .unwrap();
+        assert_eq!(biguint_to_uint(&max).unwrap(), U256::MAX);
+
+        let two_pow_256 = BigUint::parse_bytes(
+            b"115792089237316195423570985008687907853269984665640564039457584007913129639936",
+            10,
+        )
+        .unwrap();
+        assert!(matches!(
+            biguint_to_uint::<{ U256::BITS }, { U256::LIMBS }>(&two_pow_256),
+            Err(SimulationError::InvalidInput(..))
+        ));
     }
 }

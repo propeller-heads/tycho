@@ -59,8 +59,8 @@ impl SwapEncoder for UniswapV4SwapEncoder {
         let angstrom = match hook_address {
             None => None,
             Some(address) => {
-                let hook_address = Bytes::from_str(address).map_err(|_| {
-                    EncodingError::FatalError("Invalid Angstrom hook address".to_string())
+                let hook_address = Bytes::from_str(address).map_err(|e| {
+                    EncodingError::FatalError(format!("Invalid Angstrom hook address: {e}"))
                 })?;
                 // Starting the cache here warms it up while the encoder is built, so that the
                 // first encoded Angstrom swap does not wait on the Angstrom API.
@@ -77,18 +77,15 @@ impl SwapEncoder for UniswapV4SwapEncoder {
         swap: &Swap,
         encoding_context: &EncodingContext,
     ) -> Result<Vec<u8>, EncodingError> {
-        let v4_user_data = UniswapV4UserData::from_swap_user_data(swap.user_data())?;
+        let v4_user_data = UniswapV4UserData::from_swap_user_data(swap.user_data().as_ref())?;
 
         let fee = get_static_attribute(swap, "key_lp_fee")?;
 
-        let pool_fee_u24 = pad_or_truncate_to_size::<3>(&fee)
-            .map_err(|_| EncodingError::FatalError("Failed to pad fee bytes".to_string()))?;
+        let pool_fee_u24 = pad_or_truncate_to_size::<3>(&fee);
 
         let tick_spacing = get_static_attribute(swap, "tick_spacing")?;
 
-        let pool_tick_spacing_u24 = pad_or_truncate_to_size::<3>(&tick_spacing).map_err(|_| {
-            EncodingError::FatalError("Failed to pad tick spacing bytes".to_string())
-        })?;
+        let pool_tick_spacing_u24 = pad_or_truncate_to_size::<3>(&tick_spacing);
 
         let hook_address = match get_static_attribute(swap, "hooks") {
             Ok(hook) => Address::from_slice(&hook),
@@ -107,7 +104,14 @@ impl SwapEncoder for UniswapV4SwapEncoder {
             None => v4_user_data.hook_data.to_vec(),
         };
 
-        let hook_data_length = (hook_data.len() as u16).to_be_bytes();
+        let hook_data_length = u16::try_from(hook_data.len())
+            .map_err(|_out_of_range| {
+                EncodingError::InvalidInput(format!(
+                    "Hook data of {} bytes exceeds the u16 length prefix",
+                    hook_data.len()
+                ))
+            })?
+            .to_be_bytes();
 
         // Early check if this is not the first swap
         if encoding_context.group_token_in != *swap.token_in().address {
@@ -188,8 +192,8 @@ pub(super) struct UniswapV4UserData {
 }
 
 impl UniswapV4UserData {
-    fn from_swap_user_data(user_data: &Option<Bytes>) -> Result<Self, EncodingError> {
-        match user_data.as_ref() {
+    pub(super) fn from_swap_user_data(user_data: Option<&Bytes>) -> Result<Self, EncodingError> {
+        match user_data {
             Some(bytes) if !bytes.is_empty() => serde_json::from_slice(bytes).map_err(|e| {
                 EncodingError::FatalError(format!("Invalid UniswapV4 user_data JSON: {}", e))
             }),
@@ -217,11 +221,11 @@ mod tests {
 
     #[test]
     fn test_user_data_defaults_when_absent_or_empty() {
-        let from_none = UniswapV4UserData::from_swap_user_data(&None).unwrap();
+        let from_none = UniswapV4UserData::from_swap_user_data(None).unwrap();
         assert!(!from_none.skip_unlock);
         assert!(from_none.hook_data.is_empty());
 
-        let from_empty = UniswapV4UserData::from_swap_user_data(&Some(Bytes::from(""))).unwrap();
+        let from_empty = UniswapV4UserData::from_swap_user_data(Some(&Bytes::from(""))).unwrap();
         assert!(!from_empty.skip_unlock);
         assert!(from_empty.hook_data.is_empty());
     }
@@ -230,21 +234,21 @@ mod tests {
     fn test_user_data_parses_both_fields() {
         let raw = br#"{"skip_unlock":true,"hook_data":"0xdeadbeef"}"#;
         let parsed =
-            UniswapV4UserData::from_swap_user_data(&Some(Bytes::from(raw.as_slice()))).unwrap();
+            UniswapV4UserData::from_swap_user_data(Some(&Bytes::from(raw.as_slice()))).unwrap();
         assert!(parsed.skip_unlock);
         assert_eq!(parsed.hook_data, Bytes::from("0xdeadbeef"));
     }
 
     #[test]
     fn test_user_data_partial_fields_use_defaults() {
-        let only_skip = UniswapV4UserData::from_swap_user_data(&Some(Bytes::from(
+        let only_skip = UniswapV4UserData::from_swap_user_data(Some(&Bytes::from(
             br#"{"skip_unlock":true}"#.as_slice(),
         )))
         .unwrap();
         assert!(only_skip.skip_unlock);
         assert!(only_skip.hook_data.is_empty());
 
-        let only_hook = UniswapV4UserData::from_swap_user_data(&Some(Bytes::from(
+        let only_hook = UniswapV4UserData::from_swap_user_data(Some(&Bytes::from(
             br#"{"hook_data":"0x1234"}"#.as_slice(),
         )))
         .unwrap();
@@ -255,7 +259,7 @@ mod tests {
     #[test]
     fn test_user_data_invalid_json_errors() {
         let err =
-            UniswapV4UserData::from_swap_user_data(&Some(Bytes::from(b"not json".as_slice())))
+            UniswapV4UserData::from_swap_user_data(Some(&Bytes::from(b"not json".as_slice())))
                 .unwrap_err();
         assert!(format!("{:?}", err).contains("Invalid UniswapV4 user_data JSON"));
     }
@@ -287,12 +291,12 @@ mod tests {
         let encoding_context = EncodingContext {
             // Same as the executor address
             router_address: Some(Bytes::from("0x5615deb798bb3e4dfa0139dfa1b3d433cc23b72f")),
-            group_token_in: token_in.clone(),
-            group_token_out: token_out.clone(),
+            group_token_in: token_in,
+            group_token_out: token_out,
             origin: None,
         };
         let encoder = UniswapV4SwapEncoder::new(
-            Bytes::from("0xF62849F9A0B5Bf2913b396098F7c7019b51A820a"),
+            Bytes::from("0xE79ABa453C638458a49af2c18bEE8a0ea684dF10"),
             Chain::Ethereum,
             None,
         )
@@ -350,16 +354,16 @@ mod tests {
 
         let swap = Swap::new(
             usv4_pool,
-            default_token(token_in.clone()),
+            default_token(token_in),
             default_token(token_out.clone()),
             BigUint::ZERO,
         );
 
         let encoding_context = EncodingContext {
             router_address: Some(Bytes::zero(20)),
-            group_token_in: group_token_in.clone(),
+            group_token_in,
             // Token out is the same as the group token out
-            group_token_out: token_out.clone(),
+            group_token_out: token_out,
             origin: None,
         };
 
@@ -401,7 +405,7 @@ mod tests {
 
         // The context is the same for both swaps, since the group token in and out are the same
         let context = EncodingContext {
-            router_address: Some(router_address.clone()),
+            router_address: Some(router_address),
             group_token_in: usde_address.clone(),
             group_token_out: wbtc_address.clone(),
             origin: None,
@@ -445,19 +449,19 @@ mod tests {
 
         let initial_swap = Swap::new(
             usde_usdt_component,
-            default_token(usde_address.clone()),
+            default_token(usde_address),
             default_token(usdt_address.clone()),
             BigUint::ZERO,
         );
         let second_swap = Swap::new(
             usdt_wbtc_component,
-            default_token(usdt_address.clone()),
-            default_token(wbtc_address.clone()),
+            default_token(usdt_address),
+            default_token(wbtc_address),
             BigUint::ZERO,
         );
 
         let encoder = UniswapV4SwapEncoder::new(
-            Bytes::from("0xF62849F9A0B5Bf2913b396098F7c7019b51A820a"),
+            Bytes::from("0xE79ABa453C638458a49af2c18bEE8a0ea684dF10"),
             Chain::Ethereum,
             None,
         )
@@ -472,7 +476,7 @@ mod tests {
         let combined_hex = format!(
             "{}{}",
             encode(&initial_encoded_swap),
-            encode(ple_encode(vec![second_encoded_swap]))
+            encode(ple_encode(vec![second_encoded_swap]).unwrap())
         );
 
         assert_eq!(
@@ -515,6 +519,153 @@ mod tests {
         write_calldata_to_file("test_encode_uniswap_v4_sequential_swap", combined_hex.as_str());
     }
 
+    /// Montra launch pools on Elysium, protocol system `uniswap_v4_hooks`: Uniswap V4 pools whose
+    /// hook is Montra's `LaunchHook`, swapped through the Elysium `uniswap_v4` executor with empty
+    /// hook data. The hook ignores hook data: the swaps of `UniswapV4Montra.t.sol` settle with
+    /// empty hook data at the same amounts as the chain's V4Quoter quotes.
+    mod uniswap_v4_montra {
+        use rstest::rstest;
+
+        use super::*;
+
+        const MONTRA_HOOK: &str = "0x6b1216a40b65c83e9c9e18a562c446697b8cf8ec";
+
+        /// A Montra component with the static attributes in the byte format the Elysium
+        /// `uniswap_v4_hooks` extractor emits them: signed big-endian integers, so the dynamic-fee
+        /// flag 0x800000 carries a leading zero byte.
+        fn montra_pool(pool_id: &str) -> ProtocolComponent {
+            let static_attributes = HashMap::from([
+                ("key_lp_fee".to_string(), Bytes::from("0x00800000")),
+                ("tick_spacing".to_string(), Bytes::from("0x00c8")),
+                ("hooks".to_string(), Bytes::from(MONTRA_HOOK)),
+                ("pool_id".to_string(), Bytes::from(pool_id)),
+            ]);
+            ProtocolComponent {
+                id: pool_id.to_string(),
+                protocol_system: "uniswap_v4_hooks".to_string(),
+                static_attributes,
+                ..Default::default()
+            }
+        }
+
+        /// One single swap per pool kind and direction: native HYPE into and out of a
+        /// native-quoted pool, and a launch token sold for an ERC-20 quote. The encoder writes
+        /// the chain's native token as the router's native marker.
+        #[rstest]
+        #[case::native_quote_buy(
+            // pool 0x850fd929: HYPE is currency0, so the buy is zero-for-one
+            "0x850fd929fb9399c5d881c587a601e47b8eb20b361bb224651fcd2883852e22e9",
+            Chain::Elysium.native_token().address,
+            Bytes::from("0x95925e9c25fe28a046bcd43662b826afac06b22d"),
+            concat!(
+                // group token in: native HYPE as the router's marker
+                "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                // group token out: the launch token
+                "95925e9c25fe28a046bcd43662b826afac06b22d",
+                // zero for one
+                "01",
+                // skip unlock
+                "00",
+                // pool params: intermediary token, the launch token
+                "95925e9c25fe28a046bcd43662b826afac06b22d",
+                // fee: the dynamic-fee flag
+                "800000",
+                // tick spacing 200
+                "0000c8",
+                // hook: Montra's LaunchHook
+                "6b1216a40b65c83e9c9e18a562c446697b8cf8ec",
+                // hook data length (0)
+                "0000"
+            ),
+            "test_encode_montra_native_quote_buy"
+        )]
+        #[case::native_quote_sell(
+            // pool 0x35bd0e6a: HYPE is currency0, so the sell is one-for-zero
+            "0x35bd0e6a8b82e0e18b0381757d97ba01cde11a02740f006132dd40395ffc8ce2",
+            Bytes::from("0x32193afd14c53f12c45a4c04eca9f7ba98e3ec71"),
+            Chain::Elysium.native_token().address,
+            concat!(
+                // group token in: the launch token
+                "32193afd14c53f12c45a4c04eca9f7ba98e3ec71",
+                // group token out: native HYPE as the router's marker
+                "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                // zero for one
+                "00",
+                // skip unlock
+                "00",
+                // pool params: intermediary token, native HYPE as the router's marker
+                "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                // fee: the dynamic-fee flag
+                "800000",
+                // tick spacing 200
+                "0000c8",
+                // hook: Montra's LaunchHook
+                "6b1216a40b65c83e9c9e18a562c446697b8cf8ec",
+                // hook data length (0)
+                "0000"
+            ),
+            "test_encode_montra_native_quote_sell"
+        )]
+        #[case::erc20_quote_sell(
+            // pool 0x33f724fd: wNVDAx is currency0, so the sell is one-for-zero
+            "0x33f724fd9727a72d72c2777a17577874e02fa4a6207f88177bedad3c207cc28a",
+            Bytes::from("0xec8a718f0bc06c25b92082f7ba595931e0d579dc"),
+            Bytes::from("0x11265018bf2d5a99fb71efae73ad670203c1df44"),
+            concat!(
+                // group token in: the launch token
+                "ec8a718f0bc06c25b92082f7ba595931e0d579dc",
+                // group token out: wNVDAx
+                "11265018bf2d5a99fb71efae73ad670203c1df44",
+                // zero for one
+                "00",
+                // skip unlock
+                "00",
+                // pool params: intermediary token, wNVDAx
+                "11265018bf2d5a99fb71efae73ad670203c1df44",
+                // fee: the dynamic-fee flag
+                "800000",
+                // tick spacing 200
+                "0000c8",
+                // hook: Montra's LaunchHook
+                "6b1216a40b65c83e9c9e18a562c446697b8cf8ec",
+                // hook data length (0)
+                "0000"
+            ),
+            "test_encode_montra_erc20_quote_sell"
+        )]
+        fn test_encode_montra_single_swap(
+            #[case] pool_id: &str,
+            #[case] token_in: Bytes,
+            #[case] token_out: Bytes,
+            #[case] expected: &str,
+            #[case] calldata_name: &str,
+        ) {
+            let swap = Swap::new(
+                montra_pool(pool_id),
+                default_token(token_in.clone()),
+                default_token(token_out.clone()),
+                BigUint::ZERO,
+            );
+            let context = EncodingContext {
+                router_address: Some(Bytes::from("0x6bc529DC7B81A031828dDCE2BC419d01FF268C66")),
+                group_token_in: token_in,
+                group_token_out: token_out,
+                origin: None,
+            };
+            // The swap bytes carry no executor address: the strategy encoder prepends it.
+            let encoder = UniswapV4SwapEncoder::new(Bytes::zero(20), Chain::Elysium, None).unwrap();
+
+            let hex_swap = encode(
+                encoder
+                    .encode_swap(&swap, &context)
+                    .unwrap(),
+            );
+
+            assert_eq!(hex_swap, expected);
+            write_calldata_to_file(calldata_name, hex_swap.as_str());
+        }
+    }
+
     mod uniswap_v4_angstrom {
         use super::*;
         use crate::encoding::evm::{
@@ -522,7 +673,7 @@ mod tests {
         };
 
         #[test]
-        #[ignore] // Performs real Angstrom API call
+        #[ignore = "requires ANGSTROM_API_KEY"]
         fn test_encode_grouped_swap_integration() {
             // This test performs a grouped swap: USDC -> WETH -> USDT on two consecutive Angstrom
             // pools
@@ -555,7 +706,7 @@ mod tests {
             let mut weth_usdt_attributes: HashMap<String, Bytes> = HashMap::new();
             weth_usdt_attributes.insert("key_lp_fee".into(), Bytes::from("0x800000")); // 8388608
             weth_usdt_attributes.insert("tick_spacing".into(), Bytes::from("0x0a")); // 10
-            weth_usdt_attributes.insert("hooks".into(), angstrom_hook.clone());
+            weth_usdt_attributes.insert("hooks".into(), angstrom_hook);
 
             let weth_usdt_pool = ProtocolComponent {
                 id: String::from("0x000000000004444c5dc75cB358380D2e3dE08A90"),
@@ -565,14 +716,14 @@ mod tests {
 
             let first_swap = Swap::new(
                 usdc_weth_pool,
-                default_token(usdc_address.clone()),
+                default_token(usdc_address),
                 default_token(weth_address.clone()),
                 BigUint::ZERO,
             );
             let second_swap = Swap::new(
                 weth_usdt_pool,
-                default_token(weth_address.clone()),
-                default_token(usdt_address.clone()),
+                default_token(weth_address),
+                default_token(usdt_address),
                 BigUint::ZERO,
             );
 
@@ -581,7 +732,7 @@ mod tests {
             // - ANGSTROM_API_URL (optional)
             // - ANGSTROM_BLOCKS_IN_FUTURE (optional)
             let encoder = UniswapV4SwapEncoder::new(
-                Bytes::from("0xF62849F9A0B5Bf2913b396098F7c7019b51A820a"),
+                Bytes::from("0xE79ABa453C638458a49af2c18bEE8a0ea684dF10"),
                 Chain::Ethereum,
                 Some(HashMap::from([(
                     "angstrom_hook_address".to_string(),
@@ -597,8 +748,11 @@ mod tests {
             let second_encoded = encoder
                 .encode_swap(&second_swap, &context)
                 .unwrap();
-            let combined_hex =
-                format!("{}{}", encode(&first_encoded), encode(ple_encode(vec![second_encoded])));
+            let combined_hex = format!(
+                "{}{}",
+                encode(&first_encoded),
+                encode(ple_encode(vec![second_encoded]).unwrap())
+            );
 
             write_calldata_to_file("test_encode_angstrom_grouped_swap", combined_hex.as_str());
 

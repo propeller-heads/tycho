@@ -3,7 +3,7 @@ use std::{
     fmt::Debug,
     hash::Hash,
     sync::{
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicU32, AtomicU64, Ordering},
         Arc,
     },
 };
@@ -14,6 +14,12 @@ use metrics::{counter, gauge};
 use mini_moka::sync::Cache;
 use tokio::sync::MutexGuard;
 use tracing::{debug, instrument, trace, Level};
+
+/// Converts a byte size to the `u32` cache weight, saturating at `u32::MAX` for entries larger
+/// than 4 GiB.
+fn saturating_u32(size: usize) -> u32 {
+    u32::try_from(size).unwrap_or(u32::MAX)
+}
 
 /// A wrapper around the cached value that also tracks its size.
 /// The value is wrapped in a Mutex to allow for in-flight requests to be handled correctly.
@@ -42,7 +48,7 @@ impl<V: DeepSizeOf + Send + Sync> ValueWithSize<V> {
     /// the value at the same time.
     fn update(&self, new_value: Arc<V>, mut value_update_guard: MutexGuard<Option<Arc<V>>>) {
         self.size
-            .store(new_value.deep_size_of() as u32, Ordering::Relaxed);
+            .store(saturating_u32(new_value.deep_size_of()), Ordering::Relaxed);
         *value_update_guard = Some(new_value);
     }
 }
@@ -67,6 +73,8 @@ pub struct RpcCache<R, V> {
     cache: Cache<R, Arc<ValueWithSize<V>>>,
     /// When `false`, every `get` runs the fallback and stores nothing.
     enabled: bool,
+    /// How many times `clear` ran. A `get` whose fallback overlaps a `clear` stores nothing.
+    clears: AtomicU64,
 }
 
 impl<R, V> RpcCache<R, V>
@@ -74,9 +82,14 @@ where
     R: Clone + Hash + Eq + Send + Sync + Debug + DeepSizeOf + 'static,
     V: Send + Sync + DeepSizeOf + 'static,
 {
+    #[cfg(test)]
+    pub(crate) fn contains(&self, request: &R) -> bool {
+        self.cache.contains_key(request)
+    }
+
     pub fn new(name: &str, capacity: u64, ttl: u64) -> Self {
         let weigher = Box::new(|key: &R, value_with_size: &Arc<ValueWithSize<V>>| {
-            let key_weight = key.deep_size_of() as u32;
+            let key_weight = saturating_u32(key.deep_size_of());
             value_with_size
                 .size()
                 .saturating_add(key_weight)
@@ -88,12 +101,20 @@ where
             .weigher(weigher)
             .build();
 
-        Self { name: name.to_string(), cache, enabled: true }
+        Self { name: name.to_string(), cache, enabled: true, clears: AtomicU64::new(0) }
     }
 
     /// Turns the cache off: every `get` runs the fallback and stores nothing.
     pub fn disable(&mut self) {
         self.enabled = false;
+    }
+
+    /// Drops every cached response, so the next `get` of each request runs the fallback. A `get`
+    /// whose fallback is running does not store its answer.
+    pub fn clear(&self) {
+        self.clears
+            .fetch_add(1, Ordering::SeqCst);
+        self.cache.invalidate_all();
     }
 
     #[instrument(
@@ -123,7 +144,8 @@ where
             // the value is present or is being written to
             // If the values is None, we likely hit a should_cache = false entry while in-flight,
             //  so we simply behave as if it was a cache miss.
-            if let Some(res) = inflight_val.value.lock().await.clone() {
+            let inflight_res = inflight_val.value.lock().await.clone();
+            if let Some(res) = inflight_res {
                 tracing::Span::current().record("miss", false);
                 trace!("CacheHit");
                 counter!("rpc_cache_hits", "cache" => self.name.clone()).increment(1);
@@ -145,6 +167,7 @@ where
         gauge!("rpc_cache_entry_count", "cache" => self.name.clone())
             .set(self.cache.entry_count() as f64);
 
+        let clears_before = self.clears.load(Ordering::SeqCst);
         let value = Arc::new(ValueWithSize::placeholder().await);
         let value_update_guard = value.value.lock().await;
 
@@ -166,13 +189,21 @@ where
 
         // PERF: unnecessary lock if we don't cache the value, could be improved
         //  if `should_cache` value can be determined beforehand.
-        if should_cache {
+        // An answer computed across a `clear` may predate it, so it is not stored.
+        let cleared = self.clears.load(Ordering::SeqCst) != clears_before;
+        if should_cache && !cleared {
             tracing::Span::current().record("should_cache", true);
             // Update the placeholder placed in the cache with the actual value
             value.update(arc_response.clone(), value_update_guard);
             // Re-insert to update the weight in the cache
             self.cache
                 .insert(request.clone(), value.clone());
+            // A `clear` since the check above may have dropped the entry before this insert
+            // restored it. `clear` bumps the counter before it drops entries, so any `clear`
+            // this check misses still drops the answer.
+            if self.clears.load(Ordering::SeqCst) != clears_before {
+                self.cache.invalidate(&request);
+            }
             trace!("UpdatedPlaceholder")
         } else {
             drop(value_update_guard);
@@ -189,9 +220,41 @@ mod test {
     use deepsize::DeepSizeOf;
     use futures03::future::try_join_all;
     use mini_moka::sync::ConcurrentCacheExt;
-    use tokio::sync::Mutex;
+    use tokio::sync::{Mutex, Notify};
 
     use crate::services::{cache::RpcCache, rpc::RpcError};
+
+    #[test_log::test(tokio::test)]
+    async fn test_clear_during_fallback() {
+        let cache = Arc::new(RpcCache::<String, i32>::new("test", 100, 3600));
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let in_flight = tokio::spawn({
+            let (cache, started, release) = (cache.clone(), started.clone(), release.clone());
+            async move {
+                cache
+                    .get("k0".to_string(), |_| {
+                        let (started, release) = (started.clone(), release.clone());
+                        async move {
+                            started.notify_one();
+                            release.notified().await;
+                            Ok::<_, RpcError>((1, true))
+                        }
+                    })
+                    .await
+            }
+        });
+        started.notified().await;
+
+        cache.clear();
+        release.notify_one();
+        in_flight
+            .await
+            .expect("task panicked")
+            .expect("fallback failed");
+
+        assert!(!cache.contains(&"k0".to_string()));
+    }
 
     #[test_log::test(tokio::test)]
     async fn test_sequential_access() {

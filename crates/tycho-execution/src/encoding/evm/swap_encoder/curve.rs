@@ -17,7 +17,15 @@ use crate::encoding::{
     swap_encoder::SwapEncoder,
 };
 
+/// Byte length of a Twocrypto policy grant in `user_data`:
+/// `taker(20) | min_amount_in(32) | max_amount_in(32) | fee(32) | nonce(8) | deadline(4) |
+/// signature(65)`.
+const GRANT_LEN: usize = 20 + 32 + 32 + 32 + 8 + 4 + 65;
+
 /// Encodes a swap on a Curve pool through the given executor address.
+///
+/// A swap whose `user_data` holds a grant for the pool's policy carries the grant after the pool
+/// data. The executor submits it to the policy before the swap.
 ///
 /// # Fields
 /// * `executor_address` - The address of the executor contract that will perform the swap.
@@ -30,7 +38,7 @@ pub struct CurveSwapEncoder {
 }
 
 impl CurveSwapEncoder {
-    fn get_pool_type(&self, pool_id: &str, factory_address: &str) -> Result<U8, EncodingError> {
+    fn get_pool_type(pool_id: &str, factory_address: &str) -> Result<U8, EncodingError> {
         match pool_id {
             // TriPool
             "0xbEbc44782C7dB0a1A60Cb6fe97d0b483032FF1C7" => Ok(U8::from(1)),
@@ -97,15 +105,19 @@ impl CurveSwapEncoder {
         let i = coins
             .iter()
             .position(|&addr| addr == token_in)
-            .ok_or(EncodingError::FatalError(format!(
-                "Token in address {token_in} not found in curve pool coins"
-            )))?;
+            .ok_or_else(|| {
+                EncodingError::FatalError(format!(
+                    "Token in address {token_in} not found in curve pool coins"
+                ))
+            })?;
         let j = coins
             .iter()
             .position(|&addr| addr == token_out)
-            .ok_or(EncodingError::FatalError(format!(
-                "Token in address {token_out} not found in curve pool coins"
-            )))?;
+            .ok_or_else(|| {
+                EncodingError::FatalError(format!(
+                    "Token in address {token_out} not found in curve pool coins"
+                ))
+            })?;
         Ok((U8::from(i), U8::from(j)))
     }
 }
@@ -150,22 +162,24 @@ impl SwapEncoder for CurveSwapEncoder {
         };
 
         let component_address = Address::from_str(&swap.component().id)
-            .map_err(|_| EncodingError::FatalError("Invalid curve pool address".to_string()))?;
+            .map_err(|e| EncodingError::FatalError(format!("Invalid curve pool address: {e}")))?;
 
         let factory_bytes = get_static_attribute(swap, "factory")?.to_vec();
         // the conversion to Address is necessary to checksum the address
         let factory_address =
-            Address::from_str(std::str::from_utf8(&factory_bytes).map_err(|_| {
-                EncodingError::FatalError(
-                    "Failed to convert curve factory address to string".to_string(),
-                )
+            Address::from_str(std::str::from_utf8(&factory_bytes).map_err(|e| {
+                EncodingError::FatalError(format!(
+                    "Failed to convert curve factory address to string: {e}"
+                ))
             })?)
-            .map_err(|_| EncodingError::FatalError("Invalid curve factory address".to_string()))?;
+            .map_err(|e| {
+                EncodingError::FatalError(format!("Invalid curve factory address: {e}"))
+            })?;
 
         let pool_address = Address::from_str(&swap.component().id)
-            .map_err(|_| EncodingError::FatalError("Invalid curve pool address".to_string()))?;
+            .map_err(|e| EncodingError::FatalError(format!("Invalid curve pool address: {e}")))?;
         let pool_type =
-            self.get_pool_type(&pool_address.to_string(), &factory_address.to_string())?;
+            Self::get_pool_type(&pool_address.to_string(), &factory_address.to_string())?;
 
         let (i, j) = self.get_coin_indexes(swap, token_in, token_out)?;
 
@@ -178,7 +192,17 @@ impl SwapEncoder for CurveSwapEncoder {
             j.to_be_bytes::<1>(),
         );
 
-        Ok(args.abi_encode_packed())
+        let mut encoded = args.abi_encode_packed();
+        if let Some(grant) = swap.user_data() {
+            if grant.len() != GRANT_LEN {
+                return Err(EncodingError::InvalidInput(format!(
+                    "Curve grant user_data must be {GRANT_LEN} bytes, got {}",
+                    grant.len()
+                )));
+            }
+            encoded.extend_from_slice(grant);
+        }
+        Ok(encoded)
     }
 
     fn executor_address(&self) -> &Bytes {
@@ -321,12 +345,12 @@ mod tests {
 
         let encoding_context = EncodingContext {
             router_address: None,
-            group_token_in: token_in.clone(),
-            group_token_out: token_out.clone(),
+            group_token_in: token_in,
+            group_token_out: token_out,
             origin: None,
         };
         let encoder = CurveSwapEncoder::new(
-            Bytes::from("0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f"),
+            Bytes::from("0x05F23696AfE84E1D3229370F71651cF5B8588eE1"),
             Chain::Ethereum,
             curve_config(),
         )
@@ -383,12 +407,12 @@ mod tests {
         );
         let encoding_context = EncodingContext {
             router_address: None,
-            group_token_in: token_in.clone(),
-            group_token_out: token_out.clone(),
+            group_token_in: token_in,
+            group_token_out: token_out,
             origin: None,
         };
         let encoder = CurveSwapEncoder::new(
-            Bytes::from("0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f"),
+            Bytes::from("0x05F23696AfE84E1D3229370F71651cF5B8588eE1"),
             Chain::Ethereum,
             curve_config(),
         )
@@ -446,12 +470,12 @@ mod tests {
         );
         let encoding_context = EncodingContext {
             router_address: None,
-            group_token_in: token_in.clone(),
-            group_token_out: token_out.clone(),
+            group_token_in: token_in,
+            group_token_out: token_out,
             origin: None,
         };
         let encoder = CurveSwapEncoder::new(
-            Bytes::from("0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f"),
+            Bytes::from("0x05F23696AfE84E1D3229370F71651cF5B8588eE1"),
             Chain::Ethereum,
             None,
         )
@@ -477,6 +501,119 @@ mod tests {
                 // j index
                 "01",
             ))
+        );
+    }
+
+    fn twocrypto_usdc_weth_swap(user_data: Bytes) -> Swap {
+        let mut static_attributes: HashMap<String, Bytes> = HashMap::new();
+        static_attributes.insert(
+            "factory".into(),
+            Bytes::from(
+                "0x98EE851a00abeE0d95D08cF4CA2BdCE32aeaAF7F"
+                    .as_bytes()
+                    .to_vec(),
+            ),
+        );
+        let coins = r#"["0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48","0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2"]"#;
+        static_attributes.insert("coins".into(), Bytes::from(coins.as_bytes().to_vec()));
+        let component = ProtocolComponent {
+            id: String::from("0x1111111111111111111111111111111111111111"),
+            protocol_system: String::from("vm:curve"),
+            static_attributes,
+            ..Default::default()
+        };
+        Swap::new(
+            component,
+            default_token(Bytes::from("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48")),
+            default_token(Bytes::from("0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2")),
+            BigUint::ZERO,
+        )
+        .with_user_data(user_data)
+    }
+
+    fn encode_twocrypto_swap(swap: &Swap) -> Result<Vec<u8>, EncodingError> {
+        let encoding_context = EncodingContext {
+            router_address: None,
+            group_token_in: swap.token_in().address.clone(),
+            group_token_out: swap.token_out().address.clone(),
+            origin: None,
+        };
+        CurveSwapEncoder::new(
+            Bytes::from("0x05F23696AfE84E1D3229370F71651cF5B8588eE1"),
+            Chain::Ethereum,
+            curve_config(),
+        )?
+        .encode_swap(swap, &encoding_context)
+    }
+
+    #[test]
+    fn test_curve_encode_grant() {
+        let grant = Bytes::from_str(concat!(
+            // taker
+            "cd09f75e2bf2a4d11f3ab23f1389fcc1621c0cc2",
+            // min amount in
+            "00000000000000000000000000000000000000000000000000000000b2d05e00",
+            // max amount in
+            "00000000000000000000000000000000000000000000000000000000b2d05e00",
+            // fee
+            "00000000000000000000000000000000000000000000000000000000000186a0",
+            // nonce
+            "0000000000000001",
+            // deadline
+            "6a0b3c4d",
+            // signature
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "1b",
+        ))
+        .unwrap();
+
+        let encoded_swap = encode_twocrypto_swap(&twocrypto_usdc_weth_swap(grant)).unwrap();
+
+        assert_eq!(
+            encode(&encoded_swap),
+            String::from(concat!(
+                // token in
+                "a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+                // token out
+                "c02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+                // pool address
+                "1111111111111111111111111111111111111111",
+                // pool type 2
+                "02",
+                // i index
+                "00",
+                // j index
+                "01",
+                // taker
+                "cd09f75e2bf2a4d11f3ab23f1389fcc1621c0cc2",
+                // min amount in
+                "00000000000000000000000000000000000000000000000000000000b2d05e00",
+                // max amount in
+                "00000000000000000000000000000000000000000000000000000000b2d05e00",
+                // fee
+                "00000000000000000000000000000000000000000000000000000000000186a0",
+                // nonce
+                "0000000000000001",
+                // deadline
+                "6a0b3c4d",
+                // signature
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "1b",
+            ))
+        );
+    }
+
+    #[test]
+    fn test_curve_encode_rejects_grant_of_wrong_length() {
+        let swap = twocrypto_usdc_weth_swap(Bytes::from(vec![0u8; GRANT_LEN - 1]));
+
+        assert_eq!(
+            encode_twocrypto_swap(&swap).unwrap_err(),
+            EncodingError::InvalidInput(
+                "Curve grant user_data must be 193 bytes, got 192".to_string()
+            )
         );
     }
 }

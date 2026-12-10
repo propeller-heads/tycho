@@ -5,6 +5,7 @@ members = [
     "ethereum-curve",
     "crates/tycho-substreams",
     "crates/substreams-helper",
+    "crates/pancakeswap-infinity-substreams",
     "ethereum-ambient",
     "ethereum-uniswap-v2",
     "ethereum-uniswap-v3",
@@ -25,8 +26,11 @@ members = [
     "ethereum-balancer-v3",
     "ethereum-fluid",
     "base-aerodrome-v1",
+    "evm-aero-basic",
     "base-aerodrome-slipstreams",
+    "evm-aero-cl",
     "base-lunarbase",
+    "base-biconomy",
     "ethereum-erc4626",
     "ethereum-rocketpool",
     "unichain-velodrome",
@@ -35,10 +39,13 @@ members = [
     "ethereum-bopamm",
     "ethereum-ring-swap-v2",
     "ethereum-sky",
+    "ethereum-dollarstore",
     "polygon-ramses-v3",
     "ethereum-etherfi",
     "base-pancakeswap-infinity-cl",
     "arbitrum-camelot-v3",
+    "base-pancakeswap-infinity-bin",
+    "bsc-pancakeswap-infinity-cl-hooks",
 ]
 resolver = "2"
 

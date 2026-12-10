@@ -34,6 +34,7 @@ pub mod hex_bytes_option {
     use serde::{Deserialize, Deserializer, Serializer};
 
     /// Serialize a byte vec as a Some hex string with 0x prefix
+    #[expect(clippy::ref_option, reason = "serde's serialize_with passes the field by reference")]
     pub fn serialize<S, T>(x: &Option<T>, s: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
@@ -65,6 +66,19 @@ pub mod hex_bytes_option {
             }
             None => Ok(None),
         }
+    }
+}
+
+/// Deserializes a hex string that must be a 20-byte EVM address into its bytes; any letter case
+/// is accepted, any other length rejected.
+#[cfg(feature = "book-feeds")]
+pub(crate) mod evm_address {
+    use alloy::primitives::Address;
+    use serde::{Deserialize, Deserializer};
+    use tycho_common::Bytes;
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Bytes, D::Error> {
+        Ok(Bytes::from(Address::deserialize(d)?.into_array()))
     }
 }
 
@@ -150,11 +164,11 @@ macro_rules! impl_non_serializable_protocol {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::{collections::HashMap, str::FromStr};
 
     use serde::{Deserialize, Serialize};
     use serde_json;
-    use tycho_common::simulation::protocol_sim::ProtocolSim;
+    use tycho_common::{simulation::protocol_sim::ProtocolSim, Bytes};
 
     use super::*;
     use crate::protocol::models::Update;
@@ -186,6 +200,23 @@ mod tests {
     }
 
     #[test]
+    fn evm_address_accepts_any_case_and_rejects_other_lengths() {
+        #[derive(Deserialize)]
+        struct Holder(#[serde(deserialize_with = "evm_address::deserialize")] Bytes);
+
+        let lower = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48";
+        let mixed = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48";
+        let from_lower: Holder = serde_json::from_str(&format!("\"{lower}\"")).unwrap();
+        let from_mixed: Holder = serde_json::from_str(&format!("\"{mixed}\"")).unwrap();
+        assert_eq!(from_lower.0, from_mixed.0);
+        assert_eq!(from_lower.0, Bytes::from_str(lower).unwrap());
+
+        for not_an_address in ["0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb", "0x", "a0b8"] {
+            assert!(serde_json::from_str::<Holder>(&format!("\"{not_an_address}\"")).is_err());
+        }
+    }
+
+    #[test]
     fn hex_bytes_option_none() {
         let test_struct = TestStruct { bytes: vec![0u8; 10], bytes_option: None };
 
@@ -202,14 +233,14 @@ mod tests {
     #[cfg(feature = "evm")]
     #[test]
     fn update_roundtrip_with_serializable_state() {
-        use alloy::primitives::U256;
+        use alloy::primitives::aliases::U112;
 
         use crate::evm::protocol::uniswap_v2::state::UniswapV2State;
 
         let mut states: HashMap<String, Box<dyn ProtocolSim>> = HashMap::new();
         states.insert(
             "pool_a".to_string(),
-            Box::new(UniswapV2State::new(U256::from(1000), U256::from(2000))),
+            Box::new(UniswapV2State::new(U112::from(1000), U112::from(2000))),
         );
 
         let update = Update::new(12345, states, HashMap::new());
@@ -218,7 +249,7 @@ mod tests {
         assert!(json.contains("pool_a"));
 
         let roundtripped: Update = serde_json::from_str(&json).unwrap();
-        assert_eq!(roundtripped.block_number_or_timestamp, 12345);
+        assert_eq!(roundtripped.block_number, 12345);
         assert_eq!(roundtripped.states.len(), 1);
         assert!(roundtripped
             .states
@@ -228,14 +259,14 @@ mod tests {
     #[cfg(feature = "evm")]
     #[test]
     fn protocol_states_skips_non_serializable_entries() {
-        use alloy::primitives::U256;
+        use alloy::primitives::aliases::U112;
 
         use crate::evm::{decoder::MockProtocolSim, protocol::uniswap_v2::state::UniswapV2State};
 
         let mut states: HashMap<String, Box<dyn ProtocolSim>> = HashMap::new();
         states.insert(
             "serializable".to_string(),
-            Box::new(UniswapV2State::new(U256::from(1000), U256::from(2000))),
+            Box::new(UniswapV2State::new(U112::from(1000), U112::from(2000))),
         );
         states.insert("non_serializable".to_string(), Box::new(MockProtocolSim::new()));
 
@@ -254,18 +285,18 @@ mod tests {
     #[cfg(feature = "evm")]
     #[test]
     fn protocol_states_serialize_produces_valid_json() {
-        use alloy::primitives::U256;
+        use alloy::primitives::aliases::U112;
 
         use crate::evm::protocol::uniswap_v2::state::UniswapV2State;
 
         let mut states: HashMap<String, Box<dyn ProtocolSim>> = HashMap::new();
         states.insert(
             "pool_x".to_string(),
-            Box::new(UniswapV2State::new(U256::from(100), U256::from(200))),
+            Box::new(UniswapV2State::new(U112::from(100), U112::from(200))),
         );
         states.insert(
             "pool_y".to_string(),
-            Box::new(UniswapV2State::new(U256::from(300), U256::from(400))),
+            Box::new(UniswapV2State::new(U112::from(300), U112::from(400))),
         );
 
         #[derive(Serialize)]
@@ -287,7 +318,7 @@ mod tests {
         let update = Update::new(99999, HashMap::new(), HashMap::new());
         let json = serde_json::to_string(&update).unwrap();
         let roundtripped: Update = serde_json::from_str(&json).unwrap();
-        assert_eq!(roundtripped.block_number_or_timestamp, 99999);
+        assert_eq!(roundtripped.block_number, 99999);
         assert!(roundtripped.states.is_empty());
         assert!(roundtripped.new_pairs.is_empty());
     }

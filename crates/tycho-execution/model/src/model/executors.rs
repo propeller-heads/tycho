@@ -40,10 +40,16 @@ pub enum Executor {
     UniswapV2,
     UniswapV3,
     NativeWrap,
+    /// Also models `AeroBasicExecutor`, which inherits `AerodromeV1Executor` and only changes how
+    /// the requested output amount is priced.
     AerodromeV1,
     LiquidityParty,
     LunarBase,
     PropAMM,
+    /// The caller names the proxy orderbook and the tokens, which the orderbook's config must
+    /// match.
+    Hanji,
+    TychoSubsidizing,
 }
 
 /// Return value of [Executor::get_transfer_data]
@@ -64,7 +70,7 @@ pub struct CallbackTransferData {
 
 impl Executor {
     /// Array containing all [Executor]s.
-    pub const VARIANTS: [Executor; 12] = [
+    pub const VARIANTS: [Executor; 14] = [
         Executor::Curve,
         Executor::ERC4626,
         Executor::FluidV1,
@@ -77,6 +83,8 @@ impl Executor {
         Executor::LiquidityParty,
         Executor::LunarBase,
         Executor::PropAMM,
+        Executor::Hanji,
+        Executor::TychoSubsidizing,
     ];
 
     /// <https://github.com/propeller-heads/tycho-indexer/blob/d0a5db4ab55baf9ff87fb54cdfb59e015866b409/crates/tycho-execution/contracts/interfaces/IExecutor.sol#L41>
@@ -357,11 +365,30 @@ impl Executor {
                 )?,
                 output_to_router: false,
             }),
+            // https://github.com/propeller-heads/tycho/blob/main/crates/tycho-execution/contracts/src/executors/HanjiExecutor.sol
+            Self::Hanji => {
+                let (orderbook, token_in, token_out) = hanji_market(params, swap_index)?;
+                Ok(TransferData {
+                    transfer_type: if token_in == Address::NativeETH {
+                        TransferType::TransferNativeInExecutor
+                    } else {
+                        TransferType::ProtocolWillDebit
+                    },
+                    receiver: orderbook,
+                    token_in,
+                    token_out,
+                    output_to_router: true,
+                })
+            }
+            // https://github.com/propeller-heads/tycho/blob/main/crates/tycho-execution/contracts/src/executors/TychoSubsidizingExecutor.sol
+            Self::TychoSubsidizing => {
+                subsidizing_inner(params, swap_index)?.get_transfer_data(params, _state, swap_index)
+            }
         }
     }
 
     /// <https://github.com/propeller-heads/tycho-indexer/blob/d0a5db4ab55baf9ff87fb54cdfb59e015866b409/crates/tycho-execution/contracts/interfaces/IExecutor.sol#L23>
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments, reason = "mirrors the parameters of IExecutor.swap")]
     pub fn swap(
         &self,
         params: &Params,
@@ -664,6 +691,35 @@ impl Executor {
                     })
                 }
             }
+            // https://github.com/propeller-heads/tycho/blob/main/crates/tycho-execution/contracts/src/executors/HanjiExecutor.sol
+            Self::Hanji => {
+                let (orderbook, token_in, _) = hanji_market(params, swap_index)?;
+                // this simulates the native input sent to the orderbook as msg.value: the input
+                // rounded down to whole units of the scaling the orderbook reports, which the
+                // sender controls, leaving any remainder at the router
+                if token_in == Address::NativeETH {
+                    let rounded_down = params.request(
+                        ParamKey::SwapIndexed {
+                            prefix: "IHanjiOrderbook.getConfig() scaling rounds the input down",
+                            swap_index,
+                        },
+                        [false, true],
+                    )?;
+                    let sent = if rounded_down && amount > 0 { amount - 1 } else { amount };
+                    state.eth_send_value(Address::Router, orderbook, sent)?;
+                }
+                // the orderbook is sender controlled, so the actual swap logic doesn't matter
+                Ok(())
+            }
+            // https://github.com/propeller-heads/tycho/blob/main/crates/tycho-execution/contracts/src/executors/TychoSubsidizingExecutor.sol
+            // The subsidy payer is not modeled: it pays from its own balance.
+            Self::TychoSubsidizing => {
+                let inner = subsidizing_inner(params, swap_index)?;
+                state.tstore("currently_swapping_executor", inner);
+                inner.swap(params, state, vault, log, amount, _receiver, swap_index)?;
+                state.tdelete("currently_swapping_executor");
+                Ok(())
+            }
         }
     }
 
@@ -674,39 +730,63 @@ impl Executor {
         _swap_index: u8,
     ) -> Result<CallbackTransferData, Error> {
         match self {
-            Self::Curve => unimplemented!(),
-            Self::ERC4626 => unimplemented!(),
+            Self::Curve => Err(Error::warning("Curve.get_callback_transfer_data is not modeled")),
+            Self::ERC4626 => {
+                Err(Error::warning("ERC4626.get_callback_transfer_data is not modeled"))
+            }
             // https://github.com/propeller-heads/tycho-indexer/blob/d0a5db4ab55baf9ff87fb54cdfb59e015866b409/crates/tycho-execution/contracts/src/executors/FluidV1Executor.sol#L159
             Self::FluidV1 => Ok(CallbackTransferData {
                 transfer_type: TransferType::Transfer,
                 receiver: Address::Named("fluid-v1-liquidity"),
             }),
-            Self::MaverickV2 => unimplemented!(),
+            Self::MaverickV2 => {
+                Err(Error::warning("MaverickV2.get_callback_transfer_data is not modeled"))
+            }
             // https://github.com/propeller-heads/tycho-indexer/blob/d0a5db4ab55baf9ff87fb54cdfb59e015866b409/crates/tycho-execution/contracts/src/executors/SlipstreamsExecutor.sol#L107
             Self::Slipstreams => Ok(CallbackTransferData {
                 transfer_type: TransferType::Transfer,
                 // called via delegatecall. therefore not the router
                 receiver: state.msg_sender(),
             }),
-            Self::UniswapV2 => unimplemented!(),
+            Self::UniswapV2 => {
+                Err(Error::warning("UniswapV2.get_callback_transfer_data is not modeled"))
+            }
             // https://github.com/propeller-heads/tycho-indexer/blob/d0a5db4ab55baf9ff87fb54cdfb59e015866b409/crates/tycho-execution/contracts/src/executors/UniswapV3Executor.sol#L105
             Self::UniswapV3 => Ok(CallbackTransferData {
                 transfer_type: TransferType::Transfer,
                 // called via delegatecall. therefore not the router
                 receiver: state.msg_sender(),
             }),
-            Self::NativeWrap => unimplemented!(),
-            Self::AerodromeV1 => unimplemented!(),
-            Self::LiquidityParty => unimplemented!(),
-            Self::LunarBase => unimplemented!(),
-            Self::PropAMM => unimplemented!(),
+            Self::NativeWrap => {
+                Err(Error::warning("NativeWrap.get_callback_transfer_data is not modeled"))
+            }
+            Self::AerodromeV1 => {
+                Err(Error::warning("AerodromeV1.get_callback_transfer_data is not modeled"))
+            }
+            Self::LiquidityParty => {
+                Err(Error::warning("LiquidityParty.get_callback_transfer_data is not modeled"))
+            }
+            Self::LunarBase => {
+                Err(Error::warning("LunarBase.get_callback_transfer_data is not modeled"))
+            }
+            Self::PropAMM => {
+                Err(Error::warning("PropAMM.get_callback_transfer_data is not modeled"))
+            }
+            Self::Hanji => Err(Error::warning("Hanji.get_callback_transfer_data is not modeled")),
+            Self::TychoSubsidizing => Err(Error::warning(
+                "TychoSubsidizing points the callback slot at its inner executor",
+            )),
         }
     }
 
+    #[expect(
+        clippy::needless_pass_by_ref_mut,
+        reason = "public API; changing the signature is a breaking change"
+    )]
     pub fn handle_callback(&self, _params: &Params, state: &mut State) -> Result<(), Error> {
         match self {
-            Self::Curve => unimplemented!("Curve doesn't use callbacks"),
-            Self::ERC4626 => unimplemented!("ERC4626 doesn't use callbacks"),
+            Self::Curve => Err(Error::warning("Curve doesn't use callbacks")),
+            Self::ERC4626 => Err(Error::warning("ERC4626 doesn't use callbacks")),
             // https://github.com/propeller-heads/tycho-indexer/blob/d0a5db4ab55baf9ff87fb54cdfb59e015866b409/crates/tycho-execution/contracts/src/executors/FluidV1Executor.sol#L117
             Self::FluidV1 => {
                 let dex: Address = state.tload("fluid_v1_current_dex")?;
@@ -715,21 +795,23 @@ impl Executor {
                 }
                 Ok(())
             }
-            Self::MaverickV2 => unimplemented!("MaverickV2 doesn't use callbacks"),
+            Self::MaverickV2 => Err(Error::warning("MaverickV2 doesn't use callbacks")),
             // https://github.com/propeller-heads/tycho-indexer/blob/d0a5db4ab55baf9ff87fb54cdfb59e015866b409/crates/tycho-execution/contracts/src/executors/SlipstreamsExecutor.sol#L60
             // not worth modeling as it has no reverts or side effects
             Self::Slipstreams => Ok(()),
-            Self::UniswapV2 => unimplemented!("UniswapV2 doesn't use callbacks"),
+            Self::UniswapV2 => Err(Error::warning("UniswapV2 doesn't use callbacks")),
             // https://github.com/propeller-heads/tycho-indexer/blob/d0a5db4ab55baf9ff87fb54cdfb59e015866b409/crates/tycho-execution/contracts/src/executors/UniswapV3Executor.sol#L58
             // not worth modeling as it has no reverts or side effects
             Self::UniswapV3 => Ok(()),
-            Self::NativeWrap => unimplemented!("Wrap doesn't use callbacks"),
-            Self::AerodromeV1 => unimplemented!("AerodromeV1 doesn't use callbacks"),
-            Self::LiquidityParty => unimplemented!("LiquidityParty doesn't use callbacks"),
-            Self::LunarBase => unimplemented!("LunarBase doesn't use callbacks"),
-            Self::PropAMM => {
-                unimplemented!("PropAMM doesn't use callbacks")
-            }
+            Self::NativeWrap => Err(Error::warning("Wrap doesn't use callbacks")),
+            Self::AerodromeV1 => Err(Error::warning("AerodromeV1 doesn't use callbacks")),
+            Self::LiquidityParty => Err(Error::warning("LiquidityParty doesn't use callbacks")),
+            Self::LunarBase => Err(Error::warning("LunarBase doesn't use callbacks")),
+            Self::PropAMM => Err(Error::warning("PropAMM doesn't use callbacks")),
+            Self::Hanji => Err(Error::warning("Hanji doesn't use callbacks")),
+            Self::TychoSubsidizing => Err(Error::warning(
+                "TychoSubsidizing points the callback slot at its inner executor",
+            )),
         }
     }
 
@@ -798,6 +880,166 @@ impl Executor {
                 // and currently is ignored anyway
                 Address::SENDER_CONTROLLED,
             )?,
+            // https://github.com/propeller-heads/tycho/blob/main/crates/tycho-execution/contracts/src/executors/HanjiExecutor.sol
+            Self::Hanji => Address::Router,
+            // https://github.com/propeller-heads/tycho/blob/main/crates/tycho-execution/contracts/src/executors/TychoSubsidizingExecutor.sol
+            Self::TychoSubsidizing => subsidizing_inner(params, swap_index)?
+                .funds_expected_address(params, _state, swap_index)?,
         })
+    }
+}
+
+/// The orderbook and the tokens the caller names in a [Executor::Hanji] swap's data. The executor
+/// takes the tokens, and whether the input is native, from the data alone, and reverts unless the
+/// orderbook's `getConfig()` names the same pair; a sender-controlled orderbook's config agrees
+/// with whatever the data says, so the data decides here too. Only a sender-controlled orderbook
+/// is modeled: its swap logic does not matter.
+fn hanji_market(params: &Params, swap_index: u8) -> Result<(Address, Address, Address), Error> {
+    let orderbook = params.request(
+        ParamKey::ProtocolData { swap_index, start: 0, end: 20 },
+        // trying more variants might find some very obscure bugs
+        // in the future but slows down simulation a lot
+        // and currently is ignored anyway
+        Address::SENDER_CONTROLLED,
+    )?;
+    if !orderbook.is_sender_controlled() {
+        return Err(Error::Ignore {
+            reason: "hanji orderbook not sender controlled. not low hanging fruit. would require simulating real orderbook".into(),
+        });
+    }
+    let token_in = params.request(
+        ParamKey::ProtocolData { swap_index, start: 20, end: 40 },
+        Address::POSSIBLY_ERC20_AND_NATIVE,
+    )?;
+    let token_out = params.request(
+        ParamKey::ProtocolData { swap_index, start: 40, end: 60 },
+        Address::POSSIBLY_ERC20_AND_NATIVE,
+    )?;
+    Ok((orderbook, token_in, token_out))
+}
+
+/// The inner executor the caller names in a [Executor::TychoSubsidizing] swap's data. The
+/// executor rejects itself as its inner executor, and the model only has approved executors.
+///
+/// The contract maps its own address back to the router. The model needs no mapping: its inner
+/// executors already report the router.
+fn subsidizing_inner(params: &Params, swap_index: u8) -> Result<Executor, Error> {
+    Ok(params.request(
+        ParamKey::SwapIndexed { prefix: "subsidizing_inner_executor", swap_index },
+        Executor::VARIANTS
+            .into_iter()
+            .filter(|executor| *executor != Executor::TychoSubsidizing),
+    )?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{log::NopLog, params::ParamsInner};
+
+    const ROUNDS_DOWN: ParamKey = ParamKey::SwapIndexed {
+        prefix: "IHanjiOrderbook.getConfig() scaling rounds the input down",
+        swap_index: 0,
+    };
+
+    /// The params of one Hanji swap on `orderbook` from `token_in` to `token_out`.
+    fn hanji_params(orderbook: Address, token_in: Address, token_out: Address) -> ParamsInner {
+        let mut params = ParamsInner::default();
+        params
+            .insert(ParamKey::ProtocolData { swap_index: 0, start: 0, end: 20 }, orderbook.into());
+        params
+            .insert(ParamKey::ProtocolData { swap_index: 0, start: 20, end: 40 }, token_in.into());
+        params
+            .insert(ParamKey::ProtocolData { swap_index: 0, start: 40, end: 60 }, token_out.into());
+        params
+    }
+
+    fn swap(params: ParamsInner, amount: i64) -> Result<State, Error> {
+        let mut state = State::default();
+        Executor::Hanji.swap(
+            &Params::from(params),
+            &mut state,
+            &mut Vault::default(),
+            &mut NopLog,
+            amount,
+            Address::Router,
+            0,
+        )?;
+        Ok(state)
+    }
+
+    #[test]
+    fn test_hanji_transfer_data_native_input() {
+        let params = hanji_params(Address::SenderControlled, Address::NativeETH, Address::WETH);
+
+        let data = Executor::Hanji
+            .get_transfer_data(&Params::from(params), &mut State::default(), 0)
+            .unwrap();
+
+        assert_eq!(data.transfer_type, TransferType::TransferNativeInExecutor);
+        assert_eq!(data.receiver, Address::SenderControlled);
+        assert_eq!((data.token_in, data.token_out), (Address::NativeETH, Address::WETH));
+        assert!(data.output_to_router);
+    }
+
+    #[test]
+    fn test_hanji_transfer_data_erc20_input() {
+        let params = hanji_params(Address::SenderControlled, Address::WETH, Address::NativeETH);
+
+        let data = Executor::Hanji
+            .get_transfer_data(&Params::from(params), &mut State::default(), 0)
+            .unwrap();
+
+        assert_eq!(data.transfer_type, TransferType::ProtocolWillDebit);
+        assert_eq!(data.receiver, Address::SenderControlled);
+        assert!(data.output_to_router);
+    }
+
+    /// A native input is sent to the orderbook whole, or rounded down to whole units, which
+    /// leaves the remainder at the router.
+    #[test]
+    fn test_hanji_swap_native_input() {
+        for (rounded_down, sent) in [(false, 1000), (true, 999)] {
+            let mut params =
+                hanji_params(Address::SenderControlled, Address::NativeETH, Address::WETH);
+            params.insert(ROUNDS_DOWN, rounded_down.into());
+
+            let state = swap(params, 1000).unwrap();
+
+            assert_eq!(
+                state
+                    .eth_balances()
+                    .get(&Address::Router),
+                Some(&-sent),
+                "{rounded_down}"
+            );
+            assert_eq!(
+                state
+                    .eth_balances()
+                    .get(&Address::SenderControlled),
+                Some(&sent),
+                "{rounded_down}"
+            );
+        }
+    }
+
+    /// An ERC20 input is pulled by the orderbook through the transfer data, so the swap itself
+    /// moves nothing and asks nothing about rounding.
+    #[test]
+    fn test_hanji_swap_erc20_input() {
+        let params = hanji_params(Address::SenderControlled, Address::WETH, Address::NativeETH);
+
+        let state = swap(params, 1000).unwrap();
+
+        assert!(state.eth_balances().is_empty());
+    }
+
+    #[test]
+    fn test_hanji_orderbook_not_sender_controlled() {
+        let params = hanji_params(Address::Router, Address::NativeETH, Address::WETH);
+
+        let result = swap(params, 1000);
+
+        assert!(matches!(result, Err(Error::Ignore { .. })), "{result:?}");
     }
 }

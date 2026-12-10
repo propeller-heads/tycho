@@ -1,6 +1,6 @@
 use std::{any::Any, collections::HashMap};
 
-use alloy::primitives::U256;
+use alloy::primitives::{U256, U512};
 use hex_literal::hex;
 use num_bigint::BigUint;
 use serde::{Deserialize, Serialize};
@@ -15,8 +15,8 @@ use tycho_common::{
 };
 
 use crate::evm::protocol::{
-    safe_math::{safe_add_u256, safe_mul_u256, safe_sub_u256},
-    u256_num::{biguint_to_u256, u256_to_biguint, u256_to_f64},
+    safe_math::{safe_add_u256, safe_div_u512, safe_mul_u256, safe_sub_u256},
+    u256_num::{biguint_to_uint, u256_to_biguint, u256_to_f64},
 };
 
 /// One component covers the whole venue: stETH mints, and wstETH wraps, unwraps and mints
@@ -124,7 +124,7 @@ pub(super) fn decode_attribute(name: &str, value: &[u8]) -> Result<U256, String>
 /// `decode_attribute` for the two 32-bit block counters in `StakeLimitUtils`.
 pub(super) fn decode_u32_attribute(name: &str, value: &[u8]) -> Result<u32, String> {
     let value = decode_attribute(name, value)?;
-    u32::try_from(value).map_err(|_| format!("{name} does not fit in 32 bits"))
+    u32::try_from(value).map_err(|_out_of_range| format!("{name} does not fit in 32 bits"))
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -136,7 +136,10 @@ pub struct StakingState {
 }
 
 impl LidoV4State {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public API; grouping the arguments into a params struct or builder is a breaking change"
+    )]
     pub fn new(
         execution_block_number: u64,
         total_shares: U256,
@@ -218,12 +221,12 @@ impl LidoV4State {
             return Err(SimulationError::FatalError("invalid Lido share rate state".to_string()));
         }
         let share_headroom = safe_sub_u256(cap, self.total_shares)?;
-        // The product can exceed 256 bits. Floor division gives a conservative deposit
-        // whose minted shares fit the field; cap before converting back to U256.
-        let share_capacity = u256_to_biguint(share_headroom) *
-            u256_to_biguint(self.internal_ether()) /
-            u256_to_biguint(shares);
-        let share_capacity = biguint_to_u256(&share_capacity.min(u256_to_biguint(max_input)));
+        // The product can exceed 256 bits. Floor division gives a conservative deposit whose
+        // minted shares fit the field; a quotient beyond U256 saturates, and `max_input` caps it.
+        let share_capacity = U256::saturating_from(safe_div_u512(
+            share_headroom.widening_mul(self.internal_ether()),
+            U512::from(shares),
+        )?);
         Ok(self
             .staking_state
             .current_limit(self.execution_block_number)
@@ -398,7 +401,8 @@ impl StakingState {
                 return Err(SimulationError::RecoverableError("STAKE_LIMIT".to_string()));
             }
             self.prev_stake_limit = current_stake_limit - amount;
-            self.prev_stake_block_number = block_number as u32;
+            // Lido stores prevStakeBlockNumber as a uint32: the low 32 bits of the block number.
+            self.prev_stake_block_number = (block_number & 0xFFFF_FFFF) as u32;
         }
 
         Ok(())
@@ -448,7 +452,7 @@ impl ProtocolSim for LidoV4State {
                 None,
             ));
         }
-        let amount_in = biguint_to_u256(&amount_in);
+        let amount_in = biguint_to_uint(&amount_in)?;
         validate_u128_bound("amount", amount_in)?;
         // Every direction reverts on a zero amount: `submit` with ZERO_DEPOSIT, and the wrapper
         // with its own zero-amount guards.
@@ -848,7 +852,7 @@ mod tests {
         let state = sample_state();
         let amount_in = BigUint::from(10u64).pow(18);
         let result = state
-            .get_amount_out(amount_in.clone(), &eth_token(), &steth_token())
+            .get_amount_out(amount_in, &eth_token(), &steth_token())
             .unwrap();
 
         assert!(result.amount > BigUint::ZERO);
@@ -887,7 +891,10 @@ mod tests {
             .downcast_ref::<LidoV4State>()
             .unwrap();
         // `wrap` pulls the stETH in, so the wrapper holds the shares it just minted on top.
-        assert_eq!(wrapped.wsteth_shares, state.wsteth_shares + biguint_to_u256(&wrap.amount));
+        assert_eq!(
+            wrapped.wsteth_shares,
+            state.wsteth_shares + biguint_to_uint(&wrap.amount).unwrap()
+        );
 
         let unwrap = state
             .get_amount_out(amount_in.clone(), &wsteth_token(), &steth_token())
@@ -901,7 +908,7 @@ mod tests {
         // conversions round down, so the wrapper keeps one wei-share of what was burnt.
         assert_eq!(
             unwrapped.wsteth_shares,
-            state.wsteth_shares - biguint_to_u256(&amount_in) + U256::ONE
+            state.wsteth_shares - biguint_to_uint(&amount_in).unwrap() + U256::ONE
         );
     }
 
@@ -1107,7 +1114,8 @@ mod tests {
         let mut staking_state = state.staking_state;
         // Capacity gone, but the pair still has a rate: the limit bounds size, not price.
         staking_state.prev_stake_limit = U256::ZERO;
-        staking_state.prev_stake_block_number = state.execution_block_number as u32;
+        staking_state.prev_stake_block_number =
+            u32::try_from(state.execution_block_number).unwrap();
         staking_state.max_stake_limit_growth_blocks = 0;
         state.staking_state = staking_state;
 
@@ -1373,7 +1381,7 @@ mod tests {
 
         // `receive()` mints exactly the shares `submit` returned.
         let expected = state
-            .shares_for_pooled_eth(biguint_to_u256(&amount_in))
+            .shares_for_pooled_eth(biguint_to_uint(&amount_in).unwrap())
             .unwrap();
         assert_eq!(result.amount, u256_to_biguint(expected));
 
@@ -1383,7 +1391,10 @@ mod tests {
             .downcast_ref::<LidoV4State>()
             .unwrap();
         // The submitted ETH is buffered, the shares are minted, and they land on the wrapper.
-        assert_eq!(new_state.buffered_ether, state.buffered_ether + biguint_to_u256(&amount_in));
+        assert_eq!(
+            new_state.buffered_ether,
+            state.buffered_ether + biguint_to_uint(&amount_in).unwrap()
+        );
         assert_eq!(new_state.total_shares, state.total_shares + expected);
         assert_eq!(new_state.wsteth_shares, state.wsteth_shares + expected);
     }
@@ -1470,7 +1481,7 @@ mod tests {
         let weth = Token::new(&Bytes::from([0xc0u8; 20]), "WETH", 18, 0, &[], Chain::Ethereum, 100);
         assert!(
             state
-                .get_limits(weth.address.clone(), steth_token().address.clone())
+                .get_limits(weth.address.clone(), steth_token().address)
                 .is_err(),
             "an unknown token reported a limit instead of an error"
         );
@@ -1638,7 +1649,7 @@ mod tests {
             let token_in = Token::new(&sell, "in", 18, 0, &[], Chain::Ethereum, 100);
             let token_out = Token::new(&buy, "out", 18, 0, &[], Chain::Ethereum, 100);
             let quoted = state
-                .get_amount_out(max_in.clone(), &token_in, &token_out)
+                .get_amount_out(max_in, &token_in, &token_out)
                 .unwrap_or_else(|e| panic!("{sell:x} -> {buy:x} limit does not quote: {e:?}"));
             assert_eq!(quoted.amount, max_out, "{sell:x} -> {buy:x} limit disagrees with quote");
         }

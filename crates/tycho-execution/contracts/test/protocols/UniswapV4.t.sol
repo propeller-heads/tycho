@@ -6,10 +6,34 @@ import "../TestUtils.sol";
 import "../TychoRouterTestSetup.sol";
 import "./UniswapV4Utils.sol";
 import "@src/executors/UniswapV4Executor.sol";
-import {Constants} from "../Constants.sol";
+import {
+    ALICE,
+    Constants,
+    DAI_ADDR,
+    PEPE_ADDR,
+    PERMIT2_ADDRESS,
+    USDC_ADDR,
+    USDE_ADDR,
+    USDT_ADDR,
+    WBTC_ADDR,
+    WETH_ADDR
+} from "../Constants.sol";
 import {SafeCallback} from "@uniswap/v4-periphery/src/base/SafeCallback.sol";
 import {Test} from "../../lib/forge-std/src/Test.sol";
 import {IPoolManager} from "@uniswap/v4-core/src/interfaces/IPoolManager.sol";
+import {
+    UniswapV2Deployment,
+    WETH_WBTC_POOL
+} from "../deployments/UniswapV2.sol";
+import {DAI_USDT_USV3, UniswapV3Deployment} from "../deployments/UniswapV3.sol";
+import {
+    ANGSTROM_HOOK,
+    ETHEREUM_POOL_MANAGER,
+    UniswapV4Deployment
+} from "../deployments/UniswapV4.sol";
+
+address constant RLUSD_ADDR =
+    address(0x8292Bb45bf1Ee4d140127049757C2E0fF06317eD);
 
 contract UniswapV4ExecutorExposed is UniswapV4Executor {
     using SafeERC20 for IERC20;
@@ -85,7 +109,7 @@ contract UniswapV4ExecutorTest is Constants, TestUtils {
         uint256 forkBlock = 22689128;
         vm.createSelectFork(vm.rpcUrl("mainnet"), forkBlock);
         uniswapV4Exposed = new UniswapV4ExecutorExposed(
-            IPoolManager(POOL_MANAGER), ANGSTROM_HOOK
+            IPoolManager(ETHEREUM_POOL_MANAGER), ANGSTROM_HOOK
         );
     }
 
@@ -143,7 +167,7 @@ contract UniswapV4ExecutorTest is Constants, TestUtils {
     function testSingleSwap() public {
         uint256 amountIn = 100 ether;
         deal(USDE_ADDR, address(uniswapV4Exposed), amountIn);
-        uint256 usdeBalanceBeforePool = USDE.balanceOf(POOL_MANAGER);
+        uint256 usdeBalanceBeforePool = USDE.balanceOf(ETHEREUM_POOL_MANAGER);
         uint256 usdeBalanceBeforeSwapExecutor =
             USDE.balanceOf(address(uniswapV4Exposed));
 
@@ -162,7 +186,10 @@ contract UniswapV4ExecutorTest is Constants, TestUtils {
         );
 
         uniswapV4Exposed.swap(amountIn, data, ALICE);
-        assertEq(USDE.balanceOf(POOL_MANAGER), usdeBalanceBeforePool + amountIn);
+        assertEq(
+            USDE.balanceOf(ETHEREUM_POOL_MANAGER),
+            usdeBalanceBeforePool + amountIn
+        );
         assertEq(
             USDE.balanceOf(address(uniswapV4Exposed)),
             usdeBalanceBeforeSwapExecutor - amountIn
@@ -176,12 +203,15 @@ contract UniswapV4ExecutorTest is Constants, TestUtils {
             loadCallDataFromFile("test_encode_uniswap_v4_simple_swap");
         uint256 amountIn = 100 ether;
         deal(USDE_ADDR, address(uniswapV4Exposed), amountIn);
-        uint256 usdeBalanceBeforePool = USDE.balanceOf(POOL_MANAGER);
+        uint256 usdeBalanceBeforePool = USDE.balanceOf(ETHEREUM_POOL_MANAGER);
         uint256 usdeBalanceBeforeSwapExecutor =
             USDE.balanceOf(address(uniswapV4Exposed));
 
         uniswapV4Exposed.swap(amountIn, protocolData, ALICE);
-        assertEq(USDE.balanceOf(POOL_MANAGER), usdeBalanceBeforePool + amountIn);
+        assertEq(
+            USDE.balanceOf(ETHEREUM_POOL_MANAGER),
+            usdeBalanceBeforePool + amountIn
+        );
         assertEq(
             USDE.balanceOf(ALICE), usdeBalanceBeforeSwapExecutor - amountIn
         );
@@ -192,7 +222,7 @@ contract UniswapV4ExecutorTest is Constants, TestUtils {
         // USDE -> USDT -> WBTC
         uint256 amountIn = 100 ether;
         deal(USDE_ADDR, address(uniswapV4Exposed), amountIn);
-        uint256 usdeBalanceBeforePool = USDE.balanceOf(POOL_MANAGER);
+        uint256 usdeBalanceBeforePool = USDE.balanceOf(ETHEREUM_POOL_MANAGER);
         uint256 usdeBalanceBeforeSwapExecutor =
             USDE.balanceOf(address(uniswapV4Exposed));
 
@@ -218,7 +248,10 @@ contract UniswapV4ExecutorTest is Constants, TestUtils {
         );
 
         uniswapV4Exposed.swap(amountIn, data, ALICE);
-        assertEq(USDE.balanceOf(POOL_MANAGER), usdeBalanceBeforePool + amountIn);
+        assertEq(
+            USDE.balanceOf(ETHEREUM_POOL_MANAGER),
+            usdeBalanceBeforePool + amountIn
+        );
         assertEq(
             USDE.balanceOf(address(uniswapV4Exposed)),
             usdeBalanceBeforeSwapExecutor - amountIn
@@ -233,12 +266,15 @@ contract UniswapV4ExecutorTest is Constants, TestUtils {
 
         uint256 amountIn = 100 ether;
         deal(USDE_ADDR, address(uniswapV4Exposed), amountIn);
-        uint256 usdeBalanceBeforePool = USDE.balanceOf(POOL_MANAGER);
+        uint256 usdeBalanceBeforePool = USDE.balanceOf(ETHEREUM_POOL_MANAGER);
         uint256 usdeBalanceBeforeSwapExecutor =
             USDE.balanceOf(address(uniswapV4Exposed));
 
         uniswapV4Exposed.swap(amountIn, protocolData, ALICE);
-        assertEq(USDE.balanceOf(POOL_MANAGER), usdeBalanceBeforePool + amountIn);
+        assertEq(
+            USDE.balanceOf(ETHEREUM_POOL_MANAGER),
+            usdeBalanceBeforePool + amountIn
+        );
         assertEq(
             USDE.balanceOf(address(uniswapV4Exposed)),
             usdeBalanceBeforeSwapExecutor - amountIn
@@ -302,7 +338,7 @@ contract UniswapV4ExecutorTestForEuler is Constants, TestUtils {
         uint256 forkBlock = 23535338;
         vm.createSelectFork(vm.rpcUrl("mainnet"), forkBlock);
         uniswapV4Exposed = new UniswapV4ExecutorExposed(
-            IPoolManager(POOL_MANAGER), ANGSTROM_HOOK
+            IPoolManager(ETHEREUM_POOL_MANAGER), ANGSTROM_HOOK
         );
     }
 
@@ -438,7 +474,10 @@ contract UniswapV4ExecutorTestForEuler is Constants, TestUtils {
     }
 }
 
-contract TychoRouterForUniswapV4Test is TychoRouterTestSetup {
+contract TychoRouterForUniswapV4Test is
+    TychoRouterTestSetup,
+    UniswapV4Deployment
+{
     function testSingleSwapUSV4CallbackPermit2() public {
         vm.startPrank(ALICE);
         uint256 amountIn = 100 ether;
@@ -462,8 +501,7 @@ contract TychoRouterForUniswapV4Test is TychoRouterTestSetup {
             USDE_ADDR, USDT_ADDR, true, false, pools
         );
 
-        bytes memory swap =
-            encodeSingleSwap(address(usv4Executor), protocolData);
+        bytes memory swap = encodeSingleSwap(_uniswapV4Executor, protocolData);
 
         tychoRouter.singleSwapPermit2(
             amountIn,
@@ -509,8 +547,7 @@ contract TychoRouterForUniswapV4Test is TychoRouterTestSetup {
             USDE_ADDR, WBTC_ADDR, true, false, pools
         );
 
-        bytes memory swap =
-            encodeSingleSwap(address(usv4Executor), protocolData);
+        bytes memory swap = encodeSingleSwap(_uniswapV4Executor, protocolData);
 
         vm.startPrank(ALICE);
         IERC20(USDE_ADDR).approve(tychoRouterAddr, amountIn);
@@ -605,7 +642,10 @@ contract TychoRouterForUniswapV4Test is TychoRouterTestSetup {
     }
 }
 
-contract TychoRouterForUniswapV4AndEulerTest is TychoRouterTestSetup {
+contract TychoRouterForUniswapV4AndEulerTest is
+    TychoRouterTestSetup,
+    UniswapV4Deployment
+{
     function getForkBlock() public view virtual override returns (uint256) {
         return 22689128;
     }
@@ -637,7 +677,10 @@ contract TychoRouterForUniswapV4AndEulerTest is TychoRouterTestSetup {
     }
 }
 
-contract TychoRouterUSV4FeeTokenTest is TychoRouterTestSetup {
+contract TychoRouterUSV4FeeTokenTest is
+    TychoRouterTestSetup,
+    UniswapV4Deployment
+{
     function getForkBlock() public view virtual override returns (uint256) {
         return 23550000;
     }
@@ -763,7 +806,6 @@ contract ExternalSettlerMock {
         bytes calldata tychoCalldata
     ) external {
         IERC20(tokenIn).forceApprove(tychoRouter, amountIn);
-        // slither-disable-next-line unused-return
         poolManager.unlock(abi.encode(loans, v4SyncToken, tychoCalldata));
     }
 
@@ -789,7 +831,6 @@ contract ExternalSettlerMock {
 
         // 3. Route through TychoRouterV3 (replaces the old
         //    direct executor call + safeTransfer pattern)
-        // slither-disable-next-line low-level-calls
         (bool success, bytes memory result) = tychoRouter.call(tychoCalldata);
         if (!success) {
             if (result.length == 0) revert("Fill failed");
@@ -804,7 +845,6 @@ contract ExternalSettlerMock {
             poolManager.sync(currency);
             IERC20(loans[i].token)
                 .safeTransfer(address(poolManager), loans[i].amount);
-            // slither-disable-next-line unused-return
             poolManager.settle();
         }
 
@@ -812,7 +852,12 @@ contract ExternalSettlerMock {
     }
 }
 
-contract ExternalSettlerNoUnlockTest is TychoRouterTestSetup {
+contract ExternalSettlerNoUnlockTest is
+    TychoRouterTestSetup,
+    UniswapV2Deployment,
+    UniswapV3Deployment,
+    UniswapV4Deployment
+{
     ExternalSettlerMock settler;
 
     function getForkBlock() public view virtual override returns (uint256) {
@@ -822,7 +867,7 @@ contract ExternalSettlerNoUnlockTest is TychoRouterTestSetup {
     function setUp() public override {
         super.setUp();
         settler = new ExternalSettlerMock(
-            IPoolManager(POOL_MANAGER), tychoRouterAddr
+            IPoolManager(ETHEREUM_POOL_MANAGER), tychoRouterAddr
         );
     }
 
@@ -853,8 +898,7 @@ contract ExternalSettlerNoUnlockTest is TychoRouterTestSetup {
         bytes memory protocolData = UniswapV4Utils.encodeExactInput(
             USDE_ADDR, USDT_ADDR, true, true, pools
         );
-        bytes memory swap =
-            encodeSingleSwap(address(usv4Executor), protocolData);
+        bytes memory swap = encodeSingleSwap(_uniswapV4Executor, protocolData);
 
         bytes memory tychoCalldata = abi.encodeCall(
             tychoRouter.singleSwap,
@@ -904,7 +948,7 @@ contract ExternalSettlerNoUnlockTest is TychoRouterTestSetup {
         bytes[] memory swaps = new bytes[](2);
 
         swaps[0] = encodeSequentialSwap(
-            address(usv2Executor),
+            _uniswapV2Executor,
             encodeUniswapV2Swap(WETH_WBTC_POOL, WETH_ADDR, WBTC_ADDR)
         );
 
@@ -920,7 +964,7 @@ contract ExternalSettlerNoUnlockTest is TychoRouterTestSetup {
         bytes memory v4ProtocolData = UniswapV4Utils.encodeExactInput(
             WBTC_ADDR, USDT_ADDR, true, true, v4Pools
         );
-        swaps[1] = encodeSequentialSwap(address(usv4Executor), v4ProtocolData);
+        swaps[1] = encodeSequentialSwap(_uniswapV4Executor, v4ProtocolData);
 
         bytes memory tychoCalldata = abi.encodeCall(
             tychoRouter.sequentialSwap,
@@ -978,10 +1022,10 @@ contract ExternalSettlerNoUnlockTest is TychoRouterTestSetup {
         bytes memory v4ProtocolData = UniswapV4Utils.encodeExactInput(
             USDT_ADDR, WBTC_ADDR, false, true, v4Pools
         );
-        swaps[0] = encodeSequentialSwap(address(usv4Executor), v4ProtocolData);
+        swaps[0] = encodeSequentialSwap(_uniswapV4Executor, v4ProtocolData);
 
         swaps[1] = encodeSequentialSwap(
-            address(usv2Executor),
+            _uniswapV2Executor,
             encodeUniswapV2Swap(WETH_WBTC_POOL, WBTC_ADDR, WETH_ADDR)
         );
 
@@ -1039,7 +1083,7 @@ contract ExternalSettlerNoUnlockTest is TychoRouterTestSetup {
             hookData: bytes("")
         });
         swaps[0] = encodeSequentialSwap(
-            address(usv4Executor),
+            _uniswapV4Executor,
             UniswapV4Utils.encodeExactInput(
                 USDE_ADDR, USDT_ADDR, true, true, v4PoolsHop1
             )
@@ -1055,7 +1099,7 @@ contract ExternalSettlerNoUnlockTest is TychoRouterTestSetup {
             hookData: bytes("")
         });
         swaps[1] = encodeSequentialSwap(
-            address(usv4Executor),
+            _uniswapV4Executor,
             UniswapV4Utils.encodeExactInput(
                 USDT_ADDR, WBTC_ADDR, false, true, v4PoolsHop2
             )
@@ -1119,14 +1163,14 @@ contract ExternalSettlerNoUnlockTest is TychoRouterTestSetup {
             hookData: bytes("")
         });
         swaps[0] = encodeSequentialSwap(
-            address(usv4Executor),
+            _uniswapV4Executor,
             UniswapV4Utils.encodeExactInput(
                 USDE_ADDR, USDT_ADDR, true, true, v4PoolsHop1
             )
         );
 
         swaps[1] = encodeSequentialSwap(
-            address(usv3Executor),
+            _uniswapV3Executor,
             encodeUniswapV3Swap(USDT_ADDR, DAI_ADDR, DAI_USDT_USV3, false)
         );
 
@@ -1140,7 +1184,7 @@ contract ExternalSettlerNoUnlockTest is TychoRouterTestSetup {
             hookData: bytes("")
         });
         swaps[2] = encodeSequentialSwap(
-            address(usv4Executor),
+            _uniswapV4Executor,
             UniswapV4Utils.encodeExactInput(
                 DAI_ADDR, USDC_ADDR, true, true, v4PoolsHop3
             )

@@ -1,4 +1,7 @@
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "shared by several test crates, each of which uses a different subset of the helpers"
+)]
 pub mod encoding;
 
 use std::{fs, str::FromStr};
@@ -43,6 +46,14 @@ pub fn eth() -> Bytes {
 
 pub fn weth() -> Bytes {
     Bytes::from_str("0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2").unwrap()
+}
+
+pub fn usds() -> Bytes {
+    Bytes::from_str("0xdC035D45d973E3EC169d2276DDab16f1e407384F").unwrap()
+}
+
+pub fn usdg() -> Bytes {
+    Bytes::from_str("0xe343167631d89B6Ffc58B88d6b7fB0228795491D").unwrap()
 }
 
 pub fn usdc() -> Bytes {

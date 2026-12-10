@@ -2,6 +2,7 @@ pragma solidity ^0.8.26;
 
 import "@src/Dispatcher.sol";
 import "./TychoRouterTestSetup.sol";
+import {PERMIT2_ADDRESS, WETH_ADDR} from "./Constants.sol";
 
 error RevertingExecutor__Custom(uint256 code);
 
@@ -65,7 +66,7 @@ contract DispatcherExposed is Dispatcher {
     }
 
     function exposedSetExecutor(address target) external {
-        _setExecutor(target);
+        _setExecutor(target, DELAY_EXECUTOR_ACTIVATION);
     }
 
     function exposedRemoveExecutor(address target) external {

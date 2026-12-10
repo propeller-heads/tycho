@@ -5,7 +5,7 @@ use std::any::Any;
 use alloy::primitives::{Address as AlloyAddress, U256};
 use num_bigint::{BigUint, ToBigUint};
 use serde::{Deserialize, Serialize};
-use tracing::debug;
+use tracing::{debug, info};
 use tycho_common::{
     dto::ProtocolStateDelta,
     models::token::Token,
@@ -19,25 +19,40 @@ use tycho_common::{
     Bytes,
 };
 
-use crate::evm::{
-    engine_db::{create_engine, SHARED_TYCHO_DB},
-    protocol::{
-        curve::{
-            adapter::{build_pool, CurveVariant},
-            math::Pool,
-            swap_to_price::{exchange, swap_to_price, SwapToPriceError},
-            vm,
+use crate::{
+    evm::{
+        engine_db::{create_engine, SHARED_TYCHO_DB},
+        protocol::{
+            curve::{
+                adapter::{build_pool, CurveVariant},
+                math::Pool,
+                policy::CurvePolicy,
+                swap_to_price::{exchange, swap_to_price, SwapToPriceError},
+                vm,
+            },
+            u256_num::{biguint_to_uint, u256_to_biguint, u256_to_f64},
         },
-        u256_num::{biguint_to_u256, u256_to_biguint, u256_to_f64},
     },
+    utils::decimals_exponent,
 };
 
 /// Curve fee denominator (`10^10`); both StableSwap `fee` and CryptoSwap `mid_fee` use it.
 const FEE_DENOMINATOR: f64 = 1e10;
 /// Representative gas cost of a StableSwap exchange.
 const STABLESWAP_GAS: u64 = 150_000;
-/// Representative gas cost of a CryptoSwap exchange (heavier math + price oracle update).
+/// Representative gas cost of a legacy CryptoSwap exchange (heavier math + price oracle update).
+/// Swaps through Curve executors on Ethereum cost up to 367k for TwoCrypto V1 pools and up to 263k
+/// for tricrypto2.
 const CRYPTOSWAP_GAS: u64 = 350_000;
+/// Representative gas cost of a TwoCrypto-NG or TriCrypto-NG factory pool exchange. Swaps through
+/// Curve executors on Ethereum cost 79k to 261k on TwoCrypto-NG pools, most of them 125k to 175k,
+/// and 67k to 164k on TriCrypto-NG pools.
+const CRYPTO_NG_GAS: u64 = 180_000;
+/// Policy version whose grant pricing [`CurveState::exclusive_view`] models.
+const SUPPORTED_POLICY_VERSION: u64 = 1;
+/// Gas a grant adds to an exchange: the policy's `submit_grant` costs 45k on Ethereum. The policy's
+/// fee hook runs inside the exchange.
+const GRANT_GAS: u64 = 50_000;
 
 /// A single Curve pool quoted via `curve_math`.
 ///
@@ -63,6 +78,23 @@ pub struct CurveState {
     /// Admin share scaled by 1e10. Absent in old snapshots; legacy StableSwap must refresh.
     #[serde(default)]
     admin_fee: Option<U256>,
+    /// The pool's policy contract.
+    #[serde(default)]
+    policy: CurvePolicy,
+    /// How quotes price a swap.
+    #[serde(default)]
+    pricing: Pricing,
+}
+
+/// How a [`CurveState`] prices a swap.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+enum Pricing {
+    /// At the pool's own fee.
+    #[default]
+    Public,
+    /// At the policy's `min_fee`, with the gas of the grant, while the policy gives grants.
+    /// At the pool's own fee otherwise.
+    Exclusive,
 }
 
 impl CurveState {
@@ -76,7 +108,62 @@ impl CurveState {
         pool: Pool,
         admin_fee: Option<U256>,
     ) -> Self {
-        Self { pool_address, tokens, decimals, variant, pool, admin_fee }
+        Self {
+            pool_address,
+            tokens,
+            decimals,
+            variant,
+            pool,
+            admin_fee,
+            policy: CurvePolicy::default(),
+            pricing: Pricing::Public,
+        }
+    }
+
+    /// Sets the pool's policy contract.
+    pub fn with_policy(mut self, policy: CurvePolicy) -> Self {
+        self.policy = policy;
+        self
+    }
+
+    /// The pool's policy contract and the terms of its grants.
+    pub fn policy(&self) -> &CurvePolicy {
+        &self.policy
+    }
+
+    /// Returns a copy that quotes swaps with a grant from the pool's policy: at the policy's
+    /// `min_fee`, with the gas of the grant. `None` for a StableSwap pool, an unsupported policy
+    /// version, a killed policy or a zero `min_fee`. Ignores who signs the grants.
+    ///
+    /// While a later policy update stops the grants, the copy quotes at the pool's own fee.
+    pub fn exclusive_view(&self) -> Option<Self> {
+        if !self.can_grant() {
+            return None;
+        }
+        let mut view = Self { pricing: Pricing::Exclusive, ..self.clone() };
+        self.apply_grant(&mut view.pool)?;
+        Some(view)
+    }
+
+    /// Whether quotes price a swap with a grant from the policy.
+    pub fn is_exclusive_view(&self) -> bool {
+        self.pricing == Pricing::Exclusive && self.can_grant()
+    }
+
+    /// Whether the policy gives grants this code can price.
+    fn can_grant(&self) -> bool {
+        self.policy.version() == U256::from(SUPPORTED_POLICY_VERSION) &&
+            !self.policy.is_killed() &&
+            !self.policy.min_fee().is_zero()
+    }
+
+    /// Sets the fee of every swap on `pool` to the policy's `min_fee`. `None` if the policy gives
+    /// no grants or `pool` is a StableSwap pool.
+    fn apply_grant(&self, pool: &mut Pool) -> Option<()> {
+        if !self.can_grant() {
+            return None;
+        }
+        set_fixed_fee(pool, self.policy.min_fee())
     }
 
     fn admin_fee(&self) -> Result<U256, SimulationError> {
@@ -115,10 +202,23 @@ impl CurveState {
     }
 
     fn gas_estimate(&self) -> u64 {
-        if self.is_crypto() {
-            CRYPTOSWAP_GAS
+        let gas = match self.variant {
+            CurveVariant::StableSwapV0 |
+            CurveVariant::StableSwapV1 |
+            CurveVariant::StableSwapV2 |
+            CurveVariant::StableSwapSTETH |
+            CurveVariant::StableSwapALend |
+            CurveVariant::StableSwapNG |
+            CurveVariant::StableSwapMeta => STABLESWAP_GAS,
+            CurveVariant::TwoCryptoNG |
+            CurveVariant::TwoCryptoStable |
+            CurveVariant::TriCryptoNG => CRYPTO_NG_GAS,
+            CurveVariant::TwoCryptoV1 | CurveVariant::TriCryptoV1 => CRYPTOSWAP_GAS,
+        };
+        if self.is_exclusive_view() {
+            gas + GRANT_GAS
         } else {
-            STABLESWAP_GAS
+            gas
         }
     }
 
@@ -137,8 +237,8 @@ impl CurveState {
         if target.numerator.bits() > 256 || target.denominator.bits() > 256 {
             return Ok(None);
         }
-        let target_num = biguint_to_u256(&target.numerator);
-        let target_den = biguint_to_u256(&target.denominator);
+        let target_num = biguint_to_uint(&target.numerator)?;
+        let target_den = biguint_to_uint(&target.denominator)?;
 
         match swap_to_price(
             &self.pool,
@@ -160,7 +260,7 @@ impl CurveState {
             Err(SwapToPriceError::TargetAboveSpot) => {
                 let spot = self.spot_price(token_in, token_out)?;
                 let decimal_adjustment =
-                    10f64.powi(token_in.decimals as i32 - token_out.decimals as i32);
+                    10f64.powi(decimals_exponent(token_in.decimals, token_out.decimals)?);
                 let target =
                     u256_to_f64(target_num)? / u256_to_f64(target_den)? * decimal_adjustment;
                 Err(SimulationError::InvalidInput(
@@ -192,6 +292,29 @@ impl CurveState {
     }
 }
 
+/// Sets the fee of every swap on a CryptoSwap pool, in units of 1e-10. `None` for a StableSwap
+/// pool.
+fn set_fixed_fee(pool: &mut Pool, fee: U256) -> Option<()> {
+    match pool {
+        Pool::TwoCryptoV1 { mid_fee, out_fee, .. } |
+        Pool::TwoCryptoNG { mid_fee, out_fee, .. } |
+        Pool::TwoCryptoStable { mid_fee, out_fee, .. } |
+        Pool::TriCryptoV1 { mid_fee, out_fee, .. } |
+        Pool::TriCryptoNG { mid_fee, out_fee, .. } => {
+            *mid_fee = fee;
+            *out_fee = fee;
+            Some(())
+        }
+        Pool::StableSwapV0 { .. } |
+        Pool::StableSwapV1 { .. } |
+        Pool::StableSwapV2 { .. } |
+        Pool::StableSwapSTETH { .. } |
+        Pool::StableSwapALend { .. } |
+        Pool::StableSwapNG { .. } |
+        Pool::StableSwapMeta { .. } => None,
+    }
+}
+
 #[typetag::serde]
 impl ProtocolSim for CurveState {
     fn fee(&self) -> f64 {
@@ -220,7 +343,7 @@ impl ProtocolSim for CurveState {
         // curve_math returns dy/dx (quote per base) in native token units and fee-inclusive;
         // rescale to human units of quote per 1 base.
         let ratio = u256_to_f64(numerator)? / u256_to_f64(denominator)?;
-        let decimal_adjustment = 10f64.powi(base.decimals as i32 - quote.decimals as i32);
+        let decimal_adjustment = 10f64.powi(decimals_exponent(base.decimals, quote.decimals)?);
         Ok(ratio * decimal_adjustment)
     }
 
@@ -232,7 +355,7 @@ impl ProtocolSim for CurveState {
     ) -> Result<GetAmountOutResult, SimulationError> {
         let i = self.coin_index(&token_in.address)?;
         let j = self.coin_index(&token_out.address)?;
-        let dx = biguint_to_u256(&amount_in);
+        let dx = biguint_to_uint(&amount_in)?;
 
         let mut new_pool = self.pool.clone();
         let dy = if self.is_crypto() {
@@ -321,6 +444,15 @@ impl ProtocolSim for CurveState {
         _tokens: &std::collections::HashMap<Bytes, Token>,
         _balances: &Balances,
     ) -> Result<(), TransitionError> {
+        let mut policy = self.policy.clone();
+        for (name, value) in &delta.updated_attributes {
+            policy
+                .update(name, value)
+                .map_err(|error| TransitionError::DecodeError(error.to_string()))?;
+        }
+        for name in &delta.deleted_attributes {
+            policy.delete(name);
+        }
         let state = match delta
             .updated_attributes
             .get(vm::POOL_STATE_ADJUSTED)
@@ -344,7 +476,7 @@ impl ProtocolSim for CurveState {
                 state
             }
             None => {
-                let engine = create_engine(SHARED_TYCHO_DB.clone(), false).expect("Infallible");
+                let engine = create_engine(SHARED_TYCHO_DB.clone(), false)?;
                 let pool_address = AlloyAddress::from_slice(self.pool_address.as_ref());
                 vm::read_raw_pool_state(
                     &engine,
@@ -355,8 +487,20 @@ impl ProtocolSim for CurveState {
                 )?
             }
         };
-        let pool = build_pool(&state)
+        let mut pool = build_pool(&state)
             .map_err(|e| SimulationError::FatalError(format!("curve build_pool failed: {e}")))?;
+        let was_granted = self.is_exclusive_view();
+        self.policy = policy;
+        if self.pricing == Pricing::Exclusive {
+            let is_granted = self.apply_grant(&mut pool).is_some();
+            if is_granted != was_granted {
+                info!(
+                    pool = %self.pool_address,
+                    is_granted,
+                    "curve exclusive view changes between grant and public pricing"
+                );
+            }
+        }
         self.pool = pool;
         self.admin_fee = state.admin_fee;
         Ok(())
@@ -418,7 +562,14 @@ mod tests {
 
     use super::*;
     use crate::evm::{
-        protocol::curve::{adapter::RawPoolState, vm::encode_raw_state},
+        protocol::curve::{
+            adapter::RawPoolState,
+            policy::{
+                POLICY_ATTRIBUTE, POLICY_KILLED_ATTRIBUTE, POLICY_MIN_FEE_ATTRIBUTE,
+                POLICY_VERSION_ATTRIBUTE,
+            },
+            vm::encode_raw_state,
+        },
         query_pool_swap::test_helpers::{target_price_params, to_price},
     };
 
@@ -538,6 +689,54 @@ mod tests {
         assert!(matches!(result, Err(TransitionError::SimulationError(_))), "got {result:?}");
     }
 
+    fn policy(entries: &[(&str, Vec<u8>)]) -> CurvePolicy {
+        let attributes = entries
+            .iter()
+            .map(|(name, value)| (name.to_string(), Bytes::from(value.clone())))
+            .collect();
+        CurvePolicy::from_attributes(&attributes).expect("decode policy")
+    }
+
+    #[rstest]
+    #[case::set(Some(vec![7; 20]), false, Some(vec![7; 20]))]
+    #[case::cleared(Some(vec![0; 20]), false, None)]
+    #[case::deleted(None, true, None)]
+    #[case::absent(None, false, Some(vec![9; 20]))]
+    fn test_delta_transition_policy_attribute(
+        #[case] updated: Option<Vec<u8>>,
+        #[case] deleted: bool,
+        #[case] expected: Option<Vec<u8>>,
+    ) {
+        let balances = vec![u("1"), u("2"), u("3")];
+        let mut curve = state(balances.clone()).with_policy(policy(&[
+            (POLICY_ATTRIBUTE, vec![9; 20]),
+            (POLICY_MIN_FEE_ATTRIBUTE, vec![5]),
+        ]));
+        let mut attributes = HashMap::from([(
+            vm::POOL_STATE_ADJUSTED.to_string(),
+            encode_raw_state(&raw_pool_state(balances)).expect("encode"),
+        )]);
+        if let Some(value) = updated {
+            attributes.insert(POLICY_ATTRIBUTE.to_string(), Bytes::from(value));
+        }
+        let mut delta = delta(attributes);
+        if deleted {
+            delta
+                .deleted_attributes
+                .insert(POLICY_ATTRIBUTE.to_string());
+        }
+
+        curve
+            .delta_transition(delta, &HashMap::new(), &Balances::default())
+            .expect("delta transition failed");
+
+        let mut expected_entries = vec![(POLICY_MIN_FEE_ATTRIBUTE, vec![5])];
+        if let Some(address) = expected {
+            expected_entries.push((POLICY_ATTRIBUTE, address));
+        }
+        assert_eq!(curve.policy, policy(&expected_entries));
+    }
+
     const WAD: u128 = 1_000_000_000_000_000_000;
     const RATE_6_DEC: u128 = 1_000_000_000_000_000_000_000_000_000_000;
 
@@ -558,7 +757,7 @@ mod tests {
 
     fn curve_state(pool: Pool, variant: CurveVariant, decimals: Vec<u8>) -> CurveState {
         let tokens: Vec<Bytes> = (0..decimals.len())
-            .map(|k| token(k as u8, decimals[k] as u32).address)
+            .map(|k| token(u8::try_from(k).unwrap(), decimals[k] as u32).address)
             .collect();
         CurveState::new(
             Bytes::from_str("0x00000000000000000000000000000000000000ff").expect("valid address"),
@@ -625,7 +824,11 @@ mod tests {
     fn pending_state_preserves_admin_fee_for_exchange() {
         let (mut state, token_in, token_out) = v1_two_coin_state();
         let pool = state.pool.clone();
-        let Pool::StableSwapV1 { balances, rates: _, amp, fee } = pool else { unreachable!() };
+        #[expect(clippy::unreachable, reason = "v1_two_coin_state builds a StableSwapV1 pool")]
+        let Pool::StableSwapV1 { balances, rates: _, amp, fee } = pool
+        else {
+            unreachable!()
+        };
         let raw = RawPoolState {
             variant: CurveVariant::StableSwapV1,
             balances,
@@ -666,6 +869,176 @@ mod tests {
                 .balances()[1]
         };
         assert!(balance(&with_fee) < balance(&no_fee));
+    }
+
+    fn granted_policy(min_fee: u64) -> CurvePolicy {
+        policy(&[
+            (POLICY_VERSION_ATTRIBUTE, vec![1]),
+            (POLICY_MIN_FEE_ATTRIBUTE, min_fee.to_be_bytes().to_vec()),
+        ])
+    }
+
+    #[test]
+    fn test_exclusive_view_min_fee() {
+        let (state, token_in, token_out) = two_crypto_ng_state();
+        let amount_out = |state: &CurveState| {
+            state
+                .get_amount_out(BigUint::from(10u64).pow(18), &token_in, &token_out)
+                .expect("amount out")
+        };
+        let exclusive = |min_fee: u64| {
+            state
+                .clone()
+                .with_policy(granted_policy(min_fee))
+                .exclusive_view()
+                .expect("exclusive view")
+        };
+        let lowest = amount_out(&exclusive(100_000));
+        let one_percent = amount_out(&exclusive(100_000_000));
+
+        assert!(lowest.amount > amount_out(&state).amount);
+        // Each output is the fee-free output times (1 - fee): 0.99999 and 0.99.
+        let scaled_one_percent = &one_percent.amount * 99_999u64;
+        let scaled_lowest = &lowest.amount * 99_000u64;
+        let difference = if scaled_one_percent > scaled_lowest {
+            scaled_one_percent - scaled_lowest
+        } else {
+            scaled_lowest - scaled_one_percent
+        };
+        assert!(difference <= BigUint::from(200_000u64), "difference {difference}");
+        assert_eq!(one_percent.gas, BigUint::from(230_000u64));
+    }
+
+    #[rstest]
+    #[case::stableswap(CurveVariant::StableSwapNG, 150_000)]
+    #[case::two_crypto_ng(CurveVariant::TwoCryptoNG, 180_000)]
+    #[case::two_crypto_stable(CurveVariant::TwoCryptoStable, 180_000)]
+    #[case::two_crypto_v1(CurveVariant::TwoCryptoV1, 350_000)]
+    #[case::tri_crypto_ng(CurveVariant::TriCryptoNG, 180_000)]
+    #[case::tri_crypto_v1(CurveVariant::TriCryptoV1, 350_000)]
+    fn test_gas_estimate_by_variant(#[case] variant: CurveVariant, #[case] expected: u64) {
+        let (mut state, _, _) = two_crypto_ng_state();
+        state.variant = variant;
+
+        assert_eq!(state.gas_estimate(), expected);
+    }
+
+    #[test]
+    fn test_gas_estimate_adds_the_grant_to_an_exclusive_view() {
+        let (state, _, _) = two_crypto_ng_state();
+        let exclusive = state
+            .with_policy(granted_policy(100_000))
+            .exclusive_view()
+            .expect("exclusive view");
+
+        assert_eq!(exclusive.gas_estimate(), 230_000);
+    }
+
+    #[rstest]
+    #[case::no_policy(vec![0], vec![0], 100_000)]
+    #[case::unknown_version(vec![2], vec![0], 100_000)]
+    #[case::killed(vec![1], vec![1], 100_000)]
+    #[case::zero_min_fee(vec![1], vec![0], 0)]
+    fn test_exclusive_view_without_grants(
+        #[case] version: Vec<u8>,
+        #[case] killed: Vec<u8>,
+        #[case] min_fee: u64,
+    ) {
+        let (state, _, _) = two_crypto_ng_state();
+        let state = state.with_policy(policy(&[
+            (POLICY_VERSION_ATTRIBUTE, version),
+            (POLICY_KILLED_ATTRIBUTE, killed),
+            (POLICY_MIN_FEE_ATTRIBUTE, min_fee.to_be_bytes().to_vec()),
+        ]));
+
+        assert!(state.exclusive_view().is_none());
+    }
+
+    #[test]
+    fn test_exclusive_view_stableswap_pool() {
+        let (state, _, _) = v1_two_coin_state();
+
+        assert!(state
+            .with_policy(granted_policy(100_000))
+            .exclusive_view()
+            .is_none());
+    }
+
+    /// Applies a delta that sets `name` to `value` on an exclusive view with a 0.001% `min_fee`.
+    fn exclusive_view_after_delta(name: &str, value: Vec<u8>) -> CurveState {
+        let balances = vec![u("2466241139205"), u("4200057336"), u("1595469030050811720465")];
+        let mut view = state(balances.clone())
+            .with_policy(granted_policy(100_000))
+            .exclusive_view()
+            .expect("exclusive view");
+        let attributes = HashMap::from([
+            (
+                vm::POOL_STATE_ADJUSTED.to_string(),
+                encode_raw_state(&raw_pool_state(balances)).expect("encode"),
+            ),
+            (name.to_string(), Bytes::from(value)),
+        ]);
+        view.delta_transition(delta(attributes), &HashMap::new(), &Balances::default())
+            .expect("delta transition failed");
+        view
+    }
+
+    #[test]
+    fn test_exclusive_view_delta_transition_min_fee() {
+        let view = exclusive_view_after_delta(
+            POLICY_MIN_FEE_ATTRIBUTE,
+            100_000_000u64.to_be_bytes().to_vec(),
+        );
+
+        assert!(view.is_exclusive_view());
+        assert_eq!(view.fee(), 0.01);
+    }
+
+    #[test]
+    fn test_exclusive_view_delta_transition_killed() {
+        let view = exclusive_view_after_delta(POLICY_KILLED_ATTRIBUTE, vec![1]);
+
+        assert!(!view.is_exclusive_view());
+        assert_eq!(view.fee(), 0.0003);
+    }
+
+    #[test]
+    fn test_exclusive_view_delta_transition_revived() {
+        let mut view = exclusive_view_after_delta(POLICY_KILLED_ATTRIBUTE, vec![1]);
+        let balances = vec![u("2466241139205"), u("4200057336"), u("1595469030050811720465")];
+        let attributes = HashMap::from([
+            (
+                vm::POOL_STATE_ADJUSTED.to_string(),
+                encode_raw_state(&raw_pool_state(balances)).expect("encode"),
+            ),
+            (POLICY_KILLED_ATTRIBUTE.to_string(), Bytes::from(vec![0])),
+        ]);
+
+        view.delta_transition(delta(attributes), &HashMap::new(), &Balances::default())
+            .expect("delta transition failed");
+
+        assert!(view.is_exclusive_view());
+        assert_eq!(view.fee(), 0.00001);
+    }
+
+    #[test]
+    fn test_delta_transition_malformed_policy_attribute() {
+        let balances = vec![u("1"), u("2"), u("3")];
+        let before = policy(&[(POLICY_ATTRIBUTE, vec![9; 20])]);
+        let mut curve = state(balances.clone()).with_policy(before.clone());
+        let attributes = HashMap::from([
+            (
+                vm::POOL_STATE_ADJUSTED.to_string(),
+                encode_raw_state(&raw_pool_state(balances)).expect("encode"),
+            ),
+            (POLICY_ATTRIBUTE.to_string(), Bytes::from(vec![7; 19])),
+        ]);
+
+        let result =
+            curve.delta_transition(delta(attributes), &HashMap::new(), &Balances::default());
+
+        assert!(matches!(result, Err(TransitionError::DecodeError(_))), "got {result:?}");
+        assert_eq!(curve.policy, before);
     }
 
     fn two_crypto_ng_state() -> (CurveState, Token, Token) {

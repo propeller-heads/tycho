@@ -72,8 +72,8 @@ mod tests {
         );
         let encoding_context = EncodingContext {
             router_address: Some(Bytes::default()),
-            group_token_in: token_in.clone(),
-            group_token_out: token_out.clone(),
+            group_token_in: token_in,
+            group_token_out: token_out,
             origin: None,
         };
         let encoder = WrapSwapEncoder::new(
@@ -111,12 +111,12 @@ mod tests {
         );
         let encoding_context = EncodingContext {
             router_address: Some(Bytes::default()),
-            group_token_in: token_in.clone(),
-            group_token_out: token_out.clone(),
+            group_token_in: token_in,
+            group_token_out: token_out,
             origin: None,
         };
         let encoder = WrapSwapEncoder::new(
-            Bytes::from("0x13aa49bAc059d709dd0a18D6bb63290076a702D7"),
+            Bytes::from("0x6ECB76d89623a47355D61740727831fe1Ef0CE6C"),
             Chain::Ethereum,
             None,
         )

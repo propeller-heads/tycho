@@ -3,17 +3,23 @@ use std::collections::HashMap;
 use alloy::primitives::{Address, U256};
 use itertools::Itertools;
 use tycho_client::feed::{synchronizer::ComponentWithState, BlockHeader};
-use tycho_common::{models::token::Token, simulation::protocol_sim::ProtocolSim, Bytes};
+use tycho_common::{
+    models::token::Token,
+    simulation::{errors::SimulationError, protocol_sim::ProtocolSim},
+    Bytes,
+};
 
 use super::state::UniswapV4State;
 use crate::{
     evm::protocol::{
         uniswap_v4::{
             hooks::{
-                hook_handler_creator::{instantiate_hook_handler, HookCreationParams},
+                hook_handler_creator::{
+                    has_native_hook_handler, instantiate_hook_handler, HookCreationParams,
+                },
                 utils::{has_permission, HookOptions},
             },
-            state::UniswapV4Fees,
+            state::{SwapGasCosts, UniswapV4Fees},
         },
         utils::{
             bytes_to_address,
@@ -25,6 +31,20 @@ use crate::{
         models::{DecoderContext, TryFromWithBlock},
     },
 };
+
+/// The protocol system whose pool manager reads hook permissions from the pool key rather than
+/// the hook address, and which only emits pools whose hook takes part in swaps.
+const POOL_KEY_PERMISSION_SYSTEM: &str = "pancakeswap_infinity_cl_hooks";
+
+/// The gas costs of the pool manager behind `protocol_system`.
+fn gas_costs_for(protocol_system: &str) -> SwapGasCosts {
+    match protocol_system {
+        "pancakeswap_infinity_cl" | "pancakeswap_infinity_cl_hooks" => {
+            SwapGasCosts::PANCAKESWAP_INFINITY_CL
+        }
+        _ => SwapGasCosts::UNISWAP_V4,
+    }
+}
 
 /// Whether a hook can take part in a swap at all, which it can exactly when its address carries
 /// the `beforeSwap` or the `afterSwap` permission bit. Uniswap V4 encodes a hook's permissions in
@@ -43,7 +63,7 @@ impl TryFromWithBlock<ComponentWithState, BlockHeader> for UniswapV4State {
     /// if the snapshot is missing any required attributes.
     async fn try_from_with_header(
         snapshot: ComponentWithState,
-        _block: BlockHeader,
+        block: BlockHeader,
         account_balances: &HashMap<Bytes, HashMap<Bytes, Bytes>>,
         all_tokens: &HashMap<Bytes, Token>,
         decoder_context: &DecoderContext,
@@ -55,7 +75,7 @@ impl TryFromWithBlock<ComponentWithState, BlockHeader> for UniswapV4State {
             .ok_or_else(|| InvalidSnapshotError::MissingAttribute("liquidity".to_string()))?
             .clone();
 
-        let liquidity = u128::from(liq);
+        let liquidity = u128::try_from(liq)?;
 
         let sqrt_price = U256::from_be_slice(
             snapshot
@@ -65,16 +85,16 @@ impl TryFromWithBlock<ComponentWithState, BlockHeader> for UniswapV4State {
                 .ok_or_else(|| InvalidSnapshotError::MissingAttribute("sqrt_price".to_string()))?,
         );
 
-        let lp_fee = u32::from(
+        let lp_fee = u32::try_from(
             snapshot
                 .component
                 .static_attributes
                 .get("key_lp_fee")
                 .ok_or_else(|| InvalidSnapshotError::MissingAttribute("key_lp_fee".to_string()))?
                 .clone(),
-        );
+        )?;
 
-        let zero2one_protocol_fee = u32::from(
+        let zero2one_protocol_fee = u32::try_from(
             snapshot
                 .state
                 .attributes
@@ -83,8 +103,8 @@ impl TryFromWithBlock<ComponentWithState, BlockHeader> for UniswapV4State {
                     InvalidSnapshotError::MissingAttribute("protocol_fees/zero2one".to_string())
                 })?
                 .clone(),
-        );
-        let one2zero_protocol_fee = u32::from(
+        )?;
+        let one2zero_protocol_fee = u32::try_from(
             snapshot
                 .state
                 .attributes
@@ -93,19 +113,19 @@ impl TryFromWithBlock<ComponentWithState, BlockHeader> for UniswapV4State {
                     InvalidSnapshotError::MissingAttribute("protocol_fees/one2zero".to_string())
                 })?
                 .clone(),
-        );
+        )?;
 
         let fees: UniswapV4Fees =
             UniswapV4Fees::new(zero2one_protocol_fee, one2zero_protocol_fee, lp_fee);
 
-        let tick_spacing: i32 = i32::from(
+        let tick_spacing: i32 = i32::try_from(
             snapshot
                 .component
                 .static_attributes
                 .get("tick_spacing")
                 .ok_or_else(|| InvalidSnapshotError::MissingAttribute("tick_spacing".to_string()))?
                 .clone(),
-        );
+        )?;
 
         let tick = i24_be_bytes_to_i32(
             snapshot
@@ -127,7 +147,7 @@ impl TryFromWithBlock<ComponentWithState, BlockHeader> for UniswapV4State {
                             .parse::<i32>()
                             .map_err(|err| InvalidSnapshotError::ValueError(err.to_string()))
                             .and_then(|tick_index| {
-                                TickInfo::new(tick_index, i128::from(value.clone())).map_err(
+                                TickInfo::new(tick_index, i128::try_from(value.clone())?).map_err(
                                     |err| InvalidSnapshotError::ValueError(err.to_string()),
                                 )
                             }),
@@ -174,11 +194,18 @@ impl TryFromWithBlock<ComponentWithState, BlockHeader> for UniswapV4State {
                 );
                 InvalidSnapshotError::ValueError(err.to_string())
             })?;
+        state.set_gas_costs(gas_costs_for(&snapshot.component.protocol_system));
 
         // Every Uniswap V4 component carries a `hooks` attribute, so its presence says nothing
         // about whether the pool has a hook: the zero address is what "no hook" looks like on the
         // wire, and the length check rejects a malformed value. A pool whose hook cannot take part
-        // in a swap is a plain V4 pool too, on every chain: no handler, no chain needed.
+        // in a swap is a plain V4 pool too, on every chain: no handler, no chain needed. A hook
+        // with a native handler registered on this chain is always simulated by it, because some
+        // pool managers (PancakeSwap Infinity) do not encode permissions in the hook address. For
+        // the system that only emits such hooks the address bits are never consulted, so a missing
+        // chain or handler fails the decode instead of hinging on whatever bits the address has.
+        let permissions_in_pool_key =
+            snapshot.component.protocol_system == POOL_KEY_PERMISSION_SYSTEM;
         let hook_address = hook_attribute
             .map(bytes_to_address)
             .transpose()
@@ -187,7 +214,13 @@ impl TryFromWithBlock<ComponentWithState, BlockHeader> for UniswapV4State {
                     "hooks attribute is not a 20-byte address: {err}"
                 ))
             })?
-            .filter(|address| hook_participates_in_swaps(*address));
+            .filter(|address| {
+                hook_participates_in_swaps(*address) ||
+                    (permissions_in_pool_key && !address.is_zero()) ||
+                    decoder_context
+                        .chain
+                        .is_some_and(|chain| has_native_hook_handler(chain, address))
+            });
 
         if let Some(hook_address) = hook_address {
             // Merge state attributes into static_attributes for hook creation
@@ -213,11 +246,33 @@ impl TryFromWithBlock<ComponentWithState, BlockHeader> for UniswapV4State {
                 &merged_attributes,
                 &snapshot.state.balances,
                 decoder_context.vm_traces,
-            );
+            )
+            .with_block_timestamp(block.timestamp);
 
             let hook_handler = instantiate_hook_handler(chain, &hook_address, hook_params)?;
             state.set_hook_handler(hook_handler);
         };
+
+        // A pool whose hook refuses the pool's current terms (`spot_fees` fails with
+        // `InvalidInput`) cannot price until a delta changes those terms, so it skips the probe
+        // below and decodes: failing the decode would drop the pool, or stop the stream, and that
+        // delta would never reach it. Every quote of such a pool reports the refusal.
+        if let Some(hook) = &state.hook {
+            match hook.spot_fees(true) {
+                Ok(_) => {}
+                Err(SimulationError::InvalidInput(reason, _)) => {
+                    tracing::warn!(
+                        pool_id = %snapshot.component.id,
+                        %reason,
+                        "uniswap v4 pool decoded unpriced: its hook refuses the pool's terms"
+                    );
+                    return Ok(state);
+                }
+                Err(
+                    err @ (SimulationError::FatalError(_) | SimulationError::RecoverableError(_)),
+                ) => return Err(err.into()),
+            }
+        }
 
         for tokens in snapshot
             .component
@@ -246,7 +301,7 @@ impl TryFromWithBlock<ComponentWithState, BlockHeader> for UniswapV4State {
 /// is the pool at the end of the block that created it, and the sibling `_sources.json` names the
 /// log or storage read each of its fields was taken from.
 #[cfg(test)]
-pub(crate) mod pons_fixture {
+pub mod pons_fixture {
     use std::{collections::HashMap, fs, path::Path, str::FromStr};
 
     use num_bigint::BigUint;
@@ -262,20 +317,19 @@ pub(crate) mod pons_fixture {
         models::{DecoderContext, TryFromWithBlock},
     };
 
-    pub(crate) const POOL_ID: &str =
-        "0xc96847cc43f7595aafcbc1c99d335cb91be7ce1107524c87030f48a716a5f289";
+    pub const POOL_ID: &str = "0xc96847cc43f7595aafcbc1c99d335cb91be7ce1107524c87030f48a716a5f289";
     const XLG_ADDRESS: &str = "0xab5983fe30f186055095305c862b0e097dab3b52";
     const NVDA_ADDRESS: &str = "0xd0601ce157db5bdc3162bbac2a2c8af5320d9eec";
 
     /// The terms `registerPool` froze for this pool, read out of `launches[poolId]`.
-    pub(crate) const HOOK_FEE_BPS: u32 = 100;
-    pub(crate) const CREATOR_TAX_BPS: u32 = 100;
+    pub const HOOK_FEE_BPS: u32 = 100;
+    pub const CREATOR_TAX_BPS: u32 = 100;
 
     /// The block the pool was created in, and its timestamp.
     const BLOCK_NUMBER: u64 = 58_759_099;
     const BLOCK_TIMESTAMP: u64 = 1_788_978_331;
 
-    pub(crate) fn snapshot() -> ComponentWithState {
+    pub fn snapshot() -> ComponentWithState {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/assets/decoder/uniswap_v4_pons_snapshot_robinhood.json");
         let raw =
@@ -288,7 +342,7 @@ pub(crate) mod pons_fixture {
     /// The same pool with everything the hook contributes stripped off the wire, which is what a
     /// pool of this shape looks like with no hook at all. Its quotes are the core swap math the
     /// hook's cut is measured against.
-    pub(crate) fn hookless_snapshot() -> ComponentWithState {
+    pub fn hookless_snapshot() -> ComponentWithState {
         let mut snapshot = snapshot();
         snapshot.component.protocol_system = "uniswap_v4".to_string();
         for attribute in ["hooks", "hook_identifier", "pons_hook_fee_bps", "pons_creator_tax_bps"] {
@@ -301,7 +355,7 @@ pub(crate) mod pons_fixture {
     }
 
     /// The same pool behind an address no native handler is registered for on any chain.
-    pub(crate) fn unknown_hook_snapshot() -> ComponentWithState {
+    pub fn unknown_hook_snapshot() -> ComponentWithState {
         let mut snapshot = snapshot();
         snapshot
             .component
@@ -328,22 +382,22 @@ pub(crate) mod pons_fixture {
 
     /// `currency0` of the pool: the lower of the two addresses, so a swap out of it is
     /// zero-for-one.
-    pub(crate) fn xlg() -> Token {
+    pub fn xlg() -> Token {
         token(XLG_ADDRESS, "XLG")
     }
 
-    pub(crate) fn nvda() -> Token {
+    pub fn nvda() -> Token {
         token(NVDA_ADDRESS, "NVDA")
     }
 
-    pub(crate) fn tokens() -> HashMap<Bytes, Token> {
+    pub fn tokens() -> HashMap<Bytes, Token> {
         [xlg(), nvda()]
             .into_iter()
             .map(|token| (token.address.clone(), token))
             .collect()
     }
 
-    pub(crate) fn header() -> BlockHeader {
+    pub fn header() -> BlockHeader {
         BlockHeader {
             number: BLOCK_NUMBER,
             hash: Bytes::from([1u8; 32]),
@@ -356,7 +410,7 @@ pub(crate) mod pons_fixture {
 
     /// Decodes `snapshot` as a component of `chain`, the way a decoder registered for that chain
     /// would.
-    pub(crate) async fn decode_on(
+    pub async fn decode_on(
         snapshot: ComponentWithState,
         chain: Chain,
     ) -> Result<UniswapV4State, InvalidSnapshotError> {
@@ -375,7 +429,7 @@ pub(crate) mod pons_fixture {
     /// Trade sizes are taken as fractions of this rather than of `get_limits`. A full-range
     /// position can absorb an unbounded amount of one side while giving up a bounded amount of
     /// the other, so even a millionth of the limit on the `currency0` side drains the pool.
-    pub(crate) fn reserve(token: &Token) -> BigUint {
+    pub fn reserve(token: &Token) -> BigUint {
         let snapshot = snapshot();
         let balance = snapshot
             .state
@@ -387,7 +441,7 @@ pub(crate) mod pons_fixture {
 
     /// What is left of a `core` output once the hook has taken its fee and its tax, each floored
     /// on its own exactly as `_afterSwap` computes them.
-    pub(crate) fn net_of_hook_take(core: &BigUint) -> BigUint {
+    pub fn net_of_hook_take(core: &BigUint) -> BigUint {
         let denominator = BigUint::from(10_000u32);
         let fee = core * BigUint::from(HOOK_FEE_BPS) / &denominator;
         let tax = core * BigUint::from(CREATOR_TAX_BPS) / &denominator;
@@ -397,18 +451,38 @@ pub(crate) mod pons_fixture {
 
 #[cfg(test)]
 mod tests {
-    use std::str::FromStr;
+    use std::{collections::HashSet, str::FromStr};
 
     use chrono::DateTime;
     use num_bigint::BigUint;
+    use num_traits::Zero;
     use rstest::rstest;
-    use tycho_common::models::{
-        protocol::{ProtocolComponent, ProtocolComponentState},
-        Chain, ChangeType,
+    use tycho_common::{
+        dto::ProtocolStateDelta,
+        models::{
+            protocol::{ProtocolComponent, ProtocolComponentState},
+            Chain, ChangeType,
+        },
+        simulation::{
+            errors::SimulationError,
+            protocol_sim::{
+                Balances, BlockContext, PoolSwap, Price, QueryPoolSwapParams, SwapConstraint,
+            },
+        },
     };
 
     use super::*;
-    use crate::evm::protocol::test_utils::try_decode_snapshot_with_defaults;
+    use crate::evm::protocol::{
+        test_utils::try_decode_snapshot_with_defaults,
+        uniswap_v4::hooks::{
+            hook_handler_creator::register_hook_handler,
+            models::HookSpotFees,
+            pancakeswap_clalpha::hook_handler::CLALPHA_BEFORE_SWAP_GAS,
+            test_hook::{
+                ExtensionTestHook, ExtensionTestHookCreator, SpotFeesAnswer, TEST_HOOK_CHAIN,
+            },
+        },
+    };
 
     fn usv4_component() -> ProtocolComponent {
         let creation_time = DateTime::from_timestamp(1622526000, 0)
@@ -521,7 +595,8 @@ mod tests {
             (
                 "liquidity".to_string(),
                 Bytes::from(
-                    (liquidity as u128)
+                    u128::try_from(liquidity)
+                        .unwrap()
                         .to_be_bytes()
                         .to_vec(),
                 ),
@@ -550,7 +625,7 @@ mod tests {
     fn reference_hookless_state() -> UniswapV4State {
         let liquidity = 1_000_000_000_000_000_000_i128;
         UniswapV4State::new(
-            liquidity as u128,
+            u128::try_from(liquidity).unwrap(),
             U256::from(79228162514264337593543950336_u128),
             UniswapV4Fees::new(0, 0, 500),
             0,
@@ -698,6 +773,205 @@ mod tests {
         assert_quotes_like_the_hookless_reference(&decoded);
     }
 
+    /// PancakeSwap Infinity `CLAlphaHook` `0xb0ba…4d0f`. Its address has the v4 `beforeSwap` bit
+    /// clear, so it reaches its handler only through the BSC registration.
+    const CLALPHA_HOOK: &str = "0xb0baa371b899950b4ef6a27c21baf5ef7c434d0f";
+
+    fn clalpha_snapshot(start_timestamp: u64) -> ComponentWithState {
+        let mut snapshot = hookless_snapshot_with_hook(CLALPHA_HOOK);
+        snapshot.component.protocol_system = "pancakeswap_infinity_cl_hooks".to_string();
+        snapshot.state.attributes.insert(
+            "alpha_start_timestamp".to_string(),
+            Bytes::from(start_timestamp.to_be_bytes().to_vec()),
+        );
+        snapshot
+    }
+
+    async fn decode_at(
+        snapshot: ComponentWithState,
+        chain: Chain,
+        timestamp: u64,
+    ) -> Result<UniswapV4State, InvalidSnapshotError> {
+        initialize_hook_handlers().expect("hook handler registration should succeed");
+        let all_tokens =
+            HashMap::from([(token0().address, token0()), (token1().address, token1())]);
+        UniswapV4State::try_from_with_header(
+            snapshot,
+            BlockHeader { timestamp, ..Default::default() },
+            &HashMap::default(),
+            &all_tokens,
+            &DecoderContext::new().chain(chain),
+        )
+        .await
+    }
+
+    /// Moves the pool to 1% below its starting price of 1.
+    fn query_one_percent_move(
+        state: &UniswapV4State,
+        token_in: &Token,
+        token_out: &Token,
+    ) -> Result<PoolSwap, SimulationError> {
+        state.query_pool_swap(&QueryPoolSwapParams::new(
+            token_in.clone(),
+            token_out.clone(),
+            SwapConstraint::PoolTargetPrice {
+                target: Price::new(BigUint::from(990_u64), BigUint::from(1_000_u64)),
+                tolerance: 0f64,
+                min_amount_in: None,
+                max_amount_in: None,
+            },
+        ))
+    }
+
+    /// Once open, a CLAlphaHook pool quotes exactly like the same pool without a hook, plus the
+    /// gas of the `beforeSwap` call and of the pool manager dispatching it.
+    #[tokio::test]
+    async fn open_clalpha_pool_quotes_like_a_hookless_pool() {
+        let decoded = decode_at(clalpha_snapshot(1_000), Chain::Bsc, 1_001)
+            .await
+            .expect("an open CLAlphaHook pool decodes on BSC");
+        assert!(decoded.hook.is_some(), "the registered handler is installed despite the bits");
+
+        let mut reference = reference_hookless_state();
+        reference.set_gas_costs(SwapGasCosts::PANCAKESWAP_INFINITY_CL);
+        let (t0, t1) = (token0(), token1());
+        assert_eq!(decoded.spot_price(&t0, &t1).unwrap(), reference.spot_price(&t0, &t1).unwrap());
+        assert_eq!(
+            decoded
+                .get_limits(t0.address.clone(), t1.address.clone())
+                .unwrap(),
+            reference
+                .get_limits(t0.address.clone(), t1.address.clone())
+                .unwrap()
+        );
+        let amount_in = BigUint::from(1_000_000_000_000_000_u64);
+        for (token_in, token_out) in [(&t0, &t1), (&t1, &t0)] {
+            let from_decoded = decoded
+                .get_amount_out(amount_in.clone(), token_in, token_out)
+                .unwrap();
+            let from_reference = reference
+                .get_amount_out(amount_in.clone(), token_in, token_out)
+                .unwrap();
+            assert_eq!(from_decoded.amount, from_reference.amount);
+            assert_eq!(
+                from_decoded.gas,
+                from_reference.gas + BigUint::from(CLALPHA_BEFORE_SWAP_GAS)
+            );
+
+            let queried = query_one_percent_move(&decoded, token_in, token_out).unwrap();
+            let reference_query = query_one_percent_move(&reference, token_in, token_out).unwrap();
+            assert_eq!(queried.amount_in(), reference_query.amount_in());
+            assert_eq!(queried.amount_out(), reference_query.amount_out());
+        }
+    }
+
+    /// Before the start time, and when the start time is zero, the pool keeps a spot price but
+    /// cannot trade: no capacity and a refused quote.
+    #[tokio::test]
+    #[rstest]
+    #[case::not_started(2_000)]
+    #[case::disabled(0)]
+    async fn closed_clalpha_pool_keeps_a_price_but_cannot_trade(#[case] start: u64) {
+        let decoded = decode_at(clalpha_snapshot(start), Chain::Bsc, 1_000)
+            .await
+            .expect("a closed CLAlphaHook pool still decodes");
+        let (t0, t1) = (token0(), token1());
+
+        assert_eq!(
+            decoded.spot_price(&t0, &t1).unwrap(),
+            reference_hookless_state()
+                .spot_price(&t0, &t1)
+                .unwrap()
+        );
+        for (token_in, token_out) in [(&t0, &t1), (&t1, &t0)] {
+            assert_eq!(
+                decoded
+                    .get_limits(token_in.address.clone(), token_out.address.clone())
+                    .unwrap(),
+                (BigUint::zero(), BigUint::zero())
+            );
+            let err = decoded
+                .get_amount_out(BigUint::from(1_000_u64), token_in, token_out)
+                .unwrap_err();
+            assert!(
+                matches!(&err, SimulationError::InvalidInput(message, _) if message.contains("PoolNotStarted")),
+                "{err:?}"
+            );
+            let err = query_one_percent_move(&decoded, token_in, token_out).unwrap_err();
+            assert!(matches!(err, SimulationError::InvalidInput(..)), "{err:?}");
+        }
+    }
+
+    /// The execution block opens the pool, and a start time moved past it, as the first
+    /// CLAlphaHook version allows after launch, pauses it again.
+    #[tokio::test]
+    async fn clalpha_pool_follows_the_execution_block_and_start_time_updates() {
+        let mut state = decode_at(clalpha_snapshot(2_000), Chain::Bsc, 1_000)
+            .await
+            .unwrap();
+        let (t0, t1) = (token0(), token1());
+        let quote =
+            |state: &UniswapV4State| state.get_amount_out(BigUint::from(1_000_000_u64), &t0, &t1);
+        assert!(quote(&state).is_err());
+
+        assert!(state.apply_block(&BlockContext::new(2, 2_001)), "opening re-emits the pool");
+        assert!(quote(&state).is_ok());
+
+        state
+            .delta_transition(
+                ProtocolStateDelta {
+                    component_id: "State1".to_string(),
+                    updated_attributes: HashMap::from([(
+                        "alpha_start_timestamp".to_string(),
+                        Bytes::from(7_200_u64.to_be_bytes().to_vec()),
+                    )]),
+                    deleted_attributes: HashSet::new(),
+                },
+                &HashMap::new(),
+                &Balances::default(),
+            )
+            .unwrap();
+        assert!(quote(&state).is_err(), "a rescheduled start pauses the pool");
+
+        assert!(state.apply_block(&BlockContext::new(3, 7_201)));
+        assert!(quote(&state).is_ok());
+    }
+
+    /// The registration is per chain: the same address in an ordinary Uniswap V4 pool elsewhere
+    /// is judged by its address bits, which for this one say it cannot take part in a swap.
+    #[tokio::test]
+    async fn clalpha_address_on_another_chain_is_not_a_clalpha_hook() {
+        let decoded = decode_at(hookless_snapshot_with_hook(CLALPHA_HOOK), Chain::Robinhood, 1_000)
+            .await
+            .unwrap();
+        assert!(decoded.hook.is_none());
+    }
+
+    /// An Infinity hooks pool never falls back to the address bits, which for `0xb0ba…4d0f` say
+    /// it cannot take part in a swap: without a chain it is rejected like any other hooked pool
+    /// rather than decoded as a hookless pool that quotes while the hook refuses swaps.
+    #[tokio::test]
+    async fn clalpha_pool_without_a_chain_is_rejected() {
+        let result = decode_with_chain(clalpha_snapshot(2_000), None).await;
+
+        let Err(InvalidSnapshotError::ValueError(message)) = result else {
+            panic!("an Infinity hooks pool must not decode without a chain: {result:?}");
+        };
+        assert!(message.contains("DecoderContext.chain"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn clalpha_pool_without_a_start_time_fails_to_decode() {
+        let snapshot = hookless_snapshot_with_hook(CLALPHA_HOOK);
+        let err = decode_at(snapshot, Chain::Bsc, 1_000)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, InvalidSnapshotError::MissingAttribute(name) if name == "alpha_start_timestamp"),
+            "{err:?}"
+        );
+    }
+
     /// A non-zero hook that does take part in swaps but has no registered handler is rejected
     /// rather than quoted as if the hook were absent, and it still needs a chain to decide that.
     #[tokio::test]
@@ -732,6 +1006,113 @@ mod tests {
             panic!("a 19-byte hooks attribute must not decode");
         };
         assert!(message.contains("hooks"), "{message}");
+    }
+
+    #[rstest]
+    #[case::uniswap_v4("uniswap_v4", SwapGasCosts::UNISWAP_V4)]
+    #[case::infinity_cl("pancakeswap_infinity_cl", SwapGasCosts::PANCAKESWAP_INFINITY_CL)]
+    #[tokio::test]
+    async fn test_decoded_pool_prices_gas_for_its_protocol_system(
+        #[case] protocol_system: &str,
+        #[case] gas_costs: SwapGasCosts,
+    ) {
+        let mut snapshot = hookless_snapshot_with_hook(ZERO_HOOK);
+        snapshot.component.protocol_system = protocol_system.to_string();
+        let decoded = decode_with_chain(snapshot, Some(Chain::Bsc))
+            .await
+            .expect("a hookless pool decodes");
+        let mut reference = reference_hookless_state();
+        reference.set_gas_costs(gas_costs);
+
+        let amount_in = BigUint::from(1_000_000_000_000_000_u64);
+        let (t0, t1) = (token0(), token1());
+        assert_eq!(
+            decoded
+                .get_amount_out(amount_in.clone(), &t0, &t1)
+                .unwrap()
+                .gas,
+            reference
+                .get_amount_out(amount_in, &t0, &t1)
+                .unwrap()
+                .gas
+        );
+    }
+
+    /// A `liquidity` attribute longer than a `u128` is a bad snapshot, not a panic: the stream
+    /// decoder logs the component and skips it, and every other pool keeps decoding.
+    #[tokio::test]
+    async fn oversized_liquidity_attribute_is_rejected_without_panicking() {
+        let mut snapshot = hookless_snapshot_with_hook(ZERO_HOOK);
+        let address_sized = Bytes::from(vec![0x11_u8; 20]);
+        snapshot
+            .state
+            .attributes
+            .insert("liquidity".to_string(), address_sized.clone());
+
+        let result = decode_with_chain(snapshot, Some(Chain::Ethereum)).await;
+
+        let Err(InvalidSnapshotError::ValueError(message)) = result else {
+            panic!("a 20-byte liquidity attribute must not decode");
+        };
+        assert!(message.contains(&address_sized.to_string()), "{message}");
+        assert!(message.contains("u128"), "{message}");
+    }
+
+    /// A hook whose `spot_fees` refuses the pool's terms leaves the pool decoded and unpriced;
+    /// any other `spot_fees` failure fails the decode, and a hook that answers is probed as usual.
+    #[tokio::test]
+    #[rstest]
+    #[case::refusal(SpotFeesAnswer::Refuses, DecodeOutcome::DecodesUnpriced)]
+    #[case::failure(SpotFeesAnswer::Fails, DecodeOutcome::Fails)]
+    #[case::fees(
+        SpotFeesAnswer::Fees(HookSpotFees { lp_fee_override: None, hook_fee_pips: 0 }),
+        DecodeOutcome::DecodesPriced
+    )]
+    async fn test_hook_spot_fees_scope_the_decode(
+        #[case] answer: SpotFeesAnswer,
+        #[case] expected: DecodeOutcome,
+    ) {
+        // One address per case: the registry is shared by every test in the process.
+        let hook_address = match expected {
+            DecodeOutcome::DecodesUnpriced => "0x0000000000000000000000000000000000000e01",
+            DecodeOutcome::Fails => "0x0000000000000000000000000000000000000e02",
+            DecodeOutcome::DecodesPriced => "0x0000000000000000000000000000000000000e03",
+        };
+        let hook = ExtensionTestHook {
+            address: Address::from_str(hook_address).unwrap(),
+            spot_fees: answer,
+            ..Default::default()
+        };
+        register_hook_handler(
+            TEST_HOOK_CHAIN,
+            hook.address,
+            Box::new(ExtensionTestHookCreator(hook)),
+        )
+        .expect("registration should succeed");
+
+        let result =
+            decode_with_chain(hookless_snapshot_with_hook(hook_address), Some(TEST_HOOK_CHAIN))
+                .await;
+
+        match (expected, result) {
+            (DecodeOutcome::DecodesUnpriced, Ok(state)) => {
+                let (t0, t1) = (token0(), token1());
+                assert!(state.hook.is_some());
+                assert!(matches!(
+                    state.spot_price(&t0, &t1),
+                    Err(SimulationError::InvalidInput(..))
+                ));
+            }
+            (DecodeOutcome::Fails, Err(_)) | (DecodeOutcome::DecodesPriced, Ok(_)) => {}
+            (expected, result) => panic!("expected {expected:?}, got {:?}", result.map(|_| ())),
+        }
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum DecodeOutcome {
+        DecodesUnpriced,
+        Fails,
+        DecodesPriced,
     }
 
     #[tokio::test]

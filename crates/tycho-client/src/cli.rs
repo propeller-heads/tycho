@@ -16,6 +16,7 @@ use crate::{
 /// providing real-time updates about their state.
 #[derive(Parser, Debug, Clone, PartialEq)]
 #[clap(version = env!("CARGO_PKG_VERSION"))]
+#[expect(clippy::struct_excessive_bools, reason = "each bool is an independent CLI flag")]
 struct CliArgs {
     /// Tycho server URL, without protocol. Example: localhost:4242
     #[clap(long, default_value = "localhost:4242", env = "TYCHO_URL")]
@@ -32,7 +33,7 @@ struct CliArgs {
 
     /// The blockchain to index on
     #[clap(short = 'c', long, default_value = "ethereum")]
-    pub chain: String,
+    chain: String,
 
     /// Specifies exchanges. Optionally also supply a pool address in the format
     /// {exchange}-{pool_address}
@@ -56,7 +57,7 @@ struct CliArgs {
     add_tvl_threshold: Option<f64>,
 
     /// Expected block time in seconds. Defaults to the canonical block time for the selected
-    /// chain (e.g. 12s for Ethereum, 2s for Base).
+    /// chain (e.g. 12s for Ethereum, 1s for Base).
     ///
     /// Adjusting `block_time` helps balance efficiency and responsiveness:
     /// - **Low values**: Increase sync frequency but may waste resources on retries.
@@ -89,8 +90,9 @@ struct CliArgs {
     #[clap(short='n', long, default_value=None)]
     max_messages: Option<usize>,
 
-    /// Maximum blocks an exchange can be absent for before it is marked as stale. Used
-    /// in conjunction with block_time to calculate a timeout: block_time * max_missed_blocks.
+    /// Maximum blocks an exchange can be absent for, or fall behind the other exchanges,
+    /// before it is marked as stale. Used with block_time to calculate the absence timeout:
+    /// block_time * max_missed_blocks.
     /// Defaults to a chain-appropriate value.
     #[clap(long)]
     max_missed_blocks: Option<u64>,
@@ -106,9 +108,8 @@ struct CliArgs {
     #[clap(long)]
     disable_compression: bool,
 
-    /// If set, enables receiving partial block updates (flashblocks).
-    /// This allows the client to receive incremental updates within a block, allowing for
-    /// lower latency.
+    /// If set, enables receiving partial block updates on chains that have them.
+    /// The client then receives incremental updates within a block, for lower latency.
     #[clap(long)]
     partial_blocks: bool,
 
@@ -235,7 +236,7 @@ async fn run(exchanges: Vec<(String, Option<String>)>, args: CliArgs) -> Result<
     };
 
     let chain = Chain::from_str(&args.chain)
-        .map_err(|_| format!("Unknown chain: {chain}", chain = args.chain))?;
+        .map_err(|e| format!("Unknown chain: {chain}: {e}", chain = args.chain))?;
 
     let mut builder = TychoStreamBuilder::new(&args.tycho_url, chain)
         .auth_key(args.auth_key)
@@ -314,7 +315,7 @@ async fn run(exchanges: Vec<(String, Option<String>)>, args: CliArgs) -> Result<
 
     Err(format!(
         "{failed_task} task terminated: {}",
-        shutdown_reason.unwrap_or("unknown reason".to_string())
+        shutdown_reason.unwrap_or_else(|| "unknown reason".to_string())
     ))
 }
 

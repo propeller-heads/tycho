@@ -4,10 +4,7 @@ use std::{
 };
 
 use alloy::{
-    primitives::{
-        map::{AddressHashMap, B256HashMap},
-        Address, B256, U256,
-    },
+    primitives::{map::AddressHashMap, Address, U256},
     rpc::types::{state::AccountOverride, Block},
     sol_types::SolValue,
 };
@@ -24,7 +21,7 @@ use tycho_simulation::evm::protocol::u256_num::u256_to_biguint;
 use crate::{
     execution::{
         encoding::{detect_token_slots, setup_router_overwrites},
-        execution_simulator::ExecutionSimulator,
+        execution_simulator::{ExecutionSimulator, SimulationBase},
         models::{
             RouterOverwritesData, SimulationInput, SimulationResult, TychoExecutionInput,
             TychoExecutionResult,
@@ -46,38 +43,109 @@ const MAX_CALLS_PER_BATCH: usize = 30;
 /// Keeps the per-block throughput of a single batch without flooding the RPC.
 const MAX_CONCURRENT_BATCHES: usize = 4;
 
-/// Simulates every encoded swap in `execution_info` against `block` via `debug_traceCall` and
-/// returns one result per simulation id.
+/// Simulates every encoded swap in `execution_info` on the state after `block`, in `block`'s own
+/// context, via `debug_traceCall`, and returns one result per simulation id. A pending block, whose
+/// hash is zero, simulates on the pending state instead.
 ///
 /// `router_overwrites_data` decides which contracts are simulated as deployed and which are
 /// overwritten — see [`RouterOverwritesData`]; its default simulates everything as deployed.
 ///
-/// `oracle_overwrites` are storage slots applied to every simulation, merged per account after
-/// the balance, allowance and protocol overwrites.
+/// The balance, allowance, router and FermiSwap/BopAMM overwrites apply first; an Angstrom hook's
+/// overwrites come after them and replace that account's entry whole. Each input's own
+/// [`account_overwrites`](TychoExecutionInput::account_overwrites) are merged in last, to that
+/// simulation only. An empty `execution_info` returns no results.
 ///
 /// # Errors
-/// Per-simulation failures are reported as `TychoExecutionResult::Failed`/`Revert`. An `Err`
-/// signals that the whole batch could not be simulated, and carries the state overwrites and
-/// metadata of the batch when they were already built, for Tenderly link generation.
+/// Per-simulation failures are reported as `TychoExecutionResult::Failed`/`Revert`; an input whose
+/// `account_overwrites` set an unsupported field is `Failed` without being simulated. An `Err`
+/// signals that the whole batch could not be simulated; its overwrites and metadata are always
+/// `None`.
 pub async fn simulate_swap_transaction(
     rpc_tools: &RPCTools,
     execution_info: HashMap<String, TychoExecutionInput>,
     block: &Block,
     router_overwrites_data: RouterOverwritesData,
-    oracle_overwrites: Option<AddressHashMap<B256HashMap<B256>>>,
-) -> Result<
+) -> SwapSimulationResult {
+    simulate_swap_transaction_on(
+        rpc_tools,
+        execution_info,
+        block,
+        router_overwrites_data,
+        SimulationBase::AfterBlock,
+    )
+    .await
+}
+
+/// [`simulate_swap_transaction`], but on the state `block` was built on — its parent's — with
+/// `block`'s number and timestamp: the call a client makes before `block` exists, such as one
+/// simulating a quote for the block a builder is building. The FermiSwap and BopAMM registry lanes
+/// are read from the parent's state too. A pending block, whose hash is zero, simulates on the
+/// pending state as [`simulate_swap_transaction`] does.
+pub async fn simulate_swap_transaction_before_block(
+    rpc_tools: &RPCTools,
+    execution_info: HashMap<String, TychoExecutionInput>,
+    block: &Block,
+    router_overwrites_data: RouterOverwritesData,
+) -> SwapSimulationResult {
+    simulate_swap_transaction_on(
+        rpc_tools,
+        execution_info,
+        block,
+        router_overwrites_data,
+        SimulationBase::BeforeBlock,
+    )
+    .await
+}
+
+/// [`simulate_swap_transaction`], but in the context of the block after `block`: the next number,
+/// and a timestamp `block_time_secs` later. A swap quoted on `block`'s state executes there at the
+/// earliest, and the tycho-simulation decoder prices states that implement
+/// `ProtocolSim::apply_block` for that block, so their time-dependent quotes are compared against
+/// the execution they predict. A pending block, whose hash is zero, simulates on the pending state
+/// as [`simulate_swap_transaction`] does.
+pub async fn simulate_swap_transaction_next_block(
+    rpc_tools: &RPCTools,
+    execution_info: HashMap<String, TychoExecutionInput>,
+    block: &Block,
+    router_overwrites_data: RouterOverwritesData,
+    block_time_secs: u64,
+) -> SwapSimulationResult {
+    simulate_swap_transaction_on(
+        rpc_tools,
+        execution_info,
+        block,
+        router_overwrites_data,
+        SimulationBase::NextBlock { block_time_secs },
+    )
+    .await
+}
+
+/// What [`simulate_swap_transaction`] returns: one result per simulation id, or the error that
+/// failed the whole batch. The error's overwrites and metadata are slots for a Tenderly link;
+/// every path that returns an error leaves them `None`.
+pub type SwapSimulationResult = Result<
     HashMap<String, TychoExecutionResult>,
     (miette::Error, Option<AddressHashMap<AccountOverride>>, Option<tenderly::OverwriteMetadata>),
-> {
+>;
+
+async fn simulate_swap_transaction_on(
+    rpc_tools: &RPCTools,
+    execution_info: HashMap<String, TychoExecutionInput>,
+    block: &Block,
+    router_overwrites_data: RouterOverwritesData,
+    base: SimulationBase,
+) -> SwapSimulationResult {
     let mut inputs: HashMap<String, SimulationInput> = HashMap::new();
     let mut tycho_execution_results: HashMap<String, TychoExecutionResult> = HashMap::new();
 
     // Get to_address from the first transaction (same for all transactions - tycho router)
-    let to_address = execution_info
+    let Some(to_address) = execution_info
         .values()
         .next()
         .map(|info| info.transaction.to().clone())
-        .expect("To address must be set");
+    else {
+        return Ok(HashMap::new());
+    };
 
     // Gather all unique token addresses for batch slot detection
     let token_addresses: Vec<_> = execution_info
@@ -100,9 +168,14 @@ pub async fn simulate_swap_transaction(
         None
     } else {
         Some(
-            encoding::setup_fermiswap_overwrites(rpc_tools, block, &fermiswap_pairs)
-                .await
-                .map_err(|e| (e, None, None))?,
+            encoding::setup_fermiswap_overwrites(
+                rpc_tools,
+                block,
+                base.state_block_id(block),
+                &fermiswap_pairs,
+            )
+            .await
+            .map_err(|e| (e, None, None))?,
         )
     };
 
@@ -112,9 +185,14 @@ pub async fn simulate_swap_transaction(
         None
     } else {
         Some(
-            encoding::setup_bopamm_overwrites(rpc_tools, block, &bopamm_asset_ids)
-                .await
-                .map_err(|e| (e, None, None))?,
+            encoding::setup_bopamm_overwrites(
+                rpc_tools,
+                block,
+                base.state_block_id(block),
+                &bopamm_asset_ids,
+            )
+            .await
+            .map_err(|e| (e, None, None))?,
         )
     };
 
@@ -134,11 +212,11 @@ pub async fn simulate_swap_transaction(
 
         let token_in = info.solution.token_in();
         let sells_native = token_in == &Bytes::zero(20);
-        let (mut state_overwrites, metadata) = match token_slots.get(token_in) {
-            None if sells_native => (
-                encoding::setup_native_user_overwrites(info.solution.amount_in()),
-                tenderly::OverwriteMetadata::new(),
-            ),
+        let overwrites = match token_slots.get(token_in) {
+            None if sells_native => {
+                encoding::setup_native_user_overwrites(info.solution.amount_in())
+                    .map(|overwrites| (overwrites, tenderly::OverwriteMetadata::new()))
+            }
             Some(slots) => encoding::setup_user_overwrites(
                 &to_address,
                 token_in,
@@ -155,18 +233,20 @@ pub async fn simulate_swap_transaction(
                 continue;
             }
         };
-        state_overwrites.extend(router_overwrites.clone());
-        if let Some(ref fermiswap_overwrites) = fermiswap_overwrites {
-            state_overwrites.extend(fermiswap_overwrites.clone());
-        }
-        if let Some(ref bopamm_overwrites) = bopamm_overwrites {
-            state_overwrites.extend(bopamm_overwrites.clone());
-        }
-        if let Some(ref oracle_overwrites) = oracle_overwrites {
-            merge_storage_overwrites(&mut state_overwrites, oracle_overwrites);
-        }
-
+        let (user_overwrites, metadata) = match overwrites {
+            Ok(overwrites) => overwrites,
+            Err(e) => {
+                tycho_execution_results.insert(
+                    simulation_id.clone(),
+                    TychoExecutionResult::Failed {
+                        error_msg: format!("Failed to override the user's balances: {e}"),
+                    },
+                );
+                continue;
+            }
+        };
         // Add protocol-specific overwrites for Angstrom hooks
+        let mut angstrom_overwrites = None;
         if let Some(first_swap) = info.solution.swaps().first() {
             if let Some(hook_identifier) = first_swap
                 .component()
@@ -180,15 +260,33 @@ pub async fn simulate_swap_transaction(
                                 .map_err(|e| {
                                     (miette!("Invalid Angstrom address: {e}"), None, None)
                                 })?;
-                        let angstrom_overwrites = encoding::setup_angstrom_overwrites(
+                        angstrom_overwrites = Some(encoding::setup_angstrom_overwrites(
                             angstrom_address,
                             block.header.number,
-                        );
-                        state_overwrites.extend(angstrom_overwrites);
+                        ));
                     }
                 }
             }
         }
+        let state_overwrites = match state_overwrites(
+            user_overwrites,
+            [
+                Some(&router_overwrites),
+                fermiswap_overwrites.as_ref(),
+                bopamm_overwrites.as_ref(),
+                angstrom_overwrites.as_ref(),
+            ]
+            .into_iter()
+            .flatten(),
+            info.account_overwrites.as_ref(),
+        ) {
+            Ok(state_overwrites) => state_overwrites,
+            Err(error_msg) => {
+                tycho_execution_results
+                    .insert(simulation_id.clone(), TychoExecutionResult::Failed { error_msg });
+                continue;
+            }
+        };
 
         inputs.insert(
             simulation_id.clone(),
@@ -205,7 +303,7 @@ pub async fn simulate_swap_transaction(
         return Ok(tycho_execution_results);
     }
 
-    let execution_results = simulate_in_batches(&rpc_tools.rpc_url, &inputs, block)
+    let execution_results = simulate_in_batches(&rpc_tools.rpc_url, &inputs, block, base)
         .await
         .map_err(|e| (e, None, None))?;
 
@@ -253,6 +351,10 @@ pub async fn simulate_swap_transaction(
                     TychoExecutionResult::Revert { reason, state_overwrites, overwrite_metadata },
                 );
             }
+            SimulationResult::Failed { error_msg } => {
+                tycho_execution_results
+                    .insert(simulation_id, TychoExecutionResult::Failed { error_msg });
+            }
         }
     }
 
@@ -270,13 +372,14 @@ async fn simulate_in_batches(
     rpc_url: &str,
     inputs: &HashMap<String, SimulationInput>,
     block: &Block,
+    base: SimulationBase,
 ) -> miette::Result<HashMap<String, SimulationResult>> {
     let batches = split_into_batches(inputs, MAX_CALLS_PER_BATCH);
     let n_batches = batches.len();
 
     let mut pending = stream::iter(batches.into_iter().enumerate())
         .map(|(index, batch)| async move {
-            (index, simulate_batch_with_retry(rpc_url, batch, block).await)
+            (index, simulate_batch_with_retry(rpc_url, batch, block, base).await)
         })
         .buffer_unordered(MAX_CONCURRENT_BATCHES);
 
@@ -299,6 +402,7 @@ async fn simulate_batch_with_retry(
     rpc_url: &str,
     inputs: HashMap<String, SimulationInput>,
     block: &Block,
+    base: SimulationBase,
 ) -> Result<HashMap<String, SimulationResult>, String> {
     let retry_strategy = ExponentialFactorBackoff::from_millis(1000, 2.)
         .max_delay_millis(5000)
@@ -310,7 +414,7 @@ async fn simulate_batch_with_retry(
         let inputs = inputs.clone();
         async move {
             simulator
-                .batch_simulate_with_trace(inputs, block)
+                .batch_simulate_with_trace(inputs, block, base)
                 .await
                 .map_err(|e| RetryError::transient(e.to_string()))
         }
@@ -336,23 +440,75 @@ fn split_into_batches(
     batches
 }
 
-/// Adds `storage` to one simulation's overwrites, slot by slot.
-fn merge_storage_overwrites(
-    overwrites: &mut AddressHashMap<AccountOverride>,
-    storage: &AddressHashMap<B256HashMap<B256>>,
-) {
-    for (address, slots) in storage {
-        overwrites
-            .entry(*address)
-            .or_default()
-            .state_diff
-            .get_or_insert_with(Default::default)
-            .extend(
-                slots
-                    .iter()
-                    .map(|(slot, value)| (*slot, *value)),
-            );
+/// One simulation's state overwrites: `user`'s, then each map of `earlier` in order, each replacing
+/// the accounts set before it, then the simulation's own `accounts`, merged in last as
+/// [`merge_account_overwrites`] does.
+///
+/// # Errors
+/// The message of [`merge_account_overwrites`]'s error.
+fn state_overwrites<'a>(
+    user: AddressHashMap<AccountOverride>,
+    earlier: impl IntoIterator<Item = &'a AddressHashMap<AccountOverride>>,
+    accounts: Option<&AddressHashMap<AccountOverride>>,
+) -> Result<AddressHashMap<AccountOverride>, String> {
+    let mut overwrites = user;
+    for earlier_overwrites in earlier {
+        overwrites.extend(earlier_overwrites.clone());
     }
+    if let Some(accounts) = accounts {
+        merge_account_overwrites(&mut overwrites, accounts)?;
+    }
+    Ok(overwrites)
+}
+
+/// Merges `accounts` into one simulation's overwrites by the rules of
+/// [`TychoExecutionInput::account_overwrites`].
+///
+/// # Errors
+/// A message naming the account, when an account sets `code`, `state` or `move_precompile_to`:
+/// pAMM simulation overrides set none of them, and merging them needs rules this function does not
+/// have. `overwrites` is left unchanged then.
+fn merge_account_overwrites(
+    overwrites: &mut AddressHashMap<AccountOverride>,
+    accounts: &AddressHashMap<AccountOverride>,
+) -> Result<(), String> {
+    for (address, account) in accounts {
+        let AccountOverride { code, state, move_precompile_to, .. } = account;
+        if code.is_some() || state.is_some() || move_precompile_to.is_some() {
+            return Err(format!(
+                "Account overwrite of {address} sets code, state or move_precompile_to, which are \
+                 not supported"
+            ));
+        }
+    }
+    for (address, account) in accounts {
+        let AccountOverride {
+            balance,
+            nonce,
+            state_diff,
+            code: _,
+            state: _,
+            move_precompile_to: _,
+        } = account;
+        let merged = overwrites.entry(*address).or_default();
+        if balance.is_some() {
+            merged.balance = *balance;
+        }
+        if nonce.is_some() {
+            merged.nonce = *nonce;
+        }
+        if let Some(state_diff) = state_diff {
+            merged
+                .state_diff
+                .get_or_insert_with(Default::default)
+                .extend(
+                    state_diff
+                        .iter()
+                        .map(|(slot, value)| (*slot, *value)),
+                );
+        }
+    }
+    Ok(())
 }
 
 fn collect_fermiswap_pairs(
@@ -416,10 +572,14 @@ fn collect_bopamm_asset_ids(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
     use alloy::{
-        primitives::{address, b256},
-        rpc::types::TransactionRequest,
+        eips::BlockNumberOrTag,
+        primitives::{address, b256, B256},
+        rpc::types::{BlockId, BlockOverrides, TransactionRequest},
     };
+    use alloy_rpc_types_trace::geth::GethDebugTracingCallOptions;
     use mockito::{Mock, Request, ServerGuard};
     use serde_json::{json, Value};
 
@@ -431,15 +591,71 @@ mod tests {
         b256!("0000000000000000000000000000000000000000000000000000000000000002");
     const VALUE: B256 = b256!("00000000000000000000000000000000000000000000000000000000000000ff");
 
+    /// A simulation's own account replaces the balance and nonce set before it, and adds its
+    /// slots to the ones set before it.
     #[test]
-    fn an_account_with_another_slot_overwritten() {
-        let mut overwrites = AddressHashMap::default();
-        overwrites
-            .insert(REGISTRY, AccountOverride::default().with_state_diff(vec![(LANE, VALUE)]));
-        let storage =
-            AddressHashMap::from_iter([(REGISTRY, B256HashMap::from_iter([(OTHER_LANE, VALUE)]))]);
+    fn an_input_account_replaces_the_balance_and_nonce_and_adds_its_slots() {
+        let mut overwrites = AddressHashMap::from_iter([(
+            REGISTRY,
+            AccountOverride::default()
+                .with_balance(U256::from(1))
+                .with_nonce(1)
+                .with_state_diff(vec![(LANE, VALUE)]),
+        )]);
+        let accounts = AddressHashMap::from_iter([(
+            REGISTRY,
+            AccountOverride::default()
+                .with_balance(U256::from(2))
+                .with_nonce(2)
+                .with_state_diff(vec![(OTHER_LANE, VALUE)]),
+        )]);
 
-        merge_storage_overwrites(&mut overwrites, &storage);
+        merge_account_overwrites(&mut overwrites, &accounts).expect("only supported fields");
+
+        let merged = &overwrites[&REGISTRY];
+        assert_eq!((merged.balance, merged.nonce), (Some(U256::from(2)), Some(2)));
+        let state_diff = merged
+            .state_diff
+            .as_ref()
+            .expect("state diff is set");
+        assert_eq!(state_diff.get(&LANE), Some(&VALUE));
+        assert_eq!(state_diff.get(&OTHER_LANE), Some(&VALUE));
+    }
+
+    /// A simulation's own account that sets only storage keeps the balance set before it.
+    #[test]
+    fn an_input_account_without_a_balance_keeps_the_balance_set_before() {
+        let mut overwrites = AddressHashMap::from_iter([(
+            REGISTRY,
+            AccountOverride::default().with_balance(U256::from(1)),
+        )]);
+        let accounts = AddressHashMap::from_iter([(
+            REGISTRY,
+            AccountOverride::default().with_state_diff(vec![(LANE, VALUE)]),
+        )]);
+
+        merge_account_overwrites(&mut overwrites, &accounts).expect("only supported fields");
+
+        assert_eq!(overwrites[&REGISTRY].balance, Some(U256::from(1)));
+    }
+
+    /// A simulation's own account is applied after the registry lanes read from the chain, so its
+    /// slot wins where both set one, and the registry's other slots stay.
+    #[test]
+    fn an_input_account_overrides_the_registry_lanes() {
+        let user = AddressHashMap::default();
+        let registry = AddressHashMap::from_iter([(
+            REGISTRY,
+            AccountOverride::default()
+                .with_state_diff(vec![(LANE, B256::ZERO), (OTHER_LANE, VALUE)]),
+        )]);
+        let accounts = AddressHashMap::from_iter([(
+            REGISTRY,
+            AccountOverride::default().with_state_diff(vec![(LANE, VALUE)]),
+        )]);
+
+        let overwrites =
+            state_overwrites(user, [&registry], Some(&accounts)).expect("only supported fields");
 
         let state_diff = overwrites[&REGISTRY]
             .state_diff
@@ -449,22 +665,26 @@ mod tests {
         assert_eq!(state_diff.get(&OTHER_LANE), Some(&VALUE));
     }
 
+    /// A simulation's own account that sets code is refused, and the overwrites set before it
+    /// stay as they were.
     #[test]
-    fn an_account_with_no_overwrites() {
-        let mut overwrites = AddressHashMap::default();
-        let storage =
-            AddressHashMap::from_iter([(REGISTRY, B256HashMap::from_iter([(LANE, VALUE)]))]);
+    fn an_input_account_with_code_is_refused() {
+        let before = AccountOverride::default().with_balance(U256::from(1));
+        let mut overwrites = AddressHashMap::from_iter([(REGISTRY, before.clone())]);
+        let accounts = AddressHashMap::from_iter([(
+            REGISTRY,
+            AccountOverride::default()
+                .with_balance(U256::from(2))
+                .with_code(vec![0x60, 0x01]),
+        )]);
 
-        merge_storage_overwrites(&mut overwrites, &storage);
+        let error = merge_account_overwrites(&mut overwrites, &accounts)
+            .expect_err("code is not supported");
 
-        assert_eq!(
-            overwrites[&REGISTRY]
-                .state_diff
-                .as_ref()
-                .and_then(|slots| slots.get(&LANE)),
-            Some(&VALUE)
-        );
+        assert!(error.contains(&REGISTRY.to_string()), "error names the account: {error}");
+        assert_eq!(overwrites[&REGISTRY], before);
     }
+
     fn simulation_inputs(n: usize) -> HashMap<String, SimulationInput> {
         (0..n)
             .map(|i| {
@@ -478,24 +698,24 @@ mod tests {
             .collect()
     }
 
-    fn batch_len(request: &Request) -> usize {
-        let body: Value = serde_json::from_slice(
+    fn request_json(request: &Request) -> Value {
+        serde_json::from_slice(
             request
                 .body()
                 .expect("request has a body"),
         )
-        .expect("request body is JSON");
-        body.as_array().map_or(1, Vec::len)
+        .expect("request body is JSON")
+    }
+
+    fn batch_len(request: &Request) -> usize {
+        request_json(request)
+            .as_array()
+            .map_or(1, Vec::len)
     }
 
     /// Answers every call of a JSON-RPC batch with a successful call trace returning `1`.
     fn successful_traces(request: &Request) -> Vec<u8> {
-        let body: Value = serde_json::from_slice(
-            request
-                .body()
-                .expect("request has a body"),
-        )
-        .expect("request body is JSON");
+        let body = request_json(request);
         let calls = body
             .as_array()
             .expect("request is a JSON-RPC batch");
@@ -582,9 +802,14 @@ mod tests {
         let (rejected, answered) = rpc_rejecting_batches_over(&mut server, 30).await;
         let inputs = simulation_inputs(70);
 
-        let results = simulate_in_batches(&server.url(), &inputs, &Block::default())
-            .await
-            .expect("every batch fits the RPC limit");
+        let results = simulate_in_batches(
+            &server.url(),
+            &inputs,
+            &Block::default(),
+            SimulationBase::AfterBlock,
+        )
+        .await
+        .expect("every batch fits the RPC limit");
 
         assert_eq!(results.len(), inputs.len());
         for simulation_id in inputs.keys() {
@@ -608,13 +833,123 @@ mod tests {
         let mut server = mockito::Server::new_async().await;
         let (_rejected, _answered) = rpc_rejecting_batches_over(&mut server, 0).await;
 
-        let error = simulate_in_batches(&server.url(), &simulation_inputs(5), &Block::default())
-            .await
-            .expect_err("the RPC rejects every batch");
+        let error = simulate_in_batches(
+            &server.url(),
+            &simulation_inputs(5),
+            &Block::default(),
+            SimulationBase::AfterBlock,
+        )
+        .await
+        .expect_err("the RPC rejects every batch");
 
         assert!(
             format!("{error:?}").contains("Failed to simulate batch 1 of 1 after retries"),
             "unexpected error: {error:?}"
         );
+    }
+
+    const PARENT_HASH: B256 =
+        b256!("00000000000000000000000000000000000000000000000000000000000000bb");
+    const NUMBER: u64 = 26_201_954;
+    const TIMESTAMP: u64 = 1_792_115_927;
+
+    /// A block numbered [`NUMBER`] at [`TIMESTAMP`], built on [`PARENT_HASH`]: mined when it has a
+    /// hash, pending when its hash is zero, as for a flashblock.
+    fn block(mined: bool) -> Block {
+        let mut block: Block = Block::default();
+        if mined {
+            block.header.hash =
+                b256!("00000000000000000000000000000000000000000000000000000000000000aa");
+        }
+        block.header.parent_hash = PARENT_HASH;
+        block.header.number = NUMBER;
+        block.header.timestamp = TIMESTAMP;
+        block
+    }
+
+    /// The block's number and timestamp, the overrides of a simulation before a mined block.
+    fn number_and_time() -> BlockOverrides {
+        BlockOverrides {
+            number: Some(U256::from(NUMBER)),
+            time: Some(TIMESTAMP),
+            ..Default::default()
+        }
+    }
+
+    /// Simulates one input for `block(mined)` on `base` against a mock RPC, and returns the block
+    /// id and the block overrides the `debug_traceCall` request carried.
+    async fn traced_call(base: SimulationBase, mined: bool) -> (BlockId, Option<BlockOverrides>) {
+        let mut server = mockito::Server::new_async().await;
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let recorded = requests.clone();
+        let _answered = server
+            .mock("POST", "/")
+            .with_header("content-type", "application/json")
+            .with_body_from_request(move |request| {
+                recorded
+                    .lock()
+                    .expect("the lock is not poisoned")
+                    .push(request_json(request));
+                successful_traces(request)
+            })
+            .create_async()
+            .await;
+
+        simulate_in_batches(&server.url(), &simulation_inputs(1), &block(mined), base)
+            .await
+            .expect("the batch simulates");
+
+        let requests = requests
+            .lock()
+            .expect("the lock is not poisoned");
+        let params = &requests[0][0]["params"];
+        let block_id: BlockId = serde_json::from_value(params[1].clone()).expect("a block id");
+        let options: GethDebugTracingCallOptions =
+            serde_json::from_value(params[2].clone()).expect("tracing call options");
+        (block_id, options.block_overrides)
+    }
+
+    /// After a mined block, a simulation reads that block's state as it is.
+    #[tokio::test]
+    async fn after_a_mined_block_the_simulation_reads_its_state() {
+        let call = traced_call(SimulationBase::AfterBlock, true).await;
+
+        assert_eq!(call, (BlockId::from(NUMBER), None));
+    }
+
+    /// Before a mined block, a simulation reads the parent's state, named by its hash, with the
+    /// block's number and timestamp.
+    #[tokio::test]
+    async fn before_a_mined_block_the_simulation_reads_the_parent_in_its_context() {
+        let call = traced_call(SimulationBase::BeforeBlock, true).await;
+
+        assert_eq!(call, (BlockId::from(PARENT_HASH), Some(number_and_time())));
+    }
+
+    /// In the block after a mined block, a simulation reads the mined block's state with the next
+    /// number and a timestamp one block time later.
+    #[tokio::test]
+    async fn in_the_next_block_the_simulation_reads_the_state_one_block_time_later() {
+        let call = traced_call(SimulationBase::NextBlock { block_time_secs: 2 }, true).await;
+
+        let next_block = BlockOverrides {
+            number: Some(U256::from(NUMBER + 1)),
+            time: Some(TIMESTAMP + 2),
+            ..Default::default()
+        };
+        assert_eq!(call, (BlockId::from(NUMBER), Some(next_block)));
+    }
+
+    /// A pending block reads the pending state, with no block overrides, whatever the base.
+    #[tokio::test]
+    async fn a_pending_block_reads_the_pending_state_whatever_the_base() {
+        let after = traced_call(SimulationBase::AfterBlock, false).await;
+        let before = traced_call(SimulationBase::BeforeBlock, false).await;
+        let next = traced_call(SimulationBase::NextBlock { block_time_secs: 2 }, false).await;
+
+        let pending = (BlockId::from(BlockNumberOrTag::Pending), None);
+        assert_eq!(after, pending);
+        assert_eq!(before, pending);
+        assert_eq!(next, pending);
     }
 }

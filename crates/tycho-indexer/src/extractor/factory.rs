@@ -1,17 +1,23 @@
-use std::{collections::HashMap, path::Path, sync::Arc};
+use std::{
+    collections::HashMap,
+    path::Path,
+    sync::{Arc, RwLock},
+};
 
 use anyhow::{format_err, Context};
 use aws_config::meta::region::RegionProviderChain;
 use aws_sdk_s3::Client;
+use chrono::Duration;
 use prost::Message;
 use serde::Deserialize;
-use tokio::{
-    runtime::Handle,
-    sync::{oneshot, Mutex},
-};
+use tokio::{runtime::Handle, sync::oneshot};
 use tracing::info;
 use tycho_common::{
-    models::{Address, Chain, ExtractorIdentity, FinancialType, ImplementationType, ProtocolType},
+    models::{
+        blockchain::Block, Address, Chain, ExtractorIdentity, FinancialType, ImplementationType,
+        ProtocolType,
+    },
+    storage::{BlockIdentifier, ChainGateway, StorageError},
     Bytes,
 };
 use tycho_ethereum::{
@@ -29,10 +35,12 @@ use crate::{
         dynamic_contract_indexer::{
             dci::DynamicContractIndexer, hooks::hooks_dci_builder::UniswapV4HookDCIBuilder,
         },
+        pause::PauseRegistry,
         post_processors::POST_PROCESSOR_REGISTRY,
         protocol_cache::ProtocolMemoryCache,
-        protocol_extractor::{ExtractorPgGateway, ProtocolExtractor},
-        runner::{compute_start_block, DCIPlugin, ExtractorRunner, SubscriptionsMap},
+        protocol_extractor::{ExtractorPgGateway, ProtocolExtractor, ResumeFrom},
+        runner::{compute_start_block, DCIPlugin, ExtractorRunner, RunnerState},
+        writer_status::WriterStatus,
         ExtractionError, Extractor,
     },
     pb::sf::substreams::v1::Package,
@@ -56,6 +64,7 @@ impl ProtocolTypeConfig {
 pub enum DCIType {
     /// RPC DCI plugin — uses the RPC endpoint to fetch account data.
     #[serde(rename = "rpc")]
+    #[expect(clippy::upper_case_acronyms, reason = "public API; renaming is a breaking change")]
     RPC,
     /// UniswapV4Hooks DCI plugin — wraps RPC DCI and generates hook entry points for tracing.
     UniswapV4Hooks { pool_manager_address: String },
@@ -63,16 +72,16 @@ pub enum DCIType {
 
 #[derive(Debug, Deserialize, Clone, Default)]
 pub struct ExtractorConfig {
-    name: String,
+    pub name: String,
     #[serde(deserialize_with = "deserialize_chain")]
-    chain: Chain,
-    implementation_type: ImplementationType,
-    sync_batch_size: usize,
-    start_block: i64,
-    stop_block: Option<i64>,
-    protocol_types: Vec<ProtocolTypeConfig>,
-    spkg: String,
-    module_name: String,
+    pub chain: Chain,
+    pub implementation_type: ImplementationType,
+    pub sync_batch_size: usize,
+    pub start_block: i64,
+    pub stop_block: Option<i64>,
+    pub protocol_types: Vec<ProtocolTypeConfig>,
+    pub spkg: String,
+    pub module_name: String,
     #[serde(default)]
     pub initialized_accounts: Vec<Bytes>,
     #[serde(default)]
@@ -80,13 +89,16 @@ pub struct ExtractorConfig {
     #[serde(default)]
     pub dci_plugin: Option<DCIType>,
     #[serde(default)]
-    post_processor: Option<String>,
+    pub post_processor: Option<String>,
     #[serde(default)]
-    pub(super) max_restarts: Option<u32>,
+    pub max_restarts: Option<u32>,
 }
 
 impl ExtractorConfig {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "constructor takes one argument per field of the extractor YAML config"
+    )]
     pub fn new(
         name: String,
         chain: Chain,
@@ -160,6 +172,7 @@ where
 /// - `cached_gw`: each `build_runner` call creates a fresh instance via `new_instance()` (fresh
 ///   `open_tx` and LRU cache; shared write channel to `DBCacheWriteExecutor`).
 /// - `token_pre_processor`, `rpc_client`: stateless RPC wrappers.
+/// - `pause_registry`: one per process, shared by every extractor.
 pub struct ExtractorFactory {
     pub(super) config: ExtractorConfig,
     endpoint_url: String,
@@ -170,10 +183,15 @@ pub struct ExtractorFactory {
     token_pre_processor: EthereumTokenPreProcessor,
     rpc_client: EthereumRpcClient,
     database_insert_batch_size: usize,
-    partial_blocks: bool,
+    pub(super) partial_blocks: bool,
     runtime_handle: Option<Handle>,
     protocol_cache: ProtocolMemoryCache,
     chain_state: ChainState,
+    writer_status: WriterStatus,
+    /// Where the next build resumes, taken by that build. A build without one reads its cursor
+    /// from the database.
+    next_resume: std::sync::Mutex<Option<ResumeFrom>>,
+    pause_registry: Arc<RwLock<PauseRegistry>>,
 }
 
 impl ExtractorFactory {
@@ -183,7 +201,10 @@ impl ExtractorFactory {
     /// must pass one shared, already populated instance to every factory on the chain instead
     /// of populating one per extractor. Both `chain_state` and the cache are reused across all
     /// subsequent restarts.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "wires every dependency of an extractor; the dependencies are distinct and owned by the caller"
+    )]
     pub async fn create(
         config: ExtractorConfig,
         endpoint_url: String,
@@ -197,6 +218,7 @@ impl ExtractorFactory {
         partial_blocks: bool,
         runtime_handle: Option<Handle>,
         protocol_cache: ProtocolMemoryCache,
+        pause_registry: Arc<RwLock<PauseRegistry>>,
     ) -> Result<Self, ExtractionError> {
         let block_number = rpc_client
             .get_block_number()
@@ -205,7 +227,7 @@ impl ExtractorFactory {
         let chain_state = ChainState::new(
             chrono::Local::now().naive_utc(),
             block_number,
-            chain.block_time_secs() as i64,
+            chain.block_time_secs(),
         );
 
         Ok(Self {
@@ -222,7 +244,41 @@ impl ExtractorFactory {
             runtime_handle,
             protocol_cache,
             chain_state,
+            writer_status: WriterStatus::leader(),
+            next_resume: std::sync::Mutex::new(None),
+            pause_registry,
         })
+    }
+
+    /// Makes the next extractor this factory builds resume from `resume` instead of the cursor
+    /// in the database. A build after it reads the database again, unless this is called again.
+    pub fn resume_next_build_from(&self, resume: ResumeFrom) {
+        *self
+            .next_resume
+            .lock()
+            .expect("next resume lock poisoned") = Some(resume);
+    }
+
+    /// Takes the resume point set with [`Self::resume_next_build_from`], or
+    /// [`ResumeFrom::Database`] without one.
+    fn take_next_resume(&self) -> ResumeFrom {
+        self.next_resume
+            .lock()
+            .expect("next resume lock poisoned")
+            .take()
+            .unwrap_or(ResumeFrom::Database)
+    }
+
+    /// Makes every extractor this factory builds commit or follow according to
+    /// `writer_status`. Without this call the extractors commit as the only writer.
+    pub fn with_writer_status(mut self, writer_status: WriterStatus) -> Self {
+        self.writer_status = writer_status;
+        self
+    }
+
+    /// Returns the writer status the extractors of this factory commit or follow by.
+    pub(super) fn writer_status(&self) -> &WriterStatus {
+        &self.writer_status
     }
 
     /// Builds a fresh, ready-to-run [`ExtractorRunner`].
@@ -230,9 +286,9 @@ impl ExtractorFactory {
     /// Creates a fresh gateway instance, constructs the DCI plugin if configured, and establishes
     /// the Substreams stream from the last committed block (or the config start block on first
     /// run). The protocol cache and chain state are reused from factory construction.
-    pub async fn build_runner(
+    pub(crate) async fn build_runner(
         &self,
-        subscriptions: Arc<Mutex<SubscriptionsMap>>,
+        runner_state: RunnerState,
         stop_rx: oneshot::Receiver<()>,
     ) -> Result<ExtractorRunner, ExtractionError> {
         let fresh_gw = self.cached_gw.new_instance();
@@ -280,17 +336,36 @@ impl ExtractorFactory {
             })
             .transpose()?;
 
+        // The protocol extractor reads its cursor before the DCI plugin loads its state, so
+        // the stream never starts above the block of that state.
+        let mut extractor =
+            ProtocolExtractor::<ExtractorPgGateway, EthereumTokenPreProcessor, DCIPlugin<_>>::new(
+                gw,
+                self.database_insert_batch_size,
+                &self.config.name,
+                self.config.chain,
+                self.chain_state,
+                self.config.name.clone(),
+                self.protocol_cache.clone(),
+                protocol_types,
+                self.token_pre_processor.clone(),
+                post_processor,
+                self.writer_status.clone(),
+                self.take_next_resume(),
+            )
+            .await?;
+
         // Optional DCI plugin.
         let dci_plugin = match self.config.dci_plugin.as_ref() {
             None => None,
             Some(DCIType::RPC) => {
-                let rpc_dci = Self::create_rpc_dci(
+                let mut rpc_dci = Self::create_rpc_dci(
                     &self.rpc_client,
                     self.config.chain,
                     self.config.name.clone(),
                     &fresh_gw,
-                )
-                .await?;
+                )?;
+                rpc_dci.initialize().await?;
                 Some(DCIPlugin::Standard(rpc_dci))
             }
             Some(DCIType::UniswapV4Hooks { pool_manager_address }) => {
@@ -303,8 +378,7 @@ impl ExtractorFactory {
                     self.config.chain,
                     self.config.name.clone(),
                     &fresh_gw,
-                )
-                .await?;
+                )?;
 
                 let mut hooks_dci = UniswapV4HookDCIBuilder::new(
                     base_dci,
@@ -323,23 +397,11 @@ impl ExtractorFactory {
             }
         };
 
-        // Build the protocol extractor.
-        let extractor = Arc::new(
-            ProtocolExtractor::<ExtractorPgGateway, EthereumTokenPreProcessor, DCIPlugin<_>>::new(
-                gw,
-                self.database_insert_batch_size,
-                &self.config.name,
-                self.config.chain,
-                self.chain_state,
-                self.config.name.clone(),
-                self.protocol_cache.clone(),
-                protocol_types,
-                self.token_pre_processor.clone(),
-                post_processor,
-                dci_plugin,
-            )
-            .await?,
-        );
+        if let Some(dci_plugin) = dci_plugin {
+            extractor = extractor.with_dci_plugin(dci_plugin);
+        }
+        extractor = extractor.with_pause_registry(self.pause_registry.clone());
+        let extractor = Arc::new(extractor);
 
         // Ensure the spkg file is present (download from S3 if needed).
         ensure_spkg(&self.config.spkg, self.s3_bucket.as_deref()).await?;
@@ -373,6 +435,28 @@ impl ExtractorFactory {
                 config_start_block = self.config.start_block,
                 "Fresh start: resuming from block after last committed"
             );
+        } else {
+            // A new extractor stamps its first block against the block before it, like the
+            // extractors that already processed that block.
+            let first_block = u64::try_from(start_block).map_err(|_negative| {
+                ExtractionError::Setup(format!("start block {start_block} must not be negative"))
+            })?;
+            let blocks =
+                earlier_blocks_in_second(&self.rpc_client, self.config.chain, first_block).await?;
+            let Some((first, earlier)) = blocks.split_last() else {
+                return Err(ExtractionError::Setup(format!("No block {first_block} on the node")));
+            };
+            check_stored_block(&fresh_gw, first).await?;
+            if let Some(before) = earlier.last() {
+                info!(
+                    start_block,
+                    reference_ts = %before.ts,
+                    "New extractor: stamps its first block after the block before it"
+                );
+                extractor
+                    .set_block_before_start(before.clone())
+                    .await;
+            }
         }
 
         let stream = SubstreamsStream::new(
@@ -381,7 +465,12 @@ impl ExtractorFactory {
             Some(spkg),
             self.config.module_name.clone(),
             start_block,
-            self.config.stop_block.unwrap_or(0) as u64,
+            u64::try_from(self.config.stop_block.unwrap_or(0)).map_err(|_overflow| {
+                ExtractionError::Setup(format!(
+                    "stop block {:?} must not be negative",
+                    self.config.stop_block
+                ))
+            })?,
             false, // final_block_only: not exposed in config, always false.
             extractor.get_id().to_string(),
             self.partial_blocks,
@@ -390,7 +479,7 @@ impl ExtractorFactory {
         Ok(ExtractorRunner::new(
             extractor,
             stream,
-            subscriptions,
+            runner_state,
             stop_rx,
             self.runtime_handle.clone(),
             self.partial_blocks,
@@ -402,7 +491,10 @@ impl ExtractorFactory {
     }
 
     /// Creates a RPC-based `DynamicContractIndexer` with account extractor and tracer configured.
-    async fn create_rpc_dci(
+    ///
+    /// The returned indexer is not initialized: the caller must call `initialize` on it, or on
+    /// the plugin that wraps it, before it processes a block.
+    fn create_rpc_dci(
         rpc_client: &EthereumRpcClient,
         chain: Chain,
         extractor_name: String,
@@ -436,16 +528,83 @@ impl ExtractorFactory {
         let tracer =
             EVMEntrypointService::new_with_config(&tracer_rpc_client, max_retries, retry_delay_ms);
 
-        let mut rpc_dci = DynamicContractIndexer::new(
+        let rpc_dci = DynamicContractIndexer::new(
             chain,
             extractor_name,
             cached_gw.clone(),
             account_extractor,
             tracer,
         );
-        rpc_dci.initialize().await?;
-
         Ok(rpc_dci)
+    }
+}
+
+/// Most blocks before a block that [`earlier_blocks_in_second`] reads in its second.
+const MAX_BLOCKS_PER_SECOND: usize = 1_000;
+
+/// Reads from the node the blocks of the second of block `number`, up to and including
+/// `number`, oldest first, with the timestamp every extractor stamps on them.
+///
+/// On a fast chain several blocks share one second. Each extractor stamps such a block one
+/// microsecond after the block before it, so the i-th block of a second gets the second plus
+/// i µs. The stamp depends only on the chain, never on what is stored.
+pub async fn earlier_blocks_in_second(
+    rpc: &EthereumRpcClient,
+    chain: Chain,
+    number: u64,
+) -> Result<Vec<Block>, ExtractionError> {
+    let read = |number| async move {
+        rpc.get_block(number, chain)
+            .await
+            .map_err(|err| ExtractionError::Setup(err.to_string()))
+    };
+    let last = read(number).await?;
+    let second = last.ts;
+
+    let mut blocks = vec![last];
+    for earlier in (0..number).rev() {
+        let block = read(earlier).await?;
+        if block.ts != second {
+            break;
+        }
+        if blocks.len() > MAX_BLOCKS_PER_SECOND {
+            return Err(ExtractionError::Setup(format!(
+                "More than {MAX_BLOCKS_PER_SECOND} blocks share the second of block {number}"
+            )));
+        }
+        blocks.push(block);
+    }
+    blocks.reverse();
+
+    let mut ts = second;
+    for block in &mut blocks {
+        block.ts = ts;
+        ts += Duration::microseconds(1);
+    }
+    Ok(blocks)
+}
+
+/// Fails when `block` is stored with another timestamp.
+///
+/// A new extractor and account initialisation stamp their first block from the node. Versions refer
+/// to their block by timestamp, so a stored row with another timestamp would make them refer to a
+/// timestamp that no stored block has. The blocks after the first one are stamped from it, so one
+/// check at start is enough.
+pub async fn check_stored_block(
+    gateway: &(impl ChainGateway + Sync),
+    block: &Block,
+) -> Result<(), ExtractionError> {
+    match gateway
+        .get_block(&BlockIdentifier::Hash(block.hash.clone()))
+        .await
+    {
+        Ok(stored) if stored.ts != block.ts => Err(ExtractionError::Setup(format!(
+            "Block {} ({}) is stored with timestamp {}, but the chain gives it {}: correct the \
+             stored timestamp",
+            block.number, block.hash, stored.ts, block.ts
+        ))),
+        Ok(_) | Err(StorageError::NotFound(..)) => Ok(()),
+        Err(err) => Err(ExtractionError::Storage(err)),
     }
 }
 
@@ -506,7 +665,161 @@ async fn download_file_from_s3(
 
 #[cfg(test)]
 mod tests {
+    use chrono::NaiveDateTime;
+
     use super::*;
+    use crate::testing::{
+        mock_node::{block_response, node},
+        MockGateway,
+    };
+
+    const SECOND: i64 = 1_700_000_000;
+
+    fn ts_at(second: i64, micros: i64) -> NaiveDateTime {
+        chrono::DateTime::from_timestamp(second, 0)
+            .expect("valid timestamp")
+            .naive_utc() +
+            Duration::microseconds(micros)
+    }
+
+    fn block(number: u64, ts: NaiveDateTime) -> Block {
+        Block::new(
+            number,
+            Chain::Ethereum,
+            Bytes::from(number).lpad(32, 0),
+            Bytes::from(number.saturating_sub(1)).lpad(32, 0),
+            ts,
+        )
+    }
+
+    // The node of `test_extractors_starting_at_different_blocks_stamp_the_same` in
+    // `protocol_extractor.rs`: there every extractor stamps block 8 at S and block 10 at S + 2 µs.
+    #[tokio::test]
+    async fn test_earlier_blocks_in_second_stops_at_earlier_second() {
+        let (_server, rpc) = node(&[(7, SECOND - 1), (8, SECOND), (9, SECOND), (10, SECOND)]).await;
+
+        let blocks = earlier_blocks_in_second(&rpc, Chain::Ethereum, 10)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            blocks,
+            vec![
+                block(8, ts_at(SECOND, 0)),
+                block(9, ts_at(SECOND, 1)),
+                block(10, ts_at(SECOND, 2))
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_earlier_blocks_in_second_with_block_before_in_earlier_second() {
+        let (_server, rpc) = node(&[(9, SECOND - 1), (10, SECOND)]).await;
+
+        let blocks = earlier_blocks_in_second(&rpc, Chain::Ethereum, 10)
+            .await
+            .unwrap();
+
+        assert_eq!(blocks, vec![block(10, ts_at(SECOND, 0))]);
+    }
+
+    #[tokio::test]
+    async fn test_earlier_blocks_in_second_down_to_block_zero() {
+        let (_server, rpc) = node(&[(0, SECOND), (1, SECOND), (2, SECOND)]).await;
+
+        let blocks = earlier_blocks_in_second(&rpc, Chain::Ethereum, 2)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            blocks,
+            vec![
+                block(0, ts_at(SECOND, 0)),
+                block(1, ts_at(SECOND, 1)),
+                block(2, ts_at(SECOND, 2))
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_earlier_blocks_in_second_of_block_zero() {
+        let (_server, rpc) = node(&[(0, SECOND)]).await;
+
+        let blocks = earlier_blocks_in_second(&rpc, Chain::Ethereum, 0)
+            .await
+            .unwrap();
+
+        assert_eq!(blocks, vec![block(0, ts_at(SECOND, 0))]);
+    }
+
+    #[tokio::test]
+    async fn test_earlier_blocks_in_second_with_too_many_blocks_fails() {
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("POST", "/")
+            .with_body(block_response(5_000, SECOND))
+            .create_async()
+            .await;
+        let rpc = EthereumRpcClient::new(&server.url()).unwrap();
+
+        let res = earlier_blocks_in_second(&rpc, Chain::Ethereum, 5_000).await;
+
+        assert!(matches!(res, Err(ExtractionError::Setup(_))));
+    }
+
+    #[tokio::test]
+    async fn test_earlier_blocks_in_second_node_error_fails() {
+        let (_server, rpc) = node(&[(10, SECOND)]).await;
+
+        let res = earlier_blocks_in_second(&rpc, Chain::Ethereum, 10).await;
+
+        assert!(matches!(res, Err(ExtractionError::Setup(_))));
+    }
+
+    /// A gateway whose `get_block` returns `stored`.
+    fn gateway(stored: Result<Block, StorageError>) -> MockGateway {
+        let mut gateway = MockGateway::new();
+        gateway
+            .expect_get_block()
+            .return_once(move |_| stored);
+        gateway
+    }
+
+    #[tokio::test]
+    async fn test_check_stored_block_not_stored() {
+        let gateway = gateway(Err(StorageError::NotFound("Block".into(), "10".into())));
+
+        let res = check_stored_block(&gateway, &block(10, ts_at(SECOND, 2))).await;
+
+        assert!(res.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_check_stored_block_with_same_timestamp() {
+        let gateway = gateway(Ok(block(10, ts_at(SECOND, 2))));
+
+        let res = check_stored_block(&gateway, &block(10, ts_at(SECOND, 2))).await;
+
+        assert!(res.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_check_stored_block_with_other_timestamp_fails() {
+        let gateway = gateway(Ok(block(10, ts_at(SECOND, 0))));
+
+        let res = check_stored_block(&gateway, &block(10, ts_at(SECOND, 2))).await;
+
+        assert!(matches!(res, Err(ExtractionError::Setup(_))));
+    }
+
+    #[tokio::test]
+    async fn test_check_stored_block_storage_error_fails() {
+        let gateway = gateway(Err(StorageError::Unexpected("connection lost".into())));
+
+        let res = check_stored_block(&gateway, &block(10, ts_at(SECOND, 2))).await;
+
+        assert!(matches!(res, Err(ExtractionError::Storage(_))));
+    }
 
     #[test]
     fn test_extractor_config_without_dci_plugin() {
@@ -594,7 +907,7 @@ dci_plugin:
             DCIType::UniswapV4Hooks { pool_manager_address } => {
                 assert_eq!(pool_manager_address, "0x000000000004444c5dc75cB358380D2e3dE08A90");
             }
-            _ => panic!("Expected UniswapV4Hooks DCI plugin but got RPC"),
+            DCIType::RPC => panic!("Expected UniswapV4Hooks DCI plugin but got RPC"),
         }
     }
 }

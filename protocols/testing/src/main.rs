@@ -1,6 +1,8 @@
 mod adapter_builder;
+mod balances;
 mod config;
 mod execution;
+mod report;
 mod rpc;
 mod state_registry;
 mod test_runner;
@@ -11,7 +13,7 @@ mod utils;
 use std::{fmt::Display, path::PathBuf};
 
 use clap::{Args, Parser, Subcommand};
-use dotenv::dotenv;
+use dotenvy::dotenv;
 use miette::{miette, IntoDiagnostic, WrapErr};
 use tracing_subscriber::EnvFilter;
 use tycho_simulation::tycho_common::models::Chain;
@@ -42,11 +44,17 @@ pub struct FullTestCommand {
     /// protocol's substreams configuration.
     #[arg(long)]
     initial_block: Option<u64>,
+
+    /// In strict mode, write the checks of every update with a failed check to this file, one line
+    /// of JSON per update
+    #[arg(long)]
+    report: Option<PathBuf>,
 }
 
 impl FullTestCommand {
     fn run(self) -> miette::Result<()> {
-        let test_type = TestType::Full(TestTypeFull { initial_block: self.initial_block });
+        let test_type =
+            TestType::Full(TestTypeFull { initial_block: self.initial_block, report: self.report });
         TestRunner::new(
             self.common_args
                 .into_config(test_type)?,
@@ -64,11 +72,16 @@ pub struct RangeTestCommand {
     /// If provided, only run the tests with a matching name
     #[arg(long)]
     match_test: Option<String>,
+
+    /// Write every check's outcome, per test, to this file as JSON
+    #[arg(long)]
+    report: Option<PathBuf>,
 }
 
 impl RangeTestCommand {
     fn run(self) -> miette::Result<()> {
-        let test_type = TestType::Range(TestTypeRange { match_test: self.match_test });
+        let test_type =
+            TestType::Range(TestTypeRange { match_test: self.match_test, report: self.report });
         TestRunner::new(
             self.common_args
                 .into_config(test_type)?,
@@ -116,9 +129,10 @@ struct CommonArgs {
     #[arg(long, default_value_t = false)]
     prebuilt_wasm: bool,
 
-    /// If false (default), clears the DB and re-syncs from start. If true:
-    ///   - for the ranged test, it skips indexing and uses the current state
-    ///   - for the full test, it starts syncing from the last block in the db
+    /// If false (default), clears the DB and re-syncs from start. If true, the DB is kept:
+    ///   - for the ranged test, indexing is skipped and the current state is used
+    ///   - for the full test, the indexer still runs from the start block; whether it resumes from
+    ///     what the DB holds is the indexer's behaviour
     #[arg(long, default_value_t = false)]
     reuse_last_sync: bool,
 }
@@ -175,20 +189,19 @@ struct Version {
 }
 
 impl Version {
-    fn from_env() -> miette::Result<Self> {
+    fn from_env() -> Self {
         let version = option_env!("CARGO_PKG_VERSION")
             .unwrap_or("unknown")
             .to_string();
         let hash = option_env!("GIT_HASH")
             .unwrap_or("unknown")
             .to_string();
-        Ok(Self { version, hash })
+        Self { version, hash }
     }
 
     fn clap_long() -> &'static str {
         Box::leak(
             Self::from_env()
-                .expect("Failed to get binary version")
                 .to_string()
                 .into_boxed_str(),
         )
@@ -202,10 +215,18 @@ impl Display for Version {
 }
 
 fn main() -> miette::Result<()> {
-    dotenv().ok();
+    match dotenv() {
+        Ok(_) => {}
+        Err(e) if e.not_found() => {}
+        Err(e) => return Err(miette::miette!("Failed to load .env file: {e}")),
+    }
 
+    // The checks protocol-testing runs from tycho-test log their failures under `tycho_test`, so
+    // the default shows both.
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("protocol_testing=info,tycho_test=info"));
     tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::from_default_env())
+        .with_env_filter(filter)
         .with_target(false)
         .init();
 

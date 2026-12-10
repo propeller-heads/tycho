@@ -5,8 +5,8 @@ use metrics::gauge;
 use tokio::{
     runtime::Handle,
     sync::{
-        mpsc::{self, error::SendError, Receiver, Sender},
-        oneshot, Mutex,
+        mpsc::{self, error::TrySendError, Receiver, Sender},
+        oneshot, watch, Mutex,
     },
     task::JoinHandle,
 };
@@ -21,12 +21,14 @@ use tycho_common::{
 };
 use tycho_ethereum::services::entrypoint_tracer::tracer::EVMEntrypointService;
 use tycho_storage::postgres::cache::CachedGateway;
+use uuid::Uuid;
 
 use crate::{
     extractor::{
         dynamic_contract_indexer::{
             dci::DynamicContractIndexer, hooks::hook_dci::UniswapV4HookDCI,
         },
+        pause::PartialPauseEvents,
         DeltaCommand, ExtractionError, Extractor, ExtractorExtension, ExtractorMsg,
     },
     pb::sf::substreams::rpc::v2::BlockScopedData,
@@ -34,7 +36,10 @@ use crate::{
 };
 
 /// Enum to handle both standard DCI and UniswapV4 Hook DCI
-#[allow(clippy::large_enum_variant)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one plugin is alive per extractor, so the size difference between variants is irrelevant"
+)]
 pub(crate) enum DCIPlugin<AE: AccountExtractor + Send + Sync> {
     Standard(DynamicContractIndexer<AE, EVMEntrypointService, CachedGateway>),
     UniswapV4Hooks(Box<UniswapV4HookDCI<AE, EVMEntrypointService, CachedGateway>>),
@@ -88,9 +93,40 @@ impl<AE: AccountExtractor + Send + Sync> ExtractorExtension for DCIPlugin<AE> {
     }
 }
 
+/// Buffer size of a client subscription channel. A client is removed once it is full, so the
+/// buffer absorbs a short pause: about a minute on BSC (about 2.2 blocks per second), but about
+/// 25 seconds on Base with partial blocks, where partials and full blocks share the channel.
+const CLIENT_SUBSCRIPTION_CHANNEL_SIZE: usize = 128;
+
 pub enum ControlMessage {
     Stop,
-    Subscribe(Sender<DeltaCommand>),
+    Subscribe { sender: Sender<DeltaCommand>, subscription_id: Uuid, user_identity: Option<String> },
+}
+
+/// Whether the supervisor of an extractor takes new subscribers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamState {
+    /// The supervisor takes new subscribers. It registers them as soon as it reads their request,
+    /// even while it builds or restarts the extractor.
+    Open,
+    /// The extractor's stream is not open on this process. The process follows a leader that
+    /// syncs the extractor's history, and opens the stream once the leader gets near the chain
+    /// head.
+    WaitingForLeader,
+}
+
+/// Why a subscription to an extractor failed.
+#[derive(Debug, thiserror::Error)]
+pub enum SubscribeError {
+    #[error("The extractor's control channel is closed")]
+    ControlChannelClosed,
+    #[error("The extractor's control channel stayed full for {0:?}")]
+    Timeout(std::time::Duration),
+    #[error(
+        "The extractor does not stream on this instance yet: the leader syncs its history. \
+         Subscribe again later or on another instance."
+    )]
+    NotStreaming,
 }
 
 /// A trait for a message sender that can be used to subscribe to messages.
@@ -98,18 +134,32 @@ pub enum ControlMessage {
 /// Extracted out of [`ExtractorHandle`] to allow for easier testing.
 #[async_trait]
 pub trait MessageSender: Send + Sync {
-    async fn subscribe(&self) -> Result<Receiver<DeltaCommand>, SendError<ControlMessage>>;
+    async fn subscribe(
+        &self,
+        subscription_id: Uuid,
+        user_identity: Option<String>,
+    ) -> Result<Receiver<DeltaCommand>, SubscribeError>;
+
+    /// Returns whether the extractor sends partial block messages.
+    fn partial_blocks(&self) -> bool;
 }
 
 #[derive(Clone)]
 pub struct ExtractorHandle {
     id: ExtractorIdentity,
     control_tx: Sender<ControlMessage>,
+    stream_state: watch::Receiver<StreamState>,
+    partial_blocks: bool,
 }
 
 impl ExtractorHandle {
-    pub fn new(id: ExtractorIdentity, control_tx: Sender<ControlMessage>) -> Self {
-        Self { id, control_tx }
+    pub fn new(
+        id: ExtractorIdentity,
+        control_tx: Sender<ControlMessage>,
+        stream_state: watch::Receiver<StreamState>,
+        partial_blocks: bool,
+    ) -> Self {
+        Self { id, control_tx, stream_state, partial_blocks }
     }
 
     pub fn get_id(&self) -> ExtractorIdentity {
@@ -123,41 +173,141 @@ impl ExtractorHandle {
             .await
             .map_err(|err| ExtractionError::Unknown(err.to_string()))
     }
+
+    /// Returns once the extractor's supervisor has ended, or at once if it has ended already.
+    pub async fn stopped(&self) {
+        self.control_tx.closed().await;
+    }
 }
 
 #[async_trait]
 impl MessageSender for ExtractorHandle {
+    /// Queues a subscription to the extractor and returns its receiver.
+    ///
+    /// Waits for room in the control channel, at most 5 seconds, but not for the supervisor to
+    /// read the request. The supervisor can be busy for a long time, for example while it builds
+    /// the extractor. A request that the supervisor reads after it starts to wait for the leader
+    /// is dropped, which closes the receiver.
+    ///
+    /// # Errors
+    /// Returns [`SubscribeError::NotStreaming`] while the supervisor waits for the leader,
+    /// [`SubscribeError::Timeout`] when the control channel stays full, and
+    /// [`SubscribeError::ControlChannelClosed`] when the supervisor has ended.
     #[instrument(skip(self))]
-    async fn subscribe(&self) -> Result<Receiver<DeltaCommand>, SendError<ControlMessage>> {
-        let (tx, rx) = mpsc::channel(16);
-        // Define a timeout duration
-        let timeout_duration = std::time::Duration::from_secs(5); // 5 seconds timeout
-
-        // Wrap the send operation with a timeout
-        let send_result = tokio::time::timeout(
-            timeout_duration,
+    async fn subscribe(
+        &self,
+        subscription_id: Uuid,
+        user_identity: Option<String>,
+    ) -> Result<Receiver<DeltaCommand>, SubscribeError> {
+        let stream_state = *self.stream_state.borrow();
+        match stream_state {
+            StreamState::Open => {}
+            StreamState::WaitingForLeader => return Err(SubscribeError::NotStreaming),
+        }
+        let timeout = std::time::Duration::from_secs(5);
+        let (sender, rx) = mpsc::channel(CLIENT_SUBSCRIPTION_CHANNEL_SIZE);
+        tokio::time::timeout(
+            timeout,
             self.control_tx
-                .send(ControlMessage::Subscribe(tx)),
+                .send(ControlMessage::Subscribe { sender, subscription_id, user_identity }),
         )
-        .await;
+        .await
+        .map_err(|_elapsed| SubscribeError::Timeout(timeout))?
+        .map_err(|_send_error| SubscribeError::ControlChannelClosed)?;
+        Ok(rx)
+    }
 
-        match send_result {
-            Ok(Ok(())) => Ok(rx),
-            Ok(Err(e)) => Err(e),
-            // TODO: use a better error type that lets us return this as an error.
-            Err(_) => panic!("Subscription timed out!"),
+    fn partial_blocks(&self) -> bool {
+        self.partial_blocks
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SubscriberKind {
+    /// An in-process consumer that must see every message, such as `PendingDeltas`.
+    Internal,
+    /// A websocket client, which reads at the speed of its own connection.
+    Client { subscription_id: Uuid, user_identity: Option<String> },
+}
+
+/// A receiver of an extractor's [`DeltaCommand`]s.
+pub struct Subscriber {
+    pub(crate) sender: Sender<DeltaCommand>,
+    pub(crate) kind: SubscriberKind,
+}
+
+/// What happened to a [`DeltaCommand`] sent to a [`Subscriber`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Delivery {
+    Sent,
+    /// The receiver is gone.
+    Closed,
+    /// The channel of a client subscriber has no room. Never returned for an internal
+    /// subscriber.
+    Full,
+}
+
+impl Subscriber {
+    /// Sends `command`. Waits for room only for an internal subscriber, so a slow client cannot
+    /// stall the extractor for the other subscribers.
+    pub(crate) async fn deliver(&self, command: DeltaCommand) -> Delivery {
+        match self.kind {
+            SubscriberKind::Internal => match self.sender.send(command).await {
+                Ok(()) => Delivery::Sent,
+                Err(_) => Delivery::Closed,
+            },
+            SubscriberKind::Client { .. } => match self.sender.try_send(command) {
+                Ok(()) => Delivery::Sent,
+                Err(TrySendError::Full(_)) => Delivery::Full,
+                Err(TrySendError::Closed(_)) => Delivery::Closed,
+            },
         }
     }
 }
 
-// Define the SubscriptionsMap type alias
-pub(crate) type SubscriptionsMap = HashMap<u64, Sender<DeltaCommand>>;
+/// Returns the counter of client subscribers removed because their channel was full, registered
+/// at zero. A series born at one looks flat to `increase()` on Prometheus, so the first removal
+/// would go unseen.
+pub(crate) fn slow_client_removals(id: &ExtractorIdentity) -> metrics::Counter {
+    let removals = metrics::counter!(
+        "extractor_slow_clients_removed_total",
+        "extractor" => id.name.clone(),
+        "chain" => id.chain.to_string()
+    );
+    removals.increment(0);
+    removals
+}
+
+/// Drops `value` on the blocking thread pool and logs how long that took.
+///
+/// Use it for extractor state that takes seconds to free. The freeing then neither delays the
+/// task that owned it nor occupies an async worker thread.
+pub(crate) fn drop_in_background<T: Send + 'static>(
+    extractor: ExtractorIdentity,
+    owner: &'static str,
+    value: T,
+) {
+    tokio::task::spawn_blocking(move || {
+        let started = std::time::Instant::now();
+        drop(value);
+        info!(%extractor, owner, elapsed = ?started.elapsed(), "ExtractorStateFreed");
+    });
+}
+
+pub(crate) type SubscriptionsMap = HashMap<u64, Subscriber>;
+
+/// The state a supervisor keeps across the restarts of its runner.
+#[derive(Clone, Default)]
+pub(crate) struct RunnerState {
+    pub(crate) subscriptions: Arc<Mutex<SubscriptionsMap>>,
+    pub(crate) partial_pause_events: Arc<Mutex<PartialPauseEvents>>,
+}
 
 pub struct ExtractorRunner {
     extractor: Arc<dyn Extractor>,
     substreams: SubstreamsStream,
-    /// Subscribers — managed by the supervisor, shared across restarts.
-    subscriptions: Arc<Mutex<SubscriptionsMap>>,
+    /// Subscribers and pause events of partial messages, kept by the supervisor across restarts.
+    state: RunnerState,
     /// Oneshot stop signal from the supervisor.
     stop_rx: oneshot::Receiver<()>,
     /// Handle of the tokio runtime on which the extraction tasks will be run.
@@ -167,158 +317,187 @@ pub struct ExtractorRunner {
 }
 
 impl ExtractorRunner {
-    pub fn new(
+    pub(crate) fn new(
         extractor: Arc<dyn Extractor>,
         substreams: SubstreamsStream,
-        subscriptions: Arc<Mutex<SubscriptionsMap>>,
+        state: RunnerState,
         stop_rx: oneshot::Receiver<()>,
         runtime_handle: Option<Handle>,
         partial_blocks: bool,
     ) -> Self {
-        ExtractorRunner {
-            extractor,
-            substreams,
-            subscriptions,
-            stop_rx,
-            runtime_handle,
-            partial_blocks,
-        }
+        ExtractorRunner { extractor, substreams, state, stop_rx, runtime_handle, partial_blocks }
     }
 
     pub fn run(mut self) -> JoinHandle<Result<(), ExtractionError>> {
         info!("Extractor {} started!", self.extractor.get_id());
 
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "without an explicit handle, `run` is only called from a task on the indexer's multi-thread runtime"
+        )]
         let runtime = self
             .runtime_handle
             .clone()
             .unwrap_or_else(|| Handle::current());
 
         runtime.spawn(async move {
-            let id = self.extractor.get_id();
-            // Track the number of partials received for the current block != partial_index.
-            let mut partials_in_block: u32 = 0;
-            loop {
-                // this is the main info span of an extractor
-                let loop_span = info_span!(
-                    parent: None,  // don't attach this to the parent (builder) span to keep spans short
-                    "extractor",
-                    extractor_id = %id,
-                    sf_trace_id = tracing::field::Empty,
-                    block_number = tracing::field::Empty,
-                    otel.status_code = tracing::field::Empty,
-                );
+            let result = self.process_stream().await;
+            let ExtractorRunner { extractor, substreams, .. } = self;
+            // Close the substreams connection now, so a restart never holds two of them.
+            drop(substreams);
+            // The supervisor waits for this task to end before it reports the extractor stopped.
+            // Freeing a large extractor, such as one with DCI caches, takes seconds and touches
+            // no external state, so it does not delay that report.
+            drop_in_background(extractor.get_id(), "runner", extractor);
+            result
+        })
+    }
 
-                let should_continue = async {
-                    tokio::select! {
-                        _ = &mut self.stop_rx => {
-                            warn!("Stop signal received; exiting!");
-                            return Ok(false);
+    /// Feeds the stream's blocks to the extractor until a stop signal, the end of the stream or
+    /// an error. Shuts the extractor down on a stop signal.
+    async fn process_stream(&mut self) -> Result<(), ExtractionError> {
+        let id = self.extractor.get_id();
+        let slow_client_removals = slow_client_removals(&id);
+        // Track the number of partials received for the current block != partial_index.
+        let mut partials_in_block: u32 = 0;
+        loop {
+            // this is the main info span of an extractor
+            let loop_span = info_span!(
+                parent: None,  // don't attach this to the parent (builder) span to keep spans short
+                "extractor",
+                extractor_id = %id,
+                sf_trace_id = tracing::field::Empty,
+                block_number = tracing::field::Empty,
+                otel.status_code = tracing::field::Empty,
+            );
+
+            let should_continue = async {
+                let extractor = &self.extractor;
+                let substreams = &mut self.substreams;
+                let next_block = async {
+                    extractor.wait_for_capacity().await;
+                    substreams.next().await
+                };
+                tokio::select! {
+                    _ = &mut self.stop_rx => {
+                        warn!("Stop signal received; shutting the extractor down and exiting");
+                        if let Err(err) = extractor.shutdown().await {
+                            error!(
+                                error = %err,
+                                "Failed to shut the extractor down; the next writer resumes \
+                                 from the stream cursor"
+                            );
                         }
-                        val = self.substreams.next().instrument(info_span!("substreams_waiting")) => {
-                            match val {
-                                None => {
-                                    error!("stream ended");
-                                    tracing::Span::current().record("otel.status_code", "error");
-                                    return Err(ExtractionError::SubstreamsError(format!("{id}: stream ended")));
+                        return Ok(false);
+                    }
+                    val = next_block.instrument(info_span!("substreams_waiting")) => {
+                        match val {
+                            None => {
+                                error!("stream ended");
+                                tracing::Span::current().record("otel.status_code", "error");
+                                return Err(ExtractionError::SubstreamsError(format!("{id}: stream ended")));
+                            }
+                            Some(Ok(BlockResponse::New(data))) => {
+                                let block_number = data.clock.as_ref().map(|v| v.number).unwrap_or(0);
+                                tracing::Span::current().record("block_number", block_number);
+                                gauge!(
+                                    "extractor_current_block_number",
+                                    "chain" => id.chain.to_string(),
+                                    "extractor" => id.name.to_string()
+                                ).set(block_number as f64);
+
+                                if data.is_partial {
+                                    partials_in_block += 1;
                                 }
-                                Some(Ok(BlockResponse::New(data))) => {
-                                    let block_number = data.clock.as_ref().map(|v| v.number).unwrap_or(0);
-                                    tracing::Span::current().record("block_number", block_number);
+
+                                if data.is_last_partial == Some(true) || data.partial_index.is_none() {
                                     gauge!(
-                                        "extractor_current_block_number",
+                                        "extractor_partials_per_block",
                                         "chain" => id.chain.to_string(),
                                         "extractor" => id.name.to_string()
-                                    ).set(block_number as f64);
-
-                                    if data.is_partial {
-                                        partials_in_block += 1;
-                                    }
-
-                                    if data.is_last_partial == Some(true) || data.partial_index.is_none() {
-                                        gauge!(
-                                            "extractor_partials_per_block",
-                                            "chain" => id.chain.to_string(),
-                                            "extractor" => id.name.to_string()
-                                        )
-                                        .set(partials_in_block as f64);
-                                        partials_in_block = 0;
-                                    }
-
-                                    // Start measuring block processing time
-                                    let start_time = std::time::Instant::now();
-
-                                    let msgs = Self::process_block_data(
-                                        self.extractor.as_ref(),
-                                        &data,
-                                        self.partial_blocks,
                                     )
-                                    .await
-                                    .map_err(|err| {
-                                        error!(error = %err, "Error while processing block data");
-                                        tracing::Span::current().record("otel.status_code", "error");
-                                        err
-                                    })?;
-                                    for msg in msgs {
-                                        trace!("Propagating block data message.");
-                                        Self::propagate_msg(&self.subscriptions, msg).await;
-                                    }
-
-                                    let duration_ms = start_time.elapsed().as_millis() as f64;
-                                    let block_type = match (data.is_partial, data.is_last_partial) {
-                                        (false, _) => "full",
-                                        (true, Some(true)) => "final_partial",
-                                        (true, _) => "partial",
-                                    };
-
-                                    gauge!(
-                                        "block_processing_time_ms",
-                                        "chain" => id.chain.to_string(),
-                                        "extractor" => id.name.to_string(),
-                                        "block_type" => block_type
-                                    ).set(duration_ms);
-                                }
-                                Some(Ok(BlockResponse::Undo(undo_signal))) => {
+                                    .set(partials_in_block as f64);
                                     partials_in_block = 0;
-                                    info!(block=?&undo_signal.last_valid_block, "Revert requested!");
-                                    match self.extractor.handle_revert(undo_signal.clone()).await {
-                                        Ok(Some(msg)) => {
-                                            trace!("Propagating block undo message.");
-                                            Self::propagate_msg(&self.subscriptions, msg).await;
-                                        }
-                                        Ok(None) => {
-                                            trace!("No message to propagate.");
-                                        }
-                                        Err(err) => {
-                                            error!(error = %err, "Error while processing revert!");
-                                            tracing::Span::current().record("otel.status_code", "error");
-                                            return Err(err);
-                                        }
+                                }
+
+                                // Start measuring block processing time
+                                let start_time = std::time::Instant::now();
+
+                                let msgs = Self::process_block_data(
+                                    self.extractor.as_ref(),
+                                    &data,
+                                    self.partial_blocks,
+                                )
+                                .await
+                                .map_err(|err| {
+                                    error!(error = %err, "Error while processing block data");
+                                    tracing::Span::current().record("otel.status_code", "error");
+                                    err
+                                })?;
+                                let mut partial_pause_events = self.state.partial_pause_events.lock().await;
+                                for msg in msgs {
+                                    trace!("Propagating block data message.");
+                                    let msg = Self::route_pause_events(&mut partial_pause_events, msg);
+                                    Self::propagate_msg(&self.state.subscriptions, msg, &slow_client_removals).await;
+                                }
+                                drop(partial_pause_events);
+
+                                let duration_ms = start_time.elapsed().as_millis() as f64;
+                                let block_type = match (data.is_partial, data.is_last_partial) {
+                                    (false, _) => "full",
+                                    (true, Some(true)) => "final_partial",
+                                    (true, _) => "partial",
+                                };
+
+                                gauge!(
+                                    "block_processing_time_ms",
+                                    "chain" => id.chain.to_string(),
+                                    "extractor" => id.name.to_string(),
+                                    "block_type" => block_type
+                                ).set(duration_ms);
+                            }
+                            Some(Ok(BlockResponse::Undo(undo_signal))) => {
+                                partials_in_block = 0;
+                                info!(block=?&undo_signal.last_valid_block, "Revert requested!");
+                                match self.extractor.handle_revert(undo_signal.clone()).await {
+                                    Ok(Some(msg)) => {
+                                        trace!("Propagating block undo message.");
+                                        let msg = Self::route_pause_events(&mut *self.state.partial_pause_events.lock().await, msg);
+                                        Self::propagate_msg(&self.state.subscriptions, msg, &slow_client_removals).await;
+                                    }
+                                    Ok(None) => {
+                                        trace!("No message to propagate.");
+                                    }
+                                    Err(err) => {
+                                        error!(error = %err, "Error while processing revert!");
+                                        tracing::Span::current().record("otel.status_code", "error");
+                                        return Err(err);
                                     }
                                 }
-                                Some(Ok(BlockResponse::Ended)) => {
-                                    tracing::Span::current().record("otel.status_code", "ok");
-                                    return Ok(false);
-                                }
-                                Some(Err(err)) => {
-                                    error!(error = %err, "Stream terminated with error.");
-                                    tracing::Span::current().record("otel.status_code", "error");
-                                    return Err(ExtractionError::SubstreamsError(err.to_string()));
-                                }
-                            };
-                        }
+                            }
+                            Some(Ok(BlockResponse::Ended)) => {
+                                tracing::Span::current().record("otel.status_code", "ok");
+                                return Ok(false);
+                            }
+                            Some(Err(err)) => {
+                                error!(error = %err, "Stream terminated with error.");
+                                tracing::Span::current().record("otel.status_code", "error");
+                                return Err(ExtractionError::SubstreamsError(err.to_string()));
+                            }
+                        };
                     }
-
-                    tracing::Span::current().record("otel.status_code", "ok");
-                    Ok(true) // Continue the loop
                 }
-                    .instrument(loop_span)
-                    .await?;
 
-                if !should_continue {
-                    break Ok(());
-                }
+                tracing::Span::current().record("otel.status_code", "ok");
+                Ok(true) // Continue the loop
             }
-        })
+                .instrument(loop_span)
+                .await?;
+
+            if !should_continue {
+                break Ok(());
+            }
+        }
     }
 
     /// Processes block-scoped data from the stream: always sends the input to the extractor,
@@ -371,6 +550,22 @@ impl ExtractorRunner {
         Ok(msgs)
     }
 
+    /// Records the pause events of a partial message, or adds the recorded ones to a full message.
+    ///
+    /// A full revert also reaches partial-block subscribers, so they receive the recorded events a
+    /// second time.
+    fn route_pause_events(
+        partial_pause_events: &mut PartialPauseEvents,
+        mut msg: ExtractorMsg,
+    ) -> ExtractorMsg {
+        if msg.partial_block_index.is_some() {
+            partial_pause_events.record(&msg);
+        } else if !partial_pause_events.is_empty() {
+            partial_pause_events.add_to(Arc::make_mut(&mut msg));
+        }
+        msg
+    }
+
     /// Returns a copy of the message with partial_block_index set to Some(0).
     fn as_partial_message(msg: &ExtractorMsg) -> ExtractorMsg {
         let mut copy: BlockAggregatedChanges = (**msg).clone();
@@ -380,7 +575,11 @@ impl ExtractorRunner {
 
     // TODO: add message tracing_id to the log
     #[instrument(skip_all, fields(subscriber_count))]
-    async fn propagate_msg(subscribers: &Arc<Mutex<SubscriptionsMap>>, message: ExtractorMsg) {
+    async fn propagate_msg(
+        subscribers: &Arc<Mutex<SubscriptionsMap>>,
+        message: ExtractorMsg,
+        slow_client_removals: &metrics::Counter,
+    ) {
         trace!(msg = %message, "Propagating message to subscribers.");
 
         let command = DeltaCommand::Block(message);
@@ -391,24 +590,30 @@ impl ExtractorRunner {
         let mut subscribers = subscribers.lock().await;
         tracing::Span::current().record("subscriber_count", subscribers.len());
 
-        for (counter, sender) in subscribers.iter_mut() {
-            match sender.send(command.clone()).await {
-                Ok(_) => {
-                    // Message sent successfully
-                    trace!(subscriber_id = %counter, "Message sent successfully.");
+        for (&subscriber_id, subscriber) in subscribers.iter() {
+            match subscriber
+                .deliver(command.clone())
+                .await
+            {
+                Delivery::Sent => {}
+                Delivery::Closed => {
+                    debug!(subscriber_id, kind = ?subscriber.kind, "Removed a closed subscriber");
+                    to_remove.push(subscriber_id);
                 }
-                Err(err) => {
-                    // Receiver has been dropped, mark for removal
-                    to_remove.push(*counter);
-                    error!(error = %err, counter, "Error while sending message to subscriber");
+                Delivery::Full => {
+                    warn!(
+                        subscriber_id,
+                        kind = ?subscriber.kind,
+                        "Removed a client subscriber whose channel is full"
+                    );
+                    slow_client_removals.increment(1);
+                    to_remove.push(subscriber_id);
                 }
             }
         }
 
-        // Remove inactive subscribers
-        for counter in to_remove {
-            subscribers.remove(&counter);
-            debug!("Subscriber {} has been dropped", counter);
+        for subscriber_id in to_remove {
+            subscribers.remove(&subscriber_id);
         }
     }
 }
@@ -428,14 +633,24 @@ pub(crate) fn compute_start_block(
                 .number
                 .checked_add(1)
                 .ok_or_else(|| ExtractionError::Setup("block number overflow".to_string()))?;
-            i64::try_from(next)
-                .map_err(|_| ExtractionError::Setup("block number exceeds i64".to_string()))
+            i64::try_from(next).map_err(|_out_of_range| {
+                ExtractionError::Setup("block number exceeds i64".to_string())
+            })
         }
     }
 }
 
 #[cfg(test)]
 mod test {
+    use std::{
+        collections::{BTreeMap, HashSet},
+        time::Duration,
+    };
+
+    use metrics_util::{
+        debugging::{DebugValue, DebuggingRecorder, Snapshotter},
+        MetricKind,
+    };
     use tycho_common::models::{blockchain::BlockAggregatedChanges, Chain};
 
     use super::*;
@@ -463,6 +678,86 @@ mod test {
 
     fn one_msg() -> ExtractorMsg {
         Arc::new(BlockAggregatedChanges::default())
+    }
+
+    /// Blocks in `drop` until released, then reports that it was dropped.
+    struct SlowDrop {
+        release: std::sync::mpsc::Receiver<()>,
+        dropped: std::sync::mpsc::Sender<()>,
+    }
+
+    impl Drop for SlowDrop {
+        fn drop(&mut self) {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "the test fails on its own timeout if the release never arrives"
+            )]
+            let _ = self.release.recv();
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "the test may have stopped listening already"
+            )]
+            let _ = self.dropped.send(());
+        }
+    }
+
+    /// Reports when it is dropped.
+    struct DropSignal(std::sync::mpsc::Sender<()>);
+
+    impl Drop for DropSignal {
+        fn drop(&mut self) {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "the test may have stopped listening already"
+            )]
+            let _ = self.0.send(());
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_stopped_runner_closes_its_stream_and_ends_before_the_extractor_is_freed() {
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (extractor_dropped_tx, extractor_dropped_rx) = std::sync::mpsc::channel();
+        let (stream_dropped_tx, stream_dropped_rx) = std::sync::mpsc::channel();
+        let extractor_state = SlowDrop { release: release_rx, dropped: extractor_dropped_tx };
+        let stream_state = DropSignal(stream_dropped_tx);
+        let stream = SubstreamsStream::from_stream(futures03::stream::poll_fn(move |_| {
+            let _keep_until_dropped = &stream_state;
+            std::task::Poll::Pending
+        }));
+        let mut mock = MockExtractor::new();
+        mock.expect_get_id().returning(move || {
+            let _keep_until_dropped = &extractor_state;
+            ExtractorIdentity::new(Chain::Ethereum, "test")
+        });
+        mock.expect_wait_for_capacity()
+            .returning(|| ());
+        mock.expect_shutdown()
+            .once()
+            .returning(|| Ok(()));
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let runner = ExtractorRunner::new(
+            Arc::new(mock),
+            stream,
+            RunnerState::default(),
+            stop_rx,
+            None,
+            false,
+        );
+
+        let run_handle = runner.run();
+        stop_tx.send(()).unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(5), run_handle)
+            .await
+            .expect("the runner waits for the extractor to be freed");
+
+        assert!(matches!(result, Ok(Ok(()))));
+        assert!(stream_dropped_rx.try_recv().is_ok(), "the stream is closed when the runner ends");
+        assert!(extractor_dropped_rx.try_recv().is_err(), "the extractor is still being freed");
+        release_tx.send(()).unwrap();
+        extractor_dropped_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the extractor is freed in the background");
     }
 
     #[tokio::test]
@@ -546,6 +841,85 @@ mod test {
         assert_eq!(msgs.len(), 1);
     }
 
+    fn pause_msg(
+        partial_block_index: Option<u32>,
+        paused: &[&str],
+        unpaused: &[&str],
+        component_tvl: &[(&str, f64)],
+    ) -> ExtractorMsg {
+        let ids = |ids: &[&str]| {
+            ids.iter()
+                .map(ToString::to_string)
+                .collect()
+        };
+        Arc::new(BlockAggregatedChanges {
+            partial_block_index,
+            paused_components: ids(paused),
+            unpaused_components: ids(unpaused),
+            component_tvl: component_tvl
+                .iter()
+                .map(|(id, tvl)| (id.to_string(), *tvl))
+                .collect(),
+            ..Default::default()
+        })
+    }
+
+    fn route(partial_pause_events: &mut PartialPauseEvents, msg: ExtractorMsg) -> ExtractorMsg {
+        ExtractorRunner::route_pause_events(partial_pause_events, msg)
+    }
+
+    #[test]
+    fn test_route_pause_events_partial_then_full() {
+        let mut partial_pause_events = PartialPauseEvents::default();
+        let partial = pause_msg(Some(0), &["a"], &["b"], &[("b", 5.0)]);
+
+        let sent_partial = route(&mut partial_pause_events, Arc::clone(&partial));
+        let full = route(&mut partial_pause_events, pause_msg(None, &[], &[], &[]));
+
+        assert_eq!(sent_partial, partial);
+        assert_eq!(full, pause_msg(None, &["a"], &["b"], &[("b", 5.0)]));
+    }
+
+    #[test]
+    fn test_route_pause_events_full_message_wins() {
+        let mut partial_pause_events = PartialPauseEvents::default();
+        route(
+            &mut partial_pause_events,
+            pause_msg(Some(0), &["a"], &["b", "c"], &[("b", 5.0), ("c", 6.0)]),
+        );
+
+        let full = route(
+            &mut partial_pause_events,
+            pause_msg(None, &["c"], &["a"], &[("a", 1.0), ("b", 9.0)]),
+        );
+
+        assert_eq!(full, pause_msg(None, &["c"], &["a", "b"], &[("a", 1.0), ("b", 9.0)]));
+    }
+
+    #[test]
+    fn test_route_pause_events_full_revert() {
+        let mut partial_pause_events = PartialPauseEvents::default();
+        route(&mut partial_pause_events, pause_msg(Some(0), &["a"], &[], &[]));
+        let mut revert = BlockAggregatedChanges::clone(&pause_msg(None, &[], &[], &[]));
+        revert.revert = true;
+
+        let sent = route(&mut partial_pause_events, Arc::new(revert));
+
+        assert!(sent.revert);
+        assert_eq!(sent.paused_components, HashSet::from(["a".to_string()]));
+    }
+
+    #[test]
+    fn test_route_pause_events_second_full_message() {
+        let mut partial_pause_events = PartialPauseEvents::default();
+        route(&mut partial_pause_events, pause_msg(Some(0), &["a"], &[], &[]));
+        route(&mut partial_pause_events, pause_msg(None, &[], &[], &[]));
+
+        let second = route(&mut partial_pause_events, pause_msg(None, &[], &[], &[]));
+
+        assert_eq!(second, pause_msg(None, &[], &[], &[]));
+    }
+
     #[test]
     fn test_compute_start_block_no_db_state() {
         // No committed block: fall back to the config start block.
@@ -565,5 +939,200 @@ mod test {
         );
         // Should resume from last_committed + 1, ignoring config start block.
         assert_eq!(compute_start_block(Some(&block), 500), Ok(1001));
+    }
+
+    fn client_kind() -> SubscriberKind {
+        SubscriberKind::Client { subscription_id: Uuid::new_v4(), user_identity: None }
+    }
+
+    /// A subscriber of `kind` with a channel of `capacity`, holding `queued` messages.
+    fn subscriber(
+        kind: SubscriberKind,
+        capacity: usize,
+        queued: usize,
+    ) -> (Subscriber, Receiver<DeltaCommand>) {
+        let (sender, rx) = mpsc::channel(capacity);
+        for _ in 0..queued {
+            sender
+                .try_send(DeltaCommand::Block(one_msg()))
+                .expect("channel has room");
+        }
+        (Subscriber { sender, kind }, rx)
+    }
+
+    #[tokio::test]
+    async fn test_propagate_msg_removes_full_client_without_waiting() {
+        let (full_client, mut full_client_rx) = subscriber(client_kind(), 1, 1);
+        let (client, mut client_rx) = subscriber(client_kind(), 4, 0);
+        let (internal, mut internal_rx) = subscriber(SubscriberKind::Internal, 4, 0);
+        let subscribers =
+            Arc::new(Mutex::new(HashMap::from([(0, full_client), (1, client), (2, internal)])));
+
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            ExtractorRunner::propagate_msg(&subscribers, one_msg(), &metrics::Counter::noop()),
+        )
+        .await
+        .expect("a full client must not make the extractor wait");
+
+        let mut remaining: Vec<u64> = subscribers
+            .lock()
+            .await
+            .keys()
+            .copied()
+            .collect();
+        remaining.sort();
+        assert_eq!(remaining, vec![1, 2]);
+        assert!(matches!(client_rx.try_recv(), Ok(DeltaCommand::Block(_))));
+        assert!(matches!(internal_rx.try_recv(), Ok(DeltaCommand::Block(_))));
+        assert!(
+            matches!(full_client_rx.recv().await, Some(DeltaCommand::Block(_))),
+            "the removed client still gets the messages queued before its removal"
+        );
+        assert!(full_client_rx.recv().await.is_none(), "the removed client's stream ends");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_propagate_msg_waits_for_full_internal_subscriber() {
+        let (internal, mut internal_rx) = subscriber(SubscriberKind::Internal, 1, 1);
+        let subscribers = Arc::new(Mutex::new(HashMap::from([(0, internal)])));
+
+        let propagate = tokio::spawn({
+            let subscribers = subscribers.clone();
+            async move {
+                ExtractorRunner::propagate_msg(&subscribers, one_msg(), &metrics::Counter::noop())
+                    .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!propagate.is_finished(), "the extractor must wait for an internal subscriber");
+
+        assert!(matches!(internal_rx.recv().await, Some(DeltaCommand::Block(_))));
+        tokio::time::timeout(Duration::from_secs(1), propagate)
+            .await
+            .expect("room in the channel unblocks the extractor")
+            .expect("propagate_msg must not panic");
+        assert!(matches!(internal_rx.recv().await, Some(DeltaCommand::Block(_))));
+        assert!(subscribers
+            .lock()
+            .await
+            .contains_key(&0));
+    }
+
+    fn slow_client_removals_series(
+        snapshotter: &Snapshotter,
+    ) -> Vec<(BTreeMap<String, String>, u64)> {
+        snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .filter(|(key, _, _, _)| {
+                key.kind() == MetricKind::Counter &&
+                    key.key().name() == "extractor_slow_clients_removed_total"
+            })
+            .map(|(key, _, _, value)| {
+                let labels = key
+                    .key()
+                    .labels()
+                    .map(|l| (l.key().to_string(), l.value().to_string()))
+                    .collect();
+                let DebugValue::Counter(count) = value else {
+                    panic!("extractor_slow_clients_removed_total must be a counter");
+                };
+                (labels, count)
+            })
+            .collect()
+    }
+
+    fn uniswap_v2_labels() -> BTreeMap<String, String> {
+        BTreeMap::from([
+            ("extractor".to_string(), "uniswap_v2".to_string()),
+            ("chain".to_string(), "ethereum".to_string()),
+        ])
+    }
+
+    #[test]
+    fn test_slow_client_removals_exists_at_zero() {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let id = ExtractorIdentity::new(Chain::Ethereum, "uniswap_v2");
+
+        let _removals = metrics::with_local_recorder(&recorder, || slow_client_removals(&id));
+
+        assert_eq!(slow_client_removals_series(&snapshotter), vec![(uniswap_v2_labels(), 0)]);
+    }
+
+    #[tokio::test]
+    async fn test_propagate_msg_counts_only_full_clients() {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let id = ExtractorIdentity::new(Chain::Ethereum, "uniswap_v2");
+        let removals = metrics::with_local_recorder(&recorder, || slow_client_removals(&id));
+        let (full_client, _full_client_rx) = subscriber(client_kind(), 1, 1);
+        let (closed_client, closed_client_rx) = subscriber(client_kind(), 1, 0);
+        drop(closed_client_rx);
+        let (client, _client_rx) = subscriber(client_kind(), 4, 0);
+        let subscribers = Arc::new(Mutex::new(HashMap::from([
+            (0, full_client),
+            (1, closed_client),
+            (2, client),
+        ])));
+
+        ExtractorRunner::propagate_msg(&subscribers, one_msg(), &removals).await;
+
+        assert_eq!(slow_client_removals_series(&snapshotter), vec![(uniswap_v2_labels(), 1)]);
+        let remaining: Vec<u64> = subscribers
+            .lock()
+            .await
+            .keys()
+            .copied()
+            .collect();
+        assert_eq!(remaining, vec![2]);
+    }
+
+    #[tokio::test]
+    async fn test_deliver_reports_full_client_without_waiting() {
+        let (client, _rx) = subscriber(client_kind(), 1, 1);
+
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(1),
+            client.deliver(DeltaCommand::Block(one_msg())),
+        )
+        .await
+        .expect("a full client must not make the caller wait");
+
+        assert_eq!(outcome, Delivery::Full);
+    }
+
+    #[tokio::test]
+    async fn test_deliver_reports_closed_for_both_kinds() {
+        for kind in [client_kind(), SubscriberKind::Internal] {
+            let (sub, rx) = subscriber(kind, 1, 0);
+            drop(rx);
+
+            assert_eq!(
+                sub.deliver(DeltaCommand::Block(one_msg()))
+                    .await,
+                Delivery::Closed,
+                "{:?}",
+                sub.kind
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_deliver_sends_when_there_is_room() {
+        for kind in [client_kind(), SubscriberKind::Internal] {
+            let (sub, mut rx) = subscriber(kind, 1, 0);
+
+            assert_eq!(
+                sub.deliver(DeltaCommand::Block(one_msg()))
+                    .await,
+                Delivery::Sent,
+                "{:?}",
+                sub.kind
+            );
+            assert!(matches!(rx.try_recv(), Ok(DeltaCommand::Block(_))));
+        }
     }
 }

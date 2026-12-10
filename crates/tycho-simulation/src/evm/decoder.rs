@@ -10,7 +10,9 @@ use alloy::primitives::{Address, U256};
 use thiserror::Error;
 use tokio::sync::{watch, RwLock, RwLockReadGuard};
 use tracing::{debug, error, info, warn};
-use tycho_client::feed::{synchronizer::ComponentWithState, BlockHeader, FeedMessage, HeaderLike};
+use tycho_client::feed::{
+    synchronizer::ComponentWithState, BlockHeader, FeedMessage, HeaderLike, SynchronizerState,
+};
 use tycho_common::{
     dto::{ChangeType, ProtocolStateDelta},
     models::{blockchain::BlockAggregatedChanges, token::Token, Chain},
@@ -107,6 +109,9 @@ where
     /// Live override providers keyed by `protocol_system`. A pool of that protocol subscribes to
     /// its provider at creation time and reads fresh overrides on every simulation.
     override_providers: HashMap<String, Arc<dyn StateOverrideProvider>>,
+    /// Protocol systems to publish an exchange's components under, keyed by exchange. Decoding
+    /// is unaffected: states still decode with the exchange's registered decoder.
+    component_labels: HashMap<String, String>,
     /// Seconds between blocks, used to project a confirmed block header onto the next block when
     /// deriving the execution block for block-sensitive states.
     block_time_secs: u64,
@@ -142,6 +147,7 @@ where
             inclusion_filters: HashMap::new(),
             protocols_skip_unknown_tokens: HashSet::new(),
             override_providers: HashMap::new(),
+            component_labels: HashMap::new(),
             block_time_secs: chain.block_time_secs(),
             chain,
         }
@@ -149,7 +155,7 @@ where
 
     /// The block a quote produced from `header` is expected to execute in.
     ///
-    /// A partial (flashblock) header describes a block that is still open, so a quote can still
+    /// A partial header describes a block that is still open, so a quote can still
     /// land in it. A confirmed header describes a closed block, so the quote targets the next one.
     fn execution_block(&self, header: &BlockHeader) -> BlockContext {
         if header.partial_block_index.is_some() {
@@ -211,6 +217,11 @@ where
     pub async fn set_tokens(&self, tokens: HashMap<Bytes, Token>) {
         let mut guard = self.state.write().await;
         guard.tokens = tokens;
+    }
+
+    /// Returns read access to the decoder's token metadata, keyed by token address.
+    pub(crate) async fn tokens(&self) -> RwLockReadGuard<'_, HashMap<Bytes, Token>> {
+        RwLockReadGuard::map(self.state.read().await, |state| &state.tokens)
     }
 
     pub fn skip_state_decode_failures(&mut self, skip: bool) {
@@ -295,6 +306,23 @@ where
             .insert(exchange.to_string(), decoder);
     }
 
+    /// Publishes `exchange`'s components under `protocol_system` instead of the indexer's name.
+    ///
+    /// Used to route a native protocol through another execution path, e.g. `fallback:biconomy`
+    /// for a natively indexed `IPropAMM` venue: the components keep their id, attributes and
+    /// decoder, and only `protocol_system` changes, so the encoder registry picks the other path.
+    pub fn label_components(&mut self, exchange: &str, protocol_system: String) {
+        self.component_labels
+            .insert(exchange.to_string(), protocol_system);
+    }
+
+    fn labelled(&self, exchange: &str, mut component: ProtocolComponent) -> ProtocolComponent {
+        if let Some(label) = self.component_labels.get(exchange) {
+            component.protocol_system = label.clone();
+        }
+        component
+    }
+
     /// Registers a decoder for a given exchange.
     ///
     /// This method maps an exchange identifier to a specific protocol simulation type.
@@ -366,8 +394,48 @@ where
             .all(|predicate| predicate(snapshot))
     }
 
+    /// Picks the header of the block that `msg` advances the decoder to.
+    ///
+    /// A message can hold blocks from several heights: a stream that is behind the others, such
+    /// as one replaying an extractor that is still syncing, sends older blocks next to the newest
+    /// one. Only Ready streams hold the block the round reached, and they can still differ: one
+    /// can send a partial block while another sends a revert. Among them the deepest revert
+    /// wins, and otherwise the highest block and partial index, the same rule the block
+    /// synchronizer advances its history by. A message with no Ready stream uses its newest
+    /// header.
+    fn round_header(msg: &FeedMessage<H>) -> Option<&H> {
+        let ready = msg
+            .state_msgs
+            .iter()
+            .filter_map(|(name, state_msg)| {
+                let Some(SynchronizerState::Ready(block)) = msg.sync_states.get(name) else {
+                    return None;
+                };
+                Some((block, &state_msg.header))
+            });
+        ready
+            .clone()
+            .filter(|(block, _)| block.revert)
+            .min_by_key(|(block, _)| block.number)
+            .or_else(|| ready.max_by_key(|(block, _)| (block.number, block.partial_block_index)))
+            .map(|(_, header)| header)
+            .or_else(|| {
+                msg.state_msgs
+                    .values()
+                    .map(|state_msg| &state_msg.header)
+                    .max_by_key(|header| {
+                        (*header)
+                            .clone()
+                            .block_number_or_timestamp()
+                    })
+            })
+    }
+
     /// Decodes a `FeedMessage` into a `BlockUpdate` containing the updated states of protocol
     /// components
+    ///
+    /// Fails with [`StreamDecodeError::Fatal`] when `msg.state_msgs` is empty: the update takes its
+    /// block from them.
     pub async fn decode(&self, msg: &FeedMessage<H>) -> Result<Update, StreamDecodeError> {
         // stores all states updated in this tick/msg
         let mut updated_states = HashMap::new();
@@ -376,15 +444,11 @@ where
         let mut contracts_map = HashMap::new();
         let mut msg_failed_components = HashSet::new();
 
-        let header = msg
-            .state_msgs
-            .values()
-            .next()
+        let header = Self::round_header(msg)
             .ok_or_else(|| StreamDecodeError::Fatal("Missing block!".into()))?
-            .header
             .clone();
 
-        let block_number_or_timestamp = header
+        let block_number = header
             .clone()
             .block_number_or_timestamp();
         let current_block = header.clone().block();
@@ -441,7 +505,10 @@ where
                         if tokens.len() == comp.tokens.len() {
                             Ok(Some((
                                 id.clone(),
-                                ProtocolComponent::from_with_tokens(comp.clone(), tokens),
+                                self.labelled(
+                                    protocol.as_str(),
+                                    ProtocolComponent::from_with_tokens(comp.clone(), tokens),
+                                ),
                             )))
                         } else {
                             Ok(None)
@@ -514,7 +581,7 @@ where
 
                                 // Assign original token contract to new address
                                 let impl_addr = generate_proxy_token_address(
-                                    state_guard.proxy_token_addresses.len() as u32,
+                                    state_guard.proxy_token_addresses.len(),
                                 )?;
                                 state_guard
                                     .proxy_token_addresses
@@ -539,7 +606,7 @@ where
                         let impl_update = ResponseAccount {
                             address: impl_addr,
                             slots: HashMap::new(),
-                            ..account.clone()
+                            ..account
                         };
                         storage_by_address.insert(impl_addr, impl_update);
                     } else {
@@ -678,9 +745,12 @@ where
                             }
                         }
                     }
-                    let component = ProtocolComponent::from_with_tokens(
-                        snapshot.component.clone(),
-                        component_tokens,
+                    let component = self.labelled(
+                        protocol.as_str(),
+                        ProtocolComponent::from_with_tokens(
+                            snapshot.component.clone(),
+                            component_tokens,
+                        ),
                     );
 
                     // Add new tokens to the simulation engine
@@ -747,16 +817,14 @@ where
                                     warn!(pool = id, error = %e, "StateDecodingFailure");
                                     msg_failed_components.insert(id.clone());
                                     continue 'snapshot_loop;
-                                } else {
-                                    error!(pool = id, error = %e, "StateDecodingFailure");
-                                    return Err(StreamDecodeError::Fatal(format!("{e}")));
                                 }
+                                error!(pool = id, error = %e, "StateDecodingFailure");
+                                return Err(StreamDecodeError::Fatal(format!("{e}")));
                             }
                         }
                     } else if self.skip_state_decode_failures {
                         warn!(pool = id, "MissingDecoderRegistration");
                         msg_failed_components.insert(id.clone());
-                        continue 'snapshot_loop;
                     } else {
                         error!(pool = id, "MissingDecoderRegistration");
                         return Err(StreamDecodeError::Fatal(format!(
@@ -842,7 +910,7 @@ where
                                 // Assign original token (implementation) contract to new proxy
                                 // address
                                 let impl_addr = generate_proxy_token_address(
-                                    state_guard.proxy_token_addresses.len() as u32,
+                                    state_guard.proxy_token_addresses.len(),
                                 )?;
                                 state_guard
                                     .proxy_token_addresses
@@ -870,7 +938,7 @@ where
                             let impl_update = AccountUpdate {
                                 address: impl_addr,
                                 slots: HashMap::new(),
-                                ..update.clone()
+                                ..update
                             };
                             account_update_by_address.insert(impl_addr, impl_update);
                         }
@@ -1076,7 +1144,7 @@ where
             .states
             .extend(updated_states.clone());
 
-        state_guard.current_block_number = block_number_or_timestamp;
+        state_guard.current_block_number = block_number;
 
         // Add new components to persistent state
         for (id, component) in new_pairs.iter() {
@@ -1099,7 +1167,7 @@ where
         }
 
         // Send the tick with all updated states
-        Ok(Update::new(block_number_or_timestamp, updated_states, new_pairs)
+        Ok(Update::new(block_number, updated_states, new_pairs)
             .set_is_partial(is_partial)
             .set_removed_pairs(removed_pairs)
             .set_sync_states(msg.sync_states.clone()))
@@ -1112,14 +1180,16 @@ where
     /// supplied `pending_deltas`, and returns the result — **without writing back** to
     /// `DecoderState`. Calling this method twice with the same input produces identical results.
     ///
-    /// Every state is rebuilt from `state_deltas` alone; nothing here writes to the VM database.
-    /// A protocol decoding into the generic VM adapter therefore cannot take part: it re-reads
-    /// pool state from that database, so its storage-derived values stay at the confirmed block —
-    /// even though the delta's balance and block-environment attributes do get applied.
+    /// This method writes nothing to the VM database. A protocol decoding into the generic VM
+    /// adapter therefore cannot take part: it re-reads pool state from that database, so its
+    /// storage-derived values stay at the confirmed block — even though the delta's balance and
+    /// block-environment attributes do get applied.
     ///
     /// # Parameters
-    /// * `pending_deltas` — map from extractor name to the `BlockAggregatedChanges` produced by the
-    ///   corresponding `TxDeltaIndexer::generate_deltas()` call.
+    /// * `pending_deltas` — map from protocol system to the `BlockAggregatedChanges` that its
+    ///   `TxDeltaIndexer::generate_deltas()` produced. The account deltas under each key reach only
+    ///   pools of that protocol system, so that key's indexer must emit the writes to every account
+    ///   those pools read.
     /// * `header` — the target block header. Its `block_number_or_timestamp()` is stamped on the
     ///   returned [`Update`]; its `block_number` and `block_timestamp` are injected into each state
     ///   delta so that protocols relying on block context (e.g. aerodrome slipstreams, etherfi)
@@ -1129,30 +1199,16 @@ where
         pending_deltas: &HashMap<String, BlockAggregatedChanges>,
         header: H,
     ) -> Result<Update, StreamDecodeError> {
-        let block_number_or_timestamp = header
+        let block_number = header
             .clone()
             .block_number_or_timestamp();
         let current_block = header.block();
         let state_guard = self.state.read().await;
 
         let mut updated_states: HashMap<String, Box<dyn ProtocolSim>> = HashMap::new();
-
-        for deltas in pending_deltas.values() {
-            let all_balances = Balances {
-                component_balances: deltas
-                    .component_balances
-                    .iter()
-                    .map(|(pool_id, bals)| {
-                        let balances = bals
-                            .iter()
-                            .map(|(t, b)| (t.clone(), b.balance.clone()))
-                            .collect();
-                        (pool_id.clone(), balances)
-                    })
-                    .collect(),
-                account_balances: HashMap::new(),
-            };
-
+        for (protocol_system, deltas) in pending_deltas {
+            let changes = ExtractorChanges::new(protocol_system, deltas);
+            let mut failed_pools = HashSet::new();
             for (id, state_delta) in &deltas.state_deltas {
                 let dto_delta = Self::add_block_info_to_delta(
                     ProtocolStateDelta::from(state_delta.clone()),
@@ -1163,19 +1219,19 @@ where
                     dto_delta,
                     &mut updated_states,
                     &state_guard,
-                    &all_balances,
+                    &changes.balances,
                 ) {
                     warn!(pool = id, error = %e, "EphemeralDeltaTransitionError");
+                    failed_pools.insert(id);
                 }
             }
-
             if !deltas.account_deltas.is_empty() {
                 Self::apply_pending_overrides(
-                    deltas,
-                    &current_block,
+                    &changes,
+                    &failed_pools,
+                    current_block.as_ref(),
                     &mut updated_states,
                     &state_guard,
-                    &all_balances,
                 )?;
             }
         }
@@ -1191,49 +1247,71 @@ where
             }
         }
 
-        Ok(Update::new(block_number_or_timestamp, updated_states, HashMap::new()))
+        Ok(Update::new(block_number, updated_states, HashMap::new()))
     }
 
-    /// Sets the pending block's account deltas as overrides on every pool linked to a written
-    /// account.
+    /// Sets one extractor's account deltas as overrides on each pool that has the extractor's
+    /// protocol system and is linked to a written account.
     ///
     /// A hooked pool prices from its hook's storage, which only the account deltas carry. An
     /// override for an account a hook never reads is inert.
+    ///
+    /// Skips pools of other protocol systems, even when they are linked to a written account such
+    /// as a token contract. A pool holds one override set, so another extractor's set would
+    /// replace the pool's own. Linking such a pool would also rebuild it from confirmed state with
+    /// an empty delta. For a pool whose transition reads the VM, each rebuild costs one EVM call
+    /// and changes nothing.
+    ///
+    /// Skips the pools in `failed_pools`, whose own state delta failed. A rebuild would pair the
+    /// pool's confirmed state with the pending overrides and return the mix as pending. Left out,
+    /// the pool stays at confirmed state for a consumer that overlays the update on it.
     ///
     /// # Errors
     /// Fails when a pool rejects the overrides' type, since its quotes would silently run
     /// against confirmed state.
     fn apply_pending_overrides(
-        deltas: &BlockAggregatedChanges,
-        current_block: &Option<BlockHeader>,
+        changes: &ExtractorChanges<'_>,
+        failed_pools: &HashSet<&String>,
+        current_block: Option<&BlockHeader>,
         updated_states: &mut HashMap<String, Box<dyn ProtocolSim>>,
         state_guard: &RwLockReadGuard<'_, DecoderState>,
-        all_balances: &Balances,
     ) -> Result<(), StreamDecodeError> {
+        let is_linkable = |id: &&String| {
+            !failed_pools.contains(id) &&
+                state_guard
+                    .components
+                    .get(*id)
+                    .is_some_and(|component| {
+                        component.protocol_system == changes.protocol_system
+                    })
+        };
         let mut linked_pools: HashSet<&String> = HashSet::new();
-        for account in deltas.account_deltas.keys() {
+        for account in changes.deltas.account_deltas.keys() {
             if let Some(pools) = state_guard.contracts_map.get(account) {
-                linked_pools.extend(pools);
+                linked_pools.extend(pools.iter().filter(is_linkable));
             }
+        }
+        if linked_pools.is_empty() {
+            return Ok(());
         }
 
         let block = current_block
-            .as_ref()
             .map(|h| BlockEnvOverrides { number: Some(h.number), timestamp: Some(h.timestamp) });
         let overrides: Arc<dyn Any + Send + Sync> =
-            Arc::new(PendingOverrides::from_account_deltas(&deltas.account_deltas, block));
+            Arc::new(PendingOverrides::from_account_deltas(&changes.deltas.account_deltas, block));
         for id in linked_pools {
-            // Add pools that are affected by account_deltas, but don't have their own
-            // state_deltas, to `updated_states`. Pools with a state delta already have their
-            // copies in `updated_states`.
             if !updated_states.contains_key(id) {
                 let empty_delta = Self::add_block_info_to_delta(
                     ProtocolStateDelta { component_id: id.clone(), ..Default::default() },
-                    current_block.clone(),
+                    current_block.cloned(),
                 );
-                if let Err(e) =
-                    Self::apply_update(id, empty_delta, updated_states, state_guard, all_balances)
-                {
+                if let Err(e) = Self::apply_update(
+                    id,
+                    empty_delta,
+                    updated_states,
+                    state_guard,
+                    &changes.balances,
+                ) {
                     warn!(pool = id, error = %e, "EphemeralDeltaTransitionError");
                     continue;
                 }
@@ -1309,8 +1387,34 @@ where
     }
 }
 
+/// One extractor's pending changes, with its `pending_deltas` key and its component balances.
+struct ExtractorChanges<'a> {
+    protocol_system: &'a str,
+    deltas: &'a BlockAggregatedChanges,
+    balances: Balances,
+}
+
+impl<'a> ExtractorChanges<'a> {
+    /// Collects the component balances in `deltas`, with empty account balances.
+    fn new(protocol_system: &'a str, deltas: &'a BlockAggregatedChanges) -> Self {
+        let mut all_component_balances = HashMap::with_capacity(deltas.component_balances.len());
+        for (pool_id, pool_balances) in &deltas.component_balances {
+            let pool_balances = pool_balances
+                .iter()
+                .map(|(token, balance)| (token.clone(), balance.balance.clone()))
+                .collect();
+            all_component_balances.insert(pool_id.clone(), pool_balances);
+        }
+        let balances = Balances {
+            component_balances: all_component_balances,
+            account_balances: HashMap::new(),
+        };
+        Self { protocol_system, deltas, balances }
+    }
+}
+
 /// Generate a proxy token address for a given token index
-fn generate_proxy_token_address(idx: u32) -> Result<Address, StreamDecodeError> {
+fn generate_proxy_token_address(idx: usize) -> Result<Address, StreamDecodeError> {
     let padded_idx = format!("{idx:x}");
     let padded_zeroes = "0".repeat(33 - padded_idx.len());
     let proxy_token_address = format!("{padded_zeroes}{padded_idx}BAdbaBe");
@@ -1357,32 +1461,50 @@ fn create_proxy_token_account(
 }
 
 #[cfg(test)]
-mock! {
-    #[derive(Debug)]
-    pub ProtocolSim {
-        pub fn fee(&self) -> f64;
-        pub fn spot_price(&self, base: &Token, quote: &Token) -> Result<f64, SimulationError>;
-        pub fn get_amount_out(
-            &self,
-            amount_in: BigUint,
-            token_in: &Token,
-            token_out: &Token,
-        ) -> Result<GetAmountOutResult, SimulationError>;
-        pub fn get_limits(
-            &self,
-            sell_token: Bytes,
-            buy_token: Bytes,
-        ) -> Result<(BigUint, BigUint), SimulationError>;
-        pub fn delta_transition(
-            &mut self,
-            delta: ProtocolStateDelta,
-            tokens: &HashMap<Bytes, Token>,
-            balances: &Balances,
-        ) -> Result<(), TransitionError>;
-        pub fn clone_box(&self) -> Box<dyn ProtocolSim>;
-        pub fn eq(&self, other: &dyn ProtocolSim) -> bool;
+#[expect(
+    clippy::same_name_method,
+    reason = "mockall generates the inherent methods the ProtocolSim impl forwards to"
+)]
+mod protocol_sim_mock {
+    use super::*;
+
+    mock! {
+        #[derive(Debug)]
+        pub ProtocolSim {
+            pub fn fee(&self) -> f64;
+            pub fn spot_price(&self, base: &Token, quote: &Token) -> Result<f64, SimulationError>;
+            pub fn get_amount_out(
+                &self,
+                amount_in: BigUint,
+                token_in: &Token,
+                token_out: &Token,
+            ) -> Result<GetAmountOutResult, SimulationError>;
+            pub fn get_limits(
+                &self,
+                sell_token: Bytes,
+                buy_token: Bytes,
+            ) -> Result<(BigUint, BigUint), SimulationError>;
+            pub fn delta_transition(
+                &mut self,
+                delta: ProtocolStateDelta,
+                tokens: &HashMap<Bytes, Token>,
+                balances: &Balances,
+            ) -> Result<(), TransitionError>;
+            pub fn clone_box(&self) -> Box<dyn ProtocolSim>;
+            pub fn eq(&self, other: &dyn ProtocolSim) -> bool;
+            pub fn base_token(&self) -> &Token;
+            pub fn quote_token(&self) -> &Token;
+            pub fn directions(&self) -> Vec<(Bytes, Bytes)>;
+            pub fn set_pending_overrides(
+                &mut self,
+                overrides: Arc<dyn Any + Send + Sync>,
+            ) -> Result<(), SimulationError>;
+        }
     }
 }
+
+#[cfg(test)]
+pub use protocol_sim_mock::MockProtocolSim;
 
 #[cfg(test)]
 crate::impl_non_serializable_protocol!(MockProtocolSim, "test protocol");
@@ -1427,6 +1549,13 @@ impl ProtocolSim for MockProtocolSim {
         self.clone_box()
     }
 
+    fn set_pending_overrides(
+        &mut self,
+        overrides: Arc<dyn Any + Send + Sync>,
+    ) -> Result<(), SimulationError> {
+        self.set_pending_overrides(overrides)
+    }
+
     fn as_any(&self) -> &dyn Any {
         panic!("MockProtocolSim does not support as_any")
     }
@@ -1444,8 +1573,26 @@ impl ProtocolSim for MockProtocolSim {
         "MockProtocolSim"
     }
 
+    #[expect(clippy::unreachable, reason = "the mock is never deserialized through its typetag")]
     fn typetag_deserialize(&self) {
         unreachable!()
+    }
+}
+
+/// Lets the mock stand in for a book's state wherever one pair's tokens and directions are
+/// what the code under test reads.
+#[cfg(test)]
+impl crate::book::component::PairState for MockProtocolSim {
+    fn base_token(&self) -> &Token {
+        self.base_token()
+    }
+
+    fn quote_token(&self) -> &Token {
+        self.quote_token()
+    }
+
+    fn directions(&self) -> Vec<(Bytes, Bytes)> {
+        self.directions()
     }
 }
 
@@ -1453,7 +1600,7 @@ impl ProtocolSim for MockProtocolSim {
 mod tests {
     use std::str::FromStr;
 
-    use alloy::primitives::address;
+    use alloy::primitives::{address, aliases::U112};
     use mockall::predicate::*;
     use rstest::*;
     use tycho_client::feed::BlockHeader;
@@ -1611,8 +1758,8 @@ mod tests {
             (
                 "univ2".to_string(),
                 Box::new(crate::evm::protocol::uniswap_v2::state::UniswapV2State::new(
-                    U256::from(1_000_000u64),
-                    U256::from(1_000_000u64),
+                    U112::from(1_000_000u64),
+                    U112::from(1_000_000u64),
                 )) as Box<dyn ProtocolSim>,
             ),
         ]);
@@ -1693,6 +1840,29 @@ mod tests {
         assert_eq!(res2.states.len(), 1);
         assert_eq!(res1.sync_states.len(), 1);
         assert_eq!(res2.sync_states.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_decode_publishes_labelled_components() {
+        let mut decoder = setup_decoder(true).await;
+        decoder.label_components("uniswap_v2", "fallback:uniswap_v2".to_string());
+
+        let msg = load_test_msg("uniswap_v2_snapshot");
+        let update = decoder
+            .decode(&msg)
+            .await
+            .expect("decode failure");
+
+        // The label changes only the protocol system: the id and the decoded state stay.
+        assert_eq!(update.states.len(), 1);
+        let (id, component) = update
+            .new_pairs
+            .iter()
+            .next()
+            .expect("one new pair");
+        assert_eq!(component.protocol_system, "fallback:uniswap_v2");
+        assert_eq!(component.id.to_string(), *id);
+        assert!(update.states.contains_key(id));
     }
 
     #[tokio::test]
@@ -1822,9 +1992,8 @@ mod tests {
             Ok(res) => {
                 if !skip_failures {
                     panic!("Expected failures to be raised")
-                } else {
-                    assert_eq!(res.states.len(), 0);
                 }
+                assert_eq!(res.states.len(), 0);
             }
         }
     }
@@ -1919,6 +2088,11 @@ mod tests {
             state
                 .contracts_map
                 .insert(hook.clone(), HashSet::from([pool_id.clone(), quiet_pool_id.clone()]));
+            for id in [&pool_id, &quiet_pool_id] {
+                state
+                    .components
+                    .insert(id.clone(), component_with_protocol_system(id, "uniswap_v4_hooks"));
+            }
         }
 
         let deltas = BlockAggregatedChanges {
@@ -1987,6 +2161,323 @@ mod tests {
                 .unwrap();
             assert!(stored.pending_overrides().is_none(), "confirmed state is never overlaid");
         }
+    }
+
+    fn component_with_protocol_system(id: &str, protocol_system: &str) -> ProtocolComponent {
+        ProtocolComponent::new(
+            Bytes::from(id.as_bytes().to_vec()),
+            protocol_system.to_string(),
+            "test".to_string(),
+            Chain::Ethereum,
+            vec![],
+            vec![],
+            HashMap::new(),
+            Bytes::default(),
+            chrono::NaiveDateTime::default(),
+        )
+    }
+
+    /// Builds account deltas that set slot 0 of `account` to `value`.
+    fn account_write(
+        account: &Bytes,
+        value: u8,
+    ) -> HashMap<Bytes, tycho_common::models::contract::AccountDelta> {
+        use tycho_common::models::{contract::AccountDelta, ChangeType as ModelChangeType};
+
+        HashMap::from([(
+            account.clone(),
+            AccountDelta::new(
+                Chain::Ethereum,
+                account.clone(),
+                HashMap::from([(Bytes::from(vec![0u8]), Some(Bytes::from(vec![value])))]),
+                None,
+                None,
+                ModelChangeType::Update,
+            ),
+        )])
+    }
+
+    /// Builds a state delta for `pool_id` that sets its `reserves` attribute.
+    fn reserves_delta(
+        pool_id: &str,
+    ) -> HashMap<String, tycho_common::models::protocol::ProtocolComponentStateDelta> {
+        use tycho_common::models::protocol::ProtocolComponentStateDelta;
+
+        HashMap::from([(
+            pool_id.to_string(),
+            ProtocolComponentStateDelta {
+                component_id: pool_id.to_string(),
+                updated_attributes: HashMap::from([(
+                    "reserves".to_string(),
+                    Bytes::from(vec![1u8]),
+                )]),
+                deleted_attributes: HashSet::new(),
+                created_attributes: HashSet::new(),
+            },
+        )])
+    }
+
+    /// Whether `overrides` are `PendingOverrides` that set slot 0 of `account` to `value`.
+    fn sets_slot_zero(overrides: &Arc<dyn Any + Send + Sync>, account: &Bytes, value: u8) -> bool {
+        overrides
+            .downcast_ref::<PendingOverrides>()
+            .and_then(|pending| pending.storage.as_ref())
+            .and_then(|storage| storage.get(&Address::from_slice(account)))
+            .and_then(|slots| slots.get(&U256::ZERO))
+            .is_some_and(|slot| *slot == U256::from(value))
+    }
+
+    /// Builds a decoder that stores `stored` as `pool_id` and links it to `account`. Adds a
+    /// component of `protocol_system` for the pool only when `protocol_system` is `Some`.
+    async fn decoder_with_linked_pool(
+        pool_id: &str,
+        stored: MockProtocolSim,
+        account: &Bytes,
+        protocol_system: Option<&str>,
+    ) -> TychoStreamDecoder<BlockHeader> {
+        let decoder = TychoStreamDecoder::<BlockHeader>::new(Chain::Ethereum);
+        {
+            let mut state = decoder.state.write().await;
+            state
+                .states
+                .insert(pool_id.to_string(), Box::new(stored));
+            state
+                .contracts_map
+                .insert(account.clone(), HashSet::from([pool_id.to_string()]));
+            if let Some(protocol_system) = protocol_system {
+                state.components.insert(
+                    pool_id.to_string(),
+                    component_with_protocol_system(pool_id, protocol_system),
+                );
+            }
+        }
+        decoder
+    }
+
+    /// When one extractor has both a state delta for a pool and a write to an account linked to
+    /// that pool, the decoder clones the pool once, applies the delta with the extractor's
+    /// component balances, then sets the overrides on that clone.
+    #[tokio::test]
+    async fn test_apply_deltas_ephemeral_applies_state_delta_before_overrides() {
+        use tycho_common::models::protocol::ComponentBalance;
+
+        let pool_id = "0xpool";
+        let account = Bytes::from(vec![5u8; 20]);
+        let token = Bytes::from(vec![3u8; 20]);
+        let mut sequence = mockall::Sequence::new();
+        let mut clone = MockProtocolSim::new();
+        let expected_token = token.clone();
+        clone
+            .expect_delta_transition()
+            .withf(move |delta, _, balances| {
+                delta
+                    .updated_attributes
+                    .contains_key("reserves") &&
+                    balances.component_balances[pool_id][&expected_token] == vec![7u8]
+            })
+            .times(1)
+            .in_sequence(&mut sequence)
+            .returning(|_, _, _| Ok(()));
+        clone
+            .expect_set_pending_overrides()
+            .times(1)
+            .in_sequence(&mut sequence)
+            .returning(|_| Ok(()));
+        let mut stored = MockProtocolSim::new();
+        stored
+            .expect_clone_box()
+            .times(1)
+            .return_once(move || Box::new(clone));
+        let decoder =
+            decoder_with_linked_pool(pool_id, stored, &account, Some("uniswap_v4_hooks")).await;
+        let balance = ComponentBalance::new(
+            token.clone(),
+            Bytes::from(vec![7u8]),
+            7.0,
+            Bytes::default(),
+            pool_id,
+        );
+        let pending = HashMap::from([(
+            "uniswap_v4_hooks".to_string(),
+            BlockAggregatedChanges {
+                state_deltas: reserves_delta(pool_id),
+                account_deltas: account_write(&account, 1),
+                component_balances: HashMap::from([(
+                    pool_id.to_string(),
+                    HashMap::from([(token, balance)]),
+                )]),
+                ..Default::default()
+            },
+        )]);
+
+        let update = decoder
+            .apply_deltas_ephemeral(&pending, BlockHeader { number: 10, ..Default::default() })
+            .await
+            .unwrap();
+
+        assert!(update.states.contains_key(pool_id));
+    }
+
+    /// When an extractor writes an account linked to a pool of another protocol system, or to a
+    /// pool with no component, the decoder neither clones the pool nor sets overrides on it.
+    #[rstest]
+    #[case::other_protocol_system(Some("fluid_v1"), "vm:curve")]
+    #[case::no_component(None, "fluid_v1")]
+    #[tokio::test]
+    async fn test_apply_deltas_ephemeral_skips_pools_of_other_protocol_systems(
+        #[case] pool_protocol_system: Option<&str>,
+        #[case] extractor_key: &str,
+    ) {
+        let account = Bytes::from(vec![6u8; 20]);
+        let mut stored = MockProtocolSim::new();
+        stored.expect_clone_box().times(0);
+        let decoder =
+            decoder_with_linked_pool("0xpool", stored, &account, pool_protocol_system).await;
+        let pending = HashMap::from([(
+            extractor_key.to_string(),
+            BlockAggregatedChanges {
+                account_deltas: account_write(&account, 1),
+                ..Default::default()
+            },
+        )]);
+
+        let update = decoder
+            .apply_deltas_ephemeral(&pending, BlockHeader { number: 10, ..Default::default() })
+            .await
+            .unwrap();
+
+        assert!(update.states.is_empty());
+    }
+
+    /// When two extractors write the same account, linked to one pool of each, each pool takes
+    /// only its own extractor's overrides, whatever order the extractors run in.
+    #[tokio::test]
+    async fn test_apply_deltas_ephemeral_gives_each_pool_its_own_extractors_overrides() {
+        let account = Bytes::from(vec![8u8; 20]);
+        let pools = [("0xfluid", "fluid_v1", 1u8), ("0xhooked", "uniswap_v4_hooks", 2u8)];
+        let decoder = TychoStreamDecoder::<BlockHeader>::new(Chain::Ethereum);
+        {
+            let mut state = decoder.state.write().await;
+            for (pool_id, protocol_system, value) in pools {
+                let expected_account = account.clone();
+                let mut clone = MockProtocolSim::new();
+                clone
+                    .expect_delta_transition()
+                    .returning(|_, _, _| Ok(()));
+                clone
+                    .expect_set_pending_overrides()
+                    .withf(move |overrides| sets_slot_zero(overrides, &expected_account, value))
+                    .times(1)
+                    .returning(|_| Ok(()));
+                let mut stored = MockProtocolSim::new();
+                stored
+                    .expect_clone_box()
+                    .times(1)
+                    .return_once(move || Box::new(clone));
+                state
+                    .states
+                    .insert(pool_id.to_string(), Box::new(stored));
+                state.components.insert(
+                    pool_id.to_string(),
+                    component_with_protocol_system(pool_id, protocol_system),
+                );
+            }
+            state.contracts_map.insert(
+                account.clone(),
+                pools
+                    .map(|(pool_id, ..)| pool_id.to_string())
+                    .into(),
+            );
+        }
+        let pending: HashMap<String, BlockAggregatedChanges> = pools
+            .into_iter()
+            .map(|(_, protocol_system, value)| {
+                let changes = BlockAggregatedChanges {
+                    account_deltas: account_write(&account, value),
+                    ..Default::default()
+                };
+                (protocol_system.to_string(), changes)
+            })
+            .collect();
+
+        let update = decoder
+            .apply_deltas_ephemeral(&pending, BlockHeader { number: 10, ..Default::default() })
+            .await
+            .unwrap();
+
+        assert_eq!(update.states.len(), 2);
+    }
+
+    /// The decoder links pools by the `pending_deltas` key and ignores
+    /// `BlockAggregatedChanges::extractor`.
+    #[tokio::test]
+    async fn test_apply_deltas_ephemeral_links_pools_by_pending_deltas_key() {
+        let pool_id = "0xfluid";
+        let account = Bytes::from(vec![6u8; 20]);
+        let mut clone = MockProtocolSim::new();
+        clone
+            .expect_delta_transition()
+            .returning(|_, _, _| Ok(()));
+        clone
+            .expect_set_pending_overrides()
+            .times(1)
+            .returning(|_| Ok(()));
+        let mut stored = MockProtocolSim::new();
+        stored
+            .expect_clone_box()
+            .times(1)
+            .return_once(move || Box::new(clone));
+        let decoder = decoder_with_linked_pool(pool_id, stored, &account, Some("fluid_v1")).await;
+        let pending = HashMap::from([(
+            "fluid_v1".to_string(),
+            BlockAggregatedChanges {
+                extractor: "fluid".to_string(),
+                account_deltas: account_write(&account, 1),
+                ..Default::default()
+            },
+        )]);
+
+        let update = decoder
+            .apply_deltas_ephemeral(&pending, BlockHeader { number: 10, ..Default::default() })
+            .await
+            .unwrap();
+
+        assert!(update.states.contains_key(pool_id));
+    }
+
+    /// When a pool's own state delta fails, the decoder leaves the pool out of the update, even
+    /// when the same extractor writes an account linked to it.
+    #[tokio::test]
+    async fn test_apply_deltas_ephemeral_leaves_out_a_pool_whose_own_delta_failed() {
+        let pool_id = "0xpool";
+        let account = Bytes::from(vec![5u8; 20]);
+        let mut stored = MockProtocolSim::new();
+        stored
+            .expect_clone_box()
+            .times(1)
+            .returning(|| {
+                let mut clone = MockProtocolSim::new();
+                clone
+                    .expect_delta_transition()
+                    .returning(|_, _, _| Err(TransitionError::DecodeError("reserves".to_string())));
+                Box::new(clone)
+            });
+        let decoder = decoder_with_linked_pool(pool_id, stored, &account, Some("fluid_v1")).await;
+        let pending = HashMap::from([(
+            "fluid_v1".to_string(),
+            BlockAggregatedChanges {
+                state_deltas: reserves_delta(pool_id),
+                account_deltas: account_write(&account, 1),
+                ..Default::default()
+            },
+        )]);
+
+        let update = decoder
+            .apply_deltas_ephemeral(&pending, BlockHeader { number: 10, ..Default::default() })
+            .await
+            .unwrap();
+
+        assert!(!update.states.contains_key(pool_id));
     }
 
     #[test]
@@ -2302,5 +2793,142 @@ mod tests {
         assert!(!decoder.admits("x", &component_with_id("b")));
         assert!(decoder.admits("x", &component_with_id("c")));
         assert!(decoder.admits("y", &component_with_id("a")));
+    }
+
+    /// A message with one empty state message per entry, each at its own header and sync state.
+    fn round_msg(entries: &[(&str, BlockHeader, SynchronizerState)]) -> FeedMessage<BlockHeader> {
+        use tycho_client::feed::synchronizer::{Snapshot, StateSyncMessage};
+
+        FeedMessage {
+            state_msgs: entries
+                .iter()
+                .map(|(name, header, _)| {
+                    (
+                        name.to_string(),
+                        StateSyncMessage {
+                            header: header.clone(),
+                            snapshots: Snapshot {
+                                states: HashMap::new(),
+                                vm_storage: HashMap::new(),
+                            },
+                            deltas: None,
+                            removed_components: HashMap::new(),
+                        },
+                    )
+                })
+                .collect(),
+            sync_states: entries
+                .iter()
+                .map(|(name, _, state)| (name.to_string(), state.clone()))
+                .collect(),
+        }
+    }
+
+    /// Decodes a fresh `round_msg(entries)` 20 times and returns the block of each update. Each
+    /// message has its own `HashMap` seed, so the iteration order of its streams varies.
+    async fn decoded_blocks(entries: &[(&str, BlockHeader, SynchronizerState)]) -> HashSet<u64> {
+        let decoder = TychoStreamDecoder::<BlockHeader>::new(Chain::Ethereum);
+        let mut blocks = HashSet::new();
+        for _ in 0..20 {
+            let update = decoder
+                .decode(&round_msg(entries))
+                .await
+                .expect("decode failed");
+            blocks.insert(update.block_number);
+        }
+        blocks
+    }
+
+    /// A stream far behind the tip, such as one replaying an extractor that is still syncing,
+    /// must not set the block of the update.
+    #[tokio::test]
+    async fn test_decode_with_stream_behind_tip() {
+        let tip = header_at(2_000, 24_000, None);
+        let behind = header_at(1_000, 12_000, None);
+
+        let blocks = decoded_blocks(&[
+            ("uniswap_v2", tip.clone(), SynchronizerState::Ready(tip)),
+            ("ekubo_v3", behind.clone(), SynchronizerState::Stale(behind)),
+        ])
+        .await;
+
+        assert_eq!(blocks, HashSet::from([2_000]));
+    }
+
+    /// After a revert, a Ready stream's header names the block the chain went back to. A stream
+    /// that has not seen the revert yet can hold a higher block, which must not win.
+    #[tokio::test]
+    async fn test_decode_revert_with_delayed_stream_above_it() {
+        let revert = BlockHeader { revert: true, ..header_at(98, 1_176, None) };
+        let delayed = header_at(99, 1_188, None);
+
+        let blocks = decoded_blocks(&[
+            ("uniswap_v2", revert.clone(), SynchronizerState::Ready(revert)),
+            ("ekubo_v3", delayed.clone(), SynchronizerState::Delayed(delayed)),
+        ])
+        .await;
+
+        assert_eq!(blocks, HashSet::from([98]));
+    }
+
+    /// With no Ready stream, the update takes the newest header in the message.
+    #[tokio::test]
+    async fn test_decode_without_ready_stream() {
+        let newer = header_at(2_000, 24_000, None);
+        let older = header_at(1_000, 12_000, None);
+
+        let blocks = decoded_blocks(&[
+            ("uniswap_v2", newer.clone(), SynchronizerState::Delayed(newer)),
+            ("ekubo_v3", older.clone(), SynchronizerState::Stale(older)),
+        ])
+        .await;
+
+        assert_eq!(blocks, HashSet::from([2_000]));
+    }
+
+    /// Ready streams on partials of the same block: the highest partial index sets the block.
+    #[test]
+    fn test_round_header_ready_partials() {
+        let lower = header_at(101, 1_212, Some(1));
+        let higher = BlockHeader { hash: Bytes::from([1u8; 32]), ..header_at(101, 1_212, Some(2)) };
+
+        // Each message has its own `HashMap` seed, so the iteration order of its streams varies.
+        for _ in 0..20 {
+            let msg = round_msg(&[
+                ("uniswap_v2", lower.clone(), SynchronizerState::Ready(lower.clone())),
+                ("ekubo_v3", higher.clone(), SynchronizerState::Ready(higher.clone())),
+            ]);
+            assert_eq!(TychoStreamDecoder::<BlockHeader>::round_header(&msg), Some(&higher));
+        }
+    }
+
+    /// A Ready stream's revert wins over another Ready stream's new block.
+    #[tokio::test]
+    async fn test_decode_ready_revert_and_new_block() {
+        let revert = BlockHeader { revert: true, ..header_at(98, 1_176, None) };
+        let next = header_at(101, 1_212, None);
+
+        let blocks = decoded_blocks(&[
+            ("uniswap_v2", revert.clone(), SynchronizerState::Ready(revert)),
+            ("ekubo_v3", next.clone(), SynchronizerState::Ready(next)),
+        ])
+        .await;
+
+        assert_eq!(blocks, HashSet::from([98]));
+    }
+
+    /// Ready streams reverting to different blocks: the deepest revert sets the block.
+    #[tokio::test]
+    async fn test_decode_ready_reverts_of_different_depths() {
+        let deep = BlockHeader { revert: true, ..header_at(97, 1_164, None) };
+        let shallow = BlockHeader { revert: true, ..header_at(99, 1_188, None) };
+
+        let blocks = decoded_blocks(&[
+            ("uniswap_v2", shallow.clone(), SynchronizerState::Ready(shallow)),
+            ("ekubo_v3", deep.clone(), SynchronizerState::Ready(deep)),
+        ])
+        .await;
+
+        assert_eq!(blocks, HashSet::from([97]));
     }
 }

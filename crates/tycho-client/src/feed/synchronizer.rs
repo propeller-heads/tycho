@@ -45,6 +45,21 @@ use crate::{
 pub const DEFAULT_SNAPSHOT_JITTER: Duration = Duration::from_secs(60);
 /// Lowest accepted maximum delay before a restarted synchronizer requests a snapshot.
 pub const MIN_SNAPSHOT_JITTER: Duration = Duration::from_secs(5);
+/// Background snapshot backoff after the first transient failure.
+const SNAPSHOT_BACKOFF_BASE: Duration = Duration::from_secs(1);
+/// Longest background snapshot backoff.
+const SNAPSHOT_BACKOFF_MAX: Duration = Duration::from_secs(300);
+/// Messages a synchronizer can queue for the block synchronizer before its send waits.
+pub(crate) const SYNC_CHANNEL_CAPACITY: usize = 15;
+
+/// Returns the background snapshot backoff after `failures` consecutive transient failures.
+/// One failure gives [`SNAPSHOT_BACKOFF_BASE`]; each further failure doubles it, up to
+/// [`SNAPSHOT_BACKOFF_MAX`].
+fn snapshot_backoff_duration(failures: u32) -> Duration {
+    SNAPSHOT_BACKOFF_BASE
+        .saturating_mul(2u32.saturating_pow(failures.saturating_sub(1)))
+        .min(SNAPSHOT_BACKOFF_MAX)
+}
 
 #[derive(Error, Debug)]
 pub enum SynchronizerError {
@@ -100,7 +115,9 @@ impl SynchronizerError {
             SynchronizerError::Timeout(_) |
             SynchronizerError::ConnectionError(_) |
             SynchronizerError::ConnectionClosed => true,
-            _ => false,
+            SynchronizerError::ChannelError(_) |
+            SynchronizerError::CloseError(_) |
+            SynchronizerError::Internal(_) => false,
         }
     }
 }
@@ -115,11 +132,20 @@ impl From<DeltasError> for SynchronizerError {
     fn from(err: DeltasError) -> Self {
         match err {
             DeltasError::NotConnected => SynchronizerError::ConnectionClosed,
-            _ => SynchronizerError::ConnectionError(err.to_string()),
+            DeltasError::UriParsing(..) |
+            DeltasError::SubscriptionAlreadyPending |
+            DeltasError::ServerError(_) |
+            DeltasError::TransportError(_) |
+            DeltasError::BufferFull |
+            DeltasError::AlreadyConnected |
+            DeltasError::ConnectionClosed |
+            DeltasError::ConnectionError(_) |
+            DeltasError::Fatal(_) => SynchronizerError::ConnectionError(err.to_string()),
         }
     }
 }
 
+#[expect(clippy::struct_excessive_bools, reason = "each bool is an independent feature toggle")]
 pub struct ProtocolStateSynchronizer<R: RPCClient, D: DeltasClient> {
     extractor_id: ExtractorIdentity,
     retrieve_balances: bool,
@@ -148,6 +174,30 @@ pub struct ProtocolStateSynchronizer<R: RPCClient, D: DeltasClient> {
     /// from the moment it's queued until its snapshot is successfully applied (at which point it
     /// moves into `component_tracker.components`).
     snapshot_queue: HashMap<String, SnapshotStatus>,
+    /// Backoff started by a transient background snapshot failure and reset by the next
+    /// successful one. It covers the whole extractor because a stale snapshot block or a rate
+    /// limit fails every component's request, not only the one that failed.
+    snapshot_backoff: Option<SnapshotBackoff>,
+    /// Components unpaused while starting, by a consumed message or during the gap before a
+    /// restart, that the synchronizer has not acted on yet. It keeps them until it sends the first
+    /// message, so a failed start attempt does not lose them. The tracker skips the ones a later
+    /// message paused again.
+    unpaused_while_starting: HashSet<String>,
+    /// Components a restart stopped tracking because they are paused, which no sent message has
+    /// reported as removed yet.
+    removed_while_starting: HashMap<String, ProtocolComponent>,
+}
+
+/// An extractor's background snapshot backoff.
+#[derive(Debug, Clone, Copy)]
+struct SnapshotBackoff {
+    /// When the failure that started this backoff was drained. Results of tasks spawned before
+    /// it neither reset nor lengthen the backoff.
+    started_at: Instant,
+    /// No background snapshot is fetched before this instant.
+    retry_at: Instant,
+    /// Consecutive transient failures; sets the length of the next backoff.
+    failures: u32,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -233,14 +283,18 @@ enum SnapshotStatus {
     Deferred,
     /// A background snapshot task has been spawned and is in-flight.
     InFlight,
-    /// The last fetch attempt failed transiently; will be re-queued on the next delta.
-    RetryNext,
+    /// Waiting for the extractor's snapshot backoff to end; the component is re-queued on the
+    /// first delta after it.
+    Backoff,
     /// The fetch failed permanently; component is excluded until the synchronizer restarts.
     Blacklisted,
 }
 
 struct SnapshotFetchResult {
     components: HashMap<String, ProtocolComponent>,
+    /// Ids of the requested components the server reported as paused. `components` leaves
+    /// them out.
+    paused_component_ids: HashSet<String>,
     contract_ids: HashSet<Bytes>,
     dci_update: DCIUpdate,
     snapshot: Snapshot,
@@ -250,6 +304,7 @@ struct SnapshotFetchResult {
 struct SnapshotTask {
     component_ids: Vec<String>,
     snapshot_block: u64,
+    spawned_at: Instant,
     receiver: oneshot::Receiver<Result<SnapshotFetchResult, SynchronizerError>>,
 }
 
@@ -367,14 +422,19 @@ async fn fetch_snapshot<R: RPCClient>(
 
 /// Fetches a snapshot for new components not yet in the tracker. Calls `get_protocol_components`
 /// to resolve the components, then delegates to `fetch_snapshot`.
+///
+/// Leaves out the components the server reports as paused, except those in `unpaused_by_event`:
+/// an unpause event is at least as new as the server's answer.
 async fn fetch_snapshot_background<R: RPCClient>(
     rpc_client: R,
     component_ids: Vec<String>,
+    unpaused_by_event: HashSet<String>,
     params: FetchSnapshotParams,
 ) -> Result<SnapshotFetchResult, SynchronizerError> {
     if component_ids.is_empty() {
         return Ok(SnapshotFetchResult {
             components: HashMap::new(),
+            paused_component_ids: HashSet::new(),
             contract_ids: HashSet::new(),
             dci_update: DCIUpdate::default(),
             snapshot: Snapshot::default(),
@@ -384,11 +444,20 @@ async fn fetch_snapshot_background<R: RPCClient>(
 
     let request = crate::rpc::ProtocolComponentsParams::new(params.chain, &params.protocol_system)
         .with_component_ids(component_ids);
-    let components: HashMap<String, ProtocolComponent> = rpc_client
+    let response = rpc_client
         .get_protocol_components(request)
         .await?
-        .into_data()
+        .into_data();
+    let paused_component_ids: HashSet<String> = response
+        .paused_component_ids()
+        .iter()
+        .filter(|id| !unpaused_by_event.contains(*id))
+        .cloned()
+        .collect();
+    let components: HashMap<String, ProtocolComponent> = response
+        .into_components()
         .into_iter()
+        .filter(|pc| !paused_component_ids.contains(&pc.id))
         .map(|pc| (pc.id.clone(), pc))
         .collect();
 
@@ -401,7 +470,14 @@ async fn fetch_snapshot_background<R: RPCClient>(
     let (snapshot, dci_update, contract_ids) =
         fetch_snapshot(&rpc_client, components.clone(), contract_ids, &params).await?;
 
-    Ok(SnapshotFetchResult { components, contract_ids, dci_update, snapshot, snapshot_block })
+    Ok(SnapshotFetchResult {
+        components,
+        paused_component_ids,
+        contract_ids,
+        dci_update,
+        snapshot,
+        snapshot_block,
+    })
 }
 
 impl<R, D> ProtocolStateSynchronizer<R, D>
@@ -412,7 +488,15 @@ where
     D: DeltasClient + Clone + Send + Sync + 'static,
 {
     /// Creates a new state synchronizer.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public API; grouping the arguments into a params struct or builder is a breaking change"
+    )]
+    #[expect(
+        clippy::needless_pass_by_value,
+        clippy::fn_params_excessive_bools,
+        reason = "public API; taking `&ExtractorIdentity` and replacing the bool flags with an options type are breaking changes"
+    )]
     pub fn new(
         extractor_id: ExtractorIdentity,
         retrieve_balances: bool,
@@ -450,6 +534,9 @@ where
             snapshot_tasks: Vec::new(),
             buffered_deltas: Vec::new(),
             snapshot_queue: HashMap::new(),
+            snapshot_backoff: None,
+            unpaused_while_starting: HashSet::new(),
+            removed_while_starting: HashMap::new(),
         }
     }
 
@@ -502,7 +589,7 @@ where
     #[instrument(skip(self, block_tx, end_rx), fields(extractor_id = %self.extractor_id))]
     async fn state_sync(
         &mut self,
-        block_tx: &mut Sender<SyncResult<StateSyncMessage<BlockHeader>>>,
+        block_tx: &Sender<SyncResult<StateSyncMessage<BlockHeader>>>,
         mut end_rx: oneshot::Receiver<()>,
         snapshot_delay: Duration,
     ) -> Result<(), Box<SyncError>> {
@@ -519,6 +606,8 @@ where
             Ok(result) => result,
             Err(e) => return Err(Box::new((e.into(), Some(end_rx)))),
         };
+        self.component_tracker
+            .forget_pause_events();
 
         let result = async {
             info!("Waiting for deltas...");
@@ -535,14 +624,14 @@ where
             // Messages keep arriving during the delay, so we discard them instead of sleeping:
             // a sleep would overflow the subscription buffer on fast chains.
             let mut snapshot_not_before: Option<Instant> = None;
-            let (msg, header) = 'init: loop {
+            let (mut msg, header) = 'init: loop {
                 let mut warned_waiting_for_new_block = false;
                 let mut warned_skipping_synced = false;
                 let mut first_msg = loop {
                     let msg = select! {
                         deltas_result = timeout(Duration::from_secs(self.timeout), msg_rx.recv()) => {
                             deltas_result
-                                .map_err(|_| {
+                                .map_err(|_elapsed| {
                                     SynchronizerError::Timeout(format!(
                                         "First deltas took longer than {t}s to arrive",
                                         t = self.timeout
@@ -559,6 +648,11 @@ where
                             return Ok(());
                         }
                     };
+
+                    // The server sends each pause once, so record it even from a skipped message.
+                    self.component_tracker.record_pause_events(&msg);
+                    self.unpaused_while_starting
+                        .extend(msg.unpaused_components.iter().cloned());
 
                     let incoming: BlockHeader = (&msg).into();
 
@@ -624,16 +718,17 @@ where
                     break msg;
                 };
 
+                let header: BlockHeader = (&first_msg).into();
+                self.apply_missed_pauses(&header).await?;
                 self.filter_deltas(&mut first_msg);
 
                 // initial snapshot
                 info!(height = first_msg.get_block().number, "First deltas received");
-                let header: BlockHeader = (&first_msg).into();
                 let deltas_msg = StateSyncMessage {
                     header: header.clone(),
                     snapshots: Default::default(),
                     deltas: Some(first_msg),
-                    removed_components: Default::default(),
+                    removed_components: HashMap::new(),
                 };
 
                 // If possible skip retrieving snapshots
@@ -730,11 +825,13 @@ where
                         removed_components: HashMap::new(),
                     };
                     break 'init (snapshot_msg.merge(deltas_msg), header);
-                } else {
-                    break 'init (deltas_msg, header);
                 }
+                break 'init (deltas_msg, header);
             };
 
+            msg.removed_components
+                .extend(std::mem::take(&mut self.removed_while_starting));
+            self.unpaused_while_starting.clear();
             block_tx.send(Ok(msg)).await?;
             self.last_synced_block = Some(header);
             loop {
@@ -743,6 +840,11 @@ where
                         if let Some(mut deltas) = deltas_opt {
                             let header: BlockHeader = (&deltas).into();
                             debug!(block_number=?header.number, "Received delta message");
+
+                            // Filter before draining: it records the block's pauses, so the drain
+                            // drops a snapshot whose component this block pauses.
+                            let (to_add, to_remove) =
+                                self.component_tracker.filter_updated_components(&deltas);
 
                             // Buffer unfiltered delta while any snapshot task is in-flight.
                             if !self.snapshot_tasks.is_empty() {
@@ -766,23 +868,21 @@ where
                             }
 
                             let (snapshots, removed_components) = {
-                                let (to_add, to_remove) =
-                                    self.component_tracker.filter_updated_components(&deltas);
+                                self.remove_from_backoff(&to_remove);
 
-                                // Harvest transient retries now so they feed into truly_new.
-                                // TVL changes are not re-emitted, so without explicit re-queuing
-                                // a transiently failed component would never be retried.
-                                // Remove from the map first so the truly_new filter below treats
-                                // them the same as brand-new components.
-                                let retry_ids: Vec<String> = self
-                                    .snapshot_queue
-                                    .iter()
-                                    .filter(|(_, s)| matches!(s, SnapshotStatus::RetryNext))
-                                    .map(|(id, _)| id.clone())
-                                    .collect();
-                                for id in &retry_ids {
-                                    self.snapshot_queue.remove(id);
-                                }
+                                // Once the backoff has ended, take the waiting components out of
+                                // `snapshot_queue`, so the `truly_new` filter below treats them
+                                // like brand-new components. TVL changes are not re-emitted, so
+                                // without this a component that failed transiently would never be
+                                // retried.
+                                let retry_ids: Vec<String> = if self.in_snapshot_backoff() {
+                                    Vec::new()
+                                } else {
+                                    self.snapshot_queue
+                                        .extract_if(|_, s| matches!(s, SnapshotStatus::Backoff))
+                                        .map(|(id, _)| id)
+                                        .collect()
+                                };
 
                                 // Components not yet tracked and not in the staged state machine
                                 // (not in-flight, not deferred, not blacklisted). Merges
@@ -843,13 +943,15 @@ where
                                         );
                                         self.spawn_snapshot_task(
                                             to_fire,
-                                            snapshot_header,
+                                            &snapshot_header,
                                             &deltas,
                                         );
                                     }
 
                                     // Accumulate truly_new into the deferred set for the current
-                                    // block; they will be fired when the next block arrives.
+                                    // block; they will be fired when the next block arrives,
+                                    // unless a snapshot backoff is running, in which case they
+                                    // move to `Backoff`.
                                     for id in truly_new {
                                         self.snapshot_queue
                                             .insert(id, SnapshotStatus::Deferred);
@@ -863,7 +965,7 @@ where
                                     );
                                     let snapshot_header =
                                         BlockHeader { revert: false, ..header.clone() };
-                                    self.spawn_snapshot_task(truly_new, snapshot_header, &deltas);
+                                    self.spawn_snapshot_task(truly_new, &snapshot_header, &deltas);
                                 }
 
                                 let snapshots = background_snapshots;
@@ -908,14 +1010,13 @@ where
 
         // This cleanup code now runs regardless of how the function exits (error or channel close)
         warn!(last_synced_block = ?&self.last_synced_block, "Deltas processing ended.");
-        //Ignore error
-        let _ = self
+        if let Err(err) = self
             .deltas_client
             .unsubscribe(subscription_id)
             .await
-            .map_err(|err| {
-                warn!(err=?err, "Unsubscribing from deltas on cleanup failed!");
-            });
+        {
+            warn!(err=?err, "Unsubscribing from deltas on cleanup failed!");
+        }
 
         // Handle the result: if it succeeded, we're done. If it errored, we need to determine
         // whether the end_rx was consumed (close signal received) or not
@@ -988,15 +1089,49 @@ where
         }
     }
 
+    /// Returns true while the extractor's snapshot backoff runs.
+    fn in_snapshot_backoff(&self) -> bool {
+        self.snapshot_backoff
+            .is_some_and(|backoff| Instant::now() < backoff.retry_at)
+    }
+
+    /// Marks `component_ids` as `SnapshotStatus::Backoff` in `snapshot_queue`, to be fetched when
+    /// the backoff ends.
+    fn queue_in_backoff(&mut self, component_ids: Vec<String>) {
+        debug!(
+            components = ?component_ids,
+            extractor = %self.extractor_id.name,
+            "snapshot_queued_in_backoff"
+        );
+        for id in component_ids {
+            self.snapshot_queue
+                .insert(id, SnapshotStatus::Backoff);
+        }
+    }
+
+    /// Removes the components of `component_ids` that wait for the snapshot backoff from the
+    /// queue, so they are not fetched when it ends.
+    fn remove_from_backoff(&mut self, component_ids: &[String]) {
+        for id in component_ids {
+            if self.snapshot_queue.get(id) == Some(&SnapshotStatus::Backoff) {
+                self.snapshot_queue.remove(id);
+            }
+        }
+    }
+
     /// Spawns a background snapshot task for `component_ids` at `snapshot_header`. If no other
     /// task is already in-flight, starts buffering deltas from `current_delta` so the snapshot
-    /// can be brought up to date when the task drains.
+    /// can be brought up to date when the task drains. While a snapshot backoff runs, queues the
+    /// components to wait for it instead.
     fn spawn_snapshot_task(
         &mut self,
         component_ids: Vec<String>,
-        snapshot_header: BlockHeader,
+        snapshot_header: &BlockHeader,
         current_delta: &BlockAggregatedChanges,
     ) {
+        if self.in_snapshot_backoff() {
+            return self.queue_in_backoff(component_ids);
+        }
         let snapshot_block = snapshot_header.number;
 
         if self.snapshot_tasks.is_empty() {
@@ -1015,15 +1150,32 @@ where
             include_tvl: self.include_tvl,
         };
         let ids = component_ids.clone();
+        let unpaused_by_event: HashSet<String> = component_ids
+            .iter()
+            .filter(|id| {
+                self.component_tracker
+                    .unpaused_by_event(id)
+            })
+            .cloned()
+            .collect();
         tokio::spawn(async move {
-            let _ = tx.send(fetch_snapshot_background(rpc, ids, bg_params).await);
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "the receiver is dropped only when the synchronizer has shut down"
+            )]
+            let _ =
+                tx.send(fetch_snapshot_background(rpc, ids, unpaused_by_event, bg_params).await);
         });
         for id in &component_ids {
             self.snapshot_queue
                 .insert(id.clone(), SnapshotStatus::InFlight);
         }
-        self.snapshot_tasks
-            .push(SnapshotTask { component_ids, snapshot_block, receiver: rx });
+        self.snapshot_tasks.push(SnapshotTask {
+            component_ids,
+            snapshot_block,
+            spawned_at: Instant::now(),
+            receiver: rx,
+        });
     }
 
     /// Drains any background snapshot tasks that have completed. Returns a `Snapshot` containing
@@ -1034,7 +1186,7 @@ where
 
         for mut p in pending {
             match p.receiver.try_recv() {
-                Ok(Ok(fetch_result)) => {
+                Ok(Ok(mut fetch_result)) => {
                     debug!(
                         components = ?p.component_ids,
                         extractor = %self.extractor_id.name,
@@ -1043,6 +1195,15 @@ where
                     for id in &p.component_ids {
                         self.snapshot_queue.remove(id);
                     }
+                    // A task spawned before the backoff started says nothing about whether the
+                    // failure that started it has cleared.
+                    if self
+                        .snapshot_backoff
+                        .is_none_or(|backoff| p.spawned_at >= backoff.started_at)
+                    {
+                        self.snapshot_backoff = None;
+                    }
+                    self.apply_fetch_pauses(&mut fetch_result);
                     let new_component_ids: Vec<String> = fetch_result
                         .components
                         .keys()
@@ -1065,16 +1226,30 @@ where
                 }
                 Ok(Err(e)) => {
                     if e.is_transient() {
+                        let now = Instant::now();
+                        // A task spawned before the backoff started failed for the same reason,
+                        // so it does not lengthen the backoff.
+                        let backoff = match self.snapshot_backoff {
+                            Some(current) if p.spawned_at < current.started_at => current,
+                            previous => {
+                                let failures = previous.map_or(0, |b| b.failures) + 1;
+                                SnapshotBackoff {
+                                    started_at: now,
+                                    retry_at: now + snapshot_backoff_duration(failures),
+                                    failures,
+                                }
+                            }
+                        };
+                        self.snapshot_backoff = Some(backoff);
                         warn!(
                             components = ?p.component_ids,
                             extractor = %self.extractor_id.name,
                             err = %e,
-                            "Background snapshot fetch failed transiently; will retry next block"
+                            failures = backoff.failures,
+                            retry_in = ?backoff.retry_at.saturating_duration_since(now),
+                            "Background snapshot fetch failed transiently; backing off"
                         );
-                        for id in &p.component_ids {
-                            self.snapshot_queue
-                                .insert(id.clone(), SnapshotStatus::RetryNext);
-                        }
+                        self.queue_in_backoff(p.component_ids);
                     } else {
                         warn!(
                             components = ?p.component_ids,
@@ -1106,6 +1281,92 @@ where
         }
 
         result
+    }
+
+    /// Applies the pauses and unpauses the synchronizer has not acted on before its first message.
+    /// They come from the messages consumed while looking for the first block, whose unpauses are
+    /// in `unpaused_while_starting`. On a restart after a gap, it also asks the server, because the
+    /// pauses of the missed blocks never reached the client.
+    ///
+    /// Starts tracking the unpaused components that pass the filter, and stops tracking the paused
+    /// ones. When no snapshot follows the first message, it queues the unpaused components instead,
+    /// so the next block fetches their snapshot in the background. On a restart, it adds the
+    /// stopped components to `removed_while_starting`, so the first message reports them as
+    /// removed. On the first start it does not, because the consumer never received them.
+    async fn apply_missed_pauses(
+        &mut self,
+        first_header: &BlockHeader,
+    ) -> Result<(), SynchronizerError> {
+        if self.last_synced_block.is_some() && !self.is_next_expected(first_header) {
+            let unpaused = self
+                .component_tracker
+                .refresh_paused()
+                .await?;
+            self.unpaused_while_starting
+                .extend(unpaused);
+        }
+
+        let to_add = self
+            .component_tracker
+            .unpaused_to_track(&self.unpaused_while_starting)
+            .await?;
+        if self.is_next_expected(first_header) {
+            // No snapshot follows, so queue them like components whose backoff has ended: the
+            // next block fetches their snapshot in the background.
+            for id in to_add {
+                self.snapshot_queue
+                    .insert(id, SnapshotStatus::Backoff);
+            }
+        } else if !to_add.is_empty() {
+            self.component_tracker
+                .start_tracking(&to_add.iter().collect::<Vec<_>>())
+                .await?;
+        }
+
+        let removed = self
+            .component_tracker
+            .stop_tracking_paused();
+        if self.last_synced_block.is_some() {
+            // An earlier attempt may have stopped a component that this attempt tracks again.
+            let tracked = &self.component_tracker.components;
+            self.removed_while_starting
+                .retain(|id, _| !tracked.contains_key(id));
+            self.removed_while_starting
+                .extend(removed);
+        }
+        Ok(())
+    }
+
+    /// Records the components a finished background fetch found paused, and removes every paused
+    /// component from the result's components and states. Their contract storage stays in the
+    /// result.
+    ///
+    /// While the fetch ran, a block may have paused a component it returned, or unpaused one it
+    /// found paused. It queues the components unpaused that way, so the next block fetches them
+    /// again.
+    fn apply_fetch_pauses(&mut self, fetch_result: &mut SnapshotFetchResult) {
+        let (refetch, paused): (HashSet<String>, HashSet<String>) =
+            std::mem::take(&mut fetch_result.paused_component_ids)
+                .into_iter()
+                .partition(|id| {
+                    self.component_tracker
+                        .unpaused_by_event(id)
+                });
+        self.component_tracker
+            .record_paused(paused);
+        // The fetch left these out and the event that unpaused them found them in flight, so
+        // queue them like components whose backoff has ended: the next block fetches them again.
+        for id in refetch {
+            self.snapshot_queue
+                .insert(id, SnapshotStatus::Backoff);
+        }
+
+        let dropped = self
+            .component_tracker
+            .drop_paused_from(&mut fetch_result.components);
+        for id in &dropped {
+            fetch_result.snapshot.states.remove(id);
+        }
     }
 
     fn is_next_expected(&self, incoming: &BlockHeader) -> bool {
@@ -1152,7 +1413,7 @@ where
     async fn start(
         mut self,
     ) -> (SynchronizerTaskHandle, Receiver<SyncResult<StateSyncMessage<BlockHeader>>>) {
-        let (mut tx, rx) = channel(15);
+        let (tx, rx) = channel(SYNC_CHANNEL_CAPACITY);
         let (end_tx, end_rx) = oneshot::channel::<()>();
 
         let jh = tokio::spawn(async move {
@@ -1181,7 +1442,7 @@ where
                     Duration::ZERO
                 };
                 let res = self
-                    .state_sync(&mut tx, current_end_rx, snapshot_delay)
+                    .state_sync(&tx, current_end_rx, snapshot_delay)
                     .await;
                 let made_progress = self
                     .last_synced_block
@@ -1215,12 +1476,13 @@ where
                                 error!(
                                     "Websocket connection closed. State synchronization exiting."
                                 );
-                                let _ = tx.send(Err(e)).await;
+                                if let Err(SendError(Err(e))) = tx.send(Err(e)).await {
+                                    warn!(error = ?e, "consumer is gone; dropping the error that ends the task");
+                                }
                                 return;
-                            } else {
-                                // Store error in case this is our last retry
-                                final_error = Some(e);
                             }
+                            // Store error in case this is our last retry
+                            final_error = Some(e);
                         } else {
                             // Close signal was received, exit cleanly
                             info!(extractor_id=%&self.extractor_id, "Received close signal, exiting.");
@@ -1240,7 +1502,9 @@ where
             }
             if let Some(e) = final_error {
                 warn!(extractor_id=%&self.extractor_id, retry_count, error=%e, "Max retries exceeded");
-                let _ = tx.send(Err(e)).await;
+                if let Err(SendError(Err(e))) = tx.send(Err(e)).await {
+                    warn!(error = ?e, "consumer is gone; dropping the error that ends the task");
+                }
             }
         });
 
@@ -1285,7 +1549,7 @@ mod test {
     use super::*;
     use crate::{
         deltas::MockDeltasClient,
-        rpc::{MockRPCClient, Page},
+        rpc::{none_paused, ComponentsWithPauses, MockRPCClient, Page},
         DeltasError, RPCError,
     };
 
@@ -1321,7 +1585,7 @@ mod test {
         async fn get_protocol_components(
             &self,
             params: crate::rpc::ProtocolComponentsParams,
-        ) -> Result<crate::rpc::Page<Vec<ProtocolComponent>>, RPCError> {
+        ) -> Result<Page<ComponentsWithPauses>, RPCError> {
             self.0
                 .get_protocol_components(params)
                 .await
@@ -2050,10 +2314,10 @@ mod test {
             .returning(|_| {
                 // return Component3
                 Ok(Page::new(
-                    vec![
+                    none_paused(vec![
                         // this component shall have a tvl update above threshold
                         ProtocolComponent { id: "Component3".to_string(), ..Default::default() },
-                    ],
+                    ]),
                     1,
                     0,
                     100,
@@ -2105,13 +2369,13 @@ mod test {
             .returning(|_| {
                 // Initial sync of components
                 Ok(Page::new(
-                    vec![
+                    none_paused(vec![
                         // this component shall have a tvl update above threshold
                         ProtocolComponent { id: "Component1".to_string(), ..Default::default() },
                         // this component shall have a tvl update below threshold.
                         ProtocolComponent { id: "Component2".to_string(), ..Default::default() },
                         // a third component will have a tvl update above threshold
-                    ],
+                    ]),
                     2,
                     0,
                     100,
@@ -2313,6 +2577,10 @@ mod test {
             .await
             .expect("waiting for third state msg timed out!")
             .expect("state sync block sender closed!");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "the synchronizer may already have exited; the test only requests shutdown"
+        )]
         let _ = close_tx.send(());
         jh.await
             .expect("state sync task panicked!");
@@ -2464,7 +2732,10 @@ mod test {
             })
             .returning(|_| {
                 Ok(Page::new(
-                    vec![ProtocolComponent { id: "Component3".to_string(), ..Default::default() }],
+                    none_paused(vec![ProtocolComponent {
+                        id: "Component3".to_string(),
+                        ..Default::default()
+                    }]),
                     1,
                     0,
                     100,
@@ -2514,10 +2785,10 @@ mod test {
             .expect_get_protocol_components()
             .returning(|_| {
                 Ok(Page::new(
-                    vec![
+                    none_paused(vec![
                         ProtocolComponent { id: "Component1".to_string(), ..Default::default() },
                         ProtocolComponent { id: "Component2".to_string(), ..Default::default() },
-                    ],
+                    ]),
                     2,
                     0,
                     100,
@@ -2662,6 +2933,10 @@ mod test {
             .expect("deltas channel msg 0 closed!");
 
         // Expecting to receive the initial state message
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "the first message only shows that the synchronizer started; its content is not under test"
+        )]
         let _ = timeout(Duration::from_millis(200), rx.recv())
             .await
             .expect("waiting for first state msg timed out!")
@@ -2690,6 +2965,10 @@ mod test {
             .expect("state sync block sender closed!")
             .expect("no error");
 
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "the synchronizer may already have exited; the test only requests shutdown"
+        )]
         let _ = close_tx.send(());
         jh.await
             .expect("state sync task panicked!");
@@ -2784,7 +3063,7 @@ mod test {
         // Mock the initial components call
         rpc_client
             .expect_get_protocol_components()
-            .returning(|_| Ok(Page::new(vec![], 0, 0, 0)));
+            .returning(|_| Ok(Page::new(none_paused(vec![]), 0, 0, 0)));
 
         // Set up deltas client that will wait for messages (blocking in state_sync)
         let (_tx, rx) = channel(1);
@@ -2843,7 +3122,7 @@ mod test {
         // Mock the initial components call
         rpc_client
             .expect_get_protocol_components()
-            .returning(|_| Ok(Page::new(vec![], 0, 0, 0)));
+            .returning(|_| Ok(Page::new(none_paused(vec![]), 0, 0, 0)));
 
         // Mock to fail during snapshot retrieval (this will cause an error during processing)
         rpc_client
@@ -2885,6 +3164,10 @@ mod test {
                 };
 
                 tokio::spawn(async move {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "the receiver may have been dropped when the test no longer reads"
+                    )]
                     let _ = tx.send(delta).await;
                     // Close the channel after sending one message
                 });
@@ -2927,12 +3210,12 @@ mod test {
         });
 
         // Create a channel for state_sync to send messages to
-        let (mut block_tx, _block_rx) = channel(10);
+        let (block_tx, _block_rx) = channel(10);
 
         // Call state_sync directly - this should error during processing
         let (_end_tx, end_rx) = oneshot::channel::<()>();
         let result = state_sync
-            .state_sync(&mut block_tx, end_rx, Duration::ZERO)
+            .state_sync(&block_tx, end_rx, Duration::ZERO)
             .await;
         // Verify that state_sync returned an error
         assert!(result.is_err(), "state_sync should have errored during processing");
@@ -2951,7 +3234,7 @@ mod test {
 
         rpc_client
             .expect_get_protocol_components()
-            .returning(|_| Ok(Page::new(vec![], 0, 0, 0)));
+            .returning(|_| Ok(Page::new(none_paused(vec![]), 0, 0, 0)));
 
         let (_tx, rx) = channel(1);
         deltas_client
@@ -2981,13 +3264,13 @@ mod test {
             .await
             .expect("Init should succeed");
 
-        let (mut block_tx, _block_rx) = channel(10);
+        let (block_tx, _block_rx) = channel(10);
         let (end_tx, end_rx) = oneshot::channel::<()>();
 
         // Start state_sync in a task
         let state_sync_handle = tokio::spawn(async move {
             state_sync
-                .state_sync(&mut block_tx, end_rx, Duration::ZERO)
+                .state_sync(&block_tx, end_rx, Duration::ZERO)
                 .await
         });
 
@@ -2995,6 +3278,10 @@ mod test {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
         // Send close signal
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "the synchronizer may already have exited; the test only requests shutdown"
+        )]
         let _ = end_tx.send(());
 
         // state_sync should exit cleanly
@@ -3019,7 +3306,7 @@ mod test {
         // Mock the initial components call
         rpc_client
             .expect_get_protocol_components()
-            .returning(|_| Ok(Page::new(vec![], 0, 0, 0)));
+            .returning(|_| Ok(Page::new(none_paused(vec![]), 0, 0, 0)));
 
         // Mock the snapshot retrieval that happens after first message
         rpc_client
@@ -3057,6 +3344,10 @@ mod test {
                 };
 
                 tokio::spawn(async move {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "the receiver may have been dropped when the test no longer reads"
+                    )]
                     let _ = tx.send(first_delta).await;
                     // Keep the sender alive but don't send more messages
                     // This will make the recv() block waiting for the next message
@@ -3089,13 +3380,13 @@ mod test {
             .await
             .expect("Init should succeed");
 
-        let (mut block_tx, mut block_rx) = channel(10);
+        let (block_tx, mut block_rx) = channel(10);
         let (end_tx, end_rx) = oneshot::channel::<()>();
 
         // Start state_sync in a task
         let state_sync_handle = tokio::spawn(async move {
             state_sync
-                .state_sync(&mut block_tx, end_rx, Duration::ZERO)
+                .state_sync(&block_tx, end_rx, Duration::ZERO)
                 .await
         });
 
@@ -3113,6 +3404,10 @@ mod test {
                 first_snapshot.deltas.is_some()
         );
         // Now send close signal - this should be handled in the main processing loop
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "the synchronizer may already have exited; the test only requests shutdown"
+        )]
         let _ = end_tx.send(());
 
         // state_sync should exit cleanly after receiving close signal in main loop
@@ -3136,7 +3431,7 @@ mod test {
         // Mock the initial components call to succeed
         rpc_client
             .expect_get_protocol_components()
-            .returning(|_| Ok(Page::new(vec![], 0, 0, 0)));
+            .returning(|_| Ok(Page::new(none_paused(vec![]), 0, 0, 0)));
 
         // Set up deltas client to consistently fail after subscription
         // This will cause connection errors and trigger retries
@@ -3203,11 +3498,15 @@ mod test {
         let mut rpc_client = make_mock_client();
         rpc_client
             .expect_get_protocol_components()
-            .returning(|_| Ok(Page::new(vec![], 0, 0, 0)));
+            .returning(|_| Ok(Page::new(none_paused(vec![]), 0, 0, 0)));
 
         let mut deltas_client = MockDeltasClient::new();
         let (resubscribed_tx, resubscribed_rx) = oneshot::channel();
         let mut resubscribed_tx = Some(resubscribed_tx);
+        #[expect(
+            clippy::collection_is_never_read,
+            reason = "holds the senders so the subscription channels stay open"
+        )]
         let mut open_senders = Vec::new();
         let mut calls = 0;
         deltas_client
@@ -3222,6 +3521,7 @@ mod test {
                         .unwrap();
                 } else {
                     if let Some(notify) = resubscribed_tx.take() {
+                        #[expect(clippy::let_underscore_must_use, reason = "the receiver may have been dropped when the test no longer reads")]
                         let _ = notify.send(std::time::Instant::now());
                     }
                     open_senders.push(tx);
@@ -3258,6 +3558,10 @@ mod test {
             .expect("synchronizer should resubscribe")
             .unwrap();
         let (_jh, close_tx) = handle.split();
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "the synchronizer may already have exited; the test only requests shutdown"
+        )]
         let _ = close_tx.send(());
 
         assert!(resubscribed_at - started < Duration::from_secs(1));
@@ -3297,7 +3601,7 @@ mod test {
             timestamp: 123456788,
             partial_block_index: None,
         };
-        state_sync.last_synced_block = Some(previous_header.clone());
+        state_sync.last_synced_block = Some(previous_header);
 
         assert!(
             state_sync.is_next_expected(&incoming_header),
@@ -3334,7 +3638,10 @@ mod test {
             .expect_get_protocol_components()
             .returning(|_| {
                 Ok(Page::new(
-                    vec![ProtocolComponent { id: "Component1".to_string(), ..Default::default() }],
+                    none_paused(vec![ProtocolComponent {
+                        id: "Component1".to_string(),
+                        ..Default::default()
+                    }]),
                     1,
                     0,
                     100,
@@ -3367,6 +3674,10 @@ mod test {
                 };
 
                 tokio::spawn(async move {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "the receiver may have been dropped when the test no longer reads"
+                    )]
                     let _ = tx.send(expected_next_delta).await;
                 });
 
@@ -3409,13 +3720,13 @@ mod test {
             partial_block_index: None,
         });
 
-        let (mut block_tx, mut block_rx) = channel(10);
+        let (block_tx, mut block_rx) = channel(10);
         let (end_tx, end_rx) = oneshot::channel::<()>();
 
         // Start state_sync
         let state_sync_handle = tokio::spawn(async move {
             state_sync
-                .state_sync(&mut block_tx, end_rx, Duration::ZERO)
+                .state_sync(&block_tx, end_rx, Duration::ZERO)
                 .await
         });
 
@@ -3427,9 +3738,17 @@ mod test {
             .expect("Should not be an error");
 
         // Send close signal
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "the synchronizer may already have exited; the test only requests shutdown"
+        )]
         let _ = end_tx.send(());
 
         // Wait for state_sync to finish
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "the mock deltas channel closes, so state sync ends with a connection error"
+        )]
         let _ = state_sync_handle
             .await
             .expect("Task should not panic");
@@ -3469,7 +3788,10 @@ mod test {
             .expect_get_protocol_components()
             .returning(|_| {
                 Ok(Page::new(
-                    vec![ProtocolComponent { id: "Component1".to_string(), ..Default::default() }],
+                    none_paused(vec![ProtocolComponent {
+                        id: "Component1".to_string(),
+                        ..Default::default()
+                    }]),
                     1,
                     0,
                     100,
@@ -3573,6 +3895,7 @@ mod test {
 
                 tokio::spawn(async move {
                     for message in old_messages {
+                        #[expect(clippy::let_underscore_must_use, reason = "the receiver may have been dropped when the test no longer reads")]
                         let _ = tx.send(message).await;
                         tokio::time::sleep(Duration::from_millis(10)).await;
                     }
@@ -3616,13 +3939,13 @@ mod test {
             partial_block_index: None,
         });
 
-        let (mut block_tx, mut block_rx) = channel(10);
+        let (block_tx, mut block_rx) = channel(10);
         let (end_tx, end_rx) = oneshot::channel::<()>();
 
         // Start state_sync
         let state_sync_handle = tokio::spawn(async move {
             state_sync
-                .state_sync(&mut block_tx, end_rx, Duration::ZERO)
+                .state_sync(&block_tx, end_rx, Duration::ZERO)
                 .await
         });
 
@@ -3634,12 +3957,17 @@ mod test {
             .expect("Should not be an error");
 
         // Send close signal
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "the synchronizer may already have exited; the test only requests shutdown"
+        )]
         let _ = end_tx.send(());
 
         // Wait for state_sync to finish
-        let _ = state_sync_handle
+        state_sync_handle
             .await
-            .expect("Task should not panic");
+            .expect("Task should not panic")
+            .expect("state sync should end without an error");
 
         // Verify we only got the message for block 6 (the expected next block)
         assert!(result_msg.deltas.is_some(), "Should contain deltas");
@@ -3683,7 +4011,10 @@ mod test {
             .expect_get_protocol_components()
             .returning(|_| {
                 Ok(Page::new(
-                    vec![ProtocolComponent { id: "Component1".to_string(), ..Default::default() }],
+                    none_paused(vec![ProtocolComponent {
+                        id: "Component1".to_string(),
+                        ..Default::default()
+                    }]),
                     1,
                     0,
                     100,
@@ -3705,16 +4036,28 @@ mod test {
 
     /// Returns a deltas client whose subscription emits `blocks` 50 ms apart.
     fn mock_deltas_emitting(blocks: Vec<u64>) -> MockDeltasClient {
+        mock_deltas_emitting_messages(
+            blocks
+                .into_iter()
+                .map(|block| make_block_changes(block, None))
+                .collect(),
+        )
+    }
+
+    /// Returns a deltas client whose subscription emits `messages` 50 ms apart.
+    fn mock_deltas_emitting_messages(messages: Vec<BlockAggregatedChanges>) -> MockDeltasClient {
         let mut deltas_client = MockDeltasClient::new();
         let (tx, rx) = channel(128);
         deltas_client
             .expect_subscribe()
             .return_once(move |_, _| {
                 tokio::spawn(async move {
-                    for block in blocks {
-                        let _ = tx
-                            .send(make_block_changes(block, None))
-                            .await;
+                    for message in messages {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "the outcome is not under test"
+                        )]
+                        let _ = tx.send(message).await;
                         sleep(Duration::from_millis(50)).await;
                     }
                 });
@@ -3738,11 +4081,11 @@ mod test {
             .expect("Init should succeed");
         state_sync.last_synced_block = Some(header_of(&make_block_changes(5, None)));
 
-        let (mut block_tx, mut block_rx) = channel(10);
+        let (block_tx, mut block_rx) = channel(10);
         let (end_tx, end_rx) = oneshot::channel::<()>();
         let handle = tokio::spawn(async move {
             state_sync
-                .state_sync(&mut block_tx, end_rx, Duration::from_millis(300))
+                .state_sync(&block_tx, end_rx, Duration::from_millis(300))
                 .await
         });
 
@@ -3756,10 +4099,15 @@ mod test {
             .expect("Should receive second message")
             .expect("Channel should be open")
             .expect("Should not be an error");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "the synchronizer may already have exited; the test only requests shutdown"
+        )]
         let _ = end_tx.send(());
-        let _ = handle
+        handle
             .await
-            .expect("Task should not panic");
+            .expect("Task should not panic")
+            .expect("state sync should end without an error");
 
         // Blocks 10-15 arrive within the 300 ms delay, 50 ms apart.
         let snapshot_blocks = snapshot_blocks.lock().unwrap().clone();
@@ -3780,7 +4128,10 @@ mod test {
             .expect_get_protocol_components()
             .returning(|_| {
                 Ok(Page::new(
-                    vec![ProtocolComponent { id: "Component1".to_string(), ..Default::default() }],
+                    none_paused(vec![ProtocolComponent {
+                        id: "Component1".to_string(),
+                        ..Default::default()
+                    }]),
                     1,
                     0,
                     100,
@@ -3798,11 +4149,11 @@ mod test {
             .expect("Init should succeed");
         state_sync.last_synced_block = Some(header_of(&make_block_changes(9, None)));
 
-        let (mut block_tx, mut block_rx) = channel(10);
+        let (block_tx, mut block_rx) = channel(10);
         let (end_tx, end_rx) = oneshot::channel::<()>();
         let handle = tokio::spawn(async move {
             state_sync
-                .state_sync(&mut block_tx, end_rx, Duration::from_millis(300))
+                .state_sync(&block_tx, end_rx, Duration::from_millis(300))
                 .await
         });
 
@@ -3811,10 +4162,15 @@ mod test {
             .expect("Should receive the next expected block at once")
             .expect("Channel should be open")
             .expect("Should not be an error");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "the synchronizer may already have exited; the test only requests shutdown"
+        )]
         let _ = end_tx.send(());
-        let _ = handle
+        handle
             .await
-            .expect("Task should not panic");
+            .expect("Task should not panic")
+            .expect("state sync should end without an error");
 
         assert_eq!(msg.header.number, 10);
         assert!(msg.snapshots.states.is_empty());
@@ -3840,6 +4196,10 @@ mod test {
             .expect("Should receive the first block at once")
             .expect("Channel should be open")
             .expect("Should not be an error");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "the synchronizer may already have exited; the test only requests shutdown"
+        )]
         let _ = close_tx.send(());
         jh.await.expect("Task should not panic");
 
@@ -3871,6 +4231,10 @@ mod test {
             .return_once(move |_, _| {
                 tokio::spawn(async move {
                     for block in 1..=5 {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "the outcome is not under test"
+                        )]
                         let _ = tx
                             .send(make_block_changes(block, None))
                             .await;
@@ -3898,6 +4262,10 @@ mod test {
             .expect("Should receive the first block")
             .expect("Channel should be open")
             .expect("Should not be an error");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "the synchronizer may already have exited; the test only requests shutdown"
+        )]
         let _ = close_tx.send(());
         jh.await.expect("Task should not panic");
 
@@ -3925,6 +4293,10 @@ mod test {
             .expect("Should receive the first block at once")
             .expect("Channel should be open")
             .expect("Should not be an error");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "the synchronizer may already have exited; the test only requests shutdown"
+        )]
         let _ = close_tx.send(());
         jh.await.expect("Task should not panic");
         msg.header.number
@@ -3937,7 +4309,10 @@ mod test {
             .expect_get_protocol_components()
             .returning(|_| {
                 Ok(Page::new(
-                    vec![ProtocolComponent { id: "Component1".to_string(), ..Default::default() }],
+                    none_paused(vec![ProtocolComponent {
+                        id: "Component1".to_string(),
+                        ..Default::default()
+                    }]),
                     1,
                     0,
                     100,
@@ -3959,7 +4334,7 @@ mod test {
         let mut rpc_client = make_mock_client();
         rpc_client
             .expect_get_protocol_components()
-            .returning(|_| Ok(Page::new(vec![], 0, 0, 100)));
+            .returning(|_| Ok(Page::new(none_paused(vec![]), 0, 0, 100)));
         rpc_client
             .expect_get_snapshots()
             .never();
@@ -3970,9 +4345,14 @@ mod test {
     }
 
     fn make_block_changes(block_num: u64, partial_idx: Option<u32>) -> BlockAggregatedChanges {
-        // Use vec to create Bytes from block number
-        let hash = Bytes::from(vec![block_num as u8; 32]);
-        let parent_hash = Bytes::from(vec![block_num.saturating_sub(1) as u8; 32]);
+        // A 32-byte hash whose last 8 bytes are the block number, so every block has its own hash.
+        let hash_of = |number: u64| {
+            let mut hash = [0u8; 32];
+            hash[24..].copy_from_slice(&number.to_be_bytes());
+            Bytes::from(hash.to_vec())
+        };
+        let hash = hash_of(block_num);
+        let parent_hash = hash_of(block_num.saturating_sub(1));
         BlockAggregatedChanges {
             extractor: "uniswap-v2".to_string(),
             chain: Chain::Ethereum,
@@ -4018,6 +4398,10 @@ mod test {
         assert_eq!(msg.header.number, 1, "Should use block 1 (full block)");
         assert_eq!(msg.header.partial_block_index, None, "Should be a full block");
 
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "the synchronizer may already have exited; the test only requests shutdown"
+        )]
         let _ = close_tx.send(());
         jh.await.expect("Task should not panic");
     }
@@ -4066,6 +4450,10 @@ mod test {
         assert_eq!(msg.header.number, 2, "Should use block 2 (block number increased)");
         assert_eq!(msg.header.partial_block_index, Some(5));
 
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "the synchronizer may already have exited; the test only requests shutdown"
+        )]
         let _ = close_tx.send(());
         jh.await.expect("Task should not panic");
     }
@@ -4130,6 +4518,10 @@ mod test {
 
         assert_eq!(msg.header.number, 6, "Should use block 6 (after last synced)");
 
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "the synchronizer may already have exited; the test only requests shutdown"
+        )]
         let _ = close_tx.send(());
         jh.await.expect("Task should not panic");
     }
@@ -4306,10 +4698,10 @@ mod test {
             })
             .returning(|_| {
                 Ok(Page::new(
-                    vec![
+                    none_paused(vec![
                         ProtocolComponent { id: "BrandNew".to_string(), ..Default::default() },
                         ProtocolComponent { id: "Preexisting".to_string(), ..Default::default() },
-                    ],
+                    ]),
                     2,
                     0,
                     100,
@@ -4320,10 +4712,10 @@ mod test {
             .expect_get_protocol_components()
             .returning(|_| {
                 Ok(Page::new(
-                    vec![
+                    none_paused(vec![
                         ProtocolComponent { id: "Component1".to_string(), ..Default::default() },
                         ProtocolComponent { id: "Component2".to_string(), ..Default::default() },
-                    ],
+                    ]),
                     2,
                     0,
                     100,
@@ -4565,8 +4957,838 @@ mod test {
                 .collect::<Vec<_>>()
         );
 
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "the synchronizer may already have exited; the test only requests shutdown"
+        )]
         let _ = close_tx.send(());
         jh.await.expect("Task should not panic");
+    }
+
+    #[test]
+    fn test_snapshot_backoff_duration() {
+        assert_eq!(snapshot_backoff_duration(0), Duration::from_secs(1));
+        assert_eq!(snapshot_backoff_duration(1), Duration::from_secs(1));
+        assert_eq!(snapshot_backoff_duration(2), Duration::from_secs(2));
+        assert_eq!(snapshot_backoff_duration(5), Duration::from_secs(16));
+        assert_eq!(snapshot_backoff_duration(9), Duration::from_secs(256));
+        assert_eq!(snapshot_backoff_duration(10), SNAPSHOT_BACKOFF_MAX);
+        assert_eq!(snapshot_backoff_duration(u32::MAX), SNAPSHOT_BACKOFF_MAX);
+    }
+
+    /// The sorted component ids of every background snapshot fetch, in fetch order.
+    type FetchedBatches = Arc<std::sync::Mutex<Vec<Vec<String>>>>;
+
+    /// A started synchronizer whose RPC client scripts background snapshot fetches.
+    struct BackoffHarness {
+        deltas_tx: Sender<BlockAggregatedChanges>,
+        block_rx: Receiver<SyncResult<StateSyncMessage<BlockHeader>>>,
+        fetched_batches: FetchedBatches,
+        /// Notified once per background fetch. The mock answers synchronously, so by the time a
+        /// waiter wakes, the fetch task has sent its result.
+        fetched: Arc<tokio::sync::Notify>,
+        close_tx: oneshot::Sender<()>,
+        join_handle: JoinHandle<()>,
+    }
+
+    impl BackoffHarness {
+        /// Starts a synchronizer that tracks `Component1` after its initial sync. The background
+        /// fetch with index `n` (from 0) fails with a stale block when `fails(n)` is true and
+        /// otherwise returns the requested components.
+        async fn start(fails: impl Fn(usize) -> bool + Send + 'static) -> Self {
+            let fetched_batches = FetchedBatches::default();
+            let fetched = Arc::new(tokio::sync::Notify::new());
+            let mut rpc_client = make_mock_client();
+            let batches = fetched_batches.clone();
+            let notify = fetched.clone();
+            rpc_client
+                .expect_get_protocol_components()
+                .withf(|params: &crate::rpc::ProtocolComponentsParams| {
+                    params.component_ids().is_some()
+                })
+                .returning(move |params| {
+                    let mut ids = params
+                        .component_ids()
+                        .cloned()
+                        .unwrap_or_default();
+                    ids.sort();
+                    let fetch_index = {
+                        let mut batches = batches.lock().unwrap();
+                        batches.push(ids.clone());
+                        batches.len() - 1
+                    };
+                    notify.notify_one();
+                    if fails(fetch_index) {
+                        return Err(RPCError::StaleBlock(
+                            "version is older than the 10 minute limit".to_string(),
+                        ));
+                    }
+                    let components: Vec<ProtocolComponent> = ids
+                        .into_iter()
+                        .map(|id| ProtocolComponent { id, ..Default::default() })
+                        .collect();
+                    let total = i64::try_from(components.len()).unwrap();
+                    Ok(Page::new(none_paused(components), total, 0, 100))
+                });
+            rpc_client
+                .expect_get_protocol_components()
+                .returning(|_| {
+                    Ok(Page::new(
+                        none_paused(vec![ProtocolComponent {
+                            id: "Component1".to_string(),
+                            ..Default::default()
+                        }]),
+                        1,
+                        0,
+                        100,
+                    ))
+                });
+            rpc_client
+                .expect_get_snapshots()
+                .returning(|request, _chunk_size, _concurrency| {
+                    let states = request
+                        .components
+                        .iter()
+                        .map(|(id, component)| {
+                            let state = ComponentWithState {
+                                state: ProtocolComponentState::new(
+                                    id,
+                                    Default::default(),
+                                    Default::default(),
+                                ),
+                                component: component.clone(),
+                                component_tvl: Some(100.0),
+                                entrypoints: vec![],
+                            };
+                            (id.clone(), state)
+                        })
+                        .collect();
+                    Ok(Snapshot { states, vm_storage: HashMap::new() })
+                });
+            rpc_client
+                .expect_get_traced_entry_points()
+                .returning(|_| Ok(Page::new(HashMap::new(), 0, 0, 0)));
+
+            let mut deltas_client = MockDeltasClient::new();
+            let (deltas_tx, rx) = channel(1);
+            deltas_client
+                .expect_subscribe()
+                .return_once(move |_, _| Ok((Uuid::default(), rx)));
+            deltas_client
+                .expect_unsubscribe()
+                .return_once(|_| Ok(()));
+
+            let mut state_sync =
+                with_mocked_clients(true, true, Some(rpc_client), Some(deltas_client));
+            state_sync
+                .initialize()
+                .await
+                .expect("Init failed");
+            let (handle, block_rx) = state_sync.start().await;
+            let (join_handle, close_tx) = handle.split();
+            let mut harness =
+                Self { deltas_tx, block_rx, fetched_batches, fetched, close_tx, join_handle };
+            harness
+                .sync_block(make_block_changes(1, None))
+                .await;
+            harness
+        }
+
+        /// Sends `delta` and waits for the synchronizer to emit that block.
+        async fn sync_block(&mut self, delta: BlockAggregatedChanges) {
+            self.deltas_tx
+                .send(delta)
+                .await
+                .expect("Deltas channel open");
+            timeout(Duration::from_millis(200), self.block_rx.recv())
+                .await
+                .expect("Should receive a block")
+                .expect("Channel open")
+                .expect("No error");
+        }
+
+        /// Sends block `block_number` with the given component TVLs.
+        async fn sync_block_with_tvl(&mut self, block_number: u64, tvls: &[(&str, f64)]) {
+            let mut delta = make_block_changes(block_number, None);
+            delta.component_tvl = tvls
+                .iter()
+                .map(|(id, tvl)| (id.to_string(), *tvl))
+                .collect();
+            self.sync_block(delta).await;
+        }
+
+        /// Waits until the next background snapshot fetch has run.
+        async fn wait_for_fetch(&self) {
+            timeout(Duration::from_millis(200), self.fetched.notified())
+                .await
+                .expect("Expected a background snapshot fetch");
+        }
+
+        fn fetched_batches(&self) -> Vec<Vec<String>> {
+            self.fetched_batches
+                .lock()
+                .unwrap()
+                .clone()
+        }
+
+        async fn close(self) {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "the synchronizer may already have exited; the test only requests shutdown"
+            )]
+            let _ = self.close_tx.send(());
+            self.join_handle
+                .await
+                .expect("Task should not panic");
+        }
+    }
+
+    /// Timeline (clock paused, backoffs 1 s then 2 s):
+    /// - Block 2: "Late" crosses the TVL threshold → fetch #1 fails with a stale block
+    /// - Block 3: #1 drains into a 1 s backoff; "Fresh" crosses the threshold and waits
+    /// - +1 s, block 4: backoff ended → "Late" and "Fresh" fetched together as #2, which fails
+    /// - Block 5: #2 drains into a 2 s backoff
+    /// - +1 s, block 6: still backing off; no fetch
+    /// - +1 s, block 7: backoff ended → fetch #3
+    #[test_log::test(tokio::test(start_paused = true))]
+    async fn test_background_snapshot_backoff() {
+        let mut harness = BackoffHarness::start(|_| true).await;
+
+        harness
+            .sync_block_with_tvl(2, &[("Late", 100.0)])
+            .await;
+        harness.wait_for_fetch().await;
+        harness
+            .sync_block_with_tvl(3, &[("Fresh", 100.0)])
+            .await;
+        tokio::time::advance(Duration::from_secs(1)).await;
+        harness
+            .sync_block(make_block_changes(4, None))
+            .await;
+        harness.wait_for_fetch().await;
+        harness
+            .sync_block(make_block_changes(5, None))
+            .await;
+        tokio::time::advance(Duration::from_secs(1)).await;
+        harness
+            .sync_block(make_block_changes(6, None))
+            .await;
+        let batches_before_second_backoff_ends = harness.fetched_batches().len();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        harness
+            .sync_block(make_block_changes(7, None))
+            .await;
+        harness.wait_for_fetch().await;
+        let fetched_batches = harness.fetched_batches();
+        harness.close().await;
+
+        let late_and_fresh = vec!["Fresh".to_string(), "Late".to_string()];
+        assert_eq!(
+            fetched_batches,
+            vec![vec!["Late".to_string()], late_and_fresh.clone(), late_and_fresh]
+        );
+        assert_eq!(
+            batches_before_second_backoff_ends, 2,
+            "Second backoff must be longer than the first"
+        );
+    }
+
+    /// Timeline (clock paused):
+    /// - Block 2: "Late" crosses the TVL threshold → fetch #1 fails with a stale block
+    /// - Block 3: #1 drains into a 1 s backoff; "Gone" crosses the threshold and waits
+    /// - Block 4: "Gone" drops below the threshold and leaves the queue
+    /// - +1 s, block 5: backoff ended → only "Late" is fetched
+    #[test_log::test(tokio::test(start_paused = true))]
+    async fn test_background_snapshot_backoff_tvl_drop() {
+        let mut harness = BackoffHarness::start(|_| true).await;
+
+        harness
+            .sync_block_with_tvl(2, &[("Late", 100.0)])
+            .await;
+        harness.wait_for_fetch().await;
+        harness
+            .sync_block_with_tvl(3, &[("Gone", 100.0)])
+            .await;
+        harness
+            .sync_block_with_tvl(4, &[("Gone", 0.0)])
+            .await;
+        tokio::time::advance(Duration::from_secs(1)).await;
+        harness
+            .sync_block(make_block_changes(5, None))
+            .await;
+        harness.wait_for_fetch().await;
+        let fetched_batches = harness.fetched_batches();
+        harness.close().await;
+
+        assert_eq!(fetched_batches, vec![vec!["Late".to_string()], vec!["Late".to_string()]]);
+    }
+
+    /// Timeline (clock paused):
+    /// - Block 2: "Late" crosses the TVL threshold → fetch #1 fails, starting a 1 s backoff
+    /// - +1 s, block 4: fetch #2 of "Late" succeeds, which resets the backoff on the next drain
+    /// - Block 5: "Other" crosses the threshold → fetch #3 fails
+    /// - +1 s, block 7: a reset backoff lasts 1 s again, so "Other" is fetched as #4
+    #[test_log::test(tokio::test(start_paused = true))]
+    async fn test_background_snapshot_backoff_reset() {
+        let mut harness = BackoffHarness::start(|fetch_index| fetch_index != 1).await;
+
+        harness
+            .sync_block_with_tvl(2, &[("Late", 100.0)])
+            .await;
+        harness.wait_for_fetch().await;
+        harness
+            .sync_block(make_block_changes(3, None))
+            .await;
+        tokio::time::advance(Duration::from_secs(1)).await;
+        harness
+            .sync_block(make_block_changes(4, None))
+            .await;
+        harness.wait_for_fetch().await;
+        harness
+            .sync_block_with_tvl(5, &[("Other", 100.0)])
+            .await;
+        harness.wait_for_fetch().await;
+        harness
+            .sync_block(make_block_changes(6, None))
+            .await;
+        tokio::time::advance(Duration::from_secs(1)).await;
+        harness
+            .sync_block(make_block_changes(7, None))
+            .await;
+        harness.wait_for_fetch().await;
+        let fetched_batches = harness.fetched_batches();
+        harness.close().await;
+
+        assert_eq!(
+            fetched_batches,
+            vec![
+                vec!["Late".to_string()],
+                vec!["Late".to_string()],
+                vec!["Other".to_string()],
+                vec!["Other".to_string()],
+            ]
+        );
+    }
+
+    /// Timeline: block 2 pauses "Pool"; block 3 reports its TVL above the add threshold, which
+    /// must not fetch it; block 4 lets a wrongly spawned fetch run before the check.
+    #[test_log::test(tokio::test)]
+    async fn test_delta_loop_skips_pool_paused_in_earlier_block() {
+        let mut harness = BackoffHarness::start(|_| false).await;
+
+        let mut pause = make_block_changes(2, None);
+        pause.paused_components = HashSet::from(["Pool".to_string()]);
+        harness.sync_block(pause).await;
+        harness
+            .sync_block_with_tvl(3, &[("Pool", 100.0)])
+            .await;
+        harness
+            .sync_block(make_block_changes(4, None))
+            .await;
+        let fetched_batches = harness.fetched_batches();
+        harness.close().await;
+
+        assert!(fetched_batches.is_empty());
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_partial_mode_applies_pause_from_skipped_message() {
+        let (rpc_client, _, _) = mock_clients_for_state_sync(None);
+        let mut pause = make_block_changes(1, Some(0));
+        pause.paused_components = HashSet::from(["Component1".to_string()]);
+        let mut first = make_block_changes(2, Some(0));
+        first.component_tvl =
+            HashMap::from([("Component1".to_string(), 100.0), ("Component2".to_string(), 100.0)]);
+        let deltas_client = mock_deltas_emitting_messages(vec![pause, first]);
+        let mut state_sync = with_mocked_clients(true, true, Some(rpc_client), Some(deltas_client))
+            .with_partial_blocks(true);
+        state_sync
+            .initialize()
+            .await
+            .expect("Init failed");
+
+        let msg = first_message(state_sync).await;
+
+        let tvl = msg
+            .deltas
+            .expect("First message has deltas")
+            .component_tvl;
+        assert_eq!(tvl.keys().collect::<Vec<_>>(), vec!["Component2"]);
+    }
+
+    fn with_filter(
+        filter: ComponentFilter,
+        rpc_client: MockRPCClient,
+        deltas_client: MockDeltasClient,
+    ) -> ProtocolStateSynchronizer<ArcRPCClient<MockRPCClient>, ArcDeltasClient<MockDeltasClient>>
+    {
+        ProtocolStateSynchronizer::new(
+            ExtractorIdentity::new(Chain::Ethereum, "uniswap-v2"),
+            true,
+            filter,
+            1,
+            Duration::from_secs(0),
+            true,
+            false,
+            true,
+            ArcRPCClient(Arc::new(rpc_client)),
+            ArcDeltasClient(Arc::new(deltas_client)),
+            10_u64,
+        )
+    }
+
+    #[tokio::test]
+    async fn test_apply_missed_pauses_first_start() {
+        let mut state_sync = with_filter(
+            ComponentFilter::with_tvl_range(5.0, 10.0),
+            MockRPCClient::new(),
+            MockDeltasClient::new(),
+        );
+        let pool = ProtocolComponent { id: "Pool".to_string(), ..Default::default() };
+        state_sync
+            .component_tracker
+            .components
+            .insert("Pool".to_string(), pool);
+        let mut pause = make_block_changes(1, None);
+        pause.paused_components = HashSet::from(["Pool".to_string()]);
+        state_sync
+            .component_tracker
+            .record_pause_events(&pause);
+
+        state_sync
+            .apply_missed_pauses(&header_of(&make_block_changes(1, None)))
+            .await
+            .expect("apply missed pauses");
+
+        assert!(state_sync
+            .removed_while_starting
+            .is_empty());
+        assert!(state_sync
+            .component_tracker
+            .components
+            .is_empty());
+    }
+
+    /// A component unpaused during the gap before a restart is tracked again.
+    #[rstest::rstest]
+    #[case::ids(ComponentFilter::Ids(vec!["pool".to_string()]))]
+    #[case::tvl(ComponentFilter::with_tvl_range(5.0, 10.0))]
+    #[tokio::test]
+    async fn test_apply_missed_pauses_restart_tracks_unpaused(#[case] filter: ComponentFilter) {
+        let pool = || ProtocolComponent { id: "pool".to_string(), ..Default::default() };
+        // Answers every components request: the restart's pause check, the TVL check and the
+        // request to start tracking.
+        let mut rpc_client = make_mock_client();
+        rpc_client
+            .expect_get_protocol_components()
+            .returning(move |_| Ok(Page::new(none_paused(vec![pool()]), 1, 0, 100)));
+        let mut state_sync = with_filter(filter, rpc_client, MockDeltasClient::new());
+        let mut pause = make_block_changes(1, None);
+        pause.paused_components = HashSet::from(["pool".to_string()]);
+        state_sync
+            .component_tracker
+            .record_pause_events(&pause);
+        // The restart subscribes again, so the pause event belongs to the earlier subscription.
+        state_sync
+            .component_tracker
+            .forget_pause_events();
+        state_sync.last_synced_block = Some(header_of(&make_block_changes(1, None)));
+
+        state_sync
+            .apply_missed_pauses(&header_of(&make_block_changes(5, None)))
+            .await
+            .expect("apply missed pauses");
+
+        assert_eq!(
+            state_sync
+                .component_tracker
+                .get_tracked_component_ids(),
+            vec!["pool"]
+        );
+    }
+
+    /// On a restart without a gap no snapshot follows, so an unpaused component waits in the
+    /// snapshot queue instead of being tracked without state.
+    #[tokio::test]
+    async fn test_apply_missed_pauses_restart_without_gap_queues_unpaused() {
+        let mut state_sync = with_filter(
+            ComponentFilter::Ids(vec!["pool".to_string()]),
+            MockRPCClient::new(),
+            MockDeltasClient::new(),
+        );
+        state_sync.last_synced_block = Some(header_of(&make_block_changes(1, None)));
+        state_sync.unpaused_while_starting = HashSet::from(["pool".to_string()]);
+
+        state_sync
+            .apply_missed_pauses(&header_of(&make_block_changes(2, None)))
+            .await
+            .expect("apply missed pauses");
+
+        assert!(state_sync
+            .component_tracker
+            .components
+            .is_empty());
+        assert_eq!(state_sync.snapshot_queue.get("pool"), Some(&SnapshotStatus::Backoff));
+    }
+
+    /// A restart stops tracking "Pool", which the server reports as paused, and its first attempt
+    /// fails. The retry finds "Pool" already stopped, yet still reports it as removed.
+    #[tokio::test]
+    async fn test_apply_missed_pauses_retry_keeps_removed() {
+        let mut rpc_client = make_mock_client();
+        rpc_client
+            .expect_get_protocol_components()
+            .returning(|_| {
+                let pool = ProtocolComponent { id: "Pool".to_string(), ..Default::default() };
+                let components =
+                    ComponentsWithPauses::new(vec![pool], HashSet::from(["Pool".to_string()]));
+                Ok(Page::new(components, 1, 0, 100))
+            });
+        let mut state_sync = with_filter(
+            ComponentFilter::with_tvl_range(5.0, 10.0),
+            rpc_client,
+            MockDeltasClient::new(),
+        );
+        let pool = ProtocolComponent { id: "Pool".to_string(), ..Default::default() };
+        state_sync
+            .component_tracker
+            .components
+            .insert("Pool".to_string(), pool);
+        state_sync.last_synced_block = Some(header_of(&make_block_changes(1, None)));
+        state_sync
+            .apply_missed_pauses(&header_of(&make_block_changes(5, None)))
+            .await
+            .expect("first attempt");
+
+        state_sync
+            .apply_missed_pauses(&header_of(&make_block_changes(6, None)))
+            .await
+            .expect("retry");
+
+        assert_eq!(
+            state_sync
+                .removed_while_starting
+                .keys()
+                .collect::<Vec<_>>(),
+            vec!["Pool"]
+        );
+    }
+
+    /// "pool" was unpaused while starting, and the first attempt fails to start tracking it. The
+    /// retry tracks it.
+    #[tokio::test]
+    async fn test_apply_missed_pauses_retry_keeps_unpaused() {
+        let mut rpc_client = make_mock_client();
+        rpc_client
+            .expect_get_protocol_components()
+            .times(1)
+            .returning(|_| Err(RPCError::Fatal("server unreachable".to_string())));
+        rpc_client
+            .expect_get_protocol_components()
+            .returning(|_| {
+                let pool = ProtocolComponent { id: "pool".to_string(), ..Default::default() };
+                Ok(Page::new(none_paused(vec![pool]), 1, 0, 100))
+            });
+        let mut state_sync = with_filter(
+            ComponentFilter::Ids(vec!["pool".to_string()]),
+            rpc_client,
+            MockDeltasClient::new(),
+        );
+        state_sync.unpaused_while_starting = HashSet::from(["pool".to_string()]);
+        let first_header = header_of(&make_block_changes(1, None));
+        state_sync
+            .apply_missed_pauses(&first_header)
+            .await
+            .expect_err("first attempt fails");
+
+        state_sync
+            .apply_missed_pauses(&first_header)
+            .await
+            .expect("retry");
+
+        assert_eq!(
+            state_sync
+                .component_tracker
+                .get_tracked_component_ids(),
+            vec!["pool"]
+        );
+    }
+
+    /// Runs `state_sync` until its first message, then shuts it down.
+    async fn first_message(
+        mut state_sync: ProtocolStateSynchronizer<
+            ArcRPCClient<MockRPCClient>,
+            ArcDeltasClient<MockDeltasClient>,
+        >,
+    ) -> StateSyncMessage<BlockHeader> {
+        let (block_tx, mut block_rx) = channel(10);
+        let (end_tx, end_rx) = oneshot::channel::<()>();
+        let handle = tokio::spawn(async move {
+            state_sync
+                .state_sync(&block_tx, end_rx, Duration::ZERO)
+                .await
+        });
+        let msg = timeout(Duration::from_millis(500), block_rx.recv())
+            .await
+            .expect("Should receive the first message")
+            .expect("Channel should be open")
+            .expect("Should not be an error");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "the synchronizer may already have exited; the test only requests shutdown"
+        )]
+        let _ = end_tx.send(());
+        handle
+            .await
+            .expect("Task should not panic")
+            .expect("state sync should end without an error");
+        msg
+    }
+
+    #[tokio::test]
+    async fn test_restart_reports_pool_paused_during_gap() {
+        let mut rpc_client = make_mock_client();
+        rpc_client
+            .expect_get_protocol_components()
+            .returning(|_| {
+                let pool = ProtocolComponent { id: "Pool".to_string(), ..Default::default() };
+                let components =
+                    ComponentsWithPauses::new(vec![pool], HashSet::from(["Pool".to_string()]));
+                Ok(Page::new(components, 1, 0, 100))
+            });
+        let mut state_sync = with_filter(
+            ComponentFilter::with_tvl_range(5.0, 10.0),
+            rpc_client,
+            mock_deltas_emitting(vec![10]),
+        );
+        let pool = ProtocolComponent { id: "Pool".to_string(), ..Default::default() };
+        state_sync
+            .component_tracker
+            .components
+            .insert("Pool".to_string(), pool);
+        state_sync.last_synced_block = Some(header_of(&make_block_changes(5, None)));
+
+        let msg = first_message(state_sync).await;
+
+        assert_eq!(
+            msg.removed_components
+                .keys()
+                .collect::<Vec<_>>(),
+            vec!["Pool"]
+        );
+    }
+
+    /// A skipped message unpauses "pool". With `re_paused`, a later skipped message pauses it
+    /// again, so the synchronizer must not request it.
+    #[rstest::rstest]
+    #[case::unpaused(false, &["pool"])]
+    #[case::re_paused(true, &[])]
+    #[tokio::test]
+    async fn test_partial_mode_applies_unpause_from_skipped_message(
+        #[case] re_paused: bool,
+        #[case] expected_tvl: &[&str],
+    ) {
+        let mut rpc_client = make_mock_client();
+        if !re_paused {
+            rpc_client
+                .expect_get_protocol_components()
+                .returning(|_| {
+                    let pool = ProtocolComponent { id: "pool".to_string(), ..Default::default() };
+                    Ok(Page::new(none_paused(vec![pool]), 1, 0, 100))
+                });
+            rpc_client
+                .expect_get_snapshots()
+                .returning(|_, _, _| Ok(Snapshot::default()));
+        }
+        let mut unpause = make_block_changes(1, Some(0));
+        unpause.unpaused_components = HashSet::from(["pool".to_string()]);
+        let mut messages = vec![unpause];
+        if re_paused {
+            let mut pause = make_block_changes(1, Some(1));
+            pause.paused_components = HashSet::from(["pool".to_string()]);
+            messages.push(pause);
+        }
+        let mut first = make_block_changes(2, Some(0));
+        first.component_tvl = HashMap::from([("pool".to_string(), 1.0)]);
+        messages.push(first);
+        let state_sync = with_filter(
+            ComponentFilter::Ids(vec!["pool".to_string()]),
+            rpc_client,
+            mock_deltas_emitting_messages(messages),
+        )
+        .with_partial_blocks(true);
+
+        let msg = first_message(state_sync).await;
+
+        let tvl = msg
+            .deltas
+            .expect("First message has deltas")
+            .component_tvl;
+        assert_eq!(tvl.keys().collect::<Vec<_>>(), expected_tvl);
+    }
+
+    /// A snapshot task in flight for `component_id`, spawned now, and the sender that completes
+    /// it.
+    fn snapshot_task_in_flight(
+        component_id: &str,
+    ) -> (SnapshotTask, oneshot::Sender<Result<SnapshotFetchResult, SynchronizerError>>) {
+        let (tx, receiver) = oneshot::channel();
+        let task = SnapshotTask {
+            component_ids: vec![component_id.to_string()],
+            snapshot_block: 1,
+            spawned_at: Instant::now(),
+            receiver,
+        };
+        (task, tx)
+    }
+
+    fn stale_block_error() -> SynchronizerError {
+        SynchronizerError::RPCError(RPCError::StaleBlock(
+            "version is older than the 10 minute limit".to_string(),
+        ))
+    }
+
+    /// Timeline (clock paused): "OldOk" and "OldErr" are spawned, then 1 ms later "New". "New"
+    /// fails and starts a 1 s backoff. After it ends, "OldOk" succeeds and "OldErr" fails;
+    /// neither result touches the backoff, because both tasks were spawned before it started.
+    #[tokio::test(start_paused = true)]
+    async fn test_drain_snapshot_results_spawned_before_backoff() {
+        let mut state_sync = with_mocked_clients(true, false, None, None);
+        let (old_ok, old_ok_tx) = snapshot_task_in_flight("OldOk");
+        let (old_err, old_err_tx) = snapshot_task_in_flight("OldErr");
+        tokio::time::advance(Duration::from_millis(1)).await;
+        let (new, new_tx) = snapshot_task_in_flight("New");
+        state_sync
+            .snapshot_tasks
+            .extend([old_ok, old_err, new]);
+
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "the snapshot task result is only consumed if the receiver is still held"
+        )]
+        let _ = new_tx.send(Err(stale_block_error()));
+        state_sync.drain_completed_snapshots();
+        let backoff_started = state_sync
+            .snapshot_backoff
+            .expect("The failure of New starts a backoff");
+        tokio::time::advance(Duration::from_secs(2)).await;
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "the snapshot task result is only consumed if the receiver is still held"
+        )]
+        let _ = old_ok_tx.send(Ok(SnapshotFetchResult {
+            components: HashMap::new(),
+            paused_component_ids: HashSet::new(),
+            contract_ids: HashSet::new(),
+            dci_update: DCIUpdate::default(),
+            snapshot: Snapshot::default(),
+            snapshot_block: 1,
+        }));
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "the snapshot task result is only consumed if the receiver is still held"
+        )]
+        let _ = old_err_tx.send(Err(stale_block_error()));
+        state_sync.drain_completed_snapshots();
+
+        let backoff = state_sync
+            .snapshot_backoff
+            .expect("Results of older tasks do not reset the backoff");
+        assert_eq!(backoff.failures, 1);
+        assert_eq!(backoff.retry_at, backoff_started.retry_at);
+    }
+
+    /// A successful fetch at block 1 of `fetched`, with `paused` reported as paused.
+    fn fetch_result(fetched: &str, paused: &[&str]) -> SnapshotFetchResult {
+        let component = ProtocolComponent { id: fetched.to_string(), ..Default::default() };
+        let state = ComponentWithState {
+            state: ProtocolComponentState {
+                component_id: fetched.to_string(),
+                attributes: HashMap::new(),
+                balances: HashMap::new(),
+            },
+            component: component.clone(),
+            component_tvl: None,
+            entrypoints: vec![],
+        };
+        SnapshotFetchResult {
+            components: HashMap::from([(fetched.to_string(), component)]),
+            paused_component_ids: paused
+                .iter()
+                .map(|id| id.to_string())
+                .collect(),
+            contract_ids: HashSet::new(),
+            dci_update: DCIUpdate::default(),
+            snapshot: Snapshot {
+                states: HashMap::from([(fetched.to_string(), state)]),
+                vm_storage: HashMap::new(),
+            },
+            snapshot_block: 1,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_drain_snapshot_paused_in_flight() {
+        let mut state_sync = with_mocked_clients(true, false, None, None);
+        let (task, tx) = snapshot_task_in_flight("Pool");
+        state_sync.snapshot_tasks.push(task);
+        let mut pause = make_block_changes(2, None);
+        pause.paused_components = HashSet::from(["Pool".to_string()]);
+        state_sync
+            .component_tracker
+            .record_pause_events(&pause);
+
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "the snapshot task result is only consumed if the receiver is still held"
+        )]
+        let _ = tx.send(Ok(fetch_result("Pool", &[])));
+        let snapshot = state_sync.drain_completed_snapshots();
+
+        assert!(snapshot.states.is_empty());
+        assert!(state_sync
+            .component_tracker
+            .components
+            .is_empty());
+    }
+
+    /// The fetch ran at block 1 and reported "Paused" as paused. A block may unpause it, at the
+    /// snapshot block or after it.
+    #[rstest::rstest]
+    #[case::still_paused(None, true)]
+    #[case::unpaused_at_snapshot_block(Some(1), false)]
+    #[case::unpaused_since(Some(2), false)]
+    #[tokio::test]
+    async fn test_drain_snapshot_records_paused(
+        #[case] unpaused_at: Option<u64>,
+        #[case] expect_paused: bool,
+    ) {
+        let mut state_sync = with_mocked_clients(true, false, None, None);
+        let (task, tx) = snapshot_task_in_flight("Pool");
+        state_sync.snapshot_tasks.push(task);
+        if let Some(block) = unpaused_at {
+            let mut unpause = make_block_changes(block, None);
+            unpause.unpaused_components = HashSet::from(["Paused".to_string()]);
+            state_sync
+                .component_tracker
+                .record_pause_events(&unpause);
+        }
+
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "the snapshot task result is only consumed if the receiver is still held"
+        )]
+        let _ = tx.send(Ok(fetch_result("Pool", &["Paused"])));
+        state_sync.drain_completed_snapshots();
+
+        let paused = ProtocolComponent { id: "Paused".to_string(), ..Default::default() };
+        let mut later_fetch = HashMap::from([("Paused".to_string(), paused)]);
+        state_sync
+            .component_tracker
+            .drop_paused_from(&mut later_fetch);
+        assert_eq!(later_fetch.is_empty(), expect_paused);
+        let queued = state_sync.snapshot_queue.get("Paused");
+        assert_eq!(queued == Some(&SnapshotStatus::Backoff), !expect_paused);
     }
 
     /// Directly exercises all four mutation paths of `apply_deltas_to_snapshot`:
@@ -4729,5 +5951,101 @@ mod test {
         assert_eq!(account.native_balance, Bytes::from("0x20"));
         // Code updated
         assert_eq!(account.code, Bytes::from("0x0c0d"));
+    }
+
+    /// The server reports "Paused" as paused; an event may have unpaused it.
+    #[rstest::rstest]
+    #[case::no_event(false)]
+    #[case::unpaused_by_event(true)]
+    #[tokio::test]
+    async fn test_fetch_snapshot_background_skips_paused(#[case] unpaused_by_event: bool) {
+        let mut rpc_client = MockRPCClient::new();
+        rpc_client
+            .expect_get_snapshots()
+            .returning(|_, _, _| Ok(Snapshot::default()));
+        rpc_client
+            .expect_get_protocol_components()
+            .returning(|_| {
+                Ok(Page::new(
+                    ComponentsWithPauses::new(
+                        vec![ProtocolComponent { id: "Paused".to_string(), ..Default::default() }],
+                        HashSet::from(["Paused".to_string()]),
+                    ),
+                    1,
+                    0,
+                    100,
+                ))
+            });
+        let params = FetchSnapshotParams {
+            chain: Chain::Ethereum,
+            protocol_system: "uniswap-v2".to_string(),
+            block_number: 1,
+            uses_dci: false,
+            retrieve_balances: true,
+            include_tvl: false,
+        };
+
+        let unpaused =
+            if unpaused_by_event { HashSet::from(["Paused".to_string()]) } else { HashSet::new() };
+
+        let result =
+            fetch_snapshot_background(rpc_client, vec!["Paused".to_string()], unpaused, params)
+                .await
+                .expect("fetch snapshot");
+
+        assert_eq!(result.components.contains_key("Paused"), unpaused_by_event);
+        assert_eq!(result.paused_component_ids.is_empty(), unpaused_by_event);
+    }
+
+    /// Block 1 may unpause "pool", whose snapshot the synchronizer then fetches at block 1 from a
+    /// server that still reports it as paused.
+    #[rstest::rstest]
+    #[case::no_event(false)]
+    #[case::unpaused_at_snapshot_block(true)]
+    #[tokio::test]
+    async fn test_snapshot_unpaused_by_event(#[case] unpaused_by_event: bool) {
+        let mut rpc_client = MockRPCClient::new();
+        rpc_client
+            .expect_get_protocol_components()
+            .returning(|_| {
+                Ok(Page::new(
+                    ComponentsWithPauses::new(
+                        vec![ProtocolComponent { id: "pool".to_string(), ..Default::default() }],
+                        HashSet::from(["pool".to_string()]),
+                    ),
+                    1,
+                    0,
+                    100,
+                ))
+            });
+        rpc_client
+            .expect_get_snapshots()
+            .returning(|_, _, _| Ok(Snapshot::default()));
+        let mut state_sync = with_mocked_clients(true, false, Some(rpc_client), None);
+        let mut block = make_block_changes(1, None);
+        if unpaused_by_event {
+            block.unpaused_components = HashSet::from(["pool".to_string()]);
+        }
+        state_sync
+            .component_tracker
+            .record_pause_events(&block);
+
+        state_sync.spawn_snapshot_task(
+            vec!["pool".to_string()],
+            &BlockHeader { number: 1, ..Default::default() },
+            &block,
+        );
+        for _ in 0..100 {
+            if state_sync.snapshot_tasks.is_empty() {
+                break;
+            }
+            tokio::task::yield_now().await;
+            state_sync.drain_completed_snapshots();
+        }
+
+        assert!(state_sync.snapshot_tasks.is_empty());
+        let tracker = &state_sync.component_tracker;
+        assert_eq!(tracker.components.contains_key("pool"), unpaused_by_event);
+        assert_eq!(tracker.unpaused_by_event(&"pool".to_string()), unpaused_by_event);
     }
 }

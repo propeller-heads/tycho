@@ -30,7 +30,7 @@ use crate::extractor::{
     ExtractionError, ExtractorExtension,
 };
 
-pub(crate) struct DynamicContractIndexer<AE, T, G>
+pub struct DynamicContractIndexer<AE, T, G>
 where
     AE: AccountExtractor + Send + Sync,
     T: EntryPointTracer + Send + Sync,
@@ -627,7 +627,7 @@ where
         self.cache
             .ep_id_to_entrypoint
             .extend_pending(
-                block_changes.block.clone(),
+                &block_changes.block,
                 new_entrypoints
                     .into_values()
                     .map(|ep| (ep.external_id.clone(), ep)),
@@ -721,7 +721,7 @@ where
     /// let mut dci = DynamicContractIndexer::new(...);
     /// dci.with_max_retry_count(10); // Allow up to 10 retries
     /// ```
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn with_max_retry_count(&mut self, count: u32) {
         self.max_retry_count = count;
     }
@@ -999,11 +999,7 @@ where
                                 retriggered_locations
                                     .entry(location.clone())
                                     .or_default()
-                                    .push(
-                                        entrypoint_with_params
-                                            .entry_point
-                                            .clone(),
-                                    );
+                                    .push(entrypoint_with_params.entry_point);
                             }
                         }
                     }
@@ -1122,7 +1118,7 @@ where
             self.cache
                 .entrypoint_results
                 .insert_pending(
-                    block.clone(),
+                    block,
                     (
                         traced_entry_point
                             .entry_point_with_params
@@ -1155,7 +1151,7 @@ where
             // Store the failed trace result
             self.cache
                 .entrypoint_results
-                .insert_pending(block.clone(), key.clone(), None)?;
+                .insert_pending(block, key.clone(), None)?;
 
             // Increment retry counter: read across all layers, then write to current layer
             let current_count = self
@@ -1166,7 +1162,7 @@ where
                 .unwrap_or(0);
             self.cache
                 .tracing_retry_counts
-                .insert_pending(block.clone(), key, current_count + 1)?;
+                .insert_pending(block, key, current_count + 1)?;
         }
 
         Ok(())
@@ -1896,6 +1892,84 @@ mod tests {
     }
 
     #[test_log::test(tokio::test)]
+    async fn test_block_already_in_the_loaded_state_keeps_tracked_changes_without_a_trace() {
+        let mut entrypoint_tracer = MockEntryPointTracer::new();
+        entrypoint_tracer.expect_trace().never();
+        let mut dci = DynamicContractIndexer::new(
+            Chain::Ethereum,
+            "test".to_string(),
+            get_mock_gateway(),
+            MockAccountExtractor::new(),
+            entrypoint_tracer,
+        );
+        dci.initialize().await.unwrap();
+        let tracked_before = dci
+            .cache
+            .tracked_contracts
+            .get_full_permanent_state()
+            .clone();
+        // The block that first traced entrypoint 1 with params 1, which tracks contract 0x01.
+        let tracked_contract = Bytes::from("0x01");
+        let tracked_slot = Bytes::from("0x11");
+        let tx = get_transaction(3);
+        let mut block_changes = BlockChanges::new(
+            "test".to_string(),
+            Chain::Ethereum,
+            testing::block(3),
+            3,
+            false,
+            vec![TxWithChanges {
+                tx: tx.clone(),
+                entrypoints: HashMap::from([(
+                    "component_1".to_string(),
+                    HashSet::from([get_entrypoint(1)]),
+                )]),
+                entrypoint_params: HashMap::from([(
+                    "entrypoint_1".to_string(),
+                    HashSet::from([(get_tracing_params(1), "component_1".to_string())]),
+                )]),
+                ..Default::default()
+            }],
+            vec![TxWithContractChanges {
+                tx: tx.clone(),
+                contract_changes: HashMap::from([(
+                    tracked_contract.clone(),
+                    ContractChanges::new(
+                        tracked_contract.clone(),
+                        HashMap::from([(
+                            tracked_slot.clone(),
+                            ContractStorageChange::initial(Bytes::from(0x100_u16).lpad(32, 0)),
+                        )]),
+                        None,
+                    ),
+                )]),
+            }],
+        );
+
+        dci.process_block_update(&mut block_changes)
+            .await
+            .unwrap();
+
+        let delta = block_changes
+            .txs_with_update
+            .iter()
+            .find(|update| update.tx.hash == tx.hash)
+            .and_then(|update| {
+                update
+                    .account_deltas
+                    .get(&tracked_contract)
+            })
+            .expect("the storage change of a tracked contract stays in the block");
+        assert!(delta.slots.contains_key(&tracked_slot));
+        assert_eq!(
+            dci.cache
+                .tracked_contracts
+                .get_full_permanent_state(),
+            &tracked_before
+        );
+    }
+
+    #[test_log::test(tokio::test)]
     async fn test_process_block_update_new_entrypoints() {
         let gateway = get_mock_gateway();
         let mut account_extractor = MockAccountExtractor::new();
@@ -2293,7 +2367,7 @@ mod tests {
                         token_address.clone(),
                         AccountDelta::new(
                             Chain::Ethereum,
-                            token_address.clone(),
+                            token_address,
                             HashMap::new(),
                             None,
                             None,
@@ -2532,7 +2606,7 @@ mod tests {
             .insert_permanent(token_address.clone(), tracked_slots.clone());
         dci.cache
             .tracked_contracts
-            .insert_permanent(normal_address.clone(), tracked_slots.clone());
+            .insert_permanent(normal_address.clone(), tracked_slots);
 
         // Create block changes with storage updates
         let block_changes = BlockChanges::new(
@@ -2881,7 +2955,7 @@ mod tests {
                         Bytes::zero(32),
                         // Account with empty slots - this is the key scenario
                         get_tracing_result_with_addresses_and_slots(vec![
-                            (new_account.clone(), vec![]), // No slots!
+                            (new_account, vec![]), // No slots!
                         ]),
                     ))]
                 }

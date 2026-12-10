@@ -9,7 +9,7 @@ use crate::{
     dto,
     models::{
         contract::{AccountBalance, AccountDelta, AccountToContractChanges},
-        protocol::{ComponentBalance, ProtocolComponent, ProtocolComponentStateDelta},
+        protocol::{ComponentBalance, PauseEvent, ProtocolComponent, ProtocolComponentStateDelta},
         token::Token,
         Address, Balance, BlockHash, Chain, Code, ComponentId, EntryPointId, MergeError, StoreKey,
         StoreVal,
@@ -188,7 +188,10 @@ pub struct BlockTransactionDeltas<T> {
     pub deltas: Vec<TransactionDeltaGroup<T>>,
 }
 
-#[allow(dead_code)]
+#[expect(
+    dead_code,
+    reason = "named by the public BlockTransactionDeltas::deltas field but never constructed; removing it is a breaking change"
+)]
 pub struct TransactionDeltaGroup<T> {
     changes: T,
     protocol_component: HashMap<String, ProtocolComponent>,
@@ -217,10 +220,19 @@ pub struct BlockAggregatedChanges {
     /// The index of the partial block. None if it's a full block.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub partial_block_index: Option<u32>,
+    /// Components paused in this block. Clients should stop tracking them.
+    #[serde(default)]
+    pub paused_components: HashSet<ComponentId>,
+    /// Components unpaused in this block. Clients may track them again.
+    #[serde(default)]
+    pub unpaused_components: HashSet<ComponentId>,
 }
 
 impl BlockAggregatedChanges {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public API; grouping the arguments into a params struct or builder is a breaking change"
+    )]
     pub fn new(
         extractor: &str,
         chain: Chain,
@@ -255,6 +267,8 @@ impl BlockAggregatedChanges {
             component_tvl,
             dci_update,
             partial_block_index: None,
+            paused_components: HashSet::new(),
+            unpaused_components: HashSet::new(),
         }
     }
 
@@ -276,6 +290,8 @@ impl BlockAggregatedChanges {
             component_tvl: self.component_tvl.clone(),
             dci_update: self.dci_update.clone(),
             partial_block_index: self.partial_block_index,
+            paused_components: self.paused_components.clone(),
+            unpaused_components: self.unpaused_components.clone(),
         }
     }
 
@@ -313,8 +329,10 @@ impl BlockAggregatedChanges {
         for (k, v) in other.account_deltas {
             match self.account_deltas.entry(k) {
                 Entry::Occupied(mut e) => {
-                    // best-effort: ignore merge errors (address mismatch is a bug)
-                    let _ = e.get_mut().merge(v);
+                    // The entry is keyed by address, so a merge error is an address mismatch bug.
+                    if let Err(err) = e.get_mut().merge(v) {
+                        warn!("failed to merge account delta: {err}");
+                    }
                 }
                 Entry::Vacant(e) => {
                     e.insert(v);
@@ -325,7 +343,9 @@ impl BlockAggregatedChanges {
         for (k, v) in other.state_deltas {
             match self.state_deltas.entry(k) {
                 Entry::Occupied(mut e) => {
-                    let _ = e.get_mut().merge(v);
+                    if let Err(err) = e.get_mut().merge(v) {
+                        warn!("failed to merge protocol state delta: {err}");
+                    }
                 }
                 Entry::Vacant(e) => {
                     e.insert(v);
@@ -354,6 +374,13 @@ impl BlockAggregatedChanges {
             .extend(other.new_protocol_components);
         self.deleted_protocol_components
             .extend(other.deleted_protocol_components);
+        for id in other.paused_components {
+            PauseEvent::Pause(id).apply(&mut self.paused_components, &mut self.unpaused_components);
+        }
+        for id in other.unpaused_components {
+            PauseEvent::Unpause(id)
+                .apply(&mut self.paused_components, &mut self.unpaused_components);
+        }
         self.revert = other.revert;
         self.block = other.block;
         self
@@ -518,6 +545,8 @@ impl From<dto::BlockAggregatedChanges> for BlockAggregatedChanges {
             component_tvl: value.component_tvl,
             dci_update: DCIUpdate::from(value.dci_update),
             partial_block_index: value.partial_block_index,
+            paused_components: value.paused_components,
+            unpaused_components: value.unpaused_components,
         }
     }
 }
@@ -601,7 +630,10 @@ pub struct TxWithChanges {
 }
 
 impl TxWithChanges {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public API; grouping the arguments into a params struct or builder is a breaking change"
+    )]
     pub fn new(
         tx: Transaction,
         protocol_components: HashMap<ComponentId, ProtocolComponent>,
@@ -1154,8 +1186,8 @@ impl BlockChanges {
         let first_state = iter.next().unwrap_or_default();
 
         let aggregated_changes = iter.try_fold(first_state, |mut acc_state, new_state| {
-            acc_state.merge(new_state.clone())?;
-            Ok::<_, MergeError>(acc_state.clone())
+            acc_state.merge(new_state)?;
+            Ok::<_, MergeError>(acc_state)
         })?;
 
         // Aggregate trace_results
@@ -1191,6 +1223,8 @@ impl BlockChanges {
                 trace_results: aggregated_trace_results,
             },
             partial_block_index: self.partial_block_index,
+            paused_components: HashSet::new(),
+            unpaused_components: HashSet::new(),
         })
     }
 
@@ -1256,8 +1290,8 @@ impl BlockChanges {
         if self.extractor != other.extractor {
             return Err(MergeError::IdMismatch(
                 "partial blocks (extractor)".to_string(),
-                self.extractor.clone(),
-                other.extractor.clone(),
+                self.extractor,
+                other.extractor,
             ));
         }
 
@@ -1272,8 +1306,8 @@ impl BlockChanges {
         if self.block.number != other.block.number {
             return Err(MergeError::BlockMismatch(
                 "partial blocks".to_string(),
-                self.block.hash.clone(),
-                other.block.hash.clone(),
+                self.block.hash,
+                other.block.hash,
             ));
         }
 
@@ -1437,7 +1471,7 @@ pub mod fixtures {
                             (
                                 token.clone(),
                                 AccountBalance {
-                                    token: token.clone(),
+                                    token,
                                     balance: Bytes::from(500_u64).lpad(32, 0),
                                     modify_tx: tx.hash.clone(),
                                     account: contract.clone(),
@@ -1522,7 +1556,7 @@ pub mod fixtures {
                         HashMap::from([(
                             token.clone(),
                             AccountBalance {
-                                token: token.clone(),
+                                token,
                                 balance: Bytes::from(700_u64).lpad(32, 0),
                                 modify_tx: tx.hash,
                                 account: contract,
@@ -1734,7 +1768,7 @@ pub mod fixtures {
                 .accessed_slots
                 .get(&address2)
                 .unwrap(),
-            &HashSet::from([store_key1.clone(), store_key2.clone()])
+            &HashSet::from([store_key1, store_key2])
         );
     }
 
@@ -1790,9 +1824,9 @@ pub mod fixtures {
                 (address2.clone(), AddressStorageLocation::new(store_key2.clone(), 12)),
             ]),
             HashMap::from([
-                (address1.clone(), HashSet::from([store_key1.clone()])),
-                (address2.clone(), HashSet::from([store_key2.clone()])),
-                (address3.clone(), HashSet::from([store_key1.clone()])),
+                (address1, HashSet::from([store_key1.clone()])),
+                (address2, HashSet::from([store_key2])),
+                (address3, HashSet::from([store_key1])),
             ]),
         );
 
@@ -1804,5 +1838,45 @@ pub mod fixtures {
 
         let display_output = traced_entry_point.to_string();
         assert_eq!(display_output, "[uniswap_v3_pool_swap: 2 retriggers, 3 accessed addresses]");
+    }
+
+    fn ids(ids: &[&str]) -> HashSet<ComponentId> {
+        ids.iter()
+            .map(|id| id.to_string())
+            .collect()
+    }
+
+    fn pause_changes(paused: &[&str], unpaused: &[&str]) -> BlockAggregatedChanges {
+        BlockAggregatedChanges {
+            paused_components: ids(paused),
+            unpaused_components: ids(unpaused),
+            ..Default::default()
+        }
+    }
+
+    #[rstest]
+    #[case::pause_then_unpause(pause_changes(&["a"], &[]), pause_changes(&[], &["a"]), &[], &["a"])]
+    #[case::unpause_then_pause(pause_changes(&[], &["a"]), pause_changes(&["a"], &[]), &["a"], &[])]
+    #[case::disjoint_ids(pause_changes(&["a"], &["b"]), pause_changes(&["c"], &["d"]), &["a", "c"], &["b", "d"])]
+    fn test_block_aggregated_changes_merge_pause_events(
+        #[case] earlier: BlockAggregatedChanges,
+        #[case] later: BlockAggregatedChanges,
+        #[case] expected_paused: &[&str],
+        #[case] expected_unpaused: &[&str],
+    ) {
+        let merged = earlier.merge(later);
+
+        assert_eq!(merged.paused_components, ids(expected_paused));
+        assert_eq!(merged.unpaused_components, ids(expected_unpaused));
+    }
+
+    #[test]
+    fn test_block_aggregated_changes_drop_state_keeps_pause_events() {
+        let changes = pause_changes(&["a"], &["b"]);
+
+        let dropped = changes.drop_state();
+
+        assert_eq!(dropped.paused_components, ids(&["a"]));
+        assert_eq!(dropped.unpaused_components, ids(&["b"]));
     }
 }

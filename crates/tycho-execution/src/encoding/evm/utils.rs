@@ -1,10 +1,9 @@
 use std::{
-    env,
-    fs::OpenOptions,
-    io::{BufRead, BufReader, Write},
+    env, fs,
+    path::Path,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc, Mutex,
+        Arc,
     },
 };
 
@@ -18,7 +17,6 @@ use alloy::{
 };
 use metrics::{counter, histogram};
 use num_bigint::{BigInt, BigUint};
-use once_cell::sync::Lazy;
 use tokio::runtime::{Handle, Runtime};
 use tracing::{debug, warn};
 use tycho_common::{
@@ -82,9 +80,7 @@ pub(crate) fn get_token_position(tokens: &Vec<&Bytes>, token: &Bytes) -> Result<
 /// Pads or truncates a byte slice to a fixed size array of N bytes.
 /// If input is shorter than N, it pads with zeros at the start.
 /// If input is longer than N, it truncates from the start (keeps last N bytes).
-pub(crate) fn pad_or_truncate_to_size<const N: usize>(
-    input: &[u8],
-) -> Result<[u8; N], EncodingError> {
+pub(crate) fn pad_or_truncate_to_size<const N: usize>(input: &[u8]) -> [u8; N] {
     let mut result = [0u8; N];
 
     if input.len() <= N {
@@ -97,7 +93,7 @@ pub(crate) fn pad_or_truncate_to_size<const N: usize>(
         result.copy_from_slice(&input[start..]);
     }
 
-    Ok(result)
+    result
 }
 
 /// Extracts a static attribute from a swap.
@@ -145,8 +141,8 @@ pub(crate) fn create_encoding_runtime() -> Result<(Handle, SafeRuntime), Encodin
             .worker_threads(1)
             .enable_all()
             .build()
-            .map_err(|_| {
-                EncodingError::FatalError("Failed to create encoding runtime".to_string())
+            .map_err(|e| {
+                EncodingError::FatalError(format!("Failed to create encoding runtime: {e}"))
             })?,
     );
     let handle = rt.handle().clone();
@@ -271,13 +267,19 @@ pub(crate) type EVMProvider = Arc<
 
 /// Gets the client used for interacting with the EVM-compatible network.
 pub(crate) async fn get_client() -> Result<EVMProvider, EncodingError> {
-    dotenvy::dotenv().ok();
+    match dotenvy::dotenv() {
+        Ok(_) => {}
+        Err(e) if e.not_found() => {}
+        Err(e) => {
+            return Err(EncodingError::FatalError(format!("Failed to load .env file: {e}")));
+        }
+    }
     let eth_rpc_url = env::var("RPC_URL")
-        .map_err(|_| EncodingError::FatalError("Missing RPC_URL in environment".to_string()))?;
+        .map_err(|e| EncodingError::FatalError(format!("Missing RPC_URL in environment: {e}")))?;
     let client = ProviderBuilder::new()
         .connect(&eth_rpc_url)
         .await
-        .map_err(|_| EncodingError::FatalError("Failed to build provider".to_string()))?;
+        .map_err(|e| EncodingError::FatalError(format!("Failed to build provider: {e}")))?;
     Ok(Arc::new(client))
 }
 
@@ -320,7 +322,19 @@ pub(crate) fn check_signed_quote(
             return Ok(());
         }
     };
-    let deviation_bps = deviation_bps(&price_level_amount_out, &signed_quote.amount_out);
+    check_signed_quote_against_levels(swap, &price_level_amount_out, signed_quote)
+}
+
+/// As [`check_signed_quote`], against `price_level_amount_out`, what the price levels gave for
+/// `signed_quote.amount_in` when the caller priced it before requesting the quote.
+pub(crate) fn check_signed_quote_against_levels(
+    swap: &Swap,
+    price_level_amount_out: &BigUint,
+    signed_quote: &SignedQuote,
+) -> Result<(), EncodingError> {
+    let component = swap.component();
+    let labels = [("protocol", component.protocol_system.clone())];
+    let deviation_bps = deviation_bps(price_level_amount_out, &signed_quote.amount_out);
     debug!(
         target: "rfq_signed_quote",
         protocol = %component.protocol_system,
@@ -339,7 +353,7 @@ pub(crate) fn check_signed_quote(
     }
     let Some(max_shortfall_bps) = swap.max_signed_quote_shortfall_bps() else { return Ok(()) };
     match exceeds_shortfall_tolerance_by(
-        &price_level_amount_out,
+        price_level_amount_out,
         &signed_quote.amount_out,
         max_shortfall_bps,
     ) {
@@ -389,60 +403,51 @@ fn deviation_bps(price_level_amount_out: &BigUint, signed_amount_out: &BigUint) 
 ///
 /// Prefix-length encoding is a data encoding method where the beginning of a data segment
 /// (the "prefix") contains information about the length of the following data.
-pub(crate) fn ple_encode(action_data_array: Vec<Vec<u8>>) -> Vec<u8> {
+///
+/// Fails if a segment is longer than `u16::MAX` bytes, the largest length the prefix can hold.
+pub(crate) fn ple_encode(action_data_array: Vec<Vec<u8>>) -> Result<Vec<u8>, EncodingError> {
     let mut encoded_action_data: Vec<u8> = Vec::new();
 
     for action_data in action_data_array {
-        let args = (encoded_action_data, action_data.len() as u16, action_data);
+        let length = u16::try_from(action_data.len()).map_err(|_out_of_range| {
+            EncodingError::InvalidInput(format!(
+                "Action data of {} bytes exceeds the u16 length prefix",
+                action_data.len()
+            ))
+        })?;
+        let args = (encoded_action_data, length, action_data);
         encoded_action_data = args.abi_encode_packed();
     }
 
-    encoded_action_data
+    Ok(encoded_action_data)
 }
 
-static CALLDATA_WRITE_MUTEX: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
+/// End of `items[index]` in `ple_encode(items)`.
+pub(crate) fn find_ple_item_end(items: &[Vec<u8>], index: usize) -> usize {
+    let mut end = 0;
+    for item in &items[..=index] {
+        end += size_of::<u16>() + item.len();
+    }
+    end
+}
+
+/// Calldata the Solidity tests replay, one file per test, named `<test_identifier>`. Tests write
+/// from separate processes at once, and no two of them write the same file.
+const CALLDATA_DIR: &str = "contracts/test/assets/calldata";
+
 // Function used in tests to write calldata to a file that then is used by the corresponding
 // solidity tests.
 pub fn write_calldata_to_file(test_identifier: &str, hex_calldata: &str) {
-    let _lock = CALLDATA_WRITE_MUTEX
-        .lock()
-        .expect("Couldn't acquire lock");
-
-    let file_path = "contracts/test/assets/calldata.txt";
-    let file = OpenOptions::new()
-        .read(true)
-        .open(file_path)
-        .expect("Failed to open calldata file for reading");
-    let reader = BufReader::new(file);
-
-    let mut lines = Vec::new();
-    let mut found = false;
-    for line in reader.lines().map_while(Result::ok) {
-        let mut parts = line.splitn(2, ':'); // split at the :
-        let key = parts.next().unwrap_or("");
-        if key == test_identifier {
-            lines.push(format!("{test_identifier}:{hex_calldata}"));
-            found = true;
-        } else {
-            lines.push(line);
-        }
-    }
-
-    // If the test identifier wasn't found, append a new line
-    if !found {
-        lines.push(format!("{test_identifier}:{hex_calldata}"));
-    }
-
-    // Write the updated contents back to the file
-    let mut file = OpenOptions::new()
-        .write(true)
-        .truncate(true)
-        .open(file_path)
-        .expect("Failed to open calldata file for writing");
-
-    for line in lines {
-        writeln!(file, "{line}").expect("Failed to write calldata");
-    }
+    assert!(
+        test_identifier
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_'),
+        "Test identifier {test_identifier} is used as a file name, so it must consist of ASCII \
+         alphanumerics and underscores only"
+    );
+    let path = Path::new(CALLDATA_DIR).join(test_identifier);
+    fs::write(&path, hex_calldata)
+        .unwrap_or_else(|e| panic!("Failed to write calldata to {}: {e}", path.display()));
 }
 
 #[cfg(test)]
@@ -545,12 +550,12 @@ mod tests {
     fn test_pad_or_truncate_to_size() {
         // Test padding
         let input = hex::decode("0110").unwrap();
-        let result = pad_or_truncate_to_size::<3>(&input).unwrap();
+        let result = pad_or_truncate_to_size::<3>(&input);
         assert_eq!(hex::encode(result), "000110");
 
         // Test truncation
         let input_long = hex::decode("00800000").unwrap();
-        let result_truncated = pad_or_truncate_to_size::<3>(&input_long).unwrap();
+        let result_truncated = pad_or_truncate_to_size::<3>(&input_long);
         assert_eq!(hex::encode(result_truncated), "800000");
     }
 }

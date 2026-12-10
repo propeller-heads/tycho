@@ -39,7 +39,7 @@ use crate::evm::{
     engine_db::{create_engine, SHARED_TYCHO_DB},
     protocol::{
         balancer_v3::vm,
-        u256_num::{biguint_to_u256, u256_to_biguint, u256_to_f64},
+        u256_num::{biguint_to_uint, u256_to_biguint, u256_to_f64},
         utils::add_fee_markup,
     },
 };
@@ -153,7 +153,13 @@ impl BalancerV3State {
             PoolState::QuantAmm(state) => {
                 QuantAmmPool::new(state.clone()).map(|pool| Box::new(pool) as Box<dyn PoolBase>)
             }
-            other => Err(PoolError::UnsupportedPoolType(other.pool_type().to_string())),
+            other @ (PoolState::Base(_) |
+            PoolState::GyroECLP(_) |
+            PoolState::ReClamm(_) |
+            PoolState::LiquidityBootstrapping(_) |
+            PoolState::FixedPriceLBP(_)) => {
+                Err(PoolError::UnsupportedPoolType(other.pool_type().to_string()))
+            }
         }
     }
 
@@ -255,7 +261,11 @@ impl BalancerV3State {
                     ))
                 })?
             }
-            other => {
+            other @ (PoolState::Base(_) |
+            PoolState::GyroECLP(_) |
+            PoolState::ReClamm(_) |
+            PoolState::LiquidityBootstrapping(_) |
+            PoolState::FixedPriceLBP(_)) => {
                 return Err(SimulationError::FatalError(format!(
                     "balancer_v3 pool {} holds unsupported state `{}`",
                     self.pool_address,
@@ -562,7 +572,11 @@ impl BalancerV3State {
             PoolState::Stable(state) => state.base.balances_live_scaled_18 = balances,
             PoolState::ReClammV2(state) => state.base.balances_live_scaled_18 = balances,
             PoolState::QuantAmm(state) => state.base.balances_live_scaled_18 = balances,
-            _ => {}
+            PoolState::Base(_) |
+            PoolState::GyroECLP(_) |
+            PoolState::ReClamm(_) |
+            PoolState::LiquidityBootstrapping(_) |
+            PoolState::FixedPriceLBP(_) => {}
         }
     }
 }
@@ -625,7 +639,7 @@ impl ProtocolSim for BalancerV3State {
     ) -> Result<GetAmountOutResult, SimulationError> {
         let index_in = self.token_index(&token_in.address)?;
         let index_out = self.token_index(&token_out.address)?;
-        let amount_in = biguint_to_u256(&amount_in);
+        let amount_in = biguint_to_uint(&amount_in)?;
         let amount_out = self
             .vault_swap_exact_in(amount_in, &token_in.address, &token_out.address)
             .map_err(|e| {
@@ -695,7 +709,7 @@ impl ProtocolSim for BalancerV3State {
             self.block_timestamp = timestamp;
         }
 
-        let engine = create_engine(SHARED_TYCHO_DB.clone(), false).expect("Infallible");
+        let engine = create_engine(SHARED_TYCHO_DB.clone(), false)?;
         let pool = AlloyAddress::from_slice(self.pool_address.as_ref());
         self.state = vm::refresh_pool_state(&engine, &pool, &self.state, self.block_timestamp)
             .map_err(TransitionError::SimulationError)?;

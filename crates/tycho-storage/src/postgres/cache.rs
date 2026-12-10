@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     num::NonZeroUsize,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -28,16 +28,17 @@ use tycho_common::{
         },
         contract::{Account, AccountBalance, AccountDelta},
         protocol::{
-            ComponentBalance, ProtocolComponent, ProtocolComponentState,
-            ProtocolComponentStateDelta, QualityRange,
+            ComponentBalance, ComponentPause, PauseRecord, ProtocolComponent,
+            ProtocolComponentState, ProtocolComponentStateDelta, QualityRange, UnpauseRecord,
         },
         token::Token,
         Address, Chain, ComponentId, ContractId, EntryPointId, ExtractionState, PaginationParams,
-        ProtocolType, TxHash,
+        ProtocolSystem, ProtocolType, TxHash,
     },
     storage::{
-        BlockIdentifier, BlockOrTimestamp, ChainGateway, ContractStateGateway, EntryPointFilter,
-        EntryPointGateway, ExtractionStateGateway, Gateway, ProtocolGateway, StateSnapshot,
+        BlockIdentifier, BlockOrTimestamp, CatchUpRead, ChainGateway, CommitWatermark,
+        ComponentPauseGateway, ContractStateGateway, EntryPointFilter, EntryPointGateway,
+        ExtractionStateGateway, ExtractorCursor, Gateway, ProtocolGateway, StateSnapshot,
         StateSnapshotGateway, StorageError, Version, WithTotal,
     },
     Bytes,
@@ -45,8 +46,9 @@ use tycho_common::{
 
 use super::{
     is_transaction_conflict,
+    pool::{self, PooledConnection, EXTRACTION_POOL},
     snapshot::{bound_snapshot_reads, snapshot_transaction},
-    PostgresError, PostgresGateway,
+    writer_epoch, PostgresError, PostgresGateway,
 };
 
 /// Represents different types of database write operations.
@@ -69,7 +71,10 @@ pub(crate) enum WriteOp {
     // Simply merge
     InsertTokens(Vec<models::token::Token>),
     // Currently unused but supported, please see `CacheGateway.update_tokens` docs.
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "handled by the cache writer but never constructed by the gateway"
+    )]
     UpdateTokens(Vec<models::token::Token>),
     // Simply merge
     InsertComponentBalances(Vec<models::protocol::ComponentBalance>),
@@ -147,10 +152,20 @@ impl std::fmt::Display for BlockRange {
     }
 }
 
+/// Which writes the executor runs first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WritePriority {
+    /// Blocks of an extractor at the chain head. Runs before any waiting backfill.
+    Head,
+    /// Blocks of an extractor that is still syncing historical blocks.
+    Backfill,
+}
+
 /// Represents a transaction in the database, including the block information,
 /// a list of operations to be performed, and a channel to send the result.
 pub struct DBTransaction {
     block_range: BlockRange,
+    priority: WritePriority,
     size: usize,
     operations: Vec<WriteOp>,
     tx: oneshot::Sender<Result<(), StorageError>>,
@@ -168,62 +183,62 @@ impl DBTransaction {
     /// transaction.
     ///
     /// PERF: Use an array instead of a vec since the order is static.
-    fn add_operation(&mut self, op: WriteOp) -> Result<(), StorageError> {
+    fn add_operation(&mut self, op: WriteOp) {
         for existing_op in self.operations.iter_mut() {
             match (existing_op, &op) {
                 (WriteOp::UpsertBlock(l), WriteOp::UpsertBlock(r)) => {
                     self.size += r.len();
                     l.extend(r.iter().cloned());
-                    return Ok(());
+                    return;
                 }
                 (WriteOp::UpsertTx(l), WriteOp::UpsertTx(r)) => {
                     self.size += r.len();
                     l.extend(r.iter().cloned());
-                    return Ok(());
+                    return;
                 }
                 (WriteOp::SaveExtractionState(l), WriteOp::SaveExtractionState(r)) => {
                     l.clone_from(r);
-                    return Ok(());
+                    return;
                 }
                 (WriteOp::InsertContract(l), WriteOp::InsertContract(r)) => {
                     self.size += r.len();
                     l.extend(r.iter().cloned());
-                    return Ok(());
+                    return;
                 }
                 (WriteOp::UpdateContracts(l), WriteOp::UpdateContracts(r)) => {
                     self.size += r.len();
                     l.extend(r.iter().cloned());
-                    return Ok(());
+                    return;
                 }
                 (WriteOp::InsertAccountBalances(l), WriteOp::InsertAccountBalances(r)) => {
                     self.size += r.len();
                     l.extend(r.iter().cloned());
-                    return Ok(());
+                    return;
                 }
                 (WriteOp::InsertProtocolComponents(l), WriteOp::InsertProtocolComponents(r)) => {
                     self.size += r.len();
                     l.extend(r.iter().cloned());
-                    return Ok(());
+                    return;
                 }
                 (WriteOp::InsertTokens(l), WriteOp::InsertTokens(r)) => {
                     self.size += r.len();
                     l.extend(r.iter().cloned());
-                    return Ok(());
+                    return;
                 }
                 (WriteOp::UpdateTokens(l), WriteOp::InsertTokens(r)) => {
                     self.size += r.len();
                     l.extend(r.iter().cloned());
-                    return Ok(());
+                    return;
                 }
                 (WriteOp::InsertComponentBalances(l), WriteOp::InsertComponentBalances(r)) => {
                     self.size += r.len();
                     l.extend(r.iter().cloned());
-                    return Ok(());
+                    return;
                 }
                 (WriteOp::UpsertProtocolState(l), WriteOp::UpsertProtocolState(r)) => {
                     self.size += r.len();
                     l.extend(r.iter().cloned());
-                    return Ok(());
+                    return;
                 }
                 (WriteOp::InsertEntryPoints(l), WriteOp::InsertEntryPoints(r)) => {
                     for (component_id, entry_points) in r.iter() {
@@ -234,7 +249,7 @@ impl DBTransaction {
                         entry.extend(entry_points.iter().cloned());
                         self.size += entry.len() - len_before;
                     }
-                    return Ok(());
+                    return;
                 }
                 (
                     WriteOp::InsertEntryPointTracingParams(l),
@@ -248,26 +263,51 @@ impl DBTransaction {
                         entry.extend(params.iter().cloned());
                         self.size += entry.len() - len_before;
                     }
-                    return Ok(());
+                    return;
                 }
                 (WriteOp::UpsertTracedEntryPoints(l), WriteOp::UpsertTracedEntryPoints(r)) => {
                     self.size += r.len();
                     l.extend(r.iter().cloned());
-                    return Ok(());
+                    return;
                 }
-                _ => continue,
+                _ => {}
             }
         }
         // not quite accurate but currently all WriteOps are created with a single entry.
         self.size += 1;
         self.operations.push(op);
-        Ok(())
     }
 }
 
 /// Represents different types of messages that can be sent to the DBCacheWriteExecutor.
 pub enum DBCacheMessage {
     Write(DBTransaction),
+}
+
+/// Transactions waiting for the write executor. [`WritePriority::Head`] transactions leave first,
+/// each priority in arrival order.
+///
+/// Unbounded, but each gateway instance waits for the result of its transaction before it sends
+/// the next one, so the queue holds at most one transaction per instance.
+#[derive(Default)]
+struct WriteQueue {
+    head: VecDeque<DBTransaction>,
+    backfill: VecDeque<DBTransaction>,
+}
+
+impl WriteQueue {
+    fn push(&mut self, transaction: DBTransaction) {
+        match transaction.priority {
+            WritePriority::Head => self.head.push_back(transaction),
+            WritePriority::Backfill => self.backfill.push_back(transaction),
+        }
+    }
+
+    fn pop(&mut self) -> Option<DBTransaction> {
+        self.head
+            .pop_front()
+            .or_else(|| self.backfill.pop_front())
+    }
 }
 
 /// Extractors can start transaction.
@@ -323,6 +363,8 @@ pub(crate) struct DBCacheWriteExecutor {
 }
 
 impl DBCacheWriteExecutor {
+    /// Creates the executor. Every write fails until this process increments the writer epoch
+    /// through [`CachedGateway::increment_writer_epoch`].
     pub(crate) async fn new(
         name: String,
         chain: Chain,
@@ -349,13 +391,21 @@ impl DBCacheWriteExecutor {
     pub fn run(mut self) -> JoinHandle<()> {
         info!(name = self.name, "DBCacheWriteExecutor started!");
         tokio::spawn(async move {
-            while let Some(message) = self.msg_receiver.recv().await {
-                match message {
-                    DBCacheMessage::Write(db_tx) => {
-                        // Process the write transaction
-                        self.write(db_tx).await;
-                    }
+            let mut queue = WriteQueue::default();
+            loop {
+                // Take everything already sent, so a head transaction that arrived after a
+                // backfill one still runs first.
+                while let Ok(DBCacheMessage::Write(db_tx)) = self.msg_receiver.try_recv() {
+                    queue.push(db_tx);
                 }
+                if let Some(db_tx) = queue.pop() {
+                    self.write(db_tx).await;
+                    continue;
+                }
+                let Some(DBCacheMessage::Write(db_tx)) = self.msg_receiver.recv().await else {
+                    break;
+                };
+                queue.push(db_tx);
             }
         })
     }
@@ -368,9 +418,22 @@ impl DBCacheWriteExecutor {
             tracing::Span::current().record("extractor_id", extractor_id);
         }
 
-        let mut conn = self
-            .pool
-            .get()
+        let Some(epoch) = self.state_gateway.claimed_epoch.get() else {
+            error!("DBTransactionRejected: this process has not claimed the writer epoch");
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "the caller may have stopped waiting for the result; nothing was written"
+            )]
+            let _ = new_db_tx
+                .tx
+                .send(Err(StorageError::Unexpected(
+                    "Write rejected: this process has not claimed the database writer epoch"
+                        .to_string(),
+                )));
+            return;
+        };
+
+        let mut conn = pool::checkout(&self.pool, EXTRACTION_POOL)
             .await
             .expect("pool should be connected");
 
@@ -385,6 +448,7 @@ impl DBCacheWriteExecutor {
                 .repeatable_read()
                 .run(|conn| {
                     async {
+                        writer_epoch::lock_epoch_row_and_verify(conn, epoch).await?;
                         for op in new_db_tx.operations.iter() {
                             match self.execute_write_op(op, conn).await {
                                 Err(PostgresError(StorageError::DuplicateEntry(entity, id))) => {
@@ -424,7 +488,6 @@ impl DBCacheWriteExecutor {
                             e
                         );
                         tokio::time::sleep(delay).await;
-                        continue;
                     }
                 }
                 _ => break,
@@ -432,7 +495,7 @@ impl DBCacheWriteExecutor {
         }
 
         if res.is_ok() {
-            debug!("DBTransactionCommitted");
+            debug!(priority = ?new_db_tx.priority, "DBTransactionCommitted");
         }
 
         if let Err(e) = &res {
@@ -450,6 +513,10 @@ impl DBCacheWriteExecutor {
         }
 
         // Forward the result to the sender
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "the caller may have stopped waiting for the result; the write has been executed either way"
+        )]
         let _ = new_db_tx
             .tx
             .send(res.map_err(Into::into));
@@ -461,7 +528,7 @@ impl DBCacheWriteExecutor {
     /// upserts, updates, and reverts, ensuring data consistency in the database.
     #[instrument(skip_all, fields(op=operation.variant_name()))]
     async fn execute_write_op(
-        &mut self,
+        &self,
         operation: &WriteOp,
         conn: &mut AsyncPgConnection,
     ) -> Result<(), PostgresError> {
@@ -578,6 +645,14 @@ type DeltasCache = LruCache<
 
 type OpenTx = (DBTransaction, oneshot::Receiver<Result<(), StorageError>>);
 
+/// The newest block an extractor has committed to the database.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CommittedBlock {
+    pub number: u64,
+    /// Chain timestamp of the block.
+    pub ts: NaiveDateTime,
+}
+
 pub struct CachedGateway {
     // Can we batch multiple block in here without breaking things?
     // Assuming we are still syncing?
@@ -589,6 +664,7 @@ pub struct CachedGateway {
     flushed_block_height: AtomicU64,
     tx: mpsc::Sender<DBCacheMessage>,
     pool: Pool<AsyncPgConnection>,
+    pool_label: &'static str,
     state_gateway: PostgresGateway,
     lru_cache: Arc<Mutex<DeltasCache>>,
 }
@@ -602,6 +678,7 @@ impl Clone for CachedGateway {
             flushed_block_height: AtomicU64::new(0),
             tx: self.tx.clone(),
             pool: self.pool.clone(),
+            pool_label: self.pool_label,
             state_gateway: self.state_gateway.clone(),
             lru_cache: self.lru_cache.clone(),
         }
@@ -611,15 +688,43 @@ impl Clone for CachedGateway {
 impl CachedGateway {
     // Accumulating transactions does not drop previous data nor are transactions nested.
     pub async fn start_transaction(&self, block: &models::blockchain::Block, owner: Option<&str>) {
+        self.open_transaction(block, owner, WritePriority::Head)
+            .await;
+    }
+
+    /// Like [`CachedGateway::start_transaction`], but the write runs after every waiting
+    /// [`WritePriority::Head`] write. For blocks of an extractor that is still syncing.
+    pub async fn start_backfill_transaction(
+        &self,
+        block: &models::blockchain::Block,
+        owner: Option<&str>,
+    ) {
+        self.open_transaction(block, owner, WritePriority::Backfill)
+            .await;
+    }
+
+    /// Opens a transaction with `priority`, or extends the open one to `block`. Extending with
+    /// [`WritePriority::Head`] raises the open transaction to head priority, because its owner has
+    /// caught up with the chain head.
+    async fn open_transaction(
+        &self,
+        block: &models::blockchain::Block,
+        owner: Option<&str>,
+        priority: WritePriority,
+    ) {
         let mut open_tx = self.open_tx.lock().await;
 
         if let Some(tx) = open_tx.as_mut() {
             tx.0.block_range.end = block.clone();
+            if priority == WritePriority::Head {
+                tx.0.priority = WritePriority::Head;
+            }
         } else {
             let (tx, rx) = oneshot::channel();
             *open_tx = Some((
                 DBTransaction {
                     block_range: BlockRange::new(block, block),
+                    priority,
                     size: 0,
                     operations: vec![],
                     tx,
@@ -638,9 +743,73 @@ impl CachedGateway {
                 Err(StorageError::Unexpected("Usage error: No transaction started".to_string()))
             }
             Some((tx, _)) => {
-                tx.add_operation(op)?;
+                tx.add_operation(op);
                 Ok(())
             }
+        }
+    }
+
+    /// Increments the database writer epoch, makes this process the writer, and returns the new
+    /// epoch.
+    ///
+    /// From then on this process's writes go through, and every write of a process that
+    /// incremented the epoch earlier fails with [`StorageError::Fenced`]. Waits while a write
+    /// transaction of a former writer is still open.
+    pub async fn increment_writer_epoch(&self) -> Result<i64, StorageError> {
+        let mut conn = self
+            .pool
+            .get()
+            .await
+            .map_err(|err| StorageError::Unexpected(err.to_string()))?;
+        self.state_gateway
+            .increment_writer_epoch(&mut conn)
+            .await
+    }
+
+    /// Returns the newest block each extractor of `chain` has committed to the database, keyed
+    /// by extractor name.
+    pub async fn get_committed_blocks(
+        &self,
+        chain: &Chain,
+    ) -> Result<HashMap<String, CommittedBlock>, StorageError> {
+        let mut conn = self
+            .pool
+            .get()
+            .await
+            .map_err(|err| StorageError::Unexpected(err.to_string()))?;
+        self.state_gateway
+            .get_committed_blocks(chain, &mut conn)
+            .await
+    }
+
+    /// Adds `tokens` to the in-memory token cache without writing them to the database.
+    ///
+    /// Tokens already in the cache keep their cached values. Does nothing when the token cache is
+    /// disabled. Lets a process that does not write serve tokens it extracted before the database
+    /// writer stores them.
+    pub fn cache_tokens(&self, tokens: &[Token]) {
+        if let Some(token_cache) = &self.state_gateway.token_cache {
+            if let Err(err) = token_cache.add_tokens(tokens) {
+                error!(%err, "Failed to add tokens to the token cache");
+            }
+        }
+    }
+
+    /// Moves the cached `last_traded` timestamp of each `chain` token in `last_traded` forward,
+    /// without writing to the database.
+    ///
+    /// A cached timestamp never moves back, and tokens not in the cache are ignored. Does nothing
+    /// when the token cache is disabled. Lets a process that does not write balances keep the
+    /// "recently traded" filter of token queries current, because the cache refresh reads only
+    /// token rows.
+    pub fn cache_last_traded(&self, chain: &Chain, last_traded: &[(Address, NaiveDateTime)]) {
+        if let Some(token_cache) = &self.state_gateway.token_cache {
+            token_cache.update_last_traded(
+                chain,
+                last_traded
+                    .iter()
+                    .map(|(address, ts)| (address, *ts)),
+            );
         }
     }
 
@@ -654,6 +823,15 @@ impl CachedGateway {
             0 => None,
             height => Some(height),
         }
+    }
+
+    /// Sends the open transaction to the database, whatever its size, and waits for the write.
+    /// Returns at once when no transaction is open.
+    pub async fn commit_open_transaction(&self) -> Result<(), StorageError> {
+        if self.open_tx.lock().await.is_none() {
+            return Ok(());
+        }
+        self.commit_transaction(0).await
     }
 
     pub async fn commit_transaction(&self, min_ops_batch_size: usize) -> Result<(), StorageError> {
@@ -684,8 +862,10 @@ impl CachedGateway {
                             .send(DBCacheMessage::Write(db_txn))
                             .await
                             .expect("Send message to receiver ok");
-                        rx.await
-                            .map_err(|_| StorageError::WriteCacheGoneAway())??;
+                        rx.await.map_err(|_closed| {
+                            error!("Write cache dropped the result channel");
+                            StorageError::WriteCacheGoneAway()
+                        })??;
 
                         Ok::<(), StorageError>(())
                     }
@@ -702,8 +882,7 @@ impl CachedGateway {
         }
     }
 
-    #[allow(private_interfaces)]
-    pub fn new(
+    pub(crate) fn new(
         tx: mpsc::Sender<DBCacheMessage>,
         pool: Pool<AsyncPgConnection>,
         state_gateway: PostgresGateway,
@@ -713,6 +892,7 @@ impl CachedGateway {
             open_tx: Arc::new(Mutex::new(None)),
             flushed_block_height: AtomicU64::new(0),
             pool,
+            pool_label: EXTRACTION_POOL,
             state_gateway,
             lru_cache: Arc::new(Mutex::new(LruCache::new(NonZeroUsize::new(5).unwrap()))),
         }
@@ -730,6 +910,7 @@ impl CachedGateway {
             // a fresh writer has not flushed anything yet
             flushed_block_height: AtomicU64::new(0),
             pool: self.pool.clone(),
+            pool_label: self.pool_label,
             state_gateway: self.state_gateway.clone(),
             lru_cache: Arc::new(Mutex::new(LruCache::new(NonZeroUsize::new(5).unwrap()))),
         }
@@ -737,8 +918,12 @@ impl CachedGateway {
 
     /// Creates a gateway that shares this one's write channel and state caches but takes its
     /// connections from `pool`.
-    pub fn with_pool(&self, pool: Pool<AsyncPgConnection>) -> Self {
-        CachedGateway { pool, ..self.new_instance() }
+    pub(crate) fn with_pool(&self, pool: Pool<AsyncPgConnection>, label: &'static str) -> Self {
+        CachedGateway { pool, pool_label: label, ..self.new_instance() }
+    }
+
+    async fn checkout(&self) -> Result<PooledConnection, StorageError> {
+        pool::checkout(&self.pool, self.pool_label).await
     }
 
     #[cfg(test)]
@@ -780,7 +965,7 @@ impl CachedGateway {
         tracing::debug!("Cache didn't hit delta. Getting delta for {:?}", key);
 
         // Fetch the delta from the database
-        let mut db = self.pool.get().await.unwrap();
+        let mut db = self.checkout().await.unwrap();
         let accounts_delta = self
             .state_gateway
             .get_accounts_delta(chain, start_version, end_version, &mut db)
@@ -806,10 +991,7 @@ impl CachedGateway {
 impl ExtractionStateGateway for CachedGateway {
     #[instrument(skip_all)]
     async fn get_state(&self, name: &str, chain: &Chain) -> Result<ExtractionState, StorageError> {
-        let mut conn =
-            self.pool.get().await.map_err(|e| {
-                StorageError::Unexpected(format!("Failed to retrieve connection: {e}"))
-            })?;
+        let mut conn = self.checkout().await?;
         self.state_gateway
             .get_state(name, chain, &mut conn)
             .await
@@ -833,10 +1015,7 @@ impl ChainGateway for CachedGateway {
 
     #[instrument(skip_all)]
     async fn get_block(&self, id: &BlockIdentifier) -> Result<Block, StorageError> {
-        let mut conn =
-            self.pool.get().await.map_err(|e| {
-                StorageError::Unexpected(format!("Failed to retrieve connection: {e}"))
-            })?;
+        let mut conn = self.checkout().await?;
         self.state_gateway
             .get_block(id, &mut conn)
             .await
@@ -850,10 +1029,7 @@ impl ChainGateway for CachedGateway {
 
     #[instrument(skip_all)]
     async fn get_tx(&self, hash: &TxHash) -> Result<Transaction, StorageError> {
-        let mut conn =
-            self.pool.get().await.map_err(|e| {
-                StorageError::Unexpected(format!("Failed to retrieve connection: {e}"))
-            })?;
+        let mut conn = self.checkout().await?;
         self.state_gateway
             .get_tx(hash, &mut conn)
             .await
@@ -861,10 +1037,7 @@ impl ChainGateway for CachedGateway {
 
     #[instrument(skip_all)]
     async fn revert_state(&self, to: &BlockIdentifier) -> Result<(), StorageError> {
-        let mut conn =
-            self.pool.get().await.map_err(|e| {
-                StorageError::Unexpected(format!("Failed to retrieve connection: {e}"))
-            })?;
+        let mut conn = self.checkout().await?;
         self.state_gateway
             .revert_state(to, &mut conn)
             .await
@@ -880,10 +1053,7 @@ impl ContractStateGateway for CachedGateway {
         version: Option<&Version>,
         include_slots: bool,
     ) -> Result<Account, StorageError> {
-        let mut conn =
-            self.pool.get().await.map_err(|e| {
-                StorageError::Unexpected(format!("Failed to retrieve connection: {e}"))
-            })?;
+        let mut conn = self.checkout().await?;
         self.state_gateway
             .get_contract(id, version, include_slots, &mut conn)
             .await
@@ -898,10 +1068,7 @@ impl ContractStateGateway for CachedGateway {
         include_slots: bool,
         pagination_params: Option<&PaginationParams>,
     ) -> Result<WithTotal<Vec<Account>>, StorageError> {
-        let mut conn =
-            self.pool.get().await.map_err(|e| {
-                StorageError::Unexpected(format!("Failed to retrieve connection: {e}"))
-            })?;
+        let mut conn = self.checkout().await?;
         self.state_gateway
             .get_contracts(chain, addresses, version, include_slots, pagination_params, &mut conn)
             .await
@@ -923,10 +1090,7 @@ impl ContractStateGateway for CachedGateway {
 
     #[instrument(skip_all)]
     async fn delete_contract(&self, id: &ContractId, at_tx: &TxHash) -> Result<(), StorageError> {
-        let mut conn =
-            self.pool.get().await.map_err(|e| {
-                StorageError::Unexpected(format!("Failed to retrieve connection: {e}"))
-            })?;
+        let mut conn = self.checkout().await?;
         self.state_gateway
             .delete_contract(id, at_tx, &mut conn)
             .await
@@ -939,10 +1103,7 @@ impl ContractStateGateway for CachedGateway {
         start_version: Option<&BlockOrTimestamp>,
         end_version: &BlockOrTimestamp,
     ) -> Result<Vec<AccountDelta>, StorageError> {
-        let mut conn =
-            self.pool.get().await.map_err(|e| {
-                StorageError::Unexpected(format!("Failed to retrieve connection: {e}"))
-            })?;
+        let mut conn = self.checkout().await?;
         self.state_gateway
             .get_accounts_delta(chain, start_version, end_version, &mut conn)
             .await
@@ -965,10 +1126,7 @@ impl ContractStateGateway for CachedGateway {
         addresses: Option<&[Address]>,
         version: Option<&Version>,
     ) -> Result<HashMap<Address, HashMap<Address, AccountBalance>>, StorageError> {
-        let mut conn =
-            self.pool.get().await.map_err(|e| {
-                StorageError::Unexpected(format!("Failed to retrieve connection: {e}"))
-            })?;
+        let mut conn = self.checkout().await?;
         self.state_gateway
             .get_account_balances(chain, addresses, version, false, &mut conn)
             .await
@@ -986,12 +1144,21 @@ impl ProtocolGateway for CachedGateway {
         min_tvl: Option<f64>,
         pagination_params: Option<&PaginationParams>,
     ) -> Result<WithTotal<Vec<ProtocolComponent>>, StorageError> {
-        let mut conn =
-            self.pool.get().await.map_err(|e| {
-                StorageError::Unexpected(format!("Failed to retrieve connection: {e}"))
-            })?;
+        let mut conn = self.checkout().await?;
         self.state_gateway
             .get_protocol_components(chain, system, ids, min_tvl, pagination_params, &mut conn)
+            .await
+    }
+
+    #[instrument(skip_all)]
+    async fn get_component_protocol_systems(
+        &self,
+        chain: &Chain,
+        ids: &[&str],
+    ) -> Result<HashMap<ComponentId, ProtocolSystem>, StorageError> {
+        let mut conn = self.checkout().await?;
+        self.state_gateway
+            .get_component_protocol_systems(chain, ids, &mut conn)
             .await
     }
 
@@ -1002,10 +1169,7 @@ impl ProtocolGateway for CachedGateway {
         tokens: &[Address],
         min_balance: Option<f64>,
     ) -> Result<HashMap<Address, (ComponentId, Bytes)>, StorageError> {
-        let mut conn =
-            self.pool.get().await.map_err(|e| {
-                StorageError::Unexpected(format!("Failed to retrieve connection: {e}"))
-            })?;
+        let mut conn = self.checkout().await?;
         self.state_gateway
             .get_token_owners(chain, tokens, min_balance, &mut conn)
             .await
@@ -1024,10 +1188,7 @@ impl ProtocolGateway for CachedGateway {
         to_delete: &[ProtocolComponent],
         block_ts: NaiveDateTime,
     ) -> Result<(), StorageError> {
-        let mut conn =
-            self.pool.get().await.map_err(|e| {
-                StorageError::Unexpected(format!("Failed to retrieve connection: {e}"))
-            })?;
+        let mut conn = self.checkout().await?;
         self.state_gateway
             .delete_protocol_components(to_delete, block_ts, &mut conn)
             .await
@@ -1038,10 +1199,7 @@ impl ProtocolGateway for CachedGateway {
         &self,
         new_protocol_types: &[ProtocolType],
     ) -> Result<(), StorageError> {
-        let mut conn =
-            self.pool.get().await.map_err(|e| {
-                StorageError::Unexpected(format!("Failed to retrieve connection: {e}"))
-            })?;
+        let mut conn = self.checkout().await?;
         self.state_gateway
             .add_protocol_types(new_protocol_types, &mut conn)
             .await
@@ -1057,10 +1215,7 @@ impl ProtocolGateway for CachedGateway {
         retrieve_balances: bool,
         pagination_params: Option<&PaginationParams>,
     ) -> Result<WithTotal<Vec<ProtocolComponentState>>, StorageError> {
-        let mut conn =
-            self.pool.get().await.map_err(|e| {
-                StorageError::Unexpected(format!("Failed to retrieve connection: {e}"))
-            })?;
+        let mut conn = self.checkout().await?;
         self.state_gateway
             .get_protocol_states(
                 chain,
@@ -1093,10 +1248,7 @@ impl ProtocolGateway for CachedGateway {
         traded_n_days_ago: Option<NaiveDateTime>,
         pagination_params: Option<&PaginationParams>,
     ) -> Result<WithTotal<Vec<Token>>, StorageError> {
-        let mut conn =
-            self.pool.get().await.map_err(|e| {
-                StorageError::Unexpected(format!("Failed to retrieve connection: {e}"))
-            })?;
+        let mut conn = self.checkout().await?;
         self.state_gateway
             .get_tokens(chain, address, quality, traded_n_days_ago, pagination_params, &mut conn)
             .await
@@ -1130,10 +1282,7 @@ impl ProtocolGateway for CachedGateway {
     /// for these use cases that creates a single transactions and emits them immediately.
     #[instrument(skip_all)]
     async fn update_tokens(&self, tokens: &[Token]) -> Result<(), StorageError> {
-        let mut conn =
-            self.pool.get().await.map_err(|e| {
-                StorageError::Unexpected(format!("Failed to retrieve connection: {e}"))
-            })?;
+        let mut conn = self.checkout().await?;
 
         conn.transaction(|conn| {
             async {
@@ -1155,10 +1304,7 @@ impl ProtocolGateway for CachedGateway {
         start_version: Option<&BlockOrTimestamp>,
         end_version: &BlockOrTimestamp,
     ) -> Result<Vec<ProtocolComponentStateDelta>, StorageError> {
-        let mut conn =
-            self.pool.get().await.map_err(|e| {
-                StorageError::Unexpected(format!("Failed to retrieve connection: {e}"))
-            })?;
+        let mut conn = self.checkout().await?;
         self.state_gateway
             .get_protocol_states_delta(chain, start_version, end_version, &mut conn)
             .await
@@ -1171,10 +1317,7 @@ impl ProtocolGateway for CachedGateway {
         start_version: Option<&BlockOrTimestamp>,
         target_version: &BlockOrTimestamp,
     ) -> Result<Vec<ComponentBalance>, StorageError> {
-        let mut conn =
-            self.pool.get().await.map_err(|e| {
-                StorageError::Unexpected(format!("Failed to retrieve connection: {e}"))
-            })?;
+        let mut conn = self.checkout().await?;
         self.state_gateway
             .get_balance_deltas(chain, start_version, target_version, &mut conn)
             .await
@@ -1187,10 +1330,7 @@ impl ProtocolGateway for CachedGateway {
         ids: Option<&[&str]>,
         version: Option<&Version>,
     ) -> Result<HashMap<String, HashMap<Bytes, ComponentBalance>>, StorageError> {
-        let mut conn =
-            self.pool.get().await.map_err(|e| {
-                StorageError::Unexpected(format!("Failed to retrieve connection: {e}"))
-            })?;
+        let mut conn = self.checkout().await?;
         self.state_gateway
             .get_component_balances(chain, ids, version, &mut conn)
             .await
@@ -1198,10 +1338,7 @@ impl ProtocolGateway for CachedGateway {
 
     #[instrument(skip_all)]
     async fn get_token_prices(&self, chain: &Chain) -> Result<HashMap<Bytes, f64>, StorageError> {
-        let mut conn =
-            self.pool.get().await.map_err(|e| {
-                StorageError::Unexpected(format!("Failed to retrieve connection: {e}"))
-            })?;
+        let mut conn = self.checkout().await?;
         self.state_gateway
             .get_token_prices(chain, &mut conn)
             .await
@@ -1214,10 +1351,7 @@ impl ProtocolGateway for CachedGateway {
         chain: &Chain,
         tvl_values: &HashMap<String, f64>,
     ) -> Result<(), StorageError> {
-        let mut conn =
-            self.pool.get().await.map_err(|e| {
-                StorageError::Unexpected(format!("Failed to retrieve connection: {e}"))
-            })?;
+        let mut conn = self.checkout().await?;
         self.state_gateway
             .upsert_component_tvl(chain, tvl_values, &mut conn)
             .await
@@ -1242,12 +1376,52 @@ impl ProtocolGateway for CachedGateway {
         ids: Option<&[&str]>,
         pagination_params: Option<&PaginationParams>,
     ) -> Result<WithTotal<HashMap<String, f64>>, StorageError> {
-        let mut conn =
-            self.pool.get().await.map_err(|e| {
-                StorageError::Unexpected(format!("Failed to retrieve connection: {e}"))
-            })?;
+        let mut conn = self.checkout().await?;
         self.state_gateway
             .get_component_tvls(chain, system, ids, pagination_params, &mut conn)
+            .await
+    }
+}
+
+#[async_trait]
+impl ComponentPauseGateway for CachedGateway {
+    // Pause writes skip `DBCacheWriteExecutor` and use their own connection, because they are
+    // not block data.
+    #[instrument(skip_all)]
+    async fn pause_components(
+        &self,
+        chain: &Chain,
+        system: &str,
+        pauses: &[PauseRecord],
+    ) -> Result<Vec<ComponentId>, StorageError> {
+        let mut conn = self.checkout().await?;
+        self.state_gateway
+            .pause_components(chain, system, pauses, &mut conn)
+            .await
+    }
+
+    #[instrument(skip_all)]
+    async fn unpause_components(
+        &self,
+        chain: &Chain,
+        system: &str,
+        component_ids: &[&str],
+        unpause: &UnpauseRecord,
+    ) -> Result<Vec<ComponentId>, StorageError> {
+        let mut conn = self.checkout().await?;
+        self.state_gateway
+            .unpause_components(chain, system, component_ids, unpause, &mut conn)
+            .await
+    }
+
+    #[instrument(skip_all)]
+    async fn get_component_pauses(
+        &self,
+        chain: &Chain,
+    ) -> Result<Vec<ComponentPause>, StorageError> {
+        let mut conn = self.checkout().await?;
+        self.state_gateway
+            .get_component_pauses(chain, &mut conn)
             .await
     }
 }
@@ -1280,10 +1454,7 @@ impl EntryPointGateway for CachedGateway {
         filter: EntryPointFilter,
         pagination_params: Option<&PaginationParams>,
     ) -> Result<WithTotal<HashMap<ComponentId, HashSet<EntryPoint>>>, StorageError> {
-        let mut conn =
-            self.pool.get().await.map_err(|e| {
-                StorageError::Unexpected(format!("Failed to retrieve connection: {e}"))
-            })?;
+        let mut conn = self.checkout().await?;
         self.state_gateway
             .get_entry_points(filter, pagination_params, &mut conn)
             .await
@@ -1296,10 +1467,7 @@ impl EntryPointGateway for CachedGateway {
         pagination_params: Option<&PaginationParams>,
     ) -> Result<WithTotal<HashMap<ComponentId, HashSet<EntryPointWithTracingParams>>>, StorageError>
     {
-        let mut conn =
-            self.pool.get().await.map_err(|e| {
-                StorageError::Unexpected(format!("Failed to retrieve connection: {e}"))
-            })?;
+        let mut conn = self.checkout().await?;
         self.state_gateway
             .get_entry_points_tracing_params(filter, pagination_params, &mut conn)
             .await
@@ -1320,10 +1488,7 @@ impl EntryPointGateway for CachedGateway {
         &self,
         entry_points: &HashSet<EntryPointId>,
     ) -> Result<HashMap<EntryPointId, HashMap<TracingParams, TracingResult>>, StorageError> {
-        let mut conn =
-            self.pool.get().await.map_err(|e| {
-                StorageError::Unexpected(format!("Failed to retrieve connection: {e}"))
-            })?;
+        let mut conn = self.checkout().await?;
         self.state_gateway
             .get_tracing_results(entry_points, &mut conn)
             .await
@@ -1335,41 +1500,110 @@ impl EntryPointGateway for CachedGateway {
         filter: EntryPointFilter,
         pagination_params: Option<&PaginationParams>,
     ) -> Result<WithTotal<TracedEntryPoints>, StorageError> {
-        let mut conn =
-            self.pool.get().await.map_err(|e| {
-                StorageError::Unexpected(format!("Failed to retrieve connection: {e}"))
-            })?;
-        self.state_gateway
-            .get_traced_entry_points_by_component(filter, pagination_params, &mut conn)
-            .await
+        let rows = {
+            let mut conn = self.checkout().await?;
+            self.state_gateway
+                .load_traced_entry_point_rows(filter, pagination_params, &mut conn)
+                .await?
+        };
+        PostgresGateway::decode_traced_entry_points(rows)
     }
 }
 
 impl Gateway for CachedGateway {}
 
+/// The block number of each extractor cursor, keyed by extractor name.
+fn committed_blocks(cursors: &HashMap<String, ExtractorCursor>) -> HashMap<String, u64> {
+    let mut blocks = HashMap::with_capacity(cursors.len());
+    for (name, cursor) in cursors {
+        blocks.insert(name.clone(), cursor.block.number);
+    }
+    blocks
+}
+
 #[async_trait]
 impl StateSnapshotGateway for CachedGateway {
     /// Reads on one pooled connection in one [`snapshot_transaction`], so every part of the
-    /// result comes from the same database snapshot. The reads are bounded by
+    /// result comes from the same transaction snapshot. The reads are bounded by
     /// [`bound_snapshot_reads`]: a read that runs too long, or outlives its client, is cancelled
     /// by Postgres.
     async fn state_snapshot(&self, chain: &Chain) -> Result<StateSnapshot, StorageError> {
-        let mut conn = self.pool.get().await.map_err(|e| {
-            StorageError::Unexpected(format!("No connection for the state snapshot: {e}"))
-        })?;
+        let mut conn = self.checkout().await?;
         snapshot_transaction(&mut conn)
             .run(|conn| {
                 async move {
                     bound_snapshot_reads(conn).await?;
+                    let watermark = self
+                        .state_gateway
+                        .snapshot_watermark(conn)
+                        .await?;
                     let accounts = self
                         .state_gateway
                         .account_snapshots(chain, conn)
                         .await?;
                     let components = self
                         .state_gateway
-                        .component_snapshots(chain, conn)
+                        .component_snapshots(chain, None, conn)
                         .await?;
-                    Result::<_, PostgresError>::Ok(StateSnapshot { accounts, components })
+                    let cursors = self
+                        .state_gateway
+                        .get_extractor_cursors(chain, conn)
+                        .await?;
+                    let watermark = watermark.with_committed_blocks(committed_blocks(&cursors));
+                    Result::<_, PostgresError>::Ok(StateSnapshot {
+                        accounts,
+                        components,
+                        cursors,
+                        watermark,
+                    })
+                }
+                .scope_boxed()
+            })
+            .await
+            .map_err(StorageError::from)
+    }
+
+    /// Reads on one pooled connection in one [`snapshot_transaction`], bounded as
+    /// [`Self::state_snapshot`].
+    async fn catch_up_read(
+        &self,
+        chain: &Chain,
+        since: CommitWatermark,
+        system: &str,
+    ) -> Result<CatchUpRead, StorageError> {
+        let mut conn = self.checkout().await?;
+        snapshot_transaction(&mut conn)
+            .run(|conn| {
+                async move {
+                    bound_snapshot_reads(conn).await?;
+                    let watermark = self
+                        .state_gateway
+                        .snapshot_watermark(conn)
+                        .await?;
+                    let accounts = self
+                        .state_gateway
+                        .account_snapshots_written_since(chain, &since, conn)
+                        .await?;
+                    let changes = self
+                        .state_gateway
+                        .account_changes_since(chain, &since, conn)
+                        .await?;
+                    let components = self
+                        .state_gateway
+                        .component_snapshots(chain, Some(system), conn)
+                        .await?;
+                    let cursors = self
+                        .state_gateway
+                        .get_extractor_cursors(chain, conn)
+                        .await?;
+                    let watermark = watermark.with_committed_blocks(committed_blocks(&cursors));
+                    Result::<_, PostgresError>::Ok(CatchUpRead {
+                        accounts,
+                        changes,
+                        components,
+                        cursors,
+                        watermark,
+                    })
                 }
                 .scope_boxed()
             })
@@ -1379,17 +1613,121 @@ impl StateSnapshotGateway for CachedGateway {
 }
 
 #[cfg(test)]
+mod test_write_queue {
+    use super::*;
+
+    fn transaction(number: u64, priority: WritePriority) -> DBTransaction {
+        let block = models::blockchain::Block { number, ..Default::default() };
+        DBTransaction {
+            block_range: BlockRange::new(&block, &block),
+            priority,
+            size: 0,
+            operations: vec![],
+            tx: oneshot::channel().0,
+            owner: None,
+            caller_span: tracing::Span::none(),
+        }
+    }
+
+    #[test]
+    fn head_transactions_leave_before_backfill_ones_in_arrival_order() {
+        let mut queue = WriteQueue::default();
+        queue.push(transaction(1, WritePriority::Backfill));
+        queue.push(transaction(2, WritePriority::Head));
+        queue.push(transaction(3, WritePriority::Backfill));
+        queue.push(transaction(4, WritePriority::Head));
+
+        let order: Vec<u64> = std::iter::from_fn(|| queue.pop())
+            .map(|tx| tx.block_range.start.number)
+            .collect();
+
+        assert_eq!(order, vec![2, 4, 1, 3]);
+    }
+
+    #[test]
+    fn empty_queue_has_nothing_to_pop() {
+        assert!(WriteQueue::default().pop().is_none());
+    }
+}
+
+#[cfg(test)]
 mod test_serial_db {
     use std::{collections::HashSet, slice, str::FromStr, time::Duration};
 
-    use diesel::{sql_query, QueryableByName};
+    use diesel::{sql_query, ExpressionMethods, QueryDsl, QueryableByName};
     use diesel_async::RunQueryDsl;
     use tycho_common::models::ChangeType;
 
     use super::*;
     use crate::postgres::{
-        db_fixtures, db_fixtures::yesterday_one_am, orm, testing::run_against_db,
+        builder::GatewayBuilder, db_fixtures, db_fixtures::yesterday_one_am, orm, schema,
+        testing::run_against_db,
     };
+
+    /// Makes `gateway`'s process the database writer, as the election does before any write.
+    async fn increment_writer_epoch(
+        gateway: &PostgresGateway,
+        connection_pool: &Pool<AsyncPgConnection>,
+    ) -> i64 {
+        let mut connection = connection_pool
+            .get()
+            .await
+            .expect("Failed to get a connection from the pool");
+        gateway
+            .increment_writer_epoch(&mut connection)
+            .await
+            .expect("the epoch increment should succeed")
+    }
+
+    #[tokio::test]
+    async fn test_update_tokens_writes_without_a_write_executor() {
+        run_against_db(|connection_pool| async move {
+            let mut connection = connection_pool
+                .get()
+                .await
+                .expect("Failed to get a connection from the pool");
+            let chain_id = db_fixtures::insert_chain(&mut connection, "ethereum").await;
+            db_fixtures::insert_token(
+                &mut connection,
+                chain_id,
+                "0000000000000000000000000000000000000000",
+                "ETH",
+                18,
+                Some(100),
+            )
+            .await;
+            let dai = "6b175474e89094c44da98b954eedeac495271d0f";
+            db_fixtures::insert_token(&mut connection, chain_id, dai, "DAI", 18, Some(10)).await;
+            let db_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
+            let cached_gw = GatewayBuilder::new(&db_url)
+                .set_chains(&[Chain::Ethereum])
+                .build_gw()
+                .await
+                .expect("gateway should build");
+            let address = Bytes::from_str(dai).unwrap();
+            let mut token = cached_gw
+                .get_tokens(Chain::Ethereum, Some(&[&address]), QualityRange::None(), None, None)
+                .await
+                .expect("the token should be read")
+                .entity
+                .pop()
+                .expect("the token should exist");
+            token.quality = 100;
+
+            cached_gw
+                .update_tokens(slice::from_ref(&token))
+                .await
+                .expect("the update should be written without a write executor");
+
+            let stored = cached_gw
+                .get_tokens(Chain::Ethereum, Some(&[&address]), QualityRange::None(), None, None)
+                .await
+                .expect("the token should be read")
+                .entity;
+            assert_eq!(stored, vec![token]);
+        })
+        .await;
+    }
 
     #[tokio::test]
     async fn test_write_and_flush() {
@@ -1418,6 +1756,7 @@ mod test_serial_db {
                 rx,
             )
             .await;
+            increment_writer_epoch(&gateway, &connection_pool).await;
 
             let handle = write_executor.run();
 
@@ -1447,6 +1786,347 @@ mod test_serial_db {
         .await;
     }
 
+    async fn setup_write_executor(
+        connection_pool: &Pool<AsyncPgConnection>,
+    ) -> (PostgresGateway, mpsc::Sender<DBCacheMessage>, i64, JoinHandle<()>) {
+        let mut connection = connection_pool
+            .get()
+            .await
+            .expect("Failed to get a connection from the pool");
+        let chain_id = db_fixtures::insert_chain(&mut connection, "ethereum").await;
+        db_fixtures::insert_token(
+            &mut connection,
+            chain_id,
+            "0000000000000000000000000000000000000000",
+            "ETH",
+            18,
+            Some(100),
+        )
+        .await;
+        let gateway: PostgresGateway = PostgresGateway::from_connection(&mut connection).await;
+        let (tx, rx) = mpsc::channel(10);
+        let write_executor = DBCacheWriteExecutor::new(
+            "ethereum".to_owned(),
+            Chain::Ethereum,
+            connection_pool.clone(),
+            gateway.clone(),
+            rx,
+        )
+        .await;
+        let epoch = increment_writer_epoch(&gateway, connection_pool).await;
+        (gateway, tx, epoch, write_executor.run())
+    }
+
+    #[tokio::test]
+    async fn test_write_is_fenced_after_another_writer_claims() {
+        run_against_db(|connection_pool| async move {
+            let (gateway, tx, epoch, handle) = setup_write_executor(&connection_pool).await;
+            let mut connection = connection_pool
+                .get()
+                .await
+                .expect("Failed to get a connection from the pool");
+            let newer_epoch = writer_epoch::ClaimedEpoch::default()
+                .increment_writer_epoch(&mut connection)
+                .await
+                .expect("second writer should claim");
+
+            let block = get_sample_block(1);
+            let res =
+                send_write_message(&tx, block.clone(), vec![WriteOp::UpsertBlock(vec![block])])
+                    .await
+                    .await
+                    .expect("executor should answer");
+            handle.abort();
+
+            assert_eq!(res, Err(StorageError::Fenced { claimed: epoch, current: newer_epoch }));
+            let stored = gateway
+                .get_block(&BlockIdentifier::Number((Chain::Ethereum, 1)), &mut connection)
+                .await;
+            assert!(stored.is_err(), "a fenced write must not reach the database");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_writes_fail_until_the_writer_epoch_is_incremented() {
+        run_against_db(|connection_pool| async move {
+            let mut connection = connection_pool
+                .get()
+                .await
+                .expect("Failed to get a connection from the pool");
+            let chain_id = db_fixtures::insert_chain(&mut connection, "ethereum").await;
+            db_fixtures::insert_token(
+                &mut connection,
+                chain_id,
+                "0000000000000000000000000000000000000000",
+                "ETH",
+                18,
+                Some(100),
+            )
+            .await;
+            let gateway: PostgresGateway = PostgresGateway::from_connection(&mut connection).await;
+            let (tx, rx) = mpsc::channel(10);
+            let handle = DBCacheWriteExecutor::new(
+                "ethereum".to_owned(),
+                Chain::Ethereum,
+                connection_pool.clone(),
+                gateway.clone(),
+                rx,
+            )
+            .await
+            .run();
+            let cached_gw = CachedGateway::new(tx.clone(), connection_pool.clone(), gateway.clone());
+            let block = get_sample_block(1);
+
+            let before_claim =
+                send_write_message(&tx, block.clone(), vec![WriteOp::UpsertBlock(vec![block.clone()])])
+                    .await
+                    .await
+                    .expect("executor should answer");
+            let epoch = cached_gw
+                .increment_writer_epoch()
+                .await
+                .expect("the epoch increment should succeed");
+            let after_claim =
+                send_write_message(&tx, block.clone(), vec![WriteOp::UpsertBlock(vec![block.clone()])])
+                    .await
+                    .await
+                    .expect("executor should answer");
+            handle.abort();
+
+            assert!(
+                matches!(before_claim, Err(StorageError::Unexpected(ref msg)) if msg.contains("not claimed")),
+                "unexpected result before the claim: {before_claim:?}"
+            );
+            assert!(epoch > 0);
+            assert_eq!(after_claim, Ok(()));
+            let stored = gateway
+                .get_block(&BlockIdentifier::Number((Chain::Ethereum, 1)), &mut connection)
+                .await
+                .expect("the block written after the claim should be stored");
+            assert_eq!(stored, block);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_cache_tokens_serves_tokens_without_writing_them() {
+        run_against_db(|connection_pool| async move {
+            let mut connection = connection_pool
+                .get()
+                .await
+                .expect("Failed to get a connection from the pool");
+            let chain_id = db_fixtures::insert_chain(&mut connection, "ethereum").await;
+            db_fixtures::insert_token(
+                &mut connection,
+                chain_id,
+                "0000000000000000000000000000000000000000",
+                "ETH",
+                18,
+                Some(100),
+            )
+            .await;
+            let db_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
+            let cached_gw = GatewayBuilder::new(&db_url)
+                .set_chains(&[Chain::Ethereum])
+                .enable_token_cache()
+                .build_gw()
+                .await
+                .expect("gateway should build");
+            let address = Bytes::from_str("6b175474e89094c44da98b954eedeac495271d0f").unwrap();
+            let token = models::token::Token::new(
+                &address,
+                "DAI",
+                18,
+                0,
+                &[Some(100)],
+                Chain::Ethereum,
+                100,
+            );
+
+            cached_gw.cache_tokens(slice::from_ref(&token));
+
+            let served = cached_gw
+                .get_tokens(Chain::Ethereum, Some(&[&address]), QualityRange::None(), None, None)
+                .await
+                .expect("tokens should be served")
+                .entity;
+            assert_eq!(served, vec![token]);
+            let stored: i64 = schema::token::table
+                .inner_join(schema::account::table)
+                .filter(schema::account::address.eq(&address))
+                .count()
+                .get_result(&mut connection)
+                .await
+                .unwrap();
+            assert_eq!(stored, 0, "cached tokens must not be written to the database");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_head_block_raises_an_open_backfill_transaction_to_head() {
+        run_against_db(|connection_pool| async move {
+            let mut connection = connection_pool
+                .get()
+                .await
+                .expect("Failed to get a connection from the pool");
+            let chain_id = db_fixtures::insert_chain(&mut connection, "ethereum").await;
+            db_fixtures::insert_token(
+                &mut connection,
+                chain_id,
+                "0000000000000000000000000000000000000000",
+                "ETH",
+                18,
+                Some(100),
+            )
+            .await;
+            let gateway: PostgresGateway = PostgresGateway::from_connection(&mut connection).await;
+            let (tx, mut rx) = mpsc::channel(10);
+            let cached_gw = CachedGateway::new(tx, connection_pool.clone(), gateway);
+            let (block_1, block_2) = (get_sample_block(1), get_sample_block(2));
+            cached_gw
+                .start_backfill_transaction(&block_1, None)
+                .await;
+            cached_gw
+                .start_transaction(&block_2, None)
+                .await;
+            cached_gw
+                .upsert_block(&[block_1, block_2])
+                .await
+                .expect("Upsert blocks ok");
+
+            let executor = async {
+                let Some(DBCacheMessage::Write(db_tx)) = rx.recv().await else {
+                    panic!("expected a write");
+                };
+                let priority = db_tx.priority;
+                db_tx.tx.send(Ok(())).unwrap();
+                priority
+            };
+            let (committed, priority) = tokio::join!(cached_gw.commit_transaction(0), executor);
+
+            committed.expect("commit should succeed");
+            assert_eq!(priority, WritePriority::Head);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_head_write_runs_before_an_earlier_backfill_write() {
+        run_against_db(|connection_pool| async move {
+            let (_gateway, tx, _epoch, handle) = setup_write_executor(&connection_pool).await;
+            let mut holder = connection_pool
+                .get()
+                .await
+                .expect("Failed to get a connection from the pool");
+            // Every write first reads the epoch row FOR SHARE, so this holds up the executor.
+            sql_query("BEGIN")
+                .execute(&mut holder)
+                .await
+                .unwrap();
+            sql_query("SELECT epoch FROM writer_epoch FOR UPDATE")
+                .execute(&mut holder)
+                .await
+                .unwrap();
+
+            let block_1 = get_sample_block(1);
+            let busy =
+                send_write_message(&tx, block_1.clone(), vec![WriteOp::UpsertBlock(vec![block_1])])
+                    .await;
+            // Give the executor time to start the first write and wait on the epoch row.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let block_2 = get_sample_block(2);
+            let backfill = send_prioritized_write(
+                &tx,
+                block_2.clone(),
+                vec![WriteOp::UpsertBlock(vec![block_2])],
+                WritePriority::Backfill,
+            )
+            .await;
+            let block_3 = get_sample_block(3);
+            let head = send_prioritized_write(
+                &tx,
+                block_3.clone(),
+                vec![WriteOp::UpsertBlock(vec![block_3])],
+                WritePriority::Head,
+            )
+            .await;
+            sql_query("ROLLBACK")
+                .execute(&mut holder)
+                .await
+                .unwrap();
+            for response in [busy, backfill, head] {
+                response
+                    .await
+                    .expect("executor should answer")
+                    .expect("write should succeed");
+            }
+            handle.abort();
+
+            let written: Vec<(i64, NaiveDateTime)> = schema::block::table
+                .select((schema::block::number, schema::block::inserted_ts))
+                .filter(schema::block::number.eq_any([2_i64, 3]))
+                .load(&mut holder)
+                .await
+                .unwrap();
+            let inserted = |number| {
+                written
+                    .iter()
+                    .find(|(n, _)| *n == number)
+                    .map(|(_, ts)| *ts)
+                    .expect("block should be written")
+            };
+            assert!(
+                inserted(3) < inserted(2),
+                "the head write must run before the backfill write sent earlier"
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_write_waiting_on_a_concurrent_claim_is_fenced() {
+        run_against_db(|connection_pool| async move {
+            let (gateway, tx, epoch, handle) = setup_write_executor(&connection_pool).await;
+            let mut claimer = connection_pool
+                .get()
+                .await
+                .expect("Failed to get a connection from the pool");
+            sql_query("BEGIN")
+                .execute(&mut claimer)
+                .await
+                .unwrap();
+            let newer_epoch = writer_epoch::ClaimedEpoch::default()
+                .increment_writer_epoch(&mut claimer)
+                .await
+                .expect("second writer should claim");
+
+            let block = get_sample_block(1);
+            let response =
+                send_write_message(&tx, block.clone(), vec![WriteOp::UpsertBlock(vec![block])])
+                    .await;
+            // Give the write time to block on the epoch row held by the uncommitted claim.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            sql_query("COMMIT")
+                .execute(&mut claimer)
+                .await
+                .unwrap();
+
+            let res = response
+                .await
+                .expect("executor should answer");
+            handle.abort();
+
+            assert_eq!(res, Err(StorageError::Fenced { claimed: epoch, current: newer_epoch }));
+            let stored = gateway
+                .get_block(&BlockIdentifier::Number((Chain::Ethereum, 1)), &mut claimer)
+                .await;
+            assert!(stored.is_err(), "a fenced write must not reach the database");
+        })
+        .await;
+    }
+
     #[tokio::test]
     async fn test_write_retries_serialization_failure() {
         run_against_db(|connection_pool| async move {
@@ -1468,6 +2148,7 @@ mod test_serial_db {
                 rx,
             )
             .await;
+            increment_writer_epoch(&gateway, &connection_pool).await;
 
             let handle = write_executor.run();
 
@@ -1551,6 +2232,7 @@ mod test_serial_db {
                 rx,
             )
             .await;
+            increment_writer_epoch(&gateway, &connection_pool).await;
             write_executor.max_retries = 1;
 
             let handle = write_executor.run();
@@ -1637,6 +2319,8 @@ mod test_serial_db {
                 rx,
             )
             .await;
+
+            increment_writer_epoch(&gateway, &connection_pool).await;
 
             let handle = write_executor.run();
 
@@ -1801,6 +2485,8 @@ mod test_serial_db {
             )
             .await;
 
+            increment_writer_epoch(&gateway, &connection_pool).await;
+
             let handle = write_executor.run();
             let cached_gw = CachedGateway::new(tx, connection_pool.clone(), gateway);
 
@@ -1918,6 +2604,8 @@ mod test_serial_db {
             )
             .await;
 
+            increment_writer_epoch(&gateway, &connection_pool).await;
+
             let handle = write_executor.run();
             let cached_gw = CachedGateway::new(tx, connection_pool.clone(), gateway.clone());
             assert_eq!(cached_gw.flushed_block_height(), None);
@@ -1962,6 +2650,77 @@ mod test_serial_db {
                 .expect("Failed to fetch block");
             assert_eq!(fetched_block, block_1);
 
+            handle.abort();
+        })
+        .await;
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_commit_open_transaction_writes_a_transaction_below_the_batch_size() {
+        run_against_db(|connection_pool| async move {
+            let mut connection = connection_pool
+                .get()
+                .await
+                .expect("Failed to get a connection from the pool");
+            let chain_id = db_fixtures::insert_chain(&mut connection, "ethereum").await;
+            // `from_connection` builds the native-token cache and panics without this row.
+            db_fixtures::insert_token(
+                &mut connection,
+                chain_id,
+                "0000000000000000000000000000000000000000",
+                "ETH",
+                18,
+                Some(100),
+            )
+            .await;
+            let gateway: PostgresGateway = PostgresGateway::from_connection(&mut connection).await;
+            let (tx, rx) = mpsc::channel(10);
+            let write_executor = DBCacheWriteExecutor::new(
+                "ethereum".to_owned(),
+                Chain::Ethereum,
+                connection_pool.clone(),
+                gateway.clone(),
+                rx,
+            )
+            .await;
+            increment_writer_epoch(&gateway, &connection_pool).await;
+            let handle = write_executor.run();
+            let cached_gw = CachedGateway::new(tx, connection_pool.clone(), gateway.clone());
+
+            cached_gw
+                .commit_open_transaction()
+                .await
+                .expect("without an open transaction there is nothing to write");
+
+            let block_1 = get_sample_block(1);
+            cached_gw
+                .start_transaction(&block_1, None)
+                .await;
+            cached_gw
+                .upsert_block(slice::from_ref(&block_1))
+                .await
+                .expect("Upsert block 1 ok");
+            cached_gw
+                .commit_transaction(100)
+                .await
+                .expect("staging below the batch size should succeed");
+            assert_eq!(cached_gw.flushed_block_height(), None);
+
+            cached_gw
+                .commit_open_transaction()
+                .await
+                .expect("the staged transaction should commit");
+
+            assert_eq!(cached_gw.flushed_block_height(), Some(block_1.number));
+            let fetched_block = gateway
+                .get_block(&BlockIdentifier::Number((Chain::Ethereum, 1)), &mut connection)
+                .await
+                .expect("block 1 should be in the database");
+            assert_eq!(fetched_block, block_1);
+            cached_gw
+                .commit_open_transaction()
+                .await
+                .expect("the transaction is closed, so there is nothing to write");
             handle.abort();
         })
         .await;
@@ -2043,9 +2802,19 @@ mod test_serial_db {
         block: models::blockchain::Block,
         operations: Vec<WriteOp>,
     ) -> oneshot::Receiver<Result<(), StorageError>> {
+        send_prioritized_write(tx, block, operations, WritePriority::Head).await
+    }
+
+    async fn send_prioritized_write(
+        tx: &mpsc::Sender<DBCacheMessage>,
+        block: models::blockchain::Block,
+        operations: Vec<WriteOp>,
+        priority: WritePriority,
+    ) -> oneshot::Receiver<Result<(), StorageError>> {
         let (os_tx, os_rx) = oneshot::channel();
         let db_transaction = DBTransaction {
             block_range: BlockRange::new(&block, &block),
+            priority,
             size: operations.len(),
             operations,
             tx: os_tx,
@@ -2108,161 +2877,5 @@ mod test_serial_db {
             .await
             .expect("Failed to update the token quality");
         conn
-    }
-
-    //noinspection SpellCheckingInspection
-    #[allow(dead_code)]
-    async fn setup_data(conn: &mut AsyncPgConnection) {
-        // set up blocks and txns
-        let chain_id = db_fixtures::insert_chain(conn, "ethereum").await;
-        let blk = db_fixtures::insert_blocks(conn, chain_id).await;
-        let ts = chrono::Local::now().naive_utc() - Duration::from_secs(3600);
-        let tx_hashes = [
-            "0xbb7e16d797a9e2fbc537e30f91ed3d27a254dd9578aa4c3af3e5f0d3e8130945".to_string(),
-            "0x794f7df7a3fe973f1583fbb92536f9a8def3a89902439289315326c04068de54".to_string(),
-            "0x3108322284d0a89a7accb288d1a94384d499504fe7e04441b0706c7628dee7b7".to_string(),
-            "0x50449de1973d86f21bfafa7c72011854a7e33a226709dc3e2e4edcca34188388".to_string(),
-        ];
-
-        let txn = db_fixtures::insert_txns(
-            conn,
-            &[
-                (blk[0], 1i64, &tx_hashes[0]),
-                (blk[0], 2i64, &tx_hashes[1]),
-                // ----- Block 01 LAST
-                (blk[1], 1i64, &tx_hashes[2]),
-                (blk[1], 2i64, &tx_hashes[3]),
-                // ----- Block 02 LAST
-            ],
-        )
-        .await;
-        let (_, native_token) = db_fixtures::insert_token(
-            conn,
-            chain_id,
-            "0000000000000000000000000000000000000000",
-            "ETH",
-            18,
-            Some(100),
-        )
-        .await;
-
-        // set up contract data
-        let c0 = db_fixtures::insert_account(
-            conn,
-            "6B175474E89094C44Da98b954EedeAC495271d0F",
-            "account0",
-            chain_id,
-            Some(txn[0]),
-        )
-        .await;
-        db_fixtures::insert_account_balance(conn, 0, native_token, txn[0], Some(&ts), c0).await;
-        db_fixtures::insert_contract_code(conn, c0, txn[0], Bytes::from_str("C0C0C0").unwrap())
-            .await;
-        db_fixtures::insert_account_balance(
-            conn,
-            100,
-            native_token,
-            txn[1],
-            Some(&(ts + Duration::from_secs(3600))),
-            c0,
-        )
-        .await;
-        db_fixtures::insert_slots(conn, c0, txn[1], &ts, None, &[(2, 1, None)]).await;
-        db_fixtures::insert_slots(
-            conn,
-            c0,
-            txn[1],
-            &ts,
-            Some(&(ts + Duration::from_secs(3600))),
-            &[(0, 1, None), (1, 5, None)],
-        )
-        .await;
-        db_fixtures::insert_account_balance(conn, 101, native_token, txn[3], None, c0).await;
-        db_fixtures::insert_slots(
-            conn,
-            c0,
-            txn[3],
-            &(ts + Duration::from_secs(3600)),
-            None,
-            &[(0, 2, Some(1)), (1, 3, Some(5)), (5, 25, None), (6, 30, None)],
-        )
-        .await;
-
-        let c1 = db_fixtures::insert_account(
-            conn,
-            "73BcE791c239c8010Cd3C857d96580037CCdd0EE",
-            "c1",
-            chain_id,
-            Some(txn[2]),
-        )
-        .await;
-        db_fixtures::insert_account_balance(conn, 50, native_token, txn[2], None, c1).await;
-        db_fixtures::insert_contract_code(conn, c1, txn[2], Bytes::from_str("C1C1C1").unwrap())
-            .await;
-        db_fixtures::insert_slots(
-            conn,
-            c1,
-            txn[3],
-            &(ts + Duration::from_secs(3600)),
-            None,
-            &[(0, 128, None), (1, 255, None)],
-        )
-        .await;
-
-        let c2 = db_fixtures::insert_account(
-            conn,
-            "94a3F312366b8D0a32A00986194053C0ed0CdDb1",
-            "c2",
-            chain_id,
-            Some(txn[1]),
-        )
-        .await;
-        db_fixtures::insert_account_balance(conn, 25, native_token, txn[1], None, c2).await;
-        db_fixtures::insert_contract_code(conn, c2, txn[1], Bytes::from_str("C2C2C2").unwrap())
-            .await;
-        db_fixtures::insert_slots(
-            conn,
-            c2,
-            txn[1],
-            &(ts + Duration::from_secs(3600)),
-            None,
-            &[(1, 2, None), (2, 4, None)],
-        )
-        .await;
-        db_fixtures::delete_account(conn, c2, &(ts + Duration::from_secs(3600))).await;
-
-        // set up protocol state data
-        let protocol_system_id =
-            db_fixtures::insert_protocol_system(conn, "ambient".to_owned()).await;
-        let protocol_type_id = db_fixtures::insert_protocol_type(
-            conn,
-            "Pool",
-            Some(models::FinancialType::Swap),
-            None,
-            Some(models::ImplementationType::Custom),
-        )
-        .await;
-        let protocol_component_id = db_fixtures::insert_protocol_component(
-            conn,
-            "state1",
-            chain_id,
-            protocol_system_id,
-            protocol_type_id,
-            txn[0],
-            None,
-            None,
-        )
-        .await;
-        // protocol state for state1-reserve1
-        db_fixtures::insert_protocol_state(
-            conn,
-            protocol_component_id,
-            txn[0],
-            "reserve1".to_owned(),
-            Bytes::from(1100u64).lpad(32, 0),
-            None,
-            Some(txn[2]),
-        )
-        .await;
     }
 }

@@ -28,6 +28,8 @@ use tycho_common::{
     },
 };
 
+use crate::utils::decimals_scale;
+
 const MAX_ITERATIONS: u32 = 30;
 const IQI_THRESHOLD: f64 = 0.01;
 
@@ -177,7 +179,7 @@ fn search(
     let mut high = max_in.clone();
     let mut price_points: Vec<PricePoint> = vec![
         PricePoint::new(BigUint::zero(), BigUint::zero(), spot),
-        PricePoint::new(max_in, limit_result.amount.clone(), limit_price),
+        PricePoint::new(max_in, limit_result.amount, limit_price),
     ];
 
     let mut best: Option<PoolSwap> = Some(PoolSwap::new(
@@ -242,7 +244,7 @@ fn search(
 
 /// Calculates the trade price as `amount_out / amount_in`, adjusted for decimal differences.
 #[inline]
-fn calculate_trade_price(
+pub(crate) fn calculate_trade_price(
     amount_in: f64,
     amount_out: f64,
     decimals_in: u32,
@@ -251,7 +253,7 @@ fn calculate_trade_price(
     if amount_in <= 0.0 {
         return f64::MAX;
     }
-    (amount_out / amount_in) * 10_f64.powi(decimals_in as i32 - decimals_out as i32)
+    (amount_out / amount_in) * (decimals_scale(decimals_in) / decimals_scale(decimals_out))
 }
 
 /// Returns true if `actual` is within `[target, target * (1 + tolerance)]`.
@@ -362,6 +364,7 @@ fn geometric_mean(a: &BigUint, b: &BigUint) -> BigUint {
 #[cfg(test)]
 pub(crate) mod test_helpers {
     use num_bigint::BigUint;
+    use num_traits::FromPrimitive;
     use tycho_common::{
         models::token::Token,
         simulation::protocol_sim::{Price, QueryPoolSwapParams, SwapConstraint},
@@ -369,15 +372,19 @@ pub(crate) mod test_helpers {
 
     /// Converts a price of `token_out` per `token_in` in whole-token units into a [`Price`] in
     /// atomic units.
-    pub(crate) fn to_price(price_f64: f64, token_in: &Token, token_out: &Token) -> Price {
-        let decimal_adj = 10_f64.powi(token_in.decimals as i32 - token_out.decimals as i32);
+    pub fn to_price(price_f64: f64, token_in: &Token, token_out: &Token) -> Price {
+        let decimal_adj = crate::utils::decimals_scale(token_in.decimals) /
+            crate::utils::decimals_scale(token_out.decimals);
         let price_no_decimals = price_f64 / decimal_adj;
-        Price::new(BigUint::from((price_no_decimals * 1e18) as u128), BigUint::from(10u128.pow(18)))
+        Price::new(
+            BigUint::from_f64(price_no_decimals * 1e18).unwrap(),
+            BigUint::from(10u128.pow(18)),
+        )
     }
 
     /// Builds [`QueryPoolSwapParams`] for a [`SwapConstraint::PoolTargetPrice`] with no amount
     /// bounds.
-    pub(crate) fn target_price_params(
+    pub fn target_price_params(
         token_in: &Token,
         token_out: &Token,
         target: Price,
@@ -400,7 +407,7 @@ pub(crate) mod test_helpers {
 mod tests {
     use std::str::FromStr;
 
-    use alloy::primitives::U256;
+    use alloy::primitives::{aliases::U112, U256};
     use rstest::rstest;
     use tycho_common::{hex_bytes::Bytes, models::Chain, simulation::protocol_sim::Price};
 
@@ -675,6 +682,7 @@ mod tests {
                 SHARED_TYCHO_DB,
             },
             protocol::{
+                aerodrome_v1::state::AerodromeV1State,
                 uniswap_v3::{enums::FeeAmount, state::UniswapV3State},
                 utils::{bytes_to_address, uniswap::tick_list::TickInfo},
                 vm::{
@@ -687,20 +695,32 @@ mod tests {
             tycho_models::AccountUpdate,
         };
 
-        pub async fn v2_same_decimals() -> (Box<dyn ProtocolSim>, Token, Token) {
-            let state = UniswapV2State::new(
+        /// A constant-product pool whose limit is soft: an Aerodrome V1 volatile pool keeps
+        /// uint256 reserves, so the search's range is the ~90% price-impact size.
+        pub async fn volatile_same_decimals() -> (Box<dyn ProtocolSim>, Token, Token) {
+            let state = AerodromeV1State::new(
                 U256::from(1000u64) * U256::from(10u64).pow(U256::from(18u64)),
                 U256::from(2_000_000u64) * U256::from(10u64).pow(U256::from(18u64)),
+                false,
+                30,
+                18,
+                18,
             );
             let token_in = create_token("0x0000000000000000000000000000000000000001", "DAI", 18);
             let token_out = create_token("0x0000000000000000000000000000000000000000", "WETH", 18);
             (Box::new(state), token_in, token_out)
         }
 
-        pub async fn v2_different_decimals() -> (Box<dyn ProtocolSim>, Token, Token) {
-            let state = UniswapV2State::new(
+        /// A constant-product pool whose limit is soft: an Aerodrome V1 volatile pool keeps
+        /// uint256 reserves, so the search's range is the ~90% price-impact size.
+        pub async fn volatile_different_decimals() -> (Box<dyn ProtocolSim>, Token, Token) {
+            let state = AerodromeV1State::new(
                 U256::from(1000u64) * U256::from(10u64).pow(U256::from(18u64)),
                 U256::from(2_000_000u64) * U256::from(10u64).pow(U256::from(6u64)),
+                false,
+                30,
+                18,
+                6,
             );
             let token_in = create_token("0x0000000000000000000000000000000000000001", "USDC", 6);
             let token_out = create_token("0x0000000000000000000000000000000000000000", "WETH", 18);
@@ -777,7 +797,6 @@ mod tests {
                             code_hash: KECCAK_EMPTY,
                             code: account
                                 .code
-                                .clone()
                                 .map(|arg0: Vec<u8>| Bytecode::new_raw(arg0.into())),
                         },
                         None,
@@ -836,7 +855,10 @@ mod tests {
                 alloy::primitives::Address::from_str("0xA2C5C98A892fD6656a7F39A2f63228C0Bc846270")
                     .unwrap();
 
-            #[allow(deprecated)]
+            #[expect(
+                deprecated,
+                reason = "the Balancer V2 vault holds the pool balances and is set through the deprecated balance_owner setter"
+            )]
             EVMPoolStateBuilder::new(pool_id, tokens, adapter_address)
                 .balances(balances)
                 .balance_owner(
@@ -876,8 +898,8 @@ mod tests {
     // =========================================================================
 
     #[rstest]
-    #[case::v2_same_decimals(pool_setup::v2_same_decimals(), 0.99)]
-    #[case::v2_different_decimals(pool_setup::v2_different_decimals(), 0.95)]
+    #[case::volatile_same_decimals(pool_setup::volatile_same_decimals(), 0.99)]
+    #[case::volatile_different_decimals(pool_setup::volatile_different_decimals(), 0.95)]
     #[case::v3_different_decimals(pool_setup::v3_different_decimals(), 0.998)]
     #[case::balancer_same_decimals(pool_setup::balancer_same_decimals(), 0.98)]
     #[tokio::test]
@@ -925,8 +947,8 @@ mod tests {
     // =========================================================================
 
     #[rstest]
-    #[case::v2_same_decimals(pool_setup::v2_same_decimals(), 0.99)]
-    #[case::v2_different_decimals(pool_setup::v2_different_decimals(), 0.95)]
+    #[case::volatile_same_decimals(pool_setup::volatile_same_decimals(), 0.99)]
+    #[case::volatile_different_decimals(pool_setup::volatile_different_decimals(), 0.95)]
     #[case::v3_different_decimals(pool_setup::v3_different_decimals(), 0.998)]
     #[case::balancer_same_decimals(pool_setup::balancer_same_decimals(), 0.98)]
     #[tokio::test]
@@ -982,7 +1004,7 @@ mod tests {
 
     #[test]
     fn test_query_pool_swap_pool_target_price_unreachable() {
-        let state = UniswapV2State::new(U256::from(2_000_000u32), U256::from(1_000_000u32));
+        let state = UniswapV2State::new(U112::from(2_000_000u32), U112::from(1_000_000u32));
         let token_in = token_0();
         let token_out = token_1();
 
@@ -997,8 +1019,8 @@ mod tests {
     #[test]
     fn test_query_pool_swap_trade_limit_price_maximizes_trade() {
         let state = UniswapV2State::new(
-            U256::from(1000u64) * U256::from(10u64).pow(U256::from(18u64)),
-            U256::from(2_000_000u64) * U256::from(10u64).pow(U256::from(18u64)),
+            U112::from(1000u64) * U112::from(10u64).pow(U112::from(18u64)),
+            U112::from(2_000_000u64) * U112::from(10u64).pow(U112::from(18u64)),
         );
         let token_in = create_token("0x0000000000000000000000000000000000000001", "DAI", 18);
         let token_out = create_token("0x0000000000000000000000000000000000000000", "WETH", 18);
@@ -1038,7 +1060,7 @@ mod tests {
 
     #[test]
     fn test_query_pool_swap_at_spot_price() {
-        let state = UniswapV2State::new(U256::from(2_000_000u32), U256::from(1_000_000u32));
+        let state = UniswapV2State::new(U112::from(2_000_000u32), U112::from(1_000_000u32));
         let token_in = token_0();
         let token_out = token_1();
 
@@ -1061,8 +1083,8 @@ mod tests {
     #[test]
     fn test_query_pool_swap_returns_price_points() {
         let state = UniswapV2State::new(
-            U256::from(1000u64) * U256::from(10u64).pow(U256::from(18u64)),
-            U256::from(2_000_000u64) * U256::from(10u64).pow(U256::from(18u64)),
+            U112::from(1000u64) * U112::from(10u64).pow(U112::from(18u64)),
+            U112::from(2_000_000u64) * U112::from(10u64).pow(U112::from(18u64)),
         );
         let token_in = create_token("0x0000000000000000000000000000000000000001", "DAI", 18);
         let token_out = create_token("0x0000000000000000000000000000000000000000", "WETH", 18);
@@ -1084,8 +1106,8 @@ mod tests {
     #[test]
     fn test_query_pool_swap_large_reserves() {
         let state = UniswapV2State::new(
-            U256::from_str("1000000000000000000000000").unwrap(),
-            U256::from_str("2000000000000000000000000000").unwrap(),
+            U112::from_str("1000000000000000000000000").unwrap(),
+            U112::from_str("2000000000000000000000000000").unwrap(),
         );
         let token_in = create_token("0x0000000000000000000000000000000000000001", "DAI", 18);
         let token_out = create_token("0x0000000000000000000000000000000000000000", "WETH", 18);

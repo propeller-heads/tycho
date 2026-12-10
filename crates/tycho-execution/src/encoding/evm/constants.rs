@@ -8,10 +8,9 @@ use tycho_common::{models::Chain, Bytes};
 
 use crate::encoding::errors::EncodingError;
 
-pub(crate) const DEFAULT_EXECUTORS_JSON: &str =
-    include_str!("../../../config/executor_addresses.json");
-pub(crate) const DEFAULT_ROUTERS_JSON: &str = include_str!("../../../config/router_addresses.json");
-pub(crate) const PROTOCOL_SPECIFIC_CONFIG: &str =
+pub const DEFAULT_EXECUTORS_JSON: &str = include_str!("../../../config/executor_addresses.json");
+pub const DEFAULT_ROUTERS_JSON: &str = include_str!("../../../config/router_addresses.json");
+pub const PROTOCOL_SPECIFIC_CONFIG: &str =
     include_str!("../../../config/protocol_specific_addresses.json");
 
 /// Default router addresses keyed by chain, parsed from `config/router_addresses.json`.
@@ -49,14 +48,13 @@ pub static ROUTER_ETH_ADDRESS: LazyLock<Bytes> = LazyLock::new(|| {
 pub const ANGSTROM_DEFAULT_BLOCKS_IN_FUTURE: u64 = 10;
 
 /// The endpoint serving Angstrom pool unlock attestations.
-pub(crate) const ANGSTROM_DEFAULT_API_URL: &str =
-    "https://attestations.angstrom.xyz/getAttestations";
+pub const ANGSTROM_DEFAULT_API_URL: &str = "https://attestations.angstrom.xyz/getAttestations";
 
 /// The size of a single Angstrom attestation, without its block number prefix.
 ///
 /// The Uniswap V4 executor rejects attestation data that is not a whole number of
 /// `8 + ANGSTROM_ATTESTATION_SIZE` byte entries.
-pub(crate) const ANGSTROM_ATTESTATION_SIZE: usize = 85;
+pub const ANGSTROM_ATTESTATION_SIZE: usize = 85;
 
 /// The shortest time Ethereum can take to produce a block, which both the refresh interval and
 /// the maximum window age derive from.
@@ -75,7 +73,7 @@ const ETHEREUM_MIN_BLOCK_TIME_SECS: u64 = 12;
 const ANGSTROM_ATTESTATION_REFRESHES_PER_BLOCK: u64 = 2;
 
 /// How long the background prefetcher waits between Angstrom attestation refreshes.
-pub(crate) const ANGSTROM_ATTESTATION_REFRESH_INTERVAL: Duration =
+pub const ANGSTROM_ATTESTATION_REFRESH_INTERVAL: Duration =
     Duration::from_secs(ETHEREUM_MIN_BLOCK_TIME_SECS / ANGSTROM_ATTESTATION_REFRESHES_PER_BLOCK);
 
 /// How many of the fetched window's blocks may elapse before the cache refetches while encoding.
@@ -91,7 +89,7 @@ const ANGSTROM_ATTESTATION_MAX_AGE_BLOCKS: u64 = 1;
 ///
 /// Only reached when the background refresh has stopped keeping up: a healthy refresher replaces
 /// the window every `ANGSTROM_ATTESTATION_REFRESH_INTERVAL`.
-pub(crate) const ANGSTROM_ATTESTATION_MAX_AGE: Duration =
+pub const ANGSTROM_ATTESTATION_MAX_AGE: Duration =
     Duration::from_secs(ETHEREUM_MIN_BLOCK_TIME_SECS * ANGSTROM_ATTESTATION_MAX_AGE_BLOCKS);
 
 /// How long a single request to the Angstrom API may take before it is aborted.
@@ -100,7 +98,7 @@ pub(crate) const ANGSTROM_ATTESTATION_MAX_AGE: Duration =
 /// refresh still replaces the window within `ANGSTROM_ATTESTATION_MAX_AGE` of the previous one
 /// (3s aborted + 6s sleep + at most 3s for the retry). The slowest read measured against the
 /// live API was 902ms, including DNS and TLS on a cold connection.
-pub(crate) const ANGSTROM_API_TIMEOUT: Duration =
+pub const ANGSTROM_API_TIMEOUT: Duration =
     Duration::from_secs(ANGSTROM_ATTESTATION_REFRESH_INTERVAL.as_secs() / 2);
 
 /// These protocols support the optimization of grouping swaps.
@@ -131,13 +129,22 @@ pub const UNISWAP_V2_FORKS: &[&str] =
     &["uniswap_v2", "sushiswap_v2", "pancakeswap_v2", "quickswap_v2"];
 
 /// Uniswap V3 and its forks share `UniswapV3SwapEncoder`; see [`UNISWAP_V2_FORKS`].
-pub const UNISWAP_V3_FORKS: &[&str] =
-    &["uniswap_v3", "pancakeswap_v3", "sushiswap_v3", "robinswap_v3", "gigadex_v3"];
+pub const UNISWAP_V3_FORKS: &[&str] = &[
+    "uniswap_v3",
+    "pancakeswap_v3",
+    "sushiswap_v3",
+    "robinswap_v3",
+    "gigadex_v3",
+    "swaphood_v3",
+    "kleos_v3",
+    "elyspump_v3",
+    "stockiumswap_v3",
+];
 
 /// Slipstream deployments and forks. They share `SlipstreamsSwapEncoder`, which packs
 /// `tick_spacing` where `UniswapV3SwapEncoder` packs the fee. The pool ABI is Uniswap V3's.
 pub const SLIPSTREAMS_FORKS: &[&str] =
-    &["aerodrome_slipstreams", "velodrome_slipstreams", "up_v3", "ramses_v3"];
+    &["aerodrome_slipstreams", "velodrome_slipstreams", "up_v3", "ramses_v3", "aero_cl"];
 
 /// Protocol system prefix carried by components sourced from the pAMM price level stream. The
 /// venue suffix is either a configured name (e.g. `pricelevelstream:fermiswap`) or, for
@@ -159,6 +166,31 @@ pub const FALLBACK_PREFIX: &str = "fallback:";
 /// `PRICE_LEVEL_STREAM_KEY`.
 pub const FALLBACK_KEY: &str = "fallback";
 
+/// Config key of `TychoSubsidizingExecutor` and of its `payer_address`.
+pub const SUBSIDY_KEY: &str = "subsidy";
+
+/// Protocol system of the native token wrap/unwrap.
+pub const NATIVE_WRAPPER_PROTOCOL_SYSTEM: &str = "native_wrapper";
+
+/// Protocol system of BaiBai components.
+pub const BAIBAI_PROTOCOL_SYSTEM: &str = "pamm:baibai";
+/// Static attribute of a BaiBai component naming the pair's base token.
+pub const BAIBAI_BASE_ATTRIBUTE: &str = "base";
+/// Static attribute of a BaiBai component naming the pair's quote token.
+pub const BAIBAI_QUOTE_ATTRIBUTE: &str = "quote";
+
+/// BaiBai components executed through `BaibaiFallbackRouter`.
+pub const BAIBAI_FALLBACK_PROTOCOL_SYSTEM: &str = "fallback:pamm:baibai";
+
+/// Protocol system of ElFomoFi components.
+pub const ELFOMOFI_PROTOCOL_SYSTEM: &str = "pamm:elfomofi";
+/// ElFomoFi components executed through `ElfomofiFallbackRouter`.
+pub const ELFOMOFI_FALLBACK_PROTOCOL_SYSTEM: &str = "fallback:pamm:elfomofi";
+/// Protocol system of Hanji components.
+pub const HANJI_PROTOCOL_SYSTEM: &str = "pamm:hanji";
+/// Static attribute of a Hanji component holding the market's proxy orderbook.
+pub const HANJI_ORDERBOOK_ATTRIBUTE: &str = "orderbook";
+
 /// Metric components executed through `MetricFallbackRouter`.
 pub const METRIC_FALLBACK_PROTOCOL_SYSTEM: &str = "fallback:rfq:metric";
 
@@ -167,6 +199,21 @@ pub const BEBOP_FALLBACK_PROTOCOL_SYSTEM: &str = "fallback:rfq:bebop";
 
 /// Hashflow components executed through `HashflowFallbackRouter`.
 pub const HASHFLOW_FALLBACK_PROTOCOL_SYSTEM: &str = "fallback:rfq:hashflow";
+
+/// Native components executed through `NativeFallbackRouter`.
+pub const NATIVE_FALLBACK_PROTOCOL_SYSTEM: &str = "fallback:rfq:native";
+
+/// Liquorice components executed through `LiquoriceFallbackRouter`.
+pub const LIQUORICE_FALLBACK_PROTOCOL_SYSTEM: &str = "fallback:rfq:liquorice";
+
+/// Components whose fallback router runs a signed RFQ quote first, approving the venue itself and
+/// forwarding the output.
+pub const SIGNED_QUOTE_FALLBACK_PROTOCOL_SYSTEMS: [&str; 4] = [
+    BEBOP_FALLBACK_PROTOCOL_SYSTEM,
+    HASHFLOW_FALLBACK_PROTOCOL_SYSTEM,
+    NATIVE_FALLBACK_PROTOCOL_SYSTEM,
+    LIQUORICE_FALLBACK_PROTOCOL_SYSTEM,
+];
 
 #[cfg(test)]
 mod tests {
@@ -181,6 +228,8 @@ mod tests {
         assert!(METRIC_FALLBACK_PROTOCOL_SYSTEM.starts_with(FALLBACK_PREFIX));
         assert!(BEBOP_FALLBACK_PROTOCOL_SYSTEM.starts_with(FALLBACK_PREFIX));
         assert!(HASHFLOW_FALLBACK_PROTOCOL_SYSTEM.starts_with(FALLBACK_PREFIX));
+        assert!(NATIVE_FALLBACK_PROTOCOL_SYSTEM.starts_with(FALLBACK_PREFIX));
+        assert!(LIQUORICE_FALLBACK_PROTOCOL_SYSTEM.starts_with(FALLBACK_PREFIX));
     }
 
     /// The timings only keep inline fetches off the encoding path while a timed-out refresh plus

@@ -46,7 +46,7 @@ fn test_evm_sequential_swap_strategy_encoder() {
             protocol_system: "uniswap_v2".to_string(),
             ..Default::default()
         },
-        default_token(wbtc.clone()),
+        default_token(wbtc),
         default_token(usdc.clone()),
         BigUint::ZERO,
     );
@@ -71,13 +71,13 @@ fn test_evm_sequential_swap_strategy_encoder() {
 
     let calldata = encode_tycho_router_call(
         eth_chain().id(),
-        encoded_solution,
+        &encoded_solution,
         &solution,
         &eth(),
         Some(get_signer()),
         0,
-        Bytes::zero(20),
-        BigUint::ZERO,
+        &Bytes::zero(20),
+        &BigUint::ZERO,
     )
     .unwrap()
     .data;
@@ -112,7 +112,7 @@ fn test_sequential_swap_strategy_encoder_transfer_from_integration() {
             protocol_system: "uniswap_v2".to_string(),
             ..Default::default()
         },
-        default_token(wbtc.clone()),
+        default_token(wbtc),
         default_token(usdc.clone()),
         BigUint::ZERO,
     );
@@ -136,13 +136,13 @@ fn test_sequential_swap_strategy_encoder_transfer_from_integration() {
 
     let calldata = encode_tycho_router_call(
         eth_chain().id(),
-        encoded_solution,
+        &encoded_solution,
         &solution,
         &eth(),
         None,
         0,
-        Bytes::zero(20),
-        BigUint::ZERO,
+        &Bytes::zero(20),
+        &BigUint::ZERO,
     )
     .unwrap()
     .data;
@@ -176,13 +176,13 @@ fn test_sequential_swap_strategy_encoder_transfer_from_integration() {
         "00000000000000000000000000000000000000000000000000000000000000a4",
         // swap 1: WETH -> WBTC
         "0050",                                     // swap length (80 bytes)
-        "5615deb798bb3e4dfa0139dfa1b3d433cc23b72f", // executor address
+        "05f23696afe84e1d3229370f71651cf5b8588ee1", // executor address
         "bb2b8038a1640196fbe3e38816f3e67cba72d940", // component id (pool address)
         "c02aaa39b223fe8d0a0e5c4f27ead9083c756cc2", // tokenIn (WETH)
         "2260fac5e5542a773aa44fbcfedf7c193bc2c599", // tokenOut (WBTC)
         // swap 2: WBTC -> USDC
         "0050",                                                     // swap length (80 bytes)
-        "5615deb798bb3e4dfa0139dfa1b3d433cc23b72f",                 // executor address
+        "05f23696afe84e1d3229370f71651cf5b8588ee1",                 // executor address
         "004375dff511095cc5a197a54140a24efef3a416",                 // component id (pool address)
         "2260fac5e5542a773aa44fbcfedf7c193bc2c599",                 // tokenIn (WBTC)
         "a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",                 // tokenOut (USDC)
@@ -239,7 +239,7 @@ fn test_evm_sequential_strategy_cyclic_swap() {
             },
             ..Default::default()
         },
-        default_token(weth.clone()),
+        default_token(weth),
         default_token(usdc.clone()),
         BigUint::ZERO,
     );
@@ -250,7 +250,7 @@ fn test_evm_sequential_strategy_cyclic_swap() {
         Bytes::from_str("0xcd09f75E2BF2A4d11F3AB23f1389FcC1621c0cc2").unwrap(),
         Bytes::from_str("0xcd09f75E2BF2A4d11F3AB23f1389FcC1621c0cc2").unwrap(),
         usdc.clone(),
-        usdc.clone(),
+        usdc,
         BigUint::from_str("100000000").unwrap(), // 100 USDC (6 decimals)
         BigUint::from_str("99389294").unwrap(),
         BigUint::from_str("97401508").unwrap(),
@@ -265,13 +265,13 @@ fn test_evm_sequential_strategy_cyclic_swap() {
 
     let calldata = encode_tycho_router_call(
         eth_chain().id(),
-        encoded_solution,
+        &encoded_solution,
         &solution,
         &eth(),
         Some(get_signer()),
         0,
-        Bytes::zero(20),
-        BigUint::ZERO,
+        &Bytes::zero(20),
+        &BigUint::ZERO,
     )
     .unwrap()
     .data;
@@ -294,14 +294,14 @@ fn test_evm_sequential_strategy_cyclic_swap() {
         "00000000000000000000000000000000000000000000000000000000000000ac", // swapData len = 172
         // ple encoded swaps (84 bytes)
         "0054",
-        "2e234dae75c793f67a35089c9d99245e1c58470b", // executor address
+        "9833c03d2597210f51048310d9720c49cd7ab7dd", // executor address
         "a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", // token in
         "c02aaa39b223fe8d0a0e5c4f27ead9083c756cc2", // token out
         "0001f4",                                   // pool fee
         "88e6a0c2ddd26feeb64f039a2c41296fcb3f5640", // component id
         "01",                                       // zero2one
         "0054",                                     // ple encoded swaps (84 bytes)
-        "2e234dae75c793f67a35089c9d99245e1c58470b", // executor address
+        "9833c03d2597210f51048310d9720c49cd7ab7dd", // executor address
         "c02aaa39b223fe8d0a0e5c4f27ead9083c756cc2", // token in
         "a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", // token out
         "000bb8",                                   // pool fee
@@ -360,7 +360,7 @@ fn test_evm_sequential_strategy_cyclic_swap_and_vault() {
             },
             ..Default::default()
         },
-        default_token(weth.clone()),
+        default_token(weth),
         default_token(usdc.clone()),
         BigUint::ZERO,
     );
@@ -371,7 +371,7 @@ fn test_evm_sequential_strategy_cyclic_swap_and_vault() {
         Bytes::from_str("0xcd09f75E2BF2A4d11F3AB23f1389FcC1621c0cc2").unwrap(),
         Bytes::from_str("0xcd09f75E2BF2A4d11F3AB23f1389FcC1621c0cc2").unwrap(),
         usdc.clone(),
-        usdc.clone(),
+        usdc,
         BigUint::from_str("100000000").unwrap(), // 100 USDC (6 decimals)
         BigUint::from_str("99389294").unwrap(),
         BigUint::from_str("97401508").unwrap(),
@@ -386,13 +386,13 @@ fn test_evm_sequential_strategy_cyclic_swap_and_vault() {
 
     let calldata = encode_tycho_router_call(
         eth_chain().id(),
-        encoded_solution,
+        &encoded_solution,
         &solution,
         &eth(),
         Some(get_signer()),
         0,
-        Bytes::zero(20),
-        BigUint::ZERO,
+        &Bytes::zero(20),
+        &BigUint::ZERO,
     )
     .unwrap()
     .data;
@@ -417,14 +417,14 @@ fn test_evm_sequential_strategy_cyclic_swap_and_vault() {
         // swapData:
         "00000000000000000000000000000000000000000000000000000000000000ac", // length = 172 bytes
         "0054",                                     // ple encoded swaps (84 bytes)
-        "2e234dae75c793f67a35089c9d99245e1c58470b", // executor address
+        "9833c03d2597210f51048310d9720c49cd7ab7dd", // executor address
         "a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", // token in
         "c02aaa39b223fe8d0a0e5c4f27ead9083c756cc2", // token out
         "0001f4",                                   // pool fee
         "88e6a0c2ddd26feeb64f039a2c41296fcb3f5640", // component id
         "01",                                       // zero2one
         "0054",                                     // ple encoded swaps (84 bytes)
-        "2e234dae75c793f67a35089c9d99245e1c58470b", // executor address
+        "9833c03d2597210f51048310d9720c49cd7ab7dd", // executor address
         "c02aaa39b223fe8d0a0e5c4f27ead9083c756cc2", // token in
         "a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", // token out
         "000bb8",                                   // pool fee
@@ -466,7 +466,7 @@ fn test_evm_sequential_swap_strategy_encoder_with_fees() {
             protocol_system: "uniswap_v2".to_string(),
             ..Default::default()
         },
-        default_token(wbtc.clone()),
+        default_token(wbtc),
         default_token(usdc.clone()),
         BigUint::ZERO,
     );
@@ -490,13 +490,13 @@ fn test_evm_sequential_swap_strategy_encoder_with_fees() {
 
     let calldata = encode_tycho_router_call(
         eth_chain().id(),
-        encoded_solution,
+        &encoded_solution,
         &solution,
         &eth(),
         Some(get_signer()),
         1_000_000,
-        client_fee_receiver(),
-        BigUint::ZERO,
+        &client_fee_receiver(),
+        &BigUint::ZERO,
     )
     .unwrap()
     .data;

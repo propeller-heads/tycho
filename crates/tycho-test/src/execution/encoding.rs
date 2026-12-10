@@ -1,15 +1,18 @@
 use std::{collections::HashMap, str::FromStr, sync::Arc};
 
 use alloy::{
-    eips::BlockNumberOrTag,
-    primitives::{keccak256, map::AddressHashMap, Address, FixedBytes, Keccak256, B256, U256},
+    primitives::{
+        keccak256,
+        map::{AddressHashMap, B256HashMap},
+        Address, FixedBytes, Keccak256, B256, U256,
+    },
     providers::Provider,
     rpc::types::{state::AccountOverride, Block, BlockId, TransactionRequest},
     sol_types::SolValue,
 };
 use miette::{miette, IntoDiagnostic, WrapErr};
 use num_bigint::BigUint;
-use tracing::debug;
+use tracing::{debug, warn};
 use tycho_common::{
     models::{token::Token, Chain, NativeAsset},
     simulation::protocol_sim::ProtocolSim,
@@ -24,7 +27,11 @@ use tycho_execution::encoding::{
     models::{ClientFeeParams, EncodedSolution, Solution, Swap},
 };
 use tycho_simulation::{
-    evm::protocol::u256_num::biguint_to_u256, protocol::models::ProtocolComponent,
+    evm::protocol::u256_num::biguint_to_uint,
+    price_level_stream::overrides::{
+        AccountOverride as PammAccountOverride, PammSimulationOverrides,
+    },
+    protocol::models::ProtocolComponent,
 };
 
 use crate::{
@@ -35,7 +42,8 @@ use crate::{
     rpc_tools::RPCTools,
 };
 
-const USER_ADDR: &str = "0xf847a638E44186F3287ee9F8cAF73FF4d4B80784";
+/// Simulated end-user EOA used as sender/receiver of encoded test solutions.
+pub const USER_ADDR: &str = "0xf847a638E44186F3287ee9F8cAF73FF4d4B80784";
 const GAS_LIMIT: u64 = 100_000_000;
 // 1_000 native tokens (10^21 wei): covers 100M gas at up to ~10_000 gwei
 const GAS_RESERVE: U256 = alloy::uint!(1_000_000_000_000_000_000_000_U256);
@@ -44,6 +52,15 @@ const GAS_RESERVE: U256 = alloy::uint!(1_000_000_000_000_000_000_000_U256);
 pub const EXECUTOR_ADDRESS: &str = "0xaE04CA7E9Ed79cBD988f6c536CE11C621166f41B";
 // Fixed address used to plant FeeCalculator bytecode in state overrides.
 pub const FEE_CALCULATOR_ADDRESS: &str = "0xfEEcA1C0fEEcA1C0fEEcA1C0fEEcA1C0fEEcA1C0";
+
+/// `TychoRouterV3`'s storage slot of the `executorsActivationTimestamp` mapping, from
+/// `forge inspect TychoRouterV3 storageLayout`.
+/// `TychoRouterTest.testStorageSlotsOfTychoTestOverrides` checks it against the router, so a layout
+/// change fails there rather than reverting every execution the harness simulates.
+pub const ROUTER_EXECUTORS_ACTIVATION_SLOT: u64 = 7;
+
+/// `TychoRouterV3`'s storage slot of `_feeCalculator`, checked the same way.
+pub const ROUTER_FEE_CALCULATOR_SLOT: u64 = 10;
 const FERMISWAP_REGISTRY_ADDRESS: &str = "0xDA7AFeEd01fe625cF15D187A19F94B45F00b8C5f";
 // The Fermi engine currently pointed at by the swapper's storage slot 2. Fermi migrates engines
 // by re-pointing the swapper (last: 2026-07-21, block 25581704); update this together with
@@ -72,7 +89,10 @@ pub struct TokenSlots {
     pub allowance_slot: B256,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is an independent input of one swap encoding"
+)]
 pub fn encode_swap(
     component: &ProtocolComponent,
     state: Option<Arc<dyn ProtocolSim>>,
@@ -89,10 +109,54 @@ pub fn encode_swap(
         state,
         sell_token.clone(),
         buy_token.clone(),
-        amount_in.clone(),
-        gas_usage.clone(),
+        amount_in,
+        gas_usage,
         expected_amount_out,
     )?;
+    encode_solution(solution, chain, executors_json)
+}
+
+/// [`encode_swap`] with the router's `expectedAmountOut` at its maximum, for a check that the
+/// execution pays exactly `quote`.
+///
+/// The deployed router's fee calculator takes any output above `expectedAmountOut` as positive
+/// slippage, so a swap encoded with its quote never pays the receiver more than the quote, and a
+/// simulation that underquotes would pass. Above the maximum nothing is taken, and the receiver
+/// gets all the venue pays, less the router fee. The minimum output stays 80% of `quote`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is an independent input of one swap encoding"
+)]
+pub fn encode_swap_without_surplus_capture(
+    component: &ProtocolComponent,
+    state: Option<Arc<dyn ProtocolSim>>,
+    sell_token: &Token,
+    buy_token: &Token,
+    amount_in: BigUint,
+    chain: Chain,
+    executors_json: Option<String>,
+    gas_usage: BigUint,
+    quote: BigUint,
+) -> miette::Result<(Solution, Transaction)> {
+    let solution = solution(
+        component.clone(),
+        state,
+        sell_token.clone(),
+        buy_token.clone(),
+        amount_in,
+        gas_usage,
+        quote,
+        Some(BigUint::from_bytes_be(&U256::MAX.to_be_bytes::<32>())),
+    )?;
+    encode_solution(solution, chain, executors_json)
+}
+
+/// Encodes `solution` for the router, as one transaction.
+fn encode_solution(
+    solution: Solution,
+    chain: Chain,
+    executors_json: Option<String>,
+) -> miette::Result<(Solution, Transaction)> {
     let swap_encoder_registry = SwapEncoderRegistry::new(chain)
         .add_default_encoders(executors_json)
         .into_diagnostic()?;
@@ -113,7 +177,7 @@ pub fn encode_swap(
             .ok_or_else(|| miette!("Missing solution"))?
     };
     let transaction =
-        encoded_transaction(encoded_solution.clone(), &solution, chain.native_token().address)?;
+        encoded_transaction(&encoded_solution, &solution, &chain.native_token().address)?;
     Ok((solution, transaction))
 }
 
@@ -125,6 +189,44 @@ pub fn create_solution(
     amount_in: BigUint,
     gas_usage: BigUint,
     expected_amount_out: BigUint,
+) -> miette::Result<Solution> {
+    solution(
+        component,
+        state,
+        sell_token,
+        buy_token,
+        amount_in,
+        gas_usage,
+        expected_amount_out,
+        None,
+    )
+}
+
+/// The minimum output of a test swap: 80% of `quote`, and at least 1 wei.
+///
+/// These tests check whether the swap executes; the execution slippage is measured separately, so
+/// the bound is loose. The router rejects a zero `minAmountOut`, which 80% of a 1-wei quote rounds
+/// down to.
+pub fn min_amount_out(quote: &BigUint) -> BigUint {
+    let floor = quote * 8000u32 / 10_000u32;
+    floor.max(BigUint::from(1u32))
+}
+
+/// A one-swap solution whose minimum output is [`min_amount_out`] of `quote`, with
+/// `router_expected` as the router's `expectedAmountOut`, or `quote` without it.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is an independent input of one swap encoding"
+)]
+fn solution(
+    component: ProtocolComponent,
+    state: Option<Arc<dyn ProtocolSim>>,
+    sell_token: Token,
+    buy_token: Token,
+    amount_in: BigUint,
+    gas_usage: BigUint,
+    quote: BigUint,
+    router_expected: Option<BigUint>,
 ) -> miette::Result<Solution> {
     let user_address = Bytes::from_str(USER_ADDR).into_diagnostic()?;
 
@@ -139,9 +241,7 @@ pub fn create_solution(
         swap
     };
 
-    // The widest tolerance the router accepts (20% below the quote) — these tests care about
-    // whether the swap executes, not about a tight slippage bound.
-    let min_amount_out = &expected_amount_out * BigUint::from(8000u64) / BigUint::from(10_000u64);
+    let min_amount_out = min_amount_out(&quote);
 
     Ok(Solution::new(
         user_address.clone(),
@@ -149,20 +249,20 @@ pub fn create_solution(
         sell_token.address,
         buy_token.address,
         amount_in,
-        expected_amount_out,
+        router_expected.unwrap_or(quote),
         min_amount_out,
         vec![simple_swap],
     ))
 }
 
 fn encoded_transaction(
-    encoded_solution: EncodedSolution,
+    encoded_solution: &EncodedSolution,
     solution: &Solution,
-    native_address: Bytes,
+    native_address: &Bytes,
 ) -> miette::Result<Transaction> {
-    let amount_in = biguint_to_u256(solution.amount_in());
-    let amount_out = biguint_to_u256(solution.expected_amount_out());
-    let min_amount_out = biguint_to_u256(solution.min_amount_out());
+    let amount_in: U256 = biguint_to_uint(solution.amount_in()).into_diagnostic()?;
+    let amount_out: U256 = biguint_to_uint(solution.expected_amount_out()).into_diagnostic()?;
+    let min_amount_out: U256 = biguint_to_uint(solution.min_amount_out()).into_diagnostic()?;
     let router_eth = Address::from_slice(ROUTER_ETH_ADDRESS.as_ref());
     let to_router_address = |raw: Address| {
         if raw.as_slice() == native_address.as_ref() {
@@ -190,7 +290,7 @@ fn encoded_transaction(
         .abi_encode();
 
     let contract_interaction = encode_input(encoded_solution.function_signature(), method_calldata);
-    let value = if *solution.token_in() == native_address {
+    let value = if solution.token_in() == native_address {
         solution.amount_in().clone()
     } else {
         BigUint::ZERO
@@ -324,13 +424,18 @@ pub(crate) async fn detect_token_slots(
 }
 
 /// Overwrites the sender's native balance so it covers `amount` sent as tx value plus gas.
-pub(crate) fn setup_native_user_overwrites(amount: &BigUint) -> AddressHashMap<AccountOverride> {
-    let user_address = Address::from_str(USER_ADDR).expect("Valid user address");
-    let native_balance = biguint_to_u256(amount) + GAS_RESERVE;
-    AddressHashMap::from_iter([(
+pub(crate) fn setup_native_user_overwrites(
+    amount: &BigUint,
+) -> miette::Result<AddressHashMap<AccountOverride>> {
+    let user_address = Address::from_str(USER_ADDR).into_diagnostic()?;
+    let native_balance = biguint_to_uint(amount)
+        .into_diagnostic()?
+        .checked_add(GAS_RESERVE)
+        .ok_or_else(|| miette!("{amount} plus the gas reserve exceeds uint256"))?;
+    Ok(AddressHashMap::from_iter([(
         user_address,
         AccountOverride::default().with_balance(native_balance),
-    )])
+    )]))
 }
 
 /// Set up all state overrides needed for simulation using pre-computed token slots.
@@ -343,12 +448,12 @@ pub(crate) fn setup_user_overwrites(
     token_address: &Bytes,
     amount: &BigUint,
     token_slots: &TokenSlots,
-) -> (AddressHashMap<AccountOverride>, OverwriteMetadata) {
+) -> miette::Result<(AddressHashMap<AccountOverride>, OverwriteMetadata)> {
     let mut overwrites: AddressHashMap<AccountOverride> = AddressHashMap::default();
     let mut metadata = OverwriteMetadata::new();
-    let user_address = Address::from_str(USER_ADDR).expect("Valid user address");
+    let user_address = Address::from_str(USER_ADDR).into_diagnostic()?;
     let spender_address = Address::from_slice(&to_address[..20]);
-    let token_amount = biguint_to_u256(amount);
+    let token_amount = biguint_to_uint(amount).into_diagnostic()?;
     let amount_slot_value = B256::from(token_amount.to_be_bytes::<32>());
 
     debug!(
@@ -387,7 +492,7 @@ pub(crate) fn setup_user_overwrites(
     }
     overwrites.insert(user_address, AccountOverride::default().with_balance(native_balance));
 
-    (overwrites, metadata)
+    Ok((overwrites, metadata))
 }
 
 pub(crate) fn swap_request(
@@ -395,7 +500,8 @@ pub(crate) fn swap_request(
     block: &Block,
 ) -> miette::Result<TransactionRequest> {
     let (max_fee_per_gas, max_priority_fee_per_gas) = calculate_gas_fees(block)?;
-    let user_address = Address::from_str(USER_ADDR).expect("Valid user address");
+    let user_address = Address::from_str(USER_ADDR)
+        .map_err(|e| miette!("Invalid user address {USER_ADDR}: {e}"))?;
     Ok(TransactionRequest::default()
         .to(Address::from_slice(&transaction.to()[..20]))
         .input(transaction.data().clone().into())
@@ -442,15 +548,7 @@ pub fn calculate_executor_storage_slot(key: Address) -> FixedBytes<32> {
     let mut key_bytes = [0u8; 32];
     key_bytes[12..].copy_from_slice(key.as_slice());
 
-    // Storage layout (from `forge inspect TychoRouterV3 storageLayout`):
-    //   slot 0: _roles             (AccessControl)
-    //   slot 1: _balances          (ERC6909)
-    //   slot 2: _operatorApprovals (ERC6909)
-    //   slot 3: _allowances        (ERC6909)
-    //   slot 4: _paused            (Pausable)
-    //   slot 5: _vaultBalances     (Vault)
-    //   slot 6: executorsActivationTimestamp (Dispatcher)
-    let slot = U256::from(6);
+    let slot = U256::from(ROUTER_EXECUTORS_ACTIVATION_SLOT);
 
     // Convert U256 slot to 32-byte big-endian array
     let slot_bytes = slot.to_be_bytes::<32>();
@@ -470,7 +568,7 @@ pub fn calculate_executor_storage_slot(key: Address) -> FixedBytes<32> {
 ///
 /// # Arguments
 /// * `angstrom_address` - The address of the Angstrom hook contract
-///   (0x0000000AA8c2Fb9b232F78D2B286dC2aE53BfAD4)
+///   (0x0000000aa232009084Bd71A5797d089AA4Edfad4)
 /// * `current_block_number` - The current block number to set as _lastBlockUpdated
 ///
 /// # Returns
@@ -509,22 +607,19 @@ pub fn setup_angstrom_overwrites(
 /// FermiSwap reads oracle state from PrioUpdateRegistry using a lane keyed by
 /// `keccak256(abi.encode(target, laneIndex))`. The first 4 bytes of that lane's
 /// slot store the update timestamp. To keep the lane payload intact, this reads
-/// each current slot value at the simulation block and only replaces the
-/// timestamp prefix with `block.timestamp`.
+/// each current slot value at `state_block`, the block whose state the simulation
+/// runs on, and only replaces the timestamp prefix with `block.timestamp`.
 pub async fn setup_fermiswap_overwrites(
     rpc_tools: &RPCTools,
     block: &Block,
+    state_block: BlockId,
     pairs: &[(Address, Address)],
 ) -> miette::Result<AddressHashMap<AccountOverride>> {
     let registry_address = Address::from_str(FERMISWAP_REGISTRY_ADDRESS).into_diagnostic()?;
     let target_address = Address::from_str(FERMISWAP_TARGET_ADDRESS).into_diagnostic()?;
-    let timestamp = u32::try_from(block.header.timestamp)
-        .map_err(|_| miette!("Block timestamp {} exceeds uint32", block.header.timestamp))?;
-    let block_id = if block.header.hash == B256::ZERO {
-        BlockId::from(BlockNumberOrTag::Pending)
-    } else {
-        BlockId::from(block.number())
-    };
+    let timestamp = u32::try_from(block.header.timestamp).map_err(|_out_of_range| {
+        miette!("Block timestamp {} exceeds uint32", block.header.timestamp)
+    })?;
 
     let mut state_diff = Vec::new();
     for &(base_asset, quote_asset) in pairs {
@@ -533,7 +628,7 @@ pub async fn setup_fermiswap_overwrites(
         let stored_value = rpc_tools
             .provider
             .get_storage_at(registry_address, U256::from_be_slice(storage_slot.as_slice()))
-            .block_id(block_id)
+            .block_id(state_block)
             .await
             .into_diagnostic()
             .wrap_err_with(|| {
@@ -585,22 +680,20 @@ fn overwrite_fermiswap_lane_timestamp(stored_value: B256, timestamp: u32) -> B25
 /// by `keccak256(abi.encode(module, assetId))` — the pricing module is the registry `target` and
 /// the book's `assetId` is the lane index. The first 4 bytes of that lane's slot store the update
 /// timestamp; the registry's exact-window `getState` gate reverts (`StaleUpdate`) unless
-/// `block.timestamp` matches it. This reads each lane's current value at the simulation block and
-/// only replaces the timestamp prefix with `block.timestamp`, leaving the quote payload intact.
+/// `block.timestamp` matches it. This reads each lane's current value at `state_block`, the block
+/// whose state the simulation runs on, and only replaces the timestamp prefix with
+/// `block.timestamp`, leaving the quote payload intact.
 pub async fn setup_bopamm_overwrites(
     rpc_tools: &RPCTools,
     block: &Block,
+    state_block: BlockId,
     asset_ids: &[U256],
 ) -> miette::Result<AddressHashMap<AccountOverride>> {
     let registry_address = Address::from_str(BOPAMM_REGISTRY_ADDRESS).into_diagnostic()?;
     let module_address = Address::from_str(BOPAMM_MODULE_ADDRESS).into_diagnostic()?;
-    let timestamp = u32::try_from(block.header.timestamp)
-        .map_err(|_| miette!("Block timestamp {} exceeds uint32", block.header.timestamp))?;
-    let block_id = if block.header.hash == B256::ZERO {
-        BlockId::from(BlockNumberOrTag::Pending)
-    } else {
-        BlockId::from(block.number())
-    };
+    let timestamp = u32::try_from(block.header.timestamp).map_err(|_out_of_range| {
+        miette!("Block timestamp {} exceeds uint32", block.header.timestamp)
+    })?;
 
     let mut state_diff = Vec::new();
     for asset_id in asset_ids {
@@ -608,7 +701,7 @@ pub async fn setup_bopamm_overwrites(
         let stored_value = rpc_tools
             .provider
             .get_storage_at(registry_address, U256::from_be_slice(storage_slot.as_slice()))
-            .block_id(block_id)
+            .block_id(state_block)
             .await
             .into_diagnostic()
             .wrap_err_with(|| {
@@ -690,8 +783,7 @@ pub fn setup_router_overwrites(
     // The FeeCalculator override returns zero fees for all clients, so it acts as a no-op.
     if let Some(fee_calculator_bytecode) = data.fee_calculator_bytecode {
         let fee_calculator_address = Address::from_str(FEE_CALCULATOR_ADDRESS).into_diagnostic()?;
-        // Storage layout slot 9 = _feeCalculator (see `forge inspect TychoRouterV3 storageLayout`)
-        let fee_calculator_slot = FixedBytes::<32>::from(U256::from(9));
+        let fee_calculator_slot = FixedBytes::<32>::from(U256::from(ROUTER_FEE_CALCULATOR_SLOT));
         let mut fee_calculator_slot_value = [0u8; 32];
         fee_calculator_slot_value[12..].copy_from_slice(fee_calculator_address.as_slice());
         router_state_diff
@@ -706,10 +798,138 @@ pub fn setup_router_overwrites(
     Ok(state_overwrites)
 }
 
+/// A pAMM quote's simulation overrides as account overwrites for
+/// [`TychoExecutionInput::account_overwrites`](crate::execution::models::TychoExecutionInput):
+/// each overridden account with its balance, nonce and storage slots, in the shape `eth_call`
+/// takes. The price level stream validated every address, slot and value, so an account that does
+/// not convert is a bug: it is logged and left out.
+pub fn pamm_account_overwrites(
+    overrides: &PammSimulationOverrides,
+) -> AddressHashMap<AccountOverride> {
+    overrides
+        .accounts
+        .iter()
+        .filter_map(|(address, account)| {
+            let converted = pamm_account_overwrite(address, account);
+            if converted.is_none() {
+                warn!(%address, "A simulation override account does not convert; leaving it out");
+            }
+            converted
+        })
+        .collect()
+}
+
+fn pamm_account_overwrite(
+    address: &Bytes,
+    account: &PammAccountOverride,
+) -> Option<(Address, AccountOverride)> {
+    let address = Address::try_from(address.as_ref()).ok()?;
+    let balance = match &account.balance {
+        Some(balance) => Some(U256::try_from_be_slice(balance)?),
+        None => None,
+    };
+    let state_diff = account
+        .state_diff
+        .iter()
+        .map(|(slot, value)| {
+            Some((B256::try_from(slot.as_ref()).ok()?, B256::try_from(value.as_ref()).ok()?))
+        })
+        .collect::<Option<B256HashMap<B256>>>()?;
+    let overwrite = AccountOverride {
+        balance,
+        nonce: account.nonce,
+        state_diff: (!state_diff.is_empty()).then_some(state_diff),
+        ..Default::default()
+    };
+    Some((address, overwrite))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::execution::tenderly::SlotMetadata;
+
+    fn word(byte: u8) -> Bytes {
+        Bytes::from(vec![byte; 32])
+    }
+
+    fn pamm_overrides(accounts: Vec<(Bytes, PammAccountOverride)>) -> PammSimulationOverrides {
+        PammSimulationOverrides {
+            accounts: accounts.into_iter().collect(),
+            block_number: Some(1),
+            block_timestamp: Some(12),
+            built_at_ns: 0,
+        }
+    }
+
+    /// The minimum output is 80% of the quote, rounded down, and never below 1 wei.
+    #[test]
+    fn test_min_amount_out_is_80_percent_of_the_quote_and_at_least_one_wei() {
+        for (quote, expected) in [(1u32, 1u32), (2, 1), (4, 3), (5, 4), (1_000_000, 800_000)] {
+            assert_eq!(
+                min_amount_out(&BigUint::from(quote)),
+                BigUint::from(expected),
+                "quote {quote}"
+            );
+        }
+    }
+
+    /// An account converts with its balance, its nonce and its storage slots.
+    #[test]
+    fn a_pamm_override_account_converts_with_its_balance_nonce_and_slots() {
+        let overrides = pamm_overrides(vec![(
+            Bytes::from(vec![0xaa; 20]),
+            PammAccountOverride {
+                balance: Some(Bytes::from(vec![0x01, 0x00])),
+                nonce: Some(5),
+                state_diff: [(word(0x01), word(0x02))]
+                    .into_iter()
+                    .collect(),
+            },
+        )]);
+
+        let overwrites = pamm_account_overwrites(&overrides);
+
+        let account = &overwrites[&Address::repeat_byte(0xaa)];
+        assert_eq!((account.balance, account.nonce), (Some(U256::from(256)), Some(5)));
+        assert_eq!(
+            account.state_diff,
+            Some(B256HashMap::from_iter([(B256::repeat_byte(0x01), B256::repeat_byte(0x02))]))
+        );
+    }
+
+    /// An account that overrides no storage carries no storage overwrite, so it never replaces the
+    /// slots another overwrite set for it.
+    #[test]
+    fn a_pamm_override_account_without_slots_carries_no_storage() {
+        let overrides = pamm_overrides(vec![(
+            Bytes::from(vec![0xaa; 20]),
+            PammAccountOverride {
+                balance: Some(Bytes::from(vec![0x01])),
+                nonce: None,
+                state_diff: Default::default(),
+            },
+        )]);
+
+        let overwrites = pamm_account_overwrites(&overrides);
+
+        assert_eq!(overwrites[&Address::repeat_byte(0xaa)].state_diff, None);
+    }
+
+    /// An account that does not convert is left out, and the others are kept.
+    #[test]
+    fn a_pamm_override_account_that_does_not_convert_is_left_out() {
+        let account =
+            PammAccountOverride { balance: None, nonce: Some(1), state_diff: Default::default() };
+        let overrides = pamm_overrides(vec![
+            (Bytes::from(vec![0xaa; 19]), account.clone()),
+            (Bytes::from(vec![0xbb; 20]), account),
+        ]);
+
+        let overwrites = pamm_account_overwrites(&overrides);
+
+        assert_eq!(overwrites.keys().collect::<Vec<_>>(), vec![&Address::repeat_byte(0xbb)]);
+    }
 
     const ROUTER: &str = "0x72C452506a551C7fe069f1F66Beb671AC58909E9";
     const TOKEN: &str = "0x3600000000000000000000000000000000000000";
@@ -735,6 +955,7 @@ mod tests {
             &BigUint::from(5_000_000u64),
             slots,
         )
+        .expect("5,000,000 fits uint256")
     }
 
     #[test]
@@ -944,7 +1165,7 @@ mod tests {
         let mut fee_calculator_slot_value = [0u8; 32];
         fee_calculator_slot_value[12..].copy_from_slice(fee_calculator.as_slice());
         assert_eq!(
-            state_diff.get(&FixedBytes::<32>::from(U256::from(9))),
+            state_diff.get(&FixedBytes::<32>::from(U256::from(ROUTER_FEE_CALCULATOR_SLOT))),
             Some(&FixedBytes::<32>::from(fee_calculator_slot_value)),
             "the router does not point at the overwritten fee calculator"
         );
