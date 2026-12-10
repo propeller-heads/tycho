@@ -71,6 +71,8 @@ TychoStreamBuilder (stream.rs)
    gap, restarts behind the tip (a subscription to an extractor that is still syncing), starts
    behind the start block, or falls behind a rebuilt block history. Its replay never holds a round;
    it leaves stale once it is within that distance.
+   A synchronizer that stays Delayed for `block_time * max_missed_blocks` is stale too. The wait
+   starts when it turns Delayed, and blocks that leave it Delayed do not restart it.
 5. `WsDeltasClient` reconnects up to `max_reconnects` consecutive failed connections. A connection
    that receives a frame other than a close starts the count again.
 
