@@ -1,3 +1,21 @@
+## [0.559.0](https://github.com/propeller-heads/tycho/compare/0.558.0...0.559.0) (2026-12-10)
+
+
+### Features
+
+* **dollarstore:** add DollarStore Ethereum integration ([fd5350c](https://github.com/propeller-heads/tycho/commit/fd5350c9dc8981d27503ebacaff3d1c6b5cbe15a))
+
+
+### Bug Fixes
+
+* **dollarstore:** measure swap gas as it runs inside a route ([43fe735](https://github.com/propeller-heads/tycho/commit/43fe73586033f1d03ae7702416b242803c059030))
+* **dollarstore:** queue-aware balances and wider paused condition ([35ade73](https://github.com/propeller-heads/tycho/commit/35ade73e0f685125aa3ff3bc12bca833745b2da4))
+
+
+### Performance Improvements
+
+* **dollarstore:** derive pairs and read feeds once, index relistings ([71e1a7f](https://github.com/propeller-heads/tycho/commit/71e1a7f5524eda586e9265a1f1d7d7906125ea8b))
+
 ## [0.558.0](https://github.com/propeller-heads/tycho/compare/0.557.2...0.558.0) (2026-12-09)
 
 
