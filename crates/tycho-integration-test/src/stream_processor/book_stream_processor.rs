@@ -20,6 +20,7 @@ use tycho_simulation::{
         baibai::{self, BaibaiFeedBuilder},
         elfomofi::{self, feed::ElfomofiFeedBuilder},
         hanji::{self, HanjiFeedBuilder},
+        liquidfi::{self, feed::LiquidfiFeedBuilder},
         metric::{self, feed::MetricFeedBuilder},
     },
     rfq::protocols::{
@@ -74,6 +75,9 @@ pub enum PammVenue {
     /// Base only. Reads the books of its pinned markets from the chain over `--rpc-url`, so it
     /// needs no credentials.
     Hanji,
+    /// BSC and Base. Samples its quotes from the chain over `--rpc-url`, so it needs no
+    /// credentials.
+    Liquidfi,
 }
 
 impl PammVenue {
@@ -98,6 +102,7 @@ impl Display for PammVenue {
             PammVenue::Baibai => write!(f, "{}", baibai::PROTOCOL_SYSTEM),
             PammVenue::Elfomofi => write!(f, "{}", elfomofi::PROTOCOL_SYSTEM),
             PammVenue::Hanji => write!(f, "{}", hanji::PROTOCOL_SYSTEM),
+            PammVenue::Liquidfi => write!(f, "{}", liquidfi::PROTOCOL_SYSTEM),
         }
     }
 }
@@ -630,6 +635,11 @@ fn add_pamm_feeds(
                 venue,
                 HanjiFeedBuilder::new(book_config.clone(), rpc_url.to_string()).build(),
             ),
+            PammVenue::Liquidfi => add_built(
+                feeds,
+                venue,
+                LiquidfiFeedBuilder::new(book_config.clone(), rpc_url.to_string()).build(),
+            ),
         };
         match added {
             Ok(true) => info!("Added {venue} feed"),
@@ -741,6 +751,8 @@ mod tests {
         assert_eq!(PammVenue::Elfomofi.to_string(), elfomofi::PROTOCOL_SYSTEM);
         assert_eq!(PammVenue::Hanji.cli_name(), "hanji");
         assert_eq!(PammVenue::Hanji.to_string(), hanji::PROTOCOL_SYSTEM);
+        assert_eq!(PammVenue::Liquidfi.cli_name(), "liquidfi");
+        assert_eq!(PammVenue::Liquidfi.to_string(), liquidfi::PROTOCOL_SYSTEM);
     }
 
     #[tokio::test]
@@ -799,7 +811,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_listed_venue_off_its_chain_fails_the_run() {
-        for venue in [PammVenue::Baibai, PammVenue::Hanji, PammVenue::Elfomofi] {
+        for venue in [PammVenue::Baibai, PammVenue::Hanji, PammVenue::Elfomofi, PammVenue::Liquidfi]
+        {
             let listed = PammSelection::Listed(vec![venue]);
             let message = added_on(Chain::Ethereum, &listed, None)
                 .unwrap_err()
@@ -814,6 +827,14 @@ mod tests {
         let listed = PammSelection::Listed(vec![PammVenue::Elfomofi]);
         for chain in [Chain::Base, Chain::Bsc, Chain::Robinhood] {
             assert_eq!(added_on(chain, &listed, None).unwrap(), [elfomofi::PROTOCOL_SYSTEM]);
+        }
+    }
+
+    #[tokio::test]
+    async fn liquidfi_is_added_on_its_chains() {
+        let listed = PammSelection::Listed(vec![PammVenue::Liquidfi]);
+        for chain in [Chain::Bsc, Chain::Base] {
+            assert_eq!(added_on(chain, &listed, None).unwrap(), [liquidfi::PROTOCOL_SYSTEM]);
         }
     }
 

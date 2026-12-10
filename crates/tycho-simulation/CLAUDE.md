@@ -94,10 +94,11 @@ for any protocol indexed by Tycho.
   complete book rather than as chain state. A feed publishes `BookSnapshot<A>` (a provider's whole
   set of `Book`s at one anchor — `ReceivedAt` for every feed here; a block-anchored feed would pick
   another `A`), and a `Book` is one book's simulate-ready component + state, plus the provider's
-  `updated_at` where it reports one: a pair for Bebop, Euclid, Native, Metric, BaiBai and ElFomoFi, a
-  market (one proxy orderbook) for Hanji, a pair and one market maker for Hashflow and Liquorice,
-  whose firm quote comes from the maker it is asked of. A provider's `*Feed` implements
-  `SnapshotFeed` directly, with a `run` that calls one of the two loops and nothing else.
+  `updated_at` where it reports one: a pair for Bebop, Euclid, Native, Metric, BaiBai, ElFomoFi
+  and LiquidFi, a market (one proxy orderbook) for Hanji, a pair and one market maker for Hashflow
+  and Liquorice, whose firm quote comes from the maker it is asked of. A provider's `*Feed`
+  implements `SnapshotFeed` directly, with a `run` that calls one of the two loops and nothing
+  else.
   `BookFeedConfig` (chain, tokens, minimum book TVL in USD) is what every
   book feed needs whatever transport it runs on, and is the first argument of every feed builder;
   `BookFeedStreams`/`BookFeedEvent` are `SnapshotFeedStreams`/`SnapshotFeedEvent` with the book
@@ -163,8 +164,9 @@ for any protocol indexed by Tycho.
   fallback router; off by default. The Native and Liquorice routers are not deployed yet. The
   fallback routers trade ERC20s only, so Native's fallback feed offers no native-token books
 - **`pamm/`**: book feeds for pAMMs — venues priced off-chain but executed directly against
-  the pool, no binding quote (Metric, BaiBai, ElFomoFi and Hanji; their states do not implement
-  `IndicativelyPriced`, and each client is held by the feed alone rather than by every state).
+  the pool, no binding quote (Metric, BaiBai, ElFomoFi, Hanji and LiquidFi; their states do not
+  implement `IndicativelyPriced`, and each client is held by the feed alone rather than by every
+  state).
   Metric polls the venue's API; BaiBai reads its v2.2 `PropVault` state over JSON-RPC (one
   steady-state batch per poll: a Multicall3 call verifying `BaibaiRouterV2` / `PropVaultFactory`
   wiring and routes plus each vault's `getPairState` and `callerSurchargePips`, beside
@@ -192,6 +194,14 @@ for any protocol indexed by Tycho.
   `market.rs` for the markets `BASE_DEPLOYMENT` pins (no API: a live test compares Hanji's market
   list with them); `hanji/mod.rs` documents which book it reads for which taker and why the
   deployment lists the markets it does.
+  LiquidFi (BSC, Base) keeps ElFomoFi's split but has no helper view: `source.rs` reads the entry
+  in two Multicall3 batches per poll (pairs, pricing contract, vault, capacities, cumulatives,
+  balances and a probe quote each way at latest; then 16 evenly spaced `quoteExactInput` sizes per
+  direction at that block with `block.number` overridden to the next) and builds the samples into
+  `pamm::ladder::Ladder`s, which `state.rs` interpolates as ElFomoFi's does. Its tests run on
+  `test_support.rs`, a fake node that answers Multicall3 batches from a model of the venue; an
+  ignored live test checks the states against the entry's own quotes. ElFomoFi and LiquidFi share
+  `pamm::ladder` and `pamm::read_guard` (read lag and block order).
   The line to `rfq/` is the counterparty: a maker who can decline a specific trade after pricing
   it makes an RFQ, a pool that fills any taker with fresh price data makes a pAMM
 - **`price_level_stream/`**: Titan pAMM price level stream — `PriceLevelStreamBuilder` turns the

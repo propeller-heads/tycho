@@ -1,0 +1,344 @@
+//! Fixtures shared by the LiquidFi tests: a pair built by hand, and a JSON-RPC node that answers
+//! Multicall3 batches from a model of the venue.
+
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use alloy::{
+    primitives::{address, Address, U256},
+    sol_types::{SolCall, SolValue},
+};
+use num_bigint::BigUint;
+use tycho_common::{
+    models::{token::Token, Chain},
+    Bytes,
+};
+
+use crate::{
+    book::BookFeedConfig,
+    pamm::{
+        ladder::Ladder,
+        protocols::liquidfi::{
+            models::{
+                aggregate3Call, balanceOfCall, getBlockNumberCall, getCurrentBlockTimestampCall,
+                getPairCumulativesCall, getPairGlobalConfigCall, getSupportedPairsCall,
+                pricingCall, quoteExactInputCall, vaultCall, LiquidfiSupportedChain, Result3,
+                TokenPair,
+            },
+            state::LiquidfiState,
+        },
+    },
+    snapshot_feed::http::test_support::{spawn_http_server, MockHttpServer},
+};
+
+pub(super) const USDT: Address = address!("55d398326f99059ff775485246999027b3197955");
+pub(super) const WBNB: Address = address!("bb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c");
+pub(super) const USDC: Address = address!("8ac76a51cc950d9822d68b83fe1ad97b32cd580d");
+pub(super) const PRICING: Address = address!("19f45175e813338fc79e972601a0cec7182bddc8");
+pub(super) const VAULT: Address = address!("8d6fcf96253cd9c828b7c5d37ebcc1e1f0d7aa5e");
+
+/// One whole token of 18 decimals.
+pub(super) const ONE: u128 = 1_000_000_000_000_000_000;
+
+pub(super) fn bytes(address: Address) -> Bytes {
+    Bytes::from(address.to_vec())
+}
+
+fn token(address: Address, symbol: &str) -> Token {
+    Token::new(&bytes(address), symbol, 18, 0, &[Some(10_000)], Chain::Bsc, 100)
+}
+
+pub(super) fn usdt() -> Token {
+    token(USDT, "USDT")
+}
+
+pub(super) fn wbnb() -> Token {
+    token(WBNB, "WBNB")
+}
+
+pub(super) fn usdc() -> Token {
+    token(USDC, "USDC")
+}
+
+pub(super) fn big(value: u128) -> BigUint {
+    BigUint::from(value)
+}
+
+/// `levels` as a ladder of `(cumulative input, cumulative output)`.
+pub(super) fn ladder(levels: &[(u128, u128)]) -> Ladder {
+    Ladder::new(
+        levels
+            .iter()
+            .map(|(input, output)| (big(*input), big(*output)))
+            .collect(),
+    )
+    .unwrap()
+}
+
+/// USDT/WBNB on BSC around 600 USDT a WBNB. USDT is the base (token0, the lower address):
+/// selling 600 USDT buys 0.99 WBNB, 1,200 more buy 1.96; selling 1 WBNB buys 600 USDT, 2 more buy
+/// 1,190 (595 each).
+pub(super) fn usdt_wbnb_state() -> LiquidfiState {
+    LiquidfiState::new(
+        LiquidfiSupportedChain::Bsc,
+        (138_000_000, 1_796_000_000),
+        (usdt(), wbnb()),
+        (
+            ladder(&[(600 * ONE, 99 * ONE / 100), (1_800 * ONE, 295 * ONE / 100)]),
+            ladder(&[(ONE, 600 * ONE), (3 * ONE, 1_790 * ONE)]),
+        ),
+    )
+}
+
+/// USDT, WBNB and USDC on BSC, with a TVL floor of `min_tvl_usd`.
+pub(super) fn bsc_book_config(min_tvl_usd: f64) -> BookFeedConfig {
+    let tokens = [usdt(), wbnb(), usdc()]
+        .into_iter()
+        .map(|token| (token.address.clone(), token))
+        .collect::<HashMap<_, _>>();
+    BookFeedConfig { chain: Chain::Bsc, tokens: Arc::new(tokens), min_tvl_usd }
+}
+
+pub(super) fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+/// One pair of a [`FakeVenue`]. Selling token0 pays `price.0 / price.1` token1 per token0, less a
+/// spread of `base_spread` ppm that grows by up to `growth` ppm, quadratically, as the input
+/// approaches the pair's capacity for the current price push. A simple price that worsens with
+/// size, for the feed's tests; not the venue's own formula, which the feed does not model.
+#[derive(Clone, Debug)]
+pub(super) struct FakePair {
+    pub token0: Address,
+    pub token1: Address,
+    pub price: (u128, u128),
+    pub max_input: [u128; 2],
+    pub cumulative: [u128; 2],
+    pub base_spread: u128,
+    pub growth: u128,
+}
+
+/// The venue a fake node answers for, which tests may change between polls.
+#[derive(Clone, Debug)]
+pub(super) struct FakeVenue {
+    pub chain_id: u64,
+    pub block: u64,
+    pub timestamp: u64,
+    pub pricing: Address,
+    pub vault: Address,
+    pub pairs: Vec<FakePair>,
+    pub balances: HashMap<Address, u128>,
+    /// Every quote reverts, as for an expired price.
+    pub stale: bool,
+}
+
+/// One `eth_call` the fake node answered: the block it named, and the block number it was told
+/// to run at, when overridden.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct FakeCall {
+    pub block: String,
+    pub number_override: Option<u64>,
+    pub calls: usize,
+}
+
+/// What a running fake node serves and has been asked.
+pub(super) struct FakeNodeHandle {
+    pub server: MockHttpServer,
+    pub venue: Arc<Mutex<FakeVenue>>,
+    pub calls: Arc<Mutex<Vec<FakeCall>>>,
+    pub chain_id_calls: Arc<Mutex<usize>>,
+}
+
+impl FakeVenue {
+    /// BSC's two pairs, USDT/WBNB at 600 and USDT/USDC at par, at the current time.
+    pub(super) fn bsc() -> Self {
+        let pair = |token1, price, max_input| FakePair {
+            token0: USDT,
+            token1,
+            price,
+            max_input,
+            cumulative: [0, 0],
+            base_spread: 200,
+            growth: 5_000,
+        };
+        FakeVenue {
+            chain_id: Chain::Bsc.id(),
+            block: 138_000_000,
+            timestamp: now_secs(),
+            pricing: PRICING,
+            vault: VAULT,
+            pairs: vec![
+                pair(WBNB, (1, 600), [5_000 * ONE, 15 * ONE / 2]),
+                pair(USDC, (1, 1), [10_000 * ONE, 10_000 * ONE]),
+            ],
+            balances: HashMap::from([(USDT, 30_000 * ONE), (WBNB, 50 * ONE), (USDC, 20_000 * ONE)]),
+            stale: false,
+        }
+    }
+
+    /// The output of selling `amount` of `from` for `to`, or `None` where the venue reverts: an
+    /// unknown pair, a stale price, an input past the pair's capacity or an output past the
+    /// vault's balance.
+    pub(super) fn quote(&self, from: Address, to: Address, amount: U256) -> Option<U256> {
+        if self.stale || amount.is_zero() {
+            return None;
+        }
+        let (pair, direction) = self.pairs.iter().find_map(|pair| {
+            if (pair.token0, pair.token1) == (from, to) {
+                Some((pair, 0))
+            } else if (pair.token1, pair.token0) == (from, to) {
+                Some((pair, 1))
+            } else {
+                None
+            }
+        })?;
+        let max = U256::from(pair.max_input[direction]);
+        let room = max.saturating_sub(U256::from(pair.cumulative[direction]));
+        if amount > room {
+            return None;
+        }
+        let (num, den) = if direction == 0 { pair.price } else { (pair.price.1, pair.price.0) };
+        let million = U256::from(1_000_000u32);
+        let used = U256::from(pair.cumulative[direction]) + amount;
+        let spread =
+            U256::from(pair.base_spread) + U256::from(pair.growth) * used * used / (max * max);
+        let gross = amount * U256::from(num) / U256::from(den);
+        let output = gross * (million - spread) / million;
+        let balance = U256::from(
+            self.balances
+                .get(&to)
+                .copied()
+                .unwrap_or_default(),
+        );
+        (output <= balance && !output.is_zero()).then_some(output)
+    }
+
+    /// The answer to one Multicall3 call at `block`, `None` for a call that reverts.
+    fn answer(&self, target: Address, data: &[u8], block: u64) -> Option<Vec<u8>> {
+        let selector: [u8; 4] = data.get(..4)?.try_into().ok()?;
+        let multicall = LiquidfiSupportedChain::Bsc.multicall();
+        let entry = LiquidfiSupportedChain::Bsc.entry();
+        match (target, selector) {
+            (t, getBlockNumberCall::SELECTOR) if t == multicall => {
+                Some(U256::from(block).abi_encode())
+            }
+            (t, getCurrentBlockTimestampCall::SELECTOR) if t == multicall => {
+                Some(U256::from(self.timestamp).abi_encode())
+            }
+            (t, getSupportedPairsCall::SELECTOR) if t == entry => {
+                let pairs: Vec<_> = self
+                    .pairs
+                    .iter()
+                    .map(|pair| TokenPair { token0: pair.token0, token1: pair.token1 })
+                    .collect();
+                Some(getSupportedPairsCall::abi_encode_returns(&pairs))
+            }
+            (t, pricingCall::SELECTOR) if t == entry => Some(self.pricing.abi_encode()),
+            (t, vaultCall::SELECTOR) if t == entry => Some(self.vault.abi_encode()),
+            (t, quoteExactInputCall::SELECTOR) if t == entry => {
+                let call = quoteExactInputCall::abi_decode(data).ok()?;
+                let output = self.quote(call.fromToken, call.toToken, call.fromAmount)?;
+                Some(output.abi_encode())
+            }
+            (t, getPairGlobalConfigCall::SELECTOR) if t == self.pricing => {
+                let pair = self.pair(
+                    getPairGlobalConfigCall::abi_decode(data)
+                        .ok()?
+                        .pairId,
+                )?;
+                Some((U256::from(pair.max_input[0]), U256::from(pair.max_input[1])).abi_encode())
+            }
+            (t, getPairCumulativesCall::SELECTOR) if t == self.pricing => {
+                let pair = self.pair(
+                    getPairCumulativesCall::abi_decode(data)
+                        .ok()?
+                        .pairId,
+                )?;
+                Some((U256::from(pair.cumulative[0]), U256::from(pair.cumulative[1])).abi_encode())
+            }
+            (token, balanceOfCall::SELECTOR) => {
+                let call = balanceOfCall::abi_decode(data).ok()?;
+                let balance = if call.account == self.vault {
+                    self.balances
+                        .get(&token)
+                        .copied()
+                        .unwrap_or_default()
+                } else {
+                    0
+                };
+                Some(U256::from(balance).abi_encode())
+            }
+            _ => None,
+        }
+    }
+
+    fn pair(&self, id: U256) -> Option<&FakePair> {
+        let index = usize::try_from(id)
+            .ok()?
+            .checked_sub(1)?;
+        self.pairs.get(index)
+    }
+
+    /// Serves `eth_chainId` and Multicall3 `eth_call`s from this venue, which the handle can
+    /// change between polls.
+    pub(super) async fn spawn(self) -> FakeNodeHandle {
+        let venue = Arc::new(Mutex::new(self));
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let chain_id_calls = Arc::new(Mutex::new(0usize));
+        let (served_venue, served_calls, served_ids) =
+            (Arc::clone(&venue), Arc::clone(&calls), Arc::clone(&chain_id_calls));
+        let server = spawn_http_server(move |request| {
+            let request: serde_json::Value = serde_json::from_str(&request.body).unwrap();
+            let id = request["id"].clone();
+            let venue = served_venue.lock().unwrap().clone();
+            let result = match request["method"].as_str() {
+                Some("eth_chainId") => {
+                    *served_ids.lock().unwrap() += 1;
+                    serde_json::json!(format!("{:#x}", venue.chain_id))
+                }
+                Some("eth_call") => {
+                    let params = &request["params"];
+                    let block = params[1]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string();
+                    let number_override = params[3]["number"]
+                        .as_str()
+                        .map(|hex| u64::from_str_radix(hex.trim_start_matches("0x"), 16).unwrap());
+                    let data = params[0]["input"]
+                        .as_str()
+                        .or_else(|| params[0]["data"].as_str())
+                        .unwrap();
+                    let data = alloy::primitives::hex::decode(data).unwrap();
+                    let batch = aggregate3Call::abi_decode(&data).unwrap();
+                    served_calls
+                        .lock()
+                        .unwrap()
+                        .push(FakeCall { block, number_override, calls: batch.calls.len() });
+                    let at = number_override.unwrap_or(venue.block);
+                    let results: Vec<Result3> = batch
+                        .calls
+                        .iter()
+                        .map(|call| match venue.answer(call.target, &call.callData, at) {
+                            Some(data) => Result3 { success: true, returnData: data.into() },
+                            None => Result3 { success: false, returnData: Default::default() },
+                        })
+                        .collect();
+                    let encoded = aggregate3Call::abi_encode_returns(&results);
+                    serde_json::json!(format!("0x{}", alloy::primitives::hex::encode(encoded)))
+                }
+                method => panic!("the fake node does not serve {method:?}"),
+            };
+            let body = serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": result });
+            Some(("200 OK", body.to_string()))
+        })
+        .await;
+        FakeNodeHandle { server, venue, calls, chain_id_calls }
+    }
+}
