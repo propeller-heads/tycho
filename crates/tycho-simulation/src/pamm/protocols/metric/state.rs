@@ -24,18 +24,19 @@ use crate::{
 const METRIC_SWAP_GAS: u64 = 235_000;
 
 /// The error of a swap on the other direction once a swap filled this one.
-const ALREADY_QUOTED: &str = "Metric pool already quoted in this route";
+const OTHER_DIRECTION_AFTER_FILL: &str =
+    "Metric depth does not describe the pool after a fill in the other direction";
 
 /// The error for a side Metric quotes no price on, or holds no depth on.
 const NO_TRADABLE_SIDE: &str =
     "Metric pool has no tradable side in this direction (no price or no depth)";
 
 /// The error for a direction an earlier fill has used up.
-const USED_UP_BY_FILL: &str = "Metric side is used up by earlier fills in this route";
+const USED_UP_BY_FILL: &str = "Metric side is used up by earlier swaps on this state";
 
 /// One Metric pool, priced from the bid and ask depth of its latest API quote. A swap walks the
-/// depth bins of its side and records its fill in the state it returns, so a later swap on the
-/// same direction continues it (see `get_amount_out`).
+/// depth bins of its side and returns the pool after it: the state records the input sold into
+/// that side, so a later swap in the same direction walks on from there (see `get_amount_out`).
 #[derive(Clone, derive_more::Debug, Serialize, Deserialize)]
 pub struct MetricState {
     pub(super) base_token: Token,
@@ -51,14 +52,12 @@ pub struct MetricState {
     pub(super) fill: Option<MetricFill>,
 }
 
-/// The merged swap earlier swaps on one direction have made so far, in atomic units.
+/// The input earlier swaps sold into one side of the pool, in atomic units.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct MetricFill {
     direction: MetricDirection,
-    /// The input of the merged swap so far.
+    /// The input of every earlier swap in `direction`, summed.
     amount_in: BigUint,
-    /// The output the merged swap has paid so far.
-    amount_out: BigUint,
 }
 
 impl MetricState {
@@ -122,7 +121,9 @@ impl MetricState {
     ) -> Result<Option<&MetricFill>, SimulationError> {
         match &self.fill {
             Some(fill) if fill.direction == direction => Ok(Some(fill)),
-            Some(_) => Err(SimulationError::InvalidInput(ALREADY_QUOTED.to_string(), None)),
+            Some(_) => {
+                Err(SimulationError::InvalidInput(OTHER_DIRECTION_AFTER_FILL.to_string(), None))
+            }
             None => Ok(None),
         }
     }
@@ -133,6 +134,17 @@ impl MetricState {
             MetricDirection::ZeroForOne => self.bid_ask.total_token1_available()?,
             MetricDirection::OneForZero => self.bid_ask.total_token0_available()?,
         })
+    }
+
+    /// The output the walk pays for the input `fill` sold into its side: what the pool has paid
+    /// out of that side so far.
+    fn filled_output(&self, fill: &MetricFill) -> Result<BigUint, SimulationError> {
+        let Some(side) = self.tradable_side(fill.direction)? else {
+            return Err(SimulationError::InvalidInput(NO_TRADABLE_SIDE.into(), None));
+        };
+        Ok(side
+            .quote(&fill.amount_in, self.max_output(fill.direction)?)?
+            .amount_out)
     }
 
     /// The price of the next unit after the fill, in token1 per token0: the average price of the
@@ -319,9 +331,14 @@ impl ProtocolSim for MetricState {
     }
 
     /// The output of `amount_in` walking the depth of its side, with the fill recorded in the
-    /// returned state. On a state that already holds a fill in this direction, the swap continues
-    /// it: the walk prices the merged input, the swap pays what that adds to the output earlier
-    /// swaps were paid, and costs no gas. A swap in the other direction is refused.
+    /// returned state, which is the pool after the swap. Every swap costs the gas of one swap.
+    ///
+    /// On a state that already holds a fill in this direction, the swap pays
+    /// `walk(previous + amount_in) - walk(previous)`. That is how the pool prices a further swap
+    /// on the same side: on Base WETH/USDC (`0x600668566fc5E9d471A1A235937221e39aC0ed04`, block
+    /// 48957697) two halves of a 0.1, 1 or 5 WETH sale pay what the whole sale pays, to one raw
+    /// unit. A swap in the other direction is refused: the pool trades it at prices its inventory
+    /// has moved, by a rule the depth does not carry.
     fn get_amount_out(
         &self,
         amount_in: BigUint,
@@ -350,30 +367,24 @@ impl ProtocolSim for MetricState {
         // so the cap it reports when the depth is exhausted is exact (no f64 round-trip); see
         // `depth_output_for_input` for the intra-bin rounding.
         let quote = side.quote(&merged_in, max_output)?;
-        let taken_out = previous.map_or(BigUint::ZERO, |fill| fill.amount_out.clone());
-        let gas = match previous {
-            Some(_) => BigUint::ZERO,
-            None => BigUint::from(METRIC_SWAP_GAS),
+        let paid_before = match previous {
+            Some(fill) => self.filled_output(fill)?,
+            None => BigUint::ZERO,
         };
-        // The walk's output does not always grow with its input (its rounding inside a bin can
-        // take a raw unit off), so the fill keeps the larger output: no later swap is paid again
-        // for output an earlier one was paid.
         let new_state = Self {
             fill: Some(MetricFill {
                 direction,
                 // A partly filled swap records the merged input it was given, not the input the
                 // walk took. The direction is used up then, so the unused input is never read.
                 amount_in: merged_in,
-                amount_out: quote
-                    .amount_out
-                    .clone()
-                    .max(taken_out.clone()),
             }),
             ..self.clone()
         };
+        // The walk's output does not always grow with its input (its rounding inside a bin can
+        // take a raw unit off), so a swap that would pay less than nothing pays nothing.
         let result = GetAmountOutResult {
-            amount: saturating_sub(&quote.amount_out, &taken_out),
-            gas,
+            amount: saturating_sub(&quote.amount_out, &paid_before),
+            gas: BigUint::from(METRIC_SWAP_GAS),
             new_state: Box::new(new_state),
         };
         if quote.exhausted {
@@ -381,7 +392,7 @@ impl ProtocolSim for MetricState {
                 format!(
                     "Metric pool depth exhausted. Input {amount_in} cannot be fully filled; \
                      tradable depth caps output at {}",
-                    saturating_sub(&quote.output_cap, &taken_out)
+                    saturating_sub(&quote.output_cap, &paid_before)
                 ),
                 Some(result),
             ));
@@ -400,7 +411,7 @@ impl ProtocolSim for MetricState {
         Ok(match fill {
             Some(fill) => (
                 saturating_sub(&sell_limit, &fill.amount_in),
-                saturating_sub(&buy_limit, &fill.amount_out),
+                saturating_sub(&buy_limit, &self.filled_output(fill)?),
             ),
             None => (sell_limit, buy_limit),
         })
@@ -1357,7 +1368,7 @@ mod tests {
         else {
             panic!("the other direction is refused after a fill");
         };
-        assert_eq!(message, "Metric pool already quoted in this route");
+        assert_eq!(message, OTHER_DIRECTION_AFTER_FILL);
         assert!(matches!(
             after.get_limits(usdc().address, weth().address),
             Err(SimulationError::InvalidInput(_, None))
@@ -1410,7 +1421,7 @@ mod tests {
         assert_eq!(whole.amount, BigUint::from(1_000_000_000_000_000_000u128));
         assert_eq!(first.amount, BigUint::from(500_000_000_000_000_000u128));
         assert_eq!(&first.amount + &second.amount, whole.amount);
-        assert_eq!(second.gas, BigUint::ZERO);
+        assert_eq!(second.gas, BigUint::from(METRIC_SWAP_GAS));
     }
 
     #[test]
@@ -1438,7 +1449,7 @@ mod tests {
         assert_eq!(first.amount, BigUint::from(1_500_000_000u64));
         assert_eq!(&first.amount + &second.amount, whole.amount);
         assert_eq!(first.gas, BigUint::from(METRIC_SWAP_GAS));
-        assert_eq!(second.gas, BigUint::ZERO);
+        assert_eq!(second.gas, BigUint::from(METRIC_SWAP_GAS));
     }
 
     /// On a flat bin a continuation is priced at the quoted price, and pays the merged flat quote
@@ -1605,7 +1616,7 @@ mod tests {
         else {
             panic!("the other direction has no spot price after a fill");
         };
-        assert_eq!(message, "Metric pool already quoted in this route");
+        assert_eq!(message, OTHER_DIRECTION_AFTER_FILL);
         // The fill took the whole depth, which is below the inventory.
         let Err(SimulationError::InvalidInput(message, None)) = price(&all) else {
             panic!("a used-up side has no spot price");
@@ -1654,7 +1665,6 @@ mod tests {
         state.fill = Some(MetricFill {
             direction: MetricDirection::ZeroForOne,
             amount_in: big("1000000000000000000"),
-            amount_out: big("3000000000"),
         });
 
         let Err(SimulationError::InvalidInput(message, None)) = state.spot_price(&weth(), &usdc())
@@ -1763,9 +1773,8 @@ mod tests {
 
     /// A bid bin of 1 WETH for 3000 USDC closing at 1800 is far steeper than Metric's bins: its
     /// price would run from 9000 down to 1800, and the walk pays less for 0.3 WETH than for 0.25. A
-    /// continuation into that dip pays nothing and the fill keeps the larger output, so no output
-    /// is paid twice. Legs that end in the dip pay more than one merged swap of their total; a leg
-    /// that leaves the dip brings the total back to the merged swap.
+    /// swap into that dip pays nothing, and the next one pays from the walk at the dip, so legs
+    /// through it pay more than one swap of their total by the dip's depth (see #1969).
     #[test]
     fn continuation_the_depth_pays_less_for_pays_nothing() {
         let mut state = state();
@@ -1783,8 +1792,7 @@ mod tests {
 
         assert!(merged_in_the_dip.amount < first.amount);
         assert_eq!(second.amount, BigUint::ZERO);
-        assert_eq!(second.gas, BigUint::ZERO);
-        assert_eq!(first.amount + second.amount + third.amount, merged.amount);
+        assert_eq!(&third.amount + &merged_in_the_dip.amount, merged.amount);
     }
 
     /// After a fill inside a curved ask bin, the input the limits leave buys exactly the output
@@ -1820,7 +1828,7 @@ mod tests {
     }
 
     /// Two swaps of one live snapshot, sold one after the other, pay what one swap of their total
-    /// pays, and the second one costs no gas.
+    /// pays, and each costs the gas of one swap.
     #[tokio::test]
     #[ignore = "hits Metric's public API; requires METRIC_API_KEY"]
     async fn live_metric_api_continuation_sums_to_one_swap() {
@@ -1846,6 +1854,6 @@ mod tests {
             .unwrap();
 
         assert_eq!(&first.amount + &second.amount, one.amount);
-        assert_eq!(second.gas, BigUint::ZERO);
+        assert_eq!(second.gas, BigUint::from(METRIC_SWAP_GAS));
     }
 }

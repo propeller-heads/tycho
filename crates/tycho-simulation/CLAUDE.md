@@ -162,7 +162,8 @@ for any protocol indexed by Tycho.
   fake node) and `testdata/` (the recordings and `record_fixture.py`, which makes them).
   The line to `rfq/` is the counterparty: a maker who can decline a specific trade after pricing
   it makes an RFQ, a pool that fills any taker with fresh price data makes a pAMM.
-  `MetricState` records each swap's fill, as `PriceLevelStreamState` does (see
+  `MetricState` returns the pool after each swap: it records the input sold into a side, so a
+  later swap that way walks on from there at full gas, and the other direction is refused (see
   `MetricState::get_amount_out`).
 - **`price_level_stream/`**: Titan pAMM price level stream — `PriceLevelStreamBuilder` turns the
   Titan WebSocket's price level messages directly into `Update`s (no indexer feed
