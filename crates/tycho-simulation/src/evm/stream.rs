@@ -1103,6 +1103,25 @@ mod tests {
         rx
     }
 
+    #[test]
+    fn test_mandatory_filter_drops_dynamic_fee_uniswap_v4_pools() {
+        use tycho_common::models::protocol::{ProtocolComponent, ProtocolComponentState};
+
+        let pool_with_fee = |fee: Vec<u8>| ComponentWithState {
+            state: ProtocolComponentState::new("pool", HashMap::new(), HashMap::new()),
+            component: ProtocolComponent {
+                static_attributes: HashMap::from([("key_lp_fee".to_string(), Bytes::from(fee))]),
+                ..Default::default()
+            },
+            component_tvl: None,
+            entrypoints: Vec::new(),
+        };
+        let filter = mandatory_filter_fn("uniswap_v4").expect("uniswap_v4 has a mandatory filter");
+
+        assert!(!filter(&pool_with_fee(vec![0x00, 0x80, 0x00, 0x00])));
+        assert!(filter(&pool_with_fee(vec![0x0b, 0xb8])));
+    }
+
     #[tokio::test]
     async fn test_filtered_feed_message_stream_skips_round_without_block() {
         let feed = feed_of(vec![
