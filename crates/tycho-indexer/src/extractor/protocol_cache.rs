@@ -692,11 +692,44 @@ mod tests {
             .add_instance_components(InstanceId(2), [component_of("a", "vm:curve")])
             .await
             .unwrap();
-        cache
-            .add_instance_components(InstanceId(1), [component_of("b", "uniswap_v4")])
-            .await
-            .unwrap();
 
+        assert!(cache.components.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_add_instance_components_fails_for_a_protocol_without_an_instance() {
+        let cache = ProtocolMemoryCache::new(
+            Chain::Ethereum,
+            Duration::seconds(60),
+            Arc::new(MockGateway::new()),
+            HashMap::from([("vm:curve".to_string(), InstanceId(1))]),
+        );
+
+        let res = cache
+            .add_instance_components(
+                InstanceId(1),
+                [component_of("a", "vm:curve"), component_of("b", "uniswap_v4")],
+            )
+            .await;
+
+        assert!(matches!(res, Err(StorageError::Unexpected(_))), "{res:?}");
+        assert!(cache.components.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_add_instance_components_fails_with_an_empty_map() {
+        let cache = ProtocolMemoryCache::new(
+            Chain::Ethereum,
+            Duration::seconds(60),
+            Arc::new(MockGateway::new()),
+            HashMap::new(),
+        );
+
+        let res = cache
+            .add_instance_components(InstanceId(1), [component_of("a", "vm:curve")])
+            .await;
+
+        assert!(matches!(res, Err(StorageError::Unexpected(_))), "{res:?}");
         assert!(cache.components.read().await.is_empty());
     }
 
