@@ -19,8 +19,9 @@
     "twocrypto_custom_view": "",
     "twocrypto_custom_math": "",
     "twocrypto_custom_implementation_ids": [],
-    "tricrypto_no_native_eth_implementation_ids": [
-      "1"
+    "tricrypto_native_eth_blueprints": [
+      "27c9fea200ba19fd75dd6c5714aa280f9d8089c2",
+      "a274c88e09fdf1798a7517096557e6c1bea1f65a"
     ],
     "dci_enabled": false
   },

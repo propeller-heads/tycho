@@ -312,6 +312,12 @@ pub fn map_protocol_changes(
     //  sort them at the very end.
     let mut transaction_changes: HashMap<_, TransactionChanges> = HashMap::new();
 
+    // Every entrypoint below must have a matching condition in `dci::requires_dci`. On a chain
+    // without DCI (`dci_enabled=false`), `map_components` drops the components `requires_dci`
+    // flags, so a pool given an entrypoint it does not cover is emitted there and simulates against
+    // contracts nobody indexes. Add a new entrypoint kind to `requires_dci` and to its
+    // `every_entrypoint_kind_needs_dci` test in the same change.
+
     for trx in block.transactions() {
         let tx = Transaction {
             to: trx.to.clone(),
@@ -741,7 +747,12 @@ pub fn map_protocol_changes(
         }
     }
 
-    let block_storage_changes = get_block_storage_changes(&block);
+    // Every storage write of the block, which only DCI reads. Without DCI nothing consumes them.
+    let block_storage_changes = if curve_param.protocol_params.dci_enabled {
+        get_block_storage_changes(&block)
+    } else {
+        vec![]
+    };
 
     // Process all `transaction_changes` for final output in the `BlockChanges`,
     //  sorted by transaction index (the key).

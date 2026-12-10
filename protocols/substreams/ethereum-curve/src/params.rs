@@ -11,12 +11,8 @@ use tycho_substreams::prelude::*;
 
 pub type Address = [u8; 20];
 
-pub fn deserialize_address<'de, D>(deserializer: D) -> Result<Address, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let s: String = Deserialize::deserialize(deserializer)?;
-    let trimmed = s.trim();
+fn parse_address(value: &str) -> Result<Address, String> {
+    let trimmed = value.trim();
 
     if trimmed.is_empty() || trimmed == "0x" {
         return Ok(ZERO_ADDRESS);
@@ -26,10 +22,27 @@ where
         .strip_prefix("0x")
         .unwrap_or(trimmed);
 
-    let bytes = <[u8; 20]>::from_hex(hex_str)
-        .map_err(|e| de::Error::custom(format!("invalid address hex: {}", e)))?;
+    <[u8; 20]>::from_hex(hex_str).map_err(|e| format!("invalid address hex: {}", e))
+}
 
-    Ok(bytes)
+pub fn deserialize_address<'de, D>(deserializer: D) -> Result<Address, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let s: String = Deserialize::deserialize(deserializer)?;
+    parse_address(&s).map_err(de::Error::custom)
+}
+
+pub fn deserialize_address_list<'de, D>(deserializer: D) -> Result<Vec<Address>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let values: Vec<String> = Deserialize::deserialize(deserializer)?;
+    let mut addresses = Vec::with_capacity(values.len());
+    for value in values {
+        addresses.push(parse_address(&value).map_err(de::Error::custom)?);
+    }
+    Ok(addresses)
 }
 
 #[derive(Debug, Deserialize)]
@@ -126,10 +139,12 @@ pub struct ProtocolParams {
     #[serde(default)]
     pub twocrypto_custom_implementation_ids: Vec<String>,
 
-    /// Tricrypto factory implementation ids whose pools have no native-ETH `exchange` overload.
-    /// Their pools keep WETH as a token instead of ETH.
-    #[serde(default)]
-    pub tricrypto_no_native_eth_implementation_ids: Vec<String>,
+    /// Tricrypto blueprints whose pools have the native-ETH `exchange(..., use_eth)` overload.
+    /// Their pools list WETH as ETH. Pools from any other blueprint keep WETH, which every
+    /// Tricrypto pool trades through its four-argument `exchange`, so a missing blueprint only
+    /// costs the native-ETH route.
+    #[serde(default, deserialize_with = "deserialize_address_list")]
+    pub tricrypto_native_eth_blueprints: Vec<Address>,
 
     /// Whether the chain's extractor runs Dynamic Contract Indexing. When false, pools that need
     /// it (see `dci::requires_dci`) are not emitted.
@@ -253,7 +268,71 @@ pub fn parse_curve_params(params: &str) -> Result<CurveParams, anyhow::Error> {
     Ok(curve)
 }
 
+/// Params with every address zero, no implementation lists and `dci_enabled` set, for tests to
+/// override with `ProtocolParams { field: value, ..test_params() }`.
+#[cfg(test)]
+pub(crate) fn test_params() -> ProtocolParams {
+    ProtocolParams {
+        meta_registry: ZERO_ADDRESS,
+        crypto_pool_factory: ZERO_ADDRESS,
+        meta_pool_factory: ZERO_ADDRESS,
+        crypto_swap_ng_factory: ZERO_ADDRESS,
+        tricrypto_factory: ZERO_ADDRESS,
+        twocrypto_factory: ZERO_ADDRESS,
+        stableswap_factory: ZERO_ADDRESS,
+        core_stableswap_factory: ZERO_ADDRESS,
+        weth: ZERO_ADDRESS,
+        steth: ZERO_ADDRESS,
+        rusdy: ZERO_ADDRESS,
+        rusdy_blocklist: ZERO_ADDRESS,
+        old_susd: ZERO_ADDRESS,
+        new_susd: ZERO_ADDRESS,
+        tricrypto_2_lp: ZERO_ADDRESS,
+        tricrypto_2_math: ZERO_ADDRESS,
+        twocrypto_custom_view: ZERO_ADDRESS,
+        twocrypto_custom_math: ZERO_ADDRESS,
+        twocrypto_custom_implementation_ids: vec![],
+        tricrypto_native_eth_blueprints: vec![],
+        dci_enabled: true,
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    #[test]
+    fn test_deserialize_address_list() {
+        use super::*;
+
+        #[derive(Deserialize, Debug)]
+        struct Test {
+            #[serde(default, deserialize_with = "deserialize_address_list")]
+            addrs: Vec<Address>,
+        }
+
+        let t: Test = serde_qs::from_str(
+            "addrs[]=0x27c9fea200ba19fd75dd6c5714aa280f9d8089c2\
+             &addrs[]=a274c88e09fdf1798a7517096557e6c1bea1f65a",
+        )
+        .unwrap();
+        assert_eq!(
+            t.addrs,
+            vec![
+                <[u8; 20]>::from_hex("27c9fea200ba19fd75dd6c5714aa280f9d8089c2").unwrap(),
+                <[u8; 20]>::from_hex("a274c88e09fdf1798a7517096557e6c1bea1f65a").unwrap(),
+            ]
+        );
+
+        let t: Test = serde_qs::from_str("").unwrap();
+        assert!(t.addrs.is_empty());
+
+        let err = serde_qs::from_str::<Test>("addrs[]=0x1234zz").unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("invalid address hex"),
+            "unexpected error: {err}"
+        );
+    }
+
     #[test]
     fn test_deserialize_address_empty_and_zero() {
         use super::*;
@@ -287,68 +366,15 @@ mod tests {
     }
 
     #[test]
-    fn test_contracts_to_index_filters_zero_address() {
-        use super::*;
-
-        let params = ProtocolParams {
-            meta_registry: ZERO_ADDRESS,
-            crypto_pool_factory: [1u8; 20],
-            meta_pool_factory: ZERO_ADDRESS,
-            crypto_swap_ng_factory: [2u8; 20],
-            tricrypto_factory: ZERO_ADDRESS,
-            twocrypto_factory: ZERO_ADDRESS,
-            stableswap_factory: ZERO_ADDRESS,
-            core_stableswap_factory: [3u8; 20],
-            weth: ZERO_ADDRESS,
-            steth: ZERO_ADDRESS,
-            rusdy: ZERO_ADDRESS,
-            rusdy_blocklist: ZERO_ADDRESS,
-            old_susd: ZERO_ADDRESS,
-            new_susd: ZERO_ADDRESS,
-            tricrypto_2_lp: ZERO_ADDRESS,
-            tricrypto_2_math: ZERO_ADDRESS,
-            twocrypto_custom_view: ZERO_ADDRESS,
-            twocrypto_custom_math: ZERO_ADDRESS,
-            twocrypto_custom_implementation_ids: vec![],
-            tricrypto_no_native_eth_implementation_ids: vec![],
-            dci_enabled: true,
-        };
-
-        let curve = CurveParams { protocol_params: params, pool_params: None };
-
-        let contracts = curve.contracts_to_index();
-        assert_eq!(contracts.len(), 3);
-        assert!(contracts
-            .iter()
-            .all(|a| *a != ZERO_ADDRESS));
-    }
-
-    #[test]
     fn test_contracts_to_index_lists_every_factory_read_through_a_call_directive() {
         use super::*;
 
         let params = ProtocolParams {
-            meta_registry: ZERO_ADDRESS,
-            crypto_pool_factory: ZERO_ADDRESS,
-            meta_pool_factory: ZERO_ADDRESS,
             crypto_swap_ng_factory: [1u8; 20],
             tricrypto_factory: [2u8; 20],
             twocrypto_factory: [3u8; 20],
-            stableswap_factory: ZERO_ADDRESS,
             core_stableswap_factory: [4u8; 20],
-            weth: ZERO_ADDRESS,
-            steth: ZERO_ADDRESS,
-            rusdy: ZERO_ADDRESS,
-            rusdy_blocklist: ZERO_ADDRESS,
-            old_susd: ZERO_ADDRESS,
-            new_susd: ZERO_ADDRESS,
-            tricrypto_2_lp: ZERO_ADDRESS,
-            tricrypto_2_math: ZERO_ADDRESS,
-            twocrypto_custom_view: ZERO_ADDRESS,
-            twocrypto_custom_math: ZERO_ADDRESS,
-            twocrypto_custom_implementation_ids: vec![],
-            tricrypto_no_native_eth_implementation_ids: vec![],
-            dci_enabled: true,
+            ..test_params()
         };
 
         let curve = CurveParams { protocol_params: params, pool_params: None };
@@ -430,7 +456,7 @@ mod tests {
             .is_empty());
         assert!(parsed
             .protocol_params
-            .tricrypto_no_native_eth_implementation_ids
+            .tricrypto_native_eth_blueprints
             .is_empty());
     }
 }
