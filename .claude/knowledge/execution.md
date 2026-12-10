@@ -151,12 +151,12 @@ Why: Live values at a fork block are not stable fixtures, and a block without fr
 Spot: Fork tests depending on a maker's live balance/allowance; fork blocks chosen without regard to venue state updates.
 Applies: solidity-test, rust-test · look first at lines matching `fork|block|deal|prank|balance|approve|vm\.`
 
-### router-test-setup-addresses
-A change to TychoRouterTestSetup's deployment sequence re-derives the deterministic test executor addresses, regenerates calldata.txt, and re-runs at least one pre-existing router suite; sibling PRs that each append an executor are flagged because they predict the same address.
-Why: Test executors deploy at nonce-derived addresses, so an appended deployment shifts everything after it and two PRs collide on merge.
-Spot: Changes to TychoRouterTestSetup.sol or test_executor_addresses.json; PRs adding an executor while another open PR does too.
+### test-executor-keyed-by-protocol-system
+A new or renamed executor gets `contracts/test/deployments/<Name>.sol`, keyed by its protocol system, and a pin in `test_executor_addresses.json` equal to `executorAddress("<protocol system>")`; router tests inherit `<Name>Deployment` and never deploy an executor at a hand-picked address.
+Why: A test executor's address depends only on its protocol system, so a pin keyed by the wrong system, or an executor placed by hand, silently diverges from the address the Rust-encoded calldata names.
+Spot: `deployCodeTo` or `new` of an executor inside a router test; addresses derived from an arbitrary string; a new encoder without a deployment file or a pin.
 Applies: solidity-test, config
-Checked by: pr-script `router-test-setup-addresses`; pr-script `sibling-router-setup-prs`
+Checked by: forge test `ExecutorAddressesTest`
 
 ### encode-without-runtime
 Source: `crates/tycho-execution/CLAUDE.md` § Rust Encoding Pipeline › Strategy encoders; `crates/tycho-execution/CLAUDE.md` § Rust Encoding Pipeline › Angstrom attestations

@@ -170,12 +170,21 @@ simple: they just call the protocol. All balance tracking, output verification, 
 Dispatcher/TransferManager.
 
 Supported: UniswapV2, UniswapV3, UniswapV4, PancakeswapInfinity, BalancerV2, BalancerV3, Curve, Ekubo, EkuboV3,
-Slipstreams, MaverickV2, AerodromeV1, LiquidityParty, BopAMM, FermiSwap, LunarBase, BaiBai, RingSwapV2, Sky,
-Bebop (RFQ), Hashflow (RFQ), Liquorice (RFQ), Euclid (RFQ), Metric (RFQ), FluidV1, Rocketpool, ERC4626, Etherfi,
-NativeWrap (ETH↔WETH and other native wrappers), PropAMM (a single generic executor shared by all pAMMs implementing
-the standard `IPropAMM` interface; the pAMM address travels in the swap data), Fallback (runs one leg through
-`TychoFallbackRouter` -- see "Protocol fallback"), and TychoSubsidizing (runs one hop through an inner executor and
-pays a signed subsidy -- see "Subsidies").
+Slipstreams, MaverickV2, AerodromeV1, LiquidityParty, BopAMM, DollarStore, FermiSwap, LunarBase, BaiBai, ElFomoFi,
+Hanji, RingSwapV2, Sky, Bebop (RFQ), Hashflow (RFQ), Liquorice (RFQ), Euclid (RFQ), Metric (RFQ), Kipseli (pAMM, signed
+quotes), FluidV1, Rocketpool, ERC4626, Etherfi, NativeWrap (ETH↔WETH and other native wrappers), PropAMM (a single
+generic executor shared by all pAMMs implementing the standard `IPropAMM` interface; the pAMM address travels in the
+swap data), Fallback (runs one leg through `TychoFallbackRouter` -- see "Protocol fallback"), and TychoSubsidizing
+(runs one hop through an inner executor and pays a signed subsidy -- see "Subsidies").
+
+Hanji's orderbook fills whole shares and pulls only what it fills, and `HanjiExecutor` runs by delegatecall, so the
+input it does not spend stays at TychoRouter and is lost to the user: less than one share of a sell's input, and less
+than two shares' cost at the fill's average price of a buy's (`_MAX_UNSPENT_SHARES`). A fill short of that reverts
+`HanjiExecutor__PartialFill`.
+
+DollarStore also leaves input at TychoRouter: the store trades whole 6-decimal units and pulls only
+those, so up to one unit less one wei of an input with more than 6 decimals (below 10^12 wei of
+USDS) stays at the router.
 
 ### Protocol fallback (`fallback/TychoFallbackRouter.sol`, `fallback/*FallbackRouter.sol`, `executors/*FallbackExecutor.sol`)
 
@@ -205,6 +214,8 @@ Each concrete router has its own executor, and each executor holds one router ad
 | `HashflowFallbackRouter` | `HashflowFallbackExecutor` | none: runs first | `[tokenIn: 20][tokenOut: 20][quote: 345][fallback]` |
 | `NativeFallbackRouter` | `NativeFallbackExecutor` | none: runs first | `[tokenIn: 20][tokenOut: 20][nativeDataLength: 4][nativeData][fallback]` |
 | `LiquoriceFallbackRouter` | `LiquoriceFallbackExecutor` | none: runs first | `[tokenIn: 20][tokenOut: 20][calldataLength: 4][settlement calldata][fallback]` |
+| `BaibaiFallbackRouter` | `BaibaiFallbackExecutor` | `quoteFor` with the router as taker | `[tokenIn: 20][tokenOut: 20][fallback]` |
+| `ElfomofiFallbackRouter` | `ElfomofiFallbackExecutor` | ElFomoFi router's `getAmountOut` | `[tokenIn: 20][tokenOut: 20][fallback]` |
 
 A router whose `_runsPrimaryFirst()` is true has its price signed off-chain: the primary runs first, neither side is
 quoted, and the fallback runs only when the primary fails.
@@ -247,6 +258,25 @@ as a solver. `swap` checks the `settle`/`settleSingle` selector before anything 
 settlement pulls the signed amount, so the rest of `amountIn` goes back to the caller, as for Bebop. An `amountIn` below
 the signed amount makes the pull revert, and the fallback fills the whole leg.
 
+`BaibaiFallbackRouter` runs one BaiBai entrypoint, an immutable together with the `quoteToken` it reads from it at
+construction. Every BaiBai pair trades a base token against that quote token, so the swap's tokens name the pair and
+the swap data carries no primary. The quote is a low-level `staticcall` to `quoteFor(base, tokenIn, amountIn, router)`:
+BaiBai charges each taker its own fee, and the router is the taker, so BaiBai must set the router's fee (whitelist it)
+for its quotes to match the direct executor's. A revert, fewer than two words returned, or tokens that are not a base
+and the quote token quote zero. The router approves the entrypoint for `amountIn`, calls `swapExactAmountIn` with a
+zero minimum and the receiver as recipient, and revokes the approval. Input the entrypoint does not pull goes back
+to the caller, as for Bebop.
+
+`ElfomofiFallbackRouter` runs ElFomoFi's router, an immutable. The swap's tokens name the pair, so the swap data
+carries no primary. The quote is a low-level `staticcall` to the router's `getAmountOut`, which prices the swap as
+`swapWithContractBalance` fills it, for any caller and to the wei on a Base fork. A stale book quotes zero, and an
+input past the book's end quotes the book's last output, so the fallback wins whenever it pays more. A revert, or
+fewer than 32 bytes returned, quotes zero. The router transfers `amountIn` to ElFomoFi's router and calls
+`swapWithContractBalance` with a one-unit minimum (`ELFOMOFI_MIN_AMOUNT_OUT`, shared with `ElfomofiExecutor`) and the
+partner id (`ELFOMOFI_PARTNER_ID`, which covers every Tycho caller). The venue swaps its whole balance of the input, so
+nothing is returned to the caller. The quote warms the venue's pricing state for the fill, so it adds about half an
+ElFomoFi swap's gas (`ELFOMOFI_QUOTE_GAS_PERCENT`) on top of `FALLBACK_ROUTER_OVERHEAD_GAS` and the fallback quote.
+
 The sections below describe `PropAMMFallbackRouter`; "pAMM" is the primary there.
 
 A natively indexed `IPropAMM` venue uses the same pAMM lane: tycho-simulation publishes its
@@ -274,9 +304,8 @@ quoter there is the cheaper option. The pAMM quote is a low-level call whose ret
 is at least 32 bytes; the fallback quote runs in the self-only external `quoteFallback` under try/catch. A fallback
 quote that reverts, returns nothing decodable or gets malformed protocol data counts as zero, and equal quotes keep
 the pAMM. A pAMM that quotes zero skips the fallback quote and its own swap, so the fallback runs straight away. The
-fallback quote costs gas on every other leg, including the ones the pAMM fills: about 107k for a Uniswap V4
-simulation, about 44k for Fluid, about 39k for Curve, about 31k for Uniswap V3, about 11k for Uniswap V2 (router
-call, cold state, mainnet fork).
+fallback quote costs gas on every other leg, including the ones the pAMM fills; `fallback_quote_gas` in
+`gas_estimator.rs` gives the measured cost and the budget per protocol.
 
 `FallbackSwap(primary, tokenIn, tokenOut, amountIn, protocol, reason)` is emitted when the fallback runs. `reason` is
 `FallbackQuotedHigher` (the fallback quote beat the pAMM quote, a pAMM that cannot quote included) or
@@ -303,6 +332,7 @@ bare address, so no length prefix is needed to find where the fallback starts. T
 | 3 | Curve | `[pool: 20][poolType: 1][i: 1][j: 1]` |
 | 4 | Fluid V1 | `[dex: 20][zero2one: 1]` |
 | 5 | Aerodrome V1 | `[pool: 20]` |
+| 6 | Slipstreams | `[pool: 20]` |
 
 `feeBps` above 30 reverts `TychoFallbackRouter__InvalidUniswapV2Fee`. The fee is per-call here so that one
 protocol byte serves fee-divergent V2 forks; `UniswapV2Executor` takes the same number as a deploy-time immutable and needs one
@@ -313,6 +343,11 @@ one that is today.
 
 Aerodrome V1 is Solidly-style: the pool prices the trade itself through `getAmountOut`, fee and stable curve included,
 so it cannot share byte 0's constant-fee V2 formula and has its own byte.
+
+Slipstreams swaps like Uniswap V3 but always quotes by simulation. Eden's static quoter decodes `slot0()` as Uniswap
+V3's seven words, and Aerodrome Slipstreams, Velodrome Slipstreams and AERO CL pools return six, so byte 1 cannot quote
+them on a chain with a static quoter. `SLIPSTREAMS_FALLBACK_FORKS` maps those three forks to byte 6. Ethereum, Base,
+Arbitrum, Robinhood and Elysium list it.
 
 Byte 1 (Uniswap V3) serves every V3-style fork, not just canonical Uniswap V3. A V3 pool pulls its input through a
 callback whose name it picks itself, and forks rename it (`pancakeV3SwapCallback`, `algebraSwapCallback`). The router
@@ -342,25 +377,24 @@ Constraints:
   on execution); a zero quoter quotes Uniswap V3 by simulation. Every other protocol is addressed per swap, so no chain
   needs a variant of the contract -- a protocol a chain needs is a new byte in the shared enum.
 - `scripts/deploy-fallback-router.js` deploys the router `FALLBACK_ROUTER` names (`propamm`, the default, `metric`,
-  `bebop`, `hashflow`, `native` or `liquorice`) through the CREATE2 factory, reading `poolManager` and
+  `bebop`, `hashflow`, `native`, `liquorice`, `baibai` or `elfomofi`) through the CREATE2 factory, reading `poolManager` and
   `fluidLiquidity` from the chain's `uniswap_v4` and `fluid_v1` entries in `config/executor_deployments.json` and the static quoter from the script's own
   `STATIC_QUOTERS` map (Eden Network's deployments), zeroing whichever is missing. Bebop adds the `rfq:bebop` settlement and router; Hashflow adds
   the `rfq:hashflow` router; Native adds the `rfq:native` router; Liquorice adds the `rfq:liquorice` settlement
-  and balance manager.
+  and balance manager; BaiBai adds the `pamm:baibai` entrypoint; ElFomoFi adds the `pamm:elfomofi` router.
 - The executor then goes through `deploy-executors.js` like any executor: add an entry with the printed router address
-  to `executor_deployments.json` and list it under the chain (`fallback` for `PropAMMFallbackExecutor`,
+  under the chain in `executor_deployments.json`, keyed by its protocol name (`fallback` for `PropAMMFallbackExecutor`,
   `fallback:rfq:metric` for `MetricFallbackExecutor`, `fallback:rfq:bebop` for `BebopFallbackExecutor`,
   `fallback:rfq:hashflow` for `HashflowFallbackExecutor`, `fallback:rfq:native` for `NativeFallbackExecutor`,
-  `fallback:rfq:liquorice` for `LiquoriceFallbackExecutor`). An entry holds the zero address until its router is
+  `fallback:rfq:liquorice` for `LiquoriceFallbackExecutor`, `fallback:pamm:baibai` for `BaibaiFallbackExecutor`,
+  `fallback:pamm:elfomofi` for `ElfomofiFallbackExecutor`). An entry holds the zero address until its router is
   deployed; the executor constructor rejects it. A Bebop, Hashflow, Native or Liquorice router also needs its
   address as `fallback_router` under its protocol in `protocol_specific_addresses.json`; the Native entry also needs
   `router_v6`, and the Liquorice entry `settlement_address` and `balance_manager_address`. Liquorice must allow a
   deployed `LiquoriceFallbackRouter` as a solver before it can settle.
-- The pAMM router and executor are deployed on Ethereum (router `0xA4bC389e87011fED8e902166bF421A29Fa6ef633`,
-  executor `0x355d1D7bd40330c235e1132de8D2314b956584c9`) and Base (router
-  `0xd38142E88f3d1011D8258737f257c709Dd0e2204`, executor `0x08f22285d13533d68aA8bE5949536322DB3538De`). They were
-  built before the base-router split, so their verified sources are named `TychoFallbackRouter` and
-  `FallbackExecutor`. A redeploy from `executor_deployments.json` builds `PropAMMFallbackExecutor` at a new address.
+- The pAMM router and executor are deployed on Ethereum (router `0x614c3e943dD8D3B907F99506d1c28a63117d4D11`,
+  executor `0x71990c2e2124e6A50283A2F906B3D2E7B9141804`) and Base (router
+  `0x096905c28C2FE0C78A120dC0B1dE723E678A324C`, executor `0xf4F3Bea9B64A9AC846a95607354B4911255db129`).
 - The contract holds no funds between transactions. A balance that does end up here (Curve rounding dust, a mistaken
   transfer) is claimable by anyone through the permissionless `swap` and is considered lost. A Curve exchange leaves its
   approval in place; the same reasoning covers it, since there is nothing here to take.
@@ -416,8 +450,8 @@ is the exception: `TychoFallbackRouter` transfers to the protocol itself, outsid
 
 | Category                   | Executors                                                                                                                                       | `outputToRouter` | Behavior                                                                                         |
 |----------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------|------------------|--------------------------------------------------------------------------------------------------|
-| **Direct-to-receiver**     | UniswapV2, UniswapV3, UniswapV4, PancakeswapInfinity, BalancerV2, BalancerV3, Ekubo, EkuboV3, Slipstreams, MaverickV2, AerodromeV1, LiquidityParty, ERC4626, FluidV1, BopAMM, FermiSwap, LunarBase, BaiBai, RingSwapV2, Sky, Metric, Fallback | `false`          | Dispatcher measures balance at receiver                                                          |
-| **Output-lands-at-router** | Curve, NativeWrap, Rocketpool, Etherfi, Bebop, Hashflow, Liquorice, Euclid                                                                      | `true`           | Dispatcher measures at `address(this)`, then forwards via `_transferOut()` if receiver != router |
+| **Direct-to-receiver**     | UniswapV2, UniswapV3, UniswapV4, PancakeswapInfinity, BalancerV2, BalancerV3, Ekubo, EkuboV3, Slipstreams, MaverickV2, AerodromeV1, LiquidityParty, ERC4626, FluidV1, BopAMM, DollarStore, FermiSwap, LunarBase, BaiBai, ElFomoFi, RingSwapV2, Sky, Metric, Fallback | `false`          | Dispatcher measures balance at receiver                                                          |
+| **Output-lands-at-router** | Curve, NativeWrap, Rocketpool, Etherfi, Bebop, Hashflow, Liquorice, Euclid, Hanji, Kipseli                                                      | `true`           | Dispatcher measures at `address(this)`, then forwards via `_transferOut()` if receiver != router |
 
 **Two input categories**:
 
@@ -522,22 +556,29 @@ it with `SwapEncoderRegistry::register_encoder`.
 **SwapEncoderRegistry** (`swap_encoder_registry.rs`): Creates encoders by protocol system name. Reads executor addresses
 from `config/executor_addresses.json`. Protocol name prefixes: `vm:` (simulation-backed,
 e.g. `vm:balancer_v2`, `vm:curve`), `rfq:` (off-chain book feeds — the RFQ venues and Metric,
-e.g. `rfq:bebop`, `rfq:metric`), bare (on-chain,
+e.g. `rfq:bebop`, `rfq:metric`), `pamm:` (pAMMs with an executor of their own, e.g. `pamm:baibai`, `pamm:hanji`, `pamm:kipseli`), bare (on-chain,
 e.g. `uniswap_v2`, `fluid_v1`), and `pricelevelstream:` (Titan pAMM price level stream, suffixed
 with the protocol name or, for auto-detected pAMMs, the protocol address). Price-level-stream protocols
 resolve generically: a single `pricelevelstream` config entry serves the whole family via a
 `get_encoder` fallback (shared generic `PropAMMSwapEncoder`/`PropAMMExecutor`), with exact
 `pricelevelstream:{protocol}` entries overriding per protocol.
 
+`pamm:kipseli` has `KipseliExecutor` and gas estimator entries but no encoder here: `create_encoder` returns `None`
+for it, and hosted Fynd registers its own with `register_encoder`, as it holds the Kipseli API key that signs each
+swap. Kipseli liquidity also reaches
+Tycho through Titan's price level stream, as `pricelevelstream:kipseli` and `fallback:kipseli` on Ethereum, which
+the generic pAMM encoders serve.
+
 `fallback:{protocol}` is the same liquidity executed through `PropAMMFallbackRouter` (see "protocol
 fallback" above): any pAMM qualifies, and the solver picks the fallback protocol per swap. It
 resolves the same way (family key `fallback`, `FallbackSwapEncoder`, `PropAMMFallbackExecutor`). The fallback protocol —
-one of Uniswap V2/V3/V4, Curve, Fluid V1 or Aerodrome V1 with its pool parameters — travels as JSON in the
+one of Uniswap V2/V3/V4, Curve, Fluid V1, Aerodrome V1 or Slipstreams with its pool parameters — travels as JSON in the
 swap's `user_data` and is required; the pAMM address comes from the component's `pamm_address`
 static attribute. The public `FallbackProtocol` enum (`swap_encoder::FallbackProtocol`) is the
 list other projects import: `from_protocol_system` maps a Tycho protocol name to the variant it
-encodes as (`UNISWAP_V2_FORKS`, `UNISWAP_V3_FORKS` and the Slipstreams deployments resolve to
-their base variant, `vm:curve` to Curve), `supported_on(chain)` says whether the chain's
+encodes as (`UNISWAP_V2_FORKS` and the explicit `UNISWAP_V3_FALLBACK_FORKS` resolve to their
+base variant, `vm:curve` to Curve). A Uniswap V3 fork added for swaps is not a fallback until it is
+added to `UNISWAP_V3_FALLBACK_FORKS`, after a fork test shows Eden's static quoter prices its pools, `supported_on(chain)` says whether the chain's
 `TychoFallbackRouter` runs it, and `user_data_name` is the tag to write. `FallbackSwapData`
 (`swap_encoder::FallbackSwapData`) is public too, one variant per protocol with the pool
 parameters the contract decodes: a solver builds the variant for the pool it picked and
@@ -569,8 +610,10 @@ same `FallbackSwapData` `user_data`:
 
 The Metric router is deployed on Ethereum, Base, BSC, Robinhood, Arbitrum, Polygon and Elysium, Bebop's on Ethereum and Base,
 and Hashflow's on Ethereum. The Native and Liquorice routers are not deployed, so no chain lists their entries yet.
-The gas estimator charges a Metric leg its pool gas twice (the simulation runs the pool's swap), and a Bebop,
-Hashflow, Native or Liquorice leg the router's approval and output forward.
+The gas estimator charges every leg whose router quotes the fallback a budget for that quote, by fallback protocol
+and chain (`fallback_quote_gas`). It also charges a Metric leg its pool gas twice (the simulation runs the pool's
+swap), a BaiBai leg the entrypoint's `quoteFor`, and a Bebop, Hashflow, Native or Liquorice leg the router's
+approval and output forward.
 
 `SUPPORTED_PROTOCOLS` in `fallback.rs` lists the fallback protocols per chain, and `supported_on`
 reads it. A chain lists a protocol when its router has the protocol's singleton (Uniswap V4, Fluid
@@ -580,7 +623,7 @@ Base, Robinhood, BSC, Arbitrum, Polygon and Elysium are listed today. On BSC, Pa
 with `fee_bps` 25 and PancakeSwap V3 pools as Uniswap V3, quoted by simulation since BSC has no
 static quoter. On Polygon, QuickSwap V2 pairs encode as Uniswap V2 with `fee_bps` 30, and Uniswap V3
 and Ramses V3 pools are quoted by Eden's static quoter. Elysium has no static quoter either, so its
-Uniswap V3 pools and V3 forks (Kleos, ElysPump, StockiumSwap, AERO CL) are quoted by simulation.
+Uniswap V3 pools and V3 forks (Kleos, ElysPump, StockiumSwap) are quoted by simulation.
 
 `FallbackProtocol` is `#[repr(u8)]`, so the discriminant is the protocol byte, and `strum` derives
 its snake-case variant name as the `user_data` tag, which the `FallbackSwapData` variant of the same
@@ -724,7 +767,10 @@ Features: `evm` (default, enables alloy + reqwest), `fork-tests` (mainnet fork t
    pull-based)
 5. Add Rust encoder in `src/encoding/evm/swap_encoder/` and register in `swap_encoder_registry.rs`
 6. Add integration tests in both `contracts/test/protocols/` and `tests/`
-7. Add test setup in `contracts/test/TychoRouterTestSetup.sol`
+7. Add `contracts/test/deployments/<Name>.sol` with the protocol system, the executor's contract name, its test constructor arguments and
+   the protocol's addresses the tests use. Add the executor's contract name and constructor arguments to
+   `config/executor_deployments.json`, and its address, under its protocol system, to
+   `config/test_executor_addresses.json`
 8. If the executor gives the caller control over the called pool contract (e.g. the caller supplies the pool
    address), model it in the security model (`model/src/model/executors.rs`): add a variant to the `Executor` enum
    and `Executor::VARIANTS`, then implement `get_transfer_data`, `swap`, and `funds_expected_address` (plus
@@ -776,10 +822,11 @@ Coding rules for Solidity and Rust (naming, errors, tests) are in `.claude/knowl
 
 ### Testing
 
-- Router tests inherit `TychoRouterTestSetup.sol`; tests that don't use the router have their own test contract
+- Router tests inherit `TychoRouterTestSetup.sol` and the `<Name>Deployment` contract (`test/deployments/<Name>.sol`)
+  of each executor they swap through; the setup deploys and registers only those. Tests that don't use the router have their own test contract
 - **Cross-language integration tests**: Rust encoding tests
-  call `write_calldata_to_file(test_identifier, hex_calldata)` (`src/encoding/evm/utils.rs`), which appends `name:hex`
-  lines to `contracts/test/assets/calldata.txt`. Solidity tests then read that file
+  call `write_calldata_to_file(test_identifier, hex_calldata)` (`src/encoding/evm/utils.rs`), which writes
+  `contracts/test/assets/calldata/<test_identifier>`, one file per test. Solidity tests then read it back
   via `loadCallDataFromFile(testName)` (`contracts/test/TestUtils.sol`) and execute the calldata against a mainnet fork.
   This verifies that Rust-encoded calldata is valid and executes correctly end-to-end.
 

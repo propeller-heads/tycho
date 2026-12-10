@@ -21,7 +21,7 @@ use tycho_simulation::{
     evm::{
         protocol::{
             algebra_integral::plugin::deployments::initialize_plugin_handlers,
-            u256_num::bytes_to_u256,
+            checkable::LimitKind, u256_num::bytes_to_u256,
             uniswap_v4::hooks::hook_handler_creator::initialize_hook_handlers,
         },
         stream::ProtocolStreamBuilder,
@@ -59,7 +59,7 @@ use crate::{
     balances,
     config::{
         component_directions, DeclaredTolerance, Direction, ExecutionTolerances, Harness,
-        IntegrationTest, IntegrationTestsConfig, LimitKind, ProtocolComponentWithTestConfig, Skip,
+        IntegrationTest, IntegrationTestsConfig, ProtocolComponentWithTestConfig, Skip,
     },
     execution,
     report::{CheckId, Checks, Finished, Report},
@@ -72,7 +72,6 @@ use crate::{
 
 static CLONE_TO_BASE_PROTOCOL: LazyLock<HashMap<&str, &str>> = LazyLock::new(|| {
     HashMap::from([
-        ("ethereum-sushiswap-v2", "ethereum-uniswap-v2"),
         ("base-sushiswap-v2", "ethereum-uniswap-v2"),
         ("bsc-lunarbase", "base-lunarbase"),
         ("ethereum-pancakeswap-v2", "ethereum-uniswap-v2"),
@@ -80,9 +79,6 @@ static CLONE_TO_BASE_PROTOCOL: LazyLock<HashMap<&str, &str>> = LazyLock::new(|| 
         ("arc-uniswap-v3", "ethereum-uniswap-v3-logs-only"),
         ("arc-uniswap-v4-no-hooks", "ethereum-uniswap-v4/no-hooks"),
         ("base-balancer-v3", "ethereum-balancer-v3"),
-        ("arbitrum-balancer-v3", "ethereum-balancer-v3"),
-        ("gnosis-balancer-v3", "ethereum-balancer-v3"),
-        ("base-alienbase-v3", "ethereum-uniswap-v3-logs-only"),
         ("robinhood-sushiswap-v3", "ethereum-uniswap-v3-logs-only"),
         ("robinhood-robinswap-v3", "ethereum-uniswap-v3-logs-only"),
         ("robinhood-gigadex-v3", "ethereum-pancakeswap-v3"),
@@ -101,6 +97,7 @@ static CLONE_TO_BASE_PROTOCOL: LazyLock<HashMap<&str, &str>> = LazyLock::new(|| 
         ("robinhood-pancakeswap-infinity-cl", "base-pancakeswap-infinity-cl"),
         ("bsc-pancakeswap-infinity-bin", "base-pancakeswap-infinity-bin"),
         ("robinhood-uniswap-v4-with-hooks", "ethereum-uniswap-v4/with-hooks"),
+        ("elysium-uniswap-v4-with-hooks", "ethereum-uniswap-v4/with-hooks"),
         ("bsc-ring-swap-v2", "ethereum-ring-swap-v2"),
         ("ethereum-nami-v4", "ethereum-algebra-integral"),
         ("base-nami-v4", "ethereum-algebra-integral"),
@@ -465,10 +462,8 @@ impl TestRunner {
             .unwrap_or(80);
         info!("{}\n", "-".repeat(terminal_width));
 
-        // Skip if test files don't exist
         if !self.config_file_path.exists() {
-            warn!("Config file not found at {}.", self.config_file_path.display());
-            return Ok(());
+            return Err(miette!("Config file not found at {}", self.config_file_path.display()));
         }
 
         let config = Self::parse_config(&self.config_file_path)?;
@@ -477,8 +472,7 @@ impl TestRunner {
             .substreams_path
             .join(&config.substreams_yaml_path);
         if !substreams_yaml_path.exists() {
-            warn!("substreams.yaml file not found at {}", substreams_yaml_path.display());
-            return Ok(());
+            return Err(miette!("substreams.yaml not found at {}", substreams_yaml_path.display()));
         }
 
         match &self.test_type {
@@ -926,6 +920,16 @@ impl TestRunner {
                 .collect::<Vec<&IntegrationTest>>(),
         };
         let tests_count = tests.len();
+        if tests_count == 0 {
+            return match &test_type.match_test {
+                Some(filter) => Err(miette!(
+                    "No test in {} matches --match-test '{}'",
+                    self.config_file_path.display(),
+                    filter
+                )),
+                None => Err(miette!("{} defines no tests", self.config_file_path.display())),
+            };
+        }
 
         info!("Running {} tests on Chain {}...\n", tests_count, self.chain);
 
@@ -2162,10 +2166,7 @@ mod tests {
     use tycho_simulation::tycho_common::{
         models::protocol::ProtocolComponentState, simulation::protocol_sim::ProtocolSim, Bytes,
     };
-    use tycho_test::{
-        execution::models::Transaction,
-        expectations::{DeclaredBy, LimitKind},
-    };
+    use tycho_test::{execution::models::Transaction, expectations::DeclaredBy};
 
     use super::*;
     use crate::{
@@ -2257,12 +2258,13 @@ mod tests {
         pools_update_over(ids, ["0x01", "0x02"])
     }
 
-    /// An update with a uniswap v2 pool for each id, all over `tokens`.
+    /// An update with a constant-product pool for each id, all over `tokens`: an Aerodrome V1
+    /// volatile pool, whose limit is soft.
     fn pools_update_over(
         ids: &[&str],
         tokens: [&str; 2],
     ) -> (Update, HashMap<String, ProtocolComponentModel>) {
-        use tycho_simulation::evm::protocol::uniswap_v2::state::UniswapV2State;
+        use tycho_simulation::evm::protocol::aerodrome_v1::state::AerodromeV1State;
         let token = |address: &str| {
             Token::new(&Bytes::from_str(address).unwrap(), "T", 18, 0, &[], Chain::Ethereum, 100)
         };
@@ -2270,7 +2272,10 @@ mod tests {
         let mut components = HashMap::new();
         for id in ids {
             let reserve = U256::from(1_000_000u64);
-            states.insert(id.to_string(), Box::new(UniswapV2State::new(reserve, reserve)));
+            states.insert(
+                id.to_string(),
+                Box::new(AerodromeV1State::new(reserve, reserve, false, 30, 18, 18)),
+            );
             components.insert(
                 id.to_string(),
                 ProtocolComponentModel::new(
@@ -2375,9 +2380,10 @@ tests:
             components.remove(id);
         }
         if let Some(id) = empty {
-            update
-                .states
-                .insert(id.to_string(), Box::new(UniswapV2State::new(U256::ZERO, U256::ZERO)));
+            update.states.insert(
+                id.to_string(),
+                Box::new(UniswapV2State::new(Default::default(), Default::default())),
+            );
         }
         let no_skips = HashMap::new();
         ladder::run_ladder(
@@ -2913,13 +2919,30 @@ tests:
 
     #[test]
     fn robinhood_uniswap_v4_with_hooks_resolves_to_the_nested_with_hooks_config() {
-        // Path resolution never contacts the RPC, so a placeholder URL keeps this test runnable
-        // in the no-external-deps CI job, which does not set RPC_URL.
-        let runner = get_mocked_runner_for(
+        uniswap_v4_with_hooks_resolves_to_the_nested_with_hooks_config(
             Chain::Robinhood,
             "robinhood-uniswap-v4-with-hooks",
-            "http://localhost:8545".to_string(),
+            "integration_test_robinhood_uniswap_v4_with_hooks.tycho.yaml",
         );
+    }
+
+    #[test]
+    fn elysium_uniswap_v4_with_hooks_resolves_to_the_nested_with_hooks_config() {
+        uniswap_v4_with_hooks_resolves_to_the_nested_with_hooks_config(
+            Chain::Elysium,
+            "elysium-uniswap-v4-with-hooks",
+            "integration_test_elysium_uniswap_v4_with_hooks.tycho.yaml",
+        );
+    }
+
+    fn uniswap_v4_with_hooks_resolves_to_the_nested_with_hooks_config(
+        chain: Chain,
+        protocol: &str,
+        config_file: &str,
+    ) {
+        // Path resolution never contacts the RPC, so a placeholder URL keeps this test runnable
+        // in the no-external-deps CI job, which does not set RPC_URL.
+        let runner = get_mocked_runner_for(chain, protocol, "http://localhost:8545".to_string());
 
         assert!(
             runner
@@ -2933,7 +2956,7 @@ tests:
                 .config_file_path
                 .file_name()
                 .and_then(|name| name.to_str()),
-            Some("integration_test_robinhood_uniswap_v4_with_hooks.tycho.yaml")
+            Some(config_file)
         );
     }
 

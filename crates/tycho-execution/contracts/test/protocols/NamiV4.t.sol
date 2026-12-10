@@ -2,6 +2,9 @@ pragma solidity ^0.8.26;
 
 import "../TychoRouterTestSetup.sol";
 import {AeroClDirectSwapper, AeroClReference} from "./AeroCl.t.sol";
+import {ALICE, BASE_USDC, BASE_WETH, BASE_cbBTC} from "../Constants.sol";
+import {SlipstreamsDeployment} from "../deployments/Slipstreams.sol";
+import {UniswapV3Deployment} from "../deployments/UniswapV3.sol";
 
 /// The two getters this test reads from Algebra Integral 1.2's `IAlgebraPoolState`
 /// (cryptoalgebra/Algebra, `src/core/contracts/interfaces/pool/IAlgebraPoolState.sol`).
@@ -29,10 +32,16 @@ interface INamiPlugin {
 
 /// Swaps on Nami's live Base WETH/USDC pool (an Algebra Integral pool with the Nami plugin)
 /// through TychoRouterV3 with the Uniswap V3 executor: Algebra's `swap` shares Uniswap V3's
-/// selector and the router answers `algebraSwapCallback` through its fallback. The calldata
-/// comes from the Rust encoder through `calldata.txt`, and every output is checked against a
-/// direct swap on the same fork.
-contract TychoRouterForNamiV4Test is TychoRouterTestSetup, AeroClReference {
+/// selector and the router answers `algebraSwapCallback` through its fallback. `nami_v4` runs on
+/// the Uniswap V3 executor's instance, and the sequential test's first hop on AERO CL's. The
+/// calldata comes from the Rust encoder through `test/assets/calldata/`, and every output is
+/// checked against a direct swap on the same fork.
+contract TychoRouterForNamiV4Test is
+    TychoRouterTestSetup,
+    AeroClReference,
+    UniswapV3Deployment,
+    SlipstreamsDeployment
+{
     address constant NAMI_WETH_USDC_POOL =
         0x0E8AF367DbA0c9CB4674D38539eF3465A25a7237;
     /// `beforeSwap` flag of the pool's plugin config.

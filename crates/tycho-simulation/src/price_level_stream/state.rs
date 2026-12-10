@@ -88,8 +88,8 @@ pub struct PriceLevelStreamState {
     /// Monotonic instant from which this state refuses every query. `None` means the state never
     /// expires. The field is never serialized and deserializes as `None`, so a replayed
     /// recording always quotes. Only [`with_quotable_until`](Self::with_quotable_until) sets it,
-    /// and equality ignores it: two states carrying the same quotes compare equal whichever
-    /// messages they came from.
+    /// and equality ignores it: two states carrying the same quotes for the same block compare
+    /// equal whatever their deadlines.
     #[serde(skip)]
     quotable_until: Option<Instant>,
     /// The account state Titan priced these quotes on, when the tracker matched a quote stream
@@ -98,6 +98,10 @@ pub struct PriceLevelStreamState {
     /// [`with_simulation_overrides`](Self::with_simulation_overrides) is the only setter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     overrides: Option<Arc<PammSimulationOverrides>>,
+    /// The block the quotes target: the one Titan was building when it sent the message that
+    /// carried them. Serialized, so a recording replays it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    block_number: Option<u64>,
 }
 
 impl PriceLevelStreamState {
@@ -125,6 +129,7 @@ impl PriceLevelStreamState {
             fill: None,
             quotable_until: None,
             overrides: None,
+            block_number: None,
         }
     }
 
@@ -143,6 +148,12 @@ impl PriceLevelStreamState {
         self
     }
 
+    /// Sets the block the quotes target.
+    pub fn with_block_number(mut self, block_number: u64) -> Self {
+        self.block_number = Some(block_number);
+        self
+    }
+
     /// The account state Titan priced these quotes on, to convert and pass to `eth_call` as state
     /// overrides, or `None` when the stream matched no quote stream entry to this state's book, or
     /// runs without simulation overrides. Quoting never reads it.
@@ -154,6 +165,11 @@ impl PriceLevelStreamState {
     /// expires.
     pub fn quotable_until(&self) -> Option<Instant> {
         self.quotable_until
+    }
+
+    /// The block the quotes target, or `None` for a state built without one.
+    pub fn block_number(&self) -> Option<u64> {
+        self.block_number
     }
 
     /// Returns a `RecoverableError` once `now` reaches `quotable_until`. A state without
@@ -250,9 +266,9 @@ impl PriceLevelStreamState {
         }
     }
 
-    /// This state with `fill` recorded. It keeps the quotes, `quotable_until` and the simulation
-    /// overrides: the overrides are the state the fill was priced on, and a consumer simulates
-    /// the swap after quoting it.
+    /// This state with `fill` recorded. It keeps the quotes, `quotable_until`, the block number
+    /// and the simulation overrides: the overrides are the state the fill was priced on, and a
+    /// consumer simulates the swap after quoting it.
     fn with_fill(&self, fill: StreamFill) -> Box<dyn ProtocolSim> {
         Box::new(Self { fill: Some(fill), ..self.clone() })
     }
@@ -483,16 +499,18 @@ impl ProtocolSim for PriceLevelStreamState {
         self
     }
 
-    /// Equal when the pair, both quote lists, the gas cost and the fill match, and either neither
-    /// state carries simulation overrides, or both carry overrides of the same block over the
-    /// same account addresses. A state that gains or loses its overrides is a changed state.
+    /// Equal when the pair, both quote lists, the gas cost, the fill and the block number match,
+    /// and either neither state carries simulation overrides, or both carry overrides of the same
+    /// block over the same account addresses. A state that gains or loses its overrides is a
+    /// changed state.
     ///
     /// The overridden values are left out. Quoting never reads them, and Titan republishes a
     /// venue's accounts several times a second while its prices stand still, so comparing them
     /// would report a changed quote for an unchanged price.
     ///
-    /// The block is compared because prices can be identical across a block boundary: without it,
-    /// a consumer that keeps the state it holds would simulate on the previous block's overrides.
+    /// The block number and the overrides' block are compared because prices can be identical
+    /// across a block boundary: without them, a consumer that keeps the state it holds would quote
+    /// for the previous block and simulate on its overrides.
     /// The account addresses are compared because a merge can add or lose another quote address's
     /// entry (see Metric); without them, a consumer would keep overrides missing an account the
     /// swap reads.
@@ -516,6 +534,7 @@ impl ProtocolSim for PriceLevelStreamState {
                     fill,
                     quotable_until: _,
                     overrides,
+                    block_number,
                 } = other;
                 let same_overrides = match (&self.overrides, overrides) {
                     (Some(held), Some(arriving)) => {
@@ -533,6 +552,7 @@ impl ProtocolSim for PriceLevelStreamState {
                     &self.quotes_1_to_0 == quotes_1_to_0 &&
                     &self.gas_cost == gas_cost &&
                     &self.fill == fill &&
+                    &self.block_number == block_number &&
                     same_overrides
             })
     }
@@ -1093,7 +1113,7 @@ mod tests {
             .is_ok());
     }
 
-    /// Two messages carrying the same quotes yield equal states, whatever their guards.
+    /// The same quotes for the same block compare equal, whatever their guards.
     #[test]
     fn eq_ignores_quotable_until() {
         let until = Instant::now() + Duration::from_secs(60);
@@ -1300,10 +1320,79 @@ mod tests {
         assert_eq!(read.quotes_0_to_1, vec![quote(100_000_000, 100_000_000_000)]);
     }
 
-    /// A state without overrides writes the legacy shape, so a consumer built before the field
-    /// existed can read a recording made now.
+    const BLOCK: u64 = 26_201_954;
+
     #[test]
-    fn a_state_without_overrides_serializes_without_the_key() {
+    fn with_block_number_sets_and_exposes_it() {
+        assert_eq!(state().block_number(), None);
+        assert_eq!(
+            state()
+                .with_block_number(BLOCK)
+                .block_number(),
+            Some(BLOCK)
+        );
+    }
+
+    /// `eq` compares the block number: see `eq`'s own documentation.
+    #[rstest]
+    #[case::the_same_block(Some(BLOCK), true)]
+    #[case::the_next_block(Some(BLOCK + 1), false)]
+    #[case::no_block(None, false)]
+    fn eq_compares_the_block_number(#[case] other: Option<u64>, #[case] equal: bool) {
+        let held = state().with_block_number(BLOCK);
+        let other = match other {
+            Some(block_number) => state().with_block_number(block_number),
+            None => state(),
+        };
+
+        assert_eq!(held.eq(&other), equal);
+        assert_eq!(other.eq(&held), equal);
+    }
+
+    #[test]
+    fn successor_state_keeps_the_block_number() {
+        let result = state()
+            .with_block_number(BLOCK)
+            .get_amount_out(BigUint::from(100_000_000u64), &wbtc(), &usdc())
+            .expect("fresh state quotes");
+        assert_eq!(successor(&result).block_number(), Some(BLOCK));
+    }
+
+    /// The block number is serialized under `block_number` and reads back typed and boxed, in
+    /// both tag orders.
+    #[rstest]
+    #[case::tag_before_content(tag_first)]
+    #[case::content_before_tag(content_first)]
+    fn the_block_number_survives_a_serde_round_trip(#[case] recording: fn(&str, &str) -> String) {
+        let state = state().with_block_number(BLOCK);
+        let typed = serde_json::to_value(&state).expect("serializes");
+        assert_eq!(typed["block_number"], BLOCK);
+        let text = recording(TAG, &serde_json::to_string(&state).expect("serializes"));
+
+        let from_typed: PriceLevelStreamState =
+            serde_json::from_value(typed).expect("reads back typed");
+        let boxed: Box<dyn ProtocolSim> = serde_json::from_str(&text).expect("reads back boxed");
+        let from_boxed = boxed
+            .as_any()
+            .downcast_ref::<PriceLevelStreamState>()
+            .expect("price level state");
+
+        assert_eq!(from_typed.block_number(), Some(BLOCK));
+        assert_eq!(from_boxed.block_number(), Some(BLOCK));
+    }
+
+    #[test]
+    fn a_legacy_recording_reads_back_without_a_block_number() {
+        let read: PriceLevelStreamState = serde_json::from_str(LEGACY_STATE).expect("reads back");
+        assert_eq!(read.block_number(), None);
+    }
+
+    /// A state without overrides or a block number writes the legacy shape, so a consumer built
+    /// before those fields existed can read a recording made now.
+    #[rstest]
+    fn a_state_without_overrides_or_block_serializes_without_their_keys(
+        #[values("overrides", "block_number")] key: &str,
+    ) {
         let typed = serde_json::to_value(state()).expect("serializes");
         let boxed = serde_json::to_value(&state() as &dyn ProtocolSim).expect("serializes");
 
@@ -1311,7 +1400,7 @@ mod tests {
             assert!(json
                 .as_object()
                 .expect("an object")
-                .get("overrides")
+                .get(key)
                 .is_none());
         }
     }
