@@ -18,11 +18,12 @@ use crate::encoding::{
         },
         subsidy::SubsidyEncoder,
         swap_encoder::{
-            aerodrome_v1::AerodromeV1SwapEncoder, baibai::BaibaiSwapEncoder,
-            baibai_fallback::BaibaiFallbackSwapEncoder, balancer_v2::BalancerV2SwapEncoder,
-            balancer_v3::BalancerV3SwapEncoder, bebop::BebopSwapEncoder,
-            bebop_fallback::BebopFallbackSwapEncoder, bopamm::BopAMMSwapEncoder,
-            curve::CurveSwapEncoder, dollarstore::DollarStoreSwapEncoder, ekubo::EkuboSwapEncoder,
+            aerodrome_v1::AerodromeV1SwapEncoder, aqua0::Aqua0SwapEncoder,
+            baibai::BaibaiSwapEncoder, baibai_fallback::BaibaiFallbackSwapEncoder,
+            balancer_v2::BalancerV2SwapEncoder, balancer_v3::BalancerV3SwapEncoder,
+            bebop::BebopSwapEncoder, bebop_fallback::BebopFallbackSwapEncoder,
+            bopamm::BopAMMSwapEncoder, curve::CurveSwapEncoder,
+            dollarstore::DollarStoreSwapEncoder, ekubo::EkuboSwapEncoder,
             ekubo_v3::EkuboV3SwapEncoder, elfomofi::ElfomofiSwapEncoder,
             elfomofi_fallback::ElfomofiFallbackSwapEncoder, erc_4626::ERC4626SwapEncoder,
             etherfi::EtherfiSwapEncoder, euclid::EuclidSwapEncoder, fallback::FallbackSwapEncoder,
@@ -255,6 +256,7 @@ impl SwapEncoderRegistry {
             "vm:balancer_v3" => {
                 Box::new(BalancerV3SwapEncoder::new(executor_address, self.chain, config)?)
             }
+            "rfq:aqua0" => Box::new(Aqua0SwapEncoder::new(executor_address, self.chain, config)?),
             "rfq:bebop" => Box::new(BebopSwapEncoder::new(executor_address, self.chain, config)?),
             "rfq:euclid" => Box::new(EuclidSwapEncoder::new(executor_address, self.chain, config)?),
             "rfq:hashflow" => {
@@ -604,6 +606,31 @@ mod tests {
         assert!(registry
             .get_encoder("uniswap_v4")
             .is_none());
+    }
+
+    /// Aqua0 has no executor of its own: on every chain with an `rfq:aqua0` entry in
+    /// `executor_addresses.json`, that entry is the chain's Uniswap V4 executor.
+    #[test]
+    fn aqua0_reuses_the_existing_v4_executor() {
+        let executors: HashMap<Chain, HashMap<String, String>> =
+            serde_json::from_str(DEFAULT_EXECUTORS_JSON).unwrap();
+        let chains: Vec<Chain> = executors
+            .into_iter()
+            .filter(|(_, protocols)| protocols.contains_key("rfq:aqua0"))
+            .map(|(chain, _)| chain)
+            .collect();
+        assert!(!chains.is_empty());
+        for chain in chains {
+            let registry = SwapEncoderRegistry::new_with_defaults(chain).unwrap();
+            let aqua0 = registry
+                .get_encoder("rfq:aqua0")
+                .unwrap();
+            let v4 = registry
+                .get_encoder("uniswap_v4")
+                .unwrap();
+            assert_eq!(aqua0.executor_address(), v4.executor_address());
+            assert!(aqua0.blocks_on_quote());
+        }
     }
 
     /// Kipseli's executor in the config does not stop the registry from building, and no encoder

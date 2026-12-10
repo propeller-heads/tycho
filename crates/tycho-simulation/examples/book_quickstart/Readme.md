@@ -8,8 +8,8 @@ This quickstart guide enables you to:
 
 ## How to run
 
-The example loads the chain's token list from Tycho, and each venue but Euclid needs its own
-credentials to serve live pricing data:
+The example loads the chain's token list from Tycho, and each venue but Euclid and Aqua0 needs its
+own credentials to serve live pricing data:
 
 ```bash
 export TYCHO_URL=<tycho-api-url-for-chain>
@@ -27,6 +27,9 @@ export NATIVE_API_KEY=<your-native-api-key>
 
 # Euclid's gateway is public and needs no key
 export EUCLID_ENABLED=true
+
+# Aqua0's API is public and needs no key. Run it with --chain base (see Credentials below).
+export AQUA0_ENABLED=true
 
 export METRIC_API_KEY=<your-metric-trading-key>
 ```
@@ -55,8 +58,9 @@ with `--disable-pamm`:
 RPC_URL=<base-rpc-url> cargo run --release --example book_quickstart -- --chain base --elfomofi
 ```
 
-`--all-pairs` builds the five RFQ venues as one component per venue instead of one per book, which
-is the layout a router uses to hold a route to the quotes a venue will sign for it:
+`--all-pairs` builds Bebop, Euclid, Hashflow, Liquorice and Native as one component per venue
+instead of one per book, which is the layout a router uses to hold a route to the quotes a venue
+will sign for it. Aqua0 stays one component per market:
 
 ```bash
 cargo run --release --example book_quickstart -- --all-pairs
@@ -86,17 +90,30 @@ export RPC_URL=<your-rpc-url>
 
 - **Credentials**: Contact each venue directly to obtain API credentials for accessing its live
   book. Euclid's is public: `EUCLID_ENABLED=true` turns it on, and `EUCLID_API_URL` points it
-  at another gateway. The pAMM feeds need only `METRIC_API_KEY`; `--disable-pamm` leaves them out.
+  at another gateway. Aqua0's is public too: `AQUA0_ENABLED=true` turns it on, and
+  `AQUA0_API_URL` points it at another deployment. Aqua0 serves the chains in the solver docs
+  table, not the default `ethereum`, where its feed stops after the first poll. Run it with
+  `--chain base`, which has default tokens. On Arbitrum and Robinhood, also pass `--sell-token`
+  and `--buy-token` for a pair Aqua0 lists, such as USDC
+  (`0xaf88d065e77c8cC2239327C5EDb3A432268e5831`) to DAI
+  (`0xDA10009cBd5D07dd0CeCc66161FC93D7c9000da1`) on Arbitrum. Polygon and Arc have no curated USD
+  stablecoins, so the example skips every RFQ feed there. Which Aqua0 markets can fill, and how
+  much, changes with LP backing; a lower `--tvl-threshold` shows the thin ones. The pAMM feeds
+  need only `METRIC_API_KEY`; `--disable-pamm` leaves them out.
 
 ## What you'll see
 
 The example will:
 
-1. Open a feed per venue you have credentials for, and Euclid's when `EUCLID_ENABLED=true`
+1. Open a feed per venue you have credentials for, Euclid's when `EUCLID_ENABLED=true`, and
+   Aqua0's when `AQUA0_ENABLED=true`
 2. Stream each venue's complete book for your specified token pair, republished whenever it
    changes
 3. Display the best available quotes with pricing information
-4. Allow you to simulate or execute swaps when a private key is provided
+4. Allow you to simulate or execute swaps when a private key is provided. An Aqua0 swap is not
+   simulated on chain, because encoding it requests a binding quote that holds Aqua0 liquidity
+   (see the solver docs for how long). Its simulation is the book's price, and executing it sets
+   the gas limit from `eth_estimateGas`
 
 See [here](https://docs.propellerheads.xyz/tycho/for-solvers/request-for-quote-protocols) a complete guide to the
 book feeds.
