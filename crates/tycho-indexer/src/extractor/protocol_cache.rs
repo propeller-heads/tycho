@@ -416,7 +416,8 @@ mod tests {
             .times(1)
             .return_once(move |_| Box::pin(async move { Ok(token_prices.clone()) }));
 
-        let cache = ProtocolMemoryCache::new(chain, max_price_age, Arc::new(gateway));
+        let cache =
+            ProtocolMemoryCache::new(chain, max_price_age, Arc::new(gateway), HashMap::new());
 
         let addresses = &[Bytes::from("0x01"), Bytes::from("0x02")];
         let prices = cache
@@ -433,6 +434,7 @@ mod tests {
             Chain::Ethereum,
             Duration::seconds(60),
             Arc::new(MockGateway::new()),
+            HashMap::new(),
         );
         let wait = std::time::Duration::from_millis(100);
 
@@ -473,7 +475,12 @@ mod tests {
                     Ok(HashMap::from([(Bytes::from("0x01"), 10.0)]))
                 })
             });
-        let cache = ProtocolMemoryCache::new(chain, Duration::seconds(60), Arc::new(gateway));
+        let cache = ProtocolMemoryCache::new(
+            chain,
+            Duration::seconds(60),
+            Arc::new(gateway),
+            HashMap::new(),
+        );
         {
             let mut token_prices = cache.token_prices.write().await;
             token_prices.prices = prices();
@@ -521,6 +528,7 @@ mod tests {
             Chain::Ethereum,
             Duration::seconds(60),
             Arc::new(MockGateway::new()),
+            HashMap::new(),
         );
         let mut other_system = components()[0].clone();
         other_system.protocol_system = "sys2".to_string();
@@ -559,7 +567,8 @@ mod tests {
             .return_once(|_, _, _, _, _| {
                 Box::pin(async move { Ok(WithTotal { entity: ret_tokens, total: Some(2) }) })
             });
-        let cache = ProtocolMemoryCache::new(chain, max_price_age, Arc::new(gateway));
+        let cache =
+            ProtocolMemoryCache::new(chain, max_price_age, Arc::new(gateway), HashMap::new());
 
         let addresses = tokens
             .iter()
@@ -644,8 +653,8 @@ mod tests {
             Chain::Ethereum,
             Duration::seconds(60),
             Arc::new(MockGateway::new()),
-        )
-        .with_instances(HashMap::from([("vm:curve".to_string(), InstanceId(1))]));
+            HashMap::from([("vm:curve".to_string(), InstanceId(1))]),
+        );
 
         cache
             .add_instance_components(InstanceId(1), [component_of("a", "vm:curve")])
@@ -662,8 +671,8 @@ mod tests {
             Chain::Ethereum,
             Duration::seconds(60),
             Arc::new(MockGateway::new()),
-        )
-        .with_instances(HashMap::from([("vm:curve".to_string(), InstanceId(1))]));
+            HashMap::from([("vm:curve".to_string(), InstanceId(1))]),
+        );
 
         cache
             .add_instance_components(InstanceId(2), [component_of("a", "vm:curve")])
@@ -691,7 +700,8 @@ mod tests {
                 Box::pin(async { Ok(WithTotal { entity: ret_components, total: Some(10) }) })
             });
 
-        let cache = ProtocolMemoryCache::new(chain, max_price_age, Arc::new(gateway));
+        let cache =
+            ProtocolMemoryCache::new(chain, max_price_age, Arc::new(gateway), HashMap::new());
         let component_ids = components
             .iter()
             .map(|c| c.id.clone())
@@ -738,7 +748,8 @@ mod tests {
                 .or_default()
                 .insert(pc.id.clone(), pc);
         });
-        let cache = ProtocolMemoryCache::new(chain, max_price_age, Arc::new(gateway));
+        let cache =
+            ProtocolMemoryCache::new(chain, max_price_age, Arc::new(gateway), HashMap::new());
 
         cache.populate().await.unwrap();
 

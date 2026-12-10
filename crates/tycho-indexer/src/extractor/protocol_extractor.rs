@@ -2354,6 +2354,7 @@ mod test {
             chain,
             chrono::Duration::seconds(900),
             Arc::new(MockGateway::new()),
+            HashMap::new(),
         );
         let mut preprocessor = MockTokenPreProcessor::new();
         preprocessor
@@ -3093,6 +3094,7 @@ mod test {
             Chain::Ethereum,
             chrono::Duration::seconds(1),
             Arc::new(protocol_gw),
+            HashMap::new(),
         );
         let t1 = Token::new(
             &Bytes::from("0x0000000000000000000000000000000000000001"),
@@ -3252,6 +3254,7 @@ mod test {
             Chain::Ethereum,
             chrono::Duration::seconds(1),
             Arc::new(protocol_gw),
+            HashMap::new(),
         );
         protocol_cache
             .add_components([ProtocolComponent::new(
@@ -6056,6 +6059,7 @@ mod test_serial_db {
                 Chain::Ethereum,
                 chrono::Duration::seconds(900),
                 Arc::new(cached_gw),
+                HashMap::new(),
             );
             let extractor = ProtocolExtractor::<
                 ExtractorPgGateway,
@@ -6256,6 +6260,7 @@ mod test_serial_db {
                 Chain::Ethereum,
                 chrono::Duration::seconds(900),
                 Arc::new(cached_gw),
+                HashMap::new(),
             );
             let preprocessor = get_mocked_token_pre_processor();
             let extractor = ProtocolExtractor::<
@@ -6472,6 +6477,7 @@ mod test_serial_db {
                 Chain::Ethereum,
                 chrono::Duration::seconds(900),
                 Arc::new(cached_gw),
+                HashMap::new(),
             );
             let preprocessor = get_mocked_token_pre_processor();
             let extractor = ProtocolExtractor::<
