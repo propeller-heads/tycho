@@ -21,6 +21,10 @@ The quality rating system helps you quickly assess token's specific properties:
 The Token Quality Analysis was developed to aid Tycho Simulation in filtering out tokens that behave differently from standard ERC-20 Tokens. The analysis is under constant improvement and can provide wrong information.
 {% endhint %}
 
+### Paused Components
+
+The `/v1/protocol_components` endpoint returns [paused](../../concepts.md#paused-components) components like any other and lists their ids in `paused_component_ids`. Skip these components when you choose which ones to track. [tycho-client](tycho-client/ "mention") already does this for you.
+
 ## API Documentation
 
 This section documents Tycho's RPC API. Full swagger docs are available at: <a href="https://tycho-beta.propellerheads.xyz/docs/" target="_blank" rel="noopener noreferrer">https://tycho-beta.propellerheads.xyz/docs/</a>
