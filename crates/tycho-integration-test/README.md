@@ -29,11 +29,12 @@ This test runs continuously in the cluster but it can also be run locally for de
 |-----------------|----------------------------|--------------------------------------------|
 | `RUST_LOG`      | Logging configuration      | `tycho_integration_test=info,error`        |
 | `TYCHO_URL`     | Tycho indexer endpoint     | `tycho-dev.propellerheads.xyz`             |
-| `RPC_URL`       | Blockchain RPC endpoint; the BaiBai, ElFomoFi, Hanji and LiquidFi feeds poll it too, so it must be a node of the chain they run on (Base for `--pamm baibai` or `--pamm hanji`) | `https://eth-mainnet.alchemyapi.io/v2/...` |
+| `RPC_URL`       | Blockchain RPC endpoint; the BaiBai, ElFomoFi, Hanji and LiquidFi feeds poll it too, so it must be a node of the chain they run on (Base for `--pamm baibai` or `--pamm hanji`); for `--pamm liquidfi` it must also accept block overrides on `eth_call` | `https://eth-mainnet.alchemyapi.io/v2/...` |
 | `TYCHO_API_KEY` | API key for Tycho services; defaults to `sampletoken` | `your-api-key`                             |
 | `TYCHO_NO_TLS`  | Connect to Tycho over plain HTTP/WS (a local instance) | `true`                     |
 | `BEBOP_KEY`, `HASHFLOW_USER` + `HASHFLOW_KEY`, `LIQUORICE_USER` + `LIQUORICE_KEY`, `NATIVE_API_KEY` | RFQ venue credentials; a venue without them is skipped. Euclid needs none and runs on Ethereum | |
 | `METRIC_API_KEY` | Metric (pAMM) credentials; required when `--pamm` lists `metric` | |
+| `LIQUIDFI_VOUCHER_API_KEY` | Optional: PancakeSwap LiquidFi voucher service key; with `--pamm liquidfi`, quotes with the discount vouchers issued to the chain's TychoRouter | |
 
 ### Command Line Arguments
 

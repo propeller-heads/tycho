@@ -72,7 +72,10 @@ pub struct Transaction {
 }
 
 #[derive(Parser)]
-#[expect(clippy::struct_excessive_bools, reason = "each bool is an independent CLI flag")]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "one flag per optional feed and output mode; clap parses each on its own"
+)]
 struct Cli {
     #[arg(long)]
     sell_token: Option<String>,

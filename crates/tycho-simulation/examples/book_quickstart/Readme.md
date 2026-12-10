@@ -60,10 +60,13 @@ RPC_URL=<base-rpc-url> cargo run --release --example book_quickstart -- --chain 
 
 `--liquidfi` adds PancakeSwap LiquidFi's pAMM feed on BSC or Base. It needs no credentials but
 samples the venue's quotes over `RPC_URL`, which must be a node of the chosen chain that accepts
-block overrides on `eth_call`; it cannot be combined with `--disable-pamm`:
+block overrides on `eth_call`; it cannot be combined with `--disable-pamm`. The example has no
+default tokens on BSC, so name them (USDT to WBNB here):
 
 ```bash
-RPC_URL=<bsc-rpc-url> cargo run --release --example book_quickstart -- --chain bsc --liquidfi
+RPC_URL=<bsc-rpc-url> cargo run --release --example book_quickstart -- --chain bsc --liquidfi \
+  --sell-token 0x55d398326f99059fF775485246999027B3197955 \
+  --buy-token 0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c
 ```
 
 `--all-pairs` builds Bebop, Euclid, Hashflow, Liquorice and Native as one component per venue

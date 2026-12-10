@@ -20,7 +20,7 @@ use tycho_simulation::{
         baibai::{self, BaibaiFeedBuilder},
         elfomofi::{self, feed::ElfomofiFeedBuilder},
         hanji::{self, HanjiFeedBuilder},
-        liquidfi::{self, feed::LiquidfiFeedBuilder},
+        liquidfi::{self, feed::LiquidfiFeedBuilder, DiscountVouchers},
         metric::{self, feed::MetricFeedBuilder},
     },
     rfq::protocols::{
@@ -635,11 +635,23 @@ fn add_pamm_feeds(
                 venue,
                 HanjiFeedBuilder::new(book_config.clone(), rpc_url.to_string()).build(),
             ),
-            PammVenue::Liquidfi => add_built(
-                feeds,
-                venue,
-                LiquidfiFeedBuilder::new(book_config.clone(), rpc_url.to_string()).build(),
-            ),
+            PammVenue::Liquidfi => {
+                let mut builder =
+                    LiquidfiFeedBuilder::new(book_config.clone(), rpc_url.to_string());
+                // Discount vouchers are optional: with a key, quote with the vouchers PancakeSwap
+                // issues to the chain's TychoRouter, the caller the swaps settle through.
+                if let (Some(api_key), Ok(router)) =
+                    (secret("LIQUIDFI_VOUCHER_API_KEY"), get_router_address(&book_config.chain))
+                {
+                    info!("Quoting LiquidFi with discount vouchers for router {router}");
+                    builder = builder.with_discount_vouchers(DiscountVouchers {
+                        api_key,
+                        caller: router.clone(),
+                        base_url: None,
+                    });
+                }
+                add_built(feeds, venue, builder.build())
+            }
         };
         match added {
             Ok(true) => info!("Added {venue} feed"),
