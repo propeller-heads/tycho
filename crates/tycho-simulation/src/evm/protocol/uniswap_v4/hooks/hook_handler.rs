@@ -110,7 +110,8 @@ pub trait HookHandler: Debug + Send + Sync + 'static {
         transient_storage: Option<HashMap<Address, HashMap<U256, U256>>>,
     ) -> Result<WithGasEstimate<BeforeSwapOutput>, SimulationError>;
 
-    /// Simulates the afterSwap Solidity behaviour.
+    /// Simulates the afterSwap Solidity behaviour. `transient_storage` is what `before_swap`
+    /// returned, because on chain both calls run in one transaction.
     ///
     /// Errors are classified as for [`HookHandler::before_swap`]: an `InvalidInput` refuses this
     /// one swap and reaches the caller unchanged, and any other error becomes `FatalError`. Like
