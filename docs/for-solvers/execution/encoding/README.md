@@ -175,8 +175,8 @@ A feed set up with discount vouchers puts one per direction in the component's s
 (`voucher:<sold token>`), and its quotes for that direction include the discount. The encoder appends the voucher to the
 swap when the venue would accept it from the router encoding the swap: issued to that router, for the swap's direction,
 reusable, and with at least 15 seconds left. Otherwise the swap goes without it, at the standard price, at most the
-discount below the quote. A voucher the venue refuses would revert the whole swap rather than fall back to the standard
-price, so encode from a fresh snapshot.
+discount below the quote. If the venue still refuses the voucher when the swap lands (it expired in flight or was
+revoked), the executor makes the swap again at the standard price instead of reverting the route.
 
 What to expect from the venue:
 

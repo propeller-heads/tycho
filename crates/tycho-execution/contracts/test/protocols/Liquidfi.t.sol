@@ -9,7 +9,8 @@ import {TestUtils} from "../TestUtils.sol";
 import {ALICE_PK, Constants} from "../Constants.sol";
 import {
     LiquidfiExecutor,
-    ILiquidfiEntry
+    ILiquidfiEntry,
+    ILiquidfiVoucherErrors
 } from "@src/executors/LiquidfiExecutor.sol";
 import {TransferManager} from "@src/TransferManager.sol";
 import {
@@ -29,9 +30,15 @@ contract MockLiquidfiEntry is ILiquidfiEntry {
     bytes public data;
     uint256 public amountIn;
     uint256 public payout;
+    /// @dev The error a swap carrying data reverts with, when set.
+    bytes4 public refusal;
 
     function setPayout(uint256 payout_) external {
         payout = payout_;
+    }
+
+    function setRefusal(bytes4 refusal_) external {
+        refusal = refusal_;
     }
 
     function swapWithContractBalance(
@@ -41,6 +48,12 @@ contract MockLiquidfiEntry is ILiquidfiEntry {
         address receiver_,
         bytes calldata data_
     ) external returns (uint256, uint256) {
+        if (data_.length > 0 && refusal != bytes4(0)) {
+            bytes memory reason = abi.encodePacked(refusal);
+            assembly {
+                revert(add(reason, 32), 4)
+            }
+        }
         fromToken = fromToken_;
         toToken = toToken_;
         minAmountOut = minAmountOut_;
@@ -157,6 +170,31 @@ contract LiquidfiExecutorTest is TestUtils, Constants {
         assertEq(entry.data(), voucher);
     }
 
+    /// @dev A voucher the venue refuses does not revert the swap: it is made
+    /// again without the voucher, at the standard price.
+    function testRetriesWithoutARefusedVoucher() public {
+        entry.setPayout(7);
+        entry.setRefusal(ILiquidfiVoucherErrors.DiscountExpired.selector);
+        deal(TOKEN_IN, address(entry), 3);
+        executor.swap(
+            3, abi.encodePacked(_data(TOKEN_IN, TOKEN_OUT), hex"0bad"), BOB
+        );
+        assertEq(entry.data(), "");
+        assertEq(entry.amountIn(), 3);
+        assertEq(IERC20(TOKEN_OUT).balanceOf(BOB), 7);
+    }
+
+    /// @dev Any other revert of a swap carrying a voucher reverts as it is.
+    function testOtherRevertsOfAVoucherSwapPassThrough() public {
+        bytes4 exceedsCapacity = bytes4(keccak256("ExceedsCapacity()"));
+        entry.setRefusal(exceedsCapacity);
+        deal(TOKEN_IN, address(entry), 3);
+        vm.expectRevert(exceedsCapacity);
+        executor.swap(
+            3, abi.encodePacked(_data(TOKEN_IN, TOKEN_OUT), hex"0bad"), BOB
+        );
+    }
+
     /// @dev The Rust encoder's bytes decode to its tokens: WBNB for USDT.
     function testDecodesRustEncodedData() public view {
         (,, address tokenIn, address tokenOut,) = executor.getTransferData(
@@ -221,6 +259,9 @@ abstract contract LiquidfiForkTest is TychoRouterTestSetup, LiquidfiDeployment {
         bytes4(keccak256("DiscountCallerMismatch()"));
     bytes4 internal constant DISCOUNT_EXPIRED =
         bytes4(keccak256("DiscountExpired()"));
+    bytes4 internal constant INSUFFICIENT_VAULT_BALANCE =
+        bytes4(keccak256("InsufficientVaultBalance()"));
+    bytes4 internal constant STALE_PRICE = bytes4(keccak256("StalePrice()"));
     /// @dev The pricing contract and its owner on both chains, which can add
     /// voucher signers.
     address internal constant PRICING =
@@ -347,25 +388,50 @@ abstract contract LiquidfiForkTest is TychoRouterTestSetup, LiquidfiDeployment {
         assertEq(_voucherSwap(tokenIn, tokenOut, amountIn, voucher), again);
     }
 
-    /// @dev A voucher issued to another caller, or past its deadline, reverts
-    /// the whole swap: the venue does not fall back to the standard price.
-    function _assertInvalidVouchersRevert(
+    /// @dev A voucher the venue refuses, issued to another caller or past its
+    /// deadline, does not revert the swap: the executor makes it again at the
+    /// standard price. A swap past the pair's capacity still reverts, voucher
+    /// or not.
+    function _assertRefusedVouchersFallBack(
         address tokenIn,
         address tokenOut,
-        uint256 amountIn
+        uint256 amountIn,
+        uint256 pastCapacity
     ) internal {
+        uint256 standard = _quote(tokenIn, tokenOut, amountIn);
         bytes memory otherCaller = _voucher(
             address(0xBEEF), tokenIn, tokenOut, ONE_BP, block.timestamp + 100
         );
-        _assertSwapReverts(
-            tokenIn, tokenOut, amountIn, otherCaller, DISCOUNT_CALLER_MISMATCH
+        uint256 snapshot = vm.snapshotState();
+        assertEq(
+            _voucherSwap(tokenIn, tokenOut, amountIn, otherCaller), standard
         );
+        vm.revertToState(snapshot);
         bytes memory expired = _voucher(
             address(router), tokenIn, tokenOut, ONE_BP, block.timestamp - 1
         );
-        _assertSwapReverts(
-            tokenIn, tokenOut, amountIn, expired, DISCOUNT_EXPIRED
+        assertEq(_voucherSwap(tokenIn, tokenOut, amountIn, expired), standard);
+
+        bytes memory valid = _voucher(
+            address(router), tokenIn, tokenOut, ONE_BP, block.timestamp + 100
         );
+        _assertSwapReverts(
+            tokenIn, tokenOut, pastCapacity, valid, EXCEEDS_CAPACITY
+        );
+    }
+
+    /// @dev Sells `amount` twice in one block; the second swap pays the quote
+    /// of `2 * amount` less what the first paid, to the wei or one under.
+    function _assertTwoSwapsPayTheirSumsQuote(
+        address tokenIn,
+        address tokenOut,
+        uint256 amount
+    ) internal {
+        uint256 first = _quote(tokenIn, tokenOut, amount);
+        uint256 both = _quote(tokenIn, tokenOut, 2 * amount);
+        assertEq(_voucherSwap(tokenIn, tokenOut, amount, ""), first);
+        uint256 second = _voucherSwap(tokenIn, tokenOut, amount, "");
+        assertApproxEqAbs(second, both - first, 1);
     }
 
     function _assertSwapReverts(
@@ -697,8 +763,34 @@ contract LiquidfiBscTest is LiquidfiForkTest {
         _assertVoucherPaysItsQuote(USDT, USDC, 100 ether);
     }
 
-    function testInvalidVouchersRevert() public {
-        _assertInvalidVouchersRevert(WBNB, USDT, 0.05 ether);
+    function testRefusedVouchersFallBackToTheStandardPrice() public {
+        _assertRefusedVouchersFallBack(WBNB, USDT, 0.05 ether, 50 ether);
+    }
+
+    /// @dev With 1 USDT in the vault, selling 0.05 WBNB (about 30 USDT)
+    /// reverts on the vault's balance, quoted or swapped.
+    function testVaultShortOfTheOutputReverts() public {
+        deal(USDT, VAULT, 1 ether);
+        vm.expectRevert(INSUFFICIENT_VAULT_BALANCE);
+        _quote(WBNB, USDT, 0.05 ether);
+        _assertSwapReverts(
+            WBNB, USDT, 0.05 ether, "", INSUFFICIENT_VAULT_BALANCE
+        );
+    }
+
+    /// @dev Past the block the last price push names, quotes and swaps revert.
+    function testExpiredPriceReverts() public {
+        vm.roll(block.number + 1000);
+        vm.expectRevert(STALE_PRICE);
+        _quote(WBNB, USDT, 0.05 ether);
+        _assertSwapReverts(WBNB, USDT, 0.05 ether, "", STALE_PRICE);
+    }
+
+    /// @dev Two swaps in one direction in one block pay together what the
+    /// quote of their sum pays, which is how the simulation continues a fill.
+    function testTwoSwapsInOneBlockPayTheirSumsQuote() public {
+        _assertTwoSwapsPayTheirSumsQuote(WBNB, USDT, 0.02 ether);
+        _assertTwoSwapsPayTheirSumsQuote(USDT, USDC, 400 ether);
     }
 
     /// @dev As for the standard swaps, each direction in its own test;
@@ -775,8 +867,12 @@ contract LiquidfiBaseTest is LiquidfiForkTest {
         _assertVoucherPaysItsQuote(USDC, WETH, 100e6);
     }
 
-    function testInvalidVouchersRevert() public {
-        _assertInvalidVouchersRevert(WETH, USDC, 0.1 ether);
+    function testRefusedVouchersFallBackToTheStandardPrice() public {
+        _assertRefusedVouchersFallBack(WETH, USDC, 0.1 ether, 5 ether);
+    }
+
+    function testTwoSwapsInOneBlockPayTheirSumsQuote() public {
+        _assertTwoSwapsPayTheirSumsQuote(WETH, USDC, 0.3 ether);
     }
 
     /// @dev `voucher_swap_gas` for Base is the higher of the two, rounded up.
@@ -786,5 +882,39 @@ contract LiquidfiBaseTest is LiquidfiForkTest {
 
     function testVoucherGasBuyWeth() public {
         _assertVoucherGas(USDC, WETH, 100e6, BASE_VOUCHER_SWAP_GAS);
+    }
+}
+
+/// @dev A voucher PancakeSwap's service issued to the Base TychoRouter, swapped
+/// through that router on a fork of the block it was fetched at. Skipped unless
+/// `LIQUIDFI_LIVE_PRICING_DATA` (the voucher's `pricingData`, selling WETH for
+/// USDC) and `LIQUIDFI_LIVE_FORK_BLOCK` are set; the voucher lasts about 100 s.
+contract LiquidfiBaseLiveVoucherTest is LiquidfiForkTest {
+    address internal constant WETH = 0x4200000000000000000000000000000000000006;
+    address internal constant USDC = 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913;
+
+    function getChain() public pure override returns (string memory) {
+        return "base";
+    }
+
+    function getForkBlock() public view override returns (uint256) {
+        return vm.envOr("LIQUIDFI_LIVE_FORK_BLOCK", uint256(68500000));
+    }
+
+    function productionRouter() internal pure override returns (address) {
+        return 0xd374c00614f95492D816b5957E3797ce3f0c445C;
+    }
+
+    function testLiveVoucherPaysItsQuoteThroughTheProductionRouter() public {
+        bytes memory voucher = vm.envOr("LIQUIDFI_LIVE_PRICING_DATA", bytes(""));
+        vm.skip(voucher.length == 0);
+        _useProductionRouter();
+        uint256 discounted = _quote(WETH, USDC, 0.1 ether, voucher);
+        assertGt(discounted, _quote(WETH, USDC, 0.1 ether));
+        // The production router keeps what a swap pays above the route's
+        // expected output, so the vault's payout is what the voucher bought.
+        uint256 vaultBefore = IERC20(USDC).balanceOf(VAULT);
+        _voucherSwap(WETH, USDC, 0.1 ether, voucher);
+        assertEq(vaultBefore - IERC20(USDC).balanceOf(VAULT), discounted);
     }
 }

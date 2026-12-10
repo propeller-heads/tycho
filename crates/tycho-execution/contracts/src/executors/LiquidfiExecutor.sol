@@ -20,6 +20,20 @@ interface ILiquidfiEntry {
     ) external returns (uint256 fromAmount, uint256 toAmount);
 }
 
+/// @dev The errors LiquidFi's pricing contract raises for a discount voucher
+/// it refuses (verified `ILiquidFiPricing`). A revoked voucher reverts with
+/// `VoucherAlreadyUsed`.
+interface ILiquidfiVoucherErrors {
+    error DiscountExpired();
+    error DiscountExceedsCap();
+    error DiscountCallerMismatch();
+    error DiscountOriginMismatch();
+    error DiscountTokenMismatch();
+    error VoucherAlreadyUsed();
+    error SingleUseVoucherRequiresOrigin();
+    error InvalidDiscountSignature();
+}
+
 /// @title LiquidfiExecutor
 /// @notice Swaps through LiquidFi's entry, which the TychoRouter funds with the
 /// input before this executor runs.
@@ -29,6 +43,13 @@ interface ILiquidfiEntry {
 ///
 /// Data, at least 40 bytes: tokenIn (20) | tokenOut (20) | pricingData (rest,
 /// forwarded unchanged as the entry's `data`; empty for the standard price).
+///
+/// A discount voucher is optional: when the venue refuses the one a swap
+/// carries (expired in flight, revoked, signed by a signer it no longer trusts,
+/// above a lowered cap), the swap is made again at the standard price instead
+/// of reverting the route. The refused attempt reverts inside the entry, so the
+/// input is still there for the second one. Any other revert, such as one past
+/// the pair's capacity or on an expired price, reverts the swap as it is.
 contract LiquidfiExecutor is IExecutor {
     error LiquidfiExecutor__InvalidDataLength();
     error LiquidfiExecutor__InvalidToken();
@@ -55,19 +76,36 @@ contract LiquidfiExecutor is IExecutor {
     }
 
     /// @inheritdoc IExecutor
-    // IExecutor is payable for delegatecall from the router; LiquidFi swaps use
-    // ERC20s only.
-    // slither-disable-next-line locked-ether
+    // slither-disable-next-line locked-ether IExecutor is payable for delegatecall from the router; LiquidFi swaps use ERC20s only.
     function swap(uint256 amountIn, bytes calldata data, address receiver)
         external
         payable
     {
         if (amountIn == 0) revert LiquidfiExecutor__ZeroAmount();
         (address tokenIn, address tokenOut) = _decodeTokens(data);
+        bytes calldata voucher = data[40:];
+        if (voucher.length == 0) {
+            // slither-disable-next-line unused-return The Dispatcher derives the output from balance diffs, not from return values.
+            liquidfiEntry.swapWithContractBalance(
+                tokenIn, tokenOut, 0, receiver, voucher
+            );
+            return;
+        }
         // slither-disable-next-line unused-return The Dispatcher derives the output from balance diffs, not from return values.
-        liquidfiEntry.swapWithContractBalance(
-            tokenIn, tokenOut, 0, receiver, data[40:]
-        );
+        try liquidfiEntry.swapWithContractBalance(
+            tokenIn, tokenOut, 0, receiver, voucher
+        ) {}
+        catch (bytes memory reason) {
+            if (!_isVoucherRefusal(reason)) {
+                assembly ("memory-safe") {
+                    revert(add(reason, 32), mload(reason))
+                }
+            }
+            // slither-disable-next-line unused-return The Dispatcher derives the output from balance diffs, not from return values.
+            liquidfiEntry.swapWithContractBalance(
+                tokenIn, tokenOut, 0, receiver, ""
+            );
+        }
     }
 
     /// @inheritdoc IExecutor
@@ -90,6 +128,29 @@ contract LiquidfiExecutor is IExecutor {
             tokenOut,
             false
         );
+    }
+
+    /// @dev Whether `reason` is one of the venue's voucher refusals.
+    function _isVoucherRefusal(bytes memory reason)
+        internal
+        pure
+        returns (bool)
+    {
+        if (reason.length != 4) return false;
+        bytes4 selector = bytes4(reason);
+        return selector == ILiquidfiVoucherErrors.DiscountExpired.selector
+            || selector == ILiquidfiVoucherErrors.DiscountExceedsCap.selector
+            || selector
+                == ILiquidfiVoucherErrors.DiscountCallerMismatch.selector
+            || selector
+                == ILiquidfiVoucherErrors.DiscountOriginMismatch.selector
+            || selector == ILiquidfiVoucherErrors.DiscountTokenMismatch.selector
+            || selector == ILiquidfiVoucherErrors.VoucherAlreadyUsed.selector
+            || selector
+                == ILiquidfiVoucherErrors.SingleUseVoucherRequiresOrigin
+                .selector
+            || selector
+                == ILiquidfiVoucherErrors.InvalidDiscountSignature.selector;
     }
 
     function _decodeTokens(bytes calldata data)

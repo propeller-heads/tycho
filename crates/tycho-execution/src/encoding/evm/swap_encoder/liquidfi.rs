@@ -7,7 +7,7 @@ use alloy::{
     primitives::{Address, U256},
     sol_types::SolValue,
 };
-use tracing::debug;
+use tracing::{debug, warn};
 use tycho_common::{models::Chain, Bytes};
 
 use crate::encoding::{
@@ -33,11 +33,12 @@ alloy::sol! {
 }
 
 /// The seconds a voucher must have left for a swap to carry it: the transaction has to land
-/// before its deadline, or the venue reverts the whole swap.
-pub(super) const VOUCHER_MIN_REMAINING_SECS: u64 = 15;
+/// before the deadline for the discount to apply. Half the margin the feed keeps before it stops
+/// quoting with a voucher (30 s), so a route priced from a fresh snapshot still carries one.
+const VOUCHER_MIN_REMAINING_SECS: u64 = 15;
 
 /// The chains LiquidFi's entry is deployed on, at one address.
-pub(super) const LIQUIDFI_CHAINS: [Chain; 2] = [Chain::Base, Chain::Bsc];
+const LIQUIDFI_CHAINS: [Chain; 2] = [Chain::Base, Chain::Bsc];
 
 /// Encodes a LiquidFi swap as tokenIn (20 bytes) and tokenOut (20), followed by a discount
 /// voucher's `pricingData` when the component carries a usable one for the swap's direction,
@@ -47,9 +48,11 @@ pub(super) const LIQUIDFI_CHAINS: [Chain; 2] = [Chain::Base, Chain::Bsc];
 /// [`LIQUIDFI_VOUCHER_ATTRIBUTE_PREFIX`] and the sold token) when its quotes for that direction
 /// include the discount. The encoder sends it only when the venue would accept it from this
 /// router: reusable (no origin, nonce zero), issued to the router that calls the entry, for this
-/// direction, and with at least [`VOUCHER_MIN_REMAINING_SECS`] left. A voucher the venue would
-/// refuse reverts the whole swap, so otherwise the swap goes without one, at the standard price,
-/// which is at most the discount below the quote.
+/// direction, and with at least [`VOUCHER_MIN_REMAINING_SECS`] left. Otherwise the swap goes
+/// without one, at the standard price, at most the discount below the quote; a voucher that does
+/// not fit this router or the feed's checks is logged as a warning, since every such swap then
+/// fills short of its quote. `LiquidfiExecutor` also falls back to the standard price when the
+/// venue refuses a voucher it was sent.
 ///
 /// The swap carries no minimum of its own: the venue reverts a swap past its capacity rather than
 /// filling part of it, and the route's `min_amount_out` is the price check.
@@ -95,10 +98,13 @@ impl SwapEncoder for LiquidfiSwapEncoder {
             return Err(invalid(swap, format!("swaps {token_in} for itself")));
         }
         for token in [token_in, token_out] {
-            if token.len() != 20 ||
-                token.iter().all(|byte| *byte == 0) ||
-                *token == *ROUTER_ETH_ADDRESS
-            {
+            if token.len() != 20 {
+                return Err(invalid(
+                    swap,
+                    format!("trades {token}, which is not a 20-byte address"),
+                ));
+            }
+            if token.iter().all(|byte| *byte == 0) || *token == *ROUTER_ETH_ADDRESS {
                 return Err(invalid(swap, format!("trades {token}, which is not an ERC20")));
             }
             if !component.tokens.contains(token) {
@@ -110,11 +116,26 @@ impl SwapEncoder for LiquidfiSwapEncoder {
         data.extend_from_slice(token_out);
         let key = format!("{LIQUIDFI_VOUCHER_ATTRIBUTE_PREFIX}{token_in}");
         if let Some(voucher) = component.static_attributes.get(&key) {
-            match check_voucher(voucher, swap, encoding_context, unix_now()) {
-                Ok(()) => data.extend_from_slice(voucher),
-                Err(reason) => {
-                    debug!(component = %component.id, reason, "sending LiquidFi swap without its voucher");
-                }
+            match voucher_deadline(voucher, swap, encoding_context) {
+                Err(reason) => warn!(
+                    component = %component.id,
+                    reason,
+                    "LiquidFi voucher does not fit this swap; it fills without the discount its quote included"
+                ),
+                Ok(deadline) => match unix_now() {
+                    Some(now) if deadline >= U256::from(now + VOUCHER_MIN_REMAINING_SECS) => {
+                        data.extend_from_slice(voucher);
+                    }
+                    Some(_) => debug!(
+                        component = %component.id,
+                        %deadline,
+                        "LiquidFi voucher expires too soon; sending the swap without it"
+                    ),
+                    None => warn!(
+                        component = %component.id,
+                        "the system clock reads before 1970; sending the LiquidFi swap without its voucher"
+                    ),
+                },
             }
         }
         Ok(data)
@@ -129,26 +150,30 @@ impl SwapEncoder for LiquidfiSwapEncoder {
     }
 }
 
-fn unix_now() -> u64 {
+/// Seconds since the epoch; `None` when the clock reads earlier.
+fn unix_now() -> Option<u64> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
+        .ok()
         .map(|elapsed| elapsed.as_secs())
-        .unwrap_or_default()
 }
 
-/// Whether the venue accepts `pricing_data` for `swap` through the router of `context` at `now`
-/// (seconds since the epoch), or why not.
-fn check_voucher(
+/// The deadline of `pricing_data` when the venue accepts it for `swap` through the router of
+/// `context`, or why it does not. The feed publishes only vouchers that pass these checks, so a
+/// failure means the feed and this encoder disagree (another router, a format change).
+fn voucher_deadline(
     pricing_data: &Bytes,
     swap: &Swap,
     context: &EncodingContext,
-    now: u64,
-) -> Result<(), String> {
+) -> Result<U256, String> {
     let (voucher, _signature) =
         <(DiscountVoucher, alloy::primitives::Bytes)>::abi_decode_params(pricing_data)
             .map_err(|e| format!("the voucher does not decode: {e}"))?;
-    if !voucher.nonce.is_zero() || voucher.origin != Address::ZERO {
+    if !voucher.nonce.is_zero() {
         return Err("the voucher is single-use".to_string());
+    }
+    if voucher.origin != Address::ZERO {
+        return Err(format!("the voucher is bound to the transaction sender {}", voucher.origin));
     }
     let caller = context
         .router_address
@@ -165,10 +190,7 @@ fn check_voucher(
     {
         return Err("the voucher is for another direction".to_string());
     }
-    if voucher.deadline < U256::from(now) + U256::from(VOUCHER_MIN_REMAINING_SECS) {
-        return Err(format!("the voucher expires at {}, too soon", voucher.deadline));
-    }
-    Ok(())
+    Ok(voucher.deadline)
 }
 
 fn invalid(swap: &Swap, reason: impl std::fmt::Display) -> EncodingError {
@@ -285,7 +307,7 @@ mod tests {
         USDT,
         "not an ERC20"
     )]
-    #[case::not_an_address(component(), "0x4200", USDT, "not an ERC20")]
+    #[case::not_an_address(component(), "0x4200", USDT, "not a 20-byte address")]
     fn test_encode_liquidfi_refuses_swap(
         #[case] component: ProtocolComponent,
         #[case] token_in: &str,
@@ -302,9 +324,13 @@ mod tests {
     /// A reusable voucher's `pricingData` for `caller` selling WBNB for USDT, with a dummy
     /// signature: the encoder checks the voucher's terms, the venue its signature.
     fn voucher(caller: &str, nonce: u64, deadline: u64) -> Bytes {
+        voucher_from(caller, Address::ZERO, nonce, deadline)
+    }
+
+    fn voucher_from(caller: &str, origin: Address, nonce: u64, deadline: u64) -> Bytes {
         let voucher = DiscountVoucher {
             caller: Address::from_str(caller).unwrap(),
-            origin: Address::ZERO,
+            origin,
             fromToken: Address::from_str(WBNB).unwrap(),
             toToken: Address::from_str(USDT).unwrap(),
             discountMillibps: U256::from(2_000u16),
@@ -338,19 +364,26 @@ mod tests {
     }
 
     fn later() -> u64 {
-        unix_now() + 100
+        unix_now().unwrap() + 100
     }
 
-    /// A usable voucher for the swap's direction follows the tokens unchanged.
+    /// A usable voucher for the swap's direction follows the tokens unchanged: WBNB, USDT, then
+    /// the voucher (for the router, selling WBNB for USDT, 2000, nonce 0, deadline 4,000,000,000)
+    /// and its signature.
     #[test]
     fn test_encode_liquidfi_appends_a_usable_voucher() {
-        let pricing_data = voucher(ROUTER, 0, later());
-        let swap = swap(with_voucher(WBNB, pricing_data.clone()), WBNB, USDT);
+        let selling_wbnb = swap(with_voucher(WBNB, voucher(ROUTER, 0, 4_000_000_000)), WBNB, USDT);
 
-        let encoded = encode_through(&swap, Some(ROUTER));
+        let encoded = encode_through(&selling_wbnb, Some(ROUTER));
 
-        let tokens = encode_through(&self::swap(component(), WBNB, USDT), Some(ROUTER));
-        assert_eq!(encoded, [tokens, pricing_data.to_vec()].concat());
+        assert_eq!(
+            hex::encode(encoded),
+            concat!(
+                "bb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c",
+                "55d398326f99059ff775485246999027b3197955",
+                "000000000000000000000000ee7ece626064bda1c6afdb8a281afe44eabd32420000000000000000000000000000000000000000000000000000000000000000000000000000000000000000bb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c00000000000000000000000055d398326f99059ff775485246999027b319795500000000000000000000000000000000000000000000000000000000000007d0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000ee6b280000000000000000000000000000000000000000000000000000000000000001000000000000000000000000000000000000000000000000000000000000000041070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070700000000000000000000000000000000000000000000000000000000000000"
+            )
+        );
     }
 
     /// A voucher the venue would refuse from this router is left out, and the swap trades at the
@@ -358,7 +391,11 @@ mod tests {
     #[rstest]
     #[case::another_caller(voucher(OTHER, 0, later()), Some(ROUTER))]
     #[case::single_use(voucher(ROUTER, 1, later()), Some(ROUTER))]
-    #[case::expiring(voucher(ROUTER, 0, unix_now() + VOUCHER_MIN_REMAINING_SECS - 1), Some(ROUTER))]
+    #[case::bound_to_a_sender(
+        voucher_from(ROUTER, Address::repeat_byte(9), 0, later()),
+        Some(ROUTER)
+    )]
+    #[case::expiring(voucher(ROUTER, 0, unix_now().unwrap() + VOUCHER_MIN_REMAINING_SECS - 1), Some(ROUTER))]
     #[case::unknown_router(voucher(ROUTER, 0, later()), None)]
     #[case::not_a_voucher(Bytes::from(vec![1u8; 31]), Some(ROUTER))]
     fn test_encode_liquidfi_leaves_out_an_unusable_voucher(
