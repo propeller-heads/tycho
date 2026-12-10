@@ -3,7 +3,10 @@
 use alloy::{
     eips::BlockId,
     primitives::U256,
-    providers::{Provider, RootProvider},
+    providers::{
+        bindings::IMulticall3::{aggregate3Call, Call3, Result as Result3},
+        Provider, RootProvider, MULTICALL3_ADDRESS,
+    },
     rpc::types::{BlockOverrides, TransactionInput, TransactionRequest},
     sol_types::SolCall,
     transports::{RpcError, TransportErrorKind},
@@ -12,8 +15,7 @@ use reqwest::Url;
 use tokio::sync::OnceCell;
 
 use crate::{
-    pamm::protocols::liquidfi::models::{aggregate3Call, Call3, LiquidfiSupportedChain, Result3},
-    snapshot_feed::errors::FeedError,
+    pamm::protocols::liquidfi::models::LiquidfiSupportedChain, snapshot_feed::errors::FeedError,
 };
 
 /// Which state a batch reads.
@@ -45,17 +47,17 @@ pub(super) struct LiquidfiClient {
 
 impl LiquidfiClient {
     /// Fails for a URL that does not parse or is not `http`/`https`.
-    pub(super) fn new(rpc_url: &str, chain: LiquidfiSupportedChain) -> Result<Self, FeedError> {
+    pub(super) fn new(rpc_url: String, chain: LiquidfiSupportedChain) -> Result<Self, FeedError> {
         let invalid = |reason: &dyn std::fmt::Display| {
             FeedError::InvalidInput(format!("LiquidFi RPC URL (omitted): {reason}"))
         };
         // A URL parse error names what is wrong, never the URL.
-        let url = Url::parse(rpc_url).map_err(|error| invalid(&error))?;
+        let url = Url::parse(&rpc_url).map_err(|error| invalid(&error))?;
         if !matches!(url.scheme(), "http" | "https") {
             return Err(invalid(&"the scheme must be http or https"));
         }
         Ok(Self {
-            rpc_urls: [rpc_url.to_string(), url.to_string()],
+            rpc_urls: [rpc_url, url.to_string()],
             provider: RootProvider::new_http(url),
             chain,
             chain_verified: OnceCell::new(),
@@ -94,7 +96,7 @@ impl LiquidfiClient {
     ) -> Result<Vec<Result3>, FeedError> {
         let expected = calls.len();
         let request = TransactionRequest::default()
-            .to(self.chain.multicall())
+            .to(MULTICALL3_ADDRESS)
             .input(TransactionInput::new(
                 aggregate3Call { calls }
                     .abi_encode()

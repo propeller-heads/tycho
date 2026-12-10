@@ -109,10 +109,10 @@ impl LiquidfiFeedBuilder {
                 "LiquidFi min_tvl_usd must be finite and not negative, got {min_tvl_usd}"
             )));
         }
-        let client = LiquidfiClient::new(&self.rpc_url, chain)?;
+        let client = LiquidfiClient::new(self.rpc_url, chain)?;
         let vouchers = self
             .vouchers
-            .map(|config| VoucherClient::new(&config, chain).map(Vouchers::new))
+            .map(|config| VoucherClient::new(config, chain).map(Vouchers::new))
             .transpose()?;
         let usd_quote_tokens = usd_stablecoins_for_chain(chain.chain()).unwrap_or_default();
         Ok(LiquidfiFeed {

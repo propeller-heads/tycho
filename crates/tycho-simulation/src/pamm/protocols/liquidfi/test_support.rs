@@ -9,6 +9,12 @@ use std::{
 
 use alloy::{
     primitives::{address, Address, U256},
+    providers::{
+        bindings::IMulticall3::{
+            aggregate3Call, getBlockNumberCall, getCurrentBlockTimestampCall, Result as Result3,
+        },
+        MULTICALL3_ADDRESS,
+    },
     sol_types::{SolCall, SolValue},
 };
 use num_bigint::BigUint;
@@ -23,10 +29,9 @@ use crate::{
         ladder::Ladder,
         protocols::liquidfi::{
             models::{
-                aggregate3Call, balanceOfCall, getBlockNumberCall, getCurrentBlockTimestampCall,
-                getPairCumulativesCall, getPairGlobalConfigCall, getSupportedPairsCall,
-                pricingCall, quoteExactInputCall, vaultCall, DiscountVoucher, IVoucherQuote,
-                LiquidfiSupportedChain, Result3, TokenPair,
+                balanceOfCall, getPairCumulativesCall, getPairGlobalConfigCall,
+                getSupportedPairsCall, pricingCall, quoteExactInputCall, vaultCall,
+                DiscountVoucher, IVoucherQuote, LiquidfiSupportedChain, TokenPair,
             },
             state::LiquidfiState,
         },
@@ -161,6 +166,9 @@ pub(super) struct FakeVenue {
     pub balances: HashMap<Address, u128>,
     /// Every quote reverts, as for an expired price.
     pub stale: bool,
+    /// Every quote succeeds with an answer that does not decode, as after an upgrade that
+    /// changed the entry's return shape.
+    pub short_quotes: bool,
     /// Every quote with a voucher reverts, as for a revoked one.
     pub refuses_vouchers: bool,
 }
@@ -206,6 +214,7 @@ impl FakeVenue {
             ],
             balances: HashMap::from([(USDT, 30_000 * ONE), (WBNB, 50 * ONE), (USDC, 20_000 * ONE)]),
             stale: false,
+            short_quotes: false,
             refuses_vouchers: false,
         }
     }
@@ -263,7 +272,7 @@ impl FakeVenue {
     /// The answer to one Multicall3 call at `block`, `None` for a call that reverts.
     fn answer(&self, target: Address, data: &[u8], block: u64) -> Option<Vec<u8>> {
         let selector: [u8; 4] = data.get(..4)?.try_into().ok()?;
-        let multicall = LiquidfiSupportedChain::Bsc.multicall();
+        let multicall = MULTICALL3_ADDRESS;
         let entry = LiquidfiSupportedChain::Bsc.entry();
         match (target, selector) {
             (t, getBlockNumberCall::SELECTOR) if t == multicall => {
@@ -282,6 +291,11 @@ impl FakeVenue {
             }
             (t, pricingCall::SELECTOR) if t == entry => Some(self.pricing.abi_encode()),
             (t, vaultCall::SELECTOR) if t == entry => Some(self.vault.abi_encode()),
+            (t, quoteExactInputCall::SELECTOR | IVoucherQuote::quoteExactInputCall::SELECTOR)
+                if t == entry && self.short_quotes =>
+            {
+                Some(vec![1u8; 31])
+            }
             (t, quoteExactInputCall::SELECTOR) if t == entry => {
                 let call = quoteExactInputCall::abi_decode(data).ok()?;
                 let output = self.quote(call.fromToken, call.toToken, call.fromAmount)?;

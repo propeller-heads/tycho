@@ -24,14 +24,20 @@
 //! | Entry    | `0x114B11ae066A7785452c4570b42Fff1b7fa5b001` | beacon proxy; swaps and quotes     |
 //! | Pricing  | `0x19F45175E813338fc79E972601a0ceC7182BdDc8` | UUPS proxy, read from the entry    |
 //! | Vault    | `0x8d6fCF96253cD9C828b7C5D37eBcC1E1F0D7aA5e` | every pair's inventory             |
+//! | Beacon   | `0xd477349548e0515e5a68cce75942771c49e9bdf3` | the entry's implementation         |
+//! | Owner    | `0x0451b8C0079d4e515442dAEa146345Ae1C81CE4e` | upgrades beacon, pricing and vault |
 //!
 //! The feed reads the pricing contract and vault from the entry on every poll, and the entry's
 //! public views only: `getSupportedPairs`, `pricing`, `vault` and `quoteExactInput`, and the
-//! pricing contract's `getPairGlobalConfig` and `getPairCumulatives`. The pricing implementation
-//! was last replaced on 2026-11-24 (BSC 135,443,491, Base 61,621,146).
+//! pricing contract's `getPairGlobalConfig` and `getPairCumulatives`. As of 2026-12-10 the
+//! pricing implementation was last replaced on 2026-11-24 (BSC 135,443,491, Base 61,621,146); an
+//! upgrade of the beacon can change the entry's swap and with it the measured gas.
 //!
 //! # Known limits
 //!
+//! - The entry pays out of the vault with an allowance the vault gives it, which the feed does not
+//!   read: it was the maximum for every pair token as of 2026-12-10. If the owner lowered it,
+//!   quotes would still succeed while swaps revert.
 //! - Interpolating between samples never pays more than the venue: its price only worsens with
 //!   size. Sixteen samples kept the shortfall within 0.02 bp of the entry's quotes on every pair
 //!   (2026-12-10, 400 sizes per direction).
@@ -60,10 +66,10 @@
 //!   samples include the discount, and publishes the voucher in the component's static attributes
 //!   (`voucher:<sold token>`) for the encoder. A direction the service declines, or whose voucher
 //!   the entry refuses on the probe (revoked), is quoted at the standard price and asked again a
-//!   minute later; a failed request is retried after 15 s. A voucher the entry refuses at execution
-//!   reverts the whole swap, and a route encoded with a voucher another router would call fails the
-//!   same way, so the encoder sends one only from the router it was issued to and with 15 s or more
-//!   left.
+//!   minute later; a failed request is retried after 15 s. The encoder sends a voucher only through
+//!   the router it was issued to and with 15 s or more left, and tycho-execution's executor makes
+//!   the swap again at the standard price when the entry refuses the voucher at execution; either
+//!   way that swap fills up to the discount short of its quote.
 //! - The gas a swap reports (`models::LiquidfiSupportedChain::swap_gas`, or `voucher_swap_gas` for
 //!   a direction quoted with a voucher) is a measured constant; the estimate only ranks routes, and
 //!   the transaction's gas limit comes from the node.

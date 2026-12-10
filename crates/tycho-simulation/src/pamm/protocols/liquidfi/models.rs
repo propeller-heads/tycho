@@ -1,4 +1,5 @@
-//! The ABI the feed reads LiquidFi through, and the chains it is deployed on with their tuning.
+//! The ABI the feed reads LiquidFi through, from the verified `LiquidFiEntry` and its
+//! `ILiquidFiPricing` interface, and the chains it is deployed on with their tuning.
 
 use std::time::Duration;
 
@@ -12,25 +13,6 @@ use tycho_common::models::Chain;
 use crate::snapshot_feed::errors::FeedError;
 
 sol! {
-    /// One call of a Multicall3 batch.
-    #[derive(Debug)]
-    struct Call3 {
-        address target;
-        bool allowFailure;
-        bytes callData;
-    }
-
-    /// One call's result in a Multicall3 batch.
-    #[derive(Debug)]
-    struct Result3 {
-        bool success;
-        bytes returnData;
-    }
-
-    function aggregate3(Call3[] calls) external payable returns (Result3[] returnData);
-    function getBlockNumber() external view returns (uint256 blockNumber);
-    function getCurrentBlockTimestamp() external view returns (uint256 timestamp);
-
     /// One pair the entry trades, its tokens in address order. Its position in
     /// `getSupportedPairs` plus one is its id on the pricing contract.
     #[derive(Debug, PartialEq, Eq)]
@@ -45,7 +27,8 @@ sol! {
     function quoteExactInput(address fromToken, address toToken, uint256 fromAmount)
         external view returns (uint256 toAmount);
 
-    /// The most of each token a pair takes as input between two price pushes.
+    /// An upper bound on each token a pair takes as input between two price pushes: the
+    /// venue may stop accepting input before it.
     function getPairGlobalConfig(uint256 pairId)
         external view returns (uint256 maxInput0, uint256 maxInput1);
     /// The input of each token a pair has taken since the last price push.
@@ -125,15 +108,6 @@ impl LiquidfiSupportedChain {
         }
     }
 
-    /// The Multicall3 deployment the feed batches its reads through.
-    pub(super) fn multicall(self) -> Address {
-        match self {
-            LiquidfiSupportedChain::Bsc | LiquidfiSupportedChain::Base => {
-                address!("ca11bde05977b3631167028862be2a173976ca11")
-            }
-        }
-    }
-
     /// How far behind the local clock a read's block may be before the poll is refused.
     ///
     /// The operator pushes a new price every 3 to 4.5 s (median per pair over 24 h to
@@ -158,8 +132,8 @@ impl LiquidfiSupportedChain {
     ///
     /// Measured by tycho-execution's `Liquidfi.t.sol` (`testGas*`, every account cold, each
     /// direction in its own test) and rounded up from the highest direction per chain: on BSC at
-    /// 138,509,000 selling USDC for USDT (186,007; the WBNB pair 172,381 to 177,944), and on Base
-    /// at 68,500,000 selling WETH for USDC (188,805; buying WETH 183,354). The gas tests assert
+    /// 138,509,000 selling USDC for USDT (186,173; the WBNB pair 172,548 to 178,111), and on Base
+    /// at 68,500,000 selling WETH for USDC (188,972; buying WETH 183,520). The gas tests assert
     /// each swap stays within its chain's value here; change both together, and re-measure when
     /// the entry or its pricing contract is upgraded.
     pub(super) fn swap_gas(self) -> u64 {
@@ -171,8 +145,8 @@ impl LiquidfiSupportedChain {
 
     /// [`Self::swap_gas`] for a swap carrying a discount voucher, which the venue checks against
     /// its signers: about 23k more. Measured the same way (`testVoucherGas*`, vouchers signed by a
-    /// signer the test registers): on BSC up to 209,620 (buying USDC with USDT) and on Base up to
-    /// 212,190 (selling WETH), rounded up.
+    /// signer the test registers): on BSC up to 209,819 (selling USDC for USDT) and on Base up to
+    /// 212,389 (selling WETH), rounded up.
     pub(super) fn voucher_swap_gas(self) -> u64 {
         match self {
             LiquidfiSupportedChain::Bsc => 210_000,
