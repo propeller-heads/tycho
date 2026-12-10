@@ -4,19 +4,21 @@ Some venues price off the chain. Instead of pool state Tycho reads from the chai
 
 Two kinds share that shape, and the difference shows at execution:
 
-* **RFQ market makers** — Aqua0, Bebop, Hashflow, Liquorice and Native. The streamed book prices **indicatively**, for simulation; at encoding time the maker signs a **binding** quote, firm for a few seconds (longer for Aqua0, see below), and may decline the trade.
-* **Off-chain-priced pAMMs** — Metric, ElFomoFi and Hanji. The book prices a pool you execute against directly: there is no quote to request and nothing to sign. ElFomoFi's and Hanji's feeds read their books from the chain over JSON-RPC rather than from a venue API, so they need an RPC node of the chain and no credentials.
+* **RFQ market makers** — Aqua0, Bebop, Euclid, Hashflow, Liquorice and Native. The streamed book prices **indicatively**, for simulation; at encoding time the maker signs a **binding** quote, firm for a few seconds (longer for Aqua0, see below), and may decline the trade.
+* **Off-chain-priced pAMMs** — Metric, ElFomoFi, Hanji and BaiBai. The book prices a pool you execute against directly: there is no quote to request and nothing to sign. The ElFomoFi, Hanji and BaiBai feeds read their books from the chain over JSON-RPC rather than from a venue API, so they need an RPC node of the chain and no credentials.
 
 | Protocol    | Kind | Simulation Time | Credentials | Chains                                            | Protocol system  |
 |-------------|------|-----------------|-------------|---------------------------------------------------|------------------|
 | `aqua0`     | RFQ  | -               | None        | Base, Arbitrum, Polygon, Robinhood, Arc           | `rfq:aqua0`      |
 | `bebop`     | RFQ  | 0.5 µs          | Required    | Ethereum, BSC, Polygon, Base, Arbitrum, Robinhood | `rfq:bebop`      |
+| `euclid`    | RFQ  | -               | None        | Ethereum                                          | `rfq:euclid`     |
 | `hashflow`  | RFQ  | 0.4 µs          | Required    | Ethereum, BSC, Polygon, Base, Arbitrum            | `rfq:hashflow`   |
 | `liquorice` | RFQ  | 0.4 µs          | Required    | Ethereum, Arbitrum                                | `rfq:liquorice`  |
 | `native`    | RFQ  | 0.4 µs          | Required    | Ethereum, Base, Arbitrum, BSC, Robinhood          | `rfq:native`     |
 | `metric`    | pAMM | -               | Required    | Ethereum, BSC, Polygon, Base, Arbitrum, Robinhood | `rfq:metric`     |
 | `elfomofi`  | pAMM | -               | None        | Base, BSC, Robinhood                              | `pamm:elfomofi`  |
 | `hanji`     | pAMM | -               | None        | Base                                              | `pamm:hanji`     |
+| `baibai`    | pAMM | -               | None        | Base                                              | `pamm:baibai`    |
 
 A feed runs wherever its venue prices, which is what the table lists. Settling a swap against one additionally needs a Tycho executor for that venue on that chain; `config/executor_addresses.json` in tycho-execution lists the deployments.
 
@@ -26,7 +28,7 @@ On Ethereum, Metric is also available as a pAMM venue on the [pAMM price level s
 
 The book-feed quickstart is similar to the other protocols [quickstart](../).
 
-See the code <a href="https://github.com/propeller-heads/tycho-indexer/tree/main/crates/tycho-simulation/examples/book_quickstart" target="_blank" rel="noopener noreferrer">here</a>. As of now, <a href="https://docs.aqua0.xyz/docs/developers/tycho-rfq" target="_blank" rel="noopener noreferrer">Aqua0</a>, <a href="https://docs.bebop.xyz/bebop/bebop-api-pmm-rfq/pmm-rfq-api-intro" target="_blank" rel="noopener noreferrer">Bebop</a>, <a href="https://docs.hashflow.com/hashflow/taker/getting-started-api-v3" target="_blank" rel="noopener noreferrer">Hashflow</a>, <a href="https://liquorice.tech/" target="_blank" rel="noopener noreferrer">Liquorice</a>, <a href="https://docs.native.org/" target="_blank" rel="noopener noreferrer">Native</a>, <a href="https://docs.metric.xyz/" target="_blank" rel="noopener noreferrer">Metric</a> and <a href="https://elfomo.fi/" target="_blank" rel="noopener noreferrer">ElFomoFi</a> are the only supported providers.
+See the code <a href="https://github.com/propeller-heads/tycho-indexer/tree/main/crates/tycho-simulation/examples/book_quickstart" target="_blank" rel="noopener noreferrer">here</a>. As of now, <a href="https://docs.aqua0.xyz/docs/developers/tycho-rfq" target="_blank" rel="noopener noreferrer">Aqua0</a>, <a href="https://docs.bebop.xyz/bebop/bebop-api-pmm-rfq/pmm-rfq-api-intro" target="_blank" rel="noopener noreferrer">Bebop</a>, <a href="https://www.euclidprotocol.io/" target="_blank" rel="noopener noreferrer">Euclid</a>, <a href="https://docs.hashflow.com/hashflow/taker/getting-started-api-v3" target="_blank" rel="noopener noreferrer">Hashflow</a>, <a href="https://liquorice.tech/" target="_blank" rel="noopener noreferrer">Liquorice</a>, <a href="https://docs.native.org/" target="_blank" rel="noopener noreferrer">Native</a>, <a href="https://docs.metric.xyz/" target="_blank" rel="noopener noreferrer">Metric</a> and <a href="https://elfomo.fi/" target="_blank" rel="noopener noreferrer">ElFomoFi</a> are the only supported providers.
 
 The feed builders take credentials as plain arguments; how you obtain them is up to your application. The example reads them from the environment, so set the ones for the providers you want, plus your private key if you wish to execute against the Tycho Router:
 
@@ -40,6 +42,7 @@ export LIQUORICE_KEY=<your-liquorice-api-key>
 export NATIVE_API_KEY=<your-native-api-key>
 export AQUA0_ENABLED=true # Aqua0's API is public and needs no key
 export METRIC_API_KEY=<your-metric-trading-key>
+export EUCLID_ENABLED=true # Euclid needs no credentials; this opts the example in
 export PRIVATE_KEY=<your-wallet-private-key>
 ```
 
@@ -94,7 +97,7 @@ To get token information from Tycho Indexer RPC please use [load\_all\_tokens](s
 
 ### Book feeds
 
-Each venue has its own feed type (`Aqua0Feed`, `BebopFeed`, `HashflowFeed`, `LiquoriceFeed`, `NativeFeed`, `MetricFeed`, `ElfomofiFeed`), built from a shared `BookFeedConfig` plus provider-specific credentials and options. Every feed implements the `SnapshotFeed` trait — a live price feed that publishes the provider's latest complete set of books, or withdraws when nothing is servable (before the first set arrives, and after one goes stale). You read it through `BookFeedStreams`, which owns the channels and the feed tasks: each feed runs in its own task and hands you the newest set through a watch channel, so falling behind costs you skipped snapshots rather than a stalled venue connection. Binding quotes are not part of the feed — for the RFQ venues, the states it emits request them at encoding time through their embedded client.
+Each venue has its own feed type (`Aqua0Feed`, `BebopFeed`, `EuclidFeed`, `HashflowFeed`, `LiquoriceFeed`, `NativeFeed`, `MetricFeed`, `ElfomofiFeed`, `HanjiFeed`, `BaibaiFeed`), built from a shared `BookFeedConfig` plus provider-specific credentials and options. Every feed implements the `SnapshotFeed` trait — a live price feed that publishes the provider's latest complete set of books, or withdraws when nothing is servable (before the first set arrives, and after one goes stale). You read it through `BookFeedStreams`, which owns the channels and the feed tasks: each feed runs in its own task and hands you the newest set through a watch channel, so falling behind costs you skipped snapshots rather than a stalled venue connection. Binding quotes are not part of the feed — for the RFQ venues, the states it emits request them at encoding time through their embedded client.
 
 Example setup for Bebop:
 
