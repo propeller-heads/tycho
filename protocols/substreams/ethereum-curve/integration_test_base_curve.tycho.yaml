@@ -3,8 +3,7 @@ protocol_system: "vm:curve"
 module_name: "map_protocol_changes"
 protocol_type_names:
   - "curve_pool"
-adapter_contract: "CurveAdapter"
-skip_balance_check: true
+skip_balance_check: false
 
 # Base nodes do not serve debug_storageRangeAt, so every factory deployed before a test's start
 # block is initialized from listed storage slots: components list their factory as a contract, and
@@ -25,7 +24,7 @@ tests:
       - address: "0x3093f9B57A428F3EB6285a589cb35bEA6e78c336" # old stable factory
         slots: []
       - address: "0xd2002373543Ce3527023C75e7518C274A51ce712" # StableSwap-NG factory
-        slots: ["0x20000000a", "0x20000000c"] # math_implementation, views_implementation
+        slots: ["0x20000000c"] # views_implementation
       - address: "0xc9Fe0C63Af9A39402e8a5514f9c43Af0322b665F" # Twocrypto factory
         slots: ["0x6"] # views_implementation
     expected_components:
@@ -44,6 +43,39 @@ tests:
           coins: "0x5b22307834323030303030303030303030303030303030303030303030303030303030303030303030303036222c22307864626665666432653834363061366565343935356136383538326638353730386261656136306133225d"
         creation_tx: "0x8c6bda80b37ff574215f7852f9f78a04b7e6b52f4e49a92bb0a3cad3bf86067d"
         skip_simulation: false
+        skip_execution: "superOETHb rebases, so the harness cannot override the seller's balance and the sell side reverts (Transfer greater than balance); test_base_stableswap_ng_tribitcoin executes StableSwap-NG both ways"
+
+  - name: test_base_stableswap_ng_tribitcoin
+    start_block: 36646191
+    stop_block: 36646500 # first liquidity at 36646332
+    initialized_accounts:
+      - address: "0x5EF72230578b3e399E6C6F4F6360edF95e83BBfd" # CryptoPool factory
+        slots: []
+      - address: "0xA5961898870943c68037F6848d2D866Ed2016bcB" # Tricrypto factory
+        slots: ["0x4", "0x5"] # views_implementation, math_implementation
+      - address: "0x3093f9B57A428F3EB6285a589cb35bEA6e78c336" # old stable factory
+        slots: []
+      - address: "0xd2002373543Ce3527023C75e7518C274A51ce712" # StableSwap-NG factory
+        slots: ["0x20000000c"] # views_implementation
+      - address: "0xc9Fe0C63Af9A39402e8a5514f9c43Af0322b665F" # Twocrypto factory
+        slots: ["0x6"] # views_implementation
+    expected_components:
+      - id: "0xfac15a759d0f887bc7f5ab874491258cf6ec8ace"
+        tokens:
+          - "0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf" # cbBTC
+          - "0x236aa50979D5f3De3Bd1Eeb40E81137F22ab794b" # tBTC
+          - "0x0555E30da8f98308EdB960aa94C0Db47230d2B9c" # WBTC
+        static_attributes:
+          pool_type: "0x706c61696e5f706f6f6c"
+          name: "0x547269426974636f696e"
+          factory_name: "0x63727970746f5f737761705f6e675f666163746f7279"
+          factory: "0x307864323030323337333534336365333532373032336337356537353138633237346135316365373132"
+          asset_types: "0x5b2230783030222c2230783030222c2230783030225d"
+          oracles: "0x5b22307830303030303030303030303030303030303030303030303030303030303030303030303030303030222c22307830303030303030303030303030303030303030303030303030303030303030303030303030303030222c22307830303030303030303030303030303030303030303030303030303030303030303030303030303030225d"
+          method_ids: "0x5b2230783030303030303030222c2230783030303030303030222c2230783030303030303030225d"
+          coins: "0x5b22307863626237633030303061623838623437336231663561666439656638303834343065656433336266222c22307832333661613530393739643566336465336264316565623430653831313337663232616237393462222c22307830353535653330646138663938333038656462393630616139346330646234373233306432623963225d"
+        creation_tx: "0xf9222b6ce22959135dc75f9afdfdeadf1394eb85e0f6dd0bbe700c996a9c6535"
+        skip_simulation: false
         skip_execution: false
 
   - name: test_base_twocrypto_ng_lcap_eusd
@@ -57,7 +89,7 @@ tests:
       - address: "0x3093f9B57A428F3EB6285a589cb35bEA6e78c336" # old stable factory
         slots: []
       - address: "0xd2002373543Ce3527023C75e7518C274A51ce712" # StableSwap-NG factory
-        slots: ["0x20000000a", "0x20000000c"] # math_implementation, views_implementation
+        slots: ["0x20000000c"] # views_implementation
       - address: "0xc9Fe0C63Af9A39402e8a5514f9c43Af0322b665F" # Twocrypto factory
         slots: ["0x6"] # views_implementation
     expected_components:
@@ -99,7 +131,7 @@ tests:
           coins: "0x5b22307865656565656565656565656565656565656565656565656565656565656565656565656565656565222c22307832616533663165633766316635303132636665616230313835626663376161336366306465633232225d"
         creation_tx: "0x84c88e0ede672c79d89efd51bc128623f0fca6d27802475a38abf932d5b12952"
         skip_simulation: false
-        skip_execution: false
+        skip_execution: "test block predates Base Ecotone (11792527): the router uses TSTORE, which reverts with NotActivated"
 
   - name: test_base_twocrypto_v1_crv_crvusd
     start_block: 3327708
@@ -125,7 +157,7 @@ tests:
           coins: "0x5b22307838656537336334383461323665306135646632656532613439363062373839393637646430343135222c22307834313761633065303738333938633135346564666164643965663637356433306265363061663933225d"
         creation_tx: "0x4c3be582c52a17a4bbf52b76ba83fcb270d4c3b0d62402cf43b9223db134841f"
         skip_simulation: false
-        skip_execution: false
+        skip_execution: "test block predates Base Ecotone (11792527): the router uses TSTORE, which reverts with NotActivated"
 
   - name: test_base_tricrypto_ng_crvusd_tbtc_eth
     start_block: 3236991
@@ -150,6 +182,39 @@ tests:
           factory: "0x307861353936313839383837303934336336383033376636383438643264383636656432303136626362"
           coins: "0x5b22307834313761633065303738333938633135346564666164643965663637356433306265363061663933222c22307832333661613530393739643566336465336264316565623430653831313337663232616237393462222c22307865656565656565656565656565656565656565656565656565656565656565656565656565656565225d"
         creation_tx: "0x3ab20ef6048b87d9a096114630281d2c83fbc642b049d637d180c5fae3fe2975"
+        skip_simulation: false
+        skip_execution: "test block predates Base Ecotone (11792527): the router uses TSTORE, which reverts with NotActivated"
+
+  # Deployed from implementation 1 (blueprint 0x0c59d36b23f809f8b6C7cb4c8C590a0AC103baEf), which has
+  # no native-ETH `exchange` overload. It is not in `tricrypto_native_eth_blueprints`, so the pool
+  # keeps WETH as a token.
+  - name: test_base_tricrypto_ng_weth_implementation_1
+    start_block: 38408826
+    stop_block: 38409200 # first liquidity at 38409097
+    initialized_accounts:
+      - address: "0x5EF72230578b3e399E6C6F4F6360edF95e83BBfd" # CryptoPool factory
+        slots: []
+      - address: "0xA5961898870943c68037F6848d2D866Ed2016bcB" # Tricrypto factory
+        slots: ["0x4", "0x5"] # views_implementation, math_implementation
+      - address: "0x3093f9B57A428F3EB6285a589cb35bEA6e78c336" # old stable factory
+        slots: []
+      - address: "0xd2002373543Ce3527023C75e7518C274A51ce712" # StableSwap-NG factory
+        slots: ["0x20000000c"] # views_implementation
+      - address: "0xc9Fe0C63Af9A39402e8a5514f9c43Af0322b665F" # Twocrypto factory
+        slots: ["0x6"] # views_implementation
+    expected_components:
+      - id: "0xf9b716f4e3afb3631c4763cdf7baf6b77e5ae5b5"
+        tokens:
+          - "0x39C59f7029a695318ad143cbD57911FF2eb063bf" # Marketcap > Retirement
+          - "0x4200000000000000000000000000000000000006" # WETH
+          - "0x7d09ECCD9B9172c855a07EB1AB5EdB44c62dE394" # Gazelle and Lion
+        static_attributes:
+          pool_type: "0x74726963727970746f"
+          name: "0x4d61726b6574636170203e205265746972656d656e742f776574682f67"
+          factory_name: "0x74726963727970746f5f666163746f7279"
+          factory: "0x307861353936313839383837303934336336383033376636383438643264383636656432303136626362"
+          coins: "0x5b22307833396335396637303239613639353331386164313433636264353739313166663265623036336266222c22307834323030303030303030303030303030303030303030303030303030303030303030303030303036222c22307837643039656363643962393137326338353561303765623161623565646234346336326465333934225d"
+        creation_tx: "0xde132a651e2a7af303accfc3eee5fae357b655a56166c1cc67c3feab06cc1117"
         skip_simulation: false
         skip_execution: false
 
@@ -183,4 +248,4 @@ tests:
           set_oracle: "0x00"
         creation_tx: "0x6a3f6dd9e4e4a650eb3ee7a2083421199cf2e5180c75c8b94e0cad92773a2e2d"
         skip_simulation: false
-        skip_execution: false
+        skip_execution: "test block predates Base Ecotone (11792527): the router uses TSTORE, which reverts with NotActivated"
