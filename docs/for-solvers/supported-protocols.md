@@ -190,12 +190,13 @@ fn register_exchanges(
 
 ### Integration Types
 
-There are three types of protocol integrations:
+Tycho integrates a protocol in one of three ways:
 
-* **Native** protocols have been implemented using an analytical approach and are ported to Rust - faster simulation.
-* **VM** protocols execute the VM bytecode locally - this is easier to integrate the more complex protocols, however has slower simulation times than a native implementation.
-  * Some VM protocols are **DCI indexed**. DCI is our Dynamic Contract Indexer and provides more flexibility on indexing restraints. Note - these protocols tend to serve a lot of data and experience occasional streaming delays.
-* **Hybrid** uses a combination of the two - native for general protocol logic portable to Rust, and VM for the more complex or pool-specific logic.
+* **Native**: a Rust port of the protocol's math. Native protocols simulate fastest.
+* **VM**: runs the protocol's contract bytecode in a local EVM. This makes complex protocols easier to integrate, but they simulate slower than a native port.
+* **Hybrid**: combines the two, with Rust for the general protocol logic and the VM for complex or pool-specific logic.
+
+Any of the three can be **DCI indexed**. These protocols use the Dynamic Contract Indexer (DCI), which finds the contracts a protocol calls while indexing, not at integration time. They tend to send more data and see occasional streaming delays.
 
 Interested in adding a protocol? Refer to the [Tycho Simulation for DEXs](../for-dexs/protocol-integration/) documentation for implementation guidelines.
 
