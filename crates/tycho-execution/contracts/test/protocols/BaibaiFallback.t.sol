@@ -20,6 +20,10 @@ import {
     BaibaiFallbackRouter__AddressZero,
     BaibaiFallbackRouter__ZeroQuoteToken
 } from "../../src/fallback/BaibaiFallbackRouter.sol";
+import {BASE_USDC, BASE_WETH} from "../Constants.sol";
+import {BASE_POOL_MANAGER} from "../deployments/UniswapV4.sol";
+import {BAIBAI_ENTRYPOINT} from "../deployments/Baibai.sol";
+import {BASE_STATIC_QUOTER} from "../deployments/TychoFallbackRouter.sol";
 
 /// @notice An entrypoint that pulls half the input it is approved for and pays `amountOut`.
 contract MockPartialBaibaiEntrypoint {
@@ -58,15 +62,9 @@ contract MockPartialBaibaiEntrypoint {
 contract BaibaiFallbackRouterTest is FallbackRouterAssertions, TestUtils {
     /// Post BaiBai v2.2 cutover, the block `BaibaiTest` forks.
     uint256 constant FORK_BLOCK = 64_740_000;
-    address constant BAIBAI_ENTRYPOINT =
-        0x98c1D9E102Eb2806D902b13186BDc7892aC4fFBa;
     address constant MAJORS_VAULT = 0x96386042B06da6886a0d815c56Dc52f5500c3F5c;
     address constant BASE_USDC_WETH_USV3 =
         0xd0b53D9277642d899DF5C87A3966A349A798F224;
-    address constant BASE_POOL_MANAGER =
-        0x498581fF718922c3f8e6A244956aF099B2652b2b;
-    address constant BASE_STATIC_QUOTER =
-        0x28aF629a9F3ECE3c8D9F0b7cCf6349708CeC8cFb;
     uint256 constant WETH_IN = 0.01 ether;
     uint256 constant USDC_IN = 10e6;
 

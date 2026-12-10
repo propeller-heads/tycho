@@ -170,8 +170,8 @@ simple: they just call the protocol. All balance tracking, output verification, 
 Dispatcher/TransferManager.
 
 Supported: UniswapV2, UniswapV3, UniswapV4, PancakeswapInfinity, BalancerV2, BalancerV3, Curve, Ekubo, EkuboV3,
-Slipstreams, MaverickV2, AerodromeV1, LiquidityParty, BopAMM, FermiSwap, LunarBase, BaiBai, ElFomoFi, Hanji,
-RingSwapV2, Sky, Bebop (RFQ), Hashflow (RFQ), Liquorice (RFQ), Euclid (RFQ), Metric (RFQ), Kipseli (pAMM, signed
+Slipstreams, MaverickV2, AerodromeV1, LiquidityParty, BopAMM, DollarStore, FermiSwap, LunarBase, BaiBai, ElFomoFi,
+Hanji, RingSwapV2, Sky, Bebop (RFQ), Hashflow (RFQ), Liquorice (RFQ), Euclid (RFQ), Metric (RFQ), Kipseli (pAMM, signed
 quotes), FluidV1, Rocketpool, ERC4626, Etherfi, NativeWrap (ETH↔WETH and other native wrappers), PropAMM (a single
 generic executor shared by all pAMMs implementing the standard `IPropAMM` interface; the pAMM address travels in the
 swap data), Fallback (runs one leg through `TychoFallbackRouter` -- see "Protocol fallback"), and TychoSubsidizing
@@ -181,6 +181,10 @@ Hanji's orderbook fills whole shares and pulls only what it fills, and `HanjiExe
 input it does not spend stays at TychoRouter and is lost to the user: less than one share of a sell's input, and less
 than two shares' cost at the fill's average price of a buy's (`_MAX_UNSPENT_SHARES`). A fill short of that reverts
 `HanjiExecutor__PartialFill`.
+
+DollarStore also leaves input at TychoRouter: the store trades whole 6-decimal units and pulls only
+those, so up to one unit less one wei of an input with more than 6 decimals (below 10^12 wei of
+USDS) stays at the router.
 
 ### Protocol fallback (`fallback/TychoFallbackRouter.sol`, `fallback/*FallbackRouter.sol`, `executors/*FallbackExecutor.sol`)
 
@@ -379,7 +383,7 @@ Constraints:
   the `rfq:hashflow` router; Native adds the `rfq:native` router; Liquorice adds the `rfq:liquorice` settlement
   and balance manager; BaiBai adds the `pamm:baibai` entrypoint; ElFomoFi adds the `pamm:elfomofi` router.
 - The executor then goes through `deploy-executors.js` like any executor: add an entry with the printed router address
-  to `executor_deployments.json` and list it under the chain (`fallback` for `PropAMMFallbackExecutor`,
+  under the chain in `executor_deployments.json`, keyed by its protocol name (`fallback` for `PropAMMFallbackExecutor`,
   `fallback:rfq:metric` for `MetricFallbackExecutor`, `fallback:rfq:bebop` for `BebopFallbackExecutor`,
   `fallback:rfq:hashflow` for `HashflowFallbackExecutor`, `fallback:rfq:native` for `NativeFallbackExecutor`,
   `fallback:rfq:liquorice` for `LiquoriceFallbackExecutor`, `fallback:pamm:baibai` for `BaibaiFallbackExecutor`,
@@ -446,7 +450,7 @@ is the exception: `TychoFallbackRouter` transfers to the protocol itself, outsid
 
 | Category                   | Executors                                                                                                                                       | `outputToRouter` | Behavior                                                                                         |
 |----------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------|------------------|--------------------------------------------------------------------------------------------------|
-| **Direct-to-receiver**     | UniswapV2, UniswapV3, UniswapV4, PancakeswapInfinity, BalancerV2, BalancerV3, Ekubo, EkuboV3, Slipstreams, MaverickV2, AerodromeV1, LiquidityParty, ERC4626, FluidV1, BopAMM, FermiSwap, LunarBase, BaiBai, ElFomoFi, RingSwapV2, Sky, Metric, Fallback | `false`          | Dispatcher measures balance at receiver                                                          |
+| **Direct-to-receiver**     | UniswapV2, UniswapV3, UniswapV4, PancakeswapInfinity, BalancerV2, BalancerV3, Ekubo, EkuboV3, Slipstreams, MaverickV2, AerodromeV1, LiquidityParty, ERC4626, FluidV1, BopAMM, DollarStore, FermiSwap, LunarBase, BaiBai, ElFomoFi, RingSwapV2, Sky, Metric, Fallback | `false`          | Dispatcher measures balance at receiver                                                          |
 | **Output-lands-at-router** | Curve, NativeWrap, Rocketpool, Etherfi, Bebop, Hashflow, Liquorice, Euclid, Hanji, Kipseli                                                      | `true`           | Dispatcher measures at `address(this)`, then forwards via `_transferOut()` if receiver != router |
 
 **Two input categories**:
@@ -763,7 +767,10 @@ Features: `evm` (default, enables alloy + reqwest), `fork-tests` (mainnet fork t
    pull-based)
 5. Add Rust encoder in `src/encoding/evm/swap_encoder/` and register in `swap_encoder_registry.rs`
 6. Add integration tests in both `contracts/test/protocols/` and `tests/`
-7. Add test setup in `contracts/test/TychoRouterTestSetup.sol`
+7. Add `contracts/test/deployments/<Name>.sol` with the protocol system, the executor's contract name, its test constructor arguments and
+   the protocol's addresses the tests use. Add the executor's contract name and constructor arguments to
+   `config/executor_deployments.json`, and its address, under its protocol system, to
+   `config/test_executor_addresses.json`
 8. If the executor gives the caller control over the called pool contract (e.g. the caller supplies the pool
    address), model it in the security model (`model/src/model/executors.rs`): add a variant to the `Executor` enum
    and `Executor::VARIANTS`, then implement `get_transfer_data`, `swap`, and `funds_expected_address` (plus
@@ -815,10 +822,11 @@ Coding rules for Solidity and Rust (naming, errors, tests) are in `.claude/knowl
 
 ### Testing
 
-- Router tests inherit `TychoRouterTestSetup.sol`; tests that don't use the router have their own test contract
+- Router tests inherit `TychoRouterTestSetup.sol` and the `<Name>Deployment` contract (`test/deployments/<Name>.sol`)
+  of each executor they swap through; the setup deploys and registers only those. Tests that don't use the router have their own test contract
 - **Cross-language integration tests**: Rust encoding tests
-  call `write_calldata_to_file(test_identifier, hex_calldata)` (`src/encoding/evm/utils.rs`), which appends `name:hex`
-  lines to `contracts/test/assets/calldata.txt`. Solidity tests then read that file
+  call `write_calldata_to_file(test_identifier, hex_calldata)` (`src/encoding/evm/utils.rs`), which writes
+  `contracts/test/assets/calldata/<test_identifier>`, one file per test. Solidity tests then read it back
   via `loadCallDataFromFile(testName)` (`contracts/test/TestUtils.sol`) and execute the calldata against a mainnet fork.
   This verifies that Rust-encoded calldata is valid and executes correctly end-to-end.
 

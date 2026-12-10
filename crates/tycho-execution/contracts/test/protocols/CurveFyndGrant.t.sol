@@ -4,10 +4,12 @@ pragma solidity ^0.8.26;
 import "../TychoRouterTestSetup.sol";
 import {CurveFyndPolicy} from "./CurveFyndPolicy.sol";
 import {
+    CurveExecutor,
     CurveExecutor__InvalidDataLength,
     CurveExecutor__InvalidTaker
 } from "@src/executors/CurveExecutor.sol";
 import {ICurveCryptoPool, ICurveFyndPolicy} from "@interfaces/ICurvePool.sol";
+import {CurveDeployment} from "../deployments/Curve.sol";
 
 interface ITwocryptoFactory {
     function admin() external view returns (address);
@@ -260,7 +262,8 @@ contract CurveExecutorFyndGrantTest is CurveFyndPilotPool, Constants {
 
 contract TychoRouterForCurveFyndGrantTest is
     TychoRouterTestSetup,
-    CurveFyndPilotPool
+    CurveFyndPilotPool,
+    CurveDeployment
 {
     function getForkBlock() public pure override returns (uint256) {
         return FORK_BLOCK;

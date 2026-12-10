@@ -1,3 +1,48 @@
+## [0.559.0](https://github.com/propeller-heads/tycho/compare/0.558.0...0.559.0) (2026-12-10)
+
+
+### Features
+
+* **dollarstore:** add DollarStore Ethereum integration ([fd5350c](https://github.com/propeller-heads/tycho/commit/fd5350c9dc8981d27503ebacaff3d1c6b5cbe15a))
+
+
+### Bug Fixes
+
+* **dollarstore:** measure swap gas as it runs inside a route ([43fe735](https://github.com/propeller-heads/tycho/commit/43fe73586033f1d03ae7702416b242803c059030))
+* **dollarstore:** queue-aware balances and wider paused condition ([35ade73](https://github.com/propeller-heads/tycho/commit/35ade73e0f685125aa3ff3bc12bca833745b2da4))
+
+
+### Performance Improvements
+
+* **dollarstore:** derive pairs and read feeds once, index relistings ([71e1a7f](https://github.com/propeller-heads/tycho/commit/71e1a7f5524eda586e9265a1f1d7d7906125ea8b))
+
+## [0.558.0](https://github.com/propeller-heads/tycho/compare/0.557.2...0.558.0) (2026-12-09)
+
+
+### Features
+
+* **ekubo-v3:** add an Arbitrum manifest ([b9914cf](https://github.com/propeller-heads/tycho/commit/b9914cf9ce5b1c2f293bdc3bfba7e8b774551907))
+* **indexer:** flag paused components in protocol_components responses ([edd831f](https://github.com/propeller-heads/tycho/commit/edd831fe51cd7d5d490cdb9d39e22388ea5a1381))
+
+
+### Bug Fixes
+
+* **indexer:** drop a cached answer that a concurrent cache clear missed ([26cb9d4](https://github.com/propeller-heads/tycho/commit/26cb9d451483eadf9345c55cdab8f93cc209cb78))
+
+## [0.557.2](https://github.com/propeller-heads/tycho/compare/0.557.1...0.557.2) (2026-12-09)
+
+
+### Bug Fixes
+
+* **deps:** bump AWS SDK crates for RUSTSEC-2026-0661 ([1648e26](https://github.com/propeller-heads/tycho/commit/1648e26b8c4f08e5c4e44ca62fbd613c1cbf24ae))
+
+## [0.557.1](https://github.com/propeller-heads/tycho/compare/0.557.0...0.557.1) (2026-12-09)
+
+
+### Bug Fixes
+
+* **execution:** declare an executor's deployment in its integration PR ([37dccc4](https://github.com/propeller-heads/tycho/commit/37dccc409be6aab96e56cfab282002b8abe5d7b7))
+
 ## [0.557.0](https://github.com/propeller-heads/tycho/compare/0.556.0...0.557.0) (2026-12-09)
 
 

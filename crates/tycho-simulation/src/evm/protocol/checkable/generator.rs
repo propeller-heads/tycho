@@ -1,7 +1,9 @@
 //! How to generate states for the property checks. A state that can be generated implements
 //! [`StateCases`], which describes its cases as a [`Domain`]: the corner cases a fixed sweep checks
 //! every time, and random ones for the generated run. The domains here are shared by every state:
-//! unsigned integers, tokens, and sets of another domain's values.
+//! unsigned integers, tokens, token decimals, sets of another domain's values, a fixed set of
+//! values ([`OneOf`]), a domain with fewer swept corners ([`Corners`]), and one domain's values
+//! mapped ([`Map`]).
 
 use std::fmt::Debug;
 
@@ -201,7 +203,7 @@ impl<const N: usize> Domain for AnyTokens<N> {
 }
 
 /// The token at `index` of a case, on Ethereum, named T0, T1 and so on.
-fn token(index: usize, address: Address, decimals: u32) -> Token {
+pub(crate) fn token(index: usize, address: Address, decimals: u32) -> Token {
     Token::new(
         &Bytes::from(address.as_slice()),
         &format!("T{index}"),
@@ -211,6 +213,47 @@ fn token(index: usize, address: Address, decimals: u32) -> Token {
         Chain::Ethereum,
         100,
     )
+}
+
+/// A fixed set of values: all of them are corners.
+#[derive(Debug, Clone)]
+pub(crate) struct OneOf<T>(
+    /// The values, every one a corner.
+    pub(crate) Vec<T>,
+);
+
+impl<T: Clone + Debug + 'static> Domain for OneOf<T> {
+    type Value = T;
+
+    fn corners(&self) -> Vec<T> {
+        self.0.clone()
+    }
+
+    fn random(&self) -> impl Strategy<Value = T> {
+        prop::sample::select(self.0.clone())
+    }
+}
+
+/// A domain whose random values come from `D`, with only the listed corners swept every time:
+/// for a state of many parts, where the product of every part's corners would be too many cases.
+#[derive(Debug, Clone)]
+pub(crate) struct Corners<D: Domain>(
+    /// The domain random values come from.
+    pub(crate) D,
+    /// The corners swept every time.
+    pub(crate) Vec<D::Value>,
+);
+
+impl<D: Domain> Domain for Corners<D> {
+    type Value = D::Value;
+
+    fn corners(&self) -> Vec<D::Value> {
+        self.1.clone()
+    }
+
+    fn random(&self) -> impl Strategy<Value = D::Value> {
+        self.0.random()
+    }
 }
 
 /// Token decimals, which an ERC20 reports as a `uint8`. The corners are 0, the common 18, the

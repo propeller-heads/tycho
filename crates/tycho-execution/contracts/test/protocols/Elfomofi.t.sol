@@ -6,7 +6,7 @@ import {MockERC20} from "forge-std/mocks/MockERC20.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {TychoRouterTestSetup} from "../TychoRouterTestSetup.sol";
 import {TestUtils} from "../TestUtils.sol";
-import {Constants} from "../Constants.sol";
+import {ALICE_PK, Constants} from "../Constants.sol";
 import {
     ElfomofiExecutor,
     IElfomofiRouter
@@ -17,6 +17,8 @@ import {
     TychoRouterV3,
     TychoRouter__NegativeSlippage
 } from "@src/TychoRouterV3.sol";
+import {ELFOMOFI_ROUTER, ElfomofiDeployment} from "../deployments/Elfomofi.sol";
+import {UniswapV3Deployment} from "../deployments/UniswapV3.sol";
 
 /// @dev Records the call it gets and pays a fixed output from its own
 /// balance, reverting below its minimum like ElFomoFi's router.
@@ -205,24 +207,14 @@ interface IElfomofiHelper {
 /// @dev Swaps through a TychoRouter on a fork, the shared setup's fresh one or
 /// the chain's production one, and checks each output against the helper's
 /// ladder at the fork block, interpolated as the simulation interpolates it.
-abstract contract ElfomofiForkTest is TychoRouterTestSetup {
-    address internal constant ELFOMOFI_ROUTER =
-        0xf0f0F0F0FB0d738452EfD03A28e8be14C76d5f73;
+abstract contract ElfomofiForkTest is TychoRouterTestSetup, ElfomofiDeployment {
     /// @dev The Safe holding every pair's inventory.
     address internal constant VAULT =
         0xBb1b19F138dB3925883a96FF7a304277460E0C99;
-    /// @dev Derived from the name, so deployments the shared setup adds do not
-    /// move it, and the Rust-encoded calldata
-    /// (config/test_executor_addresses.json) keeps addressing it.
-    address internal constant ELFOMOFI_EXECUTOR =
-        address(uint160(uint256(keccak256("tycho.test.ElfomofiExecutor"))));
-
     /// @dev Holds EXECUTOR_SETTER_ROLE on the production TychoRouter of each
     /// chain these tests fork, at their fork blocks.
     address internal constant PRODUCTION_EXECUTOR_SETTER =
         0x613112ACD43d95d4bE257Dae562Fb8Ea4d7ED455;
-
-    ElfomofiExecutor internal elfomofiExecutor;
 
     /// @dev The router the swaps go through.
     TychoRouterV3 internal router;
@@ -257,35 +249,22 @@ abstract contract ElfomofiForkTest is TychoRouterTestSetup {
 
     function setUp() public virtual override {
         super.setUp();
-        deployCodeTo(
-            "ElfomofiExecutor.sol:ElfomofiExecutor",
-            abi.encode(ELFOMOFI_ROUTER),
-            ELFOMOFI_EXECUTOR
-        );
-        elfomofiExecutor = ElfomofiExecutor(ELFOMOFI_EXECUTOR);
-        _useRouter(TychoRouterV3(payable(tychoRouterAddr)), EXECUTOR_SETTER);
+        router = TychoRouterV3(payable(tychoRouterAddr));
     }
 
-    /// @dev Registers the executor on `target`, before the fork's timestamp so
-    /// its activation delay has passed when the tests swap at it, and swaps
-    /// through `target` from then on.
-    function _useRouter(TychoRouterV3 target, address executorSetter) internal {
-        address[] memory executors = new address[](1);
-        executors[0] = ELFOMOFI_EXECUTOR;
-        vm.warp(forkTimestamp - _SETUP_TIME_OFFSET_NEW_EXECUTOR);
-        vm.prank(executorSetter);
-        target.setExecutors(executors);
-        vm.warp(forkTimestamp);
-        router = target;
-    }
-
-    /// @dev The production router is the caller the venue's pricing sees in
-    /// production, and the pricing contract takes the caller as an input.
+    /// @dev Registers the executor on the chain's production router, before the
+    /// fork's timestamp so its activation delay has passed when the tests swap
+    /// at it, and swaps through that router from then on. The production
+    /// router is the caller the venue's pricing sees in production, and the
+    /// pricing contract takes the caller as an input.
     function _useProductionRouter() internal {
-        _useRouter(
-            TychoRouterV3(payable(productionRouter())),
-            PRODUCTION_EXECUTOR_SETTER
-        );
+        router = TychoRouterV3(payable(productionRouter()));
+        address[] memory executors = new address[](1);
+        executors[0] = _elfomofiExecutor;
+        vm.warp(forkTimestamp - _SETUP_TIME_OFFSET_NEW_EXECUTOR);
+        vm.prank(PRODUCTION_EXECUTOR_SETTER);
+        router.setExecutors(executors);
+        vm.warp(forkTimestamp);
     }
 
     /// @dev One pair's book, as `getAllOrderbooks` reports it. The feed reads
@@ -330,7 +309,7 @@ abstract contract ElfomofiForkTest is TychoRouterTestSetup {
         uint256 expected
     ) internal returns (uint256 paid) {
         bytes memory swap = encodeSingleSwap(
-            ELFOMOFI_EXECUTOR, _data(tokenIn, tokenOut)
+            _elfomofiExecutor, _data(tokenIn, tokenOut)
         );
         uint256 minAmountOut = expected * 98 / 100;
         ClientFeeParams memory feeParams = makeClientFeeParams(
@@ -409,7 +388,7 @@ abstract contract ElfomofiForkTest is TychoRouterTestSetup {
         vm.startPrank(BOB);
         IERC20(base).approve(address(router), amountIn);
         bytes memory swap =
-            encodeSingleSwap(ELFOMOFI_EXECUTOR, _data(base, quote));
+            encodeSingleSwap(_elfomofiExecutor, _data(base, quote));
         vm.expectRevert(
             abi.encodeWithSelector(
                 TychoRouter__NegativeSlippage.selector,
@@ -440,7 +419,7 @@ abstract contract ElfomofiForkTest is TychoRouterTestSetup {
     {
         uint256 snapshot = vm.snapshotState();
         bytes memory swap =
-            encodeSingleSwap(ELFOMOFI_EXECUTOR, _data(tokenIn, tokenOut));
+            encodeSingleSwap(_elfomofiExecutor, _data(tokenIn, tokenOut));
         deal(tokenIn, BOB, amountIn);
         uint256 vaultOut = IERC20(tokenOut).balanceOf(VAULT);
         uint256 vaultIn = IERC20(tokenIn).balanceOf(VAULT);
@@ -472,7 +451,7 @@ abstract contract ElfomofiForkTest is TychoRouterTestSetup {
         assertEq(taken, twice);
 
         bytes memory swap =
-            encodeSingleSwap(ELFOMOFI_EXECUTOR, _data(base, quote));
+            encodeSingleSwap(_elfomofiExecutor, _data(base, quote));
         deal(base, BOB, twice);
         vm.startPrank(BOB);
         IERC20(base).approve(address(router), twice);
@@ -545,14 +524,14 @@ abstract contract ElfomofiForkTest is TychoRouterTestSetup {
         );
         bytes memory data = _data(base, quote);
         uint256 start = gasleft();
-        elfomofiExecutor.swap(amountIn, data, BOB);
+        ElfomofiExecutor(_elfomofiExecutor).swap(amountIn, data, BOB);
         uint256 used = start - gasleft();
         console.log("ElFomoFi protocol gas", used);
         assertLe(used, budget);
     }
 }
 
-contract ElfomofiBaseTest is ElfomofiForkTest {
+contract ElfomofiBaseTest is ElfomofiForkTest, UniswapV3Deployment {
     address internal constant WETH = 0x4200000000000000000000000000000000000006;
     address internal constant USDC = 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913;
     address internal constant CBBTC =
@@ -610,16 +589,16 @@ contract ElfomofiBaseTest is ElfomofiForkTest {
     function _splitSwaps() internal view returns (bytes memory) {
         bytes[] memory swaps = new bytes[](3);
         swaps[0] =
-            encodeSplitSwap(0, 2, HALF, ELFOMOFI_EXECUTOR, _data(WETH, USDC));
+            encodeSplitSwap(0, 2, HALF, _elfomofiExecutor, _data(WETH, USDC));
         swaps[1] = encodeSplitSwap(
             0,
             1,
             0,
-            address(usv3Executor),
+            _uniswapV3Executor,
             encodeUniswapV3Swap(WETH, CBBTC, WETH_CBBTC_USV3, true)
         );
         swaps[2] =
-            encodeSplitSwap(1, 2, 0, ELFOMOFI_EXECUTOR, _data(CBBTC, USDC));
+            encodeSplitSwap(1, 2, 0, _elfomofiExecutor, _data(CBBTC, USDC));
         return pleEncode(swaps);
     }
 
@@ -723,7 +702,7 @@ contract ElfomofiBaseTest is ElfomofiForkTest {
             BOB,
             noClientFee(),
             encodeSingleSwap(
-                address(usv3Executor),
+                _uniswapV3Executor,
                 encodeUniswapV3Swap(WETH, CBBTC, WETH_CBBTC_USV3, true)
             )
         );

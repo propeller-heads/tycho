@@ -44,7 +44,7 @@ extractor/
 
 services/
   mod.rs                    ServicesBuilder — wires extractors, gateway, and server together
-  rpc.rs                    HTTP endpoints: state snapshots, component queries; clears the protocol_components and protocol_state response caches on each admin pause change
+  rpc.rs                    HTTP endpoints: state snapshots, component queries; flags paused components in protocol_components responses from PauseRegistry and clears the protocol_components and protocol_state response caches on each admin pause change
   off_worker.rs             OffWorker — builds and serializes large state responses on the blocking pool, bounded per endpoint and step
   ws.rs                     WebSocket broadcaster — emits BlockAggregatedChanges per block
   deltas_buffer.rs          PendingDeltas — facade over one DeltaWindow per extractor

@@ -4,8 +4,18 @@ import "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import "../../src/executors/UniswapV4Executor.sol";
 import "../TestUtils.sol";
 import "./UniswapV4Utils.sol";
-import {Constants} from "../Constants.sol";
+import {
+    ALICE,
+    Constants,
+    USDC_ADDR,
+    USDT_ADDR,
+    WETH_ADDR
+} from "../Constants.sol";
 import {Test} from "../../lib/forge-std/src/Test.sol";
+import {
+    ANGSTROM_HOOK,
+    ETHEREUM_POOL_MANAGER
+} from "../deployments/UniswapV4.sol";
 
 contract UniswapV4ExecutorExposed is UniswapV4Executor {
     using SafeERC20 for IERC20;
@@ -66,7 +76,7 @@ contract UniswapV4AngstromAttestationTest is Constants {
 
     function setUp() public {
         angstromExecutor = new UniswapV4ExecutorExposed(
-            IPoolManager(POOL_MANAGER), ANGSTROM_HOOK
+            IPoolManager(ETHEREUM_POOL_MANAGER), ANGSTROM_HOOK
         );
     }
 
@@ -129,14 +139,14 @@ contract UniswapV4AngstromExecutorTest is Constants, TestUtils {
         uint256 forkBlock = 25429947;
         vm.createSelectFork(vm.rpcUrl("mainnet"), forkBlock);
         angstromExecutor = new UniswapV4ExecutorExposed(
-            IPoolManager(POOL_MANAGER), ANGSTROM_HOOK
+            IPoolManager(ETHEREUM_POOL_MANAGER), ANGSTROM_HOOK
         );
     }
 
     function testSingleSwapAngstrom() public {
         uint256 amountIn = 4160938619;
         deal(USDC_ADDR, address(angstromExecutor), amountIn);
-        uint256 poolManagerBalanceBefore = USDC.balanceOf(POOL_MANAGER);
+        uint256 poolManagerBalanceBefore = USDC.balanceOf(ETHEREUM_POOL_MANAGER);
 
         // Create attestations for multiple blocks
         // The attestation is real return data from the Angstrom attestation API
@@ -168,7 +178,8 @@ contract UniswapV4AngstromExecutorTest is Constants, TestUtils {
         angstromExecutor.swap(amountIn, data, ALICE);
 
         assertEq(
-            USDC.balanceOf(POOL_MANAGER), poolManagerBalanceBefore + amountIn
+            USDC.balanceOf(ETHEREUM_POOL_MANAGER),
+            poolManagerBalanceBefore + amountIn
         );
         uint256 amountOut = WETH.balanceOf(ALICE);
         assertTrue(amountOut > 0);
@@ -211,13 +222,16 @@ contract UniswapV4AngstromExecutorTest is Constants, TestUtils {
 
         uint256 amountIn = 1000 * 10 ** 6; // 1000 USDC
         deal(USDC_ADDR, address(angstromExecutor), amountIn);
-        uint256 usdcBalanceBeforePool = USDC.balanceOf(POOL_MANAGER);
+        uint256 usdcBalanceBeforePool = USDC.balanceOf(ETHEREUM_POOL_MANAGER);
         uint256 usdcBalanceBeforeExecutor =
             USDC.balanceOf(address(angstromExecutor));
         angstromExecutor.swap(amountIn, protocolData, ALICE);
 
         // Verify USDC was transferred to pool manager
-        assertEq(USDC.balanceOf(POOL_MANAGER), usdcBalanceBeforePool + amountIn);
+        assertEq(
+            USDC.balanceOf(ETHEREUM_POOL_MANAGER),
+            usdcBalanceBeforePool + amountIn
+        );
         // Verify USDC was taken from executor
         assertEq(
             USDC.balanceOf(address(angstromExecutor)),

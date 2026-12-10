@@ -22,7 +22,8 @@ use crate::encoding::{
             baibai::BaibaiSwapEncoder, baibai_fallback::BaibaiFallbackSwapEncoder,
             balancer_v2::BalancerV2SwapEncoder, balancer_v3::BalancerV3SwapEncoder,
             bebop::BebopSwapEncoder, bebop_fallback::BebopFallbackSwapEncoder,
-            bopamm::BopAMMSwapEncoder, curve::CurveSwapEncoder, ekubo::EkuboSwapEncoder,
+            bopamm::BopAMMSwapEncoder, curve::CurveSwapEncoder,
+            dollarstore::DollarStoreSwapEncoder, ekubo::EkuboSwapEncoder,
             ekubo_v3::EkuboV3SwapEncoder, elfomofi::ElfomofiSwapEncoder,
             elfomofi_fallback::ElfomofiFallbackSwapEncoder, erc_4626::ERC4626SwapEncoder,
             etherfi::EtherfiSwapEncoder, euclid::EuclidSwapEncoder, fallback::FallbackSwapEncoder,
@@ -245,6 +246,9 @@ impl SwapEncoderRegistry {
             "ekubo_v2" => Box::new(EkuboSwapEncoder::new(executor_address, self.chain, config)?),
             "ekubo_v3" => Box::new(EkuboV3SwapEncoder::new(executor_address, self.chain, config)?),
             "vm:bopamm" => Box::new(BopAMMSwapEncoder::new(executor_address, self.chain, config)?),
+            "dollarstore" => {
+                Box::new(DollarStoreSwapEncoder::new(executor_address, self.chain, config)?)
+            }
             "vm:curve" => Box::new(CurveSwapEncoder::new(executor_address, self.chain, config)?),
             "vm:maverick_v2" => {
                 Box::new(MaverickV2SwapEncoder::new(executor_address, self.chain, config)?)
@@ -387,7 +391,7 @@ mod tests {
             .add_default_encoders(Some(executors))
             .unwrap();
         let executor_address =
-            Bytes::from_str("0x89CA9F4f77B267778EB2eA0Ba1bEAdEe8523af36").unwrap();
+            Bytes::from_str("0xFEd4f910b27fCcaBE9C83D89220adbF066E784E8").unwrap();
 
         for protocol in [
             FALLBACK_KEY,

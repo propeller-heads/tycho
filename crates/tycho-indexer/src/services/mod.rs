@@ -9,7 +9,7 @@ use actix_web::{dev::ServerHandle, http, middleware as actix_middleware, web, Ap
 use actix_web_opentelemetry::RequestTracing;
 use deltas_buffer::PendingDeltasBuffer;
 use futures03::future::try_join_all;
-use tokio::{sync::watch, task::JoinHandle};
+use tokio::task::JoinHandle;
 use tracing::info;
 use tycho_common::{
     models::Chain,
@@ -22,7 +22,9 @@ use utoipa::OpenApi;
 use utoipa_swagger_ui::SwaggerUi;
 
 use crate::{
-    extractor::{runner::ExtractorHandle, writer_status::WriterStatus, ExtractionError},
+    extractor::{
+        pause::PauseWatch, runner::ExtractorHandle, writer_status::WriterStatus, ExtractionError,
+    },
     services::{
         api_docs::ApiDoc,
         deltas_buffer::PendingDeltas,
@@ -88,8 +90,8 @@ pub struct ServicesBuilder<G> {
     /// Turns `true` when the process shuts down, which closes every websocket connection and
     /// ends the open HTTP/1 connections after their next response.
     shutdown: Option<tokio::sync::watch::Receiver<bool>>,
-    /// Notified whenever the set of paused components changes.
-    pause_changes: watch::Receiver<()>,
+    /// The admin pauses of this process.
+    pauses: PauseWatch,
     /// The chain this server serves.
     chain: Chain,
     /// Serves the admin endpoints that pause, unpause and list paused components.
@@ -115,14 +117,14 @@ impl<G> ServicesBuilder<G>
 where
     G: Gateway + ComponentPauseGateway + Clone + Send + Sync + 'static,
 {
-    /// Creates a builder for a server that serves `chain`. `pause_changes` is notified whenever
-    /// the set of paused components changes; each notification clears the response caches that
-    /// depend on it.
+    /// Creates a builder for a server that serves `chain`. Its `/protocol_components` responses
+    /// flag the components paused in `pauses`, and each change of `pauses` clears the response
+    /// caches that depend on it.
     pub fn new(
         db_gateway: G,
         rpc: EthereumRpcClient,
         api_key: String,
-        pause_changes: watch::Receiver<()>,
+        pauses: PauseWatch,
         chain: Chain,
     ) -> Self {
         Self {
@@ -144,7 +146,7 @@ where
             writer_status: None,
             ready_head_tolerance: rpc::DEFAULT_READY_HEAD_TOLERANCE,
             shutdown: None,
-            pause_changes,
+            pauses,
             chain,
             admin_endpoints: false,
         }
@@ -386,14 +388,15 @@ where
                 self.plans_config,
                 self.dci_protocols,
                 self.protocol_systems,
-                self.writer_status,
+                Arc::clone(self.pauses.registry()),
             )
+            .with_writer_status(self.writer_status)
             .with_disabled_caches(&self.disabled_rpc_caches)
             .with_ready_head_tolerance(self.ready_head_tolerance)
             .with_shutdown_signal(self.shutdown.clone())
             .with_state_service(state_service),
         );
-        tokio::spawn(rpc::clear_caches_on_pause_change(rpc_data.clone(), self.pause_changes));
+        tokio::spawn(rpc::clear_caches_on_pause_change(rpc_data.clone(), self.pauses.changes()));
 
         let server = HttpServer::new(move || {
             let cors = Cors::default()
@@ -515,16 +518,28 @@ where
 
 #[cfg(test)]
 mod test {
-    use std::{net::TcpListener, time::Duration};
+    use std::{collections::HashMap, net::TcpListener, sync::RwLock, time::Duration};
 
+    use chrono::NaiveDateTime;
     use rstest::rstest;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpStream,
     };
+    use tycho_common::{
+        models::{
+            protocol::{PauseEvent, ProtocolComponent},
+            ChangeType,
+        },
+        storage::WithTotal,
+        Bytes,
+    };
 
     use super::*;
-    use crate::testing::MockGateway;
+    use crate::{
+        extractor::pause::{PauseRefresher, PauseRegistry},
+        testing::MockGateway,
+    };
 
     fn never() -> JoinHandle<Result<(), ExtractionError>> {
         tokio::spawn(async {
@@ -579,14 +594,17 @@ mod test {
             .port()
     }
 
-    /// Sends a `GET` without an API key to `path` on the local server at `port` and returns the
-    /// response's status code.
-    async fn status_of(port: u16, path: &str) -> u16 {
+    /// Shares `registry` through a refresher that never runs, so the pauses never change.
+    fn pauses_of(registry: PauseRegistry) -> PauseWatch {
+        PauseRefresher::new(MockGateway::new(), Chain::Ethereum, Arc::new(RwLock::new(registry)))
+            .watch()
+    }
+
+    /// Sends the raw HTTP `request` to the local server at `port` and returns the raw response.
+    async fn send(port: u16, request: &str) -> String {
         let mut stream = TcpStream::connect(("127.0.0.1", port))
             .await
             .expect("connect to the server");
-        let request =
-            format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
         stream
             .write_all(request.as_bytes())
             .await
@@ -597,6 +615,15 @@ mod test {
             .await
             .expect("read the response");
         response
+    }
+
+    /// Sends a `GET` without an API key to `path` on the local server at `port` and returns the
+    /// response's status code.
+    async fn status_of(port: u16, path: &str) -> u16 {
+        let request =
+            format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        send(port, &request)
+            .await
             .split_whitespace()
             .nth(1)
             .and_then(|code| code.parse().ok())
@@ -611,11 +638,11 @@ mod test {
         let mut gw = MockGateway::new();
         gw.expect_clone()
             .returning(MockGateway::new);
-        let (_pause_tx, pause_changes) = watch::channel(());
+        let pauses = pauses_of(PauseRegistry::default());
         let rpc = EthereumRpcClient::new("http://127.0.0.1:1").expect("rpc client");
         let port = free_port();
         let mut builder =
-            ServicesBuilder::new(gw, rpc, "secret".to_owned(), pause_changes, Chain::Ethereum)
+            ServicesBuilder::new(gw, rpc, "secret".to_owned(), pauses, Chain::Ethereum)
                 .bind("127.0.0.1")
                 .port(port);
         if admin_on {
@@ -627,5 +654,53 @@ mod test {
 
         server.stop(false).await;
         assert_eq!(status, expected_status);
+    }
+
+    #[tokio::test]
+    async fn test_protocol_components_paused() {
+        let mut gw = MockGateway::new();
+        gw.expect_get_protocol_components()
+            .returning(|_, _, _, _, _| {
+                let component = ProtocolComponent::new(
+                    "c1",
+                    "ex",
+                    "pool",
+                    Chain::Ethereum,
+                    vec![],
+                    vec![],
+                    HashMap::new(),
+                    ChangeType::Creation,
+                    Bytes::default(),
+                    NaiveDateTime::default(),
+                );
+                Box::pin(async move { Ok(WithTotal { entity: vec![component], total: Some(1) }) })
+            });
+        let mut registry = PauseRegistry::default();
+        registry.apply_for_test("ex", PauseEvent::Pause("c1".to_string()));
+        let rpc = EthereumRpcClient::new("http://127.0.0.1:1").expect("rpc client");
+        let port = free_port();
+        let (server, _task) = ServicesBuilder::new(
+            gw,
+            rpc,
+            "secret".to_owned(),
+            pauses_of(registry),
+            Chain::Ethereum,
+        )
+        .bind("127.0.0.1")
+        .port(port)
+        .run()
+        .expect("server starts");
+        let body = r#"{"protocol_system":"ex","component_ids":["c1"]}"#;
+        let request = format!(
+            "POST /v1/protocol_components HTTP/1.1\r\nHost: localhost\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n\
+             {body}",
+            body.len()
+        );
+
+        let response = send(port, &request).await;
+
+        server.stop(false).await;
+        assert!(response.contains(r#""paused_component_ids":["c1"]"#), "{response}");
     }
 }
