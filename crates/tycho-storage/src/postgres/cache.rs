@@ -2399,6 +2399,38 @@ mod test_serial_db {
     }
 
     #[test_log::test(tokio::test)]
+    async fn test_active_protocols_reads_the_pointers() {
+        run_against_db(|connection_pool| async move {
+            let (cached_gw, instance, handle) = setup_instance_gateway(&connection_pool).await;
+            handle.abort();
+            let mut connection = connection_pool
+                .get()
+                .await
+                .expect("Failed to get a connection from the pool");
+            let system: i64 = schema::protocol_system::table
+                .filter(schema::protocol_system::name.eq("vm:test"))
+                .select(schema::protocol_system::id)
+                .get_result(&mut connection)
+                .await
+                .expect("the protocol system is stored");
+
+            let before = cached_gw
+                .active_protocols()
+                .await
+                .expect("reading the pointers failed");
+            db_fixtures::set_active_instance(&mut connection, system, Some(instance)).await;
+            let after = cached_gw
+                .active_protocols()
+                .await
+                .expect("reading the pointers failed");
+
+            assert_eq!(before, Vec::new());
+            assert_eq!(after, vec![("vm:test".to_string(), instance)]);
+        })
+        .await;
+    }
+
+    #[test_log::test(tokio::test)]
     async fn test_instance_batch_with_unsupported_op_writes_nothing() {
         run_against_db(|connection_pool| async move {
             let (cached_gw, _instance, handle) = setup_instance_gateway(&connection_pool).await;
