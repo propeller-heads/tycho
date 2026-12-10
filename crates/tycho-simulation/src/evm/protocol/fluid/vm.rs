@@ -10,7 +10,7 @@ use tycho_common::{
 
 use crate::evm::{
     engine_db::engine_db_interface::EngineDatabaseInterface,
-    protocol::fluid::FluidV1,
+    protocol::fluid::{v1::LiquidityTokenData, FluidV1},
     simulation::{BlockEnvOverrides, SimulationEngine, SimulationParameters},
 };
 
@@ -106,7 +106,7 @@ where
 {
     let state = fetch_pool_state(pool, resolver_address, vm)?;
     let revenue_cut = read_revenue_cut(pool, vm)?;
-    Ok(FluidV1::new(
+    let state = FluidV1::new(
         pool,
         token0,
         token1,
@@ -117,7 +117,57 @@ where
         state.fee,
         state.sync_time,
     )
-    .with_revenue_cut(revenue_cut))
+    .with_revenue_cut(revenue_cut);
+    let [key0, key1] = state.liquidity_token_keys();
+    let (token0, token1) = (read_liquidity_token(key0, vm)?, read_liquidity_token(key1, vm)?);
+    Ok(state.with_liquidity_tokens(token0, token1))
+}
+
+/// Fluid Liquidity, at the same address on every chain Fluid runs on.
+const LIQUIDITY: alloy::primitives::Address =
+    alloy::primitives::address!("52Aa899454998Be5b000Ad077a46Bbe360F4e497");
+/// Liquidity's mapping slots of `_exchangePricesAndConfig`, `_totalAmounts` and `_configs2`.
+const EXCHANGE_PRICES_AND_CONFIG_SLOT: u8 = 5;
+const TOTAL_AMOUNTS_SLOT: u8 = 7;
+const CONFIGS2_SLOT: u8 = 11;
+
+/// Reads a token's Liquidity totals and config from Liquidity storage, which Tycho indexes in
+/// full as a tracked contract.
+pub(super) fn read_liquidity_token<D: EngineDatabaseInterface + Clone + Debug>(
+    token: &[u8],
+    engine: &SimulationEngine<D>,
+) -> Result<LiquidityTokenData, SimulationError>
+where
+    <D as DatabaseRef>::Error: Debug,
+    <D as EngineDatabaseInterface>::Error: Debug,
+{
+    let token = alloy::primitives::Address::try_from(token).map_err(|e| {
+        SimulationError::FatalError(format!(
+            "Fluid token 0x{} is not an address: {e}",
+            hex::encode(token)
+        ))
+    })?;
+    let read = |mapping_slot: u8| -> Result<U256, SimulationError> {
+        let mut key = [0u8; 64];
+        key[12..32].copy_from_slice(token.as_slice());
+        key[63] = mapping_slot;
+        let slot = U256::from_be_bytes(alloy::primitives::keccak256(key).0);
+        engine
+            .state
+            .storage_ref(LIQUIDITY, slot)
+            .map_err(|e| {
+                SimulationError::FatalError(format!(
+                    "Failed to read Liquidity slot {mapping_slot} of token {token}: {e:?}"
+                ))
+            })
+    };
+    Ok(LiquidityTokenData {
+        exchange_prices_and_config: read(EXCHANGE_PRICES_AND_CONFIG_SLOT)?,
+        total_amounts: read(TOTAL_AMOUNTS_SLOT)?,
+        configs2: read(CONFIGS2_SLOT)?,
+        swap_borrowed: U256::ZERO,
+        swap_withdrawn: U256::ZERO,
+    })
 }
 
 /// Storage slot of the dex's `dexVariables2`.
@@ -443,7 +493,7 @@ mod test {
         },
         protocol::fluid::vm::{
             call_resolver, decode_from_vm, decode_reserves, pending_state_attributes,
-            read_revenue_cut, ResolverOverrides, BLOCK_TIMESTAMP_ATTRIBUTE,
+            read_liquidity_token, read_revenue_cut, ResolverOverrides, BLOCK_TIMESTAMP_ATTRIBUTE,
             POOL_RESERVES_ADJUSTED_ATTRIBUTE,
         },
         simulation::{BlockEnvOverrides, SimulationEngine},
@@ -547,6 +597,42 @@ mod test {
         let revenue_cut = read_revenue_cut(&Bytes::from(pool.as_slice()), &engine).unwrap();
 
         assert_eq!(revenue_cut, U256::from(25u64));
+    }
+
+    #[test]
+    fn test_read_liquidity_token() {
+        // Storage keys of GHO in Liquidity's `_exchangePricesAndConfig`, `_totalAmounts` and
+        // `_configs2` mappings, as `cast index address <GHO> 5|7|11` gives them.
+        let slot = |hex: &str| U256::from_str(hex).unwrap();
+        let db = PreCachedDB::new().unwrap();
+        db.init_account(
+            super::LIQUIDITY,
+            AccountInfo::default(),
+            Some(HashMap::from([
+                (
+                    slot("0x0ddd0a1faca9fe65b00c7ddd2626a1f25bf1f1e7f2f7a3e465a43e3fc77db927"),
+                    U256::from(5u64),
+                ),
+                (
+                    slot("0x682167f03d2f86443da5d0f51d2ca8859c50078b4cd1c8ebc64109e9b18631e6"),
+                    U256::from(7u64),
+                ),
+                (
+                    slot("0x5bb9b84b5caf9271a1302e49e27116ee4b5d41e15dd30db87331e443df91938e"),
+                    U256::from(11u64),
+                ),
+            ])),
+            true,
+        )
+        .expect("failed to init Liquidity account");
+        let engine = SimulationEngine::new(db, false);
+        let gho = alloy::primitives::address!("40D16FC0246aD3160Ccc09B8D0D3A2cD28aE6C2f");
+
+        let token = read_liquidity_token(gho.as_slice(), &engine).unwrap();
+
+        assert_eq!(token.exchange_prices_and_config, U256::from(5u64));
+        assert_eq!(token.total_amounts, U256::from(7u64));
+        assert_eq!(token.configs2, U256::from(11u64));
     }
 
     /// Returns the value pushed by `opcode` from the resolver execution environment.
