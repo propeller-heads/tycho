@@ -131,7 +131,6 @@ impl Ladder {
             .map(|rung| (&rung.input, &rung.output))
     }
 
-    #[cfg(test)]
     pub fn last_rung(&self) -> Option<(&BigUint, &BigUint)> {
         self.0
             .last()

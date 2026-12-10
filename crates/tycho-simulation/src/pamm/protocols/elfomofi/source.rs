@@ -1,14 +1,10 @@
 //! One poll: the helper's books at the latest block, checked for freshness and turned into
 //! simulate-ready books.
 
-use std::{
-    collections::HashSet,
-    sync::atomic::{AtomicU32, AtomicU64, Ordering},
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{collections::HashSet, time::SystemTime};
 
 use num_traits::ToPrimitive;
-use tracing::{debug, warn};
+use tracing::debug;
 use tycho_common::{models::token::Token, simulation::protocol_sim::ProtocolSim, Bytes};
 
 use crate::{
@@ -18,11 +14,14 @@ use crate::{
         tvl::tvl_in_usd,
         BookFeedConfig, BookSnapshot, Books, ReceivedAt,
     },
-    pamm::protocols::elfomofi::{
-        client::ElfomofiClient,
-        models::{decode_orderbooks, ElfomofiSupportedChain, HelperRead, PairBook},
-        state::{BookSides, ElfomofiState},
-        PROTOCOL_TYPE,
+    pamm::{
+        protocols::elfomofi::{
+            client::ElfomofiClient,
+            models::{decode_orderbooks, ElfomofiSupportedChain, HelperRead, PairBook},
+            state::{BookSides, ElfomofiState},
+            PROTOCOL_TYPE,
+        },
+        read_guard::ReadGuard,
     },
     snapshot_feed::{errors::FeedError, http::HttpSource},
     utils::decimals_scale,
@@ -38,90 +37,26 @@ pub(super) struct ElfomofiBookSource {
     pub(super) protocol_system: &'static str,
     #[debug(skip)]
     pub(super) usd_quote_tokens: HashSet<Bytes>,
-    pub(super) max_read_lag: Duration,
-    /// The highest block a poll has read, so a node behind a load balancer that answers from an
-    /// older block cannot replace newer books with older ones.
-    #[debug(skip)]
-    pub(super) highest_block: AtomicU64,
-    /// Polls refused in a row for reading a block below [`Self::highest_block`].
-    #[debug(skip)]
-    pub(super) order_refusals: AtomicU32,
+    /// Refuses reads behind the clock or older than one already published.
+    pub(super) read_guard: ReadGuard,
 }
-
-/// Polls refused in a row for an older block after which the feed takes the block it reads as
-/// its new highest. A node that served one inflated block number would otherwise refuse every
-/// later poll, and a retrying feed would never recover.
-const MAX_ORDER_REFUSALS: u32 = 10;
 
 impl HttpSource for ElfomofiBookSource {
     type Snapshot = BookSnapshot<ReceivedAt>;
 
-    /// Fails, as a retryable poll, when the read's block is more than `max_read_lag` behind the
-    /// local clock or older than a block an earlier poll read, unless the last
-    /// [`MAX_ORDER_REFUSALS`] polls were all refused for that. A block ahead of the local clock
-    /// passes: a slow local clock does not make the data old.
+    /// Fails, as a retryable poll, for a read the [`ReadGuard`] refuses: behind the local clock
+    /// by more than the chain's read lag, or older than a block an earlier poll read.
     async fn fetch(&self) -> Result<BookSnapshot<ReceivedAt>, FeedError> {
         self.client.verify_chain().await?;
         let raw = self.client.orderbooks().await?;
         let read = decode_orderbooks(&raw)?;
-        self.check_lag(&read, SystemTime::now())?;
-        self.check_block_order(read.block_number)?;
+        self.read_guard
+            .check(read.block_number, read.block_timestamp, SystemTime::now())?;
         Ok(BookSnapshot::received_now(self.books(&read)))
     }
 }
 
 impl ElfomofiBookSource {
-    fn check_lag(&self, read: &HelperRead, now: SystemTime) -> Result<(), FeedError> {
-        let Some(block_time) = UNIX_EPOCH.checked_add(Duration::from_secs(read.block_timestamp))
-        else {
-            return Err(FeedError::Parsing(format!(
-                "ElFomoFi read block {} has timestamp {}, past what the clock can hold",
-                read.block_number, read.block_timestamp
-            )));
-        };
-        let Ok(lag) = now.duration_since(block_time) else {
-            return Ok(());
-        };
-        if lag > self.max_read_lag {
-            return Err(FeedError::Connection(format!(
-                "ElFomoFi read block {} is {:.1}s behind the local clock, more than the {:?} allowed",
-                read.block_number,
-                lag.as_secs_f64(),
-                self.max_read_lag
-            )));
-        }
-        Ok(())
-    }
-
-    fn check_block_order(&self, block_number: u64) -> Result<(), FeedError> {
-        let highest = self
-            .highest_block
-            .fetch_max(block_number, Ordering::SeqCst);
-        if block_number >= highest {
-            self.order_refusals
-                .store(0, Ordering::SeqCst);
-            return Ok(());
-        }
-        let refusals = self
-            .order_refusals
-            .fetch_add(1, Ordering::SeqCst) +
-            1;
-        if refusals < MAX_ORDER_REFUSALS {
-            return Err(FeedError::Connection(format!(
-                "ElFomoFi read block {block_number}, older than block {highest} already read"
-            )));
-        }
-        warn!(
-            block_number,
-            highest, "ElFomoFi reads stayed below the highest block read; taking the read block"
-        );
-        self.highest_block
-            .store(block_number, Ordering::SeqCst);
-        self.order_refusals
-            .store(0, Ordering::SeqCst);
-        Ok(())
-    }
-
     /// The books of the pairs this feed serves: both tokens in the configured universe, at least
     /// one direction tradable, and a TVL that clears the floor. Each pair is valued at the vault's
     /// whole balance of both tokens, as its ladders are.
@@ -391,66 +326,6 @@ mod tests {
         let error = source.fetch().await.unwrap_err();
 
         assert!(matches!(error, FeedError::Connection(_)), "{error}");
-    }
-
-    /// After [`MAX_ORDER_REFUSALS`] older reads in a row the feed takes the older block, so one
-    /// inflated block number does not refuse every later poll.
-    #[tokio::test]
-    async fn repeated_older_reads_reset_the_highest_block() {
-        let mut answers = vec![fresh(vec![weth_usdc_wire()], 1_000)];
-        answers.extend((0..MAX_ORDER_REFUSALS).map(|_| fresh(vec![weth_usdc_wire()], 10)));
-        answers.push(fresh(vec![weth_usdc_wire()], 9));
-        let (source, _node) = node(answers).await;
-
-        source.fetch().await.unwrap();
-        for _ in 1..MAX_ORDER_REFUSALS {
-            assert!(source.fetch().await.is_err());
-        }
-        source.fetch().await.unwrap();
-        assert_eq!(
-            source
-                .highest_block
-                .load(Ordering::SeqCst),
-            10
-        );
-        assert!(source.fetch().await.is_err());
-    }
-
-    /// A successful read clears the count, so refusals must come in a row.
-    #[tokio::test]
-    async fn a_read_in_order_clears_the_refusals() {
-        let mut answers = vec![fresh(vec![weth_usdc_wire()], 1_000)];
-        for _ in 0..2 {
-            answers.extend((1..MAX_ORDER_REFUSALS).map(|_| fresh(vec![weth_usdc_wire()], 10)));
-            answers.push(fresh(vec![weth_usdc_wire()], 1_000));
-        }
-        let (source, _node) = node(answers).await;
-
-        source.fetch().await.unwrap();
-        for _ in 0..2 {
-            for _ in 1..MAX_ORDER_REFUSALS {
-                assert!(source.fetch().await.is_err());
-            }
-            source.fetch().await.unwrap();
-        }
-        assert_eq!(
-            source
-                .highest_block
-                .load(Ordering::SeqCst),
-            1_000
-        );
-    }
-
-    #[test]
-    fn a_timestamp_past_the_clock_fails_to_parse() {
-        let source = source("http://127.0.0.1:1".to_string(), 0.0);
-        let read = HelperRead { block_number: 7, block_timestamp: u64::MAX, books: vec![] };
-
-        let error = source
-            .check_lag(&read, SystemTime::now())
-            .unwrap_err();
-
-        assert!(matches!(error, FeedError::Parsing(_)), "{error}");
     }
 
     #[tokio::test]
