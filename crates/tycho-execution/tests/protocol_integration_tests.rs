@@ -14,7 +14,7 @@ use tycho_execution::encoding::{
         testing_utils::MockRFQState,
         utils::{biguint_to_u256, write_calldata_to_file},
         ELFOMOFI_FALLBACK_PROTOCOL_SYSTEM, ELFOMOFI_PROTOCOL_SYSTEM, HANJI_ORDERBOOK_ATTRIBUTE,
-        HANJI_PROTOCOL_SYSTEM,
+        HANJI_PROTOCOL_SYSTEM, LIQUIDFI_PROTOCOL_SYSTEM,
     },
     models::{default_token, Solution, Swap, UserTransferType},
 };
@@ -4937,6 +4937,80 @@ fn usdc_on_base() -> Bytes {
 
 fn cbbtc_on_base() -> Bytes {
     Bytes::from("0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf")
+}
+
+/// A swap on LiquidFi's BSC pair of USDT and `other`, selling `token_in` for `token_out`.
+fn liquidfi_swap(other: Bytes, token_in: Bytes, token_out: Bytes) -> Swap {
+    Swap::new(
+        ProtocolComponent {
+            protocol_system: LIQUIDFI_PROTOCOL_SYSTEM.into(),
+            chain: Chain::Bsc,
+            tokens: vec![usdt_on_bsc(), other],
+            ..Default::default()
+        },
+        default_token(token_in),
+        default_token(token_out),
+        BigUint::ZERO,
+    )
+}
+
+/// Writes the router call that sells `amount` of the first swap's input along `swaps` on BSC,
+/// for BOB, with a minimum of one unit.
+fn write_route_on_bsc(name: &str, amount: u128, swaps: Vec<Swap>) {
+    let token_in = swaps[0].token_in().address.clone();
+    let token_out = swaps
+        .last()
+        .expect("a route has a swap")
+        .token_out()
+        .address
+        .clone();
+    let solution = Solution::new(
+        bob_address(),
+        bob_address(),
+        token_in,
+        token_out,
+        BigUint::from(amount),
+        BigUint::from(1u8),
+        BigUint::from(1u8),
+        swaps,
+    );
+    write_solution_calldata(name, Chain::Bsc, &solution, None, 0);
+}
+
+fn usdt_on_bsc() -> Bytes {
+    Bytes::from("0x55d398326f99059ff775485246999027b3197955")
+}
+
+fn wbnb_on_bsc() -> Bytes {
+    Bytes::from("0xbb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c")
+}
+
+fn usdc_on_bsc() -> Bytes {
+    Bytes::from("0x8ac76a51cc950d9822d68b83fe1ad97b32cd580d")
+}
+
+/// Sells 0.1 WBNB for USDT on LiquidFi's BSC WBNB pair.
+#[test]
+fn test_single_encoding_strategy_liquidfi() {
+    write_route_on_bsc(
+        "test_single_encoding_strategy_liquidfi",
+        100_000_000_000_000_000,
+        vec![liquidfi_swap(wbnb_on_bsc(), wbnb_on_bsc(), usdt_on_bsc())],
+    );
+}
+
+/// Sells 100 USDC for USDT on LiquidFi's BSC USDC pair, then that USDT for WBNB on its WBNB pair:
+/// the second hop is funded by the first hop's output.
+#[test]
+fn test_sequential_encoding_strategy_liquidfi() {
+    write_route_on_bsc(
+        "test_sequential_encoding_strategy_liquidfi",
+        100_000_000_000_000_000_000,
+        vec![
+            liquidfi_swap(usdc_on_bsc(), usdc_on_bsc(), usdt_on_bsc()),
+            liquidfi_swap(wbnb_on_bsc(), usdt_on_bsc(), wbnb_on_bsc()),
+        ],
+    );
 }
 
 /// A swap on BaiBai's `base` pair, selling `token_in` for `token_out`.

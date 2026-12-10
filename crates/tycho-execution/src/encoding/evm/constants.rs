@@ -186,6 +186,8 @@ pub const BAIBAI_FALLBACK_PROTOCOL_SYSTEM: &str = "fallback:pamm:baibai";
 pub const ELFOMOFI_PROTOCOL_SYSTEM: &str = "pamm:elfomofi";
 /// ElFomoFi components executed through `ElfomofiFallbackRouter`.
 pub const ELFOMOFI_FALLBACK_PROTOCOL_SYSTEM: &str = "fallback:pamm:elfomofi";
+/// Protocol system of LiquidFi components.
+pub const LIQUIDFI_PROTOCOL_SYSTEM: &str = "pamm:liquidfi";
 /// Protocol system of Hanji components.
 pub const HANJI_PROTOCOL_SYSTEM: &str = "pamm:hanji";
 /// Static attribute of a Hanji component holding the market's proxy orderbook.

@@ -25,6 +25,7 @@ mod hanji;
 mod hashflow;
 mod hashflow_fallback;
 mod lido_v4;
+mod liquidfi;
 mod liquidity_party;
 mod liquorice;
 mod liquorice_fallback;
