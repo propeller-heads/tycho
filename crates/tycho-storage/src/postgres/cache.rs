@@ -41,7 +41,10 @@ use tycho_common::{
 };
 
 use super::{
-    instance::{ensure_instance, gateway::PostgresGatewayNew, origins::BatchOrigins},
+    instance::{
+        active::active_protocols, ensure_instance, gateway::PostgresGatewayNew,
+        origins::BatchOrigins,
+    },
     is_transaction_conflict,
     pool::{self, EXTRACTION_POOL},
     InstanceId, PostgresError,
@@ -844,6 +847,13 @@ impl CachedGateway {
     ) -> Result<(InstanceId, bool), StorageError> {
         let mut conn = pool::checkout(&self.pool, self.pool_label).await?;
         ensure_instance(protocol_system, label, &mut conn).await
+    }
+
+    /// Runs `instance::active::active_protocols` on a connection from this gateway's pool: each
+    /// protocol system that has an active instance, with that instance.
+    pub async fn active_protocols(&self) -> Result<Vec<(String, InstanceId)>, StorageError> {
+        let mut conn = pool::checkout(&self.pool, self.pool_label).await?;
+        active_protocols(&mut conn).await
     }
 
     /// Creates a gateway that shares this one's write channel and state caches but takes its
