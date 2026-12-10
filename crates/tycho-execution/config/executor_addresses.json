@@ -37,7 +37,8 @@
     "fallback:rfq:native": "0x2A0E54de4f120b6596a036B37646332E4DDce7C9",
     "fallback:rfq:liquorice": "0x48890890D73f8213f986EDf67E3c05b09E18CADA",
     "subsidy": "0x38eD3945e574Ff7C390fa03F16d0dF554a37D789",
-    "rfq:euclid": "0xdF9317B0b37Ac12C5B7e6cbA0189b5A26bD971b0"
+    "rfq:euclid": "0xdF9317B0b37Ac12C5B7e6cbA0189b5A26bD971b0",
+    "dollarstore": "0x18e71F60393CC77DC7C418E1C8072ecEB877BBd5"
   },
   "base": {
     "uniswap_v2": "0x321C00604355DD20A2CB472D44fe8f37d821A82c",
