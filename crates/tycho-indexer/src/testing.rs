@@ -54,7 +54,6 @@ mod gateway_mock {
             async fn get_block(&self, id: &BlockIdentifier) -> Result<Block, StorageError>;
             async fn upsert_tx(&self, new: &[Transaction]) -> Result<(), StorageError>;
             async fn get_tx(&self, hash: &TxHash) -> Result<Transaction, StorageError>;
-            async fn revert_state(&self, to: &BlockIdentifier) -> Result<(), StorageError>;
         }
 
         impl EntryPointGateway for Gateway {
