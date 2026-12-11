@@ -49,6 +49,7 @@ pub const PROTOCOLS_CALLBACK: &[&str] = &[
     "up_v3",
     "aero_cl",
     "vm:balancer_v3",
+    "camelot_v3",
 ];
 
 /// Whether `protocol_system` pulls its input inside a swap callback (see

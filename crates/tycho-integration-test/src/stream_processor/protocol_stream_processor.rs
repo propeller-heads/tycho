@@ -19,6 +19,7 @@ use tycho_simulation::{
             aerodrome_v1::state::AerodromeV1State,
             balancer_v3::BalancerV3State,
             biconomy::BiconomyState,
+            camelot_v3::state::CamelotV3State,
             cowamm::state::CowAMMState,
             curve::CurveState,
             dollarstore::state::DollarStoreState,
@@ -366,6 +367,7 @@ impl ProtocolStreamProcessor {
                     "uniswap_v3".to_string(),
                     "uniswap_v4".to_string(),
                     "pancakeswap_v3".to_string(),
+                    "camelot_v3".to_string(),
                     "aero_cl".to_string(),
                     "aero_basic".to_string(),
                 ]
@@ -485,6 +487,9 @@ impl ProtocolStreamProcessor {
             }
             "ramses_v3" => {
                 stream = stream.exchange::<RamsesV3State>("ramses_v3", tvl_filter.clone(), None);
+            }
+            "camelot_v3" => {
+                stream = stream.exchange::<CamelotV3State>("camelot_v3", tvl_filter.clone(), None);
             }
             "rocketpool" => {
                 stream = stream.exchange::<RocketpoolState>("rocketpool", tvl_filter.clone(), None);

@@ -48,6 +48,7 @@
     "rfq:native": "0x6874a7766055cD0882f7a55Ed7852eDc58AD9D81"
   },
   "arbitrum": {
+    "camelot_v3": "0x9833C03d2597210F51048310D9720C49cD7ab7dD",
     "rfq:native": "0x6874a7766055cD0882f7a55Ed7852eDc58AD9D81",
     "uniswap_v3": "0x9833C03d2597210F51048310D9720C49cD7ab7dD"
   },

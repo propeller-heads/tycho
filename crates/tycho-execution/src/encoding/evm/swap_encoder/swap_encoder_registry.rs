@@ -22,7 +22,7 @@ use crate::encoding::{
             baibai::BaibaiSwapEncoder, baibai_fallback::BaibaiFallbackSwapEncoder,
             balancer_v2::BalancerV2SwapEncoder, balancer_v3::BalancerV3SwapEncoder,
             bebop::BebopSwapEncoder, bebop_fallback::BebopFallbackSwapEncoder,
-            bopamm::BopAMMSwapEncoder, curve::CurveSwapEncoder,
+            bopamm::BopAMMSwapEncoder, camelot_v3::CamelotV3SwapEncoder, curve::CurveSwapEncoder,
             dollarstore::DollarStoreSwapEncoder, ekubo::EkuboSwapEncoder,
             ekubo_v3::EkuboV3SwapEncoder, elfomofi::ElfomofiSwapEncoder,
             elfomofi_fallback::ElfomofiFallbackSwapEncoder, erc_4626::ERC4626SwapEncoder,
@@ -293,6 +293,12 @@ impl SwapEncoderRegistry {
             "erc4626" => Box::new(ERC4626SwapEncoder::new(executor_address, self.chain, config)?),
             "lunarbase" => {
                 Box::new(LunarBaseSwapEncoder::new(executor_address, self.chain, config)?)
+            }
+            // Camelot V3 (Algebra V1.9) pools have the same `swap` entry point and settle through
+            // `algebraSwapCallback`; the dedicated encoder documents why the standard Uniswap V3
+            // executor runs them.
+            "camelot_v3" => {
+                Box::new(CamelotV3SwapEncoder::new(executor_address, self.chain, config)?)
             }
             NATIVE_WRAPPER_PROTOCOL_SYSTEM => {
                 Box::new(WrapSwapEncoder::new(executor_address, self.chain, config)?)
