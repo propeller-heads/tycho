@@ -8,7 +8,7 @@ import {
 
 string constant DODO_AMM_V2_PROTOCOL_SYSTEM = "dodo_amm_v2";
 // The DODO AMM V2 factory on Base, the executor's first constructor argument.
-address constant DODO_FACTORY = 0x1909B6842964030aF3897bdf8ba760bD91439463;
+address constant BASE_DODO_FACTORY = 0x1909B6842964030aF3897bdf8ba760bD91439463;
 // keccak256 of the pair creation code embedded in the factory's runtime code; every pair's
 // address on Base matches CREATE2 with it (UniswapV2Factory.sol:29-33, commit 54887d9f).
 bytes32 constant DODO_INIT_CODE_HASH =
@@ -30,7 +30,7 @@ abstract contract DodoAmmV2Deployment is ExecutorDeployments {
         return ExecutorDeployment(
             DODO_AMM_V2_PROTOCOL_SYSTEM,
             "DodoAmmV2Executor",
-            abi.encode(DODO_FACTORY, DODO_INIT_CODE_HASH)
+            abi.encode(BASE_DODO_FACTORY, DODO_INIT_CODE_HASH)
         );
     }
 }

@@ -19,7 +19,7 @@ import {
     CLIENT_FEE_RECEIVER_PK
 } from "../Constants.sol";
 import {
-    DODO_FACTORY,
+    BASE_DODO_FACTORY,
     DODO_INIT_CODE_HASH,
     DodoAmmV2Deployment
 } from "../deployments/DodoAmmV2.sol";
@@ -37,7 +37,8 @@ import {
 } from "@src/executors/DodoAmmV2Executor.sol";
 import {UniswapV2Math__ZeroReserves} from "../../lib/UniswapV2Math.sol";
 
-/// @dev The DODO AMM V2 factory's own entrypoints (DODOEX/Uniswap-v2-core, feat/protocol-fee).
+/// @dev The DODO AMM V2 factory's own entrypoints (DODOEX/Uniswap-v2-core@54887d9f,
+///      UniswapV2Factory.sol:10, 23).
 interface IDodoAmmV2Factory {
     function createPair(address tokenA, address tokenB, uint256 feeRate)
         external
@@ -170,8 +171,9 @@ abstract contract DodoAmmV2SwapCheck is Test, DodoAmmV2Base {
 contract DodoAmmV2ExecutorTest is TestUtils, DodoAmmV2SwapCheck {
     function setUp() public {
         vm.createSelectFork(vm.rpcUrl("base"), DODO_FORK_BLOCK);
-        executor =
-            new DodoAmmV2ExecutorExposed(DODO_FACTORY, DODO_INIT_CODE_HASH);
+        executor = new DodoAmmV2ExecutorExposed(
+            BASE_DODO_FACTORY, DODO_INIT_CODE_HASH
+        );
     }
 
     function testConstructorRejectsZeroFactory() public {
@@ -181,7 +183,7 @@ contract DodoAmmV2ExecutorTest is TestUtils, DodoAmmV2SwapCheck {
 
     function testConstructorRejectsZeroInitCodeHash() public {
         vm.expectRevert(DodoAmmV2Executor__ZeroInitCodeHash.selector);
-        new DodoAmmV2Executor(DODO_FACTORY, bytes32(0));
+        new DodoAmmV2Executor(BASE_DODO_FACTORY, bytes32(0));
     }
 
     /// @dev 60 bytes is Uniswap V2's layout, without the fee; 61 and 63 are one byte off.
@@ -229,7 +231,7 @@ contract DodoAmmV2ExecutorTest is TestUtils, DodoAmmV2SwapCheck {
         uint16[4] memory fees = [uint16(1), 5, 30, 100];
         for (uint256 i; i < pairs.length; ++i) {
             assertEq(
-                IDodoAmmV2Factory(DODO_FACTORY)
+                IDodoAmmV2Factory(BASE_DODO_FACTORY)
                     .getPair(ZBTC, POLYMARKET, fees[i]),
                 pairs[i]
             );
@@ -354,7 +356,7 @@ contract DodoAmmV2ExecutorTest is TestUtils, DodoAmmV2SwapCheck {
         ERC20Mock tokenB = new ERC20Mock();
         uint16[3] memory fees = [uint16(1000), 0, 777];
         for (uint256 i; i < fees.length; ++i) {
-            address pair = IDodoAmmV2Factory(DODO_FACTORY)
+            address pair = IDodoAmmV2Factory(BASE_DODO_FACTORY)
                 .createPair(address(tokenA), address(tokenB), fees[i]);
             assertEq(
                 executor.pairFor(
@@ -378,7 +380,7 @@ contract DodoAmmV2ExecutorTest is TestUtils, DodoAmmV2SwapCheck {
     function testUnfundedPairRevertsZeroReserves() public {
         ERC20Mock tokenA = new ERC20Mock();
         ERC20Mock tokenB = new ERC20Mock();
-        address pair = IDodoAmmV2Factory(DODO_FACTORY)
+        address pair = IDodoAmmV2Factory(BASE_DODO_FACTORY)
             .createPair(address(tokenA), address(tokenB), 30);
         deal(address(tokenA), pair, 1e18);
 

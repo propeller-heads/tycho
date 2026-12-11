@@ -5548,16 +5548,16 @@ fn test_evm_single_encoding_strategy_montra_grouped_sell_then_buy(
     );
 }
 
-const DODO_ZBTC: &str = "0xa4ec5895bdcd4b48a86839aaf0a263125eab997d";
-const DODO_POLYMARKET: &str = "0xc8c247c166a25972ec0f6f8c1ea04a2141073b07";
+const BASE_ZBTC: &str = "0xa4ec5895bdcd4b48a86839aaf0a263125eab997d";
+const BASE_POLYMARKET: &str = "0xc8c247c166a25972ec0f6f8c1ea04a2141073b07";
 /// The DODO AMM V2 ZBTC/Polymarket pair on Base at fee 1 bps.
-const DODO_ZBTC_POLYMARKET_FEE_1: &str = "0x9b2ed2b8578e105d94d1df36c5d836d54abdfaa9";
+const BASE_DODO_ZBTC_POLYMARKET_FEE_1: &str = "0x9b2ed2b8578e105d94d1df36c5d836d54abdfaa9";
 /// The DODO AMM V2 ZBTC/Polymarket pair on Base at fee 5 bps.
-const DODO_ZBTC_POLYMARKET_FEE_5: &str = "0x4c02826fb6b8c385074ca959eea42bebee322231";
+const BASE_DODO_ZBTC_POLYMARKET_FEE_5: &str = "0x4c02826fb6b8c385074ca959eea42bebee322231";
 /// The DODO AMM V2 ZBTC/Polymarket pair on Base at fee 100 bps.
-const DODO_ZBTC_POLYMARKET_FEE_100: &str = "0xee68226a772b1d0d514d01f346de279748880bfd";
+const BASE_DODO_ZBTC_POLYMARKET_FEE_100: &str = "0xee68226a772b1d0d514d01f346de279748880bfd";
 /// The DODO AMM V2 WETH/ZBTC pair on Base at fee 30 bps.
-const DODO_WETH_ZBTC_FEE_30: &str = "0x49412f7a4d33367a8101d3df2a94f0e84d987ccf";
+const BASE_DODO_WETH_ZBTC_FEE_30: &str = "0x49412f7a4d33367a8101d3df2a94f0e84d987ccf";
 
 /// A swap on the DODO AMM V2 `pair` with fee `fee_bps`, selling `token_in` for `token_out`.
 fn dodo_amm_v2_swap(
@@ -5588,7 +5588,7 @@ fn test_single_encoding_strategy_dodo_amm_v2_zero_for_one() {
     write_route_on_base(
         "test_single_encoding_strategy_dodo_amm_v2_zero_for_one",
         1_000_000_000_000_000,
-        vec![dodo_amm_v2_swap(DODO_ZBTC_POLYMARKET_FEE_5, 5, DODO_ZBTC, DODO_POLYMARKET)],
+        vec![dodo_amm_v2_swap(BASE_DODO_ZBTC_POLYMARKET_FEE_5, 5, BASE_ZBTC, BASE_POLYMARKET)],
     );
 }
 
@@ -5598,7 +5598,7 @@ fn test_single_encoding_strategy_dodo_amm_v2_one_for_zero() {
     write_route_on_base(
         "test_single_encoding_strategy_dodo_amm_v2_one_for_zero",
         10_000_000_000_000_000_000_000,
-        vec![dodo_amm_v2_swap(DODO_ZBTC_POLYMARKET_FEE_5, 5, DODO_POLYMARKET, DODO_ZBTC)],
+        vec![dodo_amm_v2_swap(BASE_DODO_ZBTC_POLYMARKET_FEE_5, 5, BASE_POLYMARKET, BASE_ZBTC)],
     );
 }
 
@@ -5608,7 +5608,7 @@ fn test_single_encoding_strategy_dodo_amm_v2_fee_1() {
     write_route_on_base(
         "test_single_encoding_strategy_dodo_amm_v2_fee_1",
         1_000_000_000_000_000,
-        vec![dodo_amm_v2_swap(DODO_ZBTC_POLYMARKET_FEE_1, 1, DODO_ZBTC, DODO_POLYMARKET)],
+        vec![dodo_amm_v2_swap(BASE_DODO_ZBTC_POLYMARKET_FEE_1, 1, BASE_ZBTC, BASE_POLYMARKET)],
     );
 }
 
@@ -5618,7 +5618,7 @@ fn test_single_encoding_strategy_dodo_amm_v2_fee_100() {
     write_route_on_base(
         "test_single_encoding_strategy_dodo_amm_v2_fee_100",
         10_000_000_000_000_000_000_000,
-        vec![dodo_amm_v2_swap(DODO_ZBTC_POLYMARKET_FEE_100, 100, DODO_POLYMARKET, DODO_ZBTC)],
+        vec![dodo_amm_v2_swap(BASE_DODO_ZBTC_POLYMARKET_FEE_100, 100, BASE_POLYMARKET, BASE_ZBTC)],
     );
 }
 
@@ -5630,8 +5630,8 @@ fn test_sequential_encoding_strategy_dodo_amm_v2() {
         "test_sequential_encoding_strategy_dodo_amm_v2",
         1_000_000_000_000_000,
         vec![
-            dodo_amm_v2_swap(DODO_WETH_ZBTC_FEE_30, 30, weth_on_base(), DODO_ZBTC),
-            dodo_amm_v2_swap(DODO_ZBTC_POLYMARKET_FEE_5, 5, DODO_ZBTC, DODO_POLYMARKET),
+            dodo_amm_v2_swap(BASE_DODO_WETH_ZBTC_FEE_30, 30, weth_on_base(), BASE_ZBTC),
+            dodo_amm_v2_swap(BASE_DODO_ZBTC_POLYMARKET_FEE_5, 5, BASE_ZBTC, BASE_POLYMARKET),
         ],
     );
 }
@@ -5643,9 +5643,9 @@ fn test_split_encoding_strategy_dodo_amm_v2() {
         "test_split_encoding_strategy_dodo_amm_v2",
         1_000_000_000_000_000,
         vec![
-            dodo_amm_v2_swap(DODO_ZBTC_POLYMARKET_FEE_5, 5, DODO_ZBTC, DODO_POLYMARKET)
+            dodo_amm_v2_swap(BASE_DODO_ZBTC_POLYMARKET_FEE_5, 5, BASE_ZBTC, BASE_POLYMARKET)
                 .with_split(0.4),
-            dodo_amm_v2_swap(DODO_ZBTC_POLYMARKET_FEE_1, 1, DODO_ZBTC, DODO_POLYMARKET),
+            dodo_amm_v2_swap(BASE_DODO_ZBTC_POLYMARKET_FEE_1, 1, BASE_ZBTC, BASE_POLYMARKET),
         ],
     );
 }
