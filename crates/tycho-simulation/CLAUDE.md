@@ -25,7 +25,7 @@ for any protocol indexed by Tycho.
   - **Native** (`uniswap_v2/`, `uniswap_v3/`, `uniswap_v4/`, `ekubo/`, `ekubo_v3/`, `cowamm/`,
     `aero_basic/`, `aerodrome_v1/`, `aerodrome_slipstreams/`, `velodrome_slipstreams/`,
     `pancakeswap_v2/`,
-    `ramses_v3/`, `ring_swap_v2/`, `lunarbase/`, `native_wrapper/`, `sky/`, `etherfi/`,
+    `ramses_v3/`, `ring_swap_v2/`, `lunarbase/`, `native_wrapper/`, `sky/`, `dollarstore/`, `etherfi/`,
     `erc4626/`, `rocketpool/`, `pancakeswap_infinity_bin/`): Pure Rust math, no EVM execution.
     `aerodrome_slipstreams/` also serves Robinhood `up_v3` and AERO v1.1 `aero_cl` pools; for
     `aero_cl` the fee comes from the pool's swap hook (`utils/slipstreams/aero_hook_fee.rs`)
@@ -153,27 +153,31 @@ for any protocol indexed by Tycho.
     off their own levels also take the USD quote-token set
     (`book::quote_tokens::usd_stablecoins_for_chain` is the curated default); how a venue's books
     are oriented and deduplicated is that provider's business, decided in its `source.rs`
-- **`rfq/`**: the book feeds that need binding quotes at execution time (Bebop, Euclid, Hashflow,
-  Liquorice, Native) — their clients are shared via `Arc` by the emitted states, which request
-  signed quotes through `IndicativelyPriced`; the crate-private `RFQError` covers the quoting layer
-  and never reaches a public signature. Credentials are constructor arguments of the feed builders;
-  the library never reads the environment. `with_fallback_router()` on the Bebop, Hashflow,
-  Liquorice and Native builders (and Metric's, in `pamm/`) stamps components
+- **`rfq/`**: the book feeds that need binding quotes at execution time (Aqua0, Bebop, Euclid,
+  Hashflow, Liquorice, Native) — their clients are shared via `Arc` by the emitted states, which
+  request signed quotes through `IndicativelyPriced`; the crate-private `RFQError` covers the
+  quoting layer and never reaches a public signature. Credentials are constructor arguments of the
+  feed builders; the library never reads the environment. `with_fallback_router()` on the Bebop,
+  Hashflow, Liquorice and Native builders (and Metric's, in `pamm/`) stamps components
   `fallback:rfq:{venue}` instead, so tycho-execution routes their swaps through that venue's
   fallback router; off by default. The Native and Liquorice routers are not deployed yet. The
   fallback routers trade ERC20s only, so Native's fallback feed offers no native-token books
 - **`pamm/`**: book feeds for pAMMs — venues priced off-chain but executed directly against
   the pool, no binding quote (Metric, BaiBai, ElFomoFi and Hanji; their states do not implement
   `IndicativelyPriced`, and each client is held by the feed alone rather than by every state).
-  Metric polls the venue's API; BaiBai reads its on-chain curve over JSON-RPC (one batch per
-  poll: a Multicall3 call, and each proxy's implementation slot, checked against the
-  implementation it is pinned to) and prices it with the contract's arithmetic, at the fee the
-  entrypoint reports for the taker, read every poll: Tycho's Base router unless
-  `BaibaiFeedBuilder::taker` sets another. BaiBai has no venue API, so instead of the
-  per-provider `client.rs`/`source.rs`/`models.rs` split it has `reader.rs` (the batch read and
-  its decoding), `math.rs` (the CurveBook's arithmetic) and `feed.rs` (the feed, its builder and
-  the book assembly), beside `state.rs`; its tests run on `test_support.rs` (the recordings and a
-  fake node) and `testdata/` (the recordings and `record_fixture.py`, which makes them).
+  Metric polls the venue's API; BaiBai reads its v2.2 `PropVault` state over JSON-RPC (one
+  steady-state batch per poll: a Multicall3 call verifying `BaibaiRouterV2` / `PropVaultFactory`
+  wiring and routes plus each vault's `getPairState` and `callerSurchargePips`, beside
+  `BaibaiEntrypoint`'s EIP-1967 implementation slot checked against its pin and each
+  `(vault, base)`'s `_pairs[base]` slot-4 status byte checked for `_CUSTOM_PRICER`) and prices
+  swaps at `read.block_number + 1` with `KinkedCurvePricer` v1's exact arithmetic (failing closed
+  per pair on custom/unknown pricers, reverting vault getters, or unapproved vaults), for Tycho's
+  Base router unless `BaibaiFeedBuilder::taker` sets another. BaiBai has no
+  venue API, so instead of the per-provider `client.rs`/`source.rs`/`models.rs` split it has
+  `reader.rs` (the batch read and its decoding), `math.rs` (`PropVaultMath` / `KinkedCurvePricer`
+  arithmetic) and `feed.rs` (the feed, its builder and the book assembly), beside `state.rs`; its
+  tests run on `test_support.rs` (the recordings and a fake node) and `testdata/` (the recordings
+  and `record_fixture.py`, which makes them).
   ElFomoFi (Base, BSC, Robinhood) reads every book from one helper view per poll (`eth_call`
   of `getAllOrderbooks()` at latest, the node's chain id checked once) and keeps the per-provider
   split: `client.rs` (the RPC calls, the URL kept out of `Debug` and errors), `models.rs` (the

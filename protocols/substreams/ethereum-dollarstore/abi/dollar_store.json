@@ -1,0 +1,22 @@
+[
+  {
+    "anonymous": false,
+    "inputs": [
+      { "indexed": true, "internalType": "address", "name": "asset", "type": "address" },
+      { "indexed": true, "internalType": "uint16", "name": "poolId", "type": "uint16" },
+      { "indexed": false, "internalType": "uint8", "name": "decimals", "type": "uint8" },
+      { "indexed": false, "internalType": "address", "name": "priceFeed", "type": "address" }
+    ],
+    "name": "AssetListed",
+    "type": "event"
+  },
+  {
+    "anonymous": false,
+    "inputs": [
+      { "indexed": true, "internalType": "address", "name": "asset", "type": "address" },
+      { "indexed": true, "internalType": "address", "name": "feed", "type": "address" }
+    ],
+    "name": "PriceFeedUpdated",
+    "type": "event"
+  }
+]

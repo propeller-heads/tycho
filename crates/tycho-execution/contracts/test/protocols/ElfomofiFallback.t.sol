@@ -4,8 +4,6 @@ pragma solidity ^0.8.26;
 import {console} from "forge-std/console.sol";
 import {Vm} from "forge-std/Vm.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
-import {IPoolManager} from "@uniswap/v4-core/src/interfaces/IPoolManager.sol";
-import {IUniswapV3StaticQuoter} from "@interfaces/IUniswapV3StaticQuoter.sol";
 import {TestUtils} from "../TestUtils.sol";
 import {TychoRouterTestSetup} from "../TychoRouterTestSetup.sol";
 import {TransferManager} from "../../src/TransferManager.sol";
@@ -27,6 +25,12 @@ import {
     ElfomofiFallbackRouter__AddressZero,
     IElfomofiQuoter
 } from "../../src/fallback/ElfomofiFallbackRouter.sol";
+import {BASE_USDC, BASE_WETH, BASE_cbBTC} from "../Constants.sol";
+import {ELFOMOFI_ROUTER} from "../deployments/Elfomofi.sol";
+import {
+    ElfomofiFallbackDeployment,
+    deployElfomofiFallbackRouter
+} from "../deployments/ElfomofiFallback.sol";
 
 /// @dev Quotes any amount and reverts every swap, as a venue whose quote and fill disagree
 /// might: the router falls back on the failed swap.
@@ -56,33 +60,15 @@ contract RevertingElfomofiRouter is IElfomofiRouter, IElfomofiQuoter {
 /// block, with WETH and cbBTC books quoted both ways.
 abstract contract ElfomofiFallbackBase is FallbackRouterAssertions {
     uint256 internal constant FORK_BLOCK = 61817000;
-    address internal constant ELFOMOFI_ROUTER =
-        0xf0f0F0F0FB0d738452EfD03A28e8be14C76d5f73;
     address internal constant HELPER =
         0xc1b13606FC7227f2554067aFb3fb12De75C02d81;
     /// @dev The Safe holding every pair's inventory.
     address internal constant VAULT =
         0xBb1b19F138dB3925883a96FF7a304277460E0C99;
-    address internal constant BASE_POOL_MANAGER =
-        0x498581fF718922c3f8e6A244956aF099B2652b2b;
-    address internal constant BASE_STATIC_QUOTER =
-        0x28aF629a9F3ECE3c8D9F0b7cCf6349708CeC8cFb;
     address internal constant BASE_USDC_WETH_USV3 =
         0xd0b53D9277642d899DF5C87A3966A349A798F224;
     address internal constant BASE_CBBTC_USDC_USV3 =
         0xfBB6Eed8e7aa03B138556eeDaF5D271A5E1e43ef;
-
-    function _deployRouter(address elfomofiRouter)
-        internal
-        returns (ElfomofiFallbackRouter)
-    {
-        return new ElfomofiFallbackRouter(
-            IPoolManager(BASE_POOL_MANAGER),
-            address(0),
-            IUniswapV3StaticQuoter(BASE_STATIC_QUOTER),
-            elfomofiRouter
-        );
-    }
 
     /// @dev What the simulation quotes for `amountIn` of `tokenIn` on the `base`/USDC book.
     function _bookQuote(address base, address tokenIn, uint256 amountIn)
@@ -130,13 +116,13 @@ contract ElfomofiFallbackRouterTest is ElfomofiFallbackBase, TestUtils {
 
     function setUp() public {
         vm.createSelectFork(vm.rpcUrl("base"), FORK_BLOCK);
-        router = _deployRouter(ELFOMOFI_ROUTER);
+        router = deployElfomofiFallbackRouter(ELFOMOFI_ROUTER);
         executor = new ElfomofiFallbackExecutor(address(router));
     }
 
     function testRejectsZeroElfomofiRouter() public {
         vm.expectRevert(ElfomofiFallbackRouter__AddressZero.selector);
-        _deployRouter(address(0));
+        deployElfomofiFallbackRouter(address(0));
     }
 
     /// ElFomoFi's quote is the book's interpolation, which the fill pays to the wei. In every
@@ -202,7 +188,9 @@ contract ElfomofiFallbackRouterTest is ElfomofiFallbackBase, TestUtils {
 
     /// A venue that quotes more but reverts its swap falls through to the pool.
     function testVenueRevertingItsQuoteFallsBack() public {
-        router = _deployRouter(address(new RevertingElfomofiRouter()));
+        router = deployElfomofiFallbackRouter(
+            address(new RevertingElfomofiRouter())
+        );
         _assertFallbackFills(
             _legs()[0], TychoFallbackRouter.FallbackReason.PrimaryFailed
         );
@@ -383,26 +371,9 @@ contract ElfomofiFallbackRouterTest is ElfomofiFallbackBase, TestUtils {
 /// quotes more.
 contract TychoRouterForElfomofiFallbackTest is
     TychoRouterTestSetup,
-    ElfomofiFallbackBase
+    ElfomofiFallbackBase,
+    ElfomofiFallbackDeployment
 {
-    /// Derived from its name, so deployments the shared setup adds do not move it, and the
-    /// Rust-encoded calldata (config/test_executor_addresses.json) keeps addressing it.
-    address constant ELFOMOFI_FALLBACK_EXECUTOR = address(
-        uint160(uint256(keccak256("tycho.test.ElfomofiFallbackExecutor")))
-    );
-
-    ElfomofiFallbackRouter elfomofiRouter;
-
-    function setUp() public override {
-        super.setUp();
-        elfomofiRouter = _deployRouter(ELFOMOFI_ROUTER);
-        deployExecutorAt(
-            "ElfomofiFallbackExecutor.sol:ElfomofiFallbackExecutor",
-            abi.encode(address(elfomofiRouter)),
-            ELFOMOFI_FALLBACK_EXECUTOR
-        );
-    }
-
     function getChain() public pure override returns (string memory) {
         return "base";
     }
@@ -452,8 +423,8 @@ contract TychoRouterForElfomofiFallbackTest is
     /// With the book stale, the route still fills, through the fallback pool at its quote.
     function testStaleBookFillsThroughTheFallback() public {
         vm.warp(block.timestamp + 120);
-        vm.prank(address(elfomofiRouter));
-        uint256 v3Out = elfomofiRouter.quoteFallback(
+        vm.prank(address(_elfomofiFallbackRouter));
+        uint256 v3Out = _elfomofiFallbackRouter.quoteFallback(
             FallbackSwaps.swap(BASE_WETH, BASE_USDC, 0.1 ether, BOB),
             FallbackSwaps.uniswapV3(BASE_USDC_WETH_USV3)
         );
@@ -477,8 +448,8 @@ contract TychoRouterForElfomofiFallbackTest is
     ) internal returns (uint256) {
         uint256 elfomofiOut = IElfomofiQuoter(ELFOMOFI_ROUTER)
             .getAmountOut(tokenIn, tokenOut, amountIn);
-        vm.prank(address(elfomofiRouter));
-        uint256 poolOut = elfomofiRouter.quoteFallback(
+        vm.prank(address(_elfomofiFallbackRouter));
+        uint256 poolOut = _elfomofiFallbackRouter.quoteFallback(
             FallbackSwaps.swap(tokenIn, tokenOut, amountIn, BOB),
             FallbackSwaps.uniswapV3(pool)
         );
@@ -503,7 +474,7 @@ contract TychoRouterForElfomofiFallbackTest is
         assertTrue(success, "Rust-encoded ElFomoFi fallback swap failed");
         received = abi.decode(result, (uint256));
         assertEq(IERC20(output).balanceOf(BOB) - before, received);
-        _assertRouterDrained(address(elfomofiRouter), input, output);
+        _assertRouterDrained(address(_elfomofiFallbackRouter), input, output);
         assertEq(IERC20(input).balanceOf(tychoRouterAddr), 0);
         assertEq(IERC20(output).balanceOf(tychoRouterAddr), 0);
     }

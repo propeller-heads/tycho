@@ -2,7 +2,7 @@
 use std::{
     any::Any,
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
 
@@ -34,6 +34,10 @@ pub struct MockRFQState {
     /// `get_amount_out` fail.
     #[serde(default)]
     pub level_amount_out: Option<BigUint>,
+    /// Makes `get_amount_out` fail once a quote has been requested, like price levels that
+    /// expire while the quote is in flight.
+    #[serde(default)]
+    pub levels_expire_on_quote: bool,
     /// What `get_limits` returns. `None` makes `get_limits` fail.
     #[serde(default)]
     pub limits: Option<(BigUint, BigUint)>,
@@ -64,6 +68,17 @@ impl ProtocolSim for MockRFQState {
         _token_in: &Token,
         _token_out: &Token,
     ) -> Result<GetAmountOutResult, SimulationError> {
+        if self.levels_expire_on_quote &&
+            !self
+                .received_origins
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty()
+        {
+            return Err(SimulationError::RecoverableError(
+                "MockRFQState levels expired".to_string(),
+            ));
+        }
         let level_amount_out = self
             .level_amount_out
             .clone()
@@ -159,6 +174,7 @@ pub fn recording_bebop_swap(
         quote_amount_in: None,
         quote_amount_out: BigUint::from(1_000u64),
         level_amount_out: None,
+        levels_expire_on_quote: false,
         limits: None,
         quote_data: HashMap::from([
             ("calldata".to_string(), Bytes::from(vec![0x12, 0x34])),

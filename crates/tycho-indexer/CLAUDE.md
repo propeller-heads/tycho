@@ -44,7 +44,7 @@ extractor/
 
 services/
   mod.rs                    ServicesBuilder — wires extractors, gateway, and server together
-  rpc.rs                    HTTP endpoints: state snapshots, component queries; clears the protocol_components and protocol_state response caches on each admin pause change
+  rpc.rs                    HTTP endpoints: state snapshots, component queries; flags paused components in protocol_components responses from PauseRegistry and clears the protocol_components and protocol_state response caches on each admin pause change
   off_worker.rs             OffWorker — builds and serializes large state responses on the blocking pool, bounded per endpoint and step
   ws.rs                     WebSocket broadcaster — emits BlockAggregatedChanges per block
   deltas_buffer.rs          PendingDeltas — facade over one DeltaWindow per extractor
@@ -88,7 +88,8 @@ extension `E`. It is the single point that turns raw Substreams messages into ty
 5. Insert `BlockChanges` into `ReorgBuffer`.
 6. When `ReorgBuffer` has `>= commit_batch_size` blocks before `finalized_block_height`, drain them
    and schedule a DB write (see Persistence).
-7. Aggregate all tx-level deltas → `BlockAggregatedChanges`; compute TVL.
+7. Aggregate all tx-level deltas → `BlockAggregatedChanges`; compute TVL; add admin pause events
+   (see below).
 8. Broadcast `Arc<BlockAggregatedChanges>` to subscribers.
 
 ### Block timestamps
@@ -111,6 +112,21 @@ Some chains emit multiple partial messages per block. While
 `Option<BlockChanges>`). An aggregated message is broadcast immediately for WebSocket consumers,
 but the block is **not** inserted into `ReorgBuffer` or written to DB until the full-block signal
 arrives (clearing the buffer).
+
+### Admin pause events
+
+After computing TVL, the extractor adds the admin pause events that `PauseRegistry` queued for its
+protocol system to `paused_components` and `unpaused_components`. A new component that is
+already paused goes into `paused_components` in its creation block. Each unpaused component also
+gets its stored TVL from the `component_tvl` table, unless the message carries a newer one. Each
+event is logged and counted once in `pause_events_emitted{extractor, direction}`.
+
+Partial messages, partial reverts, full messages and full reverts drain the queue. A full message
+assembled from partials reaches only full-block subscribers, so it leaves the queue alone.
+Full-block subscribers receive no partial messages, so `ExtractorRunner` records the events of each
+partial message and adds them to the next full message or full revert. The supervisor keeps this
+record across extractor restarts. A full revert also reaches partial-block subscribers, who then
+receive those events a second time.
 
 ### DCI (Dynamic Contract Indexer) — optional
 

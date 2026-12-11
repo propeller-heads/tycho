@@ -67,7 +67,7 @@ use tycho_indexer::{
     },
     extractor::{
         factory::{earlier_blocks_in_second, ExtractorFactory},
-        pause::{PauseRefresher, PauseRegistry},
+        pause::{PauseRefresher, PauseRegistry, PauseWatch},
         protocol_cache::ProtocolMemoryCache,
         protocol_extractor::ResumeFrom,
         runner::ExtractorHandle,
@@ -578,22 +578,26 @@ async fn run_rpc(
     })?;
 
     let plans_config = PlansConfig::from_yaml("./plans.yaml").map_err(ExtractionError::Setup)?;
-    let (pause_changes, pause_task) =
-        start_pause_refresher(direct_gw.clone(), chain, HashSet::new()).await?;
+    let refresher = start_pause_refresher(direct_gw.clone(), chain, HashSet::new()).await?;
 
-    let (server_handle, server_task) =
-        ServicesBuilder::new(direct_gw.clone(), rpc_client.clone(), api_key, pause_changes, chain)
-            .prefix(&global_args.server_version_prefix)
-            .bind(&global_args.server_ip)
-            .port(global_args.server_port)
-            .plans_config(plans_config)
-            .disabled_rpc_caches(
-                global_args
-                    .disabled_rpc_caches
-                    .0
-                    .clone(),
-            )
-            .run()?;
+    let (server_handle, server_task) = ServicesBuilder::new(
+        direct_gw.clone(),
+        rpc_client.clone(),
+        api_key,
+        refresher.pauses,
+        chain,
+    )
+    .prefix(&global_args.server_version_prefix)
+    .bind(&global_args.server_ip)
+    .port(global_args.server_port)
+    .plans_config(plans_config)
+    .disabled_rpc_caches(
+        global_args
+            .disabled_rpc_caches
+            .0
+            .clone(),
+    )
+    .run()?;
     info!(server_url, "Http and Ws server started");
     let shutdown_task = tokio::spawn(
         Shutdown {
@@ -605,12 +609,18 @@ async fn run_rpc(
         }
         .run(),
     );
-    let (res, _, _) = select_all([server_task, shutdown_task, pause_task]).await;
+    let (res, _, _) = select_all([server_task, shutdown_task, refresher.task]).await;
     res.map_err(|join_err| ExtractionError::Unknown(format!("Service task panicked: {join_err}")))?
 }
 
+/// The admin pauses of this process and the task that refreshes them.
+struct PauseRefresherHandles {
+    pauses: PauseWatch,
+    task: JoinHandle<Result<(), ExtractionError>>,
+}
+
 /// Loads the admin pauses of `chain` and starts refreshing them. Queues pause events for
-/// `extracted_systems`. Returns a receiver notified on every change, and the refresher's task.
+/// `extracted_systems`.
 ///
 /// A failed load is a setup error: a registry that started empty would treat every component as
 /// unpaused.
@@ -618,7 +628,7 @@ async fn start_pause_refresher<G>(
     gateway: G,
     chain: Chain,
     extracted_systems: HashSet<ProtocolSystem>,
-) -> Result<(watch::Receiver<()>, JoinHandle<Result<(), ExtractionError>>), ExtractionError>
+) -> Result<PauseRefresherHandles, ExtractionError>
 where
     G: ComponentPauseGateway + Send + Sync + 'static,
 {
@@ -626,12 +636,12 @@ where
         .await
         .map_err(|e| ExtractionError::Setup(format!("Failed to load admin pauses: {e}")))?;
     let refresher = PauseRefresher::new(gateway, chain, Arc::new(RwLock::new(registry)));
-    let changes = refresher.subscribe();
+    let pauses = refresher.watch();
     let task = tokio::spawn(async move {
         refresher.run().await;
         Ok(())
     });
-    Ok((changes, task))
+    Ok(PauseRefresherHandles { pauses, task })
 }
 
 /// Creates extraction and server tasks.
@@ -671,7 +681,7 @@ async fn create_indexing_tasks(
         .first()
         .expect("No chain provided"); //TODO: handle multichain?
 
-    let (pause_changes, pause_task) = start_pause_refresher(
+    let refresher = start_pause_refresher(
         rpc_gw.clone(),
         chain,
         protocol_systems
@@ -721,6 +731,7 @@ async fn create_indexing_tasks(
         substreams_args.enable_partial_blocks,
         &writer_status,
         snapshot_cursors.as_ref(),
+        refresher.pauses.registry(),
     )
     .await
     .map_err(|e| ExtractionError::Setup(format!("Failed to create extractors: {e}")))?;
@@ -739,7 +750,7 @@ async fn create_indexing_tasks(
     let (close_connections, connections_closed) = watch::channel(false);
 
     let (server_handle, server_task) =
-        ServicesBuilder::new(rpc_gw, rpc_client.clone(), api_key, pause_changes, chain)
+        ServicesBuilder::new(rpc_gw, rpc_client.clone(), api_key, refresher.pauses, chain)
             .prefix(&global_args.server_version_prefix)
             .bind(&global_args.server_ip)
             .port(global_args.server_port)
@@ -805,7 +816,7 @@ async fn create_indexing_tasks(
         }
     });
 
-    Ok((supervisor_tasks, vec![server_task, shutdown_task, election_task, pause_task]))
+    Ok((supervisor_tasks, vec![server_task, shutdown_task, election_task, refresher.task]))
 }
 
 /// Writes the configured initial state of accounts. Only the database writer may call this.
@@ -920,6 +931,7 @@ async fn build_all_extractors(
     partial_blocks: bool,
     writer_status: &WriterStatus,
     snapshot_cursors: Option<&SnapshotCursors>,
+    pause_registry: &Arc<RwLock<PauseRegistry>>,
 ) -> Result<
     (
         Vec<ExtractorSupervisor>,
@@ -969,6 +981,7 @@ async fn build_all_extractors(
             partial_blocks,
             Some(runtime_handle),
             protocol_cache.clone(),
+            pause_registry.clone(),
         )
         .await?
         .with_writer_status(writer_status.clone());

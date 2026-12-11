@@ -6,6 +6,7 @@ use tycho_simulation::{
             aerodrome_slipstreams::state::AerodromeSlipstreamsState,
             biconomy::BiconomyState,
             curve::CurveState,
+            dollarstore::state::DollarStoreState,
             ekubo::state::EkuboState,
             ekubo_v3::state::EkuboV3State,
             etherfi::state::EtherfiState,
@@ -121,6 +122,12 @@ pub fn register_protocol(
             decoder_context,
         ),
         "rocketpool" => stream_builder.exchange_with_decoder_context::<RocketpoolState>(
+            protocol_system,
+            tvl_filter,
+            None,
+            decoder_context,
+        ),
+        "dollarstore" => stream_builder.exchange_with_decoder_context::<DollarStoreState>(
             protocol_system,
             tvl_filter,
             None,
