@@ -30,9 +30,8 @@ impl TryFromWithBlock<ComponentWithState, BlockHeader> for UniswapV2State {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, str::FromStr};
+    use std::collections::HashMap;
 
-    use alloy::primitives::aliases::U112;
     use rstest::rstest;
     use tycho_client::feed::synchronizer::ComponentWithState;
     use tycho_common::{models::protocol::ProtocolComponentState, Bytes};
@@ -72,54 +71,5 @@ mod tests {
             result.unwrap_err(),
             InvalidSnapshotError::MissingAttribute(ref x) if x == missing_attribute
         ));
-    }
-
-    fn snapshot_with_reserve0(reserve0: Vec<u8>) -> ComponentWithState {
-        ComponentWithState {
-            state: ProtocolComponentState {
-                component_id: "State1".to_owned(),
-                attributes: HashMap::from([
-                    ("reserve0".to_string(), Bytes::from(reserve0)),
-                    ("reserve1".to_string(), Bytes::from(vec![0])),
-                ]),
-                balances: HashMap::new(),
-            },
-            component: Default::default(),
-            component_tvl: None,
-            entrypoints: Vec::new(),
-        }
-    }
-
-    #[rstest]
-    #[case::zero(vec![0x00], "0")]
-    #[case::zero_word(vec![0x00; 32], "0")]
-    // 2^112 - 1 as to_signed_bytes_be writes it: a zero sign byte, then 14 bytes of 0xff.
-    #[case::uint112_max_with_sign_byte(
-        [vec![0x00], vec![0xff; 14]].concat(),
-        "5192296858534827628530496329220095"
-    )]
-    #[case::zero_padded_word([vec![0x00; 29], vec![0x01, 0x00, 0x00]].concat(), "65536")]
-    #[tokio::test]
-    async fn test_usv2_try_from_reads_reserve(#[case] reserve0: Vec<u8>, #[case] expected: &str) {
-        let state =
-            try_decode_snapshot_with_defaults::<UniswapV2State>(snapshot_with_reserve0(reserve0))
-                .await
-                .unwrap();
-
-        assert_eq!(state.reserve0, U112::from_str(expected).unwrap());
-    }
-
-    #[rstest]
-    // 2^112: 0x01 followed by 14 zero bytes.
-    #[case::past_uint112([vec![0x01], vec![0x00; 14]].concat())]
-    // 2^256: 0x01 followed by 32 zero bytes.
-    #[case::past_uint256([vec![0x01], vec![0x00; 32]].concat())]
-    #[tokio::test]
-    async fn test_usv2_try_from_refuses_reserve_the_pair_cannot_store(#[case] reserve0: Vec<u8>) {
-        let snapshot = snapshot_with_reserve0(reserve0);
-
-        let result = try_decode_snapshot_with_defaults::<UniswapV2State>(snapshot).await;
-
-        assert!(matches!(result, Err(InvalidSnapshotError::ValueError(_))));
     }
 }

@@ -66,7 +66,7 @@ impl TryFromWithBlock<ComponentWithState, BlockHeader> for DodoAmmV2State {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, str::FromStr};
+    use std::collections::HashMap;
 
     use alloy::primitives::aliases::U112;
     use rstest::rstest;
@@ -226,49 +226,6 @@ mod tests {
         #[case] message: &str,
     ) {
         let result = decode(snapshot(reserves(vec![0x03, 0xe8]), fee(fee_bytes))).await;
-
-        assert!(
-            matches!(&result, Err(InvalidSnapshotError::ValueError(e)) if e == message),
-            "{result:?}"
-        );
-    }
-
-    #[rstest]
-    #[case::zero(vec![0x00], "0")]
-    #[case::zero_word(vec![0x00; 32], "0")]
-    // 2^112 - 1 as to_signed_bytes_be writes it: a zero sign byte, then 14 bytes of 0xff.
-    #[case::uint112_max_with_sign_byte(
-        [vec![0x00], vec![0xff; 14]].concat(),
-        "5192296858534827628530496329220095"
-    )]
-    #[case::zero_padded_word([vec![0x00; 29], vec![0x01, 0x00, 0x00]].concat(), "65536")]
-    #[tokio::test]
-    async fn test_try_from_reads_reserve(#[case] reserve0: Vec<u8>, #[case] expected: &str) {
-        let state = decode(snapshot(reserves(reserve0), fee(vec![5])))
-            .await
-            .unwrap();
-
-        assert_eq!(state.reserve0(), U112::from_str(expected).unwrap());
-    }
-
-    #[rstest]
-    // 2^112: 0x01 followed by 14 zero bytes.
-    #[case::past_uint112(
-        [vec![0x01], vec![0x00; 14]].concat(),
-        "reserve0 0x010000000000000000000000000000 does not fit the pair's uint112 reserve"
-    )]
-    // 2^256: 0x01 followed by 32 zero bytes.
-    #[case::past_uint256(
-        [vec![0x01], vec![0x00; 32]].concat(),
-        "reserve0 0x010000000000000000000000000000000000000000000000000000000000000000 does not fit \
-         the pair's uint112 reserve"
-    )]
-    #[tokio::test]
-    async fn test_try_from_refuses_reserve_the_pair_cannot_store(
-        #[case] reserve0: Vec<u8>,
-        #[case] message: &str,
-    ) {
-        let result = decode(snapshot(reserves(reserve0), fee(vec![5]))).await;
 
         assert!(
             matches!(&result, Err(InvalidSnapshotError::ValueError(e)) if e == message),

@@ -36,7 +36,7 @@ use crate::{
 /// `ethereum-uniswap-v2` Substreams package's `map_pool_events` writes it as
 /// `BigInt::to_signed_bytes_be`, which prefixes a zero sign byte to a reserve whose top bit is set,
 /// so leading zeros are skipped.
-pub fn decode_reserve(name: &str, value: &Bytes) -> Result<U112, String> {
+fn decode_reserve(name: &str, value: &Bytes) -> Result<U112, String> {
     let magnitude = &value[value
         .iter()
         .take_while(|byte| **byte == 0)
@@ -84,9 +84,11 @@ impl OrientedPair {
     ///
     /// # Errors
     ///
-    /// `InvalidInput` when the input reserve would pass uint112, where the pair reverts
-    /// `UniswapV2: OVERFLOW`, or when the output is zero, where it reverts
-    /// `UniswapV2: INSUFFICIENT_OUTPUT_AMOUNT`.
+    /// - `InvalidInput` when `amount_in` is zero.
+    /// - `RecoverableError` when either reserve is zero.
+    /// - `InvalidInput` when the input reserve would pass uint112, where the pair reverts
+    ///   `UniswapV2: OVERFLOW`, or when the output is zero, where it reverts `UniswapV2:
+    ///   INSUFFICIENT_OUTPUT_AMOUNT`.
     pub fn swap(&self, amount_in: U112) -> Result<(U256, U112, U112), SimulationError> {
         let Self { reserve_in, reserve_out, fee } = *self;
         let new_reserve_in = reserve_in
@@ -217,7 +219,10 @@ impl OrientedPair {
     ///
     /// # Errors
     ///
-    /// When either reserve is zero, or the math fails on the price.
+    /// - `FatalError` when either reserve is zero.
+    /// - `InvalidInput` when the pair's price is already past `price`, which selling the input only
+    ///   moves further away from.
+    /// - The errors of the constant-product math on the price.
     pub fn swap_to_price(&self, price: &Price) -> Result<(BigUint, BigUint), SimulationError> {
         cpmm_swap_to_price(
             U256::from(self.reserve_in),
@@ -322,7 +327,8 @@ pub fn get_limits<S: U112PairState>(
 
 /// `ProtocolSim::query_pool_swap` for a `PoolTargetPrice` constraint: the input that moves the
 /// pair's price to the target, swapped through the state's own `get_amount_out`. A target the
-/// pair is already at or past is a swap of zero.
+/// pair is already at is a swap of zero; one it is already past is an `InvalidInput`, from
+/// `OrientedPair::swap_to_price`.
 ///
 /// # Errors
 ///
@@ -447,6 +453,59 @@ mod tests {
                 max_amount_in: None,
             },
         )
+    }
+
+    fn reserve_attributes(reserve0: Vec<u8>) -> HashMap<String, Bytes> {
+        HashMap::from([("reserve0".to_string(), Bytes::from(reserve0))])
+    }
+
+    #[rstest]
+    #[case::zero(vec![0x00], "0")]
+    #[case::zero_word(vec![0x00; 32], "0")]
+    // 2^112 - 1 as to_signed_bytes_be writes it: a zero sign byte, then 14 bytes of 0xff.
+    #[case::uint112_max_with_sign_byte(
+        [vec![0x00], vec![0xff; 14]].concat(),
+        "5192296858534827628530496329220095"
+    )]
+    #[case::zero_padded_word([vec![0x00; 29], vec![0x01, 0x00, 0x00]].concat(), "65536")]
+    fn test_snapshot_reserve_reads_reserve(#[case] reserve0: Vec<u8>, #[case] expected: &str) {
+        let reserve = snapshot_reserve(&reserve_attributes(reserve0), "reserve0").unwrap();
+
+        assert_eq!(reserve, U112::from_str(expected).unwrap());
+    }
+
+    #[rstest]
+    // 2^112: 0x01 followed by 14 zero bytes.
+    #[case::past_uint112(
+        [vec![0x01], vec![0x00; 14]].concat(),
+        "reserve0 0x010000000000000000000000000000 does not fit the pair's uint112 reserve"
+    )]
+    // 2^256: 0x01 followed by 32 zero bytes.
+    #[case::past_uint256(
+        [vec![0x01], vec![0x00; 32]].concat(),
+        "reserve0 0x010000000000000000000000000000000000000000000000000000000000000000 does not fit \
+         the pair's uint112 reserve"
+    )]
+    fn test_snapshot_reserve_refuses_reserve_the_pair_cannot_store(
+        #[case] reserve0: Vec<u8>,
+        #[case] message: &str,
+    ) {
+        let result = snapshot_reserve(&reserve_attributes(reserve0), "reserve0");
+
+        assert!(
+            matches!(&result, Err(InvalidSnapshotError::ValueError(e)) if e == message),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn test_snapshot_reserve_missing_attribute() {
+        let result = snapshot_reserve(&reserve_attributes(vec![0x01]), "reserve1");
+
+        assert!(
+            matches!(&result, Err(InvalidSnapshotError::MissingAttribute(name)) if name == "reserve1"),
+            "{result:?}"
+        );
     }
 
     #[rstest]
