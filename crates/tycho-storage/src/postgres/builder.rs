@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use chrono::NaiveDateTime;
 use tokio::{sync::mpsc, task::JoinHandle};
 use tycho_common::{models::Chain, storage::StorageError};
@@ -96,19 +98,20 @@ impl GatewayBuilder {
         postgres::ensure_protocol_systems(&self.protocol_systems, &mut conn).await;
         drop(conn);
 
-        let instance_gw = PostgresGatewayNew::new(pool.clone(), self.retention_horizon).await?;
+        let instance_gw =
+            Arc::new(PostgresGatewayNew::new(pool.clone(), self.retention_horizon).await?);
         spawn_status_gauges(pool.clone(), EXTRACTION_POOL, POOL_STATUS_PERIOD);
         let (tx, rx) = mpsc::channel(10);
         let write_executor = postgres::cache::DBCacheWriteExecutor::new(
             chain.to_string(),
             pool.clone(),
-            instance_gw,
+            instance_gw.clone(),
             rx,
         )
         .await;
         let handle = write_executor.run();
 
-        let cached_gw = CachedGateway::new(tx, pool.clone());
+        let cached_gw = CachedGateway::new(tx, pool.clone(), instance_gw);
         Ok((cached_gw, handle))
     }
 
@@ -128,9 +131,11 @@ impl GatewayBuilder {
 
     pub async fn build_gw(self) -> Result<CachedGateway, StorageError> {
         let pool = postgres::connect(&self.database_url).await?;
+        let instance_gw =
+            Arc::new(PostgresGatewayNew::new(pool.clone(), self.retention_horizon).await?);
         let (tx, _) = mpsc::channel(10);
 
-        Ok(CachedGateway::new(tx, pool))
+        Ok(CachedGateway::new(tx, pool, instance_gw))
     }
 
     /// Builds a gateway for request handling, with no database writer.
@@ -148,10 +153,12 @@ impl GatewayBuilder {
         postgres::ensure_protocol_systems(&self.protocol_systems, &mut conn).await;
         drop(conn);
 
+        let instance_gw =
+            Arc::new(PostgresGatewayNew::new(pool.clone(), self.retention_horizon).await?);
         spawn_status_gauges(pool.clone(), DIRECT_POOL, POOL_STATUS_PERIOD);
         let (tx, _) = mpsc::channel(10);
 
-        Ok(CachedGateway::new(tx, pool))
+        Ok(CachedGateway::new(tx, pool, instance_gw))
     }
 }
 
