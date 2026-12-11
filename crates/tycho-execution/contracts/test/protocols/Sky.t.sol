@@ -3,16 +3,19 @@ pragma solidity ^0.8.26;
 import "../TestUtils.sol";
 import "../TychoRouterTestSetup.sol";
 import "@src/executors/SkyExecutor.sol";
-import {ALICE, Constants, DAI_ADDR, USDC_ADDR} from "../Constants.sol";
+import {
+    ALICE,
+    Constants,
+    DAI_ADDR,
+    USDC_ADDR,
+    USDS_ADDR
+} from "../Constants.sol";
 import {
     SKY_DAI_USDS_CONVERTER,
     SKY_LITE_PSM,
     SKY_USDS_PSM_WRAPPER,
     SkyDeployment
 } from "../deployments/Sky.sol";
-
-address constant USDS_ADDR =
-    address(0xdC035D45d973E3EC169d2276DDab16f1e407384F);
 
 contract SkyExecutorExposed is SkyExecutor {
     constructor(address psm_, address wrapper_, address converter_)

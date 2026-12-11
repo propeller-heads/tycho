@@ -2336,7 +2336,14 @@ fn simulates_before_block(protocol_system: &str) -> bool {
 /// Protocol systems whose quotes move with the block they execute in and that the decoder prices
 /// for the block after the update's, via `ProtocolSim::apply_block`. The v4 families whose pools
 /// can carry VM hooks stay out although the `pancakeswap_clalpha` hook implements it: their pools
-/// with VM hooks are priced on the update's block.
+/// with VM hooks are priced on the update's block. `dollarstore` stays out although its
+/// `apply_block` moves the feed staleness clock: a next-block protocol's swaps are not probed
+/// (`unprobeable`), and its limits are strict. Out of the list, the simulation can refuse a feed
+/// within about one block of `max_staleness` that execution still accepts, which skips a swap but
+/// never fails one. Until its executor is deployed and in the default `executor_addresses.json`,
+/// `--protocols dollarstore` executes nothing: `encode_swap` finds no swap encoder, so each swap is
+/// skipped with a warning and the execution limit probes end as `NotRun(Encoding)`. Only the
+/// simulation side is checked then.
 const NEXT_BLOCK_PROTOCOLS: [&str; 5] =
     ["aerodrome_slipstreams", "biconomy", "etherfi", "lido_v4", "lunarbase"];
 
@@ -2560,6 +2567,7 @@ mod tests {
     #[rstest]
     #[case::aerodrome_slipstreams(Chain::Ethereum, "aerodrome_slipstreams", true)]
     #[case::biconomy(Chain::Ethereum, "biconomy", true)]
+    #[case::dollarstore(Chain::Ethereum, "dollarstore", false)]
     #[case::etherfi(Chain::Ethereum, "etherfi", true)]
     #[case::lido_v4(Chain::Ethereum, "lido_v4", true)]
     #[case::lunarbase(Chain::Ethereum, "lunarbase", true)]

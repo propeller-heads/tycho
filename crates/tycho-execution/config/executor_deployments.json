@@ -4,6 +4,10 @@
       "contract": "AeroBasicExecutor",
       "args": []
     },
+    "dollarstore": {
+      "contract": "DollarStoreExecutor",
+      "args": ["0x825e1e13D804816b8ccdA405F1a7B7915461dDc4"]
+    },
     "ekubo_v2": {
       "contract": "EkuboExecutor",
       "args": [
@@ -392,6 +396,12 @@
     "aero_basic": {
       "contract": "AeroBasicExecutor",
       "args": []
+    },
+    "ekubo_v3": {
+      "contract": "EkuboV3Executor",
+      "args": [
+        "0x550CFe1292d0D9c0d28f232b3F42Edb4439B1D09"
+      ]
     },
     "fallback:rfq:metric": {
       "contract": "MetricFallbackExecutor",
