@@ -11,7 +11,9 @@ use tokio_retry::strategy::ExponentialBackoff;
 use tracing::{error, info, warn};
 use tycho_common::{models::ExtractorIdentity, storage::StorageError};
 
-pub use crate::extractor::factory::{DCIType, ExtractorConfig, ProtocolTypeConfig};
+pub use crate::extractor::factory::{
+    DCIType, ExtractorConfig, InitializedAccount, ProtocolTypeConfig,
+};
 use crate::{
     extractor::{
         factory::ExtractorFactory,

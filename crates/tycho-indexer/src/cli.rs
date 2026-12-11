@@ -1,12 +1,12 @@
 use clap::{builder::TypedValueParser as _, Args, Parser, Subcommand, ValueEnum};
-use tycho_common::{models::Chain, Bytes};
+use tycho_common::models::Chain;
 use tycho_ethereum::rpc::{
     config::{RPCBatchingConfig, RPCRetryConfig},
     EthereumRpcClient,
 };
 
 use crate::{
-    extractor::ExtractionError,
+    extractor::{supervisor::InitializedAccount, ExtractionError},
     services::{EntityCacheMode, RpcCacheKind, WindowConfig},
 };
 
@@ -331,9 +331,11 @@ pub struct RunSpkgArgs {
     #[clap(long)]
     stop_block: Option<String>,
 
-    /// Account addresses to be initialized before indexing
+    /// Accounts to be initialized before indexing, comma separated. `<address>` reads the full
+    /// storage with `debug_storageRangeAt`; `<address>:<slot>:<slot>` reads only the listed
+    /// slots with `eth_getStorageAt`, and `<address>:` reads none.
     #[clap(long, value_delimiter = ',')]
-    pub initialized_accounts: Vec<Bytes>,
+    pub initialized_accounts: Vec<InitializedAccount>,
 
     /// Block number to initialize the accounts at
     #[clap(long, default_value = "0")]

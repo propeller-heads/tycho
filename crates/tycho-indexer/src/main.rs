@@ -45,7 +45,7 @@ use tycho_common::{
         blockchain::{Block, Transaction},
         chain_config::{init_chain_registry, ChainConfigRegistry},
         contract::AccountDelta,
-        Address, Chain, ExtractionState, ImplementationType, ProtocolSystem,
+        Chain, ExtractionState, ImplementationType, ProtocolSystem,
     },
     storage::{
         ChainGateway, ComponentPauseGateway, ContractStateGateway, ExtractionStateGateway,
@@ -71,7 +71,9 @@ use tycho_indexer::{
         protocol_cache::ProtocolMemoryCache,
         protocol_extractor::ResumeFrom,
         runner::ExtractorHandle,
-        supervisor::{DCIType, ExtractorConfig, ExtractorSupervisor, ProtocolTypeConfig},
+        supervisor::{
+            DCIType, ExtractorConfig, ExtractorSupervisor, InitializedAccount, ProtocolTypeConfig,
+        },
         token_analysis_cron::analyze_tokens,
         writer_status::{Role, WriterStatus},
         ExtractionError,
@@ -693,7 +695,7 @@ async fn create_indexing_tasks(
 
     let token_processor = EthereumTokenPreProcessor::new(&rpc_client, chain, settlement_contract);
 
-    let accounts_to_initialize: Vec<(Vec<Address>, u64)> = extractors_config
+    let accounts_to_initialize: Vec<(Vec<InitializedAccount>, u64)> = extractors_config
         .extractors
         .values()
         .map(|config| (config.initialized_accounts.clone(), config.initialized_accounts_block))
@@ -821,13 +823,13 @@ async fn create_indexing_tasks(
 
 /// Writes the configured initial state of accounts. Only the database writer may call this.
 async fn initialize_all_accounts(
-    accounts: Vec<(Vec<Address>, u64)>,
+    accounts: Vec<(Vec<InitializedAccount>, u64)>,
     rpc_client: &EthereumRpcClient,
     chain: Chain,
     cached_gw: &CachedGateway,
 ) {
-    for (addresses, block) in accounts {
-        initialize_accounts(addresses, block, rpc_client, chain, cached_gw).await;
+    for (initialized, block) in accounts {
+        initialize_accounts(initialized, block, rpc_client, chain, cached_gw).await;
     }
 }
 
@@ -1020,7 +1022,7 @@ where
 
 #[instrument(skip_all, fields(n_accounts = %accounts.len(), block_id = block_id))]
 async fn initialize_accounts(
-    accounts: Vec<Address>,
+    accounts: Vec<InitializedAccount>,
     block_id: u64,
     rpc: &EthereumRpcClient,
     chain: Chain,
@@ -1092,7 +1094,7 @@ async fn initialize_accounts(
 }
 
 async fn get_accounts_data(
-    accounts: Vec<Address>,
+    accounts: Vec<InitializedAccount>,
     block_id: u64,
     rpc: &EthereumRpcClient,
     chain: Chain,
@@ -1107,7 +1109,10 @@ async fn get_accounts_data(
 
     let requests = accounts
         .iter()
-        .map(|address| StorageSnapshotRequest { address: address.clone(), slots: None })
+        .map(|account| StorageSnapshotRequest {
+            address: account.address.clone(),
+            slots: account.slots.clone(),
+        })
         .collect::<Vec<_>>();
 
     let extracted_accounts: HashMap<Bytes, AccountDelta> = account_extractor
@@ -1400,6 +1405,7 @@ mod tests {
 #[cfg(test)]
 mod test_serial_db {
     use once_cell::sync::Lazy;
+    use tycho_common::models::Address;
     use tycho_storage::postgres::testing::run_against_db;
 
     use super::*;
@@ -1413,8 +1419,9 @@ mod test_serial_db {
     #[ignore = "require archive node (RPC)"]
     async fn initialize_account_saves_correct_state() {
         run_against_db(|_| async move {
-            let accounts =
-                vec![Address::from_str("0xba12222222228d8ba445958a75a0704d566bf2c8").unwrap()];
+            let accounts = vec![Address::from_str("0xba12222222228d8ba445958a75a0704d566bf2c8")
+                .unwrap()
+                .into()];
             let block_id = 20378314;
             let db_url =
                 std::env::var("DATABASE_URL").expect("Database URL must be set for testing");
@@ -1444,12 +1451,72 @@ mod test_serial_db {
     }
 
     #[tokio::test]
+    #[ignore = "require RPC"]
+    async fn initialize_accounts_reads_only_the_listed_slots() {
+        run_against_db(|_| async move {
+            let vault = Address::from_str("0xba12222222228d8ba445958a75a0704d566bf2c8").unwrap();
+            let pool = Address::from_str("0x3175Df0976dFA876431C2E9eE6Bc45b65d3473CC").unwrap();
+            let slot = Bytes::from([0u8]).lpad(32, 0);
+            let accounts = vec![
+                InitializedAccount { address: vault.clone(), slots: Some(vec![]) },
+                InitializedAccount { address: pool.clone(), slots: Some(vec![slot.clone()]) },
+            ];
+            let db_url =
+                std::env::var("DATABASE_URL").expect("Database URL must be set for testing");
+            let chain = Chain::Ethereum;
+
+            let (cached_gw, _) = GatewayBuilder::new(db_url.as_str())
+                .set_chains(&[chain])
+                .build()
+                .await
+                .expect("Failed to create Gateway");
+            cached_gw
+                .increment_writer_epoch()
+                .await
+                .expect("the epoch increment should succeed");
+            initialize_accounts(accounts, 20378314, &RPC, chain, &cached_gw).await;
+
+            let contracts = cached_gw
+                .get_contracts(&chain, None, None, true, None)
+                .await
+                .unwrap()
+                .entity;
+
+            assert_eq!(contracts.len(), 2);
+            for contract in contracts {
+                assert!(!contract.code.is_empty(), "{} has no code", contract.address);
+                if contract.address == vault {
+                    assert!(
+                        contract.slots.is_empty(),
+                        "the vault got storage: {:?}",
+                        contract.slots
+                    );
+                } else {
+                    assert!(
+                        contract
+                            .slots
+                            .keys()
+                            .all(|key| *key == slot),
+                        "the pool got unlisted slots: {:?}",
+                        contract.slots
+                    );
+                }
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
     #[ignore = "require archive node (RPC)"]
     async fn initialize_multiple_accounts_saves_correct_state() {
         run_against_db(|_| async move {
             let accounts = vec![
-                Address::from_str("0xba12222222228d8ba445958a75a0704d566bf2c8").unwrap(),
-                Address::from_str("0x3175Df0976dFA876431C2E9eE6Bc45b65d3473CC").unwrap(),
+                Address::from_str("0xba12222222228d8ba445958a75a0704d566bf2c8")
+                    .unwrap()
+                    .into(),
+                Address::from_str("0x3175Df0976dFA876431C2E9eE6Bc45b65d3473CC")
+                    .unwrap()
+                    .into(),
             ];
             let block_id = 20378314;
             let db_url =
@@ -1483,8 +1550,9 @@ mod test_serial_db {
     #[ignore = "require archive node (RPC)"]
     async fn initialize_multiple_accounts_different_blocks() {
         run_against_db(|_| async move {
-            let accounts =
-                vec![Address::from_str("0xba12222222228d8ba445958a75a0704d566bf2c8").unwrap()];
+            let accounts = vec![Address::from_str("0xba12222222228d8ba445958a75a0704d566bf2c8")
+                .unwrap()
+                .into()];
             let block_id = 20378314;
             let db_url =
                 std::env::var("DATABASE_URL").expect("Database URL must be set for testing");
@@ -1501,8 +1569,9 @@ mod test_serial_db {
                 .expect("the epoch increment should succeed");
 
             initialize_accounts(accounts, block_id, &RPC, chain, &cached_gw).await;
-            let accounts =
-                vec![Address::from_str("0x3175Df0976dFA876431C2E9eE6Bc45b65d3473CC").unwrap()];
+            let accounts = vec![Address::from_str("0x3175Df0976dFA876431C2E9eE6Bc45b65d3473CC")
+                .unwrap()
+                .into()];
             initialize_accounts(accounts, 20378315, &RPC, chain, &cached_gw).await;
 
             let contracts = cached_gw
