@@ -28,6 +28,7 @@ CREATE TABLE IF NOT EXISTS executors (
 );
 
 INSERT INTO executors (chain, address, protocol_systems) VALUES
+    ('arbitrum', '0x0fe4ab014b72051f969f53e22a35dbb48aa2766b', ARRAY['ekubo_v3']),
     ('arbitrum', '0x117aba0cc2fc158318cc5640a3f8da0c426cd4ab', ARRAY['native_wrapper']),
     ('arbitrum', '0x4828aebe49bb75ad455c944b3c88b675f04eaa01', ARRAY['rfq:metric']),
     ('arbitrum', '0x5df460efec4caca38d8115c6b36e9f7a6741ebcf', ARRAY['rfq:metric']),

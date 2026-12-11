@@ -1,3 +1,18 @@
+## [0.561.1](https://github.com/propeller-heads/tycho/compare/0.561.0...0.561.1) (2026-12-10)
+
+
+### Bug Fixes
+
+* **client:** mark a stream stale once it stays delayed for too long ([1ef4cf0](https://github.com/propeller-heads/tycho/commit/1ef4cf09f7fbac3af123f75d94087fe8d0760fbf))
+
+## [0.561.0](https://github.com/propeller-heads/tycho/compare/0.560.0...0.561.0) (2026-12-10)
+
+
+### Features
+
+* **execution:** configure the Ekubo V3 executor for Arbitrum ([ed37791](https://github.com/propeller-heads/tycho/commit/ed37791caba6c4b773ac5a9ddc4538ee8fc7c3ec))
+* **execution:** register the Ekubo V3 executor on Arbitrum ([662d53b](https://github.com/propeller-heads/tycho/commit/662d53ba563ab4740eadf8020bfad0a897b05fa8))
+
 ## [0.560.0](https://github.com/propeller-heads/tycho/compare/0.559.0...0.560.0) (2026-12-10)
 
 
