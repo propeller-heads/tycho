@@ -1,3 +1,10 @@
+## [0.563.0](https://github.com/propeller-heads/tycho/compare/0.562.0...0.563.0) (2026-12-11)
+
+
+### Features
+
+* **execution:** register the DollarStore executor on Ethereum ([1915bba](https://github.com/propeller-heads/tycho/commit/1915bbae28ca5c9e0c0312f008eca14d4badf151))
+
 ## [0.562.0](https://github.com/propeller-heads/tycho/compare/0.561.2...0.562.0) (2026-12-11)
 
 
