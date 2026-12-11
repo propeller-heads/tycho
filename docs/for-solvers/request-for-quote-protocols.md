@@ -5,7 +5,7 @@ Some venues price off the chain. Instead of pool state Tycho reads from the chai
 Two kinds share that shape, and the difference shows at execution:
 
 * **RFQ market makers** — Aqua0, Bebop, Euclid, Hashflow, Liquorice and Native. The streamed book prices **indicatively**, for simulation; at encoding time the maker signs a **binding** quote, firm for a few seconds (longer for Aqua0, see below), and may decline the trade.
-* **Off-chain-priced pAMMs** — Metric, ElFomoFi, Hanji and BaiBai. The book prices a pool you execute against directly: there is no quote to request and nothing to sign. The ElFomoFi, Hanji and BaiBai feeds read their books from the chain over JSON-RPC rather than from a venue API, so they need an RPC node of the chain and no credentials.
+* **Off-chain-priced pAMMs** — Metric, ElFomoFi, Hanji, BaiBai and LiquidFi. The book prices a pool you execute against directly: there is no quote to request and nothing to sign. The ElFomoFi, Hanji, BaiBai and LiquidFi feeds read their books from the chain over JSON-RPC rather than from a venue API, so they need an RPC node of the chain and no credentials.
 
 | Protocol    | Kind | Simulation Time | Credentials | Chains                                            | Protocol system  |
 |-------------|------|-----------------|-------------|---------------------------------------------------|------------------|
@@ -19,6 +19,7 @@ Two kinds share that shape, and the difference shows at execution:
 | `elfomofi`  | pAMM | -               | None        | Base, BSC, Robinhood                              | `pamm:elfomofi`  |
 | `hanji`     | pAMM | -               | None        | Base                                              | `pamm:hanji`     |
 | `baibai`    | pAMM | -               | None        | Base                                              | `pamm:baibai`    |
+| `liquidfi`  | pAMM | -               | None        | BSC, Base                                         | `pamm:liquidfi`  |
 
 A feed runs wherever its venue prices, which is what the table lists. Settling a swap against one additionally needs a Tycho executor for that venue on that chain; `config/executor_addresses.json` in tycho-execution lists the deployments.
 
@@ -51,6 +52,10 @@ Metric's feed talks to Metric's public endpoint (`MetricFeedBuilder::base_url` p
 The Metric feed serves a pool only while Metric reports its price provider `healthy`, and only in the directions where the pool quotes a price and its depth holds volume. It quotes a swap by walking that depth, and a swap larger than the depth fails. The feed refreshes quotes on every poll and the pool list every 15 seconds, so a pool Metric adds or unpauses reaches the books up to 15 seconds later. A paused pool leaves them on the next poll, since its quote reports `pool_paused`. If a list refresh fails, the feed retries it 15 seconds later and keeps quoting the pools of the last list until that list is 90 seconds old.
 
 ElFomoFi needs no credentials. Its feed reads every book from ElFomoFi's helper contract with one `eth_call` a second over an RPC node of the chain, which you pass to `ElfomofiFeedBuilder::new`; the example takes it from `RPC_URL` and adds the feed when you pass `--elfomofi` on Base, BSC or Robinhood. ElFomoFi's prices worsen a few seconds after its operator's last update, so the feed refuses a read whose block is more than 2 seconds behind your clock and withdraws its books when they go 2 seconds without a refresh. Size ElFomoFi swaps within the book's `get_limits`: the venue keeps input past the end of its book; [ElFomoFi swaps](execution/encoding/README.md#elfomofi-swaps) covers this and the fallback router.
+
+LiquidFi (PancakeSwap's pAMM) needs no credentials. Its feed reads each pair's capacity, cumulative input and vault balances and then quotes 16 sizes per direction through the venue's entry, in two `eth_call`s a second over an RPC node of the chain, which you pass to `LiquidfiFeedBuilder::new`; the node must accept block overrides on `eth_call`, since the quotes are read for the block after the latest. The example takes it from `RPC_URL` and adds the feed when you pass `--liquidfi` on BSC or Base. The feed refuses a read whose block is more than 2 seconds behind your clock and withdraws its books when they go 2 seconds without a refresh. A swap past a pair's `get_limits` reverts; [LiquidFi swaps](execution/encoding/README.md#liquidfi-swaps) covers what to expect at execution.
+
+With an API key from PancakeSwap, `LiquidfiFeedBuilder::with_discount_vouchers` makes the feed quote with LiquidFi's discount vouchers. Pass the key and the router your swaps settle through, which PancakeSwap registers for the key: the feed holds one reusable voucher per direction for that router, renews it before its deadline (about 100 seconds after issue), and quotes that direction with it, so the states price the discount. The component carries the voucher for the encoder. A direction without a voucher trades at the standard price.
 
 Then run the example:
 
@@ -97,7 +102,7 @@ To get token information from Tycho Indexer RPC please use [load\_all\_tokens](s
 
 ### Book feeds
 
-Each venue has its own feed type (`Aqua0Feed`, `BebopFeed`, `EuclidFeed`, `HashflowFeed`, `LiquoriceFeed`, `NativeFeed`, `MetricFeed`, `ElfomofiFeed`, `HanjiFeed`, `BaibaiFeed`), built from a shared `BookFeedConfig` plus provider-specific credentials and options. Every feed implements the `SnapshotFeed` trait — a live price feed that publishes the provider's latest complete set of books, or withdraws when nothing is servable (before the first set arrives, and after one goes stale). You read it through `BookFeedStreams`, which owns the channels and the feed tasks: each feed runs in its own task and hands you the newest set through a watch channel, so falling behind costs you skipped snapshots rather than a stalled venue connection. Binding quotes are not part of the feed — for the RFQ venues, the states it emits request them at encoding time through their embedded client.
+Each venue has its own feed type (`Aqua0Feed`, `BebopFeed`, `EuclidFeed`, `HashflowFeed`, `LiquoriceFeed`, `NativeFeed`, `MetricFeed`, `ElfomofiFeed`, `HanjiFeed`, `BaibaiFeed`, `LiquidfiFeed`), built from a shared `BookFeedConfig` plus provider-specific credentials and options. Every feed implements the `SnapshotFeed` trait — a live price feed that publishes the provider's latest complete set of books, or withdraws when nothing is servable (before the first set arrives, and after one goes stale). You read it through `BookFeedStreams`, which owns the channels and the feed tasks: each feed runs in its own task and hands you the newest set through a watch channel, so falling behind costs you skipped snapshots rather than a stalled venue connection. Binding quotes are not part of the feed — for the RFQ venues, the states it emits request them at encoding time through their embedded client.
 
 Example setup for Bebop:
 

@@ -17,7 +17,7 @@ use tracing::warn;
 use tycho_common::{models::Chain, Bytes};
 
 use crate::{
-    evm::protocol::u256_num::u256_to_biguint, pamm::protocols::elfomofi::state::Ladder,
+    evm::protocol::u256_num::u256_to_biguint, pamm::ladder::Ladder,
     snapshot_feed::errors::FeedError,
 };
 

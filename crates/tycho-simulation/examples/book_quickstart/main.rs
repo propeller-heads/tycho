@@ -47,6 +47,7 @@ use tycho_simulation::{
     },
     pamm::protocols::{
         elfomofi::{self, feed::ElfomofiFeedBuilder},
+        liquidfi::{self, feed::LiquidfiFeedBuilder},
         metric::{self, feed::MetricFeedBuilder},
     },
     protocol::models::ProtocolComponent,
@@ -71,6 +72,10 @@ pub struct Transaction {
 }
 
 #[derive(Parser)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "one flag per optional feed and output mode; clap parses each on its own"
+)]
 struct Cli {
     #[arg(long)]
     sell_token: Option<String>,
@@ -90,6 +95,9 @@ struct Cli {
     /// RPC_URL
     #[arg(long, default_value_t = false, conflicts_with = "disable_pamm")]
     elfomofi: bool,
+    /// Also run LiquidFi's pAMM feed (BSC or Base), which samples its quotes over RPC_URL
+    #[arg(long, default_value_t = false, conflicts_with = "disable_pamm")]
+    liquidfi: bool,
     /// Publish each RFQ venue as one component for every pair it prices, which a route may take
     /// one quote from, rather than one component per pair
     #[arg(long, default_value_t = false)]
@@ -393,6 +401,18 @@ async fn main() {
             .expect("--elfomofi asked for the ElFomoFi feed, which failed to build");
         feeds
             .add(elfomofi::PROTOCOL_SYSTEM, elfomofi_feed)
+            .expect("each provider is added once");
+    }
+
+    if cli.liquidfi {
+        println!("Setting up LiquidFi feed...\n");
+        let rpc_url = env::var("RPC_URL")
+            .expect("--liquidfi samples its quotes over RPC_URL, which is not set");
+        let liquidfi_feed = LiquidfiFeedBuilder::new(book_config.clone(), rpc_url)
+            .build()
+            .expect("--liquidfi asked for the LiquidFi feed, which failed to build");
+        feeds
+            .add(liquidfi::PROTOCOL_SYSTEM, liquidfi_feed)
             .expect("each provider is added once");
     }
 

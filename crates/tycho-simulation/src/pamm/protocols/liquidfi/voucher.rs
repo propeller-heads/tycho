@@ -1,0 +1,640 @@
+//! LiquidFi's discount vouchers: one reusable voucher per direction from PancakeSwap's voucher
+//! service, held until shortly before it expires.
+//!
+//! A voucher the service signs without an `origin` names the contract that calls the entry, one
+//! direction and a deadline (about 100 s after issue), and no amount: until the deadline it
+//! serves any number of swaps of any size that this caller makes in that direction. The feed asks
+//! for one per direction with the caller as the recipient too, since the caller is the router a
+//! route settles through and the voucher serves every route, and quotes with it, so the states
+//! price the discount. The request and response follow PancakeSwap's partner guide for the
+//! voucher service (`POST /public/v1/{chainId}/vouchers/firm`).
+
+use std::{
+    collections::HashMap,
+    sync::{Mutex, MutexGuard},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use alloy::{primitives::Address, sol_types::SolValue};
+use futures::future::join_all;
+use reqwest::{Client, Url};
+use serde::{Deserialize, Serialize};
+use tokio::time::timeout;
+use tracing::warn;
+use tycho_common::Bytes;
+
+use crate::{
+    pamm::protocols::liquidfi::models::{DiscountVoucher, LiquidfiSupportedChain},
+    snapshot_feed::{
+        errors::FeedError,
+        http::{fetch_json, nothing_refused},
+    },
+};
+
+/// PancakeSwap's production voucher service.
+pub const DEFAULT_VOUCHER_URL: &str = "https://propamm-voucher.pancakeswap.com";
+
+/// The longest one firm request may take. Requests run concurrently with each other and with the
+/// poll's chain reads, so a refresh adds at most this to a poll, well inside its 2 s budget.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// A held voucher is replaced once it has less than this left. With vouchers lasting about 100 s,
+/// each direction is asked for again about once a minute.
+const REFRESH_BELOW_SECS: u64 = 45;
+
+/// A held voucher is quoted with only while it has at least this left: a route priced with it
+/// must still be encoded and land before the deadline, and tycho-execution's encoder leaves out a
+/// voucher with less than 15 s.
+const USE_MIN_SECS: u64 = 30;
+
+/// How long a direction the service declined, or whose voucher the entry refused, goes without
+/// asking again. A grant changes only when PancakeSwap changes it.
+const RETRY_AFTER: Duration = Duration::from_secs(60);
+
+/// How long the feed waits to ask again after a request failed.
+const RETRY_AFTER_FAILURE: Duration = Duration::from_secs(15);
+
+/// The most hops the service takes in one request, per the partner guide.
+const MAX_HOPS: usize = 8;
+
+/// What a feed needs to quote with LiquidFi's discount vouchers. `Debug` output omits the key.
+#[derive(Clone, derive_more::Debug)]
+pub struct DiscountVouchers {
+    /// The key PancakeSwap issued, sent as `x-api-key`.
+    #[debug(skip)]
+    pub api_key: String,
+    /// The contract that calls the entry, as PancakeSwap registered it for the key: the
+    /// TychoRouter that settles the routes. A voucher serves only swaps it makes.
+    pub caller: Bytes,
+    /// The voucher service; [`DEFAULT_VOUCHER_URL`] when `None`.
+    pub base_url: Option<String>,
+}
+
+/// One direction of one pair: the token sold and the token bought.
+pub(super) type Direction = (Address, Address);
+
+/// Talks to the voucher service for one chain. `Debug` output omits the key.
+#[derive(derive_more::Debug)]
+pub(super) struct VoucherClient {
+    #[debug(skip)]
+    http: Client,
+    firm_url: Url,
+    #[debug(skip)]
+    api_key: String,
+    caller: Address,
+    entry: Address,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FirmRequest {
+    caller: String,
+    recipient: String,
+    hops: Vec<FirmHop>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FirmHop {
+    entry: String,
+    from_token: String,
+    to_token: String,
+}
+
+#[derive(Deserialize)]
+struct FirmResponse {
+    hops: Vec<FirmAnswer>,
+}
+
+/// One hop's answer: a voucher, or the reason the service declined.
+#[derive(Deserialize)]
+struct FirmAnswer {
+    voucher: Option<IssuedVoucher>,
+    declined: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IssuedVoucher {
+    pricing_data: Bytes,
+}
+
+/// What the service answered for one hop.
+enum Answer {
+    Issued(Bytes),
+    Declined(String),
+}
+
+impl VoucherClient {
+    /// Fails for an empty key, a caller that is not an address, or a service URL that is not
+    /// `http` or `https`.
+    pub(super) fn new(
+        config: DiscountVouchers,
+        chain: LiquidfiSupportedChain,
+    ) -> Result<Self, FeedError> {
+        let invalid =
+            |reason: String| FeedError::InvalidInput(format!("LiquidFi vouchers: {reason}"));
+        if config.api_key.is_empty() {
+            return Err(invalid("the API key is empty".to_string()));
+        }
+        if config.caller.len() != 20 {
+            return Err(invalid(format!("caller {} is not an address", config.caller)));
+        }
+        let base = config
+            .base_url
+            .as_deref()
+            .unwrap_or(DEFAULT_VOUCHER_URL);
+        let firm_url = Url::parse(base)
+            .and_then(|base| base.join(&format!("public/v1/{}/vouchers/firm", chain.chain().id())))
+            .map_err(|e| invalid(format!("service URL {base}: {e}")))?;
+        if !matches!(firm_url.scheme(), "http" | "https") {
+            return Err(invalid(format!("service URL {base} is not http or https")));
+        }
+        Ok(Self {
+            http: Client::new(),
+            firm_url,
+            caller: Address::from_slice(&config.caller),
+            api_key: config.api_key,
+            entry: chain.entry(),
+        })
+    }
+
+    /// One firm request for `hops`, at most [`MAX_HOPS`]: each hop's answer, in order.
+    async fn firm(&self, hops: &[Direction]) -> Result<Vec<Answer>, FeedError> {
+        let caller = self.caller.to_string();
+        let body = FirmRequest {
+            caller: caller.clone(),
+            recipient: caller,
+            hops: hops
+                .iter()
+                .map(|(from, to)| FirmHop {
+                    entry: self.entry.to_string(),
+                    from_token: from.to_string(),
+                    to_token: to.to_string(),
+                })
+                .collect(),
+        };
+        let request = self
+            .http
+            .post(self.firm_url.clone())
+            .header("x-api-key", &self.api_key)
+            .json(&body);
+        let response: FirmResponse = timeout(
+            REQUEST_TIMEOUT,
+            fetch_json(request, "LiquidFi firm vouchers", nothing_refused),
+        )
+        .await
+        .map_err(|_elapsed| {
+            FeedError::Connection(format!(
+                "LiquidFi firm vouchers took longer than {REQUEST_TIMEOUT:?}"
+            ))
+        })??;
+        if response.hops.len() != hops.len() {
+            return Err(FeedError::Parsing(format!(
+                "LiquidFi firm vouchers answered {} hops for {}",
+                response.hops.len(),
+                hops.len()
+            )));
+        }
+        Ok(response
+            .hops
+            .into_iter()
+            .map(|answer| match (answer.voucher, answer.declined) {
+                (Some(voucher), _) => Answer::Issued(voucher.pricing_data),
+                (None, reason) => Answer::Declined(reason.unwrap_or_else(|| "none given".into())),
+            })
+            .collect())
+    }
+
+    /// The deadline of `pricing_data` when it is a voucher the entry accepts from this caller in
+    /// `direction`, or why it is not.
+    fn deadline_if_usable(
+        &self,
+        pricing_data: &Bytes,
+        (from, to): Direction,
+    ) -> Result<u64, String> {
+        let (voucher, _signature) =
+            <(DiscountVoucher, alloy::primitives::Bytes)>::abi_decode_params(pricing_data)
+                .map_err(|e| format!("does not decode: {e}"))?;
+        if !voucher.nonce.is_zero() {
+            return Err("is single-use".to_string());
+        }
+        if voucher.origin != Address::ZERO {
+            return Err(format!("is bound to the transaction sender {}", voucher.origin));
+        }
+        if voucher.caller != self.caller {
+            return Err(format!("is for caller {}", voucher.caller));
+        }
+        let matches = |bound: Address, token: Address| bound == Address::ZERO || bound == token;
+        if !matches(voucher.fromToken, from) || !matches(voucher.toToken, to) {
+            return Err("is for another direction".to_string());
+        }
+        u64::try_from(voucher.deadline)
+            .map_err(|_overflow| format!("has deadline {}, past any clock", voucher.deadline))
+    }
+}
+
+/// What the feed knows about one direction's voucher.
+#[derive(Clone, Debug)]
+enum Held {
+    Voucher {
+        pricing_data: Bytes,
+        deadline: u64,
+    },
+    /// Declined by the service, refused by the entry or failing a check; asked for again from
+    /// `until`.
+    Without {
+        until: Instant,
+    },
+}
+
+/// The vouchers of one feed, by direction, refreshed before they expire.
+#[derive(derive_more::Debug)]
+pub(super) struct Vouchers {
+    client: VoucherClient,
+    #[debug(skip)]
+    held: Mutex<HashMap<Direction, Held>>,
+    /// No request before this, after one failed.
+    #[debug(skip)]
+    retry_at: Mutex<Option<Instant>>,
+}
+
+/// The guarded value, also after a thread panicked holding the lock: the maps hold no invariant a
+/// half-done update could break.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+impl Vouchers {
+    pub(super) fn new(client: VoucherClient) -> Self {
+        Self { client, held: Mutex::default(), retry_at: Mutex::default() }
+    }
+
+    /// Asks the service for a voucher in each of `directions` that has none with at least
+    /// [`REFRESH_BELOW_SECS`] left and was not declined lately, in concurrent requests of at most
+    /// [`MAX_HOPS`] hops. A failed request is logged and leaves the held vouchers as they are: the
+    /// feed quotes on without the missing ones and asks again after [`RETRY_AFTER_FAILURE`].
+    pub(super) async fn refresh(&self, directions: &[Direction]) {
+        let now = Instant::now();
+        if lock(&self.retry_at).is_some_and(|retry_at| now < retry_at) {
+            return;
+        }
+        let due: Vec<Direction> = {
+            let held = lock(&self.held);
+            let renew_by = unix_now() + REFRESH_BELOW_SECS;
+            directions
+                .iter()
+                .filter(|direction| match held.get(*direction) {
+                    None => true,
+                    Some(Held::Voucher { deadline, .. }) => *deadline < renew_by,
+                    Some(Held::Without { until }) => *until <= now,
+                })
+                .copied()
+                .collect()
+        };
+        let chunks: Vec<&[Direction]> = due.chunks(MAX_HOPS).collect();
+        let answers = join_all(
+            chunks
+                .iter()
+                .map(|hops| self.client.firm(hops)),
+        )
+        .await;
+        let mut without = Vec::new();
+        for (hops, answers) in chunks.into_iter().zip(answers) {
+            match answers {
+                Ok(answers) => without.extend(self.store(hops, answers)),
+                Err(error) => {
+                    warn!(%error, "LiquidFi vouchers unavailable; quoting without the missing ones");
+                    *lock(&self.retry_at) = Some(Instant::now() + RETRY_AFTER_FAILURE);
+                }
+            }
+        }
+        if let Some(first) = without.first() {
+            warn!(
+                directions = without.len(),
+                first = %first,
+                "LiquidFi vouchers not held; those directions quote at the standard price"
+            );
+        }
+    }
+
+    /// Holds each issued voucher that passes the checks; returns why each other hop goes without.
+    fn store(&self, hops: &[Direction], answers: Vec<Answer>) -> Vec<String> {
+        let mut held = lock(&self.held);
+        let mut without = Vec::new();
+        for (direction, answer) in hops.iter().zip(answers) {
+            let (from, to) = direction;
+            let entry = match answer {
+                Answer::Issued(data) => match self
+                    .client
+                    .deadline_if_usable(&data, *direction)
+                {
+                    Ok(deadline) => Held::Voucher { pricing_data: data, deadline },
+                    Err(reason) => {
+                        without.push(format!("{from}->{to}: the voucher {reason}"));
+                        Held::Without { until: Instant::now() + RETRY_AFTER }
+                    }
+                },
+                Answer::Declined(reason) => {
+                    without.push(format!("{from}->{to}: declined ({reason})"));
+                    Held::Without { until: Instant::now() + RETRY_AFTER }
+                }
+            };
+            held.insert(*direction, entry);
+        }
+        without
+    }
+
+    /// The `pricingData` of `direction`'s voucher, while it has at least [`USE_MIN_SECS`] left.
+    pub(super) fn pricing_data(&self, direction: Direction) -> Option<Bytes> {
+        match lock(&self.held).get(&direction)? {
+            Held::Voucher { pricing_data, deadline } if *deadline >= unix_now() + USE_MIN_SECS => {
+                Some(pricing_data.clone())
+            }
+            Held::Voucher { pricing_data: _, deadline: _ } | Held::Without { until: _ } => None,
+        }
+    }
+
+    /// Drops `direction`'s voucher after the entry refused it (revoked, or no longer signed by a
+    /// signer it trusts), and asks for another after [`RETRY_AFTER`].
+    pub(super) fn forget(&self, direction: Direction) {
+        warn!(from = %direction.0, to = %direction.1, "the LiquidFi entry refused a voucher; quoting without it");
+        lock(&self.held).insert(direction, Held::Without { until: Instant::now() + RETRY_AFTER });
+    }
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pamm::protocols::liquidfi::test_support::{
+        bytes, voucher_service, ROUTER, USDC, USDT, WBNB,
+    };
+
+    const SELL_WBNB: Direction = (WBNB, USDT);
+    const SELL_USDC: Direction = (USDC, USDT);
+
+    fn vouchers(url: String, caller: Address) -> Vouchers {
+        let config = DiscountVouchers {
+            api_key: "key".to_string(),
+            caller: bytes(caller),
+            base_url: Some(url),
+        };
+        Vouchers::new(VoucherClient::new(config, LiquidfiSupportedChain::Bsc).unwrap())
+    }
+
+    /// One request covers every direction due, and a voucher with time left is not asked again.
+    #[tokio::test]
+    async fn fresh_vouchers_are_held_and_not_asked_again() {
+        let service = voucher_service(100, vec![]).await;
+        let vouchers = vouchers(service.url(), ROUTER);
+
+        vouchers
+            .refresh(&[SELL_WBNB, SELL_USDC])
+            .await;
+        vouchers
+            .refresh(&[SELL_WBNB, SELL_USDC])
+            .await;
+
+        assert_eq!(service.request_count(), 1);
+        assert!(vouchers
+            .pricing_data(SELL_WBNB)
+            .is_some());
+        assert!(vouchers
+            .pricing_data(SELL_USDC)
+            .is_some());
+        assert!(vouchers
+            .pricing_data((USDT, WBNB))
+            .is_none());
+    }
+
+    /// A voucher with less than the refresh margin left is asked for again, and quoted with while
+    /// it still has the margin of use.
+    #[tokio::test]
+    async fn a_voucher_near_its_deadline_is_renewed() {
+        let service = voucher_service(REFRESH_BELOW_SECS - 5, vec![]).await;
+        let vouchers = vouchers(service.url(), ROUTER);
+
+        vouchers.refresh(&[SELL_WBNB]).await;
+        assert!(vouchers
+            .pricing_data(SELL_WBNB)
+            .is_some());
+        vouchers.refresh(&[SELL_WBNB]).await;
+
+        assert_eq!(service.request_count(), 2);
+    }
+
+    /// A voucher with less than the margin of use left is not quoted with.
+    #[tokio::test]
+    async fn a_voucher_too_close_to_its_deadline_is_not_used() {
+        let service = voucher_service(USE_MIN_SECS - 5, vec![]).await;
+        let vouchers = vouchers(service.url(), ROUTER);
+
+        vouchers.refresh(&[SELL_WBNB]).await;
+
+        assert!(vouchers
+            .pricing_data(SELL_WBNB)
+            .is_none());
+    }
+
+    /// A declined direction goes without, and is not asked again until the retry delay passes.
+    #[tokio::test]
+    async fn a_declined_direction_goes_without_for_a_while() {
+        let service = voucher_service(100, vec![USDC]).await;
+        let vouchers = vouchers(service.url(), ROUTER);
+
+        vouchers
+            .refresh(&[SELL_WBNB, SELL_USDC])
+            .await;
+        vouchers
+            .refresh(&[SELL_WBNB, SELL_USDC])
+            .await;
+
+        assert!(vouchers
+            .pricing_data(SELL_WBNB)
+            .is_some());
+        assert!(vouchers
+            .pricing_data(SELL_USDC)
+            .is_none());
+        assert_eq!(service.request_count(), 1);
+    }
+
+    /// A voucher issued to another caller would revert every swap; it is dropped.
+    #[tokio::test]
+    async fn a_voucher_for_another_caller_is_dropped() {
+        let service = voucher_service(100, vec![]).await;
+        let vouchers = vouchers(service.url(), USDC);
+
+        vouchers.refresh(&[SELL_WBNB]).await;
+
+        assert!(vouchers
+            .pricing_data(SELL_WBNB)
+            .is_none());
+    }
+
+    /// A failing service leaves the feed without vouchers and is not asked again at once.
+    #[tokio::test]
+    async fn a_failing_service_is_retried_after_a_delay() {
+        let service = crate::snapshot_feed::http::test_support::spawn_http_server(|_| {
+            Some(("503 Service Unavailable", r#"{"error":"config_stale"}"#.to_string()))
+        })
+        .await;
+        let vouchers = vouchers(service.url(), ROUTER);
+
+        vouchers.refresh(&[SELL_WBNB]).await;
+        vouchers.refresh(&[SELL_WBNB]).await;
+
+        assert!(vouchers
+            .pricing_data(SELL_WBNB)
+            .is_none());
+        assert_eq!(service.request_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_forgotten_voucher_is_not_used() {
+        let service = voucher_service(100, vec![]).await;
+        let vouchers = vouchers(service.url(), ROUTER);
+        vouchers.refresh(&[SELL_WBNB]).await;
+
+        vouchers.forget(SELL_WBNB);
+
+        assert!(vouchers
+            .pricing_data(SELL_WBNB)
+            .is_none());
+    }
+
+    /// The service's answer to a firm request for both WETH/USDC directions on Base, recorded on
+    /// 2026-12-10 for the Base TychoRouter: both vouchers decode, are reusable, are for that
+    /// router and their direction, and expire 100 s after issue.
+    #[test]
+    fn a_recorded_service_answer_holds_usable_vouchers() {
+        const BASE_ROUTER: Address =
+            alloy::primitives::address!("d374c00614f95492d816b5957e3797ce3f0c445c");
+        const WETH: Address =
+            alloy::primitives::address!("4200000000000000000000000000000000000006");
+        const BASE_USDC: Address =
+            alloy::primitives::address!("833589fcd6edb6e08f4c7c32d4f71b54bda02913");
+        let response: FirmResponse =
+            serde_json::from_str(include_str!("testdata/firm_base_1796908896.json")).unwrap();
+        let config = DiscountVouchers {
+            api_key: "key".to_string(),
+            caller: bytes(BASE_ROUTER),
+            base_url: None,
+        };
+        let client = VoucherClient::new(config, LiquidfiSupportedChain::Base).unwrap();
+
+        let directions = [(WETH, BASE_USDC), (BASE_USDC, WETH)];
+        assert_eq!(response.hops.len(), directions.len());
+        for (answer, direction) in response
+            .hops
+            .into_iter()
+            .zip(directions)
+        {
+            let data = answer.voucher.unwrap().pricing_data;
+            assert_eq!(client.deadline_if_usable(&data, direction), Ok(1_796_908_896 + 100));
+        }
+    }
+
+    /// Asks the live service for vouchers for both WETH/USDC directions on Base, for the Base
+    /// TychoRouter, and holds both. Needs `LIQUIDFI_VOUCHER_API_KEY` (a key with a Base grant).
+    #[tokio::test]
+    #[ignore = "calls the live voucher service"]
+    async fn the_live_service_issues_usable_vouchers() {
+        const WETH: Address =
+            alloy::primitives::address!("4200000000000000000000000000000000000006");
+        const BASE_USDC: Address =
+            alloy::primitives::address!("833589fcd6edb6e08f4c7c32d4f71b54bda02913");
+        let api_key =
+            std::env::var("LIQUIDFI_VOUCHER_API_KEY").expect("LIQUIDFI_VOUCHER_API_KEY is not set");
+        let router =
+            tycho_execution::encoding::evm::get_router_address(&tycho_common::models::Chain::Base)
+                .unwrap()
+                .clone();
+        let config = DiscountVouchers { api_key, caller: router, base_url: None };
+        let vouchers =
+            Vouchers::new(VoucherClient::new(config, LiquidfiSupportedChain::Base).unwrap());
+
+        vouchers
+            .refresh(&[(WETH, BASE_USDC), (BASE_USDC, WETH)])
+            .await;
+
+        assert!(vouchers
+            .pricing_data((WETH, BASE_USDC))
+            .is_some());
+        assert!(vouchers
+            .pricing_data((BASE_USDC, WETH))
+            .is_some());
+    }
+
+    #[test]
+    fn settings_the_service_cannot_take_are_refused() {
+        let good =
+            DiscountVouchers { api_key: "key".to_string(), caller: bytes(ROUTER), base_url: None };
+        for config in [
+            DiscountVouchers { api_key: String::new(), ..good.clone() },
+            DiscountVouchers { caller: Bytes::from(vec![1u8; 19]), ..good.clone() },
+            DiscountVouchers {
+                base_url: Some("ftp://vouchers.example".to_string()),
+                ..good.clone()
+            },
+        ] {
+            let error = VoucherClient::new(config, LiquidfiSupportedChain::Bsc).unwrap_err();
+            assert!(matches!(error, FeedError::InvalidInput(_)), "{error}");
+        }
+        let client = VoucherClient::new(good.clone(), LiquidfiSupportedChain::Bsc).unwrap();
+        assert_eq!(
+            client.firm_url.as_str(),
+            "https://propamm-voucher.pancakeswap.com/public/v1/56/vouchers/firm"
+        );
+        assert!(!format!("{client:?}").contains("key"));
+        assert!(!format!("{good:?}").contains("key"));
+    }
+
+    /// A reusable voucher for the caller in the direction, or one whose tokens are wildcards, is
+    /// usable; one bound to a transaction sender, a single-use one, one for the other direction
+    /// and bytes that are not a voucher are not.
+    #[test]
+    fn only_reusable_vouchers_for_the_caller_and_direction_are_usable() {
+        let config =
+            DiscountVouchers { api_key: "key".to_string(), caller: bytes(ROUTER), base_url: None };
+        let client = VoucherClient::new(config, LiquidfiSupportedChain::Bsc).unwrap();
+        let voucher = |origin, nonce: u64, from, to| {
+            let voucher = DiscountVoucher {
+                caller: ROUTER,
+                origin,
+                fromToken: from,
+                toToken: to,
+                discountMillibps: alloy::primitives::U256::from(2_000u16),
+                nonce: alloy::primitives::U256::from(nonce),
+                deadline: alloy::primitives::U256::from(4_000_000_000u64),
+            };
+            Bytes::from(
+                (voucher, alloy::primitives::Bytes::from(vec![7u8; 65])).abi_encode_params(),
+            )
+        };
+        let zero = Address::ZERO;
+
+        for usable in [voucher(zero, 0, WBNB, USDT), voucher(zero, 0, zero, zero)] {
+            assert_eq!(client.deadline_if_usable(&usable, SELL_WBNB), Ok(4_000_000_000));
+        }
+        for (data, reason) in [
+            (voucher(zero, 1, WBNB, USDT), "single-use"),
+            (voucher(USDC, 0, WBNB, USDT), "bound to the transaction sender"),
+            (voucher(zero, 0, USDT, WBNB), "another direction"),
+            (Bytes::from(vec![1u8; 31]), "does not decode"),
+        ] {
+            let error = client
+                .deadline_if_usable(&data, SELL_WBNB)
+                .unwrap_err();
+            assert!(error.contains(reason), "{error}");
+        }
+    }
+}
