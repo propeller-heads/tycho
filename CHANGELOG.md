@@ -1,3 +1,10 @@
+## [0.563.1](https://github.com/propeller-heads/tycho/compare/0.563.0...0.563.1) (2026-12-11)
+
+
+### Bug Fixes
+
+* **rpc:** page traced entry points by component ids once ([a9ea889](https://github.com/propeller-heads/tycho/commit/a9ea8898b55564f37775038ae9071a0b7989f7c3))
+
 ## [0.563.0](https://github.com/propeller-heads/tycho/compare/0.562.0...0.563.0) (2026-12-11)
 
 
