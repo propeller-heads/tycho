@@ -855,7 +855,6 @@ impl CachedGateway {
     /// Runs `read` on one connection of this gateway's pool, in one read-only snapshot. On the
     /// extraction pool the transaction plans every statement for its values: that pool keeps
     /// generic plans for the writer, and a generic plan locks every instance leaf.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the next commits connect the reads to it"))]
     async fn read<'b, T, F>(&'b self, read: F) -> Result<T, StorageError>
     where
         T: Send + 'b,
@@ -1039,7 +1038,11 @@ impl ProtocolGateway for CachedGateway {
         min_tvl: Option<f64>,
         pagination_params: Option<&PaginationParams>,
     ) -> Result<WithTotal<Vec<ProtocolComponent>>, StorageError> {
-        Err(old_gateway_off("get_protocol_components"))
+        self.read(|gw, conn| {
+            gw.get_protocol_components(chain, system, ids, min_tvl, pagination_params, conn)
+                .scope_boxed()
+        })
+        .await
     }
 
     #[instrument(skip_all)]
@@ -1216,7 +1219,11 @@ impl ProtocolGateway for CachedGateway {
         ids: Option<&[&str]>,
         pagination_params: Option<&PaginationParams>,
     ) -> Result<WithTotal<HashMap<String, f64>>, StorageError> {
-        Err(old_gateway_off("get_component_tvls"))
+        self.read(|gw, conn| {
+            gw.get_component_tvls(chain, system, allowed, ids, pagination_params, conn)
+                .scope_boxed()
+        })
+        .await
     }
 }
 

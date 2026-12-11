@@ -26,7 +26,6 @@
 pub mod active;
 pub mod cache;
 mod create;
-#[cfg_attr(not(test), expect(dead_code, reason = "no public gateway calls it until cut-over"))]
 pub mod gateway;
 pub mod origins;
 pub mod orm;
