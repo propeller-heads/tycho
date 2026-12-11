@@ -49,7 +49,7 @@ Note: _While Tycho takes **chain** as a parameter, it is designed to support str
 
 You can request individual pools or use a minimum TVL threshold to filter the components. If you choose minimum TVL tracking, Tycho-client will automatically add snapshots for any components that exceed the TVL threshold, e.g., because more liquidity was provided. It will also notify you and remove any components that fall below the TVL threshold. Note that the TVL values are estimates intended solely for filtering the most relevant components.
 
-Tycho-client also removes a component when Tycho pauses it, with either filter, and lists it in `removed_components`. When Tycho unpauses the component, Tycho-client adds it back with a new snapshot if it still passes your filter.
+Tycho-client also removes a component when Tycho [pauses](../../../concepts.md#paused-components) it, with either filter, and lists it in `removed_components`. When Tycho unpauses the component, Tycho-client adds it back with a new snapshot if it still passes your filter.
 
 #### TVL Filtering <a href="#tvl-filtering" id="tvl-filtering"></a>
 
@@ -283,13 +283,13 @@ The attributes of this struct include the header (block information), snapshots,
 
 * _Snapshots_ are provided for any components that have NOT been observed yet by the client. A snapshot contains the entire state at the header.
 * _Deltas_ contain state updates observed after or at the snapshot. Any components mentioned in the snapshots and deltas within the same StateSynchronization message must have the deltas applied to their snapshot to arrive at a correct state for the current header.
-* _Removed components_ is a map of components that should be removed by consumers. Any components mentioned here will not appear in any further messages/updates.
+* _Removed components_ is a map of components that consumers should remove. Later messages carry no updates for them, unless a component passes your filter again or Tycho unpauses it. The client then sends a new snapshot for it.
 
 **Snapshots**
 
 Snapshots are simple messages that contain the complete state of a component (ComponentWithState) along with the related contract data (ResponseAccount). Contract data is only emitted for protocols that require vm simulations, it is omitted for protocols implemented natively (like UniswapV2 - see the list of [supported-protocols.md](../../supported-protocols.md "mention")and how they're implemented).
 
-Snapshots are only emitted **once** per protocol, upon the client's startup. All the state is updated later via deltas from the next block onwards.
+The client sends a component's snapshot **once**, when it starts tracking the component: at startup, or later when the component passes your filter or Tycho unpauses it. Deltas from the next block onwards update its state.
 
 {% hint style="info" %}
 **Note**: for related tokens, only their addresses are emitted with the component snapshots. If you require more token information, you can request using [tycho-rpc.md](../tycho-rpc.md "mention")'s [#v1-tokens](../tycho-rpc.md#v1-tokens "mention")endpoint
@@ -321,5 +321,7 @@ Deltas include the following few special attributes:
 * `component_balances`: Balances changes are emitted for every tracked protocol component.
 * `component_tvl`: If there was a balance change in a tracked component, the new tvl for the component is emitted.
 * `account_balances`: For protocols that need the balance (both native and ERC-20) of accounts tracked for the simulation package (like BalancerV3 which needs the Vault balances), the updated balances are emitted.
+* `paused_components`: Components that Tycho paused since the previous message. Tycho-client removes the tracked ones and lists them in `removed_components`.
+* `unpaused_components`: Components that Tycho unpaused since the previous message. Tycho-client tracks them again if they pass your filter, and sends a snapshot for each.
 
 Note: exact byte encoding might differ depending on the protocol, but as a general guideline integers are big-endian encoded.
