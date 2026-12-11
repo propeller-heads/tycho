@@ -1449,7 +1449,11 @@ impl ProtocolGateway for CachedGateway {
         chain: &Chain,
         pagination_params: Option<&PaginationParams>,
     ) -> Result<WithTotal<Vec<String>>, StorageError> {
-        Err(old_gateway_off("get_protocol_systems"))
+        self.read(|gw, conn| {
+            gw.get_protocol_systems(chain, pagination_params, conn)
+                .scope_boxed()
+        })
+        .await
     }
 
     #[instrument(skip_all)]
