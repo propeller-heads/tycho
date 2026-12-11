@@ -8,7 +8,7 @@ module_name: "map_pool_events"
 balance_lens: ComponentIdBalances
 # The pair's `_update` reverts with `UniswapV2: OVERFLOW` once a token balance exceeds uint112,
 # so the simulated limit is the room left below it, and one unit more is refused. This holds at
-# every feeRate.
+# every feeRate below 10000; at 10000 the pair keeps the whole input, and the limit is zero.
 limits:
   kind: hard
 # The range runner starts every module at the test's start_block, so each test starts at the

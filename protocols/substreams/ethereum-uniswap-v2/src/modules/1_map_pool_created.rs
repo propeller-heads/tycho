@@ -313,15 +313,22 @@ mod tests {
         assert_eq!(run(&block, params), vec![expected_uniswap_output(&block)]);
     }
 
+    #[test]
+    fn test_unknown_params_are_rejected() {
+        let params = "factory_address=1909B6842964030aF3897bdf8ba760bD91439463&protocol_type_name=dodo_amm_v2_pool&pair_create_kind=dodo";
+
+        let err = Params::parse(params).unwrap_err();
+        assert!(err.contains("unknown field `pair_create_kind`"), "{err}");
+    }
+
     #[rstest]
-    #[case::pair_create_kind("pair_create_kind", "dodo")]
-    // A fee cap the params do not have: every DODO pair is indexed.
-    #[case::max_fee("max_fee", "1000")]
-    fn test_unknown_params_are_rejected(#[case] key: &str, #[case] value: &str) {
-        let params = format!("factory_address=1909B6842964030aF3897bdf8ba760bD91439463&protocol_type_name=dodo_amm_v2_pool&{key}={value}");
+    #[case::capitalised("Dodo")]
+    #[case::other_protocol("sushiswap")]
+    fn test_unknown_pair_created_kind_is_rejected(#[case] kind: &str) {
+        let params = format!("factory_address=1909B6842964030aF3897bdf8ba760bD91439463&protocol_type_name=dodo_amm_v2_pool&pair_created_kind={kind}");
 
         let err = Params::parse(&params).unwrap_err();
-        assert!(err.contains(&format!("unknown field `{key}`")), "{err}");
+        assert!(err.contains(&format!("unknown variant `{kind}`")), "{err}");
     }
 
     #[rstest]
@@ -394,6 +401,8 @@ mod tests {
 
     /// Each feeRate with the bytes `BigInt::to_signed_bytes_be` writes for it.
     #[rstest]
+    // createPair accepts a feeRate of 0.
+    #[case::fee_0(0, vec![0x00])]
     #[case::fee_30(30, vec![0x1e])]
     #[case::fee_1000(1000, vec![0x03, 0xe8])]
     #[case::fee_4900(4900, vec![0x13, 0x24])]
