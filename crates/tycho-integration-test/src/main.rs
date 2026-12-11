@@ -2347,11 +2347,12 @@ fn simulates_before_block(protocol_system: &str) -> bool {
 const NEXT_BLOCK_PROTOCOLS: [&str; 5] =
     ["aerodrome_slipstreams", "biconomy", "etherfi", "lido_v4", "lunarbase"];
 
-/// Protocol systems that execute in the next block on one chain only. `uniswap_v4_hooks` on
-/// Elysium is in, which holds while two facts of `tycho-simulation` do: Elysium is not in its
-/// `GENERIC_VM_HOOK_CHAINS`, and the hooks there are the native handlers registered for Elysium
-/// in `hook_handler_creator.rs`, whose quotes depend on the block timestamp. Revisit the entry
-/// when either changes.
+/// Protocol systems that execute in the next block on one chain only. A protocol whose state
+/// implements `apply_block` on every chain, and whose pools carry no VM hooks, belongs in
+/// `NEXT_BLOCK_PROTOCOLS`. `uniswap_v4_hooks` on Elysium is in, which holds while two facts of
+/// `tycho-simulation` do: Elysium is not in its `GENERIC_VM_HOOK_CHAINS`, and the hooks there are
+/// the native handlers registered for Elysium in `hook_handler_creator.rs`, whose quotes depend on
+/// the block timestamp. Revisit the entry when either changes.
 const NEXT_BLOCK_CHAIN_PROTOCOLS: [(Chain, &str); 1] = [(Chain::Elysium, "uniswap_v4_hooks")];
 
 /// Whether a swap of `protocol_system` from a full block's update is simulated in the next block's

@@ -19,8 +19,8 @@ impl StrictPackages {
     /// Reads every embedded yaml and keeps the strict packages of `chain`.
     ///
     /// # Errors
-    /// When a yaml is invalid, as `load_packages` reports it. The build embeds at least one
-    /// yaml, or fails.
+    /// When any embedded yaml is invalid, whatever its chain, as `load_packages` reports it. The
+    /// build embeds at least one yaml, or fails.
     pub fn load(chain: Chain) -> Result<Self> {
         Self::from_yamls(PACKAGE_YAMLS.iter().copied(), chain)
     }

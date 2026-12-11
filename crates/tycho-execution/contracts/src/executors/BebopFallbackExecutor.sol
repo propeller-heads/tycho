@@ -10,6 +10,8 @@ import {BebopFallbackRouter} from "../fallback/BebopFallbackRouter.sol";
 
 /// @title BebopFallbackExecutor
 /// @notice Runs one swap through `BebopFallbackRouter`.
+/// @dev Data: tokenIn (20) | tokenOut (20) | target (20) | bebopData length (4) |
+/// bebopData | fallback.
 contract BebopFallbackExecutor is FallbackExecutor {
     uint256 private constant _BEBOP_DATA_START = 64;
 

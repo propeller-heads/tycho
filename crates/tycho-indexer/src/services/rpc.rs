@@ -623,8 +623,7 @@ where
 
         // Known gap on a follower that lags the leader by more than the finality delay: an
         // uncommitted version reads the database at `Latest`, which can already hold the leader's
-        // newer commits (see crates/tycho-indexer/CLAUDE.md, "Why extractor messages must be
-        // broadcast to the RPC service").
+        // newer commits (see `ProtocolExtractor::reported_committed_height`).
         match request_version_commit_status {
             CommitStatus::Committed => {
                 Ok((Version(request_version.clone(), VersionKind::Last), None))
@@ -1122,8 +1121,7 @@ where
             Ok(component_data) => {
                 // Known gap: the window learns the committed height only from the next block
                 // message, so a component the database already holds can also come from the
-                // window here and appear twice (see "Why extractor messages must be broadcast to
-                // the RPC service" in crates/tycho-indexer/CLAUDE.md).
+                // window here and appear twice (see `DeltaWindow::uncommitted_blocks`).
                 let db_total = component_data.total.unwrap_or_default();
                 let total = db_total + count_to_i64(buffered_components.len());
                 let (_, page_limit) = page_window(&pagination_params)?;
@@ -1810,7 +1808,8 @@ fn lead_unconfirmed(writer_status: Option<&WriterStatus>) -> Option<String> {
 /// head, which means an extractor it streams has no block yet, or its newest block is older than
 /// the configured tolerance (60 seconds by default). Extractors that a follower does not stream do
 /// not count. These are the extractors whose history the leader syncs, and those the leader has
-/// not committed a block for yet.
+/// not committed a block for yet. Such a sync can last hours, and counting them would block a
+/// rolling update.
 #[utoipa::path(
     get,
     path = "/v1/ready",

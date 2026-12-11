@@ -2,8 +2,7 @@
 
 Rules for the protocol states in `crates/tycho-simulation`, native and VM, and for the VM adapters
 under `protocols/adapter-integration/`. Off-chain venues implement the same `ProtocolSim` interface
-and follow these rules too, plus `offchain.md`. The crate's structure is in
-`crates/tycho-simulation/CLAUDE.md`.
+and follow these rules too, plus `offchain.md`.
 
 ## Rules
 
@@ -67,7 +66,8 @@ Applies: rust, rust-test · look first at lines matching `block|timestamp|time|n
 Checked by: ast-grep `wall-clock-in-protocolsim`; ast-grep `sim-two-current-block-fields`
 
 ### simulation-prefer-native
-Source: `crates/tycho-simulation/CLAUDE.md` § Simulation Approaches; `.claude/CODEBASE.md` § Key Architectural Patterns › Implementation types
+A protocol is simulated natively (Rust math, no EVM execution) whenever its behaviour can be ported to Rust. A hybrid ports the quote math and keeps VM-shaped indexing (the indexer tracks full contract storage) when the state is too complex to track on its own. VM simulation through a Solidity adapter in `revm` is for protocols too complex to port, and off-chain quotes for those that cannot be simulated on-chain at all. The `vm:` prefix of a `protocol_system` says that quotes run through the VM, so a new hybrid that quotes natively takes a key without it; an existing `vm:` protocol whose quotes move to native keeps its key until a deliberate rename, which ships as a deployment-breaking change of its own.
+Why: Native quotes are the fastest and need no adapter contract; the `protocol_system` key is a public identifier consumers configure, so a rename breaks their deployments.
 Spot: A new `vm:<protocol>` integration whose contracts are a recognisable fork of a natively supported protocol; a new hybrid (native quote path) registered under a `vm:` key; a rename of an existing protocol_system bundled into an unrelated change.
 Applies: rust, solidity, config, integration-test, substreams, docs · look first at lines matching `vm[:_]|protocol_system|protocol_type|native|adapter`
 

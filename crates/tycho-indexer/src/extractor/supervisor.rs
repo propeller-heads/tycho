@@ -412,8 +412,10 @@ impl ExtractorSupervisor {
     ///   DCI entry points, or the spkg file on disk is missing or corrupted. An invalid
     ///   configuration fails the first build the same way, aborting startup.
     /// - `max_restarts` consecutive failures were exhausted.
+    /// - The entity cache catch-up before a build failed.
+    /// - The extractor's writes were fenced (see `unrecoverable`).
     ///
-    /// In both cases a process restart is the safest recovery: it rebuilds from a clean
+    /// In each case a process restart is the safest recovery: it rebuilds from a clean
     /// slate, and it avoids indefinitely serving the dead extractor's stale pending deltas
     /// over RPC. A future improvement could instead retry transient build failures in place
     /// and reserve `Err` for deterministic configuration errors.

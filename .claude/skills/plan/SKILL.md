@@ -48,7 +48,7 @@ Ask the user to confirm the proposal is correct before proceeding.
 
 Read the codebase documentation to understand the problem space:
 
-1. Read `.claude/CODEBASE.md` and any linked docs relevant to the goal.
+1. Read the `.claude/knowledge/` documents the root `CLAUDE.md` table names for the layers the goal touches.
 2. Use LSP (`documentSymbol`, `goToDefinition`, `findReferences`, `workspaceSymbol`) for Rust/TS code exploration.
    Fall back to Glob/Grep/Read for docs, config files, and when LSP is unavailable.
 3. Identify the modules, traits, and types involved.
