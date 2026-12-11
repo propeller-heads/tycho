@@ -55,6 +55,8 @@ contract BebopFallbackRouter is TychoFallbackRouter {
 
     /// @notice Runs the Bebop order and, only if it fails, `fallbackSwap`. The order fills at most
     /// its signed amount; the rest of `swap_.amountIn` goes back to the caller.
+    /// @param bebopData `[partialFillOffset: 1][originalFilledTakerAmount: 32][calldata]`, where
+    /// `partialFillOffset` is the word index of `filledTakerAmount` in `calldata`'s arguments.
     /// @dev The caller MUST transfer `swap_.amountIn` of `swap_.tokenIn` here first.
     function swap(
         Swap calldata swap_,

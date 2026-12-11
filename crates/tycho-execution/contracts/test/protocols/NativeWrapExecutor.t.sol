@@ -2,7 +2,7 @@ pragma solidity ^0.8.26;
 
 import "../TychoRouterTestSetup.sol";
 import {CommonBase} from "../../lib/forge-std/src/Base.sol";
-import {Constants} from "../Constants.sol";
+import {ALICE, Constants, ETH_ADDR, WETH_ADDR} from "../Constants.sol";
 import {TransferManager} from "../../src/TransferManager.sol";
 import {
     NativeWrapExecutor,
@@ -14,6 +14,7 @@ import {StdChains} from "../../lib/forge-std/src/StdChains.sol";
 import {StdCheats, StdCheatsSafe} from "../../lib/forge-std/src/StdCheats.sol";
 import {StdUtils} from "../../lib/forge-std/src/StdUtils.sol";
 import {TestUtils} from "../TestUtils.sol";
+import {NativeWrapDeployment} from "../deployments/NativeWrap.sol";
 
 contract NativeWrapExecutorExposed is NativeWrapExecutor {
     constructor(address wrappedAddress) NativeWrapExecutor(wrappedAddress) {}
@@ -28,11 +29,11 @@ contract NativeWrapExecutorExposed is NativeWrapExecutor {
 }
 
 contract NativeWrapExecutorTest is TestUtils, Constants {
-    NativeWrapExecutorExposed nativeWrapExecutor;
+    NativeWrapExecutorExposed _nativeWrapExecutor;
 
     function setUp() public {
         vm.createSelectFork(vm.rpcUrl("mainnet"), 23899254);
-        nativeWrapExecutor = new NativeWrapExecutorExposed(WETH_ADDR);
+        _nativeWrapExecutor = new NativeWrapExecutorExposed(WETH_ADDR);
     }
 
     function testDecodeParamsWrap() public view {
@@ -40,7 +41,7 @@ contract NativeWrapExecutorTest is TestUtils, Constants {
             uint8(1) // isWrapping = true
         );
 
-        bool isWrapping = nativeWrapExecutor.decodeParams(params);
+        bool isWrapping = _nativeWrapExecutor.decodeParams(params);
 
         assertTrue(isWrapping);
     }
@@ -50,7 +51,7 @@ contract NativeWrapExecutorTest is TestUtils, Constants {
             uint8(0) // isWrapping = false
         );
 
-        bool isWrapping = nativeWrapExecutor.decodeParams(params);
+        bool isWrapping = _nativeWrapExecutor.decodeParams(params);
 
         assertFalse(isWrapping);
     }
@@ -59,7 +60,7 @@ contract NativeWrapExecutorTest is TestUtils, Constants {
         bytes memory invalidParams = abi.encodePacked(BOB);
 
         vm.expectRevert(NativeWrapExecutor__InvalidDataLength.selector);
-        nativeWrapExecutor.decodeParams(invalidParams);
+        _nativeWrapExecutor.decodeParams(invalidParams);
     }
 
     function testGetTransferDataWrap() public {
@@ -73,7 +74,7 @@ contract NativeWrapExecutorTest is TestUtils, Constants {
             address tokenIn,
             address tokenOut,
             bool outputToRouter
-        ) = nativeWrapExecutor.getTransferData(params);
+        ) = _nativeWrapExecutor.getTransferData(params);
 
         assertEq(
             uint8(transferType),
@@ -96,7 +97,7 @@ contract NativeWrapExecutorTest is TestUtils, Constants {
             address tokenIn,
             address tokenOut,
             bool outputToRouter
-        ) = nativeWrapExecutor.getTransferData(params);
+        ) = _nativeWrapExecutor.getTransferData(params);
 
         assertEq(
             uint8(transferType),
@@ -117,10 +118,10 @@ contract NativeWrapExecutorTest is TestUtils, Constants {
         );
 
         // Fund the executor with ETH
-        vm.deal(address(nativeWrapExecutor), amountIn);
-        nativeWrapExecutor.swap(amountIn, protocolData, BOB);
+        vm.deal(address(_nativeWrapExecutor), amountIn);
+        _nativeWrapExecutor.swap(amountIn, protocolData, BOB);
 
-        assertEq(WETH.balanceOf(address(nativeWrapExecutor)), 1 ether);
+        assertEq(WETH.balanceOf(address(_nativeWrapExecutor)), 1 ether);
     }
 
     function testSwapUnwrap() public {
@@ -131,13 +132,13 @@ contract NativeWrapExecutorTest is TestUtils, Constants {
         );
 
         // Fund the executor with wETH
-        deal(WETH_ADDR, address(nativeWrapExecutor), amountIn);
+        deal(WETH_ADDR, address(_nativeWrapExecutor), amountIn);
 
-        uint256 ethBalanceBefore = address(nativeWrapExecutor).balance;
-        nativeWrapExecutor.swap(amountIn, protocolData, BOB);
+        uint256 ethBalanceBefore = address(_nativeWrapExecutor).balance;
+        _nativeWrapExecutor.swap(amountIn, protocolData, BOB);
 
         assertEq(
-            address(nativeWrapExecutor).balance - ethBalanceBefore, 1 ether
+            address(_nativeWrapExecutor).balance - ethBalanceBefore, 1 ether
         );
     }
 
@@ -146,7 +147,7 @@ contract NativeWrapExecutorTest is TestUtils, Constants {
         bytes memory protocolData =
             loadCallDataFromFile("test_encode_wrap_wrapping");
 
-        bool isWrapping = nativeWrapExecutor.decodeParams(protocolData);
+        bool isWrapping = _nativeWrapExecutor.decodeParams(protocolData);
 
         assertTrue(isWrapping);
     }
@@ -156,13 +157,13 @@ contract NativeWrapExecutorTest is TestUtils, Constants {
         bytes memory protocolData =
             loadCallDataFromFile("test_encode_wrap_unwrapping");
 
-        bool isWrapping = nativeWrapExecutor.decodeParams(protocolData);
+        bool isWrapping = _nativeWrapExecutor.decodeParams(protocolData);
 
         assertFalse(isWrapping);
     }
 }
 
-contract WrapTest is TychoRouterTestSetup {
+contract WrapTest is TychoRouterTestSetup, NativeWrapDeployment {
     function testSingleSwapWrap() public {
         // ETH -> wETH
         IWrapped WETH = IWrapped(WETH_ADDR);

@@ -36,6 +36,9 @@ pub const PROTOCOLS_CALLBACK: &[&str] = &[
     "pancakeswap_v3",
     "uniswap_v4",
     "uniswap_v4_hooks",
+    // Aqua0 settles through the Uniswap V4 executor, so its input moves inside the unlock
+    // callback.
+    "rfq:aqua0",
     "pancakeswap_infinity_cl",
     "pancakeswap_infinity_cl_hooks",
     "pancakeswap_infinity_bin",
@@ -101,6 +104,7 @@ pub const PROTOCOLS_NEEDING_APPROVAL: &[&str] = &[
     "ring_swap_v2",
     "sky",
     "unipool_v3",
+    "dollarstore",
     BAIBAI_PROTOCOL_SYSTEM,
     "pamm:kipseli",
 ];
@@ -176,10 +180,12 @@ fn quotes_fallback(protocol_system: &str) -> bool {
 /// the Uniswap V3 quote leaves about half the swap.
 const ELFOMOFI_QUOTE_GAS_PERCENT: u32 = 50;
 
-/// Gas for the entrypoint's `quoteFor`, which `BaibaiFallbackRouter` calls on top of the fallback
-/// quote. It costs about 40k on Base but warms the entrypoint, so the BaiBai swap after it costs
-/// about 30k less.
-const BAIBAI_QUOTE_FOR_GAS: u64 = 10_000;
+/// Net gas for `BaibaiEntrypoint.quoteFor`, which `BaibaiFallbackRouter` calls on top of the
+/// fallback quote before executing the swap. On v2.2 `quoteFor` calls into each registered vault:
+/// measured at +20–22k net (after warming the entrypoint and vault for the subsequent swap) for a
+/// single-vault pair on Base (block 64,740,000), and about +20k more for each extra registered
+/// vault (+39–42k net for two vaults).
+const BAIBAI_QUOTE_FOR_GAS: u64 = 22_000;
 
 /// Extra gas of a subsidized swap.
 pub const SUBSIDY_GAS: u64 = 65_000;
@@ -698,11 +704,11 @@ mod tests {
         // user transfer (TransferFrom)         40_000  ← DEFAULT_TOKEN_TRANSFER_GAS
         // fallback router overhead             40_000  ← FALLBACK_ROUTER_OVERHEAD_GAS
         // entrypoint approval                  25_000  ← TOKEN_APPROVAL_GAS
-        // quoteFor                             10_000  ← BAIBAI_QUOTE_FOR_GAS
+        // quoteFor                             22_000  ← BAIBAI_QUOTE_FOR_GAS
         // fallback quote (Uniswap V3)          30_000  ← fallback_quote_gas
         // pool gas                            100_000
         // fee output transfer                  60_000
-        assert_eq!(gas, BigUint::from(305_000u64));
+        assert_eq!(gas, BigUint::from(317_000u64));
     }
 
     /// `ElfomofiFallbackRouter` quotes ElFomoFi, at half its swap gas, and the fallback.

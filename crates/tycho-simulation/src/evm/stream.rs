@@ -146,7 +146,9 @@ use crate::{
         override_stream::{self, StateOverrideProvider},
         pending::PendingBlockProcessor,
         protocol::{
-            filters::uniswap_v4_non_angstrom_hook_pool_filter,
+            filters::{
+                uniswap_v4_dynamic_fee_pool_filter, uniswap_v4_non_angstrom_hook_pool_filter,
+            },
             native_wrapper::state::NativeWrapperState,
             uniswap_v4::hooks::hook_handler_creator::initialize_hook_handlers,
         },
@@ -164,11 +166,17 @@ const EXCHANGES_REQUIRING_FILTER: [&str; 5] =
 /// The client-side filter exchange `name` always gets, in addition to any filter the caller
 /// provides.
 ///
+/// `uniswap_v4`: these pools have no hook handler, so a pool with a dynamic LP fee cannot be
+/// priced: its fee is set by a call that emits no event, and the indexed state does not carry it.
+///
 /// `uniswap_v4_hooks`: without `ANGSTROM_API_KEY`, Angstrom swaps cannot be encoded (they carry
 /// per-block attestations from the Angstrom API), so Angstrom pools are excluded up front rather
 /// than failing every route that selects them at encoding time. A caller's own hook filter does
 /// not replace this one: the encoder still has no key.
 fn mandatory_filter_fn(name: &str) -> Option<fn(&ComponentWithState) -> bool> {
+    if name == "uniswap_v4" {
+        return Some(uniswap_v4_dynamic_fee_pool_filter);
+    }
     if name == "uniswap_v4_hooks" && std::env::var("ANGSTROM_API_KEY").is_err() {
         warn!(
             "ANGSTROM_API_KEY is not set: excluding Angstrom pools from '{name}'. \
@@ -1093,6 +1101,25 @@ mod tests {
                 .expect("the receiver is held by this function");
         }
         rx
+    }
+
+    #[test]
+    fn test_mandatory_filter_drops_dynamic_fee_uniswap_v4_pools() {
+        use tycho_common::models::protocol::{ProtocolComponent, ProtocolComponentState};
+
+        let pool_with_fee = |fee: Vec<u8>| ComponentWithState {
+            state: ProtocolComponentState::new("pool", HashMap::new(), HashMap::new()),
+            component: ProtocolComponent {
+                static_attributes: HashMap::from([("key_lp_fee".to_string(), Bytes::from(fee))]),
+                ..Default::default()
+            },
+            component_tvl: None,
+            entrypoints: Vec::new(),
+        };
+        let filter = mandatory_filter_fn("uniswap_v4").expect("uniswap_v4 has a mandatory filter");
+
+        assert!(!filter(&pool_with_fee(vec![0x00, 0x80, 0x00, 0x00])));
+        assert!(filter(&pool_with_fee(vec![0x0b, 0xb8])));
     }
 
     #[tokio::test]

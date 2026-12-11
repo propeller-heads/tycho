@@ -1,9 +1,9 @@
-use std::{collections::HashMap, future::Future, sync::Arc, time::Duration};
+use std::{future::Future, sync::Arc, time::Duration};
 
 use tokio::{
     sync::{
         mpsc::{self, Receiver, Sender},
-        oneshot, watch, Mutex,
+        oneshot, watch,
     },
     task::JoinError,
 };
@@ -18,7 +18,7 @@ use crate::{
         protocol_extractor::ResumeFrom,
         runner::{
             drop_in_background, slow_client_removals, ControlMessage, Delivery, ExtractorHandle,
-            StreamState, Subscriber, SubscriberKind, SubscriptionsMap,
+            RunnerState, StreamState, Subscriber, SubscriberKind,
         },
         writer_status::WriterStatus,
         DeltaCommand, ExtractionError,
@@ -214,7 +214,7 @@ pub struct ExtractorSupervisor {
     ctrl_tx: Sender<ControlMessage>,
     control_rx: Receiver<ControlMessage>,
     stream_state: watch::Sender<StreamState>,
-    subscriptions: Arc<Mutex<SubscriptionsMap>>,
+    runner_state: RunnerState,
     id: ExtractorIdentity,
     max_restarts: Option<u32>,
     next_subscriber_id: u64,
@@ -241,7 +241,7 @@ impl ExtractorSupervisor {
             ctrl_tx,
             control_rx,
             stream_state,
-            subscriptions: Arc::new(Mutex::new(HashMap::new())),
+            runner_state: RunnerState::default(),
             id,
             max_restarts,
             next_subscriber_id: 0,
@@ -270,7 +270,8 @@ impl ExtractorSupervisor {
         let subscriber_id = self.next_subscriber_id;
         self.next_subscriber_id += 1;
         info!(extractor = %self.id, subscriber_id, ?kind, "New extractor subscription");
-        self.subscriptions
+        self.runner_state
+            .subscriptions
             .lock()
             .await
             .insert(subscriber_id, Subscriber { sender, kind });
@@ -411,8 +412,10 @@ impl ExtractorSupervisor {
     ///   DCI entry points, or the spkg file on disk is missing or corrupted. An invalid
     ///   configuration fails the first build the same way, aborting startup.
     /// - `max_restarts` consecutive failures were exhausted.
+    /// - The entity cache catch-up before a build failed.
+    /// - The extractor's writes were fenced (see `unrecoverable`).
     ///
-    /// In both cases a process restart is the safest recovery: it rebuilds from a clean
+    /// In each case a process restart is the safest recovery: it rebuilds from a clean
     /// slate, and it avoids indefinitely serving the dead extractor's stale pending deltas
     /// over RPC. A future improvement could instead retry transient build failures in place
     /// and reserve `Err` for deterministic configuration errors.
@@ -448,7 +451,7 @@ impl ExtractorSupervisor {
             let (stop_tx, stop_rx) = oneshot::channel();
             let runner = match self
                 .factory
-                .build_runner(self.subscriptions.clone(), stop_rx)
+                .build_runner(self.runner_state.clone(), stop_rx)
                 .await
             {
                 Ok(r) => r,
@@ -590,7 +593,11 @@ impl ExtractorSupervisor {
             // committed blocks and clears its window, the WS service ends the affected client
             // subscriptions.
             {
-                let mut subs = self.subscriptions.lock().await;
+                let mut subs = self
+                    .runner_state
+                    .subscriptions
+                    .lock()
+                    .await;
                 let mut removed = Vec::new();
                 for (&subscriber_id, subscriber) in subs.iter() {
                     match subscriber
@@ -655,7 +662,7 @@ impl ExtractorSupervisor {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, HashMap};
 
     use metrics_util::{
         debugging::{DebugValue, DebuggingRecorder, Snapshotter},

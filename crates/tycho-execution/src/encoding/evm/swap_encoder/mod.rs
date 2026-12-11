@@ -1,5 +1,6 @@
 mod aerodrome_v1;
 mod angstrom;
+mod aqua0;
 mod baibai;
 mod baibai_fallback;
 mod balancer_v2;
@@ -8,6 +9,7 @@ mod bebop;
 mod bebop_fallback;
 mod bopamm;
 mod curve;
+mod dollarstore;
 mod ekubo;
 mod ekubo_v3;
 mod elfomofi;

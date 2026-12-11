@@ -8,6 +8,7 @@ mod clmm;
 pub mod cowamm;
 mod cpmm;
 pub mod curve;
+pub mod dollarstore;
 pub mod ekubo;
 mod ekubo_common;
 pub mod ekubo_v3;

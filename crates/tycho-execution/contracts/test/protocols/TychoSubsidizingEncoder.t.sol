@@ -3,15 +3,32 @@ pragma solidity ^0.8.26;
 
 import "../TychoRouterTestSetup.sol";
 import {SubsidyPayer} from "@src/SubsidyPayer.sol";
+import {
+    ALICE,
+    DAI_ADDR,
+    PERMIT2_ADDRESS,
+    USDC_ADDR,
+    WETH_ADDR
+} from "../Constants.sol";
+import {NativeWrapDeployment} from "../deployments/NativeWrap.sol";
+import {UniswapV2Deployment} from "../deployments/UniswapV2.sol";
+import {UniswapV3Deployment} from "../deployments/UniswapV3.sol";
+import {UniswapV4Deployment} from "../deployments/UniswapV4.sol";
+
+string constant SUBSIDY_PROTOCOL_SYSTEM = "subsidy";
 
 /// @dev Runs subsidized swaps encoded and signed by
 ///      tests/subsidy_integration_tests.rs. Each `<name>_unsigned` entry is
 ///      the same calldata with the encoder's zero signature, which fills
 ///      without the subsidy.
-contract TychoSubsidizingEncoderTest is TychoRouterTestSetup {
+contract TychoSubsidizingEncoderTest is
+    TychoRouterTestSetup,
+    NativeWrapDeployment,
+    UniswapV2Deployment,
+    UniswapV3Deployment,
+    UniswapV4Deployment
+{
     // Must match the constants in tests/subsidy_integration_tests.rs.
-    address constant SUBSIDIZING_EXECUTOR =
-        0xE06C68f4c151619a8F32d475e91349B3D820343a;
     address payable constant SUBSIDY_PAYER =
         payable(0xB45394E79c96A1eF3DF90ebc93B31E87aeB1AAdA);
     uint256 constant SUBSIDY_SIGNER_PK =
@@ -24,8 +41,14 @@ contract TychoSubsidizingEncoderTest is TychoRouterTestSetup {
 
     SubsidyPayer payer;
 
-    function setUp() public override {
-        super.setUp();
+    constructor() {
+        _deploymentHooks.push(_subsidyDeployment);
+    }
+
+    /// Deploys the payer, which needs the router, and returns the executor's deployment, whose
+    /// constructor rejects a payer without code. The setup runs the hook after deploying the
+    /// router.
+    function _subsidyDeployment() private returns (ExecutorDeployment memory) {
         address[] memory pausers = new address[](0);
         deployCodeTo(
             "SubsidyPayer.sol:SubsidyPayer",
@@ -43,20 +66,16 @@ contract TychoSubsidizingEncoderTest is TychoRouterTestSetup {
             ),
             SUBSIDY_PAYER
         );
-        payer = SubsidyPayer(SUBSIDY_PAYER);
-        deployCodeTo(
-            "TychoSubsidizingExecutor.sol:TychoSubsidizingExecutor",
-            abi.encode(SUBSIDY_PAYER),
-            SUBSIDIZING_EXECUTOR
+        return ExecutorDeployment(
+            SUBSIDY_PROTOCOL_SYSTEM,
+            "TychoSubsidizingExecutor",
+            abi.encode(SUBSIDY_PAYER)
         );
+    }
 
-        address[] memory executors = new address[](1);
-        executors[0] = SUBSIDIZING_EXECUTOR;
-        vm.warp(block.timestamp - tychoRouter.DELAY_EXECUTOR_ACTIVATION());
-        vm.prank(EXECUTOR_SETTER);
-        tychoRouter.setExecutors(executors);
-        vm.warp(forkTimestamp);
-
+    function setUp() public override {
+        super.setUp();
+        payer = SubsidyPayer(SUBSIDY_PAYER);
         deal(DAI_ADDR, SUBSIDY_PAYER, 100 ether);
         deal(USDC_ADDR, SUBSIDY_PAYER, 100_000000);
         deal(WETH_ADDR, SUBSIDY_PAYER, 1 ether);

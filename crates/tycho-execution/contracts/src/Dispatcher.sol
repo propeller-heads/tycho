@@ -100,6 +100,10 @@ contract Dispatcher is TransferManager {
     /**
      * @dev Calls an executor, assumes swap.protocolData contains
      *  protocol-specific data required by the executor.
+     *  `amountOut` is the change in the `tokenOut` balance at `measureAt`
+     *  across the swap. Fees, delta accounting and the next hop use it and
+     *  never an amount the protocol reports, so a fee-on-transfer or rebasing
+     *  output counts at what arrived.
      */
     // slither-disable-next-line controlled-delegatecall _validateExecutor only lets through executors approved and past their timelock.
     function _callSwapOnExecutor(
@@ -199,6 +203,12 @@ contract Dispatcher is TransferManager {
         }
     }
 
+    /**
+     * @dev Pays a protocol callback for the swap in progress. The token and
+     *  amount come from the transient storage `_callSwapOnExecutor` wrote, and
+     *  the callback's own amount arguments are ignored, so a protocol cannot
+     *  request a different token or amount.
+     */
     function _callHandleCallbackOnExecutor(bytes calldata data, address caller)
         internal
         returns (bytes memory)

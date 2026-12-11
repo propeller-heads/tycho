@@ -3,12 +3,27 @@ pragma solidity ^0.8.26;
 import "../TestUtils.sol";
 import "../TychoRouterTestSetup.sol";
 import "@src/executors/BebopExecutor.sol";
-import {Constants} from "../Constants.sol";
+import {
+    Constants,
+    DAI_ADDR,
+    USDC_ADDR,
+    USDT_ADDR,
+    WBTC_ADDR,
+    WETH_ADDR
+} from "../Constants.sol";
 import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
 import {Permit2TestHelper} from "../Permit2TestHelper.sol";
 import {
     SafeERC20
 } from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import {
+    BEBOP_ROUTER,
+    BEBOP_SETTLEMENT,
+    BebopDeployment
+} from "../deployments/Bebop.sol";
+
+address constant ONDO_ADDR =
+    address(0xfAbA6f8e4a5E8Ab82F62fe7C39859FA577269BE3);
 
 /// @dev BebopSettlement.swapSingle
 bytes4 constant SWAP_SINGLE_SELECTOR = 0x4dcebcba;
@@ -58,7 +73,7 @@ contract BebopExecutorExposed is BebopExecutor {
 contract BebopExecutorTest is Constants, Permit2TestHelper, TestUtils {
     using SafeERC20 for IERC20;
 
-    BebopExecutorExposed bebopExecutor;
+    BebopExecutorExposed _bebopExecutor;
 
     IERC20 weth = IERC20(WETH_ADDR);
     IERC20 usdc = IERC20(USDC_ADDR);
@@ -69,7 +84,8 @@ contract BebopExecutorTest is Constants, Permit2TestHelper, TestUtils {
 
     function testDecodeData() public {
         vm.createSelectFork(vm.rpcUrl("mainnet"), 22667985);
-        bebopExecutor = new BebopExecutorExposed(BEBOP_SETTLEMENT, BEBOP_ROUTER);
+        _bebopExecutor =
+            new BebopExecutorExposed(BEBOP_SETTLEMENT, BEBOP_ROUTER);
 
         bytes memory bebopCalldata = abi.encodePacked(
             SWAP_SINGLE_SELECTOR,
@@ -91,7 +107,7 @@ contract BebopExecutorTest is Constants, Permit2TestHelper, TestUtils {
             uint8 decodedPartialFillOffset,
             uint256 decodedOriginalAmountIn,
             bytes memory decodedBebopCalldata
-        ) = bebopExecutor.decodeData(params);
+        ) = _bebopExecutor.decodeData(params);
 
         assertEq(decodedTarget, BEBOP_SETTLEMENT, "target mismatch");
         assertEq(
@@ -109,7 +125,8 @@ contract BebopExecutorTest is Constants, Permit2TestHelper, TestUtils {
 
     function testGetTransferData() public {
         vm.createSelectFork(vm.rpcUrl("mainnet"), 22667985);
-        bebopExecutor = new BebopExecutorExposed(BEBOP_SETTLEMENT, BEBOP_ROUTER);
+        _bebopExecutor =
+            new BebopExecutorExposed(BEBOP_SETTLEMENT, BEBOP_ROUTER);
 
         bytes memory bebopCalldata = abi.encodePacked(
             SWAP_SINGLE_SELECTOR,
@@ -132,7 +149,7 @@ contract BebopExecutorTest is Constants, Permit2TestHelper, TestUtils {
             address tokenIn,
             address tokenOut,
             bool outputToRouter
-        ) = bebopExecutor.getTransferData(params);
+        ) = _bebopExecutor.getTransferData(params);
 
         assertEq(
             uint8(transferType),
@@ -150,7 +167,8 @@ contract BebopExecutorTest is Constants, Permit2TestHelper, TestUtils {
         // 1 weth -> wbtc
         vm.createSelectFork(vm.rpcUrl("mainnet"), 23124275);
 
-        bebopExecutor = new BebopExecutorExposed(BEBOP_SETTLEMENT, BEBOP_ROUTER);
+        _bebopExecutor =
+            new BebopExecutorExposed(BEBOP_SETTLEMENT, BEBOP_ROUTER);
 
         // Quote made manually using the BebopExecutor as the taker and receiver
         bytes memory bebopCalldata =
@@ -161,7 +179,7 @@ contract BebopExecutorTest is Constants, Permit2TestHelper, TestUtils {
         uint256 amountIn = 1000000000000000000;
         uint256 expectedAmountOut = 3617660;
 
-        deal(tokenIn, address(bebopExecutor), amountIn);
+        deal(tokenIn, address(_bebopExecutor), amountIn);
 
         bytes memory params = abi.encodePacked(
             tokenIn,
@@ -173,19 +191,19 @@ contract BebopExecutorTest is Constants, Permit2TestHelper, TestUtils {
         );
 
         uint256 initialTokenOutBalance =
-            IERC20(tokenOut).balanceOf(address(bebopExecutor));
-        vm.prank(address(bebopExecutor));
+            IERC20(tokenOut).balanceOf(address(_bebopExecutor));
+        vm.prank(address(_bebopExecutor));
         IERC20(tokenIn).approve(BEBOP_SETTLEMENT, amountIn);
-        bebopExecutor.swap(amountIn, params, address(bebopExecutor));
+        _bebopExecutor.swap(amountIn, params, address(_bebopExecutor));
 
         assertEq(
-            IERC20(tokenOut).balanceOf(address(bebopExecutor))
+            IERC20(tokenOut).balanceOf(address(_bebopExecutor))
                 - initialTokenOutBalance,
             expectedAmountOut,
             "wbtc should be at receiver"
         );
         assertEq(
-            IERC20(tokenIn).balanceOf(address(bebopExecutor)),
+            IERC20(tokenIn).balanceOf(address(_bebopExecutor)),
             0,
             "weth left in executor"
         );
@@ -195,7 +213,8 @@ contract BebopExecutorTest is Constants, Permit2TestHelper, TestUtils {
         // 0.5 weth -> wbtc with a quote for 1 weth
         vm.createSelectFork(vm.rpcUrl("mainnet"), 23124275);
 
-        bebopExecutor = new BebopExecutorExposed(BEBOP_SETTLEMENT, BEBOP_ROUTER);
+        _bebopExecutor =
+            new BebopExecutorExposed(BEBOP_SETTLEMENT, BEBOP_ROUTER);
 
         // Quote made manually using the BebopExecutor as the taker and receiver (the same as testSingleOrder)
         bytes memory bebopCalldata =
@@ -207,7 +226,7 @@ contract BebopExecutorTest is Constants, Permit2TestHelper, TestUtils {
         uint256 amountIn = 1000000000000000000 / 2;
         uint256 expectedAmountOut = 3617660 / 2;
 
-        deal(tokenIn, address(bebopExecutor), amountIn);
+        deal(tokenIn, address(_bebopExecutor), amountIn);
 
         bytes memory params = abi.encodePacked(
             tokenIn,
@@ -219,19 +238,19 @@ contract BebopExecutorTest is Constants, Permit2TestHelper, TestUtils {
         );
 
         uint256 initialTokenOutBalance =
-            IERC20(tokenOut).balanceOf(address(bebopExecutor));
-        vm.prank(address(bebopExecutor));
+            IERC20(tokenOut).balanceOf(address(_bebopExecutor));
+        vm.prank(address(_bebopExecutor));
         IERC20(tokenIn).approve(BEBOP_SETTLEMENT, amountIn);
-        bebopExecutor.swap(amountIn, params, address(bebopExecutor));
+        _bebopExecutor.swap(amountIn, params, address(_bebopExecutor));
 
         assertEq(
-            IERC20(tokenOut).balanceOf(address(bebopExecutor))
+            IERC20(tokenOut).balanceOf(address(_bebopExecutor))
                 - initialTokenOutBalance,
             expectedAmountOut,
             "weth should be at receiver"
         );
         assertEq(
-            IERC20(tokenIn).balanceOf(address(bebopExecutor)),
+            IERC20(tokenIn).balanceOf(address(_bebopExecutor)),
             0,
             "wbtc left in executor"
         );
@@ -241,7 +260,8 @@ contract BebopExecutorTest is Constants, Permit2TestHelper, TestUtils {
     function testAggregateOrder() public {
         // 20k usdc -> ondo
         vm.createSelectFork(vm.rpcUrl("mainnet"), 23126278);
-        bebopExecutor = new BebopExecutorExposed(BEBOP_SETTLEMENT, BEBOP_ROUTER);
+        _bebopExecutor =
+            new BebopExecutorExposed(BEBOP_SETTLEMENT, BEBOP_ROUTER);
 
         // Quote made manually using the BebopExecutor as the taker and receiver
         bytes memory bebopCalldata =
@@ -255,7 +275,7 @@ contract BebopExecutorTest is Constants, Permit2TestHelper, TestUtils {
         uint256 expectedAmountOut =
             (8999445165322964385268 + 9912843438638420000000);
 
-        deal(tokenIn, address(bebopExecutor), amountIn);
+        deal(tokenIn, address(_bebopExecutor), amountIn);
 
         bytes memory params = abi.encodePacked(
             tokenIn,
@@ -267,20 +287,20 @@ contract BebopExecutorTest is Constants, Permit2TestHelper, TestUtils {
         );
 
         uint256 initialTokenOutBalance =
-            IERC20(tokenOut).balanceOf(address(bebopExecutor));
+            IERC20(tokenOut).balanceOf(address(_bebopExecutor));
 
-        vm.prank(address(bebopExecutor));
+        vm.prank(address(_bebopExecutor));
         IERC20(tokenIn).approve(BEBOP_SETTLEMENT, amountIn);
-        bebopExecutor.swap(amountIn, params, address(bebopExecutor));
+        _bebopExecutor.swap(amountIn, params, address(_bebopExecutor));
 
         assertEq(
-            IERC20(tokenOut).balanceOf(address(bebopExecutor))
+            IERC20(tokenOut).balanceOf(address(_bebopExecutor))
                 - initialTokenOutBalance,
             expectedAmountOut,
             "ondo should be at receiver"
         );
         assertEq(
-            IERC20(tokenIn).balanceOf(address(bebopExecutor)),
+            IERC20(tokenIn).balanceOf(address(_bebopExecutor)),
             0,
             "usdc left in executor"
         );
@@ -289,7 +309,8 @@ contract BebopExecutorTest is Constants, Permit2TestHelper, TestUtils {
     function testAggregateOrder_PartialFill() public {
         // 10k usdc -> ondo with a quote for 20k usdc
         vm.createSelectFork(vm.rpcUrl("mainnet"), 23126278);
-        bebopExecutor = new BebopExecutorExposed(BEBOP_SETTLEMENT, BEBOP_ROUTER);
+        _bebopExecutor =
+            new BebopExecutorExposed(BEBOP_SETTLEMENT, BEBOP_ROUTER);
 
         // Quote made manually using the BebopExecutor as the taker and receiver
         bytes memory bebopCalldata =
@@ -303,7 +324,7 @@ contract BebopExecutorTest is Constants, Permit2TestHelper, TestUtils {
         uint256 expectedAmountOut =
             (8999445165322964385268 + 9912843438638420000000) / 2;
 
-        deal(tokenIn, address(bebopExecutor), amountIn);
+        deal(tokenIn, address(_bebopExecutor), amountIn);
 
         bytes memory params = abi.encodePacked(
             tokenIn,
@@ -315,19 +336,19 @@ contract BebopExecutorTest is Constants, Permit2TestHelper, TestUtils {
         );
 
         uint256 initialTokenOutBalance =
-            IERC20(tokenOut).balanceOf(address(bebopExecutor));
-        vm.prank(address(bebopExecutor));
+            IERC20(tokenOut).balanceOf(address(_bebopExecutor));
+        vm.prank(address(_bebopExecutor));
         IERC20(tokenIn).approve(BEBOP_SETTLEMENT, amountIn);
-        bebopExecutor.swap(amountIn, params, address(bebopExecutor));
+        _bebopExecutor.swap(amountIn, params, address(_bebopExecutor));
 
         assertEq(
-            IERC20(tokenOut).balanceOf(address(bebopExecutor))
+            IERC20(tokenOut).balanceOf(address(_bebopExecutor))
                 - initialTokenOutBalance,
             expectedAmountOut,
             "ondo should be at receiver"
         );
         assertEq(
-            IERC20(tokenIn).balanceOf(address(bebopExecutor)),
+            IERC20(tokenIn).balanceOf(address(_bebopExecutor)),
             1, // because of integer division, there is 1 usdc left in the executor
             "usdc left in executor"
         );
@@ -335,7 +356,8 @@ contract BebopExecutorTest is Constants, Permit2TestHelper, TestUtils {
 
     function testInvalidDataLength() public {
         vm.createSelectFork(vm.rpcUrl("mainnet"), 22667985);
-        bebopExecutor = new BebopExecutorExposed(BEBOP_SETTLEMENT, BEBOP_ROUTER);
+        _bebopExecutor =
+            new BebopExecutorExposed(BEBOP_SETTLEMENT, BEBOP_ROUTER);
 
         // Create a mock bebop calldata
         // An arbitrary selector plus some mock data
@@ -354,25 +376,26 @@ contract BebopExecutorTest is Constants, Permit2TestHelper, TestUtils {
         );
 
         // Verify valid params work
-        bebopExecutor.decodeData(validParams);
+        _bebopExecutor.decodeData(validParams);
 
         // In the new format, adding extra bytes at the end doesn't fail
         // because bebopCalldata is variable length at the end
         // So test with extra bytes should not revert
         bytes memory paramsWithExtra = abi.encodePacked(validParams, hex"ff");
         // This should work as the extra byte becomes part of bebopCalldata
-        bebopExecutor.decodeData(paramsWithExtra);
+        _bebopExecutor.decodeData(paramsWithExtra);
 
         // Try with insufficient data, should fail
         bytes memory tooShortParams = abi.encodePacked(WETH_ADDR, USDC_ADDR);
         // Missing rest of the data
 
         vm.expectRevert(BebopExecutor.BebopExecutor__InvalidDataLength.selector);
-        bebopExecutor.decodeData(tooShortParams);
+        _bebopExecutor.decodeData(tooShortParams);
     }
 
     function testGetTransferDataRouterTarget() public {
-        bebopExecutor = new BebopExecutorExposed(BEBOP_SETTLEMENT, BEBOP_ROUTER);
+        _bebopExecutor =
+            new BebopExecutorExposed(BEBOP_SETTLEMENT, BEBOP_ROUTER);
 
         bytes memory routerCalldata =
             abi.encodePacked(ROUTER_SWAP_SELECTOR, hex"00");
@@ -389,7 +412,7 @@ contract BebopExecutorTest is Constants, Permit2TestHelper, TestUtils {
             TransferManager.TransferType transferType,
             address decodedReceiver,,,
             bool outputToRouter
-        ) = bebopExecutor.getTransferData(params);
+        ) = _bebopExecutor.getTransferData(params);
 
         assertEq(
             uint8(transferType),
@@ -401,7 +424,8 @@ contract BebopExecutorTest is Constants, Permit2TestHelper, TestUtils {
     }
 
     function testGetTransferDataInvalidTarget() public {
-        bebopExecutor = new BebopExecutorExposed(BEBOP_SETTLEMENT, BEBOP_ROUTER);
+        _bebopExecutor =
+            new BebopExecutorExposed(BEBOP_SETTLEMENT, BEBOP_ROUTER);
 
         bytes memory params = abi.encodePacked(
             USDC_ADDR,
@@ -413,11 +437,12 @@ contract BebopExecutorTest is Constants, Permit2TestHelper, TestUtils {
         );
 
         vm.expectRevert(BebopExecutor.BebopExecutor__InvalidTarget.selector);
-        bebopExecutor.getTransferData(params);
+        _bebopExecutor.getTransferData(params);
     }
 
     function testSwapInvalidTarget() public {
-        bebopExecutor = new BebopExecutorExposed(BEBOP_SETTLEMENT, BEBOP_ROUTER);
+        _bebopExecutor =
+            new BebopExecutorExposed(BEBOP_SETTLEMENT, BEBOP_ROUTER);
 
         bytes memory params = abi.encodePacked(
             USDC_ADDR,
@@ -429,11 +454,12 @@ contract BebopExecutorTest is Constants, Permit2TestHelper, TestUtils {
         );
 
         vm.expectRevert(BebopExecutor.BebopExecutor__InvalidTarget.selector);
-        bebopExecutor.swap(1e6, params, address(this));
+        _bebopExecutor.swap(1e6, params, address(this));
     }
 
     function testSwapInvalidSelectorOnSettlement() public {
-        bebopExecutor = new BebopExecutorExposed(BEBOP_SETTLEMENT, BEBOP_ROUTER);
+        _bebopExecutor =
+            new BebopExecutorExposed(BEBOP_SETTLEMENT, BEBOP_ROUTER);
 
         // A selector the settlement does not expose
         bytes memory params = abi.encodePacked(
@@ -446,11 +472,12 @@ contract BebopExecutorTest is Constants, Permit2TestHelper, TestUtils {
         );
 
         vm.expectRevert(BebopExecutor.BebopExecutor__InvalidSelector.selector);
-        bebopExecutor.swap(1e6, params, address(this));
+        _bebopExecutor.swap(1e6, params, address(this));
     }
 
     function testSwapRouterSelectorOnSettlementReverts() public {
-        bebopExecutor = new BebopExecutorExposed(BEBOP_SETTLEMENT, BEBOP_ROUTER);
+        _bebopExecutor =
+            new BebopExecutorExposed(BEBOP_SETTLEMENT, BEBOP_ROUTER);
 
         // The router selector is not valid when the target is the settlement
         bytes memory params = abi.encodePacked(
@@ -463,11 +490,11 @@ contract BebopExecutorTest is Constants, Permit2TestHelper, TestUtils {
         );
 
         vm.expectRevert(BebopExecutor.BebopExecutor__InvalidSelector.selector);
-        bebopExecutor.swap(1e6, params, address(this));
+        _bebopExecutor.swap(1e6, params, address(this));
     }
 }
 
-contract TychoRouterForBebopTest is TychoRouterTestSetup {
+contract TychoRouterForBebopTest is TychoRouterTestSetup, BebopDeployment {
     // Override the fork block for Bebop tests
     function getForkBlock() public pure override returns (uint256) {
         return 24290115;

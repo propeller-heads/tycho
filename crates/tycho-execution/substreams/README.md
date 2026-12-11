@@ -334,7 +334,7 @@ default `:9102`). `price` registers one `postgres_fdw` server per `TYCHO_<CHAIN>
 variable (`scripts/fdw_setup.sh`, re-run on every start). It runs `price_trades.sql` separately
 for each chain every `INTERVAL` seconds (default 60,
 `MAX_AGE` default `1 hour`). A failed chain is logged without blocking the others.
-`docker-compose.yaml` wires the database, the eight sinks and the pricer for a local run: run
+`docker-compose.yaml` wires the database, the ten sinks and the pricer for a local run: run
 `make pack-all` first, which writes the packages to `target/spkg/` where the compose file mounts
 them (`docker compose --profile sinks up`).
 
@@ -558,7 +558,7 @@ Endpoints are resolved from the manifest `network` field; override with
 ## Development
 
 ```bash
-make test    # unit tests (decoding fixtures from contracts/test/assets/calldata.txt)
+make test    # unit tests (decoding fixtures from contracts/test/assets/calldata/)
 make lint    # fmt + clippy
 make build   # wasm
 make test-pricing  # disposable two-chain PostgreSQL/FDW integration test
