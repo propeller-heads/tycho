@@ -273,7 +273,7 @@ jobs:
       POLYGON_RPC_URL: ${{ secrets.POLYGON_RPC_URL_ARCHIVE }}
       ROBINHOOD_RPC_URL: ${{ secrets.ROBINHOOD_RPC_URL_ARCHIVE }}
       ELYSIUM_RPC_URL: ${{ secrets.ELYSIUM_RPC_URL_ARCHIVE }}
-      SUBSTREAMS_API_TOKEN: ${{ secrets.SUBSTREAMS_API_TOKEN }}
+      SUBSTREAMS_API_KEY: ${{ secrets.SUBSTREAMS_API_KEY }}
       AUTH_API_KEY: ${{ secrets.AUTH_API_KEY }}
     strategy:
       fail-fast: false
