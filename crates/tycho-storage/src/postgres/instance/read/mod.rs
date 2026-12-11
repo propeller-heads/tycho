@@ -5,6 +5,9 @@ mod token;
 mod version;
 
 #[cfg(test)]
+pub(super) use token::tests as token_tests;
+
+#[cfg(test)]
 mod testing {
     use chrono::{Duration, NaiveDateTime, Utc};
 

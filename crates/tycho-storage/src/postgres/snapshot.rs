@@ -10,22 +10,18 @@
 //! by an id list: Postgres caps bind parameters at 65,535 and a chain can hold more components
 //! than that.
 //!
-//! While the old gateway is off, only [`snapshot_transaction`] is compiled.
+//! While the old gateway is off, only [`snapshot_transaction`] and the session settings of a
+//! snapshot read ([`bound_snapshot_reads`], [`force_custom_plans`]) are compiled.
 
 #[cfg(old_gateway)]
 use std::collections::HashMap;
 
 #[cfg(old_gateway)]
 use chrono::NaiveDateTime;
+use diesel::sql_types::Text;
 #[cfg(old_gateway)]
-use diesel::{
-    pg::Pg,
-    sql_types::{BigInt, Text},
-    BoolExpressionMethods, ExpressionMethods, QueryDsl,
-};
-#[cfg(old_gateway)]
-use diesel_async::RunQueryDsl;
-use diesel_async::{pg::TransactionBuilder, AsyncPgConnection};
+use diesel::{pg::Pg, sql_types::BigInt, BoolExpressionMethods, ExpressionMethods, QueryDsl};
+use diesel_async::{pg::TransactionBuilder, AsyncPgConnection, RunQueryDsl};
 #[cfg(old_gateway)]
 use tycho_common::{
     models::{
@@ -39,8 +35,9 @@ use tycho_common::{
     Bytes,
 };
 
+use super::PostgresError;
 #[cfg(old_gateway)]
-use super::{schema, PostgresError, PostgresGateway, MAX_TS};
+use super::{schema, PostgresGateway, MAX_TS};
 
 /// A read-only `REPEATABLE READ` transaction, so every read in it sees the same database snapshot.
 #[cfg_attr(
@@ -55,21 +52,19 @@ pub fn snapshot_transaction(
         .repeatable_read()
 }
 
-#[cfg(old_gateway)]
 /// Longest one snapshot read may run before Postgres cancels it.
 const SNAPSHOT_STATEMENT_TIMEOUT: &str = "10min";
 
-#[cfg(old_gateway)]
 /// How often Postgres checks that the client is still connected while a snapshot read runs. A read
 /// that builds a hash or sorts writes nothing to the socket, so without this check it keeps running
 /// after the client is gone.
 const SNAPSHOT_CONNECTION_CHECK_INTERVAL: &str = "10s";
 
-#[cfg(old_gateway)]
 /// Bounds every later read of the current transaction: a statement is cancelled after
 /// [`SNAPSHOT_STATEMENT_TIMEOUT`], and stops within [`SNAPSHOT_CONNECTION_CHECK_INTERVAL`] of the
 /// client disconnecting. The settings end with the transaction, so the pooled connection keeps its
 /// own.
+#[cfg_attr(not(test), expect(dead_code, reason = "no read cache calls it until cut-over"))]
 pub async fn bound_snapshot_reads(conn: &mut AsyncPgConnection) -> Result<(), PostgresError> {
     for (name, value) in [
         ("statement_timeout", SNAPSHOT_STATEMENT_TIMEOUT),
@@ -82,6 +77,17 @@ pub async fn bound_snapshot_reads(conn: &mut AsyncPgConnection) -> Result<(), Po
             .await
             .map_err(PostgresError::from)?;
     }
+    Ok(())
+}
+
+/// Plans every later statement of the current transaction with its bound values, so Postgres plans
+/// and locks only the instance leaves the values name. The setting ends with the transaction.
+#[cfg_attr(not(test), expect(dead_code, reason = "no read cache calls it until cut-over"))]
+pub async fn force_custom_plans(conn: &mut AsyncPgConnection) -> Result<(), PostgresError> {
+    diesel::sql_query("SELECT set_config('plan_cache_mode', 'force_custom_plan', true)")
+        .execute(conn)
+        .await
+        .map_err(PostgresError::from)?;
     Ok(())
 }
 
@@ -1068,6 +1074,56 @@ mod test_serial_db {
             );
         })
         .await;
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use diesel::{sql_query, sql_types::Text, QueryableByName};
+    use diesel_async::{
+        scoped_futures::ScopedFutureExt, AsyncConnection, AsyncPgConnection, RunQueryDsl,
+    };
+
+    use super::*;
+    use crate::postgres::testing::run_against_db;
+
+    #[derive(QueryableByName)]
+    struct PlanCacheMode {
+        #[diesel(sql_type = Text)]
+        plan_cache_mode: String,
+    }
+
+    async fn plan_cache_mode(conn: &mut AsyncPgConnection) -> Result<String, PostgresError> {
+        Ok(sql_query("SHOW plan_cache_mode")
+            .get_result::<PlanCacheMode>(conn)
+            .await
+            .map_err(PostgresError::from)?
+            .plan_cache_mode)
+    }
+
+    #[tokio::test]
+    async fn test_force_custom_plans_ends_with_the_transaction() {
+        let db_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set for DB tests");
+        let mut conn = AsyncPgConnection::establish(&db_url)
+            .await
+            .unwrap();
+
+        let inside = snapshot_transaction(&mut conn)
+            .run(|conn| {
+                async move {
+                    force_custom_plans(conn).await?;
+                    plan_cache_mode(conn).await
+                }
+                .scope_boxed()
+            })
+            .await
+            .unwrap();
+        let after = plan_cache_mode(&mut conn)
+            .await
+            .unwrap();
+
+        assert_eq!(inside, "force_custom_plan");
+        assert_eq!(after, "auto");
     }
 
     #[tokio::test]
