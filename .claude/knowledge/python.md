@@ -78,6 +78,10 @@ Pydantic v1 models mirroring the Rust types in `tycho-common/src/dto.rs`. Two ca
   `ContractStateResponse`, `TokensResponse`, etc.
 - **Streaming types**: `FeedMessage`, `BlockChanges`, `StateSyncMessage`, `SynchronizerState`
 
+Admin pause fields: `BlockChanges.paused_components` / `unpaused_components` and
+`ProtocolComponentsResponse.paused_component_ids` mirror the Rust fields and default to empty.
+The admin pause endpoints have no Python models, since the client does not call them.
+
 Custom `HexBytes` subclass adds pydantic v1 validators (`__get_validators__`, `__modify_schema__`).
 
 ## DTO Sync with Rust

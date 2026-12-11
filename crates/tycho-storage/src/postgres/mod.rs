@@ -916,6 +916,7 @@ pub mod testing {
             // be better to find the correct order tough.
             "transaction_cleanup_progress",
             "extraction_state",
+            "component_pause",
             "block",
             "contract_storage",
             "contract_code",

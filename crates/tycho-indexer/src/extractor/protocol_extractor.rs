@@ -2974,8 +2974,7 @@ mod test {
     };
     use float_eq::assert_float_eq;
     use futures03::FutureExt;
-    use mockall::mock;
-    use tycho_common::{models::blockchain::TxWithChanges, traits::TokenOwnerFinding};
+    use tycho_common::{models::blockchain::TxWithChanges, traits::MockTokenPreProcessor};
     use tycho_storage::postgres::cache::CommittedBlock;
 
     use super::*;
@@ -2984,20 +2983,6 @@ mod test {
         pb::sf::substreams::v1::BlockRef,
         testing::{fixtures as pb_fixtures, mock_node::node, MockGateway},
     };
-
-    mock! {
-        pub TokenPreProcessor {}
-
-        #[async_trait::async_trait]
-        impl TokenPreProcessor for TokenPreProcessor {
-            async fn get_tokens(
-                &self,
-                addresses: Vec<Bytes>,
-                token_finder: Arc<dyn TokenOwnerFinding>,
-                block: BlockTag,
-            ) -> Vec<Token>;
-        }
-    }
 
     const EXTRACTOR_NAME: &str = "TestExtractor";
     const TEST_PROTOCOL: &str = "TestProtocol";
@@ -7427,14 +7412,13 @@ mod test {
 #[cfg(test)]
 mod test_serial_db {
     use diesel_async::{pooled_connection::deadpool::Pool, AsyncPgConnection};
-    use mockall::mock;
     use tycho_common::{
         models::{
             blockchain::TxWithChanges, protocol::QualityRange, ContractId, FinancialType,
             ImplementationType,
         },
         storage::BlockOrTimestamp,
-        traits::TokenOwnerFinding,
+        traits::MockTokenPreProcessor,
     };
     use tycho_storage::postgres::{builder::GatewayBuilder, db_fixtures, testing::run_against_db};
 
@@ -7444,20 +7428,6 @@ mod test_serial_db {
         pb::sf::substreams::v1::BlockRef,
         testing::fixtures as pb_fixtures,
     };
-
-    mock! {
-        pub TokenPreProcessor {}
-
-        #[async_trait::async_trait]
-        impl TokenPreProcessor for TokenPreProcessor {
-            async fn get_tokens(
-                &self,
-                addresses: Vec<Bytes>,
-                token_finder: Arc<dyn TokenOwnerFinding>,
-                block: BlockTag,
-            ) -> Vec<Token>;
-        }
-    }
 
     const WETH_ADDRESS: &str = "C02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2";
     const USDC_ADDRESS: &str = "A0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48";

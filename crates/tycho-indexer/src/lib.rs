@@ -14,6 +14,8 @@ pub mod services;
 pub mod substreams;
 
 #[cfg(test)]
+mod admin_pause_tests;
+#[cfg(test)]
 mod testing;
 
 #[cfg(test)]

@@ -176,6 +176,7 @@ pub trait TokenOwnerFinding: Send + Sync + Debug {
 
 /// Trait for retrieving additional information about tokens, such as the number of decimals
 /// and the token symbol, to help construct `CurrencyToken` objects.
+#[cfg_attr(feature = "test-utils", mockall::automock)]
 #[async_trait]
 pub trait TokenPreProcessor: Send + Sync {
     /// Given a list of token addresses, this function retrieves additional metadata for each token.
