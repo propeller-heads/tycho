@@ -50,6 +50,9 @@ pub enum Executor {
     /// match.
     Hanji,
     TychoSubsidizing,
+    /// The caller names the pair, the tokens and the fee; the executor checks the pair is the
+    /// factory's CREATE2 address for them.
+    DodoAmmV2,
 }
 
 /// Return value of [Executor::get_transfer_data]
@@ -70,7 +73,7 @@ pub struct CallbackTransferData {
 
 impl Executor {
     /// Array containing all [Executor]s.
-    pub const VARIANTS: [Executor; 14] = [
+    pub const VARIANTS: [Executor; 15] = [
         Executor::Curve,
         Executor::ERC4626,
         Executor::FluidV1,
@@ -85,6 +88,7 @@ impl Executor {
         Executor::PropAMM,
         Executor::Hanji,
         Executor::TychoSubsidizing,
+        Executor::DodoAmmV2,
     ];
 
     /// <https://github.com/propeller-heads/tycho-indexer/blob/d0a5db4ab55baf9ff87fb54cdfb59e015866b409/crates/tycho-execution/contracts/interfaces/IExecutor.sol#L41>
@@ -384,6 +388,21 @@ impl Executor {
             Self::TychoSubsidizing => {
                 subsidizing_inner(params, swap_index)?.get_transfer_data(params, _state, swap_index)
             }
+            // https://github.com/propeller-heads/tycho/blob/main/crates/tycho-execution/contracts/src/executors/DodoAmmV2Executor.sol
+            // Pure, like UniswapV2Executor's: the pair is checked in swap(), after the transfer.
+            Self::DodoAmmV2 => Ok(TransferData {
+                transfer_type: TransferType::Transfer,
+                receiver: dodo_amm_v2_pair(params, swap_index)?,
+                token_in: params.request(
+                    ParamKey::ProtocolData { swap_index, start: 20, end: 40 },
+                    Address::POSSIBLY_ERC20_AND_NATIVE,
+                )?,
+                token_out: params.request(
+                    ParamKey::ProtocolData { swap_index, start: 40, end: 60 },
+                    Address::POSSIBLY_ERC20_AND_NATIVE,
+                )?,
+                output_to_router: false,
+            }),
         }
     }
 
@@ -720,6 +739,19 @@ impl Executor {
                 state.tdelete("currently_swapping_executor");
                 Ok(())
             }
+            // https://github.com/propeller-heads/tycho/blob/main/crates/tycho-execution/contracts/src/executors/DodoAmmV2Executor.sol
+            Self::DodoAmmV2 => {
+                let pair = dodo_amm_v2_pair(params, swap_index)?;
+                // A pair passes only if it is CREATE2(factory, keccak(token0, token1, feeBps),
+                // initCodeHash): code the factory deployed, which no sender controls. Anyone may
+                // create a pair, but its code is the factory's.
+                if pair.is_sender_controlled() {
+                    return Err(Error::revert("DodoAmmV2Executor__InvalidTarget"));
+                }
+                Err(Error::Ignore {
+                    reason: "dodo amm v2 pair not sender controlled. not low hanging fruit. would require simulating real pair".into(),
+                })
+            }
         }
     }
 
@@ -776,6 +808,9 @@ impl Executor {
             Self::TychoSubsidizing => Err(Error::warning(
                 "TychoSubsidizing points the callback slot at its inner executor",
             )),
+            Self::DodoAmmV2 => {
+                Err(Error::warning("DodoAmmV2.get_callback_transfer_data is not modeled"))
+            }
         }
     }
 
@@ -812,6 +847,7 @@ impl Executor {
             Self::TychoSubsidizing => Err(Error::warning(
                 "TychoSubsidizing points the callback slot at its inner executor",
             )),
+            Self::DodoAmmV2 => Err(Error::warning("DodoAmmV2 doesn't use callbacks")),
         }
     }
 
@@ -885,6 +921,8 @@ impl Executor {
             // https://github.com/propeller-heads/tycho/blob/main/crates/tycho-execution/contracts/src/executors/TychoSubsidizingExecutor.sol
             Self::TychoSubsidizing => subsidizing_inner(params, swap_index)?
                 .funds_expected_address(params, _state, swap_index)?,
+            // https://github.com/propeller-heads/tycho/blob/main/crates/tycho-execution/contracts/src/executors/DodoAmmV2Executor.sol
+            Self::DodoAmmV2 => dodo_amm_v2_pair(params, swap_index)?,
         })
     }
 }
@@ -916,6 +954,19 @@ fn hanji_market(params: &Params, swap_index: u8) -> Result<(Address, Address, Ad
         Address::POSSIBLY_ERC20_AND_NATIVE,
     )?;
     Ok((orderbook, token_in, token_out))
+}
+
+/// A pair the DODO AMM V2 factory created, which the caller may name but whose code it does not
+/// control.
+const DODO_AMM_V2_FACTORY_PAIR: Address = Address::Named("dodo-amm-v2-factory-pair");
+
+/// The pair the caller names in a [Executor::DodoAmmV2] swap's data: an address it controls, or a
+/// pair the factory created.
+fn dodo_amm_v2_pair(params: &Params, swap_index: u8) -> Result<Address, Error> {
+    Ok(params.request(
+        ParamKey::ProtocolData { swap_index, start: 0, end: 20 },
+        [Address::Sender, Address::SenderControlled, DODO_AMM_V2_FACTORY_PAIR],
+    )?)
 }
 
 /// The inner executor the caller names in a [Executor::TychoSubsidizing] swap's data. The
@@ -1032,6 +1083,79 @@ mod tests {
         let state = swap(params, 1000).unwrap();
 
         assert!(state.eth_balances().is_empty());
+    }
+
+    /// The params of one DODO AMM V2 swap on `pair` from `token_in` to `token_out`. The swap
+    /// data's trailing feeBps is left out: the model reads no fee.
+    fn dodo_amm_v2_params(pair: Address, token_in: Address, token_out: Address) -> ParamsInner {
+        let mut params = ParamsInner::default();
+        params.insert(ParamKey::ProtocolData { swap_index: 0, start: 0, end: 20 }, pair.into());
+        params
+            .insert(ParamKey::ProtocolData { swap_index: 0, start: 20, end: 40 }, token_in.into());
+        params
+            .insert(ParamKey::ProtocolData { swap_index: 0, start: 40, end: 60 }, token_out.into());
+        params
+    }
+
+    fn dodo_amm_v2_swap(pair: Address) -> Result<State, Error> {
+        let params = dodo_amm_v2_params(pair, Address::WETH, Address::SenderControlled);
+        let mut state = State::default();
+        Executor::DodoAmmV2.swap(
+            &Params::from(params),
+            &mut state,
+            &mut Vault::default(),
+            &mut NopLog,
+            1000,
+            Address::Router,
+            0,
+        )?;
+        Ok(state)
+    }
+
+    /// The router transfers the input to the named pair, whichever it is: the pair check runs in
+    /// swap(), not here.
+    #[test]
+    fn test_dodo_amm_v2_transfer_data() {
+        for pair in [Address::SenderControlled, DODO_AMM_V2_FACTORY_PAIR] {
+            let params = dodo_amm_v2_params(pair, Address::WETH, Address::SenderControlled);
+            let params = Params::from(params);
+
+            let data = Executor::DodoAmmV2
+                .get_transfer_data(&params, &mut State::default(), 0)
+                .unwrap();
+            let funds_at = Executor::DodoAmmV2
+                .funds_expected_address(&params, &mut State::default(), 0)
+                .unwrap();
+
+            assert_eq!(data.transfer_type, TransferType::Transfer);
+            assert_eq!(data.receiver, pair);
+            assert_eq!((data.token_in, data.token_out), (Address::WETH, Address::SenderControlled));
+            assert!(!data.output_to_router);
+            assert_eq!(funds_at, pair);
+        }
+    }
+
+    /// A pair the sender controls is not the factory's CREATE2 address, so swap() reverts.
+    #[test]
+    fn test_dodo_amm_v2_sender_controlled_pair_reverts() {
+        for pair in [Address::Sender, Address::SenderControlled] {
+            let result = dodo_amm_v2_swap(pair);
+
+            assert!(
+                matches!(
+                    &result,
+                    Err(Error::Revert { reason }) if reason == "DodoAmmV2Executor__InvalidTarget"
+                ),
+                "{pair:?}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_dodo_amm_v2_factory_pair_not_modeled() {
+        let result = dodo_amm_v2_swap(DODO_AMM_V2_FACTORY_PAIR);
+
+        assert!(matches!(result, Err(Error::Ignore { .. })), "{result:?}");
     }
 
     #[test]

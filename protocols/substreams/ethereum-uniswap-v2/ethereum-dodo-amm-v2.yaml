@@ -1,0 +1,52 @@
+specVersion: v0.1.0
+package:
+  name: "ethereum_dodo_amm_v2"
+  version: v0.4.0
+  url: "https://github.com/propeller-heads/tycho/tree/main/protocols/substreams/ethereum-uniswap-v2"
+
+network: mainnet
+
+protobuf:
+  files:
+    - tycho/evm/v1/common.proto
+    - uniswap.proto
+  importPaths:
+    - ./proto/v1
+    - ../../../proto/
+
+binaries:
+  default:
+    type: wasm/rust-v1
+    file: ../target/wasm32-unknown-unknown/release/ethereum_uniswap_v2.wasm
+
+modules:
+  - name: map_pools_created
+    kind: map
+    initialBlock: 22499484 # First PairCreated of the DODO AMM V2 factory (deployed at 22229868)
+    inputs:
+      - params: string
+      - source: sf.ethereum.type.v2.Block
+    output:
+      type: proto:tycho.evm.v1.BlockChanges
+
+  - name: store_pools
+    kind: store
+    initialBlock: 22499484
+    updatePolicy: set_if_not_exists
+    valueType: proto:tycho.evm.uniswap.v2.Pool
+    inputs:
+      - map: map_pools_created
+
+  - name: map_pool_events
+    kind: map
+    initialBlock: 22499484
+    inputs:
+      - source: sf.ethereum.type.v2.Block
+      - map: map_pools_created
+      - store: store_pools
+    output:
+      type: proto:tycho.evm.v1.BlockChanges
+
+params:
+  # DODO AMM V2 emits its own PairCreated, with the pair's fee (feeRate, in bps).
+  map_pools_created: factory_address=7386F6F2375a38FBD1F4dA1d3eb39cd8dD8d1b40&protocol_type_name=dodo_amm_v2_pool&pair_created_kind=dodo

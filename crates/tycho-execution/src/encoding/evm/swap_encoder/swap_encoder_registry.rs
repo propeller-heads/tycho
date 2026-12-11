@@ -22,7 +22,7 @@ use crate::encoding::{
             baibai::BaibaiSwapEncoder, baibai_fallback::BaibaiFallbackSwapEncoder,
             balancer_v2::BalancerV2SwapEncoder, balancer_v3::BalancerV3SwapEncoder,
             bebop::BebopSwapEncoder, bebop_fallback::BebopFallbackSwapEncoder,
-            bopamm::BopAMMSwapEncoder, curve::CurveSwapEncoder,
+            bopamm::BopAMMSwapEncoder, curve::CurveSwapEncoder, dodo_amm_v2::DodoAmmV2SwapEncoder,
             dollarstore::DollarStoreSwapEncoder, ekubo::EkuboSwapEncoder,
             ekubo_v3::EkuboV3SwapEncoder, elfomofi::ElfomofiSwapEncoder,
             elfomofi_fallback::ElfomofiFallbackSwapEncoder, erc_4626::ERC4626SwapEncoder,
@@ -217,6 +217,10 @@ impl SwapEncoderRegistry {
             }
             "ring_swap_v2" => {
                 Box::new(RingSwapV2SwapEncoder::new(executor_address, self.chain, config)?)
+            }
+            // Not a UNISWAP_V2_FORKS member: its swap data carries the pair's fee.
+            "dodo_amm_v2" => {
+                Box::new(DodoAmmV2SwapEncoder::new(executor_address, self.chain, config)?)
             }
             // AERO basic pools take Aerodrome V1 calldata; only their executor differs.
             "aerodrome_v1" | "aero_basic" => {

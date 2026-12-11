@@ -1,0 +1,64 @@
+harness: strict
+substreams_yaml_path: ./bsc-dodo-amm-v2.yaml
+protocol_system: "dodo_amm_v2"
+protocol_type_names:
+  - "dodo_amm_v2_pool"
+module_name: "map_pool_events"
+# The pair contract holds its own reserves, so its balance is the pair's own `balanceOf`.
+balance_lens: ComponentIdBalances
+# The pair's `_update` reverts with `UniswapV2: OVERFLOW` once a token balance exceeds uint112,
+# so the simulated limit is the room left below it, and one unit more is refused. This holds at
+# every feeRate below 10000; at 10000 the pair keeps the whole input, and the limit is zero.
+limits:
+  kind: hard
+# The range runner starts every module at the test's start_block, so each test starts at the
+# creation block of its first component: DODO AMM V2 pairs trade rarely, which makes the tests
+# short and several.
+tests:
+  # USDT / ELON 0xa797e471 (feeRate 30), created at 60331810 and traded 13 times USDT -> ELON and
+  # 7 times ELON -> USDT in 19 blocks. In range, every output of both tokens is one Transfer from
+  # the pair of the Swap's amount. (DRW, the first fee-30 pair, burns 10% of its transfers out of
+  # the pair in that period, so it is not used.)
+  - name: test_usdt_elon_fee30
+    start_block: 60331810
+    stop_block: 60381810
+    expected_components:
+      - id: "0x15ba2aefc29ab16e61de97ff58a5eb175d450f41"
+        tokens:
+          - "0x55d398326f99059ff775485246999027b3197955"
+          - "0xa797e4718e2a9cd9ce9c847266ad09d942a1ed0e"
+        static_attributes:
+          fee: "0x1e"
+        creation_tx: "0x321213df930723ce5860570d425c38473972bb68427acff07a297661fde37be5"
+  # USDT / Q at feeRate 1000 and USDT / SOMI at 500, created at 59752828 and 59768078; the
+  # fee-1000 pair trades Q -> USDT only, the fee-500 pair both ways.
+  - name: test_usdt_q_somi
+    start_block: 59752828
+    stop_block: 59802828
+    expected_components:
+      - id: "0x1789b27a52bc85d9c6746f307c9dea6225b71709"
+        tokens:
+          - "0x55d398326f99059ff775485246999027b3197955"
+          - "0xc07e1300dc138601fa6b0b59f8d0fa477e690589"
+        static_attributes:
+          fee: "0x03e8"
+        creation_tx: "0x232a7f4aa4a948cda2b9ed41f51d259c84dfba067102691ab2d9b7dbdd453918"
+      - id: "0x3cce7f9b3e556d117e3122a47c4581c5a834f56d"
+        tokens:
+          - "0x55d398326f99059ff775485246999027b3197955"
+          - "0xa9616e5e23ec1582c2828b025becf3ef610e266f"
+        static_attributes:
+          fee: "0x01f4"
+        creation_tx: "0x601e9a01e018f1cbbcf0efc2aeb7cf247d916c1da4e3ad37e861f60e241c5054"
+  # BINA / NPW (feeRate 500), created at 63797267 and traded both ways in 78 blocks.
+  - name: test_bina_npw_fee500
+    start_block: 63797267
+    stop_block: 63847267
+    expected_components:
+      - id: "0x87726702af1abac2bb6e2a6c13000586fdba9ac7"
+        tokens:
+          - "0x0c5429e9dd1362bfb55c31c01b7f0f38f5f64444"
+          - "0xf160a74b5f38df9b9f33abf982d5ca0e33024444"
+        static_attributes:
+          fee: "0x01f4"
+        creation_tx: "0x46bcf419eb37a0a8b65199261f04fec34c25302df144efab4588aae49741c0e2"

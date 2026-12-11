@@ -38,6 +38,7 @@ RUN resolve_base() { \
             elysium-aero-cl) echo "evm-aero-cl" ;; \
             base-balancer-v3|arbitrum-balancer-v3|gnosis-balancer-v3) echo "ethereum-balancer-v3" ;; \
             arc-uniswap-v2) echo "ethereum-uniswap-v2" ;; \
+            base-dodo-amm-v2|ethereum-dodo-amm-v2|arbitrum-dodo-amm-v2|bsc-dodo-amm-v2|polygon-dodo-amm-v2) echo "ethereum-uniswap-v2" ;; \
             arc-uniswap-v3) echo "ethereum-uniswap-v3-logs-only" ;; \
             arc-uniswap-v4-no-hooks) echo "ethereum-uniswap-v4" ;; \
             bsc-ring-swap-v2) echo "ethereum-ring-swap-v2" ;; \
@@ -92,6 +93,7 @@ RUN resolve_base() { \
             elysium-aero-cl) echo "evm-aero-cl" ;; \
             base-balancer-v3|arbitrum-balancer-v3|gnosis-balancer-v3) echo "ethereum-balancer-v3" ;; \
             arc-uniswap-v2) echo "ethereum-uniswap-v2" ;; \
+            base-dodo-amm-v2|ethereum-dodo-amm-v2|arbitrum-dodo-amm-v2|bsc-dodo-amm-v2|polygon-dodo-amm-v2) echo "ethereum-uniswap-v2" ;; \
             arc-uniswap-v3) echo "ethereum-uniswap-v3-logs-only" ;; \
             arc-uniswap-v4-no-hooks) echo "ethereum-uniswap-v4" ;; \
             bsc-ring-swap-v2) echo "ethereum-ring-swap-v2" ;; \

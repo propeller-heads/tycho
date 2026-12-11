@@ -78,8 +78,8 @@ pub struct DecoderContext {
     ///
     /// Stamped by [`TychoStreamDecoder`](crate::evm::decoder::TychoStreamDecoder) at registration,
     /// so it is `None` only for a context that never went through a decoder. Decoders whose
-    /// behaviour depends on the chain (currently the Uniswap V4 hook handler registry) reject the
-    /// snapshot when it is `None` rather than assume one.
+    /// behaviour depends on the chain reject the snapshot when it is `None` rather than assume
+    /// one.
     pub chain: Option<Chain>,
 }
 
