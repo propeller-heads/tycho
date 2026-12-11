@@ -167,7 +167,7 @@ impl MetricState {
         let Some(walkable) = self.walkable_side(fill.direction)? else {
             return Err(SimulationError::InvalidInput(NO_TRADABLE_SIDE.into(), None));
         };
-        let Some(NextBin { input, output }) = walkable.walk(&fill.amount_in)?.next_bin else {
+        let WalkEnd::InBin(NextBin { input, output }) = walkable.walk(&fill.amount_in)?.end else {
             return Err(SimulationError::InvalidInput(USED_UP_BY_FILL.into(), None));
         };
         let (decimals0, decimals1) = walkable.side.decimals;
@@ -243,14 +243,23 @@ struct DepthFill {
     output: BigUint,
     /// The input the walk took; the rest of the input it was given is unused.
     consumed_input: BigUint,
-    exhausted: bool,
-    /// The bin the next unit comes from, or `None` when the walk reached its output cap or the end
-    /// of the depth.
-    next_bin: Option<NextBin>,
+    end: WalkEnd,
+}
+
+/// Where a depth walk stopped.
+#[derive(Debug, PartialEq)]
+enum WalkEnd {
+    /// The input ran out inside this bin, which the next unit comes from.
+    InBin(NextBin),
+    /// The walk took all its input and no bin is left to price: it stopped at the output cap or
+    /// at the end of the depth, or it was given no input.
+    NoNextBin,
+    /// The output cap or the end of the depth came first; part of the input is unused.
+    Exhausted,
 }
 
 /// The bin a walk stopped inside: its whole input and output.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 struct NextBin {
     input: BigUint,
     output: BigUint,
@@ -386,7 +395,7 @@ impl ProtocolSim for MetricState {
             gas: BigUint::from(METRIC_SWAP_GAS),
             new_state: Box::new(new_state),
         };
-        if walk.exhausted {
+        if let WalkEnd::Exhausted = walk.end {
             return Err(SimulationError::InvalidInput(
                 format!(
                     "Metric pool depth exhausted. Input {amount_in} cannot be fully filled; \
@@ -473,8 +482,7 @@ fn depth_output_for_input(
         return Ok(DepthFill {
             output: BigUint::ZERO,
             consumed_input: BigUint::ZERO,
-            exhausted: !amount_in.is_zero(),
-            next_bin: None,
+            end: if amount_in.is_zero() { WalkEnd::NoNextBin } else { WalkEnd::Exhausted },
         });
     }
 
@@ -549,12 +557,12 @@ fn depth_output_for_input(
         break;
     }
 
-    Ok(DepthFill {
-        output,
-        consumed_input: amount_in - &remaining_input,
-        exhausted: !remaining_input.is_zero(),
-        next_bin,
-    })
+    let end = match next_bin {
+        Some(bin) => WalkEnd::InBin(bin),
+        None if remaining_input.is_zero() => WalkEnd::NoNextBin,
+        None => WalkEnd::Exhausted,
+    };
+    Ok(DepthFill { output, consumed_input: amount_in - &remaining_input, end })
 }
 
 #[cfg(test)]
@@ -951,8 +959,7 @@ mod tests {
 
         // Output limit follows the depth, not the aggregate inventory.
         assert_eq!(buy_limit, BigUint::from(1_500_000_000u64));
-        // Input limit is Metric's own accounting: the last bin's cumulativeInputVolume, not a
-        // top-of-book reconstruction (which would understate it by the price impact).
+        // Input limit is Metric's own accounting: the last bin's cumulativeInputVolume.
         assert_eq!(sell_limit, BigUint::from(508_474_576_271_186_440u128));
     }
 
@@ -1056,7 +1063,13 @@ mod tests {
 
         // Pro-rata within the bin: 1 WETH buys exactly 2950 USDC.
         assert_eq!(fill.output, BigUint::from(2_950_000_000u64));
-        assert!(!fill.exhausted);
+        assert_eq!(
+            fill.end,
+            WalkEnd::InBin(NextBin {
+                input: big("1016949152542372881"),
+                output: big("3000000000")
+            })
+        );
     }
 
     #[test]
@@ -1078,7 +1091,13 @@ mod tests {
             BigUint::from(3_000_000_000u64) /
             BigUint::from(3_055_000_000u64);
         assert_eq!(fill.output, expected);
-        assert!(!fill.exhausted);
+        assert_eq!(
+            fill.end,
+            WalkEnd::InBin(NextBin {
+                input: big("3055000000"),
+                output: big("1000000000000000000")
+            })
+        );
     }
 
     #[test]
@@ -1095,7 +1114,42 @@ mod tests {
         .unwrap();
 
         assert_eq!(fill.output, BigUint::from(3_000_000_000u64));
-        assert!(fill.exhausted);
+        assert_eq!(fill.end, WalkEnd::Exhausted);
+    }
+
+    #[test]
+    fn depth_output_for_input_that_ends_with_the_depth_has_no_next_bin() {
+        let bins = vec![depth_bin("3000000000", "1016949152542372881")];
+
+        let fill = depth_output_for_input(
+            &bins,
+            BookSide::Bids,
+            (18, 6),
+            &big("1016949152542372881"),
+            &BigUint::from(3_000_000_000u64),
+        )
+        .unwrap();
+
+        assert_eq!(fill.output, BigUint::from(3_000_000_000u64));
+        assert_eq!(fill.end, WalkEnd::NoNextBin);
+    }
+
+    #[test]
+    fn depth_output_for_input_with_no_output_cap_is_exhausted_unless_given_no_input() {
+        let bins = vec![depth_bin("3000000000", "1016949152542372881")];
+        let walk = |amount_in: u64| {
+            depth_output_for_input(
+                &bins,
+                BookSide::Bids,
+                (18, 6),
+                &BigUint::from(amount_in),
+                &BigUint::ZERO,
+            )
+            .unwrap()
+        };
+
+        assert_eq!(walk(1).end, WalkEnd::Exhausted);
+        assert_eq!(walk(0).end, WalkEnd::NoNextBin);
     }
 
     #[test]
@@ -1118,7 +1172,13 @@ mod tests {
 
         // 3000 + 3000 * 0.55/1.1 = 4500 USDC.
         assert_eq!(fill.output, BigUint::from(4_500_000_000u64));
-        assert!(!fill.exhausted);
+        assert_eq!(
+            fill.end,
+            WalkEnd::InBin(NextBin {
+                input: big("1100000000000000000"),
+                output: big("3000000000")
+            })
+        );
     }
 
     #[test]
@@ -1137,7 +1197,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(fill.output, BigUint::from(1_500_000_000u64));
-        assert!(fill.exhausted);
+        assert_eq!(fill.end, WalkEnd::Exhausted);
     }
 
     #[test]
