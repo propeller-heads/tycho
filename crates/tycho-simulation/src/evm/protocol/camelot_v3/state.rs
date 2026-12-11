@@ -513,6 +513,9 @@ impl CamelotV3State {
                 self.fee_config_otz =
                     FeeConfiguration::from_slot(value).map_err(|err| err.to_string())?
             }
+            attributes::ACTIVE_INCENTIVE => {
+                self.active_incentive = attributes::address_attr(key, value)?
+            }
             _ => {
                 if let Some(tick) = attributes::tick_of_key(key) {
                     self.ticks
@@ -550,7 +553,9 @@ impl CamelotV3State {
     }
 
     fn delete_attribute(&mut self, key: &str) -> Result<(), String> {
-        if let Some(tick) = attributes::tick_of_key(key) {
+        if key == attributes::ACTIVE_INCENTIVE {
+            self.active_incentive = [0u8; 20];
+        } else if let Some(tick) = attributes::tick_of_key(key) {
             self.ticks.remove_tick(tick?);
         } else if let Some(index) = attributes::timepoint_of_key(key) {
             self.timepoints.remove(index?);
@@ -1741,5 +1746,49 @@ mod tests {
             state.get_amount_out(whole_token(&token0), &token0, &token1),
             Err(SimulationError::RecoverableError(_))
         ));
+    }
+
+    #[test]
+    fn delta_transition_updates_and_clears_active_incentive() {
+        let fixture = fixture("0x299c");
+        let (token0, token1) = (token(&fixture.token0), token(&fixture.token1));
+        let mut state = state_at_swap_block(&fixture);
+        let incentive = [0x11u8; 20];
+
+        state
+            .delta_transition(
+                ProtocolStateDelta {
+                    component_id: fixture.pool.clone(),
+                    updated_attributes: HashMap::from([(
+                        attributes::ACTIVE_INCENTIVE.to_string(),
+                        Bytes::from(incentive),
+                    )]),
+                    deleted_attributes: HashSet::new(),
+                },
+                &HashMap::new(),
+                &Balances::default(),
+            )
+            .unwrap();
+        assert_eq!(state.active_incentive(), incentive);
+        assert!(matches!(
+            state.get_amount_out(whole_token(&token0), &token0, &token1),
+            Err(SimulationError::RecoverableError(_))
+        ));
+
+        state
+            .delta_transition(
+                ProtocolStateDelta {
+                    component_id: fixture.pool.clone(),
+                    updated_attributes: HashMap::new(),
+                    deleted_attributes: HashSet::from([attributes::ACTIVE_INCENTIVE.to_string()]),
+                },
+                &HashMap::new(),
+                &Balances::default(),
+            )
+            .unwrap();
+        assert_eq!(state.active_incentive(), [0u8; 20]);
+        assert!(state
+            .get_amount_out(whole_token(&token0), &token0, &token1)
+            .is_ok());
     }
 }

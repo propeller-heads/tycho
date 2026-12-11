@@ -61,6 +61,14 @@ pub(super) fn u160_attr(name: &str, bytes: &[u8]) -> Result<U256, String> {
     unsigned(name, bytes, 20)
 }
 
+/// A 20-byte EVM address, with any zero-padding bytes dropped.
+pub(super) fn address_attr(name: &str, bytes: &[u8]) -> Result<[u8; 20], String> {
+    let value = narrow(name, bytes, 20, 0)?;
+    let mut address = [0u8; 20];
+    address[20 - value.len()..].copy_from_slice(value);
+    Ok(address)
+}
+
 fn sign_bit(bytes: &[u8]) -> bool {
     bytes
         .first()
@@ -156,6 +164,14 @@ mod tests {
         assert_eq!(i24_attr("tick", &[0xfe, 0xaf, 0xc6]).unwrap(), -86_074);
         assert_eq!(i128_attr("ticks/1", &[0x01, 0x00]).unwrap(), 256);
         assert_eq!(u160_attr("sqrt_price_x96", &[0x01]).unwrap(), U256::from(1));
+        assert_eq!(address_attr("active_incentive", &[0xab; 20]).unwrap(), [0xab; 20]);
+        assert_eq!(address_attr("active_incentive", &[0x01]).unwrap(), {
+            let mut expected = [0u8; 20];
+            expected[19] = 0x01;
+            expected
+        });
+        assert!(address_attr("active_incentive", &[]).is_err());
+        assert!(address_attr("active_incentive", &[0x01; 21]).is_err());
     }
 
     #[test]

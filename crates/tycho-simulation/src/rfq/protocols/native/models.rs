@@ -21,45 +21,11 @@ fn deserialize_levels<'de, D>(deserializer: D) -> Result<Levels, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-<<<<<<< HEAD
-    let [quantity, price] = <[f64; 2]>::deserialize(deserializer)?;
-    if !quantity.is_finite() || quantity < 0.0 {
-        return Err(serde::de::Error::custom(
-            "price level quantity must be a non-negative finite number",
-        ));
-    }
-    // Native may use zero-quantity placeholders such as [0, 0]. They are discarded when books are
-    // grouped, so their price is irrelevant.
-    if quantity == 0.0 {
-        return Ok(NativePriceLevel { quantity, price });
-    }
-    if !price.is_finite() || price <= 0.0 {
-        return Err(serde::de::Error::custom("price level price must be a positive finite number"));
-    }
-
-    Ok(NativePriceLevel { quantity, price })
-}
-
-fn deserialize_levels<'de, D>(deserializer: D) -> Result<Vec<NativePriceLevel>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    #[derive(Deserialize)]
-    struct Level(#[serde(deserialize_with = "deserialize_level")] NativePriceLevel);
-
-    Vec::<Level>::deserialize(deserializer).map(|levels| {
-        levels
-            .into_iter()
-            .map(|level| level.0)
-            .collect()
-    })
-=======
     let levels = Vec::<[f64; 2]>::deserialize(deserializer)?
         .into_iter()
         .map(|[quantity, price]| PriceLevel { quantity, price })
         .collect();
     Levels::new(levels).map_err(serde::de::Error::custom)
->>>>>>> upstream/main
 }
 
 fn deserialize_non_negative_f64<'de, D>(deserializer: D) -> Result<f64, D::Error>
@@ -68,7 +34,7 @@ where
 {
     let value = f64::deserialize(deserializer)?;
     if !value.is_finite() || value < 0.0 {
-        return Err(serde::de::Error::custom("expected a non-negative finite number"));
+        return Err(serde::de::Error::custom("expected a non-negative finite number"))
     }
     Ok(value)
 }
@@ -130,14 +96,14 @@ impl NativePriceData {
             (true, true) => 0.0,
         };
         if !total_tvl.is_finite() {
-            return None;
+            return None
         }
         if let Some(quote_data) = quote_price_data {
             let price_of_quote_token = quote_data.get_mid_price(total_tvl, &self.quote_address)?;
             let converted_tvl = total_tvl * price_of_quote_token;
             return converted_tvl
                 .is_finite()
-                .then_some(converted_tvl);
+                .then_some(converted_tvl)
         }
         Some(total_tvl)
     }

@@ -80,7 +80,7 @@ impl SwapEncoder for LidoV4SwapEncoder {
             // wstETH's receive() stakes and wraps in one call.
             LidoV4Direction::SubmitAndWrap
         } else {
-            return Err(EncodingError::InvalidInput("Combination not allowed".to_string()));
+            return Err(EncodingError::InvalidInput("Combination not allowed".to_string()))
         };
 
         let args = (direction as u8).to_be_bytes();

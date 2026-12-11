@@ -464,14 +464,14 @@ impl ProtocolSim for CurveState {
                         "Variant mismatch: expected {}, got {}",
                         self.variant, state.variant
                     ))
-                    .into());
+                    .into())
                 }
                 if state.token_decimals != self.decimals {
                     return Err(SimulationError::FatalError(format!(
                         "Token decimals mismatch: expected {:?}, got {:?}",
                         self.decimals, state.token_decimals
                     ))
-                    .into());
+                    .into())
                 }
                 state
             }

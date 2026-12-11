@@ -59,7 +59,7 @@ impl NativeState {
         amount_kind: &str,
     ) -> Result<(), SimulationError> {
         if minimum == 0.0 {
-            return Ok(());
+            return Ok(())
         }
         // Native Relay reports minimums in atomic units, matching `amount`. Round up defensively
         // because the JSON number is deserialized into an f64 by the orderbook model.
@@ -71,7 +71,7 @@ impl NativeState {
         if amount < &minimum {
             return Err(SimulationError::RecoverableError(format!(
                 "Amount below minimum {amount_kind}. Amount: {amount}, min amount: {minimum}"
-            )));
+            )))
         }
         Ok(())
     }
@@ -135,30 +135,12 @@ impl ProtocolSim for NativeState {
     }
 
     fn spot_price(&self, base: &Token, quote: &Token) -> Result<f64, SimulationError> {
-<<<<<<< HEAD
-        let inverse = if base.address == self.base_token.address &&
-            quote.address == self.quote_token.address
-        {
-            false
-        } else if base.address == self.quote_token.address &&
-            quote.address == self.base_token.address
-        {
-            true
-        } else {
-            return Err(SimulationError::RecoverableError(format!(
-                "Invalid token addresses: {}, {}",
-                base.address, quote.address
-            )));
-        };
-
-=======
         let direction = SwapDirection::require(
             &self.base_token,
             &self.quote_token,
             &base.address,
             &quote.address,
         )?;
->>>>>>> upstream/main
         let best_bid = self
             .book
             .bids
@@ -186,7 +168,7 @@ impl ProtocolSim for NativeState {
         if !spot_price.is_finite() || spot_price <= 0.0 {
             return Err(SimulationError::RecoverableError(
                 "Native spot price is not positive and finite".to_string(),
-            ));
+            ))
         }
         Ok(spot_price)
     }

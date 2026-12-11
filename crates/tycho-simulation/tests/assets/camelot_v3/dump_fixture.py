@@ -214,7 +214,7 @@ def timepoints_read_by_the_fee(pool: Pool, index: int, time: int) -> list[tuple[
     # As in `getAverages`, the window start is searched for only when the oldest timepoint
     # reaches back that far. A younger ring averages from its oldest timepoint, already wanted.
     oldest_reaches_window = lte(pool.timepoint_header(oldest)[1], target, time)
-   if oldest_reaches_window and not lte(pool.timepoint_header(index)[1], target, time):
+    if oldest_reaches_window and not lte(pool.timepoint_header(index)[1], target, time):
         left = oldest
         right = index if index >= oldest else index + RING_SIZE
         while True:
@@ -320,13 +320,14 @@ def dump(rpc: Rpc, tx: str, pool_filter: str | None) -> dict:
     ticks = tick_infos(pre, wanted)
     # Without a position at or beyond the fetched rows, a zero-net tick marks the boundary,
     # so that a quote stops with an error there instead of walking into unknown ticks.
-    lowest = max(first_row - TICK_ROW_MARGIN, MIN_TICK >> 8) * 256
-    highest = (min(last_row + TICK_ROW_MARGIN, MAX_TICK >> 8) + 1) * 256 - 1
     stand_in_ticks = []
-    if not any(tick <= lowest for tick, _, _ in ticks):
-        stand_in_ticks.append((lowest, "0", "0"))
-    if not any(tick >= highest for tick, _, _ in ticks):
-        stand_in_ticks.append((highest, "0", "0"))
+    if not ticks_complete:
+        lowest = max(first_row - TICK_ROW_MARGIN, MIN_TICK >> 8) * 256
+        highest = (min(last_row + TICK_ROW_MARGIN, MAX_TICK >> 8) + 1) * 256 - 1
+        if not any(tick <= lowest for tick, _, _ in ticks):
+            stand_in_ticks.append((lowest, "0", "0"))
+        if not any(tick >= highest for tick, _, _ in ticks):
+            stand_in_ticks.append((highest, "0", "0"))
 
     state_after = post.global_state()
     liquidity_post, volume_after = post.liquidity()
@@ -365,7 +366,8 @@ def dump(rpc: Rpc, tx: str, pool_filter: str | None) -> dict:
             "fee_config_zto": pre.fee_config(FEE_CONFIG_ZTO_SLOT),
             "fee_config_otz": pre.fee_config(FEE_CONFIG_OTZ_SLOT),
             "ticks": ticks,
-            "stand_in_ticks": ticks_complete,
+            "ticks_complete": ticks_complete,
+            "stand_in_ticks": stand_in_ticks,
             "timepoints": timepoints_read_by_the_fee(
                 pre, state_before["timepoint_index"], timestamp
             ),

@@ -1,14 +1,21 @@
 pragma solidity ^0.8.26;
 
 import "../TychoRouterTestSetup.sol";
-import {Constants} from "../Constants.sol";
+import {ALICE} from "../Constants.sol";
+import {UniswapV3Deployment} from "../deployments/UniswapV3.sol";
+
+address constant ARBITRUM_WETH = 0x82aF49447D8a07e3bd95BD0d56f35241523fBab1;
+address constant ARBITRUM_USDC = 0xaf88d065e77c8cC2239327C5EDb3A432268e5831;
 
 /// @dev Camelot V3 (Algebra V1.9) pools on Arbitrum One are executed by the
 /// standard UniswapV3Executor: the pool exposes the same `swap` entry point
 /// and its `algebraSwapCallback` reaches the executor through the router's
 /// selector-agnostic fallback. The calldata comes from the Rust encoder test
 /// of the same name.
-contract TychoRouterForCamelotV3ArbitrumTest is TychoRouterTestSetup {
+contract TychoRouterForCamelotV3ArbitrumTest is
+    TychoRouterTestSetup,
+    UniswapV3Deployment
+{
     address constant CAMELOT_V3_WETH_USDC =
         0xB1026b8e7276e7AC75410F1fcbbe21796e8f7526;
     // AlgebraFactory.vaultAddress(): receives the community share of swap fees.

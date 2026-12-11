@@ -31,14 +31,6 @@ fn required<'a>(
 fn value_error(err: String) -> InvalidSnapshotError {
     InvalidSnapshotError::ValueError(err)
 }
-fn address_attr(name: &str, bytes: &[u8]) -> Result<[u8; 20], InvalidSnapshotError> {
-    if bytes.len() > 20 {
-        return Err(value_error(format!("{name} of {} bytes is not an address", bytes.len())));
-    }
-    let mut address = [0u8; 20];
-    address[20 - bytes.len()..].copy_from_slice(bytes);
-    Ok(address)
-}
 
 impl TryFromWithBlock<ComponentWithState, BlockHeader> for CamelotV3State {
     type Error = InvalidSnapshotError;
@@ -74,10 +66,11 @@ impl TryFromWithBlock<ComponentWithState, BlockHeader> for CamelotV3State {
         let fee_otz =
             attributes::u16_attr(attributes::FEE_OTZ, required(&snapshot, attributes::FEE_OTZ)?)
                 .map_err(value_error)?;
-        let active_incentive = address_attr(
+        let active_incentive = attributes::address_attr(
             attributes::ACTIVE_INCENTIVE,
             required(&snapshot, attributes::ACTIVE_INCENTIVE)?,
-        )?;
+        )
+        .map_err(value_error)?;
         let timepoint_index = attributes::u16_attr(
             attributes::TIMEPOINT_INDEX,
             required(&snapshot, attributes::TIMEPOINT_INDEX)?,
@@ -342,6 +335,7 @@ mod tests {
     #[case::volume_per_liquidity_in_block("volume_per_liquidity_in_block")]
     #[case::fee_config_zto("fee_config_zto")]
     #[case::fee_config_otz("fee_config_otz")]
+    #[case::active_incentive("active_incentive")]
     #[case::last_timepoint("timepoints/48648")]
     #[case::timepoint_before_last("timepoints/48647")]
     #[tokio::test]

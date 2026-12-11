@@ -64,33 +64,12 @@ impl NativeClient {
         chain: NativeSupportedChain,
         api_key: String,
         quote_timeout: Duration,
-<<<<<<< HEAD
-    ) -> Result<Self, RFQError> {
-        NativeSupportedChain::try_from(chain).map_err(RFQError::InvalidInput)?;
-        if poll_time.is_zero() {
-            return Err(RFQError::InvalidInput(
-                "Native polling interval must be greater than zero".to_string(),
-            ));
-        }
-        Ok(Self {
-            chain,
-            endpoint: Self::DEFAULT_ENDPOINT.to_string(),
-            api_key,
-            tokens,
-            tvl,
-            quote_tokens,
-            poll_time,
-            quote_timeout,
-            component_layout: ComponentLayout::PerPair,
-        })
-=======
     ) -> Self {
         let endpoint = base_url
             .unwrap_or(NATIVE_API_URL)
             .trim_end_matches('/')
             .to_string();
         NativeClient { chain, endpoint, api_key, quote_timeout, http: Client::new() }
->>>>>>> upstream/main
     }
 
     /// The venue's aggregated orderbook: one entry per pair, side and orientation its makers
@@ -175,47 +154,8 @@ impl NativeClient {
                         );
                         last_error = Some(error);
 
-<<<<<<< HEAD
-            // Native's minimum_in_base is always denominated in entry.base_address. For a bid the
-            // taker sells base, so it is an input minimum; for an ask the taker receives base, so
-            // it is an output minimum. Mirroring swaps bid/ask and remaps that minimum into the
-            // canonical direction.
-            for entry in entries {
-                // A zero-only direct entry must not suppress usable mirrored liquidity for the
-                // same side. NativeState also filters zero quantities as a defensive measure for
-                // deserialized states that do not pass through this grouping path.
-                let levels: Vec<_> = entry
-                    .levels
-                    .into_iter()
-                    .filter(|level| level.quantity != 0.0)
-                    .collect();
-                if levels.is_empty() {
-                    continue;
-                }
-
-                let is_direct =
-                    entry.base_address == base_address && entry.quote_address == quote_address;
-                if is_direct {
-                    match entry.side {
-                        NativeOrderbookSide::Bid => {
-                            direct_bids.extend(levels, entry.minimum_in_base)
-                        }
-                        NativeOrderbookSide::Ask => {
-                            direct_asks.extend(levels, entry.minimum_in_base)
-                        }
-                    }
-                } else {
-                    let levels = NativePriceData::invert_price_levels(&levels);
-                    match entry.side {
-                        NativeOrderbookSide::Bid => {
-                            mirrored_asks.extend(levels, entry.minimum_in_base)
-                        }
-                        NativeOrderbookSide::Ask => {
-                            mirrored_bids.extend(levels, entry.minimum_in_base)
-=======
                         if attempt < MAX_QUOTE_ATTEMPTS {
                             tokio::time::sleep(delay).await;
->>>>>>> upstream/main
                         }
                     }
                 }
