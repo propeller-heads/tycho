@@ -122,6 +122,9 @@ pub enum SubscribeError {
     ControlChannelClosed,
     #[error("The extractor's control channel stayed full for {0:?}")]
     Timeout(std::time::Duration),
+    /// The supervisor waits for the leader to sync the extractor's history. tycho-client's
+    /// synchronizer retries a rejected subscription on the same WS connection, so a client that a
+    /// load balancer keeps on such a follower spends its retries here.
     #[error(
         "The extractor does not stream on this instance yet: the leader syncs its history. \
          Subscribe again later or on another instance."

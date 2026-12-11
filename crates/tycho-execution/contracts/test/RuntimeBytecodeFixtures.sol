@@ -92,6 +92,7 @@ abstract contract RuntimeBytecodeFixtures is CommonBase, StdCheats {
         _executor("DodoAmmV2Bsc", "bsc", "dodo_amm_v2");
         _executor("DodoAmmV2Ethereum", "ethereum", "dodo_amm_v2");
         _executor("DodoAmmV2Polygon", "polygon", "dodo_amm_v2");
+        _executor("DollarStore", "ethereum", "dollarstore");
         _executor("EkuboV3", "ethereum", "ekubo_v3");
         _executor("EkuboV3Robinhood", "robinhood", "ekubo_v3");
         _executor("Elfomofi", "base", "pamm:elfomofi");

@@ -11,6 +11,10 @@
         "0x2ebf1082215ab683deab4ee8ff50d42205db2059829b641717ab3f61f18d481a"
       ]
     },
+    "dollarstore": {
+      "contract": "DollarStoreExecutor",
+      "args": ["0x825e1e13D804816b8ccdA405F1a7B7915461dDc4"]
+    },
     "ekubo_v2": {
       "contract": "EkuboExecutor",
       "args": [
@@ -412,6 +416,12 @@
       "args": [
         "0x38886EDE1Fc92886F9a11C37a1f5e75474858eaa",
         "0x2ebf1082215ab683deab4ee8ff50d42205db2059829b641717ab3f61f18d481a"
+      ]
+    },
+    "ekubo_v3": {
+      "contract": "EkuboV3Executor",
+      "args": [
+        "0x550CFe1292d0D9c0d28f232b3F42Edb4439B1D09"
       ]
     },
     "fallback:rfq:metric": {

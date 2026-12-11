@@ -10,6 +10,7 @@ import {MetricFallbackRouter} from "../fallback/MetricFallbackRouter.sol";
 
 /// @title MetricFallbackExecutor
 /// @notice Runs one swap through `MetricFallbackRouter`.
+/// @dev Data: tokenIn (20) | tokenOut (20) | pool (20) | zeroForOne (1) | fallback.
 contract MetricFallbackExecutor is FallbackExecutor {
     // tokenIn (20) + tokenOut (20) + pool (20) + Metric data (1)
     uint256 private constant _FALLBACK_SWAP_START = 61;

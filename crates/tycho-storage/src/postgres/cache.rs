@@ -110,6 +110,8 @@ impl WriteOp {
         }
     }
 
+    /// Position of the op in a flushed transaction. Each op runs after the ops whose rows its
+    /// foreign keys reference.
     fn order_key(&self) -> usize {
         match self {
             WriteOp::UpsertBlock(_) => 0,
@@ -472,6 +474,8 @@ impl DBCacheWriteExecutor {
                 })
                 .await;
 
+            // A deadlock or serialization failure aborts the whole transaction. The next attempt
+            // runs it again from the start, with a fresh snapshot.
             match res {
                 Ok(_) => break,
                 Err(PostgresError(StorageError::Unexpected(ref e)))
@@ -1386,7 +1390,8 @@ impl ProtocolGateway for CachedGateway {
 #[async_trait]
 impl ComponentPauseGateway for CachedGateway {
     // Pause writes skip `DBCacheWriteExecutor` and use their own connection, because they are
-    // not block data.
+    // not block data. The writer epoch does not fence them, so a follower can serve the admin
+    // endpoints too.
     #[instrument(skip_all)]
     async fn pause_components(
         &self,

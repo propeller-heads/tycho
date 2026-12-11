@@ -40,6 +40,8 @@ address constant USDE_ADDR =
     address(0x4c9EDD5852cd905f086C759E8383e09bff1E68B3);
 address constant USDT_ADDR =
     address(0xdAC17F958D2ee523a2206206994597C13D831ec7);
+address constant USDS_ADDR =
+    address(0xdC035D45d973E3EC169d2276DDab16f1e407384F);
 address constant PEPE_ADDR =
     address(0x6982508145454Ce325dDbE47a25d4ec3d2311933);
 address constant STETH_ADDR =

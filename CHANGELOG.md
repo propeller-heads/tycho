@@ -1,3 +1,87 @@
+## [0.561.2](https://github.com/propeller-heads/tycho/compare/0.561.1...0.561.2) (2026-12-11)
+
+
+### Bug Fixes
+
+* **stream:** always apply the dynamic-fee filter to uniswap_v4 ([0422ae1](https://github.com/propeller-heads/tycho/commit/0422ae15766aa822f01530c5ec5c484e081a2a13))
+* **uniswap-v4:** add a filter for pools with a dynamic LP fee ([bcac3c9](https://github.com/propeller-heads/tycho/commit/bcac3c91065fa39b1f92838276cc1d08490eca25))
+
+## [0.561.1](https://github.com/propeller-heads/tycho/compare/0.561.0...0.561.1) (2026-12-10)
+
+
+### Bug Fixes
+
+* **client:** mark a stream stale once it stays delayed for too long ([1ef4cf0](https://github.com/propeller-heads/tycho/commit/1ef4cf09f7fbac3af123f75d94087fe8d0760fbf))
+
+## [0.561.0](https://github.com/propeller-heads/tycho/compare/0.560.0...0.561.0) (2026-12-10)
+
+
+### Features
+
+* **execution:** configure the Ekubo V3 executor for Arbitrum ([ed37791](https://github.com/propeller-heads/tycho/commit/ed37791caba6c4b773ac5a9ddc4538ee8fc7c3ec))
+* **execution:** register the Ekubo V3 executor on Arbitrum ([662d53b](https://github.com/propeller-heads/tycho/commit/662d53ba563ab4740eadf8020bfad0a897b05fa8))
+
+## [0.560.0](https://github.com/propeller-heads/tycho/compare/0.559.0...0.560.0) (2026-12-10)
+
+
+### Features
+
+* **rfq:** add Aqua0 JIT protocol integration ([b061600](https://github.com/propeller-heads/tycho/commit/b061600d2d6d6bec3dcc182f97e1926fb4361dbe)), closes [#1372](https://github.com/propeller-heads/tycho/issues/1372)
+* **rfq:** aqua0 user agent, revert decoder and round-5 review fixes ([4965409](https://github.com/propeller-heads/tycho/commit/49654093aa3d304176125b86abe6a1608b85b609))
+* **rfq:** port Aqua0 to the snapshot-feed framework ([8eb03a5](https://github.com/propeller-heads/tycho/commit/8eb03a521e942bfb0d71a181cb9f07eab801f19f))
+
+
+### Bug Fixes
+
+* **execution:** check Aqua0 swaps before reserving, keep user_data, add Arc ([b21e0ff](https://github.com/propeller-heads/tycho/commit/b21e0ff4acc87ade48d9e546ef14175345179d02))
+* **rfq:** Aqua0 /markets via SkipInvalidEntries, failed polls ignore empty markets ([8f72e71](https://github.com/propeller-heads/tycho/commit/8f72e713c942d39f3d5e01cfc422da7e17bc8fba))
+* **rfq:** Aqua0 fallback gas from the re-recorded fill ([7e0c9f6](https://github.com/propeller-heads/tycho/commit/7e0c9f6b3a8c6f6d7adcb64b89698611fcc476e7))
+* **rfq:** Aqua0 fallback gas from the replayed fill ([a98496e](https://github.com/propeller-heads/tycho/commit/a98496e8571581c0d84f7c3e8e5cda1dcc312797))
+* **rfq:** aqua0 pauses on a 503 with Retry-After and merges its error table tests ([25bb833](https://github.com/propeller-heads/tycho/commit/25bb8339d1864a2352f978972180c8c4173d9d6e))
+* **rfq:** aqua0 polls unordered, revert decoder checks the hook ([798b2f0](https://github.com/propeller-heads/tycho/commit/798b2f04286fd1b8e7201231e62fd6b9cc2e05d0))
+* **rfq:** aqua0 reads the current API shape and pins its checks ([2448e5b](https://github.com/propeller-heads/tycho/commit/2448e5b3a5a449ed957c901724b5365fddb3469f))
+* **rfq:** aqua0 shortfall limit uses the pre-quote price, quickstart skips its on-chain simulation ([e5ee9e2](https://github.com/propeller-heads/tycho/commit/e5ee9e223a65741dbf1ee33021670576a55e874a))
+* **rfq:** Aqua0 state refuses what the quote would, and the feed backs off ([900994f](https://github.com/propeller-heads/tycho/commit/900994f53ca0bf170dae73a56223661a1cb4c3b2))
+* **rfq:** read Aqua0's quotable flag and measured gas, satisfy clippy ([930ac55](https://github.com/propeller-heads/tycho/commit/930ac55456861f2a39f691527d5f3339569b4178))
+
+## [0.559.0](https://github.com/propeller-heads/tycho/compare/0.558.0...0.559.0) (2026-12-10)
+
+
+### Features
+
+* **dollarstore:** add DollarStore Ethereum integration ([fd5350c](https://github.com/propeller-heads/tycho/commit/fd5350c9dc8981d27503ebacaff3d1c6b5cbe15a))
+
+
+### Bug Fixes
+
+* **dollarstore:** measure swap gas as it runs inside a route ([43fe735](https://github.com/propeller-heads/tycho/commit/43fe73586033f1d03ae7702416b242803c059030))
+* **dollarstore:** queue-aware balances and wider paused condition ([35ade73](https://github.com/propeller-heads/tycho/commit/35ade73e0f685125aa3ff3bc12bca833745b2da4))
+
+
+### Performance Improvements
+
+* **dollarstore:** derive pairs and read feeds once, index relistings ([71e1a7f](https://github.com/propeller-heads/tycho/commit/71e1a7f5524eda586e9265a1f1d7d7906125ea8b))
+
+## [0.558.0](https://github.com/propeller-heads/tycho/compare/0.557.2...0.558.0) (2026-12-09)
+
+
+### Features
+
+* **ekubo-v3:** add an Arbitrum manifest ([b9914cf](https://github.com/propeller-heads/tycho/commit/b9914cf9ce5b1c2f293bdc3bfba7e8b774551907))
+* **indexer:** flag paused components in protocol_components responses ([edd831f](https://github.com/propeller-heads/tycho/commit/edd831fe51cd7d5d490cdb9d39e22388ea5a1381))
+
+
+### Bug Fixes
+
+* **indexer:** drop a cached answer that a concurrent cache clear missed ([26cb9d4](https://github.com/propeller-heads/tycho/commit/26cb9d451483eadf9345c55cdab8f93cc209cb78))
+
+## [0.557.2](https://github.com/propeller-heads/tycho/compare/0.557.1...0.557.2) (2026-12-09)
+
+
+### Bug Fixes
+
+* **deps:** bump AWS SDK crates for RUSTSEC-2026-0661 ([1648e26](https://github.com/propeller-heads/tycho/commit/1648e26b8c4f08e5c4e44ca62fbd613c1cbf24ae))
+
 ## [0.557.1](https://github.com/propeller-heads/tycho/compare/0.557.0...0.557.1) (2026-12-09)
 
 

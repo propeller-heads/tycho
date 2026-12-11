@@ -106,6 +106,10 @@ impl SubsidizedGroupSignature {
 impl SubsidizedGroup<'_> {
     /// Replaces the group's executor and protocol data with the subsidizing executor's. The
     /// subsidy pays the group's output token.
+    ///
+    /// The signature slot holds zeros, which the payer rejects as an invalid signature and skips
+    /// the subsidy. The caller signs the returned hash and writes the signature with
+    /// `EncodedSolution::write_subsidy_signature`.
     pub(crate) fn wrap(
         &self,
         executor_address: &mut Bytes,

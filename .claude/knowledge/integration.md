@@ -92,6 +92,30 @@ Why: Otherwise the execution comparison checks a model the simulator no longer u
 Spot: An integration_test yaml whose comment says the range predates a whitelist/permission the simulator now assumes.
 Applies: integration-test, substreams, rust
 
+### limit-kind-from-venue-contract
+A strict yaml's limit `kind` comes from the venue's contract, not from test results: `soft` only when the contract rejects no input by its amount, with the reason naming that code. A failing limit check is fixed in `get_limits` or `get_amount_out`, or declared `under_cap` with its evidence and the capacity it gives up, never by changing a kind or dropping a declaration. A `get_limits` that cannot report the largest input the venue accepts, such as one that inverts a bound on the output with a floor division, is `under_cap`. A PR that changes an existing kind says so in its description.
+Why: Agents write these yamls and a `soft` declaration passes with one line of text, so a kind chosen to pass hides the limit bug the check exists to find.
+Spot: A `kind` changed or removed in a PR that also fixes failing limit checks; `soft` with a reason that names no contract code; `under_cap` without evidence or the capacity it gives up.
+Applies: integration-test · look first at lines matching `limits|kind|soft|under_cap|hard`
+
+### package-limits-cover-every-pool
+The package-level `limits` default is the claim for every pool of the protocol, those no test lists included, and declares the kind that holds for all of them. A component's own `limits` is for a listed pool that differs, and the PR description says which kinds of pool differ from the default.
+Why: `full` and the cluster test check unlisted pools against the default, so a default fitted to the listed pools misjudges the rest.
+Spot: A package default that matches one listed component while others override it; component overrides with no note in the PR on which pools differ.
+Applies: integration-test · look first at lines matching `limits`
+
+### balance-lens-reads-protocol-accounting
+A `balance_lens` reads what the protocol accounts per component, never whatever matches the indexed number, and returns 0 only for a token the protocol by design does not account per component. An `indexed 0, but … reads X` failure first means checking whether the package emits that token's deltas. A component's `skip_balance_check` is only for a component no lens can read, with that reason, and a PR that adds one says so in its description.
+Why: A lens fitted to the indexed balances checks nothing, and a skip hides the balance drift the check exists to catch.
+Spot: A lens computing a balance from the values the package indexes; a lens returning 0 for a token the protocol accounts; a new component `skip_balance_check` in a PR that also had failing balance checks.
+Applies: integration-test, solidity · look first at lines matching `balance_lens|skip_balance_check|tvl_only`
+
+### execution-tolerance-documented-bound
+An `execution_tolerance` is the documented bound of a known artifact, named in the reason with the run that measured it, declared on the component that needs it rather than the package, and never widened to make a check pass.
+Why: Strict mode requires exact execution because a tolerance hides rounding and fee bugs, and a tolerance sized to the observed drift turns those bugs into passes.
+Spot: A tolerance raised in a PR that also fixes failing execution checks; a package-level tolerance for drift one component shows; a reason without the artifact or the measuring run.
+Applies: integration-test · look first at lines matching `execution_tolerance|bps|wei`
+
 ### integration-lands-as-one-change
 An integration is one change. Written by the implementation skill, it lands as one PR carrying every layer the integration needs (Substreams, adapter, execution) with its tests and wiring. An external contribution may arrive as several PRs; they are reviewed together as one change, and any merge-order coupling between them is stated in each PR's description.
 Why: The layers share contracts (the component id and the adapter's poolId, the protocol_system name, attribute names and formats) that only show when they are read together: a layer reviewed alone passes while the integration is broken across layers.

@@ -436,6 +436,10 @@ where
     ///
     /// Fails with [`StreamDecodeError::Fatal`] when `msg.state_msgs` is empty: the update takes its
     /// block from them.
+    ///
+    /// A snapshot decodes only through the decoder registered for its protocol system. A snapshot
+    /// of a protocol with none registered fails with [`StreamDecodeError::Fatal`], or is dropped
+    /// with a warning under `skip_state_decode_failures`.
     pub async fn decode(&self, msg: &FeedMessage<H>) -> Result<Update, StreamDecodeError> {
         // stores all states updated in this tick/msg
         let mut updated_states = HashMap::new();

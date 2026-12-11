@@ -99,7 +99,8 @@ impl SynchronizerError {
     /// Returns true if the error is transient and the failing operation can be retried.
     ///
     /// Transient: network/HTTP failures, rate limiting, server unavailability. These are
-    /// infrastructure problems that may resolve without any change to the request.
+    /// infrastructure problems that may resolve without any change to the request. A stale
+    /// snapshot block is transient too, because a retry asks for the snapshot at a later block.
     ///
     /// Permanent: malformed data, fatal server errors, invalid requests. Retrying would produce
     /// the same failure.
@@ -164,7 +165,8 @@ pub struct ProtocolStateSynchronizer<R: RPCClient, D: DeltasClient> {
     snapshot_jitter: Duration,
     /// Background snapshot tasks spawned for new components. Each task may be in-flight or
     /// finished; completed ones are harvested at the start of each delta iteration and their
-    /// results included in that block's message.
+    /// results included in that block's message. Running them in the background keeps a slow
+    /// snapshot request from delaying the deltas of the tracked components.
     snapshot_tasks: Vec<SnapshotTask>,
     /// Unfiltered deltas buffered while any snapshot task is in-flight, starting from the block
     /// at which the oldest task was spawned. Applied to each snapshot at drain time to reconstruct

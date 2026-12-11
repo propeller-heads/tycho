@@ -7,14 +7,6 @@ helper, type or loop, search the workspace for an existing equivalent.
 
 <!-- pieces -->
 
-## Rules
-
-### serial-db-tests
-Source: `.claude/CODEBASE.md` § Testing
-Spot: New DB-backed tests without serial_db in the name or with hand-rolled setup/teardown.
-Applies: rust-test · look first at lines matching `db|database|postgres|serial|sql|conn|migrat|gateway`
-Checked by: ast-grep `rust-serial-db-test-name`
-
 ## Execution
 
 | Id | Need | Use | Instead of | Spot | Applies |

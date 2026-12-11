@@ -4,6 +4,9 @@
 //! writer claims a new epoch, and every write transaction checks that the stored epoch is still
 //! the claimed one. A process that lost the writer role then fails its writes instead of
 //! interleaving them with the new writer's.
+//!
+//! Only transactions of the write executor check the epoch. Writes that bypass the executor, such
+//! as migrations, startup inserts, token updates and admin pauses, are not fenced.
 use std::{
     sync::{
         atomic::{AtomicI64, Ordering},

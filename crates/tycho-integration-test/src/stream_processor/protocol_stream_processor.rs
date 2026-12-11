@@ -22,6 +22,7 @@ use tycho_simulation::{
             cowamm::state::CowAMMState,
             curve::CurveState,
             dodo_amm_v2::state::DodoAmmV2State,
+            dollarstore::state::DollarStoreState,
             ekubo::state::EkuboState,
             ekubo_v3::state::EkuboV3State,
             erc4626::state::ERC4626State,
@@ -547,6 +548,10 @@ impl ProtocolStreamProcessor {
                     tvl_filter.clone(),
                     None,
                 );
+            }
+            "dollarstore" => {
+                stream =
+                    stream.exchange::<DollarStoreState>("dollarstore", tvl_filter.clone(), None);
             }
             "lunarbase" => {
                 stream = stream.exchange::<LunarBaseState>("lunarbase", tvl_filter.clone(), None);

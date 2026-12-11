@@ -41,6 +41,8 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use actix_web::{middleware::from_fn, test, App, HttpResponse};
     use tokio::sync::watch;
     use tycho_common::traits::MockEntryPointTracer;
@@ -62,7 +64,7 @@ mod tests {
             PlansConfig::default(),
             vec![],
             vec![],
-            None,
+            Arc::default(),
         )
         .with_shutdown_signal(shutdown)
     }

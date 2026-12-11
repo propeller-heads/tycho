@@ -33,6 +33,7 @@ const DODO_AMM_V2_ETHEREUM_BYTECODE_JSON: &str =
     include_str!("../fixtures/DodoAmmV2Ethereum.runtime.json");
 const DODO_AMM_V2_POLYGON_BYTECODE_JSON: &str =
     include_str!("../fixtures/DodoAmmV2Polygon.runtime.json");
+const DOLLARSTORE_BYTECODE_JSON: &str = include_str!("../fixtures/DollarStore.runtime.json");
 const FERMISWAP_BYTECODE_JSON: &str = include_str!("../fixtures/FermiSwap.runtime.json");
 const MAVERICK_V2_BYTECODE_JSON: &str = include_str!("../fixtures/MaverickV2.runtime.json");
 const EKUBO_V3_BYTECODE_JSON: &str = include_str!("../fixtures/EkuboV3.runtime.json");
@@ -76,6 +77,7 @@ static EXECUTOR_MAPPING: LazyLock<HashMap<&'static str, &'static str>> = LazyLoc
     map.insert("vm:balancer_v2", BALANCER_V2_BYTECODE_JSON);
     map.insert("vm:balancer_v3", BALANCER_V3_BYTECODE_JSON);
     map.insert("vm:curve", CURVE_BYTECODE_JSON);
+    map.insert("dollarstore", DOLLARSTORE_BYTECODE_JSON);
     map.insert("vm:fermiswap", FERMISWAP_BYTECODE_JSON);
     map.insert("vm:maverick_v2", MAVERICK_V2_BYTECODE_JSON);
     map.insert("ekubo_v3", EKUBO_V3_BYTECODE_JSON);
