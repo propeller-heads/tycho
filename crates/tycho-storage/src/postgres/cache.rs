@@ -45,7 +45,7 @@ use tycho_common::{
 use super::{
     instance::{
         active::active_protocols, ensure_instance, gateway::PostgresGatewayNew,
-        origins::BatchOrigins,
+        origins::BatchOrigins, read::entry_point::decode_traced_entry_points,
     },
     is_transaction_conflict,
     pool::{self, EXTRACTION_POOL},
@@ -1264,7 +1264,11 @@ impl ProtocolGateway for CachedGateway {
         chain: &Chain,
         pagination_params: Option<&PaginationParams>,
     ) -> Result<WithTotal<Vec<String>>, StorageError> {
-        Err(old_gateway_off("get_protocol_systems"))
+        self.read(|gw, conn| {
+            gw.get_protocol_systems(chain, pagination_params, conn)
+                .scope_boxed()
+        })
+        .await
     }
 
     #[instrument(skip_all)]
@@ -1314,7 +1318,11 @@ impl ComponentPauseGateway for CachedGateway {
         &self,
         chain: &Chain,
     ) -> Result<Vec<ComponentPause>, StorageError> {
-        Err(old_gateway_off("get_component_pauses"))
+        self.read(|gw, conn| {
+            gw.get_component_pauses(chain, conn)
+                .scope_boxed()
+        })
+        .await
     }
 }
 
@@ -1384,7 +1392,13 @@ impl EntryPointGateway for CachedGateway {
         filter: EntryPointFilter,
         pagination_params: Option<&PaginationParams>,
     ) -> Result<WithTotal<TracedEntryPoints>, StorageError> {
-        Err(old_gateway_off("get_traced_entry_points_by_component"))
+        let rows = self
+            .read(|gw, conn| {
+                gw.load_traced_entry_point_rows(filter, pagination_params, conn)
+                    .scope_boxed()
+            })
+            .await?;
+        decode_traced_entry_points(rows)
     }
 }
 
@@ -1416,8 +1430,12 @@ mod test_serial_db {
     #[cfg(old_gateway)]
     use crate::postgres::orm;
     use crate::postgres::{
-        builder::GatewayBuilder, db_fixtures, db_fixtures::yesterday_one_am,
-        instance::schema::tycho as instance_schema, schema, testing::run_against_db,
+        builder::GatewayBuilder,
+        db_fixtures,
+        db_fixtures::yesterday_one_am,
+        instance::{orm as instance_orm, schema::tycho as instance_schema},
+        schema,
+        testing::run_against_db,
     };
 
     #[cfg(old_gateway)]
@@ -2908,6 +2926,154 @@ mod test_serial_db {
             assert_eq!(of_curve.total, Some(1));
             assert_eq!(all_ids, ["a", "u"]);
             assert_eq!(all.total, Some(2));
+        })
+        .await;
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_get_protocol_systems_lists_protocols_with_an_active_instance() {
+        run_against_db(|connection_pool| async move {
+            let s = setup_read_gateway(&connection_pool).await;
+
+            let systems = s
+                .gateway
+                .get_protocol_systems(&Chain::Ethereum, None)
+                .await
+                .expect("reading the protocol systems failed");
+
+            assert_eq!(systems.entity, ["uniswap_v4", "vm:curve"]);
+            assert_eq!(systems.total, Some(2));
+        })
+        .await;
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_get_component_pauses_returns_the_open_pauses() {
+        run_against_db(|connection_pool| async move {
+            let s = setup_read_gateway(&connection_pool).await;
+            let mut conn = connection_pool
+                .get()
+                .await
+                .expect("Failed to get a connection from the pool");
+            let system_id =
+                db_fixtures::insert_protocol_system(&mut conn, "ambient".to_owned()).await;
+            let paused_at = chrono::DateTime::from_timestamp(1_000, 0)
+                .expect("a valid timestamp")
+                .naive_utc();
+            for (component_id, unpaused_at) in [("open", None), ("closed", Some(paused_at))] {
+                diesel::insert_into(schema::component_pause::table)
+                    .values((
+                        schema::component_pause::chain_id.eq(s.chain_id),
+                        schema::component_pause::protocol_system_id.eq(system_id),
+                        schema::component_pause::component_id.eq(component_id),
+                        schema::component_pause::reason.eq("a reason"),
+                        schema::component_pause::actor.eq("operator"),
+                        schema::component_pause::paused_at.eq(paused_at),
+                        schema::component_pause::unpaused_at.eq(unpaused_at),
+                    ))
+                    .execute(&mut conn)
+                    .await
+                    .expect("inserting a pause row failed");
+            }
+            drop(conn);
+
+            let pauses = s
+                .gateway
+                .get_component_pauses(&Chain::Ethereum)
+                .await
+                .expect("reading the component pauses failed");
+
+            assert_eq!(pauses.len(), 1);
+            assert_eq!(pauses[0].protocol_system, "ambient");
+            assert_eq!(pauses[0].record.component_id, "open");
+            assert_eq!(pauses[0].paused_at, paused_at);
+        })
+        .await;
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_get_traced_entry_points_by_component_reads_the_active_instance() {
+        run_against_db(|connection_pool| async move {
+            let s = setup_read_gateway(&connection_pool).await;
+            let mut conn = connection_pool
+                .get()
+                .await
+                .expect("Failed to get a connection from the pool");
+            let component_id = db_fixtures::insert_instance_component(
+                &mut conn,
+                s.curve,
+                "pool",
+                &[Bytes::from("0x01")],
+            )
+            .await;
+            let target = Bytes::from("0xEdf63cce4bA70cbE74064b7687882E71ebB0e988");
+            let params = models::blockchain::RPCTracerParams::new(None, Bytes::from("0x679aefce"));
+            let entry_point_id: i64 = diesel::insert_into(instance_schema::entry_point::table)
+                .values(instance_orm::NewEntryPoint {
+                    instance_id: s.curve,
+                    external_id: "ep".to_owned(),
+                    target: target.clone(),
+                    signature: "getRate()".to_owned(),
+                })
+                .returning(instance_schema::entry_point::id)
+                .get_result(&mut conn)
+                .await
+                .expect("inserting the entry point failed");
+            let params_id: i64 =
+                diesel::insert_into(instance_schema::entry_point_tracing_params::table)
+                    .values(instance_orm::NewEntryPointTracingParams {
+                        instance_id: s.curve,
+                        entry_point_id,
+                        tracing_type: instance_orm::EntryPointTracingType::RpcTracer,
+                        data: Some(serde_json::to_value(&params).expect("params are JSON")),
+                    })
+                    .returning(instance_schema::entry_point_tracing_params::id)
+                    .get_result(&mut conn)
+                    .await
+                    .expect("inserting the tracing params failed");
+            diesel::insert_into(
+                instance_schema::protocol_component_has_entry_point_tracing_params::table,
+            )
+            .values(instance_orm::ProtocolComponentHasEntryPointTracingParams {
+                instance_id: s.curve,
+                protocol_component_id: component_id,
+                entry_point_tracing_params_id: params_id,
+            })
+            .execute(&mut conn)
+            .await
+            .expect("linking the tracing params failed");
+            let result = TracingResult::new(HashSet::new(), HashMap::new());
+            diesel::insert_into(instance_schema::entry_point_tracing_result::table)
+                .values(instance_orm::NewEntryPointTracingResult {
+                    instance_id: s.curve,
+                    entry_point_tracing_params_id: params_id,
+                    detection_block_number: 1,
+                    detection_block_hash: Bytes::from(vec![1u8; 32]),
+                    detection_data: serde_json::to_value(&result).expect("a result is JSON"),
+                })
+                .execute(&mut conn)
+                .await
+                .expect("inserting the tracing result failed");
+            drop(conn);
+
+            let traced = s
+                .gateway
+                .get_traced_entry_points_by_component(
+                    EntryPointFilter::new("vm:curve".to_owned()),
+                    None,
+                )
+                .await
+                .expect("reading the traced entry points failed");
+
+            let expected = (
+                EntryPointWithTracingParams::new(
+                    EntryPoint::new("ep".to_owned(), target, "getRate()".to_owned()),
+                    TracingParams::RPCTracer(params),
+                ),
+                result,
+            );
+            assert_eq!(traced.entity, HashMap::from([("pool".to_owned(), vec![expected])]));
+            assert_eq!(traced.total, None);
         })
         .await;
     }
