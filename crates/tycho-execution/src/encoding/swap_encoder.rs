@@ -9,6 +9,9 @@ use crate::encoding::{
 
 /// A trait for protocol-specific swap encoding, where each implementation should handle the
 /// encoding logic for swaps on a specific protocol.
+///
+/// A crate outside Tycho can implement it for a protocol the default registry does not build,
+/// and add the encoder with `SwapEncoderRegistry::register_encoder`.
 pub trait SwapEncoder: Sync + Send {
     /// Creates a new swap encoder for a specific protocol.
     ///

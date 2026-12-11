@@ -1,3 +1,35 @@
+## [0.562.0](https://github.com/propeller-heads/tycho/compare/0.561.2...0.562.0) (2026-12-11)
+
+
+### Features
+
+* **simulation:** return the Metric pool after a swap ([84d2f7e](https://github.com/propeller-heads/tycho/commit/84d2f7e95564eb1260b0f720ddfb23511d1ab577))
+
+
+### Bug Fixes
+
+* **simulation:** price a swap on a filled Metric state as a new swap ([47b66bc](https://github.com/propeller-heads/tycho/commit/47b66bc50d1a613f98ef58db98709fcf6adeabab))
+* **simulation:** price Metric swaps on a filled pool as its merged swap ([1d93ba4](https://github.com/propeller-heads/tycho/commit/1d93ba473898468965e06b75b63e93034c0845bb))
+* **simulation:** price the next Metric unit as the walk pays it ([2b01309](https://github.com/propeller-heads/tycho/commit/2b013094a34b710d928c2e602dd35ad6adc38a1a))
+* **simulation:** price the next Metric unit at its bin's average ([580dc09](https://github.com/propeller-heads/tycho/commit/580dc09a833d9dfd87011f62e950c3e2b6cb12ee))
+* **simulation:** quote the next unit after a Metric fill on its curve ([725fc52](https://github.com/propeller-heads/tycho/commit/725fc52ac6316470d31669dc0e852677804f9583))
+* **simulation:** refuse a Metric continuation the depth pays less for ([d286144](https://github.com/propeller-heads/tycho/commit/d2861440e04c0a056f1d86acf8b690fbb70c9aa1))
+
+## [0.561.2](https://github.com/propeller-heads/tycho/compare/0.561.1...0.561.2) (2026-12-11)
+
+
+### Bug Fixes
+
+* **stream:** always apply the dynamic-fee filter to uniswap_v4 ([0422ae1](https://github.com/propeller-heads/tycho/commit/0422ae15766aa822f01530c5ec5c484e081a2a13))
+* **uniswap-v4:** add a filter for pools with a dynamic LP fee ([bcac3c9](https://github.com/propeller-heads/tycho/commit/bcac3c91065fa39b1f92838276cc1d08490eca25))
+
+## [0.561.1](https://github.com/propeller-heads/tycho/compare/0.561.0...0.561.1) (2026-12-10)
+
+
+### Bug Fixes
+
+* **client:** mark a stream stale once it stays delayed for too long ([1ef4cf0](https://github.com/propeller-heads/tycho/commit/1ef4cf09f7fbac3af123f75d94087fe8d0760fbf))
+
 ## [0.561.0](https://github.com/propeller-heads/tycho/compare/0.560.0...0.561.0) (2026-12-10)
 
 

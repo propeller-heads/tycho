@@ -128,6 +128,16 @@
 //! into a single transaction. This guarantees preservation of valid state
 //! throughout the application lifetime, even if the process panics during
 //! database operations.
+//!
+//! ### History Retention
+//!
+//! This crate only ever writes history; the database bounds it. pg_cron jobs, scheduled by the
+//! migrations, run `drop_expired_partitions()`, which drops expired partitions of
+//! `protocol_state`, `component_balance` and `contract_storage`, and
+//! `cleanup_orphaned_transactions()`, which deletes transaction rows nothing references any more
+//! (progress in `transaction_cleanup_progress`). Both jobs take their horizon from the
+//! `partition_retention_config` table. Returning the freed disk space to the OS is a manual step:
+//! `crates/tycho-storage/scripts/prune_transaction_table.md`.
 use std::{collections::HashMap, hash::Hash, ops::Deref, str::FromStr, sync::Arc, time::Duration};
 
 use chrono::NaiveDateTime;
@@ -174,7 +184,8 @@ const MAX_TS: NaiveDateTime = NaiveDateTime::MAX;
 /// stops answering. Keepalives do not apply while Postgres waits for the peer to acknowledge data
 /// it sent. Without `tcp_user_timeout`, that session and its locks stay for the TCP
 /// retransmission timeout, about 15 minutes on Linux. `tcp_user_timeout` (milliseconds) drops it
-/// after 30 seconds.
+/// after 30 seconds. It needs Postgres 12 or later on a server platform that supports
+/// `TCP_USER_TIMEOUT`, such as Linux.
 const SESSION_TCP_TIMEOUTS: &str =
     "SET tcp_keepalives_idle = 10; SET tcp_keepalives_interval = 5; \
      SET tcp_keepalives_count = 3; SET tcp_user_timeout = 30000;";

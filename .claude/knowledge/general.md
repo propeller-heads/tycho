@@ -66,7 +66,7 @@ Applies: rust, rust-test, substreams, solidity, solidity-test, script, python, d
 Checked by: ast-grep `sol-broad-security-claim`
 
 ### docs-at-the-right-scope
-Shared docs (repo- or crate-level CLAUDE.md, architecture docs) hold guidance for the whole component and a package README covers only that package; details of one module or integration go to that module's own code or README, notes for downstream consumers to the consumer-facing docs, and how the PR was verified to the PR description; remaining work goes to filed issues, not to a committed handover or status file.
+Shared docs (the root CLAUDE.md, the knowledge base, architecture docs) hold guidance for the whole component and a package README covers only that package; details of one module or integration go to that module's own code or README, notes for downstream consumers to the consumer-facing docs, and how the PR was verified to the PR description; remaining work goes to filed issues, not to a committed handover or status file.
 Why: Module-specific details in shared docs bloat them and go stale without an owner, and content about other layers in a package README duplicates those layers' own docs.
 Spot: Additions to a shared CLAUDE.md or architecture doc naming one module's call path, byte layout, type or address; a package README with build/test commands for other packages or descriptions of how other layers behave. A committed handover or notes file listing remaining work, or citing files not in the repo.
 Applies: docs

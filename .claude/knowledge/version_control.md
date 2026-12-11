@@ -8,7 +8,6 @@
 2. Format: `cargo +"$RUST_NIGHTLY" fmt --all` (and `forge fmt` from `crates/tycho-execution/contracts/` if you touched Solidity)
 3. Run only the tests that cover what you changed, e.g. `cargo nextest run -p tycho-indexer` or
    `forge test --match-test testSwapSingle`. Do not run the whole workspace.
-4. Run the `sync-docs` skill if you changed behaviour that the docs describe.
 
 Do **not** run the full CI pipeline (`run-ci` skill) on every push. Run it when you are about to
 open or update a PR for review, or when a change is wide enough that scoped tests do not cover it
