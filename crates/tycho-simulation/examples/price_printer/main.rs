@@ -23,6 +23,7 @@ use tycho_simulation::{
             pancakeswap_v2::state::PancakeswapV2State,
             ramses_v3::state::RamsesV3State,
             sky::state::SkyState,
+            unipool_v3::state::UniPoolV3State,
             uniswap_v2::state::UniswapV2State,
             uniswap_v3::state::UniswapV3State,
             uniswap_v4::state::UniswapV4State,
@@ -77,7 +78,8 @@ fn register_exchanges(
                 )
                 .exchange::<UniswapV4State>("uniswap_v4", tvl_filter.clone(), None)
                 .exchange::<EVMPoolState<PreCachedDB>>("vm:maverick_v2", tvl_filter.clone(), None)
-                .exchange::<SkyState>("sky", tvl_filter, None);
+                .exchange::<SkyState>("sky", tvl_filter.clone(), None)
+                .exchange::<UniPoolV3State>("unipool_v3", tvl_filter, None);
         }
         Chain::Base => {
             builder = builder

@@ -163,6 +163,12 @@
         "0x08A2427C12Cf9e90Cb7EA57f8242A828c9dc4987"
       ]
     },
+    "unipool_v3": {
+      "contract": "UniPoolV3Executor",
+      "args": [
+        "0x4bD8A625EcF080Ba815bAeC7107CCc0021A25b85"
+      ]
+    },
     "uniswap_v2": {
       "contract": "UniswapV2Executor",
       "args": [
@@ -429,6 +435,12 @@
       "contract": "NativeExecutor",
       "args": [
         "0x0183D055c77310aF03dCB397eFAA7E9cfB6dB59b"
+      ]
+    },
+    "unipool_v3": {
+      "contract": "UniPoolV3Executor",
+      "args": [
+        "0x4bD8A625EcF080Ba815bAeC7107CCc0021A25b85"
       ]
     },
     "uniswap_v2": {

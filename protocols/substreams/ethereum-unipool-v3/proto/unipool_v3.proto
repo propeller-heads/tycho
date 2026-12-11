@@ -1,0 +1,66 @@
+syntax = "proto3";
+
+package unipool.v3;
+
+message Transaction {
+  bytes hash = 1;
+  bytes from = 2;
+  bytes to = 3;
+  uint64 index = 4;
+}
+
+// A pair the factory created, from its `PairCreated` log.
+message Pair {
+  bytes address = 1;
+  // In the order the creator gave them, which the factory keeps: not sorted by address.
+  bytes token0 = 2;
+  bytes token1 = 3;
+  // The pair's position in the factory's list, `PairCreated.totalPairs - 1`.
+  uint64 index = 4;
+  Transaction tx = 5;
+  uint64 log_ordinal = 6;
+}
+
+message Pairs {
+  repeated Pair pairs = 1;
+}
+
+// A pair storage slot and the value one transaction left in it.
+message SlotWrite {
+  // The 32-byte slot.
+  bytes slot = 1;
+  // The 32-byte value after the transaction's last write to the slot.
+  bytes value = 2;
+  // Ordinal of that last write.
+  uint64 ordinal = 3;
+}
+
+// What one successful transaction did to one pair: the last value of every slot it wrote in a call
+// that did not revert, and the ticks its logs name (`ticks.rs`).
+message PairTx {
+  Transaction tx = 1;
+  bytes pair = 2;
+  repeated SlotWrite writes = 3;
+  // The ticks the pair's naming events name: an order placed, liquidity deposited, a loan taken or
+  // moved.
+  repeated sint32 ticks = 4;
+  uint64 begin_ordinal = 5;
+  // Every tick the pair's logs name: the naming events and the six, one of which shares its call
+  // with every write of an order bucket or of a loan's tick data but a placement's (`ticks.rs`).
+  repeated sint32 logged_ticks = 6;
+}
+
+message PairTxs {
+  repeated PairTx txs = 1;
+}
+
+// A new implementation behind the pairs' beacon, from its `Upgraded` log.
+message Upgrade {
+  bytes implementation = 1;
+  Transaction tx = 2;
+  uint64 ordinal = 3;
+}
+
+message Upgrades {
+  repeated Upgrade upgrades = 1;
+}

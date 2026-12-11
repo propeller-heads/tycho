@@ -46,8 +46,9 @@ use tycho_test::{
         tvl_only,
     },
     execution::{
+        executes_in_next_block,
         models::{TychoExecutionInput, TychoExecutionResult},
-        simulate_swap_transaction,
+        simulate_swap_transaction, simulate_swap_transaction_next_block,
     },
     expectations::PackageExpectations,
     RPCTools,
@@ -98,6 +99,7 @@ static CLONE_TO_BASE_PROTOCOL: LazyLock<HashMap<&str, &str>> = LazyLock::new(|| 
         ("robinhood-uniswap-v4-with-hooks", "ethereum-uniswap-v4/with-hooks"),
         ("elysium-uniswap-v4-with-hooks", "ethereum-uniswap-v4/with-hooks"),
         ("bsc-ring-swap-v2", "ethereum-ring-swap-v2"),
+        ("arbitrum-unipool-v3", "ethereum-unipool-v3"),
     ])
 });
 
@@ -820,9 +822,10 @@ impl TestRunner {
     }
 
     /// Strict full mode on one update: runs the ladder and the declared limits' checks, executes
-    /// at the update's block, and records every check at that block. Returns whether a check
-    /// failed and whether the swaps were executed; a failed update is logged, naming its checks,
-    /// and appended to `report`.
+    /// on the update's block state, in the next block's context for a protocol
+    /// [`executes_in_next_block`] lists, and records every check at that block. Returns whether a
+    /// check failed and whether the swaps were executed; a failed update is logged, naming its
+    /// checks, and appended to `report`.
     ///
     /// At a block the node does not serve, the update is judged from the simulation alone, with
     /// `exec.ladder` not run. Executions that cannot be simulated fail every check that needs them,
@@ -854,8 +857,13 @@ impl TestRunner {
                 .await
             {
                 Ok(block) => UpdateExecutions::Ran(
-                    self.simulate_executions(inputs, &block, &package.protocol_system)
-                        .await,
+                    self.simulate_executions(
+                        inputs,
+                        &block,
+                        &package.protocol_system,
+                        Harness::Strict,
+                    )
+                    .await,
                 ),
                 Err(e) => {
                     warn!(
@@ -1858,18 +1866,20 @@ impl TestRunner {
         }
 
         let results = self
-            .simulate_executions(execution_data.clone(), block, protocol_system)
+            .simulate_executions(execution_data.clone(), block, protocol_system, Harness::Legacy)
             .await?;
         Ok((execution_data, results))
     }
 
-    /// Simulates executing every input at `block`, keyed like the inputs. tycho-test splits them
-    /// into JSON-RPC batches.
+    /// Simulates executing every input on `block`'s state, keyed like the inputs, in the next
+    /// block's context when [`should_execute_in_next_block`] says so and in `block`'s own
+    /// otherwise. tycho-test splits them into JSON-RPC batches.
     async fn simulate_executions(
         &self,
         inputs: HashMap<String, TychoExecutionInput>,
         block: &Block,
         protocol_system: &str,
+        harness: Harness,
     ) -> miette::Result<HashMap<String, TychoExecutionResult>> {
         if inputs.is_empty() {
             return Ok(HashMap::new());
@@ -1880,9 +1890,19 @@ impl TestRunner {
 
         info!("Executing {} simulations ...", inputs.len());
 
-        simulate_swap_transaction(&rpc_tools, inputs, block, router_overwrites_data)
+        let results = if should_execute_in_next_block(harness, self.chain, protocol_system) {
+            simulate_swap_transaction_next_block(
+                &rpc_tools,
+                inputs,
+                block,
+                router_overwrites_data,
+                self.chain.block_time_secs(),
+            )
             .await
-            .map_err(|(error, _, _)| error)
+        } else {
+            simulate_swap_transaction(&rpc_tools, inputs, block, router_overwrites_data).await
+        };
+        results.map_err(|(error, _, _)| error)
     }
 
     /// Strict mode's execution checks: the ladder, then per direction the quote at the limit,
@@ -1902,7 +1922,12 @@ impl TestRunner {
     ) -> miette::Result<()> {
         let executed = self
             .runtime
-            .block_on(self.simulate_executions(output.all_executions(), block, protocol_system));
+            .block_on(self.simulate_executions(
+                output.all_executions(),
+                block,
+                protocol_system,
+                Harness::Strict,
+            ));
         record_strict_executions(output, Some(executed), tolerances, execution_skip_reason, checks)
     }
 
@@ -2050,6 +2075,15 @@ impl TestRunner {
             Ok(None)
         }
     }
+}
+
+/// Whether a swap of `protocol_system` on `chain`, from a snapshot at a block, executes in the next
+/// block's context rather than in that block's own. A strict package's swaps must pay exactly what
+/// their quotes say, so they execute in the block the quotes are priced for: the next one for a
+/// protocol whose quotes move with it ([`executes_in_next_block`]). A legacy package's swaps all
+/// execute in the snapshot's block.
+fn should_execute_in_next_block(harness: Harness, chain: Chain, protocol_system: &str) -> bool {
+    harness == Harness::Strict && executes_in_next_block(chain, protocol_system)
 }
 
 /// Returns the block a range test reads its snapshot at: the last block the indexer committed.
@@ -2606,6 +2640,49 @@ tests:
     }
 
     #[test]
+    fn strict_runs_execute_next_block_protocols_in_the_next_block() {
+        for (chain, protocol_system) in [
+            (Chain::Ethereum, "lunarbase"),
+            (Chain::Arbitrum, "unipool_v3"),
+            (Chain::Elysium, "uniswap_v4_hooks"),
+        ] {
+            assert!(
+                should_execute_in_next_block(Harness::Strict, chain, protocol_system),
+                "{chain} {protocol_system}"
+            );
+        }
+    }
+
+    #[test]
+    fn strict_runs_execute_other_protocols_in_the_snapshot_block() {
+        for (chain, protocol_system) in [
+            (Chain::Ethereum, "uniswap_v2"),
+            (Chain::Ethereum, "uniswap_v4_hooks"),
+            (Chain::Arbitrum, "vm:curve"),
+        ] {
+            assert!(
+                !should_execute_in_next_block(Harness::Strict, chain, protocol_system),
+                "{chain} {protocol_system}"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_runs_execute_every_protocol_in_the_snapshot_block() {
+        for (chain, protocol_system) in [
+            (Chain::Ethereum, "lunarbase"),
+            (Chain::Arbitrum, "unipool_v3"),
+            (Chain::Elysium, "uniswap_v4_hooks"),
+            (Chain::Ethereum, "uniswap_v2"),
+        ] {
+            assert!(
+                !should_execute_in_next_block(Harness::Legacy, chain, protocol_system),
+                "{chain} {protocol_system}"
+            );
+        }
+    }
+
+    #[test]
     fn snapshot_block_reads_at_the_last_committed_block() {
         assert_eq!(snapshot_block(Some(51_696_284), 51_696_283).unwrap(), 51_696_284);
         assert_eq!(snapshot_block(Some(51_696_283), 51_696_283).unwrap(), 51_696_283);
@@ -2976,6 +3053,30 @@ tests:
                 .file_name()
                 .and_then(|name| name.to_str()),
             Some("integration_test_bsc_ring_swap_v2.tycho.yaml")
+        );
+    }
+
+    #[test]
+    fn arbitrum_unipool_v3_uses_shared_package_config() {
+        let runner = get_mocked_runner_for(
+            Chain::Arbitrum,
+            "arbitrum-unipool-v3",
+            "http://localhost:8545".to_string(),
+        );
+
+        assert!(
+            runner
+                .substreams_path
+                .ends_with("substreams/ethereum-unipool-v3"),
+            "unexpected substreams_path: {}",
+            runner.substreams_path.display()
+        );
+        assert_eq!(
+            runner
+                .config_file_path
+                .file_name()
+                .and_then(|name| name.to_str()),
+            Some("integration_test_arbitrum_unipool_v3.tycho.yaml")
         );
     }
 

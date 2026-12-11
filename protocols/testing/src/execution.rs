@@ -18,6 +18,7 @@ const UNISWAP_V2_BYTECODE_JSON: &str = include_str!("../fixtures/UniswapV2.runti
 const RING_SWAP_V2_BYTECODE_JSON: &str = include_str!("../fixtures/RingSwapV2.runtime.json");
 const RING_SWAP_V2_BSC_BYTECODE_JSON: &str = include_str!("../fixtures/RingSwapV2Bsc.runtime.json");
 const UNISWAP_V3_BYTECODE_JSON: &str = include_str!("../fixtures/UniswapV3.runtime.json");
+const UNIPOOL_V3_BYTECODE_JSON: &str = include_str!("../fixtures/UniPoolV3.runtime.json");
 const UNISWAP_V4_BYTECODE_JSON: &str = include_str!("../fixtures/UniswapV4.runtime.json");
 const UNISWAP_V4_ANGSTROM_BYTECODE_JSON: &str =
     include_str!("../fixtures/UniswapV4Angstrom.runtime.json");
@@ -86,6 +87,9 @@ static EXECUTOR_MAPPING: LazyLock<HashMap<&'static str, &'static str>> = LazyLoc
     map.insert("pancakeswap_infinity_cl", PANCAKESWAP_INFINITY_BYTECODE_JSON);
     map.insert("pancakeswap_infinity_cl_hooks", PANCAKESWAP_INFINITY_BYTECODE_JSON);
     map.insert("pancakeswap_infinity_bin", PANCAKESWAP_INFINITY_BYTECODE_JSON);
+    // One bytecode for Ethereum and Arbitrum: its only immutable, the factory, has the same address
+    // on both.
+    map.insert("unipool_v3", UNIPOOL_V3_BYTECODE_JSON);
     map
 });
 
@@ -240,6 +244,15 @@ mod tests {
         let bsc = load_executor_bytecode(Chain::Bsc, "ring_swap_v2").unwrap();
 
         assert_ne!(ethereum, bsc);
+    }
+
+    #[test]
+    fn unipool_v3_uses_one_runtime_bytecode_on_ethereum_and_arbitrum() {
+        let ethereum = load_executor_bytecode(Chain::Ethereum, "unipool_v3").unwrap();
+        let arbitrum = load_executor_bytecode(Chain::Arbitrum, "unipool_v3").unwrap();
+
+        assert!(!ethereum.is_empty());
+        assert_eq!(ethereum, arbitrum);
     }
 
     #[test]

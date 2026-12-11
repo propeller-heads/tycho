@@ -37,8 +37,9 @@ use crate::encoding::{
             native_wrap::WrapSwapEncoder, pancakeswap_infinity::PancakeswapInfinitySwapEncoder,
             propamm::PropAMMSwapEncoder, ring_swap_v2::RingSwapV2SwapEncoder,
             rocketpool::RocketpoolSwapEncoder, sky::SkySwapEncoder,
-            slipstreams::SlipstreamsSwapEncoder, uniswap_v2::UniswapV2SwapEncoder,
-            uniswap_v3::UniswapV3SwapEncoder, uniswap_v4::UniswapV4SwapEncoder,
+            slipstreams::SlipstreamsSwapEncoder, unipool_v3::UniPoolV3SwapEncoder,
+            uniswap_v2::UniswapV2SwapEncoder, uniswap_v3::UniswapV3SwapEncoder,
+            uniswap_v4::UniswapV4SwapEncoder,
         },
     },
     swap_encoder::SwapEncoder,
@@ -293,6 +294,9 @@ impl SwapEncoderRegistry {
             "erc4626" => Box::new(ERC4626SwapEncoder::new(executor_address, self.chain, config)?),
             "lunarbase" => {
                 Box::new(LunarBaseSwapEncoder::new(executor_address, self.chain, config)?)
+            }
+            "unipool_v3" => {
+                Box::new(UniPoolV3SwapEncoder::new(executor_address, self.chain, config)?)
             }
             NATIVE_WRAPPER_PROTOCOL_SYSTEM => {
                 Box::new(WrapSwapEncoder::new(executor_address, self.chain, config)?)
