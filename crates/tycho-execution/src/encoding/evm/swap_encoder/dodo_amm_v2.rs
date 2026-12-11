@@ -11,16 +11,11 @@ use crate::encoding::{
     swap_encoder::SwapEncoder,
 };
 
-/// The largest fee a DODO AMM V2 pair accepts, in basis points: the factory's `createPair`
-/// reverts `FEE_RATE_OVERFLOW` above it (DODOEX/Uniswap-v2-core@54887d9f,
-/// UniswapV2Factory.sol:26).
-const MAX_FEE_BPS: u16 = 10_000;
-
-/// The chains DODO AMM V2 is deployed on, the only ones the encoder builds for. Each has a
-/// `dodo_amm_v2` entry in `config/executor_deployments.json`, with the chain's factory as the
-/// executor's constructor argument.
-pub const DODO_AMM_V2_CHAINS: [Chain; 5] =
-    [Chain::Ethereum, Chain::Arbitrum, Chain::Base, Chain::Bsc, Chain::Polygon];
+/// The fee denominator, and the largest fee the factory's `createPair` accepts, in basis points
+/// (DODOEX/Uniswap-v2-core@54887d9f, UniswapV2Factory.sol:26). A pair at this fee keeps the whole
+/// input: `UniswapV2Math.getAmountOut` returns 0 and the pair reverts
+/// `UniswapV2: INSUFFICIENT_OUTPUT_AMOUNT`, so no swap on it can succeed.
+const FEE_PRECISION_BPS: u16 = 10_000;
 
 /// Encodes a swap on a DODO AMM V2 pair, a Uniswap V2 pair whose fee is set per pair at creation.
 ///
@@ -39,14 +34,9 @@ pub struct DodoAmmV2SwapEncoder {
 impl SwapEncoder for DodoAmmV2SwapEncoder {
     fn new(
         executor_address: Bytes,
-        chain: Chain,
+        _chain: Chain,
         _config: Option<HashMap<String, String>>,
     ) -> Result<Self, EncodingError> {
-        if !DODO_AMM_V2_CHAINS.contains(&chain) {
-            return Err(EncodingError::FatalError(format!(
-                "DODO AMM V2 swaps are not supported on {chain}"
-            )));
-        }
         Ok(Self { executor_address })
     }
 
@@ -78,8 +68,8 @@ impl SwapEncoder for DodoAmmV2SwapEncoder {
 }
 
 /// The pair's fee in basis points, from the component's static `fee` attribute (a signed
-/// big-endian integer, as the indexer writes it, never empty). Missing, empty, negative or above
-/// the factory's bound is an `InvalidInput`.
+/// big-endian integer, as the indexer writes it, never empty). Missing, empty, negative, or at or
+/// above `FEE_PRECISION_BPS` is an `InvalidInput`.
 fn fee_bps(swap: &Swap) -> Result<u16, EncodingError> {
     let id = &swap.component().id;
     let raw = get_static_attribute(swap, "fee")
@@ -92,10 +82,10 @@ fn fee_bps(swap: &Swap) -> Result<u16, EncodingError> {
     let fee = BigInt::from_signed_bytes_be(&raw);
     u16::try_from(&fee)
         .ok()
-        .filter(|fee| *fee <= MAX_FEE_BPS)
+        .filter(|fee| *fee < FEE_PRECISION_BPS)
         .ok_or_else(|| {
             EncodingError::InvalidInput(format!(
-                "DODO AMM V2 component {id} has fee {fee}, outside 0..={MAX_FEE_BPS} bps"
+                "DODO AMM V2 component {id} has fee {fee}, outside 0..{FEE_PRECISION_BPS} bps"
             ))
         })
 }
@@ -198,12 +188,12 @@ mod tests {
         write_calldata_to_file("test_encode_dodo_amm_v2_one_for_zero", hex_swap.as_str());
     }
 
-    /// The fee travels as a big-endian uint16, including the factory's bound.
+    /// The fee travels as a big-endian uint16.
     #[rstest]
     #[case::zero(0, "0000")]
     #[case::thirty(30, "001e")]
     #[case::thousand(1000, "03e8")]
-    #[case::bound(10_000, "2710")]
+    #[case::below_bound(9_999, "270f")]
     fn test_encode_dodo_amm_v2_fee_bytes(#[case] fee: i64, #[case] expected: &str) {
         let swap = swap_with_fee(Some(fee_attribute(fee)), ZBTC, POLYMARKET);
 
@@ -215,6 +205,7 @@ mod tests {
 
     #[rstest]
     #[case::negative(Some(fee_attribute(-1)))]
+    #[case::bound(Some(fee_attribute(10_000)))]
     #[case::above_bound(Some(fee_attribute(10_001)))]
     #[case::above_uint16(Some(fee_attribute(70_000)))]
     #[case::empty(Some(Bytes::new()))]
@@ -237,50 +228,5 @@ mod tests {
             matches!(&result, Err(EncodingError::FatalError(msg)) if msg.contains("not-a-pair")),
             "{result:?}"
         );
-    }
-
-    #[rstest]
-    #[case::ethereum(Chain::Ethereum)]
-    #[case::arbitrum(Chain::Arbitrum)]
-    #[case::base(Chain::Base)]
-    #[case::bsc(Chain::Bsc)]
-    #[case::polygon(Chain::Polygon)]
-    fn test_dodo_amm_v2_encoder_builds_on_deployed_chains(#[case] chain: Chain) {
-        assert!(DodoAmmV2SwapEncoder::new(Bytes::zero(20), chain, None).is_ok());
-    }
-
-    #[rstest]
-    #[case::unichain(Chain::Unichain)]
-    #[case::plasma(Chain::Plasma)]
-    #[case::robinhood(Chain::Robinhood)]
-    #[case::arc(Chain::Arc)]
-    #[case::elysium(Chain::Elysium)]
-    fn test_dodo_amm_v2_encoder_rejects_other_chains(#[case] chain: Chain) {
-        let result = DodoAmmV2SwapEncoder::new(Bytes::zero(20), chain, None);
-
-        assert!(matches!(result, Err(EncodingError::FatalError(_))));
-    }
-
-    /// The encoder builds exactly where the executor is configured for deployment.
-    #[test]
-    fn test_dodo_amm_v2_chains_match_executor_deployments() {
-        let deployments: serde_json::Value =
-            serde_json::from_str(include_str!("../../../../config/executor_deployments.json"))
-                .unwrap();
-        let mut deployed: Vec<String> = deployments
-            .as_object()
-            .unwrap()
-            .iter()
-            .filter(|(_, protocols)| protocols.get("dodo_amm_v2").is_some())
-            .map(|(chain, _)| chain.clone())
-            .collect();
-        let mut supported: Vec<String> = DODO_AMM_V2_CHAINS
-            .iter()
-            .map(Chain::to_string)
-            .collect();
-        deployed.sort();
-        supported.sort();
-
-        assert_eq!(deployed, supported);
     }
 }
