@@ -118,7 +118,10 @@ impl CamelotV3State {
     /// `ticks` may be in any order and may include ticks whose net liquidity is zero; they stay
     /// step boundaries as on chain. `timepoints` must hold the timepoint at `timepoint_index`
     /// and, unless that is the ring's first write, the one before it.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "constructor mirrors the indexed pool and operator fields"
+    )]
     pub fn new(
         id: String,
         execution_block_timestamp: u64,
@@ -189,6 +192,10 @@ impl CamelotV3State {
             return Ok(None);
         }
         // `_blockTimestamp()` truncates to uint32.
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "Solidity _blockTimestamp() truncates block.timestamp to uint32"
+        )]
         let time = self.execution_block_timestamp as u32;
         let Some(timepoint) = self.timepoints.write(
             self.timepoint_index,
@@ -419,7 +426,9 @@ impl CamelotV3State {
                             )),
                         ));
                     }
-                    _ => return Err(SimulationError::FatalError("Unknown error".to_string())),
+                    TickListErrorKind::BelowSmallest | TickListErrorKind::AtOrAboveLargest => {
+                        return Err(SimulationError::FatalError("Unknown error".to_string()));
+                    }
                 },
             };
             next_tick = next_tick.clamp(MIN_TICK, MAX_TICK);
@@ -635,14 +644,14 @@ impl ProtocolSim for CamelotV3State {
 
     fn get_limits(
         &self,
-        token_in: Bytes,
-        token_out: Bytes,
+        sell_token: Bytes,
+        buy_token: Bytes,
     ) -> Result<(BigUint, BigUint), SimulationError> {
         if self.ticks.is_empty() {
             return Ok((BigUint::zero(), BigUint::zero()));
         }
 
-        let zero_for_one = token_in < token_out;
+        let zero_for_one = sell_token < buy_token;
         let mut current_tick = self.tick;
         let mut current_sqrt_price = self.sqrt_price;
         let mut current_liquidity = self.liquidity;
@@ -1254,7 +1263,7 @@ mod tests {
                         .unwrap()
                 };
                 let paid_per_base = as_f64(&sold) / as_f64(&bought) *
-                    10f64.powi(base.decimals as i32 - quote_token.decimals as i32);
+                    10f64.powi(base.decimals.cast_signed() - quote_token.decimals.cast_signed());
                 let spot = state
                     .spot_price(base, quote_token)
                     .unwrap();
@@ -1428,7 +1437,7 @@ mod tests {
                 } else {
                     // The gas budget binds first: the walk gets within two rows of what a swap
                     // can afford and stops short of the range end.
-                    let affordable_ticks = 256 * (affordable_rows as i32 - 2);
+                    let affordable_ticks = 256 * (i32::try_from(affordable_rows).unwrap() - 2);
                     let budget_tick = if zero_for_one {
                         state.tick - affordable_ticks
                     } else {
@@ -1465,8 +1474,8 @@ mod tests {
         // Positions end at tick 100 with half the liquidity still in range, so a large sale of
         // token1 walks off the indexed ticks while the pool still has liquidity.
         let ticks = vec![
-            TickInfo::new(-100, liquidity as i128).unwrap(),
-            TickInfo::new(100, -(liquidity as i128) / 2).unwrap(),
+            TickInfo::new(-100, liquidity.cast_signed()).unwrap(),
+            TickInfo::new(100, -liquidity.cast_signed() / 2).unwrap(),
         ];
         let mut state = CamelotV3State::new(
             fixture.pool.clone(),
@@ -1541,7 +1550,7 @@ mod tests {
             .unwrap();
         let written = Timepoint {
             index: pre.timepoint_index + 1,
-            block_timestamp: fixture.timestamp as u32 + 10,
+            block_timestamp: u32::try_from(fixture.timestamp).unwrap() + 10,
             tick_cumulative: last.tick_cumulative + i64::from(last.average_tick) * 10,
             ..last
         };
@@ -1629,7 +1638,7 @@ mod tests {
         ));
         assert_eq!(
             state
-                .get_limits(token0.address.clone(), token1.address.clone())
+                .get_limits(token0.address, token1.address)
                 .unwrap(),
             (BigUint::zero(), BigUint::zero())
         );
@@ -1778,7 +1787,7 @@ mod tests {
         state
             .delta_transition(
                 ProtocolStateDelta {
-                    component_id: fixture.pool.clone(),
+                    component_id: fixture.pool,
                     updated_attributes: HashMap::new(),
                     deleted_attributes: HashSet::from([attributes::ACTIVE_INCENTIVE.to_string()]),
                 },

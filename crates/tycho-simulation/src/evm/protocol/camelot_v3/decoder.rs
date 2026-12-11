@@ -112,12 +112,14 @@ impl TryFromWithBlock<ComponentWithState, BlockHeader> for CamelotV3State {
                         "{}{index}",
                         attributes::TIMEPOINTS_PREFIX
                     )),
-                    other => InvalidSnapshotError::ValueError(other.to_string()),
+                    other @ RingError::Inconsistent(_) => {
+                        InvalidSnapshotError::ValueError(other.to_string())
+                    }
                 })?;
         }
 
         CamelotV3State::new(
-            snapshot.component.id.clone(),
+            snapshot.component.id,
             // Seed value only: the stream decoder points every block-sensitive state at the
             // execution block before the snapshot reaches a consumer.
             block.timestamp,

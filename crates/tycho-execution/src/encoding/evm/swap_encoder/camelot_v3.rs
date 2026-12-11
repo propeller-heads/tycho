@@ -60,8 +60,8 @@ impl SwapEncoder for CamelotV3SwapEncoder {
         let token_in_address = bytes_to_address(&swap.token_in().address)?;
         let token_out_address = bytes_to_address(&swap.token_out().address)?;
         let zero_to_one = Self::get_zero_to_one(token_in_address, token_out_address);
-        let component_id = Address::from_str(&swap.component().id).map_err(|_| {
-            EncodingError::FatalError("Invalid Camelot V3 component id".to_string())
+        let component_id = Address::from_str(&swap.component().id).map_err(|err| {
+            EncodingError::FatalError(format!("Invalid Camelot V3 component id: {err}"))
         })?;
 
         let args = (token_in_address, token_out_address, Self::NO_FEE, component_id, zero_to_one);

@@ -56,17 +56,15 @@ impl Timepoint {
         // First word, from the low end: initialized (1), blockTimestamp (4), tickCumulative
         // (7), secondsPerLiquidityCumulative (20).
         let initialized = first[31] != 0;
-        let block_timestamp = u32::from_be_bytes(
-            first[27..31]
-                .try_into()
-                .expect("4 bytes"),
-        );
-        let tick_cumulative = sign_extend(&first[20..27]) as i64;
+        let block_timestamp = u32::from_be_bytes([first[27], first[28], first[29], first[30]]);
+        let tick_cumulative = i64::try_from(sign_extend(&first[20..27]))
+            .map_err(|err| SimulationError::FatalError(err.to_string()))?;
         let seconds_per_liquidity_cumulative = U256::from_be_slice(&first[0..20]);
         // Second word, from the low end: volatilityCumulative (11), averageTick (3),
         // volumePerLiquidityCumulative (18).
         let volatility_cumulative = U256::from_be_slice(&second[21..32]).to::<u128>();
-        let average_tick = sign_extend(&second[18..21]) as i32;
+        let average_tick = i32::try_from(sign_extend(&second[18..21]))
+            .map_err(|err| SimulationError::FatalError(err.to_string()))?;
         let volume_per_liquidity_cumulative = U256::from_be_slice(&second[0..18]);
         Ok(Self {
             index,
@@ -81,7 +79,7 @@ impl Timepoint {
     }
 
     /// The inverse of [`Self::from_attribute`].
-    pub fn to_attribute(&self) -> [u8; 64] {
+    pub fn to_attribute(self) -> [u8; 64] {
         let mut out = [0u8; 64];
         out[31] = u8::from(self.initialized);
         out[27..31].copy_from_slice(&self.block_timestamp.to_be_bytes());
@@ -102,6 +100,10 @@ impl Timepoint {
     }
 }
 
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "bits is masked to 56 bits so the signed result fits in i64"
+)]
 fn wrap_i56(value: i128) -> i64 {
     let bits = value & INT56_MASK;
     if bits & (1 << 55) != 0 {
@@ -111,6 +113,10 @@ fn wrap_i56(value: i128) -> i64 {
     }
 }
 
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "bits is masked to 24 bits so the signed result fits in i32"
+)]
 fn wrap_i24(value: i64) -> i32 {
     let bits = value & 0xff_ffff;
     if bits & (1 << 23) != 0 {

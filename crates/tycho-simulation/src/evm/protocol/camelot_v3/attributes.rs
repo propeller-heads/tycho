@@ -95,7 +95,7 @@ fn signed(name: &str, bytes: &[u8], width: usize) -> Result<i128, String> {
 
 /// An `int24` such as the pool tick, with the sign byte it was padded with.
 pub(super) fn i24_attr(name: &str, bytes: &[u8]) -> Result<i32, String> {
-    Ok(signed(name, bytes, 3)? as i32)
+    i32::try_from(signed(name, bytes, 3)?).map_err(|err| format!("{name}: {err}"))
 }
 
 /// An `int128` such as a tick's `liquidityDelta`.

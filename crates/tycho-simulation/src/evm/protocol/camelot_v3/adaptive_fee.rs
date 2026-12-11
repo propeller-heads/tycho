@@ -88,7 +88,7 @@ impl FeeConfiguration {
             )?;
         // `uint16(...)`: a no-op under the operator's `alpha1 + alpha2 + baseFee <= uint16.max`
         // invariant, kept so that the result is always what the contract would store.
-        Ok(fee.to::<u64>() as u16)
+        Ok((fee & U256::from(u16::MAX)).to::<u16>())
     }
 }
 
