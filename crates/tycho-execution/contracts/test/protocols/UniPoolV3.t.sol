@@ -5,9 +5,19 @@ import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {
     SafeERC20
 } from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
-import {Constants} from "../Constants.sol";
+import {
+    CLIENT_FEE_RECEIVER_PK,
+    Constants,
+    USDC_ADDR,
+    USDT_ADDR
+} from "../Constants.sol";
 import {TestUtils} from "../TestUtils.sol";
 import {TychoRouterTestSetup} from "../TychoRouterTestSetup.sol";
+import {
+    UNIPOOL_V3_FACTORY,
+    UniPoolV3Deployment
+} from "../deployments/UniPoolV3.sol";
+import {UniswapV3Deployment} from "../deployments/UniswapV3.sol";
 import {
     ClientFeeParams,
     TychoRouter__NegativeSlippage
@@ -45,9 +55,7 @@ contract UniPoolV3ExecutorTest is Constants, TestUtils {
 
     function setUp() public {
         vm.createSelectFork(vm.rpcUrl("ethereum"), ETHEREUM_FORK_BLOCK);
-        executor = new UniPoolV3ExecutorExposed(
-            executorDeploymentArgs("ethereum", "unipool_v3")[0]
-        );
+        executor = new UniPoolV3ExecutorExposed(UNIPOOL_V3_FACTORY);
     }
 
     function testConstructorRejectsZeroFactory() public {
@@ -189,24 +197,13 @@ contract UniPoolV3ExecutorTest is Constants, TestUtils {
     }
 }
 
-/// @dev Bob's swaps through the router, with the executor config/executor_deployments.json deploys
-/// on the test's chain, placed where config/test_executor_addresses.json names it for the calldata
-/// the Rust encoder writes.
-abstract contract TychoRouterForUniPoolV3TestBase is TychoRouterTestSetup {
+/// @dev Bob's swaps through the router, with the executor the setup deploys at the address
+/// config/test_executor_addresses.json pins for the calldata the Rust encoder writes.
+abstract contract TychoRouterForUniPoolV3TestBase is
+    TychoRouterTestSetup,
+    UniPoolV3Deployment
+{
     using SafeERC20 for IERC20;
-
-    address internal executorAddr;
-
-    function setUp() public override {
-        super.setUp();
-        string memory chain = getChain();
-        executorAddr = testExecutorAddress(chain, "unipool_v3");
-        deployExecutorAt(
-            "UniPoolV3Executor.sol:UniPoolV3Executor",
-            abi.encode(executorDeploymentArgs(chain, "unipool_v3")[0]),
-            executorAddr
-        );
-    }
 
     function _checkRoute(
         string memory name,
@@ -243,7 +240,10 @@ abstract contract TychoRouterForUniPoolV3TestBase is TychoRouterTestSetup {
     }
 }
 
-contract TychoRouterForUniPoolV3Test is TychoRouterForUniPoolV3TestBase {
+contract TychoRouterForUniPoolV3Test is
+    TychoRouterForUniPoolV3TestBase,
+    UniswapV3Deployment
+{
     using SafeERC20 for IERC20;
 
     /// @dev USDC/USDT on Uniswap V3 at 0.01%, token0 USDC.
@@ -270,7 +270,8 @@ contract TychoRouterForUniPoolV3Test is TychoRouterForUniPoolV3TestBase {
     /// @dev USDT for USDC on the pair.
     function _sellUsdt() internal view returns (bytes memory) {
         return encodeSingleSwap(
-            executorAddr, abi.encodePacked(USDC_USDT_PAIR, true, uint16(0))
+            _uniPoolV3Executor,
+            abi.encodePacked(USDC_USDT_PAIR, true, uint16(0))
         );
     }
 
@@ -314,14 +315,14 @@ contract TychoRouterForUniPoolV3Test is TychoRouterForUniPoolV3TestBase {
             0,
             1,
             HALF,
-            executorAddr,
+            _uniPoolV3Executor,
             abi.encodePacked(USDC_USDT_PAIR, true, uint16(0))
         );
         swaps[1] = encodeSplitSwap(
             0,
             1,
             0,
-            address(usv3Executor),
+            _uniswapV3Executor,
             encodeUniswapV3Swap(USDT_ADDR, USDC_ADDR, USDC_USDT_USV3, false)
         );
         uint256 pairUsdt = IERC20(USDT_ADDR).balanceOf(USDC_USDT_PAIR);
