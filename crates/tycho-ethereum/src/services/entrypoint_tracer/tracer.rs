@@ -322,7 +322,7 @@ impl EntryPointTracer for EVMEntrypointService {
             let result = match &entry_point.params {
                 TracingParams::RPCTracer(rpc_entry_point) => {
                     // Use batched RPC call for both access list and trace
-                    let (accessed_slots, pre_state_trace) = match self
+                    let (mut accessed_slots, pre_state_trace) = match self
                         .batch_trace_and_access_list(
                             &entry_point.entry_point.target,
                             rpc_entry_point,
@@ -337,6 +337,36 @@ impl EntryPointTracer for EVMEntrypointService {
                         }
                     };
 
+                    let GethTrace::PreStateTracer(PreStateFrame::Default(PreStateMode(frame))) =
+                        pre_state_trace
+                    else {
+                        results_with_indices.push(Err(RPCError::UnknownError(
+                            "invalid trace result for PreStateTracer".to_string(),
+                        )));
+                        continue;
+                    };
+
+                    // Record accounts touched in the prestate trace (e.g. value-bearing CALL
+                    // recipients that read no storage and may be omitted by eth_createAccessList).
+                    // Skip zero/precompile addresses (0x00..=0xff) and the tx caller unless already
+                    // present in the access list.
+                    for address in frame.keys() {
+                        let raw: &[u8; 20] = address.as_ref();
+                        if raw[..19] == [0u8; 19] {
+                            continue;
+                        }
+                        if rpc_entry_point
+                            .caller
+                            .as_ref()
+                            .is_some_and(|c| c.as_ref() == raw)
+                        {
+                            continue;
+                        }
+                        accessed_slots
+                            .entry(Address::from(raw.as_slice()))
+                            .or_default();
+                    }
+
                     // Exclude ZERO_ADDRESS to avoid false positive retriggers on 0
                     //  value slots or slots with small values
                     let called_addresses: HashSet<Address> = accessed_slots
@@ -349,30 +379,18 @@ impl EntryPointTracer for EVMEntrypointService {
                     // involve using the structure of callframes. So basically iterate the call
                     // tree in a parent child manner then search the childs address in the prestate
                     // of parent.
-                    let retriggers = if let GethTrace::PreStateTracer(PreStateFrame::Default(
-                        PreStateMode(frame),
-                    )) = pre_state_trace
-                    {
-                        let mut retriggers = HashSet::new();
-                        for (address, account) in frame.iter() {
-                            let address_bytes =
-                                tycho_common::Bytes::from(address.as_ref() as &[u8]);
-                            let storage = &account.storage;
-                            for (slot, val) in storage.iter() {
-                                if let Some(storage_location) =
-                                    Self::detect_retrigger(&called_addresses, slot, val)
-                                {
-                                    retriggers.insert((address_bytes.clone(), storage_location));
-                                }
+                    let mut retriggers = HashSet::new();
+                    for (address, account) in frame.iter() {
+                        let address_bytes = tycho_common::Bytes::from(address.as_ref() as &[u8]);
+                        let storage = &account.storage;
+                        for (slot, val) in storage.iter() {
+                            if let Some(storage_location) =
+                                Self::detect_retrigger(&called_addresses, slot, val)
+                            {
+                                retriggers.insert((address_bytes.clone(), storage_location));
                             }
                         }
-                        retriggers
-                    } else {
-                        results_with_indices.push(Err(RPCError::UnknownError(
-                            "invalid trace result for PreStateTracer".to_string(),
-                        )));
-                        continue;
-                    };
+                    }
 
                     Ok(TracedEntryPoint::new(
                         entry_point.clone(),
@@ -1805,6 +1823,142 @@ mod tests {
             !balance.starts_with("0x00"),
             "Balance should not start with leading zeros: {}",
             balance
+        );
+    }
+
+    #[tokio::test]
+    async fn test_trace_records_prestate_accounts_omitted_from_access_list() {
+        let mut server = Server::new_async().await;
+
+        let target_addr = "0x33710096233410f471ad7c137a6b89a58c07e145";
+        let caller_addr = "0x1111111111111111111111111111111111111111";
+        let recipient_addr = "0x82aaaf4666615e9621545ade21dd02acf606c35e";
+        let precompile_addr = "0x0000000000000000000000000000000000000001";
+        let recipient_slot = "0x0000000000000000000000000000000000000000000000000000000000000005";
+
+        // eth_createAccessList omits the value-transfer recipient because no storage slot was read.
+        let access_list_response = format!(
+            r#"{{
+                "jsonrpc": "2.0",
+                "id": 0,
+                "result": {{
+                    "accessList": [
+                        {{
+                            "address": "{target_addr}",
+                            "storageKeys": ["{recipient_slot}"]
+                        }}
+                    ],
+                    "gasUsed": "0x5dc0"
+                }}
+            }}"#
+        );
+
+        // prestateTracer includes the value-transfer recipient, plus caller, zero address, and a
+        // precompile.
+        let trace_response = format!(
+            r#"{{
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": {{
+                    "{target_addr}": {{
+                        "balance": "0x10",
+                        "storage": {{
+                            "{recipient_slot}": "0x00000000000000000000000082aaaf4666615e9621545ade21dd02acf606c35e"
+                        }}
+                    }},
+                    "{recipient_addr}": {{
+                        "balance": "0x0"
+                    }},
+                    "{caller_addr}": {{
+                        "balance": "0x100"
+                    }},
+                    "0x0000000000000000000000000000000000000000": {{
+                        "balance": "0x0"
+                    }},
+                    "{precompile_addr}": {{
+                        "balance": "0x0"
+                    }}
+                }}
+            }}"#
+        );
+
+        let _m = server
+            .mock("POST", "/")
+            .with_status(200)
+            .with_body(format!("[{access_list_response},{trace_response}]"))
+            .expect(1)
+            .create_async()
+            .await;
+
+        let rpc =
+            EthereumRpcClient::new(&server.url()).expect("Failed to create EthereumRpcClient");
+        let tracer = EVMEntrypointService::new_with_config(&rpc, 0, 10);
+
+        let entry_points = vec![EntryPointWithTracingParams::new(
+            EntryPoint::new(
+                format!("{target_addr}:afterSwap()"),
+                Bytes::from_str(target_addr).unwrap(),
+                "afterSwap()".to_string(),
+            ),
+            TracingParams::RPCTracer(RPCTracerParams::new(
+                Some(Bytes::from_str(caller_addr).unwrap()),
+                Bytes::from(&keccak256("afterSwap()")[0..4]),
+            )),
+        )];
+
+        let block_hash =
+            Bytes::from_str("0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef")
+                .unwrap();
+
+        let results = tracer
+            .trace(block_hash, entry_points)
+            .await;
+        _m.assert();
+
+        let traced = results
+            .into_iter()
+            .next()
+            .unwrap()
+            .unwrap();
+        let recipient = Bytes::from_str(recipient_addr).unwrap();
+        let target = Bytes::from_str(target_addr).unwrap();
+        let caller = Bytes::from_str(caller_addr).unwrap();
+        let precompile = Bytes::from_str(precompile_addr).unwrap();
+        let zero = Bytes::from([0u8; 20].as_slice());
+
+        assert!(
+            traced
+                .tracing_result
+                .accessed_slots
+                .contains_key(&recipient),
+            "recipient touched in prestateTracer must be recorded in accessed_slots"
+        );
+        assert!(traced.tracing_result.accessed_slots[&recipient].is_empty());
+        assert_eq!(
+            traced.tracing_result.accessed_slots[&target],
+            HashSet::from([Bytes::from_str(recipient_slot).unwrap()])
+        );
+        assert!(!traced
+            .tracing_result
+            .accessed_slots
+            .contains_key(&caller));
+        assert!(!traced
+            .tracing_result
+            .accessed_slots
+            .contains_key(&precompile));
+        assert!(!traced
+            .tracing_result
+            .accessed_slots
+            .contains_key(&zero));
+        assert!(
+            traced
+                .tracing_result
+                .retriggers
+                .contains(&(
+                    target,
+                    AddressStorageLocation::new(Bytes::from_str(recipient_slot).unwrap(), 12)
+                )),
+            "retrigger on storage slot holding recipient must be detected"
         );
     }
 }
