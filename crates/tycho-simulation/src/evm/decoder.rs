@@ -10,7 +10,9 @@ use alloy::primitives::{Address, U256};
 use thiserror::Error;
 use tokio::sync::{watch, RwLock, RwLockReadGuard};
 use tracing::{debug, error, info, warn};
-use tycho_client::feed::{synchronizer::ComponentWithState, BlockHeader, FeedMessage, HeaderLike};
+use tycho_client::feed::{
+    synchronizer::ComponentWithState, BlockHeader, FeedMessage, HeaderLike, SynchronizerState,
+};
 use tycho_common::{
     dto::{ChangeType, ProtocolStateDelta},
     models::{blockchain::BlockAggregatedChanges, token::Token, Chain},
@@ -107,6 +109,9 @@ where
     /// Live override providers keyed by `protocol_system`. A pool of that protocol subscribes to
     /// its provider at creation time and reads fresh overrides on every simulation.
     override_providers: HashMap<String, Arc<dyn StateOverrideProvider>>,
+    /// Protocol systems to publish an exchange's components under, keyed by exchange. Decoding
+    /// is unaffected: states still decode with the exchange's registered decoder.
+    component_labels: HashMap<String, String>,
     /// Seconds between blocks, used to project a confirmed block header onto the next block when
     /// deriving the execution block for block-sensitive states.
     block_time_secs: u64,
@@ -142,6 +147,7 @@ where
             inclusion_filters: HashMap::new(),
             protocols_skip_unknown_tokens: HashSet::new(),
             override_providers: HashMap::new(),
+            component_labels: HashMap::new(),
             block_time_secs: chain.block_time_secs(),
             chain,
         }
@@ -149,7 +155,7 @@ where
 
     /// The block a quote produced from `header` is expected to execute in.
     ///
-    /// A partial (flashblock) header describes a block that is still open, so a quote can still
+    /// A partial header describes a block that is still open, so a quote can still
     /// land in it. A confirmed header describes a closed block, so the quote targets the next one.
     fn execution_block(&self, header: &BlockHeader) -> BlockContext {
         if header.partial_block_index.is_some() {
@@ -300,6 +306,23 @@ where
             .insert(exchange.to_string(), decoder);
     }
 
+    /// Publishes `exchange`'s components under `protocol_system` instead of the indexer's name.
+    ///
+    /// Used to route a native protocol through another execution path, e.g. `fallback:biconomy`
+    /// for a natively indexed `IPropAMM` venue: the components keep their id, attributes and
+    /// decoder, and only `protocol_system` changes, so the encoder registry picks the other path.
+    pub fn label_components(&mut self, exchange: &str, protocol_system: String) {
+        self.component_labels
+            .insert(exchange.to_string(), protocol_system);
+    }
+
+    fn labelled(&self, exchange: &str, mut component: ProtocolComponent) -> ProtocolComponent {
+        if let Some(label) = self.component_labels.get(exchange) {
+            component.protocol_system = label.clone();
+        }
+        component
+    }
+
     /// Registers a decoder for a given exchange.
     ///
     /// This method maps an exchange identifier to a specific protocol simulation type.
@@ -371,8 +394,52 @@ where
             .all(|predicate| predicate(snapshot))
     }
 
+    /// Picks the header of the block that `msg` advances the decoder to.
+    ///
+    /// A message can hold blocks from several heights: a stream that is behind the others, such
+    /// as one replaying an extractor that is still syncing, sends older blocks next to the newest
+    /// one. Only Ready streams hold the block the round reached, and they can still differ: one
+    /// can send a partial block while another sends a revert. Among them the deepest revert
+    /// wins, and otherwise the highest block and partial index, the same rule the block
+    /// synchronizer advances its history by. A message with no Ready stream uses its newest
+    /// header.
+    fn round_header(msg: &FeedMessage<H>) -> Option<&H> {
+        let ready = msg
+            .state_msgs
+            .iter()
+            .filter_map(|(name, state_msg)| {
+                let Some(SynchronizerState::Ready(block)) = msg.sync_states.get(name) else {
+                    return None;
+                };
+                Some((block, &state_msg.header))
+            });
+        ready
+            .clone()
+            .filter(|(block, _)| block.revert)
+            .min_by_key(|(block, _)| block.number)
+            .or_else(|| ready.max_by_key(|(block, _)| (block.number, block.partial_block_index)))
+            .map(|(_, header)| header)
+            .or_else(|| {
+                msg.state_msgs
+                    .values()
+                    .map(|state_msg| &state_msg.header)
+                    .max_by_key(|header| {
+                        (*header)
+                            .clone()
+                            .block_number_or_timestamp()
+                    })
+            })
+    }
+
     /// Decodes a `FeedMessage` into a `BlockUpdate` containing the updated states of protocol
     /// components
+    ///
+    /// Fails with [`StreamDecodeError::Fatal`] when `msg.state_msgs` is empty: the update takes its
+    /// block from them.
+    ///
+    /// A snapshot decodes only through the decoder registered for its protocol system. A snapshot
+    /// of a protocol with none registered fails with [`StreamDecodeError::Fatal`], or is dropped
+    /// with a warning under `skip_state_decode_failures`.
     pub async fn decode(&self, msg: &FeedMessage<H>) -> Result<Update, StreamDecodeError> {
         // stores all states updated in this tick/msg
         let mut updated_states = HashMap::new();
@@ -381,12 +448,8 @@ where
         let mut contracts_map = HashMap::new();
         let mut msg_failed_components = HashSet::new();
 
-        let header = msg
-            .state_msgs
-            .values()
-            .next()
+        let header = Self::round_header(msg)
             .ok_or_else(|| StreamDecodeError::Fatal("Missing block!".into()))?
-            .header
             .clone();
 
         let block_number = header
@@ -446,7 +509,10 @@ where
                         if tokens.len() == comp.tokens.len() {
                             Ok(Some((
                                 id.clone(),
-                                ProtocolComponent::from_with_tokens(comp.clone(), tokens),
+                                self.labelled(
+                                    protocol.as_str(),
+                                    ProtocolComponent::from_with_tokens(comp.clone(), tokens),
+                                ),
                             )))
                         } else {
                             Ok(None)
@@ -683,9 +749,12 @@ where
                             }
                         }
                     }
-                    let component = ProtocolComponent::from_with_tokens(
-                        snapshot.component.clone(),
-                        component_tokens,
+                    let component = self.labelled(
+                        protocol.as_str(),
+                        ProtocolComponent::from_with_tokens(
+                            snapshot.component.clone(),
+                            component_tokens,
+                        ),
                     );
 
                     // Add new tokens to the simulation engine
@@ -1535,7 +1604,7 @@ impl crate::book::component::PairState for MockProtocolSim {
 mod tests {
     use std::str::FromStr;
 
-    use alloy::primitives::address;
+    use alloy::primitives::{address, aliases::U112};
     use mockall::predicate::*;
     use rstest::*;
     use tycho_client::feed::BlockHeader;
@@ -1693,8 +1762,8 @@ mod tests {
             (
                 "univ2".to_string(),
                 Box::new(crate::evm::protocol::uniswap_v2::state::UniswapV2State::new(
-                    U256::from(1_000_000u64),
-                    U256::from(1_000_000u64),
+                    U112::from(1_000_000u64),
+                    U112::from(1_000_000u64),
                 )) as Box<dyn ProtocolSim>,
             ),
         ]);
@@ -1775,6 +1844,29 @@ mod tests {
         assert_eq!(res2.states.len(), 1);
         assert_eq!(res1.sync_states.len(), 1);
         assert_eq!(res2.sync_states.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_decode_publishes_labelled_components() {
+        let mut decoder = setup_decoder(true).await;
+        decoder.label_components("uniswap_v2", "fallback:uniswap_v2".to_string());
+
+        let msg = load_test_msg("uniswap_v2_snapshot");
+        let update = decoder
+            .decode(&msg)
+            .await
+            .expect("decode failure");
+
+        // The label changes only the protocol system: the id and the decoded state stay.
+        assert_eq!(update.states.len(), 1);
+        let (id, component) = update
+            .new_pairs
+            .iter()
+            .next()
+            .expect("one new pair");
+        assert_eq!(component.protocol_system, "fallback:uniswap_v2");
+        assert_eq!(component.id.to_string(), *id);
+        assert!(update.states.contains_key(id));
     }
 
     #[tokio::test]
@@ -2705,5 +2797,142 @@ mod tests {
         assert!(!decoder.admits("x", &component_with_id("b")));
         assert!(decoder.admits("x", &component_with_id("c")));
         assert!(decoder.admits("y", &component_with_id("a")));
+    }
+
+    /// A message with one empty state message per entry, each at its own header and sync state.
+    fn round_msg(entries: &[(&str, BlockHeader, SynchronizerState)]) -> FeedMessage<BlockHeader> {
+        use tycho_client::feed::synchronizer::{Snapshot, StateSyncMessage};
+
+        FeedMessage {
+            state_msgs: entries
+                .iter()
+                .map(|(name, header, _)| {
+                    (
+                        name.to_string(),
+                        StateSyncMessage {
+                            header: header.clone(),
+                            snapshots: Snapshot {
+                                states: HashMap::new(),
+                                vm_storage: HashMap::new(),
+                            },
+                            deltas: None,
+                            removed_components: HashMap::new(),
+                        },
+                    )
+                })
+                .collect(),
+            sync_states: entries
+                .iter()
+                .map(|(name, _, state)| (name.to_string(), state.clone()))
+                .collect(),
+        }
+    }
+
+    /// Decodes a fresh `round_msg(entries)` 20 times and returns the block of each update. Each
+    /// message has its own `HashMap` seed, so the iteration order of its streams varies.
+    async fn decoded_blocks(entries: &[(&str, BlockHeader, SynchronizerState)]) -> HashSet<u64> {
+        let decoder = TychoStreamDecoder::<BlockHeader>::new(Chain::Ethereum);
+        let mut blocks = HashSet::new();
+        for _ in 0..20 {
+            let update = decoder
+                .decode(&round_msg(entries))
+                .await
+                .expect("decode failed");
+            blocks.insert(update.block_number);
+        }
+        blocks
+    }
+
+    /// A stream far behind the tip, such as one replaying an extractor that is still syncing,
+    /// must not set the block of the update.
+    #[tokio::test]
+    async fn test_decode_with_stream_behind_tip() {
+        let tip = header_at(2_000, 24_000, None);
+        let behind = header_at(1_000, 12_000, None);
+
+        let blocks = decoded_blocks(&[
+            ("uniswap_v2", tip.clone(), SynchronizerState::Ready(tip)),
+            ("ekubo_v3", behind.clone(), SynchronizerState::Stale(behind)),
+        ])
+        .await;
+
+        assert_eq!(blocks, HashSet::from([2_000]));
+    }
+
+    /// After a revert, a Ready stream's header names the block the chain went back to. A stream
+    /// that has not seen the revert yet can hold a higher block, which must not win.
+    #[tokio::test]
+    async fn test_decode_revert_with_delayed_stream_above_it() {
+        let revert = BlockHeader { revert: true, ..header_at(98, 1_176, None) };
+        let delayed = header_at(99, 1_188, None);
+
+        let blocks = decoded_blocks(&[
+            ("uniswap_v2", revert.clone(), SynchronizerState::Ready(revert)),
+            ("ekubo_v3", delayed.clone(), SynchronizerState::Delayed(delayed)),
+        ])
+        .await;
+
+        assert_eq!(blocks, HashSet::from([98]));
+    }
+
+    /// With no Ready stream, the update takes the newest header in the message.
+    #[tokio::test]
+    async fn test_decode_without_ready_stream() {
+        let newer = header_at(2_000, 24_000, None);
+        let older = header_at(1_000, 12_000, None);
+
+        let blocks = decoded_blocks(&[
+            ("uniswap_v2", newer.clone(), SynchronizerState::Delayed(newer)),
+            ("ekubo_v3", older.clone(), SynchronizerState::Stale(older)),
+        ])
+        .await;
+
+        assert_eq!(blocks, HashSet::from([2_000]));
+    }
+
+    /// Ready streams on partials of the same block: the highest partial index sets the block.
+    #[test]
+    fn test_round_header_ready_partials() {
+        let lower = header_at(101, 1_212, Some(1));
+        let higher = BlockHeader { hash: Bytes::from([1u8; 32]), ..header_at(101, 1_212, Some(2)) };
+
+        // Each message has its own `HashMap` seed, so the iteration order of its streams varies.
+        for _ in 0..20 {
+            let msg = round_msg(&[
+                ("uniswap_v2", lower.clone(), SynchronizerState::Ready(lower.clone())),
+                ("ekubo_v3", higher.clone(), SynchronizerState::Ready(higher.clone())),
+            ]);
+            assert_eq!(TychoStreamDecoder::<BlockHeader>::round_header(&msg), Some(&higher));
+        }
+    }
+
+    /// A Ready stream's revert wins over another Ready stream's new block.
+    #[tokio::test]
+    async fn test_decode_ready_revert_and_new_block() {
+        let revert = BlockHeader { revert: true, ..header_at(98, 1_176, None) };
+        let next = header_at(101, 1_212, None);
+
+        let blocks = decoded_blocks(&[
+            ("uniswap_v2", revert.clone(), SynchronizerState::Ready(revert)),
+            ("ekubo_v3", next.clone(), SynchronizerState::Ready(next)),
+        ])
+        .await;
+
+        assert_eq!(blocks, HashSet::from([98]));
+    }
+
+    /// Ready streams reverting to different blocks: the deepest revert sets the block.
+    #[tokio::test]
+    async fn test_decode_ready_reverts_of_different_depths() {
+        let deep = BlockHeader { revert: true, ..header_at(97, 1_164, None) };
+        let shallow = BlockHeader { revert: true, ..header_at(99, 1_188, None) };
+
+        let blocks = decoded_blocks(&[
+            ("uniswap_v2", shallow.clone(), SynchronizerState::Ready(shallow)),
+            ("ekubo_v3", deep.clone(), SynchronizerState::Ready(deep)),
+        ])
+        .await;
+
+        assert_eq!(blocks, HashSet::from([97]));
     }
 }

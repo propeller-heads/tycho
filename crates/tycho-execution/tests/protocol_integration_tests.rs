@@ -9,15 +9,21 @@ use tycho_common::{
 };
 use tycho_execution::encoding::{
     evm::{
+        encoder_builders::TychoRouterEncoderBuilder,
+        swap_encoder::swap_encoder_registry::SwapEncoderRegistry,
         testing_utils::MockRFQState,
         utils::{biguint_to_u256, write_calldata_to_file},
+        ELFOMOFI_FALLBACK_PROTOCOL_SYSTEM, ELFOMOFI_PROTOCOL_SYSTEM, HANJI_ORDERBOOK_ATTRIBUTE,
+        HANJI_PROTOCOL_SYSTEM,
     },
     models::{default_token, Solution, Swap, UserTransferType},
 };
 
 use crate::common::{
-    alice_address, bob_address, dai, encoding::encode_tycho_router_call, eth, eth_chain,
-    get_signer, get_tycho_router_encoder, ondo, pepe, usdc, usdt, wbtc, weth,
+    alice_address, bob_address, dai,
+    encoding::{encode_tycho_router_call, write_solution_calldata, ONE_PERCENT_IN_FEE_UNITS},
+    eth, eth_chain, get_signer, get_tycho_router_encoder, ondo, pepe, usdc, usdg, usds, usdt, wbtc,
+    weth,
 };
 
 #[test]
@@ -490,7 +496,7 @@ fn test_evm_single_encoding_strategy_usv4_grouped_swap() {
         // length of ple encoded swaps without padding
         "00000000000000000000000000000000000000000000000000000000000000a0",
         // Swap data header
-        "f62849f9a0b5bf2913b396098f7c7019b51a820a", // executor address
+        "e79aba453c638458a49af2c18bee8a0ea684df10", // executor address
         // Protocol data
         "a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", // group token in
         "6982508145454ce325ddbe47a25d4ec3d2311933", // group token out
@@ -761,6 +767,127 @@ fn test_single_encoding_strategy_curve() {
 
     let hex_calldata = encode(&calldata);
     write_calldata_to_file("test_single_encoding_strategy_curve", hex_calldata.as_str());
+}
+
+alloy::sol! {
+    struct Grant {
+        address taker;
+        uint8 coin_in;
+        uint256 min_amount_in;
+        uint256 max_amount_in;
+        uint256 fee;
+        uint64 nonce;
+        uint32 deadline;
+    }
+}
+
+#[test]
+fn test_single_encoding_strategy_curve_fynd_grant() {
+    //   USDC ──(curve twocrypto pool with FyndPolicy, granted fee)──> WETH
+    use alloy::{
+        primitives::{Address, U256},
+        signers::{local::PrivateKeySigner, SignerSync as _},
+        sol_types::{eip712_domain, SolStruct as _},
+    };
+
+    // The pool and policy that CurveFyndGrant.t.sol deploys at fork block 26408000, and its
+    // controller key.
+    let pool = "0x7258667ECB50273151d04C8932181F7c5fa2e31c";
+    let policy = Address::from_str("0xF1Fd000000000000000000000000000000C0FFEE").unwrap();
+    let controller = PrivateKeySigner::from_str(
+        "0x1b6f2b1f4a8f0c1e5d3a7b9c2e4f6a8b0c1d3e5f7a9b2c4d6e8f0a1b3c5d7e9f",
+    )
+    .unwrap();
+    let amount_in = U256::from(3_000_000_000_u64);
+    // Timestamp of fork block 26408000, plus 60 s.
+    let deadline = 1_794_596_519_u32;
+
+    let grant = Grant {
+        taker: Address::from_str("0xcd09f75E2BF2A4d11F3AB23f1389FcC1621c0cc2").unwrap(),
+        coin_in: 0,
+        min_amount_in: amount_in,
+        max_amount_in: amount_in,
+        fee: U256::from(100_000_u64),
+        nonce: 1,
+        deadline,
+    };
+    let domain = eip712_domain! {
+        name: "FyndPolicy",
+        version: "1",
+        chain_id: 1,
+        verifying_contract: policy,
+    };
+    let signature = controller
+        .sign_hash_sync(&grant.eip712_signing_hash(&domain))
+        .unwrap();
+
+    let mut user_data = Vec::with_capacity(193);
+    user_data.extend_from_slice(grant.taker.as_slice());
+    user_data.extend_from_slice(&grant.min_amount_in.to_be_bytes::<32>());
+    user_data.extend_from_slice(&grant.max_amount_in.to_be_bytes::<32>());
+    user_data.extend_from_slice(&grant.fee.to_be_bytes::<32>());
+    user_data.extend_from_slice(&grant.nonce.to_be_bytes());
+    user_data.extend_from_slice(&grant.deadline.to_be_bytes());
+    user_data.extend_from_slice(&signature.as_bytes());
+
+    let token_in = usdc();
+    let token_out = weth();
+    let coins = r#"["0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48","0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2"]"#;
+    let static_attributes = HashMap::from([
+        (
+            "factory".to_string(),
+            Bytes::from(
+                "0x98ee851a00abee0d95d08cf4ca2bdce32aeaaf7f"
+                    .as_bytes()
+                    .to_vec(),
+            ),
+        ),
+        ("coins".to_string(), Bytes::from(coins.as_bytes().to_vec())),
+    ]);
+    let component = ProtocolComponent {
+        id: String::from(pool),
+        protocol_system: String::from("vm:curve"),
+        static_attributes,
+        ..Default::default()
+    };
+    let swap = Swap::new(
+        component,
+        default_token(token_in.clone()),
+        default_token(token_out.clone()),
+        BigUint::ZERO,
+    )
+    .with_user_data(Bytes::from(user_data));
+
+    let encoder = get_tycho_router_encoder(Chain::Ethereum);
+    let solution = Solution::new(
+        alice_address(),
+        alice_address(),
+        token_in,
+        token_out,
+        BigUint::from(3_000_000_000_u64),
+        BigUint::from_str("1").unwrap(),
+        // Dummy 1-wei quote with a matching minAmountOut, so any output is accepted
+        BigUint::from_str("1").unwrap(),
+        vec![swap],
+    );
+    let encoded_solution = encoder
+        .encode_solutions(vec![solution.clone()])
+        .unwrap()[0]
+        .clone();
+    let calldata = encode_tycho_router_call(
+        eth_chain().id(),
+        &encoded_solution,
+        &solution,
+        &eth(),
+        None,
+        0,
+        &Bytes::zero(20),
+        &BigUint::ZERO,
+    )
+    .unwrap()
+    .data;
+
+    write_calldata_to_file("test_single_encoding_strategy_curve_fynd_grant", &encode(&calldata));
 }
 
 #[test]
@@ -1219,6 +1346,97 @@ fn test_single_encoding_strategy_bebop_partial_fill() {
 }
 
 #[test]
+fn test_single_encoding_strategy_aqua0() {
+    // Note: This test does not assert anything. It is only used to obtain integration test data
+    // for the Solidity test that replays it at a pinned Arbitrum block.
+    //
+    // 10 USDG -> USDC through Aqua0's live V4 hook, with a binding quote Aqua0 signed for the
+    // live Arbitrum Tycho Router at block 524997010 (deadline 1794908038). Never executed on chain.
+    //
+    //   USDG ───(rfq:aqua0)──> USDC
+
+    let usdg = Bytes::from_str("0x004B506865409877C9fA29bfb1ebA929984B9bbC").unwrap();
+    let usdc = Bytes::from_str("0xaf88d065e77c8cC2239327C5EDb3A432268e5831").unwrap();
+    let router = Bytes::from_str("0x1B82e8C16Ce8E17535C9B6b8AD107f61b0b192B5").unwrap();
+    let amount_in = BigUint::from(10_000_000u64);
+    let amount_out = BigUint::from(9_863_840u64);
+    let hook_data = Bytes::from_str(
+        "0x02dfe74a2cb04a2c6a71d638e9f410dd0f3b846e3cf9c99f3239274c7fb4345b000000000000000000000000000000000000000000000000000000000000008000000000000000000000000000000000000000000000000000000000000002c00000000000000000000000000000000000000000000000000000000000000380000000000000000000000000000000000000000000000000000000000000022000000000000000000000000000000000000000000000000000000000000000204fc120e5bd771623ba0ce613570e4e0de177061c8a24057965f12ada5099235bd0c66cc0582655963e82a87d65ceb484e6125a90aec30c92bddf839ae129fa05d0c66cc0582655963e82a87d65ceb484e6125a90aec30c92bddf839ae129fa050000000000000000000000000000000000000000000000000000000000000001ffffffffffffffffffffffffffffffffffffffffffffffffffffffffff67698000000000000000000000000000000000000000000000000000000001000276a40000000000000000000000000000000000000000fff9bf71c1939e265a7315d7fdab7d29c6bb0d9b83bb6c3d1b2925fb5a5cc28d87b74737dd4a52bc8d3493ce000000000000000000000000000000000000000000000000000000006afc1f860000000000000000000000001b82e8c16ce8e17535c9b6b8ad107f61b0b192b5000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001800000000000000000000000000000000000000000000000000000000000000041637612da7d28faccb88582f16f005b3bd6fb0f6e7e2469104b2c2cb89aacc982300c6a015fa72fde3485485947b510d00325305380aa5971f4f9f5b881e60ea41b0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000010000000000000000000000009b080ef51af94d120ce7b23b9a375bc7b0f8a0440000000000000000000000000000000000000000000000000000000000000000fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffef0fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe000000000000000000000000000000000000000000000000000000002c24d2620000000000000000000000000000000000000000000000000000000000000000",
+    )
+    .unwrap();
+
+    let component = ProtocolComponent {
+        id: "0xbf028d2f0703dfdca04c3acfa262018f07aeb37bf21470c64c4d7fec55b8d525".into(),
+        protocol_system: "rfq:aqua0".into(),
+        static_attributes: HashMap::from([
+            ("key_lp_fee".into(), Bytes::from(100u32.to_be_bytes().to_vec())),
+            ("tick_spacing".into(), Bytes::from(1i32.to_be_bytes().to_vec())),
+            (
+                "hooks".into(),
+                Bytes::from_str("0x90a99a9c0B2Fe748e6600dc4A9A8b814292428C0").unwrap(),
+            ),
+        ]),
+        ..Default::default()
+    };
+    let state = MockRFQState {
+        quote_amount_in: Some(amount_in.clone()),
+        quote_amount_out: amount_out.clone(),
+        // The hook enforces the signed deadline inside the hook data when the calldata replays;
+        // the client's copy of it only has to be unexpired to encode.
+        quote_data: HashMap::from([
+            ("hook_data".to_string(), hook_data),
+            ("deadline_timestamp".to_string(), Bytes::from(u64::MAX.to_be_bytes().to_vec())),
+        ]),
+        level_amount_out: Some(amount_out.clone()),
+        ..Default::default()
+    };
+    let swap = Swap::new(
+        component,
+        default_token(usdg.clone()),
+        default_token(usdc.clone()),
+        BigUint::ZERO,
+    )
+    .with_estimated_amount_in(amount_in.clone())
+    .with_protocol_state(Arc::new(state));
+
+    let registry = SwapEncoderRegistry::new_with_defaults(Chain::Arbitrum).unwrap();
+    let encoder = TychoRouterEncoderBuilder::new()
+        .chain(Chain::Arbitrum)
+        .swap_encoder_registry(registry)
+        .router_address(router)
+        .build()
+        .unwrap();
+    let solution = Solution::new(
+        alice_address(),
+        alice_address(),
+        usdg,
+        usdc,
+        amount_in,
+        amount_out.clone(),
+        amount_out,
+        vec![swap],
+    );
+    let encoded_solution = encoder
+        .encode_solutions(vec![solution.clone()])
+        .unwrap()[0]
+        .clone();
+    let calldata = encode_tycho_router_call(
+        Chain::Arbitrum.id(),
+        &encoded_solution,
+        &solution,
+        &Bytes::zero(20),
+        None,
+        0,
+        &Bytes::zero(20),
+        &BigUint::ZERO,
+    )
+    .unwrap()
+    .data;
+
+    write_calldata_to_file("test_single_encoding_strategy_aqua0", encode(&calldata).as_str());
+}
+
+#[test]
 fn test_single_encoding_strategy_hashflow() {
     // Note: This test does not assert anything. It is only used to obtain
     // integration test data for our router solidity test.
@@ -1610,6 +1828,167 @@ fn test_single_encoding_strategy_bopamm_weth_usdc() {
     write_calldata_to_file("test_single_encoding_strategy_bopamm_weth_usdc", hex_calldata.as_str());
 }
 
+fn dollarstore_component(id: &str) -> ProtocolComponent {
+    ProtocolComponent {
+        id: String::from(id),
+        protocol_system: String::from("dollarstore"),
+        ..Default::default()
+    }
+}
+
+/// keccak256(store, USDC, USDG): the USDC/USDG pair on the DollarStore spoke.
+const DOLLARSTORE_USDC_USDG: &str =
+    "0x097cc630397efe83d759e75de6f9f996bb350abdd015a099f837a2a69c42d5e4";
+/// keccak256(store, USDC, USDS): the USDC/USDS pair on the DollarStore hub.
+const DOLLARSTORE_USDC_USDS: &str =
+    "0x48883064a1a16978e8857f235d726998fd83be81c77ef5303f7b5d151b7e0b1a";
+
+/// Writes the router calldata of `solution` on Ethereum. A `client_fee_units` fee has its terms
+/// signed by `get_signer()`; `None` takes no fee and signs nothing.
+fn write_ethereum_calldata(name: &str, solution: &Solution, client_fee_units: Option<u32>) {
+    let signer = client_fee_units.map(|_| get_signer());
+    write_solution_calldata(name, eth_chain(), solution, signer, client_fee_units.unwrap_or(0));
+}
+
+/// Writes, with `write_ethereum_calldata`, a route from Alice to Alice through `hops`: a
+/// DollarStore pair and the tokens in and out of each hop. The expected output is the route's
+/// output before any client fee; DollarStore swaps whole units 1:1.
+fn write_dollarstore_calldata(
+    name: &str,
+    hops: Vec<(&str, Bytes, Bytes)>,
+    amount_in: BigUint,
+    expected_amount_out: BigUint,
+    min_amount_out: BigUint,
+    client_fee_units: Option<u32>,
+) {
+    let token_in = hops[0].1.clone();
+    let token_out = hops[hops.len() - 1].2.clone();
+    let swaps = hops
+        .into_iter()
+        .map(|(pair, hop_in, hop_out)| {
+            Swap::new(
+                dollarstore_component(pair),
+                default_token(hop_in),
+                default_token(hop_out),
+                BigUint::ZERO,
+            )
+        })
+        .collect();
+    let solution = Solution::new(
+        alice_address(),
+        alice_address(),
+        token_in,
+        token_out,
+        amount_in,
+        expected_amount_out,
+        min_amount_out,
+        swaps,
+    );
+    write_ethereum_calldata(name, &solution, client_fee_units);
+}
+
+/// DollarStore routes without a client fee. Each pays 10,000 out 1:1, so the minimum is the whole
+/// output.
+#[rstest::rstest]
+// USDC -> (DollarStore spoke) -> USDG.
+#[case::usdc_usdg(
+    "test_single_encoding_strategy_dollarstore_usdc_usdg",
+    vec![(DOLLARSTORE_USDC_USDG, usdc(), usdg())],
+    "10000000000"
+)]
+// USDS -> (DollarStore hub) -> USDC with 123 wei past whole units: the store takes the whole units
+// and the remainder stays at the router.
+#[case::usds_usdc_sub_unit(
+    "test_single_encoding_strategy_dollarstore_usds_usdc_sub_unit",
+    vec![(DOLLARSTORE_USDC_USDS, usds(), usdc())],
+    "10000000000000000000123"
+)]
+// USDS -> (DollarStore hub) -> USDC -> (DollarStore spoke) -> USDG.
+#[case::usds_usdc_usdg(
+    "test_sequential_encoding_strategy_dollarstore_usds_usdc_usdg",
+    vec![(DOLLARSTORE_USDC_USDS, usds(), usdc()), (DOLLARSTORE_USDC_USDG, usdc(), usdg())],
+    "10000000000000000000000"
+)]
+fn test_encoding_strategy_dollarstore(
+    #[case] name: &str,
+    #[case] hops: Vec<(&str, Bytes, Bytes)>,
+    #[case] amount_in: &str,
+) {
+    let out = BigUint::from(10_000_000_000_u64);
+    write_dollarstore_calldata(
+        name,
+        hops,
+        BigUint::from_str(amount_in).unwrap(),
+        out.clone(),
+        out,
+        None,
+    );
+}
+
+/// USDC -> (DollarStore) -> USDG, 10,000 USDC in and out, with the client taking 1% (100 USDG)
+/// into the router's vault. The minimum output is exactly what Alice then receives, so the
+/// slippage check binds: `binding_min` writes it, and `one_above` asks for one unit more, which the
+/// router refuses.
+#[rstest::rstest]
+#[case::binding_min(
+    "test_single_encoding_strategy_dollarstore_usdc_usdg_with_client_fee",
+    9_900_000_000
+)]
+#[case::one_above(
+    "test_single_encoding_strategy_dollarstore_usdc_usdg_min_out_one_above",
+    9_900_000_001
+)]
+fn test_single_encoding_strategy_dollarstore_client_fee(
+    #[case] name: &str,
+    #[case] min_amount_out: u64,
+) {
+    write_dollarstore_calldata(
+        name,
+        vec![(DOLLARSTORE_USDC_USDG, usdc(), usdg())],
+        BigUint::from(10_000_000_000_u64),
+        BigUint::from(10_000_000_000_u64),
+        BigUint::from(min_amount_out),
+        Some(ONE_PERCENT_IN_FEE_UNITS),
+    );
+}
+
+/// USDC -> USDS, 10,000 USDC split 60% through the DollarStore hub and the rest through Sky's
+/// `UsdsPsmWrapper`; both pay 1:1, so the minimum is the whole 10,000 USDS.
+#[test]
+fn test_split_encoding_strategy_dollarstore_sky_usdc_usds() {
+    let wrapper = sky_component(
+        "0xa188eec8f81263234da3622a406892f3d630f98c",
+        "psm_wrapper",
+        "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+    );
+    let swaps = vec![
+        Swap::new(
+            dollarstore_component(DOLLARSTORE_USDC_USDS),
+            default_token(usdc()),
+            default_token(usds()),
+            BigUint::ZERO,
+        )
+        .with_split(0.6),
+        Swap::new(wrapper, default_token(usdc()), default_token(usds()), BigUint::ZERO),
+    ];
+    let out = BigUint::from_str("10000000000000000000000").unwrap();
+    let solution = Solution::new(
+        alice_address(),
+        alice_address(),
+        usdc(),
+        usds(),
+        BigUint::from(10_000_000_000_u64),
+        out.clone(),
+        out,
+        swaps,
+    );
+    write_ethereum_calldata(
+        "test_split_encoding_strategy_dollarstore_sky_usdc_usds",
+        &solution,
+        None,
+    );
+}
+
 fn ring_swap_v2_component() -> ProtocolComponent {
     let mut static_attributes = HashMap::new();
     static_attributes.insert(
@@ -1859,8 +2238,8 @@ fn test_single_encoding_strategy_propamm_weth_usdc() {
 #[test]
 fn test_single_encoding_strategy_biconomy_weth_usdc() {
     // WETH -> (Biconomy PropAMM venue, push-payment IPropAMM) -> USDC
-    let token_in = weth();
-    let token_out = usdc();
+    let token_in = weth_on_base();
+    let token_out = usdc_on_base();
 
     // The mock venue address used by the BiconomyRouterTest Foundry test.
     let venue = "2222222222222222222222222222222222222222";
@@ -1879,7 +2258,7 @@ fn test_single_encoding_strategy_biconomy_weth_usdc() {
         BigUint::ZERO,
     );
 
-    let encoder = get_tycho_router_encoder(Chain::Ethereum);
+    let encoder = get_tycho_router_encoder(Chain::Base);
     let solution = Solution::new(
         alice_address(),
         alice_address(),
@@ -1898,7 +2277,7 @@ fn test_single_encoding_strategy_biconomy_weth_usdc() {
         .clone();
 
     let calldata = encode_tycho_router_call(
-        eth_chain().id(),
+        Chain::Base.id(),
         &encoded_solution,
         &solution,
         &eth(),
@@ -2053,8 +2432,8 @@ fn test_single_encoding_strategy_slipstreams() {
         static_attributes,
         ..Default::default()
     };
-    let token_in = Bytes::from("0x4200000000000000000000000000000000000006");
-    let token_out = Bytes::from("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
+    let token_in = weth_on_base();
+    let token_out = usdc_on_base();
     let swap = Swap::new(
         slipstreams_pool,
         default_token(token_in.clone()),
@@ -2108,8 +2487,8 @@ fn test_single_encoding_strategy_aero_cl() {
         )]),
         ..Default::default()
     };
-    let weth = Bytes::from("0x4200000000000000000000000000000000000006");
-    let cbbtc = Bytes::from("0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf");
+    let weth = weth_on_base();
+    let cbbtc = cbbtc_on_base();
     let swap =
         Swap::new(pool, default_token(weth.clone()), default_token(cbbtc.clone()), BigUint::ZERO);
 
@@ -2168,9 +2547,9 @@ fn test_sequential_encoding_strategy_aero_cl() {
         )]),
         ..Default::default()
     };
-    let weth = Bytes::from("0x4200000000000000000000000000000000000006");
-    let usdc = Bytes::from("0x833589fcd6edb6e08f4c7c32d4f71b54bda02913");
-    let cbbtc = Bytes::from("0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf");
+    let weth = weth_on_base();
+    let usdc = usdc_on_base();
+    let cbbtc = cbbtc_on_base();
     let swap1 = Swap::new(
         weth_usdc_pool,
         default_token(weth.clone()),
@@ -2230,8 +2609,8 @@ fn test_sequential_encoding_strategy_slipstreams() {
         )]),
         ..Default::default()
     };
-    let weth = Bytes::from("0x4200000000000000000000000000000000000006");
-    let usdc = Bytes::from("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
+    let weth = weth_on_base();
+    let usdc = usdc_on_base();
     let swap1 = Swap::new(
         slipstreams_weth_usdc_pool,
         default_token(weth.clone()),
@@ -2247,7 +2626,7 @@ fn test_sequential_encoding_strategy_slipstreams() {
         )]),
         ..Default::default()
     };
-    let btc = Bytes::from("0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf");
+    let btc = cbbtc_on_base();
     let swap2 = Swap::new(
         slipstreams_cbbtc_usdc_pool,
         default_token(usdc),
@@ -2411,8 +2790,8 @@ fn test_single_encoding_strategy_aero_basic() {
         protocol_system: String::from("aero_basic"),
         ..Default::default()
     };
-    let weth = Bytes::from("0x4200000000000000000000000000000000000006");
-    let usdc = Bytes::from("0x833589fcd6edb6e08f4c7c32d4f71b54bda02913");
+    let weth = weth_on_base();
+    let usdc = usdc_on_base();
     let swap = Swap::new(
         weth_usdc_pool,
         default_token(weth.clone()),
@@ -2468,8 +2847,8 @@ fn test_sequential_encoding_strategy_aero_basic() {
         ..Default::default()
     };
     let dola = Bytes::from("0x4621b7a9c75199271f773ebd9a499dbd165c3191");
-    let usdc = Bytes::from("0x833589fcd6edb6e08f4c7c32d4f71b54bda02913");
-    let weth = Bytes::from("0x4200000000000000000000000000000000000006");
+    let usdc = usdc_on_base();
+    let weth = weth_on_base();
     let swap1 = Swap::new(
         dola_usdc_pool,
         default_token(dola.clone()),
@@ -3669,22 +4048,22 @@ fn test_single_encoding_strategy_metric() {
     // WETH -> USDC via Metric RFQ on Base (WETH/USDC pool 0x600668, MetricOmm interface).
     // Under the heartbeat model the pool relies on its on-chain price at the fork block, so no
     // signed oracle update is encoded.
-    let weth_base = Bytes::from_str("0x4200000000000000000000000000000000000006").unwrap();
-    let usdc_base = Bytes::from_str("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913").unwrap();
+    let weth = weth_on_base();
+    let usdc = usdc_on_base();
 
     let metric_component = ProtocolComponent {
         id: String::from("0x600668566fc5E9d471A1A235937221e39aC0ed04"),
         protocol_system: String::from("rfq:metric"),
         // Token order must match the pool's token0/token1 so the encoder can
         // derive the swap direction (WETH = token0, USDC = token1).
-        tokens: vec![weth_base.clone(), usdc_base.clone()],
+        tokens: vec![weth.clone(), usdc.clone()],
         ..Default::default()
     };
 
     let swap = Swap::new(
         metric_component,
-        default_token(weth_base.clone()),
-        default_token(usdc_base.clone()),
+        default_token(weth.clone()),
+        default_token(usdc.clone()),
         BigUint::ZERO,
     );
 
@@ -3693,8 +4072,8 @@ fn test_single_encoding_strategy_metric() {
     let solution = Solution::new(
         Bytes::from_str("0xcd09f75E2BF2A4d11F3AB23f1389FcC1621c0cc2").unwrap(),
         Bytes::from_str("0xcd09f75E2BF2A4d11F3AB23f1389FcC1621c0cc2").unwrap(),
-        weth_base,
-        usdc_base,
+        weth,
+        usdc,
         // 1 WETH, well within the pool's USDC-side inventory at the fork block.
         BigUint::from_str("1_000000000000000000").unwrap(),
         BigUint::from_str("1000").unwrap(),
@@ -4400,22 +4779,141 @@ fn test_sequential_encoding_strategy_sky() {
     write_calldata_to_file("test_sequential_encoding_strategy_sky", hex_calldata.as_str());
 }
 
-/// Writes the calldata of a single BaiBai swap on the WETH pair under `name`.
-fn write_baibai_single_swap(name: &str, sell_base: bool, amount: u64) {
-    let base = Bytes::from("0x4200000000000000000000000000000000000006");
-    let quote = Bytes::from("0x833589fcd6edb6e08f4c7c32d4f71b54bda02913");
-    let (token_in, token_out) =
-        if sell_base { (base.clone(), quote.clone()) } else { (quote.clone(), base.clone()) };
+/// A swap on ElFomoFi's Base book of `base` against USDC, selling `token_in` for `token_out`, as
+/// `protocol_system` labels it, with `user_data` when given.
+fn elfomofi_swap_as(
+    protocol_system: &str,
+    base: Bytes,
+    token_in: Bytes,
+    token_out: Bytes,
+    user_data: Option<String>,
+) -> Swap {
     let swap = Swap::new(
         ProtocolComponent {
-            protocol_system: "baibai".into(),
-            static_attributes: HashMap::from([("base".into(), base), ("quote".into(), quote)]),
+            protocol_system: protocol_system.into(),
+            chain: Chain::Base,
+            tokens: vec![base, usdc_on_base()],
             ..Default::default()
         },
-        default_token(token_in.clone()),
-        default_token(token_out.clone()),
+        default_token(token_in),
+        default_token(token_out),
         BigUint::ZERO,
     );
+    match user_data {
+        Some(data) => swap.with_user_data(Bytes::from(data.into_bytes())),
+        None => swap,
+    }
+}
+
+/// A swap on ElFomoFi's Base book of `base` against USDC through `ElfomofiExecutor`.
+fn elfomofi_swap(base: Bytes, token_in: Bytes, token_out: Bytes) -> Swap {
+    elfomofi_swap_as(ELFOMOFI_PROTOCOL_SYSTEM, base, token_in, token_out, None)
+}
+
+/// Sells 0.1 WETH for USDC on ElFomoFi's Base book.
+#[test]
+fn test_single_encoding_strategy_elfomofi() {
+    write_route_on_base(
+        "test_single_encoding_strategy_elfomofi",
+        100_000_000_000_000_000,
+        vec![elfomofi_swap(weth_on_base(), weth_on_base(), usdc_on_base())],
+    );
+}
+
+/// Sells 0.01 cbBTC for USDC on ElFomoFi's Base cbBTC book, then that USDC for WETH on its WETH
+/// book: the second hop is funded by the first hop's output.
+#[test]
+fn test_sequential_encoding_strategy_elfomofi() {
+    write_route_on_base(
+        "test_sequential_encoding_strategy_elfomofi",
+        1_000_000,
+        vec![
+            elfomofi_swap(cbbtc_on_base(), cbbtc_on_base(), usdc_on_base()),
+            elfomofi_swap(weth_on_base(), usdc_on_base(), weth_on_base()),
+        ],
+    );
+}
+
+/// Uniswap V3's USDC/WETH pool on Base at 0.05%, the fallback of the ElFomoFi WETH legs.
+const BASE_USDC_WETH_USV3: &str = "0xd0b53d9277642d899df5c87a3966a349a798f224";
+/// Uniswap V3's cbBTC/USDC pool on Base at 0.05%, the fallback of the ElFomoFi cbBTC legs.
+const BASE_CBBTC_USDC_USV3: &str = "0xfbb6eed8e7aa03b138556eedaf5d271a5e1e43ef";
+
+/// An ElFomoFi swap through its fallback router, with `user_data` naming the Uniswap V3 `pool`.
+fn elfomofi_fallback_swap(base: Bytes, token_in: Bytes, token_out: Bytes, pool: &str) -> Swap {
+    elfomofi_swap_as(
+        ELFOMOFI_FALLBACK_PROTOCOL_SYSTEM,
+        base,
+        token_in,
+        token_out,
+        Some(format!(r#"{{"fallback_protocol":"uniswap_v3","pool":"{pool}"}}"#)),
+    )
+}
+
+/// Sells 0.1 WETH for USDC through ElFomoFi's fallback router.
+#[test]
+fn test_single_encoding_strategy_elfomofi_fallback_sell_weth() {
+    write_route_on_base(
+        "test_single_encoding_strategy_elfomofi_fallback_sell_weth",
+        100_000_000_000_000_000,
+        vec![elfomofi_fallback_swap(
+            weth_on_base(),
+            weth_on_base(),
+            usdc_on_base(),
+            BASE_USDC_WETH_USV3,
+        )],
+    );
+}
+
+/// Buys WETH with 300 USDC through ElFomoFi's fallback router.
+#[test]
+fn test_single_encoding_strategy_elfomofi_fallback_buy_weth() {
+    write_route_on_base(
+        "test_single_encoding_strategy_elfomofi_fallback_buy_weth",
+        300_000_000,
+        vec![elfomofi_fallback_swap(
+            weth_on_base(),
+            usdc_on_base(),
+            weth_on_base(),
+            BASE_USDC_WETH_USV3,
+        )],
+    );
+}
+
+/// The route of `test_sequential_encoding_strategy_elfomofi`, both hops through ElFomoFi's
+/// fallback router: the second hop is funded by the first hop's output.
+#[test]
+fn test_sequential_encoding_strategy_elfomofi_fallback() {
+    write_route_on_base(
+        "test_sequential_encoding_strategy_elfomofi_fallback",
+        1_000_000,
+        vec![
+            elfomofi_fallback_swap(
+                cbbtc_on_base(),
+                cbbtc_on_base(),
+                usdc_on_base(),
+                BASE_CBBTC_USDC_USV3,
+            ),
+            elfomofi_fallback_swap(
+                weth_on_base(),
+                usdc_on_base(),
+                weth_on_base(),
+                BASE_USDC_WETH_USV3,
+            ),
+        ],
+    );
+}
+
+/// Writes the calldata of `swaps`, encoded as one route on Base for Bob, under `name`. The route
+/// sells `amount` of the first swap's input for the last swap's output, with a minimum of 1.
+fn write_route_on_base(name: &str, amount: u64, swaps: Vec<Swap>) {
+    let token_in = swaps[0].token_in().address.clone();
+    let token_out = swaps
+        .last()
+        .expect("a route has a swap")
+        .token_out()
+        .address
+        .clone();
     let solution = Solution::new(
         bob_address(),
         bob_address(),
@@ -4424,96 +4922,178 @@ fn write_baibai_single_swap(name: &str, sell_base: bool, amount: u64) {
         BigUint::from(amount),
         BigUint::from(1u8),
         BigUint::from(1u8),
-        vec![swap],
+        swaps,
     );
-    let encoded = get_tycho_router_encoder(Chain::Base)
-        .encode_solutions(vec![solution.clone()])
-        .unwrap()
-        .remove(0);
-    let calldata = encode_tycho_router_call(
-        Chain::Base.id(),
-        &encoded,
-        &solution,
-        &eth(),
-        None,
-        0,
-        &Bytes::zero(20),
-        &BigUint::ZERO,
+    write_solution_calldata(name, Chain::Base, &solution, None, 0);
+}
+
+fn weth_on_base() -> Bytes {
+    Bytes::from("0x4200000000000000000000000000000000000006")
+}
+
+fn usdc_on_base() -> Bytes {
+    Bytes::from("0x833589fcd6edb6e08f4c7c32d4f71b54bda02913")
+}
+
+fn cbbtc_on_base() -> Bytes {
+    Bytes::from("0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf")
+}
+
+/// A swap on BaiBai's `base` pair, selling `token_in` for `token_out`.
+fn baibai_swap(base: Bytes, token_in: Bytes, token_out: Bytes) -> Swap {
+    Swap::new(
+        ProtocolComponent {
+            protocol_system: "pamm:baibai".into(),
+            static_attributes: HashMap::from([
+                ("base".into(), base),
+                ("quote".into(), usdc_on_base()),
+            ]),
+            ..Default::default()
+        },
+        default_token(token_in),
+        default_token(token_out),
+        BigUint::ZERO,
     )
-    .unwrap()
-    .data;
-    write_calldata_to_file(name, &encode(calldata));
 }
 
 #[test]
 fn test_single_encoding_strategy_baibai_sell_base() {
-    write_baibai_single_swap(
+    write_route_on_base(
         "test_single_encoding_strategy_baibai_sell_base",
-        true,
         10_000_000_000_000_000,
+        vec![baibai_swap(weth_on_base(), weth_on_base(), usdc_on_base())],
     );
 }
 
 #[test]
 fn test_single_encoding_strategy_baibai_buy_base() {
-    write_baibai_single_swap("test_single_encoding_strategy_baibai_buy_base", false, 10_000_000);
+    write_route_on_base(
+        "test_single_encoding_strategy_baibai_buy_base",
+        10_000_000,
+        vec![baibai_swap(weth_on_base(), usdc_on_base(), weth_on_base())],
+    );
 }
 
 #[test]
 fn test_sequential_encoding_strategy_baibai() {
-    // WETH -> (BaiBai WETH pair) -> USDC -> (BaiBai cbBTC pair) -> cbBTC
-    let weth = Bytes::from("0x4200000000000000000000000000000000000006");
-    let usdc = Bytes::from("0x833589fcd6edb6e08f4c7c32d4f71b54bda02913");
-    let cbbtc = Bytes::from("0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf");
-    let pair = |base: &Bytes| ProtocolComponent {
-        protocol_system: "baibai".into(),
-        static_attributes: HashMap::from([
-            ("base".into(), base.clone()),
-            ("quote".into(), usdc.clone()),
-        ]),
+    // cbBTC -> (Aerodrome Slipstreams cbBTC/USDC) -> USDC -> (BaiBai WETH/USDC) -> WETH
+    let slipstreams_cbbtc_usdc_pool = ProtocolComponent {
+        id: String::from("0x4e962BB3889Bf030368F56810A9c96B83CB3E778"),
+        protocol_system: String::from("aerodrome_slipstreams"),
+        static_attributes: HashMap::from([(
+            "tick_spacing".to_string(),
+            Bytes::from(BigInt::from(100).to_signed_bytes_be()),
+        )]),
         ..Default::default()
     };
-    let sell_weth = Swap::new(
-        pair(&weth),
-        default_token(weth.clone()),
-        default_token(usdc.clone()),
-        BigUint::ZERO,
+    write_route_on_base(
+        "test_sequential_encoding_strategy_baibai",
+        100_000,
+        vec![
+            Swap::new(
+                slipstreams_cbbtc_usdc_pool,
+                default_token(cbbtc_on_base()),
+                default_token(usdc_on_base()),
+                BigUint::ZERO,
+            ),
+            baibai_swap(weth_on_base(), usdc_on_base(), weth_on_base()),
+        ],
     );
-    let buy_cbbtc = Swap::new(
-        pair(&cbbtc),
-        default_token(usdc.clone()),
-        default_token(cbbtc.clone()),
-        BigUint::ZERO,
-    );
-    let encoder = get_tycho_router_encoder(Chain::Base);
-    let solution = Solution::new(
-        bob_address(),
-        bob_address(),
-        weth,
-        cbbtc,
-        BigUint::from(10_000_000_000_000_000u64),
-        BigUint::from(1u8),
-        BigUint::from(1u8),
-        vec![sell_weth, buy_cbbtc],
-    );
+}
 
-    let encoded = encoder
-        .encode_solutions(vec![solution.clone()])
-        .unwrap()
-        .remove(0);
-    let calldata = encode_tycho_router_call(
-        Chain::Base.id(),
-        &encoded,
-        &solution,
-        &eth(),
-        None,
-        0,
-        &Bytes::zero(20),
-        &BigUint::ZERO,
-    )
-    .unwrap()
-    .data;
-    write_calldata_to_file("test_sequential_encoding_strategy_baibai", &encode(calldata));
+const HANJI_ETH_USDC: &str = "0x6a6951db3bb99f76a8ccb9f8a8399b613666298b";
+const HANJI_CBBTC_USDC: &str = "0x15c8cb4e336b1e478d155d813830129fb225eee3";
+const HANJI_CBBTC_ETH: &str = "0xf455b3c0756908c6a2f44a7f7390053cfe354eea";
+
+/// A swap on the Hanji market behind `orderbook`, whose tokens are `base_token` then
+/// `quote_token` (native ETH as the zero address, as the book feed publishes it), selling the base
+/// token when `sell_base`.
+fn hanji_swap(orderbook: &str, base_token: Bytes, quote_token: Bytes, sell_base: bool) -> Swap {
+    let (token_in, token_out) = if sell_base {
+        (base_token.clone(), quote_token.clone())
+    } else {
+        (quote_token.clone(), base_token.clone())
+    };
+    let market = ProtocolComponent {
+        protocol_system: HANJI_PROTOCOL_SYSTEM.into(),
+        tokens: vec![base_token, quote_token],
+        static_attributes: HashMap::from([(
+            HANJI_ORDERBOOK_ATTRIBUTE.into(),
+            Bytes::from(orderbook),
+        )]),
+        ..Default::default()
+    };
+    Swap::new(market, default_token(token_in), default_token(token_out), BigUint::ZERO)
+}
+
+#[test]
+fn test_single_encoding_strategy_hanji_sell_eth() {
+    write_route_on_base(
+        "test_single_encoding_strategy_hanji_sell_eth",
+        1_000_000_000_000_000_000,
+        vec![hanji_swap(HANJI_ETH_USDC, eth(), usdc_on_base(), true)],
+    );
+}
+
+#[test]
+fn test_single_encoding_strategy_hanji_buy_eth() {
+    write_route_on_base(
+        "test_single_encoding_strategy_hanji_buy_eth",
+        1_000_000_000,
+        vec![hanji_swap(HANJI_ETH_USDC, eth(), usdc_on_base(), false)],
+    );
+}
+
+#[test]
+fn test_single_encoding_strategy_hanji_sell_cbbtc() {
+    write_route_on_base(
+        "test_single_encoding_strategy_hanji_sell_cbbtc",
+        1_000_000,
+        vec![hanji_swap(HANJI_CBBTC_USDC, cbbtc_on_base(), usdc_on_base(), true)],
+    );
+}
+
+#[test]
+fn test_single_encoding_strategy_hanji_buy_cbbtc() {
+    write_route_on_base(
+        "test_single_encoding_strategy_hanji_buy_cbbtc",
+        1_000_000_000,
+        vec![hanji_swap(HANJI_CBBTC_USDC, cbbtc_on_base(), usdc_on_base(), false)],
+    );
+}
+
+/// cbBTC/ETH has native ETH as its quote: selling cbBTC pays out native ETH.
+#[test]
+fn test_single_encoding_strategy_hanji_sell_cbbtc_for_eth() {
+    write_route_on_base(
+        "test_single_encoding_strategy_hanji_sell_cbbtc_for_eth",
+        1_000_000,
+        vec![hanji_swap(HANJI_CBBTC_ETH, cbbtc_on_base(), eth(), true)],
+    );
+}
+
+/// Buying cbBTC with native ETH sends it as `msg.value`.
+#[test]
+fn test_single_encoding_strategy_hanji_buy_cbbtc_with_eth() {
+    write_route_on_base(
+        "test_single_encoding_strategy_hanji_buy_cbbtc_with_eth",
+        100_000_000_000_000_000,
+        vec![hanji_swap(HANJI_CBBTC_ETH, cbbtc_on_base(), eth(), false)],
+    );
+}
+
+/// ETH -> (Hanji ETH/USDC) -> USDC -> (Hanji cbBTC/USDC) -> cbBTC: the second hop is funded by
+/// the first hop's output at the router, which it approves to the second orderbook.
+#[test]
+fn test_sequential_encoding_strategy_hanji() {
+    write_route_on_base(
+        "test_sequential_encoding_strategy_hanji",
+        1_000_000_000_000_000_000,
+        vec![
+            hanji_swap(HANJI_ETH_USDC, eth(), usdc_on_base(), true),
+            hanji_swap(HANJI_CBBTC_USDC, cbbtc_on_base(), usdc_on_base(), false),
+        ],
+    );
 }
 
 /// Infinity static attributes: LP fee and the `parameters` word with the low byte of the tick
@@ -4536,7 +5116,7 @@ fn test_single_encoding_strategy_pancakeswap_infinity_bin_eth_in() {
     //
     // Native input settles by value in the Vault callback. The Forge test runs a USDC -> ETH leg
     // first, since only the USDC it leaves in the pool lets ETH -> USDC fill at the fork block.
-    let base_usdc = Bytes::from("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
+    let usdc = usdc_on_base();
 
     // Live Base ETH/USDC Bin pool: LP fee 201, bin step 10.
     let swap = Swap::new(
@@ -4547,7 +5127,7 @@ fn test_single_encoding_strategy_pancakeswap_infinity_bin_eth_in() {
             ..Default::default()
         },
         default_token(eth()),
-        default_token(base_usdc.clone()),
+        default_token(usdc.clone()),
         BigUint::ZERO,
     );
 
@@ -4557,7 +5137,7 @@ fn test_single_encoding_strategy_pancakeswap_infinity_bin_eth_in() {
         bob_address(),
         bob_address(),
         eth(),
-        base_usdc,
+        usdc,
         BigUint::from(15_208_480_279_872u64),
         // The swap's output after the Forge test's first leg, so the replay must match it exactly.
         BigUint::from(49_999u64),
@@ -4598,8 +5178,8 @@ fn test_sequential_encoding_strategy_pancakeswap_infinity_cl_to_bin() {
     //
     // Two Infinity hops, so two vault locks back to back, ending in native ETH. The encoder
     // rebuilds each PoolKey from the static attributes; the component ids are not encoded.
-    let base_usdt = Bytes::from("0xfde4C96c8593536E31F229EA8f37b2ADa2699bb2");
-    let base_usdc = Bytes::from("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
+    let usdt = Bytes::from("0xfde4C96c8593536E31F229EA8f37b2ADa2699bb2");
+    let usdc = usdc_on_base();
 
     // Live Base USDC/USDT CL pool: LP fee 5, tick spacing 2.
     let cl_swap = Swap::new(
@@ -4609,8 +5189,8 @@ fn test_sequential_encoding_strategy_pancakeswap_infinity_cl_to_bin() {
             static_attributes: pancakeswap_infinity_attributes(5, 2),
             ..Default::default()
         },
-        default_token(base_usdt.clone()),
-        default_token(base_usdc.clone()),
+        default_token(usdt.clone()),
+        default_token(usdc.clone()),
         BigUint::ZERO,
     );
     // Live Base ETH/USDC Bin pool: LP fee 201, bin step 10.
@@ -4621,7 +5201,7 @@ fn test_sequential_encoding_strategy_pancakeswap_infinity_cl_to_bin() {
             static_attributes: pancakeswap_infinity_attributes(201, 10),
             ..Default::default()
         },
-        default_token(base_usdc),
+        default_token(usdc),
         default_token(eth()),
         BigUint::ZERO,
     );
@@ -4633,7 +5213,7 @@ fn test_sequential_encoding_strategy_pancakeswap_infinity_cl_to_bin() {
     let solution = Solution::new(
         alice_address(),
         bob_address(),
-        base_usdt,
+        usdt,
         eth(),
         BigUint::from(100_000u64),
         // The route's output at the Forge test's fork block, so the replay must match it exactly.
@@ -4756,5 +5336,214 @@ fn test_single_encoding_strategy_euclid_partial_fill() {
     write_euclid_calldata(
         BigUint::from_str(EUCLID_QUOTE_AMOUNT_IN).unwrap() / BigUint::from(2u64),
         "test_single_encoding_strategy_euclid_partial_fill",
+    );
+}
+
+/// Montra launch pools and tokens on Elysium the router tests swap through. Expected outputs
+/// are V4Quoter 0x379F556c5a748BD7Cc9baF0F7A344094Ac1814f5 `quoteExactInputSingle` (one hop) and
+/// `quoteExactInput` (two hops) results at Elysium block 6024400, the fork block of
+/// UniswapV4Montra.t.sol.
+mod montra {
+    /// Native HYPE (currency0) / launch token.
+    pub const BUY_POOL: &str = "0x850fd929fb9399c5d881c587a601e47b8eb20b361bb224651fcd2883852e22e9";
+    pub const BUY_POOL_TOKEN: &str = "0x95925e9c25fe28a046bcd43662b826afac06b22d";
+    /// Native HYPE (currency0) / launch token.
+    pub const NATIVE_SELL_POOL: &str =
+        "0x35bd0e6a8b82e0e18b0381757d97ba01cde11a02740f006132dd40395ffc8ce2";
+    pub const NATIVE_SELL_POOL_TOKEN: &str = "0x32193afd14c53f12c45a4c04eca9f7ba98e3ec71";
+    /// wNVDAx (currency0, 18 decimals) / launch token.
+    pub const ERC20_POOL: &str =
+        "0x33f724fd9727a72d72c2777a17577874e02fa4a6207f88177bedad3c207cc28a";
+    pub const ERC20_POOL_TOKEN: &str = "0xec8a718f0bc06c25b92082f7ba595931e0d579dc";
+    pub const WNVDAX: &str = "0x11265018bf2d5a99fb71efae73ad670203c1df44";
+}
+
+/// The component the `uniswap_v4_hooks` Elysium extractor emits for the Montra pool `pool_id`:
+/// a Uniswap V4 pool with Montra's `LaunchHook`, the dynamic-fee flag and tick spacing 200.
+fn montra_component(pool_id: &str) -> ProtocolComponent {
+    ProtocolComponent {
+        id: pool_id.to_string(),
+        protocol_system: "uniswap_v4_hooks".to_string(),
+        static_attributes: HashMap::from([
+            ("key_lp_fee".to_string(), Bytes::from("0x00800000")),
+            ("tick_spacing".to_string(), Bytes::from("0x00c8")),
+            ("hooks".to_string(), Bytes::from("0x6b1216a40b65c83e9c9e18a562c446697b8cf8ec")),
+            ("pool_id".to_string(), Bytes::from(pool_id)),
+        ]),
+        ..Default::default()
+    }
+}
+
+/// A Montra trade on Elysium through the router: its hops as (pool, token in, token out), the
+/// amounts the router checks and the client fee it takes.
+struct MontraTrade {
+    hops: Vec<(&'static str, Bytes, Bytes)>,
+    amount_in: &'static str,
+    expected_amount_out: &'static str,
+    /// `None`: 1% below the expected output, which a correct swap clears with room to spare.
+    min_amount_out: Option<&'static str>,
+    user_transfer_type: UserTransferType,
+    /// In the router's fee units (`ONE_PERCENT_IN_FEE_UNITS` is 1%).
+    client_fee_units: u32,
+}
+
+/// Writes the router calldata of `trade` under `name`, for UniswapV4Montra.t.sol, which runs it
+/// and asserts the output.
+fn write_montra_trade(name: &str, trade: MontraTrade) {
+    let token_in = trade.hops[0].1.clone();
+    let token_out = trade.hops[trade.hops.len() - 1]
+        .2
+        .clone();
+    let expected_amount_out = BigUint::from_str(trade.expected_amount_out).unwrap();
+    let min_amount_out = trade.min_amount_out.map_or_else(
+        || &expected_amount_out * 99u32 / 100u32,
+        |min| BigUint::from_str(min).unwrap(),
+    );
+    let swaps = trade
+        .hops
+        .into_iter()
+        .map(|(pool, hop_in, hop_out)| {
+            Swap::new(
+                montra_component(pool),
+                default_token(hop_in),
+                default_token(hop_out),
+                BigUint::ZERO,
+            )
+        })
+        .collect();
+    let solution = Solution::new(
+        alice_address(),
+        alice_address(),
+        token_in,
+        token_out,
+        BigUint::from_str(trade.amount_in).unwrap(),
+        expected_amount_out,
+        min_amount_out,
+        swaps,
+    )
+    .with_user_transfer_type(trade.user_transfer_type);
+    write_solution_calldata(
+        name,
+        Chain::Elysium,
+        &solution,
+        Some(get_signer()),
+        trade.client_fee_units,
+    );
+}
+
+fn hype() -> Bytes {
+    Chain::Elysium.native_token().address
+}
+
+#[test]
+fn test_single_encoding_strategy_montra_native_quote_buy() {
+    // HYPE ───(Montra 0x850fd929)──> launch token, 1 HYPE paid as value
+    write_montra_trade(
+        "test_single_encoding_strategy_montra_native_quote_buy",
+        MontraTrade {
+            hops: vec![(montra::BUY_POOL, hype(), Bytes::from(montra::BUY_POOL_TOKEN))],
+            amount_in: "1000000000000000000",
+            expected_amount_out: "22658136496415342153969658",
+            min_amount_out: None,
+            user_transfer_type: UserTransferType::TransferFrom,
+            client_fee_units: 0,
+        },
+    );
+}
+
+#[test]
+fn test_evm_single_encoding_strategy_montra_native_quote_sell() {
+    // launch token ───(Montra 0x35bd0e6a)──> HYPE, 1e24 of the token through Permit2
+    write_montra_trade(
+        "test_single_encoding_strategy_montra_native_quote_sell",
+        MontraTrade {
+            hops: vec![(
+                montra::NATIVE_SELL_POOL,
+                Bytes::from(montra::NATIVE_SELL_POOL_TOKEN),
+                hype(),
+            )],
+            amount_in: "1000000000000000000000000",
+            expected_amount_out: "5092761962617617745",
+            min_amount_out: None,
+            user_transfer_type: UserTransferType::TransferFromPermit2,
+            client_fee_units: 0,
+        },
+    );
+}
+
+#[test]
+fn test_evm_single_encoding_strategy_montra_erc20_quote_sell() {
+    // launch token ───(Montra 0x33f724fd)──> wNVDAx, 1e24 of the token through Permit2
+    write_montra_trade(
+        "test_single_encoding_strategy_montra_erc20_quote_sell",
+        MontraTrade {
+            hops: vec![(
+                montra::ERC20_POOL,
+                Bytes::from(montra::ERC20_POOL_TOKEN),
+                Bytes::from(montra::WNVDAX),
+            )],
+            amount_in: "1000000000000000000000000",
+            expected_amount_out: "22834129896015656",
+            min_amount_out: None,
+            user_transfer_type: UserTransferType::TransferFromPermit2,
+            client_fee_units: 0,
+        },
+    );
+}
+
+#[test]
+fn test_evm_single_encoding_strategy_montra_erc20_quote_buy() {
+    // wNVDAx ───(Montra 0x33f724fd)──> launch token, 0.01 wNVDAx through Permit2: the hook takes
+    // its fee from the ERC-20 input.
+    write_montra_trade(
+        "test_single_encoding_strategy_montra_erc20_quote_buy",
+        MontraTrade {
+            hops: vec![(
+                montra::ERC20_POOL,
+                Bytes::from(montra::WNVDAX),
+                Bytes::from(montra::ERC20_POOL_TOKEN),
+            )],
+            amount_in: "10000000000000000",
+            expected_amount_out: "428563952001316776957803",
+            min_amount_out: None,
+            user_transfer_type: UserTransferType::TransferFromPermit2,
+            client_fee_units: 0,
+        },
+    );
+}
+
+/// launch token ───(Montra 0x35bd0e6a, sell)──> HYPE ───(Montra 0x850fd929, buy)──> launch token
+///
+/// Both hops are one grouped Uniswap V4 swap, so the second Montra hop is a non-first hop of the
+/// group, settled inside the same unlock. The client takes 1% (`ONE_PERCENT_IN_FEE_UNITS`) of the
+/// 105599768801641583489401170 output, 1055997688016415834894011, and the minimum output is
+/// exactly what Alice then receives, so the slippage check binds: `binding_min` writes it, and
+/// `one_above` asks for one unit more, which the router refuses.
+#[rstest::rstest]
+#[case::binding_min(
+    "test_single_encoding_strategy_montra_grouped_sell_then_buy_with_client_fee",
+    "104543771113625167654507159"
+)]
+#[case::one_above(
+    "test_single_encoding_strategy_montra_grouped_sell_then_buy_min_out_one_above",
+    "104543771113625167654507160"
+)]
+fn test_evm_single_encoding_strategy_montra_grouped_sell_then_buy(
+    #[case] name: &str,
+    #[case] min_amount_out: &'static str,
+) {
+    write_montra_trade(
+        name,
+        MontraTrade {
+            hops: vec![
+                (montra::NATIVE_SELL_POOL, Bytes::from(montra::NATIVE_SELL_POOL_TOKEN), hype()),
+                (montra::BUY_POOL, hype(), Bytes::from(montra::BUY_POOL_TOKEN)),
+            ],
+            amount_in: "1000000000000000000000000",
+            expected_amount_out: "105599768801641583489401170",
+            min_amount_out: Some(min_amount_out),
+            user_transfer_type: UserTransferType::TransferFromPermit2,
+            client_fee_units: ONE_PERCENT_IN_FEE_UNITS,
+        },
     );
 }

@@ -23,6 +23,7 @@ Reusable build/deploy steps are delegated to [propeller-heads/ci-cd-templates](h
 | `promote-to-prod.yaml` | Manual | Promote a tagged dev image to production |
 | `release.yaml` | GitHub Release published, manual | Upload binaries to GitHub + S3, publish crates to crates.io |
 | `release-substreams.yaml` | Tag `substreams/v*`, manual | Publish substreams crates, build and release substreams packages |
+| `protocol-dashboard.yaml` | Nightly 03:00 UTC, manual, PR (its own files) | Build the protocol integration dashboard from the org project, main and the dev and prod indexers; attached to the run as the `protocol-dashboard` artifact |
 
 ---
 
@@ -30,7 +31,8 @@ Reusable build/deploy steps are delegated to [propeller-heads/ci-cd-templates](h
 
 PRs to `main` merge through GitHub's merge queue. The queue tests each group of PRs on a merge commit with `main` and fires a `merge_group` event on it. Every required status check must report on that commit, so each workflow that produces one also runs on `merge_group`:
 
-- `ci-rust.yaml`, `ci-rust-evm.yaml` and `ci-foundry.yaml` filter by path as they do on PRs, diffing the group against its base on `main`. A skip job replaces a real job only when the `changes` job reports no relevant change; when detection fails, the real jobs run.
+- `ci-rust.yaml`, `ci-rust-evm.yaml` and `ci-foundry.yaml` filter by path as they do on PRs, diffing the group against its base on `main`. A skip job replaces a real job when the `changes` job reports no relevant change, or when the workflow already passed on the group's PR for the same files (below); when detection fails, the real jobs run.
+- Those three workflows also skip their real jobs when the group holds a single PR whose branch already contains the group's base, so the group's file tree equals the PR head's, and the newest PR run of the workflow on that head passed. `.github/actions/pr-run-passed` makes this check. A group that changes the workflow file itself always runs it, because a `pull_request_target` run uses the workflow file from `main`. A PR branch that is behind `main` gets no skip: update it before queueing to save the run.
 - `ci-licensing.yaml` runs as on PRs.
 - `cla.yaml` and `validate-pr.yaml` check the PR itself (author signature, title), which a PR passes before it can enter the queue. On `merge_group` each runs a no-op job under the required check's name.
 
@@ -119,7 +121,6 @@ Full end-to-end protocol tests. Triggered on PRs touching `protocols/substreams/
 
 **Custom actions used:**
 - `.github/actions/substreams-check` — Maps changed file paths to substreams package names.
-- `.github/actions/substreams-docker-single` — Runs a single protocol test with an isolated Postgres container.
 
 ---
 

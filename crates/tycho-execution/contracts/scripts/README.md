@@ -27,10 +27,10 @@ from being stored in the shell history.
    export BLOCKCHAIN_EXPLORER_API_KEY=<blockchain-explorer-api-key>
    ```
 
-On Robinhood Chain (`robinhood`) and Elysium (`elysium`), leave
-`BLOCKCHAIN_EXPLORER_API_KEY` unset.
-Arc verifies on [arc.etherscan.io](https://arc.etherscan.io) through the Etherscan v2 API, which needs
-a paid Etherscan plan for Arc.
+On Elysium (`elysium`), leave `BLOCKCHAIN_EXPLORER_API_KEY` unset.
+Arc and Robinhood Chain verify on [arc.etherscan.io](https://arc.etherscan.io) and
+[robin.etherscan.io](https://robin.etherscan.io) through the Etherscan v2 API, which needs a paid
+Etherscan plan for both chains.
 On Elysium, the deploy scripts submit each contract's standard JSON input to the
 Etherscan-compatible API of [Elysium's Blockscout](https://elysium.kinetiq.xyz) at
 `https://elysium.kinetiq.xyz/api/verify` (no API key) and wait for the result. hardhat-verify cannot
@@ -38,6 +38,23 @@ reach it, because a single `apiKey` sends every chain to the Etherscan v2 API.
 
 If verification reports that Blockscout has not indexed the contract, re-run the deploy script
 later. Re-running skips a deployment that already exists.
+
+Every deploy script also verifies on [Sourcify](https://sourcify.dev) (no API key), because some
+integrators route only through contracts Sourcify holds, including the fallback routers an executor
+calls. It submits the contract's Hardhat build-info with the creation transaction, which gives an
+exact match. A re-run that skips the deployment has no creation transaction to send: Sourcify then
+looks for it, and without it matches the runtime bytecode only. To upgrade such a match, pass the
+creation transaction from a Hardhat console:
+
+```
+npx hardhat console --network NETWORK
+> const {verifyOnSourcify} = require("./scripts/utils")
+> await verifyOnSourcify({
+    address: "<address>",
+    contractFqn: "src/X.sol:X",
+    creationTxHash: "<tx-hash>",
+  })
+```
 
 ## Deploy Tycho Router
 
@@ -62,8 +79,11 @@ The FeeCalculator must be deployed **before** the TychoRouterV3, as the router r
 Executors must be deployed **before** the TychoRouterV3: the router approves every executor in
 `config/executor_addresses.json` for the network at deployment, with no timelock.
 
-1. In `scripts/deploy-executors.js` define the executors to be deployed
-2. Deploy executors: `npx hardhat run scripts/deploy-executors.js --network NETWORK`
+1. Configure the executors for the network in `config/executor_deployments.json` (contract name and
+   constructor args per protocol). `deploy-executors.js` deploys every protocol configured there.
+2. Deploy executors: `npx hardhat run scripts/deploy-executors.js --network NETWORK`. To deploy only
+   some of them, list their protocol names in `EXECUTORS`, e.g.
+   `EXECUTORS=uniswap_v2,rfq:bebop npx hardhat run scripts/deploy-executors.js --network NETWORK`
 3. Fill in the executor addresses in `config/executor_addresses.json`
 
 ### Deploy Router

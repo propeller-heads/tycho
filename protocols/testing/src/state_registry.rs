@@ -4,7 +4,8 @@ use tycho_simulation::{
         protocol::{
             aero_basic::state::AeroBasicState,
             aerodrome_slipstreams::state::AerodromeSlipstreamsState, biconomy::BiconomyState,
-            ekubo::state::EkuboState, ekubo_v3::state::EkuboV3State, etherfi::state::EtherfiState,
+            dollarstore::state::DollarStoreState, ekubo::state::EkuboState,
+            ekubo_v3::state::EkuboV3State, etherfi::state::EtherfiState,
             filters::ekubo_v3_extension_filter, fluid::FluidV1, lido_v4::state::LidoV4State,
             lunarbase::LunarBaseState,
             pancakeswap_infinity_bin::state::PancakeswapInfinityBinState,
@@ -111,6 +112,12 @@ pub fn register_protocol(
             decoder_context,
         ),
         "rocketpool" => stream_builder.exchange_with_decoder_context::<RocketpoolState>(
+            protocol_system,
+            tvl_filter,
+            None,
+            decoder_context,
+        ),
+        "dollarstore" => stream_builder.exchange_with_decoder_context::<DollarStoreState>(
             protocol_system,
             tvl_filter,
             None,

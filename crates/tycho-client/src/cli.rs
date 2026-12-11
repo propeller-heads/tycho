@@ -57,7 +57,7 @@ struct CliArgs {
     add_tvl_threshold: Option<f64>,
 
     /// Expected block time in seconds. Defaults to the canonical block time for the selected
-    /// chain (e.g. 12s for Ethereum, 2s for Base).
+    /// chain (e.g. 12s for Ethereum, 1s for Base).
     ///
     /// Adjusting `block_time` helps balance efficiency and responsiveness:
     /// - **Low values**: Increase sync frequency but may waste resources on retries.
@@ -90,8 +90,9 @@ struct CliArgs {
     #[clap(short='n', long, default_value=None)]
     max_messages: Option<usize>,
 
-    /// Maximum blocks an exchange can be absent for before it is marked as stale. Used
-    /// in conjunction with block_time to calculate a timeout: block_time * max_missed_blocks.
+    /// Maximum blocks an exchange can be absent for, or fall behind the other exchanges,
+    /// before it is marked as stale. Used with block_time to calculate the absence timeout:
+    /// block_time * max_missed_blocks.
     /// Defaults to a chain-appropriate value.
     #[clap(long)]
     max_missed_blocks: Option<u64>,
@@ -107,9 +108,8 @@ struct CliArgs {
     #[clap(long)]
     disable_compression: bool,
 
-    /// If set, enables receiving partial block updates (flashblocks).
-    /// This allows the client to receive incremental updates within a block, allowing for
-    /// lower latency.
+    /// If set, enables receiving partial block updates on chains that have them.
+    /// The client then receives incremental updates within a block, for lower latency.
     #[clap(long)]
     partial_blocks: bool,
 
@@ -128,7 +128,8 @@ struct CliArgs {
     #[clap(long, default_value = "60", value_parser = clap::value_parser!(u64).range(5..))]
     snapshot_jitter: u64,
 
-    /// Path to a TOML file containing component IDs to exclude from tracking.
+    /// Path to a TOML file containing component IDs to exclude from tracking, in the form
+    /// `ids = ["0x...", ...]`.
     #[clap(long)]
     blocklist_config: Option<std::path::PathBuf>,
 }

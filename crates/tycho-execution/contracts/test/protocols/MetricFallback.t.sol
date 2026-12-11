@@ -24,6 +24,26 @@ import {
     MetricFallbackRouter,
     MetricFallbackRouter__InvalidDataLength
 } from "../../src/fallback/MetricFallbackRouter.sol";
+import {
+    BASE_USDC,
+    BASE_WETH,
+    BSC_WBNB,
+    POLYGON_USDC,
+    POLYGON_WETH,
+    USDC_ADDR,
+    WETH_ADDR
+} from "../Constants.sol";
+import {FLUIDV1_LIQUIDITY} from "../deployments/FluidV1.sol";
+import {USDC_WETH_USV3} from "../deployments/UniswapV3.sol";
+import {
+    BASE_STATIC_QUOTER,
+    ETHEREUM_STATIC_QUOTER,
+    POLYGON_STATIC_QUOTER
+} from "../deployments/TychoFallbackRouter.sol";
+import {
+    BASE_POOL_MANAGER,
+    ETHEREUM_POOL_MANAGER
+} from "../deployments/UniswapV4.sol";
 
 /// @notice Metric's v1 periphery lens; see
 /// https://docs.metric.xyz/RSm94m71kqtGICv4iKRj/developers/smart-contracts-reference/get-quote
@@ -97,9 +117,9 @@ contract MetricFallbackRouterTest is FallbackRouterAssertions {
     function setUp() public {
         vm.createSelectFork(vm.rpcUrl("mainnet"), FORK_BLOCK);
         router = new MetricFallbackRouter(
-            IPoolManager(POOL_MANAGER),
+            IPoolManager(ETHEREUM_POOL_MANAGER),
             FLUIDV1_LIQUIDITY,
-            IUniswapV3StaticQuoter(UNISWAP_V3_STATIC_QUOTER)
+            IUniswapV3StaticQuoter(ETHEREUM_STATIC_QUOTER)
         );
         executor = new MetricFallbackExecutor(address(router));
         pool = new MockMetricOmmPool(USDC_ADDR, WETH_ADDR);
@@ -382,9 +402,9 @@ contract MetricFallbackRouterEthereumTest is MetricFallbackRouterForkTest {
     function _forkAndDeploy() internal override {
         vm.createSelectFork(vm.rpcUrl("mainnet"), FORK_BLOCK);
         router = new MetricFallbackRouter(
-            IPoolManager(POOL_MANAGER),
+            IPoolManager(ETHEREUM_POOL_MANAGER),
             FLUIDV1_LIQUIDITY,
-            IUniswapV3StaticQuoter(UNISWAP_V3_STATIC_QUOTER)
+            IUniswapV3StaticQuoter(ETHEREUM_STATIC_QUOTER)
         );
     }
 
@@ -414,10 +434,6 @@ contract MetricFallbackRouterBaseTest is
         0x258bE4EA05f674e0B26AA71dfC08E0c87c499Fb0;
     address constant BASE_USDC_WETH_USV3 =
         0xd0b53D9277642d899DF5C87A3966A349A798F224;
-    address constant BASE_POOL_MANAGER =
-        0x498581fF718922c3f8e6A244956aF099B2652b2b;
-    address constant BASE_STATIC_QUOTER =
-        0x28aF629a9F3ECE3c8D9F0b7cCf6349708CeC8cFb;
 
     function _forkAndDeploy() internal override {
         vm.createSelectFork(vm.rpcUrl("base"), FORK_BLOCK);
@@ -604,8 +620,6 @@ contract MetricFallbackRouterPolygonTest is FallbackRouterAssertions {
     bytes constant ONE_FOR_ZERO = hex"00";
     address constant POLYGON_POOL_MANAGER =
         0x67366782805870060151383F4BbFF9daB53e5cD6;
-    address constant POLYGON_UNISWAP_V3_STATIC_QUOTER =
-        0x7637Aaeb5BD58269B782726680d83f72C651aE74;
     address constant QUICKSWAP_V2_WETH_USDC =
         0x7bAF833f82BB1971f99A5a5d84bED1d5D0dEDD70;
     /// The 0.05% pool.
@@ -621,7 +635,7 @@ contract MetricFallbackRouterPolygonTest is FallbackRouterAssertions {
         router = new MetricFallbackRouter(
             IPoolManager(POLYGON_POOL_MANAGER),
             address(0),
-            IUniswapV3StaticQuoter(POLYGON_UNISWAP_V3_STATIC_QUOTER)
+            IUniswapV3StaticQuoter(POLYGON_STATIC_QUOTER)
         );
         pool = new MockMetricOmmPool(POLYGON_WETH, POLYGON_USDC);
         deal(POLYGON_USDC, address(pool), 1_000_000e6);

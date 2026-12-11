@@ -1,54 +1,53 @@
-//! BaiBai on Base: a maker-published curve per base token, quoted against one quote
-//! token and filled from one shared custodian.
+//! BaiBai v2.2 on Base: maker-funded immutable `PropVault`s behind a single UUPS router proxy
+//! (`BaibaiRouterV2`), each quoting pairs against USDC with a kinked virtual-liquidity curve
+//! (`KinkedCurvePricer v1`) read from a 1-word `QuoteStore`.
 //!
-//! The feed reads each pair from the chain over JSON-RPC every poll, through the CurveBook's own
-//! getters, and prices swaps locally with the contract's arithmetic. The implementations behind
-//! the three proxies are not source-verified; the arithmetic was checked wei for wei against the
-//! deployed `CurveBook.quote` and `Entrypoint.quoteFor` (see `testdata/`), and an upgrade that
-//! changes it needs this module updated. The Entrypoint was last upgraded at Base block
-//! 53,492,231; the recording at 53,545,000 postdates it.
+//! The feed discovers routed bases and vaults from `BaibaiRouterV2` (`routedBases()` and
+//! `vaultsFor(base)`), verifies each vault against `PropVaultFactory`, reads each vault's
+//! `getPairState(base)` and `callerSurchargePips(taker, base)` over JSON-RPC every poll, and
+//! prices swaps locally with the contract's exact integer arithmetic (including best-of-N vault
+//! selection when multiple vaults quote one base).
 //!
-//! Only spreads of zero and depths of 0 or 100% have been seen live, so the spread and partial
-//! depth paths of the arithmetic follow the contract's observed rounding but have not been
-//! compared with it.
+//! # Source verification and pins
+//!
+//! All BaiBai v2.2 Base mainnet contracts are Sourcify `exact_match` verified:
+//!
+//! | Contract            | Address        | Kind      | Pinned implementation / role     |
+//! |---------------------|----------------|-----------|----------------------------------|
+//! | `BaibaiEntrypoint`  | `0x98c1…fFBa`  | UUPS      | `BaibaiRouterV2` (`0x53f5…77F6`) |
+//! | `PropVaultFactory`  | `0x2363…Da0C`  | Immutable | Deploys and approves vaults      |
+//! | `KinkedCurvePricer` | `0x300e…20cb`  | Immutable | `PRICER_VERSION = 1` (32 B word) |
+//!
+//! `BaibaiEntrypoint` keeps the v1 taker ABI (`quoteToken`, `quoteFor`, `swapExactAmountIn`), so
+//! `tycho-execution`'s `BaibaiExecutor` and `BaibaiFallbackRouter` settle against v2.2 unchanged.
+//!
+//! Every poll reads the `BaibaiEntrypoint` proxy's EIP-1967 implementation slot and each
+//! registered `(vault, base)`'s `_pairs[base]` word 0 (slot 4) alongside the multicall, and checks
+//! the wiring between `BaibaiEntrypoint`, `PropVaultFactory` and `KinkedCurvePricer`: an unpinned
+//! implementation or rewired deployment ends the feed fatally. Pairs whose vault is not
+//! factory-approved, has `_CUSTOM_PRICER` (`0x80`) set in its status byte, or whose configured
+//! pricer differs from the pinned `KinkedCurvePricer` v1 fail closed and are withheld rather than
+//! mispriced.
 //!
 //! # Priority surcharge
 //!
-//! The entrypoint withholds part of the gross output from a swap whose priority fee (gas price
-//! less basefee) exceeds 2e6 wei (0.002 gwei): one hundredth of a basis point per 1e4 wei above
-//! that, rounded down, capped at 50 bps (reached at 0.052 gwei), and the withheld amount rounded
-//! up. Measured at Base block 53,545,000, after the Entrypoint upgrade at 53,492,231; before it,
-//! the rule was a flat 10 bps above a priority fee of 8e6 wei. The books do not price it, since
-//! the priority fee is the sending client's choice and a quote does not carry one: a route
-//! through BaiBai sent with a tip above 0.002 gwei receives up to 50 bps less than quoted, and
-//! reverts when its slippage tolerance is tighter than that.
+//! Each `PropVault` pair may withhold a priority-fee surcharge when a transaction's priority tip
+//! (`tx.gasprice - block.basefee`) exceeds `priorityTipFloorMwei` (protocol floor `>= 25 Mwei`,
+//! i.e. 0.025 gwei): `min(priorityCapPips, floor((tip - floorWei) * priorityPipsPerMwei / 1e6))`
+//! pips added to the swap's total fee. On Base mainnet WETH and NVDAc, the schedule starts at
+//! 0.025 gwei and ramps by 1 bp per 0.001 gwei up to 25 bps (reached at 0.050 gwei). The books do
+//! not price this surcharge because the sending client chooses the priority tip and ordinary Base
+//! aggregator flow sits below the 0.025 gwei floor.
 //!
-//! # What this integration depends on
+//! # Age fee and expiry
 //!
-//! The arithmetic, the expiry rules, the fee and the gas model were measured against one
-//! implementation behind each proxy, pinned in `BASE_DEPLOYMENT`:
-//!
-//! | Proxy      | Implementation | Since Base block | Upgrades since deployment |
-//! |------------|----------------|------------------|---------------------------|
-//! | Entrypoint | `0xCc61…F3B0`  | 53,492,231       | 5                         |
-//! | CurveBook  | `0x3E6A…9f1d`  | 52,963,996       | 4                         |
-//! | Custodian  | `0x997b…3076`  | 50,895,903       | none                      |
-//!
-//! Counted from every `Upgraded` event of the three proxies, deployed at blocks 50,895,895 to
-//! 50,895,911, up to block 56,419,398.
-//!
-//! A Safe (`0xB1F4E4d67E330CC505e526488bAe0388e616A907`) owns all three and can upgrade any of
-//! them. None is source-verified, so every upgrade is treated as one that may change the
-//! arithmetic: each poll reads the three EIP-1967 implementation slots, and one that differs from
-//! its pin ends the feed. Accepting a new implementation means re-recording a fixture with
-//! `testdata/record_fixture.py` and comparing its quotes wei for wei, re-measuring the gas
-//! constants in `state.rs` on a fork, and re-running tycho-execution's `Baibai.t.sol`, which pins
-//! the priority surcharge and the expiry rules, then updating the pin.
-//!
-//! The pins do not catch the owner changing parameters in storage. The TTL and the taker fee are
-//! read every poll, so a change to them reaches the books. The priority surcharge's threshold
-//! (view `0xc256865c`) and cap (`prioritySurchargeBps()`) are not read; a change to them would
-//! leave the section above stale, though the books do not price the surcharge either way.
+//! Each quote carries the 32-bit Base block number (`blockStamp`) at which it was posted, an
+//! effective cliff `effCliff = max(word.cliff, pair.minCliffBlocks)`, and a hard expiry
+//! `maxAgeBlocks`. Quotes aged `effCliff..=maxAgeBlocks` add
+//! `ageStepPips + (age - effCliff) * ageSlopePipsPerBlock` pips to the side fee; quotes older than
+//! `maxAgeBlocks` revert (`QuoteExpired`). The feed prices each published state at
+//! `read.block_number + 1` (the earliest block a swap can execute) and withdraws vaults whose
+//! quote will expire within the fill margin.
 //!
 //! Reference: <https://docs.baibai.cx/takers/quoting-and-swapping>
 
@@ -65,7 +64,12 @@ pub use state::BaibaiState;
 
 /// Protocol system stamped on every component this integration emits; tycho-execution keys
 /// BaiBai's encoder on it.
-pub const PROTOCOL_SYSTEM: &str = "baibai";
+pub const PROTOCOL_SYSTEM: &str = "pamm:baibai";
+
+/// Protocol system stamped instead of [`PROTOCOL_SYSTEM`] by a feed built
+/// [`with_fallback_router`](BaibaiFeedBuilder::with_fallback_router), which settles swaps through
+/// BaiBai's fallback router.
+pub const FALLBACK_PROTOCOL_SYSTEM: &str = "fallback:pamm:baibai";
 
 /// Component type stamped on every pair this integration emits.
 pub(crate) const PROTOCOL_TYPE: &str = "baibai_pair";
@@ -75,59 +79,44 @@ pub(crate) const PROTOCOL_TYPE: &str = "baibai_pair";
 pub const BASE_ATTRIBUTE: &str = "base";
 pub const QUOTE_ATTRIBUTE: &str = "quote";
 
-/// The three proxies of one BaiBai deployment, the implementation each was verified against, the
-/// chain they are on and the quote token every pair trades against.
+/// `KinkedCurvePricer.PRICER_VERSION()` supported by this integration.
+pub(crate) const KINKED_CURVE_PRICER_VERSION: u16 = 1;
+
+/// `BaibaiRouterV2.MAX_VAULTS`: maximum registered vaults per base.
+pub(crate) const MAX_VAULTS_PER_BASE: usize = 4;
+
+/// One BaiBai v2.2 deployment: the UUPS router proxy and its pinned implementation, the immutable
+/// factory, the pinned `KinkedCurvePricer` v1 module, the chain and the quote token every vault
+/// trades against.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Deployment {
     pub chain: Chain,
     pub entrypoint: Address,
-    pub curve_book: Address,
-    pub custodian: Address,
     pub entrypoint_implementation: Address,
-    pub curve_book_implementation: Address,
-    pub custodian_implementation: Address,
+    pub factory: Address,
+    pub kinked_curve_pricer: Address,
     pub quote: Address,
 }
 
-impl Deployment {
-    /// Each proxy's name, address and pinned implementation.
-    pub(crate) fn proxies(&self) -> [(&'static str, Address, Address); 3] {
-        [
-            ("Entrypoint", self.entrypoint, self.entrypoint_implementation),
-            ("CurveBook", self.curve_book, self.curve_book_implementation),
-            ("Custodian", self.custodian, self.custodian_implementation),
-        ]
-    }
-}
-
-/// The Base deployment, quoted in USDC.
+/// The Base v2.2 deployment, quoted in USDC.
 pub(crate) const BASE_DEPLOYMENT: Deployment = Deployment {
     chain: Chain::Base,
     entrypoint: address!("98c1D9E102Eb2806D902b13186BDc7892aC4fFBa"),
-    curve_book: address!("604d9b9eB1e1571C78661a6C1088427EC9c8c6E5"),
-    custodian: address!("AaC48FEB93c5C97E0fb3c7C57E1633922A4ACDa3"),
-    entrypoint_implementation: address!("Cc61F0ACB73EeA94c160aF15dA4471b9B456F3B0"),
-    curve_book_implementation: address!("3E6AbC41E9f41D7F6F7f26a6bf8851434fa69f1d"),
-    custodian_implementation: address!("997b2D1b539DFccC9D42f2d10Fe804F0Ac9b3076"),
+    entrypoint_implementation: address!("53f5337c24DF3C99701490935b86a5Bd222F77F6"),
+    factory: address!("2363121350056E9E278E457a543CA3BE65FfDa0C"),
+    kinked_curve_pricer: address!("300eF1f776184bf0d191ed81C70A98963eb720cb"),
     quote: address!("833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"),
 };
 
-/// The bases listed on the Base deployment: WETH and cbBTC. The CurveBook cannot enumerate its
-/// pairs, so a base listed later is served only once it is passed to
-/// [`BaibaiFeedBuilder::bases`]; the feed never discovers one. The book emits
-/// `PairListed(address indexed base, address indexed quote)` with a base's first curve, from
-/// block 51,696,183 on, where an upgrade emitted WETH's after the fact. Up to block 53,831,402
-/// the only other one is cbBTC's, at 52,869,661, so a later `PairListed` log names a base to add
-/// here.
-pub(crate) const BASE_LISTED_BASES: [Address; 2] = [
-    address!("4200000000000000000000000000000000000006"),
-    address!("cbB7C0000aB88B473b1f5aFd9ef808440eed33Bf"),
-];
-
 /// Tycho's default router on Base, the taker the books are priced for unless
-/// [`BaibaiFeedBuilder::taker`] sets another. The books carry the fee the entrypoint charges this
-/// router; a router BaiBai has not whitelisted pays the venue default of 50 millionths.
+/// [`BaibaiFeedBuilder::taker`] sets another. Each vault's `callerSurchargePips(taker, base)` is
+/// read every poll for this caller.
 pub(crate) const BASE_ROUTER: Address = address!("d374c00614f95492D816b5957E3797ce3f0c445C");
+
+/// Tycho's `BaibaiFallbackRouter` on Base, the taker the books are priced for when the feed is
+/// built [`with_fallback_router`](BaibaiFeedBuilder::with_fallback_router).
+pub(crate) const BASE_FALLBACK_ROUTER: Address =
+    address!("6F3BE0FE10bF732dC7A9640a427489e5D72765b1");
 
 #[cfg(test)]
 mod test_support;
@@ -156,5 +145,21 @@ mod tests {
         assert_eq!(PROTOCOL_SYSTEM, BAIBAI_PROTOCOL_SYSTEM);
         assert_eq!(BASE_ATTRIBUTE, BAIBAI_BASE_ATTRIBUTE);
         assert_eq!(QUOTE_ATTRIBUTE, BAIBAI_QUOTE_ATTRIBUTE);
+    }
+
+    /// The pinned Base deployment addresses match what the live recordings observed on chain.
+    #[test]
+    fn deployment_pins_match_recorded_fixtures() {
+        for fixture in test_support::fixtures() {
+            assert_eq!(fixture.entrypoint, BASE_DEPLOYMENT.entrypoint);
+            assert_eq!(
+                fixture.entrypoint_implementation,
+                BASE_DEPLOYMENT.entrypoint_implementation
+            );
+            assert_eq!(fixture.factory, BASE_DEPLOYMENT.factory);
+            assert_eq!(fixture.default_pricer, BASE_DEPLOYMENT.kinked_curve_pricer);
+            assert_eq!(fixture.quote, BASE_DEPLOYMENT.quote);
+            assert_eq!(fixture.taker, BASE_ROUTER);
+        }
     }
 }

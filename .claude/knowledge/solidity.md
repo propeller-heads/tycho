@@ -1,42 +1,15 @@
 # Coding in Solidity (Foundry)
 
-## Commands
-
-During development, from `crates/tycho-execution/contracts/`:
-
-```bash
-forge build                                           # compile
-forge test -vvv                                       # run all tests (requires RPC_URL + BASE_RPC_URL)
-forge test -vvv --match-test foo                      # run a single test
-forge fmt                                             # auto-format
-forge fmt --check                                     # format check (CI)
-forge lint --report-unused-suppressions --deny notes  # lint (CI)
-forge snapshot                                        # update gas snapshots
-slither .                                             # static analysis (CI); mise installs Slither
-```
-
-forge lint is the primary linter (`[lint]` in `foundry.toml`); Slither runs the checks forge lacks
-or handles worse (`slither.config.json`, reasons in `slither.md`). Each check has one owner, so a
-finding is suppressed in the tool that reports it.
-
-After a task is done, run `forge fmt` and the tests covering what you changed (e.g.
-`forge test --match-contract TychoRouterTest`). Save the `/run-ci` skill for when you open a PR or
-change something workspace-wide.
-
-Executor conventions (hardcoded transfer data, no amount handling in `swap()`) and the security
-checklists are in `crates/tycho-execution/CLAUDE.md`.
-
 ## Testing
 
-- Fork tests require `RPC_URL` (Ethereum mainnet) and `BASE_RPC_URL` env vars
-
-How Rust-encoded calldata reaches the Solidity tests (`calldata.txt`) is described in
-`crates/tycho-execution/CLAUDE.md` § Conventions › Testing.
-
-## Project Config
-
-- Solidity dependencies managed as git submodules under `contracts/lib/` — always clone with
-  `--recursive`
+- Router tests inherit `TychoRouterTestSetup.sol` and the `<Name>Deployment` contract
+  (`test/deployments/<Name>.sol`) of each executor they swap through; the setup deploys and
+  registers only those. Tests that do not use the router have their own test contract.
+- Rust encoding tests write their calldata with `write_calldata_to_file(test_identifier,
+  hex_calldata)` (`src/encoding/evm/utils.rs`) to `contracts/test/assets/calldata/<test_identifier>`,
+  one file per test. The Solidity tests read it back with `loadCallDataFromFile(testName)`
+  (`contracts/test/TestUtils.sol`) and execute it on a fork, which checks Rust-encoded calldata end
+  to end.
 
 ## Rules
 
@@ -44,6 +17,10 @@ Each rule is a record: its id, which review findings cite; the rule; why it matt
 violation in a diff (Spot); the kinds of files it applies to; and the tools that check it, in part
 or in full (`.claude/skills/tycho-review/SKILL.md` lists the file kinds). `forge fmt` and `forge
 lint` check formatting and part of the naming.
+
+forge lint is the primary linter (`[lint]` in `foundry.toml`); Slither runs the checks forge lacks
+or handles worse (`slither.config.json`, reasons in `slither.md`). Each check has one owner, so a
+finding is suppressed in the tool that reports it.
 
 <!-- pieces -->
 

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "registry_version": "2026-09-25",
-  "published_at": "2026-09-25",
+  "registry_version": "2026-11-23",
+  "published_at": "2026-11-23",
   "designation": "Fynd License 1.0",
   "legal_contact": "legal@propellerheads.xyz",
   "notice_policy": {
@@ -26,11 +26,15 @@
     "ethereum": {
       "chain_id": 1,
       "status": "active",
-      "effective_at": "2026-09-01T17:25:01Z",
-      "notice_published_at": "2026-09-01T17:25:01Z",
+      "effective_at": "2026-11-16T17:37:32Z",
+      "notice_published_at": "2026-11-16T17:37:32Z",
       "migration_deadline": null,
       "scheduled_successor": null,
-      "deployment_record_commit": "8cfd100c1da5b6e367417c281859496f189a9388",
+      "notice_exception": {
+        "kind": "material_security_risk",
+        "reason": "Emergency redeployment to fix a vulnerability in the router's vault accounting."
+      },
+      "deployment_record_commit": "8aab890549e09358f5de1b3fc3eb3d6af9906a92",
       "dependency_snapshot": {
         "source_commit": "c3966fdc030989ed7d1b0bbaf8a9aa6fee67edab",
         "executor_deployments_path": "crates/tycho-execution/config/executor_deployments.json",
@@ -48,7 +52,7 @@
         "uniswap_v4": "0xD2798b649E965E5d33FD7D36C87b1fD6709d0B04",
         "vm:balancer_v2": "0x38e6Dca40C5c96Ca4F5e3F7583571E723F11836f",
         "ekubo_v2": "0xfee95e97db5FdFcde672B9A06F4be87032Dd7689",
-        "vm:curve": "0xF7561795536Ede0f4122BeD2Cc9328511E1f7135",
+        "vm:curve": "0x315C10bB1456D2f437d6fAFD67bcA7B5ceA6B3B7",
         "vm:maverick_v2": "0xeCD7D651C0D5E477018c0949a01a46350461c8ED",
         "vm:balancer_v3": "0xf9AE8127E35612DA9d750058fCf61f326E00cA10",
         "rfq:bebop": "0x69eae6eb2C924567912fBC435b915663c9D3D11e",
@@ -68,14 +72,15 @@
         "sky": "0x03AD6010948Ac034c0BbF7E449217798B4504E1D",
         "lido_v4": "0xbf33aa159aF2d96f4A10937B83Da8409264A760f",
         "etherfi": "0xA96354Bb15c3914d33332C6b898f801BabE7B814",
-        "fallback": "0x355d1D7bd40330c235e1132de8D2314b956584c9",
-        "fallback:rfq:metric": "0x3067880b419209FC6e961F08E0cDFfC1F21d2873",
-        "fallback:rfq:bebop": "0x4dC7b66A563cEB85D3cD5998294c72ce7026894a",
-        "fallback:rfq:hashflow": "0xd2D7794bF5b6266Ba6C753BD3dc392a90a8b6a28",
+        "fallback": "0x71990c2e2124e6A50283A2F906B3D2E7B9141804",
+        "fallback:rfq:metric": "0xB4a03a16BB9489c89F3F51bB5Ca5602485Ad7436",
+        "fallback:rfq:bebop": "0x17D76E5EDbf549CE2AE7e106285b847f77dc1A6b",
+        "fallback:rfq:hashflow": "0x61d575bE001Aa88A0C5F5D2DD0Ac3bD087969892",
         "aero_basic": "0x9929EE6e01C0d599C4b791c6D6093293b05Ea91C",
-        "fallback:rfq:native": "0x3F66A8010b33823796b6c7dd331455B821d65F9E",
-        "fallback:rfq:liquorice": "0x8c54853D51BB615db48FCeA9A8cc8257847f1458",
-        "subsidy": "0x38eD3945e574Ff7C390fa03F16d0dF554a37D789"
+        "fallback:rfq:native": "0x2A0E54de4f120b6596a036B37646332E4DDce7C9",
+        "fallback:rfq:liquorice": "0x48890890D73f8213f986EDf67E3c05b09E18CADA",
+        "subsidy": "0x38eD3945e574Ff7C390fa03F16d0dF554a37D789",
+        "rfq:euclid": "0xdF9317B0b37Ac12C5B7e6cbA0189b5A26bD971b0"
       },
       "superseded": [{
         "status": "superseded",
@@ -86,16 +91,29 @@
         "deployment_record_commit": "91b7f1511facc4ea5808f9e82a9078583fd839c9",
         "router": "0xea290cE3Eae57BdB37E57872a5a14DC0d2f6e614",
         "fee_calculator": "0xA236E1F03e18d5F0AD2c7FD1A94D32b459f06A85"
+      }, {
+        "status": "superseded",
+        "effective_at": "2026-09-01T17:25:01Z",
+        "superseded_at": "2026-11-16T17:37:32Z",
+        "notice_published_at": "2026-09-01T17:25:01Z",
+        "migration_deadline": null,
+        "deployment_record_commit": "8cfd100c1da5b6e367417c281859496f189a9388",
+        "router": "0x1644D2477f809cc2C71bCCFd6Dc9497E3F83210d",
+        "fee_calculator": "0x2930cB02F8293A684981EF7fB63C160329C410f1"
       }]
     },
     "base": {
       "chain_id": 8453,
       "status": "active",
-      "effective_at": "2026-09-01T17:25:01Z",
-      "notice_published_at": "2026-09-01T17:25:01Z",
+      "effective_at": "2026-11-16T17:37:32Z",
+      "notice_published_at": "2026-11-16T17:37:32Z",
       "migration_deadline": null,
       "scheduled_successor": null,
-      "deployment_record_commit": "8cfd100c1da5b6e367417c281859496f189a9388",
+      "notice_exception": {
+        "kind": "material_security_risk",
+        "reason": "Emergency redeployment to fix a vulnerability in the router's vault accounting."
+      },
+      "deployment_record_commit": "8aab890549e09358f5de1b3fc3eb3d6af9906a92",
       "dependency_snapshot": {
         "source_commit": "c3966fdc030989ed7d1b0bbaf8a9aa6fee67edab",
         "executor_deployments_path": "crates/tycho-execution/config/executor_deployments.json",
@@ -109,6 +127,7 @@
         "uniswap_v3": "0xBf9B925b6f5F6a5919F70e62D56403948F27F882",
         "pancakeswap_v3": "0xBf9B925b6f5F6a5919F70e62D56403948F27F882",
         "uniswap_v4": "0x78db9684220541601E9215bB16b219e5DF6cF0fb",
+        "rfq:aqua0": "0x78db9684220541601E9215bB16b219e5DF6cF0fb",
         "ekubo_v3": "0x021D3C156948bEf1ae9C842259386522e25993B7",
         "rfq:bebop": "0xF35839C54A33FE88867ACB3deac9dB3AdB9bFA78",
         "aerodrome_slipstreams": "0xE12eb9FcD93c7ffabfEd66B20D4B0dF02b44F6B3",
@@ -118,15 +137,19 @@
         "aerodrome_v1": "0x76eeB7E737FDf441E0437F7051b4e0b84808c10a",
         "rfq:metric": "0x08b9228A2Ab320Fa5335322961ed60DA2e7cfFc2",
         "rfq:native": "0x4Ee002261A676D351705934c1bE26667d3f027bc",
-        "fallback": "0x08f22285d13533d68aA8bE5949536322DB3538De",
-        "fallback:rfq:metric": "0x8e0d294fC45fdFb6De21ae533132872E37F22B5b",
-        "fallback:rfq:bebop": "0x683fDC846657A5108791C236c395C512bd7bD84B",
+        "fallback": "0xf4F3Bea9B64A9AC846a95607354B4911255db129",
+        "fallback:rfq:metric": "0xADf1D0a42e412D5b65c1d655BBe9D60bdaFC984B",
+        "fallback:rfq:bebop": "0x6deF6DC6d2ff8E39996008cc26016D472D72F620",
         "pancakeswap_infinity_cl": "0x6EbFE9c9b8Ed29260a1301db5F2a7fDf72899E25",
         "aero_basic": "0xf6F8fb2321FB8431400ae546037cD2AE969a2c22",
-        "fallback:rfq:native": "0x57D9099BB65dCAB2F64238718f2CbB261255Fc5c",
+        "fallback:rfq:native": "0x2A12d3416BE77c2CE2d8275DA01fCf52caabD5ba",
         "biconomy": "0xF30f4c985fCA63913f421F78058031FA6514eF7f",
-        "baibai": "0x997Ada592ea5b2eF46c4d30A9C1ea3a59156F798",
-        "subsidy": "0xD17dDe2936E24eaCB7076F23cefF36fC165c9FAE"
+        "pamm:baibai": "0x997Ada592ea5b2eF46c4d30A9C1ea3a59156F798",
+        "fallback:pamm:baibai": "0xA2A51D7073f54C0430fd4f93aA4eA0625E193eBa",
+        "pamm:kipseli": "0xC1717fe386a3597CfDdDD5B3aD9273209B6Ddb0A",
+        "subsidy": "0xD17dDe2936E24eaCB7076F23cefF36fC165c9FAE",
+        "pamm:elfomofi": "0xEE8CA3a76893AC92b5484340Bbf4f04bbBFB7263",
+        "fallback:pamm:elfomofi": "0xeD09cE134Fe6cfdC710F6aa81FeF585FEDf562A3"
       },
       "superseded": [{
         "status": "superseded",
@@ -137,16 +160,29 @@
         "deployment_record_commit": "91b7f1511facc4ea5808f9e82a9078583fd839c9",
         "router": "0x9bA632d83e9eF57571256Cf4cc951b8aF1158e9C",
         "fee_calculator": "0xb6e39A6ce7224fbC73EB24B10a1D3443ff7Fbfc1"
+      }, {
+        "status": "superseded",
+        "effective_at": "2026-09-01T17:25:01Z",
+        "superseded_at": "2026-11-16T17:37:32Z",
+        "notice_published_at": "2026-09-01T17:25:01Z",
+        "migration_deadline": null,
+        "deployment_record_commit": "8cfd100c1da5b6e367417c281859496f189a9388",
+        "router": "0xAbA5B53b03eAfaD1C5fc8BD5Fc765fC85Bb3de67",
+        "fee_calculator": "0x4C95D7678Be1668FCa8205f0d076B5E872B715e1"
       }]
     },
     "unichain": {
       "chain_id": 130,
       "status": "active",
-      "effective_at": "2026-09-01T17:25:01Z",
-      "notice_published_at": "2026-09-01T17:25:01Z",
+      "effective_at": "2026-11-16T17:37:32Z",
+      "notice_published_at": "2026-11-16T17:37:32Z",
       "migration_deadline": null,
       "scheduled_successor": null,
-      "deployment_record_commit": "8cfd100c1da5b6e367417c281859496f189a9388",
+      "notice_exception": {
+        "kind": "material_security_risk",
+        "reason": "Emergency redeployment to fix a vulnerability in the router's vault accounting."
+      },
+      "deployment_record_commit": "8aab890549e09358f5de1b3fc3eb3d6af9906a92",
       "dependency_snapshot": {
         "source_commit": "c3966fdc030989ed7d1b0bbaf8a9aa6fee67edab",
         "executor_deployments_path": "crates/tycho-execution/config/executor_deployments.json",
@@ -171,16 +207,29 @@
         "deployment_record_commit": "91b7f1511facc4ea5808f9e82a9078583fd839c9",
         "router": "0xa0498D0Fa4081c9a735b137a2E6A1910FaA0E0bC",
         "fee_calculator": "0xfd1b57E41Fe4b2BB48E288F8e68F3bc4AEFb7b40"
+      }, {
+        "status": "superseded",
+        "effective_at": "2026-09-01T17:25:01Z",
+        "superseded_at": "2026-11-16T17:37:32Z",
+        "notice_published_at": "2026-09-01T17:25:01Z",
+        "migration_deadline": null,
+        "deployment_record_commit": "8cfd100c1da5b6e367417c281859496f189a9388",
+        "router": "0xCba5574597Ad00EA250Fd106DAB4Fc7461949635",
+        "fee_calculator": "0x3A20AdED2BAcfAB637DfDA86543Eb8E832402417"
       }]
     },
     "arbitrum": {
       "chain_id": 42161,
       "status": "active",
-      "effective_at": "2026-09-01T17:25:01Z",
-      "notice_published_at": "2026-09-01T17:25:01Z",
+      "effective_at": "2026-11-16T17:37:32Z",
+      "notice_published_at": "2026-11-16T17:37:32Z",
       "migration_deadline": null,
       "scheduled_successor": null,
-      "deployment_record_commit": "8cfd100c1da5b6e367417c281859496f189a9388",
+      "notice_exception": {
+        "kind": "material_security_risk",
+        "reason": "Emergency redeployment to fix a vulnerability in the router's vault accounting."
+      },
+      "deployment_record_commit": "8aab890549e09358f5de1b3fc3eb3d6af9906a92",
       "dependency_snapshot": {
         "source_commit": "c3966fdc030989ed7d1b0bbaf8a9aa6fee67edab",
         "executor_deployments_path": "crates/tycho-execution/config/executor_deployments.json",
@@ -195,12 +244,14 @@
         "pancakeswap_v3": "0xCaAac0C6193E3e2e3E8E94bAf6367F75BaE591C9",
         "ramses_v3": "0xCaAac0C6193E3e2e3E8E94bAf6367F75BaE591C9",
         "uniswap_v4": "0xdb696336F7A5F9048252664A3475C194dAe0e62f",
+        "rfq:aqua0": "0xdb696336F7A5F9048252664A3475C194dAe0e62f",
         "native_wrapper": "0x117ABa0Cc2fC158318cC5640A3F8da0C426cD4ab",
         "rfq:native": "0x73ab9F8741a4EF6cB44fc095BFc767B5E458E125",
         "rfq:metric": "0x5dF460efec4cACA38d8115c6b36E9F7A6741eBCF",
-        "fallback:rfq:metric": "0x918335AF35DdDFad0C6E0d3beF95A6F9a0F02C3c",
+        "fallback:rfq:metric": "0x4828Aebe49bB75aD455C944b3C88b675f04EaA01",
         "aero_basic": "0xf122B4408662172260Dd60DDFD45e4f9d15B38ce",
-        "fallback:rfq:native": "0x9BAC15444f4ec473f045D47C03701469B59D7F9e"
+        "fallback:rfq:native": "0xad8910fb5755dc363ad80bb6Df8F5f8DF5Bb6F7f",
+        "ekubo_v3": "0x0Fe4ab014B72051f969F53E22a35DBb48Aa2766B"
       },
       "superseded": [{
         "status": "superseded",
@@ -211,16 +262,29 @@
         "deployment_record_commit": "91b7f1511facc4ea5808f9e82a9078583fd839c9",
         "router": "0x8A8Ba3973C84252BF7D357E4C0244b7EedB8B658",
         "fee_calculator": "0x3A61c2A6EE1A752800a561435BF362bBaF25aA00"
+      }, {
+        "status": "superseded",
+        "effective_at": "2026-09-01T17:25:01Z",
+        "superseded_at": "2026-11-16T17:37:32Z",
+        "notice_published_at": "2026-09-01T17:25:01Z",
+        "migration_deadline": null,
+        "deployment_record_commit": "8cfd100c1da5b6e367417c281859496f189a9388",
+        "router": "0x924F147c50eA59f5180a26031A8b65B2aA1e81Cd",
+        "fee_calculator": "0x9ca59BD78aAB97Db9692E43684b12072e910F0b7"
       }]
     },
     "bsc": {
       "chain_id": 56,
       "status": "active",
-      "effective_at": "2026-09-01T17:25:01Z",
-      "notice_published_at": "2026-09-01T17:25:01Z",
+      "effective_at": "2026-11-16T17:37:32Z",
+      "notice_published_at": "2026-11-16T17:37:32Z",
       "migration_deadline": null,
       "scheduled_successor": null,
-      "deployment_record_commit": "8cfd100c1da5b6e367417c281859496f189a9388",
+      "notice_exception": {
+        "kind": "material_security_risk",
+        "reason": "Emergency redeployment to fix a vulnerability in the router's vault accounting."
+      },
+      "deployment_record_commit": "8aab890549e09358f5de1b3fc3eb3d6af9906a92",
       "dependency_snapshot": {
         "source_commit": "c3966fdc030989ed7d1b0bbaf8a9aa6fee67edab",
         "executor_deployments_path": "crates/tycho-execution/config/executor_deployments.json",
@@ -242,7 +306,9 @@
         "lunarbase": "0x99576B7C64Fe225785bd69E91fc9dC857Dd7AaA5",
         "pancakeswap_infinity_cl": "0xEaF480bc13D8Af32f19D7B780e484d60d277a27d",
         "fallback:rfq:native": "0x2F3331bcC7a97c3cE155A0D473bF8909E43CAc79",
-        "subsidy": "0xBCF7EcE8e2ea5c43e47B42bD3503db5620b1aB85"
+        "subsidy": "0xBCF7EcE8e2ea5c43e47B42bD3503db5620b1aB85",
+        "pamm:elfomofi": "0x95eCf81b22068ee921f5D9e45049e19B8f27116F",
+        "fallback:pamm:elfomofi": "0x8F62df0F01EA989df35701c9E4D3b11B8CE6E2a5"
       },
       "superseded": [{
         "status": "superseded",
@@ -253,16 +319,29 @@
         "deployment_record_commit": "91b7f1511facc4ea5808f9e82a9078583fd839c9",
         "router": "0x712d0213439d99e56eFe5453253C12131C4019C9",
         "fee_calculator": "0x12D75CC114C6a3216562Fe345BcC19B6c78ceC72"
+      }, {
+        "status": "superseded",
+        "effective_at": "2026-09-01T17:25:01Z",
+        "superseded_at": "2026-11-16T17:37:32Z",
+        "notice_published_at": "2026-09-01T17:25:01Z",
+        "migration_deadline": null,
+        "deployment_record_commit": "8cfd100c1da5b6e367417c281859496f189a9388",
+        "router": "0x7f3D12BBaFb8955E51B3ab9588b34c8ad95BDA4e",
+        "fee_calculator": "0x6C62645e52d40A700F8219f18CD92CE8a668C8Ea"
       }]
     },
     "polygon": {
       "chain_id": 137,
       "status": "active",
-      "effective_at": "2026-09-01T17:25:01Z",
-      "notice_published_at": "2026-09-01T17:25:01Z",
+      "effective_at": "2026-11-16T17:37:32Z",
+      "notice_published_at": "2026-11-16T17:37:32Z",
       "migration_deadline": null,
       "scheduled_successor": null,
-      "deployment_record_commit": "8cfd100c1da5b6e367417c281859496f189a9388",
+      "notice_exception": {
+        "kind": "material_security_risk",
+        "reason": "Emergency redeployment to fix a vulnerability in the router's vault accounting."
+      },
+      "deployment_record_commit": "8aab890549e09358f5de1b3fc3eb3d6af9906a92",
       "dependency_snapshot": {
         "source_commit": "c3966fdc030989ed7d1b0bbaf8a9aa6fee67edab",
         "executor_deployments_path": "crates/tycho-execution/config/executor_deployments.json",
@@ -276,6 +355,7 @@
         "uniswap_v3": "0x4C409a96DE96E06f061cE55B15Cd318D3Dd2239c",
         "ramses_v3": "0x4C409a96DE96E06f061cE55B15Cd318D3Dd2239c",
         "uniswap_v4": "0x32bB33AfB193e16df121cdc2D87c44f015D325DA",
+        "rfq:aqua0": "0x32bB33AfB193e16df121cdc2D87c44f015D325DA",
         "native_wrapper": "0xc8f2a896D6d98B325889CE9c998F62779d17FeE3",
         "rfq:metric": "0x43434DE43d53bA6D9D8437fd1fb2Ac7be3c70CCf",
         "fallback:rfq:metric": "0x5c001b91691aF146b9D220C9425827e19690DCE0"
@@ -289,16 +369,29 @@
         "deployment_record_commit": "91b7f1511facc4ea5808f9e82a9078583fd839c9",
         "router": "0x0C85409014d6c8cAEF60C837198c931246BD6296",
         "fee_calculator": "0x64A487c26c39f7BcfdB04b60E906715f5b8aC5F2"
+      }, {
+        "status": "superseded",
+        "effective_at": "2026-09-01T17:25:01Z",
+        "superseded_at": "2026-11-16T17:37:32Z",
+        "notice_published_at": "2026-09-01T17:25:01Z",
+        "migration_deadline": null,
+        "deployment_record_commit": "8cfd100c1da5b6e367417c281859496f189a9388",
+        "router": "0xbd4e6011F03355C2A377Fd9Af939322A7d0A1bC1",
+        "fee_calculator": "0x3970230EAAC99d1C1880C04fcEc069E61dA823dC"
       }]
     },
     "plasma": {
       "chain_id": 9745,
       "status": "active",
-      "effective_at": "2026-09-01T17:25:01Z",
-      "notice_published_at": "2026-09-01T17:25:01Z",
+      "effective_at": "2026-11-16T17:37:32Z",
+      "notice_published_at": "2026-11-16T17:37:32Z",
       "migration_deadline": null,
       "scheduled_successor": null,
-      "deployment_record_commit": "8cfd100c1da5b6e367417c281859496f189a9388",
+      "notice_exception": {
+        "kind": "material_security_risk",
+        "reason": "Emergency redeployment to fix a vulnerability in the router's vault accounting."
+      },
+      "deployment_record_commit": "8aab890549e09358f5de1b3fc3eb3d6af9906a92",
       "dependency_snapshot": {
         "source_commit": "c3966fdc030989ed7d1b0bbaf8a9aa6fee67edab",
         "executor_deployments_path": "crates/tycho-execution/config/executor_deployments.json",
@@ -321,16 +414,29 @@
         "deployment_record_commit": "91b7f1511facc4ea5808f9e82a9078583fd839c9",
         "router": "0xa7df4a8EeCA477c8A869fB5A6578A3D39AbE9A18",
         "fee_calculator": "0xE9F440E025B8B871Fce9f9255EaB7cEa30f5e946"
+      }, {
+        "status": "superseded",
+        "effective_at": "2026-09-01T17:25:01Z",
+        "superseded_at": "2026-11-16T17:37:32Z",
+        "notice_published_at": "2026-09-01T17:25:01Z",
+        "migration_deadline": null,
+        "deployment_record_commit": "8cfd100c1da5b6e367417c281859496f189a9388",
+        "router": "0x0953c7E23B44259e5e5630e9b97C31D7278C4c85",
+        "fee_calculator": "0x8b9918adcb59234fb9f3e7594cf972e3edbb93f1"
       }]
     },
     "robinhood": {
       "chain_id": 4663,
       "status": "active",
-      "effective_at": "2026-09-01T17:25:01Z",
-      "notice_published_at": "2026-09-01T17:25:01Z",
+      "effective_at": "2026-11-16T17:37:32Z",
+      "notice_published_at": "2026-11-16T17:37:32Z",
       "migration_deadline": null,
       "scheduled_successor": null,
-      "deployment_record_commit": "8cfd100c1da5b6e367417c281859496f189a9388",
+      "notice_exception": {
+        "kind": "material_security_risk",
+        "reason": "Emergency redeployment to fix a vulnerability in the router's vault accounting."
+      },
+      "deployment_record_commit": "8aab890549e09358f5de1b3fc3eb3d6af9906a92",
       "dependency_snapshot": {
         "source_commit": "c3966fdc030989ed7d1b0bbaf8a9aa6fee67edab",
         "executor_deployments_path": "crates/tycho-execution/config/executor_deployments.json",
@@ -349,14 +455,17 @@
         "up_v3": "0x33E8602FeDD1215CB04c865C66648DbA5b81fb75",
         "aero_cl": "0x33E8602FeDD1215CB04c865C66648DbA5b81fb75",
         "uniswap_v4": "0xe781c1869c9D8E60dDfcD8F8fb5213Ed8Ad07366",
+        "rfq:aqua0": "0xe781c1869c9D8E60dDfcD8F8fb5213Ed8Ad07366",
         "ekubo_v3": "0x9F2CDF2615e4BFe38A51e23e3206dD4aE83bc48F",
         "native_wrapper": "0x6EAd915f443eB0f8758BE58aFE7eF2dF1e2B927F",
         "rfq:metric": "0x8C18318338915839199271e7f006BEeAdBa2Dd0E",
         "rfq:native": "0x3E3F6eb0f1e98Aa300dbECdF0dBC7d5E6870812D",
-        "fallback:rfq:metric": "0x5ce13B5a3d41F22e28C4f76C115bd0c3ca70EE7C",
+        "fallback:rfq:metric": "0x3186942461a280F4BA4Cf45f45a9B22B3e405a10",
         "aero_basic": "0xCdBfd7f55Df4B60f34d8774c650feBB1baF5E34f",
-        "fallback:rfq:native": "0xcfa779974cCDaDD36A0D5dF6Ca61020C74aa038D",
-        "pancakeswap_infinity_cl": "0x4e80394e1cAF5cDeE6D57aEBa2dCE9B333b33E45"
+        "fallback:rfq:native": "0x4C5782104b8DD062eE6933711Ca54e19d8EFe9a2",
+        "pancakeswap_infinity_cl": "0x4e80394e1cAF5cDeE6D57aEBa2dCE9B333b33E45",
+        "pamm:elfomofi": "0x3aA50a279E0a76279C579d54836AA09496Fbfe12",
+        "fallback:pamm:elfomofi": "0x24Af2E5895a87eC319e5d8f801bAFe0873248cc9"
       },
       "superseded": [{
         "status": "superseded",
@@ -367,16 +476,29 @@
         "deployment_record_commit": "91b7f1511facc4ea5808f9e82a9078583fd839c9",
         "router": "0x345e48768a65Ae596ac6A2Aee71202753C4866F5",
         "fee_calculator": "0xd16DBe64E5688C5771E52D530E0C21B32901F141"
+      }, {
+        "status": "superseded",
+        "effective_at": "2026-09-01T17:25:01Z",
+        "superseded_at": "2026-11-16T17:37:32Z",
+        "notice_published_at": "2026-09-01T17:25:01Z",
+        "migration_deadline": null,
+        "deployment_record_commit": "8cfd100c1da5b6e367417c281859496f189a9388",
+        "router": "0x09215a470bD585E59EB3F4B612fBD2678131fF9e",
+        "fee_calculator": "0x0Dd35E98aa40B4b75A8Aa4950Fd761B23De12854"
       }]
     },
     "arc": {
       "chain_id": 5042,
       "status": "active",
-      "effective_at": "2026-09-29T02:42:59Z",
-      "notice_published_at": "2026-09-29T02:42:59Z",
+      "effective_at": "2026-11-16T17:37:32Z",
+      "notice_published_at": "2026-11-16T17:37:32Z",
       "migration_deadline": null,
       "scheduled_successor": null,
-      "deployment_record_commit": "629a473fe5b9ab24016f81eda1e968a6782aab53",
+      "notice_exception": {
+        "kind": "material_security_risk",
+        "reason": "Emergency redeployment to fix a vulnerability in the router's vault accounting."
+      },
+      "deployment_record_commit": "8aab890549e09358f5de1b3fc3eb3d6af9906a92",
       "dependency_snapshot": {
         "source_commit": "629a473fe5b9ab24016f81eda1e968a6782aab53",
         "executor_deployments_path": "crates/tycho-execution/config/executor_deployments.json",
@@ -392,19 +514,33 @@
         "uniswap_v2": "0x048eEE15C2Ec3b3114a6731f615088e79288Ef1c",
         "uniswap_v3": "0xc2ee3AdEb7a38747EEA9ad31BF9517250912f015",
         "uniswap_v4": "0xf7630dAAC56f3ee857cC3fCc758F67302542564D",
+        "rfq:aqua0": "0xf7630dAAC56f3ee857cC3fCc758F67302542564D",
         "aero_basic": "0x68F46568a26d46E4fc7FB97BbbDDfd3c4FaBdd0a",
         "aero_cl": "0xc2ee3AdEb7a38747EEA9ad31BF9517250912f015"
       },
-      "superseded": []
+      "superseded": [{
+        "status": "superseded",
+        "effective_at": "2026-09-29T02:42:59Z",
+        "superseded_at": "2026-11-16T17:37:32Z",
+        "notice_published_at": "2026-09-29T02:42:59Z",
+        "migration_deadline": null,
+        "deployment_record_commit": "629a473fe5b9ab24016f81eda1e968a6782aab53",
+        "router": "0x72C452506a551C7fe069f1F66Beb671AC58909E9",
+        "fee_calculator": "0x865CC7A956159467b800e9d51D73Fa57182dFD0C"
+      }]
     },
     "elysium": {
       "chain_id": 99901,
       "status": "active",
-      "effective_at": "2026-11-09T16:41:04Z",
-      "notice_published_at": "2026-11-09T16:41:04Z",
+      "effective_at": "2026-11-16T17:37:32Z",
+      "notice_published_at": "2026-11-16T17:37:32Z",
       "migration_deadline": null,
       "scheduled_successor": null,
-      "deployment_record_commit": "460fc8f3950205502f7618a5fb591a15fde3d341",
+      "notice_exception": {
+        "kind": "material_security_risk",
+        "reason": "Emergency redeployment to fix a vulnerability in the router's vault accounting."
+      },
+      "deployment_record_commit": "8aab890549e09358f5de1b3fc3eb3d6af9906a92",
       "dependency_snapshot": {
         "source_commit": "460fc8f3950205502f7618a5fb591a15fde3d341",
         "executor_deployments_path": "crates/tycho-execution/config/executor_deployments.json",
@@ -427,9 +563,18 @@
         "aero_basic": "0x5aEE932D9E17D4bad31898Cf6fd8b6bFe701Ac0b",
         "native_wrapper": "0x3FF36AE3cD6579f79B776D5861A17fDFde7495cf",
         "rfq:metric": "0x9a98EBA41d56eD6172Dc4167179f7e0f9638a974",
-        "fallback:rfq:metric": "0xB64E27B8ff972EB0aF32fA6b4830De382CfD74F2"
+        "fallback:rfq:metric": "0xCAaaf267Aef04c22CF48f85f2206178d2912e0F7"
       },
-      "superseded": []
+      "superseded": [{
+        "status": "superseded",
+        "effective_at": "2026-11-09T16:41:04Z",
+        "superseded_at": "2026-11-16T17:37:32Z",
+        "notice_published_at": "2026-11-09T16:41:04Z",
+        "migration_deadline": null,
+        "deployment_record_commit": "460fc8f3950205502f7618a5fb591a15fde3d341",
+        "router": "0xf7d2Ec960Cb9714C97897Db395Ff7f0a11de1060",
+        "fee_calculator": "0x4609Ed897E905F95C15159cb9cBC1A08486f5Fcf"
+      }]
     }
   }
 }

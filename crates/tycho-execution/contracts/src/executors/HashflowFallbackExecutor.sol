@@ -10,6 +10,7 @@ import {HashflowFallbackRouter} from "../fallback/HashflowFallbackRouter.sol";
 
 /// @title HashflowFallbackExecutor
 /// @notice Runs one swap through `HashflowFallbackRouter`.
+/// @dev Data: tokenIn (20) | tokenOut (20) | quote (345) | fallback.
 contract HashflowFallbackExecutor is FallbackExecutor {
     // tokenIn (20) + tokenOut (20) + Hashflow router data (345)
     uint256 private constant _FALLBACK_SWAP_START = 385;

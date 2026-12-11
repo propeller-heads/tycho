@@ -14,13 +14,15 @@ import {
     PancakeswapInfinityRobinhoodExecutor__UnknownPoolType,
     PancakeswapInfinityRobinhoodExecutor__ZeroAddress
 } from "@src/executors/PancakeswapInfinityRobinhoodExecutor.sol";
-import {Constants} from "../Constants.sol";
-
-address constant INFINITY_VAULT = 0x238a358808379702088667322f80aC48bAd5e6c4;
-address constant INFINITY_CL_POOL_MANAGER =
-    0xa0FfB9c1CE1Fe56963B0321B32E7A0302114058b;
-address constant INFINITY_BIN_POOL_MANAGER =
-    0xC697d2898e0D09264376196696c51D7aBbbAA4a9;
+import {IPancakeswapInfinityVault} from "@interfaces/IPancakeswapInfinity.sol";
+import {TransferManager} from "@src/TransferManager.sol";
+import {ALICE, BASE_USDC, BASE_WETH, Constants} from "../Constants.sol";
+import {
+    INFINITY_BIN_POOL_MANAGER,
+    INFINITY_CL_POOL_MANAGER,
+    INFINITY_VAULT,
+    PancakeswapInfinityDeployment
+} from "../deployments/PancakeswapInfinity.sol";
 address constant BASE_USDT = 0xfde4C96c8593536E31F229EA8f37b2ADa2699bb2;
 // The USDC/USDT CL and Bin pools and the ETH/USDC Bin pool all have liquidity at this block.
 uint256 constant INFINITY_FORK_BLOCK = 51600000;
@@ -231,36 +233,20 @@ contract PancakeswapInfinityExecutorTest is Constants, TestUtils {
 }
 
 /**
- * Router-level setup check: the executor deploys and is whitelisted with the others in
- * TychoRouterTestSetup.deployExecutors, at the deterministic address committed in
+ * Router-level tests on a Base fork. The executor deploys at the address committed in
  * config/test_executor_addresses.json under "pancakeswap_infinity_cl"; the Rust registry
  * resolves "pancakeswap_infinity_bin" to the same executor, so there is no second entry.
  */
-contract TychoRouterForPancakeswapInfinityTest is TychoRouterTestSetup {
+contract TychoRouterForPancakeswapInfinityTest is
+    TychoRouterTestSetup,
+    PancakeswapInfinityDeployment
+{
     function getChain() public pure override returns (string memory) {
         return "base";
     }
 
     function getForkBlock() public pure override returns (uint256) {
         return INFINITY_FORK_BLOCK;
-    }
-
-    function testExecutorDeployedAndWhitelisted() public view {
-        address executor = address(pancakeswapInfinityExecutor);
-
-        assertTrue(executor != address(0), "executor is not deployed");
-        assertTrue(
-            tychoRouter.executorsActivationTimestamp(executor) != 0,
-            "executor is not whitelisted on the router"
-        );
-        // Pinned: deployExecutors moves every CREATE address after the executor it
-        // inserts, so a reordering has to fail here rather than silently stale the
-        // address the Rust encoder tests read.
-        assertEq(
-            executor,
-            0xe54a55121A47451c5727ADBAF9b9FC1643477e25,
-            "executor address drifted from test_executor_addresses.json"
-        );
     }
 
     /// A CL swap through the Dispatcher, which measures the output at the receiver.
@@ -272,7 +258,7 @@ contract TychoRouterForPancakeswapInfinityTest is TychoRouterTestSetup {
         uint256 balanceBefore = IERC20(BASE_USDT).balanceOf(ALICE);
 
         bytes memory swap = encodeSingleSwap(
-            address(pancakeswapInfinityExecutor),
+            _pancakeswapInfinityExecutor,
             usdcUsdtSwapData(BASE_USDC, BASE_USDT, true)
         );
 
@@ -308,7 +294,7 @@ contract TychoRouterForPancakeswapInfinityTest is TychoRouterTestSetup {
         uint256 balanceBefore = IERC20(BASE_USDT).balanceOf(ALICE);
 
         bytes memory swap = encodeSingleSwap(
-            address(pancakeswapInfinityExecutor),
+            _pancakeswapInfinityExecutor,
             binSwapData(BASE_USDC, BASE_USDT, true, 7)
         );
 
@@ -359,7 +345,7 @@ contract TychoRouterForPancakeswapInfinityTest is TychoRouterTestSetup {
             BOB,
             noClientFee(),
             encodeSingleSwap(
-                address(pancakeswapInfinityExecutor),
+                _pancakeswapInfinityExecutor,
                 binSwapData(BASE_USDC, ETH_ADDRESS, false, 201)
             )
         );

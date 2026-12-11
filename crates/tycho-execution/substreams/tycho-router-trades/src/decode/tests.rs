@@ -4,19 +4,42 @@ use substreams_ethereum::pb::eth::v2::Call;
 use super::*;
 use crate::abi::{tycho_router_v2 as v2, tycho_router_v3_0 as v3_0, tycho_router_v3_1 as v3_1};
 
-/// Calldata produced by the `tycho-execution` encoder tests (V3.1 router ABI).
-const FIXTURES: &str = include_str!("../../../../contracts/test/assets/calldata.txt");
+/// Calldata produced by the `tycho-execution` encoder tests (V3.1 router ABI), one
+/// file per test, named after the test.
+const FIXTURES_DIR: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/../../contracts/test/assets/calldata");
 
 fn call_with_input(input: Vec<u8>) -> Call {
     Call { input, ..Default::default() }
 }
 
+fn read_fixture(path: &std::path::Path) -> Vec<u8> {
+    let data = std::fs::read_to_string(path)
+        .unwrap_or_else(|e| panic!("reading fixture {}: {e}", path.display()));
+    hex::decode(data.trim())
+        .unwrap_or_else(|e| panic!("fixture {} is not hex: {e}", path.display()))
+}
+
+/// The calldata the Rust encoding test `name` wrote.
+fn fixture(name: &str) -> Vec<u8> {
+    read_fixture(&std::path::Path::new(FIXTURES_DIR).join(name))
+}
+
 fn fixtures() -> Vec<(String, Vec<u8>)> {
-    FIXTURES
-        .lines()
-        .filter_map(|line| line.split_once(':'))
-        .map(|(name, data)| (name.to_string(), hex::decode(data.trim()).expect("fixture hex")))
-        .collect()
+    let mut fixtures: Vec<(String, Vec<u8>)> = std::fs::read_dir(FIXTURES_DIR)
+        .expect("calldata fixture directory")
+        .map(|entry| entry.expect("fixture entry").path())
+        .map(|path| {
+            let name = path
+                .file_name()
+                .expect("fixture name")
+                .to_string_lossy()
+                .into_owned();
+            (name, read_fixture(&path))
+        })
+        .collect();
+    fixtures.sort();
+    fixtures
 }
 
 const SWAP_FUNCTIONS: [&str; 9] = [
@@ -51,7 +74,7 @@ fn swap_selectors(json: &str, names: &[&str]) -> std::collections::HashSet<[u8; 
 #[test]
 fn decodes_every_encoder_fixture_as_v3_1() {
     let fixtures = fixtures();
-    assert!(fixtures.len() > 50, "fixture file looks truncated");
+    assert!(fixtures.len() > 50, "only {} fixtures in {FIXTURES_DIR}", fixtures.len());
     let selectors = swap_selectors(include_str!("../../abi/TychoRouterV3_1.json"), &SWAP_FUNCTIONS);
     let mut failures = Vec::new();
     let mut router_calls = 0;
@@ -197,21 +220,14 @@ fn check_fixture(name: &str, input: Vec<u8>) -> Result<(), String> {
 
 #[test]
 fn fixtures_are_not_decodable_as_other_versions() {
-    let (name, input) = fixtures()
-        .into_iter()
-        .find(|(n, _)| n == "test_single_swap_strategy_encoder")
-        .unwrap();
-    let call = call_with_input(input);
-    assert!(decode_swap_call(RouterVersion::V2, &call).is_none(), "{name} matched v2");
-    assert!(decode_swap_call(RouterVersion::V3_0, &call).is_none(), "{name} matched v3_0");
+    let call = call_with_input(fixture("test_single_swap_strategy_encoder"));
+    assert!(decode_swap_call(RouterVersion::V2, &call).is_none(), "matched v2");
+    assert!(decode_swap_call(RouterVersion::V3_0, &call).is_none(), "matched v3_0");
 }
 
 #[test]
 fn split_fixture_exposes_indices_and_splits() {
-    let (_, input) = fixtures()
-        .into_iter()
-        .find(|(n, _)| n == "test_split_swap_strategy_encoder")
-        .unwrap();
+    let input = fixture("test_split_swap_strategy_encoder");
     let swap = decode_swap_call(RouterVersion::V3_1, &call_with_input(input))
         .unwrap()
         .unwrap();
@@ -230,10 +246,7 @@ fn split_fixture_exposes_indices_and_splits() {
 
 #[test]
 fn fee_fixtures_carry_client_fee_params() {
-    let (_, input) = fixtures()
-        .into_iter()
-        .find(|(n, _)| n == "test_single_swap_with_client_fees")
-        .unwrap();
+    let input = fixture("test_single_swap_with_client_fees");
     let swap = decode_swap_call(RouterVersion::V3_1, &call_with_input(input))
         .unwrap()
         .unwrap();
@@ -246,10 +259,7 @@ fn fee_fixtures_carry_client_fee_params() {
 
 #[test]
 fn watermark_is_trailing_calldata() {
-    let (_, input) = fixtures()
-        .into_iter()
-        .find(|(n, _)| n == "test_single_swap_strategy_encoder")
-        .unwrap();
+    let input = fixture("test_single_swap_strategy_encoder");
     let mut with_mark = input.clone();
     with_mark.extend_from_slice(b"tycho-watermark");
     let plain = decode_swap_call(RouterVersion::V3_1, &call_with_input(input))
@@ -267,11 +277,7 @@ fn watermark_is_trailing_calldata() {
 fn non_swap_selector_is_ignored_and_garbage_args_error() {
     let call = call_with_input(vec![0x12, 0x34, 0x56, 0x78, 0, 0]);
     assert!(decode_swap_call(RouterVersion::V3_1, &call).is_none());
-    let mut truncated = fixtures()
-        .into_iter()
-        .find(|(n, _)| n == "test_single_swap_strategy_encoder")
-        .unwrap()
-        .1;
+    let mut truncated = fixture("test_single_swap_strategy_encoder");
     truncated.truncate(40);
     assert!(decode_swap_call(RouterVersion::V3_1, &call_with_input(truncated))
         .unwrap()
