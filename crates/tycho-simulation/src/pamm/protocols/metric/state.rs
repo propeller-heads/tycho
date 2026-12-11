@@ -73,7 +73,7 @@ impl MetricState {
         } else {
             Err(SimulationError::InvalidInput(
                 format!(
-                    "Invalid token addresses. Got in={token_in}, out={token_out}, expected {} / {}",
+                    "Invalid token addresses. Got {token_in} and {token_out}, expected {} / {}",
                     self.base_token.address, self.quote_token.address
                 ),
                 None,
@@ -128,23 +128,35 @@ impl MetricState {
         }
     }
 
-    /// The output inventory a swap in `direction` draws on.
-    fn max_output(&self, direction: MetricDirection) -> Result<BigUint, SimulationError> {
-        Ok(match direction {
+    /// The tradable side `direction` walks, with the most output a swap on it can pay: the side's
+    /// depth, capped by the output inventory the swap draws on. `None` when the side cannot be
+    /// traded (see `tradable_side`).
+    fn walkable_side(
+        &self,
+        direction: MetricDirection,
+    ) -> Result<Option<WalkableSide<'_>>, SimulationError> {
+        let Some(side) = self.tradable_side(direction)? else {
+            return Ok(None);
+        };
+        let inventory = match direction {
             MetricDirection::ZeroForOne => self.bid_ask.total_token1_available()?,
             MetricDirection::OneForZero => self.bid_ask.total_token0_available()?,
-        })
+        };
+        let output_cap = side
+            .last_bin
+            .cumulative_volume
+            .clone()
+            .min(inventory);
+        Ok(Some(WalkableSide { side, output_cap }))
     }
 
     /// The output the walk pays for the input `fill` sold into its side: what the pool has paid
     /// out of that side so far.
     fn filled_output(&self, fill: &MetricFill) -> Result<BigUint, SimulationError> {
-        let Some(side) = self.tradable_side(fill.direction)? else {
+        let Some(walkable) = self.walkable_side(fill.direction)? else {
             return Err(SimulationError::InvalidInput(NO_TRADABLE_SIDE.into(), None));
         };
-        Ok(side
-            .quote(&fill.amount_in, self.max_output(fill.direction)?)?
-            .amount_out)
+        Ok(walkable.walk(&fill.amount_in)?.output)
     }
 
     /// The price of the next unit after the fill, in token1 per token0: the average price of the
@@ -152,22 +164,14 @@ impl MetricState {
     /// is within half the bin's width of any price inside it. An invalid-input error once the fill
     /// used up the side.
     fn price_after_fill(&self, fill: &MetricFill) -> Result<f64, SimulationError> {
-        let Some(side) = self.tradable_side(fill.direction)? else {
+        let Some(walkable) = self.walkable_side(fill.direction)? else {
             return Err(SimulationError::InvalidInput(NO_TRADABLE_SIDE.into(), None));
         };
-        let output_cap = side.output_cap(self.max_output(fill.direction)?);
-        let walk = depth_output_for_input(
-            side.bins,
-            side.side,
-            side.decimals,
-            &fill.amount_in,
-            &output_cap,
-        )?;
-        let Some((input, output)) = walk.next_bin else {
+        let Some(NextBin { input, output }) = walkable.walk(&fill.amount_in)?.next_bin else {
             return Err(SimulationError::InvalidInput(USED_UP_BY_FILL.into(), None));
         };
-        let (decimals0, decimals1) = side.decimals;
-        Ok(match side.side {
+        let (decimals0, decimals1) = walkable.side.decimals;
+        Ok(match walkable.side.side {
             BookSide::Bids => sim::to_human(&output, decimals1) / sim::to_human(&input, decimals0),
             BookSide::Asks => sim::to_human(&input, decimals1) / sim::to_human(&output, decimals0),
         })
@@ -178,34 +182,16 @@ impl MetricState {
         &self,
         direction: MetricDirection,
     ) -> Result<(BigUint, BigUint), SimulationError> {
-        let Some(side) = self.tradable_side(direction)? else {
+        let Some(walkable) = self.walkable_side(direction)? else {
             // An untradable side is no swap at any size, so there is no limit to report.
             return Err(SimulationError::InvalidInput(NO_TRADABLE_SIDE.into(), None));
         };
-        let output_cap = side.output_cap(self.max_output(direction)?);
+        let last_bin = walkable.side.last_bin;
+        let output_cap = walkable.output_cap.clone();
 
-        // Metric's own accounting gives the exact input required to consume the whole book: the
-        // last bin's cumulativeInputVolume. Prefer it over reconstructing the input from the
-        // top-of-book price, which understates the limit by the cumulative price impact.
-        if output_cap == side.last_bin.cumulative_volume {
-            return Ok((
-                side.last_bin
-                    .cumulative_input_volume
-                    .clone(),
-                output_cap,
-            ));
-        }
-
-        // The aggregate inventory cuts the walkable depth short, so the aggregate is the binding
-        // output cap. The input the walk takes to reach it is the sell limit, so a swap of that
-        // input pays exactly the aggregate, and a swap after a partial fill sees what is left.
-        let walk = depth_output_for_input(
-            side.bins,
-            side.side,
-            side.decimals,
-            &side.last_bin.cumulative_input_volume,
-            &output_cap,
-        )?;
+        // The sell limit is the input the walk takes to reach the output cap, so a swap of that
+        // input pays exactly the cap, and a swap after a partial fill sees what is left.
+        let walk = walkable.walk(&last_bin.cumulative_input_volume)?;
         Ok((walk.consumed_input, output_cap))
     }
 }
@@ -224,29 +210,23 @@ struct TradableSide<'a> {
     decimals: (u32, u32),
 }
 
-impl TradableSide<'_> {
-    /// The most output a swap on this side can pay: the side's depth, capped by `max_output`.
-    fn output_cap(&self, max_output: BigUint) -> BigUint {
-        self.last_bin
-            .cumulative_volume
-            .clone()
-            .min(max_output)
-    }
+/// A tradable side a swap walks, and the most output the walk can pay.
+struct WalkableSide<'a> {
+    side: TradableSide<'a>,
+    /// The side's depth, capped by the output inventory the swap draws on.
+    output_cap: BigUint,
+}
 
-    /// The output `amount_in` buys walking this side's bins, capped by `max_output`.
-    fn quote(
-        &self,
-        amount_in: &BigUint,
-        max_output: BigUint,
-    ) -> Result<DepthQuote, SimulationError> {
-        let output_cap = self.output_cap(max_output);
-        let depth_fill =
-            depth_output_for_input(self.bins, self.side, self.decimals, amount_in, &output_cap)?;
-        Ok(DepthQuote {
-            amount_out: depth_fill.output,
-            output_cap,
-            exhausted: depth_fill.exhausted,
-        })
+impl WalkableSide<'_> {
+    /// Walks the side's bins with `amount_in`, paying at most `output_cap`.
+    fn walk(&self, amount_in: &BigUint) -> Result<DepthFill, SimulationError> {
+        depth_output_for_input(
+            self.side.bins,
+            self.side.side,
+            self.side.decimals,
+            amount_in,
+            &self.output_cap,
+        )
     }
 }
 
@@ -258,21 +238,22 @@ enum MetricDirection {
     OneForZero,
 }
 
-struct DepthQuote {
-    amount_out: BigUint,
-    output_cap: BigUint,
-    exhausted: bool,
-}
-
 #[derive(Debug)]
 struct DepthFill {
     output: BigUint,
     /// The input the walk took; the rest of the input it was given is unused.
     consumed_input: BigUint,
     exhausted: bool,
-    /// The input and output of the bin the next unit comes from, or `None` when the walk reached
-    /// its output cap or the end of the depth.
-    next_bin: Option<(BigUint, BigUint)>,
+    /// The bin the next unit comes from, or `None` when the walk reached its output cap or the end
+    /// of the depth.
+    next_bin: Option<NextBin>,
+}
+
+/// The bin a walk stopped inside: its whole input and output.
+#[derive(Debug)]
+struct NextBin {
+    input: BigUint,
+    output: BigUint,
 }
 
 impl PairState for MetricState {
@@ -302,6 +283,14 @@ impl ProtocolSim for MetricState {
         0.0
     }
 
+    /// Before a fill, both argument orders give the mid of the bid and ask.
+    ///
+    /// After a fill this prices the direction that sells `base` for `quote`, unlike the trait's
+    /// doc, which asks for the price of buying `base`. That is the direction `AllPairs`,
+    /// `PriceLevelStreamState`, the VM adapters and Curve price, and the one a caller pricing a
+    /// hop by its `token_in` and `token_out` reads. The order the fill went gives the average
+    /// price of the bin the next unit comes from. The other order is refused, as a swap that way
+    /// is.
     fn spot_price(&self, base: &Token, quote: &Token) -> Result<f64, SimulationError> {
         let direction = self.direction(&base.address, &quote.address)?;
         let price = match self.recorded_fill(direction)? {
@@ -334,11 +323,19 @@ impl ProtocolSim for MetricState {
     /// returned state, which is the pool after the swap. Every swap costs the gas of one swap.
     ///
     /// On a state that already holds a fill in this direction, the swap pays
-    /// `walk(previous + amount_in) - walk(previous)`. That is how the pool prices a further swap
-    /// on the same side: on Base WETH/USDC (`0x600668566fc5E9d471A1A235937221e39aC0ed04`, block
-    /// 48957697) two halves of a 0.1, 1 or 5 WETH sale pay what the whole sale pays, to one raw
-    /// unit. A swap in the other direction is refused: the pool trades it at prices its inventory
-    /// has moved, by a rule the depth does not carry.
+    /// `walk(previous + amount_in) - walk(previous)`: the rest of one walk through the depth.
+    /// The depth carries neither how far into its bin the pool already is nor how its inventory
+    /// moves its prices, so this models the pool after a fill with these limits:
+    /// - On narrow bins it matches the pool: on Base WETH/USDC
+    ///   (`0x600668566fc5E9d471A1A235937221e39aC0ed04`, block 48957697, bins under 1 bp) two halves
+    ///   of a 0.1, 1 or 5 WETH sale pay the whole sale to one raw unit.
+    /// - On curved bins it under-quotes: the pool prices each swap from where the previous one left
+    ///   it, and two swaps into a bid bin with `E / I` about 6% pay 1.7 to 13.3 bp more than one
+    ///   swap of their total.
+    /// - On a bid bin whose output dips (`E / I` above `√2 − 1`), a swap into the dip pays 0 where
+    ///   the pool pays more.
+    /// - A swap in the other direction is refused: the pool trades it at prices its inventory has
+    ///   moved, by a rule the depth does not carry.
     fn get_amount_out(
         &self,
         amount_in: BigUint,
@@ -351,13 +348,12 @@ impl ProtocolSim for MetricState {
 
         let direction = self.direction(&token_in.address, &token_out.address)?;
         let previous = self.recorded_fill(direction)?;
-        let Some(side) = self.tradable_side(direction)? else {
+        let Some(walkable) = self.walkable_side(direction)? else {
             return Err(SimulationError::InvalidInput(
                 format!("{NO_TRADABLE_SIDE}. Input {amount_in} cannot be filled"),
                 None,
             ));
         };
-        let max_output = self.max_output(direction)?;
         let merged_in = match previous {
             Some(previous) => &previous.amount_in + &amount_in,
             None => amount_in.clone(),
@@ -366,7 +362,7 @@ impl ProtocolSim for MetricState {
         // The depth walk runs entirely in raw integer units on Metric's own per-bin accounting,
         // so the cap it reports when the depth is exhausted is exact (no f64 round-trip); see
         // `depth_output_for_input` for the intra-bin rounding.
-        let quote = side.quote(&merged_in, max_output)?;
+        let walk = walkable.walk(&merged_in)?;
         let paid_before = match previous {
             Some(fill) => self.filled_output(fill)?,
             None => BigUint::ZERO,
@@ -375,24 +371,27 @@ impl ProtocolSim for MetricState {
             fill: Some(MetricFill {
                 direction,
                 // A partly filled swap records the merged input it was given, not the input the
-                // walk took. The direction is used up then, so the unused input is never read.
+                // walk took. Every reader then finds the side used up whatever the recorded
+                // size: the limits saturate to zero, the walk has no next bin, and a further
+                // swap is exhausted.
                 amount_in: merged_in,
             }),
             ..self.clone()
         };
-        // The walk's output does not always grow with its input (its rounding inside a bin can
-        // take a raw unit off), so a swap that would pay less than nothing pays nothing.
+        // The walk's output does not always grow with its input: rounding inside a bin can take
+        // a raw unit off, and on a steep bid bin the output peaks and then falls, as the pool's
+        // own does. A swap that would pay less than nothing pays nothing.
         let result = GetAmountOutResult {
-            amount: saturating_sub(&quote.amount_out, &paid_before),
+            amount: saturating_sub(&walk.output, &paid_before),
             gas: BigUint::from(METRIC_SWAP_GAS),
             new_state: Box::new(new_state),
         };
-        if quote.exhausted {
+        if walk.exhausted {
             return Err(SimulationError::InvalidInput(
                 format!(
                     "Metric pool depth exhausted. Input {amount_in} cannot be fully filled; \
                      tradable depth caps output at {}",
-                    saturating_sub(&quote.output_cap, &paid_before)
+                    saturating_sub(&walkable.output_cap, &paid_before)
                 ),
                 Some(result),
             ));
@@ -468,9 +467,9 @@ fn depth_output_for_input(
     side: BookSide,
     decimals: (u32, u32),
     amount_in: &BigUint,
-    max_output: &BigUint,
+    output_cap: &BigUint,
 ) -> Result<DepthFill, SimulationError> {
-    if amount_in.is_zero() || max_output.is_zero() {
+    if amount_in.is_zero() || output_cap.is_zero() {
         return Ok(DepthFill {
             output: BigUint::ZERO,
             consumed_input: BigUint::ZERO,
@@ -513,7 +512,7 @@ fn depth_output_for_input(
             ));
         }
 
-        let output_capacity = max_output - &output;
+        let output_capacity = output_cap - &output;
         if output_capacity.is_zero() {
             break;
         }
@@ -531,7 +530,7 @@ fn depth_output_for_input(
             }
             output += &output_capacity * &remaining_input / &fillable_input;
             remaining_input = BigUint::ZERO;
-            next_bin = Some((input_in_bin, volume_in_bin));
+            next_bin = Some(NextBin { input: input_in_bin, output: volume_in_bin });
             break;
         }
 
@@ -546,7 +545,7 @@ fn depth_output_for_input(
         output += exact_fill_inside_bin(bin_curve, side, &remaining_input, decimals)
             .unwrap_or_else(|| &volume_in_bin * &remaining_input / &input_in_bin);
         remaining_input = BigUint::ZERO;
-        next_bin = Some((input_in_bin, volume_in_bin));
+        next_bin = Some(NextBin { input: input_in_bin, output: volume_in_bin });
         break;
     }
 
@@ -1405,6 +1404,15 @@ mod tests {
 
         assert_eq!(first.amount, BigUint::from(3_000_000_000u64));
         assert_eq!(next.amount, BigUint::ZERO);
+        // The exhausted swap records more input than the side takes; both states are used up.
+        for filled in [metric_state(&first), metric_state(&next)] {
+            assert_eq!(
+                filled
+                    .get_limits(weth().address, usdc().address)
+                    .unwrap(),
+                (BigUint::ZERO, BigUint::ZERO)
+            );
+        }
     }
 
     /// Two ask-side swaps against one ask bin of 2 WETH for 6000 USDC: the merged buy of 3000 USDC
@@ -1540,24 +1548,8 @@ mod tests {
     /// partial fill must still see the input it has left.
     #[test]
     fn limits_agree_with_the_fills_on_a_truncated_book() {
-        let mut state = state();
+        let mut state = two_bin_bid_state();
         state.bid_ask.total_token1_available = Some(big("4000000000"));
-        state.bid_ask.depth.bids = vec![
-            MetricDepthBin {
-                bin_idx: 0,
-                // 3000 * 2^64
-                price: big("55340232221128654848000"),
-                cumulative_volume: big("3000000000"),
-                cumulative_input_volume: big("1000000000000000000"),
-            },
-            MetricDepthBin {
-                bin_idx: 1,
-                // 2000 * 2^64
-                price: big("36893488147419103232000"),
-                cumulative_volume: big("5000000000"),
-                cumulative_input_volume: big("2000000000000000000"),
-            },
-        ];
         let (sell_limit, buy_limit) = state
             .get_limits(state.base_token.address.clone(), state.quote_token.address.clone())
             .unwrap();
@@ -1655,6 +1647,12 @@ mod tests {
             panic!("a side filled to the cap has no spot price");
         };
         assert_eq!(message, USED_UP_BY_FILL);
+        assert_eq!(
+            metric_state(&at_the_cap)
+                .get_limits(weth().address, usdc().address)
+                .unwrap(),
+            (BigUint::ZERO, BigUint::ZERO)
+        );
     }
 
     /// A fill on a side Metric no longer prices, as a hand-built state can carry, has no spot
@@ -1772,9 +1770,10 @@ mod tests {
     }
 
     /// A bid bin of 1 WETH for 3000 USDC closing at 1800 is far steeper than Metric's bins: its
-    /// price would run from 9000 down to 1800, and the walk pays less for 0.3 WETH than for 0.25. A
-    /// swap into that dip pays nothing, and the next one pays from the walk at the dip, so legs
-    /// through it pay more than one swap of their total by the dip's depth (see #1969).
+    /// price would run from 9000 down to 1800, and the walk pays less for 0.3 WETH than for 0.25.
+    /// This pins the model's known under-quote there, not the pool's price: a swap into the dip
+    /// pays 0 where the pool pays more, and the next swap pays the rest of the walk from the dip
+    /// (see #1969).
     #[test]
     fn continuation_the_depth_pays_less_for_pays_nothing() {
         let mut state = state();

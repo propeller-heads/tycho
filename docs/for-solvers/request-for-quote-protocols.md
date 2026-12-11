@@ -149,11 +149,7 @@ Book snapshots are **timestamped**, not block-based: the snapshot's `anchor` is 
 
 A component names the directions it quotes in its `swap_directions` static attribute, 40 bytes each, the token sold followed by the token bought. It carries one where its token list does not already say which way round it trades: a book with levels on one side only quotes one direction, and one the venue has stopped pricing quotes none. Build your graph edges from that attribute where a component has it and from both orderings of its two tokens where it does not, and rebuild them when a snapshot changes it. `tycho_simulation::book::{SWAP_DIRECTIONS_ATTRIBUTE, decode_swap_directions}` read it.
 
-By default a feed publishes a component per book — per pair, or per market maker and pair on the two venues that name their makers — and a swap against it leaves the state unchanged, except on a Metric pool (see below). `.all_pairs()` on the Bebop and Native builders, and `.all_pairs(rule)` on Hashflow's and Liquorice's, publishes the venue as a single component covering every pair it prices instead, which is what lets a route stay within the number of quotes the venue will sign for it. Only venues that name their market makers take a rule, because only there is there a choice to make; `QuoteRule` lives in `tycho_simulation::book::all_pairs`. Metric has no quote to sign and keeps one component per pool.
-
-A swap on a Metric pool returns the pool after the swap: the state records the input sold into that side. A later swap in the same direction pays what the depth walk adds from there, `walk(previous + amount) − walk(previous)`, and costs the gas of one swap; on Metric's pools two swaps in sequence pay what one swap of their total pays. A swap too small to add a raw unit of output returns 0. A swap in the other direction fails with `Metric depth does not describe the pool after a fill in the other direction`, an invalid-input error: the pool trades it at prices its inventory has moved, by a rule the depth does not carry. A swap on a side Metric quotes no price on fails as an invalid-input error too. Once fills use up a side, a further swap there fails as depth exhausted with a partial result of 0, `get_limits` returns `(0, 0)`, and `spot_price` fails with `Metric side is used up by earlier swaps on this state`.
-
-After a fill, `spot_price` returns the average price of the Metric depth bin the next unit comes from. Inside a bin the price moves in a straight line (see Metric's <a href="https://docs.metric.xyz/integrate/integrate-metric-liquidity/estimate-a-fill-from-depth" target="_blank" rel="noopener noreferrer">Estimate a fill from depth</a>), so the average lies within about half the bin's width of the price the next unit pays. On 2026-12-04 that came to at most 13.1 basis points on every Metric pool with at least $10,000 of TVL, and up to 4.2% on a few test pools under $2,000.
+By default a feed publishes a component per book — per pair, or per market maker and pair on the two venues that name their makers — and a swap against it leaves the state unchanged, except on a Metric pool (see [Simulation](#simulation)). `.all_pairs()` on the Bebop and Native builders, and `.all_pairs(rule)` on Hashflow's and Liquorice's, publishes the venue as a single component covering every pair it prices instead, which is what lets a route stay within the number of quotes the venue will sign for it. Only venues that name their market makers take a rule, because only there is there a choice to make; `QuoteRule` lives in `tycho_simulation::book::all_pairs`. Metric has no quote to sign and keeps one component per pool.
 
 ```rust
 let hashflow_feed = HashflowFeedBuilder::new(config, usd_quote_tokens, user, key)
@@ -182,6 +178,8 @@ state.get_amount_out(amount_in, &sell_token, &buy_token)
 ```
 
 This returns an indicative output amount, which you can use to decide if this swap is worth including.
+
+On a Metric pool the swap returns the pool after it: a later swap in the same direction walks on through the depth from where the earlier ones stopped, at the gas of one swap, and a swap in the other direction is refused. The doc comment on `MetricState::get_amount_out` lists where this model differs from the pool.
 
 ### Encoding
 
