@@ -1418,8 +1418,6 @@ contract TychoRouterV3 is AccessControl, Dispatcher, EIP712 {
     /**
      * @dev Verifies the client's EIP-712 signature over the fee parameters,
      *      the core swap parameters, and the encoded swap routing bytes.
-     *      Covering the swap binds the client's fee terms to this one swap,
-     *      so the signature cannot be replayed on another.
      *      When clientFeeReceiver is address(0), no signature is required.
      *      An EOA receiver signs with ECDSA; a contract receiver validates the
      *      signature itself through ERC-1271. Contract signatures are
