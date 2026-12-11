@@ -14,9 +14,32 @@ The cut-over deletes it.
 `execute_instance_write_op`. Two writes skip the batch and run at once on a connection of the
 gateway's pool, with its `PostgresGatewayNew` (`GatewayBuilder::build` gives the write executor
 the same one): `add_protocol_types` (extractor start) and `update_tokens` (token analysis job, one
-database transaction per call). Neither needs an instance. These fail with
-`StorageError::Unsupported`: a batch without an instance, every read, and every other direct write
-that only the old gateway served.
+database transaction per call). Neither needs an instance.
+`CachedGateway` reads through the same `instance_gateway` (one `Arc` shared with the writer;
+`build_gw` and `build_direct_gw` build their own).
+Every connected read runs through the private `CachedGateway::read`. It checks out one connection
+from the gateway's own pool (`extraction`, `rpc` or `direct`) and opens one read-only
+`snapshot_transaction`. On the `extraction` pool, it first calls `force_custom_plans`, which sets
+`plan_cache_mode = force_custom_plan` for that transaction. The `rpc` and `direct` pools set it on
+each connection.
+
+These reads use the instance tables: `get_protocol_components`, `get_component_tvls`,
+`get_protocol_states`, `get_component_balances`, `get_contract`, `get_contracts`,
+`get_account_balances` (no native balance), `get_tokens`, `get_token_prices`, `get_token_owners`,
+`get_block` (the shared `public.block` table) and `get_state` (the extraction state of the bound
+instance; an unbound gateway returns `StorageError::Unexpected`).
+
+These calls still fail with `StorageError::Unsupported` (`old_gateway_off`), and so does a batch
+without an instance:
+
+| Calls | Owner |
+|---|---|
+| `delete_contract`, `delete_protocol_components`, `pause_components`, `unpause_components`, `upsert_component_tvl` | write path (WS1) |
+| `get_entry_points`, `get_entry_points_tracing_params`, `get_traced_entry_points` | DCI startup reads: a later read path PR (WS2, PR 9d) |
+| `state_snapshot` | entity cache startup snapshot (WS3) |
+| `get_protocol_systems`, `get_component_pauses`, `get_traced_entry_points_by_component` | next read path PR (9b) |
+| `get_delta`, `get_accounts_delta`, `get_protocol_states_delta`, `get_balance_deltas`, `get_tx` | none: no plan to port |
+
 `GatewayBuilder::enable_token_cache` and `set_component_index` still set their flags, but nothing
 reads them until the token cache and the component index are ported. The module map
 and the Architecture section below still describe the old gateway.
@@ -42,7 +65,7 @@ postgres/
 ├── versioning.rs       — VersionedRow / StoredVersionedRow + apply_versioning(); PartitionedVersionedRow + apply_partitioned_versioning()
 ├── orm.rs              — Diesel Queryable/Insertable structs for every table
 ├── schema.rs           — auto-generated Diesel table! macros
-└── instance/           — per-instance `tycho` schema; written by gateways bound to an instance, not yet read by the public gateways; callers run each read in one `snapshot_transaction`
+└── instance/           — per-instance `tycho` schema; read by `CachedGateway` through `PostgresGatewayNew`, one `snapshot_transaction` per read; written by gateways bound to an instance
     ├── mod.rs          — `InstanceId` newtype; joins with the shared `public` tables
     ├── active.rs       — the active instance of one protocol and of all protocols, looked up once per read from `protocol_system.active_instance_id`
     ├── create.rs       — `ensure_instance`: find or create an active instance by label, called through `CachedGateway::ensure_instance`; for initialized accounts until extractors create theirs
@@ -54,8 +77,10 @@ postgres/
     │   ├── component_page.rs — ids, TVL and pages of one protocol's components; also used by `postgres/component_index.rs`
     │   └── component_index.rs — component index with one unit per instance
     ├── read/           — its read methods, one file per domain
+    │   ├── block.rs    — blocks from the shared `public.block` table
     │   ├── component.rs — protocol components and their TVL from the active instance of each protocol
     │   ├── contract.rs — contracts, slots and account balances of a protocol's active instance at a version within the history retention and not before the base block of the instance
+    │   ├── extraction_state.rs — cursor, block hash and attributes of one instance
     │   ├── state.rs    — protocol state and component balances of the active instance at a version within the history retention and not before the base block of the instance
     │   ├── token.rs    — tokens, prices and token owners; tokens by `token.address`, owners and the traded filter from the active instances
     │   └── version.rs  — `resolve_version`: which rows answer a version (`ReadAt`: current, or current and history); the one-row-per-key rule (`unique_by_key`, `unique_by_key_nested`)

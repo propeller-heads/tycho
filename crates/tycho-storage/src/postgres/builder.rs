@@ -139,8 +139,6 @@ impl GatewayBuilder {
     }
 
     /// Builds a gateway for request handling, with no database writer.
-    ///
-    /// While the old gateway is off, this is a [`CachedGateway`] whose reads fail.
     pub async fn build_direct_gw(self) -> Result<CachedGateway, StorageError> {
         let chain = self.single_chain()?;
         let pool = postgres::new_rpc_pool(&self.database_url)?;
