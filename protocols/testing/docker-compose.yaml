@@ -49,7 +49,11 @@ services:
       POLYGON_RPC_URL: "${POLYGON_RPC_URL:-}"
       ROBINHOOD_RPC_URL: "${ROBINHOOD_RPC_URL:-}"
       ELYSIUM_RPC_URL: "${ELYSIUM_RPC_URL:-}"
-      SUBSTREAMS_API_TOKEN: "${SUBSTREAMS_API_TOKEN}"
+      # Substreams credential: a JWT or an API key, whichever is set on the host. A variable
+      # listed without a value is left out when the host does not set it, so the indexer
+      # sees only the one that is set.
+      SUBSTREAMS_API_TOKEN:
+      SUBSTREAMS_API_KEY:
       # Set to /reports to write each package's test report to ./reports on the host.
       REPORT_DIR: "${REPORT_DIR:-}"
     volumes:

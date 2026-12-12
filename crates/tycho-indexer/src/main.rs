@@ -81,6 +81,7 @@ use tycho_indexer::{
         CacheCatchUp, EntityCache, EntityCacheMode, EntityCacheSetup, PlansConfig, ServicesBuilder,
         WindowConfig,
     },
+    substreams::SubstreamsAuth,
 };
 use tycho_storage::postgres::{builder::GatewayBuilder, cache::CachedGateway};
 
@@ -722,7 +723,7 @@ async fn create_indexing_tasks(
         chains,
         &global_args.endpoint_url,
         global_args.s3_bucket.as_deref(),
-        &substreams_args.substreams_api_token,
+        &substreams_args.auth,
         &cached_gw,
         global_args.database_insert_batch_size,
         &token_processor,
@@ -922,7 +923,7 @@ async fn build_all_extractors(
     chains: &[Chain],
     endpoint_url: &str,
     s3_bucket: Option<&str>,
-    substreams_api_token: &str,
+    substreams_auth: &SubstreamsAuth,
     cached_gw: &CachedGateway,
     database_insert_batch_size: usize,
     token_pre_processor: &EthereumTokenPreProcessor,
@@ -972,7 +973,7 @@ async fn build_all_extractors(
             extractor_config.clone(),
             endpoint_url.to_owned(),
             s3_bucket.map(ToString::to_string),
-            substreams_api_token.to_owned(),
+            substreams_auth.clone(),
             chain,
             cached_gw.clone(),
             token_pre_processor.clone(),

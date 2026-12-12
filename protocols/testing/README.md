@@ -11,7 +11,7 @@ docker compose up db -d
 
 # Export necessary env vars
 export RPC_URL=..
-export SUBSTREAMS_API_TOKEN=..
+export SUBSTREAMS_API_KEY=..  # or SUBSTREAMS_API_TOKEN=.. with a JWT; set only one
 
 # If you use a local PostgreSQL instance, set the connection string if necessary
 # By default, the binary will use `postgres://postgres:mypassword@localhost:5431/tycho_indexer_0`
@@ -462,7 +462,7 @@ bps, kept with its sign (negative when the simulation overquotes), and the large
 ```bash
 # Export necessary env vars
 export RPC_URL=..
-export SUBSTREAMS_API_TOKEN=..
+export SUBSTREAMS_API_KEY=..  # or SUBSTREAMS_API_TOKEN=.. with a JWT; set only one
 export PROTOCOLS="ethereum-balancer-v2=weighted_legacy_creation ethereum-ekubo-v2"
 
 # The test-runner image compiles the EVM adapter against its lib/ submodules, so initialize them
