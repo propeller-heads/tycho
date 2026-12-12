@@ -3,7 +3,6 @@ protocol_system: "vm:curve"
 module_name: "map_protocol_changes"
 protocol_type_names:
   - "curve_pool"
-adapter_contract: "CurveAdapter"
 skip_balance_check: true
 
 tests:
@@ -29,7 +28,7 @@ tests:
           method_ids: "0x5b2230786138623937336131222c2230783030303030303030225d"
           coins: "0x5b22307861643535616562633962386330336663343363643966363232363033393163313363323365376330222c22307861306238363939316336323138623336633164313964346132653965623063653336303665623438225d"
         creation_tx: "0xfc2818feab325eaf512d0eb91653ae4362b729e46bed905bebb02c8ef8e14922"
-        skip_simulation: false
+        skip_simulation: "production curve_filter drops this pool: its oracle coin is not on the trusted list"
         skip_execution: false
 
   - name: test_weETH_WETH_pool
@@ -78,7 +77,7 @@ tests:
           method_ids: "0x5b2230783637396165666365222c2230786536616132313663225d"
           coins: "0x5b22307866316339616364633636393734646662366465636231326161333835623963643031313930653338222c22307861653738373336636436313566333734643330383531323361323130343438653734666336333933225d"
         creation_tx: "0xd90e9301e8362ed66693da7fad3603c265b2a3c09e45273dd92d35e2d5e2b3ee"
-        skip_simulation: false
+        skip_simulation: "production curve_filter drops this pool: its oracle coins are not on the trusted list"
         skip_execution: true
 
   # case-2: rebasing token
@@ -167,7 +166,7 @@ tests:
           method_ids: "0x5b2230783030303030303030222c2230783030303030303030225d"
           coins: "0x5b22307838336632306634343937356430336231623039653634383039623735376334376639343262656561222c22307839643339613564653330653537343433626666326138333037613432353663383739376133343937225d"
         creation_tx: "0x155933621e965d570ce974803bdcf96b3e3f1c2a9614f78fe44f98e2a6d23033"
-        skip_simulation: false
+        skip_simulation: "production curve_filter drops this pool: its ERC4626 coin is not on the trusted list"
         skip_execution: true
 
   - name: test_DOLA_sUSDe_pool
@@ -191,7 +190,7 @@ tests:
           method_ids: "0x5b2230783030303030303030222c2230783030303030303030225d"
           coins: "0x5b22307838363533373733363730353435313665313730313463636465643165376438313465646339636534222c22307839643339613564653330653537343433626666326138333037613432353663383739376133343937225d"
         creation_tx: "0x6c16c3af186322a01d922ed56da679a38937d2a0edc8a03fc4eb2cd186ce9173"
-        skip_simulation: false
+        skip_simulation: "production curve_filter drops this pool: sUSDe is an ERC4626 coin not on the trusted list"
         skip_execution: false
 
   # case-4: specific pools

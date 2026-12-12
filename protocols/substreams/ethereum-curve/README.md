@@ -8,13 +8,23 @@ directly in the bash/zsh compatible command here. If `python` is not ideal, the 
 `bash` but it would require the `jq` executable (I've used AI to convert it just fine in testing).
 
 ```bash
-$ substreams run -e mainnet.eth.streamingfast.io:443 substreams.yaml map_protocol_changes --start-block 11507454 --stop-block +100 -p map_components=`python params.py`
+$ substreams run -e mainnet.eth.streamingfast.io:443 ethereum-curve.yaml map_protocol_changes --start-block 11507454 --stop-block +100 -p map_components="$(python params.py ethereum-params.json)"
 ```
 
-## `params.json`
+## Chains without DCI
 
-This json file is a top-level array containing objects that describe a specific `ProtocolComponent`. Each object
-contains the following fields:
+`protocol_params[dci_enabled]` says whether the chain's extractor runs Dynamic Contract Indexing.
+Some pools price from contracts that only DCI tracks; `dci::requires_dci` lists them. When
+`dci_enabled` is false, `map_components` drops these pools, so the extractor needs no DCI plugin.
+Every emitted pool then simulates from contracts the package indexes itself: its own storage and
+the factory contracts listed by `CurveParams::contracts_to_index`, which hold the views and math
+implementations NG, Tricrypto and Twocrypto pools read. `ethereum-curve.yaml` and
+`unichain-curve.yaml` set it to true and `base-curve.yaml` sets it to false.
+
+## `<chain>-params.json`
+
+Each chain's params file holds its `protocol_params` and a `pools` array of objects that describe a specific
+`ProtocolComponent`. Each object contains the following fields:
 
 - `name`: Just for documentation purposes
 - `address`: The **lowercase** address of the component

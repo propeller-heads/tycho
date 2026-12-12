@@ -13,6 +13,8 @@ def encode_protocol_params(protocol: dict[str, Any]) -> list[str]:
         if isinstance(v, list):
             for item in v:
                 parts.append(f"protocol_params[{k}][]={item}")
+        elif isinstance(v, bool):
+            parts.append(f"protocol_params[{k}]={str(v).lower()}")
         else:
             parts.append(f"protocol_params[{k}]={v}")
     return parts

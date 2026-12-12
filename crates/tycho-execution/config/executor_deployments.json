@@ -354,6 +354,13 @@
         "0x498581ff718922c3f8e6a244956af099b2652b2b",
         "0x631352Aaa9d6554848aF674106bCD8Bb9E59a5CF"
       ]
+    },
+    "vm:curve": {
+      "contract": "CurveExecutor",
+      "args": [
+        "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE",
+        "0x0000000000000000000000000000000000000000"
+      ]
     }
   },
   "unichain": {

@@ -18,7 +18,9 @@
     "tricrypto_2_math": "",
     "twocrypto_custom_view": "",
     "twocrypto_custom_math": "",
-    "twocrypto_custom_implementation_ids": []
+    "twocrypto_custom_implementation_ids": [],
+    "tricrypto_native_eth_blueprints": [],
+    "dci_enabled": true
   },
   "pools": []
 }

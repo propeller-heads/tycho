@@ -6,7 +6,7 @@ use substreams_ethereum::{
 use crate::{
     abi,
     consts::{ETH_ADDRESS, ZERO_ADDRESS},
-    params::CurveParams,
+    params::{CurveParams, ProtocolParams},
     policy::initial_policy_attributes,
 };
 use tycho_substreams::{
@@ -37,6 +37,29 @@ fn swap_weth_for_eth(weth: [u8; 20], tokens: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
             .collect::<Vec<_>>()
     } else {
         tokens
+    }
+}
+
+/// The tokens of a Tricrypto factory pool. A pool deployed from a blueprint in
+/// `tricrypto_native_eth_blueprints` has the native-ETH `exchange(i, j, dx, min_dy, use_eth)`
+/// overload and lists WETH as ETH, like the other WETH factories. Every other pool keeps WETH,
+/// including one whose blueprint could not be read: the executor's ETH path calls the `use_eth`
+/// overload, which a pool from an unlisted blueprint may lack.
+fn tricrypto_tokens(
+    params: &ProtocolParams,
+    blueprint: Option<&[u8]>,
+    coins: Vec<Vec<u8>>,
+) -> Vec<Vec<u8>> {
+    let takes_native_eth = blueprint.is_some_and(|blueprint| {
+        params
+            .tricrypto_native_eth_blueprints
+            .iter()
+            .any(|listed| listed.as_slice() == blueprint)
+    });
+    if takes_native_eth {
+        swap_weth_for_eth(params.weth, coins)
+    } else {
+        coins
     }
 }
 
@@ -752,8 +775,27 @@ pub fn address_map(
             if let Some(pool_added) =
                 abi::tricrypto_factory::events::TricryptoPoolDeployed::match_and_decode(log)
             {
-                let tokens =
-                    swap_weth_for_eth(curve_params.protocol_params.weth, pool_added.coins.into());
+                // `TricryptoPoolDeployed` is logged only by `deploy_pool`, so the call decodes.
+                let implementation_id =
+                    abi::tricrypto_factory::functions::DeployPool::match_and_decode(call)?
+                        .implementation_id;
+                // The blueprint behind `implementation_id`, read at the end of the creation
+                // block. A repoint of that slot later in the same block would be read instead of
+                // the pool's blueprint.
+                let blueprint = abi::tricrypto_factory::functions::PoolImplementations {
+                    arg0: implementation_id,
+                }
+                .call(
+                    curve_params
+                        .protocol_params
+                        .tricrypto_factory
+                        .to_vec(),
+                );
+                let tokens = tricrypto_tokens(
+                    &curve_params.protocol_params,
+                    blueprint.as_deref(),
+                    pool_added.coins.into(),
+                );
                 let id = hex::encode(&pool_added.pool);
 
                 Some((
@@ -1383,4 +1425,38 @@ fn extract_proxy_impl(call: &Call, tx: &TransactionTrace, index: usize) -> Optio
         .code_changes
         .first()?;
     Some(extract_eip1167_target_from_code(&code_change.new_code))
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+    use crate::params::test_params;
+
+    const WETH: [u8; 20] = [0x42; 20];
+    const TOKEN: [u8; 20] = [0x11; 20];
+    const ETH: [u8; 20] = [0xee; 20];
+
+    const LISTED: [u8; 20] = [0xa2; 20];
+    const UNLISTED: [u8; 20] = [0x0c; 20];
+
+    #[rstest]
+    #[case::listed_blueprint(Some(LISTED), vec![TOKEN.to_vec(), ETH.to_vec()])]
+    #[case::unlisted_blueprint(Some(UNLISTED), vec![TOKEN.to_vec(), WETH.to_vec()])]
+    #[case::unread_blueprint(None, vec![TOKEN.to_vec(), WETH.to_vec()])]
+    fn test_tricrypto_tokens(#[case] blueprint: Option<[u8; 20]>, #[case] expected: Vec<Vec<u8>>) {
+        let params = ProtocolParams {
+            weth: WETH,
+            tricrypto_native_eth_blueprints: vec![LISTED],
+            ..test_params()
+        };
+        let blueprint = blueprint
+            .as_ref()
+            .map(|address| address.as_slice());
+        assert_eq!(
+            tricrypto_tokens(&params, blueprint, vec![TOKEN.to_vec(), WETH.to_vec()]),
+            expected
+        );
+    }
 }
