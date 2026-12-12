@@ -779,7 +779,9 @@ pub fn address_map(
                 let implementation_id =
                     abi::tricrypto_factory::functions::DeployPool::match_and_decode(call)?
                         .implementation_id;
-                // The blueprint the factory deployed the pool from, read once at creation.
+                // The blueprint behind `implementation_id`, read at the end of the creation
+                // block. A repoint of that slot later in the same block would be read instead of
+                // the pool's blueprint.
                 let blueprint = abi::tricrypto_factory::functions::PoolImplementations {
                     arg0: implementation_id,
                 }
