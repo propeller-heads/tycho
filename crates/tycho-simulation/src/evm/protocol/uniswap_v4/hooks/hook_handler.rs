@@ -144,6 +144,17 @@ pub trait HookHandler: Debug + Send + Sync + 'static {
         None
     }
 
+    /// Writes the pool the swap left (its price, tick and liquidity) into `overwrites`, as
+    /// [`Self::after_swap_with_writes`] does before the call, for a hook without `afterSwap`
+    /// whose later calls run on that storage. Hooks that do not simulate a contract write none.
+    fn store_pool_after_swap(
+        &self,
+        _overwrites: &mut HashMap<Address, HashMap<U256, U256>>,
+        _params: &AfterSwapParameters,
+    ) -> Result<(), SimulationError> {
+        Ok(())
+    }
+
     /// Runs every later call under a pending block's storage, native balances and block
     /// environment; a caller's own overwrites take precedence slot by slot. Hooks that do not
     /// simulate a contract ignore it.

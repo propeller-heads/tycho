@@ -181,13 +181,22 @@ where
     }
 
     /// The value of a PoolManager storage slot: from `storage` when the call already overrides it,
-    /// otherwise from the engine's database.
+    /// otherwise from the pending block's storage, otherwise from the engine's database.
     fn stored_value(
         &self,
         storage: &HashMap<U256, U256>,
         slot: U256,
     ) -> Result<U256, SimulationError> {
-        if let Some(value) = storage.get(&slot) {
+        let pending = self
+            .pending_overrides
+            .as_deref()
+            .and_then(|p| {
+                p.storage
+                    .as_ref()?
+                    .get(&self.pool_manager)?
+                    .get(&slot)
+            });
+        if let Some(value) = storage.get(&slot).or(pending) {
             return Ok(*value);
         }
         self.contract
@@ -361,11 +370,7 @@ where
         let storage =
             over_pending_storage(pending_overrides, overwrites.take().unwrap_or_default());
         let overwrites = overwrites.insert(storage);
-        self.store_pool_state_after_swap(
-            overwrites,
-            keccak256(alloy::sol_types::SolValue::abi_encode(&pool_key)),
-            &params,
-        )?;
+        self.store_pool_after_swap(overwrites, &params)?;
         let args = (
             params.sender,
             pool_key,
@@ -409,6 +414,23 @@ where
             },
             writes,
         ))
+    }
+
+    fn store_pool_after_swap(
+        &self,
+        overwrites: &mut HashMap<Address, HashMap<U256, U256>>,
+        params: &AfterSwapParameters,
+    ) -> Result<(), SimulationError> {
+        let context = &params.context;
+        let pool_key = (
+            context.currency_0,
+            context.currency_1,
+            U256::from(context.fees.lp_fee),
+            I256::unchecked_from(context.tick_spacing),
+            self.address,
+        );
+        let pool_id = keccak256(alloy::sol_types::SolValue::abi_encode(&pool_key));
+        self.store_pool_state_after_swap(overwrites, pool_id, params)
     }
 
     fn fee(&self, _context: &UniswapV4State, _params: SwapParams) -> Result<f64, SimulationError> {
