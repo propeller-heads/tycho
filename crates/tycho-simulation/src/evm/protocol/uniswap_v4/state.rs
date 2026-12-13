@@ -174,11 +174,14 @@ pub struct UniswapV4State {
     /// `clone_post_swap` replace the cache with an empty one, and any other code that changes
     /// those fields must do the same.
     step_cache: SwapStepCache,
-    /// The slot of the pool's `Pool.State` in the PoolManager, and the slot of each of its
-    /// `tickBitmap` words mapped to the word. Built by the first quote that reads a hook's pool
-    /// writes, and shared by this state's clones.
-    bitmap_word_slots: Arc<OnceLock<(U256, HashMap<U256, i32>)>>,
+    /// The slot of the pool's `Pool.State` in the PoolManager, the slot of each of its
+    /// `tickBitmap` words mapped to the word, the `ticks` slot of each tick the state had mapped
+    /// to the tick, and those ticks. Built by the first quote that reads a hook's pool writes, and
+    /// shared by this state's clones.
+    pool_slots: Arc<OnceLock<PoolSlots>>,
 }
+
+type PoolSlots = (U256, HashMap<U256, i32>, HashMap<U256, i32>, Arc<TickList>);
 
 #[derive(Serialize, Deserialize)]
 struct UniswapV4StateData<'a> {
@@ -333,7 +336,7 @@ impl UniswapV4State {
             hook: None,
             pending_overrides: None,
             step_cache: SwapStepCache::default(),
-            bitmap_word_slots: Arc::default(),
+            pool_slots: Arc::default(),
         })
     }
 
@@ -392,42 +395,69 @@ impl UniswapV4State {
                 (w & ((U256::from(1u8) << 160usize) - U256::from(1u8)), tick)
             })
             .filter(|&(sqrt_price, _)| sqrt_price != self.sqrt_price);
-        let tick_net = |tick: i32| {
-            read(mapping_slot(I256::unchecked_from(tick), pool_slot + TICKS_OFFSET)).map(|w| {
-                (w >> 128usize)
-                    .to::<u128>()
-                    .cast_signed()
-            })
+        let tick_slot =
+            |tick: i32| mapping_slot(I256::unchecked_from(tick), pool_slot + TICKS_OFFSET);
+        let net = |w: U256| {
+            (w >> 128usize)
+                .to::<u128>()
+                .cast_signed()
         };
+        let tick_net = |tick: i32| read(tick_slot(tick)).map(net);
         let liquidity = read(pool_slot + LIQUIDITY_OFFSET).map(|w| w.wrapping_to::<u128>());
-        let mut ticks: Vec<(i32, i128)> = self
-            .ticks
-            .ticks()
-            .iter()
-            .filter_map(|t| Some((t.index, tick_net(t.index)?)))
-            .collect();
-        // Ticks the hook initialized are set bits of the bitmap words it wrote.
         let spacing = self.tick_spacing;
-        let all_word_slots = || {
+        let all_slots = || {
             let words = (MIN_TICK.div_euclid(spacing) >> 8)..=(MAX_TICK.div_euclid(spacing) >> 8);
-            words
+            let word_slots = words
                 .map(|word| {
                     let slot =
                         mapping_slot(I256::unchecked_from(word), pool_slot + TICK_BITMAP_OFFSET);
                     (slot, word)
                 })
-                .collect()
+                .collect();
+            let tick_slots = self
+                .ticks
+                .ticks()
+                .iter()
+                .map(|t| (tick_slot(t.index), t.index))
+                .collect();
+            (pool_slot, word_slots, tick_slots, Arc::clone(&self.ticks))
         };
-        let (cached_pool_slot, cached) = self
-            .bitmap_word_slots
-            .get_or_init(|| (pool_slot, all_word_slots()));
+        let cached = self.pool_slots.get_or_init(all_slots);
         let uncached;
-        let word_slots = if *cached_pool_slot == pool_slot {
+        let (_, word_slots, tick_slots, cached_ticks) = if cached.0 == pool_slot {
             cached
         } else {
-            uncached = all_word_slots();
+            uncached = all_slots();
             &uncached
         };
+        // The state's ticks the hook wrote: found by slot among the ticks the cache knows, and
+        // hashed for the ticks the state gained since the cache was built.
+        let mut known = cached_ticks
+            .ticks()
+            .iter()
+            .map(|t| t.index)
+            .peekable();
+        let gained = self
+            .ticks
+            .ticks()
+            .iter()
+            .map(|t| t.index)
+            .filter(|&tick| {
+                while known.next_if(|&k| k < tick).is_some() {}
+                known.peek() != Some(&tick)
+            });
+        let mut ticks: Vec<(i32, i128)> = writes
+            .iter()
+            .filter_map(|(slot, &w)| Some((*tick_slots.get(slot)?, net(w))))
+            .filter(|&(tick, _)| {
+                self.ticks
+                    .ticks()
+                    .binary_search_by_key(&tick, |t| t.index)
+                    .is_ok()
+            })
+            .chain(gained.filter_map(|tick| Some((tick, tick_net(tick)?))))
+            .collect();
+        // Ticks the hook initialized are set bits of the bitmap words it wrote.
         let mut words: Vec<(i32, U256)> = writes
             .iter()
             .filter_map(|(slot, &bits)| Some((*word_slots.get(slot)?, bits)))
@@ -1602,7 +1632,12 @@ impl ProtocolSim for UniswapV4State {
             self.tick = i24_be_bytes_to_i32(tick).into();
         }
         if let Some(lp_fee) = delta.updated_attributes.get("fee") {
-            self.fees.lp_fee = u32::try_from(lp_fee.clone())?;
+            let lp_fee = u32::try_from(lp_fee.clone())?;
+            if lp_fee != self.fees.lp_fee {
+                // The pool's slot in the PoolManager hashes its LP fee.
+                self.pool_slots = Arc::default();
+            }
+            self.fees.lp_fee = lp_fee;
         }
         if let Some(zero2one_protocol_fee) = delta
             .updated_attributes
@@ -3571,7 +3606,8 @@ mod tests {
         assert_eq!(res.amount, without_order.amount);
     }
 
-    /// The bitmap word slots a state caches for one pool do not hide the words of another.
+    /// The slots a state caches for one pool do not hide the words of another, nor the ticks a
+    /// state gained after the cache was built.
     #[test]
     fn test_hook_bitmap_word_cache() {
         let fees = UniswapV4Fees::new(0, 0, 3000);
@@ -3588,6 +3624,30 @@ mod tests {
                 .unwrap()
                 .expect("the hook initialized tick 10");
             assert_eq!(patched.ticks.ticks(), [TickInfo::new(10, 5).unwrap()]);
+
+            // `patched` shares the cache, built before the pool had tick 10.
+            let writes = HashMap::from([(tick, U256::from(7u8) << 128usize)]);
+            let moved = patched
+                .with_pool_writes(pool_slot, Some(&writes))
+                .unwrap()
+                .expect("the hook changed tick 10");
+            assert_eq!(moved.ticks.ticks(), [TickInfo::new(10, 7).unwrap()]);
+        }
+
+        // A new LP fee moves the pool's slot, so the cache starts over; the same fee keeps it.
+        let mut pool = pool;
+        for (fee, kept) in [(3000u32, true), (500, false)] {
+            let delta = ProtocolStateDelta {
+                component_id: "State1".to_owned(),
+                updated_attributes: HashMap::from([(
+                    "fee".to_string(),
+                    Bytes::from(fee.to_be_bytes().to_vec()),
+                )]),
+                deleted_attributes: HashSet::new(),
+            };
+            pool.delta_transition(delta, &HashMap::new(), &Balances::default())
+                .unwrap();
+            assert_eq!(pool.pool_slots.get().is_some(), kept);
         }
     }
 
