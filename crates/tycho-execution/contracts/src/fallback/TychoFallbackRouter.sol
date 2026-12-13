@@ -85,7 +85,8 @@ abstract contract TychoFallbackRouter is
         UniswapV4,
         Curve,
         FluidV1,
-        AerodromeV1
+        AerodromeV1,
+        Slipstreams
     }
 
     /// @notice Why the fallback ran instead of the primary.
@@ -298,6 +299,8 @@ abstract contract TychoFallbackRouter is
             return _quoteFluidV1(swap_, protocolData);
         } else if (protocol == FallbackProtocol.AerodromeV1) {
             return _quoteAerodromeV1(swap_, protocolData);
+        } else if (protocol == FallbackProtocol.Slipstreams) {
+            return _quoteBySimulation(swap_, fallbackSwap);
         } else {
             revert TychoFallbackRouter__UnknownProtocol(uint8(protocol));
         }
@@ -418,7 +421,10 @@ abstract contract TychoFallbackRouter is
 
         if (protocol == FallbackProtocol.UniswapV2) {
             _swapUniswapV2(swap_, protocolData);
-        } else if (protocol == FallbackProtocol.UniswapV3) {
+        } else if (
+            protocol == FallbackProtocol.UniswapV3
+                || protocol == FallbackProtocol.Slipstreams
+        ) {
             _swapUniswapV3(swap_, protocolData);
         } else if (protocol == FallbackProtocol.UniswapV4) {
             _swapUniswapV4(swap_, protocolData);
