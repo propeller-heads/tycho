@@ -165,10 +165,13 @@ pub struct UniswapV4State {
     tick_spacing: i32,
     gas_costs: SwapGasCosts,
     pub hook: Option<Box<dyn HookHandler>>,
-    /// Storage and block environment a quote runs the hook under. `None` on confirmed state; set
-    /// on the clones `apply_deltas_ephemeral` hands out, and on the states a quote returns, where
-    /// it holds the storage the quote's hook calls left.
+    /// Storage and block environment a pending quote runs the hook under. `None` on confirmed
+    /// state; set only on the clones `apply_deltas_ephemeral` hands out.
     pending_overrides: Option<Arc<PendingOverrides>>,
+    /// The hook's and the PoolManager's storage that the hook calls of the quote that returned
+    /// this state left, for the hook calls of a quote from it. `None` on a state no quote
+    /// returned.
+    carried_storage: Option<Arc<HashMap<Address, HashMap<U256, U256>>>>,
     /// Swap steps already taken from this state, shared by its clones. The steps hold only for
     /// this state's price, tick, liquidity, fees and ticks. `delta_transition` and
     /// `clone_post_swap` replace the cache with an empty one, and any other code that changes
@@ -244,6 +247,7 @@ impl fmt::Debug for UniswapV4State {
             .field("tick_spacing", &self.tick_spacing)
             .field("gas_costs", &self.gas_costs)
             .field("pending_overrides", &self.pending_overrides.is_some())
+            .field("carried_storage", &self.carried_storage.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -335,6 +339,7 @@ impl UniswapV4State {
             gas_costs: SwapGasCosts::UNISWAP_V4,
             hook: None,
             pending_overrides: None,
+            carried_storage: None,
             step_cache: SwapStepCache::default(),
             pool_slots: Arc::default(),
         })
@@ -1200,7 +1205,7 @@ impl ProtocolSim for UniswapV4State {
                 };
 
                 let before_swap_result = hook
-                    .before_swap(before_swap_params, None, None)
+                    .before_swap(before_swap_params, self.carried_storage.as_deref().cloned(), None)
                     .map_err(|e| {
                         if hook.swaps_enabled() {
                             hook_call_error("BeforeSwap", e)
@@ -1274,6 +1279,21 @@ impl ProtocolSim for UniswapV4State {
             _ => None,
         };
         let pool = patched.as_ref().unwrap_or(self);
+        // The hook's later calls run on the storage the previous quote carried, under the writes
+        // of this one.
+        if let Some(carried) = &self.carried_storage {
+            let mut storage = (**carried).clone();
+            for (address, slots) in storage_overwrites
+                .take()
+                .unwrap_or_default()
+            {
+                storage
+                    .entry(address)
+                    .or_default()
+                    .extend(slots);
+            }
+            storage_overwrites = Some(storage);
+        }
 
         // Perform the swap with potential hook modifications
         let mut fee_accrual = self
@@ -1395,26 +1415,14 @@ impl ProtocolSim for UniswapV4State {
             new_state.hook = Some(next_hook);
         }
         // The next quote from the returned state runs the hook on the storage this one left.
-        if let (Some(hook), Some((manager, _)), Some(mut writes)) =
+        if let (Some(hook), Some((manager, _)), Some(mut storage)) =
             (&self.hook, manager_and_pool_slot, storage_overwrites)
         {
-            let mut pending = self
-                .pending_overrides
-                .as_deref()
-                .cloned()
-                .unwrap_or_default();
-            let storage = pending.storage.get_or_insert_default();
-            for address in [hook.address(), manager] {
-                storage
-                    .entry(address)
-                    .or_default()
-                    .extend(
-                        writes
-                            .remove(&address)
-                            .unwrap_or_default(),
-                    );
-            }
-            new_state.set_pending_overrides(Arc::new(pending))?;
+            let carried = [hook.address(), manager]
+                .into_iter()
+                .filter_map(|address| Some((address, storage.remove(&address)?)))
+                .collect();
+            new_state.carried_storage = Some(Arc::new(carried));
         }
 
         // Add the hooks' estimates and the PoolManager's dispatch of each hook call to the pool
@@ -1605,8 +1613,10 @@ impl ProtocolSim for UniswapV4State {
         tokens: &HashMap<Bytes, Token>,
         balances: &Balances,
     ) -> Result<(), TransitionError> {
-        // Swap steps taken from the old state do not hold for the new one.
+        // Swap steps taken from the old state do not hold for the new one, nor does the storage a
+        // quote carried.
         self.step_cache = SwapStepCache::default();
+        self.carried_storage = None;
         if let Some(mut hook) = self.hook.clone() {
             match hook.delta_transition(delta.clone(), tokens, balances) {
                 Ok(()) => self.set_hook_handler(hook),
@@ -3369,16 +3379,24 @@ mod tests {
             Ok(())
         }
 
+        /// Also writes 1 to its own slot 10 + the number of its slots the call ran on.
         fn before_swap(
             &self,
             _: BeforeSwapParameters,
-            _: Option<HashMap<Address, HashMap<U256, U256>>>,
+            overwrites: Option<HashMap<Address, HashMap<U256, U256>>>,
             _: Option<HashMap<Address, HashMap<U256, U256>>>,
         ) -> Result<WithGasEstimate<BeforeSwapOutput>, SimulationError> {
+            let seen = overwrites
+                .and_then(|o| Some(o.get(&self.address())?.len()))
+                .unwrap_or(0);
+            let hook_writes = HashMap::from([(U256::from(10 + seen), U256::from(1u8))]);
             let result = BeforeSwapOutput {
                 amount_delta: BeforeSwapDelta(I256::ZERO),
                 fee: U24::ZERO,
-                overwrites: HashMap::from([(POOL_MANAGER, self.before.clone())]),
+                overwrites: HashMap::from([
+                    (POOL_MANAGER, self.before.clone()),
+                    (self.address(), hook_writes),
+                ]),
                 transient_storage: HashMap::new(),
             };
             Ok(WithGasEstimate { gas_estimate: 0, result })
@@ -3538,8 +3556,8 @@ mod tests {
             .collect();
         assert_eq!(ticks, all_ticks);
         let carried = after
-            .pending_overrides()
-            .and_then(|overrides| overrides.storage.as_ref())
+            .carried_storage
+            .as_deref()
             .expect("the storage is carried");
         let lower = word(I256::unchecked_from(-10), 4);
         assert_eq!(carried[&POOL_MANAGER].get(&lower), Some(&tick_info(order.cast_signed())));
@@ -3583,14 +3601,58 @@ mod tests {
             .unwrap();
         assert!(after.tick.value() < -10, "the swap crosses tick -10");
         let carried = &after
-            .pending_overrides()
-            .and_then(|overrides| overrides.storage.as_ref())
+            .carried_storage
+            .as_deref()
             .expect("the storage is carried")[&POOL_MANAGER];
         let slot0 = carried[&slot];
         let tick = ((slot0 >> 160usize).wrapping_to::<u32>() << 8).cast_signed() >> 8;
         assert_eq!(slot0 & ((U256::from(1u8) << 160usize) - U256::from(1u8)), after.sqrt_price);
         assert_eq!(tick, after.tick.value());
         assert_eq!(carried[&(slot + LIQUIDITY_OFFSET)], U256::from(after.liquidity));
+    }
+
+    /// A quote from a returned state runs `beforeSwap` on the storage the first quote carried,
+    /// and carries that storage on under its own writes.
+    #[test]
+    fn test_hook_chained_quote_carry() {
+        let liquidity = 100_000_000_000_000_000_000u128;
+        let ticks = vec![
+            TickInfo::new(-1000, liquidity.cast_signed()).unwrap(),
+            TickInfo::new(1000, -liquidity.cast_signed()).unwrap(),
+        ];
+        let fees = UniswapV4Fees::new(0, 0, 3000);
+        let sqrt_price = get_sqrt_ratio_at_tick(0).unwrap();
+        let mut pool = UniswapV4State::new(liquidity, sqrt_price, fees, 0, 10, ticks).unwrap();
+        let hook = PoolWritingHook { before: HashMap::new(), after: Some(HashMap::new()) };
+        let address = hook.address();
+        pool.set_hook_handler(Box::new(hook));
+        let (token_in, token_out) = (token_x(), token_y());
+        let amount_in = BigUint::from(10u64).pow(15);
+        let hook_storage = |state: &dyn ProtocolSim| {
+            state
+                .as_any()
+                .downcast_ref::<UniswapV4State>()
+                .unwrap()
+                .carried_storage
+                .as_deref()
+                .expect("the storage is carried")[&address]
+                .clone()
+        };
+
+        let first = pool
+            .get_amount_out(amount_in.clone(), &token_in, &token_out)
+            .unwrap();
+        // beforeSwap ran on none of the hook's slots (slot 10), afterSwap wrote slot 0.
+        let one = U256::from(1u8);
+        let carried = HashMap::from([(U256::ZERO, one), (U256::from(10u8), one)]);
+        assert_eq!(hook_storage(first.new_state.as_ref()), carried);
+        let second = first
+            .new_state
+            .get_amount_out(amount_in, &token_in, &token_out)
+            .unwrap();
+        let storage = hook_storage(second.new_state.as_ref());
+        assert_eq!(storage.get(&U256::from(12u8)), Some(&one), "beforeSwap ran on the carry");
+        assert_eq!(storage.get(&U256::from(10u8)), Some(&one), "the first quote's write stays");
     }
 
     /// A hook that moves the price in `beforeSwap`, such as one that swaps on its own pool, moves

@@ -125,7 +125,8 @@ pub trait HookHandler: Debug + Send + Sync + 'static {
     ) -> Result<WithGasEstimate<AfterSwapDelta>, SimulationError>;
 
     /// [`Self::after_swap`], and the storage the call wrote. `overwrites` is left holding the
-    /// storage the call ran on. Hooks that do not simulate a contract write none.
+    /// storage the call ran on, less a pending block's. Hooks that do not simulate a contract
+    /// write none.
     #[expect(clippy::type_complexity, reason = "the storage maps `after_swap` already takes")]
     fn after_swap_with_writes(
         &self,

@@ -53,7 +53,7 @@ where
     pool_manager: Address,
     limits_entrypoint: Option<String>,
     is_euler: bool,
-    /// `None` for confirmed state that no quote returned.
+    /// `None` for confirmed state.
     pending_overrides: Option<Arc<PendingOverrides>>,
 }
 
@@ -367,9 +367,7 @@ where
             })?,
             self.address,
         );
-        let storage =
-            over_pending_storage(pending_overrides, overwrites.take().unwrap_or_default());
-        let overwrites = overwrites.insert(storage);
+        let overwrites = overwrites.get_or_insert_default();
         self.store_pool_after_swap(overwrites, &params)?;
         let args = (
             params.sender,
@@ -387,7 +385,7 @@ where
         let res = self.contract.call(
             selector,
             args,
-            Some(overwrites.clone()),
+            Some(over_pending_storage(pending_overrides, overwrites.clone())),
             Some(self.pool_manager),
             U256::from(0u64),
             Some(transient_storage_params),
