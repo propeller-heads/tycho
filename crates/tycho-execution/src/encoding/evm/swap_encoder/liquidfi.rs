@@ -12,8 +12,9 @@ use tycho_common::{models::Chain, Bytes};
 
 use crate::encoding::{
     errors::EncodingError,
-    evm::constants::{
-        LIQUIDFI_PROTOCOL_SYSTEM, LIQUIDFI_VOUCHER_ATTRIBUTE_PREFIX, ROUTER_ETH_ADDRESS,
+    evm::{
+        constants::{LIQUIDFI_PROTOCOL_SYSTEM, LIQUIDFI_VOUCHER_ATTRIBUTE_PREFIX},
+        swap_encoder::token_pair::encode_token_pair,
     },
     models::{EncodingContext, Swap},
     swap_encoder::SwapEncoder,
@@ -83,37 +84,8 @@ impl SwapEncoder for LiquidfiSwapEncoder {
         swap: &Swap,
         encoding_context: &EncodingContext,
     ) -> Result<Vec<u8>, EncodingError> {
-        let component = swap.component();
-        if component.protocol_system != LIQUIDFI_PROTOCOL_SYSTEM {
-            return Err(invalid(
-                swap,
-                format!("belongs to {}, not {LIQUIDFI_PROTOCOL_SYSTEM}", component.protocol_system),
-            ));
-        }
-        if component.chain != self.chain {
-            return Err(invalid(swap, format!("is on {}, not {}", component.chain, self.chain)));
-        }
-        let (token_in, token_out) = (&swap.token_in().address, &swap.token_out().address);
-        if token_in == token_out {
-            return Err(invalid(swap, format!("swaps {token_in} for itself")));
-        }
-        for token in [token_in, token_out] {
-            if token.len() != 20 {
-                return Err(invalid(
-                    swap,
-                    format!("trades {token}, which is not a 20-byte address"),
-                ));
-            }
-            if token.iter().all(|byte| *byte == 0) || *token == *ROUTER_ETH_ADDRESS {
-                return Err(invalid(swap, format!("trades {token}, which is not an ERC20")));
-            }
-            if !component.tokens.contains(token) {
-                return Err(invalid(swap, format!("does not trade {token}")));
-            }
-        }
-        let mut data = Vec::with_capacity(40);
-        data.extend_from_slice(token_in);
-        data.extend_from_slice(token_out);
+        let mut data = encode_token_pair(swap, self.chain, LIQUIDFI_PROTOCOL_SYSTEM, "LiquidFi")?;
+        let (component, token_in) = (swap.component(), &swap.token_in().address);
         let key = format!("{LIQUIDFI_VOUCHER_ATTRIBUTE_PREFIX}{token_in}");
         if let Some(voucher) = component.static_attributes.get(&key) {
             match voucher_deadline(voucher, swap, encoding_context) {
@@ -191,13 +163,6 @@ fn voucher_deadline(
         return Err("the voucher is for another direction".to_string());
     }
     Ok(voucher.deadline)
-}
-
-fn invalid(swap: &Swap, reason: impl std::fmt::Display) -> EncodingError {
-    EncodingError::InvalidInput(format!(
-        "LiquidFi swap on component {} {reason}",
-        swap.component().id
-    ))
 }
 
 #[cfg(test)]
@@ -290,33 +255,16 @@ mod tests {
         assert_eq!(encode(&annotated).unwrap(), plain);
     }
 
-    #[rstest]
-    #[case::other_protocol(ProtocolComponent { protocol_system: "pamm:elfomofi".into(), ..component() }, WBNB, USDT, "belongs to pamm:elfomofi")]
-    #[case::other_chain(ProtocolComponent { chain: Chain::Base, ..component() }, WBNB, USDT, "is on base")]
-    #[case::token_outside_the_pair(component(), WBNB, OTHER, "does not trade")]
-    #[case::same_token(component(), WBNB, WBNB, "for itself")]
-    #[case::zero_address(
-        component(),
-        "0x0000000000000000000000000000000000000000",
-        USDT,
-        "not an ERC20"
-    )]
-    #[case::router_eth_marker(
-        component(),
-        "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE",
-        USDT,
-        "not an ERC20"
-    )]
-    #[case::not_an_address(component(), "0x4200", USDT, "not a 20-byte address")]
-    fn test_encode_liquidfi_refuses_swap(
-        #[case] component: ProtocolComponent,
-        #[case] token_in: &str,
-        #[case] token_out: &str,
-        #[case] expected: &str,
-    ) {
-        let reason = reason(encode(&swap(component, token_in, token_out)));
+    /// The pair checks of [`encode_token_pair`] apply: a component of another venue is refused.
+    #[test]
+    fn test_encode_liquidfi_refuses_another_venues_component() {
+        let component =
+            ProtocolComponent { protocol_system: "pamm:elfomofi".into(), ..component() };
 
-        assert!(reason.contains(expected), "{reason}");
+        let reason = reason(encode(&swap(component, WBNB, USDT)));
+
+        assert!(reason.contains("LiquidFi swap on component"), "{reason}");
+        assert!(reason.contains("belongs to pamm:elfomofi"), "{reason}");
     }
 
     const ROUTER: &str = "0xee7ece626064bda1c6afdb8a281afe44eabd3242";
