@@ -255,10 +255,10 @@ pub struct Update {
     pub new_pairs: HashMap<String, ProtocolComponent>,
     /// The pairs that were removed in this block
     pub removed_pairs: HashMap<String, ProtocolComponent>,
-    /// The block this update's states are priced for, when its producer prices them for one: the
-    /// block they pass to `ProtocolSim::apply_block`. A quote from these states targets it.
-    /// `None` from a producer that prices for no block (the price level stream, or a header type
-    /// whose `HeaderLike::block` is `None`), and when absent from a serialized update.
+    /// The block this update's states are priced for: the block they pass to
+    /// `ProtocolSim::apply_block`, which a quote from them targets. It need not be the block after
+    /// `block_number`. `None` when the states are priced for no block, and when absent from a
+    /// serialized update.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_block: Option<BlockContext>,
 }
@@ -300,6 +300,9 @@ impl Update {
         self
     }
 
+    /// Adds `other`'s states, new pairs and removed pairs to `self`'s, `other`'s replacing
+    /// `self`'s under the same id. Keeps `self`'s block number, partial flag, sync states and
+    /// execution block.
     pub fn merge(mut self, other: Update) -> Self {
         self.states.extend(other.states);
         self.new_pairs.extend(other.new_pairs);

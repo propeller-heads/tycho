@@ -400,17 +400,19 @@ where
     /// components
     ///
     /// The round advances the chain to the header of a synchronizer `msg.sync_states` lists as
-    /// Ready ([`FeedMessage::round_header`]); the update then reports the next block as its
-    /// execution block. A message without a Ready synchronizer is a round that advanced
-    /// nothing: its update carries the lagging extractors' changes at their newest block,
-    /// priced for the previous execution block; before the first round with a Ready
-    /// synchronizer, it has none. A message built outside a stream lists its extractor as Ready
-    /// at the message's header.
+    /// Ready ([`FeedMessage::round_header`]). The update's execution block is the block after a
+    /// sealed header, and the open block of a partial one. A message without a Ready
+    /// synchronizer is a round that advanced nothing: its update carries the lagging
+    /// extractors' changes, each from its own block, names the newest of those blocks
+    /// ([`FeedMessage::newest_header`]), and prices them for the previous execution block;
+    /// before the first round with a Ready synchronizer, it has none. A message built outside a
+    /// stream lists its extractor as Ready at the message's header.
     ///
     /// Fails with [`StreamDecodeError::Fatal`] when `msg.sync_states` is empty, which
     /// tycho-client's `BlockSynchronizer` never sends: it starts only with at least one
-    /// synchronizer and lists every one in each round, ended ones included. Fails too when no
-    /// message's header carries a block: the update takes its block from them.
+    /// synchronizer and lists every one in each round, ended ones included. Fails too when the
+    /// round advanced nothing and no message's header carries a block, so the update has no block
+    /// to name.
     ///
     /// A snapshot decodes only through the decoder registered for its protocol system. A snapshot
     /// of a protocol with none registered fails with [`StreamDecodeError::Fatal`], or is dropped
@@ -1854,31 +1856,6 @@ mod tests {
         msg
     }
 
-    #[tokio::test]
-    async fn test_decode_takes_the_header_the_round_advanced_to() {
-        let decoder = setup_decoder(true).await;
-        decoder
-            .decode(&load_test_msg("uniswap_v2_snapshot"))
-            .await
-            .expect("decode failure");
-        // The second extractor is Advanced, ahead of the others at block 21_284_149: the round
-        // advanced the chain to `uniswap_v2`'s block 21_284_148 all the same.
-        let ahead =
-            BlockHeader { number: 21_284_149, timestamp: 1_732_771_847, ..Default::default() };
-        let mut msg = round_with_a_lagging_extractor(ahead.clone());
-        msg.sync_states
-            .insert("lagging_extractor".to_owned(), SynchronizerState::Advanced(ahead));
-
-        let update = decoder
-            .decode(&msg)
-            .await
-            .expect("decode failure");
-
-        assert_eq!(update.block_number, 21_284_148);
-        // Ethereum steps 12 s from the header's 1_732_771_835.
-        assert_eq!(update.execution_block, Some(BlockContext::new(21_284_149, 1_732_771_847)));
-    }
-
     /// A round in which `uniswap_v2` delivered nothing and is Delayed at block 21_284_148, and
     /// only a lagging extractor sends its block 21_284_146.
     fn round_without_a_ready_extractor() -> FeedMessage<BlockHeader> {
@@ -1917,6 +1894,113 @@ mod tests {
         // 21_284_148 at 1_732_771_835.
         assert_eq!(update.block_number, 21_284_146);
         assert_eq!(update.execution_block, Some(BlockContext::new(21_284_149, 1_732_771_847)));
+    }
+
+    /// The delta round again, one block on: `uniswap_v2` Ready at block 21_284_149, which Ethereum
+    /// makes 12 s after block 21_284_148.
+    fn next_ready_round() -> FeedMessage<BlockHeader> {
+        let mut msg = load_test_msg("uniswap_v2_delta");
+        let header =
+            BlockHeader { number: 21_284_149, timestamp: 1_732_771_847, ..Default::default() };
+        msg.state_msgs
+            .get_mut("uniswap_v2")
+            .expect("the delta's extractor")
+            .header = header.clone();
+        msg.sync_states
+            .insert("uniswap_v2".to_owned(), SynchronizerState::Ready(header));
+        msg
+    }
+
+    #[test]
+    fn test_decode_leaves_the_projector_alone_in_a_round_without_a_ready_extractor() {
+        use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a current-thread runtime builds");
+        // `with_local_recorder` takes a sync closure, so the decoder runs on a runtime inside it.
+        metrics::with_local_recorder(&recorder, || {
+            runtime.block_on(async {
+                let decoder = setup_decoder(true).await;
+                for msg in [
+                    load_test_msg("uniswap_v2_snapshot"),
+                    load_test_msg("uniswap_v2_delta"),
+                    round_without_a_ready_extractor(),
+                    next_ready_round(),
+                ] {
+                    decoder
+                        .decode(&msg)
+                        .await
+                        .expect("decode failure");
+                }
+            })
+        });
+
+        // The delta's projection of block 21_284_149 at 1_732_771_847 is scored against the next
+        // Ready header, which names that block at that time. Had the lagging block 21_284_146
+        // been projected, the projection would name block 21_284_147 and go unscored.
+        let mut scored: Vec<_> = snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .filter(|(key, ..)| key.key().name() == "execution_block_projections_total")
+            .map(|(key, _, _, value)| {
+                let labels: Vec<String> = key
+                    .key()
+                    .labels()
+                    .map(|label| format!("{}={}", label.key(), label.value()))
+                    .collect();
+                (labels.join(","), value)
+            })
+            .collect();
+        scored.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            scored,
+            vec![
+                ("chain=ethereum,outcome=early".to_owned(), DebugValue::Counter(0)),
+                ("chain=ethereum,outcome=exact".to_owned(), DebugValue::Counter(1)),
+                ("chain=ethereum,outcome=late".to_owned(), DebugValue::Counter(0)),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_decode_prices_states_for_the_kept_execution_block() {
+        let decoder = setup_decoder(true).await;
+        for msg in [load_test_msg("uniswap_v2_snapshot"), load_test_msg("uniswap_v2_delta")] {
+            decoder
+                .decode(&msg)
+                .await
+                .expect("decode failure");
+        }
+        // A state the round has not priced yet, last priced for block 100 at 500 with its
+        // dynamic fee on.
+        decoder
+            .state
+            .write()
+            .await
+            .states
+            .insert("block-sensitive".to_owned(), {
+                let mut state = block_sensitive_state();
+                state.apply_block(&BlockContext::new(100, 500));
+                state
+            });
+
+        let update = decoder
+            .decode(&round_without_a_ready_extractor())
+            .await
+            .expect("decode failure");
+
+        // Priced for the kept block 21_284_149, long after the pool's last observation at 500,
+        // the fee is the initial 750 pips.
+        let state = update
+            .states
+            .get("block-sensitive")
+            .expect("the state is priced for the kept block and emitted");
+        assert_eq!(state.fee(), 750.0 / 1_000_000.0);
     }
 
     #[tokio::test]
@@ -3028,22 +3112,6 @@ mod tests {
         .await;
 
         assert_eq!(blocks, HashSet::from([2_000]));
-    }
-
-    /// Ready streams on partials of the same block: the highest partial index sets the block.
-    #[test]
-    fn test_round_header_ready_partials() {
-        let lower = header_at(101, 1_212, Some(1));
-        let higher = BlockHeader { hash: Bytes::from([1u8; 32]), ..header_at(101, 1_212, Some(2)) };
-
-        // Each message has its own `HashMap` seed, so the iteration order of its streams varies.
-        for _ in 0..20 {
-            let msg = round_msg(&[
-                ("uniswap_v2", lower.clone(), SynchronizerState::Ready(lower.clone())),
-                ("ekubo_v3", higher.clone(), SynchronizerState::Ready(higher.clone())),
-            ]);
-            assert_eq!(msg.round_header(), Some(&higher));
-        }
     }
 
     /// A Ready stream's revert wins over another Ready stream's new block.

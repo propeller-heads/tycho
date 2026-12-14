@@ -265,7 +265,7 @@ impl PhaseTracker {
 ///
 /// A block on schedule is projected at most a second off, at a second boundary the phase leaves
 /// open; a late block is projected early by its delay, and the first block after a variable chain
-/// speeds up late by up to the slower block time.
+/// speeds up late by up to the slower block time, rounded up to whole seconds.
 /// `execution_block_projections_total{chain, outcome}` counts the projections from confirmed
 /// headers by `exact`, `early` and `late`, each when the next confirmed header names its block.
 pub struct ExecutionBlockProjector {
@@ -804,10 +804,11 @@ mod tests {
         assert_eq!(wrong_projections(projector, (0..400).map(at)), expected_wrong);
     }
 
-    // Robinhood at 100 ms: the 129 samples gained 12 s over 128 blocks, so ten blocks take from
-    // 0.86 to 1.02 s, which a timestamp 2 s on fits and one 3 s on does not.
+    // Robinhood at 100 ms: the window keeps blocks 1 to 128, whose 128 samples gained 12 s over
+    // 127 blocks, so ten blocks take from 11/12.7 = 0.87 to 13/12.7 = 1.02 s, which a timestamp
+    // 2 s on fits and one 3 s on does not. A header that fits keeps the window full.
     #[rstest]
-    #[case::within_a_second_of_the_rate(2, WINDOW)]
+    #[case::within_a_second_of_the_rate(2, 128)]
     #[case::beyond_it(3, 1)]
     fn a_header_the_measured_rate_does_not_explain_ends_the_run(
         #[case] increment_secs: u64,

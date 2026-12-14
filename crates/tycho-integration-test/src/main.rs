@@ -1097,7 +1097,9 @@ async fn process_update(
         .map_err(|e| miette!("Failed to acquire read lock on token prices: {e}"))?
         .clone();
 
-    let block = match &update.payload {
+    // `next_block_timestamp` is the execution block's timestamp of a full block's update, whose
+    // states are priced for the block after it.
+    let (block, next_block_timestamp) = match &update.payload {
         StreamUpdatePayload::Protocol(protocol_update) => {
             // Update state cache before block alignment check
             let update_seq = {
@@ -1146,17 +1148,18 @@ async fn process_update(
             // A full block's states are priced for the block after it. A round that advanced
             // nothing names a lagging block while its states stay priced for an earlier
             // projection, so no block's state matches them.
-            let priced_for_next_block = protocol_update
-                .execution_block
-                .is_some_and(|block| block.number() == update_block_number + 1);
-            if !protocol_update.is_partial && !priced_for_next_block {
-                info!(
-                    "Update of block {update_block_number} is priced for {:?}, skipping.",
-                    protocol_update.execution_block
-                );
-                metrics::record_protocol_update_skipped();
-                return Ok(());
-            }
+            let next_block_timestamp = match protocol_update.execution_block {
+                _ if protocol_update.is_partial => None,
+                Some(block) if block.number() == update_block_number + 1 => Some(block.timestamp()),
+                execution_block => {
+                    info!(
+                        "Update of block {update_block_number} is priced for {execution_block:?}, \
+                         skipping."
+                    );
+                    metrics::record_protocol_update_skipped();
+                    return Ok(());
+                }
+            };
 
             let poll_interval = Duration::from_millis(cli.rpc_poll_interval_ms);
 
@@ -1260,7 +1263,7 @@ async fn process_update(
                 stats.record_block_processed(protocol_update.block_number);
             }
 
-            block
+            (block, next_block_timestamp)
         }
         StreamUpdatePayload::Book { .. } => {
             // Book updates: fetch latest block without alignment checks
@@ -1273,7 +1276,7 @@ async fn process_update(
                 .ok()
                 .flatten()
             {
-                Some(b) => Arc::new(b),
+                Some(b) => (Arc::new(b), None),
                 None => {
                     warn!("Failed to retrieve latest block, continuing to next message...");
                     return Ok(());
@@ -1298,7 +1301,7 @@ async fn process_update(
                             .expect("Failed to get write lock for statistics (record block)");
                         stats.record_block_processed(target_block);
                     }
-                    Arc::new(b)
+                    (Arc::new(b), None)
                 }
                 None => {
                     metrics::record_price_level_target_block_miss();
@@ -1429,22 +1432,6 @@ async fn process_update(
     // Process all components (updated and stale) in parallel
     let semaphore = Arc::new(Semaphore::new(cli.parallel_simulations as usize));
     let max_swap_directions = cli.max_simulations as usize;
-    let next_block_timestamp = match &update.payload {
-        StreamUpdatePayload::Protocol(protocol_update) if protocol_update.is_partial => None,
-        StreamUpdatePayload::Protocol(protocol_update) => Some(
-            protocol_update
-                .execution_block
-                .ok_or_else(|| {
-                    miette!(
-                        "the update of block {} has no execution block",
-                        protocol_update.block_number
-                    )
-                })?
-                .timestamp(),
-        ),
-        StreamUpdatePayload::Book { .. } | StreamUpdatePayload::PriceLevelStream(_) => None,
-    };
-
     let mut tasks = Vec::new();
 
     for (id, component, state) in components_to_process {
