@@ -1,6 +1,6 @@
 //! Projects the block a quote will execute in from the stream's headers.
 
-use std::{collections::VecDeque, num::NonZeroU64};
+use std::collections::VecDeque;
 
 use metrics::counter;
 use tracing::{debug, warn};
@@ -10,14 +10,13 @@ use tycho_common::{
     simulation::protocol_sim::BlockContext,
 };
 
-/// Confirmed headers kept to measure the block time of a chain with variable timing. A full
-/// window spans `WINDOW - 1` block intervals, and whole-second timestamps put less than a second
-/// of error on that span, so the measured rate is off by less than `1 / (WINDOW - 1)` seconds
-/// (8 ms) per block, whatever the block frequency. At 100 ms blocks the window covers 13 seconds,
-/// so a change of block time is followed within that.
+/// Confirmed headers kept to measure the block time of a chain with variable timing. Whole-second
+/// timestamps put less than a second of error on the `WINDOW - 1` intervals a full window spans:
+/// under 8 ms per block.
 const WINDOW: usize = 128;
 
-const MICROS_PER_SEC: u64 = 1_000_000;
+/// Microseconds per second. Phases and block times are signed microseconds.
+const SEC: i128 = 1_000_000;
 
 /// Projections from confirmed headers, by chain and outcome: [`OUTCOME_EXACT`],
 /// [`OUTCOME_EARLY`] or [`OUTCOME_LATE`] against the header of the block they name.
@@ -30,102 +29,26 @@ const OUTCOME_LATE: &str = "late";
 /// whole-second timestamp), narrowed by every observed increment up to that header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PhaseBounds {
-    lo: u64,
-    hi: u64,
-}
-
-/// What a header's timestamp says about the phase bounds carried over from an earlier header.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Followed {
-    /// The increment fits the bounds, which it narrows to these.
-    Narrowed(PhaseBounds),
-    /// The increment contradicts the bounds but fits some phase: these are the bounds it allows
-    /// on its own.
-    Restarted(PhaseBounds),
-    /// The header came too soon for any phase, given the estimated time: blocks come faster
-    /// than the step.
-    TooSoon,
-    /// The header came too late for any phase, given the estimated time: the block came later
-    /// than the step.
-    TooLate,
+    lo: i128,
+    hi: i128,
 }
 
 impl PhaseBounds {
-    const UNKNOWN: Self = Self { lo: 0, hi: MICROS_PER_SEC };
+    const UNKNOWN: Self = Self { lo: 0, hi: SEC };
 
     /// These bounds shifted by `shift_micros` and cut to `[0, 1s)`, where a phase lies. `None`
     /// when no phase in them stays there.
     fn moved(self, shift_micros: i128) -> Option<Self> {
-        let lo = (i128::from(self.lo) + shift_micros).max(0);
-        let hi = (i128::from(self.hi) + shift_micros).min(i128::from(MICROS_PER_SEC));
-        if lo < hi {
-            Some(Self {
-                lo: u64::try_from(lo).expect("lo is clamped to at least 0"),
-                hi: u64::try_from(hi).expect("hi lies above lo"),
-            })
-        } else {
-            None
-        }
+        let lo = (self.lo + shift_micros).max(0);
+        let hi = (self.hi + shift_micros).min(SEC);
+        (lo < hi).then_some(Self { lo, hi })
     }
 
-    /// Judges a header that comes `blocks` blocks after the one with this phase, with a timestamp
-    /// `increment_secs` later, on a chain where a block takes `step_micros` of real time. With
-    /// `skips` the chain's slots can stay empty: a header that is not on time is tried after one
-    /// skipped slot and more, and its bounds span every count that fits.
-    fn follow(self, step_micros: u64, blocks: i128, increment_secs: i128, skips: bool) -> Followed {
-        // phase' = phase + steps·step - increment·1s, a step being a block, or a slot when slots
-        // are skipped.
-        let shift_micros = |steps: i128| {
-            i128::from(step_micros) * steps - increment_secs * i128::from(MICROS_PER_SEC)
-        };
-        let after_skipped_slots = || {
-            // Fewer than increment + 1 seconds passed between the headers; more slots don't fit
-            // in them.
-            let most_slots =
-                (increment_secs + 1) * i128::from(MICROS_PER_SEC) / i128::from(step_micros);
-            (blocks + 1..=most_slots)
-                .filter_map(|slots| self.moved(shift_micros(slots)))
-                .reduce(|span, bounds| Self {
-                    lo: span.lo.min(bounds.lo),
-                    hi: span.hi.max(bounds.hi),
-                })
-        };
-        if let Some(narrowed) = self
-            .moved(shift_micros(blocks))
-            .or_else(|| {
-                skips
-                    .then(after_skipped_slots)
-                    .flatten()
-            })
-        {
-            Followed::Narrowed(narrowed)
-        } else if let Some(restarted) = Self::UNKNOWN.moved(shift_micros(blocks)) {
-            Followed::Restarted(restarted)
-        } else if shift_micros(blocks) > 0 {
-            Followed::TooSoon
-        } else {
-            Followed::TooLate
-        }
-    }
-
-    /// The whole seconds a timestamp most likely gains over `step_micros` of real time.
-    fn likely_increment(self, step_micros: u64) -> u64 {
-        // phase + step ∈ [start, end)
-        let (start, end) = (self.lo + step_micros, self.hi + step_micros);
-        let lower = start / MICROS_PER_SEC;
-        let upper = (end - 1) / MICROS_PER_SEC;
-        if lower == upper {
-            lower
-        } else {
-            // The range straddles the second starting at `boundary`.
-            let boundary = upper * MICROS_PER_SEC;
-            let lower_side_holds_more = boundary - start >= end - boundary;
-            if lower_side_holds_more {
-                lower
-            } else {
-                upper
-            }
-        }
+    /// The whole seconds a timestamp most likely gains over `step_micros` of real time: the
+    /// second holding the middle of `[lo, hi)` a step on holds most of it, the earlier one on a
+    /// tie.
+    fn likely_increment(self, step_micros: i128) -> i128 {
+        (self.lo + self.hi - 1 + 2 * step_micros) / (2 * SEC)
     }
 }
 
@@ -137,79 +60,25 @@ struct Sample {
     phase: PhaseBounds,
 }
 
-/// When a block of a chain with a fixed interval may come later than the interval.
-#[derive(Debug, Clone, Copy)]
-enum Schedule {
-    /// Never: a block off the interval means the configured interval is stale.
-    Exact,
-    /// By whole slots, which keeps a late block's phase. A block that no count of slots explains
-    /// is off the slot grid.
-    Slotted,
-    /// By any amount.
-    Minimum,
-}
-
-/// The interval between a chain's blocks.
-#[derive(Debug, Clone, Copy)]
-enum Interval {
-    /// A fixed interval, in microseconds.
-    Fixed { micros: u64, schedule: Schedule },
-    /// A variable interval: the rate measured over the run since the last gap, or this average
-    /// before the run spans a block.
-    Measured { average_micros: u64 },
-}
-
-impl Interval {
-    fn of(timing: BlockTiming) -> Self {
-        let micros = |duration: std::time::Duration| {
-            u64::try_from(duration.as_micros()).expect("a block interval fits in u64 microseconds")
-        };
-        match timing {
-            BlockTiming::Exact { interval } => {
-                Self::Fixed { micros: micros(interval), schedule: Schedule::Exact }
-            }
-            BlockTiming::Slotted { interval } => {
-                Self::Fixed { micros: micros(interval), schedule: Schedule::Slotted }
-            }
-            BlockTiming::Minimum { interval } => {
-                Self::Fixed { micros: micros(interval), schedule: Schedule::Minimum }
-            }
-            BlockTiming::Variable { average } => Self::Measured { average_micros: micros(average) },
-        }
-    }
-
-    /// Headers kept: the newest one carries the phase, and a measured rate needs the window.
-    fn samples_kept(self) -> usize {
-        match self {
-            Self::Fixed { .. } => 1,
-            Self::Measured { .. } => WINDOW,
-        }
-    }
-}
-
 /// The confirmed headers of a chain, and what they say about the next one.
 #[derive(Debug)]
 struct PhaseTracker {
-    interval: Interval,
-    /// Confirmed headers, oldest first, at most `interval.samples_kept()`.
+    timing: BlockTiming,
+    /// Confirmed headers, oldest first: the newest alone on a fixed interval, the run since the
+    /// last header its rate did not explain, up to [`WINDOW`], on a variable one.
     samples: VecDeque<Sample>,
     /// Whether a header broke the chain's fixed schedule. One break proves the configured
-    /// interval stale, and it stays stale until a release ships another, so only the first one
-    /// warns.
+    /// interval stale, so only the first one warns.
     stale_reported: bool,
 }
 
 impl PhaseTracker {
-    fn new(interval: Interval) -> Self {
-        Self {
-            interval,
-            samples: VecDeque::with_capacity(interval.samples_kept()),
-            stale_reported: false,
-        }
+    fn new(timing: BlockTiming) -> Self {
+        Self { timing, samples: VecDeque::new(), stale_reported: false }
     }
 
     /// The whole seconds the block after the newest sample most likely gains.
-    fn next_increment(&self) -> u64 {
+    fn next_increment(&self) -> i128 {
         let phase = self
             .samples
             .back()
@@ -230,16 +99,20 @@ impl PhaseTracker {
             Some(reference) => self.phase_after(reference, number, timestamp),
             None => PhaseBounds::UNKNOWN,
         };
-        if self.samples.len() == self.interval.samples_kept() {
+        let most = match self.timing {
+            BlockTiming::Variable { .. } => WINDOW,
+            BlockTiming::Exact { .. } |
+            BlockTiming::Slotted { .. } |
+            BlockTiming::Minimum { .. } => 1,
+        };
+        if self.samples.len() == most {
             self.samples.pop_front();
         }
         self.samples
             .push_back(Sample { number, timestamp, phase });
     }
 
-    /// The phase bounds of block `number` at `timestamp`, carried over from `reference`. A gap
-    /// ends the run the samples measure, so they are dropped and the next run starts at this
-    /// block.
+    /// The phase bounds of block `number` at `timestamp`, carried over from `reference`.
     fn phase_after(&mut self, reference: Sample, number: u64, timestamp: u64) -> PhaseBounds {
         let blocks = i128::from(number) - i128::from(reference.number);
         let increment_secs = i128::from(timestamp) - i128::from(reference.timestamp);
@@ -252,110 +125,106 @@ impl PhaseTracker {
             );
             return PhaseBounds::UNKNOWN;
         }
-        let gap = match self.interval {
-            // A late block on a fixed chain is judged by its phase.
-            Interval::Fixed { .. } => false,
-            // More than twice the block time, rounded up to whole seconds: a halt or a stall. The
-            // block time is the larger of the average and the rate the samples measure, so a
-            // chain slower than its average is measured, and an interval is judged only once
-            // there is a rate to judge it against.
-            Interval::Measured { average_micros } => match self.measured_micros_per_block() {
-                Some(measured_micros) => {
-                    let most_micros = 2 * i128::from(measured_micros.max(average_micros)) * blocks;
-                    let most_secs =
-                        (most_micros + i128::from(MICROS_PER_SEC) - 1) / i128::from(MICROS_PER_SEC);
-                    blocks > 0 && increment_secs > most_secs
-                }
-                None => false,
-            },
-        };
-        if gap {
-            debug!(number, increment_secs, "execution block gap");
-            self.samples.clear();
-            PhaseBounds::UNKNOWN
-        } else {
-            let skips =
-                matches!(self.interval, Interval::Fixed { schedule: Schedule::Slotted, .. });
-            let followed =
-                reference
-                    .phase
-                    .follow(self.micros_per_block(), blocks, increment_secs, skips);
-            // A header at or below the reference replaces it, and a fork's block can carry any
-            // timestamp: only a later block is held to the schedule.
-            if blocks > 0 {
-                self.report(number, increment_secs, followed);
+        // phase' = phase + steps·step - increment·1s, a step being a block, or a slot when slots
+        // are skipped.
+        let step_micros = self.micros_per_block();
+        let shift = |steps: i128| steps * step_micros - increment_secs * SEC;
+        let mut narrowed = reference.phase.moved(shift(blocks));
+        if narrowed.is_none() && matches!(self.timing, BlockTiming::Slotted { .. }) {
+            // Fewer than increment + 1 seconds passed between the headers, so no more slots than
+            // fit in them were skipped. The bounds span every count that fits.
+            narrowed = (blocks + 1..=(increment_secs + 1) * SEC / step_micros)
+                .filter_map(|slots| reference.phase.moved(shift(slots)))
+                .reduce(|span, bounds| PhaseBounds {
+                    lo: span.lo.min(bounds.lo),
+                    hi: span.hi.max(bounds.hi),
+                });
+        }
+        // A header at or below the reference replaces it, and a fork's block can carry any
+        // timestamp: only a later block is held to the schedule.
+        if blocks > 0 {
+            if !self.rate_explains(blocks, increment_secs) {
+                debug!(number, increment_secs, "execution block ends the measured run");
+                self.samples.clear();
+                return PhaseBounds::UNKNOWN;
             }
-            match followed {
-                Followed::Narrowed(phase) | Followed::Restarted(phase) => phase,
-                Followed::TooSoon | Followed::TooLate => PhaseBounds::UNKNOWN,
+            if narrowed.is_none() {
+                self.report(number, increment_secs, shift(blocks));
             }
         }
+        // A header the phase does not explain restarts it: at the bounds its increment allows
+        // alone, if any.
+        narrowed
+            .or_else(|| PhaseBounds::UNKNOWN.moved(shift(blocks)))
+            .unwrap_or(PhaseBounds::UNKNOWN)
     }
 
-    /// Logs a header that its phase does not explain. One that breaks a fixed schedule proves the
-    /// configured interval stale: the first such header warns, the rest log at debug level, as
-    /// do the headers of a chain without a schedule.
-    fn report(&mut self, number: u64, increment_secs: i128, followed: Followed) {
-        let schedule = match self.interval {
-            Interval::Fixed { schedule, .. } => Some(schedule),
-            Interval::Measured { .. } => None,
-        };
-        let broken = match (followed, schedule) {
-            (Followed::Narrowed(_), _) => return,
-            (Followed::TooSoon, Some(_)) => {
+    /// Logs a later header that the phase before it does not explain: the phase would have
+    /// gained `shift_micros` over it, a second or more when the header came too soon for any
+    /// phase and minus a second or less when it came too late for any. One that breaks a fixed
+    /// schedule proves the configured interval stale: the first warns, the rest log at debug
+    /// level.
+    fn report(&mut self, number: u64, increment_secs: i128, shift_micros: i128) {
+        let broken = match self.timing {
+            BlockTiming::Exact { .. } |
+            BlockTiming::Slotted { .. } |
+            BlockTiming::Minimum { .. }
+                if shift_micros >= SEC =>
+            {
                 "execution blocks come faster than the chain's block interval"
             }
-            (Followed::Restarted(_), Some(Schedule::Exact)) => {
-                "execution block off the chain's exact block interval"
-            }
-            (Followed::TooLate, Some(Schedule::Exact)) => {
+            BlockTiming::Exact { .. } if shift_micros <= -SEC => {
                 "execution block came later than the chain's exact block interval"
             }
-            (Followed::Restarted(_) | Followed::TooLate, Some(Schedule::Slotted)) => {
-                "execution block is off the chain's slot grid"
-            }
-            (Followed::Restarted(_), Some(Schedule::Minimum) | None) => {
-                debug!(number, increment_secs, "execution block phase contradicted, restarting");
-                return;
-            }
-            (Followed::TooSoon, None) => {
-                debug!(number, increment_secs, "execution block came too soon");
-                return;
-            }
-            (Followed::TooLate, Some(Schedule::Minimum) | None) => {
-                debug!(number, increment_secs, "execution block came too late");
+            BlockTiming::Exact { .. } => "execution block off the chain's exact block interval",
+            BlockTiming::Slotted { .. } => "execution block is off the chain's slot grid",
+            BlockTiming::Minimum { .. } | BlockTiming::Variable { .. } => {
+                debug!(number, increment_secs, shift_micros, "execution block phase restarted");
                 return;
             }
         };
-        let interval = self.interval;
+        let timing = self.timing;
         if self.stale_reported {
-            debug!(number, ?interval, "{broken}");
+            debug!(number, ?timing, "{broken}");
         } else {
             self.stale_reported = true;
-            warn!(number, ?interval, "{broken}");
+            warn!(number, ?timing, "{broken}");
         }
     }
 
-    /// Microseconds of real time one block takes.
-    fn micros_per_block(&self) -> u64 {
-        match self.interval {
-            Interval::Fixed { micros, .. } => micros,
-            Interval::Measured { average_micros } => self
-                .measured_micros_per_block()
-                .unwrap_or(average_micros),
-        }
-    }
-
-    /// Microseconds of real time per block that the samples measure, if they span any block:
-    /// the seconds their timestamps gained over the blocks they span. They hold one run without
-    /// a gap.
-    fn measured_micros_per_block(&self) -> Option<u64> {
+    /// The seconds the samples' timestamps gained and the blocks they span, if any. A fixed
+    /// interval keeps one sample, which spans none.
+    fn span(&self) -> Option<(i128, i128)> {
         let (oldest, newest) = (self.samples.front()?, self.samples.back()?);
-        let increment_secs = newest
-            .timestamp
-            .checked_sub(oldest.timestamp)?;
-        let span = NonZeroU64::new(newest.number - oldest.number)?;
-        Some(increment_secs * MICROS_PER_SEC / span)
+        let secs = i128::from(newest.timestamp) - i128::from(oldest.timestamp);
+        let blocks = i128::from(newest.number - oldest.number);
+        (blocks > 0).then_some((secs, blocks))
+    }
+
+    /// Whether some rate the samples allow explains a header `blocks` on whose timestamp gained
+    /// `increment_secs`. Whole-second timestamps leave the real time between two headers within
+    /// a second either way of what their timestamps gained, for the samples and for the header.
+    fn rate_explains(&self, blocks: i128, increment_secs: i128) -> bool {
+        self.span()
+            .is_none_or(|(secs, span_blocks)| {
+                (secs - 1) * blocks < (increment_secs + 1) * span_blocks &&
+                    (secs + 1) * blocks > (increment_secs - 1) * span_blocks
+            })
+    }
+
+    /// Microseconds of real time one block takes: the rate the samples measure once they span
+    /// two blocks and a second (one interval alone can be a halt), else the chain's interval or
+    /// average.
+    fn micros_per_block(&self) -> i128 {
+        match self.span() {
+            Some((secs, blocks)) if secs > 0 && blocks > 1 => secs * SEC / blocks,
+            Some(_) | None => i128::try_from(
+                self.timing
+                    .expected_interval()
+                    .as_micros(),
+            )
+            .expect("a block interval fits in i128 microseconds"),
+        }
     }
 }
 
@@ -363,28 +232,20 @@ impl PhaseTracker {
 /// block for a partial one.
 ///
 /// Timestamps are whole seconds but block times need not be, and some states compare the
-/// execution timestamp for equality. The chain's [`BlockTiming`] decides how the next timestamp
-/// is found:
+/// execution timestamp for equality. So the projector tracks where in its second each header
+/// lies ([`PhaseBounds`]) and steps one block on from there:
 ///
-/// - a fixed interval: one interval on from the phase ([`PhaseBounds`]) the headers narrow down,
-///   which the first second boundary pins; an interval of whole seconds gains itself from any
-///   phase;
-/// - a variable interval: one block on at the rate measured over the headers since the last gap, at
-///   most [`WINDOW`], from the phase. An interval whose timestamp gains more than twice the block
-///   time, the larger of the average and the measured rate, rounded up to whole seconds, is a gap
-///   (a halt or a stall): the rate and the phase are measured again from the block after it.
-///
-/// A fixed interval also says which blocks are possible: none faster than the interval, none later
-/// on an exact schedule, none off the slot grid on a slotted one. A later header that breaks this
-/// proves the configured interval stale: the first one logs a warning, the rest log at debug level.
-/// On a minimum schedule that takes a timestamp at least a second short of what the interval
-/// allows: a smaller shortfall restarts the phase at debug level.
+/// - by the interval of a fixed [`BlockTiming`]. A later header the interval rules out (faster than
+///   it, late on an exact schedule, off the grid on a slotted one) proves the configured interval
+///   stale: the first logs a warning, the rest log at debug level;
+/// - by the rate measured over the last headers, at most [`WINDOW`], of a variable one, or its
+///   average until they measure one. A header that no rate within the whole-second uncertainty of
+///   those headers explains (a halt, a change of block time) starts the measurement again.
 ///
 /// A block on schedule is projected at most a second off, at a second boundary the phase leaves
-/// open; a block that comes late, after a missed slot, a skipped turn or a halt, is projected early
-/// by its delay. `execution_block_projections_total{chain, outcome}` counts the projections from
-/// confirmed headers by `exact`, `early` and `late`, against the confirmed header of the block they
-/// name.
+/// open; a late block is projected early by its delay.
+/// `execution_block_projections_total{chain, outcome}` counts the projections from confirmed
+/// headers by `exact`, `early` and `late`.
 pub struct ExecutionBlockProjector {
     chain: Chain,
     tracker: PhaseTracker,
@@ -403,11 +264,7 @@ impl ExecutionBlockProjector {
             counter!(PROJECTIONS_TOTAL, "chain" => chain.to_string(), "outcome" => outcome)
                 .increment(0);
         }
-        Self {
-            chain,
-            tracker: PhaseTracker::new(Interval::of(chain.block_timing())),
-            projected: None,
-        }
+        Self { chain, tracker: PhaseTracker::new(chain.block_timing()), projected: None }
     }
 
     /// Records `header` and returns the block a quote produced from it will execute in.
@@ -460,7 +317,9 @@ impl ExecutionBlockProjector {
 
     /// The block after block `number` at `timestamp`, the newest sample.
     fn next_block(&self, number: u64, timestamp: u64) -> BlockContext {
-        BlockContext::new(number + 1, timestamp + self.tracker.next_increment())
+        let increment =
+            u64::try_from(self.tracker.next_increment()).expect("a block interval is not negative");
+        BlockContext::new(number + 1, timestamp + increment)
     }
 }
 
@@ -484,6 +343,8 @@ mod tests {
                 ".txt"
             ))
             .trim()
+            .bytes()
+            .map(|digit| u64::from(digit - b'0'))
         };
     }
 
@@ -495,63 +356,98 @@ mod tests {
         BlockHeader { partial_block_index: Some(index), ..header_at(number, timestamp) }
     }
 
-    fn increments(recorded: &str) -> Vec<u64> {
-        recorded
-            .bytes()
-            .map(|digit| u64::from(digit - b'0'))
-            .collect()
-    }
-
-    /// Replays headers with the given timestamp increments from block 5_000_000; returns the
-    /// blocks after block 5_000_000 whose projection was wrong.
-    fn wrong_projections(chain: Chain, increments: &[u64]) -> Vec<u64> {
-        wrong_projections_of(ExecutionBlockProjector::new(chain), increments)
-    }
-
-    /// [`wrong_projections`] on a chain with `timing`, which no built-in chain has.
-    fn wrong_projections_with(timing: BlockTiming, increments: &[u64]) -> Vec<u64> {
-        let projector = ExecutionBlockProjector {
+    /// A projector for a chain with `timing`, which no built-in chain need have.
+    fn projector_with(timing: BlockTiming) -> ExecutionBlockProjector {
+        ExecutionBlockProjector {
             chain: Chain::Ethereum,
-            tracker: PhaseTracker::new(Interval::of(timing)),
+            tracker: PhaseTracker::new(timing),
             projected: None,
-        };
-        wrong_projections_of(projector, increments)
-    }
-
-    fn wrong_projections_of(
-        mut projector: ExecutionBlockProjector,
-        increments: &[u64],
-    ) -> Vec<u64> {
-        let (mut number, mut timestamp) = (5_000_000, 1_000_000);
-        let mut projected = projector.project(&header_at(number, timestamp));
-        let mut wrong = Vec::new();
-        for increment in increments {
-            number += 1;
-            timestamp += increment;
-            if projected != BlockContext::new(number, timestamp) {
-                wrong.push(number - 5_000_000);
-            }
-            projected = projector.project(&header_at(number, timestamp));
         }
-        wrong
     }
 
-    /// (matched, scored) projections of a replay, scoring from the 130th header on, once a
-    /// window is full.
-    fn replay(chain: Chain, increments: &[u64]) -> (usize, usize) {
-        let first_scored = WINDOW + 2;
-        let scored = increments.len() + 1 - first_scored;
-        let wrong = wrong_projections(chain, increments)
-            .into_iter()
-            .filter(|&block| block >= first_scored as u64)
-            .count();
-        (scored - wrong, scored)
+    /// Timestamps of consecutive blocks, the first at 1_000_000, from the increments between
+    /// them.
+    fn timestamps(increments: impl IntoIterator<Item = u64>) -> Vec<u64> {
+        let mut timestamp = 1_000_000;
+        let later = increments.into_iter().map(|increment| {
+            timestamp += increment;
+            timestamp
+        });
+        std::iter::once(1_000_000)
+            .chain(later)
+            .collect()
     }
 
     /// Timestamp of block `number` on a chain producing a block every `block_ms`, the first
     /// `offset_ms` into second 1_000_000.
     fn cadence_timestamp(number: u64, block_ms: u64, offset_ms: u64) -> u64 {
         1_000_000 + (block_ms * number + offset_ms) / 1_000
+    }
+
+    /// Replays consecutive headers, block k at the k-th of `timestamps`; returns the k whose
+    /// projection was wrong.
+    fn wrong_projections(
+        mut projector: ExecutionBlockProjector,
+        timestamps: impl IntoIterator<Item = u64>,
+    ) -> Vec<u64> {
+        let mut projected = None;
+        let mut wrong = Vec::new();
+        for (k, timestamp) in (0..).zip(timestamps) {
+            let number = 5_000_000 + k;
+            if projected.is_some_and(|projected| projected != BlockContext::new(number, timestamp))
+            {
+                wrong.push(k);
+            }
+            projected = Some(projector.project(&header_at(number, timestamp)));
+        }
+        wrong
+    }
+
+    /// The warnings `run` logs, each as its message.
+    fn warnings(run: impl FnOnce()) -> Vec<String> {
+        #[derive(Clone, Default)]
+        struct Lines(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Lines {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0
+                    .lock()
+                    .map_err(|poisoned| std::io::Error::other(poisoned.to_string()))?
+                    .extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let lines = Lines::default();
+        let writer = lines.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_max_level(tracing::Level::WARN)
+            .without_time()
+            .with_level(false)
+            .with_target(false)
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, run);
+        let output = String::from_utf8(
+            lines
+                .0
+                .lock()
+                .expect("not poisoned")
+                .clone(),
+        )
+        .expect("utf-8 logs");
+        output
+            .lines()
+            .map(|line| {
+                line.split(" number=")
+                    .next()
+                    .unwrap_or(line)
+                    .trim()
+                    .to_owned()
+            })
+            .collect()
     }
 
     /// Feeds the confirmed headers `numbers` of a chain with a block every `block_ms` and asserts
@@ -606,8 +502,9 @@ mod tests {
         for (index, increment) in late {
             increments[index] = increment;
         }
+        let projector = ExecutionBlockProjector::new(Chain::Ethereum);
 
-        assert_eq!(wrong_projections(Chain::Ethereum, &increments), expected_wrong);
+        assert_eq!(wrong_projections(projector, timestamps(increments)), expected_wrong);
     }
 
     // Block k lands `offset_ms + 200 k` into the first second. From an unknown phase the
@@ -627,74 +524,67 @@ mod tests {
         #[case] offset_ms: u64,
         #[case] expected_wrong: Vec<u64>,
     ) {
-        let increments: Vec<u64> = (1..400)
-            .map(|k| {
-                cadence_timestamp(k, 200, offset_ms) - cadence_timestamp(k - 1, 200, offset_ms)
-            })
-            .collect();
+        let projector = ExecutionBlockProjector::new(Chain::Base);
+        let at = |k| cadence_timestamp(k, 200, offset_ms);
 
-        assert_eq!(wrong_projections(Chain::Base, &increments), expected_wrong);
+        assert_eq!(wrong_projections(projector, (0..400).map(at)), expected_wrong);
     }
 
-    #[test]
-    fn a_stalled_fixed_chain_is_followed_after_the_stall() {
-        // Polygon blocks 1.5 s apart, block 200 comes 10 s late, and the schedule continues
-        // from it.
-        let at = |k: u64| cadence_timestamp(k, 1_500, if k >= 200 { 10_000 } else { 0 });
-        let increments: Vec<u64> = (1..400)
-            .map(|k| at(k) - at(k - 1))
-            .collect();
-
-        let wrong = wrong_projections(Chain::Polygon, &increments);
-
-        assert_eq!(
-            wrong
-                .iter()
-                .filter(|&&k| k >= 200)
-                .copied()
-                .collect::<Vec<_>>(),
-            vec![200]
-        );
-    }
-
+    // The phase [0.5, 1) s after a header at block 0 and second 0, then a header `blocks` and
+    // `increment_secs` on.
     #[rstest]
     // Six 200 ms blocks take 1.2 s: every phase gains at least one second over them.
-    #[case::blocks_faster_than_the_step(200_000, 6, 0, false, Followed::TooSoon)]
+    #[case::blocks_faster_than_the_step(200, 6, 0, PhaseBounds::UNKNOWN)]
     // One 200 ms block gains at most one second.
-    #[case::a_block_later_than_the_step(200_000, 1, 2, false, Followed::TooLate)]
-    // From [0.5, 1) s, three 200 ms blocks cross a second; staying in it fits [0, 0.4) s only.
-    #[case::a_contradiction(200_000, 3, 0, false, Followed::Restarted(PhaseBounds { lo: 600_000, hi: MICROS_PER_SEC }))]
-    #[case::a_fitting_increment(200_000, 3, 1, false, Followed::Narrowed(PhaseBounds { lo: 100_000, hi: 600_000 }))]
+    #[case::a_block_later_than_the_step(200, 1, 2, PhaseBounds::UNKNOWN)]
+    // Three 200 ms blocks cross a second from [0.5, 1) s; staying in it fits [0, 0.4) s only.
+    #[case::a_contradiction(200, 3, 0, PhaseBounds { lo: 600_000, hi: 1_000_000 })]
+    #[case::a_fitting_increment(200, 3, 1, PhaseBounds { lo: 100_000, hi: 600_000 })]
     // One 1.5 s slot ends in [0, 0.5) s; two end 3 s on, in the same phase.
-    #[case::a_skipped_slot(1_500_000, 1, 3, true, Followed::Narrowed(PhaseBounds { lo: 500_000, hi: MICROS_PER_SEC }))]
+    #[case::a_skipped_slot(1_500, 1, 3, PhaseBounds { lo: 500_000, hi: 1_000_000 })]
     // No count of 1.5 s slots ends 4 s on: two end in [0, 0.5) s, three past 1 s.
-    #[case::off_the_slot_grid(1_500_000, 1, 4, true, Followed::TooLate)]
+    #[case::off_the_slot_grid(1_500, 1, 4, PhaseBounds::UNKNOWN)]
     fn an_increment_is_judged_against_the_phase(
-        #[case] step_micros: u64,
-        #[case] blocks: i128,
-        #[case] increment_secs: i128,
-        #[case] skips: bool,
-        #[case] expected: Followed,
+        #[case] slot_ms: u64,
+        #[case] blocks: u64,
+        #[case] increment_secs: u64,
+        #[case] expected: PhaseBounds,
     ) {
-        let phase = PhaseBounds { lo: 500_000, hi: MICROS_PER_SEC };
+        let phase = PhaseBounds { lo: 500_000, hi: 1_000_000 };
+        let mut tracker =
+            PhaseTracker::new(BlockTiming::Slotted { interval: Duration::from_millis(slot_ms) });
 
-        assert_eq!(phase.follow(step_micros, blocks, increment_secs, skips), expected);
+        let after =
+            tracker.phase_after(Sample { number: 0, timestamp: 0, phase }, blocks, increment_secs);
+
+        assert_eq!(after, expected);
     }
 
-    /// The scores recorded headers replay at.
+    /// The (matched, scored) projections recorded headers replay at, scored from the 130th
+    /// header on, once a window is full. None breaks its chain's schedule.
     #[rstest]
     #[case::base_200ms(Chain::Base, recorded!("base_62719000"), (871, 871))]
     #[case::polygon_1500ms(Chain::Polygon, recorded!("polygon_98336736"), (871, 871))]
     #[case::elysium_100ms(Chain::Elysium, recorded!("elysium_15396963"), (846, 871))]
     #[case::robinhood_100ms(Chain::Robinhood, recorded!("robinhood_128161943"), (809, 871))]
     #[case::arbitrum_regular(Chain::Arbitrum, recorded!("arbitrum_501622803"), (375, 383))]
-    #[case::arbitrum_irregular(Chain::Arbitrum, recorded!("arbitrum_527849000"), (670, 871))]
+    #[case::arbitrum_irregular(Chain::Arbitrum, recorded!("arbitrum_527849000"), (671, 871))]
     fn recorded_headers_are_projected(
         #[case] chain: Chain,
-        #[case] recorded: &str,
+        #[case] recorded: impl Iterator<Item = u64>,
         #[case] expected: (usize, usize),
     ) {
-        assert_eq!(replay(chain, &increments(recorded)), expected);
+        let timestamps = timestamps(recorded);
+        let first_scored = WINDOW + 2;
+        let scored = timestamps.len() - first_scored;
+
+        let mut wrong = Vec::new();
+        let logged =
+            warnings(|| wrong = wrong_projections(ExecutionBlockProjector::new(chain), timestamps));
+
+        wrong.retain(|&block| block >= first_scored as u64);
+        assert_eq!((scored - wrong.len(), scored), expected);
+        assert_eq!(logged, Vec::<String>::new());
     }
 
     // Robinhood blocks 100 ms apart until block 300, which comes 60 s late. Then the cadence
@@ -706,14 +596,14 @@ mod tests {
     #[case::same_block_time(
         (100, 60_000),
         vec![
-            10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120,
-            300, 310, 320, 330, 340, 350, 360, 370, 380, 390, 400, 410, 420,
+            9, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120,
+            300, 309, 320, 330, 340, 350, 360, 370, 380, 390, 400, 410, 420,
         ],
     )]
     #[case::new_block_time(
         (250, 15_000),
         vec![
-            10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120,
+            9, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120,
             300, 304, 308, 312, 316, 320, 332, 336, 364, 368, 428,
         ],
     )]
@@ -729,45 +619,114 @@ mod tests {
                 cadence_timestamp(k, block_ms, offset_ms)
             }
         };
-        let increments: Vec<u64> = (1..800)
-            .map(|k| at(k) - at(k - 1))
-            .collect();
+        let projector = ExecutionBlockProjector::new(Chain::Robinhood);
 
-        assert_eq!(wrong_projections(Chain::Robinhood, &increments), expected_wrong);
+        assert_eq!(wrong_projections(projector, (0..800).map(at)), expected_wrong);
+    }
+
+    /// The projections that missed, as (k, projected minus actual seconds), over consecutive
+    /// blocks `intervals_ms` apart from block k = 0 at second 1_000_000, after the first `skip`.
+    fn misses(chain: Chain, intervals_ms: &[(usize, u64)], skip: u64) -> Vec<(u64, i64)> {
+        let mut real_ms = 1_000_000_000;
+        let timestamps = std::iter::once(real_ms / 1_000).chain(
+            intervals_ms
+                .iter()
+                .flat_map(|&(count, ms)| std::iter::repeat_n(ms, count))
+                .map(|ms| {
+                    real_ms += ms;
+                    real_ms / 1_000
+                }),
+        );
+        let mut projector = ExecutionBlockProjector::new(chain);
+        let mut projected: Option<BlockContext> = None;
+        let mut misses = Vec::new();
+        for (k, timestamp) in (0..).zip(timestamps) {
+            let header = header_at(5_000_000 + k, timestamp);
+            if let Some(projected) = projected.filter(|_| k > skip) {
+                let error = projected.timestamp().cast_signed() - timestamp.cast_signed();
+                if error != 0 {
+                    misses.push((k, error));
+                }
+            }
+            projected = Some(projector.project(&header));
+        }
+        misses
+    }
+
+    // Robinhood at 100 ms, with a 60 s interval after a halt or at the start. A late block is
+    // projected early by its delay. The block after a long interval ends the run it started, as
+    // no rate explains both, so the projections after it miss by at most a second, at blocks
+    // that open a second while the new run is short.
+    #[rstest]
+    #[case::halt_then_one_slow_block(
+        vec![(299, 100), (1, 60_000), (1, 60_000), (300, 100)],
+        299,
+        vec![
+            (300, -59), (301, -60), (302, -1), (311, 1), (322, -1), (332, -1), (342, -1),
+            (352, -1), (362, -1), (372, -1), (382, -1), (392, -1), (402, -1), (412, -1), (422, -1),
+        ],
+    )]
+    #[case::cold_start_on_a_slow_block(
+        vec![(1, 60_000), (300, 100)],
+        0,
+        vec![
+            (1, -60), (21, -1), (31, -1), (41, -1), (51, -1), (61, -1), (71, -1), (81, -1),
+            (101, -1), (111, -1),
+        ],
+    )]
+    fn a_single_long_interval_is_not_a_rate(
+        #[case] intervals_ms: Vec<(usize, u64)>,
+        #[case] skip: u64,
+        #[case] expected_misses: Vec<(u64, i64)>,
+    ) {
+        assert_eq!(misses(Chain::Robinhood, &intervals_ms, skip), expected_misses);
+    }
+
+    // Arbitrum at 250 ms after 50 blocks 3 s apart. The first fast block is projected 3 s on,
+    // as the slow ones came, and ends their run: the projections after it miss by at most a
+    // second while the new run is short.
+    #[test]
+    fn a_variable_chain_that_speeds_up_is_followed() {
+        let intervals_ms = [(200, 250), (50, 3_000), (300, 250)];
+
+        assert_eq!(
+            misses(Chain::Arbitrum, &intervals_ms, 250),
+            vec![(251, 3), (282, -1), (286, -1)]
+        );
     }
 
     #[rstest]
-    // Arbitrum's average is 250 ms. A block every 12 s, more than twice that, is measured from the
-    // second header on: only the first projection, from the average, is wrong. At the average,
-    // the cold start misses blocks that open a second while the run is short.
-    #[case::slower_than_the_average(12_000, vec![1])]
-    #[case::at_the_average(250, vec![4, 8, 12, 16, 20, 32, 36, 64, 68, 128])]
+    // Arbitrum's average is 272 ms. A block every 12 s is measured once two intervals agree: the
+    // first two projections, from the average, are wrong. Near the average, the cold start
+    // misses blocks that open a second while the run is short.
+    #[case::slower_than_the_average(12_000, vec![1, 2])]
+    #[case::near_the_average(250, vec![3, 8, 12, 16, 20, 32, 36, 64, 68, 128])]
     fn a_variable_chain_off_its_average_is_measured(
         #[case] block_ms: u64,
         #[case] expected_wrong: Vec<u64>,
     ) {
-        let increments: Vec<u64> = (1..400)
-            .map(|k| cadence_timestamp(k, block_ms, 0) - cadence_timestamp(k - 1, block_ms, 0))
-            .collect();
+        let projector = ExecutionBlockProjector::new(Chain::Arbitrum);
+        let at = |k| cadence_timestamp(k, block_ms, 0);
 
-        assert_eq!(wrong_projections(Chain::Arbitrum, &increments), expected_wrong);
+        assert_eq!(wrong_projections(projector, (0..400).map(at)), expected_wrong);
     }
 
-    // Robinhood at 100 ms: ten blocks take a second, so a gap is more than two seconds over them.
+    // Robinhood at 100 ms: the 129 samples gained 12 s over 128 blocks, so ten blocks take from
+    // 0.86 to 1.02 s, which a timestamp 2 s on fits and one 3 s on does not.
     #[rstest]
-    #[case::twice_the_block_time(2, WINDOW)]
-    #[case::more_than_twice(3, 1)]
-    fn a_gap_is_more_than_twice_the_block_time(
+    #[case::within_a_second_of_the_rate(2, WINDOW)]
+    #[case::beyond_it(3, 1)]
+    fn a_header_the_measured_rate_does_not_explain_ends_the_run(
         #[case] increment_secs: u64,
         #[case] expected_samples: usize,
     ) {
-        let mut tracker = PhaseTracker::new(Interval::Measured { average_micros: 100_000 });
-        for k in 0..=WINDOW as u64 {
+        let mut tracker =
+            PhaseTracker::new(BlockTiming::Variable { average: Duration::from_millis(100) });
+        for k in 0..=128 {
             tracker.observe(k, cadence_timestamp(k, 100, 0));
         }
-        let newest = WINDOW as u64;
 
-        tracker.observe(newest + 10, cadence_timestamp(newest, 100, 0) + increment_secs);
+        tracker.observe(138, cadence_timestamp(128, 100, 0) + increment_secs);
 
         assert_eq!(tracker.samples.len(), expected_samples);
     }
@@ -775,14 +734,19 @@ mod tests {
     #[test]
     fn a_variable_chain_that_changes_its_block_time_is_followed() {
         // Arbitrum at four blocks a second, then two.
-        let increments = increments(&("1000".repeat(WINDOW) + &"10".repeat(2 * WINDOW)));
+        let increments = "1000".repeat(WINDOW) + &"10".repeat(2 * WINDOW);
+        let timestamps = timestamps(
+            increments
+                .bytes()
+                .map(|digit| u64::from(digit - b'0')),
+        );
 
         // The cold start misses blocks that open a second while the run is short; after the
         // change, odd blocks are a second off until the window holds mostly the new rate.
         assert_eq!(
-            wrong_projections(Chain::Arbitrum, &increments),
+            wrong_projections(ExecutionBlockProjector::new(Chain::Arbitrum), timestamps),
             vec![
-                1, 2, 4, 8, 9, 12, 16, 17, 28, 32, 33, 60, 64, 65, 124, 128, 129, 515, 517, 519,
+                1, 4, 5, 8, 9, 12, 16, 17, 28, 32, 33, 60, 64, 65, 124, 128, 129, 515, 517, 519,
                 521, 523, 525, 527, 529, 531, 533, 535, 537, 539, 541, 543, 545, 547, 549, 551,
                 553, 555, 557, 559, 561, 563, 565, 567, 569, 571, 573, 575, 577, 579, 581, 583,
                 585, 587, 589, 591, 593, 595, 599, 601, 605, 607, 613, 615, 625, 627,
@@ -905,53 +869,6 @@ mod tests {
         );
     }
 
-    /// The warnings `run` logs, each as its message.
-    fn warnings(run: impl FnOnce()) -> Vec<String> {
-        #[derive(Clone, Default)]
-        struct Lines(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-        impl std::io::Write for Lines {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0
-                    .lock()
-                    .map_err(|poisoned| std::io::Error::other(poisoned.to_string()))?
-                    .extend_from_slice(buf);
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let lines = Lines::default();
-        let writer = lines.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(move || writer.clone())
-            .with_max_level(tracing::Level::WARN)
-            .without_time()
-            .with_level(false)
-            .with_target(false)
-            .with_ansi(false)
-            .finish();
-        tracing::subscriber::with_default(subscriber, run);
-        let output = String::from_utf8(
-            lines
-                .0
-                .lock()
-                .expect("not poisoned")
-                .clone(),
-        )
-        .expect("utf-8 logs");
-        output
-            .lines()
-            .map(|line| {
-                line.split(" number=")
-                    .next()
-                    .unwrap_or(line)
-                    .trim()
-                    .to_owned()
-            })
-            .collect()
-    }
-
     // A fixed interval says which blocks are possible; a header that breaks it warns once.
     #[rstest]
     #[case::slotted_on_time(Chain::Ethereum, vec![12, 12, 12], vec![])]
@@ -977,40 +894,45 @@ mod tests {
         #[case] increments: Vec<u64>,
         #[case] expected: Vec<&str>,
     ) {
-        assert_eq!(warnings(|| drop(wrong_projections(chain, &increments))), expected);
+        let projector = ExecutionBlockProjector::new(chain);
+
+        let logged = warnings(|| drop(wrong_projections(projector, timestamps(increments))));
+
+        assert_eq!(logged, expected);
     }
 
-    // Base keeps exactly 200 ms, Polygon at least 1.5 s; block 200 comes 10 s late on both.
+    // Block 200 comes 10 s late and the schedule continues from it: only its projection is
+    // wrong. Base keeps exactly 200 ms, so the block warns; Polygon keeps at least 1.5 s.
     #[rstest]
-    // On Base only block 200 is off the schedule: it warns once, and the phase restarts from it.
-    #[case::exact_late(
+    #[case::exact(
         Chain::Base,
         200,
         vec!["execution block came later than the chain's exact block interval"],
     )]
-    #[case::minimum_late(Chain::Polygon, 1_500, vec![])]
-    fn a_late_block_warns_only_on_an_exact_schedule(
+    #[case::minimum(Chain::Polygon, 1_500, vec![])]
+    fn a_late_block_restarts_the_phase_and_warns_on_an_exact_schedule(
         #[case] chain: Chain,
         #[case] block_ms: u64,
         #[case] expected: Vec<&str>,
     ) {
-        let at = |k: u64| cadence_timestamp(k, block_ms, if k >= 200 { 10_000 } else { 0 });
-        let increments: Vec<u64> = (1..400)
-            .map(|k| at(k) - at(k - 1))
-            .collect();
+        let at = |k| cadence_timestamp(k, block_ms, if k >= 200 { 10_000 } else { 0 });
+        let projector = ExecutionBlockProjector::new(chain);
 
-        assert_eq!(warnings(|| drop(wrong_projections(chain, &increments))), expected);
+        let mut wrong = Vec::new();
+        let logged = warnings(|| wrong = wrong_projections(projector, (0..400).map(at)));
+
+        assert_eq!(wrong, vec![200]);
+        assert_eq!(logged, expected);
     }
 
     #[test]
     fn a_stale_fixed_interval_warns_once() {
         // Base on 100 ms blocks against its configured exact 200 ms: the phase breaks whenever a
         // second boundary falls where the 200 ms schedule expects none, on many headers.
-        let increments: Vec<u64> = (1..400)
-            .map(|k| cadence_timestamp(k, 100, 0) - cadence_timestamp(k - 1, 100, 0))
-            .collect();
+        let projector = ExecutionBlockProjector::new(Chain::Base);
+        let at = |k| cadence_timestamp(k, 100, 0);
 
-        let logged = warnings(|| drop(wrong_projections(Chain::Base, &increments)));
+        let logged = warnings(|| drop(wrong_projections(projector, (0..400).map(at))));
 
         assert_eq!(logged, vec!["execution block off the chain's exact block interval"]);
     }
@@ -1064,16 +986,6 @@ mod tests {
         assert_eq!(logged, expected);
     }
 
-    // The recorded headers of the chains with a fixed interval keep their schedules.
-    #[rstest]
-    #[case::base(Chain::Base, recorded!("base_62719000"))]
-    #[case::polygon(Chain::Polygon, recorded!("polygon_98336736"))]
-    fn recorded_fixed_headers_log_no_warning(#[case] chain: Chain, #[case] recorded: &str) {
-        let increments = increments(recorded);
-
-        assert_eq!(warnings(|| drop(wrong_projections(chain, &increments))), Vec::<String>::new());
-    }
-
     // 1.5 s slots from a phase of 0.3 s; block 200 skips one slot and block 300 three more. A
     // slotted chain keeps its phase across the skipped slots, a minimum one restarts it.
     #[rstest]
@@ -1092,13 +1004,11 @@ mod tests {
             200..300 => k + 1,
             _ => k + 4,
         };
-        let at = |k: u64| 1_000_000 + (1_500 * slot(k) + 300) / 1_000;
-        let increments: Vec<u64> = (1..400)
-            .map(|k| at(k) - at(k - 1))
-            .collect();
+        let at = |k| cadence_timestamp(slot(k), 1_500, 300);
 
         let mut wrong = Vec::new();
-        let logged = warnings(|| wrong = wrong_projections_with(timing, &increments));
+        let logged =
+            warnings(|| wrong = wrong_projections(projector_with(timing), (0..400).map(at)));
 
         assert_eq!(wrong, expected_wrong);
         assert_eq!(logged, Vec::<String>::new());
@@ -1108,20 +1018,11 @@ mod tests {
     // slots and warns; the phase restarts from it, and the blocks after it are on the new grid.
     #[test]
     fn a_block_off_the_slot_grid_warns() {
-        let at = |k: u64| {
-            let off_ms = if k >= 200 { 700 } else { 0 };
-            1_000_000 + (1_500 * k + off_ms) / 1_000
-        };
-        let increments: Vec<u64> = (1..400)
-            .map(|k| at(k) - at(k - 1))
-            .collect();
+        let projector =
+            projector_with(BlockTiming::Slotted { interval: Duration::from_millis(1_500) });
+        let at = |k| cadence_timestamp(k, 1_500, if k >= 200 { 700 } else { 0 });
 
-        let logged = warnings(|| {
-            drop(wrong_projections_with(
-                BlockTiming::Slotted { interval: Duration::from_millis(1_500) },
-                &increments,
-            ))
-        });
+        let logged = warnings(|| drop(wrong_projections(projector, (0..400).map(at))));
 
         assert_eq!(logged, vec!["execution block is off the chain's slot grid"]);
     }
