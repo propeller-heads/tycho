@@ -1389,7 +1389,7 @@ fn test_limits_are_the_edge_of_quotes_on_recorded_states() {
 async fn test_a_montra_pool_decodes_through_the_stream_decoder_on_elysium() {
     use tycho_client::feed::{
         synchronizer::{Snapshot, StateSyncMessage},
-        FeedMessage,
+        FeedMessage, SynchronizerState,
     };
 
     use crate::evm::decoder::TychoStreamDecoder;
@@ -1410,15 +1410,12 @@ async fn test_a_montra_pool_decodes_through_the_stream_decoder_on_elysium() {
             (token1.address.clone(), token1.clone()),
         ]))
         .await;
+    let header = BlockHeader { number: 1, timestamp: swap.pool.timestamp, ..Default::default() };
     let message = FeedMessage {
         state_msgs: HashMap::from([(
             "uniswap_v4_hooks".to_string(),
             StateSyncMessage {
-                header: BlockHeader {
-                    number: 1,
-                    timestamp: swap.pool.timestamp,
-                    ..Default::default()
-                },
+                header: header.clone(),
                 snapshots: Snapshot {
                     states: HashMap::from([(swap.pool.pool_id.to_string(), component(&swap.pool))]),
                     vm_storage: HashMap::new(),
@@ -1427,7 +1424,10 @@ async fn test_a_montra_pool_decodes_through_the_stream_decoder_on_elysium() {
                 removed_components: HashMap::new(),
             },
         )]),
-        sync_states: HashMap::new(),
+        sync_states: HashMap::from([(
+            "uniswap_v4_hooks".to_string(),
+            SynchronizerState::Ready(header),
+        )]),
     };
 
     let update = decoder

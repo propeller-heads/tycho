@@ -399,9 +399,23 @@ where
     /// Decodes a `FeedMessage` into a `BlockUpdate` containing the updated states of protocol
     /// components
     ///
-    /// Fails with [`StreamDecodeError::Fatal`] when `msg.state_msgs` is empty: the update takes its
-    /// block from them.
+    /// The round advances the chain to the header of a synchronizer `msg.sync_states` lists as
+    /// Ready ([`FeedMessage::round_header`]); the update then reports the next block as its
+    /// execution block. A message without a Ready synchronizer is a round that advanced nothing:
+    /// it keeps the previous execution block, or none before the first such round. A message built
+    /// outside a stream lists its extractor as Ready at the message's header.
+    ///
+    /// Fails with [`StreamDecodeError::Fatal`] when `msg.sync_states` is empty, as no stream sends
+    /// such a message, and when no message's header carries a block: the update takes its block
+    /// from them.
     pub async fn decode(&self, msg: &FeedMessage<H>) -> Result<Update, StreamDecodeError> {
+        if msg.sync_states.is_empty() {
+            return Err(StreamDecodeError::Fatal(
+                "the message lists no synchronizer state: list each extractor as Ready at its \
+                 message's header"
+                    .into(),
+            ));
+        }
         // stores all states updated in this tick/msg
         let mut updated_states = HashMap::new();
         let mut new_pairs = HashMap::new();
@@ -1897,6 +1911,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_decode_rejects_a_message_without_synchronizer_states() {
+        let decoder = setup_decoder(true).await;
+        let mut msg = load_test_msg("uniswap_v2_delta");
+        msg.sync_states.clear();
+
+        let error = decoder
+            .decode(&msg)
+            .await
+            .expect_err("a message without synchronizer states");
+
+        assert_eq!(
+            error.to_string(),
+            "the message lists no synchronizer state: list each extractor as Ready at its \
+             message's header"
+        );
+    }
+
+    #[tokio::test]
     async fn test_decode_reports_no_execution_block_before_a_ready_extractor() {
         let decoder = setup_decoder(true).await;
 
@@ -2630,11 +2662,12 @@ mod tests {
             entrypoints: Vec::new(),
         };
 
+        let header = BlockHeader { number: 1, timestamp: 1_000, ..Default::default() };
         FeedMessage {
             state_msgs: HashMap::from([(
                 "uniswap_v4_hooks".to_string(),
                 StateSyncMessage {
-                    header: BlockHeader { number: 1, timestamp: 1_000, ..Default::default() },
+                    header: header.clone(),
                     snapshots: Snapshot {
                         states: HashMap::from([(id.to_string(), snapshot)]),
                         vm_storage: HashMap::new(),
@@ -2643,7 +2676,10 @@ mod tests {
                     removed_components: HashMap::new(),
                 },
             )]),
-            sync_states: HashMap::new(),
+            sync_states: HashMap::from([(
+                "uniswap_v4_hooks".to_string(),
+                SynchronizerState::Ready(header),
+            )]),
         }
     }
 
@@ -2755,7 +2791,10 @@ mod tests {
                     removed_components: HashMap::new(),
                 },
             )]),
-            sync_states: HashMap::new(),
+            sync_states: HashMap::from([(
+                "uniswap_v4_hooks".to_string(),
+                SynchronizerState::Ready(pons_fixture::header()),
+            )]),
         }
     }
 
