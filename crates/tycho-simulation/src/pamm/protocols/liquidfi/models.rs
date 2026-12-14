@@ -120,7 +120,7 @@ impl LiquidfiSupportedChain {
     }
 
     /// The longest a published snapshot may serve without a refresh, and the feed's default.
-    /// Under the same bound as [`Self::max_read_lag`].
+    /// Bounded like the age of the block a poll may read, and for the same reason.
     pub fn max_snapshot_age(self) -> Duration {
         match self {
             LiquidfiSupportedChain::Bsc | LiquidfiSupportedChain::Base => Duration::from_secs(2),

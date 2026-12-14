@@ -183,7 +183,7 @@ What to expect from the venue:
 
 - LiquidFi prices each pair on chain from a price its operator pushes every few seconds, the volume the pair has
   already taken since that push, and the vault's balances. Tycho samples the entry's `quoteExactInput` at several sizes
-  per block and interpolates between them, which never quotes more than the venue pays.
+  once a second and interpolates between them, which never quotes more than the venue pays.
 - Each price is valid until a block the push names. A swap that lands after it reverts, as does one past the pair's
   capacity for the current push or past what the vault holds of the output token. The venue never fills part of a swap
   and keeps the rest of the input. Size each LiquidFi swap within the input limit its `protocol_state` reports in

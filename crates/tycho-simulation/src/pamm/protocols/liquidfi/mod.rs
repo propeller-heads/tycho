@@ -1,7 +1,8 @@
 //! PancakeSwap LiquidFi on BSC and Base: per-pair prices pushed on chain by an operator, filled
 //! from one shared vault.
 //!
-//! The feed reads the venue over JSON-RPC in two Multicall3 batches per poll. The first, at the
+//! The feed reads the venue over JSON-RPC in two Multicall3 batches per poll (three on the first
+//! poll and after the venue changes, when the first is made again). The first, at the
 //! latest block, reads the entry's pairs and the pricing contract and vault it delegates to, and
 //! for every pair its capacity per price push, the input it took since the last push, the vault's
 //! balance of both tokens and a small quote each way. From these it bounds each direction: the

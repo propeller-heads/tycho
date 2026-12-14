@@ -58,7 +58,8 @@ impl LiquidfiFeedBuilder {
 
     /// The feed tuning a new builder runs on for `chain`: a poll every second, given two seconds
     /// to answer, and books withdrawn once they go [`LiquidfiSupportedChain::max_snapshot_age`]
-    /// without a refresh. Each poll is two `eth_call`s, one after the other. The operator pushes
+    /// without a refresh. Each poll is two `eth_call`s, one after the other (three on the first
+    /// poll and after the venue changes, which it reads again). The operator pushes
     /// a new price every few seconds and every swap moves the curve, so the cadence is as fast
     /// as two calls allow and the withdrawal age is the chain's bound, also the most
     /// [`Self::build`] accepts.

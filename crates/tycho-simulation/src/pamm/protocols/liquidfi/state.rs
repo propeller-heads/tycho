@@ -329,7 +329,6 @@ mod tests {
         assert_eq!(result.gas, BigUint::from(BSC_GAS));
     }
 
-    /// Between two samples the output is interpolated: 1.5 WBNB buys 600 + 297.5 USDT.
     /// A direction sampled with a voucher charges the swap the voucher's check too.
     #[test]
     fn a_vouchered_direction_charges_the_vouchers_gas() {
@@ -342,6 +341,7 @@ mod tests {
         assert_eq!(buy.gas, BigUint::from(BSC_GAS));
     }
 
+    /// Between two samples the output is interpolated: 1.5 WBNB buys 600 + 297.5 USDT.
     #[test]
     fn a_swap_between_samples_is_interpolated() {
         let result = sell_wbnb(&usdt_wbnb_state(), 3 * ONE / 2).unwrap();

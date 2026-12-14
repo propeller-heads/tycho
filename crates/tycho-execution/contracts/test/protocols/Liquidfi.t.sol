@@ -333,7 +333,9 @@ abstract contract LiquidfiForkTest is TychoRouterTestSetup, LiquidfiDeployment {
         0x0451b8C0079d4e515442dAEa146345Ae1C81CE4e;
     /// @dev A voucher signer these tests register in place of PancakeSwap's.
     uint256 internal constant SIGNER_PK = uint256(keccak256("liquidfi signer"));
-    /// @dev A discount of 1 bp, in the venue's unit (2000 per bp).
+    /// @dev A discount of 1 bp in the venue's unit. The unit is 2000 per bp,
+    /// not the 1000 `discountMillibps` suggests: PancakeSwap's voucher
+    /// documentation defines it so, and the live Base grant of 100 is 0.05 bp.
     uint256 internal constant ONE_BP = 2000;
 
     /// @dev The router the swaps go through.
@@ -516,7 +518,8 @@ abstract contract LiquidfiForkTest is TychoRouterTestSetup, LiquidfiDeployment {
         uint256 both = _quote(tokenIn, tokenOut, 2 * amount);
         assertEq(_voucherSwap(tokenIn, tokenOut, amount, ""), first);
         uint256 second = _voucherSwap(tokenIn, tokenOut, amount, "");
-        assertApproxEqAbs(second, both - first, 1);
+        assertLe(second, both - first);
+        assertGe(second + 1, both - first);
     }
 
     function _assertSwapReverts(

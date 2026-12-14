@@ -668,7 +668,7 @@ fn sample_inputs(pair: &PairRead, direction: SwapDirection) -> Vec<U256> {
     }
     for step in 1..=SAMPLES_PER_DIRECTION {
         // `bound` is at most a vault balance times a thousandth of a token, far below the
-        // 2^251 at which this product would overflow.
+        // 2^252 at which this product, with `step` at most 16, would overflow.
         inputs.push(bound * U256::from(step) / U256::from(SAMPLES_PER_DIRECTION));
     }
     inputs.retain(|input| !input.is_zero() && *input <= bound);

@@ -42,8 +42,9 @@ pub(super) const PRICING: Address = address!("19f45175e813338fc79e972601a0cec718
 pub(super) const VAULT: Address = address!("8d6fcf96253cd9c828b7c5d37ebcc1e1f0d7aa5e");
 /// The TychoRouter on BSC, the caller the tests' vouchers are issued to.
 pub(super) const ROUTER: Address = address!("ee7ece626064bda1c6afdb8a281afe44eabd3242");
-/// A discount of 1 bp in the venue's unit (2000 per bp), which the fake venue takes off its spread
-/// as 100 ppm.
+/// A discount of 1 bp in the venue's unit, which the fake venue takes off its spread as 100 ppm.
+/// The unit is 2000 per bp, not the 1000 `discountMillibps` suggests: PancakeSwap's voucher
+/// documentation defines it so, and the live Base grant of 100 is 0.05 bp.
 pub(super) const ONE_BP: u64 = 2_000;
 
 /// A reusable voucher's `pricingData` for `caller` selling `from` for `to`, with a placeholder

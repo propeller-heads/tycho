@@ -4909,8 +4909,6 @@ fn test_sequential_encoding_strategy_elfomofi_fallback() {
     );
 }
 
-/// Writes the calldata of `swaps`, encoded as one route on Base for Bob, under `name`. The route
-/// sells `amount` of the first swap's input for the last swap's output, with a minimum of 1.
 /// Writes the router call that sells `amount` of the first swap's input along `swaps` on
 /// `chain`, for BOB, with a minimum of one unit.
 fn write_route(name: &str, chain: Chain, amount: u128, swaps: Vec<Swap>) {
