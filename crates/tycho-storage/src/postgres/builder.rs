@@ -250,6 +250,7 @@ mod test_serial_db {
                 .expect("gateway should build");
 
             assert_eq!(plan_cache_mode(direct_gw.pool()).await, "force_custom_plan");
+            assert_eq!(direct_gw.pool_label(), DIRECT_POOL);
         })
         .await;
     }

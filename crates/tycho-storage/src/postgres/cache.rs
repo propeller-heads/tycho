@@ -888,6 +888,11 @@ impl CachedGateway {
         &self.pool
     }
 
+    #[cfg(test)]
+    pub(crate) fn pool_label(&self) -> &'static str {
+        self.pool_label
+    }
+
     #[expect(unused_variables, reason = "the old gateway that served this method is off")]
     pub async fn get_delta(
         &self,
