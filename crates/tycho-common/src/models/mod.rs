@@ -184,6 +184,10 @@ impl FromStr for Chain {
     /// Resolves a chain name. Built-in chains parse directly; any other name is accepted only if it
     /// is registered in the global chain config registry, otherwise
     /// [`ChainConfigError::UnknownChain`] is returned so typos never silently become custom chains.
+    ///
+    /// Resolving a non-built-in name reads `chain_registry()`, which fixes the registry for the
+    /// rest of the process. Install a registry with `init_chain_registry` before parsing any chain
+    /// name.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         if let Some(chain) = Self::builtin_from_str(s) {
             return Ok(chain);

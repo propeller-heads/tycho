@@ -411,6 +411,10 @@ where
     /// tycho-client's `BlockSynchronizer` never sends: it starts only with at least one
     /// synchronizer and lists every one in each round, ended ones included. Fails too when no
     /// message's header carries a block: the update takes its block from them.
+    ///
+    /// A snapshot decodes only through the decoder registered for its protocol system. A snapshot
+    /// of a protocol with none registered fails with [`StreamDecodeError::Fatal`], or is dropped
+    /// with a warning under `skip_state_decode_failures`.
     pub async fn decode(&self, msg: &FeedMessage<H>) -> Result<Update, StreamDecodeError> {
         if msg.sync_states.is_empty() {
             return Err(StreamDecodeError::Fatal(
@@ -2929,5 +2933,146 @@ mod tests {
         assert!(!decoder.admits("x", &component_with_id("b")));
         assert!(decoder.admits("x", &component_with_id("c")));
         assert!(decoder.admits("y", &component_with_id("a")));
+    }
+
+    fn header_at(number: u64, timestamp: u64, partial: Option<u32>) -> BlockHeader {
+        BlockHeader { number, timestamp, partial_block_index: partial, ..Default::default() }
+    }
+
+    /// A message with one empty state message per entry, each at its own header and sync state.
+    fn round_msg(entries: &[(&str, BlockHeader, SynchronizerState)]) -> FeedMessage<BlockHeader> {
+        use tycho_client::feed::synchronizer::{Snapshot, StateSyncMessage};
+
+        FeedMessage {
+            state_msgs: entries
+                .iter()
+                .map(|(name, header, _)| {
+                    (
+                        name.to_string(),
+                        StateSyncMessage {
+                            header: header.clone(),
+                            snapshots: Snapshot {
+                                states: HashMap::new(),
+                                vm_storage: HashMap::new(),
+                            },
+                            deltas: None,
+                            removed_components: HashMap::new(),
+                        },
+                    )
+                })
+                .collect(),
+            sync_states: entries
+                .iter()
+                .map(|(name, _, state)| (name.to_string(), state.clone()))
+                .collect(),
+        }
+    }
+
+    /// Decodes a fresh `round_msg(entries)` 20 times and returns the block of each update. Each
+    /// message has its own `HashMap` seed, so the iteration order of its streams varies.
+    async fn decoded_blocks(entries: &[(&str, BlockHeader, SynchronizerState)]) -> HashSet<u64> {
+        let decoder = TychoStreamDecoder::<BlockHeader>::new(Chain::Ethereum);
+        let mut blocks = HashSet::new();
+        for _ in 0..20 {
+            let update = decoder
+                .decode(&round_msg(entries))
+                .await
+                .expect("decode failed");
+            blocks.insert(update.block_number);
+        }
+        blocks
+    }
+
+    /// A stream far behind the tip, such as one replaying an extractor that is still syncing,
+    /// must not set the block of the update.
+    #[tokio::test]
+    async fn test_decode_with_stream_behind_tip() {
+        let tip = header_at(2_000, 24_000, None);
+        let behind = header_at(1_000, 12_000, None);
+
+        let blocks = decoded_blocks(&[
+            ("uniswap_v2", tip.clone(), SynchronizerState::Ready(tip)),
+            ("ekubo_v3", behind.clone(), SynchronizerState::Stale(behind)),
+        ])
+        .await;
+
+        assert_eq!(blocks, HashSet::from([2_000]));
+    }
+
+    /// After a revert, a Ready stream's header names the block the chain went back to. A stream
+    /// that has not seen the revert yet can hold a higher block, which must not win.
+    #[tokio::test]
+    async fn test_decode_revert_with_delayed_stream_above_it() {
+        let revert = BlockHeader { revert: true, ..header_at(98, 1_176, None) };
+        let delayed = header_at(99, 1_188, None);
+
+        let blocks = decoded_blocks(&[
+            ("uniswap_v2", revert.clone(), SynchronizerState::Ready(revert)),
+            ("ekubo_v3", delayed.clone(), SynchronizerState::Delayed(delayed)),
+        ])
+        .await;
+
+        assert_eq!(blocks, HashSet::from([98]));
+    }
+
+    /// With no Ready stream, the update takes the newest header in the message.
+    #[tokio::test]
+    async fn test_decode_without_ready_stream() {
+        let newer = header_at(2_000, 24_000, None);
+        let older = header_at(1_000, 12_000, None);
+
+        let blocks = decoded_blocks(&[
+            ("uniswap_v2", newer.clone(), SynchronizerState::Delayed(newer)),
+            ("ekubo_v3", older.clone(), SynchronizerState::Stale(older)),
+        ])
+        .await;
+
+        assert_eq!(blocks, HashSet::from([2_000]));
+    }
+
+    /// Ready streams on partials of the same block: the highest partial index sets the block.
+    #[test]
+    fn test_round_header_ready_partials() {
+        let lower = header_at(101, 1_212, Some(1));
+        let higher = BlockHeader { hash: Bytes::from([1u8; 32]), ..header_at(101, 1_212, Some(2)) };
+
+        // Each message has its own `HashMap` seed, so the iteration order of its streams varies.
+        for _ in 0..20 {
+            let msg = round_msg(&[
+                ("uniswap_v2", lower.clone(), SynchronizerState::Ready(lower.clone())),
+                ("ekubo_v3", higher.clone(), SynchronizerState::Ready(higher.clone())),
+            ]);
+            assert_eq!(msg.round_header(), Some(&higher));
+        }
+    }
+
+    /// A Ready stream's revert wins over another Ready stream's new block.
+    #[tokio::test]
+    async fn test_decode_ready_revert_and_new_block() {
+        let revert = BlockHeader { revert: true, ..header_at(98, 1_176, None) };
+        let next = header_at(101, 1_212, None);
+
+        let blocks = decoded_blocks(&[
+            ("uniswap_v2", revert.clone(), SynchronizerState::Ready(revert)),
+            ("ekubo_v3", next.clone(), SynchronizerState::Ready(next)),
+        ])
+        .await;
+
+        assert_eq!(blocks, HashSet::from([98]));
+    }
+
+    /// Ready streams reverting to different blocks: the deepest revert sets the block.
+    #[tokio::test]
+    async fn test_decode_ready_reverts_of_different_depths() {
+        let deep = BlockHeader { revert: true, ..header_at(97, 1_164, None) };
+        let shallow = BlockHeader { revert: true, ..header_at(99, 1_188, None) };
+
+        let blocks = decoded_blocks(&[
+            ("uniswap_v2", shallow.clone(), SynchronizerState::Ready(shallow)),
+            ("ekubo_v3", deep.clone(), SynchronizerState::Ready(deep)),
+        ])
+        .await;
+
+        assert_eq!(blocks, HashSet::from([97]));
     }
 }

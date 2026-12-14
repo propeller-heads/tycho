@@ -1,0 +1,115 @@
+specVersion: v0.1.0
+package:
+  name: tycho_router_trades
+  version: v0.7.0
+  url: https://github.com/propeller-heads/tycho/tree/main/crates/tycho-execution/substreams
+
+imports:
+  database_change: https://github.com/streamingfast/substreams-sink-database-changes/releases/download/v4.0.0/substreams-sink-database-changes-v4.0.0.spkg
+
+protobuf:
+  files:
+    - tycho/router/v1/trades.proto
+  importPaths:
+    - ../proto
+
+binaries:
+  default:
+    type: wasm/rust-v1
+    file: ../../target/wasm32-unknown-unknown/release/tycho_router_trades.wasm
+
+modules:
+  - name: index_router_activity
+    kind: blockIndex
+    initialBlock: 3364977
+    inputs:
+      - source: sf.ethereum.type.v2.Block
+    output:
+      type: proto:sf.substreams.index.v1.Keys
+
+  - name: map_fee_config_events
+    kind: map
+    initialBlock: 3364977
+    blockFilter:
+      module: index_router_activity
+      query:
+        string: "fee_cfg"
+    inputs:
+      - params: string
+      - source: sf.ethereum.type.v2.Block
+    output:
+      type: proto:tycho.router.v1.FeeConfigEvents
+
+  - name: store_fee_config
+    kind: store
+    initialBlock: 3364977
+    updatePolicy: set
+    valueType: string
+    inputs:
+      - map: map_fee_config_events
+
+  - name: map_trades
+    kind: map
+    initialBlock: 3364977
+    blockFilter:
+      module: index_router_activity
+      query:
+        string: "addr:0xf7d2ec960cb9714c97897db395ff7f0a11de1060 || addr:0x643577f3b0cb8ce1b1b73c6e872b907acacd2662"
+    inputs:
+      - params: string
+      - source: sf.ethereum.type.v2.Block
+      - store: store_fee_config
+    output:
+      type: proto:tycho.router.v1.Trades
+
+  - name: map_vault_transfers
+    kind: map
+    initialBlock: 3364977
+    blockFilter:
+      module: index_router_activity
+      query:
+        string: "addr:0xf7d2ec960cb9714c97897db395ff7f0a11de1060 || addr:0x643577f3b0cb8ce1b1b73c6e872b907acacd2662"
+    inputs:
+      - params: string
+      - source: sf.ethereum.type.v2.Block
+    output:
+      type: proto:tycho.router.v1.VaultTransfers
+
+  - name: map_subsidy_events
+    kind: map
+    initialBlock: 3364977
+    blockFilter:
+      module: index_router_activity
+      query:
+        string: "subsidy"
+    inputs:
+      - params: string
+      - source: sf.ethereum.type.v2.Block
+    output:
+      type: proto:tycho.router.v1.SubsidyEvents
+
+  - name: db_out
+    kind: map
+    initialBlock: 3364977
+    inputs:
+      - map: map_trades
+      - map: map_fee_config_events
+      - map: map_vault_transfers
+      - map: map_subsidy_events
+    output:
+      type: proto:sf.substreams.sink.database.v1.DatabaseChanges
+
+network: elysium
+
+params:
+  map_fee_config_events: chain=elysium&routers=0xf7d2ec960cb9714c97897db395ff7f0a11de1060:v3_1,0x643577f3b0cb8ce1b1b73c6e872b907acacd2662:v3_1&fee_calculators=0xf7d2ec960cb9714c97897db395ff7f0a11de1060:0x4609ed897e905f95c15159cb9cbc1a08486f5fcf,0x643577f3b0cb8ce1b1b73c6e872b907acacd2662:0x3c37fdef87c79ccf177e8db9a5123b87581ef06e
+  map_trades: chain=elysium&routers=0xf7d2ec960cb9714c97897db395ff7f0a11de1060:v3_1,0x643577f3b0cb8ce1b1b73c6e872b907acacd2662:v3_1&fee_calculators=0xf7d2ec960cb9714c97897db395ff7f0a11de1060:0x4609ed897e905f95c15159cb9cbc1a08486f5fcf,0x643577f3b0cb8ce1b1b73c6e872b907acacd2662:0x3c37fdef87c79ccf177e8db9a5123b87581ef06e
+  map_vault_transfers: chain=elysium&routers=0xf7d2ec960cb9714c97897db395ff7f0a11de1060:v3_1,0x643577f3b0cb8ce1b1b73c6e872b907acacd2662:v3_1&fee_calculators=0xf7d2ec960cb9714c97897db395ff7f0a11de1060:0x4609ed897e905f95c15159cb9cbc1a08486f5fcf,0x643577f3b0cb8ce1b1b73c6e872b907acacd2662:0x3c37fdef87c79ccf177e8db9a5123b87581ef06e
+  map_subsidy_events: chain=elysium&routers=0xf7d2ec960cb9714c97897db395ff7f0a11de1060:v3_1,0x643577f3b0cb8ce1b1b73c6e872b907acacd2662:v3_1&fee_calculators=0xf7d2ec960cb9714c97897db395ff7f0a11de1060:0x4609ed897e905f95c15159cb9cbc1a08486f5fcf,0x643577f3b0cb8ce1b1b73c6e872b907acacd2662:0x3c37fdef87c79ccf177e8db9a5123b87581ef06e
+
+sink:
+  module: db_out
+  type: sf.substreams.sink.sql.v1.Service
+  config:
+    schema: "../../schema.sql"
+    engine: postgres

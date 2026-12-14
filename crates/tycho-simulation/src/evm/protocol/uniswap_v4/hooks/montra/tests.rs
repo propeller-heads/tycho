@@ -55,8 +55,8 @@ use crate::{
                     test_fixtures::BareSnapshot, HookCreationParams,
                 },
                 models::{
-                    AfterSwapParameters, BalanceDelta, BeforeSwapParameters, StateContext,
-                    SwapOutcome, SwapParams,
+                    AfterSwapParameters, BalanceDelta, BeforeSwapParameters, PoolAfterSwap,
+                    StateContext, SwapOutcome, SwapParams,
                 },
             },
             state::{UniswapV4Fees, UniswapV4State},
@@ -393,6 +393,7 @@ fn test_after_swap_takes_a_sells_fee_from_the_output() {
             I128::try_from(-6_662_372_754_642_133_047_879_487_i128).expect("fits"),
         ),
         hook_data: Bytes::new(),
+        pool_after_swap: PoolAfterSwap::default(),
     };
 
     let out = handler(terms, 1_000)
@@ -414,6 +415,7 @@ fn test_after_swap_takes_nothing_from_a_buys_output() {
             I128::try_from(5_000_000_i128).expect("fits"),
         ),
         hook_data: Bytes::new(),
+        pool_after_swap: PoolAfterSwap::default(),
     };
     let out = handler(PLAIN, 1_000)
         .after_swap(params, None, None)
@@ -446,6 +448,7 @@ fn test_after_swap_refuses_an_output_of_zero(
             BalanceDelta::new(output, input)
         },
         hook_data: Bytes::new(),
+        pool_after_swap: PoolAfterSwap::default(),
     };
 
     let result = handler(PLAIN, 1_000).after_swap(params, None, None);

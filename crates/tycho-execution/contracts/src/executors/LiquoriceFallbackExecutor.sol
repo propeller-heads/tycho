@@ -10,6 +10,8 @@ import {LiquoriceFallbackRouter} from "../fallback/LiquoriceFallbackRouter.sol";
 
 /// @title LiquoriceFallbackExecutor
 /// @notice Runs one swap through `LiquoriceFallbackRouter`.
+/// @dev Data: tokenIn (20) | tokenOut (20) | settlement calldata length (4) |
+/// settlement calldata | fallback.
 contract LiquoriceFallbackExecutor is FallbackExecutor {
     uint256 private constant _SETTLEMENT_CALLDATA_START = 44;
 

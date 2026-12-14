@@ -20,6 +20,16 @@ error TychoSubsidizingExecutor__UnapprovedInnerExecutor(address executor);
  * @dev Swap data:
  *      [boundTo: 20][amount: 32][minAmountIn: 32][nonce: 32][deadline: 6]
  *      [signature: 65][innerExecutor: 20][innerData: ...]
+ *
+ *      The Dispatcher counts the subsidy as hop output, so fees, slippage
+ *      capture, `minAmountOut` and later hops treat it like any other output.
+ *      A quote's `expectedAmountOut` must include the subsidy, or positive
+ *      slippage capture takes it.
+ *
+ *      The payer holds the budget, the signer and the nonces. This executor
+ *      runs by delegatecall in the router, so it writes no storage, and a
+ *      payment from tokens the router already holds would not raise the
+ *      balance the Dispatcher measures.
  */
 contract TychoSubsidizingExecutor is IExecutor {
     // One directive per slot type: Slither 0.11.6 can fail to analyse a
@@ -50,6 +60,8 @@ contract TychoSubsidizingExecutor is IExecutor {
         (,,, address tokenOut, bool outputToRouter) =
             inner.getTransferData(innerData);
 
+        // The router's fallback sends pool callbacks to the executor in this
+        // slot, so callbacks during the inner swap reach the inner executor.
         CURRENTLY_SWAPPING_EXECUTOR_SLOT.tstore(address(inner));
 
         // The router approved the inner executor, and the Dispatcher sets
@@ -106,7 +118,8 @@ contract TychoSubsidizingExecutor is IExecutor {
 
     /// @dev Asks the payer to pay the subsidy encoded in `data` to `receiver`.
     ///      A payer revert emits SubsidyPayerReverted instead of reverting the
-    ///      swap; the payer emits SubsidyPaid and SubsidySkipped.
+    ///      swap; the payer emits SubsidyPaid and SubsidySkipped. Return data
+    ///      that does not decode as a bool reverts the swap.
     function _addSubsidy(
         bytes calldata data,
         address token,

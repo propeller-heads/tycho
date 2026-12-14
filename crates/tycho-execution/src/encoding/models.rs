@@ -240,6 +240,13 @@ impl Solution {
         self.origin = Some(origin);
         self
     }
+
+    /// Sets the smallest output the swap may return. `TychoRouter` rejects zero or a value above
+    /// `expected_amount_out`; encoding does not check either.
+    pub fn with_min_amount_out(mut self, min_amount_out: BigUint) -> Self {
+        self.min_amount_out = min_amount_out;
+        self
+    }
 }
 
 #[cfg(feature = "evm")]
@@ -251,9 +258,10 @@ impl Solution {
     /// Pays a signed subsidy on top of the swap output, through the subsidizing executor.
     ///
     /// - `expected_amount_out` must include the subsidy, or positive slippage capture takes it.
-    /// - `min_amount_out` must exclude it, so the swap fills when the payer skips the subsidy.
-    ///   Encoding does not check this: on a swap group before the last the subsidy is in another
-    ///   token, which the later swaps convert.
+    /// - `min_amount_out` may include it or not. Excluding it, the swap fills when the payer skips
+    ///   the subsidy. Including it, a skipped subsidy leaves the swap its slippage less the subsidy
+    ///   before it reverts. Encoding does not check either: on a swap group before the last the
+    ///   subsidy is in another token, which the later swaps convert.
     /// - Router and client fees apply to the subsidy.
     /// - Until [`EncodedSolution::write_subsidy_signature`], the swaps fill without the subsidy.
     /// - A cyclical solution (`token_in == token_out`) encodes without the subsidy, and its
@@ -302,8 +310,8 @@ pub struct Swap {
     /// Optional protocol state used to perform the swap.
     #[serde(skip)]
     protocol_state: Option<Arc<dyn ProtocolSim>>,
-    /// Optional estimated amount in for this Swap. This is necessary for RFQ protocols. This value
-    /// is used to request the quote
+    /// Optional estimated amount in for this Swap. RFQ protocols need it to request the quote, and
+    /// ElFomoFi to price the swap's floor.
     estimated_amount_in: Option<BigUint>,
     /// Estimated gas usage for this swap by simulation
     estimated_gas: BigUint,
@@ -725,5 +733,26 @@ mod tests {
         assert_eq!(swap.component().id, "i-am-an-id");
         assert_eq!(swap.split(), 0.5);
         assert_eq!(swap.user_data(), &Some(user_data));
+    }
+
+    #[test]
+    fn test_solution_with_min_amount_out() {
+        let origin = Bytes::from("0xcc");
+        let solution = Solution::new(
+            Bytes::from("0xaa"),
+            Bytes::from("0xbb"),
+            Bytes::from("0x12"),
+            Bytes::from("0x34"),
+            BigUint::from(1_000u64),
+            BigUint::from(1_000u64),
+            BigUint::from(990u64),
+            vec![],
+        )
+        .with_origin(origin.clone())
+        .with_min_amount_out(BigUint::from(995u64));
+
+        assert_eq!(solution.min_amount_out(), &BigUint::from(995u64));
+        assert_eq!(solution.expected_amount_out(), &BigUint::from(1_000u64));
+        assert_eq!(solution.origin(), Some(&origin));
     }
 }

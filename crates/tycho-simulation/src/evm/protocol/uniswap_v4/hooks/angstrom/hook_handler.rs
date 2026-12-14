@@ -205,7 +205,7 @@ mod tests {
 
     use super::*;
     use crate::evm::protocol::uniswap_v4::{
-        hooks::models::{BalanceDelta, StateContext},
+        hooks::models::{BalanceDelta, PoolAfterSwap, StateContext},
         state::UniswapV4Fees,
     };
 
@@ -317,6 +317,7 @@ mod tests {
                 I128::try_from(128499868287523768i128).unwrap(),
             ),
             hook_data: Bytes::new(),
+            pool_after_swap: PoolAfterSwap::default(),
         };
 
         let result = handler

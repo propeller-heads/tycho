@@ -404,13 +404,19 @@ impl Stream for SubstreamsStream {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::substreams::mock::{start_scripted_mock_substreams, MockResponse};
+    use crate::substreams::{
+        mock::{start_scripted_mock_substreams, MockResponse},
+        SubstreamsAuth,
+    };
 
     async fn stream_against(script: Vec<MockResponse>) -> (SubstreamsStream, MockRequests) {
         let (captured, addr) = start_scripted_mock_substreams(script).await;
-        let endpoint = SubstreamsEndpoint::new(format!("http://{addr}"), Some("token".to_string()))
-            .await
-            .expect("endpoint");
+        let endpoint = SubstreamsEndpoint::new(
+            format!("http://{addr}"),
+            &SubstreamsAuth::Jwt("token".to_string()),
+        )
+        .await
+        .expect("endpoint");
         let stream = SubstreamsStream::new(
             Arc::new(endpoint),
             None,
