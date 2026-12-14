@@ -21,6 +21,8 @@ use tycho_simulation::{
             biconomy::BiconomyState,
             cowamm::state::CowAMMState,
             curve::CurveState,
+            dodo_amm_v2::state::DodoAmmV2State,
+            dollarstore::state::DollarStoreState,
             ekubo::state::EkuboState,
             ekubo_v3::state::EkuboV3State,
             erc4626::state::ERC4626State,
@@ -294,6 +296,7 @@ impl ProtocolStreamProcessor {
                 "vm:balancer_v3".to_string(),
                 "aero_cl".to_string(),
                 "aero_basic".to_string(),
+                "dodo_amm_v2".to_string(),
             ],
             Chain::Base => vec![
                 "uniswap_v2".to_string(),
@@ -309,6 +312,7 @@ impl ProtocolStreamProcessor {
                 "aero_basic".to_string(),
                 "biconomy".to_string(),
                 "pancakeswap_infinity_bin".to_string(),
+                "dodo_amm_v2".to_string(),
             ],
             Chain::Bsc => vec![
                 "uniswap_v2".to_string(),
@@ -321,6 +325,7 @@ impl ProtocolStreamProcessor {
                 "pancakeswap_infinity_cl_hooks".to_string(),
                 "lunarbase".to_string(),
                 "pancakeswap_infinity_bin".to_string(),
+                "dodo_amm_v2".to_string(),
             ],
             Chain::Unichain => {
                 vec![
@@ -339,6 +344,7 @@ impl ProtocolStreamProcessor {
                     "uniswap_v4".to_string(),
                     "quickswap_v2".to_string(),
                     "ramses_v3".to_string(),
+                    "dodo_amm_v2".to_string(),
                 ]
             }
             Chain::Robinhood => {
@@ -367,6 +373,7 @@ impl ProtocolStreamProcessor {
                     "pancakeswap_v3".to_string(),
                     "aero_cl".to_string(),
                     "aero_basic".to_string(),
+                    "dodo_amm_v2".to_string(),
                 ]
             }
             Chain::Starknet | Chain::ZkSync | Chain::Plasma | Chain::Arc | Chain::Custom(_) | _ => {
@@ -388,6 +395,9 @@ impl ProtocolStreamProcessor {
             "sushiswap_v2" => {
                 stream =
                     stream.exchange::<UniswapV2State>("sushiswap_v2", tvl_filter.clone(), None);
+            }
+            "dodo_amm_v2" => {
+                stream = stream.exchange::<DodoAmmV2State>("dodo_amm_v2", tvl_filter.clone(), None);
             }
             "pancakeswap_v2" => {
                 stream = stream.exchange::<PancakeswapV2State>(
@@ -538,6 +548,10 @@ impl ProtocolStreamProcessor {
                     tvl_filter.clone(),
                     None,
                 );
+            }
+            "dollarstore" => {
+                stream =
+                    stream.exchange::<DollarStoreState>("dollarstore", tvl_filter.clone(), None);
             }
             "lunarbase" => {
                 stream = stream.exchange::<LunarBaseState>("lunarbase", tvl_filter.clone(), None);

@@ -24,16 +24,16 @@ const {deployCreate2} = require("./utils");
 // ElFomoFi's router, from the chain's `pamm:elfomofi` entry; it calls it with the
 // partner id ElFomoFi assigned to Tycho, which covers any Tycho contract as the caller.
 //
-// Then deploy the matching executor with deploy-executors.js: add an entry with
-// the printed router address to executor_deployments.json (`fallback` for
+// Then deploy the matching executor with deploy-executors.js: add an entry with the
+// printed router address to executor_deployments.json (`fallback` for
 // PropAMMFallbackExecutor, `fallback:rfq:metric` for MetricFallbackExecutor,
 // `fallback:rfq:bebop` for BebopFallbackExecutor, `fallback:rfq:hashflow` for
 // HashflowFallbackExecutor, `fallback:rfq:native` for NativeFallbackExecutor,
 // `fallback:rfq:liquorice` for LiquoriceFallbackExecutor, `fallback:pamm:baibai` for
-// BaibaiFallbackExecutor, `fallback:pamm:elfomofi` for ElfomofiFallbackExecutor), and
-// the same key to the chain's list in deploy-executors.js. A Bebop, Hashflow, Native or
-// Liquorice router also needs its address as `fallback_router` under its protocol in
-// protocol_specific_addresses.json; Native also needs `router_v6` there.
+// BaibaiFallbackExecutor, `fallback:pamm:elfomofi` for ElfomofiFallbackExecutor). A
+// Bebop, Hashflow, Native or Liquorice router also needs its address as
+// `fallback_router` under its protocol in protocol_specific_addresses.json; Native
+// also needs `router_v6` there.
 const executorDeployments = require("../../config/executor_deployments.json");
 
 const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";

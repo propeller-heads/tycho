@@ -16,6 +16,7 @@ use tycho_execution::encoding::{
     evm::{
         encoder_builders::TychoRouterEncoderBuilder,
         swap_encoder::swap_encoder_registry::SwapEncoderRegistry, utils::write_calldata_to_file,
+        SUBSIDY_KEY,
     },
     models::{default_token, EncodedSolution, Solution, SubsidyTerms, Swap, UserTransferType},
     tycho_encoder::TychoEncoder,
@@ -27,7 +28,6 @@ use crate::common::{
 };
 
 // Must match the constants in contracts/test/protocols/TychoSubsidizingEncoder.t.sol.
-const SUBSIDIZING_EXECUTOR: &str = "0xE06C68f4c151619a8F32d475e91349B3D820343a";
 const SUBSIDY_PAYER: &str = "0xB45394E79c96A1eF3DF90ebc93B31E87aeB1AAdA";
 const SUBSIDY_SIGNER_PK: &str =
     "0xd05309bfe92ede9638264d4537fba0c605f619ff6923f5118f44c035b708163a";
@@ -40,13 +40,12 @@ const ETH_SUBSIDY: u128 = 2_000_000_000_000_000;
 
 fn subsidy_encoder() -> Box<dyn TychoEncoder> {
     let executors = fs::read_to_string("config/test_executor_addresses.json").unwrap();
+    let pins: HashMap<Chain, HashMap<String, Bytes>> = serde_json::from_str(&executors).unwrap();
+    let subsidizing_executor = pins[&Chain::Ethereum][SUBSIDY_KEY].clone();
     let registry = SwapEncoderRegistry::new(Chain::Ethereum)
         .add_default_encoders(Some(executors))
         .unwrap()
-        .register_subsidy_contracts(
-            Bytes::from_str(SUBSIDIZING_EXECUTOR).unwrap(),
-            Bytes::from_str(SUBSIDY_PAYER).unwrap(),
-        );
+        .register_subsidy_contracts(subsidizing_executor, Bytes::from_str(SUBSIDY_PAYER).unwrap());
     TychoRouterEncoderBuilder::new()
         .chain(Chain::Ethereum)
         .swap_encoder_registry(registry)

@@ -4,8 +4,18 @@ pragma solidity ^0.8.26;
 import "../TychoRouterTestSetup.sol";
 import "@src/executors/NativeExecutor.sol";
 import {TransferManager} from "@src/TransferManager.sol";
-import {Constants} from "../Constants.sol";
+import {
+    ALICE,
+    Constants,
+    ETH_ADDR,
+    USDC_ADDR,
+    WETH_ADDR
+} from "../Constants.sol";
 import "forge-std/Test.sol";
+import {
+    NATIVE_ROUTER_V6_ETHEREUM,
+    NativeDeployment
+} from "../deployments/Native.sol";
 
 // Mocks
 
@@ -356,11 +366,11 @@ contract NativeExecutorForkTest is Test, Constants {
     uint256 private constant SIGNED_MINIMUM_OUTPUT = 402_408_818_842_972;
     uint256 private constant QUOTE_TIMESTAMP = 1_788_841_206;
 
-    NativeExecutor nativeExecutor;
+    NativeExecutor _nativeExecutor;
 
     function setUp() public {
         vm.createSelectFork(vm.rpcUrl("mainnet"), FORK_BLOCK);
-        nativeExecutor = new NativeExecutor(NATIVE_ROUTER_V6_ETHEREUM);
+        _nativeExecutor = new NativeExecutor(NATIVE_ROUTER_V6_ETHEREUM);
     }
 
     function _recordedQuotePayload()
@@ -399,8 +409,8 @@ contract NativeExecutorForkTest is Test, Constants {
     }
 
     function _fundAndApprove(uint256 amountIn) private {
-        deal(USDC_ADDR, address(nativeExecutor), amountIn);
-        vm.prank(address(nativeExecutor));
+        deal(USDC_ADDR, address(_nativeExecutor), amountIn);
+        vm.prank(address(_nativeExecutor));
         IERC20(USDC_ADDR).approve(NATIVE_ROUTER_V6_ETHEREUM, amountIn);
     }
 
@@ -425,10 +435,10 @@ contract NativeExecutorForkTest is Test, Constants {
         _fundAndApprove(actualAmountIn);
         vm.warp(QUOTE_TIMESTAMP);
 
-        nativeExecutor.swap(actualAmountIn, _recordedQuoteData(payload), ALICE);
+        _nativeExecutor.swap(actualAmountIn, _recordedQuoteData(payload), ALICE);
 
         amountOut = WETH.balanceOf(ALICE) - balanceBefore;
-        assertEq(IERC20(USDC_ADDR).balanceOf(address(nativeExecutor)), 0);
+        assertEq(IERC20(USDC_ADDR).balanceOf(address(_nativeExecutor)), 0);
     }
 
     function _scaledMinimumOutput(uint256 actualAmountIn)
@@ -464,17 +474,21 @@ contract NativeExecutorForkTest is Test, Constants {
         vm.warp(QUOTE_TIMESTAMP);
 
         vm.expectRevert(bytes4(keccak256("AmountDeviationExceeds()")));
-        nativeExecutor.swap(
+        _nativeExecutor.swap(
             actualAmountIn, _recordedQuoteData(_recordedQuotePayload()), ALICE
         );
 
         assertEq(
-            IERC20(USDC_ADDR).balanceOf(address(nativeExecutor)), actualAmountIn
+            IERC20(USDC_ADDR).balanceOf(address(_nativeExecutor)),
+            actualAmountIn
         );
     }
 }
 
-contract TychoRouterNativeIntegrationTest is TychoRouterTestSetup {
+contract TychoRouterNativeIntegrationTest is
+    TychoRouterTestSetup,
+    NativeDeployment
+{
     function setUp() public override {
         super.setUp();
         // Execute within the recorded V6 quotes' validity window.

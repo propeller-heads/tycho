@@ -186,7 +186,10 @@ mod tests {
     use tycho_common::models::{protocol::ProtocolComponent, Chain};
 
     use super::*;
-    use crate::encoding::models::{default_token, Swap};
+    use crate::encoding::{
+        evm::SUBSIDY_KEY,
+        models::{default_token, Swap},
+    };
 
     fn dai() -> Bytes {
         Bytes::from_str("0x6b175474e89094c44da98b954eedeac495271d0f").unwrap()
@@ -334,7 +337,20 @@ mod tests {
             #[case] invalid_solution: Solution,
             #[case] is_expected_error: fn(&EncodingError) -> bool,
         ) {
-            let encoder = get_tycho_router_encoder();
+            // The test config without its subsidizing executor, which the
+            // `subsidy_without_subsidizing_executor` case needs missing.
+            let mut executors: HashMap<Chain, HashMap<String, String>> = serde_json::from_str(
+                &fs::read_to_string("config/test_executor_addresses.json").unwrap(),
+            )
+            .unwrap();
+            executors
+                .get_mut(&Chain::Ethereum)
+                .and_then(|pins| pins.remove(SUBSIDY_KEY))
+                .expect("the test config pins ethereum.subsidy");
+            let registry = SwapEncoderRegistry::new(eth_chain())
+                .add_default_encoders(Some(serde_json::to_string(&executors).unwrap()))
+                .unwrap();
+            let encoder = TychoRouterEncoder::new(registry, router_address());
             let delay = Duration::from_millis(300);
             let delayed_solution =
                 solution(usdc(), weth(), vec![delayed_bebop_swap(usdc(), weth(), delay)]);

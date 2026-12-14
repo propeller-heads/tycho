@@ -258,7 +258,7 @@ impl Display for SynchronizerState {
 /// When a synchronizer counts as stale.
 #[derive(Debug, Clone, Copy)]
 struct StaleLimits {
-    /// How long a synchronizer may make no progress before it is marked stale.
+    /// How long a synchronizer may stay Delayed, or make no progress, before it is marked stale.
     threshold: Duration,
     /// How many blocks a synchronizer may fall behind the round's tip. A synchronizer further
     /// behind is stale: as Delayed, its replay would hold every round.
@@ -277,6 +277,9 @@ pub struct SynchronizerStream {
     state: SynchronizerState,
     error: Option<SynchronizerError>,
     modify_ts: NaiveDateTime,
+    /// When the stream last turned Delayed. Blocks that leave it Delayed do not move this, so a
+    /// stream that keeps sending blocks without catching up still goes stale.
+    delayed_since: NaiveDateTime,
     rx: Receiver<SyncResult<StateSyncMessage<BlockHeader>>>,
 }
 
@@ -285,11 +288,13 @@ impl SynchronizerStream {
         extractor_id: &ExtractorIdentity,
         rx: Receiver<SyncResult<StateSyncMessage<BlockHeader>>>,
     ) -> Self {
+        let now = Local::now().naive_utc();
         Self {
             extractor_id: extractor_id.clone(),
             state: SynchronizerState::Started,
             error: None,
-            modify_ts: Local::now().naive_utc(),
+            modify_ts: now,
+            delayed_since: now,
             rx,
         }
     }
@@ -400,9 +405,7 @@ impl SynchronizerStream {
             Err(_) => {
                 // trying to advance a block timed out
                 debug!(%extractor_id, %previous_block, "No block received within time limit.");
-                // No need to consider state since we only call this method if we are
-                // in the Ready state.
-                self.state = SynchronizerState::Delayed(previous_block.clone());
+                self.mark_delayed(previous_block);
                 self.modify_ts = Local::now().naive_utc();
                 Ok(None)
             }
@@ -500,7 +503,10 @@ impl SynchronizerStream {
         fallback_header: Option<BlockHeader>,
     ) -> Result<bool, BlockSynchronizerError> {
         let now = Local::now().naive_utc();
-        let wait_duration = now.signed_duration_since(self.modify_ts);
+        // A Delayed stream's blocks reset `modify_ts` without catching it up, so its wait counts
+        // from when it turned Delayed.
+        let waiting_since = if self.is_delayed() { self.delayed_since } else { self.modify_ts };
+        let wait_duration = now.signed_duration_since(waiting_since);
         let stale_threshold_chrono = ChronoDuration::from_std(stale_threshold)
             .map_err(|e| BlockSynchronizerError::DurationConversionError(e.to_string()))?;
 
@@ -516,6 +522,7 @@ impl SynchronizerStream {
             warn!(
                 extractor_id=%self.extractor_id,
                 last_message_at=?self.modify_ts,
+                ?waiting_since,
                 "SynchronizerStream transition to stale due to timeout."
             );
             self.state = SynchronizerState::Stale(header_to_use);
@@ -530,7 +537,7 @@ impl SynchronizerStream {
     ///
     /// Updates the synchronizer's state according to the position of the received block:
     /// - Next expected block -> Ready state
-    /// - Latest/Delayed block -> Either Delayed or Stale (if no progress for `stale.threshold`)
+    /// - Latest/Delayed block -> Delayed, or Stale if Delayed or silent for `stale.threshold`
     /// - Latest/Delayed block more than `stale.max_missed_blocks` behind the tip -> Stale
     /// - Advanced block -> Advanced state (block ahead of expected position)
     fn transition(
@@ -580,7 +587,7 @@ impl SynchronizerStream {
                         %block,
                         "SynchronizerStream transition transition to delayed."
                     );
-                    self.state = SynchronizerState::Delayed(block);
+                    self.mark_delayed(block);
                 }
             }
             BlockPosition::Advanced => {
@@ -639,8 +646,17 @@ impl SynchronizerStream {
             );
             self.state = SynchronizerState::Stale(header);
         } else {
-            self.state = SynchronizerState::Delayed(header);
+            self.mark_delayed(header);
         }
+    }
+
+    /// Marks this stream as delayed. Its stale wait starts when it turns Delayed, and blocks that
+    /// leave it Delayed do not restart it.
+    fn mark_delayed(&mut self, header: BlockHeader) {
+        if !self.is_delayed() {
+            self.delayed_since = Local::now().naive_utc();
+        }
+        self.state = SynchronizerState::Delayed(header);
     }
 
     /// Marks this stream as ready.
@@ -655,6 +671,10 @@ impl SynchronizerStream {
 
     fn is_stale(&self) -> bool {
         matches!(self.state, SynchronizerState::Stale(_))
+    }
+
+    fn is_delayed(&self) -> bool {
+        matches!(self.state, SynchronizerState::Delayed(_))
     }
 
     fn is_advanced(&self) -> bool {
@@ -676,6 +696,10 @@ impl SynchronizerStream {
     }
 }
 
+/// One round of the block synchronizer.
+///
+/// `sync_states` holds every synchronizer. A round whose wait ends before any synchronizer
+/// delivers a block is still emitted, with an empty `state_msgs`.
 #[derive(Debug, PartialEq, Clone)]
 pub struct FeedMessage<H = BlockHeader>
 where
@@ -2370,6 +2394,56 @@ mod tests {
                 Some(SynchronizerState::Stale(_))
             ));
         }
+
+        shutdown_block_synchronizer(nanny_handle, rx).await;
+    }
+
+    /// A Delayed stream that keeps sending blocks but never catches up goes stale once it has been
+    /// Delayed for the stale threshold, as a silent one does. If each block restarted that wait,
+    /// the stream would hold every round for as long as it kept sending.
+    #[test(tokio::test)]
+    async fn test_delayed_synchronizer_sending_blocks_behind_tip() {
+        let block_time = Duration::from_millis(100);
+        let v2_sync = MockStateSync::new();
+        let v3_sync = MockStateSync::new();
+        // Each round waits 110 ms for a Delayed stream, under the 300 ms stale threshold, so a
+        // stream that sends a block every round is never silent for that long.
+        let block_sync = BlockSynchronizer::new(block_time, Duration::from_millis(10), 3)
+            .register_synchronizer(
+                ExtractorIdentity { chain: Chain::Ethereum, name: "uniswap-v2".to_string() },
+                v2_sync.clone(),
+            )
+            .register_synchronizer(
+                ExtractorIdentity { chain: Chain::Ethereum, name: "uniswap-v3".to_string() },
+                v3_sync.clone(),
+            );
+        for sync in [&v2_sync, &v3_sync] {
+            sync.send_header(header_message(1))
+                .await
+                .expect("send failed");
+        }
+        let (nanny_handle, mut rx) = block_sync
+            .run()
+            .await
+            .expect("BlockSynchronizer failed to start");
+        receive_message(&mut rx).await;
+
+        // v3 misses block 2, then sends each block a round late, one block behind v2.
+        let mut went_stale = false;
+        for block in 2..=8 {
+            if block > 2 {
+                v3_sync
+                    .send_header(header_message(block - 1))
+                    .await
+                    .expect("send failed");
+            }
+            let feed = v2_round(&v2_sync, &mut rx, block, block_time * 2).await;
+            if matches!(feed.sync_states.get("uniswap-v3"), Some(SynchronizerState::Stale(_))) {
+                went_stale = true;
+                break;
+            }
+        }
+        assert!(went_stale, "v3 stayed Delayed while it sent blocks behind the tip");
 
         shutdown_block_synchronizer(nanny_handle, rx).await;
     }

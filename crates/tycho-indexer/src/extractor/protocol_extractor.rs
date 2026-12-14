@@ -144,7 +144,8 @@ fn last_traded_in(blocks: &[DrainedBlock]) -> Vec<(Address, NaiveDateTime)> {
 /// Most chain time the drained blocks of a following extractor may cover while they wait for the
 /// leader to commit them.
 ///
-/// At this span the follower stops taking blocks until the leader's commits release some. This
+/// At this span the follower stops taking blocks until the leader's commits release some. It keeps
+/// the blocks it retains, because revert lookups read them until the database covers them. This
 /// bounds its memory when the leader stops committing for this extractor after the follower
 /// opened its stream, for example while the leader's extractor waits in a restart backoff.
 ///
@@ -214,6 +215,9 @@ impl Retention {
 struct GatewayInner<G> {
     inner: Arc<G>,
     commit_handle: Mutex<Option<BatchCommitHandle>>,
+    /// Newest block whose writes reached the database (`flushed_block_height`). It can trail the
+    /// last drained block: while syncing, the gateway keeps the tail of a drained batch staged
+    /// until the next flush.
     committed_block_height: Arc<Mutex<Option<u64>>>,
     commit_batch_size: usize,
 }
@@ -358,6 +362,13 @@ where
     /// stream then starts at or below the block of the plugin's state. The plugin sees some blocks
     /// its state already holds a second time, but it does not miss the blocks committed between
     /// the two reads.
+    ///
+    /// Known limitation: on a follower, the messages for those blocks can differ from the
+    /// leader's. A contract first tracked inside them counts as tracked, so the message carries
+    /// only its traced changes and not its full state. A token first stored inside them counts as
+    /// a known token, so its contract gets only its traced slots. The database never holds this
+    /// difference, because an extractor that commits is built while no other process writes.
+    /// Reading the cursor and the plugin's state in one database snapshot would remove it.
     pub fn with_dci_plugin(mut self, plugin: E) -> Self {
         self.dci_plugin = Some(Arc::new(Mutex::new(plugin)));
         self
@@ -1227,6 +1238,13 @@ where
     ///
     /// The leader may have committed past the blocks this extractor has seen, both while it
     /// follows and when it takes over. So the height never exceeds `final_block_height`.
+    ///
+    /// Known limitation: a follower that lags the leader by more than the finality delay reports
+    /// its own finalized height. A request at its tip then counts as uncommitted, so the RPC reads
+    /// the database at `Latest`, which already holds the leader's newer commits, and applies only
+    /// this follower's window deltas on top. The answer mixes two versions, and the follower's
+    /// next deltas can set attributes back to older values. Reporting the uncapped leader height
+    /// as well would let the RPC read versions at or below it from the database at that version.
     async fn reported_committed_height(&self, final_block_height: u64) -> Option<u64> {
         let commit_mode = self.commit_mode.lock().await;
         let following = match *commit_mode {

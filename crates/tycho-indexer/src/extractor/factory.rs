@@ -45,7 +45,7 @@ use crate::{
         ExtractionError, Extractor,
     },
     pb::sf::substreams::v1::Package,
-    substreams::{stream::SubstreamsStream, SubstreamsEndpoint},
+    substreams::{stream::SubstreamsStream, SubstreamsAuth, SubstreamsEndpoint},
 };
 
 #[derive(Debug, Deserialize, Clone)]
@@ -282,7 +282,7 @@ pub struct ExtractorFactory {
     pub(super) config: ExtractorConfig,
     endpoint_url: String,
     s3_bucket: Option<String>,
-    token: String,
+    auth: SubstreamsAuth,
     chain: Chain,
     cached_gw: CachedGateway,
     token_pre_processor: EthereumTokenPreProcessor,
@@ -314,7 +314,7 @@ impl ExtractorFactory {
         config: ExtractorConfig,
         endpoint_url: String,
         s3_bucket: Option<String>,
-        token: String,
+        auth: SubstreamsAuth,
         chain: Chain,
         cached_gw: CachedGateway,
         token_pre_processor: EthereumTokenPreProcessor,
@@ -339,7 +339,7 @@ impl ExtractorFactory {
             config,
             endpoint_url,
             s3_bucket,
-            token,
+            auth,
             chain,
             cached_gw,
             token_pre_processor,
@@ -519,7 +519,7 @@ impl ExtractorFactory {
             .map_err(|err| ExtractionError::SubstreamsError(err.to_string()))?;
 
         let endpoint = Arc::new(
-            SubstreamsEndpoint::new(&self.endpoint_url, Some(self.token.clone()))
+            SubstreamsEndpoint::new(&self.endpoint_url, &self.auth)
                 .await
                 .map_err(|err| ExtractionError::SubstreamsError(err.to_string()))?,
         );
