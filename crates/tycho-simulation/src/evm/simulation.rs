@@ -26,6 +26,9 @@ use crate::evm::engine_db::{
     engine_db_interface::EngineDatabaseInterface, simulation_db::OverriddenSimulationDB,
 };
 
+/// The hardfork every simulation runs under.
+pub(crate) const SIMULATION_SPEC: SpecId = SpecId::PRAGUE;
+
 /// An error representing any transaction simulation result other than successful execution
 #[derive(Debug, Display, Clone, PartialEq)]
 pub enum SimulationEngineError {
@@ -147,7 +150,7 @@ where
             ..Default::default()
         };
 
-        let mut cfg_env: CfgEnv<SpecId> = CfgEnv::new_with_spec(SpecId::PRAGUE);
+        let mut cfg_env: CfgEnv<SpecId> = CfgEnv::new_with_spec(SIMULATION_SPEC);
         cfg_env.disable_nonce_check = true;
         cfg_env.disable_eip3607 = true;
 

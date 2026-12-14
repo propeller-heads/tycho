@@ -1,4 +1,5 @@
 mod aerodrome_v1;
+mod algebra_integral;
 mod angstrom;
 mod aqua0;
 mod baibai;

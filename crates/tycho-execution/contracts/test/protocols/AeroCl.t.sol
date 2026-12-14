@@ -6,7 +6,8 @@ import {ALICE, BASE_WETH, BASE_cbBTC} from "../Constants.sol";
 import {SlipstreamsDeployment} from "../deployments/Slipstreams.sol";
 
 /// Swaps directly on a CL pool and pays from its own balance in the callback: the reference for
-/// what an executor or the router must deliver.
+/// what an executor or the router must deliver. Algebra Integral pools share Uniswap V3's `swap`
+/// and differ only in the callback's name, so the swapper answers both.
 contract AeroClDirectSwapper {
     uint160 constant MIN_SQRT_PRICE_LIMIT = 4295128740;
     uint160 constant MAX_SQRT_PRICE_LIMIT =
@@ -32,6 +33,18 @@ contract AeroClDirectSwapper {
         int256 amount1Delta,
         bytes calldata
     ) external {
+        _payPool(amount0Delta, amount1Delta);
+    }
+
+    function algebraSwapCallback(
+        int256 amount0Delta,
+        int256 amount1Delta,
+        bytes calldata
+    ) external {
+        _payPool(amount0Delta, amount1Delta);
+    }
+
+    function _payPool(int256 amount0Delta, int256 amount1Delta) internal {
         if (amount0Delta > 0) {
             uint256 amount = uint256(amount0Delta);
             require(
