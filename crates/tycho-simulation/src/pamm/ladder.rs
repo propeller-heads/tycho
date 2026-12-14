@@ -138,19 +138,19 @@ impl Ladder {
     }
 }
 
+/// Builders the tests of the ladder and of the feeds that use it share.
 #[cfg(test)]
-mod tests {
-    use rstest::rstest;
+pub mod test_support {
+    use num_bigint::BigUint;
 
-    use super::*;
+    use super::Ladder;
 
-    const ONE_WETH: u128 = 1_000_000_000_000_000_000;
-
-    fn big(value: u128) -> BigUint {
+    pub fn big(value: u128) -> BigUint {
         BigUint::from(value)
     }
 
-    fn ladder(levels: &[(u128, u128)]) -> Ladder {
+    /// `levels` as a ladder of `(cumulative input, cumulative output)`.
+    pub fn ladder(levels: &[(u128, u128)]) -> Ladder {
         Ladder::new(
             levels
                 .iter()
@@ -159,6 +159,15 @@ mod tests {
         )
         .unwrap()
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::{test_support::*, *};
+
+    const ONE_WETH: u128 = 1_000_000_000_000_000_000;
 
     /// 1 WETH buys 3,000 USDC, then 2 more buy 5,970 (2,985 each).
     const BIDS: [(u128, u128); 2] = [(ONE_WETH, 3_000_000_000), (3 * ONE_WETH, 8_970_000_000)];

@@ -17,7 +17,6 @@ use alloy::{
     },
     sol_types::{SolCall, SolValue},
 };
-use num_bigint::BigUint;
 use tycho_common::{
     models::{token::Token, Chain},
     Bytes,
@@ -25,16 +24,13 @@ use tycho_common::{
 
 use crate::{
     book::BookFeedConfig,
-    pamm::{
-        ladder::Ladder,
-        protocols::liquidfi::{
-            models::{
-                balanceOfCall, getPairCumulativesCall, getPairGlobalConfigCall,
-                getSupportedPairsCall, pricingCall, quoteExactInputCall, vaultCall,
-                DiscountVoucher, IVoucherQuote, LiquidfiSupportedChain, TokenPair,
-            },
-            state::LiquidfiState,
+    pamm::protocols::liquidfi::{
+        models::{
+            balanceOfCall, getPairCumulativesCall, getPairGlobalConfigCall, getSupportedPairsCall,
+            pricingCall, quoteExactInputCall, vaultCall, DiscountVoucher, IVoucherQuote,
+            LiquidfiSupportedChain, TokenPair,
         },
+        state::LiquidfiState,
     },
     snapshot_feed::http::test_support::{spawn_http_server, MockHttpServer, MockResponse},
 };
@@ -93,20 +89,7 @@ pub(super) fn usdc() -> Token {
     token(USDC, "USDC")
 }
 
-pub(super) fn big(value: u128) -> BigUint {
-    BigUint::from(value)
-}
-
-/// `levels` as a ladder of `(cumulative input, cumulative output)`.
-pub(super) fn ladder(levels: &[(u128, u128)]) -> Ladder {
-    Ladder::new(
-        levels
-            .iter()
-            .map(|(input, output)| (big(*input), big(*output)))
-            .collect(),
-    )
-    .unwrap()
-}
+pub(super) use crate::pamm::ladder::test_support::{big, ladder};
 
 /// USDT/WBNB on BSC around 600 USDT a WBNB. USDT is the base (token0, the lower address):
 /// selling 600 USDT buys 0.99 WBNB, 1,200 more buy 1.96; selling 1 WBNB buys 600 USDT, 2 more buy
