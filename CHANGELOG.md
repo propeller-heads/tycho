@@ -1,3 +1,10 @@
+## [0.564.0](https://github.com/propeller-heads/tycho/compare/0.563.1...0.564.0) (2026-12-14)
+
+
+### Features
+
+* **indexer:** authenticate to Substreams with an API key ([80e51db](https://github.com/propeller-heads/tycho/commit/80e51db75ae43ce72203a5c3ce4d4d11e658eb2f))
+
 ## [0.563.1](https://github.com/propeller-heads/tycho/compare/0.563.0...0.563.1) (2026-12-11)
 
 
