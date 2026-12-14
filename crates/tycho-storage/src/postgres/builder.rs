@@ -156,7 +156,7 @@ impl GatewayBuilder {
         spawn_status_gauges(pool.clone(), DIRECT_POOL, POOL_STATUS_PERIOD);
         let (tx, _) = mpsc::channel(10);
 
-        Ok(CachedGateway::new(tx, pool, instance_gw))
+        Ok(CachedGateway::new(tx, pool.clone(), instance_gw).with_pool(pool, DIRECT_POOL))
     }
 }
 
