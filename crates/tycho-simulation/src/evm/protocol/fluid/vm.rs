@@ -59,6 +59,9 @@ sol! {
 }
 
 /// Attribute carrying the resolver's ABI-encoded `PoolWithReserves` output.
+///
+/// A pending block's state is not in the indexed VM storage, so an indexer that has already called
+/// the resolver under that block's overrides passes the output through this attribute instead.
 pub const POOL_RESERVES_ADJUSTED_ATTRIBUTE: &str = "pool_reserves_adjusted";
 /// Attribute carrying the target block's timestamp as an eight-byte big-endian `u64`.
 pub const BLOCK_TIMESTAMP_ATTRIBUTE: &str = "block_timestamp";
@@ -120,6 +123,10 @@ where
 
 /// State the resolver call runs against, overriding what the engine's database holds.
 /// `Default` overrides nothing and reads confirmed state.
+///
+/// To read the state a pending block leaves behind, set `block` to that block's number and
+/// timestamp. Fluid's limits expand with on-chain time, so the parent block's clock reads them
+/// wrong.
 #[derive(Debug, Clone, Default)]
 pub struct ResolverOverrides {
     pub storage: Option<HashMap<alloy::primitives::Address, HashMap<U256, U256>>>,

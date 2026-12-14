@@ -15,7 +15,8 @@
 //! demand rather than reacting to every snapshot. The transport
 //! loops in [`http`] and [`ws`] turn a provider-specific source into a feed that keeps the promise:
 //! they publish what the source yields, count failures and back off, and withdraw a snapshot nobody
-//! has refreshed.
+//! has refreshed. Both loops and their source traits are public, so a provider implemented
+//! outside this crate gets the same reconnect or poll, backoff and staleness handling.
 
 use std::{
     future::Future,

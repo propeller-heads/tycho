@@ -128,7 +128,8 @@ struct CliArgs {
     #[clap(long, default_value = "60", value_parser = clap::value_parser!(u64).range(5..))]
     snapshot_jitter: u64,
 
-    /// Path to a TOML file containing component IDs to exclude from tracking.
+    /// Path to a TOML file containing component IDs to exclude from tracking, in the form
+    /// `ids = ["0x...", ...]`.
     #[clap(long)]
     blocklist_config: Option<std::path::PathBuf>,
 }

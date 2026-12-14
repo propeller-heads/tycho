@@ -10,6 +10,7 @@ import {NativeFallbackRouter} from "../fallback/NativeFallbackRouter.sol";
 
 /// @title NativeFallbackExecutor
 /// @notice Runs one swap through `NativeFallbackRouter`.
+/// @dev Data: tokenIn (20) | tokenOut (20) | nativeData length (4) | nativeData | fallback.
 contract NativeFallbackExecutor is FallbackExecutor {
     uint256 private constant _NATIVE_DATA_START = 44;
 
