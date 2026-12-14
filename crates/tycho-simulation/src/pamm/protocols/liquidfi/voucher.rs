@@ -391,8 +391,11 @@ fn unix_now() -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pamm::protocols::liquidfi::test_support::{
-        bytes, voucher_service, ROUTER, USDC, USDT, WBNB,
+    use crate::{
+        pamm::protocols::liquidfi::test_support::{
+            bytes, voucher_service, ROUTER, USDC, USDT, WBNB,
+        },
+        snapshot_feed::http::test_support::spawn_http_server,
     };
 
     const SELL_WBNB: Direction = (WBNB, USDT);
@@ -583,6 +586,37 @@ mod tests {
         {
             let data = answer.voucher.unwrap().pricing_data;
             assert_eq!(client.deadline_if_usable(&data, direction), Ok(1_796_908_896 + 100));
+        }
+    }
+
+    /// The service's answer to a firm request for every BSC direction, recorded on 2026-12-14
+    /// for the BSC TychoRouter with a key that has no BSC grant: each hop declines with a reason
+    /// string, which the client reads as a declined direction.
+    #[tokio::test]
+    async fn a_recorded_decline_reads_as_declined_directions() {
+        let service = spawn_http_server(|_request| {
+            let answer = include_str!("testdata/firm_bsc_declined_1797243966.json");
+            Some(("200 OK", answer.to_string()))
+        })
+        .await;
+        let config = DiscountVouchers {
+            api_key: "key".to_string(),
+            caller: bytes(ROUTER),
+            base_url: Some(service.url()),
+        };
+        let client = VoucherClient::new(config, LiquidfiSupportedChain::Bsc).unwrap();
+
+        let answers = client
+            .firm(&[(USDT, WBNB), (WBNB, USDT), (USDT, USDC), (USDC, USDT)])
+            .await
+            .unwrap();
+
+        assert_eq!(answers.len(), 4);
+        for answer in answers {
+            let Answer::Declined(reason) = answer else {
+                panic!("the recorded answer issues no voucher");
+            };
+            assert_eq!(reason, "no_grant");
         }
     }
 
