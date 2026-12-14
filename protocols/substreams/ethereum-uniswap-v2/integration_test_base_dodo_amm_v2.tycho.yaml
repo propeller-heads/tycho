@@ -30,12 +30,27 @@ tests:
         creation_tx: "0x738bfca067d29303ced8fdcbb1a0890c846e2cfa0f3bc09e124dd2947796b31e"
   # ZBTC / POLYMARKET at feeRate 30, 5, 1 and 100: the four pairs are created and funded at
   # 46633472, 46633777, 46633819 and 46633855, and the fee-5 pair is traded at 46666195. The
-  # range also creates two xAI pairs (46639037, 46639071), left out: their token reports a
-  # balance for addresses it has never touched.
+  # range also creates xAI / AI-TAYSMILE and xAI / ZBTC at feeRate 30 (46639037, 46639071).
   - name: test_zbtc_polymarket_fee_tiers
     start_block: 46633472
     stop_block: 46666200
     expected_components:
+      - id: "0xc834670006096a980b103cd76193f08ea2e1be82"
+        tokens:
+          - "0x201b32f4a87c21f278bae691f35221b47105393f"
+          - "0x4fa7e1585b6696194fb912e0c583eb98cf64fd14"
+        static_attributes:
+          fee: "0x1e"
+        creation_tx: "0x1ce5152db70ee620ac73b53f1a569e7143b2ba0820366fdd4d3c4c52fa657979"
+        skip_execution: "xAI reports a balance of 9e9 for an address it has never touched: the harness cannot fund an xAI seller (transfer amount exceeds balance), and an xAI purchase lowers the untouched receiver's balance to the amount received, so the router's balance-difference check underflows (Panic(17))"
+      - id: "0x8d8878499573ba1ad20a2f596645fe0ed56f26e3"
+        tokens:
+          - "0x201b32f4a87c21f278bae691f35221b47105393f"
+          - "0xa4ec5895bdcd4b48a86839aaf0a263125eab997d"
+        static_attributes:
+          fee: "0x1e"
+        creation_tx: "0x5b88938392ff255261dffd6a91683b89d115478a48356ad723163bd1336a5a9c"
+        skip_execution: "xAI reports a balance of 9e9 for an address it has never touched: the harness cannot fund an xAI seller (transfer amount exceeds balance), and an xAI purchase lowers the untouched receiver's balance to the amount received, so the router's balance-difference check underflows (Panic(17))"
       - id: "0xbe62183c9879254e501ecaf4a6ab45397d634d22"
         tokens:
           - "0xa4ec5895bdcd4b48a86839aaf0a263125eab997d"

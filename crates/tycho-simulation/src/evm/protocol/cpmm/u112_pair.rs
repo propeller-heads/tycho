@@ -156,7 +156,7 @@ impl OrientedPair {
     }
 
     /// The input that moves the pair's price to `target_num / target_den` (output per input), and
-    /// its output. `None` when the target is unreachable: below the current price, past uint112, or
+    /// its output. `None` when the target is unreachable: above the current price, past uint112, or
     /// buying nothing.
     ///
     /// # Errors

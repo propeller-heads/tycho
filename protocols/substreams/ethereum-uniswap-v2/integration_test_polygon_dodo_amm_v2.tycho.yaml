@@ -28,7 +28,7 @@ tests:
         static_attributes:
           fee: "0x05"
         creation_tx: "0x89752e2ebef92014cf08123ff6ac559eb246ea568abc1bfb195c65e92bc6f7ec"
-        skip_execution: "AUSD keeps balances outside a plain mapping word, so the harness cannot fund an AUSD seller by writing a balance slot, and every AUSD sale reverts AccountIsFrozen"
+        skip_execution: "AUSD keeps balances outside a plain mapping word, so the harness cannot fund an AUSD seller by writing a balance slot, and every AUSD sale the execution check sends reverts AccountIsFrozen"
       - id: "0x6168eb83787af0f4666f658505dbe7a306e3fd1f"
         tokens:
           - "0x9c9e5fd8bbc25984b178fdce6117defa39d2db39"
