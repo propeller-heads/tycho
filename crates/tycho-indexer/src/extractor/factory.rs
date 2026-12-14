@@ -95,10 +95,15 @@ pub enum InitializedAccountError {
     AddressLength(String),
     #[error("initialized account storage slot `{0}` is longer than 32 bytes")]
     SlotLength(String),
+    #[error("initialized account `{0}` lists an empty storage slot")]
+    EmptySlot(String),
 }
 
 #[derive(Deserialize)]
-#[serde(untagged)]
+#[serde(
+    untagged,
+    expecting = "an address, or a map with `address` and `slots`; quote hex values, e.g. \"0x5\""
+)]
 enum InitializedAccountConfig {
     Spec(String),
     Slots { address: String, slots: Vec<String> },
@@ -111,12 +116,7 @@ impl TryFrom<InitializedAccountConfig> for InitializedAccount {
         match config {
             InitializedAccountConfig::Spec(spec) => spec.parse(),
             InitializedAccountConfig::Slots { address, slots } => {
-                let address = parse_account_address(&address)?;
-                let mut parsed = Vec::with_capacity(slots.len());
-                for slot in &slots {
-                    parsed.push(parse_storage_slot(slot)?);
-                }
-                Ok(Self { address, slots: Some(parsed) })
+                listed(&address, slots.iter().map(String::as_str))
             }
         }
     }
@@ -129,16 +129,23 @@ impl FromStr for InitializedAccount {
         let Some((address, slots)) = spec.split_once(':') else {
             return Ok(Self { address: parse_account_address(spec)?, slots: None });
         };
-        let address = parse_account_address(address)?;
-        let mut parsed = Vec::new();
-        for slot in slots
-            .split(':')
-            .filter(|slot| !slot.is_empty())
-        {
-            parsed.push(parse_storage_slot(slot)?);
+        if slots.is_empty() {
+            return listed(address, []);
         }
-        Ok(Self { address, slots: Some(parsed) })
+        listed(address, slots.split(':'))
     }
+}
+
+/// An account that reads only the listed storage slots.
+fn listed<'a>(
+    address: &str,
+    slots: impl IntoIterator<Item = &'a str>,
+) -> Result<InitializedAccount, InitializedAccountError> {
+    let slots = slots
+        .into_iter()
+        .map(|slot| parse_storage_slot(address, slot))
+        .collect::<Result<_, _>>()?;
+    Ok(InitializedAccount { address: parse_account_address(address)?, slots: Some(slots) })
 }
 
 impl From<Address> for InitializedAccount {
@@ -163,7 +170,10 @@ fn parse_account_address(spec: &str) -> Result<Address, InitializedAccountError>
 }
 
 /// Parses a storage slot and left-pads it to 32 bytes, so `0x5` names slot 5.
-fn parse_storage_slot(spec: &str) -> Result<Bytes, InitializedAccountError> {
+fn parse_storage_slot(address: &str, spec: &str) -> Result<Bytes, InitializedAccountError> {
+    if spec.is_empty() {
+        return Err(InitializedAccountError::EmptySlot(address.to_string()));
+    }
     let digits = spec.strip_prefix("0x").unwrap_or(spec);
     let even_digits = if digits.len() % 2 == 1 { format!("0{digits}") } else { digits.to_string() };
     let slot = Bytes::from_str(&even_digits).map_err(|err| {
@@ -1022,51 +1032,53 @@ dci_plugin:
         Bytes::from([n]).lpad(32, 0)
     }
 
-    #[test]
-    fn initialized_account_without_slots_reads_full_storage() {
-        let account: InitializedAccount = FACTORY.parse().unwrap();
+    #[rstest::rstest]
+    #[case::address_only(FACTORY.to_string(), None)]
+    #[case::empty_list(format!("{FACTORY}:"), Some(vec![]))]
+    #[case::padded(format!("{FACTORY}:0x5:0x0c"), Some(vec![slot(5), slot(12)]))]
+    fn test_initialized_account_spec(#[case] spec: String, #[case] slots: Option<Vec<Bytes>>) {
+        let account: InitializedAccount = spec.parse().unwrap();
 
-        assert_eq!(account.address, Bytes::from_str(FACTORY).unwrap());
-        assert_eq!(account.slots, None);
+        assert_eq!(
+            account,
+            InitializedAccount { address: Bytes::from_str(FACTORY).unwrap(), slots }
+        );
     }
 
-    #[test]
-    fn initialized_account_with_empty_slot_list_reads_no_storage() {
-        let account: InitializedAccount = format!("{FACTORY}:").parse().unwrap();
-
-        assert_eq!(account.slots, Some(vec![]));
+    /// A 33-byte slot, one byte longer than a storage slot.
+    fn long_slot() -> String {
+        format!("0x{}", "11".repeat(33))
     }
 
-    #[test]
-    fn initialized_account_slots_are_padded_to_32_bytes() {
-        let account: InitializedAccount = format!("{FACTORY}:0x5:0x0c")
-            .parse()
-            .unwrap();
-
-        assert_eq!(account.slots, Some(vec![slot(5), slot(12)]));
-    }
-
-    #[test]
-    fn initialized_account_rejects_malformed_specs() {
-        let too_long_slot = format!("{FACTORY}:0x{}", "11".repeat(33));
-        let cases = [
-            ("0x1234".to_string(), InitializedAccountError::AddressLength("0x1234".into())),
-            (
-                too_long_slot.clone(),
-                InitializedAccountError::SlotLength(too_long_slot[43..].into()),
-            ),
-        ];
-        for (spec, expected) in cases {
-            assert_eq!(spec.parse::<InitializedAccount>(), Err(expected), "{spec}");
+    #[rstest::rstest]
+    #[case::short_address(
+        "0x1234".to_string(),
+        InitializedAccountError::AddressLength("0x1234".into())
+    )]
+    #[case::long_slot(
+        format!("{FACTORY}:{}", long_slot()),
+        InitializedAccountError::SlotLength(long_slot())
+    )]
+    #[case::bad_hex(
+        format!("{FACTORY}:0xzz"),
+        InitializedAccountError::InvalidHex {
+            spec: "0xzz".into(),
+            reason: Bytes::from_str("zz").unwrap_err().to_string(),
         }
-        assert!(matches!(
-            format!("{FACTORY}:0xzz").parse::<InitializedAccount>(),
-            Err(InitializedAccountError::InvalidHex { .. })
-        ));
+    )]
+    #[case::empty_slot(
+        format!("{FACTORY}::0x5"),
+        InitializedAccountError::EmptySlot(FACTORY.into())
+    )]
+    fn test_initialized_account_rejects_malformed_spec(
+        #[case] spec: String,
+        #[case] expected: InitializedAccountError,
+    ) {
+        assert_eq!(spec.parse::<InitializedAccount>(), Err(expected));
     }
 
     #[test]
-    fn extractor_config_reads_both_initialized_account_forms() {
+    fn test_extractor_config_reads_both_initialized_account_forms() {
         let yaml = format!(
             r#"
 name: vm:curve
@@ -1100,9 +1112,18 @@ initialized_accounts_block: 2368721
         assert_eq!(slots, vec![None, Some(vec![]), Some(vec![slot(5)])]);
     }
 
-    #[test]
-    fn extractor_config_rejects_an_invalid_initialized_account() {
-        let yaml = r#"
+    #[rstest::rstest]
+    #[case::short_address(r#"{ address: "0x1234", slots: [] }"#, "not 20 bytes")]
+    #[case::empty_slot(r#"{ address: "FACTORY", slots: [""] }"#, "empty storage slot")]
+    #[case::unquoted_slot(r#"{ address: "FACTORY", slots: [0x5] }"#, "quote hex values")]
+    #[case::missing_slots(r#"{ address: "FACTORY" }"#, "quote hex values")]
+    fn test_extractor_config_rejects_an_invalid_initialized_account(
+        #[case] account: &str,
+        #[case] message: &str,
+    ) {
+        let account = account.replace("FACTORY", FACTORY);
+        let yaml = format!(
+            r#"
 name: vm:curve
 chain: base
 implementation_type: Vm
@@ -1112,12 +1133,12 @@ protocol_types: []
 spkg: ethereum-curve.spkg
 module_name: map_protocol_changes
 initialized_accounts:
-  - address: "0x1234"
-    slots: []
-"#;
+  - {account}
+"#
+        );
 
-        let err = serde_yaml::from_str::<ExtractorConfig>(yaml).unwrap_err();
+        let err = serde_yaml::from_str::<ExtractorConfig>(&yaml).unwrap_err();
 
-        assert!(err.to_string().contains("not 20 bytes"), "{err}");
+        assert!(err.to_string().contains(message), "{err}");
     }
 }

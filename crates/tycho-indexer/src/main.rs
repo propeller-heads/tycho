@@ -10,7 +10,7 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 extern crate pretty_assertions;
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     env,
     fs::File,
     io::Read,
@@ -1108,19 +1108,38 @@ async fn get_accounts_data(
 
     let account_extractor = EVMAccountExtractor::new(rpc, chain);
 
-    let requests = accounts
-        .iter()
-        .map(|account| StorageSnapshotRequest {
-            address: account.address.clone(),
-            slots: account.slots.clone(),
-        })
-        .collect::<Vec<_>>();
+    let requests = storage_requests(accounts);
 
     let extracted_accounts: HashMap<Bytes, AccountDelta> = account_extractor
         .get_accounts_at_block(&block, &requests)
         .await
         .expect("Failed to extract accounts");
     (block, extracted_accounts)
+}
+
+/// One request per address, so an address listed twice is read once. The request reads the
+/// union of the listed slots, or the full storage when any entry asks for it.
+fn storage_requests(accounts: Vec<InitializedAccount>) -> Vec<StorageSnapshotRequest> {
+    let mut slots_by_address: BTreeMap<Bytes, Option<BTreeSet<Bytes>>> = BTreeMap::new();
+    for account in accounts {
+        let merged = slots_by_address
+            .entry(account.address)
+            .or_insert_with(|| Some(BTreeSet::new()));
+        match account.slots {
+            None => *merged = None,
+            Some(slots) => {
+                if let Some(merged_slots) = merged {
+                    merged_slots.extend(slots);
+                }
+            }
+        }
+    }
+    let mut requests = Vec::with_capacity(slots_by_address.len());
+    for (address, slots) in slots_by_address {
+        let slots = slots.map(|slots| slots.into_iter().collect());
+        requests.push(StorageSnapshotRequest { address, slots });
+    }
+    requests
 }
 
 /// How long a shutdown waits for the extractors to stop before it releases the leader lock anyway.
@@ -1312,6 +1331,41 @@ async fn run_analyze_tokens(
 mod tests {
     use tycho_common::models::chain_config::ChainTokenConfig;
 
+    use super::*;
+
+    fn account(address: u8, slots: Option<Vec<u8>>) -> InitializedAccount {
+        InitializedAccount {
+            address: Bytes::from([address; 20]),
+            slots: slots.map(|slots| {
+                slots
+                    .into_iter()
+                    .map(|slot| Bytes::from([slot]).lpad(32, 0))
+                    .collect()
+            }),
+        }
+    }
+
+    fn request(address: u8, slots: Option<Vec<u8>>) -> StorageSnapshotRequest {
+        let account = account(address, slots);
+        StorageSnapshotRequest { address: account.address, slots: account.slots }
+    }
+
+    #[test]
+    fn test_storage_requests_merge_entries_per_address() {
+        let accounts = vec![
+            account(1, Some(vec![5])),
+            account(1, None),
+            account(2, Some(vec![7, 5])),
+            account(2, Some(vec![5])),
+            account(3, Some(vec![])),
+        ];
+
+        assert_eq!(
+            storage_requests(accounts),
+            vec![request(1, None), request(2, Some(vec![5, 7])), request(3, Some(vec![]))]
+        );
+    }
+
     #[test]
     fn test_chain_token_invalid_hex() {
         assert!(ChainTokenConfig::try_new("0xGGGGGGGG", "ETH", 18).is_err());
@@ -1452,8 +1506,8 @@ mod test_serial_db {
     }
 
     #[tokio::test]
-    #[ignore = "require RPC"]
-    async fn initialize_accounts_reads_only_the_listed_slots() {
+    #[ignore = "require archive node (RPC)"]
+    async fn test_initialize_accounts_reads_only_the_listed_slots() {
         run_against_db(|_| async move {
             let vault = Address::from_str("0xba12222222228d8ba445958a75a0704d566bf2c8").unwrap();
             let pool = Address::from_str("0x3175Df0976dFA876431C2E9eE6Bc45b65d3473CC").unwrap();
@@ -1493,13 +1547,13 @@ mod test_serial_db {
                         contract.slots
                     );
                 } else {
-                    assert!(
+                    assert_eq!(
                         contract
                             .slots
                             .keys()
-                            .all(|key| *key == slot),
-                        "the pool got unlisted slots: {:?}",
-                        contract.slots
+                            .collect::<Vec<_>>(),
+                        [&slot],
+                        "the pool should hold exactly the listed slot"
                     );
                 }
             }

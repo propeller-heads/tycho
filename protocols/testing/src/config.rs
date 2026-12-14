@@ -250,7 +250,11 @@ impl ProtocolComponentExpectation {
 /// reads only the listed `slots` with `eth_getStorageAt` (an empty list reads none), for nodes
 /// that do not serve `debug_storageRangeAt`.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(untagged)]
+#[serde(
+    untagged,
+    deny_unknown_fields,
+    expecting = "an address, or a map with `address` and `slots`; quote hex values, e.g. \"0x5\""
+)]
 pub enum InitializedAccount {
     Address(String),
     Slots { address: String, slots: Vec<String> },
@@ -777,14 +781,20 @@ tests:
         IntegrationTestsConfig::from_yaml(yaml.as_bytes(), "test.yaml")
     }
 
+    const ACCOUNT_A: &str = "0xd2002373543ce3527023c75e7518c274a51ce712";
+    const ACCOUNT_B: &str = "0x5ef72230578b3e399e6c6f4f6360edf95e83bbfd";
+    const ACCOUNT_C: &str = "0xa5961898870943c68037f6848d2d866ed2016bcb";
+
     #[test]
     fn initialized_accounts_take_an_address_or_listed_slots() {
-        let accounts = r#"initialized_accounts:
-  - "0x01"
-  - address: "0x02"
+        let accounts = format!(
+            r#"initialized_accounts:
+  - "{ACCOUNT_A}"
+  - address: "{ACCOUNT_B}"
     slots: []
-  - address: "0x03"
-    slots: ["0x5", "0x6"]"#;
+  - address: "{ACCOUNT_C}"
+    slots: ["0x5", "0x6"]"#
+        );
         for mode in ["", STRICT_WITH_LIMITS] {
             let config = parse(&yaml(&format!("{mode}\n{accounts}"), "")).unwrap();
             let specs: Vec<String> = config
@@ -793,7 +803,27 @@ tests:
                 .flatten()
                 .map(InitializedAccount::indexer_spec)
                 .collect();
-            assert_eq!(specs, ["0x01", "0x02:", "0x03:0x5:0x6"], "mode: {mode:?}");
+            assert_eq!(
+                specs,
+                [ACCOUNT_A.to_string(), format!("{ACCOUNT_B}:"), format!("{ACCOUNT_C}:0x5:0x6")],
+                "mode: {mode:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn initialized_accounts_reject_an_unknown_key_or_unquoted_hex() {
+        let entries = [
+            format!(r#"{{ address: "{ACCOUNT_A}", slots: [], note: x }}"#),
+            format!(r#"{{ address: "{ACCOUNT_A}", slots: [0x5] }}"#),
+            format!(r#"{{ address: "{ACCOUNT_A}", slot: ["0x5"] }}"#),
+        ];
+        for entry in entries {
+            for mode in ["", STRICT_WITH_LIMITS] {
+                let yaml = yaml(&format!("{mode}\ninitialized_accounts:\n  - {entry}"), "");
+                let err = format!("{:?}", parse(&yaml).unwrap_err());
+                assert!(err.contains("quote hex values"), "{entry} (mode {mode:?}): {err}");
+            }
         }
     }
 
