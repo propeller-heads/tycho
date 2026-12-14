@@ -1,4 +1,5 @@
 use std::{
+    borrow::Borrow,
     collections::{HashMap, HashSet},
     fmt::{Display, Formatter},
     time::Duration,
@@ -684,6 +685,29 @@ where
         .and_then(|name| self.state_msgs.get(name))
         .map(|state_msg| &state_msg.header)
     }
+
+    /// The header of the round's messages, whatever their synchronizers' states: the deepest
+    /// revert if one carries a revert, otherwise the newest block, and of its partials the
+    /// latest. In a round that advanced nothing, the newest of the lagging synchronizers'
+    /// blocks. `None` when no message's header carries a block.
+    pub fn newest_header(&self) -> Option<&H>
+    where
+        H: Clone,
+    {
+        round_key(
+            self.state_msgs
+                .iter()
+                .filter_map(|(name, state_msg)| {
+                    state_msg
+                        .header
+                        .clone()
+                        .block()
+                        .map(|block| (name, block))
+                }),
+        )
+        .and_then(|name| self.state_msgs.get(name))
+        .map(|state_msg| &state_msg.header)
+    }
 }
 
 /// The header of a synchronizer that is Ready, the only state whose header is the next step from
@@ -702,13 +726,31 @@ fn ready_header(state: &SynchronizerState) -> Option<&BlockHeader> {
 /// Picks, among the Ready synchronizers' headers, the key of the one a round advances the block
 /// history by. A revert wins over new blocks, the deepest if there are several; otherwise the
 /// newest block, and of its partials the latest.
-fn round_key<'a, K>(ready: impl Iterator<Item = (K, &'a BlockHeader)> + Clone) -> Option<K> {
-    ready
-        .clone()
-        .filter(|(_, header)| header.revert)
-        .min_by_key(|(_, header)| header.number)
-        .or_else(|| ready.max_by_key(|(_, header)| (header.number, header.partial_block_index)))
+fn round_key<K, B: Borrow<BlockHeader>>(headers: impl IntoIterator<Item = (K, B)>) -> Option<K> {
+    let mut deepest_revert: Option<(K, u64)> = None;
+    let mut newest: Option<(K, (u64, Option<u32>))> = None;
+    for (key, header) in headers {
+        let header = header.borrow();
+        if header.revert {
+            if deepest_revert
+                .as_ref()
+                .is_none_or(|(_, number)| header.number < *number)
+            {
+                deepest_revert = Some((key, header.number));
+            }
+        } else {
+            let order = (header.number, header.partial_block_index);
+            if newest
+                .as_ref()
+                .is_none_or(|(_, newest_order)| order >= *newest_order)
+            {
+                newest = Some((key, order));
+            }
+        }
+    }
+    deepest_revert
         .map(|(key, _)| key)
+        .or_else(|| newest.map(|(key, _)| key))
 }
 
 impl<S> BlockSynchronizer<S>
@@ -1258,6 +1300,89 @@ mod tests {
 
     use super::*;
     use crate::feed::synchronizer::{SyncResult, SynchronizerTaskHandle, SYNC_CHANNEL_CAPACITY};
+
+    fn message_at(number: u64) -> StateSyncMessage<BlockHeader> {
+        StateSyncMessage {
+            header: BlockHeader { number, ..Default::default() },
+            snapshots: Default::default(),
+            deltas: None,
+            removed_components: Default::default(),
+        }
+    }
+
+    /// The round header of a round in which `lagging` is Delayed and sent its block 1, and
+    /// `ready` is in `state`, having sent its block 2 if `sent`.
+    fn round_header_number(state: SynchronizerState, sent: bool) -> Option<u64> {
+        let mut state_msgs = HashMap::from([("lagging".to_owned(), message_at(1))]);
+        if sent {
+            state_msgs.insert("ready".to_owned(), message_at(2));
+        }
+        let sync_states = HashMap::from([
+            ("ready".to_owned(), state),
+            (
+                "lagging".to_owned(),
+                SynchronizerState::Delayed(BlockHeader { number: 1, ..Default::default() }),
+            ),
+        ]);
+        FeedMessage::new(state_msgs, sync_states)
+            .round_header()
+            .map(|header| header.number)
+    }
+
+    #[test]
+    fn round_header_is_the_ready_synchronizers_header() {
+        let ready = SynchronizerState::Ready(BlockHeader { number: 2, ..Default::default() });
+
+        assert_eq!(round_header_number(ready, true), Some(2));
+    }
+
+    #[test]
+    fn round_header_is_none_without_a_ready_synchronizer() {
+        let delayed = SynchronizerState::Delayed(BlockHeader { number: 2, ..Default::default() });
+
+        assert_eq!(round_header_number(delayed, true), None);
+    }
+
+    #[test]
+    fn round_header_is_none_when_the_ready_synchronizer_sent_nothing() {
+        let ready = SynchronizerState::Ready(BlockHeader { number: 2, ..Default::default() });
+
+        assert_eq!(round_header_number(ready, false), None);
+    }
+
+    #[test]
+    fn newest_header_is_the_newest_block_of_any_synchronizer() {
+        let partial = |index| BlockHeader {
+            number: 3,
+            partial_block_index: Some(index),
+            ..Default::default()
+        };
+        let state_msgs = HashMap::from([
+            ("older".to_owned(), message_at(1)),
+            ("first_partial".to_owned(), StateSyncMessage { header: partial(0), ..message_at(3) }),
+            ("second_partial".to_owned(), StateSyncMessage { header: partial(1), ..message_at(3) }),
+        ]);
+        let sync_states = HashMap::from([(
+            "older".to_owned(),
+            SynchronizerState::Delayed(BlockHeader { number: 1, ..Default::default() }),
+        )]);
+        let msg = FeedMessage::new(state_msgs, sync_states);
+
+        assert_eq!(msg.newest_header(), Some(&partial(1)));
+    }
+
+    #[test]
+    fn newest_header_is_the_deepest_revert() {
+        let revert_to = |number| BlockHeader { number, revert: true, ..Default::default() };
+        let state_msgs = HashMap::from([
+            ("newer".to_owned(), message_at(5)),
+            ("shallow".to_owned(), StateSyncMessage { header: revert_to(4), ..message_at(4) }),
+            ("deep".to_owned(), StateSyncMessage { header: revert_to(2), ..message_at(2) }),
+        ]);
+        let msg = FeedMessage::new(state_msgs, HashMap::new());
+
+        assert_eq!(msg.newest_header(), Some(&revert_to(2)));
+    }
 
     #[test]
     fn block_header_from_block_maps_block_fields() {

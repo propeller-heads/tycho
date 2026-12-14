@@ -67,6 +67,8 @@ struct DecoderState {
     current_block_number: u64,
     // Projects the block quotes decoded from a header are expected to execute in.
     projector: ExecutionBlockProjector,
+    // The block `decode` last priced block-sensitive states for.
+    execution_block: Option<BlockContext>,
 }
 
 impl DecoderState {
@@ -80,6 +82,7 @@ impl DecoderState {
             failed_components: HashSet::new(),
             current_block_number: 0,
             projector: ExecutionBlockProjector::new(chain),
+            execution_block: None,
         }
     }
 }
@@ -407,19 +410,11 @@ where
         let mut msg_failed_components = HashSet::new();
 
         // The block the client advanced the chain to. A round that advanced none carries only
-        // the messages of extractors behind the others, and takes the newest of their headers.
-        let header = msg
-            .round_header()
-            .or_else(|| {
-                msg.state_msgs
-                    .values()
-                    .map(|state_msg| &state_msg.header)
-                    .max_by_key(|header| {
-                        (*header)
-                            .clone()
-                            .block_number_or_timestamp()
-                    })
-            })
+        // the messages of extractors behind the others: it takes the header the same rule picks
+        // among them, and does not move the execution block.
+        let round_header = msg.round_header();
+        let header = round_header
+            .or_else(|| msg.newest_header())
             .ok_or_else(|| StreamDecodeError::Fatal("Missing block!".into()))?;
         let block_number = header
             .clone()
@@ -1101,9 +1096,13 @@ where
                 .contains(id)
         });
 
-        let execution_block = current_block
-            .as_ref()
-            .map(|header| state_guard.projector.project(header));
+        let execution_block = match round_header {
+            Some(_) => current_block
+                .as_ref()
+                .map(|header| state_guard.projector.project(header)),
+            None => state_guard.execution_block,
+        };
+        state_guard.execution_block = execution_block;
         if let Some(execution_block) = &execution_block {
             let decoder_state = &mut *state_guard;
             Self::refresh_execution_block(
@@ -1873,6 +1872,56 @@ mod tests {
         assert_eq!(update.block_number, 21_284_148);
         // Ethereum steps 12 s from the header's 1_732_771_835.
         assert_eq!(update.execution_block, Some(BlockContext::new(21_284_149, 1_732_771_847)));
+    }
+
+    /// A round in which `uniswap_v2` delivered nothing and is Delayed at block 21_284_148, and
+    /// only a lagging extractor sends its block 21_284_146.
+    fn round_without_a_ready_extractor() -> FeedMessage<BlockHeader> {
+        let mut msg = round_with_a_lagging_extractor(BlockHeader {
+            number: 21_284_146,
+            timestamp: 1_732_771_811,
+            ..Default::default()
+        });
+        let delta = msg
+            .state_msgs
+            .remove("uniswap_v2")
+            .expect("the delta's extractor");
+        msg.sync_states
+            .insert("uniswap_v2".to_owned(), SynchronizerState::Delayed(delta.header));
+        msg
+    }
+
+    #[tokio::test]
+    async fn test_decode_keeps_the_execution_block_in_a_round_without_a_ready_extractor() {
+        let decoder = setup_decoder(true).await;
+        decoder
+            .decode(&load_test_msg("uniswap_v2_snapshot"))
+            .await
+            .expect("decode failure");
+        decoder
+            .decode(&load_test_msg("uniswap_v2_delta"))
+            .await
+            .expect("decode failure");
+
+        let update = decoder
+            .decode(&round_without_a_ready_extractor())
+            .await
+            .expect("decode failure");
+
+        // The delta's projection: 12 s after block 21_284_148 at 1_732_771_835.
+        assert_eq!(update.execution_block, Some(BlockContext::new(21_284_149, 1_732_771_847)));
+    }
+
+    #[tokio::test]
+    async fn test_decode_reports_no_execution_block_before_a_ready_extractor() {
+        let decoder = setup_decoder(true).await;
+
+        let update = decoder
+            .decode(&round_without_a_ready_extractor())
+            .await
+            .expect("decode failure");
+
+        assert_eq!(update.execution_block, None);
     }
 
     #[tokio::test]
