@@ -721,14 +721,15 @@ where
         Self { state_msgs, sync_states }
     }
 
-    /// The header of the block this round advanced the chain to, the one the block synchronizer
-    /// advanced its block history by. Among the synchronizers that are Ready, a revert wins over
-    /// new blocks, the deepest if there are several. Otherwise the newest block wins: a sealed
-    /// block over the partials of the same block, and of those partials the latest.
+    /// The block history's new tip: the header of the block this round advanced the chain to,
+    /// which the block synchronizer advanced its block history by. Among the synchronizers that
+    /// are Ready, a revert wins over new blocks, the deepest if there are several. Otherwise the
+    /// newest block wins: a sealed block over the partials of the same block, and of those
+    /// partials the latest.
     ///
-    /// `None` when no synchronizer was Ready, so the round advanced nothing (it carries only
-    /// lagging synchronizers' messages), or when the winning Ready synchronizer sent no message.
-    pub fn round_header(&self) -> Option<&H> {
+    /// `None` when the round advanced nothing: no synchronizer was Ready (the round carries only
+    /// lagging synchronizers' messages), or the winning Ready synchronizer sent no message.
+    pub fn new_tip(&self) -> Option<&H> {
         round_key(
             self.sync_states
                 .iter()
@@ -738,26 +739,25 @@ where
         .map(|state_msg| &state_msg.header)
     }
 
-    /// The header that wins among all of the round's messages, whatever their synchronizers'
-    /// states, by the rule of [`Self::round_header`]. In a round that advanced nothing, the newest
-    /// of the lagging synchronizers' blocks. `None` when no message's header carries a block.
-    pub fn newest_header(&self) -> Option<&H>
+    /// The header that leads the round's messages, whatever their synchronizers' states, ranked
+    /// like [`Self::new_tip`]. It names the data of a round that advanced nothing, but unlike
+    /// `new_tip` does not mean the chain reached its block: it can be a lagging synchronizer's
+    /// header. `None` when no message's header carries a block.
+    pub fn leading_header(&self) -> Option<&H>
     where
         H: Clone,
     {
         round_key(
             self.state_msgs
-                .iter()
-                .filter_map(|(name, state_msg)| {
+                .values()
+                .filter_map(|state_msg| {
                     state_msg
                         .header
                         .clone()
                         .block()
-                        .map(|block| (name, block))
+                        .map(|block| (&state_msg.header, block))
                 }),
         )
-        .and_then(|name| self.state_msgs.get(name))
-        .map(|state_msg| &state_msg.header)
     }
 }
 
@@ -1368,9 +1368,9 @@ mod tests {
         }
     }
 
-    /// The round header of a round in which `lagging` is Delayed and sent its block 1, and
+    /// The new tip of a round in which `lagging` is Delayed and sent its block 1, and
     /// `ready` is in `state`, having sent its block 2 if `sent`.
-    fn round_header_number(state: SynchronizerState, sent: bool) -> Option<u64> {
+    fn new_tip_number(state: SynchronizerState, sent: bool) -> Option<u64> {
         let mut state_msgs = HashMap::from([("lagging".to_owned(), message_at(1))]);
         if sent {
             state_msgs.insert("ready".to_owned(), message_at(2));
@@ -1383,7 +1383,7 @@ mod tests {
             ),
         ]);
         FeedMessage::new(state_msgs, sync_states)
-            .round_header()
+            .new_tip()
             .map(|header| header.number)
     }
 
@@ -1391,12 +1391,12 @@ mod tests {
     #[case::ready_with_a_message(SynchronizerState::Ready(at(2)), true, Some(2))]
     #[case::no_ready_synchronizer(SynchronizerState::Delayed(at(2)), true, None)]
     #[case::ready_without_a_message(SynchronizerState::Ready(at(2)), false, None)]
-    fn test_round_header_is_the_ready_synchronizers_header(
+    fn test_new_tip_is_the_ready_synchronizers_header(
         #[case] state: SynchronizerState,
         #[case] sent: bool,
         #[case] expected: Option<u64>,
     ) {
-        assert_eq!(round_header_number(state, sent), expected);
+        assert_eq!(new_tip_number(state, sent), expected);
     }
 
     fn at(number: u64) -> BlockHeader {
@@ -1404,7 +1404,7 @@ mod tests {
     }
 
     #[test_log::test]
-    fn test_newest_header_is_the_newest_block_of_any_synchronizer() {
+    fn test_leading_header_is_the_newest_block_of_any_synchronizer() {
         let partial = |index| BlockHeader {
             number: 3,
             partial_block_index: Some(index),
@@ -1421,11 +1421,11 @@ mod tests {
         )]);
         let msg = FeedMessage::new(state_msgs, sync_states);
 
-        assert_eq!(msg.newest_header(), Some(&partial(1)));
+        assert_eq!(msg.leading_header(), Some(&partial(1)));
     }
 
     #[test_log::test]
-    fn test_newest_header_is_the_deepest_revert() {
+    fn test_leading_header_is_the_deepest_revert() {
         let revert_to = |number| BlockHeader { number, revert: true, ..Default::default() };
         let state_msgs = HashMap::from([
             ("newer".to_owned(), message_at(5)),
@@ -1434,12 +1434,12 @@ mod tests {
         ]);
         let msg = FeedMessage::new(state_msgs, HashMap::new());
 
-        assert_eq!(msg.newest_header(), Some(&revert_to(2)));
+        assert_eq!(msg.leading_header(), Some(&revert_to(2)));
     }
 
-    /// The round header of a round in which every synchronizer is Ready at its header and sent
+    /// The new tip of a round in which every synchronizer is Ready at its header and sent
     /// it, as a number and partial index.
-    fn ready_round_header(headers: &[BlockHeader]) -> Option<(u64, Option<u32>)> {
+    fn ready_new_tip(headers: &[BlockHeader]) -> Option<(u64, Option<u32>)> {
         let names = (0..headers.len()).map(|index| format!("synchronizer_{index}"));
         let state_msgs = names
             .clone()
@@ -1453,7 +1453,7 @@ mod tests {
             .map(|(name, header)| (name, SynchronizerState::Ready(header.clone())))
             .collect();
         FeedMessage::new(state_msgs, sync_states)
-            .round_header()
+            .new_tip()
             .map(|header| (header.number, header.partial_block_index))
     }
 
@@ -1465,15 +1465,15 @@ mod tests {
     #[case::the_latest_partial(vec![partial(3, 1), partial(3, 2)], (3, Some(2)))]
     #[case::a_sealed_block_over_its_partials(vec![partial(3, 2), at(3)], (3, None))]
     #[case::a_partial_of_a_newer_block_over_a_sealed_one(vec![at(3), partial(4, 0)], (4, Some(0)))]
-    fn test_round_header_ranks_new_blocks(
+    fn test_new_tip_ranks_new_blocks(
         #[case] headers: Vec<BlockHeader>,
         #[case] expected: (u64, Option<u32>),
     ) {
         // Each message has its own `HashMap` seed, so the order of its synchronizers varies.
         for _ in 0..20 {
-            assert_eq!(ready_round_header(&headers), Some(expected));
+            assert_eq!(ready_new_tip(&headers), Some(expected));
             let reversed: Vec<_> = headers.iter().rev().cloned().collect();
-            assert_eq!(ready_round_header(&reversed), Some(expected));
+            assert_eq!(ready_new_tip(&reversed), Some(expected));
         }
     }
 

@@ -400,11 +400,11 @@ where
     /// components
     ///
     /// The round advances the chain to the header of a synchronizer `msg.sync_states` lists as
-    /// Ready ([`FeedMessage::round_header`]). The update's execution block is the block after a
+    /// Ready ([`FeedMessage::new_tip`]). The update's execution block is the block after a
     /// sealed header, and the open block of a partial one. A message without a Ready
     /// synchronizer is a round that advanced nothing: its update carries the lagging
     /// extractors' changes, each from its own block, names the newest of those blocks
-    /// ([`FeedMessage::newest_header`]), and prices them for the previous execution block;
+    /// ([`FeedMessage::leading_header`]), and prices them for the previous execution block;
     /// before the first round with a Ready synchronizer, it has none. A message built outside a
     /// stream lists its extractor as Ready at the message's header.
     ///
@@ -435,9 +435,9 @@ where
         // The block the client advanced the chain to. A round that advanced none carries only
         // the messages of extractors behind the others: it takes the header the same rule picks
         // among them, and does not move the execution block.
-        let round_header = msg.round_header();
-        let header = round_header
-            .or_else(|| msg.newest_header())
+        let new_tip = msg.new_tip();
+        let header = new_tip
+            .or_else(|| msg.leading_header())
             .ok_or_else(|| StreamDecodeError::Fatal("Missing block!".into()))?;
         let block_number = header
             .clone()
@@ -1119,12 +1119,9 @@ where
                 .contains(id)
         });
 
-        let execution_block = match round_header {
-            Some(_) => current_block
-                .as_ref()
-                .map(|header| state_guard.projector.project(header)),
-            None => state_guard.execution_block,
-        };
+        let execution_block = new_tip
+            .and_then(|tip| tip.clone().block())
+            .map_or(state_guard.execution_block, |tip| Some(state_guard.projector.project(&tip)));
         state_guard.execution_block = execution_block;
         if let Some(execution_block) = &execution_block {
             let decoder_state = &mut *state_guard;
