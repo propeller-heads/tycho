@@ -721,11 +721,13 @@ where
         Self { state_msgs, sync_states }
     }
 
-    /// The header of the block this round advanced the chain to, as the synchronizer picked it:
-    /// among the synchronizers that are Ready, a revert wins over new blocks, the deepest if there
-    /// are several; otherwise the newest block, and of its partials the latest. `None` when no
-    /// synchronizer was Ready, so the round advanced nothing (it carries only lagging
-    /// synchronizers' messages), or when the Ready one sent no message.
+    /// The header of the block this round advanced the chain to, the one the block synchronizer
+    /// advanced its block history by. Among the synchronizers that are Ready, a revert wins over
+    /// new blocks, the deepest if there are several. Otherwise the newest block wins: a sealed
+    /// block over the partials of the same block, and of those partials the latest.
+    ///
+    /// `None` when no synchronizer was Ready, so the round advanced nothing (it carries only
+    /// lagging synchronizers' messages), or when the winning Ready synchronizer sent no message.
     pub fn round_header(&self) -> Option<&H> {
         round_key(
             self.sync_states
@@ -736,10 +738,9 @@ where
         .map(|state_msg| &state_msg.header)
     }
 
-    /// The header of the round's messages, whatever their synchronizers' states: the deepest
-    /// revert if one carries a revert, otherwise the newest block, and of its partials the
-    /// latest. In a round that advanced nothing, the newest of the lagging synchronizers'
-    /// blocks. `None` when no message's header carries a block.
+    /// The header that wins among all of the round's messages, whatever their synchronizers'
+    /// states, by the rule of [`Self::round_header`]. In a round that advanced nothing, the newest
+    /// of the lagging synchronizers' blocks. `None` when no message's header carries a block.
     pub fn newest_header(&self) -> Option<&H>
     where
         H: Clone,
@@ -773,12 +774,17 @@ fn ready_header(state: &SynchronizerState) -> Option<&BlockHeader> {
     }
 }
 
-/// Picks, among the Ready synchronizers' headers, the key of the one a round advances the block
-/// history by. A revert wins over new blocks, the deepest if there are several; otherwise the
-/// newest block, and of its partials the latest.
+/// How new blocks rank in [`round_key`]: by number, then a sealed block over its partials, then by
+/// partial index.
+type NewBlockOrder = (u64, bool, Option<u32>);
+
+/// Picks the key of the header that wins among `headers`: a revert over new blocks, the deepest
+/// if there are several; otherwise the newest block, a sealed one over the partials of the same
+/// block (as the block history orders them), and of those partials the latest. Of equal headers,
+/// the first revert and the last new block win.
 fn round_key<K, B: Borrow<BlockHeader>>(headers: impl IntoIterator<Item = (K, B)>) -> Option<K> {
     let mut deepest_revert: Option<(K, u64)> = None;
-    let mut newest: Option<(K, (u64, Option<u32>))> = None;
+    let mut newest: Option<(K, NewBlockOrder)> = None;
     for (key, header) in headers {
         let header = header.borrow();
         if header.revert {
@@ -789,7 +795,7 @@ fn round_key<K, B: Borrow<BlockHeader>>(headers: impl IntoIterator<Item = (K, B)
                 deepest_revert = Some((key, header.number));
             }
         } else {
-            let order = (header.number, header.partial_block_index);
+            let order = (header.number, !header.is_partial(), header.partial_block_index);
             if newest
                 .as_ref()
                 .is_none_or(|(_, newest_order)| order >= *newest_order)
@@ -1385,7 +1391,7 @@ mod tests {
     #[case::ready_with_a_message(SynchronizerState::Ready(at(2)), true, Some(2))]
     #[case::no_ready_synchronizer(SynchronizerState::Delayed(at(2)), true, None)]
     #[case::ready_without_a_message(SynchronizerState::Ready(at(2)), false, None)]
-    fn round_header_is_the_ready_synchronizers_header(
+    fn test_round_header_is_the_ready_synchronizers_header(
         #[case] state: SynchronizerState,
         #[case] sent: bool,
         #[case] expected: Option<u64>,
@@ -1398,7 +1404,7 @@ mod tests {
     }
 
     #[test_log::test]
-    fn newest_header_is_the_newest_block_of_any_synchronizer() {
+    fn test_newest_header_is_the_newest_block_of_any_synchronizer() {
         let partial = |index| BlockHeader {
             number: 3,
             partial_block_index: Some(index),
@@ -1419,7 +1425,7 @@ mod tests {
     }
 
     #[test_log::test]
-    fn newest_header_is_the_deepest_revert() {
+    fn test_newest_header_is_the_deepest_revert() {
         let revert_to = |number| BlockHeader { number, revert: true, ..Default::default() };
         let state_msgs = HashMap::from([
             ("newer".to_owned(), message_at(5)),
@@ -1429,6 +1435,46 @@ mod tests {
         let msg = FeedMessage::new(state_msgs, HashMap::new());
 
         assert_eq!(msg.newest_header(), Some(&revert_to(2)));
+    }
+
+    /// The round header of a round in which every synchronizer is Ready at its header and sent
+    /// it, as a number and partial index.
+    fn ready_round_header(headers: &[BlockHeader]) -> Option<(u64, Option<u32>)> {
+        let names = (0..headers.len()).map(|index| format!("synchronizer_{index}"));
+        let state_msgs = names
+            .clone()
+            .zip(headers)
+            .map(|(name, header)| {
+                (name, StateSyncMessage { header: header.clone(), ..message_at(header.number) })
+            })
+            .collect();
+        let sync_states = names
+            .zip(headers)
+            .map(|(name, header)| (name, SynchronizerState::Ready(header.clone())))
+            .collect();
+        FeedMessage::new(state_msgs, sync_states)
+            .round_header()
+            .map(|header| (header.number, header.partial_block_index))
+    }
+
+    fn partial(number: u64, index: u32) -> BlockHeader {
+        BlockHeader { number, partial_block_index: Some(index), ..Default::default() }
+    }
+
+    #[rstest::rstest]
+    #[case::the_latest_partial(vec![partial(3, 1), partial(3, 2)], (3, Some(2)))]
+    #[case::a_sealed_block_over_its_partials(vec![partial(3, 2), at(3)], (3, None))]
+    #[case::a_partial_of_a_newer_block_over_a_sealed_one(vec![at(3), partial(4, 0)], (4, Some(0)))]
+    fn test_round_header_ranks_new_blocks(
+        #[case] headers: Vec<BlockHeader>,
+        #[case] expected: (u64, Option<u32>),
+    ) {
+        // Each message has its own `HashMap` seed, so the order of its synchronizers varies.
+        for _ in 0..20 {
+            assert_eq!(ready_round_header(&headers), Some(expected));
+            let reversed: Vec<_> = headers.iter().rev().cloned().collect();
+            assert_eq!(ready_round_header(&reversed), Some(expected));
+        }
     }
 
     #[test_log::test]
