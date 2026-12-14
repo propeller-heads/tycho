@@ -307,6 +307,12 @@
         "0x71C2Ed90CC288229Be59F26b8B3EEF3C07d7ab99"
       ]
     },
+    "pamm:liquidfi": {
+      "contract": "LiquidfiExecutor",
+      "args": [
+        "0x114B11ae066A7785452c4570b42Fff1b7fa5b001"
+      ]
+    },
     "pancakeswap_infinity_cl": {
       "contract": "PancakeswapInfinityExecutor",
       "args": [
@@ -529,6 +535,12 @@
       "contract": "KipseliExecutor",
       "args": [
         "0x4cb2140C29518db6203f661B9F6dD60B68BB7f0d"
+      ]
+    },
+    "pamm:liquidfi": {
+      "contract": "LiquidfiExecutor",
+      "args": [
+        "0x114B11ae066A7785452c4570b42Fff1b7fa5b001"
       ]
     },
     "pancakeswap_infinity_cl": {

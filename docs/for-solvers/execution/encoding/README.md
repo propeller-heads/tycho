@@ -166,6 +166,32 @@ What to expect from the venue:
 - A load-balanced or reorging RPC can briefly serve an older block. The feed refuses blocks older than one it already
   read and withdraws books after a few seconds, and the route's `min_amount_out` covers the rest.
 
+#### LiquidFi swaps <a href="#liquidfi-swaps" id="liquidfi-swaps"></a>
+
+LiquidFi (`pamm:liquidfi`, PancakeSwap's pAMM on BSC and Base) needs no `user_data`. As with the other pAMMs, a swap
+carries no minimum of its own: the route's `min_amount_out` is the price check.
+
+A feed set up with discount vouchers puts one per direction in the component's static attributes
+(`voucher:<sold token>`), and its quotes for that direction include the discount. The encoder appends the voucher to the
+swap when the venue would accept it from the router encoding the swap: issued to that router, for the swap's direction,
+reusable, and with at least 15 seconds left. Otherwise the swap goes without it, at the standard price, at most the
+discount below the quote. If the venue still refuses the voucher when the swap lands (it expired in flight or was
+revoked), the executor makes the swap again at the standard price instead of reverting the route.
+
+What to expect from the venue:
+
+- LiquidFi prices each pair on chain from a price its operator pushes every few seconds, the volume the pair has
+  already taken since that push, and the vault's balances. Tycho samples the entry's `quoteExactInput` at several sizes
+  per block and interpolates between them, which never quotes more than the venue pays.
+- Each price is valid until a block the push names. A swap that lands after it reverts, as does one past the pair's
+  capacity for the current push or past what the vault holds of the output token. The venue never fills part of a swap
+  and keeps the rest of the input. Size each LiquidFi swap within the input limit its `protocol_state` reports in
+  `get_limits`.
+- All pairs pay out of one vault, and each pair's quote counts the vault's whole balance of its output token. When
+  several LiquidFi swaps in one solution or block together exceed that balance, a later one reverts.
+- A swap moves the rest of the same direction's curve, which a continued quote on the same state includes. A state
+  that the solution already filled in one direction refuses to quote the other.
+
 ### Swap Group <a href="#swap-group" id="swap-group"></a>
 
 Protocols like Uniswap V4 eliminate token transfers between consecutive swaps through flash accounting. If your solution

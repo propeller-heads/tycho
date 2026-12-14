@@ -56,6 +56,7 @@
     "uniswap_v3": "0x9833C03d2597210F51048310D9720C49cD7ab7dD"
   },
   "bsc": {
+    "pamm:liquidfi": "0xA27c7528240C739942284879e500D17d65A1F9b2",
     "rfq:native": "0x6874a7766055cD0882f7a55Ed7852eDc58AD9D81",
     "uniswap_v3": "0x9833C03d2597210F51048310D9720C49cD7ab7dD"
   },

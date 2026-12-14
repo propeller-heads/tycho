@@ -14,7 +14,7 @@ use tycho_execution::encoding::{
         testing_utils::MockRFQState,
         utils::{biguint_to_u256, write_calldata_to_file},
         ELFOMOFI_FALLBACK_PROTOCOL_SYSTEM, ELFOMOFI_PROTOCOL_SYSTEM, HANJI_ORDERBOOK_ATTRIBUTE,
-        HANJI_PROTOCOL_SYSTEM,
+        HANJI_PROTOCOL_SYSTEM, LIQUIDFI_PROTOCOL_SYSTEM,
     },
     models::{default_token, Solution, Swap, UserTransferType},
 };
@@ -4813,8 +4813,9 @@ fn elfomofi_swap(base: Bytes, token_in: Bytes, token_out: Bytes) -> Swap {
 /// Sells 0.1 WETH for USDC on ElFomoFi's Base book.
 #[test]
 fn test_single_encoding_strategy_elfomofi() {
-    write_route_on_base(
+    write_route(
         "test_single_encoding_strategy_elfomofi",
+        Chain::Base,
         100_000_000_000_000_000,
         vec![elfomofi_swap(weth_on_base(), weth_on_base(), usdc_on_base())],
     );
@@ -4824,8 +4825,9 @@ fn test_single_encoding_strategy_elfomofi() {
 /// book: the second hop is funded by the first hop's output.
 #[test]
 fn test_sequential_encoding_strategy_elfomofi() {
-    write_route_on_base(
+    write_route(
         "test_sequential_encoding_strategy_elfomofi",
+        Chain::Base,
         1_000_000,
         vec![
             elfomofi_swap(cbbtc_on_base(), cbbtc_on_base(), usdc_on_base()),
@@ -4853,8 +4855,9 @@ fn elfomofi_fallback_swap(base: Bytes, token_in: Bytes, token_out: Bytes, pool: 
 /// Sells 0.1 WETH for USDC through ElFomoFi's fallback router.
 #[test]
 fn test_single_encoding_strategy_elfomofi_fallback_sell_weth() {
-    write_route_on_base(
+    write_route(
         "test_single_encoding_strategy_elfomofi_fallback_sell_weth",
+        Chain::Base,
         100_000_000_000_000_000,
         vec![elfomofi_fallback_swap(
             weth_on_base(),
@@ -4868,8 +4871,9 @@ fn test_single_encoding_strategy_elfomofi_fallback_sell_weth() {
 /// Buys WETH with 300 USDC through ElFomoFi's fallback router.
 #[test]
 fn test_single_encoding_strategy_elfomofi_fallback_buy_weth() {
-    write_route_on_base(
+    write_route(
         "test_single_encoding_strategy_elfomofi_fallback_buy_weth",
+        Chain::Base,
         300_000_000,
         vec![elfomofi_fallback_swap(
             weth_on_base(),
@@ -4884,8 +4888,9 @@ fn test_single_encoding_strategy_elfomofi_fallback_buy_weth() {
 /// fallback router: the second hop is funded by the first hop's output.
 #[test]
 fn test_sequential_encoding_strategy_elfomofi_fallback() {
-    write_route_on_base(
+    write_route(
         "test_sequential_encoding_strategy_elfomofi_fallback",
+        Chain::Base,
         1_000_000,
         vec![
             elfomofi_fallback_swap(
@@ -4906,7 +4911,9 @@ fn test_sequential_encoding_strategy_elfomofi_fallback() {
 
 /// Writes the calldata of `swaps`, encoded as one route on Base for Bob, under `name`. The route
 /// sells `amount` of the first swap's input for the last swap's output, with a minimum of 1.
-fn write_route_on_base(name: &str, amount: u64, swaps: Vec<Swap>) {
+/// Writes the router call that sells `amount` of the first swap's input along `swaps` on
+/// `chain`, for BOB, with a minimum of one unit.
+fn write_route(name: &str, chain: Chain, amount: u128, swaps: Vec<Swap>) {
     let token_in = swaps[0].token_in().address.clone();
     let token_out = swaps
         .last()
@@ -4924,7 +4931,7 @@ fn write_route_on_base(name: &str, amount: u64, swaps: Vec<Swap>) {
         BigUint::from(1u8),
         swaps,
     );
-    write_solution_calldata(name, Chain::Base, &solution, None, 0);
+    write_solution_calldata(name, chain, &solution, None, 0);
 }
 
 fn weth_on_base() -> Bytes {
@@ -4937,6 +4944,59 @@ fn usdc_on_base() -> Bytes {
 
 fn cbbtc_on_base() -> Bytes {
     Bytes::from("0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf")
+}
+
+/// A swap on LiquidFi's BSC pair of USDT and `other`, selling `token_in` for `token_out`.
+fn liquidfi_swap(other: Bytes, token_in: Bytes, token_out: Bytes) -> Swap {
+    Swap::new(
+        ProtocolComponent {
+            protocol_system: LIQUIDFI_PROTOCOL_SYSTEM.into(),
+            chain: Chain::Bsc,
+            tokens: vec![usdt_on_bsc(), other],
+            ..Default::default()
+        },
+        default_token(token_in),
+        default_token(token_out),
+        BigUint::ZERO,
+    )
+}
+
+fn usdt_on_bsc() -> Bytes {
+    Bytes::from("0x55d398326f99059ff775485246999027b3197955")
+}
+
+fn wbnb_on_bsc() -> Bytes {
+    Bytes::from("0xbb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c")
+}
+
+fn usdc_on_bsc() -> Bytes {
+    Bytes::from("0x8ac76a51cc950d9822d68b83fe1ad97b32cd580d")
+}
+
+/// Sells 0.1 WBNB for USDT on LiquidFi's BSC WBNB pair.
+#[test]
+fn test_single_encoding_strategy_liquidfi() {
+    write_route(
+        "test_single_encoding_strategy_liquidfi",
+        Chain::Bsc,
+        100_000_000_000_000_000,
+        vec![liquidfi_swap(wbnb_on_bsc(), wbnb_on_bsc(), usdt_on_bsc())],
+    );
+}
+
+/// Sells 100 USDC for USDT on LiquidFi's BSC USDC pair, then that USDT for WBNB on its WBNB pair:
+/// the second hop is funded by the first hop's output.
+#[test]
+fn test_sequential_encoding_strategy_liquidfi() {
+    write_route(
+        "test_sequential_encoding_strategy_liquidfi",
+        Chain::Bsc,
+        100_000_000_000_000_000_000,
+        vec![
+            liquidfi_swap(usdc_on_bsc(), usdc_on_bsc(), usdt_on_bsc()),
+            liquidfi_swap(wbnb_on_bsc(), usdt_on_bsc(), wbnb_on_bsc()),
+        ],
+    );
 }
 
 /// A swap on BaiBai's `base` pair, selling `token_in` for `token_out`.
@@ -4958,8 +5018,9 @@ fn baibai_swap(base: Bytes, token_in: Bytes, token_out: Bytes) -> Swap {
 
 #[test]
 fn test_single_encoding_strategy_baibai_sell_base() {
-    write_route_on_base(
+    write_route(
         "test_single_encoding_strategy_baibai_sell_base",
+        Chain::Base,
         10_000_000_000_000_000,
         vec![baibai_swap(weth_on_base(), weth_on_base(), usdc_on_base())],
     );
@@ -4967,8 +5028,9 @@ fn test_single_encoding_strategy_baibai_sell_base() {
 
 #[test]
 fn test_single_encoding_strategy_baibai_buy_base() {
-    write_route_on_base(
+    write_route(
         "test_single_encoding_strategy_baibai_buy_base",
+        Chain::Base,
         10_000_000,
         vec![baibai_swap(weth_on_base(), usdc_on_base(), weth_on_base())],
     );
@@ -4986,8 +5048,9 @@ fn test_sequential_encoding_strategy_baibai() {
         )]),
         ..Default::default()
     };
-    write_route_on_base(
+    write_route(
         "test_sequential_encoding_strategy_baibai",
+        Chain::Base,
         100_000,
         vec![
             Swap::new(
@@ -5028,8 +5091,9 @@ fn hanji_swap(orderbook: &str, base_token: Bytes, quote_token: Bytes, sell_base:
 
 #[test]
 fn test_single_encoding_strategy_hanji_sell_eth() {
-    write_route_on_base(
+    write_route(
         "test_single_encoding_strategy_hanji_sell_eth",
+        Chain::Base,
         1_000_000_000_000_000_000,
         vec![hanji_swap(HANJI_ETH_USDC, eth(), usdc_on_base(), true)],
     );
@@ -5037,8 +5101,9 @@ fn test_single_encoding_strategy_hanji_sell_eth() {
 
 #[test]
 fn test_single_encoding_strategy_hanji_buy_eth() {
-    write_route_on_base(
+    write_route(
         "test_single_encoding_strategy_hanji_buy_eth",
+        Chain::Base,
         1_000_000_000,
         vec![hanji_swap(HANJI_ETH_USDC, eth(), usdc_on_base(), false)],
     );
@@ -5046,8 +5111,9 @@ fn test_single_encoding_strategy_hanji_buy_eth() {
 
 #[test]
 fn test_single_encoding_strategy_hanji_sell_cbbtc() {
-    write_route_on_base(
+    write_route(
         "test_single_encoding_strategy_hanji_sell_cbbtc",
+        Chain::Base,
         1_000_000,
         vec![hanji_swap(HANJI_CBBTC_USDC, cbbtc_on_base(), usdc_on_base(), true)],
     );
@@ -5055,8 +5121,9 @@ fn test_single_encoding_strategy_hanji_sell_cbbtc() {
 
 #[test]
 fn test_single_encoding_strategy_hanji_buy_cbbtc() {
-    write_route_on_base(
+    write_route(
         "test_single_encoding_strategy_hanji_buy_cbbtc",
+        Chain::Base,
         1_000_000_000,
         vec![hanji_swap(HANJI_CBBTC_USDC, cbbtc_on_base(), usdc_on_base(), false)],
     );
@@ -5065,8 +5132,9 @@ fn test_single_encoding_strategy_hanji_buy_cbbtc() {
 /// cbBTC/ETH has native ETH as its quote: selling cbBTC pays out native ETH.
 #[test]
 fn test_single_encoding_strategy_hanji_sell_cbbtc_for_eth() {
-    write_route_on_base(
+    write_route(
         "test_single_encoding_strategy_hanji_sell_cbbtc_for_eth",
+        Chain::Base,
         1_000_000,
         vec![hanji_swap(HANJI_CBBTC_ETH, cbbtc_on_base(), eth(), true)],
     );
@@ -5075,8 +5143,9 @@ fn test_single_encoding_strategy_hanji_sell_cbbtc_for_eth() {
 /// Buying cbBTC with native ETH sends it as `msg.value`.
 #[test]
 fn test_single_encoding_strategy_hanji_buy_cbbtc_with_eth() {
-    write_route_on_base(
+    write_route(
         "test_single_encoding_strategy_hanji_buy_cbbtc_with_eth",
+        Chain::Base,
         100_000_000_000_000_000,
         vec![hanji_swap(HANJI_CBBTC_ETH, cbbtc_on_base(), eth(), false)],
     );
@@ -5086,8 +5155,9 @@ fn test_single_encoding_strategy_hanji_buy_cbbtc_with_eth() {
 /// the first hop's output at the router, which it approves to the second orderbook.
 #[test]
 fn test_sequential_encoding_strategy_hanji() {
-    write_route_on_base(
+    write_route(
         "test_sequential_encoding_strategy_hanji",
+        Chain::Base,
         1_000_000_000_000_000_000,
         vec![
             hanji_swap(HANJI_ETH_USDC, eth(), usdc_on_base(), true),

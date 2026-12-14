@@ -22,12 +22,15 @@ use tycho_common::{
 
 use crate::{
     book::BookFeedConfig,
-    pamm::protocols::elfomofi::{
-        models::{
-            getAllOrderbooksCall, getAllOrderbooksReturn, CumulativeLevel, ElfomofiSupportedChain,
-            PairOrderbook,
+    pamm::{
+        ladder::Ladder,
+        protocols::elfomofi::{
+            models::{
+                getAllOrderbooksCall, getAllOrderbooksReturn, CumulativeLevel,
+                ElfomofiSupportedChain, PairOrderbook,
+            },
+            state::{BookSides, ElfomofiState},
         },
-        state::{BookSides, ElfomofiState, Ladder},
     },
     snapshot_feed::http::test_support::{spawn_http_server, MockHttpServer},
 };
