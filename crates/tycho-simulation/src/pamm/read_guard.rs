@@ -13,7 +13,7 @@ use crate::snapshot_feed::errors::FeedError;
 /// Reads refused in a row for an older block after which the guard takes the block read as its
 /// new highest. A node that served one inflated block number would otherwise refuse every later
 /// read, and a retrying feed would never recover.
-pub const MAX_ORDER_REFUSALS: u32 = 10;
+const MAX_ORDER_REFUSALS: u32 = 10;
 
 /// Refuses reads that are too old to publish, for one feed. `Debug` shows only its tuning.
 #[derive(derive_more::Debug)]

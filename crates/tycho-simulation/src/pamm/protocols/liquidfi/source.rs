@@ -165,8 +165,9 @@ struct StateRead {
     received_at: SystemTime,
     venue: Venue,
     pairs: Vec<PairRead>,
-    /// Directions whose voucher the entry refused while it quoted them without one.
-    refused_vouchers: Vec<Direction>,
+    /// Directions whose voucher the entry refused while it quoted them without one, with that
+    /// voucher's `pricingData`.
+    refused_vouchers: Vec<(Direction, Bytes)>,
 }
 
 impl HttpSource for LiquidfiBookSource {
@@ -182,8 +183,8 @@ impl HttpSource for LiquidfiBookSource {
         self.read_guard
             .check(read.block_number, read.block_timestamp, read.received_at)?;
         if let Some(vouchers) = &self.vouchers {
-            for direction in &read.refused_vouchers {
-                vouchers.forget(*direction);
+            for (direction, pricing_data) in &read.refused_vouchers {
+                vouchers.forget(*direction, pricing_data);
             }
         }
         let samples = self.sample(&read).await?;
@@ -308,14 +309,16 @@ impl LiquidfiBookSource {
             rest = remaining;
             let (plain, with_voucher) = results.split_at(PAIR_CALLS);
             let mut with_voucher = with_voucher.iter();
+            let probed = vouchers.clone();
             let tried =
                 vouchers.map(|voucher| voucher.and_then(|data| Some((data, with_voucher.next()?))));
             let name = pair.name();
             match decode_pair(pair, plain, tried) {
                 Ok((pair, refused)) => {
                     for direction in DIRECTIONS {
-                        if refused[index(direction)] {
-                            refused_vouchers.push(pair.pair.tokens(direction));
+                        let at = index(direction);
+                        if let (true, Some(data)) = (refused[at], &probed[at]) {
+                            refused_vouchers.push((pair.pair.tokens(direction), data.clone()));
                         }
                     }
                     pairs.push(pair);

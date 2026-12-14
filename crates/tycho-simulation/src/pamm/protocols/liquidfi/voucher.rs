@@ -281,9 +281,13 @@ impl Vouchers {
         if lock(&self.retry_at).is_some_and(|retry_at| now < retry_at) {
             return;
         }
+        let Some(now_secs) = unix_now() else {
+            warn!("the system clock reads before 1970; not asking for LiquidFi vouchers");
+            return;
+        };
         let due: Vec<Direction> = {
             let held = lock(&self.held);
-            let renew_by = unix_now() + REFRESH_BELOW_SECS;
+            let renew_by = now_secs + REFRESH_BELOW_SECS;
             directions
                 .iter()
                 .filter(|direction| match held.get(*direction) {
@@ -350,26 +354,38 @@ impl Vouchers {
     /// The `pricingData` of `direction`'s voucher, while it has at least [`USE_MIN_SECS`] left.
     pub(super) fn pricing_data(&self, direction: Direction) -> Option<Bytes> {
         match lock(&self.held).get(&direction)? {
-            Held::Voucher { pricing_data, deadline } if *deadline >= unix_now() + USE_MIN_SECS => {
+            Held::Voucher { pricing_data, deadline }
+                if unix_now().is_some_and(|now| *deadline >= now + USE_MIN_SECS) =>
+            {
                 Some(pricing_data.clone())
             }
             Held::Voucher { pricing_data: _, deadline: _ } | Held::Without { until: _ } => None,
         }
     }
 
-    /// Drops `direction`'s voucher after the entry refused it (revoked, or no longer signed by a
-    /// signer it trusts), and asks for another after [`RETRY_AFTER`].
-    pub(super) fn forget(&self, direction: Direction) {
+    /// Drops `direction`'s voucher after the entry refused `pricing_data` (revoked, or no longer
+    /// signed by a signer it trusts), and asks for another after [`RETRY_AFTER`]. Keeps a voucher
+    /// renewed since that one was probed.
+    pub(super) fn forget(&self, direction: Direction, pricing_data: &Bytes) {
+        let mut held = lock(&self.held);
+        let Some(Held::Voucher { pricing_data: held_data, deadline: _ }) = held.get(&direction)
+        else {
+            return;
+        };
+        if held_data != pricing_data {
+            return;
+        }
         warn!(from = %direction.0, to = %direction.1, "the LiquidFi entry refused a voucher; quoting without it");
-        lock(&self.held).insert(direction, Held::Without { until: Instant::now() + RETRY_AFTER });
+        held.insert(direction, Held::Without { until: Instant::now() + RETRY_AFTER });
     }
 }
 
-fn unix_now() -> u64 {
+/// Seconds since the epoch; `None` when the clock reads earlier, which holds no voucher usable.
+fn unix_now() -> Option<u64> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
+        .ok()
         .map(|elapsed| elapsed.as_secs())
-        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -504,11 +520,29 @@ mod tests {
         let vouchers = vouchers(service.url(), ROUTER);
         vouchers.refresh(&[SELL_WBNB]).await;
 
-        vouchers.forget(SELL_WBNB);
+        let refused = vouchers
+            .pricing_data(SELL_WBNB)
+            .unwrap();
+
+        vouchers.forget(SELL_WBNB, &refused);
 
         assert!(vouchers
             .pricing_data(SELL_WBNB)
             .is_none());
+    }
+
+    /// A refusal of an earlier voucher leaves the one renewed since in place.
+    #[tokio::test]
+    async fn a_renewed_voucher_outlives_the_refusal_of_its_predecessor() {
+        let service = voucher_service(100, vec![]).await;
+        let vouchers = vouchers(service.url(), ROUTER);
+        vouchers.refresh(&[SELL_WBNB]).await;
+        let renewed = vouchers.pricing_data(SELL_WBNB);
+
+        vouchers.forget(SELL_WBNB, &Bytes::from(vec![1u8; 32]));
+
+        assert_eq!(vouchers.pricing_data(SELL_WBNB), renewed);
+        assert!(renewed.is_some());
     }
 
     /// The service's answer to a firm request for both WETH/USDC directions on Base, recorded on
