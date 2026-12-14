@@ -76,10 +76,19 @@ contract TransferManager is Vault {
         permit2 = IAllowanceTransfer(permit2_);
     }
 
+    /// @notice How the input reaches the protocol, as the executor declares it.
     enum TransferType {
+        // The receiver gets the input by transfer: from the user's wallet on a
+        // wallet-funded first hop, from the previous sequential hop's output,
+        // or from the router's balance.
         Transfer,
+        // The executor sends native ETH as msg.value; the router only debits
+        // its delta.
         TransferNativeInExecutor,
+        // The router approves the receiver to pull the input, and the
+        // Dispatcher revokes what the protocol leaves unspent.
         ProtocolWillDebit,
+        // No transfer: a callback moves the input, or it is already in place.
         None
     }
 

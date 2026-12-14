@@ -397,6 +397,12 @@
       "contract": "AeroBasicExecutor",
       "args": []
     },
+    "ekubo_v3": {
+      "contract": "EkuboV3Executor",
+      "args": [
+        "0x550CFe1292d0D9c0d28f232b3F42Edb4439B1D09"
+      ]
+    },
     "fallback:rfq:metric": {
       "contract": "MetricFallbackExecutor",
       "args": [

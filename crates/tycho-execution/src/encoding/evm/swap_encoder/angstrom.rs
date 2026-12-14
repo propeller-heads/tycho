@@ -48,6 +48,8 @@ impl AttestationCache {
     /// The thread is only started when the Angstrom API is configured, and then runs for the
     /// lifetime of the process. Call this as early as possible so that the first encoded swap
     /// already finds a warm cache.
+    ///
+    /// The `ANGSTROM_*` environment variables are read once, on this first call.
     pub(crate) fn global() -> &'static Arc<Self> {
         CACHE.get_or_init(|| {
             let fetcher = ApiConfig::from_env().map(ApiConfig::into_fetcher);

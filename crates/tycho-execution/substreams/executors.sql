@@ -28,6 +28,7 @@ CREATE TABLE IF NOT EXISTS executors (
 );
 
 INSERT INTO executors (chain, address, protocol_systems) VALUES
+    ('arbitrum', '0x0fe4ab014b72051f969f53e22a35dbb48aa2766b', ARRAY['ekubo_v3']),
     ('arbitrum', '0x117aba0cc2fc158318cc5640a3f8da0c426cd4ab', ARRAY['native_wrapper']),
     ('arbitrum', '0x4828aebe49bb75ad455c944b3c88b675f04eaa01', ARRAY['rfq:metric']),
     ('arbitrum', '0x5df460efec4caca38d8115c6b36e9f7a6741ebcf', ARRAY['rfq:metric']),
@@ -118,6 +119,7 @@ INSERT INTO executors (chain, address, protocol_systems) VALUES
     ('ethereum', '0x11c1951e404e1a2a18a046f22501019a02c23d0b', ARRAY['erc4626']),
     ('ethereum', '0x128ba676f1426d0260f7f1eedd799777dbe12fdb', ARRAY['ekubo_v3']),
     ('ethereum', '0x17d76e5edbf549ce2ae7e106285b847f77dc1a6b', ARRAY['rfq:bebop']),
+    ('ethereum', '0x18e71f60393cc77dc7c418e1c8072eceb877bbd5', ARRAY['dollarstore']),
     ('ethereum', '0x19e49db786c87f4e46b10afb21c0c06d34270f98', ARRAY['hashflow']),
     ('ethereum', '0x1f6ecc09b7753b1f637ed702ade44b5ba034dd5a', ARRAY['rfq:bebop']),
     ('ethereum', '0x1f8b52899dcf1be69eafc754ca3e099ff15f03ae', ARRAY['liquidity_party', 'vm:liquidityparty']),

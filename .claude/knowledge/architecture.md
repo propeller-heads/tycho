@@ -3,7 +3,7 @@
 How tycho's layers depend on each other and what each one promises the next. An implementation
 session reads this file with the knowledge file of the layer it works in; a review applies the
 contract checks below to every change that touches a protocol in any layer, or a shared type or
-registry. The architecture itself is described in `.claude/CODEBASE.md`.
+registry.
 
 ## Contract checks
 
@@ -131,13 +131,14 @@ Applies: substreams, rust, solidity · look first at lines matching `eeee|native
 Checked by: ast-grep `rust-native-sentinel-literal`; ast-grep `rust-router-eth-address-outside-encoders`
 
 ### contract-dto-mirrored-in-python-client
-Source: `.claude/knowledge/python.md` § DTO Sync with Rust; `crates/tycho-common/CLAUDE.md` § Client Sync
+Source: `.claude/knowledge/python.md` § DTO Sync with Rust
 Spot: Diffs to crates/tycho-common/src/dto.rs, Chain variants or tycho-indexer services/rpc.rs without matching tycho-client-py/python/tycho_indexer_client/dto.py changes.
 Applies: rust, python
 Checked by: repo-script `chain-enum-mirrored`; pr-script `dto-mirrored-in-python-client`
 
 ### per-protocol-failure-isolation
-Source: `.claude/CODEBASE.md` § Key Architectural Patterns › Extractor-per-protocol
+Each protocol runs in its own extractor, which its `ExtractorSupervisor` rebuilds on failure, and one protocol's failure or backpressure never stalls or drops another's components: no loop or queue serves several protocols such that one blocks the rest, and an error pauses only the components it concerns.
+Why: One instance runs every protocol of a chain, so a shared failure path turns one protocol's bug into an outage of all of them.
 Spot: Single loops or queues serving several protocols where one's backpressure blocks the rest; error paths that pause or drop every component sharing an entrypoint or contract.
 Applies: rust
 

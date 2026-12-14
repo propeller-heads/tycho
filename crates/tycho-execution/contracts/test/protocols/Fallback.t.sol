@@ -410,8 +410,8 @@ contract PropAMMFallbackRouterTest is PropAMMFallbackRouterTestBase {
         return FORK_BLOCK;
     }
 
-    /// The enum ordinals are the protocol byte the encoder emits (the protocol
-    /// table in CLAUDE.md); reordering the enum must fail here, not silently.
+    /// The enum ordinals are the protocol byte the encoder emits in the
+    /// fallback swap data; reordering the enum must fail here, not silently.
     function testProtocolByteIsStable() public pure {
         assertEq(uint8(TychoFallbackRouter.FallbackProtocol.UniswapV2), 0);
         assertEq(uint8(TychoFallbackRouter.FallbackProtocol.UniswapV3), 1);

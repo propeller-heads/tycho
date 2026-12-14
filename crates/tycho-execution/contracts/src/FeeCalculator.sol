@@ -652,6 +652,8 @@ contract FeeCalculator is AccessControl, IFeeCalculator {
     /**
      * @dev Sets the part of the positive slippage surplus the router
      *      captures. The rest of the surplus stays in the swap output.
+     *      A client with a custom router positive slippage bps keeps it, so
+     *      zero here leaves capture on for those clients.
      * @param slippageBps Router positive slippage in fee units (100_000_000 = the full surplus)
      */
     function setRouterPositiveSlippageBps(uint32 slippageBps)
