@@ -244,7 +244,6 @@ where
     /// # Arguments
     ///
     /// * `id` - The database ID to lookup.
-    #[cfg(old_gateway)]
     fn try_get_value(&self, id: &i64) -> Result<E, StorageError> {
         self.map_enum
             .get(id)

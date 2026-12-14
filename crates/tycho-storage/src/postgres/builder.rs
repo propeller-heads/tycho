@@ -139,8 +139,6 @@ impl GatewayBuilder {
     }
 
     /// Builds a gateway for request handling, with no database writer.
-    ///
-    /// While the old gateway is off, this is a [`CachedGateway`] whose reads fail.
     pub async fn build_direct_gw(self) -> Result<CachedGateway, StorageError> {
         let chain = self.single_chain()?;
         let pool = postgres::new_rpc_pool(&self.database_url)?;
@@ -158,7 +156,7 @@ impl GatewayBuilder {
         spawn_status_gauges(pool.clone(), DIRECT_POOL, POOL_STATUS_PERIOD);
         let (tx, _) = mpsc::channel(10);
 
-        Ok(CachedGateway::new(tx, pool, instance_gw))
+        Ok(CachedGateway::new(tx, pool.clone(), instance_gw).with_pool(pool, DIRECT_POOL))
     }
 }
 
@@ -252,6 +250,7 @@ mod test_serial_db {
                 .expect("gateway should build");
 
             assert_eq!(plan_cache_mode(direct_gw.pool()).await, "force_custom_plan");
+            assert_eq!(direct_gw.pool_label(), DIRECT_POOL);
         })
         .await;
     }

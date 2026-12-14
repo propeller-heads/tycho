@@ -40,10 +40,6 @@ use super::PostgresError;
 use super::{schema, PostgresGateway, MAX_TS};
 
 /// A read-only `REPEATABLE READ` transaction, so every read in it sees the same database snapshot.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "no public gateway reads the instance tables yet")
-)]
 pub fn snapshot_transaction(
     conn: &mut AsyncPgConnection,
 ) -> TransactionBuilder<'_, AsyncPgConnection> {
@@ -82,7 +78,6 @@ pub async fn bound_snapshot_reads(conn: &mut AsyncPgConnection) -> Result<(), Po
 
 /// Plans every later statement of the current transaction with its bound values, so Postgres plans
 /// and locks only the instance leaves the values name. The setting ends with the transaction.
-#[cfg_attr(not(test), expect(dead_code, reason = "no read cache calls it until cut-over"))]
 pub async fn force_custom_plans(conn: &mut AsyncPgConnection) -> Result<(), PostgresError> {
     diesel::sql_query("SELECT set_config('plan_cache_mode', 'force_custom_plan', true)")
         .execute(conn)
