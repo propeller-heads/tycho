@@ -101,9 +101,10 @@ pub(crate) const MONTRA_HOOK_DISPATCH_GAS: u64 = 2_680;
 /// a quote is for, and reports a change when one of those two did or when the terms fail to
 /// compute before or after the move.
 ///
-/// That block's timestamp is the decoder's projection of the next block's. Elysium makes blocks
-/// about every 100 ms with whole-second timestamps, so the projection can be a second early or
-/// late, and early by a halt's length after one (`ExecutionBlockProjector`). Inside an anti-snipe
+/// That block's timestamp is the decoder's projection of the next block's
+/// (`Update::execution_block`). Elysium makes blocks about every 100 ms with whole-second
+/// timestamps, so the projection can be a second early or late, and early by a halt's length
+/// after one. Inside an anti-snipe
 /// window the buy rate falls by `(start - total) / window` pips per second, so a buy priced by a
 /// projection a second late is quoted at a rate up to one second's decay below what it pays (97,000
 /// pips for a 10-second window from 990,000 to 20,000; about 540 for 1,800 seconds), and its output

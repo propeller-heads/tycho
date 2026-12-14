@@ -1017,6 +1017,24 @@ mod tests {
         assert_eq!(logged, expected);
     }
 
+    // Robinhood's block 3 is stamped a second before block 2: each such header warns, and block
+    // 5 goes back again.
+    #[test]
+    fn a_timestamp_going_backwards_warns_every_time() {
+        let projector = ExecutionBlockProjector::new(Chain::Robinhood);
+        let timestamps = [1_000_000, 1_000_001, 1_000_000, 1_000_001, 1_000_000];
+
+        let logged = warnings(|| drop(wrong_projections(projector, timestamps)));
+
+        assert_eq!(
+            logged,
+            vec![
+                "execution block timestamp went backwards",
+                "execution block timestamp went backwards",
+            ]
+        );
+    }
+
     #[test]
     fn a_stale_fixed_interval_warns_once() {
         // Base on 100 ms blocks against its configured exact 200 ms: the phase breaks whenever a

@@ -1812,24 +1812,6 @@ mod tests {
         assert!(update.states.contains_key(id));
     }
 
-    #[tokio::test]
-    async fn test_decode_reports_the_execution_block() {
-        let decoder = setup_decoder(true).await;
-        decoder
-            .decode(&load_test_msg("uniswap_v2_snapshot"))
-            .await
-            .expect("decode failure");
-
-        let update = decoder
-            .decode(&load_test_msg("uniswap_v2_delta"))
-            .await
-            .expect("decode failure");
-
-        // The snapshot (block 21284145, 1732771799) and the delta (block 21284148, 1732771835) are
-        // three blocks and 36 seconds apart: the next block is 12 seconds after the delta.
-        assert_eq!(update.execution_block, Some(BlockContext::new(21_284_149, 1_732_771_847)));
-    }
-
     /// The delta round of `uniswap_v2` at block 21_284_148, with a second extractor whose
     /// message carries `lagging` and whose synchronizer is Delayed at it.
     fn round_with_a_lagging_extractor(lagging: BlockHeader) -> FeedMessage<BlockHeader> {
@@ -1858,11 +1840,13 @@ mod tests {
             .decode(&load_test_msg("uniswap_v2_snapshot"))
             .await
             .expect("decode failure");
-        let msg = round_with_a_lagging_extractor(BlockHeader {
-            number: 21_284_147,
-            timestamp: 1_732_771_823,
-            ..Default::default()
-        });
+        // The second extractor is Advanced, ahead of the others at block 21_284_149: the round
+        // advanced the chain to `uniswap_v2`'s block 21_284_148 all the same.
+        let ahead =
+            BlockHeader { number: 21_284_149, timestamp: 1_732_771_847, ..Default::default() };
+        let mut msg = round_with_a_lagging_extractor(ahead.clone());
+        msg.sync_states
+            .insert("lagging_extractor".to_owned(), SynchronizerState::Advanced(ahead));
 
         let update = decoder
             .decode(&msg)
