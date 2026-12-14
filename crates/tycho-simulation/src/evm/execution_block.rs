@@ -193,11 +193,19 @@ struct PhaseTracker {
     interval: Interval,
     /// Confirmed headers, oldest first, at most `interval.samples_kept()`.
     samples: VecDeque<Sample>,
+    /// Whether a header broke the chain's fixed schedule. One break proves the configured
+    /// interval stale, and it stays stale until a release ships another, so only the first one
+    /// warns.
+    stale_reported: bool,
 }
 
 impl PhaseTracker {
     fn new(interval: Interval) -> Self {
-        Self { interval, samples: VecDeque::with_capacity(interval.samples_kept()) }
+        Self {
+            interval,
+            samples: VecDeque::with_capacity(interval.samples_kept()),
+            stale_reported: false,
+        }
     }
 
     /// The whole seconds the block after the newest sample most likely gains.
@@ -284,41 +292,47 @@ impl PhaseTracker {
         }
     }
 
-    /// Logs a header that its phase does not explain: a warning when it breaks a fixed schedule,
-    /// as the configured interval is then stale, at debug level otherwise.
-    fn report(&self, number: u64, increment_secs: i128, followed: Followed) {
+    /// Logs a header that its phase does not explain. One that breaks a fixed schedule proves the
+    /// configured interval stale: the first such header warns, the rest log at debug level, as
+    /// do the headers of a chain without a schedule.
+    fn report(&mut self, number: u64, increment_secs: i128, followed: Followed) {
         let schedule = match self.interval {
             Interval::Fixed { schedule, .. } => Some(schedule),
             Interval::Measured { .. } => None,
         };
-        let interval = self.interval;
-        match (followed, schedule) {
-            (Followed::Narrowed(_), _) => {}
-            (Followed::TooSoon, Some(_)) => warn!(
-                number,
-                ?interval,
+        let broken = match (followed, schedule) {
+            (Followed::Narrowed(_), _) => return,
+            (Followed::TooSoon, Some(_)) => {
                 "execution blocks come faster than the chain's block interval"
-            ),
-            (Followed::Restarted(_), Some(Schedule::Exact)) => {
-                warn!(number, ?interval, "execution block off the chain's exact block interval")
             }
-            (Followed::TooLate, Some(Schedule::Exact)) => warn!(
-                number,
-                ?interval,
+            (Followed::Restarted(_), Some(Schedule::Exact)) => {
+                "execution block off the chain's exact block interval"
+            }
+            (Followed::TooLate, Some(Schedule::Exact)) => {
                 "execution block came later than the chain's exact block interval"
-            ),
+            }
             (Followed::Restarted(_) | Followed::TooLate, Some(Schedule::Slotted)) => {
-                warn!(number, ?interval, "execution block is off the chain's slot grid")
+                "execution block is off the chain's slot grid"
             }
             (Followed::Restarted(_), Some(Schedule::Minimum) | None) => {
-                debug!(number, increment_secs, "execution block phase contradicted, restarting")
+                debug!(number, increment_secs, "execution block phase contradicted, restarting");
+                return;
             }
             (Followed::TooSoon, None) => {
-                debug!(number, increment_secs, "execution block came too soon")
+                debug!(number, increment_secs, "execution block came too soon");
+                return;
             }
             (Followed::TooLate, Some(Schedule::Minimum) | None) => {
-                debug!(number, increment_secs, "execution block came too late")
+                debug!(number, increment_secs, "execution block came too late");
+                return;
             }
+        };
+        let interval = self.interval;
+        if self.stale_reported {
+            debug!(number, ?interval, "{broken}");
+        } else {
+            self.stale_reported = true;
+            warn!(number, ?interval, "{broken}");
         }
     }
 
@@ -362,9 +376,9 @@ impl PhaseTracker {
 ///
 /// A fixed interval also says which blocks are possible: none faster than the interval, none later
 /// on an exact schedule, none off the slot grid on a slotted one. A later header that breaks this
-/// logs a warning, as the configured interval is then stale. On a minimum schedule that takes a
-/// timestamp at least a second short of what the interval allows: a smaller shortfall restarts the
-/// phase at debug level.
+/// proves the configured interval stale: the first one logs a warning, the rest log at debug level.
+/// On a minimum schedule that takes a timestamp at least a second short of what the interval
+/// allows: a smaller shortfall restarts the phase at debug level.
 ///
 /// A block on schedule is projected at most a second off, at a second boundary the phase leaves
 /// open; a block that comes late, after a missed slot, a skipped turn or a halt, is projected early
@@ -945,7 +959,7 @@ mod tests {
     #[case::slotted_shorter_slots(
         Chain::Ethereum,
         vec![12, 6, 6],
-        vec!["execution blocks come faster than the chain's block interval"; 2],
+        vec!["execution blocks come faster than the chain's block interval"],
     )]
     #[case::slotted_off_the_grid(
         Chain::Ethereum,
@@ -986,6 +1000,19 @@ mod tests {
             .collect();
 
         assert_eq!(warnings(|| drop(wrong_projections(chain, &increments))), expected);
+    }
+
+    #[test]
+    fn a_stale_fixed_interval_warns_once() {
+        // Base on 100 ms blocks against its configured exact 200 ms: the phase breaks whenever a
+        // second boundary falls where the 200 ms schedule expects none, on many headers.
+        let increments: Vec<u64> = (1..400)
+            .map(|k| cadence_timestamp(k, 100, 0) - cadence_timestamp(k - 1, 100, 0))
+            .collect();
+
+        let logged = warnings(|| drop(wrong_projections(Chain::Base, &increments)));
+
+        assert_eq!(logged, vec!["execution block off the chain's exact block interval"]);
     }
 
     // Block 200 replaces or reverts a header the schedule did not expect, which no warning
