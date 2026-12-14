@@ -674,7 +674,7 @@ mod tests {
 
     /// Every chain section of the test executor file builds a registry, and each protocol in it
     /// resolves to an encoder holding the listed address, including chains that no encoding test
-    /// runs on.
+    /// runs on. The `subsidy` entry configures the subsidy encoder, not a protocol.
     #[test]
     fn test_executor_addresses_file_resolves_on_every_chain() {
         let executors = std::fs::read_to_string("config/test_executor_addresses.json").unwrap();
@@ -686,6 +686,9 @@ mod tests {
                 .add_default_encoders(Some(executors.clone()))
                 .unwrap_or_else(|err| panic!("no registry for {chain}: {err}"));
             for (protocol, address) in protocols {
+                if protocol == SUBSIDY_KEY {
+                    continue;
+                }
                 let encoder = registry
                     .get_encoder(&protocol)
                     .unwrap_or_else(|| panic!("no encoder for {protocol} on {chain}"));
