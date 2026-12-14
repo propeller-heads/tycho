@@ -69,8 +69,8 @@ pub enum ChainConfigError {
     Io(String),
     #[error("failed to parse chain config: {0}")]
     Parse(String),
-    #[error("chain '{0}': {BLOCK_INTERVAL_RANGE}")]
-    InvalidBlockInterval(String),
+    #[error("chain '{chain}': {BLOCK_INTERVAL_RANGE}, got {interval:?}")]
+    InvalidBlockInterval { chain: String, interval: Duration },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
@@ -197,7 +197,10 @@ impl<'de> DeserializeAs<'de, Duration> for BlockIntervalMillis {
         if is_valid_block_interval(duration) {
             Ok(duration)
         } else {
-            Err(serde::de::Error::custom(BLOCK_INTERVAL_RANGE))
+            Err(serde::de::Error::custom(format!(
+                "{BLOCK_INTERVAL_RANGE}, got {} ms",
+                duration.as_millis()
+            )))
         }
     }
 }
@@ -236,8 +239,9 @@ impl CustomChainConfig {
         wrapped_native: ChainTokenConfig,
         default_tvl_thresholds: TvlThresholds,
     ) -> Result<Self, ChainConfigError> {
-        if !is_valid_block_interval(block_timing.expected_interval()) {
-            return Err(ChainConfigError::InvalidBlockInterval(name.to_owned()));
+        let interval = block_timing.expected_interval();
+        if !is_valid_block_interval(interval) {
+            return Err(ChainConfigError::InvalidBlockInterval { chain: name.to_owned(), interval });
         }
         let name = ArrayString::from(name)
             .map_err(|e| ChainConfigError::NameTooLong(e.element().to_owned()))?;
@@ -497,20 +501,29 @@ chains:
     }
 
     #[rstest::rstest]
-    #[case::zero_minimum("      interval_ms: 5000\n", "      interval_ms: 0\n")]
+    #[case::zero_minimum("      interval_ms: 5000\n", "      interval_ms: 0\n", "got 0 ms")]
     #[case::zero_variable(
         "      type: minimum\n      interval_ms: 5000\n",
-        "      type: variable\n      average_ms: 0\n"
+        "      type: variable\n      average_ms: 0\n",
+        "got 0 ms"
     )]
-    #[case::over_a_day("      interval_ms: 5000\n", "      interval_ms: 86400001\n")]
-    fn a_block_interval_out_of_range_is_rejected(#[case] from: &str, #[case] to: &str) {
+    #[case::over_a_day(
+        "      interval_ms: 5000\n",
+        "      interval_ms: 86400001\n",
+        "got 86400001 ms"
+    )]
+    fn a_block_interval_out_of_range_is_rejected(
+        #[case] from: &str,
+        #[case] to: &str,
+        #[case] got: &str,
+    ) {
         let yaml = SAMPLE_YAML.replace(from, to);
 
         let error = ChainConfigRegistry::from_yaml_str(&yaml).unwrap_err();
 
-        assert!(error
-            .to_string()
-            .contains("a block interval must be whole milliseconds from 1 ms to 1 day"));
+        assert!(error.to_string().contains(&format!(
+            "a block interval must be whole milliseconds from 1 ms to 1 day, {got}"
+        )));
     }
 
     #[test]
@@ -518,27 +531,46 @@ chains:
         let yaml =
             SAMPLE_YAML.replace("      interval_ms: 5000\n", "      interval_ms: 86400000\n");
 
-        assert!(ChainConfigRegistry::from_yaml_str(&yaml).is_ok());
+        let registry = ChainConfigRegistry::from_yaml_str(&yaml).unwrap();
+
+        assert_eq!(
+            registry
+                .get("testchain")
+                .unwrap()
+                .block_timing,
+            BlockTiming::Minimum { interval: Duration::from_secs(86_400) }
+        );
     }
 
     #[rstest::rstest]
-    #[case::zero(BlockTiming::Variable { average: Duration::ZERO })]
-    #[case::under_a_millisecond(BlockTiming::Slotted { interval: Duration::from_nanos(500) })]
-    #[case::not_whole_milliseconds(BlockTiming::Minimum { interval: Duration::from_micros(1_500) })]
-    #[case::over_a_day(BlockTiming::Exact { interval: Duration::from_secs(86_401) })]
+    #[case::zero(BlockTiming::Variable { average: Duration::ZERO }, "0ns")]
+    #[case::under_a_millisecond(BlockTiming::Slotted { interval: Duration::from_nanos(500) }, "500ns")]
+    #[case::not_whole_milliseconds(
+        BlockTiming::Minimum { interval: Duration::from_micros(1_500) },
+        "1.5ms"
+    )]
+    #[case::over_a_day(BlockTiming::Exact { interval: Duration::from_secs(86_401) }, "86401s")]
     fn a_block_interval_out_of_range_is_rejected_at_construction(
         #[case] block_timing: BlockTiming,
+        #[case] got: &str,
     ) {
-        let config = CustomChainConfig::try_new(
+        let error = CustomChainConfig::try_new(
             "mychain",
             42,
             block_timing,
             ChainTokenConfig::try_new("0x00", "AAA", 18).unwrap(),
             ChainTokenConfig::try_new("0x01", "WAAA", 18).unwrap(),
             TvlThresholds::new(1.0, 2.0),
-        );
+        )
+        .unwrap_err();
 
-        assert_eq!(config, Err(ChainConfigError::InvalidBlockInterval("mychain".to_owned())));
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "chain 'mychain': a block interval must be whole milliseconds from 1 ms to 1 day, \
+                 got {got}"
+            )
+        );
     }
 
     #[test]

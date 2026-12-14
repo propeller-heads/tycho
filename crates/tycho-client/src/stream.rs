@@ -176,7 +176,7 @@ impl TychoStreamBuilder {
             Chain::Base => (1, 5, 20, 100),     // Typically closer to 0.2s
             Chain::Bsc => (1, 12, 50, 50),
             Chain::Unichain => (1, 10, 20, 100),
-            Chain::Polygon => (2, 12, 50, 100), // 1.5 s block time
+            Chain::Polygon => (2, 12, 50, 100), // Typically closer to 1.5s
             Chain::Plasma => (1, 10, 20, 100),  // ~1s block time
             Chain::Robinhood => (1, 5, 20, 100), // Typically closer to 0.1s
             Chain::Arc => (1, 5, 20, 100),      // Typically closer to 0.5s

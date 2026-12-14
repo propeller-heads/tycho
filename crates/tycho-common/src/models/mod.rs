@@ -679,13 +679,19 @@ impl Chain {
             // BEP-520 (millisecond timestamps) and BEP-619 (450 ms blocks), later for an
             // out-of-turn validator.
             Chain::Bsc => minimum(450),
-            Chain::Starknet => variable(1_700),
-            Chain::ZkSync => variable(4_700),
-            Chain::Arbitrum => variable(250),
-            Chain::Plasma => variable(1_000),
-            Chain::Robinhood => variable(100),
-            Chain::Arc => variable(500),
-            Chain::Elysium => variable(100),
+            // Arc: the proposer stamps the parent's time plus the target block time on a sub-second
+            // lattice, and re-anchors to its clock, later, after a failed round (circlefin/arc-node
+            // crates/malachite-app/src/schedule.rs, ADR-0007).
+            Chain::Arc => minimum(500),
+            // Plasma: no documented rule; mainnet headers are 1 s apart but for late episodes,
+            // never early (sampled 2026-12-14).
+            Chain::Plasma => minimum(1_000),
+            // Averages over 3,000 consecutive headers each, sampled in December 2026.
+            Chain::Starknet => variable(1_680),
+            Chain::ZkSync => variable(4_740),
+            Chain::Arbitrum => variable(272),
+            Chain::Robinhood => variable(101),
+            Chain::Elysium => variable(101),
             Chain::Custom(id) => try_resolve_custom(id, chain_registry())?.block_timing,
         })
     }
