@@ -132,8 +132,8 @@ impl LiquidfiSupportedChain {
     ///
     /// Measured by tycho-execution's `Liquidfi.t.sol` (`testGas*`, every account cold, each
     /// direction in its own test) and rounded up from the highest direction per chain: on BSC at
-    /// 138,509,000 selling USDC for USDT (186,173; the WBNB pair 172,548 to 178,111), and on Base
-    /// at 68,500,000 selling WETH for USDC (188,972; buying WETH 183,520). The gas tests assert
+    /// 138,509,000 selling USDC for USDT (186,105; the WBNB pair 172,480 to 178,043), and on Base
+    /// at 68,500,000 selling WETH for USDC (188,904; buying WETH 183,452). The gas tests assert
     /// each swap stays within its chain's value here; change both together, and re-measure when
     /// the entry or its pricing contract is upgraded.
     pub(super) fn swap_gas(self) -> u64 {
@@ -145,8 +145,13 @@ impl LiquidfiSupportedChain {
 
     /// [`Self::swap_gas`] for a swap carrying a discount voucher, which the venue checks against
     /// its signers: about 23k more. Measured the same way (`testVoucherGas*`, vouchers signed by a
-    /// signer the test registers): on BSC up to 209,819 (selling USDC for USDT) and on Base up to
-    /// 212,389 (selling WETH), rounded up.
+    /// signer the test registers): on BSC up to 209,723 (selling USDC for USDT) and on Base up to
+    /// 212,293 (selling WETH), rounded up.
+    ///
+    /// When the venue refuses the voucher at execution, the executor makes the swap again at the
+    /// standard price, which costs more than this and is not charged: up to 231,561 on BSC and
+    /// 228,646 on Base (`testRefusedVoucherGas*`, asserted within 232,000 and 229,000; change
+    /// those with these).
     pub(super) fn voucher_swap_gas(self) -> u64 {
         match self {
             LiquidfiSupportedChain::Bsc => 210_000,

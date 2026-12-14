@@ -48,14 +48,21 @@ interface ILiquidfiVoucherErrors {
 /// A discount voucher is optional: when the venue refuses the one a swap
 /// carries (expired in flight, revoked, signed by a signer it no longer trusts,
 /// above a lowered cap), the swap is made again at the standard price instead
-/// of reverting the route. The refused attempt reverts inside the entry, so the
-/// input is still there for the second one. Any other revert, such as one past
-/// the pair's capacity or on an expired price, reverts the swap as it is.
+/// of reverting the route, and `LiquidfiVoucherRefused` records why. The
+/// refused attempt reverts inside the entry, so the input is still there for
+/// the second one. Any other revert, such as one past the pair's capacity or on
+/// an expired price, reverts the swap as it is.
 contract LiquidfiExecutor is IExecutor {
     error LiquidfiExecutor__InvalidDataLength();
     error LiquidfiExecutor__InvalidToken();
     error LiquidfiExecutor__ZeroAmount();
     error LiquidfiExecutor__ZeroAddress();
+
+    /// @notice The venue refused a swap's discount voucher with the error
+    ///         `reason`, and the swap was made again at the standard price.
+    ///         Emitted from the router's address, since the router
+    ///         delegatecalls swap.
+    event LiquidfiVoucherRefused(bytes4 indexed reason);
 
     ILiquidfiEntry public immutable liquidfiEntry;
 
@@ -85,21 +92,17 @@ contract LiquidfiExecutor is IExecutor {
         if (amountIn == 0) revert LiquidfiExecutor__ZeroAmount();
         (address tokenIn, address tokenOut) = _decodeTokens(data);
         bytes calldata voucher = data[40:];
-        if (voucher.length == 0) {
-            // slither-disable-next-line unused-return The Dispatcher derives the output from balance diffs, not from return values.
-            liquidfiEntry.swapWithContractBalance(
-                tokenIn, tokenOut, 0, receiver, voucher
-            );
-            return;
-        }
         // slither-disable-next-line unused-return The Dispatcher derives the output from balance diffs, not from return values.
         try liquidfiEntry.swapWithContractBalance(
             tokenIn, tokenOut, 0, receiver, voucher
         ) {}
         catch (bytes memory reason) {
-            if (!_isVoucherRefusal(reason)) {
+            bytes4 refusal = _voucherRefusal(reason);
+            if (refusal == bytes4(0)) {
                 LowLevelCall.bubbleRevert(reason);
             }
+            // slither-disable-next-line reentrancy-events Reentrancy cannot happen: every router entry point is nonReentrant.
+            emit LiquidfiVoucherRefused(refusal);
             // slither-disable-next-line unused-return The Dispatcher derives the output from balance diffs, not from return values.
             liquidfiEntry.swapWithContractBalance(
                 tokenIn, tokenOut, 0, receiver, ""
@@ -129,28 +132,34 @@ contract LiquidfiExecutor is IExecutor {
         );
     }
 
-    /// @dev Whether `reason` is one of the venue's voucher refusals.
-    function _isVoucherRefusal(bytes memory reason)
+    /// @dev The error selector of `reason` when it is one of the venue's
+    /// voucher refusals, which take no arguments; zero otherwise.
+    function _voucherRefusal(bytes memory reason)
         internal
         pure
-        returns (bool)
+        returns (bytes4)
     {
-        if (reason.length != 4) return false;
+        if (reason.length != 4) return bytes4(0);
         // forge-lint: disable-next-line(unsafe-typecast) reason is exactly 4 bytes, checked above.
         bytes4 selector = bytes4(reason);
-        return selector == ILiquidfiVoucherErrors.DiscountExpired.selector
-            || selector == ILiquidfiVoucherErrors.DiscountExceedsCap.selector
-            || selector
-                == ILiquidfiVoucherErrors.DiscountCallerMismatch.selector
-            || selector
-                == ILiquidfiVoucherErrors.DiscountOriginMismatch.selector
-            || selector == ILiquidfiVoucherErrors.DiscountTokenMismatch.selector
-            || selector == ILiquidfiVoucherErrors.VoucherAlreadyUsed.selector
-            || selector
-                == ILiquidfiVoucherErrors.SingleUseVoucherRequiresOrigin
-                .selector
-            || selector
-                == ILiquidfiVoucherErrors.InvalidDiscountSignature.selector;
+        bool refused =
+            selector == ILiquidfiVoucherErrors.DiscountExpired.selector
+                || selector
+                    == ILiquidfiVoucherErrors.DiscountExceedsCap.selector
+                || selector
+                    == ILiquidfiVoucherErrors.DiscountCallerMismatch.selector
+                || selector
+                    == ILiquidfiVoucherErrors.DiscountOriginMismatch.selector
+                || selector
+                    == ILiquidfiVoucherErrors.DiscountTokenMismatch.selector
+                || selector
+                    == ILiquidfiVoucherErrors.VoucherAlreadyUsed.selector
+                || selector
+                    == ILiquidfiVoucherErrors.SingleUseVoucherRequiresOrigin
+                        .selector
+                || selector
+                    == ILiquidfiVoucherErrors.InvalidDiscountSignature.selector;
+        return refused ? selector : bytes4(0);
     }
 
     function _decodeTokens(bytes calldata data)

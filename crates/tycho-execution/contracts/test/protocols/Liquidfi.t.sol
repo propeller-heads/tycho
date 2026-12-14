@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-Fynd-License-1.1
 pragma solidity ^0.8.26;
 
+import {Vm} from "forge-std/Vm.sol";
 import {console} from "forge-std/console.sol";
 import {MockERC20} from "forge-std/mocks/MockERC20.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
@@ -9,8 +10,7 @@ import {TestUtils} from "../TestUtils.sol";
 import {ALICE_PK, Constants} from "../Constants.sol";
 import {
     LiquidfiExecutor,
-    ILiquidfiEntry,
-    ILiquidfiVoucherErrors
+    ILiquidfiEntry
 } from "@src/executors/LiquidfiExecutor.sol";
 import {TransferManager} from "@src/TransferManager.sol";
 import {
@@ -30,15 +30,24 @@ contract MockLiquidfiEntry is ILiquidfiEntry {
     bytes public data;
     uint256 public amountIn;
     uint256 public payout;
-    /// @dev The error a swap carrying data reverts with, when set.
-    bytes4 public refusal;
+    /// @dev Whether swaps revert, and then whether only those carrying data.
+    bool public reverts;
+    bool public revertsOnlyWithData;
+    /// @dev The revert data, returned as it is.
+    bytes public revertData;
 
     function setPayout(uint256 payout_) external {
         payout = payout_;
     }
 
-    function setRefusal(bytes4 refusal_) external {
-        refusal = refusal_;
+    /// @dev Reverts swaps that carry a voucher with `reason`.
+    function setRefusal(bytes memory reason) external {
+        (reverts, revertsOnlyWithData, revertData) = (true, true, reason);
+    }
+
+    /// @dev Reverts every swap with `reason`.
+    function setFailure(bytes memory reason) external {
+        (reverts, revertsOnlyWithData, revertData) = (true, false, reason);
     }
 
     function swapWithContractBalance(
@@ -48,10 +57,10 @@ contract MockLiquidfiEntry is ILiquidfiEntry {
         address receiver_,
         bytes calldata data_
     ) external returns (uint256, uint256) {
-        if (data_.length > 0 && refusal != bytes4(0)) {
-            bytes memory reason = abi.encodePacked(refusal);
+        if (reverts && (data_.length > 0 || !revertsOnlyWithData)) {
+            bytes memory reason = revertData;
             assembly {
-                revert(add(reason, 32), 4)
+                revert(add(reason, 32), mload(reason))
             }
         }
         fromToken = fromToken_;
@@ -170,29 +179,82 @@ contract LiquidfiExecutorTest is TestUtils, Constants {
         assertEq(entry.data(), voucher);
     }
 
-    /// @dev A voucher the venue refuses does not revert the swap: it is made
-    /// again without the voucher, at the standard price.
-    function testRetriesWithoutARefusedVoucher() public {
+    /// @dev The venue's voucher refusals, spelled out from the verified
+    /// `ILiquidFiPricing` rather than taken from the executor, and each found
+    /// in the live pricing implementation's bytecode on BSC and Base.
+    function _voucherRefusals() internal pure returns (bytes4[8] memory) {
+        return [
+            bytes4(keccak256("DiscountExpired()")),
+            bytes4(keccak256("DiscountExceedsCap()")),
+            bytes4(keccak256("DiscountCallerMismatch()")),
+            bytes4(keccak256("DiscountOriginMismatch()")),
+            bytes4(keccak256("DiscountTokenMismatch()")),
+            bytes4(keccak256("VoucherAlreadyUsed()")),
+            bytes4(keccak256("SingleUseVoucherRequiresOrigin()")),
+            bytes4(keccak256("InvalidDiscountSignature()"))
+        ];
+    }
+
+    /// @dev A voucher the venue refuses, for any of its refusals, does not
+    /// revert the swap: it is made again without the voucher, at the standard
+    /// price, and the refusal is recorded.
+    function testRetriesWithoutAVoucherForEveryRefusal() public {
+        bytes4[8] memory refusals = _voucherRefusals();
         entry.setPayout(7);
-        entry.setRefusal(ILiquidfiVoucherErrors.DiscountExpired.selector);
-        deal(TOKEN_IN, address(entry), 3);
-        executor.swap(
-            3, abi.encodePacked(_data(TOKEN_IN, TOKEN_OUT), hex"0bad"), BOB
-        );
-        assertEq(entry.data(), "");
-        assertEq(entry.amountIn(), 3);
-        assertEq(IERC20(TOKEN_OUT).balanceOf(BOB), 7);
+        for (uint256 i = 0; i < refusals.length; i++) {
+            entry.setRefusal(abi.encodePacked(refusals[i]));
+            deal(TOKEN_IN, address(entry), 3);
+            uint256 before = IERC20(TOKEN_OUT).balanceOf(BOB);
+            vm.expectEmit(address(executor));
+            emit LiquidfiExecutor.LiquidfiVoucherRefused(refusals[i]);
+            executor.swap(
+                3, abi.encodePacked(_data(TOKEN_IN, TOKEN_OUT), hex"0bad"), BOB
+            );
+            assertEq(entry.data(), "");
+            assertEq(entry.amountIn(), 3);
+            assertEq(IERC20(TOKEN_OUT).balanceOf(BOB) - before, 7);
+        }
     }
 
     /// @dev Any other revert of a swap carrying a voucher reverts as it is.
     function testOtherRevertsOfAVoucherSwapPassThrough() public {
-        bytes4 exceedsCapacity = bytes4(keccak256("ExceedsCapacity()"));
+        bytes memory exceedsCapacity =
+            abi.encodeWithSelector(bytes4(keccak256("ExceedsCapacity()")));
         entry.setRefusal(exceedsCapacity);
         deal(TOKEN_IN, address(entry), 3);
         vm.expectRevert(exceedsCapacity);
         executor.swap(
             3, abi.encodePacked(_data(TOKEN_IN, TOKEN_OUT), hex"0bad"), BOB
         );
+    }
+
+    /// @dev Only a refusal's bare selector is a refusal: one followed by
+    /// arguments, or a revert with no data at all, reverts as it is.
+    function testRevertsThatAreNotABareRefusalPassThrough() public {
+        bytes[2] memory reasons = [
+            abi.encodeWithSelector(
+                bytes4(keccak256("DiscountExpired()")), uint256(1)
+            ),
+            bytes("")
+        ];
+        for (uint256 i = 0; i < reasons.length; i++) {
+            entry.setRefusal(reasons[i]);
+            deal(TOKEN_IN, address(entry), 3);
+            vm.expectRevert(reasons[i]);
+            executor.swap(
+                3, abi.encodePacked(_data(TOKEN_IN, TOKEN_OUT), hex"0bad"), BOB
+            );
+        }
+    }
+
+    /// @dev A swap without a voucher reverts as the venue does.
+    function testARevertWithoutAVoucherPassesThrough() public {
+        bytes memory stalePrice =
+            abi.encodeWithSelector(bytes4(keccak256("StalePrice()")));
+        entry.setFailure(stalePrice);
+        deal(TOKEN_IN, address(entry), 3);
+        vm.expectRevert(stalePrice);
+        executor.swap(3, _data(TOKEN_IN, TOKEN_OUT), BOB);
     }
 
     /// @dev The Rust encoder's bytes decode to its tokens: WBNB for USDT.
@@ -350,6 +412,24 @@ abstract contract LiquidfiForkTest is TychoRouterTestSetup, LiquidfiDeployment {
         return abi.encode(voucher, abi.encodePacked(r, s, v));
     }
 
+    /// @dev The router recorded, since `vm.recordLogs`, that the venue refused
+    /// a voucher with `refusal`.
+    function _assertRefusalRecorded(bytes4 refusal) internal {
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        uint256 found;
+        for (uint256 i = 0; i < logs.length; i++) {
+            if (
+                logs[i].emitter == address(router)
+                    && logs[i].topics[0]
+                        == LiquidfiExecutor.LiquidfiVoucherRefused.selector
+            ) {
+                assertEq(logs[i].topics[1], bytes32(refusal));
+                found++;
+            }
+        }
+        assertEq(found, 1);
+    }
+
     /// @dev Sells `amountIn` through the test router with `pricingData` after
     /// the tokens, as the encoder sends a voucher, and returns what BOB got.
     function _voucherSwap(
@@ -402,15 +482,19 @@ abstract contract LiquidfiForkTest is TychoRouterTestSetup, LiquidfiDeployment {
             address(0xBEEF), tokenIn, tokenOut, ONE_BP, block.timestamp + 100
         );
         uint256 standard = _quote(tokenIn, tokenOut, amountIn);
+        vm.recordLogs();
         assertEq(
             _voucherSwap(tokenIn, tokenOut, amountIn, otherCaller), standard
         );
+        _assertRefusalRecorded(DISCOUNT_CALLER_MISMATCH);
         // The first swap moved the curve, so the second is quoted afresh.
         bytes memory expired = _voucher(
             address(router), tokenIn, tokenOut, ONE_BP, block.timestamp - 1
         );
         standard = _quote(tokenIn, tokenOut, amountIn);
+        vm.recordLogs();
         assertEq(_voucherSwap(tokenIn, tokenOut, amountIn, expired), standard);
+        _assertRefusalRecorded(DISCOUNT_EXPIRED);
 
         bytes memory valid = _voucher(
             address(router), tokenIn, tokenOut, ONE_BP, block.timestamp + 100
@@ -626,6 +710,21 @@ abstract contract LiquidfiForkTest is TychoRouterTestSetup, LiquidfiDeployment {
         _assertGas(tokenIn, tokenOut, amountIn, voucher, budget);
     }
 
+    /// @dev `_assertGas` for a swap whose voucher the venue refuses, issued to
+    /// another caller, which the executor then makes again at the standard
+    /// price: the refused attempt's gas on top of a standard swap.
+    function _assertRefusedVoucherGas(
+        address tokenIn,
+        address tokenOut,
+        uint256 amountIn,
+        uint256 budget
+    ) internal {
+        bytes memory voucher = _voucher(
+            address(0xBEEF), tokenIn, tokenOut, ONE_BP, block.timestamp + 100
+        );
+        _assertGas(tokenIn, tokenOut, amountIn, voucher, budget);
+    }
+
     function _assertGas(
         address tokenIn,
         address tokenOut,
@@ -653,6 +752,9 @@ contract LiquidfiBscTest is LiquidfiForkTest {
     uint256 internal constant BSC_SWAP_GAS = 187_000;
     /// @dev The simulation's `voucher_swap_gas` on BSC; change both together.
     uint256 internal constant BSC_VOUCHER_SWAP_GAS = 210_000;
+    /// @dev A swap whose voucher the venue refuses, as the simulation's
+    /// `voucher_swap_gas` documents it on BSC; change both together.
+    uint256 internal constant BSC_REFUSED_VOUCHER_GAS = 232_000;
     address internal constant USDT = 0x55d398326f99059fF775485246999027B3197955;
     address internal constant WBNB = 0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c;
     address internal constant USDC = 0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d;
@@ -810,6 +912,27 @@ contract LiquidfiBscTest is LiquidfiForkTest {
     function testVoucherGasBuyUsdc() public {
         _assertVoucherGas(USDT, USDC, 50 ether, BSC_VOUCHER_SWAP_GAS);
     }
+
+    /// @dev A refused voucher, each direction in its own test; the most it
+    /// costs on BSC, which the simulation documents next to
+    /// `voucher_swap_gas` but does not charge.
+    function testRefusedVoucherGasSellWbnb() public {
+        _assertRefusedVoucherGas(
+            WBNB, USDT, 0.05 ether, BSC_REFUSED_VOUCHER_GAS
+        );
+    }
+
+    function testRefusedVoucherGasBuyWbnb() public {
+        _assertRefusedVoucherGas(USDT, WBNB, 50 ether, BSC_REFUSED_VOUCHER_GAS);
+    }
+
+    function testRefusedVoucherGasSellUsdc() public {
+        _assertRefusedVoucherGas(USDC, USDT, 50 ether, BSC_REFUSED_VOUCHER_GAS);
+    }
+
+    function testRefusedVoucherGasBuyUsdc() public {
+        _assertRefusedVoucherGas(USDT, USDC, 50 ether, BSC_REFUSED_VOUCHER_GAS);
+    }
 }
 
 contract LiquidfiBaseTest is LiquidfiForkTest {
@@ -817,6 +940,9 @@ contract LiquidfiBaseTest is LiquidfiForkTest {
     uint256 internal constant BASE_SWAP_GAS = 189_000;
     /// @dev The simulation's `voucher_swap_gas` on Base; change both together.
     uint256 internal constant BASE_VOUCHER_SWAP_GAS = 213_000;
+    /// @dev A swap whose voucher the venue refuses, as the simulation's
+    /// `voucher_swap_gas` documents it on Base; change both together.
+    uint256 internal constant BASE_REFUSED_VOUCHER_GAS = 229_000;
     address internal constant WETH = 0x4200000000000000000000000000000000000006;
     address internal constant USDC = 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913;
 
@@ -882,6 +1008,19 @@ contract LiquidfiBaseTest is LiquidfiForkTest {
 
     function testVoucherGasBuyWeth() public {
         _assertVoucherGas(USDC, WETH, 100e6, BASE_VOUCHER_SWAP_GAS);
+    }
+
+    /// @dev A refused voucher, each direction in its own test; the most it
+    /// costs on Base, which the simulation documents next to
+    /// `voucher_swap_gas` but does not charge.
+    function testRefusedVoucherGasSellWeth() public {
+        _assertRefusedVoucherGas(
+            WETH, USDC, 0.1 ether, BASE_REFUSED_VOUCHER_GAS
+        );
+    }
+
+    function testRefusedVoucherGasBuyWeth() public {
+        _assertRefusedVoucherGas(USDC, WETH, 100e6, BASE_REFUSED_VOUCHER_GAS);
     }
 }
 
