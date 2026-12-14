@@ -4,6 +4,13 @@
       "contract": "AeroBasicExecutor",
       "args": []
     },
+    "dodo_amm_v2": {
+      "contract": "DodoAmmV2Executor",
+      "args": [
+        "0x7386F6F2375a38FBD1F4dA1d3eb39cd8dD8d1b40",
+        "0x2ebf1082215ab683deab4ee8ff50d42205db2059829b641717ab3f61f18d481a"
+      ]
+    },
     "dollarstore": {
       "contract": "DollarStoreExecutor",
       "args": ["0x825e1e13D804816b8ccdA405F1a7B7915461dDc4"]
@@ -233,6 +240,13 @@
       "contract": "PropAMMExecutor",
       "args": []
     },
+    "dodo_amm_v2": {
+      "contract": "DodoAmmV2Executor",
+      "args": [
+        "0x1909B6842964030aF3897bdf8ba760bD91439463",
+        "0x2ebf1082215ab683deab4ee8ff50d42205db2059829b641717ab3f61f18d481a"
+      ]
+    },
     "ekubo_v3": {
       "contract": "EkuboV3Executor",
       "args": [
@@ -397,6 +411,13 @@
       "contract": "AeroBasicExecutor",
       "args": []
     },
+    "dodo_amm_v2": {
+      "contract": "DodoAmmV2Executor",
+      "args": [
+        "0x38886EDE1Fc92886F9a11C37a1f5e75474858eaa",
+        "0x2ebf1082215ab683deab4ee8ff50d42205db2059829b641717ab3f61f18d481a"
+      ]
+    },
     "ekubo_v3": {
       "contract": "EkuboV3Executor",
       "args": [
@@ -450,6 +471,13 @@
     }
   },
   "polygon": {
+    "dodo_amm_v2": {
+      "contract": "DodoAmmV2Executor",
+      "args": [
+        "0x562723560131C47417dfcD6BB1A089E4D7C7943C",
+        "0x2ebf1082215ab683deab4ee8ff50d42205db2059829b641717ab3f61f18d481a"
+      ]
+    },
     "fallback:rfq:metric": {
       "contract": "MetricFallbackExecutor",
       "args": [
@@ -485,6 +513,13 @@
     }
   },
   "bsc": {
+    "dodo_amm_v2": {
+      "contract": "DodoAmmV2Executor",
+      "args": [
+        "0x562723560131C47417dfcD6BB1A089E4D7C7943C",
+        "0x2ebf1082215ab683deab4ee8ff50d42205db2059829b641717ab3f61f18d481a"
+      ]
+    },
     "ekubo_v3": {
       "contract": "EkuboV3Executor",
       "args": [
