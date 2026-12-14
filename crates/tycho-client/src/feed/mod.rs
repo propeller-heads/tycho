@@ -1294,7 +1294,6 @@ mod tests {
     use std::sync::Arc;
 
     use async_trait::async_trait;
-    use test_log::test;
     use tokio::sync::{oneshot, Mutex};
     use tycho_common::models::{token::Token, Chain};
 
@@ -1329,28 +1328,23 @@ mod tests {
             .map(|header| header.number)
     }
 
-    #[test]
-    fn round_header_is_the_ready_synchronizers_header() {
-        let ready = SynchronizerState::Ready(BlockHeader { number: 2, ..Default::default() });
-
-        assert_eq!(round_header_number(ready, true), Some(2));
+    #[rstest::rstest]
+    #[case::ready_with_a_message(SynchronizerState::Ready(at(2)), true, Some(2))]
+    #[case::no_ready_synchronizer(SynchronizerState::Delayed(at(2)), true, None)]
+    #[case::ready_without_a_message(SynchronizerState::Ready(at(2)), false, None)]
+    fn round_header_is_the_ready_synchronizers_header(
+        #[case] state: SynchronizerState,
+        #[case] sent: bool,
+        #[case] expected: Option<u64>,
+    ) {
+        assert_eq!(round_header_number(state, sent), expected);
     }
 
-    #[test]
-    fn round_header_is_none_without_a_ready_synchronizer() {
-        let delayed = SynchronizerState::Delayed(BlockHeader { number: 2, ..Default::default() });
-
-        assert_eq!(round_header_number(delayed, true), None);
+    fn at(number: u64) -> BlockHeader {
+        BlockHeader { number, ..Default::default() }
     }
 
-    #[test]
-    fn round_header_is_none_when_the_ready_synchronizer_sent_nothing() {
-        let ready = SynchronizerState::Ready(BlockHeader { number: 2, ..Default::default() });
-
-        assert_eq!(round_header_number(ready, false), None);
-    }
-
-    #[test]
+    #[test_log::test]
     fn newest_header_is_the_newest_block_of_any_synchronizer() {
         let partial = |index| BlockHeader {
             number: 3,
@@ -1371,7 +1365,7 @@ mod tests {
         assert_eq!(msg.newest_header(), Some(&partial(1)));
     }
 
-    #[test]
+    #[test_log::test]
     fn newest_header_is_the_deepest_revert() {
         let revert_to = |number| BlockHeader { number, revert: true, ..Default::default() };
         let state_msgs = HashMap::from([
@@ -1384,7 +1378,7 @@ mod tests {
         assert_eq!(msg.newest_header(), Some(&revert_to(2)));
     }
 
-    #[test]
+    #[test_log::test]
     fn block_header_from_block_maps_block_fields() {
         let block = Block {
             number: 42,
@@ -1757,7 +1751,7 @@ mod tests {
         }
     }
 
-    #[test(tokio::test)]
+    #[test_log::test(tokio::test)]
     async fn test_two_ready_synchronizers() {
         let (v2_sync, v3_sync, nanny_handle, mut rx) = setup_block_sync().await;
 
@@ -1799,7 +1793,7 @@ mod tests {
     /// history, a subsequent revert to a block *below* the advanced tip can no longer find its
     /// fork point and the whole stream terminates. Reinit must preserve the prior history so the
     /// revert still resolves.
-    #[test]
+    #[test_log::test]
     fn test_reinit_preserves_history_for_revert_below_advanced_tip() {
         // Old history: connected chain 323 -> 324 -> 325 (hash == number).
         let old_blocks = vec![
@@ -1838,7 +1832,7 @@ mod tests {
     /// genuinely detached (e.g. a synchronizer restarted and jumped ahead), the retained blocks do
     /// not connect to it and must still be discarded, leaving the history rooted at the advanced
     /// block rather than stitching together a discontinuous chain.
-    #[test]
+    #[test_log::test]
     fn test_reinit_discards_retained_history_on_detached_advanced_block() {
         let old_blocks = vec![
             full_header(323, 323, 322),
@@ -1878,7 +1872,7 @@ mod tests {
     /// partial of the next block links to the sealed hash, so the hash-based stitch in
     /// `BlockHistory::new` cannot connect it to anything retained and the rebuilt history is
     /// rooted at the advanced partial alone — every fork point below it is lost.
-    #[test]
+    #[test_log::test]
     fn test_reinit_preserves_history_for_partial_advanced_block() {
         // Old history: sealed 323 -> sealed 324 -> mid-block partial of 325 (ephemeral hash).
         let old_blocks = vec![
@@ -1918,7 +1912,7 @@ mod tests {
     /// for one more block, then a shallow (1-block) revert arrives. The revert must resolve;
     /// in prod it drained the whole history and killed the feed with "Reverting block's insert
     /// position not found! History exceeded".
-    #[test]
+    #[test_log::test]
     fn test_revert_below_tip_resolves_after_partial_advanced_reinit() {
         let old_blocks = vec![
             full_header(323, 323, 322),
@@ -1972,7 +1966,7 @@ mod tests {
         assert!(!latest.is_partial());
     }
 
-    #[test(tokio::test)]
+    #[test_log::test(tokio::test)]
     async fn test_delayed_synchronizer_catches_up() {
         let (v2_sync, v3_sync, nanny_handle, mut rx) = setup_block_sync().await;
 
@@ -2053,7 +2047,7 @@ mod tests {
         shutdown_block_synchronizer(nanny_handle, rx).await;
     }
 
-    #[test(tokio::test)]
+    #[test_log::test(tokio::test)]
     async fn test_different_start_blocks() {
         let v2_sync = MockStateSync::new();
         let v3_sync = MockStateSync::new();
@@ -2129,7 +2123,7 @@ mod tests {
         shutdown_block_synchronizer(jh, rx).await;
     }
 
-    #[test(tokio::test)]
+    #[test_log::test(tokio::test)]
     async fn test_synchronizer_fails_other_goes_stale() {
         let (_v2_sync, v3_sync, nanny_handle, mut sync_rx) =
             setup_block_sync_with_behaviour(MockBehavior::ExitImmediately, MockBehavior::Normal)
@@ -2170,7 +2164,7 @@ mod tests {
         );
     }
 
-    #[test(tokio::test)]
+    #[test_log::test(tokio::test)]
     async fn test_cleanup_timeout_warning() {
         // Verify that cleanup_synchronizers emits a warning when synchronizers timeout during
         // cleanup
@@ -2192,7 +2186,7 @@ mod tests {
         // cleanup completes even when some synchronizers timeout.
     }
 
-    #[test(tokio::test)]
+    #[test_log::test(tokio::test)]
     async fn test_one_synchronizer_goes_stale_while_other_works() {
         // Test Case 1: One protocol goes stale and is removed while another protocol works normally
         let (_v2_sync, v3_sync, nanny_handle, mut rx) = setup_block_sync().await;
@@ -2317,7 +2311,7 @@ mod tests {
     /// A stale stream must not hold each round for `block_time`. On a chain faster than its
     /// configured block time, that wait caps the feed at one block per `block_time`, and every
     /// other stream falls further behind the chain head.
-    #[test(tokio::test)]
+    #[test_log::test(tokio::test)]
     async fn test_round_with_stale_synchronizer() {
         let block_time = Duration::from_millis(300);
         let (v2_sync, _v3_sync, nanny_handle, mut rx) =
@@ -2339,7 +2333,7 @@ mod tests {
 
     /// The stale pass does not wait, so a recovering stream's header that lands just after the
     /// active ones is read a round later. The stream must still get back to Ready.
-    #[test(tokio::test)]
+    #[test_log::test(tokio::test)]
     async fn test_stale_synchronizer_recovers_with_late_header() {
         let block_time = Duration::from_millis(300);
         let (v2_sync, v3_sync, nanny_handle, mut rx) =
@@ -2399,7 +2393,7 @@ mod tests {
     /// A stale stream that comes back replaying its missed blocks stays stale while they are more
     /// than `max_missed_blocks` behind the tip. As Delayed it would hold every round until the
     /// replay caught up.
-    #[test(tokio::test)]
+    #[test_log::test(tokio::test)]
     async fn test_stale_synchronizer_replaying_old_blocks() {
         let block_time = Duration::from_millis(300);
         let (v2_sync, v3_sync, nanny_handle, mut rx) =
@@ -2442,7 +2436,7 @@ mod tests {
 
     /// With every stream stale there is no round to keep up with, so each round still waits
     /// `block_time` rather than spinning the main loop.
-    #[test(tokio::test)]
+    #[test_log::test(tokio::test)]
     async fn test_round_with_all_synchronizers_stale() {
         let block_time = Duration::from_millis(100);
         let (_v2_sync, _v3_sync, nanny_handle, mut rx) =
@@ -2482,7 +2476,7 @@ mod tests {
 
     /// With `skip_wait`, a Delayed stream reads the blocks already queued instead of returning
     /// nothing.
-    #[test(tokio::test)]
+    #[test_log::test(tokio::test)]
     async fn test_delayed_stream_with_skip_wait() {
         let (tx, rx) = mpsc::channel(SYNC_CHANNEL_CAPACITY);
         let id = ExtractorIdentity { chain: Chain::Ethereum, name: "uniswap-v2".to_string() };
@@ -2511,7 +2505,7 @@ mod tests {
 
     /// The startup timeout is set apart from the stale threshold, so a first message that takes
     /// longer than `block_time * max_missed_blocks` still starts the synchronizer.
-    #[test(tokio::test)]
+    #[test_log::test(tokio::test)]
     async fn test_startup_timeout() {
         let v2_sync = MockStateSync::new();
         // The stale threshold, and the default startup timeout, is 10 ms.
@@ -2543,7 +2537,7 @@ mod tests {
         shutdown_block_synchronizer(nanny_handle, rx).await;
     }
 
-    #[test(tokio::test)]
+    #[test_log::test(tokio::test)]
     async fn test_all_synchronizers_stale_loop_continues() {
         // When all synchronizers go stale simultaneously (simulating a WS reconnect), the
         // main loop must NOT exit — it should keep running and wait for recovery.
@@ -2612,7 +2606,7 @@ mod tests {
         assert!(nanny_result.is_ok(), "Nanny should complete after all synchronizers ended");
     }
 
-    #[test(tokio::test)]
+    #[test_log::test(tokio::test)]
     async fn test_all_synchronizers_recover_after_going_stale() {
         // Simulates a full WS reconnect: both synchronizers go stale, then reconnect
         // and send an advanced block. The main loop should rebase block history and resume.
@@ -2723,7 +2717,7 @@ mod tests {
             .expect("Nanny panicked");
     }
 
-    #[test(tokio::test)]
+    #[test_log::test(tokio::test)]
     async fn test_stale_synchronizer_recovers() {
         // Test Case 2: All protocols go stale and main loop exits gracefully
         let (v2_sync, v3_sync, nanny_handle, mut rx) = setup_block_sync().await;
@@ -2830,7 +2824,7 @@ mod tests {
         );
     }
 
-    #[test(tokio::test)]
+    #[test_log::test(tokio::test)]
     async fn test_all_synchronizer_advanced() {
         // Test the case were all synchronizers successfully recover but stream
         // from a disconnected future block.
@@ -2864,7 +2858,7 @@ mod tests {
         shutdown_block_synchronizer(nanny_handle, rx).await;
     }
 
-    #[test(tokio::test)]
+    #[test_log::test(tokio::test)]
     async fn test_one_synchronizer_advanced() {
         let (v2_sync, v3_sync, nanny_handle, mut rx) = setup_block_sync().await;
 
@@ -2896,7 +2890,7 @@ mod tests {
         shutdown_block_synchronizer(nanny_handle, rx).await;
     }
 
-    #[test(tokio::test)]
+    #[test_log::test(tokio::test)]
     async fn test_partial_blocks_normal_operation() {
         // Normal operation: partials with arbitrary index increments, then advance to next block
         // Scenario: block 1 → partials 0,3,7 for block 2 → partials 0,2 for block 3
@@ -2954,7 +2948,7 @@ mod tests {
         shutdown_block_synchronizer(nanny_handle, rx).await;
     }
 
-    #[test(tokio::test)]
+    #[test_log::test(tokio::test)]
     async fn test_partial_blocks_handles_reverts() {
         // Revert resets state and allows continuation on new fork with full blocks
         // Scenario: block 1 → block 2 → partials for block 3 → revert to 2 → full block 3
@@ -2993,7 +2987,7 @@ mod tests {
         shutdown_block_synchronizer(nanny_handle, rx).await;
     }
 
-    #[test(tokio::test)]
+    #[test_log::test(tokio::test)]
     async fn test_partial_blocks_delayed_synchronizer_catches_up() {
         // Delayed synchronizer catches up when receiving partial blocks
         // Scenario: v2 receives partials while v3 is delayed, then v3 catches up
@@ -3118,7 +3112,7 @@ mod tests {
     }
 
     /// Both streams deliver the revert in the same round. Control for the lagging case.
-    #[test(tokio::test)]
+    #[test_log::test(tokio::test)]
     async fn test_partial_revert_applied_when_streams_aligned() {
         let (v2, v3, nanny, mut rx) = setup_block_sync().await;
         advance_both(&v2, &v3, &mut rx, header_message(2)).await;
@@ -3137,7 +3131,7 @@ mod tests {
     /// revert: selecting `max_by_key(number)` over every stream's last header would pick v3's
     /// stale `#4 (partial 3)` and drop it, and the rebuilt `#4 (partial 0)` would then classify
     /// Delayed on both streams (the prod-fynd signature on Base).
-    #[test(tokio::test)]
+    #[test_log::test(tokio::test)]
     async fn test_partial_revert_applied_when_one_stream_lags() {
         let (v2, v3, nanny, mut rx) = setup_block_sync().await;
         advance_both(&v2, &v3, &mut rx, header_message(2)).await;
@@ -3176,7 +3170,7 @@ mod tests {
 
     /// Two reverts with different targets in one round: the deeper one wins, and the next block
     /// on that fork connects.
-    #[test(tokio::test)]
+    #[test_log::test(tokio::test)]
     async fn test_deeper_revert_wins_the_round() {
         let (v2, v3, nanny, mut rx) = setup_block_sync().await;
         advance_both(&v2, &v3, &mut rx, header_message(2)).await;
@@ -3204,7 +3198,7 @@ mod tests {
     /// v3 re-delivers the revert in a round where v2 is silent, so the revert header is the
     /// round's header a second time. On `main` that popped the tip (`Latest` + revert in `push`),
     /// leaving a history that could not resolve the next revert to block 3.
-    #[test(tokio::test)]
+    #[test_log::test(tokio::test)]
     async fn test_redelivered_revert_keeps_history() {
         let (v2, v3, nanny, mut rx) = setup_block_sync().await;
         advance_both(&v2, &v3, &mut rx, header_message(2)).await;
@@ -3234,7 +3228,7 @@ mod tests {
     /// A Delayed stream whose queue does not connect to the tip must report the first block above
     /// the tip, not consume until its deadline and report the last one. The stale-tip case on
     /// Base turned a one-block gap into a seven-block gap this way.
-    #[test(tokio::test)]
+    #[test_log::test(tokio::test)]
     async fn test_catch_up_stops_on_first_advanced_block() {
         let (v2, v3, nanny, mut rx) = setup_block_sync().await;
 
@@ -3274,7 +3268,7 @@ mod tests {
     /// instead of the round's real advance freezes the tip. The next block then classifies
     /// Advanced, the reinit finds a height gap and collapses the history to one block, which is
     /// the state a later revert dies on.
-    #[test(tokio::test)]
+    #[test_log::test(tokio::test)]
     async fn test_redelivered_revert_does_not_suppress_the_round() {
         let (v2, v3, nanny, mut rx) = setup_block_sync().await;
         advance_both(&v2, &v3, &mut rx, header_message(2)).await;
@@ -3320,7 +3314,7 @@ mod tests {
         shutdown_block_synchronizer(nanny, rx).await;
     }
 
-    #[test]
+    #[test_log::test]
     fn test_block_header_display_marks_reverts() {
         let mut header = revert_header_message(7).header;
         assert_eq!(header.to_string(), "Block #7 [0x07..] (revert)");
@@ -3333,7 +3327,7 @@ mod tests {
     /// A Delayed stream reads its backlog up to the tip and then a revert. The revert undoes
     /// from the tip, so it is fresh: the stream is Ready on it and the round applies it even
     /// though no Ready stream delivered it.
-    #[test(tokio::test)]
+    #[test_log::test(tokio::test)]
     async fn test_catch_up_revert_from_the_tip_is_fresh() {
         let (v2, v3, nanny, mut rx) = setup_block_sync().await;
         advance_both(&v2, &v3, &mut rx, header_message(2)).await;
@@ -3374,7 +3368,7 @@ mod tests {
 
     /// v3 lags two rounds, so its queue still holds the revert to 2 when v2 has already built
     /// 3' and 4' on the new fork. The replayed revert must not rewind the shared history.
-    #[test(tokio::test)]
+    #[test_log::test(tokio::test)]
     async fn test_replayed_revert_two_rounds_late_does_not_rewind_history() {
         let (v2, v3, nanny, mut rx) = setup_block_sync().await;
         advance_both(&v2, &v3, &mut rx, header_message(2)).await;
@@ -3436,7 +3430,7 @@ mod tests {
     /// Two extractors report the same undo of block 4's partials with different dropped-partial
     /// indices. The index is not part of the revert's identity: the lagging stream's copy is the
     /// revert already applied, and must not hold back the rebuilt block another stream delivers.
-    #[test(tokio::test)]
+    #[test_log::test(tokio::test)]
     async fn test_same_revert_with_another_dropped_index_does_not_hold_the_round() {
         let (v2, v3, nanny, mut rx) = setup_block_sync().await;
         advance_both(&v2, &v3, &mut rx, header_message(2)).await;
@@ -3464,7 +3458,7 @@ mod tests {
     /// The undo pattern seen on Base: the pending partials of the next block are dropped, the
     /// rebuilt block arrives sealed, and the same happens one block later. A different stream
     /// lags each undo by one round. Each revert must reach the history in the round it arrives.
-    #[test(tokio::test)]
+    #[test_log::test(tokio::test)]
     async fn test_back_to_back_partial_undos_with_alternating_lag() {
         let (v2, v3, nanny, mut rx) = setup_block_sync().await;
         advance_both(&v2, &v3, &mut rx, header_message(2)).await;
@@ -3515,7 +3509,7 @@ mod tests {
 
     /// After a jump the memory holds only block 5. An undo of block 6's partials targets block 5
     /// itself, whose parent the memory never held.
-    #[test(tokio::test)]
+    #[test_log::test(tokio::test)]
     async fn test_undo_to_the_first_block_after_a_jump_resolves() {
         let (v2, v3, nanny, mut rx) = setup_block_sync().await;
         // Both streams jump from block 1 to block 5; its parent, block 4, never arrived.
@@ -3536,7 +3530,7 @@ mod tests {
 
     /// A revert to a block the memory never held, whose parent is the tip: block 5 reached the
     /// client only inside a snapshot. The revert must append on top of block 4.
-    #[test(tokio::test)]
+    #[test_log::test(tokio::test)]
     async fn test_revert_to_an_unseen_block_on_the_tip_resolves() {
         let (v2, v3, nanny, mut rx) = setup_block_sync().await;
         advance_both(&v2, &v3, &mut rx, header_message(2)).await;
@@ -3552,7 +3546,7 @@ mod tests {
     /// synchronizer snapshots at sealed block 4 and emits partial 5(0): block 4 never arrives as a
     /// message. Then an undo to sealed 4, the rebuilt block 5 sealed, partial 6(0), and an undo to
     /// sealed 5.
-    #[test(tokio::test)]
+    #[test_log::test(tokio::test)]
     async fn test_undo_to_the_snapshot_block_after_a_resubscribe_resolves() {
         let (v2, v3, nanny, mut rx) = setup_block_sync().await;
         advance_both(&v2, &v3, &mut rx, header_message(2)).await;
@@ -3583,7 +3577,7 @@ mod tests {
 
     /// Full blocks. Both streams jump from block 1 to block 5, then a one-block reorg replaces
     /// block 5: revert to block 4, which the memory only knows as block 5's parent.
-    #[test(tokio::test)]
+    #[test_log::test(tokio::test)]
     async fn test_one_block_reorg_right_after_a_jump_resolves() {
         let (v2, v3, nanny, mut rx) = setup_block_sync().await;
         advance_both(&v2, &v3, &mut rx, header_message(5)).await;
@@ -3628,7 +3622,7 @@ mod tests {
 
     /// A lagging stream catches up on two blocks, and the second one introduces a token. The
     /// catch-up merges both messages, and the merged message must still carry the token.
-    #[test(tokio::test)]
+    #[test_log::test(tokio::test)]
     async fn test_lagging_catch_up_keeps_new_tokens() {
         let (v2, v3, nanny, mut rx) = setup_block_sync().await;
         advance_both(&v2, &v3, &mut rx, with_new_token(header_message(2), None)).await;
@@ -3663,7 +3657,7 @@ mod tests {
     /// A lagging stream reads an undo the history already applied, then the rebuilt block with a
     /// new token. The catch-up merges both messages, and the merged message must still carry
     /// the token.
-    #[test(tokio::test)]
+    #[test_log::test(tokio::test)]
     async fn test_applied_undo_merged_with_rebuilt_block_keeps_new_tokens() {
         let (v2, v3, nanny, mut rx) = setup_block_sync().await;
         for block in 2..=4 {
