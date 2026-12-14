@@ -119,6 +119,7 @@ INSERT INTO executors (chain, address, protocol_systems) VALUES
     ('ethereum', '0x11c1951e404e1a2a18a046f22501019a02c23d0b', ARRAY['erc4626']),
     ('ethereum', '0x128ba676f1426d0260f7f1eedd799777dbe12fdb', ARRAY['ekubo_v3']),
     ('ethereum', '0x17d76e5edbf549ce2ae7e106285b847f77dc1a6b', ARRAY['rfq:bebop']),
+    ('ethereum', '0x18e71f60393cc77dc7c418e1c8072eceb877bbd5', ARRAY['dollarstore']),
     ('ethereum', '0x19e49db786c87f4e46b10afb21c0c06d34270f98', ARRAY['hashflow']),
     ('ethereum', '0x1f6ecc09b7753b1f637ed702ade44b5ba034dd5a', ARRAY['rfq:bebop']),
     ('ethereum', '0x1f8b52899dcf1be69eafc754ca3e099ff15f03ae', ARRAY['liquidity_party', 'vm:liquidityparty']),

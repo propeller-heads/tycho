@@ -623,8 +623,7 @@ where
 
         // Known gap on a follower that lags the leader by more than the finality delay: an
         // uncommitted version reads the database at `Latest`, which can already hold the leader's
-        // newer commits (see crates/tycho-indexer/CLAUDE.md, "Why extractor messages must be
-        // broadcast to the RPC service").
+        // newer commits (see `ProtocolExtractor::reported_committed_height`).
         match request_version_commit_status {
             CommitStatus::Committed => {
                 Ok((Version(request_version.clone(), VersionKind::Last), None))
@@ -1122,8 +1121,7 @@ where
             Ok(component_data) => {
                 // Known gap: the window learns the committed height only from the next block
                 // message, so a component the database already holds can also come from the
-                // window here and appear twice (see "Why extractor messages must be broadcast to
-                // the RPC service" in crates/tycho-indexer/CLAUDE.md).
+                // window here and appear twice (see `DeltaWindow::uncommitted_blocks`).
                 let db_total = component_data.total.unwrap_or_default();
                 let total = db_total + count_to_i64(buffered_components.len());
                 let (_, page_limit) = page_window(&pagination_params)?;
@@ -1209,18 +1207,23 @@ where
         let (page_offset, page_limit) = page_window(&pagination_params)?;
 
         // For consistency, we pre-apply pagination to the component ids to ensure it's
-        // predetermined which components will appear on which page.
-        let mut paginated_component_ids: Option<Vec<String>> = None;
-        if let Some(component_ids) = request.component_ids {
-            paginated_component_ids = Some(
-                component_ids
-                    .iter()
-                    .skip(page_offset)
-                    .take(page_limit)
-                    .cloned()
-                    .collect(),
-            );
-        }
+        // predetermined which components will appear on which page. The gateway then gets no
+        // pagination, because it would apply the offset to the paginated ids again.
+        let (paginated_component_ids, gateway_pagination, ids_total) = match request.component_ids {
+            Some(component_ids) => (
+                Some(
+                    component_ids
+                        .iter()
+                        .skip(page_offset)
+                        .take(page_limit)
+                        .cloned()
+                        .collect(),
+                ),
+                None,
+                Some(count_to_i64(component_ids.len())),
+            ),
+            None => (None, Some(&pagination_params), None),
+        };
 
         let filter = EntryPointFilter {
             protocol_system: request.protocol_system,
@@ -1229,7 +1232,7 @@ where
 
         let traced_entry_points = self
             .db_gateway
-            .get_traced_entry_points_by_component(filter, Some(&pagination_params))
+            .get_traced_entry_points_by_component(filter, gateway_pagination)
             .await
             .map_err(|err| {
                 error!(error = %err, "Error while getting traced entry points.");
@@ -1260,8 +1263,8 @@ where
             pagination: PaginationResponse::new(
                 request.pagination.page,
                 request.pagination.page_size,
-                traced_entry_points
-                    .total
+                ids_total
+                    .or(traced_entry_points.total)
                     .unwrap_or_default(),
             ),
         })
@@ -1810,7 +1813,8 @@ fn lead_unconfirmed(writer_status: Option<&WriterStatus>) -> Option<String> {
 /// head, which means an extractor it streams has no block yet, or its newest block is older than
 /// the configured tolerance (60 seconds by default). Extractors that a follower does not stream do
 /// not count. These are the extractors whose history the leader syncs, and those the leader has
-/// not committed a block for yet.
+/// not committed a block for yet. Such a sync can last hours, and counting them would block a
+/// rolling update.
 #[utoipa::path(
     get,
     path = "/v1/ready",
@@ -3992,6 +3996,116 @@ mod tests {
                 .total_pages(),
             2
         );
+    }
+
+    #[test]
+    async fn test_get_traced_entry_points_pages_component_ids_once() {
+        let mut gw = MockGateway::new();
+        gw.expect_get_traced_entry_points_by_component()
+            .withf(|filter, pagination| {
+                filter.component_ids == Some(vec!["component_b".to_string()]) &&
+                    pagination.is_none()
+            })
+            .return_once(|_, _| {
+                Box::pin(async { Ok(WithTotal { entity: HashMap::new(), total: None }) })
+            });
+        let req_handler = RpcHandler::new(
+            gw,
+            None,
+            MockEntryPointTracer::new(),
+            PlansConfig::default(),
+            vec![],
+            vec![],
+            Arc::default(),
+        );
+
+        let request = dto::TracedEntryPointRequestBody {
+            chain: dto::Chain::Ethereum,
+            protocol_system: "uniswap_v2".to_string(),
+            component_ids: Some(vec![
+                "component_a".to_string(),
+                "component_b".to_string(),
+                "component_c".to_string(),
+            ]),
+            pagination: dto::PaginationParams { page: 1, page_size: 1 },
+        };
+
+        req_handler
+            .get_traced_entry_points(&request)
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    async fn test_get_traced_entry_points_total_is_number_of_component_ids() {
+        let mut gw = MockGateway::new();
+        gw.expect_get_traced_entry_points_by_component()
+            .return_once(|_, _| {
+                Box::pin(async { Ok(WithTotal { entity: HashMap::new(), total: Some(100) }) })
+            });
+        let req_handler = RpcHandler::new(
+            gw,
+            None,
+            MockEntryPointTracer::new(),
+            PlansConfig::default(),
+            vec![],
+            vec![],
+            Arc::default(),
+        );
+
+        let request = dto::TracedEntryPointRequestBody {
+            chain: dto::Chain::Ethereum,
+            protocol_system: "uniswap_v2".to_string(),
+            component_ids: Some(vec![
+                "component_a".to_string(),
+                "component_b".to_string(),
+                "component_c".to_string(),
+            ]),
+            pagination: dto::PaginationParams { page: 1, page_size: 1 },
+        };
+
+        let response = req_handler
+            .get_traced_entry_points(&request)
+            .await
+            .unwrap();
+
+        assert_eq!(response.pagination.total, 3);
+        assert_eq!(response.pagination.total_pages(), 3);
+    }
+
+    #[test]
+    async fn test_get_traced_entry_points_without_component_ids_passes_pagination() {
+        let mut gw = MockGateway::new();
+        gw.expect_get_traced_entry_points_by_component()
+            .withf(|filter, pagination| {
+                filter.component_ids.is_none() && *pagination == Some(&PaginationParams::new(2, 5))
+            })
+            .return_once(|_, _| {
+                Box::pin(async { Ok(WithTotal { entity: HashMap::new(), total: Some(11) }) })
+            });
+        let req_handler = RpcHandler::new(
+            gw,
+            None,
+            MockEntryPointTracer::new(),
+            PlansConfig::default(),
+            vec![],
+            vec![],
+            Arc::default(),
+        );
+
+        let request = dto::TracedEntryPointRequestBody {
+            chain: dto::Chain::Ethereum,
+            protocol_system: "uniswap_v2".to_string(),
+            component_ids: None,
+            pagination: dto::PaginationParams { page: 2, page_size: 5 },
+        };
+
+        let response = req_handler
+            .get_traced_entry_points(&request)
+            .await
+            .unwrap();
+
+        assert_eq!(response.pagination.total, 11);
     }
     #[test]
     async fn test_msg() {
