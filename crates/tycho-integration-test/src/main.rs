@@ -1142,6 +1142,21 @@ async fn process_update(
                 return Ok(());
             }
 
+            // A full block's states are priced for the block after it. A round that advanced
+            // nothing names a lagging block while its states stay priced for an earlier
+            // projection, so no block's state matches them.
+            let priced_for_next_block = protocol_update
+                .execution_block
+                .is_some_and(|block| block.number() == update_block_number + 1);
+            if !protocol_update.is_partial && !priced_for_next_block {
+                info!(
+                    "Update of block {update_block_number} is priced for {:?}, skipping.",
+                    protocol_update.execution_block
+                );
+                metrics::record_protocol_update_skipped();
+                return Ok(());
+            }
+
             let poll_interval = Duration::from_millis(cli.rpc_poll_interval_ms);
 
             let by_number =

@@ -264,9 +264,10 @@ impl PhaseTracker {
 ///   those headers explains (a halt, a change of block time) starts the measurement again.
 ///
 /// A block on schedule is projected at most a second off, at a second boundary the phase leaves
-/// open; a late block is projected early by its delay.
+/// open; a late block is projected early by its delay, and the first block after a variable chain
+/// speeds up late by up to the slower block time.
 /// `execution_block_projections_total{chain, outcome}` counts the projections from confirmed
-/// headers by `exact`, `early` and `late`.
+/// headers by `exact`, `early` and `late`, each when the next confirmed header names its block.
 pub struct ExecutionBlockProjector {
     chain: Chain,
     tracker: PhaseTracker,

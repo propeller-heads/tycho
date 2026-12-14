@@ -401,13 +401,16 @@ where
     ///
     /// The round advances the chain to the header of a synchronizer `msg.sync_states` lists as
     /// Ready ([`FeedMessage::round_header`]); the update then reports the next block as its
-    /// execution block. A message without a Ready synchronizer is a round that advanced nothing:
-    /// it keeps the previous execution block, or none before the first such round. A message built
-    /// outside a stream lists its extractor as Ready at the message's header.
+    /// execution block. A message without a Ready synchronizer is a round that advanced
+    /// nothing: its update carries the lagging extractors' changes at their newest block,
+    /// priced for the previous execution block; before the first round with a Ready
+    /// synchronizer, it has none. A message built outside a stream lists its extractor as Ready
+    /// at the message's header.
     ///
-    /// Fails with [`StreamDecodeError::Fatal`] when `msg.sync_states` is empty, as no stream sends
-    /// such a message, and when no message's header carries a block: the update takes its block
-    /// from them.
+    /// Fails with [`StreamDecodeError::Fatal`] when `msg.sync_states` is empty, which
+    /// tycho-client's `BlockSynchronizer` never sends: it starts only with at least one
+    /// synchronizer and lists every one in each round, ended ones included. Fails too when no
+    /// message's header carries a block: the update takes its block from them.
     pub async fn decode(&self, msg: &FeedMessage<H>) -> Result<Update, StreamDecodeError> {
         if msg.sync_states.is_empty() {
             return Err(StreamDecodeError::Fatal(
@@ -1906,7 +1909,9 @@ mod tests {
             .await
             .expect("decode failure");
 
-        // The delta's projection: 12 s after block 21_284_148 at 1_732_771_835.
+        // The update names the lagging block, and keeps the delta's projection: 12 s after block
+        // 21_284_148 at 1_732_771_835.
+        assert_eq!(update.block_number, 21_284_146);
         assert_eq!(update.execution_block, Some(BlockContext::new(21_284_149, 1_732_771_847)));
     }
 
