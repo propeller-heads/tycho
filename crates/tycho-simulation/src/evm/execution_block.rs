@@ -44,6 +44,30 @@ impl PhaseBounds {
         (lo < hi).then_some(Self { lo, hi })
     }
 
+    /// These bounds after more than `blocks` slots of `step_micros`, some left empty, over which
+    /// a timestamp gained `increment_secs`: the span of the bounds of every slot count that
+    /// keeps a phase in `[0, 1s)`. `None` when none does.
+    ///
+    /// `slots` slots shift the bounds by `slots·step - increment·1s`, which keeps some phase in
+    /// `[0, 1s)` exactly when it lies in `(-hi, 1s - lo)`. The shift grows with `slots`, so the
+    /// counts that fit run unbroken from the first to the last: the first sets `lo`, the last
+    /// `hi`.
+    fn after_skipped_slots(
+        self,
+        blocks: i128,
+        increment_secs: i128,
+        step_micros: i128,
+    ) -> Option<Self> {
+        let increment_micros = increment_secs * SEC;
+        let first = (blocks + 1).max((increment_micros - self.hi).div_euclid(step_micros) + 1);
+        let last = (increment_micros + SEC - self.lo - 1).div_euclid(step_micros);
+        let shift = |slots: i128| slots * step_micros - increment_micros;
+        (first <= last).then(|| Self {
+            lo: (self.lo + shift(first)).max(0),
+            hi: (self.hi + shift(last)).min(SEC),
+        })
+    }
+
     /// The whole seconds a timestamp most likely gains over `step_micros` of real time: the
     /// second holding the middle of `[lo, hi)` a step on holds most of it, the earlier one on a
     /// tie.
@@ -131,17 +155,12 @@ impl PhaseTracker {
         let shift = |steps: i128| steps * step_micros - increment_secs * SEC;
         let mut narrowed = reference.phase.moved(shift(blocks));
         if narrowed.is_none() && matches!(self.timing, BlockTiming::Slotted { .. }) {
-            // Fewer than increment + 1 seconds passed between the headers, so no more slots than
-            // fit in them were skipped. The bounds span every count that fits.
-            narrowed = (blocks + 1..=(increment_secs + 1) * SEC / step_micros)
-                .filter_map(|slots| reference.phase.moved(shift(slots)))
-                .reduce(|span, bounds| PhaseBounds {
-                    lo: span.lo.min(bounds.lo),
-                    hi: span.hi.max(bounds.hi),
-                });
+            narrowed = reference
+                .phase
+                .after_skipped_slots(blocks, increment_secs, step_micros);
         }
-        // A header at or below the reference replaces it, and a fork's block can carry any
-        // timestamp: only a later block is held to the schedule.
+        // A header at or below the reference has replaced it (see `observe`), and a fork's
+        // block can carry any timestamp: only a later block is held to the schedule.
         if blocks > 0 {
             if !self.rate_explains(blocks, increment_secs) {
                 debug!(number, increment_secs, "execution block ends the measured run");
@@ -207,8 +226,10 @@ impl PhaseTracker {
     fn rate_explains(&self, blocks: i128, increment_secs: i128) -> bool {
         self.span()
             .is_none_or(|(secs, span_blocks)| {
-                (secs - 1) * blocks < (increment_secs + 1) * span_blocks &&
-                    (secs + 1) * blocks > (increment_secs - 1) * span_blocks
+                (secs - 1).saturating_mul(blocks) <
+                    (increment_secs + 1).saturating_mul(span_blocks) &&
+                    (secs + 1).saturating_mul(blocks) >
+                        (increment_secs - 1).saturating_mul(span_blocks)
             })
     }
 
@@ -558,6 +579,77 @@ mod tests {
             tracker.phase_after(Sample { number: 0, timestamp: 0, phase }, blocks, increment_secs);
 
         assert_eq!(after, expected);
+    }
+
+    // 0.4 s slots from a phase of [0.3, 0.4) s, one block on, a second later: two, three or four
+    // slots keep a phase in the second, at [0.1, 0.2), [0.5, 0.6) and [0.9, 1.0) s.
+    #[test]
+    fn skipped_slots_span_every_count_that_fits() {
+        let phase = PhaseBounds { lo: 300_000, hi: 400_000 };
+
+        assert_eq!(
+            phase.after_skipped_slots(1, 1, 400_000),
+            Some(PhaseBounds { lo: 100_000, hi: 1_000_000 })
+        );
+    }
+
+    /// Every slot count tried in turn, from one more than `blocks` to as many as fit in
+    /// `increment_secs + 1` seconds.
+    fn after_skipped_slots_one_by_one(
+        phase: PhaseBounds,
+        blocks: i128,
+        increment_secs: i128,
+        step_micros: i128,
+    ) -> Option<PhaseBounds> {
+        (blocks + 1..=(increment_secs + 1) * SEC / step_micros)
+            .filter_map(|slots| phase.moved(slots * step_micros - increment_secs * SEC))
+            .reduce(|span, bounds| PhaseBounds {
+                lo: span.lo.min(bounds.lo),
+                hi: span.hi.max(bounds.hi),
+            })
+    }
+
+    #[test]
+    fn skipped_slots_match_trying_every_count() {
+        let tenths = (0..=10).map(|tenth| tenth * 100_000);
+        for step_micros in [300_000, 400_000, 700_000, 1_000_000, 1_500_000, 12_000_000] {
+            for lo in tenths.clone() {
+                for hi in tenths.clone().filter(|&hi| hi > lo) {
+                    let phase = PhaseBounds { lo, hi };
+                    for blocks in 1..=3 {
+                        for increment_secs in 0..=40 {
+                            assert_eq!(
+                                phase.after_skipped_slots(blocks, increment_secs, step_micros),
+                                after_skipped_slots_one_by_one(
+                                    phase,
+                                    blocks,
+                                    increment_secs,
+                                    step_micros
+                                ),
+                                "{phase:?}, {blocks} blocks, {increment_secs} s, {step_micros} µs"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // A header far in the future, as a corrupt one could carry, is judged in constant time and
+    // projected one block interval on: 0.2 s and Robinhood's 101 ms average stay in the second
+    // of a phase they know nothing of, 12 s are 12 s.
+    #[rstest]
+    #[case::exact(Chain::Base, (5_000_002, 0))]
+    #[case::slotted(Chain::Ethereum, (5_000_002, 12))]
+    #[case::variable(Chain::Robinhood, (5_000_002, 0))]
+    fn a_header_far_in_the_future_is_projected(#[case] chain: Chain, #[case] expected: (u64, u64)) {
+        let mut projector = ExecutionBlockProjector::new(chain);
+        projector.project(&header_at(5_000_000, 1_000_000));
+        let far = u64::MAX / 2;
+
+        let projected = projector.project(&header_at(5_000_001, far));
+
+        assert_eq!((projected.number(), projected.timestamp() - far), expected);
     }
 
     /// The (matched, scored) projections recorded headers replay at, scored from the 130th
