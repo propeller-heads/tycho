@@ -29,16 +29,8 @@ These reads use the instance tables: `get_protocol_components`, `get_component_t
 `get_block` (the shared `public.block` table) and `get_state` (the extraction state of the bound
 instance; an unbound gateway returns `StorageError::Unexpected`).
 
-These calls still fail with `StorageError::Unsupported` (`old_gateway_off`), and so does a batch
-without an instance:
-
-| Calls | Owner |
-|---|---|
-| `delete_contract`, `delete_protocol_components`, `pause_components`, `unpause_components`, `upsert_component_tvl` | write path (WS1) |
-| `get_entry_points`, `get_entry_points_tracing_params`, `get_traced_entry_points` | DCI startup reads: a later read path PR (WS2, PR 9d) |
-| `state_snapshot` | entity cache startup snapshot (WS3) |
-| `get_protocol_systems`, `get_component_pauses`, `get_traced_entry_points_by_component` | next read path PR (9b) |
-| `get_delta`, `get_accounts_delta`, `get_protocol_states_delta`, `get_balance_deltas`, `get_tx` | none: no plan to port |
+The other calls of `CachedGateway` still fail with `StorageError::Unsupported`: they return
+`old_gateway_off`. A batch without an instance fails too.
 
 `GatewayBuilder::enable_token_cache` and `set_component_index` still set their flags, but nothing
 reads them until the token cache and the component index are ported. The module map
