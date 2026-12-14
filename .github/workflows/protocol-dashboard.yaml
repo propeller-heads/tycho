@@ -68,7 +68,7 @@ jobs:
         if: github.event_name != 'pull_request'
         env:
           TOKEN: ${{ secrets.ARTIFACT_TOKEN }}
-          ARTIFACT_HOST: ${{ vars.ARTIFACT_HOST }}
+          ARTIFACT_HOST: ${{ secrets.ARTIFACT_HOST }}
           NAME: "integration-process"
         run: |
           cd out

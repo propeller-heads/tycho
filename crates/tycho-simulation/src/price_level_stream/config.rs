@@ -61,7 +61,7 @@ impl PriceLevelStreamConfig {
 /// [`auto_detected_gas_cost`](super::stream::PriceLevelStreamBuilder::auto_detected_gas_cost).
 pub const DEFAULT_AUTO_DETECTED_GAS_COST: u64 = 335_000;
 
-/// The pAMMs known to be served by the Titan price level stream (as of 2026-12-02): FermiSwap,
+/// The pAMMs known to be served by the Titan price level stream (as of 2026-12-03): FermiSwap,
 /// Kipseli, Metric, Bebop, TaurusFi, Tempest, Goliath, Stelaxis, ElZorro, Wilbrr, and Jolt.
 ///
 /// Registered on a builder via
@@ -114,9 +114,13 @@ pub fn default_served_pamms() -> Vec<PriceLevelStreamConfig> {
         // the pAMM swap event. Gas over 72 traced fills (2026-10-19): p50 ~65k, p90 ~95k, max
         // ~100k.
         ("stelaxis", "0x77047af6cd8f7f84d96a020a2833d24916b75fde", 105_000u64),
-        // The ElZorro router, which the stream keys its books by: a minimal proxy that emits the
-        // pAMM swap event. Gas over 71 traced fills (2026-10-19): p50 ~35k, p90 ~68k, max ~97k.
-        ("elzorro", "0xcf211b4dd0d2be5c173ea57bcf938fc61d1d3bd3", 105_000u64),
+        // The ElZorro router, which the stream keys its books by: an ERC-1967 proxy that emits the
+        // pAMM swap event. It replaced 0xcf211b4d…, which has had no swap since block 26,544,736.
+        // Titan's quote stream names this maker ElZorro; its venue docs still list the old router.
+        // Gas is the integration test's router call less the router overhead (2026-12-03, all
+        // storage cold): ~113k-202k, p50 ~130k. Traced fills, whose senders warm storage first,
+        // cost less: p50 ~64k, p90 ~80k, max ~142k over 112 swap calls.
+        ("elzorro", "0x79d282a9e14a9ed1f30f458f9529822448d09b01", 135_000u64),
         // The Wilbrr router, per Titan's venue docs, which the stream keys its books by: an
         // ERC-1967 proxy that emits the pAMM swap event. It replaced 0x6e27bb69…, which has had no
         // swap since block 26,486,058. Gas is the integration test's router call less the router
