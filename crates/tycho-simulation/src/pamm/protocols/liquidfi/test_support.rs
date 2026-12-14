@@ -4,7 +4,7 @@
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use alloy::{
@@ -36,7 +36,7 @@ use crate::{
             state::LiquidfiState,
         },
     },
-    snapshot_feed::http::test_support::{spawn_http_server, MockHttpServer},
+    snapshot_feed::http::test_support::{spawn_http_server, MockHttpServer, MockResponse},
 };
 
 pub(super) const USDT: Address = address!("55d398326f99059ff775485246999027b3197955");
@@ -417,6 +417,15 @@ impl FakeVenue {
 /// A voucher service that issues a voucher for `ROUTER`, lasting `lifetime` seconds, for every hop
 /// it is asked about except those selling a token in `declines`.
 pub(super) async fn voucher_service(lifetime: u64, declines: Vec<Address>) -> MockHttpServer {
+    slow_voucher_service(Duration::ZERO, lifetime, declines).await
+}
+
+/// [`voucher_service`] answering each request after `delay`.
+pub(super) async fn slow_voucher_service(
+    delay: Duration,
+    lifetime: u64,
+    declines: Vec<Address>,
+) -> MockHttpServer {
     spawn_http_server(move |request| {
         let body: serde_json::Value = serde_json::from_str(&request.body).unwrap();
         assert_eq!(body["caller"], body["recipient"], "the router receives the swap's output");
@@ -444,7 +453,7 @@ pub(super) async fn voucher_service(lifetime: u64, declines: Vec<Address>) -> Mo
             })
             .collect();
         let answer = serde_json::json!({ "chainId": 56, "signer": "0x00", "hops": hops });
-        Some(("200 OK", answer.to_string()))
+        Some(MockResponse { status: "200 OK", body: answer.to_string(), delay })
     })
     .await
 }

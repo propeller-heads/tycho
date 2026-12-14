@@ -160,6 +160,9 @@ struct PairRead {
 struct StateRead {
     block_number: u64,
     block_timestamp: u64,
+    /// When the node answered. The read guard measures the block's age to this moment, not to
+    /// the end of the voucher renewal that runs alongside the read.
+    received_at: SystemTime,
     venue: Venue,
     pairs: Vec<PairRead>,
     /// Directions whose voucher the entry refused while it quoted them without one.
@@ -177,7 +180,7 @@ impl HttpSource for LiquidfiBookSource {
         let (read, ()) = tokio::join!(self.read_settled_venue(), self.refresh_vouchers());
         let read = read?;
         self.read_guard
-            .check(read.block_number, read.block_timestamp, SystemTime::now())?;
+            .check(read.block_number, read.block_timestamp, read.received_at)?;
         if let Some(vouchers) = &self.vouchers {
             for direction in &read.refused_vouchers {
                 vouchers.forget(*direction);
@@ -291,6 +294,7 @@ impl LiquidfiBookSource {
             .client
             .aggregate(calls, ReadAt::Latest)
             .await?;
+        let received_at = SystemTime::now();
         // `aggregate` answers exactly one result per call, so every split below is in range.
         let (header, mut rest) = results.split_at(HEADER_CALLS);
         let (block_number, block_timestamp, found) = decode_header(header)?;
@@ -320,7 +324,14 @@ impl LiquidfiBookSource {
             }
         }
         report_rejected(&rejected, pairs.is_empty())?;
-        Ok(StateRead { block_number, block_timestamp, venue: found, pairs, refused_vouchers })
+        Ok(StateRead {
+            block_number,
+            block_timestamp,
+            received_at,
+            venue: found,
+            pairs,
+            refused_vouchers,
+        })
     }
 
     /// The entry's quote for every sample size of every pair, read with the block number set to
@@ -742,7 +753,10 @@ fn pair_tvl(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{
+        sync::Arc,
+        time::{Duration, Instant, UNIX_EPOCH},
+    };
 
     use num_traits::ToPrimitive;
 
@@ -750,8 +764,8 @@ mod tests {
     use crate::pamm::protocols::liquidfi::{
         feed::LiquidfiFeedBuilder,
         test_support::{
-            bsc_book_config, bytes, now_secs, usdc, usdt, voucher_service, wbnb, FakeCall,
-            FakeNodeHandle, FakeVenue, ONE, ONE_BP, ROUTER, USDC, USDT, WBNB,
+            bsc_book_config, bytes, now_secs, slow_voucher_service, usdc, usdt, voucher_service,
+            wbnb, FakeCall, FakeNodeHandle, FakeVenue, ONE, ONE_BP, ROUTER, USDC, USDT, WBNB,
         },
         DiscountVouchers,
     };
@@ -1027,6 +1041,32 @@ mod tests {
                 .contains("LiquidFi read block"),
             "{error}"
         );
+    }
+
+    /// The voucher renewal that runs alongside the read does not age it: a block just over a
+    /// second old passes the guard although a hanging voucher service holds the poll for the
+    /// service's whole one-second timeout, which bounds the poll.
+    #[tokio::test]
+    async fn a_hanging_voucher_service_neither_ages_the_read_nor_holds_the_poll() {
+        let node = FakeVenue::bsc().spawn().await;
+        let service = slow_voucher_service(Duration::from_secs(5), 100, vec![]).await;
+        let source = vouchered_source(node.server.url(), service.url());
+        source.fetch().await.unwrap();
+        let into_second = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .subsec_nanos();
+        let to_next_second = Duration::from_secs(1) - Duration::from_nanos(into_second.into());
+        tokio::time::sleep(to_next_second + Duration::from_millis(10)).await;
+        node.venue.lock().unwrap().timestamp = now_secs() - 1;
+
+        let started = Instant::now();
+        source.fetch().await.unwrap();
+
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_secs(1), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+        assert_eq!(service.request_count(), 1);
     }
 
     #[tokio::test]
