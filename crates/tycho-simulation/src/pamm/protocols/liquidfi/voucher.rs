@@ -44,7 +44,7 @@ const REFRESH_BELOW_SECS: u64 = 45;
 
 /// A held voucher is quoted with only while it has at least this left: a route priced with it
 /// must still be encoded and land before the deadline, and tycho-execution's encoder leaves out a
-/// voucher with less than 15 s.
+/// voucher with less than `LIQUIDFI_VOUCHER_MIN_REMAINING_SECS` (15 s).
 const USE_MIN_SECS: u64 = 30;
 
 /// How long a direction the service declined, or whose voucher the entry refused, goes without
@@ -512,6 +512,15 @@ mod tests {
             .pricing_data(SELL_WBNB)
             .is_none());
         assert_eq!(service.request_count(), 1);
+    }
+
+    /// The feed stops quoting with a voucher well before the encoder stops sending it, so a
+    /// route priced on a fresh snapshot carries the voucher its quote included.
+    #[test]
+    fn the_feed_stops_using_a_voucher_before_the_encoder_does() {
+        let encoder_margin = tycho_execution::encoding::evm::LIQUIDFI_VOUCHER_MIN_REMAINING_SECS;
+
+        assert!(USE_MIN_SECS >= 2 * encoder_margin, "{USE_MIN_SECS} vs {encoder_margin}");
     }
 
     #[tokio::test]

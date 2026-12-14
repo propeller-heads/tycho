@@ -1051,6 +1051,25 @@ contract LiquidfiBaseTest is LiquidfiForkTest {
         _assertTwoSwapsPayTheirSumsQuote(WETH, USDC, 0.3 ether);
     }
 
+    /// @dev With 1 USDC in the vault, selling 0.1 WETH (about 300 USDC)
+    /// reverts on the vault's balance, quoted or swapped.
+    function testVaultShortOfTheOutputReverts() public {
+        deal(USDC, VAULT, 1e6);
+        vm.expectRevert(INSUFFICIENT_VAULT_BALANCE);
+        _quote(WETH, USDC, 0.1 ether);
+        _assertSwapReverts(
+            WETH, USDC, 0.1 ether, "", INSUFFICIENT_VAULT_BALANCE
+        );
+    }
+
+    /// @dev Past the block the last price push names, quotes and swaps revert.
+    function testExpiredPriceReverts() public {
+        vm.roll(block.number + 1000);
+        vm.expectRevert(STALE_PRICE);
+        _quote(WETH, USDC, 0.1 ether);
+        _assertSwapReverts(WETH, USDC, 0.1 ether, "", STALE_PRICE);
+    }
+
     /// @dev `voucher_swap_gas` for Base is the higher of the two, rounded up.
     function testVoucherGasSellWeth() public {
         _assertVoucherGas(WETH, USDC, 0.1 ether, BASE_VOUCHER_SWAP_GAS);

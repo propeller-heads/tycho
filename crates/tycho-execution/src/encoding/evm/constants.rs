@@ -192,6 +192,10 @@ pub const LIQUIDFI_PROTOCOL_SYSTEM: &str = "pamm:liquidfi";
 /// `pricingData` for one direction; the sold token's address follows, as `0x`-prefixed lowercase
 /// hex.
 pub const LIQUIDFI_VOUCHER_ATTRIBUTE_PREFIX: &str = "voucher:";
+/// The seconds a LiquidFi voucher must have left for a swap to carry it: the transaction has to
+/// land before the deadline for the discount to apply. Below the margin the feed keeps before it
+/// stops quoting with a voucher, so a route priced from a fresh snapshot still carries one.
+pub const LIQUIDFI_VOUCHER_MIN_REMAINING_SECS: u64 = 15;
 /// Protocol system of Hanji components.
 pub const HANJI_PROTOCOL_SYSTEM: &str = "pamm:hanji";
 /// Static attribute of a Hanji component holding the market's proxy orderbook.

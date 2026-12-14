@@ -13,7 +13,10 @@ use tycho_common::{models::Chain, Bytes};
 use crate::encoding::{
     errors::EncodingError,
     evm::{
-        constants::{LIQUIDFI_PROTOCOL_SYSTEM, LIQUIDFI_VOUCHER_ATTRIBUTE_PREFIX},
+        constants::{
+            LIQUIDFI_PROTOCOL_SYSTEM, LIQUIDFI_VOUCHER_ATTRIBUTE_PREFIX,
+            LIQUIDFI_VOUCHER_MIN_REMAINING_SECS,
+        },
         swap_encoder::token_pair::encode_token_pair,
     },
     models::{EncodingContext, Swap},
@@ -33,11 +36,6 @@ alloy::sol! {
     }
 }
 
-/// The seconds a voucher must have left for a swap to carry it: the transaction has to land
-/// before the deadline for the discount to apply. Half the margin the feed keeps before it stops
-/// quoting with a voucher (30 s), so a route priced from a fresh snapshot still carries one.
-const VOUCHER_MIN_REMAINING_SECS: u64 = 15;
-
 /// The chains LiquidFi's entry is deployed on, at one address.
 const LIQUIDFI_CHAINS: [Chain; 2] = [Chain::Base, Chain::Bsc];
 
@@ -49,9 +47,9 @@ const LIQUIDFI_CHAINS: [Chain; 2] = [Chain::Base, Chain::Bsc];
 /// [`LIQUIDFI_VOUCHER_ATTRIBUTE_PREFIX`] and the sold token) when its quotes for that direction
 /// include the discount. The encoder sends it only when the venue would accept it from this
 /// router: reusable (no origin, nonce zero), issued to the router that calls the entry, for this
-/// direction, and with at least [`VOUCHER_MIN_REMAINING_SECS`] left. Otherwise the swap goes
-/// without one, at the standard price, at most the discount below the quote; a voucher that does
-/// not fit this router or the feed's checks is logged as a warning, since every such swap then
+/// direction, and with at least [`LIQUIDFI_VOUCHER_MIN_REMAINING_SECS`] left. Otherwise the swap
+/// goes without one, at the standard price, at most the discount below the quote; a voucher that
+/// does not fit this router or the feed's checks is logged as a warning, since every such swap then
 /// fills short of its quote. `LiquidfiExecutor` also falls back to the standard price when the
 /// venue refuses a voucher it was sent.
 ///
@@ -95,7 +93,9 @@ impl SwapEncoder for LiquidfiSwapEncoder {
                     "LiquidFi voucher does not fit this swap; it fills without the discount its quote included"
                 ),
                 Ok(deadline) => match unix_now() {
-                    Some(now) if deadline >= U256::from(now + VOUCHER_MIN_REMAINING_SECS) => {
+                    Some(now)
+                        if deadline >= U256::from(now + LIQUIDFI_VOUCHER_MIN_REMAINING_SECS) =>
+                    {
                         data.extend_from_slice(voucher);
                     }
                     Some(_) => debug!(
@@ -343,7 +343,7 @@ mod tests {
         voucher_from(ROUTER, Address::repeat_byte(9), 0, later()),
         Some(ROUTER)
     )]
-    #[case::expiring(voucher(ROUTER, 0, unix_now().unwrap() + VOUCHER_MIN_REMAINING_SECS - 1), Some(ROUTER))]
+    #[case::expiring(voucher(ROUTER, 0, unix_now().unwrap() + LIQUIDFI_VOUCHER_MIN_REMAINING_SECS - 1), Some(ROUTER))]
     #[case::unknown_router(voucher(ROUTER, 0, later()), None)]
     #[case::not_a_voucher(Bytes::from(vec![1u8; 31]), Some(ROUTER))]
     fn test_encode_liquidfi_leaves_out_an_unusable_voucher(
