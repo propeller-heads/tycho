@@ -2728,13 +2728,14 @@ mod test_serial_db {
             .map_err(|e| StorageError::Unexpected(e.to_string()))
     }
 
-    /// Plan mode, read-only flag and backend pid that a read of `gw` sees.
-    async fn read_settings(gw: &CachedGateway) -> (String, String, String) {
+    /// Plan mode, read-only flag, isolation level and backend pid that a read of `gw` sees.
+    async fn read_settings(gw: &CachedGateway) -> (String, String, String, String) {
         gw.read(|_, conn| {
             async move {
                 Ok((
                     setting(conn, "plan_cache_mode").await?,
                     setting(conn, "transaction_read_only").await?,
+                    setting(conn, "transaction_isolation").await?,
                     backend_pid(conn).await?,
                 ))
             }
@@ -2751,7 +2752,7 @@ mod test_serial_db {
             // One connection, so the read and the later query share it.
             cached_gw.pool().resize(1);
 
-            let (plan_mode, read_only, read_pid) = read_settings(&cached_gw).await;
+            let (plan_mode, read_only, isolation, read_pid) = read_settings(&cached_gw).await;
             let mut conn = cached_gw
                 .pool()
                 .get()
@@ -2767,6 +2768,7 @@ mod test_serial_db {
 
             assert_eq!(plan_mode, "force_custom_plan");
             assert_eq!(read_only, "on");
+            assert_eq!(isolation, "repeatable read");
             assert_eq!(read_pid, later_pid);
             assert_eq!(after, "auto");
         })
@@ -2783,11 +2785,12 @@ mod test_serial_db {
                 .await
                 .expect("gateways should build");
 
-            let (plan_mode, read_only, _) = read_settings(&rpc_gw).await;
+            let (plan_mode, read_only, isolation, _) = read_settings(&rpc_gw).await;
             handle.abort();
 
             assert_eq!(plan_mode, "force_custom_plan");
             assert_eq!(read_only, "on");
+            assert_eq!(isolation, "repeatable read");
         })
         .await;
     }
