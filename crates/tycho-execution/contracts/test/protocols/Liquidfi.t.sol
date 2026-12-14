@@ -19,6 +19,7 @@ import {
     TychoRouter__NegativeSlippage
 } from "@src/TychoRouterV3.sol";
 import {LIQUIDFI_ENTRY, LiquidfiDeployment} from "../deployments/Liquidfi.sol";
+import {UniswapV3Deployment} from "../deployments/UniswapV3.sol";
 
 /// @dev Records the call it gets and pays a fixed output from its own
 /// balance, like LiquidFi's entry paying from its vault.
@@ -747,7 +748,7 @@ abstract contract LiquidfiForkTest is TychoRouterTestSetup, LiquidfiDeployment {
     }
 }
 
-contract LiquidfiBscTest is LiquidfiForkTest {
+contract LiquidfiBscTest is LiquidfiForkTest, UniswapV3Deployment {
     /// @dev The simulation's `swap_gas` on BSC; change both together.
     uint256 internal constant BSC_SWAP_GAS = 187_000;
     /// @dev The simulation's `voucher_swap_gas` on BSC; change both together.
@@ -758,6 +759,11 @@ contract LiquidfiBscTest is LiquidfiForkTest {
     address internal constant USDT = 0x55d398326f99059fF775485246999027B3197955;
     address internal constant WBNB = 0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c;
     address internal constant USDC = 0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d;
+    /// @dev Uniswap V3's USDT/WBNB pool at 0.05%, the other leg of the split.
+    address internal constant USDT_WBNB_USV3 =
+        0x6fe9E9de56356F7eDBfcBB29FAB7cd69471a4869;
+    uint24 internal constant SIXTY_PERCENT =
+        uint24(uint256(0xffffff) * 60 / 100);
 
     function getChain() public pure override returns (string memory) {
         return "bsc";
@@ -840,6 +846,47 @@ contract LiquidfiBscTest is LiquidfiForkTest {
         assertEq(IERC20(USDC).balanceOf(tychoRouterAddr), 0);
         assertEq(IERC20(USDT).balanceOf(tychoRouterAddr), 0);
         assertEq(IERC20(WBNB).balanceOf(tychoRouterAddr), 0);
+    }
+
+    /// @dev LiquidFi trades 60% of a split and the Uniswap V3 pool the rest:
+    /// the router funds the entry with only its leg, the entry pays that leg's
+    /// quote, the rest of the input reaches the pool, and the router keeps
+    /// nothing.
+    function testSplitSwap() public {
+        uint256 amountIn = 0.05 ether;
+        uint256 liquidfiIn = amountIn * SIXTY_PERCENT / 0xffffff;
+        uint256 expected = _quote(WBNB, USDT, liquidfiIn);
+        bytes[] memory swaps = new bytes[](2);
+        swaps[0] = encodeSplitSwap(
+            0, 1, SIXTY_PERCENT, _liquidfiExecutor, _data(WBNB, USDT)
+        );
+        swaps[1] = encodeSplitSwap(
+            0,
+            1,
+            0,
+            _uniswapV3Executor,
+            encodeUniswapV3Swap(WBNB, USDT, USDT_WBNB_USV3, false)
+        );
+        uint256 vaultUsdt = IERC20(USDT).balanceOf(VAULT);
+        uint256 poolWbnb = IERC20(WBNB).balanceOf(USDT_WBNB_USV3);
+        uint256 bobUsdt = IERC20(USDT).balanceOf(BOB);
+        deal(WBNB, BOB, amountIn);
+        vm.startPrank(BOB);
+        IERC20(WBNB).approve(address(router), amountIn);
+        uint256 received = router.splitSwap(
+            amountIn, WBNB, USDT, 1, 1, 2, BOB, noClientFee(), pleEncode(swaps)
+        );
+        vm.stopPrank();
+
+        assertEq(vaultUsdt - IERC20(USDT).balanceOf(VAULT), expected);
+        assertEq(
+            IERC20(WBNB).balanceOf(USDT_WBNB_USV3) - poolWbnb,
+            amountIn - liquidfiIn
+        );
+        assertGt(received, expected);
+        assertEq(IERC20(USDT).balanceOf(BOB) - bobUsdt, received);
+        assertEq(IERC20(WBNB).balanceOf(address(router)), 0);
+        assertEq(IERC20(USDT).balanceOf(address(router)), 0);
     }
 
     /// @dev Each direction in its own test, so each starts cold; `swap_gas`
