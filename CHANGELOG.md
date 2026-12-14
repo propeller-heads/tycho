@@ -1,3 +1,26 @@
+## [0.565.0](https://github.com/propeller-heads/tycho/compare/0.564.0...0.565.0) (2026-12-14)
+
+
+### Features
+
+* **execution:** add DodoAmmV2Executor and encoder ([f44c56f](https://github.com/propeller-heads/tycho/commit/f44c56fce90d0be4b1f622b016972501af957619))
+* **execution:** enable DODO AMM V2 on ethereum, arbitrum, bsc and polygon ([77f17ea](https://github.com/propeller-heads/tycho/commit/77f17ea7b1ba06ac3df15c6c70a7ccce8ec43aae))
+* **simulation:** add dodo_amm_v2 native state ([705a12b](https://github.com/propeller-heads/tycho/commit/705a12b9033ee5c0f4b051c9f00d5b7ff79f8de6))
+* **simulation:** per-chain DODO AMM V2 swap gas ([37c68ac](https://github.com/propeller-heads/tycho/commit/37c68ac5f0683dd4862ec2ac67b255ba3926aa0d))
+* **substreams:** index DODO AMM V2 on ethereum, arbitrum, bsc and polygon ([0fca96a](https://github.com/propeller-heads/tycho/commit/0fca96a1219f5603089036387b2900313157a838))
+* **substreams:** index DODO AMM V2 pairs on base ([2a2ede2](https://github.com/propeller-heads/tycho/commit/2a2ede24688d3463ccf5fac34fc75251d827fe2f))
+* **uniswap_v2:** index every DODO AMM V2 pair and parse factory_address once ([741750a](https://github.com/propeller-heads/tycho/commit/741750a57f7bb0c6558ab534127b8d8bd66815ec))
+
+
+### Bug Fixes
+
+* **execution:** refuse DODO AMM V2 fee 10000, drop the encoder's chain list ([28d1888](https://github.com/propeller-heads/tycho/commit/28d18882f5ee80ea0851e85be18113d1a0c8070c))
+* **execution:** reject empty DODO fee, cover client fee and empty pair ([d80b13e](https://github.com/propeller-heads/tycho/commit/d80b13e671971dc00de8e1a3719e988649e7520e))
+* **simulation:** cover USDT->ELON in the BSC DODO AMM V2 swap gas ([c3b6e9f](https://github.com/propeller-heads/tycho/commit/c3b6e9fcf7f7198d6f388bdcf5bdab3c1418491f))
+* **simulation:** share uint112 pair math, re-measure DODO gas ([6516d89](https://github.com/propeller-heads/tycho/commit/6516d896d4f625d3f8d8a82dd2549b85afe94bc5))
+* **substreams:** reject bad DODO params and test fee tiers 1/5/30/100 ([0e168f2](https://github.com/propeller-heads/tycho/commit/0e168f2fd2a7e2a84cc053609105bc1cd6a891fa))
+* **substreams:** trim the DODO factory ABI, test the pair-created kind and fee 0 ([6d20281](https://github.com/propeller-heads/tycho/commit/6d20281f570ec3009a782ed35a16ebfa35b3facb))
+
 ## [0.564.0](https://github.com/propeller-heads/tycho/compare/0.563.1...0.564.0) (2026-12-14)
 
 
