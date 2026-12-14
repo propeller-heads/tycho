@@ -765,7 +765,8 @@ mod tests {
         feed::LiquidfiFeedBuilder,
         test_support::{
             bsc_book_config, bytes, now_secs, slow_voucher_service, usdc, usdt, voucher_service,
-            wbnb, FakeCall, FakeNodeHandle, FakeVenue, ONE, ONE_BP, ROUTER, USDC, USDT, WBNB,
+            wbnb, FakeCall, FakeNodeHandle, FakeVenue, ShortQuotes, ONE, ONE_BP, ROUTER, USDC,
+            USDT, WBNB,
         },
         DiscountVouchers,
     };
@@ -943,8 +944,42 @@ mod tests {
     #[tokio::test]
     async fn quotes_that_do_not_decode_fail_the_poll() {
         let mut venue = FakeVenue::bsc();
-        venue.short_quotes = true;
+        venue.short_quotes = ShortQuotes::All;
         let (source, _node) = serving(venue).await;
+
+        let error = source.fetch().await.unwrap_err();
+
+        assert!(matches!(error, FeedError::Parsing(_)), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("does not decode"),
+            "{error}"
+        );
+    }
+
+    /// A pair whose quotes do not decode is skipped, and the poll publishes the others.
+    #[tokio::test]
+    async fn a_pair_whose_quotes_do_not_decode_leaves_the_others_published() {
+        let mut venue = FakeVenue::bsc();
+        venue.short_quotes = ShortQuotes::Selling(USDC);
+        let (source, _node) = serving(venue).await;
+
+        let snapshot = source.fetch().await.unwrap();
+
+        assert_eq!(ids(&snapshot), [id(USDT, WBNB)]);
+    }
+
+    /// A voucher probe that succeeds with an answer that does not decode rejects its pair like
+    /// any other quote, rather than passing as a refused voucher.
+    #[tokio::test]
+    async fn voucher_quotes_that_do_not_decode_fail_the_poll() {
+        let node = FakeVenue::bsc().spawn().await;
+        let service = voucher_service(100, vec![]).await;
+        let source = vouchered_source(node.server.url(), service.url());
+        source.fetch().await.unwrap();
+        source.fetch().await.unwrap();
+        node.venue.lock().unwrap().short_quotes = ShortQuotes::WithVoucher;
 
         let error = source.fetch().await.unwrap_err();
 
@@ -994,6 +1029,26 @@ mod tests {
         let calls = node.calls.lock().unwrap();
         assert_eq!(calls.len(), 6);
         assert_eq!(calls[4].calls, HEADER_CALLS + PAIR_CALLS);
+    }
+
+    /// A venue that changes again while it is read a second time fails the poll rather than
+    /// being read without end.
+    #[tokio::test]
+    async fn a_venue_that_changes_between_two_reads_fails_the_poll() {
+        let mut venue = FakeVenue::bsc();
+        venue.reconfigures_every_read = true;
+        let (source, node) = serving(venue).await;
+
+        let error = source.fetch().await.unwrap_err();
+
+        assert!(matches!(error, FeedError::Connection(_)), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("between two reads"),
+            "{error}"
+        );
+        assert_eq!(node.calls.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]

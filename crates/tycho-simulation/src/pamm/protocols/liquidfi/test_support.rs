@@ -149,11 +149,25 @@ pub(super) struct FakeVenue {
     pub balances: HashMap<Address, u128>,
     /// Every quote reverts, as for an expired price.
     pub stale: bool,
-    /// Every quote succeeds with an answer that does not decode, as after an upgrade that
-    /// changed the entry's return shape.
-    pub short_quotes: bool,
+    /// Which quotes succeed with an answer that does not decode.
+    pub short_quotes: ShortQuotes,
     /// Every quote with a voucher reverts, as for a revoked one.
     pub refuses_vouchers: bool,
+    /// The entry lists its pairs in the other order after every read at the latest block, as
+    /// if the venue were reconfigured between any two reads.
+    pub reconfigures_every_read: bool,
+}
+
+/// Quotes that succeed with an answer that does not decode, as after an upgrade that changed the
+/// entry's return shape.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ShortQuotes {
+    None,
+    All,
+    /// Those selling this token.
+    Selling(Address),
+    /// Those with a voucher.
+    WithVoucher,
 }
 
 /// One `eth_call` the fake node answered: the block it named, and the block number it was told
@@ -197,8 +211,9 @@ impl FakeVenue {
             ],
             balances: HashMap::from([(USDT, 30_000 * ONE), (WBNB, 50 * ONE), (USDC, 20_000 * ONE)]),
             stale: false,
-            short_quotes: false,
+            short_quotes: ShortQuotes::None,
             refuses_vouchers: false,
+            reconfigures_every_read: false,
         }
     }
 
@@ -275,7 +290,7 @@ impl FakeVenue {
             (t, pricingCall::SELECTOR) if t == entry => Some(self.pricing.abi_encode()),
             (t, vaultCall::SELECTOR) if t == entry => Some(self.vault.abi_encode()),
             (t, quoteExactInputCall::SELECTOR | IVoucherQuote::quoteExactInputCall::SELECTOR)
-                if t == entry && self.short_quotes =>
+                if t == entry && self.answers_short(selector, data) =>
             {
                 Some(vec![1u8; 31])
             }
@@ -332,6 +347,17 @@ impl FakeVenue {
         }
     }
 
+    /// Whether the quote `data` answers with bytes that do not decode.
+    fn answers_short(&self, selector: [u8; 4], data: &[u8]) -> bool {
+        match self.short_quotes {
+            ShortQuotes::None => false,
+            ShortQuotes::All => true,
+            // The sold token is the first argument, right-aligned in the word after the selector.
+            ShortQuotes::Selling(token) => data.get(16..36) == Some(token.as_slice()),
+            ShortQuotes::WithVoucher => selector == IVoucherQuote::quoteExactInputCall::SELECTOR,
+        }
+    }
+
     fn pair(&self, id: U256) -> Option<&FakePair> {
         let index = usize::try_from(id)
             .ok()?
@@ -384,6 +410,13 @@ impl FakeVenue {
                             None => Result3 { success: false, returnData: Default::default() },
                         })
                         .collect();
+                    if venue.reconfigures_every_read && number_override.is_none() {
+                        served_venue
+                            .lock()
+                            .unwrap()
+                            .pairs
+                            .reverse();
+                    }
                     let encoded = aggregate3Call::abi_encode_returns(&results);
                     serde_json::json!(format!("0x{}", alloy::primitives::hex::encode(encoded)))
                 }
