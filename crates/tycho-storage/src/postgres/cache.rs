@@ -37,8 +37,8 @@ use tycho_common::{
     storage::{
         BlockIdentifier, BlockOrTimestamp, CatchUpRead, ChainGateway, CommitWatermark,
         ComponentPauseGateway, ContractStateGateway, EntryPointFilter, EntryPointGateway,
-        ExtractionStateGateway, Gateway, ProtocolGateway, StateSnapshot,
-        StateSnapshotGateway, StorageError, Version, WithTotal,
+        ExtractionStateGateway, Gateway, ProtocolGateway, StateSnapshot, StateSnapshotGateway,
+        StorageError, Version, WithTotal,
     },
     Bytes,
 };
@@ -400,7 +400,11 @@ impl DBCacheWriteExecutor {
             tracing::Span::current().record("extractor_id", extractor_id);
         }
 
-        let Some(epoch) = self.instance_gateway.claimed_epoch.get() else {
+        let Some(epoch) = self
+            .instance_gateway
+            .claimed_epoch
+            .get()
+        else {
             error!("DBTransactionRejected: this process has not claimed the writer epoch");
             #[expect(
                 clippy::let_underscore_must_use,
@@ -2591,7 +2595,20 @@ mod test_serial_db {
     }
 
     /// Starts a write executor and returns a gateway bound to a new, ready instance.
+    /// Like [`setup_unclaimed_instance_gateway`], with the writer epoch claimed, as the election
+    /// does before any write.
     async fn setup_instance_gateway(
+        connection_pool: &Pool<AsyncPgConnection>,
+    ) -> (CachedGateway, InstanceId, JoinHandle<()>) {
+        let (cached_gw, instance, handle) = setup_unclaimed_instance_gateway(connection_pool).await;
+        cached_gw
+            .increment_writer_epoch()
+            .await
+            .expect("the epoch increment should succeed");
+        (cached_gw, instance, handle)
+    }
+
+    async fn setup_unclaimed_instance_gateway(
         connection_pool: &Pool<AsyncPgConnection>,
     ) -> (CachedGateway, InstanceId, JoinHandle<()>) {
         let mut connection = connection_pool
@@ -3363,6 +3380,80 @@ mod test_serial_db {
             assert!(stored_block_hashes(&mut connection)
                 .await
                 .is_empty());
+        })
+        .await;
+    }
+
+    /// Writes block 1 in one batch of `cached_gw` and returns the result of the commit.
+    async fn write_block_1(cached_gw: &CachedGateway) -> Result<(), StorageError> {
+        let block_1 = get_sample_block(1);
+        cached_gw
+            .start_transaction(&block_1, None)
+            .await;
+        cached_gw
+            .upsert_block(slice::from_ref(&block_1))
+            .await
+            .expect("Upsert block 1 ok");
+        cached_gw.commit_transaction(0).await
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_instance_writes_fail_until_the_writer_epoch_is_incremented() {
+        run_against_db(|connection_pool| async move {
+            let (cached_gw, _instance, handle) =
+                setup_unclaimed_instance_gateway(&connection_pool).await;
+
+            let before_claim = write_block_1(&cached_gw).await;
+            let epoch = cached_gw
+                .increment_writer_epoch()
+                .await
+                .expect("the epoch increment should succeed");
+            let after_claim = write_block_1(&cached_gw).await;
+            handle.abort();
+
+            assert!(
+                matches!(before_claim, Err(StorageError::Unexpected(ref msg)) if msg.contains("not claimed")),
+                "unexpected result before the claim: {before_claim:?}"
+            );
+            assert!(epoch > 0);
+            assert_eq!(after_claim, Ok(()));
+            let mut connection = connection_pool
+                .get()
+                .await
+                .expect("Failed to get a connection from the pool");
+            assert_eq!(stored_block_hashes(&mut connection).await, vec![get_sample_block(1).hash]);
+        })
+        .await;
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_instance_write_is_fenced_after_another_writer_claims() {
+        run_against_db(|connection_pool| async move {
+            let (cached_gw, _instance, handle) = setup_instance_gateway(&connection_pool).await;
+            let claimed = cached_gw
+                .instance_gateway
+                .claimed_epoch
+                .get()
+                .expect("the setup claims an epoch");
+            let mut connection = connection_pool
+                .get()
+                .await
+                .expect("Failed to get a connection from the pool");
+            let newer_epoch = writer_epoch::ClaimedEpoch::default()
+                .increment_writer_epoch(&mut connection)
+                .await
+                .expect("second writer should claim");
+
+            let res = write_block_1(&cached_gw).await;
+            handle.abort();
+
+            assert_eq!(res, Err(StorageError::Fenced { claimed, current: newer_epoch }));
+            assert!(
+                stored_block_hashes(&mut connection)
+                    .await
+                    .is_empty(),
+                "a fenced write must not reach the database"
+            );
         })
         .await;
     }
