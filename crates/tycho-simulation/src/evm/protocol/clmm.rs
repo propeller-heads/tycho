@@ -185,16 +185,26 @@ mod tests {
     use std::str::FromStr;
 
     use alloy::primitives::U256;
+    use num_bigint::BigUint;
     use rstest::rstest;
     use tycho_common::{
         models::token::Token,
-        simulation::protocol_sim::{ProtocolSim, U256Limbs},
+        simulation::{
+            errors::SimulationError,
+            protocol_sim::{Price, ProtocolSim, QueryPoolSwapParams, SwapConstraint, U256Limbs},
+        },
         Bytes,
     };
 
     use crate::evm::protocol::{
+        ramses_v3::state::RamsesV3State,
+        u256_num::u256_to_biguint,
+        uniswap_v3::{enums::FeeAmount, state::UniswapV3State},
         uniswap_v4::state::{UniswapV4Fees, UniswapV4State},
-        utils::uniswap::{sqrt_price_math::Q96, tick_list::TickInfo},
+        utils::uniswap::{
+            sqrt_price_math::Q96, tick_list::TickInfo, tick_math::get_sqrt_ratio_at_tick,
+        },
+        velodrome_slipstreams::state::VelodromeSlipstreamsState,
     };
 
     type Pool = Box<dyn ProtocolSim>;
@@ -207,9 +217,23 @@ mod tests {
         vec![TickInfo::new(-600, liquidity).unwrap(), TickInfo::new(600, -liquidity).unwrap()]
     }
 
+    fn uniswap_v3() -> Pool {
+        let pool = UniswapV3State::new(LIQUIDITY, Q96, FeeAmount::Medium, 0, ticks(LIQUIDITY));
+        Box::new(pool.unwrap())
+    }
+
     fn uniswap_v4(liquidity: u128, lp_fee: u32) -> Pool {
         let fees = UniswapV4Fees::new(0, 0, lp_fee);
         Box::new(UniswapV4State::new(liquidity, Q96, fees, 0, 60, ticks(liquidity)).unwrap())
+    }
+
+    fn ramses_v3() -> Pool {
+        Box::new(RamsesV3State::new(LIQUIDITY, Q96, 3000, 60, 0, ticks(LIQUIDITY)).unwrap())
+    }
+
+    fn velodrome_slipstreams() -> Pool {
+        let pool = VelodromeSlipstreamsState::new(LIQUIDITY, Q96, 3000, 0, 60, 0, ticks(LIQUIDITY));
+        Box::new(pool.unwrap())
     }
 
     fn token(address: &str) -> Token {
@@ -240,6 +264,109 @@ mod tests {
             *target.1.as_limbs(),
         )
         .unwrap()
+    }
+
+    fn limbs(value: u64) -> U256Limbs {
+        *U256::from(value).as_limbs()
+    }
+
+    fn scale_by_1e18(value: u64) -> U256 {
+        U256::from(value) * U256::from(10u64).pow(U256::from(18u64))
+    }
+
+    /// The input and output of a swap from price 1 to tick -600, or to tick 600 the other way,
+    /// with a 0.3% fee. With liquidity `L` and `s` the sqrt price at tick -600, Uniswap's tick and
+    /// swap math gives in = ceil(ceil(L (1 - s) / s) * 1e6 / 997000) and out = floor(L (1 - s)).
+    const SUPPLY_OF_KNOWN_TICKS: (u64, u64) = (30_544_622_242_640_681, 29_553_010_879_137_169);
+
+    #[rstest]
+    fn test_query_supply_to_price_past_known_ticks(
+        #[values(uniswap_v3(), uniswap_v4(LIQUIDITY, 3000), ramses_v3(), velodrome_slipstreams())]
+        pool: Pool,
+        #[values(true, false)] zero_for_one: bool,
+        // Tick -1054 or 1054, past the end of the known ticks at tick -660 or 660; and a price
+        // far below the pool's whole range.
+        #[values((scale_by_1e18(9), scale_by_1e18(10)), (U256::from(1u64), U256::from(1u64) << 60))]
+        target: (U256, U256),
+    ) {
+        let supply = query_supply_to_price(pool.as_ref(), zero_for_one, target);
+
+        let (amount_in, amount_out) = SUPPLY_OF_KNOWN_TICKS;
+        assert_eq!(supply, Some((limbs(amount_in), limbs(amount_out))));
+    }
+
+    /// The input and output of a swap from price 1 to the target 97/100 with a 0.3% fee, inside the
+    /// known ticks. With liquidity `L`, the price limit `s = floor(sqrt(97e6 / 99.7e6) * 2^96)` and
+    /// `Q = 2^96`, Uniswap's swap math gives the net input ceil(ceil(L Q (Q - s) / Q) / s), the fee
+    /// on top, and out = floor(L (Q - s) / Q).
+    const SUPPLY_TO_97_100: (u64, u64) = (13_863_592_682_915_553, 13_633_558_828_765_495);
+
+    #[rstest]
+    fn test_query_supply_to_price_within_known_ticks(
+        #[values(uniswap_v3(), uniswap_v4(LIQUIDITY, 3000), ramses_v3())] pool: Pool,
+        #[values(true, false)] zero_for_one: bool,
+    ) {
+        let target = (scale_by_1e18(97), scale_by_1e18(100));
+
+        let supply = query_supply_to_price(pool.as_ref(), zero_for_one, target);
+
+        let (amount_in, amount_out) = SUPPLY_TO_97_100;
+        assert_eq!(supply, Some((limbs(amount_in), limbs(amount_out))));
+    }
+
+    #[rstest]
+    fn test_query_pool_swap_past_known_ticks(
+        #[values(uniswap_v3(), uniswap_v4(LIQUIDITY, 3000), ramses_v3(), velodrome_slipstreams())]
+        pool: Pool,
+    ) {
+        let (token_in, token_out) = swap_tokens(true);
+        let target = Price::new(BigUint::from(9u64) << 64, BigUint::from(10u64) << 64);
+        let params = QueryPoolSwapParams::new(
+            token_in,
+            token_out,
+            SwapConstraint::PoolTargetPrice {
+                target,
+                tolerance: 0.0,
+                min_amount_in: None,
+                max_amount_in: None,
+            },
+        );
+
+        let swap = pool.query_pool_swap(&params).unwrap();
+
+        let (amount_in, amount_out) = SUPPLY_OF_KNOWN_TICKS;
+        assert_eq!(
+            (swap.amount_in(), swap.amount_out(), swap.price_points().is_none()),
+            (&BigUint::from(amount_in), &BigUint::from(amount_out), true)
+        );
+    }
+
+    #[test]
+    fn test_swap_to_price_at_end_of_known_ticks() {
+        // Tick 700 lies past the end of the known ticks at tick 660, in the direction that raises
+        // the price.
+        let sqrt_price = get_sqrt_ratio_at_tick(700).unwrap();
+        let pool =
+            UniswapV3State::new(LIQUIDITY, sqrt_price, FeeAmount::Medium, 700, ticks(LIQUIDITY))
+                .unwrap();
+        let (token_in, token_out) = swap_tokens(false);
+        let target = (scale_by_1e18(1), scale_by_1e18(2));
+        let params = QueryPoolSwapParams::new(
+            token_in,
+            token_out,
+            SwapConstraint::PoolTargetPrice {
+                target: Price::new(u256_to_biguint(target.0), u256_to_biguint(target.1)),
+                tolerance: 0.0,
+                min_amount_in: None,
+                max_amount_in: None,
+            },
+        );
+
+        let supply = query_supply_to_price(&pool, false, target);
+        let swap = pool.query_pool_swap(&params);
+
+        assert_eq!(supply, None);
+        assert!(matches!(swap, Err(SimulationError::InvalidInput(..))), "{swap:?}");
     }
 
     #[rstest]

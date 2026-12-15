@@ -819,4 +819,34 @@ mod tests {
 
         assert!(err.to_string().contains("not ordered"), "unexpected error: {err}");
     }
+
+    /// One tick spacing past the outermost initialized tick in the swap's direction, kept strictly
+    /// inside the price range; without ticks, the extreme price limit in that direction.
+    #[rstest]
+    #[case::down(vec![-600, 600], 60, true, get_sqrt_ratio_at_tick(-660).unwrap())]
+    #[case::up(vec![-600, 600], 60, false, get_sqrt_ratio_at_tick(660).unwrap())]
+    #[case::down_to_min_tick(vec![-887264], 8, true, MIN_SQRT_RATIO + U256::ONE)]
+    #[case::up_to_max_tick(vec![887264], 8, false, MAX_SQRT_RATIO - U256::ONE)]
+    #[case::down_past_min_tick(vec![-887220], 60, true, MIN_SQRT_RATIO + U256::ONE)]
+    #[case::up_past_max_tick(vec![887220], 60, false, MAX_SQRT_RATIO - U256::ONE)]
+    #[case::down_without_ticks(vec![], 60, true, MIN_SQRT_RATIO + U256::ONE)]
+    #[case::up_without_ticks(vec![], 60, false, MAX_SQRT_RATIO - U256::ONE)]
+    fn test_sqrt_price_at_safe_tick(
+        #[case] indices: Vec<i32>,
+        #[case] tick_spacing: u16,
+        #[case] zero_for_one: bool,
+        #[case] expected: U256,
+    ) {
+        let ticks = indices
+            .into_iter()
+            .map(|index| TickInfo::new(index, 1).unwrap())
+            .collect();
+        let tick_list = TickList::from(tick_spacing, ticks).unwrap();
+
+        let sqrt_price = tick_list
+            .sqrt_price_at_safe_tick(zero_for_one)
+            .unwrap();
+
+        assert_eq!(sqrt_price, expected);
+    }
 }
