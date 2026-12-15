@@ -1,3 +1,15 @@
+## [0.566.0](https://github.com/propeller-heads/tycho/compare/0.565.0...0.566.0) (2026-12-15)
+
+
+### Features
+
+* **indexer:** initialize accounts from listed storage slots ([d3e7ed7](https://github.com/propeller-heads/tycho/commit/d3e7ed71567ad15034ab3227af8a84cb408eaf62))
+
+
+### Bug Fixes
+
+* **indexer:** merge repeated initialized accounts and name config errors ([d16b871](https://github.com/propeller-heads/tycho/commit/d16b871c9a1aa361111b15ba8e1fcb6f8fe193ae))
+
 ## [0.565.0](https://github.com/propeller-heads/tycho/compare/0.564.0...0.565.0) (2026-12-14)
 
 
