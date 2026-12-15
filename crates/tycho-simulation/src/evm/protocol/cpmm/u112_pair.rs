@@ -175,8 +175,7 @@ impl OrientedPair {
             U256::from_limbs(target_num),
             U256::from_limbs(target_den),
             fee,
-        )?
-        else {
+        ) else {
             return Ok(None);
         };
         // The pair reverts when the new reserve passes uint112, so that target is unreachable.

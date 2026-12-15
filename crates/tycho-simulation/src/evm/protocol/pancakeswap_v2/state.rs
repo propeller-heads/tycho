@@ -162,8 +162,7 @@ impl ProtocolSim for PancakeswapV2State {
             U256::from_limbs(target_num),
             U256::from_limbs(target_den),
             fee,
-        )?
-        else {
+        ) else {
             return Ok(None);
         };
         let amount_out = cpmm_get_amount_out(amount_in, reserve_in, reserve_out, fee)?;
