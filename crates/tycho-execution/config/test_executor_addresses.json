@@ -42,6 +42,7 @@
     "dodo_amm_v2": "0xD074E705a641F42558920e9A3CdFF00C70941C87",
     "fallback": "0xFEd4f910b27fCcaBE9C83D89220adbF066E784E8",
     "fallback:pamm:elfomofi": "0xF8CEAda3cb88F3d20d191bA8276461bac518FBDe",
+    "fallback:pamm:hanji": "0x869a88c2cf4688FAd6A5e9dE8423233dAff2B483",
     "pamm:baibai": "0xA13dD77E609EeBBD7dbdbFcF2896Fd8696128378",
     "pamm:elfomofi": "0x9853893caE2706c5eEe0E6A3E6cbc2AEE97e1EA5",
     "pamm:hanji": "0x6A07F55f563f530af82e6A9D348071d3f5d36a54",
