@@ -1,3 +1,21 @@
+## [0.567.0](https://github.com/propeller-heads/tycho/compare/0.566.0...0.567.0) (2026-12-15)
+
+
+### Features
+
+* **curve:** add a dci_enabled switch and a Base manifest ([1717803](https://github.com/propeller-heads/tycho/commit/1717803d77ca3f92bf7a5c0479b15d933b020900))
+* **curve:** resolve pool variants from a per-chain factory table ([1585db4](https://github.com/propeller-heads/tycho/commit/1585db46623f2ee6aa4b6c93a713e6d928d1f77b))
+* **execution:** encode Curve swaps on Base ([f3d0893](https://github.com/propeller-heads/tycho/commit/f3d08930064118be5993ba12d7c4e38a793599b1))
+
+
+### Bug Fixes
+
+* **curve:** address review on Tricrypto ETH, DCI storage and tests ([f885299](https://github.com/propeller-heads/tycho/commit/f8852998ce1e1744023f7f9092dd9ddb7d075fe5))
+* **curve:** index the Twocrypto factory's storage ([e62ffa5](https://github.com/propeller-heads/tycho/commit/e62ffa5175d5b444c9df3bdd9804ecc7fa0dd763))
+* **curve:** keep WETH for Tricrypto pools without a native-ETH exchange ([850bc77](https://github.com/propeller-heads/tycho/commit/850bc77ebd2d15d67cb3bb19bae78ecb3860d08b))
+* **execution:** match Curve factories on the encoder's chain ([30b1747](https://github.com/propeller-heads/tycho/commit/30b1747b70379fab30c83ef092ae7619bb173326))
+* **testing:** decode vm:curve with the native CurveState ([dc3dd8d](https://github.com/propeller-heads/tycho/commit/dc3dd8d2bd033b9a087fdbb53711ebc4aa01b58e))
+
 ## [0.566.0](https://github.com/propeller-heads/tycho/compare/0.565.0...0.566.0) (2026-12-15)
 
 
