@@ -3299,7 +3299,8 @@ mod tests {
             .returning(|_, _, _, _, _, _| {
                 Box::pin(async { Ok(WithTotal { entity: vec![], total: Some(0) }) })
             });
-        let req_handler = RpcHandler::new(gw, None, PlansConfig::default(), vec![], vec![]);
+        let req_handler =
+            RpcHandler::new(gw, None, PlansConfig::default(), vec![], vec![], Arc::default());
         let request = dto::StateRequestBody {
             contract_ids: None,
             protocol_system: "uniswap_v2".to_string(),
@@ -4433,7 +4434,14 @@ plans:
             .return_once(|_, _, _, _, _| {
                 Box::pin(async { Ok(WithTotal { entity: HashMap::new(), total: Some(0) }) })
             });
-        let handler = RpcHandler::new(gw, None, plans_config_with_restrictions(), vec![], vec![]);
+        let handler = RpcHandler::new(
+            gw,
+            None,
+            plans_config_with_restrictions(),
+            vec![],
+            vec![],
+            Arc::default(),
+        );
         let app = test::init_service(
             App::new()
                 .app_data(web::Data::new(handler))
@@ -4460,7 +4468,14 @@ plans:
     async fn test_component_tvl_rejects_a_protocol_outside_the_plan() {
         let mut gw = MockGateway::new();
         gw.expect_get_component_tvls().never();
-        let handler = RpcHandler::new(gw, None, plans_config_with_restrictions(), vec![], vec![]);
+        let handler = RpcHandler::new(
+            gw,
+            None,
+            plans_config_with_restrictions(),
+            vec![],
+            vec![],
+            Arc::default(),
+        );
         let app = test::init_service(
             App::new()
                 .app_data(web::Data::new(handler))
