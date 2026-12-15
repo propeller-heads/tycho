@@ -136,3 +136,83 @@ where
 
     Ok(Some((amount_in, amount_out)))
 }
+
+#[cfg(test)]
+mod tests {
+    use std::str::FromStr;
+
+    use alloy::primitives::U256;
+    use rstest::rstest;
+    use tycho_common::{
+        models::token::Token,
+        simulation::protocol_sim::{ProtocolSim, U256Limbs},
+        Bytes,
+    };
+
+    use crate::evm::protocol::{
+        uniswap_v4::state::{UniswapV4Fees, UniswapV4State},
+        utils::uniswap::{sqrt_price_math::Q96, tick_list::TickInfo},
+    };
+
+    type Pool = Box<dyn ProtocolSim>;
+
+    const LIQUIDITY: u128 = 1_000_000_000_000_000_000;
+
+    /// A position with `liquidity` between ticks -600 and 600, at a tick spacing of 60.
+    fn ticks(liquidity: u128) -> Vec<TickInfo> {
+        let liquidity = i128::try_from(liquidity).unwrap();
+        vec![TickInfo::new(-600, liquidity).unwrap(), TickInfo::new(600, -liquidity).unwrap()]
+    }
+
+    fn uniswap_v4(liquidity: u128, lp_fee: u32) -> Pool {
+        let fees = UniswapV4Fees::new(0, 0, lp_fee);
+        Box::new(UniswapV4State::new(liquidity, Q96, fees, 0, 60, ticks(liquidity)).unwrap())
+    }
+
+    fn token(address: &str) -> Token {
+        Token::new(&Bytes::from_str(address).unwrap(), "T", 18, 0, &[], Default::default(), 100)
+    }
+
+    /// Tokens 0 and 1 as `(token_in, token_out)`.
+    fn swap_tokens(zero_for_one: bool) -> (Token, Token) {
+        let token_0 = token("0x0000000000000000000000000000000000000001");
+        let token_1 = token("0x0000000000000000000000000000000000000002");
+        if zero_for_one {
+            (token_0, token_1)
+        } else {
+            (token_1, token_0)
+        }
+    }
+
+    fn query_supply_to_price(
+        pool: &dyn ProtocolSim,
+        zero_for_one: bool,
+        target: (U256, U256),
+    ) -> Option<(U256Limbs, U256Limbs)> {
+        let (token_in, token_out) = swap_tokens(zero_for_one);
+        pool.query_supply_to_price(
+            &token_in,
+            &token_out,
+            *target.0.as_limbs(),
+            *target.1.as_limbs(),
+        )
+        .unwrap()
+    }
+
+    #[rstest]
+    // With the sqrt price limit one Q96 unit below the current sqrt price, the pool takes 1 and
+    // pays nothing.
+    #[case::no_output(LIQUIDITY)]
+    // With the sqrt price limit one Q96 unit below the current sqrt price, the pool takes 2 and
+    // pays 1. The price paid is 1/2, below the target of almost 1.
+    #[case::below_target_price(3 * (1u128 << 95))]
+    fn test_query_supply_to_price_tiny_swap(#[case] liquidity: u128) {
+        let pool = uniswap_v4(liquidity, 0);
+        let target_sqrt_price = Q96 - U256::from(1u64);
+        let target = (target_sqrt_price * target_sqrt_price, U256::from(1u64) << 192);
+
+        let supply = query_supply_to_price(pool.as_ref(), true, target);
+
+        assert_eq!(supply, None);
+    }
+}
