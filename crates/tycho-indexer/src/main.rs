@@ -1700,3 +1700,96 @@ mod test_serial_db {
         .await;
     }
 }
+
+#[cfg(test)]
+mod pause_load_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use async_trait::async_trait;
+    use tycho_common::models::{
+        protocol::{ComponentPause, PauseRecord, UnpauseRecord},
+        ComponentId,
+    };
+
+    use super::*;
+
+    /// Answers every pause read with `error` and counts the reads.
+    struct FailingPauseRead {
+        error: StorageError,
+        reads: Arc<AtomicUsize>,
+    }
+
+    impl FailingPauseRead {
+        fn new(error: StorageError) -> Self {
+            Self { error, reads: Arc::default() }
+        }
+    }
+
+    #[async_trait]
+    impl ComponentPauseGateway for FailingPauseRead {
+        async fn pause_components(
+            &self,
+            _chain: &Chain,
+            _system: &str,
+            _pauses: &[PauseRecord],
+        ) -> Result<Vec<ComponentId>, StorageError> {
+            Err(StorageError::Unsupported("the pause load only reads".to_owned()))
+        }
+
+        async fn unpause_components(
+            &self,
+            _chain: &Chain,
+            _system: &str,
+            _component_ids: &[&str],
+            _unpause: &UnpauseRecord,
+        ) -> Result<Vec<ComponentId>, StorageError> {
+            Err(StorageError::Unsupported("the pause load only reads".to_owned()))
+        }
+
+        async fn get_component_pauses(
+            &self,
+            _chain: &Chain,
+        ) -> Result<Vec<ComponentPause>, StorageError> {
+            self.reads
+                .fetch_add(1, Ordering::SeqCst);
+            Err(self.error.clone())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_unsupported_pause_read_starts_with_no_pauses_and_no_refresh() {
+        let gateway = FailingPauseRead::new(StorageError::Unsupported("off".to_owned()));
+        let reads = Arc::clone(&gateway.reads);
+
+        let handles =
+            start_pause_refresher(gateway, Chain::Ethereum, HashSet::from(["vm:test".to_owned()]))
+                .await
+                .expect("an unsupported pause read should not stop the setup");
+        // Paused time: this runs several refresh intervals at once, without real waiting.
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+
+        let paused = handles
+            .pauses
+            .registry()
+            .read()
+            .expect("the registry lock should not be poisoned")
+            .is_paused("vm:test", "c1");
+        assert!(!paused);
+        assert_eq!(reads.load(Ordering::SeqCst), 1, "the refresher should not poll");
+        assert!(!handles.task.is_finished(), "the refresher task should keep running");
+        handles.task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_failed_pause_read_stops_the_setup() {
+        let gateway = FailingPauseRead::new(StorageError::Unexpected("db down".to_owned()));
+
+        let res = start_pause_refresher(gateway, Chain::Ethereum, HashSet::new()).await;
+
+        assert!(
+            matches!(res, Err(ExtractionError::Setup(ref msg)) if msg.contains("db down")),
+            "{:?}",
+            res.err()
+        );
+    }
+}
