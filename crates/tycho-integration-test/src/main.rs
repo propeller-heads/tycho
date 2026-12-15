@@ -2344,8 +2344,8 @@ fn simulates_before_block(protocol_system: &str) -> bool {
 /// `--protocols dollarstore` executes nothing: `encode_swap` finds no swap encoder, so each swap is
 /// skipped with a warning and the execution limit probes end as `NotRun(Encoding)`. Only the
 /// simulation side is checked then.
-const NEXT_BLOCK_PROTOCOLS: [&str; 5] =
-    ["aerodrome_slipstreams", "biconomy", "etherfi", "lido_v4", "lunarbase"];
+const NEXT_BLOCK_PROTOCOLS: [&str; 6] =
+    ["aerodrome_slipstreams", "biconomy", "etherfi", "lido_v4", "lunarbase", "lunarbase_v2"];
 
 /// Protocol systems that execute in the next block on one chain only. A protocol whose state
 /// implements `apply_block` on every chain, and whose pools carry no VM hooks, belongs in
@@ -2571,6 +2571,7 @@ mod tests {
     #[case::etherfi(Chain::Ethereum, "etherfi", true)]
     #[case::lido_v4(Chain::Ethereum, "lido_v4", true)]
     #[case::lunarbase(Chain::Ethereum, "lunarbase", true)]
+    #[case::lunarbase_v2(Chain::Bsc, "lunarbase_v2", true)]
     #[case::uniswap_v4_hooks_on_elysium(Chain::Elysium, "uniswap_v4_hooks", true)]
     #[case::uniswap_v4_hooks_on_ethereum(Chain::Ethereum, "uniswap_v4_hooks", false)]
     #[case::uniswap_v4_hooks_on_robinhood(Chain::Robinhood, "uniswap_v4_hooks", false)]

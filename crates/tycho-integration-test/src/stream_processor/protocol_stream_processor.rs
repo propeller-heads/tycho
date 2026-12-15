@@ -34,6 +34,7 @@ use tycho_simulation::{
             fluid::FluidV1,
             lido_v4::state::LidoV4State,
             lunarbase::LunarBaseState,
+            lunarbase_v2::LunarBaseV2State,
             pancakeswap_infinity_bin::state::PancakeswapInfinityBinState,
             pancakeswap_v2::state::PancakeswapV2State,
             ramses_v3::state::RamsesV3State,
@@ -555,6 +556,10 @@ impl ProtocolStreamProcessor {
             }
             "lunarbase" => {
                 stream = stream.exchange::<LunarBaseState>("lunarbase", tvl_filter.clone(), None);
+            }
+            "lunarbase_v2" => {
+                stream =
+                    stream.exchange::<LunarBaseV2State>("lunarbase_v2", tvl_filter.clone(), None);
             }
             "biconomy" => {
                 stream = stream.exchange::<BiconomyState>("biconomy", tvl_filter.clone(), None);

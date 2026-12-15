@@ -19,6 +19,7 @@ pub mod filters;
 pub mod fluid;
 pub mod lido_v4;
 pub mod lunarbase;
+pub mod lunarbase_v2;
 pub mod native_wrapper;
 pub mod pancakeswap_infinity_bin;
 pub mod pancakeswap_v2;
