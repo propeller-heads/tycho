@@ -331,6 +331,9 @@ pub enum NotRun {
     ZeroLimit,
     /// The fraction of the limit rounds to zero.
     ZeroAmount,
+    /// The quote at a fraction of the limit errors while the quote at the limit succeeds: the
+    /// fraction is below the smallest input the venue takes, as one unit of a DollarStore asset.
+    BelowMinimum,
     /// The limit is at or past `int128::MAX`, the execution cap, so what is past it reverts in
     /// the executor, not at the venue's bound.
     ExecutionCap,
@@ -405,6 +408,10 @@ pub fn probe_direction(
             }
             let quoted = match quote(amount.clone()) {
                 Ok(quoted) => quoted,
+                Err(_) if quote(executable).is_ok() => {
+                    turn.not_run(NotRun::BelowMinimum);
+                    return Vec::new();
+                }
                 Err(e) => {
                     let detail = format!("quoting {amount} {} failed: {e}", token_in.symbol);
                     turn.settle(CheckId::SimLadder, Outcome::Fail(Fail::QuoteError, detail));
@@ -679,7 +686,7 @@ fn not_executed(turn: &Turn, error_msg: &str) -> Outcome {
 mod tests {
     use std::{cell::RefCell, str::FromStr};
 
-    use alloy::primitives::U256;
+    use alloy::primitives::{aliases::U112, U256};
     use tycho_common::Bytes;
     use tycho_simulation::evm::protocol::{
         aerodrome_v1::state::AerodromeV1State, uniswap_v2::state::UniswapV2State,
@@ -1144,6 +1151,22 @@ mod tests {
             each(&[
                 (CheckId::SimLadder, fail(Fail::QuoteError)),
                 (CheckId::ExecLadder, not_run(NotRun::QuoteFailed)),
+            ])
+        );
+    }
+
+    #[test]
+    fn a_fraction_below_the_smallest_input_is_not_run() {
+        let strict = strict(None);
+        // 0.1% of 1,000,000 USDC units buys no WETH, which the pool refuses, while the whole
+        // 1,000,000 buys 498.
+        let shallow = UniswapV2State::new(U112::from(1_000_000u32), U112::from(1000u32));
+        drop(probe_state(&strict, &shallow, &BigUint::from(1_000_000u32), 1));
+        assert_eq!(
+            recorded(),
+            each(&[
+                (CheckId::SimLadder, not_run(NotRun::BelowMinimum)),
+                (CheckId::ExecLadder, not_run(NotRun::BelowMinimum)),
             ])
         );
     }
