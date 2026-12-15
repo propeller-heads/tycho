@@ -29,51 +29,78 @@ const GRANT_LEN: usize = 20 + 32 + 32 + 32 + 8 + 4 + 65;
 ///
 /// # Fields
 /// * `executor_address` - The address of the executor contract that will perform the swap.
+/// * `chain` - The chain whose Curve factories decide the pool type.
 /// * `native_token_address` - The address of the native token.
 #[derive(Clone)]
 pub struct CurveSwapEncoder {
     executor_address: Bytes,
+    chain: Chain,
     native_token_address: Bytes,
     wrapped_native_token_address: Bytes,
 }
 
 impl CurveSwapEncoder {
-    fn get_pool_type(pool_id: &str, factory_address: &str) -> Result<U8, EncodingError> {
-        match pool_id {
-            // TriPool
-            "0xbEbc44782C7dB0a1A60Cb6fe97d0b483032FF1C7" => Ok(U8::from(1)),
-            // STETHPool
-            "0xDC24316b9AE028F1497c275EB9192a3Ea0f67022" => Ok(U8::from(1)),
-            // TriCryptoPool
-            "0xD51a44d3FaE010294C616388b506AcdA1bfAAE46" => Ok(U8::from(3)),
-            // SUSDPool
-            "0xA5407eAE9Ba41422680e2e00537571bcC53efBfD" => Ok(U8::from(1)),
-            // FRAXUSDCPool
-            "0xDcEF968d416a41Cdac0ED8702fAC8128A64241A2" => Ok(U8::from(1)),
-            _ => match factory_address {
-                // CryptoSwapNG factory
-                "0x6A8cbed756804B16E05E741eDaBd5cB544AE21bf" => Ok(U8::from(1)),
-                // Metapool factory
-                "0xB9fC157394Af804a3578134A6585C0dc9cc990d4" => Ok(U8::from(1)),
-                // CryptoPool factory
-                "0xF18056Bbd320E96A48e3Fbf8bC061322531aac99" => Ok(U8::from(2)),
-                // Tricrypto factory
-                "0x0c0e5f2fF0ff18a3be9b835635039256dC4B4963" => Ok(U8::from(3)),
-                // Twocrypto factory
-                "0x98EE851a00abeE0d95D08cF4CA2BdCE32aeaAF7F" => Ok(U8::from(2)),
-                // StableSwap factory
-                "0x4F8846Ae9380B90d2E71D5e3D042dff3E7ebb40d" => Ok(U8::from(1)),
-                // Unichain Tricrypto factory
-                "0x5702BDB1Ec244704E3cBBaAE11a0275aE5b07499" => Ok(U8::from(3)),
-                // Unichain Twocrypto factory
-                "0xc9Fe0C63Af9A39402e8a5514f9c43Af0322b665F" => Ok(U8::from(2)),
-                // Unichain Core StableSwap factory
-                "0x604388Bb1159AFd21eB5191cE22b4DeCdEE2Ae22" => Ok(U8::from(1)),
-                _ => Err(EncodingError::FatalError(format!(
-                    "Unsupported curve factory address: {factory_address}"
-                ))),
-            },
+    /// The executor's pool type for a pool on `chain`: 1 for StableSwap, 2 for two-coin crypto
+    /// pools and 3 for Tricrypto. Ethereum's pools from before the factories are matched by pool
+    /// address, every other pool by the factory that deployed it on that chain.
+    fn get_pool_type(
+        chain: Chain,
+        pool_id: &str,
+        factory_address: &str,
+    ) -> Result<U8, EncodingError> {
+        if chain == Chain::Ethereum {
+            let legacy_pool_type = match pool_id {
+                // TriPool
+                "0xbEbc44782C7dB0a1A60Cb6fe97d0b483032FF1C7" => Some(1),
+                // STETHPool
+                "0xDC24316b9AE028F1497c275EB9192a3Ea0f67022" => Some(1),
+                // TriCryptoPool
+                "0xD51a44d3FaE010294C616388b506AcdA1bfAAE46" => Some(3),
+                // SUSDPool
+                "0xA5407eAE9Ba41422680e2e00537571bcC53efBfD" => Some(1),
+                // FRAXUSDCPool
+                "0xDcEF968d416a41Cdac0ED8702fAC8128A64241A2" => Some(1),
+                _ => None,
+            };
+            if let Some(pool_type) = legacy_pool_type {
+                return Ok(U8::from(pool_type));
+            }
         }
+        // Factories are named after their key in the chain's substreams params file.
+        let pool_type = match (chain, factory_address) {
+            // crypto_swap_ng_factory (StableSwap-NG)
+            (Chain::Ethereum, "0x6A8cbed756804B16E05E741eDaBd5cB544AE21bf") => 1,
+            // meta_pool_factory
+            (Chain::Ethereum, "0xB9fC157394Af804a3578134A6585C0dc9cc990d4") => 1,
+            // crypto_pool_factory
+            (Chain::Ethereum, "0xF18056Bbd320E96A48e3Fbf8bC061322531aac99") => 2,
+            // tricrypto_factory
+            (Chain::Ethereum, "0x0c0e5f2fF0ff18a3be9b835635039256dC4B4963") => 3,
+            // twocrypto_factory
+            (Chain::Ethereum, "0x98EE851a00abeE0d95D08cF4CA2BdCE32aeaAF7F") => 2,
+            // stableswap_factory
+            (Chain::Ethereum, "0x4F8846Ae9380B90d2E71D5e3D042dff3E7ebb40d") => 1,
+            // tricrypto_factory
+            (Chain::Unichain, "0x5702BDB1Ec244704E3cBBaAE11a0275aE5b07499") => 3,
+            // core_stableswap_factory
+            (Chain::Unichain, "0x604388Bb1159AFd21eB5191cE22b4DeCdEE2Ae22") => 1,
+            // twocrypto_factory: a separate deployment on each chain at the same address
+            (Chain::Unichain | Chain::Base, "0xc9Fe0C63Af9A39402e8a5514f9c43Af0322b665F") => 2,
+            // crypto_swap_ng_factory (StableSwap-NG)
+            (Chain::Base, "0xd2002373543Ce3527023C75e7518C274A51ce712") => 1,
+            // meta_pool_factory
+            (Chain::Base, "0x3093f9B57A428F3EB6285a589cb35bEA6e78c336") => 1,
+            // crypto_pool_factory
+            (Chain::Base, "0x5EF72230578b3e399E6C6F4F6360edF95e83BBfd") => 2,
+            // tricrypto_factory
+            (Chain::Base, "0xA5961898870943c68037F6848d2D866Ed2016bcB") => 3,
+            _ => {
+                return Err(EncodingError::FatalError(format!(
+                    "Unsupported curve factory address {factory_address} on {chain}"
+                )))
+            }
+        };
+        Ok(U8::from(pool_type))
     }
 
     // Some curve pools support both ETH and WETH as tokens.
@@ -136,6 +163,7 @@ impl SwapEncoder for CurveSwapEncoder {
         })?;
         Ok(Self {
             executor_address,
+            chain,
             native_token_address: native_asset
                 .native_token()
                 .address
@@ -178,8 +206,11 @@ impl SwapEncoder for CurveSwapEncoder {
 
         let pool_address = Address::from_str(&swap.component().id)
             .map_err(|e| EncodingError::FatalError(format!("Invalid curve pool address: {e}")))?;
-        let pool_type =
-            Self::get_pool_type(&pool_address.to_string(), &factory_address.to_string())?;
+        let pool_type = Self::get_pool_type(
+            self.chain,
+            &pool_address.to_string(),
+            &factory_address.to_string(),
+        )?;
 
         let (i, j) = self.get_coin_indexes(swap, token_in, token_out)?;
 
@@ -225,6 +256,49 @@ mod tests {
 
     fn curve_config() -> Option<HashMap<String, String>> {
         None
+    }
+
+    #[rstest]
+    #[case::stableswap_ng("0xd2002373543Ce3527023C75e7518C274A51ce712", 1)]
+    #[case::plain_pool("0x3093f9B57A428F3EB6285a589cb35bEA6e78c336", 1)]
+    #[case::crypto_pool("0x5EF72230578b3e399E6C6F4F6360edF95e83BBfd", 2)]
+    #[case::twocrypto("0xc9Fe0C63Af9A39402e8a5514f9c43Af0322b665F", 2)]
+    #[case::tricrypto("0xA5961898870943c68037F6848d2D866Ed2016bcB", 3)]
+    fn test_curve_pool_type_of_base_factories(#[case] factory: &str, #[case] pool_type: u8) {
+        let pool = "0x302A94E3C28c290EAF2a4605FC52e11Eb915f378";
+        assert_eq!(
+            CurveSwapEncoder::get_pool_type(Chain::Base, pool, factory),
+            Ok(U8::from(pool_type))
+        );
+    }
+
+    #[rstest]
+    #[case::base_factory_on_ethereum(Chain::Ethereum, "0xA5961898870943c68037F6848d2D866Ed2016bcB")]
+    #[case::ethereum_factory_on_base(Chain::Base, "0x0c0e5f2fF0ff18a3be9b835635039256dC4B4963")]
+    #[case::shared_address_on_ethereum(
+        Chain::Ethereum,
+        "0xc9Fe0C63Af9A39402e8a5514f9c43Af0322b665F"
+    )]
+    #[case::unichain_factory_on_base(Chain::Base, "0x5702BDB1Ec244704E3cBBaAE11a0275aE5b07499")]
+    fn test_curve_rejects_a_factory_of_another_chain(#[case] chain: Chain, #[case] factory: &str) {
+        let pool = "0x302A94E3C28c290EAF2a4605FC52e11Eb915f378";
+        assert_eq!(
+            CurveSwapEncoder::get_pool_type(chain, pool, factory),
+            Err(EncodingError::FatalError(format!(
+                "Unsupported curve factory address {factory} on {chain}"
+            )))
+        );
+    }
+
+    #[test]
+    fn test_curve_matches_legacy_pools_only_on_ethereum() {
+        let tripool = "0xbEbc44782C7dB0a1A60Cb6fe97d0b483032FF1C7";
+        let no_factory = "0x0000000000000000000000000000000000000000";
+        assert_eq!(
+            CurveSwapEncoder::get_pool_type(Chain::Ethereum, tripool, no_factory),
+            Ok(U8::from(1))
+        );
+        assert!(CurveSwapEncoder::get_pool_type(Chain::Base, tripool, no_factory).is_err());
     }
 
     #[test]
