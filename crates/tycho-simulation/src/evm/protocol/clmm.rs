@@ -1,4 +1,4 @@
-use alloy::primitives::{Sign, I256, U256};
+use alloy::primitives::{Sign, I256, U256, U512};
 use num_bigint::BigUint;
 use tycho_common::simulation::{errors::SimulationError, protocol_sim::Price};
 
@@ -81,8 +81,8 @@ where
 }
 
 /// Zero-allocation variant of [`clmm_swap_to_price`] operating directly on `U256` target price
-/// (`target_num / target_den` = `token_out / token_in`). Returns `Ok(None)` when the target price
-/// is unreachable or yields zero input.
+/// (`target_num / target_den` = `token_out / token_in`). Returns `Ok(None)` if the target price
+/// is unreachable, either amount is zero, or `amount_out / amount_in` is below the target price.
 #[expect(
     clippy::too_many_arguments,
     reason = "matches clmm_swap_to_price with split U256 target price limbs"
@@ -121,14 +121,18 @@ where
         .abs()
         .into_raw();
 
-    if amount_in == U256::ZERO {
-        return Ok(None);
-    }
-
     let amount_out = result
         .amount_calculated
         .abs()
         .into_raw();
+
+    // Compares `amount_out / amount_in >= target_num / target_den` without rounding. Both
+    // cross-products fit 512 bits.
+    let pays_target_price = U512::from(amount_out) * U512::from(target_den) >=
+        U512::from(amount_in) * U512::from(target_num);
+    if amount_in.is_zero() || amount_out.is_zero() || !pays_target_price {
+        return Ok(None);
+    }
 
     Ok(Some((amount_in, amount_out)))
 }
