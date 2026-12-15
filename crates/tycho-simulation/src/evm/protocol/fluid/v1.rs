@@ -8,11 +8,7 @@
 /// - Native ETH: Tycho uses a zero-byte address while Fluid uses 0xeee... address
 /// - Limits: Tycho uses binary search to find limits that will actually execute
 /// - State: Tycho uses the local VM to retrieve and update the state of each pool
-use std::{
-    any::Any,
-    collections::HashMap,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::{any::Any, collections::HashMap};
 
 use alloy::primitives::{U256, U512};
 use num_bigint::{BigUint, ToBigUint};
@@ -388,10 +384,20 @@ impl FluidV1 {
             stored_center_price: liquidity.stored_center_price,
             in_token: in_token.clone(),
             out_token: out_token.clone(),
-            timestamp: self
-                .execution_timestamp
-                .map_or(self.sync_time, |timestamp| timestamp.max(self.sync_time)),
+            timestamp: self.execution_time(),
         })
+    }
+
+    /// The timestamp quotes execute at: the execution block's (`apply_block`), never before the
+    /// block the state was read at.
+    fn execution_time(&self) -> u64 {
+        self.execution_timestamp
+            .map_or(self.sync_time, |timestamp| timestamp.max(self.sync_time))
+    }
+
+    /// Seconds the dex's limits have expanded since the resolver read them.
+    fn limits_elapsed(&self) -> u64 {
+        self.execution_time() - self.sync_time
     }
 
     fn normalize_native_address(address: &Bytes) -> &[u8] {
@@ -609,7 +615,7 @@ impl ProtocolSim for FluidV1 {
             token_out_decimals as i64,
             &mut new_limits,
             self.center_price,
-            self.sync_time,
+            self.limits_elapsed(),
             checks.as_mut(),
         )?;
         let liquidity = self
@@ -711,7 +717,7 @@ impl ProtocolSim for FluidV1 {
                 out_decimals as i64,
                 &mut limits_clone,
                 self.center_price,
-                self.sync_time,
+                self.limits_elapsed(),
                 self.liquidity_checks(zero2one, amount, in_decimals)
                     .as_mut(),
             )
@@ -903,7 +909,7 @@ fn swap_in_adjusted(
     out_decimals: i64,
     current_limits: &mut DexLimits,
     center_price: U256,
-    sync_time: u64,
+    limits_elapsed: u64,
     liquidity: Option<&mut LiquidityChecks>,
 ) -> Result<U256, SwapError> {
     let (
@@ -927,8 +933,8 @@ fn swap_in_adjusted(
             debt_reserves.token1_real_reserves,
             debt_reserves.token0_imaginary_reserves,
             debt_reserves.token1_imaginary_reserves,
-            get_expanded_limit(sync_time, &current_limits.borrowable_token1),
-            get_expanded_limit(sync_time, &current_limits.withdrawable_token1),
+            get_expanded_limit(limits_elapsed, &current_limits.borrowable_token1),
+            get_expanded_limit(limits_elapsed, &current_limits.withdrawable_token1),
         )
     } else {
         (
@@ -940,8 +946,8 @@ fn swap_in_adjusted(
             debt_reserves.token0_real_reserves,
             debt_reserves.token1_imaginary_reserves,
             debt_reserves.token0_imaginary_reserves,
-            get_expanded_limit(sync_time, &current_limits.borrowable_token0),
-            get_expanded_limit(sync_time, &current_limits.withdrawable_token0),
+            get_expanded_limit(limits_elapsed, &current_limits.borrowable_token0),
+            get_expanded_limit(limits_elapsed, &current_limits.withdrawable_token0),
         )
     };
 
@@ -1620,7 +1626,7 @@ fn swap_out_adjusted(
     out_decimals: i64,
     current_limits: &mut DexLimits,
     center_price: U256,
-    sync_time: u64,
+    limits_elapsed: u64,
 ) -> Result<U256, SwapError> {
     let (
         col_reserve_in,
@@ -1643,8 +1649,8 @@ fn swap_out_adjusted(
             debt_reserves.token1_real_reserves,
             debt_reserves.token0_imaginary_reserves,
             debt_reserves.token1_imaginary_reserves,
-            get_expanded_limit(sync_time, &current_limits.borrowable_token1),
-            get_expanded_limit(sync_time, &current_limits.withdrawable_token1),
+            get_expanded_limit(limits_elapsed, &current_limits.borrowable_token1),
+            get_expanded_limit(limits_elapsed, &current_limits.withdrawable_token1),
         )
     } else {
         (
@@ -1656,8 +1662,8 @@ fn swap_out_adjusted(
             debt_reserves.token0_real_reserves,
             debt_reserves.token1_imaginary_reserves,
             debt_reserves.token0_imaginary_reserves,
-            get_expanded_limit(sync_time, &current_limits.borrowable_token0),
-            get_expanded_limit(sync_time, &current_limits.withdrawable_token0),
+            get_expanded_limit(limits_elapsed, &current_limits.borrowable_token0),
+            get_expanded_limit(limits_elapsed, &current_limits.withdrawable_token0),
         )
     };
 
@@ -1982,24 +1988,9 @@ fn verify_token1_reserves(token0_reserves: U256, token1_reserves: U256, price: U
     token1_reserves >= numerator.div_euclid(&denominator)
 }
 
-/// Calculates the currently available swappable amount for a token limit,
-/// considering how much it has expanded since the last synchronization.
-///
-/// This models gradual limit recovery over time.
-///
-/// # Arguments
-/// * `sync_time` — UNIX timestamp (in seconds) of the last synchronization.
-/// * `limit` — The token limit definition.
-///
-/// # Returns
-/// Returns the currently effective limit as a `U256`.
-fn get_expanded_limit(sync_time: u64, limit: &TokenLimit) -> U256 {
-    let current_time = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("system time before UNIX_EPOCH")
-        .as_secs();
-
-    let elapsed_time = current_time.saturating_sub(sync_time);
+/// Calculates the currently available swappable amount for a token limit, considering how much
+/// it has expanded in the `elapsed_time` seconds since the resolver read it.
+fn get_expanded_limit(elapsed_time: u64, limit: &TokenLimit) -> U256 {
     let elapsed = U256::from(elapsed_time);
 
     if elapsed_time < 10 {
@@ -2167,6 +2158,14 @@ mod test {
     use super::*;
     use crate::evm::query_pool_swap::test_helpers::{target_price_params, to_price};
 
+    /// The clock the swap tests measure their sync times against.
+    const TEST_NOW: u64 = 1_800_000_000;
+
+    /// Seconds the dex limits have expanded for a state synced at `sync_time`.
+    fn elapsed_since(sync_time: u64) -> u64 {
+        TEST_NOW - sync_time
+    }
+
     fn setup_fluid_pool(center_price: U256) -> (Token, Token, FluidV1) {
         let wsteth = Token::new(
             &Bytes::from_str("0x7f39C581F595B53c5cb19bD0b3f8dA6c935E2Ca0").unwrap(),
@@ -2208,11 +2207,7 @@ mod test {
             limits_wide(),
             center_price,
             U256::from_str("100").unwrap(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_secs() -
-                10,
+            TEST_NOW - 10,
         );
         (wsteth, eth, pool)
     }
@@ -2831,10 +2826,7 @@ mod test {
 
     #[test]
     fn test_swap_in() {
-        let sync_time = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let sync_time = TEST_NOW;
 
         assert_swap_in_result(
             true,
@@ -2920,7 +2912,7 @@ mod test {
     /// - `in_decimals`: Decimals for the input token.
     /// - `out_decimals`: Decimals for the output token.
     /// - `limits`: Dex limits.
-    /// - `sync_time`: Timestamp for syncing.
+    /// - `sync_time`: When the state was synced, measured against `TEST_NOW`.
     #[expect(
         clippy::too_many_arguments,
         reason = "test helper takes every input and expected output of a swap case"
@@ -2949,7 +2941,7 @@ mod test {
             out_decimals,
             &mut limits,
             price,
-            sync_time,
+            elapsed_since(sync_time),
             None,
         )
         .expect("Failed to calculate swap in adjusted");
@@ -2985,19 +2977,62 @@ mod test {
             out_decimals,
             &mut limits,
             price,
-            u64::try_from(sync_time).unwrap(),
+            elapsed_since(u64::try_from(sync_time).unwrap()),
         )
         .expect("swap_out_adjusted failed");
 
         assert_eq!(expected_amount_in, from_adjusted_amount(in_amt, in_decimals).to_string());
     }
 
+    // The dex limits expand with the execution block's time, not the wall clock: on
+    // `test_swap_in_limits`'s reserves and limits, 100 tokens hit the borrow limit 5 seconds after
+    // the sync and pass once the limits have expanded for 6000 seconds.
+    #[test]
+    fn test_limits_expand_to_execution_block() {
+        // 12 decimals in, 18 out, as `test_swap_in_limits` swaps.
+        let token = |address: &str, decimals: u32| {
+            let address = Bytes::from_str(address).unwrap();
+            Token::new(&address, "T", decimals, 0, &[Some(0)], Chain::Ethereum, 100)
+        };
+        let (token0, token1) = (
+            token("0x1000000000000000000000000000000000000000", 12),
+            token("0x2000000000000000000000000000000000000000", 18),
+        );
+        let price = get_approx_center_price_out(
+            U256::from(1_000_000_000_000_000u128),
+            true,
+            &new_col_reserves_one(),
+            &new_debt_reserves_one(),
+        )
+        .unwrap();
+        let mut pool = FluidV1::new(
+            &Bytes::from_str("0x0B1a513ee24972DAEf112bC777a5610d4325C9e7").unwrap(),
+            &token0,
+            &token1,
+            new_col_reserves_one(),
+            new_debt_reserves_one(),
+            limits_tight(),
+            price,
+            U256::ZERO,
+            TEST_NOW,
+        );
+        let amount_in = BigUint::from(10u128.pow(14));
+
+        pool.apply_block(&BlockContext::new(1, TEST_NOW + 5));
+        let err = pool
+            .get_amount_out(amount_in.clone(), &token0, &token1)
+            .unwrap_err();
+        assert!(err.to_string().contains("borrowable"), "{err}");
+
+        pool.apply_block(&BlockContext::new(2, TEST_NOW + 6000));
+        assert!(pool
+            .get_amount_out(amount_in, &token0, &token1)
+            .is_ok());
+    }
+
     #[test]
     fn test_swap_in_limits() {
-        let sync_time = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let sync_time = TEST_NOW;
 
         // when limits hit
         let price = get_approx_center_price_in(
@@ -3016,7 +3051,7 @@ mod test {
             18,
             &mut limits_tight(),
             price,
-            sync_time - 10,
+            elapsed_since(sync_time - 10),
             None,
         );
 
@@ -3039,7 +3074,7 @@ mod test {
             18,
             &mut limits_tight(),
             price,
-            sync_time - 6000,
+            elapsed_since(sync_time - 6000),
             None,
         )
         .unwrap();
@@ -3063,7 +3098,7 @@ mod test {
             18,
             &mut limits_wide(),
             price,
-            sync_time - 10,
+            elapsed_since(sync_time - 10),
             None,
         );
 
@@ -3086,7 +3121,7 @@ mod test {
             18,
             &mut limits_wide(),
             price,
-            sync_time - 10,
+            elapsed_since(sync_time - 10),
             None,
         );
 
@@ -3095,10 +3130,7 @@ mod test {
 
     #[test]
     fn test_swap_in_adjusted_compare_estimate_in() {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let now = TEST_NOW;
         let expected_amount_out = U256::from_str("1180035404724000000").unwrap();
         let mut col_reserves = CollateralReserves {
             token0_real_reserves: U256::from_str("2169934539358").unwrap(),
@@ -3126,7 +3158,7 @@ mod test {
             18,
             &mut limits_wide(),
             price,
-            now - 10,
+            elapsed_since(now - 10),
             None,
         )
         .expect("Failed to swap in adjusted");
@@ -3136,10 +3168,7 @@ mod test {
 
     #[test]
     fn test_swap_in_debt_empty() {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let now = TEST_NOW;
 
         assert_swap_in_result(
             true,
@@ -3168,10 +3197,7 @@ mod test {
 
     #[test]
     fn test_swap_in_col_empty() {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let now = TEST_NOW;
 
         assert_swap_in_result(
             true,
@@ -3200,14 +3226,7 @@ mod test {
 
     #[test]
     fn test_swap_out() {
-        let sync_time = (i64::try_from(
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_secs(),
-        )
-        .unwrap()) -
-            10;
+        let sync_time = (i64::try_from(TEST_NOW).unwrap()) - 10;
 
         assert_swap_out_result(
             true,
@@ -3284,11 +3303,7 @@ mod test {
 
     #[test]
     fn test_swap_out_limits() {
-        let sync_time_recent = (SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs()) -
-            10;
+        let sync_time_recent = (TEST_NOW) - 10;
 
         let sync_time_expanded = sync_time_recent - 5990; // ~6000 seconds earlier
 
@@ -3310,7 +3325,7 @@ mod test {
             18,
             &mut limits_tight(),
             price,
-            sync_time_recent,
+            elapsed_since(sync_time_recent),
         );
 
         assert!(matches!(result, Err(SwapError::InsufficientBorrowable)));
@@ -3333,7 +3348,7 @@ mod test {
             18,
             &mut limits_tight(),
             price,
-            sync_time_expanded,
+            elapsed_since(sync_time_expanded),
         )
         .unwrap();
 
@@ -3357,7 +3372,7 @@ mod test {
             18,
             &mut limits_wide(),
             price,
-            sync_time_recent,
+            elapsed_since(sync_time_recent),
         );
 
         assert!(matches!(result, Err(SwapError::InsufficientMaxPrice)));
@@ -3380,7 +3395,7 @@ mod test {
             18,
             &mut limits_wide(),
             price,
-            sync_time_recent,
+            elapsed_since(sync_time_recent),
         );
 
         assert!(matches!(result, Err(SwapError::InsufficientReserve)));
@@ -3388,14 +3403,7 @@ mod test {
 
     #[test]
     fn test_swap_out_empty_debt() {
-        let sync_time = (i64::try_from(
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_secs(),
-        )
-        .unwrap()) -
-            10;
+        let sync_time = (i64::try_from(TEST_NOW).unwrap()) - 10;
 
         // swap0To1 = true
         assert_swap_out_result(
@@ -3426,14 +3434,7 @@ mod test {
 
     #[test]
     fn test_swap_out_empty_collateral() {
-        let sync_time = (i64::try_from(
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_secs(),
-        )
-        .unwrap()) -
-            10;
+        let sync_time = (i64::try_from(TEST_NOW).unwrap()) - 10;
 
         // swap0To1 = true
         assert_swap_out_result(
@@ -3594,11 +3595,7 @@ mod test {
             I256::from(reserve_y_outside) + I256::from(debt_reserves.token1_real_reserves),
         );
 
-        let sync_time = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs() -
-            10;
+        let sync_time = TEST_NOW - 10;
 
         // --- Case: Swap amount triggers revert (14_905)
         let swap_amount = U256::from(14_905) * U256::from(10).pow(U256::from(12)); // decimals factor
@@ -3617,7 +3614,7 @@ mod test {
             decimals,
             &mut limits_wide(),
             price,
-            sync_time,
+            elapsed_since(sync_time),
             None,
         );
         assert!(
@@ -3640,7 +3637,7 @@ mod test {
             decimals,
             &mut limits_wide(),
             price,
-            sync_time,
+            elapsed_since(sync_time),
             None,
         );
         assert!(
@@ -3699,7 +3696,7 @@ mod test {
             decimals,
             &mut limits_wide(),
             price,
-            sync_time,
+            elapsed_since(sync_time),
             None,
         );
         assert!(
@@ -3722,7 +3719,7 @@ mod test {
             decimals,
             &mut limits_wide(),
             price,
-            sync_time,
+            elapsed_since(sync_time),
             None,
         );
         assert!(
@@ -3754,11 +3751,7 @@ mod test {
     #[test]
     fn test_swap_out_verify_reserves_in_range() {
         let decimals: i64 = 6;
-        let sync_time = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs() -
-            10;
+        let sync_time = TEST_NOW - 10;
 
         let mut col_reserves = new_verify_ratio_col_reserves_swap_out();
         let mut debt_reserves = new_verify_ratio_debt_reserves_swap_out();
@@ -3808,7 +3801,7 @@ mod test {
             decimals,
             &mut limits_wide(),
             price,
-            sync_time,
+            elapsed_since(sync_time),
         );
         assert!(result.is_err(), "FAIL: reserves ratio verification revert NOT hit for col reserves when swap amount 14_766");
 
@@ -3828,7 +3821,7 @@ mod test {
             decimals,
             &mut limits_wide(),
             price,
-            sync_time,
+            elapsed_since(sync_time),
         );
         assert!(result.is_err(), "FAIL: reserves ratio verification revert NOT hit for debt reserves when swap amount 14_766");
 
@@ -3877,7 +3870,7 @@ mod test {
             decimals,
             &mut limits_wide(),
             price,
-            sync_time,
+            elapsed_since(sync_time),
         );
         assert!(
             result.is_ok(),
@@ -3900,7 +3893,7 @@ mod test {
             decimals,
             &mut limits_wide(),
             price,
-            sync_time,
+            elapsed_since(sync_time),
         );
         assert!(result.is_ok(), "FAIL: reserves ratio verification revert hit for debt reserves when swap amount 14_762");
     }
