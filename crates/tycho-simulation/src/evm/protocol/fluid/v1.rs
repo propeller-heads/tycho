@@ -26,8 +26,8 @@ use tycho_common::{
     simulation::{
         errors::{SimulationError, TransitionError},
         protocol_sim::{
-            Balances, GetAmountOutResult, PoolSwap, Price, ProtocolSim, QueryPoolSwapParams,
-            SwapConstraint,
+            Balances, BlockContext, GetAmountOutResult, PoolSwap, Price, ProtocolSim,
+            QueryPoolSwapParams, SwapConstraint,
         },
     },
     Bytes,
@@ -101,6 +101,9 @@ pub struct FluidV1 {
     /// What Fluid Liquidity's checks read, decoded from dex and Liquidity storage. `None` for a
     /// state not decoded from storage, which skips those checks.
     liquidity: Option<LiquidityState>,
+    /// Timestamp of the block a quote executes in, set by `apply_block`. Liquidity accrues
+    /// interest to it; `None` (or an earlier time) falls back to `sync_time`.
+    execution_timestamp: Option<u64>,
 }
 
 /// The dex and Liquidity storage that Liquidity's operate checks read.
@@ -245,7 +248,7 @@ struct LiquidityChecks {
     in_token: LiquidityTokenData,
     /// The output token's Liquidity totals, updated by the swap.
     out_token: LiquidityTokenData,
-    /// The time Liquidity accrues interest to, the state's block timestamp.
+    /// The time Liquidity accrues interest to: the execution block's timestamp.
     timestamp: u64,
 }
 
@@ -341,6 +344,7 @@ impl FluidV1 {
             pool_reserve1,
             paused: false,
             liquidity: None,
+            execution_timestamp: None,
         }
     }
 
@@ -384,7 +388,9 @@ impl FluidV1 {
             stored_center_price: liquidity.stored_center_price,
             in_token: in_token.clone(),
             out_token: out_token.clone(),
-            timestamp: self.sync_time,
+            timestamp: self
+                .execution_timestamp
+                .map_or(self.sync_time, |timestamp| timestamp.max(self.sync_time)),
         })
     }
 
@@ -640,6 +646,7 @@ impl ProtocolSim for FluidV1 {
                 pool_reserve1: self.pool_reserve1,
                 paused: self.paused,
                 liquidity,
+                execution_timestamp: self.execution_timestamp,
             }),
         );
         Ok(result)
@@ -815,6 +822,18 @@ impl ProtocolSim for FluidV1 {
         } else {
             false
         }
+    }
+
+    /// Liquidity accrues interest on every operate, so the max-utilization headroom moves with
+    /// each block's timestamp. Re-emits whenever the timestamp moves on a state with Liquidity
+    /// storage.
+    fn apply_block(&mut self, block: &BlockContext) -> bool {
+        let timestamp = Some(block.timestamp());
+        if self.execution_timestamp == timestamp {
+            return false;
+        }
+        self.execution_timestamp = timestamp;
+        self.liquidity.is_some()
     }
 
     fn query_pool_swap(&self, params: &QueryPoolSwapParams) -> Result<PoolSwap, SimulationError> {
@@ -1495,8 +1514,8 @@ fn checked_mul3(a: U256, b: U256, c: U256) -> Result<U256, SwapError> {
 ///
 /// Liquidity converts each leg to a raw amount rounded against the user, which moves the total
 /// by at most the leg plus one exchange price; the check takes that bound, so it never passes a
-/// swap the chain rejects. Records the legs on `out_token` so a later hop on the returned state
-/// sees them.
+/// swap the chain rejects. Interest accrues to `timestamp`, the execution block's. Records the
+/// legs on `out_token` so a later hop on the returned state sees them.
 fn verify_max_utilization(
     out_token: &mut LiquidityTokenData,
     operates: &OperateAmounts,
@@ -4464,6 +4483,26 @@ mod max_utilization_test {
         assert!(quote(&pool, chain_min, sell, buy).is_ok());
         let err = quote(&pool, chain_min - 1, sell, buy).unwrap_err();
         assert!(err.contains(rejected_leg), "{err}");
+    }
+
+    #[test]
+    fn test_apply_block_accrues_utilization_to_execution_block() {
+        let (mut pool, gho, usdc) = gho_usdc(true);
+        let next = BlockContext::new(26_599_896, TIMESTAMP_26599895 + 12);
+
+        assert!(pool.apply_block(&next));
+        assert!(!pool.apply_block(&next), "a repeated block must not re-emit");
+
+        // GHO's borrow rate outpaces its supply rate, so 12 seconds of interest take headroom. On a
+        // fork of 26599895 warped 12 seconds ahead, the chain caps the input at 1_436_574_808_353.
+        // The 5 units above it come from the dex's own reserves, which also accrue on chain but
+        // stay at the state's sync time here; with the resolver output of the warped block, the
+        // limit is exactly the chain's.
+        let (limit_in, _) = pool
+            .get_limits(usdc.address.clone(), gho.address.clone())
+            .unwrap();
+        assert_eq!(limit_in, BigUint::from(1_436_574_808_358u64));
+        assert_max_utilization_rejects(quote(&pool, CHAIN_MAX_USDC_IN, &usdc, &gho));
     }
 
     #[test]
