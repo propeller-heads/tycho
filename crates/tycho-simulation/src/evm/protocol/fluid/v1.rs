@@ -131,9 +131,13 @@ pub(super) struct DebtReserves {
     pub(super) token0_imaginary_reserves: U256,
     pub(super) token1_imaginary_reserves: U256,
     /// What the dex owes Liquidity in token0, in 12-decimal units. Unlike the real reserves, this
-    /// is the total Liquidity's protocol checks compare.
+    /// is the total Liquidity's protocol checks compare. States serialized before it existed
+    /// load it as zero; they also lack `FluidV1::liquidity`, which skips every check that reads
+    /// it.
+    #[serde(default)]
     pub(super) token0_debt: U256,
-    /// What the dex owes Liquidity in token1, in 12-decimal units.
+    /// What the dex owes Liquidity in token1, in 12-decimal units; zero when absent, as above.
+    #[serde(default)]
     pub(super) token1_debt: U256,
 }
 
@@ -3028,6 +3032,41 @@ mod test {
         assert!(pool
             .get_amount_out(amount_in, &token0, &token1)
             .is_ok());
+    }
+
+    // A state serialized before the Liquidity checks has no debts, `liquidity` or
+    // `execution_timestamp`. It loads, skips the checks, and quotes as before.
+    #[test]
+    fn test_state_serialized_before_liquidity_checks_loads() {
+        let (wsteth, eth, pool) = setup_fluid_pool(U256::from(1_180_035_404_724_000_000u128));
+        let mut json = serde_json::to_value(&pool).unwrap();
+        for field in ["liquidity", "execution_timestamp"] {
+            json.as_object_mut()
+                .unwrap()
+                .remove(field)
+                .unwrap();
+        }
+        let debt_reserves = json["debt_reserves"]
+            .as_object_mut()
+            .unwrap();
+        for field in ["token0_debt", "token1_debt"] {
+            debt_reserves.remove(field).unwrap();
+        }
+
+        let loaded: FluidV1 = serde_json::from_value(json).unwrap();
+
+        assert!(loaded.liquidity.is_none());
+        assert_eq!(loaded.debt_reserves.token0_debt, U256::ZERO);
+        let amount = BigUint::from(10u128.pow(18));
+        assert_eq!(
+            loaded
+                .get_amount_out(amount.clone(), &wsteth, &eth)
+                .unwrap()
+                .amount,
+            pool.get_amount_out(amount, &wsteth, &eth)
+                .unwrap()
+                .amount
+        );
     }
 
     #[test]
