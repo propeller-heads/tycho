@@ -329,11 +329,9 @@ pub enum NotRun {
     NoDeclaration,
     /// `get_limits` reports a zero max input.
     ZeroLimit,
-    /// The fraction of the limit rounds to zero.
+    /// The fraction of the limit is zero in the venue's smallest unit: it rounds to zero, or its
+    /// quote errors while the quote at the limit succeeds.
     ZeroAmount,
-    /// The quote at a fraction of the limit errors while the quote at the limit succeeds: the
-    /// fraction is below the smallest input the venue takes, as one unit of a DollarStore asset.
-    BelowMinimum,
     /// The limit is at or past `int128::MAX`, the execution cap, so what is past it reverts in
     /// the executor, not at the venue's bound.
     ExecutionCap,
@@ -409,7 +407,7 @@ pub fn probe_direction(
             let quoted = match quote(amount.clone()) {
                 Ok(quoted) => quoted,
                 Err(_) if quote(executable).is_ok() => {
-                    turn.not_run(NotRun::BelowMinimum);
+                    turn.not_run(NotRun::ZeroAmount);
                     return Vec::new();
                 }
                 Err(e) => {
@@ -1156,7 +1154,7 @@ mod tests {
     }
 
     #[test]
-    fn a_fraction_below_the_smallest_input_is_not_run() {
+    fn a_fraction_below_the_smallest_input_is_a_zero_amount() {
         let strict = strict(None);
         // 0.1% of 1,000,000 USDC units buys no WETH, which the pool refuses, while the whole
         // 1,000,000 buys 498.
@@ -1165,8 +1163,8 @@ mod tests {
         assert_eq!(
             recorded(),
             each(&[
-                (CheckId::SimLadder, not_run(NotRun::BelowMinimum)),
-                (CheckId::ExecLadder, not_run(NotRun::BelowMinimum)),
+                (CheckId::SimLadder, not_run(NotRun::ZeroAmount)),
+                (CheckId::ExecLadder, not_run(NotRun::ZeroAmount)),
             ])
         );
     }
