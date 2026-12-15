@@ -748,18 +748,22 @@ impl ProtocolSim for FluidV1 {
         _tokens: &HashMap<Bytes, Token>,
         _balances: &Balances,
     ) -> Result<(), TransitionError> {
-        if let Some(value) = delta
+        // Everything is read before anything is assigned, so a failed read leaves the state as
+        // it was.
+        let paused = if let Some(value) = delta
             .updated_attributes
             .get(PAUSED_ATTRIBUTE)
         {
-            self.paused = decode_paused(value);
+            decode_paused(value)
         } else if delta
             .deleted_attributes
             .contains(PAUSED_ATTRIBUTE)
         {
-            self.paused = false;
-        }
-        let state = match delta
+            false
+        } else {
+            self.paused
+        };
+        let (state, liquidity) = match delta
             .updated_attributes
             .get(vm::POOL_RESERVES_ADJUSTED_ATTRIBUTE)
         {
@@ -771,16 +775,17 @@ impl ProtocolSim for FluidV1 {
             // computed price, not the stored one, so it cannot refresh it.
             Some(reserves) => {
                 let sync_time = decode_block_timestamp(&delta.updated_attributes)?;
-                vm::decode_reserves(reserves, sync_time)?
+                (vm::decode_reserves(reserves, sync_time)?, self.liquidity.take())
             }
             None => {
                 let engine = create_engine(SHARED_TYCHO_DB.clone(), false)?;
-                self.liquidity = Some(vm::read_liquidity_state(
+                let liquidity = vm::read_liquidity_state(
                     &self.pool_address,
                     self.liquidity_token_keys(),
                     &engine,
-                )?);
-                vm::fetch_pool_state(&self.pool_address, RESERVES_RESOLVER, &engine)?
+                )?;
+                let state = vm::fetch_pool_state(&self.pool_address, RESERVES_RESOLVER, &engine)?;
+                (state, Some(liquidity))
             }
         };
 
@@ -792,6 +797,8 @@ impl ProtocolSim for FluidV1 {
         self.center_price = state.center_price;
         self.fee = state.fee;
         self.sync_time = state.sync_time;
+        self.paused = paused;
+        self.liquidity = liquidity;
 
         self.pool_reserve0 = get_max_reserves(
             self.token0.decimals,
@@ -2645,6 +2652,31 @@ mod test {
             }
             other => panic!("expected MissingAttribute error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_failed_delta_transition_leaves_state_unchanged() {
+        let delta = ProtocolStateDelta {
+            updated_attributes: HashMap::from([
+                (
+                    vm::POOL_RESERVES_ADJUSTED_ATTRIBUTE.to_string(),
+                    Bytes::from(alloy::sol_types::SolValue::abi_encode(
+                        &vm::sample_pool_with_reserves(),
+                    )),
+                ),
+                (vm::BLOCK_TIMESTAMP_ATTRIBUTE.to_string(), Bytes::from(vec![0; 7])),
+                (PAUSED_ATTRIBUTE.to_string(), Bytes::from(vec![1])),
+            ]),
+            ..Default::default()
+        };
+        let (_, _, mut pool) = setup_fluid_pool(U256::ONE);
+        let before = pool.clone();
+
+        assert!(pool
+            .delta_transition(delta, &HashMap::new(), &Balances::default())
+            .is_err());
+
+        assert_eq!(pool, before);
     }
 
     #[test]
