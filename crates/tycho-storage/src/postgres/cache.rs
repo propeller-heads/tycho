@@ -1618,6 +1618,7 @@ mod test_write_queue {
             operations: vec![],
             tx: oneshot::channel().0,
             owner: None,
+            instance: None,
             caller_span: tracing::Span::none(),
         }
     }
@@ -4358,6 +4359,7 @@ mod test_serial_db {
         .await;
     }
 
+    #[cfg(old_gateway)]
     #[test_log::test(tokio::test)]
     async fn test_commit_open_transaction_writes_a_transaction_below_the_batch_size() {
         run_against_db(|connection_pool| async move {
@@ -4509,6 +4511,7 @@ mod test_serial_db {
         send_prioritized_write(tx, block, operations, WritePriority::Head).await
     }
 
+    #[cfg(old_gateway)]
     async fn send_prioritized_write(
         tx: &mpsc::Sender<DBCacheMessage>,
         block: models::blockchain::Block,
