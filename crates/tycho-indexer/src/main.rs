@@ -694,10 +694,16 @@ async fn create_indexing_tasks(
 
     let token_processor = EthereumTokenPreProcessor::new(&rpc_client, chain, settlement_contract);
 
-    let accounts_to_initialize: Vec<(Vec<InitializedAccount>, u64)> = extractors_config
+    let accounts_to_initialize: Vec<(String, Vec<InitializedAccount>, u64)> = extractors_config
         .extractors
         .values()
-        .map(|config| (config.initialized_accounts.clone(), config.initialized_accounts_block))
+        .map(|config| {
+            (
+                config.name.clone(),
+                config.initialized_accounts.clone(),
+                config.initialized_accounts_block,
+            )
+        })
         .collect();
     let (release_lead, lead_release) = oneshot::channel();
     let (writer_status, election_task) =
@@ -706,7 +712,7 @@ async fn create_indexing_tasks(
     // A process promoted later does not run this: the accounts are a testing aid to start
     // indexing from a later block, and the first leader has written them already.
     if writer_status.role() == Role::Leader {
-        initialize_all_accounts(accounts_to_initialize, &rpc_client, chain, &cached_gw).await;
+        initialize_all_accounts(accounts_to_initialize, &rpc_client, chain, &cached_gw).await?;
     }
 
     let LoadedEntityCache { setup: entity_cache, cursors: snapshot_cursors, catch_up } =
@@ -820,16 +826,34 @@ async fn create_indexing_tasks(
     Ok((supervisor_tasks, vec![server_task, shutdown_task, election_task, refresher.task]))
 }
 
-/// Writes the configured initial state of accounts. Only the database writer may call this.
+/// Writes the configured initial state of accounts, each extractor's into its own instance of
+/// initialized accounts. Only the database writer may call this.
 async fn initialize_all_accounts(
-    accounts: Vec<(Vec<InitializedAccount>, u64)>,
+    accounts: Vec<(String, Vec<InitializedAccount>, u64)>,
     rpc_client: &EthereumRpcClient,
     chain: Chain,
     cached_gw: &CachedGateway,
-) {
-    for (initialized, block) in accounts {
-        initialize_accounts(initialized, block, rpc_client, chain, cached_gw).await;
+) -> Result<(), ExtractionError> {
+    for (extractor, initialized, block) in accounts {
+        if initialized.is_empty() {
+            continue;
+        }
+        let (instance, created) = cached_gw
+            .ensure_instance(&extractor, INITIALIZED_ACCOUNTS_LABEL)
+            .await?;
+        // A rerun on a kept database finds the accounts already written. Writing them again
+        // fails: their changes do not start after the stored versions.
+        if created {
+            initialize_accounts(instance, initialized, block, rpc_client, chain, cached_gw).await;
+        } else {
+            info!(
+                %instance,
+                %extractor,
+                "Instance of the initialized accounts exists, skipping account initialization"
+            );
+        }
     }
+    Ok(())
 }
 
 /// The extractor cursors of the entity cache snapshot, and the writer role read before the
