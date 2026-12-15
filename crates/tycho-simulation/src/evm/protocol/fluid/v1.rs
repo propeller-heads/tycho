@@ -175,6 +175,13 @@ enum SwapError {
     )]
     DebtRatioGuard { cause: DebtGuardCause, token0_debt: U256, token1_debt: U256 },
     #[error(
+        "Liquidity rejects an operate amount below the token's minimum: {amount} < {minimum} raw \
+         units"
+    )]
+    OperateAmountTooSmall { amount: U256, minimum: U256 },
+    #[error("Liquidity rejects every operate on a token whose stored decimals are {decimals}")]
+    TokenDecimalsOutOfRange { decimals: U256 },
+    #[error(
         "Liquidity max utilization reached: the swap leaves the output token at {utilization} \
          bps of utilization, above its max of {max_utilization}"
     )]
@@ -186,9 +193,10 @@ enum SwapError {
 impl From<SwapError> for SimulationError {
     fn from(value: SwapError) -> Self {
         match value {
-            SwapError::DebtRatioGuard { .. } | SwapError::MaxUtilization { .. } => {
-                Self::InvalidInput(value.to_string(), None)
-            }
+            SwapError::DebtRatioGuard { .. } |
+            SwapError::MaxUtilization { .. } |
+            SwapError::OperateAmountTooSmall { .. } => Self::InvalidInput(value.to_string(), None),
+            SwapError::TokenDecimalsOutOfRange { .. } => Self::RecoverableError(value.to_string()),
             SwapError::InsufficientReserve |
             SwapError::InsufficientBorrowable |
             SwapError::InsufficientWithdrawable |
@@ -234,6 +242,7 @@ struct LiquidityChecks {
     protocol_checks: bool,
     revenue_cut_percent: U256,
     stored_center_price: U256,
+    in_token: LiquidityTokenData,
     /// The output token's Liquidity totals, updated by the swap.
     out_token: LiquidityTokenData,
     /// The time Liquidity accrues interest to, the state's block timestamp.
@@ -365,7 +374,7 @@ impl FluidV1 {
     ) -> Option<LiquidityChecks> {
         let liquidity = self.liquidity.as_ref()?;
         let [token0, token1] = &liquidity.tokens;
-        let out_token = if zero2one { token1 } else { token0 };
+        let (in_token, out_token) = if zero2one { (token0, token1) } else { (token1, token0) };
         Some(LiquidityChecks {
             gross_amount_in,
             fee: self.fee,
@@ -373,6 +382,7 @@ impl FluidV1 {
             protocol_checks: liquidity_runs_protocol_checks(self.token0.chain),
             revenue_cut_percent: liquidity.revenue_cut_percent,
             stored_center_price: liquidity.stored_center_price,
+            in_token: in_token.clone(),
             out_token: out_token.clone(),
             timestamp: self.sync_time,
         })
@@ -1072,6 +1082,7 @@ fn swap_in_adjusted(
         };
         let legs = dex_swap_legs(checks.gross_amount_in, checks.fee, &sub_pools)?;
         let operates = operate_amounts(&legs, checks, out_decimals)?;
+        verify_operate_minimums(&operates, &checks.in_token, &checks.out_token)?;
         if checks.protocol_checks {
             debts_after_swap = Some(verify_debt_guard(
                 swap0_to_1,
@@ -1124,9 +1135,11 @@ struct SubPoolReserves {
     debt_out: U256,
 }
 
-/// What a swap settles at Liquidity, in 12 decimals: the input token paid back, and the output
-/// token withdrawn from collateral and borrowed. The payback is before the dex's revenue cut.
+/// What a swap settles at Liquidity, in 12 decimals: the input token deposited and paid back,
+/// and the output token withdrawn from collateral and borrowed. The deposit and payback are
+/// before the dex's revenue cut.
 struct SwapLegs {
+    deposit: U256,
     payback: U256,
     withdraw: U256,
     borrow: U256,
@@ -1158,6 +1171,7 @@ fn dex_swap_legs(
     };
     let deposit = gross_amount_in - payback;
     Ok(SwapLegs {
+        deposit,
         payback,
         withdraw: leg_amount_out(deposit, fee, sub_pools.col_in, sub_pools.col_out)?,
         borrow: leg_amount_out(payback, fee, sub_pools.debt_in, sub_pools.debt_out)?,
@@ -1230,9 +1244,10 @@ fn raw_unit_adjusted(decimals: i64) -> U256 {
 }
 
 /// The amounts `DexT1._swapIn` passes to Liquidity's two operates, in raw token units: the input
-/// token's payback after the revenue cut, and the output token's withdraw and borrow, each
-/// floored to whole units as the dex converts them.
+/// token's deposit and payback after the revenue cut, and the output token's withdraw and borrow,
+/// each floored to whole units as the dex converts them.
 struct OperateAmounts {
+    deposit: U256,
     payback: U256,
     withdraw: U256,
     borrow: U256,
@@ -1257,10 +1272,33 @@ fn operate_amounts(
         Ok(from_adjusted_amount(kept_amount, checks.in_decimals))
     };
     Ok(OperateAmounts {
+        deposit: reaching_liquidity(legs.deposit)?,
         payback: reaching_liquidity(legs.payback)?,
         withdraw: from_adjusted_amount(legs.withdraw, out_decimals),
         borrow: from_adjusted_amount(legs.borrow, out_decimals),
     })
+}
+
+/// Liquidity's minimum per operate: `operate` reverts with `FluidLiquidityError(11024)` when a
+/// nonzero supply or borrow amount is below the token's minimum. The dex's input operate
+/// supplies the deposit and repays the payback; its output operate withdraws and borrows.
+fn verify_operate_minimums(
+    operates: &OperateAmounts,
+    in_token: &LiquidityTokenData,
+    out_token: &LiquidityTokenData,
+) -> Result<(), SwapError> {
+    let in_operate = (in_token, [operates.deposit, operates.payback]);
+    let out_operate = (out_token, [operates.withdraw, operates.borrow]);
+    for (token, amounts) in [in_operate, out_operate] {
+        let minimum = token.min_operate_amount()?;
+        if let Some(&amount) = amounts
+            .iter()
+            .find(|amount| !amount.is_zero() && **amount < minimum)
+        {
+            return Err(SwapError::OperateAmountTooSmall { amount, minimum });
+        }
+    }
+    Ok(())
 }
 
 /// Checks the swap against Liquidity's protocol checks, which run after each of the dex's two
@@ -1310,6 +1348,8 @@ mod liquidity_bits {
     pub const BORROW_RATE: usize = 0;
     pub const FEE: usize = 16;
     pub const UTILIZATION: usize = 30;
+    pub const TOKEN_DECIMALS: usize = 44;
+    pub const MIN_OPERATE_EXPONENT: usize = 49;
     pub const LAST_TIMESTAMP: usize = 58;
     pub const SUPPLY_EXCHANGE_PRICE: usize = 91;
     pub const BORROW_EXCHANGE_PRICE: usize = 155;
@@ -1346,6 +1386,28 @@ pub(super) fn decode_stored_center_price(dex_variables: U256) -> U256 {
 }
 
 impl LiquidityTokenData {
+    /// `_minOperateAmount` of Liquidity's user module 0xbAbdde2060797e135B79616920cA350AD7c88e94
+    /// (since Ethereum block 26581076): `10^exponent` when the token's config sets a minimum
+    /// operate exponent, otherwise 1e3 raw units below 9 decimals and `10^(decimals - 6)` from 9.
+    /// A stored decimals value outside 6..=18, or 10, makes every operate on the token revert
+    /// with `FluidLiquidityError(11026)`.
+    fn min_operate_amount(&self) -> Result<U256, SwapError> {
+        let config = self.exchange_prices_and_config;
+        let decimals = bits_at(config, liquidity_bits::TOKEN_DECIMALS, 5);
+        let ten = U256::from(10u8);
+        if decimals < U256::from(6u8) || decimals > U256::from(18u8) || decimals == ten {
+            return Err(SwapError::TokenDecimalsOutOfRange { decimals });
+        }
+        let exponent = bits_at(config, liquidity_bits::MIN_OPERATE_EXPONENT, 5);
+        Ok(if !exponent.is_zero() {
+            ten.pow(exponent)
+        } else if decimals < U256::from(9u8) {
+            U256::from(1_000u16)
+        } else {
+            ten.pow(decimals - U256::from(6u8))
+        })
+    }
+
     /// `LiquidityCalcs.calcExchangePrices` at `timestamp`: the supply and borrow exchange prices
     /// with interest accrued since the last update (1e12 precision).
     fn exchange_prices(&self, timestamp: u64) -> Result<(U256, U256), SwapError> {
@@ -4154,6 +4216,24 @@ mod debt_guard_test {
         }
     }
 
+    // On chain at 26599787, `swapIn(true, 2_042, ...)` and `swapIn(false, 2_252, ...)` succeed and
+    // one sat less reverts with FluidLiquidityError(11024): the input splits across both
+    // sub-pools, and one leg falls below the 1_000-sat minimum.
+    #[rstest]
+    #[case::sell_wbtc(false, 2_042)]
+    #[case::sell_cbbtc(true, 2_252)]
+    fn test_operate_minimum_matches_chain_at_26599787(
+        #[case] sell_cbbtc: bool,
+        #[case] chain_min: u64,
+    ) {
+        let (pool, wbtc, cbbtc) = wbtc_cbbtc(&AT_26599787, Chain::Ethereum);
+        let (sell, buy) = if sell_cbbtc { (&cbbtc, &wbtc) } else { (&wbtc, &cbbtc) };
+
+        assert!(quote(&pool, chain_min, sell, buy).is_ok());
+        let err = quote(&pool, chain_min - 1, sell, buy).unwrap_err();
+        assert!(err.contains("operate amount below the token's minimum: 999 < 1000"), "{err}");
+    }
+
     #[test]
     fn test_guard_only_on_chains_running_protocol_checks() {
         let (pool, wbtc, cbbtc) = wbtc_cbbtc(&AT_26598588, Chain::Bsc);
@@ -4367,6 +4447,25 @@ mod max_utilization_test {
         assert_eq!(limit_in, BigUint::from(CHAIN_MAX_USDC_IN));
     }
 
+    // On chain at 26599895 these are the smallest inputs that succeed; one unit less reverts with
+    // FluidLiquidityError(11024). Selling USDC, its 0.01 USDC minimum binds on the deposit and
+    // payback after the revenue cut; selling GHO, the USDC minimum binds on the output legs.
+    #[rstest]
+    #[case::sell_usdc(true, 10_001, "9999 < 10000")]
+    #[case::sell_gho(false, 10_002_112_790_000_000, "9999 < 10000")]
+    fn test_operate_minimum_matches_chain(
+        #[case] sell_usdc: bool,
+        #[case] chain_min: u64,
+        #[case] rejected_leg: &str,
+    ) {
+        let (pool, gho, usdc) = gho_usdc(true);
+        let (sell, buy) = if sell_usdc { (&usdc, &gho) } else { (&gho, &usdc) };
+
+        assert!(quote(&pool, chain_min, sell, buy).is_ok());
+        let err = quote(&pool, chain_min - 1, sell, buy).unwrap_err();
+        assert!(err.contains(rejected_leg), "{err}");
+    }
+
     #[test]
     fn test_hops_share_utilization_headroom() {
         let (pool, gho, usdc) = gho_usdc(true);
@@ -4451,6 +4550,43 @@ mod max_utilization_test {
         };
 
         assert_eq!(token.max_utilization(), U256::from(expected));
+    }
+
+    #[rstest]
+    // `_exchangePricesAndConfig` words at 26599895: decimals in bits 44-48, the minimum operate
+    // exponent in bits 49-53.
+    #[case::usdc_exponent_4(USDC_EXCHANGE_PRICES, Some(10_000))]
+    #[case::gho_exponent_16(GHO_EXCHANGE_PRICES, Some(10_000_000_000_000_000))]
+    #[case::eth_18_decimals_default(
+        "0x000000000000000819fc06c8c8000007e67942ae31ac6a671c0127c743e800c7",
+        Some(1_000_000_000_000)
+    )]
+    #[case::wbtc_8_decimals_default(
+        "0x00000000000000077bf3ccd9d80000075ba54a3461ac69858c0086aac3e8006e",
+        Some(1_000)
+    )]
+    // Decimals 10 is a storage-update threshold that was never rewritten; 5 and 19 are out of
+    // range.
+    #[case::stale_threshold("0xa00000000000", None)]
+    #[case::five_decimals("0x500000000000", None)]
+    #[case::nineteen_decimals("0x1300000000000", None)]
+    fn test_min_operate_amount(
+        #[case] exchange_prices_and_config: &str,
+        #[case] expected: Option<u64>,
+    ) {
+        let token = LiquidityTokenData {
+            exchange_prices_and_config: U256::from_str(exchange_prices_and_config).unwrap(),
+            total_amounts: U256::ZERO,
+            configs2: U256::ZERO,
+            swap_borrowed: U256::ZERO,
+            swap_withdrawn: U256::ZERO,
+        };
+
+        match (token.min_operate_amount(), expected) {
+            (Ok(minimum), Some(expected)) => assert_eq!(minimum, U256::from(expected)),
+            (Err(SwapError::TokenDecimalsOutOfRange { .. }), None) => {}
+            (result, expected) => panic!("got {result:?}, expected {expected:?}"),
+        }
     }
 }
 
