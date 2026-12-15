@@ -317,3 +317,50 @@ impl SwapPrice {
         U512::uint_try_from(k_times_price).map_or(U256::MAX, |radicand| sqrt_u512(radicand).to())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+
+    /// A 0.25% fee.
+    fn fee() -> ProtocolFee {
+        ProtocolFee::new(U256::from(9975u64), U256::from(10_000u64))
+    }
+
+    #[rstest]
+    // Both cases are a pool price of 1/4. Scaling both terms by 2^250 makes the product
+    // `k * swap_price.numerator * fee.numerator` 522 bits wide.
+    #[case::reduced_fraction(U256::from(1u64), U256::from(4u64))]
+    #[case::wide_terms(U256::from(1u64) << 250, U256::from(1u64) << 252)]
+    fn test_cpmm_swap_to_price_u256_wide_product(
+        #[case] target_num: U256,
+        #[case] target_den: U256,
+    ) {
+        let reserve = U256::from(1u64) << 128;
+
+        let amount_in = cpmm_swap_to_price_u256(reserve, reserve, target_num, target_den, fee());
+
+        // sqrt(2^128 * 2^128 * 4 * 9975 / 10000) - 2^128, rounded down.
+        assert_eq!(
+            amount_in,
+            Some(U256::from(339_431_128_646_783_525_356_149_987_703_324_952_269u128))
+        );
+    }
+
+    #[rstest]
+    // The new input reserve, about 2^377, does not fit a U256.
+    #[case::input_reserve_overflow(U256::from(1u64), U256::from(1u64) << 255)]
+    #[case::zero_target_price(U256::ZERO, U256::from(1u64))]
+    fn test_cpmm_swap_to_price_u256_reserve_overflow_or_zero_target(
+        #[case] target_num: U256,
+        #[case] target_den: U256,
+    ) {
+        let reserve = U256::from(1u64) << 250;
+
+        let amount_in = cpmm_swap_to_price_u256(reserve, reserve, target_num, target_den, fee());
+
+        assert_eq!(amount_in, Some(U256::MAX - reserve));
+    }
+}
