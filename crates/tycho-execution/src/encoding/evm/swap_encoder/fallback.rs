@@ -8,16 +8,34 @@ use tycho_common::{models::Chain, Bytes};
 
 use crate::encoding::{
     errors::EncodingError,
-    evm::{
-        constants::{SLIPSTREAMS_FORKS, UNISWAP_V2_FORKS, UNISWAP_V3_FORKS},
-        utils::bytes_to_address,
-    },
+    evm::{constants::UNISWAP_V2_FORKS, utils::bytes_to_address},
     models::{EncodingContext, Swap},
     swap_encoder::SwapEncoder,
 };
 
 /// Static attribute holding a fallback component's pAMM address.
 const PAMM_ADDRESS_ATTRIBUTE: &str = "pamm_address";
+
+/// The Uniswap V3 forks a fallback router may run. Listed one by one, so a fork added for swaps
+/// is never a fallback by default. Ethereum, Base and Polygon price these with Eden's static
+/// quoter: add a fork only after a fork test shows that quoter prices its pools.
+const UNISWAP_V3_FALLBACK_FORKS: &[&str] = &[
+    "uniswap_v3",
+    "pancakeswap_v3",
+    "sushiswap_v3",
+    "robinswap_v3",
+    "gigadex_v3",
+    "swaphood_v3",
+    "kleos_v3",
+    "elyspump_v3",
+    "stockiumswap_v3",
+    "up_v3",
+    "ramses_v3",
+];
+
+/// The Uniswap V3 forks Eden's static quoter cannot price, run as `Slipstreams`.
+const SLIPSTREAMS_FALLBACK_FORKS: &[&str] =
+    &["aerodrome_slipstreams", "velodrome_slipstreams", "aero_cl"];
 
 /// The highest Uniswap V2 fee `TychoFallbackRouter` accepts, in bps.
 const MAX_UNISWAP_V2_FEE_BPS: u8 = 30;
@@ -42,6 +60,7 @@ pub enum FallbackProtocol {
     Curve,
     FluidV1,
     AerodromeV1,
+    Slipstreams,
 }
 
 /// The fallback protocols each chain's `TychoFallbackRouter` runs. A chain lists a protocol when
@@ -58,6 +77,7 @@ static SUPPORTED_PROTOCOLS: LazyLock<HashMap<Chain, &'static [FallbackProtocol]>
                     FallbackProtocol::UniswapV4,
                     FallbackProtocol::Curve,
                     FallbackProtocol::FluidV1,
+                    FallbackProtocol::Slipstreams,
                 ][..],
             ),
             (
@@ -67,6 +87,7 @@ static SUPPORTED_PROTOCOLS: LazyLock<HashMap<Chain, &'static [FallbackProtocol]>
                     FallbackProtocol::UniswapV3,
                     FallbackProtocol::UniswapV4,
                     FallbackProtocol::AerodromeV1,
+                    FallbackProtocol::Slipstreams,
                 ][..],
             ),
             (
@@ -75,6 +96,7 @@ static SUPPORTED_PROTOCOLS: LazyLock<HashMap<Chain, &'static [FallbackProtocol]>
                     FallbackProtocol::UniswapV2,
                     FallbackProtocol::UniswapV3,
                     FallbackProtocol::UniswapV4,
+                    FallbackProtocol::Slipstreams,
                 ][..],
             ),
             (
@@ -91,6 +113,7 @@ static SUPPORTED_PROTOCOLS: LazyLock<HashMap<Chain, &'static [FallbackProtocol]>
                     FallbackProtocol::UniswapV2,
                     FallbackProtocol::UniswapV3,
                     FallbackProtocol::UniswapV4,
+                    FallbackProtocol::Slipstreams,
                 ][..],
             ),
             (
@@ -107,6 +130,7 @@ static SUPPORTED_PROTOCOLS: LazyLock<HashMap<Chain, &'static [FallbackProtocol]>
                     FallbackProtocol::UniswapV2,
                     FallbackProtocol::UniswapV3,
                     FallbackProtocol::UniswapV4,
+                    FallbackProtocol::Slipstreams,
                 ][..],
             ),
         ])
@@ -127,12 +151,12 @@ impl FallbackProtocol {
     fn forks(self) -> &'static [&'static [&'static str]] {
         match self {
             FallbackProtocol::UniswapV2 => &[UNISWAP_V2_FORKS],
-            // Slipstream pools use Uniswap V3's `swap` and callback.
-            FallbackProtocol::UniswapV3 => &[UNISWAP_V3_FORKS, SLIPSTREAMS_FORKS],
+            FallbackProtocol::UniswapV3 => &[UNISWAP_V3_FALLBACK_FORKS],
             FallbackProtocol::UniswapV4 |
             FallbackProtocol::Curve |
             FallbackProtocol::FluidV1 |
             FallbackProtocol::AerodromeV1 => &[],
+            FallbackProtocol::Slipstreams => &[SLIPSTREAMS_FALLBACK_FORKS],
         }
     }
 
@@ -158,6 +182,14 @@ impl FallbackProtocol {
         SUPPORTED_PROTOCOLS
             .get(&chain)
             .is_some_and(|protocols| protocols.contains(&self))
+    }
+
+    /// The protocol a fallback swap's `user_data` names, `None` when it does not parse into a
+    /// fallback swap. The chain and the protocol's own limits are not checked.
+    pub(crate) fn from_user_data(user_data: Option<&Bytes>) -> Option<Self> {
+        FallbackSwap::from_user_data(user_data)
+            .ok()
+            .map(|fallback| fallback.protocol)
     }
 }
 
@@ -250,6 +282,8 @@ pub enum FallbackSwapData {
     FluidV1 { dex: Bytes, zero2one: bool },
     /// An Aerodrome V1 pool.
     AerodromeV1 { pool: Bytes },
+    /// A Slipstreams pool, quoted by simulation.
+    Slipstreams { pool: Bytes },
 }
 
 impl FallbackSwapData {
@@ -267,7 +301,7 @@ impl FallbackSwapData {
                 data.extend_from_slice(bytes_to_address(pair)?.as_slice());
                 data.push(*fee_bps);
             }
-            FallbackSwapData::UniswapV3 { pool } => {
+            FallbackSwapData::UniswapV3 { pool } | FallbackSwapData::Slipstreams { pool } => {
                 data.extend_from_slice(bytes_to_address(pool)?.as_slice());
             }
             FallbackSwapData::UniswapV4 { fee, tick_spacing, hook, hook_data } => {
@@ -391,7 +425,10 @@ mod tests {
     use tycho_common::models::protocol::ProtocolComponent;
 
     use super::*;
-    use crate::encoding::{evm::constants::DEFAULT_EXECUTORS_JSON, models::default_token};
+    use crate::encoding::{
+        evm::constants::{DEFAULT_EXECUTORS_JSON, SLIPSTREAMS_FORKS, UNISWAP_V3_FORKS},
+        models::default_token,
+    };
 
     // The addresses below match the Fallback.t.sol fixtures so that test can reuse them.
     const PAMM: &str = "1111111111111111111111111111111111111111";
@@ -454,6 +491,62 @@ mod tests {
         assert_eq!(hex_swap, format!("{USDC}{WETH}{PAMM}01{USDC_WETH_USV3}"));
     }
 
+    /// A natively indexed IPropAMM venue published as `fallback:biconomy`: one component per
+    /// venue, its id the venue address, `pamm_address` the venue.
+    #[test]
+    fn test_encode_native_venue_fallback_on_base() {
+        let venue = "0000009e5f98cdb4dd1e1d2e15b220217c88b3b8";
+        let weth = "4200000000000000000000000000000000000006";
+        let usdc = "833589fcd6edb6e08f4c7c32d4f71b54bda02913";
+        let weth_usdc_usv3 = "d0b53d9277642d899df5c87a3966a349a798f224";
+        let component = ProtocolComponent {
+            id: format!("0x{venue}"),
+            protocol_system: String::from("fallback:biconomy"),
+            static_attributes: HashMap::from([(
+                PAMM_ADDRESS_ATTRIBUTE.to_string(),
+                Bytes::from(format!("0x{venue}").as_str()),
+            )]),
+            ..Default::default()
+        };
+        let token_in = Bytes::from(format!("0x{weth}").as_str());
+        let token_out = Bytes::from(format!("0x{usdc}").as_str());
+        let swap = |user_data: String| {
+            Swap::new(
+                component.clone(),
+                default_token(token_in.clone()),
+                default_token(token_out.clone()),
+                BigUint::ZERO,
+            )
+            .with_user_data(Bytes::from(user_data.as_bytes()))
+        };
+        let encoding_context = EncodingContext {
+            router_address: Some(Bytes::zero(20)),
+            group_token_in: token_in.clone(),
+            group_token_out: token_out.clone(),
+            origin: None,
+        };
+
+        let encoded = encoder(Chain::Base)
+            .encode_swap(
+                &swap(format!(
+                    r#"{{"fallback_protocol":"uniswap_v3","pool":"0x{weth_usdc_usv3}"}}"#
+                )),
+                &encoding_context,
+            )
+            .unwrap();
+        assert_eq!(encode(&encoded), format!("{weth}{usdc}{venue}01{weth_usdc_usv3}"));
+
+        // Base has no Curve fallback.
+        assert!(encoder(Chain::Base)
+            .encode_swap(
+                &swap(format!(
+                    r#"{{"fallback_protocol":"curve","pool":"0x{weth_usdc_usv3}","pool_type":"stable","i":0,"j":1}}"#
+                )),
+                &encoding_context,
+            )
+            .is_err());
+    }
+
     #[test]
     fn test_encode_uniswap_v2_fallback() {
         let pair = "b4e16d0168e52d35cacd2c6185b44281ec28c9dc";
@@ -489,8 +582,8 @@ mod tests {
     }
 
     #[test]
-    fn test_encode_slipstreams_alias() {
-        for fork in SLIPSTREAMS_FORKS {
+    fn test_encode_uniswap_v3_fallback_forks() {
+        for fork in UNISWAP_V3_FALLBACK_FORKS {
             let hex_swap = encode_usdc_weth(Some(&format!(
                 r#"{{"fallback_protocol":"{fork}","pool":"0x{USDC_WETH_USV3}"}}"#
             )))
@@ -511,6 +604,32 @@ mod tests {
         assert_eq!(hex_swap, format!("{USDC}{WETH}{PAMM}03{pool}010002"));
     }
 
+    /// Each listed fork is one the swap encoders know, so a typo cannot hide a fork.
+    #[test]
+    fn test_fallback_forks_are_swap_forks() {
+        for fork in UNISWAP_V3_FALLBACK_FORKS
+            .iter()
+            .chain(SLIPSTREAMS_FALLBACK_FORKS)
+        {
+            assert!(UNISWAP_V3_FORKS.contains(fork) || SLIPSTREAMS_FORKS.contains(fork), "{fork}");
+        }
+    }
+
+    #[test]
+    fn test_encode_slipstreams_fallback_forks() {
+        for fork in SLIPSTREAMS_FALLBACK_FORKS
+            .iter()
+            .chain(&["slipstreams"])
+        {
+            let hex_swap = encode_usdc_weth(Some(&format!(
+                r#"{{"fallback_protocol":"{fork}","pool":"0x{USDC_WETH_USV3}"}}"#
+            )))
+            .unwrap();
+
+            assert_eq!(hex_swap, format!("{USDC}{WETH}{PAMM}06{USDC_WETH_USV3}"), "{fork}");
+        }
+    }
+
     #[test]
     fn test_from_protocol_system() {
         let cases = [
@@ -518,7 +637,8 @@ mod tests {
             ("quickswap_v2", Some(FallbackProtocol::UniswapV2)),
             ("uniswap_v3", Some(FallbackProtocol::UniswapV3)),
             ("pancakeswap_v3", Some(FallbackProtocol::UniswapV3)),
-            ("velodrome_slipstreams", Some(FallbackProtocol::UniswapV3)),
+            ("velodrome_slipstreams", Some(FallbackProtocol::Slipstreams)),
+            ("ramses_v3", Some(FallbackProtocol::UniswapV3)),
             ("uniswap_v4", Some(FallbackProtocol::UniswapV4)),
             ("uniswap_v4_hooks", None),
             ("curve", Some(FallbackProtocol::Curve)),
@@ -575,6 +695,8 @@ mod tests {
         assert!(!FallbackProtocol::FluidV1.supported_on(Chain::Arbitrum));
         assert!(FallbackProtocol::UniswapV4.supported_on(Chain::Polygon));
         assert!(!FallbackProtocol::FluidV1.supported_on(Chain::Polygon));
+        assert!(FallbackProtocol::Slipstreams.supported_on(Chain::Base));
+        assert!(!FallbackProtocol::Slipstreams.supported_on(Chain::Polygon));
         // No router.
         assert!(!FallbackProtocol::UniswapV3.supported_on(Chain::Plasma));
     }

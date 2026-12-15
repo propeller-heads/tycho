@@ -67,7 +67,9 @@ error TychoFallbackRouter__UnknownProtocol(uint8 protocol);
 /// Holds no funds between transactions. A balance that does end up here (Curve rounding dust, a
 /// mistaken transfer) is claimable by anyone through a router's `swap` and is considered lost, which is also
 /// why a Curve approval is left in place rather than revoked. Native ETH, fee-on-transfer and
-/// rebasing tokens are unsupported.
+/// rebasing tokens are unsupported. This contract pays each protocol itself, outside the
+/// Dispatcher's balance-diff, so a fee-on-transfer or rebasing input tells a protocol more than
+/// it receives.
 abstract contract TychoFallbackRouter is
     ReentrancyGuardTransient,
     IUnlockCallback
@@ -78,14 +80,28 @@ abstract contract TychoFallbackRouter is
     using TransientSlot for TransientSlot.Uint256Slot;
     using SafeERC20 for IERC20;
 
-    /// @notice The protocols a fallback may use.
+    /// @notice The protocols a fallback may use. A fallback swap is `[protocol: 1][protocol data]`,
+    /// where the first byte is the enum value. The protocol data runs to the end, so any
+    /// protocol's data may be variable-length.
     enum FallbackProtocol {
+        // [pair: 20][feeBps: 1], feeBps <= 30. The fee travels with each swap, so one byte serves
+        // Uniswap V2 forks with different fees.
         UniswapV2,
+        // [pool: 20]. Swaps any Uniswap V3-style pool: the catch-all `fallback` pays the pool's
+        // callback under whatever name the pool calls it.
         UniswapV3,
+        // [fee: 3][tickSpacing: 3][hook: 20][hookData: rest]
         UniswapV4,
+        // [pool: 20][poolType: 1][i: 1][j: 1]
         Curve,
+        // [dex: 20][zero2one: 1]
         FluidV1,
-        AerodromeV1
+        // [pool: 20]. The pool prices the trade itself through `getAmountOut`, fee and stable
+        // curve included, so it cannot use UniswapV2's constant-fee formula.
+        AerodromeV1,
+        // [pool: 20]. Swaps as UniswapV3, but always quotes by simulation: the static quoter
+        // decodes `slot0()` as seven words, and these pools return six.
+        Slipstreams
     }
 
     /// @notice Why the fallback ran instead of the primary.
@@ -298,6 +314,8 @@ abstract contract TychoFallbackRouter is
             return _quoteFluidV1(swap_, protocolData);
         } else if (protocol == FallbackProtocol.AerodromeV1) {
             return _quoteAerodromeV1(swap_, protocolData);
+        } else if (protocol == FallbackProtocol.Slipstreams) {
+            return _quoteBySimulation(swap_, fallbackSwap);
         } else {
             revert TychoFallbackRouter__UnknownProtocol(uint8(protocol));
         }
@@ -418,7 +436,10 @@ abstract contract TychoFallbackRouter is
 
         if (protocol == FallbackProtocol.UniswapV2) {
             _swapUniswapV2(swap_, protocolData);
-        } else if (protocol == FallbackProtocol.UniswapV3) {
+        } else if (
+            protocol == FallbackProtocol.UniswapV3
+                || protocol == FallbackProtocol.Slipstreams
+        ) {
             _swapUniswapV3(swap_, protocolData);
         } else if (protocol == FallbackProtocol.UniswapV4) {
             _swapUniswapV4(swap_, protocolData);

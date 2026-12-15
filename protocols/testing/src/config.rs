@@ -11,7 +11,7 @@ use similar::{ChangeTag, TextDiff};
 use tycho_simulation::tycho_common::{models::protocol::ProtocolComponent, Bytes};
 use tycho_test::expectations::check_declaration;
 pub use tycho_test::expectations::{
-    DeclaredBy, DeclaredTolerance, Direction, ExecutionTolerances, Harness, LimitKind, Limits,
+    DeclaredBy, DeclaredTolerance, Direction, ExecutionTolerances, Harness, Limits,
     LimitsDeclaration, Skip, Tolerance,
 };
 
@@ -22,6 +22,10 @@ pub struct ProtocolComponentExpectation {
     pub tokens: Vec<Bytes>,
     #[serde(default)]
     pub static_attributes: HashMap<String, Bytes>,
+    /// State attributes the component holds at the test's `stop_block`. Unlisted ones are not
+    /// checked.
+    #[serde(default)]
+    pub state_attributes: HashMap<String, Bytes>,
     pub creation_tx: Bytes,
 }
 
@@ -57,6 +61,8 @@ struct ExpectedComponentEntry {
     tokens: Vec<Bytes>,
     #[serde(default)]
     static_attributes: HashMap<String, Bytes>,
+    #[serde(default)]
+    state_attributes: HashMap<String, Bytes>,
     creation_tx: Bytes,
     #[serde(default)]
     skip_simulation: Skip,
@@ -88,6 +94,7 @@ impl From<ExpectedComponentEntry> for ProtocolComponentWithTestConfig {
             id,
             tokens,
             static_attributes,
+            state_attributes,
             creation_tx,
             skip_simulation,
             skip_execution,
@@ -97,7 +104,13 @@ impl From<ExpectedComponentEntry> for ProtocolComponentWithTestConfig {
             tvl_only,
         } = entry;
         Self {
-            base: ProtocolComponentExpectation { id, tokens, static_attributes, creation_tx },
+            base: ProtocolComponentExpectation {
+                id,
+                tokens,
+                static_attributes,
+                state_attributes,
+                creation_tx,
+            },
             skip_simulation,
             skip_execution,
             limits,
@@ -170,6 +183,35 @@ impl ProtocolComponentExpectation {
             Some(diffs.join("\n"))
         }
     }
+
+    /// Compares the expected state attributes with `attributes`, the component's indexed ones.
+    pub fn compare_state_attributes(&self, attributes: &HashMap<String, Bytes>) -> Option<String> {
+        let mut diffs = Vec::new();
+        for (key, expected) in self
+            .state_attributes
+            .iter()
+            .sorted_by_key(|(key, _)| *key)
+        {
+            match attributes.get(key) {
+                Some(actual) if actual == expected => {}
+                Some(actual) => diffs.push(format!(
+                    "State attribute '{key}' mismatch for {}: expected {expected}, found {actual}",
+                    self.id
+                )),
+                None => diffs.push(format!(
+                    "State attribute '{key}' mismatch for {}: expected {expected}, not found. \
+                     Available attributes: {:?}",
+                    self.id,
+                    attributes
+                        .keys()
+                        .sorted()
+                        .collect::<Vec<_>>()
+                )),
+            }
+        }
+        (!diffs.is_empty()).then(|| diffs.join("\n"))
+    }
+
     fn format_diff(_field_name: &str, left: &str, right: &str, colorize: bool) -> String {
         let diff = TextDiff::from_lines(left, right);
 
@@ -202,13 +244,39 @@ impl ProtocolComponentExpectation {
     }
 }
 
+/// An account the indexer writes at the test's start block, for a contract created before it.
+///
+/// An address alone reads the account's full storage with `debug_storageRangeAt`. The map form
+/// reads only the listed `slots` with `eth_getStorageAt` (an empty list reads none), for nodes
+/// that do not serve `debug_storageRangeAt`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(
+    untagged,
+    deny_unknown_fields,
+    expecting = "an address, or a map with `address` and `slots`; quote hex values, e.g. \"0x5\""
+)]
+pub enum InitializedAccount {
+    Address(String),
+    Slots { address: String, slots: Vec<String> },
+}
+
+impl InitializedAccount {
+    /// The account as `tycho-indexer` reads it: `<address>` or `<address>:<slot>:<slot>`.
+    pub fn indexer_spec(&self) -> String {
+        match self {
+            Self::Address(address) => address.clone(),
+            Self::Slots { address, slots } => format!("{address}:{}", slots.join(":")),
+        }
+    }
+}
+
 /// Configuration for an individual test
 #[derive(Debug, Clone, Deserialize)]
 pub struct IntegrationTest {
     pub name: String,
     pub start_block: u64,
     pub stop_block: u64,
-    pub initialized_accounts: Option<Vec<String>>,
+    pub initialized_accounts: Option<Vec<InitializedAccount>>,
     pub expected_components: Vec<ProtocolComponentWithTestConfig>,
     #[serde(default)]
     pub excluded_components: Vec<String>,
@@ -223,7 +291,7 @@ pub struct IntegrationTestsConfig {
     pub adapter_contract: Option<String>,
     pub adapter_build_signature: Option<String>,
     pub adapter_build_args: Option<String>,
-    pub initialized_accounts: Option<Vec<String>>,
+    pub initialized_accounts: Option<Vec<InitializedAccount>>,
     /// Off by default. Strict mode rejects it: the package declares its `balance_lens`, and a
     /// component its lens cannot read sets its own `skip_balance_check`.
     #[serde(default)]
@@ -677,7 +745,7 @@ pub fn component_directions(component: &ProtocolComponentWithTestConfig) -> Vec<
 
 #[cfg(test)]
 mod tests {
-    use tycho_test::expectations::LimitKind;
+    use tycho_simulation::evm::protocol::checkable::LimitKind;
 
     use super::*;
 
@@ -711,6 +779,52 @@ tests:
 
     fn parse(yaml: &str) -> miette::Result<IntegrationTestsConfig> {
         IntegrationTestsConfig::from_yaml(yaml.as_bytes(), "test.yaml")
+    }
+
+    const ACCOUNT_A: &str = "0xd2002373543ce3527023c75e7518c274a51ce712";
+    const ACCOUNT_B: &str = "0x5ef72230578b3e399e6c6f4f6360edf95e83bbfd";
+    const ACCOUNT_C: &str = "0xa5961898870943c68037f6848d2d866ed2016bcb";
+
+    #[test]
+    fn initialized_accounts_take_an_address_or_listed_slots() {
+        let accounts = format!(
+            r#"initialized_accounts:
+  - "{ACCOUNT_A}"
+  - address: "{ACCOUNT_B}"
+    slots: []
+  - address: "{ACCOUNT_C}"
+    slots: ["0x5", "0x6"]"#
+        );
+        for mode in ["", STRICT_WITH_LIMITS] {
+            let config = parse(&yaml(&format!("{mode}\n{accounts}"), "")).unwrap();
+            let specs: Vec<String> = config
+                .initialized_accounts
+                .iter()
+                .flatten()
+                .map(InitializedAccount::indexer_spec)
+                .collect();
+            assert_eq!(
+                specs,
+                [ACCOUNT_A.to_string(), format!("{ACCOUNT_B}:"), format!("{ACCOUNT_C}:0x5:0x6")],
+                "mode: {mode:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn initialized_accounts_reject_an_unknown_key_or_unquoted_hex() {
+        let entries = [
+            format!(r#"{{ address: "{ACCOUNT_A}", slots: [], note: x }}"#),
+            format!(r#"{{ address: "{ACCOUNT_A}", slots: [0x5] }}"#),
+            format!(r#"{{ address: "{ACCOUNT_A}", slot: ["0x5"] }}"#),
+        ];
+        for entry in entries {
+            for mode in ["", STRICT_WITH_LIMITS] {
+                let yaml = yaml(&format!("{mode}\ninitialized_accounts:\n  - {entry}"), "");
+                let err = format!("{:?}", parse(&yaml).unwrap_err());
+                assert!(err.contains("quote hex values"), "{entry} (mode {mode:?}): {err}");
+            }
+        }
     }
 
     #[test]

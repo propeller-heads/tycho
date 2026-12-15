@@ -1,9 +1,6 @@
 # Execution: encoders, executors and the router
 
-Rules for `crates/tycho-execution`: the Rust encoders, the Solidity executors and the router. The
-executor and caller security checklists, the steps for adding an executor and the build commands
-are in `crates/tycho-execution/CLAUDE.md`; several records below point there instead of restating
-it.
+Rules for `crates/tycho-execution`: the Rust encoders, the Solidity executors and the router.
 
 ## Rules
 
@@ -28,7 +25,8 @@ Applies: solidity, solidity-test
 Checked by: ast-grep `sol-naming-error-contract-prefix`; ast-grep `sol-naming-private-state-underscore`
 
 ### executor-no-amount-handling
-Source: `crates/tycho-execution/CLAUDE.md` § Adding a New Executor, step 2
+An executor's `swap()` only calls the protocol: it returns nothing, tracks no balances, transfers no output and validates no amounts. Pool return values and callback arguments never size a transfer, and `swap()` neither compares `msg.value` with an amount nor reverts on venue pricing parameters the simulation models.
+Why: The Dispatcher's balance diff around `swap()` is the only trusted measure of a swap's output, protocols can return arbitrary data, and whether a quote is worth sending is the simulation's decision.
 Spot: `swap()` returning amounts; balanceOf before/after in an executor; `amount0Delta`/return values sizing a transfer; `require(amountOut > 0)` or equality checks between `amountIn` and encoded values; `_decodeData(data)` whose result is discarded in `fundsExpectedAddress`/`getTransferData`. `if (msg.value != amountIn) revert` or `if (venue.fee(...) != 0) revert` (or similar asserts on venue pricing configuration) in an executor's swap().
 Applies: solidity · look first at lines matching `swap|executor|transfer|amount|balance|require|revert|fee|msg\.value|decode|return`
 Checked by: ast-grep `sol-executor-balance-tracking`; ast-grep `sol-executor-swap-returns`; ast-grep `sol-view-helper-discarded-decode`; ast-grep `sol-executor-router-covered-check`
@@ -40,8 +38,15 @@ Spot: A new `contracts/test/protocols/<Proto>.t.sol` without a `TychoRouterTestS
 Applies: solidity, solidity-test, rust, rust-test · look first at lines matching `executor|encoder|swap|protocol|calldata|integration`
 Checked by: ast-grep `rust-encoder-test-no-literal-bytes`; repo-script `router-integration-test-layers`
 
+### new-executor-wiring
+A new executor comes with its `contracts/test/deployments/<Name>.sol` (protocol system, contract name, test constructor arguments and the protocol addresses its tests use), its contract name and constructor arguments in `config/executor_deployments.json`, and its address under its protocol system in `config/test_executor_addresses.json`. Once it is deployed, its address goes into `substreams/executors.sql` as well as `config/executor_addresses.json`.
+Why: The router tests deploy executors from these entries, the deploy script reads `executor_deployments.json`, and the router-trades dashboards name a hop's protocol only from `executors.sql`; `make check-executors`, run by the Router Trades CI, fails until the row is there.
+Spot: A new `contracts/src/executors/*Executor.sol` without a deployments contract or config entries; an address added to `executor_addresses.json` without its `executors.sql` row.
+Applies: solidity, solidity-test, config
+
 ### security-model-executor-set
-Source: `crates/tycho-execution/CLAUDE.md` § Adding a New Executor, step 8
+An executor that lets the caller choose the called pool contract (the swap data carries the pool address) is modelled in the security model (`model/src/model/executors.rs`): a variant in the `Executor` enum and `Executor::VARIANTS` whose `get_transfer_data`, `swap` and `funds_expected_address` (plus `get_callback_transfer_data` and `handle_callback` for a callback protocol) mirror the Solidity executor. An executor with a fixed or allowlisted target is not modelled.
+Why: Caller-controlled executors carry the highest risk and are the easiest to model, and the model is what checks the router's invariants against them.
 Spot: A new executor reading the target address from swap data without a model change; executor PRs changing `getTransferData`/`fundsExpectedAddress` without touching the model; an executor with a fixed/allowlisted target added to the `Executor` enum.
 Applies: solidity, rust · look first at lines matching `executor|getTransferData|fundsExpectedAddress|target|variant`
 Checked by: pr-script `security-model-executor-set`
@@ -101,19 +106,22 @@ Applies: solidity · look first at lines matching `IPropAMM|PropAMM|executor|swa
 Checked by: ast-grep `sol-reuse-propamm-executor`
 
 ### transfer-data-hardcoded
-Source: `crates/tycho-execution/CLAUDE.md` § Adding a New Executor, step 3
+`getTransferData()` decides the `TransferType` and `outputToRouter` in the executor's own code: a constant, or derived from swap semantics the executor validates (a direction, a native-token side), never a value the swap data carries for the caller to pick. `outputToRouter` is true when the protocol sends its output to `msg.sender` instead of taking a receiver.
+Why: The Dispatcher transfers on the executor's word, so a caller who picks the transfer type or where output lands can redirect the router's funds.
 Spot: getTransferData reading the transfer type or outputToRouter from the data bytes.
 Applies: solidity · look first at lines matching `getTransferData|TransferType|outputToRouter|tokenOut`
 Checked by: ast-grep `sol-transfer-data-from-calldata`
 
 ### executor-no-direct-transfers-or-state
-Source: `crates/tycho-execution/CLAUDE.md` § Security › Building Executors (executor checklist)
+An executor never calls `ERC20.transfer`, `ERC20.transferFrom` or `Permit2.transferFrom`: it returns its transfer intent through `getTransferData`/`getCallbackTransferData`, and the router transfers. It writes no state variables and executes no `delegatecall`; where a `delegatecall` is unavoidable, the caller cannot control its target.
+Why: Executors run by `delegatecall` inside TychoRouterV3 with full access to its assets and storage: a direct transfer bypasses the Dispatcher's accounting, and a storage write lands in the router's storage.
 Spot: IERC20(...).transfer/transferFrom, Permit2 calls, SSTORE to contract state, or delegatecall in an executor.
 Applies: solidity
 Checked by: ast-grep `sol-executor-direct-transfer`; ast-grep `sol-executor-storage-variable`
 
 ### selector-allowlist
-Source: `crates/tycho-execution/CLAUDE.md` § Security › Building Executors (executor checklist)
+When `swap()` forwards caller-supplied calldata to an external contract (an RFQ settlement), it checks the first 4 bytes against an explicit allowlist of safe selectors before the call; `LiquoriceExecutor` shows the pattern.
+Why: An unrestricted selector lets an attacker call any function of that contract, including ones that drain the router's balance held there.
 Spot: Executors calling target.call(data) with data taken from the swap payload and no selector check.
 Applies: solidity · look first at lines matching `call|selector|calldata`
 Checked by: ast-grep `sol-forwarded-call-selector-check`
@@ -133,7 +141,8 @@ Applies: solidity, rust, config, script · look first at lines matching `address
 Checked by: ast-grep `sol-calldata-offset-not-constant`
 
 ### regenerate-runtime-bytecode
-Source: `crates/tycho-execution/CLAUDE.md` § Build & Test › Solidity (Foundry); `crates/tycho-execution/CLAUDE.md` § Adding a New Executor, step 9
+A contract change that alters the runtime bytecode protocol-testing plants (`protocols/testing/fixtures/*.runtime.json`) regenerates the fixtures with `forge script script/WriteRuntimeBytecodeFixtures.s.sol` (from `contracts/`) and commits them; a new executor is listed in `test/RuntimeBytecodeFixtures.sol` with its `<Name>.runtime.json` committed. `test/RuntimeBytecodeFixtures.t.sol` checks the fixtures as part of `forge test`.
+Why: protocol-testing executes swaps against the planted bytecode, so a stale fixture tests code that is not the contract under review.
 Spot: A contract change with no change to protocols/testing/fixtures/*.runtime.json; a new executor not listed in test/RuntimeBytecodeFixtures.sol; a fixture edited by hand.
 Applies: solidity, solidity-test, integration-test
 Checked by: pr-script `regenerate-runtime-bytecode`
@@ -151,21 +160,23 @@ Why: Live values at a fork block are not stable fixtures, and a block without fr
 Spot: Fork tests depending on a maker's live balance/allowance; fork blocks chosen without regard to venue state updates.
 Applies: solidity-test, rust-test · look first at lines matching `fork|block|deal|prank|balance|approve|vm\.`
 
-### router-test-setup-addresses
-A change to TychoRouterTestSetup's deployment sequence re-derives the deterministic test executor addresses, regenerates calldata.txt, and re-runs at least one pre-existing router suite; sibling PRs that each append an executor are flagged because they predict the same address.
-Why: Test executors deploy at nonce-derived addresses, so an appended deployment shifts everything after it and two PRs collide on merge.
-Spot: Changes to TychoRouterTestSetup.sol or test_executor_addresses.json; PRs adding an executor while another open PR does too.
+### test-executor-keyed-by-protocol-system
+A new or renamed executor gets `contracts/test/deployments/<Name>.sol`, keyed by its protocol system, and a pin in `test_executor_addresses.json` equal to `executorAddress("<protocol system>")`; router tests inherit `<Name>Deployment` and never deploy an executor at a hand-picked address.
+Why: A test executor's address depends only on its protocol system, so a pin keyed by the wrong system, or an executor placed by hand, silently diverges from the address the Rust-encoded calldata names.
+Spot: `deployCodeTo` or `new` of an executor inside a router test; addresses derived from an arbitrary string; a new encoder without a deployment file or a pin.
 Applies: solidity-test, config
-Checked by: pr-script `router-test-setup-addresses`; pr-script `sibling-router-setup-prs`
+Checked by: forge test `ExecutorAddressesTest`
 
 ### encode-without-runtime
-Source: `crates/tycho-execution/CLAUDE.md` § Rust Encoding Pipeline › Strategy encoders; `crates/tycho-execution/CLAUDE.md` § Rust Encoding Pipeline › Angstrom attestations
+Encoding works without a tokio runtime and from inside one: encoder code spawns no tokio tasks and reads no `Handle::current()`, background work runs on a dedicated OS thread, and blocking HTTP never runs inside an async context. An encoder that requests a quote while encoding returns true from `SwapEncoder::blocks_on_quote()`, so the strategy encoders encode its batch on threads.
+Why: Callers encode from sync code and from async tasks alike, `reqwest`'s blocking client cannot be driven from inside a runtime, and quote requests made one after another add up their latencies.
 Spot: tokio::spawn or Handle::current() in encoder code paths; reqwest::blocking inside async contexts; new quote-at-encode encoders without blocks_on_quote().
 Applies: rust · look first at lines matching `tokio|spawn|handle|runtime|block|reqwest|async|thread|await|quote`
 Checked by: ast-grep `rust-blocking-http-in-async`; ast-grep `rust-encoder-runtime-use`; ast-grep `rust-quote-at-encode-blocks-on-quote`; clippy `clippy::disallowed_methods (default)`
 
 ### router-caller-slippage-and-allowance
-Source: `crates/tycho-execution/CLAUDE.md` § Security › Using TychoRouterV3 (caller checklist)
+Code that calls TychoRouterV3 sets `expectedAmountOut` to the quote and `minAmountOut` from its slippage tolerance, never zero or a trivial value (the router rejects 0 and `minAmountOut > expectedAmountOut`), from price data checked against an independent source. Its allowances, Permit2's included, cover the swap with a short deadline and are never infinite.
+Why: `minAmountOut` is the swap's only guard against sandwiching, and an unbounded allowance to the router exposes the caller's whole balance.
 Spot: minAmountOut of 0 or 1, U256::MAX approvals, Permit2 allowances without tight amount/deadline.
 Applies: rust, rust-test, solidity-test, script · look first at lines matching `min|approve|allowance|permit|max|expected|slippage|amount`
 Checked by: ast-grep `rust-router-call-min-out-trivial`; ast-grep `sol-test-infinite-approval`
@@ -192,7 +203,7 @@ Applies: solidity-test, rust-test, integration-test · look first at lines match
 ### no-placeholder-addresses
 Config files and contract constants never ship placeholder or zero addresses: deployment args carry the real per-chain address for every listed chain, and a 'TODO: replace with deployed address' constant is replaced before merge or tracked on the deployment task.
 Why: A zero or placeholder address encodes calldata that reverts or approves nothing, and a forgotten placeholder ships silently because nothing fails at build time.
-Spot: `0x0000000000000000000000000000000000000000` or `0x…_HERE` values in config JSONs, `PLACEHOLDER`/`TODO: replace` next to an address constant, a contributor PR editing executor_addresses.json.
+Spot: `0x0000000000000000000000000000000000000000` or `0x…_HERE` values in config JSONs, `PLACEHOLDER`/`TODO: replace` next to an address constant, a placeholder or zero address added to executor_addresses.json.
 Applies: config, solidity, script, rust · look first at lines matching `0x|placeholder|todo|_here|address`
 Checked by: ast-grep `json-placeholder-address`; ast-grep `sol-placeholder-address-constant`
 
@@ -210,9 +221,9 @@ Applies: solidity · look first at lines matching `settle|credit|swap|amount|unl
 Checked by: ast-grep `sol-settle-without-credit-readback`
 
 ### deployment-artifacts-after-launch
-An integration PR leaves deployment-time artifacts untouched: deployed executor addresses (executor_addresses.json) and the solver-facing supported-protocols listing change only after the executor is deployed and the integration is live in production.
-Why: Listing an undeployed executor or an unlaunched protocol advertises something solvers and hosted users cannot use yet, and placeholder addresses get mistaken for real deployments.
-Spot: An integration diff touching crates/tycho-execution/config/executor_addresses.json or docs/for-solvers/supported-protocols.md.
+An integration PR leaves deployment-time artifacts untouched: deployed executor addresses (executor_addresses.json) change only after the executor is deployed, and the solver-facing supported-protocols listing changes only after the integration is live in production. An integration that adds no executor contract and is executed by an already-deployed executor may add its executor_addresses.json entry in the PR, pointing at that deployed address, once the deployed instance's configuration (constructor arguments such as factory or init code hash) is checked to support the new protocol (`executor-address-config`).
+Why: Listing an undeployed executor or an unlaunched protocol advertises something solvers and hosted users cannot use yet, and placeholder addresses get mistaken for real deployments. A reused executor's address is already real, so its entry advertises nothing undeployed.
+Spot: An integration diff that adds an executor contract and touches crates/tycho-execution/config/executor_addresses.json; any integration diff touching docs/for-solvers/supported-protocols.md.
 Applies: config, docs
 
 ### executor-receive-justified
@@ -288,7 +299,8 @@ Spot: Docs or code calling the sum of `estimated_gas` over swaps the solution's 
 Applies: rust, rust-test, docs · look first at lines matching `gas`
 
 ### callback-validates-caller-and-request
-Source: `crates/tycho-execution/CLAUDE.md` § Security › Building Executors (executor checklist)
+`handleCallback` calls `verifyCallback` to confirm `msg.sender` is a valid pool, and a callback that pays from stored context checks the token the venue asks for against that context, reverting with an error naming the mismatch.
+Why: The router's `fallback()` accepts calls from anyone: without the origin check any contract can request a payment, and without the token check a venue can be paid in a token the swap did not trade.
 Spot: handleCallback implementations without a verifyCallback call; Callback parameters commented out (`address /* token_ */`) while the body pays from transient context
 Applies: solidity, solidity-test · look first at lines matching `callback`
 Checked by: ast-grep `sol-callback-without-verify`; ast-grep `sol-callback-ignores-token`

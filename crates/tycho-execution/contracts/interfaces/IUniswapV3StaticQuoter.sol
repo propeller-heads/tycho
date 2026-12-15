@@ -4,7 +4,7 @@ pragma solidity ^0.8.26;
 /// @title IUniswapV3StaticQuoter
 /// @notice A `view` quoter for Uniswap V3 pools: returns what `swap` would, without running it.
 /// @dev Source: https://github.com/eden-network/uniswap-v3-static-quoter. Deployments are in
-/// `config/protocol_specific_addresses.json` under `fallback_router`.
+/// `STATIC_QUOTERS` in `scripts/deploy-fallback-router.js`.
 interface IUniswapV3StaticQuoter {
     /// @notice Quotes `amountSpecified` on `pool` with the same arguments `IUniswapV3Pool.swap`
     /// takes.

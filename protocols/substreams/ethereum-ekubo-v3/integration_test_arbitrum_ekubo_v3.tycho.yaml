@@ -1,0 +1,22 @@
+substreams_yaml_path: ./arbitrum-ekubo-v3.yaml
+protocol_system: "ekubo_v3"
+skip_balance_check: true # Ekubo follows a singleton design, pool balances are held in one contract
+protocol_type_names:
+  - "ekubo_v3_pool"
+tests:
+  - name: arbitrum_concentrated
+    start_block: 417393343
+    stop_block: 417393343
+    expected_components:
+      - id: "0x5c29ef0d050e2f4f1f3058dcbb4aff8c24b0a53f0346d4ee8d95a981674afe9d"
+        tokens:
+          - "0x0000000000000000000000000000000000000000"
+          - "0xaf88d065e77c8cc2239327c5edb3a432268e5831"
+        static_attributes:
+          token0: "0x0000000000000000000000000000000000000000"
+          token1: "0xaf88d065e77c8cc2239327c5edb3a432268e5831"
+          extension: "0x0000000000000000000000000000000000000000"
+          fee: "0x00068db8bac710cb"
+          pool_type_config: "0x800000c8"
+        creation_tx: "0x65a6bc22988ac12b808efdde9875ffae144a219bfa913f943919fd016eea0b59"
+        skip_execution: true # No ekubo_v3 executor is deployed on Arbitrum yet

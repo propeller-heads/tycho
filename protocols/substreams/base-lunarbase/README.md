@@ -2,8 +2,8 @@
 
 Indexes LunarBase Prop AMM state on Base and BNB Smart Chain into Tycho-compatible
 `BlockChanges`. Both manifests use `base_lunarbase.wasm`. Changes carry absolute
-values at transaction level, including Base Flashblocks, so consumers can apply
-partial-block updates and Substreams rollback messages consistently.
+values at transaction level, so consumers can apply partial-block updates and
+Substreams rollback messages consistently.
 
 ## Configured pools
 
@@ -177,7 +177,7 @@ The BSC harness uses `https://bnb.streamingfast.io:443`, listed in the
 This authenticated Substreams endpoint is separate from the archive JSON-RPC URL
 used to validate state and execute simulated swaps.
 
-See [the test harness instructions](../../testing/CLAUDE.md) for RPC, Substreams and
+See [the test harness instructions](../../testing/README.md) for RPC, Substreams and
 isolated database requirements; the harness resets its configured database.
 The complete Substreams/RPC/database end-to-end range tests have not been run as
 part of preparing these captures; the presence of their configurations does not

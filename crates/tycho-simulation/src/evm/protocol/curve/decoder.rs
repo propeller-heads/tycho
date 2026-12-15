@@ -8,7 +8,7 @@ use crate::{
     evm::{
         engine_db::{create_engine, SHARED_TYCHO_DB},
         protocol::{
-            curve::{adapter::build_pool, state::CurveState, variant, vm},
+            curve::{adapter::build_pool, policy::CurvePolicy, state::CurveState, variant, vm},
             vm::utils::load_stateless_contracts,
         },
     },
@@ -45,6 +45,13 @@ impl TryFromWithBlock<ComponentWithState, BlockHeader> for CurveState {
             ))
         })?;
 
+        let chain = decoder_context.chain.ok_or_else(|| {
+            InvalidSnapshotError::ValueError(format!(
+                "Curve pool {pool_address}: the decoder context has no chain, which the factory \
+                 table needs to resolve the pool's math variant"
+            ))
+        })?;
+
         let coins = parse_coins(&snapshot.component.static_attributes)?;
         if coins.len() < 2 {
             return Err(InvalidSnapshotError::ValueError(format!(
@@ -75,6 +82,7 @@ impl TryFromWithBlock<ComponentWithState, BlockHeader> for CurveState {
         vm::load_math_contract(&engine, &pool_alloy).await?;
 
         let resolved = variant::resolve_variant(
+            chain,
             &snapshot.component.static_attributes,
             &pool_alloy,
             coins.len(),
@@ -90,7 +98,10 @@ impl TryFromWithBlock<ComponentWithState, BlockHeader> for CurveState {
         let pool = build_pool(&raw).map_err(|e| {
             InvalidSnapshotError::ValueError(format!("curve build_pool failed: {e}"))
         })?;
-        Ok(CurveState::new(pool_address, coins, decimals, resolved, pool, raw.admin_fee))
+        let policy = CurvePolicy::from_attributes(&snapshot.state.attributes)
+            .map_err(|e| InvalidSnapshotError::ValueError(e.to_string()))?;
+        Ok(CurveState::new(pool_address, coins, decimals, resolved, pool, raw.admin_fee)
+            .with_policy(policy))
     }
 }
 

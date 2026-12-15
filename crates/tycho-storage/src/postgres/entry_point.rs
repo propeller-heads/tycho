@@ -713,7 +713,7 @@ impl PostgresGateway {
                 StorageError::DecodeError(format!("Failed to deserialize TracingResult: {e}"))
             })?;
             results_by_entry_point
-                .entry(ep_ext_id.clone())
+                .entry(ep_ext_id)
                 .or_insert_with(HashMap::new)
                 .insert((&tracing_params).try_into()?, converted_tracing_result);
         }
@@ -732,7 +732,9 @@ impl PostgresGateway {
     ///
     /// Each row holds a component, an entry point with tracing params linked to the component,
     /// and the tracing result if one exists. The JSON columns are loaded as text; use
-    /// `decode_traced_entry_points` to parse them.
+    /// `decode_traced_entry_points` to parse them. Return `conn` to the pool before the decode:
+    /// decoding large tracing results takes long, and a held connection makes other queries wait
+    /// for the pool.
     ///
     /// Note: to avoid getting partial results, the pagination is applied to components, not
     /// entry points.

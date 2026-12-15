@@ -184,6 +184,10 @@ impl FromStr for Chain {
     /// Resolves a chain name. Built-in chains parse directly; any other name is accepted only if it
     /// is registered in the global chain config registry, otherwise
     /// [`ChainConfigError::UnknownChain`] is returned so typos never silently become custom chains.
+    ///
+    /// Resolving a non-built-in name reads `chain_registry()`, which fixes the registry for the
+    /// rest of the process. Install a registry with `init_chain_registry` before parsing any chain
+    /// name.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         if let Some(chain) = Self::builtin_from_str(s) {
             return Ok(chain);
@@ -667,7 +671,8 @@ impl Chain {
             Chain::Starknet => 2,
             Chain::ZkSync => 3,
             Chain::Arbitrum => 1,
-            Chain::Base => 2,
+            // Base produces 200 ms blocks; same integer-second ceiling.
+            Chain::Base => 1,
             Chain::Bsc => 1,
             Chain::Unichain => 1,
             Chain::Polygon => 2,
@@ -1075,6 +1080,11 @@ mod tests {
     #[test]
     fn test_robinhood_block_time_secs() {
         assert_eq!(Chain::Robinhood.block_time_secs(), 1);
+    }
+
+    #[test]
+    fn test_base_block_time_secs() {
+        assert_eq!(Chain::Base.block_time_secs(), 1);
     }
 
     #[test]

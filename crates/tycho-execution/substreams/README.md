@@ -85,6 +85,14 @@ what it collected over time remains visible in `credited_as_fees`.
 Balances are per router: each deployment holds its own vault, and a rotation leaves the old
 balance where it was.
 
+Read `vault_balances_snapshot` from a dashboard or an alert, not the view. Summing the view reads
+every trade, because each fee credit finds its router by joining to `trades`, and that takes
+longer than Grafana waits for a query. The snapshot holds the same rows plus `decimals`,
+`price_usd` (the token's most recent settled price) and `balance_usd`, and `refreshed_at` says
+when it was built. The pricer rebuilds it after a pricing pass every `VAULT_SNAPSHOT_INTERVAL`
+seconds (default 600) with `refresh_vault_balances_snapshot()`, which a reader never sees half
+done. Call that function by hand to rebuild it sooner, for example after a re-index.
+
 Two things to know when reading real data:
 
 * A **negative** balance means credits are missing. Expect one on a chain that still holds trades
@@ -326,7 +334,7 @@ default `:9102`). `price` registers one `postgres_fdw` server per `TYCHO_<CHAIN>
 variable (`scripts/fdw_setup.sh`, re-run on every start). It runs `price_trades.sql` separately
 for each chain every `INTERVAL` seconds (default 60,
 `MAX_AGE` default `1 hour`). A failed chain is logged without blocking the others.
-`docker-compose.yaml` wires the database, the eight sinks and the pricer for a local run: run
+`docker-compose.yaml` wires the database, the ten sinks and the pricer for a local run: run
 `make pack-all` first, which writes the packages to `target/spkg/` where the compose file mounts
 them (`docker compose --profile sinks up`).
 
@@ -550,7 +558,7 @@ Endpoints are resolved from the manifest `network` field; override with
 ## Development
 
 ```bash
-make test    # unit tests (decoding fixtures from contracts/test/assets/calldata.txt)
+make test    # unit tests (decoding fixtures from contracts/test/assets/calldata/)
 make lint    # fmt + clippy
 make build   # wasm
 make test-pricing  # disposable two-chain PostgreSQL/FDW integration test

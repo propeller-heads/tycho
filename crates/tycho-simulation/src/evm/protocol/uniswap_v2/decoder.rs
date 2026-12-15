@@ -4,7 +4,7 @@ use tycho_client::feed::{synchronizer::ComponentWithState, BlockHeader};
 use tycho_common::{models::token::Token, Bytes};
 
 use crate::{
-    evm::protocol::{cpmm::protocol::cpmm_try_from_with_header, uniswap_v2::state::UniswapV2State},
+    evm::protocol::{cpmm::u112_pair::snapshot_reserve, uniswap_v2::state::UniswapV2State},
     protocol::{
         errors::InvalidSnapshotError,
         models::{DecoderContext, TryFromWithBlock},
@@ -23,8 +23,8 @@ impl TryFromWithBlock<ComponentWithState, BlockHeader> for UniswapV2State {
         _all_tokens: &HashMap<Bytes, Token>,
         _decoder_context: &DecoderContext,
     ) -> Result<Self, Self::Error> {
-        let (reserve0, reserve1) = cpmm_try_from_with_header(&snapshot)?;
-        Ok(Self::new(reserve0, reserve1))
+        let reserve = |name: &str| snapshot_reserve(&snapshot.state.attributes, name);
+        Ok(Self::new(reserve("reserve0")?, reserve("reserve1")?))
     }
 }
 
@@ -32,7 +32,6 @@ impl TryFromWithBlock<ComponentWithState, BlockHeader> for UniswapV2State {
 mod tests {
     use std::collections::HashMap;
 
-    use alloy::primitives::U256;
     use rstest::rstest;
     use tycho_client::feed::synchronizer::ComponentWithState;
     use tycho_common::{models::protocol::ProtocolComponentState, Bytes};
@@ -42,28 +41,6 @@ mod tests {
         evm::protocol::test_utils::try_decode_snapshot_with_defaults,
         protocol::errors::InvalidSnapshotError,
     };
-
-    #[tokio::test]
-    async fn test_usv2_try_from() {
-        let snapshot = ComponentWithState {
-            state: ProtocolComponentState {
-                component_id: "State1".to_owned(),
-                attributes: HashMap::from([
-                    ("reserve0".to_string(), Bytes::from(vec![0; 32])),
-                    ("reserve1".to_string(), Bytes::from(vec![0; 32])),
-                ]),
-                balances: HashMap::new(),
-            },
-            component: Default::default(),
-            component_tvl: None,
-            entrypoints: Vec::new(),
-        };
-
-        let result = try_decode_snapshot_with_defaults::<UniswapV2State>(snapshot).await;
-
-        assert!(result.is_ok());
-        assert_eq!(result.unwrap(), UniswapV2State::new(U256::from(0u64), U256::from(0u64)));
-    }
 
     #[tokio::test]
     #[rstest]

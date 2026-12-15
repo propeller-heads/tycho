@@ -6,8 +6,8 @@ use substreams::{
     pb::substreams::StoreDeltas,
     scalar::BigInt,
     store::{
-        StoreAddBigInt, StoreGet, StoreGetInt64, StoreGetString, StoreNew, StoreSet, StoreSetInt64,
-        StoreSetString,
+        StoreAddBigInt, StoreGet, StoreGetInt64, StoreGetRaw, StoreGetString, StoreNew, StoreSet,
+        StoreSetInt64, StoreSetRaw, StoreSetString,
     },
 };
 use substreams_ethereum::{pb::eth, Function};
@@ -16,7 +16,12 @@ use crate::{
     abi,
     abi::set_oracle_implementation::functions::SetOracle,
     consts::ZERO_ADDRESS,
-    params::{emit_specific_pools, parse_curve_params},
+    dci::requires_dci,
+    params::{emit_specific_pools, parse_curve_params, CurveParams},
+    policy::{
+        created_policies, created_policy_key, merge_attributes, policy_entity_changes,
+        policy_state_writes, PolicyGrant,
+    },
     pool_changes::emit_eth_deltas,
     pool_factories,
 };
@@ -65,16 +70,20 @@ pub fn map_components(params: String, block: eth::v2::Block) -> Result<BlockChan
                     call.call,
                     tx,
                 ) {
-                    entity_changes.append(&mut state);
-                    components.push(component);
+                    if is_indexable(&component, &curve_params) {
+                        entity_changes.append(&mut state);
+                        components.push(component);
+                    }
                 }
             }
 
             if let Some((component, mut state)) = emit_specific_pools(&params, tx).expect(
                 "An unexpected error occurred when parsing params for emitting specific pools",
             ) {
-                entity_changes.append(&mut state);
-                components.push(component);
+                if is_indexable(&component, &curve_params) {
+                    entity_changes.append(&mut state);
+                    components.push(component);
+                }
             }
 
             if components.is_empty() {
@@ -101,6 +110,13 @@ pub fn map_components(params: String, block: eth::v2::Block) -> Result<BlockChan
     Ok(BlockChanges { block: None, changes, storage_changes: vec![] })
 }
 
+/// Whether `component` can be indexed on this chain: every pool when the extractor runs DCI, and
+/// only pools that need no DCI-tracked contract otherwise.
+fn is_indexable(component: &ProtocolComponent, curve_params: &CurveParams) -> bool {
+    curve_params.protocol_params.dci_enabled ||
+        !requires_dci(component, &curve_params.protocol_params)
+}
+
 /// Get result `map_components` and stores the created `ProtocolComponent`s with the pool id as the
 /// key and tokens as the value
 #[substreams::handlers::store]
@@ -119,6 +135,50 @@ pub fn store_component_tokens(map: BlockChanges, store: StoreSetString) {
                     .join(":"),
             );
         });
+}
+
+/// Stores the pool and version of each grant policy, keyed by the policy address.
+#[substreams::handlers::store]
+pub fn store_created_policies(block: eth::v2::Block, store: StoreSetRaw) {
+    for trx in block.transactions() {
+        for created in created_policies(trx) {
+            store.set(
+                created.ordinal,
+                created_policy_key(&created.policy),
+                &created.grant.encode(),
+            );
+        }
+    }
+}
+
+/// Stores the policy of each pool and the grant terms of each grant policy.
+#[substreams::handlers::store]
+pub fn store_policy_states(
+    block: eth::v2::Block,
+    components_store: StoreGetString,
+    created_policies_store: StoreGetRaw,
+    store: StoreSetRaw,
+) {
+    for trx in block.transactions() {
+        let writes = policy_state_writes(
+            trx,
+            |pool| is_tracked_pool(&components_store, pool),
+            |policy| {
+                created_policies_store
+                    .get_last(created_policy_key(policy))
+                    .is_some()
+            },
+        );
+        for write in writes {
+            store.set(write.ordinal, write.key, &write.value);
+        }
+    }
+}
+
+fn is_tracked_pool(components_store: &StoreGetString, pool: &[u8]) -> bool {
+    components_store
+        .get_last(format!("pool:0x{0}", hex::encode(pool)))
+        .is_some()
 }
 
 /// Stores contracts required by components, for example LP tokens if they are different from the
@@ -244,11 +304,19 @@ pub fn map_protocol_changes(
     non_component_accounts_store: StoreGetInt64,
     set_oracle_components_store: StoreGetInt64,
     balance_store: StoreDeltas, // Note, this map module is using the `deltas` mode for the store.
+    created_policies_store: StoreGetRaw,
+    policy_states_store: StoreGetRaw,
 ) -> Result<BlockChanges> {
     let curve_param = parse_curve_params(&params)?;
     // We merge contract changes by transaction (identified by transaction index) making it easy to
     //  sort them at the very end.
     let mut transaction_changes: HashMap<_, TransactionChanges> = HashMap::new();
+
+    // Every entrypoint below must have a matching condition in `dci::requires_dci`. On a chain
+    // without DCI (`dci_enabled=false`), `map_components` drops the components `requires_dci`
+    // flags, so a pool given an entrypoint it does not cover is emitted there and simulates against
+    // contracts nobody indexes. Add a new entrypoint kind to `requires_dci` and to its
+    // `every_entrypoint_kind_needs_dci` test in the same change.
 
     for trx in block.transactions() {
         let tx = Transaction {
@@ -576,6 +644,32 @@ pub fn map_protocol_changes(
                 .extend(entrypoint_params);
         });
 
+    // After the component changes, so a policy set in a pool's creation transaction replaces the
+    //  pool's initial `policy`.
+    for trx in block.transactions() {
+        let changes = policy_entity_changes(
+            trx,
+            |pool| is_tracked_pool(&components_store, pool),
+            |policy| {
+                created_policies_store
+                    .get_last(created_policy_key(policy))
+                    .as_deref()
+                    .and_then(PolicyGrant::decode)
+            },
+            |ordinal, key| policy_states_store.get_at(ordinal, key),
+        );
+        if changes.is_empty() {
+            continue;
+        }
+        let entity_changes = &mut transaction_changes
+            .entry(trx.index.into())
+            .or_default()
+            .entity_changes;
+        for change in changes {
+            merge_attributes(entity_changes, change.component_id, change.attributes);
+        }
+    }
+
     // Balance changes are gathered by the `StoreDelta` based on `TokenExchange`, etc. creating
     //  `BalanceDeltas`. We essentially just process the changes that occurred to the `store` this
     //  block. Then, these balance changes are merged onto the existing map of tx contract changes,
@@ -653,7 +747,12 @@ pub fn map_protocol_changes(
         }
     }
 
-    let block_storage_changes = get_block_storage_changes(&block);
+    // Every storage write of the block, which only DCI reads. Without DCI nothing consumes them.
+    let block_storage_changes = if curve_param.protocol_params.dci_enabled {
+        get_block_storage_changes(&block)
+    } else {
+        vec![]
+    };
 
     // Process all `transaction_changes` for final output in the `BlockChanges`,
     //  sorted by transaction index (the key).
@@ -675,7 +774,8 @@ pub fn map_protocol_changes(
             .filter_map(|(_, change)| {
                 if change.contract_changes.is_empty() &&
                     change.component_changes.is_empty() &&
-                    change.balance_changes.is_empty()
+                    change.balance_changes.is_empty() &&
+                    change.entity_changes.is_empty()
                 {
                     None
                 } else {

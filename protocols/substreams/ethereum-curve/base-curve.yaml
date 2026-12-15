@@ -1,0 +1,111 @@
+specVersion: v0.1.0
+package:
+  name: "base_curve"
+  version: v0.6.0
+  url: "https://github.com/propeller-heads/tycho/tree/main/protocols/substreams/ethereum-curve"
+
+protobuf:
+  files:
+    - tycho/evm/v1/common.proto
+    - tycho/evm/v1/utils.proto
+  importPaths:
+    - ../../../proto
+    - ./proto
+
+binaries:
+  default:
+    type: wasm/rust-v1
+    file: ../target/wasm32-unknown-unknown/release/ethereum_curve.wasm
+
+modules:
+  - name: map_components
+    kind: map
+    initialBlock: 2368721 # Deployment of the CryptoPool factory 0x5ef72230578b3e399e6c6f4f6360edf95e83bbfd, the earliest indexed factory
+    inputs:
+      - params: string
+      - source: sf.ethereum.type.v2.Block
+    output:
+      type: proto:tycho.evm.v1.BlockChanges
+
+  - name: store_component_tokens
+    kind: store
+    initialBlock: 2368721
+    updatePolicy: set
+    valueType: string
+    inputs:
+      - map: map_components
+
+  - name: store_non_component_accounts
+    kind: store
+    initialBlock: 2368721
+    updatePolicy: set
+    valueType: int64
+    inputs:
+      - map: map_components
+
+  - name: store_set_oracle_components
+    kind: store
+    initialBlock: 2368721
+    updatePolicy: set
+    valueType: int64
+    inputs:
+      - map: map_components
+
+  - name: store_created_policies
+    kind: store
+    initialBlock: 2368721
+    updatePolicy: set
+    valueType: bytes
+    inputs:
+      - source: sf.ethereum.type.v2.Block
+
+  - name: store_policy_states
+    kind: store
+    initialBlock: 2368721
+    updatePolicy: set
+    valueType: bytes
+    inputs:
+      - source: sf.ethereum.type.v2.Block
+      - store: store_component_tokens
+      - store: store_created_policies
+
+  - name: map_relative_balances
+    kind: map
+    initialBlock: 2368721
+    inputs:
+      - params: string
+      - source: sf.ethereum.type.v2.Block
+      - store: store_component_tokens
+    output:
+      type: proto:tycho.evm.v1.BlockBalanceDeltas
+
+  - name: store_balances
+    kind: store
+    initialBlock: 2368721
+    updatePolicy: add
+    valueType: bigint
+    inputs:
+      - map: map_relative_balances
+
+  - name: map_protocol_changes
+    kind: map
+    initialBlock: 2368721
+    inputs:
+      - params: string
+      - source: sf.ethereum.type.v2.Block
+      - map: map_components
+      - map: map_relative_balances
+      - store: store_component_tokens
+      - store: store_non_component_accounts
+      - store: store_set_oracle_components
+      - store: store_balances
+        mode: deltas # This is the key property that simplifies `BalanceChange` handling
+      - store: store_created_policies
+      - store: store_policy_states
+    output:
+      type: proto:tycho.evm.v1.BlockChanges
+
+params:
+  map_components: protocol_params[meta_registry]=87DD13Dd25a1DBde0E1EdcF5B8Fa6cfff7eABCaD&protocol_params[crypto_pool_factory]=5ef72230578b3e399e6c6f4f6360edf95e83bbfd&protocol_params[meta_pool_factory]=3093f9b57a428f3eb6285a589cb35bea6e78c336&protocol_params[crypto_swap_ng_factory]=d2002373543ce3527023c75e7518c274a51ce712&protocol_params[tricrypto_factory]=a5961898870943c68037f6848d2d866ed2016bcb&protocol_params[twocrypto_factory]=c9fe0c63af9a39402e8a5514f9c43af0322b665f&protocol_params[stableswap_factory]=&protocol_params[core_stableswap_factory]=&protocol_params[weth]=4200000000000000000000000000000000000006&protocol_params[steth]=&protocol_params[rusdy]=&protocol_params[rusdy_blocklist]=&protocol_params[old_susd]=&protocol_params[new_susd]=&protocol_params[tricrypto_2_lp]=&protocol_params[tricrypto_2_math]=&protocol_params[twocrypto_custom_view]=&protocol_params[twocrypto_custom_math]=&protocol_params[tricrypto_native_eth_blueprints][]=27c9fea200ba19fd75dd6c5714aa280f9d8089c2&protocol_params[tricrypto_native_eth_blueprints][]=a274c88e09fdf1798a7517096557e6c1bea1f65a&protocol_params[dci_enabled]=false
+  map_relative_balances: protocol_params[meta_registry]=87DD13Dd25a1DBde0E1EdcF5B8Fa6cfff7eABCaD&protocol_params[crypto_pool_factory]=5ef72230578b3e399e6c6f4f6360edf95e83bbfd&protocol_params[meta_pool_factory]=3093f9b57a428f3eb6285a589cb35bea6e78c336&protocol_params[crypto_swap_ng_factory]=d2002373543ce3527023c75e7518c274a51ce712&protocol_params[tricrypto_factory]=a5961898870943c68037f6848d2d866ed2016bcb&protocol_params[twocrypto_factory]=c9fe0c63af9a39402e8a5514f9c43af0322b665f&protocol_params[stableswap_factory]=&protocol_params[core_stableswap_factory]=&protocol_params[weth]=4200000000000000000000000000000000000006&protocol_params[steth]=&protocol_params[rusdy]=&protocol_params[rusdy_blocklist]=&protocol_params[old_susd]=&protocol_params[new_susd]=&protocol_params[tricrypto_2_lp]=&protocol_params[tricrypto_2_math]=&protocol_params[twocrypto_custom_view]=&protocol_params[twocrypto_custom_math]=&protocol_params[tricrypto_native_eth_blueprints][]=27c9fea200ba19fd75dd6c5714aa280f9d8089c2&protocol_params[tricrypto_native_eth_blueprints][]=a274c88e09fdf1798a7517096557e6c1bea1f65a&protocol_params[dci_enabled]=false
+  map_protocol_changes: protocol_params[meta_registry]=87DD13Dd25a1DBde0E1EdcF5B8Fa6cfff7eABCaD&protocol_params[crypto_pool_factory]=5ef72230578b3e399e6c6f4f6360edf95e83bbfd&protocol_params[meta_pool_factory]=3093f9b57a428f3eb6285a589cb35bea6e78c336&protocol_params[crypto_swap_ng_factory]=d2002373543ce3527023c75e7518c274a51ce712&protocol_params[tricrypto_factory]=a5961898870943c68037f6848d2d866ed2016bcb&protocol_params[twocrypto_factory]=c9fe0c63af9a39402e8a5514f9c43af0322b665f&protocol_params[stableswap_factory]=&protocol_params[core_stableswap_factory]=&protocol_params[weth]=4200000000000000000000000000000000000006&protocol_params[steth]=&protocol_params[rusdy]=&protocol_params[rusdy_blocklist]=&protocol_params[old_susd]=&protocol_params[new_susd]=&protocol_params[tricrypto_2_lp]=&protocol_params[tricrypto_2_math]=&protocol_params[twocrypto_custom_view]=&protocol_params[twocrypto_custom_math]=&protocol_params[tricrypto_native_eth_blueprints][]=27c9fea200ba19fd75dd6c5714aa280f9d8089c2&protocol_params[tricrypto_native_eth_blueprints][]=a274c88e09fdf1798a7517096557e6c1bea1f65a&protocol_params[dci_enabled]=false

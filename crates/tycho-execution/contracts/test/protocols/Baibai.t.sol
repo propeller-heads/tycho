@@ -6,83 +6,97 @@ import {TychoRouterTestSetup} from "../TychoRouterTestSetup.sol";
 import {TychoRouter__NegativeSlippage} from "@src/TychoRouterV3.sol";
 import {BaibaiExecutor} from "@src/executors/BaibaiExecutor.sol";
 import {TransferManager} from "@src/TransferManager.sol";
+import {BAIBAI_ENTRYPOINT, BaibaiDeployment} from "../deployments/Baibai.sol";
+import {SlipstreamsDeployment} from "../deployments/Slipstreams.sol";
 
-/// @dev `quoteFor` is from BaiBai's taker documentation
-///      (docs.baibai.cx/takers/quoting-and-swapping). The others were identified on the live,
-///      not source-verified implementations behind the proxies: `owner` and
-///      `prioritySurchargeBps` by their selectors, `setTakerFee` by its selector and its effect
-///      on `quoteFor`. `setTakerFee` takes basis points, at most 1,000 (10%); the fee getter
-///      (selector 0xa5cbd1b7) and `quoteFor` report millionths of the gross output, so the
-///      getter returns the set value times 100.
-interface IBaibaiFees {
-    function owner() external view returns (address);
-    function setTakerFee(address taker, address base, uint16 bps) external;
+/// @dev BaiBai v2.2 router (`BaibaiRouterV2`) behind the live `BaibaiEntrypoint` proxy.
+interface IBaibaiRouterV2 {
     function quoteFor(
         address base,
         address tokenIn,
         uint256 amountIn,
         address taker
     ) external view returns (uint256 amountOut, uint256 fee);
-    function prioritySurchargeBps() external view returns (uint16);
+    function vaultsFor(address base) external view returns (address[] memory);
 }
 
-/// @dev The CurveBook getters, from BaiBai's taker documentation.
-interface IBaibaiCurveBook {
-    struct SideView {
-        int16 spreadBps;
-        uint16 depthBps;
-        uint256 filled;
-        uint8 knotCount;
+/// @dev BaiBai v2.2 immutable `PropVault` views and owner-gated surcharge setter.
+///      `PairConfig` has 28 static fields encoded as 28 contiguous 32-byte words.
+interface IPropVault {
+    struct TokenState {
+        int128 cumAtoms;
+        uint128 protocolFeesOwed;
+        uint128 bucketAvail;
+        uint128 bucketCap;
+        uint64 refillRatePerSec;
+        uint40 lastRefillTs;
     }
 
-    struct PairView {
-        uint64 seq;
-        uint64 fillSeq;
-        uint64 lastUpdateAt;
-        uint80 mid;
-        uint256 qUnit;
-        SideView ask;
-        SideView bid;
+    struct PairStateView {
+        bytes32[28] config;
+        TokenState baseState;
+        TokenState quoteState;
+        uint256 word;
+        int256 netAtoms;
+        uint256 freeBaseBalance;
+        uint256 freeQuoteBalance;
+        bool b20Paused;
+        bytes quoteData;
     }
 
-    function pair(address base) external view returns (PairView memory);
-    function validUntil(address base) external view returns (uint64);
-    function ttl() external view returns (uint64);
+    function owner() external view returns (address);
+    function setCallerSurcharge(address caller, address base, uint32 pips)
+        external;
+    function callerSurchargePips(address caller, address base)
+        external
+        view
+        returns (uint32);
+    function priorityFeePips(address base, uint256 tip)
+        external
+        view
+        returns (uint256);
+    function quoteAt(
+        address base,
+        address tokenIn,
+        uint256 amountIn,
+        address taker,
+        uint256 blockNumber,
+        uint256 tip
+    ) external view returns (uint256 amountOut, uint256 fee);
+    function getPairState(address base)
+        external
+        view
+        returns (PairStateView memory);
 }
 
-/// @dev The venue's revert for a curve past its expiry, from BaiBai's taker documentation.
-error CurveStale();
+/// @dev `PropVault`'s revert for a quote past `maxAgeBlocks`.
+error QuoteExpired(uint256 age, uint256 maxAge);
 
-contract BaibaiTest is TychoRouterTestSetup {
-    BaibaiExecutor public baibaiExecutor;
-    address internal constant BAIBAI_ENTRYPOINT =
-        0x98c1D9E102Eb2806D902b13186BDc7892aC4fFBa;
-    address constant CURVE_BOOK = 0x604d9b9eB1e1571C78661a6C1088427EC9c8c6E5;
-    address constant CUSTODIAN = 0xAaC48FEB93c5C97E0fb3c7C57E1633922A4ACDa3;
+contract BaibaiTest is
+    TychoRouterTestSetup,
+    BaibaiDeployment,
+    SlipstreamsDeployment
+{
+    /// @dev The Rust-encoded single-swap calldata per direction, read once in `setUp`: each read
+    ///      takes memory a test never frees, and some tests swap many times.
+    bytes private _sellBaseCallData;
+    bytes private _buyBaseCallData;
+
+    BaibaiExecutor public executor;
+    address constant MAJORS_VAULT = 0x96386042B06da6886a0d815c56Dc52f5500c3F5c;
     address constant BASE = 0x4200000000000000000000000000000000000006;
     address constant QUOTE = 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913;
     address constant CBBTC = 0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf;
-    /// @dev Where the executor is placed: derived from its name, so deployments the shared
-    ///      setup adds do not move it, and the Rust-encoded calldata
-    ///      (config/test_executor_addresses.json) keeps addressing it.
-    address constant BAIBAI_EXECUTOR =
-        address(uint160(uint256(keccak256("tycho.test.BaibaiExecutor"))));
 
     function setUp() public override {
         super.setUp();
-        deployCodeTo(
-            "BaibaiExecutor.sol:BaibaiExecutor",
-            abi.encode(BAIBAI_ENTRYPOINT),
-            BAIBAI_EXECUTOR
+        executor = BaibaiExecutor(_baibaiExecutor);
+        _sellBaseCallData = loadCallDataFromFile(
+            "test_single_encoding_strategy_baibai_sell_base"
         );
-        baibaiExecutor = BaibaiExecutor(BAIBAI_EXECUTOR);
-        address[] memory executors = new address[](1);
-        executors[0] = address(baibaiExecutor);
-        // Register before the pinned timestamp so activation does not expire the curve.
-        vm.warp(forkTimestamp - _SETUP_TIME_OFFSET_NEW_EXECUTOR);
-        vm.prank(EXECUTOR_SETTER);
-        tychoRouter.setExecutors(executors);
-        vm.warp(forkTimestamp);
+        _buyBaseCallData = loadCallDataFromFile(
+            "test_single_encoding_strategy_baibai_buy_base"
+        );
     }
 
     function getChain() public pure override returns (string memory) {
@@ -90,11 +104,9 @@ contract BaibaiTest is TychoRouterTestSetup {
     }
 
     function getForkBlock() public pure override returns (uint256) {
-        // After the Entrypoint upgrade at 53492231, and the block the simulator's fixture
-        // live_53545000.json was recorded at. The router under test is a fresh deployment, so
-        // the zero fee BaiBai set for Tycho's router (53359421) does not apply to it: it pays the
-        // default 50 millionths unless a test sets its fee.
-        return 53545000;
+        // Post BaiBai v2.2 cutover (BaibaiRouterV2 + immutable PropVaults) and the same block the
+        // simulation fixture live_64740000.json was recorded at.
+        return 64_740_000;
     }
 
     /// @dev Output token and debit destination are derived for both swap directions.
@@ -106,7 +118,7 @@ contract BaibaiTest is TychoRouterTestSetup {
                 address tokenIn,
                 address tokenOut,
                 bool outputToRouter
-            ) = baibaiExecutor.getTransferData(abi.encodePacked(BASE, sell));
+            ) = executor.getTransferData(abi.encodePacked(BASE, sell));
             assertEq(
                 uint8(kind),
                 uint8(TransferManager.TransferType.ProtocolWillDebit)
@@ -116,7 +128,7 @@ contract BaibaiTest is TychoRouterTestSetup {
             assertEq(tokenOut, sell == 1 ? QUOTE : BASE);
             assertFalse(outputToRouter);
         }
-        assertEq(baibaiExecutor.fundsExpectedAddress(""), address(this));
+        assertEq(executor.fundsExpectedAddress(""), address(this));
     }
 
     /// @dev An entrypoint that names no quote token cannot route a swap either way.
@@ -141,24 +153,15 @@ contract BaibaiTest is TychoRouterTestSetup {
         ];
         for (uint256 i; i < invalid.length; ++i) {
             vm.expectRevert(BaibaiExecutor.BaibaiExecutor__InvalidData.selector);
-            baibaiExecutor.getTransferData(invalid[i]);
+            executor.getTransferData(invalid[i]);
         }
         vm.expectRevert(BaibaiExecutor.BaibaiExecutor__InvalidData.selector);
-        baibaiExecutor.getTransferData(abi.encodePacked(address(0), uint8(1)));
+        executor.getTransferData(abi.encodePacked(address(0), uint8(1)));
     }
 
-    function _setFee(address taker, uint16 bps) internal {
-        vm.prank(IBaibaiFees(BAIBAI_ENTRYPOINT).owner());
-        IBaibaiFees(BAIBAI_ENTRYPOINT).setTakerFee(taker, BASE, bps);
-    }
-
-    /// @dev The fee getter the simulator reads every poll, in millionths of the gross output.
-    function _takerFee(address taker) internal view returns (uint256) {
-        (bool ok, bytes memory raw) = BAIBAI_ENTRYPOINT.staticcall(
-            abi.encodeWithSelector(bytes4(0xa5cbd1b7), taker, BASE)
-        );
-        assertTrue(ok);
-        return abi.decode(raw, (uint256));
+    function _setSurcharge(address taker, uint32 pips) internal {
+        vm.prank(IPropVault(MAJORS_VAULT).owner());
+        IPropVault(MAJORS_VAULT).setCallerSurcharge(taker, BASE, pips);
     }
 
     /// @dev A router swap that fills at exactly the entrypoint's surcharge-free quote.
@@ -166,7 +169,7 @@ contract BaibaiTest is TychoRouterTestSetup {
         internal
         returns (uint256 received)
     {
-        (uint256 expected,) = IBaibaiFees(BAIBAI_ENTRYPOINT)
+        (uint256 expected,) = IBaibaiRouterV2(BAIBAI_ENTRYPOINT)
             .quoteFor(BASE, sellBase ? BASE : QUOTE, amount, tychoRouterAddr);
         assertGt(expected, 0);
         received = _swapUnchecked(sellBase, amount);
@@ -179,191 +182,214 @@ contract BaibaiTest is TychoRouterTestSetup {
         internal
         returns (uint256 received)
     {
+        return _swapUncheckedWithCallData(
+            sellBase, amount, sellBase ? _sellBaseCallData : _buyBaseCallData
+        );
+    }
+
+    function _swapUncheckedWithCallData(
+        bool sellBase,
+        uint256 amount,
+        bytes memory callData
+    ) internal returns (uint256 received) {
         address input = sellBase ? BASE : QUOTE;
         address output = sellBase ? QUOTE : BASE;
         deal(input, BOB, amount);
         uint256 beforeBalance = IERC20(output).balanceOf(BOB);
-        uint256 custodyBefore = IERC20(input).balanceOf(CUSTODIAN);
+        uint256 custodyBefore = IERC20(input).balanceOf(MAJORS_VAULT);
         vm.startPrank(BOB);
         IERC20(input).approve(tychoRouterAddr, amount);
-        bytes memory callData = loadCallDataFromFile(
-            sellBase
-                ? "test_single_encoding_strategy_baibai_sell_base"
-                : "test_single_encoding_strategy_baibai_buy_base"
-        );
         (bool success, bytes memory result) = tychoRouterAddr.call(callData);
         assertTrue(success, "Rust-encoded BaiBai swap failed");
         received = abi.decode(result, (uint256));
         vm.stopPrank();
         assertEq(IERC20(output).balanceOf(BOB) - beforeBalance, received);
         assertEq(IERC20(input).balanceOf(BOB), 0);
-        assertEq(IERC20(input).balanceOf(CUSTODIAN) - custodyBefore, amount);
+        assertEq(IERC20(input).balanceOf(MAJORS_VAULT) - custodyBefore, amount);
         assertEq(IERC20(input).balanceOf(tychoRouterAddr), 0);
         assertEq(IERC20(output).balanceOf(tychoRouterAddr), 0);
         assertEq(IERC20(input).allowance(tychoRouterAddr, BAIBAI_ENTRYPOINT), 0);
     }
 
-    /// @dev Both directions pass through the real router, entrypoint and custodian.
+    /// @dev Both directions pass through the real router, v2.2 entrypoint and MajorsVault.
     function testRouterBothDirections() public {
+        address[] memory vaults =
+            IBaibaiRouterV2(BAIBAI_ENTRYPOINT).vaultsFor(BASE);
+        assertEq(vaults.length, 1);
+        assertEq(vaults[0], MAJORS_VAULT);
         _swap(true, 1e16);
         _swap(false, 10e6);
     }
 
-    /// @dev The fee charged is the router's, whatever the venue sets it to; end-user fees do
-    ///      not apply. The router is charged the venue's cap of 1,000 bps (10%), which the
-    ///      getter reports as 100,000 millionths.
+    /// @dev The surcharge charged is the router's, whatever the vault sets it to; end-user
+    ///      surcharges do not apply. The router is charged the vault's cap of 100,000 pips (10%).
     function testRouterFeeIdentity() public {
-        _setFee(BOB, 1000);
-        _setFee(tychoRouterAddr, 0);
+        _setSurcharge(BOB, 100_000);
+        _setSurcharge(tychoRouterAddr, 0);
         _swap(true, 1e16);
         _swap(false, 10e6);
-        _setFee(tychoRouterAddr, 1000);
-        assertEq(_takerFee(tychoRouterAddr), 100_000, "1,000 bps in millionths");
+        _setSurcharge(tychoRouterAddr, 100_000);
+        assertEq(
+            IPropVault(MAJORS_VAULT).callerSurchargePips(tychoRouterAddr, BASE),
+            100_000,
+            "10% surcharge in pips"
+        );
         _swap(true, 1e16);
         _swap(false, 10e6);
     }
 
-    /// @dev The route's existing minimum output rejects a fee increase after quoting.
+    /// @dev The route's existing minimum output rejects a surcharge increase after quoting.
     function testFeeIncreaseRespectsMinOutput() public {
-        (uint256 beforeFee,) = IBaibaiFees(BAIBAI_ENTRYPOINT)
+        (uint256 beforeFee,) = IBaibaiRouterV2(BAIBAI_ENTRYPOINT)
             .quoteFor(BASE, BASE, 1e16, tychoRouterAddr);
-        _setFee(tychoRouterAddr, 1000);
+        _setSurcharge(tychoRouterAddr, 100_000);
         _assertSellReverts(
             BASE, 1e16, beforeFee, TychoRouter__NegativeSlippage.selector
         );
     }
 
-    /// @dev BaiBai as the second hop: the router approves the entrypoint for the USDC the first
-    ///      BaiBai hop paid it, and each hop fills at its surcharge-free quote.
+    /// @dev BaiBai as the second hop: cbBTC -> (Aerodrome Slipstreams) -> USDC -> (BaiBai WETH) ->
+    ///      WETH. The router approves the entrypoint for the USDC the first hop paid it, and the
+    ///      BaiBai leg fills at its exact surcharge-free quote.
     function testSequentialRouteThroughTwoPairs() public {
-        uint256 amount = 1e16;
-        (uint256 usdc,) = IBaibaiFees(BAIBAI_ENTRYPOINT)
-            .quoteFor(BASE, BASE, amount, tychoRouterAddr);
-        (uint256 expected,) = IBaibaiFees(BAIBAI_ENTRYPOINT)
-            .quoteFor(CBBTC, QUOTE, usdc, tychoRouterAddr);
-        assertGt(expected, 0);
-        deal(BASE, BOB, amount);
-        uint256 beforeBalance = IERC20(CBBTC).balanceOf(BOB);
-        uint256 wethCustodyBefore = IERC20(BASE).balanceOf(CUSTODIAN);
-        uint256 usdcCustodyBefore = IERC20(QUOTE).balanceOf(CUSTODIAN);
-        uint256 cbbtcCustodyBefore = IERC20(CBBTC).balanceOf(CUSTODIAN);
+        uint256 amount = 100_000;
+        uint256 snapshot = vm.snapshotState();
+        deal(CBBTC, BOB, amount);
+        uint256 beforeBalance = IERC20(BASE).balanceOf(BOB);
+        uint256 wethCustodyBefore = IERC20(BASE).balanceOf(MAJORS_VAULT);
+        uint256 usdcCustodyBefore = IERC20(QUOTE).balanceOf(MAJORS_VAULT);
         vm.startPrank(BOB);
-        IERC20(BASE).approve(tychoRouterAddr, amount);
+        IERC20(CBBTC).approve(tychoRouterAddr, amount);
         (bool success, bytes memory result) = tychoRouterAddr.call(
             loadCallDataFromFile("test_sequential_encoding_strategy_baibai")
         );
         vm.stopPrank();
         assertTrue(success, "Rust-encoded BaiBai route failed");
-        assertEq(abi.decode(result, (uint256)), expected);
-        assertEq(IERC20(CBBTC).balanceOf(BOB) - beforeBalance, expected);
-        assertEq(IERC20(BASE).balanceOf(BOB), 0);
-        // The first hop's USDC leaves custody and the second hop's comes straight back.
-        assertEq(IERC20(BASE).balanceOf(CUSTODIAN) - wethCustodyBefore, amount);
-        assertEq(IERC20(QUOTE).balanceOf(CUSTODIAN), usdcCustodyBefore);
+        uint256 received = abi.decode(result, (uint256));
+        uint256 usdcPaid =
+            IERC20(QUOTE).balanceOf(MAJORS_VAULT) - usdcCustodyBefore;
+        assertGt(usdcPaid, 0);
+        assertEq(IERC20(BASE).balanceOf(BOB) - beforeBalance, received);
+        assertEq(IERC20(CBBTC).balanceOf(BOB), 0);
         assertEq(
-            cbbtcCustodyBefore - IERC20(CBBTC).balanceOf(CUSTODIAN), expected
+            wethCustodyBefore - IERC20(BASE).balanceOf(MAJORS_VAULT), received
         );
-        assertEq(IERC20(BASE).balanceOf(tychoRouterAddr), 0);
-        assertEq(IERC20(QUOTE).balanceOf(tychoRouterAddr), 0);
         assertEq(IERC20(CBBTC).balanceOf(tychoRouterAddr), 0);
-        assertEq(IERC20(BASE).allowance(tychoRouterAddr, BAIBAI_ENTRYPOINT), 0);
+        assertEq(IERC20(QUOTE).balanceOf(tychoRouterAddr), 0);
+        assertEq(IERC20(BASE).balanceOf(tychoRouterAddr), 0);
         assertEq(IERC20(QUOTE).allowance(tychoRouterAddr, BAIBAI_ENTRYPOINT), 0);
+
+        // Verify the second hop's output matches Entrypoint.quoteFor at the pre-swap state.
+        vm.revertToState(snapshot);
+        (uint256 expected,) = IBaibaiRouterV2(BAIBAI_ENTRYPOINT)
+            .quoteFor(BASE, QUOTE, usdcPaid, tychoRouterAddr);
+        assertEq(received, expected);
     }
 
-    /// @dev An unnamed entrypoint view (selector 0xc256865c): the priority fee above which the
-    ///      surcharge applies.
-    function _surchargeThreshold() internal view returns (uint256) {
-        (bool ok, bytes memory raw) =
-            BAIBAI_ENTRYPOINT.staticcall(abi.encodeWithSelector(0xc256865c));
-        assertTrue(ok);
-        return abi.decode(raw, (uint256));
-    }
-
-    /// @dev A swap whose priority fee exceeds the threshold has a hundredth of a basis point of
-    ///      its gross output withheld per 1e4 wei above it, up to `prioritySurchargeBps`, the
-    ///      withheld amount rounded up; the basefee plays no part. At the threshold it fills at
-    ///      the surcharge-free quote the simulator reproduces. The rule was measured on the
-    ///      unverified implementation, not read from source. The threshold and cap are pinned to
-    ///      their values at the fork block, which the simulator's module docs state.
+    /// @dev In v2.2, priority fees up to `priorityTipFloorMwei` (25 Mwei = 0.025 gwei) add no
+    ///      surcharge; above it the vault adds `priorityPipsPerMwei` (100 pips = 1 bp) per extra
+    ///      Mwei up to `priorityCapPips` (2,500 pips = 25 bps, reached at 50 Mwei). The basefee
+    ///      plays no part, and `quoteAt(block.number, tip)` matches executed output wei for wei.
     function testPrioritySurchargeScalesWithThePriorityFee() public {
-        uint256 threshold = _surchargeThreshold();
-        assertEq(threshold, 2e6, "surcharge threshold");
-        uint256 capBps = IBaibaiFees(BAIBAI_ENTRYPOINT).prioritySurchargeBps();
-        assertEq(capBps, 50, "surcharge cap");
-        uint256 maxHundredths = capBps * 100;
-        uint256[4] memory tips = [
-            threshold,
-            threshold + 1e6 + 9_999,
-            threshold + maxHundredths * 1e4,
-            threshold + maxHundredths * 1e4 + 1e9
+        IPropVault.PairStateView memory st =
+            IPropVault(MAJORS_VAULT).getPairState(BASE);
+        uint256 floorMwei = uint256(st.config[20]);
+        uint256 pipsPerMwei = uint256(st.config[21]);
+        uint256 capPips = uint256(st.config[22]);
+        assertEq(floorMwei, 25, "priorityTipFloorMwei");
+        assertEq(pipsPerMwei, 100, "priorityPipsPerMwei");
+        assertEq(capPips, 2500, "priorityCapPips");
+
+        uint256 floorWei = floorMwei * 1e6;
+        uint256[5] memory tips = [
+            uint256(0),
+            floorWei,
+            floorWei + 1e6 + 9_999,
+            floorWei + 25e6,
+            floorWei + 25e6 + 1e9
         ];
-        uint256[4] memory hundredths =
-            [uint256(0), 100, maxHundredths, maxHundredths];
+        uint256[5] memory expectedPips = [uint256(0), 0, 100, capPips, capPips];
         uint256[2] memory basefees = [uint256(0), 5_000_000];
+        for (uint256 t; t < tips.length; ++t) {
+            assertEq(
+                IPropVault(MAJORS_VAULT).priorityFeePips(BASE, tips[t]),
+                expectedPips[t]
+            );
+        }
         for (uint8 sell; sell < 2; ++sell) {
+            bytes memory callData =
+                sell == 1 ? _sellBaseCallData : _buyBaseCallData;
             for (uint256 b; b < basefees.length; ++b) {
                 for (uint256 t; t < tips.length; ++t) {
-                    _assertSurcharge(
-                        sell == 1, basefees[b], tips[t], hundredths[t]
+                    _assertPriorityTip(
+                        sell == 1, basefees[b], tips[t], callData
                     );
                 }
             }
         }
-        // A route quoted at the surcharge-free price reverts instead of filling short.
-        (uint256 sellQuote,) = IBaibaiFees(BAIBAI_ENTRYPOINT)
+        // A route quoted at tip <= 25 Mwei reverts when submitted with a higher tip.
+        (uint256 zeroTipQuote,) = IBaibaiRouterV2(BAIBAI_ENTRYPOINT)
             .quoteFor(BASE, BASE, 1e16, tychoRouterAddr);
         vm.fee(5_000_000);
-        vm.txGasPrice(5_000_000 + threshold + 1e6);
+        vm.txGasPrice(5_000_000 + floorWei + 1e6);
         _assertSellReverts(
-            BASE, 1e16, sellQuote, TychoRouter__NegativeSlippage.selector
+            BASE, 1e16, zeroTipQuote, TychoRouter__NegativeSlippage.selector
         );
     }
 
-    /// @dev A swap sent at `basefee` plus `tip` has `hundredths` of a basis point of its gross
-    ///      output withheld, rounded up, and the withheld amount stays in custody.
-    function _assertSurcharge(
+    function _assertPriorityTip(
         bool sellBase,
         uint256 basefee,
         uint256 tip,
-        uint256 hundredths
+        bytes memory callData
     ) internal {
         uint256 amount = sellBase ? 1e16 : 10e6;
+        address input = sellBase ? BASE : QUOTE;
         address output = sellBase ? QUOTE : BASE;
-        (uint256 gasFree, uint256 fee) = IBaibaiFees(BAIBAI_ENTRYPOINT)
-            .quoteFor(BASE, sellBase ? BASE : QUOTE, amount, tychoRouterAddr);
-        uint256 expected =
-            gasFree - ((gasFree + fee) * hundredths + 999_999) / 1e6;
+        (uint256 expected,) = IPropVault(MAJORS_VAULT)
+            .quoteAt(
+                BASE, input, amount, tychoRouterAddr, vm.getBlockNumber(), tip
+            );
+        if (tip <= 25e6) {
+            (uint256 noTip,) = IBaibaiRouterV2(BAIBAI_ENTRYPOINT)
+                .quoteFor(BASE, input, amount, tychoRouterAddr);
+            assertEq(expected, noTip);
+        }
         uint256 snapshot = vm.snapshotState();
         vm.fee(basefee);
         vm.txGasPrice(basefee + tip);
-        uint256 custodyBefore = IERC20(output).balanceOf(CUSTODIAN);
-        assertEq(_swapUnchecked(sellBase, amount), expected);
-        assertEq(custodyBefore - IERC20(output).balanceOf(CUSTODIAN), expected);
+        uint256 custodyBefore = IERC20(output).balanceOf(MAJORS_VAULT);
+        assertEq(
+            _swapUncheckedWithCallData(sellBase, amount, callData), expected
+        );
+        assertEq(
+            custodyBefore - IERC20(output).balanceOf(MAJORS_VAULT), expected
+        );
         vm.revertToState(snapshot);
     }
 
-    /// @dev A curve fills at its `validUntil` and is stale one second later. On cbBTC's curve at
-    ///      the fork block, `validUntil` falls two seconds before the book's TTL ends
-    ///      (`lastUpdateAt` + `ttl`), so the revert one second past it comes from `validUntil`,
-    ///      not the TTL.
-    function testCurveFillsUntilValidUntilInclusive() public {
-        IBaibaiCurveBook book = IBaibaiCurveBook(CURVE_BOOK);
-        uint256 validUntil = book.validUntil(CBBTC);
-        uint256 ttlEnd = uint256(book.pair(CBBTC).lastUpdateAt) + book.ttl();
-        assertLt(validUntil + 1, ttlEnd, "the TTL must outlast validUntil + 1");
+    /// @dev In v2.2, quotes age by block number: a word fills through `blockStamp + maxAgeBlocks`
+    ///      inclusive (with the age cliff + slope fee applied) and reverts `QuoteExpired` one
+    ///      block later.
+    function testQuoteFillsUntilMaxAgeBlocksInclusive() public {
+        IPropVault.PairStateView memory st =
+            IPropVault(MAJORS_VAULT).getPairState(BASE);
+        uint256 blockStamp = uint32(st.word >> 224);
+        uint256 maxAgeBlocks = uint256(st.config[19]);
+        assertGt(maxAgeBlocks, 0);
 
         uint256 snapshot = vm.snapshotState();
-        vm.warp(validUntil);
-        (uint256 expected,) = IBaibaiFees(BAIBAI_ENTRYPOINT)
-            .quoteFor(CBBTC, CBBTC, 1e6, tychoRouterAddr);
+        vm.roll(blockStamp + maxAgeBlocks);
+        (uint256 expected,) = IBaibaiRouterV2(BAIBAI_ENTRYPOINT)
+            .quoteFor(BASE, BASE, 1e16, tychoRouterAddr);
         assertGt(expected, 0);
         uint256 beforeBalance = IERC20(QUOTE).balanceOf(BOB);
-        _sell(CBBTC, 1e6, expected);
+        _sell(BASE, 1e16, expected);
         assertEq(IERC20(QUOTE).balanceOf(BOB) - beforeBalance, expected);
         vm.revertToState(snapshot);
 
-        vm.warp(validUntil + 1);
-        _assertSellReverts(CBBTC, 1e6, 1, CurveStale.selector);
+        vm.roll(blockStamp + maxAgeBlocks + 1);
+        _assertSellReverts(BASE, 1e16, 1, QuoteExpired.selector);
     }
 
     /// @dev Sells `amount` of `base` for the quote token through the router, at no less than
@@ -373,7 +399,7 @@ contract BaibaiTest is TychoRouterTestSetup {
         vm.startPrank(BOB);
         IERC20(base).approve(tychoRouterAddr, amount);
         bytes memory swap = encodeSingleSwap(
-            address(baibaiExecutor), abi.encodePacked(base, uint8(1))
+            address(executor), abi.encodePacked(base, uint8(1))
         );
         tychoRouter.singleSwap(
             amount, base, QUOTE, minOutput, minOutput, BOB, noClientFee(), swap
@@ -391,16 +417,16 @@ contract BaibaiTest is TychoRouterTestSetup {
         vm.startPrank(BOB);
         IERC20(base).approve(tychoRouterAddr, amount);
         bytes memory swap = encodeSingleSwap(
-            address(baibaiExecutor), abi.encodePacked(base, uint8(1))
+            address(executor), abi.encodePacked(base, uint8(1))
         );
-        uint256 custodyBefore = IERC20(base).balanceOf(CUSTODIAN);
+        uint256 custodyBefore = IERC20(base).balanceOf(MAJORS_VAULT);
         vm.expectPartialRevert(reason);
         tychoRouter.singleSwap(
             amount, base, QUOTE, minOutput, minOutput, BOB, noClientFee(), swap
         );
         vm.stopPrank();
         assertEq(IERC20(base).balanceOf(BOB), amount);
-        assertEq(IERC20(base).balanceOf(CUSTODIAN), custodyBefore);
+        assertEq(IERC20(base).balanceOf(MAJORS_VAULT), custodyBefore);
         assertEq(IERC20(base).allowance(tychoRouterAddr, BAIBAI_ENTRYPOINT), 0);
     }
 }
