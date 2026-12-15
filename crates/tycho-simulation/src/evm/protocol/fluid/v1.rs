@@ -76,8 +76,6 @@ mod constant {
     /// Liquidity's protocol checks also revert when token1 debt squared is below token0 debt (in
     /// token1) times this factor, scaled up by the center price when it exceeds 1e27.
     pub const PROTOCOL_CHECKS_MIN_DEBT_FACTOR: U256 = U256::from_limbs([3_000_000, 0, 0, 0]);
-    /// Largest revenue cut, in percent of the fee, that a dex's 7-bit config field can hold.
-    pub const MAX_REVENUE_CUT_PERCENT: U256 = U256::from_limbs([127, 0, 0, 0]);
     pub const B_I1E12: U256 = U256::from_limbs([1_000_000_000_000, 0, 0, 0]);
     pub const FOUR_DECIMALS: U256 = U256::from_limbs([10_000, 0, 0, 0]);
     pub const SECONDS_PER_YEAR: U256 = U256::from_limbs([31_536_000, 0, 0, 0]);
@@ -100,12 +98,23 @@ pub struct FluidV1 {
     /// pool reverts every swap, so it quotes nothing.
     #[serde(default)]
     paused: bool,
-    /// The dex's revenue cut in percent of the fee, from `dexVariables2`. It lowers what a swap
-    /// pays back at Liquidity; zero (unknown) makes the debt guard assume the largest payback.
-    revenue_cut_percent: U256,
-    /// Liquidity totals of token0 and token1, read from Liquidity storage when decoding.
-    liquidity_token0: Option<LiquidityTokenData>,
-    liquidity_token1: Option<LiquidityTokenData>,
+    /// What Fluid Liquidity's checks read, decoded from dex and Liquidity storage. `None` for a
+    /// state not decoded from storage, which skips those checks.
+    liquidity: Option<LiquidityState>,
+}
+
+/// The dex and Liquidity storage that Liquidity's operate checks read.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(super) struct LiquidityState {
+    /// The dex's revenue cut in percent of the fee, from `dexVariables2` bits 19-25. It lowers
+    /// what a swap deposits and pays back at Liquidity.
+    pub(super) revenue_cut_percent: U256,
+    /// The center price the dex last stored in `dexVariables` bits 81-120 (1e27 precision).
+    /// Liquidity's protocol checks value token0 debt at it, and a swap only rewrites it after
+    /// both operates, so it can differ from the center price the swap itself prices with.
+    pub(super) stored_center_price: U256,
+    /// Liquidity's totals and config of token0 and token1, in the state's token order.
+    pub(super) tokens: [LiquidityTokenData; 2],
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -161,10 +170,10 @@ enum SwapError {
     #[error("InvalidAmountIn: Amount too low")]
     InvalidAmountIn,
     #[error(
-        "Liquidity protocol checks reject the dex's debt after the swap: token0 debt \
+        "Liquidity protocol checks reject the dex's debt after the swap ({cause}): token0 debt \
          {token0_debt}, token1 debt {token1_debt} (12 decimals)"
     )]
-    DebtRatioGuard { token0_debt: U256, token1_debt: U256 },
+    DebtRatioGuard { cause: DebtGuardCause, token0_debt: U256, token1_debt: U256 },
     #[error(
         "Liquidity max utilization reached: the swap leaves the output token at {utilization} \
          bps of utilization, above its max of {max_utilization}"
@@ -192,20 +201,41 @@ impl From<SwapError> for SimulationError {
     }
 }
 
+/// Which of Liquidity's protocol checks rejects the dex's debts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DebtGuardCause {
+    /// The dex has token0 debt but no token1 debt.
+    NoToken1Debt,
+    /// Token1 debt is below 1/1000 of token0 debt valued at the stored center price.
+    BelowDebtRatio,
+    /// Token1 debt squared is below the minimum-debt factor times the valued token0 debt.
+    BelowMinimumDebt,
+}
+
+impl std::fmt::Display for DebtGuardCause {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NoToken1Debt => "no token1 debt",
+            Self::BelowDebtRatio => "token1 debt below 1/1000 of token0 debt",
+            Self::BelowMinimumDebt => "token1 debt below the sqrt(3e6 * token0 debt) floor",
+        })
+    }
+}
+
 /// What a swap's Liquidity-layer checks need beyond the swap maths: the fee-inclusive input the
-/// dex routes, the output token's Liquidity totals, and which checks the chain runs.
+/// dex routes, both tokens' Liquidity totals, and which checks the chain runs.
 #[derive(Debug, Clone)]
 struct LiquidityChecks {
     /// The swap input before the fee, in 12-decimal units.
     gross_amount_in: U256,
     fee: U256,
-    revenue_cut_percent: U256,
     in_decimals: i64,
     /// Whether Liquidity on this chain runs the protocol checks (the debt-ratio guard).
     protocol_checks: bool,
-    /// The output token's Liquidity totals; `None` for a state not decoded from Liquidity
-    /// storage, which skips the max-utilization check. Updated by the swap.
-    out_token: Option<LiquidityTokenData>,
+    revenue_cut_percent: U256,
+    stored_center_price: U256,
+    /// The output token's Liquidity totals, updated by the swap.
+    out_token: LiquidityTokenData,
     /// The time Liquidity accrues interest to, the state's block timestamp.
     timestamp: u64,
 }
@@ -301,9 +331,7 @@ impl FluidV1 {
             pool_reserve0,
             pool_reserve1,
             paused: false,
-            revenue_cut_percent: U256::ZERO,
-            liquidity_token0: None,
-            liquidity_token1: None,
+            liquidity: None,
         }
     }
 
@@ -313,20 +341,9 @@ impl FluidV1 {
         self
     }
 
-    /// Sets the dex's revenue cut, in percent of the fee.
-    pub(super) fn with_revenue_cut(mut self, revenue_cut_percent: U256) -> Self {
-        self.revenue_cut_percent = revenue_cut_percent;
-        self
-    }
-
-    /// Sets both tokens' Liquidity totals, in the state's token order.
-    pub(super) fn with_liquidity_tokens(
-        mut self,
-        token0: LiquidityTokenData,
-        token1: LiquidityTokenData,
-    ) -> Self {
-        self.liquidity_token0 = Some(token0);
-        self.liquidity_token1 = Some(token1);
+    /// Sets what Liquidity's operate checks read.
+    pub(super) fn with_liquidity(mut self, liquidity: LiquidityState) -> Self {
+        self.liquidity = Some(liquidity);
         self
     }
 
@@ -339,23 +356,26 @@ impl FluidV1 {
     }
 
     /// The Liquidity-layer check input for a swap of `gross_amount_in` (12 decimals, fee
-    /// included).
+    /// included), or `None` for a state without Liquidity storage.
     fn liquidity_checks(
         &self,
         zero2one: bool,
         gross_amount_in: U256,
         in_decimals: u32,
-    ) -> LiquidityChecks {
-        let out_token = if zero2one { &self.liquidity_token1 } else { &self.liquidity_token0 };
-        LiquidityChecks {
+    ) -> Option<LiquidityChecks> {
+        let liquidity = self.liquidity.as_ref()?;
+        let [token0, token1] = &liquidity.tokens;
+        let out_token = if zero2one { token1 } else { token0 };
+        Some(LiquidityChecks {
             gross_amount_in,
             fee: self.fee,
-            revenue_cut_percent: self.revenue_cut_percent,
             in_decimals: i64::from(in_decimals),
             protocol_checks: liquidity_runs_protocol_checks(self.token0.chain),
+            revenue_cut_percent: liquidity.revenue_cut_percent,
+            stored_center_price: liquidity.stored_center_price,
             out_token: out_token.clone(),
             timestamp: self.sync_time,
-        }
+        })
     }
 
     fn normalize_native_address(address: &Bytes) -> &[u8] {
@@ -574,13 +594,19 @@ impl ProtocolSim for FluidV1 {
             &mut new_limits,
             self.center_price,
             self.sync_time,
-            Some(&mut checks),
+            checks.as_mut(),
         )?;
-        let (liquidity_token0, liquidity_token1) = if zero2one {
-            (self.liquidity_token0.clone(), checks.out_token)
-        } else {
-            (checks.out_token, self.liquidity_token1.clone())
-        };
+        let liquidity = self
+            .liquidity
+            .clone()
+            .zip(checks)
+            .map(|(mut liquidity, checks)| {
+                liquidity.tokens[usize::from(zero2one)] = checks.out_token;
+                // `_updateOracle` stores the swap's center price after both operates, so a later
+                // swap in the same transaction is checked against it.
+                liquidity.stored_center_price = stored_big_number(self.center_price);
+                liquidity
+            });
 
         let reserve = if zero2one { self.pool_reserve1 } else { self.pool_reserve0 };
         if amount_out > reserve {
@@ -603,9 +629,7 @@ impl ProtocolSim for FluidV1 {
                 pool_reserve0: self.pool_reserve0,
                 pool_reserve1: self.pool_reserve1,
                 paused: self.paused,
-                revenue_cut_percent: self.revenue_cut_percent,
-                liquidity_token0,
-                liquidity_token1,
+                liquidity,
             }),
         );
         Ok(result)
@@ -671,7 +695,8 @@ impl ProtocolSim for FluidV1 {
                 &mut limits_clone,
                 self.center_price,
                 self.sync_time,
-                Some(&mut self.liquidity_checks(zero2one, amount, in_decimals)),
+                self.liquidity_checks(zero2one, amount, in_decimals)
+                    .as_mut(),
             )
         });
         Ok((
@@ -711,20 +736,23 @@ impl ProtocolSim for FluidV1 {
             .updated_attributes
             .get(vm::POOL_RESERVES_ADJUSTED_ATTRIBUTE)
         {
+            // A pending block's attribute carries only the resolver output. The Liquidity checks
+            // keep the last confirmed `liquidity`: the token totals, the revenue cut and the
+            // stored center price. So on this path the max-utilization check misses the pending
+            // block's own Liquidity operates, and the debt check values token0 debt at the price
+            // stored before the pending block. The attribute's `centerPrice` is the resolver's
+            // computed price, not the stored one, so it cannot refresh it.
             Some(reserves) => {
                 let sync_time = decode_block_timestamp(&delta.updated_attributes)?;
                 vm::decode_reserves(reserves, sync_time)?
             }
             None => {
                 let engine = create_engine(SHARED_TYCHO_DB.clone(), false)?;
-                self.revenue_cut_percent = vm::read_revenue_cut(&self.pool_address, &engine)?;
-                let [key0, key1] = self.liquidity_token_keys();
-                let (token0, token1) = (
-                    vm::read_liquidity_token(key0, &engine)?,
-                    vm::read_liquidity_token(key1, &engine)?,
-                );
-                self.liquidity_token0 = Some(token0);
-                self.liquidity_token1 = Some(token1);
+                self.liquidity = Some(vm::read_liquidity_state(
+                    &self.pool_address,
+                    self.liquidity_token_keys(),
+                    &engine,
+                )?);
                 vm::fetch_pool_state(&self.pool_address, RESERVES_RESOLVER, &engine)?
             }
         };
@@ -1043,19 +1071,17 @@ fn swap_in_adjusted(
             debt_out: debt_i_reserve_out,
         };
         let legs = dex_swap_legs(checks.gross_amount_in, checks.fee, &sub_pools)?;
+        let operates = operate_amounts(&legs, checks, out_decimals)?;
         if checks.protocol_checks {
             debts_after_swap = Some(verify_debt_guard(
                 swap0_to_1,
                 checks,
-                &legs,
+                &operates,
                 out_decimals,
                 debt_reserves,
-                center_price,
             )?);
         }
-        if let Some(out_token) = checks.out_token.as_mut() {
-            verify_max_utilization(out_token, &legs, out_decimals, checks.timestamp)?;
-        }
+        verify_max_utilization(&mut checks.out_token, &operates, checks.timestamp)?;
     }
 
     if amount_in_collateral > U256::ZERO {
@@ -1203,63 +1229,78 @@ fn raw_unit_adjusted(decimals: i64) -> U256 {
     }
 }
 
+/// The amounts `DexT1._swapIn` passes to Liquidity's two operates, in raw token units: the input
+/// token's payback after the revenue cut, and the output token's withdraw and borrow, each
+/// floored to whole units as the dex converts them.
+struct OperateAmounts {
+    payback: U256,
+    withdraw: U256,
+    borrow: U256,
+}
+
+fn operate_amounts(
+    legs: &SwapLegs,
+    checks: &LiquidityChecks,
+    out_decimals: i64,
+) -> Result<OperateAmounts, SwapError> {
+    // `s_.revenueCut` of `DexT1._swapIn`: the part of the input, in 1e8, that reaches Liquidity.
+    let kept = checks
+        .revenue_cut_percent
+        .checked_mul(checks.fee)
+        .and_then(|cut| constant::B_I1E8.checked_sub(cut))
+        .ok_or(SwapError::Overflow)?;
+    let reaching_liquidity = |amount: U256| -> Result<U256, SwapError> {
+        let kept_amount = amount
+            .checked_mul(kept)
+            .ok_or(SwapError::Overflow)? /
+            constant::B_I1E8;
+        Ok(from_adjusted_amount(kept_amount, checks.in_decimals))
+    };
+    Ok(OperateAmounts {
+        payback: reaching_liquidity(legs.payback)?,
+        withdraw: from_adjusted_amount(legs.withdraw, out_decimals),
+        borrow: from_adjusted_amount(legs.borrow, out_decimals),
+    })
+}
+
 /// Checks the swap against Liquidity's protocol checks, which run after each of the dex's two
 /// operates (input token first), and returns the dex's debts after the swap.
 ///
 /// The checks only bind on token1 debt falling relative to token0 debt, so a token1 -> token0
 /// swap (paying back token1, borrowing token0) tightens them and a token0 -> token1 swap eases
-/// them. Each leg is converted to raw token units as the dex converts it, and its debt change is
-/// taken at the bound that is worse for the checks: Liquidity rounds a borrow up and a payback
-/// down by at most two raw units of the post-operate debt. For the easing direction the payback
-/// also assumes the largest revenue cut the dex's config can hold.
+/// them. Each leg's debt change is taken at the bound that is worse for the checks: Liquidity
+/// rounds a borrow up and a payback down by at most two raw units of the post-operate debt.
 fn verify_debt_guard(
     swap0_to_1: bool,
     guard: &LiquidityChecks,
-    legs: &SwapLegs,
+    operates: &OperateAmounts,
     out_decimals: i64,
     debt_reserves: &DebtReserves,
-    center_price: U256,
 ) -> Result<(U256, U256), SwapError> {
-    let (payback, borrow) = (legs.payback, legs.borrow);
     let unit_in = raw_unit_adjusted(guard.in_decimals);
     let unit_out = raw_unit_adjusted(out_decimals);
-    // `DexT1._swapIn` keeps the revenue cut out of the payback, then floors to raw token units.
-    let payback_in_raw_units = |revenue_cut_percent: U256| -> Result<U256, SwapError> {
-        let kept = revenue_cut_percent
-            .checked_mul(guard.fee)
-            .and_then(|cut| constant::B_I1E8.checked_sub(cut))
-            .ok_or(SwapError::Overflow)?;
-        let paid = payback
-            .checked_mul(kept)
-            .ok_or(SwapError::Overflow)? /
-            constant::B_I1E8;
-        Ok(paid / unit_in * unit_in)
-    };
-    let borrow_in_raw_units = borrow / unit_out * unit_out;
+    let payback = to_adjusted_amount(operates.payback, guard.in_decimals);
+    let borrow = to_adjusted_amount(operates.borrow, out_decimals);
+    let price = guard.stored_center_price;
     let (token0_debt, token1_debt) = (debt_reserves.token0_debt, debt_reserves.token1_debt);
     if swap0_to_1 {
-        let least_payback = payback_in_raw_units(constant::MAX_REVENUE_CUT_PERCENT)?
-            .saturating_sub(U256::from(2u8) * unit_in);
+        let least_payback = payback.saturating_sub(U256::from(2u8) * unit_in);
         let token0_debt = token0_debt.saturating_sub(least_payback);
-        verify_protocol_checks(token0_debt, token1_debt, center_price)?;
+        verify_protocol_checks(token0_debt, token1_debt, price)?;
         let token1_debt = token1_debt
-            .checked_add(borrow_in_raw_units)
+            .checked_add(borrow)
             .ok_or(SwapError::Overflow)?;
-        verify_protocol_checks(token0_debt, token1_debt, center_price)?;
+        verify_protocol_checks(token0_debt, token1_debt, price)?;
         Ok((token0_debt, token1_debt))
     } else {
-        let most_payback = payback_in_raw_units(guard.revenue_cut_percent)?;
-        let most_borrow = if borrow_in_raw_units.is_zero() {
-            U256::ZERO
-        } else {
-            borrow_in_raw_units + U256::from(2u8) * unit_out
-        };
-        let token1_debt = token1_debt.saturating_sub(most_payback);
-        verify_protocol_checks(token0_debt, token1_debt, center_price)?;
+        let most_borrow =
+            if borrow.is_zero() { U256::ZERO } else { borrow + U256::from(2u8) * unit_out };
+        let token1_debt = token1_debt.saturating_sub(payback);
+        verify_protocol_checks(token0_debt, token1_debt, price)?;
         let token0_debt = token0_debt
             .checked_add(most_borrow)
             .ok_or(SwapError::Overflow)?;
-        verify_protocol_checks(token0_debt, token1_debt, center_price)?;
+        verify_protocol_checks(token0_debt, token1_debt, price)?;
         Ok((token0_debt, token1_debt))
     }
 }
@@ -1289,6 +1330,19 @@ fn bits_at(word: U256, shift: usize, bits: usize) -> U256 {
 fn big_number(packed: U256) -> U256 {
     let exponent = packed & U256::from(0xffu8);
     (packed >> 8usize) << exponent.to::<usize>()
+}
+
+/// `value` after `BigMathMinified.toBigNumber(value, 32, 8, ROUND_DOWN)` and back: the bits
+/// below its top 32 cleared.
+fn stored_big_number(value: U256) -> U256 {
+    let dropped = value.bit_len().saturating_sub(32);
+    (value >> dropped) << dropped
+}
+
+/// The center price a dex stores in `dexVariables` bits 81-120, as `DexT1` reads it: a big
+/// number with a 32-bit coefficient and an 8-bit exponent, in 1e27 precision.
+pub(super) fn decode_stored_center_price(dex_variables: U256) -> U256 {
+    big_number(bits_at(dex_variables, 81, 40))
 }
 
 impl LiquidityTokenData {
@@ -1383,20 +1437,18 @@ fn checked_mul3(a: U256, b: U256, c: U256) -> Result<U256, SwapError> {
 /// sees them.
 fn verify_max_utilization(
     out_token: &mut LiquidityTokenData,
-    legs: &SwapLegs,
-    out_decimals: i64,
+    operates: &OperateAmounts,
     timestamp: u64,
 ) -> Result<(), SwapError> {
     let (supply_price, borrow_price) = out_token.exchange_prices(timestamp)?;
-    let scaled_bound = |adjusted: U256, exchange_price: U256| -> Result<U256, SwapError> {
-        if adjusted.is_zero() {
+    let scaled_bound = |raw: U256, exchange_price: U256| -> Result<U256, SwapError> {
+        if raw.is_zero() {
             return Ok(U256::ZERO);
         }
-        let raw = from_adjusted_amount(adjusted, out_decimals);
         Ok(checked_mul3(raw, constant::B_I1E12, U256::ONE)? + exchange_price)
     };
-    let withdrawn = scaled_bound(legs.withdraw, supply_price)?;
-    let borrowed = scaled_bound(legs.borrow, borrow_price)?;
+    let withdrawn = scaled_bound(operates.withdraw, supply_price)?;
+    let borrowed = scaled_bound(operates.borrow, borrow_price)?;
     if !borrowed.is_zero() {
         let (supply, borrow) = out_token.totals(timestamp)?;
         let supply_after = supply.saturating_sub(withdrawn);
@@ -1419,10 +1471,12 @@ fn verify_max_utilization(
 ///
 /// Decoded from execution traces of implementation 0x0C32A0D62aa2335b203A7604B04Ce9b609508DdC
 /// on four Ethereum pools: no token0 debt passes. Otherwise, with token0 debt valued in token1 at
-/// the center price, the operate reverts with `FluidLiquidityError(13001)` when token1 debt is
-/// zero, below 1/1000 of that value, or when its square is below that value times the
-/// minimum-debt factor. The contract skips the zero-token1-debt revert for a token0 operate
-/// unless an earlier operate in the transaction flagged the dex; this rejects either way.
+/// `center_price`, the dex's stored center price (`dexVariables` bits 81-120, read through
+/// `readFromStorage(0)` before this swap rewrites it), the operate reverts with
+/// `FluidLiquidityError(13001)` when token1 debt is zero, below 1/1000 of that value, or when its
+/// square is below that value times the minimum-debt factor. The contract skips the
+/// zero-token1-debt revert for a token0 operate unless an earlier operate in the transaction
+/// flagged the dex; this rejects either way.
 fn verify_protocol_checks(
     token0_debt: U256,
     token1_debt: U256,
@@ -1431,9 +1485,9 @@ fn verify_protocol_checks(
     if token0_debt.is_zero() {
         return Ok(());
     }
-    let rejected = SwapError::DebtRatioGuard { token0_debt, token1_debt };
+    let rejected = |cause| SwapError::DebtRatioGuard { cause, token0_debt, token1_debt };
     if token1_debt.is_zero() {
-        return Err(rejected);
+        return Err(rejected(DebtGuardCause::NoToken1Debt));
     }
     let (token0_debt_in_token1, min_debt_factor) = if center_price.is_zero() {
         (token0_debt, constant::PROTOCOL_CHECKS_MIN_DEBT_FACTOR)
@@ -1462,8 +1516,11 @@ fn verify_protocol_checks(
         token0_debt_in_token1
             .checked_mul(min_debt_factor)
             .ok_or(SwapError::Overflow)?;
-    if below_ratio || below_floor {
-        return Err(rejected);
+    if below_ratio {
+        return Err(rejected(DebtGuardCause::BelowDebtRatio));
+    }
+    if below_floor {
+        return Err(rejected(DebtGuardCause::BelowMinimumDebt));
     }
     Ok(())
 }
@@ -3936,22 +3993,63 @@ mod debt_guard_test {
 
     use super::*;
 
-    /// `getPoolReservesAdjusted` of the Ethereum WBTC/cbBTC dex
-    /// 0x3c0441b42195f4ad6aa9a0978e06096ea616cda7 at block 26598588, when its cbBTC debt sat at
-    /// 1/1000 of its WBTC debt.
-    const RESOLVER_AT_26598588: &str = include_str!("testdata/wbtc_cbbtc_resolver_26598588.hex");
-    const TIMESTAMP_26598588: u64 = 1_796_891_147;
-    /// The same dex at block 26599787, after WBTC flowed back in.
-    const RESOLVER_AT_26599787: &str = include_str!("testdata/wbtc_cbbtc_resolver_26599787.hex");
-    const TIMESTAMP_26599787: u64 = 1_796_905_583;
+    /// The Ethereum WBTC/cbBTC dex 0x3c0441b42195f4ad6aa9a0978e06096ea616cda7 at one block: its
+    /// `getPoolReservesAdjusted` output, its `dexVariables`, and WBTC's and cbBTC's Liquidity
+    /// `_exchangePricesAndConfig` and `_totalAmounts` (`cast storage`; `_configs2` is unset).
+    struct Block {
+        resolver: &'static str,
+        timestamp: u64,
+        dex_variables: &'static str,
+        wbtc: [&'static str; 2],
+        cbbtc: [&'static str; 2],
+    }
+
+    /// When the dex's cbBTC debt sat at 1/1000 of its WBTC debt.
+    const AT_26598588: Block = Block {
+        resolver: include_str!("testdata/wbtc_cbbtc_resolver_26598588.hex"),
+        timestamp: 1_796_891_147,
+        dex_variables: "0x000000000000000000070000f0d634c2c79cf84cba759dcbbd7c759dcbbd6474",
+        wbtc: [
+            "0x00000000000000077bf3ccd9d80000075ba54a3461ac69858c0086aac3e8006e",
+            "0x0000000000000000000005818d56e600000000000000000000000833faf18000",
+        ],
+        cbbtc: [
+            "0x000000000000000773cecc92b00000075a87e9d7f9ac68cafc00806283e80006",
+            "0x00000000000000000000003a2794ac0000000000000000000000062049fdab00",
+        ],
+    };
+    /// After WBTC flowed back in.
+    const AT_26599787: Block = Block {
+        resolver: include_str!("testdata/wbtc_cbbtc_resolver_26599787.hex"),
+        timestamp: 1_796_905_583,
+        dex_variables: "0x000000000000000000070000f0d63533179cf84cba759dc5f89e759dc5e8d474",
+        wbtc: [
+            "0x00000000000000077bf60fe5000000075ba6a69419ac6a542c00868f83e8006d",
+            "0x000000000000000000000577783a3800000000000000000000000845770c0b00",
+        ],
+        cbbtc: [
+            "0x000000000000000773cf0876600000075a87ebebb9ac6a542c00806ec3e80007",
+            "0x000000000000000000000044840bce0000000000000000000000060c9d023c00",
+        ],
+    };
 
     fn token(address: &str, symbol: &str, chain: Chain) -> Token {
         Token::new(&Bytes::from_str(address).unwrap(), symbol, 8, 0, &[Some(0)], chain, 100)
     }
 
-    fn wbtc_cbbtc(resolver_hex: &str, timestamp: u64, chain: Chain) -> (FluidV1, Token, Token) {
-        let bytes = alloy::hex::decode(resolver_hex.trim()).unwrap();
-        let state = vm::decode_reserves(&bytes, timestamp).unwrap();
+    fn liquidity_token([prices, totals]: [&str; 2]) -> LiquidityTokenData {
+        LiquidityTokenData {
+            exchange_prices_and_config: U256::from_str(prices).unwrap(),
+            total_amounts: U256::from_str(totals).unwrap(),
+            configs2: U256::ZERO,
+            swap_borrowed: U256::ZERO,
+            swap_withdrawn: U256::ZERO,
+        }
+    }
+
+    fn wbtc_cbbtc(block: &Block, chain: Chain) -> (FluidV1, Token, Token) {
+        let bytes = alloy::hex::decode(block.resolver.trim()).unwrap();
+        let state = vm::decode_reserves(&bytes, block.timestamp).unwrap();
         let wbtc = token("0x2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599", "WBTC", chain);
         let cbbtc = token("0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf", "cbBTC", chain);
         let pool = FluidV1::new(
@@ -3965,8 +4063,14 @@ mod debt_guard_test {
             state.fee,
             state.sync_time,
         )
-        // dexVariables2 at both blocks holds a 25% revenue cut of the 0.005% fee.
-        .with_revenue_cut(U256::from(25u8));
+        .with_liquidity(LiquidityState {
+            // dexVariables2 at both blocks holds a 25% revenue cut of the 0.005% fee.
+            revenue_cut_percent: U256::from(25u8),
+            stored_center_price: decode_stored_center_price(
+                U256::from_str(block.dex_variables).unwrap(),
+            ),
+            tokens: [liquidity_token(block.wbtc), liquidity_token(block.cbbtc)],
+        });
         (pool, wbtc, cbbtc)
     }
 
@@ -3976,57 +4080,54 @@ mod debt_guard_test {
             .map_err(|err| err.to_string())
     }
 
+    fn assert_debt_guard_rejects(result: Result<u64, String>) {
+        let err = result.unwrap_err();
+        assert!(err.contains("Liquidity protocol checks reject"), "{err}");
+    }
+
     // On chain at 26598588, `swapIn(false, 35_756, ...)` succeeds and 35_757 reverts with
     // FluidLiquidityError(13001).
     #[test]
     fn test_guard_matches_chain_boundary_at_26598588() {
-        let (pool, wbtc, cbbtc) =
-            wbtc_cbbtc(RESOLVER_AT_26598588, TIMESTAMP_26598588, Chain::Ethereum);
+        let (pool, wbtc, cbbtc) = wbtc_cbbtc(&AT_26598588, Chain::Ethereum);
 
         assert!(quote(&pool, 35_756, &cbbtc, &wbtc).is_ok());
         let rejected = pool
             .get_amount_out(BigUint::from(35_757u64), &cbbtc, &wbtc)
             .unwrap_err();
-        assert!(matches!(rejected, SimulationError::InvalidInput(..)), "{rejected:?}");
+        assert!(
+            matches!(&rejected, SimulationError::InvalidInput(msg, _) if msg.contains("1/1000")),
+            "{rejected:?}"
+        );
     }
 
-    #[test]
-    fn test_limits_stop_at_chain_boundary_at_26598588() {
-        let (pool, wbtc, cbbtc) =
-            wbtc_cbbtc(RESOLVER_AT_26598588, TIMESTAMP_26598588, Chain::Ethereum);
+    // The largest cbBTC -> WBTC input on chain is 35_756 at 26598588 and 382_178_968 at 26599787.
+    // At 26599787 the limit falls two sats short: the guard takes Liquidity's rounding at its
+    // worst.
+    #[rstest]
+    #[case::at_26598588(&AT_26598588, 35_756, 35_757)]
+    #[case::at_26599787(&AT_26599787, 382_178_966, 382_178_969)]
+    fn test_limits_stop_at_chain_boundary(
+        #[case] block: &Block,
+        #[case] expected_limit: u64,
+        #[case] chain_rejects: u64,
+    ) {
+        let (pool, wbtc, cbbtc) = wbtc_cbbtc(block, Chain::Ethereum);
 
         let (limit_in, _) = pool
             .get_limits(cbbtc.address.clone(), wbtc.address.clone())
             .unwrap();
-        let limit_in = u64::try_from(limit_in).unwrap();
 
-        assert!((35_700..=35_756).contains(&limit_in), "limit {limit_in}");
-        assert!(quote(&pool, limit_in, &cbbtc, &wbtc).is_ok());
-    }
-
-    // On chain the largest cbBTC -> WBTC input at 26599787 is 382_178_968; the guard may only
-    // fall short of it by its documented revenue-cut and rounding margin.
-    #[test]
-    fn test_limits_stop_at_chain_boundary_at_26599787() {
-        let (pool, wbtc, cbbtc) =
-            wbtc_cbbtc(RESOLVER_AT_26599787, TIMESTAMP_26599787, Chain::Ethereum);
-
-        let (limit_in, _) = pool
-            .get_limits(cbbtc.address.clone(), wbtc.address.clone())
-            .unwrap();
-        let limit_in = u64::try_from(limit_in).unwrap();
-
-        assert!((382_170_000..=382_178_968).contains(&limit_in), "limit {limit_in}");
-        assert!(quote(&pool, limit_in, &cbbtc, &wbtc).is_ok());
-        assert!(quote(&pool, 382_178_969, &cbbtc, &wbtc).is_err());
+        assert_eq!(limit_in, BigUint::from(expected_limit));
+        assert!(quote(&pool, expected_limit, &cbbtc, &wbtc).is_ok());
+        assert_debt_guard_rejects(quote(&pool, chain_rejects, &cbbtc, &wbtc));
     }
 
     // Selling WBTC pays back the majority debt, so the guard never binds; on chain
     // `swapIn(true, 1e9, ...)` returns 1_000_375_657 at 26598588.
     #[test]
-    fn test_easing_direction_is_unchanged() {
-        let (pool, wbtc, cbbtc) =
-            wbtc_cbbtc(RESOLVER_AT_26598588, TIMESTAMP_26598588, Chain::Ethereum);
+    fn test_wbtc_sell_matches_chain_at_26598588() {
+        let (pool, wbtc, cbbtc) = wbtc_cbbtc(&AT_26598588, Chain::Ethereum);
 
         assert_eq!(quote(&pool, 1_000_000_000, &wbtc, &cbbtc), Ok(1_000_375_657));
     }
@@ -4035,11 +4136,9 @@ mod debt_guard_test {
     #[case::sell_cbbtc(true)]
     #[case::sell_wbtc(false)]
     fn test_guard_leaves_unbound_quotes_unchanged(#[case] sell_cbbtc: bool) {
-        let (guarded, wbtc, cbbtc) =
-            wbtc_cbbtc(RESOLVER_AT_26599787, TIMESTAMP_26599787, Chain::Ethereum);
+        let (guarded, wbtc, cbbtc) = wbtc_cbbtc(&AT_26599787, Chain::Ethereum);
         // BSC's Liquidity runs no protocol checks, so the same state quotes without the guard.
-        let (unguarded, wbtc_bsc, cbbtc_bsc) =
-            wbtc_cbbtc(RESOLVER_AT_26599787, TIMESTAMP_26599787, Chain::Bsc);
+        let (unguarded, wbtc_bsc, cbbtc_bsc) = wbtc_cbbtc(&AT_26599787, Chain::Bsc);
         let ((sell, buy), (sell_bsc, buy_bsc)) = if sell_cbbtc {
             ((&cbbtc, &wbtc), (&cbbtc_bsc, &wbtc_bsc))
         } else {
@@ -4057,15 +4156,14 @@ mod debt_guard_test {
 
     #[test]
     fn test_guard_only_on_chains_running_protocol_checks() {
-        let (pool, wbtc, cbbtc) = wbtc_cbbtc(RESOLVER_AT_26598588, TIMESTAMP_26598588, Chain::Bsc);
+        let (pool, wbtc, cbbtc) = wbtc_cbbtc(&AT_26598588, Chain::Bsc);
 
         assert!(quote(&pool, 1_000_000, &cbbtc, &wbtc).is_ok());
     }
 
     #[test]
     fn test_new_state_carries_debt_totals() {
-        let (pool, wbtc, cbbtc) =
-            wbtc_cbbtc(RESOLVER_AT_26598588, TIMESTAMP_26598588, Chain::Ethereum);
+        let (pool, wbtc, cbbtc) = wbtc_cbbtc(&AT_26598588, Chain::Ethereum);
 
         // Two hops of 20_000 pass alone but together cross the 35_756 boundary.
         let first = pool
@@ -4073,9 +4171,11 @@ mod debt_guard_test {
             .unwrap();
         let second = first
             .new_state
-            .get_amount_out(BigUint::from(20_000u64), &cbbtc, &wbtc);
+            .get_amount_out(BigUint::from(20_000u64), &cbbtc, &wbtc)
+            .map(|result| u64::try_from(result.amount).unwrap())
+            .map_err(|err| err.to_string());
 
-        assert!(second.is_err());
+        assert_debt_guard_rejects(second);
     }
 
     #[rstest]
@@ -4084,37 +4184,47 @@ mod debt_guard_test {
         130_837_282_450_000,
         130_621_430_000,
         "998499999848481969944920064",
-        false
+        Some(DebtGuardCause::BelowDebtRatio)
     )]
     #[case::wbtc_cbbtc_accepted(
         130_837_282_450_000,
         130_668_020_000,
         "998499999848481969944920064",
-        true
+        None
     )]
-    #[case::no_token0_debt(0, 0, "1000000000000000000000000000", true)]
-    #[case::no_token1_debt(1, 0, "1000000000000000000000000000", false)]
+    #[case::no_token0_debt(0, 0, "1000000000000000000000000000", None)]
+    #[case::no_token1_debt(
+        1,
+        0,
+        "1000000000000000000000000000",
+        Some(DebtGuardCause::NoToken1Debt)
+    )]
     // One token of token0 debt: the ratio wants 1e9 of token1 debt, the floor sqrt(3e18).
-    #[case::below_floor(1_000_000_000_000, 1_500_000_000, "1000000000000000000000000000", false)]
-    #[case::above_floor(1_000_000_000_000, 1_800_000_000, "1000000000000000000000000000", true)]
+    #[case::below_floor(
+        1_000_000_000_000,
+        1_500_000_000,
+        "1000000000000000000000000000",
+        Some(DebtGuardCause::BelowMinimumDebt)
+    )]
+    #[case::above_floor(1_000_000_000_000, 1_800_000_000, "1000000000000000000000000000", None)]
     // A center price of 2 doubles the token0 debt in token1 and the floor factor.
     #[case::scaled_below_floor(
         1_000_000_000_000,
         3_400_000_000,
         "2000000000000000000000000000",
-        false
+        Some(DebtGuardCause::BelowMinimumDebt)
     )]
     #[case::scaled_above_floor(
         1_000_000_000_000,
         3_500_000_000,
         "2000000000000000000000000000",
-        true
+        None
     )]
     fn test_verify_protocol_checks(
         #[case] token0_debt: u128,
         #[case] token1_debt: u128,
         #[case] center_price: &str,
-        #[case] accepted: bool,
+        #[case] expected_cause: Option<DebtGuardCause>,
     ) {
         let result = verify_protocol_checks(
             U256::from(token0_debt),
@@ -4122,7 +4232,12 @@ mod debt_guard_test {
             U256::from_str(center_price).unwrap(),
         );
 
-        assert_eq!(result.is_ok(), accepted, "{result:?}");
+        let cause = match result {
+            Ok(()) => None,
+            Err(SwapError::DebtRatioGuard { cause, .. }) => Some(cause),
+            Err(other) => panic!("unexpected error {other:?}"),
+        };
+        assert_eq!(cause, expected_cause);
     }
 }
 
@@ -4149,6 +4264,9 @@ mod max_utilization_test {
         "0x00000000000000091185fbf4b800000894c82cef39ac6a7cac08678643e8021f";
     const USDC_TOTAL_AMOUNTS: &str =
         "0x0000000000000000004f51a4993cd7000000000000000000006cbd38b5e39700";
+    /// The dex's `dexVariables` at 26599895.
+    const GHO_USDC_DEX_VARIABLES: &str =
+        "0x000000000000000000070000f0d6353be79d971e4e759d8b56fe759d8ac9b074";
     // On chain at 26599895 the largest USDC -> GHO input is 1_436_574_896_154: it leaves GHO at
     // exactly 100.00% utilization, and one unit more reverts with FluidLiquidityError(11011).
     const CHAIN_MAX_USDC_IN: u64 = 1_436_574_896_154;
@@ -4163,7 +4281,7 @@ mod max_utilization_test {
         }
     }
 
-    fn gho_usdc(with_liquidity_tokens: bool) -> (FluidV1, Token, Token) {
+    fn gho_usdc(with_liquidity: bool) -> (FluidV1, Token, Token) {
         let bytes = alloy::hex::decode(GHO_USDC_RESOLVER.trim()).unwrap();
         let state = vm::decode_reserves(&bytes, TIMESTAMP_26599895).unwrap();
         let gho = Token::new(
@@ -4194,13 +4312,19 @@ mod max_utilization_test {
             state.center_price,
             state.fee,
             state.sync_time,
-        )
-        .with_revenue_cut(U256::from(25u8));
-        let pool = if with_liquidity_tokens {
-            pool.with_liquidity_tokens(
-                liquidity_token(GHO_EXCHANGE_PRICES, GHO_TOTAL_AMOUNTS),
-                liquidity_token(USDC_EXCHANGE_PRICES, USDC_TOTAL_AMOUNTS),
-            )
+        );
+        let pool = if with_liquidity {
+            pool.with_liquidity(LiquidityState {
+                // dexVariables2 at 26599895 holds a 25% revenue cut of the 0.01% fee.
+                revenue_cut_percent: U256::from(25u8),
+                stored_center_price: decode_stored_center_price(
+                    U256::from_str(GHO_USDC_DEX_VARIABLES).unwrap(),
+                ),
+                tokens: [
+                    liquidity_token(GHO_EXCHANGE_PRICES, GHO_TOTAL_AMOUNTS),
+                    liquidity_token(USDC_EXCHANGE_PRICES, USDC_TOTAL_AMOUNTS),
+                ],
+            })
         } else {
             pool
         };
@@ -4211,6 +4335,11 @@ mod max_utilization_test {
         pool.get_amount_out(BigUint::from(amount), sell, buy)
             .map(|result| result.amount)
             .map_err(|err| err.to_string())
+    }
+
+    fn assert_max_utilization_rejects(result: Result<BigUint, String>) {
+        let err = result.unwrap_err();
+        assert!(err.contains("max utilization"), "{err}");
     }
 
     #[test]
@@ -4232,16 +4361,10 @@ mod max_utilization_test {
         let (pool, gho, usdc) = gho_usdc(true);
 
         let (limit_in, _) = pool
-            .get_limits(usdc.address.clone(), gho.address.clone())
+            .get_limits(usdc.address, gho.address)
             .unwrap();
-        let limit_in = u64::try_from(limit_in).unwrap();
 
-        // Within 1 USDC of the chain's maximum, never above it.
-        assert!(
-            (CHAIN_MAX_USDC_IN - 1_000_000..=CHAIN_MAX_USDC_IN).contains(&limit_in),
-            "limit {limit_in}"
-        );
-        assert!(quote(&pool, limit_in, &usdc, &gho).is_ok());
+        assert_eq!(limit_in, BigUint::from(CHAIN_MAX_USDC_IN));
     }
 
     #[test]
@@ -4254,9 +4377,11 @@ mod max_utilization_test {
             .unwrap();
         let second = first
             .new_state
-            .get_amount_out(BigUint::from(half), &usdc, &gho);
+            .get_amount_out(BigUint::from(half), &usdc, &gho)
+            .map(|result| result.amount)
+            .map_err(|err| err.to_string());
 
-        assert!(second.is_err());
+        assert_max_utilization_rejects(second);
     }
 
     // Borrowing USDC (77% utilized) or small GHO borrows never reach the cap, so quotes match a
@@ -4326,5 +4451,134 @@ mod max_utilization_test {
         };
 
         assert_eq!(token.max_utilization(), U256::from(expected));
+    }
+}
+
+#[cfg(test)]
+mod stored_center_price_test {
+    use std::str::FromStr;
+
+    use tycho_common::models::Chain;
+
+    use super::*;
+
+    /// The Ethereum wstETH/ETH dex 0x0B1a513ee24972DAEf112bC777a5610d4325C9e7 at block 26599895.
+    /// Its swaps price with an external center price of 1251553555120478065000000000, while
+    /// `dexVariables` stores the 32-bit big number 1251553554826640948413333504, 2.3e-10 lower.
+    const RESOLVER: &str = include_str!("testdata/wsteth_eth_resolver_26599895.hex");
+    const TIMESTAMP_26599895: u64 = 1_796_906_879;
+    const DEX_VARIABLES: &str =
+        "0x000000000000000000070000f0d635365f02d0b18a7702b6d8c67702b6df0876";
+    /// Liquidity's `_exchangePricesAndConfig`, `_totalAmounts` and `_configs2` of wstETH and of
+    /// ETH (key 0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE) at 26599895.
+    const WSTETH: [&str; 3] = [
+        "0x0200000000000007ca20d69c3800000790fca54ae1ac6a671c01242283e80010",
+        "0x0000000000000000e225bb1c4132ab12000000000000000089a84ad49c786a14",
+        "0x251c",
+    ];
+    const ETH: [&str; 3] = [
+        "0x000000000000000819fc06c8c8000007e67942ae31ac6a671c0127c743e800c7",
+        "0x00000000000000008385d766a53d8c140000000000000000a92f02d40ad32214",
+        "0x0",
+    ];
+    /// The ETH -> wstETH limit with the stored center price. The resolver's center price gives
+    /// 9_145_062_575_767_675_000_000.
+    const ETH_IN_LIMIT: u128 = 9_145_062_575_775_929_000_000;
+
+    fn liquidity_token([prices, totals, configs2]: [&str; 3]) -> LiquidityTokenData {
+        LiquidityTokenData {
+            exchange_prices_and_config: U256::from_str(prices).unwrap(),
+            total_amounts: U256::from_str(totals).unwrap(),
+            configs2: U256::from_str(configs2).unwrap(),
+            swap_borrowed: U256::ZERO,
+            swap_withdrawn: U256::ZERO,
+        }
+    }
+
+    fn wsteth_eth() -> (FluidV1, Token, Token) {
+        let bytes = alloy::hex::decode(RESOLVER.trim()).unwrap();
+        let state = vm::decode_reserves(&bytes, TIMESTAMP_26599895).unwrap();
+        let token = |address: &str, symbol: &str| {
+            Token::new(
+                &Bytes::from_str(address).unwrap(),
+                symbol,
+                18,
+                0,
+                &[Some(0)],
+                Chain::Ethereum,
+                100,
+            )
+        };
+        let wsteth = token("0x7f39C581F595B53c5cb19bD0b3f8dA6c935E2Ca0", "wstETH");
+        let eth = token("0x0000000000000000000000000000000000000000", "ETH");
+        let pool = FluidV1::new(
+            &Bytes::from_str("0x0B1a513ee24972DAEf112bC777a5610d4325C9e7").unwrap(),
+            &eth,
+            &wsteth,
+            state.collateral_reserves,
+            state.debt_reserves,
+            state.dex_limits,
+            state.center_price,
+            state.fee,
+            state.sync_time,
+        )
+        .with_liquidity(LiquidityState {
+            // dexVariables2 at 26599895 holds a 25% revenue cut of the 0.01% fee.
+            revenue_cut_percent: U256::from(25u8),
+            stored_center_price: decode_stored_center_price(U256::from_str(DEX_VARIABLES).unwrap()),
+            tokens: [liquidity_token(WSTETH), liquidity_token(ETH)],
+        });
+        (pool, wsteth, eth)
+    }
+
+    // On chain at 26599895 the largest ETH input is 9_145_062_575_784_158_999_999 wei and one
+    // more reverts with FluidLiquidityError(13001). Writing the stored center price one
+    // coefficient step lower or higher moves that boundary by +16_212_000_000 and
+    // -16_213_000_000 wei, as it moves this limit, so the checks read that stored price. The limit
+    // stays 8_213_000_000 wei below the chain's, on the conservative side.
+    #[test]
+    fn test_debt_guard_values_debt_at_stored_center_price() {
+        let (pool, wsteth, eth) = wsteth_eth();
+        assert_ne!(
+            pool.center_price,
+            pool.liquidity
+                .as_ref()
+                .unwrap()
+                .stored_center_price
+        );
+
+        let (limit_in, _) = pool
+            .get_limits(eth.address.clone(), wsteth.address.clone())
+            .unwrap();
+
+        assert_eq!(limit_in, BigUint::from(ETH_IN_LIMIT));
+        assert!(pool
+            .get_amount_out(BigUint::from(ETH_IN_LIMIT), &eth, &wsteth)
+            .is_ok());
+    }
+
+    #[test]
+    fn test_swap_stores_its_center_price_for_the_next_hop() {
+        let (pool, wsteth, eth) = wsteth_eth();
+
+        let result = pool
+            .get_amount_out(BigUint::from(10u128.pow(18)), &eth, &wsteth)
+            .unwrap();
+        let new_state = result
+            .new_state
+            .as_any()
+            .downcast_ref::<FluidV1>()
+            .unwrap();
+
+        // `toBigNumber(centerPrice, 32, 8, ROUND_DOWN)` of the swap's center price, which is the
+        // value `dexVariables` holds on chain.
+        assert_eq!(
+            new_state
+                .liquidity
+                .as_ref()
+                .unwrap()
+                .stored_center_price,
+            U256::from_str("1251553554826640948413333504").unwrap()
+        );
     }
 }

@@ -308,7 +308,8 @@ the same way:
    `curve::read_pool_readings`) and puts the result in a state-delta attribute
    (`pool_reserves_adjusted`, `pool_state_adjusted`).
 3. `delta_transition` branches on that attribute and rebuilds from it, falling back to the VM read
-   when it is absent.
+   when it is absent. Fluid's attribute carries only the resolver output, so its Liquidity checks
+   keep the last confirmed Liquidity totals, revenue cut and stored center price.
 
 Reading under the pending block's own number and timestamp matters: anything with on-chain time
 math (Fluid's expanding limits, Curve's ramping `A()`) is wrong under the parent block's clock.

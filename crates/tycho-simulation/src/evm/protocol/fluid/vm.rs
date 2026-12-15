@@ -10,8 +10,15 @@ use tycho_common::{
 
 use crate::evm::{
     engine_db::engine_db_interface::EngineDatabaseInterface,
-    protocol::fluid::{v1::LiquidityTokenData, FluidV1},
+    protocol::{
+        fluid::{
+            v1::{decode_stored_center_price, LiquidityState, LiquidityTokenData},
+            FluidV1,
+        },
+        vm::utils::get_storage_slot_index_at_key,
+    },
     simulation::{BlockEnvOverrides, SimulationEngine, SimulationParameters},
+    ContractCompiler,
 };
 
 sol! {
@@ -105,7 +112,6 @@ where
     <D as EngineDatabaseInterface>::Error: Debug,
 {
     let state = fetch_pool_state(pool, resolver_address, vm)?;
-    let revenue_cut = read_revenue_cut(pool, vm)?;
     let state = FluidV1::new(
         pool,
         token0,
@@ -116,11 +122,9 @@ where
         state.center_price,
         state.fee,
         state.sync_time,
-    )
-    .with_revenue_cut(revenue_cut);
-    let [key0, key1] = state.liquidity_token_keys();
-    let (token0, token1) = (read_liquidity_token(key0, vm)?, read_liquidity_token(key1, vm)?);
-    Ok(state.with_liquidity_tokens(token0, token1))
+    );
+    let liquidity = read_liquidity_state(pool, state.liquidity_token_keys(), vm)?;
+    Ok(state.with_liquidity(liquidity))
 }
 
 /// Fluid Liquidity, at the same address on every chain Fluid runs on.
@@ -130,74 +134,70 @@ const LIQUIDITY: alloy::primitives::Address =
 const EXCHANGE_PRICES_AND_CONFIG_SLOT: u8 = 5;
 const TOTAL_AMOUNTS_SLOT: u8 = 7;
 const CONFIGS2_SLOT: u8 = 11;
-
-/// Reads a token's Liquidity totals and config from Liquidity storage, which Tycho indexes in
-/// full as a tracked contract.
-pub(super) fn read_liquidity_token<D: EngineDatabaseInterface + Clone + Debug>(
-    token: &[u8],
-    engine: &SimulationEngine<D>,
-) -> Result<LiquidityTokenData, SimulationError>
-where
-    <D as DatabaseRef>::Error: Debug,
-    <D as EngineDatabaseInterface>::Error: Debug,
-{
-    let token = alloy::primitives::Address::try_from(token).map_err(|e| {
-        SimulationError::FatalError(format!(
-            "Fluid token 0x{} is not an address: {e}",
-            hex::encode(token)
-        ))
-    })?;
-    let read = |mapping_slot: u8| -> Result<U256, SimulationError> {
-        let mut key = [0u8; 64];
-        key[12..32].copy_from_slice(token.as_slice());
-        key[63] = mapping_slot;
-        let slot = U256::from_be_bytes(alloy::primitives::keccak256(key).0);
-        engine
-            .state
-            .storage_ref(LIQUIDITY, slot)
-            .map_err(|e| {
-                SimulationError::FatalError(format!(
-                    "Failed to read Liquidity slot {mapping_slot} of token {token}: {e:?}"
-                ))
-            })
-    };
-    Ok(LiquidityTokenData {
-        exchange_prices_and_config: read(EXCHANGE_PRICES_AND_CONFIG_SLOT)?,
-        total_amounts: read(TOTAL_AMOUNTS_SLOT)?,
-        configs2: read(CONFIGS2_SLOT)?,
-        swap_borrowed: U256::ZERO,
-        swap_withdrawn: U256::ZERO,
-    })
-}
-
-/// Storage slot of the dex's `dexVariables2`.
+/// Storage slots of the dex's `dexVariables` and `dexVariables2`.
+const DEX_VARIABLES_SLOT: U256 = U256::ZERO;
 const DEX_VARIABLES2_SLOT: U256 = U256::from_limbs([1, 0, 0, 0]);
 /// Bit offset and mask of the revenue cut (percent of the fee) in `dexVariables2`.
 const REVENUE_CUT_SHIFT: usize = 19;
 const REVENUE_CUT_MASK: U256 = U256::from_limbs([0x7f, 0, 0, 0]);
 
-/// Reads the dex's revenue cut, in percent of the fee, from its `dexVariables2` slot. The
-/// resolver reads that slot, so it is in the traced state the engine holds.
-pub(super) fn read_revenue_cut<D: EngineDatabaseInterface + Clone + Debug>(
+/// Reads what Liquidity's operate checks need for `pool` and its tokens (Liquidity's keys, in
+/// the state's token order): the dex's revenue cut and stored center price from its own storage,
+/// and each token's totals and config from Liquidity's. Tycho indexes Liquidity in full, and the
+/// resolver reads both dex slots, so all of it is in the engine's database.
+pub(super) fn read_liquidity_state<D: EngineDatabaseInterface + Clone + Debug>(
     pool: &Address,
+    token_keys: [&[u8]; 2],
     engine: &SimulationEngine<D>,
-) -> Result<U256, SimulationError>
+) -> Result<LiquidityState, SimulationError>
 where
     <D as DatabaseRef>::Error: Debug,
     <D as EngineDatabaseInterface>::Error: Debug,
 {
-    let address = alloy::primitives::Address::try_from(pool.as_ref()).map_err(|e| {
-        SimulationError::FatalError(format!("Fluid pool id 0x{pool:x} is not an address: {e}"))
-    })?;
-    let dex_variables2 = engine
-        .state
-        .storage_ref(address, DEX_VARIABLES2_SLOT)
-        .map_err(|e| {
-            SimulationError::FatalError(format!(
-                "Failed to read dexVariables2 of Fluid pool 0x{pool:x}: {e:?}"
-            ))
-        })?;
-    Ok((dex_variables2 >> REVENUE_CUT_SHIFT) & REVENUE_CUT_MASK)
+    let dex = parse_address(pool, "pool id")?;
+    let read = |account: alloy::primitives::Address, slot: U256| {
+        engine
+            .state
+            .storage_ref(account, slot)
+            .map_err(|e| {
+                SimulationError::FatalError(format!(
+                    "Failed to read slot {slot:#x} of {account} for Fluid pool 0x{pool:x}: {e:?}"
+                ))
+            })
+    };
+    let read_token = |key: &[u8]| -> Result<LiquidityTokenData, SimulationError> {
+        let token = parse_address(key, "token")?;
+        let read_mapping = |mapping_slot: u8| {
+            let slot = get_storage_slot_index_at_key(
+                token,
+                U256::from(mapping_slot),
+                ContractCompiler::Solidity,
+            );
+            read(LIQUIDITY, slot)
+        };
+        Ok(LiquidityTokenData {
+            exchange_prices_and_config: read_mapping(EXCHANGE_PRICES_AND_CONFIG_SLOT)?,
+            total_amounts: read_mapping(TOTAL_AMOUNTS_SLOT)?,
+            configs2: read_mapping(CONFIGS2_SLOT)?,
+            swap_borrowed: U256::ZERO,
+            swap_withdrawn: U256::ZERO,
+        })
+    };
+    let dex_variables2 = read(dex, DEX_VARIABLES2_SLOT)?;
+    Ok(LiquidityState {
+        revenue_cut_percent: (dex_variables2 >> REVENUE_CUT_SHIFT) & REVENUE_CUT_MASK,
+        stored_center_price: decode_stored_center_price(read(dex, DEX_VARIABLES_SLOT)?),
+        tokens: [read_token(token_keys[0])?, read_token(token_keys[1])?],
+    })
+}
+
+fn parse_address(bytes: &[u8], what: &str) -> Result<alloy::primitives::Address, SimulationError> {
+    alloy::primitives::Address::try_from(bytes).map_err(|e| {
+        SimulationError::FatalError(format!(
+            "Fluid {what} 0x{} is not an address: {e}",
+            hex::encode(bytes)
+        ))
+    })
 }
 
 /// State the resolver call runs against, overriding what the engine's database holds.
@@ -493,8 +493,7 @@ mod test {
         },
         protocol::fluid::vm::{
             call_resolver, decode_from_vm, decode_reserves, pending_state_attributes,
-            read_liquidity_token, read_revenue_cut, ResolverOverrides, BLOCK_TIMESTAMP_ATTRIBUTE,
-            POOL_RESERVES_ADJUSTED_ATTRIBUTE,
+            ResolverOverrides, BLOCK_TIMESTAMP_ATTRIBUTE, POOL_RESERVES_ADJUSTED_ATTRIBUTE,
         },
         simulation::{BlockEnvOverrides, SimulationEngine},
     };
@@ -576,63 +575,77 @@ mod test {
         SimulationEngine::new(db, false)
     }
 
+    /// Reads chain words of the WBTC/cbBTC dex 0x3c0441b42195f4ad6aa9a0978e06096ea616cda7 at
+    /// block 26598588 (`cast storage`), stored at the mapping keys `cast index address <token>
+    /// 5|7|11` gives.
     #[test]
-    fn test_read_revenue_cut() {
-        let pool =
-            alloy::primitives::Address::from_str("0x3c0441b42195f4ad6aa9a0978e06096ea616cda7")
-                .unwrap();
-        // dexVariables2 of the WBTC/cbBTC dex at block 26598588: 25% revenue cut, 50 fee, both
-        // smart pools enabled, among other packed fields.
-        let dex_variables2 = U256::from(25u64) << 19 | U256::from(50u64) << 2 | U256::from(3u64);
+    fn test_read_liquidity_state() {
+        let word = |hex: &str| U256::from_str(hex).unwrap();
+        let pool = alloy::primitives::address!("3c0441b42195f4ad6aa9a0978e06096ea616cda7");
+        let wbtc = alloy::primitives::address!("2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599");
+        let cbbtc = alloy::primitives::address!("cbB7C0000aB88B473b1f5aFd9ef808440eed33Bf");
+        let wbtc_prices = "0x00000000000000077bf3ccd9d80000075ba54a3461ac69858c0086aac3e8006e";
+        let wbtc_totals = "0x0000000000000000000005818d56e600000000000000000000000833faf18000";
+        let cbbtc_prices = "0x000000000000000773cecc92b00000075a87e9d7f9ac68cafc00806283e80006";
+        let cbbtc_totals = "0x00000000000000000000003a2794ac0000000000000000000000062049fdab00";
+        // `_configs2` is unset for both tokens at that block; a marker checks WBTC's key.
+        let wbtc_configs2 = "0x2328";
         let db = PreCachedDB::new().unwrap();
         db.init_account(
             pool,
             AccountInfo::default(),
-            Some(HashMap::from([(U256::from(1u64), dex_variables2 | U256::ONE << 200)])),
-            true,
-        )
-        .expect("failed to init pool account");
-        let engine = SimulationEngine::new(db, false);
-
-        let revenue_cut = read_revenue_cut(&Bytes::from(pool.as_slice()), &engine).unwrap();
-
-        assert_eq!(revenue_cut, U256::from(25u64));
-    }
-
-    #[test]
-    fn test_read_liquidity_token() {
-        // Storage keys of GHO in Liquidity's `_exchangePricesAndConfig`, `_totalAmounts` and
-        // `_configs2` mappings, as `cast index address <GHO> 5|7|11` gives them.
-        let slot = |hex: &str| U256::from_str(hex).unwrap();
-        let db = PreCachedDB::new().unwrap();
-        db.init_account(
-            super::LIQUIDITY,
-            AccountInfo::default(),
             Some(HashMap::from([
                 (
-                    slot("0x0ddd0a1faca9fe65b00c7ddd2626a1f25bf1f1e7f2f7a3e465a43e3fc77db927"),
-                    U256::from(5u64),
+                    U256::ZERO,
+                    word("0x000000000000000000070000f0d634c2c79cf84cba759dcbbd7c759dcbbd6474"),
                 ),
                 (
-                    slot("0x682167f03d2f86443da5d0f51d2ca8859c50078b4cd1c8ebc64109e9b18631e6"),
-                    U256::from(7u64),
-                ),
-                (
-                    slot("0x5bb9b84b5caf9271a1302e49e27116ee4b5d41e15dd30db87331e443df91938e"),
-                    U256::from(11u64),
+                    U256::ONE,
+                    word("0x00edbb6ce76d46ce96a46000000000000000ffffff00000003e8003e80c800cb"),
                 ),
             ])),
             true,
         )
+        .expect("failed to init pool account");
+        let liquidity_slots = [
+            ("0x2f97bae778107453c9fa4e71a644cd0a05ed4723a03b3b8af2d1b088c870a29b", wbtc_prices),
+            ("0x3f9b8dcb97128ce409f77600de29c63fea2c77a8987811b1205b1130b823c51f", wbtc_totals),
+            ("0x41e46d0d786119b6332a6c3930e0a75af8e85d5f44b9dd87b484c015aefc2df5", wbtc_configs2),
+            ("0x65712334a6cd5c4420e4fbfbf777a12bad4b6cb599c88eddb329888a71aba446", cbbtc_prices),
+            ("0xb53c69e074591432553dc13a2ab9109fdfcaa2f89f04c66644fce0fd7bfeae8a", cbbtc_totals),
+        ];
+        db.init_account(
+            super::LIQUIDITY,
+            AccountInfo::default(),
+            Some(
+                liquidity_slots
+                    .iter()
+                    .map(|(slot, value)| (word(slot), word(value)))
+                    .collect(),
+            ),
+            true,
+        )
         .expect("failed to init Liquidity account");
         let engine = SimulationEngine::new(db, false);
-        let gho = alloy::primitives::address!("40D16FC0246aD3160Ccc09B8D0D3A2cD28aE6C2f");
 
-        let token = read_liquidity_token(gho.as_slice(), &engine).unwrap();
+        let state = super::read_liquidity_state(
+            &Bytes::from(pool.as_slice()),
+            [wbtc.as_slice(), cbbtc.as_slice()],
+            &engine,
+        )
+        .unwrap();
 
-        assert_eq!(token.exchange_prices_and_config, U256::from(5u64));
-        assert_eq!(token.total_amounts, U256::from(7u64));
-        assert_eq!(token.configs2, U256::from(11u64));
+        // A 25% revenue cut, per DexT1's `dexVariables2` layout.
+        assert_eq!(state.revenue_cut_percent, U256::from(25u8));
+        // The resolver's `centerPrice` at that block, which no shift had moved off the stored one.
+        assert_eq!(state.stored_center_price, word("998499999848481969944920064"));
+        let [wbtc_state, cbbtc_state] = &state.tokens;
+        assert_eq!(wbtc_state.exchange_prices_and_config, word(wbtc_prices));
+        assert_eq!(wbtc_state.total_amounts, word(wbtc_totals));
+        assert_eq!(wbtc_state.configs2, word(wbtc_configs2));
+        assert_eq!(cbbtc_state.exchange_prices_and_config, word(cbbtc_prices));
+        assert_eq!(cbbtc_state.total_amounts, word(cbbtc_totals));
+        assert_eq!(cbbtc_state.configs2, U256::ZERO);
     }
 
     /// Returns the value pushed by `opcode` from the resolver execution environment.
