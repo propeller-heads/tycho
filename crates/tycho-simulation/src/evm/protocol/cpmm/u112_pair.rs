@@ -589,6 +589,44 @@ mod tests {
         );
     }
 
+    #[rstest]
+    // Starting from a reserve of 2^111, reaching 2^-60 would take the input reserve past
+    // `U112::MAX`. The input is capped at a = 2^111 - 1, which buys
+    // floor(a * 9970 * 10^18 / (2^111 * 10000 + a * 9970)).
+    #[case::reserve_below_max(
+        U112::from(1u8) << 111,
+        Some(("2596148429267413814265248164610047", "499248873309964947"))
+    )]
+    #[case::reserve_at_max(U112::MAX, None)]
+    fn test_query_supply_to_price_past_uint112(
+        #[case] reserve0: U112,
+        #[case] expected: Option<(&str, &str)>,
+    ) {
+        let state = UniswapV2State::new(reserve0, U112::from(10u64.pow(18)));
+        let target_den = U256::from(1u64) << 60usize;
+        let expected = expected.map(|(amount_in, amount_out)| {
+            (
+                *U256::from_str(amount_in)
+                    .unwrap()
+                    .as_limbs(),
+                *U256::from_str(amount_out)
+                    .unwrap()
+                    .as_limbs(),
+            )
+        });
+
+        let supply = query_supply_to_price(
+            &state,
+            &token_0(),
+            &token_1(),
+            *U256::from(1u64).as_limbs(),
+            *target_den.as_limbs(),
+        )
+        .unwrap();
+
+        assert_eq!(supply, expected);
+    }
+
     fn delta(attributes: &[(&str, Bytes)]) -> ProtocolStateDelta {
         ProtocolStateDelta {
             component_id: "State1".to_owned(),

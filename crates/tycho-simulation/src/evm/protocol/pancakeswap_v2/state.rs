@@ -355,6 +355,44 @@ mod tests {
         assert_ulps_eq!(res, exp);
     }
 
+    #[rstest]
+    // Starting from a reserve of 2^111, reaching 2^-60 would take the input reserve past
+    // `U112::MAX`. The input is capped at a = 2^111 - 1, which buys
+    // floor(a * 9975 * 10^18 / (2^111 * 10000 + a * 9975)).
+    #[case::reserve_below_max(
+        U256::from(1u8) << 111,
+        Some(("2596148429267413814265248164610047", "499374217772215269"))
+    )]
+    #[case::reserve_past_uint112(U256::from(1u8) << 112, None)]
+    fn test_query_supply_to_price_past_uint112(
+        #[case] reserve0: U256,
+        #[case] expected: Option<(&str, &str)>,
+    ) {
+        let state = PancakeswapV2State::new(reserve0, U256::from(10u64.pow(18)));
+        let target_den = U256::from(1u64) << 60usize;
+        let expected = expected.map(|(amount_in, amount_out)| {
+            (
+                *U256::from_str(amount_in)
+                    .unwrap()
+                    .as_limbs(),
+                *U256::from_str(amount_out)
+                    .unwrap()
+                    .as_limbs(),
+            )
+        });
+
+        let supply = state
+            .query_supply_to_price(
+                &token_0(),
+                &token_1(),
+                *U256::from(1u64).as_limbs(),
+                *target_den.as_limbs(),
+            )
+            .unwrap();
+
+        assert_eq!(supply, expected);
+    }
+
     #[test]
     fn test_fee() {
         let state = PancakeswapV2State::new(
