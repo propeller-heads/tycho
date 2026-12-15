@@ -236,6 +236,11 @@ impl ProtocolSim for AerodromeV1State {
                 min_amount_in: _,
                 max_amount_in: _,
             } => {
+                // Stable pools trade on `x^3 * y + y^3 * x = k`, so they search for the input
+                // numerically instead of using the constant-product formula below.
+                if self.stable {
+                    return crate::evm::query_pool_swap::query_pool_swap(self, params);
+                }
                 let zero2one = params.token_in().address < params.token_out().address;
                 let (reserve_in, reserve_out) = if zero2one {
                     (self.reserve0, self.reserve1)
