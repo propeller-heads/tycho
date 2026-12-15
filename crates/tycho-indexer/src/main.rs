@@ -49,7 +49,7 @@ use tycho_common::{
     },
     storage::{
         ChainGateway, ComponentPauseGateway, ContractStateGateway, ExtractorCursor,
-        StateSnapshotGateway,
+        StateSnapshotGateway, StorageError,
     },
     traits::{AccountExtractor, StorageSnapshotRequest},
     Bytes,
@@ -624,7 +624,9 @@ struct PauseRefresherHandles {
 /// `extracted_systems`.
 ///
 /// A failed load is a setup error: a registry that started empty would treat every component as
-/// unpaused.
+/// unpaused. The exception is a gateway that does not support the pause read
+/// ([`StorageError::Unsupported`]): the pauses are then off. The registry stays empty and is not
+/// refreshed.
 async fn start_pause_refresher<G>(
     gateway: G,
     chain: Chain,
@@ -633,13 +635,26 @@ async fn start_pause_refresher<G>(
 where
     G: ComponentPauseGateway + Send + Sync + 'static,
 {
-    let registry = PauseRegistry::load(&gateway, &chain, extracted_systems)
-        .await
-        .map_err(|e| ExtractionError::Setup(format!("Failed to load admin pauses: {e}")))?;
+    let (registry, refresh) = match PauseRegistry::load(&gateway, &chain, extracted_systems).await {
+        Ok(registry) => (registry, true),
+        Err(StorageError::Unsupported(reason)) => {
+            warn!(%reason, "The gateway cannot read admin pauses; running with no pauses");
+            (PauseRegistry::default(), false)
+        }
+        Err(e) => {
+            return Err(ExtractionError::Setup(format!("Failed to load admin pauses: {e}")));
+        }
+    };
     let refresher = PauseRefresher::new(gateway, chain, Arc::new(RwLock::new(registry)));
     let pauses = refresher.watch();
     let task = tokio::spawn(async move {
-        refresher.run().await;
+        if refresh {
+            refresher.run().await;
+        } else {
+            // Holds the refresher, and with it the pause watch, as long as the process runs.
+            let _refresher = refresher;
+            std::future::pending::<()>().await;
+        }
         Ok(())
     });
     Ok(PauseRefresherHandles { pauses, task })
