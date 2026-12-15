@@ -9,6 +9,7 @@ mod bebop;
 mod bebop_fallback;
 mod bopamm;
 mod curve;
+mod dodo_amm_v2;
 mod dollarstore;
 mod ekubo;
 mod ekubo_v3;

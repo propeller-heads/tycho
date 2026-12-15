@@ -6,6 +6,7 @@ use tycho_simulation::{
             aerodrome_slipstreams::state::AerodromeSlipstreamsState,
             biconomy::BiconomyState,
             curve::CurveState,
+            dodo_amm_v2::state::DodoAmmV2State,
             dollarstore::state::DollarStoreState,
             ekubo::state::EkuboState,
             ekubo_v3::state::EkuboV3State,
@@ -52,6 +53,12 @@ pub fn register_protocol(
                 decoder_context,
             ),
         "ring_swap_v2" => stream_builder.exchange_with_decoder_context::<RingSwapV2State>(
+            protocol_system,
+            tvl_filter,
+            None,
+            decoder_context,
+        ),
+        "dodo_amm_v2" => stream_builder.exchange_with_decoder_context::<DodoAmmV2State>(
             protocol_system,
             tvl_filter,
             None,

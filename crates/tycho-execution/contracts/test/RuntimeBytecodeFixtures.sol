@@ -86,6 +86,12 @@ abstract contract RuntimeBytecodeFixtures is CommonBase, StdCheats {
         _executor("BalancerV3", "ethereum", "vm:balancer_v3");
         _executor("Biconomy", "base", "biconomy");
         _executor("Curve", "ethereum", "vm:curve");
+        // One per chain: the factory is a constructor immutable.
+        _executor("DodoAmmV2Base", "base", "dodo_amm_v2");
+        _executor("DodoAmmV2Arbitrum", "arbitrum", "dodo_amm_v2");
+        _executor("DodoAmmV2Bsc", "bsc", "dodo_amm_v2");
+        _executor("DodoAmmV2Ethereum", "ethereum", "dodo_amm_v2");
+        _executor("DodoAmmV2Polygon", "polygon", "dodo_amm_v2");
         _executor("DollarStore", "ethereum", "dollarstore");
         _executor("EkuboV3", "ethereum", "ekubo_v3");
         _executor("EkuboV3Robinhood", "robinhood", "ekubo_v3");
@@ -136,14 +142,17 @@ abstract contract RuntimeBytecodeFixtures is CommonBase, StdCheats {
         // Past block 22090400, where the EtherFi redemption manager went live, so constructors
         // that check it for code can run.
         if (chain.eq(ETHEREUM)) return 23_000_000;
-        // No BSC or Robinhood constructor reads chain state yet, and the one Base constructor
-        // that does pins its own block; these only pin the fork. All are past every address the
-        // deployment config names on the chain, with two exceptions. BaiBai's entrypoint on Base
-        // has no code at this block; its fixture pins its own. Kipseli's router on BSC has no code
-        // at this block; its constructor only checks that the address is non-zero.
+        // No Arbitrum, BSC, Polygon or Robinhood constructor reads chain state yet, and the one
+        // Base constructor that does pins its own block; these only pin the fork. All are past
+        // every address the deployment config names on the chain, with three exceptions.
+        // BaiBai's entrypoint on Base has no code at this block; its fixture pins its own.
+        // Kipseli's router and the DODO AMM V2 factory on BSC have no code at this block; their
+        // constructors only check that the address is non-zero.
         if (chain.eq("base")) return 46_500_000;
         if (chain.eq("bsc")) return 46_793_446;
         if (chain.eq("robinhood")) return 80_000_000;
+        if (chain.eq("arbitrum")) return 529_757_651;
+        if (chain.eq("polygon")) return 98_395_274;
         // No Elysium constructor among the fixtures (UniswapV4Executor alone) reads chain state;
         // the block only pins the fork, past the PoolManager the fixture is built with. The
         // executor's Angstrom argument from the elysium section of
@@ -206,9 +215,10 @@ abstract contract RuntimeBytecodeFixtures is CommonBase, StdCheats {
         );
         string memory contractName =
             vm.parseJsonString(_deployments, string.concat(key, ".contract"));
-        // `args` holds addresses and unsigned integers, which are all static types, so packing
-        // each one into a full word is their constructor encoding. A value that does not parse as
-        // uint256 reverts here; one too wide for its parameter reverts in the constructor.
+        // `args` holds addresses, unsigned integers and bytes32 hex words, which are all static
+        // types, so packing each one into a full word is their constructor encoding. A value
+        // that does not parse as uint256 reverts here; one too wide for its parameter reverts in
+        // the constructor.
         bytes memory constructorArgs = abi.encodePacked(
             vm.parseJsonUintArray(_deployments, string.concat(key, ".args"))
         );
