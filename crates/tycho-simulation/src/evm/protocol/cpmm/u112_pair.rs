@@ -156,8 +156,10 @@ impl OrientedPair {
     }
 
     /// The input that moves the pair's price to `target_num / target_den` (output per input), and
-    /// its output. `None` when the target is unreachable: above the current price, past uint112, or
-    /// buying nothing.
+    /// its output. If that input would take the input reserve past `U112::MAX`, it is capped at
+    /// `U112::MAX - reserve_in`, where the price stays above the target. `None` when the target is
+    /// above the current price, the input reserve is already at `U112::MAX`, or the input buys no
+    /// output.
     ///
     /// # Errors
     ///
@@ -178,8 +180,9 @@ impl OrientedPair {
         ) else {
             return Ok(None);
         };
-        // The pair reverts when the new reserve passes uint112, so that target is unreachable.
-        if reserve_in + amount_in > U256::from(U112::MAX) {
+        // The pair reverts if the new input reserve exceeds `U112::MAX`.
+        let amount_in = amount_in.min(U256::from(U112::MAX - self.reserve_in));
+        if amount_in.is_zero() {
             return Ok(None);
         }
         let amount_out = cpmm_get_amount_out(amount_in, reserve_in, reserve_out, fee)?;

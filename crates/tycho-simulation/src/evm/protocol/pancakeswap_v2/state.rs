@@ -1,8 +1,9 @@
 use std::{any::Any, collections::HashMap};
 
-use alloy::primitives::U256;
+use alloy::primitives::{aliases::U112, U256};
 use num_bigint::BigUint;
 use num_traits::Zero;
+use ruint::UintTryFrom;
 use serde::{Deserialize, Serialize};
 use tycho_common::{
     dto::ProtocolStateDelta,
@@ -18,9 +19,12 @@ use tycho_common::{
 };
 
 use crate::evm::protocol::{
-    cpmm::protocol::{
-        cpmm_delta_transition, cpmm_fee, cpmm_get_amount_out, cpmm_get_limits, cpmm_spot_price,
-        cpmm_swap_to_price, cpmm_swap_to_price_u256, ProtocolFee,
+    cpmm::{
+        protocol::{
+            cpmm_delta_transition, cpmm_fee, cpmm_get_amount_out, cpmm_get_limits, cpmm_spot_price,
+            cpmm_swap_to_price, ProtocolFee,
+        },
+        u112_pair::OrientedPair,
     },
     safe_math::{safe_add_u256, safe_sub_u256},
     u256_num::{biguint_to_uint, u256_to_biguint},
@@ -152,21 +156,16 @@ impl ProtocolSim for PancakeswapV2State {
         target_num: U256Limbs,
         target_den: U256Limbs,
     ) -> Result<Option<(U256Limbs, U256Limbs)>, SimulationError> {
-        let zero2one = token_in.address < token_out.address;
-        let (reserve_in, reserve_out) =
-            if zero2one { (self.reserve0, self.reserve1) } else { (self.reserve1, self.reserve0) };
-        let fee = ProtocolFee::new(FEE_NUMERATOR, FEE_PRECISION);
-        let Some(amount_in) = cpmm_swap_to_price_u256(
-            reserve_in,
-            reserve_out,
-            U256::from_limbs(target_num),
-            U256::from_limbs(target_den),
-            fee,
-        ) else {
+        // The pair stores reserves as `uint112` and reverts with `Pancake: OVERFLOW` if either
+        // reserve exceeds `U112::MAX`.
+        let (Ok(reserve0), Ok(reserve1)) =
+            (U112::uint_try_from(self.reserve0), U112::uint_try_from(self.reserve1))
+        else {
             return Ok(None);
         };
-        let amount_out = cpmm_get_amount_out(amount_in, reserve_in, reserve_out, fee)?;
-        Ok(Some((*amount_in.as_limbs(), *amount_out.as_limbs())))
+        let zero2one = token_in.address < token_out.address;
+        let fee = ProtocolFee::new(FEE_NUMERATOR, FEE_PRECISION);
+        OrientedPair::new(reserve0, reserve1, zero2one, fee).supply_to_price(target_num, target_den)
     }
 
     fn clone_box(&self) -> Box<dyn ProtocolSim> {
