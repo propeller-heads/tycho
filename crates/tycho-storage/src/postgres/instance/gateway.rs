@@ -6,6 +6,7 @@ use tycho_common::{models::Chain, storage::StorageError};
 
 use crate::postgres::{
     instance::cache::{component_index::ComponentIndex, token::TokenCache},
+    writer_epoch::ClaimedEpoch,
     ChainEnumCache, FromConnection, ProtocolSystemEnumCache,
 };
 
@@ -27,6 +28,8 @@ pub struct PostgresGatewayNew {
     pub(super) retention_horizon: NaiveDateTime,
     pub(super) token_cache: Option<Arc<TokenCache>>,
     pub(super) component_index: Option<Arc<ComponentIndex>>,
+    /// Writer epoch claimed by this process. Every clone of this gateway shares it.
+    pub(crate) claimed_epoch: ClaimedEpoch,
 }
 
 impl PostgresGatewayNew {
@@ -45,7 +48,19 @@ impl PostgresGatewayNew {
             retention_horizon,
             token_cache: None,
             component_index: None,
+            claimed_epoch: ClaimedEpoch::default(),
         })
+    }
+
+    /// Increments the writer epoch in the database and fences this process's writes on the new
+    /// value. See [`ClaimedEpoch::increment_writer_epoch`].
+    pub(crate) async fn increment_writer_epoch(
+        &self,
+        conn: &mut AsyncPgConnection,
+    ) -> Result<i64, StorageError> {
+        self.claimed_epoch
+            .increment_writer_epoch(conn)
+            .await
     }
 
     #[cfg(test)]
@@ -62,6 +77,7 @@ impl PostgresGatewayNew {
             retention_horizon: NaiveDateTime::default(),
             token_cache: None,
             component_index: None,
+            claimed_epoch: ClaimedEpoch::default(),
         }
     }
 

@@ -400,7 +400,7 @@ impl DBCacheWriteExecutor {
             tracing::Span::current().record("extractor_id", extractor_id);
         }
 
-        let Some(epoch) = self.state_gateway.claimed_epoch.get() else {
+        let Some(epoch) = self.instance_gateway.claimed_epoch.get() else {
             error!("DBTransactionRejected: this process has not claimed the writer epoch");
             #[expect(
                 clippy::let_underscore_must_use,
@@ -829,7 +829,7 @@ impl CachedGateway {
             .get()
             .await
             .map_err(|err| StorageError::Unexpected(err.to_string()))?;
-        self.state_gateway
+        self.instance_gateway
             .increment_writer_epoch(&mut conn)
             .await
     }
