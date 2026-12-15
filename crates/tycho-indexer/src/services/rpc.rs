@@ -2818,7 +2818,7 @@ mod tests {
     /// protocol `ex` from its database, and a request for both.
     fn paused_components_handler(
         registry: Arc<RwLock<PauseRegistry>>,
-    ) -> (RpcHandler<MockGateway, MockEntryPointTracer>, dto::ProtocolComponentsRequestBody) {
+    ) -> (RpcHandler<MockGateway>, dto::ProtocolComponentsRequestBody) {
         let mut gw = MockGateway::new();
         gw.expect_get_protocol_components()
             .returning(|_, _, _, _, _| {
@@ -2840,15 +2840,7 @@ mod tests {
                     .to_vec();
                 Box::pin(async move { Ok(WithTotal { entity: components, total: Some(2) }) })
             });
-        let handler = RpcHandler::new(
-            gw,
-            None,
-            MockEntryPointTracer::new(),
-            PlansConfig::default(),
-            vec![],
-            vec![],
-            registry,
-        );
+        let handler = RpcHandler::new(gw, None, PlansConfig::default(), vec![], vec![], registry);
         let request = dto::ProtocolComponentsRequestBody {
             protocol_system: "ex".to_string(),
             component_ids: Some(vec!["c1".to_string(), "c2".to_string()]),
@@ -3547,15 +3539,8 @@ mod tests {
             .return_once(|_, _| {
                 Box::pin(async { Ok(WithTotal { entity: HashMap::new(), total: None }) })
             });
-        let req_handler = RpcHandler::new(
-            gw,
-            None,
-            MockEntryPointTracer::new(),
-            PlansConfig::default(),
-            vec![],
-            vec![],
-            Arc::default(),
-        );
+        let req_handler =
+            RpcHandler::new(gw, None, PlansConfig::default(), vec![], vec![], Arc::default());
 
         let request = dto::TracedEntryPointRequestBody {
             chain: dto::Chain::Ethereum,
@@ -3581,15 +3566,8 @@ mod tests {
             .return_once(|_, _| {
                 Box::pin(async { Ok(WithTotal { entity: HashMap::new(), total: Some(100) }) })
             });
-        let req_handler = RpcHandler::new(
-            gw,
-            None,
-            MockEntryPointTracer::new(),
-            PlansConfig::default(),
-            vec![],
-            vec![],
-            Arc::default(),
-        );
+        let req_handler =
+            RpcHandler::new(gw, None, PlansConfig::default(), vec![], vec![], Arc::default());
 
         let request = dto::TracedEntryPointRequestBody {
             chain: dto::Chain::Ethereum,
@@ -3621,15 +3599,8 @@ mod tests {
             .return_once(|_, _| {
                 Box::pin(async { Ok(WithTotal { entity: HashMap::new(), total: Some(11) }) })
             });
-        let req_handler = RpcHandler::new(
-            gw,
-            None,
-            MockEntryPointTracer::new(),
-            PlansConfig::default(),
-            vec![],
-            vec![],
-            Arc::default(),
-        );
+        let req_handler =
+            RpcHandler::new(gw, None, PlansConfig::default(), vec![], vec![], Arc::default());
 
         let request = dto::TracedEntryPointRequestBody {
             chain: dto::Chain::Ethereum,
@@ -4663,7 +4634,6 @@ mod health_tests {
 
     use actix_web::{test, App};
     use tokio::{sync::watch, time::Instant};
-    use tycho_common::traits::MockEntryPointTracer;
     use tycho_storage::postgres::cache::CommittedBlock;
 
     use super::*;
@@ -4690,7 +4660,6 @@ mod health_tests {
         let handler = RpcHandler::new(
             MockGateway::new(),
             None,
-            MockEntryPointTracer::new(),
             PlansConfig::default(),
             vec![],
             vec![],
@@ -4700,7 +4669,7 @@ mod health_tests {
         let app = test::init_service(
             App::new()
                 .app_data(web::Data::new(handler))
-                .route("/health", web::get().to(health::<MockGateway, MockEntryPointTracer>)),
+                .route("/health", web::get().to(health::<MockGateway>)),
         )
         .await;
         let req = test::TestRequest::get()
@@ -4773,7 +4742,6 @@ mod health_tests {
         let handler = RpcHandler::new(
             MockGateway::new(),
             pending_deltas,
-            MockEntryPointTracer::new(),
             PlansConfig::default(),
             vec![],
             vec![],
@@ -4784,7 +4752,7 @@ mod health_tests {
         let app = test::init_service(
             App::new()
                 .app_data(web::Data::new(handler))
-                .route("/ready", web::get().to(ready::<MockGateway, MockEntryPointTracer>)),
+                .route("/ready", web::get().to(ready::<MockGateway>)),
         )
         .await;
         let req = test::TestRequest::get()

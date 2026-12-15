@@ -622,12 +622,10 @@ mod test {
         gw.expect_clone()
             .returning(MockGateway::new);
         let pauses = pauses_of(PauseRegistry::default());
-        let rpc = EthereumRpcClient::new("http://127.0.0.1:1").expect("rpc client");
         let port = free_port();
-        let mut builder =
-            ServicesBuilder::new(gw, rpc, "secret".to_owned(), pauses, Chain::Ethereum)
-                .bind("127.0.0.1")
-                .port(port);
+        let mut builder = ServicesBuilder::new(gw, "secret".to_owned(), pauses, Chain::Ethereum)
+            .bind("127.0.0.1")
+            .port(port);
         if admin_on {
             builder = builder.admin_endpoints();
         }
@@ -660,19 +658,13 @@ mod test {
             });
         let mut registry = PauseRegistry::default();
         registry.apply_for_test("ex", PauseEvent::Pause("c1".to_string()));
-        let rpc = EthereumRpcClient::new("http://127.0.0.1:1").expect("rpc client");
         let port = free_port();
-        let (server, _task) = ServicesBuilder::new(
-            gw,
-            rpc,
-            "secret".to_owned(),
-            pauses_of(registry),
-            Chain::Ethereum,
-        )
-        .bind("127.0.0.1")
-        .port(port)
-        .run()
-        .expect("server starts");
+        let (server, _task) =
+            ServicesBuilder::new(gw, "secret".to_owned(), pauses_of(registry), Chain::Ethereum)
+                .bind("127.0.0.1")
+                .port(port)
+                .run()
+                .expect("server starts");
         let body = r#"{"protocol_system":"ex","component_ids":["c1"]}"#;
         let request = format!(
             "POST /v1/protocol_components HTTP/1.1\r\nHost: localhost\r\n\

@@ -44,12 +44,11 @@ mod tests {
 
     use actix_web::{middleware::from_fn, test, App, HttpResponse};
     use tokio::sync::watch;
-    use tycho_common::traits::MockEntryPointTracer;
 
     use super::*;
     use crate::{services::middleware::PlansConfig, testing::MockGateway};
 
-    type Handler = RpcHandler<MockGateway, MockEntryPointTracer>;
+    type Handler = RpcHandler<MockGateway>;
 
     async fn ok() -> HttpResponse {
         HttpResponse::Ok().finish()
@@ -59,7 +58,6 @@ mod tests {
         RpcHandler::new(
             MockGateway::new(),
             None,
-            MockEntryPointTracer::new(),
             PlansConfig::default(),
             vec![],
             vec![],
@@ -70,7 +68,7 @@ mod tests {
 
     async fn connection_type(handler: Option<Handler>) -> ConnectionType {
         let mut app = App::new()
-            .wrap(from_fn(close_connection_on_shutdown::<MockGateway, MockEntryPointTracer, _>))
+            .wrap(from_fn(close_connection_on_shutdown::<MockGateway, _>))
             .route("/", web::get().to(ok));
         if let Some(handler) = handler {
             app = app.app_data(web::Data::new(handler));
