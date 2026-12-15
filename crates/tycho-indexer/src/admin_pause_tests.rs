@@ -10,7 +10,6 @@ use std::{
 
 use actix_web::dev::ServerHandle;
 use serde::{de::DeserializeOwned, Serialize};
-use serde_json::json;
 use tokio::{sync::watch, task::JoinHandle, time::timeout};
 use tycho_common::{
     dto,
@@ -330,7 +329,13 @@ async fn test_serial_db_admin_pause() {
             .await
             .is_empty());
 
-        let pause_request = json!({ "protocol_system": SYSTEM, "component_ids": [COMPONENT] });
+        let pause_request = dto::PauseComponentsRequestBody {
+            protocol_system: SYSTEM.to_owned(),
+            component_ids: vec![COMPONENT.to_owned()],
+            reason: None,
+            actor: None,
+            evidence_url: None,
+        };
         let paused: dto::PauseComponentsRequestResponse = process
             .admin("/v1/admin/pause", &pause_request)
             .await;
@@ -353,7 +358,9 @@ async fn test_serial_db_admin_pause() {
             .wait_for_paused_component_ids(&[COMPONENT])
             .await;
 
+        // Reverting the block that carried the pause neither ends the pause nor sends it again.
         let revert = process.revert_to(1).await;
+        assert!(revert.paused_components.is_empty());
         assert!(revert.unpaused_components.is_empty());
 
         process.stop().await;
@@ -367,8 +374,14 @@ async fn test_serial_db_admin_pause() {
             .unpaused_components
             .is_empty());
 
+        let unpause_request = dto::UnpauseComponentsRequestBody {
+            protocol_system: SYSTEM.to_owned(),
+            component_ids: vec![COMPONENT.to_owned()],
+            actor: None,
+            reason: None,
+        };
         let unpaused: dto::UnpauseComponentsRequestResponse = process
-            .admin("/v1/admin/unpause", &pause_request)
+            .admin("/v1/admin/unpause", &unpause_request)
             .await;
         assert_eq!(
             unpaused,
