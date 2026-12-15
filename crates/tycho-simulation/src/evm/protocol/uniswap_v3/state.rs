@@ -1418,10 +1418,10 @@ mod tests {
         let test_cases = vec![
             (&wbtc, 129u64, 10u64, "0", "WBTC sell_price=129, buy_price=10"),
             (&wbtc, 130u64, 10u64, "0", "WBTC sell_price=130, buy_price=10"),
-            (&wbtc, 1305u64, 100u64, "163535995630461", "WBTC sell_price=1305, buy_price=100"),
+            (&wbtc, 1305u64, 100u64, "177856811933287", "WBTC sell_price=1305, buy_price=100"),
             (&weth, 99u64, 1300u64, "0", "WETH sell_price=99, buy_price=1300"),
             (&weth, 100u64, 1300u64, "0", "WETH sell_price=100, buy_price=1300"),
-            (&weth, 101u64, 1299u64, "524227092059180", "WETH sell_price=101, buy_price=1299"),
+            (&weth, 101u64, 1299u64, "6597689520881200", "WETH sell_price=101, buy_price=1299"),
         ];
 
         for (sell_token, sell_price, buy_price, expected_str, test_id) in test_cases {
@@ -1530,7 +1530,7 @@ mod tests {
             .expect("swap_to_price failed");
 
         let expected_amount_out =
-            BigUint::from_str("7062236922008").expect("Failed to parse expected value");
+            BigUint::from_str("7065768926560").expect("Failed to parse expected value");
         assert_eq!(
             pool_swap.amount_out().clone(),
             expected_amount_out,

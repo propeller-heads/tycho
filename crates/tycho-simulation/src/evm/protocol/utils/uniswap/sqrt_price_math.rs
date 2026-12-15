@@ -599,4 +599,86 @@ mod tests {
             }
         }
     }
+
+    #[rstest]
+    #[case::reduced_fraction(101, 5100)]
+    #[case::one_to_one(1, 1)]
+    fn test_sqrt_price_limit_reduced_fraction(
+        #[case] target_num: u64,
+        #[case] target_den: u64,
+        #[values(true, false)] zero_for_one: bool,
+    ) {
+        let fee = U256::from(3000u64);
+        let scale = U256::from(10u64).pow(U256::from(18u64));
+        let (num, den) = (U256::from(target_num), U256::from(target_den));
+        let scaled =
+            get_sqrt_price_limit_u256(zero_for_one, num * scale, den * scale, fee).unwrap();
+
+        let reduced = get_sqrt_price_limit_u256(zero_for_one, num, den, fee).unwrap();
+
+        assert_eq!(reduced, scaled);
+    }
+
+    #[test]
+    fn test_reachable_sqrt_price_limit_reduced_fraction() {
+        // 101/5100 with a 0.3% fee: sqrt(101 * 1e6 / (5100 * 997000)) * 2^96, rounded down.
+        let limit = get_reachable_sqrt_price_limit_u256(
+            true,
+            Q96,
+            U256::from(101u64),
+            U256::from(5100u64),
+            U256::from(3000u64),
+        )
+        .unwrap();
+
+        assert_eq!(limit, Some(u256("11166256593183210214191171596")));
+    }
+
+    #[test]
+    fn test_sqrt_price_q96_u512_ratio_above_two_pow_64() {
+        // sqrt(2^255) * 2^96 = 2^223.5, rounded down.
+        let expected = u256("19063561108769878656033240617946635072004849200892084525390959717509");
+
+        let sqrt_price = sqrt_price_q96_u512(U512::from(1u64) << 255, U512::from(1u64)).unwrap();
+
+        assert_eq!(sqrt_price, expected);
+    }
+
+    #[test]
+    fn test_reachable_sqrt_price_limit_ratio_above_two_pow_64() {
+        // Selling token 1 for token 0 without a fee gives the sqrt price limit
+        // sqrt(target_den / target_num) * 2^96 = 2^50 * 2^96.
+        let limit = get_reachable_sqrt_price_limit_u256(
+            false,
+            Q96,
+            U256::from(1u64),
+            U256::from(1u64) << 100,
+            U256::ZERO,
+        )
+        .unwrap();
+
+        assert_eq!(limit, Some(U256::from(1u64) << 146));
+    }
+
+    #[test]
+    fn test_sqrt_price_limit_full_width_target() {
+        // The numerator and denominator each use 256 bits, and their ratio is just below 1.
+        let limit =
+            get_sqrt_price_limit_u256(true, U256::MAX - U256::from(1u64), U256::MAX, U256::ZERO)
+                .unwrap();
+
+        assert_eq!(limit, Q96 - U256::from(1u64));
+    }
+
+    #[test]
+    fn test_sqrt_price_limit_fee_above_one_hundred_percent() {
+        let result = get_sqrt_price_limit_u256(
+            true,
+            U256::from(1u64),
+            U256::from(1u64),
+            U256::from(1_000_001u64),
+        );
+
+        assert!(matches!(result, Err(SimulationError::FatalError(_))), "{result:?}");
+    }
 }

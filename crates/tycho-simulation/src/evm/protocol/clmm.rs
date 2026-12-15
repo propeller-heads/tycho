@@ -284,9 +284,14 @@ mod tests {
         #[values(uniswap_v3(), uniswap_v4(LIQUIDITY, 3000), ramses_v3(), velodrome_slipstreams())]
         pool: Pool,
         #[values(true, false)] zero_for_one: bool,
-        // Tick -1054 or 1054, past the end of the known ticks at tick -660 or 660; and a price
-        // far below the pool's whole range.
-        #[values((scale_by_1e18(9), scale_by_1e18(10)), (U256::from(1u64), U256::from(1u64) << 60))]
+        // Tick -1054 or 1054, past the end of the known ticks at tick -660 or 660, as a scaled and
+        // a reduced fraction; and prices far below the pool's whole range, the last one 2^-100.
+        #[values(
+            (scale_by_1e18(9), scale_by_1e18(10)),
+            (U256::from(9u64), U256::from(10u64)),
+            (U256::from(1u64), U256::from(1u64) << 60),
+            (U256::from(1u64), U256::from(1u64) << 100)
+        )]
         target: (U256, U256),
     ) {
         let supply = query_supply_to_price(pool.as_ref(), zero_for_one, target);
@@ -305,9 +310,9 @@ mod tests {
     fn test_query_supply_to_price_within_known_ticks(
         #[values(uniswap_v3(), uniswap_v4(LIQUIDITY, 3000), ramses_v3())] pool: Pool,
         #[values(true, false)] zero_for_one: bool,
+        #[values((scale_by_1e18(97), scale_by_1e18(100)), (U256::from(97u64), U256::from(100u64)))]
+        target: (U256, U256),
     ) {
-        let target = (scale_by_1e18(97), scale_by_1e18(100));
-
         let supply = query_supply_to_price(pool.as_ref(), zero_for_one, target);
 
         let (amount_in, amount_out) = SUPPLY_TO_97_100;
