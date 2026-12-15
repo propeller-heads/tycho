@@ -498,8 +498,9 @@ mod tests {
             test_support::{
                 address, captured_message_text, captured_quote_stream_text, captured_tokens,
                 fermiswap, matching_message_text, message_text, message_then_repeat,
-                recorded_fermiswap, token, token_map, tokens, wall_nanos_now, FakeConnection,
-                FakeTitan, FERMISWAP_ROUTER, KIPSELI, KIPSELI_STREAMED, PAMM, USDC, WBTC, WETH,
+                recorded_elzorro, recorded_fermiswap, token, token_map, tokens, wall_nanos_now,
+                FakeConnection, FakeTitan, FERMISWAP_ROUTER, KIPSELI, KIPSELI_STREAMED, PAMM, USDC,
+                WBTC, WETH,
             },
         },
         *,
@@ -1200,6 +1201,7 @@ mod tests {
         two_socket_timings(prices, overrides)
             .with_known_pamms()
             .add_pamm(recorded_fermiswap())
+            .add_pamm(recorded_elzorro())
             .with_tokens(captured_tokens())
     }
 
@@ -1351,6 +1353,7 @@ mod tests {
         let stream = builder
             .with_known_pamms()
             .add_pamm(recorded_fermiswap())
+            .add_pamm(recorded_elzorro())
             .with_tokens(captured_tokens())
             .read_idle_timeout(Duration::from_secs(5))
             .build();

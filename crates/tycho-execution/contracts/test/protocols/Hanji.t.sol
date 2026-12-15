@@ -3,7 +3,13 @@ pragma solidity ^0.8.26;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {stdError} from "forge-std/StdError.sol";
-import {Constants} from "../Constants.sol";
+import {
+    BASE_USDC,
+    BASE_WETH,
+    BASE_cbBTC,
+    CLIENT_FEE_RECEIVER_PK,
+    Constants
+} from "../Constants.sol";
 import {TestUtils} from "../TestUtils.sol";
 import {TychoRouterTestSetup} from "../TychoRouterTestSetup.sol";
 import {
@@ -14,6 +20,7 @@ import {HanjiExecutor} from "@src/executors/HanjiExecutor.sol";
 import {HanjiOrders, IHanjiOrderbook} from "@src/executors/HanjiOrders.sol";
 import {TransferManager} from "@src/TransferManager.sol";
 import {ETH_ADDRESS} from "../../lib/NativeETH.sol";
+import {HanjiDeployment} from "../deployments/Hanji.sol";
 
 /// @dev The block the simulator's fixture live_64593995.json was recorded at. Tycho's router is
 ///      whitelisted on every Hanji proxy there.
@@ -188,11 +195,11 @@ contract ValueRecordingOrderbook is MockOrderbook {
 
 /// @dev The executor on its own: its data and config checks, and its fill checks driven by mocks.
 contract HanjiExecutorTest is Constants, TestUtils {
-    HanjiExecutor public hanjiExecutor;
+    HanjiExecutor public _hanjiExecutor;
 
     function setUp() public {
         vm.createSelectFork(vm.rpcUrl("base"), HANJI_FORK_BLOCK);
-        hanjiExecutor = new HanjiExecutor();
+        _hanjiExecutor = new HanjiExecutor();
     }
 
     /// @dev A native input is sent by the executor, an ERC20 one is debited by the orderbook, and
@@ -228,7 +235,7 @@ contract HanjiExecutorTest is Constants, TestUtils {
             BASE_USDC,
             TransferManager.TransferType.ProtocolWillDebit
         );
-        assertEq(hanjiExecutor.fundsExpectedAddress(""), address(this));
+        assertEq(_hanjiExecutor.fundsExpectedAddress(""), address(this));
     }
 
     function _assertTransferData(
@@ -243,7 +250,7 @@ contract HanjiExecutorTest is Constants, TestUtils {
             address tokenIn,
             address tokenOut,
             bool outputToRouter
-        ) = hanjiExecutor.getTransferData(
+        ) = _hanjiExecutor.getTransferData(
             abi.encodePacked(orderbook, expectedIn, expectedOut)
         );
         assertEq(uint8(kind), uint8(expectedKind));
@@ -264,13 +271,13 @@ contract HanjiExecutorTest is Constants, TestUtils {
             vm.expectRevert(
                 HanjiExecutor.HanjiExecutor__InvalidDataLength.selector
             );
-            hanjiExecutor.getTransferData(invalid[i]);
+            _hanjiExecutor.getTransferData(invalid[i]);
         }
     }
 
     function testZeroOrderbook() public {
         vm.expectRevert(HanjiExecutor.HanjiExecutor__ZeroOrderbook.selector);
-        hanjiExecutor.getTransferData(
+        _hanjiExecutor.getTransferData(
             abi.encodePacked(address(0), ETH_ADDRESS, BASE_USDC)
         );
     }
@@ -286,7 +293,7 @@ contract HanjiExecutorTest is Constants, TestUtils {
         ];
         for (uint256 i; i < mismatched.length; ++i) {
             vm.expectRevert(HanjiOrders.HanjiOrders__TokenMismatch.selector);
-            hanjiExecutor.getTransferData(mismatched[i]);
+            _hanjiExecutor.getTransferData(mismatched[i]);
         }
     }
 
@@ -301,7 +308,7 @@ contract HanjiExecutorTest is Constants, TestUtils {
         ScriptedOrderbook orderbook =
             new ScriptedOrderbook(BASE_cbBTC, BASE_USDC, scalingX, scalingY);
         vm.expectRevert(HanjiOrders.HanjiOrders__InvalidConfig.selector);
-        hanjiExecutor.getTransferData(
+        _hanjiExecutor.getTransferData(
             abi.encodePacked(address(orderbook), BASE_cbBTC, BASE_USDC)
         );
     }
@@ -309,7 +316,7 @@ contract HanjiExecutorTest is Constants, TestUtils {
     /// @dev An input past uint128 shares is refused before anything is sent.
     function testAmountTooLarge() public {
         vm.expectRevert(HanjiOrders.HanjiOrders__AmountTooLarge.selector);
-        hanjiExecutor.swap(
+        _hanjiExecutor.swap(
             type(uint256).max,
             abi.encodePacked(CBBTC_USDC, BASE_cbBTC, BASE_USDC),
             address(0)
@@ -326,7 +333,7 @@ contract HanjiExecutorTest is Constants, TestUtils {
             abi.encodePacked(address(orderbook), BASE_USDC, BASE_cbBTC);
 
         orderbook.script(10, 501, 0);
-        hanjiExecutor.swap(601, data, BOB);
+        _hanjiExecutor.swap(601, data, BOB);
 
         orderbook.script(10, 450, 50);
         vm.expectRevert(
@@ -334,7 +341,7 @@ contract HanjiExecutorTest is Constants, TestUtils {
                 HanjiOrders.HanjiOrders__PartialBuy.selector, 500, 600
             )
         );
-        hanjiExecutor.swap(600, data, BOB);
+        _hanjiExecutor.swap(600, data, BOB);
     }
 
     /// @dev A sell must fill every share: 9 of 10 is refused, 10 of 10 passes.
@@ -345,7 +352,7 @@ contract HanjiExecutorTest is Constants, TestUtils {
             abi.encodePacked(address(orderbook), BASE_cbBTC, BASE_USDC);
 
         orderbook.script(10, 0, 0);
-        hanjiExecutor.swap(10, data, BOB);
+        _hanjiExecutor.swap(10, data, BOB);
 
         orderbook.script(9, 0, 0);
         vm.expectRevert(
@@ -353,7 +360,7 @@ contract HanjiExecutorTest is Constants, TestUtils {
                 HanjiOrders.HanjiOrders__PartialSell.selector, 9, 10
             )
         );
-        hanjiExecutor.swap(10, data, BOB);
+        _hanjiExecutor.swap(10, data, BOB);
     }
 
     /// @dev A config that lists ETH_ADDRESS as an ERC20 matches the data's pair, but the router
@@ -363,11 +370,11 @@ contract HanjiExecutorTest is Constants, TestUtils {
         ScriptedOrderbook orderbook =
             new ScriptedOrderbook(ETH_ADDRESS, BASE_USDC, 1, 1);
         vm.expectRevert(HanjiOrders.HanjiOrders__InvalidConfig.selector);
-        hanjiExecutor.getTransferData(
+        _hanjiExecutor.getTransferData(
             abi.encodePacked(address(orderbook), ETH_ADDRESS, BASE_USDC)
         );
         vm.expectRevert(HanjiOrders.HanjiOrders__InvalidConfig.selector);
-        hanjiExecutor.swap(
+        _hanjiExecutor.swap(
             1, abi.encodePacked(address(orderbook), BASE_USDC, ETH_ADDRESS), BOB
         );
     }
@@ -379,7 +386,7 @@ contract HanjiExecutorTest is Constants, TestUtils {
         orderbook.script(0, 0, 1);
 
         vm.expectRevert(HanjiOrders.HanjiOrders__NothingFilled.selector);
-        hanjiExecutor.swap(
+        _hanjiExecutor.swap(
             600,
             abi.encodePacked(address(orderbook), BASE_USDC, BASE_cbBTC),
             BOB
@@ -394,7 +401,7 @@ contract HanjiExecutorTest is Constants, TestUtils {
         orderbook.script(10, 600, 1);
 
         vm.expectRevert(stdError.arithmeticError);
-        hanjiExecutor.swap(
+        _hanjiExecutor.swap(
             600,
             abi.encodePacked(address(orderbook), BASE_USDC, BASE_cbBTC),
             BOB
@@ -409,9 +416,9 @@ contract HanjiExecutorTest is Constants, TestUtils {
         bytes memory data =
             abi.encodePacked(address(orderbook), ETH_ADDRESS, BASE_cbBTC);
         uint256 amountIn = 5 * 1000 + 7;
-        vm.deal(address(hanjiExecutor), amountIn);
+        vm.deal(address(_hanjiExecutor), amountIn);
 
-        hanjiExecutor.swap(amountIn, data, BOB);
+        _hanjiExecutor.swap(amountIn, data, BOB);
 
         assertEq(orderbook.received(), 5 * 1000);
     }
@@ -419,12 +426,7 @@ contract HanjiExecutorTest is Constants, TestUtils {
 
 /// @dev Swaps through the router on a fork of the live markets, each checked against what the
 ///      orderbook fills a caller directly.
-contract TychoRouterForHanjiTest is TychoRouterTestSetup {
-    /// @dev Where the executor is placed: derived from its name, so deployments the shared
-    ///      setup adds do not move it, and the Rust-encoded calldata
-    ///      (config/test_executor_addresses.json) keeps addressing it.
-    address constant HANJI_EXECUTOR =
-        address(uint160(uint256(keccak256("tycho.test.HanjiExecutor"))));
+contract TychoRouterForHanjiTest is TychoRouterTestSetup, HanjiDeployment {
     /// @dev The executor's price bounds, which any level clears.
     uint72 constant MIN_PRICE = 1;
     uint72 constant MAX_PRICE = 999_999e15;
@@ -442,9 +444,6 @@ contract TychoRouterForHanjiTest is TychoRouterTestSetup {
 
     function setUp() public override {
         super.setUp();
-        // Registers before the pinned timestamp and returns to it: the quoters' books empty about
-        // 3 s after their keepers last pushed a price, so the swaps must run at the fork's time.
-        deployExecutorAt("HanjiExecutor.sol:HanjiExecutor", "", HANJI_EXECUTOR);
         // The deployed router is whitelisted on every market at the fork block; the router this
         // setup deploys gets the same status from the orderbooks' owner.
         address[3] memory orderbooks = [ETH_USDC, CBBTC_USDC, CBBTC_ETH];
@@ -632,10 +631,10 @@ contract TychoRouterForHanjiTest is TychoRouterTestSetup {
         vm.revertToState(snapshot);
         bytes[] memory swaps = new bytes[](2);
         swaps[0] = encodeSequentialSwap(
-            HANJI_EXECUTOR, abi.encodePacked(ETH_USDC, BASE_USDC, ETH_ADDRESS)
+            _hanjiExecutor, abi.encodePacked(ETH_USDC, BASE_USDC, ETH_ADDRESS)
         );
         swaps[1] = encodeSequentialSwap(
-            HANJI_EXECUTOR, abi.encodePacked(CBBTC_ETH, ETH_ADDRESS, BASE_cbBTC)
+            _hanjiExecutor, abi.encodePacked(CBBTC_ETH, ETH_ADDRESS, BASE_cbBTC)
         );
         _fundBob(BASE_USDC, amount);
 
@@ -677,21 +676,21 @@ contract TychoRouterForHanjiTest is TychoRouterTestSetup {
             0,
             2,
             HALF,
-            HANJI_EXECUTOR,
+            _hanjiExecutor,
             abi.encodePacked(ETH_USDC, ETH_ADDRESS, BASE_USDC)
         );
         swaps[1] = encodeSplitSwap(
             0,
             1,
             0,
-            HANJI_EXECUTOR,
+            _hanjiExecutor,
             abi.encodePacked(CBBTC_ETH, ETH_ADDRESS, BASE_cbBTC)
         );
         swaps[2] = encodeSplitSwap(
             1,
             2,
             0,
-            HANJI_EXECUTOR,
+            _hanjiExecutor,
             abi.encodePacked(CBBTC_USDC, BASE_cbBTC, BASE_USDC)
         );
         deal(BOB, amount);
@@ -722,7 +721,7 @@ contract TychoRouterForHanjiTest is TychoRouterTestSetup {
         .received;
         uint256 fee = filled * 1_000_000 / 100_000_000;
         bytes memory swap = encodeSingleSwap(
-            HANJI_EXECUTOR, abi.encodePacked(CBBTC_USDC, BASE_cbBTC, BASE_USDC)
+            _hanjiExecutor, abi.encodePacked(CBBTC_USDC, BASE_cbBTC, BASE_USDC)
         );
         ClientFeeParams memory feeParams = makeClientFeeParams(
             1_000_000,
@@ -776,7 +775,7 @@ contract TychoRouterForHanjiTest is TychoRouterTestSetup {
             BOB,
             noClientFee(),
             encodeSingleSwap(
-                HANJI_EXECUTOR,
+                _hanjiExecutor,
                 abi.encodePacked(CBBTC_USDC, BASE_cbBTC, BASE_USDC)
             )
         );
@@ -846,7 +845,7 @@ contract TychoRouterForHanjiTest is TychoRouterTestSetup {
             BOB,
             noClientFee(),
             encodeSingleSwap(
-                HANJI_EXECUTOR, abi.encodePacked(orderbook, tokenIn, tokenOut)
+                _hanjiExecutor, abi.encodePacked(orderbook, tokenIn, tokenOut)
             )
         );
         vm.stopPrank();

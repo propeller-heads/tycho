@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, HashSet},
     slice,
     str::FromStr,
-    sync::Arc,
+    sync::{Arc, PoisonError, RwLock},
 };
 
 use async_trait::async_trait;
@@ -20,7 +20,7 @@ use tycho_common::{
         },
         contract::{Account, AccountBalance, AccountDelta},
         protocol::{
-            ComponentBalance, ProtocolComponent, ProtocolComponentState,
+            ComponentBalance, PauseEvent, ProtocolComponent, ProtocolComponentState,
             ProtocolComponentStateDelta,
         },
         token::{Token, TokenOwnerStore},
@@ -41,6 +41,7 @@ use crate::{
     extractor::{
         chain_state::ChainState,
         models::BlockChanges,
+        pause::PauseRegistry,
         protocol_cache::{ProtocolDataCache, ProtocolMemoryCache},
         reorg_buffer::{PurgeOutcome, ReorgBuffer},
         writer_status::{Role, WriterStatus},
@@ -143,7 +144,8 @@ fn last_traded_in(blocks: &[DrainedBlock]) -> Vec<(Address, NaiveDateTime)> {
 /// Most chain time the drained blocks of a following extractor may cover while they wait for the
 /// leader to commit them.
 ///
-/// At this span the follower stops taking blocks until the leader's commits release some. This
+/// At this span the follower stops taking blocks until the leader's commits release some. It keeps
+/// the blocks it retains, because revert lookups read them until the database covers them. This
 /// bounds its memory when the leader stops committing for this extractor after the follower
 /// opened its stream, for example while the leader's extractor waits in a restart backoff.
 ///
@@ -213,6 +215,9 @@ impl Retention {
 struct GatewayInner<G> {
     inner: Arc<G>,
     commit_handle: Mutex<Option<BatchCommitHandle>>,
+    /// Newest block whose writes reached the database (`flushed_block_height`). It can trail the
+    /// last drained block: while syncing, the gateway keeps the tail of a drained batch staged
+    /// until the next flush.
     committed_block_height: Arc<Mutex<Option<u64>>>,
     commit_batch_size: usize,
 }
@@ -241,6 +246,7 @@ pub struct ProtocolExtractor<G, T, E> {
     dci_plugin: Option<Arc<Mutex<E>>>,
     writer: WriterStatus,
     commit_mode: Mutex<CommitMode>,
+    pause_registry: Arc<RwLock<PauseRegistry>>,
 }
 
 impl<G, T, E> ProtocolExtractor<G, T, E>
@@ -343,6 +349,7 @@ where
             dci_plugin: None,
             writer,
             commit_mode: Mutex::new(commit_mode),
+            pause_registry: Arc::default(),
         };
 
         res.ensure_protocol_types().await?;
@@ -355,8 +362,22 @@ where
     /// stream then starts at or below the block of the plugin's state. The plugin sees some blocks
     /// its state already holds a second time, but it does not miss the blocks committed between
     /// the two reads.
+    ///
+    /// Known limitation: on a follower, the messages for those blocks can differ from the
+    /// leader's. A contract first tracked inside them counts as tracked, so the message carries
+    /// only its traced changes and not its full state. A token first stored inside them counts as
+    /// a known token, so its contract gets only its traced slots. The database never holds this
+    /// difference, because an extractor that commits is built while no other process writes.
+    /// Reading the cursor and the plugin's state in one database snapshot would remove it.
     pub fn with_dci_plugin(mut self, plugin: E) -> Self {
         self.dci_plugin = Some(Arc::new(Mutex::new(plugin)));
+        self
+    }
+
+    /// Reads admin pause events from `registry`, which the other extractors of the process share.
+    /// Without it, the extractor reads them from a registry of its own that nothing fills.
+    pub fn with_pause_registry(mut self, registry: Arc<RwLock<PauseRegistry>>) -> Self {
+        self.pause_registry = registry;
         self
     }
 
@@ -675,6 +696,116 @@ where
         msg.component_tvl = tvl_updates;
 
         Ok(())
+    }
+
+    /// Adds the admin pause events queued for this extractor's protocol system to `msg`, and a
+    /// pause for each new component of `msg` that is already paused.
+    ///
+    /// Each unpaused component also gets its stored TVL, unless `msg` carries a newer one, since
+    /// clients that filter by TVL need one to track the component again. A component without a
+    /// stored TVL gets one with its next balance change.
+    ///
+    /// # Errors
+    /// Returns the storage error if the stored TVL cannot be read. The drained events go back on
+    /// the queue, so the next message carries them.
+    async fn add_pause_events(
+        &self,
+        msg: &mut BlockAggregatedChanges,
+    ) -> Result<(), ExtractionError> {
+        // Events are rarely queued, so check under the read lock and take the write lock, which
+        // blocks every other extractor, only to drain them.
+        let events = {
+            let registry = self
+                .pause_registry
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            if registry.has_pending_events(&self.protocol_system) {
+                drop(registry);
+                let mut registry = self
+                    .pause_registry
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let events = registry.drain_events(&self.protocol_system);
+                for event in &events {
+                    event
+                        .clone()
+                        .apply(&mut msg.paused_components, &mut msg.unpaused_components);
+                }
+                self.add_paused_new_components(&registry, msg);
+                events
+            } else {
+                self.add_paused_new_components(&registry, msg);
+                Vec::new()
+            }
+        };
+        if msg.paused_components.is_empty() && msg.unpaused_components.is_empty() {
+            return Ok(());
+        }
+
+        let without_tvl = msg
+            .unpaused_components
+            .iter()
+            .filter(|id| !msg.component_tvl.contains_key(*id))
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        if !without_tvl.is_empty() {
+            let stored_tvl = match self
+                .gateway
+                .inner
+                .get_component_tvls(&without_tvl)
+                .await
+            {
+                Ok(stored_tvl) => stored_tvl,
+                Err(err) => {
+                    self.pause_registry
+                        .write()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .requeue_events(&self.protocol_system, events);
+                    return Err(err.into());
+                }
+            };
+            msg.component_tvl.extend(stored_tvl);
+        }
+
+        self.report_pause_events(msg);
+        Ok(())
+    }
+
+    /// Adds a pause for each new component of `msg` that is already paused.
+    fn add_paused_new_components(
+        &self,
+        registry: &PauseRegistry,
+        msg: &mut BlockAggregatedChanges,
+    ) {
+        for id in msg.new_protocol_components.keys() {
+            if registry.is_paused(&self.protocol_system, id) {
+                PauseEvent::Pause(id.clone())
+                    .apply(&mut msg.paused_components, &mut msg.unpaused_components);
+            }
+        }
+    }
+
+    fn report_pause_events(&self, msg: &BlockAggregatedChanges) {
+        let block_number = msg.block.number;
+        for (direction, ids) in
+            [("pause", &msg.paused_components), ("unpause", &msg.unpaused_components)]
+        {
+            for component_id in ids {
+                info!(
+                    extractor = %self.name,
+                    block_number,
+                    component_id,
+                    direction,
+                    "Adding an admin pause event to the message"
+                );
+            }
+            counter!(
+                "pause_events_emitted",
+                "extractor" => self.name.clone(),
+                "direction" => direction,
+            )
+            .increment(ids.len() as u64);
+        }
     }
 
     /// Returns component balances at the tip of the reorg buffer.
@@ -1107,6 +1238,13 @@ where
     ///
     /// The leader may have committed past the blocks this extractor has seen, both while it
     /// follows and when it takes over. So the height never exceeds `final_block_height`.
+    ///
+    /// Known limitation: a follower that lags the leader by more than the finality delay reports
+    /// its own finalized height. A request at its tip then counts as uncommitted, so the RPC reads
+    /// the database at `Latest`, which already holds the leader's newer commits, and applies only
+    /// this follower's window deltas on top. The answer mixes two versions, and the follower's
+    /// next deltas can set attributes back to older values. Reporting the uncapped leader height
+    /// as well would let the RPC read versions at or below it from the database at that version.
     async fn reported_committed_height(&self, final_block_height: u64) -> Option<u64> {
         let commit_mode = self.commit_mode.lock().await;
         let following = match *commit_mode {
@@ -1604,6 +1742,8 @@ where
             let mut changes = msg.into_aggregated(committed_block_height)?;
             self.handle_tvl_changes(&mut changes)
                 .await?;
+            self.add_pause_events(&mut changes)
+                .await?;
 
             debug!(
                 new_components = changes.new_protocol_components.len(),
@@ -1617,9 +1757,15 @@ where
             return Ok(Some(Arc::new(changes)));
         };
 
-        return self
+        let Some(mut changes) = self
             .process_full_block_message(msg, inp.cursor, inp.final_block_height)
-            .await;
+            .await?
+        else {
+            return Ok(None);
+        };
+        self.add_pause_events(Arc::make_mut(&mut changes))
+            .await?;
+        Ok(Some(changes))
     }
 
     async fn collect_and_process_full_block(
@@ -1639,6 +1785,8 @@ where
                     "Could not fetch full block data: partial block buffer is empty at block {block_num}"
                 ))
             })?;
+        // Partial-block subscribers do not receive this message, so the queued pause events stay
+        // queued for the next message they do receive.
         self.process_full_block_message(msg, cursor, final_block_height)
             .await
             .map(|opt| {
@@ -2237,7 +2385,7 @@ where
             .block_update
             .finalized_block_height;
 
-        let revert_message = BlockAggregatedChanges {
+        let mut revert_message = BlockAggregatedChanges {
             extractor: self.name.clone(),
             chain: self.chain,
             block: new_latest_block.clone(),
@@ -2257,6 +2405,8 @@ where
             paused_components: HashSet::new(),
             unpaused_components: HashSet::new(),
         };
+        self.add_pause_events(&mut revert_message)
+            .await?;
 
         debug!("Successfully retrieved all previous states during revert!");
 
@@ -2448,6 +2598,16 @@ pub trait ExtractorGateway: Send + Sync {
         &self,
         accounts: &[Address],
     ) -> Result<HashMap<Address, HashMap<Address, AccountBalance>>, StorageError>;
+
+    /// Returns the stored TVL of each component in `component_ids`. Components without a stored
+    /// TVL are left out of the map.
+    ///
+    /// # Errors
+    /// Returns a [`StorageError`] only on an underlying store failure, never for missing ids.
+    async fn get_component_tvls<'a>(
+        &self,
+        component_ids: &[&'a str],
+    ) -> Result<HashMap<ComponentId, f64>, StorageError>;
 }
 
 impl ExtractorPgGateway {
@@ -2801,6 +2961,17 @@ impl ExtractorGateway for ExtractorPgGateway {
         self.state_gateway
             .get_account_balances(&self.chain, Some(accounts), None)
             .await
+    }
+
+    /// Component ids are unique per chain, so the protocol system is left unconstrained.
+    async fn get_component_tvls<'a>(
+        &self,
+        component_ids: &[&'a str],
+    ) -> Result<HashMap<ComponentId, f64>, StorageError> {
+        self.state_gateway
+            .get_component_tvls(&self.chain, None, Some(component_ids), None)
+            .await
+            .map(|tvls| tvls.entity)
     }
 }
 
@@ -5421,7 +5592,7 @@ mod test {
         block: u64,
         finality: u64,
         txs: Vec<TransactionChanges>,
-    ) {
+    ) -> ExtractorMsg {
         let cursor = format!("cursor@{block}");
         extractor
             .handle_tick_scoped_data(pb_fixtures::pb_block_scoped_data(
@@ -5435,7 +5606,7 @@ mod test {
             ))
             .await
             .unwrap()
-            .unwrap();
+            .unwrap()
     }
 
     async fn partial_block(
@@ -5444,7 +5615,7 @@ mod test {
         partial_index: u32,
         finality: u64,
         txs: Vec<TransactionChanges>,
-    ) {
+    ) -> ExtractorMsg {
         let cursor = format!("cursor@{block}_p{partial_index}");
         let mut partial = pb_fixtures::pb_block_scoped_data(
             &PbBlockChanges {
@@ -5461,7 +5632,7 @@ mod test {
             .handle_tick_scoped_data(partial)
             .await
             .unwrap()
-            .unwrap();
+            .unwrap()
     }
 
     fn component_creation_tx(
@@ -5571,6 +5742,224 @@ mod test {
         gw.expect_flushed_block_height()
             .returning(|| None);
         gw
+    }
+
+    async fn create_extractor_with_pause_registry(
+        gw: MockExtractorGateway,
+        pause_registry: Arc<RwLock<PauseRegistry>>,
+    ) -> TestExtractor {
+        create_extractor(gw)
+            .await
+            .with_pause_registry(pause_registry)
+    }
+
+    fn queue_pause_event(registry: &RwLock<PauseRegistry>, event: PauseEvent) {
+        registry
+            .write()
+            .unwrap()
+            .apply_for_test(TEST_PROTOCOL, event);
+    }
+
+    fn component_ids(ids: &[&str]) -> HashSet<ComponentId> {
+        ids.iter()
+            .map(ToString::to_string)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn test_pause_events_pause_and_unpause() {
+        let mut gw = revert_test_gateway();
+        gw.expect_get_component_tvls()
+            .times(1)
+            .returning(|_| Ok(HashMap::new()));
+        let registry = Arc::<RwLock<PauseRegistry>>::default();
+        let extractor = create_extractor_with_pause_registry(gw, Arc::clone(&registry)).await;
+
+        queue_pause_event(&registry, PauseEvent::Pause("pool".into()));
+        let paused = full_block(&extractor, 1, 1, vec![]).await;
+        queue_pause_event(&registry, PauseEvent::Unpause("pool".into()));
+        let unpaused = full_block(&extractor, 2, 1, vec![]).await;
+
+        assert_eq!(paused.paused_components, component_ids(&["pool"]));
+        assert!(paused.unpaused_components.is_empty());
+        assert!(unpaused.paused_components.is_empty());
+        assert_eq!(unpaused.unpaused_components, component_ids(&["pool"]));
+        assert!(unpaused.component_tvl.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_pause_events_unpause_tvl() {
+        let mut gw = revert_test_gateway();
+        gw.expect_get_component_tvls()
+            .withf(|ids| ids == ["pool"])
+            .times(1)
+            .returning(|_| Ok(HashMap::from([("pool".to_string(), 12.5)])));
+        let registry = Arc::<RwLock<PauseRegistry>>::default();
+        let extractor = create_extractor_with_pause_registry(gw, Arc::clone(&registry)).await;
+        queue_pause_event(&registry, PauseEvent::Pause("pool".into()));
+        queue_pause_event(&registry, PauseEvent::Unpause("pool".into()));
+
+        let msg = full_block(&extractor, 1, 1, vec![]).await;
+
+        assert_eq!(msg.unpaused_components, component_ids(&["pool"]));
+        assert_eq!(msg.component_tvl, HashMap::from([("pool".to_string(), 12.5)]));
+    }
+
+    #[tokio::test]
+    async fn test_pause_events_new_component_already_paused() {
+        let registry = Arc::<RwLock<PauseRegistry>>::default();
+        let extractor =
+            create_extractor_with_pause_registry(revert_test_gateway(), Arc::clone(&registry))
+                .await;
+        queue_pause_event(&registry, PauseEvent::Pause("pool".into()));
+        let before_creation = full_block(&extractor, 1, 1, vec![]).await;
+
+        let creation =
+            full_block(&extractor, 2, 1, vec![component_creation_tx(2, 1, "pool", &[])]).await;
+
+        assert_eq!(before_creation.paused_components, component_ids(&["pool"]));
+        assert!(creation
+            .new_protocol_components
+            .contains_key("pool"));
+        assert_eq!(creation.paused_components, component_ids(&["pool"]));
+    }
+
+    #[tokio::test]
+    async fn test_pause_events_partial_blocks() {
+        let registry = Arc::<RwLock<PauseRegistry>>::default();
+        let extractor =
+            create_extractor_with_pause_registry(revert_test_gateway(), Arc::clone(&registry))
+                .await;
+
+        queue_pause_event(&registry, PauseEvent::Pause("a".into()));
+        let first = partial_block(&extractor, 1, 0, 1, vec![]).await;
+        let second = partial_block(&extractor, 1, 1, 1, vec![]).await;
+        queue_pause_event(&registry, PauseEvent::Pause("b".into()));
+        let third = partial_block(&extractor, 1, 2, 1, vec![]).await;
+        queue_pause_event(&registry, PauseEvent::Pause("c".into()));
+        let full = extractor
+            .collect_and_process_full_block("cursor@1".to_string(), 1, None)
+            .await
+            .unwrap()
+            .unwrap();
+        let next = partial_block(&extractor, 2, 0, 1, vec![]).await;
+
+        assert_eq!(first.paused_components, component_ids(&["a"]));
+        assert!(second.paused_components.is_empty());
+        assert_eq!(third.paused_components, component_ids(&["b"]));
+        assert!(full.paused_components.is_empty());
+        assert_eq!(next.paused_components, component_ids(&["c"]));
+    }
+
+    #[tokio::test]
+    async fn test_pause_events_full_revert() {
+        let registry = Arc::<RwLock<PauseRegistry>>::default();
+        let extractor =
+            create_extractor_with_pause_registry(revert_test_gateway(), Arc::clone(&registry))
+                .await;
+        full_block(&extractor, 1, 1, vec![]).await;
+        full_block(&extractor, 2, 1, vec![]).await;
+        queue_pause_event(&registry, PauseEvent::Pause("pool".into()));
+
+        let revert = extractor
+            .handle_revert(undo_to(1))
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert!(revert.revert);
+        assert_eq!(revert.paused_components, component_ids(&["pool"]));
+    }
+
+    #[tokio::test]
+    async fn test_pause_events_partial_revert() {
+        let registry = Arc::<RwLock<PauseRegistry>>::default();
+        let extractor =
+            create_extractor_with_pause_registry(revert_test_gateway(), Arc::clone(&registry))
+                .await;
+        full_block(&extractor, 1, 1, vec![]).await;
+        partial_block(&extractor, 2, 0, 1, vec![]).await;
+        queue_pause_event(&registry, PauseEvent::Pause("pool".into()));
+
+        let revert = extractor
+            .handle_revert(undo_to(1))
+            .await
+            .unwrap()
+            .unwrap();
+        let partial = partial_block(&extractor, 2, 0, 1, vec![]).await;
+        let full = extractor
+            .collect_and_process_full_block("cursor@2".to_string(), 1, None)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(revert.partial_block_index, Some(0));
+        assert_eq!(revert.paused_components, component_ids(&["pool"]));
+        assert!(partial.paused_components.is_empty());
+        assert!(full.paused_components.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_pause_events_unpause_with_new_tvl() {
+        let mut gw = revert_test_gateway();
+        gw.expect_get_component_tvls().times(0);
+        let registry = Arc::<RwLock<PauseRegistry>>::default();
+        let extractor = create_extractor_with_pause_registry(gw, Arc::clone(&registry)).await;
+        queue_pause_event(&registry, PauseEvent::Pause("pool".into()));
+        queue_pause_event(&registry, PauseEvent::Unpause("pool".into()));
+        let mut msg = BlockAggregatedChanges {
+            component_tvl: HashMap::from([("pool".to_string(), 7.0)]),
+            ..Default::default()
+        };
+
+        extractor
+            .add_pause_events(&mut msg)
+            .await
+            .unwrap();
+
+        assert_eq!(msg.unpaused_components, component_ids(&["pool"]));
+        assert_eq!(msg.component_tvl, HashMap::from([("pool".to_string(), 7.0)]));
+    }
+
+    #[tokio::test]
+    async fn test_pause_events_tvl_read_error() {
+        let mut gw = revert_test_gateway();
+        gw.expect_get_component_tvls()
+            .times(1)
+            .returning(|_| Err(StorageError::Unexpected("db down".to_string())));
+        gw.expect_get_component_tvls()
+            .times(1)
+            .returning(|_| Ok(HashMap::new()));
+        let registry = Arc::<RwLock<PauseRegistry>>::default();
+        let extractor = create_extractor_with_pause_registry(gw, Arc::clone(&registry)).await;
+        queue_pause_event(&registry, PauseEvent::Pause("pool".into()));
+        queue_pause_event(&registry, PauseEvent::Unpause("pool".into()));
+        let mut failed = BlockAggregatedChanges::default();
+        let mut next = BlockAggregatedChanges::default();
+
+        let failed_result = extractor
+            .add_pause_events(&mut failed)
+            .await;
+        extractor
+            .add_pause_events(&mut next)
+            .await
+            .unwrap();
+
+        assert!(failed_result.is_err());
+        assert_eq!(next.unpaused_components, component_ids(&["pool"]));
+    }
+
+    #[tokio::test]
+    async fn test_pause_events_nothing_paused() {
+        let extractor =
+            create_extractor_with_pause_registry(revert_test_gateway(), Arc::default()).await;
+
+        let msg =
+            full_block(&extractor, 1, 1, vec![component_creation_tx(1, 1, "pool", &[])]).await;
+
+        assert!(msg.paused_components.is_empty());
+        assert!(msg.unpaused_components.is_empty());
+        assert!(msg.component_tvl.is_empty());
     }
 
     #[tokio::test]

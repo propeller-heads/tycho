@@ -317,7 +317,7 @@ mod tests {
         let usdt = Bytes::from("0xdAC17F958D2ee523a2206206994597C13D831ec7");
 
         // Must match the `signedExclusiveSwap` the executor was deployed with
-        // (EKUBO_V3_SIGNED_EXCLUSIVE_SWAP in contracts/test/Constants.sol).
+        // (EKUBO_V3_SIGNED_EXCLUSIVE_SWAP in contracts/test/deployments/EkuboV3.sol).
         let extension_hex = "0x55b703eed01b35641963da2fb2e14885993605a3";
         let extension_addr =
             Address::from_str("0x55b703eed01b35641963da2fb2e14885993605a3").unwrap();

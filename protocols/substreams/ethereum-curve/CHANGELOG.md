@@ -1,5 +1,37 @@
 # Changelog
 
+## v0.6.0
+
+- Add the required `dci_enabled` protocol param. When it is false, `map_components` drops every
+  pool whose simulation needs a contract only Dynamic Contract Indexing tracks: pools with
+  `rebase_tokens`, metapools, `set_oracle` pools, StableSwap-NG pools with an oracle, rebasing or
+  ERC4626 coin, and pools holding rUSDY or stETH. It also leaves the block's `storage_changes`
+  empty, since only DCI reads them. Ethereum and Unichain set it to true, so their output does not
+  change.
+- Add the `tricrypto_native_eth_blueprints` protocol param: the Tricrypto blueprints whose pools
+  have the native-ETH `exchange(..., use_eth)` overload. At creation the package reads the
+  blueprint behind the deploy call's implementation id with one `pool_implementations` eth_call.
+  Pools from a listed blueprint list WETH as ETH; every other pool keeps WETH, which all Tricrypto
+  pools trade through their four-argument `exchange`, so an unlisted or newly deployed blueprint
+  costs the native-ETH route but never makes a swap revert. The list is per blueprint, not per
+  implementation id, because the factory can re-point an id (Base re-pointed id 0 at block
+  3236921). Ethereum lists `0x66442B0C5260B92cAa9c234ECf2408CBf6b19a6f`, Base
+  `0x27c9fea200ba19fd75dd6c5714aa280f9d8089c2` and `0xa274c88e09fDF1798a7517096557e6c1bEa1f65A`,
+  and Unichain none. Ethereum's output does not change. This changes the Unichain output for
+  Tricrypto pools holding WETH, whose only blueprint
+  (`0x635742dCC8313DCf8c904206037d962c042EAfBd`) lacks the overload.
+- Index the Twocrypto factory's storage. `contracts_to_index` listed the Tricrypto factory twice
+  and the Twocrypto factory not at all, yet Twocrypto pools resolve their views contract with
+  `call:<twocrypto factory>:views_implementation()`, so the factory account never reached the
+  indexer and never updated. This changes the output on every chain: the factory's storage writes
+  are now emitted.
+  - **Check before releasing this version for Ethereum or Unichain.** An existing database must
+    already hold the factory account (Ethereum `0x98EE851a00abeE0d95D08cF4CA2BdCE32aeaAF7F`,
+    Unichain `0xc9Fe0C63Af9A39402e8a5514f9c43Af0322b665F`). Otherwise the indexer stops with
+    `Could not find Account` at the factory's next storage write, unless the extractor initializes
+    the account first.
+- Add the `base-curve.yaml` manifest for Base, with `dci_enabled=false`.
+
 ## v0.5.0
 
 - Add the `policy` state attribute to Twocrypto pools: the pool's policy contract, or the zero

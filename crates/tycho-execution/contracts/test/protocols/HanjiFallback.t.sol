@@ -2,8 +2,6 @@
 pragma solidity ^0.8.26;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
-import {IPoolManager} from "@uniswap/v4-core/src/interfaces/IPoolManager.sol";
-import {IUniswapV3StaticQuoter} from "@interfaces/IUniswapV3StaticQuoter.sol";
 import {TestUtils} from "../TestUtils.sol";
 import {TychoRouterTestSetup} from "../TychoRouterTestSetup.sol";
 import {TransferManager} from "../../src/TransferManager.sol";
@@ -28,6 +26,11 @@ import {
     HanjiFallbackRouter__AddressZero,
     HanjiFallbackRouter__UnexpectedEth
 } from "../../src/fallback/HanjiFallbackRouter.sol";
+import {BASE_USDC, BASE_WETH, BASE_cbBTC} from "../Constants.sol";
+import {
+    HanjiFallbackDeployment,
+    deployHanjiFallbackRouter
+} from "../deployments/HanjiFallback.sol";
 
 /// @dev An orderbook the swap data names that is not Hanji's: its config is WETH/USDC at Hanji's
 ///      ETH/USDC scaling, and its sell pulls the input, reports every share filled and pays
@@ -116,31 +119,14 @@ contract HostileOrderbook {
     }
 }
 
-/// @dev The Base deployment the Hanji fallback tests share: the router as
-/// `deploy-fallback-router.js` deploys it, and each pair's Uniswap V3 pool as fallback.
+/// @dev The fallback the Hanji fallback tests share: each pair's Uniswap V3 pool on Base.
 abstract contract HanjiFallbackBase is FallbackRouterAssertions {
-    address internal constant BASE_POOL_MANAGER =
-        0x498581fF718922c3f8e6A244956aF099B2652b2b;
-    address internal constant BASE_STATIC_QUOTER =
-        0x28aF629a9F3ECE3c8D9F0b7cCf6349708CeC8cFb;
     address internal constant BASE_USDC_WETH_USV3 =
         0xd0b53D9277642d899DF5C87A3966A349A798F224;
     address internal constant BASE_CBBTC_USDC_USV3 =
         0xfBB6Eed8e7aa03B138556eeDaF5D271A5E1e43ef;
     address internal constant BASE_CBBTC_WETH_USV3 =
         0x7AeA2E8A3843516afa07293a10Ac8E49906dabD1;
-
-    function _deployRouter(address weth)
-        internal
-        returns (HanjiFallbackRouter)
-    {
-        return new HanjiFallbackRouter(
-            IPoolManager(BASE_POOL_MANAGER),
-            address(0),
-            IUniswapV3StaticQuoter(BASE_STATIC_QUOTER),
-            weth
-        );
-    }
 }
 
 /// @notice Runs the router against Hanji's proxy orderbooks. The router is not on the
@@ -172,13 +158,13 @@ contract HanjiFallbackRouterTest is HanjiFallbackBase, TestUtils {
 
     function setUp() public {
         vm.createSelectFork(vm.rpcUrl("base"), HANJI_FORK_BLOCK);
-        router = _deployRouter(BASE_WETH);
+        router = deployHanjiFallbackRouter(BASE_WETH);
         executor = new HanjiFallbackExecutor(address(router));
     }
 
     function testRejectsZeroWeth() public {
         vm.expectRevert(HanjiFallbackRouter__AddressZero.selector);
-        _deployRouter(address(0));
+        deployHanjiFallbackRouter(address(0));
     }
 
     /// ETH sent outside a swap would be locked in the router, so it is refused.
@@ -563,25 +549,9 @@ contract HanjiFallbackRouterTest is HanjiFallbackBase, TestUtils {
 /// TychoRouter funds the fallback router, which fills on the orderbook or falls back.
 contract TychoRouterForHanjiFallbackTest is
     TychoRouterTestSetup,
-    HanjiFallbackBase
+    HanjiFallbackBase,
+    HanjiFallbackDeployment
 {
-    /// Derived from its name, so deployments the shared setup adds do not move it, and the
-    /// Rust-encoded calldata (config/test_executor_addresses.json) keeps addressing it.
-    address constant HANJI_FALLBACK_EXECUTOR = address(
-        uint160(uint256(keccak256("tycho.test.HanjiFallbackExecutor")))
-    );
-    HanjiFallbackRouter hanjiRouter;
-
-    function setUp() public override {
-        super.setUp();
-        hanjiRouter = _deployRouter(BASE_WETH);
-        deployExecutorAt(
-            "HanjiFallbackExecutor.sol:HanjiFallbackExecutor",
-            abi.encode(address(hanjiRouter)),
-            HANJI_FALLBACK_EXECUTOR
-        );
-    }
-
     function getChain() public pure override returns (string memory) {
         return "base";
     }
@@ -641,8 +611,8 @@ contract TychoRouterForHanjiFallbackTest is
     /// With the book stale, the route still fills, through the fallback pool at its quote.
     function testStaleBookFillsThroughTheFallback() public {
         vm.warp(block.timestamp + 10);
-        vm.prank(address(hanjiRouter));
-        uint256 v3Out = hanjiRouter.quoteFallback(
+        vm.prank(address(_hanjiFallbackRouter));
+        uint256 v3Out = _hanjiFallbackRouter.quoteFallback(
             FallbackSwaps.swap(BASE_WETH, BASE_USDC, 0.5 ether, BOB),
             FallbackSwaps.uniswapV3(BASE_USDC_WETH_USV3)
         );
@@ -678,13 +648,15 @@ contract TychoRouterForHanjiFallbackTest is
         assertTrue(success, "Rust-encoded Hanji fallback swap failed");
         received = abi.decode(result, (uint256));
         assertEq(IERC20(output).balanceOf(BOB) - before, received);
-        assertEq(IERC20(output).balanceOf(address(hanjiRouter)), 0);
-        assertEq(IERC20(input).balanceOf(address(hanjiRouter)), 0);
-        assertEq(address(hanjiRouter).balance, 0);
+        assertEq(IERC20(output).balanceOf(address(_hanjiFallbackRouter)), 0);
+        assertEq(IERC20(input).balanceOf(address(_hanjiFallbackRouter)), 0);
+        assertEq(address(_hanjiFallbackRouter).balance, 0);
         unspent = IERC20(input).balanceOf(tychoRouterAddr) - inputAtRouter;
     }
 
     function _assertNoFallbackSwap() internal {
-        _assertNoFallbackSwap(address(hanjiRouter), vm.getRecordedLogs());
+        _assertNoFallbackSwap(
+            address(_hanjiFallbackRouter), vm.getRecordedLogs()
+        );
     }
 }

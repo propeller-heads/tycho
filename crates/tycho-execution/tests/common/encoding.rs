@@ -1,22 +1,25 @@
 use std::str::FromStr;
 
 use alloy::{
+    hex::encode,
     primitives::{keccak256, Address, Keccak256, B256, U256},
     signers::{local::PrivateKeySigner, Signature, SignerSync},
     sol_types::{eip712_domain, SolStruct, SolValue},
 };
 use num_bigint::BigUint;
-use tycho_common::Bytes;
+use tycho_common::{models::Chain, Bytes};
 use tycho_execution::encoding::{
     errors::EncodingError,
     evm::{
         approvals::permit2::{Permit2, PermitSingle},
-        utils::{biguint_to_u256, bytes_to_address},
+        utils::{biguint_to_u256, bytes_to_address, write_calldata_to_file},
         ROUTER_ETH_ADDRESS,
     },
     models,
     models::{EncodedSolution, Solution, UserTransferType},
 };
+
+use super::{client_fee_receiver, get_tycho_router_encoder};
 
 /// Represents a transaction to be executed.
 ///
@@ -398,4 +401,37 @@ fn encode_input(selector: &str, mut encoded_args: Vec<u8>) -> Vec<u8> {
     }
     call_data.extend(encoded_args);
     call_data
+}
+
+/// 1% as a client fee, in the router's fee units, where 100_000_000 is 100%.
+pub const ONE_PERCENT_IN_FEE_UNITS: u32 = 1_000_000;
+
+/// Encodes `solution` as one TychoRouter call on `chain` and writes the calldata under `name`. A
+/// client fee of `client_fee_units` goes to `client_fee_receiver()`; `signer` signs the client
+/// fee terms, a zero fee included.
+pub fn write_solution_calldata(
+    name: &str,
+    chain: Chain,
+    solution: &Solution,
+    signer: Option<PrivateKeySigner>,
+    client_fee_units: u32,
+) {
+    let encoded = get_tycho_router_encoder(chain)
+        .encode_solutions(vec![solution.clone()])
+        .unwrap()
+        .remove(0);
+    let fee_receiver = if client_fee_units == 0 { Bytes::zero(20) } else { client_fee_receiver() };
+    let calldata = encode_tycho_router_call(
+        chain.id(),
+        &encoded,
+        solution,
+        &chain.native_token().address,
+        signer,
+        client_fee_units,
+        &fee_receiver,
+        &BigUint::ZERO,
+    )
+    .unwrap()
+    .data;
+    write_calldata_to_file(name, &encode(calldata));
 }
