@@ -11,13 +11,7 @@ use std::{
 use actix_web::dev::ServerHandle;
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::json;
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpStream,
-    sync::watch,
-    task::JoinHandle,
-    time::timeout,
-};
+use tokio::{sync::watch, task::JoinHandle, time::timeout};
 use tycho_common::{
     dto,
     models::{Chain, FinancialType, ImplementationType},
@@ -243,32 +237,23 @@ async fn post<T: DeserializeOwned>(
     body: &impl Serialize,
     api_key: Option<&str>,
 ) -> T {
-    let body = serde_json::to_string(body).expect("request body serializes");
-    let auth = api_key
-        .map(|key| format!("Authorization: {key}\r\n"))
-        .unwrap_or_default();
-    let request = format!(
-        "POST {path} HTTP/1.1\r\nHost: localhost\r\n{auth}Content-Type: application/json\r\n\
-         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    let mut stream = TcpStream::connect(("127.0.0.1", port))
-        .await
-        .expect("connect to the server");
-    stream
-        .write_all(request.as_bytes())
+    let mut request = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{port}{path}"))
+        .json(body);
+    if let Some(key) = api_key {
+        request = request.header("Authorization", key);
+    }
+    let response = request
+        .send()
         .await
         .expect("send the request");
-    let mut response = String::new();
-    stream
-        .read_to_string(&mut response)
+    let status = response.status();
+    let body = response
+        .text()
         .await
         .expect("read the response");
-    let (head, body) = response
-        .split_once("\r\n\r\n")
-        .expect("response has a head and a body");
-    assert!(head.starts_with("HTTP/1.1 200"), "POST {path} failed: {response}");
-    serde_json::from_str(body).unwrap_or_else(|e| panic!("POST {path} returned {body}: {e}"))
+    assert_eq!(status, reqwest::StatusCode::OK, "POST {path} failed: {body}");
+    serde_json::from_str(&body).unwrap_or_else(|e| panic!("POST {path} returned {body}: {e}"))
 }
 
 /// Inserts `COMPONENT` of `SYSTEM` with the rows it needs, and stores its TVL as `COMPONENT_TVL`.

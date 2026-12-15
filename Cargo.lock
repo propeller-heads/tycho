@@ -10053,6 +10053,7 @@ dependencies = [
  "prost-types 0.11.9",
  "pyroscope",
  "rand 0.8.8",
+ "reqwest 0.12.23",
  "rstest 0.24.0",
  "serde",
  "serde_json",
