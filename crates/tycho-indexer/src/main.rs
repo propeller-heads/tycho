@@ -1524,6 +1524,7 @@ mod test_serial_db {
 
             let (cached_gw, _) = GatewayBuilder::new(db_url.as_str())
                 .set_chains(&[chain])
+                .set_protocol_systems(&["vm:test".to_string()])
                 .build()
                 .await
                 .expect("Failed to create Gateway");
@@ -1531,10 +1532,14 @@ mod test_serial_db {
                 .increment_writer_epoch()
                 .await
                 .expect("the epoch increment should succeed");
-            initialize_accounts(accounts, 20378314, &RPC, chain, &cached_gw).await;
+            let (instance, _) = cached_gw
+                .ensure_instance("vm:test", INITIALIZED_ACCOUNTS_LABEL)
+                .await
+                .expect("Failed to create the instance");
+            initialize_accounts(instance, accounts, 20378314, &RPC, chain, &cached_gw).await;
 
             let contracts = cached_gw
-                .get_contracts(&chain, None, None, true, None)
+                .get_contracts(&chain, "vm:test", None, None, true, None)
                 .await
                 .unwrap()
                 .entity;
