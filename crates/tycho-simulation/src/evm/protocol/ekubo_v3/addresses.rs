@@ -13,11 +13,12 @@ pub const BOOSTED_FEES_CONCENTRATED_ADDRESS: Address =
 // SignedExclusiveSwap v3.3.0.
 pub const SIGNED_EXCLUSIVE_SWAP_ADDRESS: Address =
     address!("0x550CFe1292d0D9c0d28f232b3F42Edb4439B1D09");
-pub const SIGNED_EXCLUSIVE_SWAP_DEPLOYMENTS: [(Chain, Address); 4] = [
+pub const SIGNED_EXCLUSIVE_SWAP_DEPLOYMENTS: [(Chain, Address); 5] = [
     (Chain::Ethereum, SIGNED_EXCLUSIVE_SWAP_ADDRESS),
     (Chain::Robinhood, SIGNED_EXCLUSIVE_SWAP_ADDRESS),
     (Chain::Bsc, SIGNED_EXCLUSIVE_SWAP_ADDRESS),
     (Chain::Base, SIGNED_EXCLUSIVE_SWAP_ADDRESS),
+    (Chain::Arbitrum, SIGNED_EXCLUSIVE_SWAP_ADDRESS),
 ];
 // The Ve33 extension is deployment-specific (see the v3.2.0 release notes of
 // EkuboProtocol/evm-contracts); this is the Robinhood deployment.
