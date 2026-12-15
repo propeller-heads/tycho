@@ -37,7 +37,7 @@ use tycho_common::{
     storage::{
         BlockIdentifier, BlockOrTimestamp, CatchUpRead, ChainGateway, CommitWatermark,
         ComponentPauseGateway, ContractStateGateway, EntryPointFilter, EntryPointGateway,
-        ExtractionStateGateway, ExtractorCursor, Gateway, ProtocolGateway, StateSnapshot,
+        ExtractionStateGateway, Gateway, ProtocolGateway, StateSnapshot,
         StateSnapshotGateway, StorageError, Version, WithTotal,
     },
     Bytes,
@@ -836,18 +836,12 @@ impl CachedGateway {
 
     /// Returns the newest block each extractor of `chain` has committed to the database, keyed
     /// by extractor name.
+    #[expect(unused_variables, reason = "the old gateway that served this method is off")]
     pub async fn get_committed_blocks(
         &self,
         chain: &Chain,
     ) -> Result<HashMap<String, CommittedBlock>, StorageError> {
-        let mut conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|err| StorageError::Unexpected(err.to_string()))?;
-        self.state_gateway
-            .get_committed_blocks(chain, &mut conn)
-            .await
+        Err(old_gateway_off("get_committed_blocks"))
     }
 
     /// Adds `tokens` to the in-memory token cache without writing them to the database.
@@ -855,13 +849,14 @@ impl CachedGateway {
     /// Tokens already in the cache keep their cached values. Does nothing when the token cache is
     /// disabled. Lets a process that does not write serve tokens it extracted before the database
     /// writer stores them.
-    pub fn cache_tokens(&self, tokens: &[Token]) {
-        if let Some(token_cache) = &self.state_gateway.token_cache {
-            if let Err(err) = token_cache.add_tokens(tokens) {
-                error!(%err, "Failed to add tokens to the token cache");
-            }
-        }
-    }
+    ///
+    /// No token cache is loaded until the cut-over, so this does nothing.
+    #[expect(
+        unused_variables,
+        clippy::unused_self,
+        reason = "no token cache is loaded until the cut-over"
+    )]
+    pub fn cache_tokens(&self, tokens: &[Token]) {}
 
     /// Moves the cached `last_traded` timestamp of each `chain` token in `last_traded` forward,
     /// without writing to the database.
@@ -870,16 +865,14 @@ impl CachedGateway {
     /// when the token cache is disabled. Lets a process that does not write balances keep the
     /// "recently traded" filter of token queries current, because the cache refresh reads only
     /// token rows.
-    pub fn cache_last_traded(&self, chain: &Chain, last_traded: &[(Address, NaiveDateTime)]) {
-        if let Some(token_cache) = &self.state_gateway.token_cache {
-            token_cache.update_last_traded(
-                chain,
-                last_traded
-                    .iter()
-                    .map(|(address, ts)| (address, *ts)),
-            );
-        }
-    }
+    ///
+    /// No token cache is loaded until the cut-over, so this does nothing.
+    #[expect(
+        unused_variables,
+        clippy::unused_self,
+        reason = "no token cache is loaded until the cut-over"
+    )]
+    pub fn cache_last_traded(&self, chain: &Chain, last_traded: &[(Address, NaiveDateTime)]) {}
 
     /// Returns the height of the newest block whose staged writes reached the store, or
     /// `None` when this instance has not flushed anything yet.
@@ -1261,10 +1254,7 @@ impl ProtocolGateway for CachedGateway {
         chain: &Chain,
         ids: &[&str],
     ) -> Result<HashMap<ComponentId, ProtocolSystem>, StorageError> {
-        let mut conn = self.checkout().await?;
-        self.state_gateway
-            .get_component_protocol_systems(chain, ids, &mut conn)
-            .await
+        Err(old_gateway_off("get_component_protocol_systems"))
     }
 
     #[instrument(skip_all)]
@@ -1584,6 +1574,9 @@ impl EntryPointGateway for CachedGateway {
 }
 
 impl Gateway for CachedGateway {}
+
+#[cfg(old_gateway)]
+use tycho_common::storage::ExtractorCursor;
 
 #[cfg(old_gateway)]
 /// The block number of each extractor cursor, keyed by extractor name.
