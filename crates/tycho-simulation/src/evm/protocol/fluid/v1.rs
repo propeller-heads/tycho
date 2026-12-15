@@ -4343,6 +4343,79 @@ mod debt_guard_test {
         assert_debt_guard_rejects(second);
     }
 
+    /// The guard's input for 8-decimal tokens at a center price of 1, where only the debts and
+    /// the operate amounts matter.
+    fn guard_checks() -> LiquidityChecks {
+        let token = LiquidityTokenData {
+            exchange_prices_and_config: U256::ZERO,
+            total_amounts: U256::ZERO,
+            configs2: U256::ZERO,
+            swap_borrowed: U256::ZERO,
+            swap_withdrawn: U256::ZERO,
+        };
+        LiquidityChecks {
+            gross_amount_in: U256::ZERO,
+            fee: U256::ZERO,
+            in_decimals: 8,
+            protocol_checks: true,
+            revenue_cut_percent: U256::ZERO,
+            stored_center_price: constant::B_I1E27,
+            in_token: token.clone(),
+            out_token: token,
+            timestamp: 0,
+        }
+    }
+
+    fn debts(token0_debt: u128, token1_debt: u128) -> DebtReserves {
+        DebtReserves {
+            token0_real_reserves: U256::ZERO,
+            token1_real_reserves: U256::ZERO,
+            token0_imaginary_reserves: U256::ZERO,
+            token1_imaginary_reserves: U256::ZERO,
+            token0_debt: U256::from(token0_debt),
+            token1_debt: U256::from(token1_debt),
+        }
+    }
+
+    // Liquidity moves a debt by one raw unit more than a borrow and one less than a payback. On a
+    // fork of 26599787, a 1 cbBTC sell on WBTC/cbBTC borrows 46_568_943 sats of WBTC and pays back
+    // 46_591_630 sats of cbBTC, while the resolver's WBTC debt rises by 46_568_944 sats and its
+    // cbBTC debt falls by 46_591_629. With 1 token of token1 debt, token0 debt may reach 1_000
+    // tokens (1e15 at 12 decimals); each case sits one raw unit (1e4) from that boundary, where
+    // the exact amount passes and the chain's rounding fails.
+    #[rstest]
+    // Selling token1 borrows 1 sat of token0 onto a debt of 1e15 - 1e4: exactly 1e15, but
+    // 1e15 + 1e4 on chain.
+    #[case::borrow_rounds_up(false, 999_999_999_990_000, 0, 1, false)]
+    #[case::borrow_with_room(false, 999_999_999_970_000, 0, 1, true)]
+    // Selling token0 pays back 1 sat of a debt of 1e15 + 1e4: exactly 1e15, unchanged on chain.
+    #[case::payback_rounds_down(true, 1_000_000_000_010_000, 1, 0, false)]
+    #[case::payback_with_room(true, 1_000_000_000_000_000, 1, 0, true)]
+    fn test_debt_guard_takes_liquidity_rounding(
+        #[case] swap0_to_1: bool,
+        #[case] token0_debt: u128,
+        #[case] payback: u64,
+        #[case] borrow: u64,
+        #[case] accepted: bool,
+    ) {
+        let operates = OperateAmounts {
+            deposit: U256::ZERO,
+            payback: U256::from(payback),
+            withdraw: U256::ZERO,
+            borrow: U256::from(borrow),
+        };
+
+        let result = verify_debt_guard(
+            swap0_to_1,
+            &guard_checks(),
+            &operates,
+            8,
+            &debts(token0_debt, 1_000_000_000_000),
+        );
+
+        assert_eq!(result.is_ok(), accepted, "{result:?}");
+    }
+
     #[rstest]
     // Values from the trace of the 40_000 cbBTC sell that reverted at 26598588.
     #[case::wbtc_cbbtc_rejected(
@@ -4659,6 +4732,42 @@ mod max_utilization_test {
             .unwrap();
         assert_eq!(borrow, U256::from(1_285_588_054_982u64));
         assert!(supply > stored.0 && supply - stored.0 < borrow - stored.1);
+    }
+
+    // Liquidity converts a borrow to raw units rounding up (`mulDivUp(amount, 1e12, price)` in
+    // `_borrowOrPayback`) and totals raw borrow times the exchange price. At a borrow price of 3
+    // and a supply of 10_000 units, borrowing 1 unit adds a whole raw unit, 3 to the total: from
+    // 3_333 raw the total becomes 10_002, 100.02% utilization, and the operate reverts with
+    // FluidLiquidityError(11011); from 3_332 raw it becomes 9_999.
+    #[rstest]
+    #[case::rounds_over_the_cap(3_333, false)]
+    #[case::stays_under_the_cap(3_332, true)]
+    fn test_max_utilization_takes_borrow_rounding(#[case] borrow_raw: u64, #[case] accepted: bool) {
+        let last_update = 1_000_000u64;
+        let exchange_prices_and_config = U256::from(1_000_000_000_000u64) <<
+            liquidity_bits::SUPPLY_EXCHANGE_PRICE |
+            U256::from(3_000_000_000_000u64) << liquidity_bits::BORROW_EXCHANGE_PRICE |
+            U256::from(last_update) << liquidity_bits::LAST_TIMESTAMP;
+        // Big numbers with a zero exponent: the coefficient above the low 8 bits.
+        let total_amounts = U256::from(10_000u64) << 8usize |
+            U256::from(borrow_raw) << (liquidity_bits::BORROW_WITH_INTEREST + 8);
+        let mut token = LiquidityTokenData {
+            exchange_prices_and_config,
+            total_amounts,
+            configs2: U256::ZERO,
+            swap_borrowed: U256::ZERO,
+            swap_withdrawn: U256::ZERO,
+        };
+        let operates = OperateAmounts {
+            deposit: U256::ZERO,
+            payback: U256::ZERO,
+            withdraw: U256::ZERO,
+            borrow: U256::ONE,
+        };
+
+        let result = verify_max_utilization(&mut token, &operates, last_update);
+
+        assert_eq!(result.is_ok(), accepted, "{result:?}");
     }
 
     #[rstest]
