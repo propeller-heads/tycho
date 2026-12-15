@@ -1,0 +1,57 @@
+specVersion: v0.1.0
+package:
+  name: bsc_lunarbase_v2
+  version: v0.1.0
+  url: https://github.com/propeller-heads/tycho/tree/main/protocols/substreams/bsc-lunarbase-v2
+  description: LunarBase V2 CASH/BASE lanes on BNB Smart Chain
+
+protobuf:
+  files:
+    - tycho/evm/v1/common.proto
+    - tycho/evm/v1/utils.proto
+  importPaths:
+    - ../../../proto/
+
+binaries:
+  default:
+    type: wasm/rust-v1
+    file: ../target/wasm32-unknown-unknown/release/bsc_lunarbase_v2.wasm
+
+modules:
+  - name: store_core
+    kind: store
+    initialBlock: 139501270
+    updatePolicy: set
+    valueType: bytes
+    inputs:
+      - params: string
+      - source: sf.ethereum.type.v2.Block
+
+  - name: store_balances
+    kind: store
+    initialBlock: 139501270
+    updatePolicy: set_sum
+    valueType: bigint
+    inputs:
+      - params: string
+      - source: sf.ethereum.type.v2.Block
+      - store: store_core
+
+  - name: map_protocol_changes
+    kind: map
+    initialBlock: 139501270
+    inputs:
+      - params: string
+      - source: sf.ethereum.type.v2.Block
+      - store: store_core
+      - store: store_balances
+    output:
+      type: proto:tycho.evm.v1.BlockChanges
+
+# Core, CASH, Tycho router (msg.sender), first replayed block
+params:
+  store_core: &config '00008a130e1a6b9195c17818cacf5d9990aa1b99,55d398326f99059ff775485246999027b3197955,ee7ece626064bda1c6afdb8a281afe44eabd3242,139501270'
+  store_balances: *config
+  map_protocol_changes: *config
+
+network: bsc

@@ -30,6 +30,7 @@ members = [
     "base-aerodrome-slipstreams",
     "evm-aero-cl",
     "base-lunarbase",
+    "bsc-lunarbase-v2",
     "base-biconomy",
     "ethereum-erc4626",
     "ethereum-rocketpool",

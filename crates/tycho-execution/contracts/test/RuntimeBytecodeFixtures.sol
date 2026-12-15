@@ -103,6 +103,8 @@ abstract contract RuntimeBytecodeFixtures is CommonBase, StdCheats {
         _executor("LidoV4", "ethereum", "lido_v4");
         _executor("LiquidityParty", "ethereum", "vm:liquidityparty");
         _executor("LunarBase", "base", "lunarbase");
+        // The constructor reads cash() from the BSC V2 core.
+        _executor("LunarBaseV2", "bsc", "lunarbase_v2", 139_494_000);
         _executor("MaverickV2", "ethereum", "vm:maverick_v2");
         _executor("PancakeswapInfinity", "base", "pancakeswap_infinity_cl");
         _executor(
@@ -142,10 +144,8 @@ abstract contract RuntimeBytecodeFixtures is CommonBase, StdCheats {
         // Past block 22090400, where the EtherFi redemption manager went live, so constructors
         // that check it for code can run.
         if (chain.eq(ETHEREUM)) return 23_000_000;
-        // No Arbitrum, BSC, Polygon or Robinhood constructor reads chain state yet, and the one
-        // Base constructor that does pins its own block; these only pin the fork. All are past
-        // every address the deployment config names on the chain, with three exceptions.
-        // BaiBai's entrypoint on Base has no code at this block; its fixture pins its own.
+        // The Base and BSC constructors that read chain state pin their own blocks.
+        // BaiBai's entrypoint on Base and LunarBase V2's BSC core are newer than these defaults.
         // Kipseli's router and the DODO AMM V2 factory on BSC have no code at this block; their
         // constructors only check that the address is non-zero.
         if (chain.eq("base")) return 46_500_000;

@@ -61,6 +61,7 @@
   },
   "bsc": {
     "dodo_amm_v2": "0xD074E705a641F42558920e9A3CdFF00C70941C87",
+    "lunarbase_v2": "0x6EEcd15E2Fbab766F371609e693B77916273DBd9",
     "rfq:native": "0x6874a7766055cD0882f7a55Ed7852eDc58AD9D81",
     "uniswap_v3": "0x9833C03d2597210F51048310D9720C49cD7ab7dD"
   },

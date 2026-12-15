@@ -1,0 +1,22 @@
+[package]
+name = "bsc-lunarbase-v2"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "bsc_lunarbase_v2"
+crate-type = ["cdylib"]
+
+[dependencies]
+anyhow = "1.0.95"
+ethabi = "18.0.0"
+hex = "0.4.3"
+serde = { version = "1", features = ["derive"] }
+tiny-keccak = { version = "2", features = ["keccak"] }
+serde_json = "1.0.138"
+substreams = "0.5.22"
+substreams-ethereum = "0.9.9"
+tycho-substreams = "0.8.1"
+
+[target.wasm32-unknown-unknown.dependencies]
+getrandom = { version = "0.2", features = ["custom"] }

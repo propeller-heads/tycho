@@ -15,6 +15,7 @@ use tycho_simulation::{
             fluid::FluidV1,
             lido_v4::state::LidoV4State,
             lunarbase::LunarBaseState,
+            lunarbase_v2::LunarBaseV2State,
             pancakeswap_infinity_bin::state::PancakeswapInfinityBinState,
             pancakeswap_v2::state::PancakeswapV2State,
             ramses_v3::state::RamsesV3State,
@@ -147,6 +148,12 @@ pub fn register_protocol(
             decoder_context,
         ),
         "lunarbase" => stream_builder.exchange_with_decoder_context::<LunarBaseState>(
+            protocol_system,
+            tvl_filter,
+            None,
+            decoder_context,
+        ),
+        "lunarbase_v2" => stream_builder.exchange_with_decoder_context::<LunarBaseV2State>(
             protocol_system,
             tvl_filter,
             None,

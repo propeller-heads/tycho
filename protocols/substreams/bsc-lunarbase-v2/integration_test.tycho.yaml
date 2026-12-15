@@ -1,0 +1,61 @@
+harness: strict
+substreams_yaml_path: ./bsc-lunarbase-v2.yaml
+protocol_system: "lunarbase_v2"
+protocol_type_names:
+  - "lunarbase_v2_pool"
+module_name: "map_protocol_changes"
+balance_lens: LunarBaseV2Balances
+limits:
+  kind: hard
+tests:
+  # Bootstrap components are anchored to the last successful transaction
+  # of the first replayed block. All three lanes and Core are paused here.
+  - name: test_bsc_v2_bootstrap
+    start_block: 139501270
+    stop_block: 139501280
+    expected_components:
+      - id: "0x00008a130e1a6b9195c17818cacf5d9990aa1b990000000000000000"
+        tokens:
+          - "0x0000000000000000000000000000000000000000"
+          - "0x55d398326f99059ff775485246999027b3197955"
+        static_attributes:
+          core: "0x00008a130e1a6b9195c17818cacf5d9990aa1b99"
+          lane_id: "0x0000000000000000"
+          base: "0x0000000000000000000000000000000000000000"
+          cash: "0x55d398326f99059ff775485246999027b3197955"
+        state_attributes:
+          lane_paused: "0x01"
+          core_paused: "0x01"
+          principal_cash: "0x000000000000003635c9adc5dea00000"
+          cash_balance: "0x00000000000000000000000000000000000000000000003635c9adc5dea00000"
+        creation_tx: "0x27ada55a0ce0bd35dd53a80fab04394440620b8c0fe3ff1ac05c007d128694ba"
+      - id: "0x00008a130e1a6b9195c17818cacf5d9990aa1b990000000000000001"
+        tokens:
+          - "0x02fca66c1d1afb4e2a7884261eb00f63598a7436"
+          - "0x55d398326f99059ff775485246999027b3197955"
+        static_attributes:
+          core: "0x00008a130e1a6b9195c17818cacf5d9990aa1b99"
+          lane_id: "0x0000000000000001"
+          base: "0x02fca66c1d1afb4e2a7884261eb00f63598a7436"
+          cash: "0x55d398326f99059ff775485246999027b3197955"
+        state_attributes:
+          lane_paused: "0x01"
+          core_paused: "0x01"
+          principal_cash: "0x000000000000003635c9adc5dea00000"
+          cash_balance: "0x00000000000000000000000000000000000000000000003635c9adc5dea00000"
+        creation_tx: "0x27ada55a0ce0bd35dd53a80fab04394440620b8c0fe3ff1ac05c007d128694ba"
+      - id: "0x00008a130e1a6b9195c17818cacf5d9990aa1b990000000000000002"
+        tokens:
+          - "0x7130d2a12b9bcbfae4f2634d864a1ee1ce3ead9c"
+          - "0x55d398326f99059ff775485246999027b3197955"
+        static_attributes:
+          core: "0x00008a130e1a6b9195c17818cacf5d9990aa1b99"
+          lane_id: "0x0000000000000002"
+          base: "0x7130d2a12b9bcbfae4f2634d864a1ee1ce3ead9c"
+          cash: "0x55d398326f99059ff775485246999027b3197955"
+        state_attributes:
+          lane_paused: "0x01"
+          core_paused: "0x01"
+          principal_cash: "0x000000000000003635c9adc5dea00000"
+          cash_balance: "0x00000000000000000000000000000000000000000000003635c9adc5dea00000"
+        creation_tx: "0x27ada55a0ce0bd35dd53a80fab04394440620b8c0fe3ff1ac05c007d128694ba"

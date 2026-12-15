@@ -30,6 +30,7 @@ mod liquidity_party;
 mod liquorice;
 mod liquorice_fallback;
 mod lunarbase;
+mod lunarbase_v2;
 mod maverick_v2;
 mod metric;
 mod metric_fallback;

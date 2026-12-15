@@ -1,0 +1,27 @@
+[
+  {
+    "type": "event",
+    "name": "LaneAdded",
+    "anonymous": false,
+    "inputs": [{ "name": "asset", "type": "address", "indexed": true }]
+  },
+  {
+    "type": "event",
+    "name": "DiamondCut",
+    "anonymous": false,
+    "inputs": [
+      {
+        "name": "changes",
+        "type": "tuple[]",
+        "indexed": false,
+        "components": [
+          { "name": "facetAddress", "type": "address" },
+          { "name": "action", "type": "uint8" },
+          { "name": "functionSelectors", "type": "bytes4[]" }
+        ]
+      },
+      { "name": "init", "type": "address", "indexed": false },
+      { "name": "data", "type": "bytes", "indexed": false }
+    ]
+  }
+]

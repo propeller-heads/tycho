@@ -47,6 +47,7 @@ const FLUIDV1_BYTECODE_JSON: &str = include_str!("../fixtures/FluidV1.runtime.js
 const LIQUIDITYPARTY_BYTECODE_JSON: &str = include_str!("../fixtures/LiquidityParty.runtime.json");
 const BICONOMY_BYTECODE_JSON: &str = include_str!("../fixtures/Biconomy.runtime.json");
 const LUNARBASE_BYTECODE_JSON: &str = include_str!("../fixtures/LunarBase.runtime.json");
+const LUNARBASE_V2_BYTECODE_JSON: &str = include_str!("../fixtures/LunarBaseV2.runtime.json");
 const SKY_BYTECODE_JSON: &str = include_str!("../fixtures/Sky.runtime.json");
 const SLIPSTREAMS_BYTECODE_JSON: &str = include_str!("../fixtures/Slipstreams.runtime.json");
 const LIDO_V4_BYTECODE_JSON: &str = include_str!("../fixtures/LidoV4.runtime.json");
@@ -102,6 +103,7 @@ static EXECUTOR_MAPPING: LazyLock<HashMap<&'static str, &'static str>> = LazyLoc
 static CHAIN_SPECIFIC_EXECUTORS: LazyLock<HashMap<(Chain, &'static str), &'static str>> =
     LazyLock::new(|| {
         HashMap::from([
+            ((Chain::Bsc, "lunarbase_v2"), LUNARBASE_V2_BYTECODE_JSON),
             ((Chain::Bsc, "ring_swap_v2"), RING_SWAP_V2_BSC_BYTECODE_JSON),
             // The executor's factory immutable differs per chain, and it has no default chain.
             ((Chain::Ethereum, "dodo_amm_v2"), DODO_AMM_V2_ETHEREUM_BYTECODE_JSON),

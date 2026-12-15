@@ -31,14 +31,15 @@ use crate::encoding::{
             hashflow::HashflowSwapEncoder, hashflow_fallback::HashflowFallbackSwapEncoder,
             lido_v4::LidoV4SwapEncoder, liquidity_party::LiquidityPartySwapEncoder,
             liquorice::LiquoriceSwapEncoder, liquorice_fallback::LiquoriceFallbackSwapEncoder,
-            lunarbase::LunarBaseSwapEncoder, maverick_v2::MaverickV2SwapEncoder,
-            metric::MetricSwapEncoder, metric_fallback::MetricFallbackSwapEncoder,
-            native::NativeSwapEncoder, native_fallback::NativeFallbackSwapEncoder,
-            native_wrap::WrapSwapEncoder, pancakeswap_infinity::PancakeswapInfinitySwapEncoder,
-            propamm::PropAMMSwapEncoder, ring_swap_v2::RingSwapV2SwapEncoder,
-            rocketpool::RocketpoolSwapEncoder, sky::SkySwapEncoder,
-            slipstreams::SlipstreamsSwapEncoder, uniswap_v2::UniswapV2SwapEncoder,
-            uniswap_v3::UniswapV3SwapEncoder, uniswap_v4::UniswapV4SwapEncoder,
+            lunarbase::LunarBaseSwapEncoder, lunarbase_v2::LunarBaseV2SwapEncoder,
+            maverick_v2::MaverickV2SwapEncoder, metric::MetricSwapEncoder,
+            metric_fallback::MetricFallbackSwapEncoder, native::NativeSwapEncoder,
+            native_fallback::NativeFallbackSwapEncoder, native_wrap::WrapSwapEncoder,
+            pancakeswap_infinity::PancakeswapInfinitySwapEncoder, propamm::PropAMMSwapEncoder,
+            ring_swap_v2::RingSwapV2SwapEncoder, rocketpool::RocketpoolSwapEncoder,
+            sky::SkySwapEncoder, slipstreams::SlipstreamsSwapEncoder,
+            uniswap_v2::UniswapV2SwapEncoder, uniswap_v3::UniswapV3SwapEncoder,
+            uniswap_v4::UniswapV4SwapEncoder,
         },
     },
     swap_encoder::SwapEncoder,
@@ -297,6 +298,9 @@ impl SwapEncoderRegistry {
             "erc4626" => Box::new(ERC4626SwapEncoder::new(executor_address, self.chain, config)?),
             "lunarbase" => {
                 Box::new(LunarBaseSwapEncoder::new(executor_address, self.chain, config)?)
+            }
+            "lunarbase_v2" => {
+                Box::new(LunarBaseV2SwapEncoder::new(executor_address, self.chain, config)?)
             }
             NATIVE_WRAPPER_PROTOCOL_SYSTEM => {
                 Box::new(WrapSwapEncoder::new(executor_address, self.chain, config)?)
