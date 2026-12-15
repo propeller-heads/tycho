@@ -198,8 +198,10 @@ impl From<SwapError> for SimulationError {
         match value {
             SwapError::DebtRatioGuard { .. } |
             SwapError::MaxUtilization { .. } |
-            SwapError::OperateAmountTooSmall { .. } => Self::InvalidInput(value.to_string(), None),
-            SwapError::TokenDecimalsOutOfRange { .. } => Self::RecoverableError(value.to_string()),
+            SwapError::OperateAmountTooSmall { .. } |
+            SwapError::TokenDecimalsOutOfRange { .. } => {
+                Self::InvalidInput(value.to_string(), None)
+            }
             SwapError::InsufficientReserve |
             SwapError::InsufficientBorrowable |
             SwapError::InsufficientWithdrawable |
@@ -4567,6 +4569,30 @@ mod max_utilization_test {
             .unwrap();
         assert_eq!(limit_in, BigUint::from(1_436_574_808_358u64));
         assert_max_utilization_rejects(quote(&pool, CHAIN_MAX_USDC_IN, &usdc, &gho));
+    }
+
+    // Decimals 10 in a token's config is a storage-update threshold Liquidity never rewrote: every
+    // operate on the token reverts with FluidLiquidityError(11026) until an admin rewrites it.
+    #[test]
+    fn test_token_with_stale_decimals_quotes_nothing() {
+        let (mut pool, gho, usdc) = gho_usdc(true);
+        let liquidity = pool.liquidity.as_mut().unwrap();
+        let decimals_bits = U256::from(0x1fu8) << 44usize;
+        let usdc_config = &mut liquidity.tokens[1].exchange_prices_and_config;
+        *usdc_config = (*usdc_config & !decimals_bits) | (U256::from(10u8) << 44usize);
+
+        let err = pool
+            .get_amount_out(BigUint::from(10u128.pow(18)), &gho, &usdc)
+            .unwrap_err();
+        assert!(
+            matches!(&err, SimulationError::InvalidInput(msg, _) if msg.contains("stored decimals are 10")),
+            "{err:?}"
+        );
+        assert_eq!(
+            pool.get_limits(usdc.address, gho.address)
+                .unwrap(),
+            (BigUint::ZERO, BigUint::ZERO)
+        );
     }
 
     #[test]
