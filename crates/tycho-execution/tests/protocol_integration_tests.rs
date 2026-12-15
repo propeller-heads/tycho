@@ -5649,3 +5649,50 @@ fn test_split_encoding_strategy_dodo_amm_v2() {
         ],
     );
 }
+
+/// Sell native BNB for USDT, then spend the proceeds on BTCB on the same V2 core.
+#[test]
+fn test_sequential_encoding_strategy_lunarbase_v2() {
+    let core = "0x00008a130e1a6b9195c17818cacf5d9990aa1b99";
+    let bnb = Bytes::zero(20);
+    let btcb = Bytes::from("0x7130d2a12b9bcbfae4f2634d864a1ee1ce3ead9c");
+    let cash = Bytes::from("0x55d398326f99059ff775485246999027b3197955");
+    let lane = |id: u64, base: &Bytes| ProtocolComponent {
+        id: format!("{core}{id:016x}"),
+        chain: Chain::Bsc,
+        protocol_system: "lunarbase_v2".into(),
+        tokens: vec![base.clone(), cash.clone()],
+        static_attributes: HashMap::from([
+            ("core".into(), Bytes::from(core)),
+            ("lane_id".into(), Bytes::from(id.to_be_bytes().as_slice())),
+            ("base".into(), base.clone()),
+            ("cash".into(), cash.clone()),
+        ]),
+        ..Default::default()
+    };
+    let sell = Swap::new(
+        lane(0, &bnb),
+        default_token(bnb.clone()),
+        default_token(cash.clone()),
+        BigUint::ZERO,
+    );
+    let buy =
+        Swap::new(lane(2, &btcb), default_token(cash), default_token(btcb.clone()), BigUint::ZERO);
+    let solution = Solution::new(
+        bob_address(),
+        bob_address(),
+        bnb,
+        btcb,
+        BigUint::from(10_000_000_000_000_000u64),
+        BigUint::from(u128::MAX),
+        BigUint::from(1u8),
+        vec![sell, buy],
+    );
+    write_solution_calldata(
+        "test_sequential_encoding_strategy_lunarbase_v2",
+        Chain::Bsc,
+        &solution,
+        None,
+        0,
+    );
+}

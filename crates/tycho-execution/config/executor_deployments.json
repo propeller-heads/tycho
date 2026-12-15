@@ -555,6 +555,12 @@
       "contract": "LunarBaseExecutor",
       "args": []
     },
+    "lunarbase_v2": {
+      "contract": "LunarBaseV2Executor",
+      "args": [
+        "0x00008A130e1a6B9195c17818cACF5d9990AA1B99"
+      ]
+    },
     "native_wrapper": {
       "contract": "NativeWrapExecutor",
       "args": [
