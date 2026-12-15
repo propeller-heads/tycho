@@ -4822,28 +4822,76 @@ mod stored_center_price_test {
             .is_ok());
     }
 
+    /// The Ethereum weETH/ETH dex 0x86f874212335Af27C41cDb855C2255543d1499cE at block 26599895:
+    /// its `getPoolReservesAdjusted` output, `dexVariables`, and weETH's Liquidity words. Its
+    /// swaps price at 1110244337019768900685117995, while `dexVariables` stores
+    /// 1110220097710690824771076096, 2.2e-5 lower.
+    const WEETH_ETH_RESOLVER: &str = include_str!("testdata/eth_0xcd5f_resolver_26599895.hex");
+    const WEETH_ETH_DEX_VARIABLES: &str =
+        "0x000000000000000000070000f0d634d167cb2d200c75cae04de275cadf559c74";
+    const WEETH: [&str; 3] = [
+        "0x000000000000000746a528800000000746a5288001ac6769ec01200003e80000",
+        "0x0000000000000000000000000000000000000000000000008a9ee78f796ec511",
+        "0x0",
+    ];
+
+    // On a fork of 26599895, `swapIn(false, 1e18, ...)` on weETH/ETH leaves `dexVariables` holding
+    // the center price 1110244336732403679121899520: the swap's own center price rounded down to a
+    // 32-bit big number, which a second swap in the transaction is checked against.
     #[test]
     fn test_swap_stores_its_center_price_for_the_next_hop() {
-        let (pool, wsteth, eth) = wsteth_eth();
+        let bytes = alloy::hex::decode(WEETH_ETH_RESOLVER.trim()).unwrap();
+        let state = vm::decode_reserves(&bytes, TIMESTAMP_26599895).unwrap();
+        let token = |address: &str| {
+            let address = Bytes::from_str(address).unwrap();
+            Token::new(&address, "T", 18, 0, &[Some(0)], Chain::Ethereum, 100)
+        };
+        let weeth = token("0xCd5fE23C85820F7B72D0926FC9b05b43E359b7ee");
+        let eth = token("0x0000000000000000000000000000000000000000");
+        let pool = FluidV1::new(
+            &Bytes::from_str("0x86f874212335Af27C41cDb855C2255543d1499cE").unwrap(),
+            &eth,
+            &weeth,
+            state.collateral_reserves,
+            state.debt_reserves,
+            state.dex_limits,
+            state.center_price,
+            state.fee,
+            state.sync_time,
+        )
+        .with_liquidity(LiquidityState {
+            // dexVariables2 at 26599895 holds a 25% revenue cut.
+            revenue_cut_percent: U256::from(25u8),
+            stored_center_price: decode_stored_center_price(
+                U256::from_str(WEETH_ETH_DEX_VARIABLES).unwrap(),
+            ),
+            tokens: [liquidity_token(WEETH), liquidity_token(ETH)],
+        });
+        let stored_before = pool
+            .liquidity
+            .as_ref()
+            .unwrap()
+            .stored_center_price;
+        assert_eq!(stored_before, U256::from_str("1110220097710690824771076096").unwrap());
 
         let result = pool
-            .get_amount_out(BigUint::from(10u128.pow(18)), &eth, &wsteth)
+            .get_amount_out(BigUint::from(10u128.pow(18)), &eth, &weeth)
             .unwrap();
+        // The fork swap's output.
+        assert_eq!(result.amount, BigUint::from(901_117_576_017_000_000u64));
         let new_state = result
             .new_state
             .as_any()
             .downcast_ref::<FluidV1>()
             .unwrap();
 
-        // `toBigNumber(centerPrice, 32, 8, ROUND_DOWN)` of the swap's center price, which is the
-        // value `dexVariables` holds on chain.
         assert_eq!(
             new_state
                 .liquidity
                 .as_ref()
                 .unwrap()
                 .stored_center_price,
-            U256::from_str("1251553554826640948413333504").unwrap()
+            U256::from_str("1110244336732403679121899520").unwrap()
         );
     }
 }
