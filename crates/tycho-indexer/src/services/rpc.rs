@@ -110,12 +110,11 @@ impl ResponseError for RpcError {
 
 /// Clears `handler`'s pause-dependent response caches each time `changes` is notified, until its
 /// sender is dropped. Several changes that arrive during one clear trigger a single further clear.
-pub async fn clear_caches_on_pause_change<G, T>(
-    handler: web::Data<RpcHandler<G, T>>,
+pub async fn clear_caches_on_pause_change<G>(
+    handler: web::Data<RpcHandler<G>>,
     mut changes: watch::Receiver<()>,
 ) where
     G: Gateway,
-    T: EntryPointTracer + Sync,
 {
     while changes.changed().await.is_ok() {
         debug!("Admin pauses changed; clearing the pause-dependent response caches");
@@ -1693,9 +1692,7 @@ pub const DEFAULT_READY_HEAD_TOLERANCE: chrono::Duration = chrono::Duration::sec
          ("apiKey" = [])
     )
 )]
-pub async fn health<G: Gateway, T: EntryPointTracer>(
-    handler: web::Data<RpcHandler<G, T>>,
-) -> HttpResponse {
+pub async fn health<G: Gateway>(handler: web::Data<RpcHandler<G>>) -> HttpResponse {
     match lead_unconfirmed(handler.writer_status.as_ref()) {
         Some(reason) => HttpResponse::ServiceUnavailable().json(dto::Health::NotReady(reason)),
         None => HttpResponse::Ok().json(dto::Health::Ready),
@@ -1729,9 +1726,7 @@ fn lead_unconfirmed(writer_status: Option<&WriterStatus>) -> Option<String> {
          ("apiKey" = [])
     )
 )]
-pub async fn ready<G: Gateway, T: EntryPointTracer>(
-    handler: web::Data<RpcHandler<G, T>>,
-) -> HttpResponse {
+pub async fn ready<G: Gateway>(handler: web::Data<RpcHandler<G>>) -> HttpResponse {
     match not_ready_reason(&handler) {
         Some(reason) => HttpResponse::ServiceUnavailable().json(dto::Health::NotReady(reason)),
         None => HttpResponse::Ok().json(dto::Health::Ready),
@@ -1739,7 +1734,7 @@ pub async fn ready<G: Gateway, T: EntryPointTracer>(
 }
 
 /// Returns why this process is not ready, or `None` when it is.
-fn not_ready_reason<G: Gateway, T: EntryPointTracer>(handler: &RpcHandler<G, T>) -> Option<String> {
+fn not_ready_reason<G: Gateway>(handler: &RpcHandler<G>) -> Option<String> {
     if let Some(reason) = lead_unconfirmed(handler.writer_status.as_ref()) {
         return Some(reason);
     }

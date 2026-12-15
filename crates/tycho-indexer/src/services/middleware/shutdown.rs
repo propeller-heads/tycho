@@ -5,7 +5,7 @@ use actix_web::{
     middleware::Next,
     web,
 };
-use tycho_common::{storage::Gateway, traits::EntryPointTracer};
+use tycho_common::storage::Gateway;
 
 use crate::services::rpc::RpcHandler;
 
@@ -17,17 +17,16 @@ use crate::services::rpc::RpcHandler;
 ///
 /// While the process runs, and in an app without an [`RpcHandler`], every response passes through
 /// unchanged.
-pub(in crate::services) async fn close_connection_on_shutdown<G, T, B>(
+pub(in crate::services) async fn close_connection_on_shutdown<G, B>(
     req: ServiceRequest,
     next: Next<B>,
 ) -> Result<ServiceResponse<B>, actix_web::Error>
 where
     G: Gateway + 'static,
-    T: EntryPointTracer + Sync + 'static,
     B: MessageBody + 'static,
 {
     let shutting_down = req
-        .app_data::<web::Data<RpcHandler<G, T>>>()
+        .app_data::<web::Data<RpcHandler<G>>>()
         .is_some_and(|rpc| rpc.is_shutting_down());
     let mut response = next.call(req).await?;
     if shutting_down {

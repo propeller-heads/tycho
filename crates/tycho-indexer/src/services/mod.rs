@@ -412,9 +412,7 @@ where
                 // Enable zstd compression while being backwards compatible with clients that do not
                 .wrap(compression_middleware())
                 .wrap(RequestTracing::new())
-                .wrap(actix_middleware::from_fn(
-                    close_connection_on_shutdown::<G, EVMEntrypointService, _>,
-                ))
+                .wrap(actix_middleware::from_fn(close_connection_on_shutdown::<G, _>))
                 .app_data(rpc_data.clone())
                 .service(
                     web::resource(format!("/{}/contract_state", self.prefix))
@@ -438,11 +436,11 @@ where
                 )
                 .service(
                     web::resource(format!("/{}/health", self.prefix))
-                        .route(web::get().to(rpc::health::<G, EVMEntrypointService>)),
+                        .route(web::get().to(rpc::health::<G>)),
                 )
                 .service(
                     web::resource(format!("/{}/ready", self.prefix))
-                        .route(web::get().to(rpc::ready::<G, EVMEntrypointService>)),
+                        .route(web::get().to(rpc::ready::<G>)),
                 )
                 .service(
                     web::resource(format!("/{}/protocol_systems", self.prefix))
