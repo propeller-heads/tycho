@@ -4458,6 +4458,36 @@ mod debt_guard_test {
         "2000000000000000000000000000",
         None
     )]
+    // The floor on chain, with the checks contract called directly on a fork of 26599895 after
+    // overriding the dex's raw borrows in Liquidity: 1 BTC (1e8 raw) of WBTC debt on WBTC/cbBTC
+    // needs 171_380 raw of cbBTC debt, and 1 USDC (1e6 raw) on USDC/USDT
+    // 0x667701e51B4D1Ca244F17C78F7aB8744B4C99F9B needs 1_572 raw of USDT; one raw unit less
+    // reverts with FluidLiquidityError(13001). Both bind on the floor, in 12-decimal units, well
+    // above the 1/1000 ratio. Debts are raw borrows times the borrow exchange price, floored.
+    #[case::floor_8_decimals_passes(
+        1_028_624_510_000,
+        1_755_350_000,
+        "998499999848481969944920064",
+        None
+    )]
+    #[case::floor_8_decimals_rejects(
+        1_028_624_510_000,
+        1_755_340_000,
+        "998499999848481969944920064",
+        Some(DebtGuardCause::BelowMinimumDebt)
+    )]
+    #[case::floor_6_decimals_passes(
+        1_246_358_000_000,
+        1_934_000_000,
+        "999999999725139423651692544",
+        None
+    )]
+    #[case::floor_6_decimals_rejects(
+        1_246_358_000_000,
+        1_933_000_000,
+        "999999999725139423651692544",
+        Some(DebtGuardCause::BelowMinimumDebt)
+    )]
     fn test_verify_protocol_checks(
         #[case] token0_debt: u128,
         #[case] token1_debt: u128,
