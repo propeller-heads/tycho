@@ -35,3 +35,16 @@ pub(crate) fn raw_target_price(target: &Price, tolerance: f64, fee_pips: u32) ->
     (numerator.bits() <= MAX_PRICE_BITS && denominator.bits() <= MAX_PRICE_BITS)
         .then(|| Price::new(numerator, denominator))
 }
+
+/// Whether a native swap toward a target price stands instead of falling back to the numerical
+/// search: its final spot price lies in the band `[target, target * (1 + tolerance)]`, or it
+/// stopped at the end of the known ticks, past which no swap moves the price.
+pub(crate) fn keeps_native_swap(
+    final_spot: f64,
+    target: f64,
+    tolerance: f64,
+    stopped_at_end_of_ticks: bool,
+) -> bool {
+    let outside_band = final_spot < target || final_spot > target * (1.0 + tolerance);
+    !outside_band || stopped_at_end_of_ticks
+}

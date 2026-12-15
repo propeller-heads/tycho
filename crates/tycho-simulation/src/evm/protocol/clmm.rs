@@ -4,7 +4,9 @@ use tycho_common::simulation::{errors::SimulationError, protocol_sim::Price};
 
 use crate::evm::protocol::{
     u256_num::{biguint_to_uint, u256_to_biguint},
-    utils::uniswap::{sqrt_price_math::get_reachable_sqrt_price_limit_u256, SwapResults},
+    utils::uniswap::{
+        sqrt_price_math::get_reachable_sqrt_price_limit_u256, tick_list::TickList, SwapResults,
+    },
 };
 
 // U160_MAX = 2^160 - 1, used for "infinite" swap amounts in swap_to_price
@@ -17,6 +19,8 @@ const U160_MAX: U256 = U256::from_limbs([u64::MAX, u64::MAX, u64::MAX >> 32, 0])
 ///
 /// # Arguments
 /// * `sqrt_price` - Current sqrt price of the pool in Q96 format
+/// * `ticks` - The pool's initialized ticks. If the target price lies past the end of the known
+///   ticks, the swap stops there and returns the amounts in and out up to that point.
 /// * `zero_for_one` - Whether the swap sells token 0 for token 1
 /// * `target_price` - Target price as token_out/token_in (tycho convention)
 /// * `fee_pips` - Total fee in pips (1/1_000_000)
@@ -28,6 +32,7 @@ const U160_MAX: U256 = U256::from_limbs([u64::MAX, u64::MAX, u64::MAX >> 32, 0])
 /// A tuple containing (amount_in, amount_out, SwapResults)
 pub fn clmm_swap_to_price<F>(
     sqrt_price: U256,
+    ticks: &TickList,
     zero_for_one: bool,
     target_price: &Price,
     fee_pips: u32,
@@ -37,7 +42,7 @@ pub fn clmm_swap_to_price<F>(
 where
     F: FnOnce(I256, U256) -> Result<SwapResults, SimulationError>,
 {
-    let Some(sqrt_price_limit) = get_reachable_sqrt_price_limit_u256(
+    let Some(target_sqrt_price) = get_reachable_sqrt_price_limit_u256(
         zero_for_one,
         sqrt_price,
         biguint_to_uint(&target_price.numerator)?,
@@ -47,6 +52,14 @@ where
     else {
         return Err(SimulationError::InvalidInput(
             "Target price is unreachable (already below current spot price)".to_string(),
+            None,
+        ));
+    };
+    let Some(sqrt_price_limit) =
+        sqrt_price_limit_within_ticks(sqrt_price, ticks, zero_for_one, target_sqrt_price)?
+    else {
+        return Err(SimulationError::InvalidInput(
+            "Target price is unreachable (the current price is at or past the end of the known ticks)".to_string(),
             None,
         ));
     };
@@ -89,6 +102,7 @@ where
 )]
 pub fn clmm_swap_to_price_u256<F>(
     sqrt_price: U256,
+    ticks: &TickList,
     zero_for_one: bool,
     target_num: U256,
     target_den: U256,
@@ -99,13 +113,18 @@ pub fn clmm_swap_to_price_u256<F>(
 where
     F: FnOnce(I256, U256) -> Result<SwapResults, SimulationError>,
 {
-    let Some(sqrt_price_limit) = get_reachable_sqrt_price_limit_u256(
+    let Some(target_sqrt_price) = get_reachable_sqrt_price_limit_u256(
         zero_for_one,
         sqrt_price,
         target_num,
         target_den,
         U256::from(fee_pips),
     )?
+    else {
+        return Ok(None);
+    };
+    let Some(sqrt_price_limit) =
+        sqrt_price_limit_within_ticks(sqrt_price, ticks, zero_for_one, target_sqrt_price)?
     else {
         return Ok(None);
     };
@@ -135,6 +154,30 @@ where
     }
 
     Ok(Some((amount_in, amount_out)))
+}
+
+/// The price limit of a swap from `sqrt_price` toward `target_sqrt_price`, moved back to the end of
+/// the known ticks when the target lies past it. Past that end the swap either fails with
+/// `Ticks exceeded` or swaps nothing more, so stopping there keeps the amounts swapped across
+/// every known tick.
+///
+/// Returns `None` if the swap would refuse the limit because it equals `sqrt_price` or lies in the
+/// opposite direction.
+fn sqrt_price_limit_within_ticks(
+    sqrt_price: U256,
+    ticks: &TickList,
+    zero_for_one: bool,
+    target_sqrt_price: U256,
+) -> Result<Option<U256>, SimulationError> {
+    let end_sqrt_price = ticks.sqrt_price_at_safe_tick(zero_for_one)?;
+    let (limit, moves_price) = if zero_for_one {
+        let limit = target_sqrt_price.max(end_sqrt_price);
+        (limit, limit < sqrt_price)
+    } else {
+        let limit = target_sqrt_price.min(end_sqrt_price);
+        (limit, limit > sqrt_price)
+    };
+    Ok(moves_price.then_some(limit))
 }
 
 #[cfg(test)]

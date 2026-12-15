@@ -548,6 +548,7 @@ impl ProtocolSim for RamsesV3State {
                 let zero_for_one = params.token_in().address < params.token_out().address;
                 let (amount_in, amount_out, swap_result) = clmm_swap_to_price(
                     self.sqrt_price,
+                    &self.ticks,
                     zero_for_one,
                     target,
                     self.fee,
@@ -581,6 +582,7 @@ impl ProtocolSim for RamsesV3State {
         let zero_for_one = token_in.address < token_out.address;
         let res = clmm_swap_to_price_u256(
             self.sqrt_price,
+            &self.ticks,
             zero_for_one,
             U256::from_limbs(target_num),
             U256::from_limbs(target_den),
