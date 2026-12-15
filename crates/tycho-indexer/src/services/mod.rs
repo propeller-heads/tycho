@@ -63,10 +63,6 @@ pub struct ServicesBuilder<G> {
     prefix: String,
     port: u16,
     bind: String,
-    #[cfg_attr(
-        not(feature = "jemalloc"),
-        expect(dead_code, reason = "the admin routes will use it")
-    )]
     api_key: String,
     extractor_handles: ws::MessageSenderMap,
     db_gateway: G,
