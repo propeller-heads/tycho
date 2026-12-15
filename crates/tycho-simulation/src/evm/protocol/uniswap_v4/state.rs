@@ -1529,12 +1529,11 @@ impl ProtocolSim for UniswapV4State {
 
                 let (amount_in, amount_out, swap_result) = clmm_swap_to_price(
                     self.sqrt_price,
-                    &params.token_in().address,
-                    &params.token_out().address,
+                    zero_for_one,
                     target,
                     fee_pips,
                     Sign::Negative, // V4 uses negative for exact input
-                    |zero_for_one, amount_specified, sqrt_price_limit| {
+                    |amount_specified, sqrt_price_limit| {
                         self.swap(
                             zero_for_one,
                             amount_specified,
@@ -1577,13 +1576,12 @@ impl ProtocolSim for UniswapV4State {
             .calculate_swap_fees_pips(zero_for_one, None)?;
         let res = clmm_swap_to_price_u256(
             self.sqrt_price,
-            &token_in.address,
-            &token_out.address,
+            zero_for_one,
             U256::from_limbs(target_num),
             U256::from_limbs(target_den),
             fee_pips,
             Sign::Negative,
-            |zero_for_one, amount_specified, sqrt_price_limit| {
+            |amount_specified, sqrt_price_limit| {
                 self.swap(zero_for_one, amount_specified, Some(sqrt_price_limit), None, None)
             },
         )?;

@@ -1,9 +1,6 @@
 use alloy::primitives::{Sign, I256, U256};
 use num_bigint::BigUint;
-use tycho_common::{
-    simulation::{errors::SimulationError, protocol_sim::Price},
-    Bytes,
-};
+use tycho_common::simulation::{errors::SimulationError, protocol_sim::Price};
 
 use crate::evm::protocol::{
     u256_num::{biguint_to_uint, u256_to_biguint},
@@ -20,29 +17,26 @@ const U160_MAX: U256 = U256::from_limbs([u64::MAX, u64::MAX, u64::MAX >> 32, 0])
 ///
 /// # Arguments
 /// * `sqrt_price` - Current sqrt price of the pool in Q96 format
-/// * `token_in` - Token being sold
-/// * `token_out` - Token being bought
+/// * `zero_for_one` - Whether the swap sells token 0 for token 1
 /// * `target_price` - Target price as token_out/token_in (tycho convention)
 /// * `fee_pips` - Total fee in pips (1/1_000_000)
 /// * `amount_sign` - Sign for the amount_specified (Positive for V3, Negative for V4)
-/// * `swap_fn` - Closure that performs the actual swap operation
+/// * `swap_fn` - Closure that swaps `amount_specified` in the direction `zero_for_one`, stopping at
+///   `sqrt_price_limit`
 ///
 /// # Returns
 /// A tuple containing (amount_in, amount_out, SwapResults)
 pub fn clmm_swap_to_price<F>(
     sqrt_price: U256,
-    token_in: &Bytes,
-    token_out: &Bytes,
+    zero_for_one: bool,
     target_price: &Price,
     fee_pips: u32,
     amount_sign: Sign,
     swap_fn: F,
 ) -> Result<(BigUint, BigUint, SwapResults), SimulationError>
 where
-    F: FnOnce(bool, I256, U256) -> Result<SwapResults, SimulationError>,
+    F: FnOnce(I256, U256) -> Result<SwapResults, SimulationError>,
 {
-    let zero_for_one = token_in < token_out;
-
     let Some(sqrt_price_limit) = get_reachable_sqrt_price_limit_u256(
         zero_for_one,
         sqrt_price,
@@ -66,7 +60,7 @@ where
     // Call the provided swap function
     // The swap function should already ensure that the sqrt price result is on the correct side of
     // the sqrt_price_limit
-    let result = swap_fn(zero_for_one, amount_specified, sqrt_price_limit)?;
+    let result = swap_fn(amount_specified, sqrt_price_limit)?;
 
     // Calculate amount_in from amount consumed: amount_in = amount_specified - amount_remaining
     let amount_in = (result.amount_specified - result.amount_remaining)
@@ -95,8 +89,7 @@ where
 )]
 pub fn clmm_swap_to_price_u256<F>(
     sqrt_price: U256,
-    token_in: &Bytes,
-    token_out: &Bytes,
+    zero_for_one: bool,
     target_num: U256,
     target_den: U256,
     fee_pips: u32,
@@ -104,10 +97,8 @@ pub fn clmm_swap_to_price_u256<F>(
     swap_fn: F,
 ) -> Result<Option<(U256, U256)>, SimulationError>
 where
-    F: FnOnce(bool, I256, U256) -> Result<SwapResults, SimulationError>,
+    F: FnOnce(I256, U256) -> Result<SwapResults, SimulationError>,
 {
-    let zero_for_one = token_in < token_out;
-
     let Some(sqrt_price_limit) = get_reachable_sqrt_price_limit_u256(
         zero_for_one,
         sqrt_price,
@@ -124,7 +115,7 @@ where
             SimulationError::InvalidInput("I256 overflow: U160_MAX".to_string(), None)
         })?;
 
-    let result = swap_fn(zero_for_one, amount_specified, sqrt_price_limit)?;
+    let result = swap_fn(amount_specified, sqrt_price_limit)?;
 
     let amount_in = (result.amount_specified - result.amount_remaining)
         .abs()

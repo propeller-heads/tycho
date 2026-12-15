@@ -560,14 +560,14 @@ impl ProtocolSim for UniswapV3State {
                 min_amount_in: _,
                 max_amount_in: _,
             } => {
+                let zero_for_one = params.token_in().address < params.token_out().address;
                 let (amount_in, amount_out, swap_result) = clmm_swap_to_price(
                     self.sqrt_price,
-                    &params.token_in().address,
-                    &params.token_out().address,
+                    zero_for_one,
                     target,
                     self.fee,
                     Sign::Positive,
-                    |zero_for_one, amount_specified, sqrt_price_limit| {
+                    |amount_specified, sqrt_price_limit| {
                         self.swap(zero_for_one, amount_specified, Some(sqrt_price_limit))
                     },
                 )?;
@@ -593,15 +593,15 @@ impl ProtocolSim for UniswapV3State {
         if self.liquidity == 0 {
             return Ok(None);
         }
+        let zero_for_one = token_in.address < token_out.address;
         let res = clmm_swap_to_price_u256(
             self.sqrt_price,
-            &token_in.address,
-            &token_out.address,
+            zero_for_one,
             U256::from_limbs(target_num),
             U256::from_limbs(target_den),
             self.fee,
             Sign::Positive,
-            |zero_for_one, amount_specified, sqrt_price_limit| {
+            |amount_specified, sqrt_price_limit| {
                 self.swap(zero_for_one, amount_specified, Some(sqrt_price_limit))
             },
         )?;

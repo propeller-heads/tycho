@@ -133,14 +133,14 @@ impl VelodromeSlipstreamsState {
         let Some(limit) = raw_target_price(target, tolerance, 0) else {
             return crate::evm::query_pool_swap::query_pool_swap(self, params);
         };
+        let zero_for_one = token_in.address < token_out.address;
         let Ok((amount_in, amount_out, result)) = clmm_swap_to_price(
             self.sqrt_price,
-            &token_in.address,
-            &token_out.address,
+            zero_for_one,
             &limit,
             0,
             Sign::Positive,
-            |zero_for_one, amount_specified, sqrt_price_limit| {
+            |amount_specified, sqrt_price_limit| {
                 self.swap(zero_for_one, amount_specified, Some(sqrt_price_limit))
             },
         ) else {
