@@ -83,6 +83,17 @@ mod constant {
     pub const B_I1E12: U256 = U256::from_limbs([1_000_000_000_000, 0, 0, 0]);
     pub const FOUR_DECIMALS: U256 = U256::from_limbs([10_000, 0, 0, 0]);
     pub const SECONDS_PER_YEAR: U256 = U256::from_limbs([31_536_000, 0, 0, 0]);
+    /// Liquidity's `MAX_NEW_AMOUNT_WHEN_RATIO_CHECK` (2^80): `_checkMaxOperateAmountRatio` only
+    /// rejects an operate amount above it.
+    pub const OPERATE_RATIO_CHECK_MIN_AMOUNT: U256 = U256::from_limbs([0, 1 << 16, 0, 0]);
+    /// Liquidity's `MAX_NEW_VS_EXISTING_TOTAL_AMOUNT_RATIO_DEPOSIT_BORROW`.
+    pub const MAX_DEPOSIT_BORROW_RATIO: U256 = U256::from_limbs([10_000, 0, 0, 0]);
+    /// Liquidity's `MAX_NEW_VS_EXISTING_TOTAL_AMOUNT_RATIO_WITHDRAW_PAYBACK`.
+    pub const MAX_WITHDRAW_PAYBACK_RATIO: U256 = U256::from_limbs([2, 0, 0, 0]);
+    /// Liquidity's `DEFAULT_COEFFICIENT_SIZE`, the coefficient bits of its stored totals.
+    pub const TOTAL_AMOUNT_COEFFICIENT_BITS: usize = 56;
+    /// `DexT1`'s 32-bit coefficient of the prices it stores in `dexVariables`.
+    pub const DEX_PRICE_COEFFICIENT_BITS: usize = 32;
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -164,9 +175,11 @@ impl LiquidityState {
         if timestamp != oracle.last_swap_timestamp {
             oracle.price_before_last_swap_block = oracle.last_swap_price;
             oracle.last_swap_timestamp = timestamp;
-            self.stored_center_price = stored_big_number(center_price);
+            self.stored_center_price =
+                stored_big_number(center_price, constant::DEX_PRICE_COEFFICIENT_BITS);
         }
-        oracle.last_swap_price = stored_big_number(swap_price);
+        oracle.last_swap_price =
+            stored_big_number(swap_price, constant::DEX_PRICE_COEFFICIENT_BITS);
     }
 }
 
@@ -267,6 +280,11 @@ enum SwapError {
          bps of utilization, above its max of {max_utilization}"
     )]
     MaxUtilization { utilization: U256, max_utilization: U256 },
+    #[error(
+        "Liquidity rejects a {leg} of {amount} above 2^80 and past its ratio to the dex mode's \
+         total of {total} (both in Liquidity's units for that mode)"
+    )]
+    OperateAmountRatioExcess { leg: OperateLeg, amount: U256, total: U256 },
     #[error("Arithmetic overflow in the Liquidity checks")]
     Overflow,
 }
@@ -276,6 +294,7 @@ impl From<SwapError> for SimulationError {
         match value {
             SwapError::DebtRatioGuard { .. } |
             SwapError::MaxUtilization { .. } |
+            SwapError::OperateAmountRatioExcess { .. } |
             SwapError::OperateAmountTooSmall { .. } |
             SwapError::TokenDecimalsOutOfRange { .. } => {
                 Self::InvalidInput(value.to_string(), None)
@@ -361,8 +380,9 @@ struct LiquidityChecks {
     oracle_reference_price: U256,
     /// The swap's price as the dex computes it, set once the oracle check passes.
     swap_price: Option<U256>,
+    /// The input token's Liquidity totals, updated by the swap's deposit and payback.
     in_token: LiquidityTokenData,
-    /// The output token's Liquidity totals, updated by the swap.
+    /// The output token's Liquidity totals, updated by the swap's withdraw and borrow.
     out_token: LiquidityTokenData,
     /// The time Liquidity accrues interest to: the execution block's timestamp.
     timestamp: u64,
@@ -382,6 +402,79 @@ pub(super) struct LiquidityTokenData {
     pub(super) swap_borrowed: U256,
     /// Withdrawn by earlier swaps on this state, in token units scaled by 1e12.
     pub(super) swap_withdrawn: U256,
+    /// How Liquidity books the dex's supply of the token (bit 0 of `_userSupplyData[dex][token]`,
+    /// mapping slot 8).
+    pub(super) dex_supply_mode: PositionMode,
+    /// How Liquidity books the dex's borrow of the token (bit 0 of `_userBorrowData[dex][token]`,
+    /// mapping slot 9).
+    pub(super) dex_borrow_mode: PositionMode,
+    /// Lower bounds of the totals the dex's operates move, after earlier swaps on this state;
+    /// `None` until a swap moves them, when `total_amounts` holds them.
+    pub(super) swap_mode_totals: Option<ModeTotals>,
+}
+
+/// Whether Liquidity books a user's supply or borrow of a token with interest, in raw amounts
+/// against the token's with-interest total, or interest-free, in token units against the
+/// interest-free total. Bit 0 of the user's `_userSupplyData` or `_userBorrowData` word.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) enum PositionMode {
+    WithInterest,
+    InterestFree,
+}
+
+impl PositionMode {
+    pub(super) fn of_user_data(user_data: U256) -> Self {
+        if user_data.bit(0) {
+            Self::WithInterest
+        } else {
+            Self::InterestFree
+        }
+    }
+}
+
+/// A token's supply and borrow totals in the dex's modes (`PositionMode`): the raw
+/// with-interest totals or the interest-free ones, as Liquidity stores them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct ModeTotals {
+    supply: U256,
+    borrow: U256,
+}
+
+/// One leg of a Liquidity operate: the dex's input operate deposits and pays back, its output
+/// operate withdraws and borrows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OperateLeg {
+    Deposit,
+    Withdraw,
+    Borrow,
+    Payback,
+}
+
+impl OperateLeg {
+    fn supplies(self) -> bool {
+        match self {
+            Self::Deposit | Self::Withdraw => true,
+            Self::Borrow | Self::Payback => false,
+        }
+    }
+
+    fn adds(self) -> bool {
+        match self {
+            Self::Deposit | Self::Borrow => true,
+            Self::Withdraw | Self::Payback => false,
+        }
+    }
+}
+
+impl std::fmt::Display for OperateLeg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Deposit => "deposit",
+            Self::Withdraw => "withdraw",
+            Self::Borrow => "borrow",
+            Self::Payback => "payback",
+        })
+    }
 }
 
 /// Whether Liquidity on `chain` runs the protocol checks that `DebtRatioGuard` models.
@@ -749,6 +842,7 @@ impl ProtocolSim for FluidV1 {
             .zip(checks)
             .map(|(mut liquidity, checks)| {
                 liquidity.tokens[usize::from(zero2one)] = checks.out_token;
+                liquidity.tokens[usize::from(!zero2one)] = checks.in_token;
                 liquidity.debts_cleared_in_tx = checks.debts_cleared;
                 if let Some(swap_price) = checks.swap_price {
                     liquidity.record_swap(swap_price, self.center_price, checks.timestamp);
@@ -1208,6 +1302,12 @@ fn swap_in_adjusted(
         let operates = operate_amounts(&legs, kept, checks.in_decimals, out_decimals)?;
         out_limits.verify(operates.withdraw, operates.borrow)?;
         verify_operate_minimums(&operates, &checks.in_token, &checks.out_token)?;
+        verify_operate_ratios(
+            &mut checks.in_token,
+            &mut checks.out_token,
+            &operates,
+            checks.timestamp,
+        )?;
         if checks.protocol_checks {
             debts_after_swap = Some(verify_debt_guard(
                 swap0_to_1,
@@ -1518,6 +1618,78 @@ fn verify_operate_minimums(
     Ok(())
 }
 
+/// Liquidity's `_checkMaxOperateAmountRatio` (`FluidLiquidityError(11017)`) on every leg of the
+/// dex's two operates: the input token's deposit and payback, then the output token's withdraw
+/// and borrow. Records each leg's effect on its token's totals for a later hop on the returned
+/// state.
+fn verify_operate_ratios(
+    in_token: &mut LiquidityTokenData,
+    out_token: &mut LiquidityTokenData,
+    operates: &OperateAmounts,
+    timestamp: u64,
+) -> Result<(), SwapError> {
+    let in_legs =
+        [(OperateLeg::Deposit, operates.deposit), (OperateLeg::Payback, operates.payback)];
+    for (leg, amount) in in_legs {
+        verify_operate_ratio(in_token, leg, amount, timestamp)?;
+    }
+    let out_legs =
+        [(OperateLeg::Withdraw, operates.withdraw), (OperateLeg::Borrow, operates.borrow)];
+    for (leg, amount) in out_legs {
+        verify_operate_ratio(out_token, leg, amount, timestamp)?;
+    }
+    Ok(())
+}
+
+/// `_checkMaxOperateAmountRatio` of Liquidity's user module
+/// 0xbAbdde2060797e135B79616920cA350AD7c88e94 on one leg of `amount` raw token units, which
+/// `operate` calls before adding the leg to the total it moves. It reverts with
+/// `FluidLiquidityError(11017)` when the leg, in the dex's mode for that side, exceeds 2^80 and
+/// either 10000 times the total (deposit, borrow) or half of it, floored (withdraw, payback).
+///
+/// In with-interest mode the leg and total are raw amounts: Liquidity divides the leg by the
+/// exchange price, rounding a deposit and a payback down and a withdraw and a borrow up. The
+/// check takes every leg rounded up, the worse case, and the total afterwards as a lower bound
+/// (a leg that adds rounded down, one that takes rounded up, the sum stored with a 56-bit
+/// coefficient rounded down), which only tightens a later hop's checks.
+fn verify_operate_ratio(
+    token: &mut LiquidityTokenData,
+    leg: OperateLeg,
+    amount: U256,
+    timestamp: u64,
+) -> Result<(), SwapError> {
+    if amount.is_zero() {
+        return Ok(());
+    }
+    let mode = if leg.supplies() { token.dex_supply_mode } else { token.dex_borrow_mode };
+    let (least, most) = match mode {
+        PositionMode::InterestFree => (amount, amount),
+        PositionMode::WithInterest => {
+            let (supply_price, borrow_price) = token.exchange_prices(timestamp)?;
+            let price = if leg.supplies() { supply_price } else { borrow_price };
+            let scaled = checked_mul3(amount, constant::B_I1E12, U256::ONE)?;
+            let least = scaled
+                .checked_div(price)
+                .ok_or(SwapError::Overflow)?;
+            (least, scaled.div_ceil(price))
+        }
+    };
+    let mut totals = token.mode_totals();
+    let total = if leg.supplies() { &mut totals.supply } else { &mut totals.borrow };
+    let ratio_cap = if leg.adds() {
+        total.saturating_mul(constant::MAX_DEPOSIT_BORROW_RATIO)
+    } else {
+        *total / constant::MAX_WITHDRAW_PAYBACK_RATIO
+    };
+    if most > constant::OPERATE_RATIO_CHECK_MIN_AMOUNT && most > ratio_cap {
+        return Err(SwapError::OperateAmountRatioExcess { leg, amount: most, total: *total });
+    }
+    let after = if leg.adds() { total.saturating_add(least) } else { total.saturating_sub(most) };
+    *total = stored_big_number(after, constant::TOTAL_AMOUNT_COEFFICIENT_BITS);
+    token.swap_mode_totals = Some(totals);
+    Ok(())
+}
+
 /// Checks the swap against Liquidity's protocol checks, which run after each of the dex's two
 /// operates (input token first), and returns the dex's debts after the swap.
 ///
@@ -1593,10 +1765,12 @@ fn big_number(packed: U256) -> U256 {
     (packed >> 8usize) << exponent.to::<usize>()
 }
 
-/// `value` after `BigMathMinified.toBigNumber(value, 32, 8, ROUND_DOWN)` and back: the bits
-/// below its top 32 cleared.
-fn stored_big_number(value: U256) -> U256 {
-    let dropped = value.bit_len().saturating_sub(32);
+/// `value` after `BigMathMinified.toBigNumber(value, coefficient_bits, 8, ROUND_DOWN)` and back:
+/// the bits below its top `coefficient_bits` cleared.
+fn stored_big_number(value: U256, coefficient_bits: usize) -> U256 {
+    let dropped = value
+        .bit_len()
+        .saturating_sub(coefficient_bits);
     (value >> dropped) << dropped
 }
 
@@ -1684,6 +1858,28 @@ impl LiquidityTokenData {
         let borrow = checked_mul3(borrow_raw, borrow_price, U256::ONE)? +
             checked_mul3(borrow_free, precision, U256::ONE)?;
         Ok((supply.saturating_sub(self.swap_withdrawn), borrow + self.swap_borrowed))
+    }
+
+    /// The supply and borrow totals in the dex's modes that `operate` compares a leg with: from
+    /// `_totalAmounts` (bits 0-63 or 64-127 for supply, 128-191 or 192-255 for borrow), or their
+    /// lower bounds after earlier swaps on this state.
+    fn mode_totals(&self) -> ModeTotals {
+        if let Some(totals) = self.swap_mode_totals {
+            return totals;
+        }
+        let amounts = self.total_amounts;
+        let supply_shift = match self.dex_supply_mode {
+            PositionMode::WithInterest => 0,
+            PositionMode::InterestFree => liquidity_bits::SUPPLY_INTEREST_FREE,
+        };
+        let borrow_shift = match self.dex_borrow_mode {
+            PositionMode::WithInterest => liquidity_bits::BORROW_WITH_INTEREST,
+            PositionMode::InterestFree => liquidity_bits::BORROW_INTEREST_FREE,
+        };
+        ModeTotals {
+            supply: big_number(bits_at(amounts, supply_shift, 64)),
+            borrow: big_number(bits_at(amounts, borrow_shift, 64)),
+        }
     }
 
     /// The token's max utilization in basis points: `_configs2` when the config flags it,
@@ -4447,6 +4643,9 @@ mod debt_guard_test {
             configs2: U256::ZERO,
             swap_borrowed: U256::ZERO,
             swap_withdrawn: U256::ZERO,
+            dex_supply_mode: PositionMode::WithInterest,
+            dex_borrow_mode: PositionMode::WithInterest,
+            swap_mode_totals: None,
         }
     }
 
@@ -4606,6 +4805,9 @@ mod debt_guard_test {
             configs2: U256::ZERO,
             swap_borrowed: U256::ZERO,
             swap_withdrawn: U256::ZERO,
+            dex_supply_mode: PositionMode::WithInterest,
+            dex_borrow_mode: PositionMode::WithInterest,
+            swap_mode_totals: None,
         };
         LiquidityChecks {
             gross_amount_in: U256::ZERO,
@@ -5040,6 +5242,9 @@ mod max_utilization_test {
             configs2: U256::ZERO,
             swap_borrowed: U256::ZERO,
             swap_withdrawn: U256::ZERO,
+            dex_supply_mode: PositionMode::WithInterest,
+            dex_borrow_mode: PositionMode::WithInterest,
+            swap_mode_totals: None,
         }
     }
 
@@ -5279,6 +5484,9 @@ mod max_utilization_test {
             configs2: U256::ZERO,
             swap_borrowed: U256::ZERO,
             swap_withdrawn: U256::ZERO,
+            dex_supply_mode: PositionMode::WithInterest,
+            dex_borrow_mode: PositionMode::WithInterest,
+            swap_mode_totals: None,
         };
         let operates = OperateAmounts {
             deposit: U256::ZERO,
@@ -5307,6 +5515,9 @@ mod max_utilization_test {
             configs2,
             swap_borrowed: U256::ZERO,
             swap_withdrawn: U256::ZERO,
+            dex_supply_mode: PositionMode::WithInterest,
+            dex_borrow_mode: PositionMode::WithInterest,
+            swap_mode_totals: None,
         };
 
         assert_eq!(token.max_utilization(), U256::from(expected));
@@ -5340,6 +5551,9 @@ mod max_utilization_test {
             configs2: U256::ZERO,
             swap_borrowed: U256::ZERO,
             swap_withdrawn: U256::ZERO,
+            dex_supply_mode: PositionMode::WithInterest,
+            dex_borrow_mode: PositionMode::WithInterest,
+            swap_mode_totals: None,
         };
 
         match (token.min_operate_amount(), expected) {
@@ -5388,6 +5602,9 @@ mod stored_center_price_test {
             configs2: U256::from_str(configs2).unwrap(),
             swap_borrowed: U256::ZERO,
             swap_withdrawn: U256::ZERO,
+            dex_supply_mode: PositionMode::WithInterest,
+            dex_borrow_mode: PositionMode::WithInterest,
+            swap_mode_totals: None,
         }
     }
 
@@ -5571,6 +5788,9 @@ mod oracle_test {
             configs2: U256::from_str(configs2).unwrap(),
             swap_borrowed: U256::ZERO,
             swap_withdrawn: U256::ZERO,
+            dex_supply_mode: PositionMode::WithInterest,
+            dex_borrow_mode: PositionMode::WithInterest,
+            swap_mode_totals: None,
         }
     }
 
@@ -5778,5 +5998,310 @@ mod oracle_test {
             U256::from(5u64)
         );
         assert_eq!(state.stored_center_price, U256::from(9u64));
+    }
+}
+
+#[cfg(test)]
+mod operate_ratio_test {
+    use std::str::FromStr;
+
+    use rstest::rstest;
+    use tycho_common::models::Chain;
+
+    use super::*;
+
+    /// `getPoolReservesAdjusted` of the Ethereum USDC/trUSD dex
+    /// 0x97f32e5091d0e6aee24beb398e6592ae111dee9c at block 26642150. The dex has no debt pool, and
+    /// its trUSD supply is all of Liquidity's trUSD supply with interest.
+    const RESOLVER: &str = include_str!("testdata/usdc_trusd_resolver_26642150.hex");
+    const TIMESTAMP_26642150: u64 = 1_797_415_247;
+    const DEX_VARIABLES: &str =
+        "0x00000000000000000000000000d644bb679d971e4e759e1c102a759e1c0f3074";
+    /// Liquidity's `_exchangePricesAndConfig` and `_totalAmounts` of USDC and of trUSD
+    /// 0xd0580192e98ea6ceb9c7b6191ed2e27560911697 at 26642150; neither sets `_configs2`. The
+    /// dex's `_userSupplyData` of both tokens books its supply with interest, and it has no
+    /// `_userBorrowData`.
+    const USDC: [&str; 2] = [
+        "0x000000000000000913c1d49a38000008965dcc3159ac8982fc08685843e80263",
+        "0x0000000000000000005baaffca9dcd000000000000000000007160b0b1c4cc00",
+    ];
+    const TRUSD: [&str; 2] = [
+        "0x000000000000000746a528800000000746a5288001ac8959bc21200003e80000",
+        "0x000000000000000000000000000000000000000000000000b6605fbeebdd6819",
+    ];
+    /// On a fork of 26642150 (`eth_call` of `swapIn(true, amount, 0, to)`),
+    /// `swapIn(true, 1_208_698_680_157, ...)` withdraws and returns
+    /// 1_208_925_819_614_577_084_000_000 trUSD wei,
+    /// just below 2^80, and one raw unit more reverts with FluidLiquidityError(11017): its withdraw
+    /// passes 2^80 and half of trUSD's 1_722_496_973_048_733_778_313_216 raw supply.
+    const CHAIN_MAX_USDC_IN: u128 = 1_208_698_680_157;
+
+    fn liquidity_token([prices, totals]: [&str; 2]) -> LiquidityTokenData {
+        LiquidityTokenData {
+            exchange_prices_and_config: U256::from_str(prices).unwrap(),
+            total_amounts: U256::from_str(totals).unwrap(),
+            configs2: U256::ZERO,
+            swap_borrowed: U256::ZERO,
+            swap_withdrawn: U256::ZERO,
+            dex_supply_mode: PositionMode::WithInterest,
+            dex_borrow_mode: PositionMode::InterestFree,
+            swap_mode_totals: None,
+        }
+    }
+
+    fn usdc_trusd() -> (FluidV1, Token, Token) {
+        let bytes = alloy::hex::decode(RESOLVER.trim()).unwrap();
+        let state = vm::decode_reserves(&bytes, TIMESTAMP_26642150).unwrap();
+        let token = |address: &str, decimals: u32| {
+            let address = Bytes::from_str(address).unwrap();
+            Token::new(&address, "T", decimals, 0, &[Some(0)], Chain::Ethereum, 100)
+        };
+        let usdc = token("0xA0b86991c6218b36c1D19D4a2e9Eb0cE3606eB48", 6);
+        let trusd = token("0xd0580192e98ea6ceb9c7b6191ed2e27560911697", 18);
+        let pool = FluidV1::new(
+            &Bytes::from_str("0x97f32e5091d0e6aee24beb398e6592ae111dee9c").unwrap(),
+            &usdc,
+            &trusd,
+            state.collateral_reserves,
+            state.debt_reserves,
+            state.dex_limits,
+            state.center_price,
+            state.fee,
+            state.sync_time,
+        )
+        .with_liquidity(LiquidityState::new(
+            // dexVariables2 at 26642150 holds a 25% revenue cut of the fee.
+            U256::from(25u8),
+            U256::from_str(DEX_VARIABLES).unwrap(),
+            [liquidity_token(USDC), liquidity_token(TRUSD)],
+        ));
+        (pool, usdc, trusd)
+    }
+
+    fn quote(pool: &FluidV1, amount: u128, sell: &Token, buy: &Token) -> Result<BigUint, String> {
+        pool.get_amount_out(BigUint::from(amount), sell, buy)
+            .map(|result| result.amount)
+            .map_err(|err| err.to_string())
+    }
+
+    fn assert_ratio_rejects(result: Result<BigUint, String>) {
+        let err = result.unwrap_err();
+        assert!(err.contains("above 2^80"), "{err}");
+    }
+
+    // The quote's output differs from the chain's by 15_690_000_000 wei, as the quote takes the
+    // fee off the raw input and the chain off the 12-decimal one; the check uses the chain's
+    // withdraw.
+    #[test]
+    fn test_ratio_check_matches_chain_boundary() {
+        let (pool, usdc, trusd) = usdc_trusd();
+
+        assert!(quote(&pool, CHAIN_MAX_USDC_IN, &usdc, &trusd).is_ok());
+        assert_ratio_rejects(quote(&pool, CHAIN_MAX_USDC_IN + 1, &usdc, &trusd));
+    }
+
+    #[test]
+    fn test_limits_stop_at_chain_boundary() {
+        let (pool, usdc, trusd) = usdc_trusd();
+
+        let (limit_in, _) = pool
+            .get_limits(usdc.address.clone(), trusd.address.clone())
+            .unwrap();
+
+        assert_eq!(limit_in, BigUint::from(CHAIN_MAX_USDC_IN));
+        assert!(quote(&pool, CHAIN_MAX_USDC_IN, &usdc, &trusd).is_ok());
+    }
+
+    // The swap's USDC deposit lowers nothing the ratio check reads, but a later hop on the
+    // returned state compares its legs with both tokens' totals after it.
+    #[test]
+    fn test_swap_records_both_tokens_totals() {
+        let (pool, usdc, trusd) = usdc_trusd();
+        let [usdc_before, trusd_before] = pool
+            .liquidity
+            .as_ref()
+            .unwrap()
+            .tokens
+            .clone()
+            .map(|token| token.mode_totals().supply);
+
+        let result = pool
+            .get_amount_out(BigUint::from(CHAIN_MAX_USDC_IN), &usdc, &trusd)
+            .unwrap();
+
+        let new_state = result
+            .new_state
+            .as_any()
+            .downcast_ref::<FluidV1>()
+            .unwrap();
+        let [usdc_after, trusd_after] = new_state
+            .liquidity
+            .as_ref()
+            .unwrap()
+            .tokens
+            .clone()
+            .map(|token| token.mode_totals().supply);
+        assert!(usdc_after > usdc_before, "{usdc_after} <= {usdc_before}");
+        let chain_withdraw = U256::from(1_208_925_819_614_577_084_000_000u128);
+        assert!(
+            trusd_after <= trusd_before - chain_withdraw,
+            "{trusd_after} > {trusd_before} - {chain_withdraw}"
+        );
+    }
+
+    /// A packed `BigMathMinified` number: a 56-bit coefficient above an 8-bit exponent.
+    fn packed(coefficient: u64, exponent: u8) -> U256 {
+        (U256::from(coefficient) << 8usize) | U256::from(exponent)
+    }
+
+    /// A token whose dex positions are interest-free, with the interest-free supply and borrow
+    /// totals `supply` and `borrow` (packed) and different with-interest totals.
+    fn interest_free_token(supply: U256, borrow: U256) -> LiquidityTokenData {
+        let with_interest = packed(7, 100);
+        LiquidityTokenData {
+            exchange_prices_and_config: U256::ZERO,
+            total_amounts: with_interest |
+                (supply << liquidity_bits::SUPPLY_INTEREST_FREE) |
+                (with_interest << liquidity_bits::BORROW_WITH_INTEREST) |
+                (borrow << liquidity_bits::BORROW_INTEREST_FREE),
+            configs2: U256::ZERO,
+            swap_borrowed: U256::ZERO,
+            swap_withdrawn: U256::ZERO,
+            dex_supply_mode: PositionMode::InterestFree,
+            dex_borrow_mode: PositionMode::InterestFree,
+            swap_mode_totals: None,
+        }
+    }
+
+    fn one_leg(leg: OperateLeg, amount: U256) -> OperateAmounts {
+        let of = |this: OperateLeg| if this == leg { amount } else { U256::ZERO };
+        OperateAmounts {
+            deposit: of(OperateLeg::Deposit),
+            payback: of(OperateLeg::Payback),
+            withdraw: of(OperateLeg::Withdraw),
+            borrow: of(OperateLeg::Borrow),
+        }
+    }
+
+    const TWO_POW_80: &str = "1208925819614629174706176";
+    const TWO_POW_80_PLUS_ONE: &str = "1208925819614629174706177";
+    const TEN_THOUSAND_TIMES_TWO_POW_80: &str = "12089258196146291747061760000";
+    const TEN_THOUSAND_TIMES_TWO_POW_80_PLUS_ONE: &str = "12089258196146291747061760001";
+    const TWO_POW_81: &str = "2417851639229258349412352";
+    const TWO_POW_81_PLUS_ONE: &str = "2417851639229258349412353";
+
+    // Each leg, through the operate that carries it, one unit either side of each threshold: the
+    // 2^80 gate (an empty total caps nothing), 10000 times the total for a deposit or borrow
+    // (total 2^80), and half the total for a withdraw or payback (total 2^82).
+    #[rstest]
+    #[case::deposit_at_gate(OperateLeg::Deposit, U256::ZERO, TWO_POW_80, true)]
+    #[case::deposit_past_gate(OperateLeg::Deposit, U256::ZERO, TWO_POW_80_PLUS_ONE, false)]
+    #[case::payback_at_gate(OperateLeg::Payback, U256::ZERO, TWO_POW_80, true)]
+    #[case::payback_past_gate(OperateLeg::Payback, U256::ZERO, TWO_POW_80_PLUS_ONE, false)]
+    #[case::withdraw_at_gate(OperateLeg::Withdraw, U256::ZERO, TWO_POW_80, true)]
+    #[case::withdraw_past_gate(OperateLeg::Withdraw, U256::ZERO, TWO_POW_80_PLUS_ONE, false)]
+    #[case::borrow_at_gate(OperateLeg::Borrow, U256::ZERO, TWO_POW_80, true)]
+    #[case::borrow_past_gate(OperateLeg::Borrow, U256::ZERO, TWO_POW_80_PLUS_ONE, false)]
+    #[case::deposit_at_ratio(
+        OperateLeg::Deposit,
+        packed(1, 80),
+        TEN_THOUSAND_TIMES_TWO_POW_80,
+        true
+    )]
+    #[case::deposit_past_ratio(
+        OperateLeg::Deposit,
+        packed(1, 80),
+        TEN_THOUSAND_TIMES_TWO_POW_80_PLUS_ONE,
+        false
+    )]
+    #[case::borrow_at_ratio(OperateLeg::Borrow, packed(1, 80), TEN_THOUSAND_TIMES_TWO_POW_80, true)]
+    #[case::borrow_past_ratio(
+        OperateLeg::Borrow,
+        packed(1, 80),
+        TEN_THOUSAND_TIMES_TWO_POW_80_PLUS_ONE,
+        false
+    )]
+    #[case::withdraw_at_half(OperateLeg::Withdraw, packed(1, 82), TWO_POW_81, true)]
+    #[case::withdraw_past_half(OperateLeg::Withdraw, packed(1, 82), TWO_POW_81_PLUS_ONE, false)]
+    #[case::payback_at_half(OperateLeg::Payback, packed(1, 82), TWO_POW_81, true)]
+    #[case::payback_past_half(OperateLeg::Payback, packed(1, 82), TWO_POW_81_PLUS_ONE, false)]
+    fn test_operate_ratio_thresholds(
+        #[case] leg: OperateLeg,
+        #[case] total: U256,
+        #[case] amount: &str,
+        #[case] accepted: bool,
+    ) {
+        let mut in_token = interest_free_token(total, total);
+        let mut out_token = interest_free_token(total, total);
+
+        let result = verify_operate_ratios(
+            &mut in_token,
+            &mut out_token,
+            &one_leg(leg, U256::from_str(amount).unwrap()),
+            0,
+        );
+
+        assert_eq!(result.is_ok(), accepted, "{result:?}");
+    }
+
+    // The dex's mode picks the total: bits 0-63 and 128-191 with interest, 64-127 and 192-255
+    // interest-free.
+    #[rstest]
+    #[case::with_interest(PositionMode::WithInterest, packed(7, 100))]
+    #[case::interest_free(PositionMode::InterestFree, packed(1, 82))]
+    fn test_mode_picks_the_total(#[case] mode: PositionMode, #[case] expected: U256) {
+        let token = LiquidityTokenData {
+            dex_supply_mode: mode,
+            dex_borrow_mode: mode,
+            ..interest_free_token(packed(1, 82), packed(1, 82))
+        };
+
+        let totals = token.mode_totals();
+
+        assert_eq!(totals.supply, big_number(expected));
+        assert_eq!(totals.borrow, big_number(expected));
+    }
+
+    // With interest, the leg is a raw amount: at an exchange price of 3e12 a deposit of
+    // 3 * (10000 * 2^80) + 1 units is 10000 * 2^80 raw rounded down, which Liquidity accepts,
+    // and one raw unit more rounded up, which the check takes.
+    #[rstest]
+    #[case::exact(U256::ZERO, true)]
+    #[case::rounds_up_past_ratio(U256::ONE, false)]
+    fn test_with_interest_leg_rounds_up(#[case] extra: U256, #[case] accepted: bool) {
+        let supply_price = U256::from(3_000_000_000_000u64);
+        let mut token = LiquidityTokenData {
+            exchange_prices_and_config: (supply_price << liquidity_bits::SUPPLY_EXCHANGE_PRICE) |
+                (supply_price << liquidity_bits::BORROW_EXCHANGE_PRICE),
+            total_amounts: packed(1, 80),
+            dex_supply_mode: PositionMode::WithInterest,
+            ..interest_free_token(U256::ZERO, U256::ZERO)
+        };
+        let cap = U256::from_str(TEN_THOUSAND_TIMES_TWO_POW_80).unwrap();
+
+        let result =
+            verify_operate_ratio(&mut token, OperateLeg::Deposit, cap * U256::from(3u8) + extra, 0);
+
+        assert_eq!(result.is_ok(), accepted, "{result:?}");
+    }
+
+    // A later hop compares with the total the earlier one left: from 3 * 2^80, a withdraw of
+    // 1.4 * 2^80 passes, and a second one fails against the 1.6 * 2^80 left.
+    #[test]
+    fn test_later_hop_sees_earlier_withdraw() {
+        let mut token = interest_free_token(packed(3, 80), U256::ZERO);
+        let withdraw = U256::from_str(TWO_POW_80).unwrap() * U256::from(14u8) / U256::from(10u8);
+
+        verify_operate_ratio(&mut token, OperateLeg::Withdraw, withdraw, 0).unwrap();
+        let second = verify_operate_ratio(&mut token.clone(), OperateLeg::Withdraw, withdraw, 0);
+
+        assert!(second.is_err(), "{second:?}");
+        assert!(verify_operate_ratio(
+            &mut interest_free_token(packed(3, 80), U256::ZERO),
+            OperateLeg::Withdraw,
+            withdraw,
+            0
+        )
+        .is_ok());
     }
 }
