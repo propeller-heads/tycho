@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.6.1
+
+- Update `tycho-substreams` to `0.8.3`, which emits no balance delta for a token transfer from a
+  pool to itself. `store_balances` used to panic on the repeated ordinal of such a transfer. A
+  pool receiving its own swap output (`exchange_received` with the pool as receiver) halted the
+  Base package at block 60070463.
+
 ## v0.6.0
 
 - Add the required `dci_enabled` protocol param. When it is false, `map_components` drops every
