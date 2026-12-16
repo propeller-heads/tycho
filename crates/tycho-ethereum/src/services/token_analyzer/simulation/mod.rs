@@ -4,3 +4,4 @@ mod error;
 mod evm;
 mod market;
 mod runner;
+mod scenario;
