@@ -532,7 +532,7 @@ where
                 }
 
                 // UPDATE VM STORAGE
-                info!(
+                debug!(
                     "Processing {} contracts from snapshots",
                     protocol_msg
                         .snapshots
@@ -632,7 +632,10 @@ where
                     }
                 }
 
-                info!("Updating engine with {} contracts from snapshots", storage_by_address.len());
+                debug!(
+                    "Updating engine with {} contracts from snapshots",
+                    storage_by_address.len()
+                );
                 update_engine(
                     SHARED_TYCHO_DB.clone(),
                     header.clone().block(),
@@ -649,7 +652,7 @@ where
                         .force_update_accounts(proxy_creates)
                         .map_err(|e| StreamDecodeError::Fatal(e.to_string()))?;
                 }
-                info!("Engine updated");
+                debug!("Engine updated");
                 drop(state_guard);
             }
 
@@ -954,7 +957,7 @@ where
                 drop(state_guard);
 
                 let state_guard = self.state.read().await;
-                info!("Updating engine with {} contract deltas", deltas.account_deltas.len());
+                debug!("Updating engine with {} contract deltas", deltas.account_deltas.len());
                 update_engine(
                     SHARED_TYCHO_DB.clone(),
                     header.clone().block(),
@@ -970,7 +973,7 @@ where
                         .force_update_accounts(new_proxy_accounts)
                         .map_err(|e| StreamDecodeError::Fatal(e.to_string()))?;
                 }
-                info!("Engine updated");
+                debug!("Engine updated");
 
                 // Collect all pools related to the updated accounts
                 let mut pools_to_update = HashSet::new();
@@ -1027,6 +1030,14 @@ where
 
                 // update states with protocol state deltas (attribute changes etc.)
                 for (id, update) in deltas.state_deltas {
+                    if state_guard
+                        .failed_components
+                        .contains(&id) ||
+                        msg_failed_components.contains(&id)
+                    {
+                        pools_to_update.remove(&id);
+                        continue;
+                    }
                     // TODO: is this needed?
                     let update_with_block = Self::add_block_info_to_delta(
                         ProtocolStateDelta::from(update),
@@ -1070,6 +1081,13 @@ where
 
                 // update remaining pools linked to updated contracts/updated balances
                 for pool in pools_to_update {
+                    if state_guard
+                        .failed_components
+                        .contains(&pool) ||
+                        msg_failed_components.contains(&pool)
+                    {
+                        continue;
+                    }
                     // TODO: is this needed?
                     let default_delta_with_block = Self::add_block_info_to_delta(
                         ProtocolStateDelta::default(),
@@ -1113,10 +1131,23 @@ where
         // Persist the newly added/updated states
         let mut state_guard = self.state.write().await;
 
-        // Update failed components with any new ones
-        state_guard
-            .failed_components
-            .extend(msg_failed_components);
+        // Update failed components with any new ones and evict them from stored
+        // states, components, and contracts_map so later blocks never re-run them.
+        if !msg_failed_components.is_empty() {
+            for id in &msg_failed_components {
+                state_guard.states.remove(id);
+                state_guard.components.remove(id);
+            }
+            state_guard
+                .contracts_map
+                .retain(|_, pools| {
+                    pools.retain(|id| !msg_failed_components.contains(id));
+                    !pools.is_empty()
+                });
+            state_guard
+                .failed_components
+                .extend(msg_failed_components);
+        }
 
         // Remove any failed components from Updates
         // Perf: we could do it directly in the decoder logic to avoid some steps, but this logic is
@@ -1162,12 +1193,20 @@ where
             state_guard.components.remove(id);
         }
 
-        for (key, values) in contracts_map {
-            state_guard
-                .contracts_map
-                .entry(key)
-                .or_insert_with(HashSet::new)
-                .extend(values);
+        let decoder_state = &mut *state_guard;
+        for (key, mut values) in contracts_map {
+            values.retain(|id| {
+                !decoder_state
+                    .failed_components
+                    .contains(id)
+            });
+            if !values.is_empty() {
+                decoder_state
+                    .contracts_map
+                    .entry(key)
+                    .or_insert_with(HashSet::new)
+                    .extend(values);
+            }
         }
 
         // Send the tick with all updated states
@@ -1358,6 +1397,12 @@ where
         state_guard: &RwLockReadGuard<'_, DecoderState>,
         all_balances: &Balances,
     ) -> Result<(), StreamDecodeError> {
+        if state_guard
+            .failed_components
+            .contains(id)
+        {
+            return Ok(());
+        }
         match updated_states.entry(id.clone()) {
             Entry::Occupied(mut entry) => {
                 // If state exists in updated_states, apply the delta to it
@@ -2055,6 +2100,103 @@ mod tests {
             .expect("decode failure");
 
         // The mock framework will assert that `delta_transition` was called exactly once
+    }
+
+    #[tokio::test]
+    async fn test_failed_component_evicted_and_skipped_on_subsequent_blocks() {
+        let mut decoder = setup_decoder(true).await;
+        decoder.skip_state_decode_failures = true;
+
+        let mut mock_state = MockProtocolSim::new();
+        mock_state
+            .expect_clone_box()
+            .times(1)
+            .returning(|| {
+                let mut cloned_mock_state = MockProtocolSim::new();
+                cloned_mock_state
+                    .expect_delta_transition()
+                    .times(1)
+                    .returning(|_, _, _| {
+                        Err(TransitionError::SimulationError(SimulationError::FatalError(
+                            "revm revert".to_string(),
+                        )))
+                    });
+                Box::new(cloned_mock_state)
+            });
+
+        let pool_id =
+            "0x93d199263632a4ef4bb438f1feb99e57b4b5f0bd0000000000000000000005c2".to_string();
+        let contract = Bytes::from("0xba12222222228d8ba445958a75a0704d566bf2c8").lpad(20, 0);
+        {
+            let mut state = decoder.state.write().await;
+            state
+                .states
+                .insert(pool_id.clone(), Box::new(mock_state) as Box<dyn ProtocolSim>);
+            state.components.insert(
+                pool_id.clone(),
+                component_with_protocol_system(&pool_id, "vm:balancer_v2"),
+            );
+            state
+                .contracts_map
+                .insert(contract.clone(), HashSet::from([pool_id.clone()]));
+        }
+
+        let msg = load_test_msg("balancer_v2_delta");
+
+        // Block 1: delta_transition fails; component is marked removed and evicted.
+        let first = decoder
+            .decode(&msg)
+            .await
+            .expect("decode should succeed when skipping failures");
+        assert!(first
+            .removed_pairs
+            .contains_key(&pool_id));
+        assert!(!first.states.contains_key(&pool_id));
+
+        {
+            let state = decoder.state.read().await;
+            assert!(state
+                .failed_components
+                .contains(&pool_id));
+            assert!(!state.states.contains_key(&pool_id));
+            assert!(!state.components.contains_key(&pool_id));
+            assert!(!state
+                .contracts_map
+                .contains_key(&contract));
+        }
+
+        // Block 2: same contract delta must not re-run delta_transition or re-emit removal.
+        let second = decoder
+            .decode(&msg)
+            .await
+            .expect("subsequent decode should skip failed component");
+        assert!(second.removed_pairs.is_empty());
+        assert!(second.states.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_snapshot_decode_failure_does_not_persist_component_or_contracts() {
+        let mut decoder = setup_decoder(true).await;
+        decoder.skip_state_decode_failures = true;
+
+        let msg = load_test_msg("uniswap_v2_snapshot_broken_state");
+        let update = decoder
+            .decode(&msg)
+            .await
+            .expect("decode should skip broken snapshot");
+        assert!(update.states.is_empty());
+        assert!(update.new_pairs.is_empty());
+
+        let state = decoder.state.read().await;
+        assert!(!state.failed_components.is_empty());
+        for id in &state.failed_components {
+            assert!(!state.states.contains_key(id));
+            assert!(!state.components.contains_key(id));
+            assert!(state
+                .contracts_map
+                .values()
+                .all(|pools| !pools.contains(id)));
+        }
     }
 
     /// The pending block's account deltas must reach the clone of every pool linked to a written
