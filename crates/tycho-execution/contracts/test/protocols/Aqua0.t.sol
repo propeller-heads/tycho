@@ -35,6 +35,12 @@ contract Aqua0RecordedQuoteTest is TestUtils {
     bytes4 constant EXECUTOR_MISMATCH = 0xa2f78b35;
 
     function setUp() public {
+        // TODO: drop the skip once the new TychoRouterV3 is deployed, with a
+        // quote recorded for its address. The recorded quote binds the
+        // deployed router, which still has the vault and decodes
+        // `ClientFeeParams` with `maxClientContribution`, so the regenerated
+        // calldata reverts on it.
+        vm.skip(true);
         vm.createSelectFork(vm.rpcUrl("arbitrum"), FORK_BLOCK);
     }
 
