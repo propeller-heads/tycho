@@ -142,6 +142,10 @@ jobs:
         shell: bash
         run: NO_COLOR=1 forge snapshot -vvv | tee -a "$GITHUB_STEP_SUMMARY"
 
+      - name: Check the router storage layout
+        if: matrix.project.path == 'crates/tycho-execution/contracts'
+        run: scripts/check-storage-layout.sh
+
   # One skip job per matrix entry so each check name matches exactly what branch
   # protection requires ("Foundry CI / Forge build, fmt, test (<path>)").
   forge-test-skip-execution:

@@ -337,9 +337,16 @@ const CREATE2_FACTORY = "0x4e59b44847b379578588920cA78FbF26c0B4956C";
  * existing contract there is this exact build. The deployment is then skipped,
  * which makes the script re-runnable when verification has to be retried.
  *
+ * @param {?number} gasLimit Gas limit of the deployment; `null` estimates it.
  * @returns the contract's address.
  */
-async function deployCreate2({contractName, contractFqn, args, network}) {
+async function deployCreate2({
+    contractName,
+    contractFqn,
+    args,
+    network,
+    gasLimit = 3_000_000,
+}) {
     const [deployer] = await ethers.getSigners();
     console.log(`Deploying with account: ${deployer.address}`);
     console.log(
@@ -365,7 +372,7 @@ async function deployCreate2({contractName, contractFqn, args, network}) {
         const tx = await deployer.sendTransaction({
             to: CREATE2_FACTORY,
             data: ethers.utils.concat([salt, bytecode]),
-            gasLimit: 3_000_000,
+            gasLimit,
         });
         await tx.wait();
         creationTxHash = tx.hash;

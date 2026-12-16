@@ -19,27 +19,11 @@ import {ClientFeeTestHelper} from "./ClientFeeTestHelper.sol";
 // Core contracts
 import "@src/TychoRouterV3.sol";
 import "@src/FeeCalculator.sol";
+import {TychoRouterProxy} from "@src/TychoRouterProxy.sol";
+import {TychoUpgradeTimelock} from "@src/TychoUpgradeTimelock.sol";
 
 contract TychoRouterExposed is TychoRouterV3 {
-    constructor(
-        address permit2_,
-        address feeCalculator,
-        address[] memory executors,
-        address[] memory pausers,
-        address unpauser,
-        address executorSetter,
-        address routerFeeSetter
-    )
-        TychoRouterV3(
-            permit2_,
-            feeCalculator,
-            executors,
-            pausers,
-            unpauser,
-            executorSetter,
-            routerFeeSetter
-        )
-    {}
+    constructor(address permit2_) TychoRouterV3(permit2_) {}
 
     function exposedSplitSwap(
         uint256 amountIn,
@@ -96,8 +80,11 @@ abstract contract TychoRouterTestSetup is
     TestUtils,
     ExecutorDeployments
 {
+    /// The proxy, typed as the implementation it forwards to.
     TychoRouterExposed tychoRouter;
     address tychoRouterAddr;
+    TychoRouterExposed routerImplementation;
+    TychoUpgradeTimelock upgradeTimelock;
 
     FeeCalculator feeCalculator;
     address routerFeeReceiver;
@@ -133,6 +120,7 @@ abstract contract TychoRouterTestSetup is
         uint256 setupTime = forkTimestamp - _SETUP_TIME_OFFSET_NEW_EXECUTOR;
         vm.warp(setupTime);
 
+        deployRouterImplementationAndTimelock();
         vm.startPrank(ADMIN);
         tychoRouter = deployRouter();
         deployDummyContract();
@@ -162,24 +150,55 @@ abstract contract TychoRouterTestSetup is
         return pausers;
     }
 
+    /// Deploys the implementation and the upgrade timelock from an address of
+    /// their own, so the proxy that `ADMIN` deploys next keeps the router
+    /// address that the pre-generated Permit2 signatures name.
+    function deployRouterImplementationAndTimelock() internal {
+        address[] memory proposers = new address[](1);
+        proposers[0] = EXECUTOR_SETTER;
+        vm.startPrank(makeAddr("routerImplementationDeployer"));
+        routerImplementation = new TychoRouterExposed(PERMIT2_ADDRESS);
+        upgradeTimelock =
+            new TychoUpgradeTimelock(proposers, listTestPausers(), UNPAUSER);
+        vm.stopPrank();
+    }
+
     function deployRouter() public returns (TychoRouterExposed) {
         // Use vm.etch to place dummy bytecode at address(123) so it passes the
-        // .code.length check in the constructor without deploying a contract
+        // .code.length check in initialize without deploying a contract
         // (which would shift all subsequent addresses and break pre-generated permit2 signatures)
         address placeholderFeeCalculator = address(123);
         vm.etch(placeholderFeeCalculator, hex"00");
 
-        tychoRouter = new TychoRouterExposed(
-            PERMIT2_ADDRESS,
-            placeholderFeeCalculator,
-            new address[](0),
-            listTestPausers(),
-            UNPAUSER,
-            EXECUTOR_SETTER,
-            FEE_SETTER
+        tychoRouter = deployRouterProxy(
+            placeholderFeeCalculator, new address[](0), listTestPausers()
         );
         tychoRouterAddr = address(tychoRouter);
         return tychoRouter;
+    }
+
+    /// Deploys a proxy in front of `routerImplementation`, initialized with
+    /// the test role holders, whose `ProxyAdmin` the upgrade timelock owns.
+    function deployRouterProxy(
+        address feeCalculator_,
+        address[] memory executors,
+        address[] memory pausers
+    ) internal returns (TychoRouterExposed) {
+        TychoRouterV3.InitialRoles memory roles =
+            TychoRouterV3.InitialRoles({
+                pausers: pausers,
+                unpauser: UNPAUSER,
+                executorSetter: EXECUTOR_SETTER,
+                routerFeeSetter: FEE_SETTER
+            });
+        TychoRouterProxy proxy = new TychoRouterProxy(
+            address(routerImplementation),
+            address(upgradeTimelock),
+            abi.encodeCall(
+                TychoRouterV3.initialize, (feeCalculator_, executors, roles)
+            )
+        );
+        return TychoRouterExposed(payable(address(proxy)));
     }
 
     /// Deploys the executor of each registered deployment with CREATE3, salted with its protocol

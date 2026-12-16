@@ -34,6 +34,14 @@ For more details on Permit2 and how to use it, see the <a href="https://docs.uni
 
 Tycho also supports traditional ERC20 approvals. In this model, you explicitly call `approve` on the token contract to grant the router permission to transfer tokens on your behalf. This is widely supported and may be preferred in environments where Permit2 is not yet available.
 
+## Router upgrades
+
+* The router address is an OpenZeppelin `TransparentUpgradeableProxy`. It forwards each call to the TychoRouterV3 implementation.
+* An upgrade changes the implementation behind the proxy. The router address stays the same, so your approvals, Permit2 allowances and encoder configuration stay valid.
+* A `TimelockController` owns the proxy's `ProxyAdmin`. Each upgrade is a public `CallScheduled` event on the timelock, and it can run only 3 days after it is scheduled.
+* The pausers can cancel a scheduled upgrade during these 3 days.
+* New executors and fee calculators still wait 1 day before they take effect.
+
 ## Security and Audits
 
 The Tycho Router V2 and V3 have been audited by <a href="https://snd.github.io/" target="_blank" rel="noopener noreferrer">Maximilian Krüger</a>. Past audits are <a href="https://github.com/propeller-heads/tycho-indexer/tree/main/crates/tycho-execution/docs/audits" target="_blank" rel="noopener noreferrer">here</a>.

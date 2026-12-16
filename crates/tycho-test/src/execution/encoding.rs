@@ -2,7 +2,7 @@ use std::{collections::HashMap, str::FromStr, sync::Arc};
 
 use alloy::{
     primitives::{
-        keccak256,
+        b256, keccak256,
         map::{AddressHashMap, B256HashMap},
         Address, FixedBytes, Keccak256, B256, U256,
     },
@@ -53,14 +53,17 @@ pub const EXECUTOR_ADDRESS: &str = "0xaE04CA7E9Ed79cBD988f6c536CE11C621166f41B";
 // Fixed address used to plant FeeCalculator bytecode in state overrides.
 pub const FEE_CALCULATOR_ADDRESS: &str = "0xfEEcA1C0fEEcA1C0fEEcA1C0fEEcA1C0fEEcA1C0";
 
-/// `TychoRouterV3`'s storage slot of the `executorsActivationTimestamp` mapping, from
-/// `forge inspect TychoRouterV3 storageLayout`.
+/// `TychoRouterV3`'s storage slot of the `executorsActivationTimestamp` mapping: the first field of
+/// the ERC-7201 namespace `tycho.storage.Dispatcher`.
 /// `TychoRouterTest.testStorageSlotsOfTychoTestOverrides` checks it against the router, so a layout
 /// change fails there rather than reverting every execution the harness simulates.
-pub const ROUTER_EXECUTORS_ACTIVATION_SLOT: u64 = 2;
+pub const ROUTER_EXECUTORS_ACTIVATION_SLOT: B256 =
+    b256!("0x49e5a32d71add56def1ce503c8da74f1b7543da48aea7de6bc2104c685839700");
 
-/// `TychoRouterV3`'s storage slot of `_feeCalculator`, checked the same way.
-pub const ROUTER_FEE_CALCULATOR_SLOT: u64 = 5;
+/// `TychoRouterV3`'s storage slot of `feeCalculator`: the first field of the ERC-7201 namespace
+/// `tycho.storage.TychoRouter`, checked the same way.
+pub const ROUTER_FEE_CALCULATOR_SLOT: B256 =
+    b256!("0xd053e55869671e6671056bb06f48e000a5ea975e89f23f5e473b2945ef47b100");
 const FERMISWAP_REGISTRY_ADDRESS: &str = "0xDA7AFeEd01fe625cF15D187A19F94B45F00b8C5f";
 // The Fermi engine currently pointed at by the swapper's storage slot 2. Fermi migrates engines
 // by re-pointing the swapper (last: 2026-07-21, block 25581704); update this together with
@@ -548,15 +551,10 @@ pub fn calculate_executor_storage_slot(key: Address) -> FixedBytes<32> {
     let mut key_bytes = [0u8; 32];
     key_bytes[12..].copy_from_slice(key.as_slice());
 
-    let slot = U256::from(ROUTER_EXECUTORS_ACTIVATION_SLOT);
-
-    // Convert U256 slot to 32-byte big-endian array
-    let slot_bytes = slot.to_be_bytes::<32>();
-
-    // Concatenate key_bytes + slot_bytes, then keccak hash
+    // Concatenate key_bytes + slot, then keccak hash
     let mut buf = [0u8; 64];
     buf[..32].copy_from_slice(&key_bytes);
-    buf[32..].copy_from_slice(&slot_bytes);
+    buf[32..].copy_from_slice(ROUTER_EXECUTORS_ACTIVATION_SLOT.as_slice());
     keccak256(buf)
 }
 
@@ -783,11 +781,10 @@ pub fn setup_router_overwrites(
     // The FeeCalculator override returns zero fees for all clients, so it acts as a no-op.
     if let Some(fee_calculator_bytecode) = data.fee_calculator_bytecode {
         let fee_calculator_address = Address::from_str(FEE_CALCULATOR_ADDRESS).into_diagnostic()?;
-        let fee_calculator_slot = FixedBytes::<32>::from(U256::from(ROUTER_FEE_CALCULATOR_SLOT));
         let mut fee_calculator_slot_value = [0u8; 32];
         fee_calculator_slot_value[12..].copy_from_slice(fee_calculator_address.as_slice());
         router_state_diff
-            .push((fee_calculator_slot, FixedBytes::<32>::from(fee_calculator_slot_value)));
+            .push((ROUTER_FEE_CALCULATOR_SLOT, FixedBytes::<32>::from(fee_calculator_slot_value)));
         state_overwrites.insert(
             fee_calculator_address,
             AccountOverride::default().with_code(fee_calculator_bytecode),
@@ -1165,7 +1162,7 @@ mod tests {
         let mut fee_calculator_slot_value = [0u8; 32];
         fee_calculator_slot_value[12..].copy_from_slice(fee_calculator.as_slice());
         assert_eq!(
-            state_diff.get(&FixedBytes::<32>::from(U256::from(ROUTER_FEE_CALCULATOR_SLOT))),
+            state_diff.get(&ROUTER_FEE_CALCULATOR_SLOT),
             Some(&FixedBytes::<32>::from(fee_calculator_slot_value)),
             "the router does not point at the overwritten fee calculator"
         );

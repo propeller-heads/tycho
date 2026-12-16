@@ -288,57 +288,32 @@ contract TychoRouterTest is TychoRouterTestSetup, UniswapV2Deployment {
         assertEq(pending, address(calc2));
     }
 
-    function testConstructorNonContractFeeCalculator() public {
+    function testInitializeNonContractFeeCalculator() public {
         address nonContract = address(0x999);
         vm.expectRevert(
             abi.encodeWithSelector(
                 TychoRouter__NotAContract.selector, nonContract
             )
         );
-        new TychoRouterExposed(
-            PERMIT2_ADDRESS,
-            nonContract,
-            new address[](0),
-            listTestPausers(),
-            UNPAUSER,
-            EXECUTOR_SETTER,
-            FEE_SETTER
-        );
+        deployRouterProxy(nonContract, new address[](0), listTestPausers());
     }
 
     function testConstructorNonContractPermit2() public {
-        // Deploy a new FeeCalculator contract
-        FeeCalculator newFeeCalculator =
-            new FeeCalculator(FEE_SETTER, routerFeeReceiver);
         address nonContract = address(0x999);
         vm.expectRevert(
             abi.encodeWithSelector(
                 TransferManager__NotAContract.selector, nonContract
             )
         );
-        new TychoRouterExposed(
-            nonContract,
-            address(newFeeCalculator),
-            new address[](0),
-            listTestPausers(),
-            UNPAUSER,
-            EXECUTOR_SETTER,
-            FEE_SETTER
-        );
+        new TychoRouterExposed(nonContract);
     }
 
-    function testConstructorPausersCanPause() public {
+    function testInitializePausersCanPause() public {
         address[] memory pausers = new address[](2);
         pausers[0] = makeAddr("pauserA");
         pausers[1] = makeAddr("pauserB");
-        TychoRouterExposed router = new TychoRouterExposed(
-            PERMIT2_ADDRESS,
-            address(feeCalculator),
-            new address[](0),
-            pausers,
-            UNPAUSER,
-            EXECUTOR_SETTER,
-            FEE_SETTER
+        TychoRouterExposed router = deployRouterProxy(
+            address(feeCalculator), new address[](0), pausers
         );
 
         assertFalse(router.hasRole(PAUSER_ROLE, UNPAUSER));
@@ -413,14 +388,8 @@ contract TychoRouterTest is TychoRouterTestSetup, UniswapV2Deployment {
         internal
         returns (TychoRouterExposed)
     {
-        return new TychoRouterExposed(
-            PERMIT2_ADDRESS,
-            address(feeCalculator),
-            executors,
-            listTestPausers(),
-            UNPAUSER,
-            EXECUTOR_SETTER,
-            FEE_SETTER
+        return deployRouterProxy(
+            address(feeCalculator), executors, listTestPausers()
         );
     }
 
@@ -477,14 +446,14 @@ contract TychoRouterTest is TychoRouterTestSetup, UniswapV2Deployment {
         assertGt(_swapWethForDai(router), 0);
     }
 
-    function testConstructorNonContractExecutor() public {
+    function testInitializeNonContractExecutor() public {
         address[] memory executors = new address[](1);
         executors[0] = address(0x999);
         vm.expectRevert(Dispatcher__NonContractExecutor.selector);
         _deployRouterWithExecutors(executors);
     }
 
-    function testConstructorDuplicateExecutor() public {
+    function testInitializeDuplicateExecutor() public {
         address[] memory executors = new address[](2);
         executors[0] = _uniswapV2Executor;
         executors[1] = _uniswapV2Executor;
@@ -499,12 +468,15 @@ contract TychoRouterTest is TychoRouterTestSetup, UniswapV2Deployment {
     /// tycho-test plants this router for protocol-testing and writes these two
     /// slots: `ROUTER_EXECUTORS_ACTIVATION_SLOT` and
     /// `ROUTER_FEE_CALCULATOR_SLOT` in
-    /// crates/tycho-test/src/execution/encoding.rs. A storage layout change
-    /// moves them, and every execution the harness simulates then reverts, so
-    /// change both together.
+    /// crates/tycho-test/src/execution/encoding.rs. Both are the first field
+    /// of an ERC-7201 namespaced struct, so they sit at its namespace's slot.
+    /// A layout change moves them, and every execution the harness simulates
+    /// then reverts, so change both together.
     function testStorageSlotsOfTychoTestOverrides() public view {
-        uint256 executorsActivationSlot = 2;
-        uint256 feeCalculatorSlot = 5;
+        bytes32 executorsActivationSlot =
+            0x49e5a32d71add56def1ce503c8da74f1b7543da48aea7de6bc2104c685839700;
+        bytes32 feeCalculatorSlot =
+            0xd053e55869671e6671056bb06f48e000a5ea975e89f23f5e473b2945ef47b100;
         address executor = _uniswapV2Executor;
 
         uint256 activation = tychoRouter.executorsActivationTimestamp(executor);
@@ -519,7 +491,7 @@ contract TychoRouterTest is TychoRouterTestSetup, UniswapV2Deployment {
             activation
         );
         assertEq(
-            vm.load(tychoRouterAddr, bytes32(feeCalculatorSlot)),
+            vm.load(tychoRouterAddr, feeCalculatorSlot),
             bytes32(uint256(uint160(tychoRouter.getFeeCalculator())))
         );
     }

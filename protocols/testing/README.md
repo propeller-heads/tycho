@@ -508,7 +508,9 @@ time with the runtime bytecode in `fixtures/*.runtime.json`. These are generated
 executor constructor arguments from `crates/tycho-execution/config/executor_deployments.json`.
 Executor fixtures deploy at `tycho-test`'s `EXECUTOR_ADDRESS`, where execution validation plants
 their code, so immutable self-addresses remain callable. The router and fee calculator use
-addresses derived from their contract names. Each fixture has its own fork; an executor forks
+addresses derived from their contract names. The router fixture is the TychoRouterV3 implementation:
+execution validation plants it at the router's address in place of the proxy, and writes the
+executor and fee calculator slots of its ERC-7201 namespaced storage. Each fixture has its own fork; an executor forks
 its deployment chain at a pinned block, unless its constructor needs state from a different block
 on that chain.
 
