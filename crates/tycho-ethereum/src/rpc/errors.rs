@@ -174,6 +174,51 @@ mod tests {
         assert_eq!(err.is_execution_reverted(), expected);
     }
 
+    #[rstest]
+    #[case::revert(3, "execution reverted", true)]
+    #[case::reth_invalid_jump(-32003, "EVM error: InvalidJump", true)]
+    #[case::reth_invalid_opcode(-32003, "EVM error: InvalidFEOpcode", true)]
+    #[case::geth_invalid_jump(-32000, "invalid jump destination", true)]
+    #[case::geth_invalid_opcode(-32000, "invalid opcode: INVALID", true)]
+    #[case::geth_out_of_gas(-32000, "out of gas", true)]
+    #[case::header_not_found(-32000, "header not found", false)]
+    #[case::rate_limited(429, "too many requests", false)]
+    fn is_execution_failure_classification(
+        #[case] code: i64,
+        #[case] message: &str,
+        #[case] expected: bool,
+    ) {
+        let payload = ErrorPayload { code, message: message.to_string().into(), data: None };
+        let err = RPCError::from_alloy(
+            "eth_call failed",
+            AlloyRpcError::<TransportErrorKind>::ErrorResp(payload),
+        );
+        assert_eq!(err.is_execution_failure(), expected);
+    }
+
+    #[rstest]
+    #[case::revert(3, "execution reverted", true)]
+    #[case::invalid_jump(-32003, "EVM error: InvalidJump", true)]
+    #[case::node_failure(-32000, "header not found", false)]
+    fn none_if_execution_failed_keeps_node_failures(
+        #[case] code: i64,
+        #[case] message: &str,
+        #[case] executed: bool,
+    ) {
+        let payload = ErrorPayload { code, message: message.to_string().into(), data: None };
+        let err = RPCError::from_alloy(
+            "eth_call failed",
+            AlloyRpcError::<TransportErrorKind>::ErrorResp(payload),
+        );
+        let answer = RPCError::none_if_execution_failed::<u8>(Err(err));
+        if executed {
+            assert_eq!(answer.expect("a revert is an answer"), None);
+        } else {
+            assert!(answer.is_err());
+        }
+        assert_eq!(RPCError::none_if_execution_failed(Ok(1)).ok(), Some(Some(1)));
+    }
+
     #[test]
     fn is_execution_reverted_false_for_non_request_errors() {
         assert!(!RPCError::SetupError("bad url".to_string()).is_execution_reverted());
