@@ -350,3 +350,225 @@ fn is_precompile(address: Address) -> bool {
         .iter()
         .all(|byte| *byte == 0)
 }
+
+#[cfg(test)]
+mod tests {
+    use alloy::{
+        primitives::{Bytes as AlloyBytes, U256},
+        rpc::types::trace::geth::AccountState,
+        sol,
+    };
+
+    use super::*;
+    use crate::services::token_analyzer::simulation::{
+        market::tests::market, runner::getReservesCall,
+    };
+
+    sol! {
+        function childImplementation() view returns (address);
+    }
+
+    fn frame(from: Address, to: Address, typ: &str, input: &[u8]) -> CallFrame {
+        CallFrame {
+            from,
+            to: Some(to),
+            typ: typ.to_string(),
+            input: AlloyBytes::copy_from_slice(input),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn collects_token_calls_except_to_known_parties_and_proxy_forwarding() {
+        let market = market();
+        let veto = Address::repeat_byte(9);
+        let library = Address::repeat_byte(3);
+        let transfer = transferCall::SELECTOR;
+        let mut forward = frame(market.token, Address::repeat_byte(5), "DELEGATECALL", &transfer);
+        forward.calls = vec![
+            frame(market.token, veto, "CALL", &[1, 2, 3, 4, 5]),
+            frame(market.token, market.pool, "STATICCALL", &getReservesCall::SELECTOR),
+            frame(market.token, library, "DELEGATECALL", &[1, 1, 1, 1]),
+            frame(market.token, Address::repeat_byte(4), "CALL", &[]),
+            frame(market.token, Address::with_last_byte(1), "STATICCALL", &[0; 128]),
+        ];
+        let mut root = frame(market.pool, market.token, "CALL", &transfer);
+        root.calls = vec![forward];
+        let mut calls = Vec::new();
+        collect_calls(&root, &market, "buy", &mut calls);
+        let targets: Vec<Bytes> = calls
+            .iter()
+            .map(|c| c.target.clone())
+            .collect();
+        assert_eq!(
+            targets,
+            [veto.to_bytes(), library.to_bytes(), Address::repeat_byte(4).to_bytes()]
+        );
+        assert_eq!(calls[0].selector, Some(Bytes::from(vec![1, 2, 3, 4])));
+        assert_eq!(calls[1].selector, Some(Bytes::from(vec![1, 1, 1, 1])));
+        assert_eq!(calls[2].selector, None);
+    }
+
+    #[test]
+    fn skips_a_beacon_lookup_that_returns_the_forward_target() {
+        let market = market();
+        let (beacon, implementation) = (Address::repeat_byte(6), Address::repeat_byte(5));
+        let transfer = transferCall::SELECTOR;
+        let lookup = |returns: Address| {
+            // `childImplementation()`: beacons name their getter differently.
+            let mut lookup =
+                frame(market.token, beacon, "STATICCALL", &childImplementationCall::SELECTOR);
+            lookup.output = Some(AlloyBytes::from(returns.into_word().to_vec()));
+            lookup
+        };
+        let forward = || frame(market.token, implementation, "DELEGATECALL", &transfer);
+        let call_with = |calls: Vec<CallFrame>| {
+            let mut call = frame(market.pool, market.token, "CALL", &transfer);
+            call.calls = calls;
+            call
+        };
+
+        let mut calls = Vec::new();
+        collect_calls(
+            &call_with(vec![lookup(implementation), forward()]),
+            &market,
+            "buy",
+            &mut calls,
+        );
+        assert!(calls.is_empty());
+        collect_calls(&call_with(vec![lookup(implementation)]), &market, "buy", &mut calls);
+        collect_calls(
+            &call_with(vec![lookup(Address::repeat_byte(4)), forward()]),
+            &market,
+            "buy",
+            &mut calls,
+        );
+        let targets: Vec<Bytes> = calls
+            .iter()
+            .map(|c| c.target.clone())
+            .collect();
+        assert_eq!(targets, [beacon.to_bytes(), beacon.to_bytes()]);
+    }
+
+    #[test]
+    fn labels_calls_with_the_leg_they_happen_under() {
+        let market = market();
+        let tax = Address::repeat_byte(9);
+        let under = |caller: Address, input: Vec<u8>| {
+            let mut frame = frame(caller, market.token, "CALL", &input);
+            frame.calls = vec![frame_to(market.token, tax)];
+            frame
+        };
+        let mut sell_tx =
+            frame(market.participants.wallet, market.participants.router, "CALL", &[0; 4]);
+        sell_tx.calls = vec![under(
+            market.participants.router,
+            transferFromCall {
+                _from: market.participants.wallet,
+                _to: market.pool,
+                _value: U256::from(1),
+            }
+            .abi_encode(),
+        )];
+        let mut swap_frame = frame(market.participants.router, market.pool, "CALL", &[0; 4]);
+        swap_frame.calls = vec![under(
+            market.pool,
+            transferCall { _to: market.participants.router, _value: U256::from(1) }.abi_encode(),
+        )];
+        let mut buy_tx =
+            frame(market.participants.buyer, market.participants.router, "CALL", &[0; 4]);
+        buy_tx.calls = vec![
+            swap_frame,
+            under(
+                market.participants.router,
+                transferCall { _to: market.participants.wallet, _value: U256::from(1) }
+                    .abi_encode(),
+            ),
+        ];
+
+        let mut calls = Vec::new();
+        collect_calls(&buy_tx, &market, "read", &mut calls);
+        collect_calls(&sell_tx, &market, "read", &mut calls);
+        let legs: Vec<&str> = calls
+            .iter()
+            .map(|c| c.leg.as_str())
+            .collect();
+        assert_eq!(legs, ["buy", "transfer", "sell"]);
+    }
+
+    /// The buy as traced: the router calls the pair's `swap`, which reverts with "UniswapV2: K"
+    /// when `payout_error` is `None`, and the pair calls the token's `transfer` to the router,
+    /// which reverts with `payout_error` or returns `payout_output`.
+    fn swap_buy(market: &Market, payout_error: Option<&str>, payout_output: Vec<u8>) -> CallFrame {
+        let mut payout = frame(
+            market.pool,
+            market.token,
+            "CALL",
+            &transferCall { _to: market.participants.router, _value: U256::from(1) }.abi_encode(),
+        );
+        payout.error = payout_error.map(str::to_string);
+        payout.output = Some(payout_output.into());
+        let mut swap_frame = frame(market.participants.router, market.pool, "CALL", &[0; 4]);
+        swap_frame.error = Some("execution reverted".to_string());
+        swap_frame.calls = vec![payout];
+        let mut buy_tx =
+            frame(market.participants.buyer, market.participants.router, "CALL", &[0; 4]);
+        buy_tx.calls = vec![swap_frame];
+        buy_tx
+    }
+
+    #[test]
+    fn a_token_refusing_the_payout_is_told_apart_from_a_pair_refusing_the_swap() {
+        let market = market();
+        let reason = alloy::sol_types::Revert { reason: "Trading not open".to_string() };
+        let reverted = swap_buy(
+            &market,
+            Some("execution reverted"),
+            alloy::sol_types::SolError::abi_encode(&reason),
+        );
+        assert_eq!(refused_payout(&reverted, &market).as_deref(), Some("Trading not open"));
+        let returned_false = swap_buy(&market, None, vec![0; 32]);
+        assert_eq!(
+            refused_payout(&returned_false, &market).as_deref(),
+            Some("transfer returned false")
+        );
+        let paid = swap_buy(
+            &market,
+            None,
+            U256::from(1)
+                .to_be_bytes::<32>()
+                .to_vec(),
+        );
+        assert_eq!(refused_payout(&paid, &market), None);
+    }
+
+    fn frame_to(from: Address, to: Address) -> CallFrame {
+        frame(from, to, "CALL", &[1, 2, 3, 4])
+    }
+
+    #[test]
+    fn carry_forward_zeroes_slots_cleared_by_the_leg() {
+        let token = Address::repeat_byte(7);
+        let (kept, cleared) = (B256::repeat_byte(1), B256::repeat_byte(2));
+        let mut pre = AccountState::default();
+        pre.storage
+            .insert(kept, B256::repeat_byte(5));
+        pre.storage
+            .insert(cleared, B256::repeat_byte(6));
+        let mut post = AccountState::default();
+        post.storage
+            .insert(kept, B256::repeat_byte(9));
+        let diff = DiffMode {
+            pre: [(token, pre)].into_iter().collect(),
+            post: [(token, post)].into_iter().collect(),
+        };
+        let mut state = StateOverride::default();
+        apply_state_diff(&mut state, &diff);
+        let slots = state[&token]
+            .state_diff
+            .as_ref()
+            .expect("diff set");
+        assert_eq!(slots[&kept], B256::repeat_byte(9));
+        assert_eq!(slots[&cleared], B256::ZERO);
+    }
+}
