@@ -242,6 +242,7 @@ impl PhaseTracker {
             Some(_) | None => i128::try_from(
                 self.timing
                     .expected_interval()
+                    .get()
                     .as_micros(),
             )
             .expect("a block interval fits in i128 microseconds"),
@@ -351,8 +352,13 @@ mod tests {
 
     use metrics_util::debugging::{DebugValue, DebuggingRecorder};
     use rstest::rstest;
+    use tycho_common::models::chain_config::BlockInterval;
 
     use super::*;
+
+    fn millis(millis: u64) -> BlockInterval {
+        BlockInterval::new(Duration::from_millis(millis)).unwrap()
+    }
 
     /// Timestamp increments of consecutive recorded blocks, one digit per block, named
     /// `<chain>_<first block>.txt`.
@@ -573,8 +579,7 @@ mod tests {
         #[case] expected: PhaseBounds,
     ) {
         let phase = PhaseBounds { lo: 500_000, hi: 1_000_000 };
-        let mut tracker =
-            PhaseTracker::new(BlockTiming::Slotted { interval: Duration::from_millis(slot_ms) });
+        let mut tracker = PhaseTracker::new(BlockTiming::Slotted { interval: millis(slot_ms) });
 
         let after =
             tracker.phase_after(Sample { number: 0, timestamp: 0, phase }, blocks, increment_secs);
@@ -814,8 +819,7 @@ mod tests {
         #[case] increment_secs: u64,
         #[case] expected_samples: usize,
     ) {
-        let mut tracker =
-            PhaseTracker::new(BlockTiming::Variable { average: Duration::from_millis(100) });
+        let mut tracker = PhaseTracker::new(BlockTiming::Variable { average: millis(100) });
         for k in 0..=128 {
             tracker.observe(k, cadence_timestamp(k, 100, 0));
         }
@@ -1103,11 +1107,11 @@ mod tests {
     #[rstest]
     // Only the late blocks are wrong on the slotted chain; the minimum one also misses block 201.
     #[case::slotted(
-        BlockTiming::Slotted { interval: Duration::from_millis(1_500) },
+        BlockTiming::Slotted { interval: millis(1_500) },
         vec![200, 300]
     )]
     #[case::minimum(
-        BlockTiming::Minimum { interval: Duration::from_millis(1_500) },
+        BlockTiming::Minimum { interval: millis(1_500) },
         vec![200, 201, 300]
     )]
     fn skipped_slots_keep_the_phase(#[case] timing: BlockTiming, #[case] expected_wrong: Vec<u64>) {
@@ -1130,8 +1134,7 @@ mod tests {
     // slots and warns; the phase restarts from it, and the blocks after it are on the new grid.
     #[test]
     fn a_block_off_the_slot_grid_warns() {
-        let projector =
-            projector_with(BlockTiming::Slotted { interval: Duration::from_millis(1_500) });
+        let projector = projector_with(BlockTiming::Slotted { interval: millis(1_500) });
         let at = |k| cadence_timestamp(k, 1_500, if k >= 200 { 700 } else { 0 });
 
         let logged = warnings(|| drop(wrong_projections(projector, (0..400).map(at))));

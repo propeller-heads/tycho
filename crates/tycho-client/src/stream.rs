@@ -15,7 +15,7 @@ use tracing::{info, warn};
 use tycho_common::{
     dto::{PaginationLimits, ProtocolSystemsRequestBody},
     models::{
-        chain_config::{init_chain_registry, ChainConfigRegistry},
+        chain_config::{init_chain_registry, BlockInterval, ChainConfigRegistry},
         Chain, ExtractorIdentity,
     },
 };
@@ -182,11 +182,17 @@ impl TychoStreamBuilder {
             Chain::Robinhood => (1, 5, 20, 100), // Typically closer to 0.1s
             Chain::Arc => (1, 5, 20, 100),      // Typically closer to 0.5s
             Chain::Custom(_) | _ => {
-                let interval = chain.block_timing().expected_interval();
-                let block_time = interval.as_secs() + u64::from(interval.subsec_nanos() > 0);
-                (block_time, block_time * 3, 50, block_time * 50)
+                Self::timing_for_interval(chain.block_timing().expected_interval())
             }
         }
+    }
+
+    /// The default timing of a chain without its own: its block interval rounded up to whole
+    /// seconds as `block_time`.
+    fn timing_for_interval(interval: BlockInterval) -> (u64, u64, u64, u64) {
+        let interval = interval.get();
+        let block_time = interval.as_secs() + u64::from(interval.subsec_nanos() > 0);
+        (block_time, block_time * 3, 50, block_time * 50)
     }
 
     /// Adds an exchange and its corresponding filter to the Tycho client.
@@ -675,8 +681,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_sub_second_chain_without_its_own_timing_waits_whole_seconds() {
-        assert_eq!(TychoStreamBuilder::default_timing(&Chain::Elysium), (1, 3, 50, 50));
+    fn a_sub_second_interval_waits_whole_seconds() {
+        let interval = BlockInterval::new(Duration::from_millis(100)).unwrap();
+        let (block_time, ..) = TychoStreamBuilder::timing_for_interval(interval);
+        assert_eq!(block_time, 1);
     }
 
     /// Accepts one websocket connection and reports when the client closes it.

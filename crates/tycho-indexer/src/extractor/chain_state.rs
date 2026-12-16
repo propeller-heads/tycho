@@ -1,17 +1,32 @@
-use std::time::Duration;
-
 use chrono::NaiveDateTime;
+use tycho_common::models::chain_config::BlockInterval;
 
 // hacky workaround to estimate current state
-#[derive(Default, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct ChainState {
     start: NaiveDateTime,
     block_number_at_start: u64,
-    block_interval: Duration,
+    block_interval: BlockInterval,
+}
+
+#[cfg(test)]
+impl Default for ChainState {
+    /// Block 0 at the epoch, one block per second.
+    fn default() -> Self {
+        Self::new(
+            NaiveDateTime::default(),
+            0,
+            BlockInterval::new(std::time::Duration::from_secs(1)).unwrap(),
+        )
+    }
 }
 
 impl ChainState {
-    pub fn new(start: NaiveDateTime, block_number_at_start: u64, block_interval: Duration) -> Self {
+    pub fn new(
+        start: NaiveDateTime,
+        block_number_at_start: u64,
+        block_interval: BlockInterval,
+    ) -> Self {
         Self { start, block_number_at_start, block_interval }
     }
 
@@ -25,7 +40,7 @@ impl ChainState {
             .signed_duration_since(self.start)
             .to_std()
             .map_or(0, |elapsed| {
-                u64::try_from(elapsed.as_nanos() / self.block_interval.as_nanos())
+                u64::try_from(elapsed.as_nanos() / self.block_interval.get().as_nanos())
                     .unwrap_or(u64::MAX)
             });
         self.block_number_at_start
@@ -35,6 +50,8 @@ impl ChainState {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use chrono::{NaiveDate, TimeDelta};
 
     use super::*;
@@ -45,7 +62,8 @@ mod tests {
             .unwrap()
             .and_hms_opt(0, 0, 0)
             .unwrap();
-        let state = ChainState::new(start, 1_000, Duration::from_millis(200));
+        let state =
+            ChainState::new(start, 1_000, BlockInterval::new(Duration::from_millis(200)).unwrap());
 
         assert_eq!(state.block_at(start + TimeDelta::seconds(10)), 1_050);
     }

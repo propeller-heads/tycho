@@ -4098,7 +4098,10 @@ mod test {
         extractor.chain_state = ChainState::new(
             chrono::Local::now().naive_utc(),
             estimate,
-            std::time::Duration::from_secs(1),
+            tycho_common::models::chain_config::BlockInterval::new(std::time::Duration::from_secs(
+                1,
+            ))
+            .unwrap(),
         );
         extractor
     }
