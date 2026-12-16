@@ -1085,9 +1085,7 @@ fn swap_in_adjusted(
         )
     };
 
-    // Adjust borrowable and withdrawable amounts to match output decimals
-    let borrowable = to_adjusted_amount(borrowable, out_decimals);
-    let withdrawable = to_adjusted_amount(withdrawable, out_decimals);
+    let out_limits = OutLimits { withdrawable, borrowable };
 
     // Check if all reserves are greater than 0
     let col_pool_enabled = col_reserves.token0_real_reserves > U256::ZERO &&
@@ -1148,12 +1146,13 @@ fn swap_in_adjusted(
         return Err(SwapError::InsufficientReserve);
     }
 
-    if amount_out_debt > borrowable {
-        return Err(SwapError::InsufficientBorrowable);
-    }
-
-    if amount_out_collateral > withdrawable {
-        return Err(SwapError::InsufficientWithdrawable);
+    // With Liquidity storage the limits hold the dex's own operate amounts, below; without it,
+    // this swap's split stands in for them.
+    if liquidity.is_none() {
+        out_limits.verify(
+            from_adjusted_amount(amount_out_collateral, out_decimals),
+            from_adjusted_amount(amount_out_debt, out_decimals),
+        )?;
     }
 
     if amount_in_collateral > U256::ZERO {
@@ -1207,6 +1206,7 @@ fn swap_in_adjusted(
         let legs = dex_swap_legs(checks.gross_amount_in, checks.fee, &sub_pools)?;
         let kept = revenue_kept(checks)?;
         let operates = operate_amounts(&legs, kept, checks.in_decimals, out_decimals)?;
+        out_limits.verify(operates.withdraw, operates.borrow)?;
         verify_operate_minimums(&operates, &checks.in_token, &checks.out_token)?;
         if checks.protocol_checks {
             debts_after_swap = Some(verify_debt_guard(
@@ -1250,6 +1250,38 @@ fn swap_in_adjusted(
     }
 
     Ok(from_adjusted_amount(amount_out_collateral + amount_out_debt, out_decimals))
+}
+
+/// The dex's withdraw and borrow limits at Liquidity for the output token, expanded to the
+/// execution block, in raw token units.
+struct OutLimits {
+    withdrawable: U256,
+    borrowable: U256,
+}
+
+impl OutLimits {
+    /// Checks the output operate's withdraw and borrow, in raw units, against the limits.
+    ///
+    /// Liquidity converts a withdraw or borrow to raw units rounding up (`mulDivUp` in
+    /// `_supplyOrWithdraw` and `_borrowOrPayback`) and reverts with `FluidLiquidityError(11003)`
+    /// or `(11004)` past the raw limit, while the resolver converts the position and its limit
+    /// to token units separately, each rounded down. Their difference can exceed what Liquidity
+    /// lets through by one raw unit, so an amount must stay one unit below the limit.
+    fn verify(&self, withdraw: U256, borrow: U256) -> Result<(), SwapError> {
+        let max_borrow = self
+            .borrowable
+            .saturating_sub(U256::ONE);
+        let max_withdraw = self
+            .withdrawable
+            .saturating_sub(U256::ONE);
+        if borrow > max_borrow {
+            return Err(SwapError::InsufficientBorrowable);
+        }
+        if withdraw > max_withdraw {
+            return Err(SwapError::InsufficientWithdrawable);
+        }
+        Ok(())
+    }
 }
 
 /// Imaginary reserves of both sub-pools, oriented by the swap direction, and whether each
@@ -3358,6 +3390,71 @@ mod test {
         );
 
         assert_eq!(res.unwrap_err().to_string(), SwapError::InsufficientReserve.to_string());
+    }
+
+    // Liquidity rounds a withdraw or borrow up to raw units while the resolver rounds the
+    // position and its limit down separately, so the reported limit can be one raw unit more than
+    // Liquidity lets through. On `test_swap_in`'s debt-only and collateral-only swaps of 1e15
+    // (18-decimal output), a limit equal to the output fails and one raw unit more passes.
+    #[rstest]
+    #[case::borrow_at_limit(true, 0, false)]
+    #[case::borrow_one_unit_below(true, 1, true)]
+    #[case::withdraw_at_limit(false, 0, false)]
+    #[case::withdraw_one_unit_below(false, 1, true)]
+    fn test_out_limit_keeps_one_raw_unit(
+        #[case] debt_pool: bool,
+        #[case] headroom: u64,
+        #[case] accepted: bool,
+    ) {
+        let (col_reserves, debt_reserves) = if debt_pool {
+            (new_col_reserves_empty(), new_debt_reserves_one())
+        } else {
+            (new_col_reserves_one(), new_debt_reserves_empty())
+        };
+        let amount_in = U256::from(1_000_000_000_000_000u128);
+        let swap = |limits: &mut DexLimits| {
+            swap_in_adjusted(
+                true,
+                amount_in,
+                &mut col_reserves.clone(),
+                &mut debt_reserves.clone(),
+                18,
+                limits,
+                U256::from(1_000_000_000_000_000_000_000_000_000u128),
+                0,
+                None,
+            )
+        };
+        let amount_out = swap(&mut limits_wide()).unwrap();
+        let mut limits = limits_wide();
+        let limit = amount_out + U256::from(headroom);
+        if debt_pool {
+            limits.borrowable_token1.available = limit;
+        } else {
+            limits.withdrawable_token1.available = limit;
+        }
+
+        let result = swap(&mut limits);
+
+        assert_eq!(result.is_ok(), accepted, "{result:?}");
+    }
+
+    #[rstest]
+    #[case::one_unit_below(10, 9, 9, true)]
+    #[case::withdraw_at_limit(10, 10, 0, false)]
+    #[case::borrow_at_limit(10, 0, 10, false)]
+    #[case::nothing_against_zero_limits(0, 0, 0, true)]
+    fn test_out_limits_verify(
+        #[case] limit: u64,
+        #[case] withdraw: u64,
+        #[case] borrow: u64,
+        #[case] accepted: bool,
+    ) {
+        let limits = OutLimits { withdrawable: U256::from(limit), borrowable: U256::from(limit) };
+
+        let result = limits.verify(U256::from(withdraw), U256::from(borrow));
+
+        assert_eq!(result.is_ok(), accepted, "{result:?}");
     }
 
     #[test]
@@ -5599,6 +5696,35 @@ mod oracle_test {
     fn test_verify_oracle_price_diff(#[case] swap_price: &str, #[case] accepted: bool) {
         let result =
             verify_oracle_price_diff(constant::B_I1E27, U256::from_str(swap_price).unwrap());
+
+        assert_eq!(result.is_ok(), accepted, "{result:?}");
+    }
+
+    // On a fork of 26641620, the 106_947_746_586 USDC sell withdraws 52_131_722_649_292_000_000
+    // wei and borrows 23_012_865_401_822_000_000 wei of ETH at Liquidity, which the quote's own
+    // split (after the fee) misses by a few hundred million wei. The limits hold the chain's
+    // amounts to one wei below them.
+    #[rstest]
+    #[case::borrow_at_limit(true, 0, false)]
+    #[case::borrow_one_wei_below(true, 1, true)]
+    #[case::withdraw_at_limit(false, 0, false)]
+    #[case::withdraw_one_wei_below(false, 1, true)]
+    fn test_out_limits_hold_the_chain_operate(
+        #[case] borrow: bool,
+        #[case] headroom: u128,
+        #[case] accepted: bool,
+    ) {
+        let (mut pool, usdc, eth) = usdc_eth();
+        let limits = &mut pool.dex_limits;
+        if borrow {
+            limits.borrowable_token1.available =
+                U256::from(23_012_865_401_822_000_000u128 + headroom);
+        } else {
+            limits.withdrawable_token1.available =
+                U256::from(52_131_722_649_292_000_000u128 + headroom);
+        }
+
+        let result = quote(&pool, CHAIN_MAX_USDC_IN, &usdc, &eth);
 
         assert_eq!(result.is_ok(), accepted, "{result:?}");
     }
