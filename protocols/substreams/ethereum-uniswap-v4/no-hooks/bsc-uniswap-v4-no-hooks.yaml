@@ -20,7 +20,7 @@ protobuf:
 binaries:
   default:
     type: wasm/rust-v1
-    file: ../../target/wasm32-unknown-unknown/release/ethereum_uniswap_v4_no_hooks.wasm
+    file: ../target/wasm32-unknown-unknown/release/ethereum_uniswap_v4_no_hooks.wasm
 
 modules:
   - name: map_pools_created
