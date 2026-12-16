@@ -1466,6 +1466,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ethereum-uniswap-v4-foreign-events"
+version = "0.1.0"
+dependencies = [
+ "ethereum-uniswap-v4-shared",
+ "getrandom 0.2.17",
+ "hex",
+ "prost 0.11.9",
+ "substreams 0.5.22",
+ "substreams-ethereum 0.9.13",
+]
+
+[[package]]
 name = "ethereum-uniswap-v4-no-hooks"
 version = "0.5.0"
 dependencies = [

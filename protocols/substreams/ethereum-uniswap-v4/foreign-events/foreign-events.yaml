@@ -1,0 +1,92 @@
+specVersion: v0.1.0
+package:
+  name: "uniswap_v4_foreign_events"
+  version: v0.1.0
+
+imports:
+  fixed: ${FIXED_SPKG}
+
+protobuf:
+  files:
+    - foreign_events.proto
+  importPaths:
+    - ./proto
+
+binaries:
+  default:
+    type: wasm/rust-v1
+    file: ../../target/wasm32-unknown-unknown/release/ethereum_uniswap_v4_foreign_events.wasm
+
+modules:
+  - name: map_foreign_logs
+    kind: map
+    inputs:
+      - params: string
+      - source: sf.ethereum.type.v2.Block
+      - store: fixed:store_pools
+    output:
+      type: proto:uniswap.v4.foreign_events.ForeignLogs
+
+  - name: store_foreign_first_block
+    kind: store
+    updatePolicy: min
+    valueType: int64
+    inputs:
+      - source: sf.substreams.v1.Clock
+      - map: map_foreign_logs
+
+  - name: store_foreign_pools
+    kind: store
+    updatePolicy: append
+    valueType: string
+    inputs:
+      - source: sf.substreams.v1.Clock
+      - map: map_foreign_logs
+      - store: store_foreign_first_block
+
+  - name: store_foreign_tick_blocks
+    kind: store
+    updatePolicy: add
+    valueType: int64
+    inputs:
+      - map: map_foreign_logs
+
+  - name: store_foreign_ticks
+    kind: store
+    updatePolicy: append
+    valueType: string
+    inputs:
+      - map: map_foreign_logs
+      - store: store_foreign_tick_blocks
+
+  - name: store_foreign_log_counts
+    kind: store
+    updatePolicy: add
+    valueType: int64
+    inputs:
+      - map: map_foreign_logs
+
+  - name: store_protocol_fees
+    kind: store
+    updatePolicy: set
+    valueType: int64
+    inputs:
+      - map: fixed:map_events
+
+  - name: map_corrections
+    kind: map
+    inputs:
+      - source: sf.substreams.v1.Clock
+      - store: store_foreign_pools
+      - store: store_foreign_ticks
+      - store: store_foreign_first_block
+      - store: store_foreign_log_counts
+      - store: store_protocol_fees
+      - store: fixed:store_pools
+      - store: fixed:store_pools_balances
+      - store: fixed:store_ticks_liquidity
+      - store: fixed:store_liquidity
+      - store: fixed:store_pool_current_sqrt_price
+      - store: fixed:store_pool_current_tick
+    output:
+      type: proto:uniswap.v4.foreign_events.Corrections
