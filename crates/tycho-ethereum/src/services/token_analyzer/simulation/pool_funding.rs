@@ -380,3 +380,150 @@ async fn read_balance_with(
     })?;
     Ok(out.map(|out| first_word(out.as_ref())))
 }
+
+#[cfg(test)]
+mod tests {
+    use alloy::primitives::{keccak256, Bytes};
+    use rstest::rstest;
+
+    use super::*;
+    use crate::services::token_analyzer::simulation::code::StorageField;
+
+    fn mapping(slot: u8, reads: &[&str]) -> StorageField {
+        StorageField {
+            slot: B256::with_last_byte(slot),
+            offset: 0,
+            r#type: "mapping(address => uint256)".to_string(),
+            reads: reads
+                .iter()
+                .map(|s| Bytes::copy_from_slice(&keccak256(s)[..4]))
+                .collect(),
+            writes: vec![],
+        }
+    }
+
+    #[test]
+    fn finds_the_mapping_balance_of_reads() {
+        let code = CodeSummary {
+            functions: vec![],
+            storage: vec![
+                mapping(0, &["balanceOf(address)", "transfer(address,uint256)"]),
+                mapping(1, &["allowance(address,address)"]),
+            ],
+        };
+        assert_eq!(balance_mappings(&code), [B256::with_last_byte(0)]);
+    }
+
+    const WRAPPED_NATIVE: Address = Address::repeat_byte(0xee);
+    const POOL: Address = Address::repeat_byte(0xaa);
+
+    /// A node where `balanceOf` reports `balance` only with a write to `mapping`, and 0 otherwise.
+    async fn node_with_balances_in(mapping: B256, balance: U256) -> mockito::ServerGuard {
+        let mut server = mockito::Server::new_async().await;
+        let slot = mapping_entry(POOL, mapping).to_string();
+        server
+            .mock("POST", "/")
+            .match_body(mockito::Matcher::Regex("eth_call".to_string()))
+            .with_header("content-type", "application/json")
+            .with_body_from_request(move |request| {
+                let body = request.utf8_lossy_body().expect("body");
+                let reported = if body.contains(&slot) { balance } else { U256::ZERO };
+                let result = B256::from(reported);
+                format!(r#"{{"jsonrpc":"2.0","id":0,"result":"{result}"}}"#).into_bytes()
+            })
+            .create_async()
+            .await;
+        server
+    }
+
+    #[rstest]
+    #[case::weth9(3)]
+    #[case::unichain(0)]
+    #[case::arbitrum(51)]
+    #[tokio::test]
+    async fn a_known_wrapped_native_slot_needs_no_trace(#[case] mapping: u8) {
+        let mapping = B256::with_last_byte(mapping);
+        let balance = U256::from(FUNDED_NATIVE_RESERVE);
+        let mut server = node_with_balances_in(mapping, balance).await;
+        let traced = server
+            .mock("POST", "/")
+            .match_body(mockito::Matcher::Regex("debug_traceCall".to_string()))
+            .expect(0)
+            .create_async()
+            .await;
+        let rpc = EthereumRpcClient::new(&server.url()).expect("client");
+
+        let slot = wrapped_native_balance_slot(
+            &rpc,
+            WRAPPED_NATIVE,
+            POOL,
+            BlockNumberOrTag::Latest,
+            balance,
+        )
+        .await
+        .expect("node answers");
+
+        assert_eq!(slot, Some(mapping_entry(POOL, mapping)));
+        traced.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn an_unknown_wrapped_native_slot_is_traced() {
+        let balance = U256::from(FUNDED_NATIVE_RESERVE);
+        let mut server = node_with_balances_in(B256::with_last_byte(7), balance).await;
+        let traced = server
+            .mock("POST", "/")
+            .match_body(mockito::Matcher::Regex("debug_traceCall".to_string()))
+            .with_status(400)
+            .expect_at_least(1)
+            .create_async()
+            .await;
+        let rpc = EthereumRpcClient::new(&server.url()).expect("client");
+
+        let slot = wrapped_native_balance_slot(
+            &rpc,
+            WRAPPED_NATIVE,
+            POOL,
+            BlockNumberOrTag::Latest,
+            balance,
+        )
+        .await
+        .expect("node answers the reads");
+
+        assert_eq!(slot, None);
+        traced.assert_async().await;
+    }
+
+    #[test]
+    fn a_full_reserve_fits_the_pair_slot() {
+        let reserves = max_reserve() | (max_reserve() << 112) | (U256::from(u32::MAX) << 224);
+        assert_eq!(reserves, U256::MAX);
+    }
+
+    #[test]
+    fn reflection_tokens_read_several_mappings() {
+        let code = CodeSummary {
+            functions: vec![],
+            storage: vec![mapping(2, &["balanceOf(address)"]), mapping(3, &["balanceOf(address)"])],
+        };
+        assert_eq!(balance_mappings(&code).len(), 2);
+    }
+
+    #[test]
+    fn scaling_a_reflection_value_does_not_overflow() {
+        let rate = U256::from(10).pow(U256::from(60));
+        let target = U256::from(10).pow(U256::from(16));
+        let stored = target << 192;
+        let balance = stored / rate;
+        let scaled = scale(stored, target, balance).expect("fits");
+        assert!(close_to(scaled / rate, target));
+    }
+
+    #[test]
+    fn a_balance_within_a_tenth_of_a_percent_is_close_enough() {
+        let target = U256::from(1_000_000);
+        assert!(close_to(U256::from(999_000), target));
+        assert!(close_to(U256::from(1_001_000), target));
+        assert!(!close_to(U256::from(998_999), target));
+    }
+}
