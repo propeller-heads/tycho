@@ -15,7 +15,7 @@ use strum_macros::IntoStaticStr;
 use tracing::{error, info};
 use tycho_common::{
     models::{token::Token, Chain},
-    simulation::protocol_sim::ProtocolSim,
+    simulation::{errors::SimulationError, protocol_sim::ProtocolSim},
 };
 use tycho_simulation::protocol::models::ProtocolComponent;
 use tycho_test::{
@@ -329,8 +329,8 @@ pub enum NotRun {
     NoDeclaration,
     /// `get_limits` reports a zero max input.
     ZeroLimit,
-    /// The fraction of the limit is zero in the venue's smallest unit: it rounds to zero, or its
-    /// quote errors while the quote at the limit succeeds.
+    /// The fraction of the limit is zero in the venue's smallest unit: it rounds to zero, or the
+    /// venue refuses it as invalid input while the quote at the limit succeeds.
     ZeroAmount,
     /// The limit is at or past `int128::MAX`, the execution cap, so what is past it reverts in
     /// the executor, not at the venue's bound.
@@ -394,7 +394,6 @@ pub fn probe_direction(
         state
             .get_amount_out(amount, token_in, token_out)
             .map(|quote| Quote { amount: quote.amount, gas: quote.gas })
-            .map_err(|e| e.to_string())
     };
 
     match turn.size {
@@ -406,7 +405,7 @@ pub fn probe_direction(
             }
             let quoted = match quote(amount.clone()) {
                 Ok(quoted) => quoted,
-                Err(_) if quote(executable).is_ok() => {
+                Err(SimulationError::InvalidInput(..)) if quote(executable).is_ok() => {
                     turn.not_run(NotRun::ZeroAmount);
                     return Vec::new();
                 }
@@ -428,7 +427,7 @@ pub fn probe_direction(
                 return Vec::new();
             };
             let checked = check_direction(
-                quote,
+                |amount| quote(amount).map_err(|e| e.to_string()),
                 &turn.label,
                 &LimitSizes { max_input: &executable, max_output, capped },
                 limits.kind(),
@@ -682,10 +681,17 @@ fn not_executed(turn: &Turn, error_msg: &str) -> Outcome {
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::RefCell, str::FromStr};
+    use std::{any::Any, cell::RefCell, str::FromStr};
 
     use alloy::primitives::{aliases::U112, U256};
-    use tycho_common::Bytes;
+    use tycho_common::{
+        dto::ProtocolStateDelta,
+        simulation::{
+            errors::TransitionError,
+            protocol_sim::{Balances, GetAmountOutResult},
+        },
+        Bytes,
+    };
     use tycho_simulation::evm::protocol::{
         aerodrome_v1::state::AerodromeV1State, uniswap_v2::state::UniswapV2State,
     };
@@ -1165,6 +1171,90 @@ mod tests {
             each(&[
                 (CheckId::SimLadder, not_run(NotRun::ZeroAmount)),
                 (CheckId::ExecLadder, not_run(NotRun::ZeroAmount)),
+            ])
+        );
+    }
+
+    /// A pool whose quotes below `below` fail with an error other than invalid input.
+    #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+    struct FailsBelow {
+        pool: UniswapV2State,
+        below: u32,
+    }
+
+    #[typetag::serde]
+    impl ProtocolSim for FailsBelow {
+        fn fee(&self) -> f64 {
+            self.pool.fee()
+        }
+
+        fn spot_price(&self, base: &Token, quote: &Token) -> Result<f64, SimulationError> {
+            self.pool.spot_price(base, quote)
+        }
+
+        fn get_amount_out(
+            &self,
+            amount_in: BigUint,
+            token_in: &Token,
+            token_out: &Token,
+        ) -> Result<GetAmountOutResult, SimulationError> {
+            if amount_in < BigUint::from(self.below) {
+                return Err(SimulationError::RecoverableError("small amounts fail".to_string()));
+            }
+            self.pool
+                .get_amount_out(amount_in, token_in, token_out)
+        }
+
+        fn get_limits(
+            &self,
+            sell_token: Bytes,
+            buy_token: Bytes,
+        ) -> Result<(BigUint, BigUint), SimulationError> {
+            self.pool
+                .get_limits(sell_token, buy_token)
+        }
+
+        fn delta_transition(
+            &mut self,
+            delta: ProtocolStateDelta,
+            tokens: &HashMap<Bytes, Token>,
+            balances: &Balances,
+        ) -> Result<(), TransitionError> {
+            self.pool
+                .delta_transition(delta, tokens, balances)
+        }
+
+        fn clone_box(&self) -> Box<dyn ProtocolSim> {
+            Box::new(self.clone())
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+
+        fn eq(&self, other: &dyn ProtocolSim) -> bool {
+            other
+                .as_any()
+                .downcast_ref::<Self>()
+                .is_some_and(|other| self == other)
+        }
+    }
+
+    #[test]
+    fn a_fraction_failing_with_another_error_fails_the_ladder() {
+        let strict = strict(None);
+        let pool = UniswapV2State::new(U112::from(10u128.pow(12)), U112::from(10u128.pow(12)));
+        let failing = FailsBelow { pool, below: 1_000_000 };
+        drop(probe_state(&strict, &failing, &BigUint::from(1_000_000u32), 1));
+        assert_eq!(
+            recorded(),
+            each(&[
+                (CheckId::SimLadder, fail(Fail::QuoteError)),
+                (CheckId::ExecLadder, not_run(NotRun::QuoteFailed)),
             ])
         );
     }

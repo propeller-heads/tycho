@@ -10098,6 +10098,7 @@ dependencies = [
  "num-traits",
  "rand 0.9.5",
  "rstest 0.24.0",
+ "serde",
  "serde_json",
  "strum_macros 0.25.3",
  "tokio",
@@ -10108,6 +10109,7 @@ dependencies = [
  "tycho-execution",
  "tycho-simulation",
  "tycho-test",
+ "typetag",
 ]
 
 [[package]]
