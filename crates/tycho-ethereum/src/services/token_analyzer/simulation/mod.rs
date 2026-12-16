@@ -48,7 +48,7 @@ use tycho_common::{
         token::{TokenAnalysis, TokenVerdict},
         Chain,
     },
-    traits::TokenOwnerFinding,
+    traits::{TokenAnalyzer, TokenOwnerFinding},
     Bytes,
 };
 
@@ -237,6 +237,20 @@ impl SimulationDetector {
         .keep_first_passing_caller(&self.rpc, token, block, &code.summary)
         .await?;
         Ok((code, owner, callers))
+    }
+}
+
+#[async_trait::async_trait]
+impl TokenAnalyzer for SimulationDetector {
+    type Error = String;
+
+    async fn analyze(&self, token: Bytes, block: BlockTag) -> Result<TokenAnalysis, String> {
+        let analysis = self
+            .analyze_at(Address::from_bytes(&token), block)
+            .await
+            .map_err(|error| error.to_string())?;
+        debug!(?token, verdict = ?analysis.verdict, reason = ?analysis.reason, "Analysed token");
+        Ok(analysis)
     }
 }
 

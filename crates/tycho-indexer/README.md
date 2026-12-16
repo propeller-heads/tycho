@@ -98,6 +98,9 @@ The indexer services can be run using any of the following commands:
 - `analyze-tokens` : Run the token analyzer cronjob
 - `rpc` : Run only the http RPC server
 
+`index`, `run` and `analyze-tokens` need an RPC node that supports `eth_simulateV1` and
+`debug_traceCall`. They stop at startup unless the node answers both.
+
 Each command can be used with the following:
 
 ```bash
