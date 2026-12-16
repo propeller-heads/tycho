@@ -21,7 +21,7 @@ use crate::evm::{
         },
         cpmm::protocol::{cpmm_fee, cpmm_get_limits, cpmm_spot_price},
         safe_math::{safe_add_u256, safe_div_u256, safe_mul_u256, safe_sub_u256},
-        u256_num::{biguint_to_uint, u256_to_biguint, u256_to_f64},
+        u256_num::{biguint_to_uint, u256_to_biguint},
         utils::add_fee_markup,
     },
     query_pool_swap::query_pool_swap,
@@ -147,18 +147,6 @@ impl AeroBasicState {
             math: StableMath::FullPrecision,
         }
     }
-
-    /// Marginal price of token1 in token0 on the stable curve, in whole-token units:
-    /// `dy/dx = (3x²y + y³) / (x³ + 3xy²)`.
-    fn stable_spot_price(&self, zero2one: bool) -> Result<f64, SimulationError> {
-        let x = u256_to_f64(self.reserve0)? / 10f64.powi(self.decimals0 as i32);
-        let y = u256_to_f64(self.reserve1)? / 10f64.powi(self.decimals1 as i32);
-        if x == 0.0 || y == 0.0 {
-            return Err(SimulationError::RecoverableError("No liquidity".to_string()));
-        }
-        let quote_per_base = (3.0 * x * x * y + y * y * y) / (x * x * x + 3.0 * x * y * y);
-        Ok(if zero2one { quote_per_base } else { 1.0 / quote_per_base })
-    }
 }
 
 #[typetag::serde]
@@ -173,7 +161,8 @@ impl ProtocolSim for AeroBasicState {
     fn spot_price(&self, base: &Token, quote: &Token) -> Result<f64, SimulationError> {
         let fee = cpmm_fee(self.fee_bps()?);
         let price = if self.stable {
-            self.stable_spot_price(base.address < quote.address)?
+            self.stable_pool()
+                .spot_price(base.address < quote.address)?
         } else {
             cpmm_spot_price(base, quote, self.reserve0, self.reserve1)?
         };

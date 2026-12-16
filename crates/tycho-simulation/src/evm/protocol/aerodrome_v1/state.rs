@@ -18,11 +18,16 @@ use tycho_common::{
 };
 
 use super::solidly_stable::{StableMath, StablePool};
-use crate::evm::protocol::{
-    cpmm::protocol::{cpmm_fee, cpmm_get_limits, cpmm_spot_price, cpmm_swap_to_price, ProtocolFee},
-    safe_math::{safe_add_u256, safe_div_u256, safe_mul_u256, safe_sub_u256},
-    u256_num::{biguint_to_uint, u256_to_biguint},
-    utils::add_fee_markup,
+use crate::evm::{
+    protocol::{
+        cpmm::protocol::{
+            cpmm_fee, cpmm_get_limits, cpmm_spot_price, cpmm_swap_to_price, ProtocolFee,
+        },
+        safe_math::{safe_add_u256, safe_div_u256, safe_mul_u256, safe_sub_u256},
+        u256_num::{biguint_to_uint, u256_to_biguint},
+        utils::add_fee_markup,
+    },
+    query_pool_swap::query_pool_swap,
 };
 
 const FEE_PRECISION_BPS: u32 = 10_000;
@@ -84,6 +89,16 @@ impl AerodromeV1State {
 
         Ok(ProtocolFee::new(U256::from(FEE_PRECISION_BPS - fee_bps), FEE_PRECISION))
     }
+
+    fn stable_pool(&self) -> StablePool {
+        StablePool {
+            reserve0: self.reserve0,
+            reserve1: self.reserve1,
+            decimals0: self.decimals0,
+            decimals1: self.decimals1,
+            math: StableMath::Checked,
+        }
+    }
 }
 
 /// Output of a Solidly volatile (`x * y = k`) swap, as the pool's `getAmountOut`.
@@ -131,7 +146,12 @@ impl ProtocolSim for AerodromeV1State {
     }
 
     fn spot_price(&self, base: &Token, quote: &Token) -> Result<f64, SimulationError> {
-        let price = cpmm_spot_price(base, quote, self.reserve0, self.reserve1)?;
+        let price = if self.stable {
+            self.stable_pool()
+                .spot_price(base.address < quote.address)?
+        } else {
+            cpmm_spot_price(base, quote, self.reserve0, self.reserve1)?
+        };
         Ok(add_fee_markup(price, self.fee()))
     }
 
@@ -184,14 +204,8 @@ impl ProtocolSim for AerodromeV1State {
         buy_token: Bytes,
     ) -> Result<(BigUint, BigUint), SimulationError> {
         if self.stable {
-            StablePool {
-                reserve0: self.reserve0,
-                reserve1: self.reserve1,
-                decimals0: self.decimals0,
-                decimals1: self.decimals1,
-                math: StableMath::Checked,
-            }
-            .get_limits(&sell_token, &buy_token)
+            self.stable_pool()
+                .get_limits(&sell_token, &buy_token)
         } else {
             cpmm_get_limits(
                 &sell_token,
@@ -229,6 +243,9 @@ impl ProtocolSim for AerodromeV1State {
     }
 
     fn query_pool_swap(&self, params: &QueryPoolSwapParams) -> Result<PoolSwap, SimulationError> {
+        if self.stable {
+            return query_pool_swap(self, params);
+        }
         match params.swap_constraint() {
             SwapConstraint::PoolTargetPrice {
                 target: price,
@@ -301,7 +318,7 @@ mod tests {
 
     use alloy::primitives::U256;
     use num_bigint::BigUint;
-    use num_traits::One;
+    use num_traits::{One, ToPrimitive, Zero};
     use tycho_common::{
         dto::ProtocolStateDelta,
         hex_bytes::Bytes,
@@ -313,6 +330,7 @@ mod tests {
     };
 
     use super::{AerodromeV1State, AERODROME_V1_ZERO_FEE_INDICATOR_BPS};
+    use crate::evm::query_pool_swap::test_helpers::{target_price_params, to_price};
 
     fn token_0() -> Token {
         Token::new(&Bytes::from([0_u8; 20]), "T0", 18, 0, &[Some(10_000)], Chain::Ethereum, 100)
@@ -521,5 +539,69 @@ mod tests {
             .expect("stable swap should succeed");
 
         assert_eq!(out.amount, BigUint::from(123_320_126u32));
+    }
+
+    #[test]
+    fn test_spot_price_stable_matches_a_small_trade() {
+        let state = AerodromeV1State::new(
+            U256::from(10u64).pow(U256::from(24u64)),
+            U256::from(3u64) * U256::from(10u64).pow(U256::from(23u64)),
+            true,
+            AERODROME_V1_ZERO_FEE_INDICATOR_BPS,
+            18,
+            18,
+        );
+        let amount_in = 10u64.pow(15);
+
+        let spot = state
+            .spot_price(&token_0(), &token_1())
+            .unwrap();
+        let executed = state
+            .get_amount_out(BigUint::from(amount_in), &token_0(), &token_1())
+            .unwrap()
+            .amount
+            .to_f64()
+            .unwrap() /
+            amount_in as f64;
+        let reverse = state
+            .spot_price(&token_1(), &token_0())
+            .unwrap();
+
+        assert!((spot - executed).abs() / spot < 1e-6, "spot {spot} vs executed {executed}");
+        assert!((spot * reverse - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_query_pool_swap_stable_reaches_target_price() {
+        // Reserves of the Base USDC/USDT stable pool used above.
+        let state = AerodromeV1State::new(
+            U256::from(2_170_141_538u32),
+            U256::from(2_029_164_659u32),
+            true,
+            5,
+            6,
+            6,
+        );
+        let (usdc, usdt) = (base_usdc(), base_usdt());
+        let spot = state.spot_price(&usdc, &usdt).unwrap();
+        let target = spot * 0.999;
+        let params = target_price_params(&usdc, &usdt, to_price(target, &usdc, &usdt), 1e-5);
+
+        let swap = state.query_pool_swap(&params).unwrap();
+
+        let amount_out = state
+            .get_amount_out(swap.amount_in().clone(), &usdc, &usdt)
+            .unwrap()
+            .amount;
+        assert!(!swap.amount_in().is_zero());
+        assert_eq!(swap.amount_out(), &amount_out);
+        let new_spot = swap
+            .new_state()
+            .spot_price(&usdc, &usdt)
+            .unwrap();
+        assert!(
+            (new_spot - target).abs() / target < 1e-4,
+            "new spot {new_spot} vs target {target}"
+        );
     }
 }
