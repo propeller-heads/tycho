@@ -154,7 +154,12 @@ where
             protocols_skip_unknown_tokens: HashSet::new(),
             override_providers: HashMap::new(),
             component_labels: HashMap::new(),
-            block_time_secs: whole_secs_rounded_up(chain.block_timing().expected_interval()),
+            block_time_secs: whole_secs_rounded_up(
+                chain
+                    .block_timing()
+                    .expected_interval()
+                    .get(),
+            ),
             chain,
         }
     }

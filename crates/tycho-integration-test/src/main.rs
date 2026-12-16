@@ -2355,15 +2355,18 @@ const NEXT_BLOCK_PROTOCOLS: [&str; 5] =
 /// the block timestamp. Revisit the entry when either changes.
 const NEXT_BLOCK_CHAIN_PROTOCOLS: [(Chain, &str); 1] = [(Chain::Elysium, "uniswap_v4_hooks")];
 
-/// Whether a swap of `protocol_system` from a full block's update is simulated in the next block's
-/// context, the block its quote priced.
 /// Whole seconds from a block to the next one, as the decoder projects it: the chain's expected
 /// block interval, rounded up.
 fn next_block_secs(chain: Chain) -> u64 {
-    let interval = chain.block_timing().expected_interval();
+    let interval = chain
+        .block_timing()
+        .expected_interval()
+        .get();
     interval.as_secs() + u64::from(interval.subsec_nanos() > 0)
 }
 
+/// Whether a swap of `protocol_system` from a full block's update is simulated in the next block's
+/// context, the block its quote priced.
 fn executes_in_next_block(chain: Chain, protocol_system: &str) -> bool {
     NEXT_BLOCK_PROTOCOLS.contains(&protocol_system) ||
         NEXT_BLOCK_CHAIN_PROTOCOLS.contains(&(chain, protocol_system))
