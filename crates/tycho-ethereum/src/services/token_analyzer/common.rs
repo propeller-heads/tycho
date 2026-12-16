@@ -4,6 +4,8 @@ use alloy::{
 };
 use tycho_common::models::blockchain::BlockTag;
 
+const CALL_GAS: u64 = 5_000_000;
+
 /// Returns a deterministic address with no token balance, used as the transfer-out recipient.
 /// An address that never holds tokens catches exemptions some tokens grant to known addresses
 /// (e.g. their own Uniswap pools).
@@ -83,6 +85,16 @@ pub fn call_request(from: Option<Address>, to: Address, calldata: Vec<u8>) -> Tr
     }
 
     req
+}
+
+/// A legacy transaction with zero gas price, valid on blocks before and after London.
+pub fn zero_price_call(from: Address, to: Address, calldata: Vec<u8>) -> TransactionRequest {
+    TransactionRequest::default()
+        .from(from)
+        .to(to)
+        .input(TransactionInput::new(calldata.into()))
+        .gas_limit(CALL_GAS)
+        .gas_price(0)
 }
 
 #[cfg(test)]

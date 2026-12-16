@@ -2,6 +2,7 @@
 
 mod error;
 mod evm;
+mod legs;
 mod market;
 mod runner;
 mod scenario;
