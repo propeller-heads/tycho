@@ -286,3 +286,113 @@ pub struct PrivilegedCall<A> {
     pub argument: A,
     pub tx: TransactionRequest,
 }
+
+#[cfg(test)]
+pub mod tests {
+    use alloy::primitives::keccak256;
+
+    use super::*;
+    use crate::services::token_analyzer::simulation::code::StorageField;
+
+    const OWNER: Address = Address::repeat_byte(1);
+    const ROLE_HOLDER: Address = Address::repeat_byte(5);
+    const GATE_SLOT: B256 = B256::repeat_byte(0x0a);
+    const OTHER_SLOT: B256 = B256::repeat_byte(0x0b);
+    const OWNER_SLOT: B256 = B256::repeat_byte(0x0c);
+
+    /// The most likely caller of each function, without asking a node.
+    fn most_likely(candidates: CallerCandidates) -> Callers {
+        let by_function = candidates
+            .by_function
+            .into_iter()
+            .map(|(selector, candidates)| (selector, candidates[0]))
+            .collect();
+        Callers { by_function, grants: candidates.grants }
+    }
+
+    /// The callers of a token that stores no other address than its `owner`.
+    pub fn callers(code: &CodeSummary, owner: Option<Address>) -> Callers {
+        most_likely(CallerCandidates::from_code(code, owner, &HashMap::new(), &[], ROLE_HOLDER))
+    }
+
+    fn selector(signature: &str) -> Bytes {
+        Bytes::copy_from_slice(&keccak256(signature)[..4])
+    }
+
+    /// A field that only the function `reader` reads, when there is one.
+    fn field(slot: B256, abi_type: &str, reader: Option<&str>) -> StorageField {
+        StorageField {
+            slot,
+            offset: 0,
+            r#type: abi_type.to_string(),
+            reads: reader
+                .map(selector)
+                .into_iter()
+                .collect(),
+            writes: vec![],
+        }
+    }
+
+    /// `setFee(uint256)` with its access check: reading `owner()`'s field, another `address`
+    /// field, or a role mapping.
+    fn guarded_setter(guard: StorageField) -> CodeSummary {
+        let setter = "setFee(uint256)";
+        let mut guard = guard;
+        guard.reads.push(selector(setter));
+        CodeSummary {
+            functions: vec![FunctionSummary {
+                selector: selector(setter),
+                arguments: Some("uint256".to_string()),
+                state_mutability: Some("nonpayable".to_string()),
+            }],
+            storage: vec![guard],
+        }
+    }
+
+    #[test]
+    fn the_owner_calls_functions_reading_the_owner_field() {
+        let code = guarded_setter(field(OWNER_SLOT, "address", Some("owner()")));
+        let admin = Address::repeat_byte(0x33);
+        let stored = HashMap::from([((OWNER_SLOT, 0), admin)]);
+        let callers =
+            most_likely(CallerCandidates::from_code(&code, Some(OWNER), &stored, &[], ROLE_HOLDER));
+        assert_eq!(callers.caller_of(&selector("setFee(uint256)")), Some(OWNER));
+    }
+
+    #[test]
+    fn a_stored_admin_calls_functions_reading_its_field() {
+        let admin = Address::repeat_byte(0x33);
+        let code = guarded_setter(field(OTHER_SLOT, "address", None));
+        let stored = HashMap::from([((OTHER_SLOT, 0), admin)]);
+        let callers =
+            most_likely(CallerCandidates::from_code(&code, Some(OWNER), &stored, &[], ROLE_HOLDER));
+        assert_eq!(callers.caller_of(&selector("setFee(uint256)")), Some(admin));
+        let excluded = most_likely(CallerCandidates::from_code(
+            &code,
+            Some(OWNER),
+            &stored,
+            &[admin],
+            ROLE_HOLDER,
+        ));
+        assert_eq!(excluded.caller_of(&selector("setFee(uint256)")), Some(OWNER));
+    }
+
+    #[test]
+    fn the_role_holder_calls_role_gated_functions_with_its_role_granted() {
+        let members = field(GATE_SLOT, "mapping(address => uint8)", None);
+        let callers = callers(&guarded_setter(members), None);
+        assert_eq!(callers.caller_of(&selector("setFee(uint256)")), Some(ROLE_HOLDER));
+        assert_eq!(
+            callers.grants,
+            BTreeMap::from([(mapping_entry(ROLE_HOLDER, GATE_SLOT), B256::with_last_byte(1))])
+        );
+    }
+
+    #[test]
+    fn without_an_owner_or_a_guard_nobody_calls() {
+        let code = guarded_setter(field(OTHER_SLOT, "bool", None));
+        assert_eq!(callers(&code, None).caller_of(&selector("setFee(uint256)")), None);
+        let renounced = callers(&code, Some(Address::ZERO));
+        assert_eq!(renounced.caller_of(&selector("setFee(uint256)")), None);
+    }
+}
