@@ -59,8 +59,9 @@ mod constant {
     pub const RESERVES_RESOLVER: &[u8] = &hex!("0xc93876c0eed99645dd53937b25433e311881a27c");
     pub const B_I1E8: U256 = U256::from_limbs([100_000_000, 0, 0, 0]); // 1e8
 
-    /// Liquidity's protocol checks revert an operate that leaves a dex's token1 debt below
-    /// 1/`PROTOCOL_CHECKS_DEBT_RATIO` of its token0 debt valued in token1 at the center price.
+    /// Liquidity's protocol checks revert an operate that leaves the dex's debt in the swap's
+    /// input token below 1/`PROTOCOL_CHECKS_DEBT_RATIO` of its debt in the output token, both
+    /// valued in token1 at the center price.
     ///
     /// Both values come from the unverified implementation
     /// 0x0C32A0D62aa2335b203A7604B04Ce9b609508DdC (views 0x7cd239b4 and 0xa3ea7dbf) behind the
@@ -69,8 +70,9 @@ mod constant {
     /// upgraded to it in tx 0x1f648848462fcc9b7fd2add3365e0f921ec398784100c0707a4772b6388f993d
     /// (Ethereum block 26581076, 2026-12-07). Re-check both after the next `Upgraded` event.
     pub const PROTOCOL_CHECKS_DEBT_RATIO: U256 = U256::from_limbs([1000, 0, 0, 0]);
-    /// Liquidity's protocol checks also revert when token1 debt squared is below token0 debt (in
-    /// token1) times this factor, scaled up by the center price when it exceeds 1e27.
+    /// Liquidity's protocol checks also revert when the input-token debt squared is below the
+    /// output-token debt times this factor, both in token1 and the factor scaled up by the center
+    /// price when it exceeds 1e27.
     pub const PROTOCOL_CHECKS_MIN_DEBT_FACTOR: U256 = U256::from_limbs([3_000_000, 0, 0, 0]);
     pub const B_I1E12: U256 = U256::from_limbs([1_000_000_000_000, 0, 0, 0]);
     pub const FOUR_DECIMALS: U256 = U256::from_limbs([10_000, 0, 0, 0]);
@@ -112,6 +114,10 @@ pub(super) struct LiquidityState {
     /// Liquidity's protocol checks value token0 debt at it, and a swap only rewrites it after
     /// both operates, so it can differ from the center price the swap itself prices with.
     pub(super) stored_center_price: U256,
+    /// Whether an earlier swap in the transaction paid back the dex's last debt in both tokens.
+    /// Liquidity's protocol checks keep that in transient storage and then reject any operate
+    /// that leaves the dex with debt in one token only. False on every state read from storage.
+    pub(super) debts_cleared_in_tx: bool,
     /// Liquidity's totals and config of token0 and token1, in the state's token order.
     pub(super) tokens: [LiquidityTokenData; 2],
 }
@@ -214,23 +220,53 @@ impl From<SwapError> for SimulationError {
     }
 }
 
+/// The dex debt that Liquidity's protocol checks keep from falling too far below the other one.
+///
+/// The checks pick it per operate as `(borrow > 0) XOR (operate token == token0)`: 0 selects
+/// token1 debt, 1 token0 debt. Both of a swap's operates select the swap's input token, since
+/// the input operate pays back that token and the output operate borrows the other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FlooredDebt {
+    /// A token1 -> token0 swap.
+    Token1,
+    /// A token0 -> token1 swap.
+    Token0,
+}
+
+impl FlooredDebt {
+    fn of_swap(swap0_to_1: bool) -> Self {
+        if swap0_to_1 {
+            Self::Token0
+        } else {
+            Self::Token1
+        }
+    }
+}
+
 /// Which of Liquidity's protocol checks rejects the dex's debts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DebtGuardCause {
-    /// The dex has token0 debt but no token1 debt.
-    NoToken1Debt,
-    /// Token1 debt is below 1/1000 of token0 debt valued at the stored center price.
-    BelowDebtRatio,
-    /// Token1 debt squared is below the minimum-debt factor times the valued token0 debt.
-    BelowMinimumDebt,
+    /// The dex owes the other token but none of the floored one.
+    NoFlooredDebt(FlooredDebt),
+    /// The floored debt is below 1/1000 of the other, both valued at the stored center price.
+    BelowDebtRatio(FlooredDebt),
+    /// The floored debt squared is below the minimum-debt factor times the other debt.
+    BelowMinimumDebt(FlooredDebt),
 }
 
 impl std::fmt::Display for DebtGuardCause {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::NoToken1Debt => "no token1 debt",
-            Self::BelowDebtRatio => "token1 debt below 1/1000 of token0 debt",
-            Self::BelowMinimumDebt => "token1 debt below the sqrt(3e6 * token0 debt) floor",
+            Self::NoFlooredDebt(FlooredDebt::Token1) => "no token1 debt",
+            Self::NoFlooredDebt(FlooredDebt::Token0) => "no token0 debt",
+            Self::BelowDebtRatio(FlooredDebt::Token1) => "token1 debt below 1/1000 of token0 debt",
+            Self::BelowDebtRatio(FlooredDebt::Token0) => "token0 debt below 1/1000 of token1 debt",
+            Self::BelowMinimumDebt(FlooredDebt::Token1) => {
+                "token1 debt below the sqrt(3e6 * token0 debt) floor"
+            }
+            Self::BelowMinimumDebt(FlooredDebt::Token0) => {
+                "token0 debt below the sqrt(3e6 * token1 debt) floor"
+            }
         })
     }
 }
@@ -247,6 +283,8 @@ struct LiquidityChecks {
     protocol_checks: bool,
     revenue_cut_percent: U256,
     stored_center_price: U256,
+    /// `LiquidityState::debts_cleared_in_tx`, updated by the swap's protocol checks.
+    debts_cleared: bool,
     in_token: LiquidityTokenData,
     /// The output token's Liquidity totals, updated by the swap.
     out_token: LiquidityTokenData,
@@ -388,6 +426,7 @@ impl FluidV1 {
             protocol_checks: liquidity_runs_protocol_checks(self.token0.chain),
             revenue_cut_percent: liquidity.revenue_cut_percent,
             stored_center_price: liquidity.stored_center_price,
+            debts_cleared: liquidity.debts_cleared_in_tx,
             in_token: in_token.clone(),
             out_token: out_token.clone(),
             timestamp: self.execution_time(),
@@ -630,6 +669,7 @@ impl ProtocolSim for FluidV1 {
             .zip(checks)
             .map(|(mut liquidity, checks)| {
                 liquidity.tokens[usize::from(zero2one)] = checks.out_token;
+                liquidity.debts_cleared_in_tx = checks.debts_cleared;
                 // `_updateOracle` stores the swap's center price after both operates, so a later
                 // swap in the same transaction is checked against it.
                 liquidity.stored_center_price = stored_big_number(self.center_price);
@@ -1124,7 +1164,7 @@ fn swap_in_adjusted(
         if checks.protocol_checks {
             debts_after_swap = Some(verify_debt_guard(
                 swap0_to_1,
-                checks,
+                &mut *checks,
                 &operates,
                 out_decimals,
                 debt_reserves,
@@ -1342,43 +1382,47 @@ fn verify_operate_minimums(
 /// Checks the swap against Liquidity's protocol checks, which run after each of the dex's two
 /// operates (input token first), and returns the dex's debts after the swap.
 ///
-/// The checks only bind on token1 debt falling relative to token0 debt, so a token1 -> token0
-/// swap (paying back token1, borrowing token0) tightens them and a token0 -> token1 swap eases
-/// them. Each leg's debt change is taken at the bound that is worse for the checks: Liquidity
-/// rounds a borrow up and a payback down by at most two raw units of the post-operate debt.
+/// The checks hold the input token's debt up against the output token's (`FlooredDebt`): the
+/// input operate pays back the floored debt and the output operate borrows the other, so both
+/// legs tighten them. Each leg's debt change is taken at the bound that is worse for the checks:
+/// the payback in full, though Liquidity rounds it down, and the borrow plus two raw units, as
+/// Liquidity rounds it up by at most that much of the post-operate debt. An operate without a
+/// payback or borrow (only a deposit or withdraw) is not checked.
 fn verify_debt_guard(
     swap0_to_1: bool,
-    guard: &LiquidityChecks,
+    checks: &mut LiquidityChecks,
     operates: &OperateAmounts,
     out_decimals: i64,
     debt_reserves: &DebtReserves,
 ) -> Result<(U256, U256), SwapError> {
-    let unit_in = raw_unit_adjusted(guard.in_decimals);
-    let unit_out = raw_unit_adjusted(out_decimals);
-    let payback = to_adjusted_amount(operates.payback, guard.in_decimals);
-    let borrow = to_adjusted_amount(operates.borrow, out_decimals);
-    let price = guard.stored_center_price;
-    let (token0_debt, token1_debt) = (debt_reserves.token0_debt, debt_reserves.token1_debt);
-    if swap0_to_1 {
-        let least_payback = payback.saturating_sub(U256::from(2u8) * unit_in);
-        let token0_debt = token0_debt.saturating_sub(least_payback);
-        verify_protocol_checks(token0_debt, token1_debt, price)?;
-        let token1_debt = token1_debt
-            .checked_add(borrow)
-            .ok_or(SwapError::Overflow)?;
-        verify_protocol_checks(token0_debt, token1_debt, price)?;
-        Ok((token0_debt, token1_debt))
-    } else {
-        let most_borrow =
-            if borrow.is_zero() { U256::ZERO } else { borrow + U256::from(2u8) * unit_out };
-        let token1_debt = token1_debt.saturating_sub(payback);
-        verify_protocol_checks(token0_debt, token1_debt, price)?;
-        let token0_debt = token0_debt
-            .checked_add(most_borrow)
-            .ok_or(SwapError::Overflow)?;
-        verify_protocol_checks(token0_debt, token1_debt, price)?;
-        Ok((token0_debt, token1_debt))
+    let floored = FlooredDebt::of_swap(swap0_to_1);
+    let price = checks.stored_center_price;
+    let by_token = |in_debt: U256, out_debt: U256| {
+        if swap0_to_1 {
+            (in_debt, out_debt)
+        } else {
+            (out_debt, in_debt)
+        }
+    };
+    let (in_debt, out_debt) = by_token(debt_reserves.token0_debt, debt_reserves.token1_debt);
+    let in_debt = in_debt.saturating_sub(to_adjusted_amount(operates.payback, checks.in_decimals));
+    if !operates.payback.is_zero() {
+        let (token0_debt, token1_debt) = by_token(in_debt, out_debt);
+        let paid_back = OperateDebts { token0_debt, token1_debt, borrows: false };
+        verify_operate_debts(floored, &paid_back, price, &mut checks.debts_cleared)?;
     }
+    if operates.borrow.is_zero() {
+        return Ok(by_token(in_debt, out_debt));
+    }
+    let most_borrow = to_adjusted_amount(operates.borrow, out_decimals) +
+        U256::from(2u8) * raw_unit_adjusted(out_decimals);
+    let out_debt = out_debt
+        .checked_add(most_borrow)
+        .ok_or(SwapError::Overflow)?;
+    let (token0_debt, token1_debt) = by_token(in_debt, out_debt);
+    let borrowed = OperateDebts { token0_debt, token1_debt, borrows: true };
+    verify_operate_debts(floored, &borrowed, price, &mut checks.debts_cleared)?;
+    Ok((token0_debt, token1_debt))
 }
 
 /// Bit layout of Liquidity's packed token words (`LiquiditySlotsLink`).
@@ -1567,28 +1611,61 @@ fn verify_max_utilization(
     Ok(())
 }
 
-/// Liquidity's protocol checks on a dex's debts, both in 12 decimals.
+/// A dex's debts after one of its operates, both in 12 decimals, and whether the operate
+/// borrows (otherwise it pays back).
+struct OperateDebts {
+    token0_debt: U256,
+    token1_debt: U256,
+    borrows: bool,
+}
+
+/// Liquidity's protocol checks after one operate that pays back or borrows, decoded from the
+/// bytecode and execution traces of implementation 0x0C32A0D62aa2335b203A7604B04Ce9b609508DdC.
 ///
-/// Decoded from execution traces of implementation 0x0C32A0D62aa2335b203A7604B04Ce9b609508DdC
-/// on four Ethereum pools: no token0 debt passes. Otherwise, with token0 debt valued in token1 at
-/// `center_price`, the dex's stored center price (`dexVariables` bits 81-120, read through
-/// `readFromStorage(0)` before this swap rewrites it), the operate reverts with
-/// `FluidLiquidityError(13001)` when token1 debt is zero, below 1/1000 of that value, or when its
-/// square is below that value times the minimum-debt factor. The contract skips the
-/// zero-token1-debt revert for a token0 operate unless an earlier operate in the transaction
-/// flagged the dex; this rejects either way.
+/// No debt in the other (non-floored) token passes; when the payback also left no floored debt,
+/// the checks flag the dex for the rest of the transaction (`debts_cleared`). Otherwise no
+/// floored debt reverts with `FluidLiquidityError(13001)`, except for a borrow on a dex that is
+/// not flagged. With both debts present, `verify_protocol_checks` decides.
+fn verify_operate_debts(
+    floored: FlooredDebt,
+    debts: &OperateDebts,
+    center_price: U256,
+    debts_cleared: &mut bool,
+) -> Result<(), SwapError> {
+    let OperateDebts { token0_debt, token1_debt, borrows } = *debts;
+    let (floored_debt, other_debt) = match floored {
+        FlooredDebt::Token1 => (token1_debt, token0_debt),
+        FlooredDebt::Token0 => (token0_debt, token1_debt),
+    };
+    if other_debt.is_zero() {
+        if floored_debt.is_zero() && !borrows {
+            *debts_cleared = true;
+        }
+        return Ok(());
+    }
+    if floored_debt.is_zero() {
+        if borrows && !*debts_cleared {
+            return Ok(());
+        }
+        let cause = DebtGuardCause::NoFlooredDebt(floored);
+        return Err(SwapError::DebtRatioGuard { cause, token0_debt, token1_debt });
+    }
+    verify_protocol_checks(floored, token0_debt, token1_debt, center_price)
+}
+
+/// Liquidity's protocol checks on a dex with debt in both tokens, both in 12 decimals.
+///
+/// Token0 debt is valued in token1 at `center_price`, the dex's stored center price
+/// (`dexVariables` bits 81-120, read through `readFromStorage(0)` before this swap rewrites it).
+/// The operate reverts with `FluidLiquidityError(13001)` when the floored debt is below 1/1000 of
+/// the other, or when its square is below the other times the minimum-debt factor.
 fn verify_protocol_checks(
+    floored: FlooredDebt,
     token0_debt: U256,
     token1_debt: U256,
     center_price: U256,
 ) -> Result<(), SwapError> {
-    if token0_debt.is_zero() {
-        return Ok(());
-    }
     let rejected = |cause| SwapError::DebtRatioGuard { cause, token0_debt, token1_debt };
-    if token1_debt.is_zero() {
-        return Err(rejected(DebtGuardCause::NoToken1Debt));
-    }
     let (token0_debt_in_token1, min_debt_factor) = if center_price.is_zero() {
         (token0_debt, constant::PROTOCOL_CHECKS_MIN_DEBT_FACTOR)
     } else {
@@ -1606,21 +1683,25 @@ fn verify_protocol_checks(
         };
         (valued, factor)
     };
-    let below_ratio = token1_debt
+    let (floored_debt, other_debt) = match floored {
+        FlooredDebt::Token1 => (token1_debt, token0_debt_in_token1),
+        FlooredDebt::Token0 => (token0_debt_in_token1, token1_debt),
+    };
+    let below_ratio = floored_debt
         .checked_mul(constant::PROTOCOL_CHECKS_DEBT_RATIO)
         .ok_or(SwapError::Overflow)? <
-        token0_debt_in_token1;
-    let below_floor = token1_debt
-        .checked_mul(token1_debt)
+        other_debt;
+    let below_floor = floored_debt
+        .checked_mul(floored_debt)
         .ok_or(SwapError::Overflow)? <
-        token0_debt_in_token1
+        other_debt
             .checked_mul(min_debt_factor)
             .ok_or(SwapError::Overflow)?;
     if below_ratio {
-        return Err(rejected(DebtGuardCause::BelowDebtRatio));
+        return Err(rejected(DebtGuardCause::BelowDebtRatio(floored)));
     }
     if below_floor {
-        return Err(rejected(DebtGuardCause::BelowMinimumDebt));
+        return Err(rejected(DebtGuardCause::BelowMinimumDebt(floored)));
     }
     Ok(())
 }
@@ -4216,6 +4297,7 @@ mod debt_guard_test {
             stored_center_price: decode_stored_center_price(
                 U256::from_str(block.dex_variables).unwrap(),
             ),
+            debts_cleared_in_tx: false,
             tokens: [liquidity_token(block.wbtc), liquidity_token(block.cbbtc)],
         });
         (pool, wbtc, cbbtc)
@@ -4360,6 +4442,7 @@ mod debt_guard_test {
             protocol_checks: true,
             revenue_cut_percent: U256::ZERO,
             stored_center_price: constant::B_I1E27,
+            debts_cleared: false,
             in_token: token.clone(),
             out_token: token,
             timestamp: 0,
@@ -4377,82 +4460,246 @@ mod debt_guard_test {
         }
     }
 
-    // Liquidity moves a debt by one raw unit more than a borrow and one less than a payback. On a
-    // fork of 26599787, a 1 cbBTC sell on WBTC/cbBTC borrows 46_568_943 sats of WBTC and pays back
-    // 46_591_630 sats of cbBTC, while the resolver's WBTC debt rises by 46_568_944 sats and its
-    // cbBTC debt falls by 46_591_629. With 1 token of token1 debt, token0 debt may reach 1_000
-    // tokens (1e15 at 12 decimals); each case sits one raw unit (1e4) from that boundary, where
-    // the exact amount passes and the chain's rounding fails.
-    #[rstest]
-    // Selling token1 borrows 1 sat of token0 onto a debt of 1e15 - 1e4: exactly 1e15, but
-    // 1e15 + 1e4 on chain.
-    #[case::borrow_rounds_up(false, 999_999_999_990_000, 0, 1, false)]
-    #[case::borrow_with_room(false, 999_999_999_970_000, 0, 1, true)]
-    // Selling token0 pays back 1 sat of a debt of 1e15 + 1e4: exactly 1e15, unchanged on chain.
-    #[case::payback_rounds_down(true, 1_000_000_000_010_000, 1, 0, false)]
-    #[case::payback_with_room(true, 1_000_000_000_000_000, 1, 0, true)]
-    fn test_debt_guard_takes_liquidity_rounding(
-        #[case] swap0_to_1: bool,
-        #[case] token0_debt: u128,
-        #[case] payback: u64,
-        #[case] borrow: u64,
-        #[case] accepted: bool,
-    ) {
-        let operates = OperateAmounts {
+    fn operates(payback: u64, borrow: u64) -> OperateAmounts {
+        OperateAmounts {
             deposit: U256::ZERO,
             payback: U256::from(payback),
             withdraw: U256::ZERO,
             borrow: U256::from(borrow),
-        };
+        }
+    }
 
+    // Liquidity moves a debt by one raw unit more than a borrow and one less than a payback. On a
+    // fork of 26599787, a 1 cbBTC sell on WBTC/cbBTC borrows 46_568_943 sats of WBTC and pays back
+    // 46_591_630 sats of cbBTC, while the resolver's WBTC debt rises by 46_568_944 sats and its
+    // cbBTC debt falls by 46_591_629. With 1 token of debt in the input token, the output token's
+    // debt may reach 1_000 tokens (1e15 at 12 decimals); each case sits one raw unit (1e4) from
+    // that boundary. A borrow is taken two raw units up, a payback in full.
+    #[rstest]
+    // Selling token1 borrows 1 sat of token0 onto a debt of 1e15 - 1e4: exactly 1e15, but
+    // 1e15 + 1e4 on chain.
+    #[case::sell_token1_borrow_rounds_up(
+        false,
+        999_999_999_990_000,
+        1_000_000_000_000,
+        0,
+        1,
+        false
+    )]
+    #[case::sell_token1_borrow_with_room(false, 999_999_999_970_000, 1_000_000_000_000, 0, 1, true)]
+    // Selling token1 pays back 1 sat of a token1 debt of 1e12 + 1e4: exactly 1e12 left, and at
+    // least that on chain.
+    #[case::sell_token1_payback_at_boundary(
+        false,
+        1_000_000_000_000_000,
+        1_000_000_010_000,
+        1,
+        0,
+        true
+    )]
+    #[case::sell_token1_payback_past_boundary(
+        false,
+        1_000_000_000_000_000,
+        1_000_000_009_999,
+        1,
+        0,
+        false
+    )]
+    // The same two boundaries with the roles swapped: selling token0 borrows token1 and pays
+    // back token0.
+    #[case::sell_token0_borrow_rounds_up(true, 1_000_000_000_000, 999_999_999_990_000, 0, 1, false)]
+    #[case::sell_token0_borrow_with_room(true, 1_000_000_000_000, 999_999_999_970_000, 0, 1, true)]
+    #[case::sell_token0_payback_at_boundary(
+        true,
+        1_000_000_010_000,
+        1_000_000_000_000_000,
+        1,
+        0,
+        true
+    )]
+    #[case::sell_token0_payback_past_boundary(
+        true,
+        1_000_000_009_999,
+        1_000_000_000_000_000,
+        1,
+        0,
+        false
+    )]
+    fn test_debt_guard_takes_liquidity_rounding(
+        #[case] swap0_to_1: bool,
+        #[case] token0_debt: u128,
+        #[case] token1_debt: u128,
+        #[case] payback: u64,
+        #[case] borrow: u64,
+        #[case] accepted: bool,
+    ) {
         let result = verify_debt_guard(
             swap0_to_1,
-            &guard_checks(),
-            &operates,
+            &mut guard_checks(),
+            &operates(payback, borrow),
             8,
-            &debts(token0_debt, 1_000_000_000_000),
+            &debts(token0_debt, token1_debt),
         );
 
         assert_eq!(result.is_ok(), accepted, "{result:?}");
     }
 
+    // WBTC/cbBTC at 26641600 with its cbBTC raw borrow lowered from 7_076_931 to 7_055_700, which
+    // puts the dex below the token1 -> token0 ratio (1000 * cbBTC debt < valued WBTC debt). On that
+    // fork, `swapIn(true, 1_000_000, ...)` still succeeds (output 1_000_446): its operates pay back
+    // 470_776 sats of WBTC and borrow 470_992 sats of cbBTC, and the checks hold WBTC debt up
+    // against cbBTC debt, not the other way round.
+    #[test]
+    fn test_sell_token0_checks_token0_debt() {
+        let debts = debts(72_427_854_450_000, 72_269_490_000);
+        let stored_center_price = U256::from_str("998499999848481969944920064").unwrap();
+        let mut checks = LiquidityChecks { stored_center_price, ..guard_checks() };
+
+        let result = verify_debt_guard(true, &mut checks, &operates(470_776, 470_992), 8, &debts);
+
+        assert!(result.is_ok(), "{result:?}");
+        // A cbBTC sell is held to the token1 side, which this state already fails.
+        let result = verify_debt_guard(false, &mut checks, &operates(470_992, 470_776), 8, &debts);
+        assert!(
+            matches!(
+                result,
+                Err(SwapError::DebtRatioGuard {
+                    cause: DebtGuardCause::BelowDebtRatio(FlooredDebt::Token1),
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+    }
+
+    // The zero-debt branches. Called directly on a fork of 26599895 on WBTC/cbBTC after overriding
+    // the dex's raw borrows: no debt in the output token passes, and no debt in the input token
+    // reverts with FluidLiquidityError(13001) after a payback but passes a borrow. A trace of one
+    // transaction calling the checks twice shows the flagged case: a payback that leaves both
+    // debts at zero writes the dex to transient slot 1, and a later borrow then reverts.
+    #[rstest]
+    #[case::sell_token1_no_token0_debt(false, 0, 1, false, false, None)]
+    #[case::sell_token1_payback_clears_token1(false, 1, 0, false, false, Some(FlooredDebt::Token1))]
+    #[case::sell_token1_borrow_without_token1(false, 1, 0, true, false, None)]
+    #[case::sell_token1_borrow_after_clearing(false, 1, 0, true, true, Some(FlooredDebt::Token1))]
+    #[case::sell_token0_no_token1_debt(true, 1, 0, false, false, None)]
+    #[case::sell_token0_payback_clears_token0(true, 0, 1, false, false, Some(FlooredDebt::Token0))]
+    #[case::sell_token0_borrow_without_token0(true, 0, 1, true, false, None)]
+    #[case::sell_token0_borrow_after_clearing(true, 0, 1, true, true, Some(FlooredDebt::Token0))]
+    fn test_operate_with_a_zero_debt(
+        #[case] swap0_to_1: bool,
+        #[case] token0_debt: u64,
+        #[case] token1_debt: u64,
+        #[case] borrows: bool,
+        #[case] debts_cleared: bool,
+        #[case] rejected: Option<FlooredDebt>,
+    ) {
+        let debts = OperateDebts {
+            token0_debt: U256::from(token0_debt),
+            token1_debt: U256::from(token1_debt),
+            borrows,
+        };
+        let mut cleared = debts_cleared;
+
+        let result = verify_operate_debts(
+            FlooredDebt::of_swap(swap0_to_1),
+            &debts,
+            constant::B_I1E27,
+            &mut cleared,
+        );
+
+        match (result, rejected) {
+            (Ok(()), None) => {}
+            (
+                Err(SwapError::DebtRatioGuard {
+                    cause: DebtGuardCause::NoFlooredDebt(side), ..
+                }),
+                Some(expected),
+            ) => {
+                assert_eq!(side, expected);
+            }
+            (result, expected) => panic!("got {result:?}, expected a rejection of {expected:?}"),
+        }
+        assert_eq!(cleared, debts_cleared, "only a payback that clears both debts flags the dex");
+    }
+
+    // A payback that leaves no debt in either token flags the dex, so the swap's own borrow then
+    // fails, as does a later hop that borrows on the returned state.
+    #[rstest]
+    #[case::sell_token1(false)]
+    #[case::sell_token0(true)]
+    fn test_payback_clearing_both_debts_flags_the_dex(#[case] swap0_to_1: bool) {
+        let mut checks = guard_checks();
+        // A debt of 1 (12 decimals) in the input token, which one raw unit (1e4) pays back.
+        let input_debt_only = if swap0_to_1 { debts(1, 0) } else { debts(0, 1) };
+
+        let paid_back =
+            verify_debt_guard(swap0_to_1, &mut checks, &operates(1, 0), 8, &input_debt_only);
+        assert!(paid_back.is_ok(), "{paid_back:?}");
+        assert!(checks.debts_cleared);
+
+        let borrowed = verify_debt_guard(swap0_to_1, &mut checks, &operates(0, 1), 8, &debts(0, 0));
+        assert!(
+            matches!(
+                borrowed,
+                Err(SwapError::DebtRatioGuard { cause: DebtGuardCause::NoFlooredDebt(_), .. })
+            ),
+            "{borrowed:?}"
+        );
+    }
+
+    // An operate with neither a payback nor a borrow is not checked. On a fork of 26599895, a
+    // WBTC/cbBTC dex with WBTC debt and no cbBTC debt passes a cbBTC operate that only deposits,
+    // which reverts with FluidLiquidityError(13001) when it also pays back.
+    #[test]
+    fn test_operates_without_debt_legs_are_not_checked() {
+        let result =
+            verify_debt_guard(false, &mut guard_checks(), &operates(0, 0), 8, &debts(1, 0));
+
+        assert!(result.is_ok(), "{result:?}");
+    }
+
     #[rstest]
     // Values from the trace of the 40_000 cbBTC sell that reverted at 26598588.
     #[case::wbtc_cbbtc_rejected(
+        FlooredDebt::Token1,
         130_837_282_450_000,
         130_621_430_000,
         "998499999848481969944920064",
-        Some(DebtGuardCause::BelowDebtRatio)
+        Some(DebtGuardCause::BelowDebtRatio(FlooredDebt::Token1))
     )]
     #[case::wbtc_cbbtc_accepted(
+        FlooredDebt::Token1,
         130_837_282_450_000,
         130_668_020_000,
         "998499999848481969944920064",
         None
     )]
-    #[case::no_token0_debt(0, 0, "1000000000000000000000000000", None)]
-    #[case::no_token1_debt(
-        1,
-        0,
-        "1000000000000000000000000000",
-        Some(DebtGuardCause::NoToken1Debt)
-    )]
     // One token of token0 debt: the ratio wants 1e9 of token1 debt, the floor sqrt(3e18).
     #[case::below_floor(
+        FlooredDebt::Token1,
         1_000_000_000_000,
         1_500_000_000,
         "1000000000000000000000000000",
-        Some(DebtGuardCause::BelowMinimumDebt)
+        Some(DebtGuardCause::BelowMinimumDebt(FlooredDebt::Token1))
     )]
-    #[case::above_floor(1_000_000_000_000, 1_800_000_000, "1000000000000000000000000000", None)]
+    #[case::above_floor(
+        FlooredDebt::Token1,
+        1_000_000_000_000,
+        1_800_000_000,
+        "1000000000000000000000000000",
+        None
+    )]
     // A center price of 2 doubles the token0 debt in token1 and the floor factor.
     #[case::scaled_below_floor(
+        FlooredDebt::Token1,
         1_000_000_000_000,
         3_400_000_000,
         "2000000000000000000000000000",
-        Some(DebtGuardCause::BelowMinimumDebt)
+        Some(DebtGuardCause::BelowMinimumDebt(FlooredDebt::Token1))
     )]
     #[case::scaled_above_floor(
+        FlooredDebt::Token1,
         1_000_000_000_000,
         3_500_000_000,
         "2000000000000000000000000000",
@@ -4465,36 +4712,109 @@ mod debt_guard_test {
     // reverts with FluidLiquidityError(13001). Both bind on the floor, in 12-decimal units, well
     // above the 1/1000 ratio. Debts are raw borrows times the borrow exchange price, floored.
     #[case::floor_8_decimals_passes(
+        FlooredDebt::Token1,
         1_028_624_510_000,
         1_755_350_000,
         "998499999848481969944920064",
         None
     )]
     #[case::floor_8_decimals_rejects(
+        FlooredDebt::Token1,
         1_028_624_510_000,
         1_755_340_000,
         "998499999848481969944920064",
-        Some(DebtGuardCause::BelowMinimumDebt)
+        Some(DebtGuardCause::BelowMinimumDebt(FlooredDebt::Token1))
     )]
     #[case::floor_6_decimals_passes(
+        FlooredDebt::Token1,
         1_246_358_000_000,
         1_934_000_000,
         "999999999725139423651692544",
         None
     )]
     #[case::floor_6_decimals_rejects(
+        FlooredDebt::Token1,
         1_246_358_000_000,
         1_933_000_000,
         "999999999725139423651692544",
-        Some(DebtGuardCause::BelowMinimumDebt)
+        Some(DebtGuardCause::BelowMinimumDebt(FlooredDebt::Token1))
+    )]
+    // The token0 side on chain, with the checks contract called directly on a fork of 26599895
+    // after overriding the dex's token0 raw borrow, bisected to the last reverting and first
+    // passing value, for a token1 borrow (token1 debt at the exchange price passed in, 1e12;
+    // token0 debt at its own) and for a token0 payback (the other way round). WBTC/cbBTC
+    // 0x3C0441B42195F4aD6aa9a0978E06096ea616CDa7 (cbBTC raw borrow 91_790_548) reverts at a WBTC
+    // raw borrow of 161_568 and passes at 161_569 (borrow), 168_195 and 168_196 (payback); both
+    // bind on the floor. wstETH/ETH 0x0B1a513ee24972DAEf112bC777a5610d4325C9e7 (ETH raw borrow
+    // 3_889_857_551_695_690_268_672) reverts at a wstETH raw borrow coefficient of
+    // 22_148_857_819_316 and passes at 22_148_857_819_317 (borrow), 26_402_807_570_709 and
+    // 26_402_807_570_710 (payback), with exponent 17; both bind on the ratio at a center price
+    // above 1e27.
+    #[case::wbtc_cbbtc_borrow_rejects(
+        FlooredDebt::Token0,
+        1_661_920_000,
+        917_905_480_000,
+        "998499999848481969944920064",
+        Some(DebtGuardCause::BelowMinimumDebt(FlooredDebt::Token0))
+    )]
+    #[case::wbtc_cbbtc_borrow_passes(
+        FlooredDebt::Token0,
+        1_661_930_000,
+        917_905_480_000,
+        "998499999848481969944920064",
+        None
+    )]
+    #[case::wbtc_cbbtc_payback_rejects(
+        FlooredDebt::Token0,
+        1_681_950_000,
+        940_161_990_000,
+        "998499999848481969944920064",
+        Some(DebtGuardCause::BelowMinimumDebt(FlooredDebt::Token0))
+    )]
+    #[case::wbtc_cbbtc_payback_passes(
+        FlooredDebt::Token0,
+        1_681_960_000,
+        940_161_990_000,
+        "998499999848481969944920064",
+        None
+    )]
+    #[case::wsteth_eth_borrow_rejects(
+        FlooredDebt::Token0,
+        3_108_023_253_735,
+        3_889_857_551_695_690,
+        "1251553554826640948413333504",
+        Some(DebtGuardCause::BelowDebtRatio(FlooredDebt::Token0))
+    )]
+    #[case::wsteth_eth_borrow_passes(
+        FlooredDebt::Token0,
+        3_108_023_253_736,
+        3_889_857_551_695_690,
+        "1251553554826640948413333504",
+        None
+    )]
+    #[case::wsteth_eth_payback_rejects(
+        FlooredDebt::Token0,
+        3_460_668_793_907,
+        4_331_212_331_091_865,
+        "1251553554826640948413333504",
+        Some(DebtGuardCause::BelowDebtRatio(FlooredDebt::Token0))
+    )]
+    #[case::wsteth_eth_payback_passes(
+        FlooredDebt::Token0,
+        3_460_668_793_908,
+        4_331_212_331_091_865,
+        "1251553554826640948413333504",
+        None
     )]
     fn test_verify_protocol_checks(
+        #[case] floored: FlooredDebt,
         #[case] token0_debt: u128,
         #[case] token1_debt: u128,
         #[case] center_price: &str,
         #[case] expected_cause: Option<DebtGuardCause>,
     ) {
         let result = verify_protocol_checks(
+            floored,
             U256::from(token0_debt),
             U256::from(token1_debt),
             U256::from_str(center_price).unwrap(),
@@ -4588,6 +4908,7 @@ mod max_utilization_test {
                 stored_center_price: decode_stored_center_price(
                     U256::from_str(GHO_USDC_DEX_VARIABLES).unwrap(),
                 ),
+                debts_cleared_in_tx: false,
                 tokens: [
                     liquidity_token(GHO_EXCHANGE_PRICES, GHO_TOTAL_AMOUNTS),
                     liquidity_token(USDC_EXCHANGE_PRICES, USDC_TOTAL_AMOUNTS),
@@ -4930,6 +5251,7 @@ mod stored_center_price_test {
             // dexVariables2 at 26599895 holds a 25% revenue cut of the 0.01% fee.
             revenue_cut_percent: U256::from(25u8),
             stored_center_price: decode_stored_center_price(U256::from_str(DEX_VARIABLES).unwrap()),
+            debts_cleared_in_tx: false,
             tokens: [liquidity_token(WSTETH), liquidity_token(ETH)],
         });
         (pool, wsteth, eth)
@@ -5004,6 +5326,7 @@ mod stored_center_price_test {
             stored_center_price: decode_stored_center_price(
                 U256::from_str(WEETH_ETH_DEX_VARIABLES).unwrap(),
             ),
+            debts_cleared_in_tx: false,
             tokens: [liquidity_token(WEETH), liquidity_token(ETH)],
         });
         let stored_before = pool

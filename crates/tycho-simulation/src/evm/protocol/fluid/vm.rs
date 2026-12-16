@@ -187,6 +187,7 @@ where
     Ok(LiquidityState {
         revenue_cut_percent: (dex_variables2 >> REVENUE_CUT_SHIFT) & REVENUE_CUT_MASK,
         stored_center_price: decode_stored_center_price(read(dex, DEX_VARIABLES_SLOT)?),
+        debts_cleared_in_tx: false,
         tokens: [read_token(token_keys[0])?, read_token(token_keys[1])?],
     })
 }
