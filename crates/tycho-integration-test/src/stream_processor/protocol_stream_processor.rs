@@ -297,6 +297,7 @@ impl ProtocolStreamProcessor {
                 "aero_cl".to_string(),
                 "aero_basic".to_string(),
                 "dodo_amm_v2".to_string(),
+                "dollarstore".to_string(),
             ],
             Chain::Base => vec![
                 "uniswap_v2".to_string(),
@@ -598,6 +599,15 @@ mod tests {
         assert!(
             defaults.contains(&"uniswap_v4_hooks".to_string()),
             "Robinhood defaults must include uniswap_v4_hooks: {defaults:?}"
+        );
+    }
+
+    #[test]
+    fn ethereum_defaults_include_dollarstore() {
+        let defaults = processor(Chain::Ethereum).get_default_protocols_for_chain();
+        assert!(
+            defaults.contains(&"dollarstore".to_string()),
+            "Ethereum defaults must include dollarstore: {defaults:?}"
         );
     }
 
