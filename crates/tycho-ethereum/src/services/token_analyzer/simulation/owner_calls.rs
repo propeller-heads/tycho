@@ -91,6 +91,11 @@ pub fn large_number() -> U256 {
 pub type Unlock = PrivilegedCall<Argument>;
 
 impl Unlock {
+    #[cfg(test)]
+    pub fn for_test(selector: alloy::primitives::Bytes, argument: Argument) -> Self {
+        Self { selector, argument, tx: Default::default() }
+    }
+
     pub fn name(&self) -> String {
         format!("{}{}", self.selector, self.argument.label())
     }
