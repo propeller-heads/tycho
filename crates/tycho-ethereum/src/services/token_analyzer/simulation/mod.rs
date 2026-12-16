@@ -6,3 +6,4 @@ mod legs;
 mod market;
 mod runner;
 mod scenario;
+mod simulator;
