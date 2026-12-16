@@ -25,6 +25,12 @@ on:
 permissions:
   contents: read
 
+# Each test-protocols job holds a Substreams session for its whole run. A new push to a PR cancels
+# the PR's previous run, so superseded runs do not keep sessions open.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   detect-changes:
     runs-on: ubuntu-latest
