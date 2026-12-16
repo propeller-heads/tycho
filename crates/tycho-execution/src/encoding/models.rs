@@ -43,6 +43,10 @@ pub struct ClientFeeParams {
     client_fee_bps: u32,
     /// Address that identifies the client and receives any client fee.
     client_fee_receiver: Bytes,
+    /// Single-use number of the signed authorization. The router accepts one successful swap per
+    /// `client_fee_receiver` and nonce, in any order.
+    #[serde(with = "biguint_string")]
+    nonce: BigUint,
     /// Deadline for the fee signature as a unix timestamp.
     #[serde(with = "biguint_string")]
     deadline: BigUint,
@@ -55,26 +59,28 @@ impl ClientFeeParams {
     pub fn new(
         client_fee_receiver: Bytes,
         client_signature: Bytes,
+        nonce: BigUint,
         deadline: BigUint,
         client_fee_bps: u32,
     ) -> Self {
-        Self { client_fee_bps, client_fee_receiver, deadline, client_signature }
+        Self { client_fee_bps, client_fee_receiver, nonce, deadline, client_signature }
     }
 
     /// Creates params that identify the client for router fee discounts without charging a fee.
     pub fn new_without_fee(
         client_fee_receiver: Bytes,
         client_signature: Bytes,
+        nonce: BigUint,
         deadline: BigUint,
     ) -> Self {
-        Self { client_fee_bps: 0, client_fee_receiver, deadline, client_signature }
+        Self { client_fee_bps: 0, client_fee_receiver, nonce, deadline, client_signature }
     }
 }
 
 #[cfg(feature = "evm")]
 impl ClientFeeParams {
     /// Converts into the ABI-encodable tuple matching the Solidity `ClientFeeParams` struct.
-    pub fn into_abi_params(self) -> (u32, Address, U256, Vec<u8>) {
+    pub fn into_abi_params(self) -> (u32, Address, U256, U256, Vec<u8>) {
         let receiver = if self.client_fee_receiver.is_empty() {
             Address::ZERO
         } else {
@@ -83,6 +89,7 @@ impl ClientFeeParams {
         (
             self.client_fee_bps,
             receiver,
+            U256::from_be_slice(&self.nonce.to_bytes_be()),
             U256::from_be_slice(&self.deadline.to_bytes_be()),
             self.client_signature.to_vec(),
         )
@@ -488,7 +495,7 @@ impl EncodedSolution {
             _ => 0,
         };
         // selector (4) + ABI head + offset to signature data within ClientFeeParams tuple
-        4 + head_params * 32 + 160
+        4 + head_params * 32 + 192
     }
 }
 

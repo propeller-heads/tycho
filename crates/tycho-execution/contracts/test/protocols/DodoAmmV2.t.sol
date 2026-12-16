@@ -555,6 +555,7 @@ contract DodoAmmV2RouterTest is
         );
         ClientFeeParams memory clientFee = makeClientFeeParams(
             1_000_000, // 1%
+            0, // nonce
             amountIn,
             ZBTC,
             POLYMARKET,

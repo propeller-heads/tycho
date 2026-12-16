@@ -725,6 +725,7 @@ contract TychoRouterForHanjiTest is TychoRouterTestSetup, HanjiDeployment {
         );
         ClientFeeParams memory feeParams = makeClientFeeParams(
             1_000_000,
+            0, // nonce
             amount,
             BASE_cbBTC,
             BASE_USDC,

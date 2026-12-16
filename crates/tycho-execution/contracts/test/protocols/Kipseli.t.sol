@@ -433,6 +433,7 @@ contract TychoRouterForKipseliTest is
         uint256 expected = WETH_USDC_OUT;
         ClientFeeParams memory clientFee = makeClientFeeParams(
             clientFeeBps,
+            0, // nonce
             WETH_IN,
             BASE_WETH,
             BASE_USDC,

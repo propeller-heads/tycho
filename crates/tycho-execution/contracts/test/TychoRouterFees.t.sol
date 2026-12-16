@@ -203,6 +203,7 @@ contract TychoRouterFeesTest is
         uint256 minAmountOut = quotedAmountOut * 9500 / 10000;
         ClientFeeParams memory feeParams = makeClientFeeParams(
             2_000_000,
+            0, // nonce
             amountIn,
             WETH_ADDR,
             DAI_ADDR,
@@ -353,6 +354,7 @@ contract TychoRouterFeesTest is
         );
         ClientFeeParams memory feeParams = makeClientFeeParams(
             0,
+            0, // nonce
             amountIn,
             WETH_ADDR,
             DAI_ADDR,
@@ -404,6 +406,7 @@ contract TychoRouterFeesTest is
         );
         ClientFeeParams memory feeParams = makeClientFeeParams(
             0,
+            0, // nonce
             amountIn,
             WETH_ADDR,
             DAI_ADDR,
@@ -486,6 +489,7 @@ contract TychoRouterFeesTest is
         ClientFeeParams memory feeParams = ClientFeeParams({
             clientFeeBps: 100,
             clientFeeReceiver: vm.addr(CLIENT_FEE_RECEIVER_PK),
+            nonce: 0,
             deadline: block.timestamp - 1,
             clientSignature: new bytes(0)
         });
@@ -528,6 +532,7 @@ contract TychoRouterFeesTest is
         ClientFeeParams memory feeParams = ClientFeeParams({
             clientFeeBps: 100,
             clientFeeReceiver: vm.addr(CLIENT_FEE_RECEIVER_PK),
+            nonce: 0,
             deadline: block.timestamp + 1 hours,
             clientSignature: new bytes(0)
         });
@@ -566,6 +571,7 @@ contract TychoRouterFeesTest is
         ClientFeeParams memory feeParams = ClientFeeParams({
             clientFeeBps: 100,
             clientFeeReceiver: vm.addr(CLIENT_FEE_RECEIVER_PK),
+            nonce: 0,
             deadline: block.timestamp + 1 hours,
             clientSignature: new bytes(0)
         });
@@ -604,6 +610,7 @@ contract TychoRouterFeesTest is
         ClientFeeParams memory feeParams = ClientFeeParams({
             clientFeeBps: 100,
             clientFeeReceiver: vm.addr(CLIENT_FEE_RECEIVER_PK),
+            nonce: 0,
             deadline: block.timestamp + 1 hours,
             clientSignature: new bytes(0)
         });
@@ -649,6 +656,7 @@ contract TychoRouterFeesTest is
         feeParams = ClientFeeParams({
             clientFeeBps: 1_000_000, // 1%
             clientFeeReceiver: feeReceiver,
+            nonce: 0,
             deadline: block.timestamp + 1 hours,
             clientSignature: new bytes(0)
         });
@@ -825,6 +833,7 @@ contract TychoRouterFeesTest is
         uint256 quotedSTA = 1271775641957229539568553;
         ClientFeeParams memory feeParams = makeClientFeeParams(
             10_000,
+            0, // nonce
             amountIn,
             WETH_ADDR,
             STA_ADDR,
@@ -929,6 +938,7 @@ contract TychoRouterFeesTest is
         // Signed params: clientFeeReceiver has no custom fee (uses default 0%)
         ClientFeeParams memory feeParams = makeClientFeeParams(
             0,
+            0, // nonce
             amountIn,
             WETH_ADDR,
             DAI_ADDR,

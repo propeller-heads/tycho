@@ -270,7 +270,7 @@ The full method call includes the following parameters, which act as **execution
 * `minAmountOut` and `tokenOut` — the smallest output you are willing to accept once fees are deducted, taken from `solution.min_amount_out()`. The same native ETH address rule applies. For maximum security, derive the underlying quote from a **third-party source**.
 * `receiver` — who receives the final output. The router reverts with `TychoRouter__InvalidReceiver` if it is the TychoRouterV3 address.
 * `nTokens` — _(split swaps only)_ the number of distinct tokens in the split routing graph.
-* `clientFeeParams` — controls fee-taking (see [Client Fee Signature](#client-fee-signature)). Pass all-zero values if you don't need fees.
+* `clientFeeParams` — controls fee-taking (see [Client Fee Signature](#client-fee-signature)). Pass all-zero values and an empty signature if you don't need fees.
 
 The `ClientFeeParams` struct is defined as:
 
@@ -279,6 +279,7 @@ The `ClientFeeParams` struct is defined as:
 <tbody>
 <tr><td><code>clientFeeBps</code></td><td>Client fee as a <code>uint32</code> in fee units, where <code>100_000_000</code> = 100% (see <a href="#fee-units">Fee units</a>). Set to <code>0</code> to take no fee</td></tr>
 <tr><td><code>clientFeeReceiver</code></td><td>Address that identifies the client and receives the client fee. The router resolves negotiated fee rates and positive-slippage exemptions against it, so a signed receiver is worth passing even with <code>clientFeeBps</code> set to <code>0</code></td></tr>
+<tr><td><code>nonce</code></td><td>Single-use number that you choose for this signature. The router accepts one successful swap per <code>clientFeeReceiver</code> and <code>nonce</code> (see <a href="#client-fee-nonce">Client fee nonce</a>)</td></tr>
 <tr><td><code>deadline</code></td><td>Unix timestamp after which the signature is no longer valid</td></tr>
 <tr><td><code>clientSignature</code></td><td>EIP-712 signature over the fee fields <strong>and</strong> the full swap intent, signed by <code>clientFeeReceiver</code>: a 65-byte ECDSA signature when that address is an EOA, or an ERC-1271 signature of any length when it is a contract</td></tr>
 </tbody>
@@ -309,10 +310,10 @@ let params = ClientFeeParams::default().into_abi_params();
 
 // No fee, but identify the client — the router applies any rate negotiated for
 // `client_fee_receiver` instead of looking one up by `tx.origin`
-let params = ClientFeeParams::new_without_fee(receiver, signature, deadline).into_abi_params();
+let params = ClientFeeParams::new_without_fee(receiver, signature, nonce, deadline).into_abi_params();
 
 // With a 1 BPS fee (10_000 fee units)
-let params = ClientFeeParams::new(receiver, signature, deadline, 10_000u32).into_abi_params();
+let params = ClientFeeParams::new(receiver, signature, nonce, deadline, 10_000u32).into_abi_params();
 ```
 
 These **execution guardrails** protect against MEV exploits. Setting them correctly gives you full control over swap
@@ -361,7 +362,7 @@ using EIP-712 — this prevents third parties from spoofing fee configurations. 
 fee parameters **and** the full swap intent:
 
 ```solidity
-ClientFee(uint32 clientFeeBps, address clientFeeReceiver, uint256 deadline,
+ClientFee(uint32 clientFeeBps, address clientFeeReceiver, uint256 nonce, uint256 deadline,
           uint256 amountIn, address tokenIn, address tokenOut,
           uint256 expectedAmountOut, uint256 minAmountOut, address receiver, bytes swaps)
 ```
@@ -382,7 +383,7 @@ The EIP-712 domain is:
 EIP712Domain(string name, string version, uint256 chainId, address verifyingContract)
 ```
 
-with `name = "TychoRouter"`, `version = "1"`, and `verifyingContract` set to the TychoRouterV3 contract address.
+with `name = "TychoRouter"`, `version = "2"`, and `verifyingContract` set to the TychoRouterV3 contract address.
 
 The `clientFeeReceiver` can be an EOA or a contract. The router first recovers the signature with ECDSA and accepts it
 when it recovers to `clientFeeReceiver`. Otherwise it staticcalls
@@ -397,12 +398,24 @@ delegated code (EIP-7702) keeps signing with its own key.
 the contract's validation state changes, for example after an owner rotation.
 {% endhint %}
 
-{% hint style="warning" %}
-**Replay attack risk.** The signature contains no nonce. Once a signed `ClientFeeParams` appears on-chain, anyone who sees it can reuse it for a swap with identical input parameters — same `amountIn`, tokens, `expectedAmountOut`, `minAmountOut`, `receiver`, and encoded route — until `deadline` expires.
+#### Client fee nonce <a href="#client-fee-nonce" id="client-fee-nonce"></a>
 
-To minimise exposure:
-* Set `deadline` as close to the current block timestamp as practical (e.g., a few minutes ahead).
-{% endhint %}
+A signed `ClientFeeParams` pays for at most one swap. The router stores the used nonces of each
+`clientFeeReceiver` in a bitmap of 256 nonces per storage word, the same as Permit2's unordered nonces:
+
+* You choose `nonce`. Any `uint256` that this `clientFeeReceiver` has not used is valid, in any order, so
+  signatures that are open at the same time do not block each other.
+* A successful swap uses the nonce. A second swap with the same `clientFeeReceiver` and `nonce` reverts
+  with `TychoRouter__InvalidClientFeeNonce(client, nonce)`.
+* A swap that reverts does not use the nonce.
+* Nonces of one word share a storage slot. Sequential nonces cost less gas than random ones.
+* To cancel signatures before their `deadline`, call `invalidateClientFeeNonces(wordPos, mask)` from the
+  `clientFeeReceiver` address. `wordPos` is `nonce >> 8` and bit `nonce & 0xff` of `mask` stands for
+  `nonce`. The call works while the router is paused. A used nonce stays used.
+* `clientFeeNonceBitmap(client, wordPos)` returns the used nonces of a word.
+
+Without a client (`clientFeeReceiver` is the zero address), `clientFeeBps`, `nonce` and `deadline` must be
+zero and `clientSignature` must be empty. The router reverts with `TychoRouter__AddressZero` otherwise.
 
 <details>
 
@@ -433,14 +446,15 @@ fn sign_client_fee(
     router_address: Address,
     client_fee_bps: u32,
     client_fee_receiver: Address,
+    nonce: U256,
     deadline: U256,
     intent: &SwapIntent,
     signer: &PrivateKeySigner,
 ) -> Vec<u8> {
     // Must match CLIENT_FEE_TYPEHASH in TychoRouterV3.sol
     let type_hash: B256 = keccak256(
-        b"ClientFee(uint32 clientFeeBps,address clientFeeReceiver,uint256 deadline,\
-          uint256 amountIn,address tokenIn,address tokenOut,\
+        b"ClientFee(uint32 clientFeeBps,address clientFeeReceiver,uint256 nonce,\
+          uint256 deadline,uint256 amountIn,address tokenIn,address tokenOut,\
           uint256 expectedAmountOut,uint256 minAmountOut,address receiver,bytes swaps)",
     );
 
@@ -453,7 +467,7 @@ fn sign_client_fee(
         (
             domain_type_hash,
             keccak256(b"TychoRouter"),
-            keccak256(b"1"),
+            keccak256(b"2"),
             U256::from(chain_id),
             router_address,
         )
@@ -466,6 +480,7 @@ fn sign_client_fee(
             type_hash,
             U256::from(client_fee_bps),
             client_fee_receiver,
+            nonce,
             deadline,
             intent.amount_in,
             intent.token_in,

@@ -83,12 +83,16 @@ error TychoRouter__ExpiredClientSignature(
     uint256 deadline, uint256 blockTimestamp
 );
 error TychoRouter__ZeroInput();
+error TychoRouter__InvalidClientFeeNonce(address client, uint256 nonce);
 
 struct ClientFeeParams {
     uint32 clientFeeBps;
     // Receives the client fee and identifies the client for its custom
     // router fees.
     address clientFeeReceiver;
+    // Single-use number of the signed authorization. One swap succeeds per
+    // clientFeeReceiver and nonce, in any order.
+    uint256 nonce;
     uint256 deadline;
     // EIP-712 signature by clientFeeReceiver: a 65-byte ECDSA signature when
     // the receiver is an EOA, or an ERC-1271 signature of any length when it
@@ -120,6 +124,12 @@ contract TychoRouterV3 is
     address private _pendingFeeCalculator;
     uint48 private _feeCalculatorActivationTimestamp;
 
+    // Used client fee nonces, 256 per word. The key is the clientFeeReceiver
+    // address, so an ERC-1271 wallet keeps its used nonces when its owner
+    // changes.
+    mapping(address client => mapping(uint248 wordPos => uint256 bitmap)) public
+        clientFeeNonceBitmap;
+
     using SafeERC20 for IERC20;
     using LibPrefixLengthEncodedByteArray for bytes;
     using LibSwap for bytes;
@@ -134,8 +144,8 @@ contract TychoRouterV3 is
     uint256 public constant DELAY_FEE_CALCULATOR_ACTIVATION = 1 days;
 
     bytes32 public constant CLIENT_FEE_TYPEHASH = keccak256(
-        "ClientFee(uint32 clientFeeBps,address clientFeeReceiver,uint256 deadline,"
-        "uint256 amountIn,address tokenIn,address tokenOut,"
+        "ClientFee(uint32 clientFeeBps,address clientFeeReceiver,uint256 nonce,"
+        "uint256 deadline,uint256 amountIn,address tokenIn,address tokenOut,"
         "uint256 expectedAmountOut,uint256 minAmountOut,address receiver,bytes swaps)"
     );
 
@@ -146,6 +156,9 @@ contract TychoRouterV3 is
         address indexed oldCalculator, address indexed newCalculator
     );
     event FeesTaken(address indexed token, FeeRecipient[] fees);
+    event ClientFeeNoncesInvalidated(
+        address indexed client, uint248 indexed wordPos, uint256 mask
+    );
 
     /**
      * @param permit2_ The Permit2 contract.
@@ -167,7 +180,7 @@ contract TychoRouterV3 is
         address unpauserAdmin,
         address executorSetterAdmin,
         address routerFeeSetterAdmin
-    ) Dispatcher(permit2_) EIP712("TychoRouter", "1") {
+    ) Dispatcher(permit2_) EIP712("TychoRouter", "2") {
         if (feeCalculator.code.length == 0) {
             revert TychoRouter__NotAContract(feeCalculator);
         }
@@ -209,7 +222,7 @@ contract TychoRouterV3 is
      * @param minAmountOut The minimum acceptable output amount (revert guardrail). Must be non-zero and not exceed `expectedAmountOut`.
      * @param nTokens The total number of tokens involved in the swap graph (used to initialize arrays for internal calculations).
      * @param receiver The address to receive the output tokens. Cannot be the router (reverts with `TychoRouter__InvalidReceiver`).
-     * @param clientFeeParams Client fee parameters including fee bps, receiver, deadline and signature.
+     * @param clientFeeParams Client fee parameters including fee bps, receiver, nonce, deadline and signature.
      * @param swaps Encoded swap graph data containing details of each swap.
      *
      * @return The total amount of the output token received by the receiver.
@@ -225,7 +238,7 @@ contract TychoRouterV3 is
         ClientFeeParams calldata clientFeeParams,
         bytes calldata swaps
     ) public payable nonReentrant whenNotPaused returns (uint256) {
-        _verifyClientSignature(
+        _verifyAndConsumeClientAuthorization(
             clientFeeParams,
             amountIn,
             tokenIn,
@@ -267,7 +280,7 @@ contract TychoRouterV3 is
      * @param minAmountOut The minimum acceptable output amount (revert guardrail). Must be non-zero and not exceed `expectedAmountOut`.
      * @param nTokens The total number of tokens involved in the swap graph (used to initialize arrays for internal calculations).
      * @param receiver The address to receive the output tokens. Cannot be the router (reverts with `TychoRouter__InvalidReceiver`).
-     * @param clientFeeParams Client fee parameters including fee bps, receiver, deadline and signature.
+     * @param clientFeeParams Client fee parameters including fee bps, receiver, nonce, deadline and signature.
      * @param permitSingle A Permit2 structure containing token approval details for the input token.
      * @param signature A valid signature authorizing the Permit2 approval.
      * @param swaps Encoded swap graph data containing details of each swap.
@@ -287,7 +300,7 @@ contract TychoRouterV3 is
         bytes calldata signature,
         bytes calldata swaps
     ) external nonReentrant whenNotPaused returns (uint256) {
-        _verifyClientSignature(
+        _verifyAndConsumeClientAuthorization(
             clientFeeParams,
             amountIn,
             tokenIn,
@@ -329,7 +342,7 @@ contract TychoRouterV3 is
      * @param expectedAmountOut The quoted output amount; used to detect positive slippage.
      * @param minAmountOut The minimum acceptable output amount (revert guardrail). Must be non-zero and not exceed `expectedAmountOut`.
      * @param receiver The address to receive the output tokens. Cannot be the router (reverts with `TychoRouter__InvalidReceiver`).
-     * @param clientFeeParams Client fee parameters including fee bps, receiver, deadline and signature.
+     * @param clientFeeParams Client fee parameters including fee bps, receiver, nonce, deadline and signature.
      * @param swaps Encoded swap graph data containing details of each swap.
      *
      * @return The total amount of the output token received by the receiver.
@@ -344,7 +357,7 @@ contract TychoRouterV3 is
         ClientFeeParams calldata clientFeeParams,
         bytes calldata swaps
     ) public payable nonReentrant whenNotPaused returns (uint256) {
-        _verifyClientSignature(
+        _verifyAndConsumeClientAuthorization(
             clientFeeParams,
             amountIn,
             tokenIn,
@@ -383,7 +396,7 @@ contract TychoRouterV3 is
      * @param expectedAmountOut The quoted output amount; used to detect positive slippage.
      * @param minAmountOut The minimum acceptable output amount (revert guardrail). Must be non-zero and not exceed `expectedAmountOut`.
      * @param receiver The address to receive the output tokens. Cannot be the router (reverts with `TychoRouter__InvalidReceiver`).
-     * @param clientFeeParams Client fee parameters including fee bps, receiver, deadline and signature.
+     * @param clientFeeParams Client fee parameters including fee bps, receiver, nonce, deadline and signature.
      * @param permitSingle A Permit2 structure containing token approval details for the input token.
      * @param signature A valid signature authorizing the Permit2 approval.
      * @param swaps Encoded swap graph data containing details of each swap.
@@ -402,7 +415,7 @@ contract TychoRouterV3 is
         bytes calldata signature,
         bytes calldata swaps
     ) external nonReentrant whenNotPaused returns (uint256) {
-        _verifyClientSignature(
+        _verifyAndConsumeClientAuthorization(
             clientFeeParams,
             amountIn,
             tokenIn,
@@ -443,7 +456,7 @@ contract TychoRouterV3 is
      * @param expectedAmountOut The quoted output amount; used to detect positive slippage.
      * @param minAmountOut The minimum acceptable output amount (revert guardrail). Must be non-zero and not exceed `expectedAmountOut`.
      * @param receiver The address to receive the output tokens. Cannot be the router (reverts with `TychoRouter__InvalidReceiver`).
-     * @param clientFeeParams Client fee parameters including fee bps, receiver, deadline and signature.
+     * @param clientFeeParams Client fee parameters including fee bps, receiver, nonce, deadline and signature.
      * @param swapData Encoded swap details.
      *
      * @return The total amount of the output token received by the receiver.
@@ -458,7 +471,7 @@ contract TychoRouterV3 is
         ClientFeeParams calldata clientFeeParams,
         bytes calldata swapData
     ) public payable nonReentrant whenNotPaused returns (uint256) {
-        _verifyClientSignature(
+        _verifyAndConsumeClientAuthorization(
             clientFeeParams,
             amountIn,
             tokenIn,
@@ -497,7 +510,7 @@ contract TychoRouterV3 is
      * @param expectedAmountOut The quoted output amount; used to detect positive slippage.
      * @param minAmountOut The minimum acceptable output amount (revert guardrail). Must be non-zero and not exceed `expectedAmountOut`.
      * @param receiver The address to receive the output tokens. Cannot be the router (reverts with `TychoRouter__InvalidReceiver`).
-     * @param clientFeeParams Client fee parameters including fee bps, receiver, deadline and signature.
+     * @param clientFeeParams Client fee parameters including fee bps, receiver, nonce, deadline and signature.
      * @param permitSingle A Permit2 structure containing token approval details for the input token.
      * @param signature A valid signature authorizing the Permit2 approval.
      * @param swapData Encoded swap details.
@@ -516,7 +529,7 @@ contract TychoRouterV3 is
         bytes calldata signature,
         bytes calldata swapData
     ) external nonReentrant whenNotPaused returns (uint256) {
-        _verifyClientSignature(
+        _verifyAndConsumeClientAuthorization(
             clientFeeParams,
             amountIn,
             tokenIn,
@@ -1108,9 +1121,45 @@ contract TychoRouterV3 is
     }
 
     /**
+     * @notice Marks nonces of the caller as used, so that no client fee
+     *         authorization signed with one of them can execute.
+     * @dev Works while the router is paused. Sets bits only, and only for
+     *      the caller.
+     * @param wordPos The bitmap word, equal to `nonce >> 8`.
+     * @param mask The bits to set in that word; bit `nonce & 0xff` stands
+     *        for `nonce`.
+     */
+    function invalidateClientFeeNonces(uint248 wordPos, uint256 mask) external {
+        clientFeeNonceBitmap[msg.sender][wordPos] |= mask;
+        emit ClientFeeNoncesInvalidated(msg.sender, wordPos, mask);
+    }
+
+    /**
+     * @dev Marks a client fee nonce as used and reverts when it already was.
+     *      Same unordered bitmap as Permit2: the write comes before the
+     *      check, and the revert undoes the write.
+     * @param client The clientFeeReceiver that owns the nonce.
+     * @param nonce The nonce to use.
+     */
+    function _useClientFeeNonce(address client, uint256 nonce) internal {
+        // forge-lint: disable-next-line(unsafe-typecast) nonce >> 8 fits in 248 bits.
+        uint248 wordPos = uint248(nonce >> 8);
+        // forge-lint: disable-next-line(unsafe-typecast) The low 8 bits of the nonce select the bit.
+        uint256 bit = 1 << uint8(nonce);
+        uint256 flipped = clientFeeNonceBitmap[client][wordPos] ^= bit;
+
+        if (flipped & bit == 0) {
+            revert TychoRouter__InvalidClientFeeNonce(client, nonce);
+        }
+    }
+
+    /**
      * @dev Verifies the client's EIP-712 signature over the fee parameters,
-     *      the core swap parameters, and the encoded swap routing bytes.
-     *      When clientFeeReceiver is address(0), no signature is required.
+     *      the core swap parameters, and the encoded swap routing bytes, and
+     *      uses the signed nonce, so that one authorization pays for at most
+     *      one swap. A revert later in the swap frees the nonce again.
+     *      When clientFeeReceiver is address(0), no signature is required and
+     *      every other field must be zero or empty.
      *      An EOA receiver signs with ECDSA; a contract receiver validates the
      *      signature itself through ERC-1271. Contract signatures are
      *      revocable, so a signature that verifies in one block may stop
@@ -1124,7 +1173,7 @@ contract TychoRouterV3 is
      * @param receiver The address to receive the output tokens.
      * @param swapData The encoded swap routing data.
      */
-    function _verifyClientSignature(
+    function _verifyAndConsumeClientAuthorization(
         ClientFeeParams calldata p,
         uint256 amountIn,
         address tokenIn,
@@ -1133,9 +1182,12 @@ contract TychoRouterV3 is
         uint256 minAmountOut,
         address receiver,
         bytes calldata swapData
-    ) internal view {
+    ) internal {
         if (p.clientFeeReceiver == address(0)) {
-            if (p.clientFeeBps > 0) {
+            if (
+                p.clientFeeBps > 0 || p.nonce > 0 || p.deadline > 0
+                    || p.clientSignature.length > 0
+            ) {
                 revert TychoRouter__AddressZero();
             }
             return;
@@ -1146,12 +1198,14 @@ contract TychoRouterV3 is
                 p.deadline, block.timestamp
             );
         }
+        _useClientFeeNonce(p.clientFeeReceiver, p.nonce);
         bytes32 digest = _hashTypedDataV4(
             keccak256(
                 abi.encode(
                     CLIENT_FEE_TYPEHASH,
                     p.clientFeeBps,
                     p.clientFeeReceiver,
+                    p.nonce,
                     p.deadline,
                     amountIn,
                     tokenIn,

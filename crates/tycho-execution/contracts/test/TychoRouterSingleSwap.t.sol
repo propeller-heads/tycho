@@ -589,6 +589,7 @@ contract TychoRouterSingleSwapFeeTokenTest is
 
         ClientFeeParams memory feeParams = makeClientFeeParams(
             1, // 1 bps (0.01%)
+            0, // nonce
             amountIn,
             USDC_ADDR,
             TWIF,

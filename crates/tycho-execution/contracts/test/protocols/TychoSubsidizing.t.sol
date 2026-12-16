@@ -493,6 +493,7 @@ contract TychoSubsidizingExecutorTest is
 
         ClientFeeParams memory clientFee = makeClientFeeParams(
             clientFeeBps,
+            0, // nonce
             amountIn,
             USDC_ADDR,
             ETH_ADDR,
@@ -743,6 +744,7 @@ contract TychoSubsidizingExecutorTest is
         uint256 expectedAmountOut = baseline + DAI_SUBSIDY;
         ClientFeeParams memory clientFee = makeClientFeeParams(
             clientFeeBps,
+            0, // nonce
             amountIn,
             WETH_ADDR,
             DAI_ADDR,
@@ -1120,6 +1122,7 @@ contract TestIntegrator {
             ClientFeeParams({
                 clientFeeBps: 0,
                 clientFeeReceiver: address(0),
+                nonce: 0,
                 deadline: 0,
                 clientSignature: ""
             }),
@@ -1496,6 +1499,7 @@ contract TychoSubsidizingWithPayerTest is
         uint256 expectedAmountOut = _usdcToEthBaseline(amountIn) + ETH_SUBSIDY;
         ClientFeeParams memory clientFee = makeClientFeeParams(
             clientFeeBps,
+            0, // nonce
             amountIn,
             USDC_ADDR,
             ETH_ADDR,

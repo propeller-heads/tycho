@@ -148,7 +148,7 @@ fn test_sequential_swap_strategy_encoder_transfer_from_integration() {
     let hex_calldata = encode(&calldata);
 
     let expected = String::from(concat!(
-        "fb5f1e2b", // selector (sequentialSwap)
+        "3c226834", // selector (sequentialSwap)
         "0000000000000000000000000000000000000000000000000de0b6b3a7640000", // amount in
         "000000000000000000000000c02aaa39b223fe8d0a0e5c4f27ead9083c756cc2", // token in
         "000000000000000000000000a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", // token out
@@ -157,15 +157,16 @@ fn test_sequential_swap_strategy_encoder_transfer_from_integration() {
         "000000000000000000000000cd09f75e2bf2a4d11f3ab23f1389fcc1621c0cc2", // receiver
         // clientFeeParams offset = 256
         "0000000000000000000000000000000000000000000000000000000000000100",
-        // swapData offset = 416
-        "00000000000000000000000000000000000000000000000000000000000001a0",
-        // clientFeeParams tail (5 words):
+        // swapData offset = 448
+        "00000000000000000000000000000000000000000000000000000000000001c0",
+        // clientFeeParams tail (6 words):
         "0000000000000000000000000000000000000000000000000000000000000000", // clientFeeBps = 0
         // clientFeeReceiver = 0
         "0000000000000000000000000000000000000000000000000000000000000000",
-        "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", // deadline = U256::MAX
-        // clientSignature offset in struct = 128
-        "0000000000000000000000000000000000000000000000000000000000000080",
+        "0000000000000000000000000000000000000000000000000000000000000000", // nonce = 0
+        "0000000000000000000000000000000000000000000000000000000000000000", // deadline = 0
+        // clientSignature offset in struct = 160
+        "00000000000000000000000000000000000000000000000000000000000000a0",
         // clientSignature length = 0
         "0000000000000000000000000000000000000000000000000000000000000000",
         // swapData length = 164 bytes
@@ -272,7 +273,7 @@ fn test_evm_sequential_strategy_cyclic_swap() {
     .data;
     let hex_calldata = alloy::hex::encode(&calldata);
     let expected_input = [
-        "f432a8a6", // selector (sequentialSwapPermit2)
+        "631eecea", // selector (sequentialSwapPermit2)
         "0000000000000000000000000000000000000000000000000000000005f5e100", // amount in
         "000000000000000000000000a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", // token in
         "000000000000000000000000a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", // token out
@@ -307,7 +308,7 @@ fn test_evm_sequential_strategy_cyclic_swap() {
     .join("");
 
     assert_eq!(hex_calldata[..392], expected_input);
-    assert_eq!(hex_calldata[1544..], expected_swaps);
+    assert_eq!(hex_calldata[1608..], expected_swaps);
     write_calldata_to_file("test_sequential_strategy_cyclic_swap", hex_calldata.as_str());
 }
 

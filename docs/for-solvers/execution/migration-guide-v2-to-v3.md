@@ -483,15 +483,17 @@ V3.2 removes `UserTransferType::UseVaultsFunds`. Use `TransferFrom` or `Transfer
 
 #### ClientFeeParams Struct
 
-V3.2 removes `max_client_contribution` and `.with_max_client_contribution()`. `into_abi_params` returns
-four values instead of five:
+V3.2 removes `max_client_contribution` and `.with_max_client_contribution()` and adds `nonce`.
+`ClientFeeParams::new` and `ClientFeeParams::new_without_fee` take the nonce before the deadline:
 
 ```rust
 // V3.1
+let params = ClientFeeParams::new(receiver, signature, deadline, client_fee_bps);
 let (bps, receiver, max_contribution, deadline, signature) = params.into_abi_params();
 
 // V3.2
-let (bps, receiver, deadline, signature) = params.into_abi_params();
+let params = ClientFeeParams::new(receiver, signature, nonce, deadline, client_fee_bps);
+let (bps, receiver, nonce, deadline, signature) = params.into_abi_params();
 ```
 
 ### Execution Changes
@@ -499,8 +501,8 @@ let (bps, receiver, deadline, signature) = params.into_abi_params();
 #### Router Function Signatures
 
 V3.2 removes `singleSwapUsingVault`, `sequentialSwapUsingVault`, `splitSwapUsingVault`, `deposit`,
-`withdraw` and the ERC6909 methods. `ClientFeeParams` loses `maxClientContribution`, so the selectors of the six
-remaining swap methods change:
+`withdraw` and the ERC6909 methods. `ClientFeeParams` loses `maxClientContribution` and gains `nonce`, so the
+selectors of the six remaining swap methods change:
 
 ```solidity
 // V3.1
@@ -516,22 +518,32 @@ struct ClientFeeParams {
 struct ClientFeeParams {
     uint32 clientFeeBps;
     address clientFeeReceiver;
+    uint256 nonce;
     uint256 deadline;
     bytes clientSignature;
 }
 ```
 
+Without a client (`clientFeeReceiver` is the zero address), `clientFeeBps`, `nonce` and `deadline` must be
+zero and `clientSignature` must be empty. V3.1 ignored a deadline or a signature that came without a
+client; V3.2 reverts with `TychoRouter__AddressZero`.
+
 #### Client Fee Signature
 
-The `ClientFee` typehash loses `maxClientContribution`, so every V3.1 signature fails verification
-against V3.2:
+The `ClientFee` typehash loses `maxClientContribution` and gains `nonce`, and the EIP-712 domain
+version changes from `"1"` to `"2"`, so every V3.1 signature fails verification against V3.2:
 
 ```solidity
 // V3.2
-ClientFee(uint32 clientFeeBps, address clientFeeReceiver, uint256 deadline,
+ClientFee(uint32 clientFeeBps, address clientFeeReceiver, uint256 nonce, uint256 deadline,
           uint256 amountIn, address tokenIn, address tokenOut,
           uint256 expectedAmountOut, uint256 minAmountOut, address receiver, bytes swaps)
 ```
+
+A signed `ClientFeeParams` now pays for at most one swap. Choose a `nonce` that the `clientFeeReceiver`
+has not used; a successful swap uses it, and a second swap with the same nonce reverts. A V3.1
+signature stayed valid for every swap with the same parameters until its deadline. See
+[Client fee nonce](encoding/#client-fee-nonce) for the nonce rules and for `invalidateClientFeeNonces`.
 
 #### FeeCalculator Interface
 
@@ -568,6 +580,7 @@ function mustOutputThroughRouter(uint32 clientFeeBps, address client, address to
 | Error                                              | Cause                                          |
 |----------------------------------------------------|------------------------------------------------|
 | `TychoRouter__InvalidReceiver(receiver)`           | `receiver` is the TychoRouterV3 address        |
+| `TychoRouter__InvalidClientFeeNonce(client, nonce)` | The `clientFeeReceiver` already used or invalidated `nonce` |
 | `SafeCastOverflowedUintDowncast(160, amountIn)`    | A Permit2 `amountIn` above `type(uint160).max` |
 | `TychoRouter__InvalidMsgValue(msgValue, expectedMsgValue)` | `msg.value` differs from `amountIn` for native ETH input, or is non-zero for any other input |
 

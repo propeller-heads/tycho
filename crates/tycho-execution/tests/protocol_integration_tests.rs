@@ -470,7 +470,7 @@ fn test_evm_single_encoding_strategy_usv4_grouped_swap() {
     .data;
 
     let expected_input = [
-        "9ba2d134", // selector (singleSwapPermit2)
+        "ca931073", // selector (singleSwapPermit2)
         "000000000000000000000000000000000000000000000000000000003b9aca00", // amount in
         "000000000000000000000000a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", // token in
         "0000000000000000000000006982508145454ce325ddbe47a25d4ec3d2311933", // token out
@@ -514,7 +514,7 @@ fn test_evm_single_encoding_strategy_usv4_grouped_swap() {
     let hex_calldata = encode(&calldata);
 
     assert_eq!(hex_calldata[..456], expected_input);
-    assert_eq!(hex_calldata[1544..], expected_swaps);
+    assert_eq!(hex_calldata[1608..], expected_swaps);
     write_calldata_to_file(
         "test_single_encoding_strategy_usv4_grouped_swap",
         hex_calldata.as_str(),
@@ -3192,7 +3192,7 @@ fn test_single_swap_with_univ4_angstrom() {
 
     // The angstrom attestation adds calldata at the end. If they are not being encoded the
     // following assert would fail
-    assert_eq!(hex_calldata[904..].len(), 1152);
+    assert_eq!(hex_calldata[968..].len(), 1152);
 }
 
 #[test]

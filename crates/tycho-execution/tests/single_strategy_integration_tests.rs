@@ -72,7 +72,7 @@ fn test_evm_single_swap_strategy_encoder() {
         encode(U256::abi_encode(&biguint_to_u256(&expected_amount_out)));
     let min_amount_out_encoded = encode(U256::abi_encode(&biguint_to_u256(&min_amount_out)));
     let expected_input = [
-        "9ba2d134", // selector (singleSwapPermit2)
+        "ca931073", // selector (singleSwapPermit2)
         "0000000000000000000000000000000000000000000000000de0b6b3a7640000", // amount in
         "000000000000000000000000c02aaa39b223fe8d0a0e5c4f27ead9083c756cc2", // token in
         "0000000000000000000000006b175474e89094c44da98b954eedeac495271d0f", // token out
@@ -100,7 +100,7 @@ fn test_evm_single_swap_strategy_encoder() {
     let hex_calldata = encode(&calldata);
 
     assert_eq!(hex_calldata[..456], expected_input);
-    assert_eq!(hex_calldata[1544..], expected_swap);
+    assert_eq!(hex_calldata[1608..], expected_swap);
     write_calldata_to_file("test_single_swap_strategy_encoder", &hex_calldata);
 }
 
@@ -157,7 +157,7 @@ fn test_single_swap_strategy_encoder_transfer_from() {
         encode(U256::abi_encode(&biguint_to_u256(&expected_amount_out)));
     let min_amount_out_encoded = encode(U256::abi_encode(&biguint_to_u256(&min_amount_out)));
     let expected_input = [
-        "4ea220df", // Function selector (singleSwap)
+        "0c1a0ee7", // Function selector (singleSwap)
         "0000000000000000000000000000000000000000000000000de0b6b3a7640000", // amount in
         "000000000000000000000000c02aaa39b223fe8d0a0e5c4f27ead9083c756cc2", // token in
         "0000000000000000000000006b175474e89094c44da98b954eedeac495271d0f", // token out
@@ -166,15 +166,16 @@ fn test_single_swap_strategy_encoder_transfer_from() {
         "000000000000000000000000cd09f75e2bf2a4d11f3ab23f1389fcc1621c0cc2", // receiver
         // clientFeeParams offset = 256
         "0000000000000000000000000000000000000000000000000000000000000100",
-        // swapData offset = 416
-        "00000000000000000000000000000000000000000000000000000000000001a0",
-        // clientFeeParams tail (5 words):
+        // swapData offset = 448
+        "00000000000000000000000000000000000000000000000000000000000001c0",
+        // clientFeeParams tail (6 words):
         "0000000000000000000000000000000000000000000000000000000000000000", // clientFeeBps = 0
         // clientFeeReceiver = 0
         "0000000000000000000000000000000000000000000000000000000000000000",
-        "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", // deadline = U256::MAX
-        // clientSignature offset in struct = 128
-        "0000000000000000000000000000000000000000000000000000000000000080",
+        "0000000000000000000000000000000000000000000000000000000000000000", // nonce = 0
+        "0000000000000000000000000000000000000000000000000000000000000000", // deadline = 0
+        // clientSignature offset in struct = 160
+        "00000000000000000000000000000000000000000000000000000000000000a0",
         // clientSignature length = 0
         "0000000000000000000000000000000000000000000000000000000000000000",
         // swapData:

@@ -218,6 +218,8 @@ abstract contract ElfomofiForkTest is TychoRouterTestSetup, ElfomofiDeployment {
 
     /// @dev The router the swaps go through.
     TychoRouterV3 internal router;
+    /// @dev The nonce of the next signed client fee.
+    uint256 private _clientFeeNonce;
 
     function helper() internal pure virtual returns (address);
 
@@ -319,6 +321,7 @@ abstract contract ElfomofiForkTest is TychoRouterTestSetup, ElfomofiDeployment {
         uint256 minAmountOut = expected * 98 / 100;
         ClientFeeParams memory feeParams = makeClientFeeParams(
             1_000_000,
+            _clientFeeNonce++,
             amountIn,
             tokenIn,
             tokenOut,
