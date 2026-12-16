@@ -8,6 +8,7 @@ mod legs;
 mod market;
 mod owner_calls;
 mod pool_funding;
+mod pool_seizure;
 mod runner;
 mod scenario;
 mod simulator;
