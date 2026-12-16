@@ -113,14 +113,15 @@ pub fn cpmm_get_limits(
     // Solving the fee-less equations yields: x = (√10 - 1) × reserve_in ≈ 2.162 × reserve_in
     let amount_in = mul_div(reserve_in, U256::from(2162u128), U256::from(1e3))?;
 
-    // Calculate amount_out using the actual swap formula that accounts for fees
-    // amount_in_with_fee = amount_in * (10000 - fee_bps) / 10000
-    // amount_out = (amount_in_with_fee * reserve_out) / (reserve_in + amount_in_with_fee)
-    let fee_multiplier = U256::from(10000 - fee_bps);
+    // Calculate amount_out using the actual swap formula that accounts for fees:
+    // amount_in_with_fee = amount_in * (10_000 - fee_bps)
+    // amount_out = (amount_in_with_fee * reserve_out) / (reserve_in * 10_000 + amount_in_with_fee)
+    let fee_precision = U256::from(10_000u64);
+    let fee_multiplier = U256::from(10_000 - fee_bps);
     let amount_in_with_fee = safe_mul_u256(amount_in, fee_multiplier)?;
+    let denominator = safe_add_u256(safe_mul_u256(reserve_in, fee_precision)?, amount_in_with_fee)?;
 
-    let amount_out =
-        mul_div(reserve_out, amount_in_with_fee, safe_add_u256(reserve_in, amount_in)?)?;
+    let amount_out = mul_div(reserve_out, amount_in_with_fee, denominator)?;
 
     Ok((u256_to_biguint(amount_in), u256_to_biguint(amount_out)))
 }
@@ -327,4 +328,70 @@ pub fn cpmm_swap_to_price_u256(
     }
 
     Ok(Some(amount_in))
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+
+    #[rstest]
+    #[case::zero_fee(1_000_000u128, 2_000_000u128, 0u32, true)]
+    #[case::pancakeswap_v2_25bps(1_000_000u128, 100_000_000u128, 25u32, true)]
+    #[case::aerodrome_volatile_30bps_reverse(5_000_000u128, 1_000_000u128, 30u32, false)]
+    #[case::large_reserves(
+        10_000_000_000_000_000_000_000u128,
+        5_000_000_000_000_000_000_000u128,
+        25u32,
+        true
+    )]
+    fn test_cpmm_get_limits_matches_swap_amount_out(
+        #[case] reserve0: u128,
+        #[case] reserve1: u128,
+        #[case] fee_bps: u32,
+        #[case] zero_for_one: bool,
+    ) {
+        let token0 = Bytes::from(vec![0u8; 20]);
+        let mut token1_bytes = vec![0u8; 20];
+        token1_bytes[19] = 1;
+        let token1 = Bytes::from(token1_bytes);
+
+        let (sell_token, buy_token, reserve_in, reserve_out) = if zero_for_one {
+            (&token0, &token1, U256::from(reserve0), U256::from(reserve1))
+        } else {
+            (&token1, &token0, U256::from(reserve1), U256::from(reserve0))
+        };
+
+        let (amount_in, amount_out) = cpmm_get_limits(
+            sell_token,
+            buy_token,
+            U256::from(reserve0),
+            U256::from(reserve1),
+            fee_bps,
+        )
+        .expect("cpmm_get_limits should succeed");
+
+        let amount_in_u256 = biguint_to_uint(&amount_in).expect("amount_in fits U256");
+        let expected_out = cpmm_get_amount_out(
+            amount_in_u256,
+            reserve_in,
+            reserve_out,
+            ProtocolFee::new(U256::from(10_000 - fee_bps), U256::from(10_000u64)),
+        )
+        .expect("cpmm_get_amount_out should succeed");
+
+        assert!(amount_out < u256_to_biguint(reserve_out));
+        assert_eq!(amount_out, u256_to_biguint(expected_out));
+    }
+
+    #[test]
+    fn test_cpmm_get_limits_zero_reserve_returns_zero() {
+        let token0 = Bytes::from(vec![0u8; 20]);
+        let token1 = Bytes::from(vec![1u8; 20]);
+
+        let limits =
+            cpmm_get_limits(&token0, &token1, U256::ZERO, U256::from(1_000u64), 25).unwrap();
+        assert_eq!(limits, (BigUint::zero(), BigUint::zero()));
+    }
 }
