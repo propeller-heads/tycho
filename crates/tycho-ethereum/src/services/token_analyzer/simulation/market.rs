@@ -145,3 +145,55 @@ impl Participants {
         [self.trader, self.wallet, self.buyer, self.router, self.role_holder]
     }
 }
+
+#[cfg(test)]
+pub mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+
+    fn participants() -> Participants {
+        Participants {
+            trader: Address::repeat_byte(0x11),
+            wallet: Address::repeat_byte(0x12),
+            buyer: Address::repeat_byte(0x13),
+            router: Address::repeat_byte(0x14),
+            role_holder: Address::repeat_byte(0x15),
+        }
+    }
+
+    pub fn market() -> Market {
+        Market {
+            token: Address::repeat_byte(7),
+            pool: Address::repeat_byte(8),
+            pool_balance: U256::from(1_000_000),
+            block: AnalysedBlock { number: 1, timestamp: 1, base_fee: None, seconds_per_block: 12 },
+            participants: participants(),
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::ethereum(12)]
+    #[case::base(1)]
+    fn simulated_blocks_move_the_time_by_the_chains_block_time(#[case] seconds_per_block: u64) {
+        let block =
+            AnalysedBlock { number: 100, timestamp: 1_000, base_fee: None, seconds_per_block };
+
+        let first = block.first_simulated_block(Environment::Bare, 0);
+        assert_eq!(first.number, Some(U256::from(101)));
+        assert_eq!(first.time, Some(1_000 + seconds_per_block));
+        let next = block.block_after(&first);
+        assert_eq!(next.time, Some(1_000 + 2 * seconds_per_block));
+
+        let later = block.first_simulated_block(Environment::Bare, 30);
+        assert_eq!(later.number, Some(U256::from(101 + MAX_BLOCK_SKIP)));
+        assert_eq!(later.time, Some(1_000 + seconds_per_block + 30 * 86_400));
+    }
+
+    #[test]
+    fn each_analysis_acts_as_addresses_of_its_own() {
+        let addresses = [Participants::random().all(), Participants::random().all()].concat();
+        let distinct: HashSet<Address> = addresses.iter().copied().collect();
+        assert_eq!(distinct.len(), addresses.len());
+    }
+}
