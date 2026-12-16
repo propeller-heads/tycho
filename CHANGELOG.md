@@ -1,3 +1,13 @@
+## [0.568.2](https://github.com/propeller-heads/tycho/compare/0.568.1...0.568.2) (2026-12-16)
+
+
+### Bug Fixes
+
+* **integration-test:** skip a ladder fraction only on invalid input ([b86da52](https://github.com/propeller-heads/tycho/commit/b86da5260c66e78bf57f4ff3af2b699cd6a63e96))
+* **integration-test:** skip ladder fractions below the venue's minimum ([e779061](https://github.com/propeller-heads/tycho/commit/e7790612cbbf48a699662847498a9d7bb113d71a))
+* **integration-test:** stream dollarstore on Ethereum by default ([dd11690](https://github.com/propeller-heads/tycho/commit/dd11690608f46c0253ab5a2cb743e884b7165b80))
+* **substreams:** build ethereum-curve 0.6.1 on tycho-substreams 0.8.3 ([6c3beaf](https://github.com/propeller-heads/tycho/commit/6c3beaff8d515b6752c4df5af8e9335fdca60d29))
+
 ## [0.568.1](https://github.com/propeller-heads/tycho/compare/0.568.0...0.568.1) (2026-12-16)
 
 
