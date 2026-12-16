@@ -169,3 +169,98 @@ pub fn tax_bps(expected: U256, actual: U256) -> Option<i64> {
     let bps = diff.saturating_mul(scale) / expected;
     Some(sign * i64::try_from(bps).unwrap_or(i64::MAX))
 }
+
+#[cfg(test)]
+pub mod tests {
+    use alloy::{
+        primitives::Bytes,
+        sol_types::{Revert, SolError},
+    };
+
+    use super::*;
+
+    /// Legs where the transfer keeps 1% and the sell keeps `500 - arrived` of 500 sent.
+    pub fn legs(transfer_ok: bool, sell_ok: bool, arrived: u64) -> LegResult {
+        LegResult {
+            bought: U256::from(1000),
+            transferOk: transfer_ok,
+            transferSent: U256::from(500),
+            transferReceived: U256::from(if transfer_ok { 495 } else { 0 }),
+            transferGas: U256::from(40_000),
+            sellOk: sell_ok,
+            sellSent: U256::from(500),
+            sellArrived: U256::from(arrived),
+            sellGas: U256::from(60_000),
+            transferRevert: Bytes::new(),
+            sellRevert: Revert { reason: "no sells".to_string() }
+                .abi_encode()
+                .into(),
+        }
+    }
+
+    pub fn outcome(legs: Option<LegResult>) -> Outcome {
+        Outcome {
+            prefix_ok: vec![],
+            sent: U256::from(1010),
+            buy_revert: None,
+            sell_arrived: legs
+                .as_ref()
+                .map(|l| l.sellArrived)
+                .unwrap_or_default(),
+            pool_rejected_buy: false,
+            legs,
+            leg_logs: vec![],
+        }
+    }
+
+    #[test]
+    fn tax_bps_measures_shortfall_and_surplus() {
+        assert_eq!(tax_bps(U256::from(1000), U256::from(970)), Some(300));
+        assert_eq!(tax_bps(U256::from(1000), U256::from(1010)), Some(-100));
+        assert_eq!(tax_bps(U256::from(1000), U256::ZERO), Some(10_000));
+        assert_eq!(tax_bps(U256::ZERO, U256::from(5)), None);
+    }
+
+    #[test]
+    fn a_sell_that_delivers_nothing_is_a_sell_failure() {
+        let ok = outcome(Some(legs(true, true, 490)));
+        assert!(ok.all_legs_ok());
+        assert!(!ok.only_sell_failed());
+        assert_eq!(ok.failure_reason(), None);
+
+        let phantom = outcome(Some(legs(true, true, 0)));
+        assert!(!phantom.all_legs_ok());
+        assert!(phantom.only_sell_failed());
+
+        let reverted = outcome(Some(legs(true, false, 0)));
+        assert!(reverted.only_sell_failed());
+        assert_eq!(reverted.failure_reason().as_deref(), Some("sell reverted: no sells"));
+    }
+
+    #[test]
+    fn a_failed_transfer_is_not_a_sell_only_failure() {
+        let blocked = outcome(Some(legs(false, false, 0)));
+        assert!(!blocked.only_sell_failed());
+        assert!(!blocked.all_legs_ok());
+    }
+
+    #[test]
+    fn fees_cover_each_leg_that_ran() {
+        let fees = outcome(Some(legs(true, true, 490))).fees();
+        assert_eq!(fees.buy, Some(99));
+        assert_eq!(fees.transfer, Some(100));
+        assert_eq!(fees.sell, Some(200));
+        let sell_reverted = outcome(Some(legs(true, false, 0))).fees();
+        assert_eq!(sell_reverted.sell, None);
+        assert_eq!(outcome(None).fees(), Default::default());
+    }
+
+    #[test]
+    fn unlocked_needs_an_owner_call_that_went_through() {
+        let mut opened = outcome(Some(legs(true, true, 490)));
+        opened.prefix_ok = vec![false, true];
+        assert!(opened.unlocked());
+        opened.prefix_ok = vec![false];
+        assert!(!opened.unlocked());
+    }
+}
