@@ -320,6 +320,23 @@ mod tests {
     }
 
     #[rstest]
+    #[case::zero_target((U256::ZERO, U256::from(1u64)), Some(SUPPLY_OF_KNOWN_TICKS))]
+    #[case::infinite_target((U256::from(1u64), U256::ZERO), None)]
+    fn test_query_supply_to_price_zero_or_infinite_target(
+        #[values(uniswap_v3(), uniswap_v4(LIQUIDITY, 3000), ramses_v3())] pool: Pool,
+        #[values(true, false)] zero_for_one: bool,
+        #[case] target: (U256, U256),
+        #[case] expected: Option<(u64, u64)>,
+    ) {
+        let expected =
+            expected.map(|(amount_in, amount_out)| (limbs(amount_in), limbs(amount_out)));
+
+        let supply = query_supply_to_price(pool.as_ref(), zero_for_one, target);
+
+        assert_eq!(supply, expected);
+    }
+
+    #[rstest]
     fn test_query_pool_swap_past_known_ticks(
         #[values(uniswap_v3(), uniswap_v4(LIQUIDITY, 3000), ramses_v3(), velodrome_slipstreams())]
         pool: Pool,
