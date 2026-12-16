@@ -55,15 +55,12 @@ pub enum NativeSide {
 }
 
 impl Market {
-    /// The market's base and quote as components carry them: `native` (the chain's native token)
-    /// for the native side, the contract's address for the other.
-    pub(super) fn published_tokens(&self, native: &Bytes) -> (Bytes, Bytes) {
-        let side = |token: Address, is_native: bool| {
-            if is_native {
-                native.clone()
-            } else {
-                Bytes::from(token.to_vec())
-            }
+    /// The market's base and quote as components carry them: the contract's addresses, with
+    /// `native` in place of the wrapped native token on the native side when given.
+    pub(super) fn published_tokens(&self, native: Option<&Bytes>) -> (Bytes, Bytes) {
+        let side = |token: Address, is_native: bool| match native {
+            Some(native) if is_native => native.clone(),
+            _ => Bytes::from(token.to_vec()),
         };
         (
             side(self.token_x, self.native == NativeSide::X),
@@ -77,7 +74,8 @@ mod tests {
     use super::*;
     use crate::pamm::protocols::hanji::test_support::{CBBTC, USDC};
 
-    /// The native side is published as the chain's native token, the other side as is.
+    /// Given a native token, the native side is published as it, the other side as is; without
+    /// one, both sides are published as the contract names them.
     #[test]
     fn test_published_tokens_native_side() {
         let native = Bytes::from(vec![0; 20]);
@@ -94,10 +92,17 @@ mod tests {
         };
         let usdc_market = Market { token_y: USDC, native: NativeSide::None, ..market };
 
-        let (base, quote) = market.published_tokens(&native);
+        let (base, quote) = market.published_tokens(Some(&native));
+        let wrapped = market.published_tokens(None);
 
         assert_eq!(base, Bytes::from(CBBTC.to_vec()));
         assert_eq!(quote, native);
-        assert_eq!(usdc_market.published_tokens(&native).1, Bytes::from(USDC.to_vec()));
+        assert_eq!(
+            usdc_market
+                .published_tokens(Some(&native))
+                .1,
+            Bytes::from(USDC.to_vec())
+        );
+        assert_eq!(wrapped, (Bytes::from(CBBTC.to_vec()), Bytes::from([0x42; 20].to_vec())));
     }
 }

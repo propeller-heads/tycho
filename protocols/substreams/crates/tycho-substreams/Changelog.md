@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.3
+
+### Fixed
+
+- `extract_balance_deltas_from_tx` no longer emits deltas for an ERC-20 `Transfer` whose `from` and `to` are the same address. It used to emit a debit and a credit with the same ordinal, and `store_balance_changes` panicked on the repeated ordinal. A Curve pool that receives its own swap output (`exchange_received` with the pool as receiver) halted the Base Curve package this way.
+
 ## 0.8.2
 
 ### Fixed

@@ -1,3 +1,21 @@
+## [0.568.0](https://github.com/propeller-heads/tycho/compare/0.567.0...0.568.0) (2026-12-15)
+
+
+### Features
+
+* **execution:** execute Hanji through a fallback router ([7e844ec](https://github.com/propeller-heads/tycho/commit/7e844ec8d34c55ba737d4e7a9c64147ac4e6fc65))
+* **simulation:** publish Hanji books for its fallback router ([4f2e598](https://github.com/propeller-heads/tycho/commit/4f2e5985c750af4384e6cc95e1e90f21c222e149))
+
+
+### Bug Fixes
+
+* **ekubo-v3:** recognise SignedExclusiveSwap on Arbitrum ([66da424](https://github.com/propeller-heads/tycho/commit/66da424bccab33aee84d47bd2a1e4e15238964fa))
+* **execution:** keep fallback:pamm:hanji out of the Base deploy list ([68b37bf](https://github.com/propeller-heads/tycho/commit/68b37bff7a624d05a23b690ad0d1f43f508cb95a))
+* **execution:** refuse an ETH_ADDRESS ERC20 in HanjiExecutor ([2b9e14a](https://github.com/propeller-heads/tycho/commit/2b9e14a1f564b597d24b575078c7007a6f7b7dbd))
+* **execution:** refuse ETH sent to HanjiFallbackRouter outside a swap ([c1a215f](https://github.com/propeller-heads/tycho/commit/c1a215fbec84d421cfda840865f34a54c745e15e))
+* **execution:** report an ETH_ADDRESS ERC20 as Hanji's invalid config ([634f785](https://github.com/propeller-heads/tycho/commit/634f785ea0d03497c187de8267f36f54946d23d6))
+* **hanji:** budget the typical gas of a fill, not the maximum ([59c5464](https://github.com/propeller-heads/tycho/commit/59c546467138e208db94c58caa453e38d3cafb40))
+
 ## [0.567.0](https://github.com/propeller-heads/tycho/compare/0.566.0...0.567.0) (2026-12-15)
 
 

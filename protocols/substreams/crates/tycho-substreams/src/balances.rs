@@ -207,6 +207,7 @@ pub fn aggregate_balances_changes(
 ///   design, this function may not be applicable.
 /// - The `address_predicate` is applied to both the log address and the `from`/`to` addresses in
 ///   the transfer event.
+/// - A transfer whose `from` and `to` are the same address produces no delta.
 pub fn extract_balance_deltas_from_tx<F: Fn(&[u8], &[u8]) -> bool>(
     tx: &TransactionTrace,
     address_predicate: F,
@@ -225,6 +226,12 @@ pub fn extract_balance_deltas_from_tx<F: Fn(&[u8], &[u8]) -> bool>(
                 });
             };
             if let Some(transfer) = abi::erc20::events::Transfer::match_and_decode(log) {
+                // A self-transfer leaves the holder's balance unchanged. Emitting its debit and
+                // credit would give two deltas with the same ordinal, which
+                // `store_balance_changes` rejects.
+                if transfer.from == transfer.to {
+                    return;
+                }
                 if address_predicate(&log.address, &transfer.from) {
                     create_balance_delta(&transfer.from, transfer.value.neg());
                 }
@@ -253,6 +260,7 @@ mod tests {
         pb::substreams::StoreDelta,
         prelude::{StoreGet, StoreNew},
     };
+    use substreams_ethereum::pb::eth::v2::{Call, Log};
 
     fn block_balance_deltas() -> BlockBalanceDeltas {
         let comp_id = "0x42c0ffee"
@@ -468,5 +476,59 @@ mod tests {
 
         let res = aggregate_balances_changes(store_deltas, balance_deltas);
         assert_eq!(res, exp);
+    }
+
+    const POOL: [u8; 20] = [0xaa; 20];
+    const USER: [u8; 20] = [0xbb; 20];
+    const TOKEN: [u8; 20] = [0xcc; 20];
+    const TRANSFER_TOPIC: &str = "ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
+
+    fn transfer_log(from: &[u8; 20], to: &[u8; 20], value: u64, ordinal: u64) -> Log {
+        let topic = |address: &[u8; 20]| [vec![0; 12], address.to_vec()].concat();
+        Log {
+            address: TOKEN.to_vec(),
+            topics: vec![hex::decode(TRANSFER_TOPIC).unwrap(), topic(from), topic(to)],
+            data: [vec![0; 24], value.to_be_bytes().to_vec()].concat(),
+            ordinal,
+            ..Default::default()
+        }
+    }
+
+    fn pool_deltas(logs: Vec<Log>) -> Vec<BalanceDelta> {
+        let tx = TransactionTrace {
+            hash: vec![0, 1],
+            calls: vec![Call { address: POOL.to_vec(), logs, ..Default::default() }],
+            ..Default::default()
+        };
+        extract_balance_deltas_from_tx(&tx, |_, address| address == POOL)
+    }
+
+    #[test]
+    fn test_self_transfer_produces_no_delta() {
+        let deltas = pool_deltas(vec![
+            transfer_log(&USER, &POOL, 100, 1),
+            transfer_log(&POOL, &POOL, 40, 2),
+            transfer_log(&POOL, &USER, 30, 3),
+        ]);
+
+        let ord_and_value: Vec<_> = deltas
+            .iter()
+            .map(|delta| (delta.ord, BigInt::from_signed_bytes_be(&delta.delta)))
+            .collect();
+        assert_eq!(ord_and_value, vec![(1, BigInt::from(100)), (3, BigInt::from(-30))]);
+    }
+
+    #[test]
+    fn test_store_accepts_a_block_with_a_self_transfer() {
+        let deltas = pool_deltas(vec![
+            transfer_log(&USER, &POOL, 100, 1),
+            transfer_log(&POOL, &POOL, 40, 2),
+        ]);
+        let store = <MockStore as StoreNew>::new();
+
+        store_balance_changes(BlockBalanceDeltas { balance_deltas: deltas }, store.clone());
+
+        let key = format!("{}:{}", hex::encode(POOL), hex::encode(TOKEN));
+        assert_eq!(store.get_last(key), Some(BigInt::from(100)));
     }
 }
