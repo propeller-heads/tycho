@@ -12,7 +12,7 @@ use crate::evm::{
     engine_db::engine_db_interface::EngineDatabaseInterface,
     protocol::{
         fluid::{
-            v1::{decode_stored_center_price, LiquidityState, LiquidityTokenData},
+            v1::{LiquidityState, LiquidityTokenData},
             FluidV1,
         },
         vm::utils::get_storage_slot_index_at_key,
@@ -141,8 +141,9 @@ const DEX_VARIABLES2_SLOT: U256 = U256::from_limbs([1, 0, 0, 0]);
 const REVENUE_CUT_SHIFT: usize = 19;
 const REVENUE_CUT_MASK: U256 = U256::from_limbs([0x7f, 0, 0, 0]);
 
-/// Reads what Liquidity's operate checks need for `pool` and its tokens (Liquidity's keys, in
-/// the state's token order): the dex's revenue cut and stored center price from its own storage,
+/// Reads what Liquidity's operate checks and the dex's oracle check need for `pool` and its
+/// tokens (Liquidity's keys, in the state's token order): the dex's revenue cut and
+/// `dexVariables` (stored center price and oracle prices) from its own storage,
 /// and each token's totals and config from Liquidity's. Tycho indexes Liquidity in full, and the
 /// resolver reads both dex slots, so all of it is in the engine's database.
 pub(super) fn read_liquidity_state<D: EngineDatabaseInterface + Clone + Debug>(
@@ -184,12 +185,11 @@ where
         })
     };
     let dex_variables2 = read(dex, DEX_VARIABLES2_SLOT)?;
-    Ok(LiquidityState {
-        revenue_cut_percent: (dex_variables2 >> REVENUE_CUT_SHIFT) & REVENUE_CUT_MASK,
-        stored_center_price: decode_stored_center_price(read(dex, DEX_VARIABLES_SLOT)?),
-        debts_cleared_in_tx: false,
-        tokens: [read_token(token_keys[0])?, read_token(token_keys[1])?],
-    })
+    Ok(LiquidityState::new(
+        (dex_variables2 >> REVENUE_CUT_SHIFT) & REVENUE_CUT_MASK,
+        read(dex, DEX_VARIABLES_SLOT)?,
+        [read_token(token_keys[0])?, read_token(token_keys[1])?],
+    ))
 }
 
 fn parse_address(bytes: &[u8], what: &str) -> Result<alloy::primitives::Address, SimulationError> {

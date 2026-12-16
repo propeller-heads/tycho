@@ -46,7 +46,13 @@ use crate::evm::{
 mod constant {
     use alloy::{hex, primitives::U256};
 
+    /// The symmetric 5% price bound of the test-only `swap_out_adjusted`, which the router never
+    /// calls; `swap_in_adjusted` ports the dex's oracle check instead.
+    #[cfg(test)]
     pub const MAX_PRICE_DIFF: U256 = U256::from_limbs([5, 0, 0, 0]); // 5
+    /// `DexT1`'s `ORACLE_PRECISION` (100%) and `ORACLE_LIMIT` (5%) of `_priceDiffCheck`.
+    pub const ORACLE_PRECISION: U256 = U256::from_limbs([1_000_000_000_000_000_000, 0, 0, 0]);
+    pub const ORACLE_LIMIT: U256 = U256::from_limbs([50_000_000_000_000_000, 0, 0, 0]);
     pub const MIN_SWAP_LIQUIDITY: U256 = U256::from_limbs([8500, 0, 0, 0]); // 8500
     pub const SIX_DECIMALS: U256 = U256::from_limbs([1000000, 0, 0, 0]); // 1e6
     pub const TWO_DECIMALS: U256 = U256::from_limbs([100, 0, 0, 0]); // 1e2
@@ -96,15 +102,18 @@ pub struct FluidV1 {
     /// pool reverts every swap, so it quotes nothing.
     #[serde(default)]
     paused: bool,
-    /// What Fluid Liquidity's checks read, decoded from dex and Liquidity storage. `None` for a
-    /// state not decoded from storage, which skips those checks.
+    /// What Fluid Liquidity's checks and the dex's oracle check read, decoded from dex and
+    /// Liquidity storage. `None` for a state not decoded from storage, which skips those checks.
     liquidity: Option<LiquidityState>,
     /// Timestamp of the block a quote executes in, set by `apply_block`. Liquidity accrues
-    /// interest to it; `None` (or an earlier time) falls back to `sync_time`.
+    /// interest to it, and the dex's oracle check compares it with the dex's last swap time;
+    /// `None` (or an earlier time) falls back to `sync_time`. Without `apply_block`, a quote on a
+    /// pool that swapped in the synced block is held to the price before that block, as a
+    /// second swap in that block would be.
     execution_timestamp: Option<u64>,
 }
 
-/// The dex and Liquidity storage that Liquidity's operate checks read.
+/// The dex and Liquidity storage that Liquidity's operate checks and the dex's oracle check read.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct LiquidityState {
     /// The dex's revenue cut in percent of the fee, from `dexVariables2` bits 19-25. It lowers
@@ -114,12 +123,75 @@ pub(super) struct LiquidityState {
     /// Liquidity's protocol checks value token0 debt at it, and a swap only rewrites it after
     /// both operates, so it can differ from the center price the swap itself prices with.
     pub(super) stored_center_price: U256,
+    /// The prices and timestamp in `dexVariables` that the dex checks each swap's price against.
+    pub(super) oracle: DexOracle,
     /// Whether an earlier swap in the transaction paid back the dex's last debt in both tokens.
-    /// Liquidity's protocol checks keep that in transient storage and then reject any operate
-    /// that leaves the dex with debt in one token only. False on every state read from storage.
+    /// Liquidity's protocol checks keep that in transient storage and then reject a borrow that
+    /// leaves the dex without debt in the swap's input token. False on every state read from
+    /// storage.
     pub(super) debts_cleared_in_tx: bool,
     /// Liquidity's totals and config of token0 and token1, in the state's token order.
     pub(super) tokens: [LiquidityTokenData; 2],
+}
+
+impl LiquidityState {
+    /// The state read from storage: the dex's revenue cut, its `dexVariables` word, and
+    /// Liquidity's words of both tokens.
+    pub(super) fn new(
+        revenue_cut_percent: U256,
+        dex_variables: U256,
+        tokens: [LiquidityTokenData; 2],
+    ) -> Self {
+        Self {
+            revenue_cut_percent,
+            stored_center_price: big_number(bits_at(dex_variables, 81, 40)),
+            oracle: DexOracle {
+                price_before_last_swap_block: big_number(bits_at(dex_variables, 1, 40)),
+                last_swap_price: big_number(bits_at(dex_variables, 41, 40)),
+                last_swap_timestamp: bits_at(dex_variables, 121, 33).saturating_to(),
+            },
+            debts_cleared_in_tx: false,
+            tokens,
+        }
+    }
+
+    /// What `DexT1._updateOracle` writes to `dexVariables` after a swap at `timestamp`, which a
+    /// later swap in the transaction reads: the swap's price as the last swap price, and on the
+    /// block's first swap the previous last price, the center price and the timestamp. Prices
+    /// are stored as 32-bit big numbers, rounded down.
+    fn record_swap(&mut self, swap_price: U256, center_price: U256, timestamp: u64) {
+        let oracle = &mut self.oracle;
+        if timestamp != oracle.last_swap_timestamp {
+            oracle.price_before_last_swap_block = oracle.last_swap_price;
+            oracle.last_swap_timestamp = timestamp;
+            self.stored_center_price = stored_big_number(center_price);
+        }
+        oracle.last_swap_price = stored_big_number(swap_price);
+    }
+}
+
+/// What `DexT1._updateOracle` reads from `dexVariables` to check a swap's price.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(super) struct DexOracle {
+    /// Bits 1-40: the last swap price before the block of the dex's last swap (1e27 precision).
+    price_before_last_swap_block: U256,
+    /// Bits 41-80: the price the dex's last swap left (1e27 precision).
+    last_swap_price: U256,
+    /// Bits 121-153: the timestamp of the dex's last swap.
+    last_swap_timestamp: u64,
+}
+
+impl DexOracle {
+    /// The price `_updateOracle` compares a swap at `timestamp` with: the last swap's price, or,
+    /// for a swap in the same block as the last swap, the price before that block. Every swap in
+    /// a block is therefore held to 5% of the price the block started at.
+    fn reference_price(&self, timestamp: u64) -> U256 {
+        if timestamp == self.last_swap_timestamp {
+            self.price_before_last_swap_block
+        } else {
+            self.last_swap_price
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -285,6 +357,10 @@ struct LiquidityChecks {
     stored_center_price: U256,
     /// `LiquidityState::debts_cleared_in_tx`, updated by the swap's protocol checks.
     debts_cleared: bool,
+    /// The price the dex's oracle check compares the swap's price with (1e27, token1 per token0).
+    oracle_reference_price: U256,
+    /// The swap's price as the dex computes it, set once the oracle check passes.
+    swap_price: Option<U256>,
     in_token: LiquidityTokenData,
     /// The output token's Liquidity totals, updated by the swap.
     out_token: LiquidityTokenData,
@@ -427,6 +503,10 @@ impl FluidV1 {
             revenue_cut_percent: liquidity.revenue_cut_percent,
             stored_center_price: liquidity.stored_center_price,
             debts_cleared: liquidity.debts_cleared_in_tx,
+            oracle_reference_price: liquidity
+                .oracle
+                .reference_price(self.execution_time()),
+            swap_price: None,
             in_token: in_token.clone(),
             out_token: out_token.clone(),
             timestamp: self.execution_time(),
@@ -670,9 +750,9 @@ impl ProtocolSim for FluidV1 {
             .map(|(mut liquidity, checks)| {
                 liquidity.tokens[usize::from(zero2one)] = checks.out_token;
                 liquidity.debts_cleared_in_tx = checks.debts_cleared;
-                // `_updateOracle` stores the swap's center price after both operates, so a later
-                // swap in the same transaction is checked against it.
-                liquidity.stored_center_price = stored_big_number(self.center_price);
+                if let Some(swap_price) = checks.swap_price {
+                    liquidity.record_swap(swap_price, self.center_price, checks.timestamp);
+                }
                 liquidity
             });
 
@@ -811,10 +891,11 @@ impl ProtocolSim for FluidV1 {
         {
             // A pending block's attribute carries only the resolver output. The Liquidity checks
             // keep the last confirmed `liquidity`: the token totals, the revenue cut and the
-            // stored center price. So on this path the max-utilization check misses the pending
-            // block's own Liquidity operates, and the debt check values token0 debt at the price
-            // stored before the pending block. The attribute's `centerPrice` is the resolver's
-            // computed price, not the stored one, so it cannot refresh it.
+            // dex's `dexVariables`. So on this path the max-utilization check misses the pending
+            // block's own Liquidity operates, the debt check values token0 debt at the price
+            // stored before the pending block, and the oracle check misses the pending block's
+            // swaps on the dex. The attribute's `centerPrice` is the resolver's computed price,
+            // not the stored one, so it cannot refresh it.
             Some(reserves) => {
                 let sync_time = decode_block_timestamp(&delta.updated_attributes)?;
                 (vm::decode_reserves(reserves, sync_time)?, self.liquidity.take())
@@ -1113,41 +1194,6 @@ fn swap_in_adjusted(
         }
     }
 
-    let (old_price, new_price) = if amount_in_collateral > amount_in_debt {
-        if swap0_to_1 {
-            (
-                col_i_reserve_out * constant::B_I1E27 / col_i_reserve_in,
-                (col_i_reserve_out - amount_out_collateral) * constant::B_I1E27 /
-                    (col_i_reserve_in + amount_in_collateral),
-            )
-        } else {
-            (
-                col_i_reserve_in * constant::B_I1E27 / col_i_reserve_out,
-                (col_i_reserve_in + amount_in_collateral) * constant::B_I1E27 /
-                    (col_i_reserve_out - amount_out_collateral),
-            )
-        }
-    } else if swap0_to_1 {
-        (
-            debt_i_reserve_out * constant::B_I1E27 / debt_i_reserve_in,
-            (debt_i_reserve_out - amount_out_debt) * constant::B_I1E27 /
-                (debt_i_reserve_in + amount_in_debt),
-        )
-    } else {
-        (
-            debt_i_reserve_in * constant::B_I1E27 / debt_i_reserve_out,
-            (debt_i_reserve_in + amount_in_debt) * constant::B_I1E27 /
-                (debt_i_reserve_out - amount_out_debt),
-        )
-    };
-
-    let price_diff = old_price.abs_diff(new_price);
-    let max_price_diff = old_price * constant::MAX_PRICE_DIFF / constant::TWO_DECIMALS;
-
-    if price_diff > max_price_diff {
-        return Err(SwapError::InsufficientMaxPrice);
-    }
-
     let mut debts_after_swap = None;
     if let Some(checks) = liquidity {
         let sub_pools = SubPoolReserves {
@@ -1159,7 +1205,8 @@ fn swap_in_adjusted(
             debt_out: debt_i_reserve_out,
         };
         let legs = dex_swap_legs(checks.gross_amount_in, checks.fee, &sub_pools)?;
-        let operates = operate_amounts(&legs, checks, out_decimals)?;
+        let kept = revenue_kept(checks)?;
+        let operates = operate_amounts(&legs, kept, checks.in_decimals, out_decimals)?;
         verify_operate_minimums(&operates, &checks.in_token, &checks.out_token)?;
         if checks.protocol_checks {
             debts_after_swap = Some(verify_debt_guard(
@@ -1171,6 +1218,9 @@ fn swap_in_adjusted(
             )?);
         }
         verify_max_utilization(&mut checks.out_token, &operates, checks.timestamp)?;
+        let swap_price = dex_swap_price(swap0_to_1, &legs, kept, &sub_pools)?;
+        verify_oracle_price_diff(checks.oracle_reference_price, swap_price)?;
+        checks.swap_price = Some(swap_price);
     }
 
     if amount_in_collateral > U256::ZERO {
@@ -1331,23 +1381,31 @@ struct OperateAmounts {
     borrow: U256,
 }
 
-fn operate_amounts(
-    legs: &SwapLegs,
-    checks: &LiquidityChecks,
-    out_decimals: i64,
-) -> Result<OperateAmounts, SwapError> {
-    // `s_.revenueCut` of `DexT1._swapIn`: the part of the input, in 1e8, that reaches Liquidity.
-    let kept = checks
+/// `s_.revenueCut` of `DexT1._swapIn`: the part of the input, in 1e8, that reaches Liquidity.
+fn revenue_kept(checks: &LiquidityChecks) -> Result<U256, SwapError> {
+    checks
         .revenue_cut_percent
         .checked_mul(checks.fee)
         .and_then(|cut| constant::B_I1E8.checked_sub(cut))
-        .ok_or(SwapError::Overflow)?;
+        .ok_or(SwapError::Overflow)
+}
+
+/// An input leg, in 12 decimals, after the dex's revenue cut (`kept` from `revenue_kept`).
+fn after_revenue_cut(amount: U256, kept: U256) -> Result<U256, SwapError> {
+    Ok(amount
+        .checked_mul(kept)
+        .ok_or(SwapError::Overflow)? /
+        constant::B_I1E8)
+}
+
+fn operate_amounts(
+    legs: &SwapLegs,
+    kept: U256,
+    in_decimals: i64,
+    out_decimals: i64,
+) -> Result<OperateAmounts, SwapError> {
     let reaching_liquidity = |amount: U256| -> Result<U256, SwapError> {
-        let kept_amount = amount
-            .checked_mul(kept)
-            .ok_or(SwapError::Overflow)? /
-            constant::B_I1E8;
-        Ok(from_adjusted_amount(kept_amount, checks.in_decimals))
+        Ok(from_adjusted_amount(after_revenue_cut(amount, kept)?, in_decimals))
     };
     Ok(OperateAmounts {
         deposit: reaching_liquidity(legs.deposit)?,
@@ -1355,6 +1413,55 @@ fn operate_amounts(
         withdraw: from_adjusted_amount(legs.withdraw, out_decimals),
         borrow: from_adjusted_amount(legs.borrow, out_decimals),
     })
+}
+
+/// The price `DexT1._swapIn` passes to `_updateOracle`, token1 per token0 in 1e27: from the
+/// sub-pool whose input leg after the revenue cut is larger (the debt pool on a tie), its
+/// imaginary reserves moved by that leg and the leg's output.
+fn dex_swap_price(
+    swap0_to_1: bool,
+    legs: &SwapLegs,
+    kept: U256,
+    sub_pools: &SubPoolReserves,
+) -> Result<U256, SwapError> {
+    let deposit = after_revenue_cut(legs.deposit, kept)?;
+    let payback = after_revenue_cut(legs.payback, kept)?;
+    let (reserve_in, reserve_out, amount_in, amount_out) = if deposit > payback {
+        (sub_pools.col_in, sub_pools.col_out, deposit, legs.withdraw)
+    } else {
+        (sub_pools.debt_in, sub_pools.debt_out, payback, legs.borrow)
+    };
+    let reserve_in = reserve_in
+        .checked_add(amount_in)
+        .ok_or(SwapError::Overflow)?;
+    let reserve_out = reserve_out
+        .checked_sub(amount_out)
+        .ok_or(SwapError::InsufficientReserve)?;
+    let (numerator, denominator) =
+        if swap0_to_1 { (reserve_out, reserve_in) } else { (reserve_in, reserve_out) };
+    numerator
+        .checked_mul(constant::B_I1E27)
+        .ok_or(SwapError::Overflow)?
+        .checked_div(denominator)
+        .ok_or(SwapError::InsufficientReserve)
+}
+
+/// `DexT1._priceDiffCheck`, which `_updateOracle` runs on every swap after both operates: it
+/// reverts with `FluidDexError(51040)` when `1e18 - reference_price * 1e18 / swap_price` is
+/// outside +-5e16. So a swap can lower the price to `reference_price / 1.05` (4.76%) and raise
+/// it to `reference_price / 0.95` (5.26%). All four DexT1 implementations on Ethereum share it.
+fn verify_oracle_price_diff(reference_price: U256, swap_price: U256) -> Result<(), SwapError> {
+    let ratio = reference_price
+        .checked_mul(constant::ORACLE_PRECISION)
+        .ok_or(SwapError::Overflow)?
+        .checked_div(swap_price)
+        .ok_or(SwapError::InsufficientMaxPrice)?;
+    let lowest = constant::ORACLE_PRECISION - constant::ORACLE_LIMIT;
+    let highest = constant::ORACLE_PRECISION + constant::ORACLE_LIMIT;
+    if ratio < lowest || ratio > highest {
+        return Err(SwapError::InsufficientMaxPrice);
+    }
+    Ok(())
 }
 
 /// Liquidity's minimum per operate: `operate` reverts with `FluidLiquidityError(11024)` when a
@@ -1459,12 +1566,6 @@ fn big_number(packed: U256) -> U256 {
 fn stored_big_number(value: U256) -> U256 {
     let dropped = value.bit_len().saturating_sub(32);
     (value >> dropped) << dropped
-}
-
-/// The center price a dex stores in `dexVariables` bits 81-120, as `DexT1` reads it: a big
-/// number with a 32-bit coefficient and an 8-bit exponent, in 1e27 precision.
-pub(super) fn decode_stored_center_price(dex_variables: U256) -> U256 {
-    big_number(bits_at(dex_variables, 81, 40))
 }
 
 impl LiquidityTokenData {
@@ -3235,29 +3336,6 @@ mod test {
 
         assert_eq!(out_amt.to_string(), "998262697204710000000");
 
-        // when price diff hit
-        let price = get_approx_center_price_out(
-            U256::from(30_000_000_000_000_000u128),
-            true,
-            &new_col_reserves_one(),
-            &new_debt_reserves_one(),
-        )
-        .unwrap();
-
-        let res = swap_in_adjusted(
-            true,
-            U256::from(30_000_000_000_000_000u128),
-            &mut new_col_reserves_one(),
-            &mut new_debt_reserves_one(),
-            18,
-            &mut limits_wide(),
-            price,
-            elapsed_since(sync_time - 10),
-            None,
-        );
-
-        assert_eq!(res.unwrap_err().to_string(), SwapError::InsufficientMaxPrice.to_string());
-
         // when reserves limit is hit
         let price = get_approx_center_price_out(
             U256::from(50_000_000_000_000_000u128),
@@ -4291,15 +4369,12 @@ mod debt_guard_test {
             state.fee,
             state.sync_time,
         )
-        .with_liquidity(LiquidityState {
+        .with_liquidity(LiquidityState::new(
             // dexVariables2 at both blocks holds a 25% revenue cut of the 0.005% fee.
-            revenue_cut_percent: U256::from(25u8),
-            stored_center_price: decode_stored_center_price(
-                U256::from_str(block.dex_variables).unwrap(),
-            ),
-            debts_cleared_in_tx: false,
-            tokens: [liquidity_token(block.wbtc), liquidity_token(block.cbbtc)],
-        });
+            U256::from(25u8),
+            U256::from_str(block.dex_variables).unwrap(),
+            [liquidity_token(block.wbtc), liquidity_token(block.cbbtc)],
+        ));
         (pool, wbtc, cbbtc)
     }
 
@@ -4443,6 +4518,8 @@ mod debt_guard_test {
             revenue_cut_percent: U256::ZERO,
             stored_center_price: constant::B_I1E27,
             debts_cleared: false,
+            oracle_reference_price: constant::B_I1E27,
+            swap_price: None,
             in_token: token.clone(),
             out_token: token,
             timestamp: 0,
@@ -4902,18 +4979,15 @@ mod max_utilization_test {
             state.sync_time,
         );
         let pool = if with_liquidity {
-            pool.with_liquidity(LiquidityState {
+            pool.with_liquidity(LiquidityState::new(
                 // dexVariables2 at 26599895 holds a 25% revenue cut of the 0.01% fee.
-                revenue_cut_percent: U256::from(25u8),
-                stored_center_price: decode_stored_center_price(
-                    U256::from_str(GHO_USDC_DEX_VARIABLES).unwrap(),
-                ),
-                debts_cleared_in_tx: false,
-                tokens: [
+                U256::from(25u8),
+                U256::from_str(GHO_USDC_DEX_VARIABLES).unwrap(),
+                [
                     liquidity_token(GHO_EXCHANGE_PRICES, GHO_TOTAL_AMOUNTS),
                     liquidity_token(USDC_EXCHANGE_PRICES, USDC_TOTAL_AMOUNTS),
                 ],
-            })
+            ))
         } else {
             pool
         };
@@ -5247,13 +5321,12 @@ mod stored_center_price_test {
             state.fee,
             state.sync_time,
         )
-        .with_liquidity(LiquidityState {
+        .with_liquidity(LiquidityState::new(
             // dexVariables2 at 26599895 holds a 25% revenue cut of the 0.01% fee.
-            revenue_cut_percent: U256::from(25u8),
-            stored_center_price: decode_stored_center_price(U256::from_str(DEX_VARIABLES).unwrap()),
-            debts_cleared_in_tx: false,
-            tokens: [liquidity_token(WSTETH), liquidity_token(ETH)],
-        });
+            U256::from(25u8),
+            U256::from_str(DEX_VARIABLES).unwrap(),
+            [liquidity_token(WSTETH), liquidity_token(ETH)],
+        ));
         (pool, wsteth, eth)
     }
 
@@ -5320,15 +5393,12 @@ mod stored_center_price_test {
             state.fee,
             state.sync_time,
         )
-        .with_liquidity(LiquidityState {
+        .with_liquidity(LiquidityState::new(
             // dexVariables2 at 26599895 holds a 25% revenue cut.
-            revenue_cut_percent: U256::from(25u8),
-            stored_center_price: decode_stored_center_price(
-                U256::from_str(WEETH_ETH_DEX_VARIABLES).unwrap(),
-            ),
-            debts_cleared_in_tx: false,
-            tokens: [liquidity_token(WEETH), liquidity_token(ETH)],
-        });
+            U256::from(25u8),
+            U256::from_str(WEETH_ETH_DEX_VARIABLES).unwrap(),
+            [liquidity_token(WEETH), liquidity_token(ETH)],
+        ));
         let stored_before = pool
             .liquidity
             .as_ref()
@@ -5355,5 +5425,232 @@ mod stored_center_price_test {
                 .stored_center_price,
             U256::from_str("1110244336732403679121899520").unwrap()
         );
+    }
+}
+
+#[cfg(test)]
+mod oracle_test {
+    use std::str::FromStr;
+
+    use rstest::rstest;
+    use tycho_common::models::Chain;
+
+    use super::*;
+
+    /// `getPoolReservesAdjusted` of the Ethereum USDC/ETH dex
+    /// 0x836951EB21F3Df98273517B7249dCEFF270d34bf at block 26641620. Its range is wide enough for
+    /// a swap to move the price 5%, so the oracle check binds before its reserve checks.
+    const RESOLVER: &str = include_str!("testdata/usdc_eth_resolver_26641620.hex");
+    const TIMESTAMP_26641620: u64 = 1_797_408_863;
+    /// The dex's `dexVariables` at 26641620. Its last swap was at 1_797_408_779, an earlier block,
+    /// so a swap at 26641620 is checked against the last swap price in bits 41-80,
+    /// 720692503670734870020096.
+    const DEX_VARIABLES: &str =
+        "0x000000000000000000070000f0d644901704c6efae613139a34861311ef8a660";
+    /// Liquidity's `_exchangePricesAndConfig`, `_totalAmounts` and `_configs2` of USDC and of ETH
+    /// (key 0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE) at 26641620.
+    const USDC: [&str; 3] = [
+        "0x000000000000000913ba459ec0000008965839dbc1ac8920ec08688b83e80296",
+        "0x0000000000000000005de813d1f34000000000000000000000716f20f2251b00",
+        "0x0",
+    ];
+    const ETH: [&str; 3] = [
+        "0x00000000000000081af6f62288000007e73f51a781ac8920ec0128ae43e800fc",
+        "0x0000000000000000ea597ee01afb99130000000000000000872d13eff8428814",
+        "0x0",
+    ];
+    /// On a fork of 26641620, `swapIn(true, 106_947_746_586, ...)` returns
+    /// 75_144_588_051_114_000_000 wei and one raw unit more reverts with FluidDexError(51040): the
+    /// swap lowers the price by 4.76%. Selling ETH, `swapIn(false, 81_081_845_846_660_999_999,
+    /// ...)` returns 109_548_497_080 and 81_081_845_846_661_000_000 reverts with the same error:
+    /// that swap raises the price by 5.26%.
+    const CHAIN_MAX_USDC_IN: u128 = 106_947_746_586;
+    const CHAIN_MAX_ETH_IN: u128 = 81_081_845_846_660_999_999;
+
+    fn liquidity_token([prices, totals, configs2]: [&str; 3]) -> LiquidityTokenData {
+        LiquidityTokenData {
+            exchange_prices_and_config: U256::from_str(prices).unwrap(),
+            total_amounts: U256::from_str(totals).unwrap(),
+            configs2: U256::from_str(configs2).unwrap(),
+            swap_borrowed: U256::ZERO,
+            swap_withdrawn: U256::ZERO,
+        }
+    }
+
+    fn usdc_eth() -> (FluidV1, Token, Token) {
+        let bytes = alloy::hex::decode(RESOLVER.trim()).unwrap();
+        let state = vm::decode_reserves(&bytes, TIMESTAMP_26641620).unwrap();
+        let token = |address: &str, decimals: u32| {
+            let address = Bytes::from_str(address).unwrap();
+            Token::new(&address, "T", decimals, 0, &[Some(0)], Chain::Ethereum, 100)
+        };
+        let usdc = token("0xA0b86991c6218b36c1D19D4a2e9Eb0cE3606eB48", 6);
+        let eth = token("0x0000000000000000000000000000000000000000", 18);
+        let pool = FluidV1::new(
+            &Bytes::from_str("0x836951EB21F3Df98273517B7249dCEFF270d34bf").unwrap(),
+            &usdc,
+            &eth,
+            state.collateral_reserves,
+            state.debt_reserves,
+            state.dex_limits,
+            state.center_price,
+            state.fee,
+            state.sync_time,
+        )
+        .with_liquidity(LiquidityState::new(
+            // dexVariables2 at 26641620 holds no revenue cut of the 0.1% fee.
+            U256::ZERO,
+            U256::from_str(DEX_VARIABLES).unwrap(),
+            [liquidity_token(USDC), liquidity_token(ETH)],
+        ));
+        (pool, usdc, eth)
+    }
+
+    fn quote(pool: &FluidV1, amount: u128, sell: &Token, buy: &Token) -> Result<BigUint, String> {
+        pool.get_amount_out(BigUint::from(amount), sell, buy)
+            .map(|result| result.amount)
+            .map_err(|err| err.to_string())
+    }
+
+    fn assert_oracle_rejects(result: Result<BigUint, String>) {
+        let err = result.unwrap_err();
+        assert!(err.contains("max price limit"), "{err}");
+    }
+
+    // The outputs differ from the chain's by a few units (75_144_588_051_516_000_000 wei and
+    // 109_548_497_080 + 1), as the quote splits the input across the sub-pools after the fee and
+    // the chain before it; the oracle check uses the chain's split.
+    #[rstest]
+    #[case::sell_usdc_lowers_price(true, CHAIN_MAX_USDC_IN)]
+    #[case::sell_eth_raises_price(false, CHAIN_MAX_ETH_IN)]
+    fn test_oracle_check_matches_chain_boundary(
+        #[case] sell_usdc: bool,
+        #[case] chain_max_in: u128,
+    ) {
+        let (pool, usdc, eth) = usdc_eth();
+        let (sell, buy) = if sell_usdc { (&usdc, &eth) } else { (&eth, &usdc) };
+
+        assert!(quote(&pool, chain_max_in, sell, buy).is_ok());
+        assert_oracle_rejects(quote(&pool, chain_max_in + 1, sell, buy));
+    }
+
+    // The limits stop below the chain's boundary, by less than the search's step of 100 units at
+    // 12 decimals, and quoting them succeeds.
+    #[rstest]
+    #[case::sell_usdc(true, CHAIN_MAX_USDC_IN)]
+    #[case::sell_eth(false, CHAIN_MAX_ETH_IN)]
+    fn test_limits_stop_at_oracle_boundary(#[case] sell_usdc: bool, #[case] chain_max_in: u128) {
+        let (pool, usdc, eth) = usdc_eth();
+        let (sell, buy) = if sell_usdc { (&usdc, &eth) } else { (&eth, &usdc) };
+
+        let (limit_in, _) = pool
+            .get_limits(sell.address.clone(), buy.address.clone())
+            .unwrap();
+
+        let limit_in = u128::try_from(limit_in).unwrap();
+        assert!(limit_in <= chain_max_in, "{limit_in}");
+        let step = 100 * 10u128.pow(sell.decimals.saturating_sub(12));
+        assert!(limit_in + step > chain_max_in, "{limit_in}");
+        assert!(quote(&pool, limit_in, sell, buy).is_ok());
+    }
+
+    // Every swap in a block is held to 5% of the price before the block's first swap: a second hop
+    // in the same block shares the first hop's budget, while in a later block the first hop's
+    // price is the new reference.
+    #[rstest]
+    #[case::same_block(TIMESTAMP_26641620, false)]
+    #[case::next_block(TIMESTAMP_26641620 + 12, true)]
+    fn test_second_swap_shares_the_block_budget(
+        #[case] second_hop_time: u64,
+        #[case] accepted: bool,
+    ) {
+        let (pool, usdc, eth) = usdc_eth();
+        let hop = CHAIN_MAX_USDC_IN * 3 / 5;
+
+        let first = pool
+            .get_amount_out(BigUint::from(hop), &usdc, &eth)
+            .unwrap();
+        let mut second_hop_state = first
+            .new_state
+            .as_any()
+            .downcast_ref::<FluidV1>()
+            .unwrap()
+            .clone();
+        second_hop_state.apply_block(&BlockContext::new(26_641_621, second_hop_time));
+        let second = quote(&second_hop_state, hop, &usdc, &eth);
+
+        if accepted {
+            assert!(second.is_ok(), "{second:?}");
+        } else {
+            assert_oracle_rejects(second);
+        }
+    }
+
+    // `_priceDiffCheck` accepts `1e18 - reference * 1e18 / price` within +-5e16, rounding the
+    // quotient down: at a reference of 1e27 the price may fall to 952380952380952380045351474
+    // and rise to 1052631578947368421052631578.
+    #[rstest]
+    #[case::unchanged("1000000000000000000000000000", true)]
+    #[case::lowest("952380952380952380045351474", true)]
+    #[case::below_lowest("952380952380952380045351473", false)]
+    #[case::highest("1052631578947368421052631578", true)]
+    #[case::above_highest("1052631578947368421052631579", false)]
+    #[case::zero("0", false)]
+    fn test_verify_oracle_price_diff(#[case] swap_price: &str, #[case] accepted: bool) {
+        let result =
+            verify_oracle_price_diff(constant::B_I1E27, U256::from_str(swap_price).unwrap());
+
+        assert_eq!(result.is_ok(), accepted, "{result:?}");
+    }
+
+    #[test]
+    fn test_dex_variables_decode() {
+        let mut state = LiquidityState::new(
+            U256::ZERO,
+            U256::from_str(DEX_VARIABLES).unwrap(),
+            [liquidity_token(USDC), liquidity_token(ETH)],
+        );
+        let before_block = U256::from_str("720446548302810308411392").unwrap();
+        let last = U256::from_str("720692503670734870020096").unwrap();
+        let last_swap_time = 1_797_408_779;
+
+        assert_eq!(state.stored_center_price, U256::from_str("615742505807161629605888").unwrap());
+        assert_eq!(
+            state
+                .oracle
+                .reference_price(last_swap_time),
+            before_block
+        );
+        assert_eq!(
+            state
+                .oracle
+                .reference_price(TIMESTAMP_26641620),
+            last
+        );
+
+        // A second swap in the last swap's block keeps the reference and the center price.
+        state.record_swap(U256::from(7u64 << 40), U256::from(9u64), last_swap_time);
+        assert_eq!(
+            state
+                .oracle
+                .reference_price(last_swap_time),
+            before_block
+        );
+        assert_eq!(state.stored_center_price, U256::from_str("615742505807161629605888").unwrap());
+        // The first swap of a later block makes the last price the block's reference.
+        state.record_swap(U256::from(5u64), U256::from(9u64), TIMESTAMP_26641620);
+        assert_eq!(
+            state
+                .oracle
+                .reference_price(TIMESTAMP_26641620),
+            U256::from(7u64 << 40)
+        );
+        assert_eq!(
+            state
+                .oracle
+                .reference_price(TIMESTAMP_26641620 + 1),
+            U256::from(5u64)
+        );
+        assert_eq!(state.stored_center_price, U256::from(9u64));
     }
 }
