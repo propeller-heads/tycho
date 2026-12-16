@@ -104,7 +104,17 @@ impl AccountStorage {
         permanent_storage: Option<HashMap<U256, U256>>,
         mocked: bool,
     ) {
-        self.accounts.insert(
+        let _ = self.replace_account(address, info, permanent_storage, mocked);
+    }
+
+    pub(crate) fn replace_account(
+        &mut self,
+        address: Address,
+        info: AccountInfo,
+        permanent_storage: Option<HashMap<U256, U256>>,
+        mocked: bool,
+    ) -> Option<Account> {
+        let previous = self.accounts.insert(
             address,
             Account {
                 info,
@@ -118,6 +128,7 @@ impl AccountStorage {
             if mocked { "mocked" } else { "non-mocked" },
             address
         );
+        previous
     }
 
     /// Updates the account information and storage associated with the given address.

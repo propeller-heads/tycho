@@ -31,7 +31,7 @@ use {
 
 use crate::{
     evm::{
-        engine_db::{update_engine, SHARED_TYCHO_DB},
+        engine_db::{apply_engine_updates, SHARED_TYCHO_DB},
         override_stream::{OverrideSnapshot, StateOverrideProvider},
         protocol::{
             utils::bytes_to_address,
@@ -485,6 +485,9 @@ where
                 }
             }
 
+            let vm_storage = protocol_msg.snapshots.get_vm_storage();
+            let converted_accounts = convert_vm_storage_snapshots(vm_storage);
+
             // Remove untracked components
             {
                 let mut state_guard = self.state.write().await;
@@ -532,23 +535,11 @@ where
                 }
 
                 // UPDATE VM STORAGE
-                info!(
-                    "Processing {} contracts from snapshots",
-                    protocol_msg
-                        .snapshots
-                        .get_vm_storage()
-                        .len()
-                );
+                info!("Processing {} contracts from snapshots", vm_storage.len());
 
                 let mut proxy_token_accounts: HashMap<Address, AccountUpdate> = HashMap::new();
                 let mut storage_by_address: HashMap<Address, ResponseAccount> = HashMap::new();
-                for (key, value) in protocol_msg
-                    .snapshots
-                    .get_vm_storage()
-                    .iter()
-                {
-                    let account: ResponseAccount = value.clone().into();
-
+                for (key, account) in converted_accounts {
                     if state_guard.tokens.contains_key(key) {
                         let original_address = account.address;
                         // To work with Tycho's token overwrites system, if we get account
@@ -572,7 +563,7 @@ where
                                 // tracked again.
                                 let proxy_state = AccountUpdate::new(
                                     original_address,
-                                    value.chain,
+                                    account.chain,
                                     account.slots.clone(),
                                     Some(account.native_balance),
                                     None,
@@ -596,7 +587,7 @@ where
                                     original_address,
                                     Some(impl_addr),
                                     &account.slots,
-                                    value.chain,
+                                    account.chain,
                                     Some(account.native_balance),
                                 );
 
@@ -633,8 +624,8 @@ where
                 }
 
                 info!("Updating engine with {} contracts from snapshots", storage_by_address.len());
-                update_engine(
-                    SHARED_TYCHO_DB.clone(),
+                apply_engine_updates(
+                    &SHARED_TYCHO_DB,
                     header.clone().block(),
                     Some(storage_by_address),
                     proxy_updates,
@@ -656,7 +647,6 @@ where
             // Construct a contract to token balances map: HashMap<ContractAddress,
             // HashMap<TokenAddress, Balance>>
             let account_balances = protocol_msg
-                .clone()
                 .snapshots
                 .get_vm_storage()
                 .iter()
@@ -759,8 +749,8 @@ where
 
                     // Add new tokens to the simulation engine
                     if !new_tokens_accounts.is_empty() {
-                        update_engine(
-                            SHARED_TYCHO_DB.clone(),
+                        apply_engine_updates(
+                            &SHARED_TYCHO_DB,
                             header.clone().block(),
                             None,
                             new_tokens_accounts,
@@ -955,8 +945,8 @@ where
 
                 let state_guard = self.state.read().await;
                 info!("Updating engine with {} contract deltas", deltas.account_deltas.len());
-                update_engine(
-                    SHARED_TYCHO_DB.clone(),
+                apply_engine_updates(
+                    &SHARED_TYCHO_DB,
                     header.clone().block(),
                     None,
                     account_update_by_address,
@@ -1414,6 +1404,41 @@ impl<'a> ExtractorChanges<'a> {
             account_balances: HashMap::new(),
         };
         Self { protocol_system, deltas, balances }
+    }
+}
+
+/// Threshold above which converting `vm_storage` snapshot accounts is run inside
+/// `block_in_place` on multi-threaded Tokio runtimes so large storage maps (e.g. Uniswap V4
+/// `PoolManager`) do not starve async worker threads.
+const LARGE_VM_STORAGE_SLOTS: usize = 10_000;
+
+fn convert_vm_storage_snapshots(
+    vm_storage: &HashMap<Bytes, tycho_common::models::contract::Account>,
+) -> Vec<(&Bytes, ResponseAccount)> {
+    if vm_storage.is_empty() {
+        return Vec::new();
+    }
+    let convert = || {
+        vm_storage
+            .iter()
+            .map(|(key, value)| (key, ResponseAccount::from_account_ref(value)))
+            .collect::<Vec<_>>()
+    };
+    let total_slots: usize = vm_storage
+        .values()
+        .map(|v| v.slots.len())
+        .sum();
+    if total_slots >= LARGE_VM_STORAGE_SLOTS &&
+        tokio::runtime::Handle::try_current()
+            .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+    {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "guarded on RuntimeFlavor::MultiThread so it never panics on a current-thread runtime or outside a runtime"
+        )]
+        tokio::task::block_in_place(convert)
+    } else {
+        convert()
     }
 }
 
