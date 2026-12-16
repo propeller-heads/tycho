@@ -88,10 +88,8 @@ const CLIENT_FEE_RECEIVER_PK: &str =
 /// - `native_address`: The address used to represent the native token
 /// - `client_fee_bps`: Fee in fee units to be paid to the client (0-100_000_000, where 100_000_000
 ///   = 100%)
-/// - `client_fee_receiver`: Address to receive the client fee
-/// - `max_client_contribution`: Maximum amount the client is willing to contribute from their vault
-///   to top up the output if it falls below the solution's `min_amount_out`. If the shortfall
-///   exceeds this value, the tx reverts.
+/// - `client_fee_receiver`: Address to receive the client fee. A non-zero receiver signs the
+///   authorization with nonce 0.
 ///
 /// # Returns
 /// A `Result<Transaction, EncodingError>` that either contains the full transaction data (to,
@@ -100,10 +98,6 @@ const CLIENT_FEE_RECEIVER_PK: &str =
 /// # Errors
 /// - Returns `EncodingError::FatalError` if the function signature is unsupported or required
 ///   fields (e.g., permit or signature) are missing.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "passes through every input of the router call, including the client fee terms"
-)]
 pub fn encode_tycho_router_call(
     chain_id: u64,
     encoded_solution: &EncodedSolution,
@@ -112,7 +106,6 @@ pub fn encode_tycho_router_call(
     signer: Option<PrivateKeySigner>,
     client_fee_bps: u32,
     client_fee_receiver: &Bytes,
-    max_client_contribution: &BigUint,
 ) -> Result<Transaction, EncodingError> {
     let given_amount = biguint_to_u256(solution.amount_in());
     let amount_out = biguint_to_u256(solution.expected_amount_out());
@@ -125,9 +118,11 @@ pub fn encode_tycho_router_call(
     let checked_token = if checked_token == native_addr { router_eth } else { checked_token };
     let receiver = bytes_to_address(solution.receiver())?;
     let n_tokens = U256::from(encoded_solution.n_tokens());
-    let max_client_contribution = biguint_to_u256(max_client_contribution);
-    let deadline = U256::MAX;
-    let (client_fee_receiver, client_signature) = if *client_fee_receiver == Bytes::zero(20) {
+    let no_client = *client_fee_receiver == Bytes::zero(20);
+    let nonce = U256::ZERO;
+    // Without a client the router requires a zero deadline.
+    let deadline = if no_client { U256::ZERO } else { U256::MAX };
+    let (client_fee_receiver, client_signature) = if no_client {
         (Address::ZERO, vec![])
     } else {
         let router_address = bytes_to_address(encoded_solution.interacting_with())?;
@@ -137,7 +132,7 @@ pub fn encode_tycho_router_call(
             router_address,
             client_fee_bps,
             client_fee_receiver,
-            max_client_contribution,
+            nonce,
             deadline,
             given_amount,
             given_token,
@@ -152,7 +147,7 @@ pub fn encode_tycho_router_call(
 
     // ABI tuple matching ClientFeeParams: (uint32, address, uint256, uint256, bytes)
     let client_fee_params =
-        (client_fee_bps, client_fee_receiver, max_client_contribution, deadline, client_signature);
+        (client_fee_bps, client_fee_receiver, nonce, deadline, client_signature);
     let (permit, signature) =
         if *solution.user_transfer_type() == UserTransferType::TransferFromPermit2 {
             let permit2 = Permit2::new()?;
@@ -276,7 +271,7 @@ fn sign_client_fee(
     router_address: Address,
     client_fee_bps: u32,
     client_fee_receiver: Address,
-    max_client_contribution: U256,
+    nonce: U256,
     deadline: U256,
     amount_in: U256,
     token_in: Address,
@@ -297,13 +292,12 @@ fn sign_client_fee(
     }
     // Must match CLIENT_FEE_TYPEHASH in TychoRouterV3.sol.
     let type_hash: B256 = keccak256(
-        b"ClientFee(uint32 clientFeeBps,address clientFeeReceiver,\
-uint256 maxClientContribution,uint256 deadline,\
-uint256 amountIn,address tokenIn,address tokenOut,\
+        b"ClientFee(uint32 clientFeeBps,address clientFeeReceiver,uint256 nonce,\
+uint256 deadline,uint256 amountIn,address tokenIn,address tokenOut,\
 uint256 expectedAmountOut,uint256 minAmountOut,address receiver,bytes swaps)",
     );
 
-    // EIP-712 domain separator for TychoRouterV3 ("TychoRouter", "1")
+    // EIP-712 domain separator for TychoRouterV3 ("TychoRouter", "2")
     let domain_type_hash: B256 = keccak256(
         b"EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)",
     );
@@ -311,7 +305,7 @@ uint256 expectedAmountOut,uint256 minAmountOut,address receiver,bytes swaps)",
         (
             domain_type_hash,
             keccak256(b"TychoRouter"),
-            keccak256(b"1"),
+            keccak256(b"2"),
             U256::from(chain_id),
             router_address,
         )
@@ -324,7 +318,7 @@ uint256 expectedAmountOut,uint256 minAmountOut,address receiver,bytes swaps)",
             type_hash,
             U256::from(client_fee_bps),
             client_fee_receiver,
-            max_client_contribution,
+            nonce,
             deadline,
             amount_in,
             token_in,
@@ -429,7 +423,6 @@ pub fn write_solution_calldata(
         signer,
         client_fee_units,
         &fee_receiver,
-        &BigUint::ZERO,
     )
     .unwrap()
     .data;

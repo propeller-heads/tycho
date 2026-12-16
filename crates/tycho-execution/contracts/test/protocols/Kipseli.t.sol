@@ -424,8 +424,8 @@ contract TychoRouterForKipseliTest is
         vm.stopPrank();
     }
 
-    /// @dev A client fee redirects the output through the router, where the fee stays as the
-    ///      receiver's vault credit.
+    /// @dev A client fee redirects the output through the router, which transfers the fee to
+    ///      its receiver.
     function testSingleSwapWithClientFee() public {
         bytes memory swapData =
             encodeSingleSwap(_kipseliExecutor, _wethUsdcSwapData());
@@ -433,7 +433,7 @@ contract TychoRouterForKipseliTest is
         uint256 expected = WETH_USDC_OUT;
         ClientFeeParams memory clientFee = makeClientFeeParams(
             clientFeeBps,
-            0,
+            0, // nonce
             WETH_IN,
             BASE_WETH,
             BASE_USDC,
@@ -453,11 +453,8 @@ contract TychoRouterForKipseliTest is
         vm.stopPrank();
         assertEq(amountOut, WETH_USDC_OUT - CLIENT_FEE);
         assertEq(IERC20(BASE_USDC).balanceOf(BOB), amountOut);
-        uint256 fee = tychoRouter.balanceOf(
-            clientFeeReceiver, uint256(uint160(BASE_USDC))
-        );
-        assertEq(fee, CLIENT_FEE);
-        assertEq(IERC20(BASE_USDC).balanceOf(tychoRouterAddr), fee);
+        assertEq(IERC20(BASE_USDC).balanceOf(clientFeeReceiver), CLIENT_FEE);
+        assertEq(IERC20(BASE_USDC).balanceOf(tychoRouterAddr), 0);
         assertEq(IERC20(BASE_WETH).balanceOf(tychoRouterAddr), 0);
     }
 

@@ -543,7 +543,8 @@ contract DodoAmmV2RouterTest is
     }
 
     /// @dev A client fee makes the router the pair's receiver: the router keeps 1% of the
-    ///      output, rounded down, as the client's vault credit and sends the rest to BOB.
+    ///      output, rounded down, transfers it to the client fee receiver and sends the rest
+    ///      to BOB.
     function testSingleSwapWithClientFee() public {
         uint256 amountIn = 1e15;
         uint256 expected = _quote(PAIR_FEE_5, ZBTC, amountIn, 5);
@@ -554,7 +555,7 @@ contract DodoAmmV2RouterTest is
         );
         ClientFeeParams memory clientFee = makeClientFeeParams(
             1_000_000, // 1%
-            0,
+            0, // nonce
             amountIn,
             ZBTC,
             POLYMARKET,
@@ -576,12 +577,9 @@ contract DodoAmmV2RouterTest is
         assertEq(amountOut, expected - clientFeeAmount);
         assertEq(IERC20(POLYMARKET).balanceOf(BOB), amountOut);
         assertEq(
-            tychoRouter.balanceOf(
-                clientFeeReceiver, uint256(uint160(POLYMARKET))
-            ),
-            clientFeeAmount
+            IERC20(POLYMARKET).balanceOf(clientFeeReceiver), clientFeeAmount
         );
-        assertEq(IERC20(POLYMARKET).balanceOf(tychoRouterAddr), clientFeeAmount);
+        assertEq(IERC20(POLYMARKET).balanceOf(tychoRouterAddr), 0);
         assertEq(IERC20(ZBTC).balanceOf(tychoRouterAddr), 0);
     }
 

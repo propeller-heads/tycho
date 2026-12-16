@@ -165,10 +165,6 @@ impl SingleSwapStrategyEncoder {
                 "singleSwap(uint256,address,address,uint256,uint256,address,\
 (uint32,address,uint256,uint256,bytes),bytes)"
             }
-            UserTransferType::UseVaultsFunds => {
-                "singleSwapUsingVault(uint256,address,address,uint256,uint256,address,\
-(uint32,address,uint256,uint256,bytes),bytes)"
-            }
         }
         .to_string();
         self.single_swap_validator
@@ -271,10 +267,6 @@ impl SequentialSwapStrategyEncoder {
                 "sequentialSwap(uint256,address,address,uint256,uint256,address,\
 (uint32,address,uint256,uint256,bytes),bytes)"
             }
-            UserTransferType::UseVaultsFunds => {
-                "sequentialSwapUsingVault(uint256,address,address,uint256,uint256,address,\
-(uint32,address,uint256,uint256,bytes),bytes)"
-            }
         }
         .to_string();
         self.sequential_swap_validator
@@ -371,10 +363,6 @@ impl SplitSwapStrategyEncoder {
             }
             UserTransferType::TransferFrom => {
                 "splitSwap(uint256,address,address,uint256,uint256,uint256,address,\
-(uint32,address,uint256,uint256,bytes),bytes)"
-            }
-            UserTransferType::UseVaultsFunds => {
-                "splitSwapUsingVault(uint256,address,address,uint256,uint256,uint256,address,\
 (uint32,address,uint256,uint256,bytes),bytes)"
             }
         }

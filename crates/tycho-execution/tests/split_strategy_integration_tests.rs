@@ -103,7 +103,6 @@ fn test_evm_split_swap_strategy_encoder() {
         Some(get_signer()),
         0,
         &Bytes::zero(20),
-        &BigUint::ZERO,
     )
     .unwrap()
     .data;
@@ -212,7 +211,6 @@ fn test_evm_split_input_cyclic_swap() {
         Some(get_signer()),
         0,
         &Bytes::zero(20),
-        &BigUint::ZERO,
     )
     .unwrap()
     .data;
@@ -366,7 +364,6 @@ fn test_evm_split_output_cyclic_swap() {
         Some(get_signer()),
         0,
         &Bytes::zero(20),
-        &BigUint::ZERO,
     )
     .unwrap()
     .data;
@@ -509,7 +506,6 @@ fn test_evm_split_swap_strategy_with_fees() {
         Some(get_signer()),
         1_000_000,
         &client_fee_receiver(),
-        &BigUint::ZERO,
     )
     .unwrap()
     .data;
@@ -602,7 +598,6 @@ fn test_evm_split_swap_native_and_wrapped_branches() {
         Some(get_signer()),
         0,
         &Bytes::zero(20),
-        &BigUint::ZERO,
     )
     .unwrap()
     .data;

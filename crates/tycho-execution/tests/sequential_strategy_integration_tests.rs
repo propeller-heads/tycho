@@ -77,7 +77,6 @@ fn test_evm_sequential_swap_strategy_encoder() {
         Some(get_signer()),
         0,
         &Bytes::zero(20),
-        &BigUint::ZERO,
     )
     .unwrap()
     .data;
@@ -142,7 +141,6 @@ fn test_sequential_swap_strategy_encoder_transfer_from_integration() {
         None,
         0,
         &Bytes::zero(20),
-        &BigUint::ZERO,
     )
     .unwrap()
     .data;
@@ -165,9 +163,8 @@ fn test_sequential_swap_strategy_encoder_transfer_from_integration() {
         "0000000000000000000000000000000000000000000000000000000000000000", // clientFeeBps = 0
         // clientFeeReceiver = 0
         "0000000000000000000000000000000000000000000000000000000000000000",
-        // maxClientContribution = 0
-        "0000000000000000000000000000000000000000000000000000000000000000",
-        "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", // deadline = U256::MAX
+        "0000000000000000000000000000000000000000000000000000000000000000", // nonce = 0
+        "0000000000000000000000000000000000000000000000000000000000000000", // deadline = 0
         // clientSignature offset in struct = 160
         "00000000000000000000000000000000000000000000000000000000000000a0",
         // clientSignature length = 0
@@ -271,7 +268,6 @@ fn test_evm_sequential_strategy_cyclic_swap() {
         Some(get_signer()),
         0,
         &Bytes::zero(20),
-        &BigUint::ZERO,
     )
     .unwrap()
     .data;
@@ -314,128 +310,6 @@ fn test_evm_sequential_strategy_cyclic_swap() {
     assert_eq!(hex_calldata[..392], expected_input);
     assert_eq!(hex_calldata[1608..], expected_swaps);
     write_calldata_to_file("test_sequential_strategy_cyclic_swap", hex_calldata.as_str());
-}
-
-#[test]
-fn test_evm_sequential_strategy_cyclic_swap_and_vault() {
-    // This test has start and end tokens that are the same
-    // The flow is:
-    // USDC -> WETH -> USDC  using two pools
-    // It uses vault's funds
-
-    let weth = weth();
-    let usdc = usdc();
-
-    // Create two Uniswap V3 pools for the cyclic swap
-    // USDC -> WETH (Pool 1)
-    let swap_usdc_weth = Swap::new(
-        ProtocolComponent {
-            id: "0x88e6A0c2dDD26FEEb64F039a2c41296FcB3f5640".to_string(), // USDC-WETH USV3 Pool 1
-            protocol_system: "uniswap_v3".to_string(),
-            static_attributes: {
-                let mut attrs = HashMap::new();
-                attrs
-                    .insert("fee".to_string(), Bytes::from(BigInt::from(500).to_signed_bytes_be()));
-                attrs
-            },
-            ..Default::default()
-        },
-        default_token(usdc.clone()),
-        default_token(weth.clone()),
-        BigUint::ZERO,
-    );
-
-    // WETH -> USDC (Pool 2)
-    let swap_weth_usdc = Swap::new(
-        ProtocolComponent {
-            id: "0x8ad599c3A0ff1De082011EFDDc58f1908eb6e6D8".to_string(), // USDC-WETH USV3 Pool 2
-            protocol_system: "uniswap_v3".to_string(),
-            static_attributes: {
-                let mut attrs = HashMap::new();
-                attrs.insert(
-                    "fee".to_string(),
-                    Bytes::from(BigInt::from(3000).to_signed_bytes_be()),
-                );
-                attrs
-            },
-            ..Default::default()
-        },
-        default_token(weth),
-        default_token(usdc.clone()),
-        BigUint::ZERO,
-    );
-
-    let encoder = get_tycho_router_encoder(Chain::Ethereum);
-
-    let solution = Solution::new(
-        Bytes::from_str("0xcd09f75E2BF2A4d11F3AB23f1389FcC1621c0cc2").unwrap(),
-        Bytes::from_str("0xcd09f75E2BF2A4d11F3AB23f1389FcC1621c0cc2").unwrap(),
-        usdc.clone(),
-        usdc,
-        BigUint::from_str("100000000").unwrap(), // 100 USDC (6 decimals)
-        BigUint::from_str("99389294").unwrap(),
-        BigUint::from_str("97401508").unwrap(),
-        vec![swap_usdc_weth, swap_weth_usdc],
-    )
-    .with_user_transfer_type(UserTransferType::UseVaultsFunds);
-
-    let encoded_solution = encoder
-        .encode_solutions(vec![solution.clone()])
-        .unwrap()[0]
-        .clone();
-
-    let calldata = encode_tycho_router_call(
-        eth_chain().id(),
-        &encoded_solution,
-        &solution,
-        &eth(),
-        Some(get_signer()),
-        0,
-        &Bytes::zero(20),
-        &BigUint::ZERO,
-    )
-    .unwrap()
-    .data;
-    let hex_calldata = alloy::hex::encode(&calldata);
-    let expected_input = [
-        "ae890e77", // selector (sequentialSwapUsingVault)
-        "0000000000000000000000000000000000000000000000000000000005f5e100", // amount in
-        "000000000000000000000000a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", // token in
-        "000000000000000000000000a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", // token out
-        "0000000000000000000000000000000000000000000000000000000005ec8f6e", // expectedAmountOut
-        "0000000000000000000000000000000000000000000000000000000005ce3aa4", // minAmountOut (2% below expected)
-        "000000000000000000000000cd09f75e2bf2a4d11f3ab23f1389fcc1621c0cc2", // receiver
-        "0000000000000000000000000000000000000000000000000000000000000100", // clientFeeParams offset = 256
-        "00000000000000000000000000000000000000000000000000000000000001c0", // swapData offset = 448
-        // clientFeeParams tail (6 words):
-        "0000000000000000000000000000000000000000000000000000000000000000", // clientFeeBps = 0
-        "0000000000000000000000000000000000000000000000000000000000000000", // clientFeeReceiver = 0
-        "0000000000000000000000000000000000000000000000000000000000000000", // maxClientContribution = 0
-        "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", // deadline = U256::MAX
-        "00000000000000000000000000000000000000000000000000000000000000a0", // clientSignature offset in struct = 160
-        "0000000000000000000000000000000000000000000000000000000000000000", // clientSignature length = 0
-        // swapData:
-        "00000000000000000000000000000000000000000000000000000000000000ac", // length = 172 bytes
-        "0054",                                     // ple encoded swaps (84 bytes)
-        "9833c03d2597210f51048310d9720c49cd7ab7dd", // executor address
-        "a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", // token in
-        "c02aaa39b223fe8d0a0e5c4f27ead9083c756cc2", // token out
-        "0001f4",                                   // pool fee
-        "88e6a0c2ddd26feeb64f039a2c41296fcb3f5640", // component id
-        "01",                                       // zero2one
-        "0054",                                     // ple encoded swaps (84 bytes)
-        "9833c03d2597210f51048310d9720c49cd7ab7dd", // executor address
-        "c02aaa39b223fe8d0a0e5c4f27ead9083c756cc2", // token in
-        "a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", // token out
-        "000bb8",                                   // pool fee
-        "8ad599c3a0ff1de082011efddc58f1908eb6e6d8", // component id
-        "00",                                       // zero2one
-        "0000000000000000000000000000000000000000", // padding (12 bytes)
-    ]
-    .join("");
-
-    assert_eq!(hex_calldata, expected_input);
-    write_calldata_to_file("test_sequential_strategy_cyclic_swap_and_vault", hex_calldata.as_str());
 }
 
 #[test]
@@ -496,7 +370,6 @@ fn test_evm_sequential_swap_strategy_encoder_with_fees() {
         Some(get_signer()),
         1_000_000,
         &client_fee_receiver(),
-        &BigUint::ZERO,
     )
     .unwrap()
     .data;
