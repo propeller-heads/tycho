@@ -1,7 +1,7 @@
 specVersion: v0.1.0
 package:
   name: "arbitrum_uniswap_v4_no_hooks"
-  version: v0.4.1
+  version: v0.5.0
   url: "https://github.com/propeller-heads/tycho-protocol-sdk/tree/main/substreams/ethereum-uniswap-v4/no-hooks"
 
 protobuf:
@@ -44,6 +44,7 @@ modules:
     kind: map
     initialBlock: 297842872
     inputs:
+      - params: string
       - source: sf.ethereum.type.v2.Block
       - store: store_pools
     output:
@@ -136,3 +137,4 @@ modules:
 
 params:
   map_pools_created: "360E68faCcca8cA495c1B759Fd9EEe466db9FB32"
+  map_events: "360E68faCcca8cA495c1B759Fd9EEe466db9FB32"

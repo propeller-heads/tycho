@@ -1,7 +1,7 @@
 specVersion: v0.1.0
 package:
   name: "bsc_uniswap_v4_no_hooks"
-  version: v0.4.1
+  version: v0.5.0
   url: "https://github.com/propeller-heads/tycho-protocol-sdk/tree/main/substreams/ethereum-uniswap-v4/no-hooks"
 
 protobuf:
@@ -44,6 +44,7 @@ modules:
     kind: map
     initialBlock: 45970610
     inputs:
+      - params: string
       - source: sf.ethereum.type.v2.Block
       - store: store_pools
     output:
@@ -136,3 +137,4 @@ modules:
 
 params:
   map_pools_created: "28e2ea090877bf75740558f6bfb36a5ffee9e9df"
+  map_events: "28e2ea090877bf75740558f6bfb36a5ffee9e9df"
