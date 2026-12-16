@@ -128,3 +128,77 @@ impl SimCall {
         revert_reason(data, message)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn transfer_log(token: Address, from: Address, to: Address, value: u64) -> Log {
+        let topic = keccak256("Transfer(address,address,uint256)");
+        Log {
+            inner: alloy::primitives::Log {
+                address: token,
+                data: alloy::primitives::LogData::new_unchecked(
+                    vec![topic, from.into_word(), to.into_word()],
+                    U256::from(value)
+                        .to_be_bytes::<32>()
+                        .to_vec()
+                        .into(),
+                ),
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn sum_of_transfers_sums_the_events_to_the_receiver() {
+        let (token, from, to) =
+            (Address::repeat_byte(1), Address::repeat_byte(2), Address::repeat_byte(3));
+        let elsewhere = Address::repeat_byte(4);
+        let logs = [
+            transfer_log(token, from, to, 70),
+            transfer_log(token, from, elsewhere, 5),
+            transfer_log(token, from, to, 20),
+            transfer_log(elsewhere, from, to, 1000),
+        ];
+        assert_eq!(sum_of_transfers(token, from, to, &logs), Some(U256::from(90)));
+    }
+
+    #[test]
+    fn sum_of_transfers_tells_no_event_apart_from_nothing_received() {
+        let (token, from, to) =
+            (Address::repeat_byte(1), Address::repeat_byte(2), Address::repeat_byte(3));
+        assert_eq!(sum_of_transfers(token, from, to, &[]), None);
+        let elsewhere = [transfer_log(token, from, Address::repeat_byte(4), 5)];
+        assert_eq!(sum_of_transfers(token, from, to, &elsewhere), Some(U256::ZERO));
+    }
+
+    #[test]
+    fn mapping_entries_follow_the_solidity_layout() {
+        // `balanceOf[0x...01]` in a mapping at slot 0, as `cast index address 0x...01 0`.
+        assert_eq!(
+            mapping_entry(Address::with_last_byte(1), B256::ZERO),
+            alloy::primitives::b256!(
+                "ada5013122d395ba3c54772283fb069b10426056ef8ca54750cb9bb552a59e7d"
+            )
+        );
+    }
+
+    #[test]
+    fn reads_revert_data_from_the_error_field() {
+        let data = Revert { reason: "Trading not open".to_string() }.abi_encode();
+        let result = SimCall {
+            error: Some(SimCallError {
+                message: "execution reverted: Trading not open".to_string(),
+                data: Some(Bytes::from(data)),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(result.revert_reason(), "Trading not open");
+        let out_of_gas = SimCall {
+            error: Some(SimCallError { message: "out of gas".to_string(), data: None }),
+            ..Default::default()
+        };
+        assert_eq!(out_of_gas.revert_reason(), "out of gas");
+    }
+}

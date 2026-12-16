@@ -40,3 +40,15 @@ impl AnalysisError {
         Self::Step { step: step.into(), source: Box::new(self) }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_text_names_the_step_and_the_call_that_failed() {
+        let error = AnalysisError::rpc("CallTracer", RPCError::UnknownError("gone".to_string()))
+            .in_step("scenario base");
+        assert_eq!(error.to_string(), "scenario base: CallTracer: Unknown error: gone");
+    }
+}
