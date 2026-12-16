@@ -6,6 +6,7 @@ mod error;
 mod evm;
 mod legs;
 mod market;
+mod owner_calls;
 mod pool_funding;
 mod runner;
 mod scenario;
