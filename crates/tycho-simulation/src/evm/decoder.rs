@@ -688,6 +688,13 @@ where
                     .get_states()
                     .clone()
                 {
+                    if state_guard
+                        .failed_components
+                        .contains(&id) ||
+                        msg_failed_components.contains(&id)
+                    {
+                        continue;
+                    }
                     // Skip any unsupported pools
                     if !self.admits(protocol.as_str(), &snapshot) {
                         continue;
@@ -845,9 +852,11 @@ where
             if !components_to_store.is_empty() {
                 let mut state_guard = self.state.write().await;
                 for (id, component) in components_to_store {
-                    state_guard
-                        .components
-                        .insert(id, component);
+                    if !msg_failed_components.contains(&id) {
+                        state_guard
+                            .components
+                            .insert(id, component);
+                    }
                 }
             }
 
@@ -1135,8 +1144,15 @@ where
         // states, components, and contracts_map so later blocks never re-run them.
         if !msg_failed_components.is_empty() {
             for id in &msg_failed_components {
-                state_guard.states.remove(id);
-                state_guard.components.remove(id);
+                let was_stored = state_guard.states.remove(id).is_some();
+                let stored_component = state_guard.components.remove(id);
+                if was_stored {
+                    if let Some(component) = stored_component {
+                        removed_pairs
+                            .entry(id.clone())
+                            .or_insert(component);
+                    }
+                }
             }
             state_guard
                 .contracts_map
@@ -1397,12 +1413,6 @@ where
         state_guard: &RwLockReadGuard<'_, DecoderState>,
         all_balances: &Balances,
     ) -> Result<(), StreamDecodeError> {
-        if state_guard
-            .failed_components
-            .contains(id)
-        {
-            return Ok(());
-        }
         match updated_states.entry(id.clone()) {
             Entry::Occupied(mut entry) => {
                 // If state exists in updated_states, apply the delta to it
@@ -2179,7 +2189,12 @@ mod tests {
         let mut decoder = setup_decoder(true).await;
         decoder.skip_state_decode_failures = true;
 
-        let msg = load_test_msg("uniswap_v2_snapshot_broken_state");
+        let mut msg = load_test_msg("uniswap_v2_snapshot_broken_state");
+        msg.state_msgs
+            .get_mut("uniswap_v2")
+            .expect("uniswap_v2 message present")
+            .removed_components
+            .clear();
         let update = decoder
             .decode(&msg)
             .await
@@ -2190,6 +2205,7 @@ mod tests {
         let state = decoder.state.read().await;
         assert!(!state.failed_components.is_empty());
         for id in &state.failed_components {
+            assert!(!update.removed_pairs.contains_key(id));
             assert!(!state.states.contains_key(id));
             assert!(!state.components.contains_key(id));
             assert!(state
@@ -2197,6 +2213,85 @@ mod tests {
                 .values()
                 .all(|pools| !pools.contains(id)));
         }
+    }
+
+    #[tokio::test]
+    async fn test_resync_snapshot_failure_emits_removal_and_skips_recovery_snapshot() {
+        let mut decoder = setup_decoder(true).await;
+        decoder.skip_state_decode_failures = true;
+
+        let mut valid_snapshot = load_test_msg("uniswap_v2_snapshot");
+        valid_snapshot
+            .state_msgs
+            .get_mut("uniswap_v2")
+            .expect("uniswap_v2 message present")
+            .removed_components
+            .clear();
+        let first = decoder
+            .decode(&valid_snapshot)
+            .await
+            .expect("initial snapshot should decode");
+        assert_eq!(first.states.len(), 1);
+        let pool_id = first
+            .states
+            .keys()
+            .next()
+            .expect("initial snapshot has one pool")
+            .clone();
+
+        // Resync snapshot for the already-published pool fails state decoding.
+        let mut broken_resync = valid_snapshot.clone();
+        broken_resync
+            .state_msgs
+            .get_mut("uniswap_v2")
+            .expect("uniswap_v2 message present")
+            .snapshots
+            .states
+            .get_mut(&pool_id)
+            .expect("pool snapshot present")
+            .state
+            .attributes
+            .remove("reserve0");
+
+        let resync_update = decoder
+            .decode(&broken_resync)
+            .await
+            .expect("broken resync snapshot should be skipped");
+        assert!(resync_update.states.is_empty());
+        assert!(resync_update.new_pairs.is_empty());
+        assert!(resync_update
+            .removed_pairs
+            .contains_key(&pool_id));
+
+        {
+            let state = decoder.state.read().await;
+            assert!(state
+                .failed_components
+                .contains(&pool_id));
+            assert!(!state.states.contains_key(&pool_id));
+            assert!(!state.components.contains_key(&pool_id));
+            assert!(state
+                .contracts_map
+                .values()
+                .all(|pools| !pools.contains(&pool_id)));
+        }
+
+        // Subsequent recovery snapshot for the failed pool must be skipped completely.
+        let recovery_update = decoder
+            .decode(&valid_snapshot)
+            .await
+            .expect("recovery snapshot should skip failed pool");
+        assert!(recovery_update.states.is_empty());
+        assert!(recovery_update.new_pairs.is_empty());
+        assert!(recovery_update.removed_pairs.is_empty());
+
+        let state = decoder.state.read().await;
+        assert!(!state.states.contains_key(&pool_id));
+        assert!(!state.components.contains_key(&pool_id));
+        assert!(state
+            .contracts_map
+            .values()
+            .all(|pools| !pools.contains(&pool_id)));
     }
 
     /// The pending block's account deltas must reach the clone of every pool linked to a written
