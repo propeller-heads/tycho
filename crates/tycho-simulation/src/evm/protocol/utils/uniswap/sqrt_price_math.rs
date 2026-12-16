@@ -10,7 +10,10 @@ use crate::{
         u256_num::u256_to_f64,
         utils::{
             solidity_math::{mul_div, mul_div_q96_rounding_up, mul_div_rounding_up},
-            uniswap::FEE_PIPS_DENOMINATOR,
+            uniswap::{
+                tick_math::{MAX_SQRT_RATIO, MIN_SQRT_RATIO},
+                FEE_PIPS_DENOMINATOR,
+            },
         },
     },
     utils::decimals_exponent,
@@ -265,10 +268,13 @@ fn fee_adjusted_token_prices(
 /// `sqrt_price_x96` format with fee adjustment, returning `Ok(None)` if the target price is
 /// already on the unreachable side of `current_sqrt_price` without computing a 512-bit square root.
 ///
+/// A target of zero gives the extreme price limit in the swap's direction, and a target with a
+/// zero denominator is unreachable.
+///
 /// # Errors
 ///
-/// `FatalError` when `fee_tier` is above 1_000_000 pips, or when the fee-adjusted token 0 price is
-/// zero.
+/// `FatalError` when `fee_tier` is above 1_000_000 pips, or is 1_000_000 pips on a zero-for-one
+/// swap.
 pub fn get_reachable_sqrt_price_limit_u256(
     zero_for_one: bool,
     current_sqrt_price: U256,
@@ -276,6 +282,14 @@ pub fn get_reachable_sqrt_price_limit_u256(
     target_den: U256,
     fee_tier: U256,
 ) -> Result<Option<U256>, SimulationError> {
+    if target_den.is_zero() {
+        return Ok(None);
+    }
+    if target_num.is_zero() {
+        let extreme_price_limit =
+            if zero_for_one { MIN_SQRT_RATIO + U256::ONE } else { MAX_SQRT_RATIO - U256::ONE };
+        return Ok(Some(extreme_price_limit));
+    }
     let (price_0, price_1) =
         fee_adjusted_token_prices(zero_for_one, target_num, target_den, fee_tier)?;
 
