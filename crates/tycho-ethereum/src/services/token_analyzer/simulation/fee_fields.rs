@@ -466,3 +466,320 @@ fn fee_change(base: &Outcome, outcome: &Outcome) -> Option<String> {
         leg(fees.sell)
     ))
 }
+
+#[cfg(test)]
+mod tests {
+    use alloy::{
+        primitives::{keccak256, Address, LogData},
+        rpc::types::Log,
+    };
+
+    use super::*;
+    use crate::{
+        rpc::EthereumRpcClient,
+        services::token_analyzer::simulation::{
+            callers::tests::callers,
+            code::FunctionSummary,
+            legs::Route,
+            market,
+            scenario::tests::{legs, outcome},
+        },
+    };
+
+    const TOKEN: Address = Address::repeat_byte(7);
+    const POOL: Address = Address::repeat_byte(8);
+    const OWNER: Address = Address::repeat_byte(9);
+
+    fn market() -> Market {
+        Market { token: TOKEN, pool: POOL, ..market::tests::market() }
+    }
+
+    fn selector(signature: &str) -> Bytes {
+        Bytes::copy_from_slice(&keccak256(signature)[..4])
+    }
+
+    fn function(signature: &str) -> FunctionSummary {
+        FunctionSummary {
+            selector: selector(signature),
+            arguments: None,
+            state_mutability: Some("nonpayable".to_string()),
+        }
+    }
+
+    fn field(slot: u8, offset: u8, abi_type: &str, writers: &[&str]) -> StorageField {
+        StorageField {
+            slot: B256::with_last_byte(slot),
+            offset,
+            r#type: abi_type.to_string(),
+            reads: vec![selector("transfer(address,uint256)")],
+            writes: writers
+                .iter()
+                .map(|w| selector(w))
+                .collect(),
+        }
+    }
+
+    /// A token with a packed fee next to a flag, an exemption mapping, a balance mapping, and
+    /// a field nothing writes.
+    fn token() -> CodeSummary {
+        CodeSummary {
+            functions: ["setFee(uint16)", "setExempt(address,bool)", "transfer(address,uint256)"]
+                .into_iter()
+                .map(function)
+                .collect(),
+            storage: vec![
+                field(1, 0, "bool", &["setFee(uint16)"]),
+                field(1, 1, "uint16", &["setFee(uint16)"]),
+                field(2, 0, "mapping(address => bool)", &["setExempt(address,bool)"]),
+                field(3, 0, "mapping(address => uint256)", &["transfer(address,uint256)"]),
+                field(4, 0, "uint256", &[]),
+            ],
+        }
+    }
+
+    fn read_only(market: &Market) -> BTreeMap<B256, B256> {
+        BTreeMap::from([
+            (B256::with_last_byte(1), B256::with_last_byte(1)),
+            (mapping_entry(market.pool, B256::with_last_byte(2)), B256::ZERO),
+            (mapping_entry(market.pool, B256::with_last_byte(3)), B256::ZERO),
+            (B256::with_last_byte(4), B256::ZERO),
+        ])
+    }
+
+    #[test]
+    fn finds_privileged_fields_the_transfer_reads() {
+        let market = market();
+        let code = token();
+        let fields =
+            transfer_fields(&code, &market, &callers(&code, Some(OWNER)), &read_only(&market));
+        let labels: Vec<&str> = fields
+            .iter()
+            .map(|f| f.label.as_str())
+            .collect();
+        assert_eq!(labels.len(), 3, "{labels:?}");
+        assert!(labels[0].starts_with("bool at slot"));
+        assert!(labels[1].starts_with("uint16 at slot"));
+        assert!(labels[2].starts_with("mapping(address => bool)[pool]"));
+        assert_eq!(fields[2].slot, mapping_entry(market.pool, B256::with_last_byte(2)));
+    }
+
+    #[test]
+    fn a_field_nobody_can_call_a_writer_of_is_left_out() {
+        let market = market();
+        let code = token();
+        let fields = transfer_fields(&code, &market, &callers(&code, None), &read_only(&market));
+        assert!(fields.is_empty());
+    }
+
+    #[test]
+    fn address_fields_are_left_out() {
+        let market = market();
+        let code = CodeSummary {
+            functions: vec![function("setRouter(address)")],
+            storage: vec![
+                field(6, 0, "address", &["setRouter(address)"]),
+                field(7, 0, "mapping(address => address)", &["setRouter(address)"]),
+            ],
+        };
+        let read_only = BTreeMap::from([
+            (B256::with_last_byte(6), Address::repeat_byte(4).into_word()),
+            (mapping_entry(market.pool, B256::with_last_byte(7)), B256::ZERO),
+        ]);
+        let fields = transfer_fields(&code, &market, &callers(&code, Some(OWNER)), &read_only);
+        assert!(fields.is_empty());
+    }
+
+    #[test]
+    fn writes_packed_fields_without_touching_their_neighbours() {
+        let market = market();
+        let code = token();
+        let read_only = read_only(&market);
+        let fields = transfer_fields(&code, &market, &callers(&code, Some(OWNER)), &read_only);
+        let probes = field_probes(&fields, &read_only, TransferField::fee_starting_value);
+        let names: Vec<&str> = probes
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect();
+        // The flag is true, so only false is tried; the fee gets the number; the exemption is
+        // false, so only true.
+        assert_eq!(probes.len(), 3, "{names:?}");
+        assert!(names[0].ends_with("=0"));
+
+        let flag = probes[0].slots(&read_only);
+        assert_eq!(flag[&B256::with_last_byte(1)], B256::ZERO);
+        let fee = probes[1].slots(&read_only);
+        let mut packed = B256::with_last_byte(1);
+        packed[29..31].copy_from_slice(&50u16.to_be_bytes());
+        assert_eq!(fee[&B256::with_last_byte(1)], packed);
+        let exemption = probes
+            .last()
+            .expect("exemption")
+            .slots(&read_only);
+        assert_eq!(exemption[&fields[2].slot], B256::with_last_byte(1));
+    }
+
+    #[test]
+    fn skips_the_number_that_the_field_holds() {
+        let field = TransferField {
+            slot: B256::ZERO,
+            offset: 0,
+            field_type: FieldType::Uint { bits: 8 },
+            label: String::new(),
+            writers: vec![],
+        };
+        assert_eq!(field.fee_starting_value(U256::ZERO), Some(U256::from(50)));
+        assert_eq!(field.fee_starting_value(U256::from(50)), None);
+        assert_eq!(field.fee_lowering_value(U256::from(50)), Some(U256::ZERO));
+        assert_eq!(field.fee_lowering_value(U256::ZERO), None);
+    }
+
+    #[test]
+    fn only_number_fields_are_set_to_zero_to_lower_a_fee() {
+        let market = market();
+        let code = token();
+        let mut read_only = read_only(&market);
+        // The flag is true and the fee next to it is 5.
+        let mut packed = B256::with_last_byte(1);
+        packed[30] = 5;
+        read_only.insert(B256::with_last_byte(1), packed);
+        let fields = transfer_fields(&code, &market, &callers(&code, Some(OWNER)), &read_only);
+        let probes = field_probes(&fields, &read_only, TransferField::fee_lowering_value);
+        assert_eq!(probes.len(), 1);
+        assert_eq!(probes[0].slots(&read_only)[&B256::with_last_byte(1)], B256::with_last_byte(1));
+    }
+
+    #[test]
+    fn a_fee_is_lowered_only_when_every_leg_still_passes() {
+        let base = outcome(Some(legs(true, true, 400)));
+        let lower = outcome(Some(legs(true, true, 490)));
+        assert!(lowers_fee(&base, &lower));
+        assert!(!lowers_fee(&base, &base));
+        assert!(!lowers_fee(&base, &outcome(Some(legs(true, false, 0)))));
+    }
+
+    #[test]
+    fn a_lower_fee_on_one_leg_counts_while_another_leg_charges_as_before() {
+        // The transfer keeps its 100 bp; the sell goes from 100 bp to none.
+        let mut base = outcome(Some(legs(true, true, 495)));
+        base.sell_arrived = U256::from(495);
+        let without_sell_fee = outcome(Some(legs(true, true, 500)));
+        assert_eq!(highest_fee(&base), highest_fee(&without_sell_fee));
+        assert!(lowers_fee(&base, &without_sell_fee));
+    }
+
+    /// Legs that deliver exactly what was sent.
+    fn exact() -> Outcome {
+        let mut exact = outcome(Some(legs(true, true, 500)));
+        exact.sent = U256::from(1000);
+        let legs = exact.legs.as_mut().expect("legs");
+        legs.transferReceived = legs.transferSent;
+        exact
+    }
+
+    /// A simulator whose node refuses every simulation, with `simulations` of them expected.
+    async fn refusing_node(simulations: usize) -> (mockito::ServerGuard, mockito::Mock, Simulator) {
+        let mut server = mockito::Server::new_async().await;
+        let refused = server
+            .mock("POST", "/")
+            .match_body(mockito::Matcher::Regex("eth_simulateV1".to_string()))
+            .with_status(400)
+            .expect(simulations)
+            .create_async()
+            .await;
+        let rpc = EthereumRpcClient::new(&server.url()).expect("client");
+        let simulator = Simulator::new(&rpc, market(), Route::Direct, Default::default());
+        (server, refused, simulator)
+    }
+
+    fn traces() -> TracedLegs {
+        let mut read_only = read_only(&market());
+        let mut packed = B256::with_last_byte(1);
+        packed[30] = 5;
+        read_only.insert(B256::with_last_byte(1), packed);
+        TracedLegs { read_only_slots: read_only, ..Default::default() }
+    }
+
+    #[tokio::test]
+    async fn a_fee_start_that_could_not_be_simulated_fails_the_analysis() {
+        let (_server, refused, simulator) = refusing_node(3).await;
+        let code = token();
+        let callers = callers(&code, Some(OWNER));
+        let result = find_fee_starts(&simulator, &code, &callers, &traces(), &exact()).await;
+        let error = result
+            .expect_err("the node refused")
+            .to_string();
+        assert!(error.starts_with("field:bool at slot"), "{error}");
+        refused.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn a_charged_fee_field_that_could_not_be_simulated_is_left_out() {
+        let (_server, refused, simulator) = refusing_node(1).await;
+        let code = token();
+        let callers = callers(&code, Some(OWNER));
+        let taxed = outcome(Some(legs(true, true, 400)));
+        let fields = find_charged_fee_fields(&simulator, &code, &callers, &traces(), &taxed).await;
+        assert!(fields.is_empty());
+        refused.assert_async().await;
+    }
+
+    fn log(address: Address, topic: B256) -> Log {
+        Log {
+            inner: alloy::primitives::Log {
+                address,
+                data: LogData::new_unchecked(vec![topic], Default::default()),
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_fee_starts_a_fee_and_failed_legs_or_new_events_do_not() {
+        let transfer = keccak256("Transfer(address,address,uint256)");
+        let mut base = outcome(Some(legs(true, true, 500)));
+        base.legs
+            .as_mut()
+            .expect("legs")
+            .transferReceived = U256::from(500);
+        base.sent = U256::from(1000);
+        base.leg_logs = vec![log(TOKEN, transfer)];
+
+        assert_eq!(fee_change(&base, &base), None);
+
+        let taxed = outcome(Some(legs(true, true, 450)));
+        assert!(fee_change(&base, &taxed).is_some_and(|c| c.contains("sell 1000 bp")));
+
+        let mut called = base.clone();
+        called
+            .leg_logs
+            .push(log(Address::repeat_byte(7), B256::ZERO));
+        assert_eq!(fee_change(&base, &called), None);
+
+        let mut blocked = base.clone();
+        blocked
+            .legs
+            .as_mut()
+            .expect("legs")
+            .sellOk = false;
+        assert_eq!(fee_change(&base, &blocked), None);
+
+        let mut taxed_then_blocked = taxed;
+        taxed_then_blocked
+            .legs
+            .as_mut()
+            .expect("legs")
+            .sellOk = false;
+        assert!(fee_change(&base, &taxed_then_blocked).is_some_and(|c| c.contains("buy 99 bp")));
+    }
+
+    #[test]
+    fn reads_address_mapping_value_types() {
+        assert_eq!(address_mapping_value("mapping(address => bool)"), Some(FieldType::Bool));
+        assert_eq!(
+            address_mapping_value("mapping(address => uint256)"),
+            Some(FieldType::Uint { bits: 256 })
+        );
+        assert_eq!(address_mapping_value("mapping(uint256 => bool)"), None);
+        assert_eq!(address_mapping_value("mapping(address => mapping(address => uint256))"), None);
+    }
+}
