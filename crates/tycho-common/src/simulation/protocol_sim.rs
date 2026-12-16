@@ -443,6 +443,7 @@ pub trait ProtocolSim: fmt::Debug + Send + Sync + 'static {
             },
         );
         match self.query_pool_swap(&params) {
+            Ok(swap) if *swap.amount_out() == BigUint::ZERO => Ok(None),
             Ok(swap) => {
                 let to_limbs = |v: &BigUint| -> [u64; 4] {
                     let bytes = v.to_bytes_le();
