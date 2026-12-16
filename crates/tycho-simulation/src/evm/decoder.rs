@@ -485,9 +485,6 @@ where
                 }
             }
 
-            let vm_storage = protocol_msg.snapshots.get_vm_storage();
-            let converted_accounts = convert_vm_storage_snapshots(vm_storage);
-
             // Remove untracked components
             {
                 let mut state_guard = self.state.write().await;
@@ -533,10 +530,15 @@ where
                     state_guard.states.remove(&id);
                     removed_pairs.insert(id, component);
                 }
+                drop(state_guard);
 
                 // UPDATE VM STORAGE
+                let vm_storage = protocol_msg.snapshots.get_vm_storage();
                 info!("Processing {} contracts from snapshots", vm_storage.len());
 
+                let converted_accounts = convert_vm_storage_snapshots(vm_storage);
+
+                let mut state_guard = self.state.write().await;
                 let mut proxy_token_accounts: HashMap<Address, AccountUpdate> = HashMap::new();
                 let mut storage_by_address: HashMap<Address, ResponseAccount> = HashMap::new();
                 for (key, account) in converted_accounts {
