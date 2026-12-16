@@ -3996,6 +3996,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "evmole"
+version = "0.9.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d6193260884881a920613c477a0b457af872b228b939ec26c60f7e66a5e0c508"
+dependencies = [
+ "alloy-dyn-abi",
+ "alloy-primitives 1.6.1",
+ "indexmap 2.14.2",
+ "minicbor",
+]
+
+[[package]]
 name = "fallible-iterator"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5767,6 +5779,12 @@ dependencies = [
  "tagptr",
  "triomphe",
 ]
+
+[[package]]
+name = "minicbor"
+version = "2.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e7244eafd1e09e7c4e33043881997aa6ab6dffff3ed2cee3395a278980481d6e"
 
 [[package]]
 name = "minimal-lexical"
@@ -9967,6 +9985,7 @@ dependencies = [
  "async-trait",
  "backoff",
  "chrono",
+ "evmole",
  "futures 0.3.31",
  "mockito",
  "num-bigint",

@@ -1,5 +1,6 @@
 //! Simulates buying, forwarding and selling a token against the pool it was found in.
 
+mod code;
 mod error;
 mod evm;
 mod legs;
