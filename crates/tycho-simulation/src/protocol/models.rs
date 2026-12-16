@@ -259,6 +259,11 @@ pub struct Update {
     /// `ProtocolSim::apply_block`, which a quote from them targets. It need not be the block after
     /// `block_number`. `None` when the states are priced for no block, and when absent from a
     /// serialized update.
+    ///
+    /// A block not yet mined has a projected timestamp, which follows the chain's block timing:
+    /// at most a second off for a block on schedule, early by its delay for a block that comes
+    /// late (a missed slot, a halt), and late by up to the slower block time, rounded up to whole
+    /// seconds, for the first block after a chain with variable timing speeds up.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_block: Option<BlockContext>,
 }

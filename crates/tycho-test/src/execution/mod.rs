@@ -97,12 +97,12 @@ pub async fn simulate_swap_transaction_before_block(
     .await
 }
 
-/// [`simulate_swap_transaction`], but in the context of the block after `block`, at `timestamp`.
-/// A swap quoted on `block`'s state executes there at the earliest, and the tycho-simulation
-/// decoder prices states that implement `ProtocolSim::apply_block` for that block
-/// (`Update::execution_block`), so passing its timestamp compares their time-dependent quotes
-/// against the execution they predict. A pending block, whose hash is zero, simulates on the
-/// pending state as [`simulate_swap_transaction`] does.
+/// [`simulate_swap_transaction`], but in the context of the block after `block`, at `timestamp`:
+/// that block's Unix timestamp, in seconds. A swap quoted on `block`'s state executes there at the
+/// earliest, and the tycho-simulation decoder prices states that implement
+/// `ProtocolSim::apply_block` for that block (`Update::execution_block`), so passing its timestamp
+/// compares their time-dependent quotes against the execution they predict. A pending block, whose
+/// hash is zero, simulates on the pending state as [`simulate_swap_transaction`] does.
 pub async fn simulate_swap_transaction_next_block(
     rpc_tools: &RPCTools,
     execution_info: HashMap<String, TychoExecutionInput>,

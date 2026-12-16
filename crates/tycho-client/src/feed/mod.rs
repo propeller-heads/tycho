@@ -1359,28 +1359,16 @@ mod tests {
     use super::*;
     use crate::feed::synchronizer::{SyncResult, SynchronizerTaskHandle, SYNC_CHANNEL_CAPACITY};
 
-    fn message_at(number: u64) -> StateSyncMessage<BlockHeader> {
-        StateSyncMessage {
-            header: BlockHeader { number, ..Default::default() },
-            snapshots: Default::default(),
-            deltas: None,
-            removed_components: Default::default(),
-        }
-    }
-
     /// The new tip of a round in which `lagging` is Delayed and sent its block 1, and
     /// `ready` is in `state`, having sent its block 2 if `sent`.
     fn new_tip_number(state: SynchronizerState, sent: bool) -> Option<u64> {
-        let mut state_msgs = HashMap::from([("lagging".to_owned(), message_at(1))]);
+        let mut state_msgs = HashMap::from([("lagging".to_owned(), header_message(1))]);
         if sent {
-            state_msgs.insert("ready".to_owned(), message_at(2));
+            state_msgs.insert("ready".to_owned(), header_message(2));
         }
         let sync_states = HashMap::from([
             ("ready".to_owned(), state),
-            (
-                "lagging".to_owned(),
-                SynchronizerState::Delayed(BlockHeader { number: 1, ..Default::default() }),
-            ),
+            ("lagging".to_owned(), SynchronizerState::Delayed(header_message(1).header)),
         ]);
         FeedMessage::new(state_msgs, sync_states)
             .new_tip()
@@ -1388,9 +1376,9 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::ready_with_a_message(SynchronizerState::Ready(at(2)), true, Some(2))]
-    #[case::no_ready_synchronizer(SynchronizerState::Delayed(at(2)), true, None)]
-    #[case::ready_without_a_message(SynchronizerState::Ready(at(2)), false, None)]
+    #[case::ready_with_a_message(SynchronizerState::Ready(header_message(2).header), true, Some(2))]
+    #[case::no_ready_synchronizer(SynchronizerState::Delayed(header_message(2).header), true, None)]
+    #[case::ready_without_a_message(SynchronizerState::Ready(header_message(2).header), false, None)]
     fn test_new_tip_is_the_ready_synchronizers_header(
         #[case] state: SynchronizerState,
         #[case] sent: bool,
@@ -1399,42 +1387,32 @@ mod tests {
         assert_eq!(new_tip_number(state, sent), expected);
     }
 
-    fn at(number: u64) -> BlockHeader {
-        BlockHeader { number, ..Default::default() }
-    }
-
     #[test_log::test]
     fn test_leading_header_is_the_newest_block_of_any_synchronizer() {
-        let partial = |index| BlockHeader {
-            number: 3,
-            partial_block_index: Some(index),
-            ..Default::default()
-        };
         let state_msgs = HashMap::from([
-            ("older".to_owned(), message_at(1)),
-            ("first_partial".to_owned(), StateSyncMessage { header: partial(0), ..message_at(3) }),
-            ("second_partial".to_owned(), StateSyncMessage { header: partial(1), ..message_at(3) }),
+            ("older".to_owned(), header_message(1)),
+            ("first_partial".to_owned(), partial_header_message(3, 0)),
+            ("second_partial".to_owned(), partial_header_message(3, 1)),
         ]);
         let sync_states = HashMap::from([(
             "older".to_owned(),
-            SynchronizerState::Delayed(BlockHeader { number: 1, ..Default::default() }),
+            SynchronizerState::Delayed(header_message(1).header),
         )]);
         let msg = FeedMessage::new(state_msgs, sync_states);
 
-        assert_eq!(msg.leading_header(), Some(&partial(1)));
+        assert_eq!(msg.leading_header(), Some(&partial_header_message(3, 1).header));
     }
 
     #[test_log::test]
     fn test_leading_header_is_the_deepest_revert() {
-        let revert_to = |number| BlockHeader { number, revert: true, ..Default::default() };
         let state_msgs = HashMap::from([
-            ("newer".to_owned(), message_at(5)),
-            ("shallow".to_owned(), StateSyncMessage { header: revert_to(4), ..message_at(4) }),
-            ("deep".to_owned(), StateSyncMessage { header: revert_to(2), ..message_at(2) }),
+            ("newer".to_owned(), header_message(5)),
+            ("shallow".to_owned(), revert_header_message(4)),
+            ("deep".to_owned(), revert_header_message(2)),
         ]);
         let msg = FeedMessage::new(state_msgs, HashMap::new());
 
-        assert_eq!(msg.leading_header(), Some(&revert_to(2)));
+        assert_eq!(msg.leading_header(), Some(&revert_header_message(2).header));
     }
 
     /// The new tip of a round in which every synchronizer is Ready at its header and sent
@@ -1445,7 +1423,7 @@ mod tests {
             .clone()
             .zip(headers)
             .map(|(name, header)| {
-                (name, StateSyncMessage { header: header.clone(), ..message_at(header.number) })
+                (name, StateSyncMessage { header: header.clone(), ..Default::default() })
             })
             .collect();
         let sync_states = names
@@ -1457,18 +1435,18 @@ mod tests {
             .map(|header| (header.number, header.partial_block_index))
     }
 
-    fn partial(number: u64, index: u32) -> BlockHeader {
-        BlockHeader { number, partial_block_index: Some(index), ..Default::default() }
-    }
-
     #[rstest::rstest]
-    #[case::the_latest_partial(vec![partial(3, 1), partial(3, 2)], (3, Some(2)))]
-    #[case::a_sealed_block_over_its_partials(vec![partial(3, 2), at(3)], (3, None))]
-    #[case::a_partial_of_a_newer_block_over_a_sealed_one(vec![at(3), partial(4, 0)], (4, Some(0)))]
+    #[case::the_latest_partial(vec![partial_header_message(3, 1), partial_header_message(3, 2)], (3, Some(2)))]
+    #[case::a_sealed_block_over_its_partials(vec![partial_header_message(3, 2), header_message(3)], (3, None))]
+    #[case::a_partial_of_a_newer_block_over_a_sealed_one(vec![header_message(3), partial_header_message(4, 0)], (4, Some(0)))]
     fn test_new_tip_ranks_new_blocks(
-        #[case] headers: Vec<BlockHeader>,
+        #[case] messages: Vec<StateSyncMessage<BlockHeader>>,
         #[case] expected: (u64, Option<u32>),
     ) {
+        let headers: Vec<_> = messages
+            .into_iter()
+            .map(|message| message.header)
+            .collect();
         // Each message has its own `HashMap` seed, so the order of its synchronizers varies.
         for _ in 0..20 {
             assert_eq!(ready_new_tip(&headers), Some(expected));

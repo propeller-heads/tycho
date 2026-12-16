@@ -15,8 +15,8 @@ use tycho_common::{
 /// under 8 ms per block.
 const WINDOW: usize = 128;
 
-/// Microseconds per second. Phases and block times are signed microseconds.
-const SEC: i128 = 1_000_000;
+/// Phases and block times are signed microseconds.
+const MICROS_PER_SEC: i128 = 1_000_000;
 
 /// Projections from confirmed headers, by chain and outcome: [`OUTCOME_EXACT`],
 /// [`OUTCOME_EARLY`] or [`OUTCOME_LATE`] against the header of the block they name.
@@ -34,13 +34,13 @@ struct PhaseBounds {
 }
 
 impl PhaseBounds {
-    const UNKNOWN: Self = Self { lo: 0, hi: SEC };
+    const UNKNOWN: Self = Self { lo: 0, hi: MICROS_PER_SEC };
 
     /// These bounds shifted by `shift_micros` and cut to `[0, 1s)`, where a phase lies. `None`
     /// when no phase in them stays there.
     fn moved(self, shift_micros: i128) -> Option<Self> {
         let lo = (self.lo + shift_micros).max(0);
-        let hi = (self.hi + shift_micros).min(SEC);
+        let hi = (self.hi + shift_micros).min(MICROS_PER_SEC);
         (lo < hi).then_some(Self { lo, hi })
     }
 
@@ -58,13 +58,13 @@ impl PhaseBounds {
         increment_secs: i128,
         step_micros: i128,
     ) -> Option<Self> {
-        let increment_micros = increment_secs * SEC;
+        let increment_micros = increment_secs * MICROS_PER_SEC;
         let first = (blocks + 1).max((increment_micros - self.hi).div_euclid(step_micros) + 1);
-        let last = (increment_micros + SEC - self.lo - 1).div_euclid(step_micros);
+        let last = (increment_micros + MICROS_PER_SEC - self.lo - 1).div_euclid(step_micros);
         let shift = |slots: i128| slots * step_micros - increment_micros;
         (first <= last).then(|| Self {
             lo: (self.lo + shift(first)).max(0),
-            hi: (self.hi + shift(last)).min(SEC),
+            hi: (self.hi + shift(last)).min(MICROS_PER_SEC),
         })
     }
 
@@ -72,7 +72,7 @@ impl PhaseBounds {
     /// second holding the middle of `[lo, hi)` a step on holds most of it, the earlier one on a
     /// tie.
     fn likely_increment(self, step_micros: i128) -> i128 {
-        (self.lo + self.hi - 1 + 2 * step_micros) / (2 * SEC)
+        (self.lo + self.hi - 1 + 2 * step_micros) / (2 * MICROS_PER_SEC)
     }
 }
 
@@ -112,8 +112,8 @@ impl PhaseTracker {
 
     fn observe(&mut self, number: u64, timestamp: u64) {
         // A header at or below the newest sample replaces the samples from its height on (a
-        // reorg, a repeat, or an extractor behind the others). Its phase follows from the newest
-        // sample left or, when none is left, from the newest one dropped.
+        // revert, a reorg or a repeat). Its phase follows from the newest sample left or, when
+        // none is left, from the newest one dropped.
         let newest = self.samples.back().copied();
         let kept = self
             .samples
@@ -152,7 +152,7 @@ impl PhaseTracker {
         // phase' = phase + steps·step - increment·1s, a step being a block, or a slot when slots
         // are skipped.
         let step_micros = self.micros_per_block();
-        let shift = |steps: i128| steps * step_micros - increment_secs * SEC;
+        let shift = |steps: i128| steps * step_micros - increment_secs * MICROS_PER_SEC;
         let mut narrowed = reference.phase.moved(shift(blocks));
         if narrowed.is_none() && matches!(self.timing, BlockTiming::Slotted { .. }) {
             narrowed = reference
@@ -188,11 +188,11 @@ impl PhaseTracker {
             BlockTiming::Exact { .. } |
             BlockTiming::Slotted { .. } |
             BlockTiming::Minimum { .. }
-                if shift_micros >= SEC =>
+                if shift_micros >= MICROS_PER_SEC =>
             {
                 "execution blocks come faster than the chain's block interval"
             }
-            BlockTiming::Exact { .. } if shift_micros <= -SEC => {
+            BlockTiming::Exact { .. } if shift_micros <= -MICROS_PER_SEC => {
                 "execution block came later than the chain's exact block interval"
             }
             BlockTiming::Exact { .. } => "execution block off the chain's exact block interval",
@@ -238,7 +238,7 @@ impl PhaseTracker {
     /// average.
     fn micros_per_block(&self) -> i128 {
         match self.span() {
-            Some((secs, blocks)) if secs > 0 && blocks > 1 => secs * SEC / blocks,
+            Some((secs, blocks)) if secs > 0 && blocks > 1 => secs * MICROS_PER_SEC / blocks,
             Some(_) | None => i128::try_from(
                 self.timing
                     .expected_interval()
@@ -346,11 +346,36 @@ impl ExecutionBlockProjector {
     }
 }
 
+/// The `execution_block_projections_total` counters `snapshotter` holds, each as its labels
+/// (`"chain=…,outcome=…"`) and count, sorted by labels.
+#[cfg(test)]
+pub fn projection_counts(snapshotter: &metrics_util::debugging::Snapshotter) -> Vec<(String, u64)> {
+    let mut counts: Vec<(String, u64)> = snapshotter
+        .snapshot()
+        .into_vec()
+        .into_iter()
+        .filter(|(key, ..)| key.key().name() == "execution_block_projections_total")
+        .map(|(key, _, _, value)| {
+            let labels: Vec<String> = key
+                .key()
+                .labels()
+                .map(|label| format!("{}={}", label.key(), label.value()))
+                .collect();
+            let metrics_util::debugging::DebugValue::Counter(count) = value else {
+                panic!("not a counter")
+            };
+            (labels.join(","), count)
+        })
+        .collect();
+    counts.sort();
+    counts
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
 
-    use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+    use metrics_util::debugging::DebuggingRecorder;
     use rstest::rstest;
     use tycho_common::models::chain_config::BlockInterval;
 
@@ -415,20 +440,32 @@ mod tests {
     /// Replays consecutive headers, block k at the k-th of `timestamps`; returns the k whose
     /// projection was wrong.
     fn wrong_projections(
-        mut projector: ExecutionBlockProjector,
+        projector: ExecutionBlockProjector,
         timestamps: impl IntoIterator<Item = u64>,
     ) -> Vec<u64> {
+        replay(projector, timestamps)
+            .into_iter()
+            .filter(|(_, projected, actual)| projected != actual)
+            .map(|(k, ..)| k)
+            .collect()
+    }
+
+    /// Replays `timestamps` as consecutive headers from block 5_000_000. Each header after the
+    /// first comes as its index, the block the header before it projected, and its own block.
+    fn replay(
+        mut projector: ExecutionBlockProjector,
+        timestamps: impl IntoIterator<Item = u64>,
+    ) -> Vec<(u64, BlockContext, BlockContext)> {
         let mut projected = None;
-        let mut wrong = Vec::new();
+        let mut replayed = Vec::new();
         for (k, timestamp) in (0..).zip(timestamps) {
-            let number = 5_000_000 + k;
-            if projected.is_some_and(|projected| projected != BlockContext::new(number, timestamp))
-            {
-                wrong.push(k);
+            let actual = BlockContext::new(5_000_000 + k, timestamp);
+            if let Some(projected) = projected {
+                replayed.push((k, projected, actual));
             }
-            projected = Some(projector.project(&header_at(number, timestamp)));
+            projected = Some(projector.project(&header_at(actual.number(), timestamp)));
         }
-        wrong
+        replayed
     }
 
     /// The warnings `run` logs, each as its message.
@@ -607,8 +644,8 @@ mod tests {
         increment_secs: i128,
         step_micros: i128,
     ) -> Option<PhaseBounds> {
-        (blocks + 1..=(increment_secs + 1) * SEC / step_micros)
-            .filter_map(|slots| phase.moved(slots * step_micros - increment_secs * SEC))
+        (blocks + 1..=(increment_secs + 1) * MICROS_PER_SEC / step_micros)
+            .filter_map(|slots| phase.moved(slots * step_micros - increment_secs * MICROS_PER_SEC))
             .reduce(|span, bounds| PhaseBounds {
                 lo: span.lo.min(bounds.lo),
                 hi: span.hi.max(bounds.hi),
@@ -735,20 +772,14 @@ mod tests {
                     real_ms / 1_000
                 }),
         );
-        let mut projector = ExecutionBlockProjector::new(chain);
-        let mut projected: Option<BlockContext> = None;
-        let mut misses = Vec::new();
-        for (k, timestamp) in (0..).zip(timestamps) {
-            let header = header_at(5_000_000 + k, timestamp);
-            if let Some(projected) = projected.filter(|_| k > skip) {
-                let error = projected.timestamp().cast_signed() - timestamp.cast_signed();
-                if error != 0 {
-                    misses.push((k, error));
-                }
-            }
-            projected = Some(projector.project(&header));
-        }
-        misses
+        replay(ExecutionBlockProjector::new(chain), timestamps)
+            .into_iter()
+            .filter(|(k, ..)| *k > skip)
+            .map(|(k, projected, actual)| {
+                (k, projected.timestamp().cast_signed() - actual.timestamp().cast_signed())
+            })
+            .filter(|(_, error)| *error != 0)
+            .collect()
     }
 
     // Robinhood at 100 ms, with a 60 s interval after a halt or at the start. A late block is
@@ -875,7 +906,7 @@ mod tests {
         #[values(0, 100, 300, 500, 700, 900)] offset_ms: u64,
     ) {
         let (chain, block_ms, from) = chain;
-        // An extractor behind the others delivers block 399 after block 400.
+        // Block 399 arrives again after block 400, and the next header is block 401.
         let numbers: Vec<u64> = (0..=400)
             .chain(399..=399)
             .chain(401..=420)
@@ -940,25 +971,8 @@ mod tests {
             }
         });
 
-        let mut counts: Vec<(String, u64)> = snapshotter
-            .snapshot()
-            .into_vec()
-            .into_iter()
-            .filter(|(key, ..)| key.key().name() == "execution_block_projections_total")
-            .map(|(key, _, _, value)| {
-                let labels: Vec<String> = key
-                    .key()
-                    .labels()
-                    .map(|label| format!("{}={}", label.key(), label.value()))
-                    .collect();
-                let DebugValue::Counter(count) = value else { panic!("not a counter") };
-                (labels.join(","), count)
-            })
-            .collect();
-        counts.sort();
-
         assert_eq!(
-            counts,
+            projection_counts(&snapshotter),
             vec![
                 ("chain=base,outcome=early".to_owned(), 1),
                 ("chain=base,outcome=exact".to_owned(), 8),

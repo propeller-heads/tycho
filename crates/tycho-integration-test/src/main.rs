@@ -1097,9 +1097,7 @@ async fn process_update(
         .map_err(|e| miette!("Failed to acquire read lock on token prices: {e}"))?
         .clone();
 
-    // `next_block_timestamp` is the execution block's timestamp of a full block's update, whose
-    // states are priced for the block after it.
-    let (block, next_block_timestamp) = match &update.payload {
+    let (block, next_block) = match &update.payload {
         StreamUpdatePayload::Protocol(protocol_update) => {
             // Update state cache before block alignment check
             let update_seq = {
@@ -1147,17 +1145,18 @@ async fn process_update(
 
             // A full block's states are priced for the block after it. A round that advanced
             // nothing names a lagging block while its states stay priced for an earlier
-            // projection, so no block's state matches them.
-            let next_block_timestamp = match protocol_update.execution_block {
-                _ if protocol_update.is_partial => None,
-                Some(block) if block.number() == update_block_number + 1 => Some(block.timestamp()),
+            // projection, so no block's state matches the next-block protocols' quotes.
+            let next_block = match protocol_update.execution_block {
+                _ if protocol_update.is_partial => NextBlock::NotFullBlock,
+                Some(block) if block.number() == update_block_number + 1 => {
+                    NextBlock::At(block.timestamp())
+                }
                 execution_block => {
                     info!(
                         "Update of block {update_block_number} is priced for {execution_block:?}, \
-                         skipping."
+                         skipping its next-block swaps."
                     );
-                    metrics::record_protocol_update_skipped();
-                    return Ok(());
+                    NextBlock::Unpriced
                 }
             };
 
@@ -1263,7 +1262,7 @@ async fn process_update(
                 stats.record_block_processed(protocol_update.block_number);
             }
 
-            (block, next_block_timestamp)
+            (block, next_block)
         }
         StreamUpdatePayload::Book { .. } => {
             // Book updates: fetch latest block without alignment checks
@@ -1276,7 +1275,7 @@ async fn process_update(
                 .ok()
                 .flatten()
             {
-                Some(b) => (Arc::new(b), None),
+                Some(b) => (Arc::new(b), NextBlock::NotFullBlock),
                 None => {
                     warn!("Failed to retrieve latest block, continuing to next message...");
                     return Ok(());
@@ -1301,7 +1300,7 @@ async fn process_update(
                             .expect("Failed to get write lock for statistics (record block)");
                         stats.record_block_processed(target_block);
                     }
-                    (Arc::new(b), None)
+                    (Arc::new(b), NextBlock::NotFullBlock)
                 }
                 None => {
                     metrics::record_price_level_target_block_miss();
@@ -1505,10 +1504,11 @@ async fn process_update(
         .clone()
         .into_iter()
         .partition(|(_, info)| simulates_before_block(&info.protocol_system));
-    let (next_block, after_block): (HashMap<_, _>, HashMap<_, _>) = after_block
+    let (next_block_swaps, after_block): (HashMap<_, _>, HashMap<_, _>) = after_block
         .into_iter()
         .partition(|(_, info)| {
-            next_block_timestamp.is_some() && executes_in_next_block(chain, &info.protocol_system)
+            next_block != NextBlock::NotFullBlock &&
+                executes_in_next_block(chain, &info.protocol_system)
         });
     record_swaps_without_simulation_overrides(&before_block);
     // A batch that fails ends the update: the probes of the batches before it are judged, and
@@ -1529,10 +1529,13 @@ async fn process_update(
         .map_err(|(e, _, _)| batch_failed(e, &results))?;
         results.extend(batch);
     }
-    if let Some(timestamp) = next_block_timestamp.filter(|_| !next_block.is_empty()) {
+    if let Some(timestamp) = next_block
+        .timestamp()
+        .filter(|_| !next_block_swaps.is_empty())
+    {
         let batch = simulate_swap_transaction_next_block(
             &rpc_tools,
-            next_block,
+            next_block_swaps,
             &block,
             router_overwrites_data.clone(),
             timestamp,
@@ -2368,6 +2371,29 @@ const NEXT_BLOCK_PROTOCOLS: [&str; 5] =
 /// the native handlers registered for Elysium in `hook_handler_creator.rs`, whose quotes depend on
 /// the block timestamp. Revisit the entry when either changes.
 const NEXT_BLOCK_CHAIN_PROTOCOLS: [(Chain, &str); 1] = [(Chain::Elysium, "uniswap_v4_hooks")];
+
+/// The block a full block's update prices its next-block protocols' states for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NextBlock {
+    /// A partial block's update, a book update or a price level update: no swap runs in the
+    /// next block.
+    NotFullBlock,
+    /// The block after the update's, at this timestamp.
+    At(u64),
+    /// A block other than the one after the update's: no block's state matches their quotes,
+    /// so their swaps are skipped.
+    Unpriced,
+}
+
+impl NextBlock {
+    /// The timestamp the next-block swaps run at, if they run.
+    fn timestamp(self) -> Option<u64> {
+        match self {
+            Self::At(timestamp) => Some(timestamp),
+            Self::NotFullBlock | Self::Unpriced => None,
+        }
+    }
+}
 
 /// Whether a swap of `protocol_system` from a full block's update is simulated in the next block's
 /// context, the block its quote priced.

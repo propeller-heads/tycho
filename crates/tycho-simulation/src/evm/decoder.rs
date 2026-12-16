@@ -63,8 +63,6 @@ struct DecoderState {
     // again TODO: handle more gracefully inside tycho-client. We could fetch the snapshot and
     // try to decode it again.
     failed_components: HashSet<String>,
-    // The block number of the last confirmed block decoded via `decode()`.
-    current_block_number: u64,
     // Projects the block quotes decoded from a header are expected to execute in.
     projector: ExecutionBlockProjector,
     // The block `decode` last priced block-sensitive states for.
@@ -80,7 +78,6 @@ impl DecoderState {
             contracts_map: HashMap::new(),
             proxy_token_addresses: HashMap::new(),
             failed_components: HashSet::new(),
-            current_block_number: 0,
             projector: ExecutionBlockProjector::new(chain),
             execution_block: None,
         }
@@ -403,8 +400,9 @@ where
     /// Ready ([`FeedMessage::new_tip`]). The update's execution block is the block after a
     /// sealed header, and the open block of a partial one. A message without a Ready
     /// synchronizer is a round that advanced nothing: its update carries the lagging
-    /// extractors' changes, each from its own block, names the newest of those blocks
-    /// ([`FeedMessage::leading_header`]), and prices them for the previous execution block;
+    /// extractors' changes, each from its own block, names the header
+    /// [`FeedMessage::leading_header`] ranks first, and prices them for the previous execution
+    /// block;
     /// before the first round with a Ready synchronizer, it has none. A message built outside a
     /// stream lists its extractor as Ready at the message's header.
     ///
@@ -1137,8 +1135,6 @@ where
         state_guard
             .states
             .extend(updated_states.clone());
-
-        state_guard.current_block_number = block_number;
 
         // Add new components to persistent state
         for (id, component) in new_pairs.iter() {
@@ -1910,7 +1906,7 @@ mod tests {
 
     #[test]
     fn test_decode_leaves_the_projector_alone_in_a_round_without_a_ready_extractor() {
-        use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+        use metrics_util::debugging::DebuggingRecorder;
 
         let recorder = DebuggingRecorder::new();
         let snapshotter = recorder.snapshotter();
@@ -1939,27 +1935,12 @@ mod tests {
         // The delta's projection of block 21_284_149 at 1_732_771_847 is scored against the next
         // Ready header, which names that block at that time. Had the lagging block 21_284_146
         // been projected, the projection would name block 21_284_147 and go unscored.
-        let mut scored: Vec<_> = snapshotter
-            .snapshot()
-            .into_vec()
-            .into_iter()
-            .filter(|(key, ..)| key.key().name() == "execution_block_projections_total")
-            .map(|(key, _, _, value)| {
-                let labels: Vec<String> = key
-                    .key()
-                    .labels()
-                    .map(|label| format!("{}={}", label.key(), label.value()))
-                    .collect();
-                (labels.join(","), value)
-            })
-            .collect();
-        scored.sort_by(|a, b| a.0.cmp(&b.0));
         assert_eq!(
-            scored,
+            crate::evm::execution_block::projection_counts(&snapshotter),
             vec![
-                ("chain=ethereum,outcome=early".to_owned(), DebugValue::Counter(0)),
-                ("chain=ethereum,outcome=exact".to_owned(), DebugValue::Counter(1)),
-                ("chain=ethereum,outcome=late".to_owned(), DebugValue::Counter(0)),
+                ("chain=ethereum,outcome=early".to_owned(), 0),
+                ("chain=ethereum,outcome=exact".to_owned(), 1),
+                ("chain=ethereum,outcome=late".to_owned(), 0),
             ]
         );
     }
@@ -2064,6 +2045,31 @@ mod tests {
 
         assert_eq!(update.block_number, 21_284_147);
         assert_eq!(update.execution_block, Some(BlockContext::new(21_284_148, 1_732_771_835)));
+    }
+
+    #[tokio::test]
+    async fn test_decode_projects_the_ready_block_over_a_lagging_revert() {
+        let decoder = setup_decoder(true).await;
+        decoder
+            .decode(&load_test_msg("uniswap_v2_snapshot"))
+            .await
+            .expect("decode failure");
+        // `uniswap_v2` is Ready at block 21_284_148, while the lagging extractor replays a revert
+        // to block 21_284_146.
+        let msg = round_with_a_lagging_extractor(BlockHeader {
+            number: 21_284_146,
+            timestamp: 1_732_771_811,
+            revert: true,
+            ..Default::default()
+        });
+
+        let update = decoder
+            .decode(&msg)
+            .await
+            .expect("decode failure");
+
+        assert_eq!(update.block_number, 21_284_148);
+        assert_eq!(update.execution_block, Some(BlockContext::new(21_284_149, 1_732_771_847)));
     }
 
     #[tokio::test]
@@ -3016,8 +3022,8 @@ mod tests {
         assert!(decoder.admits("y", &component_with_id("a")));
     }
 
-    fn header_at(number: u64, timestamp: u64, partial: Option<u32>) -> BlockHeader {
-        BlockHeader { number, timestamp, partial_block_index: partial, ..Default::default() }
+    fn header_at(number: u64, timestamp: u64) -> BlockHeader {
+        BlockHeader { number, timestamp, ..Default::default() }
     }
 
     /// A message with one empty state message per entry, each at its own header and sync state.
@@ -3068,8 +3074,8 @@ mod tests {
     /// must not set the block of the update.
     #[tokio::test]
     async fn test_decode_with_stream_behind_tip() {
-        let tip = header_at(2_000, 24_000, None);
-        let behind = header_at(1_000, 12_000, None);
+        let tip = header_at(2_000, 24_000);
+        let behind = header_at(1_000, 12_000);
 
         let blocks = decoded_blocks(&[
             ("uniswap_v2", tip.clone(), SynchronizerState::Ready(tip)),
@@ -3084,8 +3090,8 @@ mod tests {
     /// that has not seen the revert yet can hold a higher block, which must not win.
     #[tokio::test]
     async fn test_decode_revert_with_delayed_stream_above_it() {
-        let revert = BlockHeader { revert: true, ..header_at(98, 1_176, None) };
-        let delayed = header_at(99, 1_188, None);
+        let revert = BlockHeader { revert: true, ..header_at(98, 1_176) };
+        let delayed = header_at(99, 1_188);
 
         let blocks = decoded_blocks(&[
             ("uniswap_v2", revert.clone(), SynchronizerState::Ready(revert)),
@@ -3099,8 +3105,8 @@ mod tests {
     /// With no Ready stream, the update takes the newest header in the message.
     #[tokio::test]
     async fn test_decode_without_ready_stream() {
-        let newer = header_at(2_000, 24_000, None);
-        let older = header_at(1_000, 12_000, None);
+        let newer = header_at(2_000, 24_000);
+        let older = header_at(1_000, 12_000);
 
         let blocks = decoded_blocks(&[
             ("uniswap_v2", newer.clone(), SynchronizerState::Delayed(newer)),
@@ -3114,8 +3120,8 @@ mod tests {
     /// A Ready stream's revert wins over another Ready stream's new block.
     #[tokio::test]
     async fn test_decode_ready_revert_and_new_block() {
-        let revert = BlockHeader { revert: true, ..header_at(98, 1_176, None) };
-        let next = header_at(101, 1_212, None);
+        let revert = BlockHeader { revert: true, ..header_at(98, 1_176) };
+        let next = header_at(101, 1_212);
 
         let blocks = decoded_blocks(&[
             ("uniswap_v2", revert.clone(), SynchronizerState::Ready(revert)),
@@ -3129,8 +3135,8 @@ mod tests {
     /// Ready streams reverting to different blocks: the deepest revert sets the block.
     #[tokio::test]
     async fn test_decode_ready_reverts_of_different_depths() {
-        let deep = BlockHeader { revert: true, ..header_at(97, 1_164, None) };
-        let shallow = BlockHeader { revert: true, ..header_at(99, 1_188, None) };
+        let deep = BlockHeader { revert: true, ..header_at(97, 1_164) };
+        let shallow = BlockHeader { revert: true, ..header_at(99, 1_188) };
 
         let blocks = decoded_blocks(&[
             ("uniswap_v2", shallow.clone(), SynchronizerState::Ready(shallow)),

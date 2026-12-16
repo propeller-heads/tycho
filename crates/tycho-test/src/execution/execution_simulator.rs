@@ -165,9 +165,10 @@ pub enum SimulationBase {
     /// The state the block was built on — its parent's — with the block's number and timestamp:
     /// the call a client makes before the block exists, when those two are all it knows of it.
     BeforeBlock,
-    /// The state after the block, in the context of the block after it, at `timestamp`. A swap
-    /// quoted on the block's state executes there at the earliest, and the tycho-simulation
-    /// decoder prices states that implement `ProtocolSim::apply_block` for it.
+    /// The state after the block, in the context of the block after it, at `timestamp`: that
+    /// block's Unix timestamp, in seconds. A swap quoted on the block's state executes there at
+    /// the earliest, and the tycho-simulation decoder prices states that implement
+    /// `ProtocolSim::apply_block` for it.
     NextBlock { timestamp: u64 },
 }
 
