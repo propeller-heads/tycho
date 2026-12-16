@@ -4,6 +4,7 @@ mod callers;
 mod code;
 mod error;
 mod evm;
+mod fee_fields;
 mod legs;
 mod market;
 mod owner_calls;
