@@ -7,3 +7,4 @@ mod market;
 mod runner;
 mod scenario;
 mod simulator;
+mod trace;
