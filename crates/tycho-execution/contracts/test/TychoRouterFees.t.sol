@@ -19,6 +19,7 @@ import {
     USDC_ADDR,
     WETH_ADDR
 } from "./Constants.sol";
+import {NativeWrapDeployment} from "./deployments/NativeWrap.sol";
 import {
     DAI_WETH_UNIV2_POOL,
     UniswapV2Deployment
@@ -134,7 +135,11 @@ contract ReenteringFeeRecipient {
     }
 }
 
-contract TychoRouterFeesTest is TychoRouterTestSetup, UniswapV2Deployment {
+contract TychoRouterFeesTest is
+    TychoRouterTestSetup,
+    NativeWrapDeployment,
+    UniswapV2Deployment
+{
     event FeesTaken(address indexed token, FeeRecipient[] fees);
 
     // Shared by the client signature tests: 1 WETH buys 2018.8 DAI
@@ -1093,7 +1098,7 @@ contract TychoRouterFeesTest is TychoRouterTestSetup, UniswapV2Deployment {
     {
         deal(WETH_ADDR, ALICE, amountIn);
         bytes memory swap = encodeSingleSwap(
-            address(nativeWrapExecutor),
+            _nativeWrapExecutor,
             abi.encodePacked(uint8(0)) // isWrapping = false
         );
 

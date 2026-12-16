@@ -1006,7 +1006,6 @@ mod tests {
         Executor::Hanji.swap(
             &Params::from(params),
             &mut state,
-            &mut Vault::default(),
             &mut NopLog,
             amount,
             Address::Router,
@@ -1099,7 +1098,6 @@ mod tests {
         Executor::DodoAmmV2.swap(
             &Params::from(params),
             &mut state,
-            &mut Vault::default(),
             &mut NopLog,
             1000,
             Address::Router,

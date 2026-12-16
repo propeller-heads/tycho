@@ -1332,7 +1332,6 @@ fn test_single_encoding_strategy_aqua0() {
         None,
         0,
         &Bytes::zero(20),
-        &BigUint::ZERO,
     )
     .unwrap()
     .data;

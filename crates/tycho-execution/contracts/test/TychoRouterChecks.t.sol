@@ -11,13 +11,27 @@ import {
     IUniswapV2Pair
 } from "@uniswap-v2/contracts/interfaces/IUniswapV2Pair.sol";
 import "./TychoRouterTestSetup.sol";
+import {RocketpoolDeployment} from "./deployments/Rocketpool.sol";
+import {
+    DAI_WETH_UNIV2_POOL,
+    UniswapV2Deployment,
+    USDC_WETH_USV2
+} from "./deployments/UniswapV2.sol";
+import {UniswapV3Deployment, USDC_WETH_USV3} from "./deployments/UniswapV3.sol";
+import {UniswapV4Deployment} from "./deployments/UniswapV4.sol";
 
 /**
  * @title TychoRouterChecksTest
  * @notice Entry checks of the router, and swaps that must leave the router's
  *         own balance untouched
  */
-contract TychoRouterChecksTest is TychoRouterTestSetup {
+contract TychoRouterChecksTest is
+    TychoRouterTestSetup,
+    RocketpoolDeployment,
+    UniswapV2Deployment,
+    UniswapV3Deployment,
+    UniswapV4Deployment
+{
     function getForkBlock() public pure override returns (uint256) {
         return 24480104;
     }
@@ -56,7 +70,7 @@ contract TychoRouterChecksTest is TychoRouterTestSetup {
         deal(WETH_ADDR, ALICE, amountIn);
 
         bytes memory swap = encodeSingleSwap(
-            address(usv2Executor),
+            _uniswapV2Executor,
             encodeUniswapV2Swap(DAI_WETH_UNIV2_POOL, WETH_ADDR, DAI_ADDR)
         );
 
@@ -143,7 +157,7 @@ contract TychoRouterChecksTest is TychoRouterTestSetup {
         deal(WETH_ADDR, ALICE, amountIn);
 
         bytes memory swap = encodeSingleSwap(
-            address(usv2Executor),
+            _uniswapV2Executor,
             encodeUniswapV2Swap(DAI_WETH_UNIV2_POOL, WETH_ADDR, DAI_ADDR)
         );
 
@@ -172,7 +186,7 @@ contract TychoRouterChecksTest is TychoRouterTestSetup {
         deal(WETH_ADDR, ALICE, amountIn);
         bytes[] memory swaps = new bytes[](1);
         swaps[0] = encodeSequentialSwap(
-            address(usv2Executor),
+            _uniswapV2Executor,
             encodeUniswapV2Swap(DAI_WETH_UNIV2_POOL, WETH_ADDR, DAI_ADDR)
         );
 
@@ -204,7 +218,7 @@ contract TychoRouterChecksTest is TychoRouterTestSetup {
             uint8(0),
             uint8(1),
             uint24(0),
-            address(usv2Executor),
+            _uniswapV2Executor,
             encodeUniswapV2Swap(DAI_WETH_UNIV2_POOL, WETH_ADDR, DAI_ADDR)
         );
 
@@ -244,7 +258,7 @@ contract TychoRouterChecksTest is TychoRouterTestSetup {
             uint8(0),
             uint8(1),
             uint24(0),
-            address(usv2Executor),
+            _uniswapV2Executor,
             encodeUniswapV2Swap(USDC_WETH_USV2, USDC_ADDR, WETH_ADDR)
         );
 
@@ -275,7 +289,7 @@ contract TychoRouterChecksTest is TychoRouterTestSetup {
 
     function _rocketpoolEthRethSwap() private view returns (bytes memory swap) {
         swap = encodeSingleSwap(
-            address(rocketpoolExecutor),
+            _rocketpoolExecutor,
             abi.encodePacked(
                 uint8(1) // isDeposit = true
             )
@@ -331,7 +345,7 @@ contract TychoRouterChecksTest is TychoRouterTestSetup {
             pool
         );
 
-        swaps[0] = encodeSingleSwap(address(usv4Executor), protocolData);
+        swaps[0] = encodeSingleSwap(_uniswapV4Executor, protocolData);
         swaps[1] = _rocketpoolEthRethSwap();
 
         uint256 amountIn = 1000e6; // 1000 USDC
@@ -379,11 +393,11 @@ contract TychoRouterChecksTest is TychoRouterTestSetup {
 
         bytes[] memory swaps = new bytes[](2);
         swaps[0] = encodeSequentialSwap(
-            address(usv3Executor),
+            _uniswapV3Executor,
             encodeUniswapV3Swap(USDC_ADDR, WETH_ADDR, USDC_WETH_USV3, true)
         );
         swaps[1] = encodeSequentialSwap(
-            address(usv2Executor),
+            _uniswapV2Executor,
             encodeUniswapV2Swap(USDC_WETH_USV2, WETH_ADDR, USDC_ADDR)
         );
 
@@ -411,11 +425,11 @@ contract TychoRouterChecksTest is TychoRouterTestSetup {
         deal(USDC_ADDR, ALICE, amountIn);
         bytes[] memory swaps = new bytes[](2);
         swaps[0] = encodeSequentialSwap(
-            address(usv3Executor),
+            _uniswapV3Executor,
             encodeUniswapV3Swap(USDC_ADDR, WETH_ADDR, USDC_WETH_USV3, true)
         );
         swaps[1] = encodeSequentialSwap(
-            address(usv2Executor),
+            _uniswapV2Executor,
             encodeUniswapV2Swap(USDC_WETH_USV2, WETH_ADDR, USDC_ADDR)
         );
 

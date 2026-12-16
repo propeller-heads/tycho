@@ -258,6 +258,11 @@ abstract contract ElfomofiForkTest is TychoRouterTestSetup, ElfomofiDeployment {
     /// router is the caller the venue's pricing sees in production, and the
     /// pricing contract takes the caller as an input.
     function _useProductionRouter() internal {
+        // TODO: drop the skip once the new TychoRouterV3 is deployed and
+        // config/router_addresses.json lists it. The deployed router still
+        // has the vault, so it decodes `ClientFeeParams` with
+        // `maxClientContribution` and every swap sent to it reverts.
+        vm.skip(true);
         router = TychoRouterV3(payable(productionRouter()));
         address[] memory executors = new address[](1);
         executors[0] = _elfomofiExecutor;
@@ -300,8 +305,8 @@ abstract contract ElfomofiForkTest is TychoRouterTestSetup, ElfomofiDeployment {
     /// @dev Sells `amountIn` through `router`, expecting `expected`, with a
     /// signed 1% client fee, the path most routes take, and returns what the
     /// venue paid out of its vault. Checks the venue paid the router, BOB got
-    /// that less the fees, the router kept only the fees, and none of the
-    /// input stayed with it.
+    /// that less the fees, and neither the output nor the input stayed with
+    /// the router.
     function _routerSwap(
         address tokenIn,
         address tokenOut,
@@ -314,7 +319,6 @@ abstract contract ElfomofiForkTest is TychoRouterTestSetup, ElfomofiDeployment {
         uint256 minAmountOut = expected * 98 / 100;
         ClientFeeParams memory feeParams = makeClientFeeParams(
             1_000_000,
-            0,
             amountIn,
             tokenIn,
             tokenOut,
@@ -348,10 +352,7 @@ abstract contract ElfomofiForkTest is TychoRouterTestSetup, ElfomofiDeployment {
         assertEq(IERC20(tokenOut).balanceOf(BOB) - bobBefore, received);
         assertLt(received, paid);
         assertGe(received, minAmountOut);
-        assertEq(
-            IERC20(tokenOut).balanceOf(address(router)) - routerOutBefore,
-            paid - received
-        );
+        assertEq(IERC20(tokenOut).balanceOf(address(router)), routerOutBefore);
         assertEq(IERC20(tokenIn).balanceOf(address(router)), routerInBefore);
     }
 

@@ -113,7 +113,7 @@ contract TychoRouterSingleSwapTest is
         deal(WETH_ADDR, ALICE, 1 ether);
 
         bytes memory swap = encodeSingleSwap(
-            address(usv2Executor),
+            _uniswapV2Executor,
             encodeUniswapV2Swap(DAI_WETH_UNIV2_POOL, WETH_ADDR, DAI_ADDR)
         );
 
