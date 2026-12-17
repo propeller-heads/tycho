@@ -838,8 +838,9 @@ impl CachedGateway {
             .await
     }
 
-    /// Returns the newest block each extractor of `chain` has committed to the database, keyed
-    /// by extractor name.
+    /// Fails with [`StorageError::Unsupported`] until the committed-block read is ported to the
+    /// instance tables. Then it returns the newest block each extractor of `chain` has committed
+    /// to the database, keyed by extractor name.
     #[expect(unused_variables, reason = "the old gateway that served this method is off")]
     pub async fn get_committed_blocks(
         &self,
@@ -848,13 +849,12 @@ impl CachedGateway {
         Err(old_gateway_off("get_committed_blocks"))
     }
 
-    /// Adds `tokens` to the in-memory token cache without writing them to the database.
+    /// Does nothing until the cut-over loads a token cache. Then it adds `tokens` to the in-memory
+    /// token cache without writing them to the database.
     ///
     /// Tokens already in the cache keep their cached values. Does nothing when the token cache is
     /// disabled. Lets a process that does not write serve tokens it extracted before the database
     /// writer stores them.
-    ///
-    /// No token cache is loaded until the cut-over, so this does nothing.
     #[expect(
         unused_variables,
         clippy::unused_self,
@@ -862,15 +862,13 @@ impl CachedGateway {
     )]
     pub fn cache_tokens(&self, tokens: &[Token]) {}
 
-    /// Moves the cached `last_traded` timestamp of each `chain` token in `last_traded` forward,
-    /// without writing to the database.
+    /// Does nothing until the cut-over loads a token cache. Then it moves the cached `last_traded`
+    /// timestamp of each `chain` token in `last_traded` forward, without writing to the database.
     ///
     /// A cached timestamp never moves back, and tokens not in the cache are ignored. Does nothing
     /// when the token cache is disabled. Lets a process that does not write balances keep the
     /// "recently traded" filter of token queries current, because the cache refresh reads only
     /// token rows.
-    ///
-    /// No token cache is loaded until the cut-over, so this does nothing.
     #[expect(
         unused_variables,
         clippy::unused_self,
