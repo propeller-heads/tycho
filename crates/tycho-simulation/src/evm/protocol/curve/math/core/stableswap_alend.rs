@@ -19,6 +19,13 @@ pub const A_PRECISION: U256 = U256::from_limbs([100, 0, 0, 0]);
 const MAX_ITERATIONS: usize = 255;
 
 pub fn get_d(xp: &[U256], amp: U256) -> Option<U256> {
+    get_d_from(xp, amp, None)
+}
+
+/// Computes `D` like [`get_d`], starting Newton's iteration from `d_start` when it is
+/// non-zero. A start near the answer converges in fewer iterations, to a value within a wei or two
+/// of the one [`get_d`] returns.
+pub fn get_d_from(xp: &[U256], amp: U256, d_start: Option<U256>) -> Option<U256> {
     let n = U256::from(xp.len());
     let sum: U256 = xp
         .iter()
@@ -27,7 +34,9 @@ pub fn get_d(xp: &[U256], amp: U256) -> Option<U256> {
         return Some(U256::ZERO);
     }
     let ann = amp.checked_mul(n)?;
-    let mut d = sum;
+    let mut d = d_start
+        .filter(|start| !start.is_zero())
+        .unwrap_or(sum);
     for _ in 0..MAX_ITERATIONS {
         let mut d_p = d;
         // Deployed Aave/sAAVE get_D: D_P = D_P * D / (_x * N_COINS + 1). The trailing `+1` is the
