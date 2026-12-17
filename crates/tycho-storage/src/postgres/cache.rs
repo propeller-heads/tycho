@@ -37,8 +37,8 @@ use tycho_common::{
     storage::{
         BlockIdentifier, BlockOrTimestamp, CatchUpRead, ChainGateway, CommitWatermark,
         ComponentPauseGateway, ContractStateGateway, EntryPointFilter, EntryPointGateway,
-        ExtractionStateGateway, ExtractorCursor, Gateway, ProtocolGateway, StateSnapshot,
-        StateSnapshotGateway, StorageError, Version, WithTotal,
+        ExtractionStateGateway, Gateway, ProtocolGateway, StateSnapshot, StateSnapshotGateway,
+        StorageError, Version, WithTotal,
     },
     Bytes,
 };
@@ -400,7 +400,11 @@ impl DBCacheWriteExecutor {
             tracing::Span::current().record("extractor_id", extractor_id);
         }
 
-        let Some(epoch) = self.state_gateway.claimed_epoch.get() else {
+        let Some(epoch) = self
+            .instance_gateway
+            .claimed_epoch
+            .get()
+        else {
             error!("DBTransactionRejected: this process has not claimed the writer epoch");
             #[expect(
                 clippy::let_underscore_must_use,
@@ -829,57 +833,48 @@ impl CachedGateway {
             .get()
             .await
             .map_err(|err| StorageError::Unexpected(err.to_string()))?;
-        self.state_gateway
+        self.instance_gateway
             .increment_writer_epoch(&mut conn)
             .await
     }
 
-    /// Returns the newest block each extractor of `chain` has committed to the database, keyed
-    /// by extractor name.
+    /// Fails with [`StorageError::Unsupported`] until the committed-block read is ported to the
+    /// instance tables. Then it returns the newest block each extractor of `chain` has committed
+    /// to the database, keyed by extractor name.
+    #[expect(unused_variables, reason = "the old gateway that served this method is off")]
     pub async fn get_committed_blocks(
         &self,
         chain: &Chain,
     ) -> Result<HashMap<String, CommittedBlock>, StorageError> {
-        let mut conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|err| StorageError::Unexpected(err.to_string()))?;
-        self.state_gateway
-            .get_committed_blocks(chain, &mut conn)
-            .await
+        Err(old_gateway_off("get_committed_blocks"))
     }
 
-    /// Adds `tokens` to the in-memory token cache without writing them to the database.
+    /// Does nothing until the cut-over loads a token cache. Then it adds `tokens` to the in-memory
+    /// token cache without writing them to the database.
     ///
     /// Tokens already in the cache keep their cached values. Does nothing when the token cache is
     /// disabled. Lets a process that does not write serve tokens it extracted before the database
     /// writer stores them.
-    pub fn cache_tokens(&self, tokens: &[Token]) {
-        if let Some(token_cache) = &self.state_gateway.token_cache {
-            if let Err(err) = token_cache.add_tokens(tokens) {
-                error!(%err, "Failed to add tokens to the token cache");
-            }
-        }
-    }
+    #[expect(
+        unused_variables,
+        clippy::unused_self,
+        reason = "no token cache is loaded until the cut-over"
+    )]
+    pub fn cache_tokens(&self, tokens: &[Token]) {}
 
-    /// Moves the cached `last_traded` timestamp of each `chain` token in `last_traded` forward,
-    /// without writing to the database.
+    /// Does nothing until the cut-over loads a token cache. Then it moves the cached `last_traded`
+    /// timestamp of each `chain` token in `last_traded` forward, without writing to the database.
     ///
     /// A cached timestamp never moves back, and tokens not in the cache are ignored. Does nothing
     /// when the token cache is disabled. Lets a process that does not write balances keep the
     /// "recently traded" filter of token queries current, because the cache refresh reads only
     /// token rows.
-    pub fn cache_last_traded(&self, chain: &Chain, last_traded: &[(Address, NaiveDateTime)]) {
-        if let Some(token_cache) = &self.state_gateway.token_cache {
-            token_cache.update_last_traded(
-                chain,
-                last_traded
-                    .iter()
-                    .map(|(address, ts)| (address, *ts)),
-            );
-        }
-    }
+    #[expect(
+        unused_variables,
+        clippy::unused_self,
+        reason = "no token cache is loaded until the cut-over"
+    )]
+    pub fn cache_last_traded(&self, chain: &Chain, last_traded: &[(Address, NaiveDateTime)]) {}
 
     /// Returns the height of the newest block whose staged writes reached the store, or
     /// `None` when this instance has not flushed anything yet.
@@ -1261,10 +1256,7 @@ impl ProtocolGateway for CachedGateway {
         chain: &Chain,
         ids: &[&str],
     ) -> Result<HashMap<ComponentId, ProtocolSystem>, StorageError> {
-        let mut conn = self.checkout().await?;
-        self.state_gateway
-            .get_component_protocol_systems(chain, ids, &mut conn)
-            .await
+        Err(old_gateway_off("get_component_protocol_systems"))
     }
 
     #[instrument(skip_all)]
@@ -1586,6 +1578,9 @@ impl EntryPointGateway for CachedGateway {
 impl Gateway for CachedGateway {}
 
 #[cfg(old_gateway)]
+use tycho_common::storage::ExtractorCursor;
+
+#[cfg(old_gateway)]
 /// The block number of each extractor cursor, keyed by extractor name.
 fn committed_blocks(cursors: &HashMap<String, ExtractorCursor>) -> HashMap<String, u64> {
     let mut blocks = HashMap::with_capacity(cursors.len());
@@ -1625,6 +1620,7 @@ mod test_write_queue {
             operations: vec![],
             tx: oneshot::channel().0,
             owner: None,
+            instance: None,
             caller_span: tracing::Span::none(),
         }
     }
@@ -1656,9 +1652,7 @@ mod test_serial_db {
     use std::collections::HashSet;
     use std::{slice, str::FromStr, time::Duration};
 
-    use diesel::prelude::*;
-    #[cfg(old_gateway)]
-    use diesel::{sql_query, QueryableByName};
+    use diesel::{prelude::*, sql_query, QueryableByName};
     use diesel_async::RunQueryDsl;
     #[cfg(old_gateway)]
     use tycho_common::models::ChangeType;
@@ -2597,7 +2591,20 @@ mod test_serial_db {
     }
 
     /// Starts a write executor and returns a gateway bound to a new, ready instance.
+    /// Like [`setup_unclaimed_instance_gateway`], with the writer epoch claimed, as the election
+    /// does before any write.
     async fn setup_instance_gateway(
+        connection_pool: &Pool<AsyncPgConnection>,
+    ) -> (CachedGateway, InstanceId, JoinHandle<()>) {
+        let (cached_gw, instance, handle) = setup_unclaimed_instance_gateway(connection_pool).await;
+        cached_gw
+            .increment_writer_epoch()
+            .await
+            .expect("the epoch increment should succeed");
+        (cached_gw, instance, handle)
+    }
+
+    async fn setup_unclaimed_instance_gateway(
         connection_pool: &Pool<AsyncPgConnection>,
     ) -> (CachedGateway, InstanceId, JoinHandle<()>) {
         let mut connection = connection_pool
@@ -3369,6 +3376,131 @@ mod test_serial_db {
             assert!(stored_block_hashes(&mut connection)
                 .await
                 .is_empty());
+        })
+        .await;
+    }
+
+    /// Writes block 1 in one batch of `cached_gw` and returns the result of the commit.
+    async fn write_block_1(cached_gw: &CachedGateway) -> Result<(), StorageError> {
+        let block_1 = get_sample_block(1);
+        cached_gw
+            .start_transaction(&block_1, None)
+            .await;
+        cached_gw
+            .upsert_block(slice::from_ref(&block_1))
+            .await
+            .expect("Upsert block 1 ok");
+        cached_gw.commit_transaction(0).await
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_instance_writes_fail_until_the_writer_epoch_is_incremented() {
+        run_against_db(|connection_pool| async move {
+            let (cached_gw, _instance, handle) =
+                setup_unclaimed_instance_gateway(&connection_pool).await;
+
+            let before_claim = write_block_1(&cached_gw).await;
+            let epoch = cached_gw
+                .increment_writer_epoch()
+                .await
+                .expect("the epoch increment should succeed");
+            let after_claim = write_block_1(&cached_gw).await;
+            handle.abort();
+
+            assert!(
+                matches!(before_claim, Err(StorageError::Unexpected(ref msg)) if msg.contains("not claimed")),
+                "unexpected result before the claim: {before_claim:?}"
+            );
+            assert!(epoch > 0);
+            assert_eq!(after_claim, Ok(()));
+            let mut connection = connection_pool
+                .get()
+                .await
+                .expect("Failed to get a connection from the pool");
+            assert_eq!(stored_block_hashes(&mut connection).await, vec![get_sample_block(1).hash]);
+        })
+        .await;
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_instance_write_is_fenced_after_another_writer_claims() {
+        run_against_db(|connection_pool| async move {
+            let (cached_gw, _instance, handle) = setup_instance_gateway(&connection_pool).await;
+            let claimed = cached_gw
+                .instance_gateway
+                .claimed_epoch
+                .get()
+                .expect("the setup claims an epoch");
+            let mut connection = connection_pool
+                .get()
+                .await
+                .expect("Failed to get a connection from the pool");
+            let newer_epoch = writer_epoch::ClaimedEpoch::default()
+                .increment_writer_epoch(&mut connection)
+                .await
+                .expect("second writer should claim");
+
+            let res = write_block_1(&cached_gw).await;
+            handle.abort();
+
+            assert_eq!(res, Err(StorageError::Fenced { claimed, current: newer_epoch }));
+            assert!(
+                stored_block_hashes(&mut connection)
+                    .await
+                    .is_empty(),
+                "a fenced write must not reach the database"
+            );
+        })
+        .await;
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_instance_write_waiting_on_a_concurrent_claim_is_fenced() {
+        run_against_db(|connection_pool| async move {
+            let (cached_gw, _instance, handle) = setup_instance_gateway(&connection_pool).await;
+            let claimed = cached_gw
+                .instance_gateway
+                .claimed_epoch
+                .get()
+                .expect("the setup claims an epoch");
+            let db_url =
+                std::env::var("DATABASE_URL").expect("Database URL must be set for testing");
+            // A dedicated connection: when the test panics before the commit, dropping it closes
+            // the socket and Postgres rolls the claim back. A pooled connection would return to
+            // the pool with the epoch row still locked.
+            let mut claimer = AsyncPgConnection::establish(&db_url)
+                .await
+                .expect("Failed to connect to the database");
+            sql_query("BEGIN")
+                .execute(&mut claimer)
+                .await
+                .expect("Failed to begin the claim");
+            let newer_epoch = writer_epoch::ClaimedEpoch::default()
+                .increment_writer_epoch(&mut claimer)
+                .await
+                .expect("second writer should claim");
+            let mut connection = connection_pool
+                .get()
+                .await
+                .expect("Failed to get a connection from the pool");
+
+            let (res, ()) = tokio::join!(write_block_1(&cached_gw), async {
+                // The write blocks on the epoch row until the claim commits.
+                await_lock_waiter(&mut connection).await;
+                sql_query("COMMIT")
+                    .execute(&mut claimer)
+                    .await
+                    .expect("Failed to commit the claim");
+            });
+            handle.abort();
+
+            assert_eq!(res, Err(StorageError::Fenced { claimed, current: newer_epoch }));
+            assert!(
+                stored_block_hashes(&mut connection)
+                    .await
+                    .is_empty(),
+                "a fenced write must not reach the database"
+            );
         })
         .await;
     }
@@ -4365,6 +4497,7 @@ mod test_serial_db {
         .await;
     }
 
+    #[cfg(old_gateway)]
     #[test_log::test(tokio::test)]
     async fn test_commit_open_transaction_writes_a_transaction_below_the_batch_size() {
         run_against_db(|connection_pool| async move {
@@ -4516,6 +4649,7 @@ mod test_serial_db {
         send_prioritized_write(tx, block, operations, WritePriority::Head).await
     }
 
+    #[cfg(old_gateway)]
     async fn send_prioritized_write(
         tx: &mpsc::Sender<DBCacheMessage>,
         block: models::blockchain::Block,
@@ -4540,14 +4674,12 @@ mod test_serial_db {
         os_rx
     }
 
-    #[cfg(old_gateway)]
     #[derive(QueryableByName)]
     struct BigIntRow {
         #[diesel(sql_type = diesel::sql_types::BigInt)]
         value: i64,
     }
 
-    #[cfg(old_gateway)]
     /// Waits until a backend of this database blocks on another transaction's row lock.
     async fn await_lock_waiter(conn: &mut AsyncPgConnection) {
         const TIMEOUT: Duration = Duration::from_secs(10);

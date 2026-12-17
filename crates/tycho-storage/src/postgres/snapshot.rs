@@ -29,6 +29,7 @@ use diesel::{
 use diesel_async::{pg::TransactionBuilder, AsyncPgConnection, RunQueryDsl};
 #[cfg(old_gateway)]
 use tracing::debug;
+#[cfg(old_gateway)]
 use tycho_common::{
     models::{
         contract::{Account, AccountBalance},

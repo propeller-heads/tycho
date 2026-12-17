@@ -63,10 +63,6 @@ pub struct ServicesBuilder<G> {
     prefix: String,
     port: u16,
     bind: String,
-    #[cfg_attr(
-        not(feature = "jemalloc"),
-        expect(dead_code, reason = "the admin routes will use it")
-    )]
     api_key: String,
     extractor_handles: ws::MessageSenderMap,
     db_gateway: G,
@@ -412,9 +408,7 @@ where
                 // Enable zstd compression while being backwards compatible with clients that do not
                 .wrap(compression_middleware())
                 .wrap(RequestTracing::new())
-                .wrap(actix_middleware::from_fn(
-                    close_connection_on_shutdown::<G, EVMEntrypointService, _>,
-                ))
+                .wrap(actix_middleware::from_fn(close_connection_on_shutdown::<G, _>))
                 .app_data(rpc_data.clone())
                 .service(
                     web::resource(format!("/{}/contract_state", self.prefix))
@@ -438,11 +432,11 @@ where
                 )
                 .service(
                     web::resource(format!("/{}/health", self.prefix))
-                        .route(web::get().to(rpc::health::<G, EVMEntrypointService>)),
+                        .route(web::get().to(rpc::health::<G>)),
                 )
                 .service(
                     web::resource(format!("/{}/ready", self.prefix))
-                        .route(web::get().to(rpc::ready::<G, EVMEntrypointService>)),
+                        .route(web::get().to(rpc::ready::<G>)),
                 )
                 .service(
                     web::resource(format!("/{}/protocol_systems", self.prefix))
@@ -624,12 +618,10 @@ mod test {
         gw.expect_clone()
             .returning(MockGateway::new);
         let pauses = pauses_of(PauseRegistry::default());
-        let rpc = EthereumRpcClient::new("http://127.0.0.1:1").expect("rpc client");
         let port = free_port();
-        let mut builder =
-            ServicesBuilder::new(gw, rpc, "secret".to_owned(), pauses, Chain::Ethereum)
-                .bind("127.0.0.1")
-                .port(port);
+        let mut builder = ServicesBuilder::new(gw, "secret".to_owned(), pauses, Chain::Ethereum)
+            .bind("127.0.0.1")
+            .port(port);
         if admin_on {
             builder = builder.admin_endpoints();
         }
@@ -662,19 +654,13 @@ mod test {
             });
         let mut registry = PauseRegistry::default();
         registry.apply_for_test("ex", PauseEvent::Pause("c1".to_string()));
-        let rpc = EthereumRpcClient::new("http://127.0.0.1:1").expect("rpc client");
         let port = free_port();
-        let (server, _task) = ServicesBuilder::new(
-            gw,
-            rpc,
-            "secret".to_owned(),
-            pauses_of(registry),
-            Chain::Ethereum,
-        )
-        .bind("127.0.0.1")
-        .port(port)
-        .run()
-        .expect("server starts");
+        let (server, _task) =
+            ServicesBuilder::new(gw, "secret".to_owned(), pauses_of(registry), Chain::Ethereum)
+                .bind("127.0.0.1")
+                .port(port)
+                .run()
+                .expect("server starts");
         let body = r#"{"protocol_system":"ex","component_ids":["c1"]}"#;
         let request = format!(
             "POST /v1/protocol_components HTTP/1.1\r\nHost: localhost\r\n\

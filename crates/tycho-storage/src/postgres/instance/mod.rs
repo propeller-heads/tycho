@@ -22,6 +22,22 @@
 //! `CachedGateway` reads these tables through [`gateway::PostgresGatewayNew`]. A `CachedGateway`
 //! bound to an instance also writes its batches into them; an op that fails fails the whole
 //! batch.
+//!
+//! - No transactions are stored. Versioned rows take their block timestamp and tx index from the
+//!   batch ([`origins`]), and `UpsertTx` writes nothing.
+//! - `public.token.address` is the key of a token (one chain per database), and instance tables
+//!   refer to tokens by it. A token has no `account` row.
+//! - History days come from `tycho.premake_history_partitions()` (pg_cron), not from pg_partman's
+//!   `run_maintenance()`, which makes no day for a partition set without rows.
+//!   `drop_expired_partitions()` drops the expired days of the history tables too.
+//! - A change that does not start after the version it replaces fails the batch (see the module doc
+//!   of `write/versioning.rs`). The old gateway's versioning skips such a change instead, and
+//!   applies two changes of one key with the same start.
+//! - Tests make an instance with `db_fixtures::insert_instance` on a connection from
+//!   `testing::instance_test_connection()`, which runs the instance tests one at a time.
+//!
+//! The gateway on the old tables is off (`#[cfg(old_gateway)]`, never set). The cut-over deletes
+//! it and renames `PostgresGatewayNew` to `PostgresGateway`.
 
 pub mod active;
 pub mod cache;

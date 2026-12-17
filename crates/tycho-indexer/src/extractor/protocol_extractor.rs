@@ -2985,13 +2985,20 @@ impl ExtractorGateway for ExtractorPgGateway {
             .await
     }
 
-    /// Component ids are unique per chain, so the protocol system is left unconstrained.
+    /// Reads the TVL of this extractor's own components: each protocol keeps its components in
+    /// its own instance.
     async fn get_component_tvls<'a>(
         &self,
         component_ids: &[&'a str],
     ) -> Result<HashMap<ComponentId, f64>, StorageError> {
         self.state_gateway
-            .get_component_tvls(&self.chain, None, Some(component_ids), None)
+            .get_component_tvls(
+                &self.chain,
+                Some(self.protocol_system.clone()),
+                None,
+                Some(component_ids),
+                None,
+            )
             .await
             .map(|tvls| tvls.entity)
     }
