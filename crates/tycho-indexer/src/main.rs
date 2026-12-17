@@ -637,6 +637,8 @@ where
 {
     let (registry, refresh) = match PauseRegistry::load(&gateway, &chain, extracted_systems).await {
         Ok(registry) => (registry, true),
+        // Only while the pause read is not ported to the instance tables. Delete this arm with
+        // that port: a later `Unsupported` must not turn the pauses off.
         Err(StorageError::Unsupported(reason)) => {
             warn!(%reason, "The gateway cannot read admin pauses; running with no pauses");
             (PauseRegistry::default(), false)
