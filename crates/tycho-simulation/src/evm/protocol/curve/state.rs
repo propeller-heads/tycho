@@ -1282,18 +1282,127 @@ mod tests {
         }
     }
 
-    /// CryptoSwap pools delegate to the numerical search. That search rejects every target,
-    /// because `get_amount_out` keeps the stored `D` (no `tweak_price` port).
+    /// A CryptoSwap pool with a fee rejects every target below spot: `get_amount_out` keeps the
+    /// stored `D` (no `tweak_price` port), so the price after selling the whole balance is above
+    /// the target.
     #[test]
-    fn test_crypto_variant_delegates_to_numerical() {
+    fn test_crypto_variant_target_below_limit() {
         let (state, token_in, token_out) = two_crypto_ng_state();
         let (params, _) = spot_target_params(&state, &token_in, &token_out, 0.995);
 
         let result = state.query_pool_swap(&params);
+
         let Err(SimulationError::InvalidInput(msg, _)) = result else {
-            panic!("crypto pools must delegate to the numerical search, got {result:?}");
+            panic!("expected InvalidInput, got {result:?}");
         };
-        assert!(msg.contains("< limit"), "expected the numerical search's limit error, got: {msg}");
+        assert!(msg.contains("below reachable limit"), "unexpected message: {msg}");
+    }
+
+    #[test]
+    fn test_quote_cache_does_not_affect_equality() {
+        let (warm, token_in, token_out) = ng_dynamic_fee_state();
+        let cold = warm.clone();
+
+        warm.spot_price(&token_in, &token_out)
+            .unwrap();
+        warm.query_supply_to_price(&token_in, &token_out, [1, 0, 0, 0], [2, 0, 0, 0])
+            .unwrap();
+
+        assert_eq!(warm, cold);
+    }
+
+    #[test]
+    fn test_serialization_skips_the_quote_cache() {
+        let (state, token_in, token_out) = ng_dynamic_fee_state();
+        state
+            .spot_price(&token_in, &token_out)
+            .unwrap();
+
+        let json = serde_json::to_string(&state).unwrap();
+        let restored: CurveState = serde_json::from_str(&json).unwrap();
+
+        assert!(!json.contains("quotes"), "the cache was serialized: {json}");
+        assert_eq!(restored, state);
+    }
+
+    #[test]
+    fn test_cached_invariant_matches_the_pool() {
+        let (state, _, _) = ng_dynamic_fee_state();
+        let cached = state.cached_stable_d();
+
+        assert_eq!(cached, stable_invariant(&state.pool));
+        assert_eq!(state.cached_stable_d(), cached);
+    }
+
+    #[test]
+    fn test_cached_invariant_is_empty_for_crypto_pool() {
+        let (state, _, _) = two_crypto_ng_state();
+
+        assert_eq!(state.cached_stable_d(), None);
+    }
+
+    #[test]
+    fn test_get_amount_out_state_quotes_its_own_pool() {
+        let (state, token_in, token_out) = ng_dynamic_fee_state();
+        state
+            .spot_price(&token_in, &token_out)
+            .unwrap();
+        let swapped = state
+            .get_amount_out(BigUint::from(1_000u128 * WAD), &token_in, &token_out)
+            .unwrap()
+            .new_state;
+        let swapped = swapped
+            .as_any()
+            .downcast_ref::<CurveState>()
+            .unwrap();
+
+        let quoted = swapped
+            .spot_price(&token_in, &token_out)
+            .unwrap();
+
+        let (numerator, denominator) = swapped.pool.spot_price(0, 1).unwrap();
+        assert_eq!(quoted, u256_to_f64(numerator).unwrap() / u256_to_f64(denominator).unwrap());
+        assert_ne!(
+            quoted,
+            state
+                .spot_price(&token_in, &token_out)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn test_delta_transition_resets_the_quote_cache() {
+        let (mut state, token_in, token_out) = v1_two_coin_state();
+        let before = state
+            .spot_price(&token_in, &token_out)
+            .unwrap();
+        let raw = RawPoolState {
+            variant: CurveVariant::StableSwapV1,
+            balances: vec![U256::from(30_000_000u128 * WAD), U256::from(60_000_000u128 * WAD)],
+            amp: U256::from(2000u64),
+            fee: Some(U256::from(1_000_000u64)),
+            token_decimals: vec![18, 18],
+            admin_fee: Some(U256::ZERO),
+            ..Default::default()
+        };
+
+        state
+            .delta_transition(
+                delta(HashMap::from([(
+                    vm::POOL_STATE_ADJUSTED.into(),
+                    encode_raw_state(&raw).unwrap(),
+                )])),
+                &HashMap::new(),
+                &Balances::default(),
+            )
+            .unwrap();
+
+        let (numerator, denominator) = state.pool.spot_price(0, 1).unwrap();
+        let after = state
+            .spot_price(&token_in, &token_out)
+            .unwrap();
+        assert_eq!(after, u256_to_f64(numerator).unwrap() / u256_to_f64(denominator).unwrap());
+        assert_ne!(after, before);
     }
 
     #[test]

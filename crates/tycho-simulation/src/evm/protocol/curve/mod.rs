@@ -12,6 +12,8 @@ mod quote_cache;
 mod state;
 mod swap_to_price;
 mod variant;
+#[cfg(test)]
+mod variant_tests;
 mod vm;
 
 pub use policy::{
