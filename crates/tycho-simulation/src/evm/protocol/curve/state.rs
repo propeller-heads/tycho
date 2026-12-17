@@ -27,10 +27,10 @@ use crate::{
                 adapter::{build_pool, CurveVariant},
                 math::Pool,
                 policy::CurvePolicy,
-                quote_cache::QuoteCache,
+                pool_memo::{Fraction, PoolMemo},
                 swap_to_price::{
                     check_coins, crypto_exchange, stable_invariant, swap_to_price_crypto, Exchange,
-                    Fraction, NormalizedStablePool, PriceSwap, SwapToPriceError, TargetBand,
+                    NormalizedStablePool, SwapToPriceError, TargetBand, TargetPriceSwap,
                 },
                 vm,
             },
@@ -58,9 +58,9 @@ const SUPPORTED_POLICY_VERSION: u64 = 1;
 /// fee hook runs inside the exchange.
 const GRANT_GAS: u64 = 50_000;
 /// Width of the price band that [`ProtocolSim::query_supply_to_price`] solves a StableSwap pool
-/// to, as a fraction of the target. Orders of magnitude below the precision that callers use.
+/// to, as a fraction of the target. A pool with a dynamic fee gets a wider band.
 const STABLE_SUPPLY_TOLERANCE: f64 = 1e-11;
-/// The same band for a CryptoSwap pool, whose spot price is itself a numerical estimate.
+/// The band width for a CryptoSwap pool, whose spot price is itself a numerical estimate.
 const CRYPTO_SUPPLY_TOLERANCE: f64 = 1e-9;
 
 /// A single Curve pool quoted via `curve_math`.
@@ -93,9 +93,9 @@ pub struct CurveState {
     /// How quotes price a swap.
     #[serde(default)]
     pricing: Pricing,
-    /// Values that repeated queries on this state recompute.
+    /// The invariant, spot prices and upper probes that repeated queries on this state recompute.
     #[serde(skip)]
-    quotes: QuoteCache,
+    memo: PoolMemo,
 }
 
 /// How a [`CurveState`] prices a swap.
@@ -129,7 +129,7 @@ impl CurveState {
             admin_fee,
             policy: CurvePolicy::default(),
             pricing: Pricing::Public,
-            quotes: QuoteCache::default(),
+            memo: PoolMemo::default(),
         }
     }
 
@@ -237,11 +237,11 @@ impl CurveState {
 
     /// The StableSwap invariant `D` of the pool, computed once per state. `None` for a CryptoSwap
     /// pool.
-    fn cached_stable_d(&self) -> Option<U256> {
+    fn cached_stable_invariant(&self) -> Option<U256> {
         if self.is_crypto() {
             return None;
         }
-        self.quotes
+        self.memo
             .invariant(|| stable_invariant(&self.pool))
     }
 
@@ -250,9 +250,10 @@ impl CurveState {
         if self.is_crypto() {
             return self.pool.spot_price(i, j);
         }
-        match NormalizedStablePool::new(&self.pool, U256::ZERO, self.cached_stable_d()) {
+        match NormalizedStablePool::new(&self.pool, U256::ZERO, self.cached_stable_invariant()) {
             Ok(pool) => pool.spot_price(i, j),
-            Err(_) => self.pool.spot_price(i, j),
+            Err(SwapToPriceError::UnsupportedVariant) => self.pool.spot_price(i, j),
+            Err(_) => None,
         }
     }
 
@@ -266,7 +267,7 @@ impl CurveState {
                 ))
             });
         }
-        NormalizedStablePool::new(&self.pool, self.admin_fee()?, self.cached_stable_d())
+        NormalizedStablePool::new(&self.pool, self.admin_fee()?, self.cached_stable_invariant())
             .ok()
             .and_then(|pool| pool.exchange(i, j, dx))
             .ok_or_else(|| {
@@ -296,15 +297,15 @@ impl CurveState {
         j: usize,
         band: TargetBand,
         admin_fee: U256,
-    ) -> Result<PriceSwap, SwapToPriceError> {
+    ) -> Result<TargetPriceSwap, SwapToPriceError> {
         let coins = self.pool.balances().len();
         check_coins(coins, i, j)?;
-        let quote = self.quotes.pair(coins, i, j);
+        let memo = self.memo.pair(coins, i, j);
         if self.is_crypto() {
-            return swap_to_price_crypto(&self.pool, i, j, band, quote);
+            return swap_to_price_crypto(&self.pool, i, j, band, memo);
         }
-        NormalizedStablePool::new(&self.pool, admin_fee, self.cached_stable_d())?
-            .swap_to_price(i, j, &band, quote)
+        NormalizedStablePool::new(&self.pool, admin_fee, self.cached_stable_invariant())?
+            .swap_to_price(i, j, &band, memo)
     }
 
     /// The admin fee that the native solver prices a swap with.
@@ -346,7 +347,7 @@ impl CurveState {
                 let new_state = self.state_after(&swap.exchange)?;
                 Ok(Some(PoolSwap::new(
                     u256_to_biguint(swap.amount_in),
-                    u256_to_biguint(swap.exchange.amount),
+                    u256_to_biguint(swap.exchange.amount_out),
                     Box::new(new_state),
                     None,
                 )))
@@ -479,11 +480,10 @@ impl ProtocolSim for CurveState {
         let j = self.coin_index(&token_out.address)?;
         let dx = biguint_to_uint(&amount_in)?;
 
-        // CryptoSwap retains its existing balance-only approximation.
         let exchange = self.exchange(i, j, dx)?;
         let new_state = self.state_after(&exchange)?;
         Ok(GetAmountOutResult::new(
-            u256_to_biguint(exchange.amount),
+            u256_to_biguint(exchange.amount_out),
             self.gas_estimate()
                 .to_biguint()
                 .expect("u64 fits in BigUint"),
@@ -591,7 +591,7 @@ impl ProtocolSim for CurveState {
             }
         }
         self.pool = pool;
-        self.quotes = QuoteCache::default();
+        self.memo = PoolMemo::default();
         self.admin_fee = state.admin_fee;
         Ok(())
     }
@@ -619,9 +619,13 @@ impl ProtocolSim for CurveState {
         }
     }
 
-    /// Answers with the native solver, which prices the swap in U256 without converting through
-    /// `BigUint` or cloning the state. The solved price lies in `[target, target * (1 + t)]`, with
-    /// `t` of 1e-11 for StableSwap and 1e-9 for CryptoSwap pools.
+    /// Returns the input and output amounts that move the pool's price to the target, or `None`
+    /// when the target is above spot, below the pool's limit, or needs no swap or pays no output.
+    ///
+    /// The post-swap price lies in `[target, target * (1 + w)]`, where `w` is 1e-11 for a
+    /// StableSwap pool and 3e-10 at least for a pool with a dynamic fee. A CryptoSwap pool returns
+    /// the nearest input that prices at or above the target when the search does not reach a
+    /// band of 1e-9. When the native solver's math fails, the numerical search answers.
     fn query_supply_to_price(
         &self,
         token_in: &Token,
@@ -642,8 +646,10 @@ impl ProtocolSim for CurveState {
         let solved = TargetBand::new(target_num, target_den, tolerance)
             .and_then(|band| self.native_swap_to_price(i, j, band, admin_fee));
         match solved {
-            Ok(swap) if swap.amount_in.is_zero() || swap.exchange.amount.is_zero() => Ok(None),
-            Ok(swap) => Ok(Some((*swap.amount_in.as_limbs(), *swap.exchange.amount.as_limbs()))),
+            Ok(swap) if swap.amount_in.is_zero() || swap.exchange.amount_out.is_zero() => Ok(None),
+            Ok(swap) => {
+                Ok(Some((*swap.amount_in.as_limbs(), *swap.exchange.amount_out.as_limbs())))
+            }
             Err(
                 SwapToPriceError::TargetAboveSpot |
                 SwapToPriceError::TargetBelowLimit |

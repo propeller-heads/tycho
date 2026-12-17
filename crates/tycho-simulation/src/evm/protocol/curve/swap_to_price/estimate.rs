@@ -3,7 +3,7 @@
 
 use alloy_primitives::U256;
 
-use super::{NormalizedStablePool, MAX_BOUND_DOUBLINGS, MAX_BOUND_HALVINGS, MAX_COINS};
+use super::{LastMoved, NormalizedStablePool, MAX_BOUND_DOUBLINGS, MAX_BOUND_HALVINGS, MAX_COINS};
 use crate::evm::protocol::u256_num::u256_to_f64;
 
 const FEE_SCALE: f64 = 1e10;
@@ -20,19 +20,11 @@ const INVARIANT_STEPS: usize = 2;
 const PROBE_SHARE: f64 = 1e-6;
 
 /// An input amount whose modelled price is at the aim, and the price slope there.
-pub(super) struct Estimate {
+pub(super) struct AmountInEstimate {
     pub amount_in: f64,
     /// The change in the price, as a fraction of the aim, per relative change of `amount_in`.
     /// Negative.
     pub slope: f64,
-}
-
-/// The bracket endpoint that the last false-position step moved.
-#[derive(PartialEq)]
-enum Moved {
-    Neither,
-    Lo,
-    Hi,
 }
 
 /// A StableSwap pool in f64, in the units of [`NormalizedStablePool`].
@@ -48,7 +40,6 @@ pub(super) struct PriceEstimator {
     fee: f64,
     /// The off-peg fee multiplier as a ratio. Values of 1 or below leave the fee flat.
     fee_multiplier: f64,
-    has_dynamic_fee: bool,
     admin_fee: f64,
 }
 
@@ -56,19 +47,18 @@ impl PriceEstimator {
     /// Returns `None` when a pool value does not fit f64.
     pub(super) fn new(pool: &NormalizedStablePool<'_>) -> Option<Self> {
         let coins = pool.balances.len();
+        let coins_f = f64::from(u32::try_from(coins).ok()?);
         let to_f64 = |value: U256| u256_to_f64(value).ok();
         let mut estimator = Self {
             coins,
-            coins_f: f64::from(u32::try_from(coins).ok()?),
+            coins_f,
             xp: [0.0; MAX_COINS],
             rates: [0.0; MAX_COINS],
             balances: [0.0; MAX_COINS],
             d: to_f64(pool.d)?,
-            ann: to_f64(pool.amp)? * f64::from(u32::try_from(coins).ok()?) /
-                to_f64(pool.math.a_precision)?,
+            ann: to_f64(pool.amp)? * coins_f / to_f64(pool.math.a_precision)?,
             fee: to_f64(pool.fee)? / FEE_SCALE,
             fee_multiplier: to_f64(pool.offpeg_fee_multiplier)? / FEE_SCALE,
-            has_dynamic_fee: pool.math.dynamic_fee.is_some(),
             admin_fee: to_f64(pool.admin_fee)? / FEE_SCALE,
         };
         for k in 0..coins {
@@ -82,13 +72,13 @@ impl PriceEstimator {
     /// Finds the input of coin `i` that brings the price of `i` in coin `j` to `aim_price`,
     /// starting from the pre-swap price `spot_price`. Returns `None` when the model does not
     /// bracket the aim.
-    pub(super) fn estimate(
+    pub(super) fn estimate_amount_in(
         &self,
         i: usize,
         j: usize,
         aim_price: f64,
         spot_price: f64,
-    ) -> Option<Estimate> {
+    ) -> Option<AmountInEstimate> {
         let residual = |amount_in: f64| {
             self.price_after(i, j, amount_in)
                 .map(|price| price / aim_price - 1.0)
@@ -99,7 +89,7 @@ impl PriceEstimator {
         }
         let ((mut lo, mut g_lo), (mut hi, mut g_hi)) = self.bracket(i, g_spot, residual)?;
 
-        let mut moved = Moved::Neither;
+        let mut moved = LastMoved::Neither;
         let mut amount_in = hi;
         let mut g_at_amount = g_hi;
         for _ in 0..MAX_ESTIMATE_ITERATIONS {
@@ -114,20 +104,20 @@ impl PriceEstimator {
                 break;
             }
             if g_at_amount > 0.0 {
-                if moved == Moved::Lo {
+                if moved == LastMoved::Lo {
                     g_hi *= 0.5;
                 }
-                (lo, g_lo, moved) = (amount_in, g_at_amount, Moved::Lo);
+                (lo, g_lo, moved) = (amount_in, g_at_amount, LastMoved::Lo);
             } else {
-                if moved == Moved::Hi {
+                if moved == LastMoved::Hi {
                     g_lo *= 0.5;
                 }
-                (hi, g_hi, moved) = (amount_in, g_at_amount, Moved::Hi);
+                (hi, g_hi, moved) = (amount_in, g_at_amount, LastMoved::Hi);
             }
         }
         let stepped = residual(amount_in * (1.0 + SLOPE_STEP))?;
         let slope = (stepped - g_at_amount) / SLOPE_STEP;
-        (slope.is_finite() && slope < 0.0).then_some(Estimate { amount_in, slope })
+        (slope.is_finite() && slope < 0.0).then_some(AmountInEstimate { amount_in, slope })
     }
 
     /// Returns two inputs `(lo, g_lo)` and `(hi, g_hi)` whose residuals `g` straddle zero. A
@@ -245,7 +235,7 @@ impl PriceEstimator {
     /// The fee rate for a swap between normalized balances `xi` and `xj`. A dynamic fee rounds
     /// down to a whole unit of `1 / FEE_SCALE`, as the pool's integer math does.
     fn fee_rate(&self, xi: f64, xj: f64) -> f64 {
-        if !self.has_dynamic_fee || self.fee_multiplier <= 1.0 {
+        if self.fee_multiplier <= 1.0 {
             return self.fee;
         }
         let sum = xi + xj;

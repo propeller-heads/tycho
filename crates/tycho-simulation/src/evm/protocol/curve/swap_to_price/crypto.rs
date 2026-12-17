@@ -1,15 +1,15 @@
-//! Swap-to-price for CryptoSwap pools, on the same price the generic numerical search uses: the
-//! spot price of the pool after a balance-only swap update.
+//! Swap-to-price for CryptoSwap pools. The price is the one the numerical search in
+//! `query_pool_swap` uses: the spot price of the pool after a balance-only swap update.
 
 use alloy_primitives::U256;
 
 use super::{
-    check_coins, false_position, fraction_cmp, Bracket, CoinAmounts, Exchange, Fraction, PriceSwap,
-    Priced, SwapToPriceError, TargetBand, MAX_BOUND_HALVINGS,
+    check_coins, false_position, fraction_cmp, Bracket, CoinAmounts, Exchange, Fraction,
+    PricedExchange, SwapToPriceError, TargetBand, TargetPriceSwap, MAX_BOUND_HALVINGS,
 };
 use crate::evm::protocol::curve::{
     math::Pool,
-    quote_cache::{PairQuote, UpperProbe},
+    pool_memo::{PairMemo, UpperProbe},
 };
 
 /// Returns the output of selling `dx` of coin `i` for coin `j`, and the pool balances after it.
@@ -24,11 +24,11 @@ pub(in crate::evm::protocol::curve) fn crypto_exchange(
     let mut balances = CoinAmounts::from_slice(pool.balances())?;
     balances[i] = balances[i].checked_add(dx)?;
     balances[j] = balances[j].saturating_sub(amount);
-    Some(Exchange { amount, balances })
+    Some(Exchange { amount_out: amount, balances })
 }
 
 /// Returns the exchange for `dx` and the spot price of the pool after it.
-fn priced_after(pool: &Pool, i: usize, j: usize, dx: U256) -> Option<Priced> {
+fn priced_after(pool: &Pool, i: usize, j: usize, dx: U256) -> Option<PricedExchange> {
     let exchange = crypto_exchange(pool, i, j, dx)?;
     let mut next = pool.clone();
     next.set_balance(i, exchange.balances[i])
@@ -36,7 +36,7 @@ fn priced_after(pool: &Pool, i: usize, j: usize, dx: U256) -> Option<Priced> {
     next.set_balance(j, exchange.balances[j])
         .ok()?;
     let price = next.spot_price(i, j)?;
-    Some(Priced { price, exchange })
+    Some(PricedExchange { price, exchange })
 }
 
 /// Probes the price after selling the balance of coin `i`, the soft limit of `get_limits`. The
@@ -57,7 +57,7 @@ fn upper_probe(pool: &Pool, i: usize, j: usize) -> Option<UpperProbe> {
 
 /// Returns the amount of coin `i` to sell so that the price of `i` in coin `j` lands in `band`,
 /// or the nearest amount above the target when the search does not reach the band. A target
-/// equal to spot returns zero. `quote` memoizes the pre-swap spot price and the upper probe.
+/// equal to spot returns zero. `memo` memoizes the pre-swap spot price and the upper probe.
 ///
 /// # Errors
 ///
@@ -70,11 +70,11 @@ pub(in crate::evm::protocol::curve) fn swap_to_price_crypto(
     i: usize,
     j: usize,
     band: TargetBand,
-    quote: &PairQuote,
-) -> Result<PriceSwap, SwapToPriceError> {
+    memo: &PairMemo,
+) -> Result<TargetPriceSwap, SwapToPriceError> {
     check_coins(pool.balances().len(), i, j)?;
     let band = band.with_nearest_above();
-    let spot: Fraction = quote
+    let spot: Fraction = memo
         .spot(|| pool.spot_price(i, j))
         .ok_or(SwapToPriceError::MathFailed)?;
     match fraction_cmp(&spot, band.num, band.den) {
@@ -82,12 +82,12 @@ pub(in crate::evm::protocol::curve) fn swap_to_price_crypto(
         std::cmp::Ordering::Equal => {
             let balances = CoinAmounts::from_slice(pool.balances())
                 .ok_or(SwapToPriceError::UnsupportedVariant)?;
-            let exchange = Exchange { amount: U256::ZERO, balances };
-            return Ok(PriceSwap { amount_in: U256::ZERO, exchange });
+            let exchange = Exchange { amount_out: U256::ZERO, balances };
+            return Ok(TargetPriceSwap { amount_in: U256::ZERO, exchange });
         }
         std::cmp::Ordering::Greater => {}
     }
-    let upper = quote
+    let upper = memo
         .upper_probe(|| upper_probe(pool, i, j))
         .ok_or(SwapToPriceError::MathFailed)?;
     let upper_excess = band.excess(&upper.price);
@@ -97,13 +97,13 @@ pub(in crate::evm::protocol::curve) fn swap_to_price_crypto(
     let price_at = |amount_in| priced_after(pool, i, j, amount_in);
     if upper_excess >= 0.0 {
         let priced = price_at(upper.amount_in).ok_or(SwapToPriceError::MathFailed)?;
-        return Ok(PriceSwap { amount_in: upper.amount_in, exchange: priced.exchange });
+        return Ok(TargetPriceSwap { amount_in: upper.amount_in, exchange: priced.exchange });
     }
     let bracket = Bracket::new(
         U256::ZERO,
         upper.amount_in,
-        band.excess(&spot) - band.aim(),
-        upper_excess - band.aim(),
+        band.excess(&spot) - band.aim_excess(),
+        upper_excess - band.aim_excess(),
     );
     false_position(price_at, &band, bracket)
 }

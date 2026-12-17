@@ -37,8 +37,8 @@ const IQI_THRESHOLD: f64 = 0.01;
 /// without a width the search would run all its iterations.
 const ZERO_TOLERANCE_WIDTH: f64 = 1e-12;
 
-/// The width of the price band `[target, target * (1 + width)]` that answers a query with
-/// `tolerance`. Tolerance 0 asks for the narrowest band that f64 prices can land in.
+/// The width of the price band `[target, target * (1 + width)]` for `tolerance`. Tolerance 0 gets
+/// [`ZERO_TOLERANCE_WIDTH`].
 pub(crate) fn tolerance_width(tolerance: f64) -> f64 {
     if tolerance == 0.0 {
         ZERO_TOLERANCE_WIDTH

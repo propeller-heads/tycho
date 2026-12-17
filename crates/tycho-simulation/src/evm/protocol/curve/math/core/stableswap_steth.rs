@@ -21,9 +21,9 @@ pub fn get_d(xp: &[U256], amp: U256) -> Option<U256> {
     get_d_from(xp, amp, None)
 }
 
-/// Computes `D` like [`get_d`], starting Newton's iteration from `d_start` when it is
-/// non-zero. A start near the answer converges in fewer iterations, to a value within a wei or two
-/// of the one [`get_d`] returns.
+/// Computes `D` like [`get_d`], using a nonzero `d_start` as the initial guess for Newton's
+/// method. A guess close to `D` takes fewer iterations and gives a result within 2 wei of
+/// [`get_d`].
 pub fn get_d_from(xp: &[U256], amp: U256, d_start: Option<U256>) -> Option<U256> {
     let n = U256::from(xp.len());
 

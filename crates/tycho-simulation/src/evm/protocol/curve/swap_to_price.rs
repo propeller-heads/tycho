@@ -21,7 +21,7 @@ use crate::evm::{
     protocol::{
         curve::{
             math::{core, Pool},
-            quote_cache::PairQuote,
+            pool_memo::{Fraction, PairMemo},
         },
         u256_num::u256_to_f64,
     },
@@ -35,7 +35,7 @@ const MAX_ITERATIONS: usize = 32;
 const MAX_BOUND_HALVINGS: usize = 4;
 /// Maximum doublings of the upper search bound while the price there stays above the band.
 const MAX_BOUND_DOUBLINGS: usize = 4;
-/// Maximum exact evaluations that settle an f64 estimate before the search starts over.
+/// Maximum exact correction steps after the first exact evaluation of an f64 estimate.
 const MAX_REFINEMENTS: usize = 4;
 /// The most coins one Curve pool holds.
 const MAX_COINS: usize = 8;
@@ -47,7 +47,8 @@ const DYNAMIC_FEE_BAND_WIDTH: f64 = 3e-10;
 /// Error returned by the swap-to-price solvers.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SwapToPriceError {
-    /// The pool has more coins than the solver holds.
+    /// The solver holds no such pool: a CryptoSwap pool given to the StableSwap solver, a pool
+    /// with more than eight coins, or one with fewer rates than balances.
     #[error("no native swap-to-price solver for this pool variant")]
     UnsupportedVariant,
     /// Selling coin `i` only lowers the price, so no swap reaches a target above spot.
@@ -67,9 +68,6 @@ pub enum SwapToPriceError {
 type GetDFromFn = fn(&[U256], U256, Option<U256>) -> Option<U256>;
 type GetYFn = fn(usize, usize, U256, &[U256], U256, U256) -> Option<U256>;
 type DynamicFeeFn = fn(U256, U256, U256, U256) -> U256;
-
-/// A price as `(numerator, denominator)`.
-pub(super) type Fraction = (U256, U256);
 
 /// One amount per pool coin, stored inline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,19 +108,19 @@ impl DerefMut for CoinAmounts {
 /// The output of one swap and the pool balances after it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Exchange {
-    pub amount: U256,
+    pub amount_out: U256,
     pub balances: CoinAmounts,
 }
 
 /// An exchange and the pool's marginal price after it.
-pub(super) struct Priced {
+pub(super) struct PricedExchange {
     pub price: Fraction,
     pub exchange: Exchange,
 }
 
 /// The input that moves a pool's price to the target, and the exchange it makes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct PriceSwap {
+pub(super) struct TargetPriceSwap {
     pub amount_in: U256,
     pub exchange: Exchange,
 }
@@ -224,17 +222,18 @@ pub(super) fn stable_invariant(pool: &Pool) -> Option<U256> {
 
 impl<'p> NormalizedStablePool<'p> {
     /// Builds the solver view of `pool`, with `admin_fee` as the admin share of the output fee
-    /// scaled by 1e10. `cached_d` is the pool's invariant when the caller already holds it.
+    /// scaled by 1e10. `cached_invariant` is the pool's invariant when the caller already holds it.
     ///
     /// # Errors
     ///
-    /// Returns [`SwapToPriceError::UnsupportedVariant`] for a CryptoSwap pool or a pool with more
-    /// than [`MAX_COINS`] coins, [`SwapToPriceError::InvalidInput`] when `admin_fee` exceeds the
-    /// fee denominator, and [`SwapToPriceError::MathFailed`] when the pool math fails.
+    /// Returns [`SwapToPriceError::UnsupportedVariant`] for a CryptoSwap pool, a pool with more
+    /// than [`MAX_COINS`] coins or a pool with fewer rates than balances,
+    /// [`SwapToPriceError::InvalidInput`] when `admin_fee` exceeds the fee denominator, and
+    /// [`SwapToPriceError::MathFailed`] when the pool math fails.
     pub(super) fn new(
         pool: &'p Pool,
         admin_fee: U256,
-        cached_d: Option<U256>,
+        cached_invariant: Option<U256>,
     ) -> Result<Self, SwapToPriceError> {
         if admin_fee > FEE_DENOMINATOR {
             return Err(SwapToPriceError::InvalidInput(format!(
@@ -246,7 +245,7 @@ impl<'p> NormalizedStablePool<'p> {
         normalized.xp = normalized
             .normalize(normalized.balances)
             .ok_or(SwapToPriceError::MathFailed)?;
-        normalized.d = match cached_d {
+        normalized.d = match cached_invariant {
             Some(d) => d,
             None => (normalized.math.get_d_from)(&normalized.xp, normalized.amp, None)
                 .ok_or(SwapToPriceError::MathFailed)?,
@@ -254,7 +253,8 @@ impl<'p> NormalizedStablePool<'p> {
         Ok(normalized)
     }
 
-    /// Returns `None` for CryptoSwap variants and pools with more than [`MAX_COINS`] coins.
+    /// Returns `None` for CryptoSwap variants, pools with more than [`MAX_COINS`] coins and pools
+    /// with fewer rates than balances.
     fn from_pool(pool: &'p Pool) -> Option<Self> {
         let borrowed = |rates: &'p Vec<U256>| Cow::Borrowed(rates.as_slice());
         let (balances, rates, amp, fee, offpeg_fee_multiplier, math) = match pool {
@@ -307,7 +307,7 @@ impl<'p> NormalizedStablePool<'p> {
     }
 
     /// Returns the amount of coin `i` to sell so that the price of `i` in coin `j` lands in `band`.
-    /// A target equal to spot returns zero. `quote` memoizes the pre-swap spot price of the pair.
+    /// A target equal to spot returns zero. `memo` memoizes the pre-swap spot price of the pair.
     ///
     /// # Errors
     ///
@@ -321,11 +321,11 @@ impl<'p> NormalizedStablePool<'p> {
         i: usize,
         j: usize,
         band: &TargetBand,
-        quote: &PairQuote,
-    ) -> Result<PriceSwap, SwapToPriceError> {
+        memo: &PairMemo,
+    ) -> Result<TargetPriceSwap, SwapToPriceError> {
         check_coins(self.balances.len(), i, j)?;
         let band = &self.widen(*band);
-        let spot = quote
+        let spot = memo
             .spot(|| self.spot_price(i, j))
             .ok_or(SwapToPriceError::MathFailed)?;
         match fraction_cmp(&spot, band.num, band.den) {
@@ -334,7 +334,7 @@ impl<'p> NormalizedStablePool<'p> {
                 let exchange = self
                     .exchange(i, j, U256::ZERO)
                     .ok_or(SwapToPriceError::MathFailed)?;
-                return Ok(PriceSwap { amount_in: U256::ZERO, exchange });
+                return Ok(TargetPriceSwap { amount_in: U256::ZERO, exchange });
             }
             Ordering::Greater => {}
         }
@@ -344,10 +344,11 @@ impl<'p> NormalizedStablePool<'p> {
         self.search_exactly(i, j, band, &spot)
     }
 
-    /// Returns `band`, widened to the narrowest band this pool's price can land in.
-    pub(super) fn widen(&self, band: TargetBand) -> TargetBand {
-        if self.math.dynamic_fee.is_some() {
-            band.at_least(DYNAMIC_FEE_BAND_WIDTH)
+    /// Returns `band`, widened to the narrowest band this pool's price can land in. Only a fee
+    /// that varies with the pool balances makes the price jump.
+    fn widen(&self, band: TargetBand) -> TargetBand {
+        if self.offpeg_fee_multiplier > FEE_DENOMINATOR {
+            TargetBand { min_width: DYNAMIC_FEE_BAND_WIDTH, ..band }
         } else {
             band
         }
@@ -361,22 +362,25 @@ impl<'p> NormalizedStablePool<'p> {
         j: usize,
         band: &TargetBand,
         spot: &Fraction,
-    ) -> Option<PriceSwap> {
+    ) -> Option<TargetPriceSwap> {
         let estimator = PriceEstimator::new(self)?;
-        let aim_price = fraction_to_f64(&(band.num, band.den))? * (1.0 + band.aim());
-        let estimate = estimator.estimate(i, j, aim_price, fraction_to_f64(spot)?)?;
+        let aim_price = fraction_to_f64(&(band.num, band.den))? * (1.0 + band.aim_excess());
+        let estimate = estimator.estimate_amount_in(i, j, aim_price, fraction_to_f64(spot)?)?;
         let mut amount_in = f64_to_amount(estimate.amount_in)?;
         for _ in 0..=MAX_REFINEMENTS {
-            let d_hint = u256_to_f64(amount_in)
+            let invariant_hint = u256_to_f64(amount_in)
                 .ok()
                 .and_then(|amount| estimator.invariant_after(i, j, amount))
                 .and_then(|d| U256::try_from(d).ok());
-            let priced = self.post_swap_price(i, j, amount_in, d_hint)?;
+            let priced = self.post_swap_price(i, j, amount_in, invariant_hint)?;
             let excess = band.excess(&priced.price);
-            if !priced.exchange.amount.is_zero() && excess >= 0.0 && excess <= band.accept_upper() {
-                return Some(PriceSwap { amount_in, exchange: priced.exchange });
+            if !priced.exchange.amount_out.is_zero() &&
+                excess >= 0.0 &&
+                excess <= band.max_accepted_excess()
+            {
+                return Some(TargetPriceSwap { amount_in, exchange: priced.exchange });
             }
-            let relative_step = -(excess - band.aim()) / estimate.slope;
+            let relative_step = -(excess - band.aim_excess()) / estimate.slope;
             amount_in = step_amount(amount_in, relative_step)?;
         }
         None
@@ -390,12 +394,12 @@ impl<'p> NormalizedStablePool<'p> {
         j: usize,
         band: &TargetBand,
         spot: &Fraction,
-    ) -> Result<PriceSwap, SwapToPriceError> {
+    ) -> Result<TargetPriceSwap, SwapToPriceError> {
         let price_at = |amount_in| self.post_swap_price(i, j, amount_in, None);
         let (hi, priced) = self
             .upper_bound(i, j)
             .ok_or(SwapToPriceError::MathFailed)?;
-        let spot_residual = band.excess(spot) - band.aim();
+        let spot_residual = band.excess(spot) - band.aim_excess();
         match expand_bound(price_at, band, spot_residual, hi, priced)? {
             SearchStart::InBand(swap) => Ok(swap),
             SearchStart::Bracket(bracket) => false_position(price_at, band, bracket),
@@ -404,7 +408,7 @@ impl<'p> NormalizedStablePool<'p> {
 
     /// Returns the first upper search bound and the post-swap price there. The bound starts at
     /// the balance of coin `i`, the soft limit of `get_limits`, and halves while the math fails.
-    fn upper_bound(&self, i: usize, j: usize) -> Option<(U256, Priced)> {
+    fn upper_bound(&self, i: usize, j: usize) -> Option<(U256, PricedExchange)> {
         let mut hi = self.balances[i];
         for _ in 0..MAX_BOUND_HALVINGS {
             if hi.is_zero() {
@@ -434,13 +438,10 @@ impl<'p> NormalizedStablePool<'p> {
     /// Returns the output of selling `dx` of coin `i` for coin `j`, and the pricing balances
     /// after it, which exclude the admin share of the output fee.
     pub(super) fn exchange(&self, i: usize, j: usize, dx: U256) -> Option<Exchange> {
-        let n = self.balances.len();
-        if i == j || i >= n || j >= n {
-            return None;
-        }
+        check_coins(self.balances.len(), i, j).ok()?;
         let mut balances = CoinAmounts::from_slice(self.balances)?;
         if dx.is_zero() {
-            return Some(Exchange { amount: U256::ZERO, balances });
+            return Some(Exchange { amount_out: U256::ZERO, balances });
         }
         let xp = &self.xp;
         let x_new = xp[i].checked_add(dx.checked_mul(self.rates[i])? / PRECISION)?;
@@ -478,24 +479,25 @@ impl<'p> NormalizedStablePool<'p> {
                 .checked_sub(amount)?
                 .checked_sub(admin)?;
         }
-        Some(Exchange { amount, balances })
+        Some(Exchange { amount_out: amount, balances })
     }
 
     /// Returns the exchange for `dx` and the post-exchange marginal price, using balances net of
-    /// admin fees. `d_hint` is a guess of the invariant after the exchange, which saves Newton
-    /// iterations when it is near.
+    /// admin fees. `invariant_hint` is a guess of the invariant after the exchange, which saves
+    /// Newton iterations when it is near.
     fn post_swap_price(
         &self,
         i: usize,
         j: usize,
         dx: U256,
-        d_hint: Option<U256>,
-    ) -> Option<Priced> {
+        invariant_hint: Option<U256>,
+    ) -> Option<PricedExchange> {
         let exchange = self.exchange(i, j, dx)?;
         let post_xp = self.normalize(&exchange.balances)?;
-        let post_d = (self.math.get_d_from)(&post_xp, self.amp, Some(d_hint.unwrap_or(self.d)))?;
+        let post_d =
+            (self.math.get_d_from)(&post_xp, self.amp, Some(invariant_hint.unwrap_or(self.d)))?;
         let price = self.price_fraction(&post_xp, &exchange.balances, post_d, i, j)?;
-        Some(Priced { price, exchange })
+        Some(PricedExchange { price, exchange })
     }
 
     /// Returns the spot price of the pool before any swap.
@@ -576,7 +578,7 @@ fn step_amount(amount_in: U256, relative_step: f64) -> Option<U256> {
 )]
 enum SearchStart {
     /// The price at this probed input is already in the band.
-    InBand(PriceSwap),
+    InBand(TargetPriceSwap),
     Bracket(Bracket),
 }
 
@@ -590,22 +592,22 @@ enum SearchStart {
 /// Returns [`SwapToPriceError::TargetBelowLimit`] when the price stays above the band after
 /// [`MAX_BOUND_DOUBLINGS`] doublings, or when the bound overflows.
 fn expand_bound(
-    price_at: impl Fn(U256) -> Option<Priced>,
+    price_at: impl Fn(U256) -> Option<PricedExchange>,
     band: &TargetBand,
     spot_residual: f64,
     mut hi: U256,
-    mut priced: Priced,
+    mut priced: PricedExchange,
 ) -> Result<SearchStart, SwapToPriceError> {
     let mut lo = U256::ZERO;
     let mut g_lo = spot_residual;
     let mut doublings = 0;
     loop {
         if band.contains(&priced.price) {
-            let swap = PriceSwap { amount_in: hi, exchange: priced.exchange };
+            let swap = TargetPriceSwap { amount_in: hi, exchange: priced.exchange };
             return Ok(SearchStart::InBand(swap));
         }
         let excess = band.excess(&priced.price);
-        let g_hi = excess - band.aim();
+        let g_hi = excess - band.aim_excess();
         if excess < 0.0 {
             return Ok(SearchStart::Bracket(Bracket::new(lo, hi, g_lo, g_hi)));
         }
@@ -627,10 +629,10 @@ fn expand_bound(
 
 /// Illinois false position on `g(dx) = excess(dx) - aim`, with `g(lo) > 0` and `g(hi) < 0`.
 fn false_position(
-    price_at: impl Fn(U256) -> Option<Priced>,
+    price_at: impl Fn(U256) -> Option<PricedExchange>,
     band: &TargetBand,
     mut bracket: Bracket,
-) -> Result<PriceSwap, SwapToPriceError> {
+) -> Result<TargetPriceSwap, SwapToPriceError> {
     let mut best: Option<BestPoint> = None;
     for _ in 0..MAX_ITERATIONS {
         if bracket.is_closed() {
@@ -643,16 +645,19 @@ fn false_position(
         };
         let excess = band.excess(&priced.price);
         if excess < 0.0 {
-            bracket.move_hi(dx, excess - band.aim());
+            bracket.move_hi(dx, excess - band.aim_excess());
             continue;
         }
-        if !priced.exchange.amount.is_zero() {
-            if excess <= band.accept_upper() {
-                return Ok(PriceSwap { amount_in: dx, exchange: priced.exchange });
+        if !priced.exchange.amount_out.is_zero() {
+            if excess <= band.max_accepted_excess() {
+                return Ok(TargetPriceSwap { amount_in: dx, exchange: priced.exchange });
             }
-            best = Some(BestPoint { amount_in: dx, excess, exchange: priced.exchange });
+            best = Some(BestPoint {
+                swap: TargetPriceSwap { amount_in: dx, exchange: priced.exchange },
+                excess,
+            });
         }
-        bracket.move_lo(dx, excess - band.aim());
+        bracket.move_lo(dx, excess - band.aim_excess());
     }
     BestPoint::accept(best, band, bracket.is_closed())
 }
@@ -670,7 +675,8 @@ pub(super) struct TargetBand {
 }
 
 impl TargetBand {
-    /// The band `[num / den, num / den * (1 + tolerance)]`.
+    /// The band `[num / den, num / den * (1 + width)]`, where `width` is `tolerance` or the
+    /// widths that [`TargetBand::width`] substitutes.
     ///
     /// # Errors
     ///
@@ -687,11 +693,6 @@ impl TargetBand {
     /// Returns the band with the nearest-point fallback of [`BestPoint::accept`] switched on.
     pub(super) fn with_nearest_above(self) -> Self {
         Self { nearest_above: true, ..self }
-    }
-
-    /// Returns the band, at least `min_width` wide.
-    fn at_least(self, min_width: f64) -> Self {
-        Self { min_width, ..self }
     }
 
     /// The band width as a fraction of the target. Tolerance 0 gets the width of
@@ -718,18 +719,18 @@ impl TargetBand {
     }
 
     /// Accepts only the lower half of the band, so caller-side f64 rounding stays in the band.
-    fn accept_upper(&self) -> f64 {
+    fn max_accepted_excess(&self) -> f64 {
         0.5 * self.width()
     }
 
-    fn aim(&self) -> f64 {
+    fn aim_excess(&self) -> f64 {
         0.25 * self.width()
     }
 }
 
 /// The bracket endpoint that the last false-position step moved.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum LastMoved {
+pub(super) enum LastMoved {
     Neither,
     Lo,
     Hi,
@@ -784,9 +785,8 @@ impl Bracket {
 
 /// The evaluated input with the smallest price at or above the target.
 struct BestPoint {
-    amount_in: U256,
+    swap: TargetPriceSwap,
     excess: f64,
-    exchange: Exchange,
 }
 
 impl BestPoint {
@@ -797,7 +797,7 @@ impl BestPoint {
         best: Option<Self>,
         band: &TargetBand,
         bracket_closed: bool,
-    ) -> Result<PriceSwap, SwapToPriceError> {
+    ) -> Result<TargetPriceSwap, SwapToPriceError> {
         let Some(best) = best else {
             return Err(SwapToPriceError::MathFailed);
         };
@@ -806,7 +806,7 @@ impl BestPoint {
         if !(in_band || exact_limit || band.nearest_above) {
             return Err(SwapToPriceError::MathFailed);
         }
-        Ok(PriceSwap { amount_in: best.amount_in, exchange: best.exchange })
+        Ok(best.swap)
     }
 }
 
