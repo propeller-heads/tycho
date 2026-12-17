@@ -1654,9 +1654,7 @@ mod test_serial_db {
     use std::collections::HashSet;
     use std::{slice, str::FromStr, time::Duration};
 
-    use diesel::prelude::*;
-    #[cfg(old_gateway)]
-    use diesel::{sql_query, QueryableByName};
+    use diesel::{prelude::*, sql_query, QueryableByName};
     use diesel_async::RunQueryDsl;
     #[cfg(old_gateway)]
     use tycho_common::models::ChangeType;
@@ -3458,6 +3456,57 @@ mod test_serial_db {
         .await;
     }
 
+    #[test_log::test(tokio::test)]
+    async fn test_instance_write_waiting_on_a_concurrent_claim_is_fenced() {
+        run_against_db(|connection_pool| async move {
+            let (cached_gw, _instance, handle) = setup_instance_gateway(&connection_pool).await;
+            let claimed = cached_gw
+                .instance_gateway
+                .claimed_epoch
+                .get()
+                .expect("the setup claims an epoch");
+            let db_url =
+                std::env::var("DATABASE_URL").expect("Database URL must be set for testing");
+            // A dedicated connection: when the test panics before the commit, dropping it closes
+            // the socket and Postgres rolls the claim back. A pooled connection would return to
+            // the pool with the epoch row still locked.
+            let mut claimer = AsyncPgConnection::establish(&db_url)
+                .await
+                .expect("Failed to connect to the database");
+            sql_query("BEGIN")
+                .execute(&mut claimer)
+                .await
+                .expect("Failed to begin the claim");
+            let newer_epoch = writer_epoch::ClaimedEpoch::default()
+                .increment_writer_epoch(&mut claimer)
+                .await
+                .expect("second writer should claim");
+            let mut connection = connection_pool
+                .get()
+                .await
+                .expect("Failed to get a connection from the pool");
+
+            let (res, ()) = tokio::join!(write_block_1(&cached_gw), async {
+                // The write blocks on the epoch row until the claim commits.
+                await_lock_waiter(&mut connection).await;
+                sql_query("COMMIT")
+                    .execute(&mut claimer)
+                    .await
+                    .expect("Failed to commit the claim");
+            });
+            handle.abort();
+
+            assert_eq!(res, Err(StorageError::Fenced { claimed, current: newer_epoch }));
+            assert!(
+                stored_block_hashes(&mut connection)
+                    .await
+                    .is_empty(),
+                "a fenced write must not reach the database"
+            );
+        })
+        .await;
+    }
+
     #[derive(diesel::QueryableByName)]
     struct Setting {
         #[diesel(sql_type = diesel::sql_types::Text)]
@@ -4627,14 +4676,12 @@ mod test_serial_db {
         os_rx
     }
 
-    #[cfg(old_gateway)]
     #[derive(QueryableByName)]
     struct BigIntRow {
         #[diesel(sql_type = diesel::sql_types::BigInt)]
         value: i64,
     }
 
-    #[cfg(old_gateway)]
     /// Waits until a backend of this database blocks on another transaction's row lock.
     async fn await_lock_waiter(conn: &mut AsyncPgConnection) {
         const TIMEOUT: Duration = Duration::from_secs(10);
