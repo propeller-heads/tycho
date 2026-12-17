@@ -15,9 +15,11 @@ use substreams_helper::hex::Hexable;
 
 #[substreams::handlers::map]
 pub fn map_events(
+    params: String,
     block: eth::Block,
     pools_store: StoreGetProto<Pool>,
 ) -> Result<Events, anyhow::Error> {
+    let pool_manager = parse_pool_manager(&params);
     let mut pool_manager_events = block
         .transaction_traces
         .into_iter()
@@ -31,6 +33,7 @@ pub fn map_events(
             receipt
                 .logs
                 .iter()
+                .filter(|log| log.address == pool_manager)
                 .filter_map(|log| log_to_event(log, &tx, &pools_store))
                 .collect::<Vec<_>>()
         })
@@ -39,6 +42,14 @@ pub fn map_events(
     pool_manager_events.sort_unstable_by_key(|e| e.log_ordinal);
 
     Ok(Events { pool_events: pool_manager_events })
+}
+
+/// Parses the `PoolManager` address param, hex with or without a `0x` prefix.
+fn parse_pool_manager(params: &str) -> Vec<u8> {
+    let address = hex::decode(params.trim_start_matches("0x"))
+        .unwrap_or_else(|e| panic!("map_events param `{params}` is not hex: {e}"));
+    assert_eq!(address.len(), 20, "map_events param `{params}` is not a 20-byte address");
+    address
 }
 
 fn log_to_event(
