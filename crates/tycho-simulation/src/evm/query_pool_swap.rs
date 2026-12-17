@@ -32,6 +32,20 @@ use crate::utils::decimals_scale;
 
 const MAX_ITERATIONS: u32 = 30;
 const IQI_THRESHOLD: f64 = 0.01;
+/// The width of the accepted price band, as a fraction of the target, when the caller passes
+/// tolerance 0. A price that lands on the target exactly is a coincidence of f64 rounding, so
+/// without a width the search would run all its iterations.
+const ZERO_TOLERANCE_WIDTH: f64 = 1e-12;
+
+/// The width of the price band `[target, target * (1 + width)]` that answers a query with
+/// `tolerance`. Tolerance 0 asks for the narrowest band that f64 prices can land in.
+pub(crate) fn tolerance_width(tolerance: f64) -> f64 {
+    if tolerance == 0.0 {
+        ZERO_TOLERANCE_WIDTH
+    } else {
+        tolerance
+    }
+}
 
 /// Find the swap amount to reach a target price.
 ///
@@ -140,6 +154,7 @@ fn search(
     token_out: &Token,
     use_trade_price: bool,
 ) -> Result<PoolSwap, SimulationError> {
+    let tolerance = tolerance_width(tolerance);
     let spot = state.spot_price(token_in, token_out)?;
 
     if target_price > spot {
