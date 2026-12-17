@@ -1,3 +1,16 @@
+## [0.569.0](https://github.com/propeller-heads/tycho/compare/0.568.3...0.569.0) (2026-12-17)
+
+
+### Features
+
+* **ethereum-uniswap-v4:** add the Polygon no-hooks manifest ([47352f1](https://github.com/propeller-heads/tycho/commit/47352f152f0dc68179be77afacad6ffe3bae5bf1))
+
+
+### Bug Fixes
+
+* **ethereum-uniswap-v4:** index only events the PoolManager emits ([df38ec5](https://github.com/propeller-heads/tycho/commit/df38ec57d54364f3497f6c47385b41ea262843d8))
+* **ethereum-uniswap-v4:** point BSC, Arbitrum and Polygon at the nested workspace's wasm ([8fac2b0](https://github.com/propeller-heads/tycho/commit/8fac2b0f4a97965a86fe0daafcbef6de05036a15))
+
 ## [0.568.3](https://github.com/propeller-heads/tycho/compare/0.568.2...0.568.3) (2026-12-16)
 
 
