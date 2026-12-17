@@ -75,3 +75,59 @@ impl PoolMemo {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fraction(numerator: u64, denominator: u64) -> Fraction {
+        (U256::from(numerator), U256::from(denominator))
+    }
+
+    #[test]
+    fn test_clone_of_filled_cache() {
+        let cache = PoolMemo::default();
+        cache.invariant(|| Some(U256::from(5)));
+
+        let cloned = cache.clone();
+
+        assert_eq!(cloned.invariant(|| None), None);
+        assert_eq!(cache.invariant(|| None), Some(U256::from(5)));
+    }
+
+    #[test]
+    fn test_equality_of_filled_and_empty_cache() {
+        let filled = PoolMemo::default();
+        filled.invariant(|| Some(U256::from(5)));
+
+        assert_eq!(filled, PoolMemo::default());
+    }
+
+    #[test]
+    fn test_repeated_invariant_lookup() {
+        let cache = PoolMemo::default();
+        cache.invariant(|| Some(U256::from(5)));
+
+        let second = cache.invariant(|| Some(U256::from(6)));
+
+        assert_eq!(second, Some(U256::from(5)));
+    }
+
+    #[test]
+    fn test_reversed_coin_pair() {
+        let cache = PoolMemo::default();
+        cache
+            .pair(2, 0, 1)
+            .spot(|| Some(fraction(1, 2)));
+
+        assert_eq!(cache.pair(2, 0, 1).spot(|| None), Some(fraction(1, 2)));
+        assert_eq!(cache.pair(2, 1, 0).spot(|| None), None);
+    }
+
+    #[test]
+    fn test_upper_probe_after_spot() {
+        let memo = PairMemo::default();
+        memo.spot(|| Some(fraction(1, 2)));
+
+        assert!(memo.upper_probe(|| None).is_none());
+    }
+}

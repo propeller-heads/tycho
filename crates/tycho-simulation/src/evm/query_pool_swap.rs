@@ -969,7 +969,7 @@ mod tests {
     #[case::volatile_same_decimals(pool_setup::volatile_same_decimals(), 0.99)]
     #[case::volatile_different_decimals(pool_setup::volatile_different_decimals(), 0.95)]
     #[tokio::test]
-    async fn test_query_pool_swap_zero_tolerance_stops_within_the_zero_tolerance_width(
+    async fn test_query_pool_swap_zero_tolerance(
         #[case]
         #[future]
         pool: (Box<dyn ProtocolSim>, Token, Token),

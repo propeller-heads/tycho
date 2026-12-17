@@ -14,18 +14,25 @@ use tycho_common::{
     Bytes,
 };
 
-use crate::evm::protocol::{
-    curve::{
-        adapter::{build_pool, CurveVariant, RawPoolState},
-        CurveState,
+use crate::evm::{
+    protocol::{
+        curve::{
+            adapter::{build_pool, CurveVariant, RawPoolState},
+            CurveState,
+        },
+        u256_num::u256_to_biguint,
     },
-    u256_num::u256_to_biguint,
+    query_pool_swap::tolerance_width,
 };
 
 const WAD: u128 = 1_000_000_000_000_000_000;
 const TARGET_SCALE: f64 = 1e40;
 /// The band that `query_supply_to_price` solves a StableSwap pool to.
 const STABLE_BAND: f64 = 1e-11;
+/// The most that a zero-fee CryptoSwap pool lands above the target. Its numerical spot price
+/// carries noise of about 1e-6, so the solver often ends on its nearest point above the target
+/// instead of inside the 1e-9 band.
+const CRYPTO_BAND: f64 = 1e-5;
 /// The narrowest band a pool with a dynamic fee can land in.
 const DYNAMIC_FEE_BAND: f64 = 3e-10;
 /// Slack for the f64 spot price that the tests compare with.
@@ -197,6 +204,14 @@ fn ng_flat() -> Fixture {
 }
 
 impl Fixture {
+    fn clone_fixture(&self) -> Self {
+        Self {
+            state: self.state.clone(),
+            token_in: self.token_in.clone(),
+            token_out: self.token_out.clone(),
+        }
+    }
+
     /// The target `spot * multiplier` as raw-unit limbs, and in whole-token units.
     fn target(&self, multiplier: f64) -> (U256Limbs, U256Limbs, f64) {
         let spot = self
@@ -263,7 +278,7 @@ fn price_of(numerator: U256Limbs, denominator: U256Limbs) -> Price {
 #[case::ng_imbalanced(ng_imbalanced(), DYNAMIC_FEE_BAND)]
 #[case::ng_flat(ng_flat(), DYNAMIC_FEE_BAND)]
 #[case::meta(meta_with_virtual_price(), STABLE_BAND)]
-fn test_query_supply_to_price_stable_lands_in_band(
+fn test_query_supply_to_price_stableswap(
     #[case] pool: Fixture,
     #[case] band: f64,
     #[values(0.9999, 0.999, 0.95)] multiplier: f64,
@@ -292,7 +307,7 @@ fn test_query_supply_to_price_stable_lands_in_band(
 #[case::two_crypto_stable(two_crypto(CurveVariant::TwoCryptoStable, 25_000, 0))]
 #[case::tri_crypto_v1(tri_crypto(CurveVariant::TriCryptoV1, 0))]
 #[case::tri_crypto_ng(tri_crypto(CurveVariant::TriCryptoNG, 0))]
-fn test_query_supply_to_price_crypto_stays_above_target(
+fn test_query_supply_to_price_zero_fee_cryptoswap(
     #[case] pool: Fixture,
     #[values(0.9999, 0.999, 0.95)] multiplier: f64,
 ) {
@@ -302,7 +317,7 @@ fn test_query_supply_to_price_crypto_stays_above_target(
         .query_supply(multiplier)
         .expect("a zero-fee pool reaches the target");
 
-    assert_in_band(pool.spot_price_after(amount_in), target, f64::INFINITY);
+    assert_in_band(pool.spot_price_after(amount_in), target, CRYPTO_BAND);
     assert_ne!(amount_out, [0; 4]);
 }
 
@@ -336,7 +351,7 @@ fn test_query_supply_to_price_crypto_with_fee_below_limit(#[case] pool: Fixture)
 #[rstest]
 #[case::zero_numerator([0; 4], [1, 0, 0, 0])]
 #[case::zero_denominator([1, 0, 0, 0], [0; 4])]
-fn test_query_supply_to_price_zero_target_part(
+fn test_query_supply_to_price_zero_numerator_or_denominator(
     #[case] numerator: U256Limbs,
     #[case] denominator: U256Limbs,
     #[values(ng_imbalanced(), two_crypto(CurveVariant::TwoCryptoNG, 5_400_000_000, 0))]
@@ -364,16 +379,17 @@ fn test_query_supply_to_price_unknown_token() {
 }
 
 #[rstest]
-#[case::v0(v0())]
-#[case::v1(v1())]
-#[case::v1_three_coin_mixed_decimals(three_pool_mixed_decimals())]
-#[case::v2(v2())]
-#[case::steth(steth())]
-#[case::alend(alend())]
-#[case::ng_imbalanced(ng_imbalanced())]
-#[case::meta(meta_with_virtual_price())]
-fn test_query_pool_swap_stable_uses_native_solver(
+#[case::v0(v0(), 0.0)]
+#[case::v1(v1(), 0.0)]
+#[case::v1_three_coin_mixed_decimals(three_pool_mixed_decimals(), 0.0)]
+#[case::v2(v2(), 0.0)]
+#[case::steth(steth(), 0.0)]
+#[case::alend(alend(), DYNAMIC_FEE_BAND)]
+#[case::ng_imbalanced(ng_imbalanced(), DYNAMIC_FEE_BAND)]
+#[case::meta(meta_with_virtual_price(), 0.0)]
+fn test_query_pool_swap_native_stableswap(
     #[case] pool: Fixture,
+    #[case] min_band: f64,
     #[values(0.0, 1e-11, 1e-6, 1e-3)] tolerance: f64,
     #[values(0.999, 0.95)] multiplier: f64,
 ) {
@@ -394,18 +410,21 @@ fn test_query_pool_swap_stable_uses_native_solver(
         .query_pool_swap(&params)
         .unwrap();
 
-    assert!(swap.price_points().is_none(), "the numerical search answered");
+    assert!(
+        swap.price_points().is_none(),
+        "the numerical search answered instead of the native solver"
+    );
     let price = swap
         .new_state()
         .spot_price(&pool.token_in, &pool.token_out)
         .unwrap();
-    assert_in_band(price, target, tolerance.max(DYNAMIC_FEE_BAND));
+    assert_in_band(price, target, tolerance_width(tolerance).max(min_band));
 }
 
 #[rstest]
 #[case::two_crypto_ng(two_crypto(CurveVariant::TwoCryptoNG, 5_400_000_000, 0))]
 #[case::tri_crypto_ng(tri_crypto(CurveVariant::TriCryptoNG, 0))]
-fn test_query_pool_swap_crypto_uses_native_solver(#[case] pool: Fixture) {
+fn test_query_pool_swap_native_cryptoswap(#[case] pool: Fixture) {
     let (numerator, denominator, target) = pool.target(0.999);
     let params = QueryPoolSwapParams::new(
         pool.token_in.clone(),
@@ -423,11 +442,30 @@ fn test_query_pool_swap_crypto_uses_native_solver(#[case] pool: Fixture) {
         .query_pool_swap(&params)
         .unwrap();
 
-    assert!(swap.price_points().is_none(), "the numerical search answered");
+    assert!(
+        swap.price_points().is_none(),
+        "the numerical search answered instead of the native solver"
+    );
     let price = swap
         .new_state()
         .spot_price(&pool.token_in, &pool.token_out)
         .unwrap();
-    assert_in_band(price, target, f64::INFINITY);
+    assert_in_band(price, target, CRYPTO_BAND);
     assert!(swap.amount_in().to_f64().unwrap() > 0.0);
+}
+
+#[rstest]
+#[case::stableswap(ng_imbalanced())]
+#[case::cryptoswap(two_crypto(CurveVariant::TwoCryptoNG, 5_400_000_000, 0))]
+fn test_query_supply_to_price_two_targets_on_one_state(
+    #[case] pool: Fixture,
+    #[values(0.999, 0.95)] first: f64,
+    #[values(0.9999, 0.99)] second: f64,
+) {
+    let cold = pool.clone_fixture();
+    pool.query_supply(first);
+
+    let warm_answer = pool.query_supply(second);
+
+    assert_eq!(warm_answer, cold.query_supply(second));
 }

@@ -977,9 +977,9 @@ mod tests {
         j: usize,
         target: &Fraction,
         tolerance: f64,
-    ) -> Result<PriceSwap, SwapToPriceError> {
+    ) -> Result<TargetPriceSwap, SwapToPriceError> {
         let band = TargetBand::new(target.0, target.1, tolerance)?;
-        stable(pool).swap_to_price(i, j, &band, &PairQuote::default())
+        stable(pool).swap_to_price(i, j, &band, &PairMemo::default())
     }
 
     fn spot(pool: &Pool, i: usize, j: usize) -> Fraction {
@@ -1024,16 +1024,18 @@ mod tests {
 
     fn exchange_of(amount: u64) -> Exchange {
         Exchange {
-            amount: U256::from(amount),
+            amount_out: U256::from(amount),
             balances: CoinAmounts::from_slice(&[]).expect("empty balances"),
         }
     }
 
     /// Price `1 / (1 + dx)` that the math cannot quote above `max_dx`.
-    fn capped_price(max_dx: u64) -> impl Fn(U256) -> Option<Priced> {
+    fn capped_price(max_dx: u64) -> impl Fn(U256) -> Option<PricedExchange> {
         move |dx| {
-            (dx <= U256::from(max_dx))
-                .then(|| Priced { price: (U256::ONE, U256::ONE + dx), exchange: exchange_of(1) })
+            (dx <= U256::from(max_dx)).then(|| PricedExchange {
+                price: (U256::ONE, U256::ONE + dx),
+                exchange: exchange_of(1),
+            })
         }
     }
 
@@ -1062,28 +1064,38 @@ mod tests {
         assert_in_band(&post_swap_spot(&pool, 0, 1, swap.amount_in), &target, 0.001);
     }
 
-    #[rstest]
-    #[case::estimate_and_refine(false)]
-    #[case::exact_search(true)]
-    fn test_swap_to_price_past_input_balance(#[case] exact_search_only: bool) {
+    fn flat_pool_with_input_balance_above_the_target() -> (Pool, Fraction, TargetBand) {
         let pool = Pool::StableSwapV1 {
             balances: vec![U256::from(10u64).pow(U256::from(24)); 2],
             rates: vec![U256::from(WAD); 2],
             amp: U256::from(2000),
             fee: U256::from(1_000_000),
         };
+        // The price at dx = the entire input balance is ~0.49907778: above the band.
         let target = (U256::from(45), U256::from(100));
         let band = TargetBand::new(target.0, target.1, 0.001).unwrap();
-        let solver = stable(&pool);
-        let current = spot(&pool, 0, 1);
+        (pool, target, band)
+    }
 
-        // The price at dx = the entire input balance is ~0.49907778: above the band.
-        let swap = if exact_search_only {
-            solver.search_exactly(0, 1, &band, &current)
-        } else {
-            solver.swap_to_price(0, 1, &band, &PairQuote::default())
-        }
-        .unwrap();
+    #[test]
+    fn test_swap_to_price_past_input_balance() {
+        let (pool, target, band) = flat_pool_with_input_balance_above_the_target();
+
+        let swap = stable(&pool)
+            .swap_to_price(0, 1, &band, &PairMemo::default())
+            .unwrap();
+
+        assert!(swap.amount_in > pool.balances()[0], "expected an input above the balance");
+        assert_in_band(&post_swap_spot(&pool, 0, 1, swap.amount_in), &target, 0.001);
+    }
+
+    #[test]
+    fn test_search_exactly_past_input_balance() {
+        let (pool, target, band) = flat_pool_with_input_balance_above_the_target();
+
+        let swap = stable(&pool)
+            .search_exactly(0, 1, &band, &spot(&pool, 0, 1))
+            .unwrap();
 
         assert!(swap.amount_in > pool.balances()[0], "expected an input above the balance");
         assert_in_band(&post_swap_spot(&pool, 0, 1, swap.amount_in), &target, 0.001);
@@ -1095,7 +1107,7 @@ mod tests {
         let price_at = capped_price(350);
         let band = band(1, 301, 0.001);
         let first = price_at(U256::from(100)).unwrap();
-        let spot_residual = band.excess(&(U256::ONE, U256::ONE)) - band.aim();
+        let spot_residual = band.excess(&(U256::ONE, U256::ONE)) - band.aim_excess();
 
         let SearchStart::Bracket(bracket) =
             expand_bound(&price_at, &band, spot_residual, U256::from(100), first).unwrap()
@@ -1113,19 +1125,25 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_expand_bound_stops_after_max_doublings() {
+    #[rstest]
+    #[case::reachable(17, Some(16))]
+    #[case::unreachable(18, None)]
+    fn test_expand_bound_stops_after_max_doublings(
+        #[case] target_den: u64,
+        #[case] in_band_amount: Option<u64>,
+    ) {
         // The first bound is 1, so the last bound is 2^MAX_BOUND_DOUBLINGS = 16.
         let price_at = capped_price(u64::MAX);
-        let first = || price_at(U256::ONE).unwrap();
+        let first = price_at(U256::ONE).unwrap();
 
-        let reachable = expand_bound(&price_at, &band(1, 17, 0.0), 0.0, U256::ONE, first());
-        let unreachable = expand_bound(&price_at, &band(1, 18, 0.0), 0.0, U256::ONE, first());
+        let expanded = expand_bound(&price_at, &band(1, target_den, 0.0), 0.0, U256::ONE, first);
 
-        assert!(
-            matches!(reachable, Ok(SearchStart::InBand(swap)) if swap.amount_in == U256::from(16))
-        );
-        assert!(matches!(unreachable, Err(SwapToPriceError::TargetBelowLimit)));
+        match in_band_amount {
+            Some(amount) => assert!(
+                matches!(expanded, Ok(SearchStart::InBand(swap)) if swap.amount_in == U256::from(amount))
+            ),
+            None => assert!(matches!(expanded, Err(SwapToPriceError::TargetBelowLimit))),
+        }
     }
 
     #[test]
@@ -1151,8 +1169,8 @@ mod tests {
         // Independent NG review vector: floor(floor(gross * dynamic_fee / 1e10) / 2).
         let admin = U256::from(14_039_380_074_488_993_917u128);
         assert_eq!(with_admin.balances[0], wad24 + dx);
-        assert_eq!(with_admin.balances[1], wad24 * U256::from(2) - with_admin.amount - admin);
-        assert_eq!(no_admin.amount, with_admin.amount);
+        assert_eq!(with_admin.balances[1], wad24 * U256::from(2) - with_admin.amount_out - admin);
+        assert_eq!(no_admin.amount_out, with_admin.amount_out);
         assert_eq!(no_admin.balances[1] - with_admin.balances[1], admin);
     }
 
@@ -1173,7 +1191,7 @@ mod tests {
     #[case::ng_flat_curve(ng_flat_curve(), 0, 1)]
     #[case::meta_virtual_price(meta_with_virtual_price(), 0, 1)]
     #[case::meta_virtual_price_reverse(meta_with_virtual_price(), 1, 0)]
-    fn test_swap_to_price_lands_in_band(
+    fn test_swap_to_price_stableswap_variants(
         #[case] pool: Pool,
         #[case] i: usize,
         #[case] j: usize,
@@ -1190,8 +1208,27 @@ mod tests {
             .expect("the f64 estimate settles without the exact search");
 
         assert!(swap.amount_in > U256::ZERO);
-        assert!(swap.exchange.amount > U256::ZERO);
+        assert!(swap.exchange.amount_out > U256::ZERO);
         assert_in_band(&post_swap_spot(&pool, i, j, swap.amount_in), &target, band.width());
+    }
+
+    #[rstest]
+    #[case::flat_fee(U256::ZERO, 1e-11)]
+    #[case::offpeg_multiplier_at_one(U256::from(10_000_000_000u64), 1e-11)]
+    #[case::dynamic_fee(U256::from(20_000_000_000u64), DYNAMIC_FEE_BAND_WIDTH)]
+    fn test_widen_by_fee_kind(#[case] offpeg_fee_multiplier: U256, #[case] expected_width: f64) {
+        let pool = Pool::StableSwapNG {
+            balances: vec![U256::from(1_500_000u128 * WAD), U256::from(700_000u128 * WAD)],
+            rates: vec![U256::from(WAD), U256::from(WAD)],
+            amp: U256::from(40_000u64),
+            fee: U256::from(4_000_000u64),
+            offpeg_fee_multiplier,
+        };
+        let band = TargetBand::new(U256::ONE, U256::ONE, 1e-11).unwrap();
+
+        let widened = stable(&pool).widen(band);
+
+        assert_eq!(widened.width(), expected_width);
     }
 
     #[test]
@@ -1201,6 +1238,7 @@ mod tests {
 
         let swap = solve(&pool, 0, 1, &target, 0.001).expect("spot is in the band");
 
+        assert!(swap.amount_in > U256::ZERO);
         assert_in_band(&post_swap_spot(&pool, 0, 1, swap.amount_in), &target, 0.001);
     }
 
@@ -1232,7 +1270,7 @@ mod tests {
                     // Some get_dy variants denormalize before taking fees; exchange does it after.
                     let quoted = pool.get_amount_out(i, j, dx).unwrap();
                     assert!(
-                        quoted.abs_diff(priced.exchange.amount) <= U256::ONE,
+                        quoted.abs_diff(priced.exchange.amount_out) <= U256::ONE,
                         "quote differs for {i} -> {j}"
                     );
                     // The solver warm-starts `get_d`, which may end 1 wei from the cold start.
@@ -1255,19 +1293,21 @@ mod tests {
     #[case::ng(ng_dynamic_fee())]
     #[case::meta(meta_with_virtual_price())]
     #[case::alend(alend_precision_mul())]
-    fn test_get_d_from_warm_start_matches_cold_start(#[case] pool: Pool) {
+    fn test_get_d_from_warm_and_cold_start(
+        #[case] pool: Pool,
+        #[values(1001, 999, 0)] start_per_mille: u64,
+    ) {
         let solver = stable(&pool);
         let cold = solver.d;
-        for start in
-            [cold + cold / U256::from(1000), cold - cold / U256::from(1000), solver.xp.iter().sum()]
-        {
-            let warm = (solver.math.get_d_from)(&solver.xp, solver.amp, Some(start)).unwrap();
+        let start = if start_per_mille == 0 {
+            solver.xp.iter().sum()
+        } else {
+            cold * U256::from(start_per_mille) / U256::from(1000)
+        };
 
-            assert!(
-                warm.abs_diff(cold) <= U256::from(2),
-                "warm D {warm} differs from cold D {cold}"
-            );
-        }
+        let warm = (solver.math.get_d_from)(&solver.xp, solver.amp, Some(start)).unwrap();
+
+        assert!(warm.abs_diff(cold) <= U256::from(2), "warm D {warm} differs from cold D {cold}");
     }
 
     /// Fails when the f64 price model drifts from the integer pool math.
@@ -1280,22 +1320,23 @@ mod tests {
     #[case::ng(ng_dynamic_fee())]
     #[case::meta(meta_with_virtual_price())]
     #[case::alend(alend_precision_mul())]
-    fn test_price_estimator_matches_exact_price(#[case] pool: Pool) {
+    fn test_price_estimator_against_exact_price(
+        #[case] pool: Pool,
+        #[values(1_000_000u64, 1_000, 10)] divisor: u64,
+    ) {
         let solver = NormalizedStablePool::new(&pool, U256::from(5_000_000_000u64), None).unwrap();
         let estimator = PriceEstimator::new(&solver).expect("estimator");
-        for divisor in [1_000_000u64, 1_000, 10] {
-            let dx = pool.balances()[0] / U256::from(divisor);
-            let exact = solver
-                .post_swap_price(0, 1, dx, None)
-                .map(|priced| fraction_to_f64(&priced.price).unwrap())
-                .unwrap();
+        let dx = pool.balances()[0] / U256::from(divisor);
+        let exact = solver
+            .post_swap_price(0, 1, dx, None)
+            .map(|priced| fraction_to_f64(&priced.price).unwrap())
+            .unwrap();
 
-            let modelled = estimator
-                .price_after(0, 1, u256_to_f64(dx).unwrap())
-                .unwrap();
+        let modelled = estimator
+            .price_after(0, 1, u256_to_f64(dx).unwrap())
+            .unwrap();
 
-            assert!(((modelled - exact) / exact).abs() < 1e-9, "model {modelled}, exact {exact}");
-        }
+        assert!(((modelled - exact) / exact).abs() < 1e-9, "model {modelled}, exact {exact}");
     }
 
     #[rstest]
@@ -1391,9 +1432,8 @@ mod tests {
         #[case] expected: Result<u64, SwapToPriceError>,
     ) {
         let best = amount_in.map(|amount_in| BestPoint {
-            amount_in: U256::from(amount_in),
+            swap: TargetPriceSwap { amount_in: U256::from(amount_in), exchange: exchange_of(1) },
             excess,
-            exchange: exchange_of(1),
         });
 
         let accepted = BestPoint::accept(best, &band(1, 1, tolerance), bracket_closed);
@@ -1403,7 +1443,8 @@ mod tests {
 
     #[test]
     fn test_best_point_accept_nearest_above_target() {
-        let best = BestPoint { amount_in: U256::from(7), excess: 1e-2, exchange: exchange_of(1) };
+        let swap = TargetPriceSwap { amount_in: U256::from(7), exchange: exchange_of(1) };
+        let best = BestPoint { swap, excess: 1e-2 };
 
         let accepted =
             BestPoint::accept(Some(best), &band(1, 1, 0.001).with_nearest_above(), false);
@@ -1431,27 +1472,27 @@ mod tests {
         let swap = solve(&pool, 0, 1, &current, 0.001).expect("equal target");
 
         assert_eq!(swap.amount_in, U256::ZERO);
-        assert_eq!(swap.exchange.amount, U256::ZERO);
+        assert_eq!(swap.exchange.amount_out, U256::ZERO);
         assert_eq!(&swap.exchange.balances[..], pool.balances());
     }
 
     #[test]
-    fn test_swap_to_price_memoizes_the_spot_price_of_the_pair() {
+    fn test_swap_to_price_with_empty_memo() {
         let pool = v1_two_coin();
         let current = spot(&pool, 0, 1);
         let target = scaled_target(&current, 0.999);
-        let quote = PairQuote::default();
+        let memo = PairMemo::default();
         let band = TargetBand::new(target.0, target.1, 0.001).unwrap();
 
         stable(&pool)
-            .swap_to_price(0, 1, &band, &quote)
+            .swap_to_price(0, 1, &band, &memo)
             .unwrap();
 
-        assert_eq!(quote.spot(|| None), Some(current));
+        assert_eq!(memo.spot(|| None), Some(current));
     }
 
     #[test]
-    fn test_excess_keeps_precision_next_to_the_target() {
+    fn test_excess_just_above_target() {
         let band = band(1, 1, 0.0);
         let just_above = (
             U256::from(10u64).pow(U256::from(30)) + U256::ONE,

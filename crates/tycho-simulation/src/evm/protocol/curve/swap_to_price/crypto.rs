@@ -225,9 +225,9 @@ mod tests {
         (spot.0 * ppb, spot.1 * U256::from(1_000_000_000u64))
     }
 
-    fn solve(pool: &Pool, target: Fraction) -> Result<PriceSwap, SwapToPriceError> {
+    fn solve(pool: &Pool, target: Fraction) -> Result<TargetPriceSwap, SwapToPriceError> {
         let band = TargetBand::new(target.0, target.1, 1e-9)?;
-        swap_to_price_crypto(pool, 0, 1, band, &PairQuote::default())
+        swap_to_price_crypto(pool, 0, 1, band, &PairMemo::default())
     }
 
     #[rstest]
@@ -236,7 +236,7 @@ mod tests {
     #[case::two_crypto_stable(two_crypto("stable", Some(0)))]
     #[case::tri_crypto_v1(tri_crypto("v1", Some(0)))]
     #[case::tri_crypto_ng(tri_crypto("ng", Some(0)))]
-    fn test_swap_to_price_crypto_stays_above_target(
+    fn test_swap_to_price_crypto_zero_fee(
         #[case] pool: Pool,
         #[values(0.9999, 0.999, 0.95)] multiplier: f64,
     ) {
@@ -256,7 +256,7 @@ mod tests {
         }
         let post_price = post.spot_price(0, 1).unwrap();
         assert_ne!(fraction_cmp(&post_price, target.0, target.1), std::cmp::Ordering::Less);
-        assert_eq!(Some(swap.exchange.amount), pool.get_amount_out(0, 1, swap.amount_in));
+        assert_eq!(Some(swap.exchange.amount_out), pool.get_amount_out(0, 1, swap.amount_in));
     }
 
     #[rstest]
@@ -284,6 +284,16 @@ mod tests {
     }
 
     #[test]
+    fn test_swap_to_price_crypto_target_at_the_whole_balance_price() {
+        let pool = two_crypto("ng", Some(0));
+        let probe = upper_probe(&pool, 0, 1).expect("upper probe");
+
+        let swap = solve(&pool, probe.price).expect("the whole balance reaches the target");
+
+        assert_eq!(swap.amount_in, pool.balances()[0]);
+    }
+
+    #[test]
     fn test_swap_to_price_crypto_target_equal_to_spot() {
         let pool = two_crypto("ng", Some(0));
         let spot = pool.spot_price(0, 1).unwrap();
@@ -291,7 +301,7 @@ mod tests {
         let swap = solve(&pool, spot).expect("equal target");
 
         assert_eq!(swap.amount_in, U256::ZERO);
-        assert_eq!(swap.exchange.amount, U256::ZERO);
+        assert_eq!(swap.exchange.amount_out, U256::ZERO);
     }
 
     #[test]
@@ -299,7 +309,7 @@ mod tests {
         let pool = two_crypto("ng", Some(0));
         let band = TargetBand::new(U256::from(1), U256::from(2), 1e-9).unwrap();
 
-        let result = swap_to_price_crypto(&pool, 0, 0, band, &PairQuote::default());
+        let result = swap_to_price_crypto(&pool, 0, 0, band, &PairMemo::default());
 
         assert!(matches!(result, Err(SwapToPriceError::InvalidInput(_))));
     }
@@ -307,12 +317,13 @@ mod tests {
     #[test]
     fn test_swap_to_price_crypto_memoizes_the_upper_probe() {
         let pool = two_crypto("ng", None);
-        let quote = PairQuote::default();
-        let band = TargetBand::new(target(&pool, 0.999).0, target(&pool, 0.999).1, 1e-9).unwrap();
+        let memo = PairMemo::default();
+        let target = target(&pool, 0.999);
+        let band = TargetBand::new(target.0, target.1, 1e-9).unwrap();
 
-        swap_to_price_crypto(&pool, 0, 1, band, &quote).unwrap_err();
+        swap_to_price_crypto(&pool, 0, 1, band, &memo).unwrap_err();
 
-        let probe = quote
+        let probe = memo
             .upper_probe(|| None)
             .expect("probe was memoized");
         assert_eq!(probe.amount_in, pool.balances()[0]);

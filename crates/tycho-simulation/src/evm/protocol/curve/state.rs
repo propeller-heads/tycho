@@ -1305,20 +1305,7 @@ mod tests {
     }
 
     #[test]
-    fn test_quote_cache_does_not_affect_equality() {
-        let (warm, token_in, token_out) = ng_dynamic_fee_state();
-        let cold = warm.clone();
-
-        warm.spot_price(&token_in, &token_out)
-            .unwrap();
-        warm.query_supply_to_price(&token_in, &token_out, [1, 0, 0, 0], [2, 0, 0, 0])
-            .unwrap();
-
-        assert_eq!(warm, cold);
-    }
-
-    #[test]
-    fn test_serialization_skips_the_quote_cache() {
+    fn test_serialization_with_warm_cache() {
         let (state, token_in, token_out) = ng_dynamic_fee_state();
         state
             .spot_price(&token_in, &token_out)
@@ -1327,28 +1314,26 @@ mod tests {
         let json = serde_json::to_string(&state).unwrap();
         let restored: CurveState = serde_json::from_str(&json).unwrap();
 
-        assert!(!json.contains("quotes"), "the cache was serialized: {json}");
+        assert!(!json.contains("memo"), "the cache was serialized: {json}");
         assert_eq!(restored, state);
     }
 
     #[test]
-    fn test_cached_invariant_matches_the_pool() {
+    fn test_cached_invariant_of_stable_pool() {
         let (state, _, _) = ng_dynamic_fee_state();
-        let cached = state.cached_stable_d();
 
-        assert_eq!(cached, stable_invariant(&state.pool));
-        assert_eq!(state.cached_stable_d(), cached);
+        assert_eq!(state.cached_stable_invariant(), stable_invariant(&state.pool));
     }
 
     #[test]
-    fn test_cached_invariant_is_empty_for_crypto_pool() {
+    fn test_cached_invariant_of_crypto_pool() {
         let (state, _, _) = two_crypto_ng_state();
 
-        assert_eq!(state.cached_stable_d(), None);
+        assert_eq!(state.cached_stable_invariant(), None);
     }
 
     #[test]
-    fn test_get_amount_out_state_quotes_its_own_pool() {
+    fn test_spot_price_after_get_amount_out() {
         let (state, token_in, token_out) = ng_dynamic_fee_state();
         state
             .spot_price(&token_in, &token_out)
@@ -1377,7 +1362,7 @@ mod tests {
     }
 
     #[test]
-    fn test_delta_transition_resets_the_quote_cache() {
+    fn test_delta_transition_with_warm_cache() {
         let (mut state, token_in, token_out) = v1_two_coin_state();
         let before = state
             .spot_price(&token_in, &token_out)
