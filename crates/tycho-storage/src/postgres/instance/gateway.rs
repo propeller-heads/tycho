@@ -28,7 +28,8 @@ pub struct PostgresGatewayNew {
     pub(super) retention_horizon: NaiveDateTime,
     pub(super) token_cache: Option<Arc<TokenCache>>,
     pub(super) component_index: Option<Arc<ComponentIndex>>,
-    /// Writer epoch claimed by this process. Every clone of this gateway shares it.
+    /// Writer epoch claimed by this process. The write executor shares it through the gateway's
+    /// `Arc`.
     pub(crate) claimed_epoch: ClaimedEpoch,
 }
 
