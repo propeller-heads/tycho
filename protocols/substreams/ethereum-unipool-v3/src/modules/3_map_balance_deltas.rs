@@ -11,10 +11,7 @@
 use std::{cell::RefCell, collections::HashMap};
 
 use anyhow::Result;
-use substreams::{
-    scalar::BigInt,
-    store::{StoreGet, StoreGetProto},
-};
+use substreams::store::{StoreGet, StoreGetProto};
 use substreams_ethereum::pb::eth::v2 as eth;
 use tycho_substreams::{
     balances::extract_balance_deltas_from_tx,
@@ -65,12 +62,17 @@ pub fn pair_tokens(pair: Pair) -> Tokens {
 /// The deltas of every successful transaction, in block order, keyed by the pair's component id.
 /// `is_pair_token` says whether an address is a token of some pair; `tokens_of` gives a pair's two
 /// tokens, `None` for any other address, and is asked only about the holders of such a token.
+///
+/// A `Transfer` from a pair to itself, which anyone can make with `transferFrom(pair, pair, 0)`,
+/// gives no delta: `extract_balance_deltas_from_tx` skips it from `tycho-substreams` 0.8.3 on, as
+/// it leaves the pair's `balanceOf` as it was. Before, it gave two deltas at one ordinal, on which
+/// `tycho_substreams::balances::store_balance_changes` panics.
 pub fn balance_deltas(
     block: &eth::Block,
     is_pair_token: impl Fn(&[u8]) -> bool,
     tokens_of: impl Fn(&[u8]) -> Option<Tokens>,
 ) -> BlockBalanceDeltas {
-    let deltas = block
+    let balance_deltas = block
         .transactions()
         .flat_map(|tx| {
             extract_balance_deltas_from_tx(tx, |token, holder| {
@@ -83,39 +85,19 @@ pub fn balance_deltas(
             component_id: format!("0x{}", String::from_utf8_lossy(&delta.component_id))
                 .into_bytes(),
             ..delta
-        });
-    BlockBalanceDeltas { balance_deltas: one_per_log(deltas) }
-}
-
-/// The deltas with one per log, component and token, their sum. A `Transfer` from a pair to itself
-/// is the only log that gives two (the value out, then in, at the log's ordinal), and
-/// `tycho_substreams::balances::store_balance_changes` panics on a component and token whose
-/// ordinal does not grow: anyone could stop the indexing with `transferFrom(pair, pair, 0)`, which
-/// needs no allowance. Their sum, zero, is what the transfer does to the pair's `balanceOf`.
-fn one_per_log(deltas: impl Iterator<Item = BalanceDelta>) -> Vec<BalanceDelta> {
-    let mut out: Vec<BalanceDelta> = Vec::new();
-    for delta in deltas {
-        match out.last_mut() {
-            // the two deltas of a log are consecutive, and the ordinals of a block distinct
-            Some(last)
-                if (last.ord, &last.component_id, &last.token) ==
-                    (delta.ord, &delta.component_id, &delta.token) =>
-            {
-                let sum = BigInt::from_signed_bytes_be(&last.delta) +
-                    BigInt::from_signed_bytes_be(&delta.delta);
-                last.delta = sum.to_signed_bytes_be();
-            }
-            _ => out.push(delta),
-        }
-    }
-    out
+        })
+        .collect();
+    BlockBalanceDeltas { balance_deltas }
 }
 
 #[cfg(test)]
 mod tests {
     use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
-    use substreams::store::{StoreAdd, StoreDelete, StoreNew};
+    use substreams::{
+        scalar::BigInt,
+        store::{StoreAdd, StoreDelete, StoreNew},
+    };
     use substreams_ethereum::pb::eth::v2 as eth;
     use tycho_substreams::balances::store_balance_changes;
 
@@ -215,10 +197,10 @@ mod tests {
         (deltas, store)
     }
 
-    /// A transfer from the pair to itself, of nothing or of some, leaves its balance as it was and
-    /// stores one delta of zero, between transfers to and from the pair.
+    /// A transfer from the pair to itself, of nothing or of some, between transfers to and from the
+    /// pair, gives no delta, leaves its balance as it was, and the balance store takes the block.
     #[test]
-    fn test_a_transfer_from_the_pair_to_itself_nets_to_zero() {
+    fn test_a_transfer_from_the_pair_to_itself_gives_no_delta() {
         for value in [0, 7] {
             let (deltas, store) = stored(vec![
                 transfer(USDC, ALICE, PAIR, 1_000_003, 3),
@@ -230,7 +212,7 @@ mod tests {
                 .iter()
                 .map(|d| (d.ord, BigInt::from_signed_bytes_be(&d.delta)))
                 .collect();
-            let expected = [(3, 1_000_003), (5, 0), (8, -10)];
+            let expected = [(3, 1_000_003), (8, -10)];
             assert_eq!(ords, expected.map(|(ord, delta)| (ord, BigInt::from(delta))));
             assert_eq!(store.balance(&USDC), BigInt::from(999_993));
         }

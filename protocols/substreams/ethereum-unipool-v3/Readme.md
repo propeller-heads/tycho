@@ -103,8 +103,9 @@ from or to the pair, and WETH's `Deposit` and `Withdrawal`, through
 since a plain transfer to the pair moves its `balanceOf` without calling it. A log's token is
 checked first, against the pairs' tokens (the `token:` keys of `store_pairs`), and only a log of
 one of them looks its holders up as pairs; both lookups are cached per block. A transfer from the
-pair to itself, which anyone can make with `transferFrom(pair, pair, 0)`, is one delta of zero: the
-balance store refuses two deltas of a pair and token at one log.
+pair to itself, which anyone can make with `transferFrom(pair, pair, 0)`, gives no delta: it leaves
+the pair's `balanceOf` as it was, and `extract_balance_deltas_from_tx` skips it from
+`tycho-substreams` 0.8.3 on.
 
 The store reads per block, each a host call: on Ethereum, blocks 26527061 to 26529060, 333 on
 average (51 tokens and 282 holders; median 323, at most 1536); on Arbitrum, blocks 529160823 to
