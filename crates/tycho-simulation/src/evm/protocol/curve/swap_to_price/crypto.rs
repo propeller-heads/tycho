@@ -108,3 +108,213 @@ pub(in crate::evm::protocol::curve) fn swap_to_price_crypto(
     false_position(price_at, &band, bracket)
 }
 
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+
+    const WAD: u128 = 1_000_000_000_000_000_000;
+    const MAINNET_MID_FEE: u64 = 3_000_000;
+    const MAINNET_OUT_FEE: u64 = 30_000_000;
+
+    fn wad(whole: u64) -> U256 {
+        U256::from(whole) * U256::from(WAD)
+    }
+
+    /// A two-coin pool at its price scale of 2, so `D` is the sum of the normalized balances.
+    fn two_crypto(variant: &str, fee: Option<u64>) -> Pool {
+        let (mid_fee, out_fee) = match fee {
+            Some(fee) => (U256::from(fee), U256::from(fee)),
+            None => (U256::from(MAINNET_MID_FEE), U256::from(MAINNET_OUT_FEE)),
+        };
+        let balances = [wad(5_000_000), wad(2_500_000)];
+        let precisions = [U256::from(1u64), U256::from(1u64)];
+        let price_scale = wad(2);
+        let d = wad(10_000_000);
+        let fee_gamma = U256::from(230_000_000_000_000u64);
+        let gamma = U256::from(11_809_167_828_997u64);
+        let ann = U256::from(540_000u64) * U256::from(10_000u64);
+        match variant {
+            "v1" => Pool::TwoCryptoV1 {
+                balances,
+                precisions,
+                price_scale,
+                d,
+                ann,
+                gamma,
+                mid_fee,
+                out_fee,
+                fee_gamma,
+                eth_variant: true,
+            },
+            "ng" => Pool::TwoCryptoNG {
+                balances,
+                precisions,
+                price_scale,
+                d,
+                ann,
+                gamma,
+                mid_fee,
+                out_fee,
+                fee_gamma,
+            },
+            _ => Pool::TwoCryptoStable {
+                balances,
+                precisions,
+                price_scale,
+                d,
+                ann: U256::from(25_000u64),
+                mid_fee,
+                out_fee,
+                fee_gamma,
+            },
+        }
+    }
+
+    /// A three-coin pool at its price scales of 2 and 4.
+    fn tri_crypto(variant: &str, fee: Option<u64>) -> Pool {
+        let (mid_fee, out_fee) = match fee {
+            Some(fee) => (U256::from(fee), U256::from(fee)),
+            None => (U256::from(MAINNET_MID_FEE), U256::from(MAINNET_OUT_FEE)),
+        };
+        let balances = [wad(5_000_000), wad(2_500_000), wad(1_250_000)];
+        let precisions = [U256::from(1u64); 3];
+        let price_scale = [wad(2), wad(4)];
+        let d = wad(15_000_000);
+        let ann = U256::from(1_707_629u64);
+        let gamma = U256::from(11_809_167_828_997u64);
+        let fee_gamma = U256::from(500_000_000_000_000u64);
+        if variant == "v1" {
+            Pool::TriCryptoV1 {
+                balances,
+                precisions,
+                price_scale,
+                d,
+                ann,
+                gamma,
+                mid_fee,
+                out_fee,
+                fee_gamma,
+            }
+        } else {
+            Pool::TriCryptoNG {
+                balances,
+                precisions,
+                price_scale,
+                d,
+                ann,
+                gamma,
+                mid_fee,
+                out_fee,
+                fee_gamma,
+            }
+        }
+    }
+
+    fn target(pool: &Pool, multiplier: f64) -> Fraction {
+        let spot = pool
+            .spot_price(0, 1)
+            .expect("spot price");
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "test multipliers are small and positive"
+        )]
+        let ppb = U256::from((multiplier * 1e9) as u64);
+        (spot.0 * ppb, spot.1 * U256::from(1_000_000_000u64))
+    }
+
+    fn solve(pool: &Pool, target: Fraction) -> Result<PriceSwap, SwapToPriceError> {
+        let band = TargetBand::new(target.0, target.1, 1e-9)?;
+        swap_to_price_crypto(pool, 0, 1, band, &PairQuote::default())
+    }
+
+    #[rstest]
+    #[case::two_crypto_v1(two_crypto("v1", Some(0)))]
+    #[case::two_crypto_ng(two_crypto("ng", Some(0)))]
+    #[case::two_crypto_stable(two_crypto("stable", Some(0)))]
+    #[case::tri_crypto_v1(tri_crypto("v1", Some(0)))]
+    #[case::tri_crypto_ng(tri_crypto("ng", Some(0)))]
+    fn test_swap_to_price_crypto_stays_above_target(
+        #[case] pool: Pool,
+        #[values(0.9999, 0.999, 0.95)] multiplier: f64,
+    ) {
+        let target = target(&pool, multiplier);
+
+        let swap = solve(&pool, target).expect("a zero-fee pool reaches the target");
+
+        let mut post = pool.clone();
+        for (index, balance) in swap
+            .exchange
+            .balances
+            .iter()
+            .enumerate()
+        {
+            post.set_balance(index, *balance)
+                .unwrap();
+        }
+        let post_price = post.spot_price(0, 1).unwrap();
+        assert_ne!(fraction_cmp(&post_price, target.0, target.1), std::cmp::Ordering::Less);
+        assert_eq!(Some(swap.exchange.amount), pool.get_amount_out(0, 1, swap.amount_in));
+    }
+
+    #[rstest]
+    #[case::two_crypto_v1(two_crypto("v1", Some(0)))]
+    #[case::two_crypto_ng(two_crypto("ng", Some(0)))]
+    #[case::two_crypto_stable(two_crypto("stable", Some(0)))]
+    #[case::tri_crypto_v1(tri_crypto("v1", Some(0)))]
+    #[case::tri_crypto_ng(tri_crypto("ng", Some(0)))]
+    fn test_swap_to_price_crypto_target_above_spot(#[case] pool: Pool) {
+        let result = solve(&pool, target(&pool, 1.001));
+
+        assert_eq!(result, Err(SwapToPriceError::TargetAboveSpot));
+    }
+
+    #[rstest]
+    #[case::two_crypto_v1(two_crypto("v1", None))]
+    #[case::two_crypto_ng(two_crypto("ng", None))]
+    #[case::two_crypto_stable(two_crypto("stable", None))]
+    #[case::tri_crypto_v1(tri_crypto("v1", None))]
+    #[case::tri_crypto_ng(tri_crypto("ng", None))]
+    fn test_swap_to_price_crypto_target_below_limit(#[case] pool: Pool) {
+        let result = solve(&pool, target(&pool, 0.999));
+
+        assert_eq!(result, Err(SwapToPriceError::TargetBelowLimit));
+    }
+
+    #[test]
+    fn test_swap_to_price_crypto_target_equal_to_spot() {
+        let pool = two_crypto("ng", Some(0));
+        let spot = pool.spot_price(0, 1).unwrap();
+
+        let swap = solve(&pool, spot).expect("equal target");
+
+        assert_eq!(swap.amount_in, U256::ZERO);
+        assert_eq!(swap.exchange.amount, U256::ZERO);
+    }
+
+    #[test]
+    fn test_swap_to_price_crypto_invalid_coins() {
+        let pool = two_crypto("ng", Some(0));
+        let band = TargetBand::new(U256::from(1), U256::from(2), 1e-9).unwrap();
+
+        let result = swap_to_price_crypto(&pool, 0, 0, band, &PairQuote::default());
+
+        assert!(matches!(result, Err(SwapToPriceError::InvalidInput(_))));
+    }
+
+    #[test]
+    fn test_swap_to_price_crypto_memoizes_the_upper_probe() {
+        let pool = two_crypto("ng", None);
+        let quote = PairQuote::default();
+        let band = TargetBand::new(target(&pool, 0.999).0, target(&pool, 0.999).1, 1e-9).unwrap();
+
+        swap_to_price_crypto(&pool, 0, 1, band, &quote).unwrap_err();
+
+        let probe = quote
+            .upper_probe(|| None)
+            .expect("probe was memoized");
+        assert_eq!(probe.amount_in, pool.balances()[0]);
+    }
+}
