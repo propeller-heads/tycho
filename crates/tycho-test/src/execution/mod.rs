@@ -50,10 +50,7 @@ const MAX_CONCURRENT_BATCHES: usize = 4;
 /// `apply_block` moves the feed staleness clock: a next-block protocol's swaps are not probed
 /// (`unprobeable` in `tycho-integration-test`), and its limits are strict. Out of the list, the
 /// simulation can refuse a feed within about one block of `max_staleness` that execution still
-/// accepts, which skips a swap but never fails one. Until its executor is deployed and in the
-/// default `executor_addresses.json`, `--protocols dollarstore` executes nothing: `encode_swap`
-/// finds no swap encoder, so each swap is skipped with a warning and the execution limit probes end
-/// as `NotRun(Encoding)`. Only the simulation side is checked then.
+/// accepts, which skips a swap but never fails one.
 pub const NEXT_BLOCK_PROTOCOLS: [&str; 6] =
     ["aerodrome_slipstreams", "biconomy", "etherfi", "lido_v4", "lunarbase", "unipool_v3"];
 
