@@ -5,7 +5,6 @@ use std::{
 };
 
 use async_trait::async_trait;
-use deepsize::DeepSizeOf;
 use metrics::{counter, gauge};
 use tracing::{debug, info, instrument, span, trace, warn, Instrument, Level};
 use tycho_common::{
@@ -670,10 +669,6 @@ where
     async fn process_revert(&mut self, target_block: &BlockHash) -> Result<(), ExtractionError> {
         self.cache.revert_to(target_block)?;
         Ok(())
-    }
-
-    fn cache_size(&self) -> usize {
-        self.cache.deep_size_of()
     }
 
     fn emit_cache_metrics(&self, chain: &str, extractor: &str) {
