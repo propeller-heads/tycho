@@ -28,7 +28,7 @@ use tycho_simulation::{
     protocol::models::{DecoderContext, ProtocolComponent as ProtocolComponentModel, Update},
     tycho_client::feed::{
         synchronizer::{Snapshot, StateSyncMessage},
-        BlockHeader, FeedMessage,
+        BlockHeader, FeedMessage, SynchronizerState,
     },
     tycho_common::{
         models::{
@@ -1657,17 +1657,18 @@ impl TestRunner {
         let decoder = protocol_stream_builder.get_decoder();
         initialize_hook_handlers().into_diagnostic()?;
 
+        let header = BlockHeader {
+            hash: (*block.hash()).into(),
+            number: block.number(),
+            parent_hash: Bytes::default(),
+            revert: false,
+            timestamp: block.header.timestamp,
+            partial_block_index: None,
+        };
         let state_msgs: HashMap<String, StateSyncMessage<BlockHeader>> = HashMap::from([(
             String::from(protocol_system),
             StateSyncMessage {
-                header: BlockHeader {
-                    hash: (*block.hash()).into(),
-                    number: block.number(),
-                    parent_hash: Bytes::default(),
-                    revert: false,
-                    timestamp: block.header.timestamp,
-                    partial_block_index: None,
-                },
+                header: header.clone(),
                 snapshots: snapshot,
                 deltas: None,
                 removed_components: HashMap::new(),
@@ -1677,7 +1678,11 @@ impl TestRunner {
         self.runtime
             .block_on(decoder.set_tokens(all_tokens));
 
-        let message: FeedMessage = FeedMessage { state_msgs, sync_states: Default::default() };
+        // The snapshot's extractor is Ready at its block, as a stream's would be: the round
+        // advances the chain to it.
+        let sync_states =
+            HashMap::from([(String::from(protocol_system), SynchronizerState::Ready(header))]);
+        let message: FeedMessage = FeedMessage { state_msgs, sync_states };
 
         let block_msg = self
             .runtime
