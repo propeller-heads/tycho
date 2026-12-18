@@ -40,12 +40,12 @@ interface IEfficientPropDoor {
 /// `EFFICIENT_PROP_ETH_BASE_IN` and `EFFICIENT_PROP_ETH_QUOTE_IN`
 /// are the amounts sold each way, at or above the listing's least fill.
 /// `EFFICIENT_PROP_ETH_SELL_GAS` and `EFFICIENT_PROP_ETH_BUY_GAS` are the
-/// charges the fills are held to: those tycho-simulation measured on the
-/// listing's own pair (`ETHEREUM_MEASURED`: by default wstETH/WETH on its
-/// pool's hook pair, 105,899 and 106,520; wstETH/USDC past it, 126,434 and
-/// 125,271; wstETH/USDT, 131,620 and 126,449; USDT/USDC, 134,412 and
-/// 138,945), or those its caller names for a listing of another pair or for
-/// a credit listing (`CreditGas`: the custody figure where the amount fills
+/// charges the fills are held to: those its caller names for the listing,
+/// or, where it names none, the placeholders `SELL_BASE_PRINT_SWAP_GAS` and
+/// `BUY_BASE_PRINT_SWAP_GAS` below, which come from an earlier build and
+/// must be replaced by figures measured on the deployed front. For a credit
+/// listing the caller names them from `CreditGas` (the custody figure where
+/// the amount fills
 /// from the pool's custody, the route's where it borrows or repays), a
 /// custody one with
 /// `FIRST_BALANCE_WRITE_GAS` (16,964) added where the pool holds none of the
@@ -61,11 +61,10 @@ contract EfficientPropDoorEthereumForkTest is TestUtils, Constants {
 
     /// The PropAMMExecutor `executor_addresses.json` lists for Ethereum.
     address constant EXECUTOR = 0xc196f22d69d41A2B1DbF6ef8d28C09bc2CA4E4fa;
-    /// `ETHEREUM_SELL_BASE_PRINT_SWAP_GAS` and
-    /// `ETHEREUM_BUY_BASE_PRINT_SWAP_GAS` in tycho-simulation's
-    /// `efficient_prop/state.rs`: the gas charged on Ethereum for a fill
-    /// selling the door's base, and for one buying it, on a wstETH/WETH
-    /// listing of its pool's hook pair reading a print.
+    /// The charges a fill selling the door's base and one buying it are held
+    /// to where `EFFICIENT_PROP_ETH_SELL_GAS` and `EFFICIENT_PROP_ETH_BUY_GAS`
+    /// are not set. They are placeholders from an earlier build, not figures
+    /// measured on the deployed front.
     uint256 constant SELL_BASE_PRINT_SWAP_GAS = 105_899;
     uint256 constant BUY_BASE_PRINT_SWAP_GAS = 106_520;
     /// How far a fill's gas may fall under the charge and its refund. Each
