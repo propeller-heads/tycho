@@ -912,6 +912,31 @@ mod tests {
     }
 
     #[test]
+    fn test_versioned_cache_unique_key_count() {
+        let mut cache: VersionedCache<String, u32> = VersionedCache::new();
+        assert_eq!(cache.unique_key_count(), 0);
+
+        let block1 = create_test_block(1, "0x01", "0x00");
+        let block2 = create_test_block(2, "0x02", "0x01");
+        cache
+            .validate_and_ensure_block_layer_test(&block1)
+            .unwrap();
+        cache
+            .validate_and_ensure_block_layer_test(&block2)
+            .unwrap();
+        cache.extend_permanent(vec![("a".to_string(), 1), ("b".to_string(), 2)]);
+        cache
+            .extend_pending(&block1, vec![("b".to_string(), 3), ("c".to_string(), 4)])
+            .unwrap();
+        cache
+            .extend_pending(&block2, vec![("c".to_string(), 5), ("d".to_string(), 6)])
+            .unwrap();
+
+        // "b" is both permanent and pending, "c" is pending in two layers.
+        assert_eq!(cache.unique_key_count(), 4);
+    }
+
+    #[test]
     fn test_versioned_cache_revert() {
         let mut cache: VersionedCache<String, u32> = VersionedCache::new();
         let block1 = create_test_block(1, "0x01", "0x00");
