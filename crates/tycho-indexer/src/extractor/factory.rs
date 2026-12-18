@@ -1,4 +1,9 @@
-use std::{collections::HashMap, path::Path, sync::Arc};
+use std::{
+    collections::HashMap,
+    path::Path,
+    str::FromStr,
+    sync::{Arc, RwLock},
+};
 
 use anyhow::{format_err, Context};
 use aws_config::meta::region::RegionProviderChain;
@@ -6,10 +11,7 @@ use aws_sdk_s3::Client;
 use chrono::Duration;
 use prost::Message;
 use serde::Deserialize;
-use tokio::{
-    runtime::Handle,
-    sync::{oneshot, Mutex},
-};
+use tokio::{runtime::Handle, sync::oneshot};
 use tracing::info;
 use tycho_common::{
     models::{
@@ -34,15 +36,16 @@ use crate::{
         dynamic_contract_indexer::{
             dci::DynamicContractIndexer, hooks::hooks_dci_builder::UniswapV4HookDCIBuilder,
         },
+        pause::PauseRegistry,
         post_processors::POST_PROCESSOR_REGISTRY,
         protocol_cache::ProtocolMemoryCache,
         protocol_extractor::{ExtractorPgGateway, ProtocolExtractor, ResumeFrom},
-        runner::{compute_start_block, DCIPlugin, ExtractorRunner, SubscriptionsMap},
+        runner::{compute_start_block, DCIPlugin, ExtractorRunner, RunnerState},
         writer_status::WriterStatus,
         ExtractionError, Extractor,
     },
     pb::sf::substreams::v1::Package,
-    substreams::{stream::SubstreamsStream, SubstreamsEndpoint},
+    substreams::{stream::SubstreamsStream, SubstreamsAuth, SubstreamsEndpoint},
 };
 
 #[derive(Debug, Deserialize, Clone)]
@@ -68,6 +71,120 @@ pub enum DCIType {
     UniswapV4Hooks { pool_manager_address: String },
 }
 
+/// An account the indexer writes before it starts streaming, so that a test can index from a
+/// block after the account's creation.
+///
+/// Written as `<address>` to read the account's full storage, or as `<address>:<slot>:<slot>` to
+/// read only the listed slots (`<address>:` reads none). In a YAML config it is either that
+/// string or a map with `address` and `slots`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "InitializedAccountConfig")]
+pub struct InitializedAccount {
+    pub address: Address,
+    /// The 32-byte storage slots to read with `eth_getStorageAt`. `None` reads the full storage
+    /// with `debug_storageRangeAt`, which some nodes do not serve. An empty list reads no
+    /// storage.
+    pub slots: Option<Vec<Bytes>>,
+}
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum InitializedAccountError {
+    #[error("initialized account `{spec}`: {reason}")]
+    InvalidHex { spec: String, reason: String },
+    #[error("initialized account address `{0}` is not 20 bytes")]
+    AddressLength(String),
+    #[error("initialized account storage slot `{0}` is longer than 32 bytes")]
+    SlotLength(String),
+    #[error("initialized account `{0}` lists an empty storage slot")]
+    EmptySlot(String),
+}
+
+#[derive(Deserialize)]
+#[serde(
+    untagged,
+    expecting = "an address, or a map with `address` and `slots`; quote hex values, e.g. \"0x5\""
+)]
+enum InitializedAccountConfig {
+    Spec(String),
+    Slots { address: String, slots: Vec<String> },
+}
+
+impl TryFrom<InitializedAccountConfig> for InitializedAccount {
+    type Error = InitializedAccountError;
+
+    fn try_from(config: InitializedAccountConfig) -> Result<Self, Self::Error> {
+        match config {
+            InitializedAccountConfig::Spec(spec) => spec.parse(),
+            InitializedAccountConfig::Slots { address, slots } => {
+                listed(&address, slots.iter().map(String::as_str))
+            }
+        }
+    }
+}
+
+impl FromStr for InitializedAccount {
+    type Err = InitializedAccountError;
+
+    fn from_str(spec: &str) -> Result<Self, Self::Err> {
+        let Some((address, slots)) = spec.split_once(':') else {
+            return Ok(Self { address: parse_account_address(spec)?, slots: None });
+        };
+        if slots.is_empty() {
+            return listed(address, []);
+        }
+        listed(address, slots.split(':'))
+    }
+}
+
+/// An account that reads only the listed storage slots.
+fn listed<'a>(
+    address: &str,
+    slots: impl IntoIterator<Item = &'a str>,
+) -> Result<InitializedAccount, InitializedAccountError> {
+    let slots = slots
+        .into_iter()
+        .map(|slot| parse_storage_slot(address, slot))
+        .collect::<Result<_, _>>()?;
+    Ok(InitializedAccount { address: parse_account_address(address)?, slots: Some(slots) })
+}
+
+impl From<Address> for InitializedAccount {
+    fn from(address: Address) -> Self {
+        Self { address, slots: None }
+    }
+}
+
+fn parse_hex(spec: &str) -> Result<Bytes, InitializedAccountError> {
+    Bytes::from_str(spec).map_err(|err| InitializedAccountError::InvalidHex {
+        spec: spec.to_string(),
+        reason: err.to_string(),
+    })
+}
+
+fn parse_account_address(spec: &str) -> Result<Address, InitializedAccountError> {
+    let address = parse_hex(spec)?;
+    if address.len() != 20 {
+        return Err(InitializedAccountError::AddressLength(spec.to_string()));
+    }
+    Ok(address)
+}
+
+/// Parses a storage slot and left-pads it to 32 bytes, so `0x5` names slot 5.
+fn parse_storage_slot(address: &str, spec: &str) -> Result<Bytes, InitializedAccountError> {
+    if spec.is_empty() {
+        return Err(InitializedAccountError::EmptySlot(address.to_string()));
+    }
+    let digits = spec.strip_prefix("0x").unwrap_or(spec);
+    let even_digits = if digits.len() % 2 == 1 { format!("0{digits}") } else { digits.to_string() };
+    let slot = Bytes::from_str(&even_digits).map_err(|err| {
+        InitializedAccountError::InvalidHex { spec: spec.to_string(), reason: err.to_string() }
+    })?;
+    if slot.len() > 32 {
+        return Err(InitializedAccountError::SlotLength(spec.to_string()));
+    }
+    Ok(slot.lpad(32, 0))
+}
+
 #[derive(Debug, Deserialize, Clone, Default)]
 pub struct ExtractorConfig {
     pub name: String,
@@ -81,7 +198,7 @@ pub struct ExtractorConfig {
     pub spkg: String,
     pub module_name: String,
     #[serde(default)]
-    pub initialized_accounts: Vec<Bytes>,
+    pub initialized_accounts: Vec<InitializedAccount>,
     #[serde(default)]
     pub initialized_accounts_block: u64,
     #[serde(default)]
@@ -107,7 +224,7 @@ impl ExtractorConfig {
         protocol_types: Vec<ProtocolTypeConfig>,
         spkg: String,
         module_name: String,
-        initialized_accounts: Vec<Bytes>,
+        initialized_accounts: Vec<InitializedAccount>,
         initialized_accounts_block: u64,
         post_processor: Option<String>,
         dci_plugin: Option<DCIType>,
@@ -170,11 +287,12 @@ where
 /// - `cached_gw`: each `build_runner` call creates a fresh instance via `new_instance()` (fresh
 ///   `open_tx` and LRU cache; shared write channel to `DBCacheWriteExecutor`).
 /// - `token_pre_processor`, `rpc_client`: stateless RPC wrappers.
+/// - `pause_registry`: one per process, shared by every extractor.
 pub struct ExtractorFactory {
     pub(super) config: ExtractorConfig,
     endpoint_url: String,
     s3_bucket: Option<String>,
-    token: String,
+    auth: SubstreamsAuth,
     chain: Chain,
     cached_gw: CachedGateway,
     token_pre_processor: EthereumTokenPreProcessor,
@@ -188,6 +306,7 @@ pub struct ExtractorFactory {
     /// Where the next build resumes, taken by that build. A build without one reads its cursor
     /// from the database.
     next_resume: std::sync::Mutex<Option<ResumeFrom>>,
+    pause_registry: Arc<RwLock<PauseRegistry>>,
 }
 
 impl ExtractorFactory {
@@ -205,7 +324,7 @@ impl ExtractorFactory {
         config: ExtractorConfig,
         endpoint_url: String,
         s3_bucket: Option<String>,
-        token: String,
+        auth: SubstreamsAuth,
         chain: Chain,
         cached_gw: CachedGateway,
         token_pre_processor: EthereumTokenPreProcessor,
@@ -214,6 +333,7 @@ impl ExtractorFactory {
         partial_blocks: bool,
         runtime_handle: Option<Handle>,
         protocol_cache: ProtocolMemoryCache,
+        pause_registry: Arc<RwLock<PauseRegistry>>,
     ) -> Result<Self, ExtractionError> {
         let block_number = rpc_client
             .get_block_number()
@@ -229,7 +349,7 @@ impl ExtractorFactory {
             config,
             endpoint_url,
             s3_bucket,
-            token,
+            auth,
             chain,
             cached_gw,
             token_pre_processor,
@@ -241,6 +361,7 @@ impl ExtractorFactory {
             chain_state,
             writer_status: WriterStatus::leader(),
             next_resume: std::sync::Mutex::new(None),
+            pause_registry,
         })
     }
 
@@ -280,9 +401,9 @@ impl ExtractorFactory {
     /// Creates a fresh gateway instance, constructs the DCI plugin if configured, and establishes
     /// the Substreams stream from the last committed block (or the config start block on first
     /// run). The protocol cache and chain state are reused from factory construction.
-    pub async fn build_runner(
+    pub(crate) async fn build_runner(
         &self,
-        subscriptions: Arc<Mutex<SubscriptionsMap>>,
+        runner_state: RunnerState,
         stop_rx: oneshot::Receiver<()>,
     ) -> Result<ExtractorRunner, ExtractionError> {
         let fresh_gw = self.cached_gw.new_instance();
@@ -394,6 +515,7 @@ impl ExtractorFactory {
         if let Some(dci_plugin) = dci_plugin {
             extractor = extractor.with_dci_plugin(dci_plugin);
         }
+        extractor = extractor.with_pause_registry(self.pause_registry.clone());
         let extractor = Arc::new(extractor);
 
         // Ensure the spkg file is present (download from S3 if needed).
@@ -407,7 +529,7 @@ impl ExtractorFactory {
             .map_err(|err| ExtractionError::SubstreamsError(err.to_string()))?;
 
         let endpoint = Arc::new(
-            SubstreamsEndpoint::new(&self.endpoint_url, Some(self.token.clone()))
+            SubstreamsEndpoint::new(&self.endpoint_url, &self.auth)
                 .await
                 .map_err(|err| ExtractionError::SubstreamsError(err.to_string()))?,
         );
@@ -472,7 +594,7 @@ impl ExtractorFactory {
         Ok(ExtractorRunner::new(
             extractor,
             stream,
-            subscriptions,
+            runner_state,
             stop_rx,
             self.runtime_handle.clone(),
             self.partial_blocks,
@@ -902,5 +1024,121 @@ dci_plugin:
             }
             DCIType::RPC => panic!("Expected UniswapV4Hooks DCI plugin but got RPC"),
         }
+    }
+
+    const FACTORY: &str = "0xd2002373543ce3527023c75e7518c274a51ce712";
+
+    fn slot(n: u8) -> Bytes {
+        Bytes::from([n]).lpad(32, 0)
+    }
+
+    #[rstest::rstest]
+    #[case::address_only(FACTORY.to_string(), None)]
+    #[case::empty_list(format!("{FACTORY}:"), Some(vec![]))]
+    #[case::padded(format!("{FACTORY}:0x5:0x0c"), Some(vec![slot(5), slot(12)]))]
+    fn test_initialized_account_spec(#[case] spec: String, #[case] slots: Option<Vec<Bytes>>) {
+        let account: InitializedAccount = spec.parse().unwrap();
+
+        assert_eq!(
+            account,
+            InitializedAccount { address: Bytes::from_str(FACTORY).unwrap(), slots }
+        );
+    }
+
+    /// A 33-byte slot, one byte longer than a storage slot.
+    fn long_slot() -> String {
+        format!("0x{}", "11".repeat(33))
+    }
+
+    #[rstest::rstest]
+    #[case::short_address(
+        "0x1234".to_string(),
+        InitializedAccountError::AddressLength("0x1234".into())
+    )]
+    #[case::long_slot(
+        format!("{FACTORY}:{}", long_slot()),
+        InitializedAccountError::SlotLength(long_slot())
+    )]
+    #[case::bad_hex(
+        format!("{FACTORY}:0xzz"),
+        InitializedAccountError::InvalidHex {
+            spec: "0xzz".into(),
+            reason: Bytes::from_str("zz").unwrap_err().to_string(),
+        }
+    )]
+    #[case::empty_slot(
+        format!("{FACTORY}::0x5"),
+        InitializedAccountError::EmptySlot(FACTORY.into())
+    )]
+    fn test_initialized_account_rejects_malformed_spec(
+        #[case] spec: String,
+        #[case] expected: InitializedAccountError,
+    ) {
+        assert_eq!(spec.parse::<InitializedAccount>(), Err(expected));
+    }
+
+    #[test]
+    fn test_extractor_config_reads_both_initialized_account_forms() {
+        let yaml = format!(
+            r#"
+name: vm:curve
+chain: base
+implementation_type: Vm
+sync_batch_size: 1
+start_block: 2368721
+protocol_types:
+  - name: curve_pool
+    financial_type: Swap
+spkg: ethereum-curve.spkg
+module_name: map_protocol_changes
+initialized_accounts:
+  - "{FACTORY}"
+  - address: "{FACTORY}"
+    slots: []
+  - address: "{FACTORY}"
+    slots: ["0x5"]
+initialized_accounts_block: 2368721
+"#
+        );
+
+        let config: ExtractorConfig =
+            serde_yaml::from_str(&yaml).expect("Failed to deserialize YAML");
+
+        let slots: Vec<_> = config
+            .initialized_accounts
+            .into_iter()
+            .map(|account| account.slots)
+            .collect();
+        assert_eq!(slots, vec![None, Some(vec![]), Some(vec![slot(5)])]);
+    }
+
+    #[rstest::rstest]
+    #[case::short_address(r#"{ address: "0x1234", slots: [] }"#, "not 20 bytes")]
+    #[case::empty_slot(r#"{ address: "FACTORY", slots: [""] }"#, "empty storage slot")]
+    #[case::unquoted_slot(r#"{ address: "FACTORY", slots: [0x5] }"#, "quote hex values")]
+    #[case::missing_slots(r#"{ address: "FACTORY" }"#, "quote hex values")]
+    fn test_extractor_config_rejects_an_invalid_initialized_account(
+        #[case] account: &str,
+        #[case] message: &str,
+    ) {
+        let account = account.replace("FACTORY", FACTORY);
+        let yaml = format!(
+            r#"
+name: vm:curve
+chain: base
+implementation_type: Vm
+sync_batch_size: 1
+start_block: 2368721
+protocol_types: []
+spkg: ethereum-curve.spkg
+module_name: map_protocol_changes
+initialized_accounts:
+  - {account}
+"#
+        );
+
+        let err = serde_yaml::from_str::<ExtractorConfig>(&yaml).unwrap_err();
+
+        assert!(err.to_string().contains(message), "{err}");
     }
 }

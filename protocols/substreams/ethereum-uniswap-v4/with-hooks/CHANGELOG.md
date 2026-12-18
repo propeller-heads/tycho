@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.10.0
+
+- Index only `Swap`, `ModifyLiquidity`, `Initialize` and `ProtocolFeeUpdated` logs emitted by the
+  `PoolManager`: every manifest passes its address to `map_events`. Logs from other contracts
+  carrying an indexed pool's id changed that pool's state.
+
 ## v0.9.0
 
 - Add the Elysium manifest `elysium-uniswap-v4-with-hooks.yaml`, which indexes the launchpad

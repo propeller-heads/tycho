@@ -375,6 +375,13 @@ impl DeltaWindow {
     /// Buffered blocks the database does not hold yet: everything above `db_committed`.
     /// Readers that merge window data with database rows must use this rather than
     /// `blocks(None, ..)`, or they count retained committed blocks twice.
+    ///
+    /// Known limitation: the window learns `db_committed` only from the next inserted message, so
+    /// the database can already hold blocks returned here. Re-applied state deltas are harmless
+    /// because their values are absolute. A new component, though, is listed and counted twice,
+    /// once from the database and once from the window. On a single writer this lasts from the
+    /// write until the next message. On a follower, which learns the leader's height from a
+    /// one-second poll, it lasts up to one second plus one block time per leader commit.
     pub(crate) fn uncommitted_blocks(
         &self,
     ) -> Result<impl Iterator<Item = &BlockAggregatedChanges>, StorageError> {

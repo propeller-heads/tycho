@@ -1,7 +1,7 @@
 specVersion: v0.1.0
 package:
   name: "unichain_uniswap_v4_with_hooks"
-  version: v0.9.0
+  version: v0.10.0
   url: "https://github.com/propeller-heads/tycho-protocol-sdk/tree/main/substreams/ethereum-uniswap-v4/with-hooks"
 
 protobuf:
@@ -45,6 +45,7 @@ modules:
     kind: map
     initialBlock: 0
     inputs:
+      - params: string
       - source: sf.ethereum.type.v2.Block
       - store: store_pools
     output:
@@ -170,5 +171,6 @@ modules:
 
 params:
   map_pools_created: "1F98400000000000000000000000000000000004"
+  map_events: "1F98400000000000000000000000000000000004"
   store_euler_hooks: "0x45b146BC07c9985589B52df651310e75C6BE066A"
   map_euler_enriched_protocol_changes: "0x45b146BC07c9985589B52df651310e75C6BE066A"

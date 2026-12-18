@@ -3,7 +3,8 @@ pragma solidity ^0.8.26;
 import "../TestUtils.sol";
 import "../TychoRouterTestSetup.sol";
 import "@src/executors/EuclidExecutor.sol";
-import {Constants} from "../Constants.sol";
+import {Constants, USDC_ADDR, WETH_ADDR} from "../Constants.sol";
+import {EuclidDeployment, ONEINCH_ROUTER_V5} from "../deployments/Euclid.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 
 /// @dev The 1inch v5 router's own reverts, from OrderRFQMixin.
@@ -52,7 +53,7 @@ contract EuclidExecutorExposed is EuclidExecutor {
 }
 
 contract EuclidExecutorTest is Constants, TestUtils {
-    EuclidExecutorExposed euclidExecutor;
+    EuclidExecutorExposed _euclidExecutor;
 
     /// @dev Euclid maker wallet stand-in — orders are signed with this key.
     uint256 constant MAKER_PK = 0xE0C11D;
@@ -64,7 +65,7 @@ contract EuclidExecutorTest is Constants, TestUtils {
 
     function setUp() public {
         vm.createSelectFork(vm.rpcUrl("mainnet"), 23124275);
-        euclidExecutor = new EuclidExecutorExposed(ONEINCH_ROUTER_V5);
+        _euclidExecutor = new EuclidExecutorExposed(ONEINCH_ROUTER_V5);
     }
 
     function _domainSeparator() internal view returns (bytes32) {
@@ -143,8 +144,8 @@ contract EuclidExecutorTest is Constants, TestUtils {
             makingAmount,
             takingAmount,
             filledTakerAmount,
-            address(euclidExecutor),
-            address(euclidExecutor)
+            address(_euclidExecutor),
+            address(_euclidExecutor)
         );
     }
 
@@ -166,8 +167,8 @@ contract EuclidExecutorTest is Constants, TestUtils {
     }
 
     function _fundExecutor(uint256 wethAmount) internal {
-        deal(WETH_ADDR, address(euclidExecutor), wethAmount);
-        vm.prank(address(euclidExecutor));
+        deal(WETH_ADDR, address(_euclidExecutor), wethAmount);
+        vm.prank(address(_euclidExecutor));
         IERC20(WETH_ADDR).approve(ONEINCH_ROUTER_V5, wethAmount);
     }
 
@@ -190,7 +191,7 @@ contract EuclidExecutorTest is Constants, TestUtils {
             address tokenOut,
             uint256 decodedOriginalAmountIn,
             bytes memory decodedFillCalldata
-        ) = euclidExecutor.decodeData(_params(originalAmountIn, fillCalldata));
+        ) = _euclidExecutor.decodeData(_params(originalAmountIn, fillCalldata));
 
         assertEq(tokenIn, WETH_ADDR, "tokenIn mismatch");
         assertEq(tokenOut, USDC_ADDR, "tokenOut mismatch");
@@ -213,7 +214,7 @@ contract EuclidExecutorTest is Constants, TestUtils {
             address tokenIn,
             address tokenOut,
             bool outputToRouter
-        ) = euclidExecutor.getTransferData(
+        ) = _euclidExecutor.getTransferData(
             _params(
                 1 ether, _fillCalldataWithSelector(FILL_ORDER_RFQ_TO_SELECTOR)
             )
@@ -239,22 +240,22 @@ contract EuclidExecutorTest is Constants, TestUtils {
         _fundMaker(USDC_ADDR, makingAmount);
         _fundExecutor(takingAmount);
 
-        euclidExecutor.swap(
+        _euclidExecutor.swap(
             takingAmount,
             _params(
                 takingAmount,
                 _wethUsdcCalldata(makingAmount, takingAmount, takingAmount)
             ),
-            address(euclidExecutor)
+            address(_euclidExecutor)
         );
 
         assertEq(
-            IERC20(USDC_ADDR).balanceOf(address(euclidExecutor)),
+            IERC20(USDC_ADDR).balanceOf(address(_euclidExecutor)),
             makingAmount,
             "usdc should be at receiver"
         );
         assertEq(
-            IERC20(WETH_ADDR).balanceOf(address(euclidExecutor)),
+            IERC20(WETH_ADDR).balanceOf(address(_euclidExecutor)),
             0,
             "weth left in executor"
         );
@@ -271,22 +272,22 @@ contract EuclidExecutorTest is Constants, TestUtils {
         _fundMaker(USDC_ADDR, makingAmount);
         _fundExecutor(actualAmountIn);
 
-        euclidExecutor.swap(
+        _euclidExecutor.swap(
             actualAmountIn,
             _params(
                 takingAmount, // original quoted amount
                 _wethUsdcCalldata(makingAmount, takingAmount, takingAmount)
             ),
-            address(euclidExecutor)
+            address(_euclidExecutor)
         );
 
         assertEq(
-            IERC20(USDC_ADDR).balanceOf(address(euclidExecutor)),
+            IERC20(USDC_ADDR).balanceOf(address(_euclidExecutor)),
             makingAmount / 2,
             "usdc should be half the quote"
         );
         assertEq(
-            IERC20(WETH_ADDR).balanceOf(address(euclidExecutor)),
+            IERC20(WETH_ADDR).balanceOf(address(_euclidExecutor)),
             0,
             "weth left in executor"
         );
@@ -302,22 +303,22 @@ contract EuclidExecutorTest is Constants, TestUtils {
         _fundMaker(USDC_ADDR, makingAmount);
         _fundExecutor(excessAmountIn);
 
-        euclidExecutor.swap(
+        _euclidExecutor.swap(
             excessAmountIn,
             _params(
                 takingAmount, // original quoted amount
                 _wethUsdcCalldata(makingAmount, takingAmount, takingAmount)
             ),
-            address(euclidExecutor)
+            address(_euclidExecutor)
         );
 
         assertEq(
-            IERC20(USDC_ADDR).balanceOf(address(euclidExecutor)),
+            IERC20(USDC_ADDR).balanceOf(address(_euclidExecutor)),
             makingAmount,
             "maker must pay exactly the quoted amount"
         );
         assertEq(
-            IERC20(WETH_ADDR).balanceOf(address(euclidExecutor)),
+            IERC20(WETH_ADDR).balanceOf(address(_euclidExecutor)),
             excessAmountIn - takingAmount,
             "only the quoted taker amount may be pulled"
         );
@@ -325,10 +326,10 @@ contract EuclidExecutorTest is Constants, TestUtils {
 
     function testSwap_RevertsOnInvalidSelector() public {
         vm.expectRevert(EuclidExecutor.EuclidExecutor__InvalidSelector.selector);
-        euclidExecutor.swap(
+        _euclidExecutor.swap(
             1 ether,
             _params(1 ether, _fillCalldataWithSelector(bytes4(0xdeadbeef))),
-            address(euclidExecutor)
+            address(_euclidExecutor)
         );
     }
 
@@ -346,17 +347,17 @@ contract EuclidExecutorTest is Constants, TestUtils {
         vm.expectRevert(
             EuclidExecutor.EuclidExecutor__InvalidDataLength.selector
         );
-        euclidExecutor.decodeData(tooShort);
+        _euclidExecutor.decodeData(tooShort);
 
         vm.expectRevert(
             EuclidExecutor.EuclidExecutor__InvalidDataLength.selector
         );
-        euclidExecutor.getTransferData(tooShort);
+        _euclidExecutor.getTransferData(tooShort);
 
         vm.expectRevert(
             EuclidExecutor.EuclidExecutor__InvalidDataLength.selector
         );
-        euclidExecutor.swap(1 ether, tooShort, address(euclidExecutor));
+        _euclidExecutor.swap(1 ether, tooShort, address(_euclidExecutor));
     }
 
     function testSwap_RevertsOnExpiredOrder() public {
@@ -372,10 +373,10 @@ contract EuclidExecutorTest is Constants, TestUtils {
         vm.warp(block.timestamp + 301);
 
         vm.expectRevert(OrderExpired.selector);
-        euclidExecutor.swap(
+        _euclidExecutor.swap(
             takingAmount,
             _params(takingAmount, fillCalldata),
-            address(euclidExecutor)
+            address(_euclidExecutor)
         );
     }
 
@@ -393,10 +394,10 @@ contract EuclidExecutorTest is Constants, TestUtils {
         fillCalldata[fillCalldata.length - 40] ^= 0xff;
 
         vm.expectRevert(RFQBadSignature.selector);
-        euclidExecutor.swap(
+        _euclidExecutor.swap(
             takingAmount,
             _params(takingAmount, fillCalldata),
-            address(euclidExecutor)
+            address(_euclidExecutor)
         );
     }
 
@@ -416,20 +417,20 @@ contract EuclidExecutorTest is Constants, TestUtils {
             takingAmount,
             takingAmount,
             BOB, // admitted filler
-            address(euclidExecutor)
+            address(_euclidExecutor)
         );
 
         vm.expectRevert(RFQPrivateOrder.selector);
-        euclidExecutor.swap(
+        _euclidExecutor.swap(
             takingAmount,
             _params(takingAmount, fillCalldata),
-            address(euclidExecutor)
+            address(_euclidExecutor)
         );
     }
 
     function testFundsExpectedAddress() public view {
         assertEq(
-            euclidExecutor.fundsExpectedAddress(hex""),
+            _euclidExecutor.fundsExpectedAddress(hex""),
             address(this),
             "funds expected at caller"
         );
@@ -441,7 +442,7 @@ contract EuclidExecutorTest is Constants, TestUtils {
 ///      router this setup deploys, and signed for it. The fork is pinned to
 ///      the block the quote was recorded at, where the order is unexpired and
 ///      its nonce unused; the maker's inventory and allowance are set here.
-contract TychoRouterForEuclidTest is TychoRouterTestSetup {
+contract TychoRouterForEuclidTest is TychoRouterTestSetup, EuclidDeployment {
     function getForkBlock() public pure override returns (uint256) {
         return 26384407;
     }
