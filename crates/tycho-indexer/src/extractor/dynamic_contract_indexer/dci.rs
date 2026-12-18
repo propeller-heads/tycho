@@ -216,12 +216,12 @@ where
                 }
 
                 // Update the component_id_to_entrypoint_params cache (new params only)
-                if let Some(component_ids) = self
+                if let Some(component_id_sets) = self
                     .cache
                     .ep_id_to_component_id
-                    .get(entrypoint_id)
+                    .get_all(entrypoint_id.clone())
                 {
-                    for component_id in component_ids {
+                    for component_id in component_id_sets.flatten() {
                         self.cache
                             .component_id_to_entrypoint_params
                             .pending_entry(&block_changes.block, component_id)?
