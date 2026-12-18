@@ -672,6 +672,9 @@ pub(super) struct TargetBand {
     min_width: f64,
     /// Whether a search that ends outside the band returns its nearest point above the target.
     nearest_above: bool,
+    /// Whether a bracket that closed to 1 wei returns its point above the target, even outside
+    /// the band. Tolerance 0 always does.
+    accept_closed_bracket: bool,
 }
 
 impl TargetBand {
@@ -687,12 +690,24 @@ impl TargetBand {
                 "target fraction {num}/{den} has a zero part"
             )));
         }
-        Ok(Self { num, den, tolerance, min_width: 0.0, nearest_above: false })
+        Ok(Self {
+            num,
+            den,
+            tolerance,
+            min_width: 0.0,
+            nearest_above: false,
+            accept_closed_bracket: false,
+        })
     }
 
     /// Returns the band with the nearest-point fallback of [`BestPoint::accept`] switched on.
     pub(super) fn with_nearest_above(self) -> Self {
         Self { nearest_above: true, ..self }
+    }
+
+    /// Returns the band with `accept_closed_bracket` switched on.
+    pub(super) fn with_closed_bracket(self) -> Self {
+        Self { accept_closed_bracket: true, ..self }
     }
 
     /// The band width as a fraction of the target. Tolerance 0 gets the width of
@@ -790,8 +805,9 @@ struct BestPoint {
 }
 
 impl BestPoint {
-    /// Returns the best point when its price is in the band, when the tolerance is zero and the
-    /// bracket closed to 1 wei, or when the band asks for its nearest point above the target.
+    /// Returns the best point when its price is in the band, when the bracket closed to 1 wei and
+    /// the tolerance is zero or the band accepts a closed bracket, or when the band asks for its
+    /// nearest point above the target.
     /// Otherwise returns [`SwapToPriceError::MathFailed`].
     fn accept(
         best: Option<Self>,
@@ -802,7 +818,7 @@ impl BestPoint {
             return Err(SwapToPriceError::MathFailed);
         };
         let in_band = best.excess <= band.width();
-        let exact_limit = band.tolerance == 0.0 && bracket_closed;
+        let exact_limit = bracket_closed && (band.tolerance == 0.0 || band.accept_closed_bracket);
         if !(in_band || exact_limit || band.nearest_above) {
             return Err(SwapToPriceError::MathFailed);
         }

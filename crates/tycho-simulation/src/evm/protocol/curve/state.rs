@@ -644,6 +644,7 @@ impl ProtocolSim for CurveState {
         let admin_fee = self.solver_admin_fee()?;
 
         let solved = TargetBand::new(target_num, target_den, tolerance)
+            .map(|band| if self.is_crypto() { band } else { band.with_closed_bracket() })
             .and_then(|band| self.native_swap_to_price(i, j, band, admin_fee));
         match solved {
             Ok(swap) if swap.amount_in.is_zero() || swap.exchange.amount_out.is_zero() => Ok(None),
