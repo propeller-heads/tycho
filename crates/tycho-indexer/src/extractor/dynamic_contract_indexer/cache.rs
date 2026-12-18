@@ -567,14 +567,16 @@ where
 
     /// Returns the count of all unique keys across permanent and pending layers.
     pub(super) fn unique_key_count(&self) -> usize {
-        let mut unique_keys = HashSet::new();
-        // Collect keys from permanent layer
-        unique_keys.extend(self.permanent.keys());
-        // Collect keys from all pending layers
-        for layer in self.pending.iter() {
-            unique_keys.extend(layer.data.keys());
+        // Only pending keys are deduplicated: hashing all permanent keys took ~100 ms at 650k keys.
+        let mut pending_only_keys = HashSet::new();
+        for layer in &self.pending {
+            for key in layer.data.keys() {
+                if !self.permanent.contains_key(key) {
+                    pending_only_keys.insert(key);
+                }
+            }
         }
-        unique_keys.len()
+        self.permanent.len() + pending_only_keys.len()
     }
 
     /// Process block finality by moving all finalized layers from pending to permanent storage.
