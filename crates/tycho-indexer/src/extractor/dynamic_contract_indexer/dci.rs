@@ -2924,6 +2924,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_process_block_update_does_not_refetch_finalized_slots_of_token_contract() {
+        let gateway = get_mock_gateway();
+        let mut account_extractor = MockAccountExtractor::new();
+        let mut entrypoint_tracer = MockEntryPointTracer::new();
+
+        let token_address = Bytes::from("0xA0b86991c6218a36c1d19D4a2e9Eb0cE3606eB48");
+        let finalized_slot = Bytes::from(0xAA_u8);
+        let unfinalized_slot = Bytes::from(0xBB_u8);
+
+        entrypoint_tracer
+            .expect_trace()
+            .return_once({
+                let token_address = token_address.clone();
+                let slots = vec![finalized_slot.clone(), unfinalized_slot.clone()];
+                move |_, _| {
+                    vec![Ok(TracedEntryPoint::new(
+                        EntryPointWithTracingParams::new(get_entrypoint(9), get_tracing_params(9)),
+                        Bytes::zero(32),
+                        get_tracing_result_with_addresses_and_slots(vec![(token_address, slots)]),
+                    ))]
+                }
+            });
+        account_extractor
+            .expect_get_accounts_at_block()
+            .never();
+
+        let mut dci = DynamicContractIndexer::new(
+            Chain::Ethereum,
+            "test".to_string(),
+            gateway,
+            account_extractor,
+            entrypoint_tracer,
+        );
+        dci.initialize().await.unwrap();
+
+        dci.cache
+            .erc20_addresses
+            .insert_permanent(token_address.clone(), true);
+        dci.cache
+            .tracked_contracts
+            .insert_permanent(token_address.clone(), HashSet::from([finalized_slot]));
+        dci.cache
+            .tracked_contracts
+            .validate_and_ensure_block_layer_test(&testing::block(1))
+            .unwrap();
+        dci.cache
+            .tracked_contracts
+            .insert_pending(&testing::block(1), token_address, HashSet::from([unfinalized_slot]))
+            .unwrap();
+
+        let mut block_changes = get_block_changes(2);
+        dci.process_block_update(&mut block_changes)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn test_process_block_update_new_account_without_slots() {
         let gateway = get_mock_gateway();
         let mut account_extractor = MockAccountExtractor::new();
