@@ -1,6 +1,5 @@
 use std::{collections::HashMap, slice};
 
-use deepsize::DeepSizeOf;
 use tonic::async_trait;
 use tracing::{debug, error, info, instrument, span, warn, Instrument, Level};
 use tycho_common::{
@@ -556,13 +555,13 @@ where
 }
 
 // Component state tracking
-#[derive(Clone, Debug, DeepSizeOf)]
+#[derive(Clone, Debug)]
 pub struct ComponentProcessingState {
     status: ProcessingStatus,
     retry_count: u32,
 }
 
-#[derive(Clone, Debug, DeepSizeOf)]
+#[derive(Clone, Debug)]
 pub(super) enum ProcessingStatus {
     Unprocessed,     // Never processed or needs full processing
     TracingComplete, // Has entrypoints generated, only needs balance updates
