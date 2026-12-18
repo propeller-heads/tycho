@@ -118,22 +118,24 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     disable_pamm: bool,
 
-    /// pAMM book feeds to run, comma-separated (e.g. metric,baibai,hanji,efficient-prop). Replaces
-    /// the default list (metric). BaiBai and Hanji run on Base only; ElFomoFi runs on Base, BSC
-    /// and Robinhood. All three read their books over --rpc-url. efficient-prop (the Efficient
-    /// PropAMM listing doors) runs on Ethereum, Base and BSC, reads its books over --rpc-url, and
-    /// takes its front, factory, desk contract code hash and front implementations from
-    /// EFFICIENT_PROP_FRONT, EFFICIENT_PROP_FACTORY, EFFICIENT_PROP_CELL_CODEHASH and
+    /// pAMM book feeds to run, comma-separated (e.g. metric,baibai,hanji,efficient-prop,flamm).
+    /// Replaces the default list (metric). BaiBai and Hanji run on Base only; ElFomoFi runs on
+    /// Base, BSC and Robinhood. All three read their books over --rpc-url. efficient-prop (the
+    /// Efficient PropAMM listing doors) runs on Ethereum, Base and BSC, reads its books over
+    /// --rpc-url, and takes its front, factory, desk contract code hash and front implementations
+    /// from EFFICIENT_PROP_FRONT, EFFICIENT_PROP_FACTORY, EFFICIENT_PROP_CELL_CODEHASH and
     /// EFFICIENT_PROP_IMPLEMENTATIONS, on Ethereum and BSC the layout of its quote contract from
     /// EFFICIENT_PROP_QUOTE_LAYOUT (`builder`, the only one read; refused on Base), the price
     /// sources it serves listings reading a print on from EFFICIENT_PROP_PRICE_SOURCES (none when
     /// unset), on Ethereum and BSC the URLs of the next block's state map from
     /// EFFICIENT_PROP_STATE_URLS (required there), and the listings it serves with gas named for
     /// them from EFFICIENT_PROP_CREDIT_LISTINGS (none when unset; on Base and BSC every listing
-    /// served needs one). A listed venue missing its credentials, or whose feed fails to build,
-    /// fails the run; a default venue is skipped instead. A feed that builds but fails once it
-    /// runs, for example on a chain its venue does not serve, ends with a warning like any other
-    /// feed.
+    /// served needs one).
+    /// Efficient pools (flamm, the pools' own curves) run on Base, Ethereum and BSC, read their
+    /// books over --rpc-url and serve what the FLAMM_* variables name. A listed venue missing
+    /// its credentials, or whose feed fails to build, fails the run; a default venue is skipped
+    /// instead. A feed that builds but fails once it runs, for example on a chain its venue does
+    /// not serve, ends with a warning like any other feed.
     #[arg(long, value_delimiter = ',', conflicts_with = "disable_pamm")]
     pamm: Option<Vec<PammVenue>>,
 
@@ -2789,11 +2791,12 @@ mod tests {
 
     /// A swap runs in the next block's context where its protocol executes there on a full
     /// block's update, or it is an Efficient PropAMM swap of a priced book set; an Efficient
-    /// PropAMM swap of a book set not priced for the next block stays on the fetched block's own
-    /// state.
+    /// pools swap, and an Efficient PropAMM swap of a book set not priced for the next block,
+    /// stay on the fetched block's own state.
     #[rstest]
     #[case::priced_direct(true, false, "pamm:efficient_prop", true)]
     #[case::priced_through_the_fallback_router(true, false, "fallback:pamm:efficient_prop", true)]
+    #[case::priced_pools(true, false, "pamm:flamm", false)]
     #[case::not_priced(false, false, "pamm:efficient_prop", false)]
     #[case::full_block_listed(false, true, "lido_v4", true)]
     #[case::full_block_unlisted(false, true, "uniswap_v3", false)]
@@ -2814,6 +2817,7 @@ mod tests {
     #[rstest]
     #[case::direct("pamm:efficient_prop", true)]
     #[case::through_the_fallback_router("fallback:pamm:efficient_prop", true)]
+    #[case::the_pools("pamm:flamm", false)]
     fn efficient_prop_systems_are_both_of_its_own(
         #[case] protocol_system: &str,
         #[case] expected: bool,
@@ -2972,8 +2976,8 @@ mod tests {
 
     #[test]
     fn pamm_parses_comma_separated_venues() {
-        let cli = parse(&["--pamm", "metric,metric"]).unwrap();
-        assert_eq!(cli.pamm, Some(vec![PammVenue::Metric, PammVenue::Metric]));
+        let cli = parse(&["--pamm", "metric,flamm"]).unwrap();
+        assert_eq!(cli.pamm, Some(vec![PammVenue::Metric, PammVenue::Flamm]));
     }
 
     #[test]

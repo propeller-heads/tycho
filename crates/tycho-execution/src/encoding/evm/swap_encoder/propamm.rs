@@ -12,7 +12,9 @@ use crate::encoding::{
 
 /// Encodes a swap on any pAMM implementing the standard `IPropAMM` interface pushed by Titan,
 /// whether its components come from the price level stream, are indexed natively (`biconomy`) or
-/// come from a book feed (`pamm:efficient_prop`, one listing door per component).
+/// come from a book feed (`pamm:efficient_prop`, one listing door per component). Efficient pools
+/// (`pamm:flamm`, a book feed too) take the same `swap` call and implement nothing else of
+/// `IPropAMM`.
 ///
 /// A single generic executor serves all such venues, so the pAMM address travels in the swap data
 /// (packed `pamm ++ token_in ++ token_out`), taken from the component's `pamm_address` static
@@ -45,9 +47,9 @@ impl SwapEncoder for PropAMMSwapEncoder {
         chain: Chain,
         _config: Option<HashMap<String, String>>,
     ) -> Result<Self, EncodingError> {
-        if !matches!(chain, Chain::Ethereum | Chain::Base) {
+        if !matches!(chain, Chain::Ethereum | Chain::Base | Chain::Bsc) {
             return Err(EncodingError::FatalError(
-                "pAMM swaps are only supported on Ethereum and Base".to_string(),
+                "pAMM swaps are only supported on Ethereum, Base and BSC".to_string(),
             ));
         }
 
@@ -230,6 +232,11 @@ mod tests {
     #[test]
     fn test_encoder_accepts_base() {
         assert!(PropAMMSwapEncoder::new(Bytes::zero(20), Chain::Base, None).is_ok());
+    }
+
+    #[test]
+    fn test_encoder_accepts_bsc() {
+        assert!(PropAMMSwapEncoder::new(Bytes::zero(20), Chain::Bsc, None).is_ok());
     }
 
     #[test]
