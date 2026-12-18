@@ -168,10 +168,13 @@ pub struct ProtocolStateSynchronizer<R: RPCClient, D: DeltasClient> {
     /// results included in that block's message. Running them in the background keeps a slow
     /// snapshot request from delaying the deltas of the tracked components.
     snapshot_tasks: Vec<SnapshotTask>,
-    /// Unfiltered deltas buffered while any snapshot task is in-flight, starting from the block
-    /// at which the oldest task was spawned. Applied to each snapshot at drain time to reconstruct
-    /// the component's current state.
+    /// Unfiltered deltas buffered while any snapshot task is in-flight, in arrival order, starting
+    /// from the delta at which the oldest task was spawned. Applied to each snapshot at drain time
+    /// to reconstruct the component's current state.
     buffered_deltas: Vec<BlockAggregatedChanges>,
+    /// Stream position of `buffered_deltas[0]`: how many buffered deltas have been discarded
+    /// before it.
+    buffered_deltas_start: usize,
     /// State machine tracking components awaiting their initial snapshot. A component lives here
     /// from the moment it's queued until its snapshot is successfully applied (at which point it
     /// moves into `component_tracker.components`).
@@ -305,7 +308,9 @@ struct SnapshotFetchResult {
 
 struct SnapshotTask {
     component_ids: Vec<String>,
-    snapshot_block: u64,
+    /// Stream position of the buffered delta at which the task was spawned. Deltas from this
+    /// position on are applied to its snapshot.
+    first_delta: usize,
     spawned_at: Instant,
     receiver: oneshot::Receiver<Result<SnapshotFetchResult, SynchronizerError>>,
 }
@@ -535,6 +540,7 @@ where
             snapshot_jitter: DEFAULT_SNAPSHOT_JITTER,
             snapshot_tasks: Vec::new(),
             buffered_deltas: Vec::new(),
+            buffered_deltas_start: 0,
             snapshot_queue: HashMap::new(),
             snapshot_backoff: None,
             unpaused_while_starting: HashSet::new(),
@@ -855,19 +861,7 @@ where
 
                             let background_snapshots = self.drain_completed_snapshots();
 
-                            // Trim buffered_deltas: discard blocks no longer needed by any pending task.
-                            if self.snapshot_tasks.is_empty() {
-                                self.buffered_deltas.clear();
-                            } else {
-                                let oldest_pending_block = self
-                                    .snapshot_tasks
-                                    .iter()
-                                    .map(|p| p.snapshot_block)
-                                    .min()
-                                    .unwrap_or(u64::MAX);
-                                self.buffered_deltas
-                                    .retain(|d| d.block.number > oldest_pending_block);
-                            }
+                            self.trim_buffered_deltas();
 
                             let (snapshots, removed_components) = {
                                 self.remove_from_backoff(&to_remove);
@@ -1033,16 +1027,45 @@ where
         }
     }
 
-    /// Applies `self.buffered_deltas` to `snapshot`, updating attributes, balances, and contract
-    /// storage for deltas strictly after `snapshot_block`.
+    /// Discards the buffered deltas that no pending snapshot task needs: those received before
+    /// the oldest pending task was spawned. Trimming by arrival rather than by block number keeps
+    /// reverts, which carry the number of the block they revert to.
+    fn trim_buffered_deltas(&mut self) {
+        let keep_from = self
+            .snapshot_tasks
+            .iter()
+            .map(|task| task.first_delta)
+            .min()
+            .unwrap_or(self.buffered_deltas_start + self.buffered_deltas.len());
+        self.buffered_deltas
+            .drain(..keep_from - self.buffered_deltas_start);
+        self.buffered_deltas_start = keep_from;
+    }
+
+    /// Applies the buffered deltas from stream position `first_delta` on to `snapshot`, a
+    /// snapshot taken at `snapshot_block`, updating attributes, balances, and contract storage.
+    ///
+    /// Deltas at or before `snapshot_block` are already in the snapshot and are skipped. A revert
+    /// is always applied: it resets the keys the reverted blocks changed to their values at its
+    /// target block, which also undoes reverted blocks the snapshot itself contains. The blocks
+    /// that follow it replace the reverted ones, so it lowers the skip threshold to its target.
     fn apply_deltas_to_snapshot(
         &self,
         snapshot: &mut Snapshot,
         snapshot_block: u64,
+        first_delta: usize,
         contract_ids: &HashSet<Bytes>,
     ) {
-        for delta in &self.buffered_deltas {
-            if delta.block.number <= snapshot_block {
+        let first_index = first_delta - self.buffered_deltas_start;
+        let mut applied_after = snapshot_block;
+        for delta in self
+            .buffered_deltas
+            .iter()
+            .skip(first_index)
+        {
+            if delta.revert {
+                applied_after = applied_after.min(delta.block.number);
+            } else if delta.block.number <= applied_after {
                 continue;
             }
             for (component_id, state_delta) in &delta.state_deltas {
@@ -1174,7 +1197,7 @@ where
         }
         self.snapshot_tasks.push(SnapshotTask {
             component_ids,
-            snapshot_block,
+            first_delta: self.buffered_deltas_start + self.buffered_deltas.len() - 1,
             spawned_at: Instant::now(),
             receiver: rx,
         });
@@ -1222,6 +1245,7 @@ where
                     self.apply_deltas_to_snapshot(
                         &mut snapshot,
                         fetch_result.snapshot_block,
+                        p.first_delta,
                         &fetch_result.contract_ids,
                     );
                     result.extend(snapshot);
@@ -5637,7 +5661,7 @@ mod test {
         let (tx, receiver) = oneshot::channel();
         let task = SnapshotTask {
             component_ids: vec![component_id.to_string()],
-            snapshot_block: 1,
+            first_delta: 0,
             spawned_at: Instant::now(),
             receiver,
         };
@@ -5932,7 +5956,7 @@ mod test {
         let contract_ids: HashSet<Bytes> = [contract_addr.clone()]
             .into_iter()
             .collect();
-        sync.apply_deltas_to_snapshot(&mut snapshot, 5, &contract_ids);
+        sync.apply_deltas_to_snapshot(&mut snapshot, 5, 0, &contract_ids);
 
         let comp = &snapshot.states["comp1"].state;
 
@@ -6049,5 +6073,232 @@ mod test {
         let tracker = &state_sync.component_tracker;
         assert_eq!(tracker.components.contains_key("pool"), unpaused_by_event);
         assert_eq!(tracker.unpaused_by_event(&"pool".to_string()), unpaused_by_event);
+    }
+
+    /// Sets attribute `x` of component "New" to `value` in `delta`.
+    fn with_new_x(mut delta: BlockAggregatedChanges, value: &str) -> BlockAggregatedChanges {
+        use tycho_common::models::protocol::ProtocolComponentStateDelta;
+        delta.state_deltas.insert(
+            "New".to_string(),
+            ProtocolComponentStateDelta::new(
+                "New",
+                [("x".to_string(), Bytes::from(value))]
+                    .into_iter()
+                    .collect(),
+                HashSet::new(),
+            ),
+        );
+        delta
+    }
+
+    /// Timeline: block 5 adds "New" (x = 3 at block 5) and spawns its snapshot, which stays in
+    /// flight while block 6 sets x = 7, a revert to block 5 restores x = 3, and the replacement
+    /// block 6' leaves x alone. The snapshot then completes and must show x = 3.
+    #[test_log::test(tokio::test(flavor = "multi_thread", worker_threads = 2))]
+    async fn test_background_snapshot_applies_revert_received_while_in_flight() {
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        let mut rpc_client = make_mock_client();
+        rpc_client
+            .expect_get_protocol_components()
+            .withf(|params: &crate::rpc::ProtocolComponentsParams| params.component_ids().is_some())
+            .returning(|params| {
+                let components: Vec<ProtocolComponent> = params
+                    .component_ids()
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|id| ProtocolComponent { id, ..Default::default() })
+                    .collect();
+                let total = i64::try_from(components.len()).unwrap();
+                Ok(Page::new(none_paused(components), total, 0, 100))
+            });
+        rpc_client
+            .expect_get_protocol_components()
+            .returning(|_| {
+                Ok(Page::new(
+                    none_paused(vec![ProtocolComponent {
+                        id: "Component1".to_string(),
+                        ..Default::default()
+                    }]),
+                    1,
+                    0,
+                    100,
+                ))
+            });
+        rpc_client
+            .expect_get_snapshots()
+            .returning(move |request, _chunk_size, _concurrency| {
+                if request.components.contains_key("New") {
+                    // Blocks one runtime worker until the test releases the fetch; the other worker
+                    // keeps running the synchronizer.
+                    release_rx
+                        .lock()
+                        .unwrap()
+                        .recv()
+                        .unwrap();
+                }
+                let states = request
+                    .components
+                    .iter()
+                    .map(|(id, component)| {
+                        let state = ComponentWithState {
+                            state: ProtocolComponentState::new(
+                                id,
+                                [("x".to_string(), Bytes::from("0x03"))]
+                                    .into_iter()
+                                    .collect(),
+                                Default::default(),
+                            ),
+                            component: component.clone(),
+                            component_tvl: Some(100.0),
+                            entrypoints: vec![],
+                        };
+                        (id.clone(), state)
+                    })
+                    .collect();
+                Ok(Snapshot { states, vm_storage: HashMap::new() })
+            });
+        rpc_client
+            .expect_get_traced_entry_points()
+            .returning(|_| Ok(Page::new(HashMap::new(), 0, 0, 0)));
+        let mut deltas_client = MockDeltasClient::new();
+        let (deltas_tx, rx) = channel(1);
+        deltas_client
+            .expect_subscribe()
+            .return_once(move |_, _| Ok((Uuid::default(), rx)));
+        deltas_client
+            .expect_unsubscribe()
+            .return_once(|_| Ok(()));
+        let mut state_sync = with_mocked_clients(true, true, Some(rpc_client), Some(deltas_client));
+        state_sync
+            .initialize()
+            .await
+            .expect("Init failed");
+        let (handle, mut block_rx) = state_sync.start().await;
+        let (join_handle, close_tx) = handle.split();
+        let mut sync_block = async |delta: BlockAggregatedChanges| {
+            deltas_tx
+                .send(delta)
+                .await
+                .expect("Deltas channel open");
+            timeout(Duration::from_secs(1), block_rx.recv())
+                .await
+                .expect("Should receive a block")
+                .expect("Channel open")
+                .expect("No error")
+        };
+        sync_block(make_block_changes(1, None)).await;
+
+        let mut block_5 = make_block_changes(5, None);
+        block_5.component_tvl = [("New".to_string(), 100.0)]
+            .into_iter()
+            .collect();
+        sync_block(block_5).await;
+        sync_block(with_new_x(make_block_changes(6, None), "0x07")).await;
+        let mut revert_to_5 = with_new_x(make_block_changes(5, None), "0x03");
+        revert_to_5.revert = true;
+        sync_block(revert_to_5).await;
+        release_tx.send(()).unwrap();
+
+        // The replacement block 6' and its successors, until the completed snapshot drains.
+        let snapshot = timeout(Duration::from_secs(1), async {
+            let mut block = make_block_changes(6, None);
+            block.block.hash = Bytes::from(vec![0x66; 32]);
+            loop {
+                let number = block.block.number;
+                let msg = sync_block(block).await;
+                if let Some(state) = msg.snapshots.states.get("New") {
+                    return state.state.attributes["x"].clone();
+                }
+                sleep(Duration::from_millis(10)).await;
+                block = make_block_changes(number + 1, None);
+            }
+        })
+        .await
+        .expect("The snapshot of New should drain");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "the synchronizer may already have exited; the test only requests shutdown"
+        )]
+        let _ = close_tx.send(());
+        join_handle
+            .await
+            .expect("Task should not panic");
+
+        assert_eq!(snapshot, Bytes::from("0x03"), "snapshot keeps the orphaned block's x");
+    }
+
+    /// A snapshot of "New" whose attribute `x` is `x`.
+    fn snapshot_with_new_x(x: &str) -> Snapshot {
+        Snapshot {
+            states: [(
+                "New".to_string(),
+                ComponentWithState {
+                    state: ProtocolComponentState::new(
+                        "New",
+                        [("x".to_string(), Bytes::from(x))]
+                            .into_iter()
+                            .collect(),
+                        Default::default(),
+                    ),
+                    component: ProtocolComponent::default(),
+                    component_tvl: None,
+                    entrypoints: vec![],
+                },
+            )]
+            .into_iter()
+            .collect(),
+            vm_storage: HashMap::new(),
+        }
+    }
+
+    fn revert_to(block_number: u64, x: &str) -> BlockAggregatedChanges {
+        let mut revert = with_new_x(make_block_changes(block_number, None), x);
+        revert.revert = true;
+        revert
+    }
+
+    /// The snapshot was taken at block 6, which a revert to block 5 then removes: the revert
+    /// undoes block 6 in the snapshot and the replacement block 6' is applied.
+    #[test]
+    fn test_apply_deltas_to_snapshot_reverts_below_snapshot_block() {
+        let mut sync = with_mocked_clients(true, false, None, None);
+        let mut replacement_6 = make_block_changes(6, None);
+        replacement_6.state_deltas.insert(
+            "New".to_string(),
+            tycho_common::models::protocol::ProtocolComponentStateDelta::new(
+                "New",
+                [("y".to_string(), Bytes::from("0x01"))]
+                    .into_iter()
+                    .collect(),
+                HashSet::new(),
+            ),
+        );
+        sync.buffered_deltas = vec![
+            with_new_x(make_block_changes(6, None), "0x07"),
+            revert_to(5, "0x03"),
+            replacement_6,
+        ];
+        let mut snapshot = snapshot_with_new_x("0x07");
+
+        sync.apply_deltas_to_snapshot(&mut snapshot, 6, 0, &HashSet::new());
+
+        let attributes = &snapshot.states["New"].state.attributes;
+        assert_eq!(attributes["x"], Bytes::from("0x03"));
+        assert_eq!(attributes["y"], Bytes::from("0x01"));
+    }
+
+    /// A revert received before a task was spawned is already reflected in its snapshot and is
+    /// not applied to it.
+    #[test]
+    fn test_apply_deltas_to_snapshot_ignores_revert_before_spawn() {
+        let mut sync = with_mocked_clients(true, false, None, None);
+        sync.buffered_deltas = vec![revert_to(5, "0x03"), make_block_changes(8, None)];
+        let mut snapshot = snapshot_with_new_x("0x08");
+
+        sync.apply_deltas_to_snapshot(&mut snapshot, 8, 1, &HashSet::new());
+
+        assert_eq!(snapshot.states["New"].state.attributes["x"], Bytes::from("0x08"));
     }
 }
