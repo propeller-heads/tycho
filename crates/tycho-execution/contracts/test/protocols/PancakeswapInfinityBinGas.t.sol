@@ -34,7 +34,7 @@ contract PancakeswapInfinityBinGasTest is
     TychoRouterTestSetup,
     PancakeswapInfinityDeployment
 {
-    uint256 constant SWAP_BASE_GAS = 205_000;
+    uint256 constant SWAP_BASE_GAS = 204_000;
     uint256 constant GAS_PER_BIN_CROSSED = 12_100;
     /// Residual the fit allows per swap. The USDC side costs about 6k more than the USDT side,
     /// which the one base absorbs. The bins on this pool are contiguous, so the active id before

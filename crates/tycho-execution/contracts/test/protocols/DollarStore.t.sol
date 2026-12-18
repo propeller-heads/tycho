@@ -519,8 +519,8 @@ contract DollarStoreRouterTest is
         assertEq(IERC20(USDG_ADDR).balanceOf(tychoRouterAddr), 0);
     }
 
-    /// The client takes 1% of the output into the router's vault, so the
-    /// executor pays the router rather than Alice. Alice's minimum output is
+    /// The client takes 1% of the output, which the router transfers to the
+    /// client fee receiver, so the executor pays the router rather than Alice. Alice's minimum output is
     /// exactly what is left, so the slippage check binds.
     function testSingleSwapUsdcToUsdgWithClientFee() public {
         uint256 amountIn = 10_000e6;
@@ -536,12 +536,7 @@ contract DollarStoreRouterTest is
 
         assertTrue(success, "Call Failed");
         assertEq(IERC20(USDG_ADDR).balanceOf(ALICE), 9_900e6);
-        assertEq(
-            tychoRouter.balanceOf(
-                clientFeeReceiver, uint256(uint160(USDG_ADDR))
-            ),
-            100e6
-        );
+        assertEq(IERC20(USDG_ADDR).balanceOf(clientFeeReceiver), 100e6);
         assertEq(IERC20(USDC_ADDR).balanceOf(ALICE), 0);
         assertEq(IERC20(USDC_ADDR).balanceOf(tychoRouterAddr), 0);
     }
