@@ -1,3 +1,21 @@
+## [0.571.1](https://github.com/propeller-heads/tycho/compare/0.571.0...0.571.1) (2026-12-18)
+
+
+### Bug Fixes
+
+* **curve:** accept closed 1-wei bracket in StableSwap supply query ([1a57785](https://github.com/propeller-heads/tycho/commit/1a57785da827dbb65b46686601812bb084cc2beb))
+
+
+### Performance Improvements
+
+* **curve:** add a native CryptoSwap swap-to-price solver ([290cc6b](https://github.com/propeller-heads/tycho/commit/290cc6b0d82aadcc14b7b2cdc83e961599bb1fcb))
+* **curve:** add a per-state quote cache for Curve pools ([4edf953](https://github.com/propeller-heads/tycho/commit/4edf95380f3cd370eb8e1aedf51229e4869fe4e7))
+* **curve:** add an `f64` price estimator for StableSwap pools ([a3a3f65](https://github.com/propeller-heads/tycho/commit/a3a3f651521f530e6e628a44a14b141b60d1bc72))
+* **curve:** add warm-start `get_d_from` to StableSwap math ([06373c7](https://github.com/propeller-heads/tycho/commit/06373c712e7c2c86d42f2208e7b5bb5648192497))
+* **curve:** answer supply-to-price queries natively on `CurveState` ([1d80ca2](https://github.com/propeller-heads/tycho/commit/1d80ca25b4d44ca0d9b43438020f924947b74884))
+* **curve:** solve StableSwap price targets from an `f64` estimate ([0d057ee](https://github.com/propeller-heads/tycho/commit/0d057eed62036b8f155b30e2f3bdf6e16febb420))
+* **query_pool_swap:** stop within a 1e-12 band at zero tolerance ([93586ab](https://github.com/propeller-heads/tycho/commit/93586aba79ed06308663d1fe052f790c5383983c))
+
 ## [0.571.0](https://github.com/propeller-heads/tycho/compare/0.570.0...0.571.0) (2026-12-18)
 
 
