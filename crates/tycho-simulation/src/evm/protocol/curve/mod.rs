@@ -8,9 +8,12 @@ pub mod adapter;
 mod decoder;
 mod math;
 mod policy;
+mod pool_memo;
 mod state;
 mod swap_to_price;
 mod variant;
+#[cfg(test)]
+mod variant_tests;
 mod vm;
 
 pub use policy::{
