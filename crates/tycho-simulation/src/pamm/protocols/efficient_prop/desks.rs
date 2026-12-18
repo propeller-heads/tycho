@@ -24,7 +24,7 @@
 
 use std::{
     collections::BTreeSet,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, PoisonError},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -150,7 +150,10 @@ impl ApprovedDesks {
         };
         let now = (self.clock)();
         let due = {
-            let mut held = remote.held.lock().unwrap();
+            let mut held = remote
+                .held
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             let due = held
                 .asked_at
                 .is_none_or(|asked| now.saturating_sub(asked) >= READ_EVERY.as_secs());
@@ -161,7 +164,10 @@ impl ApprovedDesks {
         };
         if due {
             let answer = remote.read(now).await;
-            let mut held = remote.held.lock().unwrap();
+            let mut held = remote
+                .held
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             match answer {
                 Ok(list)
                     if held
@@ -191,7 +197,10 @@ impl ApprovedDesks {
                 Err(error) => warn!(%error, "Efficient PropAMM desk list not read"),
             }
         }
-        let held = remote.held.lock().unwrap();
+        let held = remote
+            .held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         match &held.list {
             Some(taken) if now.saturating_sub(taken.read_at) <= remote.max_age_secs => {
                 Arc::clone(&taken.desks)
@@ -249,8 +258,6 @@ impl Remote {
 mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use alloy::primitives::address;
-
     use super::*;
     use crate::snapshot_feed::http::test_support::spawn_http_server;
 
@@ -275,6 +282,24 @@ mod tests {
         let now = Arc::clone(now);
         desks.clock = Arc::new(move || now.load(Ordering::Relaxed));
         desks
+    }
+
+    /// A panic while the list's state is held leaves it readable: the next poll takes it as it
+    /// stands, as the reader's own locks do, and does not panic.
+    #[tokio::test]
+    async fn a_poisoned_lock_does_not_end_the_desk_reads() {
+        let server = spawn_http_server(|_| Some(("200 OK", list(1, NOW, &[B])))).await;
+        let now = Arc::new(AtomicU64::new(NOW));
+        let desks = approved(&server.url(), &now);
+        let remote = Arc::clone(desks.remote.as_ref().unwrap());
+        assert!(std::thread::spawn(move || {
+            let _held = remote.held.lock().unwrap();
+            panic!("poison the lock");
+        })
+        .join()
+        .is_err());
+
+        assert_eq!(*desks.current().await, BTreeSet::from([B]));
     }
 
     #[tokio::test]
@@ -341,10 +366,14 @@ mod tests {
     /// The list's server sends fields beside the three read, and addresses in lower case; a
     /// checksummed address reads the same.
     #[rstest::rstest]
-    #[case::lower_case("0x4f8dd270ace370de2f6ac5ebf3230cbe099a0753")]
-    #[case::checksummed("0x4f8dd270acE370dE2f6Ac5EBf3230cBE099a0753")]
+    #[case::lower_case(false)]
+    #[case::checksummed(true)]
     #[tokio::test]
-    async fn unknown_fields_are_ignored_and_an_address_reads_in_either_case(#[case] desk: &str) {
+    async fn unknown_fields_are_ignored_and_an_address_reads_in_either_case(
+        #[case] checksummed: bool,
+    ) {
+        let address = Address::repeat_byte(0xab);
+        let desk = if checksummed { address.to_checksum(None) } else { format!("{address:#x}") };
         let body = format!(
             r#"{{"chainId":1,"updatedAt":{NOW},"version":7,"bundleSha256":"0x{}","desks":["{desk}"]}}"#,
             "ab".repeat(32)
@@ -352,10 +381,7 @@ mod tests {
         let server = spawn_http_server(move |_| Some(("200 OK", body.clone()))).await;
         let desks = approved(&server.url(), &Arc::new(AtomicU64::new(NOW)));
 
-        assert_eq!(
-            *desks.current().await,
-            BTreeSet::from([address!("0x4f8dd270acE370dE2f6Ac5EBf3230cBE099a0753")])
-        );
+        assert_eq!(*desks.current().await, BTreeSet::from([address]));
     }
 
     /// An answer that cannot be trusted leaves the builder's own set ruling: any status but 200

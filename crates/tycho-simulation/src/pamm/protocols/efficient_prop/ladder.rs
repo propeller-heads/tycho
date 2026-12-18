@@ -5,7 +5,9 @@ use alloy::primitives::{U256, U512};
 use serde::{Deserialize, Serialize};
 use tycho_common::simulation::errors::SimulationError;
 
-use crate::evm::protocol::utils::solidity_math::mul_div;
+use crate::{
+    evm::protocol::utils::solidity_math::mul_div, pamm::protocols::efficient_prop::walk::SideWalk,
+};
 
 /// The door's quotes on one side at increasing input sizes: `(amount in, amount out)`, strictly
 /// increasing in both. Empty where the side quoted nothing.
@@ -20,6 +22,12 @@ use crate::evm::protocol::utils::solidity_math::mul_div;
 /// sizes its credit route fills, each at the door's own quote. The output may step where the
 /// route takes over, so nothing is quoted strictly between the two runs, and each run's chords
 /// are judged on its own samples.
+///
+/// A side of a listing that reads no price print may carry the front's own
+/// walk of it ([`SideWalk`]): between its smallest and largest samples it then quotes what that
+/// walk pays, to the base unit, in place of the chord. The walk is kept only where it pays exactly
+/// what the door quoted at every sample ([`Self::with_walk`]), and a ladder read back holds it to
+/// that again.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "LadderWire", into = "LadderWire")]
 pub(super) struct Ladder {
@@ -31,16 +39,19 @@ pub(super) struct Ladder {
     /// pool's custody, those from it through the route. `None` where every point fills inside
     /// custody, as on every listing without a credit mode.
     route_from: Option<usize>,
+    /// The front's walk of the side, which pays exactly every sample: what it quotes between them.
+    walk: Option<SideWalk>,
 }
 
 /// A ladder as it is serialized: its points alone where every one fills inside custody, the form
-/// every ladder had before credit listings were served, and with the index of its first routed
-/// point otherwise.
+/// every ladder had before credit listings were served, with the index of its first routed point
+/// where it routes, and with its walk where it carries one.
 #[derive(Serialize, Deserialize)]
 #[serde(untagged)]
 enum LadderWire {
     Custody(Vec<(U256, U256)>),
     Stepped { points: Vec<(U256, U256)>, route_from: usize },
+    Walked { points: Vec<(U256, U256)>, walk: SideWalk },
 }
 
 /// The path a fill takes, which its gas follows: inside its pool's custody, or, on a credit
@@ -97,7 +108,28 @@ impl Ladder {
             let concave = starts_run(i) || !steeper(&points[i - 1..=i + 1]);
             chords.push(concave);
         }
-        Ok(Self { points, chords, route_from })
+        Ok(Self { points, chords, route_from, walk: None })
+    }
+
+    /// The ladder quoting `walk` between its samples: fails where it routes, has no sample, or
+    /// `walk` does not take some sample's input whole for exactly the door's output there, and the
+    /// ladder is then left to its chords.
+    pub(super) fn with_walk(mut self, walk: SideWalk) -> Result<Self, String> {
+        if self.route_from.is_some() || self.points.is_empty() {
+            return Err("a side that routes, or quoted nothing, is not walked".into());
+        }
+        if let Some((input, output)) = self
+            .points
+            .iter()
+            .find(|&&(input, output)| walk.walk(input) != Some((input, output)))
+        {
+            return Err(format!(
+                "the door quoted {output} for {input}, and the walk pays {:?}",
+                walk.walk(*input)
+            ));
+        }
+        self.walk = Some(walk);
+        Ok(self)
     }
 
     /// The ladder of `samples`, `(size, output or None where the door refused it)`, in
@@ -207,6 +239,15 @@ impl Ladder {
         if self.route_from == Some(upper) {
             return Err(Refusal::AcrossStep { custody_most: a0, custody_out: o0, route_least: a1 });
         }
+        // Between two samples a walk that pays every sample pays what the front's fill pays.
+        if let Some((taken, output)) = self
+            .walk
+            .and_then(|walk| walk.walk(amount_in))
+        {
+            if taken == amount_in {
+                return Ok((output, path));
+            }
+        }
         if !self.chords[upper - 1] {
             return Ok((o0, path));
         }
@@ -241,6 +282,7 @@ impl TryFrom<LadderWire> for Ladder {
         match wire {
             LadderWire::Custody(points) => Self::new(points, None),
             LadderWire::Stepped { points, route_from } => Self::new(points, Some(route_from)),
+            LadderWire::Walked { points, walk } => Self::new(points, None)?.with_walk(walk),
         }
     }
 }
@@ -254,9 +296,10 @@ impl From<Ladder> for Vec<(U256, U256)> {
 
 impl From<Ladder> for LadderWire {
     fn from(ladder: Ladder) -> Self {
-        match ladder.route_from {
-            None => Self::Custody(ladder.points),
-            Some(route_from) => Self::Stepped { points: ladder.points, route_from },
+        match (ladder.route_from, ladder.walk) {
+            (None, None) => Self::Custody(ladder.points),
+            (None, Some(walk)) => Self::Walked { points: ladder.points, walk },
+            (Some(route_from), _) => Self::Stepped { points: ladder.points, route_from },
         }
     }
 }
@@ -546,5 +589,77 @@ mod tests {
         assert!(!serde_json::from_value::<Ladder>(custody)
             .unwrap()
             .routes());
+    }
+
+    /// The bid of the contract suite's step-base case at 10 ppm (`walk.rs`): 320 x 4^6 cents, a
+    /// tier of an eighth and eight rungs 80 ppm apart, from a price of 2,500 USDC a WETH less
+    /// 100 ppm.
+    fn walked_bid() -> SideWalk {
+        use crate::pamm::protocols::efficient_prop::walk::Quote;
+        let pair_word = (U256::from(12u8) << 96usize) |
+            (U256::from(12u8) << 112usize) |
+            (U256::from(4u8) << 120usize);
+        let quote = Quote {
+            mantissa: (2_500_000_000_000_000 >> 26) << 26,
+            bid_offset_ppm: 100,
+            ask_offset_ppm: 100,
+            high: 0x16_e800_0d40,
+        };
+        SideWalk::of(&quote, true, pair_word, U256::ZERO, 10).unwrap()
+    }
+
+    /// The suite's input for the whole of [`walked_bid`]'s total, in eighths.
+    fn eighth(k: u128) -> U256 {
+        U256::from(5_245_057_065_904_181_042u128 * k / 8)
+    }
+
+    /// Samples at the second, fourth and eighth eighths, which the door quoted as the walk pays:
+    /// at the third, three levels on from the second's, the walk pays the suite's figure to the
+    /// unit, where the chord would quote less.
+    #[test]
+    fn a_walked_side_quotes_the_front_s_fill_between_its_samples() {
+        let samples = vec![
+            (eighth(2), U256::from(3_277_685_136u64)),
+            (eighth(4), U256::from(6_554_780_133u64)),
+            (eighth(8), U256::from(13_107_200_000u64)),
+        ];
+        let chords = Ladder::new(samples.clone(), None).unwrap();
+        let walked = Ladder::new(samples, None)
+            .unwrap()
+            .with_walk(walked_bid())
+            .unwrap();
+
+        let exact = U256::from(4_916_306_397u64);
+        assert_eq!(walked.quote(eighth(3)), Ok((exact, FillPath::Custody)));
+        assert!(chords.quote(eighth(3)).unwrap().0 < exact);
+        // nothing is quoted outside the samples, walk or not
+        assert_eq!(walked.quote(eighth(1)), Err(Refusal::BelowSmallest(eighth(2))));
+        assert!(walked
+            .quote(eighth(8) + U256::from(1u8))
+            .is_err());
+    }
+
+    /// A walk that pays other than the door at any sample is not kept, nor on a side that routes,
+    /// and a ladder read back holds its walk to its samples again.
+    #[test]
+    fn a_walk_is_kept_only_where_it_pays_every_sample() {
+        let off_by_one = vec![(eighth(2), U256::from(3_277_685_137u64))];
+        assert!(Ladder::new(off_by_one, None)
+            .unwrap()
+            .with_walk(walked_bid())
+            .is_err());
+        let routed = Ladder::new(vec![(eighth(2), U256::from(3_277_685_136u64))], Some(0)).unwrap();
+        assert!(routed.with_walk(walked_bid()).is_err());
+
+        let walked = Ladder::new(vec![(eighth(2), U256::from(3_277_685_136u64))], None)
+            .unwrap()
+            .with_walk(walked_bid())
+            .unwrap();
+        let json = serde_json::to_value(&walked).unwrap();
+        assert_eq!(serde_json::from_value::<Ladder>(json.clone()).unwrap(), walked);
+        let mut tampered = json;
+        // 3,277,685,137: a unit over what the walk pays
+        tampered["points"][0][1] = serde_json::json!("0xc35d8191");
+        assert!(serde_json::from_value::<Ladder>(tampered).is_err());
     }
 }

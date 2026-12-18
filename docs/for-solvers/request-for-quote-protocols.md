@@ -1,19 +1,24 @@
 # Off-Chain Priced Venues
 
-Some venues price off the chain. Instead of pool state Tycho reads from the chain and simulates against, they publish a complete **book** — the price levels they will trade at — over a WebSocket or an API, and republish it whenever it changes. Tycho streams those books, simulates against them, and executes them as part of multi-protocol swaps. Their components carry the `rfq:` protocol systems in the table below.
+Some venues price off the chain. Instead of pool state Tycho reads from the chain and simulates against, they publish a complete **book** — the price levels they will trade at — over a WebSocket or an API, and republish it whenever it changes. Tycho streams those books, simulates against them, and executes them as part of multi-protocol swaps. Their components carry the protocol systems in the table below.
 
 Two kinds share that shape, and the difference shows at execution:
 
-* **RFQ market makers** — Bebop, Hashflow, Liquorice and Native. The streamed book prices **indicatively**, for simulation; at encoding time the maker signs a **binding** quote, firm for a few seconds, and may decline the trade.
-* **Off-chain-priced pAMMs** — Metric. The book prices a pool you execute against directly: there is no quote to request and nothing to sign.
+* **RFQ market makers** — Aqua0, Bebop, Euclid, Hashflow, Liquorice and Native. The streamed book prices **indicatively**, for simulation; at encoding time the maker signs a **binding** quote, firm for a few seconds (longer for Aqua0, see below), and may decline the trade.
+* **Off-chain-priced pAMMs** — Metric, ElFomoFi, Hanji and BaiBai. The book prices a pool you execute against directly: there is no quote to request and nothing to sign. The ElFomoFi, Hanji and BaiBai feeds read their books from the chain over JSON-RPC rather than from a venue API, so they need an RPC node of the chain and no credentials.
 
 | Protocol    | Kind | Simulation Time | Credentials | Chains                                            | Protocol system  |
 |-------------|------|-----------------|-------------|---------------------------------------------------|------------------|
+| `aqua0`     | RFQ  | -               | None        | Base, Arbitrum, Polygon, Robinhood, Arc           | `rfq:aqua0`      |
 | `bebop`     | RFQ  | 0.5 µs          | Required    | Ethereum, BSC, Polygon, Base, Arbitrum, Robinhood | `rfq:bebop`      |
+| `euclid`    | RFQ  | -               | None        | Ethereum                                          | `rfq:euclid`     |
 | `hashflow`  | RFQ  | 0.4 µs          | Required    | Ethereum, BSC, Polygon, Base, Arbitrum            | `rfq:hashflow`   |
 | `liquorice` | RFQ  | 0.4 µs          | Required    | Ethereum, Arbitrum                                | `rfq:liquorice`  |
 | `native`    | RFQ  | 0.4 µs          | Required    | Ethereum, Base, Arbitrum, BSC, Robinhood          | `rfq:native`     |
 | `metric`    | pAMM | -               | Required    | Ethereum, BSC, Polygon, Base, Arbitrum, Robinhood | `rfq:metric`     |
+| `elfomofi`  | pAMM | -               | None        | Base, BSC, Robinhood                              | `pamm:elfomofi`  |
+| `hanji`     | pAMM | -               | None        | Base                                              | `pamm:hanji`     |
+| `baibai`    | pAMM | -               | None        | Base                                              | `pamm:baibai`    |
 
 A feed runs wherever its venue prices, which is what the table lists. Settling a swap against one additionally needs a Tycho executor for that venue on that chain; `config/executor_addresses.json` in tycho-execution lists the deployments.
 
@@ -23,7 +28,7 @@ On Ethereum, Metric is also available as a pAMM venue on the [pAMM price level s
 
 The book-feed quickstart is similar to the other protocols [quickstart](../).
 
-See the code <a href="https://github.com/propeller-heads/tycho-indexer/tree/main/crates/tycho-simulation/examples/book_quickstart" target="_blank" rel="noopener noreferrer">here</a>. As of now, <a href="https://docs.bebop.xyz/bebop/bebop-api-pmm-rfq/pmm-rfq-api-intro" target="_blank" rel="noopener noreferrer">Bebop</a>, <a href="https://docs.hashflow.com/hashflow/taker/getting-started-api-v3" target="_blank" rel="noopener noreferrer">Hashflow</a>, <a href="https://liquorice.tech/" target="_blank" rel="noopener noreferrer">Liquorice</a>, <a href="https://docs.native.org/" target="_blank" rel="noopener noreferrer">Native</a> and <a href="https://docs.metric.xyz/" target="_blank" rel="noopener noreferrer">Metric</a> are the only supported providers.
+See the code <a href="https://github.com/propeller-heads/tycho-indexer/tree/main/crates/tycho-simulation/examples/book_quickstart" target="_blank" rel="noopener noreferrer">here</a>. As of now, <a href="https://docs.aqua0.xyz/docs/developers/tycho-rfq" target="_blank" rel="noopener noreferrer">Aqua0</a>, <a href="https://docs.bebop.xyz/bebop/bebop-api-pmm-rfq/pmm-rfq-api-intro" target="_blank" rel="noopener noreferrer">Bebop</a>, <a href="https://www.euclidprotocol.io/" target="_blank" rel="noopener noreferrer">Euclid</a>, <a href="https://docs.hashflow.com/hashflow/taker/getting-started-api-v3" target="_blank" rel="noopener noreferrer">Hashflow</a>, <a href="https://liquorice.tech/" target="_blank" rel="noopener noreferrer">Liquorice</a>, <a href="https://docs.native.org/" target="_blank" rel="noopener noreferrer">Native</a>, <a href="https://docs.metric.xyz/" target="_blank" rel="noopener noreferrer">Metric</a> and <a href="https://elfomo.fi/" target="_blank" rel="noopener noreferrer">ElFomoFi</a> are the only supported providers.
 
 The feed builders take credentials as plain arguments; how you obtain them is up to your application. The example reads them from the environment, so set the ones for the providers you want, plus your private key if you wish to execute against the Tycho Router:
 
@@ -35,7 +40,9 @@ export HASHFLOW_KEY=<your-hashflow-api-key>
 export LIQUORICE_USER=<your-liquorice-api-username>
 export LIQUORICE_KEY=<your-liquorice-api-key>
 export NATIVE_API_KEY=<your-native-api-key>
+export AQUA0_ENABLED=true # Aqua0's API is public and needs no key
 export METRIC_API_KEY=<your-metric-trading-key>
+export EUCLID_ENABLED=true # Euclid needs no credentials; this opts the example in
 export PRIVATE_KEY=<your-wallet-private-key>
 ```
 
@@ -43,10 +50,18 @@ Metric's feed talks to Metric's public endpoint (`MetricFeedBuilder::base_url` p
 
 The Metric feed serves a pool only while Metric reports its price provider `healthy`, and only in the directions where the pool quotes a price and its depth holds volume. It quotes a swap by walking that depth, and a swap larger than the depth fails. The feed refreshes quotes on every poll and the pool list every 15 seconds, so a pool Metric adds or unpauses reaches the books up to 15 seconds later. A paused pool leaves them on the next poll, since its quote reports `pool_paused`. If a list refresh fails, the feed retries it 15 seconds later and keeps quoting the pools of the last list until that list is 90 seconds old.
 
+ElFomoFi needs no credentials. Its feed reads every book from ElFomoFi's helper contract with one `eth_call` a second over an RPC node of the chain, which you pass to `ElfomofiFeedBuilder::new`; the example takes it from `RPC_URL` and adds the feed when you pass `--elfomofi` on Base, BSC or Robinhood. ElFomoFi's prices worsen a few seconds after its operator's last update, so the feed refuses a read whose block is more than 2 seconds behind your clock and withdraws its books when they go 2 seconds without a refresh. Size ElFomoFi swaps within the book's `get_limits`: the venue keeps input past the end of its book; [ElFomoFi swaps](execution/encoding/README.md#elfomofi-swaps) covers this and the fallback router.
+
 Then run the example:
 
 ```rust
 cargo run --release --example book_quickstart
+```
+
+Aqua0 serves only the chains in the table above, not the example's default `ethereum`, so with `AQUA0_ENABLED=true` pick one of them:
+
+```rust
+cargo run --release --example book_quickstart -- --chain base
 ```
 
 {% hint style="info" %}
@@ -82,7 +97,7 @@ To get token information from Tycho Indexer RPC please use [load\_all\_tokens](s
 
 ### Book feeds
 
-Each venue has its own feed type (`BebopFeed`, `HashflowFeed`, `LiquoriceFeed`, `NativeFeed`, `MetricFeed`), built from a shared `BookFeedConfig` plus provider-specific credentials and options. Every feed implements the `SnapshotFeed` trait — a live price feed that publishes the provider's latest complete set of books, or withdraws when nothing is servable (before the first set arrives, and after one goes stale). You read it through `BookFeedStreams`, which owns the channels and the feed tasks: each feed runs in its own task and hands you the newest set through a watch channel, so falling behind costs you skipped snapshots rather than a stalled venue connection. Binding quotes are not part of the feed — for the RFQ venues, the states it emits request them at encoding time through their embedded client.
+Each venue has its own feed type (`Aqua0Feed`, `BebopFeed`, `EuclidFeed`, `HashflowFeed`, `LiquoriceFeed`, `NativeFeed`, `MetricFeed`, `ElfomofiFeed`, `HanjiFeed`, `BaibaiFeed`), built from a shared `BookFeedConfig` plus provider-specific credentials and options. Every feed implements the `SnapshotFeed` trait — a live price feed that publishes the provider's latest complete set of books, or withdraws when nothing is servable (before the first set arrives, and after one goes stale). You read it through `BookFeedStreams`, which owns the channels and the feed tasks: each feed runs in its own task and hands you the newest set through a watch channel, so falling behind costs you skipped snapshots rather than a stalled venue connection. Binding quotes are not part of the feed — for the RFQ venues, the states it emits request them at encoding time through their embedded client.
 
 Example setup for Bebop:
 
@@ -99,9 +114,9 @@ let bebop_feed = BebopFeedBuilder::new(config.clone(), usd_quote_tokens.clone(),
 
 **Minimum TVL** (`min_tvl_usd`) counts in USD. This setting filters out token pairs whose book is thin on the venue's side, helping avoid illiquid quotes.
 
-**USD quote tokens:** The Bebop, Hashflow, Liquorice and Native builders take a set of USD-priced tokens that their feeds normalize book TVL into before applying `min_tvl_usd`. The feeds use the set only to filter by TVL, never for quote requests or trade execution. Metric's API reports USD TVL directly, so its builder takes none, and Metric applies `min_tvl_usd` itself, leaving out pools whose TVL it cannot compute unless the floor is 0.
+**USD quote tokens:** The Aqua0, Bebop, Hashflow, Liquorice and Native builders take a set of USD-priced tokens that their feeds normalize book TVL into before applying `min_tvl_usd`. The feeds use the set only to filter by TVL, never for quote requests or trade execution. Metric's API reports USD TVL directly, so its builder takes none, and Metric applies `min_tvl_usd` itself, leaving out pools whose TVL it cannot compute unless the floor is 0. ElFomoFi's builder takes none either: it values each book in Tycho's curated stablecoins for the chain.
 
-You should specify USD-priced stablecoins (e.g., USDC, USDT, DAI) as quote tokens, since the supported venues price most of their liquidity in USD stablecoins. This ensures the feed calculates TVL accurately when comparing pairs with different quote tokens. For instance, if you receive price levels for an ETH/WBTC pair where WBTC is the quote token, the feed will look up the WBTC price in one of your approved quote tokens (USD stablecoins) to properly calculate the TVL in dollar terms. `usd_stablecoins_for_chain` returns the curated set for a chain Tycho has one for, and `None` for the rest; an empty set filters out every pair, so always pass a non-empty one.
+You should specify USD-priced stablecoins (e.g., USDC, USDT, DAI) as quote tokens, since the supported venues price most of their liquidity in USD stablecoins. This ensures the feed calculates TVL accurately when comparing pairs with different quote tokens. For instance, if you receive price levels for an ETH/WBTC pair where WBTC is the quote token, the feed will look up the WBTC price in one of your approved quote tokens (USD stablecoins) to properly calculate the TVL in dollar terms. `usd_stablecoins_for_chain` returns the curated set for a chain Tycho has one for, and `None` for the rest; an empty set filters out every pair, so always pass a non-empty one. Aqua0 differs here: a pair with neither token in the set clears only a zero `min_tvl_usd`.
 
 **Note:** Some venues may support tokens that Tycho does not. Because execution happens through the Tycho Router, it’s important to ensure that every token you trade out of these books is also supported by Tycho.
 
@@ -149,7 +164,7 @@ Book snapshots are **timestamped**, not block-based: the snapshot's `anchor` is 
 
 A component names the directions it quotes in its `swap_directions` static attribute, 40 bytes each, the token sold followed by the token bought. It carries one where its token list does not already say which way round it trades: a book with levels on one side only quotes one direction, and one the venue has stopped pricing quotes none. Build your graph edges from that attribute where a component has it and from both orderings of its two tokens where it does not, and rebuild them when a snapshot changes it. `tycho_simulation::book::{SWAP_DIRECTIONS_ATTRIBUTE, decode_swap_directions}` read it.
 
-By default a feed publishes a component per book — per pair, or per market maker and pair on the two venues that name their makers — and a swap against it leaves the state unchanged. `.all_pairs()` on the Bebop and Native builders, and `.all_pairs(rule)` on Hashflow's and Liquorice's, publishes the venue as a single component covering every pair it prices instead, which is what lets a route stay within the number of quotes the venue will sign for it. Only venues that name their market makers take a rule, because only there is there a choice to make; `QuoteRule` lives in `tycho_simulation::book::all_pairs`. Metric has no quote to sign and keeps one component per pool.
+By default a feed publishes a component per book — per pair, or per market maker and pair on the two venues that name their makers — and a swap against it leaves the state unchanged, except on a Metric pool (see [Simulation](#simulation)). `.all_pairs()` on the Bebop and Native builders, and `.all_pairs(rule)` on Hashflow's and Liquorice's, publishes the venue as a single component covering every pair it prices instead, which is what lets a route stay within the number of quotes the venue will sign for it. Only venues that name their market makers take a rule, because only there is there a choice to make; `QuoteRule` lives in `tycho_simulation::book::all_pairs`. Metric has no quote to sign and keeps one component per pool.
 
 ```rust
 let hashflow_feed = HashflowFeedBuilder::new(config, usd_quote_tokens, user, key)
@@ -178,6 +193,8 @@ state.get_amount_out(amount_in, &sell_token, &buy_token)
 ```
 
 This returns an indicative output amount, which you can use to decide if this swap is worth including.
+
+On a Metric pool the swap returns the pool after it: a later swap in the same direction walks on through the depth from where the earlier ones stopped, at the gas of one swap, and a swap in the other direction is refused. The doc comment on `MetricState::get_amount_out` lists where this model differs from the pool.
 
 ### Encoding
 
@@ -229,7 +246,31 @@ For the RFQ venues, Swap **requires** two fields (Metric needs neither — its e
 This mechanism also makes RFQs composable with other on-chain swaps. That enables hybrid routing strategies, such as a path like **Uniswap → RFQ → Curve**, seamlessly combining RFQ-based and traditional on-chain routes.
 
 {% hint style="warning" %}
-After encoding, a signed RFQ quote is valid for only 1–3 seconds. Execution must follow immediately, otherwise the transaction will revert.
+After encoding, a signed RFQ quote is valid for only 1–3 seconds (Aqua0's for longer, see below). Execution must follow immediately, otherwise the transaction will revert.
+{% endhint %}
+
+{% hint style="info" %}
+**Aqua0 is different.** Its quote binds the exact input. The Aqua0 encoder checks only what it sees in its own swap: it is the first swap of its group, it is not split, and its `estimated_amount_in` is non-zero. The rest is up to the solver:
+
+* The Aqua0 swap is the first hop of the solution. A path like Uniswap → Aqua0 → Curve does not fill.
+* The route has one Aqua0 swap and no splits.
+* Its `estimated_amount_in` is exactly the solution's input, not a padded amount.
+
+A route that breaks one of these still reserves Aqua0 liquidity. Most such routes encode and then revert on chain. When two Aqua0 markets split one input, the encoder refuses the split one and the call fails, but Tycho encodes a route's swap groups in parallel, so the other market's quote is still requested and holds its liquidity.
+
+An Aqua0 quote can be filled for longer than the other venues' quotes, and its liquidity stays reserved a little past that, or until it fills. Aqua0's <a href="https://docs.aqua0.xyz/docs/developers/tycho-rfq#quotes" target="_blank" rel="noopener noreferrer">Tycho RFQ docs</a> give both times. Encode an Aqua0 route only to execute it.
+
+Aqua0 prices each new quote on a market as if the open quotes before it in the same direction fill, so it prices a later quote past the earlier ones. Same-direction quotes from separate `encode_solutions` calls, made one after another, all fill when they land in the order they were signed. Two cases revert in the hook's `beforeSwap`: an earlier same-direction quote that lands after a later one, and a quote in the other direction that lands after a fill it was signed before.
+
+Within one `encode_solutions` call, put at most one solution through a given Aqua0 market. Tycho quotes the solutions of one call in parallel, and `EncodedSolution` does not say which quote was signed first, so you cannot land them in signing order. Two quotes in opposite directions from one call are both signed before either fills, so the second to land reverts.
+
+Quotes also compete for liquidity, also from the same caller. Aqua0 declines a quote that does not fit the liquidity the open quotes leave, and then the whole call fails. A quote that reverts or goes unused keeps its liquidity held until its hold ends.
+
+Because Aqua0 prices a later quote past the open ones, it can come in below the price of the snapshot you simulated on. If it lands below your min amount out (0.25% under the simulated amount in the example above), the swap reverts at the router's slippage check, after Aqua0 reserved its liquidity. Set `with_max_signed_quote_shortfall_bps` on the swap: the Aqua0 encoder then refuses a quote that comes in further below the price levels than that, before anything goes on chain. A quote the encoder refuses still holds its liquidity until its hold ends.
+
+The Aqua0 module's README lists the hook's errors, and `aqua0::revert::decode_revert` names the error in a failed fill's revert data, given the market's hook address (the component's `hooks` attribute).
+
+Set the gas limit from `eth_estimateGas` on the encoded transaction, not from Tycho's gas estimate. The fill adds and removes its liquidity inside the swap, so it needs more gas while it runs than it is billed for after the refund, and a limit at Tycho's estimate can run out of gas.
 {% endhint %}
 
 #### Encode solution
@@ -285,7 +326,7 @@ cargo run --release --example book_quickstart
 
 Once the best swap is found you can:
 
-1. **Simulate the swap:** Tests the swap without executing it on-chain. It simulates an approval (for permit2) and a swap transaction on the node. If the status is `false`, the simulation has failed. You can print the full simulation output for detailed failure information.
+1. **Simulate the swap:** Tests the swap without executing it on-chain. It simulates an approval (for permit2) and a swap transaction on the node. If the status is `false`, the simulation has failed. You can print the full simulation output for detailed failure information. An Aqua0 swap is not simulated on chain, because encoding it requests a binding quote that holds Aqua0 liquidity, so the example shows only its book price.
 2. **Execute the swap:** Performs the swap on-chain using your real funds. The process performs an approval (for permit2) and a swap transaction. You'll receive transaction hashes and statuses. After a successful execution, the program will exit. If the transaction fails, the program continues to stream new price updates.
 3. **Skip this swap:** Ignores this swap. Then the program resumes listening for price updates.
 
@@ -300,13 +341,27 @@ Because the RFQ will only let you swap up to the amount of tokens specified in t
 {% endhint %}
 
 {% hint style="warning" %}
-**BaiBai: priority-fee surcharge**
+**BaiBai: priority-fee surcharge and age fee**
 
-BaiBai's entrypoint withholds part of a swap's output when the transaction's priority fee (gas price minus basefee) is above 0.002 gwei (2e6 wei): 0.01 bps per 1e4 wei above that, up to 50 bps, which is reached at 0.052 gwei. Below the threshold nothing is withheld.
+BaiBai v2.2 vaults apply two execution-time fees on top of the quoted side fee:
 
-BaiBai books do not include it, because the priority fee is set when the transaction is sent, not when it is quoted. A route through BaiBai sent with a higher tip receives up to 50 bps less than simulated, and reverts if its minimum amount out is tighter than that. Send BaiBai routes with a priority fee of at most 0.002 gwei, or widen the slippage tolerance by the surcharge the tip implies.
+* **Priority-fee surcharge:** No surcharge is charged for a transaction priority fee (`tx.gasprice - block.basefee`) up to 25 Mwei (0.025 gwei). Above 25 Mwei, the vault adds 1 bp (100 pips) per extra Mwei, capped at 25 bps (reached at 50 Mwei / 0.050 gwei). BaiBai books assume a priority tip at or below 25 Mwei because normal Base tips sit well below that floor and the priority fee is chosen when the transaction is sent. A route through BaiBai sent with a tip above 25 Mwei receives up to 25 bps less than simulated, and reverts if `minAmountOut` is tighter than that — keep the priority fee at or below 25 Mwei, or widen slippage tolerance accordingly.
+* **Block-based age fee:** Books are priced for the next block (`read.block_number + 1`), the earliest block a swap can execute. If a swap lands in a later block, once the quote's block age reaches `effCliff` the vault adds `ageStepPips` plus `ageSlope` (`ageSlopePipsPerBlock`) for each additional block of delay until `maxAgeBlocks`, after which the quote expires and reverts (`QuoteExpired`).
+* **Shared quote account per vault:** Inside a `PropVault`, USDC balance, the USDC outflow bucket, and `protocolFeesOwed` are shared across all bases that vault lists. Today each deployed vault lists a single base; if a vault later lists multiple bases, two base-selling legs hitting that same vault in one transaction share its USDC liquidity.
 
-These values were measured on Base at block 53,545,000. The venue owner can change the threshold and the cap without a contract upgrade, and Tycho does not read them.
+The priority-fee values above were measured on Base at block 64,740,000. `PropVault` enforces a protocol floor of at least 25 Mwei whenever the priority schedule is active, while vault owners can change the priority slope/cap and age-fee parameters per pair without an upgrade (Tycho reads the age-fee parameters on every poll).
+{% endhint %}
+
+{% hint style="warning" %}
+**Hanji: what to expect**
+
+`HanjiFeedBuilder` takes a Base RPC URL and needs no credentials. Keep these in mind when you route through Hanji:
+
+* **The book depends on the caller.** A Hanji orderbook fills the transaction's sender and the contracts it whitelists against a narrower book than other contracts, about 2 to 6 bps tighter. Hanji whitelists Tycho's router, and the feed publishes the book the orderbook fills the router against. If your swaps reach Hanji through another contract, set `HanjiFeedBuilder::taker` to it.
+* **A swap costs about a million gas or more.** Hanji's quoter computes and places its orders inside each swap. Hanji's documentation quotes about 90k, which covers the order match alone. Use the gas the simulation reports: it includes the quoter's work.
+* **Books go stale within seconds.** Hanji's books empty about 3 seconds after its keepers last pushed a price, and the feed withdraws them on that schedule. A swap that lands after the book emptied, or that the book cannot fill in full, reverts. The orderbook fills whole shares and leaves the rest of your input in the router, where you lose it: less than one share of a sell's input, and less than two shares' cost of a buy's.
+* **A market can disappear after an upgrade.** Hanji changes its contracts from time to time. The feed checks every poll that each market still runs the contracts Tycho measured, and stops publishing a market that does not until Tycho has checked the change.
+* **Three markets share one inventory.** After every fill, Hanji re-prices ETH/USDC, cbBTC/USDC and cbBTC/ETH, worse for a second fill that takes the same token out. The simulation stops a route from using one market twice in the same direction, but it does not model the effect on the other two. Give a route that takes the same token out of two of them a slippage tolerance that covers about 0.75 bps per $1k the first hop took.
 {% endhint %}
 
 {% hint style="warning" %}
@@ -314,13 +369,11 @@ These values were measured on Base at block 53,545,000. The venue owner can chan
 
 Anyone can reserve a listing and post quotes to it, so a feed serves a listing only where its maker's desk contract is approved: `EfficientPropFeedBuilder::with_approved_desks`, or the list at `with_approved_desks_url` (`{"chainId": 1, "updatedAt": <Unix seconds>, "desks": ["0x…"]}`), which replaces that set while its last read is under ten minutes old. A feed built with neither serves nothing, and a list that cannot be read brings no desk in. Without a list URL, the desks you give `with_approved_desks` are the whole set, and they rule.
 
-`EfficientPropFeedBuilder::ethereum` holds the front deployed on Ethereum, its listing-door factory, its quote layout, its desk contracts' code hash, the implementation the feed was checked against and the deployment's four price sources, so you set a node, one state URL (`state_urls`) and your approved desks.
+The Ethereum front has landed (proxy `0x0000000000aA12e24c43369A03A4b916D3Cd7CED`, implementation `0xB375Cd472B8a13Ef11446F5b28D4fE7723C204a3`, listing-door factory `0x96aff8335B2Ad024557885e76338A519DE788e95`, Desk 1 `0x7B5E145257eCb84Aa35c748b9941df564750a1d0`, listing 1 `wstETH/WETH` door `0xA99666FD9604b619948273B7Dc07DcA3f67ae8C2`, Stork Fast source ID `1` at `0xa9cf6aE895ADf960fc890cA6D1F6A61f339D9E5E`), while Base and BNB Chain have not deployed yet. The crate's built-in presets (`EfficientPropFeedBuilder::ethereum`, `base` and `bnb`) still hold zero addresses pending final per-path live gas verification, so `build` refuses them until populated. They hold no price source either: approve each one you have checked with `approved_price_sources`. To build a feed before the presets hold addresses, pass your own `EfficientPropDeployment` with the front, the factory, the implementations the feed checks, a node and, on Ethereum and BNB Chain, one state URL (`state_urls`). Its desk contracts' code hash must be `0x531dbe74…` (Ethereum and BNB Chain) or `0xa271c3b5…` (Base); the feed refuses any other.
 
-`EfficientPropFeedBuilder::base` holds the front deployed on Base and the deployment's one price source, the USDe/USDC lane. The deployment registered that source unguarded: a fill reads the lane's latest valid print, with no hold. That print caps the maker's signed levels in the pool's favour and can refuse a fill, so a post landing between the book's read and your fill can change what the fill pays, but never to better than the maker's signed levels. Base needs no state URL: you set a Base node, your approved desks and each listing's gas (`credit_listing`).
+Base reads no quote contract and needs no state URL. BNB Chain values books in USD1 beside the chain's curated stablecoins. Tycho runs no `PropAMMExecutor` on BNB Chain, so its pAMM encoder refuses the chain: books there are simulated and cannot be encoded.
 
-`EfficientPropFeedBuilder::bnb` holds the front deployed on BNB Chain, and values books in USD1 beside the chain's curated stablecoins. It approves no price source: approve the deployment's one, the QQQB/USD1 price contract, with `approved_price_sources` once you have checked it. Each preset builds for its own chain alone and checks the front's implementation code against that chain's. Tycho runs no `PropAMMExecutor` on BNB Chain, so its pAMM encoder refuses the chain: books there are simulated and cannot be encoded.
-
-On Ethereum the feed charges a swap only gas measured on its listing's own pair, never above what the fill costs its transaction: it holds figures for wstETH/WETH, wstETH/USDC, wstETH/USDT and USDT/USDC, and serves any other listing only where `credit_listing` names it with gas measured on it. On Base and BNB Chain the feed holds no figure of its own: it serves a listing only where `credit_listing` names its gas.
+No gas figure of this integration is published until a fill of the deployed front is measured. A listing sent direct is served only where `credit_listing` names its gas, measured on its pool; the feed leaves out one whose gas is not named.
 {% endhint %}
 
 {% hint style="warning" %}
@@ -334,15 +387,15 @@ Each book carries its listing's cap at the read, in wei per gas, in the `tip_cap
 {% hint style="warning" %}
 **Efficient PropAMM: fills that borrow, and gas limits**
 
-A listing with a credit mode fills its larger sizes through its pool's credit route: the pool borrows or repays at its lender inside the swap. On the first Ethereum pool's wstETH/WETH listing such a fill uses about 0.93M to 1.13M gas before refunds, against about 0.14M for a fill the pool's custody pays. Each fill is charged the figure of its path, measured on that listing's pool; the route's gas moves with the pool's state by several percent.
+A listing with a credit mode fills its larger sizes through its pool's credit route: the pool borrows or repays at its lender inside the swap. Such a fill uses several times the gas of a fill the pool's custody pays. Each fill is charged the figure of its path, which you name with `credit_listing`; the route's gas moves with the pool's state.
 
-The figures are what a fill costs its transaction after refunds, not a gas limit. The call uses more before the transaction ends: the figure plus its refund, 19,900 on a fill the pool's custody pays and 84,400 to 99,500 on the first pool's route. A fill also forwards its gas through three contracts, each keeping a 64th back, so the least limit that lets a fill through is above what it uses: 11% to 20% above the gas before refunds, measured through the `PropAMMExecutor`. Give a route through a listing door at least 25% over its estimate plus those refunds, or it can run out of gas and revert.
+The figures are what a fill costs its transaction after refunds, not a gas limit. The call uses more before the transaction ends: the figure plus its refund. A fill also forwards its gas through three contracts, each keeping a 64th back, so the least limit that lets a fill through is above what it uses. Give a route through a listing door a limit well over its estimate plus those refunds, or it can run out of gas and revert.
 
-Each book carries two static attributes beside its swaps' charges, each only where a figure measured on its listing, or named for it, states it. `expected_gas` is what a fill the pool's custody pays costs in the charge's own terms; through the fallback router it is at least the door's branch, 64,000 to 121,000 above the charge of the cheaper branch. A listing with a credit mode sent direct carries no `expected_gas`: each swap's charge is already its own path's figure. `gas_limit_addition` is what one swap's call adds to your gas limit, not the transaction's limit: the dearest fill the listing has a figure for, before refunds, with 25% on top. A listing in no credit mode sizes it from its custody fill and that fill's refund of 19,900, or from the dearest fill `credit_listing` names as a fifth figure where that is more. A listing with a credit mode carries it only where `credit_listing` names the dearest fill measured on that listing as a fifth figure (1,134,823 on the first pool's wstETH/WETH listing, which gives 1,418,529), whether its book serves a routed size or its custody sizes alone. The feed refuses a fifth figure under the dearest of the four charges plus 19,900: a charge is net of its refund, and every fill traced refunds at least that. A listing with no figure of its own carries neither attribute through the fallback router, and neither covers the pool you name to fall back on.
+Each book carries two static attributes beside its swaps' charges, each only where a figure measured on its listing, or named for it, states it. `expected_gas` is what a fill the pool's custody pays costs in the charge's own terms; through the fallback router it is at least the door's branch, above the charge of the cheaper branch. A listing with a credit mode sent direct carries no `expected_gas`: each swap's charge is already its own path's figure. `gas_limit_addition` is what one swap's call adds to your gas limit, not the transaction's limit: the dearest fill the listing has a figure for, before refunds, with 25% on top. A listing in no credit mode sizes it from its custody fill and that fill's refund of 19,900, or from the dearest fill `credit_listing` names as a fifth figure where that is more. A listing with a credit mode carries it only where `credit_listing` names the dearest fill measured on that listing as a fifth figure, whether its book serves a routed size or its custody sizes alone. The feed refuses a fifth figure under the dearest of the four charges plus 19,900: a charge is net of its refund, and every fill traced refunds at least that. A listing with no figure of its own carries neither attribute through the fallback router, and neither covers the pool you name to fall back on.
 
 On a listing with a credit mode, size the limit from the route's gas before refunds whatever the size: each figure is the least a first fill in a fresh block pays, and a size quoted inside custody fills through the route when another fill of the same block takes the pool's balance first.
 
-A side is quoted past its pool's custody only as far as the door answers at the read. On that listing a purchase of wstETH past custody fills by repaying what the pool owes in WETH, so those sizes are quoted while the pool owes and refused, in the book as at the door (`NotEnoughDepth`), while it owes nothing.
+A side is quoted past its pool's custody only as far as the door answers at the read. A purchase past custody that fills by repaying what the pool owes is quoted while the pool owes and refused, in the book as at the door (`NotEnoughDepth`), while it owes nothing.
 {% endhint %}
 
 {% hint style="warning" %}
@@ -354,7 +407,7 @@ Send routes through Ethereum listing doors only to the builders that carry the m
 
 BNB Chain works the same way once its front lists: 48 Club carries the makers' updates, so send routes through BNB Chain listing doors to 48 Club alone, for the block in `valid_from_block`. A block lands every 450 ms, so each side quotes until the head's milliseconds and 450 ms (900 ms where the listing carries into the block after) less a 100 ms landing allowance.
 
-On Ethereum the feed publishes its books as `fallback:pamm:efficient_prop` by default, settled through the `PropAMMFallbackRouter`: where the door quotes nothing, or less than the fallback pool you name in the swap's `user_data` (required on this path), that pool fills and the route does not revert. Every swap on this path is charged what the cheaper branch, a fill on the fallback pool, cost on fork fills through the deployed router (83,181 on a Uniswap V2 pair and 105,181 on a V3 pool, with the 40,000 Tycho's gas estimator adds for the router and its budget for the router's quote of that pool; a fill at the door spent about 49,000 to 128,000 more). A listing with a credit mode is always published direct, as `efficient_prop`, charged the gas named for it: the router's quote would run its credit route again. `EfficientPropFeedBuilder::without_fallback_router()` publishes every listing direct, as `efficient_prop`, for a caller that names no fallback pool; the paragraphs above then hold for every route. Base and BNB Chain publish direct.
+On Ethereum the feed publishes its books as `fallback:pamm:efficient_prop` by default, settled through the `PropAMMFallbackRouter`: where the door quotes nothing, or less than the fallback pool you name in the swap's `user_data` (required on this path), that pool fills and the route does not revert. No gas figure of this path was measured on the front this integration reads, so a feed through the router does not build, with the error `fallback charge is unmeasured for this build`, until one is. A listing with a credit mode is always published direct, as `pamm:efficient_prop`, charged the gas named for it: the router's quote would run its credit route again. `EfficientPropFeedBuilder::without_fallback_router()` publishes every listing direct, as `pamm:efficient_prop`, for a caller that names no fallback pool; the paragraphs above then hold for every route. Base and BNB Chain publish direct.
 {% endhint %}
 
 ## pAMM Price Level Stream

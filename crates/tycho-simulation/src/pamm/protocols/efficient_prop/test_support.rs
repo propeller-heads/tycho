@@ -1,12 +1,9 @@
-//! Fixtures shared by the state and feed tests: a WETH/USDC state, a JSON-RPC node that serves a
-//! front, its listing-door factory and the doors, with knobs for what a test wants it to get
-//! wrong, and a node that replays a poll recorded from a local fork, of Base with a test listing or
-//! of Ethereum with the deployed front and the first pool's launch replayed (`testdata/`).
+//! Fixtures shared by the state and feed tests: a WETH/USDC state, and a JSON-RPC node that serves
+//! a front, its listing-door factory and the doors, with knobs for what a test wants it to get
+//! wrong.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    io::{Read, Write},
-    net::TcpStream,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc, Mutex,
@@ -24,7 +21,6 @@ use alloy::{
     },
     sol_types::{SolCall, SolValue},
 };
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tycho_common::{
     models::{token::Token, Chain},
@@ -37,12 +33,16 @@ use crate::{
         ladder::Ladder,
         overrides::{BEACON_GENESIS, SLOT_SECS, STATE_METHOD},
         reader::{
-            balanceOfCall, clockCall, deskCellOfCall, doorOfCall, doorViewCall, quoteCall,
-            quoteFillableCall, quoteFromCall, BASECall, CELL_CODEHASHCall, DOOR_CODEHASHCall,
-            DoorView, FRONTCall, LISTINGCall, Timing, IMPLEMENTATION_SLOT,
+            balanceOfCall, clockCall, deskCellOfCall, doorOfCall, doorViewCall,
+            poolCodeVersionCall, quoteCall, quoteFillableCall, quoteFromCall, BASECall,
+            CELL_CODEHASHCall, DOOR_CODEHASHCall, DoorView, FRONTCall, LISTINGCall, Timing,
+            IMPLEMENTATION_SLOT,
         },
-        state::{CreditGas, DirectionGas, EfficientPropState, FillReads, GasChain, PairPlace},
-        EfficientPropDeployment,
+        state::{
+            CreditGas, DirectionGas, EfficientPropState, FillReads, GasChain, PairPlace,
+            POOL_CODE_VERSION_CURRENT,
+        },
+        EfficientPropDeployment, BUILDER_DESK_CODEHASH,
     },
     snapshot_feed::http::test_support::{spawn_http_server, MockHttpServer, MockRequest},
 };
@@ -54,8 +54,9 @@ pub(super) const IMPLEMENTATION: Address = Address::repeat_byte(0x1a);
 pub(super) const IMPLEMENTATION_CODE: &[u8] = b"the fake front implementation";
 /// The creation code hash of the fake factory's doors.
 pub(super) const DOOR_CODEHASH: B256 = B256::repeat_byte(0xdc);
-/// The creation code hash of the fake front's desk contracts.
-pub(super) const CELL_CODEHASH: B256 = B256::repeat_byte(0xcc);
+/// The creation code hash of the fake front's desk contracts: the builder desk code's, one this
+/// integration reads.
+pub(super) const CELL_CODEHASH: B256 = BUILDER_DESK_CODEHASH;
 
 /// How far into its second the fake BNB Chain node's latest block was made, ms.
 pub(super) const BNB_HEAD_SUB_MS: u64 = 300;
@@ -68,10 +69,10 @@ pub(super) const QUOTE_BASE: u64 = 0x100;
 /// Pair `i`'s firm word is at this plus `i`.
 pub(super) const FIRM_BASE: u64 = 0x200;
 
-/// The desk contract's records the builder's reference encoder holds for pair slots 0, 7 and 255,
-/// each `(pair slot, desk epoch, quote word, block)`: at desk epochs 0, 3 and 16,847,216. The
-/// slot 7 word carries and has its firm bit set; the desk words they land under are
-/// [`vector_desk_word`].
+/// Quote words of pair slots 0, 7 and 255, each `(pair slot, desk epoch, quote word, block)`: at
+/// desk epochs 0, 3 and 16,847,216, each stamped with its block. What a reader reads of them is
+/// their stamp and their desk epoch (bits 0-62); none carries (bit 63) or is firm (bit 252), which
+/// a test sets where it needs them. The desk words they land under are [`vector_desk_word`].
 pub(super) const VECTOR_WORDS: [(u8, u32, &str, u64); 3] = [
     (0, 0, "000000000000040a01a1fa42207b012c0001012c2a003039000000000193c028", 26_460_200),
     (7, 3, "000000000201a60a01a1fa4231d7019a000900fa33abcdef000000030193c029", 26_460_201),
@@ -97,14 +98,13 @@ pub(super) fn desk_word_of(epoch: u32, stopped: bool) -> B256 {
 
 /// A pair's quote word as the desk contract stores it, of the fields a reader reads: the stamp
 /// (the block's low 32 bits) at bits 0-31, the desk epoch it was written under at 32-62, carry at
-/// 201, on at 202 and firm state at 205.
+/// 63 and firm state at 252.
 pub(super) fn quote_word(stamp: u64, epoch: u32, carry: bool, firm: bool) -> B256 {
     B256::from(
         U256::from(stamp & 0xffff_ffff) |
             (U256::from(epoch & 0x7fff_ffff) << 32usize) |
-            (U256::from(u8::from(carry)) << 201usize) |
-            (U256::from(1u8) << 202usize) |
-            (U256::from(u8::from(firm)) << 205usize),
+            (U256::from(u8::from(carry)) << 63usize) |
+            (U256::from(u8::from(firm)) << 252usize),
     )
 }
 const WETH: Address = address!("4200000000000000000000000000000000000006");
@@ -325,9 +325,9 @@ pub(super) struct FakeSide {
     pub per: U256,
     pub min_in: U256,
     pub max_in: U256,
-    /// Depth rungs as the front walks them: `(input size, offset ppm off the price)`, in order,
-    /// each filled at the price less its offset and the last one extended to `max_in`. Empty is
-    /// one flat price.
+    /// Steps of the door's price: `(input size, offset ppm off the price)`, in order, each filled
+    /// at the price less its offset and the last one extended to `max_in`. Empty is one flat
+    /// price.
     pub rungs: Vec<(U256, u64)>,
     /// A credit listing's route: an input above the first amount fills whole at the second's
     /// price (output atoms per `per` input atoms), as the pool's own preview prices it, below the
@@ -338,41 +338,6 @@ pub(super) struct FakeSide {
     /// pool's preview does not fill the maker's whole depth. A probe it fills whole is answered
     /// whole.
     pub custody_most: Option<U256>,
-    /// Where set, the side's rungs as a depth post of `doorView`'s layout, with its fill memory:
-    /// the walk then starts where that memory left it. `None` is a depth word of no post the
-    /// reader reads.
-    pub post: Option<FakePost>,
-}
-
-/// A side's rungs as the front stores a depth post (see `RungPost` in `reader.rs`), and the
-/// side's board word.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct FakePost {
-    /// The board exponent of the side's input token: input atoms per board unit, as a power of
-    /// ten.
-    pub board_exp: u8,
-    /// The post's size exponent: board units per size unit, as a power of ten.
-    pub size_exp: u8,
-    /// Board units the side has filled from the post.
-    pub filled: u64,
-    /// Whether the board word's tag is another post's: the front then counts none of it filled.
-    pub other_post: bool,
-}
-
-impl FakePost {
-    /// Input atoms a size unit counts.
-    pub(super) fn scale(&self) -> U256 {
-        u(10).pow(U256::from(self.board_exp + self.size_exp))
-    }
-
-    /// Where the walk starts, in input atoms from the post's start.
-    pub(super) fn cursor(&self) -> U256 {
-        if self.other_post {
-            U256::ZERO
-        } else {
-            U256::from(self.filled) * u(10).pow(U256::from(self.board_exp))
-        }
-    }
 }
 
 impl FakeSide {
@@ -386,7 +351,6 @@ impl FakeSide {
             rungs: Vec::new(),
             credit_route: None,
             custody_most: None,
-            post: None,
         }
     }
 
@@ -400,7 +364,6 @@ impl FakeSide {
             rungs: Vec::new(),
             credit_route: None,
             custody_most: None,
-            post: None,
         }
     }
 
@@ -413,7 +376,6 @@ impl FakeSide {
             rungs: Vec::new(),
             credit_route: None,
             custody_most: None,
-            post: None,
         }
     }
 
@@ -460,12 +422,9 @@ impl FakeSide {
         if self.rungs.is_empty() {
             return Some(amount_in * self.price * kept / (self.per * ppm));
         }
-        // From where the side's fill memory left the walk, each rung at its one price, the last
-        // to the side's end.
+        // Each step at its one price, the last to the side's end.
         let (mut left, mut out) = (amount_in, U256::ZERO);
-        let mut at = self
-            .post
-            .map_or(U256::ZERO, |post| post.cursor());
+        let mut at = U256::ZERO;
         let mut start = U256::ZERO;
         for (i, &(size, offset)) in self.rungs.iter().enumerate() {
             let end = if i + 1 == self.rungs.len() { U256::MAX } else { start + size };
@@ -478,43 +437,6 @@ impl FakeSide {
             start = end;
         }
         Some(out / self.per)
-    }
-
-    /// The side's depth words, `[first, second]`, holding its post where it has one: version 1,
-    /// its size exponent, and each rung's cumulative size from the post's start in size units,
-    /// the last rung's reaching the side's end. Bits a post sets are only those.
-    fn post_words(&self) -> [U256; 2] {
-        let Some(post) = self.post else { return [U256::ZERO; 2] };
-        let scale = post.scale();
-        let mut words = [U256::from(1u8) | (U256::from(post.size_exp) << 112), U256::ZERO];
-        let mut cumulative = U256::ZERO;
-        for (j, &(size, offset)) in self.rungs.iter().enumerate() {
-            let end = if j + 1 == self.rungs.len() {
-                (post.cursor() + self.max_in).div_ceil(scale)
-            } else {
-                cumulative += size;
-                assert!((cumulative % scale).is_zero(), "a rung of whole size units");
-                cumulative / scale
-            };
-            assert!(end <= U256::from(u16::MAX), "a rung size of 16 bits");
-            let rung = end | (U256::from(offset) << 16);
-            if j < 3 {
-                words[0] |= rung << (120 + 36 * j);
-            } else {
-                words[0] |= U256::from(1u8) << 118;
-                words[1] |= rung << (36 * (j - 3));
-            }
-        }
-        words
-    }
-
-    /// The side's board word, its depth's nonce `nonce_ms`: the post's fill memory, tagged with
-    /// that nonce unless it is another post's; zero for a side with no post.
-    fn board(&self, nonce_ms: u64) -> U256 {
-        self.post.map_or(U256::ZERO, |post| {
-            let tag = if post.other_post { nonce_ms + 1 } else { nonce_ms };
-            (U256::from(tag) << 4) | (U256::from(post.filled) << 52)
-        })
     }
 
     /// The output the front's plan gives `amount_in` on the credit route, which reads no
@@ -535,11 +457,12 @@ impl FakeSide {
     }
 }
 
-/// How a listing's levels age, as its depth words and controls set it: the front takes a
-/// discount, ppm, off each level of `drift * aged / 1000` (each side's drift, ppm a second) and
+/// How the fake door's quotes move with its clock, a device of the tests: it takes a discount,
+/// ppm, off each level of `drift * aged / 1000` (each side's drift, ppm a second) and
 /// `widen * sqrt(aged / 1000)`, both rounded up, `aged` being the word's age past the grace (ms),
 /// and the premium while the clock is within its window of the latest of the word's maker time,
-/// the side's depth nonce and the controls' nonce.
+/// the side's nonce and the controls' nonce. The reader reads none of it: it sees only the door's
+/// answers.
 #[derive(Clone, Debug, Default)]
 pub(super) struct FakeAging {
     pub bid_drift: u64,
@@ -548,23 +471,13 @@ pub(super) struct FakeAging {
     pub grace_ms: u64,
     pub premium: u64,
     pub window_ms: u64,
-    /// The controls' nonce and each side's depth nonce, ms.
+    /// The controls' nonce and each side's nonce, ms.
     pub controls_nonce_ms: u64,
     pub bid_nonce_ms: u64,
     pub ask_nonce_ms: u64,
 }
 
 impl FakeAging {
-    /// The controls word as the front stores it: version 1 and the aging fields.
-    fn controls(&self) -> U256 {
-        U256::from(1u8) |
-            (U256::from(self.controls_nonce_ms) << 16) |
-            (U256::from(self.widen) << 136) |
-            (U256::from(self.premium) << 156) |
-            (U256::from(self.window_ms) << 176) |
-            (U256::from(self.grace_ms) << 192)
-    }
-
     /// The discount, ppm, on side `bid` at the front's clock `now_ms` of a word made at
     /// `maker_ms`, as the front takes it.
     pub(super) fn discount(&self, bid: bool, maker_ms: u64, now_ms: u64) -> u64 {
@@ -629,6 +542,8 @@ pub(super) struct FakeListing {
     pub pool: Address,
     /// Whether the pool holds none of the base and none of the quote token.
     pub pool_lacks: (bool, bool),
+    /// What the pool answers to `poolCodeVersion()`; `None` reverts the call.
+    pub pool_code_version: Option<u32>,
     /// The base's index among its pool's tokens, `doorView`'s `baseIndex`: 0 where the base is
     /// the pool's token 0, whichever of the pair's two addresses it is.
     pub base_index: u8,
@@ -645,7 +560,7 @@ pub(super) struct FakeListing {
     /// The standing word's maker time, ms, and its life, s.
     pub maker_ms: u64,
     pub life_s: u64,
-    /// When each side's depth expires, Unix seconds.
+    /// When each side of the fake door stops filling, Unix seconds.
     pub bid_depth_expires: u64,
     pub ask_depth_expires: u64,
     /// The listing's credit mode, `doorView`'s `creditMode`: 0 none.
@@ -747,6 +662,7 @@ impl FakeListing {
             quote: USDC,
             pool: own_pool(id),
             pool_lacks: (false, false),
+            pool_code_version: Some(POOL_CODE_VERSION_CURRENT),
             base_index: 0,
             quote_index: None,
             opened: true,
@@ -817,26 +733,16 @@ impl FakeListing {
         U256::from(self.min_fill & 0x3ffff) * U256::from(10u8).pow(U256::from(self.min_fill >> 18))
     }
 
-    /// The listing's `doorView`: its tokens, a pool, its standing word's maker time and life, and
-    /// each side's depth expiry.
+    /// The listing's `doorView`: its tokens, a pool, and its standing word's maker time and life.
+    /// It states no step base, so the reader walks no side of it: the fake door prices its own way,
+    /// and the book quotes its samples and their chords.
     fn door_view(&self) -> DoorView {
         let (token0, token1) = self.tokens();
         let word = (U256::from(self.maker_ms) << 72) | (U256::from(self.life_s) << 120);
-        let depth = |expires: u64, nonce: u64, drift: u64| {
-            (U256::from(expires) << 60) | (U256::from(nonce) << 12) | (U256::from(drift) << 92)
-        };
-        let aging = &self.aging;
-        let ([bid0, bid1], [ask0, ask1]) = (self.bid.post_words(), self.ask.post_words());
         // The pair word's bit 8 is set where the base is the pair's lower address, its token 0,
-        // and its bit 15 on an asset-module pair; its board exponents are the posts'.
-        let board_exp = |side: &FakeSide| {
-            side.post
-                .map_or(0u8, |post| post.board_exp)
-        };
+        // and its bit 15 on an asset-module pair.
         let pair_word = if self.base == token0 { U256::from(1u16 << 8) } else { U256::ZERO } |
-            if self.asset_module { U256::from(1u16 << 15) } else { U256::ZERO } |
-            (U256::from(board_exp(&self.bid)) << 112) |
-            (U256::from(board_exp(&self.ask)) << 120);
+            if self.asset_module { U256::from(1u16 << 15) } else { U256::ZERO };
         DoorView {
             pairWord: pair_word,
             token0,
@@ -847,12 +753,6 @@ impl FakeListing {
                 .quote_index
                 .unwrap_or(if self.base_index == 0 { 1 } else { 0 }),
             word,
-            depth: [
-                depth(self.bid_depth_expires, aging.bid_nonce_ms, aging.bid_drift) | bid0,
-                bid1,
-                depth(self.ask_depth_expires, aging.ask_nonce_ms, aging.ask_drift) | ask0,
-                ask1,
-            ],
             creditMode: self.credit_mode,
             tipCap: self.tip_cap,
             confMul: self.conf_mul,
@@ -860,6 +760,17 @@ impl FakeListing {
             wordIndex: self.word_index,
             ..DoorView::default()
         }
+    }
+
+    /// The listing's controls word as the front stores it: version 2 and the nonce, the
+    /// controls' own where set, else the word's maker time, from which the maker's consent runs.
+    fn controls(&self) -> U256 {
+        U256::from(2u8) |
+            (U256::from(
+                self.aging
+                    .controls_nonce_ms
+                    .max(self.maker_ms),
+            ) << 16)
     }
 
     fn tokens(&self) -> (Address, Address) {
@@ -1082,8 +993,8 @@ pub(super) struct FakeNode {
     /// The hash the latest block's parent's header answers: the one the latest block's header
     /// names as its parent, [`PARENT_HASH`], by default.
     pub parent_hash: B256,
-    /// What BNB Chain's millisecond precompile at `0x70` answers, ms; `None` for no code.
-    pub ms_precompile: Option<u64>,
+    /// What BNB Chain's millisecond precompile at `0x70` answers.
+    pub precompile: FakePrecompile,
     /// What the node does with a request naming its block by that hash.
     pub hash_pins: HashPins,
     /// The front's implementation as a request naming its block by that hash reads it, where
@@ -1280,6 +1191,24 @@ pub(super) enum HashPins {
     Unknown,
 }
 
+/// What BNB Chain's millisecond precompile at `0x70` answers a call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FakePrecompile {
+    /// Nothing, as a node that does not run the precompile answers.
+    Silent,
+    /// The milliseconds of the call's block, as a BNB Chain node answers (read from a public
+    /// node on 8 Dec 2026): at the node's block those its header names ([`FakeNode::head_ms`]),
+    /// and under a block override the override's second plus its `prevRandao`, which the node
+    /// takes as the millisecond remainder and refuses at 1000 or more (error -32602); zero where
+    /// the override holds none.
+    BlockMs,
+    /// As [`Self::BlockMs`], but under a block override the override's second alone, as a node
+    /// that ignores `prevRandao`.
+    NoRandao,
+    /// These milliseconds in every call, whatever its block.
+    Fixed(u64),
+}
+
 /// What a node does with an `eth_call`'s block override.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Overrides {
@@ -1326,7 +1255,7 @@ impl FakeNode {
             head_ms: None,
             head_spacing_ms: Some(450),
             parent_hash: PARENT_HASH,
-            ms_precompile: None,
+            precompile: FakePrecompile::Silent,
             hash_pins: HashPins::Taken,
             implementation_by_hash: None,
             door_quotes: Arc::default(),
@@ -1355,16 +1284,23 @@ impl FakeNode {
 
     /// A node of BNB Chain: as [`Self::ethereum`], its latest block [`ETHEREUM_BLOCK`] made at
     /// [`ETHEREUM_NEXT_TIME`] and [`BNB_HEAD_SUB_MS`] (named in its header), a block every
-    /// 450 ms, and the front in clock mode 3 with no code at the millisecond precompile, so it
-    /// reads each block's second.
+    /// 450 ms, and the front in clock mode 3 with the millisecond precompile answering each
+    /// block's milliseconds ([`FakePrecompile::BlockMs`]).
     pub(super) fn bnb(listings: Vec<FakeListing>) -> Self {
         Self {
             timestamp: ETHEREUM_NEXT_TIME,
             chain_id: Chain::Bsc.id(),
             clock: FakeClock { mode: 3, ..FakeClock::ethereum() },
             head_ms: Some(ETHEREUM_NEXT_TIME * 1000 + BNB_HEAD_SUB_MS),
+            precompile: FakePrecompile::BlockMs,
             ..Self::ethereum(listings)
         }
+    }
+
+    /// A node of BNB Chain as [`Self::bnb`], with the front in clock mode 0, which reads each
+    /// block's second whatever the precompile answers.
+    pub(super) fn bnb_second(listings: Vec<FakeListing>) -> Self {
+        Self { clock: FakeClock::ethereum(), ..Self::bnb(listings) }
     }
 
     /// The front's clock at each block the chain makes in a book's life: from the later of
@@ -1600,21 +1536,15 @@ impl FakeNode {
                     if slot == record_word_slot(listing.id, 1) {
                         Some(listing.settings())
                     } else if slot == record_word_slot(listing.id, 7) {
-                        Some(listing.aging.controls())
+                        Some(listing.controls())
                     } else if slot == record_word_slot(listing.id, 13) {
                         Some(U256::from(listing.closed_after_s))
-                    } else if slot == record_word_slot(listing.id, 8) {
-                        Some(
-                            listing
-                                .bid
-                                .board(listing.aging.bid_nonce_ms),
-                        )
-                    } else if slot == record_word_slot(listing.id, 9) {
-                        Some(
-                            listing
-                                .ask
-                                .board(listing.aging.ask_nonce_ms),
-                        )
+                    } else if [8, 9]
+                        .iter()
+                        .any(|&word| slot == record_word_slot(listing.id, word))
+                    {
+                        // each side's board word: nothing paid yet
+                        Some(U256::ZERO)
                     } else if slot == record_word_slot(listing.id, 2) {
                         // The live source's copy: its lane (on a chain whose builders land
                         // makers' updates, the primary's id, whose price contract the front
@@ -1699,6 +1629,17 @@ impl FakeNode {
         let block_overridden = request["params"]
             .get(3)
             .is_some_and(|block| !block.is_null());
+        // On BNB Chain the third field is the sub-second the call's block holds, which the
+        // millisecond precompile adds to its second: the head's at the node's block.
+        let bnb = self.chain_id == Chain::Bsc.id();
+        if bnb {
+            at.2 = self
+                .head_ms
+                .and_then(|ms| ms.checked_sub(self.timestamp * 1000));
+        }
+        // Whether the call's block is the override's, not the node's.
+        let mut moved = false;
+        let mut randao = None;
         if let Some(block) = request["params"]
             .get(3)
             .filter(|block| !block.is_null())
@@ -1708,6 +1649,24 @@ impl FakeNode {
                 let hex = block[name].as_str().unwrap();
                 u64::from_str_radix(hex.trim_start_matches("0x"), 16).unwrap()
             };
+            let remainder = block
+                .get("prevRandao")
+                .and_then(|word| word.as_str())
+                .map(|word| U256::from_be_bytes(word.parse::<B256>().unwrap().0));
+            if remainder.is_some_and(|remainder| remainder >= U256::from(1000)) {
+                return serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": request["id"],
+                    "error": {
+                        "code": -32602,
+                        "message": "block override \"prevRandao\" on BSC carries the millisecond \
+                                    remainder of the block timestamp (BEP-520/BEP-706) and must \
+                                    be less than 1000",
+                    },
+                });
+            }
+            randao = remainder.map(|remainder| remainder.to::<u64>());
+            assert!(bnb || randao.is_none(), "a prevRandao set off BNB Chain");
             if self
                 .refused_blocks
                 .contains(&field("number"))
@@ -1721,6 +1680,7 @@ impl FakeNode {
             match self.overrides {
                 Overrides::Honoured => {
                     at = (field("number"), field("time"), state.or(at.2));
+                    moved = true;
                     assert!(
                         at.0 >= self.block && at.1 >= self.timestamp,
                         "an override back in time"
@@ -1729,9 +1689,11 @@ impl FakeNode {
                 Overrides::TimeOnly => {
                     at.1 = field("time");
                     at.2 = state.or(at.2);
+                    moved = true;
                 }
                 Overrides::OddBlocksOnly if field("number") % 2 == 1 => {
                     at = (field("number"), field("time"), state.or(at.2));
+                    moved = true;
                 }
                 Overrides::Refused | Overrides::OddBlocksOnly => {
                     return serde_json::json!({
@@ -1742,6 +1704,14 @@ impl FakeNode {
                 }
                 Overrides::Ignored => {}
             }
+        }
+        if bnb && moved {
+            at.2 = match self.precompile {
+                FakePrecompile::NoRandao => None,
+                FakePrecompile::Silent | FakePrecompile::BlockMs | FakePrecompile::Fixed(_) => {
+                    randao
+                }
+            };
         }
         let input = request["params"][0]["input"]
             .as_str()
@@ -1831,13 +1801,36 @@ impl FakeNode {
             (number == stamp ||
                 (number == stamp + 1 &&
                     listing.carry &&
-                    word.bit(201) &&
+                    word.bit(63) &&
                     listing.fence != FENCE_NONE &&
                     listing
                         .carried_until_ms
-                        .is_none_or(|until| {
-                            self.clock.ms_with(at.0, at.1, at.2) <= until
-                        })))
+                        .is_none_or(|until| self.front_ms(at) <= until)))
+    }
+
+    /// What BNB Chain's millisecond precompile answers in a call at block `at`, ms, the third
+    /// field being the sub-second the block holds (see [`FakePrecompile`]).
+    fn precompile_ms(&self, at: (u64, u64, Option<u64>)) -> Option<u64> {
+        match self.precompile {
+            FakePrecompile::Silent => None,
+            FakePrecompile::BlockMs | FakePrecompile::NoRandao => {
+                Some(at.1 * 1000 + at.2.unwrap_or_default())
+            }
+            FakePrecompile::Fixed(ms) => Some(ms),
+        }
+    }
+
+    /// The front's clock in a call at block `at`, ms, as `PropAMMClock.read` reads it: on BNB
+    /// Chain in mode 3 the millisecond precompile's answer where it falls in the block's second,
+    /// else the block's second, as in its other modes; on any other chain as the fake clock
+    /// reads it ([`FakeClock::ms_with`]).
+    fn front_ms(&self, at: (u64, u64, Option<u64>)) -> u64 {
+        if self.chain_id != Chain::Bsc.id() {
+            return self.clock.ms_with(at.0, at.1, at.2);
+        }
+        self.precompile_ms(at)
+            .filter(|ms| self.clock.mode == 3 && ms / 1000 == at.1)
+            .unwrap_or(at.1 * 1000)
     }
 
     /// A desk's desk word at the latest block: its epoch and whether it is stopped.
@@ -1870,7 +1863,7 @@ impl FakeNode {
                 "the precompile is asked as the front asks it"
             );
             return Some(
-                self.ms_precompile
+                self.precompile_ms(at)
                     .map(|ms| U256::from(ms).abi_encode())
                     .unwrap_or_default(),
             );
@@ -1947,7 +1940,7 @@ impl FakeNode {
                 if self.lands_in_block && !self.word_fresh(listing, at, landings) {
                     return Some(U256::ZERO.abi_encode());
                 }
-                let ms = self.clock.ms_with(at.0, at.1, at.2);
+                let ms = self.front_ms(at);
                 return Some(
                     listing
                         .plan_at(call.tokenIn, call.tokenOut, call.amountIn, ms)
@@ -1990,6 +1983,14 @@ impl FakeNode {
             });
             return Some(U256::from(u8::from(!lacks)).abi_encode());
         }
+        if selector == poolCodeVersionCall::SELECTOR {
+            let version = self
+                .listings
+                .iter()
+                .find(|listing| listing.pool == target)
+                .and_then(|listing| listing.pool_code_version);
+            return version.map(|version| U256::from(version).abi_encode());
+        }
         let Some(listing) = self
             .listings
             .iter()
@@ -2012,12 +2013,7 @@ impl FakeNode {
                     return None;
                 }
                 listing
-                    .quote_at(
-                        call.tokenIn,
-                        call.tokenOut,
-                        call.amountIn,
-                        self.clock.ms_with(at.0, at.1, at.2),
-                    )?
+                    .quote_at(call.tokenIn, call.tokenOut, call.amountIn, self.front_ms(at))?
                     .saturating_sub(self.head_dust())
                     .abi_encode()
             }
@@ -2166,129 +2162,6 @@ fn base_time_override(state: &Value) -> u64 {
     sub
 }
 
-/// One JSON-RPC call a node answered: its method and parameters, and its result or its error.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(super) struct Exchange {
-    pub method: String,
-    pub params: Value,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub result: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<Value>,
-}
-
-/// A door's own `quote` at one size, read at each block of a book's life.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(super) struct DoorCheck {
-    pub door: Address,
-    pub token_in: Address,
-    pub token_out: Address,
-    pub amount: U256,
-    /// Whether the size is one of the book's samples, where the book quotes the least of `quotes`
-    /// exactly; between two samples it quotes no more than it.
-    pub sample: bool,
-    /// At the read's block and under an override at each later block of the life; `None` where
-    /// the door refused.
-    pub quotes: Vec<Option<U256>>,
-}
-
-/// One poll recorded from a node: the deployment read, the wall clock and the listing ids
-/// scanned, every call the poll made with its answer, how many books it published, and the
-/// doors' own quotes over the books' life at each size checked.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(super) struct RecordedPoll {
-    pub front: Address,
-    pub factory: Address,
-    pub implementations: Vec<Address>,
-    /// The price sources the poll approved.
-    pub price_sources: Vec<u32>,
-    pub now_ms: u64,
-    pub scan_to: u32,
-    pub books: usize,
-    pub rpc: Vec<Exchange>,
-    pub checks: Vec<DoorCheck>,
-}
-
-/// One listing as an Ethereum poll's recording holds it: where the front put it, and what the poll
-/// made of it.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(super) struct RecordedListing {
-    pub listing: u32,
-    pub door: Address,
-    pub desk: u32,
-    pub credit_mode: u8,
-    pub quote_contract: Address,
-    /// Whether one answer of the maps writes everything its fill reads in the next block.
-    pub written: bool,
-    /// Why the poll serves no such listing whatever the maps write, where it does not.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub left_out: Option<String>,
-    pub served: bool,
-}
-
-/// One Ethereum poll recorded from a node and its state URLs: the deployment and the book
-/// configuration read with, the wall clock, every call the poll made of the node with its answer,
-/// the map each state URL answered, in the configured order, and what the poll published.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(super) struct RecordedEthereumPoll {
-    pub front: Address,
-    pub factory: Address,
-    pub cell_codehash: B256,
-    pub implementations: Vec<Address>,
-    /// The price sources the poll approved.
-    pub price_sources: Vec<u32>,
-    /// The tokens the book configuration named, each with its decimals.
-    pub tokens: Vec<(Address, u32)>,
-    pub now_ms: u64,
-    pub head: u64,
-    pub head_time: u64,
-    pub rpc: Vec<Exchange>,
-    pub maps: Vec<Value>,
-    pub listings: Vec<RecordedListing>,
-    pub books: usize,
-    /// The credit listings the poll named, each with the gas it is charged.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub credit: Vec<(u32, CreditGas)>,
-    /// Every side the poll served, sample for sample.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub sides: Vec<RecordedSide>,
-}
-
-/// One side of a book a recorded poll served: its door, its direction, and each sample as the
-/// book quotes it, `(input, output, gas charged)`, each output the door's own answer in the block
-/// the map is for.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(super) struct RecordedSide {
-    pub door: Address,
-    pub sell_base: bool,
-    pub points: Vec<(U256, U256, u64)>,
-}
-
-impl RecordedEthereumPoll {
-    pub(super) fn deployment(&self) -> EfficientPropDeployment {
-        EfficientPropDeployment {
-            quote_layout: Some(super::QUOTE_LAYOUT_BUILDER.to_string()),
-            front: bytes(self.front),
-            factory: bytes(self.factory),
-            cell_codehash: Some(Bytes::from(self.cell_codehash.to_vec())),
-            implementations: self
-                .implementations
-                .iter()
-                .map(|&implementation| bytes(implementation))
-                .collect(),
-        }
-    }
-}
-
-/// The result a plain-HTTP `/state` endpoint at `url` answers `titan_getPammStateOverrides` with,
-/// as it stands, for a recording.
-pub(super) fn read_state_map(url: &str) -> Value {
-    let body =
-        serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": STATE_METHOD, "params": [] });
-    let answer: Value = serde_json::from_str(&forward(url, &body.to_string())).unwrap();
-    answer["result"].clone()
-}
-
 /// Why a poll that names no credit listing serves no such listing, whatever its maker's update
 /// writes, if it does not: one with a credit mode, one reading a print (fence kind PRINT or
 /// SESSION, the settings word's bits 228-229) from a primary or a backup source (the sources
@@ -2315,290 +2188,5 @@ pub(super) fn left_out_of_a_poll(
         Some("it is tied")
     } else {
         None
-    }
-}
-
-/// The key a call is recorded under: its method and its parameters.
-/// Whether `slot` is a board word of a listing's record (words 8 and 9), of any id a recording
-/// scans.
-fn is_board_slot(slot: &Value) -> bool {
-    let Ok(slot) = serde_json::from_value::<U256>(slot.clone()) else { return false };
-    (1..=256u32).any(|id| {
-        [8, 9]
-            .iter()
-            .any(|word| record_word_slot(id, *word) == slot)
-    })
-}
-
-fn call_key(method: &Value, params: &Value) -> String {
-    serde_json::json!([method, params]).to_string()
-}
-
-/// A node that answers each call with the answer recorded for its method and parameters, and an
-/// error for a call never recorded, which it counts.
-///
-/// The recordings were made before a poll read its pinned block's header, so none holds an
-/// `eth_getBlockByNumber`: the node answers it as a node that names no block, with no header,
-/// unless a test gives it a hash to name every block it is asked of by number (see
-/// [`Self::naming_blocks`]); the latest block it never names, so its listings are read at the
-/// latest block as recorded. Either way that read is not counted as unrecorded. Nor are the
-/// sides' board words (record words 8 and 9), which the recordings were also made before: the node
-/// answers them with an error, as one that lost them, and each side is sampled on its grid
-/// alone, as before a poll read them. A request naming
-/// its block by that hash (EIP-1898) is answered as the recorded request naming it by the number
-/// the header was last asked of: the same request of the same block, as a node holding one block of
-/// that number answers it.
-pub(super) struct RecordedNode {
-    answers: HashMap<String, Exchange>,
-    unrecorded: Arc<AtomicUsize>,
-    head_hash: Option<B256>,
-    /// The number the header was last asked of, which the hash then names.
-    named: Mutex<Option<Value>>,
-    door_quotes: Arc<AtomicUsize>,
-    by_hash: Arc<AtomicUsize>,
-    /// The code the node answers for any account, where a test gives one: no recording holds a
-    /// read of code.
-    code: Option<alloy::primitives::Bytes>,
-}
-
-impl RecordedNode {
-    pub(super) fn new(exchanges: &[Exchange]) -> Self {
-        let answers = exchanges
-            .iter()
-            .map(|exchange| {
-                (
-                    call_key(&Value::from(exchange.method.clone()), &exchange.params),
-                    exchange.clone(),
-                )
-            })
-            .collect();
-        Self {
-            answers,
-            unrecorded: Arc::default(),
-            head_hash: None,
-            named: Mutex::default(),
-            door_quotes: Arc::default(),
-            by_hash: Arc::default(),
-            code: None,
-        }
-    }
-
-    /// The node answering every read of an account's code with `code`.
-    pub(super) fn with_code(mut self, code: &[u8]) -> Self {
-        self.code = Some(alloy::primitives::Bytes::copy_from_slice(code));
-        self
-    }
-
-    /// How many requests named their block by the node's hash.
-    pub(super) fn by_hash(&self) -> Arc<AtomicUsize> {
-        Arc::clone(&self.by_hash)
-    }
-
-    /// `params` with a block named by the node's hash named by its number instead.
-    fn by_number(&self, params: &Value) -> Value {
-        let (Some(hash), Some(number), Some(params)) =
-            (self.head_hash, self.named.lock().unwrap().clone(), params.as_array())
-        else {
-            return params.clone();
-        };
-        let named = serde_json::json!({ "blockHash": hash, "requireCanonical": true });
-        params
-            .iter()
-            .map(|param| {
-                if *param == named {
-                    self.by_hash
-                        .fetch_add(1, Ordering::SeqCst);
-                    number.clone()
-                } else {
-                    param.clone()
-                }
-            })
-            .collect()
-    }
-
-    /// The node naming every block it is asked the header of by `hash`: a hash made by the test,
-    /// since no recording holds one.
-    pub(super) fn naming_blocks(mut self, hash: B256) -> Self {
-        self.head_hash = Some(hash);
-        self
-    }
-
-    /// How many calls the node was asked that were never recorded.
-    pub(super) fn unrecorded(&self) -> Arc<AtomicUsize> {
-        Arc::clone(&self.unrecorded)
-    }
-
-    /// How many quotes the node was asked at a door, its most-fillable reads among them, or at
-    /// the front for a door's plan: the calls of each `aggregate3` it was sent, by selector.
-    pub(super) fn door_quotes(&self) -> Arc<AtomicUsize> {
-        Arc::clone(&self.door_quotes)
-    }
-
-    fn count_door_quotes(&self, request: &Value) {
-        if request["method"] != "eth_call" {
-            return;
-        }
-        let Some(calls) = request["params"][0]["input"]
-            .as_str()
-            .and_then(|input| alloy::primitives::hex::decode(input).ok())
-            .and_then(|input| aggregate3Call::abi_decode(&input).ok())
-        else {
-            return;
-        };
-        let quotes = calls
-            .calls
-            .iter()
-            .filter(|call| {
-                call.callData
-                    .get(..4)
-                    .is_some_and(|selector| {
-                        selector == quoteCall::SELECTOR ||
-                            selector == quoteFillableCall::SELECTOR ||
-                            selector == quoteFromCall::SELECTOR
-                    })
-            })
-            .count();
-        self.door_quotes
-            .fetch_add(quotes, Ordering::SeqCst);
-    }
-
-    pub(super) async fn spawn(self) -> MockHttpServer {
-        spawn_http_server(move |request| Some(("200 OK", self.answer(&request.body)))).await
-    }
-
-    fn answer(&self, body: &str) -> String {
-        let request: Value = serde_json::from_str(body).unwrap();
-        let answer = |request: &Value| {
-            let id = request["id"].clone();
-            self.count_door_quotes(request);
-            if let Some(code) = self
-                .code
-                .as_ref()
-                .filter(|_| request["method"] == "eth_getCode")
-            {
-                return serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": code });
-            }
-            if request["method"] == "eth_getBlockByNumber" {
-                if request["params"][0] == "latest" {
-                    return serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": null });
-                }
-                let header = self.head_hash.map(
-                    |hash| serde_json::json!({ "hash": hash, "number": request["params"][0] }),
-                );
-                *self.named.lock().unwrap() = Some(request["params"][0].clone());
-                return serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": header });
-            }
-            if request["method"] == "eth_getStorageAt" && is_board_slot(&request["params"][1]) {
-                return serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "error": { "code": -32000, "message": "missing trie node" },
-                });
-            }
-            match self
-                .answers
-                .get(&call_key(&request["method"], &self.by_number(&request["params"])))
-            {
-                Some(Exchange { error: Some(error), .. }) => {
-                    serde_json::json!({ "jsonrpc": "2.0", "id": id, "error": error })
-                }
-                Some(Exchange { result, .. }) => {
-                    serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": result })
-                }
-                None => {
-                    self.unrecorded
-                        .fetch_add(1, Ordering::SeqCst);
-                    serde_json::json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "error": { "code": -32000, "message": format!("not recorded: {}", request["method"]) },
-                    })
-                }
-            }
-        };
-        match request.as_array() {
-            Some(batch) => Value::from(
-                batch
-                    .iter()
-                    .map(answer)
-                    .collect::<Vec<_>>(),
-            ),
-            None => answer(&request),
-        }
-        .to_string()
-    }
-}
-
-/// A proxy to the plain-HTTP node at `upstream` that records every call it forwards.
-pub(super) async fn spawn_recording_proxy(
-    upstream: String,
-) -> (MockHttpServer, Arc<Mutex<Vec<Exchange>>>) {
-    let log = Arc::new(Mutex::new(Vec::new()));
-    let kept = Arc::clone(&log);
-    let server = spawn_http_server(move |request| {
-        let answer = forward(&upstream, &request.body);
-        let asked: Value = serde_json::from_str(&request.body).unwrap();
-        let answered: Value = serde_json::from_str(&answer).unwrap();
-        let (asked, answered) = match (asked, answered) {
-            (Value::Array(asked), Value::Array(answered)) => (asked, answered),
-            (asked, answered) => (vec![asked], vec![answered]),
-        };
-        let mut log = kept.lock().unwrap();
-        for call in &asked {
-            let answer = answered
-                .iter()
-                .find(|answer| answer["id"] == call["id"])
-                .expect("the node answers every call");
-            log.push(Exchange {
-                method: call["method"]
-                    .as_str()
-                    .unwrap()
-                    .to_string(),
-                params: call["params"].clone(),
-                result: answer.get("result").cloned(),
-                error: answer.get("error").cloned(),
-            });
-        }
-        Some(("200 OK", answer))
-    })
-    .await;
-    (server, log)
-}
-
-/// POSTs `body` to the plain-HTTP JSON-RPC node at `url`, at its path where it has one (a `/state`
-/// endpoint's route), and returns its answer's body.
-fn forward(url: &str, body: &str) -> String {
-    let rest = url.trim_start_matches("http://");
-    let (host, path) = match rest.split_once('/') {
-        Some((host, path)) => (host, format!("/{path}")),
-        None => (rest, "/".to_string()),
-    };
-    let mut stream = TcpStream::connect(host).unwrap();
-    write!(
-        stream,
-        "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: \
-         {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    )
-    .unwrap();
-    let mut answer = Vec::new();
-    stream.read_to_end(&mut answer).unwrap();
-    let answer = String::from_utf8(answer).unwrap();
-    let (head, body) = answer.split_once("\r\n\r\n").unwrap();
-    if !head
-        .to_ascii_lowercase()
-        .contains("transfer-encoding: chunked")
-    {
-        return body.to_string();
-    }
-    let (mut rest, mut whole) = (body, String::new());
-    loop {
-        let (size, after) = rest.split_once("\r\n").unwrap();
-        let size = usize::from_str_radix(size.trim(), 16).unwrap();
-        if size == 0 {
-            return whole;
-        }
-        whole.push_str(&after[..size]);
-        rest = &after[size + 2..];
     }
 }

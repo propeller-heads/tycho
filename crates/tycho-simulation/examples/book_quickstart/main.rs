@@ -45,9 +45,13 @@ use tycho_simulation::{
         all_pairs::QuoteRule, quote_tokens::usd_stablecoins_for_chain, BookFeedConfig,
         BookFeedEvent, BookFeedOutcome, BookFeedStreams, BookSnapshot,
     },
-    pamm::protocols::metric::{self, feed::MetricFeedBuilder},
+    pamm::protocols::{
+        elfomofi::{self, feed::ElfomofiFeedBuilder},
+        metric::{self, feed::MetricFeedBuilder},
+    },
     protocol::models::ProtocolComponent,
     rfq::protocols::{
+        aqua0::{self, feed::Aqua0FeedBuilder},
         bebop::{self, feed::BebopFeedBuilder},
         euclid::{self, feed::EuclidFeedBuilder},
         hashflow::{self, feed::HashflowFeedBuilder},
@@ -82,6 +86,10 @@ struct Cli {
     /// Disable the pAMM book feeds (Metric), keeping the RFQ venues
     #[arg(long, default_value_t = false)]
     disable_pamm: bool,
+    /// Also run ElFomoFi's pAMM feed (Base, BSC or Robinhood), which reads its books over
+    /// RPC_URL
+    #[arg(long, default_value_t = false, conflicts_with = "disable_pamm")]
+    elfomofi: bool,
     /// Publish each RFQ venue as one component for every pair it prices, which a route may take
     /// one quote from, rather than one component per pair
     #[arg(long, default_value_t = false)]
@@ -173,14 +181,17 @@ async fn main() {
     let native_key = env::var("NATIVE_API_KEY").ok();
     // Euclid's gateway is public, so it takes no credentials: EUCLID_ENABLED=true opts in.
     let euclid_enabled = env::var("EUCLID_ENABLED").is_ok_and(|enabled| enabled == "true");
+    // Aqua0's API is public too: AQUA0_ENABLED=true opts in.
+    let aqua0_enabled = env::var("AQUA0_ENABLED").is_ok_and(|enabled| enabled == "true");
     if bebop_key.is_none() &&
         (hashflow_user.is_none() || hashflow_key.is_none()) &&
         (liquorice_user.is_none() || liquorice_key.is_none()) &&
         native_key.is_none() &&
-        !euclid_enabled
+        !euclid_enabled &&
+        !aqua0_enabled
     {
         if cli.disable_pamm {
-            panic!("No RFQ credentials found. Please set BEBOP_KEY, HASHFLOW_USER and HASHFLOW_KEY, LIQUORICE_USER and LIQUORICE_KEY, or NATIVE_API_KEY environment variables, set EUCLID_ENABLED=true, or drop --disable-pamm to run Metric on its own.");
+            panic!("No RFQ credentials found. Please set BEBOP_KEY, HASHFLOW_USER and HASHFLOW_KEY, LIQUORICE_USER and LIQUORICE_KEY, or NATIVE_API_KEY environment variables, set EUCLID_ENABLED=true or AQUA0_ENABLED=true, or drop --disable-pamm to run Metric on its own.");
         }
         println!("No authenticated RFQ credentials found. Continuing with the pAMM feeds only.\n");
     }
@@ -284,6 +295,24 @@ async fn main() {
             .expect("each provider is added once");
     }
 
+    if let (true, Some(usd_quote_tokens)) = (aqua0_enabled, &usd_quote_tokens) {
+        println!("Setting up Aqua0 feed...\n");
+        let mut builder = Aqua0FeedBuilder::new(book_config.clone(), Arc::clone(usd_quote_tokens));
+        if let Ok(api_url) = env::var("AQUA0_API_URL") {
+            builder = builder.base_url(api_url);
+        }
+        // Aqua0 serves the chains in the solver docs table; on any other chain, the default
+        // ethereum included, its first poll ends the feed.
+        match builder.build() {
+            Ok(aqua0_feed) => {
+                feeds
+                    .add(aqua0::PROTOCOL_SYSTEM, aqua0_feed)
+                    .expect("each provider is added once");
+            }
+            Err(e) => eprintln!("Skipping Aqua0 feed: {e}"),
+        }
+    }
+
     if let (true, Some(usd_quote_tokens)) = (euclid_enabled, &usd_quote_tokens) {
         println!("Setting up Euclid feed...\n");
         let mut builder = EuclidFeedBuilder::new(book_config.clone(), Arc::clone(usd_quote_tokens));
@@ -353,6 +382,18 @@ async fn main() {
             }
             Err(e) => eprintln!("Skipping Native feed: {e}"),
         }
+    }
+
+    if cli.elfomofi {
+        println!("Setting up ElFomoFi feed...\n");
+        let rpc_url =
+            env::var("RPC_URL").expect("--elfomofi reads its books over RPC_URL, which is not set");
+        let elfomofi_feed = ElfomofiFeedBuilder::new(book_config.clone(), rpc_url)
+            .build()
+            .expect("--elfomofi asked for the ElFomoFi feed, which failed to build");
+        feeds
+            .add(elfomofi::PROTOCOL_SYSTEM, elfomofi_feed)
+            .expect("each provider is added once");
     }
 
     if !cli.disable_pamm {
@@ -534,6 +575,12 @@ async fn main() {
 
                         match choice {
                             "simulate" => {
+                                // Encoding requests Aqua0's binding quote, which holds its
+                                // liquidity, so an Aqua0 swap is simulated only on its book.
+                                if component.protocol_system == aqua0::PROTOCOL_SYSTEM {
+                                    println!("\nAqua0 reserves liquidity for every quote it signs, so this example does not simulate Aqua0 swaps on chain. The price above is from its book. Choose Execute to fill it.\n");
+                                    continue;
+                                }
                                 println!("\nSimulating RFQ swap...");
                                 println!("Step 1: Encoding the permit2 transaction...");
                                 let approve_function_signature = "approve(address,uint256)";
@@ -777,7 +824,7 @@ async fn main() {
                                 )
                                 .expect("Failed to encode router call");
 
-                                let swap_request = TransactionRequest {
+                                let mut swap_request = TransactionRequest {
                                     to: Some(TxKind::Call(Address::from_slice(&swap_tx.to))),
                                     from: Some(signer.address()),
                                     value: Some(biguint_to_u256(&swap_tx.value)),
@@ -792,6 +839,23 @@ async fn main() {
                                     nonce: Some(nonce + 1),
                                     ..Default::default()
                                 };
+                                // An Aqua0 fill adds and removes its liquidity inside the swap,
+                                // so its gas limit comes from eth_estimateGas.
+                                if component.protocol_system == aqua0::PROTOCOL_SYSTEM {
+                                    swap_request.gas = None;
+                                    match provider
+                                        .estimate_gas(swap_request.clone())
+                                        .await
+                                    {
+                                        Ok(gas) => swap_request.gas = Some(gas),
+                                        Err(e) => {
+                                            eprintln!(
+                                                "\nFailed to estimate the swap's gas: {e:?}\n"
+                                            );
+                                            continue;
+                                        }
+                                    }
+                                }
 
                                 let swap_receipt = match provider
                                     .send_transaction(swap_request)

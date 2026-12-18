@@ -66,8 +66,9 @@ use crate::{
             ladder::FillPath,
             overrides::{Cadence, NextBlock, NextBlockReader, Wanted, SLOT_SECS},
             slots::{HeadWords, ListingSlots, SLOT_RULE},
-            state::{CreditGas, FillReads, PairPlace},
+            state::{CreditGas, FillReads, PairPlace, PricedBlock},
             telemetry::{self, NotCovered, NotKept, PollOutcome},
+            walk::{Quote, SideWalk},
         },
     },
     snapshot_feed::errors::FeedError,
@@ -97,37 +98,27 @@ pub(super) const PRICE_WORD: u8 = 2;
 /// source, which a fill reads for its side's worst price over the prints its lane still holds.
 const GUARD_BIT: usize = 247;
 
-/// The longest a price lane holds a print a post replaced, ms (`PythLane.HOLD_MS`: 400 ms where
-/// the fronts' clock steps 200 ms, 2 s where it reads the block's second): the hold sampled on a
-/// guarded source whose lane does not answer its own.
+/// Conservative fallback hold bound, ms (2,000 ms), sampled on a guarded storage-build price lane
+/// whose `HOLD_MS()` call has not answered (Stork Fast builder sources are unguarded).
 const MAX_HOLD_MS: u64 = 2_000;
 
 /// A tied listing's scopes, its settings word's bits 228-231 read as one number
 /// (`PropAMMWords.TIED_SCOPES`): the fence kind PRINT, no carry life, and the tied bit.
 const TIED_SCOPES: u64 = 8;
 
-/// A listing record's controls word, read for how its levels age.
+/// A listing record's controls word, read for its nonce, from which its maker's consent runs.
 const CONTROLS_WORD: u8 = 7;
 
-/// A listing record's board words, the fill memory of each side's depth post: the base in's, then
-/// the quote in's (see [`RungPost`]).
+/// A listing record's board words, each side's running paid amount, which its walk starts from:
+/// the base in's, then the quote in's.
 const BOARD_WORDS: [u8; 2] = [8, 9];
 
-/// The controls word's flag that lets a standing word refill a side, its walk then starting from
-/// the post's first rung (`PropAMMWords.CTL_REFILL`).
-const CONTROLS_REFILL_BIT: usize = 66;
+/// How long a listing fills after its controls' nonce, ms: the consent of its maker's key, 14 days
+/// (`PropAMMWords.CONSENT_MS`), which a later post renews.
+const CONSENT_MS: u64 = 1_209_600_000;
 
-/// The version of a depth post whose rungs [`RungPost`] reads: a depth word's bits 0-3.
-const DEPTH_VERSION: u64 = 1;
-
-/// The most rungs a side's depth post holds, three in its first depth word and seven in its
-/// second (`PropAMMFront.MAX_RUNGS`).
-const MAX_RUNGS: usize = 10;
-
-/// The largest size exponent a depth post holds, and board exponent a pair word holds, that the
-/// front writes: a post past either is not one [`RungPost`] reads.
-const MAX_DEPTH_EXP: u64 = 30;
-const MAX_BOARD_EXP: u64 = 16;
+/// The words of `doorView`'s answer: [`DoorView`]'s 25.
+const VIEW_WORDS: usize = 25;
 
 /// A listing record's session word, read for a SESSION listing's closed phase: its `closedAfter`,
 /// bits 0-15, is zero where it has none (`PropAMMWords`, session word).
@@ -151,7 +142,8 @@ const CLOCK_SEAL: u64 = 0;
 const CLOCK_BLOCKS: u64 = 2;
 
 /// The front's clock mode that reads the millisecond timestamp precompile, BNB Chain's BEP-706
-/// (`PropAMMClock.PRECOMPILE`), and the start of the block's second where it answers nothing.
+/// (`PropAMMClock.PRECOMPILE`). A feed on BNB Chain serves a front in it only where the precompile
+/// answers a time in the block's second.
 const CLOCK_PRECOMPILE: u64 = 3;
 
 /// The BaseTime predeploy, whose `timestampMs()` answers the block's milliseconds: what the
@@ -159,10 +151,17 @@ const CLOCK_PRECOMPILE: u64 = 3;
 /// (`PropAMMClock.BASE_TIME`). A Base front refuses mode 3 at its construction.
 const BASE_TIME: Address = address!("4200000000000000000000000000000000000030");
 
-/// The millisecond timestamp precompile of BNB Chain's BEP-706, which a front in mode 3 reads:
-/// before the precompile exists the address answers nothing, and the front reads the start of
-/// the block's second, as in mode 0. A BNB front is served only while it answers nothing (see
-/// [`DoorsReader::read_listings`]).
+/// The millisecond timestamp precompile of BNB Chain's BEP-706, which a front in mode 3 reads: it
+/// answers the block's milliseconds. It answers on BNB Chain mainnet: at block 138,192,547
+/// (8 Dec 2026) its answer was the header's `milliTimestamp`. As a public node answered at block
+/// 138,205,385 (8 Dec 2026), a BNB Chain node takes the `prevRandao` of an `eth_call`'s block
+/// override as the block's millisecond remainder (BEP-520, BEP-706), refuses one of 1000 or more
+/// with error -32602 (`block override "prevRandao" on BSC carries the millisecond remainder of
+/// the block timestamp (BEP-520/BEP-706) and must be less than 1000`), and answers the override's
+/// second plus that remainder, zero where the override sets none. It ignores a state override of
+/// the address's code (read from a public node at block 138,192,547). So a read under a block
+/// override sets `prevRandao` to the block's own sub-second ([`SubSecond::Precompile`]), and
+/// checks the precompile's answer under it (see [`DoorsReader::override_checks`]).
 const MS_PRECOMPILE: Address = address!("0000000000000000000000000000000000000070");
 
 /// Calls per `aggregate3`. A door's `quote` costs about 70k to 110k gas, so a full call stays
@@ -190,6 +189,10 @@ const MAX_CREDIT_MODE: u8 = 3;
 /// The input the most-fillable read asks for, in whole tokens: 10^12, past any listing's depth,
 /// so the answer is the listing's own prefix.
 const PROBE_WHOLE_TOKENS_EXP: u32 = 12;
+
+/// The most decimals a token may have for [`probe`] to fit 256 bits: 10^77 is the last power of
+/// ten under 2^256. The builder refuses a token with more.
+pub(super) const MAX_TOKEN_DECIMALS: u32 = 77 - PROBE_WHOLE_TOKENS_EXP;
 
 /// How many polls in a row may find the node refusing a block named by its hash, and answering
 /// the same read by number, before the reader sets the hash form aside (see [`HashForm`]).
@@ -230,6 +233,7 @@ sol! {
         uint256 ticket;
         uint256 word;
         uint256[4] depth;
+        uint8 stepPpm;
     }
 
     /// The front's maker-time windows and clock (`PropAMMClock.Timing`).
@@ -263,6 +267,7 @@ sol! {
         view
         returns (uint256 fillableAmountIn, uint256 amountOut);
     function balanceOf(address account) external view returns (uint256);
+    function poolCodeVersion() external pure returns (uint32);
     /// The front's tip-taking quote of one listing, the one the door's `quote` asks: with bit 253
     /// of `tip` set, where the plan takes the credit route, the route's planned output tagged with
     /// bit 255, else the custody answer untagged.
@@ -308,8 +313,7 @@ pub(super) struct DoorRead {
     /// Selling quote for base, in increasing size, as the bid.
     pub ask: Samples,
     /// Whether the bid's samples hold for its life (`bid_until_ms`): false where the read could
-    /// not show what the door quotes later in it, on a listing whose levels may age within it or
-    /// that reads a price print.
+    /// not show what the door quotes later in it, on a listing that reads a price print.
     pub bid_holds: bool,
     /// The same for the ask.
     pub ask_holds: bool,
@@ -318,11 +322,9 @@ pub(super) struct DoorRead {
     pub bid_until_ms: u64,
     /// The same for the ask.
     pub ask_until_ms: u64,
-    /// The first millisecond, on the front's clock, at which the bid fills nothing: see
-    /// [`runs_out_ms`].
-    pub bid_runs_out_ms: u64,
-    /// The same for the ask.
-    pub ask_runs_out_ms: u64,
+    /// The first millisecond, on the front's clock, at which the listing fills nothing: its word's
+    /// end ([`runs_out_ms`]) or its maker's consent's ([`consent_ends_ms`]).
+    pub runs_out_ms: u64,
     /// The listing's taker tip cap, wei per gas above the base fee; `None` where it has none.
     pub tip_cap_wei: Option<U256>,
     /// What a fill reads besides the word: a price print from a guarded source, a price source
@@ -344,6 +346,15 @@ pub(super) struct DoorRead {
     /// the pool's balance of it from zero, which costs more (see `FIRST_BALANCE_WRITE_GAS` in
     /// `state.rs`). False where the balance was not read.
     pub pool_lacks: (bool, bool),
+    /// The listing pool's on-chain `poolCodeVersion()`, keying class gas figures (`state.rs`);
+    /// `None` where the call was not answered (fails closed unless explicit listing gas is set).
+    pub pool_code_version: Option<u32>,
+    /// On a listing that reads no price print and has no credit mode, the front's walk of the
+    /// bid, which the state quotes between the samples where it pays every one of them; `None` on
+    /// any other listing.
+    pub bid_walk: Option<SideWalk>,
+    /// The same of the ask.
+    pub ask_walk: Option<SideWalk>,
 }
 
 /// Everything one read returned, at one block.
@@ -351,9 +362,6 @@ pub(super) struct DoorRead {
 pub(super) struct DoorsRead {
     pub block_number: u64,
     pub timestamp: u64,
-    /// The front's clock at the read's block.
-    #[cfg(test)]
-    pub clock: FrontClock,
     /// The end of the book's life on the front's clock, ms: the samples hold at every block
     /// before it.
     pub until_ms: u64,
@@ -378,6 +386,10 @@ pub(super) struct DoorsRead {
     /// the read timed its sides by them (BNB Chain): a wall clock reading earlier at the poll's
     /// end is behind the chain's.
     pub head_ms: Option<u64>,
+    /// On a chain whose builders land makers' updates, where doors were sampled, the block they
+    /// were sampled for and the overrides they were asked under: the next block at the first
+    /// time it was sampled at, as its block override set it, and the state map's override.
+    pub priced: Option<Arc<PricedBlock>>,
 }
 
 /// How long a read's books must hold: from the later of `from_ms` (Unix ms, the wall clock when
@@ -393,105 +405,6 @@ pub(super) struct Hold {
     pub min_side_ms: u64,
 }
 
-/// What one side of a listing reads from its depth word: when it runs out, how fast its levels
-/// drift (ppm a second) and the depth's nonce (ms), and its rungs where its words hold a post of
-/// the layout [`RungPost`] reads.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct SideView {
-    runs_out_ms: u64,
-    drift: u64,
-    nonce_ms: u64,
-    post: Option<RungPost>,
-}
-
-/// A side's depth post, as the front walks it (`PropAMMFront._walk`): at most ten rungs from the
-/// side's fill memory, each filled at one price, the output floored once. Between two rung
-/// boundaries the output is therefore one straight line of the input floored, and a side sampled
-/// at every boundary its walk crosses is quoted within a unit of the door wherever the rungs'
-/// prices worsen along the walk, as a maker's post does: the chord between two samples on one
-/// line is under it by less than the floor of either end (see `ladder.rs`).
-///
-/// The boundaries are only sizes the door is asked at, never prices: a post read wrong moves a
-/// sample, and every quote is still the door's own answer or a floored chord between two of
-/// them. The depth words are `doorView`'s, the bid's `depth[0..2]` and the ask's `depth[2..4]`:
-/// the version (bits 0-3), the size exponent (bits 112-117), whether the second word holds rungs
-/// (bit 118), and each rung's cumulative size in its low 16 of 36 bits, three from bit 120 of the
-/// first word and seven from bit 0 of the second. A size counts 10 to the size exponent board
-/// units, and a board unit 10 to the side's board exponent of its input token (the pair word's
-/// bits 112-119 for the base in, 120-127 for the quote in). The fill memory is the side's board
-/// word ([`BOARD_WORDS`]): the board units filled (bits 52-91), which count only while its tag
-/// (bits 4-51) is the depth's nonce.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct RungPost {
-    /// Each rung's cumulative size, in size units, zero past the last.
-    sizes: [u16; MAX_RUNGS],
-    /// Input atoms a size unit counts.
-    scale: U256,
-    /// Input atoms a board unit counts.
-    unit: U256,
-}
-
-impl RungPost {
-    /// The post of a side whose depth words are `first` and `second`, on a pair whose word is
-    /// `pair_word`, the bid's where `bid`: `None` where the words are not of the layout read
-    /// here, a depth word of another version or an exponent past the front's.
-    fn of(first: U256, second: U256, pair_word: U256, bid: bool) -> Option<Self> {
-        let size_exp = field(first, 112, 6);
-        let unit_exp = field(pair_word, if bid { 112 } else { 120 }, 8);
-        if field(first, 0, 4) != DEPTH_VERSION ||
-            size_exp > MAX_DEPTH_EXP ||
-            unit_exp > MAX_BOARD_EXP
-        {
-            return None;
-        }
-        let ten = U256::from(10u8);
-        let unit = ten.pow(U256::from(unit_exp));
-        let mut sizes = [0u16; MAX_RUNGS];
-        for (j, size) in sizes.iter_mut().enumerate() {
-            if j == 3 && !first.bit(118) {
-                break;
-            }
-            let rung = if j < 3 {
-                field(first, 120 + 36 * j, 36)
-            } else {
-                field(second, 36 * (j - 3), 36)
-            };
-            *size = u16::try_from(rung & 0xffff).unwrap_or_default();
-            if *size == 0 {
-                break;
-            }
-        }
-        Some(Self { sizes, scale: ten.pow(U256::from(size_exp)) * unit, unit })
-    }
-
-    /// The inputs at which a walk from a fill memory of `filled` board units leaves each rung it
-    /// reaches, ascending: none of a rung the memory has used up, nor of one whose size does not
-    /// rise past the one before it.
-    fn edges(&self, filled: U256) -> Vec<U256> {
-        let cursor = filled.saturating_mul(self.unit);
-        let mut edges: Vec<U256> = Vec::new();
-        for size in self
-            .sizes
-            .iter()
-            .take_while(|size| **size != 0)
-        {
-            let end = U256::from(*size).saturating_mul(self.scale);
-            if end <= cursor {
-                continue;
-            }
-            let edge = end - cursor;
-            if edges
-                .last()
-                .is_some_and(|last| edge <= *last)
-            {
-                continue;
-            }
-            edges.push(edge);
-        }
-        edges
-    }
-}
-
 /// A listing the front has reserved, and where its door would be.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Listing {
@@ -502,13 +415,8 @@ struct Listing {
     token0: Address,
     token1: Address,
     door: Address,
-    /// The standing word's maker time, ms.
-    word_ms: u64,
-    /// Selling the base, from `doorView`'s first depth word, and selling the quote, from its
-    /// third: by role, whichever of the pair's two tokens the base is and wherever it sits in its
-    /// pool.
-    bid: SideView,
-    ask: SideView,
+    /// The first millisecond, on the front's clock, at which its standing word fills nothing.
+    runs_out_ms: u64,
     tip_cap_wei: Option<U256>,
     /// The desk id bound to it, 0 for none: `doorView`'s `desk`.
     desk: u32,
@@ -526,34 +434,16 @@ struct Listing {
     named_gas: Option<CreditGas>,
     /// The pool whose custody pays its fills: `doorView`'s `pool`.
     pool: Address,
+    /// The quote the head holds: its standing word and the high half in `doorView`'s first depth
+    /// word.
+    quote: Quote,
+    /// Its pair's word, whose board and price units its walk counts in.
+    pair_word: U256,
+    /// Its step base, ppm: the unit of every step its quotes sign.
+    step_ppm: u64,
 }
 
-/// How a listing's levels age, from its controls word (`PropAMMWords`, controls): the front
-/// takes a discount off them for the word's age past `grace_ms` (`widen` ppm per square root
-/// second, beside each side's drift), and the `premium` for `window_ms` after the latest of the
-/// word's maker time, the side's depth nonce and the controls' nonce (`nonce_ms`).
-#[derive(Debug, Clone, Copy, Default)]
-struct Aging {
-    widen: u64,
-    premium: u64,
-    window_ms: u64,
-    grace_ms: u64,
-    nonce_ms: u64,
-}
-
-impl Aging {
-    fn from_controls(controls: U256) -> Self {
-        Self {
-            nonce_ms: field(controls, 16, 48),
-            widen: field(controls, 136, 20),
-            premium: field(controls, 156, 20),
-            window_ms: field(controls, 176, 16),
-            grace_ms: field(controls, 192, 16),
-        }
-    }
-}
-
-/// One side of an open door: what it fills now and how its levels age.
+/// One side of an open door: what it fills now and the front's walk of it.
 #[derive(Debug, Clone, Copy, Default)]
 struct OpenSide {
     /// The most it fills; zero where it fills nothing.
@@ -562,31 +452,10 @@ struct OpenSide {
     fillable_out: U256,
     /// The input that read asked for (see [`probe`]).
     probe: U256,
-    view: SideView,
-    /// Its board word at the read's block, where the node answered it ([`BOARD_WORDS`]).
-    board: Option<U256>,
-}
-
-impl OpenSide {
-    /// The inputs at which the front's walk leaves each rung of its depth post, from its fill
-    /// memory at the read and, where its standing word may refill it (`refills`), from the
-    /// post's start too, since a word in the next block's state may ask the refill: none where
-    /// its post or its board word is not read (see [`RungPost`]).
-    fn rung_edges(&self, refills: bool) -> Vec<U256> {
-        let (Some(post), Some(board)) = (self.view.post, self.board) else {
-            return Vec::new();
-        };
-        let filled = if field(board, 4, 48) == self.view.nonce_ms {
-            U256::from(field(board, 52, 40))
-        } else {
-            U256::ZERO
-        };
-        let mut edges = post.edges(filled);
-        if refills && !filled.is_zero() {
-            edges.extend(post.edges(U256::ZERO));
-        }
-        edges
-    }
+    /// The front's walk of it from where its board word stands, on the quote the block read
+    /// fills: at no fence, so a listing reading a print may fill less. `None` where the board word
+    /// is unread or the listing's step base or price is none the front fills.
+    walk: Option<SideWalk>,
 }
 
 /// The largest of a credit listing's first asks its door answered on one side, and what it pays
@@ -601,21 +470,18 @@ struct Reach {
 
 /// A door that answered as one of the front's, with the most each side fills.
 #[derive(Debug, Clone, Copy)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "each flag is one independent read of the listing's words"
-)]
 struct OpenDoor {
     listing: u32,
     door: Address,
     base: Address,
     quote: Address,
-    word_ms: u64,
+    /// The first millisecond, on the front's clock, at which it fills nothing: its word's end or
+    /// its maker's consent's, the earlier.
+    runs_out_ms: u64,
     /// The base in.
     bid: OpenSide,
     /// The quote in.
     ask: OpenSide,
-    aging: Aging,
     /// Whether the listing reads a price print: its fence kind PRINT or SESSION.
     prints: bool,
     /// Where it reads a print from a guarded source, that source's price lane, which prices a
@@ -625,8 +491,6 @@ struct OpenDoor {
     asset_module: bool,
     /// Where its pair sits in its pool.
     pair: PairPlace,
-    /// Whether its controls let a standing word refill a side ([`CONTROLS_REFILL_BIT`]).
-    refills: bool,
     /// The least fill, of the quote token: the bid's output or the ask's input.
     min_fill: U256,
     tip_cap_wei: Option<U256>,
@@ -646,6 +510,14 @@ struct OpenDoor {
 }
 
 impl OpenDoor {
+    /// The walk the state may quote side `bid` by: on a listing that reads no print, whose levels
+    /// no fence clamps, and has no credit mode, whose route may take over at any size.
+    fn exact_walk(&self, bid: bool) -> Option<SideWalk> {
+        let side = if bid { &self.bid } else { &self.ask };
+        side.walk
+            .filter(|_| !self.prints && self.credit.is_none())
+    }
+
     /// What its fill reads besides the word, which the gas charged follows.
     fn fill_reads(&self) -> FillReads {
         if self.guarded_lane.is_some() {
@@ -660,22 +532,48 @@ impl OpenDoor {
 
 /// A block an `eth_call` runs at under a block override: its number and time, and the front's
 /// clock there, ms, and whether that reads the block's own milliseconds (`exact`) rather than the
-/// start of its second; and, where the clock there reads BaseTime, the sub-second BaseTime stores
-/// at that block, ms, which the call sets with a state override (see [`state_override`]).
+/// start of its second; and, where the clock there reads a millisecond source whose sub-second
+/// the call must set, that sub-second ([`SubSecond`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct At {
     pub number: u64,
     pub time: u64,
     pub ms: u64,
     pub exact: bool,
-    pub base_time: Option<u64>,
+    pub sub: Option<SubSecond>,
 }
 
-/// The overriding fields of an `eth_call`'s block override, as nodes take them.
+impl At {
+    /// The block override's `prevRandao`, where the clock there reads BNB Chain's millisecond
+    /// precompile: the block's sub-second as the whole word, which the node takes as the block's
+    /// millisecond remainder and the precompile then answers (see [`MS_PRECOMPILE`]).
+    fn prev_randao(&self) -> Option<B256> {
+        match self.sub {
+            Some(SubSecond::Precompile(sub)) => Some(B256::from(U256::from(sub))),
+            Some(SubSecond::BaseTime(_)) | None => None,
+        }
+    }
+}
+
+/// The sub-second, ms, a call under a block override sets for the front's millisecond source at
+/// that block, which no block override's number and time move.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum SubSecond {
+    /// The sub-second BaseTime stores, set with a state override (see [`state_override`]).
+    BaseTime(u64),
+    /// The sub-second BNB Chain's millisecond precompile answers, set with the block override's
+    /// `prevRandao` (see [`At::prev_randao`]).
+    Precompile(u64),
+}
+
+/// The overriding fields of an `eth_call`'s block override, as nodes take them: `prevRandao`
+/// only where the block's clock reads BNB Chain's millisecond precompile.
 #[derive(Debug, Clone, Serialize)]
 struct BlockOverride {
     number: U64,
     time: U64,
+    #[serde(rename = "prevRandao", skip_serializing_if = "Option::is_none")]
+    prev_randao: Option<B256>,
 }
 
 /// The front's clock at the read's block, as `PropAMMClock.read` reads it, and at the blocks after
@@ -683,6 +581,11 @@ struct BlockOverride {
 /// otherwise, and in mode 1, it reads the BaseTime predeploy where that answers within the block's
 /// second; otherwise, and in mode 0, the start of the block's second, to which the age clock adds
 /// the front's slack.
+///
+/// In mode 3 on BNB Chain it reads the millisecond precompile where that answers within the
+/// block's second, as it does on mainnet, and a builder chain's next block is then read at the
+/// head's milliseconds and the chain's block time ([`Self::at_ms`]), the precompile's sub-second
+/// set by the block override ([`SubSecond::Precompile`]).
 ///
 /// The blocks after the read are those the chain makes: on a counted clock one every 200 ms, the
 /// count staying in each block's second. Where the clock reads its millisecond source instead, one
@@ -712,7 +615,6 @@ pub(super) struct FrontClock {
     /// How far into the block's second the millisecond source read at the read's block, ms;
     /// `None` where it did not answer within that second.
     source_sub_ms: Option<u64>,
-    age_slack_ms: u64,
 }
 
 impl FrontClock {
@@ -736,7 +638,6 @@ impl FrontClock {
             source_sub_ms: source_ms
                 .and_then(|ms| ms.checked_sub(timestamp.saturating_mul(1000)))
                 .filter(|sub| *sub < 1000),
-            age_slack_ms: timing.ageSlackMs.saturating_to(),
         };
         (clock.ms, clock.exact) = clock.reads(number, timestamp, source_ms);
         clock.counted = clock.counted_ms(number) == Some(clock.ms) && clock.exact;
@@ -749,6 +650,23 @@ impl FrontClock {
         let mut clock = Self { number, timestamp, source_sub_ms: None, counted: false, ..*self };
         (clock.ms, clock.exact) = clock.reads(number, timestamp, None);
         clock
+    }
+
+    /// The clock at a later block `number` whose millisecond source answers `ms`, the block's own
+    /// milliseconds, its time being their second: a builder chain's next block on a front that
+    /// reads BNB Chain's millisecond precompile ([`Self::reads_precompile`]), which the read
+    /// samples under a block override setting the precompile's sub-second there.
+    pub(super) fn at_ms(&self, number: u64, ms: u64) -> Self {
+        let timestamp = ms / 1000;
+        let mut clock = Self { number, timestamp, source_sub_ms: None, counted: false, ..*self };
+        (clock.ms, clock.exact) = clock.reads(number, timestamp, Some(ms));
+        clock
+    }
+
+    /// Whether the clock reads BNB Chain's millisecond precompile at its block: mode 3, where the
+    /// precompile answered within the block's second.
+    pub(super) fn reads_precompile(&self) -> bool {
+        self.exact && self.source() == Some(MS_PRECOMPILE)
     }
 
     /// The contract the front's clock reads milliseconds from, where its mode reads one.
@@ -791,14 +709,17 @@ impl FrontClock {
         self.ms
     }
 
-    /// The read's block.
+    /// The read's block: where the clock reads BNB Chain's millisecond precompile, with its
+    /// sub-second, which a call under a block override sets.
     fn read_at(&self) -> At {
         At {
             number: self.number,
             time: self.timestamp,
             ms: self.ms,
             exact: self.exact,
-            base_time: None,
+            sub: self
+                .reads_precompile()
+                .then_some(SubSecond::Precompile(self.ms % 1000)),
         }
     }
 
@@ -824,28 +745,13 @@ impl FrontClock {
         (1..1000).contains(&count.abs_diff(self.timestamp.saturating_mul(1000) + sub))
     }
 
-    /// The front's age clock at `at`: the slack added to a reading of the start of a second.
-    fn age_ms(&self, at: &At) -> u64 {
-        if at.exact {
-            at.ms
-        } else {
-            at.ms.saturating_add(self.age_slack_ms)
-        }
-    }
-
     /// The last block at or before `target_ms` on the front's clock, and no earlier than the
     /// read's, as a block override.
     pub(super) fn at_or_before(&self, target_ms: u64) -> At {
         if self.counted {
             let blocks = target_ms.saturating_sub(self.ms) / BLOCK_MS;
             let ms = self.ms + blocks * BLOCK_MS;
-            return At {
-                number: self.number + blocks,
-                time: ms / 1000,
-                ms,
-                exact: true,
-                base_time: None,
-            };
+            return At { number: self.number + blocks, time: ms / 1000, ms, exact: true, sub: None };
         }
         if let Some(source0) = self.stepped_source_ms() {
             // A block every 200 ms from the source's reading, BaseTime set to each block's own.
@@ -855,8 +761,8 @@ impl FrontClock {
                 let (number, time) = (self.number + blocks, source_ms / 1000);
                 let (ms, exact) = self.reads(number, time, Some(source_ms));
                 if ms <= target_ms {
-                    let base_time = base_time.then_some(source_ms % 1000);
-                    return At { number, time, ms, exact, base_time };
+                    let sub = base_time.then_some(SubSecond::BaseTime(source_ms % 1000));
+                    return At { number, time, ms, exact, sub };
                 }
             }
             return self.read_at();
@@ -866,17 +772,11 @@ impl FrontClock {
             let number = self.number + (time - self.timestamp);
             let (ms, exact) = self.reads(number, time, None);
             if ms <= target_ms {
-                return At { number, time, ms, exact, base_time: None };
+                return At { number, time, ms, exact, sub: None };
             }
             time -= 1;
         }
         self.read_at()
-    }
-
-    /// The last block whose clock reads before `target_ms`, where it is later than the read's.
-    pub(super) fn last_before(&self, target_ms: u64) -> Option<At> {
-        let at = self.at_or_before(target_ms.checked_sub(1)?);
-        (at.number > self.number).then_some(at)
     }
 
     /// The first block whose clock reads at or after `target_ms`, where it is later than the
@@ -945,23 +845,6 @@ impl FrontClock {
             .unwrap_or(*until);
         let mut blocks = self.blocks_between(&self.read_at(), &end);
         blocks.push(end);
-        blocks
-    }
-
-    /// Every block from the read's to the last before `until_ms`, as [`Self::at_or_before`] picks
-    /// them.
-    #[cfg(test)]
-    pub(super) fn blocks_until(&self, until_ms: u64) -> Vec<At> {
-        let step = self.step_ms();
-        let mut blocks: Vec<At> = Vec::new();
-        let mut target = self.ms;
-        while target < until_ms {
-            let at = self.at_or_before(target);
-            if blocks.last() != Some(&at) {
-                blocks.push(at);
-            }
-            target += step;
-        }
         blocks
     }
 }
@@ -1312,7 +1195,8 @@ struct NextTaken {
 #[derive(Debug, Clone)]
 struct NextMoments {
     /// The next block at each time it may carry: its slot's on Ethereum; on BNB Chain the
-    /// head's second and the one after, since a block 450 ms on may fall in either.
+    /// head's second and the one after, since a block 450 ms on may fall in either, or, on a
+    /// front reading the millisecond precompile, the head's milliseconds and 450 ms.
     next: Vec<At>,
     /// The block after it at each time it may carry, asked of the listings that carry.
     after: Vec<At>,
@@ -1338,13 +1222,27 @@ impl NextMoments {
                     time: after_time,
                     ms: after_time.saturating_mul(1000),
                     exact: false,
-                    base_time: None,
+                    sub: None,
                 };
                 Self {
                     next_until_ms: target.ms.saturating_add(1),
                     after_until_ms: after.ms.saturating_add(1),
                     next: vec![target],
                     after: vec![after],
+                }
+            }
+            // The front reads each block's own milliseconds: the next block lands at the head's
+            // and one block time, the block after at two, each read there alone.
+            Cadence::Blocks { block_ms } if head.reads_precompile() => {
+                let next_ms = head_ms.saturating_add(block_ms);
+                let after_ms = next_ms.saturating_add(block_ms);
+                Self {
+                    next: vec![head.at_ms(number, next_ms).read_at()],
+                    after: vec![head
+                        .at_ms(number.saturating_add(1), after_ms)
+                        .read_at()],
+                    next_until_ms: next_ms.saturating_add(1),
+                    after_until_ms: after_ms.saturating_add(1),
                 }
             }
             Cadence::Blocks { block_ms } => {
@@ -1596,8 +1494,6 @@ impl DoorsReader {
             return Ok(DoorsRead {
                 block_number: clock.number,
                 timestamp: clock.timestamp,
-                #[cfg(test)]
-                clock,
                 until_ms,
                 lead_ms,
                 highest_listing,
@@ -1606,6 +1502,7 @@ impl DoorsReader {
                 answered_at_block: true,
                 outcome: PollOutcome::Sampled,
                 head_ms: None,
+                priced: None,
             });
         }
         let block = BlockId::number(clock.number);
@@ -1625,8 +1522,6 @@ impl DoorsReader {
         Ok(DoorsRead {
             block_number: clock.number,
             timestamp: clock.timestamp,
-            #[cfg(test)]
-            clock,
             until_ms,
             lead_ms,
             highest_listing,
@@ -1635,6 +1530,7 @@ impl DoorsReader {
             answered_at_block: true,
             outcome: PollOutcome::Sampled,
             head_ms: None,
+            priced: None,
         })
     }
 
@@ -1681,8 +1577,15 @@ impl DoorsReader {
     /// a size served only where both fill it by one path, at the lesser output. A side lives
     /// until the head's milliseconds and one block, 450 ms, or two where it carries. The head's
     /// header must name its milliseconds, and its parent's must be 450 ms before them: otherwise
-    /// the read serves nothing ([`Self::on_cadence`]). The front's clock mode 3 reads the block's
-    /// second there while the millisecond precompile answers nothing, and is served as mode 0 is.
+    /// the read serves nothing ([`Self::on_cadence`]). The front's clock mode 3 reads the
+    /// millisecond precompile there, as it does on mainnet: the next block is then sampled at the
+    /// head's milliseconds and 450 ms, and the block after at 900 ms, each under a block override
+    /// whose `prevRandao` sets the precompile's sub-second ([`SubSecond::Precompile`]). A head at
+    /// which the precompile read other milliseconds than its header names serves nothing
+    /// ([`PollOutcome::ClockUnknown`]). A precompile that answers nothing, or a time outside the
+    /// head's second, fails the poll with `FeedError::Connection`. The sample holds for a next
+    /// block made 450 ms after the head: a later one (a validator that missed its turn) is read by
+    /// the front at a later millisecond.
     async fn read_next_block(
         &self,
         next_block: &NextBlockReader,
@@ -1704,8 +1607,6 @@ impl DoorsReader {
         let mut read = DoorsRead {
             block_number: head.number,
             timestamp: head.timestamp.max(started),
-            #[cfg(test)]
-            clock: head,
             until_ms: head.ms.saturating_add(1),
             lead_ms: 0,
             highest_listing,
@@ -1714,6 +1615,7 @@ impl DoorsReader {
             answered_at_block: false,
             outcome: PollOutcome::NoStateMap,
             head_ms: None,
+            priced: None,
         };
         let Some(next) = maps.for_block_after_in(head.number, head.timestamp, next_block.cadence)
         else {
@@ -1735,10 +1637,6 @@ impl DoorsReader {
         read.answered_at_block = true;
         read.block_number = next.number;
         read.timestamp = next.time;
-        #[cfg(test)]
-        {
-            read.clock = clock;
-        }
         read.until_ms = clock.ms.saturating_add(1);
         let block = BlockId::number(head.number);
         let served: Vec<_> = listings
@@ -1771,6 +1669,21 @@ impl DoorsReader {
             Cadence::Slots => None,
             Cadence::Blocks { block_ms } => {
                 match self.on_cadence(head.number, head_ms, head_spacing_ms, block_ms) {
+                    // A front reading the millisecond precompile read the head at the very
+                    // milliseconds its header names; otherwise the node's precompile and its
+                    // header disagree, and the next block's clock cannot be told.
+                    Some(head_ms) if head.reads_precompile() && head.ms != head_ms => {
+                        debug!(
+                            front = %self.front,
+                            head = head.number,
+                            precompile_ms = head.ms,
+                            header_ms = head_ms,
+                            "serving no listing: the millisecond precompile read the head at \
+                             other milliseconds than its header names"
+                        );
+                        read.outcome = PollOutcome::ClockUnknown;
+                        return Ok(read);
+                    }
                     Some(head_ms) => Some(head_ms),
                     None => {
                         read.outcome = PollOutcome::OffCadence;
@@ -1780,6 +1693,17 @@ impl DoorsReader {
             }
         };
         read.head_ms = head_ms;
+        // A front reading the millisecond precompile reads the next block's own milliseconds,
+        // the head's and one block time, which its doors are opened and sampled at.
+        let clock = if let (Cadence::Blocks { block_ms }, Some(head_ms), true) =
+            (next_block.cadence, head_ms, head.reads_precompile())
+        {
+            let clock = head.at_ms(next.number, head_ms.saturating_add(block_ms));
+            read.until_ms = clock.ms.saturating_add(1);
+            clock
+        } else {
+            clock
+        };
         let moments = NextMoments::new(
             next_block.cadence,
             &head,
@@ -1909,6 +1833,28 @@ impl DoorsReader {
                 }
             }
         };
+        // The context the doors' samples were read in, for a consumer that simulates a swap of
+        // them: the next block at the first time it was sampled at, under the state map. A read
+        // reused was sampled under this very map (see [`SampledOn`]).
+        read.priced = moments
+            .next
+            .first()
+            .map(|at| {
+                let state_override = serde_json::from_value(state.clone()).map_err(|error| {
+                    FeedError::Parsing(format!(
+                        "the state map's override does not read as an `eth_call` state override: \
+                         {error}"
+                    ))
+                })?;
+                Ok::<_, FeedError>(Arc::new(PricedBlock {
+                    number: at.number,
+                    timestamp: at.time,
+                    head_hash: taken_at,
+                    prev_randao: at.prev_randao(),
+                    state_override,
+                }))
+            })
+            .transpose()?;
         read.until_ms = read
             .doors
             .iter()
@@ -2362,8 +2308,8 @@ impl DoorsReader {
         if self.next_block.is_none() {
             calls.push(call(BASE_TIME, timestampMsCall {}.abi_encode()));
         }
-        // BNB Chain's millisecond precompile, which its fronts' clock mode 3 reads: served only
-        // while it answers nothing. Asked as the front asks it.
+        // BNB Chain's millisecond precompile, which its fronts' clock mode 3 reads. Asked as the
+        // front asks it.
         if self.chain == Chain::Bsc {
             calls.push(call(MS_PRECOMPILE, timestampMsCall {}.abi_encode()));
         }
@@ -2467,18 +2413,17 @@ impl DoorsReader {
             }
         }
         let timing = setting::<clockCall>(clock, "front's clock")?;
-        // On BNB Chain mode 3 reads the block's second while the precompile answers nothing, as
-        // mode 0 does: the next block is sampled at its second. Once it answers, the front reads
-        // the block's milliseconds, which no block override sets, and nothing is served.
-        let reads_seal = timing.clockMode == U256::from(CLOCK_SEAL) ||
-            (timing.clockMode == U256::from(CLOCK_PRECOMPILE) &&
-                precompile
-                    .is_some_and(|answer| answer.success && answer.returnData.is_empty()));
-        if self.next_block.is_some() && !reads_seal {
+        // A front on Ethereum reads the block's second (mode 0); one on BNB Chain that or the
+        // millisecond precompile (mode 3), whose sub-second a block override sets (see
+        // [`SubSecond::Precompile`]).
+        let precompile_mode = timing.clockMode == U256::from(CLOCK_PRECOMPILE);
+        if self.next_block.is_some() &&
+            timing.clockMode != U256::from(CLOCK_SEAL) &&
+            !(precompile_mode && self.chain == Chain::Bsc)
+        {
             return Err(FeedError::Fatal(format!(
-                "Efficient PropAMM: the front's clock mode {} does not read the block's second, \
-                 the one a front on Ethereum runs and a front on BNB Chain reads until its \
-                 millisecond precompile answers",
+                "Efficient PropAMM: the front's clock mode {} is not one a front on Ethereum (0) \
+                 or BNB Chain (0 or 3) runs",
                 timing.clockMode
             )));
         }
@@ -2492,6 +2437,23 @@ impl DoorsReader {
             to_u64(setting::<getBlockNumberCall>(block_number, "block number")?, "block number")?;
         let timestamp =
             to_u64(setting::<getCurrentBlockTimestampCall>(timestamp, "timestamp")?, "timestamp")?;
+        // In mode 3 the front reads the precompile's answer where it falls in the block's second,
+        // as on mainnet. Any other answer (nothing, a failed call, a short word, a time of
+        // another second) is one a node gives that does not run the precompile, and what it
+        // answers under a block override cannot be told from the front's clock: the poll fails,
+        // and nothing is served while the node answers so.
+        let precompile = precompile.filter(|_| precompile_mode);
+        if let Some(answer) = precompile {
+            let in_second = ms_reading(answer).is_some_and(|ms| ms / 1000 == timestamp);
+            if !in_second {
+                return Err(FeedError::Connection(format!(
+                    "Efficient PropAMM: BNB Chain's millisecond precompile answered {:?} (success \
+                     {}) at block {block_number}, not a time in the block's second {timestamp}: \
+                     the front's clock at the next block cannot be told",
+                    answer.returnData, answer.success
+                )));
+            }
+        }
         let mut found = Vec::new();
         // Counted by reason only on a chain whose builders land makers' updates (Ethereum, BNB
         // Chain): Base's listings left out go uncounted.
@@ -2504,7 +2466,7 @@ impl DoorsReader {
         // listing this read leaves out never hides the ones reserved after it.
         let mut highest = 0;
         for (id, answer) in (1..=scan_to).zip(listings) {
-            let view = setting::<doorViewCall>(answer, "front's doorView")?;
+            let view = door_view(answer)?;
             if view.pool == Address::ZERO {
                 continue;
             }
@@ -2578,19 +2540,6 @@ impl DoorsReader {
                 left_out(NotCovered::TipCapUnderFloor);
                 continue;
             }
-            // `doorView`'s depth words by role: the bid's (the base in) first, then the ask's. Each
-            // is paired with its fills once the door names its base (`open_doors`): `baseIndex` is
-            // the base's place in the pool, not in the pair.
-            let side = |first: U256, second: U256, bid: bool| SideView {
-                runs_out_ms: runs_out_ms(view.word, first, &timing),
-                drift: field(first, 92, 20),
-                nonce_ms: field(first, 12, 48),
-                post: RungPost::of(first, second, view.pairWord, bid),
-            };
-            let (bid, ask) = (
-                side(view.depth[0], view.depth[1], true),
-                side(view.depth[2], view.depth[3], false),
-            );
             found.push(Listing {
                 id,
                 view: keccak256(&answer.returnData),
@@ -2599,9 +2548,7 @@ impl DoorsReader {
                 door: self
                     .factory
                     .create2(B256::from(U256::from(id)), door_codehash),
-                word_ms: field(view.word, 72, 48),
-                bid,
-                ask,
+                runs_out_ms: runs_out_ms(view.word, &timing),
                 tip_cap_wei,
                 desk: view.desk,
                 word_index: view.wordIndex,
@@ -2610,13 +2557,17 @@ impl DoorsReader {
                 credit,
                 named_gas,
                 pool: view.pool,
+                quote: Quote::of_view(view.word, view.depth[0]),
+                pair_word: view.pairWord,
+                step_ppm: u64::from(view.stepPpm),
             });
         }
         let clock = FrontClock::new(&timing, block_number, timestamp, None);
-        let source_ms = clock
-            .source()
-            .and_then(|_| base_time.first())
-            .and_then(ms_reading);
+        let source_ms = match clock.source() {
+            None => None,
+            Some(source) if source == MS_PRECOMPILE => precompile.and_then(ms_reading),
+            Some(_) => base_time.first().and_then(ms_reading),
+        };
         Ok((FrontClock::new(&timing, block_number, timestamp, source_ms), found, highest))
     }
 
@@ -2815,26 +2766,34 @@ impl DoorsReader {
                 );
                 continue;
             }
-            let side = |answer: &Call3Result, view: SideView, probe: U256, board: Option<U256>| {
+            // The quote the fill reads: the one the next block's state map writes to the listing's
+            // pair slot, where the read is of a next block, else the head's.
+            let signed = next
+                .and_then(|(_, state)| self.next_quote(state, listing))
+                .unwrap_or(listing.quote);
+            let side = |answer: &Call3Result, probe: U256, board: Option<U256>, bid: bool| {
                 let (fillable, fillable_out) =
                     decode::<quoteFillableCall>(answer, "door's quoteFillable")
                         .map_or((U256::ZERO, U256::ZERO), |fill| {
                             (fill.fillableAmountIn, fill.amountOut)
                         });
-                OpenSide { fillable, fillable_out, probe, view, board }
+                let walk = board.and_then(|board| {
+                    SideWalk::of(&signed, bid, listing.pair_word, board, listing.step_ppm)
+                });
+                OpenSide { fillable, fillable_out, probe, walk }
             };
             // `fill0` sells token0 and `fill1` token1: the bid's is the one selling the base.
             let (quote, bid, ask) = if base == listing.token0 {
                 (
                     listing.token1,
-                    side(fill0, listing.bid, *probe0, bid_board),
-                    side(fill1, listing.ask, *probe1, ask_board),
+                    side(fill0, *probe0, bid_board, true),
+                    side(fill1, *probe1, ask_board, false),
                 )
             } else if base == listing.token1 {
                 (
                     listing.token0,
-                    side(fill1, listing.bid, *probe1, bid_board),
-                    side(fill0, listing.ask, *probe0, ask_board),
+                    side(fill1, *probe1, bid_board, true),
+                    side(fill0, *probe0, ask_board, false),
                 )
             } else {
                 warn!(
@@ -2850,15 +2809,16 @@ impl DoorsReader {
                 door: listing.door,
                 base,
                 quote,
-                word_ms: listing.word_ms,
+                // the maker's consent ends 14 days after the controls' nonce
+                runs_out_ms: listing
+                    .runs_out_ms
+                    .min(consent_ends_ms(controls)),
                 bid,
                 ask,
-                aging: Aging::from_controls(controls),
                 prints,
                 guarded_lane,
                 asset_module: listing.asset_module,
                 pair: listing.pair,
-                refills: controls.bit(CONTROLS_REFILL_BIT),
                 min_fill: amount24(field(settings, 160, 24)),
                 tip_cap_wei: listing.tip_cap_wei,
                 carries: listing_carries(settings),
@@ -2874,21 +2834,10 @@ impl DoorsReader {
     /// block, and again under block overrides at the last block of the book's life, before
     /// `until_ms` on the front's clock (see [`FrontClock`]).
     ///
-    /// A listing's levels may drift and widen with its word's age, and a premium may hold them back
-    /// for a window after a post (`PropAMMFront._discount`), so the door may quote less at any
-    /// moment of the book's life than at the read. The front's clock never reads earlier at a later
-    /// block on a front served (see [`FrontClock::may_step_back`]), so as it reads later the drift
-    /// and the widening only grow and the premium only ends: on every listing read (not a SESSION
-    /// listing's closed phase, whose band eases as its print ages, nor a tied listing, neither of
-    /// which is read, see [`Self::open_doors`]), the least the door quotes over the life is at the
-    /// read, at its last block, at the last block before the premium's window closes where that
-    /// falls inside it, or within a guarded source's hold (below). Each size is sampled at each of
-    /// those, the window's edge on every side with a premium, and keeps the least, or no sample
-    /// where the door refuses it at any. That bounds the price, not the refusals: a side bound by
-    /// its output (a maker's bucket, the pool's room) pays the most at the first block at or after
-    /// its premium's window closes, the bucket only refilling and the drift only lowering the
-    /// output after it, so each size of a side with a premium edge in the life is also asked there
-    /// and dropped where it is refused.
+    /// A listing's levels do not age: its word prices the same at every block of its life, and a
+    /// maker's bucket only refills. So each size is sampled at the read and at the life's last
+    /// block, keeping the least, or no sample where the door refuses it at either; a listing
+    /// reading a print is sampled further, as below.
     ///
     /// A listing reading a print from a guarded source fills each side at the worst for its taker
     /// of the prints the source's lane holds: a print a post replaced is held for the lane's
@@ -2897,9 +2846,9 @@ impl DoorsReader {
     /// past an output bound it then refuses. A post the read saw was made at or before it, so its
     /// hold ends at the latest `HOLD_MS` after the read: each size of both sides is also asked at
     /// every block after the read's through the first at or past that, kept at the least and
-    /// dropped where it is refused at any, as at a premium's edge; from there the price moves one
-    /// way again. The lane's `HOLD_MS` is asked in this request the first time its listing is read,
-    /// and until it answers the longest a lane holds, 2 s, is sampled.
+    /// dropped where it is refused at any; from there the price moves one way again. The lane's
+    /// `HOLD_MS` is asked in this request the first time its listing is read, and until it
+    /// answers the longest a lane holds, 2 s, is sampled.
     ///
     /// A listing that reads a price print (its fence kind PRINT or SESSION) fills only while the
     /// front takes that print, and no later print is assumed: past the print's window or the
@@ -2912,19 +2861,19 @@ impl DoorsReader {
     /// refuses every size while it refuses the print, so a door that fills either size at an ask
     /// took the print there, and where it refuses both at an ask the print's life ends within the
     /// book's. A size refused at an ask within the side's life while the other fills is refused for
-    /// a reason of its own (the least fill under the listing's minimum once the levels drift), and
-    /// is not quoted. These asks share one group a second with every other side reading a print.
+    /// a reason of its own (the least fill under the listing's minimum as the print moves), and is
+    /// not quoted. These asks share one group a second with every other side reading a print.
     ///
     /// A side whose print lapses within the book's life gets a life of its own: a fourth request
     /// asks every size of it at the last ask the print lived through and at each block between
     /// that ask and the next ([`FrontClock::blocks_between`]), sharing one group a block with every
     /// other such side. Its life ends one millisecond after the last of those blocks the door fills
     /// at, run without a gap from the first (`DoorRead::bid_until_ms`); its samples are the least
-    /// at the read, at those blocks, and at each premium edge before that end, so the price bound
-    /// above holds over its own life. Where the next ask's answer is unknown, or it comes sooner
-    /// than `min_side_ms` after `start_ms` (no route priced from the book could be sent and land
-    /// within the side's life), the fourth request is not made and the side lives to the read
-    /// alone, which the assembler leaves out.
+    /// at the read and at those blocks, so the price bound above holds over its own life. Where the
+    /// next ask's answer is unknown, or it comes sooner than `min_side_ms` after `start_ms` (no
+    /// route priced from the book could be sent and land within the side's life), the fourth
+    /// request is not made and the side lives to the read alone, which the assembler leaves
+    /// out.
     ///
     /// On a credit listing each size is also asked of the front's `quoteFrom` with `PLAN_ONLY`
     /// beside the door's quote in every group that asks it, and tagged by [`classify`] at each:
@@ -2936,10 +2885,9 @@ impl DoorsReader {
     ///
     /// A node that refuses the override or runs it at another moment on the front's clock (caught
     /// by the reads of the clock under it, see [`DoorsReader::batch`]) leaves a side its samples
-    /// at the read only where its levels cannot age within the life: no drift and no widening, or
-    /// a word that stays within its grace for all of it, with no premium window closing within
-    /// it, on a listing that reads no print. Any other side is marked as not holding.
-    /// On a side reading a print the asks are then unknown, and it lives to the read alone.
+    /// at the read, which hold for the life on a listing that reads no print. On a side reading a
+    /// print the asks are then unknown, it is marked as not holding, and it lives to the read
+    /// alone.
     async fn sample(
         &self,
         doors: &[OpenDoor],
@@ -2973,60 +2921,36 @@ impl DoorsReader {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        // Per door and side: the sizes, its calls, and the block before its premium ends.
+        // Per door and side: the sizes, its calls, and on a guarded source every block of the
+        // lane's hold after the read's and the first past it: a print a post replaced at or before
+        // the read prices the side there, worse for its taker, and from the hold's end on it pays
+        // more, past an output bound the door then refuses.
         let mut sides = Vec::with_capacity(doors.len() * 2);
         for (door, reach) in doors.iter().zip(&reaches) {
-            for (bid, side) in [(true, &door.bid), (false, &door.ask)] {
+            for bid in [true, false] {
                 let (sizes, calls) = self.side_quotes(door, bid, reach[usize::from(!bid)]);
-                // Where the side's premium window closes after the read and within the life: the
-                // last block before it, where the premium last holds the levels back, and the
-                // first at or after it, where they pay the most, past an output bound the door
-                // then refuses.
-                let aging = &door.aging;
-                let ends_ms = (aging.premium != 0 && aging.window_ms != 0)
-                    .then(|| {
-                        let last = door
-                            .word_ms
-                            .max(side.view.nonce_ms)
-                            .max(aging.nonce_ms);
-                        last.saturating_add(aging.window_ms)
-                    })
-                    .filter(|&ends_ms| clock.ms < ends_ms && ends_ms <= until.ms);
-                let mut edges: Vec<At> = ends_ms
-                    .map(|ends_ms| {
-                        [clock.last_before(ends_ms), clock.first_from(ends_ms)]
+                let edges: Vec<At> = door
+                    .guarded_lane
+                    .map(|lane| {
+                        let hold_ms = holds_ms
+                            .get(&lane)
+                            .copied()
+                            .unwrap_or(MAX_HOLD_MS);
+                        clock
+                            .blocks_held(hold_ms, &until)
                             .into_iter()
-                            .flatten()
                             .filter(|at| *at != until)
                             .collect()
                     })
                     .unwrap_or_default();
-                // On a guarded source, every block of the lane's hold after the read's and the
-                // first past it: a print a post replaced at or before the read prices the side
-                // there, worse for its taker, and from the hold's end on it pays more, past an
-                // output bound the door then refuses.
-                if let Some(lane) = door.guarded_lane {
-                    let hold_ms = holds_ms
-                        .get(&lane)
-                        .copied()
-                        .unwrap_or(MAX_HOLD_MS);
-                    edges.extend(
-                        clock
-                            .blocks_held(hold_ms, &until)
-                            .into_iter()
-                            .filter(|at| *at != until),
-                    );
-                    edges.sort();
-                    edges.dedup();
-                }
-                sides.push((sizes, calls, edges, ends_ms.is_some()));
+                sides.push((sizes, calls, edges));
             }
         }
-        // One group at the block, one at the life's end, and one per distinct moment a premium
-        // window closes around, asking only the sides it closes on.
+        // One group at the block, one at the life's end, and one per block of a guarded source's
+        // hold, asking only the sides it holds.
         let all: Vec<_> = sides
             .iter()
-            .flat_map(|(_, calls, _, _)| calls.iter().cloned())
+            .flat_map(|(_, calls, _)| calls.iter().cloned())
             .collect();
         // The lanes not yet answered are asked their hold at the block, after every quote, and
         // after them what each door's pool holds of its two tokens.
@@ -3043,11 +2967,16 @@ impl DoorsReader {
                 [door.base, door.quote]
                     .map(|token| call(token, balanceOfCall { account: door.pool }.abi_encode()))
             }))
+            .chain(
+                doors
+                    .iter()
+                    .map(|door| call(door.pool, poolCodeVersionCall {}.abi_encode())),
+            )
             .collect();
         let mut groups =
             vec![Group { calls: at_block_calls, at: None }, Group { calls: all, at: Some(until) }];
         let mut edges: BTreeMap<At, (usize, Vec<usize>)> = BTreeMap::new();
-        for (i, (_, _, side_edges, _)) in sides.iter().enumerate() {
+        for (i, (_, _, side_edges)) in sides.iter().enumerate() {
             for edge in side_edges {
                 edges
                     .entry(*edge)
@@ -3069,7 +2998,7 @@ impl DoorsReader {
         // places in each, one where it has one size.
         let mut probed = vec![None; sides.len()];
         let mut probes = Vec::new();
-        for (s, (sizes, calls, _, _)) in sides.iter().enumerate() {
+        for (s, (sizes, calls, _)) in sides.iter().enumerate() {
             if let (true, Some(smallest), Some(largest)) = (
                 doors[s / 2].prints,
                 calls.first(),
@@ -3130,24 +3059,32 @@ impl DoorsReader {
                  clock; samples hold only on listings that cannot age"
             );
         }
-        // Whether each door's pool holds none of its base and none of its quote, at the block.
+        // Whether each door's pool holds none of its base and none of its quote, at the block,
+        // followed by each pool's on-chain `poolCodeVersion()`.
+        let held_start = quotes + lanes.len();
+        let held_end = held_start + 2 * doors.len();
         let mut held = at_block
-            .get(quotes + lanes.len()..)
+            .get(held_start..held_end)
             .unwrap_or_default()
             .iter()
             .map(|answer| {
                 decode::<balanceOfCall>(answer, "token's balanceOf")
                     .is_ok_and(|held| held.is_zero())
             });
+        let mut pool_versions = at_block
+            .get(held_end..)
+            .unwrap_or_default()
+            .iter()
+            .map(|answer| decode::<poolCodeVersionCall>(answer, "pool's poolCodeVersion").ok());
         // Each side's answers in each group, by position: its quotes, then on a credit listing
         // its plans.
         let mut offsets = Vec::with_capacity(sides.len());
         let mut offset = 0;
-        for (_, calls, _, _) in &sides {
+        for (_, calls, _) in &sides {
             offsets.push(offset);
             offset += calls.len();
         }
-        // Per side, its place in each premium edge's group it is asked in, and that edge's block.
+        // Per side, its place in each hold block's group it is asked in, and that block.
         let mut edge_offsets = vec![Vec::new(); sides.len()];
         for (at, (group, members)) in &edges {
             let mut offset = 0;
@@ -3257,11 +3194,10 @@ impl DoorsReader {
                 offset += sides[i].1.len();
             }
         }
-        let until_age_ms = clock.age_ms(&until);
         let mut reads = Vec::with_capacity(doors.len());
         for (d, door) in doors.iter().enumerate() {
-            let take = |s: usize, view: &SideView| -> (Samples, Option<U256>, bool, u64) {
-                let (sizes, calls, _, premium_ends) = &sides[s];
+            let take = |s: usize| -> (Samples, Option<U256>, bool, u64) {
+                let (sizes, calls, _) = &sides[s];
                 let size_count = sizes.len();
                 let call_count = calls.len();
                 // One group's answers for the side, each size with the path its fill takes.
@@ -3296,8 +3232,8 @@ impl DoorsReader {
                 };
                 let within = |at: &At| lives_to.is_none_or(|last| at.ms <= last.ms);
                 // The groups whose answers the side's samples take, each `None` where unknown:
-                // the life's end where the side lives to it, each premium edge within its life,
-                // and the blocks its print lived through found in the fourth request.
+                // the life's end where the side lives to it, each hold block within its life, and
+                // the blocks its print lived through found in the fourth request.
                 let later: Vec<Option<&[Call3Result]>> = {
                     let end = lives_to.is_none().then(|| {
                         at_end
@@ -3342,18 +3278,6 @@ impl DoorsReader {
                         (amount, least)
                     })
                     .collect();
-                // A premium window closing within the life raises what the side pays there, past
-                // an output bound the door then refuses: only the samples around it show that.
-                let cannot_age = ((view.drift == 0 && door.aging.widen == 0) ||
-                    until_age_ms.saturating_sub(door.word_ms) <= door.aging.grace_ms) &&
-                    !premium_ends;
-                if !known && !cannot_age {
-                    debug!(
-                        listing = door.listing,
-                        door = %door.door,
-                        "side's quotes later in the book's life unknown, and its levels age"
-                    );
-                }
                 // The asks within the side's life: all of them where it lives to the life's end,
                 // and where its print lapses within it those it lived through.
                 let side_asks = match &refined[s] {
@@ -3389,13 +3313,15 @@ impl DoorsReader {
                         samples[last].1 = None;
                     }
                 }
-                let holds = if door.prints { known && print_holds } else { known || cannot_age };
+                // a listing reading no print prices the same over the life: its read's samples hold
+                let holds = !door.prints || (known && print_holds);
                 let side_until_ms = lives_to.map_or(until_ms, |at| at.ms.saturating_add(1));
                 (samples, route_from, holds, side_until_ms)
             };
             let pool_lacks = (held.next().unwrap_or(false), held.next().unwrap_or(false));
-            let (bid, bid_route_from, bid_holds, bid_until_ms) = take(2 * d, &door.bid.view);
-            let (ask, ask_route_from, ask_holds, ask_until_ms) = take(2 * d + 1, &door.ask.view);
+            let pool_code_version = pool_versions.next().flatten();
+            let (bid, bid_route_from, bid_holds, bid_until_ms) = take(2 * d);
+            let (ask, ask_route_from, ask_holds, ask_until_ms) = take(2 * d + 1);
             // A credit listing sharing its pool with a door its route could move is served its
             // custody sizes alone, as on a chain whose builders land makers' updates.
             let custody_only = door.credit.is_some() && shares_what_its_route_owes(door, doors);
@@ -3412,8 +3338,7 @@ impl DoorsReader {
                 ask_holds,
                 bid_until_ms,
                 ask_until_ms,
-                bid_runs_out_ms: door.bid.view.runs_out_ms,
-                ask_runs_out_ms: door.ask.view.runs_out_ms,
+                runs_out_ms: door.runs_out_ms,
                 tip_cap_wei: door.tip_cap_wei,
                 reads: door.fill_reads(),
                 pair: door.pair,
@@ -3422,6 +3347,9 @@ impl DoorsReader {
                     .map(|gas| CreditRead { gas, bid_route_from, ask_route_from }),
                 named_gas: door.named_gas,
                 pool_lacks,
+                pool_code_version,
+                bid_walk: door.exact_walk(true),
+                ask_walk: door.exact_walk(false),
             });
         }
         Ok(reads)
@@ -3434,7 +3362,7 @@ impl DoorsReader {
     /// through the one after where the door fills every size there that it fills in the next block;
     /// its samples are then the least of the two. Elsewhere it lives through the next block alone,
     /// with its samples there. The samples are the door's own answers at every block of the side's
-    /// life, so they hold through it, whatever its word, depth, premium, print or source. Beside
+    /// life, so they hold through it, whatever its word, consent, print or source. Beside
     /// the reads, whether the node answered every block asked: one refusing the block after
     /// leaves the sides that carry their next block's life alone, in this read ([`Answered`]).
     ///
@@ -3477,15 +3405,20 @@ impl DoorsReader {
                 [true, false].map(|bid| self.side_quotes(door, bid, reach[usize::from(!bid)]))
             })
             .collect();
-        // After every side's calls, what each door's pool holds of its two tokens.
+        // After every side's calls, what each door's pool holds of its two tokens, followed by
+        // each pool's on-chain `poolCodeVersion()`.
         let held = doors.iter().flat_map(|door| {
             [door.base, door.quote]
                 .map(|token| call(token, balanceOfCall { account: door.pool }.abi_encode()))
         });
+        let versions = doors
+            .iter()
+            .map(|door| call(door.pool, poolCodeVersionCall {}.abi_encode()));
         let all: Vec<_> = sides
             .iter()
             .flat_map(|(_, calls)| calls.iter().cloned())
             .chain(held)
+            .chain(versions)
             .collect();
         let carried: Vec<_> = sides
             .iter()
@@ -3608,17 +3541,24 @@ impl DoorsReader {
         // route supplies and withdraws and never borrows). Otherwise it is served the sizes its
         // pool's custody fills, which move no debt.
         let mut taken = taken.into_iter();
+        let held_end = offset + 2 * doors.len();
         let mut held = at_target
-            .get(offset..)
+            .get(offset..held_end)
             .unwrap_or_default()
             .iter()
             .map(|answer| {
                 decode::<balanceOfCall>(answer, "token's balanceOf")
                     .is_ok_and(|held| held.is_zero())
             });
+        let mut pool_versions = at_target
+            .get(held_end..)
+            .unwrap_or_default()
+            .iter()
+            .map(|answer| decode::<poolCodeVersionCall>(answer, "pool's poolCodeVersion").ok());
         let mut reads = Vec::with_capacity(doors.len());
         for door in doors {
             let pool_lacks = (held.next().unwrap_or(false), held.next().unwrap_or(false));
+            let pool_code_version = pool_versions.next().flatten();
             let (
                 Some((bid, bid_route_from, bid_until_ms)),
                 Some((ask, ask_route_from, ask_until_ms)),
@@ -3641,9 +3581,8 @@ impl DoorsReader {
                 bid_until_ms,
                 ask_until_ms,
                 // The samples are the door's answers at each block of the side's life, so a word
-                // or depth that runs out within it shows there as a refusal.
-                bid_runs_out_ms: u64::MAX,
-                ask_runs_out_ms: u64::MAX,
+                // or a consent that runs out within it shows there as a refusal.
+                runs_out_ms: u64::MAX,
                 tip_cap_wei: door.tip_cap_wei,
                 reads: door.fill_reads(),
                 pair: door.pair,
@@ -3652,6 +3591,9 @@ impl DoorsReader {
                     .map(|gas| CreditRead { gas, bid_route_from, ask_route_from }),
                 named_gas: door.named_gas,
                 pool_lacks,
+                pool_code_version,
+                bid_walk: door.exact_walk(true),
+                ask_walk: door.exact_walk(false),
             });
         }
         Ok((reads, answered))
@@ -3722,15 +3664,21 @@ impl DoorsReader {
             door.min_fill
         };
         let mut all = sizes(side.fillable, self.rungs, floor);
-        // Every boundary of its depth post the walk crosses below the most it fills, so that no
-        // stretch between two samples spans one (see [`RungPost`]). Not on a credit listing,
-        // whose route may take over past its pool's custody at any size.
+        // Every level end its walk reaches, so that no stretch between two samples spans one: on a
+        // listing reading no print, past the most it reports fillable too, since that report holds
+        // the input to the bound's worth at the first level's price, and the door fills more whole
+        // where the deeper levels' prices take more input. A size it refuses ends the side's run
+        // there, every size below kept. A print listing's largest size is the one its print's life
+        // is asked by (see [`Self::sample`]), so it stays one the door reports filling. Not on a
+        // credit listing, whose route may take over past its pool's custody at any size.
         if door.credit.is_none() && !side.fillable.is_zero() {
-            all.extend(
-                side.rung_edges(door.refills)
-                    .into_iter()
-                    .filter(|edge| *edge >= floor && *edge < side.fillable),
-            );
+            if let Some(walk) = side.walk {
+                all.extend(
+                    walk.level_ends()
+                        .into_iter()
+                        .filter(|end| *end >= floor && (!door.prints || *end < side.fillable)),
+                );
+            }
             all.sort_unstable();
             all.dedup();
         }
@@ -3749,10 +3697,7 @@ impl DoorsReader {
                 .checked_sub(reach.size)
                 .filter(|_| !reach.refused.is_zero())
             {
-                all.extend(
-                    (1..REACH_STEPS)
-                        .map(|step| reach.size + gap * U256::from(step) / U256::from(REACH_STEPS)),
-                );
+                all.extend((1..REACH_STEPS).map(|step| reach.size + reach_step(gap, step)));
             }
             all.sort_unstable();
             all.dedup();
@@ -3971,6 +3916,7 @@ impl DoorsReader {
                             BlockOverride {
                                 number: U64::from(at.number),
                                 time: U64::from(at.time),
+                                prev_randao: at.prev_randao(),
                             },
                         ),
                     ),
@@ -4208,18 +4154,20 @@ impl DoorsReader {
     }
 
     /// The calls that open each `aggregate3` run under a block override, from which the front's
-    /// clock under it is computed: the block number and the timestamp, and on Base the front's
-    /// millisecond source (BaseTime where its clock reads none). A front on a chain whose builders
-    /// land makers' updates reads the block's second, and BaseTime is not called there.
+    /// clock under it is computed: the block number and the timestamp, and the front's
+    /// millisecond source. On Base that is BaseTime, also where the front's clock reads none. On
+    /// a chain whose builders land makers' updates it is the front's own source alone: BNB
+    /// Chain's millisecond precompile in mode 3, none in mode 0 (Ethereum's only mode), and
+    /// BaseTime is never called there.
     fn override_checks(&self, clock: Option<&FrontClock>) -> Vec<Call3> {
         let mut checks = vec![
             call(MULTICALL3_ADDRESS, getBlockNumberCall {}.abi_encode()),
             call(MULTICALL3_ADDRESS, getCurrentBlockTimestampCall {}.abi_encode()),
         ];
-        if self.next_block.is_none() {
-            let source = clock
-                .and_then(FrontClock::source)
-                .unwrap_or(BASE_TIME);
+        let source = clock.and_then(FrontClock::source);
+        let source =
+            if self.next_block.is_none() { Some(source.unwrap_or(BASE_TIME)) } else { source };
+        if let Some(source) = source {
             checks.push(call(source, timestampMsCall {}.abi_encode()));
         }
         checks
@@ -4233,8 +4181,16 @@ impl DoorsReader {
         approved(primary) && (backup == 0 || approved(backup))
     }
 
+    /// The quote the next block's state map `state` writes to `listing`'s pair slot of its desk
+    /// contract ([`written_quote`]): `None` where it writes none there.
+    fn next_quote(&self, state: &serde_json::Value, listing: &Listing) -> Option<Quote> {
+        let account = SLOT_RULE.account(self.front, self.cell_codehash?, listing.desk);
+        let (slot, _) = SLOT_RULE.pair_slots(listing.word_index);
+        written_quote(state, account, slot)
+    }
+
     /// Fails fatally when the front runs an implementation outside the allow-list.
-    fn check_implementation(&self, found: Address) -> Result<(), FeedError> {
+    pub(super) fn check_implementation(&self, found: Address) -> Result<(), FeedError> {
         if !self.implementations.contains(&found) {
             return Err(FeedError::Fatal(format!(
                 "Efficient PropAMM: the front proxy {} runs implementation {found}, which is not \
@@ -4313,7 +4269,11 @@ impl DoorsReader {
     /// hashes: the proxy runs code this feed was not built for, as where a preset of one chain
     /// was given a node of another, at whose same address another code runs. Code that matches
     /// is not read again.
-    fn check_implementation_code(&self, found: Address, code: &[u8]) -> Result<(), FeedError> {
+    pub(super) fn check_implementation_code(
+        &self,
+        found: Address,
+        code: &[u8],
+    ) -> Result<(), FeedError> {
         let hash = keccak256(code);
         if !self
             .implementation_codehashes
@@ -4403,7 +4363,7 @@ fn field(value: U256, shift: usize, bits: usize) -> u64 {
 /// stores the sub-second it adds to the block's second, set to `at`'s, where `at` reads BaseTime;
 /// none otherwise.
 pub(super) fn state_override(at: &At) -> serde_json::Value {
-    let Some(sub) = at.base_time else {
+    let Some(SubSecond::BaseTime(sub)) = at.sub else {
         return serde_json::Value::Null;
     };
     let diff = serde_json::Map::from_iter([(
@@ -4560,22 +4520,66 @@ const DOOR_CALLS: usize = 5;
 /// source and live-source words, and its two board words.
 const RECORD_WORDS: usize = 7;
 
-/// The first millisecond at which a listing's side fills nothing, as the front reads its standing
-/// word and the side's depth word (`doorView`'s `word`, and `depth[0]` for the bid, where the
-/// taker sells the base, or `depth[2]` for the ask): the word stands for its life from its maker
-/// time, capped at the front's `maxTtlMs`, until the front's age clock passes its end, and the
-/// depth until the block's timestamp reaches its expiry, in seconds. On Base the front's clock is
-/// the block's own milliseconds; where it falls back to the block's second, the age clock adds
-/// `ageSlackMs`, which this takes off the word's end in either case. The result bounds the side's
-/// life from above only: the side stops sooner when the operator replaces the word, or when the
-/// door refuses the price print the listing reads, which the asks at each second of the book's
-/// life show (see [`DoorsReader::sample`]).
-pub(super) fn runs_out_ms(word: U256, depth: U256, clock: &Timing) -> u64 {
+/// The first millisecond at which a listing's standing word fills nothing, as the front reads it
+/// (`doorView`'s `word`): it stands for its life from its maker time, capped at the front's
+/// `maxTtlMs`, until the front's age clock passes its end. On Base the front's clock is the block's
+/// own milliseconds; where it falls back to the block's second, the age clock adds `ageSlackMs`,
+/// which this takes off the word's end in either case. The result bounds the listing's life from
+/// above only: it stops sooner when its maker's consent lapses ([`consent_ends_ms`]), the operator
+/// replaces the word, or the door refuses the price print the listing reads, which the asks at
+/// each second of the book's life show (see [`DoorsReader::sample`]).
+pub(super) fn runs_out_ms(word: U256, clock: &Timing) -> u64 {
     let maker_ms = field(word, 72, 48);
     let life_ms = (field(word, 120, 16) * 1000).min(clock.maxTtlMs.saturating_to());
-    let word_out = (maker_ms + life_ms + 1).saturating_sub(clock.ageSlackMs.saturating_to());
-    let depth_out = field(depth, 60, 32) * 1000;
-    word_out.min(depth_out)
+    (maker_ms + life_ms + 1).saturating_sub(clock.ageSlackMs.saturating_to())
+}
+
+/// The first millisecond at which a listing whose controls word is `controls` fills nothing, on
+/// the front's clock: its maker key's consent lapses [`CONSENT_MS`] after the controls' nonce
+/// (bits 16-63), the front refusing every fill past it.
+fn consent_ends_ms(controls: U256) -> u64 {
+    field(controls, 16, 48)
+        .saturating_add(CONSENT_MS)
+        .saturating_add(1)
+}
+
+/// The quote a state map `state` (an `eth_call` state override) writes to slot `slot` of
+/// `account`, read in a desk contract's quote word layout ([`Quote::of_desk_word`]): the quote a
+/// fill in the map's block reads. `None` where the map writes no such slot, and the fill reads the
+/// head's word.
+fn written_quote(state: &serde_json::Value, account: Address, slot: U256) -> Option<Quote> {
+    let written = state
+        .as_object()?
+        .iter()
+        .find(|(key, _)| key.parse::<Address>().ok() == Some(account))?
+        .1
+        .get("stateDiff")?
+        .as_object()?;
+    let word = written
+        .iter()
+        .find(|(key, _)| key.parse::<U256>().ok() == Some(slot))?
+        .1
+        .as_str()?
+        .parse::<U256>()
+        .ok()?;
+    Some(Quote::of_desk_word(B256::from(word)))
+}
+
+/// The front's `doorView` answer: exactly [`VIEW_WORDS`] words, the last the listing's step base.
+/// An answer of another length is a front of another build than its desk contract code hash names,
+/// which ends the feed: its words would be read in a layout they are not in.
+fn door_view(answer: &Call3Result) -> Result<DoorView, FeedError> {
+    // The length first: decoding a shorter answer fails as a retryable parse error, which must
+    // not stand for the layout change it is. A reverted answer has its own refusal in `setting`.
+    let length = answer.returnData.len();
+    if answer.success && length != VIEW_WORDS * 32 {
+        return Err(FeedError::Fatal(format!(
+            "Efficient PropAMM: the front's doorView answered {length} bytes, not the {} its \
+             build's",
+            VIEW_WORDS * 32
+        )));
+    }
+    setting::<doorViewCall>(answer, "front's doorView")
 }
 
 /// A listing's taker tip cap as the front stores it (`doorView`'s `tipCap`: a 12-bit mantissa
@@ -4625,6 +4629,14 @@ const REACH_PROBES: usize = 17;
 /// The even steps a side's reach is refined in, up to the first size its door refused: see
 /// [`DoorsReader::side_sizes`].
 const REACH_STEPS: u64 = 8;
+
+/// `step` of [`REACH_STEPS`] even steps across `gap`: `gap * step / REACH_STEPS`, rounded down,
+/// as the whole and the remainder of `gap` over the steps, so that no product passes 256 bits.
+/// The same value as the product form wherever that fits.
+fn reach_step(gap: U256, step: u64) -> U256 {
+    let (steps, step) = (U256::from(REACH_STEPS), U256::from(step));
+    gap / steps * step + gap % steps * step / steps
+}
 
 /// The door's `quote` call at each of `sizes` on one side of `door`, the bid where `bid`.
 fn quote_calls(door: &OpenDoor, bid: bool, sizes: &[U256]) -> Vec<Call3> {
@@ -4776,9 +4788,7 @@ mod tests {
             token0: Address::repeat_byte(0xa0),
             token1: Address::repeat_byte(0xa1),
             door: Address::repeat_byte(0xd0),
-            word_ms: 1,
-            bid: SideView::default(),
-            ask: SideView::default(),
+            runs_out_ms: 1,
             tip_cap_wei: None,
             desk: 3,
             word_index: 0,
@@ -4787,6 +4797,9 @@ mod tests {
             credit: None,
             named_gas: None,
             pool: Address::repeat_byte(0xb0),
+            quote: Quote { mantissa: 1, bid_offset_ppm: 0, ask_offset_ppm: 0, high: 0 },
+            pair_word: U256::ZERO,
+            step_ppm: 10,
         };
         SampledOn {
             head: B256::repeat_byte(0xb1),
@@ -4884,14 +4897,49 @@ mod tests {
     }
 
     /// A source's price contract is the CREATE3 child of the front at its id, as the front derives
-    /// it: the price contracts of sources 1 and 2 of the front on Ethereum, which hold code there.
+    /// it: verifies the landed Ethereum front's Stork Fast source 1 contract plus multi-ID vectors
+    /// on a synthetic front.
     #[rstest]
-    #[case::the_first(1, address!("F166e802fb1994929b522f1ca5410a5f5BD1A366"))]
-    #[case::the_second(2, address!("Ca143657998DbeFb3AC6bb78342B8Cf3Db04dee8"))]
-    fn a_sources_price_contract_is_the_fronts_create3_child(#[case] id: u32, #[case] at: Address) {
-        let front = address!("0000000000403aeB66691063CC2fD42E71d6AcD6");
-
+    #[case::landed_eth_stork_fast_1(
+        address!("0000000000aA12e24c43369A03A4b916D3Cd7CED"),
+        1,
+        address!("a9cf6aE895ADf960fc890cA6D1F6A61f339D9E5E")
+    )]
+    #[case::synthetic_id_1(
+        address!("1000000000000000000000000000000000000001"),
+        1,
+        address!("8F8AC3d5949b67dF67773534AfFEa941B160394c")
+    )]
+    #[case::synthetic_id_2(
+        address!("1000000000000000000000000000000000000001"),
+        2,
+        address!("bA59bfE0D969e841F7e97c727442254842071703")
+    )]
+    fn a_sources_price_contract_is_the_fronts_create3_child(
+        #[case] front: Address,
+        #[case] id: u32,
+        #[case] at: Address,
+    ) {
         assert_eq!(price_contract(front, id), at);
+    }
+
+    #[test]
+    fn default_guard_hold_bound_covers_two_seconds() {
+        let clock = FrontClock {
+            mode: 2,
+            block0: 100,
+            ms0: 1_700_000_000_000,
+            number: 100,
+            timestamp: 1_700_000_000,
+            ms: 1_700_000_000_000,
+            exact: true,
+            counted: true,
+            source_sub_ms: None,
+        };
+        let until = clock.at_or_before(1_700_000_004_000);
+        let held = clock.blocks_held(MAX_HOLD_MS, &until);
+        assert_eq!(MAX_HOLD_MS, 2_000);
+        assert_eq!(held.last().unwrap().ms, 1_700_000_002_000);
     }
 
     #[rstest]
@@ -4926,83 +4974,6 @@ mod tests {
         assert_eq!(sizes(U256::from(fillable), rungs, U256::from(floor)), expected);
     }
 
-    /// A bid's depth post of six rungs, at 0.07, 0.19, 0.33, 0.52, 0.71 and 1 WETH from its
-    /// start, three in each depth word: version 1, size units of 1e4 board units of 1e12 wei.
-    fn six_rungs() -> (U256, U256, U256) {
-        let rung = |size: u64, offset: u64, at: usize| {
-            (U256::from(size) | (U256::from(offset) << 16)) << at
-        };
-        let first = U256::from(DEPTH_VERSION) |
-            (U256::from(4u8) << 112) |
-            (U256::from(1u8) << 118) |
-            rung(7, 0, 120) |
-            rung(19, 40, 156) |
-            rung(33, 90, 192);
-        let second = rung(52, 160, 0) | rung(71, 250, 36) | rung(100, 400, 72);
-        (first, second, U256::from(12u8) << 112)
-    }
-
-    /// `hundredths` of a WETH each, in wei.
-    fn weth_hundredths(hundredths: &[u64]) -> Vec<U256> {
-        hundredths
-            .iter()
-            .map(|h| U256::from(*h) * U256::from(10_000_000_000_000_000u64))
-            .collect()
-    }
-
-    /// A depth post is read as the front walks it: each rung's end from the post's start, or
-    /// from the fill memory's place (0.25 WETH here, 250,000 board units), skipping the rungs it
-    /// used up; the second word's rungs only where the first says it holds them; nothing of a
-    /// post of another version or past the front's exponents. The ask reads its board exponent
-    /// from the pair word's next byte.
-    #[test]
-    fn a_depth_post_is_read_as_the_front_walks_it() {
-        let (first, second, pair) = six_rungs();
-        let post = RungPost::of(first, second, pair, true).unwrap();
-
-        assert_eq!(post.edges(U256::ZERO), weth_hundredths(&[7, 19, 33, 52, 71, 100]));
-        assert_eq!(post.edges(U256::from(250_000u64)), weth_hundredths(&[8, 27, 46, 75]));
-        let one_word = RungPost::of(first & !(U256::from(1u8) << 118usize), second, pair, true);
-        assert_eq!(one_word.unwrap().edges(U256::ZERO), weth_hundredths(&[7, 19, 33]));
-        assert!(RungPost::of(first + U256::from(1u8), second, pair, true).is_none());
-        assert!(RungPost::of(first | (U256::from(31u8) << 112usize), second, pair, true).is_none());
-        assert!(RungPost::of(first, second, U256::from(17u8) << 112usize, true).is_none());
-        assert_eq!(
-            RungPost::of(first, second, pair, false)
-                .unwrap()
-                .unit,
-            U256::from(1u8)
-        );
-    }
-
-    /// A side's fill memory counts only while its board word is tagged with the post's nonce;
-    /// where its controls let a standing word refill it, the boundaries from the post's start
-    /// are asked too; an unread board word, or no post, asks none.
-    #[test]
-    fn a_sides_boundaries_count_its_fill_memory_only_on_its_own_post() {
-        let (first, second, pair) = six_rungs();
-        let board = |tag: u64| (U256::from(tag) << 4) | (U256::from(250_000u64) << 52);
-        let side = |board: Option<U256>| OpenSide {
-            view: SideView {
-                nonce_ms: 77,
-                post: RungPost::of(first, second, pair, true),
-                ..SideView::default()
-            },
-            board,
-            ..OpenSide::default()
-        };
-        let (filled, whole) =
-            (weth_hundredths(&[8, 27, 46, 75]), weth_hundredths(&[7, 19, 33, 52, 71, 100]));
-
-        assert_eq!(side(Some(board(77))).rung_edges(false), filled);
-        assert_eq!(side(Some(board(77))).rung_edges(true), [filled, whole.clone()].concat());
-        assert_eq!(side(Some(board(78))).rung_edges(false), whole);
-        assert!(side(None).rung_edges(true).is_empty());
-        assert!(OpenSide { board: Some(board(77)), ..OpenSide::default() }
-            .rung_edges(true)
-            .is_empty());
-    }
-
     /// At most [`MAX_LOW_SIZES`] sizes below the halvings, the floor the last of them.
     #[test]
     fn a_deep_side_samples_a_bounded_number_of_sizes() {
@@ -5020,25 +4991,19 @@ mod tests {
     }
 
     /// A word made at 1,000,000 ms with a 60 s life, under a 30 s cap: out at 1,030,001 unless
-    /// its depth expires first (in seconds) or the age clock's slack brings its end forward.
+    /// the age clock's slack brings its end forward.
     #[rstest]
-    #[case::the_capped_word(2_000, 0, 1_030_001)]
-    #[case::the_depth_first(1_020, 0, 1_020_000)]
-    #[case::with_age_slack(2_000, 500, 1_029_501)]
-    fn a_side_runs_out_at_its_word_or_depth_end(
-        #[case] depth_expires: u64,
-        #[case] age_slack_ms: u64,
-        #[case] expected: u64,
-    ) {
+    #[case::the_capped_word(0, 1_030_001)]
+    #[case::with_age_slack(500, 1_029_501)]
+    fn a_listing_runs_out_at_its_word_s_end(#[case] age_slack_ms: u64, #[case] expected: u64) {
         let word = (U256::from(1_000_000u64) << 72) | (U256::from(60u8) << 120) | U256::from(1u8);
-        let depth = (U256::from(depth_expires) << 60) | U256::from(0x1234u16);
         let clock = Timing {
             maxTtlMs: U256::from(30_000u64),
             ageSlackMs: U256::from(age_slack_ms),
             ..Timing::default()
         };
 
-        assert_eq!(runs_out_ms(word, depth, &clock), expected);
+        assert_eq!(runs_out_ms(word, &clock), expected);
     }
 
     /// Base's listings store 0.1 gwei as mantissa 1, exponent 8.
@@ -5051,6 +5016,29 @@ mod tests {
         #[case] expected: Option<u128>,
     ) {
         assert_eq!(tip_cap_wei(stored), expected.map(U256::from));
+    }
+
+    /// A step across a gap near 2^256 neither overflows nor changes where the product fits.
+    #[rstest]
+    #[case::a_small_gap(80, 3, 30)]
+    #[case::a_gap_not_a_multiple_of_the_steps(83, 3, 31)]
+    fn a_reach_step_is_the_floor_of_its_share_of_the_gap(
+        #[case] gap: u64,
+        #[case] step: u64,
+        #[case] expected: u64,
+    ) {
+        assert_eq!(reach_step(U256::from(gap), step), U256::from(expected));
+    }
+
+    #[test]
+    fn a_reach_step_across_a_gap_near_2_to_the_256_does_not_overflow() {
+        let gap = U256::MAX - U256::from(1);
+
+        assert_eq!(reach_step(gap, 4), gap / U256::from(2));
+        assert_eq!(
+            reach_step(gap, REACH_STEPS - 1),
+            gap / U256::from(8) * U256::from(7) + U256::from(5)
+        );
     }
 
     #[test]
@@ -5088,12 +5076,12 @@ mod tests {
     }
 
     fn at(number: u64, time: u64, ms: u64, exact: bool) -> At {
-        At { number, time, ms, exact, base_time: None }
+        At { number, time, ms, exact, sub: None }
     }
 
     /// A block at which the front reads BaseTime, its stored sub-second set to the block's own.
     fn at_base_time(number: u64, ms: u64) -> At {
-        At { number, time: ms / 1000, ms, exact: true, base_time: Some(ms % 1000) }
+        At { number, time: ms / 1000, ms, exact: true, sub: Some(SubSecond::BaseTime(ms % 1000)) }
     }
 
     /// Counting 200 ms a block from block 100 at 1,000,000 ms, block 112 is at 1,002,400 ms, in
@@ -5113,32 +5101,14 @@ mod tests {
         assert_eq!(clock.at_or_before(target_ms), expected);
     }
 
-    #[rstest]
-    #[case::past_a_block(1_003_001, Some(at(115, 1_003, 1_003_000, true)))]
-    #[case::at_a_block(1_003_000, Some(at(114, 1_002, 1_002_800, true)))]
-    #[case::the_next_block(1_002_601, Some(at(113, 1_002, 1_002_600, true)))]
-    #[case::none_after_the_read(1_002_600, None)]
-    fn an_exact_clock_overrides_the_last_block_before_a_time(
-        #[case] target_ms: u64,
-        #[case] expected: Option<At>,
-    ) {
-        let clock = FrontClock::new(&timing(100, 1_000_000), 112, 1_002, None);
-
-        assert_eq!(clock.last_before(target_ms), expected);
-    }
-
     /// A block whose counted milliseconds disagree with its second, where no millisecond source
-    /// answers, reads the start of the second, and the age clock adds the slack; overrides then
-    /// step whole seconds, a block each.
+    /// answers, reads the start of the second; overrides then step whole seconds, a block each.
     #[test]
     fn a_seal_clock_overrides_whole_seconds() {
         let clock = FrontClock::new(&timing(100, 1_000_000), 112, 1_005, None);
 
         assert_eq!(clock.ms(), 1_005_000);
-        assert_eq!(clock.age_ms(&clock.read_at()), 1_006_000);
         assert_eq!(clock.at_or_before(1_008_999), at(115, 1_008, 1_008_000, false));
-        assert_eq!(clock.last_before(1_008_001), Some(at(115, 1_008, 1_008_000, false)));
-        assert_eq!(clock.last_before(1_006_000), None);
     }
 
     /// Where the count leaves the block's second, the front reads BaseTime, here 600 ms into the
@@ -5160,11 +5130,7 @@ mod tests {
         let clock = FrontClock::new(&timing, 112, 1_005, Some(1_005_600));
 
         assert_eq!(clock.ms(), 1_005_600);
-        assert_eq!(clock.age_ms(&clock.read_at()), 1_005_600);
         assert_eq!(clock.at_or_before(target_ms), expected);
-        assert_eq!(clock.last_before(1_005_800), None);
-        assert_eq!(clock.last_before(1_005_801), Some(at_base_time(113, 1_005_800)));
-        assert_eq!(clock.last_before(1_006_100), Some(at_base_time(114, 1_006_000)));
     }
 
     /// A print's life is asked at the last block of each second of a book's life, after the read's
@@ -5284,10 +5250,200 @@ mod tests {
         assert!(!runs_at(&checks(120, 1_002, 1_002_400), &target, Some(&clock)));
     }
 
+    /// The front's clock in mode 3, BNB Chain's millisecond precompile.
+    fn precompile_timing() -> Timing {
+        Timing { clockMode: U256::from(CLOCK_PRECOMPILE), ..timing(100, 1_000_000) }
+    }
+
+    /// A front in mode 3 reads the precompile where it answers within the block's second, and
+    /// the block's second where it answers nothing. A later block whose precompile answers its
+    /// own milliseconds is read there, the precompile's sub-second set by the override; a block
+    /// read at its second sets nothing.
+    #[test]
+    fn a_precompile_clock_reads_a_later_block_at_its_own_milliseconds() {
+        let clock = FrontClock::new(&precompile_timing(), 112, 1_005, Some(1_005_300));
+        let silent = FrontClock::new(&precompile_timing(), 112, 1_005, None);
+
+        assert!(clock.reads_precompile());
+        assert_eq!((clock.ms(), clock.exact), (1_005_300, true));
+        assert!(!silent.reads_precompile());
+        assert_eq!(silent.read_at(), at(112, 1_005, 1_005_000, false));
+        assert_eq!(silent.at_block(113, 1_005).read_at(), at(113, 1_005, 1_005_000, false));
+        let next = clock.at_ms(113, 1_005_750).read_at();
+        assert_eq!(
+            next,
+            At {
+                number: 113,
+                time: 1_005,
+                ms: 1_005_750,
+                exact: true,
+                sub: Some(SubSecond::Precompile(750)),
+            }
+        );
+        assert_eq!(
+            clock.at_ms(114, 1_006_200).read_at(),
+            At {
+                number: 114,
+                time: 1_006,
+                ms: 1_006_200,
+                exact: true,
+                sub: Some(SubSecond::Precompile(200)),
+            }
+        );
+        assert_eq!(state_override(&next), serde_json::Value::Null);
+    }
+
+    /// A block override names `prevRandao` only where the block's clock reads the precompile,
+    /// the block's sub-second as the whole word.
+    #[test]
+    fn only_a_precompile_reading_sets_prev_randao() {
+        let override_of = |at: &At| {
+            serde_json::to_value(BlockOverride {
+                number: U64::from(at.number),
+                time: U64::from(at.time),
+                prev_randao: at.prev_randao(),
+            })
+            .unwrap()
+        };
+        let precompile = FrontClock::new(&precompile_timing(), 112, 1_005, Some(1_005_300))
+            .at_ms(113, 1_005_750)
+            .read_at();
+
+        assert_eq!(
+            override_of(&precompile),
+            serde_json::json!({
+                "number": "0x71",
+                "time": "0x3ed",
+                "prevRandao": "0x00000000000000000000000000000000000000000000000000000000000002ee",
+            })
+        );
+        assert_eq!(
+            override_of(&at_base_time(113, 1_005_800)),
+            serde_json::json!({ "number": "0x71", "time": "0x3ed" })
+        );
+        assert_eq!(
+            override_of(&at(113, 1_005, 1_005_000, false)),
+            serde_json::json!({ "number": "0x71", "time": "0x3ed" })
+        );
+    }
+
+    /// Under an override of a block whose clock reads the precompile, the precompile must answer
+    /// that block's own milliseconds: a node that ignores `prevRandao` answers the start of the
+    /// second, and the override does not hold; nor does one whose precompile is not read.
+    #[test]
+    fn an_override_holds_only_where_the_precompile_reads_as_asked() {
+        let next = FrontClock::new(&precompile_timing(), 112, 1_005, Some(1_005_300))
+            .at_ms(113, 1_005_750);
+        let target = next.read_at();
+        let answer = |value: u64| Call3Result {
+            success: true,
+            returnData: U256::from(value).abi_encode().into(),
+        };
+
+        assert!(runs_at(&[answer(113), answer(1_005), answer(1_005_750)], &target, Some(&next)));
+        assert!(!runs_at(&[answer(113), answer(1_005), answer(1_005_000)], &target, Some(&next)));
+        assert!(!runs_at(&[answer(113), answer(1_005)], &target, Some(&next)));
+    }
+
     /// The selectors of the door surface, as the door's interface lists them.
     #[test]
     fn the_door_selectors_are_ipropamms() {
         assert_eq!(quoteCall::SELECTOR, [0xb6, 0x46, 0x63, 0x84]);
         assert_eq!(quoteFillableCall::SELECTOR, [0x7a, 0xe8, 0x48, 0x25]);
+    }
+
+    // ---------------------------------------------------------------- the front's view
+
+    /// WETH/USDC's pair word, the fields a walk reads (`walk.rs`): the price-unit exponent 12 and
+    /// the board exponents 12 (WETH, the base) and 4 (USDC, the quote).
+    fn weth_usdc_pair_word() -> U256 {
+        (U256::from(12u8) << 96usize) |
+            (U256::from(12u8) << 112usize) |
+            (U256::from(4u8) << 120usize)
+    }
+
+    /// A view of a WETH/USDC listing quoting the contract suite's bid with high half `high`
+    /// (`walk.rs`): 2,500 USDC a WETH cut to 26 bits, both offsets 100 ppm, all of the bid left,
+    /// the ask off, a step base of 10 ppm.
+    fn view_of(high: u64) -> DoorView {
+        let word = U256::from(1u8) |
+            (U256::from((2_500_000_000_000_000u64 >> 26) << 26) << 8usize) |
+            (U256::from(1_790_000_000_000u64) << 72usize) |
+            (U256::from(30u8) << 120usize) |
+            (U256::from(100u8) << 136usize) |
+            (U256::from(100u8) << 152usize);
+        DoorView {
+            pairWord: weth_usdc_pair_word(),
+            pool: Address::repeat_byte(0xb0),
+            word,
+            depth: [U256::from(high), U256::ZERO, U256::from(13_107_200_000u64), U256::ZERO],
+            stepPpm: 10,
+            ..DoorView::default()
+        }
+    }
+
+    /// The front's view is its 25 words, the last the listing's step base. An answer of any other
+    /// length, the 24 words of the front deployed before among them, ends the feed: its words
+    /// would be read in a layout they are not in.
+    #[test]
+    fn a_view_is_read_only_at_its_25_words() {
+        let view = view_of(0x16_e800_0d40);
+        let data = view.abi_encode();
+        let answer = |data: &[u8]| Call3Result { success: true, returnData: data.to_vec().into() };
+
+        let read = door_view(&answer(&data)).unwrap();
+
+        assert_eq!((read.depth, read.word, read.stepPpm), (view.depth, view.word, 10));
+        assert!(matches!(door_view(&answer(&data[..24 * 32])), Err(FeedError::Fatal(_))));
+        assert!(matches!(
+            door_view(&answer(&[data.as_slice(), &[0u8; 32]].concat())),
+            Err(FeedError::Fatal(_))
+        ));
+    }
+
+    /// A listing's maker's consent ends 14 days after its controls' nonce, whatever the controls'
+    /// other fields hold (here the key epoch 1, at bits 136-167).
+    #[test]
+    fn a_listing_s_consent_ends_14_days_after_its_controls_nonce() {
+        let nonce = 1_790_000_000_000u64;
+        let controls =
+            U256::from(2u8) | (U256::from(nonce) << 16usize) | (U256::from(1u8) << 136usize);
+
+        assert_eq!(consent_ends_ms(controls), nonce + 1_209_600_000 + 1);
+    }
+
+    /// A side is sampled at each level end of its walk, read from the view: the tier and eight
+    /// rungs, nine sizes.
+    #[test]
+    fn a_side_is_sampled_at_the_level_ends_of_the_view_s_quote() {
+        let view = view_of(0x16_e800_0d41);
+        let quote = Quote::of_view(view.word, view.depth[0]);
+
+        let walk = SideWalk::of(&quote, true, view.pairWord, U256::ZERO, 10).unwrap();
+
+        assert_eq!(walk.level_ends().len(), 9);
+    }
+
+    /// The next block's quote is the one its state map writes to the listing's pair slot, the
+    /// account and the slot matched by value whatever their spelling; a map writing none there
+    /// leaves the head's.
+    #[test]
+    fn the_next_block_s_quote_is_the_one_its_map_writes_to_the_pair_slot() {
+        let desk = Address::repeat_byte(0xde);
+        let stored = (U256::from(77u8) << 64usize) |
+            (U256::from(91u8) << 80usize) |
+            (U256::from(37_252_902u64) << 96usize) |
+            (U256::from(26u8) << 122usize) |
+            (U256::from(0x16_e800_0d40u64) << 128usize);
+        let state = serde_json::json!({
+            desk.to_string().to_lowercase(): { "stateDiff": { "0x107": format!("{stored:#x}") } },
+        });
+
+        let quote = written_quote(&state, desk, U256::from(0x107u64));
+
+        assert_eq!(quote, Some(Quote::of_desk_word(B256::from(stored))));
+        assert_eq!(quote.map(|quote| quote.ask_offset_ppm), Some(77));
+        assert_eq!(written_quote(&state, desk, U256::from(0x100u64)), None);
+        assert_eq!(written_quote(&state, Address::repeat_byte(0xdf), U256::from(0x107u64)), None);
     }
 }

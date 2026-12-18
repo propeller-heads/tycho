@@ -26,14 +26,15 @@ use crate::{
         desks::{ApprovedDesks, DEFAULT_MAX_AGE},
         ladder::Ladder,
         overrides::{Cadence, NextBlockReader},
-        reader::{lagging, DoorRead, DoorsRead, DoorsReader, Hold, Samples},
-        state::{CreditGas, Deadline, EfficientPropState, GasChain},
+        reader::{lagging, DoorRead, DoorsRead, DoorsReader, Hold, Samples, MAX_TOKEN_DECIMALS},
+        state::{fallback_measured_on, CreditGas, Deadline, EfficientPropState, GasChain},
         telemetry::{self, PollOutcome},
+        walk::SideWalk,
         EfficientPropDeployment, ASK_VALID_UNTIL_MS_ATTRIBUTE, BASE_IMPLEMENTATION_CODEHASH,
-        BASE_PRICE_SOURCES, BID_VALID_UNTIL_MS_ATTRIBUTE, BNB_IMPLEMENTATION_CODEHASH,
-        ETHEREUM_IMPLEMENTATION_CODEHASH, ETHEREUM_PRICE_SOURCES, EXPECTED_GAS_ATTRIBUTE,
-        FALLBACK_PROTOCOL_SYSTEM, GAS_LIMIT_ADDITION_ATTRIBUTE, PAMM_ADDRESS_ATTRIBUTE,
-        PROTOCOL_SYSTEM, PROTOCOL_TYPE, QUOTE_LAYOUT_BUILDER, TIP_CAP_WEI_ATTRIBUTE,
+        BID_VALID_UNTIL_MS_ATTRIBUTE, BNB_IMPLEMENTATION_CODEHASH, BUILDER_DESK_CODEHASH,
+        ETHEREUM_IMPLEMENTATION_CODEHASH, EXPECTED_GAS_ATTRIBUTE, FALLBACK_PROTOCOL_SYSTEM,
+        GAS_LIMIT_ADDITION_ATTRIBUTE, PAMM_ADDRESS_ATTRIBUTE, PROTOCOL_SYSTEM, PROTOCOL_TYPE,
+        QUOTE_LAYOUT_BUILDER, STORAGE_DESK_CODEHASH, TIP_CAP_WEI_ATTRIBUTE,
         VALID_FROM_BLOCK_ATTRIBUTE,
     },
     snapshot_feed::{
@@ -122,59 +123,34 @@ pub struct EfficientPropFeedBuilder {
 }
 
 impl EfficientPropFeedBuilder {
-    /// A feed of the front deployed on Ethereum ([`EfficientPropDeployment::ethereum`]), with
-    /// the price sources of its deployment approved ([`ETHEREUM_PRICE_SOURCES`]): `book_config`
-    /// is Ethereum's and `rpc_url` an Ethereum node. What is left to set is where the next
-    /// block's state comes from ([`Self::state_urls`], one URL at least) and whose listings to
-    /// serve ([`Self::with_approved_desks`]): without the first the feed does not build, and
-    /// without the second it serves nothing.
-    ///
-    /// Approving a price source is a judgement of its code ([`Self::approved_price_sources`]):
-    /// these four were read for it at the deployment. A caller that judges otherwise replaces the
-    /// set, or starts from [`Self::new`]. A credit listing, the first pool's wstETH/WETH among
-    /// them, is served only where [`Self::credit_listing`] names its gas, which is its pool's
-    /// settings' and no constant. Every listing but one with a credit mode settles through the
-    /// fallback router unless [`Self::without_fallback_router`] says otherwise.
+    /// A feed of the front on Ethereum ([`EfficientPropDeployment::ethereum`]): `book_config` is
+    /// Ethereum's and `rpc_url` an Ethereum node. What is left to set is where the next block's
+    /// state comes from ([`Self::state_urls`], one URL at least), whose listings to serve
+    /// ([`Self::with_approved_desks`]) and which price sources to approve
+    /// ([`Self::approved_price_sources`], none here until the deploy registers them): without the
+    /// first the feed does not build, and without the second it serves nothing. Every listing but
+    /// one with a credit mode settles through the fallback router unless
+    /// [`Self::without_fallback_router`] says otherwise.
     ///
     /// The preset is Ethereum's alone: it fails to build for any other chain, and pins the code
-    /// hash of Ethereum's implementation ([`Self::with_implementation_code_hashes`]). The front,
-    /// its factory and its implementation sit at the same addresses on Base and BNB Chain, where
-    /// the implementation's code differs and a price source of the same id is another contract,
-    /// or one anyone may still register.
+    /// hash of Ethereum's implementation ([`Self::with_implementation_code_hashes`]). Its addresses
+    /// are placeholders until the deploy, and it does not build until then.
     pub fn ethereum(book_config: BookFeedConfig, rpc_url: String) -> Self {
         Self::new(book_config, rpc_url, EfficientPropDeployment::ethereum())
-            .approved_price_sources(ETHEREUM_PRICE_SOURCES)
             .with_implementation_code_hashes([bytes32(ETHEREUM_IMPLEMENTATION_CODEHASH)])
             .preset_for(Chain::Ethereum)
     }
 
-    /// A feed of the front deployed on Base ([`EfficientPropDeployment::base`]), with the price
-    /// source of its deployment approved ([`BASE_PRICE_SOURCES`]): `book_config` is Base's and
-    /// `rpc_url` a Base node. Base reads no state URL. What is left to set is whose listings to
-    /// serve ([`Self::with_approved_desks`]) and what each one's fills cost
-    /// ([`Self::credit_listing`]): no fill of the deployed build was measured on Base, so a
-    /// listing whose gas is not named is not served there.
-    ///
-    /// The preset is Base's alone, as [`Self::ethereum`] is Ethereum's: it fails to build for any
-    /// other chain, and pins the code hash of Base's implementation.
+    /// The same on Base ([`EfficientPropDeployment::base`]): Base reads no state URL, and a
+    /// listing is served there only where its gas is named ([`Self::credit_listing`]).
     pub fn base(book_config: BookFeedConfig, rpc_url: String) -> Self {
         Self::new(book_config, rpc_url, EfficientPropDeployment::base())
-            .approved_price_sources(BASE_PRICE_SOURCES)
             .with_implementation_code_hashes([bytes32(BASE_IMPLEMENTATION_CODEHASH)])
             .preset_for(Chain::Base)
     }
 
-    /// A feed of the front deployed on BNB Chain ([`EfficientPropDeployment::bnb`]),
-    /// valuing books in USD1 beside the chain's curated stablecoins: `book_config` is BNB Chain's
-    /// and `rpc_url` a BNB Chain node. What is left to set is where the next block's state comes
-    /// from ([`Self::state_urls`], required), whose listings to serve
-    /// ([`Self::with_approved_desks`]), what each one's fills cost ([`Self::credit_listing`], as
-    /// on Base), and which price sources to approve ([`Self::approved_price_sources`]): none is
-    /// approved here: anyone may register a source, and the deployment's one, id 1, the QQQB/USD1
-    /// price contract, is approved only by the caller that has checked it.
-    ///
-    /// The preset is BNB Chain's alone, as [`Self::ethereum`] is Ethereum's: it fails to build
-    /// for any other chain, and pins the code hash of BNB Chain's implementation.
+    /// The same on BNB Chain ([`EfficientPropDeployment::bnb`]), as on Ethereum but for the gas,
+    /// named as on Base, valuing books in USD1 beside the chain's curated stablecoins.
     pub fn bnb(book_config: BookFeedConfig, rpc_url: String) -> Self {
         let mut builder = Self::new(book_config, rpc_url, EfficientPropDeployment::bnb())
             .with_implementation_code_hashes([bytes32(BNB_IMPLEMENTATION_CODEHASH)])
@@ -369,7 +345,10 @@ impl EfficientPropFeedBuilder {
     /// carry [`FALLBACK_PROTOCOL_SYSTEM`] rather than [`PROTOCOL_SYSTEM`], which is what selects
     /// the fallback encoder, and every swap is charged the cheaper of the router's two branches.
     /// On Ethereum only: its figures were measured through Ethereum's router, so a feed on another
-    /// chain given it does not build.
+    /// chain given it does not build. A feed through the router also builds only for a front whose
+    /// implementations its figures were measured on (`FALLBACK_MEASURED_ON`, none yet): any
+    /// other is refused at build, so the Ethereum default needs [`Self::without_fallback_router`]
+    /// until then.
     ///
     /// The books are the direct path's, and tycho-execution adds the router's own work to a
     /// `fallback:` swap. A listing with a credit mode is published direct whatever this says,
@@ -567,6 +546,20 @@ impl EfficientPropFeedBuilder {
                  {chain}"
             )));
         };
+        // A token's probe is ten to the power of its decimals and twelve more, which must fit 256
+        // bits: a token with more is refused here, where the book configuration is read.
+        if let Some(token) = self
+            .book_config
+            .tokens
+            .values()
+            .find(|token| token.decimals > MAX_TOKEN_DECIMALS)
+        {
+            return Err(FeedError::InvalidInput(format!(
+                "Efficient PropAMM token {} ({}) has {} decimals, over the {MAX_TOKEN_DECIMALS} \
+                 whose probe fits 256 bits",
+                token.symbol, token.address, token.decimals
+            )));
+        }
         let next_block = match (gas_chain, self.state_urls.is_empty()) {
             (GasChain::Base, true) => None,
             (GasChain::Base, false) => {
@@ -685,11 +678,21 @@ impl EfficientPropFeedBuilder {
                     .into(),
             ));
         };
-        let cell_codehash = Some(B256::try_from(cell_codehash.as_ref()).map_err(|e| {
+        let cell_codehash = B256::try_from(cell_codehash.as_ref()).map_err(|e| {
             FeedError::InvalidInput(format!(
                 "Efficient PropAMM desk contract code hash {cell_codehash} is not 32 bytes: {e}"
             ))
-        })?);
+        })?;
+        // The front's build, by its desks' code hash, which every poll holds to the front's own
+        // answer: one this integration reads, never another read as it.
+        if ![BUILDER_DESK_CODEHASH, STORAGE_DESK_CODEHASH].contains(&cell_codehash) {
+            return Err(FeedError::InvalidInput(format!(
+                "Efficient PropAMM desk contract code hash {cell_codehash} is not a desk code hash \
+                 this integration reads ({BUILDER_DESK_CODEHASH} or {STORAGE_DESK_CODEHASH}): \
+                 its front is another build"
+            )));
+        }
+        let cell_codehash = Some(cell_codehash);
         if implementations.is_empty() {
             return Err(FeedError::InvalidInput(
                 "Efficient PropAMM has no front implementation on its allow-list".into(),
@@ -699,6 +702,37 @@ impl EfficientPropFeedBuilder {
             .iter()
             .map(|implementation| address(implementation, "front implementation"))
             .collect::<Result<Vec<_>, _>>()?;
+        // A preset's placeholder, before the deploy it names: no front answers there.
+        let (front, factory) = (address(front, "front")?, address(factory, "factory")?);
+        if [front, factory]
+            .iter()
+            .chain(&implementations)
+            .any(|address| *address == Address::ZERO)
+        {
+            return Err(FeedError::InvalidInput(
+                "Efficient PropAMM front, factory or implementation is the zero address: a \
+                 preset of a deployment not made yet"
+                    .into(),
+            ));
+        }
+        // The fallback router's figures were measured on builds of the front listed in
+        // `FALLBACK_MEASURED_ON`: a feed through the router for any other front does not build,
+        // whoever names the deployment, because every swap would be charged a figure whose
+        // relation to its cost is unknown.
+        if through_fallback {
+            if let Some(unmeasured) = implementations
+                .iter()
+                .find(|implementation| !fallback_measured_on(implementation))
+            {
+                return Err(FeedError::InvalidInput(format!(
+                    "Efficient PropAMM fallback charge is unmeasured for this build: the fallback \
+                     router's gas figures were not measured on the front implementation \
+                     {unmeasured}, so a feed through the router does not build; \
+                     `without_fallback_router` sends every listing direct, charged the gas \
+                     `credit_listing` names"
+                )));
+            }
+        }
         // A poll's books are published when its fetch ends, at most a request timeout after it
         // starts; a published snapshot is served until the next one or until it is withdrawn, at
         // most its age limit; and a route priced from it then needs time to land. A book must
@@ -736,8 +770,8 @@ impl EfficientPropFeedBuilder {
         let mut reader = DoorsReader::new(
             rpc_url,
             self.book_config.chain,
-            address(front, "front")?,
-            address(factory, "factory")?,
+            front,
+            factory,
             cell_codehash,
             implementations,
             self.rungs,
@@ -1095,6 +1129,7 @@ impl EfficientPropBookAssembler {
         let mut deadlines = [None, None];
         let mut side = |samples: &Samples,
                         route_from: Option<U256>,
+                        walk: Option<SideWalk>,
                         runs_out_ms: u64,
                         holds: bool,
                         side_until_ms: u64,
@@ -1143,13 +1178,32 @@ impl EfficientPropBookAssembler {
                 );
                 return Ladder::from_samples(&[], None);
             }
-            Ladder::from_samples(samples, route_from)
+            let ladder = Ladder::from_samples(samples, route_from);
+            let Some(walk) = walk.filter(|_| !ladder.is_empty()) else {
+                return ladder;
+            };
+            // Between its samples the side quotes the front's own walk of it, where that walk
+            // paid exactly what the door quoted at every one of them; else its chords.
+            ladder
+                .clone()
+                .with_walk(walk)
+                .unwrap_or_else(|why| {
+                    warn!(
+                        listing = door.listing,
+                        door = %door.door,
+                        side = name,
+                        %why,
+                        "side quoted along its chords: the front's walk of it differs from the door"
+                    );
+                    ladder
+                })
         };
         let credit = door.credit.as_ref();
         let bid = side(
             &door.bid,
             credit.and_then(|credit| credit.bid_route_from),
-            door.bid_runs_out_ms,
+            door.bid_walk,
+            door.runs_out_ms,
             door.bid_holds,
             door.bid_until_ms,
             "bid",
@@ -1157,7 +1211,8 @@ impl EfficientPropBookAssembler {
         let ask = side(
             &door.ask,
             credit.and_then(|credit| credit.ask_route_from),
-            door.ask_runs_out_ms,
+            door.ask_walk,
+            door.runs_out_ms,
             door.ask_holds,
             door.ask_until_ms,
             "ask",
@@ -1185,10 +1240,12 @@ impl EfficientPropBookAssembler {
                 .or(door.named_gas),
         )
         .with_pool_lacking(door.pool_lacks.0, door.pool_lacks.1)
+        .with_pool_code_version(door.pool_code_version)
         // A listing with a credit mode is sent direct: the router's quote of its door would run
         // its route once more, which the gas named for it does not count.
         .with_fallback_router(self.through_fallback && credit.is_none())
-        .with_deadlines(bid_until, ask_until);
+        .with_deadlines(bid_until, ask_until)
+        .with_priced_block(read.priced.clone());
         if !state.has_gas() {
             debug!(
                 listing = door.listing,
@@ -1279,10 +1336,10 @@ mod tests {
             state::PairPlace,
             test_support::{
                 approved_desks, book_config, bytes, cbbtc_address, credit_gas, deployment,
-                desk_cell, door_of, named_gas, spawn_recording_proxy, token, usdc, usdc_address,
-                weth, weth_address, DoorCheck, FakeAging, FakeClock, FakeHold, FakeListing,
-                FakeNode, FakeSide, Overrides, RecordedNode, RecordedPoll, APPROVED_SOURCE,
-                FACTORY, FENCE_PRINT, FENCE_SESSION, FENCE_WORD, FRONT, MAX_TTL_MS, NODE_TIMESTAMP,
+                desk_cell, door_of, named_gas, token, usdc, usdc_address, weth, weth_address,
+                FakeAging, FakeClock, FakeHold, FakeListing, FakeNode, FakeSide, Overrides,
+                APPROVED_SOURCE, FACTORY, FENCE_PRINT, FENCE_SESSION, FENCE_WORD, FRONT,
+                MAX_TTL_MS, NODE_TIMESTAMP,
             },
         },
     };
@@ -1365,6 +1422,41 @@ mod tests {
             matches!(&error, FeedError::InvalidInput(m) if m.contains("Ethereum only")),
             "{error}"
         );
+    }
+
+    /// A token whose probe, ten to its decimals and twelve more, passes 256 bits is refused at
+    /// build, not wrapped in the reader.
+    #[rstest]
+    #[case::at_the_most(65, true)]
+    #[case::one_over(66, false)]
+    fn the_builder_refuses_a_token_whose_probe_does_not_fit(
+        #[case] decimals: u32,
+        #[case] builds: bool,
+    ) {
+        let mut config = book_config();
+        let address = Bytes::from([0x42; 20]);
+        let mut tokens = (*config.tokens).clone();
+        tokens.insert(
+            address.clone(),
+            tycho_common::models::token::Token::new(
+                &address,
+                "BIG",
+                decimals,
+                0,
+                &[Some(10_000)],
+                Chain::Base,
+                100,
+            ),
+        );
+        config.tokens = Arc::new(tokens);
+
+        let built = base_builder(config, "http://node".to_string()).build_path();
+
+        match (builds, built) {
+            (true, Ok(_)) => {}
+            (false, Err(FeedError::InvalidInput(m))) => assert!(m.contains("decimals"), "{m}"),
+            (_, other) => panic!("builds is {builds}, the builder gave {:?}", other.err()),
+        }
     }
 
     /// One book per open door, labelled for the generic pAMM encoder with the door, priced
@@ -1553,287 +1645,6 @@ mod tests {
             .unwrap()
     }
 
-    /// A cbBTC/USDC listing: its base is the pair's higher address, its token 1, and its pool's
-    /// token `base_index`, which `doorView` reports, 0 on a cbBTC pool, 2 on a WETH pool holding
-    /// USDC and cbBTC beside it. And WETH/USDC, its base the lower address, on its own pool and as
-    /// a further listing of a USDC pool, where WETH is the pool's token 1.
-    fn pair_cases() -> [(Address, u8); 4] {
-        [(weth_address(), 0), (weth_address(), 1), (cbbtc_address(), 0), (cbbtc_address(), 2)]
-    }
-
-    /// Listing 1 of base `base` against USDC, the base its pool's token `base_index`.
-    fn listing_of(base: Address, base_index: u8) -> FakeListing {
-        let mut listing = FakeListing::weth_usdc(1);
-        listing.base = base;
-        listing.base_index = base_index;
-        listing
-    }
-
-    /// Each side's levels age from its own depth: here the bid's depth was posted 2 s after the
-    /// word and the ask's with it, so the bid's premium closes 2 s after the ask's, both within the
-    /// book's life. The book holds at every block of its life whichever of the pair's addresses is
-    /// the base and wherever it sits in its pool.
-    #[tokio::test]
-    async fn a_side_is_sampled_at_its_own_premium_edge_whichever_token_is_the_base() {
-        for (base, base_index) in pair_cases() {
-            let mut listing = listing_of(base, base_index);
-            listing.aging = FakeAging {
-                bid_drift: 100,
-                ask_drift: 100,
-                premium: 1_000,
-                window_ms: 3_300,
-                bid_nonce_ms: listing.maker_ms + 2_000,
-                ..FakeAging::default()
-            };
-            let mut node = FakeNode::new(vec![listing.clone()]);
-            node.clock = FakeClock::counted(0);
-            let life = node.life(node.timestamp * 1000, BOOK_LIFE_MS);
-
-            let books = books(node).await;
-
-            assert_holds(&listing, state_for(&books, &listing), &life);
-        }
-    }
-
-    /// A premium holds from the latest of the word's maker time, the side's depth nonce and the
-    /// controls' nonce: here the controls were posted 2 s after the word, so both sides' premium
-    /// closes 2 s later than the word alone would close it, within the book's life.
-    #[tokio::test]
-    async fn a_premium_is_sampled_from_the_controls_post_where_it_is_the_latest() {
-        let mut listing = FakeListing::weth_usdc(1);
-        listing.aging = FakeAging {
-            bid_drift: 100,
-            ask_drift: 100,
-            premium: 1_000,
-            window_ms: 3_300,
-            controls_nonce_ms: listing.maker_ms + 2_000,
-            ..FakeAging::default()
-        };
-        let mut node = FakeNode::new(vec![listing.clone()]);
-        node.clock = FakeClock::counted(0);
-        let life = node.life(node.timestamp * 1000, BOOK_LIFE_MS);
-
-        let books = books(node).await;
-
-        assert_holds(&listing, state_of(&books, 1), &life);
-    }
-
-    /// Without the node's overrides, a side whose levels drift is left out and one whose levels do
-    /// not is served, whichever of the pair's addresses is the base and wherever it sits in its
-    /// pool; so is a side whose depth expires within the book's life, beside one whose does not.
-    #[rstest]
-    #[case::the_bid_drifting(|listing: &mut FakeListing| listing.aging.bid_drift = 100)]
-    #[case::the_bids_depth_expiring(|listing: &mut FakeListing| {
-        listing.bid_depth_expires = NODE_TIMESTAMP + 3;
-    })]
-    #[tokio::test]
-    async fn without_overrides_the_side_that_ages_or_runs_out_is_the_one_left_out(
-        #[case] change: fn(&mut FakeListing),
-    ) {
-        use crate::book::sim::SwapDirection;
-        for (base, base_index) in pair_cases() {
-            let mut listing = listing_of(base, base_index);
-            change(&mut listing);
-            let mut node = FakeNode::new(vec![listing.clone()]);
-            node.clock = FakeClock::counted(600);
-            node.overrides = Overrides::Refused;
-
-            let books = books(node).await;
-
-            let state = state_for(&books, &listing);
-            let case = format!("base {base}, pool token {base_index}");
-            assert!(
-                state
-                    .side(SwapDirection::BaseToQuote)
-                    .is_empty(),
-                "{case}: the bid is served"
-            );
-            assert!(
-                !state
-                    .side(SwapDirection::QuoteToBase)
-                    .is_empty(),
-                "{case}: the ask is out"
-            );
-        }
-    }
-
-    /// A listing's levels may widen or drift with its word's age, and a premium may hold them back
-    /// for a window after a post, so a door quotes less later in a book's life than at the read, or
-    /// more after the window: the book holds at every block of its life, on each clock a front is
-    /// served on. On Base a block comes every 200 ms and the front counts them; where it does not
-    /// count them (in its mode 1, or where the count is a second or more off) it reads BaseTime at
-    /// each block's own milliseconds; on a chain a block a second the count leaves the block's
-    /// second and the front reads BaseTime, part way into each second; with neither, the start of
-    /// each second. A premium may close at any millisecond, early in a second or between two
-    /// blocks.
-    #[rstest]
-    #[case::drifting(FakeAging { bid_drift: 100, ask_drift: 100, ..FakeAging::default() })]
-    #[case::widening(FakeAging { widen: 200, ..FakeAging::default() })]
-    #[case::widening_past_a_grace(FakeAging { widen: 200, grace_ms: 3_000, ..FakeAging::default() })]
-    #[case::drifting_past_a_premium(FakeAging {
-        bid_drift: 10,
-        ask_drift: 10,
-        premium: 100,
-        window_ms: 5_000,
-        ..FakeAging::default()
-    })]
-    #[case::a_premium_closing_early_in_a_second(FakeAging {
-        bid_drift: 100,
-        ask_drift: 100,
-        premium: 1_000,
-        window_ms: 3_300,
-        ..FakeAging::default()
-    })]
-    #[case::a_premium_closing_between_blocks(FakeAging {
-        bid_drift: 100,
-        ask_drift: 100,
-        premium: 1_000,
-        window_ms: 3_150,
-        ..FakeAging::default()
-    })]
-    #[case::widening_past_a_premium_closing_late(FakeAging {
-        widen: 300,
-        premium: 2_000,
-        window_ms: 7_550,
-        ..FakeAging::default()
-    })]
-    #[tokio::test]
-    async fn a_book_holds_for_its_life_on_a_listing_whose_levels_age(
-        #[case] aging: FakeAging,
-        #[values(
-            FakeClock::seal(),
-            FakeClock::base_time(600),
-            FakeClock::base_time(0),
-            FakeClock::counted(600),
-            FakeClock::counted(0),
-            FakeClock::base_time_blocks(1, 0),
-            FakeClock::base_time_blocks(2, 600)
-        )]
-        clock: FakeClock,
-    ) {
-        let mut listing = FakeListing::weth_usdc(1);
-        listing.aging = aging;
-        let mut node = FakeNode::new(vec![listing.clone()]);
-        node.clock = clock;
-        let life = node.life(node.timestamp * 1000, BOOK_LIFE_MS);
-
-        let books = books(node).await;
-
-        assert_holds(&listing, state_of(&books, 1), &life);
-    }
-
-    /// A bid whose largest fill is bound by its output (a maker's bucket, or the pool's room): with
-    /// a premium of 2,000 ppm on, 1 WETH pays 2,984.02 USDC, under the 2,985 USDC bound; once the
-    /// premium's window closes 3 s after the read it pays more, past the bound, and the door
-    /// refuses it until its drift of 400 ppm a second brings it back under, about 1.2 s later. The
-    /// read, the last block before the window closes and the life's last all fill it, so the side
-    /// is also sampled at the first block at or after the window closes, and the size is not
-    /// quoted.
-    fn output_bound_listing() -> FakeListing {
-        let mut listing = FakeListing::weth_usdc(1);
-        listing.aging = FakeAging {
-            bid_drift: 400,
-            ask_drift: 400,
-            premium: 2_000,
-            window_ms: 3_000,
-            ..FakeAging::default()
-        };
-        listing.bid_out_cap = Some(U256::from(2_985_000_000u64));
-        listing
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn a_size_refused_once_a_premium_ends_is_not_quoted(
-        #[values(
-            FakeClock::counted(0),
-            FakeClock::counted(600),
-            FakeClock::base_time_blocks(2, 200),
-            FakeClock::base_time(0),
-            FakeClock::seal()
-        )]
-        clock: FakeClock,
-    ) {
-        let listing = output_bound_listing();
-        let mut node = FakeNode::new(vec![listing.clone()]);
-        node.clock = clock;
-        let life = node.life(node.timestamp * 1000, BOOK_LIFE_MS);
-        let read = NODE_TIMESTAMP * 1000;
-        let top = U256::from(10u64.pow(18));
-        for (at, fills) in [(read, true), (read + 2_999, true), (read + 3_000, false)] {
-            assert_eq!(
-                listing
-                    .quote_at(weth_address(), usdc_address(), top, at)
-                    .is_some(),
-                fills
-            );
-        }
-
-        let books = books(node).await;
-
-        assert_holds(&listing, state_of(&books, 1), &life);
-    }
-
-    /// A premium window may close exactly at the life's last block: the last block before it,
-    /// where the premium last holds the levels back and the drift has run longest under it, is
-    /// sampled. Here, read at the start of a second on Base's clock, the life's last block is
-    /// 7.8 s after the read and the window closes there; at 7.6 s the door takes 2,000 ppm and
-    /// 760 ppm of drift off, more than at the read or at the last block.
-    #[tokio::test]
-    async fn a_premium_closing_at_the_lifes_last_block_is_sampled_before_it() {
-        let mut listing = FakeListing::weth_usdc(1);
-        listing.aging = FakeAging {
-            bid_drift: 100,
-            ask_drift: 100,
-            premium: 2_000,
-            window_ms: 7_800,
-            ..FakeAging::default()
-        };
-        let mut node = FakeNode::new(vec![listing.clone()]);
-        node.clock = FakeClock::counted(0);
-        let life = node.life(node.timestamp * 1000, BOOK_LIFE_MS);
-        let read = NODE_TIMESTAMP * 1000;
-        assert_eq!(life[life.len() - 1], read + 7_800);
-        let top = U256::from(10u64.pow(18));
-        let quote = |at: u64| {
-            listing
-                .quote_at(weth_address(), usdc_address(), top, at)
-                .unwrap()
-        };
-        assert!(quote(read + 7_600) < quote(read) && quote(read + 7_600) < quote(read + 7_800));
-
-        let books = books(node).await;
-
-        assert_holds(&listing, state_of(&books, 1), &life);
-    }
-
-    /// A node that hides later blocks cannot show what a side quotes once its premium's window
-    /// closes within the book's life, where an output-bound size is refused: such a side is left
-    /// out, though its levels do not otherwise age. One whose window closed before the read is
-    /// served.
-    #[rstest]
-    #[case::closing_within_the_life(3_000, false)]
-    #[case::closed_before_the_read(100, true)]
-    #[tokio::test]
-    async fn without_overrides_a_side_whose_premium_ends_within_the_life_is_left_out(
-        #[case] window_ms: u64,
-        #[case] served: bool,
-    ) {
-        let mut listing = output_bound_listing();
-        listing.aging = FakeAging { premium: 2_000, window_ms, ..FakeAging::default() };
-        let mut node = FakeNode::new(vec![listing.clone()]);
-        node.clock = FakeClock::counted(600);
-        node.overrides = Overrides::Refused;
-        let life = node.life(node.timestamp * 1000, BOOK_LIFE_MS);
-
-        let books = books(node).await;
-
-        assert_eq!(books.len(), usize::from(served));
-        if served {
-            assert_holds(&listing, state_of(&books, 1), &life);
-        }
-    }
-
     /// What makes a door quote less where the front's clock reads earlier: nothing, a price print
     /// fed 100 ms before the read's reading (the front refuses a print from its future), or an ask
     /// bucket at its read's room and refilling at 301 USDC a second (less room earlier).
@@ -1969,49 +1780,6 @@ mod tests {
         } else {
             assert!(books.is_empty());
         }
-    }
-
-    /// Without overrides, a side whose levels carry only a premium is served from the block's
-    /// samples: as the front's clock reads later the premium only ends, so the door quotes no less
-    /// at any later block of the book's life than at the read.
-    #[rstest]
-    #[case::on_its_anchor(FakeClock::counted(600))]
-    #[case::from_base_time(FakeClock::base_time_blocks(2, 600))]
-    #[tokio::test]
-    async fn without_overrides_a_side_with_a_premium_alone_is_served(#[case] clock: FakeClock) {
-        let mut listing = FakeListing::weth_usdc(1);
-        listing.aging = FakeAging { premium: 1_000, window_ms: 100, ..FakeAging::default() };
-        let mut node = FakeNode::new(vec![listing.clone()]);
-        node.clock = clock;
-        node.overrides = Overrides::Refused;
-        let life = node.life(node.timestamp * 1000, BOOK_LIFE_MS);
-
-        let books = books(node).await;
-
-        assert_holds(&listing, state_of(&books, 1), &life);
-    }
-
-    /// The front counts its clock from the block number, so a node that moves an override's time
-    /// but not its number shows quotes at another moment than the one asked: its later quotes
-    /// count as unknown, as a node's that ignores the override.
-    #[tokio::test]
-    async fn a_node_that_overrides_the_time_alone_shows_no_later_quotes() {
-        let mut drifting = FakeListing::weth_usdc(1);
-        drifting.aging.bid_drift = 100;
-        let mut node = FakeNode::new(vec![drifting]);
-        node.clock = FakeClock::counted(600);
-        node.overrides = Overrides::TimeOnly;
-
-        let books = books(node).await;
-
-        use crate::book::sim::SwapDirection;
-        let state = state_of(&books, 1);
-        assert!(state
-            .side(SwapDirection::BaseToQuote)
-            .is_empty());
-        assert!(!state
-            .side(SwapDirection::QuoteToBase)
-            .is_empty());
     }
 
     /// A listing whose price reads a print fills only while that print is younger than the
@@ -2185,79 +1953,6 @@ mod tests {
 
         assert!(!points(&outliving)[0].is_empty());
         assert_eq!(points(&cut), points(&outliving));
-    }
-
-    /// A side whose print lapses before its premium's window closes is not sampled at the window's
-    /// edge: the print is refused there, and the side is not served there.
-    #[tokio::test]
-    async fn a_premium_closing_after_the_print_lapses_is_not_sampled() {
-        let mut node = FakeNode::new(Vec::new());
-        node.clock = FakeClock::counted(0);
-        let mut listing = print_listing_on(&mut node, FENCE_PRINT, 3_100, None);
-        let read_ms = node
-            .clock
-            .ms(node.block, node.timestamp);
-        listing.aging = FakeAging {
-            premium: 300,
-            window_ms: 5_000,
-            controls_nonce_ms: read_ms,
-            ..FakeAging::default()
-        };
-        node.listings = vec![listing.clone()];
-        let wall = node.timestamp * 1000;
-        let life = node.life(wall, BOOK_LIFE_MS);
-
-        let books = books(node).await;
-
-        assert_eq!(books.len(), 1);
-        assert_serves_its_print(&listing, state_of(&books, 1), &life, wall, true);
-    }
-
-    /// A side cut at its print keeps the least the door quotes over its own life: its levels drift,
-    /// so the door pays less at the print's last block than at the read.
-    #[rstest]
-    #[tokio::test]
-    async fn a_side_cut_at_its_print_holds_as_its_levels_age(
-        #[values(FakeClock::seal(), FakeClock::counted(0), FakeClock::counted(600))]
-        clock: FakeClock,
-    ) {
-        let mut node = FakeNode::new(Vec::new());
-        node.clock = clock;
-        let mut listing = print_listing_on(&mut node, FENCE_PRINT, 4_100, None);
-        listing.aging = FakeAging { bid_drift: 100, ask_drift: 150, ..FakeAging::default() };
-        node.listings = vec![listing.clone()];
-        let wall = node.timestamp * 1000;
-        let life = node.life(wall, BOOK_LIFE_MS);
-
-        let books = books(node).await;
-
-        assert_eq!(books.len(), 1);
-        assert_serves_its_print(&listing, state_of(&books, 1), &life, wall, true);
-    }
-
-    /// A side cut at its print is sampled at a premium's edge within its own life: the levels
-    /// drift under a premium whose window closes 1.5 s after the read, so the door pays the least
-    /// at the last block before it closes, neither at the read nor at the print's last block.
-    #[tokio::test]
-    async fn a_side_cut_at_its_print_is_sampled_at_a_premium_edge_within_its_life() {
-        let mut node = FakeNode::new(Vec::new());
-        node.clock = FakeClock::counted(0);
-        let mut listing = print_listing_on(&mut node, FENCE_PRINT, 3_100, None);
-        listing.aging = FakeAging {
-            bid_drift: 100,
-            ask_drift: 100,
-            premium: 300,
-            window_ms: 1_500,
-            ..FakeAging::default()
-        };
-        node.listings = vec![listing.clone()];
-        let wall = node.timestamp * 1000;
-        let life = node.life(wall, BOOK_LIFE_MS);
-
-        let books = books(node).await;
-
-        assert_eq!(books.len(), 1);
-        assert_serves_its_print(&listing, state_of(&books, 1), &life, wall, true);
     }
 
     /// A cut side stops quoting on this process's clock where its deadline says: a print lapsing
@@ -3253,31 +2948,6 @@ mod tests {
         assert_holds(&word, state_of(&books, 1), &life);
     }
 
-    /// A side's samples hold only where the node answered every block they were asked at: here a
-    /// listing reading a print, whose premium window closes 3 s after the read, its first block at
-    /// or after that (no second's ask) refused by the node while the life's end and every ask are
-    /// answered, is left out.
-    #[tokio::test]
-    async fn a_print_listing_whose_premium_edge_the_node_refuses_is_left_out() {
-        let mut node = FakeNode::new(Vec::new());
-        node.clock = FakeClock::counted(0);
-        let mut listing = print_listing_on(&mut node, FENCE_PRINT, 60_000, None);
-        listing.aging = FakeAging {
-            bid_drift: 100,
-            ask_drift: 100,
-            premium: 2_000,
-            window_ms: 3_000,
-            ..FakeAging::default()
-        };
-        node.listings = vec![listing];
-        // The read's block reads the start of its second; the window closes 15 blocks later.
-        node.refused_blocks = vec![node.block + 15];
-
-        let books = books(node).await;
-
-        assert!(books.is_empty());
-    }
-
     /// A listing reading a print is probed at the last block of each second of the book's life
     /// after the read's and before its last, in the third request: on Base's clock, read at the
     /// start of a second, seven more `eth_call`s, and eight read 400 ms into it, its life then
@@ -3311,55 +2981,6 @@ mod tests {
         assert_eq!(books.len(), 1);
         assert_eq!(server.request_count(), 3);
         assert_eq!(calls.load(Ordering::SeqCst), eth_calls);
-    }
-
-    /// A node that refuses a block override, or ignores it, cannot show what a door quotes later
-    /// in a book's life. Then a side is served only where its levels cannot age within that life:
-    /// no drift and no widening, or a word that stays within its grace for all of it. A tied
-    /// listing is never served. A listing drifting on its bid alone still quotes its ask.
-    #[rstest]
-    #[case::refused(Overrides::Refused)]
-    #[case::ignored(Overrides::Ignored)]
-    #[tokio::test]
-    async fn without_overrides_only_listings_whose_levels_cannot_age_are_served(
-        #[case] overrides: Overrides,
-    ) {
-        let fresh = FakeListing::weth_usdc(1);
-        let mut drifting = FakeListing::weth_usdc(2);
-        drifting.aging.bid_drift = 100;
-        let mut graced = FakeListing::weth_usdc(3);
-        graced.aging = FakeAging { widen: 200, grace_ms: BOOK_LIFE_MS, ..FakeAging::default() };
-        let mut tied = graced.clone();
-        tied.id = 4;
-        tied.door_listing = 4;
-        tied.tied = true;
-        let mut node = FakeNode::new(vec![fresh.clone(), drifting, graced.clone(), tied]);
-        node.overrides = overrides;
-
-        let life = node.life(node.timestamp * 1000, BOOK_LIFE_MS);
-        let books = books(node).await;
-
-        let mut ids: Vec<_> = books.keys().cloned().collect();
-        ids.sort();
-        let mut expected = vec![id(1).to_string(), id(2).to_string(), id(3).to_string()];
-        expected.sort();
-        assert_eq!(ids, expected);
-        let state = |listing: u32| {
-            books[&id(listing).to_string()]
-                .state
-                .as_any()
-                .downcast_ref::<EfficientPropState>()
-                .unwrap()
-        };
-        assert_holds(&fresh, state(1), &life);
-        assert_holds(&graced, state(3), &life);
-        use crate::book::sim::SwapDirection;
-        assert!(state(2)
-            .side(SwapDirection::BaseToQuote)
-            .is_empty());
-        assert!(!state(2)
-            .side(SwapDirection::QuoteToBase)
-            .is_empty());
     }
 
     /// The landing allowance is the caller's to set: with none, a word standing six seconds past
@@ -3399,26 +3020,6 @@ mod tests {
         assert!(books(FakeNode::new(vec![listing]))
             .await
             .is_empty());
-    }
-
-    /// Each side's depth expires on its own: a bid whose depth runs out within the snapshot's life
-    /// leaves the book quoting the ask alone.
-    #[tokio::test]
-    async fn a_side_whose_depth_runs_out_is_left_out() {
-        let mut listing = FakeListing::weth_usdc(1);
-        listing.bid_depth_expires = NODE_TIMESTAMP + 3;
-
-        let books = books(FakeNode::new(vec![listing])).await;
-
-        assert_eq!(
-            books[&id(1).to_string()]
-                .state
-                .as_any()
-                .downcast_ref::<EfficientPropState>()
-                .unwrap()
-                .directions(),
-            vec![(usdc().address, weth().address)]
-        );
     }
 
     /// The books one poll of `node` publishes on Base with its desks approved and `named` each
@@ -4304,630 +3905,6 @@ mod tests {
         function isActive(address tokenIn, address tokenOut) external view returns (bool active);
     }
 
-    /// Polls a live front and holds every book to the doors it was read from. Each poll fits the
-    /// request timeout. At one read's block:
-    /// - the doors read are exactly those found by walking `doorView` and `doorOf` from listing 1
-    ///   to the first unreserved id, keeping each with code that names the front and the listing,
-    ///   less those with a credit mode the front does not know (`doorView`'s `creditMode` above 3;
-    ///   every listing is named the test's gas, a credit listing's for both paths) or a token
-    ///   outside the book configuration's, and among those reading a print (fence kind PRINT or
-    ///   SESSION): those bound to a source not approved (record word 10), tied listings (settings
-    ///   scopes 8), those whose live source's copy (record word 2) is unread, and SESSION listings
-    ///   with a closed phase (a nonzero `closedAfter`, record word 13's bits 0-15) or an unread
-    ///   session word. A listing on a guarded source is kept;
-    /// - each side runs out no later than its own depth's expiry, by role;
-    /// - a book quotes at every sampled size exactly the least of the door's `quote` at the read's
-    ///   block and under a block override at each later block of the side's life (the book's, or
-    ///   where its print lapses within it, up to its print's last block), stepped by the front's
-    ///   own clock (every 200 ms where it counts blocks or reads BaseTime, with BaseTime's stored
-    ///   sub-second set to each block's own, else every second), and at sizes between two samples
-    ///   never more than the door at any of them (eight inside each stretch and one wei either side
-    ///   of each sample);
-    /// - a side with no samples is a side the door reports inactive, one whose word or depth runs
-    ///   out within the book's life, one whose levels age or whose listing reads a print where the
-    ///   node hid its later quotes, or one whose print lapses too soon for a route to be sent and
-    ///   land;
-    /// - a side the door quoted runs out after the read's block.
-    ///
-    /// Set `EFFICIENT_PROP_RPC` (a Base node), `EFFICIENT_PROP_FRONT` and `EFFICIENT_PROP_FACTORY`;
-    /// `EFFICIENT_PROP_IMPLEMENTATIONS` (comma-separated) sets the allow-list, which is otherwise
-    /// the implementation the front runs now, `EFFICIENT_PROP_PRICE_SOURCES` (comma-separated ids)
-    /// the price sources approved, none otherwise, `EFFICIENT_PROP_HOLD_MS` a book's life in place
-    /// of the default eight seconds, a quarter of it the request timeout, half the snapshot's age
-    /// limit and a quarter the landing allowance, and `EFFICIENT_PROP_BOOKS` the number of books
-    /// the read must publish. A node whose blocks trail the wall clock by more than four seconds
-    /// fails the polls, as it would the feed.
-    ///
-    /// `EFFICIENT_PROP_RECORD` (a file path) records the read, every call it made with its answer
-    /// and the doors' quotes checked, as a fixture a replay can hold wei for wei; the node must
-    /// then be a plain-HTTP one, such as a local fork. No Base recording is committed: Base's
-    /// deployment holds no listing yet.
-    #[tokio::test]
-    #[ignore = "reads Base mainnet; set EFFICIENT_PROP_RPC, EFFICIENT_PROP_FRONT and EFFICIENT_PROP_FACTORY"]
-    async fn live_poll_quotes_every_door() {
-        use std::collections::BTreeSet;
-
-        use alloy::{
-            eips::BlockId,
-            primitives::{aliases::U24, Bytes as AlloyBytes},
-            providers::{Provider, RootProvider},
-            rpc::types::TransactionRequest,
-            sol_types::SolCall,
-        };
-
-        use super::super::{
-            reader::{doorOfCall, doorViewCall, quoteCall, state_override, FRONTCall, LISTINGCall},
-            state::EfficientPropState,
-            test_support::record_word_slot,
-        };
-        use crate::{book::sim::SwapDirection, evm::protocol::u256_num::u256_to_biguint};
-
-        let env = |name: &str| std::env::var(name).ok();
-        let (Some(rpc), Some(front), Some(factory)) =
-            (env("EFFICIENT_PROP_RPC"), env("EFFICIENT_PROP_FRONT"), env("EFFICIENT_PROP_FACTORY"))
-        else {
-            println!(
-                "skipped: EFFICIENT_PROP_RPC, EFFICIENT_PROP_FRONT or EFFICIENT_PROP_FACTORY unset"
-            );
-            return;
-        };
-        let provider: RootProvider = RootProvider::new_http(rpc.parse().unwrap());
-        let front: Bytes = front.parse().unwrap();
-        let front_address = Address::from_slice(&front);
-        let factory: Bytes = factory.parse().unwrap();
-        let factory_address = Address::from_slice(&factory);
-        let implementations = match env("EFFICIENT_PROP_IMPLEMENTATIONS") {
-            Some(list) => list
-                .split(',')
-                .map(|implementation| implementation.trim().parse().unwrap())
-                .collect(),
-            None => {
-                let word = provider
-                    .get_storage_at(
-                        front_address,
-                        U256::from_be_bytes(super::super::reader::IMPLEMENTATION_SLOT.0),
-                    )
-                    .await
-                    .unwrap();
-                let implementation = Address::from_word(word.into());
-                println!("allowing the front's current implementation {implementation}");
-                vec![bytes(implementation)]
-            }
-        };
-        // The desk contracts' code hash the front answers, and every desk of the first 64 ids
-        // approved with every listing of the first 4,096 named the test's gas: this test holds
-        // the books to the doors, whoever's desk and whatever the fills cost.
-        let cell_codehash = provider
-            .call(
-                TransactionRequest::default()
-                    .to(front_address)
-                    .input(
-                        AlloyBytes::from(super::super::reader::CELL_CODEHASHCall {}.abi_encode())
-                            .into(),
-                    ),
-            )
-            .await
-            .unwrap();
-        let cell_codehash = B256::from_slice(&cell_codehash);
-        let desks: Vec<Bytes> = (1..=64)
-            .map(|desk| {
-                bytes(super::super::slots::SLOT_RULE.account(front_address, cell_codehash, desk))
-            })
-            .collect();
-        let deployment = EfficientPropDeployment {
-            front,
-            factory,
-            cell_codehash: Some(Bytes::from(cell_codehash.to_vec())),
-            implementations,
-            quote_layout: None,
-        };
-        let price_sources: Vec<u32> = env("EFFICIENT_PROP_PRICE_SOURCES")
-            .map(|list| {
-                list.split(',')
-                    .filter(|id| !id.trim().is_empty())
-                    .map(|id| id.trim().parse().unwrap())
-                    .collect()
-            })
-            .unwrap_or_default();
-        let config = book_config();
-        let record = env("EFFICIENT_PROP_RECORD");
-        let proxy = match record {
-            Some(_) => Some(spawn_recording_proxy(rpc.clone()).await),
-            None => None,
-        };
-        let feed_rpc = proxy
-            .as_ref()
-            .map_or_else(|| rpc.clone(), |(server, _)| server.url());
-        let mut builder = (1..=4096).fold(
-            EfficientPropFeedBuilder::new(config.clone(), feed_rpc, deployment.clone())
-                .approved_price_sources(price_sources.iter().copied())
-                .with_approved_desks(desks),
-            |builder, listing| builder.credit_listing(listing, named_gas()),
-        );
-        // A shorter life: a quarter for the poll, half served, a quarter to land.
-        if let Some(hold_ms) = env("EFFICIENT_PROP_HOLD_MS") {
-            let quarter = Duration::from_millis(hold_ms.parse::<u64>().unwrap() / 4);
-            builder = builder
-                .feed_config(HttpFeedConfig {
-                    request_timeout: quarter,
-                    max_snapshot_age: Some(quarter * 2),
-                    ..EfficientPropFeedBuilder::default_feed_config()
-                })
-                .landing_allowance(quarter);
-        }
-        let mut source = builder.build_path().unwrap().source;
-        source.clock = Arc::new(unix_now_ms);
-        // Polls at the default cadence: each answers within its request timeout, and the
-        // cadence they keep is reported against the interval.
-        let tuning = EfficientPropFeedBuilder::default_feed_config();
-        let (budget, interval) = (tuning.request_timeout, tuning.poll_interval);
-        let mut slowest = Duration::ZERO;
-        for _ in 0..8 {
-            let started = std::time::Instant::now();
-            source.fetch().await.unwrap();
-            let elapsed = started.elapsed();
-            slowest = slowest.max(elapsed);
-            assert!(elapsed < budget, "a poll took {elapsed:?}, past its {budget:?} timeout");
-            tokio::time::sleep(interval.saturating_sub(elapsed)).await;
-        }
-        println!(
-            "8 polls, the slowest {slowest:?}, against a {interval:?} interval and a {budget:?} \
-             timeout"
-        );
-
-        let scan_to = source
-            .highest_listing
-            .load(Ordering::Relaxed)
-            .saturating_add(LISTING_LOOKAHEAD);
-        if let Some((_, log)) = &proxy {
-            log.lock().unwrap().clear();
-        }
-        let now_ms = unix_now_ms();
-        let read = source
-            .reader
-            .read(
-                scan_to,
-                |token| {
-                    config
-                        .tokens
-                        .get(&bytes(*token))
-                        .map(|token| token.decimals)
-                },
-                Hold {
-                    from_ms: now_ms,
-                    for_ms: source.hold_ms,
-                    max_lag_secs: MAX_READ_LAG_SECS,
-                    min_side_ms: source
-                        .assembler
-                        .landing_ms
-                        .saturating_add(MIN_SIDE_SERVED_MS),
-                },
-            )
-            .await
-            .unwrap();
-        let recorded = proxy.map(|(_, log)| std::mem::take(&mut *log.lock().unwrap()));
-        let mut checks = Vec::new();
-        let books = source
-            .assembler
-            .books(&read, unix_now_ms());
-        let block = BlockId::number(read.block_number);
-        println!(
-            "block {} at {}: {} doors read, {} books",
-            read.block_number,
-            read.timestamp,
-            read.doors.len(),
-            books.len()
-        );
-        if let Some(expected) = env("EFFICIENT_PROP_BOOKS") {
-            assert_eq!(books.len(), expected.parse::<usize>().unwrap(), "books published");
-        }
-        let call = |target: Address, data: Vec<u8>| {
-            let provider = provider.clone();
-            async move {
-                provider
-                    .call(
-                        TransactionRequest::default()
-                            .to(target)
-                            .input(AlloyBytes::from(data).into()),
-                    )
-                    .block(block)
-                    .await
-            }
-        };
-
-        // Every door, walked from listing 1 at the read's block.
-        let mut doors = BTreeSet::new();
-        for id in 1..=MAX_LISTING {
-            let listing = U24::from(id);
-            let view = call(front_address, doorViewCall { listing }.abi_encode())
-                .await
-                .unwrap();
-            let view = doorViewCall::abi_decode_returns(&view).unwrap();
-            if view.pool == Address::ZERO {
-                break;
-            }
-            if view.creditMode > 3 {
-                println!("listing {id}: left out, its credit mode {}", view.creditMode);
-                continue;
-            }
-            let known = |token: &Address| {
-                config
-                    .tokens
-                    .contains_key(&bytes(*token))
-            };
-            if !(known(&view.token0) && known(&view.token1)) {
-                println!(
-                    "listing {id}: left out, its tokens {} and {} not both configured",
-                    view.token0, view.token1
-                );
-                continue;
-            }
-            let door = call(factory_address, doorOfCall { listing }.abi_encode())
-                .await
-                .unwrap();
-            let door = doorOfCall::abi_decode_returns(&door).unwrap();
-            let code = provider
-                .get_code_at(door)
-                .block_id(block)
-                .await
-                .unwrap();
-            if code.is_empty() {
-                continue;
-            }
-            let door_front = call(door, FRONTCall {}.abi_encode())
-                .await
-                .map(|answer| FRONTCall::abi_decode_returns(&answer).unwrap());
-            let door_listing = call(door, LISTINGCall {}.abi_encode())
-                .await
-                .map(|answer| LISTINGCall::abi_decode_returns(&answer).unwrap());
-            if door_front.ok() != Some(front_address) || door_listing.ok() != Some(listing) {
-                continue;
-            }
-            // A listing reading a print (fence kind PRINT or SESSION, settings bits 228-229) is
-            // served only on approved sources, its primary at word 10's bits 0-31 and its backup at
-            // 32-63.
-            let read_word = |index: u64| {
-                let provider = provider.clone();
-                async move {
-                    provider
-                        .get_storage_at(front_address, record_word_slot(id, index))
-                        .block_id(block)
-                        .await
-                        .ok()
-                }
-            };
-            let word = |index: u64| async move { read_word(index).await.unwrap() };
-            let fence = (word(1).await >> 228usize) & U256::from(3u8);
-            let sources = word(10).await;
-            let source = |shift: usize| ((sources >> shift) & U256::from(u32::MAX)).to::<u32>();
-            let (primary, backup) = (source(0), source(32));
-            let prints = fence == U256::from(FENCE_PRINT) || fence == U256::from(FENCE_SESSION);
-            if prints &&
-                !(price_sources.contains(&primary) &&
-                    (backup == 0 || price_sources.contains(&backup)))
-            {
-                println!(
-                    "listing {id}: left out, it reads a print from sources {primary} and {backup}, \
-                     not all approved"
-                );
-                continue;
-            }
-            // Nor is a tied listing (settings bits 228-231 equal to 8) or one whose live source's
-            // copy of its print (record word 2) is unread; one on a guarded source (bit 247) is
-            // kept.
-            let tied = (word(1).await >> 228usize) & U256::from(15u8) == U256::from(8u8);
-            let copy = read_word(2).await;
-            if prints && (tied || copy.is_none()) {
-                println!(
-                    "listing {id}: left out, tied {tied}, its source's copy read {}",
-                    copy.is_some()
-                );
-                continue;
-            }
-            if prints && copy.is_some_and(|copy| copy.bit(247)) {
-                println!("listing {id}: on a guarded source, kept");
-            }
-            // Nor is a SESSION listing with a closed phase (record word 13's `closedAfter`, bits
-            // 0-15) or whose session word is unread.
-            let closed_after = read_word(13)
-                .await
-                .map(|session| session & U256::from(u16::MAX));
-            if fence == U256::from(FENCE_SESSION) && closed_after != Some(U256::ZERO) {
-                println!(
-                    "listing {id}: left out, a SESSION listing closing after {closed_after:?} s"
-                );
-                continue;
-            }
-            doors.insert((id, door));
-        }
-        let read_doors: BTreeSet<_> = read
-            .doors
-            .iter()
-            .map(|door| (door.listing, door.door))
-            .collect();
-        assert_eq!(read_doors, doors, "the doors read are every door of the front");
-
-        // The door's quote at the read's block, and under a block override at each later block of
-        // the book's life, as the front's clock steps, through the last before its end.
-        let life = read.clock.blocks_until(read.until_ms);
-        let blocks = life.len();
-        println!(
-            "the book's life: {blocks} blocks, {} to {} ms on the front's clock",
-            life[0].ms,
-            life[blocks - 1].ms
-        );
-        let door_quotes =
-            |door: Address, token_in: Address, token_out: Address, amount: U256, until_ms: u64| {
-                let provider = provider.clone();
-                let data = quoteCall { tokenIn: token_in, tokenOut: token_out, amountIn: amount }
-                    .abi_encode();
-                let request = TransactionRequest::default()
-                    .to(door)
-                    .input(AlloyBytes::from(data).into());
-                let life: Vec<_> = life
-                    .iter()
-                    .copied()
-                    .filter(|at| at.ms < until_ms)
-                    .collect();
-                let number = read.block_number;
-                async move {
-                    let mut quotes = Vec::new();
-                    for at in life {
-                        let answer = if at.number == number {
-                            provider
-                                .call(request.clone())
-                                .block(block)
-                                .await
-                                .ok()
-                        } else {
-                            let state = state_override(&at);
-                            let at = serde_json::json!({
-                                "number": format!("{:#x}", at.number),
-                                "time": format!("{:#x}", at.time),
-                            });
-                            provider
-                                .client()
-                                .request::<_, AlloyBytes>(
-                                    "eth_call",
-                                    (request.clone(), block, state, at),
-                                )
-                                .await
-                                .ok()
-                        };
-                        quotes.push(
-                            answer.map(|answer| quoteCall::abi_decode_returns(&answer).unwrap()),
-                        );
-                    }
-                    quotes
-                }
-            };
-        for door in &read.doors {
-            // Each side runs out no later than its own depth: `doorView`'s first depth word is the
-            // bid's (the base in) and its third the ask's, whichever token the base is.
-            let view =
-                call(front_address, doorViewCall { listing: U24::from(door.listing) }.abi_encode())
-                    .await
-                    .unwrap();
-            let view = doorViewCall::abi_decode_returns(&view).unwrap();
-            let expires_ms =
-                |depth: U256| ((depth >> 60usize) & U256::from(u32::MAX)).to::<u64>() * 1000;
-            let (bid_expires_ms, ask_expires_ms) =
-                (expires_ms(view.depth[0]), expires_ms(view.depth[2]));
-            println!(
-                "listing {}: bid runs out at {} ms, its depth expires at {bid_expires_ms}; ask at \
-                 {} ms, {ask_expires_ms}",
-                door.listing, door.bid_runs_out_ms, door.ask_runs_out_ms
-            );
-            assert!(door.bid_runs_out_ms <= bid_expires_ms, "listing {}: the bid", door.listing);
-            assert!(door.ask_runs_out_ms <= ask_expires_ms, "listing {}: the ask", door.listing);
-            let (base, quote) = (bytes(door.base), bytes(door.quote));
-            let id = door_component_id(&base, &quote, &bytes(door.door));
-            // The checks below run after the sides' deadlines, which they do not hold.
-            let state = books.get(&id.to_string()).map(|book| {
-                let state = book
-                    .state
-                    .as_any()
-                    .downcast_ref::<EfficientPropState>()
-                    .unwrap();
-                for direction in [SwapDirection::BaseToQuote, SwapDirection::QuoteToBase] {
-                    if let Some(until) = state.side_until(direction) {
-                        println!(
-                            "listing {} {direction:?}: its print lapses within the book's life, \
-                             quoted until {} ms on the wall clock",
-                            door.listing, until.unix_ms
-                        );
-                    }
-                }
-                state.clone().with_deadlines(None, None)
-            });
-            for (direction, token_in, token_out, samples, runs_out_ms, holds, side_until_ms) in [
-                (
-                    SwapDirection::BaseToQuote,
-                    door.base,
-                    door.quote,
-                    &door.bid,
-                    door.bid_runs_out_ms,
-                    door.bid_holds,
-                    door.bid_until_ms,
-                ),
-                (
-                    SwapDirection::QuoteToBase,
-                    door.quote,
-                    door.base,
-                    &door.ask,
-                    door.ask_runs_out_ms,
-                    door.ask_holds,
-                    door.ask_until_ms,
-                ),
-            ] {
-                let points: Vec<(U256, U256)> = state
-                    .as_ref()
-                    .map(|state| state.side(direction).clone().into())
-                    .unwrap_or_default();
-                let label = format!(
-                    "listing {} {token_in}->{token_out} (runs out at {runs_out_ms} ms)",
-                    door.listing
-                );
-                let quoted = samples
-                    .iter()
-                    .any(|(_, output)| output.is_some());
-                if quoted {
-                    assert!(
-                        runs_out_ms > read.timestamp * 1000,
-                        "{label}: the door quoted at a block past the side's run-out"
-                    );
-                }
-                let until_ms = side_until_ms;
-                if points.is_empty() && quoted && until_ms < read.until_ms {
-                    println!(
-                        "{label}: left out, its print lapses at {until_ms} ms, too soon for a \
-                         route to be sent and land"
-                    );
-                    continue;
-                }
-                if points.is_empty() && quoted && runs_out_ms < until_ms {
-                    println!("{label}: left out, it runs out before the side's end at {until_ms}");
-                    continue;
-                }
-                if points.is_empty() && !holds {
-                    println!(
-                        "{label}: left out, the node hid its later quotes where its levels age or \
-                         it reads a print, or its print refuses within the book's life"
-                    );
-                    continue;
-                }
-                if points.is_empty() {
-                    let active = call(
-                        door.door,
-                        isActiveCall { tokenIn: token_in, tokenOut: token_out }.abi_encode(),
-                    )
-                    .await
-                    .unwrap();
-                    assert!(
-                        !isActiveCall::abi_decode_returns(&active).unwrap(),
-                        "{label}: the book quotes nothing on a side the door reports active"
-                    );
-                    println!("{label}: no samples, the door reports the side inactive");
-                    continue;
-                }
-                let state = state.as_ref().unwrap();
-                let (token_in_model, token_out_model) =
-                    (&config.tokens[&bytes(token_in)], &config.tokens[&bytes(token_out)]);
-                for &(amount, output) in &points {
-                    let quotes =
-                        door_quotes(door.door, token_in, token_out, amount, until_ms).await;
-                    checks.push(DoorCheck {
-                        door: door.door,
-                        token_in,
-                        token_out,
-                        amount,
-                        sample: true,
-                        quotes: quotes.clone(),
-                    });
-                    let least = quotes
-                        .iter()
-                        .map(|quote| {
-                            quote.unwrap_or_else(|| {
-                                panic!("{label}: the door refuses {amount} in the book's life")
-                            })
-                        })
-                        .min();
-                    assert_eq!(
-                        least,
-                        Some(output),
-                        "{label}: the book's sample at {amount}, against the door over {blocks} \
-                         blocks: {quotes:?}"
-                    );
-                }
-                let mut between = Vec::new();
-                // A recording keeps the middle of each stretch beside the samples.
-                let mut middles = Vec::new();
-                for pair in points.windows(2) {
-                    let ((a0, _), (a1, _)) = (pair[0], pair[1]);
-                    middles.push(a0 + (a1 - a0) / U256::from(2u8));
-                    between.extend([a0 + U256::from(1u8), a1 - U256::from(1u8)]);
-                    between.extend(
-                        (1u8..8)
-                            .map(|eighth| a0 + (a1 - a0) * U256::from(eighth) / U256::from(8u8)),
-                    );
-                }
-                let mut checked = 0;
-                let mut worst_bps = 0f64;
-                for amount in between {
-                    let book = state
-                        .get_amount_out(u256_to_biguint(amount), token_in_model, token_out_model)
-                        .unwrap()
-                        .amount;
-                    let quotes =
-                        door_quotes(door.door, token_in, token_out, amount, until_ms).await;
-                    if middles.contains(&amount) {
-                        checks.push(DoorCheck {
-                            door: door.door,
-                            token_in,
-                            token_out,
-                            amount,
-                            sample: false,
-                            quotes: quotes.clone(),
-                        });
-                    }
-                    let fill = quotes
-                        .into_iter()
-                        .map(|quote| {
-                            quote.unwrap_or_else(|| {
-                                panic!("{label}: the book quotes {amount}, which the door refuses")
-                            })
-                        })
-                        .min()
-                        .unwrap();
-                    let fill = u256_to_biguint(fill);
-                    assert!(
-                        book <= fill,
-                        "{label}: at {amount} the book quotes {book} over the door's {fill}"
-                    );
-                    let gap = (&fill - &book)
-                        .to_string()
-                        .parse::<f64>()
-                        .unwrap() /
-                        fill.to_string().parse::<f64>().unwrap() *
-                        1e4;
-                    worst_bps = worst_bps.max(gap);
-                    checked += 1;
-                }
-                let (first, last) = (points[0], points[points.len() - 1]);
-                println!(
-                    "{label}: {} samples, {} to {} in for {} to {} out, exact; {checked} sizes \
-                     between, none above the door at any block of the side's life, at most \
-                     {worst_bps:.3} bp under its least",
-                    points.len(),
-                    first.0,
-                    last.0,
-                    first.1,
-                    last.1
-                );
-            }
-        }
-        if let (Some(path), Some(rpc)) = (record, recorded) {
-            let address = |bytes: &Bytes| Address::from_slice(bytes);
-            let poll = RecordedPoll {
-                front: front_address,
-                factory: factory_address,
-                implementations: deployment
-                    .implementations
-                    .iter()
-                    .map(address)
-                    .collect(),
-                price_sources,
-                now_ms,
-                scan_to,
-                books: books.len(),
-                rpc,
-                checks,
-            };
-            std::fs::write(&path, serde_json::to_string_pretty(&poll).unwrap() + "\n").unwrap();
-            println!("recorded the read in {path}");
-        }
-    }
-
     /// The listing doors on Ethereum, whose builders land each maker's update in the block that
     /// fills it: every door is read at the next block under the state map the state URLs answer.
     mod ethereum {
@@ -4939,20 +3916,19 @@ mod tests {
             },
         };
 
-        use tycho_common::{models::token::Token, simulation::errors::SimulationError};
+        use tycho_common::simulation::errors::SimulationError;
 
         use super::*;
         use crate::{
             book::sim::SwapDirection,
             pamm::protocols::efficient_prop::{
-                overrides::{BEACON_GENESIS, MERGE_WINDOW, SLOT_SECS},
+                overrides::{MERGE_WINDOW, SLOT_SECS},
                 state::GasChain,
                 test_support::{
                     approved_desks, credit_gas, desk_cell, ethereum_deployment, left_out_of_a_poll,
-                    named_gas, price_contract, quote_word, read_state_map,
-                    spawn_shared_state_server, spawn_state_server, state_map, state_map_of,
-                    with_account, FakeAging, HashPins, RecordedEthereumPoll, RecordedListing,
-                    RecordedSide, ETHEREUM_BLOCK, ETHEREUM_NEXT_TIME, ETHEREUM_SLOT, FENCE_NONE,
+                    named_gas, price_contract, quote_word, spawn_shared_state_server,
+                    spawn_state_server, state_map, state_map_of, with_account, FakeAging, HashPins,
+                    ETHEREUM_BLOCK, ETHEREUM_NEXT_TIME, ETHEREUM_SLOT, FENCE_NONE, HEAD_HASH,
                     IMPLEMENTATION, QUOTE_BASE, VECTOR_WORDS,
                 },
             },
@@ -5042,6 +4018,32 @@ mod tests {
                 .unwrap()
         }
 
+        /// Each state names the context its quotes were read in, which a consumer simulating a
+        /// swap of it runs it in: the next block at its slot's time, under the state override the
+        /// doors were asked under, which writes the listing's quote slot of its desk contract.
+        #[tokio::test]
+        async fn an_ethereum_state_names_the_block_and_overrides_it_was_priced_in() {
+            let listing = FakeListing::ethereum(1);
+
+            let books = ethereum_books(vec![listing.clone()], vec![next_map(&[(1, false)])]).await;
+
+            let priced = state_for(&books, &listing)
+                .priced_block()
+                .unwrap();
+            assert_eq!((priced.number, priced.timestamp), (ETHEREUM_BLOCK + 1, ETHEREUM_NEXT_TIME));
+            assert_eq!(priced.prev_randao, None);
+            assert!(
+                priced
+                    .state_override
+                    .get(&desk_cell(listing.desk))
+                    .and_then(|account| account.state_diff.as_ref())
+                    .is_some_and(|diff| !diff.is_empty()),
+                "{:?}",
+                priced.state_override
+            );
+            assert_eq!(priced.head_hash, Some(HEAD_HASH));
+        }
+
         /// What the door quotes in block `number` for each sample of `side`, with the maker's
         /// update for that block landed.
         fn door_quotes(
@@ -5066,154 +4068,6 @@ mod tests {
 
         fn samples(state: &EfficientPropState, direction: SwapDirection) -> Vec<(U256, U256)> {
             state.side(direction).points().to_vec()
-        }
-
-        /// A WETH/USDC listing on Ethereum whose sides walk depth posts of six and five rungs,
-        /// each rung's price worse than the one before: the bid's 0.07, 0.12, 0.14, 0.19 and
-        /// 0.19 WETH, then the rest of 1 WETH, from 0 to 400 ppm off its price, the ask's 250,
-        /// 400, 600 and 800 USDC, then the rest of 3,010 USDC, from 0 to 260 ppm. Where `post`,
-        /// the depth words hold each as a post (board units of 1e12 wei and of 1 atom of USDC,
-        /// size units of 1e4 and 1e6 board units), each side's fill memory `filled` hundredths
-        /// of it, tagged with another post's nonce where `other_post`; else they hold no post
-        /// the reader reads. The bid's pool holds `custody` WETH's worth where given.
-        fn on_depth_posts(
-            post: bool,
-            filled: u64,
-            other_post: bool,
-            custody: Option<U256>,
-        ) -> FakeListing {
-            use crate::pamm::protocols::efficient_prop::test_support::FakePost;
-            let counted = if other_post { 0 } else { filled };
-            let side =
-                |side: FakeSide, rungs: &[(u64, u64)], top: u64, exps: (u8, u8), unit: u64| {
-                    FakeSide {
-                        rungs: rungs
-                            .iter()
-                            .map(|&(size, offset)| (U256::from(size), offset))
-                            .collect(),
-                        max_in: U256::from(top - top / 100 * counted),
-                        post: post.then_some(FakePost {
-                            board_exp: exps.0,
-                            size_exp: exps.1,
-                            filled: top / 100 * filled / unit,
-                            other_post,
-                        }),
-                        ..side
-                    }
-                };
-            let mut bid = side(
-                FakeSide::weth_bid(),
-                &[
-                    (70_000_000_000_000_000, 0),
-                    (120_000_000_000_000_000, 40),
-                    (140_000_000_000_000_000, 90),
-                    (190_000_000_000_000_000, 160),
-                    (190_000_000_000_000_000, 250),
-                    (0, 400),
-                ],
-                1_000_000_000_000_000_000,
-                (12, 4),
-                1_000_000_000_000,
-            );
-            bid.custody_most = custody;
-            let ask = side(
-                FakeSide::weth_ask(),
-                &[
-                    (250_000_000, 0),
-                    (400_000_000, 30),
-                    (600_000_000, 80),
-                    (800_000_000, 150),
-                    (0, 260),
-                ],
-                3_010_000_000,
-                (0, 6),
-                1,
-            );
-            FakeListing { bid, ask, ..FakeListing::ethereum(1) }
-        }
-
-        /// The most the book quotes under the door of `listing` on one side, the bid's where
-        /// `bid`, at every size from its least sample to its largest: 2,001 sizes evenly apart
-        /// and each sample and the atoms beside it. It panics where the book quotes over the
-        /// door, or refuses a size the door fills.
-        fn most_under(state: &EfficientPropState, listing: &FakeListing, bid: bool) -> BigUint {
-            use crate::evm::protocol::u256_num::u256_to_biguint;
-            let direction =
-                if bid { SwapDirection::BaseToQuote } else { SwapDirection::QuoteToBase };
-            let (token_in, token_out) = if bid {
-                (&state.base_token, &state.quote_token)
-            } else {
-                (&state.quote_token, &state.base_token)
-            };
-            let (address_in, address_out) =
-                if bid { (listing.base, listing.quote) } else { (listing.quote, listing.base) };
-            let points = samples(state, direction);
-            let (least, most) = (points[0].0, points[points.len() - 1].0);
-            let steps = U256::from(2_000u64);
-            let mut sizes: Vec<U256> = (0..=2_000u64)
-                .map(|step| least + (most - least) * U256::from(step) / steps)
-                .collect();
-            for &(size, _) in &points {
-                sizes.extend([size - U256::from(1u8), size, size + U256::from(1u8)]);
-            }
-            let mut worst = BigUint::ZERO;
-            for size in sizes
-                .into_iter()
-                .filter(|size| (least..=most).contains(size))
-            {
-                let book = state
-                    .get_amount_out(u256_to_biguint(size), token_in, token_out)
-                    .unwrap_or_else(|error| panic!("the book refuses {size}: {error}"))
-                    .amount;
-                let door = u256_to_biguint(
-                    listing
-                        .quote_at(address_in, address_out, size, ETHEREUM_NEXT_TIME * 1000)
-                        .unwrap(),
-                );
-                assert!(book <= door, "at {size} the book quotes {book} over the door's {door}");
-                worst = worst.max(door - book);
-            }
-            worst
-        }
-
-        /// A side on a depth post is asked at every rung boundary its walk crosses below the most
-        /// it fills, so the book quotes within a unit of the door at every size from its least
-        /// sample to the most the pool's own balance fills: on posts walked from their start,
-        /// from inside a rung their fill memory left them in, from a memory tagged with another
-        /// post (which the front counts as none), and on a pool whose custody fills the bid only
-        /// to 0.6 WETH, past which nothing is quoted. Read as no post, the same rungs are sampled
-        /// on the grid alone, and the book quotes tens of thousands of units under the door.
-        #[rstest]
-        #[case::from_the_posts_start(0, false, None)]
-        #[case::from_inside_a_rung(25, false, None)]
-        #[case::from_another_posts_memory(25, true, None)]
-        #[case::on_custody_under_the_post(0, false, Some(600_000_000_000_000_000))]
-        #[tokio::test]
-        async fn a_side_on_a_depth_post_is_quoted_within_a_unit_of_its_door(
-            #[case] filled: u64,
-            #[case] other_post: bool,
-            #[case] custody: Option<u64>,
-        ) {
-            let custody = custody.map(U256::from);
-            let listing = on_depth_posts(true, filled, other_post, custody);
-
-            let books = ethereum_books(vec![listing.clone()], vec![next_map(&[(1, false)])]).await;
-
-            let state = state_for(&books, &listing);
-            let top = samples(state, SwapDirection::BaseToQuote)
-                .last()
-                .unwrap()
-                .0;
-            assert_eq!(top, custody.unwrap_or(listing.bid.max_in));
-            for bid in [true, false] {
-                let worst = most_under(state, &listing, bid);
-                assert!(worst <= BigUint::from(1u8), "bid {bid}: {worst} units under the door");
-            }
-
-            let grid = on_depth_posts(false, filled, other_post, custody);
-            let books = ethereum_books(vec![grid.clone()], vec![next_map(&[(1, false)])]).await;
-            let worst = most_under(state_for(&books, &grid), &grid, true);
-            assert!(worst > BigUint::from(10_000u32), "the grid alone is {worst} units under");
         }
 
         /// A maker's update for the next block makes its listing quotable: the book quotes the
@@ -6196,13 +5050,30 @@ mod tests {
         }
 
         /// The desk contract code hash places each maker's desk contract on every chain, and each
-        /// maker's quote on Ethereum, so it is required and must be 32 bytes. The doors' code hash
-        /// is no setting at all.
+        /// maker's quote on Ethereum, so it is required, must be 32 bytes, and must be one of the
+        /// two this integration reads: a front of another build, the one deployed before among
+        /// them, is refused by name, never read in a layout it is not in. The doors' code hash is
+        /// no setting at all.
         #[rstest]
         #[case::ethereum_without_it(Chain::Ethereum, None, "needs the desk contract code hash")]
         #[case::ethereum_not_32_bytes(Chain::Ethereum, Some(vec![1u8; 20]), "not 32 bytes")]
+        #[case::ethereum_another_build(
+            Chain::Ethereum,
+            Some(
+                alloy::primitives::hex::decode(
+                    "b4f7512e65eee793ac5939d62b8383d8544eb1ca850c276fd706e97a0b7938de"
+                )
+                .unwrap()
+            ),
+            "not a desk code hash this integration reads"
+        )]
         #[case::base_without_it(Chain::Base, None, "needs the desk contract code hash")]
         #[case::base_not_32_bytes(Chain::Base, Some(vec![1u8; 20]), "not 32 bytes")]
+        #[case::base_another_build(
+            Chain::Base,
+            Some(vec![0xcc; 32]),
+            "not a desk code hash this integration reads"
+        )]
         fn the_builder_needs_the_desk_code_hash(
             #[case] chain: Chain,
             #[case] cell_codehash: Option<Vec<u8>>,
@@ -6972,6 +5843,68 @@ mod tests {
             );
         }
 
+        /// The fallback router's gas figures were measured on an earlier build of the front,
+        /// through an executor and a router config has since replaced. A feed through the router
+        /// builds only for a front whose implementations the figures were measured on, so one
+        /// the caller names itself is refused too, and sending every listing direct still builds.
+        #[rstest]
+        #[case::by_default(|builder| builder, false)]
+        #[case::with_the_router(EfficientPropFeedBuilder::with_fallback_router, false)]
+        #[case::without_it(EfficientPropFeedBuilder::without_fallback_router, true)]
+        fn an_ethereum_feed_through_the_router_needs_its_fronts_build_measured(
+            #[case] path: fn(EfficientPropFeedBuilder) -> EfficientPropFeedBuilder,
+            #[case] builds: bool,
+        ) {
+            let deployment = EfficientPropDeployment {
+                implementations: vec![bytes(Address::repeat_byte(0x77))],
+                ..ethereum_deployment()
+            };
+            let builder = EfficientPropFeedBuilder::new(
+                ethereum_config(),
+                "http://node".to_string(),
+                deployment,
+            )
+            .state_urls(["http://state".to_string()]);
+
+            let built = path(builder).build();
+
+            match (builds, built) {
+                (true, Ok(_)) => {}
+                (false, Err(FeedError::InvalidInput(message))) => {
+                    assert!(
+                        message.contains("fallback charge is unmeasured for this build"),
+                        "{message}"
+                    );
+                }
+                (_, other) => panic!("builds is {builds}, the builder gave {:?}", other.err()),
+            }
+        }
+
+        /// One implementation the figures were not measured on is enough: a front the proxy may
+        /// be upgraded to is as much a build as the one it runs.
+        #[test]
+        fn an_ethereum_feed_through_the_router_needs_every_implementation_measured() {
+            let deployment = EfficientPropDeployment {
+                implementations: vec![bytes(IMPLEMENTATION), bytes(Address::repeat_byte(0x77))],
+                ..ethereum_deployment()
+            };
+
+            let error = EfficientPropFeedBuilder::new(
+                ethereum_config(),
+                "http://node".to_string(),
+                deployment,
+            )
+            .state_urls(["http://state".to_string()])
+            .build()
+            .err()
+            .unwrap();
+
+            assert!(
+                matches!(&error, FeedError::InvalidInput(m) if m.contains("is unmeasured")),
+                "{error}"
+            );
+        }
+
         #[test]
         fn the_builder_takes_ethereum_with_a_state_url() {
             let feed = EfficientPropFeedBuilder::new(
@@ -7469,723 +6402,6 @@ mod tests {
                         .unix_ms,
                     ETHEREUM_NEXT_TIME * 1000 + 1 - 1000
                 );
-            }
-        }
-
-        /// A listing in no credit mode whose pair no figure was measured for (here test tokens) is
-        /// left out on Ethereum unless its gas is named, and is then charged that: no other
-        /// pair's figure, which may be over what its own tokens' transfers cost.
-        #[tokio::test]
-        async fn a_listing_of_a_pair_not_measured_is_served_only_with_its_gas_named() {
-            let listings = vec![FakeListing::ethereum(1), FakeListing::ethereum(2)];
-            let map = next_map(&[(1, false), (2, false)]);
-
-            let books = books_naming(listings.clone(), vec![map], &[(2, named_gas())]).await;
-
-            assert_eq!(books.len(), 1);
-            let state = state_for(&books, &listings[1]);
-            let (smallest, _) = state
-                .side(SwapDirection::BaseToQuote)
-                .first()
-                .unwrap();
-            let gas = state
-                .get_amount_out(
-                    BigUint::from_bytes_be(&smallest.to_be_bytes::<32>()),
-                    &weth(),
-                    &usdc(),
-                )
-                .unwrap()
-                .gas;
-            assert_eq!(gas, BigUint::from(95_825u64));
-        }
-
-        /// A recorded poll as `testdata/` holds it: one field a line, and one entry a line of
-        /// its calls, maps, listings and sides.
-        fn recording_text(poll: &RecordedEthereumPoll) -> String {
-            let poll = serde_json::to_value(poll).unwrap();
-            let fields: Vec<String> = poll
-                .as_object()
-                .unwrap()
-                .iter()
-                .map(|(name, value)| {
-                    let entries = value.as_array().filter(|list| {
-                        list.iter()
-                            .any(|entry| entry.is_object() || entry.is_array())
-                    });
-                    let text = match entries {
-                        Some(list) => {
-                            let lines: Vec<String> = list
-                                .iter()
-                                .map(|entry| format!("  {entry}"))
-                                .collect();
-                            format!("[\n{}\n]", lines.join(",\n"))
-                        }
-                        None => value.to_string(),
-                    };
-                    format!("{}:{text}", serde_json::Value::from(name.as_str()))
-                })
-                .collect();
-            format!("{{\n{}\n}}\n", fields.join(",\n"))
-        }
-
-        /// Polls an Ethereum node and its state URLs, such as a fork with the listing doors and a
-        /// stub of the next block's state map, and holds the books to the doors in that block:
-        /// - the map is for the block after the node's latest, and no call of the poll names
-        ///   BaseTime's address, which holds no code there;
-        /// - a listing is served exactly where the map writes its quote contract, both its tokens
-        ///   are configured and the poll leaves it out for no reason of its own: it has no credit
-        ///   mode or `EFFICIENT_PROP_ETH_CREDIT` names it, every source it reads a print from is
-        ///   approved, and it is not tied ([`left_out_of_a_poll`]); a listing whose quote contract
-        ///   the map does not write quotes nothing in that block (its door's `quote` reverts under
-        ///   the map, both ways);
-        /// - each served side quotes at each sample exactly the least of the door's `quote` under
-        ///   the map at each block of its life (the next block, and the one after where its listing
-        ///   and its quote carry), and between samples never more than the door at any of them
-        ///   (eight sizes inside each stretch and one wei either side of each sample);
-        /// - each side quotes until its life's last block's time less the landing allowance.
-        ///
-        /// Set `EFFICIENT_PROP_ETH_RPC` (a plain-HTTP node), `EFFICIENT_PROP_ETH_STATE_URLS`
-        /// (comma-separated), `EFFICIENT_PROP_ETH_FRONT`, `EFFICIENT_PROP_ETH_FACTORY` and
-        /// `EFFICIENT_PROP_ETH_TOKENS` (comma-separated `address:decimals`).
-        /// `EFFICIENT_PROP_ETH_IMPLEMENTATIONS` (comma-separated) sets the allow-list, otherwise
-        /// the implementation the front runs now, `EFFICIENT_PROP_ETH_CELL_CODEHASH` the desk
-        /// contracts' creation code hash (required), `EFFICIENT_PROP_ETH_PRICE_SOURCES`
-        /// (comma-separated ids) the price sources approved, none otherwise,
-        /// `EFFICIENT_PROP_ETH_CREDIT` (comma-separated `listing=custody sell:custody buy:route
-        /// sell:route buy`) the credit listings served with the gas each is charged, none
-        /// otherwise,
-        /// `EFFICIENT_PROP_ETH_TIMEOUT_MS` the request timeout in place of the default,
-        /// `EFFICIENT_PROP_ETH_OUT` a file the books are written to (each side's samples with the
-        /// gas each is charged, and its life), so that a fill sent in the next block can be held
-        /// to them, and
-        /// `EFFICIENT_PROP_ETH_RECORD` a file the poll is recorded in (every call it made of the
-        /// node with its answer, each state URL's map, which must then be plain HTTP, what the
-        /// poll made of each listing, and every sample of every side served with its gas), which
-        /// `a_recorded_ethereum_poll_replays_call_for_call`
-        /// replays from `testdata/`. The wall clock is taken a second after the latest block's
-        /// time, as a poll early in the slot sees it.
-        #[tokio::test]
-        #[ignore = "reads an Ethereum node and its state map; set EFFICIENT_PROP_ETH_RPC, \
-                    EFFICIENT_PROP_ETH_STATE_URLS, EFFICIENT_PROP_ETH_FRONT, \
-                    EFFICIENT_PROP_ETH_FACTORY, EFFICIENT_PROP_ETH_CELL_CODEHASH and \
-                    EFFICIENT_PROP_ETH_TOKENS"]
-        async fn a_fork_poll_quotes_each_door_as_it_fills_in_the_next_block() {
-            use alloy::{
-                eips::BlockId,
-                primitives::{aliases::U24, Bytes as AlloyBytes},
-                providers::{Provider, RootProvider},
-                rpc::types::TransactionRequest,
-                sol_types::SolCall,
-            };
-            use tycho_common::models::token::Token;
-
-            use super::super::super::{
-                overrides::{NextBlockReader, Wanted},
-                reader::{
-                    doorOfCall, doorViewCall, listing_carries, price_contract, quoteCall,
-                    record_word_slot, IMPLEMENTATION_SLOT, PRICE_WORD, SETTINGS_WORD, SOURCES_WORD,
-                },
-                slots::{HeadWords, SLOT_RULE},
-            };
-            use crate::evm::protocol::u256_num::{biguint_to_uint, u256_to_biguint};
-
-            /// BaseTime's address, unpadded and lower-case, as calldata and parameters carry it.
-            const BASE_TIME_HEX: &str = "4200000000000000000000000000000000000030";
-
-            let env = |name: &str| std::env::var(name).ok();
-            let (
-                Some(rpc),
-                Some(state_urls),
-                Some(front),
-                Some(factory),
-                Some(cell_codehash),
-                Some(tokens),
-            ) = (
-                env("EFFICIENT_PROP_ETH_RPC"),
-                env("EFFICIENT_PROP_ETH_STATE_URLS"),
-                env("EFFICIENT_PROP_ETH_FRONT"),
-                env("EFFICIENT_PROP_ETH_FACTORY"),
-                env("EFFICIENT_PROP_ETH_CELL_CODEHASH"),
-                env("EFFICIENT_PROP_ETH_TOKENS"),
-            )
-            else {
-                println!(
-                    "skipped: EFFICIENT_PROP_ETH_RPC, EFFICIENT_PROP_ETH_STATE_URLS, \
-                     EFFICIENT_PROP_ETH_FRONT, EFFICIENT_PROP_ETH_FACTORY, \
-                     EFFICIENT_PROP_ETH_CELL_CODEHASH or EFFICIENT_PROP_ETH_TOKENS unset"
-                );
-                return;
-            };
-            let cell_codehash: B256 = cell_codehash.parse().unwrap();
-            let bytes_of = |hash: B256| Bytes::from(hash.to_vec());
-            let list = |value: &str| -> Vec<String> {
-                value
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|item| !item.is_empty())
-                    .map(ToString::to_string)
-                    .collect()
-            };
-            let state_urls = list(&state_urls);
-            let tokens: HashMap<Bytes, Token> = list(&tokens)
-                .iter()
-                .map(|entry| {
-                    let (address, decimals) = entry.split_once(':').unwrap();
-                    let address = bytes(address.parse::<Address>().unwrap());
-                    let decimals = decimals.parse().unwrap();
-                    let token = Token::new(
-                        &address,
-                        "TKN",
-                        decimals,
-                        0,
-                        &[Some(10_000)],
-                        Chain::Ethereum,
-                        100,
-                    );
-                    (address, token)
-                })
-                .collect();
-            let config = BookFeedConfig {
-                chain: Chain::Ethereum,
-                tokens: Arc::new(tokens),
-                min_tvl_usd: 0.0,
-            };
-            let provider: RootProvider = RootProvider::new_http(rpc.parse().unwrap());
-            let front_address: Address = front.parse().unwrap();
-            let factory_address: Address = factory.parse().unwrap();
-            let call = |target: Address, data: Vec<u8>, block: BlockId| {
-                let provider = provider.clone();
-                async move {
-                    provider
-                        .call(
-                            TransactionRequest::default()
-                                .to(target)
-                                .input(AlloyBytes::from(data).into()),
-                        )
-                        .block(block)
-                        .await
-                }
-            };
-            let latest: serde_json::Value = provider
-                .raw_request("eth_getBlockByNumber".into(), ("latest", false))
-                .await
-                .unwrap();
-            let hex_u64 =
-                |value: &serde_json::Value| u64::from_str_radix(&value.as_str().unwrap()[2..], 16);
-            let head = hex_u64(&latest["number"]).unwrap();
-            let head_time = hex_u64(&latest["timestamp"]).unwrap();
-            let at_head = BlockId::number(head);
-
-            let implementations = match env("EFFICIENT_PROP_ETH_IMPLEMENTATIONS") {
-                Some(value) => list(&value)
-                    .iter()
-                    .map(|implementation| implementation.parse().unwrap())
-                    .collect(),
-                None => {
-                    let word = provider
-                        .get_storage_at(front_address, U256::from_be_bytes(IMPLEMENTATION_SLOT.0))
-                        .block_id(at_head)
-                        .await
-                        .unwrap();
-                    vec![bytes(Address::from_word(word.into()))]
-                }
-            };
-            let recorded_implementations: Vec<Address> = implementations
-                .iter()
-                .map(|implementation: &Bytes| Address::from_slice(implementation))
-                .collect();
-            let price_sources: Vec<u32> = env("EFFICIENT_PROP_ETH_PRICE_SOURCES")
-                .map(|value| {
-                    list(&value)
-                        .iter()
-                        .map(|id| id.parse().unwrap())
-                        .collect()
-                })
-                .unwrap_or_default();
-            let credit: Vec<(u32, CreditGas)> = env("EFFICIENT_PROP_ETH_CREDIT")
-                .map(|value| {
-                    list(&value)
-                        .iter()
-                        .map(|entry| {
-                            let (listing, gas) = entry.split_once('=').unwrap();
-                            (listing.trim().parse().unwrap(), gas.parse().unwrap())
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            let deployment = EfficientPropDeployment {
-                front: bytes(front_address),
-                factory: bytes(factory_address),
-                cell_codehash: Some(bytes_of(cell_codehash)),
-                implementations,
-                quote_layout: Some(QUOTE_LAYOUT_BUILDER.to_string()),
-            };
-
-            // The poll, through a proxy recording every call it sends the node.
-            let (proxy, log) = spawn_recording_proxy(rpc.clone()).await;
-            // Sent direct: the recording holds the gas each sample is charged on that path.
-            let mut builder =
-                EfficientPropFeedBuilder::new(config.clone(), proxy.url(), deployment)
-                    .without_fallback_router()
-                    .approved_price_sources(price_sources.clone())
-                    .with_approved_desks(
-                        list(&env("EFFICIENT_PROP_ETH_APPROVED_DESKS").unwrap_or_default())
-                            .iter()
-                            .map(|desk| bytes(desk.parse().unwrap())),
-                    )
-                    .state_urls(state_urls.clone());
-            for &(listing, gas) in &credit {
-                builder = builder.credit_listing(listing, gas);
-            }
-            // A slower node or state URL, such as a fork fetching from its upstream.
-            if let Some(timeout_ms) = env("EFFICIENT_PROP_ETH_TIMEOUT_MS") {
-                builder = builder.feed_config(HttpFeedConfig {
-                    request_timeout: Duration::from_millis(timeout_ms.parse().unwrap()),
-                    ..EfficientPropFeedBuilder::default_feed_config()
-                });
-            }
-            let mut source = builder.build().unwrap().source;
-            let now_ms = (head_time + 1) * 1000;
-            source.clock = Arc::new(move || now_ms);
-            let snapshot = source.fetch().await.unwrap();
-            let landing_ms = source.assembler.landing_ms;
-
-            // The books' answers first, while every side still quotes on the process's clock.
-            struct SideRead {
-                direction: SwapDirection,
-                token_in: Address,
-                token_out: Address,
-                points: Vec<(U256, U256)>,
-                until_ms: Option<u64>,
-                gas: Option<u64>,
-                /// The gas the book charges each sample, in the samples' order.
-                point_gas: Vec<Option<u64>>,
-                /// Each size checked between and beside the samples, with what the book quotes.
-                between: Vec<(U256, Option<U256>)>,
-            }
-            let mut served = std::collections::BTreeMap::new();
-            for book in snapshot.books.values() {
-                let state = book
-                    .state
-                    .as_any()
-                    .downcast_ref::<EfficientPropState>()
-                    .unwrap();
-                let door = Address::from_slice(&state.door);
-                let mut sides = Vec::new();
-                for direction in [SwapDirection::BaseToQuote, SwapDirection::QuoteToBase] {
-                    let (token_in, token_out) = match direction {
-                        SwapDirection::BaseToQuote => (&state.base_token, &state.quote_token),
-                        SwapDirection::QuoteToBase => (&state.quote_token, &state.base_token),
-                    };
-                    let points = state.side(direction).points().to_vec();
-                    let book_out = |amount: U256| {
-                        state
-                            .get_amount_out(u256_to_biguint(amount), token_in, token_out)
-                            .ok()
-                    };
-                    let point_gas: Vec<Option<u64>> = points
-                        .iter()
-                        .map(|&(amount, _)| {
-                            book_out(amount).map(|result| u64::try_from(&result.gas).unwrap())
-                        })
-                        .collect();
-                    let gas = point_gas.first().copied().flatten();
-                    let mut sizes = Vec::new();
-                    for &(amount, _) in &points {
-                        sizes.extend([
-                            amount.saturating_sub(U256::from(1u8)),
-                            amount + U256::from(1u8),
-                        ]);
-                    }
-                    for pair in points.windows(2) {
-                        let (low, high) = (pair[0].0, pair[1].0);
-                        for k in 1..=8u8 {
-                            sizes.push(low + (high - low) * U256::from(k) / U256::from(9u8));
-                        }
-                    }
-                    let between = sizes
-                        .into_iter()
-                        .filter(|amount| !amount.is_zero())
-                        .map(|amount| {
-                            (
-                                amount,
-                                book_out(amount)
-                                    .map(|result| biguint_to_uint(&result.amount).unwrap()),
-                            )
-                        })
-                        .collect();
-                    sides.push(SideRead {
-                        direction,
-                        token_in: Address::from_slice(&token_in.address),
-                        token_out: Address::from_slice(&token_out.address),
-                        points,
-                        until_ms: state
-                            .side_until(direction)
-                            .map(|until| until.unix_ms),
-                        gas,
-                        point_gas,
-                        between,
-                    });
-                }
-                served.insert(door, (state.reads, state.pair, sides));
-            }
-
-            // BaseTime is never asked: it has no code on Ethereum.
-            let asked = serde_json::to_string(
-                &log.lock()
-                    .unwrap()
-                    .iter()
-                    .map(|exchange| (exchange.method.clone(), exchange.params.clone()))
-                    .collect::<Vec<_>>(),
-            )
-            .unwrap()
-            .to_lowercase();
-            assert!(!asked.contains(BASE_TIME_HEX), "the poll asked BaseTime's address");
-            let base_time_code: AlloyBytes = provider
-                .raw_request(
-                    "eth_getCode".into(),
-                    (format!("0x{BASE_TIME_HEX}"), format!("{head:#x}")),
-                )
-                .await
-                .unwrap();
-            assert!(base_time_code.is_empty(), "BaseTime's address holds code on this chain");
-
-            // The map, read again: the stub answers the same for the same chain.
-            let urls = state_urls
-                .iter()
-                .map(|url| url.parse().unwrap())
-                .collect();
-            let next = NextBlockReader::new(urls, Duration::from_secs(60))
-                .unwrap()
-                .read()
-                .await
-                .unwrap()
-                .for_block_after(head, head_time)
-                .expect("no map is for the block after the latest");
-            let door_quote = |door: Address,
-                              state: &serde_json::Value,
-                              token_in: Address,
-                              token_out: Address,
-                              amount: U256,
-                              after: u64| {
-                let provider = provider.clone();
-                let state = state.clone();
-                let (number, time) = (next.number + after, next.time + after * SLOT_SECS);
-                async move {
-                    let request = TransactionRequest::default()
-                        .to(door)
-                        .input(
-                            AlloyBytes::from(
-                                quoteCall {
-                                    tokenIn: token_in,
-                                    tokenOut: token_out,
-                                    amountIn: amount,
-                                }
-                                .abi_encode(),
-                            )
-                            .into(),
-                        );
-                    let block = serde_json::json!({
-                        "number": format!("{number:#x}"),
-                        "time": format!("{time:#x}"),
-                    });
-                    let answer: AlloyBytes = provider
-                        .raw_request("eth_call".into(), (request, at_head, state, block))
-                        .await
-                        .ok()?;
-                    quoteCall::abi_decode_returns(&answer).ok()
-                }
-            };
-
-            // Every listing, walked from 1 to the highest the poll found reserved.
-            let next_deadline = next.time * 1000 + 1 - landing_ms;
-            let mut written = Vec::new();
-            let mut recorded = Vec::new();
-            let mut recorded_sides = Vec::new();
-            let mut takeable = false;
-            for id in 1..=source
-                .highest_listing
-                .load(Ordering::Relaxed)
-            {
-                let listing = U24::from(id);
-                let view = call(front_address, doorViewCall { listing }.abi_encode(), at_head)
-                    .await
-                    .unwrap();
-                let view = doorViewCall::abi_decode_returns(&view).unwrap();
-                if view.pool == Address::ZERO {
-                    continue;
-                }
-                let door = call(factory_address, doorOfCall { listing }.abi_encode(), at_head)
-                    .await
-                    .unwrap();
-                let door = doorOfCall::abi_decode_returns(&door).unwrap();
-                let place = SLOT_RULE.place_call(front_address, view.desk);
-                let place = call(place.target, place.callData.to_vec(), at_head)
-                    .await
-                    .unwrap();
-                let cell = SLOT_RULE.account(front_address, cell_codehash, view.desk);
-                let head_word = provider
-                    .get_storage_at(cell, SLOT_RULE.head_slot())
-                    .block_id(at_head)
-                    .await
-                    .unwrap();
-                let (quote_slot, firm_slot) = SLOT_RULE.pair_slots(view.wordIndex);
-                let pair_word = |slot: U256| {
-                    let provider = provider.clone();
-                    async move {
-                        B256::from(
-                            provider
-                                .get_storage_at(cell, slot)
-                                .block_id(at_head)
-                                .await
-                                .unwrap(),
-                        )
-                    }
-                };
-                let head = HeadWords {
-                    desk: head_word,
-                    quote: pair_word(quote_slot).await,
-                    firm: pair_word(firm_slot).await,
-                };
-                let quote = SLOT_RULE
-                    .slots(&place, cell, view.wordIndex, head)
-                    .unwrap();
-                let known = |token: &Address| {
-                    config
-                        .tokens
-                        .contains_key(&bytes(*token))
-                };
-                // What the poll takes for it: its quote's slots by the slot rule, and where its
-                // fill reads a print, the price contract of its live source and those it is bound
-                // to.
-                let word = |word: u8| {
-                    let provider = provider.clone();
-                    async move {
-                        provider
-                            .get_storage_at(front_address, record_word_slot(id, word))
-                            .block_id(at_head)
-                            .await
-                            .unwrap()
-                    }
-                };
-                let settings = word(SETTINGS_WORD).await;
-                let prints = matches!(
-                    (settings >> 228usize) & U256::from(3u8),
-                    fence if fence == U256::ZERO || fence == U256::from(3u8)
-                );
-                let contract = |id: U256| {
-                    let id: u32 = (id & U256::from(u32::MAX)).to();
-                    (id != 0).then(|| price_contract(front_address, id))
-                };
-                let mut needs = Vec::new();
-                if prints {
-                    needs.extend(contract(word(PRICE_WORD).await));
-                }
-                let taken =
-                    next.take(&[Wanted { quote, carries: listing_carries(settings), needs }]);
-                let written_cell = taken.listings[0].is_ok();
-                // What the poll leaves out whatever the map writes: a listing with a credit mode,
-                // on a source not approved, or tied.
-                let named = credit
-                    .iter()
-                    .any(|&(listing, _)| listing == id);
-                let left_out = left_out_of_a_poll(
-                    if named { 0 } else { view.creditMode },
-                    settings,
-                    word(SOURCES_WORD).await,
-                    &price_sources,
-                );
-                let expected = written_cell &&
-                    known(&view.token0) &&
-                    known(&view.token1) &&
-                    left_out.is_none();
-                takeable |= expected;
-                recorded.push(RecordedListing {
-                    listing: id,
-                    door,
-                    desk: view.desk,
-                    credit_mode: view.creditMode,
-                    quote_contract: cell,
-                    written: written_cell,
-                    left_out: left_out.map(str::to_string),
-                    served: served.contains_key(&door),
-                });
-                let state = &taken.state;
-                println!(
-                    "listing {id}: door {door}, quote contract {cell}, {} in the map, {}",
-                    if written_cell { "taken" } else { "not taken" },
-                    if served.contains_key(&door) { "served" } else { "not served" }
-                );
-                let Some((reads, pair, sides)) = served.get(&door) else {
-                    assert!(
-                        !expected,
-                        "listing {id}'s accounts are in one answer, its tokens configured, the \
-                         poll leaves it out for no reason of its own, and it is not served"
-                    );
-                    if !written_cell {
-                        // Nothing to fill in the next block: the door quotes nothing there.
-                        let unit = |token: &Address| {
-                            let decimals = config
-                                .tokens
-                                .get(&bytes(*token))
-                                .map_or(18, |token| token.decimals);
-                            U256::from(100u8) * U256::from(10u8).pow(U256::from(decimals))
-                        };
-                        for (token_in, token_out) in
-                            [(view.token0, view.token1), (view.token1, view.token0)]
-                        {
-                            assert_eq!(
-                                door_quote(door, state, token_in, token_out, unit(&token_in), 0)
-                                    .await,
-                                None,
-                                "listing {id} quotes in the next block without its maker's update"
-                            );
-                        }
-                    }
-                    continue;
-                };
-                assert!(
-                    written_cell,
-                    "listing {id} is served without its accounts in one answer of the map"
-                );
-                assert!(
-                    left_out.is_none(),
-                    "listing {id} is served though {}",
-                    left_out.unwrap_or_default()
-                );
-                let mut out_sides = Vec::new();
-                for side in sides {
-                    let until_ms = side
-                        .until_ms
-                        .expect("a side on Ethereum quotes until a set time");
-                    let blocks = if until_ms == next_deadline {
-                        vec![0]
-                    } else {
-                        assert_eq!(
-                            until_ms,
-                            next_deadline + SLOT_SECS * 1000,
-                            "listing {id}'s side lives past the next block and the one after"
-                        );
-                        vec![0, 1]
-                    };
-                    let door_least = |amount: U256| {
-                        let blocks = blocks.clone();
-                        let (token_in, token_out) = (side.token_in, side.token_out);
-                        async move {
-                            let mut least: Option<U256> = None;
-                            for after in blocks {
-                                let quoted =
-                                    door_quote(door, state, token_in, token_out, amount, after)
-                                        .await?;
-                                least = Some(least.map_or(quoted, |least| least.min(quoted)));
-                            }
-                            least
-                        }
-                    };
-                    for &(amount, quoted) in &side.points {
-                        assert_eq!(
-                            door_least(amount).await,
-                            Some(quoted),
-                            "listing {id}, {:?}, the sample at {amount}",
-                            side.direction
-                        );
-                    }
-                    for &(amount, quoted) in &side.between {
-                        if let Some(quoted) = quoted {
-                            let door = door_least(amount).await;
-                            assert!(
-                                door.is_some_and(|door| quoted <= door),
-                                "listing {id}, {:?}: at {amount} the book quotes {quoted}, the \
-                                 door {door:?}",
-                                side.direction
-                            );
-                        }
-                    }
-                    out_sides.push(serde_json::json!({
-                        "direction": format!("{:?}", side.direction),
-                        "tokenIn": side.token_in.to_string(),
-                        "tokenOut": side.token_out.to_string(),
-                        "untilMs": until_ms,
-                        "blocks": blocks.iter().map(|after| next.number + after).collect::<Vec<_>>(),
-                        "gas": side.gas,
-                        "points": side
-                            .points
-                            .iter()
-                            .zip(&side.point_gas)
-                            .map(|((amount, out), gas)| {
-                                serde_json::json!([amount.to_string(), out.to_string(), gas])
-                            })
-                            .collect::<Vec<_>>(),
-                    }));
-                    recorded_sides.push(RecordedSide {
-                        door,
-                        sell_base: side.direction == SwapDirection::BaseToQuote,
-                        points: side
-                            .points
-                            .iter()
-                            .zip(&side.point_gas)
-                            .map(|(&(amount, out), gas)| (amount, out, gas.unwrap_or_default()))
-                            .collect(),
-                    });
-                }
-                written.push(serde_json::json!({
-                    "listing": id,
-                    "door": door.to_string(),
-                    "quoteContract": cell.to_string(),
-                    "reads": format!("{reads:?}"),
-                    "pair": format!("{pair:?}"),
-                    "sides": out_sides,
-                }));
-            }
-            assert!(!written.is_empty() || !takeable, "no listing served");
-            println!(
-                "head {head} at {head_time}: map for block {} at {}, {} books",
-                next.number,
-                next.time,
-                written.len()
-            );
-            if let Some(path) = env("EFFICIENT_PROP_ETH_OUT") {
-                let out = serde_json::json!({
-                    "head": head,
-                    "headTime": head_time,
-                    "nextBlock": next.number,
-                    "nextTime": next.time,
-                    "nowMs": now_ms,
-                    "landingMs": landing_ms,
-                    "calls": log.lock().unwrap().len(),
-                    "books": written,
-                });
-                std::fs::write(&path, serde_json::to_string_pretty(&out).unwrap() + "\n").unwrap();
-            }
-            if let Some(path) = env("EFFICIENT_PROP_ETH_RECORD") {
-                let mut tokens: Vec<(Address, u32)> = config
-                    .tokens
-                    .values()
-                    .map(|token| (Address::from_slice(&token.address), token.decimals))
-                    .collect();
-                tokens.sort();
-                let poll = RecordedEthereumPoll {
-                    front: front_address,
-                    factory: factory_address,
-                    cell_codehash,
-                    implementations: recorded_implementations,
-                    price_sources,
-                    tokens,
-                    now_ms,
-                    head,
-                    head_time,
-                    rpc: log.lock().unwrap().clone(),
-                    maps: state_urls
-                        .iter()
-                        .map(|url| read_state_map(url))
-                        .collect(),
-                    listings: recorded,
-                    books: snapshot.books.len(),
-                    credit: credit.clone(),
-                    sides: recorded_sides,
-                };
-                std::fs::write(&path, recording_text(&poll)).unwrap();
-                println!("recorded the poll in {path}");
             }
         }
 
@@ -9139,496 +7355,12 @@ mod tests {
             assert_eq!(ages, [6.0, 6.0, 0.0]);
         }
 
-        /// SplitMix64: the seeded chance of
-        /// `no_run_of_changes_publishes_other_books_than_a_source_that_asks_every_door`.
-        struct Seeded(u64);
-
-        impl Seeded {
-            fn next(&mut self) -> u64 {
-                self.0 = self
-                    .0
-                    .wrapping_add(0x9e37_79b9_7f4a_7c15);
-                let mut z = self.0;
-                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-                z ^ (z >> 31)
-            }
-
-            fn below(&mut self, bound: usize) -> usize {
-                usize::try_from(self.next() % u64::try_from(bound).unwrap()).unwrap()
-            }
-        }
-
-        /// What the run's makers have sent for the next block, per desk: how many updates, each
-        /// writing other bytes, or `None` where the maker sent none.
-        struct Sent {
-            words: BTreeMap<u32, Option<u64>>,
-            prints: u64,
-        }
-
-        impl Sent {
-            /// The state answer for the block after `block`: each update's quote word stamped for
-            /// it under its desk's epoch at the head, its count in bits no reader reads, and the
-            /// print listing's price contract with it.
-            fn map(&self, node: &FakeNode) -> serde_json::Value {
-                let next = node.block + 1;
-                let slot = (node.timestamp + SLOT_SECS - BEACON_GENESIS) / SLOT_SECS;
-                let entries: Vec<_> = self
-                    .words
-                    .iter()
-                    .filter_map(|(&desk, &count)| {
-                        let epoch = node
-                            .desk_heads
-                            .get(&desk)
-                            .map_or(0, |head| head.0);
-                        let word = U256::from_be_bytes(quote_word(next, epoch, false, false).0);
-                        let word = B256::from(word | (U256::from(count?) << 64usize));
-                        Some((format!("desk-{desk}"), desk, 0u8, word))
-                    })
-                    .collect();
-                let map = state_map_of(next, slot, &entries);
-                if self.words[&2].is_none() {
-                    return map;
-                }
-                written(
-                    map,
-                    "desk-2",
-                    price_contract(APPROVED_SOURCE),
-                    U256::ZERO,
-                    B256::from(U256::from(self.prints)),
-                )
-            }
-        }
-
-        /// Whatever happens between its polls, in whatever order, a source that keeps its doors'
-        /// reads publishes what a source that never sampled publishes at that moment. Each step
-        /// of a seeded run does nothing, or one thing a chain or its makers do: a maker's update
-        /// (other bytes in the state answer, and another price at its door), a price update, a
-        /// maker sending none, a new block, a block replaced at the same height, a desk stopped
-        /// or revived. Every change of a door's answer comes as on chain, with other bytes in the
-        /// state answer or under another head hash; some steps ask no door and some ask them all.
-        /// The fake's doors read the block they are asked at: under another head hash each quotes
-        /// other amounts, whatever else that block holds, so a block replaced by one that
-        /// differs in nothing a poll reads but its hash publishes other books too.
-        #[rstest]
-        #[case::seed_1(1)]
-        #[case::seed_2(2)]
-        #[case::seed_3(3)]
-        #[case::seed_4(4)]
-        #[tokio::test]
-        async fn no_run_of_changes_publishes_other_books_than_a_source_that_asks_every_door(
-            #[case] seed: u64,
-        ) {
-            let (listings, _) = reuse_fixture();
-            let node = FakeNode::ethereum(listings);
-            let mut sent = Sent {
-                words: BTreeMap::from([(1, Some(0)), (2, Some(0)), (3, None), (4, Some(0))]),
-                prints: 0,
-            };
-            let polled = Polled::new(node.clone(), sent.map(&node)).await;
-            let mut chance = Seeded(seed);
-            let mut hashes = 0u8;
-            let mut sampled = 0;
-            let mut served_under_another_head = 0;
-
-            for step in 0..40 {
-                let mut node = polled.node.lock().unwrap().clone();
-                let mut new_head = false;
-                let did = match chance.below(12) {
-                    0..=4 => "nothing",
-                    5 | 6 => {
-                        // A maker's update: other bytes, and another price at its door.
-                        let at = chance.below(4);
-                        let desk = 1 + u32::try_from(at).unwrap();
-                        let count = sent.words[&desk].map_or(0, |count| count + 1);
-                        sent.words.insert(desk, Some(count));
-                        let listing = &mut node.listings[at];
-                        listing.bid_out_cap = match listing.bid_out_cap {
-                            None => Some(U256::from(100_000_000u64)),
-                            Some(_) => None,
-                        };
-                        "a maker's update"
-                    }
-                    7 => {
-                        sent.prints += 1;
-                        let listing = &mut node.listings[1];
-                        listing.ask_out_cap = match listing.ask_out_cap {
-                            None => Some(U256::from(10u64).pow(U256::from(16u8))),
-                            Some(_) => None,
-                        };
-                        "a price update"
-                    }
-                    8 => {
-                        let desk = 1 + u32::try_from(chance.below(4)).unwrap();
-                        sent.words.insert(desk, None);
-                        "a maker sending no update"
-                    }
-                    9 => {
-                        node.block += 1;
-                        node.timestamp += SLOT_SECS;
-                        polled
-                            .now_ms
-                            .fetch_add(SLOT_SECS * 1000, Ordering::SeqCst);
-                        for listing in &mut node.listings {
-                            listing.maker_ms += SLOT_SECS * 1000;
-                        }
-                        new_head = true;
-                        "a new block"
-                    }
-                    10 => {
-                        // Another block at the same height: on one in two its pool holds, or
-                        // lacks, the base, and on the other nothing a poll reads differs but
-                        // its hash.
-                        if chance.below(2) == 0 {
-                            let listing = &mut node.listings[chance.below(4)];
-                            listing.pool_lacks.0 = !listing.pool_lacks.0;
-                        }
-                        new_head = true;
-                        "a block replaced"
-                    }
-                    _ => {
-                        let desk = 1 + u32::try_from(chance.below(4)).unwrap();
-                        let (epoch, stopped) = node
-                            .desk_heads
-                            .get(&desk)
-                            .copied()
-                            .unwrap_or((0, false));
-                        node.desk_heads
-                            .insert(desk, (epoch + 1, !stopped));
-                        new_head = true;
-                        "a desk stopped or revived"
-                    }
-                };
-                if new_head {
-                    hashes += 1;
-                    node.head_hash = Some(B256::repeat_byte(hashes));
-                }
-                *polled.map.lock().unwrap() = sent.map(&node);
-                *polled.node.lock().unwrap() = node;
-                let reuses = polled.reuses();
-
-                let kept = published(&polled.source).await;
-
-                sampled += usize::from(polled.reuses() == reuses);
-                served_under_another_head += usize::from(new_head && !kept.is_empty());
-                let fresh = published(&polled.fresh()).await;
-                assert_eq!(kept, fresh, "seed {seed}, step {step}, after {did}");
-            }
-            assert!(polled.reuses() > 0, "seed {seed}: no poll asked no door");
-            assert!(sampled > 1, "seed {seed}: no poll after the first asked its doors");
-            assert!(served_under_another_head > 0, "seed {seed}: no book under another head");
-            assert_eq!(polled.door_quotes_by_number(), 0, "seed {seed}: a door asked by number");
-        }
-
-        /// The door quotes a poll of each recorded Ethereum read asks, on a node naming its
-        /// blocks by hash: the first poll asks every door as before, and a second one finding the
-        /// same asks none and publishes the same books. The recordings hold no header, so the
-        /// hash is the test's own, and the node answers a request naming its block by that hash
-        /// as the recorded request naming it by its number; on a node naming no block (the
-        /// recordings as they are) both polls ask every door, as every poll did before.
-        #[rstest]
-        #[case::no_update(include_str!("testdata/ethereum_fork_26482068.json"), 0)]
-        #[case::served(include_str!("testdata/ethereum_fork_26479480_served.json"), 43)]
-        #[case::served_with_the_credit_listing(
-            include_str!("testdata/ethereum_fork_26479480_credit.json"),
-            135
-        )]
-        #[tokio::test]
-        async fn a_second_poll_of_a_recorded_read_asks_no_door(
-            #[case] recording: &str,
-            #[case] quotes_a_poll: usize,
-            #[values(true, false)] names_blocks: bool,
-        ) {
-            let poll: RecordedEthereumPoll = serde_json::from_str(recording).unwrap();
-            let node = RecordedNode::new(&poll.rpc);
-            let node =
-                if names_blocks { node.naming_blocks(B256::repeat_byte(0xb1)) } else { node };
-            let (unrecorded, door_quotes, by_hash) =
-                (node.unrecorded(), node.door_quotes(), node.by_hash());
-            let node = node.spawn().await;
-            let mut servers = Vec::new();
-            for map in &poll.maps {
-                servers.push(spawn_state_server(map.clone()).await);
-            }
-            let source = recorded_source(&poll, &node.url(), &servers);
-
-            let first = published(&source).await;
-            let asked = door_quotes.load(Ordering::SeqCst);
-            // Where the node names its blocks, the doors' requests named theirs by its hash,
-            // which the node answers as the recorded requests of that number.
-            assert_eq!(by_hash.load(Ordering::SeqCst) > 0, names_blocks);
-            // The recording holds one scan of the listings, the first poll's from no listing
-            // known: the second poll scans as that one did.
-            source
-                .highest_listing
-                .store(0, Ordering::Relaxed);
-            let second = published(&source).await;
-
-            assert_eq!(asked, quotes_a_poll);
-            let asked_again = door_quotes.load(Ordering::SeqCst) - asked;
-            assert_eq!(asked_again, if names_blocks { 0 } else { quotes_a_poll });
-            assert_eq!(unrecorded.load(Ordering::SeqCst), 0, "calls the recording does not answer");
-            assert_eq!(first.len(), poll.books);
-            assert_eq!(second, first);
-        }
-
-        /// The Ethereum preset is the deployment the recorded polls were made against, value for
-        /// value, and the price sources it approves are theirs: nothing in it is written down
-        /// anywhere but there.
-        #[rstest]
-        #[case::no_update(include_str!("testdata/ethereum_fork_26482068.json"))]
-        #[case::served(include_str!("testdata/ethereum_fork_26479480_served.json"))]
-        #[case::served_with_the_credit_listing(include_str!(
-            "testdata/ethereum_fork_26479480_credit.json"
-        ))]
-        fn the_ethereum_preset_is_the_recorded_deployment(#[case] recording: &str) {
-            let poll: RecordedEthereumPoll = serde_json::from_str(recording).unwrap();
-
-            assert_eq!(EfficientPropDeployment::ethereum(), poll.deployment());
-            assert_eq!(poll.price_sources, ETHEREUM_PRICE_SOURCES);
-        }
-
-        /// A feed built from the preset needs a node, one state URL and its approved desks, and
-        /// no more: it replays the recorded poll that serves four listings, every call answered
-        /// from the recording, and publishes its four books. The recording holds no read of the
-        /// implementation's code, which the preset pins: the node answers a stand-in, whose hash
-        /// replaces the preset's.
-        #[tokio::test]
-        async fn a_feed_from_the_ethereum_preset_needs_a_node_a_state_url_and_its_desks() {
-            use alloy::primitives::keccak256;
-
-            use crate::pamm::protocols::efficient_prop::test_support::IMPLEMENTATION_CODE;
-
-            let poll: RecordedEthereumPoll =
-                serde_json::from_str(include_str!("testdata/ethereum_fork_26479480_served.json"))
-                    .unwrap();
-            let node = RecordedNode::new(&poll.rpc).with_code(IMPLEMENTATION_CODE);
-            let unrecorded = node.unrecorded();
-            let node = node.spawn().await;
-            let state = spawn_state_server(poll.maps[0].clone()).await;
-            assert_eq!(poll.maps.len(), 1);
-            let tokens: HashMap<Bytes, Token> = poll
-                .tokens
-                .iter()
-                .map(|&(address, decimals)| {
-                    let address = bytes(address);
-                    let token = Token::new(
-                        &address,
-                        "TKN",
-                        decimals,
-                        0,
-                        &[Some(10_000)],
-                        Chain::Ethereum,
-                        100,
-                    );
-                    (address, token)
-                })
-                .collect();
-            let config = BookFeedConfig {
-                chain: Chain::Ethereum,
-                tokens: Arc::new(tokens),
-                min_tvl_usd: 0.0,
-            };
-
-            let mut source = EfficientPropFeedBuilder::ethereum(config, node.url())
-                .state_urls([state.url()])
-                .with_approved_desks(
-                    poll.listings
-                        .iter()
-                        .map(|listing| bytes(listing.quote_contract)),
-                )
-                .with_implementation_code_hashes([bytes32(keccak256(IMPLEMENTATION_CODE))])
-                .build()
-                .unwrap()
-                .source;
-            let now_ms = poll.now_ms;
-            source.clock = Arc::new(move || now_ms);
-            let books = source.fetch().await.unwrap().books;
-
-            assert_eq!(unrecorded.load(Ordering::SeqCst), 0, "calls the recording does not answer");
-            assert_eq!((books.len(), poll.books), (4, 4));
-        }
-
-        /// The source a recorded Ethereum read was made by, polling `node_url` and the state
-        /// `servers`: the recording's tokens, front, credit listings, price sources and desks,
-        /// every listing sent direct as the recording was charged, its wall clock stopped where
-        /// the recording's was.
-        fn recorded_source(
-            poll: &RecordedEthereumPoll,
-            node_url: &str,
-            servers: &[MockHttpServer],
-        ) -> EfficientPropBookSource {
-            let tokens: HashMap<Bytes, Token> = poll
-                .tokens
-                .iter()
-                .map(|&(address, decimals)| {
-                    let address = bytes(address);
-                    let token = Token::new(
-                        &address,
-                        "TKN",
-                        decimals,
-                        0,
-                        &[Some(10_000)],
-                        Chain::Ethereum,
-                        100,
-                    );
-                    (address, token)
-                })
-                .collect();
-            let config = BookFeedConfig {
-                chain: Chain::Ethereum,
-                tokens: Arc::new(tokens),
-                min_tvl_usd: 0.0,
-            };
-            let builder = poll.credit.iter().fold(
-                EfficientPropFeedBuilder::new(config, node_url.to_string(), poll.deployment())
-                    .without_fallback_router(),
-                |builder, &(listing, gas)| builder.credit_listing(listing, gas),
-            );
-            let mut source = builder
-                .approved_price_sources(poll.price_sources.iter().copied())
-                .with_approved_desks(
-                    poll.listings
-                        .iter()
-                        .map(|listing| bytes(listing.quote_contract)),
-                )
-                .state_urls(
-                    servers
-                        .iter()
-                        .map(|server| server.url()),
-                )
-                .build()
-                .unwrap()
-                .source;
-            let now_ms = poll.now_ms;
-            source.clock = Arc::new(move || now_ms);
-            source
-        }
-
-        /// An Ethereum poll replayed call for call from `testdata/`: every call it makes of the
-        /// node answered there, its state URLs answering the maps recorded, on the path that reads
-        /// the makers' desk contract by the slot rule. The poll publishes the books recorded: a
-        /// book for exactly the listings recorded as served, and every side of them sample for
-        /// sample with the gas it is charged. Recorded by
-        /// `a_fork_poll_quotes_each_door_as_it_fills_in_the_next_block` with
-        /// `EFFICIENT_PROP_ETH_RECORD`, which held each sample to the door's own answer in the
-        /// block the map is for, wei for wei.
-        ///
-        /// - `ethereum_fork_26482068.json`: a local fork of Ethereum at its block 26,482,055 with
-        ///   the deployment as it stands there (front, listing-door factory, the first maker's desk
-        ///   contract and the four price contracts are Ethereum's own), the first pool's launch
-        ///   replayed on the fork from the operator's previewed calls, and the four listing doors
-        ///   opened on the fork, at the addresses they take on Ethereum. Its maps are empty: it
-        ///   holds the poll's reads of the deployed front, the factory and the doors, and that it
-        ///   serves no listing without its maker's update.
-        /// - `ethereum_fork_26479480_served.json`: a local fork of Ethereum at its block 26,479,360
-        ///   holding the same deployment and two pools launched through the deployed launcher: a
-        ///   first pool, of wstETH, WETH, USDC and USDT with its four listings (the credit path
-        ///   on), and a pool of wstETH and WETH alone with no lender, whose one listing (the fifth
-        ///   the front handed out, in no credit mode) is bound to the same maker's desk at another
-        ///   word index and to the wstETH/WETH price contract the first pool's listing reads. The
-        ///   map writes each listing's quote word and its price contract's print as the maker's
-        ///   update for the next block does (a test maker's quotes, and prints Pyth's verifier
-        ///   checked against a test signer). Nothing names a listing: the scan finds the fifth, the
-        ///   three listings paid from the first pool's buffers and the second pool's are served at
-        ///   their classes' gas, and the first pool's wstETH/WETH listing, in credit mode 2, is
-        ///   left out.
-        /// - `ethereum_fork_26479480_credit.json`: the same fork and map, the first pool's
-        ///   wstETH/WETH listing named with its gas: its bid is served through the credit route (a
-        ///   borrow at the lender) and its ask from custody up to what the pool holds and through
-        ///   the route (a repayment) past it, beside the four other listings, whose pairs hold no
-        ///   token the route leaves owed or sit on another pool.
-        ///
-        /// The forks' blocks past their fork blocks are their own, so the pools, their listings
-        /// and the doors' code are not on Ethereum yet. To be re-recorded on the chain once a
-        /// block carries a maker's update.
-        #[rstest]
-        #[case::no_update(include_str!("testdata/ethereum_fork_26482068.json"), 0)]
-        #[case::served(include_str!("testdata/ethereum_fork_26479480_served.json"), 4)]
-        #[case::served_with_the_credit_listing(
-            include_str!("testdata/ethereum_fork_26479480_credit.json"),
-            5
-        )]
-        #[tokio::test]
-        async fn a_recorded_ethereum_poll_replays_call_for_call(
-            #[case] recording: &str,
-            #[case] books_served: usize,
-        ) {
-            use crate::evm::protocol::u256_num::u256_to_biguint;
-
-            let poll: RecordedEthereumPoll = serde_json::from_str(recording).unwrap();
-            assert_eq!(poll.books, books_served);
-            let node = RecordedNode::new(&poll.rpc);
-            let unrecorded = node.unrecorded();
-            let node = node.spawn().await;
-            let mut servers = Vec::new();
-            for map in &poll.maps {
-                servers.push(spawn_state_server(map.clone()).await);
-            }
-            let source = recorded_source(&poll, &node.url(), &servers);
-
-            let books = source.fetch().await.unwrap().books;
-
-            assert_eq!(unrecorded.load(Ordering::SeqCst), 0, "calls the recording does not answer");
-            assert_eq!(books.len(), poll.books);
-            assert!(!poll.listings.is_empty(), "the recording holds no listing");
-            for listing in &poll.listings {
-                let served = books.values().any(|book| {
-                    book.component.static_attributes[PAMM_ADDRESS_ATTRIBUTE] == bytes(listing.door)
-                });
-                assert_eq!(served, listing.served, "listing {}", listing.listing);
-                assert!(
-                    !(listing.served && (!listing.written || listing.left_out.is_some())),
-                    "listing {} is recorded served without its maker's update or though left out",
-                    listing.listing
-                );
-            }
-            // Every side recorded, sample for sample: the output the door answered in the block
-            // the map is for, and the gas charged.
-            assert_eq!(poll.sides.len(), 2 * poll.books);
-            for side in &poll.sides {
-                let book = books
-                    .values()
-                    .find(|book| {
-                        book.component.static_attributes[PAMM_ADDRESS_ATTRIBUTE] == bytes(side.door)
-                    })
-                    .expect("a recorded side's book is published");
-                let state = book
-                    .state
-                    .as_any()
-                    .downcast_ref::<EfficientPropState>()
-                    .unwrap();
-                let (direction, token_in, token_out) = if side.sell_base {
-                    (SwapDirection::BaseToQuote, &state.base_token, &state.quote_token)
-                } else {
-                    (SwapDirection::QuoteToBase, &state.quote_token, &state.base_token)
-                };
-                let points: Vec<(U256, U256)> = side
-                    .points
-                    .iter()
-                    .map(|&(amount, output, _)| (amount, output))
-                    .collect();
-                assert_eq!(state.side(direction).points(), points, "door {}", side.door);
-                for &(amount, output, gas) in &side.points {
-                    let quoted = state
-                        .get_amount_out(u256_to_biguint(amount), token_in, token_out)
-                        .unwrap();
-                    assert_eq!(
-                        (quoted.amount, quoted.gas),
-                        (u256_to_biguint(output), BigUint::from(gas)),
-                        "door {} at {amount}",
-                        side.door
-                    );
-                }
-            }
-        }
-
         /// BNB Chain: the builder build of the front, whose makers' updates land in the block
         /// that fills them, read as on Ethereum with BNB Chain's clock.
         mod bnb {
             use super::*;
             use crate::pamm::protocols::efficient_prop::test_support::{
-                BNB_GAS_PRICE_WEI, BNB_HEAD_SUB_MS, PARENT_HASH,
+                FakePrecompile, BNB_GAS_PRICE_WEI, BNB_HEAD_SUB_MS, PARENT_HASH,
             };
 
             /// The fake node's latest block's milliseconds.
@@ -9691,11 +7423,12 @@ mod tests {
                 map
             }
 
-            /// The next block lands 450 ms after the latest, in its second or the one after: each
-            /// side is sampled at both and quotes the least, valid for the next block, until that
-            /// block's 450 ms less the 100 ms landing allowance, or where the listing and the
-            /// word carry, the block after's too. Sent direct, BNB Chain's default: the fallback
-            /// router's figures are Ethereum's.
+            /// On a front reading the block's second (clock mode 0), the next block lands 450 ms
+            /// after the latest, in its second or the one after: each side is sampled at both
+            /// and quotes the least, valid for the next block, until that block's 450 ms less
+            /// the 100 ms landing allowance, or where the listing and the word carry, the block
+            /// after's too. Sent direct, BNB Chain's default: the fallback router's figures are
+            /// Ethereum's.
             #[rstest]
             #[case::the_next_block(false, HEAD_MS + 450 + 1 - 100)]
             #[case::through_the_block_after(true, HEAD_MS + 900 + 1 - 100)]
@@ -9712,7 +7445,7 @@ mod tests {
                 };
 
                 let books = bnb_fetch(
-                    FakeNode::bnb(vec![listing.clone()]),
+                    FakeNode::bnb_second(vec![listing.clone()]),
                     vec![bnb_map(&[(1, carries)])],
                     NOW_MS,
                 )
@@ -9944,8 +7677,9 @@ mod tests {
                 }
             }
 
-            /// The block after the next lands 900 ms after the head, in the head's second or the
-            /// one after, and a carrying side is asked there at both. Were a carried word to fill
+            /// On a front reading the block's second, the block after the next lands 900 ms after
+            /// the head, in the head's second or the one after, and a carrying side is asked there
+            /// at both. Were a carried word to fill
             /// only within the head's second (a rule the fake front adds here; the deployed one
             /// counts a carry in blocks alone), the carry would end at the next block.
             #[rstest]
@@ -9963,7 +7697,7 @@ mod tests {
                     FakeListing { carry: true, carried_until_ms, ..FakeListing::ethereum(1) };
 
                 let books = bnb_fetch(
-                    FakeNode::bnb(vec![listing.clone()]),
+                    FakeNode::bnb_second(vec![listing.clone()]),
                     vec![bnb_map(&[(1, true)])],
                     NOW_MS,
                 )
@@ -10032,25 +7766,24 @@ mod tests {
                 );
             }
 
-            /// Once BNB Chain's millisecond precompile answers, a front in clock mode 3 reads the
-            /// block's milliseconds, which no block override sets: the feed ends rather than
-            /// sample a block at a time it does not land at. A front in mode 0 is served
-            /// whatever the precompile answers.
+            /// A front in clock mode 3 is served where BNB Chain's millisecond precompile answers
+            /// the block's milliseconds, as it does on mainnet; a front in mode 0 whatever it
+            /// answers. A front on any other clock ends the feed.
             #[rstest]
-            #[case::mode_3_precompile_silent(3, None, true)]
-            #[case::mode_3_precompile_answers(3, Some(HEAD_MS), false)]
-            #[case::mode_0_precompile_answers(0, Some(HEAD_MS), true)]
-            #[case::mode_2(2, None, false)]
+            #[case::mode_3_precompile_answers(3, FakePrecompile::BlockMs, true)]
+            #[case::mode_0_precompile_answers(0, FakePrecompile::BlockMs, true)]
+            #[case::mode_2(2, FakePrecompile::Silent, false)]
+            #[case::mode_2_precompile_answers(2, FakePrecompile::BlockMs, false)]
             #[tokio::test]
-            async fn a_bnb_front_is_served_while_its_clock_reads_the_second(
+            async fn a_bnb_front_is_served_on_either_clock_it_runs(
                 #[case] mode: u64,
-                #[case] precompile: Option<u64>,
+                #[case] precompile: FakePrecompile,
                 #[case] served: bool,
             ) {
                 let listing = FakeListing::ethereum(1);
                 let mut node = FakeNode::bnb(vec![listing]);
                 node.clock.mode = mode;
-                node.ms_precompile = precompile;
+                node.precompile = precompile;
 
                 let books = bnb_fetch(node, vec![bnb_map(&[(1, false)])], NOW_MS).await;
 
@@ -10061,6 +7794,106 @@ mod tests {
                         assert!(matches!(error, FeedError::Fatal(_)), "{error}");
                     }
                 }
+            }
+
+            /// Where the front reads the precompile, as on mainnet, the next block is quoted at
+            /// the head's milliseconds and 450 ms alone, and through the block after at 900 ms:
+            /// the door's quotes there, where the bid's drift makes the later the lesser, each
+            /// side living as long as on a front reading the block's second.
+            #[rstest]
+            #[case::the_next_block(false, HEAD_MS + 450, HEAD_MS + 450 + 1 - 100)]
+            #[case::through_the_block_after(true, HEAD_MS + 900, HEAD_MS + 900 + 1 - 100)]
+            #[tokio::test]
+            async fn a_bnb_front_reading_the_precompile_quotes_each_block_at_its_milliseconds(
+                #[case] carries: bool,
+                #[case] least_ms: u64,
+                #[case] until_ms: u64,
+            ) {
+                let listing = FakeListing {
+                    carry: carries,
+                    aging: FakeAging { bid_drift: 10, ..FakeAging::default() },
+                    ..FakeListing::ethereum(1)
+                };
+                let mut node = FakeNode::bnb(vec![listing.clone()]);
+                node.precompile = FakePrecompile::BlockMs;
+
+                let books = bnb_fetch(node, vec![bnb_map(&[(1, carries)])], NOW_MS)
+                    .await
+                    .unwrap();
+
+                let state = state_for(&books, &listing);
+                let bid = samples(state, SwapDirection::BaseToQuote);
+                assert!(!bid.is_empty());
+                let at_least_ms: Vec<_> = bid
+                    .iter()
+                    .map(|&(amount, _)| {
+                        let quoted = listing
+                            .quote_at(listing.base, listing.quote, amount, least_ms)
+                            .unwrap();
+                        (amount, quoted)
+                    })
+                    .collect();
+                assert_eq!(bid, at_least_ms);
+                // Not the start of either second, which a front reading the second is quoted at.
+                assert_ne!(bid, door_quotes(&listing, &bid, true, ETHEREUM_NEXT_TIME + 1));
+                // The context a consumer re-simulates a swap in: the next block at its own
+                // milliseconds, its sub-second in `prevRandao`.
+                let next_ms = HEAD_MS + 450;
+                let priced = state.priced_block().unwrap();
+                assert_eq!((priced.number, priced.timestamp), (ETHEREUM_BLOCK + 1, next_ms / 1000));
+                assert_eq!(priced.prev_randao, Some(B256::from(U256::from(next_ms % 1000))));
+                assert_eq!(
+                    state
+                        .side_until(SwapDirection::BaseToQuote)
+                        .unwrap()
+                        .unix_ms,
+                    until_ms
+                );
+            }
+
+            /// A head at which the precompile reads other milliseconds than its header names
+            /// leaves the next block's clock unknown: nothing is served, the poll is counted as
+            /// `clock_unknown`, and the feed runs on.
+            #[test]
+            fn a_bnb_head_whose_precompile_and_header_disagree_serves_nothing() {
+                use crate::pamm::protocols::efficient_prop::telemetry::POLLS;
+
+                let counter = counted(async {
+                    let listing = FakeListing::ethereum(1);
+                    let mut node = FakeNode::bnb(vec![listing]);
+                    node.precompile = FakePrecompile::Fixed(HEAD_MS - 100);
+
+                    let books = bnb_fetch(node, vec![bnb_map(&[(1, false)])], NOW_MS)
+                        .await
+                        .unwrap();
+
+                    assert!(books.is_empty());
+                });
+
+                assert_eq!(counter(POLLS, Some(("outcome", "clock_unknown"))), 1);
+            }
+
+            /// A node whose precompile, under a block override, answers another time than the
+            /// read set (one that ignores `prevRandao`), or whose precompile answers nothing or
+            /// a time outside the head's second, fails the poll: the doors' answers would be read
+            /// at a time the front does not read in the block. The feed is not ended.
+            #[rstest]
+            #[case::prev_randao_ignored(FakePrecompile::NoRandao)]
+            #[case::nothing(FakePrecompile::Silent)]
+            #[case::another_second(FakePrecompile::Fixed(HEAD_MS + 1_000))]
+            #[tokio::test]
+            async fn a_bnb_precompile_answering_another_time_fails_the_poll(
+                #[case] precompile: FakePrecompile,
+            ) {
+                let listing = FakeListing::ethereum(1);
+                let mut node = FakeNode::bnb(vec![listing]);
+                node.precompile = precompile;
+
+                let error = bnb_fetch(node, vec![bnb_map(&[(1, false)])], NOW_MS)
+                    .await
+                    .unwrap_err();
+
+                assert!(matches!(error, FeedError::Connection(_)), "{error}");
             }
 
             /// BNB Chain needs a state URL and the builder layout, as Ethereum does, and is not
@@ -10101,72 +7934,39 @@ mod tests {
 
     /// The presets of the three chains, held to their deployments' records.
     mod presets {
-        use alloy::primitives::{b256, keccak256};
+        use alloy::primitives::keccak256;
 
         use super::*;
-        use crate::pamm::protocols::efficient_prop::{
-            slots::SLOT_RULE, test_support::IMPLEMENTATION_CODE,
-        };
+        use crate::pamm::protocols::efficient_prop::test_support::IMPLEMENTATION_CODE;
 
-        /// Each preset's desk contract code hash places desk 1's contract under the preset's front
-        /// where its deployment's record has it (its `desk1`): a
-        /// hash other than the deployed desk code's places every desk where none is approved.
-        #[rstest]
-        #[case::ethereum(
-            EfficientPropDeployment::ethereum(),
-            address!("4f8dd270acE370dE2f6Ac5EBf3230cBE099a0753")
-        )]
-        #[case::base(
-            EfficientPropDeployment::base(),
-            address!("2b347C8e89520aF26d30e6932f6273B699Ae746A")
-        )]
-        #[case::bnb(
-            EfficientPropDeployment::bnb(),
-            address!("4f8dd270acE370dE2f6Ac5EBf3230cBE099a0753")
-        )]
-        fn each_preset_places_desk_one_where_its_deployment_opened_it(
-            #[case] deployment: EfficientPropDeployment,
-            #[case] desk_one: Address,
-        ) {
-            let front = Address::from_slice(&deployment.front);
-            let cell_codehash = B256::from_slice(
-                deployment
-                    .cell_codehash
-                    .as_ref()
-                    .unwrap(),
-            );
-
-            assert_eq!(SLOT_RULE.account(front, cell_codehash, 1), desk_one);
-        }
-
-        /// Base's and BNB Chain's records name the front, its listing-door factory and its
-        /// implementation at Ethereum's addresses; Base reads no quote contract and BNB Chain's
-        /// is Ethereum's layout.
+        /// The presets name the desk contract code hashes the integration reads, the builder one on
+        /// Ethereum and BNB Chain and the packed one on Base; until the deploy fills their
+        /// placeholders they do not build, no front answering at the zero address.
         #[test]
-        fn the_base_and_bnb_presets_are_their_records() {
-            let ethereum = EfficientPropDeployment::ethereum();
-            for deployment in [EfficientPropDeployment::base(), EfficientPropDeployment::bnb()] {
-                assert_eq!(
-                    deployment.front,
-                    bytes(address!("0000000000403aeB66691063CC2fD42E71d6AcD6"))
-                );
-                assert_eq!(
-                    deployment.factory,
-                    bytes(address!("39eD9993449C96503f6a629cCD2BB5F132D7cc93"))
-                );
-                assert_eq!(
-                    deployment.implementations,
-                    vec![bytes(address!("48C6efab497EeC8501483Ceb23B6623f626d8371"))]
-                );
+        fn the_presets_name_their_desks_and_wait_for_the_deploy() {
+            use crate::pamm::protocols::efficient_prop::{
+                BUILDER_DESK_CODEHASH, STORAGE_DESK_CODEHASH,
+            };
+            for (deployment, hash) in [
+                (EfficientPropDeployment::ethereum(), BUILDER_DESK_CODEHASH),
+                (EfficientPropDeployment::base(), STORAGE_DESK_CODEHASH),
+                (EfficientPropDeployment::bnb(), BUILDER_DESK_CODEHASH),
+            ] {
+                assert_eq!(deployment.cell_codehash, Some(bytes32(hash)));
             }
             assert_eq!(EfficientPropDeployment::base().quote_layout, None);
-            assert_eq!(EfficientPropDeployment::bnb(), ethereum);
+
+            let built = EfficientPropFeedBuilder::base(book_config(), "http://node".to_string())
+                .build_path();
+
+            assert!(
+                matches!(&built, Err(FeedError::InvalidInput(m)) if m.contains("zero address")),
+                "{:?}",
+                built.err()
+            );
         }
 
-        /// A preset of one chain does not build for another: the front, its factory and its
-        /// implementation sit at the same addresses on all three, while the implementation's
-        /// code differs, and a price source of the same id is another contract or one anyone may
-        /// still register.
+        /// A preset of one chain does not build for another.
         #[rstest]
         #[case::ethereum_on_base(EfficientPropFeedBuilder::ethereum as Preset, Chain::Base)]
         #[case::ethereum_on_bnb(EfficientPropFeedBuilder::ethereum as Preset, Chain::Bsc)]
@@ -10194,35 +7994,34 @@ mod tests {
         /// A preset builder.
         type Preset = fn(BookFeedConfig, String) -> EfficientPropFeedBuilder;
 
-        /// Each preset pins its own chain's implementation code hash, as read from that chain:
-        /// the one implementation address runs other code on each.
-        #[rstest]
-        #[case::ethereum(
-            EfficientPropFeedBuilder::ethereum as Preset,
-            Chain::Ethereum,
-            b256!("ed09aca39254f4b0c9daaa2cc72f2ddfe9242600c541e1fdda845926486b6378")
-        )]
-        #[case::base(
-            EfficientPropFeedBuilder::base as Preset,
-            Chain::Base,
-            b256!("614d29e839560fe31787583f5e133e2de8157aeb58d63c4f92806d04dca00b66")
-        )]
-        #[case::bnb(
-            EfficientPropFeedBuilder::bnb as Preset,
-            Chain::Bsc,
-            b256!("2aa41223971899b7002026d8a4b6e693b253e647ea3cec7df158424803a711b9")
-        )]
-        fn each_preset_pins_its_chains_implementation_code(
-            #[case] preset: Preset,
-            #[case] chain: Chain,
-            #[case] hash: B256,
-        ) {
-            let config = BookFeedConfig { chain, ..book_config() };
+        /// A pinned set of code hashes holds both builds: code hashing to either passes, any
+        /// other code is fatal.
+        #[test]
+        fn pinned_code_hashes_hold_both_builds_and_refuse_a_third() {
+            let (standing, upgraded, third) =
+                (&[1u8, 2, 3][..], &[4u8, 5, 6][..], &[7u8, 8, 9][..]);
+            let reader =
+                EfficientPropFeedBuilder::new(book_config(), "http://node".into(), deployment())
+                    .with_implementation_code_hashes([
+                        bytes32(keccak256(standing)),
+                        bytes32(keccak256(upgraded)),
+                    ])
+                    .build()
+                    .unwrap()
+                    .source
+                    .reader;
+            let found = Address::repeat_byte(0x11);
 
-            let builder = preset(config, "http://node".into());
-
-            assert_eq!(builder.implementation_code_hashes, vec![bytes32(hash)]);
-            assert_eq!(builder.preset_chain, Some(chain));
+            assert!(reader
+                .check_implementation_code(found, standing)
+                .is_ok());
+            assert!(reader
+                .check_implementation_code(found, upgraded)
+                .is_ok());
+            let error = reader
+                .check_implementation_code(found, third)
+                .unwrap_err();
+            assert!(matches!(error, FeedError::Fatal(_)), "{error}");
         }
 
         /// With code hashes pinned, the implementation a poll finds has its code read the first
@@ -10273,10 +8072,11 @@ mod tests {
         /// A pinned implementation code hash must be one.
         #[test]
         fn an_implementation_code_hash_of_another_length_does_not_build() {
-            let error = EfficientPropFeedBuilder::base(book_config(), "http://node".into())
-                .with_implementation_code_hashes([Bytes::from(vec![0xed; 31])])
-                .build()
-                .unwrap_err();
+            let error =
+                EfficientPropFeedBuilder::new(book_config(), "http://node".into(), deployment())
+                    .with_implementation_code_hashes([Bytes::from(vec![0xed; 31])])
+                    .build()
+                    .unwrap_err();
 
             assert!(
                 matches!(&error, FeedError::InvalidInput(message) if message.contains("code hash")),
@@ -10284,29 +8084,8 @@ mod tests {
             );
         }
 
-        /// A feed from the Base preset builds from a Base node alone, approving the one price
-        /// source of Base's deployment, and refuses a state URL.
-        #[test]
-        fn a_feed_from_the_base_preset_needs_no_state_url() {
-            let builder = || EfficientPropFeedBuilder::base(book_config(), "http://node".into());
-
-            assert_eq!(builder().price_sources, BTreeSet::from(BASE_PRICE_SOURCES));
-            assert_eq!(builder().price_sources, BTreeSet::from([1]));
-            let feed = builder().build().unwrap();
-            assert_eq!(feed.source.assembler.landing_ms, 2_000);
-            let error = builder()
-                .state_urls(["http://state".to_string()])
-                .build()
-                .unwrap_err();
-            assert!(
-                matches!(&error, FeedError::InvalidInput(message) if message.contains("state URL")),
-                "{error}"
-            );
-        }
-
         /// A feed from the BNB Chain preset needs a state URL, approves no price source until the
-        /// deployment's record names one, and values books in USD1 beside the chain's curated
-        /// stablecoins.
+        /// deploy registers one, and values books in USD1 beside the chain's curated stablecoins.
         #[test]
         fn a_feed_from_the_bnb_preset_needs_a_state_url_and_values_usd1() {
             let config = BookFeedConfig { chain: Chain::Bsc, ..book_config() };
@@ -10321,152 +8100,6 @@ mod tests {
                 matches!(&error, FeedError::InvalidInput(message) if message.contains("state URL")),
                 "{error}"
             );
-            let feed = builder()
-                .state_urls(["http://state".to_string()])
-                .build()
-                .unwrap();
-            assert_eq!(feed.source.assembler.landing_ms, 100);
-        }
-
-        /// Polls Base through the preset with desk 1 approved and prints what it serves. Each
-        /// poll checks the preset against the chain (the factory's `FRONT`, the front's
-        /// `CELL_CODEHASH` and the implementation it runs, whose code the first poll hashes), and
-        /// fails where any differs. Set
-        /// `EFFICIENT_PROP_BASE_RPC` to a Base node.
-        #[tokio::test]
-        #[ignore = "reads Base mainnet; set EFFICIENT_PROP_BASE_RPC"]
-        async fn live_poll_of_the_base_preset() {
-            let Ok(rpc) = std::env::var("EFFICIENT_PROP_BASE_RPC") else {
-                println!("skipped: EFFICIENT_PROP_BASE_RPC unset");
-                return;
-            };
-            let deployment = EfficientPropDeployment::base();
-            let desk_one = SLOT_RULE.account(
-                Address::from_slice(&deployment.front),
-                B256::from_slice(
-                    deployment
-                        .cell_codehash
-                        .as_ref()
-                        .unwrap(),
-                ),
-                1,
-            );
-            let source = EfficientPropFeedBuilder::base(book_config(), rpc)
-                .with_approved_desks([bytes(desk_one)])
-                .build()
-                .unwrap()
-                .source;
-
-            for _ in 0..4 {
-                let snapshot = source.fetch().await.unwrap();
-                println!("{} books served", snapshot.books.len());
-                tokio::time::sleep(Duration::from_millis(250)).await;
-            }
-        }
-
-        /// Reads BNB Chain's front through a node and holds it to the preset: the implementation
-        /// the proxy runs and its code's hash, the front's `CELL_CODEHASH`, desk 1's contract where
-        /// the preset places it, and a clock reading the block's second (mode 3, with the
-        /// millisecond precompile answering nothing). Where the listing-door factory has code, its
-        /// `FRONT` must be the front. A poll needs a state URL serving chain 56, which none does
-        /// yet, so this reads the values directly. Set `EFFICIENT_PROP_BNB_RPC` to a BNB Chain
-        /// node.
-        #[tokio::test]
-        #[ignore = "reads BNB Chain mainnet; set EFFICIENT_PROP_BNB_RPC"]
-        async fn live_bnb_front_is_the_preset() {
-            use alloy::{
-                primitives::Bytes as AlloyBytes,
-                providers::{Provider, RootProvider},
-                rpc::types::TransactionRequest,
-                sol_types::SolCall,
-            };
-
-            use crate::pamm::protocols::efficient_prop::reader::{
-                clockCall, deskCellOfCall, timestampMsCall, CELL_CODEHASHCall, FRONTCall,
-                IMPLEMENTATION_SLOT,
-            };
-
-            let Ok(rpc) = std::env::var("EFFICIENT_PROP_BNB_RPC") else {
-                println!("skipped: EFFICIENT_PROP_BNB_RPC unset");
-                return;
-            };
-            let provider: RootProvider = RootProvider::new_http(rpc.parse().unwrap());
-            assert_eq!(provider.get_chain_id().await.unwrap(), 56);
-            let deployment = EfficientPropDeployment::bnb();
-            let front = Address::from_slice(&deployment.front);
-            let factory = Address::from_slice(&deployment.factory);
-            let cell_codehash = B256::from_slice(
-                deployment
-                    .cell_codehash
-                    .as_ref()
-                    .unwrap(),
-            );
-            let call = |to: Address, data: Vec<u8>| {
-                let provider = provider.clone();
-                async move {
-                    provider
-                        .call(
-                            TransactionRequest::default()
-                                .to(to)
-                                .input(AlloyBytes::from(data).into()),
-                        )
-                        .await
-                }
-            };
-
-            let slot = provider
-                .get_storage_at(front, U256::from_be_bytes(IMPLEMENTATION_SLOT.0))
-                .await
-                .unwrap();
-            let implementation = Address::from_word(slot.into());
-            assert!(deployment
-                .implementations
-                .contains(&bytes(implementation)));
-            let code = provider
-                .get_code_at(implementation)
-                .await
-                .unwrap();
-            assert_eq!(keccak256(&code), BNB_IMPLEMENTATION_CODEHASH);
-            let answer = call(front, CELL_CODEHASHCall {}.abi_encode())
-                .await
-                .unwrap();
-            assert_eq!(CELL_CODEHASHCall::abi_decode_returns(&answer).unwrap(), cell_codehash);
-            let answer = call(front, deskCellOfCall { desk: 1 }.abi_encode())
-                .await
-                .unwrap();
-            assert_eq!(
-                deskCellOfCall::abi_decode_returns(&answer).unwrap(),
-                SLOT_RULE.account(front, cell_codehash, 1)
-            );
-            let answer = call(front, clockCall {}.abi_encode())
-                .await
-                .unwrap();
-            assert_eq!(
-                clockCall::abi_decode_returns(&answer)
-                    .unwrap()
-                    .clockMode,
-                U256::from(3)
-            );
-            let precompile = call(
-                address!("0000000000000000000000000000000000000070"),
-                timestampMsCall {}.abi_encode(),
-            )
-            .await
-            .unwrap();
-            assert!(precompile.is_empty(), "the millisecond precompile answers");
-            if provider
-                .get_code_at(factory)
-                .await
-                .unwrap()
-                .is_empty()
-            {
-                println!("the listing-door factory has no code yet");
-            } else {
-                let answer = call(factory, FRONTCall {}.abi_encode())
-                    .await
-                    .unwrap();
-                assert_eq!(FRONTCall::abi_decode_returns(&answer).unwrap(), front);
-            }
         }
     }
 }

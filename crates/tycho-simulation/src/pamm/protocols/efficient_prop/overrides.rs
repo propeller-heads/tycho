@@ -1402,17 +1402,17 @@ mod tests {
         assert!(!state.contains_key("balance") && !state.contains_key("nonce"));
     }
 
-    /// The firm word is taken only where the quote word's bit 205 is set, and then from the answer
-    /// that covers the listing: the vectors' slot 7 record, with its firm section.
+    /// The firm word is taken only where the quote word's bit 252 is set, and then from the answer
+    /// that covers the listing: the vectors' slot 7 record, its firm bit set, with its firm
+    /// section.
     #[test]
-    fn the_firm_word_is_taken_only_under_bit_205() {
+    fn the_firm_word_is_taken_only_under_bit_252() {
         let (i, epoch, hex, number) = VECTOR_WORDS[1];
         let firm: B256 = "00000005ffff00000000000000000064000000000000000f0000000000000000"
             .parse()
             .unwrap();
-        let quote: B256 = hex.parse().unwrap();
-        let mut cleared = U256::from_be_bytes(quote.0);
-        cleared.set_bit(205, false);
+        let cleared = U256::from_str_radix(hex, 16).unwrap();
+        let quote = B256::from(cleared | (U256::from(1u8) << 252usize));
         let listing = |epoch| Wanted { carries: false, ..pair(DESK, i, epoch, false) };
         let answer = |quote: B256| {
             let mut map = writes(&[("b", DESK, &[(quote_of(i), quote), (firm_of(i), firm)])]);

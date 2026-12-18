@@ -42,15 +42,12 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install PostgreSQL Client on macOS
-        if: runner.os == 'macOS'
-        run: |
-          brew install libpq
-          brew link --force libpq
-
+      # `package` keeps workspace feature unification from linking libpq (tycho-storage enables
+      # `tycho-common/diesel`) into tycho-client, which macOS then needs at load time.
       - uses: taiki-e/upload-rust-binary-action@f0d45ae91ee7b8ee928de7a9d04d893a08bcbec6  # v1.30.2
         with:
           bin: ${{ matrix.package }}
+          package: ${{ matrix.package }}
           archive: ${{ matrix.package }}-${{ matrix.target }}-${{ github.event.release.tag_name }}
           target: ${{ matrix.target }}
           tar: all

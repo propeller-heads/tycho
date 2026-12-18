@@ -6,7 +6,7 @@ import {
     IERC20
 } from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {Address} from "@openzeppelin/contracts/utils/Address.sol";
-import {Constants} from "../Constants.sol";
+import {BASE_USDC, BASE_WETH, Constants} from "../Constants.sol";
 import {TestUtils} from "../TestUtils.sol";
 import {IExecutor} from "@interfaces/IExecutor.sol";
 import {IPropAMM} from "@interfaces/IPropAMM.sol";

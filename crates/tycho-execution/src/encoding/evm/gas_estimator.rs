@@ -4,7 +4,8 @@ use tycho_common::models::Chain;
 use super::{
     constants::{
         BAIBAI_FALLBACK_PROTOCOL_SYSTEM, BAIBAI_PROTOCOL_SYSTEM, EFFICIENT_PROP_PROTOCOL_SYSTEM,
-        FALLBACK_PREFIX, FLAMM_PROTOCOL_SYSTEM, METRIC_FALLBACK_PROTOCOL_SYSTEM,
+        ELFOMOFI_FALLBACK_PROTOCOL_SYSTEM, ELFOMOFI_PROTOCOL_SYSTEM, FALLBACK_PREFIX,
+        HANJI_FALLBACK_PROTOCOL_SYSTEM, HANJI_PROTOCOL_SYSTEM, METRIC_FALLBACK_PROTOCOL_SYSTEM,
         PRICE_LEVEL_STREAM_PREFIX, SIGNED_QUOTE_FALLBACK_PROTOCOL_SYSTEMS, SLIPSTREAMS_FORKS,
         UNISWAP_V3_FORKS,
     },
@@ -36,6 +37,9 @@ pub const PROTOCOLS_CALLBACK: &[&str] = &[
     "pancakeswap_v3",
     "uniswap_v4",
     "uniswap_v4_hooks",
+    // Aqua0 settles through the Uniswap V4 executor, so its input moves inside the unlock
+    // callback.
+    "rfq:aqua0",
     "pancakeswap_infinity_cl",
     "pancakeswap_infinity_cl_hooks",
     "pancakeswap_infinity_bin",
@@ -65,8 +69,9 @@ pub fn is_callback_protocol(protocol_system: &str) -> bool {
 /// [`optimizable_transfer_in`] for the full classification.
 pub const PROTOCOLS_OPTIMIZABLE_TRANSFER_IN: &[&str] = &[
     "biconomy",
+    "dodo_amm_v2",
     EFFICIENT_PROP_PROTOCOL_SYSTEM,
-    FLAMM_PROTOCOL_SYSTEM,
+    ELFOMOFI_PROTOCOL_SYSTEM,
     "erc4626",
     "maverick_v2",
     "uniswap_v2",
@@ -101,6 +106,7 @@ pub const PROTOCOLS_NEEDING_APPROVAL: &[&str] = &[
     "erc4626",
     "ring_swap_v2",
     "sky",
+    "dollarstore",
     BAIBAI_PROTOCOL_SYSTEM,
     "pamm:kipseli",
 ];
@@ -114,8 +120,9 @@ pub fn needs_approval(protocol_system: &str) -> bool {
 /// Extra gas a fallback router adds around a primary fill: the `executePrimary` try/catch
 /// self-call, paying the primary, the `nonReentrant` guard and the no-output balance check. The
 /// router is push-funded, so the input transfer is charged separately and this sits on top of it.
-/// `estimate_gas_usage` adds on top the fallback quote, budgeted by fallback protocol, Metric's
-/// and BaiBai's primary quotes, and the signed-quote routers' approval and output forward.
+/// `estimate_gas_usage` adds on top the fallback quote, budgeted by fallback protocol, Metric's,
+/// BaiBai's and ElFomoFi's primary quotes, the signed-quote routers' approval and output forward,
+/// and a fitted residual for Hanji's router.
 ///
 /// A swap that actually falls back pays for the fallback protocol on top.
 pub const FALLBACK_ROUTER_OVERHEAD_GAS: u64 = 40_000;
@@ -154,21 +161,54 @@ fn fallback_quote_gas(swap: &Swap) -> u64 {
         Some(FallbackProtocol::FluidV1) => 36_000,
         // 27.1k in executed quotes on Base, about 26k for 0.01 tBTC on a Base fork.
         Some(FallbackProtocol::AerodromeV1) => 27_000,
+        // Simulated, 247k to 249k on a Base fork.
+        Some(FallbackProtocol::Slipstreams) => 250_000,
         Some(FallbackProtocol::UniswapV3) | None => FALLBACK_SIMULATED_QUOTE_GAS,
     }
 }
 
-/// Whether the fallback router quotes the fallback before it picks a side. The signed-quote
-/// routers run their primary first, unquoted.
+/// Whether the fallback router quotes the fallback before it picks a side.
 fn quotes_fallback(protocol_system: &str) -> bool {
-    protocol_system.starts_with(FALLBACK_PREFIX) &&
-        !SIGNED_QUOTE_FALLBACK_PROTOCOL_SYSTEMS.contains(&protocol_system)
+    protocol_system.starts_with(FALLBACK_PREFIX) && !runs_primary_first(protocol_system)
 }
 
-/// Gas for the entrypoint's `quoteFor`, which `BaibaiFallbackRouter` calls on top of the fallback
-/// quote. It costs about 40k on Base but warms the entrypoint, so the BaiBai swap after it costs
-/// about 30k less.
-const BAIBAI_QUOTE_FOR_GAS: u64 = 10_000;
+/// Whether the fallback router runs its primary first, unquoted, and the fallback only when the
+/// primary fails: the signed-quote routers and `HanjiFallbackRouter`, whose orderbook has no quote
+/// that takes an amount.
+fn runs_primary_first(protocol_system: &str) -> bool {
+    protocol_system == HANJI_FALLBACK_PROTOCOL_SYSTEM ||
+        SIGNED_QUOTE_FALLBACK_PROTOCOL_SYSTEMS.contains(&protocol_system)
+}
+
+/// Gas a Hanji swap through `HanjiFallbackRouter` costs beyond the itemised terms: the orderbook
+/// fill (the simulation's fill model, fitted to direct fills), the transfers and
+/// `FALLBACK_ROUTER_OVERHEAD_GAS`. It stands for the TychoRouter's work around the swap that the
+/// estimator does not itemise, and for where the fill model misses fills made through the router.
+/// It is a fitted residual, not the cost of one step. The router's own work (reading the
+/// orderbook's config, approving and revoking the input, wrapping a native output and forwarding
+/// it) is not what it pays for: zeroing the router's balance and the allowance earns refunds that
+/// cover that work. Fitted to 504 swaps in
+/// all six directions of the three markets, simulated through the router on Base mainnet state
+/// between blocks 65,461,609 and 65,463,948: this value makes the median estimate equal the gas
+/// used, and 90% of the estimates fall within 2.5% of it. Fills that walk all five levels of a thin
+/// ETH side can cost up to 15% more than the estimate. Re-fit when the router, the fallback
+/// executor or the fill model changes.
+const HANJI_FALLBACK_ROUTER_GAS: u64 = 58_000;
+
+/// Share of an ElFomoFi swap's gas that `ElfomofiFallbackRouter`'s quote of it adds, in percent.
+/// The router's `getAmountOut` runs the same pricing as the swap: alone it costs about 75% of the
+/// swap (324,714 against 425,847 on a Base fork at block 61,817,000), and it warms the pricing
+/// state, so the swap after it costs less. Through the router a 300 USDC buy of WETH cost 285,768
+/// more than the same fill through `ElfomofiExecutor` (442,374), which less the router's work and
+/// the Uniswap V3 quote leaves about half the swap.
+const ELFOMOFI_QUOTE_GAS_PERCENT: u32 = 50;
+
+/// Net gas for `BaibaiEntrypoint.quoteFor`, which `BaibaiFallbackRouter` calls on top of the
+/// fallback quote before executing the swap. On v2.2 `quoteFor` calls into each registered vault:
+/// measured at +20–22k net (after warming the entrypoint and vault for the subsequent swap) for a
+/// single-vault pair on Base (block 64,740,000), and about +20k more for each extra registered
+/// vault (+39–42k net for two vaults).
+const BAIBAI_QUOTE_FOR_GAS: u64 = 22_000;
 
 /// Extra gas of a subsidized swap.
 pub const SUBSIDY_GAS: u64 = 65_000;
@@ -182,6 +222,7 @@ pub const PROTOCOLS_OUTPUT_TO_ROUTER: &[&str] = &[
     "native_wrapper",
     "lido_v4",
     "rfq:euclid",
+    HANJI_PROTOCOL_SYSTEM,
     "pamm:kipseli",
 ];
 
@@ -197,6 +238,16 @@ fn lido_leg_needs_approval(
     token_in: &tycho_common::models::token::Token,
 ) -> bool {
     protocol_system == "lido_v4" && token_in.address.as_ref() == LIDO_STETH_ADDRESS
+}
+
+/// Hanji's orderbook debits an ERC20 input, which the router approves, and takes native ETH as
+/// `msg.value`, which needs no approval.
+fn hanji_leg_needs_approval(
+    protocol_system: &str,
+    token_in: &tycho_common::models::token::Token,
+) -> bool {
+    protocol_system == HANJI_PROTOCOL_SYSTEM &&
+        token_in.address != token_in.chain.native_token().address
 }
 
 pub const ROUTER_FEES_ACTIVE: bool = true;
@@ -248,6 +299,10 @@ pub fn estimate_gas_usage(solution: &Solution, strategy: Strategy) -> BigUint {
         }
         if group.protocol_system == BAIBAI_FALLBACK_PROTOCOL_SYSTEM {
             total_gas += BigUint::from(BAIBAI_QUOTE_FOR_GAS);
+        }
+        // `ElfomofiFallbackRouter` quotes ElFomoFi with the venue's own pricing.
+        if group.protocol_system == ELFOMOFI_FALLBACK_PROTOCOL_SYSTEM {
+            total_gas += &group.estimated_gas * ELFOMOFI_QUOTE_GAS_PERCENT / 100u32;
         }
     }
     if encoded_subsidy(solution).is_some() {
@@ -357,13 +412,19 @@ pub fn estimate_transfer_overhead(
     // - Callback protocols handle it inside the callback (part of swap gas).
     // - Protocols that can have an optimizable transfer in should not be included here either
     //   because the extra transfer is skipped but only if the strategy is not Split
+    // - Hanji's orderbook pulls an ERC20 input inside the call its simulated gas was measured on,
+    //   and a native input travels as `msg.value`, with no transfer.
     if !is_callback_protocol(protocol_system) &&
+        protocol_system != HANJI_PROTOCOL_SYSTEM &&
         (!optimizable_transfer_in(protocol_system) || *strategy == Strategy::Split)
     {
         overhead += transfer_token_gas(token_in);
     }
 
-    if needs_approval(protocol_system) || lido_leg_needs_approval(protocol_system, token_in) {
+    if needs_approval(protocol_system) ||
+        lido_leg_needs_approval(protocol_system, token_in) ||
+        hanji_leg_needs_approval(protocol_system, token_in)
+    {
         overhead += BigUint::from(TOKEN_APPROVAL_GAS);
     }
 
@@ -377,6 +438,10 @@ pub fn estimate_transfer_overhead(
     // `BaibaiFallbackRouter` approves the entrypoint itself, which pays the receiver directly.
     if protocol_system == BAIBAI_FALLBACK_PROTOCOL_SYSTEM {
         overhead += BigUint::from(TOKEN_APPROVAL_GAS);
+    }
+
+    if protocol_system == HANJI_FALLBACK_PROTOCOL_SYSTEM {
+        overhead += BigUint::from(HANJI_FALLBACK_ROUTER_GAS);
     }
 
     // The signed-quote routers approve the venue themselves and forward the output.
@@ -448,6 +513,29 @@ mod tests {
         assert_eq!(overhead(steth, wsteth), input_and_output + BigUint::from(TOKEN_APPROVAL_GAS));
     }
 
+    /// Hanji's overhead on Base: no input transfer, since the orderbook pulls an ERC20 input
+    /// inside the call its gas was measured on and takes native ETH as `msg.value`; the router's
+    /// approval of an ERC20 input; and the output transfer, as every direction has
+    /// `outputToRouter = true`, priced from the token's own measured gas.
+    #[rstest]
+    #[case::erc20_input(Chain::Base.wrapped_native_token().unwrap().address, true)]
+    #[case::native_input(Chain::Base.native_token().address, false)]
+    fn test_hanji_overhead(
+        #[case] token_in: Bytes,
+        #[case] approved: bool,
+        #[values(Strategy::Single, Strategy::Sequential, Strategy::Split)] strategy: Strategy,
+    ) {
+        let mut token_in = default_token(token_in);
+        token_in.chain = Chain::Base;
+        let token_out = default_token(Bytes::from(vec![0x83; 20]));
+        let approval = if approved { TOKEN_APPROVAL_GAS } else { 0 };
+
+        let overhead =
+            estimate_transfer_overhead(HANJI_PROTOCOL_SYSTEM, &token_in, &token_out, &strategy);
+
+        assert_eq!(overhead, transfer_token_gas(&token_out) + BigUint::from(approval));
+    }
+
     fn make_swap(protocol: &str) -> Swap {
         Swap::new(
             ProtocolComponent { protocol_system: protocol.to_string(), ..Default::default() },
@@ -499,12 +587,14 @@ mod tests {
         Bytes::from(vec![0x03u8; 20])
     }
 
-    #[test]
-    fn test_single_optimizable_transfer_in() {
-        // uniswap_v2 is in PROTOCOLS_OPTIMIZABLE_TRANSFER_IN: the router-to-pool input transfer is
+    #[rstest]
+    #[case::uniswap_v2("uniswap_v2")]
+    #[case::dodo_amm_v2("dodo_amm_v2")]
+    fn test_single_optimizable_transfer_in(#[case] protocol_system: &str) {
+        // Both are in PROTOCOLS_OPTIMIZABLE_TRANSFER_IN: the router-to-pool input transfer is
         // skipped (tokens are sent directly). Only the user transfer and the fee path transfer
         // remain.
-        let solution = make_solution(vec![make_swap("uniswap_v2")]);
+        let solution = make_solution(vec![make_swap(protocol_system)]);
         let gas = estimate_gas_usage(&solution, Strategy::Single);
 
         // user transfer (TransferFrom)         40_000  ← DEFAULT_TOKEN_TRANSFER_GAS
@@ -604,6 +694,10 @@ mod tests {
         FallbackSwapData::AerodromeV1 { pool: Bytes::from(vec![0x0au8; 20]) },
         27_000
     )]
+    #[case::slipstreams(
+        FallbackSwapData::Slipstreams { pool: Bytes::from(vec![0x0au8; 20]) },
+        250_000
+    )]
     fn test_fallback_quote_gas_by_protocol(
         #[case] fallback: FallbackSwapData,
         #[case] expected: u64,
@@ -653,11 +747,46 @@ mod tests {
         // user transfer (TransferFrom)         40_000  ← DEFAULT_TOKEN_TRANSFER_GAS
         // fallback router overhead             40_000  ← FALLBACK_ROUTER_OVERHEAD_GAS
         // entrypoint approval                  25_000  ← TOKEN_APPROVAL_GAS
-        // quoteFor                             10_000  ← BAIBAI_QUOTE_FOR_GAS
+        // quoteFor                             22_000  ← BAIBAI_QUOTE_FOR_GAS
         // fallback quote (Uniswap V3)          30_000  ← fallback_quote_gas
         // pool gas                            100_000
         // fee output transfer                  60_000
-        assert_eq!(gas, BigUint::from(305_000u64));
+        assert_eq!(gas, BigUint::from(317_000u64));
+    }
+
+    /// `HanjiFallbackRouter` runs the orderbook first, so it quotes no fallback.
+    #[test]
+    fn test_single_hanji_fallback_router() {
+        let solution = make_solution(vec![make_fallback_swap(
+            HANJI_FALLBACK_PROTOCOL_SYSTEM,
+            &uniswap_v3_fallback(),
+        )]);
+        let gas = estimate_gas_usage(&solution, Strategy::Single);
+
+        // user transfer (TransferFrom)         40_000  ← DEFAULT_TOKEN_TRANSFER_GAS
+        // fallback router overhead             40_000  ← FALLBACK_ROUTER_OVERHEAD_GAS
+        // fitted residual                      58_000  ← HANJI_FALLBACK_ROUTER_GAS
+        // pool gas                            100_000
+        // fee output transfer                  60_000
+        assert_eq!(gas, BigUint::from(298_000u64));
+    }
+
+    /// `ElfomofiFallbackRouter` quotes ElFomoFi, at half its swap gas, and the fallback.
+    #[test]
+    fn test_single_elfomofi_fallback_router() {
+        let solution = make_solution(vec![make_fallback_swap(
+            ELFOMOFI_FALLBACK_PROTOCOL_SYSTEM,
+            &uniswap_v3_fallback(),
+        )]);
+        let gas = estimate_gas_usage(&solution, Strategy::Single);
+
+        // user transfer (TransferFrom)         40_000  ← DEFAULT_TOKEN_TRANSFER_GAS
+        // fallback router overhead             40_000  ← FALLBACK_ROUTER_OVERHEAD_GAS
+        // ElFomoFi quote                       50_000  ← ELFOMOFI_QUOTE_GAS_PERCENT of the pool gas
+        // fallback quote (Uniswap V3)          30_000  ← fallback_quote_gas
+        // pool gas                            100_000
+        // fee output transfer                  60_000
+        assert_eq!(gas, BigUint::from(320_000u64));
     }
 
     #[test]
@@ -898,34 +1027,6 @@ mod tests {
         // user transfer: 0 (first group is callback + TransferFrom)
         // fee output transfer: 60_000 (last swap is uniswap_v2, not in OUTPUT_TO_ROUTER)
         assert_eq!(gas, BigUint::from(240_000u64));
-    }
-
-    #[test]
-    fn test_single_flamm() {
-        // An Efficient pool is paid directly and finds its input, so the router neither hops the
-        // input through itself nor approves the pool.
-        let solution = make_solution(vec![make_swap(FLAMM_PROTOCOL_SYSTEM)]);
-        let gas = estimate_gas_usage(&solution, Strategy::Single);
-
-        // user transfer (TransferFrom)         40_000  ← DEFAULT_TOKEN_TRANSFER_GAS
-        // input transfer                            0  ← push-payment, funds sent directly
-        // pool gas                            100_000
-        // fee output transfer                  60_000  ← not in OUTPUT_TO_ROUTER
-        assert_eq!(gas, BigUint::from(200_000u64));
-    }
-
-    #[test]
-    fn test_sequential_two_flamm_pools() {
-        // One Efficient pool pays the next directly: no router hop and no approval on either.
-        let solution =
-            make_solution(vec![make_swap(FLAMM_PROTOCOL_SYSTEM), make_swap(FLAMM_PROTOCOL_SYSTEM)]);
-        let gas = estimate_gas_usage(&solution, Strategy::Sequential);
-
-        // user transfer (first hop, TransferFrom) 40_000  ← DEFAULT_TOKEN_TRANSFER_GAS
-        // hop1 pool gas                        100_000
-        // hop2 pool gas                        100_000
-        // fee output transfer (last hop)        60_000  ← not in OUTPUT_TO_ROUTER
-        assert_eq!(gas, BigUint::from(300_000u64));
     }
 
     #[test]

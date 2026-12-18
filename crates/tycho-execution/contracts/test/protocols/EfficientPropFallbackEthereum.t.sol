@@ -41,7 +41,7 @@ contract EfficientPropDoorFallbackEthereumForkTest is TestUtils, Constants {
     using SafeERC20 for IERC20;
 
     /// The `fallback` row `executor_addresses.json` lists for Ethereum.
-    address constant EXECUTOR = 0x355d1D7bd40330c235e1132de8D2314b956584c9;
+    address constant EXECUTOR = 0x71990c2e2124e6A50283A2F906B3D2E7B9141804;
     /// `FallbackProtocol.UniswapV2` and `UniswapV3`, the byte before the
     /// pool in the swap data.
     uint8 constant UNISWAP_V2 = 0;

@@ -192,7 +192,7 @@ pub(super) struct UniswapV4UserData {
 }
 
 impl UniswapV4UserData {
-    fn from_swap_user_data(user_data: Option<&Bytes>) -> Result<Self, EncodingError> {
+    pub(super) fn from_swap_user_data(user_data: Option<&Bytes>) -> Result<Self, EncodingError> {
         match user_data {
             Some(bytes) if !bytes.is_empty() => serde_json::from_slice(bytes).map_err(|e| {
                 EncodingError::FatalError(format!("Invalid UniswapV4 user_data JSON: {}", e))
@@ -296,7 +296,7 @@ mod tests {
             origin: None,
         };
         let encoder = UniswapV4SwapEncoder::new(
-            Bytes::from("0xF62849F9A0B5Bf2913b396098F7c7019b51A820a"),
+            Bytes::from("0xE79ABa453C638458a49af2c18bEE8a0ea684dF10"),
             Chain::Ethereum,
             None,
         )
@@ -461,7 +461,7 @@ mod tests {
         );
 
         let encoder = UniswapV4SwapEncoder::new(
-            Bytes::from("0xF62849F9A0B5Bf2913b396098F7c7019b51A820a"),
+            Bytes::from("0xE79ABa453C638458a49af2c18bEE8a0ea684dF10"),
             Chain::Ethereum,
             None,
         )
@@ -732,7 +732,7 @@ mod tests {
             // - ANGSTROM_API_URL (optional)
             // - ANGSTROM_BLOCKS_IN_FUTURE (optional)
             let encoder = UniswapV4SwapEncoder::new(
-                Bytes::from("0xF62849F9A0B5Bf2913b396098F7c7019b51A820a"),
+                Bytes::from("0xE79ABa453C638458a49af2c18bEE8a0ea684dF10"),
                 Chain::Ethereum,
                 Some(HashMap::from([(
                     "angstrom_hook_address".to_string(),

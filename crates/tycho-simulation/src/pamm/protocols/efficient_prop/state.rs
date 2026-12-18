@@ -1,6 +1,9 @@
-use std::{any::Any, collections::HashMap, num::NonZeroU64, time::Instant};
+use std::{any::Any, collections::HashMap, num::NonZeroU64, sync::Arc, time::Instant};
 
-use alloy::primitives::{address, Address, U256};
+use alloy::{
+    primitives::{Address, B256, U256},
+    rpc::types::state::StateOverride,
+};
 use num_bigint::BigUint;
 use serde::{Deserialize, Serialize};
 use tycho_common::{
@@ -22,8 +25,8 @@ use crate::{
     pamm::protocols::efficient_prop::ladder::{FillPath, Ladder, Refusal},
 };
 
-/// What a listing's fill reads besides its operator's word, which the gas charged follows (see
-/// [`swap_gas`]).
+/// What a listing's fill reads besides its operator's word: a gas class, which figures measured on
+/// the front's fills would follow.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum FillReads {
@@ -35,11 +38,9 @@ pub(super) enum FillReads {
     GuardedSource,
 }
 
-/// The chain a state's fills land on, whose measured figures ([`swap_gas`]) it may be charged:
-/// Ethereum's alone were measured on the deployed build. A fill on Base reads its word from the
-/// maker's stored push, one on Ethereum or BNB Chain consumes the word its maker's update landed
-/// in the block, and each chain's tokens and pools cost their own, so no chain's figure stands
-/// for another's.
+/// The chain a state's fills land on. A fill on Base reads its word from the maker's stored push,
+/// one on Ethereum or BNB Chain consumes the word its maker's update landed in the block, and each
+/// chain's tokens and pools cost their own, so no chain's figure stands for another's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum GasChain {
@@ -48,10 +49,9 @@ pub(super) enum GasChain {
     Bnb,
 }
 
-/// Where a listing's pair sits in its pool, which the gas charged follows (see [`swap_gas`]): the
-/// pool settles its hook pair by one route and any other pair by another, and on Ethereum a pair
-/// without the pool's asset costs other figures than one with it, and one with it costs by whether
-/// the input is the asset.
+/// Where a listing's pair sits in its pool, a gas class: the pool settles its hook pair by one
+/// route and any other pair by another, and a pair without the pool's asset costs other figures
+/// than one with it, and one with it costs by whether the input is the asset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum PairPlace {
@@ -78,145 +78,55 @@ impl PairPlace {
     }
 }
 
-/// Gas on Ethereum of the router's delegatecall of `PropAMMExecutor.swap` into a listing door,
-/// selling base, on a listing of its pool's hook pair whose fill reads a price source that is not
-/// guarded (a PRINT listing bound to its pair's own price contract): the door's `swap`, the front's
-/// fill behind it, which consumes the quote its maker's update landed earlier in the same block and
-/// reads the pair's print, and the pool's payout to the receiver. The router's own transfer of
-/// the input to the door, and any transfer of the output after the swap, are charged by
-/// tycho-execution's gas estimator.
-///
-/// Every Ethereum figure here was measured the same way, with real transactions on a fork of
-/// Ethereum holding the deployed build (front `0x0000…AcD6`), through Ethereum's
-/// `PropAMMExecutor` (`0xc196…E4fa`):
-/// - each fill sent right behind its block's relay entries, the only fill of its side in the block;
-/// - the receiver already holding the output token;
-/// - the call's gas less the refund the fill earns as the only fill of its transaction, which is
-///   what the taker pays: the router's transfer writes the door's balance of the input from zero
-///   and the fill clears it, 19,900, the refund counter of every custody fill traced (wstETH, WETH,
-///   USDC and USDT paid in). A fifth of the transaction's gas caps a refund; on the smallest
-///   single-fill transaction traced that cap was 38,823, so it does not bind;
-/// - from a pool whose custody holds the output, so the fill calls no lender.
-///
-/// Each constant is the least such fill seen across every run and size, through the executor on
-/// the fork and in tycho-execution's own fork test, less that refund, so that no figure charges
-/// a first fill in a fresh block more than its transaction pays for it. The call itself uses the
-/// figure plus the refund before the transaction ends: a gas limit is sized from that sum.
-///
-/// The hook pair's two were measured on 24 Nov on a pool of wstETH and WETH alone, its
-/// wstETH/WETH listing in no credit mode: 105,899 selling wstETH and 106,520 buying it. The
-/// figure follows the listing's credit mode, not its pool's lenders: the same pool with a lender
-/// bound and unused cost within 16 gas of them, while the same pair on a pool whose listing is in
-/// credit mode 2 cost 118,009 and 113,527 from custody (the front's read of the pool's room, and
-/// the input passing through the door), which is why a listing in a credit mode is charged its
-/// configured figures ([`CreditGas`]) and never these. A hook pair of other tokens spends what
-/// their own transfers cost and is not charged these ([`ETHEREUM_MEASURED`]).
-///
-/// Same-size first fills vary by up to about 500 gas from run to run, and other sizes cost up to
-/// about 1,100 more, so a fill may spend up to about that much more than it is charged. A second
-/// fill of the same side in one block costs about 500 less. A fill of the word the maker's update
-/// landed in the block before, where the listing and the word carry, costs about 2,400 more than
-/// a first fill in the update's own block; that is not charged.
-pub(super) const ETHEREUM_SELL_BASE_PRINT_SWAP_GAS: u64 = 105_899;
+/// On-chain `poolCodeVersion()` answered by the current pool build (`FLAMM.sol`).
+#[cfg(test)]
+pub(super) const POOL_CODE_VERSION_CURRENT: u32 = 3;
 
-/// Gas of the same call buying base: see [`ETHEREUM_SELL_BASE_PRINT_SWAP_GAS`].
-pub(super) const ETHEREUM_BUY_BASE_PRINT_SWAP_GAS: u64 = 106_520;
+/// Measured direct-fill class gas for one `(poolCodeVersion(), GasChain, PairPlace)` entry,
+/// measured on a fork through `PropAMMExecutor`.
+pub(super) type ClassGasEntry = (u32, GasChain, PairPlace, DirectionGas);
 
-/// Ethereum's wstETH, the base of three of the pairs measured there.
-const ETHEREUM_WSTETH: Address = address!("7f39C581F595B53c5cb19bD0b3f8dA6c935E2Ca0");
+/// Measured direct-fill class gas keyed on the listing pool's on-chain `poolCodeVersion()`.
+/// Empty until measured on the deployed release build; any missing or unknown `poolCodeVersion()`
+/// fails closed (`None`), so a listing is served only where explicit listing gas (`CreditGas`) or
+/// the fallback router applies.
+pub(super) const CLASS_GAS_TABLE: &[ClassGasEntry] = &[];
 
-/// Ethereum's WETH.
-const ETHEREUM_WETH: Address = address!("C02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2");
-
-/// Ethereum's USDT.
-const ETHEREUM_USDT: Address = address!("dAC17F958D2ee523a2206206994597C13D831ec7");
-
-/// Ethereum's USDC.
-const ETHEREUM_USDC: Address = address!("A0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48");
-
-/// A pair measured on Ethereum at a place of its pool: `(selling base, buying base)`.
-struct MeasuredPair {
-    place: PairPlace,
-    base: Address,
-    quote: Address,
-    gas: (u64, u64),
-}
-
-/// Every pair measured on the deployed build on Ethereum, each a listing in no credit mode reading
-/// a price source that is not guarded, measured as [`ETHEREUM_SELL_BASE_PRINT_SWAP_GAS`]:
-/// - wstETH/WETH, its pool's hook pair, on a pool of those two tokens;
-/// - on a pool of wstETH, WETH, USDC and USDT, past the hook pair: wstETH/USDC, 126,434 selling
-///   wstETH and 125,271 buying it; wstETH/USDT, 131,620 and 126,449; and USDT/USDC, neither the
-///   pool's asset, 134,412 selling USDT and 138,945 buying it.
-///
-/// A fill spends what its own tokens' transfers and its own pool cost: wstETH/USDT costs about
-/// 5,200 more than wstETH/USDC selling wstETH (USDT's transfer out of the pool against USDC's).
-/// So a figure stands for its own pair, with the same base, at its own place, and for nothing
-/// else. A listing of any other pair, of a measured pair at another place, or reading only its
-/// word (no listing of the deployed build does, so that class was never measured on it) has no
-/// figure here: it is served only where the caller names its gas
-/// ([`EfficientPropFeedBuilder::credit_listing`]), and left out otherwise rather than charged
-/// another pair's figure, which may be over what it spends.
-///
-/// [`EfficientPropFeedBuilder::credit_listing`]:
-/// crate::pamm::protocols::efficient_prop::EfficientPropFeedBuilder::credit_listing
-const ETHEREUM_MEASURED: [MeasuredPair; 4] = [
-    MeasuredPair {
-        place: PairPlace::HookPair,
-        base: ETHEREUM_WSTETH,
-        quote: ETHEREUM_WETH,
-        gas: (ETHEREUM_SELL_BASE_PRINT_SWAP_GAS, ETHEREUM_BUY_BASE_PRINT_SWAP_GAS),
-    },
-    MeasuredPair {
-        place: PairPlace::PastWithAsset,
-        base: ETHEREUM_WSTETH,
-        quote: ETHEREUM_USDC,
-        gas: (126_434, 125_271),
-    },
-    MeasuredPair {
-        place: PairPlace::PastWithAsset,
-        base: ETHEREUM_WSTETH,
-        quote: ETHEREUM_USDT,
-        gas: (131_620, 126_449),
-    },
-    MeasuredPair {
-        place: PairPlace::PastWithoutAsset,
-        base: ETHEREUM_USDT,
-        quote: ETHEREUM_USDC,
-        gas: (134_412, 138_945),
-    },
-];
-
-/// The figures a listing whose fill reads `reads`, whose pair of `base` and `quote` sits at `pair`
-/// in its pool, is charged on `chain` where no gas is named for it: `(selling base, buying base)`.
-///
-/// On Ethereum, its own pair's measured figures ([`ETHEREUM_MEASURED`]), and none for any other
-/// listing. On Base and BNB Chain, none: no fill of the deployed build has been measured there,
-/// so a listing there is served only where its caller names its gas
-/// ([`EfficientPropFeedBuilder::credit_listing`]).
-///
-/// [`EfficientPropFeedBuilder::credit_listing`]:
-/// crate::pamm::protocols::efficient_prop::EfficientPropFeedBuilder::credit_listing
-pub(super) fn swap_gas(
+/// Looks up measured direct-fill class gas in `table` for `pool_code_version`, `chain`, and
+/// `pair`. Fails closed (`None`) for `None`, unknown versions, and unmeasured classes.
+fn class_gas_in(
+    table: &[ClassGasEntry],
+    pool_code_version: Option<u32>,
     chain: GasChain,
-    reads: FillReads,
     pair: PairPlace,
-    base: &Bytes,
-    quote: &Bytes,
-) -> Option<(u64, u64)> {
-    match chain {
-        GasChain::Ethereum if reads == FillReads::Source => ETHEREUM_MEASURED
-            .iter()
-            .find(|measured| {
-                measured.place == pair &&
-                    base.as_ref() == measured.base.as_slice() &&
-                    quote.as_ref() == measured.quote.as_slice()
-            })
-            .map(|measured| measured.gas),
-        GasChain::Ethereum | GasChain::Base | GasChain::Bnb => None,
-    }
+) -> Option<DirectionGas> {
+    let version = pool_code_version?;
+    table
+        .iter()
+        .find(|&&(entry_version, entry_chain, entry_pair, _)| {
+            entry_version == version && entry_chain == chain && entry_pair == pair
+        })
+        .map(|&(_, _, _, gas)| gas)
 }
 
+/// Looks up measured direct-fill class gas for a listing pool's on-chain `poolCodeVersion()`.
+pub(super) fn class_gas(
+    pool_code_version: Option<u32>,
+    chain: GasChain,
+    pair: PairPlace,
+) -> Option<DirectionGas> {
+    class_gas_in(CLASS_GAS_TABLE, pool_code_version, chain, pair)
+}
+
+/// No fill of the front this integration reads has been measured on any chain yet, so no listing
+/// is charged a figure of this crate's own: sent direct, a listing is served only where its caller
+/// names its gas ([`EfficientPropFeedBuilder::credit_listing`]); on Ethereum, through the fallback
+/// router, it is charged that path's figure (`FALLBACK_SWAP_GAS`). The figures of the front's gas
+/// gate, measured on its deploy, belong here: what each pair at each place costs selling and
+/// buying its base.
+///
+/// [`EfficientPropFeedBuilder::credit_listing`]:
+/// crate::pamm::protocols::efficient_prop::EfficientPropFeedBuilder::credit_listing
 /// One gas figure each direction: selling base for quote, and buying base with quote.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirectionGas {
@@ -266,7 +176,8 @@ pub(super) const LAST_CUSTODY_FILL_REFUND: u64 = 9_600;
 /// [`FALLBACK_V2_QUOTE_GAS`] or [`FALLBACK_V3_QUOTE_GAS`]), so that the sum is never over what the
 /// swap costs on either kind of pool measured.
 ///
-/// Measured on 24 Nov with real transactions on a fork of Ethereum holding the deployed build,
+/// Measured on 24 Nov with real transactions on a fork of Ethereum holding the earlier build,
+/// which this integration no longer reads (see [`FALLBACK_MEASURED_ON`]),
 /// through the `PropAMMFallbackExecutor` (`0x355d…84c9`) and the router (`0xA4bC…f633`) deployed
 /// there, beside the same fill through `PropAMMExecutor`, and stated as that fill's charge plus
 /// the difference between the two receipts:
@@ -305,8 +216,36 @@ pub(super) const FALLBACK_V3_QUOTE_GAS: u64 = 30_000;
 /// [`FALLBACK_SWAP_GAS`]).
 pub(super) const FALLBACK_DOOR_FILL_EXTRA_GAS: (u64, u64) = (48_794, 74_415);
 
+/// The front implementations [`FALLBACK_SWAP_GAS`], [`FALLBACK_DOOR_FILL_EXTRA_GAS`],
+/// [`FIRST_BALANCE_WRITE_GAS`], [`LAST_CUSTODY_FILL_REFUND`] and [`CUSTODY_FILL_REFUND`] were
+/// measured on, through the fallback executor and router tycho-execution's config names now.
+/// Empty: those figures are of the earlier build, through an executor and a router config has
+/// replaced, and none was measured on the front this integration reads. A feed through the
+/// fallback router builds only for a deployment whose implementations are all listed here, so add
+/// one with figures measured on that build through the configured executor and router, not
+/// before.
+pub(super) const FALLBACK_MEASURED_ON: &[Address] = &[];
+
+/// Whether the fallback router's gas figures were measured on `implementation`
+/// ([`FALLBACK_MEASURED_ON`]). The tests' fake front stands in for a measured one, so that the
+/// tests of the path can run.
+pub(super) fn fallback_measured_on(implementation: &Address) -> bool {
+    FALLBACK_MEASURED_ON.contains(implementation) || is_the_fake_front(implementation)
+}
+
+#[cfg(test)]
+fn is_the_fake_front(implementation: &Address) -> bool {
+    *implementation == super::test_support::IMPLEMENTATION
+}
+
+#[cfg(not(test))]
+fn is_the_fake_front(_implementation: &Address) -> bool {
+    false
+}
+
 /// What a custody fill's call uses before its transaction ends beyond what it costs it: the
-/// refund counter of every custody fill traced (see [`ETHEREUM_SELL_BASE_PRINT_SWAP_GAS`]).
+/// refund counter of every custody fill traced, the router's transfer writing the door's balance
+/// of the input from zero and the fill clearing it.
 pub(super) const CUSTODY_FILL_REFUND: u64 = 19_900;
 
 /// What a listing's fills were measured to cost beside the charge of each swap, published with
@@ -346,14 +285,15 @@ const fn with_headroom(gas: u64) -> u64 {
 /// The gas a credit listing's fills are charged, measured on that listing's own pool: one figure
 /// for a fill its pool's custody fills, and one for a fill through the pool's credit route, each
 /// direction. Measure each with real transactions through the chain's `PropAMMExecutor`, as the
-/// Ethereum figures were (the call's gas less the refund its transaction earns as a single fill,
-/// read from a trace of that transaction), on the chain the listing is served on: a custody fill of
-/// each side, and a routed one of each side, each on a pool holding some of both tokens
-/// ([`FIRST_BALANCE_WRITE_GAS`] is added to a custody fill where it holds none of the input).
-/// On the first Ethereum pool's wstETH/WETH listing (credit mode 2, Morpho Blue, measured 24 Nov
-/// on a fork of the deployed contracts): custody 117,990 selling wstETH and 113,508 buying it
-/// (137,890 and 133,408 before a refund of 19,900), route 824,095 and 932,904 (908,514 and
-/// 1,017,323 before refunds of 84,400, each less 19 for the difference between the two meters
+/// Ethereum figures were (the gas of the executor's `swap` frame, the door's `swap` call and
+/// what it calls, not the router call and not the transaction, less the refund its transaction
+/// earns as a single fill, read from a trace of that transaction), on the chain the listing is
+/// served on: a custody fill of each side, and a routed one of each side, each on a pool holding
+/// some of both tokens (`FIRST_BALANCE_WRITE_GAS` is added to a custody fill where it holds none
+/// of the input). On the first Ethereum pool's wstETH/WETH listing (credit mode 2, Morpho Blue,
+/// measured 24 Nov on a fork of the deployed contracts): custody 117,990 selling wstETH and 113,508
+/// buying it (137,890 and 133,408 before a refund of 19,900), route 824,095 and 932,904 (908,514
+/// and 1,017,323 before refunds of 84,400, each less 19 for the difference between the two meters
 /// used). Each is the least seen over the states run: no loan and a loan open, the pool holding
 /// none of the borrowed token (925,553 to 925,593 before a refund of 99,500) and some of it, a
 /// route the pool's custody covers in part, which is the cheapest. A purchase of wstETH past
@@ -372,7 +312,9 @@ const fn with_headroom(gas: u64) -> u64 {
 /// their own, so no constant serves every pool. In credit mode 2, a pool past its first borrow
 /// routes every bid until a flush proves it debt-free, so its bids cost the route's figure for most
 /// of its life. In mode 3 every size the pool's switches let route is routed, those its custody
-/// fills whole too: those draw nothing and are charged the route's figure, more than they spend.
+/// fills whole too, which draw nothing at the lender: name a mode 3 listing's route figures from
+/// a routed fill its custody covers whole, so that no size is charged above its fill. A fill
+/// that borrows or repays then spends more than it is charged, as the next lines say.
 /// One route figure a side stands for every path the route takes (a borrow, a repay, the pool's
 /// first borrow): a dearer path is under-charged, which the figure's measurement states.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -386,7 +328,7 @@ pub struct CreditGas {
     /// limit (`gas_limit_addition`) only where its gas names it, and the book of a listing in no
     /// credit mode sizes its limit from it where it is over the custody fill and its refund.
     /// Never under the dearest of the four charges and the least refund
-    /// ([`Self::least_before_refunds`]).
+    /// (`Self::least_before_refunds`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub most_before_refunds: Option<NonZeroU64>,
 }
@@ -482,10 +424,18 @@ impl PartialEq for Deadline {
 
 impl Eq for Deadline {}
 
+/// The furthest a [`Deadline`]'s instant stands from now.
+const MAX_DEADLINE_AHEAD: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
 impl Deadline {
     /// `unix_ms`, on the wall clock that reads `now_ms` now.
     pub(super) fn at_unix_ms(unix_ms: u64, now_ms: u64) -> Self {
-        let at = Instant::now() + std::time::Duration::from_millis(unix_ms.saturating_sub(now_ms));
+        // A deadline further off than a day is held at a day: a side lives seconds, and a stamp
+        // past the clock's range must not panic the sum. `unix_ms` stays exact.
+        let wait = std::time::Duration::from_millis(unix_ms.saturating_sub(now_ms))
+            .min(MAX_DEADLINE_AHEAD);
+        let now = Instant::now();
+        let at = now.checked_add(wait).unwrap_or(now);
         Self { at, unix_ms }
     }
 }
@@ -525,6 +475,32 @@ mod until_ms {
     }
 }
 
+/// The block a book on a chain whose builders land makers' updates (Ethereum, BNB Chain) was
+/// priced for, and the overrides its doors were asked under there. A consumer that simulates a
+/// swap of the book meets the context its quotes were read in by running it in this block's
+/// context (its number and time, as a block override), on the state after the block before it,
+/// under this state override: on the mined head alone, without them, the door refuses (`NoWord`)
+/// or fills at another block's word.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PricedBlock {
+    /// The block's number: the one after the node's latest at the read.
+    pub number: u64,
+    /// The block's time, Unix seconds, as the block override set it.
+    pub timestamp: u64,
+    /// The hash of the node's latest block at the read, the block the doors were asked after
+    /// (the one before `number`), where the node named it; `None` where it did not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_hash: Option<B256>,
+    /// On BNB Chain, where the front's clock reads the millisecond precompile, the block
+    /// override's `prevRandao`, which the node takes as the block's millisecond remainder (below
+    /// 1000) and the precompile answers as its sub-second; `None` elsewhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_randao: Option<B256>,
+    /// The state override the doors were asked under: per account its `stateDiff`, and a
+    /// `balance` and `nonce` where the builder's state map named them.
+    pub state_override: StateOverride,
+}
+
 /// One listing door as the door quoted it at one block: its pair, and each side's quotes at the
 /// sizes sampled.
 ///
@@ -547,16 +523,20 @@ pub struct EfficientPropState {
     /// Selling quote for base.
     #[debug("{{ most: {:?} }}", ask.last())]
     pub(super) ask: Ladder,
-    /// What a fill reads besides the word, which the gas charged follows (see [`swap_gas`]).
+    /// What a fill reads besides the word, a gas class.
     pub(super) reads: FillReads,
-    /// Where the listing's pair sits in its pool, which the gas charged follows (see
-    /// [`swap_gas`]).
+    /// Where the listing's pair sits in its pool, a gas class.
     pub(super) pair: PairPlace,
-    /// The chain whose measured figures the gas charged follows (see [`swap_gas`]).
+    /// The chain the listing's fills land on.
     pub(super) gas_chain: GasChain,
-    /// On a credit listing, the gas configured for its fills, which every swap of it is charged in
-    /// place of [`swap_gas`], by the path its size takes. Absent from the serialized state of any
-    /// other listing.
+    /// The listing pool's on-chain `poolCodeVersion()`, keying direct-fill class gas
+    /// ([`class_gas`]). Absent (`None`) or unknown versions fail closed unless explicit listing
+    /// gas or the fallback router applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) pool_code_version: Option<u32>,
+    /// The gas named for the listing's fills, which every swap of it is charged by the path its
+    /// size takes (on a credit listing, required). Absent from the serialized state of a listing
+    /// named none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) credit: Option<CreditGas>,
     /// Whether the listing's pool held none of the base token when the listing was read, and so
@@ -582,6 +562,12 @@ pub struct EfficientPropState {
     /// The same for the ask.
     #[serde(default = "lapsed", with = "until_ms")]
     pub(super) ask_until: Option<Deadline>,
+    /// On a chain whose builders land makers' updates, the block the state was priced for and
+    /// the overrides its doors were asked under there ([`PricedBlock`]), shared by every state of
+    /// one read. Absent from the serialized state elsewhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[debug(skip)]
+    pub(super) priced_block: Option<Arc<PricedBlock>>,
 }
 
 impl EfficientPropState {
@@ -606,13 +592,35 @@ impl EfficientPropState {
             reads,
             pair,
             gas_chain,
+            pool_code_version: None,
             credit,
             pool_lacks_base: false,
             pool_lacks_quote: false,
             through_fallback: false,
             bid_until: None,
             ask_until: None,
+            priced_block: None,
         }
+    }
+
+    /// This state, priced for the block `priced_block` names under its overrides.
+    pub(super) fn with_priced_block(mut self, priced_block: Option<Arc<PricedBlock>>) -> Self {
+        self.priced_block = priced_block;
+        self
+    }
+
+    /// The block the state was priced for and the overrides its doors were asked under, on a
+    /// chain whose builders land makers' updates; `None` on Base, whose doors are read at the
+    /// node's latest block as it stands.
+    pub fn priced_block(&self) -> Option<&PricedBlock> {
+        self.priced_block.as_deref()
+    }
+
+    /// This state, keyed on its pool's on-chain `poolCodeVersion()` for direct-fill class gas
+    /// lookup ([`class_gas`]).
+    pub(super) fn with_pool_code_version(mut self, pool_code_version: Option<u32>) -> Self {
+        self.pool_code_version = pool_code_version;
+        self
     }
 
     /// This state, charging a custody fill that pays in a token its pool holds none of
@@ -690,29 +698,18 @@ impl EfficientPropState {
         bid + ask
     }
 
-    /// The figures a custody fill is charged where no gas is named for the listing
-    /// ([`swap_gas`]): none on Ethereum for a pair that was not measured.
-    fn measured_gas(&self) -> Option<(u64, u64)> {
-        swap_gas(
-            self.gas_chain,
-            self.reads,
-            self.pair,
-            &self.base_token.address,
-            &self.quote_token.address,
-        )
-    }
-
     /// Whether every fill of this state has a figure to be charged: a feed serves no state
     /// without one.
     pub(super) fn has_gas(&self) -> bool {
-        self.through_fallback || self.credit.is_some() || self.measured_gas().is_some()
+        self.through_fallback ||
+            self.credit.is_some() ||
+            class_gas(self.pool_code_version, self.gas_chain, self.pair).is_some()
     }
 
     /// The gas charged for a swap of `amount` in `direction` whose fill takes `path`, less
     /// [`LAST_CUSTODY_FILL_REFUND`] at the side's largest custody size: through the fallback
-    /// router [`FALLBACK_SWAP_GAS`], else the listing's configured figure for that path, else its
-    /// pair's measured figure ([`swap_gas`]). Fails for a fill with no figure, which no feed
-    /// makes: a routed fill of a state with no credit gas, or a pair not measured on Ethereum.
+    /// router [`FALLBACK_SWAP_GAS`], else the listing's configured figure for that path. Fails for
+    /// a fill with no figure, which no feed makes: a state with no gas named.
     fn gas(
         &self,
         direction: SwapDirection,
@@ -724,8 +721,8 @@ impl EfficientPropState {
         }
         let Some(gas) = self.door_fill_gas(direction, path) else {
             return Err(SimulationError::FatalError(match path {
-                FillPath::Custody => "an Efficient PropAMM listing's pair was not measured on its \
-                                      chain, and its state has no gas named to charge it"
+                FillPath::Custody => "an Efficient PropAMM listing's state has no gas named to \
+                                      charge it"
                     .into(),
                 FillPath::Route => "an Efficient PropAMM side fills through a credit route, but \
                                     its state has no credit gas to charge it"
@@ -746,21 +743,20 @@ impl EfficientPropState {
     }
 
     /// What a fill at the door in `direction` taking `path` costs its transaction sent direct:
-    /// the listing's configured figure for that path, else its pair's measured figure
-    /// ([`swap_gas`]), and [`FIRST_BALANCE_WRITE_GAS`] where a custody fill pays into a pool
-    /// holding none of its input. `None` for a fill with no figure.
+    /// the listing's configured figure for that path, or for a custody fill its pool's measured
+    /// class gas keyed on `poolCodeVersion()` ([`class_gas`]), and [`FIRST_BALANCE_WRITE_GAS`]
+    /// where a custody fill pays into a pool holding none of its input. `None` for a fill with no
+    /// figure or an unknown `poolCodeVersion()`.
     fn door_fill_gas(&self, direction: SwapDirection, path: FillPath) -> Option<u64> {
-        let gas = match (self.credit, path) {
-            (Some(credit), FillPath::Custody) => credit.custody.of(direction),
-            (Some(credit), FillPath::Route) => credit.route.of(direction),
-            (None, FillPath::Custody) => {
-                let (sell_gas, buy_gas) = self.measured_gas()?;
-                match direction {
-                    SwapDirection::BaseToQuote => sell_gas,
-                    SwapDirection::QuoteToBase => buy_gas,
-                }
-            }
-            (None, FillPath::Route) => return None,
+        let gas = match path {
+            FillPath::Custody => self
+                .credit
+                .map(|credit| credit.custody.of(direction))
+                .or_else(|| {
+                    class_gas(self.pool_code_version, self.gas_chain, self.pair)
+                        .map(|gas| gas.of(direction))
+                })?,
+            FillPath::Route => self.credit?.route.of(direction),
         };
         // A fill inside custody pays its input into the pool, where it stays. A routed one moves
         // its tokens through the pool: a balance written from zero is cleared again and most of
@@ -983,7 +979,7 @@ impl ProtocolSim for EfficientPropState {
 
 #[cfg(test)]
 mod tests {
-    use alloy::primitives::U256;
+    use alloy::primitives::{address, Address, U256};
     use rstest::rstest;
 
     use super::*;
@@ -1078,101 +1074,23 @@ mod tests {
         }
     }
 
-    /// On Ethereum a listing is charged the figures measured on its own pair, with the same base,
-    /// at its own place, reading a source that is not guarded; any other has none, is refused by
-    /// the state and is left out by the feed unless its gas is named. Through the fallback router
-    /// every listing is charged the one figure of that path.
+    /// On Ethereum no pair has a figure of this crate's own: a listing with no gas named is refused
+    /// by the state and left out by the feed, whatever its pair and its place, sent direct.
+    /// Through the fallback router every listing is charged the one figure of that path.
     #[rstest]
-    #[case::wsteth_weth_on_the_hook_pair(
-        FillReads::Source,
-        PairPlace::HookPair,
-        ETHEREUM_WSTETH,
-        ETHEREUM_WETH,
-        Some((105_899, 106_520))
-    )]
-    #[case::wsteth_usdc_past_it(
-        FillReads::Source,
-        PairPlace::PastWithAsset,
-        ETHEREUM_WSTETH,
-        ETHEREUM_USDC,
-        Some((126_434, 125_271))
-    )]
-    #[case::wsteth_usdt_past_it(
-        FillReads::Source,
-        PairPlace::PastWithAsset,
-        ETHEREUM_WSTETH,
-        ETHEREUM_USDT,
-        Some((131_620, 126_449))
-    )]
-    #[case::usdt_usdc_without_the_asset(
-        FillReads::Source,
-        PairPlace::PastWithoutAsset,
-        ETHEREUM_USDT,
-        ETHEREUM_USDC,
-        Some((134_412, 138_945))
-    )]
-    #[case::the_other_way_round(
-        FillReads::Source,
-        PairPlace::PastWithoutAsset,
-        ETHEREUM_USDC,
-        ETHEREUM_USDT,
-        None
-    )]
-    #[case::a_measured_pair_at_another_place(
-        FillReads::Source,
-        PairPlace::HookPair,
-        ETHEREUM_WSTETH,
-        ETHEREUM_USDC,
-        None
-    )]
-    #[case::another_pair_at_a_measured_place(
-        FillReads::Source,
-        PairPlace::HookPair,
-        ETHEREUM_WETH,
-        ETHEREUM_USDC,
-        None
-    )]
-    #[case::reading_only_its_word(
-        FillReads::Word,
-        PairPlace::HookPair,
-        ETHEREUM_WSTETH,
-        ETHEREUM_WETH,
-        None
-    )]
-    #[case::reading_a_guarded_source(
-        FillReads::GuardedSource,
-        PairPlace::HookPair,
-        ETHEREUM_WSTETH,
-        ETHEREUM_WETH,
-        None
-    )]
-    fn on_ethereum_only_a_measured_pair_has_a_figure(
-        #[case] reads: FillReads,
-        #[case] pair: PairPlace,
-        #[case] base: Address,
-        #[case] quote: Address,
-        #[case] gas: Option<(u64, u64)>,
+    fn on_ethereum_a_listing_with_no_gas_named_is_charged_only_through_the_fallback_router(
+        #[values(FillReads::Word, FillReads::Source, FillReads::GuardedSource)] reads: FillReads,
+        #[values(PairPlace::HookPair, PairPlace::PastWithAsset)] pair: PairPlace,
     ) {
-        let mut state = weth_usdc_state();
-        (state.base_token, state.quote_token) = (token(base), token(quote));
+        let mut state = wsteth_weth_state();
         state.reads = reads;
         state.pair = pair;
-        state.gas_chain = GasChain::Ethereum;
         let (base, quote) = (state.base_token.clone(), state.quote_token.clone());
 
         let selling = state.get_amount_out(amount(500_000_000_000_000_000), &base, &quote);
-        let buying = state.get_amount_out(amount(1_505_000_000), &quote, &base);
 
-        assert_eq!(state.has_gas(), gas.is_some());
-        match gas {
-            Some((sell, buy)) => {
-                assert_eq!((selling.unwrap().gas, buying.unwrap().gas), (amount(sell), amount(buy)))
-            }
-            None => {
-                assert!(matches!(selling, Err(SimulationError::FatalError(_))), "{selling:?}");
-                assert!(matches!(buying, Err(SimulationError::FatalError(_))), "{buying:?}");
-            }
-        }
+        assert!(!state.has_gas());
+        assert!(matches!(selling, Err(SimulationError::FatalError(_))), "{selling:?}");
         let through_fallback = state.with_fallback_router(true);
         assert!(through_fallback.has_gas());
         assert_eq!(
@@ -1184,8 +1102,20 @@ mod tests {
         );
     }
 
-    /// A wstETH/WETH state on Ethereum's hook pair, reading a source: 105,899 selling the base
-    /// and 106,520 buying it.
+    /// A stamp past the clock's range holds a day ahead and does not panic, its Unix time exact.
+    #[test]
+    fn a_deadline_stamped_past_the_clocks_range_does_not_overflow() {
+        let deadline = Deadline::at_unix_ms(u64::MAX, 0);
+
+        assert_eq!(deadline.unix_ms, u64::MAX);
+        assert!(deadline.at > Instant::now());
+    }
+
+    /// Ethereum's wstETH and WETH.
+    const ETHEREUM_WSTETH: Address = address!("7f39C581F595B53c5cb19bD0b3f8dA6c935E2Ca0");
+    const ETHEREUM_WETH: Address = address!("C02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2");
+
+    /// A wstETH/WETH state on Ethereum's hook pair, reading a source, no gas named.
     fn wsteth_weth_state() -> EfficientPropState {
         let mut state = weth_usdc_state();
         (state.base_token, state.quote_token) = (token(ETHEREUM_WSTETH), token(ETHEREUM_WETH));
@@ -1261,14 +1191,6 @@ mod tests {
     /// is over its custody fill and the refund; a listing with no figure of its own names
     /// neither.
     #[rstest]
-    // 106,520; (106,520 + 19,900) * 1.25.
-    #[case::a_measured_pair(wsteth_weth_state(), false, (Some(106_520), Some(158_025)))]
-    // 106,520 + 16,964 buying into a pool with no WETH; (123,484 + 19,900) * 1.25.
-    #[case::a_pool_holding_none_of_the_quote(
-        wsteth_weth_state().with_pool_lacking(false, true),
-        false,
-        (Some(123_484), Some(179_230))
-    )]
     // 1,134,823 * 1.25, rounded up.
     #[case::a_credit_listing_naming_its_dearest_fill(
         first_pool_state_naming(1_134_823),
@@ -1319,12 +1241,6 @@ mod tests {
         false,
         (Some(97_033), Some(280_519))
     )]
-    // At least 106,520 + 48,794 - 40,000 - 8,000; (106,520 + 74,415 + 19,900) * 1.25, rounded up.
-    #[case::a_measured_pair_through_the_fallback_router(
-        wsteth_weth_state().with_fallback_router(true),
-        false,
-        (Some(107_314), Some(251_044))
-    )]
     #[case::a_pair_with_no_figure_through_the_fallback_router(
         {
             let mut state = wsteth_weth_state().with_fallback_router(true);
@@ -1360,12 +1276,6 @@ mod tests {
     /// custody sizes alone: the front sends one of those through the route where another fill
     /// takes the pool's balance first.
     #[rstest]
-    #[case::sent_direct(wsteth_weth_state(), false, false)]
-    #[case::through_the_fallback_router(
-        wsteth_weth_state().with_fallback_router(true),
-        false,
-        false
-    )]
     #[case::a_listing_in_no_credit_mode_named_its_gas(
         custody_sizes_alone(weth_usdc_credit_state()),
         false,
@@ -1788,21 +1698,16 @@ mod tests {
     }
 
     /// A state with a routed side and no credit gas, which no feed makes, refuses the routed
-    /// fill rather than charge it a custody fill's gas; on a pair measured on Ethereum its
-    /// custody fills still quote.
+    /// fill rather than charge it a custody fill's gas.
     #[test]
     fn a_routed_side_without_credit_gas_is_refused() {
         let mut state = weth_usdc_credit_state();
         state.credit = None;
-        (state.base_token, state.quote_token) = (token(ETHEREUM_WSTETH), token(ETHEREUM_WETH));
-        state.reads = FillReads::Source;
         let (base, quote) = (state.base_token.clone(), state.quote_token.clone());
 
         let routed = state.get_amount_out(amount(500_000_000_000_000_000), &base, &quote);
-        let custody = state.get_amount_out(amount(50_000_000_000_000_000), &base, &quote);
 
         assert!(matches!(routed, Err(SimulationError::FatalError(_))), "{routed:?}");
-        assert_eq!(custody.unwrap().gas, amount(ETHEREUM_SELL_BASE_PRINT_SWAP_GAS));
     }
 
     /// A credit state round-trips with its route marks and its gas; a state of any other listing
@@ -1837,5 +1742,35 @@ mod tests {
         let back: Box<dyn ProtocolSim> = serde_json::from_str(&json).unwrap();
 
         assert!(back.eq(state.as_ref()));
+    }
+
+    #[test]
+    fn class_gas_keys_on_pool_code_version_and_fails_closed() {
+        for version in
+            [None, Some(0), Some(POOL_CODE_VERSION_CURRENT), Some(POOL_CODE_VERSION_CURRENT + 1)]
+        {
+            assert_eq!(class_gas(version, GasChain::Ethereum, PairPlace::HookPair), None);
+        }
+
+        let measured = direction_gas(100_000, 102_000);
+        let table =
+            [(POOL_CODE_VERSION_CURRENT, GasChain::Ethereum, PairPlace::HookPair, measured)];
+        assert_eq!(
+            class_gas_in(
+                &table,
+                Some(POOL_CODE_VERSION_CURRENT),
+                GasChain::Ethereum,
+                PairPlace::HookPair
+            ),
+            Some(measured)
+        );
+        for unknown in [None, Some(0), Some(2), Some(POOL_CODE_VERSION_CURRENT + 1), Some(u32::MAX)]
+        {
+            assert_eq!(
+                class_gas_in(&table, unknown, GasChain::Ethereum, PairPlace::HookPair),
+                None,
+                "unknown poolCodeVersion {unknown:?} must fail closed"
+            );
+        }
     }
 }

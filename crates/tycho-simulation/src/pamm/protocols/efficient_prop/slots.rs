@@ -7,8 +7,9 @@
 //!   the block of the last stop; slots 2 and 3 name the registry and the word key. Only the front's
 //!   operations write them;
 //! - slot `0x100 + i`, pair `i`'s quote word: [0-31] the stamp, the block that wrote it, [32-62]
-//!   the desk epoch it was written under, [201] carry, [205] firm state;
-//! - slot `0x200 + i`, pair `i`'s firm word, which counts only where the quote word's bit 205 is
+//!   the desk epoch it was written under, [63] carry, [64-191] the quote, [192-206] its version,
+//!   [252] firm state;
+//! - slot `0x200 + i`, pair `i`'s firm word, which counts only where the quote word's firm bit is
 //!   set.
 //!
 //! `i` is the listing's word index, from the front's `doorView`. A state map's answer covers a
@@ -40,9 +41,9 @@ const QUOTE_BASE: u64 = 0x100;
 /// Pair `i`'s firm word is at this plus `i`.
 const FIRM_BASE: u64 = 0x200;
 /// The quote word's carry bit: the word may fill in the block after its landing.
-const CARRY_BIT: usize = 201;
+const CARRY_BIT: usize = 63;
 /// The quote word's firm state bit: the firm word counts.
-const FIRM_BIT: usize = 205;
+const FIRM_BIT: usize = 252;
 /// The desk word's stopped bit.
 const STOPPED_BIT: usize = 224;
 /// A desk contract's address is the CREATE2 child of the front at this flag or'd with the desk id.
@@ -192,7 +193,7 @@ impl ListingSlots {
     }
 
     /// The slots the listing takes from the answer that covers it with quote word `word`: the
-    /// quote word, and the firm word only where the quote word's bit 205 is set.
+    /// quote word, and the firm word only where the quote word's firm bit is set.
     pub(super) fn claims(&self, word: &B256) -> BTreeSet<B256> {
         let mut claims = BTreeSet::from([self.quote_slot]);
         if U256::from_be_bytes(word.0).bit(FIRM_BIT) {
@@ -204,7 +205,7 @@ impl ListingSlots {
 
 /// Whether the front fills the quote word `word` at block `number`: stamped that block, or the
 /// block before where the listing carries (`carries`: its carry life is set and its fence is not
-/// NONE) and the word does (its bit 201). The stamp keeps a block number's low 32 bits, and the
+/// NONE) and the word does (its bit 63). The stamp keeps a block number's low 32 bits, and the
 /// front counts its age modulo 2^32.
 pub(super) fn fills_at(word: &B256, number: u64, carries: bool) -> bool {
     let age = number.wrapping_sub(u64::from(stamp(word))) & u64::from(u32::MAX);
@@ -231,9 +232,7 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::pamm::protocols::efficient_prop::test_support::{
-        quote_word, vector_desk_word, VECTOR_WORDS,
-    };
+    use crate::pamm::protocols::efficient_prop::test_support::{vector_desk_word, VECTOR_WORDS};
 
     const FRONT: Address = Address::repeat_byte(0xf);
     const CODEHASH: B256 = B256::repeat_byte(0xcc);
@@ -335,34 +334,21 @@ mod tests {
         assert!(!fills_at(&word, number + 2, true));
     }
 
-    /// The encoder the fakes write quote words with agrees with the builder's reference encoder on
-    /// every field a reader reads: stamp, epoch, carry and the firm bit.
-    #[test]
-    fn the_fakes_quote_words_agree_with_the_vectors_on_the_bits_a_reader_reads() {
-        let mask = ((U256::from(1u8) << 63usize) - U256::from(1u8)) |
-            (U256::from(1u8) << 201usize) |
-            (U256::from(1u8) << 205usize);
-        for (_, epoch, hex, number) in VECTOR_WORDS {
-            let vector = U256::from_be_bytes(word(hex).0);
-            let carry = vector.bit(201);
-            let firm = vector.bit(205);
-
-            let built = U256::from_be_bytes(quote_word(number, epoch, carry, firm).0);
-
-            assert_eq!(built & mask, vector & mask, "epoch {epoch}");
-        }
-    }
-
-    /// One block after its stamp a word fills only where the listing carries and the word does:
-    /// slot 7's word carries, slot 0's does not.
+    /// One block after its stamp a word fills only where the listing carries and the word does,
+    /// its bit 63: slot 7's word with it set, slot 0's as it is.
     #[test]
     fn a_word_fills_the_block_after_only_where_listing_and_word_both_carry() {
-        let carrying = word(VECTOR_WORDS[1].2);
+        let carrying = with_bit(word(VECTOR_WORDS[1].2), 63);
         let not_carrying = word(VECTOR_WORDS[0].2);
 
         assert!(fills_at(&carrying, 26_460_202, true));
         assert!(!fills_at(&carrying, 26_460_202, false));
         assert!(!fills_at(&not_carrying, 26_460_201, true));
+    }
+
+    /// `word` with bit `bit` set.
+    fn with_bit(word: B256, bit: usize) -> B256 {
+        B256::from(U256::from_be_bytes(word.0) | (U256::from(1u8) << bit))
     }
 
     /// The 31 bits all count: the epoch 16,847,216 (0x1011170) and 4,464 (0x1170) agree in their
@@ -378,7 +364,7 @@ mod tests {
     }
 
     /// A quote word's bits 63 and above its epoch never stand in for the epoch: bit 62 is the top
-    /// of it, bit 63 is not read.
+    /// of it, bit 63 is the carry.
     #[test]
     fn the_words_epoch_is_bits_32_to_62() {
         let listing = listing(0, desk_word(1));
@@ -391,16 +377,20 @@ mod tests {
         assert!(!listing.under_head_epoch(&B256::from(U256::from(1u8) << 62usize)));
     }
 
-    /// The firm word counts only where the quote word's bit 205 is set: slot 7's word has it.
+    /// The firm word counts only where the quote word's bit 252 is set; the version's bits below it
+    /// (192-206) are no firm state: a word of version 0x2200 is neither carried nor firm.
     #[test]
-    fn the_firm_word_is_claimed_only_under_bit_205() {
+    fn the_firm_word_is_claimed_only_under_bit_252() {
         let seven = listing(7, desk_word(3));
+        let version = with_bit(with_bit(word(VECTOR_WORDS[0].2), 201), 205);
 
-        let with_firm = seven.claims(&word(VECTOR_WORDS[1].2));
-        let without = seven.claims(&word(VECTOR_WORDS[0].2));
+        let with_firm = seven.claims(&with_bit(word(VECTOR_WORDS[1].2), 252));
+        let without = seven.claims(&word(VECTOR_WORDS[1].2));
 
         assert_eq!(with_firm, BTreeSet::from([seven.quote_slot, seven.firm_slot]));
         assert_eq!(without, BTreeSet::from([seven.quote_slot]));
+        assert_eq!(seven.claims(&version), BTreeSet::from([seven.quote_slot]));
+        assert!(!fills_at(&version, 26_460_201, true));
     }
 
     /// Only the pairs' words are not the front's: slots 0 to 3 and every other slot are foreign.

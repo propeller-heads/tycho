@@ -68,6 +68,10 @@ pub(super) enum PollOutcome {
     /// time, 450 ms, before them: a side's life is timed by that block time, and nothing was
     /// served.
     OffCadence,
+    /// On BNB Chain, the front reads the millisecond precompile, which read the head at other
+    /// milliseconds than its header names: the next block's clock cannot be told, and nothing
+    /// was served.
+    ClockUnknown,
     /// On BNB Chain, the wall clock at the poll's end read earlier than the head's milliseconds:
     /// it runs behind the chain's, a side's life would be served past its end, and nothing was
     /// served.

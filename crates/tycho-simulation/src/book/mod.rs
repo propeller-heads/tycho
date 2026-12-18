@@ -129,6 +129,9 @@ pub struct ReceivedAt(pub DateTime<Utc>);
 /// give one provider a different universe or floor. The token map is reference-counted, so
 /// cloning the config for several feeds shares one map.
 ///
+/// A venue's credentials are arguments of that venue's feed builder, beside this config, so the
+/// consumer decides where they are kept.
+///
 /// The transport's own tuning is separate:
 /// [`snapshot_feed::ws::WsFeedConfig`](crate::snapshot_feed::ws::WsFeedConfig)
 /// and [`snapshot_feed::http::HttpFeedConfig`](crate::snapshot_feed::http::HttpFeedConfig).

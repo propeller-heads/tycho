@@ -12,9 +12,7 @@ use crate::encoding::{
 
 /// Encodes a swap on any pAMM implementing the standard `IPropAMM` interface pushed by Titan,
 /// whether its components come from the price level stream, are indexed natively (`biconomy`) or
-/// come from a book feed (`pamm:efficient_prop`, one listing door per component). Efficient pools
-/// (`pamm:flamm`, a book feed too) take the same `swap` call and implement nothing else of
-/// `IPropAMM`.
+/// come from a book feed (`pamm:efficient_prop`, one listing door per component).
 ///
 /// A single generic executor serves all such venues, so the pAMM address travels in the swap data
 /// (packed `pamm ++ token_in ++ token_out`), taken from the component's `pamm_address` static
@@ -156,7 +154,7 @@ mod tests {
         // No door is pinned: the encoding names a placeholder, which the fork test that reads
         // these calldata replaces with the door it is given.
         let door = encode(&keccak256("efficient-prop-door")[12..]);
-        const TEST_EXECUTOR: &str = "92a6649fdcc044da968d94202465578a9371c7b1";
+        const TEST_EXECUTOR: &str = "41c4c22b718af74c42aebd9eae99929f5f322039";
         const BASE_WETH: &str = "4200000000000000000000000000000000000006";
         const BASE_USDC: &str = "833589fcd6edb6e08f4c7c32d4f71b54bda02913";
         let registry = SwapEncoderRegistry::new(Chain::Base)
