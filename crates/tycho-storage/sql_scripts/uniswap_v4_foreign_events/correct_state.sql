@@ -10,9 +10,10 @@
 --   state.csv        external_id,attribute_name,value_hex,deleted
 --   balances.csv     external_id,token_hex,balance_hex
 --
--- Only current rows change. Updated attributes and balances keep their modify_tx and valid_from
--- and record the replaced value in previous_value, so a versioned read at any block from a row's
--- valid_from on returns the corrected value. Rows closed before that keep the wrong values.
+-- Only current rows change. Updated attributes and balances keep their modify_tx, valid_from and
+-- previous_value, which holds the value of the row they replaced; the dry run logs the values they
+-- had. A versioned read at any block from a row's valid_from on returns the corrected value. Rows
+-- closed before that keep the wrong values.
 \set ON_ERROR_STOP on
 
 BEGIN;
@@ -146,8 +147,7 @@ FROM balance_changes
 ORDER BY external_id, token;
 
 UPDATE protocol_state_default psd
-SET attribute_value = sc.correct_value,
-    previous_value = psd.attribute_value
+SET attribute_value = sc.correct_value
 FROM state_changes sc
 WHERE sc.has_current
   AND NOT sc.deleted
@@ -198,7 +198,6 @@ WHERE NOT sc.has_current
 
 UPDATE component_balance_default cbd
 SET new_balance = bc.correct_balance,
-    previous_value = cbd.new_balance,
     balance_float = pg_temp.be_bytes_to_float(bc.correct_balance)
 FROM balance_changes bc
 WHERE cbd.protocol_component_id = bc.component_id

@@ -143,8 +143,8 @@ fn store_protocol_fees(events: Events, store: StoreSetInt64) {
 #[substreams::handlers::map]
 #[allow(clippy::too_many_arguments)]
 fn map_corrections(
-    // Store inputs in get mode do not trigger a module; the clock does, once per block.
-    _clock: Clock,
+    // Store inputs in get mode do not trigger a module; the block does, and gives its hash.
+    block: eth::Block,
     foreign_pools: StoreGetArray<String>,
     foreign_ticks: StoreGetArray<String>,
     first_foreign_blocks: StoreGetInt64,
@@ -239,7 +239,7 @@ fn map_corrections(
         })
         .collect::<Result<_, Error>>()?;
 
-    Ok(Corrections { pools })
+    Ok(Corrections { pools, block_hash: block.hash })
 }
 
 fn parse_address(params: &str) -> Result<Vec<u8>, Error> {

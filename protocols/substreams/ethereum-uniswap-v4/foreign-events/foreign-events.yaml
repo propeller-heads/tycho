@@ -76,7 +76,7 @@ modules:
   - name: map_corrections
     kind: map
     inputs:
-      - source: sf.substreams.v1.Clock
+      - source: sf.ethereum.type.v2.Block
       - store: store_foreign_pools
       - store: store_foreign_ticks
       - store: store_foreign_first_block

@@ -76,4 +76,6 @@ pub struct PoolCorrection {
 pub struct Corrections {
     #[prost(message, repeated, tag = "1")]
     pub pools: ::prost::alloc::vec::Vec<PoolCorrection>,
+    #[prost(bytes = "vec", tag = "2")]
+    pub block_hash: ::prost::alloc::vec::Vec<u8>,
 }

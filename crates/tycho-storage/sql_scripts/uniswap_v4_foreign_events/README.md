@@ -2,7 +2,7 @@
 
 Uniswap V4 pool ids are `keccak256(PoolKey)` and carry no `PoolManager` address, so any contract
 can emit a log with a `PoolManager` event signature and the id of a real pool. `map_events` of
-`ethereum-uniswap-v4` before 0.6.0 (no-hooks 0.5.0, with-hooks 0.10.0) indexed such logs. A
+`ethereum-uniswap-v4` before no-hooks 0.5.0 and with-hooks 0.10.0 indexed such logs. A
 database written by those versions holds wrong current state for every pool that such a
 **foreign log** touched:
 
@@ -30,8 +30,7 @@ block, so the fixed package can continue from there without a resync.
   reuses the stores the indexer's deployment caches, and the reverse.
 - `correct_state.sql`: applies those values to the current rows of one database in one
   transaction, after checking that the extractor's extraction state is at the block the package
-  ran at. It updates differing attributes and balances in place (old value into
-  `previous_value`), closes the current rows of ticks without net liquidity at the block's
+  ran at. It updates differing attributes and balances in place, closes the current rows of ticks without net liquidity at the block's
   timestamp, recreates current rows of ticks a foreign log removed, and recomputes the pools'
   TVL. Versioned reads from a row's `valid_from` on return the corrected value; rows closed
   before that keep the wrong ones. It leaves the balances of Euler hook pools alone, as the
@@ -52,21 +51,22 @@ prod values switched to the fixed package in the same rollout.
 2. Warm the caches, a day ahead on chains with a long history: run `map_corrections` at the
    chain head. This backfills the fixed package's stores and this package's own stores, and
    shows which pools will be corrected. From the repository root, with `SUBSTREAMS_API_TOKEN`
-   set:
+   set, build the way the script does (in `protocols/substreams`, whose toolchain the module
+   hashes depend on) and run:
 
    ```sh
-   cargo build --release --target wasm32-unknown-unknown \
-       --manifest-path protocols/substreams/Cargo.toml -p ethereum-uniswap-v4-foreign-events
+   (cd protocols/substreams &&
+       cargo build --release --target wasm32-unknown-unknown -p ethereum-uniswap-v4-foreign-events)
    FIXED_SPKG=$PWD/<spkg> substreams run \
        protocols/substreams/ethereum-uniswap-v4/foreign-events/foreign-events.yaml map_corrections \
        -e <endpoint> -s <head> -t +1 -p map_foreign_logs=<PoolManager> \
        --production-mode --limit-processed-blocks 0 -o json
    ```
 
-   `<PoolManager>` is the param of the fixed package's `map_events` (`substreams info <spkg>`).
+   `<PoolManager>` is the param of the fixed package's `map_events` (`substreams info <spkg> --json`).
    `FIXED_SPKG` must be absolute: the manifest resolves paths relative to its own directory.
 
-   No pool in the output: the chain only needs the package switch (step 5 without step 4).
+   An output without `pools`: the chain only needs the package switch (step 5 without step 4).
 3. Stop the chain's indexer (it runs every extractor of the chain), then snapshot the database.
 4. Forward the database port to localhost and run the script from the repository root, with
    `SUBSTREAMS_API_TOKEN` set and the extractor name as the protocol system. It asks for the
