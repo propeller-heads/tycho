@@ -2665,6 +2665,7 @@ mod tests {
     /// comes from the fallback, which must not size its probes from the pool's own price. The
     /// transaction paid 7407 USDC for 2.681 WETH, 2762.7 USDC per WETH: a small buy pays less.
     #[test]
+    #[ignore = "Requires RPC_URL to be set in environment variables or .env file"]
     fn test_spot_price_euler_hook() {
         let pool = euler_hook_test_pool();
 
