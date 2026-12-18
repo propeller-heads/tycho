@@ -148,9 +148,12 @@
         "pamm:baibai": "0x997Ada592ea5b2eF46c4d30A9C1ea3a59156F798",
         "fallback:pamm:baibai": "0xA2A51D7073f54C0430fd4f93aA4eA0625E193eBa",
         "pamm:kipseli": "0xC1717fe386a3597CfDdDD5B3aD9273209B6Ddb0A",
+        "pamm:hanji": "0xB5B49B5Ba707feb4eC1bf0E573AC97DDcD1677bF",
+        "fallback:pamm:hanji": "0x104E70EcC01d776F19c61755e3a6423db66634f9",
         "subsidy": "0xD17dDe2936E24eaCB7076F23cefF36fC165c9FAE",
         "pamm:elfomofi": "0xEE8CA3a76893AC92b5484340Bbf4f04bbBFB7263",
-        "fallback:pamm:elfomofi": "0xeD09cE134Fe6cfdC710F6aa81FeF585FEDf562A3"
+        "fallback:pamm:elfomofi": "0xeD09cE134Fe6cfdC710F6aa81FeF585FEDf562A3",
+        "vm:curve": "0xb14E1D35301261c6C2Ca1E5fB62cdf6c0b3fC51e"
       },
       "superseded": [{
         "status": "superseded",

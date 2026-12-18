@@ -271,6 +271,12 @@
         "0x3a2C3C20b47C6e0189CcfB0e711455a9b4154436"
       ]
     },
+    "fallback:pamm:hanji": {
+      "contract": "HanjiFallbackExecutor",
+      "args": [
+        "0xbE999623070d791B6dbB68a2d7749507e4DC554E"
+      ]
+    },
     "fallback:rfq:bebop": {
       "contract": "BebopFallbackExecutor",
       "args": [
