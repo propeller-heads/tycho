@@ -71,6 +71,9 @@ contract EkuboV3Executor is IExecutor, ICallback {
     /// extension to this address; the executor detects a signed hop by
     /// comparing each hop's poolConfig.extension() against it and routes that
     /// hop through the signed path.
+    /// A signature binds the router as locker, but not the recipient. Anyone
+    /// who sees it before it is used can execute it and use its nonce. This
+    /// risk is accepted.
     address public immutable signedExclusiveSwap;
 
     uint256 private constant _ADDRESS_LEN = 20;
