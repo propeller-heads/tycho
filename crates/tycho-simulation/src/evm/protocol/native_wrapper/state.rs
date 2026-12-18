@@ -18,8 +18,28 @@ use crate::protocol::models::ProtocolComponent;
 pub const NATIVE_WRAPPER_ID: &str = "native_wrapper";
 const NATIVE_WRAPPER_PROTOCOL_SYSTEM: &str = "native_wrapper";
 const NATIVE_WRAPPER_PROTOCOL_TYPE: &str = "NativeWrapper";
-const WRAP_GAS: u64 = 7_000;
-const UNWRAP_GAS: u64 = 14_000;
+/// Gas used to wrap inside the router: 11,674.
+///
+/// The router calls `deposit()` on the wrapped token with the ETH attached. The call costs 100 to
+/// reach the contract, which the router touched earlier, and 9,000 to send the ETH. The deposit
+/// itself costs 4,874: an update of the router's balance and the `Deposit` event. A call that sends
+/// ETH also forwards 2,300 extra gas, and the deposit uses all of it, so the wrap costs
+/// 100 + 9,000 + 4,874 - 2,300 = 11,674.
+///
+/// Measured on all 14 wraps through the Tycho router on Ethereum's WETH9 between blocks 26,613,509
+/// and 26,652,286, which all cost the same. The router held WETH each time. Wrapping into a router
+/// without WETH costs about 17,100 more, because the first write to an empty balance costs more.
+/// Other chains' wrappers may differ. Re-measure when the router or the wrapper contract changes.
+const WRAP_GAS: u64 = 11_674;
+/// Gas used to unwrap inside the router: 9,590.
+///
+/// The router calls `withdraw()` on the wrapped token, which it touched earlier, for 100. The
+/// withdrawal costs 9,490: an update of the router's balance, the `Withdrawal` event and the ETH it
+/// sends back to the router.
+///
+/// Measured on all 36 unwraps through the Tycho router on Ethereum's WETH9 between blocks
+/// 26,608,655 and 26,655,885, which all cost the same.
+const UNWRAP_GAS: u64 = 9_590;
 
 /// Stateless 1:1 bridge between a chain's native token and its wrapped
 /// counterpart (e.g. ETH ↔ WETH).
