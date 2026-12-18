@@ -9,18 +9,27 @@
 //! invariant, and they are much slower on tables this size. Rows are selected by a subquery, never
 //! by an id list: Postgres caps bind parameters at 65,535 and a chain can hold more components
 //! than that.
+//!
+//! While the old gateway is off, only [`snapshot_transaction`] and the session settings of a
+//! snapshot read ([`bound_snapshot_reads`], [`force_custom_plans`]) are compiled.
 
+#[cfg(old_gateway)]
 use std::collections::HashMap;
 
+#[cfg(old_gateway)]
 use chrono::NaiveDateTime;
+use diesel::sql_types::Text;
+#[cfg(old_gateway)]
 use diesel::{
     dsl::sql,
     pg::Pg,
-    sql_types::{BigInt, Bool, Text},
+    sql_types::{BigInt, Bool},
     BoolExpressionMethods, ExpressionMethods, QueryDsl,
 };
 use diesel_async::{pg::TransactionBuilder, AsyncPgConnection, RunQueryDsl};
+#[cfg(old_gateway)]
 use tracing::debug;
+#[cfg(old_gateway)]
 use tycho_common::{
     models::{
         contract::{Account, AccountBalance},
@@ -34,7 +43,9 @@ use tycho_common::{
     Bytes,
 };
 
-use super::{schema, PostgresError, PostgresGateway, MAX_TS};
+use super::PostgresError;
+#[cfg(old_gateway)]
+use super::{schema, PostgresGateway, MAX_TS};
 
 /// A read-only `REPEATABLE READ` transaction, so every read in it sees the same transaction
 /// snapshot.
@@ -58,6 +69,7 @@ const SNAPSHOT_CONNECTION_CHECK_INTERVAL: &str = "10s";
 /// [`SNAPSHOT_STATEMENT_TIMEOUT`], and stops within [`SNAPSHOT_CONNECTION_CHECK_INTERVAL`] of the
 /// client disconnecting. The settings end with the transaction, so the pooled connection keeps its
 /// own.
+#[cfg_attr(not(test), expect(dead_code, reason = "no read cache calls it until cut-over"))]
 pub async fn bound_snapshot_reads(conn: &mut AsyncPgConnection) -> Result<(), PostgresError> {
     for (name, value) in [
         ("statement_timeout", SNAPSHOT_STATEMENT_TIMEOUT),
@@ -73,6 +85,17 @@ pub async fn bound_snapshot_reads(conn: &mut AsyncPgConnection) -> Result<(), Po
     Ok(())
 }
 
+/// Plans every later statement of the current transaction with its bound values, so Postgres plans
+/// and locks only the instance leaves the values name. The setting ends with the transaction.
+pub async fn force_custom_plans(conn: &mut AsyncPgConnection) -> Result<(), PostgresError> {
+    diesel::sql_query("SELECT set_config('plan_cache_mode', 'force_custom_plan', true)")
+        .execute(conn)
+        .await
+        .map_err(PostgresError::from)?;
+    Ok(())
+}
+
+#[cfg(old_gateway)]
 /// Filter that keeps the rows of `table` written at or after `since`. These are the rows whose
 /// `xmin`, the transaction that wrote the row version, is not older than the watermark. `age`
 /// counts transactions back from the current one and handles the 32-bit wraparound of `xmin`. A
@@ -94,6 +117,7 @@ fn written_since(table: &str, since: &CommitWatermark) -> diesel::expression::Sq
     sql::<Bool>(&format!("age(\"{table}\".xmin) <= age('{xid}'::xid)"))
 }
 
+#[cfg(old_gateway)]
 /// Subquery for the ids of the live accounts of a chain: not deleted, with a live code row. With
 /// `since`, only the accounts whose own row was written at or after it.
 fn account_ids(
@@ -126,6 +150,7 @@ fn account_ids(
     query
 }
 
+#[cfg(old_gateway)]
 /// Subquery for the ids of the components of a chain that are not deleted. With `system`, only
 /// the components of that protocol system.
 fn component_ids(
@@ -153,6 +178,7 @@ fn component_ids(
     query
 }
 
+#[cfg(old_gateway)]
 impl PostgresGateway {
     /// Every live account of `chain` (one with a live code row) with its code, balances and
     /// slots, each value timestamped with its row's `valid_from`. Order is
@@ -720,6 +746,7 @@ impl PostgresGateway {
     }
 }
 
+#[cfg(old_gateway)]
 #[cfg(test)]
 mod test_serial_db {
     use std::{collections::HashSet, str::FromStr};
@@ -1663,6 +1690,56 @@ mod test_serial_db {
             );
         })
         .await;
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use diesel::{sql_query, sql_types::Text, QueryableByName};
+    use diesel_async::{
+        scoped_futures::ScopedFutureExt, AsyncConnection, AsyncPgConnection, RunQueryDsl,
+    };
+
+    use super::*;
+    use crate::postgres::testing::run_against_db;
+
+    #[derive(QueryableByName)]
+    struct PlanCacheMode {
+        #[diesel(sql_type = Text)]
+        plan_cache_mode: String,
+    }
+
+    async fn plan_cache_mode(conn: &mut AsyncPgConnection) -> Result<String, PostgresError> {
+        Ok(sql_query("SHOW plan_cache_mode")
+            .get_result::<PlanCacheMode>(conn)
+            .await
+            .map_err(PostgresError::from)?
+            .plan_cache_mode)
+    }
+
+    #[tokio::test]
+    async fn test_force_custom_plans_ends_with_the_transaction() {
+        let db_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set for DB tests");
+        let mut conn = AsyncPgConnection::establish(&db_url)
+            .await
+            .unwrap();
+
+        let inside = snapshot_transaction(&mut conn)
+            .run(|conn| {
+                async move {
+                    force_custom_plans(conn).await?;
+                    plan_cache_mode(conn).await
+                }
+                .scope_boxed()
+            })
+            .await
+            .unwrap();
+        let after = plan_cache_mode(&mut conn)
+            .await
+            .unwrap();
+
+        assert_eq!(inside, "force_custom_plan");
+        assert_eq!(after, "auto");
     }
 
     #[tokio::test]

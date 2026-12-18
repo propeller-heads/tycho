@@ -15,9 +15,6 @@ use tycho_common::{
     models::Chain,
     storage::{ComponentPauseGateway, Gateway},
 };
-use tycho_ethereum::{
-    rpc::EthereumRpcClient, services::entrypoint_tracer::tracer::EVMEntrypointService,
-};
 use utoipa::OpenApi;
 use utoipa_swagger_ui::SwaggerUi;
 
@@ -39,6 +36,7 @@ use crate::{
     },
 };
 
+#[cfg_attr(not(feature = "jemalloc"), expect(dead_code, reason = "the admin routes will use it"))]
 mod access_control;
 mod admin;
 mod api_docs;
@@ -65,7 +63,6 @@ pub struct ServicesBuilder<G> {
     prefix: String,
     port: u16,
     bind: String,
-    rpc: EthereumRpcClient,
     api_key: String,
     extractor_handles: ws::MessageSenderMap,
     db_gateway: G,
@@ -120,18 +117,11 @@ where
     /// Creates a builder for a server that serves `chain`. Its `/protocol_components` responses
     /// flag the components paused in `pauses`, and each change of `pauses` clears the response
     /// caches that depend on it.
-    pub fn new(
-        db_gateway: G,
-        rpc: EthereumRpcClient,
-        api_key: String,
-        pauses: PauseWatch,
-        chain: Chain,
-    ) -> Self {
+    pub fn new(db_gateway: G, api_key: String, pauses: PauseWatch, chain: Chain) -> Self {
         Self {
             prefix: "v1".to_owned(),
             port: 4242,
             bind: "0.0.0.0".to_owned(),
-            rpc,
             api_key,
             extractor_handles: HashMap::new(),
             db_gateway,
@@ -368,8 +358,6 @@ where
         pending_deltas: Option<Arc<dyn PendingDeltasBuffer + Send + Sync>>,
         state_service: EntityCacheSetup<Arc<StateService>, Shadow>,
     ) -> Result<(ServerHandle, JoinHandle<Result<(), ExtractionError>>), ExtractionError> {
-        let tracer = EVMEntrypointService::new(&self.rpc);
-
         if !self.disabled_rpc_caches.is_empty() {
             info!(disabled = ?self.disabled_rpc_caches, "RPC response caches turned off");
         }
@@ -384,7 +372,6 @@ where
             rpc::RpcHandler::new(
                 self.db_gateway,
                 pending_deltas,
-                tracer,
                 self.plans_config,
                 self.dci_protocols,
                 self.protocol_systems,
@@ -421,51 +408,43 @@ where
                 // Enable zstd compression while being backwards compatible with clients that do not
                 .wrap(compression_middleware())
                 .wrap(RequestTracing::new())
-                .wrap(actix_middleware::from_fn(
-                    close_connection_on_shutdown::<G, EVMEntrypointService, _>,
-                ))
+                .wrap(actix_middleware::from_fn(close_connection_on_shutdown::<G, _>))
                 .app_data(rpc_data.clone())
                 .service(
                     web::resource(format!("/{}/contract_state", self.prefix))
-                        .route(web::post().to(rpc::contract_state::<G, EVMEntrypointService>)),
+                        .route(web::post().to(rpc::contract_state::<G>)),
                 )
                 .service(
                     web::resource(format!("/{}/protocol_state", self.prefix))
-                        .route(web::post().to(rpc::protocol_state::<G, EVMEntrypointService>)),
+                        .route(web::post().to(rpc::protocol_state::<G>)),
                 )
                 .service(
                     web::resource(format!("/{}/tokens", self.prefix))
-                        .route(web::post().to(rpc::tokens::<G, EVMEntrypointService>)),
+                        .route(web::post().to(rpc::tokens::<G>)),
                 )
                 .service(
                     web::resource(format!("/{}/protocol_components", self.prefix))
-                        .route(web::post().to(rpc::protocol_components::<G, EVMEntrypointService>)),
+                        .route(web::post().to(rpc::protocol_components::<G>)),
                 )
                 .service(
                     web::resource(format!("/{}/traced_entry_points", self.prefix))
-                        .route(web::post().to(rpc::traced_entry_points::<G, EVMEntrypointService>)),
-                )
-                .service(
-                    web::resource(format!("/{}/add_entry_points", self.prefix))
-                        // TODO: add swagger service for internal endpoints
-                        .wrap(access_control::AccessControl::new(&self.api_key))
-                        .route(web::post().to(rpc::add_entry_points::<G, EVMEntrypointService>)),
+                        .route(web::post().to(rpc::traced_entry_points::<G>)),
                 )
                 .service(
                     web::resource(format!("/{}/health", self.prefix))
-                        .route(web::get().to(rpc::health::<G, EVMEntrypointService>)),
+                        .route(web::get().to(rpc::health::<G>)),
                 )
                 .service(
                     web::resource(format!("/{}/ready", self.prefix))
-                        .route(web::get().to(rpc::ready::<G, EVMEntrypointService>)),
+                        .route(web::get().to(rpc::ready::<G>)),
                 )
                 .service(
                     web::resource(format!("/{}/protocol_systems", self.prefix))
-                        .route(web::post().to(rpc::protocol_systems::<G, EVMEntrypointService>)),
+                        .route(web::post().to(rpc::protocol_systems::<G>)),
                 )
                 .service(
                     web::resource(format!("/{}/component_tvl", self.prefix))
-                        .route(web::post().to(rpc::component_tvl::<G, EVMEntrypointService>)),
+                        .route(web::post().to(rpc::component_tvl::<G>)),
                 )
                 .service(
                     SwaggerUi::new("/docs/{_:.*}").url("/api-docs/openapi.json", openapi.clone()),
@@ -639,12 +618,10 @@ mod test {
         gw.expect_clone()
             .returning(MockGateway::new);
         let pauses = pauses_of(PauseRegistry::default());
-        let rpc = EthereumRpcClient::new("http://127.0.0.1:1").expect("rpc client");
         let port = free_port();
-        let mut builder =
-            ServicesBuilder::new(gw, rpc, "secret".to_owned(), pauses, Chain::Ethereum)
-                .bind("127.0.0.1")
-                .port(port);
+        let mut builder = ServicesBuilder::new(gw, "secret".to_owned(), pauses, Chain::Ethereum)
+            .bind("127.0.0.1")
+            .port(port);
         if admin_on {
             builder = builder.admin_endpoints();
         }
@@ -677,19 +654,13 @@ mod test {
             });
         let mut registry = PauseRegistry::default();
         registry.apply_for_test("ex", PauseEvent::Pause("c1".to_string()));
-        let rpc = EthereumRpcClient::new("http://127.0.0.1:1").expect("rpc client");
         let port = free_port();
-        let (server, _task) = ServicesBuilder::new(
-            gw,
-            rpc,
-            "secret".to_owned(),
-            pauses_of(registry),
-            Chain::Ethereum,
-        )
-        .bind("127.0.0.1")
-        .port(port)
-        .run()
-        .expect("server starts");
+        let (server, _task) =
+            ServicesBuilder::new(gw, "secret".to_owned(), pauses_of(registry), Chain::Ethereum)
+                .bind("127.0.0.1")
+                .port(port)
+                .run()
+                .expect("server starts");
         let body = r#"{"protocol_system":"ex","component_ids":["c1"]}"#;
         let request = format!(
             "POST /v1/protocol_components HTTP/1.1\r\nHost: localhost\r\n\

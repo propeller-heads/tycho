@@ -133,12 +133,12 @@
 //!
 //! This crate only ever writes history; the database bounds it. pg_cron jobs, scheduled by the
 //! migrations, run `drop_expired_partitions()`, which drops expired partitions of
-//! `protocol_state`, `component_balance` and `contract_storage`, and
-//! `cleanup_orphaned_transactions()`, which deletes transaction rows nothing references any more
-//! (progress in `transaction_cleanup_progress`). Both jobs take their horizon from the
-//! `partition_retention_config` table. Returning the freed disk space to the OS is a manual step:
-//! `crates/tycho-storage/scripts/prune_transaction_table.md`.
-use std::{collections::HashMap, hash::Hash, ops::Deref, str::FromStr, sync::Arc, time::Duration};
+//! `protocol_state`, `component_balance` and `contract_storage` and of the `tycho.*_history`
+//! tables, and `cleanup_orphaned_transactions()`, which deletes transaction rows nothing
+//! references any more (progress in `transaction_cleanup_progress`). Both jobs take their horizon
+//! from the `partition_retention_config` table. Returning the freed disk space to the OS is a
+//! manual step: `crates/tycho-storage/scripts/prune_transaction_table.md`.
+use std::{cmp::Ordering, collections::HashMap, hash::Hash, str::FromStr, time::Duration};
 
 use chrono::NaiveDateTime;
 use diesel::prelude::*;
@@ -147,31 +147,48 @@ use diesel_async::{
     AsyncConnection, AsyncPgConnection, RunQueryDsl, SimpleAsyncConnection,
 };
 use diesel_migrations::{embed_migrations, EmbeddedMigrations, MigrationHarness};
+use num_bigint::BigUint;
 use tracing::{debug, info};
 use tycho_common::{
-    models::{token::Token, Chain, PaginationParams, TxHash},
+    models::{token::Token, Chain, PaginationParams},
     storage::{BlockIdentifier, BlockOrTimestamp, StorageError, Version, VersionKind},
+    Bytes,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
 pub mod builder;
 pub mod cache;
+// The old gateway is off on this branch: the instance tables replace its tables, and the cut-over
+// deletes it. `old_gateway` is never set, so nothing marked with it is compiled.
+#[cfg(old_gateway)]
 mod chain;
+#[cfg(old_gateway)]
 mod component_index;
+#[cfg(old_gateway)]
 mod component_pause;
+#[cfg(old_gateway)]
 mod contract;
+#[cfg(old_gateway)]
 pub mod direct;
+#[cfg(old_gateway)]
 mod entry_point;
+#[cfg(old_gateway)]
 mod extraction_state;
+mod instance;
 pub mod leader_lock;
 mod orm;
 mod pool;
+#[cfg(old_gateway)]
 mod protocol;
 mod schema;
 mod snapshot;
+#[cfg(old_gateway)]
 pub mod token_cache;
+#[cfg(old_gateway)]
 mod versioning;
 mod writer_epoch;
+
+pub use instance::InstanceId;
 
 const MIGRATIONS: EmbeddedMigrations = embed_migrations!("./migrations/");
 
@@ -271,6 +288,7 @@ where
 
 type ChainEnumCache = ValueIdTableCache<Chain>;
 // Maps the chain to the DB id of the native token
+#[cfg(old_gateway)]
 type NativeTokenEnumCache = ValueIdTableCache<Chain>;
 /// ProtocolSystem is not handled as an Enum, because that would require us to restart the whole
 /// application every time we want to add another System. Hence, to diverge from the implementation
@@ -338,11 +356,13 @@ impl FromConnection<ProtocolSystemEnumCache> for ProtocolSystemEnumCache {
 
 // Helper type to retrieve entities with their associated tx hashes.
 #[derive(Debug)]
+#[cfg(old_gateway)]
 struct WithTxHash<T> {
     entity: T,
     tx: Option<TxHash>,
 }
 
+#[cfg(old_gateway)]
 impl<T> Deref for WithTxHash<T> {
     type Target = T;
 
@@ -353,11 +373,13 @@ impl<T> Deref for WithTxHash<T> {
 
 // Helper type to wrap entities with their associated ordinal.
 #[derive(Debug)]
+#[cfg(old_gateway)]
 struct WithOrdinal<T, O> {
     entity: T,
     ordinal: O,
 }
 
+#[cfg(old_gateway)]
 impl<T, O> WithOrdinal<T, O> {
     pub fn new(entity: T, ordinal: O) -> Self {
         Self { entity, ordinal }
@@ -393,6 +415,7 @@ fn is_transaction_conflict(message: &str) -> bool {
     message.contains("deadlock detected") || message.contains("could not serialize access")
 }
 
+/// Cuts `input` to at most `limit` bytes, at a boundary between graphemes.
 fn truncate_to_byte_limit(input: &str, limit: usize) -> String {
     let mut result = String::new();
     let mut byte_count = 0;
@@ -424,6 +447,12 @@ where
             std::any::type_name::<U>()
         ))
     })
+}
+
+/// Compares two balances by numeric value. Balances are big-endian unsigned integers stored with
+/// varying lengths and leading zeros, so a plain byte comparison would rank `0xfe` above `0x00ff`.
+pub(crate) fn compare_balances(a: &Bytes, b: &Bytes) -> Ordering {
+    BigUint::from_bytes_be(a).cmp(&BigUint::from_bytes_be(b))
 }
 
 /// Converts a collection length to the `i64` of a database count.
@@ -519,6 +548,7 @@ async fn maybe_lookup_version_ts(
     maybe_lookup_block_ts(&version.0, conn).await
 }
 
+#[cfg(old_gateway)]
 #[derive(Clone)]
 pub(crate) struct PostgresGateway {
     protocol_system_id_cache: Arc<ProtocolSystemEnumCache>,
@@ -540,6 +570,7 @@ pub(crate) struct PostgresGateway {
     pub(crate) claimed_epoch: writer_epoch::ClaimedEpoch,
 }
 
+#[cfg(old_gateway)]
 impl PostgresGateway {
     pub fn with_cache(
         chain_cache: Arc<ChainEnumCache>,
@@ -745,6 +776,31 @@ fn new_pool(db_url: &str) -> Result<Pool<AsyncPgConnection>, StorageError> {
         .map_err(|err| StorageError::Unexpected(err.to_string()))
 }
 
+/// Creates a connection pool whose connections always plan a prepared statement for its actual
+/// values (`plan_cache_mode = force_custom_plan`). Its sessions also set
+/// [`SESSION_TCP_TIMEOUTS`], like every pool of [`new_pool`].
+///
+/// A generic plan locks every partition of an instance table before it skips the ones it does
+/// not read. Under concurrent reads, those locks queue in Postgres' shared lock table.
+fn new_rpc_pool(db_url: &str) -> Result<Pool<AsyncPgConnection>, StorageError> {
+    let mut config = ManagerConfig::<AsyncPgConnection>::default();
+    config.custom_setup = Box::new(|url| {
+        let url = url.to_string();
+        Box::pin(async move {
+            let mut conn = establish_with_tcp_timeouts(url).await?;
+            conn.batch_execute("SET plan_cache_mode = force_custom_plan")
+                .await
+                .map_err(ConnectionError::CouldntSetupConfiguration)?;
+            Ok(conn)
+        })
+    });
+    let manager =
+        AsyncDieselConnectionManager::<AsyncPgConnection>::new_with_config(db_url, config);
+    Pool::builder(manager)
+        .build()
+        .map_err(|err| StorageError::Unexpected(err.to_string()))
+}
+
 async fn establish_with_tcp_timeouts(url: String) -> ConnectionResult<AsyncPgConnection> {
     let mut conn = AsyncPgConnection::establish(&url).await?;
     conn.batch_execute(SESSION_TCP_TIMEOUTS)
@@ -794,62 +850,34 @@ async fn ensure_chain(chain: Chain, conn: &mut AsyncPgConnection) -> Result<(), 
         .await
         .map_err(|e| StorageError::Unexpected(e.to_string()))?;
 
-    let chain_id: i64 = schema::chain::table
-        .select(schema::chain::id)
-        .filter(schema::chain::name.eq(&chain_name))
-        .first(conn)
-        .await
-        .map_err(|e| StorageError::Unexpected(e.to_string()))?;
-
     let native_asset = chain.native_asset();
     for token in native_asset.representations() {
-        ensure_token_with_price(chain_id, token, conn).await;
+        ensure_token_with_price(token, conn).await;
     }
 
     debug!("Ensured chain enum and native token presence for: {:?}", chain);
     Ok(())
 }
 
-pub(crate) async fn ensure_token_with_price(
-    chain_id: i64,
-    token: &Token,
-    conn: &mut AsyncPgConnection,
-) {
-    diesel::insert_into(schema::account::table)
-        .values((
-            schema::account::chain_id.eq(chain_id),
-            schema::account::title.eq(format!("{}_{}", token.symbol, token.address)),
-            schema::account::address.eq(token.address.as_ref()),
-        ))
-        .on_conflict_do_nothing()
-        .execute(conn)
-        .await
-        .expect("Could not ensure token account in database");
-
-    let account_id: i64 = schema::account::table
-        .select(schema::account::id)
-        .filter(schema::account::chain_id.eq(chain_id))
-        .filter(schema::account::address.eq(token.address.as_ref()))
-        .first(conn)
-        .await
-        .expect("Account must exist after insert");
-
+/// Stores the token, found by its address, and sets its price to one unit of the token.
+pub(crate) async fn ensure_token_with_price(token: &Token, conn: &mut AsyncPgConnection) {
     diesel::insert_into(schema::token::table)
         .values((
-            schema::token::account_id.eq(account_id),
+            schema::token::address.eq(token.address.as_ref()),
             schema::token::symbol.eq(&token.symbol),
             schema::token::decimals.eq(i32::try_from(token.decimals).unwrap()),
             schema::token::gas.eq(Vec::<Option<i64>>::new()),
             schema::token::quality.eq(100),
         ))
-        .on_conflict_do_nothing()
+        .on_conflict(schema::token::address)
+        .do_nothing()
         .execute(conn)
         .await
         .expect("Could not ensure token in database");
 
     let token_id: i64 = schema::token::table
         .select(schema::token::id)
-        .filter(schema::token::account_id.eq(account_id))
+        .filter(schema::token::address.eq(token.address.as_ref()))
         .first(conn)
         .await
         .expect("Token must exist after insert");
@@ -908,11 +936,13 @@ pub mod testing {
     //! # Reusable components to write tests against the DB.
     use std::future::Future;
 
-    use diesel::sql_query;
+    use diesel::{sql_query, sql_types::BigInt};
     use diesel_async::{
         pooled_connection::{deadpool::Pool, AsyncDieselConnectionManager},
-        AsyncPgConnection, RunQueryDsl,
+        AsyncConnection, AsyncPgConnection, RunQueryDsl, SimpleAsyncConnection,
     };
+
+    const INSTANCE_TESTS_LOCK: i64 = 0x1a57_a9ce;
 
     async fn setup_pool() -> Pool<AsyncPgConnection> {
         let database_url =
@@ -922,6 +952,40 @@ pub mod testing {
     }
 
     async fn teardown(conn: &mut AsyncPgConnection) {
+        // Instances first: protocol_system points at them, and their leaves are real tables.
+        conn.batch_execute(
+            "UPDATE protocol_system SET active_instance_id = NULL;
+             DO $$
+             DECLARE
+                 v_leaf text;
+             BEGIN
+                 FOR v_leaf IN
+                     SELECT tablename FROM pg_tables
+                     WHERE schemaname = 'tycho' AND tablename ~ '_i[0-9]+$'
+                 LOOP
+                     EXECUTE format('DROP TABLE IF EXISTS tycho.%I CASCADE', v_leaf);
+                 END LOOP;
+             END;
+             $$;",
+        )
+        .await
+        .unwrap_or_else(|e| panic!("Error dropping instance leaves: {e}"));
+        let instance_tables = [
+            "tycho.protocol_state_history",
+            "tycho.component_balance_history",
+            "tycho.contract_code_history",
+            "tycho.contract_storage_history",
+            "tycho.account_balance_history",
+            "tycho.extraction_state",
+            "tycho.protocol_instance",
+        ];
+        for t in instance_tables {
+            sql_query(format!("DELETE FROM {t};"))
+                .execute(conn)
+                .await
+                .unwrap_or_else(|e| panic!("Error truncating {t} table: {e}"));
+        }
+
         let tables = vec![
             // put block early so most FKs cascade, it would
             // be better to find the correct order tough.
@@ -951,6 +1015,25 @@ pub mod testing {
                 .unwrap_or_else(|e| panic!("Error truncating {t} table: {e}"));
         }
         dbg!("Teardown completed");
+    }
+
+    /// A connection in a test transaction that holds the instance-test lock. Tests that create
+    /// instances wait for each other: `ATTACH PARTITION` takes a lock on each parent that
+    /// conflicts with itself, and in a different order two tests deadlock.
+    pub async fn instance_test_connection() -> AsyncPgConnection {
+        let db_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set for DB tests");
+        let mut conn = AsyncPgConnection::establish(&db_url)
+            .await
+            .expect("connecting to the test database failed");
+        conn.begin_test_transaction()
+            .await
+            .expect("starting the test transaction failed");
+        sql_query("SELECT pg_advisory_xact_lock($1)")
+            .bind::<BigInt, _>(INSTANCE_TESTS_LOCK)
+            .execute(&mut conn)
+            .await
+            .expect("taking the instance-test lock failed");
+        conn
     }
 
     /// Run tests that require committing data to the db.
@@ -1045,7 +1128,7 @@ pub mod db_fixtures {
     //! the entries that are crucial to your test case.
     use std::str::FromStr;
 
-    use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime};
+    use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime, Timelike, Utc};
     use diesel::{prelude::*, sql_query};
     use diesel_async::{AsyncPgConnection, RunQueryDsl};
     use serde_json::Value;
@@ -1055,8 +1138,8 @@ pub mod db_fixtures {
         Bytes,
     };
 
-    use super::{schema, MAX_TS};
-    use crate::postgres::orm;
+    use super::{schema, InstanceId, MAX_TS};
+    use crate::postgres::{instance, orm};
 
     // Insert a new chain
     pub async fn insert_chain(conn: &mut AsyncPgConnection, name: &str) -> i64 {
@@ -1391,6 +1474,628 @@ pub mod db_fixtures {
             .unwrap()
     }
 
+    /// Creates an instance of a protocol system with all of its leaves attached, and returns its
+    /// id. The instance is `ready` but not active.
+    pub async fn insert_instance(
+        conn: &mut AsyncPgConnection,
+        protocol_system_id: i64,
+        label: &str,
+    ) -> InstanceId {
+        use instance::{orm::InstanceStatus, schema::tycho::protocol_instance};
+
+        let id: InstanceId = diesel::insert_into(protocol_instance::table)
+            .values(instance::orm::NewProtocolInstance {
+                protocol_system_id,
+                label: label.to_string(),
+                status: InstanceStatus::Loading,
+                base_block_number: None,
+                base_block_hash: None,
+                base_block_ts: None,
+                source: "extractor".to_string(),
+            })
+            .returning(protocol_instance::id)
+            .get_result(conn)
+            .await
+            .expect("inserting the instance failed");
+        for function in ["tycho.create_instance_leaves", "tycho.attach_instance_leaves"] {
+            sql_query(format!("SELECT {function}($1)"))
+                .bind::<diesel::sql_types::Int4, _>(id)
+                .execute(conn)
+                .await
+                .unwrap_or_else(|e| panic!("{function}({id}) failed: {e}"));
+        }
+        diesel::update(protocol_instance::table.find(id))
+            .set(protocol_instance::status.eq(InstanceStatus::Ready))
+            .execute(conn)
+            .await
+            .expect("marking the instance ready failed");
+        id
+    }
+
+    /// Points the protocol system at `instance_id`, or clears its pointer for `None`.
+    pub async fn set_active_instance(
+        conn: &mut AsyncPgConnection,
+        protocol_system_id: i64,
+        instance_id: Option<InstanceId>,
+    ) {
+        diesel::update(schema::protocol_system::table.find(protocol_system_id))
+            .set(schema::protocol_system::active_instance_id.eq(instance_id))
+            .execute(conn)
+            .await
+            .expect("setting the active instance failed");
+    }
+
+    /// Inserts a component of the instance, of protocol type "pool", created at 2020-01-01 00:00
+    /// in block 1 by the transaction `0x01`. Its tokens get `token_index` 0..n in the given order.
+    /// Returns the component id.
+    pub async fn insert_instance_component(
+        conn: &mut AsyncPgConnection,
+        instance_id: InstanceId,
+        external_id: &str,
+        tokens: &[Bytes],
+    ) -> i64 {
+        use instance::schema::tycho::{protocol_component, protocol_component_holds_token};
+
+        let created_at = NaiveDate::from_ymd_opt(2020, 1, 1)
+            .and_then(|date| date.and_hms_opt(0, 0, 0))
+            .expect("a valid date");
+        let component_id: i64 = diesel::insert_into(protocol_component::table)
+            .values(instance::orm::NewProtocolComponent {
+                instance_id,
+                external_id: external_id.to_string(),
+                protocol_type: "pool".to_string(),
+                attributes: None,
+                created_at,
+                creation_block: 1,
+                creation_tx_hash: Bytes::from("0x01"),
+                deleted_at: None,
+                deletion_tx_hash: None,
+            })
+            .returning(protocol_component::id)
+            .get_result(conn)
+            .await
+            .expect("inserting the instance component failed");
+        let links: Vec<_> = tokens
+            .iter()
+            .enumerate()
+            .map(|(index, token)| instance::orm::NewProtocolComponentHoldsToken {
+                instance_id,
+                protocol_component_id: component_id,
+                token: token.clone(),
+                token_index: i16::try_from(index).expect("fewer than 2^15 tokens"),
+            })
+            .collect();
+        diesel::insert_into(protocol_component_holds_token::table)
+            .values(links)
+            .execute(conn)
+            .await
+            .expect("inserting the component tokens failed");
+        component_id
+    }
+
+    /// Inserts an account of the instance at `address` and links it to the component as a
+    /// contract. Returns the account id.
+    pub async fn insert_instance_contract_link(
+        conn: &mut AsyncPgConnection,
+        instance_id: InstanceId,
+        component_id: i64,
+        address: Bytes,
+    ) -> i64 {
+        use instance::schema::tycho::{account, protocol_component_holds_contract};
+
+        let account_id: i64 = diesel::insert_into(account::table)
+            .values(instance::orm::NewAccount {
+                instance_id,
+                address,
+                title: String::new(),
+                created_at: None,
+                creation_block: None,
+                creation_tx_hash: None,
+                deleted_at: None,
+                deletion_tx_hash: None,
+            })
+            .returning(account::id)
+            .get_result(conn)
+            .await
+            .expect("inserting the instance account failed");
+        diesel::insert_into(protocol_component_holds_contract::table)
+            .values(instance::orm::NewProtocolComponentHoldsContract {
+                instance_id,
+                protocol_component_id: component_id,
+                account_id,
+            })
+            .execute(conn)
+            .await
+            .expect("inserting the contract link failed");
+        account_id
+    }
+
+    /// Inserts an account of the instance at `address`, with an empty title and no creation or
+    /// deletion data. Returns the account id.
+    pub async fn insert_instance_account(
+        conn: &mut AsyncPgConnection,
+        instance_id: InstanceId,
+        address: Bytes,
+    ) -> i64 {
+        use instance::schema::tycho::account;
+
+        diesel::insert_into(account::table)
+            .values(instance::orm::NewAccount {
+                instance_id,
+                address,
+                title: String::new(),
+                created_at: None,
+                creation_block: None,
+                creation_tx_hash: None,
+                deleted_at: None,
+                deletion_tx_hash: None,
+            })
+            .returning(account::id)
+            .get_result(conn)
+            .await
+            .expect("inserting the instance account failed")
+    }
+
+    /// Inserts the balance of `token` in an account of the instance, valid from
+    /// [`INSTANCE_VALID_FROM`] at transaction index 0.
+    pub async fn insert_instance_account_balance(
+        conn: &mut AsyncPgConnection,
+        instance_id: InstanceId,
+        account_id: i64,
+        token: Bytes,
+        balance: Bytes,
+    ) {
+        diesel::insert_into(instance::schema::tycho::account_balance::table)
+            .values(instance::orm::NewAccountBalance {
+                instance_id,
+                account_id,
+                token,
+                balance,
+                valid_from: INSTANCE_VALID_FROM,
+                tx_index: 0,
+            })
+            .execute(conn)
+            .await
+            .expect("inserting the account balance failed");
+    }
+
+    /// Inserts the code of an account of the instance, valid from [`INSTANCE_VALID_FROM`] at
+    /// transaction index 0.
+    pub async fn insert_instance_code(
+        conn: &mut AsyncPgConnection,
+        instance_id: InstanceId,
+        account_id: i64,
+        code: Bytes,
+        hash: Bytes,
+        modify_tx_hash: Bytes,
+    ) {
+        diesel::insert_into(instance::schema::tycho::contract_code::table)
+            .values(instance::orm::NewContractCode {
+                instance_id,
+                account_id,
+                code,
+                hash,
+                modify_tx_hash,
+                valid_from: INSTANCE_VALID_FROM,
+                tx_index: 0,
+            })
+            .execute(conn)
+            .await
+            .expect("inserting the contract code failed");
+    }
+
+    /// Inserts storage slots of an account of the instance, as `(slot, value)` pairs, valid from
+    /// [`INSTANCE_VALID_FROM`] at transaction index 0, with no previous value.
+    pub async fn insert_instance_slots(
+        conn: &mut AsyncPgConnection,
+        instance_id: InstanceId,
+        account_id: i64,
+        slots: &[(Bytes, Bytes)],
+    ) {
+        let rows: Vec<_> = slots
+            .iter()
+            .map(|(slot, value)| instance::orm::NewContractStorage {
+                instance_id,
+                account_id,
+                slot: slot.clone(),
+                value: Some(value.clone()),
+                previous_value: None,
+                valid_from: INSTANCE_VALID_FROM,
+                tx_index: 0,
+            })
+            .collect();
+        diesel::insert_into(instance::schema::tycho::contract_storage::table)
+            .values(rows)
+            .execute(conn)
+            .await
+            .expect("inserting the contract slots failed");
+    }
+
+    /// Inserts the extraction state of the instance at block 1, hash `0x01`, with the given block
+    /// timestamp, no cursor and no attributes.
+    pub async fn set_instance_head(
+        conn: &mut AsyncPgConnection,
+        instance_id: InstanceId,
+        block_ts: NaiveDateTime,
+    ) {
+        diesel::insert_into(instance::schema::tycho::extraction_state::table)
+            .values(instance::orm::NewExtractionState {
+                instance_id,
+                cursor: None,
+                block_number: 1,
+                block_hash: Bytes::from("0x01"),
+                block_ts,
+                attributes: None,
+            })
+            .execute(conn)
+            .await
+            .expect("inserting the extraction state failed");
+    }
+
+    /// Inserts the balance of `token` in a component of the instance, valid from
+    /// [`INSTANCE_VALID_FROM`] at transaction index 0, with previous value `0x00`.
+    pub async fn insert_instance_component_balance(
+        conn: &mut AsyncPgConnection,
+        instance_id: InstanceId,
+        component_id: i64,
+        token: Bytes,
+        balance: Bytes,
+        balance_float: f64,
+    ) {
+        diesel::insert_into(instance::schema::tycho::component_balance::table)
+            .values(instance::orm::NewComponentBalance {
+                instance_id,
+                protocol_component_id: component_id,
+                token,
+                new_balance: balance,
+                previous_value: Bytes::from("0x00"),
+                balance_float,
+                valid_from: INSTANCE_VALID_FROM,
+                tx_index: 0,
+            })
+            .execute(conn)
+            .await
+            .expect("inserting the component balance failed");
+    }
+
+    /// Creates the day of `day` in the history table `table` of the `tycho` schema. Binds `day` as
+    /// UTC, so the day does not depend on the session TimeZone.
+    pub async fn create_history_day(conn: &mut AsyncPgConnection, table: &str, day: NaiveDateTime) {
+        sql_query(format!("SELECT partman.create_partition_time('tycho.{table}', ARRAY[$1])"))
+            .bind::<diesel::sql_types::Timestamptz, _>(day)
+            .execute(conn)
+            .await
+            .expect("creating the history day failed");
+    }
+
+    /// Inserts a version of the balance of `token` in a component of the instance, with balance
+    /// float 1.0, previous value `0x00` and transaction index 0. `valid_to` `None`: the current
+    /// row. `Some`: a history row, after the creation of the history partition of that day.
+    pub async fn insert_instance_component_balance_version(
+        conn: &mut AsyncPgConnection,
+        instance_id: InstanceId,
+        component_id: i64,
+        token: Bytes,
+        balance: Bytes,
+        valid_from: NaiveDateTime,
+        valid_to: Option<NaiveDateTime>,
+    ) {
+        let Some(valid_to) = valid_to else {
+            diesel::insert_into(instance::schema::tycho::component_balance::table)
+                .values(instance::orm::NewComponentBalance {
+                    instance_id,
+                    protocol_component_id: component_id,
+                    token,
+                    new_balance: balance,
+                    previous_value: Bytes::from("0x00"),
+                    balance_float: 1.0,
+                    valid_from,
+                    tx_index: 0,
+                })
+                .execute(conn)
+                .await
+                .expect("inserting the component balance failed");
+            return;
+        };
+        create_history_day(conn, "component_balance_history", valid_to).await;
+        diesel::insert_into(instance::schema::tycho::component_balance_history::table)
+            .values(instance::orm::NewComponentBalanceHistory {
+                instance_id,
+                protocol_component_id: component_id,
+                token,
+                new_balance: balance,
+                previous_value: Bytes::from("0x00"),
+                balance_float: 1.0,
+                valid_from,
+                valid_to,
+                tx_index: 0,
+            })
+            .execute(conn)
+            .await
+            .expect("inserting the component balance history failed");
+    }
+
+    /// A time `minutes` before now, in whole seconds, so it compares equal after a round trip.
+    pub fn minutes_ago(minutes: i64) -> NaiveDateTime {
+        let ts = Utc::now().naive_utc() - chrono::Duration::minutes(minutes);
+        ts.with_nanosecond(0)
+            .expect("zero nanoseconds is valid")
+    }
+
+    /// A fixed time on 2026-11-26, `second` seconds after 12:00.
+    pub fn ts(second: u32) -> NaiveDateTime {
+        NaiveDate::from_ymd_opt(2026, 11, 26)
+            .and_then(|date| date.and_hms_opt(12, 0, second))
+            .expect("a valid timestamp")
+    }
+
+    /// The origins of a batch with the `blocks` as (number, timestamp) and the `txs` as (hash
+    /// byte, block number, index). The hash of a block is its number.
+    #[cfg(test)]
+    pub(crate) fn batch_origins(
+        blocks: &[(u64, NaiveDateTime)],
+        txs: &[(u8, u64, u64)],
+    ) -> instance::origins::BatchOrigins {
+        use tycho_common::models::{
+            blockchain::{Block, Transaction},
+            Chain,
+        };
+
+        use crate::postgres::cache::WriteOp;
+
+        let blocks = blocks
+            .iter()
+            .map(|(number, ts)| {
+                Block::new(*number, Chain::Ethereum, Bytes::from(*number), Bytes::default(), *ts)
+            })
+            .collect();
+        let txs = txs
+            .iter()
+            .map(|(hash, block, index)| {
+                Transaction::new(
+                    Bytes::from(vec![*hash]),
+                    Bytes::from(*block),
+                    Bytes::default(),
+                    None,
+                    *index,
+                )
+            })
+            .collect();
+        let ops = [WriteOp::UpsertBlock(blocks), WriteOp::UpsertTx(txs)];
+        instance::origins::BatchOrigins::from_ops(&ops).expect("a valid batch")
+    }
+
+    /// The `valid_from` of the versioned rows that the instance fixtures insert: 2020-01-01 00:00.
+    pub const INSTANCE_VALID_FROM: NaiveDateTime = NaiveDate::from_ymd_opt(2020, 1, 1)
+        .expect("a valid date")
+        .and_hms_opt(0, 0, 0)
+        .expect("a valid time");
+
+    /// Inserts the state attribute `attribute_name` of a component of the instance, valid from
+    /// [`INSTANCE_VALID_FROM`] at transaction index 0, with no previous value.
+    pub async fn insert_instance_state(
+        conn: &mut AsyncPgConnection,
+        instance_id: InstanceId,
+        component_id: i64,
+        attribute_name: &str,
+        value: Bytes,
+    ) {
+        diesel::insert_into(instance::schema::tycho::protocol_state::table)
+            .values(instance::orm::NewProtocolState {
+                instance_id,
+                protocol_component_id: component_id,
+                attribute_name: attribute_name.to_string(),
+                attribute_value: value,
+                previous_value: None,
+                valid_from: INSTANCE_VALID_FROM,
+                tx_index: 0,
+            })
+            .execute(conn)
+            .await
+            .expect("inserting the protocol state failed");
+    }
+
+    /// Inserts a version of the state attribute `attribute_name` of a component of the instance,
+    /// with no previous value and transaction index 0. `valid_to` `None`: the current row. `Some`:
+    /// a history row, after the creation of the history partition of that day.
+    pub async fn insert_instance_state_version(
+        conn: &mut AsyncPgConnection,
+        instance_id: InstanceId,
+        component_id: i64,
+        attribute_name: &str,
+        value: Bytes,
+        valid_from: NaiveDateTime,
+        valid_to: Option<NaiveDateTime>,
+    ) {
+        let Some(valid_to) = valid_to else {
+            diesel::insert_into(instance::schema::tycho::protocol_state::table)
+                .values(instance::orm::NewProtocolState {
+                    instance_id,
+                    protocol_component_id: component_id,
+                    attribute_name: attribute_name.to_string(),
+                    attribute_value: value,
+                    previous_value: None,
+                    valid_from,
+                    tx_index: 0,
+                })
+                .execute(conn)
+                .await
+                .expect("inserting the protocol state failed");
+            return;
+        };
+        create_history_day(conn, "protocol_state_history", valid_to).await;
+        diesel::insert_into(instance::schema::tycho::protocol_state_history::table)
+            .values(instance::orm::NewProtocolStateHistory {
+                instance_id,
+                protocol_component_id: component_id,
+                attribute_name: attribute_name.to_string(),
+                attribute_value: value,
+                previous_value: None,
+                valid_from,
+                valid_to,
+                tx_index: 0,
+            })
+            .execute(conn)
+            .await
+            .expect("inserting the protocol state history failed");
+    }
+
+    /// Inserts a version of the balance of `token` in an account of the instance, with transaction
+    /// index 0. `valid_to` `None`: the current row. `Some`: a history row, after the creation of
+    /// the history partition of that day.
+    pub async fn insert_instance_account_balance_version(
+        conn: &mut AsyncPgConnection,
+        instance_id: InstanceId,
+        account_id: i64,
+        token: Bytes,
+        balance: Bytes,
+        valid_from: NaiveDateTime,
+        valid_to: Option<NaiveDateTime>,
+    ) {
+        let Some(valid_to) = valid_to else {
+            diesel::insert_into(instance::schema::tycho::account_balance::table)
+                .values(instance::orm::NewAccountBalance {
+                    instance_id,
+                    account_id,
+                    token,
+                    balance,
+                    valid_from,
+                    tx_index: 0,
+                })
+                .execute(conn)
+                .await
+                .expect("inserting the account balance failed");
+            return;
+        };
+        create_history_day(conn, "account_balance_history", valid_to).await;
+        diesel::insert_into(instance::schema::tycho::account_balance_history::table)
+            .values(instance::orm::AccountBalanceHistory {
+                instance_id,
+                account_id,
+                token,
+                balance,
+                valid_from,
+                valid_to,
+                tx_index: 0,
+                inserted_ts: valid_from,
+                modified_ts: valid_from,
+            })
+            .execute(conn)
+            .await
+            .expect("inserting the account balance history failed");
+    }
+
+    /// Inserts a version of the code of an account of the instance, with code hash `0xc1`, code
+    /// transaction `0xc2` and transaction index 0. `valid_to` `None`: the current row. `Some`: a
+    /// history row, after the creation of the history partition of that day.
+    pub async fn insert_instance_code_version(
+        conn: &mut AsyncPgConnection,
+        instance_id: InstanceId,
+        account_id: i64,
+        code: Bytes,
+        valid_from: NaiveDateTime,
+        valid_to: Option<NaiveDateTime>,
+    ) {
+        let Some(valid_to) = valid_to else {
+            diesel::insert_into(instance::schema::tycho::contract_code::table)
+                .values(instance::orm::NewContractCode {
+                    instance_id,
+                    account_id,
+                    code,
+                    hash: Bytes::from("0xc1"),
+                    modify_tx_hash: Bytes::from("0xc2"),
+                    valid_from,
+                    tx_index: 0,
+                })
+                .execute(conn)
+                .await
+                .expect("inserting the contract code failed");
+            return;
+        };
+        create_history_day(conn, "contract_code_history", valid_to).await;
+        diesel::insert_into(instance::schema::tycho::contract_code_history::table)
+            .values(instance::orm::ContractCodeHistory {
+                instance_id,
+                account_id,
+                code,
+                hash: Bytes::from("0xc1"),
+                modify_tx_hash: Bytes::from("0xc2"),
+                valid_from,
+                valid_to,
+                tx_index: 0,
+                inserted_ts: valid_from,
+                modified_ts: valid_from,
+            })
+            .execute(conn)
+            .await
+            .expect("inserting the contract code history failed");
+    }
+
+    /// Inserts a version of a storage slot of an account of the instance, with no previous value
+    /// and transaction index 0. `value` `None`: a deleted slot. `valid_to` `None`: the current
+    /// row. `Some`: a history row, after the creation of the history partition of that day.
+    pub async fn insert_instance_slot_version(
+        conn: &mut AsyncPgConnection,
+        instance_id: InstanceId,
+        account_id: i64,
+        slot: Bytes,
+        value: Option<Bytes>,
+        valid_from: NaiveDateTime,
+        valid_to: Option<NaiveDateTime>,
+    ) {
+        let Some(valid_to) = valid_to else {
+            diesel::insert_into(instance::schema::tycho::contract_storage::table)
+                .values(instance::orm::NewContractStorage {
+                    instance_id,
+                    account_id,
+                    slot,
+                    value,
+                    previous_value: None,
+                    valid_from,
+                    tx_index: 0,
+                })
+                .execute(conn)
+                .await
+                .expect("inserting the contract slot failed");
+            return;
+        };
+        create_history_day(conn, "contract_storage_history", valid_to).await;
+        diesel::insert_into(instance::schema::tycho::contract_storage_history::table)
+            .values(instance::orm::ContractStorageHistory {
+                instance_id,
+                account_id,
+                slot,
+                value,
+                previous_value: None,
+                valid_from,
+                valid_to,
+                tx_index: 0,
+                inserted_ts: valid_from,
+                modified_ts: valid_from,
+            })
+            .execute(conn)
+            .await
+            .expect("inserting the contract slot history failed");
+    }
+
+    /// Inserts the TVL of a component of the instance.
+    pub async fn insert_instance_tvl(
+        conn: &mut AsyncPgConnection,
+        instance_id: InstanceId,
+        component_id: i64,
+        tvl: f64,
+    ) {
+        diesel::insert_into(instance::schema::tycho::component_tvl::table)
+            .values(instance::orm::NewComponentTvl {
+                instance_id,
+                protocol_component_id: component_id,
+                tvl,
+            })
+            .execute(conn)
+            .await
+            .expect("inserting the component TVL failed");
+    }
+
     // Insert a new Protocol Type
     pub async fn insert_protocol_type(
         conn: &mut AsyncPgConnection,
@@ -1542,35 +2247,27 @@ pub mod db_fixtures {
             .expect("protocol state insert ok");
     }
 
+    /// Inserts a token with tax 10 and gas `[10]`, and returns its id.
     pub async fn insert_token(
         conn: &mut AsyncPgConnection,
-        chain_id: i64,
         address: &str,
         symbol: &str,
         decimals: i32,
         quality: Option<i32>,
-    ) -> (i64, i64) {
-        let title = format!("token_{symbol}");
-        let account_id = insert_account(conn, address, &title, chain_id, None).await;
-
-        let quality = quality.unwrap_or(0);
-
-        let query = diesel::insert_into(schema::token::table).values((
-            schema::token::account_id.eq(account_id),
-            schema::token::symbol.eq(symbol),
-            schema::token::decimals.eq(decimals),
-            schema::token::tax.eq(10),
-            schema::token::gas.eq(vec![10]),
-            schema::token::quality.eq(quality),
-        ));
-        (
-            account_id,
-            query
-                .returning(schema::token::id)
-                .get_result(conn)
-                .await
-                .unwrap(),
-        )
+    ) -> i64 {
+        diesel::insert_into(schema::token::table)
+            .values((
+                schema::token::address.eq(hex::decode(address).unwrap()),
+                schema::token::symbol.eq(symbol),
+                schema::token::decimals.eq(decimals),
+                schema::token::tax.eq(10),
+                schema::token::gas.eq(vec![10]),
+                schema::token::quality.eq(quality.unwrap_or(0)),
+            ))
+            .returning(schema::token::id)
+            .get_result(conn)
+            .await
+            .unwrap()
     }
 
     pub async fn get_token_by_symbol(conn: &mut AsyncPgConnection, symbol: String) -> orm::Token {
@@ -1731,9 +2428,9 @@ mod tests_migration_lock {
 mod tests_ensure_chain {
     use diesel::prelude::*;
     use diesel_async::{AsyncConnection, RunQueryDsl};
-    use tycho_common::models::Chain;
+    use tycho_common::{models::Chain, Bytes};
 
-    use super::{ensure_chain, schema};
+    use super::{ensure_chain, ensure_token_with_price, schema};
 
     async fn setup_conn() -> diesel_async::AsyncPgConnection {
         let db_url = std::env::var("DATABASE_URL").unwrap();
@@ -1765,6 +2462,66 @@ mod tests_ensure_chain {
             .unwrap();
     }
 
+    /// The id, decimals and price of the token stored with this address.
+    async fn stored_token_with_price(
+        conn: &mut diesel_async::AsyncPgConnection,
+        address: &Bytes,
+    ) -> Vec<(i64, i32, f64)> {
+        schema::token::table
+            .inner_join(schema::token_price::table)
+            .filter(schema::token::address.eq(address.as_ref()))
+            .select((schema::token::id, schema::token::decimals, schema::token_price::price))
+            .load(conn)
+            .await
+            .unwrap()
+    }
+
+    async fn account_count(conn: &mut diesel_async::AsyncPgConnection) -> i64 {
+        schema::account::table
+            .count()
+            .get_result(conn)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_ensure_token_with_price_stores_token_by_address() {
+        let mut conn = setup_conn().await;
+        let native = Chain::Ethereum.native_token();
+
+        ensure_chain(Chain::Ethereum, &mut conn)
+            .await
+            .unwrap();
+
+        let stored = stored_token_with_price(&mut conn, &native.address).await;
+        assert_eq!(stored.len(), 1);
+        assert_eq!((stored[0].1, stored[0].2), (18, 1e18));
+        let quality: i32 = schema::token::table
+            .filter(schema::token::address.eq(native.address.as_ref()))
+            .select(schema::token::quality)
+            .first(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(quality, 100);
+        assert_eq!(account_count(&mut conn).await, 0, "a token needs no account row");
+    }
+
+    #[tokio::test]
+    async fn test_ensure_token_with_price_is_idempotent() {
+        let mut conn = setup_conn().await;
+        let native = Chain::Ethereum.native_token();
+
+        ensure_token_with_price(&native, &mut conn).await;
+        ensure_token_with_price(&native, &mut conn).await;
+
+        assert_eq!(
+            stored_token_with_price(&mut conn, &native.address)
+                .await
+                .len(),
+            1
+        );
+    }
+
     #[tokio::test]
     async fn test_arc_native_asset_bootstrap_is_idempotent_and_prices_both_representations() {
         let mut conn = setup_conn().await;
@@ -1775,41 +2532,25 @@ mod tests_ensure_chain {
             .await
             .unwrap();
 
-        let chain_id: i64 = schema::chain::table
-            .select(schema::chain::id)
-            .filter(schema::chain::name.eq("arc"))
-            .first(&mut conn)
-            .await
-            .unwrap();
-
-        let account_count: i64 = schema::account::table
-            .filter(schema::account::chain_id.eq(chain_id))
-            .count()
-            .get_result(&mut conn)
-            .await
-            .unwrap();
-        let token_count: i64 = schema::token::table
-            .inner_join(schema::account::table)
-            .filter(schema::account::chain_id.eq(chain_id))
-            .count()
-            .get_result(&mut conn)
-            .await
-            .unwrap();
-        assert_eq!(account_count, 2);
-        assert_eq!(token_count, 2);
-
-        let rows: Vec<(Vec<u8>, i32, f64)> = schema::account::table
-            .inner_join(schema::token::table.inner_join(schema::token_price::table))
-            .filter(schema::account::chain_id.eq(chain_id))
-            .select((schema::account::address, schema::token::decimals, schema::token_price::price))
-            .order(schema::account::address.asc())
-            .load(&mut conn)
-            .await
-            .unwrap();
-
         let mut routable_address = vec![0u8; 20];
         routable_address[0] = 0x36;
-        assert_eq!(rows, vec![(vec![0u8; 20], 18, 1e18), (routable_address, 6, 1e6)]);
+        let native = stored_token_with_price(&mut conn, &Bytes::from(vec![0u8; 20])).await;
+        let routable = stored_token_with_price(&mut conn, &Bytes::from(routable_address)).await;
+        assert_eq!(
+            native
+                .iter()
+                .map(|row| (row.1, row.2))
+                .collect::<Vec<_>>(),
+            vec![(18, 1e18)]
+        );
+        assert_eq!(
+            routable
+                .iter()
+                .map(|row| (row.1, row.2))
+                .collect::<Vec<_>>(),
+            vec![(6, 1e6)]
+        );
+        assert_eq!(account_count(&mut conn).await, 0);
     }
 
     #[tokio::test]
@@ -1978,5 +2719,42 @@ mod tests_partition_retention {
                 .expect("no-work run should succeed");
         })
         .await;
+    }
+}
+
+#[cfg(test)]
+mod tests_rpc_pool {
+    use diesel::{sql_query, sql_types::Text, QueryableByName};
+    use diesel_async::RunQueryDsl;
+
+    use super::{new_pool, new_rpc_pool};
+
+    #[derive(QueryableByName)]
+    struct PlanCacheMode {
+        #[diesel(sql_type = Text)]
+        plan_cache_mode: String,
+    }
+
+    async fn plan_cache_mode(pool: super::Pool<super::AsyncPgConnection>) -> String {
+        let mut conn = pool.get().await.unwrap();
+        sql_query("SHOW plan_cache_mode")
+            .get_result::<PlanCacheMode>(&mut conn)
+            .await
+            .unwrap()
+            .plan_cache_mode
+    }
+
+    #[tokio::test]
+    async fn test_rpc_pool_forces_custom_plans() {
+        let db_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set for DB tests");
+        let mode = plan_cache_mode(new_rpc_pool(&db_url).unwrap()).await;
+        assert_eq!(mode, "force_custom_plan");
+    }
+
+    #[tokio::test]
+    async fn test_default_pool_keeps_auto_plans() {
+        let db_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set for DB tests");
+        let mode = plan_cache_mode(new_pool(&db_url).unwrap()).await;
+        assert_eq!(mode, "auto");
     }
 }
