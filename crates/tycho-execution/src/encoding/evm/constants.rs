@@ -182,6 +182,12 @@ pub const BAIBAI_QUOTE_ATTRIBUTE: &str = "quote";
 /// BaiBai components executed through `BaibaiFallbackRouter`.
 pub const BAIBAI_FALLBACK_PROTOCOL_SYSTEM: &str = "fallback:pamm:baibai";
 
+/// Protocol system of the Efficient PropAMM listing doors: one `IPropAMM` door per listing,
+/// executed through the generic `PropAMMExecutor`.
+pub const EFFICIENT_PROP_PROTOCOL_SYSTEM: &str = "pamm:efficient_prop";
+
+/// Static attribute under which pAMM components carry the venue address a swap goes to.
+pub const PAMM_ADDRESS_ATTRIBUTE: &str = "pamm_address";
 /// Protocol system of ElFomoFi components.
 pub const ELFOMOFI_PROTOCOL_SYSTEM: &str = "pamm:elfomofi";
 /// ElFomoFi components executed through `ElfomofiFallbackRouter`.
