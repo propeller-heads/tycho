@@ -1,0 +1,127 @@
+specVersion: v0.1.0
+package:
+  name: "arbitrum_unipool_v3"
+  version: v0.1.0
+  url: "https://github.com/propeller-heads/tycho/tree/main/protocols/substreams/ethereum-unipool-v3"
+
+protobuf:
+  files:
+    - tycho/evm/v1/common.proto
+    - tycho/evm/v1/entity.proto
+    - tycho/evm/v1/utils.proto
+    - unipool_v3.proto
+  importPaths:
+    - ../../../proto
+    - ./proto
+  excludePaths:
+    - sf/substreams
+    - sf/firehose
+    - google
+    - tycho
+
+binaries:
+  default:
+    type: wasm/rust-v1
+    file: ../target/wasm32-unknown-unknown/release/ethereum_unipool_v3.wasm
+
+network: arbitrum-one
+
+# initialBlock 528023507 is the block of the beacon's deployment (its constructor's `Upgraded`, tx
+# 0xc94a3f83…40b8), the earliest contract the package reads; the factory follows at 528023545.
+modules:
+  - name: map_pairs_created
+    kind: map
+    initialBlock: 528023507
+    inputs:
+      - params: string
+      - source: sf.ethereum.type.v2.Block
+    output:
+      type: proto:unipool.v3.Pairs
+
+  - name: map_upgrades
+    kind: map
+    initialBlock: 528023507
+    inputs:
+      - params: string
+      - source: sf.ethereum.type.v2.Block
+    output:
+      type: proto:unipool.v3.Upgrades
+
+  - name: store_pairs
+    kind: store
+    initialBlock: 528023507
+    updatePolicy: set_if_not_exists
+    valueType: proto:unipool.v3.Pair
+    inputs:
+      - map: map_pairs_created
+
+  - name: store_implementation
+    kind: store
+    initialBlock: 528023507
+    updatePolicy: set
+    valueType: bytes
+    inputs:
+      - map: map_upgrades
+
+  - name: map_pair_txs
+    kind: map
+    initialBlock: 528023507
+    inputs:
+      - source: sf.ethereum.type.v2.Block
+      - store: store_pairs
+    output:
+      type: proto:unipool.v3.PairTxs
+
+  - name: map_balance_deltas
+    kind: map
+    initialBlock: 528023507
+    inputs:
+      - source: sf.ethereum.type.v2.Block
+      - store: store_pairs
+    output:
+      type: proto:tycho.evm.v1.BlockBalanceDeltas
+
+  # Every pair slot ever written, at the ordinal of the write, and which slots are each tick's own
+  # once a naming event names it, so map_protocol_changes reads a pair's storage before and after
+  # each transaction and finds the ticks it wrote.
+  - name: store_pair_slots
+    kind: store
+    initialBlock: 528023507
+    updatePolicy: set
+    valueType: bytes
+    inputs:
+      - map: map_pair_txs
+
+  - name: store_balances
+    kind: store
+    initialBlock: 528023507
+    updatePolicy: add
+    valueType: bigint
+    inputs:
+      - map: map_balance_deltas
+
+  - name: map_protocol_changes
+    kind: map
+    initialBlock: 528023507
+    inputs:
+      - params: string
+      - source: sf.ethereum.type.v2.Block
+      - map: map_pairs_created
+      - map: map_upgrades
+      - map: map_pair_txs
+      - map: map_balance_deltas
+      - store: store_pairs
+      - store: store_implementation
+      - store: store_pair_slots
+      - store: store_balances
+        mode: deltas
+    output:
+      type: proto:tycho.evm.v1.BlockChanges
+
+params:
+  # The factory and the pairs' beacon, the same addresses on Ethereum and Arbitrum.
+  map_pairs_created: "4bd8a625ecf080ba815baec7107ccc0021a25b85"
+  map_upgrades: "fb483815ce5c3ee47d5c0159c4949cb730db8560"
+  # The implementation behind the beacon at the initial block, for a run that starts after the
+  # `Upgraded` that set it.
+  map_protocol_changes: "e9a6bec51b484f5eb55b0528616e4378fa3080d7"
