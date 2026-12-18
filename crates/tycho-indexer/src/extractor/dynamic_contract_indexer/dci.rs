@@ -408,29 +408,23 @@ where
                         .accessed_slots
                         .iter()
                     {
-                        // Check if account is new (not previously tracked)
-                        let is_new_account = !self
+                        // Each layer holds only the slots its block added, so check them all.
+                        let tracked_slot_sets: Vec<&HashSet<StoreKey>> = self
                             .cache
                             .tracked_contracts
-                            .contains_key(account);
-
-                        // Determine which slots are new (not previously tracked)
-                        let new_slots: HashSet<StoreKey> = if let Some(tracked_slots) = self
-                            .cache
-                            .tracked_contracts
-                            .get(account)
-                        {
-                            // Account is tracked
-                            // Filter out already tracked slots
-                            slots
-                                .iter()
-                                .filter(|slot| !tracked_slots.contains(*slot))
-                                .cloned()
-                                .collect()
-                        } else {
-                            // Account is not tracked at all, all slots are new
-                            slots.iter().cloned().collect()
-                        };
+                            .get_all(account.clone())
+                            .map(Iterator::collect)
+                            .unwrap_or_default();
+                        let is_new_account = tracked_slot_sets.is_empty();
+                        let new_slots: HashSet<StoreKey> = slots
+                            .iter()
+                            .filter(|slot| {
+                                !tracked_slot_sets
+                                    .iter()
+                                    .any(|tracked| tracked.contains(*slot))
+                            })
+                            .cloned()
+                            .collect();
 
                         // Add account if it's new OR has new slots and is not full-indexed
                         if is_new_account ||
