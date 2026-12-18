@@ -220,78 +220,48 @@ impl DCICache {
         Ok(())
     }
 
-    /// Emits per-sub-cache metrics and logs the top 10 tracked contracts by slot count.
+    /// Emits per-sub-cache key counts and logs the top 10 tracked contracts by slot count.
     pub(super) fn emit_metrics(&self, chain: &str, extractor: &str) {
-        let subcaches: &[(&str, usize, usize)] = &[
+        let key_counts = [
             (
                 "tracked_contracts",
-                self.tracked_contracts.deep_size_of(),
                 self.tracked_contracts
                     .unique_key_count(),
             ),
-            ("retriggers", self.retriggers.deep_size_of(), self.retriggers.unique_key_count()),
+            ("retriggers", self.retriggers.unique_key_count()),
             (
                 "entrypoint_results",
-                self.entrypoint_results.deep_size_of(),
                 self.entrypoint_results
                     .unique_key_count(),
             ),
             (
                 "ep_id_to_entrypoint",
-                self.ep_id_to_entrypoint.deep_size_of(),
                 self.ep_id_to_entrypoint
                     .unique_key_count(),
             ),
-            (
-                "erc20_addresses",
-                self.erc20_addresses.deep_size_of(),
-                self.erc20_addresses.unique_key_count(),
-            ),
+            ("erc20_addresses", self.erc20_addresses.unique_key_count()),
             (
                 "blacklisted_addresses",
-                self.blacklisted_addresses
-                    .deep_size_of(),
                 self.blacklisted_addresses
                     .unique_key_count(),
             ),
             (
                 "ep_id_to_component_id",
                 self.ep_id_to_component_id
-                    .deep_size_of(),
-                self.ep_id_to_component_id
                     .unique_key_count(),
             ),
             (
                 "component_id_to_entrypoint_params",
                 self.component_id_to_entrypoint_params
-                    .deep_size_of(),
-                self.component_id_to_entrypoint_params
                     .unique_key_count(),
             ),
             (
                 "tracing_retry_counts",
-                self.tracing_retry_counts.deep_size_of(),
                 self.tracing_retry_counts
                     .unique_key_count(),
             ),
         ];
-
-        for &(name, size, count) in subcaches {
-            gauge!(
-                "dci_cache_subcache_size",
-                "chain" => chain.to_owned(),
-                "extractor" => extractor.to_owned(),
-                "subcache" => name.to_string(),
-            )
-            .set(size as f64);
-            gauge!(
-                "dci_cache_subcache_key_count",
-                "chain" => chain.to_owned(),
-                "extractor" => extractor.to_owned(),
-                "subcache" => name.to_string(),
-            )
-            .set(count as f64);
-        }
+        emit_key_counts(chain, extractor, &key_counts);
 
         gauge!(
             "dci_cache_pending_layers",
@@ -401,38 +371,29 @@ impl HooksDCICache {
         Ok(())
     }
 
-    /// Emits per-sub-cache metrics for the hooks DCI cache.
+    /// Emits per-sub-cache key counts for the hooks DCI cache.
     pub(super) fn emit_metrics(&self, chain: &str, extractor: &str) {
-        let subcaches: &[(&str, usize, usize)] = &[
-            (
-                "hooks_component_states",
-                self.component_states.deep_size_of(),
-                self.component_states.unique_key_count(),
-            ),
+        let key_counts = [
+            ("hooks_component_states", self.component_states.unique_key_count()),
             (
                 "hooks_protocol_components",
-                self.protocol_components.deep_size_of(),
                 self.protocol_components
                     .unique_key_count(),
             ),
         ];
+        emit_key_counts(chain, extractor, &key_counts);
+    }
+}
 
-        for &(name, size, count) in subcaches {
-            gauge!(
-                "dci_cache_subcache_size",
-                "chain" => chain.to_owned(),
-                "extractor" => extractor.to_owned(),
-                "subcache" => name.to_string(),
-            )
-            .set(size as f64);
-            gauge!(
-                "dci_cache_subcache_key_count",
-                "chain" => chain.to_owned(),
-                "extractor" => extractor.to_owned(),
-                "subcache" => name.to_string(),
-            )
-            .set(count as f64);
-        }
+fn emit_key_counts(chain: &str, extractor: &str, key_counts: &[(&str, usize)]) {
+    for &(subcache, count) in key_counts {
+        gauge!(
+            "dci_cache_subcache_key_count",
+            "chain" => chain.to_owned(),
+            "extractor" => extractor.to_owned(),
+            "subcache" => subcache.to_owned(),
+        )
+        .set(count as f64);
     }
 }
 
