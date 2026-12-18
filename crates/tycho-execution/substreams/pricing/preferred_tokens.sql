@@ -44,7 +44,8 @@ FROM (VALUES
     ('robinhood', 'ETH', 100.0, 100000.0),
     ('bsc',       'BNB',  20.0,  10000.0),
     ('polygon',   'POL',  0.005,   100.0),
-    ('elysium',   'HYPE',  1.0,  10000.0)
+    ('elysium',   'HYPE',  1.0,  10000.0),
+    ('plasma',    'XPL',  0.005,   100.0)
 ) AS c(chain, symbol, min_usd, max_usd);
 
 INSERT INTO preferred_tokens (chain, address, symbol, decimals, is_stable, priority, min_usd, max_usd)
@@ -106,6 +107,11 @@ VALUES
     ('arc', '0xbef5f6d51cb62b58e6a8f77868681825c6fe21c1', 'EURC',  6, false, 2, 0.8, 2.0),
     -- elysium: native is HYPE
     ('elysium', '0xb47c4c8f73f009cc0c0d3f92b388d13e293f0b65', 'USDC',  6, true,  1, 0.9, 1.1),
-    ('elysium', '0xba876237b0f021a6c6d852d6c26e107997cc5e81', 'WHYPE', 18, false, 2, 1.0, 10000.0);
+    ('elysium', '0xba876237b0f021a6c6d852d6c26e107997cc5e81', 'WHYPE', 18, false, 2, 1.0, 10000.0),
+    -- plasma: native is XPL, and USDT0 is the stable that trades there
+    ('plasma', '0xb8ce59fc3717ada4c02eadf9682a9e934f625ebb', 'USDT0', 6, true,  1, 0.9, 1.1),
+    ('plasma', '0x5d3a1ff2b6bab83b63cd9ad0787074081a52ef34', 'USDe', 18, false, 2, 0.5, 2.0),
+    ('plasma', '0x6100e367285b01f48d07953803a2d8dca5d19873', 'WXPL', 18, false, 2, 0.005, 100.0),
+    ('plasma', '0x9895d81bb462a195b4922ed7de0e3acd007c32cb', 'WETH', 18, false, 2, 100.0, 100000.0);
 
 COMMIT;
