@@ -7,6 +7,7 @@ use std::{
 };
 
 use alloy::primitives::{Address, U256};
+use revm::DatabaseRef;
 use thiserror::Error;
 use tokio::sync::{watch, RwLock, RwLockReadGuard};
 use tracing::{debug, error, info, warn};
@@ -937,12 +938,26 @@ where
                             }
                         };
 
-                        // Apply code update to token implementation contract
-                        if update.code.is_some() {
+                        // Apply code to the token implementation contract. Storage deltas omit
+                        // code even when the address already hosts a pool contract (e.g. a Curve
+                        // LP token that is its own pool). Mirror the snapshot path by promoting
+                        // any existing contract code from the DB.
+                        let impl_code = update.code.clone().or_else(|| {
+                            SHARED_TYCHO_DB
+                                .basic_ref(original_address)
+                                .ok()
+                                .flatten()
+                                .and_then(|info| info.code.map(|c| c.original_bytes().to_vec()))
+                                .filter(|code| !code.is_empty())
+                        });
+                        if let Some(code) = impl_code {
                             let impl_update = AccountUpdate {
                                 address: impl_addr,
                                 slots: HashMap::new(),
-                                ..update
+                                chain: update.chain,
+                                balance: update.balance,
+                                code: Some(code),
+                                change: ChangeType::Creation,
                             };
                             account_update_by_address.insert(impl_addr, impl_update);
                         }
@@ -1888,6 +1903,90 @@ mod tests {
             .decode(&msg)
             .await
             .expect("decode of a token Creation delta with an existing proxy failed");
+    }
+
+    #[tokio::test]
+    async fn test_decode_token_storage_delta_promotes_existing_contract_code() {
+        use tycho_common::models::{contract::AccountDelta, ChangeType as ModelChangeType};
+
+        let pool_code = vec![0x60u8, 0x00, 0x60, 0x00];
+        let weth = Bytes::from("0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2").lpad(20, 0);
+        let weth_address = bytes_to_address(&weth).unwrap();
+
+        let mut msg = load_test_msg("uniswap_v2_delta_token_creation");
+        let protocol_msg = msg
+            .state_msgs
+            .get_mut("uniswap_v2")
+            .expect("uniswap_v2 message");
+        let header = protocol_msg.header.clone();
+        let deltas = protocol_msg
+            .deltas
+            .as_mut()
+            .expect("deltas in fixture");
+        deltas.new_tokens.insert(
+            weth.clone(),
+            Token::new(&weth, "WETH", 18, 100, &[Some(100_000)], Chain::Ethereum, 100),
+        );
+        let existing = deltas
+            .account_deltas
+            .remove(&weth)
+            .expect("weth account delta in fixture");
+        deltas.account_deltas.insert(
+            weth.clone(),
+            AccountDelta::new(
+                existing.chain,
+                existing.address.clone(),
+                existing.slots.clone(),
+                existing.balance.clone(),
+                None,
+                ModelChangeType::Update,
+            ),
+        );
+
+        SHARED_TYCHO_DB
+            .update(
+                vec![AccountUpdate {
+                    address: weth_address,
+                    chain: Chain::Ethereum,
+                    slots: HashMap::new(),
+                    balance: Some(U256::ZERO),
+                    code: Some(pool_code.clone()),
+                    change: ChangeType::Creation,
+                }],
+                Some(header),
+            )
+            .expect("seed existing pool contract");
+
+        let mut decoder = TychoStreamDecoder::new(Chain::Ethereum);
+        decoder.register_decoder::<UniswapV2State>("uniswap_v2");
+        let usdt = Bytes::from("0xdac17f958d2ee523a2206206994597c13d831ec7").lpad(20, 0);
+        decoder
+            .set_tokens(HashMap::from([(
+                usdt.clone(),
+                Token::new(&usdt, "USDT", 6, 100, &[Some(100_000)], Chain::Ethereum, 100),
+            )]))
+            .await;
+
+        decoder
+            .decode(&msg)
+            .await
+            .expect("decode token storage delta with late token registration");
+
+        let impl_addr = decoder
+            .state
+            .read()
+            .await
+            .proxy_token_addresses
+            .get(&weth_address)
+            .copied()
+            .expect("proxy mapping for late-registered token");
+        let impl_code = SHARED_TYCHO_DB
+            .basic_ref(impl_addr)
+            .expect("implementation account lookup")
+            .expect("implementation account present")
+            .code
+            .map(|c| c.original_bytes().to_vec());
+        assert_eq!(impl_code, Some(pool_code));
     }
 
     #[tokio::test]
