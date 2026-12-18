@@ -1,3 +1,10 @@
+## [0.571.0](https://github.com/propeller-heads/tycho/compare/0.570.0...0.571.0) (2026-12-18)
+
+
+### Features
+
+* **execution:** register the Curve executor on Base ([b4fbb51](https://github.com/propeller-heads/tycho/commit/b4fbb516b8c6ceb83174f414cd51525131710d4e))
+
 ## [0.570.0](https://github.com/propeller-heads/tycho/compare/0.569.0...0.570.0) (2026-12-18)
 
 
