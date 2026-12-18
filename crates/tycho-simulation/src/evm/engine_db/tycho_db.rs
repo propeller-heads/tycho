@@ -15,7 +15,7 @@ use tracing::{debug, error, instrument, warn};
 use tycho_client::feed::BlockHeader;
 
 use crate::evm::{
-    account_storage::{AccountStorage, StateUpdate},
+    account_storage::{Account, AccountStorage, StateUpdate},
     engine_db::engine_db_interface::EngineDatabaseInterface,
     tycho_models::{AccountUpdate, ChangeType},
 };
@@ -96,63 +96,65 @@ impl PreCachedDB {
         account_updates: Vec<AccountUpdate>,
         block: Option<BlockHeader>,
     ) -> Result<(), PreCachedDBError> {
-        // Hold the write lock for the duration of the function so that no other thread can
-        // write to the storage.
-        let mut write_guard = self.write_inner()?;
+        let mut replaced = Vec::new();
+        {
+            // Hold the write lock only while mutating the storage; replaced accounts are dropped
+            // afterward so freeing large storage maps does not block concurrent readers.
+            let mut write_guard = self.write_inner()?;
 
-        write_guard.block = block;
+            write_guard.block = block;
 
-        for update in account_updates {
-            match update.change {
-                ChangeType::Update => {
-                    debug!(%update.address, "Updating account");
+            for update in account_updates {
+                match update.change {
+                    ChangeType::Update => {
+                        debug!(%update.address, "Updating account");
 
-                    // If the account is not present, the internal storage will handle throwing
-                    // an exception.
-                    write_guard.accounts.update_account(
-                        &update.address,
-                        &StateUpdate {
-                            storage: Some(update.slots.clone()),
-                            balance: update.balance,
-                        },
-                    );
-                }
-                ChangeType::Deletion => {
-                    debug!(%update.address, "Deleting account");
+                        // If the account is not present, the internal storage will handle throwing
+                        // an exception.
+                        write_guard.accounts.update_account(
+                            &update.address,
+                            &StateUpdate { storage: Some(update.slots), balance: update.balance },
+                        );
+                    }
+                    ChangeType::Deletion => {
+                        debug!(%update.address, "Deleting account");
 
-                    warn!(%update.address, "Deletion not implemented");
-                }
-                ChangeType::Creation => {
-                    debug!(%update.address, "Creating account");
+                        warn!(%update.address, "Deletion not implemented");
+                    }
+                    ChangeType::Creation => {
+                        debug!(%update.address, "Creating account");
 
-                    // We expect the code to be present.
-                    let code = Bytecode::new_raw(AlloyBytes::from(
-                        update.code.clone().ok_or_else(|| {
+                        // We expect the code to be present.
+                        let Some(code) = update.code else {
                             error!(%update.address, "MissingCode");
-                            PreCachedDBError::BadUpdate(
+                            return Err(PreCachedDBError::BadUpdate(
                                 "MissingCode".into(),
-                                Box::new(update.clone()),
-                            )
-                        })?,
-                    ));
-                    // If the balance is not present, we set it to zero.
-                    let balance = update.balance.unwrap_or(U256::ZERO);
+                                Box::new(update),
+                            ));
+                        };
+                        let code = Bytecode::new_raw(AlloyBytes::from(code));
+                        // If the balance is not present, we set it to zero.
+                        let balance = update.balance.unwrap_or(U256::ZERO);
 
-                    // Replace, don't merge: snapshots omit zero-valued slots, so merging
-                    // would keep stale non-zero values for slots that are zero on-chain.
-                    write_guard.accounts.overwrite_account(
-                        update.address,
-                        AccountInfo::new(balance, 0, code.hash_slow(), code),
-                        Some(update.slots),
-                        true, /* Flag all accounts in TychoDB mocked to sign that we cannot
-                               * call an RPC provider for an update */
-                    );
-                }
-                ChangeType::Unspecified => {
-                    warn!(%update.address, "Unspecified change type");
+                        // Replace, don't merge: snapshots omit zero-valued slots, so merging
+                        // would keep stale non-zero values for slots that are zero on-chain.
+                        if let Some(prev) = write_guard.accounts.replace_account(
+                            update.address,
+                            AccountInfo::new(balance, 0, code.hash_slow(), code),
+                            Some(update.slots),
+                            true, /* Flag all accounts in TychoDB mocked to sign that we cannot
+                                   * call an RPC provider for an update */
+                        ) {
+                            replaced.push(prev);
+                        }
+                    }
+                    ChangeType::Unspecified => {
+                        warn!(%update.address, "Unspecified change type");
+                    }
                 }
             }
         }
+        drop_replaced_accounts(replaced);
         Ok(())
     }
 
@@ -163,27 +165,36 @@ impl PreCachedDB {
         &self,
         account_updates: Vec<AccountUpdate>,
     ) -> Result<(), PreCachedDBError> {
-        let mut write_guard = self.write_inner()?;
+        let mut replaced = Vec::new();
+        {
+            let mut write_guard = self.write_inner()?;
 
-        for update in account_updates {
-            if matches!(update.change, ChangeType::Creation) {
-                let code =
-                    Bytecode::new_raw(AlloyBytes::from(update.code.clone().ok_or_else(|| {
+            for update in account_updates {
+                if matches!(update.change, ChangeType::Creation) {
+                    let Some(code) = update.code else {
                         error!(%update.address, "MissingCode");
-                        PreCachedDBError::BadUpdate("MissingCode".into(), Box::new(update.clone()))
-                    })?));
-                let balance = update.balance.unwrap_or(U256::ZERO);
+                        return Err(PreCachedDBError::BadUpdate(
+                            "MissingCode".into(),
+                            Box::new(update),
+                        ));
+                    };
+                    let code = Bytecode::new_raw(AlloyBytes::from(code));
+                    let balance = update.balance.unwrap_or(U256::ZERO);
 
-                write_guard.accounts.overwrite_account(
-                    update.address,
-                    AccountInfo::new(balance, 0, code.hash_slow(), code),
-                    Some(update.slots),
-                    true,
-                );
-            } else {
-                warn!(%update.address, "force_update_accounts called with non-Creation update; ignoring");
+                    if let Some(prev) = write_guard.accounts.replace_account(
+                        update.address,
+                        AccountInfo::new(balance, 0, code.hash_slow(), code),
+                        Some(update.slots),
+                        true,
+                    ) {
+                        replaced.push(prev);
+                    }
+                } else {
+                    warn!(%update.address, "force_update_accounts called with non-Creation update; ignoring");
+                }
             }
         }
+        drop_replaced_accounts(replaced);
         Ok(())
     }
 
@@ -423,6 +434,27 @@ impl DatabaseRef for PreCachedDB {
             None => Ok(B256::default()),
         }
     }
+}
+
+/// Threshold above which dropping a replaced account's `permanent_storage` map
+/// is offloaded to a blocking thread so it does not stall Tokio workers.
+const LARGE_STORAGE_DROP_SLOTS: usize = 10_000;
+
+fn drop_replaced_accounts(replaced: Vec<Account>) {
+    if replaced.is_empty() {
+        return;
+    }
+    let total_slots: usize = replaced
+        .iter()
+        .map(|acc| acc.permanent_storage.len())
+        .sum();
+    if total_slots >= LARGE_STORAGE_DROP_SLOTS {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || drop(replaced));
+            return;
+        }
+    }
+    drop(replaced);
 }
 
 #[cfg(test)]
@@ -824,6 +856,59 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(info.balance, original_balance);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_update_replaces_large_storage_account_and_offloads_drop(mock_db: PreCachedDB) {
+        let address = Address::from_str("0xb4e16d0168e52d35cacd2c6185b44281ec28c9dc").unwrap();
+        let initial_slots: HashMap<U256, U256> = (0..LARGE_STORAGE_DROP_SLOTS as u64)
+            .map(|i| (U256::from(i), U256::from(i + 1)))
+            .collect();
+        let initial = AccountUpdate::new(
+            address,
+            Chain::Ethereum,
+            initial_slots,
+            Some(U256::from(10)),
+            Some(vec![0x60, 0x00]),
+            ChangeType::Creation,
+        );
+        mock_db
+            .update(vec![initial], Some(header(1)))
+            .expect("initial creation should succeed");
+
+        let replacement = snapshot(address, &[(0, 999)], 20);
+        mock_db
+            .update(vec![replacement], Some(header(2)))
+            .expect("replacement creation should succeed");
+
+        assert_eq!(mock_db.get_storage(&address, &U256::from(0)), Some(U256::from(999)));
+        assert_eq!(mock_db.get_storage(&address, &U256::from(1)), None);
+        assert_eq!(
+            mock_db
+                .basic_ref(address)
+                .unwrap()
+                .unwrap()
+                .balance,
+            U256::from(20)
+        );
+    }
+
+    #[rstest]
+    fn test_update_creation_without_code_returns_bad_update(mock_db: PreCachedDB) {
+        let address = Address::from_str("0xb4e16d0168e52d35cacd2c6185b44281ec28c9dc").unwrap();
+        let update = AccountUpdate::new(
+            address,
+            Chain::Ethereum,
+            HashMap::new(),
+            Some(U256::from(1)),
+            None,
+            ChangeType::Creation,
+        );
+        let err = mock_db
+            .update(vec![update], Some(header(1)))
+            .expect_err("creation without code must fail");
+        assert!(matches!(err, PreCachedDBError::BadUpdate(msg, _) if msg == "MissingCode"));
     }
 
     /// This test requires a running TychoDB instance.

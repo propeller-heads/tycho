@@ -76,6 +76,34 @@ impl ResponseAccount {
     ) -> Self {
         Self { chain, address, title, slots, native_balance, token_balances, code }
     }
+
+    pub(crate) fn from_account_ref(value: &tycho_common::models::contract::Account) -> Self {
+        let mut slots = HashMap::with_capacity(value.slots.len());
+        for (k, v) in &value.slots {
+            slots.insert(
+                u256_num::bytes_slice_to_u256(k.as_ref()),
+                u256_num::bytes_slice_to_u256(v.as_ref()),
+            );
+        }
+        Self {
+            chain: value.chain,
+            address: Address::from_slice(&value.address[..20]),
+            title: value.title.clone(),
+            slots,
+            native_balance: u256_num::bytes_slice_to_u256(value.native_balance.as_ref()),
+            token_balances: value
+                .token_balances
+                .iter()
+                .map(|(addr, ab)| {
+                    (
+                        Address::from_slice(&addr[..20]),
+                        u256_num::bytes_slice_to_u256(ab.balance.as_ref()),
+                    )
+                })
+                .collect(),
+            code: value.code.to_vec(),
+        }
+    }
 }
 
 /// Implement Debug for ResponseAccount manually to avoid printing the code field.
@@ -202,5 +230,44 @@ mod tests {
         let result = ResponseAccount::try_from(dto);
 
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_from_account_ref_matches_from_owned() {
+        use tycho_common::models::contract::{Account, AccountBalance};
+
+        let mut slots = HashMap::new();
+        slots.insert(Bytes::from(vec![0x01]), Bytes::from(vec![0x02, 0x03]));
+        slots.insert(Bytes::from([0xaa; 32].to_vec()), Bytes::from([0xbb; 32].to_vec()));
+
+        let mut token_balances = HashMap::new();
+        let token_addr = Bytes::from([0x11; 20].to_vec());
+        token_balances.insert(
+            token_addr.clone(),
+            AccountBalance {
+                account: Bytes::from([0x22; 20].to_vec()),
+                token: token_addr,
+                balance: Bytes::from(vec![0x0f, 0xa0]),
+                modify_tx: Bytes::zero(32),
+            },
+        );
+
+        let account = Account::new(
+            Chain::Ethereum,
+            Bytes::from([0x22; 20].to_vec()),
+            "pool-manager".to_string(),
+            slots,
+            Bytes::from(vec![0x01, 0x00]),
+            token_balances,
+            Bytes::from(vec![0x60, 0x00]),
+            Bytes::zero(32),
+            Bytes::zero(32),
+            Bytes::zero(32),
+            None,
+        );
+
+        let by_ref = ResponseAccount::from_account_ref(&account);
+        let by_val = ResponseAccount::from(account);
+        assert_eq!(by_ref, by_val);
     }
 }
