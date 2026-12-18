@@ -3,7 +3,6 @@ use std::{
     hash::Hash,
 };
 
-use deepsize::DeepSizeOf;
 use metrics::gauge;
 use thiserror::Error;
 use tracing::{debug, info, trace, warn};
@@ -34,7 +33,7 @@ pub(super) enum MergeStrategy<V> {
 }
 
 /// Central data cache used by the Dynamic Contract Indexer (DCI).
-#[derive(Debug, DeepSizeOf)]
+#[derive(Debug)]
 pub(super) struct DCICache {
     /// Maps entry point IDs to entry point definitions.
     pub(super) ep_id_to_entrypoint: VersionedCache<EntryPointId, EntryPoint>,
@@ -304,7 +303,7 @@ impl DCICache {
 }
 
 /// Central data cache used by the Hooks Dynamic Contract Indexer (HooksDCI).
-#[derive(Debug, DeepSizeOf)]
+#[derive(Debug)]
 pub(super) struct HooksDCICache {
     /// Maps component IDs to their processing state.
     pub(super) component_states: VersionedCache<ComponentId, ComponentProcessingState>,
@@ -408,8 +407,8 @@ pub enum DCICacheError {
 /// A versioned data container scoped to a specific block.
 ///
 /// Stores key-value pairs for a block, used in the pending portion of a cache.
-#[derive(Clone, Debug, DeepSizeOf)]
-struct BlockScopedMap<K: DeepSizeOf + Eq + Hash, V: DeepSizeOf> {
+#[derive(Clone, Debug)]
+struct BlockScopedMap<K: Eq + Hash, V> {
     /// Block metadata for this layer.
     block: Block,
     /// Key-value store scoped to the block.
@@ -421,8 +420,8 @@ struct BlockScopedMap<K: DeepSizeOf + Eq + Hash, V: DeepSizeOf> {
 /// It contains:
 /// - Permanent data that is not revertable.
 /// - Pending data organized in layers per block, supporting reverts.
-#[derive(Debug, DeepSizeOf)]
-pub(super) struct VersionedCache<K: DeepSizeOf + Hash + Eq, V: DeepSizeOf> {
+#[derive(Debug)]
+pub(super) struct VersionedCache<K: Hash + Eq, V> {
     /// Entries that are permanent and not affected by block reverts.
     permanent: HashMap<K, V>,
     /// Stack of pending block-scoped layers. These can be reverted.
@@ -430,8 +429,8 @@ pub(super) struct VersionedCache<K: DeepSizeOf + Hash + Eq, V: DeepSizeOf> {
 }
 impl<K, V> VersionedCache<K, V>
 where
-    K: Eq + Hash + Clone + std::fmt::Debug + DeepSizeOf,
-    V: Clone + std::fmt::Debug + DeepSizeOf,
+    K: Eq + Hash + Clone + std::fmt::Debug,
+    V: Clone + std::fmt::Debug,
 {
     pub(super) fn new() -> Self {
         Self { permanent: HashMap::new(), pending: VecDeque::new() }
