@@ -1521,7 +1521,7 @@ async fn process_update(
             next_block,
             &block,
             router_overwrites_data.clone(),
-            chain.block_time_secs(),
+            next_block_secs(chain),
         )
         .await
         .map_err(|(e, _, _)| batch_failed(e, &results))?;
@@ -2351,6 +2351,16 @@ const NEXT_BLOCK_PROTOCOLS: [&str; 5] =
 /// the native handlers registered for Elysium in `hook_handler_creator.rs`, whose quotes depend on
 /// the block timestamp. Revisit the entry when either changes.
 const NEXT_BLOCK_CHAIN_PROTOCOLS: [(Chain, &str); 1] = [(Chain::Elysium, "uniswap_v4_hooks")];
+
+/// Whole seconds from a block to the next one, as the decoder projects it: the chain's expected
+/// block interval, rounded up.
+fn next_block_secs(chain: Chain) -> u64 {
+    let interval = chain
+        .block_timing()
+        .expected_interval()
+        .get();
+    interval.as_secs() + u64::from(interval.subsec_nanos() > 0)
+}
 
 /// Whether a swap of `protocol_system` from a full block's update is simulated in the next block's
 /// context, the block its quote priced.
