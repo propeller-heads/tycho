@@ -1264,6 +1264,31 @@ mod tests {
     }
 
     #[test]
+    fn test_versioned_cache_distinct_item_counts() {
+        let mut cache: VersionedCache<&str, HashSet<u8>> = VersionedCache::new();
+        assert!(cache.distinct_item_counts().is_empty());
+
+        let block1 = create_test_block(1, "0x01", "0x00");
+        let block2 = create_test_block(2, "0x02", "0x01");
+        cache
+            .validate_and_ensure_block_layer_test(&block1)
+            .unwrap();
+        cache
+            .validate_and_ensure_block_layer_test(&block2)
+            .unwrap();
+        cache.insert_permanent("a", HashSet::from([1, 2]));
+        cache
+            .extend_pending(&block1, [("a", HashSet::from([2, 3, 6])), ("b", HashSet::from([4]))])
+            .unwrap();
+        cache
+            .insert_pending(&block2, "a", HashSet::from([3, 5]))
+            .unwrap();
+
+        // "a" holds 1 and 2 finalized, 2 again and 6 only in block 1, and 3 in both blocks.
+        assert_eq!(cache.distinct_item_counts(), HashMap::from([(&"a", 5), (&"b", 1)]));
+    }
+
+    #[test]
     fn test_versioned_cache_get_all() {
         let mut cache: VersionedCache<String, u32> = VersionedCache::new();
         let block1 = create_test_block(1, "0x01", "0x00");
