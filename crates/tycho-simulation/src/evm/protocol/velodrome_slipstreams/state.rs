@@ -24,7 +24,9 @@ use crate::evm::{
         safe_math::{safe_add_u256, safe_sub_u256},
         u256_num::{biguint_to_uint, u256_to_biguint},
         utils::{
-            slipstreams::{dynamic_fee_module::ZERO_FEE_INDICATOR, raw_target_price},
+            slipstreams::{
+                dynamic_fee_module::ZERO_FEE_INDICATOR, keeps_native_swap, raw_target_price,
+            },
             uniswap::{
                 liquidity_math,
                 pool_tick::PoolTick,
@@ -114,9 +116,10 @@ impl VelodromeSlipstreamsState {
         }
     }
 
-    /// Swaps token_in until `spot_price(token_in, token_out)` reaches the middle of the band
-    /// `[target, target * (1 + tolerance)]`. Falls back to the numerical search on errors, and
-    /// when the native swap stops outside the band.
+    /// Swaps `token_in` until `spot_price(token_in, token_out)` reaches the middle of the band
+    /// `[target, target * (1 + tolerance)]`, or until the swap reaches the end of the known ticks.
+    /// Falls back to numerical search if the native swap errors or stops outside the band before
+    /// the end of the known ticks.
     fn swap_to_target_price(
         &self,
         params: &QueryPoolSwapParams,
@@ -133,14 +136,15 @@ impl VelodromeSlipstreamsState {
         let Some(limit) = raw_target_price(target, tolerance, 0) else {
             return crate::evm::query_pool_swap::query_pool_swap(self, params);
         };
+        let zero_for_one = token_in.address < token_out.address;
         let Ok((amount_in, amount_out, result)) = clmm_swap_to_price(
             self.sqrt_price,
-            &token_in.address,
-            &token_out.address,
+            &self.ticks,
+            zero_for_one,
             &limit,
             0,
             Sign::Positive,
-            |zero_for_one, amount_specified, sqrt_price_limit| {
+            |amount_specified, sqrt_price_limit| {
                 self.swap(zero_for_one, amount_specified, Some(sqrt_price_limit))
             },
         ) else {
@@ -152,9 +156,12 @@ impl VelodromeSlipstreamsState {
         } else {
             self.clone_post_swap(result.sqrt_price, result.tick, result.liquidity)
         };
+        let stopped_at_end_of_ticks = result.sqrt_price ==
+            self.ticks
+                .sqrt_price_at_safe_tick(zero_for_one)?;
         // The native swap can spend its whole input allowance before it reaches the limit.
         let final_spot = new_state.spot_price(token_in, token_out)?;
-        if final_spot < target_f64 || final_spot > target_f64 * (1.0 + tolerance) {
+        if !keeps_native_swap(final_spot, target_f64, tolerance, stopped_at_end_of_ticks) {
             return crate::evm::query_pool_swap::query_pool_swap(self, params);
         }
         Ok(PoolSwap::new(amount_in, amount_out, Box::new(new_state), None))

@@ -1,3 +1,47 @@
+## [0.569.0](https://github.com/propeller-heads/tycho/compare/0.568.3...0.569.0) (2026-12-17)
+
+
+### Features
+
+* **ethereum-uniswap-v4:** add the Polygon no-hooks manifest ([47352f1](https://github.com/propeller-heads/tycho/commit/47352f152f0dc68179be77afacad6ffe3bae5bf1))
+
+
+### Bug Fixes
+
+* **ethereum-uniswap-v4:** index only events the PoolManager emits ([df38ec5](https://github.com/propeller-heads/tycho/commit/df38ec57d54364f3497f6c47385b41ea262843d8))
+* **ethereum-uniswap-v4:** point BSC, Arbitrum and Polygon at the nested workspace's wasm ([8fac2b0](https://github.com/propeller-heads/tycho/commit/8fac2b0f4a97965a86fe0daafcbef6de05036a15))
+
+## [0.568.3](https://github.com/propeller-heads/tycho/compare/0.568.2...0.568.3) (2026-12-16)
+
+
+### Bug Fixes
+
+* **aerodrome-v1:** correct stable pool input for target prices ([97eb87b](https://github.com/propeller-heads/tycho/commit/97eb87b88fa299c5ce45c663457360386fcfa594))
+* **clmm:** cap target price swaps at the end of known ticks ([675fdec](https://github.com/propeller-heads/tycho/commit/675fdecc1c3180fecd1a779039bf334418313140))
+* **clmm:** reject zero-output swaps and swaps below the target price ([3f41ba8](https://github.com/propeller-heads/tycho/commit/3f41ba89b3ca1b4cb22980079876a993afc96191))
+* **common:** return no supply when the default swap pays nothing ([a80ec50](https://github.com/propeller-heads/tycho/commit/a80ec509a3f00f13c76b4fa359a5cd886ddf01e5))
+* **cpmm:** cap V2 supply at the input reserve limit ([ac907b8](https://github.com/propeller-heads/tycho/commit/ac907b8274643902467e7a1b565bd8f0e9f0620a))
+* **cpmm:** prevent overflow and division by zero in swap-to-price math ([b0a4c43](https://github.com/propeller-heads/tycho/commit/b0a4c433ef843a3971b183807da4b864b9889c96))
+* **uniswap:** handle zero and infinite targets in the price limit ([a474d01](https://github.com/propeller-heads/tycho/commit/a474d0172c27949d04b5925d6ce28073f5100b96))
+* **uniswap:** preserve fee precision and prevent price limit overflow ([22cfe2c](https://github.com/propeller-heads/tycho/commit/22cfe2cf48ce25bff3eac551fd4b2e930cc1db70))
+
+## [0.568.2](https://github.com/propeller-heads/tycho/compare/0.568.1...0.568.2) (2026-12-16)
+
+
+### Bug Fixes
+
+* **integration-test:** skip a ladder fraction only on invalid input ([b86da52](https://github.com/propeller-heads/tycho/commit/b86da5260c66e78bf57f4ff3af2b699cd6a63e96))
+* **integration-test:** skip ladder fractions below the venue's minimum ([e779061](https://github.com/propeller-heads/tycho/commit/e7790612cbbf48a699662847498a9d7bb113d71a))
+* **integration-test:** stream dollarstore on Ethereum by default ([dd11690](https://github.com/propeller-heads/tycho/commit/dd11690608f46c0253ab5a2cb743e884b7165b80))
+* **substreams:** build ethereum-curve 0.6.1 on tycho-substreams 0.8.3 ([6c3beaf](https://github.com/propeller-heads/tycho/commit/6c3beaff8d515b6752c4df5af8e9335fdca60d29))
+
+## [0.568.1](https://github.com/propeller-heads/tycho/compare/0.568.0...0.568.1) (2026-12-16)
+
+
+### Bug Fixes
+
+* **substreams:** skip self-transfers in balance delta extraction ([277bbd8](https://github.com/propeller-heads/tycho/commit/277bbd885d08a6ae6c753eef68a2ffe31ee01b14))
+
 ## [0.568.0](https://github.com/propeller-heads/tycho/compare/0.567.0...0.568.0) (2026-12-15)
 
 
