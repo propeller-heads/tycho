@@ -305,8 +305,8 @@ impl DCICache {
 
         let mut by_slots: Vec<_> = self
             .tracked_contracts
-            .iter_latest()
-            .map(|(addr, slots)| (addr, slots.len()))
+            .distinct_item_counts()
+            .into_iter()
             .collect();
         by_slots.sort_unstable_by_key(|b| std::cmp::Reverse(b.1));
         by_slots.truncate(10);
@@ -592,18 +592,6 @@ where
         self.pending.len()
     }
 
-    /// Returns an iterator of all unique keys with their latest value.
-    /// Pending layers take precedence over the permanent layer.
-    pub(super) fn iter_latest(&self) -> impl Iterator<Item = (&K, &V)> {
-        let mut result: HashMap<&K, &V> = self.permanent.iter().collect();
-        for layer in &self.pending {
-            for (k, v) in &layer.data {
-                result.insert(k, v);
-            }
-        }
-        result.into_iter()
-    }
-
     /// Returns the count of all unique keys across permanent and pending layers.
     pub(super) fn unique_key_count(&self) -> usize {
         let mut unique_keys = HashSet::new();
@@ -817,6 +805,39 @@ where
         block: &Block,
     ) -> Result<(), DCICacheError> {
         self.validate_and_ensure_block_layer_internal(block)
+    }
+}
+
+impl<K, T> VersionedCache<K, HashSet<T>>
+where
+    K: Eq + Hash + DeepSizeOf,
+    T: Eq + Hash + DeepSizeOf,
+{
+    /// Returns the number of distinct items of each key's set across all layers.
+    ///
+    /// A pending layer holds only the items its block added, so the latest layer alone undercounts.
+    pub(super) fn distinct_item_counts(&self) -> HashMap<&K, usize> {
+        let mut counts: HashMap<&K, usize> = HashMap::new();
+        for (k, items) in &self.permanent {
+            counts.insert(k, items.len());
+        }
+        // Only pending items are deduplicated, so permanent sets are never rehashed.
+        let mut pending_only_items: HashMap<&K, HashSet<&T>> = HashMap::new();
+        for layer in &self.pending {
+            for (k, items) in &layer.data {
+                let permanent_items = self.permanent.get(k);
+                let new_items = pending_only_items.entry(k).or_default();
+                for item in items {
+                    if !permanent_items.is_some_and(|permanent| permanent.contains(item)) {
+                        new_items.insert(item);
+                    }
+                }
+            }
+        }
+        for (k, items) in pending_only_items {
+            *counts.entry(k).or_default() += items.len();
+        }
+        counts
     }
 }
 
