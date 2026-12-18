@@ -1,6 +1,5 @@
 use std::{collections::HashMap, slice};
 
-use deepsize::DeepSizeOf;
 use tonic::async_trait;
 use tracing::{debug, error, info, instrument, span, warn, Instrument, Level};
 use tycho_common::{
@@ -185,7 +184,6 @@ where
                     ComponentProcessingState {
                         status: ProcessingStatus::TracingComplete,
                         retry_count: 0,
-                        last_error: None,
                     }
                 } else {
                     unprocessed_components += 1;
@@ -193,7 +191,6 @@ where
                     ComponentProcessingState {
                         status: ProcessingStatus::Unprocessed,
                         retry_count: 0,
-                        last_error: None,
                     }
                 };
 
@@ -226,7 +223,7 @@ where
     fn handle_component_failure(
         &mut self,
         component_id: &ComponentId,
-        error_msg: String,
+        error_msg: &str,
         tx: &Transaction,
         block_changes: &mut BlockChanges,
     ) -> Result<(), ExtractionError> {
@@ -252,11 +249,7 @@ where
             );
         }
 
-        let new_state = ComponentProcessingState {
-            status: ProcessingStatus::Failed,
-            retry_count,
-            last_error: Some(ProcessingError::MetadataError(error_msg)),
-        };
+        let new_state = ComponentProcessingState { status: ProcessingStatus::Failed, retry_count };
 
         self.cache
             .component_states
@@ -328,7 +321,7 @@ where
                         ))
                     })?;
 
-                self.handle_component_failure(&component.id, error_msg, tx, block_changes)?;
+                self.handle_component_failure(&component.id, &error_msg, tx, block_changes)?;
             }
         }
 
@@ -348,11 +341,8 @@ where
         debug!("Handling component success");
 
         // Update the component state to indicate successful processing
-        let new_state = ComponentProcessingState {
-            status: ProcessingStatus::TracingComplete,
-            retry_count: 0,
-            last_error: None,
-        };
+        let new_state =
+            ComponentProcessingState { status: ProcessingStatus::TracingComplete, retry_count: 0 };
 
         self.cache
             .component_states
@@ -565,24 +555,17 @@ where
 }
 
 // Component state tracking
-#[derive(Clone, Debug, DeepSizeOf)]
+#[derive(Clone, Debug)]
 pub struct ComponentProcessingState {
     status: ProcessingStatus,
     retry_count: u32,
-    last_error: Option<ProcessingError>,
 }
 
-#[derive(Clone, Debug, DeepSizeOf)]
+#[derive(Clone, Debug)]
 pub(super) enum ProcessingStatus {
     Unprocessed,     // Never processed or needs full processing
     TracingComplete, // Has entrypoints generated, only needs balance updates
     Failed,          // Processing failed, can retry
-}
-
-// TODO: Use anyhow error
-#[derive(Clone, Debug, DeepSizeOf)]
-pub(super) enum ProcessingError {
-    MetadataError(String), // Before entrypoint generation
 }
 
 #[async_trait]
@@ -805,7 +788,7 @@ where
 
                         self.handle_component_failure(
                             &component.id,
-                            format!("Hook orchestrator error: {e:?}"),
+                            &format!("Hook orchestrator error: {e:?}"),
                             tx,
                             block_changes,
                         )?;
@@ -829,7 +812,7 @@ where
 
                 self.handle_component_failure(
                     &component.id,
-                    format!("No hook orchestrator available for component {}", component.id),
+                    &format!("No hook orchestrator available for component {}", component.id),
                     tx,
                     block_changes,
                 )?;
@@ -1384,11 +1367,8 @@ mod tests {
         assert_eq!(full_processing[0].1.id, "comp1");
 
         // Add component to cache as TracingComplete
-        let state = ComponentProcessingState {
-            status: ProcessingStatus::TracingComplete,
-            retry_count: 0,
-            last_error: None,
-        };
+        let state =
+            ComponentProcessingState { status: ProcessingStatus::TracingComplete, retry_count: 0 };
         hook_dci
             .cache
             .component_states
@@ -1460,7 +1440,6 @@ mod tests {
             .unwrap();
         assert!(matches!(state.status, ProcessingStatus::TracingComplete));
         assert_eq!(state.retry_count, 0);
-        assert!(state.last_error.is_none());
     }
 
     #[tokio::test]
@@ -1673,11 +1652,8 @@ mod tests {
             .protocol_components
             .insert_permanent(component.id.clone(), component.clone());
 
-        let unprocessed_state = ComponentProcessingState {
-            status: ProcessingStatus::Unprocessed,
-            retry_count: 0,
-            last_error: None,
-        };
+        let unprocessed_state =
+            ComponentProcessingState { status: ProcessingStatus::Unprocessed, retry_count: 0 };
         hook_dci
             .cache
             .component_states
