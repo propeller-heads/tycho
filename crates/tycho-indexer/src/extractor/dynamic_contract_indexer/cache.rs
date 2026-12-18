@@ -305,8 +305,8 @@ impl DCICache {
 
         let mut by_slots: Vec<_> = self
             .tracked_contracts
-            .iter_latest()
-            .map(|(addr, slots)| (addr, slots.len()))
+            .distinct_item_counts()
+            .into_iter()
             .collect();
         by_slots.sort_unstable_by_key(|b| std::cmp::Reverse(b.1));
         by_slots.truncate(10);
@@ -592,18 +592,6 @@ where
         self.pending.len()
     }
 
-    /// Returns an iterator of all unique keys with their latest value.
-    /// Pending layers take precedence over the permanent layer.
-    pub(super) fn iter_latest(&self) -> impl Iterator<Item = (&K, &V)> {
-        let mut result: HashMap<&K, &V> = self.permanent.iter().collect();
-        for layer in &self.pending {
-            for (k, v) in &layer.data {
-                result.insert(k, v);
-            }
-        }
-        result.into_iter()
-    }
-
     /// Returns the count of all unique keys across permanent and pending layers.
     pub(super) fn unique_key_count(&self) -> usize {
         let mut unique_keys = HashSet::new();
@@ -817,6 +805,39 @@ where
         block: &Block,
     ) -> Result<(), DCICacheError> {
         self.validate_and_ensure_block_layer_internal(block)
+    }
+}
+
+impl<K, T> VersionedCache<K, HashSet<T>>
+where
+    K: Eq + Hash + DeepSizeOf,
+    T: Eq + Hash + DeepSizeOf,
+{
+    /// Returns the number of distinct items of each key's set across all layers.
+    ///
+    /// A pending layer holds only the items its block added, so the latest layer alone undercounts.
+    pub(super) fn distinct_item_counts(&self) -> HashMap<&K, usize> {
+        let mut counts: HashMap<&K, usize> = HashMap::new();
+        for (k, items) in &self.permanent {
+            counts.insert(k, items.len());
+        }
+        // Only pending items are deduplicated, so permanent sets are never rehashed.
+        let mut pending_only_items: HashMap<&K, HashSet<&T>> = HashMap::new();
+        for layer in &self.pending {
+            for (k, items) in &layer.data {
+                let permanent_items = self.permanent.get(k);
+                let new_items = pending_only_items.entry(k).or_default();
+                for item in items {
+                    if !permanent_items.is_some_and(|permanent| permanent.contains(item)) {
+                        new_items.insert(item);
+                    }
+                }
+            }
+        }
+        for (k, items) in pending_only_items {
+            *counts.entry(k).or_default() += items.len();
+        }
+        counts
     }
 }
 
@@ -1240,6 +1261,31 @@ mod tests {
         assert_eq!(cache.get(&"key2".to_string()), Some(&21)); // block1
         assert_eq!(cache.get(&"key3".to_string()), Some(&3)); // block2
         assert_eq!(cache.get(&"key4".to_string()), Some(&40)); // block2
+    }
+
+    #[test]
+    fn test_versioned_cache_distinct_item_counts() {
+        let mut cache: VersionedCache<&str, HashSet<u8>> = VersionedCache::new();
+        assert!(cache.distinct_item_counts().is_empty());
+
+        let block1 = create_test_block(1, "0x01", "0x00");
+        let block2 = create_test_block(2, "0x02", "0x01");
+        cache
+            .validate_and_ensure_block_layer_test(&block1)
+            .unwrap();
+        cache
+            .validate_and_ensure_block_layer_test(&block2)
+            .unwrap();
+        cache.insert_permanent("a", HashSet::from([1, 2]));
+        cache
+            .extend_pending(&block1, [("a", HashSet::from([2, 3, 6])), ("b", HashSet::from([4]))])
+            .unwrap();
+        cache
+            .insert_pending(&block2, "a", HashSet::from([3, 5]))
+            .unwrap();
+
+        // "a" holds 1 and 2 finalized, 2 again and 6 only in block 1, and 3 in both blocks.
+        assert_eq!(cache.distinct_item_counts(), HashMap::from([(&"a", 5), (&"b", 1)]));
     }
 
     #[test]
