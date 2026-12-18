@@ -1,3 +1,12 @@
+## [0.571.2](https://github.com/propeller-heads/tycho/compare/0.571.1...0.571.2) (2026-12-18)
+
+
+### Bug Fixes
+
+* **tycho-simulation:** give afterSwap what beforeSwap stored in TSTORE ([8973345](https://github.com/propeller-heads/tycho/commit/89733453a4d875a2287e0ad787e02ea5a14a6f2a))
+* **tycho-simulation:** put the input the pool took in the swap delta ([3e7ac85](https://github.com/propeller-heads/tycho/commit/3e7ac856320ee2f91c9f21ca567cb5c6d31299e3))
+* **tycho-simulation:** return the transient storage that a call leaves ([18751cb](https://github.com/propeller-heads/tycho/commit/18751cb3ca8d509f4cf01b36d2a0a107bf689913))
+
 ## [0.571.1](https://github.com/propeller-heads/tycho/compare/0.571.0...0.571.1) (2026-12-18)
 
 
