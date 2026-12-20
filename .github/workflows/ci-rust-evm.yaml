@@ -26,13 +26,21 @@ env:
   CARGO_INCREMENTAL: 0
 
 jobs:
+  # Detects which paths changed in the PR or merge queue group, and whether this
+  # workflow already passed on the group's PR for the same file tree. In that
+  # case a merge queue group runs the skip jobs.
   changes:
     name: Detect Rust EVM changes
     runs-on: ubuntu-latest
     continue-on-error: true
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
     outputs:
       rust: ${{ steps.filter.outputs.any_changed }}
       price-level-stream: ${{ steps.price-level-stream.outputs.any_changed }}
+      pr-run-passed: ${{ steps.pr-run.outputs.passed }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
         with:
@@ -62,10 +70,19 @@ jobs:
             crates/tycho-test/src/execution/**
             crates/tycho-integration-test/tests/pamm_simulation_overrides.rs
 
+      # A failed lookup leaves the output empty, which runs the real jobs.
+      - uses: ./.github/actions/pr-run-passed
+        id: pr-run
+        if: github.event_name == 'merge_group'
+        continue-on-error: true
+        with:
+          workflow: ci-rust-evm.yaml
+          pr-event: pull_request_target
+
   test-evm:
     name: EVM tests (requires RPC)
     needs: [changes]
-    if: needs.changes.outputs.rust != 'false' || !(github.event_name == 'pull_request_target' || github.event_name == 'merge_group')
+    if: (needs.changes.outputs.rust != 'false' && needs.changes.outputs.pr-run-passed != 'true') || !(github.event_name == 'pull_request_target' || github.event_name == 'merge_group')
     runs-on: ubuntu-latest
     timeout-minutes: 30
     # Runs fork code (cargo build/test) with RPC secrets in scope; gate fork PRs
@@ -105,15 +122,15 @@ jobs:
   test-evm-skip:
     name: EVM tests (requires RPC)
     needs: [changes]
-    if: needs.changes.outputs.rust == 'false' && (github.event_name == 'pull_request_target' || github.event_name == 'merge_group')
+    if: (needs.changes.outputs.rust == 'false' || needs.changes.outputs.pr-run-passed == 'true') && (github.event_name == 'pull_request_target' || github.event_name == 'merge_group')
     runs-on: ubuntu-latest
     steps:
-      - run: echo "No Rust changes detected, skipping EVM tests"
+      - run: echo "No Rust changes, or the PR run passed on this tree; skipping EVM tests"
 
   test-pamm-overrides:
     name: pAMM simulation overrides (live)
     needs: [changes]
-    if: needs.changes.outputs.price-level-stream == 'true' || github.event_name == 'workflow_dispatch'
+    if: (needs.changes.outputs.price-level-stream == 'true' && needs.changes.outputs.pr-run-passed != 'true') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     # Same reason as test-evm: this runs fork code (cargo build/test) with an RPC secret in scope,
@@ -151,7 +168,7 @@ jobs:
   test-pamm-overrides-skip:
     name: pAMM simulation overrides (live)
     needs: [changes]
-    if: needs.changes.outputs.price-level-stream != 'true' && github.event_name != 'workflow_dispatch'
+    if: (needs.changes.outputs.price-level-stream != 'true' || needs.changes.outputs.pr-run-passed == 'true') && github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
-      - run: echo "No price level stream changes detected, skipping the pAMM override check"
+      - run: echo "No price level stream changes, or the PR run passed on this tree; skipping the pAMM override check"

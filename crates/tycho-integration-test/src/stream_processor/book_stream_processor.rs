@@ -18,6 +18,7 @@ use tycho_simulation::{
     },
     pamm::protocols::{
         baibai::{self, BaibaiFeedBuilder},
+        elfomofi::{self, feed::ElfomofiFeedBuilder},
         hanji::{self, HanjiFeedBuilder},
         metric::{self, feed::MetricFeedBuilder},
     },
@@ -67,6 +68,9 @@ pub enum PammVenue {
     Metric,
     /// Base only. Reads its books from the chain over `--rpc-url`, so it needs no credentials.
     Baibai,
+    /// Base, BSC and Robinhood. Reads its books from the chain over `--rpc-url`, so it needs no
+    /// credentials.
+    Elfomofi,
     /// Base only. Reads the books of its pinned markets from the chain over `--rpc-url`, so it
     /// needs no credentials.
     Hanji,
@@ -92,6 +96,7 @@ impl Display for PammVenue {
         match self {
             PammVenue::Metric => write!(f, "{}", metric::PROTOCOL_SYSTEM),
             PammVenue::Baibai => write!(f, "{}", baibai::PROTOCOL_SYSTEM),
+            PammVenue::Elfomofi => write!(f, "{}", elfomofi::PROTOCOL_SYSTEM),
             PammVenue::Hanji => write!(f, "{}", hanji::PROTOCOL_SYSTEM),
         }
     }
@@ -615,6 +620,11 @@ fn add_pamm_feeds(
                 venue,
                 BaibaiFeedBuilder::new(book_config.clone(), rpc_url.to_string()).build(),
             ),
+            PammVenue::Elfomofi => add_built(
+                feeds,
+                venue,
+                ElfomofiFeedBuilder::new(book_config.clone(), rpc_url.to_string()).build(),
+            ),
             PammVenue::Hanji => add_built(
                 feeds,
                 venue,
@@ -727,6 +737,8 @@ mod tests {
         assert_eq!(PammVenue::Metric.to_string(), metric::PROTOCOL_SYSTEM);
         assert_eq!(PammVenue::Baibai.cli_name(), "baibai");
         assert_eq!(PammVenue::Baibai.to_string(), baibai::PROTOCOL_SYSTEM);
+        assert_eq!(PammVenue::Elfomofi.cli_name(), "elfomofi");
+        assert_eq!(PammVenue::Elfomofi.to_string(), elfomofi::PROTOCOL_SYSTEM);
         assert_eq!(PammVenue::Hanji.cli_name(), "hanji");
         assert_eq!(PammVenue::Hanji.to_string(), hanji::PROTOCOL_SYSTEM);
     }
@@ -787,13 +799,21 @@ mod tests {
 
     #[tokio::test]
     async fn a_listed_venue_off_its_chain_fails_the_run() {
-        for venue in [PammVenue::Baibai, PammVenue::Hanji] {
+        for venue in [PammVenue::Baibai, PammVenue::Hanji, PammVenue::Elfomofi] {
             let listed = PammSelection::Listed(vec![venue]);
             let message = added_on(Chain::Ethereum, &listed, None)
                 .unwrap_err()
                 .to_string();
             assert!(message.contains("--pamm"), "{message}");
             assert!(message.contains(&venue.to_string()), "{message}");
+        }
+    }
+
+    #[tokio::test]
+    async fn elfomofi_is_added_on_its_chains() {
+        let listed = PammSelection::Listed(vec![PammVenue::Elfomofi]);
+        for chain in [Chain::Base, Chain::Bsc, Chain::Robinhood] {
+            assert_eq!(added_on(chain, &listed, None).unwrap(), [elfomofi::PROTOCOL_SYSTEM]);
         }
     }
 

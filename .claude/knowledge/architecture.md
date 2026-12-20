@@ -3,7 +3,7 @@
 How tycho's layers depend on each other and what each one promises the next. An implementation
 session reads this file with the knowledge file of the layer it works in; a review applies the
 contract checks below to every change that touches a protocol in any layer, or a shared type or
-registry. The architecture itself is described in `.claude/CODEBASE.md`.
+registry.
 
 ## Contract checks
 
@@ -110,9 +110,9 @@ Applies: rust, rust-test · look first at lines matching `serializ|json|attribut
 Checked by: ast-grep `rust-offchain-json-into-attributes`
 
 ### contract-protocol-system-registered-everywhere
-A protocol_system string (vm:\<name>, rfq:\<name>, bare) is identical, and registered, in every place that dispatches on it: Substreams integration yaml, extractors.yaml, the simulation decoder registration (with a decoder test), the stream builder's EXCHANGES_REQUIRING_FILTER when the protocol has a client-side filter in filters.rs, the swap-encoder registry, the config JSONs, the executor deploy script, the gas-estimator lists and the integration-test stream processors; gas-estimator entries mirror the executor's `getTransferData` per direction.
+A protocol_system string (vm:\<name>, rfq:\<name>, bare) is identical, and registered, in every place that dispatches on it: Substreams integration yaml, extractors.yaml, the simulation decoder registration (with a decoder test), the stream builder's EXCHANGES_REQUIRING_FILTER when the protocol has a client-side filter in filters.rs, the swap-encoder registry, the config JSONs (`executor_deployments.json` among them), the gas-estimator lists and the integration-test stream processors; gas-estimator entries mirror the executor's `getTransferData` per direction.
 Why: A missing registration or a typo fails silently: no pools or no calldata, an executor never deployed, gas mis-estimated (skewing solver profitability), or a protocol the integration test never exercises.
-Spot: New or renamed protocol_system strings, or new evm/protocol/\<x>/ modules; grep shows the string in fewer than all of the expected places or no register_decoder call. Integration PRs adding an encoder/executor or RFQ client without touching deploy-executors.js, gas_estimator.rs (PROTOCOLS_OUTPUT_TO_ROUTER, PROTOCOLS_NEEDING_APPROVAL) or crates/tycho-integration-test stream processors. A new or changed filter function in crates/tycho-simulation/src/evm/protocol/filters.rs without a matching EXCHANGES_REQUIRING_FILTER entry in evm/stream.rs.
+Spot: New or renamed protocol_system strings, or new evm/protocol/\<x>/ modules; grep shows the string in fewer than all of the expected places or no register_decoder call. Integration PRs adding an encoder/executor or RFQ client without an executor_deployments.json entry or without touching gas_estimator.rs (PROTOCOLS_OUTPUT_TO_ROUTER, PROTOCOLS_NEEDING_APPROVAL) or crates/tycho-integration-test stream processors. A new or changed filter function in crates/tycho-simulation/src/evm/protocol/filters.rs without a matching EXCHANGES_REQUIRING_FILTER entry in evm/stream.rs.
 Applies: substreams, rust, rust-test, config, script, integration-test, solidity
 Checked by: repo-script `gas-estimator-mirrors-transfer-data`; repo-script `protocol-system-registry`; pr-script `protocol-system-registered-everywhere`
 
@@ -131,13 +131,14 @@ Applies: substreams, rust, solidity · look first at lines matching `eeee|native
 Checked by: ast-grep `rust-native-sentinel-literal`; ast-grep `rust-router-eth-address-outside-encoders`
 
 ### contract-dto-mirrored-in-python-client
-Source: `.claude/knowledge/python.md` § DTO Sync with Rust; `crates/tycho-common/CLAUDE.md` § Client Sync
+Source: `.claude/knowledge/python.md` § DTO Sync with Rust
 Spot: Diffs to crates/tycho-common/src/dto.rs, Chain variants or tycho-indexer services/rpc.rs without matching tycho-client-py/python/tycho_indexer_client/dto.py changes.
 Applies: rust, python
 Checked by: repo-script `chain-enum-mirrored`; pr-script `dto-mirrored-in-python-client`
 
 ### per-protocol-failure-isolation
-Source: `.claude/CODEBASE.md` § Key Architectural Patterns › Extractor-per-protocol
+Each protocol runs in its own extractor, which its `ExtractorSupervisor` rebuilds on failure, and one protocol's failure or backpressure never stalls or drops another's components: no loop or queue serves several protocols such that one blocks the rest, and an error pauses only the components it concerns.
+Why: One instance runs every protocol of a chain, so a shared failure path turns one protocol's bug into an outage of all of them.
 Spot: Single loops or queues serving several protocols where one's backpressure blocks the rest; error paths that pause or drop every component sharing an entrypoint or contract.
 Applies: rust
 
@@ -155,7 +156,7 @@ Spot: A Substreams mapper copying static_attributes into attributes (with_attrib
 Applies: substreams, rust · look first at lines matching `static|attribute|attr`
 
 ### execution-tests-share-no-files
-tycho-execution tests share no files with tycho-simulation: Foundry tests and fs_permissions never read simulation's test assets, and cross-layer data reaches executor tests only through calldata.txt written by the Rust encoder tests in tycho-execution.
+tycho-execution tests share no files with tycho-simulation: Foundry tests and fs_permissions never read simulation's test assets, and cross-layer data reaches executor tests only through the calldata fixtures in contracts/test/assets/calldata/ written by the Rust encoder tests in tycho-execution.
 Why: A file-level dependency couples the two crates' test suites and their release cycles as much as a crate dependency would, without the build ever showing it.
 Spot: `vm.readFile("../../tycho-simulation/...")` or a foundry.toml fs_permissions entry pointing outside crates/tycho-execution.
 Applies: solidity-test, config, rust-test · look first at lines matching `readFile|fs_permissions|tycho-simulation|\.\./|read_file|path|calldata`

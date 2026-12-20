@@ -1,21 +1,5 @@
 # Coding in Rust
 
-## Commands
-
-During development, use simpler commands to help you iterate:
-
-```bash
-cargo check --all-features
-cargo test
-cargo clippy --all-features
-```
-
-After a task is done, run `cargo +"$RUST_NIGHTLY" fmt --all` and the tests that cover what you changed (e.g.
-`cargo nextest run -p tycho-indexer`). Save the `/run-ci` skill for when you open a PR or change
-something workspace-wide. See `.claude/skills/run-ci/SKILL.md` for the canonical commands.
-
-Then check whether docs need updating with `/sync-docs`.
-
 ## Rules
 
 The rules below are what reviews check Rust code against. Formatting is `rustfmt.toml`'s and lints
@@ -114,6 +98,12 @@ Spot: `format!`-interpolated ids/amounts in tracing messages; `*_secs = d.as_sec
 Applies: rust, rust-test, substreams · look first at lines matching `tracing|info!|warn!|error!|debug!|trace!|log::|as_secs|event!`
 Checked by: ast-grep `tracing-format-interpolation`; ast-grep `tracing-as-secs-field`; ast-grep `error-log-in-retry-loop`
 
+### identifying-spans-at-error-level
+A `tracing` span whose fields identify what its events are about (a provider, a request) is created at `error` level; a span that only times work stays fieldless at `debug`.
+Why: A span the subscriber's filter rejects is never entered, so its fields attach to nothing and a `warn!` inside it prints without them.
+Spot: `debug_span!` or `info_span!` with identifying fields around code that logs warnings or errors.
+Applies: rust · look first at lines matching `span`
+
 ### one-outer-timeout
 Enforce an overall time budget with one outer `tokio::time::timeout` around the whole retry loop; the inner attempt does no elapsed-time arithmetic.
 Why: Deriving remaining time at every await point drifts (inconsistent attempt counts in logs, duplicated timeout messages) and sleeps away the budget in dead cases.
@@ -149,9 +139,9 @@ Applies: rust, rust-test, substreams · look first at lines matching `zip|\[\d|i
 Checked by: ast-grep `zip-over-const-table`
 
 ### narrowest-visibility
-Visibility is the narrowest that current users need: a module whose items are all crate-internal is itself `pub(crate)` rather than `pub`, and `pub(crate)` or `pub` on a module or item needs a caller outside its parent. Items not reachable from the crate root are `pub(crate)` (`private-module-items-pub-crate`).
+Visibility is the narrowest that current users need, stated once at the module that bounds it: items inside a restricted module are plain `pub` (or private) rather than repeating `pub(crate)`/`pub(super)`, a module whose items are all crate-internal is itself `pub(crate)` rather than `pub`, and `pub` on a module or item needs a caller outside its parent.
 Why: Widened visibility without a user invites coupling; restating a restriction on every item is noise that a reader has to check for consistency, and it has to be edited item by item when the boundary moves, whereas one module-level restriction is the single place that decides who can reach the code.
-Spot: A `pub mod` whose items are all `pub(crate)`; a new `pub(crate) mod`/`pub mod` among private sibling modules; widened visibility with no caller outside the parent.
+Spot: A `pub mod` whose items are all `pub(crate)`; a new `pub(crate) mod`/`pub mod` among private sibling modules; a `pub` module or item with no caller outside its parent.
 Applies: rust, rust-test, substreams · look first at lines matching `pub|mod\b`
 Checked by: clippy `clippy::redundant_pub_crate`
 
@@ -212,7 +202,8 @@ Applies: rust, rust-test, substreams · look first at lines matching `trait|impl
 Checked by: ast-grep `forwarding-builder-setter`
 
 ### network-tests-ignored
-Source: `crates/tycho-simulation/CLAUDE.md` § Conventions
+A test that reaches an external service (an RPC node, a venue API) is marked `#[ignore = "Requires RPC_URL ..."]`. A feature-gated ignore such as `#[cfg_attr(not(feature = "network_tests"), ignore)]` does not exclude it, because CI runs with `--all-features`.
+Why: CI runs every test that is not ignored, and a network test fails there without `RPC_URL`.
 Spot: New network tests using cfg_attr feature-based ignores or no ignore at all.
 Applies: rust-test, substreams
 Checked by: ast-grep `rust-network-test-feature-ignore` (full); ast-grep `rust-rpc-test-not-ignored`; clippy `clippy::ignore_without_reason`
@@ -368,12 +359,6 @@ Why: A unit-returning apply method must either panic or swallow a bad input, and
 Spot: A trait method like `fn apply(&mut self, input: &..)` with no return type whose input comes from outside the process.
 Applies: rust, rust-test, substreams · look first at lines matching `fn |&mut self|apply|trait`
 Checked by: ast-grep `apply-without-result`
-
-### private-module-items-pub-crate
-Every `pub` item is reachable from the crate root; items inside a private or pub(crate) module are marked pub(crate) themselves, so a new `pub` is new public API.
-Why: The item's reach is readable at the item, and in a published crate a `pub` in a diff always means public API.
-Spot: pub items inside a restricted module.
-Applies: rust, rust-test, substreams · look first at lines matching `pub|mod\b`
 
 ### same-concept-same-name-across-layers
 Types that are the same concept in two layers (a wire DTO and its domain model) share one name in their own modules, and code that needs both disambiguates by module path (`dto::Foo`, `synchronizer::Foo`) rather than by import aliases (`Foo as ModelFoo`) or name affixes (`FooDto`).

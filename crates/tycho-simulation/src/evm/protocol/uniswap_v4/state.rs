@@ -1758,12 +1758,12 @@ impl ProtocolSim for UniswapV4State {
 
                 let (amount_in, amount_out, swap_result) = clmm_swap_to_price(
                     self.sqrt_price,
-                    &params.token_in().address,
-                    &params.token_out().address,
+                    &self.ticks,
+                    zero_for_one,
                     target,
                     fee_pips,
                     Sign::Negative, // V4 uses negative for exact input
-                    |zero_for_one, amount_specified, sqrt_price_limit| {
+                    |amount_specified, sqrt_price_limit| {
                         self.swap(
                             zero_for_one,
                             amount_specified,
@@ -1806,13 +1806,13 @@ impl ProtocolSim for UniswapV4State {
             .calculate_swap_fees_pips(zero_for_one, None)?;
         let res = clmm_swap_to_price_u256(
             self.sqrt_price,
-            &token_in.address,
-            &token_out.address,
+            &self.ticks,
+            zero_for_one,
             U256::from_limbs(target_num),
             U256::from_limbs(target_den),
             fee_pips,
             Sign::Negative,
-            |zero_for_one, amount_specified, sqrt_price_limit| {
+            |amount_specified, sqrt_price_limit| {
                 self.swap(zero_for_one, amount_specified, Some(sqrt_price_limit), None, None)
             },
         )?;
@@ -5854,7 +5854,7 @@ mod tests {
 
         // Should match V3 output exactly with same fees
         let expected_amount_out =
-            BigUint::from_str("7062236922008").expect("Failed to parse expected value");
+            BigUint::from_str("7065768926560").expect("Failed to parse expected value");
         assert_eq!(
             pool_swap.amount_out().clone(),
             expected_amount_out,

@@ -90,7 +90,7 @@ mod tests {
 
     #[test]
     fn signed_exclusive_swap_chains() {
-        for chain in [Chain::Ethereum, Chain::Robinhood, Chain::Bsc, Chain::Base] {
+        for chain in [Chain::Ethereum, Chain::Robinhood, Chain::Bsc, Chain::Base, Chain::Arbitrum] {
             let mut signed = with_extension(SIGNED_EXCLUSIVE_SWAP_ADDRESS);
             signed.component.chain = chain;
 

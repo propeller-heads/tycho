@@ -3,6 +3,7 @@ const {ethers} = require("hardhat");
 const hre = require("hardhat");
 const path = require("path");
 const fs = require("fs");
+const {verifyOnSourcify} = require("./utils");
 
 async function main() {
     const network = hre.network.name;
@@ -53,6 +54,16 @@ async function main() {
         console.error(`Error during blockchain explorer verification:`, error);
     }
 
+    try {
+        const {sourceName} = await hre.artifacts.readArtifact("UniswapXFiller");
+        await verifyOnSourcify({
+            address: filler.address,
+            contractFqn: `${sourceName}:UniswapXFiller`,
+            creationTxHash: filler.deployTransaction.hash,
+        });
+    } catch (error) {
+        console.error("Error during Sourcify verification:", error);
+    }
 }
 
 main()

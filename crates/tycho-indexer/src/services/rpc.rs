@@ -1,7 +1,7 @@
 //! This module contains Tycho RPC implementation
 use std::{
     collections::{HashMap, HashSet},
-    sync::Arc,
+    sync::{Arc, PoisonError, RwLock},
 };
 
 use actix_web::{http::StatusCode, web, HttpResponse, ResponseError};
@@ -29,6 +29,7 @@ use tycho_storage::postgres::{count_to_i64, page_window};
 
 use crate::{
     extractor::{
+        pause::PauseRegistry,
         reorg_buffer::{BlockNumberOrTimestamp, CommitStatus},
         writer_status::WriterStatus,
     },
@@ -165,6 +166,8 @@ pub struct RpcHandler<G, T> {
     /// Turns `true` when the process starts to shut down. `None` for a process without a
     /// shutdown sequence.
     shutdown: Option<watch::Receiver<bool>>,
+    /// The admin pauses, read to flag paused components in `/protocol_components` responses.
+    pause_registry: Arc<RwLock<PauseRegistry>>,
 }
 
 impl<G, T> RpcHandler<G, T>
@@ -179,7 +182,7 @@ where
         plans_config: PlansConfig,
         dci_protocols: Vec<String>,
         protocol_systems: Vec<String>,
-        writer_status: Option<WriterStatus>,
+        pause_registry: Arc<RwLock<PauseRegistry>>,
     ) -> Self {
         const ONE_MB: u64 = 1_024 * 1_024;
         const HUNDRED_MB: u64 = ONE_MB * 100;
@@ -221,10 +224,19 @@ where
             protocol_systems,
             state_service: EntityCacheSetup::Off,
             off_worker: OffWorker::new(),
-            writer_status,
+            writer_status: None,
             ready_head_tolerance: DEFAULT_READY_HEAD_TOLERANCE,
             shutdown: None,
+            pause_registry,
         }
+    }
+
+    /// Sets the role of this process as database writer, which the health and readiness
+    /// endpoints read. Leave it `None`, the default, for a process that never writes extraction
+    /// results.
+    pub(crate) fn with_writer_status(mut self, writer_status: Option<WriterStatus>) -> Self {
+        self.writer_status = writer_status;
+        self
     }
 
     /// Sets how old the newest block of a streamed extractor may be on a ready follower.
@@ -611,8 +623,7 @@ where
 
         // Known gap on a follower that lags the leader by more than the finality delay: an
         // uncommitted version reads the database at `Latest`, which can already hold the leader's
-        // newer commits (see crates/tycho-indexer/CLAUDE.md, "Why extractor messages must be
-        // broadcast to the RPC service").
+        // newer commits (see `ProtocolExtractor::reported_committed_height`).
         match request_version_commit_status {
             CommitStatus::Committed => {
                 Ok((Version(request_version.clone(), VersionKind::Last), None))
@@ -1002,6 +1013,9 @@ where
             .get(request.clone(), |r| async {
                 self.get_protocol_components_inner(r)
                     .await
+                    // The paused ids are cached with the response; every admin pause change
+                    // clears this cache.
+                    .map(|res| self.flag_paused_components(res))
                     .map(|res| {
                         // If component ids were specified, check if we have all requested
                         // components are in the response (should cache)
@@ -1019,6 +1033,25 @@ where
                     })
             })
             .await
+    }
+
+    /// Flags the paused components of `response` by listing their ids in
+    /// `paused_component_ids`, in response order.
+    fn flag_paused_components(
+        &self,
+        mut response: dto::ProtocolComponentRequestResponse,
+    ) -> dto::ProtocolComponentRequestResponse {
+        let registry = self
+            .pause_registry
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        response.paused_component_ids = response
+            .protocol_components
+            .iter()
+            .filter(|component| registry.is_paused(&component.protocol_system, &component.id))
+            .map(|component| component.id.clone())
+            .collect();
+        response
     }
 
     async fn get_protocol_components_inner(
@@ -1088,8 +1121,7 @@ where
             Ok(component_data) => {
                 // Known gap: the window learns the committed height only from the next block
                 // message, so a component the database already holds can also come from the
-                // window here and appear twice (see "Why extractor messages must be broadcast to
-                // the RPC service" in crates/tycho-indexer/CLAUDE.md).
+                // window here and appear twice (see `DeltaWindow::uncommitted_blocks`).
                 let db_total = component_data.total.unwrap_or_default();
                 let total = db_total + count_to_i64(buffered_components.len());
                 let (_, page_limit) = page_window(&pagination_params)?;
@@ -1175,18 +1207,23 @@ where
         let (page_offset, page_limit) = page_window(&pagination_params)?;
 
         // For consistency, we pre-apply pagination to the component ids to ensure it's
-        // predetermined which components will appear on which page.
-        let mut paginated_component_ids: Option<Vec<String>> = None;
-        if let Some(component_ids) = request.component_ids {
-            paginated_component_ids = Some(
-                component_ids
-                    .iter()
-                    .skip(page_offset)
-                    .take(page_limit)
-                    .cloned()
-                    .collect(),
-            );
-        }
+        // predetermined which components will appear on which page. The gateway then gets no
+        // pagination, because it would apply the offset to the paginated ids again.
+        let (paginated_component_ids, gateway_pagination, ids_total) = match request.component_ids {
+            Some(component_ids) => (
+                Some(
+                    component_ids
+                        .iter()
+                        .skip(page_offset)
+                        .take(page_limit)
+                        .cloned()
+                        .collect(),
+                ),
+                None,
+                Some(count_to_i64(component_ids.len())),
+            ),
+            None => (None, Some(&pagination_params), None),
+        };
 
         let filter = EntryPointFilter {
             protocol_system: request.protocol_system,
@@ -1195,7 +1232,7 @@ where
 
         let traced_entry_points = self
             .db_gateway
-            .get_traced_entry_points_by_component(filter, Some(&pagination_params))
+            .get_traced_entry_points_by_component(filter, gateway_pagination)
             .await
             .map_err(|err| {
                 error!(error = %err, "Error while getting traced entry points.");
@@ -1226,8 +1263,8 @@ where
             pagination: PaginationResponse::new(
                 request.pagination.page,
                 request.pagination.page_size,
-                traced_entry_points
-                    .total
+                ids_total
+                    .or(traced_entry_points.total)
                     .unwrap_or_default(),
             ),
         })
@@ -1776,7 +1813,8 @@ fn lead_unconfirmed(writer_status: Option<&WriterStatus>) -> Option<String> {
 /// head, which means an extractor it streams has no block yet, or its newest block is older than
 /// the configured tolerance (60 seconds by default). Extractors that a follower does not stream do
 /// not count. These are the extractors whose history the leader syncs, and those the leader has
-/// not committed a block for yet.
+/// not committed a block for yet. Such a sync can last hours, and counting them would block a
+/// rolling update.
 #[utoipa::path(
     get,
     path = "/v1/ready",
@@ -1853,7 +1891,7 @@ mod tests {
                 TracingParams, TracingResult,
             },
             contract::{Account, AccountBalance, AccountDelta},
-            protocol::{ProtocolComponent, ProtocolComponentState},
+            protocol::{PauseEvent, ProtocolComponent, ProtocolComponentState},
             token::Token,
             ChangeType,
         },
@@ -2105,7 +2143,7 @@ mod tests {
             PlansConfig::default(),
             vec![],
             vec![],
-            None,
+            Arc::default(),
         );
 
         let request = dto::StateRequestBody {
@@ -2161,7 +2199,7 @@ mod tests {
             PlansConfig::default(),
             vec![],
             vec![],
-            None,
+            Arc::default(),
         )
         .with_state_service(EntityCacheSetup::Serve(Arc::new(service)));
 
@@ -2233,7 +2271,7 @@ mod tests {
             PlansConfig::default(),
             vec![],
             vec![],
-            None,
+            Arc::default(),
         )
         .with_state_service(setup)
     }
@@ -2255,7 +2293,7 @@ mod tests {
             PlansConfig::default(),
             vec![],
             vec![],
-            None,
+            Arc::default(),
         );
 
         let result = handler
@@ -2302,7 +2340,7 @@ mod tests {
             PlansConfig::default(),
             vec![],
             vec![],
-            None,
+            Arc::default(),
         )
         .with_state_service(EntityCacheSetup::Shadow(Shadow::new(service, Sampler::new(rate))))
     }
@@ -2356,7 +2394,7 @@ mod tests {
             PlansConfig::default(),
             vec![],
             vec![],
-            None,
+            Arc::default(),
         )
         .with_state_service(state_service);
 
@@ -2887,39 +2925,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_clear_caches_on_pause_change() {
-        let mut gw = MockGateway::new();
-        gw.expect_get_protocol_components()
-            .returning(|_, _, _, _, _| {
-                let component = ProtocolComponent::new(
-                    "c1",
-                    "ex",
-                    "pool",
-                    Chain::Ethereum,
-                    vec![],
-                    vec![],
-                    HashMap::new(),
-                    ChangeType::Creation,
-                    Bytes::default(),
-                    NaiveDateTime::default(),
-                );
-                Box::pin(async move { Ok(WithTotal { entity: vec![component], total: Some(1) }) })
-            });
-        let handler = web::Data::new(RpcHandler::new(
-            gw,
-            None,
-            MockEntryPointTracer::new(),
-            PlansConfig::default(),
-            vec![],
-            vec![],
-            None,
-        ));
-        let request = dto::ProtocolComponentsRequestBody {
-            protocol_system: "ex".to_string(),
-            component_ids: Some(vec!["c1".to_string()]),
-            tvl_gt: None,
-            chain: dto::Chain::Ethereum,
-            pagination: dto::PaginationParams { page: 0, page_size: 10 },
-        };
+        let (handler, request) = paused_components_handler(Arc::default());
+        let handler = web::Data::new(handler);
         let (changes, receiver) = watch::channel(());
         let task = tokio::spawn(clear_caches_on_pause_change(handler.clone(), receiver));
 
@@ -2944,6 +2951,121 @@ mod tests {
 
         assert_eq!(cleared, vec![true, true]);
         assert!(ended.is_ok(), "the task outlived its sender");
+    }
+
+    /// A handler that reads admin pauses from `registry` and serves components `c1` and `c2` of
+    /// protocol `ex` from its database, and a request for both.
+    fn paused_components_handler(
+        registry: Arc<RwLock<PauseRegistry>>,
+    ) -> (RpcHandler<MockGateway, MockEntryPointTracer>, dto::ProtocolComponentsRequestBody) {
+        let mut gw = MockGateway::new();
+        gw.expect_get_protocol_components()
+            .returning(|_, _, _, _, _| {
+                let components = ["c1", "c2"]
+                    .map(|id| {
+                        ProtocolComponent::new(
+                            id,
+                            "ex",
+                            "pool",
+                            Chain::Ethereum,
+                            vec![],
+                            vec![],
+                            HashMap::new(),
+                            ChangeType::Creation,
+                            Bytes::default(),
+                            NaiveDateTime::default(),
+                        )
+                    })
+                    .to_vec();
+                Box::pin(async move { Ok(WithTotal { entity: components, total: Some(2) }) })
+            });
+        let handler = RpcHandler::new(
+            gw,
+            None,
+            MockEntryPointTracer::new(),
+            PlansConfig::default(),
+            vec![],
+            vec![],
+            registry,
+        );
+        let request = dto::ProtocolComponentsRequestBody {
+            protocol_system: "ex".to_string(),
+            component_ids: Some(vec!["c1".to_string(), "c2".to_string()]),
+            tvl_gt: None,
+            chain: dto::Chain::Ethereum,
+            pagination: dto::PaginationParams { page: 0, page_size: 10 },
+        };
+        (handler, request)
+    }
+
+    fn apply_pause_event(registry: &RwLock<PauseRegistry>, event: PauseEvent) {
+        registry
+            .write()
+            .unwrap()
+            .apply_for_test("ex", event);
+    }
+
+    #[tokio::test]
+    async fn test_get_protocol_components_paused() {
+        let registry = Arc::<RwLock<PauseRegistry>>::default();
+        apply_pause_event(&registry, PauseEvent::Pause("c1".to_string()));
+        let (handler, request) = paused_components_handler(registry);
+
+        let response = handler
+            .get_protocol_components(&request)
+            .await
+            .unwrap();
+
+        let returned: Vec<_> = response
+            .protocol_components
+            .iter()
+            .map(|component| component.id.as_str())
+            .collect();
+        assert_eq!(returned, vec!["c1", "c2"]);
+        assert_eq!(response.paused_component_ids, vec!["c1".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn test_get_protocol_components_after_unpause() {
+        let registry = Arc::<RwLock<PauseRegistry>>::default();
+        apply_pause_event(&registry, PauseEvent::Pause("c1".to_string()));
+        let (handler, request) = paused_components_handler(Arc::clone(&registry));
+        let paused = handler
+            .get_protocol_components(&request)
+            .await
+            .unwrap();
+        assert_eq!(paused.paused_component_ids, vec!["c1".to_string()]);
+
+        apply_pause_event(&registry, PauseEvent::Unpause("c1".to_string()));
+        handler.clear_pause_dependent_caches();
+        let unpaused = handler
+            .get_protocol_components(&request)
+            .await
+            .unwrap();
+
+        assert!(unpaused.paused_component_ids.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_get_protocol_components_poisoned_registry() {
+        let registry = Arc::<RwLock<PauseRegistry>>::default();
+        apply_pause_event(&registry, PauseEvent::Pause("c1".to_string()));
+        let poisoner = Arc::clone(&registry);
+        std::thread::spawn(move || {
+            let _guard = poisoner.write().unwrap();
+            panic!("poison the registry lock");
+        })
+        .join()
+        .expect_err("the thread panics");
+        assert!(registry.is_poisoned());
+        let (handler, request) = paused_components_handler(registry);
+
+        let response = handler
+            .get_protocol_components(&request)
+            .await
+            .unwrap();
+
+        assert_eq!(response.paused_component_ids, vec!["c1".to_string()]);
     }
 
     /// The `db_path_requests` counters that moved since the last snapshot, as
@@ -3109,7 +3231,7 @@ mod tests {
             PlansConfig::default(),
             vec![],
             vec![],
-            None,
+            Arc::default(),
         )
         .with_state_service(EntityCacheSetup::Serve(Arc::new(service)))
     }
@@ -3225,7 +3347,7 @@ mod tests {
             PlansConfig::default(),
             vec![],
             vec![],
-            None,
+            Arc::default(),
         );
 
         let request = dto::StateRequestBody {
@@ -3546,7 +3668,7 @@ mod tests {
             PlansConfig::default(),
             vec![],
             vec![],
-            None,
+            Arc::default(),
         );
         let response = req_handler
             .add_entry_points(&req_body)
@@ -3621,8 +3743,15 @@ mod tests {
             expected_upserted_tracing_results,
         );
 
-        let req_handler =
-            RpcHandler::new(gw, None, tracer, PlansConfig::default(), vec![], vec![], None);
+        let req_handler = RpcHandler::new(
+            gw,
+            None,
+            tracer,
+            PlansConfig::default(),
+            vec![],
+            vec![],
+            Arc::default(),
+        );
         let response = req_handler
             .add_entry_points(&req_body)
             .await
@@ -3740,7 +3869,7 @@ mod tests {
             PlansConfig::default(),
             vec![],
             vec![],
-            None,
+            Arc::default(),
         );
 
         // Request for two protocol components
@@ -3868,6 +3997,116 @@ mod tests {
             2
         );
     }
+
+    #[test]
+    async fn test_get_traced_entry_points_pages_component_ids_once() {
+        let mut gw = MockGateway::new();
+        gw.expect_get_traced_entry_points_by_component()
+            .withf(|filter, pagination| {
+                filter.component_ids == Some(vec!["component_b".to_string()]) &&
+                    pagination.is_none()
+            })
+            .return_once(|_, _| {
+                Box::pin(async { Ok(WithTotal { entity: HashMap::new(), total: None }) })
+            });
+        let req_handler = RpcHandler::new(
+            gw,
+            None,
+            MockEntryPointTracer::new(),
+            PlansConfig::default(),
+            vec![],
+            vec![],
+            Arc::default(),
+        );
+
+        let request = dto::TracedEntryPointRequestBody {
+            chain: dto::Chain::Ethereum,
+            protocol_system: "uniswap_v2".to_string(),
+            component_ids: Some(vec![
+                "component_a".to_string(),
+                "component_b".to_string(),
+                "component_c".to_string(),
+            ]),
+            pagination: dto::PaginationParams { page: 1, page_size: 1 },
+        };
+
+        req_handler
+            .get_traced_entry_points(&request)
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    async fn test_get_traced_entry_points_total_is_number_of_component_ids() {
+        let mut gw = MockGateway::new();
+        gw.expect_get_traced_entry_points_by_component()
+            .return_once(|_, _| {
+                Box::pin(async { Ok(WithTotal { entity: HashMap::new(), total: Some(100) }) })
+            });
+        let req_handler = RpcHandler::new(
+            gw,
+            None,
+            MockEntryPointTracer::new(),
+            PlansConfig::default(),
+            vec![],
+            vec![],
+            Arc::default(),
+        );
+
+        let request = dto::TracedEntryPointRequestBody {
+            chain: dto::Chain::Ethereum,
+            protocol_system: "uniswap_v2".to_string(),
+            component_ids: Some(vec![
+                "component_a".to_string(),
+                "component_b".to_string(),
+                "component_c".to_string(),
+            ]),
+            pagination: dto::PaginationParams { page: 1, page_size: 1 },
+        };
+
+        let response = req_handler
+            .get_traced_entry_points(&request)
+            .await
+            .unwrap();
+
+        assert_eq!(response.pagination.total, 3);
+        assert_eq!(response.pagination.total_pages(), 3);
+    }
+
+    #[test]
+    async fn test_get_traced_entry_points_without_component_ids_passes_pagination() {
+        let mut gw = MockGateway::new();
+        gw.expect_get_traced_entry_points_by_component()
+            .withf(|filter, pagination| {
+                filter.component_ids.is_none() && *pagination == Some(&PaginationParams::new(2, 5))
+            })
+            .return_once(|_, _| {
+                Box::pin(async { Ok(WithTotal { entity: HashMap::new(), total: Some(11) }) })
+            });
+        let req_handler = RpcHandler::new(
+            gw,
+            None,
+            MockEntryPointTracer::new(),
+            PlansConfig::default(),
+            vec![],
+            vec![],
+            Arc::default(),
+        );
+
+        let request = dto::TracedEntryPointRequestBody {
+            chain: dto::Chain::Ethereum,
+            protocol_system: "uniswap_v2".to_string(),
+            component_ids: None,
+            pagination: dto::PaginationParams { page: 2, page_size: 5 },
+        };
+
+        let response = req_handler
+            .get_traced_entry_points(&request)
+            .await
+            .unwrap();
+
+        assert_eq!(response.pagination.total, 11);
+    }
     #[test]
     async fn test_msg() {
         // Define the contract address and endpoint
@@ -3914,7 +4153,7 @@ mod tests {
             PlansConfig::default(),
             vec![],
             vec![],
-            None,
+            Arc::default(),
         );
 
         // request for 2 tokens that are in the DB (WETH and USDC)
@@ -3970,7 +4209,7 @@ mod tests {
             PlansConfig::default(),
             vec![],
             vec![],
-            None,
+            Arc::default(),
         )
         .with_disabled_caches(&[RpcCacheKind::ProtocolComponents]);
 
@@ -4031,7 +4270,7 @@ mod tests {
             PlansConfig::default(),
             vec![],
             vec![],
-            None,
+            Arc::default(),
         );
 
         let request = dto::ProtocolStateRequestBody {
@@ -4120,7 +4359,7 @@ mod tests {
             PlansConfig::default(),
             vec![],
             vec![],
-            None,
+            Arc::default(),
         );
 
         let request = dto::ProtocolComponentsRequestBody {
@@ -4221,7 +4460,7 @@ mod tests {
             PlansConfig::default(),
             vec![],
             vec![],
-            None,
+            Arc::default(),
         );
 
         let request = dto::ProtocolComponentsRequestBody {
@@ -4308,7 +4547,7 @@ mod tests {
             plans_config_with_restrictions(),
             vec![],
             vec![],
-            None,
+            Arc::default(),
         );
 
         let app = test::init_service(
@@ -4375,7 +4614,7 @@ mod tests {
             plans_config_with_restrictions(),
             vec![],
             vec![],
-            None,
+            Arc::default(),
         );
 
         let app = test::init_service(
@@ -4434,7 +4673,7 @@ plans:
             config,
             vec![],
             vec![],
-            None,
+            Arc::default(),
         );
 
         let restrictions = handler_free
@@ -4489,7 +4728,7 @@ plans:
             PlansConfig::default(),
             dci_protocols.clone(),
             protocol_systems,
-            None,
+            Arc::default(),
         );
 
         let request = dto::ProtocolSystemsRequestBody {
@@ -4522,7 +4761,7 @@ plans:
             PlansConfig::default(),
             vec![],
             protocol_systems,
-            None,
+            Arc::default(),
         );
 
         let allowed: HashSet<String> =
@@ -4558,7 +4797,7 @@ plans:
             PlansConfig::default(),
             vec![],
             protocol_systems,
-            None,
+            Arc::default(),
         );
 
         let allowed: HashSet<String> = HashSet::from([
@@ -4607,7 +4846,7 @@ plans:
             PlansConfig::default(),
             vec![],
             protocol_systems,
-            None,
+            Arc::default(),
         );
 
         let request = dto::ProtocolSystemsRequestBody {
@@ -4636,7 +4875,7 @@ plans:
             plans_config_with_restrictions(),
             vec![],
             active_systems,
-            None,
+            Arc::default(),
         );
 
         let app = test::init_service(
@@ -4727,7 +4966,7 @@ plans:
             plans_config_restricted_history(),
             vec![],
             vec![],
-            None,
+            Arc::default(),
         );
 
         let app = test::init_service(
@@ -4798,7 +5037,7 @@ plans:
             plans_config_restricted_history(),
             vec![],
             vec![],
-            None,
+            Arc::default(),
         );
 
         let app = test::init_service(
@@ -4876,8 +5115,9 @@ mod health_tests {
             PlansConfig::default(),
             vec![],
             vec![],
-            writer_status,
-        );
+            Arc::default(),
+        )
+        .with_writer_status(writer_status);
         let app = test::init_service(
             App::new()
                 .app_data(web::Data::new(handler))
@@ -4958,8 +5198,9 @@ mod health_tests {
             PlansConfig::default(),
             vec![],
             vec![],
-            writer_status,
+            Arc::default(),
         )
+        .with_writer_status(writer_status)
         .with_ready_head_tolerance(tolerance);
         let app = test::init_service(
             App::new()
