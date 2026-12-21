@@ -1839,6 +1839,21 @@ mod tests {
     }
 
     #[test]
+    fn bsc_2030_volume_matches_the_pool_and_survives_the_same_block() {
+        // BSC 140648628: after this X input the X to Y lane of slot ...0303 read
+        // 4364582069785000532.
+        let anchor = BigUint::from(1_659_355_256_654_655_910_302_944_591_872u128);
+        assert_eq!(
+            x_value_in_y(BigUint::from(9_950_000_000_000_000u64), &anchor),
+            BigUint::from(4_364_582_069_785_000_532u64)
+        );
+        let pool = bsc_140641497();
+        let mut used = LunarBaseState { twap_block_volume: [1u32.into(), 2u32.into()], ..pool };
+        used.apply_block(&BlockContext::new(pool.head_block, 0));
+        assert_eq!(used.twap_block_volume, [1u32.into(), 2u32.into()]);
+    }
+
+    #[test]
     fn bsc_2030_x_volume_counts_at_its_anchor_value_per_direction() {
         let pool = bsc_140641497();
         let bnb = token(pool.token_x, "BNB", 18);

@@ -81,7 +81,10 @@ already swapped in the same direction in the current block, kept in slot `…030
 comparing with the threshold. The simulator counts the volume of its own simulated swaps
 in the state returned by `get_amount_out`, and a new block resets it; it applies this on
 both chains, which on Base can only refuse fills. Volume from other transactions earlier in
-the same block is not indexed, so a quote can still exceed what the Pool pays there.
+the same block is not indexed, so a quote can still exceed what the Pool pays there: in BSC
+blocks 140641298–140651298, 2 of 845 swaps crossed the threshold only with such earlier
+volume. The same holds for swaps already in a partial block; BSC streams have no partial
+blocks, and Base keeps no total.
 
 The Pool emits an event with the unpublished topic `0x2ff7b839…966d` when it writes
 the guard configuration. Its data words are the Uniswap pool, the helper, the reference

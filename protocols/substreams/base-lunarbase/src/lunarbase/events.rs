@@ -499,6 +499,27 @@ mod tests {
     }
 
     #[test]
+    fn bsc_twap_guard_log_has_the_base_layout() {
+        // BSC 134946027, tx 0x9a0a08d3539c35ec2baed7875a9e53f4d428e3d9f633d4c388d633b2ce49d98b.
+        let log = eth::v2::Log {
+            data: hex::decode(concat!(
+                "000000000000000000000000172fcd41e0913e95784454622d1c3724f546f849",
+                "0000000000000000000000001a05aed5471b1babd47458c491af4fc526d8571e",
+                "000000000000000000000000bb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c",
+                "0000000000000000000000000000000000000000000000000000000000000001",
+                "0000000000000000000000000000000000000000000000000000000000000000",
+                "000000000000000000000000000000000000000000000000000000000000d6d8",
+            ))
+            .unwrap(),
+            ..twap_guard_log()
+        };
+        assert_eq!(
+            decode_lunarbase_state_log(&log),
+            Ok(Some(LunarBaseEvent::TwapGuardSet { enabled: true, threshold_ppm: 55_000 }))
+        );
+    }
+
+    #[test]
     fn twap_guard_needs_window_and_reference_token() {
         let mut zero_threshold = twap_guard_log();
         zero_threshold.data[188..].fill(0);
