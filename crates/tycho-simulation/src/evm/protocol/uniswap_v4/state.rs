@@ -947,56 +947,53 @@ impl ProtocolSim for UniswapV4State {
             match hook.spot_price(base, quote) {
                 Ok(price) => return Ok(price),
                 Err(SimulationError::RecoverableError(_)) => {
-                    // Calculate spot price by swapping two amounts and use the approximation
-                    // to get the derivative, following the pattern from vm/state.rs
+                    // Buying `base` sells `quote` into the pool, so the slope of two small buys,
+                    // in `quote` paid per `base` received, is the buy price marked up by every fee
+                    // the swap pays, the pool's and the hook's alike, as `core_spot_price` with
+                    // `add_fee_markup` returns. A constant per-swap take cancels out of the slope.
 
-                    // Calculate the first sell amount (x1) as a small amount
-                    let x1 = BigUint::from(10u64).pow(base.decimals) / BigUint::from(100u64); // 0.01 token
-
-                    // Calculate the second sell amount (x2) as x1 + 1% of x1
-                    let x2 = &x1 + (&x1 / BigUint::from(100u64));
-
-                    // Perform swaps to get the received amounts
-                    let y1 = self.get_amount_out(x1.clone(), base, quote)?;
-                    let y2 = self.get_amount_out(x2.clone(), base, quote)?;
-
-                    // Calculate the marginal price
-                    let num = y2
+                    // Size the buys from a sale of about 0.01 `base`, not from the pool's price,
+                    // which a hook that runs the swap itself (EulerSwap) leaves stale. Both legs
+                    // get at least 1e6 raw units so the 1% step is not lost to rounding.
+                    let min_amount = BigUint::from(1_000_000u64);
+                    let base_amount =
+                        (BigUint::from(10u64).pow(base.decimals) / 100u64).max(min_amount.clone());
+                    let x1 = self
+                        .get_amount_out(base_amount, base, quote)?
                         .amount
-                        .checked_sub(&y1.amount)
-                        .ok_or_else(|| {
-                            SimulationError::FatalError(
-                                "Cannot calculate spot price: y2 < y1".to_string(),
-                            )
-                        })?;
-                    let den = x2.checked_sub(&x1).ok_or_else(|| {
+                        .max(min_amount);
+                    let dx = &x1 / 100u64;
+                    let x2 = &x1 + &dx;
+
+                    let y1 = self
+                        .get_amount_out(x1.clone(), quote, base)?
+                        .amount;
+                    let y2 = self
+                        .get_amount_out(x2.clone(), quote, base)?
+                        .amount;
+
+                    let dy = y2.checked_sub(&y1).ok_or_else(|| {
                         SimulationError::FatalError(
-                            "Cannot calculate spot price: x2 < x1".to_string(),
+                            "Cannot calculate spot price: y2 < y1".to_string(),
                         )
                     })?;
-
-                    if den == BigUint::from(0u64) {
-                        return Err(SimulationError::FatalError(
-                            "Cannot calculate spot price: denominator is zero".to_string(),
-                        ));
+                    if dy.is_zero() {
+                        return Err(SimulationError::RecoverableError(format!(
+                            "Cannot calculate spot price: buying with {x1} and {x2} of {} \
+                             returned the same {y1} of {}",
+                            quote.symbol, base.symbol
+                        )));
                     }
 
-                    // Convert to f64 and adjust for decimals
-                    let num_f64 = num.to_f64().ok_or_else(|| {
-                        SimulationError::FatalError(
-                            "Failed to convert numerator to f64".to_string(),
-                        )
-                    })?;
-                    let den_f64 = den.to_f64().ok_or_else(|| {
-                        SimulationError::FatalError(
-                            "Failed to convert denominator to f64".to_string(),
-                        )
-                    })?;
-
+                    let to_f64 = |value: &BigUint| {
+                        value.to_f64().ok_or_else(|| {
+                            SimulationError::FatalError(format!("Failed to convert {value} to f64"))
+                        })
+                    };
                     let token_correction =
                         10f64.powi(decimals_exponent(base.decimals, quote.decimals)?);
 
-                    return Ok(num_f64 / den_f64 * token_correction);
+                    return Ok(to_f64(&dx)? / to_f64(&dy)? * token_correction);
                 }
                 Err(e) => return Err(e),
             }
@@ -1024,6 +1021,7 @@ impl ProtocolSim for UniswapV4State {
         let mut after_swap_gas = 0u64;
         let mut before_swap_delta = BeforeSwapDelta(I256::ZERO);
         let mut storage_overwrites = None;
+        let mut transient_storage = None;
 
         let token_in_address = Address::from_slice(&token_in.address);
         let token_out_address = Address::from_slice(&token_out.address);
@@ -1071,6 +1069,13 @@ impl ProtocolSim for UniswapV4State {
                 before_swap_gas = before_swap_result.gas_estimate;
                 before_swap_delta = before_swap_result.result.amount_delta;
                 storage_overwrites = Some(before_swap_result.result.overwrites);
+                // On chain, beforeSwap and afterSwap run in one transaction, so afterSwap can read
+                // what beforeSwap stored with TSTORE.
+                transient_storage = Some(
+                    before_swap_result
+                        .result
+                        .transient_storage,
+                );
 
                 // Convert amountDelta to amountToSwap as per Uniswap V4 spec
                 // See: https://github.com/Uniswap/v4-core/blob/main/src/libraries/Hooks.sol#L270
@@ -1141,8 +1146,11 @@ impl ProtocolSim for UniswapV4State {
             .map_or(Ok(None), |hook| hook.handler_after_swap(&state_context, &swap_params))
             .map_err(|e| hook_call_error("HandlerAfterSwap", e))?;
 
-        // Create BalanceDelta from swap result using the proper constructor
-        let mut swap_delta = BalanceDelta::from_swap_result(result.amount_calculated, zero_for_one);
+        let mut swap_delta = BalanceDelta::from_swap_result(
+            result.amount_specified - result.amount_remaining,
+            result.amount_calculated,
+            zero_for_one,
+        );
 
         // Get deltas (change in the specified/given and unspecified/computed token balances after
         // calling before swap)
@@ -1166,7 +1174,7 @@ impl ProtocolSim for UniswapV4State {
                 };
 
                 let after_swap_result = hook
-                    .after_swap(after_swap_params, storage_overwrites, None)
+                    .after_swap(after_swap_params, storage_overwrites, transient_storage)
                     .map_err(|e| hook_call_error("AfterSwap", e))?;
                 after_swap_gas = after_swap_result.gas_estimate;
                 // Hooks.sol calls afterSwap whenever AFTER_SWAP_FLAG is set, but only parses the
@@ -1529,12 +1537,12 @@ impl ProtocolSim for UniswapV4State {
 
                 let (amount_in, amount_out, swap_result) = clmm_swap_to_price(
                     self.sqrt_price,
-                    &params.token_in().address,
-                    &params.token_out().address,
+                    &self.ticks,
+                    zero_for_one,
                     target,
                     fee_pips,
                     Sign::Negative, // V4 uses negative for exact input
-                    |zero_for_one, amount_specified, sqrt_price_limit| {
+                    |amount_specified, sqrt_price_limit| {
                         self.swap(
                             zero_for_one,
                             amount_specified,
@@ -1577,13 +1585,13 @@ impl ProtocolSim for UniswapV4State {
             .calculate_swap_fees_pips(zero_for_one, None)?;
         let res = clmm_swap_to_price_u256(
             self.sqrt_price,
-            &token_in.address,
-            &token_out.address,
+            &self.ticks,
+            zero_for_one,
             U256::from_limbs(target_num),
             U256::from_limbs(target_den),
             fee_pips,
             Sign::Negative,
-            |zero_for_one, amount_specified, sqrt_price_limit| {
+            |amount_specified, sqrt_price_limit| {
                 self.swap(zero_for_one, amount_specified, Some(sqrt_price_limit), None, None)
             },
         )?;
@@ -2576,23 +2584,10 @@ mod tests {
         assert_eq!(out.amount, BigUint::from_str("436478419853848").unwrap())
     }
 
-    #[test]
-    fn test_get_amount_out_euler_hook() {
-        // Test using transaction 0xb372306a81c6e840f4ec55f006da6b0b097f435802a2e6fd216998dd12fb4aca
-        //
-        // Output of beforeSwap:
-        // "output":{
-        //      "amountToSwap":"0"
-        //      "hookReturn":"2520471492123673565794154180707800634502860978735"
-        //      "lpFeeOverride":"0"
-        // }
-        //
-        // Output of entire swap, including hooks:
-        // "swapDelta":"-2520471491783391198873215717244426027071092767279"
-        //
-        // Get amount out:
-        // "amountOut":"2681115183499232721"
-
+    /// The EulerSwap pool of transaction
+    /// 0xb372306a81c6e840f4ec55f006da6b0b097f435802a2e6fd216998dd12fb4aca, USDC/WETH. Its hook
+    /// runs the whole swap, so the pool itself holds no liquidity and sits at the minimum price.
+    fn euler_hook_test_pool() -> UniswapV4State {
         let block = BlockHeader {
             number: 22689128,
             hash: Bytes::from_str(
@@ -2638,15 +2633,55 @@ mod tests {
         )
         .unwrap();
 
-        let t0 = usdc();
-        let t1 = weth();
-
         usv4_state.set_hook_handler(Box::new(hook_handler));
-        let out = usv4_state
-            .get_amount_out(BigUint::from_u64(7407000000).unwrap(), &t0, &t1)
+        usv4_state
+    }
+
+    #[test]
+    fn test_get_amount_out_euler_hook() {
+        // Test using transaction 0xb372306a81c6e840f4ec55f006da6b0b097f435802a2e6fd216998dd12fb4aca
+        //
+        // Output of beforeSwap:
+        // "output":{
+        //      "amountToSwap":"0"
+        //      "hookReturn":"2520471492123673565794154180707800634502860978735"
+        //      "lpFeeOverride":"0"
+        // }
+        //
+        // Output of entire swap, including hooks:
+        // "swapDelta":"-2520471491783391198873215717244426027071092767279"
+        //
+        // Get amount out:
+        // "amountOut":"2681115183499232721"
+
+        let out = euler_hook_test_pool()
+            .get_amount_out(BigUint::from_u64(7407000000).unwrap(), &usdc(), &weth())
             .unwrap();
 
         assert_eq!(out.amount, BigUint::from_str("2681115183499232721").unwrap())
+    }
+
+    /// EulerSwap runs the whole swap in its hook and reports no fee analytically, so its spot price
+    /// comes from the fallback, which must not size its probes from the pool's own price. The
+    /// transaction paid 7407 USDC for 2.681 WETH, 2762.7 USDC per WETH: a small buy pays less.
+    #[test]
+    #[ignore = "Requires RPC_URL to be set in environment variables or .env file"]
+    fn test_spot_price_euler_hook() {
+        let pool = euler_hook_test_pool();
+
+        let weth_in_usdc = pool
+            .spot_price(&weth(), &usdc())
+            .expect("the fallback prices WETH");
+        let usdc_in_weth = pool
+            .spot_price(&usdc(), &weth())
+            .expect("the fallback prices USDC");
+
+        assert!(
+            (2700.0..2762.7).contains(&weth_in_usdc),
+            "a small buy of WETH costs {weth_in_usdc} USDC"
+        );
+        let round_trip = weth_in_usdc * usdc_in_weth;
+        assert!((1.0..1.01).contains(&round_trip), "buying both ways costs {round_trip}");
     }
 
     #[test]
@@ -3334,6 +3369,132 @@ mod tests {
         );
     }
 
+    /// Hook that charges a fee as `EpochHook` (`0x3af656de4507e822ccd86acf235198c3bba3e0cc` on
+    /// mainnet) does. `beforeSwap` stores the fee with TSTORE. When token 0 goes in, `beforeSwap`
+    /// also takes the fee from the input, and `afterSwap` refuses the swap unless the pool took
+    /// the rest of the input. When token 1 goes in, `afterSwap` takes the fee from the output.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct TransientFeeTestHook;
+
+    const TRANSIENT_FEE_SLOT: U256 = U256::from_limbs([7, 0, 0, 0]);
+    const TRANSIENT_FEE: u64 = 4_321;
+
+    impl HookHandler for TransientFeeTestHook {
+        fn address(&self) -> Address {
+            construct_hook_address(&[
+                HookOptions::BeforeSwap,
+                HookOptions::AfterSwap,
+                HookOptions::AfterSwapReturnsDelta,
+            ])
+        }
+
+        fn before_swap(
+            &self,
+            params: BeforeSwapParameters,
+            _: Option<HashMap<Address, HashMap<U256, U256>>>,
+            _: Option<HashMap<Address, HashMap<U256, U256>>>,
+        ) -> Result<WithGasEstimate<BeforeSwapOutput>, SimulationError> {
+            let stored_fee = HashMap::from([(TRANSIENT_FEE_SLOT, U256::from(TRANSIENT_FEE))]);
+            // A positive specified delta: the hook keeps the fee out of the input.
+            let input_fee = if params.swap_params.zero_for_one {
+                BeforeSwapDelta(I256::from_raw(U256::from(TRANSIENT_FEE) << 128))
+            } else {
+                BeforeSwapDelta(I256::ZERO)
+            };
+            Ok(WithGasEstimate {
+                gas_estimate: 0,
+                result: BeforeSwapOutput {
+                    amount_delta: input_fee,
+                    fee: U24::ZERO,
+                    overwrites: HashMap::new(),
+                    transient_storage: HashMap::from([(self.address(), stored_fee)]),
+                },
+            })
+        }
+
+        fn after_swap(
+            &self,
+            params: AfterSwapParameters,
+            _: Option<HashMap<Address, HashMap<U256, U256>>>,
+            transient_storage: Option<HashMap<Address, HashMap<U256, U256>>>,
+        ) -> Result<WithGasEstimate<AfterSwapDelta>, SimulationError> {
+            let fee = transient_storage
+                .unwrap_or_default()
+                .get(&self.address())
+                .and_then(|slots| slots.get(&TRANSIENT_FEE_SLOT))
+                .map_or(0, |fee| fee.to::<u64>());
+            if !params.swap_params.zero_for_one {
+                return Ok(WithGasEstimate { gas_estimate: 0, result: I128::unchecked_from(fee) });
+            }
+            let requested = params
+                .swap_params
+                .amount_specified
+                .unsigned_abs();
+            let taken = params.delta.amount0().unsigned_abs();
+            if U256::from(taken) + U256::from(fee) != requested {
+                return Err(SimulationError::FatalError("PartialFill()".into()));
+            }
+            Ok(WithGasEstimate { gas_estimate: 0, result: I128::ZERO })
+        }
+
+        fn fee(&self, _: &UniswapV4State, _: SwapParams) -> Result<f64, SimulationError> {
+            Err(SimulationError::RecoverableError("not implemented".into()))
+        }
+
+        fn spot_price(&self, _: &Token, _: &Token) -> Result<f64, SimulationError> {
+            Err(SimulationError::RecoverableError("not implemented".into()))
+        }
+
+        fn get_amount_ranges(&self, _: Bytes, _: Bytes) -> Result<AmountRanges, SimulationError> {
+            Err(SimulationError::RecoverableError("not implemented".into()))
+        }
+
+        fn delta_transition(
+            &mut self,
+            _: ProtocolStateDelta,
+            _: &HashMap<Bytes, Token>,
+            _: &Balances,
+        ) -> Result<(), TransitionError> {
+            Ok(())
+        }
+
+        fn clone_box(&self) -> Box<dyn HookHandler> {
+            Box::new(self.clone())
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+
+        fn is_equal(&self, other: &dyn HookHandler) -> bool {
+            other.as_any().downcast_ref::<Self>() == Some(self)
+        }
+    }
+
+    /// On chain, `beforeSwap` and `afterSwap` run in one transaction, so `afterSwap` reads the
+    /// fee that `beforeSwap` stored with TSTORE. Its delta holds the input that the pool took, as
+    /// `Pool.swap` returns it.
+    #[rstest]
+    #[case::fee_from_input(true)]
+    #[case::fee_from_output(false)]
+    fn test_after_swap_transient_storage(#[case] zero_for_one: bool) {
+        let (token_in, token_out) = basic_v4_test_pool_tokens(zero_for_one);
+        let amount_in = 1_000_000_000_000_000u64;
+        let (pool_input, output_fee) =
+            if zero_for_one { (amount_in - TRANSIENT_FEE, 0) } else { (amount_in, TRANSIENT_FEE) };
+        let hookless = create_basic_v4_test_pool()
+            .get_amount_out(BigUint::from(pool_input), &token_in, &token_out)
+            .expect("hookless swap should succeed");
+
+        let mut pool = create_basic_v4_test_pool();
+        pool.set_hook_handler(Box::new(TransientFeeTestHook));
+        let hooked = pool
+            .get_amount_out(BigUint::from(amount_in), &token_in, &token_out)
+            .expect("hooked swap should succeed");
+
+        assert_eq!(hooked.amount, hookless.amount - BigUint::from(output_fee));
+    }
+
     /// A hook's `after_swap` refusal reaches the caller as `InvalidInput`, as a `before_swap` one
     /// does; any other `after_swap` failure is fatal.
     #[rstest]
@@ -3496,20 +3657,37 @@ mod tests {
     /// walkable tick range, so every difference between a hooked and a hookless answer is the
     /// hook's doing alone.
     fn create_feeless_v4_test_pool(liquidity: u128) -> UniswapV4State {
-        let sqrt_price = get_sqrt_price_q96(U256::from(20_000_000u64), U256::from(10_000_000u64))
-            .expect("a price of two has a square root");
+        create_v4_test_pool_with_lp_fee(liquidity, 0)
+    }
+
+    /// The pool of [`create_feeless_v4_test_pool`] charging an LP fee of `lp_fee` pips.
+    fn create_v4_test_pool_with_lp_fee(liquidity: u128, lp_fee: u32) -> UniswapV4State {
+        create_v4_test_pool_at_price(liquidity, lp_fee, 2, 1)
+    }
+
+    /// A pool trading `amount1` raw units of `currency1` for `amount0` of `currency0`, charging an
+    /// LP fee of `lp_fee` pips, with one position spanning 46080 ticks either side of that price.
+    fn create_v4_test_pool_at_price(
+        liquidity: u128,
+        lp_fee: u32,
+        amount1: u64,
+        amount0: u64,
+    ) -> UniswapV4State {
+        let sqrt_price = get_sqrt_price_q96(U256::from(amount1), U256::from(amount0))
+            .expect("the price has a square root");
         let tick = get_tick_at_sqrt_ratio(sqrt_price).expect("the sqrt price maps to a tick");
+        let center = tick / 60 * 60;
         let position = i128::try_from(FEELESS_POOL_LIQUIDITY).unwrap();
 
         UniswapV4State::new(
             liquidity,
             sqrt_price,
-            UniswapV4Fees { zero_for_one: 0, one_for_zero: 0, lp_fee: 0 },
+            UniswapV4Fees { zero_for_one: 0, one_for_zero: 0, lp_fee },
             tick,
             60,
             vec![
-                TickInfo::new(-46_080, position).unwrap(),
-                TickInfo::new(46_080, -position).unwrap(),
+                TickInfo::new(center - 46_080, position).unwrap(),
+                TickInfo::new(center + 46_080, -position).unwrap(),
             ],
         )
         .expect("the pool builds")
@@ -3521,8 +3699,8 @@ mod tests {
 
     /// A pool whose `hooks` attribute is the zero address carries no handler, so it prices
     /// through `core_spot_price`: the documented `ProtocolSim::spot_price` contract, which is the
-    /// buy price `P / (1 − f)` rather than the sell-side slope `P · (1 − f)` a finite-difference
-    /// fallback would return. Pinned to a concrete number in both token orderings.
+    /// buy price `P / (1 − f)` rather than the sell-side price `P · (1 − f)`. Pinned to a concrete
+    /// number in both token orderings.
     #[test]
     fn hookless_spot_price_is_the_documented_buy_price_with_lp_fee_markup() {
         const LP_FEE_PIPS: u32 = 3_000;
@@ -3668,41 +3846,66 @@ mod tests {
     }
 
     /// A handler that does not price its fee analytically keeps the finite-difference fallback,
-    /// which reads the slope of two quotes and so cancels out a constant per-swap take.
+    /// which reads the slope of two quotes and so cancels out a constant per-swap take. Like the
+    /// closed form, it is the buy price marked up by the LP fee: the pool's price of 2 `quote`
+    /// per `base` (or 1/2 the other way) divided by `1 − fee`.
     #[rstest]
-    #[case::base_is_currency0(true)]
-    #[case::base_is_currency1(false)]
+    #[case::feeless_base_is_currency0(0, true)]
+    #[case::feeless_base_is_currency1(0, false)]
+    #[case::lp_fee_base_is_currency0(3_000, true)]
+    #[case::lp_fee_base_is_currency1(3_000, false)]
     fn test_spot_price_falls_back_to_finite_difference_without_an_analytic_fee(
+        #[case] lp_fee: u32,
         #[case] base_is_currency0: bool,
     ) {
         let (base, quote) = basic_v4_test_pool_tokens(base_is_currency0);
-        let mut hooked = create_feeless_v4_test_pool(FEELESS_POOL_LIQUIDITY);
+        let mut hooked = create_v4_test_pool_with_lp_fee(FEELESS_POOL_LIQUIDITY, lp_fee);
         hooked.set_hook_handler(after_swap_test_hook(&[
             HookOptions::AfterSwap,
             HookOptions::AfterSwapReturnsDelta,
         ]));
 
-        let x1 = BigUint::from(10u64).pow(base.decimals) / BigUint::from(100u64);
-        let x2 = &x1 + (&x1 / BigUint::from(100u64));
-        let y1 = hooked
-            .get_amount_out(x1.clone(), &base, &quote)
-            .expect("the smaller probe swap fits")
-            .amount;
-        let y2 = hooked
-            .get_amount_out(x2.clone(), &base, &quote)
-            .expect("the larger probe swap fits")
-            .amount;
-        let slope = (&y2 - &y1).to_f64().unwrap() / (&x2 - &x1).to_f64().unwrap();
-
         let price = hooked
             .spot_price(&base, &quote)
             .expect("the fallback always prices");
 
-        assert_eq!(price, slope);
-        let core = create_feeless_v4_test_pool(FEELESS_POOL_LIQUIDITY)
+        let mid = if base_is_currency0 { 2.0 } else { 0.5 };
+        let expected = mid / (1.0 - f64::from(lp_fee) / 1_000_000.0);
+        assert!((price / expected - 1.0).abs() < 1e-3, "fallback {price}, expected {expected}");
+    }
+
+    /// The fallback prices pairs whatever the tokens' decimals and price: a hundredth of a
+    /// two-decimal token is a single raw unit, and a hundredth of a token worth 0.1 of a
+    /// six-decimal `quote` is 1000 raw units, too few to resolve a 0.3% fee. The pool trades
+    /// `quote_raw` raw `quote` for `base_raw` raw `base`, which is `mid` in whole tokens, marked up
+    /// by the 0.3% fee.
+    #[rstest]
+    #[case::two_decimal_base(2, 18, 2, 1, 2e-16)]
+    #[case::two_decimal_quote(18, 2, 2, 1, 2e16)]
+    #[case::cheap_base_in_six_decimal_quote(18, 6, 1, 10_000_000_000_000, 0.1)]
+    fn test_spot_price_fallback_prices_any_decimals_and_price(
+        #[case] base_decimals: u32,
+        #[case] quote_decimals: u32,
+        #[case] quote_raw: u64,
+        #[case] base_raw: u64,
+        #[case] mid: f64,
+    ) {
+        let (mut base, mut quote) = basic_v4_test_pool_tokens(true);
+        base.decimals = base_decimals;
+        quote.decimals = quote_decimals;
+        let mut hooked =
+            create_v4_test_pool_at_price(FEELESS_POOL_LIQUIDITY, 3_000, quote_raw, base_raw);
+        hooked.set_hook_handler(after_swap_test_hook(&[
+            HookOptions::AfterSwap,
+            HookOptions::AfterSwapReturnsDelta,
+        ]));
+
+        let price = hooked
             .spot_price(&base, &quote)
-            .expect("a hookless pool always prices");
-        assert!((price / core - 1.0).abs() < 1e-3, "fallback {price} strayed from core {core}");
+            .expect("the fallback prices the pair");
+
+        let expected = mid / 0.997;
+        assert!((price / expected - 1.0).abs() < 1e-3, "fallback {price}, expected {expected}");
     }
 
     /// `get_limits` reports what a swapper actually receives, so the hook's cut comes off the
@@ -4117,34 +4320,6 @@ mod tests {
             Err(_) => "other",
         };
         assert_eq!(outcome, expected, "{result:?}");
-    }
-
-    #[test]
-    fn test_spot_price_with_recoverable_error() {
-        // Test that spot_price correctly falls back to swap-based calculation
-        // when a RecoverableError (other than "not implemented") is returned
-
-        let usv4_state = UniswapV4State::new(
-            1000000000000000000u128,                                  // 1e18 liquidity
-            U256::from_str("79228162514264337593543950336").unwrap(), // 1:1 price
-            UniswapV4Fees { zero_for_one: 100, one_for_zero: 100, lp_fee: 100 },
-            0,
-            60,
-            vec![
-                TickInfo::new(-600, 500000000000000000i128).unwrap(),
-                TickInfo::new(600, -500000000000000000i128).unwrap(),
-            ],
-        )
-        .unwrap();
-
-        // Test spot price calculation without a hook (should use default implementation)
-        let spot_price_result = usv4_state.spot_price(&usdc(), &weth());
-        assert!(spot_price_result.is_ok());
-
-        // The price should be approximately 1.0 (since we set sqrt_price for 1:1)
-        // Adjusting for decimals difference (USDC has 6, WETH has 18)
-        let price = spot_price_result.unwrap();
-        assert!(price > 0.0);
     }
 
     #[test]
@@ -5044,7 +5219,7 @@ mod tests {
 
         // Should match V3 output exactly with same fees
         let expected_amount_out =
-            BigUint::from_str("7062236922008").expect("Failed to parse expected value");
+            BigUint::from_str("7065768926560").expect("Failed to parse expected value");
         assert_eq!(
             pool_swap.amount_out().clone(),
             expected_amount_out,

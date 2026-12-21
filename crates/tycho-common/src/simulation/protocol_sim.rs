@@ -443,6 +443,7 @@ pub trait ProtocolSim: fmt::Debug + Send + Sync + 'static {
             },
         );
         match self.query_pool_swap(&params) {
+            Ok(swap) if *swap.amount_out() == BigUint::ZERO => Ok(None),
             Ok(swap) => {
                 let to_limbs = |v: &BigUint| -> [u64; 4] {
                     let bytes = v.to_bytes_le();
@@ -752,5 +753,98 @@ mod tests {
         .unwrap();
 
         assert!(deserialized.eq(&state));
+    }
+
+    /// A pool whose `query_pool_swap` always returns the same amounts.
+    #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+    struct FixedSwapPool {
+        amount_in: u64,
+        amount_out: u64,
+    }
+
+    #[typetag::serde]
+    #[expect(clippy::todo, reason = "test double: the tests only query a swap to a price")]
+    impl ProtocolSim for FixedSwapPool {
+        fn query_pool_swap(
+            &self,
+            _params: &QueryPoolSwapParams,
+        ) -> Result<PoolSwap, SimulationError> {
+            Ok(PoolSwap::new(
+                BigUint::from(self.amount_in),
+                BigUint::from(self.amount_out),
+                Box::new(self.clone()),
+                None,
+            ))
+        }
+
+        fn clone_box(&self) -> Box<dyn ProtocolSim> {
+            Box::new(self.clone())
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+
+        fn eq(&self, _other: &dyn ProtocolSim) -> bool {
+            todo!()
+        }
+
+        fn fee(&self) -> f64 {
+            todo!()
+        }
+
+        fn spot_price(&self, _base: &Token, _quote: &Token) -> Result<f64, SimulationError> {
+            todo!()
+        }
+
+        fn get_amount_out(
+            &self,
+            _amount_in: BigUint,
+            _token_in: &Token,
+            _token_out: &Token,
+        ) -> Result<GetAmountOutResult, SimulationError> {
+            todo!()
+        }
+
+        fn get_limits(
+            &self,
+            _sell_token: Bytes,
+            _buy_token: Bytes,
+        ) -> Result<(BigUint, BigUint), SimulationError> {
+            todo!()
+        }
+
+        fn delta_transition(
+            &mut self,
+            _delta: ProtocolStateDelta,
+            _tokens: &HashMap<Bytes, Token>,
+            _balances: &Balances,
+        ) -> Result<(), TransitionError> {
+            todo!()
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::pays_output(5, 3, Some(([5, 0, 0, 0], [3, 0, 0, 0])))]
+    #[case::pays_nothing(5, 0, None)]
+    #[case::no_swap(0, 0, None)]
+    fn test_query_supply_to_price_default(
+        #[case] amount_in: u64,
+        #[case] amount_out: u64,
+        #[case] expected: Option<(U256Limbs, U256Limbs)>,
+    ) {
+        let pool = FixedSwapPool { amount_in, amount_out };
+        let token =
+            Token::new(&Bytes::from(vec![1u8; 20]), "T", 18, 0, &[], Default::default(), 100);
+
+        let supply = pool
+            .query_supply_to_price(&token, &token, [1, 0, 0, 0], [2, 0, 0, 0])
+            .unwrap();
+
+        assert_eq!(supply, expected);
     }
 }

@@ -230,7 +230,7 @@ contract PancakeswapInfinityExecutor is IExecutor, ICallback {
 
         // Exact input is a NEGATIVE amountSpecified in both managers. Both deltas ignored on
         // purpose: take amount comes from _getFullCredit. Sizing a transfer from a returned
-        // delta is forbidden (executor checklist in crates/tycho-execution/CLAUDE.md).
+        // delta is forbidden: the Dispatcher's balance diff is the only trusted measure of output.
         if (poolType == _POOL_TYPE_CL) {
             // slither-disable-next-line unused-return The Dispatcher derives the output from balance diffs, not from return values.
             IPancakeswapInfinityCLPoolManager(manager)

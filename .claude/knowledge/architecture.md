@@ -3,7 +3,7 @@
 How tycho's layers depend on each other and what each one promises the next. An implementation
 session reads this file with the knowledge file of the layer it works in; a review applies the
 contract checks below to every change that touches a protocol in any layer, or a shared type or
-registry. The architecture itself is described in `.claude/CODEBASE.md`.
+registry.
 
 ## Contract checks
 
@@ -30,6 +30,93 @@ one layer cannot find a break in that contract, so these checks look across them
 
 A protocol is matched across layers by its `protocol_system`. In a registry or config that lists
 many protocols, only the entries the change edits count as touched.
+
+## Choosing an integration type
+
+A new on-chain venue makes two choices that cut across the layers: how its quotes run (native,
+hybrid or VM) and, separately, how the contracts or values a quote depends on reach the indexer
+(attributes, the component's `contracts`, or DCI). Make both from the venue's pricing path, traced
+on chain, before writing code. `simulation-prefer-native` (`simulation.md`) is the rule a review
+applies.
+
+**Quote path.** Take the first answer that holds:
+
+1. **Off-chain price** (a signed quote, an API, a maker's order book): not this choice. It is an
+   RFQ venue (`offchain.md`) or a pAMM (below).
+2. **The math can be ported and every input can be indexed as attributes** (reserves, fees, ticks,
+   config, a dependency's values decoded from its storage writes or events): **native**. Time and
+   block dependence is no obstacle; it comes from the block environment
+   (`simulation-time-from-block-env`). A recognisable fork of a natively supported protocol reuses
+   that implementation.
+3. **The math can be ported, but the state it reads is impractical to decode into attributes**
+   (many contracts, nested mappings, layouts that change with upgrades): **hybrid**. Indexing is
+   VM-shaped (full contract storage); the quote is native Rust reading that storage through
+   `SimulationDB` (Fluid V1, Balancer V3, Curve). A new hybrid takes a `protocol_system` without
+   the `vm:` prefix.
+4. **The core math can be ported, but pools call pluggable hooks or plugins:** quote natively,
+   with a native handler per known hook registered per `(Chain, hook address)`, and send unknown
+   hooks to a generic VM fallback. Uniswap V4 does this (`hook_handler_creator.rs`; the VM fallback
+   runs only on the chains in `GENERIC_VM_HOOK_CHAINS`, Ethereum and Unichain), and Algebra
+   Integral (#1831, in progress) follows the same shape for its plugins. State which chains have
+   the VM fallback; on the others, pools with an unregistered hook are not quoted.
+5. **The core math cannot be ported** (opaque or frequently upgraded logic): **VM**, a Solidity
+   adapter under `protocols/adapter-integration/`, keyed `vm:<protocol>`. Settle caller-dependent
+   pricing first (`simulation-caller-dependent-quotes`).
+
+**Dependencies of the quote** (hybrid and VM, and a native quote that needs a contract's storage):
+
+- A contract whose creation the package sees, or whose address is fixed and known: attach it to the
+  component's `contracts` (`vm-swap-path-contracts-attached`).
+- A contract deployed before the start block, or one the protocol can re-point (oracle, rate
+  provider, base pool, resolver, hook): **DCI**, with entrypoints and every block's storage changes
+  (`indexing.md` § DCI; `dci-emits-block-storage-changes`,
+  `dependency-change-emits-new-entrypoint`).
+- **DCI only where the chain's production archive RPC serves `debug_storageRangeAt`**
+  (`dci-only-where-rpc-serves-storage-range`; reth chains such as Base and Unichain do not). On
+  other chains decode the dependency's values from its storage writes or events into attributes and
+  quote natively, or do not create the components that need it.
+
+**pAMMs.** A pAMM (proprietary AMM) is a pool that is itself the counterparty and fills any taker
+who arrives with fresh price data; a venue where a maker can decline a specific trade after
+pricing it is an RFQ instead (`crates/tycho-simulation/src/pamm/mod.rs`). The path follows from
+where the executable price lives:
+
+1. **The venue is in Titan's price level stream and implements `IPropAMM`:** no integration
+   package. Before adding it to `default_served_pamms()` in `price_level_stream/config.rs` (which
+   `PriceLevelStreamBuilder::with_known_pamms` in `stream.rs` registers), confirm its swaps execute
+   through `PropAMMExecutor` in the integration test; add an entry in `PAMM_ADDRESS_ALIASES` when
+   it streams under a different address than a swap goes to. A venue that streams valid-looking
+   books but whose swaps revert goes in `default_denied_pamms()` with the revert and the failure
+   count, since serving it advertises liquidity no routed swap can fill. Its components are
+   `pricelevelstream:{pamm}`, published as `fallback:{pamm}` by default, and execute through the
+   generic `PropAMMExecutor`.
+2. **The price is off chain, served as a book by an API or readable as a curve or book over
+   JSON-RPC each poll:** a book feed under `crates/tycho-simulation/src/pamm/` (Metric polls an
+   API; BaiBai, Hanji and ElFomoFi read the chain). No binding quote: the state does not implement
+   `IndicativelyPriced` (`offchain-binding-quote-only-when-signed`) and the encoder makes no
+   network call (`encoder-no-network-for-unsigned-venue`). BaiBai, Hanji and ElFomoFi are
+   `pamm:<venue>`, Metric is `rfq:metric`. `offchain.md` applies. Every book feed also offers a
+   fallback variant: `with_fallback_router()` switches the components to `fallback:<system>`
+   (`fallback:pamm:baibai`, `fallback:rfq:metric`, ...), settles through the venue's own
+   `<Venue>FallbackRouter`, and changes the taker the books are priced for (for BaiBai also the
+   fee). A new book feed adds the same variant.
+3. **The price is on chain, pushed by the maker in storage the package can index:** an on-chain
+   venue; choose the quote path above (Biconomy, `base-biconomy`, is native). When the pushed price
+   also changes within a block, a VM pool can take per-block storage and block-environment
+   overrides from a side channel registered with `ProtocolStreamBuilder::with_override_provider`
+   (`evm/override_stream/`, Titan's provider; FermiSwap, `vm:fermiswap`), with the provider's
+   `FailurePolicy` deciding whether a failed overridden simulation falls back to indexed state.
+
+For execution, a venue implementing `IPropAMM` reuses `PropAMMExecutor`
+(`reuse-propamm-executor`); a natively indexed one is routed through the PropAMM fallback router
+with `ProtocolStreamBuilder::via_fallback_router(name)` (`fallback:{name}`); a book feed settles
+through its own fallback router via `with_fallback_router()` (above). The same liquidity can
+reach consumers through more than one path (the price level stream and `vm:fermiswap`), so a new
+path for an already served venue says how consumers deduplicate it.
+
+Record the choice and the evidence for it (the pricing path's external calls, what each reads, the
+target chains' RPC support) in the design note or PR description, so a review can check it against
+the code.
 
 ## Rules
 
@@ -131,13 +218,14 @@ Applies: substreams, rust, solidity · look first at lines matching `eeee|native
 Checked by: ast-grep `rust-native-sentinel-literal`; ast-grep `rust-router-eth-address-outside-encoders`
 
 ### contract-dto-mirrored-in-python-client
-Source: `.claude/knowledge/python.md` § DTO Sync with Rust; `crates/tycho-common/CLAUDE.md` § Client Sync
+Source: `.claude/knowledge/python.md` § DTO Sync with Rust
 Spot: Diffs to crates/tycho-common/src/dto.rs, Chain variants or tycho-indexer services/rpc.rs without matching tycho-client-py/python/tycho_indexer_client/dto.py changes.
 Applies: rust, python
 Checked by: repo-script `chain-enum-mirrored`; pr-script `dto-mirrored-in-python-client`
 
 ### per-protocol-failure-isolation
-Source: `.claude/CODEBASE.md` § Key Architectural Patterns › Extractor-per-protocol
+Each protocol runs in its own extractor, which its `ExtractorSupervisor` rebuilds on failure, and one protocol's failure or backpressure never stalls or drops another's components: no loop or queue serves several protocols such that one blocks the rest, and an error pauses only the components it concerns.
+Why: One instance runs every protocol of a chain, so a shared failure path turns one protocol's bug into an outage of all of them.
 Spot: Single loops or queues serving several protocols where one's backpressure blocks the rest; error paths that pause or drop every component sharing an entrypoint or contract.
 Applies: rust
 

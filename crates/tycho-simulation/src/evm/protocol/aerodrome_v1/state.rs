@@ -236,6 +236,11 @@ impl ProtocolSim for AerodromeV1State {
                 min_amount_in: _,
                 max_amount_in: _,
             } => {
+                // Stable pools trade on `x^3 * y + y^3 * x = k`, so they search for the input
+                // numerically instead of using the constant-product formula below.
+                if self.stable {
+                    return crate::evm::query_pool_swap::query_pool_swap(self, params);
+                }
                 let zero2one = params.token_in().address < params.token_out().address;
                 let (reserve_in, reserve_out) = if zero2one {
                     (self.reserve0, self.reserve1)
@@ -300,6 +305,7 @@ mod tests {
     };
 
     use alloy::primitives::U256;
+    use approx::assert_ulps_eq;
     use num_bigint::BigUint;
     use num_traits::One;
     use tycho_common::{
@@ -308,7 +314,7 @@ mod tests {
         models::{token::Token, Chain},
         simulation::{
             errors::TransitionError,
-            protocol_sim::{Balances, ProtocolSim},
+            protocol_sim::{Balances, Price, ProtocolSim, QueryPoolSwapParams, SwapConstraint},
         },
     };
 
@@ -521,5 +527,29 @@ mod tests {
             .expect("stable swap should succeed");
 
         assert_eq!(out.amount, BigUint::from(123_320_126u32));
+    }
+
+    #[test]
+    fn test_query_pool_swap_stable_pool_target_price() {
+        let reserve = U256::from(10u64).pow(U256::from(24u64));
+        let state = AerodromeV1State::new(reserve, reserve, true, 5, 18, 18);
+        let params = QueryPoolSwapParams::new(
+            token_0(),
+            token_1(),
+            SwapConstraint::PoolTargetPrice {
+                target: Price::new(BigUint::from(99u32), BigUint::from(100u32)),
+                tolerance: 0.0,
+                min_amount_in: None,
+                max_amount_in: None,
+            },
+        );
+
+        let swap = state.query_pool_swap(&params).unwrap();
+
+        let final_spot = swap
+            .new_state()
+            .spot_price(&token_0(), &token_1())
+            .unwrap();
+        assert_ulps_eq!(final_spot, 0.99, max_ulps = 4);
     }
 }

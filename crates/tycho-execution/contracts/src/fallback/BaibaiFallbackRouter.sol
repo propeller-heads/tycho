@@ -28,7 +28,8 @@ interface IBaibaiQuoter {
 /// @notice A `TychoFallbackRouter` whose primary is one BaiBai entrypoint. Every pair trades a
 /// base token against the entrypoint's quote token, so a swap's tokens name the pair.
 /// @dev BaiBai charges each taker its own fee, and this router is the taker, so it quotes
-/// `quoteFor` for itself.
+/// `quoteFor` for itself. Its fills price like `BaibaiExecutor`'s only once BaiBai sets this
+/// router's taker fee.
 contract BaibaiFallbackRouter is TychoFallbackRouter {
     using SafeERC20 for IERC20;
 
