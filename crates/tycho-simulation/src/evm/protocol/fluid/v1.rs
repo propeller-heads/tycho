@@ -295,10 +295,9 @@ impl From<SwapError> for SimulationError {
             SwapError::DebtRatioGuard { .. } |
             SwapError::MaxUtilization { .. } |
             SwapError::OperateAmountRatioExcess { .. } |
-            SwapError::OperateAmountTooSmall { .. } |
-            SwapError::TokenDecimalsOutOfRange { .. } => {
-                Self::InvalidInput(value.to_string(), None)
-            }
+            SwapError::OperateAmountTooSmall { .. } => Self::InvalidInput(value.to_string(), None),
+            // No amount passes until an admin rewrites the token's config, as on a paused pool.
+            SwapError::TokenDecimalsOutOfRange { .. } => Self::RecoverableError(value.to_string()),
             SwapError::InsufficientReserve |
             SwapError::InsufficientBorrowable |
             SwapError::InsufficientWithdrawable |
@@ -5385,7 +5384,7 @@ mod max_utilization_test {
             .get_amount_out(BigUint::from(10u128.pow(18)), &gho, &usdc)
             .unwrap_err();
         assert!(
-            matches!(&err, SimulationError::InvalidInput(msg, _) if msg.contains("stored decimals are 10")),
+            matches!(&err, SimulationError::RecoverableError(msg) if msg.contains("stored decimals are 10")),
             "{err:?}"
         );
         assert_eq!(
