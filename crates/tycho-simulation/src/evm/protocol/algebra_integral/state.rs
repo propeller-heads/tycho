@@ -160,10 +160,8 @@ pub struct PluginSetup {
 #[serde(from = "StateData", into = "StateData")]
 pub struct AlgebraIntegralState {
     pool: Address,
-    /// Chain the pool is on, which the plugin registry is keyed by. `None` for a state built
-    /// without one: such a state quotes a pool that does not call `beforeSwap`, and leaves one
-    /// that does unquoted.
-    chain: Option<Chain>,
+    /// Chain the pool is on, which the plugin registry is keyed by.
+    chain: Chain,
     liquidity: u128,
     sqrt_price: U256,
     tick: i32,
@@ -190,7 +188,7 @@ pub struct AlgebraIntegralState {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct StateData {
     pool: Address,
-    chain: Option<Chain>,
+    chain: Chain,
     liquidity: u128,
     sqrt_price: U256,
     tick: i32,
@@ -301,7 +299,7 @@ impl AlgebraIntegralState {
     /// block the first quote is expected to execute in.
     ///
     /// A pool that calls `beforeSwap` on a plugin the simulation cannot reproduce (no plugin
-    /// named, no chain given, no handler for the implementation, or a module configuration its
+    /// named, no handler for the implementation, or a module configuration its
     /// handler rejects) is built all the same and is not quoted, as after a delta that brings it
     /// there. Failing instead would fail the decode of its snapshot, and with it every protocol's
     /// state in that message.
@@ -311,7 +309,7 @@ impl AlgebraIntegralState {
     )]
     pub fn new(
         pool: Address,
-        chain: Option<Chain>,
+        chain: Chain,
         liquidity: u128,
         sqrt_price: U256,
         tick: i32,
@@ -361,15 +359,8 @@ impl AlgebraIntegralState {
                 self.pool
             )));
         };
-        let Some(chain) = self.chain else {
-            return Err(InvalidSnapshotError::ValueError(format!(
-                "algebra pool {} calls its plugin {plugin}, which needs the pool's chain; register \
-                 the decoder through TychoStreamDecoder or set DecoderContext::chain",
-                self.pool
-            )));
-        };
         let handler = instantiate_plugin_handler(
-            chain,
+            self.chain,
             self.plugin.implementation,
             PluginCreationParams {
                 pool: self.pool,
@@ -1183,7 +1174,7 @@ mod tests {
     const ROBINHOOD_HOOK_GAS: u64 = 67_000 + 6_000 + 44_000 + 3_000;
 
     /// A pool at price 1 (tick 0) with one position over [-600, 600] and a stored fee of 0.3%.
-    fn pool(chain: Option<Chain>, plugin: PluginSetup, timestamp: u64) -> AlgebraIntegralState {
+    fn pool(chain: Chain, plugin: PluginSetup, timestamp: u64) -> AlgebraIntegralState {
         register_handlers();
         AlgebraIntegralState::new(
             Address::repeat_byte(0x11),
@@ -1199,11 +1190,11 @@ mod tests {
     }
 
     fn static_fee_pool() -> AlgebraIntegralState {
-        pool(None, PluginSetup::default(), 1_000)
+        pool(Chain::Robinhood, PluginSetup::default(), 1_000)
     }
 
     fn robinhood_pool(timestamp: u64) -> AlgebraIntegralState {
-        pool(Some(Chain::Robinhood), robinhood_plugin(), timestamp)
+        pool(Chain::Robinhood, robinhood_plugin(), timestamp)
     }
 
     fn delta(updated: &[(&str, &[u8])], deleted: &[&str]) -> ProtocolStateDelta {
@@ -1240,7 +1231,7 @@ mod tests {
             implementation: Some(Address::repeat_byte(0xc4)),
             attributes: HashMap::new(),
         };
-        let mut state = pool(Some(Chain::Ethereum), setup, 1_000);
+        let mut state = pool(Chain::Ethereum, setup, 1_000);
         state.pool = address;
         state.plugin_slot = state
             .build_plugin_slot()
@@ -1441,7 +1432,7 @@ mod tests {
 
     /// A pool at price 1 with a position over [-600, 600] and one over [-1200, 1200], so a large
     /// zero-for-one swap crosses ticks -600 and -1200.
-    fn two_range_pool(chain: Option<Chain>, plugin: PluginSetup) -> AlgebraIntegralState {
+    fn two_range_pool(chain: Chain, plugin: PluginSetup) -> AlgebraIntegralState {
         register_handlers();
         AlgebraIntegralState::new(
             Address::repeat_byte(0x11),
@@ -1475,16 +1466,15 @@ mod tests {
             partial.gas
         };
 
-        let with_incentive =
-            partial_gas(two_range_pool(Some(Chain::Robinhood), robinhood_plugin()));
-        let without_plugin = partial_gas(two_range_pool(None, PluginSetup::default()));
+        let with_incentive = partial_gas(two_range_pool(Chain::Robinhood, robinhood_plugin()));
+        let without_plugin = partial_gas(two_range_pool(Chain::Robinhood, PluginSetup::default()));
 
         assert_eq!(with_incentive, without_plugin + BigUint::from(ROBINHOOD_HOOK_GAS + 2 * 25_000));
     }
 
     /// A pool at price 1 whose one position, over [-60 * 400, 600], has an initialized tick with
     /// no net liquidity every 60 ticks below the price: 400 ticks to cross going down.
-    fn many_tick_pool(chain: Option<Chain>, plugin: PluginSetup) -> AlgebraIntegralState {
+    fn many_tick_pool(chain: Chain, plugin: PluginSetup) -> AlgebraIntegralState {
         register_handlers();
         let mut ticks = vec![(-60 * 400, LIQUIDITY_NET), (600, -LIQUIDITY_NET)];
         for index in 1..400 {
@@ -1524,8 +1514,8 @@ mod tests {
             )
         };
 
-        let farmed = max_out(many_tick_pool(Some(Chain::Robinhood), robinhood_plugin()));
-        let unfarmed = max_out(many_tick_pool(None, PluginSetup::default()));
+        let farmed = max_out(many_tick_pool(Chain::Robinhood, robinhood_plugin()));
+        let unfarmed = max_out(many_tick_pool(Chain::Robinhood, PluginSetup::default()));
 
         // Each step rounds down by less than a unit. Without plugin gas the walk reaches the
         // position's lower tick, the 400th.
@@ -1711,15 +1701,14 @@ mod tests {
 
     #[rstest]
     #[case::no_handler_on_this_chain(
-        Some(Chain::Base),
+        Chain::Base,
         robinhood_plugin(),
         "no native handler registered"
     )]
-    #[case::no_chain(None, robinhood_plugin(), "needs the pool's chain")]
-    #[case::no_plugin(Some(Chain::Robinhood), PluginSetup { plugin: None, ..robinhood_plugin() }, "names no plugin")]
-    #[case::no_implementation(Some(Chain::Robinhood), PluginSetup { implementation: None, ..robinhood_plugin() }, "an unknown implementation")]
+    #[case::no_plugin(Chain::Robinhood, PluginSetup { plugin: None, ..robinhood_plugin() }, "names no plugin")]
+    #[case::no_implementation(Chain::Robinhood, PluginSetup { implementation: None, ..robinhood_plugin() }, "an unknown implementation")]
     fn pool_calling_a_plugin_that_cannot_be_reproduced_is_built_unquoted(
-        #[case] chain: Option<Chain>,
+        #[case] chain: Chain,
         #[case] plugin: PluginSetup,
         #[case] reason: &str,
     ) {
@@ -1748,7 +1737,7 @@ mod tests {
         plugin
             .attributes
             .insert("dynamic_fee/alpha1".to_string(), Bytes::from(vec![0x05, 0xdc]));
-        let mut pool = pool(Some(Chain::Robinhood), plugin, SESSION);
+        let mut pool = pool(Chain::Robinhood, plugin, SESSION);
         assert!(pool
             .get_amount_out(one_token(), &token0(), &token1())
             .is_err());
@@ -1793,7 +1782,7 @@ mod tests {
                 .collect();
             let pool = AlgebraIntegralState::new(
                 Address::repeat_byte(0x11),
-                None,
+                Chain::Base,
                 liquidity,
                 U256::from_str_radix(&number(6), 10).expect("price"),
                 number(7).parse().expect("tick"),
@@ -1846,7 +1835,7 @@ mod tests {
         let plugin =
             PluginSetup { config: AFTER_SWAP_ONLY, implementation: None, ..robinhood_plugin() };
 
-        let pool = pool(None, plugin, SESSION);
+        let pool = pool(Chain::Robinhood, plugin, SESSION);
 
         assert_eq!(pool.fee(), 0.003);
     }
@@ -1857,7 +1846,7 @@ mod tests {
             PluginSetup { config: AFTER_SWAP_ONLY, implementation: None, ..robinhood_plugin() };
         let amount = one_token() / BigUint::from(1_000u32);
 
-        let with_hook = pool(None, plugin, SESSION)
+        let with_hook = pool(Chain::Robinhood, plugin, SESSION)
             .get_amount_out(amount.clone(), &token0(), &token1())
             .expect("the pool's own fee applies");
         let without = static_fee_pool()
@@ -1882,7 +1871,7 @@ mod tests {
             "anti_sniper/start_timestamp".to_string(),
             Bytes::from(start.to_be_bytes().to_vec()),
         );
-        pool(Some(Chain::Base), plugin, timestamp)
+        pool(Chain::Base, plugin, timestamp)
     }
 
     #[test]

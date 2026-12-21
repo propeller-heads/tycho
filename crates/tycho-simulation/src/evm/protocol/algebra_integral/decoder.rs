@@ -28,10 +28,11 @@ impl TryFromWithBlock<ComponentWithState, BlockHeader> for AlgebraIntegralState 
     /// tick, including ones with zero net liquidity, and every other `<module>/<field>`
     /// attribute belongs to the plugin.
     ///
-    /// Fails when the component id is not the pool address, a required attribute is missing, or
-    /// an attribute it reads, required or optional, is malformed. A pool that calls a plugin the
-    /// simulation cannot reproduce, or that calls its plugin without `decoder_context.chain`,
-    /// decodes but is not quoted.
+    /// Fails when `decoder_context.chain` is not set, which is a wiring error: the decoder was
+    /// not registered through `TychoStreamDecoder`. Also fails when the component id is not the
+    /// pool address, a required attribute is missing, or an attribute it reads, required or
+    /// optional, is malformed. A pool that calls a plugin the simulation cannot reproduce decodes
+    /// but is not quoted.
     async fn try_from_with_header(
         snapshot: ComponentWithState,
         block: BlockHeader,
@@ -39,6 +40,13 @@ impl TryFromWithBlock<ComponentWithState, BlockHeader> for AlgebraIntegralState 
         _all_tokens: &HashMap<Bytes, Token>,
         decoder_context: &DecoderContext,
     ) -> Result<Self, Self::Error> {
+        let chain = decoder_context.chain.ok_or_else(|| {
+            InvalidSnapshotError::ValueError(
+                "algebra integral pools require DecoderContext.chain; register the decoder through \
+                 TychoStreamDecoder or set DecoderContext::chain"
+                    .to_string(),
+            )
+        })?;
         let pool = Address::from_str(&snapshot.component.id).map_err(|err| {
             InvalidSnapshotError::ValueError(format!(
                 "expected the component id to be the pool address: {err}"
@@ -76,7 +84,7 @@ impl TryFromWithBlock<ComponentWithState, BlockHeader> for AlgebraIntegralState 
 
         Ok(AlgebraIntegralState::new(
             pool,
-            decoder_context.chain,
+            chain,
             liquidity,
             sqrt_price,
             tick,
@@ -186,7 +194,7 @@ mod tests {
         .await
     }
 
-    fn expected(chain: Option<Chain>, plugin: PluginSetup) -> AlgebraIntegralState {
+    fn expected(chain: Chain, plugin: PluginSetup) -> AlgebraIntegralState {
         AlgebraIntegralState::new(
             Address::from_str(POOL).expect("a valid address"),
             chain,
@@ -200,19 +208,33 @@ mod tests {
         )
     }
 
-    #[rstest]
-    #[case::without_a_chain(None)]
-    #[case::on_a_chain(Some(Chain::Robinhood))]
     #[tokio::test]
-    async fn pool_without_a_plugin_decodes_and_keeps_zero_net_liquidity_ticks(
-        #[case] chain: Option<Chain>,
-    ) {
-        let decoded = decode(pool_attributes(), chain)
+    async fn pool_without_a_plugin_decodes_and_keeps_zero_net_liquidity_ticks() {
+        let decoded = decode(pool_attributes(), Some(Chain::Robinhood))
             .await
             .expect("a pool without a plugin should decode");
 
-        assert_eq!(decoded, expected(chain, PluginSetup::default()));
+        assert_eq!(decoded, expected(Chain::Robinhood, PluginSetup::default()));
         assert_eq!(decoded.fee(), 0.003);
+    }
+
+    /// A decoder context without a chain is a wiring error that would leave every plugin pool
+    /// unquoted, so it fails the decode whatever the pool.
+    #[rstest]
+    #[case::pool_without_a_plugin(pool_attributes())]
+    #[case::pool_with_a_plugin(plugin_pool_attributes())]
+    #[tokio::test]
+    async fn decoder_without_a_chain_fails(#[case] attributes: HashMap<String, Bytes>) {
+        let error = decode(attributes, None)
+            .await
+            .expect_err("a decoder without a chain should fail");
+
+        assert!(
+            error
+                .to_string()
+                .contains("require DecoderContext.chain"),
+            "{error}"
+        );
     }
 
     #[tokio::test]
@@ -221,7 +243,7 @@ mod tests {
             .await
             .expect("Nami's Robinhood plugin should decode");
 
-        assert_eq!(decoded, expected(Some(Chain::Robinhood), robinhood_plugin()));
+        assert_eq!(decoded, expected(Chain::Robinhood, robinhood_plugin()));
         // The NYSE session's fee, not the pool's stored 0.3%.
         assert_eq!(decoded.fee(), 0.0014);
     }
@@ -230,29 +252,28 @@ mod tests {
     /// skips failed states), so a plugin the simulation cannot reproduce decodes to a pool that
     /// is not quoted.
     #[rstest]
-    #[case::no_chain(plugin_pool_attributes(), None, "needs the pool's chain")]
     #[case::implementation_of_another_chain(
         plugin_pool_attributes(),
-        Some(Chain::Base),
+        Chain::Base,
         "no native handler registered"
     )]
     #[case::unknown_fee_source(
         with(plugin_pool_attributes(), "fee_override/source", vec![0xf5; 20]),
-        Some(Chain::Robinhood),
+        Chain::Robinhood,
         "unsupported fee source"
     )]
     #[case::adaptive_fee(
         with(plugin_pool_attributes(), "dynamic_fee/alpha1", vec![0x05, 0xdc]),
-        Some(Chain::Robinhood),
+        Chain::Robinhood,
         "adapt to volatility"
     )]
     #[tokio::test]
     async fn pool_whose_plugin_cannot_be_reproduced_decodes_unquoted(
         #[case] attributes: HashMap<String, Bytes>,
-        #[case] chain: Option<Chain>,
+        #[case] chain: Chain,
         #[case] reason: &str,
     ) {
-        let decoded = decode(attributes, chain)
+        let decoded = decode(attributes, Some(chain))
             .await
             .expect("the pool should decode");
 
@@ -281,7 +302,7 @@ mod tests {
         let mut attributes = pool_attributes();
         attributes.remove(missing);
 
-        let error = decode(attributes, None)
+        let error = decode(attributes, Some(Chain::Robinhood))
             .await
             .expect_err("an incomplete pool should not decode");
 
@@ -306,7 +327,7 @@ mod tests {
         let mut attributes = pool_attributes();
         attributes.insert(name.to_string(), Bytes::from(value));
 
-        let error = decode(attributes, None)
+        let error = decode(attributes, Some(Chain::Robinhood))
             .await
             .expect_err("a malformed attribute should not decode");
 
