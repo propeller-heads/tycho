@@ -1,9 +1,14 @@
 pragma solidity ^0.8.26;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
-import {Constants} from "../Constants.sol";
+import {BASE_USDC, CLIENT_FEE_RECEIVER_PK, Constants} from "../Constants.sol";
 import {TestUtils} from "../TestUtils.sol";
 import {TychoRouterTestSetup} from "../TychoRouterTestSetup.sol";
+import {
+    SPARK_PSM3_ARBITRUM,
+    SPARK_PSM3_BASE,
+    SparkPsm3Deployment
+} from "../deployments/SparkPsm3.sol";
 import {
     ClientFeeParams,
     TychoRouter__NegativeSlippage
@@ -29,27 +34,19 @@ interface IPSM3Preview {
 /// The PSM3 deployments and their tokens, and the blocks the tests fork at, where both PSMs hold
 /// inventory of every token and `pocket()` is the PSM itself.
 abstract contract SparkPsm3Deployments is Constants {
-    address internal constant BASE_PSM =
-        0x1601843c5E9bC251A3272907010AFa41Fa18347E;
     address internal constant BASE_PSM_USDS =
         0x820C137fa70C8691f0e44Dc420a5e53c168921Dc;
     address internal constant BASE_PSM_SUSDS =
         0x5875eEE11Cf8398102FdAd704C9E96607675467a;
     uint256 internal constant BASE_FORK_BLOCK = 62_711_900;
 
-    address internal constant ARBITRUM_PSM =
-        0x2B05F8e1cACC6974fD79A673a341Fe1f58d27266;
+    address internal constant ARBITRUM_USDC =
+        0xaf88d065e77c8cC2239327C5EDb3A432268e5831;
     address internal constant ARBITRUM_PSM_USDS =
         0x6491c05A82219b8D1479057361ff1654749b876b;
     address internal constant ARBITRUM_PSM_SUSDS =
         0xdDb46999F8891663a8F2828d25298f70416d7610;
     uint256 internal constant ARBITRUM_FORK_BLOCK = 527_845_000;
-
-    /// @dev Where the router tests place the executor: derived from its name, so the deployments
-    ///      the shared setup adds do not move it, and the Rust-encoded calldata
-    ///      (config/test_executor_addresses.json) keeps addressing it.
-    address internal constant SPARK_PSM3_EXECUTOR =
-        address(uint160(uint256(keccak256("tycho.test.SparkPsm3Executor"))));
 
     /// The external pocket the tests move the pocket to: an address with no code and, on either
     /// chain at the fork blocks, no USDC.
@@ -61,12 +58,12 @@ abstract contract SparkPsm3Deployments is Constants {
     address[3] internal _tokens;
 
     function _selectBase() internal {
-        _psm = BASE_PSM;
+        _psm = SPARK_PSM3_BASE;
         _tokens = [BASE_USDC, BASE_PSM_USDS, BASE_PSM_SUSDS];
     }
 
     function _selectArbitrum() internal {
-        _psm = ARBITRUM_PSM;
+        _psm = SPARK_PSM3_ARBITRUM;
         _tokens = [ARBITRUM_USDC, ARBITRUM_PSM_USDS, ARBITRUM_PSM_SUSDS];
     }
 
@@ -332,18 +329,14 @@ contract SparkPsm3ExecutorArbitrumTest is SparkPsm3ExecutorTestBase {
 /// receiver, and the router revokes what the PSM did not pull.
 abstract contract SparkPsm3RouterTestBase is
     TychoRouterTestSetup,
-    SparkPsm3Deployments
+    SparkPsm3Deployments,
+    SparkPsm3Deployment
 {
     function _select() internal virtual;
 
     function setUp() public override {
         _select();
         super.setUp();
-        deployExecutorAt(
-            "SparkPsm3Executor.sol:SparkPsm3Executor",
-            abi.encode(_psm),
-            SPARK_PSM3_EXECUTOR
-        );
     }
 
     function _assertNothingAtTheRouter() internal view {
@@ -460,21 +453,21 @@ contract TychoRouterForSparkPsm3BaseTest is SparkPsm3RouterTestBase {
             0,
             2,
             (0xffffff * 60) / 100,
-            SPARK_PSM3_EXECUTOR,
+            _sparkPsm3Executor,
             _data(SparkPsm3Executor.Asset.Usdc, SparkPsm3Executor.Asset.Susds)
         );
         swaps[1] = encodeSplitSwap(
             0,
             1,
             0,
-            SPARK_PSM3_EXECUTOR,
+            _sparkPsm3Executor,
             _data(SparkPsm3Executor.Asset.Usdc, SparkPsm3Executor.Asset.Usds)
         );
         swaps[2] = encodeSplitSwap(
             1,
             2,
             0,
-            SPARK_PSM3_EXECUTOR,
+            _sparkPsm3Executor,
             _data(SparkPsm3Executor.Asset.Usds, SparkPsm3Executor.Asset.Susds)
         );
         _fundBob(SparkPsm3Executor.Asset.Usdc, amountIn);
@@ -508,7 +501,7 @@ contract TychoRouterForSparkPsm3BaseTest is SparkPsm3RouterTestBase {
             amountIn
         );
         bytes memory swap = encodeSingleSwap(
-            SPARK_PSM3_EXECUTOR,
+            _sparkPsm3Executor,
             _data(SparkPsm3Executor.Asset.Susds, SparkPsm3Executor.Asset.Usdc)
         );
         ClientFeeParams memory clientFee = makeClientFeeParams(
@@ -549,7 +542,7 @@ contract TychoRouterForSparkPsm3BaseTest is SparkPsm3RouterTestBase {
         );
         // The fee stays at the router as the client's vault balance.
         assertEq(IERC20(BASE_USDC).balanceOf(tychoRouterAddr), fee);
-        assertEq(IERC20(BASE_PSM_SUSDS).allowance(tychoRouterAddr, BASE_PSM), 0);
+        assertEq(IERC20(BASE_PSM_SUSDS).allowance(tychoRouterAddr, SPARK_PSM3_BASE), 0);
     }
 
     /// @dev The executor passes the PSM a zero minimum, so the route's minimum output is the
@@ -560,7 +553,7 @@ contract TychoRouterForSparkPsm3BaseTest is SparkPsm3RouterTestBase {
             SparkPsm3Executor.Asset.Usdc, SparkPsm3Executor.Asset.Usds, amountIn
         );
         bytes memory swap = encodeSingleSwap(
-            SPARK_PSM3_EXECUTOR,
+            _sparkPsm3Executor,
             _data(SparkPsm3Executor.Asset.Usdc, SparkPsm3Executor.Asset.Usds)
         );
         _fundBob(SparkPsm3Executor.Asset.Usdc, amountIn);

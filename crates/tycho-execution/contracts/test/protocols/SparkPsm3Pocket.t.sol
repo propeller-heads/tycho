@@ -4,6 +4,7 @@ import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {TestUtils} from "../TestUtils.sol";
 import {TychoRouterTestSetup} from "../TychoRouterTestSetup.sol";
 import {SparkPsm3Executor} from "@src/executors/SparkPsm3Executor.sol";
+import {SparkPsm3Deployment} from "../deployments/SparkPsm3.sol";
 import {IPSM3Preview, SparkPsm3Deployments} from "./SparkPsm3.t.sol";
 
 /// The blocks the external-pocket tests fork at, which the `spark_psm3` state tests pin
@@ -264,18 +265,14 @@ contract SparkPsm3PocketExecutorArbitrumTest is
 /// and one unit past it reverts.
 abstract contract SparkPsm3PocketRouterTestBase is
     TychoRouterTestSetup,
-    SparkPsm3PocketForks
+    SparkPsm3PocketForks,
+    SparkPsm3Deployment
 {
     function _select() internal virtual;
 
     function setUp() public override {
         _select();
         super.setUp();
-        deployExecutorAt(
-            "SparkPsm3Executor.sol:SparkPsm3Executor",
-            abi.encode(_psm),
-            SPARK_PSM3_EXECUTOR
-        );
     }
 
     /// @dev Swaps `amountIn` USDS to USDC through `singleSwap` as BOB, with the pocket external
@@ -302,7 +299,7 @@ abstract contract SparkPsm3PocketRouterTestBase is
                     BOB,
                     noClientFee(),
                     encodeSingleSwap(
-                        SPARK_PSM3_EXECUTOR,
+                        _sparkPsm3Executor,
                         _data(
                             SparkPsm3Executor.Asset.Usds,
                             SparkPsm3Executor.Asset.Usdc
