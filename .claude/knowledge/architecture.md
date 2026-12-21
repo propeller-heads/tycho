@@ -36,8 +36,7 @@ many protocols, only the entries the change edits count as touched.
 A new on-chain venue makes two choices that cut across the layers: how its quotes run (native,
 hybrid or VM) and, separately, how the contracts or values a quote depends on reach the indexer
 (attributes, the component's `contracts`, or DCI). Make both from the venue's pricing path, traced
-on chain, before writing code. The patterns are described in `crates/tycho-simulation/CLAUDE.md` § Simulation Approaches and
-`.claude/CODEBASE.md` § Implementation types; `simulation-prefer-native` is the rule a review
+on chain, before writing code. `simulation-prefer-native` (`simulation.md`) is the rule a review
 applies.
 
 **Quote path.** Take the first answer that holds:
@@ -58,8 +57,8 @@ applies.
    with a native handler per known hook registered per `(Chain, hook address)`, and send unknown
    hooks to a generic VM fallback. Uniswap V4 does this (`hook_handler_creator.rs`; the VM fallback
    runs only on the chains in `GENERIC_VM_HOOK_CHAINS`, Ethereum and Unichain), and Algebra
-   Integral follows the same shape for its plugins. State which chains have the VM fallback; on the
-   others, pools with an unregistered hook are not quoted.
+   Integral (#1831, in progress) follows the same shape for its plugins. State which chains have
+   the VM fallback; on the others, pools with an unregistered hook are not quoted.
 5. **The core math cannot be ported** (opaque or frequently upgraded logic): **VM**, a Solidity
    adapter under `protocols/adapter-integration/`, keyed `vm:<protocol>`. Settle caller-dependent
    pricing first (`simulation-caller-dependent-quotes`).
@@ -70,7 +69,8 @@ applies.
   component's `contracts` (`vm-swap-path-contracts-attached`).
 - A contract deployed before the start block, or one the protocol can re-point (oracle, rate
   provider, base pool, resolver, hook): **DCI**, with entrypoints and every block's storage changes
-  (`indexing.md` § DCI; `dci-emits-block-storage-changes`, `dependency-change-emits-new-entrypoint`).
+  (`indexing.md` § DCI; `dci-emits-block-storage-changes`,
+  `dependency-change-emits-new-entrypoint`).
 - **DCI only where the chain's production archive RPC serves `debug_storageRangeAt`**
   (`dci-only-where-rpc-serves-storage-range`; reth chains such as Base and Unichain do not). On
   other chains decode the dependency's values from its storage writes or events into attributes and
@@ -92,14 +92,14 @@ where the executable price lives:
    generic `PropAMMExecutor`.
 2. **The price is off chain, served as a book by an API or readable as a curve or book over
    JSON-RPC each poll:** a book feed under `crates/tycho-simulation/src/pamm/` (Metric polls an
-   API; BaiBai and Hanji read the chain). No binding quote: the state does not implement
-   `IndicativelyPriced` (`offchain-binding-quote-only-when-signed`) and the encoder makes no network
-   call (`encoder-no-network-for-unsigned-venue`). BaiBai and Hanji are `pamm:<venue>`, Metric is
-   `rfq:metric`. `offchain.md` applies. A book feed also offers a fallback variant:
-   `with_fallback_router()` on BaiBai's and Metric's feeds switches the components to
-   `fallback:pamm:baibai` / `fallback:rfq:metric`, settles through the venue's own
-   `BaibaiFallbackRouter` / `MetricFallbackRouter`, and changes the taker the books are priced for
-   (for BaiBai also the fee). A new book feed adds the same variant.
+   API; BaiBai, Hanji and ElFomoFi read the chain). No binding quote: the state does not implement
+   `IndicativelyPriced` (`offchain-binding-quote-only-when-signed`) and the encoder makes no
+   network call (`encoder-no-network-for-unsigned-venue`). BaiBai, Hanji and ElFomoFi are
+   `pamm:<venue>`, Metric is `rfq:metric`. `offchain.md` applies. Every book feed also offers a
+   fallback variant: `with_fallback_router()` switches the components to `fallback:<system>`
+   (`fallback:pamm:baibai`, `fallback:rfq:metric`, ...), settles through the venue's own
+   `<Venue>FallbackRouter`, and changes the taker the books are priced for (for BaiBai also the
+   fee). A new book feed adds the same variant.
 3. **The price is on chain, pushed by the maker in storage the package can index:** an on-chain
    venue; choose the quote path above (Biconomy, `base-biconomy`, is native). When the pushed price
    also changes within a block, a VM pool can take per-block storage and block-environment
