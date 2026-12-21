@@ -25,6 +25,10 @@ use crate::{
 ///
 /// Re-measure when the plugin implementation changes.
 const CHECK_GAS: u64 = 9_000;
+/// What the check adds when the module has no starting fee: `AntiSniperModuleUpgradeable`
+/// returns after one cold read of its configuration (2,100) and a few opcodes. Estimated: no
+/// sampled pool is in that state.
+const DISABLED_CHECK_GAS: u64 = 2_200;
 
 /// The part of a plugin's AntiSniper configuration that decides when it stops charging.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,7 +82,11 @@ impl GateModule for AntiSniper {
 
 impl GasModule for AntiSniper {
     fn gas(&self) -> u64 {
-        CHECK_GAS
+        if self.starting_fee == 0 {
+            DISABLED_CHECK_GAS
+        } else {
+            CHECK_GAS
+        }
     }
 
     fn clone_box(&self) -> Box<dyn GasModule> {
@@ -163,11 +171,13 @@ mod tests {
         assert!(message.contains("anti_sniper/period"), "{message}");
     }
 
-    #[test]
-    fn check_costs_gas() {
-        let module = AntiSniper::from_attributes(&attributes(832_986, PERIOD, START))
+    #[rstest]
+    #[case::configured(832_986, 9_000)]
+    #[case::without_a_starting_fee(0, 2_200)]
+    fn check_costs_gas(#[case] starting_fee: u32, #[case] gas: u64) {
+        let module = AntiSniper::from_attributes(&attributes(starting_fee, PERIOD, START))
             .expect("the configuration should decode");
 
-        assert_eq!(module.gas(), 9_000);
+        assert_eq!(module.gas(), gas);
     }
 }
