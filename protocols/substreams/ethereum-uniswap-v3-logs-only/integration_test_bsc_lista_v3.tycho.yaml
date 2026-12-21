@@ -1,0 +1,36 @@
+substreams_yaml_path: ./bsc-lista-v3.yaml
+protocol_system: "lista_v3"
+protocol_type_names:
+  - "lista_v3_pool"
+module_name: "map_protocol_changes"
+skip_balance_check: false
+initialized_accounts:
+tests:
+  # Two Lista V3 pools created eight blocks apart, both with tick spacing 1 and fees (15 and 10)
+  # that canonical Uniswap V3 does not enable.
+  - name: test_fee_15_and_fee_10_pools
+    # PoolCreated and Initialize land in each pool's creation transaction (130015961, 130015969).
+    start_block: 130015961
+    # SetFeeProtocol (0 -> 5) on both pools at 130054696. After the first Mint the pools change
+    # in 22 blocks (17 / 5), with swaps in both directions on both. At 130080000 both pools have
+    # in-range liquidity and both directions have non-zero limits.
+    stop_block: 130080000
+    expected_components:
+      - id: "0xbb00856c24737ceb65a51873cb95af254bfc8457"
+        tokens:
+          - "0x55d398326f99059fF775485246999027B3197955" # USDT
+          - "0xcE24439F2D9C6a2289F741120FE202248B666666" # U
+        static_attributes:
+          fee: "0x0f"
+          tick_spacing: "0x01"
+        creation_tx: "0xe06dc61fdb0974be2477163be0a59a375c3e7831c8783bde2d1c39056fd75eff"
+        skip_simulation: false
+      - id: "0xd1e6877e0d9862ba11297edff766ae01b7db7f10"
+        tokens:
+          - "0x55d398326f99059fF775485246999027B3197955" # USDT
+          - "0x8d0D000Ee44948FC98c9B98A4FA4921476f08B0d" # USD1
+        static_attributes:
+          fee: "0x0a"
+          tick_spacing: "0x01"
+        creation_tx: "0xe71828fa6276167fc6e48e89cb74425e2db6ab41755c0947b40a45be1b979eaf"
+        skip_simulation: false

@@ -1,0 +1,46 @@
+substreams_yaml_path: ./ethereum-lista-v3.yaml
+protocol_system: "lista_v3"
+protocol_type_names:
+  - "lista_v3_pool"
+module_name: "map_protocol_changes"
+skip_balance_check: false
+initialized_accounts:
+tests:
+  # All three Lista V3 pools on Ethereum, created in consecutive blocks 26254496-26254498. Every
+  # pool uses fee 1 (0.0001%) and tick spacing 1, below every fee tier canonical Uniswap V3 enables.
+  - name: test_fee_1_pools
+    # PoolCreated and Initialize land in each pool's creation transaction.
+    start_block: 26254496
+    # First Mints at 26288242, 26288246 and 26288377; the factory owner's SetFeeProtocol (0 -> 5)
+    # at 26274847 and the first CollectProtocol at 26302492. After the first Mint the pools change
+    # in 31 blocks (14 / 12 / 7). At 26305000 every pool has in-range liquidity and both
+    # directions have non-zero limits.
+    stop_block: 26305000
+    expected_components:
+      - id: "0xdcf7612fca2093a607e797238f47f804eca25728"
+        tokens:
+          - "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48" # USDC
+          - "0xdAC17F958D2ee523a2206206994597C13D831ec7" # USDT
+        static_attributes:
+          fee: "0x01"
+          tick_spacing: "0x01"
+        creation_tx: "0xfa2b9cf0cf5aa824509adf44f3953a46412de1797d5e6d5581a5ba6af326baa5"
+        skip_simulation: false
+      - id: "0xa9fb8118ad28c90a142f45aa0de231320d5817e8"
+        tokens:
+          - "0xdAC17F958D2ee523a2206206994597C13D831ec7" # USDT
+          - "0xdC035D45d973E3EC169d2276DDab16f1e407384F" # USDS
+        static_attributes:
+          fee: "0x01"
+          tick_spacing: "0x01"
+        creation_tx: "0xf8e8a2113cdf73d73d3cd88adbd1048ade12566b2570370b4cc3aa7db3c308af"
+        skip_simulation: false
+      - id: "0x5b326a9c17fe5502339ededd7a55cc7bf29fd217"
+        tokens:
+          - "0x4c9EDD5852cd905f086C759E8383e09bff1E68B3" # USDe
+          - "0xdAC17F958D2ee523a2206206994597C13D831ec7" # USDT
+        static_attributes:
+          fee: "0x01"
+          tick_spacing: "0x01"
+        creation_tx: "0x09f82731676ca4465d9b3af95730e95651440b162f3c93cdf2063ccb48d8251d"
+        skip_simulation: false
