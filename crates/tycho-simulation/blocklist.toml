@@ -26,4 +26,10 @@ components = [
     "0x1d1126cc2c77384448913b41fbf308563aae1f16",
     # UniswapV2 WETH/"Dollars" (1938 WETH locked, mispriced)
     "0x582e3da39948c6339433008703211ad2c13eb2ac",
+    # ULBCL (0xe07ed0e5) pools on Elysium. A private routing token: only its owner's
+    # allowlisted routers may receive it, and it can't be held or sent on afterwards.
+    # UniswapV3 WHYPE/ULBCL
+    "0x7c9e08424fe8ec10569672ae2536fe9cf5a57545",
+    # UniswapV3 ULBCL/KNTQ
+    "0x29443b0fda4a03ae9acfeea8bc3a785fba553cba",
 ]
