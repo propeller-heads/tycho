@@ -1448,6 +1448,173 @@ mod tests {
         assert_eq!(state.spot_price(&x, &y).unwrap(), 0.75);
     }
 
+    // #2030, Base mainnet (mainnet.base.org). Historical state(), get{X,Y}Reserve(),
+    // maxPunishmentX24(), blockDelay(), paused() and quoteExactIn(USDC, address(0), raw)
+    // from whitelisted executor 0xf435299a20c1405c957c3f407cc3e9b9df76ee7b. No overrides.
+    // Guard slot 0x3bf4445d3b122585696962966a4b4a362ad9b24f7e61362e4aff8c184eac0302.
+    fn base_63929152() -> LunarBaseState {
+        // Parent 0x240dd44c207db5219774633565d099dd8cbf51f370df5e84eedb0500421ed653.
+        // StateUpdated at 63929133, then PunishmentApplied (ask 704 -> 978) and Sync at 63929151.
+        LunarBaseState {
+            pool: hex_literal::hex!("0000efc4ec03a7c47d3a38a9be7ff1d52dd01b99"),
+            token_x: [0; 20],
+            token_y: hex_literal::hex!("833589fcd6edb6e08f4c7c32d4f71b54bda02913"),
+            anchor_price_x96: U256::from(3_233_077_153_482_346_464_280_576u128),
+            fee_ask_x24: 978,
+            fee_bid_x24: 23_629,
+            latest_update_block: 63_929_133,
+            reserve_x: 13_388_053_176_207_663_725,
+            reserve_y: 6_696_520_841,
+            max_punishment_x24: 5_000,
+            block_delay: 75,
+            paused: false,
+            head_block: 63_929_152,
+        }
+    }
+
+    fn base_usdc_to_eth(state: &LunarBaseState, raw: u64) -> BigUint {
+        state
+            .get_amount_out(
+                raw.into(),
+                &token(state.token_y, "USDC", 6),
+                &token(state.token_x, "ETH", 18),
+            )
+            .unwrap()
+            .amount
+    }
+
+    // WETH/USDC 500, 0xd0b53d9277642d899df5c87a3966a349a798f224, observe([window, 0]).
+    // USDC is token1, so OracleLibrary.getQuoteAtTick divides by the squared ratio.
+    fn twap_wei(raw: u64, before: i64, now: i64, seconds: i64) -> BigUint {
+        use crate::evm::protocol::utils::uniswap::tick_math::get_sqrt_ratio_at_tick;
+
+        let tick = (now - before).div_euclid(seconds);
+        let sqrt = get_sqrt_ratio_at_tick(tick.try_into().unwrap()).unwrap();
+        (BigUint::from(raw) << 192usize) / u256_to_biguint(sqrt * sqrt)
+    }
+
+    fn base_63929148() -> LunarBaseState {
+        LunarBaseState {
+            head_block: 63_929_148,
+            fee_ask_x24: 704,
+            reserve_x: 14_341_816_793_328_246_939,
+            reserve_y: 5_108_289_648,
+            ..base_63929152()
+        }
+    }
+
+    #[test]
+    fn base_2030_replays_last_swap_before_parent() {
+        let mut pool = base_63929148();
+        // PunishmentApplied and Sync at 63929151, no further pool events through 63929153.
+        pool.delta_transition(
+            ProtocolStateDelta {
+                updated_attributes: HashMap::from([
+                    ("fee_ask_x24".to_owned(), Bytes::from(978u32)),
+                    ("fee_bid_x24".to_owned(), Bytes::from(23_629u32)),
+                    ("reserve_x".to_owned(), Bytes::from(13_388_053_176_207_663_725u128)),
+                    ("reserve_y".to_owned(), Bytes::from(6_696_520_841u128)),
+                ]),
+                ..Default::default()
+            },
+            &HashMap::new(),
+            &Balances::default(),
+        )
+        .unwrap();
+        pool.apply_block(&BlockContext::new(63_929_152, 1_795_976_206));
+        assert_eq!(pool, base_63929152());
+    }
+
+    #[test]
+    fn base_2030_quote_below_both_native_and_twap() {
+        // The fork trace passes the native quote to the helper, which also reads V3 ticks.
+        let raw = 12_800_000_000;
+        let expected = BigUint::from(7_676_311_073_218_950_045u64);
+        let twap = twap_wei(raw, -20_153_986_084_806, -20_153_986_286_940, 1);
+        let helper_input = BigUint::from(7_685_313_949_056_015_418u64);
+        assert!(expected < twap && twap < helper_input);
+        assert_eq!(base_usdc_to_eth(&base_63929148(), raw), expected);
+    }
+
+    // Active wealth in raw USDC = 22_294_123_288 + 6_696_520_841.
+    // floor(wealth * 70_000 / 1_000_000) = 2_029_345_089.
+    #[rstest::rstest]
+    #[case::one_usdc(1_000_000, 600_484_341_555_698)]
+    #[case::thousand_usdc(1_000_000_000, 600_478_185_054_131_482)]
+    #[case::below(2_029_345_088, 1_218_564_598_389_608_916)]
+    #[case::at(2_029_345_089, 1_218_564_598_990_068_587)]
+    #[case::above(2_029_345_090, 1_215_841_896_372_684_042)]
+    #[case::reported_swap(12_800_000_000, 7_668_866_350_163_419_342)]
+    fn base_2030_parent_quote(#[case] raw: u64, #[case] chain_wei: u64) {
+        let mut pool = base_63929152();
+        // Parent and child are 200 ms apart within the same EVM second.
+        pool.apply_block(&BlockContext::new(63_929_153, 1_795_976_206));
+        assert_eq!(pool.head_block, 63_929_153);
+        assert!(pool.is_fresh());
+        let observed = base_usdc_to_eth(&pool, raw);
+        // The confirmed stream projects one second forward on Base.
+        pool.apply_block(&BlockContext::new(
+            63_929_153,
+            1_795_976_206 + Chain::Base.block_time_secs(),
+        ));
+        assert_eq!(base_usdc_to_eth(&pool, raw), observed);
+        let twap = twap_wei(raw, -20_153_986_286_940, -20_153_986_489_060, 1);
+        let expected = BigUint::from(chain_wei);
+        if raw > 2_029_345_089 {
+            assert_eq!(expected, twap);
+        } else {
+            assert!(expected > twap);
+        }
+        assert_eq!(observed, expected);
+    }
+
+    #[test]
+    fn base_2030_non_binding_three_second_twap() {
+        let pool = LunarBaseState {
+            head_block: 64_132_080,
+            latest_update_block: 64_132_080,
+            anchor_price_x96: U256::from(3_240_879_884_436_963_684_515_840u128),
+            fee_ask_x24: 468,
+            fee_bid_x24: 911,
+            reserve_x: 9_105_087_901_362_026_252,
+            reserve_y: 13_750_331_098,
+            max_punishment_x24: 25_000,
+            block_delay: 25,
+            ..base_63929152()
+        };
+        let raw = 12_800_000_000;
+        let expected = BigUint::from(7_644_432_826_030_879_152u64);
+        assert!(expected < twap_wei(raw, -20_162_191_319_199, -20_162_191_925_496, 3));
+        assert_eq!(base_usdc_to_eth(&pool, raw), expected);
+    }
+
+    // At 64500032, floor(32_882_188_879 * 51_704 / 1_000_000) = 1_700_140_693.
+    #[rstest::rstest]
+    #[case::at(1_700_140_693, 1_025_653_131_368_724_637)]
+    #[case::above(1_700_140_694, 1_025_247_774_151_475_576)]
+    fn base_2030_after_upgrade(#[case] raw: u64, #[case] chain_wei: u64) {
+        let pool = LunarBaseState {
+            head_block: 64_500_032,
+            latest_update_block: 64_500_030,
+            anchor_price_x96: U256::from(3_225_510_604_800_193_021_870_080u128),
+            fee_ask_x24: 1_540,
+            fee_bid_x24: 594,
+            reserve_x: 9_412_081_810_212_009_561,
+            reserve_y: 17_282_229_261,
+            block_delay: 25,
+            ..base_63929152()
+        };
+        // Three seconds floors to -202185. One second gives -202186 and truncation -202184.
+        let twap = twap_wei(raw, -20_177_074_309_164, -20_177_074_915_718, 3);
+        let expected = BigUint::from(chain_wei);
+        if raw > 1_700_140_693 {
+            assert_eq!(expected, twap);
+        } else {
+            assert!(expected > twap);
+        }
+        assert_eq!(base_usdc_to_eth(&pool, raw), expected);
+    }
+
     #[test]
     fn matches_base_partner_quotes_from_execution_fixture() {
         let capture: serde_json::Value = serde_json::from_str(include_str!(concat!(
