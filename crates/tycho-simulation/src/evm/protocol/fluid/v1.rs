@@ -1407,8 +1407,8 @@ struct SwapLegs {
 /// The legs of a swap routed as `DexT1._swapIn` routes it: the fee-inclusive input is split
 /// between the sub-pools, then the fee comes off each leg before its output is computed.
 ///
-/// `swap_in_adjusted` splits the after-fee input instead. Both give the same output to a few wei
-/// but different legs, and the Liquidity checks need the legs the chain settles.
+/// `swap_in_adjusted` splits the after-fee input instead, so the two can split differently or
+/// route through different sub-pools. The Liquidity checks need the legs the chain settles.
 fn dex_swap_legs(
     gross_amount_in: U256,
     fee: U256,
