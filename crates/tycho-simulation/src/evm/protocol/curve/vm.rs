@@ -530,7 +530,10 @@ mod test {
     };
 
     sol! {
-        function get_dy_stable(int128 i, int128 j, uint256 dx) external view returns (uint256);
+        /// StableSwap `get_dy`, whose coin indices are `int128`.
+        interface IStableSwapQuote {
+            function get_dy(int128 i, int128 j, uint256 dx) external view returns (uint256);
+        }
         function coins(uint256 i) external view returns (address);
         function decimals() external view returns (uint8);
     }
@@ -568,17 +571,41 @@ mod test {
 
     /// Decode a pool from the VM and assert our `get_amount_out` matches on-chain `get_dy`
     /// (StableSwap `int128` signature) at the same block.
+    /// The node and block a differential test reads.
+    #[derive(Clone)]
+    struct Fork {
+        /// `None` reads `RPC_URL`.
+        rpc_url: Option<String>,
+        block_number: u64,
+        timestamp: u64,
+    }
+
+    impl Fork {
+        fn ethereum(block_number: u64, timestamp: u64) -> Self {
+            Self { rpc_url: None, block_number, timestamp }
+        }
+
+        fn base(block_number: u64, timestamp: u64) -> Self {
+            let rpc_url = std::env::var("BASE_RPC_URL").expect("BASE_RPC_URL must point at Base");
+            Self { rpc_url: Some(rpc_url), block_number, timestamp }
+        }
+    }
+
     fn assert_stable_matches_onchain(
         pool: &str,
         variant: CurveVariant,
         n_coins: usize,
         swap: (usize, usize, U256),
-        block: (u64, u64),
+        fork: Fork,
     ) {
         let (i, j, dx) = swap;
-        let (block_number, timestamp) = block;
-        let header = BlockHeader { number: block_number, timestamp, ..Default::default() };
-        let mut db = SimulationDB::new(get_client(None).unwrap(), get_runtime().unwrap(), None);
+        let header = BlockHeader {
+            number: fork.block_number,
+            timestamp: fork.timestamp,
+            ..Default::default()
+        };
+        let mut db =
+            SimulationDB::new(get_client(fork.rpc_url).unwrap(), get_runtime().unwrap(), None);
         db.set_block(Some(header));
         let engine = SimulationEngine::new(db, false);
         let pool = AlloyAddress::from_str(pool).unwrap();
@@ -593,7 +620,7 @@ mod test {
             .expect("get_amount_out returned None");
 
         let onchain: U256 = PoolReader::new(&engine, &PendingOverrides::default())
-            .call(&pool, &get_dy_stableCall { i: i as i128, j: j as i128, dx })
+            .call(&pool, &IStableSwapQuote::get_dyCall { i: i as i128, j: j as i128, dx })
             .expect("on-chain get_dy failed");
 
         assert_eq!(ours, onchain, "curve quote diverged from on-chain get_dy");
@@ -793,7 +820,7 @@ mod test {
             CurveVariant::StableSwapV1,
             3,
             (0, 1, U256::from(1_000_000_000_000_000_000u128)),
-            (21_500_000, 1_736_000_000),
+            Fork::ethereum(21_500_000, 1_736_000_000),
         );
     }
 
@@ -806,7 +833,29 @@ mod test {
             CurveVariant::StableSwapNG,
             2,
             (0, 1, U256::from(1_000_000_000_000_000_000u128)),
-            (21_500_000, 1_736_000_000),
+            Fork::ethereum(21_500_000, 1_736_000_000),
+        );
+    }
+
+    #[test]
+    #[ignore = "Requires BASE_RPC_URL pointing at a Base archive node"]
+    fn differential_base_4pool_stableswap_v2() {
+        // Base plain-pool factory pool (plain4basic), USDC(0) -> crvUSD(3) and back.
+        let pool = "0xf6c5f01c7f3148891ad0e19df78743d31e390d1f";
+        let fork = Fork::base(67_275_568, 1_796_645_489);
+        assert_stable_matches_onchain(
+            pool,
+            CurveVariant::StableSwapV2,
+            4,
+            (0, 3, U256::from(10_000_000_000u64)),
+            fork.clone(),
+        );
+        assert_stable_matches_onchain(
+            pool,
+            CurveVariant::StableSwapV2,
+            4,
+            (3, 0, U256::from(10_000_000_000_000_000_000_000u128)),
+            fork,
         );
     }
 }

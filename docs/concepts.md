@@ -121,6 +121,15 @@ The DCI is an extractor extension designed to dynamically identify and index dep
 
 On a successful trace, the DCI identifies all external contracts that were called, which storage slots were accessed for those contracts, and potential retriggers for the entry point. A retrigger is any contract storage slot that is flagged for its potential to influence a trace result. If a retrigger slot is updated, the trace is repeated. For all identified contracts, the code and relevant storage is fetched at the current block. Thereafter, updates for those contracts are extracted from the block messages themselves.
 
+### Paused Components
+
+Tycho operators can pause a component, for example when quotes for it fail or after an incident. Tycho keeps indexing a paused component but tells clients to stop tracking it:
+
+* The next block message lists the component in `paused_components`. When an operator unpauses it, the next block message lists it in `unpaused_components`. Tycho sends each pause and unpause only once.
+* The `/v1/protocol_components` RPC response still returns paused components, and lists their ids in `paused_component_ids`.
+
+[Tycho Client](for-solvers/indexer/tycho-client/README.md#component-filtering) acts on both for you.
+
 ## Simulation
 
 The simulation library allows clients to locally compute the outcome of potential operations without executing them on-chain, enabling efficient price discovery and impact analysis.

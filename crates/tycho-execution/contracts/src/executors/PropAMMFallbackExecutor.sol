@@ -10,6 +10,7 @@ import {PropAMMFallbackRouter} from "../fallback/PropAMMFallbackRouter.sol";
 
 /// @title PropAMMFallbackExecutor
 /// @notice Runs one swap through `PropAMMFallbackRouter`.
+/// @dev Data: tokenIn (20) | tokenOut (20) | pamm (20) | fallback.
 contract PropAMMFallbackExecutor is FallbackExecutor {
     // tokenIn (20) + tokenOut (20) + pAMM (20)
     uint256 private constant _FALLBACK_SWAP_START = 60;

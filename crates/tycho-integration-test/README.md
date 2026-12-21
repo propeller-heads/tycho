@@ -4,15 +4,22 @@ A comprehensive integration test that validates the Tycho system by performing e
 This test runs continuously in the cluster but it can also be run locally for debugging.
 
 1. **Stream Processing**: Connects to Tycho indexer and receives live protocol state updates
-2. **State Validation**: For each tested protocol update (after the first one, and every
-   `--test-every-n-updates`-th), for the components selected from it, and for each swap direction:
-    1. **Get Limits**: Retrieves maximum input/output limits for token pairs
-    2. **Simulate Swap**: Calls `get_amount_out` with the max input, capped at 5 ETH worth of the
-       token (at the token price snapshot) and at 2^96 - 1
-    3. **Encode Transaction**: Builds the actual swap transaction via TychoRouterV3
-    4. **Execute Simulation**: Runs `debug_traceCall` with necessary state overrides
-    5. **Calculate Slippage**: Compares simulated vs actual execution results, and records it as a
-       metric
+2. **State Validation**: For each tested protocol update (every `--test-every-n-updates`-th,
+   never the first), it tests the first `--max-simulations` updated states, the
+   `--always-test-components`, and up to `--max-simulations-stale` random stale components of each
+   ready protocol, in every direction between a component's tokens (for a component with a
+   swap-directions attribute, at most `--max-simulations` of its listed directions, sampled):
+    1. **Get Limits**: `ProtocolSim::get_limits`; a failure is counted and the direction skipped
+    2. **Simulate Swap**: `get_amount_out` at the max input, capped at 5 ETH worth of the token (a
+       token missing from the price snapshot is not capped by value) and at 2^96 - 1, and raised to
+       Hashflow's minimum quote size for Hashflow; a failure is counted, and a zero amount in or out
+       skips the direction
+    3. **Encode Transaction**: Builds the swap transaction for TychoRouterV3
+    4. **Execute Simulation**: Runs `debug_traceCall` with balance and allowance overrides; a revert
+       or failure is counted by error category
+    5. **Calculate Slippage**: Records the slippage of a successful swap against the fee-deducted
+       quote, in percent, and logs an error outside ±0.2%. This swap has no pass or fail; the limit
+       probes of strict packages (below) do
 
 ## Supported Protocols
 
@@ -109,11 +116,34 @@ cargo run --package tycho-integration-test -- \
 
 ## Strict packages
 
-A protocol whose package sets `harness: strict` in its `integration_test.tycho.yaml` also gets
-limit probes: each tested direction is swapped at 0.1%, 1%, 10% of its limit or the limit itself,
-one size per sample in turn, and past the limit as its declared kind claims, and judged with the
-declared limits and execution tolerance, the component's own where a test lists it, else the
-package's. The yamls are embedded at build time. Outcomes are in
-`tycho_integration_check_total` and the "Strict checks" row of the Integration test dashboard
-(`grafana/integration-test.json`). See `CLAUDE.md`, "Strict packages".
+A protocol whose package sets `harness: strict` in its `integration_test.tycho.yaml`
+(`protocols/testing/README.md`, "Strict mode") gets limit probes on top of the swap above; every
+other protocol gets only that swap. The yamls are embedded at build time. For each direction the
+swap above tests, the probe swaps one size relative to the limit, in turn: 0.1%, 1%, 10%, then the
+limit (`ProbeSize::ALL`), and one unit past a hard or under-cap limit, in the same batch
+(`checks::limits`). A soft limit's claim, that twice the limit quotes, is checked in simulation.
 
+| Check | Passes when |
+|---|---|
+| `sim.ladder` | a fraction quotes |
+| `exec.ladder` | a fraction executes for its quote, less the router fee, within the tolerance the component declares, else the package's (exact without either) |
+| `limits.at_limit` | the limit quotes, and executes as the fractions must |
+| `limits.past_limit` | past the limit, the venue behaves as the declared kind claims: one unit past a hard limit the quote errors and, once the limit executed, the swap reverts (fails `past_limit_executed` otherwise); one unit past an under-cap limit the quote and the swap succeed (fails `past_limit_reverted` otherwise); twice a soft limit quotes |
+| `limits.max_output` | the quote at the limit pays no more than `get_limits`' max output |
+
+The limit comes from the component's `limits` when a test lists it, else the package's. The probes
+size from `get_limits` as protocol-testing's `range` does, capped at `int128::MAX`
+(`executable_max_input`); past a capped limit nothing is probed (`execution_cap`).
+
+Each turn records each of its checks exactly once (`limit_probes::Turn`). A check that cannot run
+is `not_run`, with a reason from `limit_probes::NotRun`; a failure has a reason from
+`limit_probes::Fail`; their docs say what each means. Outcomes go to
+`tycho_integration_check_total{protocol, check, outcome, reason, size}` and executed drift to
+`tycho_integration_probe_drift_bps{protocol, size}`, never to the realistic swap's metrics; a
+failure is also logged with `event_type="check_failure"` and the component.
+
+## Dashboards
+
+`grafana/integration-test.json` (the Integration test dashboard, with its "Strict checks" row) and
+`grafana/pamm-simulation-quality.json` (the price level swaps this service checks, and the stream's
+own `price_level_stream_*` series) are imported into Grafana by hand after an edit.

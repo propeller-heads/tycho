@@ -44,25 +44,7 @@ For each `function test...` found, determine:
 `splitSwap`, `splitSwapPermit2`, `splitSwapUsingVault`,
 `exposedSplitSwap`, `exposedSequentialSwap`
 
-**`protocols`** — sorted, deduplicated list. Infer from executor variables and encode helpers used in the test body:
-
-| Variable / helper | Protocol |
-|---|---|
-| `usv2Executor` | `UniswapV2` |
-| `usv3Executor` | `UniswapV3` |
-| `usv4Executor` | `UniswapV4` |
-| `balancerv2Executor` | `BalancerV2` |
-| `balancerv3Executor` | `BalancerV3` |
-| `curveExecutor` | `Curve` |
-| `ekuboExecutor` | `Ekubo` |
-| `rocketpoolExecutor` | `Rocketpool` |
-| `bebopExecutor` | `Bebop` |
-| `hashflowExecutor` | `Hashflow` |
-| `erc4626Executor` | `ERC4626` |
-| `wethExecutor` | `WETH` |
-| `fluidExecutor` | `FluidV1` |
-| `maverickExecutor` | `MaverickV2` |
-| `slipstreamsExecutor` | `Slipstreams` |
+**`protocols`** — sorted, deduplicated list. Infer from the `_<name>Executor` immutables used in the test body: each comes from a `<Name>Deployment` the test contract inherits (`contracts/test/deployments/<Name>.sol`), and its protocol is `<Name>`.
 
 For tests that load calldata from a file (`loadCallDataFromFile("test_...")`), infer protocols from the filename:
 - `test_uniswap_v3_curve` → `[Curve, UniswapV3]`
