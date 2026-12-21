@@ -334,139 +334,6 @@ mod tests {
         assert_eq!(result.unwrap(), expected);
     }
 
-    /// Minimal big-endian two's complement bytes, the encoding the Substreams package uses for
-    /// every Uniswap V3 attribute (`BigInt::to_signed_bytes_be`).
-    fn signed_be(value: i128) -> Bytes {
-        Bytes::from(num_bigint::BigInt::from(value).to_signed_bytes_be())
-    }
-
-    /// A snapshot of a live Lista V3 pool, which runs Uniswap V3's pool code with fees below the
-    /// smallest `FeeAmount`. Attributes are encoded the way the Substreams package emits them.
-    fn lista_v3_snapshot(
-        fee: u8,
-        tick: i32,
-        sqrt_price_x96: &str,
-        liquidity: u128,
-        ticks: &[(i32, i128)],
-    ) -> ComponentWithState {
-        let mut component = usv3_component();
-        component.protocol_system = "lista_v3".to_string();
-        component.protocol_type_name = "lista_v3_pool".to_string();
-        component
-            .static_attributes
-            .insert("fee".to_string(), Bytes::from(vec![fee]));
-        component
-            .static_attributes
-            .insert("tick_spacing".to_string(), Bytes::from(vec![0x01]));
-        let mut attributes: HashMap<String, Bytes> = ticks
-            .iter()
-            .map(|(index, net)| (format!("ticks/{index}/net-liquidity"), signed_be(*net)))
-            .collect();
-        attributes.insert(
-            "liquidity".to_string(),
-            signed_be(i128::try_from(liquidity).expect("liquidity fits i128")),
-        );
-        attributes.insert(
-            "sqrt_price_x96".to_string(),
-            Bytes::from(
-                num_bigint::BigInt::from_str(sqrt_price_x96)
-                    .unwrap()
-                    .to_signed_bytes_be(),
-            ),
-        );
-        attributes.insert("tick".to_string(), signed_be(tick.into()));
-        ComponentWithState {
-            state: ProtocolComponentState {
-                component_id: "State1".to_owned(),
-                attributes,
-                balances: HashMap::new(),
-            },
-            component,
-            component_tvl: None,
-            entrypoints: Vec::new(),
-        }
-    }
-
-    fn token(address: &str, decimals: u32) -> Token {
-        Token::new(&Bytes::from_str(address).unwrap(), "T", decimals, 0, &[], Chain::Ethereum, 100)
-    }
-
-    /// Decodes real Lista V3 pool states with fee 1 and fee 2 (spacing 1) and checks the quotes
-    /// against Lista's own QuoterV2 (`quoteExactInputSingle`) at the same block.
-    ///
-    /// * fee 1: USDC/USDT `0xdcF7612fcA2093a607e797238f47f804eCa25728` on Ethereum, block 26678000,
-    ///   QuoterV2 `0xE043af034c0c920994f8e3eE9aFa1173Fe8403DB`.
-    /// * fee 2: USDT/USDC `0x46eE2C5F2b9De7C6e08Ffe3Bde8Dd88A46D6f568` on BSC, block 140600000,
-    ///   QuoterV2 `0x6B61a2C67c45B40d754e4e7c1c565590685C03E2`. The 100,000 USDT sell crosses the
-    ///   initialized tick -9.
-    ///
-    /// The ticks are every initialized tick within 40 bitmap words of the current tick.
-    #[tokio::test]
-    #[rstest]
-    #[case::fee_1_zero_for_one(1, true, "1000000", "1000653")]
-    #[case::fee_1_zero_for_one_large(1, true, "100000000000", "100040305356")]
-    #[case::fee_1_one_for_zero(1, false, "1000000000", "999341974")]
-    #[case::fee_2_zero_for_one(2, true, "1000000000000000000000", "999306060279840817058")]
-    #[case::fee_2_zero_for_one_crossing_tick(
-        2,
-        true,
-        "100000000000000000000000",
-        "99919887459426080584251"
-    )]
-    #[case::fee_2_one_for_zero(2, false, "1000000000000000000", "1000689334480698778")]
-    async fn test_lista_v3_sub_bps_fee_pools_decode_and_quote(
-        #[case] fee: u8,
-        #[case] zero_for_one: bool,
-        #[case] amount_in: &str,
-        #[case] expected_amount_out: &str,
-    ) {
-        use num_bigint::BigUint;
-        use tycho_common::simulation::protocol_sim::ProtocolSim;
-
-        assert!(fee == 1 || fee == 2, "only fee 1 and fee 2 fixtures exist");
-        let (snapshot, token_0, token_1) = if fee == 1 {
-            (
-                lista_v3_snapshot(
-                    1,
-                    6,
-                    "79254103503113317867405991097",
-                    398862937433597,
-                    &[(-7, 398862937433597), (20, -398862937433597)],
-                ),
-                token("0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", 6),
-                token("0xdac17f958d2ee523a2206206994597c13d831ec7", 6),
-            )
-        } else {
-            (
-                lista_v3_snapshot(
-                    2,
-                    -7,
-                    "79200790028145237236379911684",
-                    923447522073217512608727527,
-                    &[
-                        (-15, 525377800253947370599349519),
-                        (-9, 398069721819270142009378008),
-                        (-4, -398069721819270142009378008),
-                        (0, -525377800253947370599349519),
-                    ],
-                ),
-                token("0x55d398326f99059ff775485246999027b3197955", 18),
-                token("0x8ac76a51cc950d9822d68b83fe1ad97b32cd580d", 18),
-            )
-        };
-        let (token_in, token_out) =
-            if zero_for_one { (&token_0, &token_1) } else { (&token_1, &token_0) };
-
-        let state = try_decode_snapshot_with_defaults::<UniswapV3State>(snapshot)
-            .await
-            .unwrap();
-        let result = state
-            .get_amount_out(BigUint::from_str(amount_in).unwrap(), token_in, token_out)
-            .unwrap();
-
-        assert_eq!(result.amount, BigUint::from_str(expected_amount_out).unwrap());
-    }
-
     #[tokio::test]
     async fn test_usv3_try_from_rejects_tick_off_attribute_spacing() {
         // Fee 200 implies spacing 2, so tick 2 is only invalid if the attribute's spacing 4 wins.
@@ -532,10 +399,161 @@ mod tests {
         ));
     }
 
+    /// Encodes `value` as minimal big-endian two's complement bytes, as the Substreams package
+    /// does for every Uniswap V3 attribute (`BigInt::to_signed_bytes_be`).
+    fn signed_be(value: impl Into<num_bigint::BigInt>) -> Bytes {
+        Bytes::from(value.into().to_signed_bytes_be())
+    }
+
+    fn token(address: &str, decimals: u32, chain: Chain) -> Token {
+        Token::new(&Bytes::from_str(address).unwrap(), "T", decimals, 0, &[], chain, 100)
+    }
+
+    /// A Lista V3 pool (spacing 1) as read on chain at a pinned block: every initialized tick
+    /// within 40 tick-bitmap words of the current tick.
+    struct ListaV3Pool {
+        id: &'static str,
+        chain: Chain,
+        fee: u32,
+        tick: i32,
+        sqrt_price_x96: u128,
+        liquidity: u128,
+        ticks: &'static [(i32, i128)],
+        token0: (&'static str, u32),
+        token1: (&'static str, u32),
+    }
+
+    /// Net liquidity of the only position of `ETH_FEE_1_POOL` at block 26678000.
+    const ETH_FEE_1_NET: i128 = 398862937433597;
+
+    /// Lista V3 USDC/USDT fee 1 on Ethereum at block 26678000.
+    const ETH_FEE_1_POOL: ListaV3Pool = ListaV3Pool {
+        id: "0xdcf7612fca2093a607e797238f47f804eca25728",
+        chain: Chain::Ethereum,
+        fee: 1,
+        tick: 6,
+        sqrt_price_x96: 79254103503113317867405991097,
+        liquidity: ETH_FEE_1_NET.unsigned_abs(),
+        ticks: &[(-7, ETH_FEE_1_NET), (20, -ETH_FEE_1_NET)],
+        token0: ("0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", 6), // USDC
+        token1: ("0xdac17f958d2ee523a2206206994597c13d831ec7", 6), // USDT
+    };
+
+    /// Lista V3 USDT/USDC fee 2 on BSC at block 140600000.
+    const BSC_FEE_2_POOL: ListaV3Pool = ListaV3Pool {
+        id: "0x46ee2c5f2b9de7c6e08ffe3bde8dd88a46d6f568",
+        chain: Chain::Bsc,
+        fee: 2,
+        tick: -7,
+        sqrt_price_x96: 79200790028145237236379911684,
+        liquidity: 923447522073217512608727527,
+        ticks: &[
+            (-15, 525377800253947370599349519),
+            (-9, 398069721819270142009378008),
+            (-4, -398069721819270142009378008),
+            (0, -525377800253947370599349519),
+        ],
+        token0: ("0x55d398326f99059ff775485246999027b3197955", 18), // USDT
+        token1: ("0x8ac76a51cc950d9822d68b83fe1ad97b32cd580d", 18), // USDC
+    };
+
+    impl ListaV3Pool {
+        fn token0(&self) -> Token {
+            token(self.token0.0, self.token0.1, self.chain)
+        }
+
+        fn token1(&self) -> Token {
+            token(self.token1.0, self.token1.1, self.chain)
+        }
+
+        fn snapshot(&self) -> ComponentWithState {
+            self.snapshot_with_ticks(self.ticks)
+        }
+
+        /// Builds the pool's `lista_v3` snapshot with the given ticks, encoding each attribute as
+        /// the Substreams package emits it.
+        fn snapshot_with_ticks(&self, ticks: &[(i32, i128)]) -> ComponentWithState {
+            let mut component = usv3_component();
+            component.id = self.id.to_string();
+            component.chain = self.chain;
+            component.protocol_system = "lista_v3".to_string();
+            component.protocol_type_name = "lista_v3_pool".to_string();
+            component.tokens = vec![Bytes::from(self.token0.0), Bytes::from(self.token1.0)];
+            component.static_attributes = HashMap::from([
+                ("fee".to_string(), signed_be(self.fee)),
+                ("tick_spacing".to_string(), signed_be(1)),
+            ]);
+            let mut attributes: HashMap<String, Bytes> = ticks
+                .iter()
+                .map(|(index, net)| (format!("ticks/{index}/net-liquidity"), signed_be(*net)))
+                .collect();
+            attributes.insert("liquidity".to_string(), signed_be(self.liquidity));
+            attributes.insert("sqrt_price_x96".to_string(), signed_be(self.sqrt_price_x96));
+            attributes.insert("tick".to_string(), signed_be(self.tick));
+            ComponentWithState {
+                state: ProtocolComponentState {
+                    component_id: self.id.to_string(),
+                    attributes,
+                    balances: HashMap::new(),
+                },
+                component,
+                component_tvl: None,
+                entrypoints: Vec::new(),
+            }
+        }
+    }
+
+    /// Decodes real Lista V3 pool states with fee 1 and fee 2 (spacing 1) and checks the quotes
+    /// against Lista's own QuoterV2 (`quoteExactInputSingle`) at the same block: Ethereum
+    /// QuoterV2 `0xE043af034c0c920994f8e3eE9aFa1173Fe8403DB` at 26678000 and BSC QuoterV2
+    /// `0x6B61a2C67c45B40d754e4e7c1c565590685C03E2` at 140600000. The 100,000 USDT sell on BSC
+    /// crosses the initialized tick -9.
+    #[tokio::test]
+    #[rstest]
+    #[case::fee_1_zero_for_one(ETH_FEE_1_POOL, true, "1000000", "1000653")]
+    #[case::fee_1_zero_for_one_large(ETH_FEE_1_POOL, true, "100000000000", "100040305356")]
+    #[case::fee_1_one_for_zero(ETH_FEE_1_POOL, false, "1000000000", "999341974")]
+    #[case::fee_2_zero_for_one(
+        BSC_FEE_2_POOL,
+        true,
+        "1000000000000000000000",
+        "999306060279840817058"
+    )]
+    #[case::fee_2_zero_for_one_crossing_tick(
+        BSC_FEE_2_POOL,
+        true,
+        "100000000000000000000000",
+        "99919887459426080584251"
+    )]
+    #[case::fee_2_one_for_zero(BSC_FEE_2_POOL, false, "1000000000000000000", "1000689334480698778")]
+    async fn test_lista_v3_sub_bps_fee_pools_decode_and_quote(
+        #[case] pool: ListaV3Pool,
+        #[case] zero_for_one: bool,
+        #[case] amount_in: &str,
+        #[case] expected_amount_out: &str,
+    ) {
+        use num_bigint::BigUint;
+        use tycho_common::simulation::protocol_sim::ProtocolSim;
+
+        let (token_0, token_1) = (pool.token0(), pool.token1());
+        let (token_in, token_out) =
+            if zero_for_one { (&token_0, &token_1) } else { (&token_1, &token_0) };
+
+        let state = try_decode_snapshot_with_defaults::<UniswapV3State>(pool.snapshot())
+            .await
+            .unwrap();
+        let result = state
+            .get_amount_out(BigUint::from_str(amount_in).unwrap(), token_in, token_out)
+            .unwrap();
+
+        assert_eq!(result.amount, BigUint::from_str(expected_amount_out).unwrap());
+    }
+
     mod lista_v3_stream {
-        //! The update shapes a `lista_v3` component reaches consumers through, driven through the
-        //! real `TychoStreamDecoder` (DESIGN agreements: snapshot, attribute delta, tick deletion,
-        //! `protocol_fees/*`-only delta, balance-only delta, snapshot without ticks).
+        //! A `lista_v3` component through the real `TychoStreamDecoder`, in every update shape
+        //! the `ethereum-uniswap-v3-logs-only` package sends: snapshot, swap delta, tick deletion
+        //! and creation, `protocol_fees`-only delta, balance-only delta, and a snapshot without
+        //! ticks.
         use std::collections::HashSet;
 
         use num_bigint::BigUint;
@@ -552,46 +570,17 @@ mod tests {
         };
 
         use super::*;
-        use crate::evm::{
-            decoder::{StreamDecodeError, TychoStreamDecoder},
-            protocol::utils::uniswap::tick_math::get_tick_at_sqrt_ratio,
+        use crate::{
+            evm::decoder::{StreamDecodeError, TychoStreamDecoder},
+            protocol::models::Update,
         };
 
-        /// Lista V3 USDC/USDT fee 1 pool on Ethereum, state at block 26678000.
-        const POOL: &str = "0xdcf7612fca2093a607e797238f47f804eca25728";
-        const USDC: &str = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48";
-        const USDT: &str = "0xdac17f958d2ee523a2206206994597c13d831ec7";
-        const LIQUIDITY: u128 = 398862937433597;
-        /// `LIQUIDITY` as the net liquidity of the position's lower tick.
-        const NET: i128 = 398862937433597;
-        const SQRT_PRICE: &str = "79254103503113317867405991097";
+        const POOL: ListaV3Pool = ETH_FEE_1_POOL;
         /// `sqrtPriceX96After` of Lista QuoterV2 for 100,000 USDC -> USDT at block 26678000.
-        const SQRT_PRICE_AFTER_SWAP: &str = "79234231991305968909947846424";
-
-        fn usdc() -> Token {
-            token(USDC, 6)
-        }
-
-        fn usdt() -> Token {
-            token(USDT, 6)
-        }
-
-        fn header(number: u64) -> BlockHeader {
-            BlockHeader {
-                number,
-                hash: Bytes::from(number.to_be_bytes().to_vec()).lpad(32, 0),
-                parent_hash: Bytes::from((number - 1).to_be_bytes().to_vec()).lpad(32, 0),
-                ..Default::default()
-            }
-        }
-
-        fn snapshot_with_ticks(ticks: &[(i32, i128)]) -> ComponentWithState {
-            let mut snapshot = lista_v3_snapshot(1, 6, SQRT_PRICE, LIQUIDITY, ticks);
-            snapshot.component.id = POOL.to_string();
-            snapshot.component.tokens = vec![Bytes::from(USDC), Bytes::from(USDT)];
-            snapshot.state.component_id = POOL.to_string();
-            snapshot
-        }
+        const SQRT_PRICE_AFTER_SWAP: u128 = 79234231991305968909947846424;
+        /// The tick of `SQRT_PRICE_AFTER_SWAP`: floor(log_1.0001((sqrtP / 2^96)^2)).
+        const TICK_AFTER_SWAP: i32 = 1;
+        const NET: i128 = ETH_FEE_1_NET;
 
         fn message(
             number: u64,
@@ -602,10 +591,10 @@ mod tests {
                 state_msgs: HashMap::from([(
                     "lista_v3".to_string(),
                     StateSyncMessage {
-                        header: header(number),
+                        header: BlockHeader { number, ..Default::default() },
                         snapshots: Snapshot {
                             states: snapshot
-                                .map(|s| HashMap::from([(POOL.to_string(), s)]))
+                                .map(|s| HashMap::from([(POOL.id.to_string(), s)]))
                                 .unwrap_or_default(),
                             vm_storage: HashMap::new(),
                         },
@@ -617,101 +606,100 @@ mod tests {
             }
         }
 
-        fn state_delta(
-            number: u64,
-            updated: Vec<(String, Bytes)>,
-            deleted: Vec<String>,
-        ) -> BlockAggregatedChanges {
+        fn changes(number: u64) -> BlockAggregatedChanges {
             BlockAggregatedChanges {
                 extractor: "lista_v3".to_string(),
                 chain: Chain::Ethereum,
                 block: Block { number, chain: Chain::Ethereum, ..Default::default() },
-                state_deltas: HashMap::from([(
-                    POOL.to_string(),
-                    ProtocolComponentStateDelta::new(
-                        POOL,
-                        updated.into_iter().collect(),
-                        deleted
-                            .into_iter()
-                            .collect::<HashSet<_>>(),
-                    ),
-                )]),
                 ..Default::default()
             }
         }
 
-        async fn decoder(skip_failures: bool) -> TychoStreamDecoder<BlockHeader> {
+        fn state_delta(
+            number: u64,
+            updated: Vec<(&str, Bytes)>,
+            deleted: Vec<&str>,
+        ) -> BlockAggregatedChanges {
+            BlockAggregatedChanges {
+                state_deltas: HashMap::from([(
+                    POOL.id.to_string(),
+                    ProtocolComponentStateDelta::new(
+                        POOL.id,
+                        updated
+                            .into_iter()
+                            .map(|(name, value)| (name.to_string(), value))
+                            .collect(),
+                        deleted
+                            .into_iter()
+                            .map(str::to_string)
+                            .collect::<HashSet<_>>(),
+                    ),
+                )]),
+                ..changes(number)
+            }
+        }
+
+        async fn stream_decoder(skip_failures: bool) -> TychoStreamDecoder<BlockHeader> {
             let mut decoder = TychoStreamDecoder::new(Chain::Ethereum);
             decoder.register_decoder::<UniswapV3State>("lista_v3");
             decoder.skip_state_decode_failures(skip_failures);
             decoder
                 .set_tokens(HashMap::from([
-                    (Bytes::from(USDC), usdc()),
-                    (Bytes::from(USDT), usdt()),
+                    (Bytes::from(POOL.token0.0), POOL.token0()),
+                    (Bytes::from(POOL.token1.0), POOL.token1()),
                 ]))
                 .await;
             decoder
         }
 
-        fn quote(state: &dyn ProtocolSim) -> BigUint {
-            state
-                .get_amount_out(BigUint::from(1_000_000u64), &usdc(), &usdt())
-                .expect("1 USDC quotes")
-                .amount
+        /// The pool's decoded state in `update`; the pool must be in it.
+        fn pool_state(update: &Update) -> &UniswapV3State {
+            update
+                .states
+                .get(POOL.id)
+                .expect("the update carries the pool")
+                .as_any()
+                .downcast_ref::<UniswapV3State>()
+                .expect("a lista_v3 component decodes into a UniswapV3State")
         }
 
-        fn expected_quote(sqrt_price: &str, ticks: &[(i32, i128)]) -> BigUint {
-            let sqrt_price = U256::from_str(sqrt_price).unwrap();
-            let state = UniswapV3State::new(
-                LIQUIDITY,
-                sqrt_price,
+        fn expected_state(sqrt_price: u128, tick: i32, ticks: &[(i32, i128)]) -> UniswapV3State {
+            UniswapV3State::new(
+                POOL.liquidity,
+                U256::from(sqrt_price),
                 FeeTier::new(1, 1).unwrap(),
-                get_tick_at_sqrt_ratio(sqrt_price).unwrap(),
+                tick,
                 ticks
                     .iter()
                     .map(|(index, net)| TickInfo::new(*index, *net).unwrap())
                     .collect(),
             )
-            .unwrap();
-            quote(&state)
-        }
-
-        fn net_liquidity(net: i128) -> Bytes {
-            signed_be(net)
+            .unwrap()
         }
 
         #[tokio::test]
         async fn test_lista_v3_update_shapes_through_stream_decoder() {
-            let decoder = decoder(false).await;
-            let ticks = [(-7, NET), (20, -(NET))];
+            let decoder = stream_decoder(false).await;
 
-            // Snapshot: decodes into a state that quotes as Lista's QuoterV2 (1 USDC -> 1.000653
-            // USDT at block 26678000).
+            // Snapshot: the decoded state is the pool's, and quotes as Lista's QuoterV2 (1 USDC
+            // -> 1.000653 USDT at block 26678000).
             let update = decoder
-                .decode(&message(100, Some(snapshot_with_ticks(&ticks)), None))
+                .decode(&message(100, Some(POOL.snapshot()), None))
                 .await
                 .expect("snapshot decodes");
-            let state = update
-                .states
-                .get(POOL)
-                .expect("the pool reaches consumers");
-            assert_eq!(quote(state.as_ref()), BigUint::from(1_000_653u64));
+            let state = pool_state(&update);
+            assert_eq!(state, &expected_state(POOL.sqrt_price_x96, POOL.tick, POOL.ticks));
+            let quote = state
+                .get_amount_out(BigUint::from(1_000_000u64), &POOL.token0(), &POOL.token1())
+                .expect("1 USDC quotes");
+            assert_eq!(quote.amount, BigUint::from(1_000_653u64));
 
-            // Swap: `sqrt_price_x96` and `tick` change (liquidity unchanged in range).
-            let sqrt_price = U256::from_str(SQRT_PRICE_AFTER_SWAP).unwrap();
-            let tick = get_tick_at_sqrt_ratio(sqrt_price).unwrap();
+            // Swap: `sqrt_price_x96` and `tick` change; liquidity stays in range.
             let swap = state_delta(
                 101,
                 vec![
-                    (
-                        "sqrt_price_x96".to_string(),
-                        Bytes::from(
-                            num_bigint::BigInt::from_str(SQRT_PRICE_AFTER_SWAP)
-                                .unwrap()
-                                .to_signed_bytes_be(),
-                        ),
-                    ),
-                    ("tick".to_string(), signed_be(tick.into())),
+                    ("sqrt_price_x96", signed_be(SQRT_PRICE_AFTER_SWAP)),
+                    ("tick", signed_be(TICK_AFTER_SWAP)),
                 ],
                 vec![],
             );
@@ -719,42 +707,34 @@ mod tests {
                 .decode(&message(101, None, Some(swap)))
                 .await
                 .expect("swap delta decodes");
-            let state = update
-                .states
-                .get(POOL)
-                .expect("an attribute delta updates the pool");
-            let after_swap = expected_quote(SQRT_PRICE_AFTER_SWAP, &ticks);
-            assert_eq!(quote(state.as_ref()), after_swap);
+            let after_swap = expected_state(SQRT_PRICE_AFTER_SWAP, TICK_AFTER_SWAP, POOL.ticks);
+            assert_eq!(pool_state(&update), &after_swap);
 
             // Burn of the [-7, 20] position and Mint of [-30, 50] with the same liquidity: the
             // package deletes the ticks whose net returns to 0 and creates the new ones.
             let rerange = state_delta(
                 102,
                 vec![
-                    ("ticks/-30/net-liquidity".to_string(), net_liquidity(NET)),
-                    ("ticks/50/net-liquidity".to_string(), net_liquidity(-(NET))),
+                    ("ticks/-30/net-liquidity", signed_be(NET)),
+                    ("ticks/50/net-liquidity", signed_be(-NET)),
                 ],
-                vec!["ticks/-7/net-liquidity".to_string(), "ticks/20/net-liquidity".to_string()],
+                vec!["ticks/-7/net-liquidity", "ticks/20/net-liquidity"],
             );
             let update = decoder
                 .decode(&message(102, None, Some(rerange)))
                 .await
-                .expect("tick deletion decodes");
-            let state = update
-                .states
-                .get(POOL)
-                .expect("a tick delta updates the pool");
-            let wider = [(-30, NET), (50, -(NET))];
-            let after_rerange = expected_quote(SQRT_PRICE_AFTER_SWAP, &wider);
-            assert_eq!(quote(state.as_ref()), after_rerange);
+                .expect("tick deletion and creation decode");
+            let after_rerange =
+                expected_state(SQRT_PRICE_AFTER_SWAP, TICK_AFTER_SWAP, &[(-30, NET), (50, -NET)]);
+            assert_eq!(pool_state(&update), &after_rerange);
 
             // SetFeeProtocol: only `protocol_fees/*` change, which no reader uses. The delta must
-            // not fail the stream and must leave the quote unchanged.
+            // not fail the stream and must leave the state unchanged.
             let set_fee_protocol = state_delta(
                 103,
                 vec![
-                    ("protocol_fees/token0".to_string(), Bytes::from(vec![0x05])),
-                    ("protocol_fees/token1".to_string(), Bytes::from(vec![0x05])),
+                    ("protocol_fees/token0", signed_be(5)),
+                    ("protocol_fees/token1", signed_be(5)),
                 ],
                 vec![],
             );
@@ -762,37 +742,31 @@ mod tests {
                 .decode(&message(103, None, Some(set_fee_protocol)))
                 .await
                 .expect("a protocol_fees-only delta decodes");
-            if let Some(state) = update.states.get(POOL) {
-                assert_eq!(quote(state.as_ref()), after_rerange);
-            }
+            assert_eq!(pool_state(&update), &after_rerange);
 
             // Collect / Flash / CollectProtocol: balances only. Balances feed TVL, not pricing.
-            let mut balances_only = BlockAggregatedChanges {
-                extractor: "lista_v3".to_string(),
-                chain: Chain::Ethereum,
-                block: Block { number: 104, chain: Chain::Ethereum, ..Default::default() },
-                ..Default::default()
-            };
-            balances_only.component_balances = HashMap::from([(
-                POOL.to_string(),
-                HashMap::from([(
-                    Bytes::from(USDC),
-                    ComponentBalance::new(
-                        Bytes::from(USDC),
-                        Bytes::from(5_000_000u64.to_be_bytes().to_vec()),
-                        5_000_000.0,
-                        Bytes::zero(32),
-                        POOL,
-                    ),
+            let token0 = Bytes::from(POOL.token0.0);
+            let balances_only = BlockAggregatedChanges {
+                component_balances: HashMap::from([(
+                    POOL.id.to_string(),
+                    HashMap::from([(
+                        token0.clone(),
+                        ComponentBalance::new(
+                            token0,
+                            signed_be(5_000_000u64),
+                            5_000_000.0,
+                            Bytes::zero(32),
+                            POOL.id,
+                        ),
+                    )]),
                 )]),
-            )]);
+                ..changes(104)
+            };
             let update = decoder
                 .decode(&message(104, None, Some(balances_only)))
                 .await
                 .expect("a balance-only delta decodes");
-            if let Some(state) = update.states.get(POOL) {
-                assert_eq!(quote(state.as_ref()), after_rerange);
-            }
+            assert_eq!(pool_state(&update), &after_rerange);
         }
 
         /// A pool initialized but never minted (or with every position burned) arrives without
@@ -803,10 +777,10 @@ mod tests {
         #[case::fatal(false)]
         #[case::skipped(true)]
         async fn test_lista_v3_snapshot_without_ticks(#[case] skip_failures: bool) {
-            let decoder = decoder(skip_failures).await;
+            let decoder = stream_decoder(skip_failures).await;
 
             let result = decoder
-                .decode(&message(100, Some(snapshot_with_ticks(&[])), None))
+                .decode(&message(100, Some(POOL.snapshot_with_ticks(&[])), None))
                 .await;
 
             match result {
@@ -816,7 +790,7 @@ mod tests {
                 }
                 Ok(update) => {
                     assert!(skip_failures, "a pool without ticks must not decode");
-                    assert!(!update.states.contains_key(POOL));
+                    assert!(!update.states.contains_key(POOL.id));
                 }
             }
         }
