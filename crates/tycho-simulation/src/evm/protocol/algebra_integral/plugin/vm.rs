@@ -289,7 +289,7 @@ pub(crate) mod test_support {
     use tycho_client::feed::BlockHeader;
     use tycho_common::models::Chain;
 
-    use super::beforeSwapCall;
+    use super::{beforeSwapCall, GLOBAL_STATE_SLOT};
     use crate::evm::{
         engine_db::SHARED_TYCHO_DB,
         tycho_models::{AccountUpdate, ChangeType},
@@ -391,6 +391,60 @@ pub(crate) mod test_support {
                 Some(BlockHeader { number: 100, timestamp: 1_000, ..Default::default() }),
             )
             .expect("the account should load");
+    }
+
+    /// Bytecode of a plugin that reads its caller's `globalState` word and answers with the low
+    /// 16 bits of the tick as the override fee and the 16 bits above the price and tick as the
+    /// plugin fee, so the fees show which word the pool returned.
+    pub fn global_state_plugin_code() -> Vec<u8> {
+        // PUSH1 0x20, PUSH1 0x20, PUSH1 0, PUSH1 0, CALLER, GAS, STATICCALL, POP: the pool's
+        // answer at memory 32.
+        let mut code = vec![0x60, 0x20, 0x60, 0x20, 0x60, 0x00, 0x60, 0x00, 0x33, 0x5A, 0xFA, 0x50];
+        // (word >> 184) & 0xFFFF at memory 64: PUSH1 0x20, MLOAD, PUSH1 0xB8, SHR, PUSH2 0xFFFF,
+        // AND, PUSH1 0x40, MSTORE.
+        code.extend_from_slice(&[
+            0x60, 0x20, 0x51, 0x60, 0xB8, 0x1C, 0x61, 0xFF, 0xFF, 0x16, 0x60, 0x40, 0x52,
+        ]);
+        // (word >> 160) & 0xFFFF at memory 32, the same way.
+        code.extend_from_slice(&[
+            0x60, 0x20, 0x51, 0x60, 0xA0, 0x1C, 0x61, 0xFF, 0xFF, 0x16, 0x60, 0x20, 0x52,
+        ]);
+        code.extend_from_slice(&selector_word());
+        code.extend_from_slice(&RETURN_THREE_WORDS);
+        code
+    }
+
+    /// `PUSH1 2, SLOAD, PUSH1 0, MSTORE, PUSH1 0x20, PUSH1 0, RETURN`: a pool that answers every
+    /// call with its `globalState` slot.
+    const GLOBAL_STATE_POOL_CODE: [u8; 11] =
+        [0x60, 0x02, 0x54, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xF3];
+
+    /// Loads a pool that answers every call with its `globalState` slot, set to `global_state`,
+    /// and a plugin running [`global_state_plugin_code`] into the shared simulation DB.
+    pub fn load_global_state_pool_and_plugin(pool: Address, plugin: Address, global_state: U256) {
+        SHARED_TYCHO_DB
+            .update(
+                vec![
+                    AccountUpdate::new(
+                        pool,
+                        Chain::Ethereum,
+                        HashMap::from([(U256::from(GLOBAL_STATE_SLOT), global_state)]),
+                        Some(U256::ZERO),
+                        Some(GLOBAL_STATE_POOL_CODE.to_vec()),
+                        ChangeType::Creation,
+                    ),
+                    AccountUpdate::new(
+                        plugin,
+                        Chain::Ethereum,
+                        HashMap::new(),
+                        Some(U256::ZERO),
+                        Some(global_state_plugin_code()),
+                        ChangeType::Creation,
+                    ),
+                ],
+                Some(BlockHeader { number: 100, timestamp: 1_000, ..Default::default() }),
+            )
+            .expect("the accounts should load");
     }
 
     /// Loads a pool with a `globalState` slot and a plugin running `plugin_code`, with
@@ -626,6 +680,39 @@ mod tests {
 
         assert!(!handler.apply_block(&BlockContext::new(102, 1_012)));
         assert!(handler.apply_block(&BlockContext::new(103, 1_024)));
+    }
+
+    /// The plugin reads the pool's `globalState` through a call, so its fees show the word the
+    /// pool returned: the swap's tick (500) in place of the stored one (9), and the bits above
+    /// price and tick from the stored slot or, when given, from the caller's override.
+    #[rstest]
+    #[case::stored_slot(0xB3, None, 7)]
+    #[case::existing_override(0xB5, Some(17u64), 17)]
+    fn hook_reads_the_pools_global_state_with_the_swaps_tick(
+        #[case] pool_byte: u8,
+        #[case] overridden_upper_bits: Option<u64>,
+        #[case] expected_plugin_fee: u32,
+    ) {
+        let (pool, plugin) = (Address::repeat_byte(pool_byte), Address::repeat_byte(pool_byte + 1));
+        let stored_price_and_tick = (U256::from(9u64) << 160) | (U256::ONE << 96);
+        let stored = (U256::from(7u64) << PRICE_AND_TICK_BITS) | stored_price_and_tick;
+        load_global_state_pool_and_plugin(pool, plugin, stored);
+        let mut overrides = StorageOverrides::new();
+        if let Some(upper_bits) = overridden_upper_bits {
+            let word = (U256::from(upper_bits) << PRICE_AND_TICK_BITS) | stored_price_and_tick;
+            overrides
+                .entry(pool)
+                .or_default()
+                .insert(U256::from(GLOBAL_STATE_SLOT), word);
+        }
+        let swap = PluginSwap { tick: 500, ..swap(true) };
+
+        let quote = plugin_at(pool, plugin, BEFORE_SWAP_FLAG)
+            .quote(&swap, &overrides)
+            .expect("the hook should answer");
+
+        assert_eq!(quote.fees.override_fee, Some(500));
+        assert_eq!(quote.fees.plugin_fee, expected_plugin_fee);
     }
 
     #[test]
