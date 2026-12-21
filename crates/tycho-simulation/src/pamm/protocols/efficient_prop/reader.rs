@@ -4606,27 +4606,25 @@ fn probe(decimals: u32) -> U256 {
 /// The first asks of a credit listing's side that may route, in increasing size, none of them a
 /// size its most-fillable read already covers.
 ///
-/// A side reporting nothing fillable is asked across the scale of its token: [`REACH_PROBES`]
-/// sizes a factor of four apart, the largest about 950,000 whole tokens (its probe over 2^20) and
-/// the smallest about 0.0002. A side reporting some is asked above it: the most fillable plus a
-/// 64th of it, then that step doubled, [`REACH_PROBES`] times in all, up to 1,025 times it.
+/// Every side is asked across the scale of its token: [`REACH_PROBES`] sizes a factor of four
+/// apart, the largest about 950,000 whole tokens (its probe over 2^20) and the smallest about
+/// 0.0002. A side reporting some custody fillable is also asked finely above it: the most fillable
+/// plus a 64th of it (at least 1 unit), then that step doubled, [`REACH_PROBES`] times in all, up
+/// to 1,025 times it, merged with the token-scale probes so residual custody dust never caps route
+/// discovery below token scale.
 fn reach_probes(side: &OpenSide) -> Vec<U256> {
-    let mut probes: Vec<_> = if side.fillable.is_zero() {
-        (0..REACH_PROBES)
-            .map(|step| side.probe >> (20 + 2 * step))
-            .collect()
-    } else {
+    let mut probes: Vec<_> = (0..REACH_PROBES)
+        .map(|step| side.probe >> (20 + 2 * step))
+        .collect();
+    if !side.fillable.is_zero() {
         let step_unit = (side.fillable >> 6usize).max(U256::from(1u8));
-        (0..REACH_PROBES)
-            .rev()
-            .map(|step| {
-                side.fillable
-                    .saturating_add(step_unit.saturating_mul(U256::from(1u64 << step)))
-            })
-            .collect()
-    };
-    probes.reverse();
+        probes.extend((0..REACH_PROBES).map(|step| {
+            side.fillable
+                .saturating_add(step_unit.saturating_mul(U256::from(1u64 << step)))
+        }));
+    }
     probes.retain(|size| *size > side.fillable);
+    probes.sort_unstable();
     probes.dedup();
     probes
 }

@@ -836,6 +836,161 @@ impl EfficientPropState {
         let empty = || Ladder::from_samples(&[], None);
         Self { bid: empty(), ask: empty(), ..self.clone() }
     }
+
+    /// Finds the largest integer `amount_in` in `[lo, hi]` whose quote clears
+    /// `amount_out * limit_den >= amount_in * limit_num`, using monotone snap-down and tooth-peak
+    /// bisection so integer-floor sawtooth troughs neither cause false misses nor stop early on an
+    /// interior tooth edge.
+    fn find_largest_clearing_in_span(
+        &self,
+        lo: &BigUint,
+        hi: BigUint,
+        tokens: (&Token, &Token),
+        limit: (&BigUint, &BigUint),
+    ) -> Result<Option<PoolSwap>, SimulationError> {
+        let (token_in, token_out) = tokens;
+        let (limit_num, limit_den) = limit;
+        let clears = |amount_in: &BigUint, amount_out: &BigUint| {
+            amount_out * limit_den >= amount_in * limit_num
+        };
+        let snap = |amount_out: &BigUint| (amount_out * limit_den) / limit_num;
+        let one = BigUint::from(1u32);
+
+        let hi_quote = self.get_amount_out(hi.clone(), token_in, token_out)?;
+        if clears(&hi, &hi_quote.amount) {
+            return Ok(Some(PoolSwap::new(hi, hi_quote.amount, hi_quote.new_state, None)));
+        }
+        if lo == &hi {
+            return Ok(None);
+        }
+
+        // Monotone snap-down: for any non-clearing `x` with output `y`, no `z` in
+        // `(floor(y * D / N), x]` can clear because `y(z) <= y` implies `y(z) * D < z * N`. If the
+        // snapped input clears, it is the proven maximum in `[lo, hi]`; two steps cover both
+        // sawtooth chords (1 step) and flat-span endpoint jumps (2 steps).
+        let mut upper = hi;
+        let mut upper_quote = hi_quote;
+        for _ in 0..2 {
+            let snapped = snap(&upper_quote.amount);
+            if &snapped < lo {
+                return Ok(None);
+            }
+            if snapped >= upper {
+                break;
+            }
+            let snapped_quote = self.get_amount_out(snapped.clone(), token_in, token_out)?;
+            if clears(&snapped, &snapped_quote.amount) {
+                return Ok(Some(PoolSwap::new(
+                    snapped,
+                    snapped_quote.amount,
+                    snapped_quote.new_state,
+                    None,
+                )));
+            }
+            upper = snapped;
+            upper_quote = snapped_quote;
+        }
+        if &upper == lo || &snap(&upper_quote.amount) < lo {
+            return Ok(None);
+        }
+
+        let lo_quote = self.get_amount_out(lo.clone(), token_in, token_out)?;
+        let lo_out = lo_quote.amount.clone();
+        let mut best =
+            if clears(lo, &lo_quote.amount) { Some((lo.clone(), lo_quote)) } else { None };
+        if best.is_none() && lo_out == upper_quote.amount {
+            return Ok(None);
+        }
+
+        // Tooth-peak bisection decouples `best` from `[search_lo, search_hi]`: when `mid` falls in
+        // a floor trough whose tooth peak `snap(y(mid))` clears, we record that peak and advance
+        // `search_lo` so higher clearing teeth are not discarded.
+        let mut search_lo = lo.clone();
+        let mut search_hi = upper.clone();
+        while &search_hi - &search_lo > one {
+            let mid = (&search_lo + &search_hi) / 2u32;
+            let mid_quote = self.get_amount_out(mid.clone(), token_in, token_out)?;
+            if clears(&mid, &mid_quote.amount) {
+                record_best(&mut best, mid.clone(), mid_quote);
+                search_lo = mid;
+                continue;
+            }
+            let snapped = snap(&mid_quote.amount);
+            if &snapped < lo {
+                if mid_quote.amount == lo_out && (&lo_out + &one) * limit_den >= &mid * limit_num {
+                    search_lo = mid;
+                } else {
+                    search_hi = mid;
+                }
+                continue;
+            }
+            if snapped >= mid {
+                search_hi = mid;
+                continue;
+            }
+            let snapped_quote = self.get_amount_out(snapped.clone(), token_in, token_out)?;
+            if clears(&snapped, &snapped_quote.amount) {
+                record_best(&mut best, snapped, snapped_quote);
+                search_lo = mid;
+            } else {
+                search_hi = snapped.max(search_lo.clone());
+            }
+        }
+
+        self.probe_higher_teeth(&mut best, (lo, &upper), lo_out, tokens, limit)?;
+        Ok(best.map(|(amount_in, quote)| {
+            PoolSwap::new(amount_in, quote.amount, quote.new_state, None)
+        }))
+    }
+
+    /// Probes the next few tooth peaks above `best` (or `lo_out`) within `[lo, upper]` to recover
+    /// any sub-2-wei floor/ceil resonance right at the continuous crossing.
+    fn probe_higher_teeth(
+        &self,
+        best: &mut Option<(BigUint, GetAmountOutResult)>,
+        bounds: (&BigUint, &BigUint),
+        lo_out: BigUint,
+        tokens: (&Token, &Token),
+        limit: (&BigUint, &BigUint),
+    ) -> Result<(), SimulationError> {
+        let (lo, upper) = bounds;
+        let (token_in, token_out) = tokens;
+        let (limit_num, limit_den) = limit;
+        let base_out = best
+            .as_ref()
+            .map_or(lo_out, |(_, quote)| quote.amount.clone());
+        let mut last_tested = best
+            .as_ref()
+            .map_or(BigUint::ZERO, |(amount_in, _)| amount_in.clone());
+        for step in 1u32..=16 {
+            let cand = ((&base_out + BigUint::from(step)) * limit_den) / limit_num;
+            if &cand > upper {
+                break;
+            }
+            if &cand < lo || cand <= last_tested {
+                continue;
+            }
+            last_tested = cand.clone();
+            let cand_quote = self.get_amount_out(cand.clone(), token_in, token_out)?;
+            if &cand_quote.amount * limit_den >= &cand * limit_num {
+                record_best(best, cand, cand_quote);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn record_best(
+    best: &mut Option<(BigUint, GetAmountOutResult)>,
+    cand: BigUint,
+    quote: GetAmountOutResult,
+) {
+    if best
+        .as_ref()
+        .is_none_or(|(prev, _)| prev < &cand)
+    {
+        *best = Some((cand, quote));
+    }
 }
 
 impl PairState for EfficientPropState {
@@ -989,9 +1144,9 @@ impl ProtocolSim for EfficientPropState {
             &token_out.address,
         )?;
         self.ensure_quotable(direction, Instant::now())?;
-        let (limit, min_amount_in, max_amount_in) = match params.swap_constraint() {
-            SwapConstraint::TradeLimitPrice { limit, min_amount_in, max_amount_in, .. } => {
-                (limit, min_amount_in, max_amount_in)
+        let (limit, tolerance, min_amount_in, max_amount_in) = match params.swap_constraint() {
+            SwapConstraint::TradeLimitPrice { limit, tolerance, min_amount_in, max_amount_in } => {
+                (limit, *tolerance, min_amount_in, max_amount_in)
             }
             // A fill spends both sides of the book, so there is no post-trade marginal pool price
             // to target.
@@ -1002,9 +1157,15 @@ impl ProtocolSim for EfficientPropState {
                 ));
             }
         };
-        if limit.denominator == BigUint::ZERO {
+        if limit.numerator == BigUint::ZERO || limit.denominator == BigUint::ZERO {
             return Err(SimulationError::InvalidInput(
-                "trade limit price has zero denominator".into(),
+                "trade limit price must have positive numerator and denominator".into(),
+                None,
+            ));
+        }
+        if !tolerance.is_finite() || tolerance < 0.0 {
+            return Err(SimulationError::InvalidInput(
+                "trade limit tolerance must be finite and non-negative".into(),
                 None,
             ));
         }
@@ -1028,9 +1189,6 @@ impl ProtocolSim for EfficientPropState {
                 None,
             ));
         }
-        let clears = |amount_in: &BigUint, amount_out: &BigUint| {
-            amount_out * &limit.denominator >= amount_in * &limit.numerator
-        };
         // Walk quotable rung spans in descending order so the first clearing trade is the largest
         // clearing trade, flat-priced or below-limit ladders return the full limit in O(1), and
         // credit-route gaps are never probed.
@@ -1042,32 +1200,14 @@ impl ProtocolSim for EfficientPropState {
             if lo > hi {
                 continue;
             }
-            let hi_quote = self.get_amount_out(hi.clone(), token_in, token_out)?;
-            if clears(&hi, &hi_quote.amount) {
-                return Ok(PoolSwap::new(hi, hi_quote.amount, hi_quote.new_state, None));
+            if let Some(swap) = self.find_largest_clearing_in_span(
+                &lo,
+                hi,
+                (token_in, token_out),
+                (&limit.numerator, &limit.denominator),
+            )? {
+                return Ok(swap);
             }
-            if lo == hi {
-                continue;
-            }
-            let lo_quote = self.get_amount_out(lo.clone(), token_in, token_out)?;
-            if !clears(&lo, &lo_quote.amount) {
-                continue;
-            }
-            let mut lower = lo;
-            let mut best_quote = lo_quote;
-            let mut upper = hi;
-            let one = BigUint::from(1u32);
-            while &upper - &lower > one {
-                let mid = (&lower + &upper) / 2u32;
-                let mid_quote = self.get_amount_out(mid.clone(), token_in, token_out)?;
-                if clears(&mid, &mid_quote.amount) {
-                    lower = mid;
-                    best_quote = mid_quote;
-                } else {
-                    upper = mid;
-                }
-            }
-            return Ok(PoolSwap::new(lower, best_quote.amount, best_quote.new_state, None));
         }
         Err(SimulationError::InvalidInput(
             "no trade within the listing's bounds clears the limit price".into(),
