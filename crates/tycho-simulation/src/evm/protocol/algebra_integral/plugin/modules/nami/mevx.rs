@@ -3,11 +3,18 @@
 //! `afterSwap` asks the module's router for a backrun when one is set, and returns after its
 //! checks otherwise.
 //!
-//! A backrun is a state effect no quote models. When the router finds one, `afterSwap` swaps
-//! this same pool again, and possibly other venues, inside the user's swap. The user's output is
-//! unchanged, but the pool ends at another price than the state a quote returns, so a route that
-//! uses the pool twice prices its second hop from a state the backrun has moved. The backrun's
-//! gas, up to the module's call gas budget (5M at most), is not in the quote either.
+//! A backrun is a state effect no quote models. When the router finds one, `afterSwap` arbitrages
+//! this pool against other venues inside the user's swap. The user's output is unchanged, but
+//! the backrun trades those venues in the direction the user just traded this pool, so a later
+//! leg of the route, on this pool or another pool of the pair, is priced from a state it has
+//! moved. Whether a backrun fires depends on the other venues' state, so no single pool's quote
+//! can model it.
+//!
+//! Its gas, up to the module's call gas budget (5M at most), is not in the quote and can be many
+//! times the 44k charged for the check. A failing backrun cannot revert the swap: it runs in a
+//! capped call whose failure is ignored. But a gas limit estimated while no arbitrage existed
+//! can leave the route too little gas once a backrun spends its share, so a transaction through
+//! these pools needs gas headroom.
 
 use std::collections::HashMap;
 

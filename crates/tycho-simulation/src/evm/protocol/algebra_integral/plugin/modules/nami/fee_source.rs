@@ -1,7 +1,9 @@
 //! Nami's fee sources: contracts that name the segment of a market's week a moment falls in.
 //!
 //! A plugin with a source enabled charges the fee its admin assigned to the current segment. The
-//! sources are pure functions of the timestamp, so they are ported rather than indexed.
+//! sources are pure functions of the timestamp, so they are ported rather than indexed. The fee
+//! moves by the minute around a segment change, such as the NYSE open and close, so a swap that
+//! lands in a later block than the one it was quoted for can pay another fee.
 
 use tycho_common::simulation::errors::SimulationError;
 

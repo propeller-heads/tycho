@@ -3,7 +3,8 @@
 //! The fee starts from the dynamic fee module's. A plugin with a fee source enabled replaces it
 //! by the fee its admin assigned to the source's current segment. With a cap set, a
 //! per-direction premium is added, a keeper's override may replace the result until it expires
-//! and then fades over the decay window, and the fee is held between the floor and the cap.
+//! and then fades over the decay window, and the fee is held between the floor and the cap. While
+//! an override fades the fee moves every second.
 //!
 //! The plugin answers 1 instead when the swap's sender is its MEVX executor. Quotes here are
 //! for every other sender.

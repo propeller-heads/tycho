@@ -146,16 +146,15 @@ pub struct PluginSetup {
 ///
 /// # What a quote assumes
 ///
-/// - **The block.** A plugin's fee can move with `block.timestamp`. Nami's moves by the minute
-///   around the NYSE open and close on a pool with a fee source, and by the second while a keeper's
-///   fee override fades. A quote is priced for the execution block the state was last pointed at,
-///   and a swap that lands in a later block can pay another fee.
 /// - **The sender.** A plugin can price by sender. Nami's charges its MEVX executor a fee of 1;
 ///   quotes are for any other sender.
-/// - **No backrun.** With a MEVX router set, Nami's `afterSwap` may swap the same pool again when
-///   it finds an arbitrage, unless the plugin lists the pool's caller as one not to back-run
-///   (builds of 2026-11-25). The swap's own output is as quoted, but the pool ends at another price
-///   than the state a quote returns, and the backrun's gas is not in the quote.
+/// - **No backrun.** With a MEVX router set, Nami's `afterSwap` may arbitrage this pool against
+///   other venues when it finds an opportunity, unless the plugin lists the pool's caller as one
+///   not to back-run (builds of 2026-11-25). The swap's own output is as quoted, but the backrun
+///   moves this pool and the venues it trades, in the direction the user just traded: a later leg
+///   of the same route, on this pool or another pool of the pair, is priced from a state the
+///   backrun has already moved against it. The backrun's gas is not in the quote either; see
+///   [`mevx`](crate::evm::protocol::algebra_integral::plugin::modules::nami::mevx).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(from = "StateData", into = "StateData")]
 pub struct AlgebraIntegralState {
