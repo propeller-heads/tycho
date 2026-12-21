@@ -1,7 +1,7 @@
 specVersion: v0.1.0
 package:
   name: "arc_uniswap_v4_no_hooks"
-  version: v0.4.2
+  version: v0.5.0
   url: "https://github.com/propeller-heads/tycho-protocol-sdk/tree/main/substreams/ethereum-uniswap-v4/no-hooks"
 
 protobuf:
@@ -45,6 +45,7 @@ modules:
     kind: map
     initialBlock: 1948056
     inputs:
+      - params: string
       - source: sf.ethereum.type.v2.Block
       - store: store_pools
     output:
@@ -137,3 +138,4 @@ modules:
 
 params:
   map_pools_created: "8366a39CC670B4001A1121B8F6A443A643e40951"
+  map_events: "8366a39CC670B4001A1121B8F6A443A643e40951"

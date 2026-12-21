@@ -1,7 +1,7 @@
 specVersion: v0.1.0
 package:
   name: "elysium_uniswap_v4_with_hooks"
-  version: v0.9.0
+  version: v0.10.0
   url: "https://github.com/propeller-heads/tycho/tree/main/protocols/substreams/ethereum-uniswap-v4/with-hooks"
 
 protobuf:
@@ -63,6 +63,7 @@ modules:
     kind: map
     initialBlock: 423647
     inputs:
+      - params: string
       - source: sf.ethereum.type.v2.Block
       - store: store_pools
     output:
@@ -165,3 +166,4 @@ params:
   map_launchpad_pools_created: "pool_manager=e2e105d3f7209a9da11f83ccf3e7398a753823f1&montra_hooks=6b1216a40b65c83e9c9e18a562c446697b8cf8ec&ascend_hooks=e0def4221b9840a610d4e7d55812a79a6431a8ec"
   store_launchpad_slots: "pool_manager=e2e105d3f7209a9da11f83ccf3e7398a753823f1&montra_hooks=6b1216a40b65c83e9c9e18a562c446697b8cf8ec&ascend_hooks=e0def4221b9840a610d4e7d55812a79a6431a8ec"
   map_launchpad_enriched_block_changes: "pool_manager=e2e105d3f7209a9da11f83ccf3e7398a753823f1&montra_hooks=6b1216a40b65c83e9c9e18a562c446697b8cf8ec&ascend_hooks=e0def4221b9840a610d4e7d55812a79a6431a8ec"
+  map_events: "e2e105d3f7209a9da11f83ccf3e7398a753823f1"

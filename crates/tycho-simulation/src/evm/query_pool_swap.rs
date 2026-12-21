@@ -32,6 +32,20 @@ use crate::utils::decimals_scale;
 
 const MAX_ITERATIONS: u32 = 30;
 const IQI_THRESHOLD: f64 = 0.01;
+/// The width of the accepted price band, as a fraction of the target, when the caller passes
+/// tolerance 0. A price that lands on the target exactly is a coincidence of f64 rounding, so
+/// without a width the search would run all its iterations.
+const ZERO_TOLERANCE_WIDTH: f64 = 1e-12;
+
+/// The width of the price band `[target, target * (1 + width)]` for `tolerance`. Tolerance 0 gets
+/// [`ZERO_TOLERANCE_WIDTH`].
+pub(crate) fn tolerance_width(tolerance: f64) -> f64 {
+    if tolerance == 0.0 {
+        ZERO_TOLERANCE_WIDTH
+    } else {
+        tolerance
+    }
+}
 
 /// Find the swap amount to reach a target price.
 ///
@@ -140,6 +154,7 @@ fn search(
     token_out: &Token,
     use_trade_price: bool,
 ) -> Result<PoolSwap, SimulationError> {
+    let tolerance = tolerance_width(tolerance);
     let spot = state.spot_price(token_in, token_out)?;
 
     if target_price > spot {
@@ -468,6 +483,14 @@ mod tests {
         assert!(!is_within_tolerance(0.999, 1.0, tolerance));
         assert!(!is_within_tolerance(0.9999, 1.0, tolerance));
         assert!(!is_within_tolerance(0.0, 1.0, tolerance));
+    }
+
+    #[rstest]
+    #[case::zero(0.0, ZERO_TOLERANCE_WIDTH)]
+    #[case::narrow(1e-11, 1e-11)]
+    #[case::wide(1e-3, 1e-3)]
+    fn test_tolerance_width(#[case] tolerance: f64, #[case] expected: f64) {
+        assert_eq!(tolerance_width(tolerance), expected);
     }
 
     #[test]
@@ -939,6 +962,40 @@ mod tests {
             tolerance_bps,
             target_price_f64,
             error_bps
+        );
+    }
+
+    #[rstest]
+    #[case::volatile_same_decimals(pool_setup::volatile_same_decimals(), 0.99)]
+    #[case::volatile_different_decimals(pool_setup::volatile_different_decimals(), 0.95)]
+    #[tokio::test]
+    async fn test_query_pool_swap_zero_tolerance(
+        #[case]
+        #[future]
+        pool: (Box<dyn ProtocolSim>, Token, Token),
+        #[case] price_multiplier: f64,
+    ) {
+        let (state, token_in, token_out) = pool.await;
+        let target_price_f64 = state
+            .spot_price(&token_in, &token_out)
+            .unwrap() *
+            price_multiplier;
+        let target_price = to_price(target_price_f64, &token_in, &token_out);
+        let params = target_price_params(&token_in, &token_out, target_price, 0.0);
+
+        let swap = query_pool_swap(state.as_ref(), &params).unwrap();
+
+        let price_points = swap.price_points().as_ref().unwrap();
+        assert!(price_points.len() < MAX_ITERATIONS as usize, "the search ran to its limit");
+        let new_spot = swap
+            .new_state()
+            .spot_price(&token_in, &token_out)
+            .unwrap();
+        // The target is re-read from `to_price`, which rounds it by about 1e-16.
+        let error = (new_spot - target_price_f64) / target_price_f64;
+        assert!(
+            (-1e-14..=ZERO_TOLERANCE_WIDTH + 1e-14).contains(&error),
+            "post-swap spot is {error} off"
         );
     }
 

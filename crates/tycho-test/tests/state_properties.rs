@@ -16,6 +16,7 @@ use tycho_simulation::evm::protocol::{
         },
         AnyUint, Case, Domain, DomainExt, SetOf, StateCases,
     },
+    dodo_amm_v2::state::DodoAmmV2State,
     dollarstore::state::DollarStoreState,
     uniswap_v2::state::UniswapV2State,
 };
@@ -43,7 +44,7 @@ macro_rules! state_properties {
     };
 }
 
-state_properties!(DollarStoreState, UniswapV2State);
+state_properties!(DodoAmmV2State, DollarStoreState, UniswapV2State);
 
 /// Checks every corner case at every corner of [`AnyAmount`], and reports all that fail.
 fn check_corner_cases<S: StateCases>() {

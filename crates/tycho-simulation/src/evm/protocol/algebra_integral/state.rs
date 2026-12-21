@@ -45,6 +45,7 @@ use crate::{
                 uniswap::{
                     liquidity_math::add_liquidity_delta,
                     sqrt_price_math::sqrt_price_q96_to_f64,
+                    tick_list::TickList,
                     tick_math::{
                         get_sqrt_ratio_at_tick, get_tick_at_sqrt_ratio, MAX_SQRT_RATIO, MAX_TICK,
                         MIN_SQRT_RATIO, MIN_TICK,
@@ -950,14 +951,18 @@ impl ProtocolSim for AlgebraIntegralState {
                 // One probe prices the swap; see `fee_probe` for the generic VM handler's case.
                 let (resolved_fee, storage_writes) =
                     self.resolve_fee(&self.fee_probe(zero_for_one)?)?;
+                // An empty tick list keeps the extreme price limits: Algebra's tick tree has no
+                // end of known ticks to stop at, so a swap past the last initialized tick only
+                // moves through ranges with no liquidity.
+                let no_tick_bound = TickList::from(1, Vec::new())?;
                 let (amount_in, amount_out, swap_result) = clmm_swap_to_price(
                     self.sqrt_price,
-                    &params.token_in().address,
-                    &params.token_out().address,
+                    &no_tick_bound,
+                    zero_for_one,
                     target,
                     resolved_fee.fee,
                     Sign::Positive,
-                    |zero_for_one, amount_specified, sqrt_price_limit| {
+                    |amount_specified, sqrt_price_limit| {
                         let price_limit = self.swap_price_limit(
                             zero_for_one,
                             amount_specified,
