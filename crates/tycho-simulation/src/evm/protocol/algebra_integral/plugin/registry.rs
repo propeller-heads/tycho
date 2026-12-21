@@ -14,7 +14,8 @@ use tracing::info;
 use tycho_common::{models::Chain, simulation::protocol_sim::BlockContext, Bytes};
 
 use crate::{
-    evm::protocol::algebra_integral::plugin::PluginHandler, protocol::errors::InvalidSnapshotError,
+    evm::protocol::algebra_integral::plugin::{vm::VmPluginCreator, PluginHandler},
+    protocol::errors::InvalidSnapshotError,
 };
 
 /// What a creator builds a handler from.
@@ -51,10 +52,15 @@ pub trait PluginHandlerCreator: Send + Sync {
 pub const GENERIC_VM_PLUGIN_CHAINS: [Chain; 1] = [Chain::Ethereum];
 
 /// Handler creators by chain and plugin implementation, plus the generic VM creator.
-#[derive(Default)]
 struct PluginRegistry {
     native: HashMap<(Chain, Address), Box<dyn PluginHandlerCreator>>,
-    generic_vm: Option<Box<dyn PluginHandlerCreator>>,
+    generic_vm: Box<dyn PluginHandlerCreator>,
+}
+
+impl Default for PluginRegistry {
+    fn default() -> Self {
+        Self { native: HashMap::new(), generic_vm: Box::new(VmPluginCreator) }
+    }
 }
 
 impl PluginRegistry {
@@ -85,20 +91,14 @@ impl PluginRegistry {
                  is not enabled on this chain"
             )));
         }
-        let Some(creator) = &self.generic_vm else {
-            return Err(InvalidSnapshotError::ValueError(format!(
-                "unsupported algebra plugin {plugin} of pool {pool} on {chain}, running \
-                 {implementation}: no native handler registered and no generic VM plugin handler \
-                 registered"
-            )));
-        };
         // A beacon upgraded to a build with no entry yet moves its pools here, to the VM's
         // estimated gas; the log shows when that happens.
         info!(
             %pool, %plugin, %chain, %implementation,
             "algebra plugin has no native handler, quoting it with the generic VM handler"
         );
-        creator.instantiate_plugin_handler(params)
+        self.generic_vm
+            .instantiate_plugin_handler(params)
     }
 }
 
@@ -132,12 +132,6 @@ pub fn register_plugin_handler(
         .insert((chain, implementation), creator);
 }
 
-/// Registers `creator` as the handler for plugins with no native handler on the chains in
-/// [`GENERIC_VM_PLUGIN_CHAINS`], replacing any previous one.
-pub fn register_generic_vm_plugin_handler(creator: Box<dyn PluginHandlerCreator>) {
-    write_registry().generic_vm = Some(creator);
-}
-
 /// Builds the [`PluginHandler`] for a plugin running `implementation` on `chain`.
 ///
 /// The native handler registered for the pair wins. With none registered, or with no
@@ -145,8 +139,8 @@ pub fn register_generic_vm_plugin_handler(creator: Box<dyn PluginHandlerCreator>
 /// [`GENERIC_VM_PLUGIN_CHAINS`].
 ///
 /// Fails with [`InvalidSnapshotError::ValueError`], naming the chain, pool and implementation,
-/// when no handler serves the plugin: off those chains, or on them with no generic VM handler
-/// registered. Also fails with the error of the creator chosen.
+/// when no handler serves the plugin, which happens off those chains. Also fails with the error
+/// of the creator chosen.
 pub fn instantiate_plugin_handler(
     chain: Chain,
     implementation: Option<Address>,
@@ -179,17 +173,17 @@ mod tests {
         }
     }
 
-    fn registry(generic_vm: bool) -> PluginRegistry {
-        let mut registry = PluginRegistry::default();
+    fn registry() -> PluginRegistry {
+        let mut registry = PluginRegistry {
+            native: HashMap::new(),
+            generic_vm: Box::new(NamedCreator("generic vm")),
+        };
         registry
             .native
             .insert((Chain::Ethereum, IMPLEMENTATION), Box::new(NamedCreator("native ethereum")));
         registry
             .native
             .insert((Chain::Base, IMPLEMENTATION), Box::new(NamedCreator("native base")));
-        if generic_vm {
-            registry.generic_vm = Some(Box::new(NamedCreator("generic vm")));
-        }
         registry
     }
 
@@ -219,7 +213,7 @@ mod tests {
         #[case] chain: Chain,
         #[case] creator: &str,
     ) {
-        assert_eq!(outcome(&registry(true), chain, Some(IMPLEMENTATION)), creator);
+        assert_eq!(outcome(&registry(), chain, Some(IMPLEMENTATION)), creator);
     }
 
     #[rstest]
@@ -228,12 +222,12 @@ mod tests {
     fn unknown_implementation_falls_back_to_the_generic_vm_on_ethereum(
         #[case] implementation: Option<Address>,
     ) {
-        assert_eq!(outcome(&registry(true), Chain::Ethereum, implementation), "generic vm");
+        assert_eq!(outcome(&registry(), Chain::Ethereum, implementation), "generic vm");
     }
 
     #[test]
     fn unknown_implementation_is_rejected_off_the_generic_vm_chains() {
-        let message = outcome(&registry(true), Chain::Base, Some(OTHER_IMPLEMENTATION));
+        let message = outcome(&registry(), Chain::Base, Some(OTHER_IMPLEMENTATION));
 
         assert!(message.contains("unsupported algebra plugin"), "{message}");
         assert!(message.contains("base"), "{message}");
@@ -245,7 +239,7 @@ mod tests {
 
     #[test]
     fn missing_implementation_is_rejected_off_the_generic_vm_chains() {
-        let message = outcome(&registry(true), Chain::Robinhood, None);
+        let message = outcome(&registry(), Chain::Robinhood, None);
 
         assert!(message.contains("an unknown implementation"), "{message}");
         assert!(message.contains("robinhood"), "{message}");
@@ -253,17 +247,9 @@ mod tests {
 
     #[test]
     fn implementation_registered_on_another_chain_is_not_reused() {
-        let message = outcome(&registry(true), Chain::Robinhood, Some(IMPLEMENTATION));
+        let message = outcome(&registry(), Chain::Robinhood, Some(IMPLEMENTATION));
 
         assert!(message.contains("unsupported algebra plugin"), "{message}");
-    }
-
-    #[test]
-    fn generic_vm_chain_without_a_generic_vm_creator_is_rejected() {
-        let message = outcome(&registry(false), Chain::Ethereum, Some(OTHER_IMPLEMENTATION));
-
-        assert!(message.contains("no generic VM plugin handler registered"), "{message}");
-        assert!(message.contains(&OTHER_IMPLEMENTATION.to_string()), "{message}");
     }
 
     #[test]

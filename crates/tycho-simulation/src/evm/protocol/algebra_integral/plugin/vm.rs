@@ -30,9 +30,7 @@ use crate::{
         protocol::{
             algebra_integral::plugin::{
                 modules::{algebra::farming::INCENTIVE_GAS, nami::mevx::AFTER_SWAP_ROUTER_GAS},
-                registry::{
-                    register_generic_vm_plugin_handler, PluginCreationParams, PluginHandlerCreator,
-                },
+                registry::{PluginCreationParams, PluginHandlerCreator},
                 PluginFees, PluginHandler, PluginQuote, PluginSwap, StorageOverrides,
                 AFTER_SWAP_FLAG,
             },
@@ -237,7 +235,7 @@ impl PluginHandler for VmPlugin {
 }
 
 /// Builds a [`VmPlugin`] for any plugin: it needs no module attributes.
-struct VmPluginCreator;
+pub(super) struct VmPluginCreator;
 
 impl PluginHandlerCreator for VmPluginCreator {
     fn instantiate_plugin_handler(
@@ -277,11 +275,6 @@ impl PluginHandlerCreator for VmPluginCreator {
             engine,
         }))
     }
-}
-
-/// Registers [`VmPlugin`] as the generic VM handler.
-pub(super) fn register_generic_handler() {
-    register_generic_vm_plugin_handler(Box::new(VmPluginCreator));
 }
 
 #[cfg(test)]
