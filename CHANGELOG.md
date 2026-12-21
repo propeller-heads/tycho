@@ -1,3 +1,24 @@
+## [0.571.5](https://github.com/propeller-heads/tycho/compare/0.571.4...0.571.5) (2026-12-21)
+
+
+### Bug Fixes
+
+* **simulation:** accrue Fluid utilization to the execution block ([11f2ae5](https://github.com/propeller-heads/tycho/commit/11f2ae518816c655295bd3dd3e4a2b32b87b0e5b))
+* **simulation:** check Fluid debt ratio at the dex's stored center price ([3b1321a](https://github.com/propeller-heads/tycho/commit/3b1321acd8a5fff3a1f85eeb2fe4c33e49cc48d8))
+* **simulation:** check token0 debt on Fluid token0 -> token1 swaps ([6712e8b](https://github.com/propeller-heads/tycho/commit/6712e8b4ab80d3902c6585c11b4116c8a53ee8fd))
+* **simulation:** expand Fluid dex limits to the execution block ([3dde1a3](https://github.com/propeller-heads/tycho/commit/3dde1a338772c4367be649b4412433ec4463f366))
+* **simulation:** keep Fluid withdraws and borrows one unit inside limits ([9bad2d5](https://github.com/propeller-heads/tycho/commit/9bad2d56a79ac790d4dda74ce916b68441310a34))
+* **simulation:** load Fluid states serialized without dex debts ([cb28c79](https://github.com/propeller-heads/tycho/commit/cb28c793823fd323cc32328efe323db6e090ff98))
+* **simulation:** model Fluid Liquidity's debt-ratio protocol check ([f9ed0ac](https://github.com/propeller-heads/tycho/commit/f9ed0accb6d873c948f691440a70ce4f63eea583))
+* **simulation:** model Fluid Liquidity's max-utilization check ([e41f2a9](https://github.com/propeller-heads/tycho/commit/e41f2a9497a10e351b2d09304aaf48e971691b70))
+* **simulation:** model Fluid Liquidity's minimum operate amount ([63d9110](https://github.com/propeller-heads/tycho/commit/63d9110608fc8b53fd0e3bfd46acf5a1d4b72e4c))
+* **simulation:** model Fluid Liquidity's operate amount ratio check ([a6899e5](https://github.com/propeller-heads/tycho/commit/a6899e5c6dc7e221898986d75a501ad0edc42071))
+* **simulation:** port the Fluid dex oracle check to the stored price ([ddc9fd4](https://github.com/propeller-heads/tycho/commit/ddc9fd4a0af4d592409842a4a6366fd6d3ab3af3))
+* **simulation:** read before assigning in Fluid delta_transition ([c092399](https://github.com/propeller-heads/tycho/commit/c092399db35f0083d5f6e346caeb448113b160bb))
+* **simulation:** refuse Fluid tokens with stale decimals as invalid input ([a227987](https://github.com/propeller-heads/tycho/commit/a22798741b978632402c19e69161dea5434430f5))
+* **simulation:** report Fluid's 11026 as a recoverable error ([09ec647](https://github.com/propeller-heads/tycho/commit/09ec647a37c278ad61586fb833c6b2386e8e796d))
+* **simulation:** require Liquidity storage on every Fluid state ([16eb596](https://github.com/propeller-heads/tycho/commit/16eb596047bb3e0a76ac5b59a4b8064a84595709))
+
 ## [0.571.4](https://github.com/propeller-heads/tycho/compare/0.571.3...0.571.4) (2026-12-21)
 
 
