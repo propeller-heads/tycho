@@ -22,6 +22,7 @@ using FlashAccountantLib for ICore;
 
 error EkuboV3LimitOrdersExecutor__ZeroLimitOrdersAddress();
 error EkuboV3LimitOrdersExecutor__InvalidDataLength();
+error EkuboV3LimitOrdersExecutor__NoOutput();
 error EkuboV3LimitOrdersExecutor__CoreOnly();
 error EkuboV3LimitOrdersExecutor__UnknownCallback();
 
@@ -41,7 +42,8 @@ error EkuboV3LimitOrdersExecutor__UnknownCallback();
 /// take ends in stays with the book, so the take charges exactly `amountIn`.
 /// An input the levels of the window cannot use up is not charged by the
 /// book, and Core then reverts the lock on the debt the payment leaves, so a
-/// swap fills its whole input or reverts.
+/// swap fills its whole input or reverts. The executor also reverts if the
+/// input no longer buys a single unit at the best available level.
 ///
 /// Swap data: tokenIn(20) | tokenOut(20) | startLevel(int24) |
 /// limitLevel(int24), with `ETH_ADDRESS` for the native token.
@@ -199,11 +201,15 @@ contract EkuboV3LimitOrdersExecutor is IExecutor, ICallback {
             (PoolBalanceUpdate)
         );
 
-        _pay(tokenIn, amountIn);
         int128 owed = -(isToken1 ? update.delta0() : update.delta1());
+        // With consumeAll the book can charge the input for zero output.
+        // A split's other legs could still meet the router's minimum.
+        if (owed <= 0) revert EkuboV3LimitOrdersExecutor__NoOutput();
+
+        _pay(tokenIn, amountIn);
         // Core reverts the lock unless what was paid and withdrawn settles
         // exactly what the take recorded.
-        // forge-lint: disable-next-line(unsafe-typecast) An exact-input take reports a non-positive output delta, so owed is non-negative.
+        // forge-lint: disable-next-line(unsafe-typecast) The check above requires owed to be positive.
         CORE.withdraw(tokenOut, receiver, uint128(owed));
     }
 

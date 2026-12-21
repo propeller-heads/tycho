@@ -67,13 +67,15 @@ The simulation reproduces `_take` for an exact input the book consumes in full (
 which is how the executor encodes a swap: what is left of the input once it pays for no more whole
 unit at the level the take ends in stays with the book, so the take charges exactly the input. A
 swap of token1 for token0 takes the asks from the lowest level, and one of token0 for token1 the
-bids from the highest.
+bids from the highest. The simulator refuses inputs below the cost of one output unit at the
+best level. If the book changes after a quote and the take fills nothing, the executor reverts
+that swap even when the rest of a split could meet the route minimum.
 
 `get_limits` reports the largest input a take uses up: the cost of every level of the side, plus
 what is less than the last level's price of one unit. One unit more is left unspent, and the swap
 reverts, because the executor has paid Core more than the take owes. The amount of a take is an
-`int128`, which is the limit of a band whose levels cost more than that. A side with no level has
-zero limits and refuses every amount.
+`int128`, which caps the input. If even the maximum input cannot buy one unit at the best
+level, the side has zero limits and refuses every amount, just like an empty side.
 
 A swap's gas is a fixed amount, plus a further amount for each level it exhausts and for each
 queued cohort it promotes to the head of its level. The simulation's `BASE_GAS`,
@@ -104,13 +106,15 @@ contract, the tokens and the levels it is given.
 
 ## Known limitations
 
-- A swap takes from one band. An order that crosses into the next bitmap word is a second swap,
-  through that band's component.
+- Each band needs a separate swap. A solver that fills multiple bands should allocate only the
+  cost of the levels it exhausts in each earlier band. Allocating the full input limit can leave
+  dust in each band and reduce total output compared with one take across the whole book.
 - Only the sizes a take reads are indexed. Orders, their owners and their proceeds are not, so the
   package does not say whose order a level holds.
 - Exact-output takes, and takes that leave part of their input unspent, are not simulated: a swap
   is an exact input the book consumes in full.
-- Only the Ethereum deployment is configured, in `ethereum-ekubo-v3-limit-orders.yaml`.
+- Only Ethereum is configured. The encoder checks each band's `limit_orders` address against
+  `protocol_specific_addresses.json`, which must match the executor's constructor argument.
 
 ## Tests
 

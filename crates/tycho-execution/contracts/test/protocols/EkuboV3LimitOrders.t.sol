@@ -6,6 +6,7 @@ import {
     EkuboV3LimitOrdersExecutor,
     EkuboV3LimitOrdersExecutor__CoreOnly,
     EkuboV3LimitOrdersExecutor__InvalidDataLength,
+    EkuboV3LimitOrdersExecutor__NoOutput,
     EkuboV3LimitOrdersExecutor__UnknownCallback,
     EkuboV3LimitOrdersExecutor__ZeroLimitOrdersAddress
 } from "@src/executors/ekubo_v3/EkuboV3LimitOrdersExecutor.sol";
@@ -514,7 +515,7 @@ contract EkuboV3LimitOrdersExecutorTest is EthUsdcBook {
     /// The mainnet book has no bids at the fork block.
     function testTakeOfAnEmptySideReverts() public {
         deal(address(executor), 1e15);
-        vm.expectPartialRevert(IFlashAccountant.DebtsNotZeroed.selector);
+        vm.expectRevert(EkuboV3LimitOrdersExecutor__NoOutput.selector);
         executor.swap(1e15, bidsData, BOB);
     }
 
@@ -567,28 +568,47 @@ contract EkuboV3LimitOrdersExecutorTest is EthUsdcBook {
         executor.swap(6_674_983, asksData, BOB);
     }
 
-    /// Takes of the bids with ETH, from less than one unit of USDC costs to
-    /// the most the three levels take.
+    /// The quoted input buys one USDC unit at the best bid, but none if
+    /// another taker gets there first. A split's other legs could still meet
+    /// the route minimum, so this leg must revert on its own.
+    function testStaleBidCannotConsumeInputForZeroOutput() public {
+        _buildBids();
+        uint256 input = 753_311_803;
+        uint256 snapshot = vm.snapshotState();
+        assertEq(_take(input, bidsData), 1);
+        vm.revertToState(snapshot);
+
+        assertEq(_take(2_259_935_406_607_252, bidsData), 3e6);
+        deal(address(executor), input);
+        vm.expectRevert(EkuboV3LimitOrdersExecutor__NoOutput.selector);
+        executor.swap(input, bidsData, BOB);
+        assertEq(address(executor).balance, input);
+        _assertLevels(true, [uint256(0), 0, 2e6, 1e6, 7e6, 0]);
+    }
+
+    /// Takes of the bids with ETH, from the cost of one USDC unit to the
+    /// most the three levels take.
     function testTakesOfTheBids() public {
         _buildBids();
-        TakeCase[] memory cases = new TakeCase[](7);
-        // One wei less than one USDC unit costs at the best bid: the book
-        // keeps the input and pays nothing.
-        cases[0] = TakeCase(753_311_802, 0, [uint256(3e6), 0, 2e6, 1e6, 7e6, 0]);
-        cases[1] =
+        // One wei below the first accepted input.
+        deal(address(executor), 753_311_802);
+        vm.expectRevert(EkuboV3LimitOrdersExecutor__NoOutput.selector);
+        executor.swap(753_311_802, bidsData, BOB);
+        TakeCase[] memory cases = new TakeCase[](6);
+        cases[0] =
             TakeCase(753_311_803, 1, [uint256(2_999_999), 0, 2e6, 1e6, 7e6, 0]);
-        cases[2] = TakeCase(
+        cases[1] = TakeCase(
             1e15, 1_327_471, [uint256(1_672_529), 0, 2e6, 1e6, 7e6, 0]
         );
-        cases[3] =
+        cases[2] =
             TakeCase(3e15, 3_982_316, [uint256(0), 0, 1_017_684, 1e6, 7e6, 0]);
         // Through the head of the second level into its queued cohort.
-        cases[4] =
+        cases[3] =
             TakeCase(4.5e15, 5_973_324, [uint256(0), 0, 26_676, 0, 7e6, 0]);
-        cases[5] =
+        cases[4] =
             TakeCase(9e15, 11_861_921, [uint256(0), 0, 0, 0, 1_138_079, 0]);
         // The most the bids take.
-        cases[6] =
+        cases[5] =
             TakeCase(9_869_763_346_062_909, 13e6, [uint256(0), 0, 0, 0, 0, 0]);
         _assertTakes(true, bidsData, cases);
 

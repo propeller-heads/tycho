@@ -3,11 +3,7 @@ use std::collections::{BTreeMap, HashMap};
 use tycho_client::feed::{synchronizer::ComponentWithState, BlockHeader};
 use tycho_common::{models::token::Token, Bytes};
 
-use super::{
-    attributes,
-    math::{MAX_LEVEL, MIN_LEVEL},
-    state::EkuboV3LimitOrdersState,
-};
+use super::{attributes, math::validate_band, state::EkuboV3LimitOrdersState};
 use crate::protocol::{
     errors::InvalidSnapshotError,
     models::{DecoderContext, TryFromWithBlock},
@@ -33,6 +29,11 @@ impl TryFromWithBlock<ComponentWithState, BlockHeader> for EkuboV3LimitOrdersSta
                 tokens.len()
             ))
         })?;
+        if token0.len() != 20 || token1.len() != 20 {
+            return Err(InvalidSnapshotError::ValueError(format!(
+                "expected two 20-byte token addresses, got {token0} and {token1}"
+            )));
+        }
         if token0 == token1 {
             return Err(InvalidSnapshotError::ValueError(format!(
                 "a limit order band has two tokens, got {token0} twice"
@@ -41,13 +42,7 @@ impl TryFromWithBlock<ComponentWithState, BlockHeader> for EkuboV3LimitOrdersSta
         let statics = &snapshot.component.static_attributes;
         let min_level = attributes::static_level(statics, attributes::MIN_LEVEL)?;
         let max_level = attributes::static_level(statics, attributes::MAX_LEVEL)?;
-        // A take reverts on a window that names a level outside the contract's range.
-        if min_level < MIN_LEVEL || max_level > MAX_LEVEL || min_level > max_level {
-            return Err(InvalidSnapshotError::ValueError(format!(
-                "the levels {min_level} to {max_level} are not a window within {MIN_LEVEL} to \
-                 {MAX_LEVEL}"
-            )));
-        }
+        validate_band(min_level, max_level).map_err(InvalidSnapshotError::ValueError)?;
         let mut state = EkuboV3LimitOrdersState {
             token0,
             token1,
@@ -56,10 +51,8 @@ impl TryFromWithBlock<ComponentWithState, BlockHeader> for EkuboV3LimitOrdersSta
             asks: BTreeMap::new(),
             bids: BTreeMap::new(),
         };
-        for (name, value) in &snapshot.state.attributes {
-            attributes::apply(&mut state, name, Some(value))
-                .map_err(InvalidSnapshotError::ValueError)?;
-        }
+        attributes::apply(&mut state, &snapshot.state.attributes, std::iter::empty())
+            .map_err(InvalidSnapshotError::ValueError)?;
         Ok(state)
     }
 }

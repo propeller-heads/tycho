@@ -4,9 +4,7 @@ use num_bigint::BigUint;
 use tycho_common::Bytes;
 
 use super::{
-    math::{
-        min_cost_for_one, mul_price_x128_up, LEVEL_INDEX_OFFSET, MAX_LEVEL, MAX_SIZE, MIN_LEVEL,
-    },
+    math::{min_cost_for_one, mul_price_x128_up, validate_band, MAX_SIZE},
     state::{EkuboV3LimitOrdersState, Visit},
 };
 use crate::evm::protocol::{
@@ -29,10 +27,7 @@ impl CheckableState for EkuboV3LimitOrdersState {
             return Err(format!("the tokens {} and {} are not sorted", self.token0, self.token1));
         }
         let (min, max) = (self.min_level, self.max_level);
-        let word = |level: i32| (level + LEVEL_INDEX_OFFSET) >> 8;
-        if min < MIN_LEVEL || max > MAX_LEVEL || min > max || word(min) != word(max) {
-            return Err(format!("the levels {min} to {max} are not one word of valid levels"));
-        }
+        validate_band(min, max)?;
         for (side, levels) in [("asks", &self.asks), ("bids", &self.bids)] {
             for (level, sizes) in levels {
                 if !(min..=max).contains(level) {
@@ -77,7 +72,10 @@ mod cases {
     use alloy::primitives::{Uint, U256};
     use tycho_common::models::token::Token;
 
-    use super::super::state::{EkuboV3LimitOrdersState, Level};
+    use super::super::{
+        math::LEVEL_INDEX_OFFSET,
+        state::{EkuboV3LimitOrdersState, Level},
+    };
     use crate::evm::protocol::checkable::generator::{
         AnyTokens, AnyUint, Case, Domain, DomainExt, OneOf, SetOf, StateCases,
     };
@@ -154,7 +152,7 @@ mod cases {
                 AnyTokens,
             )
                 .map(|((word, shape), asks, bids, tokens): (_, _, _, [Token; 2])| {
-                    let min_level = (word << 8) - super::LEVEL_INDEX_OFFSET;
+                    let min_level = (word << 8) - LEVEL_INDEX_OFFSET;
                     let state = EkuboV3LimitOrdersState {
                         token0: tokens[0].address.clone(),
                         token1: tokens[1].address.clone(),

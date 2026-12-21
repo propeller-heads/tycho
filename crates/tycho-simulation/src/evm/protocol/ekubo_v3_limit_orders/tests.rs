@@ -265,6 +265,17 @@ fn test_delta_sets_and_clears_both_sides_and_queued_cohorts() {
 }
 
 #[test]
+fn test_bad_deletion_leaves_the_band_unchanged() {
+    let before = band(&asks(), &bids());
+    let mut state = before.clone();
+    let updated = [(level_name("asks", ORDER_LEVEL, "remaining"), word(10))];
+    let deleted = [level_name("bids", MAX_LEVEL + 1, "queued")];
+
+    assert!(apply(&mut state, &updated, &deleted).is_err());
+    assert_eq!(state, before);
+}
+
+#[test]
 fn test_delta_ignores_attributes_of_no_level() {
     let mut state = band(&asks(), &bids());
     let unread =
@@ -314,6 +325,11 @@ async fn test_decode_reads_every_size_of_both_sides() {
 #[rstest]
 #[case::no_min_level(None, Some(level_bytes(MAX_LEVEL)), "Missing attributes min_level")]
 #[case::no_max_level(Some(level_bytes(MIN_LEVEL)), None, "Missing attributes max_level")]
+#[case::adjacent_words(
+    Some(level_bytes(-1)),
+    Some(level_bytes(0)),
+    "levels -1 to 0 span more than one bitmap word"
+)]
 #[case::short_level(
     Some(vec![0xff, 0xfc, 0xe1]),
     Some(level_bytes(MAX_LEVEL)),
@@ -351,6 +367,7 @@ async fn test_decode_rejects_a_band_without_a_valid_window(
 
 #[rstest]
 #[case::one_token(vec![USDC], "a limit order band has two tokens, got 1")]
+#[case::short_address(vec![USDC, "0x01"], "expected two 20-byte token addresses")]
 #[case::three_tokens(vec![USDC, ETH, WBTC], "a limit order band has two tokens, got 3")]
 #[case::the_same_token_twice(
     vec![USDC, USDC],
@@ -493,21 +510,18 @@ fn test_take_of_the_bids(
     assert_eq!(after, band(&asks(), &left));
 }
 
-/// One USDC unit costs 753311803 wei at the best bid. The contract fills nothing for less and
-/// keeps what was sent, so the quote is zero and the band is as it was.
+/// The book keeps inputs below the cost of one unit. Refuse a zero-output leg even when a
+/// different leg of a split could meet the route minimum.
 #[rstest]
 #[case::one_wei(1)]
 #[case::below_one_unit(753_311_802)]
-fn test_an_input_below_the_cost_of_one_unit_buys_nothing(#[case] amount_in: u64) {
+fn test_an_input_below_the_cost_of_one_unit_is_refused(#[case] amount_in: u64) {
     let state = band(&asks(), &bids());
-
-    let (out, gas, after) = quote(&state, BigUint::from(amount_in), &eth(), &usdc());
-
-    assert_eq!(out, BigUint::ZERO);
-    assert_eq!(gas, gas_of(0, 0));
-    assert_eq!(after, state);
-    // The next wei pays for one unit.
-    let (out, _, _) = quote(&state, BigUint::from(amount_in.max(753_311_802) + 1), &eth(), &usdc());
+    assert_invalid_input(
+        state.get_amount_out(BigUint::from(amount_in), &eth(), &usdc()),
+        &format!("amount in {amount_in} is below the cost of one output unit (753311803)"),
+    );
+    let (out, _, _) = quote(&state, BigUint::from(753_311_803u64), &eth(), &usdc());
     assert_eq!(out, BigUint::from(1u8));
 }
 
@@ -575,6 +589,40 @@ fn test_limits_stop_at_the_largest_amount_a_take_can_name() {
     );
 }
 
+/// At price level 880298 even one raw output unit costs more than int128::MAX. One
+/// level better still trades. The bid side uses the price of the negated level.
+#[rstest]
+#[case::ask(880_298, usdc(), eth(), "asks")]
+#[case::bid(-880_298, eth(), usdc(), "bids")]
+fn test_one_unit_must_be_payable_with_a_signed_input(
+    #[case] index: i32,
+    #[case] sell: Token,
+    #[case] buy: Token,
+    #[case] side: &str,
+) {
+    let mut state = band(&[], &[]);
+    state.min_level = index & !255;
+    state.max_level = state.min_level + 255;
+    let direction = state
+        .side(&sell.address, &buy.address)
+        .unwrap();
+    state
+        .levels_mut(direction)
+        .insert(index, level(1, 0));
+    let cap = BigUint::from(i128::MAX as u128);
+    let message = format!("the band has no fillable {side}");
+    assert_eq!(limits(&state, &sell, &buy), (BigUint::ZERO, BigUint::ZERO));
+    assert_invalid_input(state.get_amount_out(cap.clone(), &sell, &buy), &message);
+    assert_invalid_input(state.spot_price(&buy, &sell), &message);
+
+    state
+        .levels_mut(direction)
+        .insert(index - index.signum(), level(1, 0));
+    assert_eq!(limits(&state, &sell, &buy), (cap.clone(), BigUint::from(1u8)));
+    assert_eq!(quote(&state, cap, &sell, &buy).0, BigUint::from(1u8));
+    assert!(state.spot_price(&buy, &sell).is_ok());
+}
+
 /// A level whose head cohort has nothing left is not in the book's bitmap, and a take skips it.
 #[test]
 fn test_a_level_with_no_head_cohort_is_not_taken() {
@@ -592,8 +640,8 @@ fn test_a_level_with_no_head_cohort_is_not_taken() {
 
 /// A side with no level gives one answer through every method: no limit, no quote, no price.
 #[rstest]
-#[case::no_asks(band(&[], &bids()), usdc(), eth(), "the band has no asks")]
-#[case::no_bids(band(&asks(), &[]), eth(), usdc(), "the band has no bids")]
+#[case::no_asks(band(&[], &bids()), usdc(), eth(), "the band has no fillable asks")]
+#[case::no_bids(band(&asks(), &[]), eth(), usdc(), "the band has no fillable bids")]
 fn test_an_empty_side_is_refused(
     #[case] state: EkuboV3LimitOrdersState,
     #[case] sell: Token,

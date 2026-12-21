@@ -214,16 +214,25 @@ impl EkuboV3LimitOrdersState {
             .levels(side)
             .iter()
             .filter(|(_, sizes)| !sizes.remaining.is_zero());
-        match side {
+        let walk: Vec<Visit> = match side {
             Side::Asks => live
                 .map(|(level, sizes)| visit(*level, *sizes, *level))
-                .collect(),
+                .collect::<Result<_, _>>()?,
             // A bid's price is token1 in token0, the inverse of its level's.
             Side::Bids => live
                 .rev()
                 .map(|(level, sizes)| visit(*level, *sizes, -*level))
-                .collect(),
+                .collect::<Result<_, _>>()?,
+        };
+        // Even a nonempty side is unfillable if the largest signed input cannot buy one
+        // unit at the best level. The remaining levels are all at least as expensive.
+        if walk
+            .first()
+            .is_some_and(|best| best.price > (MAX_TAKE_AMOUNT << 128_usize))
+        {
+            return Ok(Vec::new());
         }
+        Ok(walk)
     }
 }
 
@@ -236,7 +245,7 @@ fn no_liquidity(side: Side) -> SimulationError {
         Side::Asks => "asks",
         Side::Bids => "bids",
     };
-    SimulationError::InvalidInput(format!("the band has no {side}"), None)
+    SimulationError::InvalidInput(format!("the band has no fillable {side}"), None)
 }
 
 #[typetag::serde]
@@ -278,9 +287,9 @@ impl ProtocolSim for EkuboV3LimitOrdersState {
     ) -> Result<GetAmountOutResult, SimulationError> {
         let side = self.side(&token_in.address, &token_out.address)?;
         let walk = self.walk(side)?;
-        if walk.is_empty() {
-            return Err(no_liquidity(side));
-        }
+        let best = walk
+            .first()
+            .ok_or_else(|| no_liquidity(side))?;
         let amount_in: U256 = biguint_to_uint(&amount_in)?;
         if amount_in.is_zero() {
             return Err(SimulationError::InvalidInput("amount in is zero".to_string(), None));
@@ -293,6 +302,15 @@ impl ProtocolSim for EkuboV3LimitOrdersState {
             ));
         }
         let take = take(&walk, amount_in)?;
+        // With consumeAll the book keeps a sub-unit input. A split can still meet its
+        // aggregate minimum, so refuse this leg before it enters a route.
+        if take.filled.is_zero() {
+            let minimum = min_cost_for_one(best.price)?;
+            return Err(SimulationError::InvalidInput(
+                format!("amount in {amount_in} is below the cost of one output unit ({minimum})"),
+                None,
+            ));
+        }
         if !take.unspent.is_zero() {
             // `limits` is the largest input a take uses up.
             return Err(SimulationError::FatalError(format!(
@@ -336,13 +354,8 @@ impl ProtocolSim for EkuboV3LimitOrdersState {
         _tokens: &std::collections::HashMap<Bytes, Token>,
         _balances: &Balances,
     ) -> Result<(), TransitionError> {
-        for (name, value) in &delta.updated_attributes {
-            attributes::apply(self, name, Some(value)).map_err(TransitionError::DecodeError)?;
-        }
-        for name in &delta.deleted_attributes {
-            attributes::apply(self, name, None).map_err(TransitionError::DecodeError)?;
-        }
-        Ok(())
+        attributes::apply(self, &delta.updated_attributes, delta.deleted_attributes.iter())
+            .map_err(TransitionError::DecodeError)
     }
 
     fn clone_box(&self) -> Box<dyn ProtocolSim> {

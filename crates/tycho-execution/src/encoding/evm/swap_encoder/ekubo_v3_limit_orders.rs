@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use alloy::sol_types::SolValue as _;
+use alloy::{primitives::Address, sol_types::SolValue as _};
 use tycho_common::{models::Chain, Bytes};
 
 use crate::encoding::{
@@ -29,20 +29,31 @@ const MAX_LEVEL: i32 = 887228;
 #[derive(Clone)]
 pub struct EkuboV3LimitOrdersSwapEncoder {
     executor_address: Bytes,
+    limit_orders: Address,
 }
 
 impl SwapEncoder for EkuboV3LimitOrdersSwapEncoder {
     fn new(
         executor_address: Bytes,
         chain: Chain,
-        _config: Option<HashMap<String, String>>,
+        config: Option<HashMap<String, String>>,
     ) -> Result<Self, EncodingError> {
         if !EKUBO_V3_LIMIT_ORDERS_CHAINS.contains(&chain) {
             return Err(EncodingError::FatalError(format!(
                 "Ekubo V3 limit order swaps are not supported on {chain}"
             )));
         }
-        Ok(Self { executor_address })
+        let limit_orders = config
+            .as_ref()
+            .and_then(|config| config.get("limit_orders"))
+            .ok_or_else(|| {
+                EncodingError::FatalError("Missing Ekubo LimitOrders address".to_string())
+            })?
+            .parse::<Address>()
+            .map_err(|error| {
+                EncodingError::FatalError(format!("Invalid Ekubo LimitOrders address: {error}"))
+            })?;
+        Ok(Self { executor_address, limit_orders })
     }
 
     fn encode_swap(
@@ -52,6 +63,13 @@ impl SwapEncoder for EkuboV3LimitOrdersSwapEncoder {
     ) -> Result<Vec<u8>, EncodingError> {
         let min_level = level_attribute(swap, "min_level")?;
         let max_level = level_attribute(swap, "max_level")?;
+        // The executor's LimitOrders target is immutable and absent from the swap data.
+        if get_static_attribute(swap, "limit_orders")? != self.limit_orders.as_slice() {
+            return Err(EncodingError::InvalidInput(format!(
+                "the band does not belong to the executor's LimitOrders contract {}",
+                self.limit_orders
+            )));
+        }
         if min_level < MIN_LEVEL || max_level > MAX_LEVEL || min_level > max_level {
             return Err(EncodingError::InvalidInput(format!(
                 "the levels {min_level} to {max_level} are not a window within {MIN_LEVEL} to \
@@ -59,16 +77,28 @@ impl SwapEncoder for EkuboV3LimitOrdersSwapEncoder {
             )));
         }
 
+        // The book offsets signed levels by 2^23, a multiple of the 256 levels in a word.
+        if min_level >> 8 != max_level >> 8 {
+            return Err(EncodingError::InvalidInput(format!(
+                "levels {min_level} to {max_level} span more than one bitmap word"
+            )));
+        }
+
         // The component names the native token as the zero address, which sorts first as it
         // does in the book.
         let token_in = bytes_to_address(&swap.token_in().address)?;
         let token_out = bytes_to_address(&swap.token_out().address)?;
+        let router_tokens = (convert_to_router_token(token_in), convert_to_router_token(token_out));
+        if router_tokens.0 == router_tokens.1 {
+            return Err(EncodingError::InvalidInput(format!(
+                "a limit order band needs distinct tokens, got {token_in} and {token_out}"
+            )));
+        }
         // The taker pays token1 for the asks and token0 for the bids.
         let (start_level, limit_level) =
             if token_in > token_out { (min_level, max_level) } else { (max_level, min_level) };
 
-        let mut encoded = (convert_to_router_token(token_in), convert_to_router_token(token_out))
-            .abi_encode_packed();
+        let mut encoded = router_tokens.abi_encode_packed();
         // Both levels are within the contract's range, so the low three bytes of each are its
         // int24.
         encoded.extend_from_slice(&start_level.to_be_bytes()[1..]);
@@ -110,6 +140,7 @@ mod tests {
     use crate::encoding::{evm::utils::write_calldata_to_file, models::default_token};
 
     const PROTOCOL_SYSTEM: &str = "ekubo_v3_limit_orders";
+    const LIMIT_ORDERS: &str = "0x4595274Bb18Aaa81FEFCF9e4dbCB018dd0D4b05A";
     const ETH: &str = "0x0000000000000000000000000000000000000000";
     const USDC: &str = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48";
     const WBTC: &str = "0x2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599";
@@ -121,6 +152,7 @@ mod tests {
             id: String::from("0xa66163bb054a0387d267bc86cce7e6f6c8f44157f4cc4438bc90cf669df5aa17"),
             protocol_system: String::from(PROTOCOL_SYSTEM),
             static_attributes: HashMap::from([
+                ("limit_orders".to_string(), Bytes::from(LIMIT_ORDERS)),
                 ("min_level".to_string(), Bytes::from(min_level.to_vec())),
                 ("max_level".to_string(), Bytes::from(max_level.to_vec())),
             ]),
@@ -147,7 +179,8 @@ mod tests {
             group_token_out: token_out,
             origin: None,
         };
-        EkuboV3LimitOrdersSwapEncoder::new(Bytes::zero(20), Chain::Ethereum, None)?
+        let config = HashMap::from([("limit_orders".to_string(), LIMIT_ORDERS.to_string())]);
+        EkuboV3LimitOrdersSwapEncoder::new(Bytes::zero(20), Chain::Ethereum, Some(config))?
             .encode_swap(&swap, &encoding_context)
             .map(encode)
     }
@@ -224,6 +257,28 @@ mod tests {
     }
 
     #[rstest]
+    #[case::adjacent_words(-1, 0)]
+    #[case::two_words(-204544, -204288)]
+    fn test_encoder_rejects_multiple_bitmap_words(#[case] min: i32, #[case] max: i32) {
+        let band = eth_usdc_band(&min.to_be_bytes(), &max.to_be_bytes());
+        let result = encode_take(band, USDC, ETH);
+        assert!(
+            matches!(&result, Err(EncodingError::InvalidInput(message)) if message.contains("more than one bitmap word")),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn test_encoder_rejects_identical_tokens() {
+        let band = eth_usdc_band(&(-204544_i32).to_be_bytes(), &(-204289_i32).to_be_bytes());
+        let result = encode_take(band, USDC, USDC);
+        assert!(
+            matches!(&result, Err(EncodingError::InvalidInput(message)) if message.contains("distinct tokens")),
+            "{result:?}"
+        );
+    }
+
+    #[rstest]
     #[case::below_the_contract_range(-887229, -887041)]
     #[case::above_the_contract_range(887040, 887229)]
     #[case::reversed(-204289, -204544)]
@@ -270,6 +325,30 @@ mod tests {
     }
 
     #[test]
+    fn test_encoder_rejects_another_deployment() {
+        let mut band = mainnet_band();
+        band.static_attributes
+            .insert("limit_orders".to_string(), Bytes::from(WBTC));
+        assert!(matches!(encode_take(band, USDC, ETH), Err(EncodingError::InvalidInput(_))));
+    }
+
+    #[test]
+    fn test_encoder_requires_the_book_address() {
+        let mut band = mainnet_band();
+        band.static_attributes
+            .remove("limit_orders");
+        assert!(matches!(encode_take(band, USDC, ETH), Err(EncodingError::FatalError(_))));
+    }
+
+    #[rstest]
+    #[case::missing(None)]
+    #[case::malformed(Some(HashMap::from([("limit_orders".to_string(), "0x1234".to_string())])))]
+    fn test_encoder_refuses_invalid_config(#[case] config: Option<HashMap<String, String>>) {
+        let result = EkuboV3LimitOrdersSwapEncoder::new(Bytes::zero(20), Chain::Ethereum, config);
+        assert!(matches!(result, Err(EncodingError::FatalError(_))));
+    }
+
+    #[test]
     fn test_encoder_refuses_other_chains() {
         let result = EkuboV3LimitOrdersSwapEncoder::new(Bytes::zero(20), Chain::Base, None);
         assert!(matches!(
@@ -286,9 +365,14 @@ mod tests {
         let deployments: serde_json::Value =
             serde_json::from_str(include_str!("../../../../config/executor_deployments.json"))
                 .unwrap();
+        let config: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../config/protocol_specific_addresses.json"
+        ))
+        .unwrap();
         let mut deployed = Vec::new();
         for (chain, executors) in deployments.as_object().unwrap() {
-            if executors.get(PROTOCOL_SYSTEM).is_some() {
+            if let Some(executor) = executors.get(PROTOCOL_SYSTEM) {
+                assert_eq!(config[chain][PROTOCOL_SYSTEM]["limit_orders"], executor["args"][0]);
                 deployed.push(Chain::from_str(chain).unwrap());
             }
         }

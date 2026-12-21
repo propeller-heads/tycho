@@ -17,6 +17,20 @@ pub(super) const LEVEL_INDEX_OFFSET: i32 = 0x800000;
 /// The largest size of a cohort (`MAX_SIZE`), a `uint112`.
 pub(super) const MAX_SIZE: U256 = U256::from_limbs([u64::MAX, (1 << 48) - 1, 0, 0]);
 
+/// A component and its gas estimate cover a single bitmap word. The first
+/// and last words are clipped to the range of levels the contract accepts.
+pub(super) fn validate_band(min: i32, max: i32) -> Result<(), String> {
+    if min < MIN_LEVEL || max > MAX_LEVEL || min > max {
+        return Err(format!(
+            "the levels {min} to {max} are not a window within {MIN_LEVEL} to {MAX_LEVEL}"
+        ));
+    }
+    if (min + LEVEL_INDEX_OFFSET) >> 8 != (max + LEVEL_INDEX_OFFSET) >> 8 {
+        return Err(format!("levels {min} to {max} span more than one bitmap word"));
+    }
+    Ok(())
+}
+
 fn narrow(value: U512) -> Result<U256, SimulationError> {
     U256::uint_try_from(value)
         .map_err(|e| SimulationError::FatalError(format!("{value} does not fit uint256: {e}")))

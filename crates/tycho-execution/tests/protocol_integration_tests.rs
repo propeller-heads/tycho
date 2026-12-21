@@ -3635,6 +3635,10 @@ fn ekubo_v3_limit_orders_band() -> ProtocolComponent {
         id: String::from("0xa66163bb054a0387d267bc86cce7e6f6c8f44157f4cc4438bc90cf669df5aa17"),
         protocol_system: String::from("ekubo_v3_limit_orders"),
         static_attributes: HashMap::from([
+            (
+                String::from("limit_orders"),
+                Bytes::from("0x4595274Bb18Aaa81FEFCF9e4dbCB018dd0D4b05A"),
+            ),
             (String::from("min_level"), Bytes::from((-204544_i32).to_be_bytes().to_vec())),
             (String::from("max_level"), Bytes::from((-204289_i32).to_be_bytes().to_vec())),
         ]),

@@ -47,42 +47,50 @@ fn level_attribute(name: &str) -> Option<(Side, i32, Field)> {
         .then_some((side, level, field))
 }
 
-/// Sets the size the attribute `name` holds to `value`, or to zero when the attribute is deleted.
-/// An attribute that is not a level's is left alone, so a package that adds one does not break
-/// this decoder.
-pub(super) fn apply(
+/// Apply a snapshot or delta as a unit. Decode all changed sizes first so an invalid
+/// attribute cannot leave a partially updated band. Ignore unrelated attributes.
+pub(super) fn apply<'a>(
     state: &mut EkuboV3LimitOrdersState,
-    name: &str,
-    value: Option<&Bytes>,
+    updated: &HashMap<String, Bytes>,
+    deleted: impl ExactSizeIterator<Item = &'a String>,
 ) -> Result<(), String> {
-    let Some((side, level, field)) = level_attribute(name) else {
-        return Ok(());
-    };
-    if !(state.min_level..=state.max_level).contains(&level) {
-        return Err(format!(
-            "{name} is outside the band's levels {} to {}",
-            state.min_level, state.max_level
-        ));
-    }
-    let size = match value {
-        Some(value) => {
-            let size = U256::try_from_be_slice(value)
-                .ok_or_else(|| format!("{name} is {} bytes, more than a word", value.len()))?;
-            if size > MAX_SIZE {
-                return Err(format!("{name} is {size}, more than the contract's uint112 sizes"));
-            }
-            size
+    let mut changes = Vec::with_capacity(updated.len() + deleted.len());
+    let updates = updated
+        .iter()
+        .map(|(name, value)| (name, Some(value)));
+    for (name, value) in updates.chain(deleted.map(|name| (name, None))) {
+        let Some((side, level, field)) = level_attribute(name) else {
+            continue;
+        };
+        if !(state.min_level..=state.max_level).contains(&level) {
+            return Err(format!(
+                "{name} is outside the band's levels {} to {}",
+                state.min_level, state.max_level
+            ));
         }
-        None => U256::ZERO,
-    };
-    let levels = state.levels_mut(side);
-    let sizes = levels.entry(level).or_default();
-    match field {
-        Field::Remaining => sizes.remaining = size,
-        Field::Queued => sizes.queued = size,
+        let size = match value {
+            Some(value) => {
+                let size = U256::try_from_be_slice(value)
+                    .ok_or_else(|| format!("{name} is {} bytes, more than a word", value.len()))?;
+                if size > MAX_SIZE {
+                    return Err(format!("{name} is {size}, more than the contract's uint112 sizes"));
+                }
+                size
+            }
+            None => U256::ZERO,
+        };
+        changes.push((side, level, field, size));
     }
-    if *sizes == Level::default() {
-        levels.remove(&level);
+    for (side, level, field, size) in changes {
+        let levels = state.levels_mut(side);
+        let sizes = levels.entry(level).or_default();
+        match field {
+            Field::Remaining => sizes.remaining = size,
+            Field::Queued => sizes.queued = size,
+        }
+        if *sizes == Level::default() {
+            levels.remove(&level);
+        }
     }
     Ok(())
 }
