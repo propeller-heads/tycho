@@ -1,3 +1,11 @@
+## [0.571.3](https://github.com/propeller-heads/tycho/compare/0.571.2...0.571.3) (2026-12-21)
+
+
+### Bug Fixes
+
+* **ci:** send X-Artifact-By when publishing the protocol dashboard ([f31f6dd](https://github.com/propeller-heads/tycho/commit/f31f6dd3e97f9cfd06212ee7c44527bcab9be963))
+* **ci:** stop publishing the protocol dashboard from pull requests ([e8a7755](https://github.com/propeller-heads/tycho/commit/e8a7755da0e8fd28559624dda85097fb5a7f7f9d))
+
 ## [0.571.2](https://github.com/propeller-heads/tycho/compare/0.571.1...0.571.2) (2026-12-18)
 
 
