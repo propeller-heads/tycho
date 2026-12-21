@@ -14,8 +14,8 @@
 //!
 //! `get_limits` reports an input whose swap pays at most what the PSM can pay out of the token out,
 //! and so does not revert, whether it lands at the projected timestamp or a second either side of
-//! it. What the PSM can pay out is the custodian's balance and, for USDC while the pocket is not
-//! the PSM, at most the pocket's allowance to the PSM. The rate only rises between oracle updates,
+//! it. What the PSM can pay out is [`SparkPsm3State::payout_bound`]. The rate only rises between
+//! oracle updates,
 //! so each limit is the exact bound on the input at the neighbouring second whose rate pays the
 //! most for it:
 //! - into sUSDS (USDC -> sUSDS, USDS -> sUSDS), where a lower rate pays more, one second before the
@@ -204,12 +204,14 @@ impl Direction {
     ///
     /// Those swaps all ran with the pocket the PSM. While the pocket is external, the PSM pays USDC
     /// with `transferFrom(pocket)`, which also reads and spends the pocket's allowance, and no
-    /// such swap has run on chain. USDS -> USDC and sUSDS -> USDC then take the observed maximum
-    /// plus the gas the external pocket adds, plus 5%, rounded up to the next 100. The cold probe
-    /// (`SparkPsm3ColdGasProbe`, same file and forks) measures that increment: it moves the pocket
-    /// out and approves it in an earlier transaction, then measures the swap as the first call of
-    /// its transaction, with the PSM, the oracle, both tokens and every slot cold and a receiver
-    /// holding no USDC (Base / Arbitrum; pocket the PSM, then external):
+    /// such swap had run on chain up to Base block 73384132 and Arbitrum block 535399447: neither
+    /// PSM emitted a `PocketSet` before them. Once one runs, measure it here. USDS -> USDC and
+    /// sUSDS -> USDC then take the observed maximum plus the gas the external pocket adds, plus 5%,
+    /// rounded up to the next 100. The cold probe (`SparkPsm3ColdGasProbe`, same file and forks)
+    /// measures that increment: it moves the pocket out and approves it in an earlier transaction,
+    /// then measures the swap as the first call of its transaction, with the PSM, the oracle, both
+    /// tokens and every slot cold and a receiver holding no USDC (Base / Arbitrum; pocket the PSM,
+    /// then external):
     /// - USDS -> USDC: 81,225 / 81,177, then 89,308 / 89,260.
     /// - sUSDS -> USDC: 91,014 / 91,748, then 99,097 / 99,831.
     ///
@@ -459,9 +461,7 @@ pub(super) fn decode_balance(token: &Bytes, balance: &Bytes) -> Result<U256, Str
 /// USDC and USDS trade 1:1 after decimal rescaling. Legs with sUSDS trade at the oracle's
 /// conversion rate. The oracle extrapolates that rate from its `SUSDSData` to the block
 /// timestamp, and the state prices at the execution block's (see the module documentation).
-/// What the PSM can pay out of the token out bounds every direction: the custodian's balance, and
-/// while the pocket is not the PSM, for USDC, also the pocket's allowance to the PSM, since the PSM
-/// then pays USDC with `transferFrom(pocket)`.
+/// What the PSM can pay out of the token out ([`Self::payout_bound`]) bounds every direction.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SparkPsm3State {
     /// The PSM's address, from which the component id derives ([`component_id`]).
@@ -503,14 +503,15 @@ impl UsdcCustodian {
     /// The custodian after a delta that carries `pocket` and `allowance` where they changed.
     ///
     /// # Errors
-    /// When the delta moves the pocket to another address than the PSM and the current pocket
-    /// without its allowance, which the indexer emits in every block that moves the pocket.
+    /// A `MissingAttribute` when the delta moves the pocket to another address than the PSM and
+    /// the current pocket without its allowance, which the indexer emits in every block that
+    /// moves the pocket.
     fn after_delta(
         self,
         psm: Address,
         pocket: Option<Address>,
         allowance: Option<U256>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, TransitionError> {
         let current = match self {
             Self::Psm => psm,
             Self::Pocket { address, .. } => address,
@@ -523,9 +524,10 @@ impl UsdcCustodian {
             (Some(allowance), _) => allowance,
             (None, Self::Pocket { allowance, .. }) if pocket == current => allowance,
             (None, _) => {
-                return Err(format!(
-                "the pocket moves to {pocket} without attribute {USDC_POCKET_ALLOWANCE_ATTRIBUTE}"
-            ))
+                return Err(TransitionError::MissingAttribute(format!(
+                    "the pocket moves to {pocket} without attribute \
+                     {USDC_POCKET_ALLOWANCE_ATTRIBUTE}"
+                )))
             }
         };
         Ok(Self::Pocket { address: pocket, allowance })
@@ -712,8 +714,7 @@ impl SparkPsm3State {
     }
 
     /// The largest input whose quote at `conversion` pays at most [`Self::payout_bound`] of the
-    /// token out. Past it the payout reverts: the token refuses to move more than the custodian
-    /// holds, and FiatToken a `transferFrom` past the pocket's allowance.
+    /// token out. Past it the payout reverts.
     fn payout_bound_in(
         &self,
         direction: Direction,
@@ -837,8 +838,8 @@ impl ProtocolSim for SparkPsm3State {
     ///
     /// # Errors
     /// `InvalidInput` for a token the PSM does not hold, the same token twice or a zero input; a
-    /// `RecoverableError` for an input paying more than the PSM can pay out of the token out (the
-    /// custodian's balance and, for USDC from an external pocket, its allowance to the PSM) at the
+    /// `RecoverableError` for an input paying more than the PSM can pay out of the token out
+    /// ([`Self::payout_bound`]) at the
     /// state's timestamp or a second before it (into sUSDS, past the limit), an oracle revert or a
     /// zero rate; a `FatalError` into sUSDS at a timestamp of `0`.
     fn get_amount_out(
@@ -883,8 +884,7 @@ impl ProtocolSim for SparkPsm3State {
     }
 
     /// The limit of the direction (see `# Limits` in the module documentation) and what the PSM can
-    /// pay out of the token out: the custodian's balance, and for USDC while the pocket is not the
-    /// PSM, at most the pocket's allowance to the PSM.
+    /// pay out of the token out ([`Self::payout_bound`]).
     ///
     /// That bound is an upper bound on the output, which the limit input may fall short of by
     /// dust. The PSM floors each output, so no input pays exactly the bound when the output is
@@ -913,8 +913,9 @@ impl ProtocolSim for SparkPsm3State {
     /// attribute.
     ///
     /// # Errors
-    /// A `DecodeError` for a value of the wrong width, or for a delta that moves the pocket to an
-    /// address other than the PSM and the current pocket without its `usdc_pocket_allowance`.
+    /// A `DecodeError` for a value of the wrong width. A `MissingAttribute` for a delta that moves
+    /// the pocket to an address other than the PSM and the current pocket without its
+    /// `usdc_pocket_allowance`.
     fn delta_transition(
         &mut self,
         delta: ProtocolStateDelta,
@@ -941,10 +942,9 @@ impl ProtocolSim for SparkPsm3State {
         }
 
         let AttributeValues { ssr, chi, rho, pocket, usdc_pocket_allowance } = values;
-        let usdc_custodian = self
-            .usdc_custodian
-            .after_delta(self.psm, pocket, usdc_pocket_allowance)
-            .map_err(TransitionError::DecodeError)?;
+        let usdc_custodian =
+            self.usdc_custodian
+                .after_delta(self.psm, pocket, usdc_pocket_allowance)?;
         self.oracle.ssr = ssr.unwrap_or(self.oracle.ssr);
         self.oracle.chi = chi.unwrap_or(self.oracle.chi);
         self.oracle.rho = rho.unwrap_or(self.oracle.rho);
@@ -2130,6 +2130,12 @@ mod tests {
     /// unit past it. The pocket's USDC equals the pinned USDC balance. The state
     /// quotes the same amounts, refuses one unit past the bound, spends the allowance by the
     /// payout, and reports min(balance, allowance) as the maximum output.
+    ///
+    /// The last column is the limit input, `max_in`, and `received_at_max_in`, what it pays at the
+    /// fork block. Into USDC from USDS they are `at_bound` and its payout. Out of sUSDS the limit
+    /// is the largest input whose `previewSwapExactIn` at the fork block, with the timestamp one
+    /// second later, pays at most min(pocket USDC, allowance); one unit more pays one unit over
+    /// (eth_call with a `time` block override, Base 62720000 and Arbitrum 527850000).
     #[rstest]
     #[case::base_usds_under_allowance(
         Deployment::Base,
@@ -2137,7 +2143,8 @@ mod tests {
         "USDS->USDC",
         "1000000000",
         "399992527313999999999999",
-        "399992527313"
+        "399992527313",
+        ("399992527313999999999999", "399992527313")
     )]
     #[case::base_susds_under_allowance(
         Deployment::Base,
@@ -2145,7 +2152,8 @@ mod tests {
         "sUSDS->USDC",
         "1117731507",
         "357861010957564897693580",
-        "399992527313"
+        "399992527313",
+        ("357861010534343587922432", "399992526840")
     )]
     #[case::base_usds_lower_allowance(
         Deployment::Base,
@@ -2153,7 +2161,8 @@ mod tests {
         "USDS->USDC",
         "1000000000",
         "99998131828999999999999",
-        "99998131828"
+        "99998131828",
+        ("99998131828999999999999", "99998131828")
     )]
     #[case::base_susds_lower_allowance(
         Deployment::Base,
@@ -2161,7 +2170,8 @@ mod tests {
         "sUSDS->USDC",
         "1117731507",
         "89465252739838559044069",
-        "99998131828"
+        "99998131828",
+        ("89465252634033231600754", "99998131710")
     )]
     #[case::base_usds_balance_binds(
         Deployment::Base,
@@ -2169,7 +2179,8 @@ mod tests {
         "USDS->USDC",
         "1000000000",
         "999981318284999999999999",
-        "999981318284"
+        "999981318284",
+        ("999981318284999999999999", "999981318284")
     )]
     #[case::base_susds_balance_binds(
         Deployment::Base,
@@ -2177,7 +2188,8 @@ mod tests {
         "sUSDS->USDC",
         "1117731507",
         "894652527393912244233951",
-        "999981318284"
+        "999981318284",
+        ("894652526335858969806082", "999981317102")
     )]
     #[case::arbitrum_usds_under_allowance(
         Deployment::Arbitrum,
@@ -2185,7 +2197,8 @@ mod tests {
         "USDS->USDC",
         "1000000000",
         "3999838261388999999999999",
-        "3999838261388"
+        "3999838261388",
+        ("3999838261388999999999999", "3999838261388")
     )]
     #[case::arbitrum_susds_under_allowance(
         Deployment::Arbitrum,
@@ -2193,7 +2206,8 @@ mod tests {
         "sUSDS->USDC",
         "1117731374",
         "3578532690282643404526481",
-        "3999838261388"
+        "3999838261388",
+        ("3578532686050521866089650", "3999838256658")
     )]
     #[case::arbitrum_usds_lower_allowance(
         Deployment::Arbitrum,
@@ -2201,7 +2215,8 @@ mod tests {
         "USDS->USDC",
         "1000000000",
         "999959565347999999999999",
-        "999959565347"
+        "999959565347",
+        ("999959565347999999999999", "999959565347")
     )]
     #[case::arbitrum_susds_lower_allowance(
         Deployment::Arbitrum,
@@ -2209,7 +2224,8 @@ mod tests {
         "sUSDS->USDC",
         "1117731374",
         "894633172571331853142781",
-        "999959565347"
+        "999959565347",
+        ("894633171513301468532780", "999959564165")
     )]
     #[case::arbitrum_usds_balance_binds(
         Deployment::Arbitrum,
@@ -2217,7 +2233,8 @@ mod tests {
         "USDS->USDC",
         "1000000000",
         "9999595653470999999999999",
-        "9999595653470"
+        "9999595653470",
+        ("9999595653470999999999999", "9999595653470")
     )]
     #[case::arbitrum_susds_balance_binds(
         Deployment::Arbitrum,
@@ -2225,7 +2242,8 @@ mod tests {
         "sUSDS->USDC",
         "1117731374",
         "8946331725705266507293880",
-        "9999595653470"
+        "9999595653470",
+        ("8946331715124962661203391", "9999595641645")
     )]
     fn test_usdc_out_of_an_external_pocket_matches_the_fork_replay(
         #[case] deployment: Deployment,
@@ -2234,6 +2252,7 @@ mod tests {
         #[case] received_below: &str,
         #[case] at_bound: &str,
         #[case] received_at_bound: &str,
+        #[case] (max_in, received_at_max_in): (&str, &str),
     ) {
         let state = with_external_pocket(deployment, allowance);
         let (token_in, token_out) = pair(&state, pair_name);
@@ -2260,20 +2279,18 @@ mod tests {
             state.get_amount_out(&at_bound + 1u8, &token_in, &token_out),
             Err(SimulationError::RecoverableError(ref message)) if message.contains("exceeds")
         ));
-        let payout_bound = u(allowance).min(state.usdc.balance);
-        let (max_in, max_out) = state
+        let (limit_in, max_out) = state
             .get_limits(token_in.address.clone(), token_out.address.clone())
             .unwrap();
-        assert_eq!(max_out, u256_to_biguint(payout_bound));
-        if pair_name == "USDS->USDC" {
-            assert_eq!(max_in, at_bound);
-        } else {
-            // Out of sUSDS the limit is the bound a second later, at most `ssr - 1` lower.
-            assert!(max_in <= at_bound && max_in > &at_bound - &at_bound / 1_000_000u32);
-            assert!(state
-                .get_amount_out(max_in, &token_in, &token_out)
-                .is_ok());
-        }
+        assert_eq!(max_out, u256_to_biguint(u(received_at_bound)));
+        assert_eq!(limit_in, u256_to_biguint(u(max_in)));
+        assert_eq!(
+            state
+                .get_amount_out(limit_in, &token_in, &token_out)
+                .unwrap()
+                .amount,
+            u256_to_biguint(u(received_at_max_in))
+        );
     }
 
     /// Every method quotes USDC out of an external pocket: `query_pool_swap` caps the trade at
@@ -2375,7 +2392,7 @@ mod tests {
             }
             Err(()) => {
                 assert!(
-                    matches!(result, Err(TransitionError::DecodeError(ref message))
+                    matches!(result, Err(TransitionError::MissingAttribute(ref message))
                         if message.contains(USDC_POCKET_ALLOWANCE_ATTRIBUTE)),
                     "{result:?}"
                 );
