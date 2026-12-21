@@ -55,14 +55,7 @@ modules:
       - source: sf.ethereum.type.v2.Block
       - store: store_pools
     output:
-      type: proto:tycho.evm.v1.BlockBalanceDeltas
-
-  - name: store_pools_balances
-    kind: store
-    updatePolicy: add
-    valueType: bigint
-    inputs:
-      - map: map_balance_changes
+      type: proto:tycho.evm.v1.BlockEntityChanges
 
   - name: map_ticks_changes
     kind: map
@@ -136,8 +129,6 @@ modules:
       - map: map_pools_created
       - map: map_events
       - map: map_balance_changes
-      - store: store_pools_balances
-        mode: deltas
       - map: map_ticks_changes
       - store: store_ticks_liquidity
       - map: map_liquidity_changes

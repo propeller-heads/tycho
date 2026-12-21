@@ -36,7 +36,7 @@ pub fn map_events(block: eth::Block, pools_store: StoreGetProto<Pool>) -> Events
 }
 
 // `Collect`, `Flash` and `Skim` are not decoded: they change no liquidity, tick, price or plugin
-// setting, and balances come from `Transfer` logs.
+// setting, and balances come from the pool's reserves.
 // The symmetric `else if let Some(..)` chain reads better here than the `?` form clippy wants.
 #[allow(clippy::question_mark)]
 fn maybe_pool_event(log: &Log, tx: &TransactionTrace) -> Option<PoolEvent> {

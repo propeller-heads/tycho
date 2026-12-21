@@ -14,7 +14,6 @@ use substreams::{
 use substreams_ethereum::pb::eth::v2::{self as eth};
 use substreams_helper::hex::Hexable;
 use tycho_substreams::{
-    balances::aggregate_balances_changes,
     block_storage::get_block_storage_changes,
     entrypoint::create_entrypoint,
     prelude::{entry_point_params::TraceData, *},
@@ -75,8 +74,7 @@ pub fn map_protocol_changes(
     block: eth::Block,
     created_pools: BlockEntityChanges,
     events: Events,
-    balances_map_deltas: BlockBalanceDeltas,
-    balances_store_deltas: StoreDeltas,
+    balance_changes: BlockEntityChanges,
     ticks_map_deltas: TickDeltas,
     ticks_store: StoreGetBigInt,
     pool_liquidity_changes: LiquidityChanges,
@@ -90,7 +88,12 @@ pub fn map_protocol_changes(
     let modules = modules_named(&params.modules).unwrap_or_else(|error| panic!("{error}"));
     let mut transaction_changes: HashMap<_, TransactionChangesBuilder> = HashMap::new();
 
-    for change in created_pools.changes.into_iter() {
+    // Pool creations first: a balance of a pool created in the same transaction follows them.
+    for change in created_pools
+        .changes
+        .into_iter()
+        .chain(balance_changes.changes)
+    {
         let tx = change.tx.as_ref().unwrap();
         let builder = transaction_changes
             .entry(tx.index)
@@ -114,24 +117,6 @@ pub fn map_protocol_changes(
                 builder.add_balance_change(bc);
             });
     }
-
-    // Balance changes are gathered by the `StoreDelta` based on pool events creating
-    // `BlockBalanceDeltas`. These are merged onto the existing map of tx changes, inserting a new
-    // one if it doesn't exist.
-    aggregate_balances_changes(balances_store_deltas, balances_map_deltas)
-        .into_iter()
-        .for_each(|(_, (tx, balances))| {
-            let builder = transaction_changes
-                .entry(tx.index)
-                .or_insert_with(|| TransactionChangesBuilder::new(&tx));
-            balances
-                .values()
-                .for_each(|token_bc_map| {
-                    token_bc_map
-                        .values()
-                        .for_each(|bc| builder.add_balance_change(bc))
-                });
-        });
 
     // Insert tick changes. An Algebra tick stays initialized, and bounds swap steps, while its
     // gross liquidity is positive, so a tick is created and deleted on its gross liquidity and

@@ -143,7 +143,7 @@ src/modules/       the pool modules, numbered by the stage of their first module
   1_map_pool_created.rs               components from the factory's Pool events
   2_store_pools.rs                    each pool's tokens
   3_map_events.rs                     the pool events the later modules read
-  3_map_and_store_balance_changes.rs  balances from Transfer logs
+  3_map_balance_changes.rs            balances from the pool's reserves slot
   4_map_and_store_ticks.rs            net and gross liquidity per tick
   4_map_and_store_liquidity.rs        active liquidity
   4_store_pool_plugins.rs             each pool's plugin, and the reverse
