@@ -9,12 +9,13 @@ use crate::encoding::{
             BAIBAI_FALLBACK_PROTOCOL_SYSTEM, BAIBAI_PROTOCOL_SYSTEM,
             BEBOP_FALLBACK_PROTOCOL_SYSTEM, DEFAULT_EXECUTORS_JSON, EFFICIENT_PROP_PROTOCOL_SYSTEM,
             ELFOMOFI_FALLBACK_PROTOCOL_SYSTEM, ELFOMOFI_PROTOCOL_SYSTEM, FALLBACK_KEY,
-            FALLBACK_PREFIX, HANJI_FALLBACK_PROTOCOL_SYSTEM, HANJI_PROTOCOL_SYSTEM,
-            HASHFLOW_FALLBACK_PROTOCOL_SYSTEM, LIQUORICE_FALLBACK_PROTOCOL_SYSTEM,
-            METRIC_FALLBACK_PROTOCOL_SYSTEM, NATIVE_FALLBACK_PROTOCOL_SYSTEM,
-            NATIVE_WRAPPER_PROTOCOL_SYSTEM, PRICE_LEVEL_STREAM_KEY, PRICE_LEVEL_STREAM_PREFIX,
-            PROTOCOL_SPECIFIC_CONFIG, SIGNED_QUOTE_FALLBACK_PROTOCOL_SYSTEMS, SLIPSTREAMS_FORKS,
-            SUBSIDY_KEY, UNISWAP_V2_FORKS, UNISWAP_V3_FORKS,
+            FALLBACK_PREFIX, FLAMM_PROTOCOL_SYSTEM, HANJI_FALLBACK_PROTOCOL_SYSTEM,
+            HANJI_PROTOCOL_SYSTEM, HASHFLOW_FALLBACK_PROTOCOL_SYSTEM,
+            LIQUORICE_FALLBACK_PROTOCOL_SYSTEM, METRIC_FALLBACK_PROTOCOL_SYSTEM,
+            NATIVE_FALLBACK_PROTOCOL_SYSTEM, NATIVE_WRAPPER_PROTOCOL_SYSTEM,
+            PRICE_LEVEL_STREAM_KEY, PRICE_LEVEL_STREAM_PREFIX, PROTOCOL_SPECIFIC_CONFIG,
+            SIGNED_QUOTE_FALLBACK_PROTOCOL_SYSTEMS, SLIPSTREAMS_FORKS, SUBSIDY_KEY,
+            UNISWAP_V2_FORKS, UNISWAP_V3_FORKS,
         },
         subsidy::SubsidyEncoder,
         swap_encoder::{
@@ -318,8 +319,11 @@ impl SwapEncoderRegistry {
                 Box::new(PropAMMSwapEncoder::new(executor_address, self.chain, config)?)
             }
             // The Biconomy venue on Base implements the same IPropAMM interface, indexed natively
-            // instead of through the price level stream.
-            "biconomy" => Box::new(PropAMMSwapEncoder::new(executor_address, self.chain, config)?),
+            // instead of through the price level stream. Efficient pools (`pamm:flamm`) take the
+            // same route: each pool finds the input the router sends it.
+            "biconomy" | FLAMM_PROTOCOL_SYSTEM => {
+                Box::new(PropAMMSwapEncoder::new(executor_address, self.chain, config)?)
+            }
             // Each Efficient PropAMM listing door is its own IPropAMM venue, named by the
             // component's `pamm_address`.
             EFFICIENT_PROP_PROTOCOL_SYSTEM => {
@@ -538,6 +542,21 @@ mod tests {
         );
     }
 
+    /// On Base the Efficient pools encode through the generic pAMM encoder against the
+    /// PropAMMExecutor Base already runs for its native IPropAMM venue and listing doors.
+    #[test]
+    fn test_flamm_resolves_to_the_base_propamm_executor() {
+        /// The PropAMMExecutor on Base.
+        const PROPAMM_EXECUTOR: &str = "0xF30f4c985fCA63913f421F78058031FA6514eF7f";
+        let registry = SwapEncoderRegistry::new_with_defaults(Chain::Base).unwrap();
+
+        let flamm = registry
+            .get_encoder(FLAMM_PROTOCOL_SYSTEM)
+            .expect("Base configures the Efficient pools' executor");
+
+        assert_eq!(flamm.executor_address(), &Bytes::from(PROPAMM_EXECUTOR));
+    }
+
     /// On Base the listing doors encode through the generic pAMM encoder against the
     /// PropAMMExecutor Base already runs for its native IPropAMM venue.
     #[test]
@@ -553,9 +572,9 @@ mod tests {
         assert_eq!(doors.executor_address(), &Bytes::from(PROPAMM_EXECUTOR));
     }
 
-    /// On Base the listing doors are an alias of the chain's one PropAMMExecutor, the one its
-    /// native IPropAMM venue deploys: at its address in the executor addresses, the deployment
-    /// registry and the test addresses, with no deployment of their own.
+    /// On Base both the listing doors and Efficient pools are aliases of the chain's one
+    /// PropAMMExecutor, the one its native IPropAMM venue deploys: at its address in the executor
+    /// addresses, the deployment registry and the test addresses, with no deployment of their own.
     #[test]
     fn test_efficient_prop_is_listed_as_an_alias_of_the_base_propamm_executor() {
         let config = |name: &str| -> serde_json::Value {
@@ -585,12 +604,15 @@ mod tests {
         assert_eq!(door, &addresses["base"][base]);
         assert_eq!(&listed[EFFICIENT_PROP_PROTOCOL_SYSTEM], door);
         assert_eq!(tests["base"][EFFICIENT_PROP_PROTOCOL_SYSTEM], tests["base"][base]);
+        assert_eq!(&addresses["base"][FLAMM_PROTOCOL_SYSTEM], door);
+        assert_eq!(&listed[FLAMM_PROTOCOL_SYSTEM], door);
+        assert_eq!(tests["base"][FLAMM_PROTOCOL_SYSTEM], tests["base"][base]);
     }
 
     /// BNB Chain, Arbitrum and Robinhood do not yet have a deployed mainnet PropAMMExecutor, so
-    /// their default registries resolve no encoder for `pamm:efficient_prop`. Once a
-    /// PropAMMExecutor is configured in the executor addresses JSON, `PropAMMSwapEncoder` accepts
-    /// those chains and builds cleanly.
+    /// their default registries resolve no encoder for `pamm:efficient_prop` or `pamm:flamm`.
+    /// Once a PropAMMExecutor is configured in the executor addresses JSON, `PropAMMSwapEncoder`
+    /// accepts those chains and builds cleanly for both protocol systems.
     #[test]
     fn test_efficient_prop_has_no_default_executor_on_pending_chains() {
         const TEST_EXECUTOR: &str = "0x41c4c22b718Af74c42AEBd9eae99929F5F322039";
@@ -602,15 +624,25 @@ mod tests {
                     .is_none(),
                 "{chain} must not list an unverified PropAMMExecutor by default"
             );
+            assert!(
+                registry
+                    .get_encoder(FLAMM_PROTOCOL_SYSTEM)
+                    .is_none(),
+                "{chain} must not list an unverified PropAMMExecutor by default"
+            );
 
-            let config = format!(r#"{{"{chain}":{{"pamm:efficient_prop":"{TEST_EXECUTOR}"}}}}"#);
+            let config = format!(
+                r#"{{"{chain}":{{"pamm:efficient_prop":"{TEST_EXECUTOR}","pamm:flamm":"{TEST_EXECUTOR}"}}}}"#
+            );
             let configured = SwapEncoderRegistry::new(chain)
                 .add_default_encoders(Some(config))
                 .unwrap();
-            let encoder = configured
-                .get_encoder(EFFICIENT_PROP_PROTOCOL_SYSTEM)
-                .unwrap_or_else(|| panic!("{chain} must build pamm:efficient_prop when configured"));
-            assert_eq!(encoder.executor_address(), &Bytes::from(TEST_EXECUTOR));
+            for system in [EFFICIENT_PROP_PROTOCOL_SYSTEM, FLAMM_PROTOCOL_SYSTEM] {
+                let encoder = configured
+                    .get_encoder(system)
+                    .unwrap_or_else(|| panic!("{chain} must build {system} when configured"));
+                assert_eq!(encoder.executor_address(), &Bytes::from(TEST_EXECUTOR));
+            }
         }
     }
 
