@@ -58,8 +58,8 @@ fn absolute_balances(
     Ok(balances)
 }
 
-/// `usdc.balanceOf(owner)` after the current block, by eth_call. Panics when the call fails, a
-/// provider fault.
+/// `usdc.balanceOf(owner)` after the current block, by eth_call. Panics when the call reverts or
+/// its output does not decode, which FiatToken's plain `balanceOf` view never does.
 fn usdc_balance_of(config: &Config, owner: Vec<u8>) -> BigInt {
     let call = BalanceOf { owner };
     call.call(config.usdc.to_vec())

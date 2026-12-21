@@ -73,6 +73,14 @@ holds USDS and sUSDS, and its pocket holds USDC (`_getAssetCustodian`). The pack
 ERC-20 `Transfer` logs of the three tokens into and out of those holders, so donations count. A
 self-transfer nets to zero. None of the three tokens rebases.
 
+All three tokens are upgradeable proxies, so this model holds for their current implementations
+only. USDC is a `FiatTokenProxy` (see Component). USDS and sUSDS are UUPS ERC-1967 proxies whose
+`_authorizeUpgrade` is `auth`: Base USDS `0x820c…21dc` and sUSDS `0x5875…467a` (implementations
+`0x191c…ad5e` and `0x982f…dec8`), Arbitrum USDS `0x6491…876b` and sUSDS `0xddb4…7610`
+(implementations `0x8479…bec3` and `0x5aee…28e7`), all checked at Base block 73384093 and Arbitrum
+block 535399413. Their implementations move balances only with a `Transfer` log; after an upgrade,
+re-check that before trusting the balances.
+
 `setPocket` moves the old pocket's whole USDC balance to the new pocket, which may already hold
 USDC. So in a block with a `PocketSet`, the package skips USDC transfers and sets the USDC balance
 to the new pocket's post-block `balanceOf`, read by eth_call. Besides the allowance reads (see
