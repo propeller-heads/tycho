@@ -5724,23 +5724,7 @@ impl SparkPsm3Deployment {
             BigUint::from_str(min_amount_out).unwrap(),
             swaps,
         );
-        let encoded = get_tycho_router_encoder(self.chain)
-            .encode_solutions(vec![solution.clone()])
-            .unwrap()
-            .remove(0);
-        let calldata = encode_tycho_router_call(
-            self.chain.id(),
-            &encoded,
-            &solution,
-            &self.chain.native_token().address,
-            None,
-            0,
-            &Bytes::zero(20),
-            &BigUint::ZERO,
-        )
-        .unwrap()
-        .data;
-        write_calldata_to_file(name, &encode(calldata));
+        write_solution_calldata(name, self.chain, &solution, None, 0);
     }
 }
 

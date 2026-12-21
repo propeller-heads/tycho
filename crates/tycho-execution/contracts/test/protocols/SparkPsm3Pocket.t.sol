@@ -2,10 +2,12 @@ pragma solidity ^0.8.26;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {TestUtils} from "../TestUtils.sol";
-import {TychoRouterTestSetup} from "../TychoRouterTestSetup.sol";
 import {SparkPsm3Executor} from "@src/executors/SparkPsm3Executor.sol";
-import {SparkPsm3Deployment} from "../deployments/SparkPsm3.sol";
-import {IPSM3Preview, SparkPsm3Deployments} from "./SparkPsm3.t.sol";
+import {
+    IPSM3Preview,
+    SparkPsm3Deployments,
+    SparkPsm3RouterTestBase
+} from "./SparkPsm3.t.sol";
 
 /// The blocks the external-pocket tests fork at, which the `spark_psm3` state tests pin
 /// (`BASE_PIN` and `ARB_PIN` in crates/tycho-simulation/src/evm/protocol/spark_psm3/state.rs).
@@ -14,9 +16,10 @@ abstract contract SparkPsm3PocketForks is SparkPsm3Deployments {
     uint256 internal constant ARBITRUM_POCKET_FORK_BLOCK = 527_850_000;
 }
 
-/// USDC paid out of an external pocket, through the executor. No PSM has moved its pocket on
-/// chain, so each test moves it as the owner can (`setPocket`, which moves the PSM's USDC to the
-/// pocket) and has the pocket approve the PSM. The PSM then pays USDC with
+/// USDC paid out of an external pocket, through the executor. Neither PSM had moved its pocket on
+/// chain up to Base block 73384132 and Arbitrum block 535399447 (no `PocketSet`), so each test
+/// moves it as the owner can (`setPocket`, which moves the PSM's USDC to the pocket) and has the
+/// pocket approve the PSM. The PSM then pays USDC with
 /// `transferFrom(pocket, receiver)`, which FiatToken bounds by both the pocket's balance and its
 /// allowance to the PSM. Each test swaps 1000 tokens, the largest input that pays at most
 /// min(balance, allowance) (`atBound`), and one unit more, which reverts.
@@ -55,7 +58,7 @@ abstract contract SparkPsm3PocketExecutorTestBase is
         );
         uint256 allowance = usdc.allowance(EXTERNAL_POCKET, _psm);
         uint256 balance = usdc.balanceOf(EXTERNAL_POCKET);
-        _fund(assetIn, amountIn);
+        _fundExecutor(address(_executor), assetIn, amountIn);
 
         _executor.swap(
             amountIn, _data(assetIn, SparkPsm3Executor.Asset.Usdc), BOB
@@ -64,12 +67,6 @@ abstract contract SparkPsm3PocketExecutorTestBase is
         assertEq(usdc.balanceOf(BOB), expected);
         assertEq(usdc.allowance(EXTERNAL_POCKET, _psm), allowance - expected);
         assertEq(usdc.balanceOf(EXTERNAL_POCKET), balance - expected);
-    }
-
-    function _fund(SparkPsm3Executor.Asset assetIn, uint256 amountIn) internal {
-        deal(_token(assetIn), address(_executor), amountIn);
-        vm.prank(address(_executor));
-        IERC20(_token(assetIn)).approve(_psm, amountIn);
     }
 
     /// @dev Moves the pocket out with `allowance`, then from that same state swaps 1000 tokens
@@ -101,7 +98,7 @@ abstract contract SparkPsm3PocketExecutorTestBase is
             _preview(assetIn, SparkPsm3Executor.Asset.Usdc, atBound + 1),
             outAtBound + 1
         );
-        _fund(assetIn, atBound + 1);
+        _fundExecutor(address(_executor), assetIn, atBound + 1);
         vm.expectRevert(bytes("SafeERC20/transfer-from-failed"));
         _executor.swap(
             atBound + 1, _data(assetIn, SparkPsm3Executor.Asset.Usdc), BOB
@@ -264,17 +261,9 @@ contract SparkPsm3PocketExecutorArbitrumTest is
 /// The router pays USDC out of an external pocket: a single swap at the allowance bound fills,
 /// and one unit past it reverts.
 abstract contract SparkPsm3PocketRouterTestBase is
-    TychoRouterTestSetup,
-    SparkPsm3PocketForks,
-    SparkPsm3Deployment
+    SparkPsm3RouterTestBase,
+    SparkPsm3PocketForks
 {
-    function _select() internal virtual;
-
-    function setUp() public override {
-        _select();
-        super.setUp();
-    }
-
     /// @dev Swaps `amountIn` USDS to USDC through `singleSwap` as BOB, with the pocket external
     ///      and its allowance `allowance`.
     function _routeUsdsToUsdc(uint256 allowance, uint256 amountIn)

@@ -85,7 +85,7 @@ re-check that before trusting the balances.
 USDC. So in a block with a `PocketSet`, the package skips USDC transfers and sets the USDC balance
 to the new pocket's post-block `balanceOf`, read by eth_call. Besides the allowance reads (see
 Component, `usdc_pocket_allowance`), this is the package's only RPC call. No `PocketSet` was
-emitted on either chain up to Base block 62724798 and Arbitrum block 527853203.
+emitted on either chain up to Base block 73384132 and Arbitrum block 535399447.
 
 The balance store is a `set_sum` store: the seeds and the `PocketSet` read set a balance, and
 transfers add to it.

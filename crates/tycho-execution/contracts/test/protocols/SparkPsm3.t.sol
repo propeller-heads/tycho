@@ -91,6 +91,18 @@ abstract contract SparkPsm3Deployments is Constants {
         return abi.encodePacked(uint8(assetIn), uint8(assetOut));
     }
 
+    /// @dev Gives `executor` `amountIn` of the token in and approves the PSM for it, as the
+    ///      router does before it calls the executor.
+    function _fundExecutor(
+        address executor,
+        SparkPsm3Executor.Asset assetIn,
+        uint256 amountIn
+    ) internal {
+        deal(_token(assetIn), executor, amountIn);
+        vm.prank(executor);
+        IERC20(_token(assetIn)).approve(_psm, amountIn);
+    }
+
     /// Moves the pocket to `pocket` as the PSM's owner does (`setPocket`, which moves the PSM's
     /// USDC there) and has it approve the PSM for `allowance`. The PSM then pays USDC with
     /// `transferFrom(pocket, receiver)`. Returns the pocket's USDC balance.
@@ -121,16 +133,6 @@ abstract contract SparkPsm3ExecutorTestBase is TestUtils, SparkPsm3Deployments {
         assertEq(IPSM3Preview(_psm).pocket(), _psm);
     }
 
-    /// @dev Gives the executor `amountIn` of the token in and approves the PSM for it, as the
-    ///      router does before it calls the executor.
-    function _fundExecutor(SparkPsm3Executor.Asset assetIn, uint256 amountIn)
-        internal
-    {
-        deal(_token(assetIn), address(_executor), amountIn);
-        vm.prank(address(_executor));
-        IERC20(_token(assetIn)).approve(_psm, amountIn);
-    }
-
     /// @dev Swaps `amountIn` through the executor and checks the receiver gets exactly the PSM's
     ///      own quote, the PSM gets the whole input and the executor keeps nothing.
     function _swap(
@@ -141,7 +143,7 @@ abstract contract SparkPsm3ExecutorTestBase is TestUtils, SparkPsm3Deployments {
         address tokenIn = _token(assetIn);
         address tokenOut = _token(assetOut);
         uint256 expected = _preview(assetIn, assetOut, amountIn);
-        _fundExecutor(assetIn, amountIn);
+        _fundExecutor(address(_executor), assetIn, amountIn);
         uint256 outBefore = IERC20(tokenOut).balanceOf(BOB);
         uint256 psmInBefore = IERC20(tokenIn).balanceOf(_psm);
 
@@ -260,7 +262,7 @@ abstract contract SparkPsm3ExecutorTestBase is TestUtils, SparkPsm3Deployments {
         uint256 inventory =
             IERC20(_token(SparkPsm3Executor.Asset.Usdc)).balanceOf(_psm);
         uint256 amountIn = (inventory + 1) * 1e12;
-        _fundExecutor(SparkPsm3Executor.Asset.Usds, amountIn);
+        _fundExecutor(address(_executor), SparkPsm3Executor.Asset.Usds, amountIn);
         vm.expectRevert(bytes("SafeERC20/transfer-failed"));
         _executor.swap(
             amountIn,
