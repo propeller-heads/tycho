@@ -290,13 +290,16 @@ fn count_key(pool_id: &str, kind: EventKind) -> String {
     format!("pool:{pool_id}:{}", kind as i32)
 }
 
-/// Parses a `set_sum` store value, `set:<n>` or `sum:<n>`.
+/// Parses a `set_sum` store value: `set:<n>` or `sum:<n>` as written in the current segment, or
+/// the bare `<n>` that Substreams leaves once it has merged the store.
 fn parse_set_sum(raw: &[u8]) -> Result<BigInt, Error> {
     let value = std::str::from_utf8(raw)?;
-    let (_, number) = value
-        .split_once(':')
-        .ok_or_else(|| Error::msg(format!("`{value}` is not a set_sum value")))?;
-    Ok(BigInt::from_str(number)?)
+    let number = value
+        .strip_prefix("set:")
+        .or_else(|| value.strip_prefix("sum:"))
+        .unwrap_or(value);
+    BigInt::from_str(number)
+        .map_err(|e| Error::msg(format!("`{value}` is not a set_sum value: {e}")))
 }
 
 /// Splits `protocolFee` into its zero-for-one (lower 12 bits) and one-for-zero (next 12 bits)
@@ -396,5 +399,11 @@ mod tests {
     fn test_parse_set_sum() {
         assert_eq!(parse_set_sum(b"sum:-42").unwrap(), BigInt::from(-42));
         assert_eq!(parse_set_sum(b"set:7").unwrap(), BigInt::from(7));
+        // A merged store holds the bare number: Unichain's store_liquidity at block 17200000.
+        assert_eq!(
+            parse_set_sum(b"11459984068220803972").unwrap(),
+            BigInt::from_str("11459984068220803972").unwrap()
+        );
+        assert!(parse_set_sum(b"add:7").is_err());
     }
 }
