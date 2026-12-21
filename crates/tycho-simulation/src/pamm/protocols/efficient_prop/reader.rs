@@ -5476,6 +5476,51 @@ mod tests {
         }
     }
 
+    /// Custody dust on an 18-decimal credit listing (`fillable = 63 wei` or small residual
+    /// balances) must still probe across the full token scale up to `~953k` whole tokens while
+    /// preserving fine probes just above `fillable`, strictly increasing and deduplicated.
+    #[test]
+    fn reach_probes_with_custody_dust_cover_token_scale_and_fine_steps() {
+        let token_probe = probe(18);
+        let one_token = U256::from(10u64).pow(U256::from(18u64));
+        let top_scale = token_probe >> 20usize;
+
+        for dust in [1u64, 63u64, 100_000_000_000_000u64] {
+            let side =
+                OpenSide { fillable: U256::from(dust), probe: token_probe, ..OpenSide::default() };
+            let probes = reach_probes(&side);
+            let step_unit = (side.fillable >> 6usize).max(U256::from(1u8));
+            assert!(
+                probes
+                    .iter()
+                    .all(|size| *size > side.fillable),
+                "every probe must exceed fillable {dust}: {probes:?}"
+            );
+            assert!(
+                probes
+                    .windows(2)
+                    .all(|window| window[0] < window[1]),
+                "probes must be strictly increasing and deduplicated for dust {dust}: {probes:?}"
+            );
+            assert_eq!(
+                probes.first().copied(),
+                Some(side.fillable + step_unit),
+                "fine probe just above fillable {dust} must be preserved: {probes:?}"
+            );
+            assert!(
+                probes
+                    .iter()
+                    .any(|size| *size > one_token),
+                "dust {dust} must include token-scale probes well above 1e18: {probes:?}"
+            );
+            assert_eq!(
+                probes.last().copied(),
+                Some(top_scale),
+                "dust {dust} must reach full token-scale top (~953k tokens): {probes:?}"
+            );
+        }
+    }
+
     /// Source id `0` is the unset sentinel and is never approved as a listing's primary source,
     /// even if `0` appears in `price_sources`.
     #[test]

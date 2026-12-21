@@ -2005,6 +2005,8 @@ mod tests {
         let amount_out = swap.amount_out();
         assert!(amount_in > &amount(500_000_000_000_000_000));
         assert!(amount_in < &amount(1_000_000_000_000_000_000));
+        assert_eq!(amount_in, &BigUint::from(666_666_666_332_665_330u128));
+        assert_eq!(amount_out, &amount(1_995_999_999));
         assert_eq!(
             amount_out,
             &state
@@ -2158,6 +2160,91 @@ mod tests {
             matches!(pool_target, Err(SimulationError::InvalidInput(_, None))),
             "{pool_target:?}"
         );
+    }
+
+    /// A flat 18-decimal-to-8-decimal ladder whose endpoints both land in integer-floor sawtooth
+    /// troughs still resolves the exact clearing tooth peak instead of failing with
+    /// `InvalidInput`.
+    #[test]
+    fn query_pool_swap_rescues_sawtooth_trough_on_flat_low_decimal_ladder() {
+        use tycho_common::models::Chain;
+
+        let dai = Token::new(&Bytes::from([0xda; 20]), "DAI", 18, 0, &[], Chain::Ethereum, 100);
+        let wbtc = Token::new(&Bytes::from([0x22; 20]), "WBTC", 8, 0, &[], Chain::Ethereum, 100);
+        let mut state = named_state();
+        state.base_token = dai.clone();
+        state.quote_token = wbtc.clone();
+        state.bid = Ladder::new(
+            vec![
+                (U256::from(100_000_000_000_000_000_000u128), U256::from(103_092u64)),
+                (U256::from(10_000_000_000_000_000_000_000u128), U256::from(10_309_278u64)),
+            ],
+            None,
+        )
+        .unwrap();
+        let limit_num = 1_030_925u128;
+        let limit_den = 1_000_000_000_000_000_000_000u128;
+        let params = QueryPoolSwapParams::new(
+            dai.clone(),
+            wbtc.clone(),
+            trade_limit(limit_num, limit_den, None, Some(274_001_500_000_000_000_000)),
+        );
+
+        let swap = state.query_pool_swap(&params).unwrap();
+
+        assert_eq!(swap.amount_in(), &BigUint::from(274_000_533_501_467_129_034u128));
+        assert_eq!(swap.amount_out(), &amount(282_474));
+        let num = BigUint::from(limit_num);
+        let den = BigUint::from(limit_den);
+        assert!(swap.amount_out() * &den >= swap.amount_in() * &num);
+        let next_in = swap.amount_in() + BigUint::from(1u32);
+        let next_out = state
+            .get_amount_out(next_in.clone(), &dai, &wbtc)
+            .unwrap()
+            .amount;
+        assert!(next_out * &den < next_in * &num);
+    }
+
+    /// Zero limit numerator/denominator and negative or non-finite tolerances are rejected with
+    /// `InvalidInput`.
+    #[test]
+    fn query_pool_swap_rejects_zero_limit_numerator_and_invalid_tolerance() {
+        use tycho_common::simulation::protocol_sim::Price;
+
+        let state = named_state();
+        let valid_limit = Price::new(
+            BigUint::from(2_990_000_000u64),
+            BigUint::from(1_000_000_000_000_000_000u64),
+        );
+        let cases = [
+            (
+                "zero numerator",
+                Price::new(BigUint::ZERO, BigUint::from(1_000_000_000_000_000_000u64)),
+                0.0,
+            ),
+            ("zero denominator", Price::new(BigUint::from(2_990_000_000u64), BigUint::ZERO), 0.0),
+            ("negative tolerance", valid_limit.clone(), -0.01),
+            ("NaN tolerance", valid_limit.clone(), f64::NAN),
+            ("infinite tolerance", valid_limit.clone(), f64::INFINITY),
+            ("negative infinite tolerance", valid_limit, f64::NEG_INFINITY),
+        ];
+
+        for (label, limit, tolerance) in cases {
+            let result = state.query_pool_swap(&QueryPoolSwapParams::new(
+                weth(),
+                usdc(),
+                SwapConstraint::TradeLimitPrice {
+                    limit,
+                    tolerance,
+                    min_amount_in: None,
+                    max_amount_in: None,
+                },
+            ));
+            assert!(
+                matches!(result, Err(SimulationError::InvalidInput(_, None))),
+                "{label} must fail with InvalidInput: {result:?}"
+            );
+        }
     }
 
     /// Extreme token decimals producing a non-finite or non-positive ratio are refused.
