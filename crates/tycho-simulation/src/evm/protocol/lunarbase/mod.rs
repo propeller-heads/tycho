@@ -58,6 +58,7 @@ mod tests {
             head_block: 100,
             twap_guard_enabled: false,
             twap_threshold_ppm: 0,
+            twap_block_volume: Default::default(),
         }
     }
 

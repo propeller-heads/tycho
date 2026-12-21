@@ -44,7 +44,7 @@ partner execution assumes that the Pool has whitelisted the Tycho router.
 
 ## State schema and quote compatibility
 
-Package 0.2.0 requires the corresponding Tycho simulator using
+Package 0.2.0 and later require the corresponding Tycho simulator using
 `lunarbase-pmm-math` 0.4.1. The Pool's v0.4 punishment affects the current trade;
 successful swaps also change stored directional fees for subsequent quotes.
 
@@ -73,12 +73,22 @@ with a helper that reads a Uniswap V3 TWAP and pool liquidity
 ([#2030](https://github.com/propeller-heads/tycho/issues/2030)). The helper is not
 modelled, so the simulator refuses those inputs and caps `get_limits` there. An input
 crosses the threshold when its value in `token_y` exceeds
-`floor(wealth * twap_threshold_ppm / 1e6)`. `wealth` is `reserve_y` plus `reserve_x`,
-both valued at the anchor with two Q96 floors.
+`floor(wealth * twap_threshold_ppm / 1e6)`. `wealth` is `reserve_y` plus `reserve_x`
+valued in `token_y` at the anchor with two Q96 floors.
+
+Since implementation `0xeb6f8848…` at block 138750940, the BSC Pool also adds the value
+already swapped in the same direction in the current block, kept in slot `…0303`, before
+comparing with the threshold. The simulator counts the volume of its own simulated swaps
+in the state returned by `get_amount_out`, and a new block resets it; it applies this on
+both chains, which on Base can only refuse fills. Volume from other transactions earlier in
+the same block is not indexed, so a quote can still exceed what the Pool pays there.
 
 The Pool emits an event with the unpublished topic `0x2ff7b839…966d` when it writes
 the guard configuration. Its data words are the Uniswap pool, the helper, the reference
-token, the window, an unused word and the threshold. Every observed write of the guard
+token, the window, a tolerance and the threshold. The slot packs the reference token (bits
+0–159), the window (uint32, bits 160–191), the tolerance (uint32, bits 192–223) and the
+threshold (bits 224–255). The tolerance only changes the helper's output, which the
+simulator never uses, so it is not indexed; it is zero on both chains. Every observed write of the guard
 slot `0x3bf4445d…0302` came with this event: Base 61189172 and 64132080, BSC 134946027
 and 136557773. Read-only `eth_call` overrides at Base 63929152 show that quotes stay
 native when the window or the reference token is zero, and that a zero threshold with both
@@ -90,8 +100,9 @@ slot again.
 The threshold formula matches historical quote boundaries on Base at 63929152
 (both directions) and 64500032. Read-only traces at Base 73316800 and BSC 140636133
 show the helper first runs one unit above the formula's cap, in both directions. The cap
-gives up size the pool may fill natively: at 5.1704% on Base it was 1,700 USDC at
-block 64500032; BSC's threshold at block 140633401 is 1.8693%.
+is conservative and gives up sizes the helper would still price natively. At Base 64132080
+it stops USDC inputs at 1,498.672771 USDC, while read-only quotes continue without a break
+to 15,235.294227 USDC and return zero above. BSC's threshold at block 140633401 is 1.8693%.
 
 Fee-accounting buckets remain unindexed. Reserve transitions assume standard
 tokens and sufficient capacity for all fees to be credited to their buckets.
@@ -140,6 +151,11 @@ expected byte widths. At bootstrap it verifies the actual parent block hash once
 when consuming each pool's snapshot, seeds the complete
 attributes and active reserve balances, then applies the bootstrap block's events.
 A mismatched parent hash stops indexing.
+
+Since the guard upgrades, a snapshot must take both guard attributes from slot
+`0x3bf4445d…0302` at the parent block. Set `twap_guard_enabled` to `0x01` when the window
+and the reference token are both non-zero, and `twap_threshold_ppm` to bits 224–255. A
+snapshot that leaves the guard off for a guarded pool over-quotes large inputs.
 
 Without `bootstrap_states`, initialization starts paused with zero price, reserves,
 fees and maximum punishment, and block delay two. These defaults are appropriate

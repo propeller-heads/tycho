@@ -94,8 +94,8 @@ pub fn decode_lunarbase_state_log(
 
     if log.topics.first().map(Vec::as_slice) == Some(topics::TWAP_GUARD_SET.as_slice()) {
         // The signature is unpublished. Six data words: Uniswap pool, helper, reference token,
-        // window, an unused word and the threshold in ppm. The pool packs the reference token,
-        // a 64-bit window and a 32-bit threshold into one slot.
+        // window, tolerance and threshold in ppm, the last four packed into one slot. The
+        // tolerance only scales the helper's output, which the simulator refuses to quote.
         let Ok::<[u8; 192], _>(data) = log.data.as_slice().try_into() else {
             return Err(LogDecodeError::Decode {
                 event: "TwapGuardSet",
@@ -109,7 +109,7 @@ pub fn decode_lunarbase_state_log(
             });
         }
         let reference_token = word_value(&data, 2, 20, "TwapGuardSet.referenceToken")?;
-        let window = word_value(&data, 3, 8, "TwapGuardSet.window")?;
+        let window = word_value(&data, 3, 4, "TwapGuardSet.window")?;
         let threshold = word_value(&data, 5, 4, "TwapGuardSet.thresholdPpm")?;
         // eth_call overrides at Base 63929152: a zero window or reference token leaves quotes
         // native, while a zero threshold with both set applies the TWAP adjustment to every input.
@@ -531,7 +531,7 @@ mod tests {
         }
         for (byte, field) in [
             (187, "TwapGuardSet.thresholdPpm"),
-            (119, "TwapGuardSet.window"),
+            (123, "TwapGuardSet.window"),
             (75, "TwapGuardSet.referenceToken"),
         ] {
             let mut wide = twap_guard_log();

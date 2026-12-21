@@ -3,7 +3,7 @@
   "pool": "0x00007904d186680c709519e71f4dc3e2df8f1b99",
   "quote_caller": "0x7f3d12bbafb8955e51b3ab9588b34c8ad95bda4e",
   "provenance": {
-    "twap_guard": "twap_guard_enabled and twap_threshold_ppm come from guard slot 0x3bf4445d3b122585696962966a4b4a362ad9b24f7e61362e4aff8c184eac0302 (reference token bits 0-159, window bits 160-223, ppm bits 224-255), read with eth_getStorageAt at the snapshot block. The whole slot was zero, so the guard was off.",
+    "twap_guard": "twap_guard_enabled and twap_threshold_ppm come from guard slot 0x3bf4445d3b122585696962966a4b4a362ad9b24f7e61362e4aff8c184eac0302 (reference token bits 0-159, window uint32 bits 160-191, tolerance uint32 bits 192-223, ppm bits 224-255), read with eth_getStorageAt at the snapshot block. The whole slot was zero, so the guard was off.",
     "rpc_endpoint": "https://bsc-rpc.publicnode.com",
     "source": "Observed JSON-RPC responses from block-pinned eth_call, eth_getStorageAt, eth_getBlockByNumber and eth_getLogs.",
     "canonicality_check": "Parent block hash was re-read after collection and matched; bootstrap header parentHash matched the snapshot block hash.",
