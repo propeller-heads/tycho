@@ -112,7 +112,9 @@ where
     <D as EngineDatabaseInterface>::Error: Debug,
 {
     let state = fetch_pool_state(pool, resolver_address, vm)?;
-    let state = FluidV1::new(
+    let liquidity =
+        read_liquidity_state(pool, FluidV1::sorted_liquidity_token_keys(token0, token1), vm)?;
+    Ok(FluidV1::new(
         pool,
         token0,
         token1,
@@ -122,9 +124,8 @@ where
         state.center_price,
         state.fee,
         state.sync_time,
-    );
-    let liquidity = read_liquidity_state(pool, state.liquidity_token_keys(), vm)?;
-    Ok(state.with_liquidity(liquidity))
+        liquidity,
+    ))
 }
 
 /// Fluid Liquidity, at the same address on every chain Fluid runs on.
