@@ -3013,7 +3013,8 @@ mod test {
 
     #[rstest]
     #[case::fluid_pause(&[1], true)]
-    #[case::indexer_tracing_error(&[2], true)]
+    #[case::indexer_tracing_error(&[2], false)]
+    #[case::indexer_metadata_error(&[3], false)]
     #[case::zero(&[0], false)]
     #[case::empty(&[], false)]
     fn test_delta_transition_sets_paused(#[case] value: &[u8], #[case] expected: bool) {
