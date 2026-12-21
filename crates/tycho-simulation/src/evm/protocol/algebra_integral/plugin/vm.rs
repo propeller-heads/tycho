@@ -172,10 +172,12 @@ impl PluginHandler for VmPlugin {
                     {
                         parse_solidity_error_message(data)
                     }
+                    // `Display` gives only the variant's name; `Debug` keeps its payload, such
+                    // as the account a storage error is missing.
                     SimulationEngineError::StorageError(_) |
                     SimulationEngineError::OutOfGas(..) |
                     SimulationEngineError::TransactionError { .. } |
-                    SimulationEngineError::TraceError(_) => err.to_string(),
+                    SimulationEngineError::TraceError(_) => format!("{err:?}"),
                 };
                 SimulationError::RecoverableError(format!(
                     "algebra plugin {plugin} beforeSwap failed for pool {pool}: {reason}"
@@ -578,6 +580,27 @@ mod tests {
             panic!("expected a recoverable error, got {error:?}");
         };
         assert!(message.contains("swaps paused"), "{message}");
+    }
+
+    #[test]
+    fn missing_account_is_named() {
+        let (pool, plugin) = (Address::repeat_byte(0xA7), Address::repeat_byte(0xA8));
+        let unloaded = Address::repeat_byte(0xA6);
+        // PUSH20 unloaded, BALANCE, POP: reads an account the DB does not hold.
+        let mut code = vec![0x73];
+        code.extend_from_slice(unloaded.as_slice());
+        code.extend_from_slice(&[0x31, 0x50]);
+        code.extend_from_slice(&selector_plugin_code(beforeSwapCall::SELECTOR));
+        load_pool_and_plugin(pool, plugin, code, HashMap::new());
+
+        let error = plugin_at(pool, plugin, BEFORE_SWAP_FLAG)
+            .quote(&swap(true), &StorageOverrides::new())
+            .expect_err("a hook reading an unloaded account should not quote");
+
+        let SimulationError::RecoverableError(message) = error else {
+            panic!("expected a recoverable error, got {error:?}");
+        };
+        assert!(message.contains(&format!("MissingAccount({unloaded:#x})")), "{message}");
     }
 
     #[rstest]
