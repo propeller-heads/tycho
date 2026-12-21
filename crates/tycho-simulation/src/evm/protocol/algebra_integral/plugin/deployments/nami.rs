@@ -163,40 +163,56 @@ mod tests {
     /// Every build a beacon has pointed at gets Nami's handler, with the AntiSniper gate only
     /// for the builds that contain the module and the fee sources of its own chain, each read as
     /// the market it follows. On Ethereum a build with no entry would be served by the generic VM
-    /// handler instead, so the handler's type is checked too. The sources are the contracts pools
-    /// name on chain, written out rather than read from the `FEE_SOURCES_*` lists.
+    /// handler instead, so the handler's type is checked too. The builds are the implementations
+    /// the beacons have pointed at, and the sources the contracts pools name, both read on chain
+    /// and written out rather than taken from the `PLUGINS_*` and `FEE_SOURCES_*` lists.
     #[rstest]
     #[case::ethereum(
         Chain::Ethereum,
-        &PLUGINS_ETHEREUM,
+        &[
+            address!("7360C8207AdD8B8dd0332831A19c20bba6e3CABD"),
+            address!("5312F83B99f0055A9DF784Cab0D9a31D7f919d9E"),
+        ],
         false,
         address!("A7f5e79C7c88A917993dd4785dA700214C4429a6"),
         GOLD_FEE
     )]
     #[case::base(
         Chain::Base,
-        &PLUGINS_BASE,
+        &[
+            address!("d1dfA0aEDE1dd17153457d8D8C7C042B8e37a642"),
+            address!("1DEc404fD7431B2a05b9c57600E44f2969A8cF2E"),
+        ],
         false,
         address!("146669E5670c08730599ED8182AC979c5d04E5d2"),
         NYSE_FEE
     )]
     #[case::base_anti_sniper(
         Chain::Base,
-        &ANTI_SNIPER_PLUGINS_BASE,
+        &[
+            address!("9c5D328a1bDdb841E889d1976670F3C0C153D037"),
+            address!("5438F824dAFCD2436020c880A9e0222617E29F80"),
+        ],
         true,
         address!("146669E5670c08730599ED8182AC979c5d04E5d2"),
         NYSE_FEE
     )]
     #[case::robinhood_nyse(
         Chain::Robinhood,
-        &PLUGINS_ROBINHOOD,
+        &[
+            address!("1a2898f77957B9C5B7bAfD29a2dAFBA4404b6874"),
+            address!("62930C50B0bB7f9942f6f448083340cFa265964C"),
+        ],
         false,
         address!("622B1971F9792A2d410B14b8108d5481c1D2C362"),
         NYSE_FEE
     )]
     #[case::robinhood_gold(
         Chain::Robinhood,
-        &PLUGINS_ROBINHOOD,
+        &[
+            address!("1a2898f77957B9C5B7bAfD29a2dAFBA4404b6874"),
+            address!("62930C50B0bB7f9942f6f448083340cFa265964C"),
+        ],
         false,
         address!("55B8ca9B7B6679458C84Ee32e7F0741130a28040"),
         GOLD_FEE
