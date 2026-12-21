@@ -1,7 +1,7 @@
 use std::{collections::HashMap, str::FromStr};
 
 use alloy_primitives::Address;
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use itertools::Itertools;
 use substreams::{
     pb::substreams::StoreDeltas,
@@ -240,10 +240,9 @@ fn triggers(config: &Config, pocket: Address, log: &eth::v2::Log) -> bool {
 }
 
 /// The balance a `store_component_balances` delta leaves. `store_value` is the `set_sum` store's
-/// `<set|sum>:<decimal>`. A negative balance means a transfer the package missed. This function
-/// emits it as zero, as `tycho_substreams::balances::aggregate_balances_changes` does, and logs
-/// it. Fails when the value is not UTF-8, has no `:`, or its amount is not a decimal integer, or
-/// when [`parse_balance_key`] fails on the key.
+/// `<set|sum>:<decimal>`. Fails when the value is not UTF-8, has no `:`, or its amount is not a
+/// decimal integer, when the amount is negative, which only a missed transfer or a wrong seed
+/// leaves, or when [`parse_balance_key`] fails on the key.
 fn balance_change(store_key: &str, store_value: &[u8]) -> Result<BalanceChange> {
     let value = std::str::from_utf8(store_value)
         .map_err(|_not_utf8| anyhow!("balance store value of {store_key} is not UTF-8"))?;
@@ -253,12 +252,11 @@ fn balance_change(store_key: &str, store_value: &[u8]) -> Result<BalanceChange> 
     let amount = BigInt::from_str(amount).map_err(|_not_decimal| {
         anyhow!("balance store value {value}: amount is not a decimal integer")
     })?;
-    let amount = if amount < BigInt::zero() {
-        substreams::log::info!("negative balance {} for {}, emitted as zero", amount, store_key);
-        BigInt::zero()
-    } else {
-        amount
-    };
+    if amount < BigInt::zero() {
+        bail!(
+            "negative balance {amount} for {store_key}: a transfer was missed or a seed is wrong"
+        );
+    }
     let (component_id, token) = parse_balance_key(store_key)?;
     Ok(BalanceChange {
         token,
@@ -787,13 +785,13 @@ mod tests {
     }
 
     #[test]
-    fn test_balance_change_clamps_a_negative_balance_to_zero() {
+    fn test_balance_change_rejects_a_negative_balance() {
         let key = balance_key(ID, &USDS);
         assert_eq!(
             balance_change(&key, b"sum:-5")
-                .unwrap()
-                .balance,
-            vec![0]
+                .unwrap_err()
+                .to_string(),
+            format!("negative balance -5 for {key}: a transfer was missed or a seed is wrong")
         );
     }
 
