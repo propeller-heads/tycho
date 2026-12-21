@@ -256,9 +256,9 @@ fn decode_foreign_log(log: &eth::Log, tx_hash: &[u8]) -> Option<ForeignLog> {
         .map(|e| (e.id, EventKind::Initialize, (0, 0)))
         .or_else(|| Swap::match_and_decode(log).map(|e| (e.id, EventKind::Swap, (0, 0))))
         .or_else(|| {
-            ModifyLiquidity::match_and_decode(log).map(|e| {
-                (e.id, EventKind::ModifyLiquidity, (e.tick_lower.into(), e.tick_upper.into()))
-            })
+            let e = ModifyLiquidity::match_and_decode(log)?;
+            let ticks = (tick(&e.tick_lower)?, tick(&e.tick_upper)?);
+            Some((e.id, EventKind::ModifyLiquidity, ticks))
         })
         .or_else(|| {
             ProtocolFeeUpdated::match_and_decode(log)
@@ -273,6 +273,17 @@ fn decode_foreign_log(log: &eth::Log, tx_hash: &[u8]) -> Option<ForeignLog> {
         tick_lower,
         tick_upper,
     })
+}
+
+/// A tick field as `i32`, or `None` when it does not fit. The decoder does not check the `int24`
+/// range, and any contract can emit a `PoolManager` event signature with any value. A tick outside
+/// `i32` made the packages before the fix panic rather than index the log, so such a log changed
+/// no state; a tick that fits `i32` but not `int24` was indexed and is kept.
+fn tick(value: &BigInt) -> Option<i32> {
+    if *value < BigInt::from(i32::MIN) || *value > BigInt::from(i32::MAX) {
+        return None;
+    }
+    Some(value.to_i32())
 }
 
 fn count_key(pool_id: &str, kind: EventKind) -> String {
@@ -321,6 +332,64 @@ mod tests {
     fn test_split_protocol_fee() {
         // 0x064_0C8: one-for-zero 100 (0x064), zero-for-one 200 (0x0C8).
         assert_eq!(split_protocol_fee(0x0640C8), (200, 100));
+    }
+
+    const MODIFY_LIQUIDITY_TOPIC: &str =
+        "f208f4912782fd25c7f114ca3723a2d5dd6f3bcc3ac8db5af63baa85f711d5ec";
+
+    /// A `ModifyLiquidity` log whose tick words are the given 32-byte words.
+    fn modify_liquidity_log(tick_lower: [u8; 32], tick_upper: [u8; 32]) -> eth::Log {
+        let mut data = Vec::with_capacity(128);
+        data.extend_from_slice(&tick_lower);
+        data.extend_from_slice(&tick_upper);
+        data.extend_from_slice(&[0u8; 64]);
+        eth::Log {
+            address: vec![0x11; 20],
+            topics: vec![
+                hex::decode(MODIFY_LIQUIDITY_TOPIC).unwrap(),
+                vec![0x22; 32],
+                [vec![0u8; 12], vec![0x33; 20]].concat(),
+            ],
+            data,
+            ..Default::default()
+        }
+    }
+
+    fn word(value: i64) -> [u8; 32] {
+        let mut word = if value < 0 { [0xff; 32] } else { [0u8; 32] };
+        word[24..].copy_from_slice(&value.to_be_bytes());
+        word
+    }
+
+    #[test]
+    fn test_decode_foreign_log_reads_ticks() {
+        // Ticks outside int24 that fit i32 were indexed before the fix, so they are kept.
+        for (tick_lower, tick_upper) in [
+            (-887272, 887272),
+            (-(1 << 23) - 1, 1 << 23),
+            (i64::from(i32::MIN), i64::from(i32::MAX)),
+        ] {
+            let log =
+                decode_foreign_log(&modify_liquidity_log(word(tick_lower), word(tick_upper)), &[])
+                    .expect("a ModifyLiquidity log with ticks that fit i32 decodes");
+            assert_eq!(log.kind(), EventKind::ModifyLiquidity);
+            assert_eq!(
+                (i64::from(log.tick_lower), i64::from(log.tick_upper)),
+                (tick_lower, tick_upper)
+            );
+        }
+    }
+
+    #[test]
+    fn test_decode_foreign_log_skips_ticks_outside_i32() {
+        // Any contract can emit the topic with tick words that do not fit i32.
+        for (tick_lower, tick_upper) in
+            [(word(1 << 31), word(0)), (word(0), word(-(1 << 31) - 1)), ([0x7f; 32], word(0))]
+        {
+            assert!(
+                decode_foreign_log(&modify_liquidity_log(tick_lower, tick_upper), &[]).is_none()
+            );
+        }
     }
 
     #[test]
