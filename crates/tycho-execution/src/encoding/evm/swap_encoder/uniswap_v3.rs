@@ -65,6 +65,7 @@ impl SwapEncoder for UniswapV3SwapEncoder {
 mod tests {
     use alloy::hex::encode;
     use num_bigint::{BigInt, BigUint};
+    use rstest::rstest;
     use tycho_common::models::protocol::ProtocolComponent;
 
     use super::*;
@@ -72,22 +73,57 @@ mod tests {
         evm::swap_encoder::uniswap_v3::UniswapV3SwapEncoder,
         models::{default_token, Swap},
     };
-    #[test]
-    fn test_encode_uniswap_v3() {
-        let fee = BigInt::from(500);
-        let encoded_pool_fee = Bytes::from(fee.to_signed_bytes_be());
-        let mut static_attributes: HashMap<String, Bytes> = HashMap::new();
-        static_attributes.insert("fee".into(), Bytes::from(encoded_pool_fee.to_vec()));
 
-        let usv3_pool = ProtocolComponent {
-            id: String::from("0x88e6A0c2dDD26FEEb64F039a2c41296FcB3f5640"),
+    /// The encoder left-pads the `fee` static attribute, which the Substreams packages emit with
+    /// `BigInt::to_signed_bytes_be`, to the 3-byte fee field. Forks such as Lista V3 enable fees
+    /// below every Uniswap V3 `FeeAmount` (fee 2 is the single byte `02`); the executor never
+    /// reads the fee, so they encode like any other.
+    #[rstest]
+    #[case::uniswap_v3_fee_500(
+        500,
+        "0x88e6A0c2dDD26FEEb64F039a2c41296FcB3f5640",
+        "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+        "0x6b175474e89094c44da98b954eedeac495271d0f",
+        concat!(
+            "c02aaa39b223fe8d0a0e5c4f27ead9083c756cc2", // in token
+            "6b175474e89094c44da98b954eedeac495271d0f", // out token
+            "0001f4",                                   // fee
+            "88e6a0c2ddd26feeb64f039a2c41296fcb3f5640", // pool id
+            "00",                                       // zero for one
+        )
+    )]
+    // Lista V3 USDT/USDC fee 2 pool on BSC; USDC -> USDT is one for zero.
+    #[case::lista_v3_fee_2_below_fee_amount(
+        2,
+        "0x46eE2C5F2b9De7C6e08Ffe3Bde8Dd88A46D6f568",
+        "0x8ac76a51cc950d9822d68b83fe1ad97b32cd580d",
+        "0x55d398326f99059ff775485246999027b3197955",
+        concat!(
+            "8ac76a51cc950d9822d68b83fe1ad97b32cd580d", // in token
+            "55d398326f99059ff775485246999027b3197955", // out token
+            "000002",                                   // fee
+            "46ee2c5f2b9de7c6e08ffe3bde8dd88a46d6f568", // pool id
+            "00",                                       // zero for one
+        )
+    )]
+    fn test_encode_uniswap_v3(
+        #[case] fee: u32,
+        #[case] pool_id: &str,
+        #[case] token_in: &str,
+        #[case] token_out: &str,
+        #[case] expected: &str,
+    ) {
+        let mut static_attributes: HashMap<String, Bytes> = HashMap::new();
+        static_attributes.insert("fee".into(), Bytes::from(BigInt::from(fee).to_signed_bytes_be()));
+        let pool = ProtocolComponent {
+            id: String::from(pool_id),
             static_attributes,
             ..Default::default()
         };
-        let token_in = Bytes::from("0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2");
-        let token_out = Bytes::from("0x6b175474e89094c44da98b954eedeac495271d0f");
+        let token_in = Bytes::from(token_in);
+        let token_out = Bytes::from(token_out);
         let swap = Swap::new(
-            usv3_pool,
+            pool,
             default_token(token_in.clone()),
             default_token(token_out.clone()),
             BigUint::ZERO,
@@ -104,81 +140,11 @@ mod tests {
             None,
         )
         .unwrap();
+
         let encoded_swap = encoder
             .encode_swap(&swap, &encoding_context)
             .unwrap();
-        let hex_swap = encode(&encoded_swap);
-        assert_eq!(
-            hex_swap,
-            String::from(concat!(
-                // in token
-                "c02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
-                // out token
-                "6b175474e89094c44da98b954eedeac495271d0f",
-                // fee
-                "0001f4",
-                // pool id
-                "88e6a0c2ddd26feeb64f039a2c41296fcb3f5640",
-                // zero for one
-                "00",
-            ))
-        );
-    }
 
-    /// Forks such as Lista V3 enable fees below every Uniswap V3 `FeeAmount`. The Substreams
-    /// package emits the fee as minimal big-endian bytes, which the encoder pads to the 3-byte fee
-    /// field. The executor does not read the fee, so any value encodes.
-    #[test]
-    fn test_encode_uniswap_v3_fee_below_fee_amount() {
-        let mut static_attributes: HashMap<String, Bytes> = HashMap::new();
-        static_attributes.insert("fee".into(), Bytes::from(vec![0x02]));
-        static_attributes.insert("tick_spacing".into(), Bytes::from(vec![0x01]));
-
-        // Lista V3 USDT/USDC fee 2 pool on BSC.
-        let pool = ProtocolComponent {
-            id: String::from("0x46eE2C5F2b9De7C6e08Ffe3Bde8Dd88A46D6f568"),
-            protocol_system: String::from("lista_v3"),
-            static_attributes,
-            ..Default::default()
-        };
-        // USDC -> USDT, so one for zero.
-        let token_in = Bytes::from("0x8ac76a51cc950d9822d68b83fe1ad97b32cd580d");
-        let token_out = Bytes::from("0x55d398326f99059ff775485246999027b3197955");
-        let swap = Swap::new(
-            pool,
-            default_token(token_in.clone()),
-            default_token(token_out.clone()),
-            BigUint::ZERO,
-        );
-        let encoding_context = EncodingContext {
-            router_address: Some(Bytes::zero(20)),
-            group_token_in: token_in,
-            group_token_out: token_out,
-            origin: None,
-        };
-        let encoder = UniswapV3SwapEncoder::new(
-            Bytes::from("0x067fBaf88ee89DC2A4368c6DfF7237FF84522577"),
-            Chain::Bsc,
-            None,
-        )
-        .unwrap();
-        let encoded_swap = encoder
-            .encode_swap(&swap, &encoding_context)
-            .unwrap();
-        assert_eq!(
-            encode(&encoded_swap),
-            String::from(concat!(
-                // in token
-                "8ac76a51cc950d9822d68b83fe1ad97b32cd580d",
-                // out token
-                "55d398326f99059ff775485246999027b3197955",
-                // fee
-                "000002",
-                // pool id
-                "46ee2c5f2b9de7c6e08ffe3bde8dd88a46d6f568",
-                // zero for one
-                "00",
-            ))
-        );
+        assert_eq!(encode(&encoded_swap), expected);
     }
 }
