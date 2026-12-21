@@ -14,17 +14,17 @@ use tycho_common::{
         },
         contract::{Account, AccountBalance, AccountDelta},
         protocol::{
-            ComponentBalance, ProtocolComponent, ProtocolComponentState,
-            ProtocolComponentStateDelta, QualityRange,
+            ComponentBalance, ComponentPause, PauseRecord, ProtocolComponent,
+            ProtocolComponentState, ProtocolComponentStateDelta, QualityRange, UnpauseRecord,
         },
         token::Token,
         Address, Chain, ComponentId, ContractId, EntryPointId, ExtractionState, PaginationParams,
-        ProtocolType, TxHash,
+        ProtocolSystem, ProtocolType, TxHash,
     },
     storage::{
-        BlockIdentifier, BlockOrTimestamp, ChainGateway, ContractStateGateway, EntryPointFilter,
-        EntryPointGateway, ExtractionStateGateway, Gateway, ProtocolGateway, StorageError, Version,
-        WithTotal,
+        BlockIdentifier, BlockOrTimestamp, ChainGateway, ComponentPauseGateway,
+        ContractStateGateway, EntryPointFilter, EntryPointGateway, ExtractionStateGateway, Gateway,
+        ProtocolGateway, StorageError, Version, WithTotal,
     },
     Bytes,
 };
@@ -390,6 +390,25 @@ mod gateway_mock {
                 'life4: 'async_trait,
                 Self: 'async_trait;
 
+            #[allow(clippy::type_complexity, clippy::type_repetition_in_bounds, reason = "signature expanded from `async_trait` inside `mock!` input, which does not accept `expect`")]
+            fn get_component_protocol_systems<'life0, 'life1, 'life2, 'life3, 'async_trait>(
+                &'life0 self,
+                chain: &'life1 Chain,
+                ids: &'life2 [&'life3 str],
+            ) -> ::core::pin::Pin<
+                Box<
+                    dyn ::core::future::Future<
+                        Output = Result<HashMap<ComponentId, ProtocolSystem>, StorageError>,
+                    > + ::core::marker::Send + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                'life2: 'async_trait,
+                'life3: 'async_trait,
+                Self: 'async_trait;
+
             #[allow(clippy::type_complexity, reason = "signature expanded from `async_trait` inside `mock!` input, which does not accept `expect`")]
             fn get_token_owners<'life0, 'life1, 'life2, 'async_trait>(
                 &'life0 self,
@@ -705,7 +724,51 @@ mod gateway_mock {
                 Self: 'async_trait;
         }
 
+        #[async_trait]
+        impl ComponentPauseGateway for Gateway {
+            async fn pause_components(
+                &self,
+                chain: &Chain,
+                system: &str,
+                pauses: &[PauseRecord],
+            ) -> Result<Vec<ComponentId>, StorageError>;
+            #[allow(
+                clippy::type_complexity,
+                clippy::type_repetition_in_bounds,
+                reason = "signature expanded from `async_trait` inside `mock!` input, which does not accept `expect`"
+            )]
+            fn unpause_components<'life0, 'life1, 'life2, 'life3, 'life4, 'life5, 'async_trait>(
+                &'life0 self,
+                chain: &'life1 Chain,
+                system: &'life2 str,
+                component_ids: &'life3 [&'life4 str],
+                unpause: &'life5 UnpauseRecord,
+            ) -> ::core::pin::Pin<
+                Box<
+                    dyn ::core::future::Future<Output = Result<Vec<ComponentId>, StorageError>>
+                        + ::core::marker::Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                'life2: 'async_trait,
+                'life3: 'async_trait,
+                'life4: 'async_trait,
+                'life5: 'async_trait,
+                Self: 'async_trait;
+            async fn get_component_pauses(
+                &self,
+                chain: &Chain,
+            ) -> Result<Vec<ComponentPause>, StorageError>;
+        }
+
         impl Gateway for Gateway {}
+
+        impl Clone for Gateway {
+            fn clone(&self) -> Self;
+        }
     }
 }
 pub use gateway_mock::MockGateway;

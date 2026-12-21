@@ -57,6 +57,13 @@ pub trait HookHandler: Debug + Send + Sync + 'static {
         true
     }
 
+    /// Whether `after_swap` needs the swap's fee accounting
+    /// ([`PoolAfterSwap::fees`](super::models::PoolAfterSwap::fees)). Recording it bypasses the
+    /// swap step cache, so only a hook that runs the PoolManager's own code asks for it.
+    fn needs_swap_fee_accrual(&self) -> bool {
+        false
+    }
+
     /// Whether the pool swaps through ranges with no active liquidity, as v4-core's `Pool.swap`
     /// does on chain (it has no liquidity check): from such a range into the liquidity ahead, and
     /// past the last initialized tick on to the price limit, where the input left over reaches
@@ -103,7 +110,8 @@ pub trait HookHandler: Debug + Send + Sync + 'static {
         transient_storage: Option<HashMap<Address, HashMap<U256, U256>>>,
     ) -> Result<WithGasEstimate<BeforeSwapOutput>, SimulationError>;
 
-    /// Simulates the afterSwap Solidity behaviour.
+    /// Simulates the afterSwap Solidity behaviour. `transient_storage` is what `before_swap`
+    /// returned, because on chain both calls run in one transaction.
     ///
     /// Errors are classified as for [`HookHandler::before_swap`]: an `InvalidInput` refuses this
     /// one swap and reaches the caller unchanged, and any other error becomes `FatalError`. Like

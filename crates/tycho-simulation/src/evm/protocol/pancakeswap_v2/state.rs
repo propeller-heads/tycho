@@ -1,8 +1,9 @@
 use std::{any::Any, collections::HashMap};
 
-use alloy::primitives::U256;
+use alloy::primitives::{aliases::U112, U256};
 use num_bigint::BigUint;
 use num_traits::Zero;
+use ruint::UintTryFrom;
 use serde::{Deserialize, Serialize};
 use tycho_common::{
     dto::ProtocolStateDelta,
@@ -11,16 +12,19 @@ use tycho_common::{
         errors::{SimulationError, TransitionError},
         protocol_sim::{
             Balances, GetAmountOutResult, PoolSwap, ProtocolSim, QueryPoolSwapParams,
-            SwapConstraint,
+            SwapConstraint, U256Limbs,
         },
     },
     Bytes,
 };
 
 use crate::evm::protocol::{
-    cpmm::protocol::{
-        cpmm_delta_transition, cpmm_fee, cpmm_get_amount_out, cpmm_get_limits, cpmm_spot_price,
-        cpmm_swap_to_price, ProtocolFee,
+    cpmm::{
+        protocol::{
+            cpmm_delta_transition, cpmm_fee, cpmm_get_amount_out, cpmm_get_limits, cpmm_spot_price,
+            cpmm_swap_to_price, ProtocolFee,
+        },
+        u112_pair::OrientedPair,
     },
     safe_math::{safe_add_u256, safe_sub_u256},
     u256_num::{biguint_to_uint, u256_to_biguint},
@@ -143,6 +147,25 @@ impl ProtocolSim for PancakeswapV2State {
                 None,
             )),
         }
+    }
+
+    fn query_supply_to_price(
+        &self,
+        token_in: &Token,
+        token_out: &Token,
+        target_num: U256Limbs,
+        target_den: U256Limbs,
+    ) -> Result<Option<(U256Limbs, U256Limbs)>, SimulationError> {
+        // The pair stores reserves as `uint112` and reverts with `Pancake: OVERFLOW` if either
+        // reserve exceeds `U112::MAX`.
+        let (Ok(reserve0), Ok(reserve1)) =
+            (U112::uint_try_from(self.reserve0), U112::uint_try_from(self.reserve1))
+        else {
+            return Ok(None);
+        };
+        let zero2one = token_in.address < token_out.address;
+        let fee = ProtocolFee::new(FEE_NUMERATOR, FEE_PRECISION);
+        OrientedPair::new(reserve0, reserve1, zero2one, fee).supply_to_price(target_num, target_den)
     }
 
     fn clone_box(&self) -> Box<dyn ProtocolSim> {
@@ -330,6 +353,44 @@ mod tests {
         };
 
         assert_ulps_eq!(res, exp);
+    }
+
+    #[rstest]
+    // Starting from a reserve of 2^111, reaching 2^-60 would take the input reserve past
+    // `U112::MAX`. The input is capped at a = 2^111 - 1, which buys
+    // floor(a * 9975 * 10^18 / (2^111 * 10000 + a * 9975)).
+    #[case::reserve_below_max(
+        U256::from(1u8) << 111,
+        Some(("2596148429267413814265248164610047", "499374217772215269"))
+    )]
+    #[case::reserve_past_uint112(U256::from(1u8) << 112, None)]
+    fn test_query_supply_to_price_past_uint112(
+        #[case] reserve0: U256,
+        #[case] expected: Option<(&str, &str)>,
+    ) {
+        let state = PancakeswapV2State::new(reserve0, U256::from(10u64.pow(18)));
+        let target_den = U256::from(1u64) << 60usize;
+        let expected = expected.map(|(amount_in, amount_out)| {
+            (
+                *U256::from_str(amount_in)
+                    .unwrap()
+                    .as_limbs(),
+                *U256::from_str(amount_out)
+                    .unwrap()
+                    .as_limbs(),
+            )
+        });
+
+        let supply = state
+            .query_supply_to_price(
+                &token_0(),
+                &token_1(),
+                *U256::from(1u64).as_limbs(),
+                *target_den.as_limbs(),
+            )
+            .unwrap();
+
+        assert_eq!(supply, expected);
     }
 
     #[test]

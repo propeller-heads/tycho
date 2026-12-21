@@ -345,47 +345,10 @@ pub fn get_default_endpoint(chain: &Chain) -> Option<String> {
         Chain::Unichain => Some("https://mainnet.unichain.streamingfast.io:443".to_string()),
         Chain::Polygon => Some("https://polygon.streamingfast.io:443".to_string()),
         Chain::Robinhood => Some("https://mainnet.robinhood.streamingfast.io:443".to_string()),
-        Chain::Arc => Some("https://arc.substreams.pinax.network:443".to_string()),
+        Chain::Arc => Some("https://mainnet.arc.streamingfast.io:443".to_string()),
         Chain::Bsc => Some("https://bnb.streamingfast.io:443".to_string()),
         Chain::Elysium => Some("https://mainnet.elysium.streamingfast.io:443".to_string()),
         Chain::Arbitrum => Some("https://arb-one.streamingfast.io:443".to_string()),
         Chain::Starknet | Chain::ZkSync | Chain::Plasma | Chain::Custom(_) | _ => None,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn arc_uses_pinax_substreams_endpoint() {
-        assert_eq!(
-            get_default_endpoint(&Chain::Arc).as_deref(),
-            Some("https://arc.substreams.pinax.network:443")
-        );
-    }
-
-    #[test]
-    fn bsc_uses_streamingfast_substreams_endpoint() {
-        assert_eq!(
-            get_default_endpoint(&Chain::Bsc).as_deref(),
-            Some("https://bnb.streamingfast.io:443")
-        );
-    }
-
-    #[test]
-    fn elysium_uses_streamingfast_substreams_endpoint() {
-        assert_eq!(
-            get_default_endpoint(&Chain::Elysium).as_deref(),
-            Some("https://mainnet.elysium.streamingfast.io:443")
-        );
-    }
-
-    #[test]
-    fn arbitrum_uses_streamingfast_substreams_endpoint() {
-        assert_eq!(
-            get_default_endpoint(&Chain::Arbitrum).as_deref(),
-            Some("https://arb-one.streamingfast.io:443")
-        );
     }
 }

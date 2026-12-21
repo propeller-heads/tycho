@@ -1,6 +1,7 @@
-use alloy::primitives::{U256, U512};
+use alloy::primitives::{aliases::U1024, U256, U512};
 use num_bigint::BigUint;
 use num_traits::Zero;
+use ruint::UintTryFrom;
 use tycho_client::feed::synchronizer::ComponentWithState;
 use tycho_common::{
     dto::ProtocolStateDelta,
@@ -15,7 +16,7 @@ use tycho_common::{
 use super::reserve_price::spot_price_from_reserves;
 use crate::{
     evm::protocol::{
-        safe_math::{safe_add_u256, safe_div_u256, safe_mul_u256, safe_sub_u256, sqrt_u512},
+        safe_math::{safe_add_u256, safe_div_u256, safe_mul_u256, sqrt_u512},
         u256_num::{biguint_to_uint, u256_to_biguint},
         utils::solidity_math::mul_div,
     },
@@ -216,7 +217,8 @@ impl ProtocolFee {
 ///
 /// # Returns
 /// * `Ok((amount_in, implied_amount_out))` - The implied amount out is computed analytically and
-///   will be smaller than actually swapping against the pool.
+///   will be smaller than actually swapping against the pool. Caps the input at `U256::MAX -
+///   reserve_in` to keep the new input reserve within `U256`.
 /// * `Err(SimulationError)` - If an error occurs during calculation.
 pub fn cpmm_swap_to_price(
     reserve_in: U256,
@@ -229,52 +231,136 @@ pub fn cpmm_swap_to_price(
     }
 
     // Flip target pool price to swap price
-    let swap_price_num = biguint_to_uint(&target_price.denominator)?;
-    let swap_price_den = biguint_to_uint(&target_price.numerator)?;
-
-    // Check reachability: target price must be above the spot price (with fees)
-    // swap_price_num/swap_price_den >= (reserve_in * FEE_PRECISION) / (reserve_out *
-    // FEE_NUMERATOR)
-    // Cross-multiply to avoid division: swap_price_num * reserve_out * FEE_NUMERATOR >=
-    // swap_price_den * reserve_in * FEE_PRECISION
-    // Use U512 precision to match the calculation of new reserves
-    let target_price_cross_mult = U512::from(swap_price_num)
-        .checked_mul(U512::from(reserve_out))
-        .and_then(|x| x.checked_mul(U512::from(fee.numerator)))
-        .ok_or_else(|| SimulationError::FatalError("Overflow in price check".to_string()))?;
-    let current_price_cross_mult = U512::from(swap_price_den)
-        .checked_mul(U512::from(reserve_in))
-        .and_then(|x| x.checked_mul(U512::from(fee.precision)))
-        .ok_or_else(|| SimulationError::FatalError("Overflow in price check".to_string()))?;
-
-    if target_price_cross_mult < current_price_cross_mult {
+    let swap_price = SwapPrice {
+        numerator: biguint_to_uint(&target_price.denominator)?,
+        denominator: biguint_to_uint(&target_price.numerator)?,
+    };
+    if !swap_price.is_reachable(reserve_in, reserve_out, fee) {
         return Err(SimulationError::InvalidInput(
             "Target price is unreachable (already below current spot price)".to_string(),
             None,
         ));
     }
 
-    // Calculate new reserve_in: x' = sqrt(k * price_num * FEE_NUMERATOR / (price_den *
-    // FEE_PRECISION))
-    let k = U512::from(reserve_in) * U512::from(reserve_out);
-    let k_times_price = k * U512::from(swap_price_num) * U512::from(fee.numerator) /
-        (U512::from(swap_price_den) * U512::from(fee.precision));
-    let x_prime_u512 = sqrt_u512(k_times_price);
-
-    // Convert back to U256 and calculate amount_in
-    let limbs = x_prime_u512.as_limbs();
-    let x_prime = U256::from_limbs([limbs[0], limbs[1], limbs[2], limbs[3]]);
-
-    if x_prime <= reserve_in {
+    let new_reserve_in = swap_price.reserve_in_at_price(reserve_in, reserve_out, fee);
+    if new_reserve_in <= reserve_in {
         return Ok((BigUint::ZERO, BigUint::ZERO));
     }
 
-    let amount_in = safe_sub_u256(x_prime, reserve_in)?;
-    if amount_in == U256::ZERO {
-        return Ok((BigUint::ZERO, BigUint::ZERO));
-    }
-
-    let implied_amount_out = mul_div(amount_in, swap_price_den, swap_price_num)?;
+    let amount_in = new_reserve_in - reserve_in;
+    let implied_amount_out = mul_div(amount_in, swap_price.denominator, swap_price.numerator)?;
 
     Ok((u256_to_biguint(amount_in), u256_to_biguint(implied_amount_out)))
+}
+
+/// Zero-allocation variant of [`cpmm_swap_to_price`] operating directly on `U256` target price
+/// limbs (`target_num / target_den` = `token_out / token_in`). Returns `None` when a reserve is
+/// zero, the target price is unreachable, or it yields zero input.
+///
+/// Caps the input at `U256::MAX - reserve_in` to keep the new input reserve within `U256`.
+pub fn cpmm_swap_to_price_u256(
+    reserve_in: U256,
+    reserve_out: U256,
+    target_num: U256,
+    target_den: U256,
+    fee: ProtocolFee,
+) -> Option<U256> {
+    if reserve_in == U256::ZERO || reserve_out == U256::ZERO {
+        return None;
+    }
+
+    let swap_price = SwapPrice { numerator: target_den, denominator: target_num };
+    if !swap_price.is_reachable(reserve_in, reserve_out, fee) {
+        return None;
+    }
+
+    let new_reserve_in = swap_price.reserve_in_at_price(reserve_in, reserve_out, fee);
+    (new_reserve_in > reserve_in).then(|| new_reserve_in - reserve_in)
+}
+
+/// The reciprocal of the target pool price, as `numerator / denominator` input tokens per output
+/// token.
+#[derive(Clone, Copy)]
+struct SwapPrice {
+    numerator: U256,
+    denominator: U256,
+}
+
+impl SwapPrice {
+    /// Whether selling the input can move the pair to this price: the pair's marginal price after
+    /// the fee, `reserve_in * fee.precision / (reserve_out * fee.numerator)`, is at or below it.
+    /// The comparison uses 1024 bits, where each product of three `U256` values fits.
+    fn is_reachable(self, reserve_in: U256, reserve_out: U256, fee: ProtocolFee) -> bool {
+        let target =
+            U1024::from(self.numerator) * U1024::from(reserve_out) * U1024::from(fee.numerator);
+        let current =
+            U1024::from(self.denominator) * U1024::from(reserve_in) * U1024::from(fee.precision);
+        target >= current
+    }
+
+    /// The input reserve that brings the pair's marginal price after the fee to this price. For a
+    /// constant `k = reserve_in * reserve_out`, it is
+    /// `sqrt(k * numerator * fee.numerator / (denominator * fee.precision))`, rounded down and
+    /// computed in 1024 bits, where the product of four `U256` values fits. Returns `U256::MAX` if
+    /// the root does not fit a `U256` or the price denominator is zero.
+    fn reserve_in_at_price(self, reserve_in: U256, reserve_out: U256, fee: ProtocolFee) -> U256 {
+        let scaled_k = U1024::from(reserve_in) *
+            U1024::from(reserve_out) *
+            U1024::from(self.numerator) *
+            U1024::from(fee.numerator);
+        let Some(k_times_price) =
+            scaled_k.checked_div(U1024::from(self.denominator) * U1024::from(fee.precision))
+        else {
+            return U256::MAX;
+        };
+        // The square root fits a `U256` exactly when `k_times_price` fits a `U512`.
+        U512::uint_try_from(k_times_price).map_or(U256::MAX, |radicand| sqrt_u512(radicand).to())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+
+    /// A 0.25% fee.
+    fn fee() -> ProtocolFee {
+        ProtocolFee::new(U256::from(9975u64), U256::from(10_000u64))
+    }
+
+    #[rstest]
+    // Both cases are a pool price of 1/4. Scaling both terms by 2^250 makes the product
+    // `k * swap_price.numerator * fee.numerator` 522 bits wide.
+    #[case::reduced_fraction(U256::from(1u64), U256::from(4u64))]
+    #[case::wide_terms(U256::from(1u64) << 250, U256::from(1u64) << 252)]
+    fn test_cpmm_swap_to_price_u256_wide_product(
+        #[case] target_num: U256,
+        #[case] target_den: U256,
+    ) {
+        let reserve = U256::from(1u64) << 128;
+
+        let amount_in = cpmm_swap_to_price_u256(reserve, reserve, target_num, target_den, fee());
+
+        // sqrt(2^128 * 2^128 * 4 * 9975 / 10000) - 2^128, rounded down.
+        assert_eq!(
+            amount_in,
+            Some(U256::from(339_431_128_646_783_525_356_149_987_703_324_952_269u128))
+        );
+    }
+
+    #[rstest]
+    // The new input reserve, about 2^377, does not fit a U256.
+    #[case::input_reserve_overflow(U256::from(1u64), U256::from(1u64) << 255)]
+    #[case::zero_target_price(U256::ZERO, U256::from(1u64))]
+    fn test_cpmm_swap_to_price_u256_reserve_overflow_or_zero_target(
+        #[case] target_num: U256,
+        #[case] target_den: U256,
+    ) {
+        let reserve = U256::from(1u64) << 250;
+
+        let amount_in = cpmm_swap_to_price_u256(reserve, reserve, target_num, target_den, fee());
+
+        assert_eq!(amount_in, Some(U256::MAX - reserve));
+    }
 }
