@@ -13,7 +13,7 @@ use tycho_common::{
         errors::{SimulationError, TransitionError},
         protocol_sim::{
             Balances, GetAmountOutResult, PoolSwap, Price, ProtocolSim, QueryPoolSwapParams,
-            SwapConstraint,
+            SwapConstraint, U256Limbs,
         },
     },
     Bytes,
@@ -27,10 +27,14 @@ use crate::{
                 adapter::{build_pool, CurveVariant},
                 math::Pool,
                 policy::CurvePolicy,
-                swap_to_price::{exchange, swap_to_price, SwapToPriceError},
+                pool_memo::{Fraction, PoolMemo},
+                swap_to_price::{
+                    check_coins, crypto_exchange, stable_invariant, swap_to_price_crypto, Exchange,
+                    NormalizedStablePool, SwapToPriceError, TargetBand, TargetPriceSwap,
+                },
                 vm,
             },
-            u256_num::{biguint_to_u256, u256_to_biguint, u256_to_f64},
+            u256_num::{biguint_to_uint, u256_to_biguint, u256_to_f64},
         },
     },
     utils::decimals_exponent,
@@ -40,12 +44,24 @@ use crate::{
 const FEE_DENOMINATOR: f64 = 1e10;
 /// Representative gas cost of a StableSwap exchange.
 const STABLESWAP_GAS: u64 = 150_000;
-/// Representative gas cost of a CryptoSwap exchange (heavier math + price oracle update).
+/// Representative gas cost of a legacy CryptoSwap exchange (heavier math + price oracle update).
+/// Swaps through Curve executors on Ethereum cost up to 367k for TwoCrypto V1 pools and up to 263k
+/// for tricrypto2.
 const CRYPTOSWAP_GAS: u64 = 350_000;
+/// Representative gas cost of a TwoCrypto-NG or TriCrypto-NG factory pool exchange. Swaps through
+/// Curve executors on Ethereum cost 79k to 261k on TwoCrypto-NG pools, most of them 125k to 175k,
+/// and 67k to 164k on TriCrypto-NG pools.
+const CRYPTO_NG_GAS: u64 = 180_000;
 /// Policy version whose grant pricing [`CurveState::exclusive_view`] models.
 const SUPPORTED_POLICY_VERSION: u64 = 1;
-/// Gas a grant adds to a CryptoSwap exchange: the grant submission and the policy's fee hook.
-const GRANT_GAS: u64 = 176_000;
+/// Gas a grant adds to an exchange: the policy's `submit_grant` costs 45k on Ethereum. The policy's
+/// fee hook runs inside the exchange.
+const GRANT_GAS: u64 = 50_000;
+/// Width of the price band that [`ProtocolSim::query_supply_to_price`] solves a StableSwap pool
+/// to, as a fraction of the target. A pool with a dynamic fee gets a wider band.
+const STABLE_SUPPLY_TOLERANCE: f64 = 1e-11;
+/// The band width for a CryptoSwap pool, whose spot price is itself a numerical estimate.
+const CRYPTO_SUPPLY_TOLERANCE: f64 = 1e-9;
 
 /// A single Curve pool quoted via `curve_math`.
 ///
@@ -77,6 +93,9 @@ pub struct CurveState {
     /// How quotes price a swap.
     #[serde(default)]
     pricing: Pricing,
+    /// The invariant, spot prices and upper probes that repeated queries on this state recompute.
+    #[serde(skip)]
+    memo: PoolMemo,
 }
 
 /// How a [`CurveState`] prices a swap.
@@ -110,6 +129,7 @@ impl CurveState {
             admin_fee,
             policy: CurvePolicy::default(),
             pricing: Pricing::Public,
+            memo: PoolMemo::default(),
         }
     }
 
@@ -195,7 +215,19 @@ impl CurveState {
     }
 
     fn gas_estimate(&self) -> u64 {
-        let gas = if self.is_crypto() { CRYPTOSWAP_GAS } else { STABLESWAP_GAS };
+        let gas = match self.variant {
+            CurveVariant::StableSwapV0 |
+            CurveVariant::StableSwapV1 |
+            CurveVariant::StableSwapV2 |
+            CurveVariant::StableSwapSTETH |
+            CurveVariant::StableSwapALend |
+            CurveVariant::StableSwapNG |
+            CurveVariant::StableSwapMeta => STABLESWAP_GAS,
+            CurveVariant::TwoCryptoNG |
+            CurveVariant::TwoCryptoStable |
+            CurveVariant::TriCryptoNG => CRYPTO_NG_GAS,
+            CurveVariant::TwoCryptoV1 | CurveVariant::TriCryptoV1 => CRYPTOSWAP_GAS,
+        };
         if self.is_exclusive_view() {
             gas + GRANT_GAS
         } else {
@@ -203,9 +235,91 @@ impl CurveState {
         }
     }
 
+    /// The StableSwap invariant `D` of the pool, computed once per state. `None` for a CryptoSwap
+    /// pool.
+    fn cached_stable_invariant(&self) -> Option<U256> {
+        if self.is_crypto() {
+            return None;
+        }
+        self.memo
+            .invariant(|| stable_invariant(&self.pool))
+    }
+
+    /// The pool's spot price from coin `i` to coin `j` as an exact fraction.
+    fn spot_fraction(&self, i: usize, j: usize) -> Option<Fraction> {
+        if self.is_crypto() {
+            return self.pool.spot_price(i, j);
+        }
+        match NormalizedStablePool::new(&self.pool, U256::ZERO, self.cached_stable_invariant()) {
+            Ok(pool) => pool.spot_price(i, j),
+            Err(SwapToPriceError::UnsupportedVariant) => self.pool.spot_price(i, j),
+            Err(_) => None,
+        }
+    }
+
+    /// The output of selling `dx` of coin `i` for coin `j` and the pool balances after it.
+    fn exchange(&self, i: usize, j: usize, dx: U256) -> Result<Exchange, SimulationError> {
+        if self.is_crypto() {
+            return crypto_exchange(&self.pool, i, j, dx).ok_or_else(|| {
+                SimulationError::RecoverableError(format!(
+                    "curve get_amount_out failed for {}",
+                    self.pool_address
+                ))
+            });
+        }
+        NormalizedStablePool::new(&self.pool, self.admin_fee()?, self.cached_stable_invariant())
+            .ok()
+            .and_then(|pool| pool.exchange(i, j, dx))
+            .ok_or_else(|| {
+                SimulationError::RecoverableError(format!(
+                    "curve exchange accounting failed for {}",
+                    self.pool_address
+                ))
+            })
+    }
+
+    /// The state after `exchange` moved the pool balances.
+    fn state_after(&self, exchange: &Exchange) -> Result<Self, SimulationError> {
+        let mut next = self.clone();
+        for (index, balance) in exchange.balances.iter().enumerate() {
+            next.pool
+                .set_balance(index, *balance)
+                .map_err(|e| SimulationError::FatalError(e.to_string()))?;
+        }
+        Ok(next)
+    }
+
+    /// Runs the native solver for coins `i` and `j`. `admin_fee` is the admin share of the output
+    /// fee of a StableSwap pool and is ignored for CryptoSwap.
+    fn native_swap_to_price(
+        &self,
+        i: usize,
+        j: usize,
+        band: TargetBand,
+        admin_fee: U256,
+    ) -> Result<TargetPriceSwap, SwapToPriceError> {
+        let coins = self.pool.balances().len();
+        check_coins(coins, i, j)?;
+        let memo = self.memo.pair(coins, i, j);
+        if self.is_crypto() {
+            return swap_to_price_crypto(&self.pool, i, j, band, memo);
+        }
+        NormalizedStablePool::new(&self.pool, admin_fee, self.cached_stable_invariant())?
+            .swap_to_price(i, j, &band, memo)
+    }
+
+    /// The admin fee that the native solver prices a swap with.
+    fn solver_admin_fee(&self) -> Result<U256, SimulationError> {
+        if self.is_crypto() {
+            Ok(U256::ZERO)
+        } else {
+            self.admin_fee()
+        }
+    }
+
     /// Finds the swap to `target` with the native solver. Returns `None` when the target does not
-    /// fit in U256 or the variant has no native solver. Also returns `None`, and logs the reason,
-    /// when the solver's math fails.
+    /// fit in U256 or the pool has more coins than the solver holds. Also returns `None`, and logs
+    /// the reason, when the solver's math fails.
     fn swap_to_target_price(
         &self,
         token_in: &Token,
@@ -218,25 +332,25 @@ impl CurveState {
         if target.numerator.bits() > 256 || target.denominator.bits() > 256 {
             return Ok(None);
         }
-        let target_num = biguint_to_u256(&target.numerator);
-        let target_den = biguint_to_u256(&target.denominator);
+        let target_num = biguint_to_uint(&target.numerator)?;
+        let target_den = biguint_to_uint(&target.denominator)?;
+        let admin_fee = self.solver_admin_fee()?;
 
-        match swap_to_price(
-            &self.pool,
-            i,
-            j,
-            target_num,
-            target_den,
-            tolerance,
-            if self.is_crypto() { U256::ZERO } else { self.admin_fee()? },
-        ) {
-            Ok(dx) => {
-                if dx.is_zero() {
+        let solved = TargetBand::new(target_num, target_den, tolerance)
+            .and_then(|band| self.native_swap_to_price(i, j, band, admin_fee));
+        match solved {
+            Ok(swap) => {
+                if swap.amount_in.is_zero() {
                     let swap = PoolSwap::new(BigUint::ZERO, BigUint::ZERO, self.clone_box(), None);
                     return Ok(Some(swap));
                 }
-                let result = self.get_amount_out(u256_to_biguint(dx), token_in, token_out)?;
-                Ok(Some(PoolSwap::new(u256_to_biguint(dx), result.amount, result.new_state, None)))
+                let new_state = self.state_after(&swap.exchange)?;
+                Ok(Some(PoolSwap::new(
+                    u256_to_biguint(swap.amount_in),
+                    u256_to_biguint(swap.exchange.amount_out),
+                    Box::new(new_state),
+                    None,
+                )))
             }
             Err(SwapToPriceError::TargetAboveSpot) => {
                 let spot = self.spot_price(token_in, token_out)?;
@@ -269,6 +383,35 @@ impl CurveState {
                 );
                 Ok(None)
             }
+        }
+    }
+
+    /// Answers [`ProtocolSim::query_supply_to_price`] with the numerical search, for the pools
+    /// that the native solver cannot answer.
+    fn supply_to_price_by_search(
+        &self,
+        token_in: &Token,
+        token_out: &Token,
+        target: Price,
+    ) -> Result<Option<(U256Limbs, U256Limbs)>, SimulationError> {
+        let params = QueryPoolSwapParams::new(
+            token_in.clone(),
+            token_out.clone(),
+            SwapConstraint::PoolTargetPrice {
+                target,
+                tolerance: 0.0,
+                min_amount_in: None,
+                max_amount_in: None,
+            },
+        );
+        let to_limbs = |amount: &BigUint| {
+            biguint_to_uint::<256, 4>(amount).map_or([u64::MAX; 4], |value| *value.as_limbs())
+        };
+        match crate::evm::query_pool_swap::query_pool_swap(self, &params) {
+            Ok(swap) if *swap.amount_out() == BigUint::ZERO => Ok(None),
+            Ok(swap) => Ok(Some((to_limbs(swap.amount_in()), to_limbs(swap.amount_out())))),
+            Err(SimulationError::InvalidInput(_, _)) => Ok(None),
+            Err(err) => Err(err),
         }
     }
 }
@@ -313,8 +456,7 @@ impl ProtocolSim for CurveState {
         let i = self.coin_index(&base.address)?;
         let j = self.coin_index(&quote.address)?;
         let (numerator, denominator) = self
-            .pool
-            .spot_price(i, j)
+            .spot_fraction(i, j)
             .ok_or_else(|| {
                 SimulationError::RecoverableError(format!(
                     "curve spot price unavailable for {}",
@@ -336,46 +478,12 @@ impl ProtocolSim for CurveState {
     ) -> Result<GetAmountOutResult, SimulationError> {
         let i = self.coin_index(&token_in.address)?;
         let j = self.coin_index(&token_out.address)?;
-        let dx = biguint_to_u256(&amount_in);
+        let dx = biguint_to_uint(&amount_in)?;
 
-        let mut new_pool = self.pool.clone();
-        let dy = if self.is_crypto() {
-            let dy = self
-                .pool
-                .get_amount_out(i, j, dx)
-                .ok_or_else(|| {
-                    SimulationError::RecoverableError(format!(
-                        "curve get_amount_out failed for {}",
-                        self.pool_address
-                    ))
-                })?;
-            let balances = self.pool.balances();
-            // CryptoSwap retains its existing balance-only approximation.
-            new_pool
-                .set_balance(i, balances[i] + dx)
-                .map_err(|e| SimulationError::FatalError(e.to_string()))?;
-            new_pool
-                .set_balance(j, balances[j].saturating_sub(dy))
-                .map_err(|e| SimulationError::FatalError(e.to_string()))?;
-            dy
-        } else {
-            let result = exchange(&self.pool, i, j, dx, self.admin_fee()?).ok_or_else(|| {
-                SimulationError::RecoverableError(format!(
-                    "curve exchange accounting failed for {}",
-                    self.pool_address
-                ))
-            })?;
-            for (index, balance) in result.balances.into_iter().enumerate() {
-                new_pool
-                    .set_balance(index, balance)
-                    .map_err(|e| SimulationError::FatalError(e.to_string()))?;
-            }
-            result.amount
-        };
-
-        let new_state = Self { pool: new_pool, ..self.clone() };
+        let exchange = self.exchange(i, j, dx)?;
+        let new_state = self.state_after(&exchange)?;
         Ok(GetAmountOutResult::new(
-            u256_to_biguint(dy),
+            u256_to_biguint(exchange.amount_out),
             self.gas_estimate()
                 .to_biguint()
                 .expect("u64 fits in BigUint"),
@@ -483,13 +591,14 @@ impl ProtocolSim for CurveState {
             }
         }
         self.pool = pool;
+        self.memo = PoolMemo::default();
         self.admin_fee = state.admin_fee;
         Ok(())
     }
 
-    /// Answers [`SwapConstraint::PoolTargetPrice`] on StableSwap pools with the native solver,
-    /// which ignores `min_amount_in` and `max_amount_in` and returns no `price_points`. All other
-    /// cases use the numerical search.
+    /// Answers [`SwapConstraint::PoolTargetPrice`] with the native solver, which ignores
+    /// `min_amount_in` and `max_amount_in` and returns no `price_points`. All other cases use the
+    /// numerical search.
     fn query_pool_swap(&self, params: &QueryPoolSwapParams) -> Result<PoolSwap, SimulationError> {
         match params.swap_constraint() {
             SwapConstraint::TradeLimitPrice { .. } => {
@@ -507,6 +616,52 @@ impl ProtocolSim for CurveState {
                     None => crate::evm::query_pool_swap::query_pool_swap(self, params),
                 }
             }
+        }
+    }
+
+    /// Returns the input and output amounts that move the pool's price to the target, or `None`
+    /// when the target is above spot, below the pool's limit, or needs no swap or pays no output.
+    ///
+    /// The post-swap price lies in `[target, target * (1 + w)]`, where `w` is 1e-11 for a
+    /// StableSwap pool and 3e-10 at least for a pool with a dynamic fee. A CryptoSwap pool returns
+    /// the nearest input that prices at or above the target when the search does not reach a
+    /// band of 1e-9. When the native solver's math fails, the numerical search answers.
+    fn query_supply_to_price(
+        &self,
+        token_in: &Token,
+        token_out: &Token,
+        target_num: U256Limbs,
+        target_den: U256Limbs,
+    ) -> Result<Option<(U256Limbs, U256Limbs)>, SimulationError> {
+        let (Ok(i), Ok(j)) =
+            (self.coin_index(&token_in.address), self.coin_index(&token_out.address))
+        else {
+            return Ok(None);
+        };
+        let (target_num, target_den) = (U256::from_limbs(target_num), U256::from_limbs(target_den));
+        let tolerance =
+            if self.is_crypto() { CRYPTO_SUPPLY_TOLERANCE } else { STABLE_SUPPLY_TOLERANCE };
+        let admin_fee = self.solver_admin_fee()?;
+
+        let solved = TargetBand::new(target_num, target_den, tolerance)
+            .map(|band| if self.is_crypto() { band } else { band.with_closed_bracket() })
+            .and_then(|band| self.native_swap_to_price(i, j, band, admin_fee));
+        match solved {
+            Ok(swap) if swap.amount_in.is_zero() || swap.exchange.amount_out.is_zero() => Ok(None),
+            Ok(swap) => {
+                Ok(Some((*swap.amount_in.as_limbs(), *swap.exchange.amount_out.as_limbs())))
+            }
+            Err(
+                SwapToPriceError::TargetAboveSpot |
+                SwapToPriceError::TargetBelowLimit |
+                SwapToPriceError::InvalidInput(_),
+            ) => Ok(None),
+            Err(SwapToPriceError::UnsupportedVariant | SwapToPriceError::MathFailed) => self
+                .supply_to_price_by_search(
+                    token_in,
+                    token_out,
+                    Price::new(u256_to_biguint(target_num), u256_to_biguint(target_den)),
+                ),
         }
     }
 
@@ -887,7 +1042,32 @@ mod tests {
             scaled_lowest - scaled_one_percent
         };
         assert!(difference <= BigUint::from(200_000u64), "difference {difference}");
-        assert_eq!(one_percent.gas, BigUint::from(CRYPTOSWAP_GAS + GRANT_GAS));
+        assert_eq!(one_percent.gas, BigUint::from(230_000u64));
+    }
+
+    #[rstest]
+    #[case::stableswap(CurveVariant::StableSwapNG, 150_000)]
+    #[case::two_crypto_ng(CurveVariant::TwoCryptoNG, 180_000)]
+    #[case::two_crypto_stable(CurveVariant::TwoCryptoStable, 180_000)]
+    #[case::two_crypto_v1(CurveVariant::TwoCryptoV1, 350_000)]
+    #[case::tri_crypto_ng(CurveVariant::TriCryptoNG, 180_000)]
+    #[case::tri_crypto_v1(CurveVariant::TriCryptoV1, 350_000)]
+    fn test_gas_estimate_by_variant(#[case] variant: CurveVariant, #[case] expected: u64) {
+        let (mut state, _, _) = two_crypto_ng_state();
+        state.variant = variant;
+
+        assert_eq!(state.gas_estimate(), expected);
+    }
+
+    #[test]
+    fn test_gas_estimate_adds_the_grant_to_an_exclusive_view() {
+        let (state, _, _) = two_crypto_ng_state();
+        let exclusive = state
+            .with_policy(granted_policy(100_000))
+            .exclusive_view()
+            .expect("exclusive view");
+
+        assert_eq!(exclusive.gas_estimate(), 230_000);
     }
 
     #[rstest]
@@ -1109,18 +1289,112 @@ mod tests {
         }
     }
 
-    /// CryptoSwap pools delegate to the numerical search. That search rejects every target,
-    /// because `get_amount_out` keeps the stored `D` (no `tweak_price` port).
+    /// A CryptoSwap pool with a fee rejects every target below spot: `get_amount_out` keeps the
+    /// stored `D` (no `tweak_price` port), so the price after selling the whole balance is above
+    /// the target.
     #[test]
-    fn test_crypto_variant_delegates_to_numerical() {
+    fn test_crypto_variant_target_below_limit() {
         let (state, token_in, token_out) = two_crypto_ng_state();
         let (params, _) = spot_target_params(&state, &token_in, &token_out, 0.995);
 
         let result = state.query_pool_swap(&params);
+
         let Err(SimulationError::InvalidInput(msg, _)) = result else {
-            panic!("crypto pools must delegate to the numerical search, got {result:?}");
+            panic!("expected InvalidInput, got {result:?}");
         };
-        assert!(msg.contains("< limit"), "expected the numerical search's limit error, got: {msg}");
+        assert!(msg.contains("below reachable limit"), "unexpected message: {msg}");
+    }
+
+    #[test]
+    fn test_serialization_with_warm_cache() {
+        let (state, token_in, token_out) = ng_dynamic_fee_state();
+        state
+            .spot_price(&token_in, &token_out)
+            .unwrap();
+
+        let json = serde_json::to_string(&state).unwrap();
+        let restored: CurveState = serde_json::from_str(&json).unwrap();
+
+        assert!(!json.contains("memo"), "the cache was serialized: {json}");
+        assert_eq!(restored, state);
+    }
+
+    #[test]
+    fn test_cached_invariant_of_stable_pool() {
+        let (state, _, _) = ng_dynamic_fee_state();
+
+        assert_eq!(state.cached_stable_invariant(), stable_invariant(&state.pool));
+    }
+
+    #[test]
+    fn test_cached_invariant_of_crypto_pool() {
+        let (state, _, _) = two_crypto_ng_state();
+
+        assert_eq!(state.cached_stable_invariant(), None);
+    }
+
+    #[test]
+    fn test_spot_price_after_get_amount_out() {
+        let (state, token_in, token_out) = ng_dynamic_fee_state();
+        state
+            .spot_price(&token_in, &token_out)
+            .unwrap();
+        let swapped = state
+            .get_amount_out(BigUint::from(1_000u128 * WAD), &token_in, &token_out)
+            .unwrap()
+            .new_state;
+        let swapped = swapped
+            .as_any()
+            .downcast_ref::<CurveState>()
+            .unwrap();
+
+        let quoted = swapped
+            .spot_price(&token_in, &token_out)
+            .unwrap();
+
+        let (numerator, denominator) = swapped.pool.spot_price(0, 1).unwrap();
+        assert_eq!(quoted, u256_to_f64(numerator).unwrap() / u256_to_f64(denominator).unwrap());
+        assert_ne!(
+            quoted,
+            state
+                .spot_price(&token_in, &token_out)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn test_delta_transition_with_warm_cache() {
+        let (mut state, token_in, token_out) = v1_two_coin_state();
+        let before = state
+            .spot_price(&token_in, &token_out)
+            .unwrap();
+        let raw = RawPoolState {
+            variant: CurveVariant::StableSwapV1,
+            balances: vec![U256::from(30_000_000u128 * WAD), U256::from(60_000_000u128 * WAD)],
+            amp: U256::from(2000u64),
+            fee: Some(U256::from(1_000_000u64)),
+            token_decimals: vec![18, 18],
+            admin_fee: Some(U256::ZERO),
+            ..Default::default()
+        };
+
+        state
+            .delta_transition(
+                delta(HashMap::from([(
+                    vm::POOL_STATE_ADJUSTED.into(),
+                    encode_raw_state(&raw).unwrap(),
+                )])),
+                &HashMap::new(),
+                &Balances::default(),
+            )
+            .unwrap();
+
+        let (numerator, denominator) = state.pool.spot_price(0, 1).unwrap();
+        let after = state
+            .spot_price(&token_in, &token_out)
+            .unwrap();
+        assert_eq!(after, u256_to_f64(numerator).unwrap() / u256_to_f64(denominator).unwrap());
+        assert_ne!(after, before);
     }
 
     #[test]

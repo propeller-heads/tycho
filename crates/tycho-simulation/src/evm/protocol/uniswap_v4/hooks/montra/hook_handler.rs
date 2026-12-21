@@ -126,7 +126,8 @@ pub(crate) const MONTRA_HOOK_DISPATCH_GAS: u64 = 2_680;
 /// price of the pool fail with `InvalidInput` naming them, whether or not the pool is paused,
 /// since neither can be computed from them. `get_limits` of an unpaused pool fails the same way,
 /// through [`HookHandler::max_amount_in`]. `before_swap` refuses a paused pool's swaps with
-/// `InvalidInput` naming the pause once its terms are ones the hook accepts.
+/// `RecoverableError` naming the pause once its terms are ones the hook accepts: a later block may
+/// unpause it.
 ///
 /// `query_pool_swap` refuses every Montra pool with `InvalidInput`, because [`Self::spot_fees`]
 /// answers for both directions and the query runs the pool's swap math without the hook.
@@ -352,10 +353,10 @@ impl HookHandler for MontraHookHandler {
 
     /// Takes a buy's fee out of its input and sets the LP fee in force as the swap's override.
     ///
-    /// Refuses with `InvalidInput`, in this order, terms the hook refuses
-    /// ([`MontraPoolConfig::check_terms`]), a paused pool, a zero input (the pool manager reverts
-    /// `SwapAmountCannotBeZero`), an exact-output swap, which Tycho does not quote, and an input
-    /// above `type(int128).max`, which overflows the pool manager's deltas.
+    /// Refuses, in this order, terms the hook refuses ([`MontraPoolConfig::check_terms`]) with
+    /// `InvalidInput`, a paused pool with `RecoverableError`, and with `InvalidInput` a zero input
+    /// (the pool manager reverts `SwapAmountCannotBeZero`), an exact-output swap, which Tycho does
+    /// not quote, and an input above `type(int128).max`, which overflows the pool manager's deltas.
     fn before_swap(
         &self,
         params: BeforeSwapParameters,
@@ -365,7 +366,10 @@ impl HookHandler for MontraHookHandler {
         let zero_for_one = params.swap_params.zero_for_one;
         let fees = self.fees(zero_for_one)?;
         if self.paused {
-            return Err(self.refuse("the pool is paused"));
+            return Err(SimulationError::RecoverableError(format!(
+                "montra hook {}: the pool is paused",
+                self.address
+            )));
         }
         let amount_in = exact_input(params.swap_params.amount_specified)
             .map_err(|reason| self.refuse(reason))?;

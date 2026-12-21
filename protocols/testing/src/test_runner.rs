@@ -20,7 +20,7 @@ use tycho_execution::encoding::evm::utils::bytes_to_address;
 use tycho_simulation::{
     evm::{
         protocol::{
-            u256_num::bytes_to_u256,
+            checkable::LimitKind, u256_num::bytes_to_u256,
             uniswap_v4::hooks::hook_handler_creator::initialize_hook_handlers,
         },
         stream::ProtocolStreamBuilder,
@@ -58,7 +58,8 @@ use crate::{
     balances,
     config::{
         component_directions, DeclaredTolerance, Direction, ExecutionTolerances, Harness,
-        IntegrationTest, IntegrationTestsConfig, LimitKind, ProtocolComponentWithTestConfig, Skip,
+        InitializedAccount, IntegrationTest, IntegrationTestsConfig,
+        ProtocolComponentWithTestConfig, Skip,
     },
     execution,
     report::{CheckId, Checks, Finished, Report},
@@ -72,6 +73,11 @@ use crate::{
 static CLONE_TO_BASE_PROTOCOL: LazyLock<HashMap<&str, &str>> = LazyLock::new(|| {
     HashMap::from([
         ("base-sushiswap-v2", "ethereum-uniswap-v2"),
+        ("base-dodo-amm-v2", "ethereum-uniswap-v2"),
+        ("ethereum-dodo-amm-v2", "ethereum-uniswap-v2"),
+        ("arbitrum-dodo-amm-v2", "ethereum-uniswap-v2"),
+        ("bsc-dodo-amm-v2", "ethereum-uniswap-v2"),
+        ("polygon-dodo-amm-v2", "ethereum-uniswap-v2"),
         ("bsc-lunarbase", "base-lunarbase"),
         ("ethereum-pancakeswap-v2", "ethereum-uniswap-v2"),
         ("arc-uniswap-v2", "ethereum-uniswap-v2"),
@@ -86,6 +92,7 @@ static CLONE_TO_BASE_PROTOCOL: LazyLock<HashMap<&str, &str>> = LazyLock::new(|| 
         ("elysium-elyspump-v3", "ethereum-uniswap-v3-logs-only"),
         ("elysium-stockiumswap-v3", "ethereum-uniswap-v3-logs-only"),
         ("unichain-curve", "ethereum-curve"),
+        ("base-curve", "ethereum-curve"),
         ("arbitrum-ramses-v3", "polygon-ramses-v3"),
         ("robinhood-ramses-v3", "polygon-ramses-v3"),
         ("robinhood-ekubo-v3", "ethereum-ekubo-v3"),
@@ -537,8 +544,10 @@ impl TestRunner {
                 .wrap_err("Failed to build spkg")?;
         let initialized_accounts = config
             .initialized_accounts
-            .clone()
-            .unwrap_or_default();
+            .iter()
+            .flatten()
+            .map(InitializedAccount::indexer_spec)
+            .collect();
 
         // Use tycho-indexer's Index command which handles both continuous syncing and RPC server
         let tycho_runner = self
@@ -940,15 +949,13 @@ impl TestRunner {
 
         for (idx, test) in tests.iter().enumerate() {
             info!("TEST {}: {}", idx + 1, test.name);
-            let mut initialized_accounts = config
+            let initialized_accounts = config
                 .initialized_accounts
-                .clone()
-                .unwrap_or_default();
-            initialized_accounts.extend(
-                test.initialized_accounts
-                    .clone()
-                    .unwrap_or_default(),
-            );
+                .iter()
+                .chain(&test.initialized_accounts)
+                .flatten()
+                .map(InitializedAccount::indexer_spec)
+                .collect();
             let tycho_runner = self
                 .runtime
                 .block_on(self.tycho_runner(initialized_accounts))?;
@@ -2161,10 +2168,7 @@ mod tests {
     use tycho_simulation::tycho_common::{
         models::protocol::ProtocolComponentState, simulation::protocol_sim::ProtocolSim, Bytes,
     };
-    use tycho_test::{
-        execution::models::Transaction,
-        expectations::{DeclaredBy, LimitKind},
-    };
+    use tycho_test::{execution::models::Transaction, expectations::DeclaredBy};
 
     use super::*;
     use crate::{
@@ -2256,12 +2260,13 @@ mod tests {
         pools_update_over(ids, ["0x01", "0x02"])
     }
 
-    /// An update with a uniswap v2 pool for each id, all over `tokens`.
+    /// An update with a constant-product pool for each id, all over `tokens`: an Aerodrome V1
+    /// volatile pool, whose limit is soft.
     fn pools_update_over(
         ids: &[&str],
         tokens: [&str; 2],
     ) -> (Update, HashMap<String, ProtocolComponentModel>) {
-        use tycho_simulation::evm::protocol::uniswap_v2::state::UniswapV2State;
+        use tycho_simulation::evm::protocol::aerodrome_v1::state::AerodromeV1State;
         let token = |address: &str| {
             Token::new(&Bytes::from_str(address).unwrap(), "T", 18, 0, &[], Chain::Ethereum, 100)
         };
@@ -2269,7 +2274,10 @@ mod tests {
         let mut components = HashMap::new();
         for id in ids {
             let reserve = U256::from(1_000_000u64);
-            states.insert(id.to_string(), Box::new(UniswapV2State::new(reserve, reserve)));
+            states.insert(
+                id.to_string(),
+                Box::new(AerodromeV1State::new(reserve, reserve, false, 30, 18, 18)),
+            );
             components.insert(
                 id.to_string(),
                 ProtocolComponentModel::new(
@@ -2374,9 +2382,10 @@ tests:
             components.remove(id);
         }
         if let Some(id) = empty {
-            update
-                .states
-                .insert(id.to_string(), Box::new(UniswapV2State::new(U256::ZERO, U256::ZERO)));
+            update.states.insert(
+                id.to_string(),
+                Box::new(UniswapV2State::new(Default::default(), Default::default())),
+            );
         }
         let no_skips = HashMap::new();
         ladder::run_ladder(

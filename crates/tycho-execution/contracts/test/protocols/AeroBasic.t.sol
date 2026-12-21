@@ -5,9 +5,10 @@ import {TestUtils} from "../TestUtils.sol";
 import {AeroBasicExecutor} from "@src/executors/AeroBasicExecutor.sol";
 import {AerodromeV1Executor} from "@src/executors/AerodromeV1Executor.sol";
 import {IAeroBasicPool} from "@interfaces/IAeroBasicPool.sol";
-import {Constants} from "../Constants.sol";
+import {ALICE, Constants} from "../Constants.sol";
 import {TransferManager} from "@src/TransferManager.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {AeroBasicDeployment} from "../deployments/AeroBasic.sol";
 
 abstract contract AeroBasicTestBase {
     /// Base block with AERO basic pools live; the aero_basic simulation fixture uses it too.
@@ -25,12 +26,12 @@ abstract contract AeroBasicTestBase {
 }
 
 contract AeroBasicExecutorTest is Constants, TestUtils, AeroBasicTestBase {
-    AeroBasicExecutor aeroBasicExecutor;
+    AeroBasicExecutor _aeroBasicExecutor;
     IAeroBasicPool pool = IAeroBasicPool(AERO_WETH_USDC_VOLATILE_POOL);
 
     function setUp() public {
         vm.createSelectFork(vm.rpcUrl("base"), AERO_BASIC_FORK_BLOCK);
-        aeroBasicExecutor = new AeroBasicExecutor();
+        _aeroBasicExecutor = new AeroBasicExecutor();
     }
 
     function _wethToUsdc() internal pure returns (bytes memory) {
@@ -54,7 +55,7 @@ contract AeroBasicExecutorTest is Constants, TestUtils, AeroBasicTestBase {
             address tokenIn,
             address tokenOut,
             bool outputToRouter
-        ) = aeroBasicExecutor.getTransferData(_wethToUsdc());
+        ) = _aeroBasicExecutor.getTransferData(_wethToUsdc());
 
         assertEq(
             uint8(transferType), uint8(TransferManager.TransferType.Transfer)
@@ -67,7 +68,7 @@ contract AeroBasicExecutorTest is Constants, TestUtils, AeroBasicTestBase {
 
     function testFundsExpectedAddress() public view {
         assertEq(
-            aeroBasicExecutor.fundsExpectedAddress(_wethToUsdc()),
+            _aeroBasicExecutor.fundsExpectedAddress(_wethToUsdc()),
             AERO_WETH_USDC_VOLATILE_POOL
         );
     }
@@ -77,15 +78,15 @@ contract AeroBasicExecutorTest is Constants, TestUtils, AeroBasicTestBase {
     function testSwapZeroForOne() public {
         uint256 amountIn = 0.01 ether;
         uint256 expectedAmountOut = pool.getAmountOut(amountIn, AERO_WETH);
-        _sendToPool(address(aeroBasicExecutor), AERO_WETH, amountIn);
+        _sendToPool(address(_aeroBasicExecutor), AERO_WETH, amountIn);
 
         uint256 balanceBefore = IERC20(AERO_USDC).balanceOf(BOB);
-        aeroBasicExecutor.swap(amountIn, _wethToUsdc(), BOB);
+        _aeroBasicExecutor.swap(amountIn, _wethToUsdc(), BOB);
 
         assertEq(
             IERC20(AERO_USDC).balanceOf(BOB) - balanceBefore, expectedAmountOut
         );
-        assertEq(IERC20(AERO_WETH).balanceOf(address(aeroBasicExecutor)), 0);
+        assertEq(IERC20(AERO_WETH).balanceOf(address(_aeroBasicExecutor)), 0);
     }
 
     function testSwapOneForZero() public {
@@ -94,10 +95,10 @@ contract AeroBasicExecutorTest is Constants, TestUtils, AeroBasicTestBase {
         bytes memory protocolData = abi.encodePacked(
             AERO_WETH_USDC_VOLATILE_POOL, AERO_USDC, AERO_WETH, false
         );
-        _sendToPool(address(aeroBasicExecutor), AERO_USDC, amountIn);
+        _sendToPool(address(_aeroBasicExecutor), AERO_USDC, amountIn);
 
         uint256 balanceBefore = IERC20(AERO_WETH).balanceOf(BOB);
-        aeroBasicExecutor.swap(amountIn, protocolData, BOB);
+        _aeroBasicExecutor.swap(amountIn, protocolData, BOB);
 
         assertEq(
             IERC20(AERO_WETH).balanceOf(BOB) - balanceBefore, expectedAmountOut
@@ -116,14 +117,14 @@ contract AeroBasicExecutorTest is Constants, TestUtils, AeroBasicTestBase {
             pool.getAmountOutWithTotalFee(amountIn, AERO_WETH);
         assertLt(expectedAmountOut, withoutTax);
 
-        AerodromeV1Executor aerodromeV1Executor = new AerodromeV1Executor();
-        _sendToPool(address(aerodromeV1Executor), AERO_WETH, amountIn);
+        AerodromeV1Executor _aerodromeV1Executor = new AerodromeV1Executor();
+        _sendToPool(address(_aerodromeV1Executor), AERO_WETH, amountIn);
         vm.expectRevert();
-        aerodromeV1Executor.swap(amountIn, _wethToUsdc(), BOB);
+        _aerodromeV1Executor.swap(amountIn, _wethToUsdc(), BOB);
 
-        _sendToPool(address(aeroBasicExecutor), AERO_WETH, amountIn);
+        _sendToPool(address(_aeroBasicExecutor), AERO_WETH, amountIn);
         uint256 balanceBefore = IERC20(AERO_USDC).balanceOf(BOB);
-        aeroBasicExecutor.swap(amountIn, _wethToUsdc(), BOB);
+        _aeroBasicExecutor.swap(amountIn, _wethToUsdc(), BOB);
 
         assertEq(
             IERC20(AERO_USDC).balanceOf(BOB) - balanceBefore, expectedAmountOut
@@ -135,10 +136,10 @@ contract AeroBasicExecutorTest is Constants, TestUtils, AeroBasicTestBase {
             loadCallDataFromFile("test_encode_aero_basic");
         uint256 amountIn = 0.01 ether;
         uint256 expectedAmountOut = pool.getAmountOut(amountIn, AERO_WETH);
-        _sendToPool(address(aeroBasicExecutor), AERO_WETH, amountIn);
+        _sendToPool(address(_aeroBasicExecutor), AERO_WETH, amountIn);
 
         uint256 balanceBefore = IERC20(AERO_USDC).balanceOf(BOB);
-        aeroBasicExecutor.swap(amountIn, protocolData, BOB);
+        _aeroBasicExecutor.swap(amountIn, protocolData, BOB);
 
         assertEq(
             IERC20(AERO_USDC).balanceOf(BOB) - balanceBefore, expectedAmountOut
@@ -148,7 +149,8 @@ contract AeroBasicExecutorTest is Constants, TestUtils, AeroBasicTestBase {
 
 contract TychoRouterForAeroBasicTest is
     TychoRouterTestSetup,
-    AeroBasicTestBase
+    AeroBasicTestBase,
+    AeroBasicDeployment
 {
     function getChain() public pure override returns (string memory) {
         return "base";

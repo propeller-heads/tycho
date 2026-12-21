@@ -43,7 +43,8 @@ FROM (VALUES
     ('arbitrum',  'ETH', 100.0, 100000.0),
     ('robinhood', 'ETH', 100.0, 100000.0),
     ('bsc',       'BNB',  20.0,  10000.0),
-    ('polygon',   'POL',  0.005,   100.0)
+    ('polygon',   'POL',  0.005,   100.0),
+    ('elysium',   'HYPE',  1.0,  10000.0)
 ) AS c(chain, symbol, min_usd, max_usd);
 
 INSERT INTO preferred_tokens (chain, address, symbol, decimals, is_stable, priority, min_usd, max_usd)
@@ -96,6 +97,15 @@ VALUES
     ('robinhood', '0x5fc5360d0400a0fd4f2af552add042d716f1d168', 'USDG',  6, true,  1, 0.9, 1.1),
     ('robinhood', '0x5d3a1ff2b6bab83b63cd9ad0787074081a52ef34', 'USDe', 18, false, 2, 0.5, 2.0),
     ('robinhood', '0x0bd7d308f8e1639fab988df18a8011f41eacad73', 'WETH', 18, false, 2, 100.0, 100000.0),
-    ('robinhood', '0xcec185eb182c47d1ba1efc84e6959e18cd620be4', 'cbBTC', 8, false, 3, 1000.0, 1000000.0);
+    ('robinhood', '0xcec185eb182c47d1ba1efc84e6959e18cd620be4', 'cbBTC', 8, false, 3, 1000.0, 1000000.0),
+    -- arc: native is USDC, so the native sentinel is itself a stable and anchors the chain at
+    -- exactly 1 USD even without a Tycho price for any token. 0x3600... is the ERC-20 face of
+    -- that same balance, at 6 decimals.
+    ('arc', '0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee', 'USDC', 18, true,  1, 0.9, 1.1),
+    ('arc', '0x3600000000000000000000000000000000000000', 'USDC',  6, true,  1, 0.9, 1.1),
+    ('arc', '0xbef5f6d51cb62b58e6a8f77868681825c6fe21c1', 'EURC',  6, false, 2, 0.8, 2.0),
+    -- elysium: native is HYPE
+    ('elysium', '0xb47c4c8f73f009cc0c0d3f92b388d13e293f0b65', 'USDC',  6, true,  1, 0.9, 1.1),
+    ('elysium', '0xba876237b0f021a6c6d852d6c26e107997cc5e81', 'WHYPE', 18, false, 2, 1.0, 10000.0);
 
 COMMIT;

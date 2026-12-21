@@ -9,6 +9,11 @@ jobs:
   ci:
     uses: ./.github/workflows/ci-rust.yaml
     secrets: inherit
+    # The called workflow's jobs may not request more than this grants.
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
 
   check-release:
     uses: propeller-heads/ci-cd-templates/.github/workflows/release-v2.yaml@main

@@ -33,7 +33,7 @@ use tycho_common::{
         },
         token::Token,
         Address, Chain, ComponentId, ContractId, EntryPointId, ExtractionState, PaginationParams,
-        ProtocolType, TxHash,
+        ProtocolSystem, ProtocolType, TxHash,
     },
     storage::{
         BlockIdentifier, BlockOrTimestamp, CatchUpRead, ChainGateway, CommitWatermark,
@@ -110,6 +110,8 @@ impl WriteOp {
         }
     }
 
+    /// Position of the op in a flushed transaction. Each op runs after the ops whose rows its
+    /// foreign keys reference.
     fn order_key(&self) -> usize {
         match self {
             WriteOp::UpsertBlock(_) => 0,
@@ -472,6 +474,8 @@ impl DBCacheWriteExecutor {
                 })
                 .await;
 
+            // A deadlock or serialization failure aborts the whole transaction. The next attempt
+            // runs it again from the start, with a fresh snapshot.
             match res {
                 Ok(_) => break,
                 Err(PostgresError(StorageError::Unexpected(ref e)))
@@ -1151,6 +1155,18 @@ impl ProtocolGateway for CachedGateway {
     }
 
     #[instrument(skip_all)]
+    async fn get_component_protocol_systems(
+        &self,
+        chain: &Chain,
+        ids: &[&str],
+    ) -> Result<HashMap<ComponentId, ProtocolSystem>, StorageError> {
+        let mut conn = self.checkout().await?;
+        self.state_gateway
+            .get_component_protocol_systems(chain, ids, &mut conn)
+            .await
+    }
+
+    #[instrument(skip_all)]
     async fn get_token_owners(
         &self,
         chain: &Chain,
@@ -1374,7 +1390,8 @@ impl ProtocolGateway for CachedGateway {
 #[async_trait]
 impl ComponentPauseGateway for CachedGateway {
     // Pause writes skip `DBCacheWriteExecutor` and use their own connection, because they are
-    // not block data.
+    // not block data. The writer epoch does not fence them, so a follower can serve the admin
+    // endpoints too.
     #[instrument(skip_all)]
     async fn pause_components(
         &self,
@@ -1392,12 +1409,13 @@ impl ComponentPauseGateway for CachedGateway {
     async fn unpause_components(
         &self,
         chain: &Chain,
+        system: &str,
         component_ids: &[&str],
         unpause: &UnpauseRecord,
     ) -> Result<Vec<ComponentId>, StorageError> {
         let mut conn = self.checkout().await?;
         self.state_gateway
-            .unpause_components(chain, component_ids, unpause, &mut conn)
+            .unpause_components(chain, system, component_ids, unpause, &mut conn)
             .await
     }
 

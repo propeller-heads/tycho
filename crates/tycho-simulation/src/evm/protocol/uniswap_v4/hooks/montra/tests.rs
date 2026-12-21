@@ -55,8 +55,8 @@ use crate::{
                     test_fixtures::BareSnapshot, HookCreationParams,
                 },
                 models::{
-                    AfterSwapParameters, BalanceDelta, BeforeSwapParameters, StateContext,
-                    SwapOutcome, SwapParams,
+                    AfterSwapParameters, BalanceDelta, BeforeSwapParameters, PoolAfterSwap,
+                    StateContext, SwapOutcome, SwapParams,
                 },
             },
             state::{UniswapV4Fees, UniswapV4State},
@@ -363,7 +363,7 @@ fn test_before_swap_on_a_paused_pool() {
     let err = paused
         .before_swap(before_swap_params(true, -1_000), None, None)
         .expect_err("paused");
-    assert!(matches!(err, SimulationError::InvalidInput(ref m, None) if m.contains("paused")));
+    assert!(matches!(err, SimulationError::RecoverableError(ref m) if m.contains("paused")));
     assert!(handler(PLAIN, 1_000).swaps_enabled());
 }
 
@@ -393,6 +393,7 @@ fn test_after_swap_takes_a_sells_fee_from_the_output() {
             I128::try_from(-6_662_372_754_642_133_047_879_487_i128).expect("fits"),
         ),
         hook_data: Bytes::new(),
+        pool_after_swap: PoolAfterSwap::default(),
     };
 
     let out = handler(terms, 1_000)
@@ -414,6 +415,7 @@ fn test_after_swap_takes_nothing_from_a_buys_output() {
             I128::try_from(5_000_000_i128).expect("fits"),
         ),
         hook_data: Bytes::new(),
+        pool_after_swap: PoolAfterSwap::default(),
     };
     let out = handler(PLAIN, 1_000)
         .after_swap(params, None, None)
@@ -446,6 +448,7 @@ fn test_after_swap_refuses_an_output_of_zero(
             BalanceDelta::new(output, input)
         },
         hook_data: Bytes::new(),
+        pool_after_swap: PoolAfterSwap::default(),
     };
 
     let result = handler(PLAIN, 1_000).after_swap(params, None, None);
@@ -1653,7 +1656,7 @@ fn test_paused_pool_through_the_state() {
     );
     let quote = paused.get_amount_out(BigUint::from(1_000u32), &token0, &token1);
     assert!(
-        matches!(&quote, Err(SimulationError::InvalidInput(m, None)) if m.contains("paused")),
+        matches!(&quote, Err(SimulationError::RecoverableError(m)) if m.contains("paused")),
         "{quote:?}"
     );
     assert_eq!(

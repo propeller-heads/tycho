@@ -23,12 +23,13 @@ use crate::{
         protocol::{
             clmm::clmm_swap_to_price,
             safe_math::{safe_add_u256, safe_sub_u256},
-            u256_num::u256_to_biguint,
+            u256_num::{biguint_to_uint, u256_to_biguint},
             utils::{
                 add_fee_markup,
                 slipstreams::{
                     aero_hook_fee::{AeroHookFee, Execution, HookFee, PoolOracle},
                     dynamic_fee_module::{get_dynamic_fee, DynamicFeeConfig, ResolvedFee},
+                    keeps_native_swap,
                     observations::{observation_slot, Observation, Observations},
                     oracle_timestamp, raw_target_price,
                 },
@@ -255,9 +256,10 @@ impl AerodromeSlipstreamsState {
         Ok(())
     }
 
-    /// Swaps token_in until `spot_price(token_in, token_out)` reaches the middle of the band
-    /// `[target, target * (1 + tolerance)]`. Falls back to numerical search if recording the
-    /// observation changes the fee enough to move the final price outside the band.
+    /// Swaps `token_in` until `spot_price(token_in, token_out)` reaches the middle of the band
+    /// `[target, target * (1 + tolerance)]`, or until the swap reaches the end of the known ticks.
+    /// Falls back to numerical search if recording the observation changes the fee enough to push
+    /// the final price outside the band before the end of the known ticks.
     fn swap_to_target_price(
         &self,
         params: &QueryPoolSwapParams,
@@ -273,15 +275,16 @@ impl AerodromeSlipstreamsState {
         let Some(limit) = raw_target_price(target, tolerance, self.get_fee()?.fee) else {
             return crate::evm::query_pool_swap::query_pool_swap(self, params);
         };
+        let zero_for_one = token_in.address < token_out.address;
         // `limit` already strips the fee that `spot_price` adds, so the swap uses fee 0.
         let Ok((amount_in, amount_out, result)) = clmm_swap_to_price(
             self.sqrt_price,
-            &token_in.address,
-            &token_out.address,
+            &self.ticks,
+            zero_for_one,
             &limit,
             0,
             Sign::Positive,
-            |zero_for_one, amount_specified, sqrt_price_limit| {
+            |amount_specified, sqrt_price_limit| {
                 self.swap(zero_for_one, amount_specified, Some(sqrt_price_limit))
             },
         ) else {
@@ -296,8 +299,11 @@ impl AerodromeSlipstreamsState {
             observation?;
             state
         };
+        let stopped_at_end_of_ticks = result.sqrt_price ==
+            self.ticks
+                .sqrt_price_at_safe_tick(zero_for_one)?;
         let final_spot = new_state.spot_price(token_in, token_out)?;
-        if final_spot < target_f64 || final_spot > target_f64 * (1.0 + tolerance) {
+        if !keeps_native_swap(final_spot, target_f64, tolerance, stopped_at_end_of_ticks) {
             return crate::evm::query_pool_swap::query_pool_swap(self, params);
         }
         Ok(PoolSwap::new(amount_in, amount_out, Box::new(new_state), None))
@@ -378,10 +384,9 @@ impl AerodromeSlipstreamsState {
         let mut n_loops = 0;
 
         let fee = resolved_fee.fee;
-        // Only exact-input swaps with no price limit use the step cache. The cache finds a step by
-        // its input, which an exact-output swap does not know. A cached step can also lie past a
-        // price limit.
-        let cache_key = if exact_input && sqrt_price_limit.is_none() {
+        // Only exact-input swaps use the step cache. The cache finds a step by its input and
+        // optional price limit, which an exact-output swap does not know.
+        let cache_key = if exact_input {
             StepCacheKey::new(self.sqrt_price, state.tick.value(), self.liquidity, fee, gas_used)
         } else {
             None
@@ -391,6 +396,7 @@ impl AerodromeSlipstreamsState {
             zero_for_one,
             cache_key,
             amount_specified.unsigned_abs(),
+            sqrt_price_limit,
         );
         if let Some(progress) = cache_run.apply_cached_progress(&mut state) {
             gas_used = progress.gas;
@@ -557,13 +563,11 @@ impl ProtocolSim for AerodromeSlipstreamsState {
         token_out: &Token,
     ) -> Result<GetAmountOutResult, SimulationError> {
         let zero_for_one = token_in < token_out;
-        let amount_specified = I256::checked_from_sign_and_abs(
-            Sign::Positive,
-            U256::from_be_slice(&amount_in.to_bytes_be()),
-        )
-        .ok_or_else(|| {
-            SimulationError::InvalidInput("I256 overflow: amount_in".to_string(), None)
-        })?;
+        let amount_specified =
+            I256::checked_from_sign_and_abs(Sign::Positive, biguint_to_uint(&amount_in)?)
+                .ok_or_else(|| {
+                    SimulationError::InvalidInput("I256 overflow: amount_in".to_string(), None)
+                })?;
 
         let result = self.swap(zero_for_one, amount_specified, None)?;
 

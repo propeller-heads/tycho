@@ -280,6 +280,12 @@ impl QueryPoolSwapParams {
     }
 }
 
+/// A `U256` as its four 64-bit limbs, least significant first.
+///
+/// [`ProtocolSim::query_supply_to_price`] takes and returns raw limbs so callers can pass
+/// prices and amounts without converting through `BigUint`.
+pub type U256Limbs = [u64; 4];
+
 /// ProtocolSim trait
 /// This trait defines the methods that a protocol state must implement in order to be used
 /// in the trade simulation.
@@ -404,6 +410,60 @@ pub trait ProtocolSim: fmt::Debug + Send + Sync + 'static {
     ///   - The method is not implemented for this protocol
     fn query_pool_swap(&self, _params: &QueryPoolSwapParams) -> Result<PoolSwap, SimulationError> {
         Err(SimulationError::FatalError("query_pool_swap not implemented".into()))
+    }
+
+    /// Computes `(amount_in, amount_out)` required to move the pool's marginal price to
+    /// `target_num / target_den` (`token_out / token_in` in raw atomic units), without cloning
+    /// tokens or allocating a post-swap `Box<dyn ProtocolSim>`.
+    ///
+    /// Returns `Ok(None)` when the target price is unreachable or yields zero output.
+    fn query_supply_to_price(
+        &self,
+        token_in: &Token,
+        token_out: &Token,
+        target_num: U256Limbs,
+        target_den: U256Limbs,
+    ) -> Result<Option<(U256Limbs, U256Limbs)>, SimulationError> {
+        let mut num_bytes = [0u8; 32];
+        let mut den_bytes = [0u8; 32];
+        for i in 0..4 {
+            num_bytes[i * 8..(i + 1) * 8].copy_from_slice(&target_num[i].to_le_bytes());
+            den_bytes[i * 8..(i + 1) * 8].copy_from_slice(&target_den[i].to_le_bytes());
+        }
+        let price =
+            Price::new(BigUint::from_bytes_le(&num_bytes), BigUint::from_bytes_le(&den_bytes));
+        let params = QueryPoolSwapParams::new(
+            token_in.clone(),
+            token_out.clone(),
+            SwapConstraint::PoolTargetPrice {
+                target: price,
+                tolerance: 0.0,
+                min_amount_in: None,
+                max_amount_in: None,
+            },
+        );
+        match self.query_pool_swap(&params) {
+            Ok(swap) if *swap.amount_out() == BigUint::ZERO => Ok(None),
+            Ok(swap) => {
+                let to_limbs = |v: &BigUint| -> [u64; 4] {
+                    let bytes = v.to_bytes_le();
+                    if bytes.len() > 32 {
+                        return [u64::MAX; 4];
+                    }
+                    let mut buf = [0u8; 32];
+                    buf[..bytes.len()].copy_from_slice(&bytes);
+                    [
+                        u64::from_le_bytes(buf[0..8].try_into().unwrap()),
+                        u64::from_le_bytes(buf[8..16].try_into().unwrap()),
+                        u64::from_le_bytes(buf[16..24].try_into().unwrap()),
+                        u64::from_le_bytes(buf[24..32].try_into().unwrap()),
+                    ]
+                };
+                Ok(Some((to_limbs(swap.amount_in()), to_limbs(swap.amount_out()))))
+            }
+            Err(SimulationError::InvalidInput(_, _)) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// Clones the protocol state as a trait object.
@@ -693,5 +753,98 @@ mod tests {
         .unwrap();
 
         assert!(deserialized.eq(&state));
+    }
+
+    /// A pool whose `query_pool_swap` always returns the same amounts.
+    #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+    struct FixedSwapPool {
+        amount_in: u64,
+        amount_out: u64,
+    }
+
+    #[typetag::serde]
+    #[expect(clippy::todo, reason = "test double: the tests only query a swap to a price")]
+    impl ProtocolSim for FixedSwapPool {
+        fn query_pool_swap(
+            &self,
+            _params: &QueryPoolSwapParams,
+        ) -> Result<PoolSwap, SimulationError> {
+            Ok(PoolSwap::new(
+                BigUint::from(self.amount_in),
+                BigUint::from(self.amount_out),
+                Box::new(self.clone()),
+                None,
+            ))
+        }
+
+        fn clone_box(&self) -> Box<dyn ProtocolSim> {
+            Box::new(self.clone())
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+
+        fn eq(&self, _other: &dyn ProtocolSim) -> bool {
+            todo!()
+        }
+
+        fn fee(&self) -> f64 {
+            todo!()
+        }
+
+        fn spot_price(&self, _base: &Token, _quote: &Token) -> Result<f64, SimulationError> {
+            todo!()
+        }
+
+        fn get_amount_out(
+            &self,
+            _amount_in: BigUint,
+            _token_in: &Token,
+            _token_out: &Token,
+        ) -> Result<GetAmountOutResult, SimulationError> {
+            todo!()
+        }
+
+        fn get_limits(
+            &self,
+            _sell_token: Bytes,
+            _buy_token: Bytes,
+        ) -> Result<(BigUint, BigUint), SimulationError> {
+            todo!()
+        }
+
+        fn delta_transition(
+            &mut self,
+            _delta: ProtocolStateDelta,
+            _tokens: &HashMap<Bytes, Token>,
+            _balances: &Balances,
+        ) -> Result<(), TransitionError> {
+            todo!()
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::pays_output(5, 3, Some(([5, 0, 0, 0], [3, 0, 0, 0])))]
+    #[case::pays_nothing(5, 0, None)]
+    #[case::no_swap(0, 0, None)]
+    fn test_query_supply_to_price_default(
+        #[case] amount_in: u64,
+        #[case] amount_out: u64,
+        #[case] expected: Option<(U256Limbs, U256Limbs)>,
+    ) {
+        let pool = FixedSwapPool { amount_in, amount_out };
+        let token =
+            Token::new(&Bytes::from(vec![1u8; 20]), "T", 18, 0, &[], Default::default(), 100);
+
+        let supply = pool
+            .query_supply_to_price(&token, &token, [1, 0, 0, 0], [2, 0, 0, 0])
+            .unwrap();
+
+        assert_eq!(supply, expected);
     }
 }

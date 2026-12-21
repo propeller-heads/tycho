@@ -28,6 +28,7 @@ use crate::{
         dynamic_contract_indexer::{
             dci::DynamicContractIndexer, hooks::hook_dci::UniswapV4HookDCI,
         },
+        pause::PartialPauseEvents,
         DeltaCommand, ExtractionError, Extractor, ExtractorExtension, ExtractorMsg,
     },
     pb::sf::substreams::rpc::v2::BlockScopedData,
@@ -121,6 +122,9 @@ pub enum SubscribeError {
     ControlChannelClosed,
     #[error("The extractor's control channel stayed full for {0:?}")]
     Timeout(std::time::Duration),
+    /// The supervisor waits for the leader to sync the extractor's history. tycho-client's
+    /// synchronizer retries a rejected subscription on the same WS connection, so a client that a
+    /// load balancer keeps on such a follower spends its retries here.
     #[error(
         "The extractor does not stream on this instance yet: the leader syncs its history. \
          Subscribe again later or on another instance."
@@ -295,11 +299,18 @@ pub(crate) fn drop_in_background<T: Send + 'static>(
 
 pub(crate) type SubscriptionsMap = HashMap<u64, Subscriber>;
 
+/// The state a supervisor keeps across the restarts of its runner.
+#[derive(Clone, Default)]
+pub(crate) struct RunnerState {
+    pub(crate) subscriptions: Arc<Mutex<SubscriptionsMap>>,
+    pub(crate) partial_pause_events: Arc<Mutex<PartialPauseEvents>>,
+}
+
 pub struct ExtractorRunner {
     extractor: Arc<dyn Extractor>,
     substreams: SubstreamsStream,
-    /// Subscribers — managed by the supervisor, shared across restarts.
-    subscriptions: Arc<Mutex<SubscriptionsMap>>,
+    /// Subscribers and pause events of partial messages, kept by the supervisor across restarts.
+    state: RunnerState,
     /// Oneshot stop signal from the supervisor.
     stop_rx: oneshot::Receiver<()>,
     /// Handle of the tokio runtime on which the extraction tasks will be run.
@@ -309,22 +320,15 @@ pub struct ExtractorRunner {
 }
 
 impl ExtractorRunner {
-    pub fn new(
+    pub(crate) fn new(
         extractor: Arc<dyn Extractor>,
         substreams: SubstreamsStream,
-        subscriptions: Arc<Mutex<SubscriptionsMap>>,
+        state: RunnerState,
         stop_rx: oneshot::Receiver<()>,
         runtime_handle: Option<Handle>,
         partial_blocks: bool,
     ) -> Self {
-        ExtractorRunner {
-            extractor,
-            substreams,
-            subscriptions,
-            stop_rx,
-            runtime_handle,
-            partial_blocks,
-        }
+        ExtractorRunner { extractor, substreams, state, stop_rx, runtime_handle, partial_blocks }
     }
 
     pub fn run(mut self) -> JoinHandle<Result<(), ExtractionError>> {
@@ -433,10 +437,13 @@ impl ExtractorRunner {
                                     tracing::Span::current().record("otel.status_code", "error");
                                     err
                                 })?;
+                                let mut partial_pause_events = self.state.partial_pause_events.lock().await;
                                 for msg in msgs {
                                     trace!("Propagating block data message.");
-                                    Self::propagate_msg(&self.subscriptions, msg, &slow_client_removals).await;
+                                    let msg = Self::route_pause_events(&mut partial_pause_events, msg);
+                                    Self::propagate_msg(&self.state.subscriptions, msg, &slow_client_removals).await;
                                 }
+                                drop(partial_pause_events);
 
                                 let duration_ms = start_time.elapsed().as_millis() as f64;
                                 let block_type = match (data.is_partial, data.is_last_partial) {
@@ -458,7 +465,8 @@ impl ExtractorRunner {
                                 match self.extractor.handle_revert(undo_signal.clone()).await {
                                     Ok(Some(msg)) => {
                                         trace!("Propagating block undo message.");
-                                        Self::propagate_msg(&self.subscriptions, msg, &slow_client_removals).await;
+                                        let msg = Self::route_pause_events(&mut *self.state.partial_pause_events.lock().await, msg);
+                                        Self::propagate_msg(&self.state.subscriptions, msg, &slow_client_removals).await;
                                     }
                                     Ok(None) => {
                                         trace!("No message to propagate.");
@@ -545,6 +553,22 @@ impl ExtractorRunner {
         Ok(msgs)
     }
 
+    /// Records the pause events of a partial message, or adds the recorded ones to a full message.
+    ///
+    /// A full revert also reaches partial-block subscribers, so they receive the recorded events a
+    /// second time.
+    fn route_pause_events(
+        partial_pause_events: &mut PartialPauseEvents,
+        mut msg: ExtractorMsg,
+    ) -> ExtractorMsg {
+        if msg.partial_block_index.is_some() {
+            partial_pause_events.record(&msg);
+        } else if !partial_pause_events.is_empty() {
+            partial_pause_events.add_to(Arc::make_mut(&mut msg));
+        }
+        msg
+    }
+
     /// Returns a copy of the message with partial_block_index set to Some(0).
     fn as_partial_message(msg: &ExtractorMsg) -> ExtractorMsg {
         let mut copy: BlockAggregatedChanges = (**msg).clone();
@@ -621,7 +645,10 @@ pub(crate) fn compute_start_block(
 
 #[cfg(test)]
 mod test {
-    use std::{collections::BTreeMap, time::Duration};
+    use std::{
+        collections::{BTreeMap, HashSet},
+        time::Duration,
+    };
 
     use metrics_util::{
         debugging::{DebugValue, DebuggingRecorder, Snapshotter},
@@ -715,7 +742,7 @@ mod test {
         let runner = ExtractorRunner::new(
             Arc::new(mock),
             stream,
-            Arc::new(Mutex::new(HashMap::new())),
+            RunnerState::default(),
             stop_rx,
             None,
             false,
@@ -815,6 +842,85 @@ mod test {
             .await
             .unwrap();
         assert_eq!(msgs.len(), 1);
+    }
+
+    fn pause_msg(
+        partial_block_index: Option<u32>,
+        paused: &[&str],
+        unpaused: &[&str],
+        component_tvl: &[(&str, f64)],
+    ) -> ExtractorMsg {
+        let ids = |ids: &[&str]| {
+            ids.iter()
+                .map(ToString::to_string)
+                .collect()
+        };
+        Arc::new(BlockAggregatedChanges {
+            partial_block_index,
+            paused_components: ids(paused),
+            unpaused_components: ids(unpaused),
+            component_tvl: component_tvl
+                .iter()
+                .map(|(id, tvl)| (id.to_string(), *tvl))
+                .collect(),
+            ..Default::default()
+        })
+    }
+
+    fn route(partial_pause_events: &mut PartialPauseEvents, msg: ExtractorMsg) -> ExtractorMsg {
+        ExtractorRunner::route_pause_events(partial_pause_events, msg)
+    }
+
+    #[test]
+    fn test_route_pause_events_partial_then_full() {
+        let mut partial_pause_events = PartialPauseEvents::default();
+        let partial = pause_msg(Some(0), &["a"], &["b"], &[("b", 5.0)]);
+
+        let sent_partial = route(&mut partial_pause_events, Arc::clone(&partial));
+        let full = route(&mut partial_pause_events, pause_msg(None, &[], &[], &[]));
+
+        assert_eq!(sent_partial, partial);
+        assert_eq!(full, pause_msg(None, &["a"], &["b"], &[("b", 5.0)]));
+    }
+
+    #[test]
+    fn test_route_pause_events_full_message_wins() {
+        let mut partial_pause_events = PartialPauseEvents::default();
+        route(
+            &mut partial_pause_events,
+            pause_msg(Some(0), &["a"], &["b", "c"], &[("b", 5.0), ("c", 6.0)]),
+        );
+
+        let full = route(
+            &mut partial_pause_events,
+            pause_msg(None, &["c"], &["a"], &[("a", 1.0), ("b", 9.0)]),
+        );
+
+        assert_eq!(full, pause_msg(None, &["c"], &["a", "b"], &[("a", 1.0), ("b", 9.0)]));
+    }
+
+    #[test]
+    fn test_route_pause_events_full_revert() {
+        let mut partial_pause_events = PartialPauseEvents::default();
+        route(&mut partial_pause_events, pause_msg(Some(0), &["a"], &[], &[]));
+        let mut revert = BlockAggregatedChanges::clone(&pause_msg(None, &[], &[], &[]));
+        revert.revert = true;
+
+        let sent = route(&mut partial_pause_events, Arc::new(revert));
+
+        assert!(sent.revert);
+        assert_eq!(sent.paused_components, HashSet::from(["a".to_string()]));
+    }
+
+    #[test]
+    fn test_route_pause_events_second_full_message() {
+        let mut partial_pause_events = PartialPauseEvents::default();
+        route(&mut partial_pause_events, pause_msg(Some(0), &["a"], &[], &[]));
+        route(&mut partial_pause_events, pause_msg(None, &[], &[], &[]));
+
+        let second = route(&mut partial_pause_events, pause_msg(None, &[], &[], &[]));
+
+        assert_eq!(second, pause_msg(None, &[], &[], &[]));
     }
 
     #[test]

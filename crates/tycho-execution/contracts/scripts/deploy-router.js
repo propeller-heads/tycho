@@ -1,7 +1,7 @@
 require('dotenv').config();
 const {ethers} = require("hardhat");
 const hre = require("hardhat");
-const {resolveRolesNetwork, verifyOnExplorer} = require("./utils");
+const {resolveRolesNetwork, verifyOnExplorer, verifyOnSourcify} = require("./utils");
 const executorAddresses = require("../../config/executor_addresses.json");
 const deploymentRegistry = require("../../config/deployment_registry.json");
 
@@ -116,6 +116,7 @@ async function main() {
     // retried.
     const deployed =
         (await ethers.provider.getCode(computedAddress)) !== "0x";
+    let creationTxHash;
     if (deployed) {
         console.log("TychoRouterV3 already deployed, skipping deployment");
     } else {
@@ -125,6 +126,7 @@ async function main() {
             data: deploymentData,
         });
         await tx.wait();
+        creationTxHash = tx.hash;
         console.log(`TychoRouterV3 deployed to: ${computedAddress}`);
     }
 
@@ -166,6 +168,15 @@ async function main() {
         console.error(`Error during blockchain explorer verification:`, error);
     }
 
+    try {
+        await verifyOnSourcify({
+            address: computedAddress,
+            contractFqn: "src/TychoRouterV3.sol:TychoRouterV3",
+            creationTxHash,
+        });
+    } catch (error) {
+        console.error("Error during Sourcify verification:", error);
+    }
 }
 
 main()

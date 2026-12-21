@@ -57,6 +57,13 @@ pub trait HookHandler: Debug + Send + Sync + 'static {
         true
     }
 
+    /// Whether `after_swap` needs the swap's fee accounting
+    /// ([`PoolAfterSwap::fees`](super::models::PoolAfterSwap::fees)). Recording it bypasses the
+    /// swap step cache, so only a hook that runs the PoolManager's own code asks for it.
+    fn needs_swap_fee_accrual(&self) -> bool {
+        false
+    }
+
     /// Whether the pool swaps through ranges with no active liquidity, as v4-core's `Pool.swap`
     /// does on chain (it has no liquidity check): from such a range into the liquidity ahead, and
     /// past the last initialized tick on to the price limit, where the input left over reaches
@@ -103,7 +110,8 @@ pub trait HookHandler: Debug + Send + Sync + 'static {
         transient_storage: Option<HashMap<Address, HashMap<U256, U256>>>,
     ) -> Result<WithGasEstimate<BeforeSwapOutput>, SimulationError>;
 
-    /// Simulates the afterSwap Solidity behaviour.
+    /// Simulates the afterSwap Solidity behaviour. `transient_storage` is what `before_swap`
+    /// returned, because on chain both calls run in one transaction.
     ///
     /// Errors are classified as for [`HookHandler::before_swap`]: an `InvalidInput` refuses this
     /// one swap and reaches the caller unchanged, and any other error becomes `FatalError`. Like
@@ -115,6 +123,38 @@ pub trait HookHandler: Debug + Send + Sync + 'static {
         overwrites: Option<HashMap<Address, HashMap<U256, U256>>>,
         transient_storage: Option<HashMap<Address, HashMap<U256, U256>>>,
     ) -> Result<WithGasEstimate<AfterSwapDelta>, SimulationError>;
+
+    /// [`Self::after_swap`], and the storage the call wrote. `overwrites` is left holding the
+    /// storage the call ran on, less a pending block's. Hooks that do not simulate a contract
+    /// write none.
+    #[expect(clippy::type_complexity, reason = "the storage maps `after_swap` already takes")]
+    fn after_swap_with_writes(
+        &self,
+        params: AfterSwapParameters,
+        overwrites: &mut Option<HashMap<Address, HashMap<U256, U256>>>,
+        transient_storage: Option<HashMap<Address, HashMap<U256, U256>>>,
+    ) -> Result<
+        (WithGasEstimate<AfterSwapDelta>, HashMap<Address, HashMap<U256, U256>>),
+        SimulationError,
+    > {
+        Ok((self.after_swap(params, overwrites.clone(), transient_storage)?, HashMap::new()))
+    }
+
+    /// The pool manager whose storage the hook's calls read and write, if they run in the VM.
+    fn pool_manager(&self) -> Option<Address> {
+        None
+    }
+
+    /// Writes the pool the swap left (its price, tick and liquidity) into `overwrites`, as
+    /// [`Self::after_swap_with_writes`] does before the call, for a hook without `afterSwap`
+    /// whose later calls run on that storage. Hooks that do not simulate a contract write none.
+    fn store_pool_after_swap(
+        &self,
+        _overwrites: &mut HashMap<Address, HashMap<U256, U256>>,
+        _params: &AfterSwapParameters,
+    ) -> Result<(), SimulationError> {
+        Ok(())
+    }
 
     /// Runs every later call under a pending block's storage, native balances and block
     /// environment; a caller's own overwrites take precedence slot by slot. Hooks that do not

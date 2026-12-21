@@ -5,10 +5,15 @@ import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {IPoolManager} from "@uniswap/v4-core/src/interfaces/IPoolManager.sol";
 import {UniswapV4Executor} from "@src/executors/UniswapV4Executor.sol";
 import {TychoRouter__NegativeSlippage} from "@src/TychoRouterV3.sol";
-import {Constants} from "../Constants.sol";
+import {ALICE, Constants, PERMIT2_ADDRESS} from "../Constants.sol";
 import {TestUtils} from "../TestUtils.sol";
 import {TychoRouterTestSetup} from "../TychoRouterTestSetup.sol";
 import {UniswapV4ExecutorExposed} from "./UniswapV4.t.sol";
+import {
+    ANGSTROM_HOOK,
+    ELYSIUM_POOL_MANAGER,
+    UniswapV4Deployment
+} from "../deployments/UniswapV4.sol";
 
 /// @dev Montra launch pools on Elysium, protocol system uniswap_v4_hooks: Uniswap V4 pools whose
 ///      hook is Montra's LaunchHook, swapped through the Elysium UniswapV4Executor with empty
@@ -51,16 +56,6 @@ abstract contract MontraFixtures is TestUtils {
     /// @dev The client's 1% (1_000_000 fee units) of SELL_THEN_BUY_AMOUNT_OUT.
     uint256 internal constant SELL_THEN_BUY_CLIENT_FEE =
         1055997688016415834894011;
-
-    /// @dev The PoolManager and Angstrom arguments the executor is deployed with on Elysium.
-    function _elysiumV4ExecutorArgs()
-        internal
-        view
-        returns (address poolManager, address angstrom)
-    {
-        address[] memory args = executorDeploymentArgs("elysium", "uniswap_v4");
-        return (args[0], args[1]);
-    }
 }
 
 /// @dev The executor on its own, fed the swap data the Rust encoder writes.
@@ -69,9 +64,9 @@ contract UniswapV4MontraExecutorTest is Constants, MontraFixtures {
 
     function setUp() public {
         vm.createSelectFork(vm.rpcUrl("elysium"), ELYSIUM_FORK_BLOCK);
-        (address poolManager, address angstrom) = _elysiumV4ExecutorArgs();
-        _executor =
-            new UniswapV4ExecutorExposed(IPoolManager(poolManager), angstrom);
+        _executor = new UniswapV4ExecutorExposed(
+            IPoolManager(ELYSIUM_POOL_MANAGER), ANGSTROM_HOOK
+        );
     }
 
     /// @dev Decodes the Rust encoder's calldata `name` and checks it is a single Montra pool
@@ -181,7 +176,8 @@ contract UniswapV4MontraExecutorTest is Constants, MontraFixtures {
 ///      tests/protocol_integration_tests.rs.
 contract TychoRouterForUniswapV4MontraTest is
     TychoRouterTestSetup,
-    MontraFixtures
+    MontraFixtures,
+    UniswapV4Deployment
 {
     function getChain() public pure override returns (string memory) {
         return "elysium";
@@ -189,18 +185,6 @@ contract TychoRouterForUniswapV4MontraTest is
 
     function getForkBlock() public pure override returns (uint256) {
         return ELYSIUM_FORK_BLOCK;
-    }
-
-    function setUp() public override {
-        super.setUp();
-        // The shared setup builds usv4Executor on the Ethereum PoolManager, which has no code
-        // on Elysium, so the Montra swaps go through an executor on Elysium's PoolManager.
-        (address poolManager, address angstrom) = _elysiumV4ExecutorArgs();
-        deployExecutorAt(
-            "UniswapV4Executor.sol:UniswapV4Executor",
-            abi.encode(poolManager, angstrom),
-            testExecutorAddress("elysium", "uniswap_v4")
-        );
     }
 
     function testSingleMontraIntegrationNativeQuoteBuy() public {
