@@ -609,7 +609,9 @@ mod tests {
                 .unwrap();
             let encoder = configured
                 .get_encoder(EFFICIENT_PROP_PROTOCOL_SYSTEM)
-                .unwrap_or_else(|| panic!("{chain} must build pamm:efficient_prop when configured"));
+                .unwrap_or_else(|| {
+                    panic!("{chain} must build pamm:efficient_prop when configured")
+                });
             assert_eq!(encoder.executor_address(), &Bytes::from(TEST_EXECUTOR));
         }
     }

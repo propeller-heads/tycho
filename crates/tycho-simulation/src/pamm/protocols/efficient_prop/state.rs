@@ -2056,8 +2056,7 @@ mod tests {
                 "unknown poolCodeVersion {unknown:?} must fail closed"
             );
         }
-        for other_chain in
-            [GasChain::Base, GasChain::Bnb, GasChain::Arbitrum, GasChain::Robinhood]
+        for other_chain in [GasChain::Base, GasChain::Bnb, GasChain::Arbitrum, GasChain::Robinhood]
         {
             assert_eq!(
                 class_gas_in(
@@ -2070,11 +2069,9 @@ mod tests {
                 "mismatched chain {other_chain:?} must fail closed"
             );
         }
-        for other_pair in [
-            PairPlace::PastWithAsset,
-            PairPlace::PastWithAssetAsQuote,
-            PairPlace::PastWithoutAsset,
-        ] {
+        for other_pair in
+            [PairPlace::PastWithAsset, PairPlace::PastWithAssetAsQuote, PairPlace::PastWithoutAsset]
+        {
             assert_eq!(
                 class_gas_in(
                     &table,
@@ -2133,11 +2130,8 @@ mod tests {
         // Limit: 2,994 USDC per WETH (2_994_000_000 / 1e18).
         let limit_num = 2_994_000_000u128;
         let limit_den = 1_000_000_000_000_000_000u128;
-        let params = QueryPoolSwapParams::new(
-            weth(),
-            usdc(),
-            trade_limit(limit_num, limit_den, None, None),
-        );
+        let params =
+            QueryPoolSwapParams::new(weth(), usdc(), trade_limit(limit_num, limit_den, None, None));
 
         let swap = state.query_pool_swap(&params).unwrap();
 
@@ -2359,10 +2353,17 @@ mod tests {
         let cases = [
             (
                 "zero numerator",
-                Price::new(BigUint::ZERO, BigUint::from(1_000_000_000_000_000_000u64)),
+                Price {
+                    numerator: BigUint::ZERO,
+                    denominator: BigUint::from(1_000_000_000_000_000_000u64),
+                },
                 0.0,
             ),
-            ("zero denominator", Price::new(BigUint::from(2_990_000_000u64), BigUint::ZERO), 0.0),
+            (
+                "zero denominator",
+                Price { numerator: BigUint::from(2_990_000_000u64), denominator: BigUint::ZERO },
+                0.0,
+            ),
             ("negative tolerance", valid_limit.clone(), -0.01),
             ("NaN tolerance", valid_limit.clone(), f64::NAN),
             ("infinite tolerance", valid_limit.clone(), f64::INFINITY),

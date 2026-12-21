@@ -5458,11 +5458,8 @@ mod tests {
     #[test]
     fn reach_probes_with_tiny_custody_dust_stay_above_fillable() {
         for dust in [1u64, 63u64] {
-            let side = OpenSide {
-                fillable: U256::from(dust),
-                probe: probe(6),
-                ..OpenSide::default()
-            };
+            let side =
+                OpenSide { fillable: U256::from(dust), probe: probe(6), ..OpenSide::default() };
             let probes = reach_probes(&side);
             assert!(!probes.is_empty(), "dust {dust} must produce route probes");
             assert!(

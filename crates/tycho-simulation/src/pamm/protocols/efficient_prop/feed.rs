@@ -5192,7 +5192,11 @@ mod tests {
         #[case::base_with_builder(Chain::Base, Some("builder"), "reads no quote contract")]
         #[case::base_with_another(Chain::Base, Some("storage"), "reads no quote contract")]
         #[case::arbitrum_with_builder(Chain::Arbitrum, Some("builder"), "reads no quote contract")]
-        #[case::robinhood_with_builder(Chain::Robinhood, Some("builder"), "reads no quote contract")]
+        #[case::robinhood_with_builder(
+            Chain::Robinhood,
+            Some("builder"),
+            "reads no quote contract"
+        )]
         fn the_builder_reads_a_quote_layout_on_ethereum_only(
             #[case] chain: Chain,
             #[case] layout: Option<&str>,
@@ -8045,11 +8049,7 @@ mod tests {
                     Some(QUOTE_LAYOUT_BUILDER),
                 ),
                 (EfficientPropDeployment::base(), STORAGE_DESK_CODEHASH, None),
-                (
-                    EfficientPropDeployment::bnb(),
-                    BUILDER_DESK_CODEHASH,
-                    Some(QUOTE_LAYOUT_BUILDER),
-                ),
+                (EfficientPropDeployment::bnb(), BUILDER_DESK_CODEHASH, Some(QUOTE_LAYOUT_BUILDER)),
                 (EfficientPropDeployment::arbitrum(), STORAGE_DESK_CODEHASH, None),
                 (EfficientPropDeployment::robinhood(), STORAGE_DESK_CODEHASH, None),
             ] {
@@ -8331,7 +8331,7 @@ mod tests {
                 block_lives: false,
                 head_ms: None,
                 answered_at_block: true,
-                outcome: PollOutcome::Served,
+                outcome: PollOutcome::Sampled,
                 highest_listing: 1,
                 priced: None,
                 doors: vec![DoorRead {

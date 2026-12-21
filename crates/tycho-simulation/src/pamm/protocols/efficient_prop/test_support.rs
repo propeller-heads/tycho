@@ -217,7 +217,8 @@ pub(super) fn deployment() -> EfficientPropDeployment {
     }
 }
 
-/// The fake front's deployment on a storage-lane chain using packed desks (`STORAGE_DESK_CODEHASH`).
+/// The fake front's deployment on a storage-lane chain using packed desks
+/// (`STORAGE_DESK_CODEHASH`).
 pub(super) fn storage_deployment() -> EfficientPropDeployment {
     deployment()
 }
