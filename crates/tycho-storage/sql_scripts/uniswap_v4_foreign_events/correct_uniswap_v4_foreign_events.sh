@@ -49,7 +49,8 @@ echo
 export PGPASSWORD="$db_password"
 psql_cmd=(psql -d "$db_name" -h localhost -p "$port_number" -U "$db_user" -v ON_ERROR_STOP=1)
 
-read -r block_number block_hash < <("${psql_cmd[@]}" -At -F ' ' -v protocol_system="$protocol_system" -v chain="$chain" <<'EOF'
+# A command substitution, so set -e stops on a psql error; an empty result still reaches the check.
+extraction_block=$("${psql_cmd[@]}" -At -F ' ' -v protocol_system="$protocol_system" -v chain="$chain" <<'EOF'
 SELECT b.number, encode(b.hash, 'hex')
 FROM extraction_state es
 JOIN chain c ON c.id = es.chain_id
@@ -57,7 +58,8 @@ JOIN block b ON b.id = es.block_id
 WHERE es.name = :'protocol_system' AND c.name = :'chain';
 EOF
 )
-if [ -z "${block_number:-}" ]; then
+read -r block_number block_hash <<<"$extraction_block"
+if [ -z "$block_number" ]; then
     echo "No extraction state for $protocol_system on $chain."
     exit 1
 fi
