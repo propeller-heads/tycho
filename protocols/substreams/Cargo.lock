@@ -1117,6 +1117,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "ethereum-ekubo-v3-limit-orders"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "hex",
+ "hex-literal 0.4.1",
+ "itertools 0.10.5",
+ "serde",
+ "serde_qs 0.13.0",
+ "substreams 0.5.22",
+ "substreams-ethereum 0.9.13",
+ "tiny-keccak",
+ "tycho-substreams 0.8.3 (registry+https://github.com/rust-lang/crates.io-index)",
+]
+
+[[package]]
 name = "ethereum-erc4626"
 version = "0.1.0"
 dependencies = [

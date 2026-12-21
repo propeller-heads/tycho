@@ -20,6 +20,7 @@ members = [
     "ethereum-uniswap-v4/with-hooks",
     "ethereum-ekubo-v2",
     "ethereum-ekubo-v3",
+    "ethereum-ekubo-v3-limit-orders",
     "ethereum-maverick-v2",
     "ethereum-lido",
     "ethereum-lido-v4",

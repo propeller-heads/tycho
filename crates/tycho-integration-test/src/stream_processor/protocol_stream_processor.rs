@@ -25,6 +25,7 @@ use tycho_simulation::{
             dollarstore::state::DollarStoreState,
             ekubo::state::EkuboState,
             ekubo_v3::state::EkuboV3State,
+            ekubo_v3_limit_orders::state::EkuboV3LimitOrdersState,
             erc4626::state::ERC4626State,
             etherfi::state::EtherfiState,
             filters::{
@@ -553,6 +554,14 @@ impl ProtocolStreamProcessor {
             "dollarstore" => {
                 stream =
                     stream.exchange::<DollarStoreState>("dollarstore", tvl_filter.clone(), None);
+            }
+            // Not among any chain's defaults until an extractor serves it.
+            "ekubo_v3_limit_orders" => {
+                stream = stream.exchange::<EkuboV3LimitOrdersState>(
+                    "ekubo_v3_limit_orders",
+                    tvl_filter.clone(),
+                    None,
+                );
             }
             "lunarbase" => {
                 stream = stream.exchange::<LunarBaseState>("lunarbase", tvl_filter.clone(), None);

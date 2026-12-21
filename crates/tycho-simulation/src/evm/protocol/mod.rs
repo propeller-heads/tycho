@@ -13,6 +13,7 @@ pub mod dollarstore;
 pub mod ekubo;
 mod ekubo_common;
 pub mod ekubo_v3;
+pub mod ekubo_v3_limit_orders;
 pub mod erc4626;
 pub mod etherfi;
 pub mod filters;

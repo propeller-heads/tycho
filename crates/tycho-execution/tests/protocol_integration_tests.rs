@@ -3627,6 +3627,162 @@ fn test_single_ekubo_v3_grouped_swap() {
     write_calldata_to_file("test_single_ekubo_v3_grouped_swap", hex_calldata.as_str());
 }
 
+/// The band of the ETH/USDC limit order book on Ethereum that holds the book's first order, an
+/// ask of 0.0015 ETH at level -204355: the 256 levels of bitmap word 31969, -204544 to -204289.
+/// Its id is keccak256(LimitOrders, ETH, USDC, word).
+fn ekubo_v3_limit_orders_band() -> ProtocolComponent {
+    ProtocolComponent {
+        id: String::from("0xa66163bb054a0387d267bc86cce7e6f6c8f44157f4cc4438bc90cf669df5aa17"),
+        protocol_system: String::from("ekubo_v3_limit_orders"),
+        static_attributes: HashMap::from([
+            (String::from("min_level"), Bytes::from((-204544_i32).to_be_bytes().to_vec())),
+            (String::from("max_level"), Bytes::from((-204289_i32).to_be_bytes().to_vec())),
+        ]),
+        ..Default::default()
+    }
+}
+
+/// A take from `ekubo_v3_limit_orders_band` that pays `token_in`.
+fn ekubo_v3_limit_orders_take(token_in: Bytes, token_out: Bytes) -> Swap {
+    Swap::new(
+        ekubo_v3_limit_orders_band(),
+        default_token(token_in),
+        default_token(token_out),
+        BigUint::ZERO,
+    )
+}
+
+/// Writes, with `write_ethereum_calldata`, a route from Bob to Bob through `swaps`. Bob receives
+/// the native token as a plain account; Alice's address carries a delegation on the fork.
+fn write_ekubo_v3_limit_orders_calldata(
+    name: &str,
+    swaps: Vec<Swap>,
+    amount_in: &str,
+    expected_amount_out: &str,
+    min_amount_out: &str,
+    client_fee_units: Option<u32>,
+) {
+    let token_in = swaps[0].token_in().address.clone();
+    let token_out = swaps[swaps.len() - 1]
+        .token_out()
+        .address
+        .clone();
+    let solution = Solution::new(
+        bob_address(),
+        bob_address(),
+        token_in,
+        token_out,
+        BigUint::from_str(amount_in).unwrap(),
+        BigUint::from_str(expected_amount_out).unwrap(),
+        BigUint::from_str(min_amount_out).unwrap(),
+        swaps,
+    );
+    write_ethereum_calldata(name, &solution, client_fee_units);
+}
+
+/// Routes that end in one take of the book, without a client fee. The Solidity tests run them at
+/// block 26674532, where the band holds one ask of 1500000000000000 wei at level -204355; each
+/// minimum is the whole output, so the slippage check binds.
+#[rstest::rstest]
+// USDC -> (limit orders) -> ETH with the input of the order's first fill on mainnet, in the next
+// block (0x8068…9b3d): 1.538098 USDC buys 1153465089675384 wei.
+#[case::usdc_eth(
+    "test_single_encoding_strategy_ekubo_v3_limit_orders_usdc_eth",
+    vec![ekubo_v3_limit_orders_take(usdc(), eth())],
+    "1538098",
+    "1153465089675384"
+)]
+// ETH -> (limit orders) -> USDC from the bid of 3 USDC the Solidity test places at level -204400:
+// 0.001 ETH buys 1.327471 USDC.
+#[case::eth_usdc(
+    "test_single_encoding_strategy_ekubo_v3_limit_orders_eth_usdc",
+    vec![ekubo_v3_limit_orders_take(eth(), usdc())],
+    "1000000000000000",
+    "1327471"
+)]
+// USDS -> (DollarStore hub) -> USDC -> (limit orders) -> ETH: the take is funded only by the
+// 1.5 USDC the first hop pays out, which buys 1124894274950670 wei.
+#[case::usds_usdc_eth(
+    "test_sequential_encoding_strategy_ekubo_v3_limit_orders_usds_usdc_eth",
+    vec![
+        Swap::new(
+            dollarstore_component(DOLLARSTORE_USDC_USDS),
+            default_token(usds()),
+            default_token(usdc()),
+            BigUint::ZERO,
+        ),
+        ekubo_v3_limit_orders_take(usdc(), eth()),
+    ],
+    "1500000000000000000",
+    "1124894274950670"
+)]
+fn test_encoding_strategy_ekubo_v3_limit_orders(
+    #[case] name: &str,
+    #[case] swaps: Vec<Swap>,
+    #[case] amount_in: &str,
+    #[case] amount_out: &str,
+) {
+    write_ekubo_v3_limit_orders_calldata(name, swaps, amount_in, amount_out, amount_out, None);
+}
+
+/// USDC -> (limit orders) -> ETH, the mainnet fill again, with the client taking 1%
+/// (11534650896753 wei, rounded down) into the router's vault. The minimum output is exactly what
+/// Bob then receives: `binding_min` writes it, and `one_above` asks for one wei more, which the
+/// router refuses.
+#[rstest::rstest]
+#[case::binding_min(
+    "test_single_encoding_strategy_ekubo_v3_limit_orders_usdc_eth_with_client_fee",
+    "1141930438778631"
+)]
+#[case::one_above(
+    "test_single_encoding_strategy_ekubo_v3_limit_orders_usdc_eth_min_out_one_above",
+    "1141930438778632"
+)]
+fn test_single_encoding_strategy_ekubo_v3_limit_orders_client_fee(
+    #[case] name: &str,
+    #[case] min_amount_out: &str,
+) {
+    write_ekubo_v3_limit_orders_calldata(
+        name,
+        vec![ekubo_v3_limit_orders_take(usdc(), eth())],
+        "1538098",
+        "1153465089675384",
+        min_amount_out,
+        Some(ONE_PERCENT_IN_FEE_UNITS),
+    );
+}
+
+/// USDC -> ETH, 2 USDC split 60% through the book and the rest through the Ekubo V3 ETH/USDC
+/// oracle pool. The book's share, 1.2 USDC, buys 899915419960536 wei, which is the minimum: the
+/// Solidity test checks what the pool adds.
+#[test]
+fn test_split_encoding_strategy_ekubo_v3_limit_orders_ekubo_v3_usdc_eth() {
+    let pool = ProtocolComponent {
+        id: String::from("40f28acb8adc041aa51c8db8f21a9ccac0ee359075b01e1b432c238bb4e6c7eb"),
+        protocol_system: String::from("ekubo_v3"),
+        static_attributes: HashMap::from([
+            (
+                String::from("extension"),
+                Bytes::from_str("0x517e506700271aea091b02f42756f5e174af5230").unwrap(), /* Oracle */
+            ),
+            (String::from("fee"), Bytes::from(0_u64)),
+            (String::from("pool_type_config"), Bytes::from(0_u32)),
+        ]),
+        ..Default::default()
+    };
+    write_ekubo_v3_limit_orders_calldata(
+        "test_split_encoding_strategy_ekubo_v3_limit_orders_ekubo_v3_usdc_eth",
+        vec![
+            ekubo_v3_limit_orders_take(usdc(), eth()).with_split(0.6),
+            Swap::new(pool, default_token(usdc()), default_token(eth()), BigUint::ZERO),
+        ],
+        "2000000",
+        "899915419960536",
+        "899915419960536",
+        None,
+    );
+}
+
 #[test]
 fn test_sequential_encoding_strategy_etherfi_unwrap_weeth() {
     // weeth -> (unwrap) -> eeth -> (RedemptionManager) -> eth

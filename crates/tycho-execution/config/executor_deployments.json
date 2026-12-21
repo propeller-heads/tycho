@@ -28,6 +28,12 @@
         "0x550CFe1292d0D9c0d28f232b3F42Edb4439B1D09"
       ]
     },
+    "ekubo_v3_limit_orders": {
+      "contract": "EkuboV3LimitOrdersExecutor",
+      "args": [
+        "0x4595274Bb18Aaa81FEFCF9e4dbCB018dd0D4b05A"
+      ]
+    },
     "erc4626": {
       "contract": "ERC4626Executor",
       "args": []

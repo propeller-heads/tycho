@@ -94,6 +94,9 @@ abstract contract RuntimeBytecodeFixtures is CommonBase, StdCheats {
         _executor("DodoAmmV2Polygon", "polygon", "dodo_amm_v2");
         _executor("DollarStore", "ethereum", "dollarstore");
         _executor("EkuboV3", "ethereum", "ekubo_v3");
+        // The book has no code at Ethereum's pinned block: the constructor only checks that the
+        // address is non-zero.
+        _executor("EkuboV3LimitOrders", "ethereum", "ekubo_v3_limit_orders");
         _executor("EkuboV3Robinhood", "robinhood", "ekubo_v3");
         _executor("Elfomofi", "base", "pamm:elfomofi");
         _executor("FermiSwap", "ethereum", "vm:fermiswap");

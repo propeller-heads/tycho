@@ -18,6 +18,7 @@ use tycho_simulation::evm::protocol::{
     },
     dodo_amm_v2::state::DodoAmmV2State,
     dollarstore::state::DollarStoreState,
+    ekubo_v3_limit_orders::state::EkuboV3LimitOrdersState,
     uniswap_v2::state::UniswapV2State,
 };
 use tycho_test::checks::{amounts::Amount, properties::check_state};
@@ -44,7 +45,7 @@ macro_rules! state_properties {
     };
 }
 
-state_properties!(DodoAmmV2State, DollarStoreState, UniswapV2State);
+state_properties!(DodoAmmV2State, DollarStoreState, EkuboV3LimitOrdersState, UniswapV2State);
 
 /// Checks every corner case at every corner of [`AnyAmount`], and reports all that fail.
 fn check_corner_cases<S: StateCases>() {

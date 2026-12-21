@@ -44,6 +44,7 @@ pub const PROTOCOLS_CALLBACK: &[&str] = &[
     "pancakeswap_infinity_bin",
     "ekubo_v2",
     "ekubo_v3",
+    "ekubo_v3_limit_orders",
     "aerodrome_slipstreams",
     "velodrome_slipstreams",
     "up_v3",
