@@ -13,7 +13,7 @@ you changed (a package, a test filter) instead of running a whole job.
 
 | Document        | Trigger                                                                 | Path                                   |
 |-----------------|-------------------------------------------------------------------------|----------------------------------------|
-| Architecture    | Changing code in a protocol layer (Substreams, simulation, off-chain, execution) or a shared type or registry | `.claude/knowledge/architecture.md` |
+| Architecture    | Changing code in a protocol layer (Substreams, simulation, off-chain, execution) or a shared type or registry; choosing native, hybrid or VM, whether to use DCI, or how to integrate a pAMM (§ Choosing an integration type) | `.claude/knowledge/architecture.md` |
 | Indexing        | Changing a Substreams package under `protocols/substreams/`             | `.claude/knowledge/indexing.md`        |
 | Simulation      | Changing protocol states in `tycho-simulation` or VM adapters under `protocols/adapter-integration/` | `.claude/knowledge/simulation.md` |
 | Off-chain       | Changing `tycho-simulation`'s `snapshot_feed`, `book`, `rfq`, `pamm` or `price_level_stream` (read Simulation too) | `.claude/knowledge/offchain.md` |

@@ -1,3 +1,19 @@
+## [0.571.4](https://github.com/propeller-heads/tycho/compare/0.571.3...0.571.4) (2026-12-21)
+
+
+### Bug Fixes
+
+* **tycho-simulation:** price the V4 spot price fallback as a buy ([cdd9c67](https://github.com/propeller-heads/tycho/commit/cdd9c67152ed31058d80b2cfb5c8e81064b193df))
+* **tycho-simulation:** size the V4 fallback probes from a sale ([222c3bd](https://github.com/propeller-heads/tycho/commit/222c3bddb4aa5f4c58e8103c01dfb368ea48e67c))
+
+## [0.571.3](https://github.com/propeller-heads/tycho/compare/0.571.2...0.571.3) (2026-12-21)
+
+
+### Bug Fixes
+
+* **ci:** send X-Artifact-By when publishing the protocol dashboard ([f31f6dd](https://github.com/propeller-heads/tycho/commit/f31f6dd3e97f9cfd06212ee7c44527bcab9be963))
+* **ci:** stop publishing the protocol dashboard from pull requests ([e8a7755](https://github.com/propeller-heads/tycho/commit/e8a7755da0e8fd28559624dda85097fb5a7f7f9d))
+
 ## [0.571.2](https://github.com/propeller-heads/tycho/compare/0.571.1...0.571.2) (2026-12-18)
 
 
