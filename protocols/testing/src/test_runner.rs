@@ -2992,8 +2992,7 @@ tests:
     }
 
     /// Each Nami V4 manifest resolves to the shared Algebra Integral package and to a config
-    /// file that exists there. The runner returns `Ok` when a config file is missing, so a
-    /// manifest whose file has another name would pass without running.
+    /// file that exists there, so a misnamed file is caught without a Docker run.
     #[test]
     fn nami_v4_manifests_resolve_to_config_files_that_exist() {
         for (chain, protocol, expected_file) in [

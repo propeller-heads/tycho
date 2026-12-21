@@ -3,7 +3,7 @@
 //! One file per DEX. A DEX adds an entry for every implementation its beacons point at, before
 //! it upgrades a beacon to one.
 
-pub mod nami;
+pub(crate) mod nami;
 
 /// Registers each DEX's native plugin handlers. The generic VM handler needs no registration.
 ///

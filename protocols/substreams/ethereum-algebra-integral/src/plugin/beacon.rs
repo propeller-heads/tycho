@@ -37,8 +37,8 @@ pub(crate) fn plugin_implementation(trx: &TransactionTrace, plugin: &[u8]) -> Op
     for call in live_calls(trx) {
         for log in &call.logs {
             if log.address == plugin && BeaconUpgraded::match_log(log) {
-                // The proxy binds once, in its constructor; if it ever logged twice the last
-                // beacon is the one it runs.
+                // The proxy binds in its constructor, and again whenever the plugin factory
+                // calls `setBeacon`; the last beacon logged is the one it runs.
                 beacon = BeaconUpgraded::decode(log)
                     .ok()
                     .map(|event| event.beacon);

@@ -51,7 +51,7 @@ impl StorageField {
     }
 }
 
-/// A storage value as a full word. Firehose may drop leading zero bytes.
+/// A storage value as a full word, left-padded with zeros when it is shorter.
 pub(crate) fn word(value: &[u8]) -> [u8; 32] {
     let mut word = [0u8; 32];
     let value = &value[value.len().saturating_sub(32)..];

@@ -41,11 +41,11 @@ const PLUGINS_BASE: [Address; 2] = [
     address!("d1dfA0aEDE1dd17153457d8D8C7C042B8e37a642"),
     address!("1DEc404fD7431B2a05b9c57600E44f2969A8cF2E"),
 ];
-pub(crate) const ANTI_SNIPER_PLUGINS_BASE: [Address; 2] = [
+pub const ANTI_SNIPER_PLUGINS_BASE: [Address; 2] = [
     address!("9c5D328a1bDdb841E889d1976670F3C0C153D037"),
     address!("5438F824dAFCD2436020c880A9e0222617E29F80"),
 ];
-pub(crate) const PLUGINS_ROBINHOOD: [Address; 2] = [
+pub const PLUGINS_ROBINHOOD: [Address; 2] = [
     address!("1a2898f77957B9C5B7bAfD29a2dAFBA4404b6874"),
     address!("62930C50B0bB7f9942f6f448083340cFa265964C"),
 ];

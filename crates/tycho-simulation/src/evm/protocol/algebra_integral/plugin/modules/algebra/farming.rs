@@ -20,7 +20,7 @@ pub(crate) const INCENTIVE_GAS: u64 = 3_000;
 /// a farmed tick added 24.9k (66 swaps) or 59.4k when two reward slots went from zero to nonzero
 /// (65 swaps), and crossing a tick no farmed position uses added nothing (14 swaps). Neither the
 /// virtual pool's ticks nor their reward slots are indexed, so every crossed tick is charged the
-/// cheaper farmed case. Over those 165 swaps the mean absolute error of the farming gas is 15.7k:
+/// cheaper farmed case. Over those 145 swaps the mean absolute error of the farming gas is 15.7k:
 /// it under-estimates the second case and over-estimates crossings of unfarmed ticks.
 ///
 /// Re-measure both figures when the farming contracts change.
