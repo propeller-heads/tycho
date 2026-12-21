@@ -1568,6 +1568,53 @@ mod tests {
         }
     }
 
+    /// Each direction pays its own premium on top of the session's 0.14%: 0.15% selling token 0
+    /// and 0.23% selling token 1, in the swap and in the spot price, so a swap or fee probe that
+    /// ignored or flipped the direction would charge the other side's fee.
+    #[test]
+    fn each_direction_pays_its_own_premium() {
+        let mut attributes = robinhood_module_attributes();
+        attributes.insert(
+            "fee_override/premium_zero_for_one".to_string(),
+            Bytes::from(100u16.to_be_bytes().to_vec()),
+        );
+        attributes.insert(
+            "fee_override/premium_one_for_zero".to_string(),
+            Bytes::from(900u16.to_be_bytes().to_vec()),
+        );
+        let pool =
+            pool(Chain::Robinhood, PluginSetup { attributes, ..robinhood_plugin() }, SESSION);
+
+        for (token_in, token_out, fee) in [(token0(), token1(), 1_500), (token1(), token0(), 2_300)]
+        {
+            let mut at_fee = static_fee_pool();
+            at_fee.last_fee = fee;
+            let charged = pool
+                .get_amount_out(one_token(), &token_in, &token_out)
+                .expect("the swap should quote");
+            let expected = at_fee
+                .get_amount_out(one_token(), &token_in, &token_out)
+                .expect("the swap should quote");
+            assert_eq!(
+                charged.amount, expected.amount,
+                "{} -> {}",
+                token_in.symbol, token_out.symbol
+            );
+            // The spot price of `token_out` in `token_in` is the price of buying it with
+            // `token_in`, so it carries the fee of this direction.
+            assert_eq!(
+                pool.spot_price(&token_out, &token_in)
+                    .expect("the pool should price"),
+                at_fee
+                    .spot_price(&token_out, &token_in)
+                    .expect("the pool should price"),
+                "{} -> {}",
+                token_in.symbol,
+                token_out.symbol
+            );
+        }
+    }
+
     #[test]
     fn apply_block_reports_a_change_when_the_segment_changes() {
         let mut pool = robinhood_pool(SESSION);
