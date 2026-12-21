@@ -1570,6 +1570,7 @@ dependencies = [
  "serde",
  "serde_qs 0.13.0",
  "substreams 0.5.22",
+ "substreams-ethereum 0.10.6",
  "substreams-ethereum 0.9.13",
  "tycho-substreams 0.8.3 (registry+https://github.com/rust-lang/crates.io-index)",
 ]
