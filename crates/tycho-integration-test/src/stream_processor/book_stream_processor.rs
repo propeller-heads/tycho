@@ -69,9 +69,9 @@ pub enum PammVenue {
     Metric,
     /// Base only. Reads its books from the chain over `--rpc-url`, so it needs no credentials.
     Baibai,
-    /// Efficient PropAMM listing doors, on Ethereum, Base and BSC. Reads every door's quotes over
-    /// `--rpc-url`; the front, the listing-door factory, the desk contract code hash and the front
-    /// implementations it was checked against come from
+    /// Efficient PropAMM listing doors, on Ethereum, Base, BSC, Arbitrum and Robinhood. Reads
+    /// every door's quotes over `--rpc-url`; the front, the listing-door factory, the desk
+    /// contract code hash and the front implementations it was checked against come from
     /// `EFFICIENT_PROP_FRONT`, `EFFICIENT_PROP_FACTORY`, `EFFICIENT_PROP_CELL_CODEHASH` and
     /// `EFFICIENT_PROP_IMPLEMENTATIONS` (comma-separated), the price sources a listing reading a
     /// print may be served on from `EFFICIENT_PROP_PRICE_SOURCES` (comma-separated ids, none when
@@ -80,8 +80,8 @@ pub enum PammVenue {
     /// `EFFICIENT_PROP_APPROVED_DESKS_URL` (a list that rules while fresh), on Ethereum and BSC
     /// the URLs of the next block's state map from `EFFICIENT_PROP_STATE_URLS` (comma-separated,
     /// required there), and the listings served with gas named for them from
-    /// `EFFICIENT_PROP_CREDIT_LISTINGS` (none when unset; on Base and BSC every listing served
-    /// needs one).
+    /// `EFFICIENT_PROP_CREDIT_LISTINGS` (none when unset; on Base, BSC, Arbitrum and Robinhood
+    /// every listing served needs one).
     EfficientProp,
     /// Base, BSC and Robinhood. Reads its books from the chain over `--rpc-url`, so it needs no
     /// credentials.
@@ -1010,16 +1010,20 @@ mod tests {
     /// The desk contracts' creation code hashes the feed reads (`BUILDER_DESK_CODEHASH` and
     /// `STORAGE_DESK_CODEHASH` in tycho-simulation's `efficient_prop`, which are not exported):
     /// the one of the chains whose builders land makers' updates, Ethereum and BNB Chain, and
-    /// the one of Base's packed desks.
+    /// the one of the packed storage desks on Base, Arbitrum and Robinhood.
     const BUILDER_DESK_CODEHASH: &str =
         "0x531dbe74be7f7326b30d9d2bf030853193a26aadf59185a30b26f4a3c17a9e07";
     const STORAGE_DESK_CODEHASH: &str =
-        "0xa271c3b5fd9cd3f417cc5110458bbb7b88876cd9dd3df8ec47d01d98192b9da6";
+        "0xade6bed471ff001d34bbcfe90483318afba0d247129f26795e32f0c9817daef0";
+
+    fn is_storage_chain(chain: Chain) -> bool {
+        matches!(chain, Chain::Base | Chain::Arbitrum | Chain::Robinhood)
+    }
 
     /// The desk code hash the feed reads on `chain`.
     fn desk_codehash(chain: Chain) -> String {
         let codehash =
-            if chain == Chain::Base { STORAGE_DESK_CODEHASH } else { BUILDER_DESK_CODEHASH };
+            if is_storage_chain(chain) { STORAGE_DESK_CODEHASH } else { BUILDER_DESK_CODEHASH };
         codehash.to_string()
     }
 
@@ -1150,6 +1154,8 @@ mod tests {
     #[case::named_twice(Chain::Ethereum, "1=1:2:3:4,1=1:2:3:4", Some("named twice"))]
     #[case::on_base(Chain::Base, "1=137909:133427:925544:1035811", None)]
     #[case::on_bsc(Chain::Bsc, "1=137909:133427:925544:1035811", None)]
+    #[case::on_arbitrum(Chain::Arbitrum, "1=137909:133427:925544:1035811", None)]
+    #[case::on_robinhood(Chain::Robinhood, "1=137909:133427:925544:1035811", None)]
     #[tokio::test]
     async fn the_listing_doors_read_their_credit_listings_from_the_environment(
         #[case] chain: Chain,
@@ -1158,11 +1164,11 @@ mod tests {
     ) {
         let env = |name: &str| match name {
             "EFFICIENT_PROP_CREDIT_LISTINGS" => Some(credit.to_string()),
-            "EFFICIENT_PROP_STATE_URLS" if chain != Chain::Base => {
+            "EFFICIENT_PROP_STATE_URLS" if !is_storage_chain(chain) => {
                 Some("http://127.0.0.1:29222/v1/1/state".into())
             }
             "EFFICIENT_PROP_CELL_CODEHASH" => Some(desk_codehash(chain)),
-            "EFFICIENT_PROP_QUOTE_LAYOUT" if chain != Chain::Base => Some("builder".into()),
+            "EFFICIENT_PROP_QUOTE_LAYOUT" if !is_storage_chain(chain) => Some("builder".into()),
             name => efficient_prop_env(name),
         };
 
@@ -1178,8 +1184,8 @@ mod tests {
     }
 
     /// On Ethereum and BSC the listing doors read the next block's state map from the URLs
-    /// `EFFICIENT_PROP_STATE_URLS` names, and fail the run without them; on Base a state URL
-    /// fails it.
+    /// `EFFICIENT_PROP_STATE_URLS` names, and fail the run without them; on Base, Arbitrum and
+    /// Robinhood a state URL fails it.
     #[rstest::rstest]
     #[case::ethereum_with_state_urls(
         Chain::Ethereum,
@@ -1194,6 +1200,16 @@ mod tests {
         Some("http://127.0.0.1:29222/v1/1/state"),
         Some("read on Ethereum and BNB Chain only")
     )]
+    #[case::arbitrum_with_one(
+        Chain::Arbitrum,
+        Some("http://127.0.0.1:29222/v1/42161/state"),
+        Some("read on Ethereum and BNB Chain only")
+    )]
+    #[case::robinhood_with_one(
+        Chain::Robinhood,
+        Some("http://127.0.0.1:29222/v1/4663/state"),
+        Some("read on Ethereum and BNB Chain only")
+    )]
     #[tokio::test]
     async fn the_listing_doors_read_their_state_urls_from_the_environment(
         #[case] chain: Chain,
@@ -1203,7 +1219,7 @@ mod tests {
         let env = |name: &str| match name {
             "EFFICIENT_PROP_STATE_URLS" => state_urls.map(str::to_string),
             "EFFICIENT_PROP_CELL_CODEHASH" => Some(desk_codehash(chain)),
-            "EFFICIENT_PROP_QUOTE_LAYOUT" if chain != Chain::Base => Some("builder".into()),
+            "EFFICIENT_PROP_QUOTE_LAYOUT" if !is_storage_chain(chain) => Some("builder".into()),
             name => efficient_prop_env(name),
         };
 
@@ -1230,6 +1246,10 @@ mod tests {
     #[case::base_without(Chain::Base, None, Some("desk contract code hash"))]
     #[case::bsc_with_it(Chain::Bsc, Some(BUILDER_DESK_CODEHASH.to_string()), None)]
     #[case::bsc_without(Chain::Bsc, None, Some("desk contract code hash"))]
+    #[case::arbitrum_with_it(Chain::Arbitrum, Some(STORAGE_DESK_CODEHASH.to_string()), None)]
+    #[case::arbitrum_without(Chain::Arbitrum, None, Some("desk contract code hash"))]
+    #[case::robinhood_with_it(Chain::Robinhood, Some(STORAGE_DESK_CODEHASH.to_string()), None)]
+    #[case::robinhood_without(Chain::Robinhood, None, Some("desk contract code hash"))]
     #[tokio::test]
     async fn the_listing_doors_read_their_desk_code_hash_from_the_environment(
         #[case] chain: Chain,
@@ -1238,8 +1258,8 @@ mod tests {
     ) {
         let env = |name: &str| match name {
             "EFFICIENT_PROP_CELL_CODEHASH" => cell_codehash.clone(),
-            "EFFICIENT_PROP_QUOTE_LAYOUT" if chain != Chain::Base => Some("builder".into()),
-            "EFFICIENT_PROP_STATE_URLS" if chain != Chain::Base => {
+            "EFFICIENT_PROP_QUOTE_LAYOUT" if !is_storage_chain(chain) => Some("builder".into()),
+            "EFFICIENT_PROP_STATE_URLS" if !is_storage_chain(chain) => {
                 Some("http://127.0.0.1:29222/v1/1/state".to_string())
             }
             name => efficient_prop_env(name),
@@ -1258,7 +1278,8 @@ mod tests {
     }
 
     /// The quote layout, `EFFICIENT_PROP_QUOTE_LAYOUT`, is read on Ethereum and BSC, where it must
-    /// be `builder`; on Base, which reads no quote contract, it fails the run.
+    /// be `builder`; on Base, Arbitrum and Robinhood, which read no quote contract, it fails the
+    /// run.
     #[rstest::rstest]
     #[case::ethereum_builder(Chain::Ethereum, Some("builder"), None)]
     #[case::ethereum_without(Chain::Ethereum, None, Some("is not one this integration reads"))]
@@ -1271,6 +1292,10 @@ mod tests {
     #[case::bsc_without(Chain::Bsc, None, Some("is not one this integration reads"))]
     #[case::base_builder(Chain::Base, Some("builder"), Some("is set on Base"))]
     #[case::base_without(Chain::Base, None, None)]
+    #[case::arbitrum_builder(Chain::Arbitrum, Some("builder"), Some("is set on Arbitrum"))]
+    #[case::arbitrum_without(Chain::Arbitrum, None, None)]
+    #[case::robinhood_builder(Chain::Robinhood, Some("builder"), Some("is set on Robinhood"))]
+    #[case::robinhood_without(Chain::Robinhood, None, None)]
     #[tokio::test]
     async fn the_listing_doors_read_their_quote_layout_off_base(
         #[case] chain: Chain,
@@ -1280,7 +1305,7 @@ mod tests {
         let env = |name: &str| match name {
             "EFFICIENT_PROP_QUOTE_LAYOUT" => layout.map(str::to_string),
             "EFFICIENT_PROP_CELL_CODEHASH" => Some(desk_codehash(chain)),
-            "EFFICIENT_PROP_STATE_URLS" if chain != Chain::Base => {
+            "EFFICIENT_PROP_STATE_URLS" if !is_storage_chain(chain) => {
                 Some("http://127.0.0.1:29222/v1/1/state".to_string())
             }
             name => efficient_prop_env(name),

@@ -587,15 +587,31 @@ mod tests {
         assert_eq!(tests["base"][EFFICIENT_PROP_PROTOCOL_SYSTEM], tests["base"][base]);
     }
 
-    /// BNB Chain runs no PropAMMExecutor, and the generic pAMM encoder refuses the chain: its
-    /// default registry resolves no encoder for the listing doors, which are not encoded there.
+    /// BNB Chain, Arbitrum and Robinhood do not yet have a deployed mainnet PropAMMExecutor, so
+    /// their default registries resolve no encoder for `pamm:efficient_prop`. Once a
+    /// PropAMMExecutor is configured in the executor addresses JSON, `PropAMMSwapEncoder` accepts
+    /// those chains and builds cleanly.
     #[test]
-    fn test_efficient_prop_has_no_executor_on_bsc() {
-        let registry = SwapEncoderRegistry::new_with_defaults(Chain::Bsc).unwrap();
+    fn test_efficient_prop_has_no_default_executor_on_pending_chains() {
+        const TEST_EXECUTOR: &str = "0x41c4c22b718Af74c42AEBd9eae99929F5F322039";
+        for chain in [Chain::Bsc, Chain::Arbitrum, Chain::Robinhood] {
+            let registry = SwapEncoderRegistry::new_with_defaults(chain).unwrap();
+            assert!(
+                registry
+                    .get_encoder(EFFICIENT_PROP_PROTOCOL_SYSTEM)
+                    .is_none(),
+                "{chain} must not list an unverified PropAMMExecutor by default"
+            );
 
-        assert!(registry
-            .get_encoder(EFFICIENT_PROP_PROTOCOL_SYSTEM)
-            .is_none());
+            let config = format!(r#"{{"{chain}":{{"pamm:efficient_prop":"{TEST_EXECUTOR}"}}}}"#);
+            let configured = SwapEncoderRegistry::new(chain)
+                .add_default_encoders(Some(config))
+                .unwrap();
+            let encoder = configured
+                .get_encoder(EFFICIENT_PROP_PROTOCOL_SYSTEM)
+                .unwrap_or_else(|| panic!("{chain} must build pamm:efficient_prop when configured"));
+            assert_eq!(encoder.executor_address(), &Bytes::from(TEST_EXECUTOR));
+        }
     }
 
     /// On Ethereum the listing doors encode through the generic pAMM encoder against the

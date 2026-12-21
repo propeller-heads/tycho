@@ -2303,9 +2303,9 @@ impl DoorsReader {
         if self.cell_codehash.is_some() {
             calls.push(call(self.front, CELL_CODEHASHCall {}.abi_encode()));
         }
-        // BaseTime is Base's: a front on a chain whose builders land makers' updates reads the
-        // block's second, and the predeploy's address holds no code there.
-        if self.next_block.is_none() {
+        // BaseTime is Base's: on Arbitrum and Robinhood (storage chains with clockMode 0) and on
+        // builder chains (Ethereum, BNB Chain), the predeploy's address holds no code.
+        if self.chain == Chain::Base {
             calls.push(call(BASE_TIME, timestampMsCall {}.abi_encode()));
         }
         // BNB Chain's millisecond precompile, which its fronts' clock mode 3 reads. Asked as the
@@ -2427,11 +2427,20 @@ impl DoorsReader {
                 timing.clockMode
             )));
         }
-        if self.next_block.is_none() && timing.clockMode > U256::from(CLOCK_BLOCKS) {
-            return Err(FeedError::Fatal(format!(
-                "Efficient PropAMM: the front's clock mode {} is not one a Base front runs",
-                timing.clockMode
-            )));
+        if self.next_block.is_none() {
+            if self.chain == Chain::Base && timing.clockMode > U256::from(CLOCK_BLOCKS) {
+                return Err(FeedError::Fatal(format!(
+                    "Efficient PropAMM: the front's clock mode {} is not one a Base front runs",
+                    timing.clockMode
+                )));
+            }
+            if self.chain != Chain::Base && timing.clockMode != U256::from(CLOCK_SEAL) {
+                return Err(FeedError::Fatal(format!(
+                    "Efficient PropAMM: the front's clock mode {} is not one a front on {} runs \
+                     (expected 0)",
+                    timing.clockMode, self.chain
+                )));
+            }
         }
         let block_number =
             to_u64(setting::<getBlockNumberCall>(block_number, "block number")?, "block number")?;
@@ -4156,9 +4165,8 @@ impl DoorsReader {
     /// The calls that open each `aggregate3` run under a block override, from which the front's
     /// clock under it is computed: the block number and the timestamp, and the front's
     /// millisecond source. On Base that is BaseTime, also where the front's clock reads none. On
-    /// a chain whose builders land makers' updates it is the front's own source alone: BNB
-    /// Chain's millisecond precompile in mode 3, none in mode 0 (Ethereum's only mode), and
-    /// BaseTime is never called there.
+    /// Arbitrum, Robinhood, Ethereum and BNB Chain it is the front's own source alone: BNB Chain's
+    /// millisecond precompile in mode 3, none in mode 0, and BaseTime is never called there.
     fn override_checks(&self, clock: Option<&FrontClock>) -> Vec<Call3> {
         let mut checks = vec![
             call(MULTICALL3_ADDRESS, getBlockNumberCall {}.abi_encode()),
@@ -4166,7 +4174,7 @@ impl DoorsReader {
         ];
         let source = clock.and_then(FrontClock::source);
         let source =
-            if self.next_block.is_none() { Some(source.unwrap_or(BASE_TIME)) } else { source };
+            if self.chain == Chain::Base { Some(source.unwrap_or(BASE_TIME)) } else { source };
         if let Some(source) = source {
             checks.push(call(source, timestampMsCall {}.abi_encode()));
         }

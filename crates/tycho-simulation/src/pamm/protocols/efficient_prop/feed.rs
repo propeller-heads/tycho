@@ -30,12 +30,12 @@ use crate::{
         state::{fallback_measured_on, CreditGas, Deadline, EfficientPropState, GasChain},
         telemetry::{self, PollOutcome},
         walk::SideWalk,
-        EfficientPropDeployment, ASK_VALID_UNTIL_MS_ATTRIBUTE, BASE_IMPLEMENTATION_CODEHASH,
-        BID_VALID_UNTIL_MS_ATTRIBUTE, BNB_IMPLEMENTATION_CODEHASH, BUILDER_DESK_CODEHASH,
-        ETHEREUM_IMPLEMENTATION_CODEHASH, EXPECTED_GAS_ATTRIBUTE, FALLBACK_PROTOCOL_SYSTEM,
-        GAS_LIMIT_ADDITION_ATTRIBUTE, PAMM_ADDRESS_ATTRIBUTE, PROTOCOL_SYSTEM, PROTOCOL_TYPE,
-        QUOTE_LAYOUT_BUILDER, STORAGE_DESK_CODEHASH, TIP_CAP_WEI_ATTRIBUTE,
-        VALID_FROM_BLOCK_ATTRIBUTE,
+        EfficientPropDeployment, ARBITRUM_IMPLEMENTATION_CODEHASH, ASK_VALID_UNTIL_MS_ATTRIBUTE,
+        BASE_IMPLEMENTATION_CODEHASH, BID_VALID_UNTIL_MS_ATTRIBUTE, BNB_IMPLEMENTATION_CODEHASH,
+        BUILDER_DESK_CODEHASH, ETHEREUM_IMPLEMENTATION_CODEHASH, EXPECTED_GAS_ATTRIBUTE,
+        FALLBACK_PROTOCOL_SYSTEM, GAS_LIMIT_ADDITION_ATTRIBUTE, PAMM_ADDRESS_ATTRIBUTE,
+        PROTOCOL_SYSTEM, PROTOCOL_TYPE, QUOTE_LAYOUT_BUILDER, ROBINHOOD_IMPLEMENTATION_CODEHASH,
+        STORAGE_DESK_CODEHASH, TIP_CAP_WEI_ATTRIBUTE, VALID_FROM_BLOCK_ATTRIBUTE,
     },
     snapshot_feed::{
         errors::FeedError,
@@ -71,9 +71,8 @@ const DEFAULT_LANDING_ALLOWANCE: Duration = Duration::from_secs(2);
 /// be sent to reach a builder of that block.
 const ETHEREUM_LANDING_ALLOWANCE: Duration = Duration::from_secs(1);
 
-/// The same on BNB Chain, whose blocks come every 450 ms: 48 Club, which carries the makers'
-/// updates there, takes them up to about 100 ms before its block's end. Unmeasured for a taker's
-/// route.
+/// The same on BNB Chain, whose blocks come every 450 ms: the BAP-710 block door's builder takes
+/// updates up to about 100 ms before its block's end. Unmeasured for a taker's route.
 const BNB_LANDING_ALLOWANCE: Duration = Duration::from_millis(100);
 
 /// The least time, ms, a side whose print lapses within the book's life is served for: one that
@@ -159,6 +158,24 @@ impl EfficientPropFeedBuilder {
             .usd_quote_tokens
             .insert(Bytes::from(BNB_USD1.0.to_vec()));
         builder
+    }
+
+    /// The same on Arbitrum ([`EfficientPropDeployment::arbitrum`]): Arbitrum uses packed storage
+    /// desks (`clockMode == 0`), reads no state URL, and serves a listing only where its gas is
+    /// named ([`Self::credit_listing`]).
+    pub fn arbitrum(book_config: BookFeedConfig, rpc_url: String) -> Self {
+        Self::new(book_config, rpc_url, EfficientPropDeployment::arbitrum())
+            .with_implementation_code_hashes([bytes32(ARBITRUM_IMPLEMENTATION_CODEHASH)])
+            .preset_for(Chain::Arbitrum)
+    }
+
+    /// The same on Robinhood ([`EfficientPropDeployment::robinhood`]): Robinhood uses packed
+    /// storage desks (`clockMode == 0`), reads no state URL, and serves a listing only where its
+    /// gas is named ([`Self::credit_listing`]).
+    pub fn robinhood(book_config: BookFeedConfig, rpc_url: String) -> Self {
+        Self::new(book_config, rpc_url, EfficientPropDeployment::robinhood())
+            .with_implementation_code_hashes([bytes32(ROBINHOOD_IMPLEMENTATION_CODEHASH)])
+            .preset_for(Chain::Robinhood)
     }
 
     pub fn new(
@@ -386,9 +403,9 @@ impl EfficientPropFeedBuilder {
     /// prices it (or none does and it reverts), held only by the route's minimum output; a longer
     /// one serves each book for less of its slot. On BNB Chain the same, 100 ms by default, before
     /// the next block's milliseconds (the head's and 450 ms), or the block after's where the
-    /// listing carries: a route must reach 48 Club, which carries the makers' updates, before it
-    /// seals the block. A host clock running behind the chain's by as much as this serves a side
-    /// past its block's seal (see the module doc of `efficient_prop`, "On BNB Chain").
+    /// listing carries: a route must reach the BAP-710 block door's builder before it seals the
+    /// block. A host clock running behind the chain's by as much as this serves a side past its
+    /// block's seal (see the module doc of `efficient_prop`, "On BNB Chain").
     pub fn landing_allowance(mut self, landing_allowance: Duration) -> Self {
         self.landing_allowance = Some(landing_allowance);
         self
@@ -506,9 +523,10 @@ impl EfficientPropFeedBuilder {
 
     /// The feed of the chain's own path.
     ///
-    /// Fails for a chain other than Base, Ethereum and BNB Chain, for a preset given another
-    /// chain than its own, for Ethereum or BNB Chain without a state URL or Base with one, for a
-    /// quote layout other than [`QUOTE_LAYOUT_BUILDER`] on Ethereum and BNB Chain or any on Base,
+    /// Fails for a chain other than Ethereum, Base, BNB Chain, Arbitrum and Robinhood, for a
+    /// preset given another chain than its own, for Ethereum or BNB Chain without a state URL or
+    /// Base, Arbitrum or Robinhood with one, for a quote layout other than
+    /// [`QUOTE_LAYOUT_BUILDER`] on Ethereum and BNB Chain or any on Base, Arbitrum or Robinhood,
     /// for an RPC URL or a state URL that is not one, for a front, factory or implementation that
     /// is not an address, for a desk contract code hash missing or not 32 bytes, for an
     /// implementation code hash not 32 bytes, for an empty allow-list, for a feed config that
@@ -534,17 +552,26 @@ impl EfficientPropFeedBuilder {
                  price sources are not"
             )));
         }
-        let (gas_chain, default_landing_allowance) = if chain == Chain::Base {
-            (GasChain::Base, DEFAULT_LANDING_ALLOWANCE)
-        } else if chain == Chain::Ethereum {
-            (GasChain::Ethereum, ETHEREUM_LANDING_ALLOWANCE)
-        } else if chain == Chain::Bsc {
-            (GasChain::Bnb, BNB_LANDING_ALLOWANCE)
-        } else {
-            return Err(FeedError::InvalidInput(format!(
-                "Efficient PropAMM listing doors are served on Ethereum, Base and BNB Chain, not \
-                 {chain}"
-            )));
+        let (gas_chain, default_landing_allowance) = match chain {
+            Chain::Base => (GasChain::Base, DEFAULT_LANDING_ALLOWANCE),
+            Chain::Ethereum => (GasChain::Ethereum, ETHEREUM_LANDING_ALLOWANCE),
+            Chain::Bsc => (GasChain::Bnb, BNB_LANDING_ALLOWANCE),
+            Chain::Arbitrum => (GasChain::Arbitrum, DEFAULT_LANDING_ALLOWANCE),
+            Chain::Robinhood => (GasChain::Robinhood, DEFAULT_LANDING_ALLOWANCE),
+            Chain::Starknet |
+            Chain::ZkSync |
+            Chain::Unichain |
+            Chain::Polygon |
+            Chain::Plasma |
+            Chain::Arc |
+            Chain::Elysium |
+            Chain::Custom(_) |
+            _ => {
+                return Err(FeedError::InvalidInput(format!(
+                    "Efficient PropAMM listing doors are served on Ethereum, Base, BNB Chain, \
+                     Arbitrum and Robinhood, not {chain}"
+                )));
+            }
         };
         // A token's probe is ten to the power of its decimals and twelve more, which must fit 256
         // bits: a token with more is refused here, where the book configuration is read.
@@ -561,8 +588,8 @@ impl EfficientPropFeedBuilder {
             )));
         }
         let next_block = match (gas_chain, self.state_urls.is_empty()) {
-            (GasChain::Base, true) => None,
-            (GasChain::Base, false) => {
+            (GasChain::Base | GasChain::Arbitrum | GasChain::Robinhood, true) => None,
+            (GasChain::Base | GasChain::Arbitrum | GasChain::Robinhood, false) => {
                 return Err(FeedError::InvalidInput(
                     "Efficient PropAMM state URLs are read on Ethereum and BNB Chain only".into(),
                 ))
@@ -652,12 +679,19 @@ impl EfficientPropFeedBuilder {
             cell_codehash,
             implementations,
         } = &self.deployment;
+        let chain_label = match gas_chain {
+            GasChain::Base => "Base",
+            GasChain::Arbitrum => "Arbitrum",
+            GasChain::Robinhood => "Robinhood",
+            GasChain::Ethereum => "Ethereum",
+            GasChain::Bnb => "BNB Chain",
+        };
         match (gas_chain, quote_layout.as_deref()) {
-            (GasChain::Base, None) => {}
-            (GasChain::Base, Some(layout)) => {
+            (GasChain::Base | GasChain::Arbitrum | GasChain::Robinhood, None) => {}
+            (GasChain::Base | GasChain::Arbitrum | GasChain::Robinhood, Some(layout)) => {
                 return Err(FeedError::InvalidInput(format!(
-                    "Efficient PropAMM quote contract layout {layout:?} is set on Base, where the \
-                     feed samples the doors and reads no quote contract: leave it unset"
+                    "Efficient PropAMM quote contract layout {layout:?} is set on {chain_label}, \
+                     where the feed samples the doors and reads no quote contract: leave it unset"
                 )))
             }
             (GasChain::Ethereum | GasChain::Bnb, Some(QUOTE_LAYOUT_BUILDER)) => {}
@@ -1335,11 +1369,11 @@ mod tests {
         pamm::protocols::efficient_prop::{
             state::PairPlace,
             test_support::{
-                approved_desks, book_config, bytes, cbbtc_address, credit_gas, deployment,
-                desk_cell, door_of, named_gas, token, usdc, usdc_address, weth, weth_address,
-                FakeAging, FakeClock, FakeHold, FakeListing, FakeNode, FakeSide, Overrides,
-                APPROVED_SOURCE, FACTORY, FENCE_PRINT, FENCE_SESSION, FENCE_WORD, FRONT,
-                MAX_TTL_MS, NODE_TIMESTAMP,
+                approved_desks, approved_storage_desks, book_config, bytes, cbbtc_address,
+                credit_gas, deployment, desk_cell, door_of, named_gas, storage_deployment, token,
+                usdc, usdc_address, weth, weth_address, FakeAging, FakeClock, FakeHold,
+                FakeListing, FakeNode, FakeSide, Overrides, APPROVED_SOURCE, FACTORY, FENCE_PRINT,
+                FENCE_SESSION, FENCE_WORD, FRONT, MAX_TTL_MS, NODE_TIMESTAMP,
             },
         },
     };
@@ -5024,13 +5058,15 @@ mod tests {
             assert!(built.is_ok());
         }
 
-        /// On Ethereum the feed needs a state URL that is one; on Base none is taken; other chains
-        /// are refused.
+        /// On Ethereum and BNB Chain the feed needs a state URL that is one; on storage chains
+        /// (Base, Arbitrum, Robinhood) none is taken; other chains are refused.
         #[rstest]
         #[case::ethereum_without_a_state_url(Chain::Ethereum, &[])]
         #[case::ethereum_with_a_state_url_that_is_not_one(Chain::Ethereum, &["state"])]
         #[case::base_with_a_state_url(Chain::Base, &["http://state"])]
-        #[case::another_chain(Chain::Arbitrum, &["http://state"])]
+        #[case::arbitrum_with_a_state_url(Chain::Arbitrum, &["http://state"])]
+        #[case::robinhood_with_a_state_url(Chain::Robinhood, &["http://state"])]
+        #[case::another_chain(Chain::Polygon, &["http://state"])]
         fn the_builder_refuses_a_chain_and_state_urls_that_do_not_fit(
             #[case] chain: Chain,
             #[case] urls: &[&str],
@@ -5074,6 +5110,8 @@ mod tests {
             Some(vec![0xcc; 32]),
             "not a desk code hash this integration reads"
         )]
+        #[case::arbitrum_without_it(Chain::Arbitrum, None, "needs the desk contract code hash")]
+        #[case::robinhood_without_it(Chain::Robinhood, None, "needs the desk contract code hash")]
         fn the_builder_needs_the_desk_code_hash(
             #[case] chain: Chain,
             #[case] cell_codehash: Option<Vec<u8>>,
@@ -5082,8 +5120,10 @@ mod tests {
             let config = BookFeedConfig { chain, ..book_config() };
             let mut deployment = ethereum_deployment();
             deployment.cell_codehash = cell_codehash.map(Bytes::from);
-            if chain == Chain::Base {
-                // Base reads no quote contract: only the layout setting, which it refuses, differs.
+            let storage_chain = matches!(chain, Chain::Base | Chain::Arbitrum | Chain::Robinhood);
+            if storage_chain {
+                // Storage chains read no quote contract: only the layout setting, which they
+                // refuse, differs.
                 deployment.quote_layout = None;
             }
 
@@ -5092,7 +5132,7 @@ mod tests {
                     .state_urls(
                         ["http://state".to_string()]
                             .into_iter()
-                            .filter(|_| chain == Chain::Ethereum),
+                            .filter(|_| !storage_chain),
                     )
                     .build_path()
                     .unwrap_err();
@@ -5103,9 +5143,10 @@ mod tests {
             );
         }
 
-        /// The quote contract's layout is read only on Ethereum, where the per-desk rule runs: it
-        /// is required there and must be "builder"; on Base, whose path samples the doors and reads
-        /// no quote contract, it is refused if set.
+        /// The quote contract's layout is read only on Ethereum and BNB Chain, where the per-desk
+        /// rule runs: it is required there and must be "builder"; on Base, Arbitrum and Robinhood,
+        /// whose storage-lane path samples the doors and reads no quote contract, it is refused if
+        /// set.
         #[rstest]
         #[case::ethereum_without_it(Chain::Ethereum, None, "is not one this integration reads")]
         #[case::ethereum_another_layout(
@@ -5116,6 +5157,8 @@ mod tests {
         #[case::ethereum_empty(Chain::Ethereum, Some(""), "is not one this integration reads")]
         #[case::base_with_builder(Chain::Base, Some("builder"), "reads no quote contract")]
         #[case::base_with_another(Chain::Base, Some("storage"), "reads no quote contract")]
+        #[case::arbitrum_with_builder(Chain::Arbitrum, Some("builder"), "reads no quote contract")]
+        #[case::robinhood_with_builder(Chain::Robinhood, Some("builder"), "reads no quote contract")]
         fn the_builder_reads_a_quote_layout_on_ethereum_only(
             #[case] chain: Chain,
             #[case] layout: Option<&str>,
@@ -5124,7 +5167,8 @@ mod tests {
             let config = BookFeedConfig { chain, ..book_config() };
             let mut deployment = ethereum_deployment();
             deployment.quote_layout = layout.map(str::to_string);
-            if chain == Chain::Base {
+            let storage_chain = matches!(chain, Chain::Base | Chain::Arbitrum | Chain::Robinhood);
+            if storage_chain {
                 deployment.cell_codehash = None;
             }
 
@@ -5133,7 +5177,7 @@ mod tests {
                     .state_urls(
                         ["http://state".to_string()]
                             .into_iter()
-                            .filter(|_| chain == Chain::Ethereum),
+                            .filter(|_| !storage_chain),
                     )
                     .build_path()
                     .unwrap_err();
@@ -5144,13 +5188,16 @@ mod tests {
             );
         }
 
-        /// A credit listing is named once, and only of an id the front hands out, on either
-        /// chain. A zero gas figure cannot be written at all ([`DirectionGas`] holds none).
+        /// A credit listing is named once, and only of an id the front hands out, on every
+        /// supported chain. A zero gas figure cannot be written at all ([`DirectionGas`] holds
+        /// none).
         ///
         /// [`DirectionGas`]: crate::pamm::protocols::efficient_prop::DirectionGas
         #[rstest]
         #[case::named_twice_on_base(Chain::Base, &[1, 1], "named twice")]
         #[case::past_the_last_id_on_base(Chain::Base, &[MAX_LISTING + 1], "not an id")]
+        #[case::named_twice_on_arbitrum(Chain::Arbitrum, &[1, 1], "named twice")]
+        #[case::named_twice_on_robinhood(Chain::Robinhood, &[1, 1], "named twice")]
         #[case::named_twice(Chain::Ethereum, &[1, 1], "named twice")]
         #[case::listing_zero(Chain::Ethereum, &[0], "not an id")]
         #[case::past_the_last_id(Chain::Ethereum, &[MAX_LISTING + 1], "not an id")]
@@ -5159,8 +5206,9 @@ mod tests {
             #[case] listings: &[u32],
             #[case] reason: &str,
         ) {
-            let (deployment, urls) = if chain == Chain::Base {
-                (deployment(), Vec::new())
+            let storage_chain = matches!(chain, Chain::Base | Chain::Arbitrum | Chain::Robinhood);
+            let (deployment, urls) = if storage_chain {
+                (storage_deployment(), Vec::new())
             } else {
                 (ethereum_deployment(), vec!["http://state".to_string()])
             };
@@ -7932,53 +7980,90 @@ mod tests {
         }
     }
 
-    /// The presets of the three chains, held to their deployments' records.
+    /// The presets of all five production chains, held to their deployments' records.
     mod presets {
         use alloy::primitives::keccak256;
 
         use super::*;
-        use crate::pamm::protocols::efficient_prop::test_support::IMPLEMENTATION_CODE;
+        use crate::pamm::protocols::efficient_prop::{
+            state::GasChain, test_support::IMPLEMENTATION_CODE, PROPAMM_FRONT,
+        };
 
-        /// The presets name the desk contract code hashes the integration reads, the builder one on
-        /// Ethereum and BNB Chain and the packed one on Base; until the deploy fills their
-        /// placeholders they do not build, no front answering at the zero address.
+        /// The presets name the deterministic cross-chain front proxy and the desk contract code
+        /// hashes the integration reads, the builder one on Ethereum and BNB Chain and the
+        /// provisional packed storage one on Base, Arbitrum and Robinhood; until each chain's
+        /// factory and implementation placeholders are filled they do not build.
         #[test]
         fn the_presets_name_their_desks_and_wait_for_the_deploy() {
             use crate::pamm::protocols::efficient_prop::{
                 BUILDER_DESK_CODEHASH, STORAGE_DESK_CODEHASH,
             };
-            for (deployment, hash) in [
-                (EfficientPropDeployment::ethereum(), BUILDER_DESK_CODEHASH),
-                (EfficientPropDeployment::base(), STORAGE_DESK_CODEHASH),
-                (EfficientPropDeployment::bnb(), BUILDER_DESK_CODEHASH),
-            ] {
-                assert_eq!(deployment.cell_codehash, Some(bytes32(hash)));
-            }
-            assert_eq!(EfficientPropDeployment::base().quote_layout, None);
-
-            let built = EfficientPropFeedBuilder::base(book_config(), "http://node".to_string())
-                .build_path();
-
-            assert!(
-                matches!(&built, Err(FeedError::InvalidInput(m)) if m.contains("zero address")),
-                "{:?}",
-                built.err()
+            assert_eq!(
+                STORAGE_DESK_CODEHASH,
+                alloy::primitives::b256!(
+                    "ade6bed471ff001d34bbcfe90483318afba0d247129f26795e32f0c9817daef0"
+                )
             );
+            for (deployment, hash, layout) in [
+                (
+                    EfficientPropDeployment::ethereum(),
+                    BUILDER_DESK_CODEHASH,
+                    Some(QUOTE_LAYOUT_BUILDER),
+                ),
+                (EfficientPropDeployment::base(), STORAGE_DESK_CODEHASH, None),
+                (
+                    EfficientPropDeployment::bnb(),
+                    BUILDER_DESK_CODEHASH,
+                    Some(QUOTE_LAYOUT_BUILDER),
+                ),
+                (EfficientPropDeployment::arbitrum(), STORAGE_DESK_CODEHASH, None),
+                (EfficientPropDeployment::robinhood(), STORAGE_DESK_CODEHASH, None),
+            ] {
+                assert_eq!(deployment.front, bytes(PROPAMM_FRONT));
+                assert_eq!(deployment.cell_codehash, Some(bytes32(hash)));
+                assert_eq!(deployment.quote_layout.as_deref(), layout);
+            }
+
+            for (preset, chain) in [
+                (EfficientPropFeedBuilder::base as Preset, Chain::Base),
+                (EfficientPropFeedBuilder::arbitrum as Preset, Chain::Arbitrum),
+                (EfficientPropFeedBuilder::robinhood as Preset, Chain::Robinhood),
+            ] {
+                let config = BookFeedConfig { chain, ..book_config() };
+                let built = preset(config, "http://node".to_string()).build_path();
+                assert!(
+                    matches!(&built, Err(FeedError::InvalidInput(m)) if m.contains("zero address")),
+                    "{chain}: {:?}",
+                    built.err()
+                );
+            }
         }
 
         /// A preset of one chain does not build for another.
         #[rstest]
         #[case::ethereum_on_base(EfficientPropFeedBuilder::ethereum as Preset, Chain::Base)]
         #[case::ethereum_on_bnb(EfficientPropFeedBuilder::ethereum as Preset, Chain::Bsc)]
+        #[case::ethereum_on_arbitrum(EfficientPropFeedBuilder::ethereum as Preset, Chain::Arbitrum)]
         #[case::base_on_ethereum(EfficientPropFeedBuilder::base as Preset, Chain::Ethereum)]
         #[case::base_on_bnb(EfficientPropFeedBuilder::base as Preset, Chain::Bsc)]
+        #[case::base_on_robinhood(EfficientPropFeedBuilder::base as Preset, Chain::Robinhood)]
         #[case::bnb_on_ethereum(EfficientPropFeedBuilder::bnb as Preset, Chain::Ethereum)]
         #[case::bnb_on_base(EfficientPropFeedBuilder::bnb as Preset, Chain::Base)]
+        #[case::arbitrum_on_base(EfficientPropFeedBuilder::arbitrum as Preset, Chain::Base)]
+        #[case::arbitrum_on_robinhood(
+            EfficientPropFeedBuilder::arbitrum as Preset,
+            Chain::Robinhood
+        )]
+        #[case::robinhood_on_base(EfficientPropFeedBuilder::robinhood as Preset, Chain::Base)]
+        #[case::robinhood_on_arbitrum(
+            EfficientPropFeedBuilder::robinhood as Preset,
+            Chain::Arbitrum
+        )]
         fn a_preset_does_not_build_for_another_chain(#[case] preset: Preset, #[case] chain: Chain) {
             let config = BookFeedConfig { chain, ..book_config() };
             let state_urls = ["http://state".to_string()]
                 .into_iter()
-                .filter(|_| chain != Chain::Base);
+                .filter(|_| matches!(chain, Chain::Ethereum | Chain::Bsc));
 
             let error = preset(config, "http://node".into())
                 .state_urls(state_urls)
@@ -7989,6 +8074,83 @@ mod tests {
                 matches!(&error, FeedError::InvalidInput(message) if message.contains("preset")),
                 "{error}"
             );
+        }
+
+        /// Arbitrum and Robinhood run storage-lane fronts with packed desks
+        /// (`STORAGE_DESK_CODEHASH`) and whole-second `clockMode == 0` without reading BaseTime.
+        #[rstest]
+        #[case::arbitrum(Chain::Arbitrum, GasChain::Arbitrum)]
+        #[case::robinhood(Chain::Robinhood, GasChain::Robinhood)]
+        #[tokio::test]
+        async fn arbitrum_and_robinhood_storage_fronts_serve_listings_in_clock_mode_zero(
+            #[case] chain: Chain,
+            #[case] expected_gas_chain: GasChain,
+        ) {
+            let listing = FakeListing::weth_usdc(1);
+            let node = if chain == Chain::Arbitrum {
+                FakeNode::arbitrum(vec![listing.clone()])
+            } else {
+                assert_eq!(chain, Chain::Robinhood, "unexpected storage chain {chain}");
+                FakeNode::robinhood(vec![listing.clone()])
+            };
+            let now = node.timestamp * 1000;
+            let server = node.spawn().await;
+            let config = BookFeedConfig { chain, ..book_config() };
+            let mut source =
+                EfficientPropFeedBuilder::new(config, server.url(), storage_deployment())
+                    .with_approved_desks(approved_storage_desks())
+                    .usd_quote_tokens(HashSet::from([bytes(usdc_address())]))
+                    .credit_listing(1, named_gas())
+                    .build()
+                    .unwrap()
+                    .source;
+            source.clock = Arc::new(move || now);
+
+            let snapshot = source.fetch().await.unwrap();
+            let books = Arc::try_unwrap(snapshot.books).unwrap();
+            assert_eq!(books.len(), 1);
+            let book = books.values().next().unwrap();
+            assert_eq!(book.component.chain, chain);
+            assert_eq!(book.component.protocol_system, PROTOCOL_SYSTEM);
+            let state = book
+                .state
+                .as_any()
+                .downcast_ref::<EfficientPropState>()
+                .unwrap();
+            assert_eq!(state.gas_chain, expected_gas_chain);
+            assert!(state.priced_block().is_none());
+        }
+
+        /// On Arbitrum and Robinhood only `clockMode == 0` (whole-second timestamp) is valid; a
+        /// front advertising Base's block-count mode (`clockMode == 2`) ends the feed fatally.
+        #[rstest]
+        #[case::arbitrum(Chain::Arbitrum)]
+        #[case::robinhood(Chain::Robinhood)]
+        #[tokio::test]
+        async fn arbitrum_and_robinhood_reject_non_seal_clock_modes(#[case] chain: Chain) {
+            let listing = FakeListing::weth_usdc(1);
+            let mut node = if chain == Chain::Arbitrum {
+                FakeNode::arbitrum(vec![listing])
+            } else {
+                assert_eq!(chain, Chain::Robinhood, "unexpected storage chain {chain}");
+                FakeNode::robinhood(vec![listing])
+            };
+            node.clock.mode = 2;
+            let now = node.timestamp * 1000;
+            let server = node.spawn().await;
+            let config = BookFeedConfig { chain, ..book_config() };
+            let mut source =
+                EfficientPropFeedBuilder::new(config, server.url(), storage_deployment())
+                    .with_approved_desks(approved_storage_desks())
+                    .usd_quote_tokens(HashSet::from([bytes(usdc_address())]))
+                    .credit_listing(1, named_gas())
+                    .build()
+                    .unwrap()
+                    .source;
+            source.clock = Arc::new(move || now);
+
+            let error = source.fetch().await.unwrap_err();
+            assert!(matches!(error, FeedError::Fatal(_)), "{error}");
         }
 
         /// A preset builder.

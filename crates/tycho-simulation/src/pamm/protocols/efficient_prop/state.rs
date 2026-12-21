@@ -38,15 +38,18 @@ pub(super) enum FillReads {
     GuardedSource,
 }
 
-/// The chain a state's fills land on. A fill on Base reads its word from the maker's stored push,
-/// one on Ethereum or BNB Chain consumes the word its maker's update landed in the block, and each
-/// chain's tokens and pools cost their own, so no chain's figure stands for another's.
+/// The chain a state's fills land on. A fill on a storage chain (Base, Arbitrum, Robinhood) reads
+/// its word from the maker's stored push, one on a builder chain (Ethereum, BNB Chain) consumes
+/// the word its maker's update landed in the block, and each chain's tokens and pools cost their
+/// own, so no chain's figure stands for another's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum GasChain {
     Base,
     Ethereum,
     Bnb,
+    Arbitrum,
+    Robinhood,
 }
 
 /// Where a listing's pair sits in its pool, a gas class: the pool settles its hook pair by one
@@ -80,15 +83,16 @@ impl PairPlace {
 
 /// On-chain `poolCodeVersion()` answered by the current pool build (`FLAMM.sol`).
 #[cfg(test)]
-pub(super) const POOL_CODE_VERSION_CURRENT: u32 = 3;
+pub(super) const POOL_CODE_VERSION_CURRENT: u32 = 5;
 
-/// Measured direct-fill class gas for one `(poolCodeVersion(), GasChain, PairPlace)` entry,
+/// Direct-fill class gas for one `(poolCodeVersion(), GasChain, PairPlace)` entry,
 /// measured on a fork through `PropAMMExecutor`.
 pub(super) type ClassGasEntry = (u32, GasChain, PairPlace, DirectionGas);
 
 /// Measured direct-fill class gas keyed on the listing pool's on-chain `poolCodeVersion()`.
-/// Empty until measured on the deployed release build; any missing or unknown `poolCodeVersion()`
-/// fails closed (`None`), so a listing is served only where explicit listing gas (`CreditGas`) or
+/// Empty until standalone whole-transaction executor measurements exist on the deployed front;
+/// any missing, unknown, or unmeasured `(poolCodeVersion(), GasChain, PairPlace)` fails closed
+/// (`None`), so a listing sent direct is served only where explicit listing gas (`CreditGas`) or
 /// the fallback router applies.
 pub(super) const CLASS_GAS_TABLE: &[ClassGasEntry] = &[];
 
@@ -118,12 +122,13 @@ pub(super) fn class_gas(
     class_gas_in(CLASS_GAS_TABLE, pool_code_version, chain, pair)
 }
 
-/// No fill of the front this integration reads has been measured on any chain yet, so no listing
-/// is charged a figure of this crate's own: sent direct, a listing is served only where its caller
+/// No fill of the front this integration reads has been measured through standalone whole-transaction
+/// `PropAMMExecutor` execution on any chain yet, so `CLASS_GAS_TABLE` is empty and no listing is
+/// charged a figure of this crate's own: sent direct, a listing is served only where its caller
 /// names its gas ([`EfficientPropFeedBuilder::credit_listing`]); on Ethereum, through the fallback
 /// router, it is charged that path's figure (`FALLBACK_SWAP_GAS`). The figures of the front's gas
-/// gate, measured on its deploy, belong here: what each pair at each place costs selling and
-/// buying its base.
+/// gate, measured on its deploy, belong in `CLASS_GAS_TABLE`: what each pair at each place costs
+/// selling and buying its base.
 ///
 /// [`EfficientPropFeedBuilder::credit_listing`]:
 /// crate::pamm::protocols::efficient_prop::EfficientPropFeedBuilder::credit_listing
@@ -1746,10 +1751,32 @@ mod tests {
 
     #[test]
     fn class_gas_keys_on_pool_code_version_and_fails_closed() {
-        for version in
-            [None, Some(0), Some(POOL_CODE_VERSION_CURRENT), Some(POOL_CODE_VERSION_CURRENT + 1)]
-        {
-            assert_eq!(class_gas(version, GasChain::Ethereum, PairPlace::HookPair), None);
+        for (chain, pair) in [
+            (GasChain::Ethereum, PairPlace::HookPair),
+            (GasChain::Bnb, PairPlace::HookPair),
+            (GasChain::Base, PairPlace::HookPair),
+            (GasChain::Arbitrum, PairPlace::HookPair),
+            (GasChain::Robinhood, PairPlace::HookPair),
+            (GasChain::Ethereum, PairPlace::PastWithAsset),
+            (GasChain::Ethereum, PairPlace::PastWithAssetAsQuote),
+            (GasChain::Ethereum, PairPlace::PastWithoutAsset),
+        ] {
+            for version in [
+                None,
+                Some(0),
+                Some(2),
+                Some(3),
+                Some(4),
+                Some(POOL_CODE_VERSION_CURRENT),
+                Some(POOL_CODE_VERSION_CURRENT + 1),
+                Some(u32::MAX),
+            ] {
+                assert_eq!(
+                    class_gas(version, chain, pair),
+                    None,
+                    "unmeasured class ({version:?}, {chain:?}, {pair:?}) must fail closed"
+                );
+            }
         }
 
         let measured = direction_gas(100_000, 102_000);
@@ -1764,8 +1791,15 @@ mod tests {
             ),
             Some(measured)
         );
-        for unknown in [None, Some(0), Some(2), Some(POOL_CODE_VERSION_CURRENT + 1), Some(u32::MAX)]
-        {
+        for unknown in [
+            None,
+            Some(0),
+            Some(2),
+            Some(3),
+            Some(4),
+            Some(POOL_CODE_VERSION_CURRENT + 1),
+            Some(u32::MAX),
+        ] {
             assert_eq!(
                 class_gas_in(&table, unknown, GasChain::Ethereum, PairPlace::HookPair),
                 None,

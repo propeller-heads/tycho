@@ -45,9 +45,13 @@ impl SwapEncoder for PropAMMSwapEncoder {
         chain: Chain,
         _config: Option<HashMap<String, String>>,
     ) -> Result<Self, EncodingError> {
-        if !matches!(chain, Chain::Ethereum | Chain::Base) {
+        if !matches!(
+            chain,
+            Chain::Ethereum | Chain::Base | Chain::Bsc | Chain::Arbitrum | Chain::Robinhood
+        ) {
             return Err(EncodingError::FatalError(
-                "pAMM swaps are only supported on Ethereum and Base".to_string(),
+                "pAMM swaps are only supported on Ethereum, Base, BSC, Arbitrum and Robinhood"
+                    .to_string(),
             ));
         }
 
@@ -228,13 +232,18 @@ mod tests {
     }
 
     #[test]
-    fn test_encoder_accepts_base() {
-        assert!(PropAMMSwapEncoder::new(Bytes::zero(20), Chain::Base, None).is_ok());
+    fn test_encoder_accepts_all_five_chains() {
+        for chain in [Chain::Ethereum, Chain::Base, Chain::Bsc, Chain::Arbitrum, Chain::Robinhood] {
+            assert!(
+                PropAMMSwapEncoder::new(Bytes::zero(20), chain, None).is_ok(),
+                "PropAMMSwapEncoder must accept {chain}"
+            );
+        }
     }
 
     #[test]
     fn test_encoder_rejects_unsupported_chain() {
-        let result = PropAMMSwapEncoder::new(Bytes::zero(20), Chain::Arbitrum, None);
+        let result = PropAMMSwapEncoder::new(Bytes::zero(20), Chain::Polygon, None);
         assert!(result.is_err());
     }
 }

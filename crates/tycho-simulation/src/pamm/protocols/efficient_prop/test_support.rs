@@ -42,7 +42,7 @@ use crate::{
             CreditGas, DirectionGas, EfficientPropState, FillReads, GasChain, PairPlace,
             POOL_CODE_VERSION_CURRENT,
         },
-        EfficientPropDeployment, BUILDER_DESK_CODEHASH,
+        EfficientPropDeployment, BUILDER_DESK_CODEHASH, STORAGE_DESK_CODEHASH,
     },
     snapshot_feed::http::test_support::{spawn_http_server, MockHttpServer, MockRequest},
 };
@@ -214,6 +214,15 @@ pub(super) fn deployment() -> EfficientPropDeployment {
         factory: bytes(FACTORY),
         cell_codehash: Some(Bytes::from(CELL_CODEHASH.to_vec())),
         implementations: vec![bytes(IMPLEMENTATION)],
+    }
+}
+
+/// The fake front's deployment on a storage-lane chain using packed desks (`STORAGE_DESK_CODEHASH`).
+pub(super) fn storage_deployment() -> EfficientPropDeployment {
+    EfficientPropDeployment {
+        quote_layout: None,
+        cell_codehash: Some(Bytes::from(STORAGE_DESK_CODEHASH.to_vec())),
+        ..deployment()
     }
 }
 
@@ -1011,6 +1020,9 @@ pub(super) struct FakeNode {
     pub code_reads: Arc<AtomicUsize>,
     /// What the node answers for `eth_gasPrice`, wei: BNB Chain's minimum by default.
     pub gas_price_wei: u64,
+    /// Whether this node's chain deploys `BaseTime` (true on Base; false on Ethereum, BNB,
+    /// Arbitrum and Robinhood, where reading `BaseTime` panics).
+    pub base_time_deployed: bool,
 }
 
 /// The fake front's clock, as `PropAMMClock.read` reads it, and the chain's blocks: in its mode 2
@@ -1263,6 +1275,7 @@ impl FakeNode {
             implementation_code: IMPLEMENTATION_CODE.to_vec(),
             code_reads: Arc::default(),
             gas_price_wei: BNB_GAS_PRICE_WEI,
+            base_time_deployed: true,
         }
     }
 
@@ -1278,6 +1291,7 @@ impl FakeNode {
             chain_id: Chain::Ethereum.id(),
             clock: FakeClock::ethereum(),
             lands_in_block: true,
+            base_time_deployed: false,
             ..Self::new(listings)
         }
     }
@@ -1301,6 +1315,32 @@ impl FakeNode {
     /// block's second whatever the precompile answers.
     pub(super) fn bnb_second(listings: Vec<FakeListing>) -> Self {
         Self { clock: FakeClock::ethereum(), ..Self::bnb(listings) }
+    }
+
+    /// A node of Arbitrum: storage lane (`lands_in_block = false`), packed storage desks
+    /// (`STORAGE_DESK_CODEHASH`), and `clockMode = 0` (whole-second timestamp). BaseTime has no
+    /// code there, and reading it panics.
+    pub(super) fn arbitrum(listings: Vec<FakeListing>) -> Self {
+        Self {
+            chain_id: Chain::Arbitrum.id(),
+            front_cell_codehash: STORAGE_DESK_CODEHASH,
+            clock: FakeClock::ethereum(),
+            base_time_deployed: false,
+            ..Self::new(listings)
+        }
+    }
+
+    /// A node of Robinhood: storage lane (`lands_in_block = false`), packed storage desks
+    /// (`STORAGE_DESK_CODEHASH`), and `clockMode = 0` (whole-second timestamp). BaseTime has no
+    /// code there, and reading it panics.
+    pub(super) fn robinhood(listings: Vec<FakeListing>) -> Self {
+        Self {
+            chain_id: Chain::Robinhood.id(),
+            front_cell_codehash: STORAGE_DESK_CODEHASH,
+            clock: FakeClock::ethereum(),
+            base_time_deployed: false,
+            ..Self::new(listings)
+        }
     }
 
     /// The front's clock at each block the chain makes in a book's life: from the later of
@@ -1734,8 +1774,8 @@ impl FakeNode {
                     call.target
                 );
                 assert!(
-                    !self.lands_in_block || call.target != BASE_TIME,
-                    "BaseTime read on Ethereum"
+                    self.base_time_deployed || call.target != BASE_TIME,
+                    "BaseTime read off Base"
                 );
                 assert!(
                     !self.lands_in_block ||
@@ -1952,7 +1992,7 @@ impl FakeNode {
                 let desk = deskCellOfCall::abi_decode(data)
                     .unwrap()
                     .desk;
-                return Some(desk_cell(desk).abi_encode());
+                return Some(desk_cell_with(desk, self.front_cell_codehash).abi_encode());
             }
             assert_eq!(
                 selector,
@@ -2031,16 +2071,29 @@ impl FakeNode {
     }
 }
 
+/// The desk contract of desk id `desk` under creation code hash `codehash`: the front's CREATE2
+/// child at salt `(1 << 252) | desk`.
+pub(super) fn desk_cell_with(desk: u32, codehash: B256) -> Address {
+    FRONT.create2(B256::from((U256::from(1u8) << 252usize) | U256::from(desk)), codehash)
+}
+
 /// The desk contract of desk id `desk`, as the fake front's `deskCellOf` answers it: the front's
-/// CREATE2 child at salt `(1 << 252) | desk` under the desk contracts' creation code hash.
+/// CREATE2 child at salt `(1 << 252) | desk` under [`CELL_CODEHASH`].
 pub(super) fn desk_cell(desk: u32) -> Address {
-    FRONT.create2(B256::from((U256::from(1u8) << 252usize) | U256::from(desk)), CELL_CODEHASH)
+    desk_cell_with(desk, CELL_CODEHASH)
 }
 
 /// The desk contracts of the fake front's first 64 desk ids, which the Ethereum tests approve.
 pub(super) fn approved_desks() -> Vec<Bytes> {
     (1..=64)
         .map(|desk| bytes(desk_cell(desk)))
+        .collect()
+}
+
+/// The desk contracts of the fake front's first 64 desk ids under [`STORAGE_DESK_CODEHASH`].
+pub(super) fn approved_storage_desks() -> Vec<Bytes> {
+    (1..=64)
+        .map(|desk| bytes(desk_cell_with(desk, STORAGE_DESK_CODEHASH)))
         .collect()
 }
 
