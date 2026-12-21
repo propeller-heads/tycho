@@ -80,11 +80,14 @@ Since block 138750940 the BSC Pool also adds the value already swapped in the sa
 in the current block. The simulator counts its own simulated swaps in the returned state and
 resets on a new block; volume from other transactions in the block is not visible to it.
 
-The guard comes from an event with the unpublished topic `0x2ff7b839…966d`, emitted with every
-observed write of slot `0x3bf4445d…0302` (Base 61189172 and 64132080, BSC 134946027 and
-136557773). Its words are the Uniswap pool, helper, reference token, window, tolerance and
-threshold. The guard is enabled when the window and reference token are both non-zero. After
-any upgrade, check the event topic and the slot again.
+The guard comes from `PancakeGuardConfigSet((address,address,address,uint32,uint32,uint32))`,
+which the published Pool ABI omits. It was emitted with every observed write of slot
+`0x3bf4445d…0302` (Base 61189172 and 64132080, BSC 134946027 and 136557773). Its fields match
+`pancakeGuardConfig` in LunarBase's
+[Diamond V2 guide](https://github.com/Lunarbase-Lab/LunarBaseIntegrations/blob/b92c1b041879d835e2f86b507653ebed583c4d37/docs/diamond-v2.md):
+pool, quoter, wrappedNative, twapWindowSeconds, maxOverpayPpm and minSwapWealthPpm (the
+threshold). The guard is enabled when the window and wrappedNative are both non-zero. After any
+upgrade, check the event and the slot again.
 
 Fee-accounting buckets remain unindexed. Reserve transitions assume standard
 tokens and sufficient capacity for all fees to be credited to their buckets.

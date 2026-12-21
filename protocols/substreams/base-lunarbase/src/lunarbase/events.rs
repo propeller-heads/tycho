@@ -93,8 +93,8 @@ pub fn decode_lunarbase_state_log(
     }
 
     if log.topics.first().map(Vec::as_slice) == Some(topics::TWAP_GUARD_SET.as_slice()) {
-        // Unpublished signature. Data words: Uniswap pool, helper, reference token, window,
-        // tolerance (scales only the helper's output, so unused) and threshold in ppm.
+        // PancakeGuardConfigSet((pool, quoter, wrappedNative, twapWindowSeconds, maxOverpayPpm,
+        // minSwapWealthPpm)); maxOverpayPpm scales only the helper's output, so it is unused.
         let Ok::<[u8; 192], _>(data) = log.data.as_slice().try_into() else {
             return Err(LogDecodeError::Decode {
                 event: "TwapGuardSet",
@@ -463,10 +463,7 @@ mod tests {
     // 0x1d9a20e299482ed54583319d0f299ac53113711090e44db977002c634a4eee5a.
     fn twap_guard_log() -> eth::v2::Log {
         eth::v2::Log {
-            topics: vec![hex::decode(
-                "2ff7b8391ba0de7c9e81d2786b8cfc183395833646bbf83b02077e6d8979966d",
-            )
-            .unwrap()],
+            topics: vec![topics::TWAP_GUARD_SET.to_vec()],
             data: hex::decode(concat!(
                 "000000000000000000000000d0b53d9277642d899df5c87a3966a349a798f224",
                 "0000000000000000000000006e1eea88a43a84fe60b2035d985548b0947ee2d0",
@@ -482,6 +479,10 @@ mod tests {
 
     #[test]
     fn twap_guard_sets_threshold_ppm() {
+        use ethabi::ParamType::{Address, Tuple, Uint};
+        let config = Tuple(vec![Address, Address, Address, Uint(32), Uint(32), Uint(32)]);
+        let topic = ethabi::long_signature("PancakeGuardConfigSet", &[config]);
+        assert_eq!(topic.as_bytes(), topics::TWAP_GUARD_SET);
         let event = decode_lunarbase_state_log(&twap_guard_log())
             .unwrap()
             .unwrap();
@@ -627,7 +628,8 @@ mod topics {
         0x1b, 0x5e, 0xf8, 0x07, 0x1f, 0x7e, 0xaf, 0xf2, 0xb7, 0xa4, 0x0f, 0x27, 0x63, 0x2e, 0xa3,
         0x88, 0x33,
     ];
-    // Unpublished guard configuration event, emitted with every observed guard slot write.
+    // PancakeGuardConfigSet((address,address,address,uint32,uint32,uint32)), missing from the
+    // published Pool ABI and emitted with every observed guard slot write.
     pub const TWAP_GUARD_SET: [u8; 32] = [
         0x2f, 0xf7, 0xb8, 0x39, 0x1b, 0xa0, 0xde, 0x7c, 0x9e, 0x81, 0xd2, 0x78, 0x6b, 0x8c, 0xfc,
         0x18, 0x33, 0x95, 0x83, 0x36, 0x46, 0xbb, 0xf8, 0x3b, 0x02, 0x07, 0x7e, 0x6d, 0x89, 0x79,
