@@ -4,9 +4,10 @@
 
 - Add Lista V3 manifests for BSC (`bsc-lista-v3.yaml`, factory `0xcb010ed3…7b20`, initial block
   105678407) and Ethereum (`ethereum-lista-v3.yaml`, factory `0x956920f9…1169`, initial block
-  26254054), emitting `lista_v3_pool` components. Lista V3 pools are byte-identical to Uniswap V3
-  v3-core built with optimizer runs=50, and use fees 1, 2, 10, 15 and 50 with tick spacing 1
-  besides the canonical tiers. The wasm is unchanged; the manifests ship on the v0.1.5 build.
+  26254054), emitting `lista_v3_pool` components. Lista V3 pools have the runtime code of Uniswap
+  V3 v3-core@5ea68a77 (solc 0.7.6, optimizer runs=50) apart from immutables, and use fees 1, 2,
+  10, 15 and 50 with tick spacing 1 besides the canonical tiers. The wasm is unchanged from
+  v0.1.5; the manifests are not in the v0.1.5 release and ship with the package's next release.
 
 ## v0.1.5
 
