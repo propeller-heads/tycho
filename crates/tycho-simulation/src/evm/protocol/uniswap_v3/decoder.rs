@@ -762,14 +762,14 @@ mod tests {
             assert_eq!(pool_state(&update), &after_rerange);
 
             // Collect / Flash / CollectProtocol: balances only. Balances feed TVL, not pricing.
-            let token0 = Bytes::from(POOL.tokens[0].0);
+            let token0_address = Bytes::from(POOL.tokens[0].0);
             let balances_only = BlockAggregatedChanges {
                 component_balances: HashMap::from([(
                     POOL.id.to_string(),
                     HashMap::from([(
-                        token0.clone(),
+                        token0_address.clone(),
                         ComponentBalance::new(
-                            token0,
+                            token0_address,
                             signed_be(5_000_000u64),
                             5_000_000.0,
                             Bytes::zero(32),
