@@ -253,10 +253,16 @@ impl PluginHandlerCreator for VmPluginCreator {
         // The hook is called as the pool, and the engine refuses a caller it has no account for.
         // The pool is indexed only if the traced hook touched it, so a pool the hook never reads
         // gets an empty account. This leaves an account the indexer sent as it is, and a later
-        // one from the indexer replaces it.
+        // one from the indexer replaces it. `code: None` matches the empty code hash, which a
+        // default account's `Some(empty)` code would make the DB warn about on every rebuild.
         engine
             .state
-            .init_account(params.pool, AccountInfo::default(), None, false)
+            .init_account(
+                params.pool,
+                AccountInfo { code: None, ..AccountInfo::default() },
+                None,
+                false,
+            )
             .map_err(|error| {
                 InvalidSnapshotError::ValueError(format!(
                     "no caller account for algebra pool {}: {error:?}",
