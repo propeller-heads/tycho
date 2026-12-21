@@ -405,10 +405,6 @@ mod tests {
         Bytes::from(value.into().to_signed_bytes_be())
     }
 
-    fn token(address: &str, decimals: u32, chain: Chain) -> Token {
-        Token::new(&Bytes::from_str(address).unwrap(), "T", decimals, 0, &[], chain, 100)
-    }
-
     /// A Lista V3 pool (spacing 1) as read on chain at a pinned block: every initialized tick
     /// within 40 tick-bitmap words of the current tick.
     struct ListaV3Pool {
@@ -462,12 +458,10 @@ mod tests {
     };
 
     impl ListaV3Pool {
-        fn token0(&self) -> Token {
-            token(self.tokens[0].0, self.tokens[0].1, self.chain)
-        }
-
-        fn token1(&self) -> Token {
-            token(self.tokens[1].0, self.tokens[1].1, self.chain)
+        fn tokens(&self) -> [Token; 2] {
+            self.tokens.map(|(address, decimals)| {
+                Token::new(&Bytes::from(address), "T", decimals, 0, &[], self.chain, 100)
+            })
         }
 
         fn snapshot(&self) -> ComponentWithState {
@@ -534,7 +528,7 @@ mod tests {
         "99919887459426080584251"
     )]
     #[case::fee_2_one_for_zero(BSC_FEE_2_POOL, false, "1000000000000000000", "1000689334480698778")]
-    async fn test_lista_v3_sub_bps_fee_pools_decode_and_quote(
+    async fn test_lista_v3_sub_bps_fee_pool_quotes_match_quoter_v2(
         #[case] pool: ListaV3Pool,
         #[case] zero_for_one: bool,
         #[case] amount_in: &str,
@@ -543,7 +537,7 @@ mod tests {
         use num_bigint::BigUint;
         use tycho_common::simulation::protocol_sim::ProtocolSim;
 
-        let (token_0, token_1) = (pool.token0(), pool.token1());
+        let [token_0, token_1] = pool.tokens();
         let (token_in, token_out) =
             if zero_for_one { (&token_0, &token_1) } else { (&token_1, &token_0) };
 
@@ -649,10 +643,12 @@ mod tests {
             decoder.register_decoder::<UniswapV3State>("lista_v3");
             decoder.skip_state_decode_failures(skip_failures);
             decoder
-                .set_tokens(HashMap::from([
-                    (Bytes::from(POOL.tokens[0].0), POOL.token0()),
-                    (Bytes::from(POOL.tokens[1].0), POOL.token1()),
-                ]))
+                .set_tokens(
+                    POOL.tokens()
+                        .into_iter()
+                        .map(|token| (token.address.clone(), token))
+                        .collect(),
+                )
                 .await;
             decoder
         }
@@ -692,7 +688,7 @@ mod tests {
             let decoder = stream_decoder(false).await;
 
             // Snapshot: the decoded state is the pool's (its quotes against QuoterV2 are the
-            // `test_lista_v3_sub_bps_fee_pools_decode_and_quote` cases).
+            // `test_lista_v3_sub_bps_fee_pool_quotes_match_quoter_v2` cases).
             let update = decoder
                 .decode(&message(100, Some(POOL.snapshot()), None))
                 .await
@@ -745,8 +741,9 @@ mod tests {
             );
             assert_eq!(pool_state(&update), &after_rerange);
 
-            // SetFeeProtocol: only `protocol_fees/*` change, which no reader uses. The delta must
-            // not fail the stream and must leave the state unchanged.
+            // SetFeeProtocol: only `protocol_fees/*` change, which
+            // `UniswapV3State::delta_transition` ignores. The delta must not fail the stream and
+            // must leave the state unchanged.
             let set_fee_protocol = state_delta(
                 103,
                 vec![
@@ -761,7 +758,8 @@ mod tests {
                 .expect("a protocol_fees-only delta decodes");
             assert_eq!(pool_state(&update), &after_rerange);
 
-            // Collect / Flash / CollectProtocol: balances only. Balances feed TVL, not pricing.
+            // Collect / Flash / CollectProtocol: balances only, which
+            // `UniswapV3State::delta_transition` ignores (they feed TVL).
             let token0_address = Bytes::from(POOL.tokens[0].0);
             let balances_only = BlockAggregatedChanges {
                 component_balances: HashMap::from([(

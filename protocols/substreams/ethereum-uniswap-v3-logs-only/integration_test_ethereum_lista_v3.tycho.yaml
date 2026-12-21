@@ -13,8 +13,8 @@ tests:
     start_block: 26254496
     # First Mints at 26288242, 26288246 and 26288377; the factory owner's SetFeeProtocol (0 -> 5)
     # at 26274847 and the first CollectProtocol at 26302492. After the first Mint the pools change
-    # in 31 blocks (14 / 12 / 7). At 26305000 every pool has in-range liquidity and both
-    # directions have non-zero limits.
+    # in 31 distinct blocks (14 / 12 / 7 per pool; all three share the CollectProtocol block). At
+    # 26305000 every pool has in-range liquidity and both directions have non-zero limits.
     stop_block: 26305000
     expected_components:
       - id: "0xdcf7612fca2093a607e797238f47f804eca25728"
