@@ -240,7 +240,7 @@ fn created_pools_create_their_attributes(mut changes: TransactionChanges) -> Tra
 /// oracle is only initialized once the pool is, and a trace before that reverts. `setPlugin`
 /// resets the config to zero, so a new plugin always gets a `PluginConfig` of its own. When the
 /// trace fails, as for a plugin that refuses swaps until a start time, the indexer writes
-/// `paused = 2` on the pool; the README's `paused` row says what clears it.
+/// `paused = 2` on the pool, and nothing clears it.
 fn add_pool_event_changes(
     transaction_changes: &mut HashMap<u64, TransactionChangesBuilder>,
     pool_events: Vec<PoolEvent>,
@@ -510,8 +510,8 @@ fn module_slot_writers(
 }
 
 /// Whether `pool` carries `plugin`'s attributes when `trace` ends. A change `plugin` makes
-/// earlier in a transaction that ends with the pool on another plugin, or paused, is not
-/// emitted: it would bring back an attribute the switch deleted.
+/// earlier in a transaction that ends with the pool on another plugin, or on one it does not
+/// follow, is not emitted: it would bring back an attribute the switch deleted.
 fn follows_after(
     plugin_beacons: &impl StringStore,
     trace: &eth::TransactionTrace,
@@ -528,8 +528,6 @@ struct NamingChange {
     /// Deletions of what the pool carried for the old plugin and, when the transaction created
     /// the new plugin, its implementation and module fields.
     attributes: Vec<Attribute>,
-    /// `Some(true)` when the pool becomes paused, `Some(false)` when it stops being paused.
-    pause: Option<bool>,
     /// Whether the pool now carries the new plugin's attributes.
     followed: bool,
 }
@@ -540,11 +538,11 @@ struct NamingChange {
 /// A deletion is emitted only for an attribute the pool has, as `store_plugin_beacons` records
 /// it: storage rejects the deletion of an attribute it holds no row for. A pool has module
 /// fields, and a `plugin_impl` if its plugin's implementation is known, while it follows a
-/// plugin; it has `paused` while it names a plugin it does not follow.
+/// plugin.
 ///
 /// A pool follows a plugin created in the naming transaction (the deployment assumption of
-/// [`crate::plugin::changes`]); a pool that names any other plugin is paused until it names one
-/// created in the naming transaction, or none.
+/// [`crate::plugin::changes`]); a pool that names any other plugin carries none of its
+/// attributes, so it has no `plugin_impl` and simulation does not quote it natively.
 fn naming_change(
     trace: &eth::TransactionTrace,
     pool: &[u8],
@@ -560,7 +558,6 @@ fn naming_change(
 
     let was_followed =
         old_plugin.is_some() && followed_plugin_at(plugin_beacons, before, pool) == old_plugin;
-    let was_paused = old_plugin.is_some() && !was_followed;
     let mut carried: HashSet<&str> = HashSet::new();
     if was_followed {
         carried.extend(modules.iter().flat_map(|module| {
@@ -584,7 +581,6 @@ fn naming_change(
         .as_ref()
         .filter(|_| followed)
         .and_then(|plugin| named_plugin_attributes(trace, plugin, modules));
-    let paused = new_plugin.is_some() && !followed;
 
     // What the new plugin sets is an update of an attribute the pool had when the transaction
     // began, and a creation otherwise, whatever the transaction did to it before this event.
@@ -616,12 +612,7 @@ fn naming_change(
             }),
     );
 
-    let pause = match (was_paused, paused) {
-        (false, true) => Some(true),
-        (true, false) => Some(false),
-        (true, true) | (false, false) => None,
-    };
-    Some(NamingChange { attributes, pause, followed })
+    Some(NamingChange { attributes, followed })
 }
 
 fn apply_naming_change(
@@ -634,9 +625,6 @@ fn apply_naming_change(
             component_id: component_id.to_string(),
             attributes: change.attributes,
         });
-    }
-    if let Some(paused) = change.pause {
-        builder.change_component_pause_state(component_id, paused);
     }
 }
 
@@ -1207,19 +1195,18 @@ mod tests {
     }
 
     #[test]
-    fn pool_named_a_plugin_created_earlier_is_paused() {
+    fn pool_named_a_plugin_created_earlier_carries_nothing() {
         let mut indexed = Indexed::default();
 
         indexed.block(vec![names(PLUGIN_X)]);
-        assert_eq!(indexed.row_names(), ["paused"]);
+        assert!(indexed.rows.is_empty(), "{:?}", indexed.row_names());
 
-        // Another plugin created earlier leaves it paused, with nothing emitted.
         indexed.block(vec![names(PLUGIN_Y)]);
-        assert_eq!(indexed.row_names(), ["paused"]);
+        assert!(indexed.rows.is_empty(), "{:?}", indexed.row_names());
     }
 
     #[test]
-    fn paused_pool_resumes_when_it_names_a_plugin_created_in_the_transaction() {
+    fn unfollowed_pool_follows_a_plugin_created_in_the_naming_transaction() {
         let mut indexed = Indexed::default();
 
         indexed
@@ -1230,7 +1217,7 @@ mod tests {
     }
 
     #[test]
-    fn paused_pool_that_names_no_plugin_is_unpaused() {
+    fn unfollowed_pool_that_names_no_plugin_carries_nothing() {
         let mut indexed = Indexed::default();
 
         indexed
@@ -1241,20 +1228,20 @@ mod tests {
     }
 
     #[test]
-    fn switch_away_and_back_in_one_block_pauses_the_pool() {
+    fn switch_away_and_back_in_one_block_stops_following() {
         // The pool stops following X when it names Y, and X is not created when it is named
         // again, so what it wrote in between is not known.
         let mut in_two_transactions = Indexed::default();
         in_two_transactions
             .block(vec![creates_and_names(PLUGIN_X, true, BASE_FEE_500)])
             .block(vec![names(PLUGIN_Y), names(PLUGIN_X)]);
-        assert_eq!(in_two_transactions.row_names(), ["paused"]);
+        assert!(in_two_transactions.rows.is_empty(), "{:?}", in_two_transactions.row_names());
 
         let mut in_one_transaction = Indexed::default();
         in_one_transaction
             .block(vec![creates_and_names(PLUGIN_X, true, BASE_FEE_500)])
             .block(vec![names(PLUGIN_Y).then(names(PLUGIN_X))]);
-        assert_eq!(in_one_transaction.row_names(), ["paused"]);
+        assert!(in_one_transaction.rows.is_empty(), "{:?}", in_one_transaction.row_names());
     }
 
     #[test]
@@ -1302,14 +1289,14 @@ mod tests {
     fn plugin_that_is_not_followed_writes_nothing_to_the_pool() {
         let mut indexed = Indexed::default();
 
-        // Named but created earlier, so the pool is paused and carries none of its fields.
+        // Named but created earlier, so the pool carries none of its fields.
         indexed
             .block(vec![names(PLUGIN_X)])
             .block(vec![
                 reconfigures(PLUGIN_X, BASE_FEE_800),
                 rebinds(PLUGIN_X, Some(NEW_IMPLEMENTATION)),
             ]);
-        assert_eq!(indexed.row_names(), ["paused"]);
+        assert!(indexed.rows.is_empty(), "{:?}", indexed.row_names());
 
         // A plugin the pool no longer names.
         indexed

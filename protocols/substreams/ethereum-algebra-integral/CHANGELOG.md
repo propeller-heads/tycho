@@ -7,9 +7,9 @@
   balances from the pool's reserves slot, ticks, liquidity, fee and plugin configuration.
 - Plugin wiring: `plugin_impl` and the module attributes of each pool's plugin, followed through
   plugin switches, beacon changes and beacon upgrades; a pool whose plugin was created before it
-  was named is paused.
-- A plugin switch deletes only the attributes the pool carries and unpauses only a paused pool;
-  `store_plugin_beacons` records both.
+  was named carries none of the plugin's attributes.
+- A plugin switch deletes only the attributes the pool carries; `store_plugin_beacons` records
+  them.
 - Modules `fee_override`, `anti_sniper` and `mevx` (Nami) and `farming` (Algebra).
 - Manifests for Nami V4 on Ethereum, Base and Robinhood, with the `factory`,
   `protocol_type_name`, `modules` and `dci` params.

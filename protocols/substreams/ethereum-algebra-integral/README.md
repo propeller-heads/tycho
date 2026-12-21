@@ -73,7 +73,6 @@ The package emits, on the pool's component:
 | `fee` | the pool's stored fee, used when the plugin does not override it | `Fee` events; zero at creation |
 | `plugin` | 20-byte address of the pool's plugin, zero while it names none | `Plugin` events; zero at creation |
 | `plugin_config` | the pool's plugin flags, one byte | `PluginConfig` events; zero at creation |
-| `paused` | `1` while the pool names a plugin whose configuration is not known. On a DCI chain, `2` once the trace of the pool's `beforeSwap` entrypoint fails: the indexer writes it and the DCI never clears it, not even after a later trace that succeeds. When a pool the package paused (`1`) names a plugin it follows, the package deletes `paused`, also when the DCI has since written `2`; a `2` on a pool the package did not pause stays | `1`: see [Wiring the pool modules](#wiring-the-pool-modules). `2`: the indexer's DCI, not this package |
 | `plugin_impl` | 20-byte address of the implementation the plugin runs | the plugin's read of `beacon.implementation()` in its creation transaction, then the beacon's `Upgraded` events |
 | `<module>/<field>` | the field's bytes: big-endian, exactly as wide as the field | the plugin's storage writes, decoded through the module slot table |
 
@@ -177,15 +176,13 @@ The pool modules resolve `modules` once and then, per transaction:
 
 1. **A pool names a plugin** (its `Plugin` event): call `named_plugin_attributes`. `Some` holds
    the pool's `plugin_impl` and module attributes. `None` means the transaction did not create
-   the plugin, so its configuration is not known: pause the pool. Simulation does not read
-   `paused`. The paused pool has no `plugin_impl`, so on Ethereum it is quoted through the VM
-   handler, which runs the plugin's own `beforeSwap` on the storage the DCI traced; on the other
-   chains it is not quoted.
+   the plugin, so its configuration is not known and the pool carries none of it. Without a
+   `plugin_impl` the pool is quoted on Ethereum through the VM handler, which runs the plugin's
+   own `beforeSwap` on the storage the DCI traced; on the other chains it is not quoted.
 2. **A pool switches plugin**: delete the module attributes and `plugin_impl` the pool carries
    for the old plugin, and only those, before applying step 1 to the new one. Storage rejects
    the deletion of an attribute it has no row for, so the modules have to know what a pool
-   carries. A pool paused under step 1 is unpaused when it names a plugin created in the naming
-   transaction, or no plugin. Naming the plugin a pool already names changes nothing.
+   carries. Naming the plugin a pool already names changes nothing.
 3. **A tracked plugin writes storage**: call `updated_plugin_attributes` for the pool that runs it.
 4. **A beacon logs `Upgraded`** (`beacon_upgrades`): update `plugin_impl` on every pool whose
    plugin is bound to that beacon. Keep the beacon's pools in bounded store values.
@@ -202,9 +199,9 @@ after its plugin moves to another beacon, so an upgrade is applied only to pools
 still bound to the upgraded beacon.
 
 `store_plugin_beacons` also records what each pool carries: the plugin whose attributes it has
-(`followed:<pool>`, empty while the pool is paused or names no plugin) and whether that plugin's
-implementation is known (`impl:<plugin>`). Every deletion, update and unpause is decided from
-these two keys, read just before the event. Changes a plugin makes in a transaction that ends
+(`followed:<pool>`, empty while the pool names no plugin or one created earlier) and whether
+that plugin's implementation is known (`impl:<plugin>`). Every deletion and update is decided
+from these two keys, read just before the event. Changes a plugin makes in a transaction that ends
 with its pool on another plugin are not emitted.
 
 A plugin re-bound to a beacon in a transaction that does not show it reading the beacon's
@@ -296,7 +293,7 @@ Tests an adopter ships:
 - **Plugin created with its pool.** A plugin is created in the transaction that names it to its
   pool, as the plugin factory does when it creates both. Its configuration is then what it wrote
   in that transaction and zero elsewhere. For a plugin created earlier `named_plugin_attributes`
-  returns `None`, and the pool modules pause the pool.
+  returns `None`, and the pool carries none of the plugin's attributes.
 - **Beacon proxies.** Only a plugin constructed as a beacon proxy gets a `plugin_impl`. A pool
   without one is simulated through the VM where that is enabled and is not quoted elsewhere.
 
@@ -307,7 +304,7 @@ Tests an adopter ships:
 | Plugin implementation behind a beacon | the beacon's `Upgraded` logs update `plugin_impl` on every pool whose plugin is bound to it | simulation rejects an implementation it has no registry entry for, so the pools stop being quoted until one is added |
 | Module storage layout | fixed in `src/plugin/modules/` | a new implementation that moves a module's slots or repacks a word needs a new table entry, a new spkg and a resync; until then the old attributes go stale |
 | The beacon a plugin is bound to | the plugin's later `BeaconUpgraded` logs, read with `plugin_implementation` | as for a beacon upgrade |
-| A pool's plugin address | the pool's `Plugin` event | a plugin created before the transaction that names it pauses the pool |
+| A pool's plugin address | the pool's `Plugin` event | a plugin created before the transaction that names it leaves the pool without its attributes, so it is quoted only through the VM |
 | Contracts a plugin calls in `beforeSwap` (DCI chains, VM handler) | the trace of the `beforeSwap` entrypoint, registered when the pool enables the hook | the indexer does not retrace an entrypoint whose trace succeeded, so a plugin that starts calling another contract later (a fee source enabled after the first trace) fails its VM quotes with a missing account until the entrypoint is traced again. The first trace did not read the slot naming the new contract, so a write to it is no retrigger, and the same trace parameters are not traced twice. The entrypoint is traced again only when a slot the trace read and that holds an address changes (the plugin's beacon on a rebind, the beacon's implementation on an upgrade), or when the pool names a new plugin. Native handlers do not need the contract |
 | Nami's fee source contracts | not indexed: simulation ports them and looks them up by the address in `fee_override/source` | a new source contract needs a simulation entry before a pool is pointed at it |
 

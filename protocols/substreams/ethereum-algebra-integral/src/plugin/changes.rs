@@ -8,7 +8,7 @@
 //! Deployment assumption: a plugin is created in the transaction that names it to its pool, as
 //! the plugin factory does when it creates both. Only then is its whole configuration known:
 //! what it wrote in that transaction, and zero everywhere else. For a plugin created earlier
-//! [`named_plugin_attributes`] returns `None` and the caller pauses the pool.
+//! [`named_plugin_attributes`] returns `None` and the pool carries none of its attributes.
 
 use substreams_ethereum::pb::eth::v2::{CallType, StorageChange, TransactionTrace};
 use tycho_substreams::prelude::{Attribute, ChangeType};

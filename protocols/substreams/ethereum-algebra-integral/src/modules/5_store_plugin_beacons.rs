@@ -38,7 +38,7 @@ pub(crate) fn tracked_beacon_key(beacon: &[u8]) -> String {
 
 /// Store key of the plugin (hex) whose attributes a pool carries: the plugin the pool names,
 /// when the transaction that named it also created it. Empty when the pool names no plugin, or
-/// one created earlier, whose configuration is not known and whose pool is paused.
+/// one created earlier, whose configuration is not known.
 pub(crate) fn followed_plugin_key(pool: &[u8]) -> String {
     format!("followed:{}", hex::encode(pool))
 }
