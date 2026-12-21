@@ -56,6 +56,8 @@ mod tests {
             block_delay: 2,
             paused: false,
             head_block: 100,
+            twap_guard_enabled: false,
+            twap_threshold_ppm: 0,
         }
     }
 
@@ -105,10 +107,11 @@ mod tests {
 
     #[test]
     fn decodes_component_snapshot_into_lunarbase_state() {
-        let expected = state();
+        let mut expected = state();
+        expected.twap_guard_enabled = true;
+        expected.twap_threshold_ppm = 51_704;
         let decoded = decode_lunarbase_snapshot(&snapshot(&expected)).unwrap();
 
-        let mut expected = expected;
         expected.head_block = 0;
         assert_eq!(decoded, expected);
     }
@@ -165,6 +168,26 @@ mod tests {
         assert!(
             matches!(error, crate::protocol::errors::InvalidSnapshotError::MissingAttribute(name) if name == "max_punishment_x24")
         );
+    }
+
+    #[test]
+    fn snapshot_and_serialized_state_require_guard_fields() {
+        for name in ["twap_guard_enabled", "twap_threshold_ppm"] {
+            let mut snapshot = snapshot(&state());
+            snapshot.state.attributes.remove(name);
+            let error = decode_lunarbase_snapshot(&snapshot).unwrap_err();
+            assert!(
+                matches!(&error, crate::protocol::errors::InvalidSnapshotError::MissingAttribute(missing) if missing == name),
+                "{error:?}"
+            );
+            // Recordings from before the guard must not load as unguarded states.
+            let mut recorded = serde_json::to_value(state()).unwrap();
+            recorded
+                .as_object_mut()
+                .unwrap()
+                .remove(name);
+            assert!(serde_json::from_value::<LunarBaseState>(recorded).is_err(), "{name}");
+        }
     }
 
     #[test]

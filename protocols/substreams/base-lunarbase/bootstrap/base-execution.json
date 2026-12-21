@@ -5,6 +5,7 @@
   "token_x": "0x0000000000000000000000000000000000000000",
   "token_y": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
   "provenance": {
+    "twap_guard": "twap_guard_enabled and twap_threshold_ppm come from guard slot 0x3bf4445d3b122585696962966a4b4a362ad9b24f7e61362e4aff8c184eac0302 (reference token bits 0-159, window bits 160-223, ppm bits 224-255), read with eth_getStorageAt at the snapshot block. The whole slot was zero, so the guard was off.",
     "rpc_endpoint": "https://mainnet.base.org",
     "header_and_log_rpc_endpoint": "https://base-rpc.publicnode.com",
     "captured_at": "2026-10-15T11:05:36.036571+00:00",
@@ -30,7 +31,9 @@
       "reserve_y": "0x000000000000000000000004186fa148",
       "max_punishment_x24": "0x00003a98",
       "block_delay": "0x0000000000000003",
-      "paused": "0x00"
+      "paused": "0x00",
+      "twap_guard_enabled": "0x00",
+      "twap_threshold_ppm": "0x00000000"
     }
   },
   "execution_state": {
@@ -45,7 +48,9 @@
       "reserve_y": "0x000000000000000000000004186fa148",
       "max_punishment_x24": "0x00003a98",
       "block_delay": "0x0000000000000003",
-      "paused": "0x00"
+      "paused": "0x00",
+      "twap_guard_enabled": "0x00",
+      "twap_threshold_ppm": "0x00000000"
     }
   },
   "parent_calls": [

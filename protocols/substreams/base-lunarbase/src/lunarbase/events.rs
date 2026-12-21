@@ -15,6 +15,7 @@ pub enum LunarBaseEvent {
     BlockDelaySet { block_delay: u64 },
     MaxPunishmentX24Set { max_punishment_x24: u32 },
     PunishmentApplied { fee_ask_x24: u32, fee_bid_x24: u32 },
+    TwapGuardSet { enabled: bool, threshold_ppm: u32 },
     Paused,
     Unpaused,
 }
@@ -91,6 +92,39 @@ pub fn decode_lunarbase_state_log(
         }));
     }
 
+    if log.topics.first().map(Vec::as_slice) == Some(topics::TWAP_GUARD_SET.as_slice()) {
+        // The signature is unpublished. Six data words: Uniswap pool, helper, reference token,
+        // window, an unused word and the threshold in ppm. The pool packs the reference token,
+        // a 64-bit window and a 32-bit threshold into one slot.
+        let Ok::<[u8; 192], _>(data) = log.data.as_slice().try_into() else {
+            return Err(LogDecodeError::Decode {
+                event: "TwapGuardSet",
+                message: format!("expected 192 data bytes, got {}", log.data.len()),
+            });
+        };
+        if log.topics.len() != 1 {
+            return Err(LogDecodeError::Decode {
+                event: "TwapGuardSet",
+                message: format!("expected 1 topic, got {}", log.topics.len()),
+            });
+        }
+        let reference_token = word_value(&data, 2, 20, "TwapGuardSet.referenceToken")?;
+        let window = word_value(&data, 3, 8, "TwapGuardSet.window")?;
+        let threshold = word_value(&data, 5, 4, "TwapGuardSet.thresholdPpm")?;
+        // eth_call overrides at Base 63929152: a zero window or reference token leaves quotes
+        // native, while a zero threshold with both set applies the TWAP adjustment to every input.
+        let is_set = |value: &[u8]| value.iter().any(|byte| *byte != 0);
+        return Ok(Some(LunarBaseEvent::TwapGuardSet {
+            enabled: is_set(reference_token) && is_set(window),
+            threshold_ppm: u32::from_be_bytes([
+                threshold[0],
+                threshold[1],
+                threshold[2],
+                threshold[3],
+            ]),
+        }));
+    }
+
     if matches_event::<pool_events::Paused>(log, &topics::PAUSED)? {
         pool_events::Paused::decode(log)
             .map_err(|message| LogDecodeError::Decode { event: "Paused", message })?;
@@ -134,9 +168,27 @@ pub fn event_attributes(event: &LunarBaseEvent, block_number: u64) -> Vec<tycho:
             attribute(attrs::FEE_ASK_X24, fee_ask_x24.to_be_bytes().to_vec()),
             attribute(attrs::FEE_BID_X24, fee_bid_x24.to_be_bytes().to_vec()),
         ],
+        LunarBaseEvent::TwapGuardSet { enabled, threshold_ppm } => vec![
+            attribute(attrs::TWAP_GUARD_ENABLED, vec![u8::from(*enabled)]),
+            attribute(attrs::TWAP_THRESHOLD_PPM, threshold_ppm.to_be_bytes().to_vec()),
+        ],
         LunarBaseEvent::Paused => vec![attribute(attrs::PAUSED, vec![1u8])],
         LunarBaseEvent::Unpaused => vec![attribute(attrs::PAUSED, vec![0u8])],
     }
+}
+
+/// The low `width` bytes of ABI word `index`, if its higher bytes are zero.
+fn word_value<'a>(
+    data: &'a [u8; 192],
+    index: usize,
+    width: usize,
+    field: &'static str,
+) -> Result<&'a [u8], LogDecodeError> {
+    let (padding, value) = data[index * 32..(index + 1) * 32].split_at(32 - width);
+    if padding.iter().any(|byte| *byte != 0) {
+        return Err(LogDecodeError::IntegerOverflow(field));
+    }
+    Ok(value)
 }
 
 fn matches_event<E: Event>(log: &eth::v2::Log, topic: &[u8; 32]) -> Result<bool, LogDecodeError> {
@@ -411,6 +463,86 @@ mod tests {
         }
     }
 
+    // Base 64132080, transaction
+    // 0x1d9a20e299482ed54583319d0f299ac53113711090e44db977002c634a4eee5a.
+    fn twap_guard_log() -> eth::v2::Log {
+        eth::v2::Log {
+            topics: vec![hex::decode(
+                "2ff7b8391ba0de7c9e81d2786b8cfc183395833646bbf83b02077e6d8979966d",
+            )
+            .unwrap()],
+            data: hex::decode(concat!(
+                "000000000000000000000000d0b53d9277642d899df5c87a3966a349a798f224",
+                "0000000000000000000000006e1eea88a43a84fe60b2035d985548b0947ee2d0",
+                "0000000000000000000000004200000000000000000000000000000000000006",
+                "0000000000000000000000000000000000000000000000000000000000000003",
+                "0000000000000000000000000000000000000000000000000000000000000000",
+                "000000000000000000000000000000000000000000000000000000000000c9f8",
+            ))
+            .unwrap(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn twap_guard_sets_threshold_ppm() {
+        let event = decode_lunarbase_state_log(&twap_guard_log())
+            .unwrap()
+            .unwrap();
+        assert_eq!(event, LunarBaseEvent::TwapGuardSet { enabled: true, threshold_ppm: 51_704 });
+        let attributes = event_attributes(&event, 42);
+        assert_eq!(attributes.len(), 2);
+        assert_eq!(attributes[0].name, attrs::TWAP_GUARD_ENABLED);
+        assert_eq!(attributes[0].value, vec![1]);
+        assert_eq!(attributes[1].name, attrs::TWAP_THRESHOLD_PPM);
+        assert_eq!(attributes[1].value, 51_704u32.to_be_bytes());
+    }
+
+    #[test]
+    fn twap_guard_needs_window_and_reference_token() {
+        let mut zero_threshold = twap_guard_log();
+        zero_threshold.data[188..].fill(0);
+        assert_eq!(
+            decode_lunarbase_state_log(&zero_threshold),
+            Ok(Some(LunarBaseEvent::TwapGuardSet { enabled: true, threshold_ppm: 0 }))
+        );
+        for word in [2, 3] {
+            let mut cleared = twap_guard_log();
+            cleared.data[word * 32..(word + 1) * 32].fill(0);
+            assert_eq!(
+                decode_lunarbase_state_log(&cleared),
+                Ok(Some(LunarBaseEvent::TwapGuardSet { enabled: false, threshold_ppm: 51_704 })),
+                "word {word}"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_twap_guard_fails() {
+        let mut truncated = twap_guard_log();
+        truncated.data.pop();
+        let mut indexed = twap_guard_log();
+        indexed.topics.push(vec![0; 32]);
+        for log in [truncated, indexed] {
+            assert!(matches!(
+                decode_lunarbase_state_log(&log),
+                Err(LogDecodeError::Decode { event: "TwapGuardSet", .. })
+            ));
+        }
+        for (byte, field) in [
+            (187, "TwapGuardSet.thresholdPpm"),
+            (119, "TwapGuardSet.window"),
+            (75, "TwapGuardSet.referenceToken"),
+        ] {
+            let mut wide = twap_guard_log();
+            wide.data[byte] = 1;
+            assert_eq!(
+                decode_lunarbase_state_log(&wide),
+                Err(LogDecodeError::IntegerOverflow(field))
+            );
+        }
+    }
+
     #[test]
     fn transaction_event_order_preserves_operator_resets_and_later_punishment() {
         let mut builder = tycho::TransactionChangesBuilder::new(&tycho::Transaction::default());
@@ -477,6 +609,14 @@ mod topics {
         0x54, 0xd2, 0x92, 0x1c, 0x59, 0xb3, 0x6f, 0xc4, 0xf1, 0x6e, 0xba, 0x1d, 0x38, 0x01, 0x5e,
         0x1b, 0x5e, 0xf8, 0x07, 0x1f, 0x7e, 0xaf, 0xf2, 0xb7, 0xa4, 0x0f, 0x27, 0x63, 0x2e, 0xa3,
         0x88, 0x33,
+    ];
+    // Unpublished guard configuration event, emitted with every observed write of guard slot
+    // 0x3bf4445d3b122585696962966a4b4a362ad9b24f7e61362e4aff8c184eac0302 (Base 61189172 and
+    // 64132080, BSC 134946027 and 136557773).
+    pub const TWAP_GUARD_SET: [u8; 32] = [
+        0x2f, 0xf7, 0xb8, 0x39, 0x1b, 0xa0, 0xde, 0x7c, 0x9e, 0x81, 0xd2, 0x78, 0x6b, 0x8c, 0xfc,
+        0x18, 0x33, 0x95, 0x83, 0x36, 0x46, 0xbb, 0xf8, 0x3b, 0x02, 0x07, 0x7e, 0x6d, 0x89, 0x79,
+        0x96, 0x6d,
     ];
     // Paused(address)
     pub const PAUSED: [u8; 32] = [

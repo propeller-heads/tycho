@@ -67,6 +67,32 @@ than the simulator quotes. Tycho's simulator has no transaction-origin input; th
 integration does not index the origin blacklist or model its fees. Partner quotes
 assume a non-blacklisted origin.
 
+Package 0.3.0 adds `twap_guard_enabled` (one byte) and `twap_threshold_ppm` (four
+big-endian bytes). With the guard enabled, the Pool prices any input above a threshold
+with a helper that reads a Uniswap V3 TWAP and pool liquidity
+([#2030](https://github.com/propeller-heads/tycho/issues/2030)). The helper is not
+modelled, so the simulator refuses those inputs and caps `get_limits` there. An input
+crosses the threshold when its value in `token_y` exceeds
+`floor(wealth * twap_threshold_ppm / 1e6)`. `wealth` is `reserve_y` plus `reserve_x`,
+both valued at the anchor with two Q96 floors.
+
+The Pool emits an event with the unpublished topic `0x2ff7b839…966d` when it writes
+the guard configuration. Its data words are the Uniswap pool, the helper, the reference
+token, the window, an unused word and the threshold. Every observed write of the guard
+slot `0x3bf4445d…0302` came with this event: Base 61189172 and 64132080, BSC 134946027
+and 136557773. Read-only `eth_call` overrides at Base 63929152 show that quotes stay
+native when the window or the reference token is zero, and that a zero threshold with both
+set applies the helper's adjustment to every input. The package derives `twap_guard_enabled` from those two
+fields. Before the guard upgrades (Base 61189172, BSC 134946027) the slot is zero, and both
+chains' bootstrap snapshots predate them. After any upgrade, check the event topic and the
+slot again.
+
+The threshold formula matches historical quote boundaries on Base at 63929152
+(both directions) and 64500032. Read-only traces at Base 73316800 and BSC 140636133
+show the helper first runs one unit above the formula's cap, in both directions. The cap
+gives up size the pool may fill natively: at 5.1704% on Base it was 1,700 USDC at
+block 64500032; BSC's threshold at block 140633401 is 1.8693%.
+
 Fee-accounting buckets remain unindexed. Reserve transitions assume standard
 tokens and sufficient capacity for all fees to be credited to their buckets.
 
@@ -99,7 +125,7 @@ parameter; changing only `initialBlock` loses component discovery.
 
 For an existing pool, `bootstrap_states` supplies the complete state at the end of
 the parent block. Its value is a JSON object keyed by lowercase pool address; each
-entry contains `block_number`, `block_hash` and all nine fixed-width
+entry contains `block_number`, `block_hash` and all eleven fixed-width
 `attributes`. The exact JSON is embedded in both module parameter strings. The WASM
 does not read a fixture file or make a runtime snapshot request.
 
@@ -162,7 +188,8 @@ at Base block **52636217**. Native regressions replay the captured events to the
 stop-state getters and compare simulator outputs/fees with the six RPC quotes.
 These checks do not establish a full Substreams/indexer/router execution pass.
 
-The production manifest and original `bootstrap/base.json` remain unchanged.
+The production manifest and `bootstrap/base.json` keep their original snapshot block;
+package 0.3.0 only adds the two guard attributes, which were off at every snapshot.
 The separate manifest is needed because bootstrap parameters belong to the
 manifest, while the shared harness only configures the replay range.
 
@@ -196,14 +223,16 @@ Before publishing or enabling either updated feed:
 2. Compare quotes and simulated swaps in both directions with on-chain execution,
    using the partner router. Include fee changes after a swap, punishment
    cap boundaries, reserve limits and the exact freshness boundary.
-3. Publish the matching Substreams schema and simulator together, rebuilding
-   snapshots by replay, using a complete verified parent snapshot when starting after
-   deployment. Version 0.1 snapshots lack the required punishment field and encode
-   the anchor at the old width.
+3. Publish the matching Substreams feed first, rebuilding snapshots by replay and
+   using a complete verified parent snapshot when starting after deployment, then
+   release the simulator. The previous simulator ignores the new attributes, but the
+   new simulator rejects snapshots without them. Version 0.2 snapshots lack
+   `twap_guard_enabled` and `twap_threshold_ppm`; version 0.1 snapshots also lack the
+   punishment field and encode the anchor at the old width.
 4. Release each manifest separately using package `base-lunarbase` and config file
    `base-lunarbase` or `bsc-lunarbase`, following the package release instructions.
 
-For the release workflow, select the `base-lunarbase-0.2.0` tag and dispatch
+For the release workflow, select the `base-lunarbase-0.3.0` tag and dispatch
 the `Release Substreams` workflow once with `package=base-lunarbase,
 config_file=base-lunarbase`, and once with `package=base-lunarbase,
 config_file=bsc-lunarbase`. The release script's default manifest search uses the
@@ -221,8 +250,8 @@ manifest to a local file:
 
 ```bash
 cargo build --locked --package base-lunarbase --target wasm32-unknown-unknown --release
-substreams pack base-lunarbase/base-lunarbase.yaml -o /tmp/base-lunarbase-v0.2.0.spkg
-substreams pack base-lunarbase/bsc-lunarbase.yaml -o /tmp/bsc-lunarbase-v0.2.0.spkg
+substreams pack base-lunarbase/base-lunarbase.yaml -o /tmp/base-lunarbase-v0.3.0.spkg
+substreams pack base-lunarbase/bsc-lunarbase.yaml -o /tmp/bsc-lunarbase-v0.3.0.spkg
 ```
 
 The BSC manifest enables indexing configuration only. The repository has no

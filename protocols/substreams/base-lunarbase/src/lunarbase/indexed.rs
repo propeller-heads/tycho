@@ -18,6 +18,9 @@ pub fn initial_entity_change(component_id: &str) -> tycho::EntityChanges {
             creation_attribute(attrs::MAX_PUNISHMENT_X24, 0u32.to_be_bytes().to_vec()),
             creation_attribute(attrs::BLOCK_DELAY, 2u64.to_be_bytes().to_vec()),
             creation_attribute(attrs::PAUSED, vec![1u8]),
+            // Off until the pool emits its guard configuration.
+            creation_attribute(attrs::TWAP_GUARD_ENABLED, vec![0u8]),
+            creation_attribute(attrs::TWAP_THRESHOLD_PPM, 0u32.to_be_bytes().to_vec()),
         ],
     }
 }
