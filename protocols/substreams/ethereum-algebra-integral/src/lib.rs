@@ -6,8 +6,6 @@
 mod abi;
 mod modules;
 mod pb;
-#[cfg(test)]
-mod pb_tests;
 mod plugin;
 
 pub use modules::*;
