@@ -109,8 +109,8 @@ pub struct FluidV1 {
     sync_time: u64,
     pool_reserve0: U256,
     pool_reserve1: U256,
-    /// Tycho's pause flag, set by Fluid's swap-and-arbitrage pause or by the indexer. A paused
-    /// pool reverts every swap, so it quotes nothing.
+    /// Tycho's pause flag, set by Fluid's swap-and-arbitrage pause. A paused pool reverts every
+    /// swap, so it quotes nothing.
     #[serde(default)]
     paused: bool,
     /// What Fluid Liquidity's checks and the dex's oracle check read, decoded from dex and
