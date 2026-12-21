@@ -77,11 +77,12 @@ pub enum PammVenue {
     /// print may be served on from `EFFICIENT_PROP_PRICE_SOURCES` (comma-separated ids, none when
     /// unset), the makers' desk contracts whose listings are served from
     /// `EFFICIENT_PROP_APPROVED_DESKS` (comma-separated, none when unset: nothing is served) and
-    /// `EFFICIENT_PROP_APPROVED_DESKS_URL` (a list that rules while fresh), on Ethereum and BSC
-    /// the URLs of the next block's state map from `EFFICIENT_PROP_STATE_URLS` (comma-separated,
-    /// required there), and the listings served with gas named for them from
-    /// `EFFICIENT_PROP_CREDIT_LISTINGS` (none when unset; on Base, BSC, Arbitrum and Robinhood
-    /// every listing served needs one).
+    /// `EFFICIENT_PROP_APPROVED_DESKS_URL` (a list that rules while fresh), an optional door
+    /// creation code hash pin from `EFFICIENT_PROP_DOOR_CODEHASH`, on Ethereum and BSC the URLs of
+    /// the next block's state map from `EFFICIENT_PROP_STATE_URLS` (comma-separated, required
+    /// there), and the listings served with gas named for them from
+    /// `EFFICIENT_PROP_CREDIT_LISTINGS` (none when unset; on all five chains every listing served
+    /// in this harness needs one while `CLASS_GAS_TABLE` is empty).
     EfficientProp,
     /// Base, BSC and Robinhood. Reads its books from the chain over `--rpc-url`, so it needs no
     /// credentials.
@@ -698,10 +699,11 @@ fn add_pamm_feeds(
 /// The Efficient PropAMM quote layout, front, listing-door factory, desk contract code hash and
 /// front implementations, from `EFFICIENT_PROP_QUOTE_LAYOUT` and `EFFICIENT_PROP_CELL_CODEHASH`
 /// (none when unset: the feed requires the layout on Ethereum and BSC, where the quote contract
-/// is read, and refuses it on Base, and requires the code hash on every chain),
-/// `EFFICIENT_PROP_FRONT`, `EFFICIENT_PROP_FACTORY` and `EFFICIENT_PROP_IMPLEMENTATIONS`
-/// (comma-separated). `secret` looks up an environment variable.
-/// The doors' code hash is not configured: the feed reads it from the factory.
+/// is read, and refuses it on Base, Arbitrum and Robinhood, and requires the matching chain-class
+/// desk code hash on every chain), `EFFICIENT_PROP_FRONT`, `EFFICIENT_PROP_FACTORY` and
+/// `EFFICIENT_PROP_IMPLEMENTATIONS` (comma-separated). `secret` looks up an environment variable.
+/// An optional door creation code hash may be pinned separately via
+/// `EFFICIENT_PROP_DOOR_CODEHASH`; otherwise the feed reads it from the factory.
 fn efficient_prop_deployment(
     secret: impl Fn(&str) -> Option<String>,
 ) -> Result<EfficientPropDeployment, Unavailable> {
@@ -785,7 +787,8 @@ fn efficient_prop_approved_desks(
 /// dearest fill before refunds, which its book's gas limit addition is sized from and which is at
 /// least the dearest of the four and 19,900): none when it is unset, so
 /// no listing with a credit mode, of a stock token's pair, or of a pair and place the feed holds
-/// no measured figure for is served. The feed refuses one on Base.
+/// no measured figure for is served (all five chains require named gas in this harness while
+/// `CLASS_GAS_TABLE` is empty).
 fn efficient_prop_credit_listings(
     secret: impl Fn(&str) -> Option<String>,
 ) -> Result<Vec<(u32, CreditGas)>, Unavailable> {
@@ -815,9 +818,9 @@ fn efficient_prop_credit_listings(
         .collect()
 }
 
-/// The URLs the listing doors read the next block's state map from on Ethereum, from
+/// The URLs the listing doors read the next block's state map from on Ethereum and BSC, from
 /// `EFFICIENT_PROP_STATE_URLS` (comma-separated): none when it is unset, which the feed refuses
-/// on Ethereum, and a URL set on Base fails the feed's build.
+/// on Ethereum and BSC, and a URL set on Base, Arbitrum or Robinhood fails the feed's build.
 fn efficient_prop_state_urls(secret: impl Fn(&str) -> Option<String>) -> Option<Vec<String>> {
     secret("EFFICIENT_PROP_STATE_URLS").map(|list| {
         list.split(',')
@@ -1236,8 +1239,8 @@ mod tests {
     }
 
     /// The desk contract code hash, `EFFICIENT_PROP_CELL_CODEHASH`, is required on every chain,
-    /// where it places each maker's desk contract, and must be 32 bytes. No door code hash is read
-    /// from the environment: the feed reads it from the factory.
+    /// where it places each maker's desk contract, and must be 32 bytes. An optional door code
+    /// hash may be pinned separately via `EFFICIENT_PROP_DOOR_CODEHASH`.
     #[rstest::rstest]
     #[case::ethereum_with_it(Chain::Ethereum, Some(BUILDER_DESK_CODEHASH.to_string()), None)]
     #[case::ethereum_without(Chain::Ethereum, None, Some("desk contract code hash"))]

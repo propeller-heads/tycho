@@ -212,24 +212,21 @@ pub(super) fn deployment() -> EfficientPropDeployment {
         quote_layout: None,
         front: bytes(FRONT),
         factory: bytes(FACTORY),
-        cell_codehash: Some(Bytes::from(CELL_CODEHASH.to_vec())),
+        cell_codehash: Some(Bytes::from(STORAGE_DESK_CODEHASH.to_vec())),
         implementations: vec![bytes(IMPLEMENTATION)],
     }
 }
 
 /// The fake front's deployment on a storage-lane chain using packed desks (`STORAGE_DESK_CODEHASH`).
 pub(super) fn storage_deployment() -> EfficientPropDeployment {
-    EfficientPropDeployment {
-        quote_layout: None,
-        cell_codehash: Some(Bytes::from(STORAGE_DESK_CODEHASH.to_vec())),
-        ..deployment()
-    }
+    deployment()
 }
 
 /// The fake front's deployment on Ethereum, which places makers' quotes in desk contracts.
 pub(super) fn ethereum_deployment() -> EfficientPropDeployment {
     EfficientPropDeployment {
         quote_layout: Some(super::QUOTE_LAYOUT_BUILDER.to_string()),
+        cell_codehash: Some(Bytes::from(CELL_CODEHASH.to_vec())),
         ..deployment()
     }
 }
@@ -1148,6 +1145,9 @@ impl FakeClock {
 
     /// The front's clock at block `number` of time `time`, ms, BaseTime storing `base_time_sub`.
     fn ms_with(&self, number: u64, time: u64, base_time_sub: Option<u64>) -> u64 {
+        if self.mode == 0 {
+            return time * 1000;
+        }
         if self.mode == 2 && number >= self.block0 {
             let ms = self.ms0 + (number - self.block0) * 200;
             if ms / 1000 == time {
@@ -1248,7 +1248,7 @@ impl FakeNode {
             pinned_implementation: IMPLEMENTATION,
             factory_deployed: true,
             factory_front: FRONT,
-            front_cell_codehash: CELL_CODEHASH,
+            front_cell_codehash: STORAGE_DESK_CODEHASH,
             factory_door_codehash: DOOR_CODEHASH,
             factory_door_of_lies: false,
             door_view_reverts: false,
@@ -1289,6 +1289,7 @@ impl FakeNode {
             block: ETHEREUM_BLOCK,
             timestamp: ETHEREUM_NEXT_TIME - SLOT_SECS,
             chain_id: Chain::Ethereum.id(),
+            front_cell_codehash: CELL_CODEHASH,
             clock: FakeClock::ethereum(),
             lands_in_block: true,
             base_time_deployed: false,
@@ -1523,7 +1524,7 @@ impl FakeNode {
             .iter()
             .map(|listing| listing.desk)
             .chain(self.desk_heads.keys().copied())
-            .find(|desk| desk_cell(*desk) == proxy)
+            .find(|desk| desk_cell_with(*desk, self.front_cell_codehash) == proxy)
         {
             // A desk contract's desk word and its listings' pair words, read at the listings'
             // block: the word a listing landed on chain (see `FakeListing::landed`), and no firm
@@ -1663,8 +1664,12 @@ impl FakeNode {
         } else {
             HashMap::new()
         };
+        assert!(
+            self.lands_in_block || self.base_time_deployed || overridden.is_none(),
+            "BaseTime state override sent on a chain without BaseTime"
+        );
         let state = overridden
-            .filter(|_| !self.lands_in_block)
+            .filter(|_| !self.lands_in_block && self.base_time_deployed)
             .map(base_time_override);
         let block_overridden = request["params"]
             .get(3)
@@ -1823,7 +1828,7 @@ impl FakeNode {
         let (epoch, stopped) = self.head(listing.desk);
         let slot = U256::from(QUOTE_BASE + u64::from(listing.word_index));
         let word = landings
-            .get(&(desk_cell(listing.desk), slot))
+            .get(&(desk_cell_with(listing.desk, self.front_cell_codehash), slot))
             .copied()
             .or_else(|| {
                 listing

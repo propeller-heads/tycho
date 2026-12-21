@@ -11,7 +11,10 @@ use tycho_common::{
     models::token::Token,
     simulation::{
         errors::{SimulationError, TransitionError},
-        protocol_sim::{Balances, GetAmountOutResult, PoolSwap, ProtocolSim, QueryPoolSwapParams},
+        protocol_sim::{
+            Balances, GetAmountOutResult, PoolSwap, ProtocolSim, QueryPoolSwapParams,
+            SwapConstraint,
+        },
     },
     Bytes,
 };
@@ -90,10 +93,16 @@ pub(super) const POOL_CODE_VERSION_CURRENT: u32 = 5;
 pub(super) type ClassGasEntry = (u32, GasChain, PairPlace, DirectionGas);
 
 /// Measured direct-fill class gas keyed on the listing pool's on-chain `poolCodeVersion()`.
-/// Empty until standalone whole-transaction executor measurements exist on the deployed front;
+///
+/// No fill of the front this integration reads has been measured through standalone
+/// whole-transaction `PropAMMExecutor` execution on any chain yet, so this table is empty and
 /// any missing, unknown, or unmeasured `(poolCodeVersion(), GasChain, PairPlace)` fails closed
-/// (`None`), so a listing sent direct is served only where explicit listing gas (`CreditGas`) or
-/// the fallback router applies.
+/// (`None`): sent direct, a listing is served only where its caller names its gas
+/// ([`EfficientPropFeedBuilder::credit_listing`]); on Ethereum, through the fallback router, it
+/// is charged that path's figure (`FALLBACK_SWAP_GAS`).
+///
+/// [`EfficientPropFeedBuilder::credit_listing`]:
+/// crate::pamm::protocols::efficient_prop::EfficientPropFeedBuilder::credit_listing
 pub(super) const CLASS_GAS_TABLE: &[ClassGasEntry] = &[];
 
 /// Looks up measured direct-fill class gas in `table` for `pool_code_version`, `chain`, and
@@ -122,20 +131,12 @@ pub(super) fn class_gas(
     class_gas_in(CLASS_GAS_TABLE, pool_code_version, chain, pair)
 }
 
-/// No fill of the front this integration reads has been measured through standalone whole-transaction
-/// `PropAMMExecutor` execution on any chain yet, so `CLASS_GAS_TABLE` is empty and no listing is
-/// charged a figure of this crate's own: sent direct, a listing is served only where its caller
-/// names its gas ([`EfficientPropFeedBuilder::credit_listing`]); on Ethereum, through the fallback
-/// router, it is charged that path's figure (`FALLBACK_SWAP_GAS`). The figures of the front's gas
-/// gate, measured on its deploy, belong in `CLASS_GAS_TABLE`: what each pair at each place costs
-/// selling and buying its base.
-///
-/// [`EfficientPropFeedBuilder::credit_listing`]:
-/// crate::pamm::protocols::efficient_prop::EfficientPropFeedBuilder::credit_listing
 /// One gas figure each direction: selling base for quote, and buying base with quote.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirectionGas {
+    /// Gas charged for a fill selling the listing's base token for its quote token.
     pub sell_base: NonZeroU64,
+    /// Gas charged for a fill buying the listing's base token with its quote token.
     pub buy_base: NonZeroU64,
 }
 
@@ -160,8 +161,8 @@ impl DirectionGas {
 /// gives all but about 1,900 back (a routed sale of the first pool's wstETH/WETH listing: 17,028
 /// more before refunds, 15,100 more refunded); a routed buy whose input stays in such a pool
 /// spends about 17,100 to 18,500 more than it is charged. The write and the clear are priced by
-/// the storage rules Base and BNB Chain share with Ethereum (EIP-2929 and EIP-3529), so it is
-/// added on every chain.
+/// the storage rules Base, BNB Chain, Arbitrum and Robinhood share with Ethereum (EIP-2929 and
+/// EIP-3529), so it is added on every chain.
 pub(super) const FIRST_BALANCE_WRITE_GAS: u64 = 16_964;
 
 /// What the largest size a side's custody fills may earn back beyond its class's refund: where
@@ -284,7 +285,7 @@ pub(super) struct GasOutlook {
 
 /// `gas` and a quarter on top, rounded up.
 const fn with_headroom(gas: u64) -> u64 {
-    gas + gas.div_ceil(4)
+    gas.saturating_add(gas.div_ceil(4))
 }
 
 /// The gas a credit listing's fills are charged, measured on that listing's own pool: one figure
@@ -324,7 +325,9 @@ const fn with_headroom(gas: u64) -> u64 {
 /// first borrow): a dearer path is under-charged, which the figure's measurement states.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreditGas {
+    /// Gas charged for a fill paid from the pool's custody, each direction.
     pub custody: DirectionGas,
+    /// Gas charged for a fill routed through the pool's credit route, each direction.
     pub route: DirectionGas,
     /// The dearest fill measured on the listing, before refunds: what its call used on the
     /// dearest path and pool state seen, either direction (on the first pool's listing
@@ -615,8 +618,9 @@ impl EfficientPropState {
     }
 
     /// The block the state was priced for and the overrides its doors were asked under, on a
-    /// chain whose builders land makers' updates; `None` on Base, whose doors are read at the
-    /// node's latest block as it stands.
+    /// chain whose builders land makers' updates (Ethereum, BNB Chain); `None` on storage-lane
+    /// chains (Base, Arbitrum, Robinhood), whose doors are read at the node's latest block as it
+    /// stands.
     pub fn priced_block(&self) -> Option<&PricedBlock> {
         self.priced_block.as_deref()
     }
@@ -771,7 +775,7 @@ impl EfficientPropState {
             (FillPath::Custody, SwapDirection::QuoteToBase) => u64::from(self.pool_lacks_quote),
             (FillPath::Route, _) => 0,
         };
-        Some(gas + first_writes * FIRST_BALANCE_WRITE_GAS)
+        Some(gas.saturating_add(first_writes.saturating_mul(FIRST_BALANCE_WRITE_GAS)))
     }
 
     /// What the listing's fills were measured to cost beside each swap's charge
@@ -790,7 +794,7 @@ impl EfficientPropState {
         // A custody fill before its refund, and the dearest fill the listing's gas names where
         // it names one: the larger, since the custody figure counts a first write into a pool
         // holding none of the input and the named one is measured on the pool as it stood.
-        let custody_fill = custody + CUSTODY_FILL_REFUND;
+        let custody_fill = custody.saturating_add(CUSTODY_FILL_REFUND);
         let named = self
             .credit
             .and_then(|credit| credit.dearest_before_refunds())
@@ -799,9 +803,16 @@ impl EfficientPropState {
             let (least, most) = FALLBACK_DOOR_FILL_EXTRA_GAS;
             return GasOutlook {
                 expected: Some(
-                    custody + least - FALLBACK_ROUTER_OVERHEAD_GAS - FALLBACK_V2_QUOTE_GAS,
+                    custody
+                        .saturating_add(least)
+                        .saturating_sub(FALLBACK_ROUTER_OVERHEAD_GAS)
+                        .saturating_sub(FALLBACK_V2_QUOTE_GAS),
                 ),
-                limit: Some(with_headroom(named.unwrap_or(custody_fill) + most)),
+                limit: Some(with_headroom(
+                    named
+                        .unwrap_or(custody_fill)
+                        .saturating_add(most),
+                )),
             };
         }
         if credit_mode {
@@ -868,7 +879,14 @@ impl ProtocolSim for EfficientPropState {
             .ok_or(Refusal::Empty)?;
         let input = sim::to_human(&u256_to_biguint(input), base.decimals);
         let output = sim::to_human(&u256_to_biguint(output), quote.decimals);
-        Ok(output / input)
+        let price = output / input;
+        if !price.is_finite() || price <= 0.0 {
+            return Err(SimulationError::InvalidInput(
+                "spot price is not finite and positive".into(),
+                None,
+            ));
+        }
+        Ok(price)
     }
 
     fn get_amount_out(
@@ -962,7 +980,99 @@ impl ProtocolSim for EfficientPropState {
     }
 
     fn query_pool_swap(&self, params: &QueryPoolSwapParams) -> Result<PoolSwap, SimulationError> {
-        crate::evm::query_pool_swap::query_pool_swap(self, params)
+        let token_in = params.token_in();
+        let token_out = params.token_out();
+        let direction = SwapDirection::require(
+            &self.base_token,
+            &self.quote_token,
+            &token_in.address,
+            &token_out.address,
+        )?;
+        self.ensure_quotable(direction, Instant::now())?;
+        let (limit, min_amount_in, max_amount_in) = match params.swap_constraint() {
+            SwapConstraint::TradeLimitPrice { limit, min_amount_in, max_amount_in, .. } => {
+                (limit, min_amount_in, max_amount_in)
+            }
+            // A fill spends both sides of the book, so there is no post-trade marginal pool price
+            // to target.
+            SwapConstraint::PoolTargetPrice { .. } => {
+                return Err(SimulationError::InvalidInput(
+                    "Efficient PropAMM supports trade-price limits, not pool-price targets".into(),
+                    None,
+                ));
+            }
+        };
+        if limit.denominator == BigUint::ZERO {
+            return Err(SimulationError::InvalidInput(
+                "trade limit price has zero denominator".into(),
+                None,
+            ));
+        }
+        let side = self.side(direction);
+        let (Some((first_in, _)), Some((last_in, _))) = (side.first(), side.last()) else {
+            return Err(Refusal::Empty.into());
+        };
+        let first_in = u256_to_biguint(first_in);
+        let last_in = u256_to_biguint(last_in);
+        let min_bound = match min_amount_in {
+            Some(min) if *min > first_in => min.clone(),
+            Some(_) | None => first_in,
+        };
+        let max_bound = match max_amount_in {
+            Some(max) if *max < last_in => max.clone(),
+            Some(_) | None => last_in,
+        };
+        if min_bound > max_bound {
+            return Err(SimulationError::InvalidInput(
+                "no trade within the listing's bounds clears the limit price".into(),
+                None,
+            ));
+        }
+        let clears = |amount_in: &BigUint, amount_out: &BigUint| {
+            amount_out * &limit.denominator >= amount_in * &limit.numerator
+        };
+        // Walk quotable rung spans in descending order so the first clearing trade is the largest
+        // clearing trade, flat-priced or below-limit ladders return the full limit in O(1), and
+        // credit-route gaps are never probed.
+        for (span_lo, span_hi) in side.quotable_spans().into_iter().rev() {
+            let span_lo = u256_to_biguint(span_lo);
+            let span_hi = u256_to_biguint(span_hi);
+            let lo = if span_lo < min_bound { min_bound.clone() } else { span_lo };
+            let hi = if span_hi > max_bound { max_bound.clone() } else { span_hi };
+            if lo > hi {
+                continue;
+            }
+            let hi_quote = self.get_amount_out(hi.clone(), token_in, token_out)?;
+            if clears(&hi, &hi_quote.amount) {
+                return Ok(PoolSwap::new(hi, hi_quote.amount, hi_quote.new_state, None));
+            }
+            if lo == hi {
+                continue;
+            }
+            let lo_quote = self.get_amount_out(lo.clone(), token_in, token_out)?;
+            if !clears(&lo, &lo_quote.amount) {
+                continue;
+            }
+            let mut lower = lo;
+            let mut best_quote = lo_quote;
+            let mut upper = hi;
+            let one = BigUint::from(1u32);
+            while &upper - &lower > one {
+                let mid = (&lower + &upper) / 2u32;
+                let mid_quote = self.get_amount_out(mid.clone(), token_in, token_out)?;
+                if clears(&mid, &mid_quote.amount) {
+                    lower = mid;
+                    best_quote = mid_quote;
+                } else {
+                    upper = mid;
+                }
+            }
+            return Ok(PoolSwap::new(lower, best_quote.amount, best_quote.new_state, None));
+        }
+        Err(SimulationError::InvalidInput(
+            "no trade within the listing's bounds clears the limit price".into(),
+            None,
+        ))
     }
 
     fn clone_box(&self) -> Box<dyn ProtocolSim> {
@@ -1806,5 +1916,289 @@ mod tests {
                 "unknown poolCodeVersion {unknown:?} must fail closed"
             );
         }
+        for other_chain in
+            [GasChain::Base, GasChain::Bnb, GasChain::Arbitrum, GasChain::Robinhood]
+        {
+            assert_eq!(
+                class_gas_in(
+                    &table,
+                    Some(POOL_CODE_VERSION_CURRENT),
+                    other_chain,
+                    PairPlace::HookPair,
+                ),
+                None,
+                "mismatched chain {other_chain:?} must fail closed"
+            );
+        }
+        for other_pair in [
+            PairPlace::PastWithAsset,
+            PairPlace::PastWithAssetAsQuote,
+            PairPlace::PastWithoutAsset,
+        ] {
+            assert_eq!(
+                class_gas_in(
+                    &table,
+                    Some(POOL_CODE_VERSION_CURRENT),
+                    GasChain::Ethereum,
+                    other_pair,
+                ),
+                None,
+                "mismatched pair {other_pair:?} must fail closed"
+            );
+        }
+    }
+
+    fn trade_limit(
+        numerator: u128,
+        denominator: u128,
+        min_amount_in: Option<u128>,
+        max_amount_in: Option<u128>,
+    ) -> SwapConstraint {
+        use tycho_common::simulation::protocol_sim::Price;
+        SwapConstraint::TradeLimitPrice {
+            limit: Price::new(BigUint::from(numerator), BigUint::from(denominator)),
+            tolerance: 0.0,
+            min_amount_in: min_amount_in.map(BigUint::from),
+            max_amount_in: max_amount_in.map(BigUint::from),
+        }
+    }
+
+    /// A flat-priced or below-limit trade-price query returns the side's full limit directly.
+    #[test]
+    fn query_pool_swap_returns_full_limit_when_limit_beats_top_of_ladder() {
+        let state = named_state();
+        // Ask is flat at 3,010 USDC per WETH: 1,505 -> 0.5 WETH and 3,010 -> 1.0 WETH.
+        let params = QueryPoolSwapParams::new(
+            usdc(),
+            weth(),
+            trade_limit(1_000_000_000_000_000_000, 3_010_000_000, None, None),
+        );
+
+        let swap = state.query_pool_swap(&params).unwrap();
+
+        assert_eq!(swap.amount_in(), &amount(3_010_000_000));
+        assert_eq!(swap.amount_out(), &amount(1_000_000_000_000_000_000));
+        assert!(swap
+            .new_state()
+            .get_amount_out(amount(1_505_000_000), &usdc(), &weth())
+            .is_err());
+    }
+
+    /// A concave ladder resolves the exact largest integer input clearing the trade limit:
+    /// `amount_in` clears the limit and `amount_in + 1` does not.
+    #[test]
+    fn query_pool_swap_finds_exact_largest_clearing_trade_on_concave_ladder() {
+        let state = named_state();
+        // Bid: 0.5 WETH -> 1,499 USDC (2,998 USDC/WETH), 1.0 WETH -> 2,990 USDC (2,990 USDC/WETH).
+        // Limit: 2,994 USDC per WETH (2_994_000_000 / 1e18).
+        let limit_num = 2_994_000_000u128;
+        let limit_den = 1_000_000_000_000_000_000u128;
+        let params = QueryPoolSwapParams::new(
+            weth(),
+            usdc(),
+            trade_limit(limit_num, limit_den, None, None),
+        );
+
+        let swap = state.query_pool_swap(&params).unwrap();
+
+        let amount_in = swap.amount_in();
+        let amount_out = swap.amount_out();
+        assert!(amount_in > &amount(500_000_000_000_000_000));
+        assert!(amount_in < &amount(1_000_000_000_000_000_000));
+        assert_eq!(
+            amount_out,
+            &state
+                .get_amount_out(amount_in.clone(), &weth(), &usdc())
+                .unwrap()
+                .amount
+        );
+        let num = BigUint::from(limit_num);
+        let den = BigUint::from(limit_den);
+        assert!(amount_out * &den >= amount_in * &num);
+        let next_in = amount_in + BigUint::from(1u32);
+        let next_out = state
+            .get_amount_out(next_in.clone(), &weth(), &usdc())
+            .unwrap()
+            .amount;
+        assert!(next_out * &den < next_in * &num);
+    }
+
+    /// A ladder whose smallest sample exceeds half its limit (where a solver starting from zero
+    /// would probe below the smallest sample and fail) succeeds cleanly.
+    #[test]
+    fn query_pool_swap_succeeds_when_first_sample_exceeds_half_of_limit() {
+        let mut state = named_state();
+        state.bid = Ladder::new(
+            vec![
+                (U256::from(600_000_000_000_000_000u128), U256::from(1_800_000_000u64)),
+                (U256::from(1_000_000_000_000_000_000u128), U256::from(2_900_000_000u64)),
+            ],
+            None,
+        )
+        .unwrap();
+        // Limit 2,950 USDC/WETH lies between 3,000 (at 0.6 WETH) and 2,900 (at 1.0 WETH).
+        let params = QueryPoolSwapParams::new(
+            weth(),
+            usdc(),
+            trade_limit(2_950_000_000, 1_000_000_000_000_000_000, None, None),
+        );
+
+        let swap = state.query_pool_swap(&params).unwrap();
+
+        assert!(swap.amount_in() >= &amount(600_000_000_000_000_000));
+        assert!(swap.amount_in() < &amount(1_000_000_000_000_000_000));
+    }
+
+    /// A credit ladder skips the unquoted custody-to-route gap: a limit clearing the route returns
+    /// a routed size, a limit clearing only custody returns a custody size without hitting
+    /// `AcrossStep`, and caller bounds strictly inside the gap return `InvalidInput`.
+    #[test]
+    fn query_pool_swap_handles_credit_ladder_gap_without_hitting_across_step() {
+        let state = weth_usdc_credit_state();
+        // Bid points: custody (0.05 -> 149.5, 0.10 -> 299 at 2,990 USDC/WETH),
+        // route (0.25 -> 675, 1.0 -> 2,700 at 2,700 USDC/WETH).
+        // Limit 2,700 USDC/WETH clears the full route (1.0 WETH).
+        let in_route = state
+            .query_pool_swap(&QueryPoolSwapParams::new(
+                weth(),
+                usdc(),
+                trade_limit(2_700_000_000, 1_000_000_000_000_000_000, None, None),
+            ))
+            .unwrap();
+        assert_eq!(in_route.amount_in(), &amount(1_000_000_000_000_000_000));
+        assert_eq!(in_route.amount_out(), &amount(2_700_000_000));
+
+        // Limit 2,800 USDC/WETH fails route (2,700) and clears custody top (2,990 at 0.10 WETH)
+        // without probing the unquoted (0.10, 0.25) gap.
+        let in_custody = state
+            .query_pool_swap(&QueryPoolSwapParams::new(
+                weth(),
+                usdc(),
+                trade_limit(2_800_000_000, 1_000_000_000_000_000_000, None, None),
+            ))
+            .unwrap();
+        assert_eq!(in_custody.amount_in(), &amount(100_000_000_000_000_000));
+        assert_eq!(in_custody.amount_out(), &amount(299_000_000));
+
+        // Bounds strictly inside the unquoted gap (0.12 .. 0.20 WETH) return InvalidInput.
+        let in_gap = state.query_pool_swap(&QueryPoolSwapParams::new(
+            weth(),
+            usdc(),
+            trade_limit(
+                1,
+                1_000_000_000_000_000_000,
+                Some(120_000_000_000_000_000),
+                Some(200_000_000_000_000_000),
+            ),
+        ));
+        assert!(matches!(in_gap, Err(SimulationError::InvalidInput(_, None))), "{in_gap:?}");
+    }
+
+    /// `min_amount_in`/`max_amount_in` bounds, unreachable limits, and `PoolTargetPrice` are
+    /// enforced cleanly.
+    #[test]
+    fn query_pool_swap_respects_bounds_and_rejects_unreachable_limit_or_pool_target() {
+        use tycho_common::simulation::protocol_sim::Price;
+        let state = named_state();
+
+        // Cap below the full ladder: returns the cap when it clears.
+        let capped = state
+            .query_pool_swap(&QueryPoolSwapParams::new(
+                weth(),
+                usdc(),
+                trade_limit(
+                    2_990_000_000,
+                    1_000_000_000_000_000_000,
+                    Some(600_000_000_000_000_000),
+                    Some(800_000_000_000_000_000),
+                ),
+            ))
+            .unwrap();
+        assert_eq!(capped.amount_in(), &amount(800_000_000_000_000_000));
+
+        // Limit above the best price on the ladder (3,500 > 2,998).
+        let unreachable = state.query_pool_swap(&QueryPoolSwapParams::new(
+            weth(),
+            usdc(),
+            trade_limit(3_500_000_000, 1_000_000_000_000_000_000, None, None),
+        ));
+        assert!(
+            matches!(unreachable, Err(SimulationError::InvalidInput(_, None))),
+            "{unreachable:?}"
+        );
+
+        // Inverted bounds (min > max).
+        let inverted = state.query_pool_swap(&QueryPoolSwapParams::new(
+            weth(),
+            usdc(),
+            trade_limit(
+                2_990_000_000,
+                1_000_000_000_000_000_000,
+                Some(900_000_000_000_000_000),
+                Some(600_000_000_000_000_000),
+            ),
+        ));
+        assert!(matches!(inverted, Err(SimulationError::InvalidInput(_, None))), "{inverted:?}");
+
+        // PoolTargetPrice is unsupported because a fill spends both sides.
+        let pool_target = state.query_pool_swap(&QueryPoolSwapParams::new(
+            weth(),
+            usdc(),
+            SwapConstraint::PoolTargetPrice {
+                target: Price::new(
+                    BigUint::from(2_990_000_000u64),
+                    BigUint::from(1_000_000_000_000_000_000u64),
+                ),
+                tolerance: 0.0,
+                min_amount_in: None,
+                max_amount_in: None,
+            },
+        ));
+        assert!(
+            matches!(pool_target, Err(SimulationError::InvalidInput(_, None))),
+            "{pool_target:?}"
+        );
+    }
+
+    /// Extreme token decimals producing a non-finite or non-positive ratio are refused.
+    #[test]
+    fn spot_price_rejects_non_finite_or_non_positive_values() {
+        let state = weth_usdc_state();
+        let mut huge_base = weth();
+        huge_base.decimals = 309;
+        let mut huge_quote = usdc();
+        huge_quote.decimals = 309;
+
+        assert!(matches!(
+            state.spot_price(&huge_base, &usdc()),
+            Err(SimulationError::InvalidInput(_, None))
+        ));
+        assert!(matches!(
+            state.spot_price(&weth(), &huge_quote),
+            Err(SimulationError::InvalidInput(_, None))
+        ));
+        assert!(matches!(
+            state.spot_price(&huge_base, &huge_quote),
+            Err(SimulationError::InvalidInput(_, None))
+        ));
+    }
+
+    /// Extreme `CreditGas` figures saturate rather than panicking or wrapping on overflow.
+    #[test]
+    fn extreme_credit_gas_saturates_without_overflow() {
+        let max = NonZeroU64::MAX;
+        let mut state = weth_usdc_state()
+            .with_pool_lacking(true, true)
+            .with_fallback_router(true);
+        state.credit = Some(CreditGas {
+            custody: DirectionGas { sell_base: max, buy_base: max },
+            route: DirectionGas { sell_base: max, buy_base: max },
+            most_before_refunds: Some(max),
+        });
+
+        let outlook = state.gas_outlook(false);
+
+        assert!(outlook.expected.is_some());
+        assert_eq!(outlook.limit, Some(u64::MAX));
     }
 }

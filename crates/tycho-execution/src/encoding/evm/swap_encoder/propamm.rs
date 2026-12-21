@@ -149,10 +149,11 @@ mod tests {
         write_calldata_to_file("test_encode_propamm_weth_usdc", hex_swap.as_str());
     }
 
-    /// A listing door on Base, encoded through the encoder a Base registry resolves for the
-    /// listing doors from the test addresses: Base's executor addresses list no executor for the
-    /// doors until Base is served. `contracts/test/protocols/EfficientProp.t.sol` fills `DOOR`
-    /// with these calldata through Base's `PropAMMExecutor`, both directions.
+    /// A listing door on Base, encoded through the encoder a Base registry resolves for
+    /// `pamm:efficient_prop` from `test_executor_addresses.json` (Base's production
+    /// `executor_addresses.json` lists `0xF30f4c985fCA63913f421F78058031FA6514eF7f`).
+    /// `contracts/test/protocols/EfficientProp.t.sol` fills `EFFICIENT_PROP_DOOR` with these
+    /// calldata through Base's `PropAMMExecutor`, both directions.
     #[test]
     fn test_encode_efficient_prop_listing_door_on_base() {
         // No door is pinned: the encoding names a placeholder, which the fork test that reads

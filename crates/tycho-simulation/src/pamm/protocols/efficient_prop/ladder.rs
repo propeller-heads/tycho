@@ -181,6 +181,37 @@ impl Ladder {
         self.points.last().copied()
     }
 
+    /// Contiguous quotable input spans `(low, high)` in ascending order, splitting on individual
+    /// sampled rungs and skipping the unquoted custody-to-route gap on credit ladders.
+    ///
+    /// Within any single span `[low, high)` the ladder quotes a single chord, a concave walk, or
+    /// its lower sample's output, and a single-point run emits `(x, x)`.
+    pub(super) fn quotable_spans(&self) -> Vec<(U256, U256)> {
+        if self.points.is_empty() {
+            return Vec::new();
+        }
+        let mut spans = Vec::new();
+        let mut push_run = |run: &[(U256, U256)]| {
+            if run.len() == 1 {
+                spans.push((run[0].0, run[0].0));
+            } else {
+                for pair in run.windows(2) {
+                    spans.push((pair[0].0, pair[1].0));
+                }
+            }
+        };
+        match self.route_from {
+            Some(from) => {
+                if from > 0 {
+                    push_run(&self.points[..from]);
+                }
+                push_run(&self.points[from..]);
+            }
+            None => push_run(&self.points),
+        }
+        spans
+    }
+
     /// Whether a point fills through the credit route.
     #[cfg(test)]
     pub(super) fn routes(&self) -> bool {

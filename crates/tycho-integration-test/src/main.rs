@@ -124,14 +124,18 @@ struct Cli {
     /// PropAMM listing doors) runs on Ethereum, Base, BSC, Arbitrum and Robinhood, reads its books
     /// over --rpc-url, and takes its front, factory, desk contract code hash and front
     /// implementations from EFFICIENT_PROP_FRONT, EFFICIENT_PROP_FACTORY,
-    /// EFFICIENT_PROP_CELL_CODEHASH and EFFICIENT_PROP_IMPLEMENTATIONS, on Ethereum and BSC the
-    /// layout of its quote contract from EFFICIENT_PROP_QUOTE_LAYOUT (`builder`, the only one
-    /// read; refused on Base, Arbitrum and Robinhood), the price sources it serves listings
-    /// reading a print on from EFFICIENT_PROP_PRICE_SOURCES (none when unset), on Ethereum and BSC
-    /// the URLs of the next block's state map from EFFICIENT_PROP_STATE_URLS (required there), and
-    /// the listings it serves with gas named for them from EFFICIENT_PROP_CREDIT_LISTINGS (none
-    /// when unset; on Base, BSC, Arbitrum and Robinhood every listing served needs one). A listed
-    /// venue missing its credentials, or whose feed fails to build, fails the run; a default venue
+    /// EFFICIENT_PROP_CELL_CODEHASH and EFFICIENT_PROP_IMPLEMENTATIONS, an optional door creation
+    /// code hash pin from EFFICIENT_PROP_DOOR_CODEHASH, the approved maker desks from
+    /// EFFICIENT_PROP_APPROVED_DESKS and EFFICIENT_PROP_APPROVED_DESKS_URL (none when unset:
+    /// nothing is served), on Ethereum and BSC the layout of its quote contract from
+    /// EFFICIENT_PROP_QUOTE_LAYOUT (`builder`, the only one read; refused on Base, Arbitrum and
+    /// Robinhood), the price sources it serves listings reading a print on from
+    /// EFFICIENT_PROP_PRICE_SOURCES (none when unset), on Ethereum and BSC the URLs of the next
+    /// block's state map from EFFICIENT_PROP_STATE_URLS (required there), and the listings it
+    /// serves with gas named for them from EFFICIENT_PROP_CREDIT_LISTINGS (none when unset; on all
+    /// five chains every listing served in this harness needs one while CLASS_GAS_TABLE is empty).
+    /// A listed venue missing its credentials, or whose feed fails to build, fails the run; a
+    /// default venue
     /// is skipped instead. A feed that builds but fails once it runs, for example on a chain its
     /// venue does not serve, ends with a warning like any other feed.
     #[arg(long, value_delimiter = ',', conflicts_with = "disable_pamm")]
@@ -2430,7 +2434,7 @@ fn record_swaps_without_simulation_overrides(
 /// the node's latest under the builder's state map (Ethereum, BNB Chain): its swaps are simulated
 /// in that block's context, on the state after the block before it, under the state override its
 /// doors were asked under. All the books of one poll share it. `None` for any other book set, and
-/// for one read at the node's latest block as it stands (Base).
+/// for one read at the node's latest block as it stands (Base, Arbitrum, Robinhood).
 fn priced_block(books: &HashMap<String, Book>) -> Option<PricedBlock> {
     books.values().find_map(|book| {
         book.state

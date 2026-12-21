@@ -4186,7 +4186,7 @@ impl DoorsReader {
     fn approves(&self, w10: U256) -> bool {
         let (primary, backup) = (field(w10, 0, 32), field(w10, 32, 32));
         let approved = |id: u64| u32::try_from(id).is_ok_and(|id| self.price_sources.contains(&id));
-        approved(primary) && (backup == 0 || approved(backup))
+        primary != 0 && approved(primary) && (backup == 0 || approved(backup))
     }
 
     /// The quote the next block's state map `state` writes to `listing`'s pair slot of its desk
@@ -4616,12 +4616,12 @@ fn reach_probes(side: &OpenSide) -> Vec<U256> {
             .map(|step| side.probe >> (20 + 2 * step))
             .collect()
     } else {
+        let step_unit = (side.fillable >> 6usize).max(U256::from(1u8));
         (0..REACH_PROBES)
             .rev()
             .map(|step| {
-                side.fillable.saturating_add(
-                    (side.fillable >> 6usize).saturating_mul(U256::from(1u64 << step)),
-                )
+                side.fillable
+                    .saturating_add(step_unit.saturating_mul(U256::from(1u64 << step)))
             })
             .collect()
     };
@@ -5453,5 +5453,56 @@ mod tests {
         assert_eq!(quote.map(|quote| quote.ask_offset_ppm), Some(77));
         assert_eq!(written_quote(&state, desk, U256::from(0x100u64)), None);
         assert_eq!(written_quote(&state, Address::repeat_byte(0xdf), U256::from(0x107u64)), None);
+    }
+
+    /// Tiny residual custody dust (`0 < fillable < 64`) must not collapse credit-route probes to
+    /// zero: every probe stays strictly above `fillable`.
+    #[test]
+    fn reach_probes_with_tiny_custody_dust_stay_above_fillable() {
+        for dust in [1u64, 63u64] {
+            let side = OpenSide {
+                fillable: U256::from(dust),
+                probe: probe(6),
+                ..OpenSide::default()
+            };
+            let probes = reach_probes(&side);
+            assert!(!probes.is_empty(), "dust {dust} must produce route probes");
+            assert!(
+                probes
+                    .iter()
+                    .all(|size| *size > side.fillable),
+                "every probe must exceed fillable {dust}: {probes:?}"
+            );
+        }
+    }
+
+    /// Source id `0` is the unset sentinel and is never approved as a listing's primary source,
+    /// even if `0` appears in `price_sources`.
+    #[test]
+    fn approves_rejects_unset_zero_primary_source() {
+        let reader = DoorsReader::new(
+            Url::parse("http://127.0.0.1:8545").unwrap(),
+            Chain::Base,
+            Address::repeat_byte(0xf0),
+            Address::repeat_byte(0xfa),
+            None,
+            vec![Address::repeat_byte(0x1a)],
+            8,
+            U256::ZERO,
+            BTreeSet::from([0u32, 1u32]),
+            BTreeMap::new(),
+            ApprovedDesks::new(
+                BTreeSet::new(),
+                None,
+                Chain::Base.id(),
+                Duration::from_secs(60),
+                Duration::from_secs(5),
+            )
+            .unwrap(),
+            None,
+        );
+
+        assert!(!reader.approves(U256::ZERO));
+        assert!(reader.approves(U256::from(1u8)));
     }
 }

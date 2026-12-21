@@ -41,17 +41,19 @@ contract EfficientPropDoorBaseForkTest is TestUtils, Constants {
     /// The door the Rust encoding test writes the calldata for, a placeholder.
     address constant PLACEHOLDER_DOOR =
         address(uint160(uint256(keccak256("efficient-prop-door"))));
-    /// `SELL_BASE_SWAP_GAS` and `BUY_BASE_SWAP_GAS` in tycho-simulation's
-    /// `efficient_prop/state.rs`: the gas charged for a fill selling WETH, the
-    /// door's base, and for one buying it.
+    /// Prior-generation Base door gas benchmarks for this fork test (selling
+    /// WETH, the door's base, and buying it). In tycho-simulation's
+    /// `efficient_prop/state.rs`, `CLASS_GAS_TABLE` currently ships empty and
+    /// fails closed pending standalone whole-transaction re-measurement on the
+    /// deployed front.
     uint256 constant SELL_BASE_SWAP_GAS = 118_157;
     uint256 constant BUY_BASE_SWAP_GAS = 121_988;
-    /// `SELL_BASE_PRINT_SWAP_GAS` and `BUY_BASE_PRINT_SWAP_GAS` there: the
-    /// same, on a listing whose fill reads a price source.
+    /// Prior-generation Base door benchmarks on a listing whose fill reads a
+    /// price source.
     uint256 constant SELL_BASE_PRINT_SWAP_GAS = 130_482;
     uint256 constant BUY_BASE_PRINT_SWAP_GAS = 134_794;
-    /// `SELL_BASE_GUARDED_SWAP_GAS` and `BUY_BASE_GUARDED_SWAP_GAS` there:
-    /// the same, on a listing reading a print from a guarded source.
+    /// Prior-generation Base door benchmarks on a listing reading a print from
+    /// a guarded source.
     uint256 constant SELL_BASE_GUARDED_SWAP_GAS = 136_461;
     uint256 constant BUY_BASE_GUARDED_SWAP_GAS = 140_520;
     /// How far a fill's gas may fall under the charge, and rise over it.

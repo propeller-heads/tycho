@@ -31,10 +31,10 @@
 //! anyone may open one. Listing ids are handed out in order from 1 and never reused, so each poll
 //! reads the front's `doorView` for every id up to a little past the highest one seen (a zero pool
 //! marks an id never reserved), and computes each door's address itself from the factory and the
-//! door code hash the factory answers (`DOOR_CODEHASH`, read in the same request): no door code
-//! hash is configured, since every door's address moves with its code. Code found there is that
-//! door code, created by that factory. A listing is served once its door has code that names the
-//! configured front and that listing.
+//! door code hash the factory answers (`DOOR_CODEHASH`, read in the same request, or pinned with
+//! [`EfficientPropFeedBuilder::with_door_code_hash`], in which case any other factory answer ends
+//! the feed). Code found there is that door code, created by that factory. A listing is served
+//! once its door has code that names the configured front and that listing.
 //!
 //! # Pricing
 //!
@@ -75,16 +75,18 @@
 //! Those blocks are found on the front's own clock, read as the front reads it: on Base it counts
 //! 200 ms a block from an anchor; where that count leaves the block's second, it reads the BaseTime
 //! predeploy's milliseconds; and where those do not fall in the block's second either, the start
-//! of the second. The first request reads the clock's settings and BaseTime at the read's block,
-//! and each override's number and time are chosen so that the front's clock there reads at or
-//! before the moment meant, a block every 200 ms as Base makes them. BaseTime answers the block's
-//! second plus a sub-second the chain stores in it each block, which a block override does not
-//! move, so where the clock reads BaseTime each override also sets that sub-second to its block's
-//! own (a state override, `eth_call`'s third parameter): the last block before a moment is sampled
-//! there, never a block up to a second younger. Where neither the count nor BaseTime falls in the
+//! of the second. On Base the first request reads the clock's settings and BaseTime at the read's
+//! block, and each override's number and time are chosen so that the front's clock there reads at
+//! or before the moment meant, a block every 200 ms as Base makes them. BaseTime answers the
+//! block's second plus a sub-second the chain stores in it each block, which a block override does
+//! not move, so where the clock reads BaseTime each override also sets that sub-second to its
+//! block's own (a state override, `eth_call`'s third parameter): the last block before a moment is
+//! sampled there, never a block up to a second younger. On Arbitrum and Robinhood, BaseTime is not
+//! deployed: the feed skips BaseTime, steps whole seconds, and requires `clockMode == 0` (any
+//! other clock mode ends the feed fatally). Where neither the count nor BaseTime falls in the
 //! block's second, overrides step whole seconds. Each call under an override first reads the block
-//! number, the timestamp and BaseTime there, and its answers count only where the front's clock
-//! they give is the one meant.
+//! number and timestamp (and BaseTime on Base) there, and its answers count only where the front's
+//! clock they give is the one meant.
 //! A node that refuses the override, ignores it, or applies part of it, cannot show those later
 //! quotes: then a side is served from the block's samples where its listing reads no price print,
 //! and left out where it reads one.
@@ -287,7 +289,8 @@
 //! branch. [`EXPECTED_GAS_ATTRIBUTE`] is what a fill the pool's custody pays is measured to cost,
 //! in the charge's own terms: the dearer direction's custody fill sent direct (its charge), and
 //! through the fallback router at least that fill and the least of the router's additions
-//! (48,794), less the 40,000 the estimator adds itself. A listing with a credit mode sent direct
+//! (48,794), less the 48,000 the estimator adds at the least (40,000 for the router and 8,000 for
+//! a Uniswap V2 quote). A listing with a credit mode sent direct
 //! carries none: its routed fills cost several times its custody fills, and each swap's charge is
 //! already its own path's figure. [`GAS_LIMIT_ADDITION_ATTRIBUTE`] is what one swap's call adds
 //! to a gas limit by this section's rule, not a transaction's limit: the dearest fill the listing
@@ -646,12 +649,11 @@
 //! poll, refuses every swap sent at that price and is not served
 //! ([`EfficientPropFeedBuilder::min_tip_cap_wei`]). What differs most is the clock.
 //!
-//! A block lands every 450 ms (reading whole seconds until BEP-706 is active). Its header names
-//! its milliseconds (`milliTimestamp`, or the low
+//! A block lands every 450 ms. Its header names its milliseconds (`milliTimestamp`, or the low
 //! eight bytes of its `mixHash` where they are under a second), and its `timestamp` is its second.
-//! A front there runs mode 0, the block's second, or mode 3, the millisecond precompile `0x70`,
-//! as the deployed front does. The precompile answers on mainnet: at block 138,192,547 (8 Dec
-//! 2026) it answered the header's `milliTimestamp`, though `0x70` holds no code. So a front in
+//! A front there runs mode 0, the block's second, or mode 3, the BEP-706 millisecond precompile
+//! `0x70`, as the deployed front does. The precompile answers on mainnet: at block 138,192,547 (8
+//! Dec 2026) it answered the header's `milliTimestamp`, though `0x70` holds no code. So a front in
 //! mode 3 reads each block's own milliseconds. Each poll asks the precompile at the head as the
 //! front does, with `timestampMs()`. As a public node answered at block 138,205,385 (8 Dec 2026),
 //! under an `eth_call`'s block override a BNB Chain node takes the override's `prevRandao` as the
@@ -846,7 +848,8 @@ pub struct EfficientPropDeployment {
     /// `PropAMMDeskPackedCode.HASH`): a front of another build is refused when the feed is built.
     /// A listing is served only where its desk contract is approved, and on Ethereum and BNB
     /// Chain the hash also places the quote the next block's map writes. The doors' creation
-    /// code hash is not configured: it is read from `factory`.
+    /// code hash is read from `factory` by default and may optionally be pinned on the builder
+    /// with [`EfficientPropFeedBuilder::with_door_code_hash`].
     pub cell_codehash: Option<Bytes>,
     /// The front implementations this integration was checked against. A poll that finds the
     /// proxy on any other ends the feed.
@@ -884,8 +887,8 @@ pub(super) const BASE_FRONT: Address = PROPAMM_FRONT;
 pub(super) const BASE_FACTORY: Address = Address::ZERO;
 pub(super) const BASE_IMPLEMENTATION: Address = Address::ZERO;
 pub(super) const BASE_IMPLEMENTATION_CODEHASH: B256 = B256::ZERO;
-/// The same four on BNB Chain (450 ms blocks, reading whole seconds until BEP-706 `0x70`
-/// precompile `clockMode == 3` is active; builder desks).
+/// The same four on BNB Chain (450 ms blocks, supporting `clockMode == 0` whole seconds and
+/// BEP-706 `0x70` millisecond precompile `clockMode == 3`; builder desks).
 pub(super) const BNB_FRONT: Address = PROPAMM_FRONT;
 pub(super) const BNB_FACTORY: Address = Address::ZERO;
 pub(super) const BNB_IMPLEMENTATION: Address = Address::ZERO;

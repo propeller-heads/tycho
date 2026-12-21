@@ -718,12 +718,17 @@ impl EfficientPropFeedBuilder {
             ))
         })?;
         // The front's build, by its desks' code hash, which every poll holds to the front's own
-        // answer: one this integration reads, never another read as it.
-        if ![BUILDER_DESK_CODEHASH, STORAGE_DESK_CODEHASH].contains(&cell_codehash) {
+        // answer: the builder desk code on Ethereum and BNB Chain, and the packed storage desk
+        // code on Base, Arbitrum and Robinhood.
+        let expected_cell_codehash = match gas_chain {
+            GasChain::Ethereum | GasChain::Bnb => BUILDER_DESK_CODEHASH,
+            GasChain::Base | GasChain::Arbitrum | GasChain::Robinhood => STORAGE_DESK_CODEHASH,
+        };
+        if cell_codehash != expected_cell_codehash {
             return Err(FeedError::InvalidInput(format!(
                 "Efficient PropAMM desk contract code hash {cell_codehash} is not a desk code hash \
-                 this integration reads ({BUILDER_DESK_CODEHASH} or {STORAGE_DESK_CODEHASH}): \
-                 its front is another build"
+                 this integration reads on {chain} (expected {expected_cell_codehash}): its front \
+                 is another build"
             )));
         }
         let cell_codehash = Some(cell_codehash);
@@ -947,12 +952,9 @@ impl EfficientPropBookSource {
         let mut read = read;
         let now_ms = (self.clock)();
         let now = now_ms / 1000;
-        if now > read.timestamp + MAX_READ_LAG_SECS {
+        let timestamp = read.timestamp;
+        if now > timestamp.saturating_add(MAX_READ_LAG_SECS) {
             return Err(lagging(now, read.block_number, read.timestamp));
-        }
-        if self.clock_behind(&read, now_ms) {
-            read.doors.clear();
-            read.outcome = PollOutcome::ClockBehind;
         }
         // A builder chain's poll that found no map for the next block serves nothing: its block
         // is the node's latest, which may lag a block served before, and is not counted as read.
@@ -968,6 +970,10 @@ impl EfficientPropBookSource {
                  read",
                 read.block_number
             )));
+        }
+        if self.clock_behind(&read, now_ms) {
+            read.doors.clear();
+            read.outcome = PollOutcome::ClockBehind;
         }
         self.highest_listing
             .fetch_max(read.highest_listing, Ordering::Relaxed);
@@ -1160,19 +1166,20 @@ impl EfficientPropBookAssembler {
         let (base_token, quote_token) = self
             .book_config
             .pair_tokens(&base, &quote)?;
-        let mut deadlines = [None, None];
-        let mut side = |samples: &Samples,
-                        route_from: Option<U256>,
-                        walk: Option<SideWalk>,
-                        runs_out_ms: u64,
-                        holds: bool,
-                        side_until_ms: u64,
-                        name: &str| {
+        let side = |samples: &Samples,
+                    route_from: Option<U256>,
+                    walk: Option<SideWalk>,
+                    runs_out_ms: u64,
+                    holds: bool,
+                    side_until_ms: u64,
+                    name: &str|
+         -> (Ladder, Option<Deadline>) {
             let quotes = samples
                 .iter()
                 .any(|(_, output)| output.is_some());
             // The reader ends a side's own life no later than the book's.
             let until_ms = side_until_ms;
+            let mut deadline = None;
             if quotes && (read.block_lives || until_ms < read.until_ms) {
                 let deadline_ms = until_ms
                     .saturating_sub(read.lead_ms)
@@ -1186,10 +1193,9 @@ impl EfficientPropBookAssembler {
                         "skipping side whose life ends too soon for a route to be sent and land: its \
                          print lapses, or its word or depth runs out"
                     );
-                    return Ladder::from_samples(&[], None);
+                    return (Ladder::from_samples(&[], None), None);
                 }
-                deadlines[usize::from(name == "ask")] =
-                    Some(Deadline::at_unix_ms(deadline_ms, now_ms));
+                deadline = Some(Deadline::at_unix_ms(deadline_ms, now_ms));
             }
             if quotes && runs_out_ms < until_ms {
                 debug!(
@@ -1200,7 +1206,7 @@ impl EfficientPropBookAssembler {
                     until_ms,
                     "skipping side whose word or depth runs out before a route could land"
                 );
-                return Ladder::from_samples(&[], None);
+                return (Ladder::from_samples(&[], None), None);
             }
             if quotes && !holds {
                 debug!(
@@ -1210,15 +1216,18 @@ impl EfficientPropBookAssembler {
                     "skipping side whose later quotes the node did not show where its levels age \
                      or it reads a print, or whose print the door refuses within the book's life"
                 );
-                return Ladder::from_samples(&[], None);
+                return (Ladder::from_samples(&[], None), None);
             }
             let ladder = Ladder::from_samples(samples, route_from);
-            let Some(walk) = walk.filter(|_| !ladder.is_empty()) else {
-                return ladder;
+            if ladder.is_empty() {
+                return (ladder, None);
+            }
+            let Some(walk) = walk else {
+                return (ladder, deadline);
             };
             // Between its samples the side quotes the front's own walk of it, where that walk
             // paid exactly what the door quoted at every one of them; else its chords.
-            ladder
+            let ladder = ladder
                 .clone()
                 .with_walk(walk)
                 .unwrap_or_else(|why| {
@@ -1230,10 +1239,11 @@ impl EfficientPropBookAssembler {
                         "side quoted along its chords: the front's walk of it differs from the door"
                     );
                     ladder
-                })
+                });
+            (ladder, deadline)
         };
         let credit = door.credit.as_ref();
-        let bid = side(
+        let (bid, bid_until) = side(
             &door.bid,
             credit.and_then(|credit| credit.bid_route_from),
             door.bid_walk,
@@ -1242,7 +1252,7 @@ impl EfficientPropBookAssembler {
             door.bid_until_ms,
             "bid",
         );
-        let ask = side(
+        let (ask, ask_until) = side(
             &door.ask,
             credit.and_then(|credit| credit.ask_route_from),
             door.ask_walk,
@@ -1251,7 +1261,6 @@ impl EfficientPropBookAssembler {
             door.ask_until_ms,
             "ask",
         );
-        let [bid_until, ask_until] = deadlines;
         if bid.is_empty() && ask.is_empty() {
             debug!(
                 listing = door.listing,
@@ -1369,11 +1378,11 @@ mod tests {
         pamm::protocols::efficient_prop::{
             state::PairPlace,
             test_support::{
-                approved_desks, approved_storage_desks, book_config, bytes, cbbtc_address,
-                credit_gas, deployment, desk_cell, door_of, named_gas, storage_deployment, token,
-                usdc, usdc_address, weth, weth_address, FakeAging, FakeClock, FakeHold,
-                FakeListing, FakeNode, FakeSide, Overrides, APPROVED_SOURCE, FACTORY, FENCE_PRINT,
-                FENCE_SESSION, FENCE_WORD, FRONT, MAX_TTL_MS, NODE_TIMESTAMP,
+                approved_storage_desks, book_config, bytes, cbbtc_address, credit_gas, deployment,
+                desk_cell_with, door_of, named_gas, storage_deployment, token, usdc, usdc_address,
+                weth, weth_address, FakeAging, FakeClock, FakeHold, FakeListing, FakeNode,
+                FakeSide, Overrides, APPROVED_SOURCE, FACTORY, FENCE_PRINT, FENCE_SESSION,
+                FENCE_WORD, FRONT, MAX_TTL_MS, NODE_TIMESTAMP,
             },
         },
     };
@@ -1406,7 +1415,7 @@ mod tests {
     fn base_builder(book_config: BookFeedConfig, node_url: String) -> EfficientPropFeedBuilder {
         (1..=64).fold(
             EfficientPropFeedBuilder::new(book_config, node_url, deployment())
-                .with_approved_desks(approved_desks()),
+                .with_approved_desks(approved_storage_desks()),
             |builder, listing| builder.credit_listing(listing, named_gas()),
         )
     }
@@ -2608,7 +2617,7 @@ mod tests {
         let now = node.timestamp * 1000;
         let server = node.spawn().await;
         let builder = EfficientPropFeedBuilder::new(book_config(), server.url(), deployment())
-            .with_approved_desks(approved_desks())
+            .with_approved_desks(approved_storage_desks())
             .approved_price_sources([APPROVED_SOURCE]);
         let builder = if named { builder.credit_listing(listing.id, named_gas()) } else { builder };
         let mut source = builder.build_path().unwrap().source;
@@ -2688,7 +2697,7 @@ mod tests {
         let now = node.timestamp * 1000;
         let server = node.spawn().await;
         let mut source = EfficientPropFeedBuilder::new(book_config(), server.url(), deployment())
-            .with_approved_desks(approved_desks())
+            .with_approved_desks(approved_storage_desks())
             .credit_listing(2, named_gas())
             .build_path()
             .unwrap()
@@ -2712,7 +2721,7 @@ mod tests {
         let mut source = (1..=2)
             .fold(
                 EfficientPropFeedBuilder::new(book_config(), server.url(), deployment())
-                    .with_approved_desks([bytes(desk_cell(1))]),
+                    .with_approved_desks([bytes(desk_cell_with(1, STORAGE_DESK_CODEHASH))]),
                 |builder, listing| builder.credit_listing(listing, named_gas()),
             )
             .build_path()
@@ -3068,7 +3077,7 @@ mod tests {
             .iter()
             .fold(
                 EfficientPropFeedBuilder::new(book_config(), server.url(), deployment())
-                    .with_approved_desks(approved_desks())
+                    .with_approved_desks(approved_storage_desks())
                     .approved_price_sources([APPROVED_SOURCE]),
                 |builder, &(listing, gas)| builder.credit_listing(listing, gas),
             )
@@ -5051,7 +5060,7 @@ mod tests {
                 "http://node".to_string(),
                 deployment(),
             )
-            .with_approved_desks(approved_desks())
+            .with_approved_desks(approved_storage_desks())
             .credit_listing(1, credit_gas())
             .build();
 
@@ -5103,6 +5112,16 @@ mod tests {
             ),
             "not a desk code hash this integration reads"
         )]
+        #[case::ethereum_storage_desk_hash(
+            Chain::Ethereum,
+            Some(STORAGE_DESK_CODEHASH.to_vec()),
+            "not a desk code hash this integration reads"
+        )]
+        #[case::bnb_storage_desk_hash(
+            Chain::Bsc,
+            Some(STORAGE_DESK_CODEHASH.to_vec()),
+            "not a desk code hash this integration reads"
+        )]
         #[case::base_without_it(Chain::Base, None, "needs the desk contract code hash")]
         #[case::base_not_32_bytes(Chain::Base, Some(vec![1u8; 20]), "not 32 bytes")]
         #[case::base_another_build(
@@ -5110,8 +5129,23 @@ mod tests {
             Some(vec![0xcc; 32]),
             "not a desk code hash this integration reads"
         )]
+        #[case::base_builder_desk_hash(
+            Chain::Base,
+            Some(BUILDER_DESK_CODEHASH.to_vec()),
+            "not a desk code hash this integration reads"
+        )]
         #[case::arbitrum_without_it(Chain::Arbitrum, None, "needs the desk contract code hash")]
+        #[case::arbitrum_builder_desk_hash(
+            Chain::Arbitrum,
+            Some(BUILDER_DESK_CODEHASH.to_vec()),
+            "not a desk code hash this integration reads"
+        )]
         #[case::robinhood_without_it(Chain::Robinhood, None, "needs the desk contract code hash")]
+        #[case::robinhood_builder_desk_hash(
+            Chain::Robinhood,
+            Some(BUILDER_DESK_CODEHASH.to_vec()),
+            "not a desk code hash this integration reads"
+        )]
         fn the_builder_needs_the_desk_code_hash(
             #[case] chain: Chain,
             #[case] cell_codehash: Option<Vec<u8>>,
@@ -8206,7 +8240,7 @@ mod tests {
             let server = node.spawn().await;
             let mut source =
                 EfficientPropFeedBuilder::new(book_config(), server.url(), deployment())
-                    .with_approved_desks(approved_desks())
+                    .with_approved_desks(approved_storage_desks())
                     .credit_listing(1, named_gas())
                     .with_implementation_code_hashes(pinned.map(bytes32))
                     .build()
@@ -8262,6 +8296,90 @@ mod tests {
                 matches!(&error, FeedError::InvalidInput(message) if message.contains("state URL")),
                 "{error}"
             );
+        }
+
+        /// A side dropped for failing its hold check or producing only zero samples never leaks a
+        /// `*_valid_until_ms` deadline onto a one-sided book.
+        #[rstest]
+        #[case::bid_does_not_hold(
+            vec![(U256::from(1_000_000_000_000_000_000u128), Some(U256::from(2_990_000_000u64)))],
+            false
+        )]
+        #[case::bid_has_zero_output(
+            vec![(U256::from(1_000_000_000_000_000_000u128), Some(U256::ZERO))],
+            true
+        )]
+        fn a_dropped_side_does_not_leak_a_deadline_onto_a_one_sided_book(
+            #[case] bid: Vec<(U256, Option<U256>)>,
+            #[case] bid_holds: bool,
+        ) {
+            use crate::pamm::protocols::efficient_prop::state::FillReads;
+
+            let now_ms = NODE_TIMESTAMP * 1000;
+            let assembler = EfficientPropBookAssembler {
+                through_fallback: false,
+                book_config: book_config(),
+                usd_quote_tokens: Arc::new(HashSet::from([bytes(usdc_address())])),
+                landing_ms: 2_000,
+                gas_chain: GasChain::Base,
+            };
+            let read = DoorsRead {
+                block_number: 100,
+                timestamp: NODE_TIMESTAMP,
+                until_ms: now_ms + 30_000,
+                lead_ms: 0,
+                block_lives: false,
+                head_ms: None,
+                answered_at_block: true,
+                outcome: PollOutcome::Served,
+                highest_listing: 1,
+                priced: None,
+                doors: vec![DoorRead {
+                    listing: 1,
+                    door: door_of(1),
+                    base: weth_address(),
+                    quote: usdc_address(),
+                    bid,
+                    ask: vec![(
+                        U256::from(3_010_000_000u64),
+                        Some(U256::from(1_000_000_000_000_000_000u128)),
+                    )],
+                    bid_walk: None,
+                    ask_walk: None,
+                    tip_cap_wei: None,
+                    runs_out_ms: now_ms + 30_000,
+                    bid_holds,
+                    ask_holds: true,
+                    bid_until_ms: now_ms + 10_000,
+                    ask_until_ms: now_ms + 30_000,
+                    reads: FillReads::Word,
+                    pair: PairPlace::HookPair,
+                    pool_code_version: None,
+                    credit: None,
+                    named_gas: Some(named_gas()),
+                    pool_lacks: (false, false),
+                }],
+            };
+
+            let books = assembler.books(&read, now_ms);
+
+            assert_eq!(books.len(), 1);
+            let book = books.values().next().unwrap();
+            assert!(
+                !book
+                    .component
+                    .static_attributes
+                    .contains_key(BID_VALID_UNTIL_MS_ATTRIBUTE),
+                "dropped bid must not publish bid_valid_until_ms"
+            );
+            let state = book
+                .state
+                .as_any()
+                .downcast_ref::<EfficientPropState>()
+                .unwrap();
+            assert_eq!(state.bid_until, None);
+            assert!(state.bid.is_empty());
+            assert!(!state.ask.is_empty());
         }
     }
 }
