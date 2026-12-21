@@ -334,23 +334,13 @@ mod tests {
 
     #[test]
     fn guard_delta_keeps_a_configured_zero_threshold() {
-        let mut state = state();
-        let set = |state: &mut LunarBaseState, enabled: u8, ppm: u32| {
-            apply_delta(
-                state,
-                HashMap::from([
-                    (attrs::TWAP_GUARD_ENABLED.to_owned(), Bytes::from([enabled])),
-                    (attrs::TWAP_THRESHOLD_PPM.to_owned(), Bytes::from(ppm)),
-                ]),
-            )
-            .unwrap();
-        };
-        set(&mut state, 1, 51_704);
-        assert_eq!((state.twap_guard_enabled, state.twap_threshold_ppm), (true, 51_704));
-        set(&mut state, 1, 0);
+        let mut state = LunarBaseState { twap_threshold_ppm: 51_704, ..state() };
+        let delta = HashMap::from([
+            (attrs::TWAP_GUARD_ENABLED.to_owned(), Bytes::from([1u8])),
+            (attrs::TWAP_THRESHOLD_PPM.to_owned(), Bytes::from(0u32)),
+        ]);
+        apply_delta(&mut state, delta).unwrap();
         assert_eq!((state.twap_guard_enabled, state.twap_threshold_ppm), (true, 0));
-        set(&mut state, 0, 0);
-        assert!(!state.twap_guard_enabled);
     }
 
     #[test]

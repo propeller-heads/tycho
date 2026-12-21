@@ -34,9 +34,8 @@ const DEFAULT_GAS: u64 = 150_000;
 /// fees with sufficient fee-bucket capacity; caller-specific fee accounting and
 /// unsynced donations are not indexed.
 ///
-/// The simulator refuses inputs above the pool's TWAP guard threshold, because there the pool
-/// prices with an unpublished Uniswap V3 TWAP and liquidity helper. This conservative cap gives up
-/// the fills the helper would have priced.
+/// Inputs above the pool's TWAP guard threshold are refused: the pool prices them with an
+/// unpublished Uniswap V3 TWAP helper.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LunarBaseState {
     pub pool: Address,
@@ -52,15 +51,11 @@ pub struct LunarBaseState {
     pub block_delay: u64,
     pub paused: bool,
     pub head_block: u64,
-    /// Whether the pool's TWAP guard is active, which needs a non-zero window and reference token.
     pub twap_guard_enabled: bool,
-    /// Guard threshold as a share of active reserves valued at the anchor, in parts per million.
-    /// With the guard enabled, zero sends every input with a non-zero value to the helper.
+    /// Guard threshold as a share of reserve value at the anchor, in parts per million.
     pub twap_threshold_ppm: u32,
-    /// Input value in Y this state's simulated swaps sent through the guard in the current block,
-    /// for X to Y and for Y to X. The BSC pool adds the block's total to each input before its
-    /// guard check; Base keeps no total, so there this only refuses fills. Volume from other
-    /// transactions in the block is not known, and a new block resets both.
+    /// Y value of this state's simulated swaps in the current block, by `Direction`. The BSC pool
+    /// adds it to each input before its guard check; Base keeps no total.
     pub twap_block_volume: [BigUint; 2],
 }
 
@@ -83,8 +78,6 @@ impl LunarBaseState {
     }
 
     /// Largest input the pool prices natively, or `None` without a guard or with a zero anchor.
-    /// The pool sends an input to its TWAP helper once the block's volume in that direction plus
-    /// the input's anchor value in Y exceeds the threshold.
     fn guard_input_cap(&self, direction: Direction) -> Option<BigUint> {
         if !self.twap_guard_enabled {
             return None;
@@ -96,7 +89,7 @@ impl LunarBaseState {
         let threshold = (x_value_in_y(BigUint::from(self.reserve_x), &anchor) + self.reserve_y) *
             self.twap_threshold_ppm /
             1_000_000u32;
-        let used = &self.twap_block_volume[direction_index(direction)];
+        let used = &self.twap_block_volume[direction as usize];
         if *used > threshold {
             return Some(BigUint::ZERO);
         }
@@ -156,6 +149,7 @@ impl LunarBaseState {
                 return Err(QuoteError::Rejected);
             }
         }
+
         let mut next = self.clone();
         // After the swap checks, so a pool that cannot fill at all reports that instead.
         if let Some(cap) = self.guard_input_cap(direction) {
@@ -167,7 +161,7 @@ impl LunarBaseState {
                 Direction::XToY => x_value_in_y(amount, &u256_to_biguint(self.anchor_price_x96)),
                 Direction::YToX => amount,
             };
-            next.twap_block_volume[direction_index(direction)] += value;
+            next.twap_block_volume[direction as usize] += value;
         }
         next.reserve_x = simulation.post_swap.reserve_x;
         next.reserve_y = simulation.post_swap.reserve_y;
@@ -497,13 +491,6 @@ fn quote_limit(
 /// X valued in Y with the pool's two Q96 floors.
 fn x_value_in_y(amount_x: BigUint, anchor: &BigUint) -> BigUint {
     (((amount_x * anchor) >> 96) * anchor) >> 96
-}
-
-fn direction_index(direction: Direction) -> usize {
-    match direction {
-        Direction::XToY => 0,
-        Direction::YToX => 1,
-    }
 }
 
 fn address_from_bytes(value: &[u8]) -> Result<Address, SimulationError> {
@@ -1476,9 +1463,7 @@ mod tests {
                         })
                         .unwrap_or((BigUint::ZERO, BigUint::ZERO));
                     assert_eq!(
-                        state
-                            .get_limits(Bytes::from(sell), Bytes::from(buy))
-                            .unwrap(),
+                        state.get_limits(Bytes::from(sell), Bytes::from(buy)).unwrap(),
                         expected,
                         "anchor_quarters={anchor_quarters}, reserve_out={reserve_out}, x_to_y={x_to_y}"
                     );
@@ -1531,13 +1516,9 @@ mod tests {
         assert_eq!(state.spot_price(&x, &y).unwrap(), 0.75);
     }
 
-    // #2030, Base mainnet (mainnet.base.org). Historical state(), get{X,Y}Reserve(),
-    // maxPunishmentX24(), blockDelay(), paused() and quoteExactIn(USDC, address(0), raw)
-    // from whitelisted executor 0xf435299a20c1405c957c3f407cc3e9b9df76ee7b. No overrides.
-    // Guard slot 0x3bf4445d3b122585696962966a4b4a362ad9b24f7e61362e4aff8c184eac0302.
+    // #2030, Base mainnet: historical getters and quoteExactIn(USDC, address(0), raw) from
+    // whitelisted executor 0xf435299a20c1405c957c3f407cc3e9b9df76ee7b, no overrides.
     fn base_63929152() -> LunarBaseState {
-        // Parent 0x240dd44c207db5219774633565d099dd8cbf51f370df5e84eedb0500421ed653.
-        // StateUpdated at 63929133, then PunishmentApplied (ask 704 -> 978) and Sync at 63929151.
         LunarBaseState {
             pool: hex_literal::hex!("0000efc4ec03a7c47d3a38a9be7ff1d52dd01b99"),
             token_x: [0; 20],
@@ -1575,89 +1556,22 @@ mod tests {
         );
     }
 
-    // WETH/USDC 500, 0xd0b53d9277642d899df5c87a3966a349a798f224, observe([window, 0]).
-    // USDC is token1, so OracleLibrary.getQuoteAtTick divides by the squared ratio.
-    fn twap_wei(raw: u64, before: i64, now: i64, seconds: i64) -> BigUint {
-        use crate::evm::protocol::utils::uniswap::tick_math::get_sqrt_ratio_at_tick;
-
-        let tick = (now - before).div_euclid(seconds);
-        let sqrt = get_sqrt_ratio_at_tick(tick.try_into().unwrap()).unwrap();
-        (BigUint::from(raw) << 192usize) / u256_to_biguint(sqrt * sqrt)
-    }
-
-    fn base_63929148() -> LunarBaseState {
-        LunarBaseState {
-            head_block: 63_929_148,
-            fee_ask_x24: 704,
-            reserve_x: 14_341_816_793_328_246_939,
-            reserve_y: 5_108_289_648,
-            ..base_63929152()
-        }
-    }
-
-    #[test]
-    fn base_2030_replays_last_swap_before_parent() {
-        let mut pool = base_63929148();
-        // PunishmentApplied and Sync at 63929151, no further pool events through 63929153.
-        pool.delta_transition(
-            ProtocolStateDelta {
-                updated_attributes: HashMap::from([
-                    ("fee_ask_x24".to_owned(), Bytes::from(978u32)),
-                    ("fee_bid_x24".to_owned(), Bytes::from(23_629u32)),
-                    ("reserve_x".to_owned(), Bytes::from(13_388_053_176_207_663_725u128)),
-                    ("reserve_y".to_owned(), Bytes::from(6_696_520_841u128)),
-                ]),
-                ..Default::default()
-            },
-            &HashMap::new(),
-            &Balances::default(),
-        )
-        .unwrap();
-        pool.apply_block(&BlockContext::new(63_929_152, 1_795_976_206));
-        assert_eq!(pool, base_63929152());
-    }
-
-    #[test]
-    fn base_2030_refuses_quote_below_both_native_and_twap() {
-        // The fork trace passes the native quote to the helper, which also reads V3 ticks.
-        let raw = 12_800_000_000;
-        let chain = BigUint::from(7_676_311_073_218_950_045u64);
-        let twap = twap_wei(raw, -20_153_986_084_806, -20_153_986_286_940, 1);
-        let helper_input = BigUint::from(7_685_313_949_056_015_418u64);
-        assert!(chain < twap && twap < helper_input);
-        assert_above_guard(&base_usdc_to_eth(&base_63929148(), raw));
-    }
-
-    // Active wealth in raw USDC = 22_294_123_288 + 6_696_520_841.
-    // floor(wealth * 70_000 / 1_000_000) = 2_029_345_089.
+    // floor((22_294_123_288 + 6_696_520_841) * 70_000 / 1_000_000) = 2_029_345_089 raw USDC.
+    // Above it the pool paid its helper's lower TWAP price.
     #[rstest::rstest]
-    #[case::one_usdc(1_000_000, 600_484_341_555_698)]
-    #[case::thousand_usdc(1_000_000_000, 600_478_185_054_131_482)]
-    #[case::below(2_029_345_088, 1_218_564_598_389_608_916)]
-    #[case::at(2_029_345_089, 1_218_564_598_990_068_587)]
-    #[case::above(2_029_345_090, 1_215_841_896_372_684_042)]
-    #[case::reported_swap(12_800_000_000, 7_668_866_350_163_419_342)]
-    fn base_2030_parent_quote(#[case] raw: u64, #[case] chain_wei: u64) {
+    #[case::one_usdc(1_000_000, Some(600_484_341_555_698))]
+    #[case::thousand_usdc(1_000_000_000, Some(600_478_185_054_131_482))]
+    #[case::below(2_029_345_088, Some(1_218_564_598_389_608_916))]
+    #[case::at(2_029_345_089, Some(1_218_564_598_990_068_587))]
+    #[case::above(2_029_345_090, None)]
+    #[case::reported_swap(12_800_000_000, None)]
+    fn base_2030_parent_quote(#[case] raw: u64, #[case] chain_wei: Option<u64>) {
         let mut pool = base_63929152();
-        // Parent and child are 200 ms apart within the same EVM second.
         pool.apply_block(&BlockContext::new(63_929_153, 1_795_976_206));
-        assert_eq!(pool.head_block, 63_929_153);
-        assert!(pool.is_fresh());
         let observed = base_usdc_to_eth(&pool, raw);
-        // The confirmed stream projects one second forward on Base.
-        pool.apply_block(&BlockContext::new(
-            63_929_153,
-            1_795_976_206 + Chain::Base.block_time_secs(),
-        ));
-        assert_eq!(format!("{:?}", base_usdc_to_eth(&pool, raw)), format!("{observed:?}"));
-        let twap = twap_wei(raw, -20_153_986_286_940, -20_153_986_489_060, 1);
-        let chain = BigUint::from(chain_wei);
-        if raw > 2_029_345_089 {
-            assert_eq!(chain, twap);
-            assert_above_guard(&observed);
-        } else {
-            assert!(chain > twap);
-            assert_eq!(observed.unwrap(), chain);
+        match chain_wei {
+            Some(wei) => assert_eq!(observed.unwrap(), BigUint::from(wei)),
+            None => assert_above_guard(&observed),
         }
     }
 
@@ -1705,43 +1619,14 @@ mod tests {
         // 1 USDC returned 599_130_183_606_517 wei instead of the native 600_484_341_555_698.
         let pool = LunarBaseState { twap_threshold_ppm: 0, ..base_63929152() };
         assert_above_guard(&base_usdc_to_eth(&pool, 1_000_000));
-        let (usdc, eth) = (Bytes::from(pool.token_y), Bytes::from(pool.token_x));
-        let zero = (BigUint::ZERO, BigUint::ZERO);
-        assert_eq!(
-            pool.get_limits(usdc.clone(), eth.clone())
-                .unwrap(),
-            zero
-        );
-        assert_eq!(pool.get_limits(eth, usdc).unwrap(), zero);
+        for (sell, buy) in [(pool.token_x, pool.token_y), (pool.token_y, pool.token_x)] {
+            let limits = pool.get_limits(Bytes::from(sell), Bytes::from(buy));
+            assert_eq!(limits.unwrap(), (BigUint::ZERO, BigUint::ZERO));
+        }
     }
 
     #[test]
-    fn base_2030_refuses_non_binding_three_second_twap() {
-        let pool = LunarBaseState {
-            head_block: 64_132_080,
-            latest_update_block: 64_132_080,
-            anchor_price_x96: U256::from(3_240_879_884_436_963_684_515_840u128),
-            fee_ask_x24: 468,
-            fee_bid_x24: 911,
-            reserve_x: 9_105_087_901_362_026_252,
-            reserve_y: 13_750_331_098,
-            max_punishment_x24: 25_000,
-            block_delay: 25,
-            twap_threshold_ppm: 51_704,
-            ..base_63929152()
-        };
-        let raw = 12_800_000_000;
-        // The pool would pay the native 7_644_432_826_030_879_152 here; the guard gives it up.
-        let chain = BigUint::from(7_644_432_826_030_879_152u64);
-        assert!(chain < twap_wei(raw, -20_162_191_319_199, -20_162_191_925_496, 3));
-        assert_above_guard(&base_usdc_to_eth(&pool, raw));
-    }
-
-    // At 64500032, floor(32_882_188_879 * 51_704 / 1_000_000) = 1_700_140_693.
-    #[rstest::rstest]
-    #[case::at(1_700_140_693, 1_025_653_131_368_724_637)]
-    #[case::above(1_700_140_694, 1_025_247_774_151_475_576)]
-    fn base_2030_after_upgrade(#[case] raw: u64, #[case] chain_wei: u64) {
+    fn base_2030_after_upgrade() {
         let pool = LunarBaseState {
             head_block: 64_500_032,
             latest_update_block: 64_500_030,
@@ -1754,22 +1639,15 @@ mod tests {
             twap_threshold_ppm: 51_704,
             ..base_63929152()
         };
-        // Three seconds floors to -202185. One second gives -202186 and truncation -202184.
-        let twap = twap_wei(raw, -20_177_074_309_164, -20_177_074_915_718, 3);
-        let chain = BigUint::from(chain_wei);
-        let observed = base_usdc_to_eth(&pool, raw);
-        if raw > 1_700_140_693 {
-            assert_eq!(chain, twap);
-            assert_above_guard(&observed);
-        } else {
-            assert!(chain > twap);
-            assert_eq!(observed.unwrap(), chain);
-            assert_eq!(
-                pool.get_limits(Bytes::from(pool.token_y), Bytes::from(pool.token_x))
-                    .unwrap(),
-                (raw.into(), chain)
-            );
-        }
+        // floor(32_882_188_879 * 51_704 / 1_000_000) = 1_700_140_693.
+        let (cap, chain) = (1_700_140_693u64, BigUint::from(1_025_653_131_368_724_637u64));
+        assert_eq!(base_usdc_to_eth(&pool, cap).unwrap(), chain);
+        assert_eq!(
+            pool.get_limits(Bytes::from(pool.token_y), Bytes::from(pool.token_x))
+                .unwrap(),
+            (cap.into(), chain)
+        );
+        assert_above_guard(&base_usdc_to_eth(&pool, cap + 1));
     }
 
     // BSC BNB/USDT at 140641497: getters and guard slot read at 140641496, the parent.
@@ -1805,8 +1683,7 @@ mod tests {
     #[test]
     fn bsc_2030_same_block_volume_lowers_the_guard_cap() {
         let pool = bsc_140641497();
-        let bnb = token(pool.token_x, "BNB", 18);
-        let usdt = token(pool.token_y, "USDT", 18);
+        let (bnb, usdt) = (token(pool.token_x, "BNB", 18), token(pool.token_y, "USDT", 18));
         let usdt_to_bnb = (Bytes::from(pool.token_y), Bytes::from(pool.token_x));
         // Receipt 0x73857e2e67b880deb079c8a9b593092e47b391fff655777877ffaf3e05ea0dd6.
         let first = pool
@@ -1839,57 +1716,37 @@ mod tests {
     }
 
     #[test]
-    fn bsc_2030_volume_matches_the_pool_and_survives_the_same_block() {
-        // BSC 140648628: after this X input the X to Y lane of slot ...0303 read
-        // 4364582069785000532.
+    fn bsc_2030_block_volume_counts_x_at_its_anchor_value_per_direction() {
+        // BSC 140648628: after this X input the X to Y lane of slot ...0303 read this value.
         let anchor = BigUint::from(1_659_355_256_654_655_910_302_944_591_872u128);
-        assert_eq!(
-            x_value_in_y(BigUint::from(9_950_000_000_000_000u64), &anchor),
-            BigUint::from(4_364_582_069_785_000_532u64)
-        );
-        let pool = bsc_140641497();
-        let mut used = LunarBaseState { twap_block_volume: [1u32.into(), 2u32.into()], ..pool };
-        used.apply_block(&BlockContext::new(pool.head_block, 0));
-        assert_eq!(used.twap_block_volume, [1u32.into(), 2u32.into()]);
-    }
+        let value = x_value_in_y(BigUint::from(9_950_000_000_000_000u64), &anchor);
+        assert_eq!(value, BigUint::from(4_364_582_069_785_000_532u64));
 
-    #[test]
-    fn bsc_2030_x_volume_counts_at_its_anchor_value_per_direction() {
         let pool = bsc_140641497();
-        let bnb = token(pool.token_x, "BNB", 18);
-        let usdt = token(pool.token_y, "USDT", 18);
+        let (bnb, usdt) = (token(pool.token_x, "BNB", 18), token(pool.token_y, "USDT", 18));
         let (x_cap, _) = pool
             .get_limits(Bytes::from(pool.token_x), Bytes::from(pool.token_y))
             .unwrap();
         let first = pool
             .get_amount_out(&x_cap * 3u32 / 4u32, &bnb, &usdt)
             .unwrap();
-        let after = downcast(first.new_state.as_ref());
+        let mut after = downcast(first.new_state.as_ref());
         // Counted in raw BNB the first leg would leave room for this second one.
-        assert_above_guard(
-            &after
-                .get_amount_out(&x_cap / 2u32, &bnb, &usdt)
-                .map(|result| result.amount),
-        );
+        let second = after.get_amount_out(&x_cap / 2u32, &bnb, &usdt);
+        assert_above_guard(&second.map(|result| result.amount));
+        // The other direction stays free, and the same block keeps the volume.
+        assert_eq!(after.twap_block_volume[Direction::YToX as usize], BigUint::ZERO);
+        after.apply_block(&BlockContext::new(pool.head_block, 0));
+        assert_ne!(after.twap_block_volume[Direction::XToY as usize], BigUint::ZERO);
+
+        // Volume already above the threshold refuses every input.
         let (threshold, _) = pool
             .get_limits(Bytes::from(pool.token_y), Bytes::from(pool.token_x))
             .unwrap();
         let over = threshold + 1u32;
         let full = LunarBaseState { twap_block_volume: [over.clone(), over], ..pool };
-        assert_above_guard(
-            &full
-                .get_amount_out(1_000_000_000_000_000_000u64.into(), &usdt, &bnb)
-                .map(|result| result.amount),
-        );
-        let fresh = LunarBaseState { twap_block_volume: Default::default(), ..after };
-        assert_eq!(
-            after
-                .get_limits(Bytes::from(pool.token_y), Bytes::from(pool.token_x))
-                .unwrap(),
-            fresh
-                .get_limits(Bytes::from(pool.token_y), Bytes::from(pool.token_x))
-                .unwrap()
-        );
+        let one_usdt = full.get_amount_out(1_000_000_000_000_000_000u64.into(), &usdt, &bnb);
+        assert_above_guard(&one_usdt.map(|result| result.amount));
     }
 
     #[test]

@@ -68,44 +68,23 @@ integration does not index the origin blacklist or model its fees. Partner quote
 assume a non-blacklisted origin.
 
 Package 0.3.0 adds `twap_guard_enabled` (one byte) and `twap_threshold_ppm` (four
-big-endian bytes). With the guard enabled, the Pool prices any input above a threshold
-with a helper that reads a Uniswap V3 TWAP and pool liquidity
-([#2030](https://github.com/propeller-heads/tycho/issues/2030)). The helper is not
-modelled, so the simulator refuses those inputs and caps `get_limits` there. An input
-crosses the threshold when its value in `token_y` exceeds
-`floor(wealth * twap_threshold_ppm / 1e6)`. `wealth` is `reserve_y` plus `reserve_x`
-valued in `token_y` at the anchor with two Q96 floors.
+big-endian bytes). With the guard enabled, the Pool prices inputs above a threshold with an
+unpublished helper that reads a Uniswap V3 TWAP and pool liquidity
+([#2030](https://github.com/propeller-heads/tycho/issues/2030)). The simulator refuses those
+inputs and caps `get_limits` there. An input crosses the threshold when its value in
+`token_y` exceeds `floor(wealth * twap_threshold_ppm / 1e6)`, where `wealth` is `reserve_y`
+plus `reserve_x` valued at the anchor with two Q96 floors. The cap is conservative: at Base
+64132080 it stops at 1,498 USDC, while the Pool still quotes up to 15,235 USDC.
 
-Since implementation `0xeb6f8848…` at block 138750940, the BSC Pool also adds the value
-already swapped in the same direction in the current block, kept in slot `…0303`, before
-comparing with the threshold. The simulator counts the volume of its own simulated swaps
-in the state returned by `get_amount_out`, and a new block resets it; it applies this on
-both chains, which on Base can only refuse fills. Volume from other transactions earlier in
-the same block is not indexed, so a quote can still exceed what the Pool pays there: in BSC
-blocks 140641298–140651298, 2 of 845 swaps crossed the threshold only with such earlier
-volume. The same holds for swaps already in a partial block; BSC streams have no partial
-blocks, and Base keeps no total.
+Since block 138750940 the BSC Pool also adds the value already swapped in the same direction
+in the current block. The simulator counts its own simulated swaps in the returned state and
+resets on a new block; volume from other transactions in the block is not visible to it.
 
-The Pool emits an event with the unpublished topic `0x2ff7b839…966d` when it writes
-the guard configuration. Its data words are the Uniswap pool, the helper, the reference
-token, the window, a tolerance and the threshold. The slot packs the reference token (bits
-0–159), the window (uint32, bits 160–191), the tolerance (uint32, bits 192–223) and the
-threshold (bits 224–255). The tolerance only changes the helper's output, which the
-simulator never uses, so it is not indexed; it is zero on both chains. Every observed write of the guard
-slot `0x3bf4445d…0302` came with this event: Base 61189172 and 64132080, BSC 134946027
-and 136557773. Read-only `eth_call` overrides at Base 63929152 show that quotes stay
-native when the window or the reference token is zero, and that a zero threshold with both
-set applies the helper's adjustment to every input. The package derives `twap_guard_enabled` from those two
-fields. Before the guard upgrades (Base 61189172, BSC 134946027) the slot is zero, and both
-chains' bootstrap snapshots predate them. After any upgrade, check the event topic and the
-slot again.
-
-The threshold formula matches historical quote boundaries on Base at 63929152
-(both directions) and 64500032. Read-only traces at Base 73316800 and BSC 140636133
-show the helper first runs one unit above the formula's cap, in both directions. The cap
-is conservative and gives up sizes the helper would still price natively. At Base 64132080
-it stops USDC inputs at 1,498.672771 USDC, while read-only quotes continue without a break
-to 15,235.294227 USDC and return zero above. BSC's threshold at block 140633401 is 1.8693%.
+The guard comes from an event with the unpublished topic `0x2ff7b839…966d`, emitted with every
+observed write of slot `0x3bf4445d…0302` (Base 61189172 and 64132080, BSC 134946027 and
+136557773). Its words are the Uniswap pool, helper, reference token, window, tolerance and
+threshold. The guard is enabled when the window and reference token are both non-zero. After
+any upgrade, check the event topic and the slot again.
 
 Fee-accounting buckets remain unindexed. Reserve transitions assume standard
 tokens and sufficient capacity for all fees to be credited to their buckets.
@@ -155,10 +134,8 @@ when consuming each pool's snapshot, seeds the complete
 attributes and active reserve balances, then applies the bootstrap block's events.
 A mismatched parent hash stops indexing.
 
-Since the guard upgrades, a snapshot must take both guard attributes from slot
-`0x3bf4445d…0302` at the parent block. Set `twap_guard_enabled` to `0x01` when the window
-and the reference token are both non-zero, and `twap_threshold_ppm` to bits 224–255. A
-snapshot that leaves the guard off for a guarded pool over-quotes large inputs.
+A snapshot after the guard upgrades must set both guard attributes from slot `0x3bf4445d…0302`:
+window bits 160–191, reference token bits 0–159, threshold bits 224–255.
 
 Without `bootstrap_states`, initialization starts paused with zero price, reserves,
 fees and maximum punishment, and block delay two. These defaults are appropriate
@@ -207,8 +184,7 @@ at Base block **52636217**. Native regressions replay the captured events to the
 stop-state getters and compare simulator outputs/fees with the six RPC quotes.
 These checks do not establish a full Substreams/indexer/router execution pass.
 
-The production manifest and `bootstrap/base.json` keep their original snapshot block;
-package 0.3.0 only adds the two guard attributes, which were off at every snapshot.
+The production manifest and `bootstrap/base.json` keep their original snapshot block.
 The separate manifest is needed because bootstrap parameters belong to the
 manifest, while the shared harness only configures the replay range.
 

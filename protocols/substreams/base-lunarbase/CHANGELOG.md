@@ -3,10 +3,8 @@
 ## v0.3.0
 
 - Index the Pool's TWAP guard as `twap_guard_enabled` and `twap_threshold_ppm`
-  from its guard configuration event (#2030). The simulator refuses inputs above
-  the threshold and caps limits there, since it does not model the TWAP helper.
-  This changes the state schema: bootstrap snapshots need the new attributes, and
-  existing feeds need a fresh indexing replay.
+  (#2030). The simulator refuses inputs above the threshold. Bootstrap snapshots
+  need the new attributes, and existing feeds need a fresh replay.
 
 ## v0.2.0
 

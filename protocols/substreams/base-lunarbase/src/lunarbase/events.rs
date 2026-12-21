@@ -93,9 +93,8 @@ pub fn decode_lunarbase_state_log(
     }
 
     if log.topics.first().map(Vec::as_slice) == Some(topics::TWAP_GUARD_SET.as_slice()) {
-        // The signature is unpublished. Six data words: Uniswap pool, helper, reference token,
-        // window, tolerance and threshold in ppm, the last four packed into one slot. The
-        // tolerance only scales the helper's output, which the simulator refuses to quote.
+        // Unpublished signature. Data words: Uniswap pool, helper, reference token, window,
+        // tolerance (scales only the helper's output, so unused) and threshold in ppm.
         let Ok::<[u8; 192], _>(data) = log.data.as_slice().try_into() else {
             return Err(LogDecodeError::Decode {
                 event: "TwapGuardSet",
@@ -111,17 +110,14 @@ pub fn decode_lunarbase_state_log(
         let reference_token = word_value(&data, 2, 20, "TwapGuardSet.referenceToken")?;
         let window = word_value(&data, 3, 4, "TwapGuardSet.window")?;
         let threshold = word_value(&data, 5, 4, "TwapGuardSet.thresholdPpm")?;
-        // eth_call overrides at Base 63929152: a zero window or reference token leaves quotes
-        // native, while a zero threshold with both set applies the TWAP adjustment to every input.
+        // eth_call overrides at Base 63929152: a zero window or reference token keeps quotes
+        // native.
         let is_set = |value: &[u8]| value.iter().any(|byte| *byte != 0);
         return Ok(Some(LunarBaseEvent::TwapGuardSet {
             enabled: is_set(reference_token) && is_set(window),
-            threshold_ppm: u32::from_be_bytes([
-                threshold[0],
-                threshold[1],
-                threshold[2],
-                threshold[3],
-            ]),
+            threshold_ppm: threshold
+                .iter()
+                .fold(0, |ppm, byte| ppm << 8 | u32::from(*byte)),
         }));
     }
 
@@ -631,9 +627,7 @@ mod topics {
         0x1b, 0x5e, 0xf8, 0x07, 0x1f, 0x7e, 0xaf, 0xf2, 0xb7, 0xa4, 0x0f, 0x27, 0x63, 0x2e, 0xa3,
         0x88, 0x33,
     ];
-    // Unpublished guard configuration event, emitted with every observed write of guard slot
-    // 0x3bf4445d3b122585696962966a4b4a362ad9b24f7e61362e4aff8c184eac0302 (Base 61189172 and
-    // 64132080, BSC 134946027 and 136557773).
+    // Unpublished guard configuration event, emitted with every observed guard slot write.
     pub const TWAP_GUARD_SET: [u8; 32] = [
         0x2f, 0xf7, 0xb8, 0x39, 0x1b, 0xa0, 0xde, 0x7c, 0x9e, 0x81, 0xd2, 0x78, 0x6b, 0x8c, 0xfc,
         0x18, 0x33, 0x95, 0x83, 0x36, 0x46, 0xbb, 0xf8, 0x3b, 0x02, 0x07, 0x7e, 0x6d, 0x89, 0x79,
