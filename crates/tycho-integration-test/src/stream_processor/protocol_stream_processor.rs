@@ -298,6 +298,7 @@ impl ProtocolStreamProcessor {
                 "aero_basic".to_string(),
                 "dodo_amm_v2".to_string(),
                 "dollarstore".to_string(),
+                "lista_v3".to_string(),
             ],
             Chain::Base => vec![
                 "uniswap_v2".to_string(),
@@ -327,6 +328,7 @@ impl ProtocolStreamProcessor {
                 "lunarbase".to_string(),
                 "pancakeswap_infinity_bin".to_string(),
                 "dodo_amm_v2".to_string(),
+                "lista_v3".to_string(),
             ],
             Chain::Unichain => {
                 vec![
@@ -408,7 +410,7 @@ impl ProtocolStreamProcessor {
                 );
             }
             "uniswap_v3" | "sushiswap_v3" | "robinswap_v3" | "gigadex_v3" | "pancakeswap_v3" |
-            "swaphood_v3" | "kleos_v3" | "elyspump_v3" | "stockiumswap_v3" => {
+            "swaphood_v3" | "kleos_v3" | "elyspump_v3" | "stockiumswap_v3" | "lista_v3" => {
                 stream = stream.exchange::<UniswapV3State>(protocol, tvl_filter.clone(), None);
             }
             "vm:balancer_v2" => {
