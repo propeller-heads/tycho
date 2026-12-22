@@ -8155,6 +8155,54 @@ mod tests {
             assert!(state.priced_block().is_none());
         }
 
+        /// On Arbitrum and Robinhood `block.number` is the parent chain's block, which names no
+        /// block of their own to the node. Every read after the first is pinned to the chain's
+        /// own height, which the book names too, and the reads of the book's later blocks are
+        /// held to theirs, so a listing reading a print is served for its life.
+        #[rstest]
+        #[case::arbitrum(Chain::Arbitrum)]
+        #[case::robinhood(Chain::Robinhood)]
+        #[tokio::test]
+        async fn arbitrum_and_robinhood_doors_are_read_at_the_chains_own_block(
+            #[case] chain: Chain,
+        ) {
+            let mut node = if chain == Chain::Arbitrum {
+                FakeNode::arbitrum(Vec::new())
+            } else {
+                assert_eq!(chain, Chain::Robinhood, "unexpected storage chain {chain}");
+                FakeNode::robinhood(Vec::new())
+            };
+            let listing = print_listing_on(&mut node, FENCE_PRINT, 60_000, None);
+            let block = node.block;
+            assert!(node
+                .parent_block
+                .is_some_and(|parent| parent != block));
+            let now = node.timestamp * 1000;
+            let life = node.life(now, BOOK_LIFE_MS);
+            let server = node.spawn().await;
+            let config = BookFeedConfig { chain, ..book_config() };
+            let mut source =
+                EfficientPropFeedBuilder::new(config, server.url(), storage_deployment())
+                    .with_approved_desks(approved_storage_desks())
+                    .approved_price_sources([APPROVED_SOURCE])
+                    .usd_quote_tokens(HashSet::from([bytes(usdc_address())]))
+                    .credit_listing(1, named_gas())
+                    .build()
+                    .unwrap()
+                    .source;
+            source.clock = Arc::new(move || now);
+
+            let snapshot = source.fetch().await.unwrap();
+
+            let books = Arc::try_unwrap(snapshot.books).unwrap();
+            let book = &books[&id(1).to_string()];
+            assert_eq!(
+                book.component.static_attributes[VALID_FROM_BLOCK_ATTRIBUTE],
+                Bytes::from(U256::from(block).to_be_bytes_trimmed_vec())
+            );
+            assert_holds(&listing, state_of(&books, 1), &life);
+        }
+
         /// On Arbitrum and Robinhood only `clockMode == 0` (whole-second timestamp) is valid; a
         /// front advertising Base's block-count mode (`clockMode == 2`) ends the feed fatally.
         #[rstest]

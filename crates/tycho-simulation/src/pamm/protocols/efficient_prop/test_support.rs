@@ -64,6 +64,11 @@ pub(super) const BNB_HEAD_SUB_MS: u64 = 300;
 /// BNB Chain's millisecond precompile (BEP-706).
 const MS_PRECOMPILE: Address = address!("0000000000000000000000000000000000000070");
 
+/// ArbSys, the system precompile of Arbitrum's chains.
+const ARBSYS: Address = address!("0000000000000000000000000000000000000064");
+/// `arbBlockNumber()`, ArbSys's read of the chain's own block number.
+const ARB_BLOCK_NUMBER_SELECTOR: [u8; 4] = [0xa3, 0xb1, 0xb3, 0x1d];
+
 /// Pair `i`'s quote word is at this plus `i` in a desk contract.
 pub(super) const QUOTE_BASE: u64 = 0x100;
 /// Pair `i`'s firm word is at this plus `i`.
@@ -116,6 +121,10 @@ pub(super) const NODE_TIMESTAMP: u64 = 1_790_000_000;
 
 /// The fake node's latest block number.
 pub(super) const NODE_BLOCK: u64 = 38_000_000;
+
+/// What `block.number` answers on the fake Arbitrum and Robinhood nodes: their parent chain's
+/// block, never one of their own.
+const PARENT_BLOCK: u64 = 26_679_797;
 
 /// The beacon slot of the fake Ethereum node's next block.
 pub(super) const ETHEREUM_SLOT: u64 = 15_264_665;
@@ -1021,6 +1030,10 @@ pub(super) struct FakeNode {
     /// Whether this node's chain deploys `BaseTime` (true on Base; false on Ethereum, BNB,
     /// Arbitrum and Robinhood, where reading `BaseTime` panics).
     pub base_time_deployed: bool,
+    /// The parent chain's block, where the EVM answers that as `block.number`: on Arbitrum's
+    /// chains, whose node names blocks by the chain's own height, which ArbSys answers. A block
+    /// override moves ArbSys's answer and leaves `block.number` where it was.
+    pub parent_block: Option<u64>,
 }
 
 /// The fake front's clock, as `PropAMMClock.read` reads it, and the chain's blocks: in its mode 2
@@ -1277,6 +1290,7 @@ impl FakeNode {
             code_reads: Arc::default(),
             gas_price_wei: BNB_GAS_PRICE_WEI,
             base_time_deployed: true,
+            parent_block: None,
         }
     }
 
@@ -1321,26 +1335,28 @@ impl FakeNode {
 
     /// A node of Arbitrum: storage lane (`lands_in_block = false`), packed storage desks
     /// (`STORAGE_DESK_CODEHASH`), and `clockMode = 0` (whole-second timestamp). BaseTime has no
-    /// code there, and reading it panics.
+    /// code there, and reading it panics. `block.number` is the parent chain's.
     pub(super) fn arbitrum(listings: Vec<FakeListing>) -> Self {
         Self {
             chain_id: Chain::Arbitrum.id(),
             front_cell_codehash: STORAGE_DESK_CODEHASH,
             clock: FakeClock::ethereum(),
             base_time_deployed: false,
+            parent_block: Some(PARENT_BLOCK),
             ..Self::new(listings)
         }
     }
 
     /// A node of Robinhood: storage lane (`lands_in_block = false`), packed storage desks
     /// (`STORAGE_DESK_CODEHASH`), and `clockMode = 0` (whole-second timestamp). BaseTime has no
-    /// code there, and reading it panics.
+    /// code there, and reading it panics. `block.number` is the parent chain's.
     pub(super) fn robinhood(listings: Vec<FakeListing>) -> Self {
         Self {
             chain_id: Chain::Robinhood.id(),
             front_cell_codehash: STORAGE_DESK_CODEHASH,
             clock: FakeClock::ethereum(),
             base_time_deployed: false,
+            parent_block: Some(PARENT_BLOCK),
             ..Self::new(listings)
         }
     }
@@ -1774,7 +1790,7 @@ impl FakeNode {
                 assert!(call.allowFailure, "every call may fail");
                 assert!(
                     !latest ||
-                        [MULTICALL3_ADDRESS, FRONT, FACTORY, BASE_TIME, MS_PRECOMPILE]
+                        [MULTICALL3_ADDRESS, ARBSYS, FRONT, FACTORY, BASE_TIME, MS_PRECOMPILE]
                             .contains(&call.target),
                     "{} read at the latest block",
                     call.target
@@ -1917,11 +1933,21 @@ impl FakeNode {
         let selector = <[u8; 4]>::try_from(&data[..4]).unwrap();
         if target == MULTICALL3_ADDRESS {
             return Some(match selector {
-                getBlockNumberCall::SELECTOR => U256::from(at.0).abi_encode(),
+                getBlockNumberCall::SELECTOR => {
+                    U256::from(self.parent_block.unwrap_or(at.0)).abi_encode()
+                }
                 getCurrentBlockTimestampCall::SELECTOR => U256::from(at.1).abi_encode(),
                 getChainIdCall::SELECTOR => U256::from(self.chain_id).abi_encode(),
                 _ => panic!("the fake node does not answer {selector:?} on Multicall3"),
             });
+        }
+        if target == ARBSYS {
+            assert!(self.parent_block.is_some(), "ArbSys read off an Arbitrum chain");
+            assert_eq!(
+                selector, ARB_BLOCK_NUMBER_SELECTOR,
+                "only arbBlockNumber is read on ArbSys"
+            );
+            return Some(U256::from(at.0).abi_encode());
         }
         if target == BASE_TIME {
             assert_eq!(selector, TIMESTAMP_MS_SELECTOR, "only timestampMs is read on BaseTime");
