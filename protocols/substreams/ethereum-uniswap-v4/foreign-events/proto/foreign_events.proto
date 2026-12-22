@@ -1,0 +1,60 @@
+syntax = "proto3";
+
+package uniswap.v4.foreign_events;
+
+enum EventKind {
+  EVENT_KIND_UNSPECIFIED = 0;
+  INITIALIZE = 1;
+  SWAP = 2;
+  MODIFY_LIQUIDITY = 3;
+  PROTOCOL_FEE_UPDATED = 4;
+}
+
+// A PoolManager event signature in a log that another contract emitted, carrying the id of a pool
+// the PoolManager initialized.
+message ForeignLog {
+  string pool_id = 1;
+  EventKind kind = 2;
+  bytes emitter = 3;
+  bytes tx_hash = 4;
+  uint64 ordinal = 5;
+  // Set for MODIFY_LIQUIDITY only.
+  int32 tick_lower = 6;
+  int32 tick_upper = 7;
+}
+
+message ForeignLogs {
+  repeated ForeignLog logs = 1;
+}
+
+message Attribute {
+  string name = 1;
+  bytes value = 2;
+}
+
+message TokenBalance {
+  bytes token = 1;
+  bytes balance = 2;
+}
+
+// The state of one pool that foreign logs touched, as a package indexing only PoolManager logs
+// holds it, encoded the way Tycho stores it.
+message PoolCorrection {
+  string pool_id = 1;
+  uint64 first_foreign_block = 2;
+  uint64 initialize_logs = 3;
+  uint64 swap_logs = 4;
+  uint64 modify_liquidity_logs = 5;
+  uint64 protocol_fee_updated_logs = 6;
+  repeated Attribute attributes = 7;
+  // Tick attributes without net liquidity: the package emits these as deletions.
+  repeated string deleted_attributes = 8;
+  repeated TokenBalance balances = 9;
+}
+
+message Corrections {
+  repeated PoolCorrection pools = 1;
+  // The hash of the block the corrections are for. Always set, so a block's output is never empty
+  // and can be matched against the database's block.
+  bytes block_hash = 2;
+}

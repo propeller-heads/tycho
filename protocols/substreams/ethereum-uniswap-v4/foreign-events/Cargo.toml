@@ -1,0 +1,19 @@
+[package]
+name = "ethereum-uniswap-v4-foreign-events"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "ethereum_uniswap_v4_foreign_events"
+crate-type = ["cdylib"]
+
+[dependencies]
+substreams = "0.5.22"
+substreams-ethereum = "0.9.9"
+prost = "0.11"
+hex = "0.4.3"
+ethereum-uniswap-v4-shared = { path = "../shared" }
+
+[target.wasm32-unknown-unknown.dependencies]
+getrandom = { version = "0.2", features = ["custom"] }

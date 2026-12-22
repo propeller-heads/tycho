@@ -2,7 +2,8 @@
 members = [
     "shared",
     "no-hooks", 
-    "with-hooks"
+    "with-hooks",
+    "foreign-events"
 ]
 resolver = "2"
 
