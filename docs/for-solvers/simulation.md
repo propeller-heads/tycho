@@ -191,8 +191,8 @@ Some protocols, such as Balancer V2 and Curve, require a pool filter to be defin
 The stream created emits `Update` messages which consist of:
 
 * `block_number`- the block this update message refers to
-* `new_pairs`- new components witnessed (either recently created or newly meeting filter criteria)
-* `removed_pairs`- components no longer tracked (either deleted due to a reorg or no longer meeting filter criteria)
+* `new_pairs`- new components witnessed (recently created, newly meeting filter criteria, or [unpaused](../concepts.md#paused-components))
+* `removed_pairs`- components no longer tracked (deleted due to a reorg, no longer meeting filter criteria, or [paused](../concepts.md#paused-components))
 * `states`- the updated `ProtocolSim` states for all components modified in this block
 * `sync_states`- the synchronization state of every protocol (see SynchronizerState in [Tycho Client](indexer/tycho-client/README.md))
 

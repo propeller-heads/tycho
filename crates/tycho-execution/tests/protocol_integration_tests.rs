@@ -13,8 +13,9 @@ use tycho_execution::encoding::{
         swap_encoder::swap_encoder_registry::SwapEncoderRegistry,
         testing_utils::MockRFQState,
         utils::{biguint_to_u256, write_calldata_to_file},
-        ELFOMOFI_FALLBACK_PROTOCOL_SYSTEM, ELFOMOFI_PROTOCOL_SYSTEM, HANJI_ORDERBOOK_ATTRIBUTE,
-        HANJI_PROTOCOL_SYSTEM, LIQUIDFI_PROTOCOL_SYSTEM,
+        ELFOMOFI_FALLBACK_PROTOCOL_SYSTEM, ELFOMOFI_PROTOCOL_SYSTEM,
+        HANJI_FALLBACK_PROTOCOL_SYSTEM, HANJI_ORDERBOOK_ATTRIBUTE, HANJI_PROTOCOL_SYSTEM,
+        LIQUIDFI_PROTOCOL_SYSTEM,
     },
     models::{default_token, Solution, Swap, UserTransferType},
 };
@@ -4836,9 +4837,10 @@ fn test_sequential_encoding_strategy_elfomofi() {
     );
 }
 
-/// Uniswap V3's USDC/WETH pool on Base at 0.05%, the fallback of the ElFomoFi WETH legs.
+/// Uniswap V3's USDC/WETH pool on Base at 0.05%, the fallback of the ElFomoFi and Hanji WETH legs.
 const BASE_USDC_WETH_USV3: &str = "0xd0b53d9277642d899df5c87a3966a349a798f224";
-/// Uniswap V3's cbBTC/USDC pool on Base at 0.05%, the fallback of the ElFomoFi cbBTC legs.
+/// Uniswap V3's cbBTC/USDC pool on Base at 0.05%, the fallback of the ElFomoFi and Hanji cbBTC
+/// legs.
 const BASE_CBBTC_USDC_USV3: &str = "0xfbb6eed8e7aa03b138556eedaf5d271a5e1e43ef";
 
 /// An ElFomoFi swap through its fallback router, with `user_data` naming the Uniswap V3 `pool`.
@@ -4909,8 +4911,8 @@ fn test_sequential_encoding_strategy_elfomofi_fallback() {
     );
 }
 
-/// Writes the router call that sells `amount` of the first swap's input along `swaps` on
-/// `chain`, for BOB, with a minimum of one unit.
+/// Writes the calldata of `swaps`, encoded as one route on `chain` for Bob, under `name`. The
+/// route sells `amount` of the first swap's input for the last swap's output, with a minimum of 1.
 fn write_route(name: &str, chain: Chain, amount: u128, swaps: Vec<Swap>) {
     let token_in = swaps[0].token_in().address.clone();
     let token_out = swaps
@@ -5070,13 +5072,25 @@ const HANJI_CBBTC_ETH: &str = "0xf455b3c0756908c6a2f44a7f7390053cfe354eea";
 /// `quote_token` (native ETH as the zero address, as the book feed publishes it), selling the base
 /// token when `sell_base`.
 fn hanji_swap(orderbook: &str, base_token: Bytes, quote_token: Bytes, sell_base: bool) -> Swap {
+    hanji_swap_as(HANJI_PROTOCOL_SYSTEM, orderbook, base_token, quote_token, sell_base)
+}
+
+/// A swap on the Hanji market behind `orderbook` labelled `protocol_system`, whose tokens are
+/// `base_token` then `quote_token`, selling the base token when `sell_base`.
+fn hanji_swap_as(
+    protocol_system: &str,
+    orderbook: &str,
+    base_token: Bytes,
+    quote_token: Bytes,
+    sell_base: bool,
+) -> Swap {
     let (token_in, token_out) = if sell_base {
         (base_token.clone(), quote_token.clone())
     } else {
         (quote_token.clone(), base_token.clone())
     };
     let market = ProtocolComponent {
-        protocol_system: HANJI_PROTOCOL_SYSTEM.into(),
+        protocol_system: protocol_system.into(),
         tokens: vec![base_token, quote_token],
         static_attributes: HashMap::from([(
             HANJI_ORDERBOOK_ATTRIBUTE.into(),
@@ -5160,6 +5174,83 @@ fn test_sequential_encoding_strategy_hanji() {
         vec![
             hanji_swap(HANJI_ETH_USDC, eth(), usdc_on_base(), true),
             hanji_swap(HANJI_CBBTC_USDC, cbbtc_on_base(), usdc_on_base(), false),
+        ],
+    );
+}
+
+/// A swap through `HanjiFallbackRouter` on the Hanji market behind `orderbook`, whose tokens are
+/// `base_token` then `quote_token` (WETH for a native side, as a feed built for the fallback router
+/// publishes it), selling the base token when `sell_base`, with the Uniswap V3 `pool` as fallback.
+fn hanji_fallback_swap(
+    orderbook: &str,
+    base_token: Bytes,
+    quote_token: Bytes,
+    sell_base: bool,
+    pool: &str,
+) -> Swap {
+    hanji_swap_as(HANJI_FALLBACK_PROTOCOL_SYSTEM, orderbook, base_token, quote_token, sell_base)
+        .with_user_data(Bytes::from(
+            format!(r#"{{"fallback_protocol":"uniswap_v3","pool":"{pool}"}}"#).as_bytes(),
+        ))
+}
+
+/// Selling 0.5 WETH for USDC: the fallback router unwraps it and sends native ETH.
+#[test]
+fn test_single_encoding_strategy_hanji_fallback_sell_weth() {
+    write_route(
+        "test_single_encoding_strategy_hanji_fallback_sell_weth",
+        Chain::Base,
+        500_000_000_000_000_000,
+        vec![hanji_fallback_swap(
+            HANJI_ETH_USDC,
+            weth_on_base(),
+            usdc_on_base(),
+            true,
+            BASE_USDC_WETH_USV3,
+        )],
+    );
+}
+
+/// Buying WETH with 1,000 USDC: the fallback router wraps the native ETH it receives.
+#[test]
+fn test_single_encoding_strategy_hanji_fallback_buy_weth() {
+    write_route(
+        "test_single_encoding_strategy_hanji_fallback_buy_weth",
+        Chain::Base,
+        1_000_000_000,
+        vec![hanji_fallback_swap(
+            HANJI_ETH_USDC,
+            weth_on_base(),
+            usdc_on_base(),
+            false,
+            BASE_USDC_WETH_USV3,
+        )],
+    );
+}
+
+/// WETH -> (Hanji ETH/USDC) -> USDC -> (Hanji cbBTC/USDC) -> cbBTC, both through the fallback
+/// router: the second hop is funded by the first hop's output.
+#[test]
+fn test_sequential_encoding_strategy_hanji_fallback() {
+    write_route(
+        "test_sequential_encoding_strategy_hanji_fallback",
+        Chain::Base,
+        500_000_000_000_000_000,
+        vec![
+            hanji_fallback_swap(
+                HANJI_ETH_USDC,
+                weth_on_base(),
+                usdc_on_base(),
+                true,
+                BASE_USDC_WETH_USV3,
+            ),
+            hanji_fallback_swap(
+                HANJI_CBBTC_USDC,
+                cbbtc_on_base(),
+                usdc_on_base(),
+                false,
+                BASE_CBBTC_USDC_USV3,
+            ),
         ],
     );
 }
@@ -5613,5 +5704,113 @@ fn test_evm_single_encoding_strategy_montra_grouped_sell_then_buy(
             user_transfer_type: UserTransferType::TransferFromPermit2,
             client_fee_units: ONE_PERCENT_IN_FEE_UNITS,
         },
+    );
+}
+
+const BASE_ZBTC: &str = "0xa4ec5895bdcd4b48a86839aaf0a263125eab997d";
+const BASE_POLYMARKET: &str = "0xc8c247c166a25972ec0f6f8c1ea04a2141073b07";
+/// The DODO AMM V2 ZBTC/Polymarket pair on Base at fee 1 bps.
+const BASE_DODO_ZBTC_POLYMARKET_FEE_1: &str = "0x9b2ed2b8578e105d94d1df36c5d836d54abdfaa9";
+/// The DODO AMM V2 ZBTC/Polymarket pair on Base at fee 5 bps.
+const BASE_DODO_ZBTC_POLYMARKET_FEE_5: &str = "0x4c02826fb6b8c385074ca959eea42bebee322231";
+/// The DODO AMM V2 ZBTC/Polymarket pair on Base at fee 100 bps.
+const BASE_DODO_ZBTC_POLYMARKET_FEE_100: &str = "0xee68226a772b1d0d514d01f346de279748880bfd";
+/// The DODO AMM V2 WETH/ZBTC pair on Base at fee 30 bps.
+const BASE_DODO_WETH_ZBTC_FEE_30: &str = "0x49412f7a4d33367a8101d3df2a94f0e84d987ccf";
+
+/// A swap on the DODO AMM V2 `pair` with fee `fee_bps`, selling `token_in` for `token_out`.
+fn dodo_amm_v2_swap(
+    pair: &str,
+    fee_bps: i64,
+    token_in: impl Into<Bytes>,
+    token_out: impl Into<Bytes>,
+) -> Swap {
+    Swap::new(
+        ProtocolComponent {
+            id: pair.into(),
+            protocol_system: "dodo_amm_v2".into(),
+            static_attributes: HashMap::from([(
+                "fee".into(),
+                Bytes::from(BigInt::from(fee_bps).to_signed_bytes_be()),
+            )]),
+            ..Default::default()
+        },
+        default_token(token_in.into()),
+        default_token(token_out.into()),
+        BigUint::ZERO,
+    )
+}
+
+#[test]
+fn test_single_encoding_strategy_dodo_amm_v2_zero_for_one() {
+    // ZBTC -> (DODO AMM V2, fee 5) -> Polymarket
+    write_route(
+        "test_single_encoding_strategy_dodo_amm_v2_zero_for_one",
+        Chain::Base,
+        1_000_000_000_000_000,
+        vec![dodo_amm_v2_swap(BASE_DODO_ZBTC_POLYMARKET_FEE_5, 5, BASE_ZBTC, BASE_POLYMARKET)],
+    );
+}
+
+#[test]
+fn test_single_encoding_strategy_dodo_amm_v2_one_for_zero() {
+    // Polymarket -> (DODO AMM V2, fee 5) -> ZBTC
+    write_route(
+        "test_single_encoding_strategy_dodo_amm_v2_one_for_zero",
+        Chain::Base,
+        10_000_000_000_000_000_000_000,
+        vec![dodo_amm_v2_swap(BASE_DODO_ZBTC_POLYMARKET_FEE_5, 5, BASE_POLYMARKET, BASE_ZBTC)],
+    );
+}
+
+#[test]
+fn test_single_encoding_strategy_dodo_amm_v2_fee_1() {
+    // ZBTC -> (DODO AMM V2, fee 1) -> Polymarket
+    write_route(
+        "test_single_encoding_strategy_dodo_amm_v2_fee_1",
+        Chain::Base,
+        1_000_000_000_000_000,
+        vec![dodo_amm_v2_swap(BASE_DODO_ZBTC_POLYMARKET_FEE_1, 1, BASE_ZBTC, BASE_POLYMARKET)],
+    );
+}
+
+#[test]
+fn test_single_encoding_strategy_dodo_amm_v2_fee_100() {
+    // Polymarket -> (DODO AMM V2, fee 100) -> ZBTC
+    write_route(
+        "test_single_encoding_strategy_dodo_amm_v2_fee_100",
+        Chain::Base,
+        10_000_000_000_000_000_000_000,
+        vec![dodo_amm_v2_swap(BASE_DODO_ZBTC_POLYMARKET_FEE_100, 100, BASE_POLYMARKET, BASE_ZBTC)],
+    );
+}
+
+#[test]
+fn test_sequential_encoding_strategy_dodo_amm_v2() {
+    // WETH -> (DODO AMM V2, fee 30) -> ZBTC -> (DODO AMM V2, fee 5) -> Polymarket. The second hop
+    // is funded only by the first hop's output, which the first pair sends straight to the second.
+    write_route(
+        "test_sequential_encoding_strategy_dodo_amm_v2",
+        Chain::Base,
+        1_000_000_000_000_000,
+        vec![
+            dodo_amm_v2_swap(BASE_DODO_WETH_ZBTC_FEE_30, 30, weth_on_base(), BASE_ZBTC),
+            dodo_amm_v2_swap(BASE_DODO_ZBTC_POLYMARKET_FEE_5, 5, BASE_ZBTC, BASE_POLYMARKET),
+        ],
+    );
+}
+
+#[test]
+fn test_split_encoding_strategy_dodo_amm_v2() {
+    // ZBTC -> Polymarket, 40% through the fee 5 pair and the rest through the fee 1 pair.
+    write_route(
+        "test_split_encoding_strategy_dodo_amm_v2",
+        Chain::Base,
+        1_000_000_000_000_000,
+        vec![
+            dodo_amm_v2_swap(BASE_DODO_ZBTC_POLYMARKET_FEE_5, 5, BASE_ZBTC, BASE_POLYMARKET)
+                .with_split(0.4),
+            dodo_amm_v2_swap(BASE_DODO_ZBTC_POLYMARKET_FEE_1, 1, BASE_ZBTC, BASE_POLYMARKET),
+        ],
     );
 }

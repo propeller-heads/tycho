@@ -116,6 +116,8 @@ float_eq = "1.0.1"
 tycho-common = { workspace = true, features = ["test-utils"] }
 metrics-util = { version = "0.20.0", features = ["debugging"] }
 serde_json = { workspace = true, features = ["preserve_order"] }
+# Tests call the local HTTP server only, so TLS stays off.
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
 
 [lints]
 workspace = true

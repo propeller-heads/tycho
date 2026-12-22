@@ -11,6 +11,13 @@ pub const A_PRECISION: U256 = U256::from_limbs([1, 0, 0, 0]);
 const MAX_ITERATIONS: usize = 255;
 
 pub fn get_d(xp: &[U256], amp: U256) -> Option<U256> {
+    get_d_from(xp, amp, None)
+}
+
+/// Computes `D` like [`get_d`], using a nonzero `d_start` as the initial guess for Newton's
+/// method. A guess close to `D` takes fewer iterations and gives a result within 2 wei of
+/// [`get_d`].
+pub fn get_d_from(xp: &[U256], amp: U256, d_start: Option<U256>) -> Option<U256> {
     let n = U256::from(xp.len());
     let sum: U256 = xp
         .iter()
@@ -19,7 +26,9 @@ pub fn get_d(xp: &[U256], amp: U256) -> Option<U256> {
         return Some(U256::ZERO);
     }
     let ann = amp.checked_mul(n)?;
-    let mut d = sum;
+    let mut d = d_start
+        .filter(|start| !start.is_zero())
+        .unwrap_or(sum);
     for _ in 0..MAX_ITERATIONS {
         let mut d_p = d;
         for balance in xp {
