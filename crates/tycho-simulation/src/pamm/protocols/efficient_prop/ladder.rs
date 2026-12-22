@@ -670,6 +670,69 @@ mod tests {
             .is_err());
     }
 
+    /// The front takes the input of each level it finishes rounded up, so the last unit of input
+    /// before a level's end buys less than the level's price. The ask of the same case, 320 x 4^7
+    /// millionths of a WETH, at its reference's edge: an eighth of the 13,108.510504 USDC it
+    /// reports fillable is one unit short of its first tier's end, and the reader samples both. On
+    /// a listing reading a print the side quotes its chords, and past that pair of samples it
+    /// still quotes what the door pays, within a hundredth of a percent.
+    #[test]
+    fn a_stretch_past_a_levels_end_is_not_held_for_the_inputs_rounding() {
+        use crate::pamm::protocols::efficient_prop::{reader::sizes, walk::Quote};
+        let pair_word = (U256::from(12u8) << 96usize) |
+            (U256::from(12u8) << 112usize) |
+            (U256::from(4u8) << 120usize);
+        let quote = Quote {
+            mantissa: (2_500_000_000_000_000 >> 26) << 26,
+            bid_offset_ppm: 100,
+            ask_offset_ppm: 100,
+            high: 0xee80_01e8_0000,
+        };
+        let door = SideWalk::of(&quote, false, pair_word, U256::ZERO, 10).unwrap();
+        let fillable = u(13_108_510_504);
+        let mut sampled = sizes(fillable, 12, U256::ZERO);
+        sampled.extend(
+            door.level_ends()
+                .into_iter()
+                .filter(|end| *end < fillable),
+        );
+        sampled.sort_unstable();
+        sampled.dedup();
+        assert!(sampled.contains(&u(1_638_563_813)) && sampled.contains(&u(1_638_563_814)));
+        let samples: Vec<_> = sampled
+            .into_iter()
+            .map(|size| (size, door.walk(size).map(|(_, out)| out)))
+            .collect();
+        let side = Ladder::from_samples(&samples, None);
+
+        for usdc in [1_700, 2_000, 2_500, 3_000, 3_072] {
+            let amount = u(usdc * 1_000_000);
+            let (_, paid) = door.walk(amount).unwrap();
+            let (quoted, _) = side.quote(amount).unwrap();
+            assert!(quoted <= paid, "{usdc} USDC quoted {quoted}, over the door's {paid}");
+            assert!(
+                paid - quoted <= paid / u(10_000),
+                "{usdc} USDC quoted {quoted}, far under the door's {paid}"
+            );
+        }
+    }
+
+    /// The same ask where the print's fence holds its first levels at 2,501 USDC a WETH: both
+    /// stretches are at that one price, and the first spans a level's end the reader did not
+    /// sample. At 4,000 USDC the door pays 1.599360255 WETH.
+    #[test]
+    fn a_stretch_at_the_same_price_as_the_one_before_is_not_held() {
+        let side = ladder(&[
+            (3_072_421_871, 1_228_477_357_057_177_129),
+            (3_278_110_720, 1_310_719_999_200_319_872),
+            (4_506_394_667, 1_801_837_131_147_540_983),
+        ]);
+
+        let (quoted, _) = side.quote(u(4_000_000_000)).unwrap();
+
+        assert!(quoted > u(1_599_200_000_000_000_000), "quoted {quoted}");
+    }
+
     /// A walk that pays other than the door at any sample is not kept, nor on a side that routes,
     /// and a ladder read back holds its walk to its samples again.
     #[test]
