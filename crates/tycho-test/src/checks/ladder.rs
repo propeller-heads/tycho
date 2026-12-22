@@ -645,7 +645,10 @@ fn ladder_component(
                         );
                     })
                     .map(|price| 1.0 / price)
-                    .map_err(|_| documented)
+                    .map_err(|sold_is_base| {
+                        warn!("[{id}] No price with the token sold as the base either: {sold_is_base}");
+                        documented
+                    })
             })
             .into_diagnostic()
             .wrap_err(format!(
