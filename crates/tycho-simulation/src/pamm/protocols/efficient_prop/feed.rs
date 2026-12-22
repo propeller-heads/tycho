@@ -1386,8 +1386,8 @@ mod tests {
                 approved_storage_desks, book_config, bytes, cbbtc_address, credit_gas, deployment,
                 desk_cell_with, door_of, named_gas, storage_deployment, token, usdc, usdc_address,
                 weth, weth_address, FakeAging, FakeClock, FakeHold, FakeListing, FakeNode,
-                FakeSide, Overrides, APPROVED_SOURCE, FACTORY, FENCE_PRINT, FENCE_SESSION,
-                FENCE_WORD, FRONT, MAX_TTL_MS, NODE_TIMESTAMP,
+                FakeSide, Overrides, PoolView, APPROVED_SOURCE, FACTORY, FENCE_PRINT,
+                FENCE_SESSION, FENCE_WORD, FRONT, MAX_TTL_MS, NODE_TIMESTAMP,
             },
         },
     };
@@ -3048,7 +3048,9 @@ mod tests {
     /// after the read's and before its last, in the third request: on Base's clock, read at the
     /// start of a second, seven more `eth_call`s, and eight read 400 ms into it, its life then
     /// ending 400 ms into its eighth second after. One reading none adds nothing: four, the
-    /// listings, the doors, and the quotes at the read and at the life's end.
+    /// listings, the doors, and the quotes at the read and at the life's end. The listing's pool
+    /// is asked its code version, its compliance hook and its safety hooks once, in the
+    /// `eth_call` that asks the quotes at the read: three calls, and no `eth_call` of their own.
     #[rstest]
     #[case::reading_no_print(FENCE_WORD, 0, 4)]
     #[case::reading_no_print_read_into_a_second(FENCE_WORD, 400, 4)]
@@ -3064,7 +3066,7 @@ mod tests {
         let mut node = FakeNode::new(Vec::new());
         node.clock = FakeClock::counted(into_second_ms);
         print_listing_on(&mut node, fence, 60_000, None);
-        let calls = Arc::clone(&node.eth_calls);
+        let (calls, views) = (Arc::clone(&node.eth_calls), Arc::clone(&node.pool_views));
         let now = node.timestamp * 1000;
         let server = node.spawn().await;
 
@@ -3077,6 +3079,7 @@ mod tests {
         assert_eq!(books.len(), 1);
         assert_eq!(server.request_count(), 3);
         assert_eq!(calls.load(Ordering::SeqCst), eth_calls);
+        assert_eq!(views.load(Ordering::SeqCst), 3);
     }
 
     /// The landing allowance is the caller's to set: with none, a word standing six seconds past
@@ -3795,6 +3798,208 @@ mod tests {
         let books = books(FakeNode::new(vec![FakeListing::weth_usdc(1), other])).await;
 
         assert_eq!(books.keys().collect::<Vec<_>>(), [&id(1).to_string()]);
+    }
+
+    /// A hook of a pool in the tests.
+    const HOOK: Address = Address::repeat_byte(0x4b);
+
+    /// The bits of a compliance hook's mask that have a swap ask it: of its caller, and of its
+    /// recipient. Every other of the mask's six bits names an action that is no swap.
+    const SWAP_CALLER: u8 = 1 << 1;
+    const SWAP_RECIPIENT: u8 = 1 << 2;
+
+    /// The types of a compliance hook: a list of depositors, which no swap asks, and the full
+    /// hook, which a swap asks where its mask says.
+    const DEPOSITORS: u8 = 0;
+    const FULL: u8 = 1;
+
+    /// A pool's answer of `words`, 32 bytes each.
+    fn answer(words: &[U256]) -> Vec<u8> {
+        words
+            .iter()
+            .flat_map(|word| word.to_be_bytes::<32>())
+            .collect()
+    }
+
+    /// `value` as one word of an answer.
+    fn word(value: u64) -> U256 {
+        U256::from(value)
+    }
+
+    /// The component ids of the books one poll of `source` publishes.
+    async fn quoted_by(source: &EfficientPropBookSource) -> BTreeSet<String> {
+        let snapshot = source.fetch().await.unwrap();
+        snapshot.books.keys().cloned().collect()
+    }
+
+    /// A fill asks its pool's hooks what the door's quote does not: every safety hook, which may
+    /// refuse or cap it, and a compliance hook of the full type whose mask screens a swap's
+    /// caller or its recipient. So a listing whose pool has any of them is not quoted, and
+    /// another listing of the front is.
+    #[rstest]
+    #[case::a_safety_hook(|listing: &mut FakeListing| listing.safety_hooks = vec![HOOK])]
+    #[case::four_safety_hooks(|listing: &mut FakeListing| listing.safety_hooks = vec![HOOK; 4])]
+    #[case::a_hook_screening_the_caller(|listing: &mut FakeListing| {
+        listing.compliance = (HOOK, SWAP_CALLER, FULL);
+    })]
+    #[case::a_hook_screening_the_recipient(|listing: &mut FakeListing| {
+        listing.compliance = (HOOK, SWAP_RECIPIENT, FULL);
+    })]
+    #[case::a_hook_screening_every_action(|listing: &mut FakeListing| {
+        listing.compliance = (HOOK, 0x3f, FULL);
+    })]
+    #[tokio::test]
+    async fn a_listing_whose_pool_has_a_hook_a_fill_asks_is_not_quoted(
+        #[case] hook: fn(&mut FakeListing),
+    ) {
+        let mut hooked = FakeListing::weth_usdc(2);
+        hook(&mut hooked);
+
+        let books = books(FakeNode::new(vec![FakeListing::weth_usdc(1), hooked])).await;
+
+        assert_eq!(books.keys().collect::<Vec<_>>(), [&id(1).to_string()]);
+    }
+
+    /// A pool of the current code version with no hook a swap asks is quoted: one with no hook,
+    /// one whose full hook screens actions that are no swap, one whose hook is a list of
+    /// depositors whatever its mask says, and one whose mask names a swap with no hook set.
+    #[rstest]
+    #[case::no_hook(|_: &mut FakeListing| {})]
+    #[case::a_hook_screening_no_swap(|listing: &mut FakeListing| {
+        listing.compliance = (HOOK, 0x3f & !(SWAP_CALLER | SWAP_RECIPIENT), FULL);
+    })]
+    #[case::a_list_of_depositors(|listing: &mut FakeListing| {
+        listing.compliance = (HOOK, 0x3f, DEPOSITORS);
+    })]
+    #[case::a_mask_and_no_hook(|listing: &mut FakeListing| {
+        listing.compliance = (Address::ZERO, 0x3f, FULL);
+    })]
+    #[tokio::test]
+    async fn a_listing_whose_pool_has_no_hook_a_swap_asks_is_quoted(
+        #[case] hook: fn(&mut FakeListing),
+    ) {
+        let mut listing = FakeListing::weth_usdc(1);
+        hook(&mut listing);
+
+        let books = books(FakeNode::new(vec![listing])).await;
+
+        assert_eq!(books.keys().collect::<Vec<_>>(), [&id(1).to_string()]);
+    }
+
+    /// A pool of code version 1, 2 or 3 is quoted as before its hooks were read: such a pool
+    /// has neither view, and what it answers to them is not read.
+    #[rstest]
+    #[case(1)]
+    #[case(2)]
+    #[case(3)]
+    #[tokio::test]
+    async fn a_listing_whose_pool_is_of_version_1_to_3_is_quoted(#[case] version: u32) {
+        let mut listing = FakeListing::weth_usdc(1);
+        listing.pool_code_version = Some(version);
+        listing.pool_answers =
+            vec![(PoolView::ComplianceConfig, None), (PoolView::SafetyHooks, None)];
+
+        let books = books(FakeNode::new(vec![listing])).await;
+
+        assert_eq!(books.keys().collect::<Vec<_>>(), [&id(1).to_string()]);
+    }
+
+    /// A pool of any other code version is not quoted, whatever its hook views answer: what a
+    /// fill of it asks, and of which contract, is not known here. Another listing of the front
+    /// is quoted.
+    #[rstest]
+    #[case(0)]
+    #[case(4)]
+    #[case(6)]
+    #[case(u32::MAX)]
+    #[tokio::test]
+    async fn a_listing_whose_pool_is_of_an_unknown_version_is_not_quoted(#[case] version: u32) {
+        let mut unknown = FakeListing::weth_usdc(2);
+        unknown.pool_code_version = Some(version);
+
+        let books = books(FakeNode::new(vec![FakeListing::weth_usdc(1), unknown])).await;
+
+        assert_eq!(books.keys().collect::<Vec<_>>(), [&id(1).to_string()]);
+    }
+
+    /// A pool is quoted only where its code version and, on the current version, both its hook
+    /// views answered whole and clean: a call that failed, an answer shorter or longer than the
+    /// view's own, or one whose words are not the view's (an address, a mask or a type out of
+    /// range, an array placed or counted otherwise) is no answer, and the listing is not quoted
+    /// at that poll. It costs no other listing its quote, and never fails the poll.
+    #[rstest]
+    #[case::the_version_failing(PoolView::CodeVersion, None)]
+    #[case::the_version_empty(PoolView::CodeVersion, Some(Vec::new()))]
+    #[case::the_version_short(PoolView::CodeVersion, Some(vec![0; 31]))]
+    #[case::the_version_over_long(PoolView::CodeVersion, Some(answer(&[word(5), word(0)])))]
+    #[case::the_version_past_32_bits(PoolView::CodeVersion, Some(answer(&[word((1 << 32) | 5)])))]
+    #[case::the_compliance_hook_failing(PoolView::ComplianceConfig, None)]
+    #[case::the_compliance_hook_empty(PoolView::ComplianceConfig, Some(Vec::new()))]
+    #[case::the_compliance_hook_short(PoolView::ComplianceConfig, Some(answer(&[word(0), word(0)])))]
+    #[case::the_compliance_hook_over_long(PoolView::ComplianceConfig, Some(answer(&[word(0); 4])))]
+    #[case::a_compliance_hook_that_is_no_address(
+        PoolView::ComplianceConfig,
+        Some(answer(&[word(1) << 160, word(0), word(0)]))
+    )]
+    #[case::a_mask_of_an_unknown_action(
+        PoolView::ComplianceConfig,
+        Some(answer(&[word(0), word(0x40), word(0)]))
+    )]
+    #[case::a_hook_type_unknown(PoolView::ComplianceConfig, Some(answer(&[word(0), word(0), word(2)])))]
+    #[case::the_safety_hooks_failing(PoolView::SafetyHooks, None)]
+    #[case::the_safety_hooks_empty(PoolView::SafetyHooks, Some(Vec::new()))]
+    #[case::the_safety_hooks_short(PoolView::SafetyHooks, Some(answer(&[word(32)])))]
+    #[case::the_safety_hooks_over_long(
+        PoolView::SafetyHooks,
+        Some(answer(&[word(32), word(0), word(0)]))
+    )]
+    #[case::the_safety_hooks_placed_elsewhere(
+        PoolView::SafetyHooks,
+        Some(answer(&[word(64), word(0), word(0)]))
+    )]
+    #[case::fewer_safety_hooks_than_counted(PoolView::SafetyHooks, Some(answer(&[word(32), word(1)])))]
+    #[tokio::test]
+    async fn a_listing_whose_pool_does_not_answer_whole_is_not_quoted(
+        #[case] view: PoolView,
+        #[case] answered: Option<Vec<u8>>,
+    ) {
+        let mut odd = FakeListing::weth_usdc(2);
+        odd.pool_answers = vec![(view, answered)];
+
+        let books = books(FakeNode::new(vec![FakeListing::weth_usdc(1), odd])).await;
+
+        assert_eq!(books.keys().collect::<Vec<_>>(), [&id(1).to_string()]);
+    }
+
+    /// A pool's hooks are read at every poll, at the block its door's quotes are: a listing
+    /// quoted at one poll is not at the next, once its pool's owner has set a hook, and is
+    /// again once the hook is gone. The other listing is quoted at each.
+    #[rstest]
+    #[case::a_safety_hook(|listing: &mut FakeListing| listing.safety_hooks = vec![HOOK])]
+    #[case::a_hook_screening_the_recipient(|listing: &mut FakeListing| {
+        listing.compliance = (HOOK, SWAP_RECIPIENT, FULL);
+    })]
+    #[tokio::test]
+    async fn a_hook_set_between_two_polls_ends_the_listings_quote(
+        #[case] hook: fn(&mut FakeListing),
+    ) {
+        let node = FakeNode::new(vec![FakeListing::weth_usdc(1), FakeListing::weth_usdc(2)]);
+        let now = node.timestamp * 1000;
+        let node = Arc::new(std::sync::Mutex::new(node));
+        let server = FakeNode::spawn_shared(Arc::clone(&node)).await;
+        let source = source(&server.url(), book_config(), now);
+        let (other, both) = (
+            BTreeSet::from([id(1).to_string()]),
+            BTreeSet::from([id(1).to_string(), id(2).to_string()]),
+        );
+
+        assert_eq!(quoted_by(&source).await, both);
+
+        hook(&mut node.lock().unwrap().listings[1]);
+        assert_eq!(quoted_by(&source).await, other);
+
+        node.lock().unwrap().listings[1] = FakeListing::weth_usdc(2);
+        assert_eq!(quoted_by(&source).await, both);
     }
 
     /// A door is where its code lands under the configured factory and its listing id, whatever
@@ -7287,6 +7492,67 @@ mod tests {
             assert_eq!(again, sampled);
         }
 
+        /// On Ethereum too a listing is quoted only where its pool is of a known code version
+        /// and has no hook a fill asks, and another listing is quoted beside it. Each pool is
+        /// asked its three views in the next block, with its door's quotes.
+        #[rstest]
+        #[case::a_safety_hook(|listing: &mut FakeListing| listing.safety_hooks = vec![HOOK])]
+        #[case::a_hook_screening_the_caller(|listing: &mut FakeListing| {
+            listing.compliance = (HOOK, SWAP_CALLER, FULL);
+        })]
+        #[case::an_unknown_version(|listing: &mut FakeListing| {
+            listing.pool_code_version = Some(6);
+        })]
+        #[case::hooks_that_do_not_answer(|listing: &mut FakeListing| {
+            listing.pool_answers = vec![(PoolView::SafetyHooks, None)];
+        })]
+        #[tokio::test]
+        async fn an_ethereum_listing_whose_pool_has_a_hook_a_fill_asks_is_not_quoted(
+            #[case] hook: fn(&mut FakeListing),
+        ) {
+            let mut hooked = FakeListing::ethereum(2);
+            hook(&mut hooked);
+            let listings = vec![FakeListing::ethereum(1), hooked];
+            let node = FakeNode::ethereum(listings.clone());
+            let views = Arc::clone(&node.pool_views);
+
+            let books = fetch_with(node, vec![next_map(&[(1, false), (2, false)])], NOW_MS)
+                .await
+                .unwrap();
+
+            assert_eq!(served(&books, &listings), [1]);
+            assert_eq!(views.load(Ordering::SeqCst), 6);
+        }
+
+        /// A pool's hooks are read with its door's quotes at every head: a listing quoted at one
+        /// head is not at the next, where its pool's owner has set a hook, nor at the polls
+        /// after it at that head, which ask no door. It is quoted again at the head the hook is
+        /// gone at. The other listings are quoted at each.
+        #[tokio::test]
+        async fn a_hook_set_at_a_new_head_ends_the_listings_quote() {
+            let (listings, map) = reuse_fixture();
+            let polled = Polled::new(FakeNode::ethereum(listings), map).await;
+            let first = id(1).to_string();
+
+            let sampled = published(&polled.source).await;
+            assert!(sampled.contains_key(&first));
+
+            head_moves_on(&polled, 1);
+            polled.node.lock().unwrap().listings[0].safety_hooks = vec![HOOK];
+            let hooked = published(&polled.source).await;
+            assert!(!hooked.contains_key(&first), "quoted with a safety hook on its pool");
+            assert_eq!(hooked.len(), sampled.len() - 1);
+            let reuses = polled.reuses();
+            assert_eq!(published(&polled.source).await, hooked);
+            assert_eq!(polled.reuses(), reuses + 1, "a poll at the head it read asked a door");
+
+            head_moves_on(&polled, 1);
+            polled.node.lock().unwrap().listings[0].safety_hooks = Vec::new();
+            let again = published(&polled.source).await;
+            assert!(again.contains_key(&first));
+            assert_eq!(again.len(), sampled.len());
+        }
+
         /// The node's head `blocks` further on, with its makers' updates for the block after it
         /// and the wall clock.
         fn head_moves_on(polled: &Polled, blocks: u64) {
@@ -8016,7 +8282,8 @@ mod tests {
             /// and quotes the least, valid for the next block, until that block's 450 ms less
             /// the 100 ms landing allowance, or where the listing and the word carry, the block
             /// after's too. Sent direct, BNB Chain's default: the fallback router's figures are
-            /// Ethereum's.
+            /// Ethereum's. Its pool is asked its code version, its compliance hook and its
+            /// safety hooks with the quotes at each of the next block's two seconds: six calls.
             #[rstest]
             #[case::the_next_block(false, HEAD_MS + 450 + 1 - 100)]
             #[case::through_the_block_after(true, HEAD_MS + 900 + 1 - 100)]
@@ -8031,14 +8298,12 @@ mod tests {
                     aging: FakeAging { bid_drift: 10, ..FakeAging::default() },
                     ..FakeListing::ethereum(1)
                 };
+                let node = FakeNode::bnb_second(vec![listing.clone()]);
+                let views = Arc::clone(&node.pool_views);
 
-                let books = bnb_fetch(
-                    FakeNode::bnb_second(vec![listing.clone()]),
-                    vec![bnb_map(&[(1, carries)])],
-                    NOW_MS,
-                )
-                .await
-                .unwrap();
+                let books = bnb_fetch(node, vec![bnb_map(&[(1, carries)])], NOW_MS)
+                    .await
+                    .unwrap();
 
                 let state = state_for(&books, &listing);
                 let bid = samples(state, SwapDirection::BaseToQuote);
@@ -8051,6 +8316,7 @@ mod tests {
                         .unix_ms,
                     until_ms
                 );
+                assert_eq!(views.load(Ordering::SeqCst), 6);
                 assert_eq!(state.gas_chain, GasChain::Bnb);
                 assert!(!state.through_fallback);
                 let book = books.values().next().unwrap();

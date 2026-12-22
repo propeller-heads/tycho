@@ -275,6 +275,11 @@ sol! {
         returns (uint256 fillableAmountIn, uint256 amountOut);
     function balanceOf(address account) external view returns (uint256);
     function poolCodeVersion() external pure returns (uint32);
+    /// A pool's compliance hook, the actions it screens and its type, as a pool of code version 5
+    /// answers them: three words.
+    function complianceConfig() external view returns (address hook, uint8 mask, uint8 hookType);
+    /// A pool's safety hooks, in order, as a pool of code version 5 answers them: none to four.
+    function safetyHooks() external view returns (address[] memory);
     /// The front's tip-taking quote of one listing, the one the door's `quote` asks: with bit 253
     /// of `tip` set, where the plan takes the credit route, the route's planned output tagged with
     /// bit 255, else the custody answer untagged.

@@ -33,10 +33,10 @@ use crate::{
         ladder::Ladder,
         overrides::{BEACON_GENESIS, SLOT_SECS, STATE_METHOD},
         reader::{
-            balanceOfCall, clockCall, deskCellOfCall, doorOfCall, doorViewCall,
-            poolCodeVersionCall, quoteCall, quoteFillableCall, quoteFromCall, BASECall,
-            CELL_CODEHASHCall, DOOR_CODEHASHCall, DoorView, FRONTCall, LISTINGCall, Timing,
-            IMPLEMENTATION_SLOT,
+            balanceOfCall, clockCall, complianceConfigCall, deskCellOfCall, doorOfCall,
+            doorViewCall, poolCodeVersionCall, quoteCall, quoteFillableCall, quoteFromCall,
+            safetyHooksCall, BASECall, CELL_CODEHASHCall, DOOR_CODEHASHCall, DoorView, FRONTCall,
+            LISTINGCall, Timing, IMPLEMENTATION_SLOT,
         },
         state::{
             CreditGas, DirectionGas, EfficientPropState, FillReads, GasChain, PairPlace,
@@ -547,6 +547,26 @@ pub(super) fn record_word_slot(id: u32, word: u64) -> U256 {
     U256::from_be_bytes(keccak256(key).0) + U256::from(word)
 }
 
+/// A view a listing's pool is asked beside its door's quotes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PoolView {
+    CodeVersion,
+    ComplianceConfig,
+    SafetyHooks,
+}
+
+impl PoolView {
+    /// The view a call of `selector` asks, if any.
+    fn of(selector: [u8; 4]) -> Option<Self> {
+        match selector {
+            poolCodeVersionCall::SELECTOR => Some(Self::CodeVersion),
+            complianceConfigCall::SELECTOR => Some(Self::ComplianceConfig),
+            safetyHooksCall::SELECTOR => Some(Self::SafetyHooks),
+            _ => None,
+        }
+    }
+}
+
 /// A listing the fake front has reserved, and its door.
 #[derive(Clone, Debug)]
 #[expect(
@@ -564,6 +584,15 @@ pub(super) struct FakeListing {
     pub pool_lacks: (bool, bool),
     /// What the pool answers to `poolCodeVersion()`; `None` reverts the call.
     pub pool_code_version: Option<u32>,
+    /// What the pool answers to `complianceConfig()`: its compliance hook, the mask of the
+    /// actions the hook screens (bit 1 a swap's caller, bit 2 its recipient) and the hook's type
+    /// (0 a list of depositors, 1 the full hook, which a swap asks). No hook by default.
+    pub compliance: (Address, u8, u8),
+    /// What the pool answers to `safetyHooks()`: none by default.
+    pub safety_hooks: Vec<Address>,
+    /// The views the pool answers otherwise than the fields above say, each with its answer's
+    /// bytes as they are, or `None` where the call reverts.
+    pub pool_answers: Vec<(PoolView, Option<Vec<u8>>)>,
     /// The base's index among its pool's tokens, `doorView`'s `baseIndex`: 0 where the base is
     /// the pool's token 0, whichever of the pair's two addresses it is.
     pub base_index: u8,
@@ -687,6 +716,9 @@ impl FakeListing {
             pool: own_pool(id),
             pool_lacks: (false, false),
             pool_code_version: Some(POOL_CODE_VERSION_CURRENT),
+            compliance: (Address::ZERO, 0, 0),
+            safety_hooks: Vec::new(),
+            pool_answers: Vec::new(),
             base_index: 0,
             quote_index: None,
             opened: true,
@@ -1031,6 +1063,9 @@ pub(super) struct FakeNode {
     pub door_quotes: Arc<AtomicUsize>,
     /// How many of those it was asked at a block named by its number, not its hash.
     pub door_quotes_by_number: Arc<AtomicUsize>,
+    /// How many views of a pool the node has answered: its code version, its compliance hook
+    /// and its safety hooks.
+    pub pool_views: Arc<AtomicUsize>,
     /// The runtime code of every implementation the front's slot may name.
     pub implementation_code: Vec<u8>,
     /// How many times the node was asked an account's code.
@@ -1298,6 +1333,7 @@ impl FakeNode {
             implementation_by_hash: None,
             door_quotes: Arc::default(),
             door_quotes_by_number: Arc::default(),
+            pool_views: Arc::default(),
             implementation_code: IMPLEMENTATION_CODE.to_vec(),
             code_reads: Arc::default(),
             gas_price_wei: BNB_GAS_PRICE_WEI,
@@ -1841,6 +1877,13 @@ impl FakeNode {
                         (block_overridden && overridden.is_some()),
                     "a door asked on Ethereum without the next block's overrides"
                 );
+                // A pool's hooks are read where its door's quotes are: in the next block.
+                assert!(
+                    !self.lands_in_block ||
+                        !self.is_pool_view(call) ||
+                        (block_overridden && overridden.is_some()),
+                    "a pool asked on Ethereum without the next block's overrides"
+                );
                 let answer = self.call(call.target, &call.callData, at, &landings);
                 Call3Result {
                     success: answer.is_some(),
@@ -1884,6 +1927,19 @@ impl FakeNode {
         self.listings
             .iter()
             .any(|listing| self.door_address(listing.id) == target)
+    }
+
+    /// Whether `call` asks one of the listings' pools one of its views.
+    fn is_pool_view(&self, call: &Call3) -> bool {
+        let view = call
+            .callData
+            .get(..4)
+            .and_then(|selector| <[u8; 4]>::try_from(selector).ok())
+            .and_then(PoolView::of);
+        view.is_some() &&
+            self.listings
+                .iter()
+                .any(|listing| listing.pool == call.target)
     }
 
     /// On Ethereum, whether listing's word fills at block `number`, as the front reads it: the
@@ -2111,13 +2167,32 @@ impl FakeNode {
             });
             return Some(U256::from(u8::from(!lacks)).abi_encode());
         }
-        if selector == poolCodeVersionCall::SELECTOR {
-            let version = self
+        if let Some(view) = PoolView::of(selector) {
+            // A pool asked one of its views answers as its listing says; an address that is no
+            // listing's pool reverts.
+            self.pool_views
+                .fetch_add(1, Ordering::SeqCst);
+            let listing = self
                 .listings
                 .iter()
-                .find(|listing| listing.pool == target)
-                .and_then(|listing| listing.pool_code_version);
-            return version.map(|version| U256::from(version).abi_encode());
+                .find(|listing| listing.pool == target)?;
+            if let Some((_, answer)) = listing
+                .pool_answers
+                .iter()
+                .find(|(answered, _)| *answered == view)
+            {
+                return answer.clone();
+            }
+            return match view {
+                PoolView::CodeVersion => listing
+                    .pool_code_version
+                    .map(|version| U256::from(version).abi_encode()),
+                PoolView::ComplianceConfig => {
+                    let (hook, mask, hook_type) = listing.compliance;
+                    Some((hook, U256::from(mask), U256::from(hook_type)).abi_encode())
+                }
+                PoolView::SafetyHooks => Some(listing.safety_hooks.abi_encode()),
+            };
         }
         let Some(listing) = self
             .listings
