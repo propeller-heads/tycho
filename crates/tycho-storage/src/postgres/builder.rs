@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use chrono::NaiveDateTime;
 use tokio::{sync::mpsc, task::JoinHandle};
 use tycho_common::{models::Chain, storage::StorageError};
@@ -6,9 +8,8 @@ use crate::{
     postgres,
     postgres::{
         cache::CachedGateway,
-        direct::DirectGateway,
+        instance::gateway::PostgresGatewayNew,
         pool::{spawn_status_gauges, DIRECT_POOL, EXTRACTION_POOL, POOL_STATUS_PERIOD, RPC_POOL},
-        PostgresGateway,
     },
 };
 
@@ -22,12 +23,15 @@ pub struct GatewayBuilder {
     component_index: bool,
 }
 
+#[cfg(old_gateway)]
 /// How often the token cache polls for token rows modified by other processes.
 const TOKEN_CACHE_REFRESH_PERIOD: std::time::Duration = std::time::Duration::from_secs(60);
 
+#[cfg(old_gateway)]
 /// How often the component index polls for new components and changed TVL.
 const COMPONENT_INDEX_REFRESH_PERIOD: std::time::Duration = std::time::Duration::from_secs(1);
 
+#[cfg(old_gateway)]
 /// How often the component index reads all components and TVL again, to correct what the polls
 /// cannot see (see the `component_index` module docs).
 const COMPONENT_INDEX_FULL_RELOAD_INTERVAL: std::time::Duration =
@@ -98,30 +102,20 @@ impl GatewayBuilder {
         postgres::ensure_protocol_systems(&self.protocol_systems, &mut conn).await;
         drop(conn);
 
-        let inner_gw = PostgresGateway::new(
-            pool.clone(),
-            self.retention_horizon,
-            self.token_cache
-                .then_some(self.chains.as_slice()),
-            self.component_index
-                .then(|| self.single_chain())
-                .transpose()?,
-        )
-        .await?;
-        spawn_refresh_tasks(&inner_gw, &pool);
+        let instance_gw =
+            Arc::new(PostgresGatewayNew::new(pool.clone(), self.retention_horizon).await?);
         spawn_status_gauges(pool.clone(), EXTRACTION_POOL, POOL_STATUS_PERIOD);
         let (tx, rx) = mpsc::channel(10);
         let write_executor = postgres::cache::DBCacheWriteExecutor::new(
             chain.to_string(),
-            chain,
             pool.clone(),
-            inner_gw.clone(),
+            instance_gw.clone(),
             rx,
         )
         .await;
         let handle = write_executor.run();
 
-        let cached_gw = CachedGateway::new(tx, pool.clone(), inner_gw.clone());
+        let cached_gw = CachedGateway::new(tx, pool.clone(), instance_gw);
         Ok((cached_gw, handle))
     }
 
@@ -132,7 +126,7 @@ impl GatewayBuilder {
     pub async fn build_with_rpc_gateway(
         self,
     ) -> Result<(CachedGateway, CachedGateway, JoinHandle<()>), StorageError> {
-        let rpc_pool = postgres::new_pool(&self.database_url)?;
+        let rpc_pool = postgres::new_rpc_pool(&self.database_url)?;
         let (extraction_gw, writer) = self.build().await?;
         spawn_status_gauges(rpc_pool.clone(), RPC_POOL, POOL_STATUS_PERIOD);
         let rpc_gw = extraction_gw.with_pool(rpc_pool, RPC_POOL);
@@ -141,27 +135,18 @@ impl GatewayBuilder {
 
     pub async fn build_gw(self) -> Result<CachedGateway, StorageError> {
         let pool = postgres::connect(&self.database_url).await?;
-
-        let inner_gw = PostgresGateway::new(
-            pool.clone(),
-            self.retention_horizon,
-            self.token_cache
-                .then_some(self.chains.as_slice()),
-            self.component_index
-                .then(|| self.single_chain())
-                .transpose()?,
-        )
-        .await?;
-        spawn_refresh_tasks(&inner_gw, &pool);
+        let instance_gw =
+            Arc::new(PostgresGatewayNew::new(pool.clone(), self.retention_horizon).await?);
         let (tx, _) = mpsc::channel(10);
 
-        let cached_gw = CachedGateway::new(tx, pool.clone(), inner_gw);
-        Ok(cached_gw)
+        Ok(CachedGateway::new(tx, pool, instance_gw))
     }
 
-    pub async fn build_direct_gw(self) -> Result<DirectGateway, StorageError> {
+    /// Builds a gateway for request handling, with no database writer.
+    pub async fn build_direct_gw(self) -> Result<CachedGateway, StorageError> {
         let chain = self.single_chain()?;
-        let pool = postgres::connect(&self.database_url).await?;
+        let pool = postgres::new_rpc_pool(&self.database_url)?;
+        postgres::run_migrations(&self.database_url);
         let mut conn = pool
             .get()
             .await
@@ -170,24 +155,16 @@ impl GatewayBuilder {
         postgres::ensure_protocol_systems(&self.protocol_systems, &mut conn).await;
         drop(conn);
 
-        let inner_gw = PostgresGateway::new(
-            pool.clone(),
-            self.retention_horizon,
-            self.token_cache
-                .then_some(self.chains.as_slice()),
-            self.component_index
-                .then(|| self.single_chain())
-                .transpose()?,
-        )
-        .await?;
-        spawn_refresh_tasks(&inner_gw, &pool);
+        let instance_gw =
+            Arc::new(PostgresGatewayNew::new(pool.clone(), self.retention_horizon).await?);
         spawn_status_gauges(pool.clone(), DIRECT_POOL, POOL_STATUS_PERIOD);
+        let (tx, _) = mpsc::channel(10);
 
-        let direct_gw = DirectGateway::new(pool.clone(), inner_gw, chain);
-        Ok(direct_gw)
+        Ok(CachedGateway::new(tx, pool.clone(), instance_gw).with_pool(pool, DIRECT_POOL))
     }
 }
 
+#[cfg(old_gateway)]
 fn spawn_refresh_tasks(
     gateway: &PostgresGateway,
     pool: &diesel_async::pooled_connection::deadpool::Pool<diesel_async::AsyncPgConnection>,
@@ -208,10 +185,26 @@ fn spawn_refresh_tasks(
 mod test_serial_db {
     use std::time::Duration;
 
-    use diesel_async::{pooled_connection::deadpool::Pool, AsyncPgConnection};
+    use diesel::{sql_query, sql_types::Text, QueryableByName};
+    use diesel_async::{pooled_connection::deadpool::Pool, AsyncPgConnection, RunQueryDsl};
 
     use super::*;
     use crate::postgres::testing::run_against_db;
+
+    #[derive(QueryableByName)]
+    struct PlanCacheMode {
+        #[diesel(sql_type = Text)]
+        plan_cache_mode: String,
+    }
+
+    async fn plan_cache_mode(pool: &Pool<AsyncPgConnection>) -> String {
+        let mut conn = pool.get().await.unwrap();
+        sql_query("SHOW plan_cache_mode")
+            .get_result::<PlanCacheMode>(&mut conn)
+            .await
+            .unwrap()
+            .plan_cache_mode
+    }
 
     #[tokio::test]
     async fn build_with_rpc_gateway_keeps_request_connections_apart_serial_db() {
@@ -223,6 +216,9 @@ mod test_serial_db {
                 .await
                 .expect("gateways should build");
             let rpc_pool = rpc_gw.pool();
+
+            assert_eq!(plan_cache_mode(rpc_pool).await, "force_custom_plan");
+            assert_eq!(plan_cache_mode(extraction_gw.pool()).await, "auto");
 
             // Requests hold every request connection; extraction still connects at once.
             let connect = |pool: &Pool<AsyncPgConnection>| {
@@ -243,6 +239,22 @@ mod test_serial_db {
                 held.push(connect(rpc_pool).await);
             }
             held.push(connect(extraction_gw.pool()).await);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn build_direct_gw_forces_custom_plans_serial_db() {
+        run_against_db(|_| async move {
+            let db_url = std::env::var("DATABASE_URL").expect("Database URL must be set");
+            let direct_gw = GatewayBuilder::new(&db_url)
+                .set_chains(&[Chain::Ethereum])
+                .build_direct_gw()
+                .await
+                .expect("gateway should build");
+
+            assert_eq!(plan_cache_mode(direct_gw.pool()).await, "force_custom_plan");
+            assert_eq!(direct_gw.pool_label(), DIRECT_POOL);
         })
         .await;
     }

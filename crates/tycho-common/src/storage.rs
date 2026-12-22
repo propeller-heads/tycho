@@ -20,7 +20,7 @@ use crate::{
             ComponentBalance, ComponentPause, PauseRecord, ProtocolComponent,
             ProtocolComponentState, ProtocolComponentStateDelta, QualityRange, UnpauseRecord,
         },
-        token::Token,
+        token::{Token, TokenOwner},
         Address, Balance, BlockHash, Chain, Code, CodeHash, ComponentId, ContractId, EntryPointId,
         ExtractionState, PaginationParams, ProtocolSystem, ProtocolType, StoreKey, StoreVal,
         TxHash,
@@ -141,21 +141,6 @@ pub trait ChainGateway {
     /// # Returns
     /// - An Ok result containing the transaction. Might fail if the transaction does not exist yet.
     async fn get_tx(&self, hash: &TxHash) -> Result<Transaction, StorageError>;
-
-    /// Reverts the blockchain storage to a previous version.
-    ///
-    /// Reverting state signifies deleting database history. Only the main branch will be kept.
-    ///
-    /// Blocks that are greater than the provided block (`to`) are deleted and any versioned rows
-    /// which were invalidated in the deleted blocks are updated to be valid again.
-    ///
-    /// # Parameters
-    /// - `to` The version to revert to. Given a block uses VersionKind::Last behaviour.
-    /// - `db` The database gateway.
-    ///
-    /// # Returns
-    /// - An Ok if the revert is successful, or a `StorageError` if not.
-    async fn revert_state(&self, to: &BlockIdentifier) -> Result<(), StorageError>;
 }
 
 /// Store and retrieve state of Extractors.
@@ -311,24 +296,19 @@ pub trait ProtocolGateway {
         ids: &[&str],
     ) -> Result<HashMap<ComponentId, ProtocolSystem>, StorageError>;
 
-    /// Retrieves owners of tokens
-    ///
-    /// Queries for owners (protocol components) of tokens that have a certain minimum
-    /// balance and returns a maximum aggregate of those in case there are multiple
-    /// owners.
+    /// Returns, per token, the component with the largest balance of the token, and the
+    /// component's protocol system.
     ///
     /// # Parameters
-    /// - `chain` The chain of the component
-    /// - `tokens` The tokens to query for, any component with at least one of these tokens is
-    ///   returned.
-    /// - `min_balance` A minimum balance we expect the component to have on any of the tokens
-    ///   mentioned in `tokens`.
+    /// - `chain`: the chain of the components.
+    /// - `tokens`: the tokens to find owners for. A token without a matching balance is absent.
+    /// - `min_balance`: only balances whose float value is at least this.
     async fn get_token_owners(
         &self,
         chain: &Chain,
         tokens: &[Address],
         min_balance: Option<f64>,
-    ) -> Result<HashMap<Address, (ComponentId, Bytes)>, StorageError>;
+    ) -> Result<HashMap<Address, TokenOwner>, StorageError>;
 
     async fn add_protocol_components(&self, new: &[ProtocolComponent]) -> Result<(), StorageError>;
 
@@ -478,9 +458,17 @@ pub trait ProtocolGateway {
         target_version: &BlockOrTimestamp,
     ) -> Result<Vec<ComponentBalance>, StorageError>;
 
+    /// Retrieve the token balances of protocol components, keyed by component id and token.
+    ///
+    /// # Parameters
+    /// - `chain` The chain of the components.
+    /// - `system` Only components of this protocol system.
+    /// - `ids` Only components with these ids.
+    /// - `version` The version of the balances. The latest version if `None`.
     async fn get_component_balances(
         &self,
         chain: &Chain,
+        system: &str,
         ids: Option<&[&str]>,
         version: Option<&Version>,
     ) -> Result<HashMap<String, HashMap<Bytes, ComponentBalance>>, StorageError>;
@@ -514,6 +502,7 @@ pub trait ProtocolGateway {
     /// # Parameters
     /// - `chain` The chain for which to retrieve the total value locked
     /// - `system` The protocol system for which to retrieve the total value locked
+    /// - `allowed` Without `system`, only the TVL of these protocol systems. `None` means all.
     /// - `ids` The ids of the components to retrieve the total value locked for
     /// - `pagination_params` Optional pagination parameters to control the number of results.
     ///
@@ -523,6 +512,7 @@ pub trait ProtocolGateway {
         &self,
         chain: &Chain,
         system: Option<String>,
+        allowed: Option<&HashSet<String>>,
         ids: Option<&[&str]>,
         pagination_params: Option<&PaginationParams>,
     ) -> Result<WithTotal<HashMap<String, f64>>, StorageError>;
@@ -713,12 +703,15 @@ pub trait ContractStateGateway {
     ///
     /// # Parameters
     /// - `id` The identifier for the contract.
+    /// - `protocol_system`: the protocol system whose copy of the contracts to read. A contract can
+    ///   exist in the instances of several protocol systems.
     /// - `version` Version at which to retrieve state for. None retrieves the latest state.
     /// - `include_slots`: Flag to determine whether to include slot changes. If set to `true`, it
     ///   includes storage slot.
     async fn get_contract(
         &self,
         id: &ContractId,
+        protocol_system: &str,
         version: Option<&Version>,
         include_slots: bool,
     ) -> Result<Account, StorageError>;
@@ -731,6 +724,8 @@ pub trait ContractStateGateway {
     ///
     /// # Parameters:
     /// - `chain`: The blockchain where the contracts reside.
+    /// - `protocol_system`: the protocol system whose copy of the contracts to read. A contract can
+    ///   exist in the instances of several protocol systems.
     /// - `addresses`: Filter for specific addresses. If set to `None`, it retrieves all indexed
     ///   contracts in the chain.
     /// - `version`: Version at which to retrieve state for. If set to `None`, it retrieves the
@@ -745,6 +740,7 @@ pub trait ContractStateGateway {
     async fn get_contracts(
         &self,
         chain: &Chain,
+        protocol_system: &str,
         addresses: Option<&[Address]>,
         version: Option<&Version>,
         include_slots: bool,
@@ -863,6 +859,8 @@ pub trait ContractStateGateway {
     ///
     /// # Parameters
     /// - `chain` The chain of the account balances
+    /// - `protocol_system`: the protocol system whose copy of the accounts to read. An account can
+    ///   exist in the instances of several protocol systems.
     /// - `accounts` The accounts to query for. If set to `None`, it retrieves balances for all
     ///   indexed
     ///  accounts in the chain.
@@ -871,6 +869,7 @@ pub trait ContractStateGateway {
     async fn get_account_balances(
         &self,
         chain: &Chain,
+        protocol_system: &str,
         accounts: Option<&[Address]>,
         version: Option<&Version>,
     ) -> Result<HashMap<Address, HashMap<Address, AccountBalance>>, StorageError>;

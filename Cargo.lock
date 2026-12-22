@@ -10221,7 +10221,6 @@ dependencies = [
  "hex",
  "itertools 0.12.1",
  "lazy_static",
- "lru 0.16.4",
  "metrics",
  "num-bigint",
  "pretty_assertions",

@@ -955,9 +955,9 @@ pub struct StateRequestBody {
     #[serde(alias = "contractIds")]
     #[schema(value_type=Option<Vec<String>>)]
     pub contract_ids: Option<Vec<Bytes>>,
-    /// Does not filter response, only required to correctly apply unconfirmed state
-    /// from ReorgBuffers
-    #[serde(alias = "protocolSystem", default)]
+    /// Name of the protocol system of the contracts. Required. Selects the extractor whose
+    /// unconfirmed state applies.
+    #[serde(alias = "protocolSystem")]
     pub protocol_system: String,
     #[serde(default = "VersionParam::default")]
     pub version: VersionParam,
@@ -1563,12 +1563,13 @@ pub struct ProtocolStateRequestBody {
 impl_pagination_limits!(ProtocolStateRequestBody, compressed = 360, uncompressed = 100);
 
 impl ProtocolStateRequestBody {
-    pub fn id_filtered<I, T>(ids: I) -> Self
+    pub fn id_filtered<I, T>(system: &str, ids: I) -> Self
     where
         I: IntoIterator<Item = T>,
         T: Into<String>,
     {
         Self {
+            protocol_system: system.to_string(),
             protocol_ids: Some(
                 ids.into_iter()
                     .map(Into::into)
@@ -1658,7 +1659,8 @@ impl<'de> Deserialize<'de> for ProtocolStateRequestBody {
 
                 Ok(ProtocolStateRequestBody {
                     protocol_ids,
-                    protocol_system: protocol_system.unwrap_or_default(),
+                    protocol_system: protocol_system
+                        .ok_or_else(|| de::Error::missing_field("protocol_system"))?,
                     version: version.unwrap_or_else(VersionParam::default),
                     chain: chain.unwrap_or_else(Chain::default),
                     include_balances: include_balances.unwrap_or(true),
@@ -1795,8 +1797,9 @@ impl From<models::blockchain::DCIUpdate> for DCIUpdate {
 pub struct ComponentTvlRequestBody {
     #[serde(default)]
     pub chain: Chain,
-    /// Filters protocol components by protocol system
-    /// Useful when `component_ids` is omitted to fetch all components under a specific system.
+    /// Name of the protocol system whose components' TVL is returned. Optional: without it, or
+    /// with an empty or blank value, the TVL of all active protocol systems, limited to the
+    /// plan's protocol systems on a restricted plan.
     #[serde(alias = "protocolSystem")]
     pub protocol_system: Option<String>,
     #[serde(default)]
@@ -2127,27 +2130,6 @@ pub struct TracedEntryPointRequestResponse {
     pub traced_entry_points:
         HashMap<ComponentId, Vec<(EntryPointWithTracingParams, TracingResult)>>,
     pub pagination: PaginationResponse,
-}
-
-#[derive(Serialize, Deserialize, Debug, Default, PartialEq, ToSchema, Eq, Clone)]
-pub struct AddEntryPointRequestBody {
-    #[serde(default)]
-    pub chain: Chain,
-    #[schema(value_type=String)]
-    #[serde(default)]
-    pub block_hash: Bytes,
-    /// The map of component ids to their tracing params to insert
-    #[schema(value_type = Vec<(String, Vec<EntryPointWithTracingParams>)>)]
-    pub entry_points_with_tracing_data: Vec<(ComponentId, Vec<EntryPointWithTracingParams>)>,
-}
-
-#[derive(Serialize, PartialEq, ToSchema, Eq, Clone, Debug, Deserialize)]
-pub struct AddEntryPointRequestResponse {
-    /// Map of protocol component id to a list of a tuple containing each entry point with its
-    /// tracing parameters and its corresponding tracing results.
-    #[schema(value_type = HashMap<String, Vec<(EntryPointWithTracingParams, TracingResult)>>)]
-    pub traced_entry_points:
-        HashMap<ComponentId, Vec<(EntryPointWithTracingParams, TracingResult)>>,
 }
 
 /// Admin request to pause components of one protocol system on the indexer's chain.
@@ -2558,6 +2540,7 @@ mod test {
         "__CONTRACT_IDS__": [
             "0xb4eccE46b8D4e4abFd03C9B806276A6735C9c092"
         ],
+        "__PROTOCOL_SYSTEM__": "uniswap_v2",
         "version": {
             "timestamp": "2069-01-01T04:20:00",
             "block": {
@@ -2569,13 +2552,32 @@ mod test {
     }
     "#;
 
-        let json_str_snake = json_common.replace("\"__CONTRACT_IDS__\"", "\"contract_ids\"");
-        let json_str_camel = json_common.replace("\"__CONTRACT_IDS__\"", "\"contractIds\"");
+        let json_str_snake = json_common
+            .replace("\"__CONTRACT_IDS__\"", "\"contract_ids\"")
+            .replace("\"__PROTOCOL_SYSTEM__\"", "\"protocol_system\"");
+        let json_str_camel = json_common
+            .replace("\"__CONTRACT_IDS__\"", "\"contractIds\"")
+            .replace("\"__PROTOCOL_SYSTEM__\"", "\"protocolSystem\"");
 
         let snake: StateRequestBody = serde_json::from_str(&json_str_snake).unwrap();
         let camel: StateRequestBody = serde_json::from_str(&json_str_camel).unwrap();
 
         assert_eq!(snake, camel);
+        assert_eq!(snake.protocol_system, "uniswap_v2");
+    }
+
+    #[test]
+    fn test_parse_state_request_without_protocol_system_fails() {
+        let err = serde_json::from_str::<StateRequestBody>(
+            r#"{"contract_ids": ["0xb4eccE46b8D4e4abFd03C9B806276A6735C9c092"]}"#,
+        )
+        .unwrap_err();
+
+        assert!(
+            err.to_string()
+                .contains("missing field `protocol_system`"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]
@@ -2696,6 +2698,25 @@ mod test {
     }
     "#
     )]
+    #[case(
+        r#"
+    {
+        "protocolIds": [
+            "0xb4eccE46b8D4e4abFd03C9B806276A6735C9c092"
+        ],
+        "protocolSystem": "uniswap_v2",
+        "include_balances": false,
+        "version": {
+            "timestamp": "2069-01-01T04:20:00",
+            "block": {
+                "hash": "0x24101f9cb26cd09425b52da10e8c2f56ede94089a8bbe0f31f1cda5f4daa52c4",
+                "number": 213,
+                "chain": "ethereum"
+            }
+        }
+    }
+    "#
+    )]
     fn test_parse_protocol_state_request(#[case] json_str: &str) {
         let result: ProtocolStateRequestBody = serde_json::from_str(json_str).unwrap();
 
@@ -2726,6 +2747,16 @@ mod test {
         assert_eq!(result, expected);
     }
 
+    #[test]
+    fn test_parse_protocol_state_request_without_protocol_system_fails() {
+        let result = serde_json::from_str::<ProtocolStateRequestBody>(
+            r#"{"protocol_ids": ["0xb4eccE46b8D4e4abFd03C9B806276A6735C9c092"]}"#,
+        );
+
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("missing field `protocol_system`"), "{message}");
+    }
+
     #[rstest]
     #[case::with_protocol_ids(vec![ProtocolId { id: "id1".to_string(), chain: Chain::Ethereum }, ProtocolId { id: "id2".to_string(), chain: Chain::Ethereum }], vec!["id1".to_string(), "id2".to_string()])]
     #[case::with_strings(vec!["id1".to_string(), "id2".to_string()], vec!["id1".to_string(), "id2".to_string()])]
@@ -2733,9 +2764,10 @@ mod test {
     where
         T: Into<String> + Clone,
     {
-        let request_body = ProtocolStateRequestBody::id_filtered(input_ids);
+        let request_body = ProtocolStateRequestBody::id_filtered("uniswap_v2", input_ids);
 
         assert_eq!(request_body.protocol_ids, Some(expected_ids));
+        assert_eq!(request_body.protocol_system, "uniswap_v2");
     }
 
     fn create_models_block_changes() -> crate::models::blockchain::BlockAggregatedChanges {

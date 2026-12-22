@@ -17,7 +17,7 @@ use tycho_common::{
             ComponentBalance, ComponentPause, PauseRecord, ProtocolComponent,
             ProtocolComponentState, ProtocolComponentStateDelta, QualityRange, UnpauseRecord,
         },
-        token::Token,
+        token::{Token, TokenOwner},
         Address, Chain, ComponentId, ContractId, EntryPointId, ExtractionState, PaginationParams,
         ProtocolSystem, ProtocolType, TxHash,
     },
@@ -54,7 +54,6 @@ mod gateway_mock {
             async fn get_block(&self, id: &BlockIdentifier) -> Result<Block, StorageError>;
             async fn upsert_tx(&self, new: &[Transaction]) -> Result<(), StorageError>;
             async fn get_tx(&self, hash: &TxHash) -> Result<Transaction, StorageError>;
-            async fn revert_state(&self, to: &BlockIdentifier) -> Result<(), StorageError>;
         }
 
         impl EntryPointGateway for Gateway {
@@ -219,10 +218,11 @@ mod gateway_mock {
         }
 
         impl ContractStateGateway for Gateway {
-            fn get_contract<'life0, 'life1, 'life2, 'async_trait>(
+            fn get_contract<'life0, 'life1, 'life2, 'life3, 'async_trait>(
                 &'life0 self,
                 id: &'life1 ContractId,
-                version: Option<&'life2 Version>,
+                protocol_system: &'life2 str,
+                version: Option<&'life3 Version>,
                 include_slots: bool,
             ) -> ::core::pin::Pin<
                 Box<
@@ -235,16 +235,18 @@ mod gateway_mock {
                 'life0: 'async_trait,
                 'life1: 'async_trait,
                 'life2: 'async_trait,
+                'life3: 'async_trait,
                 Self: 'async_trait;
 
             #[allow(clippy::type_complexity, reason = "signature expanded from `async_trait` inside `mock!` input, which does not accept `expect`")]
-            fn get_contracts<'life0, 'life1, 'life2, 'life3, 'life4, 'async_trait>(
+            fn get_contracts<'life0, 'life1, 'life2, 'life3, 'life4, 'life5, 'async_trait>(
                 &'life0 self,
                 chain: &'life1 Chain,
-                addresses: Option<&'life2 [Address]>,
-                version: Option<&'life3 Version>,
+                protocol_system: &'life2 str,
+                addresses: Option<&'life3 [Address]>,
+                version: Option<&'life4 Version>,
                 include_slots: bool,
-                pagination_params: Option<&'life4 PaginationParams>,
+                pagination_params: Option<&'life5 PaginationParams>,
             ) -> ::core::pin::Pin<
                 Box<
                     dyn ::core::future::Future<
@@ -258,6 +260,7 @@ mod gateway_mock {
                 'life2: 'async_trait,
                 'life3: 'async_trait,
                 'life4: 'async_trait,
+                'life5: 'async_trait,
                 Self: 'async_trait;
 
             fn insert_contract<'life0, 'life1, 'async_trait>(
@@ -343,11 +346,12 @@ mod gateway_mock {
                 Self: 'async_trait;
 
             #[allow(clippy::type_complexity, reason = "signature expanded from `async_trait` inside `mock!` input, which does not accept `expect`")]
-            fn get_account_balances<'life0, 'life1, 'life2, 'life3, 'async_trait>(
+            fn get_account_balances<'life0, 'life1, 'life2, 'life3, 'life4, 'async_trait>(
                 &'life0 self,
                 chain: &'life1 Chain,
-                accounts: Option<&'life2 [Address]>,
-                version: Option<&'life3 Version>,
+                protocol_system: &'life2 str,
+                accounts: Option<&'life3 [Address]>,
+                version: Option<&'life4 Version>,
             ) -> ::core::pin::Pin<
                 Box<
                     dyn ::core::future::Future<
@@ -360,6 +364,7 @@ mod gateway_mock {
                 'life1: 'async_trait,
                 'life2: 'async_trait,
                 'life3: 'async_trait,
+                'life4: 'async_trait,
                 Self: 'async_trait;
 
         }
@@ -419,7 +424,7 @@ mod gateway_mock {
                 Box<
                     dyn ::core::future::Future<
                         Output = Result<
-                            HashMap<Address, (ComponentId, Bytes)>,
+                            HashMap<Address, TokenOwner>,
                             StorageError,
                         >,
                     > + ::core::marker::Send + 'async_trait,
@@ -630,11 +635,12 @@ mod gateway_mock {
                 Self: 'async_trait;
 
             #[allow(clippy::type_complexity, reason = "signature expanded from `async_trait` inside `mock!` input, which does not accept `expect`")]
-            fn get_component_balances<'life0, 'life1, 'life2, 'life3, 'life4, 'async_trait>(
+            fn get_component_balances<'life0, 'life1, 'life2, 'life3, 'life4, 'life5, 'async_trait>(
                 &'life0 self,
                 chain: &'life1 Chain,
-                ids: Option<&'life2 [&'life3 str]>,
-                version: Option<&'life4 Version>,
+                system: &'life2 str,
+                ids: Option<&'life3 [&'life4 str]>,
+                version: Option<&'life5 Version>,
             ) -> ::core::pin::Pin<
                 Box<
                     dyn ::core::future::Future<
@@ -648,6 +654,7 @@ mod gateway_mock {
                 'life2: 'async_trait,
                 'life3: 'async_trait,
                 'life4: 'async_trait,
+                'life5: 'async_trait,
                 Self: 'async_trait;
 
             #[allow(clippy::type_complexity, reason = "signature expanded from `async_trait` inside `mock!` input, which does not accept `expect`")]
@@ -702,12 +709,13 @@ mod gateway_mock {
                 Self: 'async_trait;
 
             #[allow(clippy::type_complexity, reason = "signature expanded from `async_trait` inside `mock!` input, which does not accept `expect`")]
-            fn get_component_tvls<'life0, 'life1, 'life2, 'life3, 'life4, 'async_trait>(
+            fn get_component_tvls<'life0, 'life1, 'life2, 'life3, 'life4, 'life5, 'async_trait>(
                 &'life0 self,
                 chain: &'life1 Chain,
                 system: Option<String>,
-                ids: Option<&'life2 [&'life3 str]>,
-                pagination_params: Option<&'life4 PaginationParams>,
+                allowed: Option<&'life2 HashSet<String>>,
+                ids: Option<&'life3 [&'life4 str]>,
+                pagination_params: Option<&'life5 PaginationParams>,
             ) -> ::core::pin::Pin<
                 Box<
                     dyn ::core::future::Future<
@@ -721,6 +729,7 @@ mod gateway_mock {
                 'life2: 'async_trait,
                 'life3: 'async_trait,
                 'life4: 'async_trait,
+                'life5: 'async_trait,
                 Self: 'async_trait;
         }
 
@@ -1520,6 +1529,7 @@ pub mod fixtures {
         }
     }
 
+    #[cfg(old_gateway)]
     pub fn pb_native_block_changes(version: u8) -> BlockChanges {
         match version {
             0 => BlockChanges {

@@ -45,11 +45,11 @@ use tycho_common::{
         blockchain::{Block, Transaction},
         chain_config::{init_chain_registry, ChainConfigRegistry},
         contract::AccountDelta,
-        Chain, ExtractionState, ImplementationType, ProtocolSystem,
+        Chain, ImplementationType, ProtocolSystem,
     },
     storage::{
-        ChainGateway, ComponentPauseGateway, ContractStateGateway, ExtractionStateGateway,
-        ExtractorCursor, StateSnapshotGateway,
+        ChainGateway, ComponentPauseGateway, ContractStateGateway, ExtractorCursor,
+        StateSnapshotGateway, StorageError,
     },
     traits::{AccountExtractor, StorageSnapshotRequest},
     Bytes,
@@ -85,7 +85,7 @@ use tycho_indexer::{
     },
     substreams::SubstreamsAuth,
 };
-use tycho_storage::postgres::{builder::GatewayBuilder, cache::CachedGateway};
+use tycho_storage::postgres::{builder::GatewayBuilder, cache::CachedGateway, InstanceId};
 
 mod ot;
 
@@ -93,6 +93,11 @@ mod ot;
 /// subscriber channels created by `ExtractorHandle::subscribe` since a single consumer
 /// drains the channels of all extractors.
 const PENDING_DELTAS_CHANNEL_SIZE: usize = 256;
+
+/// Label of the instance that the initialized accounts of a protocol are written into. Only tests
+/// initialize accounts. Once extractors create their instances, the accounts go into the
+/// extractor's instance.
+const INITIALIZED_ACCOUNTS_LABEL: &str = "initialized-accounts";
 
 #[derive(Debug, Deserialize)]
 struct ExtractorConfigs {
@@ -565,8 +570,6 @@ async fn run_rpc(
     let chain = Chain::from_str(&rpc_args.chain)
         .map_err(|e| ExtractionError::Setup(format!("Invalid chain '{}': {e}", rpc_args.chain)))?;
 
-    let rpc_client = global_args.rpc.build_client()?;
-
     let direct_gw = GatewayBuilder::new(&global_args.database_url)
         .set_chains(&[chain])
         .enable_token_cache()
@@ -583,24 +586,19 @@ async fn run_rpc(
     let plans_config = PlansConfig::from_yaml("./plans.yaml").map_err(ExtractionError::Setup)?;
     let refresher = start_pause_refresher(direct_gw.clone(), chain, HashSet::new()).await?;
 
-    let (server_handle, server_task) = ServicesBuilder::new(
-        direct_gw.clone(),
-        rpc_client.clone(),
-        api_key,
-        refresher.pauses,
-        chain,
-    )
-    .prefix(&global_args.server_version_prefix)
-    .bind(&global_args.server_ip)
-    .port(global_args.server_port)
-    .plans_config(plans_config)
-    .disabled_rpc_caches(
-        global_args
-            .disabled_rpc_caches
-            .0
-            .clone(),
-    )
-    .run()?;
+    let (server_handle, server_task) =
+        ServicesBuilder::new(direct_gw.clone(), api_key, refresher.pauses, chain)
+            .prefix(&global_args.server_version_prefix)
+            .bind(&global_args.server_ip)
+            .port(global_args.server_port)
+            .plans_config(plans_config)
+            .disabled_rpc_caches(
+                global_args
+                    .disabled_rpc_caches
+                    .0
+                    .clone(),
+            )
+            .run()?;
     info!(server_url, "Http and Ws server started");
     let shutdown_task = tokio::spawn(
         Shutdown {
@@ -626,7 +624,9 @@ struct PauseRefresherHandles {
 /// `extracted_systems`.
 ///
 /// A failed load is a setup error: a registry that started empty would treat every component as
-/// unpaused.
+/// unpaused. The exception is a gateway that does not support the pause read
+/// ([`StorageError::Unsupported`]): the pauses are then off. The registry stays empty and is not
+/// refreshed.
 async fn start_pause_refresher<G>(
     gateway: G,
     chain: Chain,
@@ -635,13 +635,28 @@ async fn start_pause_refresher<G>(
 where
     G: ComponentPauseGateway + Send + Sync + 'static,
 {
-    let registry = PauseRegistry::load(&gateway, &chain, extracted_systems)
-        .await
-        .map_err(|e| ExtractionError::Setup(format!("Failed to load admin pauses: {e}")))?;
+    let (registry, refresh) = match PauseRegistry::load(&gateway, &chain, extracted_systems).await {
+        Ok(registry) => (registry, true),
+        // Only while the pause read is not ported to the instance tables. Delete this arm with
+        // that port: a later `Unsupported` must not turn the pauses off.
+        Err(StorageError::Unsupported(reason)) => {
+            warn!(%reason, "The gateway cannot read admin pauses; running with no pauses");
+            (PauseRegistry::default(), false)
+        }
+        Err(e) => {
+            return Err(ExtractionError::Setup(format!("Failed to load admin pauses: {e}")));
+        }
+    };
     let refresher = PauseRefresher::new(gateway, chain, Arc::new(RwLock::new(registry)));
     let pauses = refresher.watch();
     let task = tokio::spawn(async move {
-        refresher.run().await;
+        if refresh {
+            refresher.run().await;
+        } else {
+            // Holds the refresher, and with it the pause watch, as long as the process runs.
+            let _refresher = refresher;
+            std::future::pending::<()>().await;
+        }
         Ok(())
     });
     Ok(PauseRefresherHandles { pauses, task })
@@ -696,10 +711,16 @@ async fn create_indexing_tasks(
 
     let token_processor = EthereumTokenPreProcessor::new(&rpc_client, chain, settlement_contract);
 
-    let accounts_to_initialize: Vec<(Vec<InitializedAccount>, u64)> = extractors_config
+    let accounts_to_initialize: Vec<(String, Vec<InitializedAccount>, u64)> = extractors_config
         .extractors
         .values()
-        .map(|config| (config.initialized_accounts.clone(), config.initialized_accounts_block))
+        .map(|config| {
+            (
+                config.name.clone(),
+                config.initialized_accounts.clone(),
+                config.initialized_accounts_block,
+            )
+        })
         .collect();
     let (release_lead, lead_release) = oneshot::channel();
     let (writer_status, election_task) =
@@ -708,7 +729,7 @@ async fn create_indexing_tasks(
     // A process promoted later does not run this: the accounts are a testing aid to start
     // indexing from a later block, and the first leader has written them already.
     if writer_status.role() == Role::Leader {
-        initialize_all_accounts(accounts_to_initialize, &rpc_client, chain, &cached_gw).await;
+        initialize_all_accounts(accounts_to_initialize, &rpc_client, chain, &cached_gw).await?;
     }
 
     let LoadedEntityCache { setup: entity_cache, cursors: snapshot_cursors, catch_up } =
@@ -753,7 +774,7 @@ async fn create_indexing_tasks(
     let (close_connections, connections_closed) = watch::channel(false);
 
     let (server_handle, server_task) =
-        ServicesBuilder::new(rpc_gw, rpc_client.clone(), api_key, refresher.pauses, chain)
+        ServicesBuilder::new(rpc_gw, api_key, refresher.pauses, chain)
             .prefix(&global_args.server_version_prefix)
             .bind(&global_args.server_ip)
             .port(global_args.server_port)
@@ -822,16 +843,34 @@ async fn create_indexing_tasks(
     Ok((supervisor_tasks, vec![server_task, shutdown_task, election_task, refresher.task]))
 }
 
-/// Writes the configured initial state of accounts. Only the database writer may call this.
+/// Writes the configured initial state of accounts, each extractor's into its own instance of
+/// initialized accounts. Only the database writer may call this.
 async fn initialize_all_accounts(
-    accounts: Vec<(Vec<InitializedAccount>, u64)>,
+    accounts: Vec<(String, Vec<InitializedAccount>, u64)>,
     rpc_client: &EthereumRpcClient,
     chain: Chain,
     cached_gw: &CachedGateway,
-) {
-    for (initialized, block) in accounts {
-        initialize_accounts(initialized, block, rpc_client, chain, cached_gw).await;
+) -> Result<(), ExtractionError> {
+    for (extractor, initialized, block) in accounts {
+        if initialized.is_empty() {
+            continue;
+        }
+        let (instance, created) = cached_gw
+            .ensure_instance(&extractor, INITIALIZED_ACCOUNTS_LABEL)
+            .await?;
+        // A rerun on a kept database finds the accounts already written. Writing them again
+        // fails: their changes do not start after the stored versions.
+        if created {
+            initialize_accounts(instance, initialized, block, rpc_client, chain, cached_gw).await;
+        } else {
+            info!(
+                %instance,
+                %extractor,
+                "Instance of the initialized accounts exists, skipping account initialization"
+            );
+        }
     }
+    Ok(())
 }
 
 /// The extractor cursors of the entity cache snapshot, and the writer role read before the
@@ -955,10 +994,18 @@ async fn build_all_extractors(
     // (several GB on large chains), so populating one per extractor multiplies both memory
     // and the bulk database read by the number of extractors.
     info!("Building protocol cache");
+    // Reads the active pointers: activation must run before this line, or the map misses the
+    // instances it activates.
+    let instances = cached_gw
+        .active_protocols()
+        .await?
+        .into_iter()
+        .collect();
     let protocol_cache = ProtocolMemoryCache::new(
         chain,
         chrono::Duration::seconds(900),
         Arc::new(cached_gw.clone()),
+        instances,
     );
     protocol_cache.populate().await?;
 
@@ -1007,22 +1054,13 @@ async fn build_all_extractors(
     Ok((supervisors, extractor_handles, pending_deltas_rxs))
 }
 
-async fn with_transaction<F, Fut, R>(gw: &CachedGateway, block: &Block, f: F) -> R
-where
-    F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = R>,
-{
-    gw.start_transaction(block, Some("accountExtractor"))
-        .await;
-    let result = f().await;
-    gw.commit_transaction(0)
-        .await
-        .expect("Failed to commit transaction");
-    result
-}
-
-#[instrument(skip_all, fields(n_accounts = %accounts.len(), block_id = block_id))]
+/// Writes the accounts at block `block_id`, read from `rpc`, into `instance`: the block, one
+/// synthetic transaction that creates every account, and the accounts, in one batch.
+///
+/// The batch carries no extraction state, so the instance's extractor keeps its own cursor.
+#[instrument(skip_all, fields(n_accounts = %accounts.len(), block_id = block_id, %instance))]
 async fn initialize_accounts(
+    instance: InstanceId,
     accounts: Vec<InitializedAccount>,
     block_id: u64,
     rpc: &EthereumRpcClient,
@@ -1044,54 +1082,30 @@ async fn initialize_accounts(
         index: 0,
     };
 
-    // First transaction
-    with_transaction(cached_gw, &block, || async {
-        cached_gw
-            .upsert_block(slice::from_ref(&block))
-            .await
-            .expect("Failed to insert block");
-
-        cached_gw
-            .upsert_tx(slice::from_ref(&tx))
-            .await
-            .expect("Failed to insert tx");
-    })
-    .await;
-
-    // Process account updates
+    // One batch: each change finds the block and index of its transaction only in its own batch.
+    let gw = cached_gw.for_instance(instance);
+    gw.start_transaction(&block, None).await;
+    gw.upsert_block(slice::from_ref(&block))
+        .await
+        .expect("Failed to insert block");
+    gw.upsert_tx(slice::from_ref(&tx))
+        .await
+        .expect("Failed to insert tx");
+    let mut deltas = Vec::with_capacity(extracted_accounts.len());
     for account_update in extracted_accounts.into_values() {
-        with_transaction(cached_gw, &block, || async {
-            let new_account = account_update.ref_into_account(&tx);
-            info!(block_number = block.number, contract_address = ?new_account.address, "NewContract");
-
-            // Insert new accounts
-            cached_gw
-                .insert_contract(&new_account)
-                .await
-                .expect("Failed to insert contract");
-            cached_gw
-                .update_contracts(&[(tx.hash.clone(), account_update)])
-                .await
-                .expect("Failed to update contract");
-        })
-        .await;
-    }
-
-    with_transaction(cached_gw, &block, || async {
-        let state = ExtractionState::new(
-            "accountExtractor".to_string(),
-            chain,
-            None,
-            "account_cursor".as_bytes(),
-            block.hash.clone(),
-        );
-
-        cached_gw
-            .save_state(&state)
+        let new_account = account_update.ref_into_account(&tx);
+        info!(block_number = block.number, contract_address = ?new_account.address, "NewContract");
+        gw.insert_contract(&new_account)
             .await
-            .expect("Failed to save cursor");
-    })
-    .await;
+            .expect("Failed to insert contract");
+        deltas.push((tx.hash.clone(), account_update));
+    }
+    gw.update_contracts(&deltas)
+        .await
+        .expect("Failed to update contracts");
+    gw.commit_transaction(0)
+        .await
+        .expect("Failed to commit the initialized accounts");
 }
 
 async fn get_accounts_data(
@@ -1485,6 +1499,7 @@ mod test_serial_db {
 
             let (cached_gw, _) = GatewayBuilder::new(&db_url.to_string())
                 .set_chains(&[chain])
+                .set_protocol_systems(&["vm:test".to_string()])
                 .build()
                 .await
                 .expect("Failed to create Gateway");
@@ -1492,10 +1507,14 @@ mod test_serial_db {
                 .increment_writer_epoch()
                 .await
                 .expect("the epoch increment should succeed");
-            initialize_accounts(accounts, block_id, &RPC, chain, &cached_gw).await;
+            let (instance, _) = cached_gw
+                .ensure_instance("vm:test", INITIALIZED_ACCOUNTS_LABEL)
+                .await
+                .expect("Failed to create the instance");
+            initialize_accounts(instance, accounts, block_id, &RPC, chain, &cached_gw).await;
 
             let contracts = cached_gw
-                .get_contracts(&chain, None, None, true, None)
+                .get_contracts(&chain, "", None, None, true, None)
                 .await
                 .unwrap()
                 .entity;
@@ -1522,6 +1541,7 @@ mod test_serial_db {
 
             let (cached_gw, _) = GatewayBuilder::new(db_url.as_str())
                 .set_chains(&[chain])
+                .set_protocol_systems(&["vm:test".to_string()])
                 .build()
                 .await
                 .expect("Failed to create Gateway");
@@ -1529,10 +1549,14 @@ mod test_serial_db {
                 .increment_writer_epoch()
                 .await
                 .expect("the epoch increment should succeed");
-            initialize_accounts(accounts, 20378314, &RPC, chain, &cached_gw).await;
+            let (instance, _) = cached_gw
+                .ensure_instance("vm:test", INITIALIZED_ACCOUNTS_LABEL)
+                .await
+                .expect("Failed to create the instance");
+            initialize_accounts(instance, accounts, 20378314, &RPC, chain, &cached_gw).await;
 
             let contracts = cached_gw
-                .get_contracts(&chain, None, None, true, None)
+                .get_contracts(&chain, "vm:test", None, None, true, None)
                 .await
                 .unwrap()
                 .entity;
@@ -1580,6 +1604,7 @@ mod test_serial_db {
 
             let (cached_gw, _) = GatewayBuilder::new(db_url.as_str())
                 .set_chains(&[chain])
+                .set_protocol_systems(&["vm:test".to_string()])
                 .build()
                 .await
                 .expect("Failed to create Gateway");
@@ -1588,10 +1613,14 @@ mod test_serial_db {
                 .await
                 .expect("the epoch increment should succeed");
 
-            initialize_accounts(accounts, block_id, &RPC, chain, &cached_gw).await;
+            let (instance, _) = cached_gw
+                .ensure_instance("vm:test", INITIALIZED_ACCOUNTS_LABEL)
+                .await
+                .expect("Failed to create the instance");
+            initialize_accounts(instance, accounts, block_id, &RPC, chain, &cached_gw).await;
 
             let contracts = cached_gw
-                .get_contracts(&chain, None, None, true, None)
+                .get_contracts(&chain, "", None, None, true, None)
                 .await
                 .unwrap()
                 .entity;
@@ -1615,6 +1644,7 @@ mod test_serial_db {
 
             let (cached_gw, _) = GatewayBuilder::new(db_url.as_str())
                 .set_chains(&[chain])
+                .set_protocol_systems(&["vm:test".to_string()])
                 .build()
                 .await
                 .expect("Failed to create Gateway");
@@ -1623,14 +1653,18 @@ mod test_serial_db {
                 .await
                 .expect("the epoch increment should succeed");
 
-            initialize_accounts(accounts, block_id, &RPC, chain, &cached_gw).await;
+            let (instance, _) = cached_gw
+                .ensure_instance("vm:test", INITIALIZED_ACCOUNTS_LABEL)
+                .await
+                .expect("Failed to create the instance");
+            initialize_accounts(instance, accounts, block_id, &RPC, chain, &cached_gw).await;
             let accounts = vec![Address::from_str("0x3175Df0976dFA876431C2E9eE6Bc45b65d3473CC")
                 .unwrap()
                 .into()];
-            initialize_accounts(accounts, 20378315, &RPC, chain, &cached_gw).await;
+            initialize_accounts(instance, accounts, 20378315, &RPC, chain, &cached_gw).await;
 
             let contracts = cached_gw
-                .get_contracts(&chain, None, None, true, None)
+                .get_contracts(&chain, "", None, None, true, None)
                 .await
                 .unwrap()
                 .entity;
@@ -1663,8 +1697,101 @@ mod test_serial_db {
                 .await
                 .expect("the epoch increment should succeed");
 
-            initialize_accounts(accounts, block_id, &rpc, chain, &cached_gw).await;
+            initialize_accounts(InstanceId(1), accounts, block_id, &rpc, chain, &cached_gw).await;
         })
         .await;
+    }
+}
+
+#[cfg(test)]
+mod pause_load_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use async_trait::async_trait;
+    use tycho_common::models::{
+        protocol::{ComponentPause, PauseRecord, UnpauseRecord},
+        ComponentId,
+    };
+
+    use super::*;
+
+    /// Answers every pause read with `error` and counts the reads.
+    struct FailingPauseRead {
+        error: StorageError,
+        reads: Arc<AtomicUsize>,
+    }
+
+    impl FailingPauseRead {
+        fn new(error: StorageError) -> Self {
+            Self { error, reads: Arc::default() }
+        }
+    }
+
+    #[async_trait]
+    impl ComponentPauseGateway for FailingPauseRead {
+        async fn pause_components(
+            &self,
+            _chain: &Chain,
+            _system: &str,
+            _pauses: &[PauseRecord],
+        ) -> Result<Vec<ComponentId>, StorageError> {
+            Err(StorageError::Unsupported("the pause load only reads".to_owned()))
+        }
+
+        async fn unpause_components(
+            &self,
+            _chain: &Chain,
+            _system: &str,
+            _component_ids: &[&str],
+            _unpause: &UnpauseRecord,
+        ) -> Result<Vec<ComponentId>, StorageError> {
+            Err(StorageError::Unsupported("the pause load only reads".to_owned()))
+        }
+
+        async fn get_component_pauses(
+            &self,
+            _chain: &Chain,
+        ) -> Result<Vec<ComponentPause>, StorageError> {
+            self.reads
+                .fetch_add(1, Ordering::SeqCst);
+            Err(self.error.clone())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_unsupported_pause_read_starts_with_no_pauses_and_no_refresh() {
+        let gateway = FailingPauseRead::new(StorageError::Unsupported("off".to_owned()));
+        let reads = Arc::clone(&gateway.reads);
+
+        let handles =
+            start_pause_refresher(gateway, Chain::Ethereum, HashSet::from(["vm:test".to_owned()]))
+                .await
+                .expect("an unsupported pause read should not stop the setup");
+        // Paused time: this runs several refresh intervals at once, without real waiting.
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+
+        let paused = handles
+            .pauses
+            .registry()
+            .read()
+            .expect("the registry lock should not be poisoned")
+            .is_paused("vm:test", "c1");
+        assert!(!paused);
+        assert_eq!(reads.load(Ordering::SeqCst), 1, "the refresher should not poll");
+        assert!(!handles.task.is_finished(), "the refresher task should keep running");
+        handles.task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_failed_pause_read_stops_the_setup() {
+        let gateway = FailingPauseRead::new(StorageError::Unexpected("db down".to_owned()));
+
+        let res = start_pause_refresher(gateway, Chain::Ethereum, HashSet::new()).await;
+
+        assert!(
+            matches!(res, Err(ExtractionError::Setup(ref msg)) if msg.contains("db down")),
+            "{:?}",
+            res.err()
+        );
     }
 }

@@ -5,7 +5,7 @@ use actix_web::{
     middleware::Next,
     web,
 };
-use tycho_common::{storage::Gateway, traits::EntryPointTracer};
+use tycho_common::storage::Gateway;
 
 use crate::services::rpc::RpcHandler;
 
@@ -17,17 +17,16 @@ use crate::services::rpc::RpcHandler;
 ///
 /// While the process runs, and in an app without an [`RpcHandler`], every response passes through
 /// unchanged.
-pub(in crate::services) async fn close_connection_on_shutdown<G, T, B>(
+pub(in crate::services) async fn close_connection_on_shutdown<G, B>(
     req: ServiceRequest,
     next: Next<B>,
 ) -> Result<ServiceResponse<B>, actix_web::Error>
 where
     G: Gateway + 'static,
-    T: EntryPointTracer + Sync + 'static,
     B: MessageBody + 'static,
 {
     let shutting_down = req
-        .app_data::<web::Data<RpcHandler<G, T>>>()
+        .app_data::<web::Data<RpcHandler<G>>>()
         .is_some_and(|rpc| rpc.is_shutting_down());
     let mut response = next.call(req).await?;
     if shutting_down {
@@ -45,12 +44,11 @@ mod tests {
 
     use actix_web::{middleware::from_fn, test, App, HttpResponse};
     use tokio::sync::watch;
-    use tycho_common::traits::MockEntryPointTracer;
 
     use super::*;
     use crate::{services::middleware::PlansConfig, testing::MockGateway};
 
-    type Handler = RpcHandler<MockGateway, MockEntryPointTracer>;
+    type Handler = RpcHandler<MockGateway>;
 
     async fn ok() -> HttpResponse {
         HttpResponse::Ok().finish()
@@ -60,7 +58,6 @@ mod tests {
         RpcHandler::new(
             MockGateway::new(),
             None,
-            MockEntryPointTracer::new(),
             PlansConfig::default(),
             vec![],
             vec![],
@@ -71,7 +68,7 @@ mod tests {
 
     async fn connection_type(handler: Option<Handler>) -> ConnectionType {
         let mut app = App::new()
-            .wrap(from_fn(close_connection_on_shutdown::<MockGateway, MockEntryPointTracer, _>))
+            .wrap(from_fn(close_connection_on_shutdown::<MockGateway, _>))
             .route("/", web::get().to(ok));
         if let Some(handler) = handler {
             app = app.app_data(web::Data::new(handler));

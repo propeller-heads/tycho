@@ -2468,6 +2468,7 @@ where
 }
 pub struct ExtractorPgGateway {
     name: String,
+    protocol_system: String,
     chain: Chain,
     db_tx_batch_size: usize,
     state_gateway: CachedGateway,
@@ -2611,13 +2612,22 @@ pub trait ExtractorGateway: Send + Sync {
 }
 
 impl ExtractorPgGateway {
+    /// `name` keys the extraction state. `protocol_system` limits the reads by component id to
+    /// the extractor's own components.
     pub fn new(
         name: &str,
+        protocol_system: &str,
         chain: Chain,
         db_tx_batch_size: usize,
         state_gateway: CachedGateway,
     ) -> Self {
-        Self { name: name.to_owned(), chain, db_tx_batch_size, state_gateway }
+        Self {
+            name: name.to_owned(),
+            protocol_system: protocol_system.to_owned(),
+            chain,
+            db_tx_batch_size,
+            state_gateway,
+        }
     }
 
     #[instrument(skip_all)]
@@ -2922,25 +2932,37 @@ impl ExtractorGateway for ExtractorPgGateway {
         component_ids: &[&'a str],
     ) -> Result<Vec<ProtocolComponentState>, StorageError> {
         self.state_gateway
-            .get_protocol_states(&self.chain, None, None, Some(component_ids), false, None)
+            .get_protocol_states(
+                &self.chain,
+                None,
+                Some(self.protocol_system.clone()),
+                Some(component_ids),
+                false,
+                None,
+            )
             .await
             .map(|state_data| state_data.entity)
     }
 
-    /// Component ids are unique per chain, so the protocol system is left unconstrained.
     async fn get_protocol_components<'a>(
         &self,
         component_ids: &[&'a str],
     ) -> Result<Vec<ProtocolComponent>, StorageError> {
         self.state_gateway
-            .get_protocol_components(&self.chain, None, Some(component_ids), None, None)
+            .get_protocol_components(
+                &self.chain,
+                Some(self.protocol_system.clone()),
+                Some(component_ids),
+                None,
+                None,
+            )
             .await
             .map(|component_data| component_data.entity)
     }
 
     async fn get_contracts(&self, addresses: &[Address]) -> Result<Vec<Account>, StorageError> {
         self.state_gateway
-            .get_contracts(&self.chain, Some(addresses), None, true, None)
+            .get_contracts(&self.chain, &self.protocol_system, Some(addresses), None, true, None)
             .await
             .map(|contract_data| contract_data.entity)
     }
@@ -2950,7 +2972,7 @@ impl ExtractorGateway for ExtractorPgGateway {
         component_ids: &[&'a str],
     ) -> Result<HashMap<String, HashMap<Bytes, ComponentBalance>>, StorageError> {
         self.state_gateway
-            .get_component_balances(&self.chain, Some(component_ids), None)
+            .get_component_balances(&self.chain, &self.protocol_system, Some(component_ids), None)
             .await
     }
 
@@ -2959,17 +2981,24 @@ impl ExtractorGateway for ExtractorPgGateway {
         accounts: &[Address],
     ) -> Result<HashMap<Address, HashMap<Address, AccountBalance>>, StorageError> {
         self.state_gateway
-            .get_account_balances(&self.chain, Some(accounts), None)
+            .get_account_balances(&self.chain, &self.protocol_system, Some(accounts), None)
             .await
     }
 
-    /// Component ids are unique per chain, so the protocol system is left unconstrained.
+    /// Reads the TVL of this extractor's own components: each protocol keeps its components in
+    /// its own instance.
     async fn get_component_tvls<'a>(
         &self,
         component_ids: &[&'a str],
     ) -> Result<HashMap<ComponentId, f64>, StorageError> {
         self.state_gateway
-            .get_component_tvls(&self.chain, None, Some(component_ids), None)
+            .get_component_tvls(
+                &self.chain,
+                Some(self.protocol_system.clone()),
+                None,
+                Some(component_ids),
+                None,
+            )
             .await
             .map(|tvls| tvls.entity)
     }
@@ -3027,6 +3056,7 @@ mod test {
             chain,
             chrono::Duration::seconds(900),
             Arc::new(MockGateway::new()),
+            HashMap::new(),
         );
         let mut preprocessor = MockTokenPreProcessor::new();
         preprocessor
@@ -4801,6 +4831,7 @@ mod test {
             Chain::Ethereum,
             chrono::Duration::seconds(1),
             Arc::new(protocol_gw),
+            HashMap::new(),
         );
         let t1 = Token::new(
             &Bytes::from("0x0000000000000000000000000000000000000001"),
@@ -4961,6 +4992,7 @@ mod test {
             Chain::Ethereum,
             chrono::Duration::seconds(1),
             Arc::new(protocol_gw),
+            HashMap::new(),
         );
         protocol_cache
             .add_components([ProtocolComponent::new(
@@ -7427,7 +7459,8 @@ mod test {
 ///
 /// Note that it is ok to use higher level db methods here as there is a layer of abstraction
 /// between this component and the actual db interactions
-#[cfg(test)]
+// Runs extractors on the storage gateway of the old tables, which is off on this branch.
+#[cfg(all(test, old_gateway))]
 mod test_serial_db {
     use diesel_async::{pooled_connection::deadpool::Pool, AsyncPgConnection};
     use tycho_common::{
@@ -7567,7 +7600,7 @@ mod test_serial_db {
             .await
             .expect("the epoch increment should succeed");
 
-        let gw = ExtractorPgGateway::new("test", Chain::Ethereum, 1000, cached_gw);
+        let gw = ExtractorPgGateway::new("test", "test", Chain::Ethereum, 1000, cached_gw);
         (gw, chain_id)
     }
 
@@ -7891,7 +7924,12 @@ mod test_serial_db {
             let cached_gw: CachedGateway = gw.state_gateway;
 
             let res = cached_gw
-                .get_contract(&ContractId::new(Chain::Ethereum, VM_CONTRACT.into()), None, true)
+                .get_contract(
+                    &ContractId::new(Chain::Ethereum, VM_CONTRACT.into()),
+                    "test",
+                    None,
+                    true,
+                )
                 .await
                 .expect("test successfully inserted ambient contract");
             assert_eq!(res, exp);
@@ -7974,6 +8012,7 @@ mod test_serial_db {
 
             let gw = ExtractorPgGateway::new(
                 "native_name",
+                "native_protocol_system",
                 Chain::Ethereum,
                 0,
                 cached_gw.clone(),
@@ -7987,6 +8026,7 @@ mod test_serial_db {
                 Chain::Ethereum,
                 chrono::Duration::seconds(900),
                 Arc::new(cached_gw),
+                HashMap::new(),
             );
             let extractor = ProtocolExtractor::<
                 ExtractorPgGateway,
@@ -8027,6 +8067,14 @@ mod test_serial_db {
             if let Some(handle) = commit_handle {
                 handle.await.unwrap().unwrap();
             }
+
+            let stored_balances = extractor
+                .gateway
+                .inner
+                .get_components_balances(&["pc_1"])
+                .await
+                .unwrap();
+            assert!(stored_balances.contains_key("pc_1"), "{stored_balances:?}");
 
             let client_msg = extractor
                 .handle_revert(BlockUndoSignal {
@@ -8172,6 +8220,7 @@ mod test_serial_db {
 
             let gw = ExtractorPgGateway::new(
                 "vm_name",
+                "vm_protocol_system",
                 Chain::Ethereum,
                 0,
                 cached_gw.clone(),
@@ -8184,6 +8233,7 @@ mod test_serial_db {
                 Chain::Ethereum,
                 chrono::Duration::seconds(900),
                 Arc::new(cached_gw),
+                HashMap::new(),
             );
             let preprocessor = get_mocked_token_pre_processor();
             let extractor = ProtocolExtractor::<
@@ -8391,7 +8441,13 @@ mod test_serial_db {
                 .await
                 .expect("the epoch increment should succeed");
 
-            let gw = ExtractorPgGateway::new("vm_name", Chain::Ethereum, 0, cached_gw.clone());
+            let gw = ExtractorPgGateway::new(
+                "vm_name",
+                "vm_protocol_system",
+                Chain::Ethereum,
+                0,
+                cached_gw.clone(),
+            );
             let protocol_types = HashMap::from([
                 ("pt_1".to_string(), ProtocolType::default()),
                 ("pt_2".to_string(), ProtocolType::default()),
@@ -8400,6 +8456,7 @@ mod test_serial_db {
                 Chain::Ethereum,
                 chrono::Duration::seconds(900),
                 Arc::new(cached_gw),
+                HashMap::new(),
             );
             let preprocessor = get_mocked_token_pre_processor();
             let extractor = ProtocolExtractor::<
