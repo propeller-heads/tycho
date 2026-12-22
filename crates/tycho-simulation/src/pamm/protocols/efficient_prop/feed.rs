@@ -3617,6 +3617,77 @@ mod tests {
         assert_eq!(ids, expected);
     }
 
+    /// How far a credit listing's route reaches is asked of the listings that may route alone, so
+    /// where one is dear no other answers in that read. Its asks are read as refused, and a default
+    /// listing is served still. Here its door's two opening asks cost the node 40M gas together,
+    /// and three quotes of it more than the node grants.
+    #[tokio::test]
+    async fn a_route_dear_to_ask_how_far_it_reaches_leaves_the_others_served() {
+        let listing = FakeListing::weth_usdc(1);
+        let dear = FakeListing {
+            credit_mode: 2,
+            bid: FakeSide::credit_weth_bid(),
+            quote_gas: 20_000_000,
+            ..FakeListing::weth_usdc(2)
+        };
+        let node = FakeNode::new(vec![listing.clone(), dear]);
+
+        let books = base_books_naming(node, &[(1, named_gas()), (2, credit_gas())]).await;
+
+        assert_eq!(books.len(), 1);
+        state_for(&books, &listing);
+    }
+
+    /// The blocks a lapsing print lives through are asked of the listings whose print lapses alone,
+    /// so where one is dear no other answers in that read. Its asks are read as refused: its sides
+    /// live to the read alone, which no book serves, and the default listings are served still.
+    /// Here the print lapses 3.1 s after the read.
+    #[rstest]
+    // 110M gas for its 22 quotes, and 20M for the four that show the print lapsing.
+    #[case::its_samples_out_of_gas_too(5_000_000)]
+    // 50.6M gas for its 22 quotes asked in one call. Its samples answer: the two listings before it
+    // take 44 of a call's 48, so no call asks more than 21 of them.
+    #[case::its_samples_answered(2_300_000)]
+    #[tokio::test]
+    async fn a_lapsing_print_dear_to_ask_leaves_the_others_served(#[case] quote_gas: u64) {
+        let mut node = FakeNode::new(Vec::new());
+        node.clock = FakeClock::counted(0);
+        let read_ms = node
+            .clock
+            .ms(node.block, node.timestamp);
+        let listings = [FakeListing::weth_usdc(1), FakeListing::weth_usdc(2)];
+        let dear = FakeListing {
+            fence: FENCE_PRINT,
+            print_ends_ms: Some(read_ms + 3_100),
+            quote_gas,
+            ..FakeListing::weth_usdc(3)
+        };
+        node.listings = listings
+            .iter()
+            .cloned()
+            .chain([dear])
+            .collect();
+
+        let books = books(node).await;
+
+        assert_eq!(books.len(), listings.len());
+        for listing in &listings {
+            state_for(&books, listing);
+        }
+    }
+
+    /// The opening read asks every listing the front could serve, so one the node runs out of gas
+    /// on whole says the node grants too little, not that every listing is dear: the poll fails,
+    /// and publishes no empty book.
+    #[tokio::test]
+    async fn an_opening_read_wholly_out_of_gas_fails_the_poll() {
+        let dear = FakeListing { quote_gas: 60_000_000, ..FakeListing::weth_usdc(1) };
+
+        let polled = fetch(FakeNode::new(vec![dear]), book_config()).await;
+
+        assert!(matches!(polled, Err(FeedError::Connection(_))));
+    }
+
     /// The first read asks the front its view of every id, 48 to an `eth_call`, and one that runs
     /// out of the node's gas says nothing of any listing. The poll fails for the node: it neither
     /// publishes the books of the other calls' listings alone nor ends the feed.
