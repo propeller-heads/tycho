@@ -31,11 +31,17 @@ already integrated). Everything the person gives is a lead to verify, not a fact
 ```bash
 git fetch origin main
 git worktree add TREE -b integrate/<slug> origin/main
+git -C TREE submodule update --init --recursive --depth 1 -- \
+  crates/tycho-execution/contracts/lib protocols/adapter-integration/evm/lib
 ```
+
+The submodule download takes minutes: run it in the background, and wait for it before the first
+Foundry build or range run.
 
 Link the git-ignored `.env` files from the person's checkout into TREE. All code changes happen in
 TREE; never build or edit in the person's checkout. Check that `RPC_URL` (Ethereum) or
-`<CHAIN>_RPC_URL` answers for each chain, and ask for what is missing.
+`<CHAIN>_RPC_URL` answers for each chain, and that `SUBSTREAMS_API_KEY`, or `SUBSTREAMS_API_TOKEN`
+with an unexpired JWT, is set for the range runs. Ask for what is missing.
 
 Look on main for the venue or a fork of it. Already integrated: stop and say what exists. A fork
 or a partial integration: build only the layers that differ, and say which.
