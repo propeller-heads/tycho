@@ -4857,6 +4857,20 @@ mod tests {
         assert_eq!(refuses_the_form(&TransportError::ErrorResp(payload.unwrap())), refuses);
     }
 
+    /// An `eth_call` ran out of the node's gas where the node says so, in its client's words: a
+    /// revert or a block it does not know is no such answer.
+    #[rstest]
+    #[case::geth("out of gas", true)]
+    #[case::reth("out of gas: gas required exceeds: 50000000", true)]
+    #[case::one_word("OutOfGas", true)]
+    #[case::a_revert("execution reverted", false)]
+    #[case::a_header_not_found("header not found", false)]
+    fn only_a_node_out_of_gas_is_read_as_one(#[case] message: &str, #[case] ran_out: bool) {
+        let payload = serde_json::from_str(&format!(r#"{{"code":-32000,"message":"{message}"}}"#));
+
+        assert_eq!(out_of_gas(&TransportError::ErrorResp(payload.unwrap())), ran_out);
+    }
+
     /// A BNB Chain header's milliseconds: its `milliTimestamp` where that falls in the header's
     /// second, else the low eight bytes of its `mixHash` where they are under a second. A header
     /// naming neither names none, nor does one whose `mixHash` holds no milliseconds there, as
