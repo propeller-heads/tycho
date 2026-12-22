@@ -35,10 +35,6 @@ jobs:
   detect-changes:
     runs-on: ubuntu-latest
     outputs:
-      protocol-testing-changed: ${{ steps.protocol-testing-files-changed.outputs.any_changed }}
-      substreams-changed: ${{ steps.substreams-files-changed.outputs.any_changed }}
-      all-substreams: ${{ steps.all_substreams.outputs.all_substreams }}
-      changed-substreams: ${{ steps.changes.outputs.changed_substreams }}
       target-protocols: ${{ steps.target-protocols.outputs.protocols }}
       protocols-matrix: ${{ steps.protocols-matrix.outputs.matrix }}
     steps:
@@ -48,125 +44,72 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
 
-      - name: Check if any files changed under protocol-testing
-        id: protocol-testing-files-changed
-        uses: tj-actions/changed-files@48d8f15b2aaa3d255ca5af3eba4870f807ce6b3c  # v45
-        with:
-          files: protocols/testing/**
-
-      - name: Check if any files changed under substreams
-        id: substreams-files-changed
-        uses: tj-actions/changed-files@48d8f15b2aaa3d255ca5af3eba4870f807ce6b3c  # v45
-        with:
-          files: protocols/substreams/**
-
-      - name: Check if Dockerfile changed
-        id: dockerfile-changed
-        uses: tj-actions/changed-files@48d8f15b2aaa3d255ca5af3eba4870f807ce6b3c  # v45
-        with:
-          files: protocols/testing/run.Dockerfile
-
-      - name: Check if Cargo.toml changed
-        id: cargo-toml-changed
-        uses: tj-actions/changed-files@48d8f15b2aaa3d255ca5af3eba4870f807ce6b3c  # v45
-        with:
-          files: protocols/testing/Cargo.toml
-
-      - name: Parse clone protocol mappings from test_runner.rs
-        id: clone_mappings
-        run: |
-          # Extract CLONE_TO_BASE_PROTOCOL from Rust source (single source of truth).
-          MAPPINGS=$(awk '/static CLONE_TO_BASE_PROTOCOL/,/}\);/' \
-            protocols/testing/src/test_runner.rs | \
-            grep '("' | grep -oP '"[^"]*"' | paste - - | tr -d '"')
-          CLONE_NAMES=$(echo "$MAPPINGS" | awk '{print $1}' | tr '\n' ' ' | sed 's/ *$//')
-          echo "clone_names=$CLONE_NAMES" >> "$GITHUB_OUTPUT"
-          echo "Clone protocols: $CLONE_NAMES"
-          # Store full mappings for the changes step (clone=base format).
-          echo "$MAPPINGS" | awk '{print $1 "=" $2}' > /tmp/clone_mappings.txt
-
-      - name: Get all substreams folders
-        id: all_substreams
-        env:
-          CLONE_NAMES: ${{ steps.clone_mappings.outputs.clone_names }}
-        run: |
-          FOLDERS=$(find protocols/substreams -mindepth 1 -maxdepth 1 -type d \
-            -exec basename {} \; | sort | \
-            grep -v -E "^(${EXCLUDED_SUBSTREAMS})$" | \
-            tr '\n' ' ')
-          ALL="$FOLDERS $CLONE_NAMES"
-          ALL=$(echo $ALL | tr ' ' '\n' | sort -u | tr '\n' ' ' | sed 's/ *$//')
-          if [ -z "$ALL" ]; then
-            echo "No substreams folders found"
-          else
-            echo "Substreams folders (including clones): $ALL"
-          fi
-          echo "all_substreams=$ALL" >> "$GITHUB_OUTPUT"
-
-      - name: Get changed substreams folders
-        id: changes
-        if: steps.substreams-files-changed.outputs.any_changed == 'true'
-        env:
-          VALID: ${{ steps.all_substreams.outputs.all_substreams }}
-          HEAD_SHA: ${{ github.sha }}
-        run: |
-          # Read clone-to-base mappings parsed from test_runner.rs.
-          declare -A CLONE_TO_BASE
-          while IFS='=' read -r clone base; do
-            CLONE_TO_BASE["$clone"]="$base"
-          done < /tmp/clone_mappings.txt
-
-          # Detect changed top-level substreams directories from git diff.
-          CHANGED_DIRS=$(git diff --name-only --diff-filter=d origin/main \
-            "$HEAD_SHA" | \
-            grep '^protocols/substreams/' | awk -F'/' '{print $3}' | sort -u)
-
-          # Match against known protocols (base dirs and clone names).
-          CHANGED=$(echo "$CHANGED_DIRS" | \
-            grep -Fx "$(printf '%s\n' ${VALID})" | \
-            tr '\n' ' ' | sed 's/ *$//')
-
-          # When a base directory changes, also add any clone protocols that use it.
-          for clone in "${!CLONE_TO_BASE[@]}"; do
-            base="${CLONE_TO_BASE[$clone]}"
-            # CHANGED_DIRS contains only top-level directories; nested base paths map to their
-            # workspace directory while flat paths are unchanged.
-            base_top=${base%%/*}
-            if echo "$CHANGED_DIRS" | grep -qx "$base_top"; then
-              CHANGED="$CHANGED $clone"
-            fi
-          done
-
-          CHANGED=$(echo $CHANGED | tr ' ' '\n' | sort -u | tr '\n' ' ' | sed 's/ *$//')
-          echo "changed_substreams=$CHANGED" >> "$GITHUB_OUTPUT"
-          echo "Changed substreams: $CHANGED"
-
       - name: Determine target protocols
         id: target-protocols
         env:
           EVENT_NAME: ${{ github.event_name }}
           INPUT_PROTOCOLS: ${{ github.event.inputs.protocols }}
-          ALL_SUBSTREAMS: ${{ steps.all_substreams.outputs.all_substreams }}
-          CHANGED_SUBSTREAMS: ${{ steps.changes.outputs.changed_substreams }}
-          DOCKERFILE_CHANGED: ${{ steps.dockerfile-changed.outputs.any_changed }}
-          CARGO_TOML_CHANGED: ${{ steps.cargo-toml-changed.outputs.any_changed }}
-          SUBSTREAMS_CHANGED: ${{ steps.substreams-files-changed.outputs.any_changed }}
+          # Under pull_request_target, github.sha is the base branch, not the PR.
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          # The package that checks the test image when a PR changes how it is built or started
+          # and no package.
+          SMOKE_PROTOCOL: ethereum-uniswap-v3
         run: |
-          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
-            if [[ -n "$INPUT_PROTOCOLS" ]]; then
-              PROTOCOLS="$INPUT_PROTOCOLS"
-            else
-              PROTOCOLS="$ALL_SUBSTREAMS"
+          set -euo pipefail
+          SUBSTREAMS=protocols/substreams
+
+          # Protocol name -> package directory. A clone runs another package's code with its own
+          # manifest and test config; CLONE_TO_BASE_PROTOCOL in the test runner lists them.
+          declare -A PACKAGE_OF
+          for dir in "$SUBSTREAMS"/*/; do
+            name=$(basename "$dir")
+            if [[ ! "$name" =~ ^($EXCLUDED_SUBSTREAMS)$ ]]; then
+              PACKAGE_OF["$name"]="$name"
             fi
-          elif [[ "$DOCKERFILE_CHANGED" == "true" ]]; then
-            PROTOCOLS="$ALL_SUBSTREAMS"
-          elif [[ "$CARGO_TOML_CHANGED" == "true" ]]; then
-            PROTOCOLS="$ALL_SUBSTREAMS"
-          elif [[ "$SUBSTREAMS_CHANGED" == "true" ]]; then
-            PROTOCOLS="$CHANGED_SUBSTREAMS"
+          done
+          while read -r clone base; do
+            PACKAGE_OF["$clone"]="$base"
+          done < <(awk '/static CLONE_TO_BASE_PROTOCOL/,/}\);/' \
+            protocols/testing/src/test_runner.rs | \
+            grep '("' | grep -oP '"[^"]*"' | paste - - | tr -d '"')
+
+          # The protocols one changed file affects. Documentation affects none. A manifest or a
+          # test config affects only the protocols tested with it; a manifest no test uses affects
+          # none. Any other file is shared by the package and its clones.
+          affected_by() {
+            local file="$1" name package config manifest
+            [[ "$file" == *.md ]] && return
+            for name in "${!PACKAGE_OF[@]}"; do
+              package="$SUBSTREAMS/${PACKAGE_OF[$name]}"
+              # A nested package (ethereum-uniswap-v4/no-hooks) also uses its parent's files.
+              [[ "$file" == "$SUBSTREAMS/${PACKAGE_OF[$name]%%/*}/"* ]] || continue
+              if [[ "$file" == *.yaml ]]; then
+                if [[ "$name" == "${PACKAGE_OF[$name]}" ]]; then
+                  config="$package/integration_test.tycho.yaml"
+                else
+                  config="$package/integration_test_${name//-/_}.tycho.yaml"
+                fi
+                manifest=$(sed -nE \
+                  's/^substreams_yaml_path: *"?(\.\/)?([^" ]+)"?.*/\2/p' "$config" 2>/dev/null || true)
+                [[ "$file" == "$config" || "$file" == "$package/$manifest" ]] || continue
+              fi
+              echo "$name"
+            done
+          }
+
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            PROTOCOLS="${INPUT_PROTOCOLS:-${!PACKAGE_OF[*]}}"
           else
-            PROTOCOLS=""
+            CHANGED_FILES=$(git diff --name-only "$(git merge-base "$BASE_SHA" "$HEAD_SHA")" "$HEAD_SHA")
+            PROTOCOLS=$(while read -r file; do affected_by "$file"; done <<< "$CHANGED_FILES")
+            if [[ -z "$PROTOCOLS" ]] && grep -qE \
+              '^protocols/testing/(.*Dockerfile.*|docker-compose\.yaml|entrypoint\.sh|Cargo\.(toml|lock))$' \
+              <<< "$CHANGED_FILES"; then
+              PROTOCOLS="$SMOKE_PROTOCOL"
+            fi
           fi
+          PROTOCOLS=$(tr -s ' \n' '\n' <<< "$PROTOCOLS" | sort -u | xargs)
           echo "protocols=$PROTOCOLS" >> "$GITHUB_OUTPUT"
           echo "Target protocols: $PROTOCOLS"
 
@@ -175,23 +118,9 @@ jobs:
         env:
           PROTOCOLS: ${{ steps.target-protocols.outputs.protocols }}
         run: |
-          if [[ -z "$PROTOCOLS" ]]; then
-            echo "matrix={\"include\":[]}" >> "$GITHUB_OUTPUT"
-          else
-            MATRIX_JSON="{\"include\":["
-            FIRST=true
-            for protocol in $PROTOCOLS; do
-              if [[ "$FIRST" == "true" ]]; then
-                FIRST=false
-              else
-                MATRIX_JSON+=","
-              fi
-              MATRIX_JSON+="{\"protocol\":\"$protocol\"}"
-            done
-            MATRIX_JSON+="]}"
-            echo "matrix=$MATRIX_JSON" >> "$GITHUB_OUTPUT"
-            echo "Generated matrix: $MATRIX_JSON"
-          fi
+          MATRIX=$(jq -cn '{include: [env.PROTOCOLS | splits(" +") | select(. != "") | {protocol: .}]}')
+          echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
+          echo "Generated matrix: $MATRIX"
 
   build-images:
     runs-on: ubuntu-latest

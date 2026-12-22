@@ -114,7 +114,7 @@ Full end-to-end protocol tests. Triggered on PRs touching `protocols/substreams/
 
 **Jobs:**
 
-1. **`detect-changes`** — Computes the list of protocols to test. If `protocols/testing/run.Dockerfile` or `Cargo.toml` changed, all protocols are tested; otherwise only the ones with changed substreams files. Manual runs accept an explicit space-separated list.
+1. **`detect-changes`** — Computes the list of protocols to test from the files the PR changes. A manifest or test config selects the protocols tested with it, any other package file selects the package and its clones, and documentation selects none. A PR that changes how the test image is built or started, and no package, runs one package as a smoke test. Nothing selects every protocol automatically: for a change to the harness or to a shared crate, run the workflow manually with an explicit space-separated list, or an empty one for all.
 2. **`build-images`** — Builds the Postgres and test-runner Docker images and uploads them as artifacts (retained 1 day).
 3. **`test-protocols`** — Fan-out matrix job (max 4 parallel). Each protocol gets its own isolated database instance via `docker compose`.
 4. **`skip-tests`** — No-op job that runs when no protocols need testing, to satisfy required status checks.
