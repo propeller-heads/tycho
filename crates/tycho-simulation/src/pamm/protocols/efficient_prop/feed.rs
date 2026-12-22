@@ -426,8 +426,9 @@ impl EfficientPropFeedBuilder {
     /// Every poll asks each and keeps only the maps for the block after the latest one. Each
     /// listing is quoted from one answer, the first URL's in this order that writes its quote's
     /// stamp slot with a stamp that block fills, and only when that answer also writes the price
-    /// contract it reads. A URL may carry a key, in its query or its userinfo; it is never logged,
-    /// nor is any part of it.
+    /// contract it reads. Name the fastest URL first: where two answers for the block carry
+    /// different updates, the first URL's is quoted even if the other's is newer. A URL may carry a
+    /// key, in its query or its userinfo; it is never logged, nor is any part of it.
     pub fn state_urls(mut self, state_urls: impl IntoIterator<Item = String>) -> Self {
         self.state_urls = state_urls.into_iter().collect();
         self

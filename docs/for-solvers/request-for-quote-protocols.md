@@ -416,7 +416,7 @@ The feed quotes past custody only as far as the door answers at the read. A buy 
 {% hint style="warning" %}
 **Efficient PropAMM on Ethereum and BNB Chain: `NoWord`**
 
-On Ethereum, makers land updates only inside builder blocks. A listing door fills only in the block carrying its maker's update (or the next block when both the listing and update carry); in any other block the door reverts `NoWord` and the taker pays gas. The feed reads next-block `/state` maps (`EfficientPropFeedBuilder::state_urls`) and publishes only listings present in those maps, but cannot predict which builder wins the block.
+On Ethereum, makers land updates only inside builder blocks. A listing door fills only in the block carrying its maker's update (or the next block when both the listing and update carry); in any other block the door reverts `NoWord` and the taker pays gas. The feed reads next-block `/state` maps (`EfficientPropFeedBuilder::state_urls`) and publishes only listings present in those maps, but cannot predict which builder wins the block. With several URLs, name the fastest first: where two maps for the block carry different updates of a listing, the feed quotes the first URL's, even if the other's is newer.
 
 Send Ethereum listing-door routes only to builders carrying the makers' updates and only for the block in `valid_from_block`. Each side stops quoting at its last block's timestamp minus a 1 s landing allowance (`bid_valid_until_ms` and `ask_valid_until_ms`), refusing stale routes before submission. Isolate listing doors in dedicated routes whenever you cannot absorb `NoWord` reverts.
 
