@@ -159,6 +159,8 @@ pub(super) struct FakeVenue {
     pub reconfigures_every_read: bool,
     /// What the node does with a block number override.
     pub overrides: Overrides,
+    /// Calls with this selector revert, whatever they address.
+    pub reverting: Option<[u8; 4]>,
 }
 
 /// How a fake node treats a block number override on `eth_call`.
@@ -228,6 +230,7 @@ impl FakeVenue {
             refuses_vouchers: false,
             reconfigures_every_read: false,
             overrides: Overrides::Applied,
+            reverting: None,
         }
     }
 
@@ -284,6 +287,9 @@ impl FakeVenue {
     /// The answer to one Multicall3 call at `block`, `None` for a call that reverts.
     fn answer(&self, target: Address, data: &[u8], block: u64) -> Option<Vec<u8>> {
         let selector: [u8; 4] = data.get(..4)?.try_into().ok()?;
+        if self.reverting == Some(selector) {
+            return None;
+        }
         let multicall = MULTICALL3_ADDRESS;
         let entry = LiquidfiSupportedChain::Bsc.entry();
         match (target, selector) {

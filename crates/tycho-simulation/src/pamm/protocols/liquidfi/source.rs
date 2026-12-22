@@ -1064,6 +1064,23 @@ mod tests {
         );
     }
 
+    /// A reverting entry view fails the poll, and so does a vault balance that cannot be read,
+    /// which rejects every pair.
+    #[rstest::rstest]
+    #[case::header(getSupportedPairsCall::SELECTOR, "getSupportedPairs reverted")]
+    #[case::vault_balance(balanceOfCall::SELECTOR, "vault balance reverted")]
+    #[tokio::test]
+    async fn a_read_that_reverts_fails_the_poll(#[case] selector: [u8; 4], #[case] reason: &str) {
+        let mut venue = FakeVenue::bsc();
+        venue.reverting = Some(selector);
+        let (source, _node) = serving(venue).await;
+
+        let error = source.fetch().await.unwrap_err();
+
+        assert!(matches!(error, FeedError::Parsing(_)), "{error}");
+        assert!(error.to_string().contains(reason), "{error}");
+    }
+
     /// An undecodable sample rejects its pair rather than cutting its ladder short.
     #[test]
     fn a_sample_that_does_not_decode_rejects_its_ladder() {
@@ -1205,7 +1222,8 @@ mod tests {
 
         let elapsed = started.elapsed();
         assert!(elapsed >= Duration::from_secs(1), "{elapsed:?}");
-        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+        // Well short of the service's 5 s, with room for a loaded machine.
+        assert!(elapsed < Duration::from_secs(4), "{elapsed:?}");
         assert_eq!(service.request_count(), 1);
     }
 

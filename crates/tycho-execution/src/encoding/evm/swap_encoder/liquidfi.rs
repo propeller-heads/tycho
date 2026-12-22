@@ -366,6 +366,41 @@ mod tests {
         assert_eq!(encode_through(&misfiled, Some(ROUTER)).len(), 40);
     }
 
+    /// The `pricingData` the voucher service issued for selling WETH for USDC through the Base
+    /// TychoRouter on 2026-12-10, from tycho-simulation's recorded answer
+    /// (`liquidfi/testdata/firm_base_1796908896.json`): the encoder decodes the service's own
+    /// format, not only vouchers built with its struct.
+    #[test]
+    fn test_liquidfi_voucher_deadline_reads_a_recorded_voucher() {
+        const WETH: &str = "0x4200000000000000000000000000000000000006";
+        const USDC: &str = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913";
+        let recorded = Bytes::from_str(concat!(
+            "000000000000000000000000d374c00614f95492d816b5957e3797ce3f0c445c0000000000000000",
+            "00000000000000000000000000000000000000000000000000000000000000000000000042000000",
+            "00000000000000000000000000000006000000000000000000000000833589fcd6edb6e08f4c7c32",
+            "d4f71b54bda029130000000000000000000000000000000000000000000000000000000000000064",
+            "00000000000000000000000000000000000000000000000000000000000000000000000000000000",
+            "00000000000000000000000000000000000000006b1aa7c400000000000000000000000000000000",
+            "00000000000000000000000000000100000000000000000000000000000000000000000000000000",
+            "00000000000000414c75cddc12eb4d5f6d2d7a643a4209f915722181b85aae48a123b4bc965b5b13",
+            "143bb40437433f13d5cbaafee9faa92ce560ba197d91f85583ddc1bd10cdd9d01b00000000000000",
+            "000000000000000000000000000000000000000000000000",
+        ))
+        .unwrap();
+        let selling_weth = swap(component(), WETH, USDC);
+        let context = EncodingContext {
+            router_address: Some(Bytes::from("0xd374c00614f95492d816b5957e3797ce3f0c445c")),
+            group_token_in: Bytes::from(WETH),
+            group_token_out: Bytes::from(USDC),
+            origin: None,
+        };
+
+        assert_eq!(
+            voucher_deadline(&recorded, &selling_weth, &context),
+            Ok(U256::from(1_796_908_896u64 + 100))
+        );
+    }
+
     #[test]
     fn test_liquidfi_encoder_refuses_other_chains() {
         assert!(LiquidfiSwapEncoder::new(Bytes::zero(20), Chain::Ethereum, None).is_err());

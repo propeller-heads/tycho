@@ -742,6 +742,129 @@ mod tests {
         assert!(!format!("{good:?}").contains("key"));
     }
 
+    /// A voucher's `pricingData` with a dummy signature and a deadline far ahead.
+    fn voucher_data(
+        caller: Address,
+        origin: Address,
+        nonce: u64,
+        (from, to): TokenDirection,
+    ) -> Bytes {
+        let voucher = DiscountVoucher {
+            caller,
+            origin,
+            fromToken: from,
+            toToken: to,
+            discountMillibps: alloy::primitives::U256::from(2_000u16),
+            nonce: alloy::primitives::U256::from(nonce),
+            deadline: alloy::primitives::U256::from(4_000_000_000u64),
+        };
+        Bytes::from((voucher, alloy::primitives::Bytes::from(vec![7u8; 65])).abi_encode_params())
+    }
+
+    /// A deadline past what a `u64` holds is refused, not truncated.
+    #[test]
+    fn a_deadline_past_any_clock_is_refused() {
+        let config =
+            DiscountVouchers { api_key: "key".to_string(), caller: ROUTER, base_url: None };
+        let client = VoucherClient::new(config, LiquidfiSupportedChain::Bsc).unwrap();
+        let voucher = DiscountVoucher {
+            caller: ROUTER,
+            origin: Address::ZERO,
+            fromToken: WBNB,
+            toToken: USDT,
+            discountMillibps: alloy::primitives::U256::from(2_000u16),
+            nonce: alloy::primitives::U256::ZERO,
+            deadline: alloy::primitives::U256::from(u64::MAX) + alloy::primitives::U256::from(1u8),
+        };
+        let data = Bytes::from(
+            (voucher, alloy::primitives::Bytes::from(vec![7u8; 65])).abi_encode_params(),
+        );
+
+        let error = client
+            .deadline_if_usable(&data, SELL_WBNB)
+            .unwrap_err();
+
+        assert!(error.contains("past any clock"), "{error}");
+    }
+
+    /// The feed and tycho-execution's encoder each check a voucher's terms. They agree on every
+    /// case, so the feed never quotes with a voucher the encoder would leave out.
+    #[test]
+    fn the_feed_and_the_encoder_accept_the_same_vouchers() {
+        use tycho_common::models::{protocol::ProtocolComponent, token::Token, Chain};
+        use tycho_execution::encoding::{
+            evm::swap_encoder::swap_encoder_registry::SwapEncoderRegistry,
+            models::{EncodingContext, Swap},
+        };
+
+        let config =
+            DiscountVouchers { api_key: "key".to_string(), caller: ROUTER, base_url: None };
+        let client = VoucherClient::new(config, LiquidfiSupportedChain::Bsc).unwrap();
+        let executors = format!(
+            r#"{{"bsc": {{"{}": "{}"}}}}"#,
+            crate::pamm::protocols::liquidfi::PROTOCOL_SYSTEM,
+            Bytes::zero(20)
+        );
+        let registry = SwapEncoderRegistry::new(Chain::Bsc)
+            .add_default_encoders(Some(executors))
+            .unwrap();
+        let encoder = registry
+            .get_encoder(crate::pamm::protocols::liquidfi::PROTOCOL_SYSTEM)
+            .unwrap();
+        let token = |address: Address| {
+            Token::new(&Bytes::from(address.to_vec()), "T", 18, 0, &[Some(10_000)], Chain::Bsc, 100)
+        };
+        let context = EncodingContext {
+            router_address: Some(Bytes::from(ROUTER.to_vec())),
+            group_token_in: Bytes::from(WBNB.to_vec()),
+            group_token_out: Bytes::from(USDT.to_vec()),
+            origin: None,
+        };
+        let zero = Address::ZERO;
+
+        for (case, data, usable) in [
+            ("usable", voucher_data(ROUTER, zero, 0, SELL_WBNB), true),
+            ("wildcard tokens", voucher_data(ROUTER, zero, 0, (zero, zero)), true),
+            ("single-use", voucher_data(ROUTER, zero, 1, SELL_WBNB), false),
+            ("bound to a sender", voucher_data(ROUTER, USDC, 0, SELL_WBNB), false),
+            ("another caller", voucher_data(USDC, zero, 0, SELL_WBNB), false),
+            ("another direction", voucher_data(ROUTER, zero, 0, (USDT, WBNB)), false),
+            ("another bought token", voucher_data(ROUTER, zero, 0, (WBNB, USDC)), false),
+        ] {
+            let component = ProtocolComponent {
+                id: "liquidfi".to_string(),
+                protocol_system: crate::pamm::protocols::liquidfi::PROTOCOL_SYSTEM.to_string(),
+                chain: Chain::Bsc,
+                tokens: vec![Bytes::from(USDT.to_vec()), Bytes::from(WBNB.to_vec())],
+                static_attributes: [(
+                    format!(
+                        "{}{}",
+                        crate::pamm::protocols::liquidfi::VOUCHER_ATTRIBUTE_PREFIX,
+                        Bytes::from(WBNB.to_vec())
+                    ),
+                    data.clone(),
+                )]
+                .into(),
+                ..Default::default()
+            };
+            let swap = Swap::new(component, token(WBNB), token(USDT), Default::default());
+            let sent = encoder
+                .encode_swap(&swap, &context)
+                .unwrap()
+                .len() >
+                40;
+
+            assert_eq!(
+                client
+                    .deadline_if_usable(&data, SELL_WBNB)
+                    .is_ok(),
+                usable,
+                "feed: {case}"
+            );
+            assert_eq!(sent, usable, "encoder: {case}");
+        }
+    }
+
     /// A reusable voucher for the caller in the direction, or one whose tokens are wildcards, is
     /// usable; one bound to a transaction sender, a single-use one, one for the other direction
     /// and bytes that are not a voucher are not.
