@@ -484,7 +484,9 @@ impl EfficientPropFeedBuilder {
     /// A credit listing served asks the front's plan beside each of its quotes, twice its calls,
     /// and where a side of it may route, a request before the doors' asks its door at the read's
     /// block across its token's scale, how far the route reaches. Every listing's pool is asked
-    /// its two balances beside the at-block quotes.
+    /// its two balances, its code version, its compliance hook and its safety hooks beside the
+    /// at-block quotes: five calls a listing in the `eth_call`s that carry those quotes, which
+    /// are then `ceil(37n / 48)` at 32 quotes a listing, and no request more.
     ///
     /// One listing with a premium window closing within the life, reading no print, makes 13 calls
     /// a poll, 7 `eth_getStorageAt` and 6 `eth_call`, which
@@ -510,8 +512,10 @@ impl EfficientPropFeedBuilder {
     /// is asked at one block, the next, and again at the block after for the listings that carry:
     /// `ceil(32n / 46)` `eth_call`s for the quotes, and `ceil(32c / 46)` more for `c` carrying
     /// listings. No premium, print or hold asks are made. A credit listing served asks the front's
-    /// plan beside each of its quotes, twice its calls. On BNB Chain the second request also reads
-    /// the head's parent's header (`eth_getBlockByNumber`), for the time between the two.
+    /// plan beside each of its quotes, twice its calls. Every listing's pool is asked its five
+    /// calls beside its quotes in the next block, at each time that block is asked at. On BNB
+    /// Chain the second request also reads the head's parent's header (`eth_getBlockByNumber`),
+    /// for the time between the two.
     ///
     /// What the node answered at a head by its hash with no override is not asked again there:
     /// the listings, the implementation and every storage word are read once a head, the

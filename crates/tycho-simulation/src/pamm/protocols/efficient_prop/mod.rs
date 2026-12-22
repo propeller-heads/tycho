@@ -130,6 +130,27 @@
 //! the tokens the caller's book configuration names, whatever their code. Name only tokens whose
 //! code cannot change and moves exactly the amounts asked.
 //!
+//! A listing's pool may have hooks, and a fill asks them what the door's quote does not:
+//! a safety hook may refuse or cap a fill the quote priced, and a compliance hook may refuse a
+//! swap by its caller or its recipient. A route priced from a book of such a pool could revert,
+//! so a listing is served only on a pool read to have no such hook. Every poll that asks a door
+//! its quotes asks its pool `poolCodeVersion()`, `complianceConfig()` and `safetyHooks()` beside
+//! them, at the same block:
+//! - a pool of version 1, 2 or 3 is served as it is, whatever it answers to the two hook views;
+//! - a pool of version 5 is served only where both views answer whole, it has no safety hook, and
+//!   it has no compliance hook that screens a swap: one of the full type whose mask names a
+//!   swap's caller or its recipient. A compliance hook that screens other actions alone, and one
+//!   that is a list of depositors, is asked by no swap, and its pool is served;
+//! - a pool of any other version is not served, and neither is one whose version or hook view
+//!   fails, or answers anything but that view's own words, at that poll.
+//!
+//! No hook is approved by a list: a pool with any safety hook is not served. Only that pool's
+//! listings are left out, the poll does not fail, and every other listing keeps its book. The
+//! pool's owner may set or remove a hook at any time: the listing leaves the books at the first
+//! poll that reads the hook (on Ethereum and BNB Chain, the first at a head that holds it), and
+//! is served again at the first that reads it gone. A route sent between a hook's setting and
+//! that poll may revert.
+//!
 //! A listing with a credit mode is served only where the caller names it with its gas
 //! ([`EfficientPropFeedBuilder::credit_listing`]): past its pool's custody an input fills whole
 //! through the pool's credit route at the pool's own preview, which may pay less than a smaller
