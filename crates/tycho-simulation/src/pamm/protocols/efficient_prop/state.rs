@@ -1462,28 +1462,28 @@ mod tests {
         state
     }
 
-    /// What a listing's book names beside its swaps' charges, from the figures measured: the
-    /// dearer direction's custody fill, and the dearest fill before refunds with a quarter on
-    /// top. A pool holding none of a fill's input adds that write; through the fallback router
-    /// the door's branch is the fill and the router's additions, the least of them expected
-    /// (less the estimator's 40,000) and the most of them allowed for. A listing with a credit
-    /// mode names no expected gas, and a limit only from the dearest fill its gas names; a
-    /// listing in no credit mode sizes its limit from the dearest fill its gas names where that
-    /// is over its custody fill and the refund; a listing with no figure of its own names
-    /// neither.
+    /// What a listing's book names beside its swaps' charges, from the figures measured: the dearer
+    /// direction's custody fill, and the dearest fill before refunds, 19,200 for a receiver holding
+    /// none of the output, and a quarter on top of both. A pool holding none of a fill's input adds
+    /// that write; through the fallback router the door's branch is the fill and the router's
+    /// additions, the least of them expected (less the estimator's 40,000) and the most of them
+    /// allowed for. A listing with a credit mode names no expected gas, and a limit only from the
+    /// dearest fill its gas names; a listing in no credit mode sizes its limit from the dearest
+    /// fill its gas names where that is over its custody fill and the refund; a listing with no
+    /// figure of its own names neither.
     #[rstest]
-    // 1,134,823 * 1.25, rounded up.
+    // (1,134,823 + 19,200) * 1.25, rounded up.
     #[case::a_credit_listing_naming_its_dearest_fill(
         first_pool_state_naming(1_134_823),
         true,
-        (None, Some(1_418_529))
+        (None, Some(1_442_529))
     )]
     #[case::a_credit_listing_naming_four_figures(first_pool_state(), true, (None, None))]
-    // 932,904 + 19,900, the least a routed purchase uses before refunds; * 1.25.
+    // 932,904 + 19,900, the least a routed purchase uses before refunds; + 19,200; * 1.25.
     #[case::a_credit_listing_naming_its_dearest_charge_and_the_refund(
         first_pool_state_naming(952_804),
         true,
-        (None, Some(1_191_005))
+        (None, Some(1_215_005))
     )]
     // One under it: the 932,904 a routed purchase is charged is net of at least 19,900.
     #[case::a_credit_listing_naming_less_than_a_charge_and_the_refund(
@@ -1491,36 +1491,36 @@ mod tests {
         true,
         (None, None)
     )]
-    // 96,239; (96,239 + 19,900) * 1.25, rounded up.
+    // 96,239; (96,239 + 19,900 + 19,200) * 1.25, rounded up.
     #[case::a_listing_in_no_credit_mode_named_its_gas(
         stock_state_naming(None),
         false,
-        (Some(96_239), Some(145_174))
+        (Some(96_239), Some(169_174))
     )]
-    // 150,000 * 1.25: the dearest fill named is over the custody fill and its refund.
+    // (150,000 + 19,200) * 1.25: the fill named is over the custody fill and its refund.
     #[case::a_listing_in_no_credit_mode_naming_its_dearest_fill(
         stock_state_naming(Some(150_000)),
         false,
-        (Some(96_239), Some(187_500))
+        (Some(96_239), Some(211_500))
     )]
     // 96,239 + 19,900 is the least a fill before refunds can be, and what the limit is sized from
     // with no fifth figure.
     #[case::a_listing_in_no_credit_mode_naming_its_custody_fill_and_the_refund(
         stock_state_naming(Some(116_139)),
         false,
-        (Some(96_239), Some(145_174))
+        (Some(96_239), Some(169_174))
     )]
     // 96,239 + 16,964 buying into a pool with none of the quote, and 19,900: over the fill named.
     #[case::a_listing_in_no_credit_mode_naming_less_than_a_first_write_costs(
         stock_state_naming(Some(120_000)).with_pool_lacking(false, true),
         false,
-        (Some(113_203), Some(166_379))
+        (Some(113_203), Some(190_379))
     )]
-    // At least 96,239 + 48,794 - 40,000 - 8,000; (150,000 + 74,415) * 1.25, rounded up.
+    // At least 96,239 + 48,794 - 40,000 - 8,000; (150,000 + 74,415 + 19,200) * 1.25, up.
     #[case::a_listing_in_no_credit_mode_naming_its_dearest_fill_through_the_fallback_router(
         stock_state_naming(Some(150_000)).with_fallback_router(true),
         false,
-        (Some(97_033), Some(280_519))
+        (Some(97_033), Some(304_519))
     )]
     #[case::a_pair_with_no_figure_through_the_fallback_router(
         {

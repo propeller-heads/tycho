@@ -3409,8 +3409,8 @@ mod tests {
     }
 
     /// Holds `book`, of a listing named [`named_gas`] in no credit mode, to the gas outlook it
-    /// carries: 96,239 gas expected, the dearer custody figure, and a limit's addition of that,
-    /// the custody fill's refund (19,900) and a quarter on top.
+    /// carries: 96,239 gas expected, the dearer custody figure, and a limit's addition of that, the
+    /// custody fill's refund (19,900), an empty receiver's write (19,200) and a quarter on top.
     fn assert_named_gas_outlook(book: &Book) {
         let attribute = |name: &str| {
             book.component
@@ -3420,7 +3420,7 @@ mod tests {
         };
         let gas = |gas: u64| Some(Bytes::from(U256::from(gas).to_be_bytes_trimmed_vec()));
         assert_eq!(attribute(EXPECTED_GAS_ATTRIBUTE), gas(96_239));
-        assert_eq!(attribute(GAS_LIMIT_ADDITION_ATTRIBUTE), gas(145_174));
+        assert_eq!(attribute(GAS_LIMIT_ADDITION_ATTRIBUTE), gas(169_174));
     }
 
     /// A credit listing's bid on Base whose door reports nothing fillable, its pool holding none
@@ -4553,29 +4553,29 @@ mod tests {
             assert!(!attributes.contains_key("gas_limit_addition"));
         }
 
-        /// A book sent direct names beside its swaps' charges what a fill its pool's custody
-        /// pays is measured to cost, the dearer direction's figure, and what its call adds to a
-        /// gas limit: that figure, the custody fill's refund of 19,900 and a quarter on top, or
-        /// the dearest fill its gas names and a quarter on top where that is more. A listing
-        /// with a credit mode names no expected gas, and an addition only where its gas names
-        /// the dearest fill measured on the listing: that fill and a quarter on top. So does one
-        /// sharing its pool, served its custody sizes alone: the front sends such a fill through
-        /// the credit route where custody falls short at the fill, so the custody figures
-        /// (160,877, and 225,972 for a limit) are not this book's.
+        /// A book sent direct names beside its swaps' charges what a fill its pool's custody pays
+        /// is measured to cost, the dearer direction's figure, and what its call adds to a gas
+        /// limit: that figure and the custody fill's refund of 19,900, or the dearest fill its gas
+        /// names where that is more, then 19,200 for a receiver holding none of the output, and a
+        /// quarter on top. A listing with a credit mode names no expected gas, and an addition only
+        /// where its gas names the dearest fill measured on the listing: that fill, the 19,200 and
+        /// a quarter on top. So does one sharing its pool, served its custody sizes alone: the
+        /// front sends such a fill through the credit route where custody falls short at the fill,
+        /// so the custody figures (160,877, and 249,972 for a limit) are not this book's.
         #[rstest]
         #[case::a_listing_in_no_credit_mode(
             FakeListing::ethereum(1),
             named_gas(),
             false,
             Some(96_239),
-            Some(145_174)
+            Some(169_174)
         )]
         #[case::a_listing_in_no_credit_mode_naming_its_dearest_fill(
             FakeListing::ethereum(1),
             CreditGas { most_before_refunds: std::num::NonZeroU64::new(150_000), ..named_gas() },
             false,
             Some(96_239),
-            Some(187_500)
+            Some(211_500)
         )]
         #[case::a_credit_listing_naming_four_figures(
             FakeListing::ethereum_credit(1),
@@ -4589,7 +4589,7 @@ mod tests {
             CreditGas { most_before_refunds: std::num::NonZeroU64::new(700_000), ..credit_gas() },
             false,
             None,
-            Some(875_000)
+            Some(899_000)
         )]
         #[case::a_credit_listing_served_its_custody_alone_naming_four_figures(
             FakeListing::ethereum_credit(1),
@@ -4603,7 +4603,7 @@ mod tests {
             CreditGas { most_before_refunds: std::num::NonZeroU64::new(700_000), ..credit_gas() },
             true,
             None,
-            Some(875_000)
+            Some(899_000)
         )]
         #[tokio::test]
         async fn a_book_names_its_expected_gas_and_its_gas_limit_addition(
@@ -5968,7 +5968,7 @@ mod tests {
         /// measured on it, and none where none is named.
         #[rstest]
         #[case::no_dearest_fill(None, None)]
-        #[case::its_dearest_fill_named(Some(180_777), Some(225_972))]
+        #[case::its_dearest_fill_named(Some(180_777), Some(249_972))]
         #[tokio::test]
         async fn a_credit_listing_with_no_route_figures_is_served_its_custody_alone(
             #[case] most_before_refunds: Option<u64>,
