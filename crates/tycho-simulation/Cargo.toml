@@ -177,5 +177,9 @@ harness = false
 name = "concurrency_throughput"
 harness = false
 
+[[bench]]
+name = "curve_swap_to_price"
+harness = false
+
 [lints]
 workspace = true

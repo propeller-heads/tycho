@@ -119,11 +119,11 @@ struct Cli {
     disable_pamm: bool,
 
     /// pAMM book feeds to run, comma-separated (e.g. metric,baibai,hanji,efficient-prop). Replaces
-    /// the default list (metric). BaiBai and Hanji run on Base only; ElFomoFi runs on Base, BSC
-    /// and Robinhood. All three read their books over --rpc-url. efficient-prop (the Efficient
-    /// PropAMM listing doors) runs on Ethereum, Base, BSC, Arbitrum and Robinhood, reads its books
-    /// over --rpc-url, and takes its front, factory, desk contract code hash and front
-    /// implementations from EFFICIENT_PROP_FRONT, EFFICIENT_PROP_FACTORY,
+    /// the default list (metric). BaiBai and Hanji run on Base only; ElFomoFi runs on Base, BSC and
+    /// Robinhood; LiquidFi runs on BSC and Base. All four read their books over --rpc-url.
+    /// efficient-prop (the Efficient PropAMM listing doors) runs on Ethereum, Base, BSC, Arbitrum
+    /// and Robinhood, reads its books over --rpc-url, and takes its front, factory, desk contract
+    /// code hash and front implementations from EFFICIENT_PROP_FRONT, EFFICIENT_PROP_FACTORY,
     /// EFFICIENT_PROP_CELL_CODEHASH and EFFICIENT_PROP_IMPLEMENTATIONS, an optional door creation
     /// code hash pin from EFFICIENT_PROP_DOOR_CODEHASH, the approved maker desks from
     /// EFFICIENT_PROP_APPROVED_DESKS and EFFICIENT_PROP_APPROVED_DESKS_URL (none when unset:
@@ -135,9 +135,8 @@ struct Cli {
     /// serves with gas named for them from EFFICIENT_PROP_CREDIT_LISTINGS (none when unset; on all
     /// five chains every listing served in this harness needs one while CLASS_GAS_TABLE is empty).
     /// A listed venue missing its credentials, or whose feed fails to build, fails the run; a
-    /// default venue
-    /// is skipped instead. A feed that builds but fails once it runs, for example on a chain its
-    /// venue does not serve, ends with a warning like any other feed.
+    /// default venue is skipped instead. A feed that builds but fails once it runs, for example on
+    /// a chain its venue does not serve, ends with a warning like any other feed.
     #[arg(long, value_delimiter = ',', conflicts_with = "disable_pamm")]
     pamm: Option<Vec<PammVenue>>,
 

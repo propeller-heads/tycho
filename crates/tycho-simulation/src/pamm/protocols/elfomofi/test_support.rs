@@ -27,7 +27,7 @@ use crate::{
             getAllOrderbooksCall, getAllOrderbooksReturn, CumulativeLevel, ElfomofiSupportedChain,
             PairOrderbook,
         },
-        state::{BookSides, ElfomofiState, Ladder},
+        state::{BookSides, ElfomofiState},
     },
     snapshot_feed::http::test_support::{spawn_http_server, MockHttpServer},
 };
@@ -62,20 +62,7 @@ pub(super) fn usdc() -> Token {
     token(USDC, "USDC", 6)
 }
 
-pub(super) fn big(value: u128) -> BigUint {
-    BigUint::from(value)
-}
-
-/// `levels` as a ladder of `(cumulative input, cumulative output)`.
-pub(super) fn ladder(levels: &[(u128, u128)]) -> Ladder {
-    Ladder::new(
-        levels
-            .iter()
-            .map(|(input, output)| (big(*input), big(*output)))
-            .collect(),
-    )
-    .unwrap()
-}
+pub(super) use crate::pamm::ladder::test_support::{big, ladder};
 
 /// A WETH/USDC book on Base, priced around 3,000 USDC:
 /// bids sell 1 WETH for 3,000 USDC, then 2 more for 5,970 (2,985 each);

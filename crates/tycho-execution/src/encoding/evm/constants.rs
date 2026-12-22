@@ -192,6 +192,17 @@ pub const PAMM_ADDRESS_ATTRIBUTE: &str = "pamm_address";
 pub const ELFOMOFI_PROTOCOL_SYSTEM: &str = "pamm:elfomofi";
 /// ElFomoFi components executed through `ElfomofiFallbackRouter`.
 pub const ELFOMOFI_FALLBACK_PROTOCOL_SYSTEM: &str = "fallback:pamm:elfomofi";
+/// Protocol system of LiquidFi components.
+pub const LIQUIDFI_PROTOCOL_SYSTEM: &str = "pamm:liquidfi";
+/// Prefix of the static attribute of a LiquidFi component holding a discount voucher's
+/// `pricingData` for one direction; the sold token's address follows, as `0x`-prefixed lowercase
+/// hex. The feed renews the voucher about once a minute under the same component id, so encode with
+/// the component from the snapshot that priced the route.
+pub const LIQUIDFI_VOUCHER_ATTRIBUTE_PREFIX: &str = "voucher:";
+/// The seconds a LiquidFi voucher must have left for a swap to carry it: the transaction has to
+/// land before the deadline for the discount to apply. Below the margin the feed keeps before it
+/// stops quoting with a voucher, so a route priced from a fresh snapshot still carries one.
+pub const LIQUIDFI_VOUCHER_MIN_REMAINING_SECS: u64 = 15;
 /// Protocol system of Hanji components.
 pub const HANJI_PROTOCOL_SYSTEM: &str = "pamm:hanji";
 /// Static attribute of a Hanji component holding the market's proxy orderbook.

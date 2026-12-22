@@ -106,9 +106,8 @@ where
     /// hook that modifies a position in `afterSwap`. Bit layout of the first slot: v4-core
     /// `Slot0`.
     ///
-    /// The native swap starts from the indexed pool, not from changes that `beforeSwap` made to
-    /// it. So the price and liquidity written here replace any that `beforeSwap` wrote, and
-    /// `afterSwap` sees the pool that the quote comes from.
+    /// The native swap starts from the pool that `beforeSwap` left, so the liquidity written here
+    /// is the swap's result on that pool.
     fn store_pool_state_after_swap(
         &self,
         overwrites: &mut HashMap<Address, HashMap<U256, U256>>,
@@ -182,13 +181,22 @@ where
     }
 
     /// The value of a PoolManager storage slot: from `storage` when the call already overrides it,
-    /// otherwise from the engine's database.
+    /// otherwise from the pending block's storage, otherwise from the engine's database.
     fn stored_value(
         &self,
         storage: &HashMap<U256, U256>,
         slot: U256,
     ) -> Result<U256, SimulationError> {
-        if let Some(value) = storage.get(&slot) {
+        let pending = self
+            .pending_overrides
+            .as_deref()
+            .and_then(|p| {
+                p.storage
+                    .as_ref()?
+                    .get(&self.pool_manager)?
+                    .get(&slot)
+            });
+        if let Some(value) = storage.get(&slot).or(pending) {
             return Ok(*value);
         }
         self.contract
@@ -205,11 +213,12 @@ where
 
 /// The PoolManager's `pools` mapping, and the offsets of a pool's fields from the slot of its state
 /// (v4-core `StateLibrary`).
-const POOLS_SLOT: U256 = U256::from_limbs([6, 0, 0, 0]);
+pub(crate) const POOLS_SLOT: U256 = U256::from_limbs([6, 0, 0, 0]);
 const FEE_GROWTH_GLOBAL0_OFFSET: U256 = U256::from_limbs([1, 0, 0, 0]);
 const FEE_GROWTH_GLOBAL1_OFFSET: U256 = U256::from_limbs([2, 0, 0, 0]);
-const LIQUIDITY_OFFSET: U256 = U256::from_limbs([3, 0, 0, 0]);
-const TICKS_OFFSET: U256 = U256::from_limbs([4, 0, 0, 0]);
+pub(crate) const LIQUIDITY_OFFSET: U256 = U256::from_limbs([3, 0, 0, 0]);
+pub(crate) const TICKS_OFFSET: U256 = U256::from_limbs([4, 0, 0, 0]);
+pub(crate) const TICK_BITMAP_OFFSET: U256 = U256::from_limbs([5, 0, 0, 0]);
 /// The offsets of a tick's fee growth outside of token 0 and of token 1 from the slot of its info.
 const TICK_FEE_GROWTH_OUTSIDE0_OFFSET: U256 = U256::from_limbs([1, 0, 0, 0]);
 const TICK_FEE_GROWTH_OUTSIDE1_OFFSET: U256 = U256::from_limbs([2, 0, 0, 0]);
@@ -217,7 +226,7 @@ const TICK_FEE_GROWTH_OUTSIDE1_OFFSET: U256 = U256::from_limbs([2, 0, 0, 0]);
 const PROTOCOL_FEES_ACCRUED_SLOT: U256 = U256::from_limbs([1, 0, 0, 0]);
 
 /// The storage slot of `key` in a Solidity mapping at `slot`: `keccak256(abi.encode(key, slot))`.
-fn mapping_slot(key: impl alloy::sol_types::SolValue, slot: U256) -> U256 {
+pub(crate) fn mapping_slot(key: impl alloy::sol_types::SolValue, slot: U256) -> U256 {
     U256::from_be_bytes(keccak256(alloy::sol_types::SolValue::abi_encode(&(key, slot))).0)
 }
 
@@ -232,6 +241,10 @@ where
 
     fn needs_swap_fee_accrual(&self) -> bool {
         true
+    }
+
+    fn pool_manager(&self) -> Option<Address> {
+        Some(self.pool_manager)
     }
 
     fn before_swap(
@@ -321,11 +334,27 @@ where
     fn after_swap(
         &self,
         params: AfterSwapParameters,
-        overwrites: Option<HashMap<Address, HashMap<U256, U256>>>,
+        mut overwrites: Option<HashMap<Address, HashMap<U256, U256>>>,
         transient_storage: Option<HashMap<Address, HashMap<U256, U256>>>,
     ) -> Result<WithGasEstimate<AfterSwapDelta>, SimulationError> {
+        Ok(self
+            .after_swap_with_writes(params, &mut overwrites, transient_storage)?
+            .0)
+    }
+
+    fn after_swap_with_writes(
+        &self,
+        params: AfterSwapParameters,
+        overwrites: &mut Option<HashMap<Address, HashMap<U256, U256>>>,
+        transient_storage: Option<HashMap<Address, HashMap<U256, U256>>>,
+    ) -> Result<
+        (WithGasEstimate<AfterSwapDelta>, HashMap<Address, HashMap<U256, U256>>),
+        SimulationError,
+    > {
         let pending_overrides = self.pending_overrides.as_deref();
         let mut transient_storage_params = self.unlock_pool_manager();
+        // What beforeSwap left holds the unlock flag too, so replacing the PoolManager map keeps
+        // it.
         if let Some(input_params) = transient_storage {
             transient_storage_params.extend(input_params);
         }
@@ -338,13 +367,8 @@ where
             })?,
             self.address,
         );
-        let mut overwrites =
-            over_pending_storage(pending_overrides, overwrites.unwrap_or_default());
-        self.store_pool_state_after_swap(
-            &mut overwrites,
-            keccak256(alloy::sol_types::SolValue::abi_encode(&pool_key)),
-            &params,
-        )?;
+        let overwrites = overwrites.get_or_insert_default();
+        self.store_pool_after_swap(overwrites, &params)?;
         let args = (
             params.sender,
             pool_key,
@@ -361,7 +385,7 @@ where
         let res = self.contract.call(
             selector,
             args,
-            Some(overwrites),
+            Some(over_pending_storage(pending_overrides, overwrites.clone())),
             Some(self.pool_manager),
             U256::from(0u64),
             Some(transient_storage_params),
@@ -373,12 +397,38 @@ where
             SimulationError::FatalError(format!("Failed to decode before swap return value: {e:?}"))
         })?;
 
-        Ok(WithGasEstimate {
-            gas_estimate: res.simulation_result.gas_used,
-            result: I128::try_from(decoded.delta).map_err(|e| {
-                SimulationError::FatalError(format!("Failed to convert delta: {e:?}"))
-            })?,
-        })
+        let writes = res
+            .simulation_result
+            .state_updates
+            .into_iter()
+            .filter_map(|(address, update)| Some((address, update.storage?)))
+            .collect();
+        Ok((
+            WithGasEstimate {
+                gas_estimate: res.simulation_result.gas_used,
+                result: I128::try_from(decoded.delta).map_err(|e| {
+                    SimulationError::FatalError(format!("Failed to convert delta: {e:?}"))
+                })?,
+            },
+            writes,
+        ))
+    }
+
+    fn store_pool_after_swap(
+        &self,
+        overwrites: &mut HashMap<Address, HashMap<U256, U256>>,
+        params: &AfterSwapParameters,
+    ) -> Result<(), SimulationError> {
+        let context = &params.context;
+        let pool_key = (
+            context.currency_0,
+            context.currency_1,
+            U256::from(context.fees.lp_fee),
+            I256::unchecked_from(context.tick_spacing),
+            self.address,
+        );
+        let pool_id = keccak256(alloy::sol_types::SolValue::abi_encode(&pool_key));
+        self.store_pool_state_after_swap(overwrites, pool_id, params)
     }
 
     fn fee(&self, _context: &UniswapV4State, _params: SwapParams) -> Result<f64, SimulationError> {
@@ -659,19 +709,34 @@ mod tests {
             expected_pool_manager_overwrites
         );
 
-        // TODO: once transient storage is retrieved in the simulation, uncomment this
-        // let expected_pool_manager_transient_storage =            HashMap::from([
-        //         (U256::from_str("55705082733434384960622358509877205174921948415007105780397939750626106833531").unwrap(), U256::from_str("56868629622924134286587").unwrap()),
-        //         (U256::from_str("72349358219047000942299849320276948455843849691036087799430587987856838543874").unwrap(), U256::from_str("115792089237316195423570985008687907853269984665640564039457384007913129639936").unwrap()),
-        //         (U256::from_str("87100234046427240614499661373387320107015461065347489303548037305558901893923").unwrap(), U256::from_str("1").unwrap()),
-        //         (U256::from_str("56671960505278111519104690822132496699113179860588238901689140059013086026251").unwrap(), U256::from_str("2").unwrap()),
-        //     ]);
-        // assert_eq!(
-        //     *res.transient_storage
-        //         .get(&pool_manager)
-        //         .unwrap(),
-        //     expected_pool_manager_transient_storage
-        // );
+        let expected_pool_manager_transient_storage = HashMap::from([
+            // CurrencyDelta(hook, BUNNI)
+            (
+                U256::from_str("55705082733434384960622358509877205174921948415007105780397939750626106833531").unwrap(),
+                U256::from_str("56868629622924134286587").unwrap(),
+            ),
+            // CurrencyDelta(hook, ETH): -0.2 ETH
+            (
+                U256::from_str("72349358219047000942299849320276948455843849691036087799430587987856838543874").unwrap(),
+                U256::from_str("115792089237316195423570985008687907853269984665640564039457384007913129639936").unwrap(),
+            ),
+            // Unlocked
+            (
+                U256::from_str("87100234046427240614499661373387320107015461065347489303548037305558901893923").unwrap(),
+                U256::from_str("1").unwrap(),
+            ),
+            // NonzeroDeltaCount
+            (
+                U256::from_str("56671960505278111519104690822132496699113179860588238901689140059013086026251").unwrap(),
+                U256::from_str("2").unwrap(),
+            ),
+        ]);
+        assert_eq!(
+            *res.transient_storage
+                .get(&pool_manager)
+                .unwrap(),
+            expected_pool_manager_transient_storage
+        );
     }
 
     #[test]
@@ -849,13 +914,13 @@ mod tests {
         // Setting the sender in UniversalRouter transient storage
         let sender = Address::from_str("0xceeb96f4733ba07ca56d0052fb132ffa1e0d7b16").unwrap();
         let is_unlocked_slot = U256::from_be_bytes(keccak256("Locker").0) - U256::from(1);
-        let mut transient_storage = HashMap::from([(
+        let transient_storage = HashMap::from([(
             universal_router,
             HashMap::from([(is_unlocked_slot, U256::from_be_slice(sender.as_slice()))]),
         )]);
 
         let result = hook_handler
-            .before_swap(params, None, Some(transient_storage.clone()))
+            .before_swap(params, None, Some(transient_storage))
             .unwrap();
 
         assert_eq!(result.result.amount_delta, BeforeSwapDelta(I256::from_dec_str("0").unwrap()));
@@ -872,11 +937,10 @@ mod tests {
             pool_after_swap: PoolAfterSwap::default(),
         };
 
-        transient_storage.extend(result.result.transient_storage);
         let result = hook_handler.after_swap(
             after_swap_params,
             Some(result.result.overwrites),
-            Some(transient_storage),
+            Some(result.result.transient_storage),
         );
 
         let res = result.unwrap().result;

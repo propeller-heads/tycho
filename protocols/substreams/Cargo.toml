@@ -18,6 +18,7 @@ members = [
     "ethereum-uniswap-v4/shared",
     "ethereum-uniswap-v4/no-hooks",
     "ethereum-uniswap-v4/with-hooks",
+    "ethereum-uniswap-v4/foreign-events",
     "ethereum-ekubo-v2",
     "ethereum-ekubo-v3",
     "ethereum-maverick-v2",

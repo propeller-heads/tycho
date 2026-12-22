@@ -560,14 +560,15 @@ impl ProtocolSim for UniswapV3State {
                 min_amount_in: _,
                 max_amount_in: _,
             } => {
+                let zero_for_one = params.token_in().address < params.token_out().address;
                 let (amount_in, amount_out, swap_result) = clmm_swap_to_price(
                     self.sqrt_price,
-                    &params.token_in().address,
-                    &params.token_out().address,
+                    &self.ticks,
+                    zero_for_one,
                     target,
                     self.fee,
                     Sign::Positive,
-                    |zero_for_one, amount_specified, sqrt_price_limit| {
+                    |amount_specified, sqrt_price_limit| {
                         self.swap(zero_for_one, amount_specified, Some(sqrt_price_limit))
                     },
                 )?;
@@ -593,15 +594,16 @@ impl ProtocolSim for UniswapV3State {
         if self.liquidity == 0 {
             return Ok(None);
         }
+        let zero_for_one = token_in.address < token_out.address;
         let res = clmm_swap_to_price_u256(
             self.sqrt_price,
-            &token_in.address,
-            &token_out.address,
+            &self.ticks,
+            zero_for_one,
             U256::from_limbs(target_num),
             U256::from_limbs(target_den),
             self.fee,
             Sign::Positive,
-            |zero_for_one, amount_specified, sqrt_price_limit| {
+            |amount_specified, sqrt_price_limit| {
                 self.swap(zero_for_one, amount_specified, Some(sqrt_price_limit))
             },
         )?;
@@ -1416,10 +1418,10 @@ mod tests {
         let test_cases = vec![
             (&wbtc, 129u64, 10u64, "0", "WBTC sell_price=129, buy_price=10"),
             (&wbtc, 130u64, 10u64, "0", "WBTC sell_price=130, buy_price=10"),
-            (&wbtc, 1305u64, 100u64, "163535995630461", "WBTC sell_price=1305, buy_price=100"),
+            (&wbtc, 1305u64, 100u64, "177856811933287", "WBTC sell_price=1305, buy_price=100"),
             (&weth, 99u64, 1300u64, "0", "WETH sell_price=99, buy_price=1300"),
             (&weth, 100u64, 1300u64, "0", "WETH sell_price=100, buy_price=1300"),
-            (&weth, 101u64, 1299u64, "524227092059180", "WETH sell_price=101, buy_price=1299"),
+            (&weth, 101u64, 1299u64, "6597689520881200", "WETH sell_price=101, buy_price=1299"),
         ];
 
         for (sell_token, sell_price, buy_price, expected_str, test_id) in test_cases {
@@ -1528,7 +1530,7 @@ mod tests {
             .expect("swap_to_price failed");
 
         let expected_amount_out =
-            BigUint::from_str("7062236922008").expect("Failed to parse expected value");
+            BigUint::from_str("7065768926560").expect("Failed to parse expected value");
         assert_eq!(
             pool_swap.amount_out().clone(),
             expected_amount_out,

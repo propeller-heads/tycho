@@ -27,6 +27,7 @@ import {
 import {
     BASE_USDC,
     BASE_WETH,
+    BSC_USDT,
     BSC_WBNB,
     POLYGON_USDC,
     POLYGON_WETH,
@@ -491,7 +492,6 @@ contract MetricFallbackRouterBscTest is FallbackRouterAssertions {
     uint256 constant WBNB_IN = 1 ether;
     /// WBNB is token1 of the WBNB/USDT pools.
     bytes constant ONE_FOR_ZERO = hex"00";
-    address constant BSC_USDT = 0x55d398326f99059fF775485246999027B3197955;
     address constant BSC_POOL_MANAGER =
         0x28e2Ea090877bF75740558f6BFB36A5ffeE9e9dF;
     address constant PANCAKE_V2_WBNB_USDT =
