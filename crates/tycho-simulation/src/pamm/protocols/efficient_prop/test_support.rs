@@ -667,6 +667,8 @@ pub(super) struct FakeListing {
     pub carried_until_ms: Option<u64>,
     /// What each quote its door answers costs the node, gas.
     pub quote_gas: u64,
+    /// What the front's `doorView` of it costs the node, gas.
+    pub view_gas: u64,
 }
 
 /// Listing `id`'s own pool in the fixtures.
@@ -727,6 +729,7 @@ impl FakeListing {
             bid_prefix_from: None,
             carried_until_ms: None,
             quote_gas: 110_000,
+            view_gas: 60_000,
         }
     }
 
@@ -1793,7 +1796,7 @@ impl FakeNode {
         assert!(calls.len() <= super::reader::CALLS_PER_MULTICALL);
         let spent: u64 = calls
             .iter()
-            .map(|call| self.quote_gas(call))
+            .map(|call| self.call_gas(call))
             .sum();
         if spent > NODE_CALL_GAS {
             return serde_json::json!({
@@ -1841,9 +1844,14 @@ impl FakeNode {
         FACTORY.create2(B256::from(U256::from(id)), self.factory_door_codehash)
     }
 
-    /// What `call` costs the node where it asks a door a quote: its listing's
-    /// [`FakeListing::quote_gas`].
-    fn quote_gas(&self, call: &Call3) -> u64 {
+    /// What `call` costs the node where it asks a door a quote or the front its view of a listing:
+    /// the listing's [`FakeListing::quote_gas`] or [`FakeListing::view_gas`].
+    fn call_gas(&self, call: &Call3) -> u64 {
+        if let Ok(view) = doorViewCall::abi_decode(&call.callData) {
+            return self
+                .listing(view.listing)
+                .map_or(0, |listing| listing.view_gas);
+        }
         if ![quoteCall::SELECTOR, quoteFillableCall::SELECTOR]
             .iter()
             .any(|selector| call.callData.starts_with(selector))

@@ -3498,6 +3498,26 @@ mod tests {
         assert_eq!(ids, expected);
     }
 
+    /// The first read asks the front its view of every id, 48 to an `eth_call`, and one that runs
+    /// out of the node's gas says nothing of any listing. The poll fails for the node: it neither
+    /// publishes the books of the other calls' listings alone nor ends the feed.
+    #[tokio::test]
+    async fn a_node_out_of_gas_on_the_fronts_views_fails_the_poll() {
+        let mut dear = FakeListing::weth_usdc(64);
+        dear.view_gas = 60_000_000;
+        let node = FakeNode::new(vec![FakeListing::weth_usdc(1), dear]);
+        let now = node.timestamp * 1000;
+        let server = node.spawn().await;
+        let source = source(&server.url(), book_config(), now);
+        source
+            .highest_listing
+            .store(64, Ordering::Relaxed);
+
+        let error = source.fetch().await.unwrap_err();
+
+        assert!(matches!(error, FeedError::Connection(_)), "{error}");
+    }
+
     /// A side the listing does not fill is no direction of the book; a listing filling neither
     /// is no book.
     #[tokio::test]
