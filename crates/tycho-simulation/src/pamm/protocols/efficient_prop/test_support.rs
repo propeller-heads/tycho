@@ -1023,7 +1023,9 @@ pub(super) struct FakeNode {
     pub pinned_implementation: Address,
     /// Whether the factory has code.
     pub factory_deployed: bool,
-    /// What the factory answers for `FRONT`.
+    /// Where the front, its factory and what the factory answers for `FRONT` are.
+    pub front: Address,
+    pub factory: Address,
     pub factory_front: Address,
     /// What the front answers for `CELL_CODEHASH`.
     pub front_cell_codehash: B256,
@@ -1339,6 +1341,8 @@ impl FakeNode {
             implementation: IMPLEMENTATION,
             pinned_implementation: IMPLEMENTATION,
             factory_deployed: true,
+            front: FRONT,
+            factory: FACTORY,
             factory_front: FRONT,
             front_cell_codehash: STORAGE_DESK_CODEHASH,
             factory_door_codehash: DOOR_CODEHASH,
@@ -1445,6 +1449,34 @@ impl FakeNode {
             parent_block: Some(PARENT_BLOCK),
             ..Self::new(listings)
         }
+    }
+
+    /// This node with its front and its factory at other addresses, the front running
+    /// `implementation` and its desk contracts' code hash `desk_codehash`.
+    pub(super) fn deployed_at(
+        mut self,
+        front: Address,
+        factory: Address,
+        implementation: Address,
+        desk_codehash: B256,
+    ) -> Self {
+        for listing in &mut self.listings {
+            listing.door_front = front;
+        }
+        Self {
+            front,
+            factory,
+            factory_front: front,
+            implementation,
+            pinned_implementation: implementation,
+            front_cell_codehash: desk_codehash,
+            ..self
+        }
+    }
+
+    /// The desk contract of desk id `desk`, as this node's front's `deskCellOf` answers it.
+    pub(super) fn desk_cell(&self, desk: u32) -> Address {
+        cell_of(self.front, desk, self.front_cell_codehash)
     }
 
     /// The front's clock at each block the chain makes in a book's life: from the later of
@@ -1639,7 +1671,7 @@ impl FakeNode {
             .iter()
             .map(|listing| listing.desk)
             .chain(self.desk_heads.keys().copied())
-            .find(|desk| desk_cell_with(*desk, self.front_cell_codehash) == proxy)
+            .find(|desk| self.desk_cell(*desk) == proxy)
         {
             // A desk contract's desk word and its listings' pair words, read at the listings'
             // block: the word a listing landed on chain (see `FakeListing::landed`), and no firm
@@ -1660,7 +1692,7 @@ impl FakeNode {
             };
             return serde_json::json!({ "jsonrpc": "2.0", "id": request["id"], "result": word });
         }
-        assert_eq!(proxy, FRONT, "only the front's and the desk contracts' slots are read");
+        assert_eq!(proxy, self.front, "only the front's and the desk contracts' slots are read");
         let word = if slot == U256::from_be_bytes(IMPLEMENTATION_SLOT.0) {
             let implementation = if params[2] == "latest" {
                 self.implementation
@@ -1901,8 +1933,15 @@ impl FakeNode {
                 assert!(call.allowFailure, "every call may fail");
                 assert!(
                     !latest ||
-                        [MULTICALL3_ADDRESS, ARBSYS, FRONT, FACTORY, BASE_TIME, MS_PRECOMPILE]
-                            .contains(&call.target),
+                        [
+                            MULTICALL3_ADDRESS,
+                            ARBSYS,
+                            self.front,
+                            self.factory,
+                            BASE_TIME,
+                            MS_PRECOMPILE
+                        ]
+                        .contains(&call.target),
                     "{} read at the latest block",
                     call.target
                 );
@@ -1938,7 +1977,8 @@ impl FakeNode {
     /// Where the fake factory puts listing `id`'s door: the CREATE2 address of the door code its
     /// `DOOR_CODEHASH` names.
     pub(super) fn door_address(&self, id: u32) -> Address {
-        FACTORY.create2(B256::from(U256::from(id)), self.factory_door_codehash)
+        self.factory
+            .create2(B256::from(U256::from(id)), self.factory_door_codehash)
     }
 
     /// What `call` costs the node where it asks a door a quote or the front its view of a listing:
@@ -1996,7 +2036,7 @@ impl FakeNode {
         let (epoch, stopped) = self.head(listing.desk);
         let slot = U256::from(QUOTE_BASE + u64::from(listing.word_index));
         let word = landings
-            .get(&(desk_cell_with(listing.desk, self.front_cell_codehash), slot))
+            .get(&(self.desk_cell(listing.desk), slot))
             .copied()
             .or_else(|| {
                 listing
@@ -2181,7 +2221,7 @@ impl FakeNode {
                 .find_map(|listing| listing.lane_hold_ms)?;
             return Some(U256::from(hold_ms).abi_encode());
         }
-        if target == FACTORY {
+        if target == self.factory {
             if !self.factory_deployed {
                 return Some(Vec::new());
             }
@@ -2200,7 +2240,7 @@ impl FakeNode {
                 _ => panic!("the fake node does not answer {selector:?} on the factory"),
             });
         }
-        if target == FRONT {
+        if target == self.front {
             if selector == clockCall::SELECTOR {
                 let clock = Timing {
                     maxLeadMs: U256::from(1_000u64),
@@ -2239,7 +2279,7 @@ impl FakeNode {
                 let desk = deskCellOfCall::abi_decode(data)
                     .unwrap()
                     .desk;
-                return Some(desk_cell_with(desk, self.front_cell_codehash).abi_encode());
+                return Some(self.desk_cell(desk).abi_encode());
             }
             if selector == extSloadsCall::SELECTOR {
                 let slots = extSloadsCall::abi_decode(data)
@@ -2352,7 +2392,12 @@ impl FakeNode {
 /// The desk contract of desk id `desk` under creation code hash `codehash`: the front's CREATE2
 /// child at salt `(1 << 252) | desk`.
 pub(super) fn desk_cell_with(desk: u32, codehash: B256) -> Address {
-    FRONT.create2(B256::from((U256::from(1u8) << 252usize) | U256::from(desk)), codehash)
+    cell_of(FRONT, desk, codehash)
+}
+
+/// The same, a child of `front`.
+fn cell_of(front: Address, desk: u32, codehash: B256) -> Address {
+    front.create2(B256::from((U256::from(1u8) << 252usize) | U256::from(desk)), codehash)
 }
 
 /// The desk contract of desk id `desk`, as the fake front's `deskCellOf` answers it: the front's

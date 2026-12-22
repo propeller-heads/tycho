@@ -10025,6 +10025,52 @@ mod tests {
             );
         }
 
+        /// A storage-lane front this crate names nowhere is served from the caller's settings
+        /// alone, here on Arbitrum: its deployment, one approved desk contract and one class gas
+        /// figure. The feed finds that desk's listing itself, and quotes it at that figure.
+        #[tokio::test]
+        async fn a_storage_front_named_nowhere_is_served_from_settings_alone() {
+            let [front, factory, implementation] = ["front", "factory", "implementation"]
+                .map(|what| Address::from_word(keccak256(format!("another {what}"))));
+            let desk_codehash = keccak256("another front's desk contract");
+            let node = FakeNode::arbitrum(vec![FakeListing::weth_usdc(1)]).deployed_at(
+                front,
+                factory,
+                implementation,
+                desk_codehash,
+            );
+            let (door, desk) = (node.door_address(1), node.desk_cell(1));
+            let server = node.spawn().await;
+            let deployment = EfficientPropDeployment {
+                quote_layout: None,
+                front: bytes(front),
+                factory: bytes(factory),
+                cell_codehash: Some(bytes32(desk_codehash)),
+                implementations: vec![bytes(implementation)],
+            };
+            let config = BookFeedConfig { chain: Chain::Arbitrum, ..book_config() };
+            let mut source = EfficientPropFeedBuilder::new(config, server.url(), deployment)
+                .with_approved_desks([bytes(desk)])
+                .class_gas([class_of(5)])
+                .build()
+                .unwrap()
+                .source;
+            source.clock = Arc::new(|| NODE_TIMESTAMP * 1000);
+            let listing =
+                door_component_id(&bytes(weth_address()), &bytes(usdc_address()), &bytes(door))
+                    .to_string();
+
+            assert_eq!(after_polls(&source, 3).await, BTreeSet::from([listing.clone()]));
+
+            let books = source.fetch().await.unwrap().books;
+            let state = &books[&listing].state;
+            let half = state
+                .get_amount_out(eth(500), &weth(), &usdc())
+                .unwrap();
+            assert_eq!(half.amount, BigUint::from(1_495_000_000u64));
+            assert_eq!(half.gas, BigUint::from(100_000u64));
+        }
+
         /// Arbitrum and Robinhood run storage-lane fronts, served from the deployment a caller
         /// names, and whole-second `clockMode == 0` without reading BaseTime.
         #[rstest]
