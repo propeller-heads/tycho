@@ -1911,6 +1911,129 @@ mod tests {
         assert!(crossed_a_tick, "the fixtures cover a tick crossing");
     }
 
+    /// Quotes against the plugin builds the beacons point at since the upgrades of 2026-11-28:
+    /// one swap per build, recorded by `testdata/record_live_build_swaps.py` with the pool and its
+    /// plugin's module fields read from chain at the block before, quoted through the handler the
+    /// registry gives the build, give the amounts the pool paid and the price, tick and liquidity
+    /// it ended at. The Base USDC/ANTc pool prices through the NYSE fee source.
+    #[test]
+    fn quotes_equal_swaps_on_the_live_builds() {
+        register_handlers();
+        let mut builds = HashSet::new();
+        for line in include_str!("testdata/live_build_swaps.csv").lines() {
+            let mut fields = line.split(',');
+            let mut next = || {
+                fields
+                    .next()
+                    .expect("a fixture line has twenty fields")
+            };
+            let chain = next();
+            let tx = next();
+            let block = next();
+            let timestamp = next();
+            let pool = next();
+            let last_fee = next();
+            let plugin_config = next();
+            let plugin = next();
+            let implementation = next();
+            let zero_for_one = next();
+            let amount_in = next();
+            let amount_out = next();
+            let price = next();
+            let tick = next();
+            let liquidity = next();
+            let price_after = next();
+            let tick_after = next();
+            let liquidity_after = next();
+            let ticks = next();
+            let module_fields = next();
+            assert!(fields.next().is_none(), "a fixture line has twenty fields: {line}");
+            let chain = match chain {
+                "ethereum" => Chain::Ethereum,
+                "base" => Chain::Base,
+                "robinhood" => Chain::Robinhood,
+                other => panic!("unknown chain {other}"),
+            };
+            let ticks = ticks
+                .split(';')
+                .map(|tick| {
+                    let (index, net) = tick.split_once(':').expect("index:net");
+                    (index.parse().expect("a tick index"), net.parse().expect("net liquidity"))
+                })
+                .collect();
+            let attributes = module_fields
+                .split(';')
+                .map(|field| {
+                    let (name, value) = field
+                        .split_once('=')
+                        .expect("name=value");
+                    (name.to_string(), Bytes::from(alloy::hex::decode(value).expect("hex")))
+                })
+                .collect();
+            let implementation: Address = implementation
+                .parse()
+                .expect("an implementation");
+            let setup = PluginSetup {
+                plugin: Some(plugin.parse().expect("a plugin")),
+                config: plugin_config
+                    .parse()
+                    .expect("a plugin config"),
+                implementation: Some(implementation),
+                attributes,
+            };
+            let state = AlgebraIntegralState::new(
+                pool.parse().expect("a pool"),
+                chain,
+                liquidity.parse().expect("liquidity"),
+                U256::from_str_radix(price, 10).expect("price"),
+                tick.parse().expect("tick"),
+                ticks,
+                last_fee.parse().expect("last fee"),
+                setup,
+                BlockContext::new(
+                    block.parse().expect("block"),
+                    timestamp.parse().expect("timestamp"),
+                ),
+            );
+            let (token_in, token_out) =
+                if zero_for_one == "true" { (token0(), token1()) } else { (token1(), token0()) };
+
+            let quote = state
+                .get_amount_out(amount_in.parse().expect("amount in"), &token_in, &token_out)
+                .unwrap_or_else(|error| panic!("{tx}: {error}"));
+
+            assert_eq!(
+                quote.amount,
+                amount_out
+                    .parse::<BigUint>()
+                    .expect("amount out"),
+                "{tx}"
+            );
+            let after = quote
+                .new_state
+                .as_any()
+                .downcast_ref::<AlgebraIntegralState>()
+                .expect("an Algebra Integral state");
+            assert_eq!(after.sqrt_price, U256::from_str_radix(price_after, 10).unwrap(), "{tx}");
+            assert_eq!(
+                after.tick,
+                tick_after
+                    .parse::<i32>()
+                    .expect("tick after"),
+                "{tx}"
+            );
+            assert_eq!(
+                after.liquidity,
+                liquidity_after
+                    .parse::<u128>()
+                    .expect("liquidity after"),
+                "{tx}"
+            );
+            builds.insert(implementation);
+        }
+        assert_eq!(builds.len(), 4, "one swap per live build");
+    }
+
     /// Base WETH/NAMI pool `0x22c96e2873ac34462addf0160e1b69d3373c64ae` and its AntiSniper
     /// plugin `0x64fc0e1b9872bcb1786064c18aeef94a97f90b88`, on the implementation
     /// `0x9c5d328a…d037`, as the plugin's storage stood before blocks 55689124 and 55689131: no
