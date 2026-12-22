@@ -101,7 +101,10 @@ previous one is done:
 2. Run the layer's checks until they pass: format, clippy and tests for the touched crates
    (`.claude/knowledge/rust.md` § Commands, `solidity.md` § Commands), the Substreams wasm build,
    and from the simulation layer on the protocol-testing range run on the spec's test range
-   (`protocols/testing/README.md`). Commit.
+   (`protocols/testing/README.md`). The executor does not exist before the execution layer, so at
+   the simulation layer each expected component that is simulated sets
+   `skip_execution: "the executor is added in the execution layer"`. The execution layer removes
+   every one of them before its own range run. Commit.
 3. Run `/tycho-review` on the layer's commits, every round with the contract checks of
    `.claude/knowledge/architecture.md` against DESIGN.md's agreements. Fix each finding, or dispute
    it with evidence (test output, a block-pinned chain read, a file and line). A fix that touches
@@ -112,7 +115,10 @@ previous one is done:
 
 **Never relax a test** to make it pass: no `skip_*` flag, wider tolerance, removed assertion,
 `tvl_only`, changed limit kind, or change to `harness: strict`, the test harness or the knowledge
-base. If one seems necessary, ask the person. Before every review and at the PR gate, show what
+base. If one seems necessary, ask the person. Two things are not relaxations: the temporary
+`skip_execution` of step 2, and the entries that register the new protocol in the harness (its
+state in `protocols/testing/src/state_registry.rs`, its executor in `src/execution.rs` with the
+runtime-bytecode fixture). Before every review and at the PR gate, show what
 changed in those places:
 
 ```bash
