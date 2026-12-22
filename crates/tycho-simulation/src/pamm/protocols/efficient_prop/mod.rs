@@ -50,8 +50,8 @@
 //! to the most it fills; on a listing reading no print and with no credit mode, where the front's
 //! own walk of the side pays exactly what the door quoted at every sample, the state quotes that
 //! walk between them, to the unit. The level ends are sizes, never prices: a quote read wrong
-//! moves a sample, never a quote above the door's. A credit listing is sampled on the grid alone.
-//! A size the door refuses
+//! moves a sample, never a quote above the door's. A credit listing is sampled at each eighth of
+//! the most a side fills in place of its level ends. A size the door refuses
 //! (a revert: under the listing's minimum, past its depth, a stale word) is no sample, never a zero
 //! price. The state quotes exactly at a sampled size, along the chord between two neighbouring
 //! samples rounded down, for 16 units of input less than the amount, and refuses sizes below the

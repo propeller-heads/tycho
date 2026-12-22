@@ -3777,11 +3777,12 @@ impl DoorsReader {
     }
 
     /// The sizes one side of `door` is sampled at, the bid where `bid`, in increasing size: those
-    /// of the most it reports fillable ([`sizes`]) and, on a credit listing's side whose `reach`
-    /// goes past that, the route's: where the side reports nothing fillable, the reach and its
-    /// halvings as [`sizes`] gives them, else every first ask up to the reach; then
-    /// [`REACH_STEPS`] even steps from the reach to the size refused above it. The door's answer
-    /// at each decides what is quoted: a size refused ends the side's run.
+    /// of the most it reports fillable ([`sizes`]) and, on a credit listing's side, [`REACH_STEPS`]
+    /// even steps to that. Where the side's `reach` goes past it, the route's sizes too: where the
+    /// side reports nothing fillable, the reach and its halvings as [`sizes`] gives them, else
+    /// every first ask up to the reach; then [`REACH_STEPS`] even steps from the reach to the size
+    /// refused above it. The door's answer at each decides what is quoted: a size refused ends the
+    /// side's run.
     fn side_sizes(&self, door: &OpenDoor, bid: bool, reach: Reach) -> Vec<U256> {
         let side = if bid { &door.bid } else { &door.ask };
         // The fill the least size is priced off: the most the side reports, or with none, its
@@ -3807,6 +3808,17 @@ impl DoorsReader {
             door.min_fill
         };
         let mut all = sizes(side.fillable, self.rungs, floor);
+        // Where the route fills the whole depth, the most the side reports is that depth, and its
+        // pool's own tokens end anywhere under it.
+        if door.credit {
+            all.extend(
+                (1..REACH_STEPS)
+                    .map(|step| reach_step(side.fillable, step))
+                    .filter(|size| !size.is_zero() && *size >= floor),
+            );
+            all.sort_unstable();
+            all.dedup();
+        }
         // Every level end its walk reaches, so that no stretch between two samples spans one: on a
         // listing reading no print, past the most it reports fillable too, since that report holds
         // the input to the bound's worth at the first level's price, and the door fills more whole
@@ -5019,8 +5031,8 @@ fn reach_probes(side: &OpenSide) -> Vec<U256> {
 /// The first asks of one side of a credit listing that may route: see [`reach_probes`].
 const REACH_PROBES: usize = 17;
 
-/// The even steps a side's reach is refined in, up to the first size its door refused: see
-/// [`DoorsReader::side_sizes`].
+/// The even steps a credit listing's side is refined in, up to the most it reports fillable, and
+/// from its reach up to the first size its door refused: see [`DoorsReader::side_sizes`].
 const REACH_STEPS: u64 = 8;
 
 /// `step` of [`REACH_STEPS`] even steps across `gap`: `gap * step / REACH_STEPS`, rounded down,

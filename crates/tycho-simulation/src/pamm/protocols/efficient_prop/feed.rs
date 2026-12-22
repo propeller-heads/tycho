@@ -399,10 +399,10 @@ impl EfficientPropFeedBuilder {
     ///   each block between it and the next ask, five blocks where the front's clock steps 200 ms
     ///   and one where it steps a second, each asking every size of their sides.
     ///
-    /// A credit listing served asks the front's plan beside each of its quotes, twice its calls,
-    /// and its pool nine calls more, for its lenders. Where a side of it may route, a request
-    /// before the doors' asks its door at the read's block across its token's scale, how far the
-    /// route reaches.
+    /// A credit listing served is sampled at four sizes more a side, asks the front's plan beside
+    /// each of its quotes, twice its calls, and its pool nine calls more, for its lenders. Where a
+    /// side of it may route, a request before the doors' asks its door at the read's block across
+    /// its token's scale, how far the route reaches.
     ///
     /// Where the listings are of several pools, each pool's doors are asked in requests of their
     /// own, sent at once: past the listings' read, the counts above are each pool's. A poll's books
@@ -2988,6 +2988,36 @@ mod tests {
             .unwrap();
         assert!(handed_back < custody_out);
         assert_eq!(partial.amount, BigUint::from_bytes_be(&handed_back.to_be_bytes::<32>()));
+    }
+
+    /// Where the lender of a credit listing's pool can fill the maker's whole depth, the door
+    /// reports that depth fillable and not where the pool's own tokens end. The bid is sampled at
+    /// each eighth of it: of 1 WETH of depth and 0.95 WETH the pool pays itself, 0.875 WETH.
+    #[tokio::test]
+    async fn a_credit_listing_is_quoted_its_pools_own_tokens_to_the_last_eighth_of_its_depth() {
+        let own = U256::from(950_000_000_000_000_000u64);
+        let listing = FakeListing {
+            credit_mode: 2,
+            bid: FakeSide {
+                credit_route: Some((own, U256::from(2_980_000_000u64))),
+                ..FakeSide::weth_bid()
+            },
+            ..FakeListing::weth_usdc(1)
+        };
+
+        let books = books(FakeNode::new(vec![listing.clone()])).await;
+
+        let state = state_for(&books, &listing);
+        let (most, _) = state
+            .get_limits(weth().address, usdc().address)
+            .unwrap();
+        // 100 parts per million under the largest size sampled that the pool pays itself.
+        assert_eq!(most, BigUint::from(874_912_500_000_000_000u64));
+        assert_eq!(
+            charged(state, SwapDirection::BaseToQuote, U256::from(875_000_000_000_000_000u64))
+                .unwrap(),
+            BigUint::from(96_744u64)
+        );
     }
 
     /// A size the front's plan routes at the read and fills from custody later in the life (the
