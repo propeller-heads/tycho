@@ -4440,8 +4440,17 @@ impl DoorsReader {
         written_quote(state, account, slot)
     }
 
-    /// Fails fatally when the front runs an implementation outside the allow-list.
+    /// Fails fatally when the front runs an implementation outside the allow-list. A slot of zero
+    /// is no upgrade: the node holds no state of the front at the block it answers from, as one
+    /// still syncing does, and only the read fails.
     pub(super) fn check_implementation(&self, found: Address) -> Result<(), FeedError> {
+        if found == Address::ZERO {
+            return Err(FeedError::Connection(format!(
+                "Efficient PropAMM: the front proxy {} names no implementation at the block the \
+                 node answers from",
+                self.front
+            )));
+        }
         if !self.implementations.contains(&found) {
             return Err(FeedError::Fatal(format!(
                 "Efficient PropAMM: the front proxy {} runs implementation {found}, which is not \
