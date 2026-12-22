@@ -844,6 +844,25 @@ impl EfficientPropState {
         }
     }
 
+    /// The fill handed back beside a refusal, `amount` for `output`, at the gas of its `path`:
+    /// none where the ladder has nothing to hand back, an output of zero.
+    fn handed_back(
+        &self,
+        direction: SwapDirection,
+        amount: U256,
+        output: U256,
+        path: FillPath,
+    ) -> Result<Option<GetAmountOutResult>, SimulationError> {
+        if output.is_zero() {
+            return Ok(None);
+        }
+        Ok(Some(GetAmountOutResult::new(
+            u256_to_biguint(output),
+            self.gas(direction, path, amount)?,
+            Box::new(self.spent()),
+        )))
+    }
+
     /// The state after a fill: the same pair, quoting nothing.
     fn spent(&self) -> Self {
         let empty = || Ladder::from_samples(&[], None);
@@ -1081,45 +1100,37 @@ impl ProtocolSim for EfficientPropState {
                 self.gas(direction, path, asked)?,
                 Box::new(self.spent()),
             )),
-            // The most the listing fills, attached as the partial result a ladder hands back, at
-            // the gas of that fill's path.
+            // The side's limit, attached as the partial result a ladder hands back, at the gas of
+            // that fill's path.
             Err(Refusal::AboveLargest { amount_in: most, amount_out, path }) => {
                 Err(SimulationError::InvalidInput(
                     format!(
                         "Pool has not enough liquidity to support complete swap. Input amount: \
                          {amount_in}, consumed amount: {most}"
                     ),
-                    Some(GetAmountOutResult::new(
-                        u256_to_biguint(amount_out),
-                        self.gas(direction, path, most)?,
-                        Box::new(self.spent()),
-                    )),
+                    self.handed_back(direction, most, amount_out, path)?,
                 ))
             }
             // Between a credit side's custody and its route nothing is quoted: the most of the
-            // amount it fills is its largest custody size, attached as the partial result at the
-            // custody's gas. The side's limit is its largest routed size, so amounts under it fail
-            // here.
+            // amount a solver may send is a margin under its largest custody size, attached as the
+            // partial result at the custody's gas. The side's limit is in its route, so amounts
+            // under it fail here.
             Err(Refusal::AcrossStep { custody_most, custody_out, route_least }) => {
                 Err(SimulationError::InvalidInput(
                     format!(
-                        "Pool fills nothing between its custody and its credit route, from \
-                         {custody_most} to {route_least}. Input amount: {amount_in}, consumed \
-                         amount: {custody_most}"
+                        "Pool fills nothing between its custody and its credit route, which \
+                         starts at {route_least}. Input amount: {amount_in}, consumed amount: \
+                         {custody_most}"
                     ),
-                    Some(GetAmountOutResult::new(
-                        u256_to_biguint(custody_out),
-                        self.gas(direction, FillPath::Custody, custody_most)?,
-                        Box::new(self.spent()),
-                    )),
+                    self.handed_back(direction, custody_most, custody_out, FillPath::Custody)?,
                 ))
             }
             Err(refusal) => Err(refusal.into()),
         }
     }
 
-    /// The most the side fills at the read, and its output. Zero both ways where it fills
-    /// nothing.
+    /// The most a solver may size a swap to, and its output: a margin under the most the side
+    /// fills at the read ([`Ladder::limit`]). Zero both ways where it fills nothing.
     fn get_limits(
         &self,
         sell_token: Bytes,
@@ -1130,8 +1141,8 @@ impl ProtocolSim for EfficientPropState {
         self.ensure_quotable(direction, Instant::now())?;
         Ok(self
             .side(direction)
-            .last()
-            .map_or((BigUint::ZERO, BigUint::ZERO), |(input, output)| {
+            .limit()
+            .map_or((BigUint::ZERO, BigUint::ZERO), |(input, output, _)| {
                 (u256_to_biguint(input), u256_to_biguint(output))
             }))
     }
@@ -1183,18 +1194,18 @@ impl ProtocolSim for EfficientPropState {
             ));
         }
         let side = self.side(direction);
-        let (Some((first_in, _)), Some((last_in, _))) = (side.first(), side.last()) else {
+        let (Some((first_in, _)), Some((most_in, ..))) = (side.first(), side.limit()) else {
             return Err(Refusal::Empty.into());
         };
         let first_in = u256_to_biguint(first_in);
-        let last_in = u256_to_biguint(last_in);
+        let most_in = u256_to_biguint(most_in);
         let min_bound = match min_amount_in {
             Some(min) if *min > first_in => min.clone(),
             Some(_) | None => first_in,
         };
         let max_bound = match max_amount_in {
-            Some(max) if *max < last_in => max.clone(),
-            Some(_) | None => last_in,
+            Some(max) if *max < most_in => max.clone(),
+            Some(_) | None => most_in,
         };
         if min_bound > max_bound {
             return Err(SimulationError::InvalidInput(
@@ -1203,8 +1214,8 @@ impl ProtocolSim for EfficientPropState {
             ));
         }
         // Walk quotable rung spans in descending order so the first clearing trade is the largest
-        // clearing trade, flat-priced or below-limit ladders return the full limit in O(1), and
-        // credit-route gaps are never probed.
+        // clearing trade, a side whose limit clears returns it in O(1), and credit-route gaps are
+        // never probed.
         for (span_lo, span_hi) in side.quotable_spans().into_iter().rev() {
             let span_lo = u256_to_biguint(span_lo);
             let span_hi = u256_to_biguint(span_hi);
@@ -2285,9 +2296,10 @@ mod tests {
         }
     }
 
-    /// A flat-priced or below-limit trade-price query returns the side's full limit directly.
+    /// At exactly a flat side's own price only its samples clear, since between two the side
+    /// quotes a little under it, and the top one is past the limit: the one before is returned.
     #[test]
-    fn query_pool_swap_returns_full_limit_when_limit_beats_top_of_ladder() {
+    fn query_pool_swap_at_a_flat_sides_own_price_returns_the_sample_under_the_limit() {
         let state = named_state();
         // Ask is flat at 3,010 USDC per WETH: 1,505 -> 0.5 WETH and 3,010 -> 1.0 WETH.
         let params = QueryPoolSwapParams::new(
@@ -2298,8 +2310,8 @@ mod tests {
 
         let swap = state.query_pool_swap(&params).unwrap();
 
-        assert_eq!(swap.amount_in(), &amount(3_010_000_000));
-        assert_eq!(swap.amount_out(), &amount(1_000_000_000_000_000_000));
+        assert_eq!(swap.amount_in(), &amount(1_505_000_000));
+        assert_eq!(swap.amount_out(), &amount(500_000_000_000_000_000));
         assert!(swap
             .new_state()
             .get_amount_out(amount(1_505_000_000), &usdc(), &weth())
@@ -2404,7 +2416,8 @@ mod tests {
         let state = weth_usdc_credit_state();
         // Bid points: custody (0.05 -> 149.5, 0.10 -> 299 at 2,990 USDC/WETH),
         // route (0.25 -> 675, 1.0 -> 2,700 at 2,700 USDC/WETH).
-        // Limit 2,700 USDC/WETH clears the full route (1.0 WETH).
+        // Limit 2,700 USDC/WETH, the route's own price, clears at its samples alone, and the top
+        // one (1.0 WETH) is past the side's limit.
         let in_route = state
             .query_pool_swap(&QueryPoolSwapParams::new(
                 weth(),
@@ -2412,8 +2425,8 @@ mod tests {
                 trade_limit(2_700_000_000, 1_000_000_000_000_000_000, None, None),
             ))
             .unwrap();
-        assert_eq!(in_route.amount_in(), &amount(1_000_000_000_000_000_000));
-        assert_eq!(in_route.amount_out(), &amount(2_700_000_000));
+        assert_eq!(in_route.amount_in(), &amount(250_000_000_000_000_000));
+        assert_eq!(in_route.amount_out(), &amount(675_000_000));
 
         // Limit 2,800 USDC/WETH fails route (2,700) and clears custody (2,990) to the margin under
         // its top, 0.10 WETH, without probing the unquoted (0.10, 0.25) gap.

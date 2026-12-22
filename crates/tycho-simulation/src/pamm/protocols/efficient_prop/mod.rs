@@ -512,8 +512,8 @@
 //! its custody sizes, then its routed ones: a custody size above a routed one ends the run, as a
 //! refusal does, and so does a routed output that does not grow past custody's last. The state
 //! quotes each run exactly and along its own chords, nothing between the largest custody size and
-//! the smallest routed one (it hands back the largest custody size's fill as the partial result, so
-//! amounts under the side's limit can fail there), and charges each fill its path's configured gas
+//! the smallest routed one (it hands back a fill a margin under that custody size as the partial
+//! result, so amounts under the side's limit can fail there), and charges each fill its path's gas
 //! ([`CreditGas`]): no class of `swap_gas` holds for such a listing, a bid that borrows costing its
 //! pool's own, several times a custody fill. What the route refuses at the sample (a debt cap, a
 //! rate ceiling under the market's rate, a darkened print, a pause, a pool bucket) the door
@@ -622,6 +622,13 @@
 //! none at that figure's custody pair. One not named is left out. A SESSION
 //! listing with a closed phase, which fills from an aged print inside a wider band while its
 //! market is closed, is not served in either phase.
+//!
+//! The door fills an input whole or refuses it, so what the state hands a solver, a side's limit
+//! or the most it fills of a larger amount, is 100 parts per million under the largest size the
+//! door quoted: a split leg sized to it is still filled once its share is rounded, where the leg is
+//! 0.03% of its route or more. No margin covers a later hop. It is sent whatever the hop before it
+//! paid, and where that takes it past the largest size the door refuses it and the whole route
+//! reverts. A side quoted at one size alone is left out.
 //!
 //! Two cases the samples do not cover, both bounded by the route's minimum output:
 //! - the map's time is its slot's start. Where that slot is missed after the poll and the update

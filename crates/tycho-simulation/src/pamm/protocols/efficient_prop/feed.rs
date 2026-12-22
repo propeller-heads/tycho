@@ -1220,8 +1220,10 @@ impl EfficientPropBookAssembler {
                 return (Ladder::from_samples(&[], None), None);
             }
             let ladder = Ladder::from_samples(samples, route_from);
-            if ladder.is_empty() {
-                return (ladder, None);
+            // A side with no limit has nothing to hand a solver: it fills nothing, or at one size
+            // alone.
+            if ladder.limit().is_none() {
+                return (Ladder::from_samples(&[], None), None);
             }
             let Some(walk) = walk else {
                 return (ladder, deadline);

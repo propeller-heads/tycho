@@ -71,12 +71,14 @@ pub(super) enum Refusal {
     Empty,
     /// Below the smallest sampled size: the door's minimum is not known below it.
     BelowSmallest(U256),
-    /// Above the largest sampled size, which is the most the listing filled at the read, and the
-    /// path that fill takes.
+    /// Above the largest sampled size, which is the most the listing filled at the read. What
+    /// it carries is the side's limit ([`Ladder::limit`]) and the path of its fill, zero on a side
+    /// with none.
     AboveLargest { amount_in: U256, amount_out: U256, path: FillPath },
     /// Between the largest size a credit listing's custody fills and the smallest its route was
-    /// sampled at, where the output may step: neither sample bounds a fill there. The largest
-    /// custody size's output rides along, the most of the amount the listing fills.
+    /// sampled at, where the output may step: neither sample bounds a fill there. The most a
+    /// solver is told custody takes ([`most_sent`]) and its output ride along, zero where custody
+    /// was sampled at one size.
     AcrossStep { custody_most: U256, custody_out: U256, route_least: U256 },
 }
 
@@ -183,33 +185,49 @@ impl Ladder {
         self.points.last().copied()
     }
 
-    /// Contiguous quotable input spans `(low, high)` in ascending order, splitting on individual
-    /// sampled rungs and skipping the unquoted custody-to-route gap on credit ladders.
+    /// The samples custody fills and those the route does, either of them empty where the side has
+    /// none.
+    fn runs(&self) -> (&[(U256, U256)], &[(U256, U256)]) {
+        let from = self
+            .route_from
+            .unwrap_or(self.points.len());
+        self.points.split_at(from)
+    }
+
+    /// The most a solver is told the side takes ([`most_sent`]), the output quoted for it and the
+    /// path of its fill: the route's, or custody's where there is no route or it was sampled at
+    /// one size. `None` where neither run has one, a side the feed leaves out. Where the top
+    /// stretch holds its lower sample's output ([`Self::quote`]), that is the output here: too
+    /// low, never too high.
+    pub(super) fn limit(&self) -> Option<(U256, U256, FillPath)> {
+        let (custody, route) = self.runs();
+        self.sent(route)
+            .or_else(|| self.sent(custody))
+    }
+
+    /// The most a solver is told `run` takes, the output quoted for it and the path of its fill.
+    fn sent(&self, run: &[(U256, U256)]) -> Option<(U256, U256, FillPath)> {
+        let input = most_sent(run)?;
+        let (output, path) = self.quote(input).ok()?;
+        Some((input, output, path))
+    }
+
+    /// Contiguous input spans `(low, high)` a solver may be sent to, in ascending order, splitting
+    /// on individual sampled rungs, ending each run at the most it is told of ([`most_sent`]) and
+    /// skipping the unquoted custody-to-route gap on credit ladders.
     ///
     /// Within any single span `[low, high)` the ladder quotes a single chord, a concave walk, or
-    /// its lower sample's output, and a single-point run emits `(x, x)`.
+    /// its lower sample's output. A single-point run emits none.
     pub(super) fn quotable_spans(&self) -> Vec<(U256, U256)> {
-        if self.points.is_empty() {
-            return Vec::new();
-        }
+        let (custody, route) = self.runs();
         let mut spans = Vec::new();
-        let mut push_run = |run: &[(U256, U256)]| {
-            if run.len() == 1 {
-                spans.push((run[0].0, run[0].0));
-            } else {
-                for pair in run.windows(2) {
-                    spans.push((pair[0].0, pair[1].0));
-                }
-            }
-        };
-        match self.route_from {
-            Some(from) => {
-                if from > 0 {
-                    push_run(&self.points[..from]);
-                }
-                push_run(&self.points[from..]);
-            }
-            None => push_run(&self.points),
+        for run in [custody, route] {
+            let Some(most) = most_sent(run) else { continue };
+            spans.extend(
+                run.windows(2)
+                    .map(|pair| (pair[0].0, pair[1].0.min(most)))
+                    .filter(|(low, high)| low <= high),
+            );
         }
         spans
     }
@@ -244,8 +262,7 @@ impl Ladder {
 
     /// The output for `amount_in`, and the path its fill takes.
     pub(super) fn quote(&self, amount_in: U256) -> Result<(U256, FillPath), Refusal> {
-        let (Some(&(first_in, _)), Some(&(last_in, last_out))) =
-            (self.points.first(), self.points.last())
+        let (Some(&(first_in, _)), Some(&(last_in, _))) = (self.points.first(), self.points.last())
         else {
             return Err(Refusal::Empty);
         };
@@ -253,11 +270,10 @@ impl Ladder {
             return Err(Refusal::BelowSmallest(first_in));
         }
         if amount_in > last_in {
-            return Err(Refusal::AboveLargest {
-                amount_in: last_in,
-                amount_out: last_out,
-                path: self.path(self.points.len() - 1),
-            });
+            let (amount_in, amount_out, path) = self
+                .limit()
+                .unwrap_or((U256::ZERO, U256::ZERO, FillPath::Custody));
+            return Err(Refusal::AboveLargest { amount_in, amount_out, path });
         }
         // The first sample at or above the amount; the one before it starts the stretch.
         let upper = self
@@ -270,7 +286,10 @@ impl Ladder {
         }
         let (a0, o0) = self.points[upper - 1];
         if self.route_from == Some(upper) {
-            return Err(Refusal::AcrossStep { custody_most: a0, custody_out: o0, route_least: a1 });
+            let (custody_most, custody_out, _) = self
+                .sent(self.runs().0)
+                .unwrap_or((U256::ZERO, U256::ZERO, FillPath::Custody));
+            return Err(Refusal::AcrossStep { custody_most, custody_out, route_least: a1 });
         }
         // Between two samples a walk that pays every sample pays what the front's fill pays.
         if let Some((taken, output)) = self
@@ -289,6 +308,22 @@ impl Ladder {
         let bought = (amount_in - a0).saturating_sub(U256::from(MAX_LEVEL_ENDS));
         Ok((mul_div(bought, o1 - o0, a1 - a0).map_or(o0, |rise| o0 + rise), path))
     }
+}
+
+/// The part of a run's largest size a solver is not told of, one in this many: 100 parts per
+/// million. The door refuses an input a unit past what the side has left, and tycho-execution
+/// writes a split leg's share to the nearest 1/16,777,215 of the whole route, so a leg can arrive
+/// up to 0.03 parts per million of the route over the size it was planned at. The margin holds
+/// that for a leg of 0.03% of its route or more. It does not hold a later hop, which is sent
+/// whatever the hop before it paid.
+const LIMIT_MARGIN: u64 = 10_000;
+
+/// The most a solver is told a run of samples takes: one part in [`LIMIT_MARGIN`] under its
+/// largest, rounded down. `None` where that is under its smallest, or for no samples.
+fn most_sent(run: &[(U256, U256)]) -> Option<U256> {
+    let (&(least, _), &(most, _)) = (run.first()?, run.last()?);
+    let sent = most - most.div_ceil(U256::from(LIMIT_MARGIN));
+    (sent >= least).then_some(sent)
 }
 
 /// The most levels' ends one stretch can span: the tier's and each rung's but the last, whose end
