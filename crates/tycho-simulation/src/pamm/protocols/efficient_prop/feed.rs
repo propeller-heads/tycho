@@ -1397,7 +1397,7 @@ fn component_id(protocol_system: &str, base: &Bytes, quote: &Bytes, door: &Bytes
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::{collections::HashMap, sync::Mutex};
 
     use num_bigint::BigUint;
     use rstest::rstest;
@@ -1410,6 +1410,7 @@ mod tests {
             SWAP_DIRECTIONS_ATTRIBUTE,
         },
         pamm::protocols::efficient_prop::{
+            desks::READ_EVERY,
             state::PairPlace,
             test_support::{
                 approved_storage_desks, book_config, bytes, cbbtc_address, credit_gas, deployment,
@@ -1419,6 +1420,7 @@ mod tests {
                 FENCE_SESSION, FENCE_WORD, FRONT, MAX_TTL_MS, NODE_TIMESTAMP,
             },
         },
+        snapshot_feed::http::test_support::spawn_http_server,
     };
 
     /// A source polling `node_url`, its wall clock stopped at `now_ms`, Unix milliseconds, with
@@ -1452,6 +1454,69 @@ mod tests {
                 .with_approved_desks(approved_storage_desks()),
             |builder, listing| builder.credit_listing(listing, named_gas()),
         )
+    }
+
+    /// A source polling `node_url` on Base that has polled nothing yet, as a restart leaves it: it
+    /// approves the desk contracts `desks` and names [`named_gas`] for `listings`.
+    fn unpolled(
+        node_url: &str,
+        desks: Vec<Bytes>,
+        listings: impl IntoIterator<Item = u32>,
+    ) -> EfficientPropBookSource {
+        let builder =
+            EfficientPropFeedBuilder::new(book_config(), node_url.to_string(), deployment())
+                .with_approved_desks(desks);
+        let mut source = listings
+            .into_iter()
+            .fold(builder, |builder, listing| builder.credit_listing(listing, named_gas()))
+            .build_path()
+            .unwrap()
+            .source;
+        source.clock = Arc::new(|| NODE_TIMESTAMP * 1000);
+        source
+    }
+
+    /// The desk contracts of the fake front's desk ids `desks`.
+    fn cells(desks: impl IntoIterator<Item = u32>) -> Vec<Bytes> {
+        desks
+            .into_iter()
+            .map(|desk| bytes(desk_cell_with(desk, STORAGE_DESK_CODEHASH)))
+            .collect()
+    }
+
+    /// Listing `listing` as anyone may reserve it: bound to a desk no test approves.
+    fn stranger(listing: u32) -> FakeListing {
+        FakeListing { desk: 10_000 + listing, ..FakeListing::weth_usdc(listing) }
+    }
+
+    /// What the last of the next `polls` polls of `source` publishes, by component id, each poll
+    /// after the feed's interval.
+    async fn after_polls(source: &EfficientPropBookSource, polls: usize) -> BTreeSet<String> {
+        let mut published = BTreeSet::new();
+        for _ in 0..polls {
+            let snapshot = source.fetch().await.unwrap();
+            published = snapshot.books.keys().cloned().collect();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        published
+    }
+
+    /// How many calls, `eth_call`s and storage words `node` has answered, whenever asked.
+    fn asked(node: &FakeNode) -> impl Fn() -> [usize; 3] {
+        let counts = [&node.calls, &node.eth_calls, &node.storage_reads].map(Arc::clone);
+        move || {
+            counts
+                .each_ref()
+                .map(|count| count.load(Ordering::SeqCst))
+        }
+    }
+
+    /// The component ids of `listings`' doors.
+    fn ids(listings: impl IntoIterator<Item = u32>) -> BTreeSet<String> {
+        listings
+            .into_iter()
+            .map(|listing| id(listing).to_string())
+            .collect()
     }
 
     /// The books one poll of `node` publishes, with the wall clock at the node's block timestamp.
@@ -4168,6 +4233,275 @@ mod tests {
         assert_eq!(books.keys().collect::<Vec<_>>(), [&id(20).to_string()]);
     }
 
+    /// Anyone can reserve listing ids on the front. An approved desk's listing behind two hundred
+    /// ids of strangers' is served by a source's third poll whatever was reserved before it, and
+    /// by the third again of a source started after it.
+    #[tokio::test]
+    async fn an_approved_listing_behind_two_hundred_reserved_ids_is_served_by_the_third_poll() {
+        let mut listings: Vec<_> = (1..=200).map(stranger).collect();
+        listings.push(FakeListing { desk: 1, ..FakeListing::weth_usdc(201) });
+        let node = FakeNode::new(listings).spawn().await;
+
+        for start in ["the first start", "a restart"] {
+            let source = unpolled(&node.url(), cells([1]), [201]);
+
+            assert_eq!(after_polls(&source, 3).await, ids([201]), "{start}");
+        }
+    }
+
+    /// Once its listings are found, a poll asks the front its view of each approved desk's listing,
+    /// once, and of no id a stranger reserved.
+    #[tokio::test]
+    async fn a_steady_poll_asks_the_front_for_the_approved_desks_listings_alone() {
+        let mut listings: Vec<_> = (1..=200).map(stranger).collect();
+        listings[2].desk = 1;
+        listings[149].desk = 2;
+        let node = FakeNode::new(listings);
+        let views = Arc::clone(&node.views_asked);
+        let node = node.spawn().await;
+        let source = unpolled(&node.url(), cells([1, 2]), [3, 150]);
+        after_polls(&source, 3).await;
+        views.lock().unwrap().clear();
+
+        let published = after_polls(&source, 1).await;
+
+        assert_eq!(*views.lock().unwrap(), [3, 150]);
+        assert_eq!(published, ids([3, 150]));
+    }
+
+    /// What a poll asks the front of its listings costs the same at ten reserved ids and at four
+    /// thousand: with one approved desk and its one listing, eleven calls in one `eth_call`. The
+    /// listing trades a token the feed was not given, so the poll asks nothing past them: its two
+    /// requests are that one and the implementation slot's second read.
+    #[rstest]
+    #[case::ten(10)]
+    #[case::four_thousand(4_096)]
+    #[tokio::test]
+    async fn a_poll_costs_the_same_whatever_is_reserved(#[case] reserved: u32) {
+        let mut listings: Vec<_> = (1..reserved).map(stranger).collect();
+        listings.push(FakeListing {
+            desk: 1,
+            base: Address::repeat_byte(0x77),
+            ..FakeListing::weth_usdc(reserved)
+        });
+        let node = FakeNode::new(listings);
+        let counts = asked(&node);
+        let node = node.spawn().await;
+        let source = unpolled(&node.url(), cells([1]), [reserved]);
+        source
+            .highest_listing
+            .store(reserved, Ordering::Relaxed);
+        after_polls(&source, 3).await;
+        let (before, requests) = (counts(), node.request_count());
+
+        after_polls(&source, 1).await;
+
+        let after = counts();
+        assert_eq!([after[0] - before[0], after[1] - before[1]], [11, 1], "calls, `eth_call`s");
+        assert_eq!(after[2] - before[2], 2, "storage words");
+        assert_eq!(node.request_count() - requests, 2);
+    }
+
+    /// What a poll asks the front of its listings, each approved desk holding one: its own eight
+    /// calls, one view a listing, its last desk id, and the slot words of at most eight desks. At
+    /// three hundred desks that is seven `eth_call`s, still in one request; the poll's other is
+    /// the implementation slot's second read, as no listing's token is the feed's.
+    #[rstest]
+    #[case::one(1, 11, 1)]
+    #[case::eight(8, 25, 1)]
+    #[case::three_hundred(300, 317, 7)]
+    #[tokio::test]
+    async fn what_a_poll_costs_by_its_approved_desks(
+        #[case] desks: u32,
+        #[case] calls: usize,
+        #[case] eth_calls: usize,
+    ) {
+        let listings = (1..=desks)
+            .map(|listing| FakeListing {
+                base: Address::repeat_byte(0x77),
+                ..FakeListing::weth_usdc(listing)
+            })
+            .collect();
+        let node = FakeNode::new(listings);
+        let counts = asked(&node);
+        let node = node.spawn().await;
+        let source = unpolled(&node.url(), cells(1..=desks), 1..=desks);
+        // The first poll reads how many desks there are, and each after it eight desks' words.
+        after_polls(&source, 1 + usize::try_from(desks.div_ceil(8)).unwrap()).await;
+        let (before, requests) = (counts(), node.request_count());
+
+        after_polls(&source, 1).await;
+
+        let after = counts();
+        assert_eq!(
+            [after[0] - before[0], after[1] - before[1]],
+            [calls, eth_calls],
+            "calls, `eth_call`s"
+        );
+        assert_eq!(node.request_count() - requests, 2);
+    }
+
+    /// Up to eight approved desks have their slot words read on every poll, so the second poll
+    /// after a listing is bound serves it. Past eight they are read eight a poll, in turn, and it
+    /// is served the poll after its desk's turn: of twenty desks, the third here. The front is
+    /// asked its view of every listing known on every poll all the same.
+    #[rstest]
+    #[case::eight_desks(8, 2)]
+    #[case::twenty_desks(20, 3)]
+    #[tokio::test]
+    async fn the_slot_words_of_at_most_eight_desks_are_read_a_poll_in_turn(
+        #[case] desks: u32,
+        #[case] polls: usize,
+    ) {
+        let node = FakeNode::new(
+            (1..=desks)
+                .map(FakeListing::weth_usdc)
+                .collect(),
+        );
+        let (slots, views) = (Arc::clone(&node.slots_asked), Arc::clone(&node.views_asked));
+        let node = Arc::new(Mutex::new(node));
+        let server = FakeNode::spawn_shared(Arc::clone(&node)).await;
+        let source = unpolled(&server.url(), cells(1..=desks), 1..=desks + 1);
+        after_polls(&source, 1 + usize::try_from(desks.div_ceil(8)).unwrap()).await;
+        slots.lock().unwrap().clear();
+        views.lock().unwrap().clear();
+        node.lock()
+            .unwrap()
+            .listings
+            .push(FakeListing { desk: desks, word_index: 1, ..FakeListing::weth_usdc(desks + 1) });
+
+        for poll in 1..=polls {
+            let published = after_polls(&source, 1).await;
+
+            let mut asked = std::mem::take(&mut *slots.lock().unwrap());
+            asked.sort_unstable();
+            asked.dedup();
+            assert_eq!(asked.len(), 8, "the desks whose words poll {poll} read: {asked:?}");
+            let found = if poll == polls { desks + 1 } else { desks };
+            assert_eq!(published, ids(1..=found), "poll {poll}");
+            let asked = std::mem::take(&mut *views.lock().unwrap());
+            assert_eq!(asked, (1..=found).collect::<Vec<_>>(), "poll {poll}");
+        }
+        // Whatever the turn, every desk's words are read once in as many polls as it takes.
+        slots.lock().unwrap().clear();
+        after_polls(&source, usize::try_from(desks.div_ceil(8)).unwrap()).await;
+        let asked: BTreeSet<_> = slots
+            .lock()
+            .unwrap()
+            .iter()
+            .copied()
+            .collect();
+        assert_eq!(asked, (1..=desks).collect());
+    }
+
+    /// A front that refuses to read a desk's slot words has said nothing of its listings: those
+    /// known are asked and served as before, for as long as the front's view of them answers. The
+    /// words rule again once they are read.
+    #[tokio::test]
+    async fn a_refused_read_of_a_desks_words_withdraws_none_of_its_listings() {
+        let node = FakeNode::new(vec![FakeListing::weth_usdc(1), FakeListing::weth_usdc(2)]);
+        let slots = Arc::clone(&node.slots_asked);
+        let node = Arc::new(Mutex::new(node));
+        let server = FakeNode::spawn_shared(Arc::clone(&node)).await;
+        let source = unpolled(&server.url(), cells([1, 2]), 1..=3);
+        assert_eq!(after_polls(&source, 3).await, ids([1, 2]));
+        slots.lock().unwrap().clear();
+        node.lock().unwrap().refused_slots = vec![1];
+
+        for poll in 1..=3 {
+            assert_eq!(after_polls(&source, 1).await, ids([1, 2]), "poll {poll}");
+        }
+        assert_eq!(*slots.lock().unwrap(), [1, 2, 1, 2, 1, 2], "the desks whose words were asked");
+
+        {
+            let mut node = node.lock().unwrap();
+            node.refused_slots.clear();
+            node.listings
+                .push(FakeListing { desk: 1, word_index: 1, ..FakeListing::weth_usdc(3) });
+        }
+        assert_eq!(after_polls(&source, 2).await, ids([1, 2, 3]));
+    }
+
+    /// The front clears no word of its slot map: a listing bound from one approved desk to another
+    /// is named by both, and is asked and served once.
+    #[tokio::test]
+    async fn a_listing_bound_to_another_approved_desk_is_served_once() {
+        let mut node = FakeNode::new(vec![FakeListing { desk: 2, ..FakeListing::weth_usdc(1) }]);
+        node.left_slots = vec![(1, 0, 1)];
+        let node = node.spawn().await;
+        let source = unpolled(&node.url(), cells([1, 2]), [1]);
+
+        assert_eq!(after_polls(&source, 3).await, ids([1]));
+    }
+
+    /// A listing bound away from its approved desk, whose word still names it, is dropped by the
+    /// first poll of a block that has it so: the front's view of it is of that block.
+    #[tokio::test]
+    async fn a_listing_bound_away_from_an_approved_desk_is_dropped_by_the_next_poll() {
+        let node = Arc::new(Mutex::new(FakeNode::new(vec![
+            FakeListing::weth_usdc(1),
+            FakeListing::weth_usdc(2),
+        ])));
+        let server = FakeNode::spawn_shared(Arc::clone(&node)).await;
+        let source = unpolled(&server.url(), cells([1, 2]), [1, 2]);
+        assert_eq!(after_polls(&source, 3).await, ids([1, 2]));
+        {
+            let mut node = node.lock().unwrap();
+            node.block += 1;
+            node.listings[0] = stranger(1);
+            node.left_slots = vec![(1, 0, 1)];
+        }
+
+        assert_eq!(after_polls(&source, 1).await, ids([2]));
+        assert_eq!(
+            source
+                .last_block
+                .load(Ordering::Relaxed),
+            node.lock().unwrap().block
+        );
+    }
+
+    /// A desk the list of approved desks names later has its listing served by the second poll
+    /// after the one that reads the list so. A desk it drops has its own dropped by that poll.
+    #[tokio::test]
+    async fn a_desk_approved_later_is_served_and_one_dropped_is_not() {
+        let node = FakeNode::new(vec![FakeListing::weth_usdc(1), FakeListing::weth_usdc(2)])
+            .spawn()
+            .await;
+        let approved = Arc::new(Mutex::new(1));
+        let listed = Arc::clone(&approved);
+        let list = spawn_http_server(move |_| {
+            let desk = desk_cell_with(*listed.lock().unwrap(), STORAGE_DESK_CODEHASH);
+            let list = serde_json::json!({
+                "chainId": Chain::Base.id(), "updatedAt": 1, "desks": [desk],
+            });
+            Some(("200 OK", list.to_string()))
+        })
+        .await;
+        let mut source = [1, 2]
+            .into_iter()
+            .fold(
+                EfficientPropFeedBuilder::new(book_config(), node.url(), deployment()),
+                |builder, listing| builder.credit_listing(listing, named_gas()),
+            )
+            .with_approved_desks_url(list.url())
+            .build_path()
+            .unwrap()
+            .source;
+        source.clock = Arc::new(|| NODE_TIMESTAMP * 1000);
+        let seconds = Arc::new(AtomicU64::new(NODE_TIMESTAMP));
+        let now = Arc::clone(&seconds);
+        source.reader.desks.clock = Arc::new(move || now.load(Ordering::Relaxed));
+        assert_eq!(after_polls(&source, 3).await, ids([1]));
+
+        *approved.lock().unwrap() = 2;
+        seconds.fetch_add(READ_EVERY.as_secs(), Ordering::Relaxed);
+        assert!(!after_polls(&source, 1)
+            .await
+            .contains(&id(1).to_string()));
+        assert_eq!(after_polls(&source, 2).await, ids([2]));
+    }
+
     /// No later poll can succeed against a deployment that is not the one configured.
     #[rstest]
     #[case::an_upgraded_front(
@@ -5652,6 +5986,40 @@ mod tests {
                 assert!(!error.contains(key), "{key} in the error: {error}");
                 assert!(!logged.contains(key), "{key} in the logs: {logged}");
             }
+        }
+
+        /// An approved address that is the desk contract of no desk the front has given has no
+        /// listing to find. It is logged once, by its address, and every other approved desk is
+        /// served.
+        #[tokio::test]
+        async fn an_approved_address_of_no_desk_is_logged_once_and_the_others_are_served() {
+            let logs = Logs::default();
+            let writer = logs.clone();
+            let _logging = tracing::subscriber::set_default(
+                tracing_subscriber::fmt()
+                    .with_max_level(tracing::Level::WARN)
+                    .with_ansi(false)
+                    .with_writer(move || writer.clone())
+                    .finish(),
+            );
+            let nobodys = Address::repeat_byte(0x77);
+            let mut desks = cells([1]);
+            desks.push(bytes(nobodys));
+            let node = FakeNode::new(vec![FakeListing::weth_usdc(1)])
+                .spawn()
+                .await;
+            let source = unpolled(&node.url(), desks, [1]);
+
+            assert_eq!(after_polls(&source, 5).await, ids([1]));
+
+            let logged = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+            assert_eq!(
+                logged
+                    .matches(&nobodys.to_string())
+                    .count(),
+                1,
+                "{logged}"
+            );
         }
 
         /// Base builds through the public build with its desks approved and no state URL.

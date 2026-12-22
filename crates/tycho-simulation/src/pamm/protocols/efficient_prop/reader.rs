@@ -1407,7 +1407,7 @@ pub(super) struct DoorsReader {
     pub(super) serves_unnamed: bool,
     /// The desk contracts whose listings are served, on a chain whose makers have one: see
     /// [`ApprovedDesks`].
-    desks: ApprovedDesks,
+    pub(super) desks: ApprovedDesks,
     /// The doors' creation code hash, where the caller pins it: see
     /// [`EfficientPropFeedBuilder::with_door_code_hash`].
     ///

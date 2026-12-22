@@ -164,6 +164,7 @@ pub(super) const HOLD_LANE: Address = Address::repeat_byte(0x77);
 
 alloy::sol! {
     function HOLD_MS() external view returns (uint256);
+    function extSloads(bytes32[] calldata slots) external view returns (bytes32[] memory words);
 }
 
 /// The fake front's cap on a word's life, ms, as Base's front sets it.
@@ -565,6 +566,19 @@ impl PoolView {
             _ => None,
         }
     }
+}
+
+/// Slot `index` of the front's store, counted from its namespace.
+fn store_slot(index: u8) -> U256 {
+    let namespace = b256!("ca023b73b2185d1ba92ba3c09f7870c56c9bdadd91407b68ebb408947da60b00");
+    U256::from_be_bytes(namespace.0) + U256::from(index)
+}
+
+/// The slot of the front's slot map holding the listing last bound at word index `word_index` of
+/// desk `desk`: the store's `slotListing`, slot 19, keyed by `(desk << 8) | word_index`.
+pub(super) fn slot_map_slot(desk: u32, word_index: u8) -> B256 {
+    let key = (U256::from(desk) << 8usize) | U256::from(word_index);
+    keccak256((key, store_slot(19)).abi_encode())
 }
 
 /// A listing the fake front has reserved, and its door.
@@ -1023,6 +1037,8 @@ pub(super) struct FakeNode {
     pub clock: FakeClock,
     /// How many `eth_call`s the node has answered.
     pub eth_calls: Arc<AtomicUsize>,
+    /// How many calls those have held.
+    pub calls: Arc<AtomicUsize>,
     /// How many storage words the node has answered.
     pub storage_reads: Arc<AtomicUsize>,
     /// How many times the node was asked its latest block's header.
@@ -1081,6 +1097,17 @@ pub(super) struct FakeNode {
     /// chains, whose node names blocks by the chain's own height, which ArbSys answers. A block
     /// override moves ArbSys's answer and leaves `block.number` where it was.
     pub parent_block: Option<u64>,
+    /// The last desk id the front has given; where `None`, the highest a listing is bound to.
+    pub last_desk: Option<u32>,
+    /// Words of the front's slot map that still name a listing since bound elsewhere, each `(desk,
+    /// word index, listing)`: the front never clears one.
+    pub left_slots: Vec<(u32, u8, u32)>,
+    /// The desks whose words of the slot map the front refuses to read.
+    pub refused_slots: Vec<u32>,
+    /// Every desk whose words of the slot map the front was asked, in order.
+    pub slots_asked: Arc<Mutex<Vec<u32>>>,
+    /// Every listing id whose `doorView` the front was asked, in order.
+    pub views_asked: Arc<Mutex<Vec<u32>>>,
 }
 
 /// The fake front's clock, as `PropAMMClock.read` reads it, and the chain's blocks: in its mode 2
@@ -1317,6 +1344,7 @@ impl FakeNode {
             refused_blocks: Vec::new(),
             clock: FakeClock::seal(),
             eth_calls: Arc::new(AtomicUsize::new(0)),
+            calls: Arc::default(),
             storage_reads: Arc::default(),
             latest_headers: Arc::default(),
             hold_ms_reads: Arc::new(AtomicUsize::new(0)),
@@ -1340,6 +1368,11 @@ impl FakeNode {
             batch_limit: None,
             base_time_deployed: true,
             parent_block: None,
+            last_desk: None,
+            left_slots: Vec::new(),
+            refused_slots: Vec::new(),
+            slots_asked: Arc::default(),
+            views_asked: Arc::default(),
         }
     }
 
@@ -1845,6 +1878,8 @@ impl FakeNode {
             .unwrap()
             .calls;
         assert!(calls.len() <= super::reader::CALLS_PER_MULTICALL);
+        self.calls
+            .fetch_add(calls.len(), Ordering::SeqCst);
         let spent: u64 = calls
             .iter()
             .map(|call| self.call_gas(call))
@@ -2015,6 +2050,66 @@ impl FakeNode {
             .unwrap_or((0, false))
     }
 
+    /// The last desk id the front has given.
+    fn last_desk(&self) -> u32 {
+        self.last_desk.unwrap_or_else(|| {
+            self.listings
+                .iter()
+                .map(|listing| listing.desk)
+                .max()
+                .unwrap_or_default()
+        })
+    }
+
+    /// The words of the front's own store at `slots`, or `None` where it refuses them: its `ids`
+    /// word, whose bits 56-87 are the last desk id it has given, or words of its slot map, each the
+    /// listing last bound there.
+    fn store_words(&self, slots: &[B256]) -> Option<Vec<B256>> {
+        if slots == [B256::from(store_slot(11))] {
+            // The word's other fields, all ones: a reader takes the desk id alone.
+            let others = (U256::MAX << 88usize) | U256::from((1u64 << 56) - 1);
+            return Some(vec![B256::from(others | (U256::from(self.last_desk()) << 56usize))]);
+        }
+        let bound: HashMap<B256, B256> = self
+            .left_slots
+            .iter()
+            .copied()
+            .chain(
+                self.listings
+                    .iter()
+                    .map(|listing| (listing.desk, listing.word_index, listing.id)),
+            )
+            .map(|(desk, word_index, listing)| {
+                (slot_map_slot(desk, word_index), B256::from(U256::from(listing)))
+            })
+            .collect();
+        let desk = self
+            .listings
+            .iter()
+            .map(|listing| listing.desk)
+            .chain(1..=64)
+            .find(|&desk| slots.first() == Some(&slot_map_slot(desk, 0)))
+            .expect("a desk's words are read from its first on");
+        self.slots_asked
+            .lock()
+            .unwrap()
+            .push(desk);
+        if self.refused_slots.contains(&desk) {
+            return None;
+        }
+        Some(
+            slots
+                .iter()
+                .map(|slot| {
+                    bound
+                        .get(slot)
+                        .copied()
+                        .unwrap_or_default()
+                })
+                .collect(),
+        )
+    }
+
     fn listing(&self, id: U24) -> Option<&FakeListing> {
         self.listings
             .iter()
@@ -2138,10 +2233,18 @@ impl FakeNode {
                     .desk;
                 return Some(desk_cell_with(desk, self.front_cell_codehash).abi_encode());
             }
+            if selector == extSloadsCall::SELECTOR {
+                let slots = extSloadsCall::abi_decode(data)
+                    .unwrap()
+                    .slots;
+                return self
+                    .store_words(&slots)
+                    .map(|words| extSloadsCall::abi_encode_returns(&words));
+            }
             assert_eq!(
                 selector,
                 doorViewCall::SELECTOR,
-                "only doorView, clock, deskCellOf, CELL_CODEHASH and quoteFrom are read"
+                "only doorView, clock, deskCellOf, CELL_CODEHASH, quoteFrom and extSloads are read"
             );
             if self.door_view_reverts {
                 return None;
@@ -2149,6 +2252,10 @@ impl FakeNode {
             let id = doorViewCall::abi_decode(data)
                 .unwrap()
                 .listing;
+            self.views_asked
+                .lock()
+                .unwrap()
+                .push(id.to());
             let view = self
                 .listing(id)
                 .map_or_else(DoorView::default, FakeListing::door_view);
