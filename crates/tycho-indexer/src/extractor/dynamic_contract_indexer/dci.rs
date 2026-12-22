@@ -2517,6 +2517,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_extract_tracked_updates_keeps_token_slots_of_every_layer() {
+        let mut dci = DynamicContractIndexer::new(
+            Chain::Ethereum,
+            "test".to_string(),
+            get_mock_gateway(),
+            MockAccountExtractor::new(),
+            MockEntryPointTracer::new(),
+        );
+        dci.initialize().await.unwrap();
+
+        let token_address = Bytes::from("0xA0b86991c6218a36c1d19D4a2e9Eb0cE3606eB48");
+        let finalized_slot = Bytes::from(0x01_u8).lpad(32, 0);
+        let unfinalized_slot = Bytes::from(0x02_u8).lpad(32, 0);
+        let untracked_slot = Bytes::from(0x03_u8).lpad(32, 0);
+        dci.cache
+            .erc20_addresses
+            .insert_permanent(token_address.clone(), true);
+        dci.cache
+            .tracked_contracts
+            .insert_permanent(token_address.clone(), HashSet::from([finalized_slot.clone()]));
+        dci.cache
+            .tracked_contracts
+            .validate_and_ensure_block_layer_test(&testing::block(1))
+            .unwrap();
+        dci.cache
+            .tracked_contracts
+            .insert_pending(
+                &testing::block(1),
+                token_address.clone(),
+                HashSet::from([unfinalized_slot.clone()]),
+            )
+            .unwrap();
+
+        let changed_slots = [&finalized_slot, &unfinalized_slot, &untracked_slot]
+            .into_iter()
+            .map(|slot| {
+                (slot.clone(), ContractStorageChange::initial(Bytes::from(0x100_u16).lpad(32, 0)))
+            })
+            .collect();
+        let block_changes = BlockChanges::new(
+            "test".to_string(),
+            Chain::Ethereum,
+            testing::block(2),
+            1,
+            false,
+            vec![],
+            vec![TxWithContractChanges {
+                tx: get_transaction(1),
+                contract_changes: HashMap::from([(
+                    token_address.clone(),
+                    ContractChanges::new(token_address.clone(), changed_slots, None),
+                )]),
+            }],
+        );
+
+        let tracked_updates = dci
+            .extract_tracked_updates(&block_changes)
+            .unwrap();
+
+        let token_slots: HashSet<&Bytes> = tracked_updates[&get_transaction(1).hash].account_deltas
+            [&token_address]
+            .slots
+            .keys()
+            .collect();
+        assert_eq!(token_slots, HashSet::from([&finalized_slot, &unfinalized_slot]));
+    }
+
+    #[tokio::test]
     async fn test_extract_tracked_updates_slots_filtering() {
         let gateway = get_mock_gateway();
         let account_extractor = MockAccountExtractor::new();
