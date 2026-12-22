@@ -1037,6 +1037,8 @@ pub(super) struct FakeNode {
     pub code_reads: Arc<AtomicUsize>,
     /// What the node answers for `eth_gasPrice`, wei: BNB Chain's minimum by default.
     pub gas_price_wei: u64,
+    /// The most requests the node takes in one JSON-RPC batch; `None` for no limit.
+    pub batch_limit: Option<usize>,
     /// Whether this node's chain deploys `BaseTime` (true on Base; false on Ethereum, BNB,
     /// Arbitrum and Robinhood, where reading `BaseTime` panics).
     pub base_time_deployed: bool,
@@ -1299,6 +1301,7 @@ impl FakeNode {
             implementation_code: IMPLEMENTATION_CODE.to_vec(),
             code_reads: Arc::default(),
             gas_price_wei: BNB_GAS_PRICE_WEI,
+            batch_limit: None,
             base_time_deployed: true,
             parent_block: None,
         }
@@ -1400,6 +1403,18 @@ impl FakeNode {
     fn answer(&self, request: &MockRequest) -> String {
         let request: serde_json::Value = serde_json::from_str(&request.body).unwrap();
         let answer = match request.as_array() {
+            // One error, for the batch's first request, is all geth answers to a batch too large.
+            Some(batch)
+                if self
+                    .batch_limit
+                    .is_some_and(|limit| batch.len() > limit) =>
+            {
+                serde_json::json!([{
+                    "jsonrpc": "2.0",
+                    "id": batch[0]["id"],
+                    "error": { "code": -32600, "message": "batch too large" },
+                }])
+            }
             Some(batch) => batch
                 .iter()
                 .map(|request| self.answer_one(request))

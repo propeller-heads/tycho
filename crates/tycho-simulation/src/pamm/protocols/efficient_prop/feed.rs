@@ -3518,6 +3518,17 @@ mod tests {
         assert!(matches!(error, FeedError::Connection(_)), "{error}");
     }
 
+    /// A node takes no more than so many requests in one JSON-RPC batch. The records of eight
+    /// listings alone are 56 storage words, past the 50 requests the tycho indexer sends in one by
+    /// default, and every listing is served all the same.
+    #[tokio::test]
+    async fn a_node_taking_fifty_requests_a_batch_serves_every_listing() {
+        let mut node = FakeNode::new((1..=8).map(FakeListing::weth_usdc).collect());
+        node.batch_limit = Some(50);
+
+        assert_eq!(books(node).await.len(), 8);
+    }
+
     /// A side the listing does not fill is no direction of the book; a listing filling neither
     /// is no book.
     #[tokio::test]
