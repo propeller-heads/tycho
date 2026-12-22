@@ -120,19 +120,22 @@ abstract contract SparkPsm3Deployments is Constants {
     }
 }
 
-/// Executor-level tests against a real PSM: the executor is called directly, holding the input
-/// and its approval the way the router would after its `ProtocolWillDebit` transfer.
-abstract contract SparkPsm3ExecutorTestBase is TestUtils, SparkPsm3Deployments {
+/// An executor deployed against the PSM of the chain `_fork` selects, whose pocket is the PSM.
+abstract contract SparkPsm3ExecutorFixture is TestUtils, SparkPsm3Deployments {
     SparkPsm3Executor internal _executor;
 
     function _fork() internal virtual;
 
-    function setUp() public {
+    function setUp() public virtual {
         _fork();
         _executor = new SparkPsm3Executor(_psm);
         assertEq(IPSM3Preview(_psm).pocket(), _psm);
     }
+}
 
+/// Executor-level tests against a real PSM: the executor is called directly, holding the input
+/// and its approval the way the router would after its `ProtocolWillDebit` transfer.
+abstract contract SparkPsm3ExecutorTestBase is SparkPsm3ExecutorFixture {
     /// @dev Swaps `amountIn` through the executor and checks the receiver gets exactly the PSM's
     ///      own quote, the PSM gets the whole input and the executor keeps nothing.
     function _swap(
@@ -262,7 +265,9 @@ abstract contract SparkPsm3ExecutorTestBase is TestUtils, SparkPsm3Deployments {
         uint256 inventory =
             IERC20(_token(SparkPsm3Executor.Asset.Usdc)).balanceOf(_psm);
         uint256 amountIn = (inventory + 1) * 1e12;
-        _fundExecutor(address(_executor), SparkPsm3Executor.Asset.Usds, amountIn);
+        _fundExecutor(
+            address(_executor), SparkPsm3Executor.Asset.Usds, amountIn
+        );
         vm.expectRevert(bytes("SafeERC20/transfer-failed"));
         _executor.swap(
             amountIn,
@@ -544,7 +549,10 @@ contract TychoRouterForSparkPsm3BaseTest is SparkPsm3RouterTestBase {
         );
         // The fee stays at the router as the client's vault balance.
         assertEq(IERC20(BASE_USDC).balanceOf(tychoRouterAddr), fee);
-        assertEq(IERC20(BASE_PSM_SUSDS).allowance(tychoRouterAddr, SPARK_PSM3_BASE), 0);
+        assertEq(
+            IERC20(BASE_PSM_SUSDS).allowance(tychoRouterAddr, SPARK_PSM3_BASE),
+            0
+        );
     }
 
     /// @dev The executor passes the PSM a zero minimum, so the route's minimum output is the

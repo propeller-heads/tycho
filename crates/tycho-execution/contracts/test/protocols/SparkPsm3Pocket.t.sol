@@ -1,11 +1,10 @@
 pragma solidity ^0.8.26;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
-import {TestUtils} from "../TestUtils.sol";
 import {SparkPsm3Executor} from "@src/executors/SparkPsm3Executor.sol";
 import {
-    IPSM3Preview,
     SparkPsm3Deployments,
+    SparkPsm3ExecutorFixture,
     SparkPsm3RouterTestBase
 } from "./SparkPsm3.t.sol";
 
@@ -27,19 +26,14 @@ abstract contract SparkPsm3PocketForks is SparkPsm3Deployments {
 /// The `spark_psm3` state's test `test_usdc_out_of_an_external_pocket_matches_the_fork_replay`
 /// quotes the same states and asserts the same amounts; change both together.
 abstract contract SparkPsm3PocketExecutorTestBase is
-    TestUtils,
+    SparkPsm3ExecutorFixture,
     SparkPsm3PocketForks
 {
-    SparkPsm3Executor internal _executor;
     /// The PSM's USDC at the fork block, which `setPocket` moves to the pocket.
     uint256 internal _pocketBalance;
 
-    function _fork() internal virtual;
-
-    function setUp() public {
-        _fork();
-        _executor = new SparkPsm3Executor(_psm);
-        assertEq(IPSM3Preview(_psm).pocket(), _psm);
+    function setUp() public override {
+        super.setUp();
         _pocketBalance =
             IERC20(_token(SparkPsm3Executor.Asset.Usdc)).balanceOf(_psm);
     }
