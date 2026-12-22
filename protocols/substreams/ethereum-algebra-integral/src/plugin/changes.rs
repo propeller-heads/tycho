@@ -1,0 +1,270 @@
+//! A pool's plugin attributes from one transaction.
+//!
+//! [`named_plugin_attributes`] gives what a pool gains in the transaction whose `Plugin` event
+//! names its plugin, and [`updated_plugin_attributes`] what the plugin's writes change in a later
+//! transaction. Both take the deployment's modules, as
+//! [`crate::plugin::modules::modules_named`] resolves them.
+//!
+//! Deployment assumption: a plugin is created in the transaction that names it to its pool, as
+//! the plugin factory does when it creates both. Only then is its whole configuration known:
+//! what it wrote in that transaction, and zero everywhere else. For a plugin created earlier
+//! [`named_plugin_attributes`] returns `None` and the pool carries none of its attributes.
+
+use substreams_ethereum::pb::eth::v2::{CallType, StorageChange, TransactionTrace};
+use tycho_substreams::prelude::{Attribute, ChangeType};
+
+use crate::plugin::{
+    attributes::{creation_attributes, update_attributes},
+    beacon::plugin_implementation,
+    live_calls,
+    modules::PluginModule,
+};
+
+/// Attribute holding the implementation address a pool's plugin runs.
+pub(crate) const PLUGIN_IMPL: &str = "plugin_impl";
+
+/// `plugin`'s storage writes in `trx`, outside reverted calls, in write order.
+fn plugin_writes<'a>(trx: &'a TransactionTrace, plugin: &[u8]) -> Vec<&'a StorageChange> {
+    let mut writes: Vec<&StorageChange> = live_calls(trx)
+        .flat_map(|call| &call.storage_changes)
+        .filter(|change| change.address == plugin)
+        .collect();
+    writes.sort_by_key(|change| change.ordinal);
+    writes
+}
+
+/// Whether `trx` created the contract at `plugin`, outside reverted calls.
+pub(crate) fn created_in(trx: &TransactionTrace, plugin: &[u8]) -> bool {
+    live_calls(trx).any(|call| call.call_type() == CallType::Create && call.address == plugin)
+}
+
+/// The `plugin_impl` attribute for `implementation`.
+pub(crate) fn implementation_attribute(implementation: &[u8], change: ChangeType) -> Attribute {
+    Attribute {
+        name: PLUGIN_IMPL.to_string(),
+        value: implementation.to_vec(),
+        change: change.into(),
+    }
+}
+
+/// The attributes a pool gains in the transaction that names `plugin` as its plugin: the
+/// implementation the plugin runs, when it is a beacon proxy, and every field of `modules`, with
+/// the value the plugin wrote in `trx` or zero.
+///
+/// `None` when `trx` did not create `plugin`. Its storage then holds values written before
+/// `trx`, which this transaction does not show, so no attribute can be given for it.
+pub(crate) fn named_plugin_attributes(
+    trx: &TransactionTrace,
+    plugin: &[u8],
+    modules: &[&PluginModule],
+) -> Option<Vec<Attribute>> {
+    if !created_in(trx, plugin) {
+        return None;
+    }
+    let mut attributes = Vec::new();
+    if let Some(implementation) = plugin_implementation(trx, plugin) {
+        attributes.push(implementation_attribute(&implementation, ChangeType::Creation));
+    }
+    attributes.extend(creation_attributes(&plugin_writes(trx, plugin), modules));
+    Some(attributes)
+}
+
+/// The attributes of `modules` that `plugin`'s writes in `trx` change on the pool that already
+/// runs it.
+pub(crate) fn updated_plugin_attributes(
+    trx: &TransactionTrace,
+    plugin: &[u8],
+    modules: &[&PluginModule],
+) -> Vec<Attribute> {
+    update_attributes(&plugin_writes(trx, plugin), modules)
+}
+
+#[cfg(test)]
+mod tests {
+    use hex_literal::hex;
+    use substreams_ethereum::pb::eth::v2::Call;
+
+    use super::*;
+    use crate::plugin::{
+        modules::algebra::dynamic_fee::{self, FEE_CONFIG_SLOT},
+        test_support::{
+            beacon_proxy_constructor, decoded, implementation_read, BASE_FEE_500, BASE_FEE_800,
+        },
+    };
+
+    const MODULES: &[&PluginModule] = &[&dynamic_fee::MODULE];
+
+    const PLUGIN: [u8; 20] = hex!("2f643a734d8e090b82762bd982f1428ea482752e");
+    const OTHER_PLUGIN: [u8; 20] = hex!("b0918bddea10fcc127bbe816725b2be536cebb8a");
+    const BEACON: [u8; 20] = hex!("44ce18e6e618a35f05ddd384571fc32b3fa0b879");
+    const IMPLEMENTATION: [u8; 20] = hex!("6580d2f0bab746ae2e655f92e2207f7eb0a13788");
+    fn fee_config_write(plugin: &[u8; 20], old: &[u8], new: &[u8], ordinal: u64) -> StorageChange {
+        StorageChange {
+            address: plugin.to_vec(),
+            key: FEE_CONFIG_SLOT.to_vec(),
+            old_value: old.to_vec(),
+            new_value: new.to_vec(),
+            ordinal,
+        }
+    }
+
+    /// The plugin's constructor, its read of the beacon and its initializer.
+    fn creation_trx() -> TransactionTrace {
+        TransactionTrace {
+            calls: vec![
+                beacon_proxy_constructor(&PLUGIN, &BEACON, 1),
+                implementation_read(&PLUGIN, &BEACON, &IMPLEMENTATION),
+                Call {
+                    address: PLUGIN.to_vec(),
+                    storage_changes: vec![fee_config_write(&PLUGIN, &[], &BASE_FEE_500, 7)],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn naming_emits_the_implementation_and_the_initial_configuration() {
+        let attributes = named_plugin_attributes(&creation_trx(), &PLUGIN, MODULES)
+            .expect("the transaction creates the plugin");
+
+        assert_eq!(
+            decoded(&attributes),
+            [
+                ("plugin_impl", IMPLEMENTATION.as_slice(), ChangeType::Creation),
+                ("dynamic_fee/alpha1", hex!("0000").as_slice(), ChangeType::Creation),
+                ("dynamic_fee/alpha2", hex!("0000").as_slice(), ChangeType::Creation),
+                ("dynamic_fee/base_fee", hex!("01f4").as_slice(), ChangeType::Creation),
+            ]
+        );
+    }
+
+    #[test]
+    fn naming_a_plugin_created_in_an_earlier_transaction_gives_no_attributes() {
+        assert_eq!(named_plugin_attributes(&creation_trx(), &OTHER_PLUGIN, MODULES), None);
+    }
+
+    #[test]
+    fn naming_a_plugin_whose_creation_reverted_gives_no_attributes() {
+        let mut trx = creation_trx();
+        trx.calls[0].state_reverted = true;
+
+        assert_eq!(named_plugin_attributes(&trx, &PLUGIN, MODULES), None);
+    }
+
+    #[test]
+    fn naming_a_plugin_that_wrote_nothing_emits_its_fields_as_zero() {
+        let mut trx = creation_trx();
+        trx.calls.truncate(2);
+
+        let attributes = named_plugin_attributes(&trx, &PLUGIN, MODULES)
+            .expect("the transaction creates the plugin");
+
+        assert_eq!(
+            decoded(&attributes),
+            [
+                ("plugin_impl", IMPLEMENTATION.as_slice(), ChangeType::Creation),
+                ("dynamic_fee/alpha1", hex!("0000").as_slice(), ChangeType::Creation),
+                ("dynamic_fee/alpha2", hex!("0000").as_slice(), ChangeType::Creation),
+                ("dynamic_fee/base_fee", hex!("0000").as_slice(), ChangeType::Creation),
+            ]
+        );
+    }
+
+    #[test]
+    fn naming_a_plugin_that_is_not_a_beacon_proxy_emits_only_its_configuration() {
+        let mut trx = creation_trx();
+        trx.calls[0].logs.clear();
+
+        let attributes = named_plugin_attributes(&trx, &PLUGIN, MODULES)
+            .expect("the transaction creates the plugin");
+
+        assert_eq!(
+            decoded(&attributes),
+            [
+                ("dynamic_fee/alpha1", hex!("0000").as_slice(), ChangeType::Creation),
+                ("dynamic_fee/alpha2", hex!("0000").as_slice(), ChangeType::Creation),
+                ("dynamic_fee/base_fee", hex!("01f4").as_slice(), ChangeType::Creation),
+            ]
+        );
+    }
+
+    #[test]
+    fn update_emits_changed_fields_of_this_plugin_only() {
+        let trx = TransactionTrace {
+            calls: vec![
+                Call {
+                    storage_changes: vec![fee_config_write(
+                        &OTHER_PLUGIN,
+                        &BASE_FEE_500,
+                        &hex!("00"),
+                        1,
+                    )],
+                    ..Default::default()
+                },
+                Call {
+                    storage_changes: vec![fee_config_write(
+                        &PLUGIN,
+                        &BASE_FEE_500,
+                        &BASE_FEE_800,
+                        2,
+                    )],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let attributes = updated_plugin_attributes(&trx, &PLUGIN, MODULES);
+
+        assert_eq!(
+            decoded(&attributes),
+            [("dynamic_fee/base_fee", hex!("0320").as_slice(), ChangeType::Update)]
+        );
+    }
+
+    #[test]
+    fn writes_in_reverted_calls_are_ignored() {
+        let trx = TransactionTrace {
+            calls: vec![Call {
+                state_reverted: true,
+                storage_changes: vec![fee_config_write(&PLUGIN, &BASE_FEE_500, &BASE_FEE_800, 2)],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        assert!(updated_plugin_attributes(&trx, &PLUGIN, MODULES).is_empty());
+    }
+
+    #[test]
+    fn writes_across_calls_are_taken_in_ordinal_order() {
+        // The later call frame is listed first; ordinals say 500 → 800 → 500.
+        let trx = TransactionTrace {
+            calls: vec![
+                Call {
+                    storage_changes: vec![fee_config_write(
+                        &PLUGIN,
+                        &BASE_FEE_800,
+                        &BASE_FEE_500,
+                        9,
+                    )],
+                    ..Default::default()
+                },
+                Call {
+                    storage_changes: vec![fee_config_write(
+                        &PLUGIN,
+                        &BASE_FEE_500,
+                        &BASE_FEE_800,
+                        3,
+                    )],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        assert!(updated_plugin_attributes(&trx, &PLUGIN, MODULES).is_empty());
+    }
+}

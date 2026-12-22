@@ -9,6 +9,7 @@
     "fallback": "0xFEd4f910b27fCcaBE9C83D89220adbF066E784E8",
     "fluid_v1": "0xdcb259E873a31E046a6FDA43DB61D7A296c2736f",
     "lido_v4": "0xB58A1a4C41EE8289A20b1801203b5544BC14d832",
+    "nami_v4": "0x9833C03d2597210F51048310D9720C49cD7ab7dD",
     "native_wrapper": "0xa7D565a7DE3ca55dA61196F9e83C61e8C460A71D",
     "pancakeswap_v2": "0x0330f9329007582BA454f77f034A2970096C0d13",
     "pancakeswap_v3": "0x9833C03d2597210F51048310D9720C49cD7ab7dD",
@@ -43,12 +44,16 @@
     "fallback": "0xFEd4f910b27fCcaBE9C83D89220adbF066E784E8",
     "fallback:pamm:elfomofi": "0xF8CEAda3cb88F3d20d191bA8276461bac518FBDe",
     "fallback:pamm:hanji": "0x869a88c2cf4688FAd6A5e9dE8423233dAff2B483",
+    "nami_v4": "0x9833C03d2597210F51048310D9720C49cD7ab7dD",
     "pamm:baibai": "0xA13dD77E609EeBBD7dbdbFcF2896Fd8696128378",
     "pamm:elfomofi": "0x9853893caE2706c5eEe0E6A3E6cbc2AEE97e1EA5",
     "pamm:hanji": "0x6A07F55f563f530af82e6A9D348071d3f5d36a54",
     "pancakeswap_infinity_cl": "0xD28256Bac8B294AEA588B484B7e861Ad55E3B428",
     "rfq:metric": "0xbc95b804527A0A2bb8D90ddE2E6409Cc06505e0b",
     "rfq:native": "0x6874a7766055cD0882f7a55Ed7852eDc58AD9D81"
+  },
+  "robinhood": {
+    "nami_v4": "0x9833C03d2597210F51048310D9720C49cD7ab7dD"
   },
   "arbitrum": {
     "dodo_amm_v2": "0xD074E705a641F42558920e9A3CdFF00C70941C87",

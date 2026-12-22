@@ -6,7 +6,7 @@ use crate::encoding::{
     errors::EncodingError,
     evm::{
         constants::{
-            BAIBAI_FALLBACK_PROTOCOL_SYSTEM, BAIBAI_PROTOCOL_SYSTEM,
+            ALGEBRA_INTEGRAL_FORKS, BAIBAI_FALLBACK_PROTOCOL_SYSTEM, BAIBAI_PROTOCOL_SYSTEM,
             BEBOP_FALLBACK_PROTOCOL_SYSTEM, DEFAULT_EXECUTORS_JSON,
             ELFOMOFI_FALLBACK_PROTOCOL_SYSTEM, ELFOMOFI_PROTOCOL_SYSTEM, FALLBACK_KEY,
             FALLBACK_PREFIX, HANJI_FALLBACK_PROTOCOL_SYSTEM, HANJI_PROTOCOL_SYSTEM,
@@ -18,11 +18,12 @@ use crate::encoding::{
         },
         subsidy::SubsidyEncoder,
         swap_encoder::{
-            aerodrome_v1::AerodromeV1SwapEncoder, aqua0::Aqua0SwapEncoder,
-            baibai::BaibaiSwapEncoder, baibai_fallback::BaibaiFallbackSwapEncoder,
-            balancer_v2::BalancerV2SwapEncoder, balancer_v3::BalancerV3SwapEncoder,
-            bebop::BebopSwapEncoder, bebop_fallback::BebopFallbackSwapEncoder,
-            bopamm::BopAMMSwapEncoder, curve::CurveSwapEncoder, dodo_amm_v2::DodoAmmV2SwapEncoder,
+            aerodrome_v1::AerodromeV1SwapEncoder, algebra_integral::AlgebraIntegralSwapEncoder,
+            aqua0::Aqua0SwapEncoder, baibai::BaibaiSwapEncoder,
+            baibai_fallback::BaibaiFallbackSwapEncoder, balancer_v2::BalancerV2SwapEncoder,
+            balancer_v3::BalancerV3SwapEncoder, bebop::BebopSwapEncoder,
+            bebop_fallback::BebopFallbackSwapEncoder, bopamm::BopAMMSwapEncoder,
+            curve::CurveSwapEncoder, dodo_amm_v2::DodoAmmV2SwapEncoder,
             dollarstore::DollarStoreSwapEncoder, ekubo::EkuboSwapEncoder,
             ekubo_v3::EkuboV3SwapEncoder, elfomofi::ElfomofiSwapEncoder,
             elfomofi_fallback::ElfomofiFallbackSwapEncoder, erc_4626::ERC4626SwapEncoder,
@@ -238,6 +239,9 @@ impl SwapEncoderRegistry {
             }
             p if UNISWAP_V3_FORKS.contains(&p) => {
                 Box::new(UniswapV3SwapEncoder::new(executor_address, self.chain, config)?)
+            }
+            p if ALGEBRA_INTEGRAL_FORKS.contains(&p) => {
+                Box::new(AlgebraIntegralSwapEncoder::new(executor_address, self.chain, config)?)
             }
             // A hooked pool swaps through the same PoolManager as a core one; the encoder reads
             // the pool's hook out of its `hooks` attribute either way.
@@ -683,6 +687,31 @@ mod tests {
                 .get_encoder(&protocol)
                 .unwrap_or_else(|| panic!("no encoder registered for {protocol}"));
             assert_eq!(encoder.executor_address(), &executor_address);
+        }
+    }
+
+    /// Every chain section of the test executor file builds a registry, and each protocol in it
+    /// resolves to an encoder holding the listed address, including chains that no encoding test
+    /// runs on. The `subsidy` entry configures the subsidy encoder, not a protocol.
+    #[test]
+    fn test_executor_addresses_file_resolves_on_every_chain() {
+        let executors = std::fs::read_to_string("config/test_executor_addresses.json").unwrap();
+        let config: HashMap<Chain, HashMap<String, String>> =
+            serde_json::from_str(&executors).unwrap();
+
+        for (chain, protocols) in config {
+            let registry = SwapEncoderRegistry::new(chain)
+                .add_default_encoders(Some(executors.clone()))
+                .unwrap_or_else(|err| panic!("no registry for {chain}: {err}"));
+            for (protocol, address) in protocols {
+                if protocol == SUBSIDY_KEY {
+                    continue;
+                }
+                let encoder = registry
+                    .get_encoder(&protocol)
+                    .unwrap_or_else(|| panic!("no encoder for {protocol} on {chain}"));
+                assert_eq!(encoder.executor_address(), &Bytes::from_str(&address).unwrap());
+            }
         }
     }
 }

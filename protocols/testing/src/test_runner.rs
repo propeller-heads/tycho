@@ -20,6 +20,7 @@ use tycho_execution::encoding::evm::utils::bytes_to_address;
 use tycho_simulation::{
     evm::{
         protocol::{
+            algebra_integral::plugin::deployments::initialize_plugin_handlers,
             checkable::LimitKind, u256_num::bytes_to_u256,
             uniswap_v4::hooks::hook_handler_creator::initialize_hook_handlers,
         },
@@ -105,6 +106,9 @@ static CLONE_TO_BASE_PROTOCOL: LazyLock<HashMap<&str, &str>> = LazyLock::new(|| 
         ("robinhood-uniswap-v4-with-hooks", "ethereum-uniswap-v4/with-hooks"),
         ("elysium-uniswap-v4-with-hooks", "ethereum-uniswap-v4/with-hooks"),
         ("bsc-ring-swap-v2", "ethereum-ring-swap-v2"),
+        ("ethereum-nami-v4", "ethereum-algebra-integral"),
+        ("base-nami-v4", "ethereum-algebra-integral"),
+        ("robinhood-nami-v4", "ethereum-algebra-integral"),
     ])
 });
 
@@ -1656,6 +1660,7 @@ impl TestRunner {
 
         let decoder = protocol_stream_builder.get_decoder();
         initialize_hook_handlers().into_diagnostic()?;
+        initialize_plugin_handlers();
 
         let state_msgs: HashMap<String, StateSyncMessage<BlockHeader>> = HashMap::from([(
             String::from(protocol_system),
@@ -2984,6 +2989,40 @@ tests:
                 .and_then(|name| name.to_str()),
             Some("integration_test_bsc_ring_swap_v2.tycho.yaml")
         );
+    }
+
+    /// Each Nami V4 manifest resolves to the shared Algebra Integral package and to a config
+    /// file that exists there, so a misnamed file is caught without a Docker run.
+    #[test]
+    fn nami_v4_manifests_resolve_to_config_files_that_exist() {
+        for (chain, protocol, expected_file) in [
+            (Chain::Ethereum, "ethereum-nami-v4", "integration_test_ethereum_nami_v4.tycho.yaml"),
+            (Chain::Base, "base-nami-v4", "integration_test_base_nami_v4.tycho.yaml"),
+            (
+                Chain::Robinhood,
+                "robinhood-nami-v4",
+                "integration_test_robinhood_nami_v4.tycho.yaml",
+            ),
+        ] {
+            let runner =
+                get_mocked_runner_for(chain, protocol, "http://localhost:8545".to_string());
+
+            assert!(
+                runner
+                    .substreams_path
+                    .ends_with("substreams/ethereum-algebra-integral"),
+                "unexpected substreams_path: {}",
+                runner.substreams_path.display()
+            );
+            let file_name = runner
+                .config_file_path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .expect("the config path has a file name");
+            assert_eq!(file_name, expected_file);
+            let config = protocols_path("substreams/ethereum-algebra-integral").join(file_name);
+            assert!(config.exists(), "{} is missing", config.display());
+        }
     }
 
     #[test]
