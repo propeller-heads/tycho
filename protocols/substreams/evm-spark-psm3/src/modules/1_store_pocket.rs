@@ -57,23 +57,6 @@ fn pocket_address(id: &str, bytes: &[u8]) -> Result<Address> {
     })
 }
 
-/// `pocket`, the stored pocket after a block at or after the anchor block. Fails when it is
-/// `None`: the modules' `initialBlock` is then past the anchor block (for example, overridden by a
-/// test's `start_block`), so `store_pocket` never saw the anchor.
-pub(crate) fn require_pocket(
-    config: &Config,
-    block: &eth::v2::Block,
-    pocket: Option<Address>,
-) -> Result<Address> {
-    pocket.ok_or_else(|| {
-        anyhow!(
-            "no pocket recorded at block {}: the modules' initialBlock must be the anchor block {}",
-            block.number,
-            config.creation_block
-        )
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use rstest::rstest;

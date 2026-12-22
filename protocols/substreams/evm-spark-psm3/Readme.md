@@ -50,35 +50,41 @@ State attributes:
   pocket is not the PSM, the PSM pays USDC with `transferFrom(pocket)`, so the smaller of the
   pocket's USDC balance and this allowance bounds USDC payouts. While the pocket is the PSM, it
   pays its own USDC with `transfer`, and the attribute is zero and means nothing.
-- The package derives the allowance from logs, and reads it by eth_call only in the anchor block
-  and in a block with a `PocketSet`:
-  - In those blocks it reads the allowance of the pocket after the block, once, after the block,
-    and ignores the block's allowance logs, which the read includes. A pocket that is the PSM
-    gives zero without a read. Both production anchors have the PSM as pocket, so they make no
-    read.
+- The package derives the allowance from logs, except in the anchor block and in a block with a
+  `PocketSet`:
+  - In those blocks it reads the allowance of the pocket after the block, once, by eth_call (see
+    Balances). The read includes the block's allowance logs, so the package ignores them. A
+    pocket that is the PSM gives zero without a read. Both production anchors have the PSM as
+    pocket, so they make no read.
   - In any other block while the pocket is not the PSM, a USDC `Approval(pocket, PSM, value)`
-    sets the allowance to `value`, and each PSM log that spends it subtracts the amount spent, in
-    log order. The PSM logs each of its USDC `transferFrom`s from the pocket just after making it:
-    a `Swap` to USDC spends `amountOut` and a `Withdraw` of USDC `assetsWithdrawn` (the payout,
-    `_pushAsset`); a `Swap` from USDC whose `sender` is the pocket spends `amountIn`, and a
-    `Deposit` of USDC whose `user` is the pocket `assetsDeposited` (the pocket paying itself,
-    `_pullAsset`).
+    sets the allowance to `value`. Each PSM log that spends the allowance subtracts the amount
+    spent, in log order.
+  - The PSM logs each of its USDC `transferFrom`s from the pocket just after making it. A `Swap`
+    to USDC spends `amountOut`, and a `Withdraw` of USDC spends `assetsWithdrawn`: these are the
+    payouts (`_pushAsset`). A `Swap` from USDC whose `sender` is the pocket spends `amountIn`, and
+    a `Deposit` of USDC whose `user` is the pocket spends `assetsDeposited`: there the pocket pays
+    itself (`_pullAsset`).
   - In any other block while the pocket is the PSM, the allowance stays zero.
 - Those logs cover every writer of `allowed[pocket][PSM]` in USDC's implementation, FiatTokenV2_2
   (`version()` "2"; Base `0x2ce6311ddae708829bc0784c967b7d77d19fd779`, Arbitrum
   `0x86e721b43d4ecfa71119dd38c0f938a75fdb57b3`, both at the integration's fork blocks):
-  `_approve`, reached from `approve`, `increaseAllowance`, `decreaseAllowance` and both
-  `permit`s, logs `Approval` with the new value; `transferFrom` subtracts the amount, with no
-  special case for the maximum and no `Approval`, and only the PSM spends this allowance. The
-  PSM's `transferFrom`s from the pocket are the four above and `setPocket`'s move of the old
-  pocket's USDC, which falls in a `PocketSet` block. `transferFrom` never spends more than the
-  allowance, so a negative allowance means a missed write, and `map_protocol_changes` fails on
-  it.
+  - `_approve` logs `Approval` with the new value. `approve`, `increaseAllowance`,
+    `decreaseAllowance` and both `permit`s reach it.
+  - `transferFrom` subtracts the amount, with no special case for the maximum and no `Approval`.
+    Only the PSM spends this allowance.
+  - The PSM's `transferFrom`s from the pocket are the four above, and `setPocket`'s move of the
+    old pocket's USDC, which falls in a `PocketSet` block.
+  - `transferFrom` never spends more than the allowance. So a negative allowance means a missed
+    write, and `map_protocol_changes` fails on it.
 - The allowance shares `store_component_balances` with the balances, under the key
-  `<component id>:<hex of "usdc_pocket_allowance">`: `map_absolute_balances` sets it (reads and
-  `Approval`s) and `map_balance_deltas` subtracts the spends, in ordinal order, as for the
-  balances. `map_protocol_changes` emits the attribute in each transaction where the value
-  changes, and at creation the anchor block's value.
+  `<component id>:<hex of "usdc_pocket_allowance">`. The attribute name stands in for a token
+  address in the maps' `BalanceDelta.token`; at 21 bytes it matches no 20-byte token. Both maps
+  write it, in ordinal order as for the balances: `map_absolute_balances` sets it (reads and
+  `Approval`s), and `map_balance_deltas` subtracts the spends.
+- `map_protocol_changes` emits the attribute in every transaction of the anchor block or of a
+  `PocketSet` block that holds the read, changed or not, so a moved pocket always comes with its
+  allowance. The anchor block's value is the created component's too. In any other block, it
+  emits the attribute in each transaction where the value changes.
 - USDC is a `FiatTokenProxy`, so its admin can swap the implementation. The writer list holds for
   FiatTokenV2_2 only: after an upgrade, re-check it against the new implementation before
   trusting the attribute. The package does not watch the implementation slot.
@@ -98,17 +104,26 @@ only. USDC is a `FiatTokenProxy` (see Component). USDS and sUSDS are UUPS ERC-19
 block 535399413. Their implementations move balances only with a `Transfer` log; after an upgrade,
 re-check that before trusting the balances.
 
+While the pocket is not the PSM, the PSM pays USDC with `transferFrom(pocket)`, so it can pay out
+at most the smaller of the pocket's USDC balance and `usdc_pocket_allowance`. The USDC component
+balance is then that minimum: `map_protocol_changes` emits it in each transaction that changes
+either value. While the pocket is the PSM, the USDC balance is the PSM's own.
+
 `setPocket` moves the old pocket's whole USDC balance to the new pocket, which may already hold
 USDC. So in a block with a `PocketSet`, the package skips USDC transfers and sets the USDC balance
 to the new pocket's post-block `balanceOf`, read by eth_call. No `PocketSet` was emitted on
 either chain up to Base block 73384132 and Arbitrum block 535399447.
 
-The package makes eth_calls only in a block with a `PocketSet` (this `balanceOf`, and the
-allowance) and in the anchor block (the allowance, when the pocket is not the PSM; see
-Component, `usdc_pocket_allowance`). No other block makes a call.
+The package makes eth_calls in two kinds of block only, and they need eth_call support on the
+chain's Substreams endpoint:
+
+- a block with a `PocketSet`: this `balanceOf`, and the new pocket's allowance when it is not the
+  PSM;
+- the anchor block: the allowance, when the pocket is not the PSM.
 
 The balance store is a `set_sum` store: the seeds and the `PocketSet` read set a balance, and
-transfers add to it.
+transfers add to it. The store holds the pocket's full USDC balance; only the emitted balance is
+bounded by the allowance.
 
 ## Anchors
 
@@ -127,7 +142,7 @@ block: a transfer touching the PSM or pocket, an oracle log or a PSM log.
 
 A request that starts later than `initialBlock` works, since Substreams builds the stores from
 `initialBlock`. When `initialBlock` itself is past the anchor block, `store_pocket` never sees the
-anchor, and `map_balance_deltas` fails.
+anchor, and the modules that read it fail.
 
 ## Module graph
 
@@ -141,7 +156,9 @@ The file prefix is the module's depth in the graph.
   PSM's spends of the allowance.
 - `3_store_component_balances`: applies the absolute values and deltas in ordinal order.
 - `4_map_protocol_changes`: the component and its attributes, the oracle and pocket updates, the
-  allowance, and the absolute balances per transaction.
+  allowance, and the absolute balances per transaction. It reads `store_component_balances` both
+  as deltas and by value, and `store_pocket`, for the USDC balance while the pocket is not the
+  PSM.
 
 `build.rs` generates `src/abi/` from `abi/` when a file is missing.
 
@@ -153,10 +170,8 @@ release the `test-*` manifests.
 
 ## Known limitations
 
-- The USDC balance is the pocket's, which can exceed what the PSM can pay out while the pocket is
-  not the PSM: payouts are also bounded by `usdc_pocket_allowance`. Consumers of the balance alone,
-  such as TVL, overstate USDC capacity then.
-- The reads in the anchor block and in `PocketSet` blocks need eth_call support on the chain's
-  Substreams endpoint.
+- While the pocket is not the PSM, the USDC component balance is min(pocket balance, allowance),
+  not the pocket's `balanceOf`. The integration tests' balance check reads `balanceOf(PSM)`, so it
+  holds only while the pocket is the PSM, as it is at both test ranges.
 - The package does not index USDC's own controls. A USDC blacklisting of the PSM or pocket, or a
   USDC-wide pause (`whenNotPaused` on `transfer` and `transferFrom`), halts every USDC leg.

@@ -1,18 +1,14 @@
 use alloy_primitives::Address;
 use anyhow::Result;
-use substreams::{
-    scalar::BigInt,
-    store::{StoreGet, StoreGetRaw},
-};
-use substreams_ethereum::{block_view::LogView, pb::eth, Event};
+use substreams::store::{StoreGet, StoreGetRaw};
+use substreams_ethereum::{pb::eth, Event};
 use tycho_substreams::{abi::erc20::events::Transfer, prelude::*};
 
 use crate::{
-    abi::psm3::events::PocketSet,
-    allowance::{spent, AllowanceBlock, ALLOWANCE_TOKEN},
+    allowance::{spent_amount, AllowanceBlock, ALLOWANCE_TOKEN},
     config::Config,
-    modules::store_pocket::{require_pocket, stored_pocket},
-    tracking::{tracked_events, Tracking},
+    modules::store_pocket::stored_pocket,
+    scope::BlockScope,
 };
 
 /// The component's balance changes from ERC-20 `Transfer`s: USDS and sUSDS into and out of the
@@ -35,46 +31,32 @@ pub fn map_balance_deltas(
 
 /// The block's transfer and allowance deltas, in log order. `pocket` is the pocket after `block`.
 /// While the pocket is not the PSM, in a block that neither moves the pocket nor is the anchor
-/// block, each PSM log that spends the allowance (see [`spent`]) subtracts its amount. Fails when
-/// the anchor block lacks the anchor transaction, or when `block` is at or after the anchor
-/// block but `pocket` is `None` (see [`require_pocket`]).
+/// block, each PSM log that spends the allowance (see [`spent_amount`]) subtracts its amount.
+/// Fails as [`BlockScope::of`] does.
 pub(crate) fn balance_deltas(
     config: &Config,
     block: &eth::v2::Block,
     pocket: Option<Address>,
 ) -> Result<Vec<BalanceDelta>> {
-    let tracking = Tracking::of(config, block)?;
-    if let Tracking::BeforeAnchor = tracking {
+    let Some(scope) = BlockScope::of(config, block, pocket)? else {
         return Ok(vec![]);
-    }
-    let pocket = require_pocket(config, block, pocket)?;
-    let last_pocket_set = tracked_events::<PocketSet>(block, &config.psm, tracking)
-        .last()
-        .map(|(view, _)| view);
-    let pocket_moves = last_pocket_set.is_some();
-    let allowance_pocket = match AllowanceBlock::of(config, tracking, pocket, last_pocket_set) {
-        AllowanceBlock::Events { pocket } => Some(pocket),
-        AllowanceBlock::Reset { .. } | AllowanceBlock::Unchanged => None,
     };
+    let pocket = scope.pocket;
+    let pocket_moves = scope.last_pocket_set.is_some();
+    let follows_spends = matches!(scope.allowance, AllowanceBlock::Events);
 
-    let id = config.component_id();
-    let entry = |view: &LogView, token: &[u8], delta: BigInt| BalanceDelta {
-        ord: view.log.ordinal,
-        tx: Some(view.receipt.transaction.into()),
-        token: token.to_vec(),
-        delta: delta.to_signed_bytes_be(),
-        component_id: id.clone().into_bytes(),
-    };
     let mut balance_deltas = vec![];
     for view in block.logs() {
         let log = view.log;
+        let tx = view.receipt.transaction;
         if log.address == config.psm.as_slice() {
-            // Only `AfterAnchor` blocks follow allowance events, so every log here is tracked.
-            if let Some(spent) = allowance_pocket
-                .and_then(|pocket| spent(config, pocket, log))
-                .filter(|spent| !spent.is_zero())
+            // Only `AfterAnchor` blocks follow spends, so every log here is tracked.
+            if let Some(amount) = follows_spends
+                .then(|| spent_amount(config, pocket, log))
+                .flatten()
+                .filter(|amount| !amount.is_zero())
             {
-                balance_deltas.push(entry(&view, ALLOWANCE_TOKEN, spent.neg()));
+                balance_deltas.push(scope.entry(log.ordinal, tx, ALLOWANCE_TOKEN, amount.neg()));
             }
             continue;
         }
@@ -88,7 +70,7 @@ pub(crate) fn balance_deltas(
         } else {
             continue;
         };
-        if !tracking.covers(log.ordinal) {
+        if !scope.tracking.covers(log.ordinal) {
             continue;
         }
         // Checked on the raw topics, so the many logs of these tokens that do not touch the
@@ -107,7 +89,7 @@ pub(crate) fn balance_deltas(
             Side::In => transfer.value,
             Side::Out => transfer.value.neg(),
         };
-        balance_deltas.push(entry(&view, &log.address, delta));
+        balance_deltas.push(scope.entry(log.ordinal, tx, &log.address, delta));
     }
     Ok(balance_deltas)
 }
@@ -136,6 +118,7 @@ fn side_of(topics: &[Vec<u8>], holder: Address) -> Option<Side> {
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
+    use substreams::scalar::BigInt;
     use substreams_ethereum::pb::eth::v2::Log;
 
     use super::*;

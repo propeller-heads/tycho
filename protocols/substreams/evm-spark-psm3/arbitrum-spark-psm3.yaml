@@ -80,6 +80,8 @@ modules:
       - map: map_protocol_components
       - store: store_component_balances
         mode: deltas
+      - store: store_component_balances
+      - store: store_pocket
       - map: map_balance_deltas
       - map: map_absolute_balances
     output:

@@ -11,12 +11,12 @@ use tycho_substreams::{
 };
 
 use crate::{
-    abi::psm3::events::PocketSet,
-    allowance::{approved, AllowanceBlock, ALLOWANCE_TOKEN},
+    allowance::{approval_amount, AllowanceBlock, ALLOWANCE_TOKEN},
     config::Config,
     encoding::u256_to_bigint,
-    modules::store_pocket::{require_pocket, stored_pocket},
-    tracking::{tracked_events, Tracking},
+    modules::store_pocket::stored_pocket,
+    scope::BlockScope,
+    tracking::Tracking,
 };
 
 /// The component's values known as absolute values: its balances, and the pocket's USDC allowance
@@ -49,38 +49,27 @@ pub fn map_absolute_balances(
 ///   other block while the pocket is not the PSM, each `Approval` the pocket gives the PSM (see
 ///   [`AllowanceBlock`]).
 ///
-/// Fails when the anchor block lacks the anchor transaction, or when `block` is at or after the
-/// anchor block but `pocket` is `None` (see [`require_pocket`]).
+/// Fails as [`BlockScope::of`] does.
 pub(crate) fn absolute_values(
     config: &Config,
     block: &eth::v2::Block,
     pocket: Option<Address>,
-    usdc_of: impl Fn(&Config, Vec<u8>) -> BigInt,
+    usdc_of: impl Fn(&Config, Address) -> BigInt,
     allowance_of: impl Fn(&Config, Address) -> BigInt,
 ) -> Result<Vec<BalanceDelta>> {
-    let tracking = Tracking::of(config, block)?;
-    if let Tracking::BeforeAnchor = tracking {
+    let Some(scope) = BlockScope::of(config, block, pocket)? else {
         return Ok(vec![]);
-    }
-    let pocket = require_pocket(config, block, pocket)?;
-    let id = config.component_id();
-    let entry =
-        |ord: u64, tx: &eth::v2::TransactionTrace, token: &[u8], amount: BigInt| BalanceDelta {
-            ord,
-            tx: Some(tx.into()),
-            token: token.to_vec(),
-            delta: amount.to_signed_bytes_be(),
-            component_id: id.clone().into_bytes(),
-        };
+    };
+    let pocket = scope.pocket;
 
     let mut entries = vec![];
-    if let Tracking::AnchorBlock(anchor) = tracking {
+    if let Tracking::AnchorBlock(anchor) = scope.tracking {
         for (token, seed) in [
             (&config.usdc, &config.usdc_balance),
             (&config.usds, &config.usds_balance),
             (&config.susds, &config.susds_balance),
         ] {
-            entries.push(entry(
+            entries.push(scope.entry(
                 anchor.begin_ordinal,
                 anchor,
                 token.as_slice(),
@@ -88,27 +77,26 @@ pub(crate) fn absolute_values(
             ));
         }
     }
-    let last_pocket_set = tracked_events::<PocketSet>(block, &config.psm, tracking).last();
-    if let Some((view, event)) = &last_pocket_set {
-        let usdc = usdc_of(config, event.new_pocket.clone());
-        entries.push(entry(
+    // The last `PocketSet` moves the pocket to `pocket`.
+    if let Some(view) = &scope.last_pocket_set {
+        entries.push(scope.entry(
             view.log.ordinal,
             view.receipt.transaction,
             config.usdc.as_slice(),
-            usdc,
+            usdc_of(config, pocket),
         ));
     }
 
-    match AllowanceBlock::of(config, tracking, pocket, last_pocket_set.map(|(view, _)| view)) {
-        AllowanceBlock::Reset { ordinal, tx, pocket } => {
+    match scope.allowance {
+        AllowanceBlock::Reset { ordinal, tx } => {
             let allowance =
                 if pocket == config.psm { BigInt::zero() } else { allowance_of(config, pocket) };
-            entries.push(entry(ordinal, tx, ALLOWANCE_TOKEN, allowance));
+            entries.push(scope.entry(ordinal, tx, ALLOWANCE_TOKEN, allowance));
         }
-        AllowanceBlock::Events { pocket } => {
+        AllowanceBlock::Events => {
             for view in block.logs() {
-                if let Some(allowance) = approved(config, pocket, view.log) {
-                    entries.push(entry(
+                if let Some(allowance) = approval_amount(config, pocket, view.log) {
+                    entries.push(scope.entry(
                         view.log.ordinal,
                         view.receipt.transaction,
                         ALLOWANCE_TOKEN,
@@ -124,8 +112,8 @@ pub(crate) fn absolute_values(
 
 /// `usdc.balanceOf(owner)` after the current block, by eth_call. Panics when the call reverts or
 /// its output does not decode, which FiatToken's plain `balanceOf` view never does.
-fn usdc_balance_of(config: &Config, owner: Vec<u8>) -> BigInt {
-    let call = BalanceOf { owner };
+fn usdc_balance_of(config: &Config, owner: Address) -> BigInt {
+    let call = BalanceOf { owner: owner.to_vec() };
     call.call(config.usdc.to_vec())
         .unwrap_or_else(|| panic!("USDC balanceOf(0x{}) eth_call failed", hex::encode(&call.owner)))
 }
@@ -157,8 +145,8 @@ mod tests {
     use super::*;
     use crate::testing::*;
 
-    fn fake_usdc_of(config: &Config, owner: Vec<u8>) -> BigInt {
-        assert_eq!(owner, NEW_POCKET, "usdc_of reads the new pocket");
+    fn fake_usdc_of(config: &Config, owner: Address) -> BigInt {
+        assert_eq!(owner, Address::from(NEW_POCKET), "usdc_of reads the new pocket");
         assert_eq!(config.usdc, Address::from(USDC));
         BigInt::from(123_456)
     }
@@ -314,8 +302,8 @@ mod tests {
             30_000_000,
             vec![tx(hash(5), 2, 10, 19, vec![pocket_set_log(NEW_POCKET, PSM, 900, 12)])],
         );
-        let usdc_of_psm = |_: &Config, owner: Vec<u8>| {
-            assert_eq!(owner, PSM);
+        let usdc_of_psm = |_: &Config, owner: Address| {
+            assert_eq!(owner, Address::from(PSM));
             BigInt::from(900)
         };
         let entries =

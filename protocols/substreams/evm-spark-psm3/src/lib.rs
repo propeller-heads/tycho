@@ -6,6 +6,7 @@ mod allowance;
 mod config;
 mod encoding;
 mod modules;
+mod scope;
 #[cfg(test)]
 mod testing;
 mod tracking;

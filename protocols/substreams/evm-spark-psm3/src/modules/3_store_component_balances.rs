@@ -118,7 +118,7 @@ mod tests {
         let config = base_config();
         let pocket = Some(NEW_POCKET.into());
         let deltas = balance_deltas(&config, block, pocket).unwrap();
-        let no_balance_read = |_: &Config, _: Vec<u8>| -> BigInt { panic!("unexpected eth_call") };
+        let no_balance_read = |_: &Config, _: Address| -> BigInt { panic!("unexpected eth_call") };
         let no_allowance_read =
             |_: &Config, _: Address| -> BigInt { panic!("unexpected eth_call") };
         let absolutes =
