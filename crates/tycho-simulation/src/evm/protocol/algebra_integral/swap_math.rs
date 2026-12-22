@@ -6,7 +6,7 @@
 //! `>` instead of `>=`, the rounded-down token0 delta is not a floor `mulDiv`, and an overflowing
 //! product errors where the contracts fall back to a second formula. This port matches the
 //! contracts. `AlgebraIntegralState` only ever swaps exact input; the exact-output branches stay so
-//! the port stays whole and testable against the contracts.
+//! the port stays whole, and tests pin them to values worked from the contracts.
 use alloy::primitives::{I256, U256};
 use tycho_common::simulation::errors::SimulationError;
 
@@ -264,6 +264,8 @@ pub(super) fn amount_to_i256(value: U256) -> Result<I256, SimulationError> {
 mod tests {
     use std::str::FromStr;
 
+    use rstest::rstest;
+
     use super::*;
     use crate::evm::protocol::u256_num::u256_to_biguint;
 
@@ -353,6 +355,145 @@ mod tests {
 
         assert_eq!(step.result_price, target);
         assert_eq!(step.output, output_to_target);
+    }
+
+    // The expected values below are worked from `PriceMovementMath` and `TokenDeltaMath` of
+    // Algebra Integral 1.2 in exact integer arithmetic, outside this port.
+
+    #[rstest]
+    #[case::zero_to_one(
+        true,
+        price_one() >> 1,
+        U256::from_str("79228162514185109431029685998").unwrap()
+    )]
+    #[case::one_to_zero(
+        false,
+        price_one() << 1,
+        U256::from_str("79228162514343565756058293902").unwrap()
+    )]
+    fn exact_output_partial_step_pays_exactly_the_request(
+        #[case] zero_to_one: bool,
+        #[case] target: U256,
+        #[case] result_price: U256,
+    ) {
+        let step = move_price_towards_target(
+            zero_to_one,
+            price_one(),
+            target,
+            1_000_000_000_000_000_000u128,
+            I256::try_from(-1_000_000i64).unwrap(),
+            3_000,
+        )
+        .unwrap();
+
+        assert_eq!(
+            step,
+            PriceMovement {
+                result_price,
+                input: U256::from(1_000_001u64),
+                output: U256::from(1_000_000u64),
+                fee_amount: U256::from(3_010u64),
+            }
+        );
+    }
+
+    /// Above 2^96 liquidity the smallest price move is worth more than one unit of output, so
+    /// the step would pay 4294967295 for a request of 1; the contract caps it at the request.
+    #[test]
+    fn exact_output_step_never_pays_more_than_the_request() {
+        let step = move_price_towards_target(
+            true,
+            price_one(),
+            price_one() >> 1,
+            u128::MAX,
+            I256::MINUS_ONE,
+            3_000,
+        )
+        .unwrap();
+
+        assert_eq!(
+            step,
+            PriceMovement {
+                result_price: U256::from_str("79228162514264337593543950335").unwrap(),
+                input: U256::from(4_294_967_297u64),
+                output: U256::ONE,
+                fee_amount: U256::from(12_923_673u64),
+            }
+        );
+    }
+
+    #[rstest]
+    // `amount * price` overflows, so the price comes from the contract's second formula, rounded
+    // up: rounding down would give ...888.
+    #[case::input_product_overflows(
+        price_one(),
+        u128::MAX,
+        U256::ONE << 170,
+        true,
+        true,
+        "18014398509477889"
+    )]
+    #[case::input_above_160_bits(
+        price_one(),
+        u128::MAX,
+        U256::ONE << 161,
+        false,
+        true,
+        "680564733921105089441013552457080373250"
+    )]
+    #[case::output_above_160_bits(
+        U256::ONE << 150,
+        u128::MAX,
+        U256::ONE << 161,
+        true,
+        false,
+        "1427247012141226039181359042700280272846323709"
+    )]
+    #[case::output_one_to_zero(
+        price_one(),
+        10u128.pow(18),
+        U256::from(1_000_000u64),
+        false,
+        false,
+        "79228162514343565756058293902"
+    )]
+    fn new_price_matches_the_contract(
+        #[case] price: U256,
+        #[case] liquidity: u128,
+        #[case] amount: U256,
+        #[case] zero_to_one: bool,
+        #[case] from_input: bool,
+        #[case] expected: &str,
+    ) {
+        let result = get_new_price(price, liquidity, amount, zero_to_one, from_input).unwrap();
+
+        assert_eq!(result, U256::from_str(expected).unwrap());
+    }
+
+    /// An exact-input step whose `amount * price` overflows still quotes, where the shared
+    /// `utils::uniswap` port errors.
+    #[test]
+    fn exact_input_partial_step_through_the_overflow_formula() {
+        let step = move_price_towards_target(
+            true,
+            price_one(),
+            U256::from(4_295_128_740u64),
+            u128::MAX,
+            I256::from_raw(U256::ONE << 170),
+            3_000,
+        )
+        .unwrap();
+
+        let value = |digits: &str| U256::from_str(digits).unwrap();
+        assert_eq!(
+            step,
+            PriceMovement {
+                result_price: value("18068604322445212"),
+                input: value("1492087943596963997409767618434345459249898022813177"),
+                output: value("340282366920860859398725341007476424703"),
+                fee_amount: value("4489733029880590830805650267128352877776901194247"),
+            }
+        );
     }
 
     #[test]
