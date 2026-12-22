@@ -36,6 +36,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       target-protocols: ${{ steps.target-protocols.outputs.protocols }}
+      packages: ${{ steps.target-protocols.outputs.packages }}
       protocols-matrix: ${{ steps.protocols-matrix.outputs.matrix }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
@@ -113,6 +114,16 @@ jobs:
           echo "protocols=$PROTOCOLS" >> "$GITHUB_OUTPUT"
           echo "Target protocols: $PROTOCOLS"
 
+          # The directories the test image needs for them. A manual run may name a protocol with a
+          # test filter (protocol=filter).
+          PACKAGES=$(for target in $PROTOCOLS; do
+            name="${target%%=*}"
+            package="${PACKAGE_OF[$name]:-$name}"
+            echo "${package%%/*}"
+          done | sort -u | xargs)
+          echo "packages=$PACKAGES" >> "$GITHUB_OUTPUT"
+          echo "Packages: $PACKAGES"
+
       - name: Create protocols matrix
         id: protocols-matrix
         env:
@@ -172,12 +183,12 @@ jobs:
 
       - name: Build and cache test-runner image
         env:
-          TARGET_PROTOCOLS: ${{ needs.detect-changes.outputs.target-protocols }}
+          PACKAGES: ${{ needs.detect-changes.outputs.packages }}
         run: |
           docker buildx build \
             --cache-from type=local,src=/tmp/.buildx-cache \
             --cache-to type=local,dest=/tmp/.buildx-cache \
-            --build-arg PROTOCOLS="$TARGET_PROTOCOLS" \
+            --build-arg PROTOCOLS="$PACKAGES" \
             -f protocols/testing/run.Dockerfile \
             -t protocol-testing-test-runner:latest \
             --load .
