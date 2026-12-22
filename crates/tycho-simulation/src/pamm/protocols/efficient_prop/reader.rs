@@ -871,7 +871,10 @@ impl<'a> Batches<'a> {
 
     /// The batch one more request is added to: a new one where the last is full.
     fn for_one_more(&mut self) -> &mut BatchRequest<'a> {
-        if self.asked > 0 && self.asked.is_multiple_of(REQUESTS_PER_BATCH) {
+        if self.asked > 0 &&
+            self.asked
+                .is_multiple_of(REQUESTS_PER_BATCH)
+        {
             let full = std::mem::replace(&mut self.open, BatchRequest::new(self.client));
             self.full.push(full);
         }
@@ -3526,12 +3529,11 @@ impl DoorsReader {
             .collect();
         let carries = !carried.is_empty();
         if carries {
-            groups.extend(
-                moments
-                    .after
-                    .iter()
-                    .map(|&at| Group { calls: carried.clone(), at: Some(at), apart: true }),
-            );
+            groups.extend(moments.after.iter().map(|&at| Group {
+                calls: carried.clone(),
+                at: Some(at),
+                apart: true,
+            }));
         }
         let BatchAnswers { groups: answers, .. } = self
             .batch(block, groups, &[], Also::Nothing, Some(clock), Some(state))

@@ -2744,7 +2744,15 @@ mod tests {
                     .source;
             source.clock = Arc::new(move || now);
 
-            assert_eq!(source.fetch().await.unwrap().books.len(), 1);
+            assert_eq!(
+                source
+                    .fetch()
+                    .await
+                    .unwrap()
+                    .books
+                    .len(),
+                1
+            );
 
             reads.push(storage_reads.load(Ordering::SeqCst));
         }
@@ -3565,7 +3573,11 @@ mod tests {
     /// default, and every listing is served all the same.
     #[tokio::test]
     async fn a_node_taking_fifty_requests_a_batch_serves_every_listing() {
-        let mut node = FakeNode::new((1..=8).map(FakeListing::weth_usdc).collect());
+        let mut node = FakeNode::new(
+            (1..=8)
+                .map(FakeListing::weth_usdc)
+                .collect(),
+        );
         node.batch_limit = Some(50);
 
         assert_eq!(books(node).await.len(), 8);
