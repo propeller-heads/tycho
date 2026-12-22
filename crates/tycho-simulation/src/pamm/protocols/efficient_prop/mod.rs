@@ -813,7 +813,7 @@
 //! The factory and the front are
 //! configured by the caller ([`EfficientPropDeployment`]), with the desk contract creation code
 //! hash. [`EfficientPropDeployment::ethereum`] and [`EfficientPropDeployment::bnb`] hold those
-//! chains' front, factory and implementation, and [`EfficientPropFeedBuilder::ethereum`] and
+//! chains' front, factory and implementations, and [`EfficientPropFeedBuilder::ethereum`] and
 //! [`EfficientPropFeedBuilder::bnb`] build on them, so a caller sets a node, a state URL, its
 //! approved desks and price sources and each listing's gas, and on Ethereum sends the listings
 //! direct ([`EfficientPropFeedBuilder::without_fallback_router`]: the default there, the fallback
@@ -951,8 +951,7 @@ pub(super) const ETHEREUM_IMPLEMENTATIONS: &[(Address, B256)] = &[(
     address!("846F1436b049bbA0631B8CE17F9FDb7d47468a26"),
     b256!("bc9a2a3b2eb0e4d085c64e29f336ad9d5efc26434400d23cbdba5c05077993cf"),
 )];
-/// The same two on BNB Chain: the implementation its front runs, then the next one, deployed,
-/// not live yet.
+/// The same two on BNB Chain, with two implementations: the second replaces the first.
 pub(super) const BNB_FACTORY: Address = address!("96aff8335B2Ad024557885e76338A519DE788e95");
 pub(super) const BNB_IMPLEMENTATIONS: &[(Address, B256)] = &[
     (
@@ -979,8 +978,8 @@ impl EfficientPropDeployment {
     }
 
     /// The same on BNB Chain, as on Ethereum: each maker's quote reaches a block in an update
-    /// ahead of the fills that read it. It names the implementation the front runs and the next
-    /// one, deployed, not live yet, so a feed built from it runs on when the front changes to it.
+    /// ahead of the fills that read it. It names two implementations, the second the one that
+    /// replaces the first, so a feed built from it runs on when the front changes to it.
     pub fn bnb() -> Self {
         Self::builder_chain(BNB_FACTORY, BNB_IMPLEMENTATIONS)
     }

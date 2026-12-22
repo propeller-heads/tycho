@@ -169,9 +169,9 @@ impl EfficientPropFeedBuilder {
     }
 
     /// The same on BNB Chain ([`EfficientPropDeployment::bnb`]), where every listing is sent
-    /// direct, valuing books in USD1 beside the chain's curated stablecoins. It names the front's
-    /// next implementation beside the one it runs (deployed, not live yet) and pins the code hash
-    /// of both, so the feed runs on when the front changes to it.
+    /// direct, valuing books in USD1 beside the chain's curated stablecoins. It names two
+    /// implementations of the front, the second the one that replaces the first, and pins the code
+    /// hash of both, so the feed runs on when the front changes from one to the other.
     pub fn bnb(book_config: BookFeedConfig, rpc_url: String) -> Self {
         let mut builder = Self::new(book_config, rpc_url, EfficientPropDeployment::bnb())
             .with_implementation_code_hashes(code_hashes(BNB_IMPLEMENTATIONS))
@@ -6700,12 +6700,11 @@ mod tests {
             #[case] cell_codehash: B256,
         ) {
             let config = BookFeedConfig { chain, ..book_config() };
-            let mut deployment = deployment();
-            deployment.cell_codehash = Some(bytes32(cell_codehash));
+            let mut named = deployment();
+            named.cell_codehash = Some(bytes32(cell_codehash));
 
-            let built =
-                EfficientPropFeedBuilder::new(config, "http://node".to_string(), deployment)
-                    .build_path();
+            let built = EfficientPropFeedBuilder::new(config, "http://node".to_string(), named)
+                .build_path();
 
             assert!(built.is_ok(), "{:?}", built.err());
         }
@@ -9906,8 +9905,8 @@ mod tests {
 
         /// The Ethereum and BNB Chain presets name their chain's deployment whole: the front's
         /// proxy, its listing-door factory, each implementation with its runtime code hash (on BNB
-        /// Chain the one the proxy runs, then the next, deployed, not live yet), the builder desk
-        /// contracts' code hash and the builder quote layout.
+        /// Chain two, the second the one that replaces the first), the builder desk contracts' code
+        /// hash and the builder quote layout.
         #[rstest]
         #[case::ethereum(
             EfficientPropFeedBuilder::ethereum as Preset,
