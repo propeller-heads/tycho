@@ -6,7 +6,7 @@ import {MockERC20} from "forge-std/mocks/MockERC20.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {TychoRouterTestSetup} from "../TychoRouterTestSetup.sol";
 import {TestUtils} from "../TestUtils.sol";
-import {ALICE_PK, Constants} from "../Constants.sol";
+import {ALICE_PK, BSC_USDT, Constants} from "../Constants.sol";
 import {
     ElfomofiExecutor,
     IElfomofiRouter
@@ -782,7 +782,7 @@ contract ElfomofiBaseGasTest is ElfomofiForkTest {
 
 contract ElfomofiBscTest is ElfomofiForkTest {
     address internal constant ETH = 0x2170Ed0880ac9A755fd29B2688956BD959F933F8;
-    address internal constant USDT = 0x55d398326f99059fF775485246999027B3197955;
+    address internal constant USDT = BSC_USDT;
 
     function getChain() public pure override returns (string memory) {
         return "bsc";

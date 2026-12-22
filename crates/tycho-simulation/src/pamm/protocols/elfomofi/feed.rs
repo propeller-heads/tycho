@@ -1,16 +1,15 @@
 //! ElFomoFi's book feed and its builder.
 
-use std::{
-    future::Future,
-    sync::atomic::{AtomicU32, AtomicU64},
-    time::Duration,
-};
+use std::{future::Future, time::Duration};
 
 use crate::{
     book::{quote_tokens::usd_stablecoins_for_chain, BookFeedConfig, BookSnapshot, ReceivedAt},
-    pamm::protocols::elfomofi::{
-        client::ElfomofiClient, models::ElfomofiSupportedChain, source::ElfomofiBookSource,
-        FALLBACK_PROTOCOL_SYSTEM, PROTOCOL_SYSTEM,
+    pamm::{
+        protocols::elfomofi::{
+            client::ElfomofiClient, models::ElfomofiSupportedChain, source::ElfomofiBookSource,
+            FALLBACK_PROTOCOL_SYSTEM, PROTOCOL_SYSTEM,
+        },
+        read_guard::ReadGuard,
     },
     snapshot_feed::{
         errors::FeedError,
@@ -125,9 +124,7 @@ impl ElfomofiFeedBuilder {
                 book_config: self.book_config,
                 protocol_system: self.protocol_system,
                 usd_quote_tokens,
-                max_read_lag: chain.max_read_lag(),
-                highest_block: AtomicU64::new(0),
-                order_refusals: AtomicU32::new(0),
+                read_guard: ReadGuard::new("ElFomoFi", chain.max_read_lag()),
             },
         })
     }
