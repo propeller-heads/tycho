@@ -42,8 +42,10 @@ Pitfalls that burned earlier integrations:
 5. **Limits**: per direction, what happens above capacity and the exact bound with its derivation.
    Record the kind the strict harness tests (`protocols/testing/README.md` § Limits): `hard` (the
    contract rejects any input above a bound: name the check), `soft` (it rejects no input by its
-   amount: name the code that shows it), and for a hard bound derived from the output side, the
-   rounding and how many units it can exceed the limit by. A bound that cannot be derived exactly is
+   amount: name the code that shows it), or `under_cap` (there is a bound, but the limit has to
+   stay below it: say why, and how much capacity that gives up). A bound on the output that is
+   inverted with a floor division is `under_cap`, not `hard`, since one unit past the limit still
+   quotes. A bound that cannot be derived exactly is
    a question for the person. What the quote path checks versus what settlement checks.
 6. **Freshness gates**: anything that expires (quote timestamps, deadlines, max-age getters); read
    the constants. A zero window means exact-match gating.
