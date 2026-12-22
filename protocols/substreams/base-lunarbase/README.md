@@ -148,7 +148,7 @@ observed fee by 100; this is not a new on-chain parity check.
 ## Validation and release
 
 The Base execution fixture uses `test-base-lunarbase.yaml`, a test-only
-manifest with a complete parent snapshot for blocks **59015523–59015526**, read
+manifest with a complete parent snapshot for blocks **59015523–59015569**, read
 from the Pool's getters at block 59015522. The Pool whitelisted the router in
 `router_addresses.json` at block 59015475; a range before that executes at the
 non-partner fee, so a redeployed router needs a new range and snapshot.

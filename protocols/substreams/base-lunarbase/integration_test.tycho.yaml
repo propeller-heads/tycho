@@ -13,7 +13,8 @@ tests:
   # in router_addresses.json (Base block 59015475): move it when the router is redeployed.
   - name: test_base_v04_snapshot_replay
     start_block: 59015523
-    stop_block: 59015526
+    # Four price updates and three swaps, each with its Sync and PunishmentApplied.
+    stop_block: 59015569
     expected_components:
       - id: "0x0000efc4ec03a7c47d3a38a9be7ff1d52dd01b99"
         tokens:
