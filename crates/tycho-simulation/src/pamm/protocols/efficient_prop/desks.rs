@@ -418,6 +418,21 @@ mod tests {
         assert_eq!(*desks.current().await, BTreeSet::from([A]));
     }
 
+    /// A redirect is not followed: it is a failed read, and the server it names gets no request.
+    #[tokio::test]
+    async fn a_redirected_list_url_leaves_the_builders_set() {
+        let target = spawn_http_server(|_| Some(("200 OK", list(1, NOW, &[B])))).await;
+        // The mock server writes its status line as given, so a header may follow it.
+        let status: &'static str =
+            format!("307 Temporary Redirect\r\nLocation: {}", target.url()).leak();
+        let redirect = spawn_http_server(move |_| Some((status, String::new()))).await;
+        let desks = approved(&redirect.url(), &Arc::new(AtomicU64::new(NOW)));
+
+        assert_eq!(*desks.current().await, BTreeSet::from([A]));
+        assert_eq!(redirect.request_count(), 1);
+        assert_eq!(target.request_count(), 0);
+    }
+
     /// A list stamped before the one held does not replace it.
     #[tokio::test]
     async fn an_older_list_does_not_replace_a_newer_one() {

@@ -1251,6 +1251,30 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
     }
 
+    /// A redirect is not followed: it is a failed read, and the server it names gets no request.
+    #[tokio::test]
+    async fn a_redirected_state_url_is_a_failed_read() {
+        use crate::snapshot_feed::http::test_support::spawn_http_server;
+        let good = map(HEAD + 1, &[("desk", Address::repeat_byte(1), 1)]);
+        let good = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": good }).to_string();
+        let target = spawn_http_server(move |_| Some(("200 OK", good.clone()))).await;
+        // The mock server writes its status line as given, so a header may follow it.
+        let status: &'static str =
+            format!("307 Temporary Redirect\r\nLocation: {}", target.url()).leak();
+        let redirect = spawn_http_server(move |_| Some((status, String::new()))).await;
+        let urls = vec![Url::parse(&redirect.url()).unwrap()];
+        let reader = NextBlockReader::new(urls, Duration::from_secs(2)).unwrap();
+
+        let error = reader.read().await.unwrap_err();
+
+        assert!(
+            matches!(&error, FeedError::Connection(message) if message.contains("HTTP 307")),
+            "{error}"
+        );
+        assert_eq!(redirect.request_count(), 1);
+        assert_eq!(target.request_count(), 0);
+    }
+
     /// The block the tests' maps are for.
     const NEXT: u64 = HEAD + 1;
 

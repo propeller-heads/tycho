@@ -5743,7 +5743,7 @@ mod tests {
             let error =
                 EfficientPropFeedBuilder::new(config, "http://node".to_string(), deployment)
                     .state_urls(
-                        ["http://state".to_string()]
+                        ["https://state".to_string()]
                             .into_iter()
                             .filter(|_| !storage_chain),
                     )
@@ -5792,7 +5792,7 @@ mod tests {
             let error =
                 EfficientPropFeedBuilder::new(config, "http://node".to_string(), deployment)
                     .state_urls(
-                        ["http://state".to_string()]
+                        ["https://state".to_string()]
                             .into_iter()
                             .filter(|_| !storage_chain),
                     )
@@ -5827,7 +5827,7 @@ mod tests {
             let (deployment, urls) = if storage_chain {
                 (storage_deployment(), Vec::new())
             } else {
-                (ethereum_deployment(), vec!["http://state".to_string()])
+                (ethereum_deployment(), vec!["https://state".to_string()])
             };
             let builder = listings.iter().fold(
                 EfficientPropFeedBuilder::new(
@@ -6639,7 +6639,7 @@ mod tests {
                 "http://node".to_string(),
                 deployment,
             )
-            .state_urls(["http://state".to_string()]);
+            .state_urls(["https://state".to_string()]);
 
             let built = path(builder).build();
 
@@ -6669,7 +6669,7 @@ mod tests {
                 "http://node".to_string(),
                 deployment,
             )
-            .state_urls(["http://state".to_string()])
+            .state_urls(["https://state".to_string()])
             .build()
             .err()
             .unwrap();
@@ -6687,12 +6687,61 @@ mod tests {
                 "http://node".to_string(),
                 ethereum_deployment(),
             )
-            .state_urls(["http://state/secret_key".to_string()])
+            .state_urls(["https://state/secret_key".to_string()])
             .build()
             .unwrap();
 
             assert!(!format!("{feed:?}").contains("secret_key"));
             assert_eq!(feed.source.assembler.landing_ms, 1_000);
+        }
+
+        /// A state URL and the desk list's URL are read over https, or over http from a loopback
+        /// host alone. A URL refused is not repeated in the error, as it may hold a key.
+        #[rstest]
+        #[case::https("https://lists.example/secret_key", true)]
+        #[case::http_to_localhost("http://localhost:8080/secret_key", true)]
+        #[case::http_to_ipv4_loopback("http://127.9.8.7/secret_key", true)]
+        #[case::http_to_ipv6_loopback("http://[::1]:8080/secret_key", true)]
+        #[case::http_to_a_remote_host("http://lists.example/secret_key", false)]
+        #[case::http_to_a_private_address("http://10.0.0.1/secret_key", false)]
+        #[case::http_to_a_name_starting_like_loopback("http://127.0.0.1.example/secret_key", false)]
+        #[case::another_scheme("ws://127.0.0.1/secret_key", false)]
+        fn the_builder_takes_https_or_loopback_http_urls(
+            #[case] url: &str,
+            #[case] taken: bool,
+            #[values(false, true)] desk_list: bool,
+        ) {
+            let builder = EfficientPropFeedBuilder::new(
+                ethereum_config(),
+                "http://node".to_string(),
+                ethereum_deployment(),
+            );
+            let (builder, named) = if desk_list {
+                let builder = builder
+                    .state_urls(["https://state".to_string()])
+                    .with_approved_desks_url(url);
+                (builder, "approved desks URL")
+            } else {
+                (builder.state_urls([url.to_string()]), "state URL 1")
+            };
+
+            let built = builder.build_path();
+
+            match built {
+                Ok(_) => assert!(taken, "{url} is taken"),
+                Err(error) => {
+                    assert!(!taken, "{error}");
+                    assert!(
+                        matches!(
+                            &error,
+                            FeedError::InvalidInput(message)
+                                if message.contains(named) && message.contains("must be https")
+                        ),
+                        "{error}"
+                    );
+                    assert!(!error.to_string().contains("secret_key"), "{error}");
+                }
+            }
         }
 
         /// A state URL answering once with a map far ahead of the node (a glitch, or a map of
@@ -8774,7 +8823,7 @@ mod tests {
                     deployment,
                 )
                 .state_urls(
-                    ["http://state".to_string()]
+                    ["https://state".to_string()]
                         .into_iter()
                         .filter(|_| state_url),
                 );
