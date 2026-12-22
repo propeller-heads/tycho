@@ -49,7 +49,7 @@ use tycho_common::{
     },
     storage::{
         ChainGateway, ComponentPauseGateway, ContractStateGateway, ExtractorCursor,
-        StateSnapshotGateway, StorageError,
+        StateSnapshotGateway,
     },
     traits::{AccountExtractor, StorageSnapshotRequest},
     Bytes,
@@ -624,9 +624,7 @@ struct PauseRefresherHandles {
 /// `extracted_systems`.
 ///
 /// A failed load is a setup error: a registry that started empty would treat every component as
-/// unpaused. The exception is a gateway that does not support the pause read
-/// ([`StorageError::Unsupported`]): the pauses are then off. The registry stays empty and is not
-/// refreshed.
+/// unpaused.
 async fn start_pause_refresher<G>(
     gateway: G,
     chain: Chain,
@@ -635,28 +633,13 @@ async fn start_pause_refresher<G>(
 where
     G: ComponentPauseGateway + Send + Sync + 'static,
 {
-    let (registry, refresh) = match PauseRegistry::load(&gateway, &chain, extracted_systems).await {
-        Ok(registry) => (registry, true),
-        // Only while the pause read is not ported to the instance tables. Delete this arm with
-        // that port: a later `Unsupported` must not turn the pauses off.
-        Err(StorageError::Unsupported(reason)) => {
-            warn!(%reason, "The gateway cannot read admin pauses; running with no pauses");
-            (PauseRegistry::default(), false)
-        }
-        Err(e) => {
-            return Err(ExtractionError::Setup(format!("Failed to load admin pauses: {e}")));
-        }
-    };
+    let registry = PauseRegistry::load(&gateway, &chain, extracted_systems)
+        .await
+        .map_err(|e| ExtractionError::Setup(format!("Failed to load admin pauses: {e}")))?;
     let refresher = PauseRefresher::new(gateway, chain, Arc::new(RwLock::new(registry)));
     let pauses = refresher.watch();
     let task = tokio::spawn(async move {
-        if refresh {
-            refresher.run().await;
-        } else {
-            // Holds the refresher, and with it the pause watch, as long as the process runs.
-            let _refresher = refresher;
-            std::future::pending::<()>().await;
-        }
+        refresher.run().await;
         Ok(())
     });
     Ok(PauseRefresherHandles { pauses, task })
