@@ -198,7 +198,7 @@ const MAX_CREDIT_MODE: u8 = 3;
 const PROBE_WHOLE_TOKENS_EXP: u32 = 12;
 
 /// The most decimals a token may have for [`probe`] to fit 256 bits: 10^77 is the last power of
-/// ten under 2^256. The builder refuses a token with more.
+/// ten under 2^256. The feed takes a token with more as one its token list lacks.
 pub(super) const MAX_TOKEN_DECIMALS: u32 = 77 - PROBE_WHOLE_TOKENS_EXP;
 
 /// How many polls in a row may find the node refusing a block named by its hash, and answering

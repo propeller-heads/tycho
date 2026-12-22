@@ -581,20 +581,6 @@ impl EfficientPropFeedBuilder {
                 )));
             }
         };
-        // A token's probe is ten to the power of its decimals and twelve more, which must fit 256
-        // bits: a token with more is refused here, where the book configuration is read.
-        if let Some(token) = self
-            .book_config
-            .tokens
-            .values()
-            .find(|token| token.decimals > MAX_TOKEN_DECIMALS)
-        {
-            return Err(FeedError::InvalidInput(format!(
-                "Efficient PropAMM token {} ({}) has {} decimals, over the {MAX_TOKEN_DECIMALS} \
-                 whose probe fits 256 bits",
-                token.symbol, token.address, token.decimals
-            )));
-        }
         let next_block = match (gas_chain, self.state_urls.is_empty()) {
             (GasChain::Base | GasChain::Arbitrum | GasChain::Robinhood, true) => None,
             (GasChain::Base | GasChain::Arbitrum | GasChain::Robinhood, false) => {
@@ -946,6 +932,7 @@ impl EfficientPropBookSource {
                     tokens
                         .get(&Bytes::from(token.to_vec()))
                         .map(|token| token.decimals)
+                        .filter(|decimals| *decimals <= MAX_TOKEN_DECIMALS)
                 },
                 Hold {
                     from_ms: started_ms,
