@@ -60,10 +60,13 @@ static EXECUTOR_MAPPING: LazyLock<HashMap<&'static str, &'static str>> = LazyLoc
     let mut map = HashMap::new();
     map.insert("uniswap_v2", UNISWAP_V2_BYTECODE_JSON);
     map.insert("sushiswap", UNISWAP_V2_BYTECODE_JSON);
+    map.insert("sushiswap_v2", UNISWAP_V2_BYTECODE_JSON);
     map.insert("ring_swap_v2", RING_SWAP_V2_BYTECODE_JSON);
     map.insert("pancakeswap_v2", UNISWAP_V2_BYTECODE_JSON);
     map.insert("uniswap_v3", UNISWAP_V3_BYTECODE_JSON);
     map.insert("pancakeswap_v3", UNISWAP_V3_BYTECODE_JSON);
+    map.insert("sushiswap_v3", UNISWAP_V3_BYTECODE_JSON);
+    map.insert("robinswap_v3", UNISWAP_V3_BYTECODE_JSON);
     map.insert("gigadex_v3", UNISWAP_V3_BYTECODE_JSON);
     map.insert("swaphood_v3", UNISWAP_V3_BYTECODE_JSON);
     map.insert("kleos_v3", UNISWAP_V3_BYTECODE_JSON);
