@@ -1125,7 +1125,7 @@ pub(crate) mod test_support {
     /// block 118127446: base fee 500, floor 1000, cap 20000, the NYSE source with a fee per
     /// segment, a MEVX router and a farming incentive.
     pub fn robinhood_module_attributes() -> HashMap<String, Bytes> {
-        let fields: [(&str, &str); 19] = [
+        let fields: [(&str, &str); 21] = [
             ("dynamic_fee/alpha1", "0000"),
             ("dynamic_fee/alpha2", "0000"),
             ("dynamic_fee/base_fee", "01f4"),
@@ -1146,6 +1146,14 @@ pub(crate) mod test_support {
                 "000000000000000000000000000000000bb804b006400bb809600578044c03e8",
             ),
             ("mevx/router", "011242bf9f5c4832f152be5a5838daae40e0405c"),
+            (
+                "mevx/min_gas_left",
+                "0000000000000000000000000000000000000000000000000000000000000000",
+            ),
+            (
+                "mevx/call_gas_budget",
+                "00000000000000000000000000000000000000000000000000000000004c4b40",
+            ),
             ("farming/incentive", "d877d4a9ffddd1b03fdfe709b9b0770a4d5dd3fe"),
             // The AntiSniper module of Base plugin 0x53ce1d109b8ffe35010baaac91a3d839f4b05fea:
             // a 30 minute period. Read only by the implementation that contains the module.
@@ -1975,6 +1983,28 @@ mod tests {
             quote.gas,
             BigUint::from(47_000u64 + 30_000 + 20_000 + 67_000 + 9_000 + 44_000 + 3_000)
         );
+    }
+
+    #[test]
+    fn mevx_gas_floor_leaves_nothing_to_trade() {
+        let mut pool = robinhood_pool(SESSION);
+        let floor = |value: u64| U256::from(value).to_be_bytes::<32>();
+
+        apply(&mut pool, delta(&[("mevx/min_gas_left", &floor(100_000))], &[]));
+
+        let limits = pool
+            .get_limits(token0().address, token1().address)
+            .expect("limits");
+        assert_eq!(limits, (BigUint::ZERO, BigUint::ZERO));
+        let error = pool
+            .get_amount_out(one_token(), &token0(), &token1())
+            .expect_err("the floor stops the pool");
+        assert!(matches!(error, SimulationError::RecoverableError(_)), "{error:?}");
+
+        // The admin lowers the floor to zero again.
+        apply(&mut pool, delta(&[("mevx/min_gas_left", &floor(0))], &[]));
+        pool.get_amount_out(one_token(), &token0(), &token1())
+            .expect("the swap should quote");
     }
 
     #[test]

@@ -85,7 +85,9 @@ impl PluginHandlerCreator for NamiPluginCreator {
         }
         // The pool calls `afterSwap`, where these two modules run, only with this flag.
         if params.plugin_config & AFTER_SWAP_FLAG != 0 {
-            gas.push(Box::new(Mevx::from_attributes(params.attributes)?));
+            let mevx = Mevx::from_attributes(params.attributes)?;
+            gates.push(Box::new(mevx));
+            gas.push(Box::new(mevx));
             gas.push(Box::new(Farming::from_attributes(params.attributes)?));
         }
         Ok(Box::new(ComposedPlugin::new(Box::new(fee), gates, gas, params.block)))
