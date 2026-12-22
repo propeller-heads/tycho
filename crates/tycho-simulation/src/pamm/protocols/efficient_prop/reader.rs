@@ -60,7 +60,7 @@ use tycho_common::models::Chain;
 
 use crate::{
     pamm::{
-        node::node_provider,
+        node::{arbBlockNumberCall, is_arbitrum_stack, node_provider, ARBSYS_ADDRESS},
         protocols::efficient_prop::{
             desks::ApprovedDesks,
             ladder::FillPath,
@@ -2291,7 +2291,7 @@ impl DoorsReader {
         prefetch: Option<NextRequest>,
     ) -> Result<(FrontClock, Vec<Listing>, u32), FeedError> {
         let mut calls = vec![
-            call(MULTICALL3_ADDRESS, getBlockNumberCall {}.abi_encode()),
+            self.block_number_call(),
             call(MULTICALL3_ADDRESS, getCurrentBlockTimestampCall {}.abi_encode()),
             call(MULTICALL3_ADDRESS, getChainIdCall {}.abi_encode()),
             call(self.factory, FRONTCall {}.abi_encode()),
@@ -4162,6 +4162,18 @@ impl DoorsReader {
         })
     }
 
+    /// The call answering the number the node names the call's block by, one word either way: the
+    /// EVM's `block.number`, or on Arbitrum and Robinhood, whose `block.number` is their parent
+    /// chain's block and stays there under a block override, ArbSys's own height. Nothing else is
+    /// read by number there: their fronts' clock is the block's second (mode 0).
+    fn block_number_call(&self) -> Call3 {
+        if is_arbitrum_stack(self.chain.id()) {
+            call(ARBSYS_ADDRESS, arbBlockNumberCall {}.abi_encode())
+        } else {
+            call(MULTICALL3_ADDRESS, getBlockNumberCall {}.abi_encode())
+        }
+    }
+
     /// The calls that open each `aggregate3` run under a block override, from which the front's
     /// clock under it is computed: the block number and the timestamp, and the front's
     /// millisecond source. On Base that is BaseTime, also where the front's clock reads none. On
@@ -4169,7 +4181,7 @@ impl DoorsReader {
     /// millisecond precompile in mode 3, none in mode 0, and BaseTime is never called there.
     fn override_checks(&self, clock: Option<&FrontClock>) -> Vec<Call3> {
         let mut checks = vec![
-            call(MULTICALL3_ADDRESS, getBlockNumberCall {}.abi_encode()),
+            self.block_number_call(),
             call(MULTICALL3_ADDRESS, getCurrentBlockTimestampCall {}.abi_encode()),
         ];
         let source = clock.and_then(FrontClock::source);
