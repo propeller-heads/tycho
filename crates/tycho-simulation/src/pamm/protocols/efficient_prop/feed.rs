@@ -3953,6 +3953,34 @@ mod tests {
         );
     }
 
+    /// A node still syncing answers the front's implementation slot with zero, at a block before
+    /// the front was deployed: no upgrade writes a zero there, so polls fail and retry until the
+    /// node has caught up.
+    #[rstest]
+    #[case::at_the_latest_block(|node: &mut FakeNode| node.implementation = Address::ZERO)]
+    #[case::at_the_listings_block(
+        |node: &mut FakeNode| node.pinned_implementation = Address::ZERO
+    )]
+    #[tokio::test]
+    async fn a_front_naming_no_implementation_fails_only_the_poll(
+        #[case] change: fn(&mut FakeNode),
+    ) {
+        let mut node = FakeNode::new(vec![FakeListing::weth_usdc(1)]);
+        change(&mut node);
+
+        let error = fetch(node, book_config())
+            .await
+            .unwrap_err();
+
+        assert!(!error.is_fatal(), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("names no implementation"),
+            "{error}"
+        );
+    }
+
     /// A node whose latest block trails the wall clock by more than four seconds is lagging.
     #[rstest]
     #[case::within_the_lag(4, true)]
