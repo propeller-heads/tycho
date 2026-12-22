@@ -2935,6 +2935,7 @@ mod tests {
 
         entrypoint_tracer
             .expect_trace()
+            .times(1)
             .return_once({
                 let token_address = token_address.clone();
                 let slots = vec![finalized_slot.clone(), unfinalized_slot.clone()];
@@ -4219,12 +4220,12 @@ mod tests {
         // Both components linked to the entrypoint get the params, finalized link or not.
         let expected_params = EntryPointWithTracingParams::new(entrypoint, tracing_params);
         for component in [&component_id, &unfinalized_component_id] {
-            let params_set = dci
+            let has_params = dci
                 .cache
                 .component_id_to_entrypoint_params
                 .get(component)
-                .unwrap();
-            assert!(params_set.contains(&expected_params), "{component} misses the params");
+                .is_some_and(|params| params.contains(&expected_params));
+            assert!(has_params, "{component} misses the params");
         }
     }
 }

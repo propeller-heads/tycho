@@ -1284,7 +1284,8 @@ mod tests {
             .insert_pending(&block2, "a", HashSet::from([3, 5]))
             .unwrap();
 
-        // "a" holds 1 and 2 finalized, 2 again and 6 only in block 1, and 3 in both blocks.
+        // "a" holds 1 and 2 finalized, 2 again and 6 in block 1, 5 only in block 2, and 3 in both
+        // blocks.
         assert_eq!(cache.distinct_item_counts(), HashMap::from([(&"a", 5), (&"b", 1)]));
     }
 
