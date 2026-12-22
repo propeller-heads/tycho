@@ -2061,6 +2061,16 @@ impl FakeNode {
         })
     }
 
+    /// The desk whose words of the slot map `slots` are, read from its first on.
+    fn desk_of(&self, slots: &[B256]) -> u32 {
+        self.listings
+            .iter()
+            .map(|listing| listing.desk)
+            .chain(1..=64)
+            .find(|&desk| slots.first() == Some(&slot_map_slot(desk, 0)))
+            .expect("a desk's words are read from its first on")
+    }
+
     /// The words of the front's own store at `slots`, or `None` where it refuses them: its `ids`
     /// word, whose bits 56-87 are the last desk id it has given, or words of its slot map, each the
     /// listing last bound there.
@@ -2083,13 +2093,7 @@ impl FakeNode {
                 (slot_map_slot(desk, word_index), B256::from(U256::from(listing)))
             })
             .collect();
-        let desk = self
-            .listings
-            .iter()
-            .map(|listing| listing.desk)
-            .chain(1..=64)
-            .find(|&desk| slots.first() == Some(&slot_map_slot(desk, 0)))
-            .expect("a desk's words are read from its first on");
+        let desk = self.desk_of(slots);
         self.slots_asked
             .lock()
             .unwrap()

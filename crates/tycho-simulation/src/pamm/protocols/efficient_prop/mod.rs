@@ -28,10 +28,12 @@
 //! # Finding the doors
 //!
 //! A door is created by the listing-door factory at the CREATE2 address of its listing id, and
-//! anyone may open one. Listing ids are handed out in order from 1 and never reused, so each poll
-//! reads the front's `doorView` for every id up to a little past the highest one seen (a zero pool
-//! marks an id never reserved), and computes each door's address itself from the factory and the
-//! door code hash the factory answers (`DOOR_CODEHASH`, read in the same request, or pinned with
+//! anyone may open one. Anyone may reserve listing ids too, so no poll walks them. The front keeps
+//! a slot map, the listing last bound at each word index of each desk, and a poll reads the words
+//! of the approved desks alone (`finder.rs`). Each listing those words name has its `doorView` read
+//! by every poll after, which alone says whether it is live and whose it is. The poll computes
+//! each door's address itself from the factory and the door code hash the factory answers
+//! (`DOOR_CODEHASH`, read in the same request, or pinned with
 //! [`EfficientPropFeedBuilder::with_door_code_hash`], in which case any other factory answer ends
 //! the feed). Code found there is that door code, created by that factory. A listing is served
 //! once its door has code that names the configured front and that listing.
@@ -614,10 +616,14 @@
 //! or of the list read from [`EfficientPropFeedBuilder::with_approved_desks_url`] while that
 //! read is fresh (ten minutes; past it the builder's desks rule less those the list left out, so
 //! a URL that fails brings no desk in). With neither, nothing is served. Without a list URL, the
-//! desks given to the builder are the whole set, and they rule. Listing ids are the
-//! front's own, handed out in order to every pool and desk, and each poll scans `doorView` past
-//! the highest id holding a pool, served or not, so an approved maker's new listing is found at
-//! the next poll, whatever listings were reserved before it. Its door is the factory's CREATE2
+//! desks given to the builder are the whole set, and they rule. An approved desk's listings are
+//! found from the front's slot map, whatever ids others reserve: a feed serves from its third poll
+//! after a start, and from the second poll after a listing is bound or a desk approved later. A
+//! poll reads the words of eight desks at most, in turn, so with more approved a new listing waits
+//! for its desk's turn first: three hundred desks take 38 polls to go round. Every listing known
+//! has its `doorView` read on every poll all the same. The approved desks' ids are searched for
+//! between polls, 16,384 of the front's desk ids at a time, while the desks found are served. An
+//! approved address of no desk is logged once. A listing's door is the factory's CREATE2
 //! child at the listing's id under the code hash the factory answers, and must name this front and
 //! that listing; its desk contract is the front's CREATE2 child at its desk id, which the front's
 //! `deskCellOf` must confirm. Anyone may open a listing's door (`open`), and the door is the same
@@ -779,7 +785,15 @@
 //! at the block every door is read at, and ends the feed when it holds an implementation outside
 //! the configured allow-list: an upgrade the integration was not checked against may change what a
 //! door's quote means. The listing records' settings, controls, session and source words are read
-//! from the front's storage at their layout in those implementations. The factory and the front are
+//! from the front's storage at their layout in those implementations.
+//!
+//! So is the slot map the listings are found from. A listing bound to an approved desk is found
+//! because the front writes it into its desk's word whenever it binds the two, which no view of
+//! the front states: an implementation goes on the allow-list only once it is checked to do so. A
+//! front build that binds another way needs a new release of this source, and until then the
+//! allow-list ends the feed on it. Nothing is served on the map's word alone.
+//!
+//! The factory and the front are
 //! configured by the caller ([`EfficientPropDeployment`]), with the desk contract creation code
 //! hash. [`EfficientPropDeployment::ethereum`], [`EfficientPropDeployment::base`],
 //! [`EfficientPropDeployment::bnb`], [`EfficientPropDeployment::arbitrum`] and
@@ -802,6 +816,7 @@ use tycho_common::Bytes;
 
 mod desks;
 mod feed;
+mod finder;
 mod ladder;
 mod overrides;
 mod reader;

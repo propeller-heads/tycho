@@ -6,7 +6,8 @@
 //! the front proxy's EIP-1967 implementation slot (no contract can read it for Multicall3) and
 //! runs `Multicall3.aggregate3` over the block's number, timestamp and chain id, the factory's
 //! `FRONT` and `DOOR_CODEHASH`, the front's `clock` and BaseTime, the millisecond source its clock
-//! may read, and the front's `doorView` for each listing id scanned. Each listing's door is the
+//! may read, the front's `doorView` for each listing the front's slot map names for an approved
+//! desk, and the words of that map which name them (see `finder.rs`). Each listing's door is the
 //! CREATE2 address, under the factory, of the door code hash the factory itself answered, computed
 //! here: no door code hash is configured. The two that
 //! follow are pinned to that block's number. The second reads the implementation slot again, at
@@ -66,6 +67,7 @@ use crate::{
         node::{arbBlockNumberCall, is_arbitrum_stack, node_provider, ARBSYS_ADDRESS},
         protocols::efficient_prop::{
             desks::ApprovedDesks,
+            finder::ListingFinder,
             ladder::FillPath,
             overrides::{Cadence, NextBlock, NextBlockReader, Wanted, SLOT_SECS},
             slots::{HeadWords, ListingSlots, SLOT_RULE},
@@ -83,7 +85,7 @@ pub(super) const IMPLEMENTATION_SLOT: B256 =
 
 /// The namespace of the front's store (`PropAMMStore`), whose slot 18 is the `pools` map from a
 /// listing id to its record. The implementation allow-list pins the layout.
-const STORE_NAMESPACE: B256 =
+pub(super) const STORE_NAMESPACE: B256 =
     b256!("ca023b73b2185d1ba92ba3c09f7870c56c9bdadd91407b68ebb408947da60b00");
 
 /// The `pools` map's slot in the front's store, past its namespace.
@@ -257,6 +259,8 @@ sol! {
     }
 
     function doorView(uint24 listing) external view returns (DoorView memory);
+    /// The front's own storage words at `slots`.
+    function extSloads(bytes32[] calldata slots) external view returns (bytes32[] memory words);
     function timestampMs() external view returns (uint256);
     function clock() external view returns (Timing memory);
     function doorOf(uint24 listing) external view returns (address);
@@ -386,8 +390,6 @@ pub(super) struct DoorsRead {
     /// How far the front's clock runs ahead of the wall clock, ms: from the poll's start on the
     /// wall clock to the book's life's start on the front's, zero where the front's lags.
     pub lead_ms: u64,
-    /// The highest listing id the front has reserved, among those scanned, served or not.
-    pub highest_listing: u32,
     pub doors: Vec<DoorRead>,
     /// Whether each side's life is the blocks it was sampled at, a builder chain's next block and,
     /// where its listing carries, the one after: every side quoting is then served only until its
@@ -1242,7 +1244,6 @@ struct NextRequest {
 struct HeadRead {
     clock: FrontClock,
     listings: Vec<Listing>,
-    highest_listing: u32,
     pinned: Option<LatestHead>,
 }
 
@@ -1408,6 +1409,8 @@ pub(super) struct DoorsReader {
     /// The desk contracts whose listings are served, on a chain whose makers have one: see
     /// [`ApprovedDesks`].
     pub(super) desks: ApprovedDesks,
+    /// Where the approved desks' listings are, as the polls so far found them.
+    pub(super) finder: ListingFinder,
     /// The doors' creation code hash, where the caller pins it: see
     /// [`EfficientPropFeedBuilder::with_door_code_hash`].
     ///
@@ -1496,6 +1499,7 @@ impl DoorsReader {
             credit,
             serves_unnamed: true,
             desks,
+            finder: ListingFinder::new(front, cell_codehash),
             door_codehash: None,
             implementation_codehashes: BTreeSet::new(),
             code_checked: Arc::default(),
@@ -1530,10 +1534,10 @@ impl DoorsReader {
         self.price_sources.is_empty()
     }
 
-    /// Reads listings `1..=scan_to` and samples every open door whose two tokens `decimals` knows,
-    /// so that its samples hold as `hold` asks. Where the front's clock may read earlier at a
-    /// later block than at the read ([`FrontClock::may_step_back`]), no door is read or served: no
-    /// sample at a few blocks bounds what the door quotes over the book's life there.
+    /// Reads the approved desks' listings and samples every open door whose two tokens `decimals`
+    /// knows, so that its samples hold as `hold` asks. Where the front's clock may read earlier at
+    /// a later block than at the read ([`FrontClock::may_step_back`]), no door is read or served:
+    /// no sample at a few blocks bounds what the door quotes over the book's life there.
     ///
     /// Fails fatally when the front runs an implementation outside the allow-list, or one whose
     /// code hashes to none of the hashes pinned, when the node serves another chain, when the
@@ -1544,17 +1548,16 @@ impl DoorsReader {
     /// life run from the block to the book's end, one more for each second the node lags.
     pub(super) async fn read(
         &self,
-        scan_to: u32,
         decimals: impl Fn(&Address) -> Option<u32>,
         hold: Hold,
     ) -> Result<DoorsRead, FeedError> {
         if let Some(next_block) = &self.next_block {
             return self
-                .read_next_block(next_block, scan_to, decimals, hold)
+                .read_next_block(next_block, decimals, hold)
                 .await;
         }
-        let (clock, listings, highest_listing) = self
-            .read_listings(scan_to, BlockId::latest(), None)
+        let (clock, listings) = self
+            .read_listings(BlockId::latest(), None)
             .await?;
         telemetry::record_answer_age(answer_age(hold.from_ms, clock.timestamp));
         let started = hold.from_ms / 1000;
@@ -1604,7 +1607,6 @@ impl DoorsReader {
                 timestamp: clock.timestamp,
                 until_ms,
                 lead_ms,
-                highest_listing,
                 doors: Vec::new(),
                 block_lives: false,
                 answered_at_block: true,
@@ -1632,7 +1634,6 @@ impl DoorsReader {
             timestamp: clock.timestamp,
             until_ms,
             lead_ms,
-            highest_listing,
             doors,
             block_lives: false,
             answered_at_block: true,
@@ -1697,12 +1698,11 @@ impl DoorsReader {
     async fn read_next_block(
         &self,
         next_block: &NextBlockReader,
-        scan_to: u32,
         decimals: impl Fn(&Address) -> Option<u32>,
         hold: Hold,
     ) -> Result<DoorsRead, FeedError> {
-        let (HeadRead { clock: head, listings, highest_listing, pinned }, maps) =
-            tokio::try_join!(self.read_head(scan_to), next_block.read())?;
+        let (HeadRead { clock: head, listings, pinned }, maps) =
+            tokio::try_join!(self.read_head(), next_block.read())?;
         telemetry::record_answer_age(answer_age(hold.from_ms, head.timestamp));
         let started = hold.from_ms / 1000;
         if started >
@@ -1717,7 +1717,6 @@ impl DoorsReader {
             timestamp: head.timestamp.max(started),
             until_ms: head.ms.saturating_add(1),
             lead_ms: 0,
-            highest_listing,
             doors: Vec::new(),
             block_lives: true,
             answered_at_block: false,
@@ -1992,7 +1991,7 @@ impl DoorsReader {
     /// hash, the listings are read at the latest block, as they are on any poll whose read by hash
     /// fails, and the header is not read again for [`HASH_FORM_RETRY_HEADS`] heads; nor is it
     /// while the doors' hash form is set aside ([`HashForm`]).
-    async fn read_head(&self, scan_to: u32) -> Result<HeadRead, FeedError> {
+    async fn read_head(&self) -> Result<HeadRead, FeedError> {
         let last = self.last_head.load(Ordering::Relaxed);
         let head_first = last >=
             self.head_first_from
@@ -2011,18 +2010,13 @@ impl DoorsReader {
                         .refused
                         .store(false, Ordering::Relaxed);
                     match self
-                        .read_listings(scan_to, BlockId::hash_canonical(latest.hash), prefetch)
+                        .read_listings(BlockId::hash_canonical(latest.hash), prefetch)
                         .await
                     {
-                        Ok((clock, listings, highest_listing)) if clock.number == latest.number => {
+                        Ok((clock, listings)) if clock.number == latest.number => {
                             self.last_head
                                 .store(clock.number, Ordering::Relaxed);
-                            return Ok(HeadRead {
-                                clock,
-                                listings,
-                                highest_listing,
-                                pinned: Some(latest),
-                            });
+                            return Ok(HeadRead { clock, listings, pinned: Some(latest) });
                         }
                         Ok((clock, ..)) => debug!(
                             front = %self.front,
@@ -2055,8 +2049,8 @@ impl DoorsReader {
                 ),
             }
         }
-        let (clock, listings, highest_listing) = self
-            .read_listings(scan_to, BlockId::latest(), None)
+        let (clock, listings) = self
+            .read_listings(BlockId::latest(), None)
             .await?;
         self.last_head
             .store(clock.number, Ordering::Relaxed);
@@ -2075,7 +2069,7 @@ impl DoorsReader {
                 Ordering::Relaxed,
             );
         }
-        Ok(HeadRead { clock, listings, highest_listing, pinned: None })
+        Ok(HeadRead { clock, listings, pinned: None })
     }
 
     /// The node's latest header: `None` where the node answers it with no block or with one
@@ -2387,17 +2381,17 @@ impl DoorsReader {
         })
     }
 
-    /// The first request: the block, the front's implementation and clock, and every reserved
-    /// listing up to `scan_to` with its door's address, at `block`; on BNB Chain also the node's
-    /// gas price, under which no listing's tip cap is served. With them, where given, the
+    /// The first request: the block, the front's implementation and clock, and every listing known
+    /// of an approved desk with its door's address, at `block`; on BNB Chain also the node's
+    /// gas price, under which no listing's tip cap is served. With them the words that say which
+    /// listings the next read asks for (see [`ListingFinder`]) and, where given, the
     /// calls and words of a next-block read's second request at that block (see
     /// [`NextRequest`]), whose answers are kept and not looked at here.
     async fn read_listings(
         &self,
-        scan_to: u32,
         block: BlockId,
         prefetch: Option<NextRequest>,
-    ) -> Result<(FrontClock, Vec<Listing>, u32), FeedError> {
+    ) -> Result<(FrontClock, Vec<Listing>), FeedError> {
         let mut calls = vec![
             self.block_number_call(),
             call(MULTICALL3_ADDRESS, getCurrentBlockTimestampCall {}.abi_encode()),
@@ -2422,9 +2416,13 @@ impl DoorsReader {
             calls.push(call(MS_PRECOMPILE, timestampMsCall {}.abi_encode()));
         }
         let head_calls = calls.len();
-        for id in 1..=scan_to {
+        let asks = self.finder.asks();
+        for &id in &asks.listings {
             let listing = U24::from(id);
             calls.push(call(self.front, doorViewCall { listing }.abi_encode()));
+        }
+        for slots in asks.slots() {
+            calls.push(call(self.front, extSloadsCall { slots }.abi_encode()));
         }
         // One JSON-RPC batch with a read of the front's implementation slot, checked before any
         // answer is looked at: after an upgrade those answers may well fail in a way that hides
@@ -2454,7 +2452,8 @@ impl DoorsReader {
         // under which a listing's cap refuses every swap sent at it.
         let tip_floor =
             gas_price.map_or(self.min_tip_cap_wei, |price| price.max(self.min_tip_cap_wei));
-        let (head, listings) = answers.split_at(head_calls.min(answers.len()));
+        let (head, asked) = answers.split_at(head_calls.min(answers.len()));
+        let (views, words) = asked.split_at(asks.listings.len().min(asked.len()));
         let [block_number, timestamp, chain_id, factory_front, door_codehash, clock, rest @ ..] =
             head
         else {
@@ -2579,15 +2578,11 @@ impl DoorsReader {
                 telemetry::record_listing_not_covered(reason);
             }
         };
-        // The highest id the front has reserved, served or not: the next poll scans past it, so a
-        // listing this read leaves out never hides the ones reserved after it.
-        let mut highest = 0;
-        for (id, answer) in (1..=scan_to).zip(listings) {
+        for (&id, answer) in asks.listings.iter().zip(views) {
             let view = door_view(answer)?;
             if view.pool == Address::ZERO {
                 continue;
             }
-            highest = id;
             // Anyone can reserve a listing and post quotes to it, so a listing is served only
             // where its maker's desk contract is approved, on every chain: the builder takes no
             // feed without the desk contracts' code hash.
@@ -2677,13 +2672,15 @@ impl DoorsReader {
                 step_ppm: u64::from(view.stepPpm),
             });
         }
+        self.finder
+            .take(&asks, words, block_number, approved_desks);
         let clock = FrontClock::new(&timing, block_number, timestamp, None);
         let source_ms = match clock.source() {
             None => None,
             Some(source) if source == MS_PRECOMPILE => precompile.and_then(ms_reading),
             Some(_) => base_time.first().and_then(ms_reading),
         };
-        Ok((FrontClock::new(&timing, block_number, timestamp, source_ms), found, highest))
+        Ok((FrontClock::new(&timing, block_number, timestamp, source_ms), found))
     }
 
     /// The second request: the front's implementation and each listing's settings, controls,
@@ -4652,7 +4649,7 @@ pub(super) fn record_word_slot(id: u32, word: u8) -> U256 {
 }
 
 /// `bits` bits of `value` from bit `shift`.
-fn field(value: U256, shift: usize, bits: usize) -> u64 {
+pub(super) fn field(value: U256, shift: usize, bits: usize) -> u64 {
     ((value >> shift) & ((U256::from(1u8) << bits) - U256::from(1u8))).saturating_to()
 }
 

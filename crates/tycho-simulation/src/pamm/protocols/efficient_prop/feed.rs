@@ -6,7 +6,7 @@ use std::{
     future::Future,
     net::IpAddr,
     sync::{
-        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -50,10 +50,6 @@ use crate::{
 /// How many seconds a read's block timestamp may trail the wall clock. Past it the node is
 /// lagging, and the words its quotes priced may already have been replaced.
 const MAX_READ_LAG_SECS: u64 = 4;
-
-/// How many listing ids past the highest one seen each poll reads, so a new listing is found the
-/// poll after it is reserved.
-const LISTING_LOOKAHEAD: u32 = 16;
 
 /// The highest listing id the front can hand out: ids are `uint24`, and the last is never issued.
 const MAX_LISTING: u32 = (1 << 24) - 2;
@@ -834,7 +830,6 @@ impl EfficientPropFeedBuilder {
                 served_ms: millis(served),
                 clock: Arc::new(unix_now_ms),
                 last_block: Arc::new(AtomicU64::new(0)),
-                highest_listing: Arc::new(AtomicU32::new(0)),
                 clock_behind: Arc::new(AtomicBool::new(false)),
                 #[cfg(test)]
                 clock_behind_warnings: Arc::default(),
@@ -908,8 +903,6 @@ pub(super) struct EfficientPropBookSource {
     pub(super) served_ms: u64,
     /// The newest block a poll has read, so that a node answering from an older one is caught.
     pub(super) last_block: Arc<AtomicU64>,
-    /// The highest listing id a poll has found reserved, which the next poll scans past.
-    pub(super) highest_listing: Arc<AtomicU32>,
     /// Whether the last poll found the wall clock behind the chain's (see
     /// [`Self::clock_behind`]): its warning is logged when a poll first finds it so.
     pub(super) clock_behind: Arc<AtomicBool>,
@@ -946,16 +939,10 @@ impl EfficientPropBookSource {
     /// One poll, and how it ended where it publishes: see [`HttpSource::fetch`] of this source.
     async fn poll(&self) -> Result<(BookSnapshot<ReceivedAt>, PollOutcome), FeedError> {
         let started_ms = (self.clock)();
-        let scan_to = self
-            .highest_listing
-            .load(Ordering::Relaxed)
-            .saturating_add(LISTING_LOOKAHEAD)
-            .min(MAX_LISTING);
         let tokens = &self.assembler.book_config.tokens;
         let read = self
             .reader
             .read(
-                scan_to,
                 |token| {
                     tokens
                         .get(&Bytes::from(token.to_vec()))
@@ -999,8 +986,6 @@ impl EfficientPropBookSource {
             read.doors.clear();
             read.outcome = PollOutcome::ClockBehind;
         }
-        self.highest_listing
-            .fetch_max(read.highest_listing, Ordering::Relaxed);
         if !read.block_lives && now_ms.saturating_add(self.served_ms) > read.until_ms {
             return Err(FeedError::Connection(format!(
                 "Efficient PropAMM read ended at {now_ms} ms, too late for books sampled to hold \
@@ -1397,7 +1382,10 @@ fn component_id(protocol_system: &str, base: &Bytes, quote: &Bytes, door: &Bytes
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, sync::Mutex};
+    use std::{
+        collections::HashMap,
+        sync::{atomic::AtomicU32, Mutex},
+    };
 
     use num_bigint::BigUint;
     use rstest::rstest;
@@ -1442,7 +1430,14 @@ mod tests {
             .unwrap()
             .source;
         source.clock = Arc::new(move || now_ms);
+        known(&source);
         source
+    }
+
+    /// Leaves `source` as earlier polls would have: its front's first eight desk ids placed, and
+    /// its first sixteen listing ids known, which its next poll asks the front for.
+    fn known(source: &EfficientPropBookSource) {
+        source.reader.finder.known(8, 16);
     }
 
     /// A builder of the fake front on Base approving the desk contracts of its first 64 desk
@@ -1489,14 +1484,14 @@ mod tests {
         FakeListing { desk: 10_000 + listing, ..FakeListing::weth_usdc(listing) }
     }
 
-    /// What the last of the next `polls` polls of `source` publishes, by component id, each poll
-    /// after the feed's interval.
+    /// What the last of the next `polls` polls of `source` publishes, by component id, the search
+    /// for the approved desks' ids that runs between two polls ended before the next.
     async fn after_polls(source: &EfficientPropBookSource, polls: usize) -> BTreeSet<String> {
         let mut published = BTreeSet::new();
         for _ in 0..polls {
             let snapshot = source.fetch().await.unwrap();
             published = snapshot.books.keys().cloned().collect();
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            source.reader.finder.searched().await;
         }
         published
     }
@@ -2729,6 +2724,7 @@ mod tests {
         let builder = if named { builder.credit_listing(listing.id, named_gas()) } else { builder };
         let mut source = builder.build_path().unwrap().source;
         source.clock = Arc::new(move || now);
+        known(&source);
 
         let books = source.fetch().await.unwrap().books;
 
@@ -2810,6 +2806,7 @@ mod tests {
             .unwrap()
             .source;
         source.clock = Arc::new(move || now);
+        known(&source);
 
         let books = source.fetch().await.unwrap().books;
 
@@ -2839,6 +2836,7 @@ mod tests {
                     .unwrap()
                     .source;
             source.clock = Arc::new(move || now);
+            known(&source);
 
             assert_eq!(
                 source
@@ -2875,6 +2873,7 @@ mod tests {
             .unwrap()
             .source;
         source.clock = Arc::new(move || now);
+        known(&source);
 
         let books = source.fetch().await.unwrap().books;
 
@@ -3190,6 +3189,7 @@ mod tests {
             .unwrap()
             .source;
         source.clock = Arc::new(|| NODE_TIMESTAMP * 1000);
+        known(&source);
 
         assert_eq!(
             source
@@ -3235,6 +3235,7 @@ mod tests {
             .unwrap()
             .source;
         source.clock = Arc::new(move || now);
+        known(&source);
         Arc::try_unwrap(source.fetch().await.unwrap().books).unwrap()
     }
 
@@ -3670,6 +3671,7 @@ mod tests {
             .unwrap()
             .source;
         source.clock = Arc::new(move || now);
+        known(&source);
 
         let books = source.fetch().await.unwrap().books;
 
@@ -3789,9 +3791,9 @@ mod tests {
         assert!(matches!(polled, Err(FeedError::Connection(_))));
     }
 
-    /// The first read asks the front its view of every id, 48 to an `eth_call`, and one that runs
-    /// out of the node's gas says nothing of any listing. The poll fails for the node: it neither
-    /// publishes the books of the other calls' listings alone nor ends the feed.
+    /// The first read asks the front its view of every listing known, 48 calls to an `eth_call`,
+    /// and one that runs out of the node's gas says nothing of any listing. The poll fails for the
+    /// node: it neither publishes the books of the other calls' listings alone nor ends the feed.
     #[tokio::test]
     async fn a_node_out_of_gas_on_the_fronts_views_fails_the_poll() {
         let mut dear = FakeListing::weth_usdc(64);
@@ -3800,9 +3802,7 @@ mod tests {
         let now = node.timestamp * 1000;
         let server = node.spawn().await;
         let source = source(&server.url(), book_config(), now);
-        source
-            .highest_listing
-            .store(64, Ordering::Relaxed);
+        source.reader.finder.known(8, 64);
 
         let error = source.fetch().await.unwrap_err();
 
@@ -4205,34 +4205,6 @@ mod tests {
         assert_eq!(books.len(), 2);
     }
 
-    /// A poll scans sixteen ids past the highest listing found, so a door on listing 20 is
-    /// found once the first poll has seen listing 16.
-    #[tokio::test]
-    async fn listings_past_the_lookahead_are_found_on_later_polls() {
-        let mut listings: Vec<_> = (1..=20)
-            .map(|id| {
-                let mut listing = FakeListing::weth_usdc(id);
-                listing.opened = false;
-                listing
-            })
-            .collect();
-        listings[19].opened = true;
-        let node = FakeNode::new(listings);
-        let now = node.timestamp * 1000;
-        let server = node.spawn().await;
-        let source = source(&server.url(), book_config(), now);
-
-        assert!(source
-            .fetch()
-            .await
-            .unwrap()
-            .books
-            .is_empty());
-        let books = source.fetch().await.unwrap().books;
-
-        assert_eq!(books.keys().collect::<Vec<_>>(), [&id(20).to_string()]);
-    }
-
     /// Anyone can reserve listing ids on the front. An approved desk's listing behind two hundred
     /// ids of strangers' is served by a source's third poll whatever was reserved before it, and
     /// by the third again of a source started after it.
@@ -4288,9 +4260,6 @@ mod tests {
         let counts = asked(&node);
         let node = node.spawn().await;
         let source = unpolled(&node.url(), cells([1]), [reserved]);
-        source
-            .highest_listing
-            .store(reserved, Ordering::Relaxed);
         after_polls(&source, 3).await;
         let (before, requests) = (counts(), node.request_count());
 
@@ -4948,6 +4917,7 @@ mod tests {
                 .unwrap()
                 .source;
             source.clock = Arc::new(move || now_ms);
+            known(&source);
             source
         }
 
@@ -5100,6 +5070,7 @@ mod tests {
                     .state_urls([state.url()]);
             let mut source = path(builder).build().unwrap().source;
             source.clock = Arc::new(|| NOW_MS);
+            known(&source);
 
             let books = source.fetch().await.unwrap().books;
 
@@ -5252,6 +5223,7 @@ mod tests {
             }
             let mut source = builder.build().unwrap().source;
             source.clock = Arc::new(|| NOW_MS);
+            known(&source);
             let books = source.fetch().await.unwrap().books;
             let mut doors: Vec<Bytes> = books
                 .values()
@@ -5319,32 +5291,36 @@ mod tests {
             state_for(&books, &listing);
         }
 
-        /// A listing a poll leaves out still counts as reserved: sixteen listings in a credit mode
-        /// nobody named, then one open listing, which the second poll finds and serves. Counting
-        /// served listings alone, the scan would stop sixteen past none for ever.
+        /// A listing a poll leaves out hides no other of its desk's: sixteen credit listings with
+        /// no update in the map, then one open listing with its own, all of one desk, which the
+        /// second poll finds and serves.
         #[tokio::test]
         async fn listings_left_out_do_not_hide_the_ones_reserved_after_them() {
-            let mut listings: Vec<_> = (1..=LISTING_LOOKAHEAD)
-                .map(FakeListing::ethereum_credit)
+            let mut listings: Vec<_> = (0..16)
+                .map(|word_index| FakeListing {
+                    desk: 1,
+                    word_index,
+                    ..FakeListing::ethereum_credit(u32::from(word_index) + 1)
+                })
                 .collect();
-            let open = FakeListing::ethereum(LISTING_LOOKAHEAD + 1);
+            let open = FakeListing { desk: 1, word_index: 16, ..FakeListing::ethereum(17) };
             listings.push(open.clone());
             let node = FakeNode::ethereum(listings)
                 .spawn()
                 .await;
-            let state = spawn_state_server(next_map(&[(open.id, false)])).await;
+            let next = ETHEREUM_BLOCK + 1;
+            let state = spawn_state_server(state_map_of(
+                next,
+                ETHEREUM_SLOT,
+                &[("desk-1".to_string(), 1, 16, quote_word(next, 0, false, false))],
+            ))
+            .await;
             let source = ethereum_source(&node.url(), vec![state.url()], NOW_MS);
 
             let first = source.fetch().await.unwrap().books;
             let second = source.fetch().await.unwrap().books;
 
             assert!(first.is_empty());
-            assert_eq!(
-                source
-                    .highest_listing
-                    .load(Ordering::Relaxed),
-                LISTING_LOOKAHEAD + 1
-            );
             assert_eq!(second.len(), 1);
             state_for(&second, &open);
         }
@@ -6271,6 +6247,7 @@ mod tests {
                     .state_urls([state.url()]);
             let mut source = path(builder).build().unwrap().source;
             source.clock = Arc::new(|| NOW_MS);
+            known(&source);
 
             let books = source.fetch().await.unwrap().books;
 
@@ -6379,6 +6356,7 @@ mod tests {
                 .unwrap()
                 .source;
             source.clock = Arc::new(|| NOW_MS);
+            known(&source);
             let snapshot = source.fetch().await.unwrap();
             Arc::try_unwrap(snapshot.books).unwrap()
         }
@@ -7815,7 +7793,7 @@ mod tests {
         /// answer and every listing's words are as the last sampled poll found them, so it
         /// publishes that poll's books, the credit listing's among them. Before, every poll asked
         /// every door again. The poll that did ask them named their block by the head's hash, so
-        /// the node answered each from that block. Once the listings scanned are the same too, a
+        /// the node answered each from that block. Once the listings asked are the same too, a
         /// poll at the head asks the node its latest header alone: everything else it would ask
         /// was answered at that hash.
         #[tokio::test]
@@ -8531,10 +8509,10 @@ mod tests {
         /// changed, and one finds no state map for the next block (the node has moved on a
         /// block). Each of the first two holds three doors, finds no update for the fourth
         /// listing, no door open for the fifth, which the state answer covers, and no token of
-        /// the feed's for the seventh; all three leave out the sixth, of a desk not approved,
-        /// in their first request. The third poll's block is ahead of the wall clock, and its
-        /// age is recorded as zero. Every outcome and reason is registered at zero from the
-        /// build.
+        /// the feed's for the seventh; all three leave out the sixth, bound to a desk not approved
+        /// since an approved one held it, in their first request. The third poll's block is ahead
+        /// of the wall clock, and its age is recorded as zero. Every outcome and reason is
+        /// registered at zero from the build.
         #[test]
         fn the_feed_counts_its_polls_its_listings_and_its_answers_age() {
             use metrics_util::{
@@ -8578,7 +8556,9 @@ mod tests {
                     );
                     let mut map = map;
                     map["desk-5"] = entry["desk-5"].take();
-                    let polled = Polled::new(FakeNode::ethereum(listings), map).await;
+                    let node =
+                        FakeNode { left_slots: vec![(6, 0, 6)], ..FakeNode::ethereum(listings) };
+                    let polled = Polled::new(node, map).await;
                     assert_eq!(published(&polled.source).await.len(), 3);
                     assert_eq!(published(&polled.source).await.len(), 3);
                     assert_eq!(polled.reuses(), 1);
@@ -8710,6 +8690,7 @@ mod tests {
                     .unwrap()
                     .source;
                 source.clock = Arc::new(move || now_ms);
+                known(&source);
                 let snapshot = source.fetch().await?;
                 Ok(Arc::try_unwrap(snapshot.books).unwrap())
             }
@@ -8877,6 +8858,7 @@ mod tests {
                     .unwrap()
                     .source;
                 source.clock = Arc::new(|| NOW_MS);
+                known(&source);
                 let mut served = Vec::new();
 
                 // Each poll finds a head of its own: what a node answered at one hash is kept for
@@ -8932,6 +8914,7 @@ mod tests {
                     .unwrap()
                     .source;
                 source.clock = Arc::new(move || now_ms);
+                known(&source);
 
                 for _ in 0..2 {
                     let books = source.fetch().await.unwrap().books;
@@ -8974,6 +8957,7 @@ mod tests {
                     .unwrap()
                     .source;
                 source.clock = Arc::new(|| NOW_MS);
+                known(&source);
 
                 let books = source.fetch().await.unwrap().books;
 
@@ -9088,6 +9072,7 @@ mod tests {
                         .unwrap()
                         .source;
                 source.clock = Arc::new(|| NOW_MS);
+                known(&source);
 
                 let books = Arc::try_unwrap(source.fetch().await.unwrap().books).unwrap();
 
@@ -9392,6 +9377,7 @@ mod tests {
                     .unwrap()
                     .source;
             source.clock = Arc::new(move || now);
+            known(&source);
 
             let snapshot = source.fetch().await.unwrap();
             let books = Arc::try_unwrap(snapshot.books).unwrap();
@@ -9445,6 +9431,7 @@ mod tests {
                     .unwrap()
                     .source;
             source.clock = Arc::new(move || now);
+            known(&source);
 
             let snapshot = source.fetch().await.unwrap();
 
@@ -9485,6 +9472,7 @@ mod tests {
                     .unwrap()
                     .source;
             source.clock = Arc::new(move || now);
+            known(&source);
 
             let error = source.fetch().await.unwrap_err();
             assert!(matches!(error, FeedError::Fatal(_)), "{error}");
@@ -9550,6 +9538,7 @@ mod tests {
                     .unwrap()
                     .source;
             source.clock = Arc::new(move || now);
+            known(&source);
 
             for _ in 0..2 {
                 match source.fetch().await {
@@ -9642,7 +9631,6 @@ mod tests {
                 head_ms: None,
                 answered_at_block: true,
                 outcome: PollOutcome::Sampled,
-                highest_listing: 1,
                 priced: None,
                 doors: vec![DoorRead {
                     listing: 1,

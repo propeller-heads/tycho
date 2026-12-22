@@ -19,10 +19,11 @@ pub(super) const POLLS: &str = "efficient_prop_polls_total";
 /// read is not yet a book: one that fills nothing publishes none.
 pub(super) const LISTINGS_COVERED: &str = "efficient_prop_listings_covered_total";
 /// Counter, label `reason`, one of [`NotCovered`]. Incremented once per poll and listing the
-/// front has reserved that the poll's read leaves out, on a chain
-/// whose builders land makers' updates. The reasons follow the read's order: what the first
-/// request rules out (`desk_not_approved`, `no_gas`, `credit_mode`, `tip_cap_under_floor`), a
-/// token the feed was not given (`unknown_token`), then the next block's state (`no_entry` is a
+/// front's slot map names for an approved desk that the poll's read leaves out, on a chain whose
+/// builders land makers' updates. A listing no approved desk has held is not looked for, so not
+/// counted. The reasons follow the read's order: what the first request rules out
+/// (`desk_not_approved`, `no_gas`, `credit_mode`, `tip_cap_under_floor`), a token the feed was
+/// not given (`unknown_token`), then the next block's state (`no_entry` is a
 /// maker that sent no update for the block; the others up to `other_answer` say an update came
 /// and could not be used), then `not_opened`. Each is counted where the read finds it, so a poll
 /// that fails later has counted those it found, and a poll that finds no state map for the next
@@ -95,12 +96,13 @@ pub(super) enum NotKept {
     AnsweredInPart,
 }
 
-/// Why a poll does not serve a listing the front has reserved, on a chain whose builders land
-/// makers' updates.
+/// Why a poll does not serve a listing the front's slot map names for an approved desk, on a chain
+/// whose builders land makers' updates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, IntoStaticStr, EnumIter)]
 #[strum(serialize_all = "snake_case")]
 pub(super) enum NotCovered {
-    /// Its maker's desk contract is not approved.
+    /// Its maker's desk contract is not approved: it was bound to another desk since the approved
+    /// one whose word names it, or that desk was dropped from the approved ones.
     DeskNotApproved,
     /// The caller named no gas for it, and it has a credit mode, trades a stock token, or is sent
     /// direct on a chain where no class figure is measured.
