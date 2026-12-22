@@ -6,27 +6,29 @@ module_name: "map_protocol_changes"
 skip_balance_check: false
 initialized_accounts:
 tests:
-  - name: test_first_volatile_pool
-    start_block: 3204771
-    stop_block: 3204773
+  # Both pools receive liquidity in the transaction that creates them, so they trade by the stop
+  # block. The first pools of the factory stayed empty for more than 20,000 blocks.
+  - name: test_volatile_pool
+    start_block: 12011176
+    stop_block: 12011178
     expected_components:
-      - id: "0x723aef6543aece026a15662be4d3fb3424d502a9"
-        tokens:
-          - "0x236aa50979d5f3de3bd1eeb40e81137f22ab794b"
-          - "0xd9aaec86b65d86f6a7b5b1b0c42ffa531710b6ca"
-        static_attributes:
-          is_stable: "0x00"
-        creation_tx: "0xbad5d593d1f2828cae52bd9126815ec0c1e720292f1d7c0523bbdee4322fff96"
-        skip_simulation: false
-  - name: test_first_stable_pool
-    start_block: 3204806
-    stop_block: 3204808
-    expected_components:
-      - id: "0x0b25c51637c43decd6cc1c1e3da4518d54ddb528"
+      - id: "0x9638b2bc02b1867f28ee3c0733c10ab053f0302b"
         tokens:
           - "0x4621b7a9c75199271f773ebd9a499dbd165c3191"
-          - "0xd9aaec86b65d86f6a7b5b1b0c42ffa531710b6ca"
+          - "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+        static_attributes:
+          is_stable: "0x00"
+        creation_tx: "0xed3542577081e7f24834eb89ef6144d8aafb904ea5dcdb8ea096fc5146cfefe6"
+        skip_simulation: false
+  - name: test_stable_pool
+    start_block: 12109408
+    stop_block: 12109410
+    expected_components:
+      - id: "0x1f019b4420936a800ff6f54c00d9da05445de433"
+        tokens:
+          - "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+          - "0xc142171b138db17a1b7cb999c44526094a4dae05"
         static_attributes:
           is_stable: "0x01"
-        creation_tx: "0xf2221ededa146d962c36ba00c74f38ed3e4e0d2d15789883557e47c1da1563ac"
+        creation_tx: "0xb2927dae73c00b94d93fe3423609155458592d4090dfb24c3602616699d8e258"
         skip_simulation: false
