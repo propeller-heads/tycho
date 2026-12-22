@@ -21,6 +21,7 @@ use tycho_simulation::{
             ring_swap_v2::state::RingSwapV2State,
             rocketpool::state::RocketpoolState,
             sky::state::SkyState,
+            unipool_v3::state::UniPoolV3State,
             uniswap_v2::state::UniswapV2State,
             uniswap_v3::state::UniswapV3State,
             uniswap_v4::state::UniswapV4State,
@@ -189,6 +190,12 @@ pub fn register_protocol(
             protocol_system,
             tvl_filter,
             Some(curve_filter),
+            decoder_context,
+        ),
+        "unipool_v3" => stream_builder.exchange_with_decoder_context::<UniPoolV3State>(
+            protocol_system,
+            tvl_filter,
+            None,
             decoder_context,
         ),
         // Default to EVMPoolState for all other protocols

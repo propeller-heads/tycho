@@ -317,8 +317,11 @@ An execution matches its simulation when the executed amount out is within the t
 of basis points of the executed amount, a number of base units of the token out, or either. Legacy
 mode allows 0.5% for every package. Strict mode, in `range` and in `full`, requires an exact match:
 a simulation that ports the venue's math, or runs its bytecode, should not differ by
-a wei, and 0.5% hides rounding and fee bugs. Where exact is out of reach, the package declares a
-tolerance, with a reason that says why and what a run measured:
+a wei, and 0.5% hides rounding and fee bugs. A protocol whose quotes move with the block they
+execute in (`executes_in_next_block` in `tycho-test`: `NEXT_BLOCK_PROTOCOLS`, and
+`NEXT_BLOCK_CHAIN_PROTOCOLS` for one chain) is priced for the next block, so a strict run executes
+its swaps in that block's context. Where exact is out of reach, the package declares a tolerance,
+with a reason that says why and what a run measured:
 
 ```yaml
 harness: strict

@@ -1,0 +1,31 @@
+harness: strict
+substreams_yaml_path: ./arbitrum-unipool-v3.yaml
+protocol_system: "unipool_v3"
+protocol_type_names:
+  - "unipool_v3_pair"
+module_name: "map_protocol_changes"
+initialized_accounts:
+# A pair holds its own tokens.
+balance_lens: ComponentIdBalances
+limits:
+  kind: under_cap
+  reason: "a pair's acceptance is not monotone in the input near its largest one, so get_limits stops at an accepted input whose successor is accepted too when one lies within 256 inputs under the edge its bisection finds, and at that edge otherwise: EV/WETH selling EV at Arbitrum block 529476092 accepts 29820195981163480216147, refuses the next three inputs and accepts the two after them (eth_call of swapWithHint; UniPoolPairExcessiveSpread); gives up less than 0.01% of the largest accepted input on every state measured"
+tests:
+  # USD₮0/WETH and EV/WETH: each created paused with its genesis liquidity, unpaused, then given a
+  # token minimum.
+  - name: test_usdt0_weth_and_ev_weth
+    start_block: 529160823
+    stop_block: 529164430
+    expected_components:
+      - id: "0xd3c4fb4c2e5d7b833d1cdd13414bc9ee8b0e2341"
+        tokens:
+          - "0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9" # USD₮0
+          - "0x82af49447d8a07e3bd95bd0d56f35241523fbab1" # WETH
+        static_attributes:
+        creation_tx: "0x41d51f2ffebcf8a84e4a93aa1fb54fa7ccb05095d38b5ffeffec3a058435d6d0"
+      - id: "0x701733b745c5313512331cb5dc42da3db657e625"
+        tokens:
+          - "0xe7e7e741c23a4767831a56a8c99f522c5ac1e7e7" # EV
+          - "0x82af49447d8a07e3bd95bd0d56f35241523fbab1" # WETH
+        static_attributes:
+        creation_tx: "0x2489a38bb7d2ac777ddcfa44be9f8ba14d547cbc803635f7b2b7d5012c108f24"
