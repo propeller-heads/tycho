@@ -313,9 +313,10 @@ impl Ladder {
 /// The part of a run's largest size a solver is not told of, one in this many: 100 parts per
 /// million. The door refuses an input a unit past what the side has left, and tycho-execution
 /// writes a split leg's share to the nearest 1/16,777,215 of the whole route, so a leg can arrive
-/// up to 0.03 parts per million of the route over the size it was planned at. The margin holds
-/// that for a leg of 0.03% of its route or more. It does not hold a later hop, which is sent
-/// whatever the hop before it paid.
+/// up to 0.03 parts per million of the route over the size it was planned at. The last leg takes
+/// what the others leave, so it can be over by that much for each of them. The margin holds this
+/// for a leg of at least 0.03% of the route for each other leg of the split, 0.12% in a split of
+/// five. It does not hold a later hop, which is sent whatever the hop before it paid.
 const LIMIT_MARGIN: u64 = 10_000;
 
 /// The most a solver is told a run of samples takes: one part in [`LIMIT_MARGIN`] under its

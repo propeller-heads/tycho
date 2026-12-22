@@ -389,7 +389,7 @@ Each book reports the listing's cap at the read in the `tip_cap_wei` static attr
 
 A listing door never takes part of an input. If you send more than the listing has left, the door reverts and your whole route reverts with it. Unlike a signed RFQ quote, no extra input stays in the Tycho Router.
 
-`get_limits`, `query_pool_swap` and the partial result of an amount past the limit all stop 100 parts per million under the most the side fills. This keeps a split leg sized to the limit inside it after the encoder rounds the leg's share, as long as the leg is at least 0.03% of the route.
+`get_limits`, `query_pool_swap` and the partial result of an amount past the limit all stop 100 parts per million under the most the side fills. This keeps a split leg sized to the limit inside it after the encoder rounds the shares, as long as the leg is at least 0.03% of the route for each other leg of the split: 0.12% in a split of five. The last leg takes what the others leave, so it collects the rounding of each.
 
 A listing door used as a later hop receives whatever the previous hop pays. If that hop pays more than you planned, the amount can exceed what the listing has left. Size such a hop below the limit by at least the positive slippage you expect.
 {% endhint %}

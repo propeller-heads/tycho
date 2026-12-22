@@ -628,10 +628,11 @@
 //!
 //! The door fills an input whole or refuses it, so what the state hands a solver, a side's limit
 //! or the most it fills of a larger amount, is 100 parts per million under the largest size the
-//! door quoted: a split leg sized to it is still filled once its share is rounded, where the leg is
-//! 0.03% of its route or more. No margin covers a later hop. It is sent whatever the hop before it
-//! paid, and where that takes it past the largest size the door refuses it and the whole route
-//! reverts. A side quoted at one size alone is left out.
+//! door quoted: a split leg sized to it is still filled once the shares are rounded, where the leg
+//! is at least 0.03% of the route for each other leg of the split. The last leg takes what the
+//! others leave, so it collects the rounding of each. No margin covers a later hop. It is sent
+//! whatever the hop before it paid, and where that takes it past the largest size the door refuses
+//! it and the whole route reverts. A side quoted at one size alone is left out.
 //!
 //! Two cases the samples do not cover, both bounded by the route's minimum output:
 //! - the map's time is its slot's start. Where that slot is missed after the poll and the update
