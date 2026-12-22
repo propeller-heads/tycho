@@ -1,3 +1,10 @@
+## [0.572.1](https://github.com/propeller-heads/tycho/compare/0.572.0...0.572.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* **tycho-simulation:** ignore the indexer's tracing-error pause on Fluid pools ([42ab7aa](https://github.com/propeller-heads/tycho/commit/42ab7aa47756db41cb7d72a3a69766ad4e708ed4))
+
 ## [0.572.0](https://github.com/propeller-heads/tycho/compare/0.571.5...0.572.0) (2026-12-21)
 
 
