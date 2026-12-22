@@ -70,8 +70,8 @@ Pitfalls that burned earlier integrations:
    from, and whether this chain's RPC serves `debug_storageRangeAt` (DCI,
    `.claude/knowledge/indexing.md` § DCI).
 10. **Balances**: where each component's tokens sit (`balance-counts-only-payable-inventory`,
-    `vm-balance-is-real-balanceof`), and which balance lens reads them: `ComponentIdBalances`,
-    `BalanceOwnerBalances`, or one of the venue's own (what it calls). Tokens the protocol does not
+    `vm-balance-is-real-balanceof`), and which balance lens reads them: a stock one
+    (`protocols/testing/README.md` § Balances) or one of the venue's own (what it calls). Tokens the protocol does not
     account per component.
 11. **How quotes are checked**: the venue's own quote function (an independent oracle through
     `eth_call`), checked against a real swap; golden vectors: real swaps in both directions, near
