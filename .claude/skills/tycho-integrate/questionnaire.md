@@ -82,11 +82,12 @@ Pitfalls that burned earlier integrations:
     yet. Record the maximum with its transaction, and the median. The simulation's gas figure is
     that maximum plus 5%, rounded up to the next 100; a probe on a fork is a reproducible check
     of the measurement, not its source.
-12. **Test range**: a block range on one chain that meets the streamed test's coverage floor: at
-    least 20 blocks in which an expected component changes, every expected component changing in
-    at least 2 blocks, at least 100 execution checks in total and 10 per component, every tradable
-    direction quoted after a delta. Count the venue's events on chain to pick it. With too little
-    activity, write a fork setup script that creates the state on an anvil fork, and say so.
+12. **Test range**: a block range on one chain that meets this skill's own coverage target, which
+    the harness does not check: at least 20 blocks in which an expected component changes, every
+    expected component changing in at least 2 blocks, at least 100 execution checks in total and 10
+    per component, every tradable direction quoted. Report the counts the range reaches. Count the
+    venue's events on chain to pick it. With too little activity, write a fork setup script that
+    creates the state on an anvil fork, and say so.
 13. **Nearest integrated sibling** on main and the differences from it.
 14. **Other implementations**: open-source aggregator code (`kyberswap-dex-lib`,
     `paraswap-dex-lib`, others) for this venue, with each repo's license. A lead, not evidence.
