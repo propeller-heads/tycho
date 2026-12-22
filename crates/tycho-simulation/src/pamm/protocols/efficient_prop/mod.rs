@@ -434,7 +434,8 @@
 //! state map from every URL given to [`EfficientPropFeedBuilder::state_urls`] (required on
 //! Ethereum, refused on Base), each a host answering `titan_getPammStateOverrides` for the chain
 //! (a builder's data host, or the protocol api's `/v1/<chain id>/state` where it serves the
-//! chain): one JSON-RPC POST of that method a URL. A map names a block, its beacon slot and,
+//! chain), over https or over http to a loopback host, following no redirect: one JSON-RPC POST
+//! of that method a URL. A map names a block, its beacon slot and,
 //! for each account the block's updates write, the storage they write. The poll waits up to 300 ms
 //! for the other URLs once a map carrying an update has answered, and fails where every URL fails,
 //! without logging a URL. Each URL is given half the request timeout, so one that hangs does not

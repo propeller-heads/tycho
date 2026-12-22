@@ -593,8 +593,10 @@ impl NextBlockReader {
         timeout: Duration,
         cadence: Cadence,
     ) -> Result<Self, FeedError> {
+        // A redirect is not followed: a URL answers for itself, or the read of it fails.
         let client = Client::builder()
             .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| FeedError::InvalidInput(format!("Efficient PropAMM state client: {e}")))?;
         Ok(Self { client, urls, cadence })

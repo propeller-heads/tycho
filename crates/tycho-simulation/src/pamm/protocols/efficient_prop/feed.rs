@@ -4,6 +4,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     future::Future,
+    net::IpAddr,
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         Arc,
@@ -318,6 +319,9 @@ impl EfficientPropFeedBuilder {
     /// another chain, over 64 KiB or 1,024 desks, names the zero address, or is stamped zero,
     /// before the one held or ahead of the clock.
     ///
+    /// The URL must be https, or http to a loopback host, and a redirect it answers is not
+    /// followed: it is a failed read.
+    ///
     /// Without a list URL, the desks given to [`Self::with_approved_desks`] are the whole set, and
     /// they rule.
     pub fn with_approved_desks_url(mut self, url: impl Into<String>) -> Self {
@@ -429,6 +433,9 @@ impl EfficientPropFeedBuilder {
     /// contract it reads. Name the fastest URL first: where two answers for the block carry
     /// different updates, the first URL's is quoted even if the other's is newer. A URL may carry a
     /// key, in its query or its userinfo; it is never logged, nor is any part of it.
+    ///
+    /// Each URL must be https, or http to a loopback host (a local proxy), and a redirect it
+    /// answers is not followed: it is a failed read.
     pub fn state_urls(mut self, state_urls: impl IntoIterator<Item = String>) -> Self {
         self.state_urls = state_urls.into_iter().collect();
         self
@@ -540,11 +547,13 @@ impl EfficientPropFeedBuilder {
     /// preset given another chain than its own, for Ethereum or BNB Chain without a state URL or
     /// Base, Arbitrum or Robinhood with one, for a quote layout other than
     /// [`QUOTE_LAYOUT_BUILDER`] on Ethereum and BNB Chain or any on Base, Arbitrum or Robinhood,
-    /// for an RPC URL or a state URL that is not one, for a front, factory or implementation that
-    /// is not an address, for a desk contract code hash missing or not 32 bytes, for an
-    /// implementation code hash not 32 bytes, for an empty allow-list, for a feed config that
-    /// never withdraws a snapshot, for a number of sizes outside 1 to 64, for the fallback router
-    /// off Ethereum, and for a credit listing of an id the front cannot hand out, or named twice.
+    /// for an RPC URL, a state URL or a desk list URL that is not one, for a state URL or a desk
+    /// list URL that is neither https nor http to a loopback host, for a front, factory or
+    /// implementation that is not an address, for a desk contract code hash missing or not 32
+    /// bytes, for an implementation code hash not 32 bytes, for an empty allow-list, for a feed
+    /// config that never withdraws a snapshot, for a number of sizes outside 1 to 64, for the
+    /// fallback router off Ethereum,
+    /// and for a credit listing of an id the front cannot hand out, or named twice.
     /// The node's chain is checked on every poll, which fails fatally when the node serves another
     /// one.
     pub fn build(self) -> Result<EfficientPropFeed, FeedError> {
@@ -604,14 +613,7 @@ impl EfficientPropFeedBuilder {
                     .state_urls
                     .iter()
                     .enumerate()
-                    .map(|(i, url)| {
-                        Url::parse(url).map_err(|e| {
-                            FeedError::InvalidInput(format!(
-                                "Efficient PropAMM state URL {} is not one: {e}",
-                                i + 1
-                            ))
-                        })
-                    })
+                    .map(|(i, url)| checked_url(url, &format!("state URL {}", i + 1)))
                     .collect::<Result<Vec<_>, _>>()?;
                 // Half the poll's own timeout, so a URL that hangs leaves the poll time
                 // to read the doors from the others' maps.
@@ -649,13 +651,8 @@ impl EfficientPropFeedBuilder {
                 .collect::<Result<_, _>>()?,
             self.approved_desks_url
                 .as_deref()
-                .map(Url::parse)
-                .transpose()
-                .map_err(|e| {
-                    FeedError::InvalidInput(format!(
-                        "Efficient PropAMM approved desks URL is not one: {e}"
-                    ))
-                })?,
+                .map(|url| checked_url(url, "approved desks URL"))
+                .transpose()?,
             chain.id(),
             self.approved_desks_max_age,
             self.feed_config.request_timeout / 2,
@@ -843,6 +840,32 @@ impl EfficientPropFeedBuilder {
                 clock_behind_warnings: Arc::default(),
             },
         })
+    }
+}
+
+/// `url` parsed, where a feed may read it: over https, or over http from a loopback host. A state
+/// URL may carry a key and its answer decides prices, and the desk list decides whose listings are
+/// served, so neither is read in the clear off the host. `what` names the URL in the error, which
+/// never carries the URL itself.
+fn checked_url(url: &str, what: &str) -> Result<Url, FeedError> {
+    let url = Url::parse(url)
+        .map_err(|e| FeedError::InvalidInput(format!("Efficient PropAMM {what} is not one: {e}")))?;
+    let loopback = url.host_str().is_some_and(|host| {
+        // An IPv6 host is written in brackets.
+        let address = host
+            .trim_start_matches('[')
+            .trim_end_matches(']');
+        host == "localhost" ||
+            address
+                .parse::<IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    });
+    match url.scheme() {
+        "https" => Ok(url),
+        "http" if loopback => Ok(url),
+        _ => Err(FeedError::InvalidInput(format!(
+            "Efficient PropAMM {what} must be https, or http to a loopback host"
+        ))),
     }
 }
 

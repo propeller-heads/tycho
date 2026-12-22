@@ -5,7 +5,8 @@
 //! [`EfficientPropFeedBuilder::with_approved_desks`], or the list read from
 //! [`EfficientPropFeedBuilder::with_approved_desks_url`] while that list is fresh.
 //!
-//! The URL answers a GET with `{"chainId": 1, "updatedAt": <Unix seconds>, "desks": ["0x…"]}`,
+//! The URL is https, or http to a loopback host, and a redirect it answers is not followed. It
+//! answers a GET with `{"chainId": 1, "updatedAt": <Unix seconds>, "desks": ["0x…"]}`,
 //! `updatedAt` being when the list last changed; fields beside those three are ignored, and an
 //! address reads in either case. The list is read every [`READ_EVERY`] at most. The last answer
 //! taken rules, in place of the builder's own set, until its read is [`DEFAULT_MAX_AGE`] old (or
@@ -114,8 +115,10 @@ impl ApprovedDesks {
     ) -> Result<Self, FeedError> {
         let remote = url
             .map(|url| {
+                // A redirect is not followed: the URL answers for itself, or the read fails.
                 let client = Client::builder()
                     .timeout(timeout)
+                    .redirect(reqwest::redirect::Policy::none())
                     .build()
                     .map_err(|e| {
                         FeedError::InvalidInput(format!("Efficient PropAMM desk list client: {e}"))
