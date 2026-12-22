@@ -116,6 +116,7 @@ pub struct EfficientPropFeedBuilder {
     credit_listings: Vec<(u32, CreditGas)>,
     class_gas: Vec<(u32, PairPlace, DirectionGas)>,
     safety_hooks: Vec<(Bytes, NonZeroU64)>,
+    versions_read_as_5: Vec<u32>,
     approved_desks: Vec<Bytes>,
     approved_desks_url: Option<String>,
     approved_desks_max_age: Duration,
@@ -224,6 +225,7 @@ impl EfficientPropFeedBuilder {
             credit_listings: Vec::new(),
             class_gas: Vec::new(),
             safety_hooks: Vec::new(),
+            versions_read_as_5: Vec::new(),
             approved_desks: Vec::new(),
             approved_desks_url: None,
             approved_desks_max_age: DEFAULT_MAX_AGE,
@@ -362,8 +364,13 @@ impl EfficientPropFeedBuilder {
         self
     }
 
-    /// Pool code versions whose pools are read as version 5's are.
-    pub fn pool_versions_read_as_5(self, _versions: impl IntoIterator<Item = u32>) -> Self {
+    /// The pool code versions beside 5 whose pools are read as version 5's are, replacing any given
+    /// before: none by default, so a pool of any version but 1, 2, 3 and 5 is left out. For a later
+    /// build of the pool that keeps version 5's three views and its swap interface: every poll asks
+    /// its pools those views and serves them by the same rule, its class's gas its own version's
+    /// ([`Self::class_gas`]). The feed does not build with 0 to 3, 5, or a version named twice.
+    pub fn pool_versions_read_as_5(mut self, versions: impl IntoIterator<Item = u32>) -> Self {
+        self.versions_read_as_5 = versions.into_iter().collect();
         self
     }
 
@@ -714,7 +721,15 @@ impl EfficientPropFeedBuilder {
                 )));
             }
         }
-        let versions = BTreeSet::from(POOL_VERSIONS);
+        let mut versions = BTreeSet::from(POOL_VERSIONS);
+        for version in self.versions_read_as_5 {
+            if version == 0 || !versions.insert(version) {
+                return Err(FeedError::InvalidInput(format!(
+                    "Efficient PropAMM pool code version {version} cannot be read as 5: it is 0, \
+                     one the feed reads already, or named twice"
+                )));
+            }
+        }
         let class_gas = class_gas_rows(CLASS_GAS_TABLE, self.class_gas, gas_chain, &versions)?;
         let mut safety_hooks = BTreeMap::new();
         for (hook, gas) in &self.safety_hooks {
@@ -917,6 +932,7 @@ impl EfficientPropFeedBuilder {
         );
         reader.serves_unnamed = through_fallback || !class_gas.is_empty();
         reader.safety_hooks = safety_hooks;
+        reader.pool_versions = versions;
         reader.door_codehash = door_codehash;
         reader.implementation_codehashes = implementation_codehashes;
         Ok(EfficientPropFeed {

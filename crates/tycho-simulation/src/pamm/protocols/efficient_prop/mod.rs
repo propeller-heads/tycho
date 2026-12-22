@@ -140,10 +140,12 @@
 //! poll that asks a door its quotes asks its pool `poolCodeVersion()`, `complianceConfig()` and
 //! `safetyHooks()` beside them, at the same block:
 //! - a pool of version 1, 2 or 3 is served as it is, whatever it answers to the two hook views;
-//! - a pool of version 5 is served only where both views answer whole, every safety hook it has is
-//!   approved, and it has no compliance hook that screens a swap: one of the full type whose mask
-//!   names a swap's caller or its recipient. A compliance hook that screens other actions alone,
-//!   and one that is a list of depositors, is asked by no swap, and its pool is served;
+//! - a pool of version 5, or of one the caller names to be read as 5
+//!   ([`EfficientPropFeedBuilder::pool_versions_read_as_5`]), is served only where both views
+//!   answer whole, every safety hook it has is approved, and it has no compliance hook that screens
+//!   a swap: one of the full type whose mask names a swap's caller or its recipient. A compliance
+//!   hook that screens other actions alone, and one that is a list of depositors, is asked by no
+//!   swap, and its pool is served;
 //! - a pool of any other version is not served, and neither is one whose version or hook view
 //!   fails, or answers anything but that view's own words, at that poll.
 //!

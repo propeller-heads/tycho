@@ -1414,6 +1414,12 @@ pub(super) struct DoorsReader {
     /// [`EfficientPropFeedBuilder::approved_safety_hooks`]:
     /// crate::pamm::protocols::efficient_prop::EfficientPropFeedBuilder::approved_safety_hooks
     pub(super) safety_hooks: BTreeMap<Address, u64>,
+    /// The pool code versions whose listings are served: [`POOL_VERSIONS`], and those the caller
+    /// has read as 5 (see [`EfficientPropFeedBuilder::pool_versions_read_as_5`]).
+    ///
+    /// [`EfficientPropFeedBuilder::pool_versions_read_as_5`]:
+    /// crate::pamm::protocols::efficient_prop::EfficientPropFeedBuilder::pool_versions_read_as_5
+    pub(super) pool_versions: BTreeSet<u32>,
     /// The desk contracts whose listings are served, on a chain whose makers have one: see
     /// [`ApprovedDesks`].
     pub(super) desks: ApprovedDesks,
@@ -1507,6 +1513,7 @@ impl DoorsReader {
             credit,
             serves_unnamed: true,
             safety_hooks: BTreeMap::new(),
+            pool_versions: BTreeSet::from(POOL_VERSIONS),
             desks,
             finder: ListingFinder::new(front, cell_codehash),
             door_codehash: None,
@@ -3445,7 +3452,7 @@ impl DoorsReader {
             };
             let pool_lacks = (held.next().unwrap_or(false), held.next().unwrap_or(false));
             let Some((pool_code_version, hooks_gas)) =
-                pool_to_quote(door, pools.next(), &self.safety_hooks)
+                pool_to_quote(door, pools.next(), &self.safety_hooks, &self.pool_versions)
             else {
                 continue;
             };
@@ -3702,7 +3709,7 @@ impl DoorsReader {
                 break;
             };
             let Some((pool_code_version, hooks_gas)) =
-                pool_to_quote(door, views, &self.safety_hooks)
+                pool_to_quote(door, views, &self.safety_hooks, &self.pool_versions)
             else {
                 continue;
             };
@@ -4718,11 +4725,9 @@ fn quoted(answer: &Call3Result) -> Option<U256> {
 /// How many views a listing's pool is asked beside its door's samples: see [`pool_views`].
 const POOL_VIEWS: usize = 3;
 
-/// The pool code versions read: 1 to 3, which have no hooks, and [`HOOKED_POOL_VERSION`].
-pub(super) const POOL_VERSIONS: [u32; 4] = [1, 2, 3, HOOKED_POOL_VERSION];
-
-/// The pool code version whose hooks are read (`complianceConfig()`, `safetyHooks()`).
-const HOOKED_POOL_VERSION: u32 = 5;
+/// The pool code versions read with none named: 1 to 3, which have no hooks, and 5, whose hooks
+/// are read (`complianceConfig()`, `safetyHooks()`), as those of a version named to be read as 5.
+pub(super) const POOL_VERSIONS: [u32; 4] = [1, 2, 3, 5];
 
 /// How many actions a pool's compliance mask may name, a bit each: a word with a higher bit set
 /// is no mask.
@@ -4761,16 +4766,17 @@ fn exact_words<const N: usize>(answer: &Call3Result) -> Option<[U256; N]> {
 
 /// The code version of a pool a listing is quoted on and the most gas its safety hooks add to a
 /// fill, from the answers to the pool's views ([`pool_views`]) at the block the listing's door is
-/// sampled at; else why it is not quoted. `safety_hooks` are the approved ones, each with its gas.
+/// sampled at; else why it is not quoted. `safety_hooks` are the approved ones, each with its gas,
+/// and `versions` the code versions read, all but 1, 2 and 3 as 5 is.
 ///
 /// A fill asks its pool's hooks what the door's quote does not: a safety hook may refuse or cap
 /// a fill the quote priced, and a compliance hook of the full type refuses a swap by its caller
 /// or its recipient where its mask says. The pool's owner may set either at any time, so they
 /// are read with every sample of the door, at its block. A listing is quoted:
 /// - on a pool of code version 1, 2 or 3, whatever it answers to the two hook views;
-/// - on a pool of code version 5 whose `complianceConfig()` and `safetyHooks()` both answered whole
-///   and clean, naming no safety hook that is not approved and no compliance hook that screens a
-///   swap.
+/// - on a pool of any other of `versions` whose `complianceConfig()` and `safetyHooks()` both
+///   answered whole and clean, naming no safety hook that is not approved and no compliance hook
+///   that screens a swap.
 ///
 /// Anything else is no pool to quote on, for this read: any other version, a call that failed,
 /// an answer shorter or longer than the view's own, a hook that is no address, a mask or a hook
@@ -4778,6 +4784,7 @@ fn exact_words<const N: usize>(answer: &Call3Result) -> Option<[U256; N]> {
 fn quotable_pool(
     views: &[Call3Result],
     safety_hooks: &BTreeMap<Address, u64>,
+    versions: &BTreeSet<u32>,
 ) -> Result<(u32, u64), &'static str> {
     let [version, compliance, safety] = views else {
         return Err("its pool's views were not answered");
@@ -4788,7 +4795,7 @@ fn quotable_pool(
     if matches!(version, 1..=3) {
         return Ok((version, 0));
     }
-    if version != HOOKED_POOL_VERSION {
+    if !versions.contains(&version) {
         return Err("its pool's code version is not one this feed reads");
     }
     let [hook, mask, hook_type] =
@@ -4826,8 +4833,9 @@ fn pool_to_quote(
     door: &OpenDoor,
     views: Option<&[Call3Result]>,
     safety_hooks: &BTreeMap<Address, u64>,
+    versions: &BTreeSet<u32>,
 ) -> Option<(u32, u64)> {
-    match quotable_pool(views.unwrap_or_default(), safety_hooks) {
+    match quotable_pool(views.unwrap_or_default(), safety_hooks, versions) {
         Ok(pool) => Some(pool),
         Err(reason) => {
             debug!(listing = door.listing, pool = %door.pool, reason, "skipping listing");

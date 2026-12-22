@@ -405,6 +405,8 @@ Base (200 ms blocks, `clockMode == 2` via BaseTime), Arbitrum (variable sub-seco
 The crate ships an empty `CLASS_GAS_TABLE` until standalone whole-transaction executor measurements land on the deployed front. On the direct path, the feed serves only listings whose gas you supply and skips every other listing. `credit_listing` names one listing's gas. `class_gas` names the gas of every listing of a class, a pool code version and the pair's place in its pool, except credit-mode and stock listings, which need their own. A figure in `CLASS_GAS_TABLE` takes precedence over yours for the same class.
 
 A pool can have safety hooks, which every fill runs. The feed skips a pool with one unless you approve every hook it names with `approved_safety_hooks`, which takes each hook's address and the most gas it adds to a fill. The feed adds those figures to the gas of the pool's class, and never to gas you name through `credit_listing`. It always skips a pool whose compliance hook screens swaps.
+
+The feed serves pools of code versions 1, 2, 3 and 5 and skips the rest. For a later pool build that keeps version 5's views and swap interface, name its version with `pool_versions_read_as_5`.
 {% endhint %}
 
 {% hint style="warning" %}
