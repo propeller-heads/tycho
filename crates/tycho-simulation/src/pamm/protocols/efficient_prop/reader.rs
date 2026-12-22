@@ -54,7 +54,7 @@ use alloy::{
     sol_types::{SolCall, SolValue},
     transports::TransportError,
 };
-use futures::future::{join_all, try_join_all};
+use futures::future::{join_all, try_join_all, BoxFuture};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
@@ -3921,7 +3921,23 @@ impl DoorsReader {
     /// `aggregate3` by its calldata, a word by its account and slot ([`HeadAnswers`]). Only what
     /// it has not answered is sent, and a batch whose every request was answered so sends
     /// nothing. The implementation is checked all the same.
-    async fn batch(
+    ///
+    /// Boxed, so that whether a poll is `Send` is judged apart from whether a batch is: nested, the
+    /// two run past the depth the compiler follows.
+    fn batch<'a>(
+        &'a self,
+        block: BlockId,
+        groups: Vec<Group>,
+        slots: &'a [(Address, U256)],
+        also: Also,
+        clock: Option<&'a FrontClock>,
+        state: Option<&'a serde_json::Value>,
+    ) -> BoxFuture<'a, Result<BatchAnswers, FeedError>> {
+        Box::pin(self.run_batch(block, groups, slots, also, clock, state))
+    }
+
+    /// [`Self::batch`], unboxed.
+    async fn run_batch(
         &self,
         block: BlockId,
         groups: Vec<Group>,
