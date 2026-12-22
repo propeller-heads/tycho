@@ -53,7 +53,7 @@ Pitfalls that burned earlier integrations:
    the constants. A zero window means exact-match gating.
 7. **What a quote and a swap depend on**, from the chain, not only the code. Trace a real quote and
    a real swap's settlement in every direction (`debug_traceCall` / `debug_traceTransaction` with
-   `prestateTracer`, or `cast run --trace`), and list every account and storage slot they read as
+   `prestateTracer`), and list every account and storage slot they read as
    a `read_set` table: chain, address, slot or getter, what it holds, and either what tracks it (an
    attribute, a balance, VM storage) or why nothing needs to (immutable, constant). Then, for every
    configuration an admin or a mutation surface can reach (§8: a custodian moved, paused, a fee or
