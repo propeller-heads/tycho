@@ -7,7 +7,7 @@ use alloy::{
     primitives::{Address, U256},
     sol_types::SolValue,
 };
-use tracing::{debug, warn};
+use tracing::warn;
 use tycho_common::{models::Chain, Bytes};
 
 use crate::encoding::{
@@ -98,10 +98,12 @@ impl SwapEncoder for LiquidfiSwapEncoder {
                     {
                         data.extend_from_slice(voucher);
                     }
-                    Some(_) => debug!(
+                    // The feed publishes vouchers with 30 s or more left and its books last 2 s,
+                    // so this component was kept past its snapshot, priced with the discount.
+                    Some(_) => warn!(
                         component = %component.id,
                         %deadline,
-                        "LiquidFi voucher expires too soon; sending the swap without it"
+                        "LiquidFi voucher expires too soon; it fills without the discount its quote included"
                     ),
                     None => warn!(
                         component = %component.id,

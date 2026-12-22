@@ -5,9 +5,16 @@ import {Vm} from "forge-std/Vm.sol";
 import {console} from "forge-std/console.sol";
 import {MockERC20} from "forge-std/mocks/MockERC20.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {LowLevelCall} from "@openzeppelin/contracts/utils/LowLevelCall.sol";
 import {TychoRouterTestSetup} from "../TychoRouterTestSetup.sol";
 import {TestUtils} from "../TestUtils.sol";
-import {ALICE_PK, Constants} from "../Constants.sol";
+import {
+    ALICE_PK,
+    BASE_USDC,
+    BASE_WETH,
+    BSC_WBNB,
+    Constants
+} from "../Constants.sol";
 import {
     LiquidfiExecutor,
     ILiquidfiEntry
@@ -59,10 +66,7 @@ contract MockLiquidfiEntry is ILiquidfiEntry {
         bytes calldata data_
     ) external returns (uint256, uint256) {
         if (reverts && (data_.length > 0 || !revertsOnlyWithData)) {
-            bytes memory reason = revertData;
-            assembly {
-                revert(add(reason, 32), mload(reason))
-            }
+            LowLevelCall.bubbleRevert(revertData);
         }
         fromToken = fromToken_;
         toToken = toToken_;
@@ -760,7 +764,7 @@ contract LiquidfiBscTest is LiquidfiForkTest, UniswapV3Deployment {
     /// `voucher_swap_gas` documents it on BSC; change both together.
     uint256 internal constant BSC_REFUSED_VOUCHER_GAS = 232_000;
     address internal constant USDT = 0x55d398326f99059fF775485246999027B3197955;
-    address internal constant WBNB = 0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c;
+    address internal constant WBNB = BSC_WBNB;
     address internal constant USDC = 0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d;
     /// @dev Uniswap V3's USDT/WBNB pool at 0.05%, the other leg of the split.
     address internal constant USDT_WBNB_USV3 =
@@ -993,8 +997,8 @@ contract LiquidfiBaseTest is LiquidfiForkTest {
     /// @dev A swap whose voucher the venue refuses, as the simulation's
     /// `voucher_swap_gas` documents it on Base; change both together.
     uint256 internal constant BASE_REFUSED_VOUCHER_GAS = 229_000;
-    address internal constant WETH = 0x4200000000000000000000000000000000000006;
-    address internal constant USDC = 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913;
+    address internal constant WETH = BASE_WETH;
+    address internal constant USDC = BASE_USDC;
 
     function getChain() public pure override returns (string memory) {
         return "base";
@@ -1098,8 +1102,8 @@ contract LiquidfiBaseTest is LiquidfiForkTest {
 /// `LIQUIDFI_LIVE_PRICING_DATA` (the voucher's `pricingData`, selling WETH for
 /// USDC) and `LIQUIDFI_LIVE_FORK_BLOCK` are set; the voucher lasts about 100 s.
 contract LiquidfiBaseLiveVoucherTest is LiquidfiForkTest {
-    address internal constant WETH = 0x4200000000000000000000000000000000000006;
-    address internal constant USDC = 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913;
+    address internal constant WETH = BASE_WETH;
+    address internal constant USDC = BASE_USDC;
 
     function getChain() public pure override returns (string memory) {
         return "base";
