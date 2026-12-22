@@ -8,8 +8,6 @@ import {
     PancakeswapInfinityDeployment
 } from "../deployments/PancakeswapInfinity.sol";
 
-address constant BSC_USDT = 0x55d398326f99059fF775485246999027B3197955;
-
 // USDT/KGEN on BSC, a CLAlphaHook v1 pool (hook 0x72e0…). Its start time was 2025-10-07 11:00
 // UTC; at 11:55 the owner moved it to 14:00, pausing the live pool until then.
 address constant BSC_KGEN = 0xF3d5b4c34Ed623478cc5141861776E6cf7AE3A1E;

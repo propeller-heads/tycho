@@ -161,6 +161,8 @@ pub(super) struct FakeVenue {
     pub overrides: Overrides,
     /// Calls with this selector revert, whatever they address.
     pub reverting: Option<[u8; 4]>,
+    /// How many results short of its calls the node answers each batch.
+    pub missing_results: usize,
 }
 
 /// How a fake node treats a block number override on `eth_call`.
@@ -231,6 +233,7 @@ impl FakeVenue {
             reconfigures_every_read: false,
             overrides: Overrides::Applied,
             reverting: None,
+            missing_results: 0,
         }
     }
 
@@ -436,7 +439,7 @@ impl FakeVenue {
                         Overrides::Applied => number_override.unwrap_or(venue.block),
                         Overrides::Ignored | Overrides::Rejected => venue.block,
                     };
-                    let results: Vec<Result3> = batch
+                    let mut results: Vec<Result3> = batch
                         .calls
                         .iter()
                         .map(|call| match venue.answer(call.target, &call.callData, at) {
@@ -444,6 +447,11 @@ impl FakeVenue {
                             None => Result3 { success: false, returnData: Default::default() },
                         })
                         .collect();
+                    results.truncate(
+                        results
+                            .len()
+                            .saturating_sub(venue.missing_results),
+                    );
                     if venue.reconfigures_every_read && number_override.is_none() {
                         served_venue
                             .lock()

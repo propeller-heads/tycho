@@ -12,6 +12,8 @@ import {
     ALICE_PK,
     BASE_USDC,
     BASE_WETH,
+    BSC_USDC,
+    BSC_USDT,
     BSC_WBNB,
     Constants
 } from "../Constants.sol";
@@ -267,8 +269,8 @@ contract LiquidfiExecutorTest is TestUtils, Constants {
         (,, address tokenIn, address tokenOut,) = executor.getTransferData(
             loadCallDataFromFile("test_encode_liquidfi")
         );
-        assertEq(tokenIn, 0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c);
-        assertEq(tokenOut, 0x55d398326f99059fF775485246999027B3197955);
+        assertEq(tokenIn, BSC_WBNB);
+        assertEq(tokenOut, BSC_USDT);
     }
 }
 
@@ -763,9 +765,9 @@ contract LiquidfiBscTest is LiquidfiForkTest, UniswapV3Deployment {
     /// @dev A swap whose voucher the venue refuses, as the simulation's
     /// `voucher_swap_gas` documents it on BSC; change both together.
     uint256 internal constant BSC_REFUSED_VOUCHER_GAS = 232_000;
-    address internal constant USDT = 0x55d398326f99059fF775485246999027B3197955;
+    address internal constant USDT = BSC_USDT;
     address internal constant WBNB = BSC_WBNB;
-    address internal constant USDC = 0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d;
+    address internal constant USDC = BSC_USDC;
     /// @dev Uniswap V3's USDT/WBNB pool at 0.05%, the other leg of the split.
     address internal constant USDT_WBNB_USV3 =
         0x6fe9E9de56356F7eDBfcBB29FAB7cd69471a4869;

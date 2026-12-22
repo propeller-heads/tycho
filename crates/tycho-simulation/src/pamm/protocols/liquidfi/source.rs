@@ -1081,6 +1081,26 @@ mod tests {
         assert!(error.to_string().contains(reason), "{error}");
     }
 
+    /// A batch answered with fewer results than calls fails the poll rather than pairing the
+    /// results with the wrong calls.
+    #[tokio::test]
+    async fn a_batch_answered_short_fails_the_poll() {
+        let mut venue = FakeVenue::bsc();
+        venue.missing_results = 1;
+        let (source, _node) = serving(venue).await;
+
+        let error = source.fetch().await.unwrap_err();
+
+        assert!(matches!(error, FeedError::Parsing(_)), "{error}");
+        assert!(
+            error.to_string().contains(&format!(
+                "answered {} results for {HEADER_CALLS} calls",
+                HEADER_CALLS - 1
+            )),
+            "{error}"
+        );
+    }
+
     /// An undecodable sample rejects its pair rather than cutting its ladder short.
     #[test]
     fn a_sample_that_does_not_decode_rejects_its_ladder() {
