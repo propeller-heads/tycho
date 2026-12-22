@@ -1574,14 +1574,15 @@ impl TestRunner {
             .into_diagnostic()
             .wrap_err("Failed to get trace points")?;
 
-        // Create a map of component IDs to components for easy lookup
+        // Keyed by the ids as indexed: the snapshot is requested by these keys, and the server
+        // matches them exactly. Some packages index a checksummed address.
         let mut components_by_id: HashMap<String, ProtocolComponent> = protocol_components
             .clone()
             .into_iter()
-            .map(|c| (c.id.to_lowercase(), c))
+            .map(|c| (c.id.clone(), c))
             .collect();
         if !expected_component_ids.is_empty() {
-            components_by_id.retain(|id, _| expected_component_ids.contains(id))
+            components_by_id.retain(|id, _| expected_component_ids.contains(&id.to_lowercase()))
         };
 
         let contract_ids: Vec<Bytes> = protocol_components

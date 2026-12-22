@@ -113,6 +113,7 @@ abstract contract RuntimeBytecodeFixtures is CommonBase, StdCheats {
         );
         _executor("RingSwapV2", "ethereum", "ring_swap_v2");
         _executor("RingSwapV2Bsc", "bsc", "ring_swap_v2");
+        _executor("Rocketpool", "ethereum", "rocketpool");
         _executor("Sky", "ethereum", "sky");
         _executor("Slipstreams", "base", "aerodrome_slipstreams");
         _executor("UniswapV2", "ethereum", "uniswap_v2");
