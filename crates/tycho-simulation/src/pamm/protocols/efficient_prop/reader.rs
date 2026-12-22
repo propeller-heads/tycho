@@ -932,11 +932,23 @@ impl SentWord {
 struct Group {
     calls: Vec<Call3>,
     at: Option<At>,
-    /// Whether a contract whose calls alone pass the node's gas has them read as failed (see
-    /// [`DoorsReader::chunk_answers`]). Only on a batch at a block named by number or hash, whose
-    /// calls asked again are of the same block, and only where what a contract answers serves
-    /// the listings on it alone: else the batch fails.
-    apart: bool,
+    apart: Apart,
+}
+
+/// Whether a contract whose calls alone pass the gas the node grants an `eth_call` has them read
+/// as failed (see [`DoorsReader::chunk_answers`]). Only on a batch at a block named by number or
+/// hash, whose calls asked again are of the same block, and only where what a contract answers
+/// serves the listings on it alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Apart {
+    /// It does not: the batch fails.
+    No,
+    /// It does, in a batch that asks every listing served. Where the node answers none of the
+    /// batch's calls it grants too little for any, and the batch fails.
+    OfAll,
+    /// It does, in a batch that asks some of the listings served. All of its calls may be read as
+    /// failed, which says nothing of the listings it does not ask.
+    OfSome,
 }
 
 /// What a batch reads of its block beside its calls and storage words.
@@ -2192,7 +2204,7 @@ impl DoorsReader {
                 if spaced { Also::ImplementationAndHeads } else { Also::ImplementationAndHead };
             self.batch(
                 BlockId::number(number),
-                vec![Group { calls: calls.clone(), at: None, apart: false }],
+                vec![Group { calls: calls.clone(), at: None, apart: Apart::No }],
                 &slots,
                 also,
                 None,
@@ -2209,7 +2221,7 @@ impl DoorsReader {
                 match self
                     .batch(
                         BlockId::hash_canonical(latest.hash),
-                        vec![Group { calls: calls.clone(), at: None, apart: false }],
+                        vec![Group { calls: calls.clone(), at: None, apart: Apart::No }],
                         &slots,
                         also,
                         None,
@@ -2412,10 +2424,10 @@ impl DoorsReader {
         } else {
             Also::Implementation
         };
-        let mut groups = vec![Group { calls, at: None, apart: false }];
+        let mut groups = vec![Group { calls, at: None, apart: Apart::No }];
         let prefetch = prefetch.unwrap_or_default();
         if !prefetch.calls.is_empty() {
-            groups.push(Group { calls: prefetch.calls, at: None, apart: false });
+            groups.push(Group { calls: prefetch.calls, at: None, apart: Apart::No });
         }
         let (answers, approved_desks) = tokio::join!(
             self.batch(block, groups, &prefetch.slots, also, None, None),
@@ -2718,7 +2730,7 @@ impl DoorsReader {
         let BatchAnswers { groups, words, .. } = self
             .batch(
                 block,
-                vec![Group { calls, at, apart: true }],
+                vec![Group { calls, at, apart: Apart::OfAll }],
                 &slots
                     .iter()
                     .map(|slot| (self.front, *slot))
@@ -3067,8 +3079,8 @@ impl DoorsReader {
             )
             .collect();
         let mut groups = vec![
-            Group { calls: at_block_calls, at: None, apart: true },
-            Group { calls: all, at: Some(until), apart: true },
+            Group { calls: at_block_calls, at: None, apart: Apart::OfAll },
+            Group { calls: all, at: Some(until), apart: Apart::OfAll },
         ];
         let mut edges: BTreeMap<At, (usize, Vec<usize>)> = BTreeMap::new();
         for (i, (_, _, side_edges)) in sides.iter().enumerate() {
@@ -3086,7 +3098,7 @@ impl DoorsReader {
                 .iter()
                 .flat_map(|&i| sides[i].1.iter().cloned())
                 .collect();
-            groups.push(Group { calls, at: Some(*at), apart: true });
+            groups.push(Group { calls, at: Some(*at), apart: Apart::OfAll });
         }
         // Then one group a second of the life between the read and its end, asking every side
         // that reads a print for its smallest and its largest size: `probed[s]` is side `s`'s
@@ -3112,7 +3124,7 @@ impl DoorsReader {
         }
         let seconds = if probes.is_empty() { Vec::new() } else { clock.seconds_until(until_ms) };
         for at in &seconds {
-            groups.push(Group { calls: probes.clone(), at: Some(*at), apart: true });
+            groups.push(Group { calls: probes.clone(), at: Some(*at), apart: Apart::OfAll });
         }
         let BatchAnswers { groups: answers, .. } = self
             .batch(block, groups, &[], Also::Nothing, Some(clock), None)
@@ -3263,7 +3275,7 @@ impl DoorsReader {
                 .iter()
                 .flat_map(|&i| sides[i].1.iter().cloned())
                 .collect();
-            refine_groups.push(Group { calls, at: Some(*at), apart: true });
+            refine_groups.push(Group { calls, at: Some(*at), apart: Apart::OfSome });
         }
         let at_refine = if refine_groups.is_empty() {
             Vec::new()
@@ -3528,14 +3540,14 @@ impl DoorsReader {
         let mut groups: Vec<_> = moments
             .next
             .iter()
-            .map(|&at| Group { calls: all.clone(), at: Some(at), apart: true })
+            .map(|&at| Group { calls: all.clone(), at: Some(at), apart: Apart::OfAll })
             .collect();
         let carries = !carried.is_empty();
         if carries {
             groups.extend(moments.after.iter().map(|&at| Group {
                 calls: carried.clone(),
                 at: Some(at),
-                apart: true,
+                apart: Apart::OfAll,
             }));
         }
         let BatchAnswers { groups: answers, .. } = self
@@ -3812,7 +3824,7 @@ impl DoorsReader {
     /// `PropAMMFront`), so it reports none of a route that fills less than that depth, and the
     /// route fills an input whole or not at all. Each such side is therefore asked its door's
     /// `quote` at [`reach_probes`], one more batch in a poll that serves such a listing, and its
-    /// reach is the largest answered.
+    /// reach is the largest answered: none where its asks run out of the node's gas.
     async fn reaches(
         &self,
         doors: &[OpenDoor],
@@ -3843,7 +3855,7 @@ impl DoorsReader {
         let BatchAnswers { groups, .. } = self
             .batch(
                 block,
-                vec![Group { calls, at: target, apart: true }],
+                vec![Group { calls, at: target, apart: Apart::OfSome }],
                 &[],
                 Also::Nothing,
                 Some(clock),
@@ -3893,8 +3905,8 @@ impl DoorsReader {
     /// a node that ignores the override, or applies only part of it. A storage word the node does
     /// not answer is its error, for the caller to judge. In a group asked [`Group::apart`], calls
     /// to one contract that run out of the node's gas on their own (see [`Self::chunk_answers`])
-    /// are answered as calls that failed, unless the node answered nothing else. Any other failure
-    /// fails the batch.
+    /// are answered as calls that failed, unless the batch asks every listing served and the node
+    /// answered nothing else ([`Apart::OfAll`]). Any other failure fails the batch.
     ///
     /// Where `state` is given, each group under a block override runs under it as the state
     /// override: the next block's state map, on a chain whose builders land makers' updates.
@@ -4226,7 +4238,10 @@ impl DoorsReader {
             }
             answers.push(honoured.then_some(group));
         }
-        if let Some(error) = ran_out.filter(|_| !answered) {
+        let asks_all = groups
+            .iter()
+            .any(|group| group.apart == Apart::OfAll);
+        if let Some(error) = ran_out.filter(|_| asks_all && !answered) {
             return Err(error);
         }
         let mut read = Vec::with_capacity(words.len());
@@ -4327,7 +4342,7 @@ impl DoorsReader {
     ) -> Result<Vec<RawAnswer>, FeedError> {
         let raw = waiter.await;
         let (checks, calls) = calls.split_at(checks);
-        if !group.apart || !raw.as_ref().is_err_and(out_of_gas) {
+        if group.apart == Apart::No || !raw.as_ref().is_err_and(out_of_gas) {
             return Ok(vec![RawAnswer::Answered { count: calls.len(), raw }]);
         }
         let runs: Vec<_> = calls
