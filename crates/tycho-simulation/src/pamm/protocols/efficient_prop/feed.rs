@@ -930,7 +930,12 @@ impl EfficientPropFeedBuilder {
             desks,
             next_block,
         );
-        reader.serves_unnamed = through_fallback || !class_gas.is_empty();
+        reader.unnamed_places = (!through_fallback).then(|| {
+            class_gas
+                .iter()
+                .map(|&(_, _, pair, _)| pair)
+                .collect()
+        });
         reader.safety_hooks = safety_hooks;
         reader.pool_versions = versions;
         reader.door_codehash = door_codehash;

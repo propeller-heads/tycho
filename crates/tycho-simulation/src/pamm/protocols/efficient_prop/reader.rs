@@ -1404,10 +1404,10 @@ pub(super) struct DoorsReader {
     /// [`EfficientPropFeedBuilder::credit_listing`]:
     /// crate::pamm::protocols::efficient_prop::EfficientPropFeedBuilder::credit_listing
     credit: BTreeMap<u32, CreditGas>,
-    /// Whether a listing the caller named no gas for may have a figure all the same, the fallback
-    /// router's or its class's: where not, it is left out before the node is asked for its record
-    /// or a quote.
-    pub(super) serves_unnamed: bool,
+    /// The places in its pool at which the pair of a listing the caller named no gas for may have
+    /// a class's figure: at any other the listing is left out before the node is asked for its
+    /// record or a quote. `None` where the fallback router's figure charges every one.
+    pub(super) unnamed_places: Option<Vec<PairPlace>>,
     /// The safety hooks a listing's pool may have, each with the most gas it adds to a fill: see
     /// [`EfficientPropFeedBuilder::approved_safety_hooks`].
     ///
@@ -1511,7 +1511,7 @@ impl DoorsReader {
             min_tip_cap_wei,
             price_sources,
             credit,
-            serves_unnamed: true,
+            unnamed_places: None,
             safety_hooks: BTreeMap::new(),
             pool_versions: BTreeSet::from(POOL_VERSIONS),
             desks,
@@ -2645,10 +2645,15 @@ impl DoorsReader {
             // such a figure, and left out otherwise rather than charged less than it spends. So is
             // any listing where no other figure could charge it: it would be no book.
             let asset_module = view.pairWord.bit(PAIR_ASSET_BIT);
+            let pair = PairPlace::of(view.baseIndex, view.quoteIndex);
+            let no_figure = self
+                .unnamed_places
+                .as_ref()
+                .is_some_and(|places| !places.contains(&pair));
             let named_gas = match (credit, self.credit.get(&id)) {
                 (Some(_), _) => None,
                 (None, Some(gas)) => Some(*gas),
-                (None, None) if asset_module || !self.serves_unnamed => {
+                (None, None) if asset_module || no_figure => {
                     debug!(listing = id, "skipping listing with no gas configured");
                     left_out(NotCovered::NoGas);
                     continue;
@@ -2679,7 +2684,7 @@ impl DoorsReader {
                 desk: view.desk,
                 word_index: view.wordIndex,
                 asset_module,
-                pair: PairPlace::of(view.baseIndex, view.quoteIndex),
+                pair,
                 credit,
                 named_gas,
                 pool: view.pool,
