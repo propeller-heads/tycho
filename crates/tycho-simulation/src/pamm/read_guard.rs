@@ -10,9 +10,9 @@ use tracing::warn;
 
 use crate::snapshot_feed::errors::FeedError;
 
-/// Reads refused in a row for an older block after which the guard takes the block read as its
-/// new highest. A node that served one inflated block number would otherwise refuse every later
-/// read, and a retrying feed would never recover.
+/// The guard refuses this many reads in a row for an older block less one, and takes the block of
+/// the next as its new highest. A node that served one inflated block number would otherwise refuse
+/// every later read, and a retrying feed would never recover.
 const MAX_ORDER_REFUSALS: u32 = 10;
 
 /// Refuses reads that are too old to publish, for one feed. `Debug` shows only its tuning.
@@ -41,9 +41,9 @@ impl ReadGuard {
     }
 
     /// Fails, as a retryable poll, when the read's block is more than the maximum read lag behind
-    /// `now` or older than a block an earlier read passed with, unless the last
-    /// [`MAX_ORDER_REFUSALS`] reads were all refused for that. A block ahead of `now` passes: a
-    /// slow local clock does not make the data old.
+    /// `now` or older than a block an earlier read passed with, unless it is the
+    /// [`MAX_ORDER_REFUSALS`]th such read in a row, whose block passes and becomes the highest. A
+    /// block ahead of `now` passes: a slow local clock does not make the data old.
     pub fn check(
         &self,
         block_number: u64,
@@ -113,13 +113,6 @@ impl ReadGuard {
             .store(0, Ordering::SeqCst);
         Ok(())
     }
-
-    /// The highest block a read has passed with.
-    #[cfg(test)]
-    pub fn highest_block(&self) -> u64 {
-        self.highest_block
-            .load(Ordering::SeqCst)
-    }
 }
 
 #[cfg(test)]
@@ -187,8 +180,8 @@ mod tests {
         assert!(matches!(error, FeedError::Connection(_)), "{error}");
     }
 
-    /// After [`MAX_ORDER_REFUSALS`] older reads in a row the guard takes the older block, so one
-    /// inflated block number does not refuse every later read.
+    /// The [`MAX_ORDER_REFUSALS`]th older read in a row passes and its block becomes the highest,
+    /// so one inflated block number does not refuse every later read.
     #[test]
     fn repeated_older_reads_reset_the_highest_block() {
         let guard = guard();
@@ -205,7 +198,9 @@ mod tests {
             .check(10, 1_000, at(1_000))
             .unwrap();
 
-        assert_eq!(guard.highest_block(), 10);
+        guard
+            .check(10, 1_000, at(1_000))
+            .unwrap();
         assert!(guard
             .check(9, 1_000, at(1_000))
             .is_err());
@@ -230,6 +225,8 @@ mod tests {
                 .unwrap();
         }
 
-        assert_eq!(guard.highest_block(), 1_000);
+        assert!(guard
+            .check(999, 1_000, at(1_000))
+            .is_err());
     }
 }

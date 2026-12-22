@@ -23,6 +23,49 @@ use crate::{
     pamm::{ladder::Ladder, protocols::liquidfi::models::LiquidfiSupportedChain},
 };
 
+/// A value for each direction of a pair.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PerDirection<T> {
+    /// Selling the base token, the pair's token0.
+    pub(crate) base_to_quote: T,
+    /// Selling the quote token.
+    pub(crate) quote_to_base: T,
+}
+
+impl<T> PerDirection<T> {
+    pub(crate) fn from_fn(mut value: impl FnMut(SwapDirection) -> T) -> Self {
+        Self {
+            base_to_quote: value(SwapDirection::BaseToQuote),
+            quote_to_base: value(SwapDirection::QuoteToBase),
+        }
+    }
+
+    pub(crate) fn get(&self, direction: SwapDirection) -> &T {
+        match direction {
+            SwapDirection::BaseToQuote => &self.base_to_quote,
+            SwapDirection::QuoteToBase => &self.quote_to_base,
+        }
+    }
+
+    pub(crate) fn get_mut(&mut self, direction: SwapDirection) -> &mut T {
+        match direction {
+            SwapDirection::BaseToQuote => &mut self.base_to_quote,
+            SwapDirection::QuoteToBase => &mut self.quote_to_base,
+        }
+    }
+
+    /// Both values, base to quote first.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &T> {
+        [&self.base_to_quote, &self.quote_to_base].into_iter()
+    }
+
+    /// `f` applied to each value, base to quote first.
+    pub(crate) fn map<U>(self, mut f: impl FnMut(T) -> U) -> PerDirection<U> {
+        let base_to_quote = f(self.base_to_quote);
+        PerDirection { base_to_quote, quote_to_base: f(self.quote_to_base) }
+    }
+}
+
 /// What a route has already taken from this state: the total input and output of the swaps it
 /// merged on one direction.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,9 +96,9 @@ pub struct LiquidfiState {
     quote: Token,
     sell_base: Ladder,
     sell_quote: Ladder,
-    /// Whether each direction, `[sell base, sell quote]`, was sampled with a discount voucher,
-    /// which a swap then carries at a higher gas cost.
-    vouchered: [bool; 2],
+    /// Whether each direction was sampled with a discount voucher, which a swap then carries at a
+    /// higher gas cost.
+    vouchered: PerDirection<bool>,
     fill: Option<Fill>,
 }
 
@@ -75,13 +118,13 @@ impl LiquidfiState {
             quote,
             sell_base,
             sell_quote,
-            vouchered: [false, false],
+            vouchered: PerDirection::default(),
             fill: None,
         }
     }
 
-    /// Marks the directions, `[sell base, sell quote]`, whose samples a discount voucher priced.
-    pub(crate) fn with_vouchers(mut self, vouchered: [bool; 2]) -> Self {
+    /// Marks the directions whose samples a discount voucher priced.
+    pub(crate) fn with_vouchers(mut self, vouchered: PerDirection<bool>) -> Self {
         self.vouchered = vouchered;
         self
     }
@@ -239,11 +282,7 @@ impl ProtocolSim for LiquidfiState {
         }
         // A continuation costs no gas of its own when the caller merges it into the swap that
         // opened the fill, as the struct doc asks; the state cannot tell whether it does.
-        let vouchered = match direction {
-            SwapDirection::BaseToQuote => self.vouchered[0],
-            SwapDirection::QuoteToBase => self.vouchered[1],
-        };
-        let gas = match (self.fill.is_none(), vouchered) {
+        let gas = match (self.fill.is_none(), *self.vouchered.get(direction)) {
             (false, _) => 0,
             (true, false) => self.chain.swap_gas(),
             (true, true) => self.chain.voucher_swap_gas(),
@@ -332,7 +371,8 @@ mod tests {
     /// A direction sampled with a voucher charges the swap the voucher's check too.
     #[test]
     fn a_vouchered_direction_charges_the_vouchers_gas() {
-        let state = usdt_wbnb_state().with_vouchers([false, true]);
+        let state = usdt_wbnb_state()
+            .with_vouchers(PerDirection { base_to_quote: false, quote_to_base: true });
 
         assert_eq!(sell_wbnb(&state, ONE).unwrap().gas, BigUint::from(210_000u32));
         let buy = state

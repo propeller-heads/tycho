@@ -40,7 +40,7 @@ use crate::{
                 getSupportedPairsCall, pricingCall, quoteExactInputCall, vaultCall, IVoucherQuote,
                 LiquidfiSupportedChain,
             },
-            state::LiquidfiState,
+            state::{LiquidfiState, PerDirection},
             voucher::{TokenDirection, Vouchers},
             PROTOCOL_SYSTEM, PROTOCOL_TYPE, VOUCHER_ATTRIBUTE_PREFIX,
         },
@@ -65,17 +65,6 @@ const PAIR_CALLS: usize = 6;
 
 /// Both directions of a pair. The pair's base is its token0, so `BaseToQuote` sells token0.
 const DIRECTIONS: [SwapDirection; 2] = [SwapDirection::BaseToQuote, SwapDirection::QuoteToBase];
-
-/// A value per direction, at [`index`] of the direction.
-type PerDirection<T> = [T; 2];
-
-/// Where `direction`'s value sits in a [`PerDirection`]: the index of the token it sells.
-fn index(direction: SwapDirection) -> usize {
-    match direction {
-        SwapDirection::BaseToQuote => 0,
-        SwapDirection::QuoteToBase => 1,
-    }
-}
 
 /// Polls one chain's entry and publishes every servable pair as a complete [`BookSnapshot`].
 #[derive(derive_more::Debug)]
@@ -142,12 +131,12 @@ impl ServedPair {
 #[derive(Clone, Debug)]
 struct PairRead {
     pair: ServedPair,
-    /// An upper bound on each token the pair takes per price push, and how much it took since
-    /// the last.
+    /// An upper bound on the token each direction sells that the pair takes per price push, and
+    /// how much it took since the last.
     max_input: PerDirection<U256>,
     cumulative: PerDirection<U256>,
-    /// The vault's balance of token0 and token1.
-    balance: [U256; 2],
+    /// The vault's balance of the token each direction buys.
+    balance_out: PerDirection<U256>,
     /// A small quote each way, as `(input, output)`, with the direction's voucher where it has
     /// one; `None` where the entry refused it.
     probe: PerDirection<Option<(U256, U256)>>,
@@ -280,7 +269,7 @@ impl LiquidfiBookSource {
         let vouchers: Vec<PerDirection<Option<Bytes>>> = served
             .iter()
             .map(|pair| {
-                DIRECTIONS.map(|direction| {
+                PerDirection::from_fn(|direction| {
                     self.vouchers
                         .as_ref()?
                         .pricing_data(pair.tokens(direction))
@@ -290,7 +279,7 @@ impl LiquidfiBookSource {
         for (pair, vouchers) in served.iter().zip(&vouchers) {
             calls.extend(pair_calls(entry, venue, pair));
             for direction in DIRECTIONS {
-                if let Some(data) = &vouchers[index(direction)] {
+                if let Some(data) = vouchers.get(direction) {
                     let probe = pair.probe_amount(direction);
                     calls.push(quote_call(entry, pair, direction, probe, Some(data)));
                 }
@@ -301,18 +290,27 @@ impl LiquidfiBookSource {
             .aggregate(calls, ReadAt::Latest)
             .await?;
         let received_at = SystemTime::now();
-        // `aggregate` answers exactly one result per call, so every split below is in range.
-        let (header, mut rest) = results.split_at(HEADER_CALLS);
+        let short = || FeedError::Parsing("LiquidFi read answered fewer results than calls".into());
+        let (header, mut rest) = results
+            .split_first_chunk::<HEADER_CALLS>()
+            .ok_or_else(short)?;
         let (block_number, block_timestamp, found) = decode_header(header)?;
 
         let mut pairs = Vec::with_capacity(served.len());
         let mut refused_vouchers = Vec::new();
         let mut rejected = Vec::new();
         for (pair, vouchers) in served.into_iter().zip(vouchers) {
-            let (results, remaining) =
-                rest.split_at(PAIR_CALLS + vouchers.iter().flatten().count());
+            let (plain, remaining) = rest
+                .split_first_chunk::<PAIR_CALLS>()
+                .ok_or_else(short)?;
+            let probes = vouchers
+                .iter()
+                .filter(|voucher| voucher.is_some())
+                .count();
+            let (with_voucher, remaining) = remaining
+                .split_at_checked(probes)
+                .ok_or_else(short)?;
             rest = remaining;
-            let (plain, with_voucher) = results.split_at(PAIR_CALLS);
             let mut with_voucher = with_voucher.iter();
             let probed = vouchers.clone();
             let tried =
@@ -321,8 +319,8 @@ impl LiquidfiBookSource {
             match decode_pair(pair, plain, tried) {
                 Ok((pair, refused)) => {
                     for direction in DIRECTIONS {
-                        let at = index(direction);
-                        if let (true, Some(data)) = (refused[at], &probed[at]) {
+                        if let (true, Some(data)) = (refused.get(direction), probed.get(direction))
+                        {
                             refused_vouchers.push((pair.pair.tokens(direction), data.clone()));
                         }
                     }
@@ -353,10 +351,10 @@ impl LiquidfiBookSource {
         let mut planned: Vec<PerDirection<Vec<U256>>> = Vec::with_capacity(read.pairs.len());
         let mut calls = vec![call(MULTICALL3_ADDRESS, getBlockNumberCall {}.abi_encode())];
         for pair in &read.pairs {
-            let inputs = DIRECTIONS.map(|direction| sample_inputs(pair, direction));
+            let inputs = PerDirection::from_fn(|direction| sample_inputs(pair, direction));
             for direction in DIRECTIONS {
-                let voucher = pair.voucher[index(direction)].as_ref();
-                for input in &inputs[index(direction)] {
+                let voucher = pair.voucher.get(direction).as_ref();
+                for input in inputs.get(direction) {
                     calls.push(quote_call(entry, &pair.pair, direction, *input, voucher));
                 }
             }
@@ -404,7 +402,9 @@ impl LiquidfiBookSource {
     ) -> Result<Books, FeedError> {
         let mut states = Vec::with_capacity(read.pairs.len());
         let mut rejected = Vec::new();
-        for (pair, [sell_base, sell_quote]) in read.pairs.iter().zip(samples) {
+        for (pair, PerDirection { base_to_quote: sell_base, quote_to_base: sell_quote }) in
+            read.pairs.iter().zip(samples)
+        {
             let name = pair.pair.name();
             let ladders = ladder(&name, sell_base)
                 .and_then(|sell_base| Ok((sell_base, ladder(&name, sell_quote)?)));
@@ -459,7 +459,7 @@ impl LiquidfiBookSource {
                 None,
             );
             for direction in DIRECTIONS {
-                if let Some(data) = &pair.voucher[index(direction)] {
+                if let Some(data) = pair.voucher.get(direction) {
                     let sold = Bytes::from(pair.pair.tokens(direction).0.to_vec());
                     book.component
                         .static_attributes
@@ -569,11 +569,9 @@ fn returned(result: &Result3, what: &str) -> Result<Vec<u8>, String> {
     Ok(result.returnData.to_vec())
 }
 
-fn decode_header(header: &[Result3]) -> Result<(u64, u64, Venue), FeedError> {
+fn decode_header(header: &[Result3; HEADER_CALLS]) -> Result<(u64, u64, Venue), FeedError> {
     let parsing = |reason: String| FeedError::Parsing(format!("LiquidFi {reason}"));
-    let [block, timestamp, pairs, pricing, vault] = header else {
-        return Err(parsing(format!("{} header results, not {HEADER_CALLS}", header.len())));
-    };
+    let [block, timestamp, pairs, pricing, vault] = header;
     let data = |result: &Result3, what: &str| returned(result, what).map_err(parsing);
     let block = getBlockNumberCall::abi_decode_returns(&data(block, "getBlockNumber")?)
         .map_err(|e| parsing(format!("getBlockNumber: {e}")))?;
@@ -609,12 +607,10 @@ fn decode_header(header: &[Result3]) -> Result<(u64, u64, Venue), FeedError> {
 /// is an error.
 fn decode_pair(
     pair: ServedPair,
-    results: &[Result3],
-    tried: PerDirection<Option<(Bytes, &Result3)>>,
+    results: &[Result3; PAIR_CALLS],
+    mut tried: PerDirection<Option<(Bytes, &Result3)>>,
 ) -> Result<(PairRead, PerDirection<bool>), String> {
-    let [config, cumulatives, balance0, balance1, probe0, probe1] = results else {
-        return Err(format!("{} results, not {PAIR_CALLS}", results.len()));
-    };
+    let [config, cumulatives, balance0, balance1, probe0, probe1] = results;
     let config = getPairGlobalConfigCall::abi_decode_returns(&returned(config, "capacity")?)
         .map_err(|e| format!("capacity: {e}"))?;
     let cumulatives =
@@ -624,36 +620,42 @@ fn decode_pair(
         balanceOfCall::abi_decode_returns(&returned(result, "vault balance")?)
             .map_err(|e| format!("vault balance: {e}"))
     };
-    let mut probe = [None, None];
-    let mut voucher = [None, None];
-    let mut refused = [false, false];
-    for (direction, (plain, tried)) in DIRECTIONS
+    let mut probe = PerDirection::default();
+    let mut voucher = PerDirection::default();
+    let mut refused = PerDirection::default();
+    for (direction, plain) in DIRECTIONS
         .into_iter()
-        .zip([probe0, probe1].into_iter().zip(tried))
+        .zip([probe0, probe1])
     {
-        let at = index(direction);
         let input = pair.probe_amount(direction);
         let plain = decode_quote(plain)?;
-        let with_voucher = match tried {
+        let with_voucher = match tried.get_mut(direction).take() {
             Some((data, result)) => Some((data, decode_quote(result)?)),
             None => None,
         };
         match with_voucher {
             Some((data, Some(output))) => {
-                probe[at] = Some((input, output));
-                voucher[at] = Some(data);
+                *probe.get_mut(direction) = Some((input, output));
+                *voucher.get_mut(direction) = Some(data);
             }
             Some((_, None)) => {
-                refused[at] = plain.is_some();
-                probe[at] = plain.map(|output| (input, output));
+                *refused.get_mut(direction) = plain.is_some();
+                *probe.get_mut(direction) = plain.map(|output| (input, output));
             }
-            None => probe[at] = plain.map(|output| (input, output)),
+            None => *probe.get_mut(direction) = plain.map(|output| (input, output)),
         }
     }
+    let (balance0, balance1) = (balance(balance0)?, balance(balance1)?);
     let read = PairRead {
-        max_input: [config.maxInput0, config.maxInput1],
-        cumulative: [cumulatives.input0Cumulative, cumulatives.input1Cumulative],
-        balance: [balance(balance0)?, balance(balance1)?],
+        max_input: PerDirection {
+            base_to_quote: config.maxInput0,
+            quote_to_base: config.maxInput1,
+        },
+        cumulative: PerDirection {
+            base_to_quote: cumulatives.input0Cumulative,
+            quote_to_base: cumulatives.input1Cumulative,
+        },
+        balance_out: PerDirection { base_to_quote: balance1, quote_to_base: balance0 },
         probe,
         voucher,
         pair,
@@ -679,14 +681,19 @@ fn decode_quote(result: &Result3) -> Result<Option<U256>, String> {
 /// with size, so that input buys less than the balance and stays sampleable. `None` where the
 /// probe was refused or either bound is zero.
 fn sampling_bound(pair: &PairRead, direction: SwapDirection) -> Option<U256> {
-    let at = index(direction);
-    let (probe_in, probe_out) = pair.probe[at]?;
+    let (probe_in, probe_out) = (*pair.probe.get(direction))?;
     if probe_out.is_zero() {
         return None;
     }
-    let capacity = pair.max_input[at].saturating_sub(pair.cumulative[at]);
-    let balance_out = pair.balance[1 - at];
-    let vault = balance_out.checked_mul(probe_in)? / probe_out;
+    let capacity = pair
+        .max_input
+        .get(direction)
+        .saturating_sub(*pair.cumulative.get(direction));
+    let vault = pair
+        .balance_out
+        .get(direction)
+        .checked_mul(probe_in)? /
+        probe_out;
     let bound = capacity.min(vault);
     (!bound.is_zero()).then_some(bound)
 }
@@ -699,13 +706,12 @@ fn sample_inputs(pair: &PairRead, direction: SwapDirection) -> Vec<U256> {
         return Vec::new();
     };
     let mut inputs = Vec::with_capacity(SAMPLES_PER_DIRECTION as usize + 1);
-    if let Some((probe_in, _)) = pair.probe[index(direction)] {
+    if let Some((probe_in, _)) = *pair.probe.get(direction) {
         inputs.push(probe_in);
     }
     for step in 1..=SAMPLES_PER_DIRECTION {
-        // `bound` is at most a vault balance times a thousandth of a token, far below the
-        // 2^252 at which this product, with `step` at most 16, would overflow.
-        inputs.push(bound * U256::from(step) / U256::from(SAMPLES_PER_DIRECTION));
+        // Saturates rather than wraps for a bound past 2^252, which no venue configures.
+        inputs.push(bound.saturating_mul(U256::from(step)) / U256::from(SAMPLES_PER_DIRECTION));
     }
     inputs.retain(|input| !input.is_zero() && *input <= bound);
     inputs.sort_unstable();
@@ -769,8 +775,10 @@ fn pair_tvl(
             .unwrap_or(f64::INFINITY) /
             decimals_scale(decimals)
     };
-    let (base_amount, quote_amount) =
-        (human(pair.balance[0], base.decimals), human(pair.balance[1], quote.decimals));
+    let (base_amount, quote_amount) = (
+        human(pair.balance_out.quote_to_base, base.decimals),
+        human(pair.balance_out.base_to_quote, quote.decimals),
+    );
     let pairs = || {
         priced_pairs
             .iter()
@@ -1395,11 +1403,20 @@ mod tests {
                 token0: usdt(),
                 token1: wbnb(),
             },
-            max_input: [U256::from(capacity), U256::ZERO],
-            cumulative: [U256::ZERO, U256::ZERO],
-            balance: [U256::ZERO, U256::from(balance_out)],
-            probe: [probe.map(|(input, output)| (U256::from(input), U256::from(output))), None],
-            voucher: [None, None],
+            max_input: PerDirection {
+                base_to_quote: U256::from(capacity),
+                quote_to_base: U256::ZERO,
+            },
+            cumulative: PerDirection::default(),
+            balance_out: PerDirection {
+                base_to_quote: U256::from(balance_out),
+                quote_to_base: U256::ZERO,
+            },
+            probe: PerDirection {
+                base_to_quote: probe.map(|(input, output)| (U256::from(input), U256::from(output))),
+                quote_to_base: None,
+            },
+            voucher: PerDirection::default(),
         }
     }
 
