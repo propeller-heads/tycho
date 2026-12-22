@@ -1280,10 +1280,6 @@ where
         let mut tracked_updates: HashMap<TxHash, TxWithChanges> =
             HashMap::with_capacity(estimated_size);
 
-        // Cache tracked keys per account to avoid repeated get_all() calls
-        // This is especially beneficial when the same account appears in multiple transactions
-        let mut tracked_keys_cache: HashMap<Address, HashSet<StoreKey>> = HashMap::new();
-
         for tx in block_changes
             .block_contract_changes
             .iter()
@@ -1307,77 +1303,29 @@ where
                 // clones
                 let slot_updates: ContractStoreDeltas = {
                     if self.should_skip_full_indexing(account) {
-                        // Early exit if no slots to filter
-                        if contract_changes.slots.is_empty() {
-                            ContractStoreDeltas::new()
-                        } else {
-                            let tracked_keys = tracked_keys_cache
-                                .entry(account.clone())
-                                .or_insert_with(|| {
-                                    let _collect_tracked_keys_span =
-                                        span!(Level::DEBUG, "collect_tracked_keys", account = %account)
-                                            .entered();
-
-                                    if let Some(all_tracked) = self
-                                        .cache
-                                        .tracked_contracts
-                                        .get_all(account.clone())
-                                    {
-                                        // Collect iterator to allow multiple passes and accurate capacity calculation
-                                        let sets: Vec<_> = all_tracked.collect();
-
-                                        // Calculate total capacity (may overestimate due to duplicates, but avoids reallocations)
-                                        let total_capacity: usize = sets.iter().map(|set| set.len()).sum();
-
-                                        let mut merged = HashSet::with_capacity(total_capacity);
-
-                                        // Merge all sets in a single pass
-                                        for tracked_set in sets {
-                                            merged.extend(tracked_set.iter().cloned());
-                                        }
-                                        merged
-                                    } else {
-                                        HashSet::new()
-                                    }
-                                });
-
-                            // Filter slots using cached tracked keys
-                            let mut result = ContractStoreDeltas::new();
-
-                            // Iterate through the smaller collection to minimize iterations
-                            if contract_changes.slots.len() < tracked_keys.len() {
-                                // Fewer slots - iterate through slots and check if they're in
-                                // tracked_keys
-                                for (slot, change) in contract_changes.slots.iter() {
-                                    if tracked_keys.contains(slot) {
-                                        result.insert(
-                                            slot.clone(),
-                                            if change.value.is_zero() {
-                                                None
-                                            } else {
-                                                Some(change.value.clone())
-                                            },
-                                        );
-                                    }
-                                }
-                            } else {
-                                // Fewer tracked keys - iterate through tracked_keys and look up in
-                                // slots
-                                for slot in tracked_keys.iter() {
-                                    if let Some(change) = contract_changes.slots.get(slot) {
-                                        result.insert(
-                                            slot.clone(),
-                                            if change.value.is_zero() {
-                                                None
-                                            } else {
-                                                Some(change.value.clone())
-                                            },
-                                        );
-                                    }
-                                }
-                            }
-                            result
-                        }
+                        // Check every layer without merging them: the PoolManager alone tracks
+                        // millions of slots.
+                        let tracked_slot_sets: Vec<&HashSet<StoreKey>> = self
+                            .cache
+                            .tracked_contracts
+                            .get_all(account.clone())
+                            .map(Iterator::collect)
+                            .unwrap_or_default();
+                        contract_changes
+                            .slots
+                            .iter()
+                            .filter(|(slot, _)| {
+                                tracked_slot_sets
+                                    .iter()
+                                    .any(|tracked| tracked.contains(*slot))
+                            })
+                            .map(|(slot, ContractStorageChange { value, .. })| {
+                                (
+                                    slot.clone(),
+                                    if value.is_zero() { None } else { Some(value.clone()) },
+                                )
+                            })
+                            .collect()
                     } else {
                         // full indexing, return all slots
                         contract_changes
