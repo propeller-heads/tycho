@@ -25,7 +25,8 @@ binaries:
 modules:
   - name: map_pools_created
     kind: map
-    # ListaV3Factory deployment block on BSC (tx 0x05f67d33…f007ed). The first pool is
+    # ListaV3Factory deployment block on BSC, tx
+    # 0x05f67d332f5914d9cb163ef19d5ed479200d97e86280a38d799a98d9bbf007ed. The first pool is
     # created at block 105699288.
     initialBlock: 105678407
     inputs:

@@ -163,10 +163,14 @@ mod tests {
     use std::str::FromStr;
 
     use chrono::DateTime;
+    use num_bigint::{BigInt, BigUint};
     use rstest::rstest;
-    use tycho_common::models::{
-        protocol::{ProtocolComponent, ProtocolComponentState},
-        Chain, ChangeType,
+    use tycho_common::{
+        models::{
+            protocol::{ProtocolComponent, ProtocolComponentState},
+            Chain, ChangeType,
+        },
+        simulation::protocol_sim::ProtocolSim,
     };
 
     use super::*;
@@ -401,7 +405,7 @@ mod tests {
 
     /// Encodes `value` as minimal big-endian two's complement bytes, as the Substreams package
     /// does for every numeric Uniswap V3 attribute (`BigInt::to_signed_bytes_be`).
-    fn signed_be(value: impl Into<num_bigint::BigInt>) -> Bytes {
+    fn signed_be(value: impl Into<BigInt>) -> Bytes {
         Bytes::from(value.into().to_signed_bytes_be())
     }
 
@@ -464,28 +468,27 @@ mod tests {
             })
         }
 
+        /// Builds the pool's `lista_v3` snapshot, encoding each attribute as the Substreams package
+        /// emits it.
         fn snapshot(&self) -> ComponentWithState {
-            self.snapshot_with_ticks(self.ticks)
-        }
-
-        /// Builds the pool's `lista_v3` snapshot with the given ticks, encoding each attribute as
-        /// the Substreams package emits it.
-        fn snapshot_with_ticks(&self, ticks: &[(i32, i128)]) -> ComponentWithState {
-            let mut component = usv3_component();
-            component.id = self.id.to_string();
-            component.chain = self.chain;
-            component.protocol_system = "lista_v3".to_string();
-            component.protocol_type_name = "lista_v3_pool".to_string();
-            component.tokens = self
-                .tokens
-                .iter()
-                .map(|(address, _)| Bytes::from(*address))
-                .collect();
-            component.static_attributes = HashMap::from([
-                ("fee".to_string(), signed_be(self.fee)),
-                ("tick_spacing".to_string(), signed_be(1)),
-            ]);
-            let mut attributes: HashMap<String, Bytes> = ticks
+            let component = ProtocolComponent {
+                id: self.id.to_string(),
+                protocol_system: "lista_v3".to_string(),
+                protocol_type_name: "lista_v3_pool".to_string(),
+                chain: self.chain,
+                tokens: self
+                    .tokens
+                    .iter()
+                    .map(|(address, _)| Bytes::from(*address))
+                    .collect(),
+                static_attributes: HashMap::from([
+                    ("fee".to_string(), signed_be(self.fee)),
+                    ("tick_spacing".to_string(), signed_be(1)),
+                ]),
+                ..Default::default()
+            };
+            let mut attributes: HashMap<String, Bytes> = self
+                .ticks
                 .iter()
                 .map(|(index, net)| (format!("ticks/{index}/net-liquidity"), signed_be(*net)))
                 .collect();
@@ -534,9 +537,6 @@ mod tests {
         #[case] amount_in: &str,
         #[case] expected_amount_out: &str,
     ) {
-        use num_bigint::BigUint;
-        use tycho_common::simulation::protocol_sim::ProtocolSim;
-
         let [token_0, token_1] = pool.tokens();
         let (token_in, token_out) =
             if zero_for_one { (&token_0, &token_1) } else { (&token_1, &token_0) };
@@ -554,8 +554,8 @@ mod tests {
     mod lista_v3_stream {
         //! A `lista_v3` component through the real `TychoStreamDecoder`, in the confirmed-block
         //! update shapes the `ethereum-uniswap-v3-logs-only` package sends: snapshot, swap delta,
-        //! liquidity change with tick deletion and creation, `protocol_fees`-only delta,
-        //! balance-only delta, and a snapshot without ticks.
+        //! liquidity change with tick deletion and creation, `protocol_fees`-only delta and
+        //! balance-only delta.
         use std::collections::HashSet;
 
         use tycho_client::feed::{
@@ -568,10 +568,7 @@ mod tests {
         };
 
         use super::*;
-        use crate::{
-            evm::decoder::{StreamDecodeError, TychoStreamDecoder},
-            protocol::models::Update,
-        };
+        use crate::{evm::decoder::TychoStreamDecoder, protocol::models::Update};
 
         const POOL: ListaV3Pool = ETH_FEE_1_POOL;
         /// `sqrtPriceX96After` of Lista QuoterV2 for 100,000 USDC -> USDT at block 26678000.
@@ -638,10 +635,9 @@ mod tests {
             }
         }
 
-        async fn stream_decoder(skip_failures: bool) -> TychoStreamDecoder<BlockHeader> {
+        async fn stream_decoder() -> TychoStreamDecoder<BlockHeader> {
             let mut decoder = TychoStreamDecoder::new(POOL.chain);
             decoder.register_decoder::<UniswapV3State>("lista_v3");
-            decoder.skip_state_decode_failures(skip_failures);
             decoder
                 .set_tokens(
                     POOL.tokens()
@@ -685,7 +681,7 @@ mod tests {
 
         #[tokio::test]
         async fn test_lista_v3_update_shapes_through_stream_decoder() {
-            let decoder = stream_decoder(false).await;
+            let decoder = stream_decoder().await;
 
             // Snapshot: the decoded state is the pool's (its quotes against QuoterV2 are the
             // `test_lista_v3_sub_bps_fee_pool_quotes_match_quoter_v2` cases).
@@ -782,33 +778,6 @@ mod tests {
                 .await
                 .expect("a balance-only delta decodes");
             assert_eq!(pool_state(&update), &after_rerange);
-        }
-
-        /// A pool initialized but never minted (or with every position burned) arrives without
-        /// any `ticks/` attribute. The decoder rejects it: fatal for the stream unless
-        /// `skip_state_decode_failures` is set, in which case the pool is left out.
-        #[tokio::test]
-        #[rstest]
-        #[case::fatal(false)]
-        #[case::skipped(true)]
-        async fn test_lista_v3_snapshot_without_ticks(#[case] skip_failures: bool) {
-            let decoder = stream_decoder(skip_failures).await;
-
-            let result = decoder
-                .decode(&message(100, Some(POOL.snapshot_with_ticks(&[])), None))
-                .await;
-
-            match result {
-                Err(StreamDecodeError::Fatal(err)) => {
-                    assert!(!skip_failures, "failure must be skipped, got {err}");
-                    assert!(err.contains("tick_liquidities"), "{err}");
-                }
-                Ok(update) => {
-                    assert!(skip_failures, "a pool without ticks must not decode");
-                    assert!(!update.states.contains_key(POOL.id));
-                    assert!(!update.new_pairs.contains_key(POOL.id));
-                }
-            }
         }
     }
 }

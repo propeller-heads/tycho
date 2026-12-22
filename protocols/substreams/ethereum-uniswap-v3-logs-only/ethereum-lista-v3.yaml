@@ -25,7 +25,8 @@ binaries:
 modules:
   - name: map_pools_created
     kind: map
-    # ListaV3Factory deployment block on Ethereum (tx 0x97fca4ec…81b13e). The first pool is
+    # ListaV3Factory deployment block on Ethereum, tx
+    # 0x97fca4ec7319b76eafbaa6a1b8037c703433406e94a750185ede85480181b13e. The first pool is
     # created at block 26254496.
     initialBlock: 26254054
     inputs:
