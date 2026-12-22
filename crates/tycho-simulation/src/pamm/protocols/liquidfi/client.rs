@@ -18,6 +18,9 @@ use crate::{
     pamm::protocols::liquidfi::models::LiquidfiSupportedChain, snapshot_feed::errors::FeedError,
 };
 
+/// The JSON-RPC error code for parameters the node does not take.
+const INVALID_PARAMS: i64 = -32602;
+
 /// Which state a batch reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ReadAt {
@@ -112,9 +115,18 @@ impl LiquidfiClient {
                     ..Default::default()
                 }),
         };
-        let raw = call
-            .await
-            .map_err(|e| self.rpc_error("eth_call", &e))?;
+        let raw = call.await.map_err(|e| match (at, &e) {
+            // The batch differs from the one at the latest block only by the override.
+            (ReadAt::NextBlockAfter(_), RpcError::ErrorResp(payload))
+                if payload.code == INVALID_PARAMS =>
+            {
+                FeedError::Fatal(format!(
+                    "{}; the RPC node must accept block overrides on eth_call",
+                    self.rpc_detail("eth_call", &e)
+                ))
+            }
+            _ => self.rpc_error("eth_call", &e),
+        })?;
         let results = aggregate3Call::abi_decode_returns(&raw)
             .map_err(|e| FeedError::Parsing(format!("LiquidFi aggregate3: {e}")))?;
         if results.len() != expected {
@@ -126,9 +138,14 @@ impl LiquidfiClient {
         Ok(results)
     }
 
-    /// A failed call as a retryable [`FeedError::Connection`], keeping what classifies it (the
-    /// JSON-RPC error code, the HTTP status, or the transport failure) and dropping the URL.
+    /// A failed call as a retryable [`FeedError::Connection`].
     fn rpc_error(&self, method: &str, error: &RpcError<TransportErrorKind>) -> FeedError {
+        FeedError::Connection(self.rpc_detail(method, error))
+    }
+
+    /// What failed in a call, keeping what classifies it (the JSON-RPC error code, the HTTP
+    /// status, or the transport failure) and dropping the URL.
+    fn rpc_detail(&self, method: &str, error: &RpcError<TransportErrorKind>) -> String {
         let detail = match error {
             RpcError::ErrorResp(payload) => {
                 format!("JSON-RPC error {}: {}", payload.code, payload.message)
@@ -147,6 +164,6 @@ impl LiquidfiClient {
         for url in &self.rpc_urls {
             detail = detail.replace(url.as_str(), "<rpc url>");
         }
-        FeedError::Connection(format!("LiquidFi {method}: {detail}"))
+        format!("LiquidFi {method}: {detail}")
     }
 }

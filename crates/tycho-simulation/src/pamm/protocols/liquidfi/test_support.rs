@@ -157,6 +157,18 @@ pub(super) struct FakeVenue {
     /// The entry lists its pairs in the other order after every read at the latest block, as
     /// if the venue were reconfigured between any two reads.
     pub reconfigures_every_read: bool,
+    /// What the node does with a block number override.
+    pub overrides: Overrides,
+}
+
+/// How a fake node treats a block number override on `eth_call`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Overrides {
+    Applied,
+    /// Runs the call at the named block, as a node that does not support overrides may.
+    Ignored,
+    /// Answers with an invalid-params error, as a node that does not take the parameter does.
+    Rejected,
 }
 
 /// Quotes that succeed with an answer that does not decode, as after an upgrade that changed the
@@ -215,6 +227,7 @@ impl FakeVenue {
             short_quotes: ShortQuotes::None,
             refuses_vouchers: false,
             reconfigures_every_read: false,
+            overrides: Overrides::Applied,
         }
     }
 
@@ -402,7 +415,18 @@ impl FakeVenue {
                         .lock()
                         .unwrap()
                         .push(FakeCall { block, number_override, calls: batch.calls.len() });
-                    let at = number_override.unwrap_or(venue.block);
+                    if number_override.is_some() && venue.overrides == Overrides::Rejected {
+                        let error = serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32602, "message": "too many arguments, want at most 3" }
+                        });
+                        return Some(("200 OK", error.to_string()));
+                    }
+                    let at = match venue.overrides {
+                        Overrides::Applied => number_override.unwrap_or(venue.block),
+                        Overrides::Ignored | Overrides::Rejected => venue.block,
+                    };
                     let results: Vec<Result3> = batch
                         .calls
                         .iter()

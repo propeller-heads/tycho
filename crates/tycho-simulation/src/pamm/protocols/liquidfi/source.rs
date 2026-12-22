@@ -339,11 +339,14 @@ impl LiquidfiBookSource {
 
     /// The entry's quote for every sample size of every pair, read with the block number set to
     /// the block after the first read's, as a swap landing next sees it. Indexed like
-    /// `read.pairs`, then by direction, then by size.
+    /// `read.pairs`, then by direction, then by size. The batch also reads the block number it
+    /// ran at, and fails, ending the feed, when that is not the one set: a node may ignore an
+    /// override it does not support rather than reject it, and its quotes would be for the read
+    /// block.
     async fn sample(&self, read: &StateRead) -> Result<Vec<PerDirection<Samples>>, FeedError> {
         let entry = self.chain.entry();
         let mut planned: Vec<PerDirection<Vec<U256>>> = Vec::with_capacity(read.pairs.len());
-        let mut calls = Vec::new();
+        let mut calls = vec![call(MULTICALL3_ADDRESS, getBlockNumberCall {}.abi_encode())];
         for pair in &read.pairs {
             let inputs = DIRECTIONS.map(|direction| sample_inputs(pair, direction));
             for direction in DIRECTIONS {
@@ -354,14 +357,21 @@ impl LiquidfiBookSource {
             }
             planned.push(inputs);
         }
-        let results = if calls.is_empty() {
+        let results = if calls.len() == 1 {
             Vec::new()
         } else {
             self.client
                 .aggregate(calls, ReadAt::NextBlockAfter(read.block_number))
                 .await?
         };
-        let mut results = results.iter();
+        let quotes = match results.split_first() {
+            Some((ran_at, quotes)) => {
+                check_ran_at(ran_at, read.block_number + 1)?;
+                quotes
+            }
+            None => &[],
+        };
+        let mut results = quotes.iter();
         let mut samples = Vec::with_capacity(planned.len());
         for inputs in planned {
             samples.push(inputs.map(|inputs| {
@@ -472,6 +482,24 @@ fn report_rejected(rejected: &[String], none_left: bool) -> Result<(), FeedError
         return Err(FeedError::Parsing(format!(
             "none of the {} LiquidFi pairs could be read; first: {first}",
             rejected.len()
+        )));
+    }
+    Ok(())
+}
+
+/// Fails, ending the feed, unless `ran_at`, the samples batch's `getBlockNumber`, is `expected`,
+/// the block number the batch was told to run at.
+fn check_ran_at(ran_at: &Result3, expected: u64) -> Result<(), FeedError> {
+    let ran_at = returned(ran_at, "getBlockNumber")
+        .and_then(|data| {
+            getBlockNumberCall::abi_decode_returns(&data)
+                .map_err(|e| format!("getBlockNumber: {e}"))
+        })
+        .map_err(|reason| FeedError::Parsing(format!("LiquidFi samples batch: {reason}")))?;
+    if ran_at != U256::from(expected) {
+        return Err(FeedError::Fatal(format!(
+            "LiquidFi: the RPC node ran the samples batch at block number {ran_at}, not the \
+             {expected} it was set to; it must apply block overrides on eth_call"
         )));
     }
     Ok(())
@@ -768,8 +796,8 @@ mod tests {
         feed::LiquidfiFeedBuilder,
         test_support::{
             bsc_book_config, bytes, now_secs, slow_voucher_service, usdc, usdt, voucher_service,
-            wbnb, FakeCall, FakeNodeHandle, FakeVenue, ShortQuotes, ONE, ONE_BP, ROUTER, USDC,
-            USDT, WBNB,
+            wbnb, FakeCall, FakeNodeHandle, FakeVenue, Overrides, ShortQuotes, ONE, ONE_BP, ROUTER,
+            USDC, USDT, WBNB,
         },
         DiscountVouchers,
     };
@@ -872,7 +900,8 @@ mod tests {
         let latest = |calls| FakeCall { block: "latest".into(), number_override: None, calls };
         let next =
             |calls| FakeCall { block: block.clone(), number_override: Some(138_000_001), calls };
-        let samples = 4 * (SAMPLES_PER_DIRECTION as usize + 1);
+        // Each direction's sizes and its probe's, and the block number the batch ran at.
+        let samples = 4 * (SAMPLES_PER_DIRECTION as usize + 1) + 1;
         assert_eq!(
             *node.calls.lock().unwrap(),
             vec![
@@ -882,6 +911,33 @@ mod tests {
                 latest(HEADER_CALLS + 2 * PAIR_CALLS),
                 next(samples),
             ]
+        );
+    }
+
+    /// A node that runs the samples at the read block, ignoring the block number override, or
+    /// that refuses the override, ends the feed: no retry changes it, and the first would
+    /// otherwise publish quotes for the wrong block.
+    #[rstest::rstest]
+    #[case::ignored(Overrides::Ignored, "ran the samples batch at block number 138000000")]
+    #[case::rejected(Overrides::Rejected, "JSON-RPC error -32602")]
+    #[tokio::test]
+    async fn a_node_without_block_overrides_ends_the_feed(
+        #[case] overrides: Overrides,
+        #[case] reason: &str,
+    ) {
+        let mut venue = FakeVenue::bsc();
+        venue.overrides = overrides;
+        let (source, _node) = serving(venue).await;
+
+        let error = source.fetch().await.unwrap_err();
+
+        assert!(matches!(error, FeedError::Fatal(_)), "{error}");
+        assert!(error.to_string().contains(reason), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("block overrides"),
+            "{error}"
         );
     }
 

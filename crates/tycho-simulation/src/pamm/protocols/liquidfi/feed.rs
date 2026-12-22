@@ -30,7 +30,8 @@ pub struct LiquidfiFeed {
 }
 
 /// Builds a [`LiquidfiFeed`] from the shared [`BookFeedConfig`] and an HTTP JSON-RPC endpoint of
-/// the configured chain. The node must accept block overrides on `eth_call`.
+/// the configured chain. The node must apply block overrides on `eth_call`: the feed ends on its
+/// first poll when the node rejects or ignores them.
 pub struct LiquidfiFeedBuilder {
     book_config: BookFeedConfig,
     rpc_url: String,
