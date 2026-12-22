@@ -9258,7 +9258,7 @@ mod tests {
 
     /// The presets of all five production chains, held to their deployments' records.
     mod presets {
-        use alloy::primitives::keccak256;
+        use alloy::primitives::{address, b256, keccak256};
 
         use super::*;
         use crate::pamm::protocols::efficient_prop::{
@@ -9308,6 +9308,97 @@ mod tests {
                     "{chain}: {:?}",
                     built.err()
                 );
+            }
+        }
+
+        /// The Ethereum and BNB Chain presets name their chain's deployment whole: the front's
+        /// proxy, its listing-door factory, each implementation with its runtime code hash (on BNB
+        /// Chain the one the proxy runs, then the next, deployed, not live yet), the builder desk
+        /// contracts' code hash and the builder quote layout.
+        #[rstest]
+        #[case::ethereum(
+            EfficientPropFeedBuilder::ethereum as Preset,
+            Chain::Ethereum,
+            address!("96aff8335B2Ad024557885e76338A519DE788e95"),
+            vec![(
+                address!("846F1436b049bbA0631B8CE17F9FDb7d47468a26"),
+                b256!("bc9a2a3b2eb0e4d085c64e29f336ad9d5efc26434400d23cbdba5c05077993cf")
+            )]
+        )]
+        #[case::bnb(
+            EfficientPropFeedBuilder::bnb as Preset,
+            Chain::Bsc,
+            address!("96aff8335B2Ad024557885e76338A519DE788e95"),
+            vec![
+                (
+                    address!("B375Cd472B8a13Ef11446F5b28D4fE7723C204a3"),
+                    b256!("a9a805ee7e6aebb3c8ad7da45b4c65f26c3da58ace6cf7eee05f66175a6bee91")
+                ),
+                (
+                    address!("b7F96016603788C16ed05E580B7c32B98a9e0ae5"),
+                    b256!("5e13aa46e522ffd99d61110f3a98a0543b7220308cd1e4a47059c3dad0d76c98")
+                ),
+            ]
+        )]
+        fn a_preset_names_its_chains_deployment(
+            #[case] preset: Preset,
+            #[case] chain: Chain,
+            #[case] factory: Address,
+            #[case] implementations: Vec<(Address, B256)>,
+        ) {
+            let builder = preset(BookFeedConfig { chain, ..book_config() }, "http://node".into());
+
+            let (named, pinned): (Vec<_>, Vec<_>) = implementations
+                .into_iter()
+                .map(|(implementation, code_hash)| (bytes(implementation), bytes32(code_hash)))
+                .unzip();
+            assert_eq!(
+                builder.deployment,
+                EfficientPropDeployment {
+                    quote_layout: Some(QUOTE_LAYOUT_BUILDER.to_string()),
+                    front: bytes(address!("0000000000aA12e24c43369A03A4b916D3Cd7CED")),
+                    factory: bytes(factory),
+                    cell_codehash: Some(bytes32(BUILDER_DESK_CODEHASH)),
+                    implementations: named,
+                }
+            );
+            assert_eq!(builder.implementation_code_hashes, pinned);
+        }
+
+        /// The presets build as their docs tell a caller to use them: with a state URL, and on
+        /// Ethereum sent direct. Ethereum's default, the fallback router, is refused by name
+        /// while its gas figures are measured on no build the preset names.
+        #[rstest]
+        #[case::ethereum_sent_direct(
+            EfficientPropFeedBuilder::ethereum as Preset,
+            Chain::Ethereum,
+            EfficientPropFeedBuilder::without_fallback_router,
+            None
+        )]
+        #[case::ethereum_by_default(
+            EfficientPropFeedBuilder::ethereum as Preset,
+            Chain::Ethereum,
+            |builder| builder,
+            Some("fallback charge is unmeasured for this build")
+        )]
+        #[case::bnb(EfficientPropFeedBuilder::bnb as Preset, Chain::Bsc, |builder| builder, None)]
+        fn a_preset_builds_as_its_docs_say(
+            #[case] preset: Preset,
+            #[case] chain: Chain,
+            #[case] path: fn(EfficientPropFeedBuilder) -> EfficientPropFeedBuilder,
+            #[case] refused: Option<&str>,
+        ) {
+            let builder = preset(BookFeedConfig { chain, ..book_config() }, "http://node".into())
+                .state_urls(["http://state".to_string()]);
+
+            let built = path(builder).build();
+
+            match (refused, built) {
+                (None, Ok(_)) => {}
+                (Some(reason), Err(FeedError::InvalidInput(message))) => {
+                    assert!(message.contains(reason), "{message}");
+                }
+                (_, other) => panic!("refused is {refused:?}, the builder gave {:?}", other.err()),
             }
         }
 
@@ -9509,6 +9600,59 @@ mod tests {
                 .check_implementation_code(found, third)
                 .unwrap_err();
             assert!(matches!(error, FeedError::Fatal(_)), "{error}");
+        }
+
+        /// A feed naming the implementation its front runs and the next one, each one's code hash
+        /// pinned as a preset pins them, runs on when the front changes from the first to the
+        /// second, and ends when it changes to a third.
+        #[tokio::test]
+        async fn a_feed_naming_two_implementations_runs_on_to_the_second_and_ends_on_a_third() {
+            use std::sync::Mutex;
+
+            use crate::pamm::protocols::efficient_prop::test_support::IMPLEMENTATION;
+
+            const NEXT: Address = Address::repeat_byte(0x1b);
+            const NEXT_CODE: &[u8] = b"the next front implementation";
+            let node = FakeNode::new(vec![FakeListing::weth_usdc(1)]);
+            let now = node.timestamp * 1000;
+            let node = Arc::new(Mutex::new(node));
+            let server = FakeNode::spawn_shared(Arc::clone(&node)).await;
+            let named = EfficientPropDeployment {
+                implementations: vec![bytes(IMPLEMENTATION), bytes(NEXT)],
+                ..deployment()
+            };
+            let mut source = EfficientPropFeedBuilder::new(book_config(), server.url(), named)
+                .with_approved_desks(approved_storage_desks())
+                .credit_listing(1, named_gas())
+                .with_implementation_code_hashes([
+                    bytes32(keccak256(IMPLEMENTATION_CODE)),
+                    bytes32(keccak256(NEXT_CODE)),
+                ])
+                .build()
+                .unwrap()
+                .source;
+            source.clock = Arc::new(move || now);
+            let runs = |implementation: Address| {
+                let mut node = node.lock().unwrap();
+                node.implementation = implementation;
+                node.pinned_implementation = implementation;
+                node.implementation_code = NEXT_CODE.to_vec();
+            };
+
+            let on_the_first = source.fetch().await.unwrap().books;
+            runs(NEXT);
+            let on_the_second = source.fetch().await.unwrap().books;
+            runs(Address::repeat_byte(0x99));
+            let error = source.fetch().await.unwrap_err();
+
+            assert_eq!((on_the_first.len(), on_the_second.len()), (1, 1));
+            assert!(error.is_fatal(), "{error}");
+            assert!(
+                error
+                    .to_string()
+                    .contains("implementation"),
+                "{error}"
+            );
         }
 
         /// With code hashes pinned, the implementation a poll finds has its code read the first
