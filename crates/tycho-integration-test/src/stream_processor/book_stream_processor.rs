@@ -1046,6 +1046,9 @@ mod tests {
         "0x531dbe74be7f7326b30d9d2bf030853193a26aadf59185a30b26f4a3c17a9e07";
     const STORAGE_DESK_CODEHASH: &str =
         "0xade6bed471ff001d34bbcfe90483318afba0d247129f26795e32f0c9817daef0";
+    /// A desk contract code hash left unset.
+    const ZERO_CODEHASH: &str =
+        "0x0000000000000000000000000000000000000000000000000000000000000000";
 
     fn is_storage_chain(chain: Chain) -> bool {
         matches!(chain, Chain::Base | Chain::Arbitrum | Chain::Robinhood)
@@ -1273,19 +1276,39 @@ mod tests {
     }
 
     /// The desk contract code hash, `EFFICIENT_PROP_CELL_CODEHASH`, is required on every chain,
-    /// where it places each maker's desk contract, and must be 32 bytes. An optional door code
-    /// hash may be pinned separately via `EFFICIENT_PROP_DOOR_CODEHASH`.
+    /// where it places each maker's desk contract, and must be 32 bytes: the builder desks' on
+    /// Ethereum and BSC, and on Base, Arbitrum and Robinhood whatever the front tested answers,
+    /// but zero. An optional door code hash may be pinned separately via
+    /// `EFFICIENT_PROP_DOOR_CODEHASH`.
     #[rstest::rstest]
     #[case::ethereum_with_it(Chain::Ethereum, Some(BUILDER_DESK_CODEHASH.to_string()), None)]
     #[case::ethereum_without(Chain::Ethereum, None, Some("desk contract code hash"))]
     #[case::ethereum_not_32_bytes(Chain::Ethereum, Some("0x1234".to_string()), Some("32 bytes"))]
+    #[case::ethereum_with_another(
+        Chain::Ethereum,
+        Some(STORAGE_DESK_CODEHASH.to_string()),
+        Some("not a desk code hash this integration reads")
+    )]
     #[case::base_with_it(Chain::Base, Some(STORAGE_DESK_CODEHASH.to_string()), None)]
+    #[case::base_with_another(Chain::Base, Some(BUILDER_DESK_CODEHASH.to_string()), None)]
     #[case::base_without(Chain::Base, None, Some("desk contract code hash"))]
+    #[case::base_zero(Chain::Base, Some(ZERO_CODEHASH.to_string()), Some("code hash is zero"))]
     #[case::bsc_with_it(Chain::Bsc, Some(BUILDER_DESK_CODEHASH.to_string()), None)]
     #[case::bsc_without(Chain::Bsc, None, Some("desk contract code hash"))]
+    #[case::bsc_with_another(
+        Chain::Bsc,
+        Some(STORAGE_DESK_CODEHASH.to_string()),
+        Some("not a desk code hash this integration reads")
+    )]
     #[case::arbitrum_with_it(Chain::Arbitrum, Some(STORAGE_DESK_CODEHASH.to_string()), None)]
+    #[case::arbitrum_with_another(Chain::Arbitrum, Some(BUILDER_DESK_CODEHASH.to_string()), None)]
     #[case::arbitrum_without(Chain::Arbitrum, None, Some("desk contract code hash"))]
     #[case::robinhood_with_it(Chain::Robinhood, Some(STORAGE_DESK_CODEHASH.to_string()), None)]
+    #[case::robinhood_with_another(
+        Chain::Robinhood,
+        Some(BUILDER_DESK_CODEHASH.to_string()),
+        None
+    )]
     #[case::robinhood_without(Chain::Robinhood, None, Some("desk contract code hash"))]
     #[tokio::test]
     async fn the_listing_doors_read_their_desk_code_hash_from_the_environment(

@@ -6071,10 +6071,11 @@ mod tests {
         }
 
         /// The desk contract code hash places each maker's desk contract on every chain, and each
-        /// maker's quote on Ethereum, so it is required, must be 32 bytes, and must be one of the
-        /// two this integration reads: a front of another build, the one deployed before among
-        /// them, is refused by name, never read in a layout it is not in. The doors' code hash is
-        /// no setting at all.
+        /// maker's quote on Ethereum and BNB Chain, so it is required and must be 32 bytes. On
+        /// Ethereum and BNB Chain it must be the builder desks': a front of another build, the one
+        /// deployed before among them, is refused by name, never read in a layout it is not in. On
+        /// Base, Arbitrum and Robinhood it is the deployment's own setting, and only zero, a hash
+        /// left unset, is refused. The doors' code hash is no setting at all.
         #[rstest]
         #[case::ethereum_without_it(Chain::Ethereum, None, "needs the desk contract code hash")]
         #[case::ethereum_not_32_bytes(Chain::Ethereum, Some(vec![1u8; 20]), "not 32 bytes")]
@@ -6093,34 +6094,43 @@ mod tests {
             Some(STORAGE_DESK_CODEHASH.to_vec()),
             "not a desk code hash this integration reads"
         )]
+        #[case::ethereum_zero(
+            Chain::Ethereum,
+            Some(vec![0; 32]),
+            "not a desk code hash this integration reads"
+        )]
+        #[case::bnb_without_it(Chain::Bsc, None, "needs the desk contract code hash")]
+        #[case::bnb_another_build(
+            Chain::Bsc,
+            Some(vec![0xcc; 32]),
+            "not a desk code hash this integration reads"
+        )]
         #[case::bnb_storage_desk_hash(
             Chain::Bsc,
             Some(STORAGE_DESK_CODEHASH.to_vec()),
             "not a desk code hash this integration reads"
         )]
+        #[case::bnb_zero(
+            Chain::Bsc,
+            Some(vec![0; 32]),
+            "not a desk code hash this integration reads"
+        )]
         #[case::base_without_it(Chain::Base, None, "needs the desk contract code hash")]
         #[case::base_not_32_bytes(Chain::Base, Some(vec![1u8; 20]), "not 32 bytes")]
-        #[case::base_another_build(
-            Chain::Base,
-            Some(vec![0xcc; 32]),
-            "not a desk code hash this integration reads"
-        )]
-        #[case::base_builder_desk_hash(
-            Chain::Base,
-            Some(BUILDER_DESK_CODEHASH.to_vec()),
-            "not a desk code hash this integration reads"
-        )]
+        #[case::base_zero(Chain::Base, Some(vec![0; 32]), "desk contract code hash is zero")]
         #[case::arbitrum_without_it(Chain::Arbitrum, None, "needs the desk contract code hash")]
-        #[case::arbitrum_builder_desk_hash(
+        #[case::arbitrum_not_32_bytes(Chain::Arbitrum, Some(vec![1u8; 20]), "not 32 bytes")]
+        #[case::arbitrum_zero(
             Chain::Arbitrum,
-            Some(BUILDER_DESK_CODEHASH.to_vec()),
-            "not a desk code hash this integration reads"
+            Some(vec![0; 32]),
+            "desk contract code hash is zero"
         )]
         #[case::robinhood_without_it(Chain::Robinhood, None, "needs the desk contract code hash")]
-        #[case::robinhood_builder_desk_hash(
+        #[case::robinhood_not_32_bytes(Chain::Robinhood, Some(vec![1u8; 20]), "not 32 bytes")]
+        #[case::robinhood_zero(
             Chain::Robinhood,
-            Some(BUILDER_DESK_CODEHASH.to_vec()),
-            "not a desk code hash this integration reads"
+            Some(vec![0; 32]),
+            "desk contract code hash is zero"
         )]
         fn the_builder_needs_the_desk_code_hash(
             #[case] chain: Chain,
@@ -6151,6 +6161,30 @@ mod tests {
                 matches!(&error, FeedError::InvalidInput(message) if message.contains(reason)),
                 "{error}"
             );
+        }
+
+        /// On Base, Arbitrum and Robinhood a deployment names its front's own desk contract code
+        /// hash: any 32 bytes but zero build, the builder desks' hash among them.
+        #[rstest]
+        #[case::base_another(Chain::Base, B256::repeat_byte(0xcc))]
+        #[case::base_builder_desk_hash(Chain::Base, BUILDER_DESK_CODEHASH)]
+        #[case::arbitrum_another(Chain::Arbitrum, B256::repeat_byte(0xcc))]
+        #[case::arbitrum_builder_desk_hash(Chain::Arbitrum, BUILDER_DESK_CODEHASH)]
+        #[case::robinhood_another(Chain::Robinhood, B256::repeat_byte(0xcc))]
+        #[case::robinhood_builder_desk_hash(Chain::Robinhood, BUILDER_DESK_CODEHASH)]
+        fn a_storage_chain_builds_with_the_desk_code_hash_its_deployment_names(
+            #[case] chain: Chain,
+            #[case] cell_codehash: B256,
+        ) {
+            let config = BookFeedConfig { chain, ..book_config() };
+            let mut deployment = deployment();
+            deployment.cell_codehash = Some(bytes32(cell_codehash));
+
+            let built =
+                EfficientPropFeedBuilder::new(config, "http://node".to_string(), deployment)
+                    .build_path();
+
+            assert!(built.is_ok(), "{:?}", built.err());
         }
 
         /// The quote contract's layout is read only on Ethereum and BNB Chain, where the per-desk
@@ -9575,6 +9609,84 @@ mod tests {
 
             let error = source.fetch().await.unwrap_err();
             assert!(matches!(error, FeedError::Fatal(_)), "{error}");
+        }
+
+        /// How many books one poll of `node` publishes on `chain`, to a feed whose deployment
+        /// names the desk contract code hash `named` and which approves desk 1 under it.
+        async fn books_under(
+            chain: Chain,
+            node: FakeNode,
+            named: B256,
+        ) -> Result<usize, FeedError> {
+            let now = node.timestamp * 1000;
+            let server = node.spawn().await;
+            let config = BookFeedConfig { chain, ..book_config() };
+            let mut deployment = storage_deployment();
+            deployment.cell_codehash = Some(bytes32(named));
+            let mut source = EfficientPropFeedBuilder::new(config, server.url(), deployment)
+                .with_approved_desks([bytes(desk_cell_with(1, named))])
+                .usd_quote_tokens(HashSet::from([bytes(usdc_address())]))
+                .credit_listing(1, named_gas())
+                .build()
+                .unwrap()
+                .source;
+            source.clock = Arc::new(move || now);
+
+            source
+                .fetch()
+                .await
+                .map(|snapshot| snapshot.books.len())
+        }
+
+        /// On Base, Arbitrum and Robinhood the desk contract code hash is the deployment's own
+        /// setting: a front answering the hash its deployment names is served, whatever the hash,
+        /// its makers' desk contracts placed under it.
+        #[rstest]
+        #[case::base(Chain::Base, FakeNode::new)]
+        #[case::arbitrum(Chain::Arbitrum, FakeNode::arbitrum)]
+        #[case::robinhood(Chain::Robinhood, FakeNode::robinhood)]
+        #[tokio::test]
+        async fn a_storage_front_answering_the_desk_code_hash_its_deployment_names_is_served(
+            #[case] chain: Chain,
+            #[case] node_of: fn(Vec<FakeListing>) -> FakeNode,
+        ) {
+            let named = B256::repeat_byte(0xcc);
+            let mut node = node_of(vec![FakeListing::weth_usdc(1)]);
+            node.front_cell_codehash = named;
+
+            let books = books_under(chain, node, named)
+                .await
+                .unwrap();
+
+            assert_eq!(books, 1);
+        }
+
+        /// A front there answering another desk contract code hash than its deployment names
+        /// ends the feed with nothing listed, as on Ethereum and BNB Chain.
+        #[rstest]
+        #[case::base(Chain::Base, FakeNode::new)]
+        #[case::arbitrum(Chain::Arbitrum, FakeNode::arbitrum)]
+        #[case::robinhood(Chain::Robinhood, FakeNode::robinhood)]
+        #[tokio::test]
+        async fn a_storage_front_answering_another_desk_code_hash_ends_the_feed(
+            #[case] chain: Chain,
+            #[case] node_of: fn(Vec<FakeListing>) -> FakeNode,
+        ) {
+            let named = B256::repeat_byte(0xcc);
+            let mut node = node_of(vec![FakeListing::weth_usdc(1)]);
+            node.front_cell_codehash = B256::repeat_byte(0x99);
+
+            let error = books_under(chain, node, named)
+                .await
+                .unwrap_err();
+
+            assert!(error.is_fatal(), "{error}");
+            assert!(
+                error
+                    .to_string()
+                    .contains("desk contracts of code hash"),
+                "{error}"
+            );
         }
 
         /// A preset builder.
