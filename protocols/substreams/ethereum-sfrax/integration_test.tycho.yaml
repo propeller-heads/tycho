@@ -29,4 +29,4 @@ tests:
           - "0x853d955aCEf822Db058eb8505911ED77F175b99e" # FRAX
           - "0xA663B02CF0a4b149d2aD41910CB81e23e1c41c32" # sFrax
         creation_tx: "0xecd4ab27bc3b4c300b11405fc6a156ee316ad3f4c24f63130cbcbc49ae6bef55"
-        skip_simulation: false
+        skip_simulation: "the vault is its own share token: simulation credits shares in the token proxy, which redeem does not read"
