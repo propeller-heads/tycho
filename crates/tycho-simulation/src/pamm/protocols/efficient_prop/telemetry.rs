@@ -45,6 +45,10 @@ pub(super) const READS_NOT_KEPT: &str = "efficient_prop_reads_not_kept_total";
 /// after those heads that it refuses again. A block the node does not know, or a timeout, sets
 /// nothing aside.
 pub(super) const HASH_FORM_SET_ASIDE: &str = "efficient_prop_hash_form_set_aside_total";
+/// Counter, no labels. Incremented once per poll and side left out of its book because its life
+/// ends too soon after the poll for a route to be sent and land. It rises on a healthy feed too: on
+/// BNB Chain, with each poll late in a block before the maker's next update is in.
+pub(super) const SIDES_ENDING_TOO_SOON: &str = "efficient_prop_sides_ending_too_soon_total";
 /// Histogram, no labels. The age of the node's answer at each poll, in seconds: the wall clock at
 /// the poll's start less the time of the node's latest block. Recorded as zero where that block's
 /// time is ahead of the local clock, so every observation is zero or more and an exported sum
@@ -241,6 +245,10 @@ pub(super) fn record_hash_form_set_aside() {
     counter!(HASH_FORM_SET_ASIDE).increment(1);
 }
 
+pub(super) fn record_side_ending_too_soon() {
+    counter!(SIDES_ENDING_TOO_SOON).increment(1);
+}
+
 /// Records an answer's age, zero where it is negative (see [`ANSWER_AGE`]).
 pub(super) fn record_answer_age(age_seconds: f64) {
     histogram!(ANSWER_AGE).record(age_seconds.max(0.0));
@@ -260,4 +268,5 @@ pub(super) fn init() {
         counter!(READS_NOT_KEPT, "reason" => <&'static str>::from(reason)).increment(0);
     }
     counter!(HASH_FORM_SET_ASIDE).increment(0);
+    counter!(SIDES_ENDING_TOO_SOON).increment(0);
 }

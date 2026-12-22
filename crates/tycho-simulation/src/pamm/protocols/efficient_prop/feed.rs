@@ -85,6 +85,14 @@ pub(super) const BNB_MIN_SIDE_SERVED_MS: u64 = 50;
 /// The most sizes a side may be sampled at.
 const MAX_RUNGS: u32 = 64;
 
+/// How often a new feed polls. An operator posts a listing's price every few seconds, and its
+/// quotes move with each post.
+const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+/// The same on BNB Chain, where a side quoting for the next block alone is served only by a poll
+/// that ends within about 300 ms of the head, and a head is seen at the first poll after it.
+const BNB_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
 /// The listing doors' book feed. Built through [`EfficientPropFeedBuilder`]. Neither its `Debug`
 /// output, its errors nor its logs, at any level, carry the RPC URL, which commonly carries a key
 /// in its query or its userinfo.
@@ -145,8 +153,9 @@ impl EfficientPropFeedBuilder {
     /// Books are valued in the chain's curated stablecoins, and on BNB Chain in USD1 beside them
     /// ([`Self::usd_quote_tokens`]).
     pub fn new(book_config: BookFeedConfig, rpc_url: String) -> Self {
-        let mut usd_quote_tokens = usd_stablecoins_for_chain(book_config.chain).unwrap_or_default();
-        if book_config.chain == Chain::Bsc {
+        let chain = book_config.chain;
+        let mut usd_quote_tokens = usd_stablecoins_for_chain(chain).unwrap_or_default();
+        if chain == Chain::Bsc {
             usd_quote_tokens.insert(Bytes::from(BNB_USD1.0.to_vec()));
         }
         Self {
@@ -163,7 +172,7 @@ impl EfficientPropFeedBuilder {
             landing_allowance: None,
             state_urls: Vec::new(),
             usd_quote_tokens,
-            feed_config: Self::default_feed_config(),
+            feed_config: Self::default_feed_config(chain),
             fallback_router: false,
         }
     }
@@ -349,9 +358,8 @@ impl EfficientPropFeedBuilder {
         self
     }
 
-    /// The feed tuning a new builder starts from, set by how often operators post. An operator
-    /// posts a listing's price every few seconds, and its quotes move with each post, so the feed
-    /// polls every 250 ms, gives a poll's requests 2 s, and withdraws a snapshot 4 s
+    /// The feed tuning a new builder on `chain` starts from: the feed polls every 250 ms, on BNB
+    /// Chain every 100 ms, gives a poll's requests 2 s, and withdraws a snapshot 4 s
     /// (`MAX_READ_LAG_SECS`) after its last refresh. A poll slower than the interval is followed by
     /// the next as soon as it answers, so a slow node is read as often as it answers and no more.
     ///
@@ -438,10 +446,16 @@ impl EfficientPropFeedBuilder {
     /// block. Between two blocks that is every poll but the ones a state URL answers a new update
     /// on, and each of those is the header and the doors' `eth_call`s alone. On BNB Chain every
     /// poll reads the gas price beside, and with more than eight approved desks a poll reads the
-    /// words of the next eight until it has read each desk's at that head.
-    pub fn default_feed_config() -> HttpFeedConfig {
+    /// words of the next eight until it has read each desk's at that head. At 100 ms the polls that
+    /// find nothing changed there make up to 20 calls a second, and each state URL is sent ten
+    /// POSTs a second.
+    pub fn default_feed_config(chain: Chain) -> HttpFeedConfig {
         HttpFeedConfig {
-            poll_interval: Duration::from_millis(250),
+            poll_interval: if chain == Chain::Bsc {
+                BNB_POLL_INTERVAL
+            } else {
+                DEFAULT_POLL_INTERVAL
+            },
             request_timeout: Duration::from_secs(2),
             max_snapshot_age: Some(Duration::from_secs(MAX_READ_LAG_SECS)),
             ..default_http_feed_config()
@@ -990,6 +1004,7 @@ impl EfficientPropBookAssembler {
                         "skipping side whose life ends too soon for a route to be sent and land: its \
                          print lapses, or its word or depth runs out"
                     );
+                    telemetry::record_side_ending_too_soon();
                     return (Ladder::from_samples(&[], None), None);
                 }
                 deadline = Some(Deadline::at_unix_ms(deadline_ms, now_ms));
@@ -4451,16 +4466,29 @@ mod tests {
         assert_eq!(after_polls(&source, 3).await, ids([1, 2]));
     }
 
-    /// A new feed polls every 250 ms, which the caller may change.
-    #[test]
-    fn the_feed_polls_every_250_ms_by_default() {
-        let builder = EfficientPropFeedBuilder::new(book_config(), "http://node".to_string());
-        assert_eq!(builder.feed_config.poll_interval, Duration::from_millis(250));
+    /// A new feed polls every 250 ms, and on BNB Chain, where a side good for one block alone must
+    /// be published within about 300 ms of the head, every 100 ms.
+    #[rstest]
+    #[case::ethereum(Chain::Ethereum, 250)]
+    #[case::base(Chain::Base, 250)]
+    #[case::arbitrum(Chain::Arbitrum, 250)]
+    #[case::robinhood(Chain::Robinhood, 250)]
+    #[case::bnb(Chain::Bsc, 100)]
+    fn a_new_feed_polls_at_its_chains_interval(#[case] chain: Chain, #[case] interval_ms: u64) {
+        let config = BookFeedConfig { chain, ..book_config() };
 
-        let feed = builder
+        let builder = EfficientPropFeedBuilder::new(config, "http://node".to_string());
+
+        assert_eq!(builder.feed_config.poll_interval, Duration::from_millis(interval_ms));
+    }
+
+    /// The caller may set how often a feed polls.
+    #[test]
+    fn a_feed_polls_at_the_interval_its_caller_sets() {
+        let feed = EfficientPropFeedBuilder::new(book_config(), "http://node".to_string())
             .feed_config(HttpFeedConfig {
                 poll_interval: Duration::from_secs(1),
-                ..EfficientPropFeedBuilder::default_feed_config()
+                ..EfficientPropFeedBuilder::default_feed_config(Chain::Base)
             })
             .build()
             .unwrap();
@@ -4523,7 +4551,7 @@ mod tests {
     #[case::snapshots_never_withdrawn(|builder: EfficientPropFeedBuilder| {
         builder.feed_config(HttpFeedConfig {
             max_snapshot_age: None,
-            ..EfficientPropFeedBuilder::default_feed_config()
+            ..EfficientPropFeedBuilder::default_feed_config(Chain::Base)
         })
     })]
     #[case::too_many_sizes(|builder: EfficientPropFeedBuilder| builder.rungs(MAX_RUNGS + 1))]
@@ -8015,20 +8043,22 @@ mod tests {
             }
 
             /// A poll ending too late for a route to land before the next block is sealed serves
-            /// no side of a listing that does not carry.
-            #[tokio::test]
-            async fn a_bnb_poll_too_late_for_the_next_block_serves_nothing() {
-                let listing = FakeListing::ethereum(1);
+            /// no side of a listing that does not carry, and counts each of the two it leaves out.
+            #[test]
+            fn a_bnb_poll_too_late_for_the_next_block_serves_nothing() {
+                let counter = counted(async {
+                    let books = bnb_fetch(
+                        FakeNode::bnb(vec![FakeListing::ethereum(1)]),
+                        vec![bnb_map(&[(1, false)])],
+                        HEAD_MS + 320,
+                    )
+                    .await
+                    .unwrap();
 
-                let books = bnb_fetch(
-                    FakeNode::bnb(vec![listing]),
-                    vec![bnb_map(&[(1, false)])],
-                    HEAD_MS + 320,
-                )
-                .await
-                .unwrap();
+                    assert!(books.is_empty());
+                });
 
-                assert!(books.is_empty());
+                assert_eq!(counter("efficient_prop_sides_ending_too_soon_total", None), 2);
             }
 
             /// A side's life is timed from the head's milliseconds by the chain's 450 ms blocks, so

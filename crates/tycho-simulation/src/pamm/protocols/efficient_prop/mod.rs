@@ -247,12 +247,12 @@
 //!
 //! A fill walks the listing's depth, so after another taker's fill the door quotes a larger input
 //! further down its ladder, at up to the next rung's offset less, until the next poll reads it: a
-//! poll interval (250 ms by default), or up to the snapshot's age limit while polls fail. The feed
-//! watches no fill or post logs, so a book may quote that much over the door in that time: a route
-//! priced from it is paid that much less, within the caller's slippage, or reverts at the router's
-//! minimum output. A route sized near the side's limit can find less left than its input. The door
-//! fills an input whole or refuses it, so no slippage saves that route: sent direct it reverts, and
-//! through the fallback router it trades on the pool the solver named.
+//! poll interval (250 ms by default, 100 ms on BNB Chain), or up to the snapshot's age limit while
+//! polls fail. The feed watches no fill or post logs, so a book may quote that much over the door
+//! in that time: a route priced from it is paid that much less, within the caller's slippage, or
+//! reverts at the router's minimum output. A route sized near the side's limit can find less left
+//! than its input. The door fills an input whole or refuses it, so no slippage saves that route:
+//! sent direct it reverts, and through the fallback router it trades on the pool the solver named.
 //!
 //! Two listings of one pool share its custody: each door's samples reach the whole of what the
 //! pool holds of the token it pays, and no book shows the other's claim on it. A route that fills
@@ -614,10 +614,10 @@
 //! lives through the block after, less the landing allowance (100 ms by default,
 //! [`EfficientPropFeedBuilder::landing_allowance`]): a route must reach the BAP-710 block door's
 //! builder before it seals the block. A side is served only where 50 ms of that remain, so a poll
-//! serves the next block alone only where it answers within about 300 ms of the head. Such a side
-//! is served until 350 ms after the head, so a solver taking it at its last moment has the landing
-//! allowance, about 100 ms, to reach the builder before the block seals; no taker's route was
-//! measured against it. A
+//! serves the next block alone only where it answers within about 300 ms of the head, which is why
+//! the feed polls every 100 ms there by default. Such a side is served until 350 ms after the head,
+//! so a solver taking it at its last moment has the landing allowance, about 100 ms, to reach the
+//! builder before the block seals; no taker's route was measured against it. A
 //! route that misses its block lands without the maker's update and the door refuses it
 //! (`NoWord`): a bundle costs nothing, a public transaction its gas. A node whose latest block is
 //! more than a second and the lag allowance (4 s) behind the poll's start has stalled.
