@@ -6056,10 +6056,10 @@ mod tests {
         #[rstest]
         #[case::ethereum_without_a_state_url(Chain::Ethereum, &[])]
         #[case::ethereum_with_a_state_url_that_is_not_one(Chain::Ethereum, &["state"])]
-        #[case::base_with_a_state_url(Chain::Base, &["http://state"])]
-        #[case::arbitrum_with_a_state_url(Chain::Arbitrum, &["http://state"])]
-        #[case::robinhood_with_a_state_url(Chain::Robinhood, &["http://state"])]
-        #[case::another_chain(Chain::Polygon, &["http://state"])]
+        #[case::base_with_a_state_url(Chain::Base, &["https://state"])]
+        #[case::arbitrum_with_a_state_url(Chain::Arbitrum, &["https://state"])]
+        #[case::robinhood_with_a_state_url(Chain::Robinhood, &["https://state"])]
+        #[case::another_chain(Chain::Polygon, &["https://state"])]
         fn the_builder_refuses_a_chain_and_state_urls_that_do_not_fit(
             #[case] chain: Chain,
             #[case] urls: &[&str],
@@ -8851,6 +8851,7 @@ mod tests {
                             .unwrap()
                             .source;
                     source.clock = Arc::new(|| NOW_MS);
+                    known(&source);
 
                     let started = std::time::Instant::now();
                     let snapshot = source.fetch().await.unwrap();
@@ -9436,7 +9437,7 @@ mod tests {
             #[case] refused: Option<&str>,
         ) {
             let builder = preset(BookFeedConfig { chain, ..book_config() }, "http://node".into())
-                .state_urls(["http://state".to_string()]);
+                .state_urls(["https://state".to_string()]);
 
             let built = path(builder).build();
 
@@ -9464,7 +9465,7 @@ mod tests {
         #[case::bnb_on_robinhood(EfficientPropFeedBuilder::bnb as Preset, Chain::Robinhood)]
         fn a_preset_does_not_build_for_another_chain(#[case] preset: Preset, #[case] chain: Chain) {
             let config = BookFeedConfig { chain, ..book_config() };
-            let state_urls = ["http://state".to_string()]
+            let state_urls = ["https://state".to_string()]
                 .into_iter()
                 .filter(|_| matches!(chain, Chain::Ethereum | Chain::Bsc));
 
@@ -9629,6 +9630,7 @@ mod tests {
                 .unwrap()
                 .source;
             source.clock = Arc::new(move || now);
+            known(&source);
 
             source
                 .fetch()
@@ -9750,6 +9752,7 @@ mod tests {
                 .unwrap()
                 .source;
             source.clock = Arc::new(move || now);
+            known(&source);
             let runs = |implementation: Address| {
                 let mut node = node.lock().unwrap();
                 node.implementation = implementation;
