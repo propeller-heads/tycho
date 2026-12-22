@@ -76,12 +76,20 @@ Pitfalls that burned earlier integrations:
 11. **How quotes are checked**: the venue's own quote function (an independent oracle through
     `eth_call`), checked against a real swap; golden vectors: real swaps in both directions, near
     capacity, and around mutation events.
-11a. **Gas**: per direction and chain, the gas of the swap as the executor will call it, measured
-    on about 20 traced real swaps: the venue call's frame (`gasUsed` of that call in a
-    `callTracer` trace) plus the cold access to the venue when the transaction had not touched it
-    yet. Record the maximum with its transaction, and the median. The simulation's gas figure is
-    that maximum plus 5%, rounded up to the next 100; a probe on a fork is a reproducible check
-    of the measurement, not its source.
+11a. **Gas**: per direction and chain, the gas of the venue call as the executor will make it
+    (`gas-measured-as-engine-calls-it` in `.claude/knowledge/verification.md`). Pick about 20 real
+    swaps per direction, of different sizes. Re-run each venue call on its own, not inside its
+    original transaction, where earlier steps may have warmed the state it reads:
+    - `debug_traceCall` with `callTracer`, from the TychoRouter address, on the state of the block
+      before the swap, with state overrides for the router's balance and allowance.
+    - From the `gasUsed` of the top call, subtract the transaction's own cost (21,000 plus the
+      calldata gas) and add 2,600 for the cold access to the venue: the target of a traced call
+      starts warm, but the router pays for it.
+    - A swap that reverts this way is reported with its reason, not dropped.
+
+    Record the maximum with its transaction, and the median. The simulation's gas figure is that
+    maximum plus 5%, rounded up to the next 100. The 5% is a margin for swaps costlier than the
+    sample, not a measured quantity.
 12. **Test range**: a block range on one chain that meets this skill's own coverage target, which
     the harness does not check: at least 20 blocks in which an expected component changes, every
     expected component changing in at least 2 blocks, at least 100 execution checks in total and 10
