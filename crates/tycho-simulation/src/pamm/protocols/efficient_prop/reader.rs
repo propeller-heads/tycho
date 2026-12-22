@@ -53,6 +53,7 @@ use alloy::{
     sol_types::{SolCall, SolValue},
     transports::TransportError,
 };
+use futures::future::try_join_all;
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
@@ -170,8 +171,8 @@ const MS_PRECOMPILE: Address = address!("000000000000000000000000000000000000007
 /// read rides beside it. Measured on the first Ethereum pool (Morpho Blue, three positions): a
 /// routed quote 563k to 684k, a refused one up to 740k, a plan 107k, so a full call of routed
 /// quotes is about 36M, inside the 50M most nodes grant an `eth_call` by default. A pool on a
-/// dearer lender spends its own; a chunk the node's `eth_call` gas cap starves fails the poll, as
-/// any refused chunk does.
+/// dearer lender may spend more: a chunk that runs out of the node's gas is asked again, each
+/// contract's calls apart (see [`DoorsReader::chunk_answers`]).
 pub(super) const CALLS_PER_MULTICALL: usize = 48;
 
 /// The tip word's bit that asks the front's tip-taking `quoteFrom` for the credit route's planned
@@ -849,12 +850,16 @@ impl FrontClock {
     }
 }
 
-/// One `aggregate3` call of a batch: awaiting its answer, with how many calls it carries and the
-/// key it is kept under where its block is named by hash, or answered already at that block.
+/// One `aggregate3` of a batch: sent, with the key its answer is kept under where its block is
+/// named by hash, or answered already at that block.
 enum SentChunk {
-    Sent { waiter: Waiter<AlloyBytes>, count: usize, key: Option<B256> },
+    Sent(Option<B256>),
     Kept(Vec<Call3Result>),
 }
+
+/// The node's answer to one `aggregate3`, and how many calls it answers beside the reads of the
+/// front's clock that open it.
+type RawAnswer = (usize, Result<AlloyBytes, TransportError>);
 
 /// One storage word of a batch: awaiting its answer, or answered already at its block.
 enum SentWord {
@@ -1167,6 +1172,20 @@ fn refuses_the_form(error: &TransportError) -> bool {
     error
         .as_error_resp()
         .is_some_and(|payload| FORM_REFUSED_CODES.contains(&payload.code))
+}
+
+/// Whether a node's `error` says an `eth_call` ran out of the gas the node grants one: the EVM's
+/// halt, `out of gas` on geth and reth, alone or with more beside it, `OutOfGas` elsewhere.
+fn out_of_gas(error: &TransportError) -> bool {
+    error
+        .as_error_resp()
+        .is_some_and(|payload| {
+            payload
+                .message
+                .replace(' ', "")
+                .to_ascii_lowercase()
+                .contains("outofgas")
+        })
 }
 
 /// A next-block read's doors as sampled, and what they were asked on.
@@ -3796,7 +3815,9 @@ impl DoorsReader {
     /// the front's clock there. The group's answers are `None` where the node refused the override,
     /// or where any of its calls ran at another moment on the front's clock than the override's:
     /// a node that ignores the override, or applies only part of it. A storage word the node does
-    /// not answer is its error, for the caller to judge. Any other failure fails the batch.
+    /// not answer is its error, for the caller to judge. Calls to one contract that run out of the
+    /// node's gas on their own (see [`Self::chunk_answers`]) are answered as calls that failed,
+    /// unless the node answered nothing else. Any other failure fails the batch.
     ///
     /// Where `state` is given, each group under a block override runs under it as the state
     /// override: the next block's state map, on a chain whose builders land makers' updates.
@@ -3890,6 +3911,7 @@ impl DoorsReader {
         let client = self.provider.client();
         let mut batch = BatchRequest::new(client);
         let mut asked = 0usize;
+        let mut raws = Vec::new();
         let mut sent: Vec<(Option<At>, usize, Vec<SentChunk>)> = Vec::new();
         for group in &groups {
             let mut waiters = Vec::new();
@@ -3911,28 +3933,10 @@ impl DoorsReader {
                     waiters.push(SentChunk::Kept(answers));
                     continue;
                 }
-                let request = TransactionRequest::default()
-                    .to(MULTICALL3_ADDRESS)
-                    .input(TransactionInput::new(input));
-                let waiter = match group.at {
-                    None => batch.add_call::<_, AlloyBytes>("eth_call", &(request, block)),
-                    Some(at) => batch.add_call::<_, AlloyBytes>(
-                        "eth_call",
-                        &(
-                            request,
-                            block,
-                            state.map_or_else(|| state_override(&at), Clone::clone),
-                            BlockOverride {
-                                number: U64::from(at.number),
-                                time: U64::from(at.time),
-                                prev_randao: at.prev_randao(),
-                            },
-                        ),
-                    ),
-                }
-                .map_err(|e| self.connection_error("multicall", e))?;
+                let waiter = self.add_aggregate(&mut batch, input, block, group.at, state)?;
                 asked += 1;
-                waiters.push(SentChunk::Sent { waiter, count: chunk.len(), key });
+                raws.push(self.chunk_answers(waiter, chunk, checks.len(), block, group.at, state));
+                waiters.push(SentChunk::Sent(key));
             }
             sent.push((group.at, checks.len(), waiters));
         }
@@ -4080,54 +4084,77 @@ impl DoorsReader {
             })
             .zip(parent_ms)
             .and_then(|(head_ms, parent_ms)| head_ms.checked_sub(parent_ms));
+        let mut raws = try_join_all(raws).await?.into_iter();
         let mut answers = Vec::with_capacity(sent.len());
+        let (mut ran_out, mut answered) = (None, false);
         for (at, checks, waiters) in sent {
             let mut group = Vec::new();
             let mut honoured = true;
             for chunk in waiters {
-                let (waiter, count, key) = match chunk {
+                let key = match chunk {
                     SentChunk::Kept(answers) => {
+                        answered = true;
                         group.extend(answers);
                         continue;
                     }
-                    SentChunk::Sent { waiter, count, key } => (waiter, count, key),
+                    SentChunk::Sent(key) => key,
                 };
-                let raw = match waiter.await {
-                    Ok(raw) => raw,
-                    Err(e) if at.is_some() => {
-                        note(&e);
-                        debug!(error = %self.connection_error("overridden multicall", e), "block override refused");
-                        honoured = false;
-                        continue;
+                let raws = raws.next().unwrap_or_default();
+                // Kept only as the chunk's one answer.
+                let key = key.filter(|_| raws.len() == 1);
+                for (count, raw) in raws {
+                    let raw = match raw {
+                        Ok(raw) => raw,
+                        Err(e) if out_of_gas(&e) => {
+                            let error = self.connection_error("multicall", e);
+                            debug!(%error, "one contract's calls pass the node's gas: read as failed");
+                            let failed =
+                                Call3Result { success: false, returnData: AlloyBytes::new() };
+                            group.extend(vec![failed; count]);
+                            ran_out = Some(error);
+                            continue;
+                        }
+                        Err(e) if at.is_some() => {
+                            note(&e);
+                            debug!(error = %self.connection_error("overridden multicall", e), "block override refused");
+                            honoured = false;
+                            continue;
+                        }
+                        Err(e) => {
+                            note(&e);
+                            return Err(self.connection_error("multicall", e));
+                        }
+                    };
+                    answered = true;
+                    let count = checks + count;
+                    let chunk = aggregate3Call::abi_decode_returns(&raw).map_err(|e| {
+                        FeedError::Parsing(format!("Efficient PropAMM multicall: {e}"))
+                    })?;
+                    if chunk.len() != count {
+                        return Err(FeedError::Parsing(format!(
+                            "Efficient PropAMM multicall answered {} of {count} calls",
+                            chunk.len()
+                        )));
                     }
-                    Err(e) => {
-                        note(&e);
-                        return Err(self.connection_error("multicall", e));
+                    if let Some(key) = key {
+                        keep(&|kept| {
+                            kept.calls.insert(key, chunk.clone());
+                        });
                     }
-                };
-                let chunk = aggregate3Call::abi_decode_returns(&raw)
-                    .map_err(|e| FeedError::Parsing(format!("Efficient PropAMM multicall: {e}")))?;
-                if chunk.len() != count {
-                    return Err(FeedError::Parsing(format!(
-                        "Efficient PropAMM multicall answered {} of {count} calls",
-                        chunk.len()
-                    )));
-                }
-                if let Some(key) = key {
-                    keep(&|kept| {
-                        kept.calls.insert(key, chunk.clone());
-                    });
-                }
-                let mut chunk = chunk.into_iter();
-                if let Some(at) = at {
-                    let checks: Vec<_> = chunk.by_ref().take(checks).collect();
-                    if !runs_at(&checks, &at, clock) {
-                        honoured = false;
+                    let mut chunk = chunk.into_iter();
+                    if let Some(at) = at {
+                        let checks: Vec<_> = chunk.by_ref().take(checks).collect();
+                        if !runs_at(&checks, &at, clock) {
+                            honoured = false;
+                        }
                     }
+                    group.extend(chunk);
                 }
-                group.extend(chunk);
             }
             answers.push(honoured.then_some(group));
+        }
+        if let Some(error) = ran_out.filter(|_| !answered) {
+            return Err(error);
         }
         let mut read = Vec::with_capacity(words.len());
         for (place, word) in words {
@@ -4172,6 +4199,79 @@ impl DoorsReader {
         } else {
             call(MULTICALL3_ADDRESS, getBlockNumberCall {}.abi_encode())
         }
+    }
+
+    /// Adds to `batch` an `aggregate3` of calldata `input` at `block`, or where `at` is given
+    /// under its block override and the state override `state`, else that of its sub-second.
+    fn add_aggregate(
+        &self,
+        batch: &mut BatchRequest<'_>,
+        input: AlloyBytes,
+        block: BlockId,
+        at: Option<At>,
+        state: Option<&serde_json::Value>,
+    ) -> Result<Waiter<AlloyBytes>, FeedError> {
+        let request = TransactionRequest::default()
+            .to(MULTICALL3_ADDRESS)
+            .input(TransactionInput::new(input));
+        match at {
+            None => batch.add_call::<_, AlloyBytes>("eth_call", &(request, block)),
+            Some(at) => batch.add_call::<_, AlloyBytes>(
+                "eth_call",
+                &(
+                    request,
+                    block,
+                    state.map_or_else(|| state_override(&at), Clone::clone),
+                    BlockOverride {
+                        number: U64::from(at.number),
+                        time: U64::from(at.time),
+                        prev_randao: at.prev_randao(),
+                    },
+                ),
+            ),
+        }
+        .map_err(|e| self.connection_error("multicall", e))
+    }
+
+    /// What the node answers to `waiter`, a sent `aggregate3` of `calls`, the first `checks` of
+    /// them its reads of the front's clock: one answer to them all. Where it ran out of the gas the
+    /// node grants an `eth_call`, one answer to each run of calls to one contract instead, each
+    /// asked again after the same reads in an `aggregate3` of its own, all in one more JSON-RPC
+    /// batch: a listing whose door costs that much takes no other listing's answers with it.
+    async fn chunk_answers(
+        &self,
+        waiter: Waiter<AlloyBytes>,
+        calls: Vec<Call3>,
+        checks: usize,
+        block: BlockId,
+        at: Option<At>,
+        state: Option<&serde_json::Value>,
+    ) -> Result<Vec<RawAnswer>, FeedError> {
+        let raw = waiter.await;
+        let (checks, calls) = calls.split_at(checks);
+        let runs: Vec<_> = calls
+            .chunk_by(|a, b| a.target == b.target)
+            .collect();
+        if runs.len() < 2 || !raw.as_ref().is_err_and(out_of_gas) {
+            return Ok(vec![(calls.len(), raw)]);
+        }
+        let mut batch = BatchRequest::new(self.provider.client());
+        let mut waiters = Vec::with_capacity(runs.len());
+        for &run in &runs {
+            let input = aggregate3Call { calls: [checks, run].concat() }
+                .abi_encode()
+                .into();
+            waiters.push(self.add_aggregate(&mut batch, input, block, at, state)?);
+        }
+        batch
+            .send()
+            .await
+            .map_err(|e| self.connection_error("batch", e))?;
+        let mut answers = Vec::with_capacity(runs.len());
+        for (run, waiter) in runs.iter().zip(waiters) {
+            answers.push((run.len(), waiter.await));
+        }
+        Ok(answers)
     }
 
     /// The calls that open each `aggregate3` run under a block override, from which the front's
