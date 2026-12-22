@@ -1482,17 +1482,20 @@ mod tests {
         );
     }
 
-    /// A token whose probe, ten to its decimals and twelve more, passes 256 bits is refused at
-    /// build, not wrapped in the reader.
+    /// A token whose probe, ten to its decimals and twelve more, passes 256 bits is taken as one
+    /// the token list lacks, not wrapped in the reader: the listings that trade it are not served,
+    /// and every other is. Anyone can deploy such a token, so one in the caller's list must not
+    /// keep the feed from being built.
     #[rstest]
     #[case::at_the_most(65, true)]
     #[case::one_over(66, false)]
-    fn the_builder_refuses_a_token_whose_probe_does_not_fit(
+    #[tokio::test]
+    async fn a_token_whose_probe_does_not_fit_costs_its_own_listings_alone(
         #[case] decimals: u32,
-        #[case] builds: bool,
+        #[case] served: bool,
     ) {
         let mut config = book_config();
-        let address = Bytes::from([0x42; 20]);
+        let address = bytes(cbbtc_address());
         let mut tokens = (*config.tokens).clone();
         tokens.insert(
             address.clone(),
@@ -1507,14 +1510,16 @@ mod tests {
             ),
         );
         config.tokens = Arc::new(tokens);
+        let mut big = FakeListing::weth_usdc(2);
+        big.base = cbbtc_address();
+        let big_id = door_component_id(&address, &bytes(usdc_address()), &bytes(door_of(2)));
 
-        let built = base_builder(config, "http://node".to_string()).build_path();
+        let books = fetch(FakeNode::new(vec![FakeListing::weth_usdc(1), big]), config)
+            .await
+            .unwrap();
 
-        match (builds, built) {
-            (true, Ok(_)) => {}
-            (false, Err(FeedError::InvalidInput(m))) => assert!(m.contains("decimals"), "{m}"),
-            (_, other) => panic!("builds is {builds}, the builder gave {:?}", other.err()),
-        }
+        assert!(books.contains_key(&id(1).to_string()));
+        assert_eq!(books.contains_key(&big_id.to_string()), served);
     }
 
     /// One book per open door, labelled for the generic pAMM encoder with the door, priced
