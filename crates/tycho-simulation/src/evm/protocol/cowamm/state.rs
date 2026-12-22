@@ -14,11 +14,7 @@ use tycho_common::{
 };
 
 use crate::evm::protocol::{
-    cowamm::{
-        bmath::*,
-        constants::{BONE, MAX_IN_RATIO},
-        error::CowAMMError,
-    },
+    cowamm::{bmath::*, constants::MAX_IN_RATIO, error::CowAMMError},
     safe_math::{safe_add_u256, safe_div_u256, safe_mul_u256, safe_sub_u256},
     u256_num::{biguint_to_uint, u256_to_biguint, u256_to_f64},
 };
@@ -104,6 +100,30 @@ impl CowAMMState {
 
     fn weight_b(&self) -> U256 {
         self.token_b.2
+    }
+
+    /// The share of the pool's value one base unit of `token` stands for, times the total weight.
+    ///
+    /// A weighted pool holds each token at `weight / total_weight` of its value, and the LP supply
+    /// is worth all of it.
+    fn share_per_unit(&self, token: &Bytes) -> Result<f64, SimulationError> {
+        let (weight, amount) = if token == self.token_a_addr() {
+            (self.weight_a(), self.liquidity_a())
+        } else if *token == self.token_b.0 {
+            (self.weight_b(), self.liquidity_b())
+        } else if *token == self.address {
+            (safe_add_u256(self.weight_a(), self.weight_b())?, self.lp_token_supply)
+        } else {
+            return Err(SimulationError::FatalError(format!(
+                "spot_price: {token} is not in the pool"
+            )));
+        };
+        if weight.is_zero() || amount.is_zero() {
+            return Err(SimulationError::RecoverableError(format!(
+                "spot_price: the pool holds no {token}"
+            )));
+        }
+        Ok(u256_to_f64(weight)? / u256_to_f64(amount)?)
     }
 
     /// Calculates the proportion of tokens a user receives when exiting the pool by burning LP
@@ -399,60 +419,17 @@ impl ProtocolSim for CowAMMState {
     fn fee(&self) -> f64 {
         COWAMM_FEE
     }
-    /// Calculates a f64 representation of base token price in the AMM.
-    /// ********************************************************************************************
-    /// ** calcSpotPrice
-    /// // sP = spotPrice
-    /// // bI = tokenBalanceIn                ( bI / wI )         1
-    /// // bO = tokenBalanceOut         sP =  -----------  *  ----------
-    /// // wI = tokenWeightIn                 ( bO / wO )     ( 1 - sF )
-    /// // wO = tokenWeightOut
-    /// // sF = swapFee
-    /// // *************************************************************************************
-    /// *********/
+    /// The price of `base` in `quote`, for any two of token A, token B and the LP token.
+    ///
+    /// Swaps, joins and exits charge no fee ([`Self::fee`]), so the price is the same whether
+    /// `base` is bought or sold. It is the ratio of the two tokens' pool shares per unit, see
+    /// `CowAMMState::share_per_unit`.
     fn spot_price(&self, base: &Token, quote: &Token) -> Result<f64, SimulationError> {
-        let (bal_in, weight_in) = if base.address == *self.token_a_addr() {
-            (self.liquidity_a(), self.weight_a())
-        } else if base.address == self.token_b.0 {
-            (self.liquidity_b(), self.weight_b())
-        } else {
-            return Err(SimulationError::FatalError(
-                "spot_price base token not in pool".to_string(),
-            ));
-        };
-
-        let (bal_out, weight_out) = if quote.address == *self.token_a_addr() {
-            (self.liquidity_a(), self.weight_a())
-        } else if quote.address == self.token_b.0 {
-            (self.liquidity_b(), self.weight_b())
-        } else {
-            return Err(SimulationError::FatalError(
-                "spot_price quote token not in pool".to_string(),
-            ));
-        };
-
-        let numer = bdiv(bal_in, weight_in).map_err(|err| {
-            SimulationError::FatalError(format!(
-                "Error in numerator bdiv(balance_base / weight_base): {err:?}"
-            ))
-        })?;
-        let denom = bdiv(bal_out, weight_out).map_err(|err| {
-            SimulationError::FatalError(format!(
-                "Error in denominator bdiv(balance_quote / weight_quote): {err:?}"
-            ))
-        })?;
-
-        let ratio = bmul(
-            bdiv(numer, denom).map_err(|err| {
-                SimulationError::FatalError(format!("Error in (numer / denom): {err:?}"))
-            })?,
-            BONE,
-        )
-        .map_err(|err| {
-            SimulationError::FatalError(format!("Error in bmul(ratio * scale): {err:?}"))
-        })?;
-
-        u256_to_f64(ratio)
+        let raw_price =
+            self.share_per_unit(&base.address)? / self.share_per_unit(&quote.address)?;
+        let base_unit = u256_to_f64(U256::from(10).pow(U256::from(base.decimals)))?;
+        let quote_unit = u256_to_f64(U256::from(10).pow(U256::from(quote.decimals)))?;
+        Ok(raw_price * base_unit / quote_unit)
     }
 
     fn get_amount_out(
@@ -526,11 +503,11 @@ impl ProtocolSim for CowAMMState {
             .map_err(|e| SimulationError::FatalError(format!("amount_out error: {e:?}")))?;
 
             if is_token_a_swap_in {
-                new_state.token_a.1 = safe_sub_u256(new_state.liquidity_a(), amount_to_swap)?;
-                new_state.token_b.1 = safe_add_u256(new_state.liquidity_b(), amount_out)?;
+                new_state.token_a.1 = safe_add_u256(new_state.liquidity_a(), amount_to_swap)?;
+                new_state.token_b.1 = safe_sub_u256(new_state.liquidity_b(), amount_out)?;
             } else {
-                new_state.token_b.1 = safe_sub_u256(new_state.liquidity_b(), amount_to_swap)?;
-                new_state.token_a.1 = safe_add_u256(new_state.liquidity_a(), amount_out)?;
+                new_state.token_b.1 = safe_add_u256(new_state.liquidity_b(), amount_to_swap)?;
+                new_state.token_a.1 = safe_sub_u256(new_state.liquidity_a(), amount_out)?;
             }
 
             let total_trade_amount = if is_token_a_swap_in {
@@ -703,11 +680,11 @@ impl ProtocolSim for CowAMMState {
         .map_err(|e| SimulationError::FatalError(format!("amount_out error: {e:?}")))?;
 
         if is_token_a_in {
-            new_state.token_a.1 = safe_sub_u256(new_state.liquidity_a(), amount_in)?;
-            new_state.token_b.1 = safe_add_u256(new_state.liquidity_b(), amount_out)?;
+            new_state.token_a.1 = safe_add_u256(new_state.liquidity_a(), amount_in)?;
+            new_state.token_b.1 = safe_sub_u256(new_state.liquidity_b(), amount_out)?;
         } else {
-            new_state.token_b.1 = safe_sub_u256(new_state.liquidity_b(), amount_in)?;
-            new_state.token_a.1 = safe_add_u256(new_state.liquidity_a(), amount_out)?;
+            new_state.token_b.1 = safe_add_u256(new_state.liquidity_b(), amount_in)?;
+            new_state.token_a.1 = safe_sub_u256(new_state.liquidity_a(), amount_out)?;
         }
 
         Ok(GetAmountOutResult {
@@ -995,11 +972,11 @@ mod tests {
 
         assert_eq!(
             new_state.liquidity_a(),
-            safe_sub_u256(liq_a, biguint_to_uint(&amount_in).unwrap()).unwrap()
+            safe_add_u256(liq_a, biguint_to_uint(&amount_in).unwrap()).unwrap()
         );
         assert_eq!(
             new_state.liquidity_b(),
-            safe_add_u256(liq_b, biguint_to_uint(&expected_out).unwrap()).unwrap()
+            safe_sub_u256(liq_b, biguint_to_uint(&expected_out).unwrap()).unwrap()
         );
 
         // Original state unchanged
@@ -1153,25 +1130,116 @@ mod tests {
         assert!(matches!(err, SimulationError::FatalError(_)));
     }
 
-    #[rstest]
-    #[case(244752492017f64)]
-    fn test_spot_price(#[case] expected: f64) {
-        let (t0, _, _, _, _, t5, _) = create_test_tokens();
+    /// Every price is what a small trade pays, in both argument orders, for a pool whose tokens
+    /// differ in decimals and weight.
+    #[test]
+    fn spot_price_matches_a_small_trade_in_every_direction() {
+        let token = |address: &str, symbol: &str, decimals: u32| {
+            Token::new(
+                &Bytes::from_str(address).unwrap(),
+                symbol,
+                decimals,
+                0,
+                &[Some(10_000)],
+                Chain::Ethereum,
+                100,
+            )
+        };
+        let weth = token("0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2", "WETH", 18);
+        let usdc = token("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48", "USDC", 6);
+        let lp = token("0x9bd702E05B9c97E4A4a3E47Df1e0fe7A0C26d2F1", "LP", 18);
+        // 80/20 with 1,000 WETH and 1,000,000 USDC: 1 WETH costs 4,000 USDC.
+        let state = CowAMMState::new(
+            lp.address.clone(),
+            weth.address.clone(),
+            usdc.address.clone(),
+            U256::from(1_000u64) * U256::from(10u64).pow(U256::from(18u64)),
+            U256::from(1_000_000_000_000u64),
+            lp.address.clone(),
+            U256::from(500u64) * U256::from(10u64).pow(U256::from(18u64)),
+            U256::from(4u64) * U256::from(10u64).pow(U256::from(18u64)),
+            U256::from(10u64).pow(U256::from(18u64)),
+            0,
+        );
+        assert_ulps_eq!(state.spot_price(&weth, &usdc).unwrap(), 4_000f64, max_ulps = 8);
+        // The pool is worth 5,000,000 USDC, over 500 LP tokens.
+        assert_ulps_eq!(state.spot_price(&lp, &usdc).unwrap(), 10_000f64, max_ulps = 8);
+
+        for (sold, bought) in
+            [(&weth, &usdc), (&usdc, &weth), (&weth, &lp), (&usdc, &lp), (&lp, &weth), (&lp, &usdc)]
+        {
+            let pair = format!("{} -> {}", sold.symbol, bought.symbol);
+            // 1 USDC, or 1e-3 of the other tokens.
+            let amount_in = if sold == &usdc { 1_000_000u64 } else { 10u64.pow(15) };
+            let amount_out = state
+                .get_amount_out(BigUint::from(amount_in), sold, bought)
+                .unwrap()
+                .amount;
+            let units = |amount: &BigUint, token: &Token| {
+                amount.to_f64().unwrap() / token.one().to_f64().unwrap()
+            };
+            let executed = units(&amount_out, bought) / units(&BigUint::from(amount_in), sold);
+
+            let price = state.spot_price(sold, bought).unwrap();
+            assert!((price / executed - 1.0).abs() < 1e-4, "{pair}: {price} against {executed}");
+            let inverse = state.spot_price(bought, sold).unwrap();
+            assert!((price * inverse - 1.0).abs() < 1e-12, "{pair}: {price} * {inverse}");
+        }
+    }
+
+    /// The pool keeps what it is sold: selling the same amount again pays less, in every direction.
+    #[test]
+    fn a_second_sale_pays_less() {
+        let (cow, wsteth, lp, _, _, _, _) = create_test_tokens();
+        let ether = |amount: u64| U256::from(amount) * U256::from(10u64).pow(U256::from(18u64));
+        let state = CowAMMState::new(
+            lp.address.clone(),
+            cow.address.clone(),
+            wsteth.address.clone(),
+            ether(1_000_000),
+            ether(100),
+            lp.address.clone(),
+            ether(1_000),
+            ether(1),
+            ether(1),
+            0,
+        );
+        for (sold, bought, amount) in [
+            (&cow, &wsteth, 10_000),
+            (&wsteth, &cow, 1),
+            (&lp, &cow, 10),
+            (&lp, &wsteth, 10),
+            (&cow, &lp, 10_000),
+            (&wsteth, &lp, 1),
+        ] {
+            let amount = u256_to_biguint(ether(amount));
+            let first = state
+                .get_amount_out(amount.clone(), sold, bought)
+                .unwrap();
+            let second = first
+                .new_state
+                .get_amount_out(amount, sold, bought)
+                .unwrap();
+            assert!(second.amount < first.amount, "{} -> {}", sold.symbol, bought.symbol);
+        }
+    }
+
+    #[test]
+    fn spot_price_refuses_a_token_the_pool_does_not_hold() {
+        let (t0, t1, _, t3, _, _, _) = create_test_tokens();
         let state = CowAMMState::new(
             Bytes::from("0x9bd702E05B9c97E4A4a3E47Df1e0fe7A0C26d2F1"),
             t0.address.clone(),
-            t5.address.clone(),
-            U256::from_str("81297577909021519893").unwrap(),
-            U256::from_str("332162411254631243300976822").unwrap(),
+            t1.address,
+            U256::from(1_000u64),
+            U256::from(1_000u64),
             Bytes::from("0x9bd702E05B9c97E4A4a3E47Df1e0fe7A0C26d2F1"),
-            U256::from_str("128375712183366405029").unwrap(),
-            U256::from_str("1000000000000000000").unwrap(),
-            U256::from_str("1000000000000000000").unwrap(),
+            U256::from(1_000u64),
+            U256::from(1u64),
+            U256::from(1u64),
             0,
         );
-
-        let price = state.spot_price(&t0, &t5).unwrap();
-        assert_ulps_eq!(price, expected);
+        assert!(matches!(state.spot_price(&t3, &t0), Err(SimulationError::FatalError(_))));
     }
 
     #[test]

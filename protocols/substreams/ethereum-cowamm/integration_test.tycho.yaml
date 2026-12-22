@@ -30,7 +30,7 @@ tests:
            weight_b: "0x0de0b6b3a7640000" #50
            fee: "0x0"
         creation_tx: "0x4dca0db2ac7cf0d5b8cf97cd6b2365d8aa59d0df5b29b1d3e59bc02432143b60"
-        skip_simulation: "CowAMMState has no spot price for the LP token, which the component trades"
+        skip_simulation: false
         skip_execution: true 
 
       - id: "0xf706c50513446d709f08d3e5126cd74fb6bFDA19" #AAVE/WETH
@@ -47,7 +47,7 @@ tests:
            weight_b: "0x0de0b6b3a7640000" #50
            fee: "0x0"
         creation_tx: "0x218f6657a0ea1865c51beb55b3bd99ccd0826bd668f9e78096ff3b1f88822d43"
-        skip_simulation: "CowAMMState has no spot price for the LP token, which the component trades"
+        skip_simulation: false
         skip_execution: true 
 
       - id: "0x4359a8Ea4c353d93245c0B6b8608A28Bb48A05e2" #ARB/WETH
@@ -64,7 +64,7 @@ tests:
            weight_b: "0x0de0b6b3a7640000" #50
            fee: "0x0"
         creation_tx: "0x59cb7792d348a6fc3ba19acba2292f0e836ddef786da21f7c8bba7c0cbbe5f25"
-        skip_simulation: "CowAMMState has no spot price for the LP token, which the component trades"
+        skip_simulation: false
         skip_execution: true 
 
       - id: "0x9bd702e05b9c97e4a4a3e47df1e0fe7a0c26d2f1" #COW/wstETH
@@ -81,7 +81,7 @@ tests:
            weight_b: "0x0de0b6b3a7640000"
            fee: "0x0"
         creation_tx: "0xbedc6a4b23aadc836f76001c0feac79c3603719269e917e53afae22debaddb12"
-        skip_simulation: "CowAMMState has no spot price for the LP token, which the component trades"
+        skip_simulation: false
         skip_execution: true 
 
       - id: "0xfec04c31b6099ce76c4c5d6d754a34141884fd91"
@@ -98,7 +98,7 @@ tests:
           weight_a: "0x0de0b6b3a7640000"
           fee:      "0x00"
         creation_tx: "0xdf6f141bdd44ef389c9418992ab854567192e25eec7f2bfe4f2057b4e3e9a4de"
-        skip_simulation: "CowAMMState has no spot price for the LP token, which the component trades"
+        skip_simulation: false
         # Execution happens differently and is in a separate repo because the order needs to be posted to the orderbook 
         # via cow protocol
         skip_execution: true
