@@ -1843,7 +1843,10 @@ mod tests {
     fn split_leg(leg: &BigUint, total: &BigUint) -> BigUint {
         const MAX_UINT24: u32 = 16_777_215;
         let share = leg.to_f64().unwrap() / total.to_f64().unwrap();
-        let scaled = (share * f64::from(MAX_UINT24)).round() as u32;
+        let scaled = (share * f64::from(MAX_UINT24))
+            .round()
+            .to_u32()
+            .unwrap();
         total * BigUint::from(scaled) / BigUint::from(MAX_UINT24)
     }
 
