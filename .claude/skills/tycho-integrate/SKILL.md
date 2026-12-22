@@ -1,12 +1,12 @@
 ---
-name: tycho-integrate-lite
-description: Integrate a DEX into Tycho (indexing, simulation, execution) as one reviewed PR, supervised, with a person at three gates (the spec, the design and the push). Researches the venue on chain into an evidence-backed SPEC.md, builds each layer in order with /tycho-review as the checker, and opens the PR on approval. Use when the user says "integrate <protocol> lite", "tycho-integrate-lite", or asks to resume a lite integration.
+name: tycho-integrate
+description: Integrate a DEX into Tycho (indexing, simulation, execution) as one reviewed PR, supervised, with a person at three gates (the spec, the design and the push). Researches the venue on chain into an evidence-backed SPEC.md, builds each layer in order with /tycho-review as the checker, and opens the PR on approval. Use when the user says "integrate <protocol>", "tycho-integrate", or asks to resume an integration.
 ---
 
-# tycho-integrate-lite
+# tycho-integrate
 
 ```
-/tycho-integrate-lite <protocol>    start a run, or resume the one that exists
+/tycho-integrate <protocol>    start a run, or resume the one that exists
 ```
 
 Rules come from `.claude/knowledge/`; this skill restates none of them. Before each layer, read
