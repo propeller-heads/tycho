@@ -1,3 +1,6 @@
+use std::collections::HashMap;
+
+use chrono::NaiveDateTime;
 use diesel::prelude::*;
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use tycho_common::{
@@ -6,10 +9,12 @@ use tycho_common::{
 };
 
 use crate::postgres::{
+    cache::CommittedBlock,
     instance::{
         gateway::PostgresGatewayNew, orm::ExtractionState as StoredState,
         schema::tycho::extraction_state, InstanceId,
     },
+    schema::protocol_system,
     storage_error_from_diesel,
 };
 
@@ -40,6 +45,50 @@ impl PostgresGatewayNew {
             &row.cursor.unwrap_or_default(),
             row.block_hash,
         ))
+    }
+
+    /// Returns the number and timestamp of the block the active instance of each protocol system
+    /// last saved its state at, keyed by the protocol system's name.
+    ///
+    /// The writer saves a state in the same transaction as the block data it covers, so this is
+    /// the newest block whose data is in the database for that protocol's extractor.
+    ///
+    /// A protocol system without an active instance is absent, and so is one whose active instance
+    /// has no saved state yet. This read ignores the states of inactive instances. The instance
+    /// tables have no chain: `chain` is only checked, `NotFound` when the database does not know
+    /// it. `Unexpected` for a negative block number.
+    pub async fn get_committed_blocks(
+        &self,
+        chain: &Chain,
+        conn: &mut AsyncPgConnection,
+    ) -> Result<HashMap<String, CommittedBlock>, StorageError> {
+        self.get_chain_id(chain)?;
+        let rows: Vec<(String, i64, NaiveDateTime)> = protocol_system::table
+            .inner_join(
+                extraction_state::table.on(extraction_state::instance_id
+                    .nullable()
+                    .eq(protocol_system::active_instance_id)),
+            )
+            .select((
+                protocol_system::name,
+                extraction_state::block_number,
+                extraction_state::block_ts,
+            ))
+            .load(conn)
+            .await
+            .map_err(|err| {
+                storage_error_from_diesel(err, "ExtractionState", &chain.to_string(), None)
+            })?;
+        let mut blocks = HashMap::with_capacity(rows.len());
+        for (name, number, ts) in rows {
+            let number = u64::try_from(number).map_err(|_negative| {
+                StorageError::Unexpected(format!(
+                    "Extraction state of {name} has negative block number {number}"
+                ))
+            })?;
+            blocks.insert(name, CommittedBlock { number, ts });
+        }
+        Ok(blocks)
     }
 }
 
