@@ -2268,9 +2268,12 @@ mod tests {
                 Some(POOL_CODE_VERSION_CURRENT + 1),
                 Some(u32::MAX),
             ] {
+                // The one class measured: a pool of version 5's hook pair on Ethereum.
+                let measured = (version, chain, pair) ==
+                    (Some(POOL_CODE_VERSION_CURRENT), GasChain::Ethereum, PairPlace::HookPair);
                 assert_eq!(
                     class_gas_in(CLASS_GAS_TABLE, version, chain, pair),
-                    None,
+                    measured.then(|| direction_gas(109_596, 107_457)),
                     "unmeasured class ({version:?}, {chain:?}, {pair:?}) must fail closed"
                 );
             }
