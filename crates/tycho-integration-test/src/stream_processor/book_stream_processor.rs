@@ -640,13 +640,15 @@ fn add_pamm_feeds(
                     LiquidfiFeedBuilder::new(book_config.clone(), rpc_url.to_string());
                 // Discount vouchers are optional: with a key, quote with the vouchers PancakeSwap
                 // issues to the chain's TychoRouter, the caller the swaps settle through.
-                if let (Some(api_key), Ok(router)) =
-                    (secret("LIQUIDFI_VOUCHER_API_KEY"), get_router_address(&book_config.chain))
+                let router = get_router_address(&book_config.chain)
+                    .ok()
+                    .and_then(|router| alloy::primitives::Address::try_from(router.as_ref()).ok());
+                if let (Some(api_key), Some(router)) = (secret("LIQUIDFI_VOUCHER_API_KEY"), router)
                 {
-                    info!("Quoting LiquidFi with discount vouchers for router {router}");
+                    info!(%router, "Quoting LiquidFi with discount vouchers");
                     builder = builder.with_discount_vouchers(DiscountVouchers {
                         api_key,
-                        caller: router.clone(),
+                        caller: router,
                         base_url: None,
                     });
                 }

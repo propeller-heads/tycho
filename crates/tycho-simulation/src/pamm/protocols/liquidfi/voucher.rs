@@ -54,6 +54,27 @@ const RETRY_AFTER: Duration = Duration::from_secs(60);
 /// How long the feed waits to ask again after a request failed.
 const RETRY_AFTER_FAILURE: Duration = Duration::from_secs(15);
 
+/// The least time between two vouchers for one direction. A service that issues vouchers with
+/// less than [`REFRESH_BELOW_SECS`] left would otherwise be asked again on every poll.
+const RENEW_AFTER: Duration = Duration::from_secs(15);
+
+/// How long the feed waits before it asks for a direction's voucher again.
+#[derive(Clone, Copy, Debug)]
+struct Waits {
+    /// After the service declined it or the entry refused its voucher.
+    declined: Duration,
+    /// After a request failed.
+    failed: Duration,
+    /// After a voucher was issued.
+    issued: Duration,
+}
+
+impl Default for Waits {
+    fn default() -> Self {
+        Self { declined: RETRY_AFTER, failed: RETRY_AFTER_FAILURE, issued: RENEW_AFTER }
+    }
+}
+
 /// The most hops the service takes in one request, per the partner guide.
 const MAX_HOPS: usize = 8;
 
@@ -65,13 +86,13 @@ pub struct DiscountVouchers {
     pub api_key: String,
     /// The contract that calls the entry, as PancakeSwap registered it for the key: the
     /// TychoRouter that settles the routes. A voucher serves only swaps it makes.
-    pub caller: Bytes,
+    pub caller: Address,
     /// The voucher service; [`DEFAULT_VOUCHER_URL`] when `None`.
     pub base_url: Option<String>,
 }
 
-/// One direction of one pair: the token sold and the token bought.
-pub(super) type Direction = (Address, Address);
+/// One direction of one pair, as its tokens: the token sold and the token bought.
+pub(super) type TokenDirection = (Address, Address);
 
 /// Talks to the voucher service for one chain. `Debug` output omits the key.
 #[derive(derive_more::Debug)]
@@ -126,8 +147,7 @@ enum Answer {
 }
 
 impl VoucherClient {
-    /// Fails for an empty key, a caller that is not an address, or a service URL that is not
-    /// `http` or `https`.
+    /// Fails for an empty key or a service URL that is not `http` or `https`.
     pub(super) fn new(
         config: DiscountVouchers,
         chain: LiquidfiSupportedChain,
@@ -136,9 +156,6 @@ impl VoucherClient {
             |reason: String| FeedError::InvalidInput(format!("LiquidFi vouchers: {reason}"));
         if config.api_key.is_empty() {
             return Err(invalid("the API key is empty".to_string()));
-        }
-        if config.caller.len() != 20 {
-            return Err(invalid(format!("caller {} is not an address", config.caller)));
         }
         let base = config
             .base_url
@@ -153,14 +170,14 @@ impl VoucherClient {
         Ok(Self {
             http: Client::new(),
             firm_url,
-            caller: Address::from_slice(&config.caller),
+            caller: config.caller,
             api_key: config.api_key,
             entry: chain.entry(),
         })
     }
 
     /// One firm request for `hops`, at most [`MAX_HOPS`]: each hop's answer, in order.
-    async fn firm(&self, hops: &[Direction]) -> Result<Vec<Answer>, FeedError> {
+    async fn firm(&self, hops: &[TokenDirection]) -> Result<Vec<Answer>, FeedError> {
         let caller = self.caller.to_string();
         let body = FirmRequest {
             caller: caller.clone(),
@@ -196,14 +213,19 @@ impl VoucherClient {
                 hops.len()
             )));
         }
-        Ok(response
+        response
             .hops
             .into_iter()
             .map(|answer| match (answer.voucher, answer.declined) {
-                (Some(voucher), _) => Answer::Issued(voucher.pricing_data),
-                (None, reason) => Answer::Declined(reason.unwrap_or_else(|| "none given".into())),
+                (Some(voucher), _) => Ok(Answer::Issued(voucher.pricing_data)),
+                (None, Some(reason)) => Ok(Answer::Declined(reason)),
+                // Neither key: the response format changed, which must not pass as a decline.
+                (None, None) => Err(FeedError::Parsing(
+                    "LiquidFi firm vouchers answered a hop with neither a voucher nor a decline"
+                        .to_string(),
+                )),
             })
-            .collect())
+            .collect()
     }
 
     /// The deadline of `pricing_data` when it is a voucher the entry accepts from this caller in
@@ -211,7 +233,7 @@ impl VoucherClient {
     fn deadline_if_usable(
         &self,
         pricing_data: &Bytes,
-        (from, to): Direction,
+        (from, to): TokenDirection,
     ) -> Result<u64, String> {
         let (voucher, _signature) =
             <(DiscountVoucher, alloy::primitives::Bytes)>::abi_decode_params(pricing_data)
@@ -240,6 +262,7 @@ enum Held {
     Voucher {
         pricing_data: Bytes,
         deadline: u64,
+        issued: Instant,
     },
     /// Declined by the service, refused by the entry or failing a check; asked for again from
     /// `until`.
@@ -253,10 +276,11 @@ enum Held {
 pub(super) struct Vouchers {
     client: VoucherClient,
     #[debug(skip)]
-    held: Mutex<HashMap<Direction, Held>>,
+    held: Mutex<HashMap<TokenDirection, Held>>,
     /// No request before this, after one failed.
     #[debug(skip)]
     retry_at: Mutex<Option<Instant>>,
+    waits: Waits,
 }
 
 /// The guarded value, also after a thread panicked holding the lock: the maps hold no invariant a
@@ -269,14 +293,15 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Vouchers {
     pub(super) fn new(client: VoucherClient) -> Self {
-        Self { client, held: Mutex::default(), retry_at: Mutex::default() }
+        Self { client, held: Mutex::default(), retry_at: Mutex::default(), waits: Waits::default() }
     }
 
     /// Asks the service for a voucher in each of `directions` that has none with at least
-    /// [`REFRESH_BELOW_SECS`] left and was not declined lately, in concurrent requests of at most
-    /// [`MAX_HOPS`] hops. A failed request is logged and leaves the held vouchers as they are: the
-    /// feed quotes on without the missing ones and asks again after [`RETRY_AFTER_FAILURE`].
-    pub(super) async fn refresh(&self, directions: &[Direction]) {
+    /// [`REFRESH_BELOW_SECS`] left, was not declined lately and got no voucher in the last
+    /// [`RENEW_AFTER`], in concurrent requests of at most [`MAX_HOPS`] hops. A failed request is
+    /// logged and leaves the held vouchers as they are: the feed quotes on without the missing ones
+    /// and asks again after [`RETRY_AFTER_FAILURE`].
+    pub(super) async fn refresh(&self, directions: &[TokenDirection]) {
         let now = Instant::now();
         if lock(&self.retry_at).is_some_and(|retry_at| now < retry_at) {
             return;
@@ -285,20 +310,22 @@ impl Vouchers {
             warn!("the system clock reads before 1970; not asking for LiquidFi vouchers");
             return;
         };
-        let due: Vec<Direction> = {
+        let due: Vec<TokenDirection> = {
             let held = lock(&self.held);
             let renew_by = now_secs + REFRESH_BELOW_SECS;
             directions
                 .iter()
                 .filter(|direction| match held.get(*direction) {
                     None => true,
-                    Some(Held::Voucher { deadline, .. }) => *deadline < renew_by,
+                    Some(Held::Voucher { deadline, issued, pricing_data: _ }) => {
+                        *deadline < renew_by && now >= *issued + self.waits.issued
+                    }
                     Some(Held::Without { until }) => *until <= now,
                 })
                 .copied()
                 .collect()
         };
-        let chunks: Vec<&[Direction]> = due.chunks(MAX_HOPS).collect();
+        let chunks: Vec<&[TokenDirection]> = due.chunks(MAX_HOPS).collect();
         let answers = join_all(
             chunks
                 .iter()
@@ -311,7 +338,7 @@ impl Vouchers {
                 Ok(answers) => without.extend(self.store(hops, answers)),
                 Err(error) => {
                     warn!(%error, "LiquidFi vouchers unavailable; quoting without the missing ones");
-                    *lock(&self.retry_at) = Some(Instant::now() + RETRY_AFTER_FAILURE);
+                    *lock(&self.retry_at) = Some(Instant::now() + self.waits.failed);
                 }
             }
         }
@@ -325,7 +352,7 @@ impl Vouchers {
     }
 
     /// Holds each issued voucher that passes the checks; returns why each other hop goes without.
-    fn store(&self, hops: &[Direction], answers: Vec<Answer>) -> Vec<String> {
+    fn store(&self, hops: &[TokenDirection], answers: Vec<Answer>) -> Vec<String> {
         let mut held = lock(&self.held);
         let mut without = Vec::new();
         for (direction, answer) in hops.iter().zip(answers) {
@@ -335,15 +362,17 @@ impl Vouchers {
                     .client
                     .deadline_if_usable(&data, *direction)
                 {
-                    Ok(deadline) => Held::Voucher { pricing_data: data, deadline },
+                    Ok(deadline) => {
+                        Held::Voucher { pricing_data: data, deadline, issued: Instant::now() }
+                    }
                     Err(reason) => {
                         without.push(format!("{from}->{to}: the voucher {reason}"));
-                        Held::Without { until: Instant::now() + RETRY_AFTER }
+                        Held::Without { until: Instant::now() + self.waits.declined }
                     }
                 },
                 Answer::Declined(reason) => {
                     without.push(format!("{from}->{to}: declined ({reason})"));
-                    Held::Without { until: Instant::now() + RETRY_AFTER }
+                    Held::Without { until: Instant::now() + self.waits.declined }
                 }
             };
             held.insert(*direction, entry);
@@ -352,23 +381,25 @@ impl Vouchers {
     }
 
     /// The `pricingData` of `direction`'s voucher, while it has at least [`USE_MIN_SECS`] left.
-    pub(super) fn pricing_data(&self, direction: Direction) -> Option<Bytes> {
+    pub(super) fn pricing_data(&self, direction: TokenDirection) -> Option<Bytes> {
         match lock(&self.held).get(&direction)? {
-            Held::Voucher { pricing_data, deadline }
+            Held::Voucher { pricing_data, deadline, issued: _ }
                 if unix_now().is_some_and(|now| *deadline >= now + USE_MIN_SECS) =>
             {
                 Some(pricing_data.clone())
             }
-            Held::Voucher { pricing_data: _, deadline: _ } | Held::Without { until: _ } => None,
+            Held::Voucher { pricing_data: _, deadline: _, issued: _ } |
+            Held::Without { until: _ } => None,
         }
     }
 
     /// Drops `direction`'s voucher after the entry refused `pricing_data` (revoked, or no longer
     /// signed by a signer it trusts), and asks for another after [`RETRY_AFTER`]. Keeps a voucher
     /// renewed since that one was probed.
-    pub(super) fn forget(&self, direction: Direction, pricing_data: &Bytes) {
+    pub(super) fn forget(&self, direction: TokenDirection, pricing_data: &Bytes) {
         let mut held = lock(&self.held);
-        let Some(Held::Voucher { pricing_data: held_data, deadline: _ }) = held.get(&direction)
+        let Some(Held::Voucher { pricing_data: held_data, deadline: _, issued: _ }) =
+            held.get(&direction)
         else {
             return;
         };
@@ -376,7 +407,7 @@ impl Vouchers {
             return;
         }
         warn!(from = %direction.0, to = %direction.1, "the LiquidFi entry refused a voucher; quoting without it");
-        held.insert(direction, Held::Without { until: Instant::now() + RETRY_AFTER });
+        held.insert(direction, Held::Without { until: Instant::now() + self.waits.declined });
     }
 }
 
@@ -392,22 +423,22 @@ fn unix_now() -> Option<u64> {
 mod tests {
     use super::*;
     use crate::{
-        pamm::protocols::liquidfi::test_support::{
-            bytes, voucher_service, ROUTER, USDC, USDT, WBNB,
-        },
+        pamm::protocols::liquidfi::test_support::{voucher_service, ROUTER, USDC, USDT, WBNB},
         snapshot_feed::http::test_support::spawn_http_server,
     };
 
-    const SELL_WBNB: Direction = (WBNB, USDT);
-    const SELL_USDC: Direction = (USDC, USDT);
+    const SELL_WBNB: TokenDirection = (WBNB, USDT);
+    const SELL_USDC: TokenDirection = (USDC, USDT);
+
+    /// Every wait, short enough for a test to sleep through.
+    const WAIT: Duration = Duration::from_millis(100);
 
     fn vouchers(url: String, caller: Address) -> Vouchers {
-        let config = DiscountVouchers {
-            api_key: "key".to_string(),
-            caller: bytes(caller),
-            base_url: Some(url),
-        };
-        Vouchers::new(VoucherClient::new(config, LiquidfiSupportedChain::Bsc).unwrap())
+        let config = DiscountVouchers { api_key: "key".to_string(), caller, base_url: Some(url) };
+        Vouchers {
+            waits: Waits { declined: WAIT, failed: WAIT, issued: WAIT },
+            ..Vouchers::new(VoucherClient::new(config, LiquidfiSupportedChain::Bsc).unwrap())
+        }
     }
 
     /// One request covers every direction due, and a voucher with time left is not asked again.
@@ -435,10 +466,11 @@ mod tests {
             .is_none());
     }
 
-    /// A voucher with less than the refresh margin left is asked for again, and quoted with while
-    /// it still has the margin of use.
+    /// A voucher with less than the refresh margin left is quoted with while it still has the
+    /// margin of use, and asked for again once the wait after an issue has passed: a service that
+    /// issues such vouchers is not asked on every poll.
     #[tokio::test]
-    async fn a_voucher_near_its_deadline_is_renewed() {
+    async fn a_voucher_near_its_deadline_is_renewed_after_a_wait() {
         let service = voucher_service(REFRESH_BELOW_SECS - 5, vec![]).await;
         let vouchers = vouchers(service.url(), ROUTER);
 
@@ -446,6 +478,9 @@ mod tests {
         assert!(vouchers
             .pricing_data(SELL_WBNB)
             .is_some());
+        vouchers.refresh(&[SELL_WBNB]).await;
+        assert_eq!(service.request_count(), 1);
+        tokio::time::sleep(WAIT).await;
         vouchers.refresh(&[SELL_WBNB]).await;
 
         assert_eq!(service.request_count(), 2);
@@ -464,7 +499,7 @@ mod tests {
             .is_none());
     }
 
-    /// A declined direction goes without, and is not asked again until the retry delay passes.
+    /// A declined direction goes without, and is asked again once the retry delay passes.
     #[tokio::test]
     async fn a_declined_direction_goes_without_for_a_while() {
         let service = voucher_service(100, vec![USDC]).await;
@@ -476,7 +511,6 @@ mod tests {
         vouchers
             .refresh(&[SELL_WBNB, SELL_USDC])
             .await;
-
         assert!(vouchers
             .pricing_data(SELL_WBNB)
             .is_some());
@@ -484,6 +518,12 @@ mod tests {
             .pricing_data(SELL_USDC)
             .is_none());
         assert_eq!(service.request_count(), 1);
+        tokio::time::sleep(WAIT).await;
+        vouchers
+            .refresh(&[SELL_WBNB, SELL_USDC])
+            .await;
+
+        assert_eq!(service.request_count(), 2);
     }
 
     /// A voucher issued to another caller would revert every swap; it is dropped.
@@ -499,10 +539,11 @@ mod tests {
             .is_none());
     }
 
-    /// A failing service leaves the feed without vouchers and is not asked again at once.
+    /// A failing service leaves the feed without vouchers, and is asked again only once the
+    /// retry delay passes.
     #[tokio::test]
     async fn a_failing_service_is_retried_after_a_delay() {
-        let service = crate::snapshot_feed::http::test_support::spawn_http_server(|_| {
+        let service = spawn_http_server(|_| {
             Some(("503 Service Unavailable", r#"{"error":"config_stale"}"#.to_string()))
         })
         .await;
@@ -510,11 +551,41 @@ mod tests {
 
         vouchers.refresh(&[SELL_WBNB]).await;
         vouchers.refresh(&[SELL_WBNB]).await;
-
         assert!(vouchers
             .pricing_data(SELL_WBNB)
             .is_none());
         assert_eq!(service.request_count(), 1);
+        tokio::time::sleep(WAIT).await;
+        vouchers.refresh(&[SELL_WBNB]).await;
+
+        assert_eq!(service.request_count(), 2);
+    }
+
+    /// A hop answered with neither a voucher nor a decline is a change of the response format,
+    /// which fails the request rather than passing as a decline.
+    #[tokio::test]
+    async fn a_hop_with_neither_voucher_nor_decline_fails_the_request() {
+        let service = spawn_http_server(|_| {
+            let answer = r#"{"chainId":56,"signer":"0x00","hops":[{"entry":"0x00","denied":"x"}]}"#;
+            Some(("200 OK", answer.to_string()))
+        })
+        .await;
+        let vouchers = vouchers(service.url(), ROUTER);
+
+        let error = vouchers
+            .client
+            .firm(&[SELL_WBNB])
+            .await
+            .err()
+            .unwrap();
+
+        assert!(matches!(error, FeedError::Parsing(_)), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("neither a voucher nor a decline"),
+            "{error}"
+        );
     }
 
     /// The feed stops quoting with a voucher well before the encoder stops sending it, so a
@@ -570,11 +641,8 @@ mod tests {
             alloy::primitives::address!("833589fcd6edb6e08f4c7c32d4f71b54bda02913");
         let response: FirmResponse =
             serde_json::from_str(include_str!("testdata/firm_base_1796908896.json")).unwrap();
-        let config = DiscountVouchers {
-            api_key: "key".to_string(),
-            caller: bytes(BASE_ROUTER),
-            base_url: None,
-        };
+        let config =
+            DiscountVouchers { api_key: "key".to_string(), caller: BASE_ROUTER, base_url: None };
         let client = VoucherClient::new(config, LiquidfiSupportedChain::Base).unwrap();
 
         let directions = [(WETH, BASE_USDC), (BASE_USDC, WETH)];
@@ -601,7 +669,7 @@ mod tests {
         .await;
         let config = DiscountVouchers {
             api_key: "key".to_string(),
-            caller: bytes(ROUTER),
+            caller: ROUTER,
             base_url: Some(service.url()),
         };
         let client = VoucherClient::new(config, LiquidfiSupportedChain::Bsc).unwrap();
@@ -635,7 +703,8 @@ mod tests {
             tycho_execution::encoding::evm::get_router_address(&tycho_common::models::Chain::Base)
                 .unwrap()
                 .clone();
-        let config = DiscountVouchers { api_key, caller: router, base_url: None };
+        let config =
+            DiscountVouchers { api_key, caller: Address::from_slice(&router), base_url: None };
         let vouchers =
             Vouchers::new(VoucherClient::new(config, LiquidfiSupportedChain::Base).unwrap());
 
@@ -653,11 +722,9 @@ mod tests {
 
     #[test]
     fn settings_the_service_cannot_take_are_refused() {
-        let good =
-            DiscountVouchers { api_key: "key".to_string(), caller: bytes(ROUTER), base_url: None };
+        let good = DiscountVouchers { api_key: "key".to_string(), caller: ROUTER, base_url: None };
         for config in [
             DiscountVouchers { api_key: String::new(), ..good.clone() },
-            DiscountVouchers { caller: Bytes::from(vec![1u8; 19]), ..good.clone() },
             DiscountVouchers {
                 base_url: Some("ftp://vouchers.example".to_string()),
                 ..good.clone()
@@ -681,7 +748,7 @@ mod tests {
     #[test]
     fn only_reusable_vouchers_for_the_caller_and_direction_are_usable() {
         let config =
-            DiscountVouchers { api_key: "key".to_string(), caller: bytes(ROUTER), base_url: None };
+            DiscountVouchers { api_key: "key".to_string(), caller: ROUTER, base_url: None };
         let client = VoucherClient::new(config, LiquidfiSupportedChain::Bsc).unwrap();
         let voucher = |origin, nonce: u64, from, to| {
             let voucher = DiscountVoucher {

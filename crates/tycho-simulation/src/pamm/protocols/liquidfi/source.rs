@@ -41,7 +41,7 @@ use crate::{
                 LiquidfiSupportedChain,
             },
             state::LiquidfiState,
-            voucher::{Direction, Vouchers},
+            voucher::{TokenDirection, Vouchers},
             PROTOCOL_SYSTEM, PROTOCOL_TYPE, VOUCHER_ATTRIBUTE_PREFIX,
         },
         read_guard::ReadGuard,
@@ -116,7 +116,7 @@ struct ServedPair {
 
 impl ServedPair {
     /// The tokens sold and bought in `direction`.
-    fn tokens(&self, direction: SwapDirection) -> Direction {
+    fn tokens(&self, direction: SwapDirection) -> TokenDirection {
         let (token0, token1) = self.addresses;
         match direction {
             SwapDirection::BaseToQuote => (token0, token1),
@@ -167,7 +167,7 @@ struct StateRead {
     pairs: Vec<PairRead>,
     /// Directions whose voucher the entry refused while it quoted them without one, with that
     /// voucher's `pricingData`.
-    refused_vouchers: Vec<(Direction, Bytes)>,
+    refused_vouchers: Vec<(TokenDirection, Bytes)>,
     /// Why each served pair missing from `pairs` could not be read.
     rejected: Vec<String>,
 }
@@ -227,7 +227,7 @@ impl LiquidfiBookSource {
         let Some(vouchers) = &self.vouchers else {
             return;
         };
-        let directions: Vec<Direction> = self
+        let directions: Vec<TokenDirection> = self
             .served_pairs(&self.known_venue())
             .iter()
             .flat_map(|pair| DIRECTIONS.map(|direction| pair.tokens(direction)))
@@ -1379,7 +1379,7 @@ mod tests {
         LiquidfiFeedBuilder::new(bsc_book_config(0.0), rpc_url)
             .with_discount_vouchers(DiscountVouchers {
                 api_key: "key".to_string(),
-                caller: bytes(ROUTER),
+                caller: ROUTER,
                 base_url: Some(service_url),
             })
             .build()
@@ -1559,7 +1559,11 @@ mod tests {
                 .unwrap()
                 .clone();
         let source = LiquidfiFeedBuilder::new(live_book_config(LiquidfiSupportedChain::Base), url)
-            .with_discount_vouchers(DiscountVouchers { api_key, caller: router, base_url: None })
+            .with_discount_vouchers(DiscountVouchers {
+                api_key,
+                caller: Address::from_slice(&router),
+                base_url: None,
+            })
             .build()
             .unwrap()
             .source;
