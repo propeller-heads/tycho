@@ -176,8 +176,8 @@ const MS_PRECOMPILE: Address = address!("000000000000000000000000000000000000007
 /// contract's calls apart (see [`DoorsReader::chunk_answers`]).
 pub(super) const CALLS_PER_MULTICALL: usize = 48;
 
-/// How many times [`DoorsReader::pool_timeout`] a pool is left out for once its doors' read failed
-/// twice in a row beside others' that were answered.
+/// How many times [`DoorsReader::pool_timeout`] a pool is left out for once its doors' read ran out
+/// of that time twice in a row.
 const POOL_LEFT_OUT: u32 = 10;
 
 /// The most requests sent in one JSON-RPC batch, `tycho-ethereum`'s own default: a node takes no
@@ -954,8 +954,10 @@ enum Also {
     /// than the hash of the parent it is checked against.
     ImplementationAndParentOf(LatestHead),
     /// The front's implementation slot and the node's gas price: on BNB Chain, whose base fee is
-    /// zero, the least tip a taker's swap pays.
-    ImplementationAndGasPrice,
+    /// zero, the least tip a taker's swap pays. For a batch pinned to the hash of that head, its
+    /// parent's header too, as [`Self::ImplementationAndParentOf`] asks it, which then finds it
+    /// answered.
+    ImplementationAndGasPrice(Option<LatestHead>),
 }
 
 impl Also {
@@ -974,16 +976,16 @@ impl Also {
     fn parent_of(self) -> Option<LatestHead> {
         match self {
             Self::ImplementationAndParentOf(latest) => Some(latest),
+            Self::ImplementationAndGasPrice(latest) => latest,
             Self::Nothing |
             Self::Implementation |
             Self::ImplementationAndHead |
-            Self::ImplementationAndHeads |
-            Self::ImplementationAndGasPrice => None,
+            Self::ImplementationAndHeads => None,
         }
     }
 
     fn gas_price(self) -> bool {
-        matches!(self, Self::ImplementationAndGasPrice)
+        matches!(self, Self::ImplementationAndGasPrice(_))
     }
 }
 
@@ -1422,12 +1424,12 @@ pub(super) struct DoorsReader {
     /// The contracts whose calls passed the node's gas on their own, the front with the listing
     /// its plans were of: each is warned of once (see [`Self::warn_out_of_gas`]).
     out_of_gas: Arc<Mutex<CallsOutOfGas>>,
-    /// How long one pool's doors are given to answer where several pools' are read: see
+    /// How long one pool's doors are given to answer where the feed knows several pools: see
     /// [`Self::by_pool`].
     pub(super) pool_timeout: Duration,
-    /// The pools whose doors the last read of them failed, each with when it is asked again where
-    /// that was not the first in a row: see [`Self::by_pool`].
-    failing: Arc<Mutex<BTreeMap<Address, Option<Instant>>>>,
+    /// The pools whose doors the last read of them ran out of that time, each with when it is
+    /// asked again where that was not the first in a row: see [`Self::by_pool`].
+    slow: Arc<Mutex<BTreeMap<Address, Option<Instant>>>>,
 }
 
 impl DoorsReader {
@@ -1475,7 +1477,7 @@ impl DoorsReader {
             next_request: Arc::default(),
             out_of_gas: Arc::default(),
             pool_timeout: Duration::from_secs(1),
-            failing: Arc::default(),
+            slow: Arc::default(),
         }
     }
 
@@ -1488,12 +1490,7 @@ impl DoorsReader {
     /// [`Self::by_pool`]).
     #[cfg(test)]
     pub(super) fn end_pauses(&self) {
-        for until in self
-            .failing
-            .lock()
-            .unwrap()
-            .values_mut()
-        {
+        for until in self.slow.lock().unwrap().values_mut() {
             *until = Some(Instant::now());
         }
     }
@@ -1520,9 +1517,7 @@ impl DoorsReader {
                 .read_next_block(next_block, decimals, hold)
                 .await;
         }
-        let (clock, listings) = self
-            .read_listings(BlockId::latest(), None)
-            .await?;
+        let (clock, listings) = self.read_listings(None, None).await?;
         telemetry::record_answer_age(answer_age(hold.from_ms, clock.timestamp));
         let started = hold.from_ms / 1000;
         if started >
@@ -1580,6 +1575,7 @@ impl DoorsReader {
             });
         }
         let block = BlockId::number(clock.number);
+        let (listings, given) = self.asked_now(listings);
         let served: Vec<_> = listings
             .into_iter()
             .filter_map(|listing| {
@@ -1589,7 +1585,7 @@ impl DoorsReader {
             .collect();
         let sampled = &clock;
         let (doors, _) = self
-            .by_pool(&served, |served| async move {
+            .by_pool(&served, given, |served| async move {
                 let (open, _) = self
                     .open_doors(&served, block, None)
                     .await?;
@@ -1716,6 +1712,9 @@ impl DoorsReader {
         read.timestamp = next.time;
         read.until_ms = clock.ms.saturating_add(1);
         let block = BlockId::number(head.number);
+        let found = listings.len();
+        let (listings, given) = self.asked_now(listings);
+        telemetry::record_listings_not_covered(NotCovered::NotOpened, found - listings.len());
         let served: Vec<_> = listings
             .into_iter()
             .filter_map(|listing| {
@@ -1838,7 +1837,7 @@ impl DoorsReader {
                     .refused
                     .store(false, Ordering::Relaxed);
                 let (doors, not_kept) = self
-                    .by_pool(&served, |served| {
+                    .by_pool(&served, given, |served| {
                         self.ask_doors(served, by_hash, block, &clock, &moments, &state)
                     })
                     .await?;
@@ -1947,7 +1946,7 @@ impl DoorsReader {
                         .refused
                         .store(false, Ordering::Relaxed);
                     match self
-                        .read_listings(BlockId::hash_canonical(latest.hash), prefetch)
+                        .read_listings(Some(latest), prefetch)
                         .await
                     {
                         Ok((clock, listings)) if clock.number == latest.number => {
@@ -1986,9 +1985,7 @@ impl DoorsReader {
                 ),
             }
         }
-        let (clock, listings) = self
-            .read_listings(BlockId::latest(), None)
-            .await?;
+        let (clock, listings) = self.read_listings(None, None).await?;
         self.last_head
             .store(clock.number, Ordering::Relaxed);
         if set_aside {
@@ -2029,53 +2026,61 @@ impl DoorsReader {
         }
     }
 
+    /// `listings` less those of the pools left out for now, and how long each pool's doors are
+    /// given to answer: [`Self::pool_timeout`] where the listings are of several pools, however
+    /// many of them this poll asks, and no less than the poll itself where they are of one (see
+    /// [`Self::by_pool`]).
+    fn asked_now(&self, mut listings: Vec<Listing>) -> (Vec<Listing>, Duration) {
+        let pools: BTreeSet<_> = listings
+            .iter()
+            .map(|listing| listing.pool)
+            .collect();
+        let given = if pools.len() > 1 { self.pool_timeout } else { Duration::MAX };
+        let now = Instant::now();
+        let slow = self
+            .slow
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        listings.retain(|listing| {
+            slow.get(&listing.pool)
+                .copied()
+                .flatten()
+                .is_none_or(|until| until <= now)
+        });
+        (listings, given)
+    }
+
     /// The doors of `served`, each pool's by one `read` of its own and all pools' at once, and why
     /// they are not kept, where they are not.
     ///
     /// A quote runs its pool's price feed, which the pool's creator chose: one pool can be slow to
-    /// quote, or make the node fail the request that asks it. Where the listings are of several
-    /// pools, each pool's read has [`Self::pool_timeout`], and one that fails or takes longer costs
-    /// its own listings alone, which are logged. A pool's first failure costs it that poll. From
-    /// the second in a row it is left out for [`POOL_LEFT_OUT`] times as long as its read is given,
-    /// so that the other pools' books do not wait for it on every poll. Nothing is kept of a read
-    /// without some pool's doors, so that they are asked again as soon as they may be. The read
-    /// fails where every pool's does, and where one fails fatally.
+    /// quote, or make the node fail the request that asks it. So each pool's read is `given` a time
+    /// of its own, and one that fails or runs out of it costs its own listings alone, on that poll,
+    /// and is logged. The other pools' doors wait for it until then. One that runs out of its time
+    /// twice in a row is left out for [`POOL_LEFT_OUT`] times as long ([`Self::asked_now`]), so
+    /// that the others do not wait for it on every poll. One the node refuses sooner is asked again
+    /// on the next. Nothing is kept of a read some pool's doors are missing from, so that they are
+    /// asked again as soon as they may be. The read fails where every pool's does, none of several
+    /// held slow for it since the node then is, and where one fails fatally.
     async fn by_pool<R>(
         &self,
         served: &[(Listing, (U256, U256))],
+        given: Duration,
         read: impl Fn(Vec<(Listing, (U256, U256))>) -> R,
     ) -> Result<(Vec<DoorRead>, Option<NotKept>), FeedError>
     where
         R: Future<Output = Result<(Vec<DoorRead>, Option<NotKept>), FeedError>>,
     {
-        let failing = || {
-            self.failing
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-        };
-        let now = Instant::now();
-        let left_out: Vec<Address> = failing()
-            .iter()
-            .filter(|(_, until)| until.is_some_and(|until| until > now))
-            .map(|(pool, _)| *pool)
-            .collect();
         let mut pools: BTreeMap<Address, Vec<_>> = BTreeMap::new();
-        let mut in_part = false;
         for listing in served {
-            let pool = listing.0.pool;
-            if left_out.contains(&pool) {
-                in_part = true;
-            } else {
-                pools
-                    .entry(pool)
-                    .or_default()
-                    .push(*listing);
-            }
+            pools
+                .entry(listing.0.pool)
+                .or_default()
+                .push(*listing);
         }
         if pools.is_empty() {
             return read(Vec::new()).await;
         }
-        let given = if pools.len() > 1 { self.pool_timeout } else { Duration::MAX };
         let reads = pools.into_iter().map(|(pool, served)| {
             let listings: Vec<_> = served
                 .iter()
@@ -2088,51 +2093,77 @@ impl DoorsReader {
         let mut kept = Vec::new();
         let mut failed = Vec::new();
         for (pool, listings, read) in join_all(reads).await {
-            let read = read.unwrap_or_else(|_| {
-                Err(FeedError::Connection(format!(
-                    "Efficient PropAMM pool {pool} did not answer within {given:?}"
-                )))
-            });
             match read {
-                Ok((read, not_kept)) => {
+                Ok(Ok((read, not_kept))) => {
                     doors.extend(read);
                     kept.push(not_kept);
-                    failing().remove(&pool);
+                    self.slow
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&pool);
                 }
-                Err(error @ FeedError::Fatal(_)) => return Err(error),
-                Err(error) => failed.push((pool, listings, error)),
+                Ok(Err(error @ FeedError::Fatal(_))) => return Err(error),
+                Ok(Err(error)) => failed.push((pool, listings, error, false)),
+                Err(_) => {
+                    let error = FeedError::Connection(format!(
+                        "Efficient PropAMM pool {pool} did not answer within {given:?}"
+                    ));
+                    failed.push((pool, listings, error, true));
+                }
             }
         }
         let Some(&not_kept) = kept.first() else {
-            return Err(failed.swap_remove(0).2);
+            let (pool, _, error, ran_out) = failed.swap_remove(0);
+            // Of several pools that all failed none is held slow: the node is.
+            if ran_out && failed.is_empty() {
+                self.ran_out(pool);
+            }
+            return Err(error);
         };
-        in_part |= !failed.is_empty();
-        for (pool, listings, error) in failed {
-            let pause = failing()
-                .contains_key(&pool)
-                .then(|| self.pool_timeout * POOL_LEFT_OUT);
+        for (pool, listings, error, ran_out) in &failed {
             warn!(
                 front = %self.front,
                 %pool,
                 ?listings,
-                ?pause,
                 %error,
-                "leaving out the listings of a pool whose doors were not read, on this poll or for \
-                 the pause"
+                "leaving out the listings of a pool whose doors were not read on this poll"
             );
-            failing().insert(pool, pause.map(|pause| Instant::now() + pause));
+            if *ran_out {
+                self.ran_out(*pool);
+            }
         }
         doors.sort_by_key(|door| door.listing);
         // One reason where every pool has it. Where they differ, some were answered by hash.
         let same = kept
             .iter()
             .all(|other| *other == not_kept);
-        let not_kept = if same && (not_kept.is_some() || !in_part) {
+        let not_kept = if same && (not_kept.is_some() || failed.is_empty()) {
             not_kept
         } else {
             Some(NotKept::AnsweredInPart)
         };
         Ok((doors, not_kept))
+    }
+
+    /// Holds `pool` slow, its doors' read having run out of its time: the second time in a row it
+    /// is left out for a pause.
+    fn ran_out(&self, pool: Address) {
+        let mut slow = self
+            .slow
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let pause = slow
+            .contains_key(&pool)
+            .then(|| self.pool_timeout * POOL_LEFT_OUT);
+        if let Some(pause) = pause {
+            warn!(
+                front = %self.front,
+                %pool,
+                ?pause,
+                "leaving out a pool for a pause: its doors ran out of their time twice in a row"
+            );
+        }
+        slow.insert(pool, pause.map(|pause| Instant::now() + pause));
     }
 
     /// The third and fourth requests of a next-block read, and a fifth with a credit listing: the
@@ -2443,16 +2474,19 @@ impl DoorsReader {
     }
 
     /// The first request: the block, the front's implementation and clock, and every listing known
-    /// of an approved desk with its door's address, at `block`; on BNB Chain also the node's
-    /// gas price, under which no listing's tip cap is served. With them the words that say which
+    /// of an approved desk with its door's address, at `latest`, named by its hash, or at the
+    /// node's latest block; on BNB Chain also the node's gas price, under which no listing's tip
+    /// cap is served, and the parent's header of `latest`. With them the words that say which
     /// listings the next read asks for (see [`ListingFinder`]) and, where given, the
     /// calls and words of a next-block read's second request at that block (see
     /// [`NextRequest`]), whose answers are kept and not looked at here.
     async fn read_listings(
         &self,
-        block: BlockId,
+        latest: Option<LatestHead>,
         prefetch: Option<NextRequest>,
     ) -> Result<(FrontClock, Vec<Listing>), FeedError> {
+        let block =
+            latest.map_or_else(BlockId::latest, |latest| BlockId::hash_canonical(latest.hash));
         let mut calls = vec![
             self.block_number_call(),
             call(MULTICALL3_ADDRESS, getCurrentBlockTimestampCall {}.abi_encode()),
@@ -2487,7 +2521,7 @@ impl DoorsReader {
         // the cause. On BNB Chain also the node's gas price: its base fee is zero, so a taker's
         // tip is its whole gas price.
         let also = if self.chain == Chain::Bsc {
-            Also::ImplementationAndGasPrice
+            Also::ImplementationAndGasPrice(latest)
         } else {
             Also::Implementation
         };
@@ -4199,7 +4233,7 @@ impl DoorsReader {
                         Ok(raw) => raw,
                         Err(e) if at.is_some() => {
                             note(&e);
-                            debug!(error = %self.connection_error("overridden multicall", e), "block override refused");
+                            debug!(error = %self.connection_error("overridden multicall", e), "a call under a block override failed");
                             honoured = false;
                             continue;
                         }
@@ -4538,12 +4572,13 @@ fn answer_age(from_ms: u64, timestamp: u64) -> f64 {
     Duration::from_millis(from_ms).as_secs_f64() - Duration::from_secs(timestamp).as_secs_f64()
 }
 
-/// The failure of a read whose node refused or ignored the next block's overrides: on a chain whose
-/// builders land makers' updates, nothing can be quoted without them.
+/// The failure of a read whose node failed a call under the next block's overrides, for them or
+/// for a reason of its own, or ignored them: on a chain whose builders land makers' updates,
+/// nothing can be quoted without one. The node's own error is logged at debug level.
 fn refused_next_block() -> FeedError {
     FeedError::Connection(
-        "Efficient PropAMM node refused or ignored the next block's overrides, without which no \
-         listing on this chain can be quoted"
+        "Efficient PropAMM node failed a call under the next block's overrides, or ignored them: \
+         no listing on this chain can be quoted without one"
             .into(),
     )
 }

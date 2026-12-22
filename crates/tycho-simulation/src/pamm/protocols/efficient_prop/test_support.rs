@@ -1080,6 +1080,8 @@ pub(super) struct FakeNode {
     /// The listings whose doors the node hangs on: it answers a request that asks one of them
     /// after a minute.
     pub hung_doors: Vec<u32>,
+    /// The listings whose doors' requests the node refuses at once, as a rate limit does.
+    pub refused_doors: Vec<u32>,
 }
 
 /// The fake front's clock, as `PropAMMClock.read` reads it, and the chain's blocks: in its mode 2
@@ -1347,6 +1349,7 @@ impl FakeNode {
             slots_asked: Arc::default(),
             views_asked: Arc::default(),
             hung_doors: Vec::new(),
+            refused_doors: Vec::new(),
         }
     }
 
@@ -1462,12 +1465,18 @@ impl FakeNode {
     }
 
     /// The node's answer to `request`, and how long it takes over it (see
-    /// [`FakeNode::hung_doors`]).
-    fn respond(&self, request: &MockRequest) -> MockResponse {
-        let hangs = self.hung_doors.iter().any(|&listing| {
-            let door = format!("{:x}", self.door_address(listing));
-            request.body.contains(&door)
-        });
+    /// [`FakeNode::hung_doors`] and [`FakeNode::refused_doors`]).
+    pub(super) fn respond(&self, request: &MockRequest) -> MockResponse {
+        let asks_one_of = |doors: &[u32]| {
+            doors.iter().any(|&listing| {
+                let door = format!("{:x}", self.door_address(listing));
+                request.body.contains(&door)
+            })
+        };
+        if asks_one_of(&self.refused_doors) {
+            return ("429 Too Many Requests", String::new()).into();
+        }
+        let hangs = asks_one_of(&self.hung_doors);
         MockResponse {
             status: "200 OK",
             body: self.answer(request),

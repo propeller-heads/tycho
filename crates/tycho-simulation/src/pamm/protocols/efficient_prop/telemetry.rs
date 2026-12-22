@@ -27,8 +27,8 @@ pub(super) const LISTINGS_COVERED: &str = "efficient_prop_listings_covered_total
 /// update for the block; the others up to `other_answer` say an update came and could not be used),
 /// then `not_opened`. Each is counted where the read finds it, so a poll that fails later has
 /// counted those it found, and a poll that finds no state map for the next block (see
-/// `no_state_map` on [`POLLS`]) counts what its first request rules out and no more. Base reads its
-/// doors at the head and counts none here. Every reason starts at zero.
+/// `no_state_map` on [`POLLS`]) counts what its first request rules out and no more. Base, Arbitrum
+/// and Robinhood read their doors at the head and count none here. Every reason starts at zero.
 pub(super) const LISTINGS_NOT_COVERED: &str = "efficient_prop_listings_not_covered_total";
 /// Counter, label `reason`, one of [`NotKept`]. Incremented once per poll, on a chain whose
 /// builders land makers' updates, that asked its doors and whose read is not kept, so the next
@@ -75,7 +75,7 @@ pub(super) enum PollOutcome {
     /// it runs behind the chain's, a side's life would be served past its end, and nothing was
     /// served.
     ClockBehind,
-    /// The poll failed and published nothing.
+    /// The poll failed, or was cut at its request timeout, and published nothing.
     Failed,
 }
 
@@ -210,8 +210,14 @@ impl NotCovered {
     }
 }
 
-pub(super) fn record_poll(outcome: PollOutcome) {
-    counter!(POLLS, "outcome" => <&'static str>::from(outcome)).increment(1);
+/// A poll's outcome so far, counted when the poll ends: also where it is dropped, cut at its
+/// request timeout.
+pub(super) struct CountedPoll(pub(super) PollOutcome);
+
+impl Drop for CountedPoll {
+    fn drop(&mut self) {
+        counter!(POLLS, "outcome" => <&'static str>::from(self.0)).increment(1);
+    }
 }
 
 pub(super) fn record_listings_covered(listings: usize) {

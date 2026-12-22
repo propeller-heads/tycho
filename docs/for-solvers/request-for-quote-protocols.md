@@ -378,7 +378,7 @@ Approving a desk means trusting the pools it binds to. A pool's operator can cha
 
 A new pool, pair, lender, price source or safety hook, and an upgrade of a front, need no change on your side. Two things do:
 
-* **A new maker:** approve its desk contract.
+* **A new maker:** approve its desk contract, on each chain by itself: the same address can be another party's desk on another chain. If you also run the [price level stream](price-level-stream.md) with `auto_detect`, pass the desk contract to `deny_pamm` there: it takes no swap.
 * **A later version of the pool contract:** the feed serves pools of version 5. Name a later version with `pool_versions_read_as_5` where it keeps version 5's views and swap interface; otherwise it needs a new release of the crate.
 
 The feed runs on Ethereum, BNB Chain, Base, Arbitrum and Robinhood. The front and its listing-door factory have one address on every chain, which the feed knows, so you set the chain in the book configuration, an RPC URL of that chain and your approved desks:

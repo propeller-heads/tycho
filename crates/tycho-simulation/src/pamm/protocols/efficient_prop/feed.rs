@@ -95,8 +95,8 @@ pub struct EfficientPropFeed {
 }
 
 /// Builds an [`EfficientPropFeed`] from the shared [`BookFeedConfig`] and a JSON-RPC URL of its
-/// chain. Every poll sends three JSON-RPC batches, and a fourth where a print lapses within the
-/// book's life (see the reader), all reads of a full node.
+/// chain. Every poll is a few JSON-RPC batches, all reads of a full node
+/// ([`EfficientPropFeedBuilder::default_feed_config`] counts them).
 pub struct EfficientPropFeedBuilder {
     book_config: BookFeedConfig,
     rpc_url: String,
@@ -239,6 +239,11 @@ impl EfficientPropFeedBuilder {
     /// desk contract (the front's `deskCellOf` of the listing's desk id) is one of these. Empty by
     /// default: a feed built without them, and without a list from
     /// [`Self::with_approved_desks_url`], serves nothing.
+    ///
+    /// Approve a desk on each chain by itself. A desk contract's address follows from its desk's id
+    /// alone, and each front gives the ids in the order its desks are opened, so the address of a
+    /// maker's desk on one chain may be another party's on the next. Name it there once the front
+    /// answers the maker's own cold key for that id: the low 160 bits of `deskOf`'s first word.
     pub fn with_approved_desks(mut self, desks: impl IntoIterator<Item = Bytes>) -> Self {
         self.approved_desks = desks.into_iter().collect();
         self
@@ -303,7 +308,7 @@ impl EfficientPropFeedBuilder {
 
     /// How long a route priced from a book may take to land after the book stops being served:
     /// a side is published only while its word and depth stand that long past the snapshot's
-    /// life. Two seconds by default on Base, ten of its blocks.
+    /// life. Two seconds by default on Base, Arbitrum and Robinhood.
     ///
     /// On Ethereum a side quotes until its life's last block's time less this, one second by
     /// default: a shorter allowance quotes a block's book for longer, and leaves a route sent
@@ -356,7 +361,7 @@ impl EfficientPropFeedBuilder {
     /// one would carry over 50 JSON-RPC calls (they then go out at once), but a node
     /// meters each JSON-RPC call inside them. For `n` listings, each side sampled at about 16 sizes
     /// (32 door quotes a listing; a side on a depth post adds one for each rung boundary its walk
-    /// crosses, at most ten, twenty where a standing word may refill it), a poll makes:
+    /// crosses, at most 17), a poll makes:
     /// - `2 + 6n` `eth_getStorageAt` calls: the front's implementation slot twice, and each
     ///   listing's settings, session, source, live-source and two board words;
     /// - `eth_call`s of `Multicall3.aggregate3`: `ceil((n + 10 + d) / 48)` reading the listings,
@@ -392,8 +397,10 @@ impl EfficientPropFeedBuilder {
     /// route reaches.
     ///
     /// Where the listings are of several pools, each pool's doors are asked in requests of their
-    /// own, sent at once, so that a pool slow to quote holds up its own listings alone: past the
-    /// listings' read, the counts above are each pool's.
+    /// own, sent at once: past the listings' read, the counts above are each pool's. A poll's books
+    /// wait for the slowest pool, but no longer than half the request timeout, nor than half a
+    /// block on BNB Chain: a pool that takes longer is left out of that poll, and from the second
+    /// time in a row for ten times as long.
     ///
     /// One listing reading no print makes 12 calls a poll, 8 `eth_getStorageAt` and 4 `eth_call`,
     /// which run 64 door quotes of about 70k to 110k gas each: at 250 ms, 48 calls and 256 quotes a
@@ -417,8 +424,9 @@ impl EfficientPropFeedBuilder {
     /// are picked. Every quote is asked at one block, the next, and again at the block after for
     /// the listings that carry: `ceil(34n / 46)` `eth_call`s for the quotes and the pools' two
     /// calls, at each time that block is asked at, and `ceil(32c / 46)` more for `c` carrying
-    /// listings. No print or hold asks are made. On BNB Chain the second request also reads the
-    /// head's parent's header (`eth_getBlockByNumber`), for the time between the two.
+    /// listings. No print or hold asks are made. On BNB Chain the second request, the listings',
+    /// also reads the head's parent's header (`eth_getBlockByNumber`), for the time between the
+    /// two, and the node's gas price (`eth_gasPrice`).
     ///
     /// What the node answered at a head by its hash with no override is not asked again there:
     /// the listings, the implementation and every storage word are read once a head, the
@@ -427,7 +435,9 @@ impl EfficientPropFeedBuilder {
     /// header alone, one call, and the POSTs, and publishes that poll's samples (see the module
     /// doc of `efficient_prop`, "On Ethereum"); so is a poll finding no state map for the next
     /// block. Between two blocks that is every poll but the ones a state URL answers a new update
-    /// on, and each of those is the header and the doors' `eth_call`s alone.
+    /// on, and each of those is the header and the doors' `eth_call`s alone. On BNB Chain every
+    /// poll reads the gas price beside, and with more than eight approved desks a poll reads the
+    /// words of the next eight until it has read each desk's at that head.
     pub fn default_feed_config() -> HttpFeedConfig {
         HttpFeedConfig {
             poll_interval: Duration::from_millis(250),
@@ -524,6 +534,9 @@ impl EfficientPropFeedBuilder {
             self.approved_desks_max_age,
             self.feed_config.request_timeout / 2,
         )?;
+        if self.approved_desks.is_empty() && self.approved_desks_url.is_none() {
+            warn!(%chain, "the Efficient PropAMM feed is given no approved desk: it serves nothing");
+        }
         let landing_allowance = self
             .landing_allowance
             .unwrap_or(default_landing_allowance);
@@ -708,12 +721,10 @@ impl HttpSource for EfficientPropBookSource {
     /// the poll's start; a poll that ends too late for its books to be served and land within it
     /// fails.
     async fn fetch(&self) -> Result<BookSnapshot<ReceivedAt>, FeedError> {
-        let polled = self.poll().await;
-        telemetry::record_poll(match &polled {
-            Ok((_, outcome)) => *outcome,
-            Err(_) => PollOutcome::Failed,
-        });
-        polled.map(|(snapshot, _)| snapshot)
+        let mut counted = telemetry::CountedPoll(PollOutcome::Failed);
+        let (snapshot, outcome) = self.poll().await?;
+        counted.0 = outcome;
+        Ok(snapshot)
     }
 }
 
@@ -5424,6 +5435,43 @@ mod tests {
             }
         }
 
+        /// A feed given no approved desk, nor a list of them, serves nothing, and says so once,
+        /// when it is built.
+        #[rstest]
+        #[case::none(|builder| builder, 1)]
+        #[case::a_desk(|builder: EfficientPropFeedBuilder| builder.with_approved_desks(cells([1])), 0)]
+        #[case::a_list(
+            |builder: EfficientPropFeedBuilder| builder.with_approved_desks_url("https://desks"),
+            0
+        )]
+        fn a_feed_given_no_approved_desk_says_so_when_built(
+            #[case] approve: fn(EfficientPropFeedBuilder) -> EfficientPropFeedBuilder,
+            #[case] warnings: usize,
+        ) {
+            let logs = Logs::default();
+            let writer = logs.clone();
+            let _logging = tracing::subscriber::set_default(
+                tracing_subscriber::fmt()
+                    .with_max_level(tracing::Level::WARN)
+                    .with_ansi(false)
+                    .with_writer(move || writer.clone())
+                    .finish(),
+            );
+
+            approve(EfficientPropFeedBuilder::new(book_config(), "http://node".into()))
+                .build()
+                .unwrap();
+
+            let logged = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+            assert_eq!(
+                logged
+                    .matches("given no approved desk")
+                    .count(),
+                warnings,
+                "{logged}"
+            );
+        }
+
         /// An approved address that is the desk contract of no desk the front has given has no
         /// listing to find. It is logged once, by its address, and every other approved desk is
         /// served.
@@ -5518,8 +5566,8 @@ mod tests {
             assert!(left_out[0].contains("listings=[2]"), "{logged}");
         }
 
-        /// A pool whose doors were not read on two polls in a row is left out of the polls after
-        /// them, which do not wait for it, until its pause ends.
+        /// A pool whose doors ran out of their time on two polls in a row is left out of the polls
+        /// after them, which do not wait for it, until its pause ends.
         #[rstest]
         #[case::base(Chain::Base)]
         #[case::ethereum(Chain::Ethereum)]
@@ -5535,6 +5583,91 @@ mod tests {
             assert_eq!(polled(&source).await, ids([1]));
             source.reader.end_pauses();
             assert_eq!(polled(&source).await, ids([1, 2]));
+        }
+
+        /// A pool whose doors' request the node refuses at once, as a rate limit does, holds up no
+        /// other: it costs each such poll its own listing alone, and is asked again on the next.
+        #[rstest]
+        #[case::base(Chain::Base)]
+        #[case::ethereum(Chain::Ethereum)]
+        #[tokio::test]
+        async fn a_pool_the_node_refuses_is_asked_again_on_every_poll(#[case] chain: Chain) {
+            let (node, source) = two_pools(chain).await;
+            node.lock().unwrap().refused_doors = vec![2];
+            for _ in 0..3 {
+                assert_eq!(polled(&source).await, ids([1]));
+            }
+            node.lock()
+                .unwrap()
+                .refused_doors
+                .clear();
+
+            assert_eq!(polled(&source).await, ids([1, 2]));
+        }
+
+        /// While a pool is left out for its pause, the others' reads are kept: a poll that finds
+        /// nothing changed asks no door.
+        #[tokio::test]
+        async fn a_pool_left_out_for_a_pause_leaves_the_others_reads_kept() {
+            let (node, source) = two_pools(Chain::Ethereum).await;
+            node.lock().unwrap().hung_doors = vec![2];
+            for _ in 0..3 {
+                assert_eq!(polled(&source).await, ids([1]));
+            }
+            let door_quotes = || {
+                node.lock()
+                    .unwrap()
+                    .door_quotes
+                    .load(Ordering::SeqCst)
+            };
+            let asked = door_quotes();
+
+            assert_eq!(polled(&source).await, ids([1]));
+
+            assert_eq!(door_quotes(), asked);
+        }
+
+        /// A pool asked alone, the next block's state holding no other's update, is given the time
+        /// it has beside others: while a poll waits for it, their updates go unseen. It is held
+        /// slow the same way, so the poll after the second serves them and does not wait.
+        #[tokio::test]
+        async fn a_slow_pool_asked_alone_is_given_no_longer_where_the_feed_knows_others() {
+            let node = FakeNode {
+                hung_doors: vec![2],
+                ..FakeNode::ethereum(vec![FakeListing::ethereum(1), FakeListing::ethereum(2)])
+            };
+            let mut alone = Polled::new(node, next_map(&[(2, false)])).await;
+            alone.source.reader.pool_timeout = Duration::from_secs(1);
+            for _ in 0..2 {
+                let error = alone
+                    .source
+                    .fetch()
+                    .await
+                    .unwrap_err()
+                    .to_string();
+                assert!(error.contains("did not answer within 1s"), "{error}");
+            }
+            *alone.map.lock().unwrap() = next_map(&[(1, false), (2, false)]);
+            let started = std::time::Instant::now();
+
+            assert_eq!(polled(&alone.source).await, ids([1]));
+
+            assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
+        }
+
+        /// A poll cut at its request timeout is counted as failed, though it never ends.
+        #[test]
+        fn a_poll_cut_at_its_timeout_is_counted_as_failed() {
+            let counter = counted(async {
+                let (node, source) = two_pools(Chain::Base).await;
+                node.lock().unwrap().hung_doors = vec![1, 2];
+
+                let cut = tokio::time::timeout(Duration::from_millis(50), source.fetch()).await;
+
+                assert!(cut.is_err());
+            });
+
+            assert_eq!(counter(telemetry::POLLS, Some(("outcome", "failed"))), 1);
         }
 
         /// Where every pool's doors hang, no pool is at fault: the poll fails, and the next asks
@@ -7786,6 +7919,41 @@ mod tests {
                     book.component.static_attributes[VALID_FROM_BLOCK_ATTRIBUTE],
                     Bytes::from(U256::from(ETHEREUM_BLOCK + 1).to_be_bytes_trimmed_vec())
                 );
+            }
+
+            /// The head's parent's header, which the chain's block time is checked against, is
+            /// asked in the request that reads the listings, beside the gas price: no request of
+            /// its own holds up a poll at a new head.
+            #[tokio::test]
+            async fn a_bnb_poll_reads_the_heads_parent_beside_the_listings() {
+                let node = FakeNode::bnb(vec![FakeListing::ethereum(1)]);
+                let asked = Arc::new(Mutex::new(Vec::new()));
+                let bodies = Arc::clone(&asked);
+                let server = spawn_http_server(move |request: &MockRequest| {
+                    bodies
+                        .lock()
+                        .unwrap()
+                        .push(request.body.clone());
+                    Some(node.respond(request))
+                })
+                .await;
+                let state = spawn_state_server(bnb_map(&[(1, false)])).await;
+                let builder = next_block_builder(bnb_config(), &server.url(), [state.url()]);
+
+                let snapshot = source_at(builder, NOW_MS)
+                    .fetch()
+                    .await
+                    .unwrap();
+
+                assert_eq!(snapshot.books.len(), 1);
+                let headers: Vec<_> = asked
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|body| body.contains("eth_getBlockByNumber"))
+                    .map(|body| body.contains("eth_gasPrice"))
+                    .collect();
+                assert_eq!(headers, [false, true], "the latest header, then its parent's");
             }
 
             /// A URL that hangs beside one answering does not hold a BNB Chain poll for long:

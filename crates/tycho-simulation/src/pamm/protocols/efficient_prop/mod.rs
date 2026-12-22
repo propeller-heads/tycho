@@ -131,9 +131,10 @@
 //! A pool's safety hooks ask for no setting. The pool asks each for its limit inside the view the
 //! door's quote rests on, so a door whose pool has a tripped hook quotes nothing, and a size over a
 //! hook's limit is no sample. A fill may still revert after a good quote where a hook tripped, or
-//! its limit was used up, after the read, and where it loses the pool more than a hook's own hard
-//! limit, which the hook's view does not show. Each such fill costs the taker a reverted
-//! transaction, never funds.
+//! its limit was used up, after the read, and where a hook refuses in the fill what its view
+//! allows: a loss past its own hard limit, a floor it holds under the pool's own tokens, a drawdown
+//! stop set to revert. Such a hook's door goes on quoting what it refuses. Each such fill costs the
+//! taker a reverted transaction, never funds.
 //!
 //! A listing of credit mode 1 or 2 fills an input past its pool's custody whole through the pool's
 //! credit route, at the pool's own preview, which may pay less than a smaller input, so a chord
@@ -186,7 +187,8 @@
 //! A poll's books are published when its fetch ends, at most the request timeout after it starts; a
 //! published snapshot is served until the next poll replaces it or until it is withdrawn, at most
 //! the snapshot's age limit; and a route priced from it then needs time to land, the landing
-//! allowance ([`EfficientPropFeedBuilder::landing_allowance`], two seconds by default on Base). A
+//! allowance ([`EfficientPropFeedBuilder::landing_allowance`], two seconds by default on Base,
+//! Arbitrum and Robinhood). A
 //! book's life is all of that, from the later of the wall clock at the poll's start and the read
 //! block's time on the front's clock (on Base the block's own milliseconds): eight seconds by
 //! default. A listing fills while its operator's standing word stands: for its life from its maker
@@ -474,9 +476,9 @@
 //! The door's `quoteFillable` reports a credit listing's custody alone unless the pool's preview
 //! fills the whole of the maker's depth, and the route fills an input whole or not at all. So a
 //! side that may route is first asked how far it reaches, in one more batch of a poll that serves
-//! such a listing (`reaches` in `reader.rs`): where it reports nothing fillable, its door's
-//! `quote` at 17 sizes a factor of four apart across the token's scale; where it reports some, at
-//! 17 sizes above it, a 64th more and that step doubled. The largest answered is its reach. The
+//! such a listing (`reaches` in `reader.rs`): its door's `quote` at 17 sizes a factor of four apart
+//! across the token's scale and, where it reports some fillable, also at up to 17 sizes above
+//! that, a 64th more and that step doubled. The largest answered is its reach. The
 //! side is then sampled at the reach and the sizes under it, and at eight even steps from the
 //! reach to the first size refused. Every sample is still the door's own answer beside the
 //! front's plan in one batch: the first asks only choose the sizes.
