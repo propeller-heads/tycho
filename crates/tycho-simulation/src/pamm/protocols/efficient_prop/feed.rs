@@ -2711,6 +2711,38 @@ mod tests {
         assert_eq!(books.keys().collect::<Vec<_>>(), [&id(2).to_string()]);
     }
 
+    /// A listing with no gas named is no book, so the node is asked nothing of it past the front's
+    /// view: a poll reads as many storage words with it as without it.
+    #[tokio::test]
+    async fn a_listing_with_no_gas_named_costs_the_node_no_read() {
+        let mut reads = Vec::new();
+        for listings in [vec![2], vec![1, 2]] {
+            let node = FakeNode::new(
+                listings
+                    .into_iter()
+                    .map(FakeListing::weth_usdc)
+                    .collect(),
+            );
+            let now = node.timestamp * 1000;
+            let storage_reads = Arc::clone(&node.storage_reads);
+            let server = node.spawn().await;
+            let mut source =
+                EfficientPropFeedBuilder::new(book_config(), server.url(), deployment())
+                    .with_approved_desks(approved_storage_desks())
+                    .credit_listing(2, named_gas())
+                    .build_path()
+                    .unwrap()
+                    .source;
+            source.clock = Arc::new(move || now);
+
+            assert_eq!(source.fetch().await.unwrap().books.len(), 1);
+
+            reads.push(storage_reads.load(Ordering::SeqCst));
+        }
+
+        assert_eq!(reads[1], reads[0]);
+    }
+
     /// On Base too a listing is served only where its maker's desk contract is approved, the
     /// front's CREATE2 child under the desk contracts' code hash.
     #[tokio::test]
@@ -7206,6 +7238,28 @@ mod tests {
 
             assert_eq!(counter(LISTINGS_NOT_COVERED, Some(("reason", "credit_mode"))), 1);
             assert_eq!(counter(LISTINGS_NOT_COVERED, Some(("reason", "no_gas"))), 0);
+            assert_eq!(counter(LISTINGS_COVERED, None), 1);
+        }
+
+        /// The feed counts a listing in no credit mode, sent direct with no gas named, as left out
+        /// for its gas, and not among those it covers.
+        #[test]
+        fn the_feed_counts_a_listing_with_no_gas_named() {
+            use crate::pamm::protocols::efficient_prop::telemetry::{
+                LISTINGS_COVERED, LISTINGS_NOT_COVERED,
+            };
+
+            let counter = counted(async {
+                let books = books_naming(
+                    vec![FakeListing::ethereum(1), FakeListing::ethereum(2)],
+                    vec![next_map(&[(1, false), (2, false)])],
+                    &[(2, named_gas())],
+                )
+                .await;
+                assert_eq!(books.len(), 1);
+            });
+
+            assert_eq!(counter(LISTINGS_NOT_COVERED, Some(("reason", "no_gas"))), 1);
             assert_eq!(counter(LISTINGS_COVERED, None), 1);
         }
 
