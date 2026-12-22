@@ -870,8 +870,9 @@ impl EfficientPropFeedBuilder {
 /// served, so neither is read in the clear off the host. `what` names the URL in the error, which
 /// never carries the URL itself.
 fn checked_url(url: &str, what: &str) -> Result<Url, FeedError> {
-    let url = Url::parse(url)
-        .map_err(|e| FeedError::InvalidInput(format!("Efficient PropAMM {what} is not one: {e}")))?;
+    let url = Url::parse(url).map_err(|e| {
+        FeedError::InvalidInput(format!("Efficient PropAMM {what} is not one: {e}"))
+    })?;
     let loopback = url.host_str().is_some_and(|host| {
         // An IPv6 host is written in brackets.
         let address = host
@@ -8845,11 +8846,10 @@ mod tests {
                 .await;
                 let mut shortest = Duration::MAX;
                 for _ in 0..3 {
-                    let mut source =
-                        bnb_builder(&node.url(), vec![answering.url(), hung.url()])
-                            .build()
-                            .unwrap()
-                            .source;
+                    let mut source = bnb_builder(&node.url(), vec![answering.url(), hung.url()])
+                        .build()
+                        .unwrap()
+                        .source;
                     source.clock = Arc::new(|| NOW_MS);
                     known(&source);
 
