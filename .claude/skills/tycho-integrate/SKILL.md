@@ -43,8 +43,9 @@ or a partial integration: build only the layers that differ, and say which.
 ## 2. Research → `RUN/SPEC.md`
 
 Spawn a subagent (fresh context) with: the intake, `questionnaire.md` from this skill,
-`.claude/knowledge/integration.md` § Baseline and `.claude/knowledge/verification.md` § Tycho and
-chain methods (pass their contents). It writes `RUN/SPEC.md` and may write fork setup scripts
+`.claude/knowledge/integration.md` § Baseline, `.claude/knowledge/verification.md` § Tycho and
+chain methods and `.claude/knowledge/architecture.md` § Choosing an integration type (pass their
+contents). It writes `RUN/SPEC.md` and may write fork setup scripts
 under `RUN/fork/`; it edits no repository code.
 
 Then spawn a second fresh subagent to break the spec: give it `SPEC.md` and the same knowledge
@@ -55,12 +56,12 @@ still contested is marked so in SPEC.md as an open risk.
 
 ## 3. Gate: the spec
 
-Show the person the path to `RUN/SPEC.md` and a summary: kind (native or VM), contracts and
-proxies, how a swap works, limits per direction, the read set with every slot nothing tracks and
-why, components and dependencies, balances, gas per direction, the test range, unknowns and open
-risks. In the same question, ask the design questions that have no
-precedent on main, and every trade-off with a quantified cost (an inexact limit, an execution
-tolerance), each with its options and their cost.
+Show the person the path to `RUN/SPEC.md` and a summary: the integration type and why, the layers it
+needs (an RFQ or a pAMM may have no indexing layer), contracts and proxies, how a swap works, limits
+per direction, the read set with every slot nothing tracks and why, components and dependencies,
+balances, gas per direction, the test range, unknowns and open risks. In the same question, ask the
+design questions that have no precedent on main, and every trade-off with a quantified cost (an
+inexact limit, an execution tolerance), each with its options and their cost.
 
 No code is written before the person approves the spec. A correction goes back to research and the
 gate repeats. Anything learned later that changes an approved claim goes back to the person before

@@ -34,9 +34,11 @@ Pitfalls that burned earlier integrations:
 2. **Interfaces**: selectors and signatures of swap and quote entrypoints, config getters, admin
    setters, pause controls; return layouts decoded from raw words.
 3. **Pricing determinism**: is the executable price a pure function of on-chain state, and of
-   which contracts' storage? External calls, oracle reads, signature checks, `block.timestamp` or
-   `block.number` on the pricing path? This decides native vs VM (`simulation-prefer-native` in
-   `.claude/knowledge/simulation.md`).
+   which contracts' storage? List the external calls, oracle reads, signature checks and block
+   values on the pricing path. Then choose the integration type with
+   `.claude/knowledge/architecture.md` § Choosing an integration type: the quote path (native,
+   hybrid, native with a VM fallback for hooks, VM, or an off-chain price), how each dependency is
+   indexed, and the evidence for both.
 4. **How a swap works**: the call path, who holds the tokens, the pricing formula, fees and where
    they apply, rounding direction, exact-in and exact-out support.
 5. **Limits**: per direction, what happens above capacity and the exact bound with its derivation.
@@ -92,11 +94,10 @@ Pitfalls that burned earlier integrations:
 
 ## SPEC.md layout
 
-Sections in this order: Summary (kind, chains, scope, sibling), Contracts and proxies, How a swap
-works, Limits, Freshness, Read set (§7, per configuration), Mutation surfaces, Components and
-dependencies, Balances, Quote checks and golden vectors, Gas, Test range, Differences from the
-sibling,
-Other implementations, Unknowns, Open risks, Out of scope.
+Sections in this order: Summary (integration type, chains, scope, sibling), Contracts and proxies,
+How a swap works, Limits, Freshness, Read set (§7, per configuration), Mutation surfaces, Components
+and dependencies, Balances, Quote checks and golden vectors, Gas, Test range, Differences from the
+sibling, Other implementations, Unknowns, Open risks, Out of scope.
 
 Each claim is one bullet: the claim, `[critical]` where it applies, and its evidence inline.
 Questions only a person can answer (the team's intent, off-chain behaviour) go under Unknowns.
