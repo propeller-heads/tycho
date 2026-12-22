@@ -103,13 +103,14 @@ mod tests {
     use super::*;
     use crate::postgres::{
         db_fixtures::{self, yesterday_one_am},
-        instance::origins::BatchOrigins,
+        instance::{origins::BatchOrigins, orm::NewExtractionState},
         testing::instance_test_connection,
     };
 
     struct Setup {
         conn: AsyncPgConnection,
         gateway: PostgresGatewayNew,
+        system: i64,
         instance: InstanceId,
         block: Block,
     }
@@ -133,7 +134,7 @@ mod tests {
             .upsert_block(std::slice::from_ref(&block), &mut conn)
             .await
             .expect("storing the block failed");
-        Setup { conn, gateway, instance, block }
+        Setup { conn, gateway, system, instance, block }
     }
 
     fn state(block: &Block, cursor: &str) -> ExtractionState {
@@ -195,6 +196,154 @@ mod tests {
             .unwrap();
 
         assert_eq!(read, saved);
+    }
+
+    /// Stores block 2, one minute after block 1, and returns it.
+    async fn store_second_block(setup: &mut Setup) -> Block {
+        let block = Block::new(
+            2,
+            Chain::Ethereum,
+            Bytes::from(vec![2; 32]),
+            setup.block.hash.clone(),
+            setup.block.ts + chrono::Duration::minutes(1),
+        );
+        setup
+            .gateway
+            .upsert_block(std::slice::from_ref(&block), &mut setup.conn)
+            .await
+            .expect("storing the block failed");
+        block
+    }
+
+    async fn save_state_at(setup: &mut Setup, instance: InstanceId, block: &Block) {
+        setup
+            .gateway
+            .save_state(instance, &BatchOrigins::default(), &state(block, "c"), &mut setup.conn)
+            .await
+            .expect("saving the state failed");
+    }
+
+    fn committed(block: &Block) -> CommittedBlock {
+        CommittedBlock { number: block.number, ts: block.ts }
+    }
+
+    #[tokio::test]
+    async fn test_get_committed_blocks_reads_the_state_of_each_active_instance() {
+        let mut setup = setup().await;
+        db_fixtures::set_active_instance(&mut setup.conn, setup.system, Some(setup.instance)).await;
+        let uniswap_v4_system =
+            db_fixtures::insert_protocol_system(&mut setup.conn, "uniswap_v4".to_string()).await;
+        let uniswap_v4_instance =
+            db_fixtures::insert_instance(&mut setup.conn, uniswap_v4_system, "3").await;
+        db_fixtures::set_active_instance(
+            &mut setup.conn,
+            uniswap_v4_system,
+            Some(uniswap_v4_instance),
+        )
+        .await;
+        let second = store_second_block(&mut setup).await;
+        let (first, curve_instance) = (setup.block.clone(), setup.instance);
+        save_state_at(&mut setup, curve_instance, &first).await;
+        save_state_at(&mut setup, uniswap_v4_instance, &second).await;
+
+        let blocks = setup
+            .gateway
+            .get_committed_blocks(&Chain::Ethereum, &mut setup.conn)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            blocks,
+            HashMap::from([
+                ("vm:curve".to_string(), committed(&first)),
+                ("uniswap_v4".to_string(), committed(&second)),
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn test_get_committed_blocks_ignores_inactive_instances() {
+        let mut setup = setup().await;
+        db_fixtures::set_active_instance(&mut setup.conn, setup.system, Some(setup.instance)).await;
+        let inactive = db_fixtures::insert_instance(&mut setup.conn, setup.system, "0.0.1").await;
+        let second = store_second_block(&mut setup).await;
+        let (first, active) = (setup.block.clone(), setup.instance);
+        save_state_at(&mut setup, active, &first).await;
+        save_state_at(&mut setup, inactive, &second).await;
+
+        let blocks = setup
+            .gateway
+            .get_committed_blocks(&Chain::Ethereum, &mut setup.conn)
+            .await
+            .unwrap();
+
+        assert_eq!(blocks, HashMap::from([("vm:curve".to_string(), committed(&first))]));
+    }
+
+    #[tokio::test]
+    async fn test_get_committed_blocks_leaves_out_protocols_without_a_saved_state() {
+        let mut setup = setup().await;
+        db_fixtures::set_active_instance(&mut setup.conn, setup.system, Some(setup.instance)).await;
+
+        let blocks = setup
+            .gateway
+            .get_committed_blocks(&Chain::Ethereum, &mut setup.conn)
+            .await
+            .unwrap();
+
+        assert_eq!(blocks, HashMap::new());
+    }
+
+    #[tokio::test]
+    async fn test_get_committed_blocks_leaves_out_protocols_without_an_active_instance() {
+        let mut setup = setup().await;
+        let (block, instance) = (setup.block.clone(), setup.instance);
+        save_state_at(&mut setup, instance, &block).await;
+
+        let blocks = setup
+            .gateway
+            .get_committed_blocks(&Chain::Ethereum, &mut setup.conn)
+            .await
+            .unwrap();
+
+        assert_eq!(blocks, HashMap::new());
+    }
+
+    #[tokio::test]
+    async fn test_get_committed_blocks_with_negative_block_number_is_unexpected() {
+        let mut setup = setup().await;
+        db_fixtures::set_active_instance(&mut setup.conn, setup.system, Some(setup.instance)).await;
+        diesel::insert_into(extraction_state::table)
+            .values(NewExtractionState {
+                instance_id: setup.instance,
+                cursor: None,
+                block_number: -1,
+                block_hash: setup.block.hash.clone(),
+                block_ts: setup.block.ts,
+                attributes: None,
+            })
+            .execute(&mut setup.conn)
+            .await
+            .expect("inserting the state failed");
+
+        let result = setup
+            .gateway
+            .get_committed_blocks(&Chain::Ethereum, &mut setup.conn)
+            .await;
+
+        assert!(matches!(result, Err(StorageError::Unexpected(..))), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn test_get_committed_blocks_of_unknown_chain_is_not_found() {
+        let mut setup = setup().await;
+
+        let result = setup
+            .gateway
+            .get_committed_blocks(&Chain::Base, &mut setup.conn)
+            .await;
+
+        assert!(matches!(result, Err(StorageError::NotFound(..))), "{result:?}");
     }
 
     #[tokio::test]
