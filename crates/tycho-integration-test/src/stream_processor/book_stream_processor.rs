@@ -18,7 +18,7 @@ use tycho_simulation::{
     },
     pamm::protocols::{
         baibai::{self, BaibaiFeedBuilder},
-        efficient_prop::{self, CreditGas, EfficientPropDeployment, EfficientPropFeedBuilder},
+        efficient_prop::{self, EfficientPropFeedBuilder},
         elfomofi::{self, feed::ElfomofiFeedBuilder},
         hanji::{self, HanjiFeedBuilder},
         liquidfi::{self, feed::LiquidfiFeedBuilder, DiscountVouchers},
@@ -71,18 +71,9 @@ pub enum PammVenue {
     /// Base only. Reads its books from the chain over `--rpc-url`, so it needs no credentials.
     Baibai,
     /// Efficient PropAMM listing doors, on Ethereum, Base, BSC, Arbitrum and Robinhood. Reads
-    /// every door's quotes over `--rpc-url`; the front, the listing-door factory, the desk
-    /// contract code hash and the front implementations it was checked against come from
-    /// `EFFICIENT_PROP_FRONT`, `EFFICIENT_PROP_FACTORY`, `EFFICIENT_PROP_CELL_CODEHASH` and
-    /// `EFFICIENT_PROP_IMPLEMENTATIONS` (comma-separated), the price sources a listing reading a
-    /// print may be served on from `EFFICIENT_PROP_PRICE_SOURCES` (comma-separated ids, none when
-    /// unset), the makers' desk contracts whose listings are served from
-    /// `EFFICIENT_PROP_APPROVED_DESKS` (comma-separated, none when unset: nothing is served) and
-    /// `EFFICIENT_PROP_APPROVED_DESKS_URL` (a list that rules while fresh), an optional door
-    /// creation code hash pin from `EFFICIENT_PROP_DOOR_CODEHASH`, on Ethereum and BSC the URLs of
-    /// the next block's state map from `EFFICIENT_PROP_STATE_URLS` (comma-separated, required
-    /// there), and the gas of the listings the crate holds no figure for from
-    /// `EFFICIENT_PROP_CREDIT_LISTINGS` (none when unset: those listings are then left out).
+    /// every door's quotes over `--rpc-url`. `EFFICIENT_PROP_APPROVED_DESKS` names the makers'
+    /// desk contracts whose listings are served, and on Ethereum and BSC
+    /// `EFFICIENT_PROP_STATE_URLS` the URLs of the next block's state map, both comma-separated.
     EfficientProp,
     /// Base, BSC and Robinhood. Reads its books from the chain over `--rpc-url`, so it needs no
     /// credentials.
@@ -651,42 +642,16 @@ fn add_pamm_feeds(
                 venue,
                 HanjiFeedBuilder::new(book_config.clone(), rpc_url.to_string()).build(),
             ),
-            PammVenue::EfficientProp => efficient_prop_deployment(&secret).and_then(|deployment| {
-                let sources = efficient_prop_price_sources(&secret)?;
-                // The doors are called directly rather than through `PropAMMFallbackRouter`, the
-                // feed's default on Ethereum: the router needs `user_data` naming a fallback pool
-                // for the pair, which the test has none to name, and a fill on that pool would
-                // measure the pool rather than the door's quote. On Ethereum each book is priced
-                // for the block after the node's latest under the builder's state map, and its
-                // swaps run there: on the state after the block the feed read, in the priced
-                // block's context, under the map's state override (`priced_block` in main.rs).
-                let mut builder = EfficientPropFeedBuilder::new(
-                    book_config.clone(),
-                    rpc_url.to_string(),
-                    deployment,
-                )
-                .without_fallback_router()
-                .approved_price_sources(sources)
-                .with_approved_desks(efficient_prop_approved_desks(&secret)?);
-                if let Some(url) = secret("EFFICIENT_PROP_APPROVED_DESKS_URL") {
-                    builder = builder.with_approved_desks_url(url.trim());
-                }
-                if let Some(hash) = secret("EFFICIENT_PROP_DOOR_CODEHASH") {
-                    let hash = Bytes::from_str(hash.trim())
-                        .ok()
-                        .filter(|bytes| bytes.len() == 32)
-                        .ok_or_else(|| {
-                            Unavailable::BuildFailed(format!(
-                                "EFFICIENT_PROP_DOOR_CODEHASH {hash} is not a hash of 32 bytes"
-                            ))
-                        })?;
-                    builder = builder.with_door_code_hash(hash);
-                }
+            PammVenue::EfficientProp => efficient_prop_approved_desks(&secret).and_then(|desks| {
+                // On Ethereum each book is priced for the block after the node's latest under the
+                // builder's state map, and its swaps run there: on the state after the block the
+                // feed read, in the priced block's context, under the map's state override
+                // (`priced_block` in main.rs).
+                let mut builder =
+                    EfficientPropFeedBuilder::new(book_config.clone(), rpc_url.to_string())
+                        .with_approved_desks(desks);
                 if let Some(state_urls) = efficient_prop_state_urls(&secret) {
                     builder = builder.state_urls(state_urls);
-                }
-                for (listing, gas) in efficient_prop_credit_listings(&secret)? {
-                    builder = builder.credit_listing(listing, gas);
                 }
                 add_built(feeds, venue, builder.build())
             }),
@@ -719,76 +684,13 @@ fn add_pamm_feeds(
     Ok(())
 }
 
-/// The Efficient PropAMM quote layout, front, listing-door factory, desk contract code hash and
-/// front implementations, from `EFFICIENT_PROP_QUOTE_LAYOUT` and `EFFICIENT_PROP_CELL_CODEHASH`
-/// (none when unset: the feed requires the layout on Ethereum and BSC, where the quote contract
-/// is read, and refuses it on Base, Arbitrum and Robinhood, and requires the desk code hash on
-/// every chain, the builder desks' on Ethereum and BSC and the front's own, any but zero, on the
-/// other three), `EFFICIENT_PROP_FRONT`, `EFFICIENT_PROP_FACTORY` and
-/// `EFFICIENT_PROP_IMPLEMENTATIONS` (comma-separated). `secret` looks up an environment variable.
-/// An optional door creation code hash may be pinned separately via
-/// `EFFICIENT_PROP_DOOR_CODEHASH`; otherwise the feed reads it from the factory.
-fn efficient_prop_deployment(
-    secret: impl Fn(&str) -> Option<String>,
-) -> Result<EfficientPropDeployment, Unavailable> {
-    let read = |name: &'static str| secret(name).ok_or(Unavailable::MissingSecret(name));
-    let parse = |name: &str, value: &str| {
-        Bytes::from_str(value.trim())
-            .map_err(|e| Unavailable::BuildFailed(format!("{name} {value} is not an address: {e}")))
-    };
-    let quote_layout =
-        secret("EFFICIENT_PROP_QUOTE_LAYOUT").map(|layout| layout.trim().to_string());
-    let front = parse("EFFICIENT_PROP_FRONT", &read("EFFICIENT_PROP_FRONT")?)?;
-    let factory = parse("EFFICIENT_PROP_FACTORY", &read("EFFICIENT_PROP_FACTORY")?)?;
-    let cell_codehash = secret("EFFICIENT_PROP_CELL_CODEHASH")
-        .map(|hash| {
-            Bytes::from_str(hash.trim())
-                .ok()
-                .filter(|bytes| bytes.len() == 32)
-                .ok_or_else(|| {
-                    Unavailable::BuildFailed(format!(
-                        "EFFICIENT_PROP_CELL_CODEHASH {hash} is not a hash of 32 bytes"
-                    ))
-                })
-        })
-        .transpose()?;
-    let implementations = read("EFFICIENT_PROP_IMPLEMENTATIONS")?
-        .split(',')
-        .map(|implementation| parse("EFFICIENT_PROP_IMPLEMENTATIONS", implementation))
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(EfficientPropDeployment { quote_layout, front, factory, cell_codehash, implementations })
-}
-
-/// The price sources a listing door reading a print may be served on, from
-/// `EFFICIENT_PROP_PRICE_SOURCES` (comma-separated ids, as the front's `registerSource` numbered
-/// them): none when it is unset, so only listings reading no print are served.
-fn efficient_prop_price_sources(
-    secret: impl Fn(&str) -> Option<String>,
-) -> Result<Vec<u32>, Unavailable> {
-    let Some(list) = secret("EFFICIENT_PROP_PRICE_SOURCES") else {
-        return Ok(Vec::new());
-    };
-    list.split(',')
-        .filter(|id| !id.trim().is_empty())
-        .map(|id| {
-            id.trim().parse::<u32>().map_err(|e| {
-                Unavailable::BuildFailed(format!(
-                    "EFFICIENT_PROP_PRICE_SOURCES {list} holds {id}, not a source id: {e}"
-                ))
-            })
-        })
-        .collect()
-}
-
 /// The desk contracts whose listings are served, from `EFFICIENT_PROP_APPROVED_DESKS`
-/// (comma-separated addresses): none when it is unset, so nothing is served but what the list at
-/// `EFFICIENT_PROP_APPROVED_DESKS_URL` names while it is fresh.
+/// (comma-separated addresses). `secret` looks up an environment variable.
 fn efficient_prop_approved_desks(
     secret: impl Fn(&str) -> Option<String>,
 ) -> Result<Vec<Bytes>, Unavailable> {
-    let Some(list) = secret("EFFICIENT_PROP_APPROVED_DESKS") else {
-        return Ok(Vec::new());
-    };
+    let name = "EFFICIENT_PROP_APPROVED_DESKS";
+    let list = secret(name).ok_or(Unavailable::MissingSecret(name))?;
     list.split(',')
         .map(str::trim)
         .filter(|desk| !desk.is_empty())
@@ -801,44 +703,6 @@ fn efficient_prop_approved_desks(
                         "EFFICIENT_PROP_APPROVED_DESKS {list} holds {desk}, not an address"
                     ))
                 })
-        })
-        .collect()
-}
-
-/// The listings served with gas named for them, each with the gas its fills are charged, from
-/// `EFFICIENT_PROP_CREDIT_LISTINGS` (comma-separated `listing=custody sell:custody buy:route
-/// sell:route buy`, the four figures measured on that listing's pool, and optionally a fifth, its
-/// dearest fill before refunds, which its book's gas limit addition is sized from and which is at
-/// least the dearest of the four and 19,900; `-` for both route figures where the route was
-/// never measured, which serves the listing its pool's balance alone): none when it is unset, so
-/// only a listing the crate holds a figure for is served, on the hook pair of a version 5 pool: in
-/// no credit mode on Ethereum, and in credit mode 1 or 2 where its pool borrows from Morpho Blue on
-/// Ethereum or Venus on BSC.
-fn efficient_prop_credit_listings(
-    secret: impl Fn(&str) -> Option<String>,
-) -> Result<Vec<(u32, CreditGas)>, Unavailable> {
-    let Some(list) = secret("EFFICIENT_PROP_CREDIT_LISTINGS") else {
-        return Ok(Vec::new());
-    };
-    list.split(',')
-        .filter(|entry| !entry.trim().is_empty())
-        .map(|entry| {
-            let refused = |why: String| {
-                Unavailable::BuildFailed(format!(
-                    "EFFICIENT_PROP_CREDIT_LISTINGS {list} holds {entry}: {why}"
-                ))
-            };
-            let (listing, gas) = entry
-                .split_once('=')
-                .ok_or_else(|| refused("not listing=gas".into()))?;
-            let listing = listing
-                .trim()
-                .parse::<u32>()
-                .map_err(|e| refused(format!("not a listing id: {e}")))?;
-            let gas = gas
-                .parse::<CreditGas>()
-                .map_err(refused)?;
-            Ok((listing, gas))
         })
         .collect()
 }
@@ -1038,49 +902,10 @@ mod tests {
         }
     }
 
-    /// The desk contracts' creation code hash the feed demands on the chains whose builders land
-    /// makers' updates, Ethereum and BNB Chain (`BUILDER_DESK_CODEHASH` in tycho-simulation's
-    /// `efficient_prop`, which is not exported).
-    const BUILDER_DESK_CODEHASH: &str =
-        "0x531dbe74be7f7326b30d9d2bf030853193a26aadf59185a30b26f4a3c17a9e07";
-    /// A desk contract code hash for Base, Arbitrum and Robinhood, where the feed takes whatever
-    /// the deployment names: a made-up one.
-    const STORAGE_DESK_CODEHASH: &str =
-        "0x5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d";
-    /// A desk contract code hash left unset.
-    const ZERO_CODEHASH: &str =
-        "0x0000000000000000000000000000000000000000000000000000000000000000";
-
-    fn is_storage_chain(chain: Chain) -> bool {
-        matches!(chain, Chain::Base | Chain::Arbitrum | Chain::Robinhood)
-    }
-
-    /// A desk code hash the feed builds with on `chain`.
-    fn desk_codehash(chain: Chain) -> String {
-        let codehash =
-            if is_storage_chain(chain) { STORAGE_DESK_CODEHASH } else { BUILDER_DESK_CODEHASH };
-        codehash.to_string()
-    }
-
-    /// The listing doors' deployment, as the environment names it.
+    /// The listing doors' one variable on every chain: an approved desk.
     fn efficient_prop_env(name: &str) -> Option<String> {
-        match name {
-            "EFFICIENT_PROP_FRONT" => Some("0x00000000000000000000000000000000000000f0".into()),
-            "EFFICIENT_PROP_FACTORY" => Some("0x00000000000000000000000000000000000000fa".into()),
-            "EFFICIENT_PROP_IMPLEMENTATIONS" => Some(
-                "0x00000000000000000000000000000000000000a1, \
-                 0x00000000000000000000000000000000000000a2"
-                    .into(),
-            ),
-            "EFFICIENT_PROP_PRICE_SOURCES" => Some("1, 2".into()),
-            _ => None,
-        }
-    }
-
-    /// The labels of the feeds `--pamm efficient-prop` adds on Base when the environment holds
-    /// `env`'s variables.
-    fn efficient_prop_added(env: impl Fn(&str) -> Option<String>) -> miette::Result<Vec<String>> {
-        efficient_prop_added_on(Chain::Base, env)
+        (name == "EFFICIENT_PROP_APPROVED_DESKS")
+            .then(|| "0x00000000000000000000000000000000000000d1".into())
     }
 
     /// The labels of the feeds `--pamm efficient-prop` adds on `chain` when the environment holds
@@ -1100,128 +925,41 @@ mod tests {
             .collect())
     }
 
-    /// On Base the listing doors build from a whole deployment in the environment, its desk
-    /// contract code hash among it, with no state URL and no quote layout.
+    /// Where makers' updates stand in storage the listing doors build from an approved desk alone.
+    #[rstest::rstest]
+    #[case::base(Chain::Base)]
+    #[case::arbitrum(Chain::Arbitrum)]
+    #[case::robinhood(Chain::Robinhood)]
     #[tokio::test]
-    async fn the_listing_doors_are_added_on_base() {
-        let env = |name: &str| match name {
-            "EFFICIENT_PROP_CELL_CODEHASH" => Some(STORAGE_DESK_CODEHASH.into()),
-            name => efficient_prop_env(name),
-        };
+    async fn the_listing_doors_need_an_approved_desk_alone(#[case] chain: Chain) {
+        let added = efficient_prop_added_on(chain, efficient_prop_env);
 
-        assert_eq!(efficient_prop_added(env).unwrap(), [efficient_prop::PROTOCOL_SYSTEM]);
+        assert_eq!(added.unwrap(), [efficient_prop::PROTOCOL_SYSTEM]);
     }
 
     #[rstest::rstest]
-    #[case::no_front("EFFICIENT_PROP_FRONT", None, "EFFICIENT_PROP_FRONT")]
-    #[case::no_allow_list("EFFICIENT_PROP_IMPLEMENTATIONS", None, "EFFICIENT_PROP_IMPLEMENTATIONS")]
-    #[case::a_quote_layout_on_base(
-        "EFFICIENT_PROP_QUOTE_LAYOUT",
-        Some("builder"),
-        "is set on Base"
-    )]
-    #[case::a_cell_code_hash_that_is_no_hash(
-        "EFFICIENT_PROP_CELL_CODEHASH",
-        Some("cell"),
-        "not a hash of 32 bytes"
-    )]
-    #[case::a_factory_that_is_no_address(
-        "EFFICIENT_PROP_FACTORY",
-        Some("factory"),
-        "not an address"
-    )]
-    #[case::an_approved_desk_that_is_no_address(
-        "EFFICIENT_PROP_APPROVED_DESKS",
+    #[case::none(None, "EFFICIENT_PROP_APPROVED_DESKS is not set")]
+    #[case::one_that_is_no_address(
         Some("0xabababababababababababababababababababab, desk"),
         "holds desk, not an address"
     )]
-    #[case::a_door_code_hash_that_is_no_hash(
-        "EFFICIENT_PROP_DOOR_CODEHASH",
-        Some("0x1234"),
-        "not a hash of 32 bytes"
-    )]
-    #[case::price_sources_that_are_not_ids(
-        "EFFICIENT_PROP_PRICE_SOURCES",
-        Some("1, lane"),
-        "not a source id"
-    )]
     #[tokio::test]
-    async fn the_listing_doors_without_their_deployment_fail_the_run(
-        #[case] variable: &str,
-        #[case] value: Option<&str>,
+    async fn the_listing_doors_without_approved_desks_fail_the_run(
+        #[case] desks: Option<&str>,
         #[case] reason: &str,
     ) {
         let env = |name: &str| {
-            if name == variable {
-                value.map(str::to_string)
-            } else {
-                efficient_prop_env(name)
-            }
+            desks
+                .filter(|_| name == "EFFICIENT_PROP_APPROVED_DESKS")
+                .map(str::to_string)
         };
 
-        let message = efficient_prop_added(env)
+        let message = efficient_prop_added_on(Chain::Base, env)
             .unwrap_err()
             .to_string();
 
         assert!(message.contains("--pamm"), "{message}");
         assert!(message.contains(reason), "{message}");
-    }
-
-    /// On every chain the listing doors serve the credit listings `EFFICIENT_PROP_CREDIT_LISTINGS`
-    /// names with their gas; an entry that is not `listing=four figures`, or five with a dearest
-    /// fill before refunds that is at least the dearest of the four and 19,900, fails the run.
-    #[rstest::rstest]
-    #[case::one_listing(Chain::Ethereum, "1=137909:133427:925544:1035811", None)]
-    #[case::its_dearest_fill_named(Chain::Ethereum, "1=137909:133427:925544:1035811:1134823", None)]
-    #[case::a_dearest_fill_under_a_charge_and_its_refund(
-        Chain::Ethereum,
-        "1=137909:133427:925544:1035811:1055710",
-        Some("1055710 is under 1055711")
-    )]
-    #[case::two_listings(
-        Chain::Ethereum,
-        "1=137909:133427:925544:1035811, 7=187000:192000:610501:610501",
-        None
-    )]
-    #[case::a_route_never_measured(Chain::Ethereum, "1=117990:113508:-:-", None)]
-    #[case::one_route_figure(
-        Chain::Ethereum,
-        "1=117990:113508:824095:-",
-        Some("- is not a gas figure above zero")
-    )]
-    #[case::no_gas(Chain::Ethereum, "1", Some("not listing=gas"))]
-    #[case::three_figures(Chain::Ethereum, "1=137909:133427:925544", Some("not four gas figures"))]
-    #[case::a_listing_that_is_no_id(Chain::Ethereum, "one=1:2:3:4", Some("not a listing id"))]
-    #[case::named_twice(Chain::Ethereum, "1=1:2:3:4,1=1:2:3:4", Some("named twice"))]
-    #[case::on_base(Chain::Base, "1=137909:133427:925544:1035811", None)]
-    #[case::on_bsc(Chain::Bsc, "1=137909:133427:925544:1035811", None)]
-    #[case::on_arbitrum(Chain::Arbitrum, "1=137909:133427:925544:1035811", None)]
-    #[case::on_robinhood(Chain::Robinhood, "1=137909:133427:925544:1035811", None)]
-    #[tokio::test]
-    async fn the_listing_doors_read_their_credit_listings_from_the_environment(
-        #[case] chain: Chain,
-        #[case] credit: &str,
-        #[case] refused: Option<&str>,
-    ) {
-        let env = |name: &str| match name {
-            "EFFICIENT_PROP_CREDIT_LISTINGS" => Some(credit.to_string()),
-            "EFFICIENT_PROP_STATE_URLS" if !is_storage_chain(chain) => {
-                Some("http://127.0.0.1:29222/v1/1/state".into())
-            }
-            "EFFICIENT_PROP_CELL_CODEHASH" => Some(desk_codehash(chain)),
-            "EFFICIENT_PROP_QUOTE_LAYOUT" if !is_storage_chain(chain) => Some("builder".into()),
-            name => efficient_prop_env(name),
-        };
-
-        let added = efficient_prop_added_on(chain, env);
-
-        match refused {
-            None => assert_eq!(added.unwrap(), [efficient_prop::PROTOCOL_SYSTEM]),
-            Some(reason) => {
-                let message = added.unwrap_err().to_string();
-                assert!(message.contains(reason), "{message}");
-            }
-        }
     }
 
     /// On Ethereum and BSC the listing doors read the next block's state map from the URLs
@@ -1259,116 +997,6 @@ mod tests {
     ) {
         let env = |name: &str| match name {
             "EFFICIENT_PROP_STATE_URLS" => state_urls.map(str::to_string),
-            "EFFICIENT_PROP_CELL_CODEHASH" => Some(desk_codehash(chain)),
-            "EFFICIENT_PROP_QUOTE_LAYOUT" if !is_storage_chain(chain) => Some("builder".into()),
-            name => efficient_prop_env(name),
-        };
-
-        let added = efficient_prop_added_on(chain, env);
-
-        match refused {
-            None => assert_eq!(added.unwrap(), [efficient_prop::PROTOCOL_SYSTEM]),
-            Some(reason) => {
-                let message = added.unwrap_err().to_string();
-                assert!(message.contains("--pamm"), "{message}");
-                assert!(message.contains(reason), "{message}");
-            }
-        }
-    }
-
-    /// The desk contract code hash, `EFFICIENT_PROP_CELL_CODEHASH`, is required on every chain,
-    /// where it places each maker's desk contract, and must be 32 bytes: the builder desks' on
-    /// Ethereum and BSC, and on Base, Arbitrum and Robinhood whatever the front tested answers,
-    /// but zero. An optional door code hash may be pinned separately via
-    /// `EFFICIENT_PROP_DOOR_CODEHASH`.
-    #[rstest::rstest]
-    #[case::ethereum_with_it(Chain::Ethereum, Some(BUILDER_DESK_CODEHASH.to_string()), None)]
-    #[case::ethereum_without(Chain::Ethereum, None, Some("desk contract code hash"))]
-    #[case::ethereum_not_32_bytes(Chain::Ethereum, Some("0x1234".to_string()), Some("32 bytes"))]
-    #[case::ethereum_with_another(
-        Chain::Ethereum,
-        Some(STORAGE_DESK_CODEHASH.to_string()),
-        Some("not a desk code hash this integration reads")
-    )]
-    #[case::base_with_it(Chain::Base, Some(STORAGE_DESK_CODEHASH.to_string()), None)]
-    #[case::base_with_another(Chain::Base, Some(BUILDER_DESK_CODEHASH.to_string()), None)]
-    #[case::base_without(Chain::Base, None, Some("desk contract code hash"))]
-    #[case::base_zero(Chain::Base, Some(ZERO_CODEHASH.to_string()), Some("code hash is zero"))]
-    #[case::bsc_with_it(Chain::Bsc, Some(BUILDER_DESK_CODEHASH.to_string()), None)]
-    #[case::bsc_without(Chain::Bsc, None, Some("desk contract code hash"))]
-    #[case::bsc_with_another(
-        Chain::Bsc,
-        Some(STORAGE_DESK_CODEHASH.to_string()),
-        Some("not a desk code hash this integration reads")
-    )]
-    #[case::arbitrum_with_it(Chain::Arbitrum, Some(STORAGE_DESK_CODEHASH.to_string()), None)]
-    #[case::arbitrum_with_another(Chain::Arbitrum, Some(BUILDER_DESK_CODEHASH.to_string()), None)]
-    #[case::arbitrum_without(Chain::Arbitrum, None, Some("desk contract code hash"))]
-    #[case::robinhood_with_it(Chain::Robinhood, Some(STORAGE_DESK_CODEHASH.to_string()), None)]
-    #[case::robinhood_with_another(
-        Chain::Robinhood,
-        Some(BUILDER_DESK_CODEHASH.to_string()),
-        None
-    )]
-    #[case::robinhood_without(Chain::Robinhood, None, Some("desk contract code hash"))]
-    #[tokio::test]
-    async fn the_listing_doors_read_their_desk_code_hash_from_the_environment(
-        #[case] chain: Chain,
-        #[case] cell_codehash: Option<String>,
-        #[case] refused: Option<&str>,
-    ) {
-        let env = |name: &str| match name {
-            "EFFICIENT_PROP_CELL_CODEHASH" => cell_codehash.clone(),
-            "EFFICIENT_PROP_QUOTE_LAYOUT" if !is_storage_chain(chain) => Some("builder".into()),
-            "EFFICIENT_PROP_STATE_URLS" if !is_storage_chain(chain) => {
-                Some("http://127.0.0.1:29222/v1/1/state".to_string())
-            }
-            name => efficient_prop_env(name),
-        };
-
-        let added = efficient_prop_added_on(chain, env);
-
-        match refused {
-            None => assert_eq!(added.unwrap(), [efficient_prop::PROTOCOL_SYSTEM]),
-            Some(reason) => {
-                let message = added.unwrap_err().to_string();
-                assert!(message.contains("--pamm"), "{message}");
-                assert!(message.contains(reason), "{message}");
-            }
-        }
-    }
-
-    /// The quote layout, `EFFICIENT_PROP_QUOTE_LAYOUT`, is read on Ethereum and BSC, where it must
-    /// be `builder`; on Base, Arbitrum and Robinhood, which read no quote contract, it fails the
-    /// run.
-    #[rstest::rstest]
-    #[case::ethereum_builder(Chain::Ethereum, Some("builder"), None)]
-    #[case::ethereum_without(Chain::Ethereum, None, Some("is not one this integration reads"))]
-    #[case::ethereum_another(
-        Chain::Ethereum,
-        Some("storage"),
-        Some("is not one this integration reads")
-    )]
-    #[case::bsc_builder(Chain::Bsc, Some("builder"), None)]
-    #[case::bsc_without(Chain::Bsc, None, Some("is not one this integration reads"))]
-    #[case::base_builder(Chain::Base, Some("builder"), Some("is set on Base"))]
-    #[case::base_without(Chain::Base, None, None)]
-    #[case::arbitrum_builder(Chain::Arbitrum, Some("builder"), Some("is set on Arbitrum"))]
-    #[case::arbitrum_without(Chain::Arbitrum, None, None)]
-    #[case::robinhood_builder(Chain::Robinhood, Some("builder"), Some("is set on Robinhood"))]
-    #[case::robinhood_without(Chain::Robinhood, None, None)]
-    #[tokio::test]
-    async fn the_listing_doors_read_their_quote_layout_off_base(
-        #[case] chain: Chain,
-        #[case] layout: Option<&str>,
-        #[case] refused: Option<&str>,
-    ) {
-        let env = |name: &str| match name {
-            "EFFICIENT_PROP_QUOTE_LAYOUT" => layout.map(str::to_string),
-            "EFFICIENT_PROP_CELL_CODEHASH" => Some(desk_codehash(chain)),
-            "EFFICIENT_PROP_STATE_URLS" if !is_storage_chain(chain) => {
-                Some("http://127.0.0.1:29222/v1/1/state".to_string())
-            }
             name => efficient_prop_env(name),
         };
 

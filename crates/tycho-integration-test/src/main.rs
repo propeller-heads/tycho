@@ -122,18 +122,9 @@ struct Cli {
     /// the default list (metric). BaiBai and Hanji run on Base only; ElFomoFi runs on Base, BSC
     /// and Robinhood; LiquidFi runs on BSC and Base. All four read their books over --rpc-url.
     /// efficient-prop (the Efficient PropAMM listing doors) runs on Ethereum, Base, BSC, Arbitrum
-    /// and Robinhood, reads its books over --rpc-url, and takes its front, factory, desk contract
-    /// code hash and front implementations from EFFICIENT_PROP_FRONT, EFFICIENT_PROP_FACTORY,
-    /// EFFICIENT_PROP_CELL_CODEHASH and EFFICIENT_PROP_IMPLEMENTATIONS, an optional door creation
-    /// code hash pin from EFFICIENT_PROP_DOOR_CODEHASH, the approved maker desks from
-    /// EFFICIENT_PROP_APPROVED_DESKS and EFFICIENT_PROP_APPROVED_DESKS_URL (none when unset:
-    /// nothing is served), on Ethereum and BSC the layout of its quote contract from
-    /// EFFICIENT_PROP_QUOTE_LAYOUT (`builder`, the only one read; refused on Base, Arbitrum and
-    /// Robinhood), the price sources it serves listings reading a print on from
-    /// EFFICIENT_PROP_PRICE_SOURCES (none when unset), on Ethereum and BSC the URLs of the next
-    /// block's state map from EFFICIENT_PROP_STATE_URLS (required there), and the gas of the
-    /// listings the crate holds no figure for from EFFICIENT_PROP_CREDIT_LISTINGS (none when
-    /// unset: those listings are then left out).
+    /// and Robinhood and reads its books over --rpc-url. EFFICIENT_PROP_APPROVED_DESKS names the
+    /// makers' desk contracts whose listings it serves, and on Ethereum and BSC
+    /// EFFICIENT_PROP_STATE_URLS the URLs of the next block's state map.
     /// A listed venue missing its credentials, or whose feed fails to build, fails the run; a
     /// default venue is skipped instead. A feed that builds but fails once it runs, for example on
     /// a chain its venue does not serve, ends with a warning like any other feed.
