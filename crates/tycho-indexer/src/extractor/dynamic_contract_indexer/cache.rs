@@ -220,78 +220,48 @@ impl DCICache {
         Ok(())
     }
 
-    /// Emits per-sub-cache metrics and logs the top 10 tracked contracts by slot count.
+    /// Emits per-sub-cache key counts and logs the top 10 tracked contracts by slot count.
     pub(super) fn emit_metrics(&self, chain: &str, extractor: &str) {
-        let subcaches: &[(&str, usize, usize)] = &[
+        let key_counts = [
             (
                 "tracked_contracts",
-                self.tracked_contracts.deep_size_of(),
                 self.tracked_contracts
                     .unique_key_count(),
             ),
-            ("retriggers", self.retriggers.deep_size_of(), self.retriggers.unique_key_count()),
+            ("retriggers", self.retriggers.unique_key_count()),
             (
                 "entrypoint_results",
-                self.entrypoint_results.deep_size_of(),
                 self.entrypoint_results
                     .unique_key_count(),
             ),
             (
                 "ep_id_to_entrypoint",
-                self.ep_id_to_entrypoint.deep_size_of(),
                 self.ep_id_to_entrypoint
                     .unique_key_count(),
             ),
-            (
-                "erc20_addresses",
-                self.erc20_addresses.deep_size_of(),
-                self.erc20_addresses.unique_key_count(),
-            ),
+            ("erc20_addresses", self.erc20_addresses.unique_key_count()),
             (
                 "blacklisted_addresses",
-                self.blacklisted_addresses
-                    .deep_size_of(),
                 self.blacklisted_addresses
                     .unique_key_count(),
             ),
             (
                 "ep_id_to_component_id",
                 self.ep_id_to_component_id
-                    .deep_size_of(),
-                self.ep_id_to_component_id
                     .unique_key_count(),
             ),
             (
                 "component_id_to_entrypoint_params",
                 self.component_id_to_entrypoint_params
-                    .deep_size_of(),
-                self.component_id_to_entrypoint_params
                     .unique_key_count(),
             ),
             (
                 "tracing_retry_counts",
-                self.tracing_retry_counts.deep_size_of(),
                 self.tracing_retry_counts
                     .unique_key_count(),
             ),
         ];
-
-        for &(name, size, count) in subcaches {
-            gauge!(
-                "dci_cache_subcache_size",
-                "chain" => chain.to_owned(),
-                "extractor" => extractor.to_owned(),
-                "subcache" => name.to_string(),
-            )
-            .set(size as f64);
-            gauge!(
-                "dci_cache_subcache_key_count",
-                "chain" => chain.to_owned(),
-                "extractor" => extractor.to_owned(),
-                "subcache" => name.to_string(),
-            )
-            .set(count as f64);
-        }
+        emit_key_counts(chain, extractor, &key_counts);
 
         gauge!(
             "dci_cache_pending_layers",
@@ -401,38 +371,29 @@ impl HooksDCICache {
         Ok(())
     }
 
-    /// Emits per-sub-cache metrics for the hooks DCI cache.
+    /// Emits per-sub-cache key counts for the hooks DCI cache.
     pub(super) fn emit_metrics(&self, chain: &str, extractor: &str) {
-        let subcaches: &[(&str, usize, usize)] = &[
-            (
-                "hooks_component_states",
-                self.component_states.deep_size_of(),
-                self.component_states.unique_key_count(),
-            ),
+        let key_counts = [
+            ("hooks_component_states", self.component_states.unique_key_count()),
             (
                 "hooks_protocol_components",
-                self.protocol_components.deep_size_of(),
                 self.protocol_components
                     .unique_key_count(),
             ),
         ];
+        emit_key_counts(chain, extractor, &key_counts);
+    }
+}
 
-        for &(name, size, count) in subcaches {
-            gauge!(
-                "dci_cache_subcache_size",
-                "chain" => chain.to_owned(),
-                "extractor" => extractor.to_owned(),
-                "subcache" => name.to_string(),
-            )
-            .set(size as f64);
-            gauge!(
-                "dci_cache_subcache_key_count",
-                "chain" => chain.to_owned(),
-                "extractor" => extractor.to_owned(),
-                "subcache" => name.to_string(),
-            )
-            .set(count as f64);
-        }
+fn emit_key_counts(chain: &str, extractor: &str, key_counts: &[(&str, usize)]) {
+    for &(subcache, count) in key_counts {
+        gauge!(
+            "dci_cache_subcache_key_count",
+            "chain" => chain.to_owned(),
+            "extractor" => extractor.to_owned(),
+            "subcache" => subcache.to_owned(),
+        )
+        .set(count as f64);
     }
 }
 
@@ -606,14 +567,16 @@ where
 
     /// Returns the count of all unique keys across permanent and pending layers.
     pub(super) fn unique_key_count(&self) -> usize {
-        let mut unique_keys = HashSet::new();
-        // Collect keys from permanent layer
-        unique_keys.extend(self.permanent.keys());
-        // Collect keys from all pending layers
-        for layer in self.pending.iter() {
-            unique_keys.extend(layer.data.keys());
+        // Only pending keys are deduplicated: hashing all permanent keys took ~100 ms at 650k keys.
+        let mut pending_only_keys = HashSet::new();
+        for layer in &self.pending {
+            for key in layer.data.keys() {
+                if !self.permanent.contains_key(key) {
+                    pending_only_keys.insert(key);
+                }
+            }
         }
-        unique_keys.len()
+        self.permanent.len() + pending_only_keys.len()
     }
 
     /// Process block finality by moving all finalized layers from pending to permanent storage.
@@ -946,6 +909,31 @@ mod tests {
         assert!(cache
             .insert_pending(&invalid_block, "key6".to_string(), 6)
             .is_err());
+    }
+
+    #[test]
+    fn test_versioned_cache_unique_key_count() {
+        let mut cache: VersionedCache<String, u32> = VersionedCache::new();
+        assert_eq!(cache.unique_key_count(), 0);
+
+        let block1 = create_test_block(1, "0x01", "0x00");
+        let block2 = create_test_block(2, "0x02", "0x01");
+        cache
+            .validate_and_ensure_block_layer_test(&block1)
+            .unwrap();
+        cache
+            .validate_and_ensure_block_layer_test(&block2)
+            .unwrap();
+        cache.extend_permanent(vec![("a".to_string(), 1), ("b".to_string(), 2)]);
+        cache
+            .extend_pending(&block1, vec![("b".to_string(), 3), ("c".to_string(), 4)])
+            .unwrap();
+        cache
+            .extend_pending(&block2, vec![("c".to_string(), 5), ("d".to_string(), 6)])
+            .unwrap();
+
+        // "b" is both permanent and pending, "c" is pending in two layers.
+        assert_eq!(cache.unique_key_count(), 4);
     }
 
     #[test]

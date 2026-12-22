@@ -78,13 +78,6 @@ impl<AE: AccountExtractor + Send + Sync> ExtractorExtension for DCIPlugin<AE> {
         }
     }
 
-    fn cache_size(&self) -> usize {
-        match self {
-            DCIPlugin::Standard(dci) => dci.cache_size(),
-            DCIPlugin::UniswapV4Hooks(hooks_dci) => hooks_dci.cache_size(),
-        }
-    }
-
     fn emit_cache_metrics(&self, chain: &str, extractor: &str) {
         match self {
             DCIPlugin::Standard(dci) => dci.emit_cache_metrics(chain, extractor),

@@ -590,15 +590,13 @@ where
             }
 
             if let Some(dci_plugin) = &self.dci_plugin {
+                // Counts only: a size walk over the hooks DCI cache took about 2 s under the DCI
+                // lock, before the block reached subscribers.
                 async {
-                    let dci = dci_plugin.lock().await;
-                    gauge!(
-                        "dci_cache_size",
-                        "chain" => self.chain.to_string(),
-                        "extractor" => self.name.clone(),
-                    )
-                    .set(dci.cache_size() as f64);
-                    dci.emit_cache_metrics(&self.chain.to_string(), &self.name);
+                    dci_plugin
+                        .lock()
+                        .await
+                        .emit_cache_metrics(&self.chain.to_string(), &self.name);
                 }
                 .instrument(info_span!("dci_cache_metrics"))
                 .await;
@@ -3785,9 +3783,6 @@ mod test {
         let mut gw = following_gateway();
         gw.expect_get_block().never();
         let mut dci_plugin = MockExtractorExtension::new();
-        dci_plugin
-            .expect_cache_size()
-            .returning(|| 0);
         dci_plugin
             .expect_emit_cache_metrics()
             .returning(|_, _| ());
