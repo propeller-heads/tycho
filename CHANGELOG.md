@@ -1,3 +1,18 @@
+## [0.573.0](https://github.com/propeller-heads/tycho/compare/0.572.1...0.573.0) (2026-12-22)
+
+
+### Features
+
+* **ethereum-uniswap-v4:** correct state written from foreign events ([cf95d9e](https://github.com/propeller-heads/tycho/commit/cf95d9e0163b03cf6667071f248ea7347c563570))
+
+
+### Bug Fixes
+
+* **ethereum-uniswap-v4:** check the chain and block of a foreign-event correction ([51363fe](https://github.com/propeller-heads/tycho/commit/51363fe8fce3edb59154a67ebaba4d5553d82ff3))
+* **ethereum-uniswap-v4:** read merged set_sum values in map_corrections ([1d28bb7](https://github.com/propeller-heads/tycho/commit/1d28bb77841302c70a2f184b55159beed6d67140))
+* **ethereum-uniswap-v4:** report a missing extraction state in the correction script ([94690e5](https://github.com/propeller-heads/tycho/commit/94690e5fb4a7ca3bf3263d56b91eef07ad8b5f28))
+* **ethereum-uniswap-v4:** skip foreign logs whose ticks do not fit i32 ([250d55e](https://github.com/propeller-heads/tycho/commit/250d55ecd422e6efcf2d69900eb76a88a50b3c84))
+
 ## [0.572.1](https://github.com/propeller-heads/tycho/compare/0.572.0...0.572.1) (2026-12-22)
 
 
