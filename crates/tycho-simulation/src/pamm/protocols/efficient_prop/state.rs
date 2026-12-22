@@ -1682,8 +1682,14 @@ mod tests {
             .get_limits(weth().address, usdc().address)
             .is_err());
         assert!(state
-            .spot_price(&weth(), &usdc())
+            .spot_price(&usdc(), &weth())
             .is_err());
+        assert_eq!(
+            state
+                .spot_price(&weth(), &usdc())
+                .unwrap(),
+            3_010.0
+        );
         assert_eq!(buy.unwrap().amount, amount(1_000_000_000_000_000_000));
     }
 
@@ -1944,17 +1950,60 @@ mod tests {
         );
     }
 
-    /// 1,499 USDC for 0.5 WETH, at the smallest size.
+    /// Buying costs what the first rung of the side selling that token charges. WETH: the ask
+    /// takes 1,505 USDC for 0.5 WETH, so 1,505 / 0.5 = 3,010 USDC a WETH. USDC: the bid takes
+    /// 0.5 WETH for 1,499 USDC, so 0.5 / 1,499 WETH a USDC.
     #[test]
-    fn the_spot_price_is_the_rate_at_the_smallest_size() {
+    fn the_spot_price_is_what_buying_costs_at_the_smallest_size() {
         let state = weth_usdc_state();
 
         assert_eq!(
             state
                 .spot_price(&weth(), &usdc())
                 .unwrap(),
-            2_998.0
+            3_010.0
         );
+        assert_eq!(
+            state
+                .spot_price(&usdc(), &weth())
+                .unwrap(),
+            0.5 / 1_499.0
+        );
+    }
+
+    /// The spot price is never better than what a small buy pays: here the ask's smallest size,
+    /// 1,505 USDC.
+    #[test]
+    fn the_spot_price_is_no_better_than_a_small_buy() {
+        let state = named_state();
+
+        let bought = state
+            .get_amount_out(amount(1_505_000_000), &usdc(), &weth())
+            .unwrap();
+
+        let paid = 1_505.0 / sim::to_human(&bought.amount, 18);
+        let spot = state
+            .spot_price(&weth(), &usdc())
+            .unwrap();
+        assert!(spot >= paid, "spot {spot}, paid {paid}");
+    }
+
+    /// A listing that only buys WETH sells USDC: that has a price, 0.5 WETH for 1,499 USDC, and
+    /// buying WETH from it has none.
+    #[test]
+    fn a_one_sided_listing_has_a_spot_price_for_the_side_it_trades() {
+        let mut state = weth_usdc_state();
+        state.ask = Ladder::from_samples(&[(U256::from(1u8), None)], None);
+
+        assert_eq!(
+            state
+                .spot_price(&usdc(), &weth())
+                .unwrap(),
+            0.5 / 1_499.0
+        );
+        assert!(state
+            .spot_price(&weth(), &usdc())
+            .is_err());
     }
 
     #[test]

@@ -3804,7 +3804,7 @@ mod tests {
             (BigUint::ZERO, BigUint::ZERO)
         );
         assert!(state
-            .spot_price(&weth(), &usdc())
+            .spot_price(&usdc(), &weth())
             .is_err());
         assert_eq!(state.notional_in_quote(), BigUint::from(3_010_000_000u64));
     }
