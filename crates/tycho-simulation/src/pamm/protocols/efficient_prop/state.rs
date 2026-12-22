@@ -1945,6 +1945,41 @@ mod tests {
         }
     }
 
+    /// A listing whose route was never measured names `-` for both route figures and is given
+    /// none, not a zero nor its custody pair. Its dearest fill, where named, is at least the
+    /// dearer custody charge and 19,900. One route figure without the other is refused, and no
+    /// other place takes a `-`.
+    #[rstest]
+    #[case::no_route_figures("117990:113508:-:-", Ok(None))]
+    #[case::spaced(" 117990 : 113508 : - : - ", Ok(None))]
+    #[case::its_dearest_fill_named("117990:113508:-:-:137890", Ok(Some(137_890)))]
+    #[case::a_dearest_fill_under_a_charge_and_its_refund(
+        "117990:113508:-:-:137889",
+        Err("137889 is under 137890")
+    )]
+    #[case::selling_alone("117990:113508:824095:-", Err("- is not a gas figure above zero"))]
+    #[case::buying_alone("117990:113508:-:932904", Err("- is not a gas figure above zero"))]
+    #[case::no_custody_figures("-:-:824095:932904", Err("- is not a gas figure above zero"))]
+    #[case::no_dearest_fill("117990:113508:-:-:-", Err("- is not a gas figure above zero"))]
+    #[case::a_zero_route("117990:113508:0:0", Err("0 is not a gas figure above zero"))]
+    fn credit_gas_reads_a_route_never_measured(
+        #[case] text: &str,
+        #[case] most: Result<Option<u64>, &str>,
+    ) {
+        match (text.parse::<CreditGas>(), most) {
+            (Ok(read), Ok(most)) => {
+                let expected = CreditGas {
+                    custody: direction_gas(117_990, 113_508),
+                    route: None,
+                    most_before_refunds: most.and_then(NonZeroU64::new),
+                };
+                assert_eq!(read, expected);
+            }
+            (Err(why), Err(part)) => assert!(why.contains(part), "{why}"),
+            (read, most) => panic!("read {read:?}, not {most:?}"),
+        }
+    }
+
     /// The most a routed side fills is handed back at the route's gas, and a side every point of
     /// which routes charges the route's figure from its smallest size.
     #[test]
@@ -1977,6 +2012,27 @@ mod tests {
 
         let routed = state.get_amount_out(amount(500_000_000_000_000_000), &base, &quote);
 
+        assert!(matches!(routed, Err(SimulationError::FatalError(_))), "{routed:?}");
+    }
+
+    /// A state whose gas names no route figures writes none and reads back without them. Its
+    /// custody fills are charged theirs, and a routed fill, which no feed gives it, is refused
+    /// rather than charged another figure.
+    #[test]
+    fn a_state_with_no_route_figures_writes_none_and_refuses_a_routed_fill() {
+        let mut state = weth_usdc_credit_state();
+        state.credit = Some(CreditGas { route: None, ..credit_gas() });
+
+        let json = serde_json::to_value(&state).unwrap();
+        let back: EfficientPropState = serde_json::from_value(json.clone()).unwrap();
+
+        assert!(json["credit"].get("route").is_none(), "{json}");
+        assert_eq!(back.credit, state.credit);
+        let custody = back
+            .get_amount_out(amount(50_000_000_000_000_000), &weth(), &usdc())
+            .unwrap();
+        assert_eq!(custody.gas, amount(160_877));
+        let routed = back.get_amount_out(amount(500_000_000_000_000_000), &weth(), &usdc());
         assert!(matches!(routed, Err(SimulationError::FatalError(_))), "{routed:?}");
     }
 

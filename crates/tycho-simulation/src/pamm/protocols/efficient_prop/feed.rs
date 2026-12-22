@@ -3263,6 +3263,71 @@ mod tests {
         );
     }
 
+    /// A credit listing named with no route figures is served the sizes the front's plan pays from
+    /// its pool's balance at every moment of the life sampled, each charged the custody's gas, and
+    /// no other: its bid ends below the first size that routes at any of them.
+    #[rstest]
+    #[case::the_balance_pays_the_same_throughout(None, 100_000_000_000_000_000)]
+    #[case::the_balance_pays_less_later(Some(50_000_000_000_000_000), 50_000_000_000_000_000)]
+    #[case::the_balance_pays_more_later(Some(300_000_000_000_000_000), 100_000_000_000_000_000)]
+    #[tokio::test]
+    async fn a_credit_listing_with_no_route_figures_is_served_its_custody_alone_on_base(
+        #[case] pays_later: Option<u64>,
+        #[case] most: u64,
+    ) {
+        let mut listing = FakeListing::weth_usdc(1);
+        listing.credit_mode = 2;
+        listing.bid = FakeSide::credit_weth_bid();
+        listing.bid_prefix_from =
+            pays_later.map(|most| (NODE_TIMESTAMP * 1000 + 3_000, U256::from(most)));
+        let node = FakeNode::new(vec![listing.clone()]);
+        let gas = CreditGas { route: None, ..credit_gas() };
+
+        let books = base_books_naming(node, &[(1, gas)]).await;
+
+        let state = state_for(&books, &listing);
+        let bid = state
+            .side(SwapDirection::BaseToQuote)
+            .points()
+            .to_vec();
+        assert!(!bid.is_empty());
+        assert!(
+            bid.iter()
+                .all(|&(amount, _)| amount <= U256::from(most)),
+            "{bid:?}"
+        );
+        for &(amount, output) in &bid[..bid.len() - 1] {
+            assert_eq!(Some(output), listing.bid.quote(amount), "the door's own answer");
+            assert_eq!(
+                charged(state, SwapDirection::BaseToQuote, amount).unwrap(),
+                BigUint::from(160_877u64)
+            );
+        }
+        let above = U256::from(most) + U256::from(1u8);
+        assert!(charged(state, SwapDirection::BaseToQuote, above).is_err());
+    }
+
+    /// How far a credit listing's route reaches is asked only where its gas names the route's
+    /// figures: without them no routed size is served, and the node is not asked those quotes.
+    #[tokio::test]
+    async fn a_route_with_no_figures_is_not_asked_how_far_it_reaches() {
+        let mut asked = Vec::new();
+        for route in [credit_gas().route, None] {
+            let mut listing = FakeListing::weth_usdc(1);
+            listing.credit_mode = 2;
+            listing.bid = FakeSide::credit_weth_bid();
+            let node = FakeNode::new(vec![listing]);
+            let quotes = Arc::clone(&node.door_quotes);
+
+            let books = base_books_naming(node, &[(1, CreditGas { route, ..credit_gas() })]).await;
+
+            assert_eq!(books.len(), 1);
+            asked.push(quotes.load(Ordering::SeqCst));
+        }
+
+        assert!(asked[1] < asked[0], "{asked:?}");
+    }
+
     /// A credit listing sharing its pool with a door trading the token its route may leave owed
     /// is served on Base its custody sizes alone, as on Ethereum.
     #[tokio::test]
@@ -5759,6 +5824,92 @@ mod tests {
                 );
             }
             assert!(charged(state, SwapDirection::QuoteToBase, custody + U256::from(1u8)).is_err());
+        }
+
+        /// A credit listing named with no route figures, on a pool of its own, is served the sizes
+        /// the front's plan pays from its pool's balance, each the door's own answer at the
+        /// custody's gas, and nothing above them. Its book names the gas limit of the dearest fill
+        /// measured on it, and none where none is named.
+        #[rstest]
+        #[case::no_dearest_fill(None, None)]
+        #[case::its_dearest_fill_named(Some(180_777), Some(225_972))]
+        #[tokio::test]
+        async fn a_credit_listing_with_no_route_figures_is_served_its_custody_alone(
+            #[case] most_before_refunds: Option<u64>,
+            #[case] gas_limit_addition: Option<u64>,
+        ) {
+            let listing = FakeListing::ethereum_credit(1);
+            let gas = CreditGas {
+                route: None,
+                most_before_refunds: most_before_refunds.and_then(std::num::NonZeroU64::new),
+                ..credit_gas()
+            };
+
+            let books =
+                books_naming(vec![listing.clone()], vec![next_map(&[(1, false)])], &[(1, gas)])
+                    .await;
+
+            let state = state_for(&books, &listing);
+            assert_eq!(state.credit, Some(gas));
+            let bid = samples(state, SwapDirection::BaseToQuote);
+            assert!(!bid.is_empty());
+            assert!(
+                bid.iter()
+                    .all(|&(amount, _)| amount <= credit_prefix()),
+                "{bid:?}"
+            );
+            assert_eq!(bid, door_quotes(&listing, &bid, true, ETHEREUM_NEXT_TIME));
+            for &(amount, _) in &bid[..bid.len() - 1] {
+                assert_eq!(
+                    charged(state, SwapDirection::BaseToQuote, amount).unwrap(),
+                    BigUint::from(160_877u64)
+                );
+            }
+            let above = credit_prefix() + U256::from(1u8);
+            assert!(charged(state, SwapDirection::BaseToQuote, above).is_err());
+            let ask = samples(state, SwapDirection::QuoteToBase);
+            assert!(!ask.is_empty());
+            assert_eq!(ask, door_quotes(&listing, &ask, false, ETHEREUM_NEXT_TIME));
+            let attributes = &books
+                .values()
+                .next()
+                .unwrap()
+                .component
+                .static_attributes;
+            assert_eq!(
+                attributes.get("gas_limit_addition"),
+                gas_limit_addition
+                    .map(|gas| Bytes::from(U256::from(gas).to_be_bytes_trimmed_vec()))
+                    .as_ref()
+            );
+        }
+
+        /// A side whose pool holds none of what it pays routes at every size, whether its door
+        /// reports nothing fillable or the whole of what its route reaches. With no route figures
+        /// it quotes nothing, and the listing is served its other side alone.
+        #[rstest]
+        #[case::its_door_reports_nothing_fillable(Some(U256::ZERO))]
+        #[case::its_door_reports_what_its_route_reaches(None)]
+        #[tokio::test]
+        async fn a_side_its_pool_cannot_pay_quotes_nothing_with_no_route_figures(
+            #[case] custody_most: Option<U256>,
+        ) {
+            let bid = FakeSide {
+                credit_route: Some((U256::ZERO, U256::from(2_700_000_000u64))),
+                custody_most,
+                ..FakeSide::weth_bid()
+            };
+            let listing = FakeListing { bid, ..FakeListing::ethereum_credit(1) };
+            let gas = CreditGas { route: None, ..credit_gas() };
+
+            let books =
+                books_naming(vec![listing.clone()], vec![next_map(&[(1, false)])], &[(1, gas)])
+                    .await;
+
+            let state = state_for(&books, &listing);
+            let bid = samples(state, SwapDirection::BaseToQuote);
+            assert!(bid.is_empty(), "{bid:?}");
+            assert!(!samples(state, SwapDirection::QuoteToBase).is_empty());
         }
 
         /// A custody fill that pays into its pool a token the pool holds none of is charged the

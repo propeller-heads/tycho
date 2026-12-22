@@ -1151,6 +1151,12 @@ mod tests {
         "1=137909:133427:925544:1035811, 7=187000:192000:610501:610501",
         None
     )]
+    #[case::a_route_never_measured(Chain::Ethereum, "1=117990:113508:-:-", None)]
+    #[case::one_route_figure(
+        Chain::Ethereum,
+        "1=117990:113508:824095:-",
+        Some("- is not a gas figure above zero")
+    )]
     #[case::no_gas(Chain::Ethereum, "1", Some("not listing=gas"))]
     #[case::three_figures(Chain::Ethereum, "1=137909:133427:925544", Some("not four gas figures"))]
     #[case::a_listing_that_is_no_id(Chain::Ethereum, "one=1:2:3:4", Some("not a listing id"))]
