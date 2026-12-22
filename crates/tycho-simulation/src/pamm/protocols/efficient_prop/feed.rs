@@ -8660,8 +8660,9 @@ mod tests {
 
         /// On Arbitrum and Robinhood `block.number` is the parent chain's block, which names no
         /// block of their own to the node. Every read after the first is pinned to the chain's
-        /// own height, which the book names too, and the reads of the book's later blocks are
-        /// held to theirs, so a listing reading a print is served for its life.
+        /// own height, the one later polls are held to, and the reads of the book's later blocks
+        /// are held to theirs, so a listing reading a print is served for its life. The book names
+        /// no first block, which only a builder chain's does.
         #[rstest]
         #[case::arbitrum(Chain::Arbitrum)]
         #[case::robinhood(Chain::Robinhood)]
@@ -8699,10 +8700,11 @@ mod tests {
 
             let books = Arc::try_unwrap(snapshot.books).unwrap();
             let book = &books[&id(1).to_string()];
-            assert_eq!(
-                book.component.static_attributes[VALID_FROM_BLOCK_ATTRIBUTE],
-                Bytes::from(U256::from(block).to_be_bytes_trimmed_vec())
-            );
+            assert_eq!(source.last_block.load(Ordering::SeqCst), block);
+            assert!(!book
+                .component
+                .static_attributes
+                .contains_key(VALID_FROM_BLOCK_ATTRIBUTE));
             assert_holds(&listing, state_of(&books, 1), &life);
         }
 
