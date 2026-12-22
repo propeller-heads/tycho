@@ -61,7 +61,7 @@ pub struct LiquidityChanges {
     pub changes: ::prost::alloc::vec::Vec<LiquidityChange>,
 }
 /// The pool events the modules read. Events that change nothing the package indexes (`Collect`,
-/// `Flash`, `Skim`) and token amounts, which balances take from `Transfer` logs, are left out.
+/// `Flash`, `Skim`) and token amounts, which balances take from the pool's reserves, are left out.
 /// Prices, liquidity and amounts are unsigned integers in big-endian bytes.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct Events {
@@ -72,13 +72,13 @@ pub struct Events {
 pub mod events {
     #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
     pub struct PoolEvent {
-        #[prost(uint64, tag="11")]
+        #[prost(uint64, tag="8")]
         pub log_ordinal: u64,
-        #[prost(bytes="vec", tag="12")]
+        #[prost(bytes="vec", tag="9")]
         pub pool_address: ::prost::alloc::vec::Vec<u8>,
-        #[prost(message, optional, tag="15")]
+        #[prost(message, optional, tag="10")]
         pub transaction: ::core::option::Option<::tycho_substreams::prelude::Transaction>,
-        #[prost(oneof="pool_event::Typ", tags="1, 2, 4, 5, 8, 9, 10")]
+        #[prost(oneof="pool_event::Typ", tags="1, 2, 3, 4, 5, 6, 7")]
         pub typ: ::core::option::Option<pool_event::Typ>,
     }
     /// Nested message and enum types in `PoolEvent`.
@@ -110,11 +110,11 @@ pub mod events {
         }
         #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
         pub struct Swap {
-            #[prost(bytes="vec", tag="3")]
+            #[prost(bytes="vec", tag="1")]
             pub sqrt_price: ::prost::alloc::vec::Vec<u8>,
-            #[prost(bytes="vec", tag="4")]
+            #[prost(bytes="vec", tag="2")]
             pub liquidity: ::prost::alloc::vec::Vec<u8>,
-            #[prost(int32, tag="5")]
+            #[prost(int32, tag="3")]
             pub tick: i32,
         }
         /// The pool's stored fee, used when the plugin does not override it.
@@ -139,15 +139,15 @@ pub mod events {
             Initialize(Initialize),
             #[prost(message, tag="2")]
             Mint(Mint),
-            #[prost(message, tag="4")]
+            #[prost(message, tag="3")]
             Burn(Burn),
-            #[prost(message, tag="5")]
+            #[prost(message, tag="4")]
             Swap(Swap),
-            #[prost(message, tag="8")]
+            #[prost(message, tag="5")]
             Fee(Fee),
-            #[prost(message, tag="9")]
+            #[prost(message, tag="6")]
             Plugin(Plugin),
-            #[prost(message, tag="10")]
+            #[prost(message, tag="7")]
             PluginConfig(PluginConfig),
         }
     }
