@@ -333,7 +333,7 @@ impl EfficientPropFeedBuilder {
     /// selling base and buying it, on this feed's chain and front. Replaces any given before; empty
     /// by default. Such a listing is not served where its class has no figure, nor in a credit mode
     /// or on an asset-module pair, whose fills no class figure holds. A class this crate has its
-    /// own figure of (`CLASS_GAS_TABLE`, empty as yet) is charged that one.
+    /// own figure of (`CLASS_GAS_TABLE`) is charged that one.
     ///
     /// Measure each as [`Self::credit_listing`]'s custody pair, the least seen over the class. The
     /// feed does not build with a figure over 8,000,000, a class named twice, or a pool code

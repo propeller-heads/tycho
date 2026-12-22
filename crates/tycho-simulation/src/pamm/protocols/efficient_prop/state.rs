@@ -94,9 +94,12 @@ pub(super) type ClassGasEntry = (u32, GasChain, PairPlace, DirectionGas);
 
 /// Measured direct-fill class gas keyed on the listing pool's on-chain `poolCodeVersion()`.
 ///
-/// No fill of the front this integration reads has been measured through standalone
-/// whole-transaction `PropAMMExecutor` execution on any chain yet, so this table is empty and
-/// any missing, unknown, or unmeasured `(poolCodeVersion(), GasChain, PairPlace)` fails closed
+/// One class is measured, a pool of version 5's hook pair on Ethereum, through the deployed
+/// `PropAMMExecutor` on a fork of block 26,685,860 holding the front at implementation
+/// `0x846F1436b049bbA0631B8CE17F9FDb7d47468a26`: the least first fill of a listing that reads a
+/// price print (one that reads none costs less) of wstETH/WETH, on a pool with no safety hook,
+/// 0.2 wstETH or 0.25 WETH in, paid from the pool's custody, each its own transaction. Any
+/// missing, unknown, or unmeasured `(poolCodeVersion(), GasChain, PairPlace)` fails closed
 /// (`None`): sent direct, a listing is served only where its caller names its gas
 /// ([`EfficientPropFeedBuilder::credit_listing`]) or its class's
 /// ([`EfficientPropFeedBuilder::class_gas`], which a row here overrides); on Ethereum, through
@@ -106,7 +109,20 @@ pub(super) type ClassGasEntry = (u32, GasChain, PairPlace, DirectionGas);
 /// crate::pamm::protocols::efficient_prop::EfficientPropFeedBuilder::credit_listing
 /// [`EfficientPropFeedBuilder::class_gas`]:
 /// crate::pamm::protocols::efficient_prop::EfficientPropFeedBuilder::class_gas
-pub(super) const CLASS_GAS_TABLE: &[ClassGasEntry] = &[];
+pub(super) const CLASS_GAS_TABLE: &[ClassGasEntry] = &[(
+    5,
+    GasChain::Ethereum,
+    PairPlace::HookPair,
+    DirectionGas { sell_base: measured(109_596), buy_base: measured(107_457) },
+)];
+
+/// A measured figure as the table holds it.
+const fn measured(gas: u64) -> NonZeroU64 {
+    match NonZeroU64::new(gas) {
+        Some(gas) => gas,
+        None => panic!("a measured figure is above zero"),
+    }
+}
 
 /// Looks up direct-fill class gas in `table` for `pool_code_version`, `chain`, and `pair`: its
 /// first row of the class. Fails closed (`None`) for `None`, unknown versions, and unmeasured

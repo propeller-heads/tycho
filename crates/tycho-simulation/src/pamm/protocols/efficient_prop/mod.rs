@@ -286,10 +286,10 @@
 //!
 //! # Gas
 //!
-//! No fill of the front has been measured through standalone whole-transaction `PropAMMExecutor`
-//! execution yet on any chain, so `CLASS_GAS_TABLE` (`state.rs`, keyed on
-//! `(poolCodeVersion(), GasChain, PairPlace)`) is empty and this crate charges no figure of its
-//! own: a listing sent direct is served only where the caller names its gas, measured with real
+//! `CLASS_GAS_TABLE` (`state.rs`, keyed on `(poolCodeVersion(), GasChain, PairPlace)`) holds the
+//! one class measured through `PropAMMExecutor`, a pool of version 5's hook pair on Ethereum:
+//! 109,596 selling base and 107,457 buying it. Of any other class this crate has no figure: a
+//! listing sent direct is served only where the caller names its gas, measured with real
 //! transactions, and its fills are charged those figures, with the balance rules below.
 //! [`EfficientPropFeedBuilder::credit_listing`] names one listing's ([`CreditGas`]: its custody
 //! pair, and its route pair where it has a credit mode). [`EfficientPropFeedBuilder::class_gas`]
