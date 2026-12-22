@@ -84,6 +84,16 @@ impl Cadence {
         }
     }
 
+    /// How long one pool's doors are given to answer beside other pools', of the `timeout` the feed
+    /// allows them: on [`Cadence::Blocks`] half a block at most, since the others' books die with
+    /// the block.
+    pub(super) fn pool_timeout(self, timeout: Duration) -> Duration {
+        match self {
+            Self::Slots => timeout,
+            Self::Blocks { block_ms } => timeout.min(Duration::from_millis(block_ms / 2)),
+        }
+    }
+
     /// How long a URL's request is given, of the `timeout` the feed allows it.
     fn request_timeout(self, timeout: Duration) -> Duration {
         match self {
@@ -337,13 +347,13 @@ pub(super) enum NotTaken {
     /// block.
     NotHeld,
     /// An answer's entries write a slot the listing owns, or a price contract it needs, with
-    /// different values.
+    /// different values, which does not cover it, and no answer covered it.
     Conflict,
     /// Every answer with its maker's update has an entry that could not be read whole, which
     /// covers no listing.
     Malformed,
-    /// The answer that covers it does not write this account, a price contract the listing
-    /// reads.
+    /// An answer with its maker's update does not write this account, a price contract the
+    /// listing reads, and no answer covered it.
     Missing(Address),
     /// Slots of this account it would take are taken from another answer for an earlier listing.
     OtherAnswer(Address),
@@ -385,16 +395,10 @@ pub(super) struct Taken {
 impl NextBlock {
     /// The state override the doors of `wanted` are asked under, and which of them it serves.
     ///
-    /// An answer covers a listing only as [`Self::covering`] says: it writes the listing's quote
-    /// word with a stamp the next block fills ([`fills_at`]) under the head's desk
-    /// epoch, writes no slot of the desk contract that is the front's, and none of its entries
-    /// disagree on a slot the listing owns, on a desk the head has not stopped. Each listing's
-    /// slots come from one answer: the first, in the configured order of the URLs, that covers it.
-    /// A listing is taken only where that answer also writes every account it `needs` and none of
-    /// them with two entries disagreeing on a slot (a price contract is a conflict as the quote
-    /// word is); it then takes from that answer its own slots of its desk contract (its quote
-    /// word, and its firm word where the quote word's firm bit is set) and each price contract it
-    /// needs whole, so none of its slots mixes two answers. A listing
+    /// Each listing's slots come from one answer: the first, in the configured order of the URLs,
+    /// that covers it as [`Self::covering`] says. It takes from that answer its own slots of its
+    /// desk contract (its quote word, and its firm word where the quote word's firm bit is set) and
+    /// each price contract it needs whole, so none of its slots mixes two answers. A listing
     /// that would take a slot an earlier listing took from another answer is not taken, and the
     /// earlier keeps its slots: listings sharing a desk contract have disjoint slots and are each
     /// taken from the answer that covers them, and ones sharing a price contract only from the
@@ -407,21 +411,6 @@ impl NextBlock {
             .into_iter()
             .map(|wanted| {
                 let (answer, word) = self.covering(wanted)?;
-                let accounts = &self.answers[answer];
-                if let Some(missing) = wanted
-                    .needs
-                    .iter()
-                    .find(|account| !accounts.contains_key(*account))
-                {
-                    return Err(NotTaken::Missing(*missing));
-                }
-                if wanted
-                    .needs
-                    .iter()
-                    .any(|account| !accounts[account].conflicts.is_empty())
-                {
-                    return Err(NotTaken::Conflict);
-                }
                 let quote = &wanted.quote;
                 let own: Option<BTreeSet<B256>> = Some(quote.claims(&word));
                 let takes: Vec<(Address, Option<&BTreeSet<B256>>)> =
@@ -495,11 +484,11 @@ impl NextBlock {
 
     /// The answer covering `wanted`, with its quote word: the first that, for the desk contract,
     /// writes no slot that is the front's alone, writes the listing's quote word with a stamp the
-    /// next block fills, under the head's desk epoch, and (where the stamp is the head block's,
-    /// a word carried into the next block) equal to the head's own word, and writes no slot the
-    /// listing owns with
-    /// two values, in this answer or any other for the block that arrived (an answer after the
-    /// poll's merge window, [`Cadence::merge_window`], is not seen until the next poll). None
+    /// next block fills ([`fills_at`]), under the head's desk epoch, and (where the stamp is the
+    /// head block's, a word carried into the next block) equal to the head's own word, writes
+    /// every price contract the listing needs, and writes no slot of these with two values. Each
+    /// answer is judged alone: what is wrong with one rules out that one. An answer after the
+    /// poll's merge window, [`Cadence::merge_window`], is not seen until the next poll. None
     /// covers a listing of a desk the head has stopped. The head's desk word is
     /// the reader's, read from the chain; a word's own bits never stand for it.
     fn covering(&self, wanted: &Wanted) -> Result<(usize, B256), NotTaken> {
@@ -507,34 +496,9 @@ impl NextBlock {
         if quote.head.stopped {
             return Err(NotTaken::Stopped);
         }
-        // An answer whose entries disagree on a slot the listing owns drops it for this block,
-        // whichever answer covers it: the builder may place either. Nothing is kept past the
-        // block: a later block's maps are read afresh.
-        let conflicted = self
-            .answers
-            .iter()
-            .zip(&self.malformed)
-            .any(|(accounts, malformed)| {
-                !malformed &&
-                    accounts
-                        .get(&quote.account)
-                        .is_some_and(|account| {
-                            account
-                                .state_diff
-                                .get(&quote.quote_slot)
-                                .is_some_and(|word| {
-                                    account
-                                        .conflicts
-                                        .iter()
-                                        .any(|slot| quote.claims(word).contains(slot))
-                                })
-                        })
-            });
-        if conflicted {
-            return Err(NotTaken::Conflict);
-        }
         let (mut foreign, mut other_epoch, mut not_held, mut stale, mut malformed) =
             (false, false, false, false, false);
+        let (mut missing, mut conflict) = (None, false);
         for (answer, accounts) in self.answers.iter().enumerate() {
             // An answer with an entry that could not be read whole may write anything the parser
             // lost (a desk word, a firm word, a slot of another listing): it covers none.
@@ -559,17 +523,42 @@ impl NextBlock {
             else {
                 continue;
             };
-            if !fills_at(word, self.number, wanted.carries) {
+            // Two of its entries write the slot with different values: the builder may place
+            // either.
+            let claims = quote.claims(word);
+            if account
+                .conflicts
+                .iter()
+                .any(|slot| claims.contains(slot))
+            {
+                conflict = true;
+            } else if !fills_at(word, self.number, wanted.carries) {
                 stale = true;
             } else if !quote.under_head_epoch(word) {
                 other_epoch = true;
             } else if !quote.holds(word, account.state_diff.get(&quote.firm_slot), self.number) {
                 not_held = true;
+            } else if let Some(price) = wanted
+                .needs
+                .iter()
+                .find(|price| !accounts.contains_key(*price))
+            {
+                missing = Some(*price);
+            } else if wanted
+                .needs
+                .iter()
+                .any(|price| !accounts[price].conflicts.is_empty())
+            {
+                conflict = true;
             } else {
                 return Ok((answer, *word));
             }
         }
-        Err(if foreign {
+        Err(if conflict {
+            NotTaken::Conflict
+        } else if let Some(price) = missing {
+            NotTaken::Missing(price)
+        } else if foreign {
             NotTaken::Foreign
         } else if other_epoch {
             NotTaken::OtherEpoch
@@ -1091,9 +1080,9 @@ mod tests {
         );
     }
 
-    /// A listing's quote contract and the price contract it reads come from one answer, the first
-    /// that writes its quote contract: where that answer leaves the price contract out, the
-    /// listing is not taken, even though a later answer writes both.
+    /// A listing's quote contract and the price contract it reads come from one answer: one that
+    /// leaves the price contract out does not cover the listing, and a later one that writes both
+    /// does, with its own quote word.
     #[test]
     fn a_listing_reading_a_price_contract_needs_it_in_the_same_answer() {
         let (cell, price) = (Address::repeat_byte(0xd), Address::repeat_byte(0x5));
@@ -1101,17 +1090,20 @@ mod tests {
         let second = map(HEAD + 1, &[("cell", cell, 2), ("price", price, 2)]);
         let wanted = Wanted { needs: vec![price], ..quote_contract(cell) };
 
-        let taken =
-            next_block(vec![first.clone(), second.clone()]).take(std::slice::from_ref(&wanted));
+        let taken = next_block(vec![first.clone()]).take(std::slice::from_ref(&wanted));
         assert_eq!(taken.listings, [Err(NotTaken::Missing(price))]);
         assert_eq!(taken.state, serde_json::json!({}));
 
-        let taken = next_block(vec![second, first]).take(&[wanted]);
-        assert_eq!(taken.listings, [Ok(())]);
-        assert_eq!(
-            taken.state[price.to_string()]["stateDiff"][quote_key()],
-            stamped(2, HEAD + 1).to_string()
-        );
+        for answers in [vec![first.clone(), second.clone()], vec![second, first]] {
+            let taken = next_block(answers).take(std::slice::from_ref(&wanted));
+            assert_eq!(taken.listings, [Ok(())]);
+            for account in [cell, price] {
+                assert_eq!(
+                    taken.state[account.to_string()]["stateDiff"][quote_key()],
+                    stamped(2, HEAD + 1).to_string()
+                );
+            }
+        }
     }
 
     /// Only the accounts of the listings taken are in the override: another account an answer
@@ -1758,10 +1750,10 @@ mod tests {
         assert_eq!(taken.state, serde_json::json!({}));
     }
 
-    /// A conflict in any answer for the block drops the listing for that block, even where another
-    /// answer for it is clean, whichever comes first: the builder may place either.
+    /// An answer whose entries disagree on the listing's quote word does not cover it, and does not
+    /// keep a clean answer for the block from doing so, whichever comes first.
     #[test]
-    fn a_conflict_in_any_answer_for_the_block_drops_the_listing_whatever_the_order() {
+    fn an_answer_in_conflict_leaves_the_listing_to_a_clean_one_whatever_the_order() {
         let clean = writes(&[("desk", DESK, &[(quote_of(A), word(1, NEXT))])]);
         let conflicting = writes(&[
             ("a-1", DESK, &[(quote_of(A), word(2, NEXT))]),
@@ -1773,9 +1765,10 @@ mod tests {
         let conflicting_first =
             next_block(vec![conflicting, clean]).take(&[pair(DESK, A, 0, false)]);
 
-        assert_eq!(clean_first.listings, [Err(NotTaken::Conflict)]);
-        assert_eq!(conflicting_first.listings, [Err(NotTaken::Conflict)]);
-        assert_eq!(clean_first.state, serde_json::json!({}));
+        for taken in [clean_first, conflicting_first] {
+            assert_eq!(taken.listings, [Ok(())]);
+            assert_eq!(diff_of(&taken, DESK), BTreeMap::from([(quote_of(A), word(1, NEXT))]));
+        }
     }
 
     /// The drop lasts one target block: nothing is kept, and a clean answer for a later target
@@ -1803,7 +1796,7 @@ mod tests {
 
     /// Two entries of one answer writing the same slot with different values drop the listing
     /// that owns it, and leave the other listing on the desk served; the same value twice is no
-    /// conflict. A later clean answer does not cover the dropped listing.
+    /// conflict. A later clean answer covers the dropped listing.
     #[test]
     fn two_entries_writing_one_slot_differently_drop_that_listing() {
         let first = word(1, NEXT);
@@ -1825,7 +1818,11 @@ mod tests {
 
         assert_eq!(taken.listings, [Err(NotTaken::Conflict), Ok(())]);
         assert_eq!(diff_of(&taken, DESK), BTreeMap::from([(quote_of(B), word(5, NEXT))]));
-        assert_eq!(after_a_clean_one.listings, [Err(NotTaken::Conflict), Ok(())]);
+        assert_eq!(after_a_clean_one.listings, [Ok(()), Ok(())]);
+        assert_eq!(
+            diff_of(&after_a_clean_one, DESK),
+            BTreeMap::from([(quote_of(A), first), (quote_of(B), word(5, NEXT))])
+        );
         assert_eq!(twice.listings, [Ok(())]);
     }
 

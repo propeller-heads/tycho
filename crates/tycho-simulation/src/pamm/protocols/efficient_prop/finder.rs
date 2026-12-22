@@ -21,6 +21,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     iter::once,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::Duration,
 };
 
 use alloy::{
@@ -31,9 +32,12 @@ use alloy::{
 use tokio::task::{spawn_blocking, JoinHandle};
 use tracing::warn;
 
-use crate::pamm::protocols::efficient_prop::{
-    reader::{extSloadsCall, field, STORE_NAMESPACE},
-    slots::SLOT_RULE,
+use crate::pamm::{
+    protocols::efficient_prop::{
+        reader::{extSloadsCall, field, STORE_NAMESPACE},
+        slots::SLOT_RULE,
+    },
+    read_guard::ReadGuard,
 };
 
 /// The front's `ids` word, past its store's namespace: the last desk id it has given, counted from
@@ -90,9 +94,9 @@ fn store_slot(index: u8) -> U256 {
 #[derive(Clone, Debug)]
 pub(super) struct ListingFinder {
     front: Address,
-    /// The creation code hash of the front's desk contracts, without which none is placed.
-    cell_codehash: Option<B256>,
     held: Arc<Mutex<Held>>,
+    /// Refuses the words of a block before the newest taken, until ten reads in a row are of one.
+    order: Arc<ReadGuard>,
 }
 
 /// What the polls so far have found.
@@ -111,8 +115,6 @@ struct Held {
     bound: BTreeMap<u32, BTreeSet<u32>>,
     /// The desk id the next poll's turn starts from.
     turn: u32,
-    /// The newest block whose words were taken.
-    block: u64,
     /// The desks whose last read of words was refused, `None` for the `ids` word: each is logged
     /// when its refusals start.
     refused: BTreeSet<Option<u32>>,
@@ -121,8 +123,9 @@ struct Held {
 }
 
 impl ListingFinder {
-    pub(super) fn new(front: Address, cell_codehash: Option<B256>) -> Self {
-        Self { front, cell_codehash, held: Arc::default() }
+    pub(super) fn new(front: Address) -> Self {
+        let order = Arc::new(ReadGuard::new("Efficient PropAMM listings", Duration::MAX));
+        Self { front, held: Arc::default(), order }
     }
 
     /// What the next poll asks the front. Up to [`DESKS_A_POLL`] desks it is the same on every poll
@@ -152,8 +155,8 @@ impl ListingFinder {
         }
     }
 
-    /// Takes the front's `answers` to the slots `asks` read at block `block`, and the desk
-    /// contracts `approved` at that poll.
+    /// Takes the front's `answers` to the slots `asks` read at block `block`, the desk contracts
+    /// `approved` at that poll, and the creation code hash the front gives its desk contracts.
     ///
     /// A read the front refuses, or answers short, says nothing of what a desk holds: the listings
     /// known of it stay, and are asked and served as before. So they do where `block` is older than
@@ -164,16 +167,20 @@ impl ListingFinder {
         answers: &[Call3Result],
         block: u64,
         approved: Arc<BTreeSet<Address>>,
+        cell_codehash: B256,
     ) {
         let mut held = lock(&self.held);
         held.approved = approved;
         let [ids, words @ ..] = answers else {
             return;
         };
-        if block < held.block {
+        if self
+            .order
+            .check_block_order(block)
+            .is_err()
+        {
             return;
         }
-        held.block = block;
         for (&desk, answer) in asks.desks.iter().zip(words) {
             held.turn = desk.saturating_add(1);
             if let Some(words) = held.answered(self.front, Some(desk), answer, DESK_WORDS) {
@@ -187,7 +194,7 @@ impl ListingFinder {
         }
         if let Some(words) = held.answered(self.front, None, ids, 1) {
             let last_desk = field(U256::from_be_bytes(words[0].0), LAST_DESK_BIT, 32);
-            self.place(&mut held, u32::try_from(last_desk).unwrap_or(u32::MAX));
+            self.place(&mut held, u32::try_from(last_desk).unwrap_or(u32::MAX), cell_codehash);
         }
     }
 
@@ -196,10 +203,7 @@ impl ListingFinder {
     /// last searched, unless one is under way. It runs apart from the poll, whose time is bounded,
     /// and the desks known are served meanwhile. A contract that none of the front's ids gives is
     /// logged, once.
-    fn place(&self, held: &mut Held, last_desk: u32) {
-        let Some(cell_codehash) = self.cell_codehash else {
-            return;
-        };
+    fn place(&self, held: &mut Held, last_desk: u32, cell_codehash: B256) {
         let unplaced: Vec<Address> = held
             .approved
             .iter()
@@ -280,10 +284,9 @@ fn lock(held: &Mutex<Held>) -> MutexGuard<'_, Held> {
 
 #[cfg(test)]
 impl ListingFinder {
-    /// Leaves the finder as polls before would have: desk ids `1..=desks` placed and approved, and
-    /// listings `1..=listings` known, by the first desk's words.
-    pub(super) fn known(&self, desks: u32, listings: u32) {
-        let cell_codehash = self.cell_codehash.unwrap();
+    /// Leaves the finder as polls before would have: desk ids `1..=desks` placed under
+    /// `cell_codehash` and approved, and listings `1..=listings` known, by the first desk's words.
+    pub(super) fn known(&self, cell_codehash: B256, desks: u32, listings: u32) {
         let mut held = lock(&self.held);
         held.ids = (1..=desks)
             .map(|desk| (SLOT_RULE.account(self.front, cell_codehash, desk), desk))
@@ -363,7 +366,7 @@ mod tests {
         let asks = finder.asks();
         let mut answers = vec![ids(last_desk)];
         answers.extend_from_slice(words);
-        finder.take(&asks, &answers, block, approved(desks));
+        finder.take(&asks, &answers, block, approved(desks), CODEHASH);
     }
 
     /// The slots asked are the front's own: `STORE_NAMESPACE` + 11 for the `ids` word, and for desk
@@ -392,7 +395,7 @@ mod tests {
     /// searched a desk approved later is found with no search, whatever its id.
     #[tokio::test]
     async fn the_search_goes_on_from_the_last_id_and_never_starts_again() {
-        let finder = ListingFinder::new(FRONT, Some(CODEHASH));
+        let finder = ListingFinder::new(FRONT);
         let (near, far) = (5, 40_000);
 
         poll(&finder, 1, far, &[], &[near, far]);
@@ -419,8 +422,8 @@ mod tests {
     /// does the `ids` word's. A whole read that names none drops them.
     #[tokio::test]
     async fn only_a_whole_read_of_a_desks_words_changes_its_listings() {
-        let finder = ListingFinder::new(FRONT, Some(CODEHASH));
-        finder.known(1, 0);
+        let finder = ListingFinder::new(FRONT);
+        finder.known(CODEHASH, 1, 0);
         poll(&finder, 1, 1, &[names(&[4, 6])], &[1]);
         assert_eq!(finder.asks().listings, [4, 6]);
 
@@ -430,7 +433,7 @@ mod tests {
             assert_eq!(finder.asks().listings, [4, 6]);
             assert_eq!(finder.asks().desks, [1]);
         }
-        finder.take(&finder.asks(), &[refused(), names(&[4, 6])], 5, approved(&[1]));
+        finder.take(&finder.asks(), &[refused(), names(&[4, 6])], 5, approved(&[1]), CODEHASH);
         assert_eq!(finder.asks().listings, [4, 6]);
 
         poll(&finder, 6, 1, &[names(&[])], &[1]);
@@ -438,23 +441,27 @@ mod tests {
     }
 
     /// Words of a block before the newest taken, as a backend behind the others answers, change
-    /// nothing.
+    /// nothing, until ten reads in a row are of one.
     #[tokio::test]
     async fn the_words_of_an_older_block_are_not_taken() {
-        let finder = ListingFinder::new(FRONT, Some(CODEHASH));
-        finder.known(1, 0);
+        let finder = ListingFinder::new(FRONT);
+        finder.known(CODEHASH, 1, 0);
         poll(&finder, 9, 1, &[names(&[4, 6])], &[1]);
 
-        poll(&finder, 8, 1, &[names(&[4])], &[1]);
+        for _ in 1..10 {
+            poll(&finder, 8, 1, &[names(&[4])], &[1]);
+            assert_eq!(finder.asks().listings, [4, 6]);
+        }
 
-        assert_eq!(finder.asks().listings, [4, 6]);
+        poll(&finder, 8, 1, &[names(&[4])], &[1]);
+        assert_eq!(finder.asks().listings, [4]);
     }
 
     /// A word that is no listing id, past `uint24`, is not asked for.
     #[tokio::test]
     async fn a_word_that_is_no_listing_id_is_passed_over() {
-        let finder = ListingFinder::new(FRONT, Some(CODEHASH));
-        finder.known(1, 0);
+        let finder = ListingFinder::new(FRONT);
+        finder.known(CODEHASH, 1, 0);
 
         poll(&finder, 1, 1, &[names(&[1 << 24, 7, u32::MAX])], &[1]);
 
@@ -465,9 +472,9 @@ mod tests {
     /// read sends the calls that head answered; past eight, eight a poll in turn.
     #[tokio::test]
     async fn the_desks_asked_go_round_past_eight_alone() {
-        let finder = ListingFinder::new(FRONT, Some(CODEHASH));
+        let finder = ListingFinder::new(FRONT);
         let words = || vec![names(&[]); DESKS_A_POLL];
-        finder.known(12, 0);
+        finder.known(CODEHASH, 12, 0);
         let desks: Vec<u32> = (1..=12).collect();
 
         for _ in 0..2 {

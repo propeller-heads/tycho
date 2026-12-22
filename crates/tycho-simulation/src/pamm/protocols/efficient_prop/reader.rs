@@ -2,27 +2,28 @@
 //!
 //! A read is three JSON-RPC batches, and a fourth where a print lapses within the book's life (see
 //! [`DoorsReader::sample`]), each one HTTP request, or as many at once as its requests fill at
-//! [`REQUESTS_PER_BATCH`] in each. The first, at the latest block, reads
-//! the front proxy's EIP-1967 implementation slot (no contract can read it for Multicall3) and
-//! runs `Multicall3.aggregate3` over the block's number, timestamp and chain id, the factory's
-//! `FRONT` and `DOOR_CODEHASH`, the front's `clock` and BaseTime, the millisecond source its clock
-//! may read, the front's `doorView` for each listing the front's slot map names for an approved
-//! desk, and the words of that map which name them (see `finder.rs`). Each listing's door is the
-//! CREATE2 address, under the factory, of the door code hash the factory itself answered, computed
-//! here: no door code hash is configured. The two that
+//! [`REQUESTS_PER_BATCH`] in each. Where the listings are of several pools, each pool's doors are
+//! read in batches of their own after the first (see [`DoorsReader::by_pool`]). The first, at the
+//! latest block, reads the front proxy's EIP-1967 implementation slot (no contract can read it for
+//! Multicall3) and runs `Multicall3.aggregate3` over the block's number, timestamp and chain id,
+//! the factory's `FRONT` and `DOOR_CODEHASH`, the front's `clock`, `CELL_CODEHASH` and `LANE_KIND`,
+//! and BaseTime, the millisecond source its clock may read, the front's `doorView` for each listing
+//! the front's slot map names for an approved desk, and the words of that map which name them (see
+//! `finder.rs`). Each listing's door is the CREATE2 address, under the factory, of the door code
+//! hash the factory itself answered, and its maker's desk contract that, under the front, of the
+//! code hash the front answered, both computed here: no code hash is configured. The two that
 //! follow are pinned to that block's number. The second reads the implementation slot again, at
-//! that block, and each listing's settings, controls and session words from the front's storage,
-//! and asks each door with code for its front, listing and base and for the most each side fills
+//! that block, and each listing's settings and session words from the front's storage, and asks
+//! each door with code for its front, listing and base and for the most each side fills
 //! (`quoteFillable`). The third asks each side's `quote` at the sizes sampled, at the block and
 //! again under block overrides at the end of the book's life, on a listing reading a guarded
 //! source at each block of its lane's hold, and on a listing that reads a price print, whether the
 //! door still fills each side's smallest and largest size at the last block of each second between
 //! (see [`DoorsReader::sample`]); it asks a guarded source's lane its hold the first time, and
-//! each listing's pool its code version and its hooks at the block, and its lenders where they
-//! charge the listing ([`pool_views`]). Calls to
-//! the doors may fail (a door refuses a size by reverting), so each is allowed to; the calls of a
-//! batch are split over several `aggregate3` calls so that none needs more gas than a node grants
-//! one `eth_call`.
+//! each listing's pool its code version and its compliance hook at the block, and a credit
+//! listing's its lenders ([`pool_views`]). Calls to the doors may fail (a door refuses a size by
+//! reverting), so each is allowed to; the calls of a batch are split over several `aggregate3`
+//! calls so that none needs more gas than a node grants one `eth_call`.
 //!
 //! On a chain whose builders land makers' updates ([`DoorsReader::read_next_block`]), a read that
 //! finds everything its doors' answers are read from as the last sampled read found it asks no
@@ -30,6 +31,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
+    future::Future,
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         Arc, Mutex,
@@ -60,6 +62,7 @@ use alloy::{
 use futures::future::{join_all, try_join_all, BoxFuture};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
+use tokio::time::{timeout, Instant};
 use tracing::{debug, info, warn};
 use tycho_common::models::Chain;
 
@@ -72,7 +75,7 @@ use crate::{
             ladder::FillPath,
             overrides::{Cadence, NextBlock, NextBlockReader, Wanted, SLOT_SECS},
             slots::{HeadWords, ListingSlots, SLOT_RULE},
-            state::{credit_gas_by_lender, CreditGas, FillReads, PairPlace, PricedBlock},
+            state::PricedBlock,
             telemetry::{self, NotCovered, NotKept, PollOutcome},
             walk::{Quote, SideWalk},
         },
@@ -85,7 +88,7 @@ pub(super) const IMPLEMENTATION_SLOT: B256 =
     b256!("360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc");
 
 /// The namespace of the front's store (`PropAMMStore`), whose slot 18 is the `pools` map from a
-/// listing id to its record. The implementation allow-list pins the layout.
+/// listing id to its record.
 pub(super) const STORE_NAMESPACE: B256 =
     b256!("ca023b73b2185d1ba92ba3c09f7870c56c9bdadd91407b68ebb408947da60b00");
 
@@ -112,16 +115,9 @@ const MAX_HOLD_MS: u64 = 2_000;
 /// (`PropAMMWords.TIED_SCOPES`): the fence kind PRINT, no carry life, and the tied bit.
 const TIED_SCOPES: u64 = 8;
 
-/// A listing record's controls word, read for its nonce, from which its maker's consent runs.
-const CONTROLS_WORD: u8 = 7;
-
 /// A listing record's board words, each side's running paid amount, which its walk starts from:
 /// the base in's, then the quote in's.
 const BOARD_WORDS: [u8; 2] = [8, 9];
-
-/// How long a listing fills after its controls' nonce, ms: the consent of its maker's key, 14 days
-/// (`PropAMMWords.CONSENT_MS`), which a later post renews.
-const CONSENT_MS: u64 = 1_209_600_000;
 
 /// The words of `doorView`'s answer: [`DoorView`]'s 25.
 const VIEW_WORDS: usize = 25;
@@ -180,6 +176,10 @@ const MS_PRECOMPILE: Address = address!("000000000000000000000000000000000000007
 /// contract's calls apart (see [`DoorsReader::chunk_answers`]).
 pub(super) const CALLS_PER_MULTICALL: usize = 48;
 
+/// How many times [`DoorsReader::pool_timeout`] a pool is left out for once its doors' read failed
+/// twice in a row beside others' that were answered.
+const POOL_LEFT_OUT: u32 = 10;
+
 /// The most requests sent in one JSON-RPC batch, `tycho-ethereum`'s own default: a node takes no
 /// more than so many in one and refuses a larger batch whole, so a read asking more sends several
 /// at once.
@@ -192,10 +192,6 @@ const PLAN_ONLY: usize = 253;
 /// The bit the front sets on that answer where the plan takes the credit route
 /// (`PropAMMFront.ROUTED`); its custody answer is untagged.
 const ROUTED: usize = 255;
-
-/// The highest credit mode the front knows (`PropAMMWords.CREDIT_ALWAYS`): modes 1 and 2 route
-/// where custody falls short, mode 3 every fill.
-const MAX_CREDIT_MODE: u8 = 3;
 
 /// The input the most-fillable read asks for, in whole tokens: 10^12, past any listing's depth,
 /// so the answer is the listing's own prefix.
@@ -269,6 +265,9 @@ sol! {
     function FRONT() external view returns (address);
     function DOOR_CODEHASH() external view returns (bytes32);
     function CELL_CODEHASH() external view returns (bytes32);
+    /// How the front's desk contracts keep their makers' updates: 0 on Ethereum, 2 on BNB Chain,
+    /// 1 on a chain that stores them.
+    function LANE_KIND() external pure returns (uint256);
     function LISTING() external view returns (uint24);
     function BASE() external view returns (address);
     function quote(address tokenIn, address tokenOut, uint256 amountIn)
@@ -279,13 +278,10 @@ sol! {
         external
         view
         returns (uint256 fillableAmountIn, uint256 amountOut);
-    function balanceOf(address account) external view returns (uint256);
     function poolCodeVersion() external pure returns (uint32);
     /// A pool's compliance hook, the actions it screens and its type, as a pool of code version 5
     /// answers them: three words.
     function complianceConfig() external view returns (address hook, uint8 mask, uint8 hookType);
-    /// A pool's safety hooks, in order, as a pool of code version 5 answers them: none to four.
-    function safetyHooks() external view returns (address[] memory);
     /// How many lenders a pool of code version 5 has: their ids run from 0.
     function venueCount() external view returns (uint256);
     /// One of them: ten words. Its collateral and what it lends are indices of the pool's
@@ -328,31 +324,9 @@ pub(super) type Samples = Vec<(U256, Option<U256>)>;
 /// were of.
 type CallsOutOfGas = BTreeSet<(Address, Option<u32>)>;
 
-/// How a credit listing's fills are charged.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CreditCharge {
-    /// The gas the caller named for the listing.
-    Named(CreditGas),
-    /// Its pool's lenders' ([`credit_gas_by_lender`]), whom the pool is asked beside its door's
-    /// samples.
-    ByLender,
-}
-
-impl CreditCharge {
-    /// The gas the caller named, where it named one.
-    fn named(self) -> Option<CreditGas> {
-        match self {
-            Self::Named(gas) => Some(gas),
-            Self::ByLender => None,
-        }
-    }
-}
-
-/// A credit listing's read: the least size of each side its credit route fills, and the gas its
-/// fills are charged.
+/// A credit listing's read: the least size of each side its credit route fills.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct CreditRead {
-    pub gas: CreditGas,
     /// The least bid size whose sample the credit route fills: every sample kept at or above it
     /// routes, and every one below it fills inside the pool's custody. `None` where no bid sample
     /// routes.
@@ -383,37 +357,14 @@ pub(super) struct DoorRead {
     pub bid_until_ms: u64,
     /// The same for the ask.
     pub ask_until_ms: u64,
-    /// The first millisecond, on the front's clock, at which the listing fills nothing: its word's
-    /// end ([`runs_out_ms`]) or its maker's consent's ([`consent_ends_ms`]).
+    /// The first millisecond, on the front's clock, at which the listing's word has run out
+    /// ([`runs_out_ms`]).
     pub runs_out_ms: u64,
     /// The listing's taker tip cap, wei per gas above the base fee; `None` where it has none.
     pub tip_cap_wei: Option<U256>,
-    /// What a fill reads besides the word: a price print from a guarded source, a price source
-    /// otherwise where the listing reads a print or its pair is an asset-module pair, whose fill
-    /// asks the module too, else the word alone.
-    pub reads: FillReads,
-    /// Where the listing's pair sits in its pool: its hook pair (the pool's first listing, whose
-    /// base is the pool's token 0 and quote its token 1), or past it with the pool's asset as its
-    /// base or its quote, or without it.
-    pub pair: PairPlace,
-    /// On a credit listing served, which sizes its credit route fills and the gas its fills are
-    /// charged; `None` on any other listing.
+    /// On a listing with a credit mode, which sizes its credit route fills; `None` on any other
+    /// listing.
     pub credit: Option<CreditRead>,
-    /// On a listing of an asset-module pair with no credit mode, the gas configured for it, whose
-    /// custody pair its fills are charged; `None` on any other listing.
-    pub named_gas: Option<CreditGas>,
-    /// Whether the listing's pool held none of the base and none of the quote token at the block
-    /// read, where the read asks (Ethereum's): a fill that pays such a token into the pool writes
-    /// the pool's balance of it from zero, which costs more (see `FIRST_BALANCE_WRITE_GAS` in
-    /// `state.rs`). False where the balance was not read.
-    pub pool_lacks: (bool, bool),
-    /// The listing pool's on-chain `poolCodeVersion()`, keying class gas figures (`state.rs`).
-    /// A read holds a door only where its pool answered a version a listing is quoted on (see
-    /// [`quotable_pool`]), so a read's is never `None`.
-    pub pool_code_version: Option<u32>,
-    /// The most gas the safety hooks of the listing's pool add to a fill, all of them approved:
-    /// 0 for a pool with none.
-    pub hooks_gas: u64,
     /// On a listing that reads no price print and has no credit mode, the front's walk of the
     /// bid, which the state quotes between the samples where it pays every one of them; `None` on
     /// any other listing.
@@ -483,18 +434,15 @@ struct Listing {
     tip_cap_wei: Option<U256>,
     /// The desk id bound to it, 0 for none: `doorView`'s `desk`.
     desk: u32,
+    /// That desk's contract, its maker's.
+    desk_contract: Address,
     /// Its pair's word index in its desk contract: `doorView`'s `wordIndex`.
     word_index: u8,
-    /// Whether its pair is an asset-module pair, `doorView`'s pair word bit 15.
-    asset_module: bool,
-    /// Where its pair sits in its pool: `doorView` places any listing but the hook pair's at other
-    /// indices than base 0 and quote 1, and the pool's asset is its token 0.
-    pair: PairPlace,
-    /// Where its credit mode is set and it is served, how its fills are charged.
-    credit: Option<CreditCharge>,
-    /// On a listing of an asset-module pair with no credit mode, the gas configured for it: its
-    /// fills are charged that figure's custody pair.
-    named_gas: Option<CreditGas>,
+    /// The places of its base and its quote among its pool's tokens, `doorView`'s `baseIndex` and
+    /// `quoteIndex`: 0 is the pool's asset.
+    indices: (u8, u8),
+    /// Whether it has a credit mode.
+    credit: bool,
     /// The pool whose custody pays its fills: `doorView`'s `pool`.
     pool: Address,
     /// The quote the head holds: its standing word and the high half in `doorView`'s first depth
@@ -538,8 +486,7 @@ struct OpenDoor {
     door: Address,
     base: Address,
     quote: Address,
-    /// The first millisecond, on the front's clock, at which it fills nothing: its word's end or
-    /// its maker's consent's, the earlier.
+    /// The first millisecond, on the front's clock, at which its word has run out.
     runs_out_ms: u64,
     /// The base in.
     bid: OpenSide,
@@ -550,10 +497,8 @@ struct OpenDoor {
     /// Where it reads a print from a guarded source, that source's price lane, which prices a
     /// fill's side at the worst of the prints it holds.
     guarded_lane: Option<Address>,
-    /// Whether its pair is an asset-module pair.
-    asset_module: bool,
-    /// Where its pair sits in its pool.
-    pair: PairPlace,
+    /// The places of its base and its quote among its pool's tokens: 0 is the pool's asset.
+    indices: (u8, u8),
     /// The least fill, of the quote token: the bid's output or the ask's input.
     min_fill: U256,
     tip_cap_wei: Option<U256>,
@@ -561,11 +506,9 @@ struct OpenDoor {
     /// settings word's bits 230-231) is set and its fence kind is not NONE. The word's own carry
     /// is the maker's, which the door's answer in that block shows.
     carries: bool,
-    /// Where its credit mode is set and it is served, how its fills are charged: its sizes are
-    /// then classified by the path the front's plan takes.
-    credit: Option<CreditCharge>,
-    /// On a listing with no credit mode, the gas configured for it, if any.
-    named_gas: Option<CreditGas>,
+    /// Whether it has a credit mode: its sizes are then classified by the path the front's plan
+    /// takes.
+    credit: bool,
     /// The pool whose custody pays its fills: a credit listing sharing it with another door
     /// sampled that its route could move is served only the sizes the custody fills (see
     /// [`DoorsReader::sample_next_block`]).
@@ -578,18 +521,7 @@ impl OpenDoor {
     fn exact_walk(&self, bid: bool) -> Option<SideWalk> {
         let side = if bid { &self.bid } else { &self.ask };
         side.walk
-            .filter(|_| !self.prints && self.credit.is_none())
-    }
-
-    /// What its fill reads besides the word, which the gas charged follows.
-    fn fill_reads(&self) -> FillReads {
-        if self.guarded_lane.is_some() {
-            FillReads::GuardedSource
-        } else if self.prints || self.asset_module {
-            FillReads::Source
-        } else {
-            FillReads::Word
-        }
+            .filter(|_| !self.prints && !self.credit)
     }
 }
 
@@ -1011,8 +943,7 @@ enum Apart {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Also {
     Nothing,
-    /// The front's implementation slot, checked against the allow-list before any answer is
-    /// looked at.
+    /// The front's implementation slot, checked before any answer is looked at.
     Implementation,
     /// That, and the block's header, for its hash.
     ImplementationAndHead,
@@ -1421,9 +1352,11 @@ pub(super) struct DoorsReader {
     chain: Chain,
     front: Address,
     factory: Address,
-    /// The creation code hash of the desk contracts, on a chain whose makers have one: see
-    /// [`SlotRule::account`].
-    cell_codehash: Option<B256>,
+    /// The implementations the front may run, any where empty: see
+    /// [`EfficientPropDeployment::implementations`].
+    ///
+    /// [`EfficientPropDeployment::implementations`]:
+    /// crate::pamm::protocols::efficient_prop::EfficientPropDeployment::implementations
     implementations: Vec<Address>,
     /// How many sizes each side is sampled at.
     rungs: u32,
@@ -1432,36 +1365,14 @@ pub(super) struct DoorsReader {
     /// [`EfficientPropFeedBuilder::min_tip_cap_wei`]:
     /// crate::pamm::protocols::efficient_prop::EfficientPropFeedBuilder::min_tip_cap_wei
     min_tip_cap_wei: U256,
-    /// The price sources a listing reading a print may be bound to and be served: see
-    /// [`EfficientPropFeedBuilder::approved_price_sources`].
+    /// The price sources a listing reading a print may be bound to and be served, any where empty:
+    /// see [`EfficientPropFeedBuilder::approved_price_sources`].
     ///
     /// [`EfficientPropFeedBuilder::approved_price_sources`]:
     /// crate::pamm::protocols::efficient_prop::EfficientPropFeedBuilder::approved_price_sources
     price_sources: BTreeSet<u32>,
-    /// The listings the caller named gas for, by id, with that gas: see
-    /// [`EfficientPropFeedBuilder::credit_listing`].
-    ///
-    /// [`EfficientPropFeedBuilder::credit_listing`]:
-    /// crate::pamm::protocols::efficient_prop::EfficientPropFeedBuilder::credit_listing
-    credit: BTreeMap<u32, CreditGas>,
-    /// The gas of the other listings with a credit mode, by their pool's code version and the kind
-    /// of its lender: see [`EfficientPropFeedBuilder::class_credit_gas`].
-    ///
-    /// [`EfficientPropFeedBuilder::class_credit_gas`]:
-    /// crate::pamm::protocols::efficient_prop::EfficientPropFeedBuilder::class_credit_gas
-    pub(super) credit_by_lender: BTreeMap<(u32, u8), CreditGas>,
-    /// The places in its pool at which the pair of a listing the caller named no gas for may have
-    /// a class's figure: at any other the listing is left out before the node is asked for its
-    /// record or a quote. `None` where the fallback router's figure charges every one.
-    pub(super) unnamed_places: Option<Vec<PairPlace>>,
-    /// The safety hooks a listing's pool may have, each with the most gas it adds to a fill: see
-    /// [`EfficientPropFeedBuilder::approved_safety_hooks`].
-    ///
-    /// [`EfficientPropFeedBuilder::approved_safety_hooks`]:
-    /// crate::pamm::protocols::efficient_prop::EfficientPropFeedBuilder::approved_safety_hooks
-    pub(super) safety_hooks: BTreeMap<Address, u64>,
-    /// The pool code versions whose listings are served: [`POOL_VERSIONS`], and those the caller
-    /// has read as 5 (see [`EfficientPropFeedBuilder::pool_versions_read_as_5`]).
+    /// The pool code versions whose listings are served: [`POOL_VERSION`], and those the caller
+    /// has read as it is (see [`EfficientPropFeedBuilder::pool_versions_read_as_5`]).
     ///
     /// [`EfficientPropFeedBuilder::pool_versions_read_as_5`]:
     /// crate::pamm::protocols::efficient_prop::EfficientPropFeedBuilder::pool_versions_read_as_5
@@ -1471,22 +1382,6 @@ pub(super) struct DoorsReader {
     pub(super) desks: ApprovedDesks,
     /// Where the approved desks' listings are, as the polls so far found them.
     pub(super) finder: ListingFinder,
-    /// The doors' creation code hash, where the caller pins it: see
-    /// [`EfficientPropFeedBuilder::with_door_code_hash`].
-    ///
-    /// [`EfficientPropFeedBuilder::with_door_code_hash`]:
-    /// crate::pamm::protocols::efficient_prop::EfficientPropFeedBuilder::with_door_code_hash
-    pub(super) door_codehash: Option<B256>,
-    /// The runtime code hashes the front's implementation may have, where the caller pins them:
-    /// see [`EfficientPropFeedBuilder::with_implementation_code_hashes`]. Empty where only the
-    /// implementation's address is checked.
-    ///
-    /// [`EfficientPropFeedBuilder::with_implementation_code_hashes`]:
-    /// crate::pamm::protocols::efficient_prop::EfficientPropFeedBuilder::with_implementation_code_hashes
-    pub(super) implementation_codehashes: BTreeSet<B256>,
-    /// The implementations whose code a read found pinned: code at an address does not change on
-    /// a chain, so each is read once.
-    code_checked: Arc<Mutex<BTreeSet<Address>>>,
     /// Each guarded source's lane's `HOLD_MS` once it answered: an immutable of the lane's code,
     /// so it is asked once per lane.
     holds_ms: Arc<Mutex<BTreeMap<Address, u64>>>,
@@ -1527,6 +1422,12 @@ pub(super) struct DoorsReader {
     /// The contracts whose calls passed the node's gas on their own, the front with the listing
     /// its plans were of: each is warned of once (see [`Self::warn_out_of_gas`]).
     out_of_gas: Arc<Mutex<CallsOutOfGas>>,
+    /// How long one pool's doors are given to answer where several pools' are read: see
+    /// [`Self::by_pool`].
+    pub(super) pool_timeout: Duration,
+    /// The pools whose doors the last read of them failed, each with when it is asked again where
+    /// that was not the first in a row: see [`Self::by_pool`].
+    failing: Arc<Mutex<BTreeMap<Address, Option<Instant>>>>,
 }
 
 impl DoorsReader {
@@ -1536,12 +1437,10 @@ impl DoorsReader {
         chain: Chain,
         front: Address,
         factory: Address,
-        cell_codehash: Option<B256>,
         implementations: Vec<Address>,
         rungs: u32,
         min_tip_cap_wei: U256,
         price_sources: BTreeSet<u32>,
-        credit: BTreeMap<u32, CreditGas>,
         desks: ApprovedDesks,
         next_block: Option<NextBlockReader>,
     ) -> Self {
@@ -1551,21 +1450,13 @@ impl DoorsReader {
             chain,
             front,
             factory,
-            cell_codehash,
             implementations,
             rungs,
             min_tip_cap_wei,
             price_sources,
-            credit,
-            credit_by_lender: BTreeMap::new(),
-            unnamed_places: None,
-            safety_hooks: BTreeMap::new(),
-            pool_versions: BTreeSet::from(POOL_VERSIONS),
+            pool_versions: BTreeSet::from([POOL_VERSION]),
             desks,
-            finder: ListingFinder::new(front, cell_codehash),
-            door_codehash: None,
-            implementation_codehashes: BTreeSet::new(),
-            code_checked: Arc::default(),
+            finder: ListingFinder::new(front),
             holds_ms: Arc::default(),
             next_block,
             stepping_back: Arc::new(AtomicBool::new(false)),
@@ -1583,6 +1474,8 @@ impl DoorsReader {
             last_head: Arc::default(),
             next_request: Arc::default(),
             out_of_gas: Arc::default(),
+            pool_timeout: Duration::from_secs(1),
+            failing: Arc::default(),
         }
     }
 
@@ -1591,10 +1484,18 @@ impl DoorsReader {
         self.front
     }
 
-    /// Whether no price source is approved.
+    /// Ends the pause of every pool left out, as its time running out does (see
+    /// [`Self::by_pool`]).
     #[cfg(test)]
-    pub(super) fn approves_none(&self) -> bool {
-        self.price_sources.is_empty()
+    pub(super) fn end_pauses(&self) {
+        for until in self
+            .failing
+            .lock()
+            .unwrap()
+            .values_mut()
+        {
+            *until = Some(Instant::now());
+        }
     }
 
     /// Reads the approved desks' listings and samples every open door whose two tokens `decimals`
@@ -1602,13 +1503,13 @@ impl DoorsReader {
     /// a later block than at the read ([`FrontClock::may_step_back`]), no door is read or served:
     /// no sample at a few blocks bounds what the door quotes over the book's life there.
     ///
-    /// Fails fatally when the front runs an implementation outside the allow-list, or one whose
-    /// code hashes to none of the hashes pinned, when the node serves another chain, when the
-    /// factory serves another front, or when the front's or the factory's views revert, since no
-    /// later read will differ. A factory with no code yet fails only the read: a factory's address
-    /// is known before it is deployed. So does a node lagging the poll's start by more than
-    /// `hold.max_lag_secs`, at the first request, before any door is asked: the asks of a print's
-    /// life run from the block to the book's end, one more for each second the node lags.
+    /// Fails fatally when the front runs an implementation the caller's list leaves out, or keeps
+    /// its makers' updates otherwise than its chain's fronts do, when the node serves another
+    /// chain, when the factory serves another front, or when the front's or the factory's views
+    /// revert, since no later read will differ. A factory with no code yet fails only the read: a
+    /// factory's address is known before it is deployed. So does a node lagging the poll's start by
+    /// more than `hold.max_lag_secs`, at the first request, before any door is asked: the asks of a
+    /// print's life run from the block to the book's end, one more for each second the node lags.
     pub(super) async fn read(
         &self,
         decimals: impl Fn(&Address) -> Option<u32>,
@@ -1686,11 +1587,17 @@ impl DoorsReader {
                 Some((listing, probes))
             })
             .collect();
-        let (open, _) = self
-            .open_doors(&served, block, None)
-            .await?;
-        let doors = self
-            .sample(&open, &clock, start_ms, until_ms, hold.min_side_ms)
+        let sampled = &clock;
+        let (doors, _) = self
+            .by_pool(&served, |served| async move {
+                let (open, _) = self
+                    .open_doors(&served, block, None)
+                    .await?;
+                let doors = self
+                    .sample(&open, sampled, start_ms, until_ms, hold.min_side_ms)
+                    .await?;
+                Ok((doors, None))
+            })
             .await?;
         Ok(DoorsRead {
             block_number: clock.number,
@@ -1920,87 +1827,54 @@ impl DoorsReader {
             None => {
                 // The doors' block by its hash, where the node named it and the form is not set
                 // aside: the node then answers from that very block or refuses.
-                let by_number = match &asked_on {
-                    None => Some(NotKept::NoBlockHash),
+                let by_hash = match &asked_on {
+                    None => Err(NotKept::NoBlockHash),
                     Some(_) if self.hash_form.set_aside(head.number) => {
-                        Some(NotKept::HashFormSetAside)
+                        Err(NotKept::HashFormSetAside)
                     }
-                    Some(_) => None,
+                    Some(asked_on) => Ok(BlockId::hash_canonical(asked_on.head)),
                 };
-                let by_hash = asked_on
-                    .as_ref()
-                    .filter(|_| by_number.is_none())
-                    .map(|asked_on| BlockId::hash_canonical(asked_on.head));
-                let pinned = match by_hash {
-                    Some(by_hash) => {
-                        self.hash_form
-                            .refused
-                            .store(false, Ordering::Relaxed);
-                        match self
-                            .ask_doors(&served, by_hash, &clock, &moments, &state)
-                            .await
-                        {
-                            Ok(asked) => Some(asked),
-                            // No other form of the read passes what ends the feed: a front on
-                            // an implementation outside the allow-list.
-                            Err(error @ FeedError::Fatal(_)) => return Err(error),
-                            Err(error) => {
-                                debug!(
-                                    front = %self.front,
-                                    head = head.number,
-                                    %error,
-                                    "the doors' read by the head's hash failed: asking by number"
-                                );
-                                None
-                            }
-                        }
-                    }
-                    None => None,
-                };
-                match pinned {
-                    Some((doors, answered)) => {
-                        self.hash_form.taken();
-                        match asked_on.filter(|_| answered == Answered::Whole) {
-                            Some(asked_on) => {
-                                *self
-                                    .sampled
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                                    Some(Sampled { on: asked_on, doors: doors.clone() });
-                            }
-                            None => telemetry::record_read_not_kept(NotKept::AnsweredInPart),
-                        }
-                        doors
-                    }
-                    // By number, as before any read was kept: the node may answer from another
-                    // block of that number, so nothing of it is kept.
+                self.hash_form
+                    .refused
+                    .store(false, Ordering::Relaxed);
+                let (doors, not_kept) = self
+                    .by_pool(&served, |served| {
+                        self.ask_doors(served, by_hash, block, &clock, &moments, &state)
+                    })
+                    .await?;
+                match not_kept {
                     None => {
-                        let (doors, _) = self
-                            .ask_doors(&served, block, &clock, &moments, &state)
-                            .await?;
-                        telemetry::record_read_not_kept(
-                            by_number.unwrap_or(NotKept::HashReadFailed),
-                        );
-                        // The node answered by number a read whose form by hash it refused.
-                        if by_hash.is_some() &&
-                            self.hash_form
-                                .refused
-                                .load(Ordering::Relaxed) &&
-                            self.hash_form.refused_at(head.number)
-                        {
-                            telemetry::record_hash_form_set_aside();
-                            warn!(
-                                front = %self.front,
-                                head = head.number,
-                                heads = HASH_FORM_RETRY_HEADS,
-                                "the node refuses a block named by its hash and answers one \
-                                 named by its number: asking every door on every poll, by \
-                                 number, until the hash form is tried again"
-                            );
-                        }
-                        doors
+                        *self
+                            .sampled
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                            asked_on.map(|on| Sampled { on, doors: doors.clone() });
                     }
+                    Some(reason) => telemetry::record_read_not_kept(reason),
                 }
+                match not_kept {
+                    None | Some(NotKept::AnsweredInPart) => self.hash_form.taken(),
+                    // The node answered by number a read whose form by hash it refused.
+                    Some(NotKept::HashReadFailed)
+                        if self
+                            .hash_form
+                            .refused
+                            .load(Ordering::Relaxed) &&
+                            self.hash_form.refused_at(head.number) =>
+                    {
+                        telemetry::record_hash_form_set_aside();
+                        warn!(
+                            front = %self.front,
+                            head = head.number,
+                            heads = HASH_FORM_RETRY_HEADS,
+                            "the node refuses a block named by its hash and answers one named by \
+                             its number: asking every door on every poll, by number, until the \
+                             hash form is tried again"
+                        );
+                    }
+                    Some(_) => {}
+                }
+                doors
             }
         };
         // The context the doors' samples were read in, for a consumer that simulates a swap of
@@ -2155,25 +2029,158 @@ impl DoorsReader {
         }
     }
 
-    /// The third and fourth requests of a next-block read, and a fifth with a credit listing: the
-    /// doors of `served` opened and sampled at `block` under the next block's `clock` and
-    /// `state` (see [`Self::open_doors`], [`Self::sample_next_block`]), and whether the node
-    /// answered all that was asked for them.
-    async fn ask_doors(
+    /// The doors of `served`, each pool's by one `read` of its own and all pools' at once, and why
+    /// they are not kept, where they are not.
+    ///
+    /// A quote runs its pool's price feed, which the pool's creator chose: one pool can be slow to
+    /// quote, or make the node fail the request that asks it. Where the listings are of several
+    /// pools, each pool's read has [`Self::pool_timeout`], and one that fails or takes longer costs
+    /// its own listings alone, which are logged. A pool's first failure costs it that poll. From
+    /// the second in a row it is left out for [`POOL_LEFT_OUT`] times as long as its read is given,
+    /// so that the other pools' books do not wait for it on every poll. Nothing is kept of a read
+    /// without some pool's doors, so that they are asked again as soon as they may be. The read
+    /// fails where every pool's does, and where one fails fatally.
+    async fn by_pool<R>(
         &self,
         served: &[(Listing, (U256, U256))],
-        block: BlockId,
+        read: impl Fn(Vec<(Listing, (U256, U256))>) -> R,
+    ) -> Result<(Vec<DoorRead>, Option<NotKept>), FeedError>
+    where
+        R: Future<Output = Result<(Vec<DoorRead>, Option<NotKept>), FeedError>>,
+    {
+        let failing = || {
+            self.failing
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        let now = Instant::now();
+        let left_out: Vec<Address> = failing()
+            .iter()
+            .filter(|(_, until)| until.is_some_and(|until| until > now))
+            .map(|(pool, _)| *pool)
+            .collect();
+        let mut pools: BTreeMap<Address, Vec<_>> = BTreeMap::new();
+        let mut in_part = false;
+        for listing in served {
+            let pool = listing.0.pool;
+            if left_out.contains(&pool) {
+                in_part = true;
+            } else {
+                pools
+                    .entry(pool)
+                    .or_default()
+                    .push(*listing);
+            }
+        }
+        if pools.is_empty() {
+            return read(Vec::new()).await;
+        }
+        let given = if pools.len() > 1 { self.pool_timeout } else { Duration::MAX };
+        let reads = pools.into_iter().map(|(pool, served)| {
+            let listings: Vec<_> = served
+                .iter()
+                .map(|(listing, _)| listing.id)
+                .collect();
+            let read = timeout(given, read(served));
+            async move { (pool, listings, read.await) }
+        });
+        let mut doors = Vec::with_capacity(served.len());
+        let mut kept = Vec::new();
+        let mut failed = Vec::new();
+        for (pool, listings, read) in join_all(reads).await {
+            let read = read.unwrap_or_else(|_| {
+                Err(FeedError::Connection(format!(
+                    "Efficient PropAMM pool {pool} did not answer within {given:?}"
+                )))
+            });
+            match read {
+                Ok((read, not_kept)) => {
+                    doors.extend(read);
+                    kept.push(not_kept);
+                    failing().remove(&pool);
+                }
+                Err(error @ FeedError::Fatal(_)) => return Err(error),
+                Err(error) => failed.push((pool, listings, error)),
+            }
+        }
+        let Some(&not_kept) = kept.first() else {
+            return Err(failed.swap_remove(0).2);
+        };
+        in_part |= !failed.is_empty();
+        for (pool, listings, error) in failed {
+            let pause = failing()
+                .contains_key(&pool)
+                .then(|| self.pool_timeout * POOL_LEFT_OUT);
+            warn!(
+                front = %self.front,
+                %pool,
+                ?listings,
+                ?pause,
+                %error,
+                "leaving out the listings of a pool whose doors were not read, on this poll or for \
+                 the pause"
+            );
+            failing().insert(pool, pause.map(|pause| Instant::now() + pause));
+        }
+        doors.sort_by_key(|door| door.listing);
+        // One reason where every pool has it. Where they differ, some were answered by hash.
+        let same = kept
+            .iter()
+            .all(|other| *other == not_kept);
+        let not_kept = if same && (not_kept.is_some() || !in_part) {
+            not_kept
+        } else {
+            Some(NotKept::AnsweredInPart)
+        };
+        Ok((doors, not_kept))
+    }
+
+    /// The third and fourth requests of a next-block read, and a fifth with a credit listing: the
+    /// doors of `served` opened and sampled at the head under the next block's `clock` and
+    /// `state` (see [`Self::open_doors`], [`Self::sample_next_block`]), and why they are not kept,
+    /// where they are not. The head is named by its hash, or by its number, `by_number`, where
+    /// `by_hash` names why it is not. A read by hash that fails is asked again by number, unless
+    /// its failure is fatal; the node may answer that from another block of the number, so nothing
+    /// of it is kept.
+    async fn ask_doors(
+        &self,
+        served: Vec<(Listing, (U256, U256))>,
+        by_hash: Result<BlockId, NotKept>,
+        by_number: BlockId,
         clock: &FrontClock,
         moments: &NextMoments,
         state: &serde_json::Value,
-    ) -> Result<(Vec<DoorRead>, Answered), FeedError> {
-        let (open, opened) = self
-            .open_doors(served, block, Some((clock, state)))
-            .await?;
-        let (doors, sampled) = self
-            .sample_next_block(&open, clock, moments, block, state)
-            .await?;
-        Ok((doors, opened.and(sampled)))
+    ) -> Result<(Vec<DoorRead>, Option<NotKept>), FeedError> {
+        let served = &served;
+        let ask = |block| async move {
+            let (open, opened) = self
+                .open_doors(served, block, Some((clock, state)))
+                .await?;
+            let (doors, sampled) = self
+                .sample_next_block(&open, clock, moments, block, state)
+                .await?;
+            Ok::<_, FeedError>((doors, opened.and(sampled)))
+        };
+        let not_kept = match by_hash {
+            Err(reason) => reason,
+            Ok(by_hash) => match ask(by_hash).await {
+                Ok((doors, Answered::Whole)) => return Ok((doors, None)),
+                Ok((doors, Answered::InPart)) => return Ok((doors, Some(NotKept::AnsweredInPart))),
+                // No other form of the read passes what ends the feed: a front on an
+                // implementation its deployment does not name.
+                Err(error @ FeedError::Fatal(_)) => return Err(error),
+                Err(error) => {
+                    debug!(
+                        front = %self.front,
+                        %error,
+                        "the doors' read by the head's hash failed: asking by number"
+                    );
+                    NotKept::HashReadFailed
+                }
+            },
+        };
+        let (doors, _) = ask(by_number).await?;
+        Ok((doors, Some(not_kept)))
     }
 
     /// The listings of `listings` the next block's state serves, and the state override their
@@ -2211,11 +2218,6 @@ impl DoorsReader {
                 listing.desk != 0
             })
             .collect();
-        let Some(cell_codehash) = self.cell_codehash else {
-            return Err(FeedError::Fatal(
-                "Efficient PropAMM: no desk contract code hash is configured".into(),
-            ));
-        };
         let calls: Vec<_> = listings
             .iter()
             .map(|(listing, _)| SLOT_RULE.place_call(self.front, listing.desk))
@@ -2231,13 +2233,9 @@ impl DoorsReader {
             })
             .collect();
         let record_words = slots.len();
-        let desks: BTreeSet<u32> = listings
+        let desks: BTreeMap<u32, Address> = listings
             .iter()
-            .map(|(listing, _)| listing.desk)
-            .collect();
-        let desks: BTreeMap<u32, Address> = desks
-            .into_iter()
-            .map(|desk| (desk, SLOT_RULE.account(self.front, cell_codehash, desk)))
+            .map(|(listing, _)| (listing.desk, listing.desk_contract))
             .collect();
         slots.extend(
             desks
@@ -2462,12 +2460,9 @@ impl DoorsReader {
             call(self.factory, FRONTCall {}.abi_encode()),
             call(self.factory, DOOR_CODEHASHCall {}.abi_encode()),
             call(self.front, clockCall {}.abi_encode()),
+            call(self.front, CELL_CODEHASHCall {}.abi_encode()),
+            call(self.front, LANE_KINDCall {}.abi_encode()),
         ];
-        // The front's own desk contract code hash: a configuration that differs from the front's
-        // places no maker's desk contract, so nothing may be listed.
-        if self.cell_codehash.is_some() {
-            calls.push(call(self.front, CELL_CODEHASHCall {}.abi_encode()));
-        }
         // BaseTime is Base's: on Arbitrum and Robinhood (storage chains with clockMode 0) and on
         // builder chains (Ethereum, BNB Chain), the predeploy's address holds no code.
         if self.chain == Chain::Base {
@@ -2522,12 +2517,8 @@ impl DoorsReader {
         else {
             return Err(FeedError::Parsing("multicall answered too few calls".into()));
         };
-        let (front_cell_codehash, rest) = match (self.cell_codehash, rest) {
-            (Some(_), [cell, rest @ ..]) => (Some(cell), rest),
-            (None, rest) => (None, rest),
-            (Some(_), []) => {
-                return Err(FeedError::Parsing("multicall answered too few calls".into()))
-            }
+        let [cell_codehash, lane_kind, rest @ ..] = rest else {
+            return Err(FeedError::Parsing("multicall answered too few calls".into()));
         };
         let (base_time, precompile) = if self.chain == Chain::Bsc {
             let [precompile] = rest else {
@@ -2558,29 +2549,25 @@ impl DoorsReader {
             )));
         }
         // The doors' creation code hash is the factory's own answer: every door's address moves
-        // with its code. Where the caller pinned one, a factory answering another is not the one
-        // the caller checked.
+        // with its code.
         let door_codehash = setting::<DOOR_CODEHASHCall>(door_codehash, "factory's DOOR_CODEHASH")?;
-        if let Some(pinned) = self
-            .door_codehash
-            .filter(|pinned| *pinned != door_codehash)
-        {
+        // The code hash each maker's desk contract is created under, by the front itself from code
+        // no upgrade of it changes: where the contracts stand follows from it.
+        let cell_codehash = setting::<CELL_CODEHASHCall>(cell_codehash, "front's CELL_CODEHASH")?;
+        let lane_kind = setting::<LANE_KINDCall>(lane_kind, "front's LANE_KIND")?;
+        let expected = if self.chain == Chain::Ethereum {
+            0u8
+        } else if self.chain == Chain::Bsc {
+            2
+        } else {
+            1
+        };
+        if lane_kind != U256::from(expected) {
             return Err(FeedError::Fatal(format!(
-                "Efficient PropAMM: the listing-door factory {} creates doors of code hash \
-                 {door_codehash}, not the pinned {pinned}",
-                self.factory
+                "Efficient PropAMM: the front {} keeps its makers' updates in lane kind \
+                 {lane_kind}, not {expected}, the kind of a front on {}",
+                self.front, self.chain
             )));
-        }
-        if let (Some(configured), Some(answer)) = (self.cell_codehash, front_cell_codehash) {
-            let found = setting::<CELL_CODEHASHCall>(answer, "front's CELL_CODEHASH")?;
-            if found != configured {
-                return Err(FeedError::Fatal(format!(
-                    "Efficient PropAMM: the front {} creates desk contracts of code hash {found}, \
-                     not the configured {configured}; nothing is listed, since no desk contract \
-                     could be placed",
-                    self.front
-                )));
-            }
         }
         let timing = setting::<clockCall>(clock, "front's clock")?;
         // A front on Ethereum reads the block's second (mode 0); one on BNB Chain that or the
@@ -2647,69 +2634,37 @@ impl DoorsReader {
                 continue;
             }
             // Anyone can reserve a listing and post quotes to it, so a listing is served only
-            // where its maker's desk contract is approved, on every chain: the builder takes no
-            // feed without the desk contracts' code hash.
-            if let Some(cell_codehash) = self.cell_codehash {
-                let desk = SLOT_RULE.account(self.front, cell_codehash, view.desk);
-                if view.desk == 0 || !approved_desks.contains(&desk) {
-                    debug!(listing = id, %desk, "skipping listing of a desk that is not approved");
-                    left_out(NotCovered::DeskNotApproved);
-                    continue;
-                }
+            // where its maker's desk contract is approved, on every chain.
+            let desk_contract = SLOT_RULE.account(self.front, cell_codehash, view.desk);
+            if view.desk == 0 || !approved_desks.contains(&desk_contract) {
+                debug!(
+                    listing = id,
+                    desk = %desk_contract,
+                    "skipping listing of a desk that is not approved"
+                );
+                left_out(NotCovered::DeskNotApproved);
+                continue;
             }
-            let asset_module = view.pairWord.bit(PAIR_ASSET_BIT);
-            let pair = PairPlace::of(view.baseIndex, view.quoteIndex);
+            // A stock token's fill runs its asset module's rules, which read the token itself: no
+            // figure measured holds one.
+            if view.pairWord.bit(PAIR_ASSET_BIT) {
+                debug!(listing = id, "skipping listing of a stock token");
+                left_out(NotCovered::AssetModule);
+                continue;
+            }
             // A credit listing fills an input past its pool's custody whole through the pool's own
-            // preview, which may pay less than a smaller input and costs other gas: its output may
-            // step where the route takes over. It is served in a credit mode the front knows, each
-            // size tagged by the path the front's own plan gives it at every moment sampled, at
-            // the gas the caller configured for it. With none, it is charged by its pool's lenders
-            // where their figures hold: on a pool's hook pair, which they were measured on, with
-            // no asset module, and not in mode 3, whose routed fills may touch no lender and then
-            // cost a fraction of theirs.
-            let by_lender =
-                !self.credit_by_lender.is_empty() && pair == PairPlace::HookPair && !asset_module;
-            let credit = match (view.creditMode, self.credit.get(&id)) {
-                (0, _) => None,
-                (1..=MAX_CREDIT_MODE, Some(gas)) => Some(CreditCharge::Named(*gas)),
-                (1 | 2, None) if by_lender => Some(CreditCharge::ByLender),
-                (mode @ 1..=MAX_CREDIT_MODE, None) => {
-                    debug!(
-                        listing = id,
-                        credit_mode = mode,
-                        "skipping credit listing with no gas configured"
-                    );
-                    left_out(NotCovered::NoGas);
-                    continue;
-                }
-                // A mode above the front's three, which the deployed front's two bits cannot
-                // hold and `doorView`'s byte can: left out and counted, so a front naming one
-                // shows in the count.
-                (mode, _) => {
+            // preview, which may pay less than a smaller input and costs other gas: each of its
+            // sizes is tagged by the path the front's own plan gives it at every moment sampled.
+            // Mode 3 routes what the custody holds too, at a fraction of a route's gas, and is not
+            // served, nor is a mode the front does not know today.
+            let credit = match view.creditMode {
+                0 => false,
+                1 | 2 => true,
+                mode => {
                     debug!(listing = id, credit_mode = mode, "skipping credit listing");
                     left_out(NotCovered::CreditMode);
                     continue;
                 }
-            };
-            // A listing in no credit mode the caller configured gas for is charged it. A listing
-            // of an asset-module pair (a stock token) runs its module's rules inside every fill:
-            // the token's own reads, each given up to 28,000 gas (`PropAMMStockRules.READ_GAS`),
-            // which differ by token and which no measured figure holds. It is served only with
-            // such a figure, and left out otherwise rather than charged less than it spends. So is
-            // any listing where no other figure could charge it: it would be no book.
-            let no_figure = self
-                .unnamed_places
-                .as_ref()
-                .is_some_and(|places| !places.contains(&pair));
-            let named_gas = match (credit, self.credit.get(&id)) {
-                (Some(_), _) => None,
-                (None, Some(gas)) => Some(*gas),
-                (None, None) if asset_module || no_figure => {
-                    debug!(listing = id, "skipping listing with no gas configured");
-                    left_out(NotCovered::NoGas);
-                    continue;
-                }
-                (None, None) => None,
             };
             let tip_cap_wei = tip_cap_wei(view.tipCap);
             if tip_cap_wei.is_some_and(|cap| cap < tip_floor) {
@@ -2733,11 +2688,10 @@ impl DoorsReader {
                 runs_out_ms: runs_out_ms(view.word, &timing),
                 tip_cap_wei,
                 desk: view.desk,
+                desk_contract,
                 word_index: view.wordIndex,
-                asset_module,
-                pair,
+                indices: (view.baseIndex, view.quoteIndex),
                 credit,
-                named_gas,
                 pool: view.pool,
                 quote: Quote::of_view(view.word, view.depth[0]),
                 pair_word: view.pairWord,
@@ -2745,7 +2699,7 @@ impl DoorsReader {
             });
         }
         self.finder
-            .take(&asks, words, block_number, approved_desks);
+            .take(&asks, words, block_number, approved_desks, cell_codehash);
         let clock = FrontClock::new(&timing, block_number, timestamp, None);
         let source_ms = match clock.source() {
             None => None,
@@ -2755,8 +2709,8 @@ impl DoorsReader {
         Ok((FrontClock::new(&timing, block_number, timestamp, source_ms), found))
     }
 
-    /// The second request: the front's implementation and each listing's settings, controls,
-    /// session, source and live-source words at the block, which of `listings` have a door of this
+    /// The second request: the front's implementation and each listing's settings, session, source
+    /// and live-source words at the block, which of `listings` have a door of this
     /// front's, its base, and the most each side fills. A SESSION listing with a closed phase, or
     /// whose session word the node did not answer, is left out (see the module doc of
     /// `efficient_prop`); so is a listing reading a print bound to a source not approved, or whose
@@ -2796,7 +2750,6 @@ impl DoorsReader {
             ]);
             slots.extend([
                 record_word_slot(*id, SETTINGS_WORD),
-                record_word_slot(*id, CONTROLS_WORD),
                 record_word_slot(*id, SESSION_WORD),
                 record_word_slot(*id, SOURCES_WORD),
                 record_word_slot(*id, PRICE_WORD),
@@ -2835,7 +2788,6 @@ impl DoorsReader {
             let (
                 [front, id, base, fill0, fill1],
                 Some(settings),
-                Some(controls),
                 Some(session),
                 Some(sources),
                 Some(price),
@@ -2849,7 +2801,6 @@ impl DoorsReader {
                 words.next(),
                 words.next(),
                 words.next(),
-                words.next(),
             )
             else {
                 return Err(FeedError::Parsing("multicall answered too few calls".into()));
@@ -2857,7 +2808,7 @@ impl DoorsReader {
             // An unread board word leaves its side sampled as it would be with no post: its
             // boundaries move sizes only, so the read is whole without them.
             let (bid_board, ask_board) = (bid_board.ok(), ask_board.ok());
-            let (settings, controls) = (settings?, controls?);
+            let settings = settings?;
             if session.is_err() || sources.is_err() || price.is_err() {
                 answered = Answered::InPart;
             }
@@ -2952,8 +2903,9 @@ impl DoorsReader {
             }
             // The quote the fill reads: the one the next block's state map writes to the listing's
             // pair slot, where the read is of a next block, else the head's.
+            let (slot, _) = SLOT_RULE.pair_slots(listing.word_index);
             let signed = next
-                .and_then(|(_, state)| self.next_quote(state, listing))
+                .and_then(|(_, state)| written_quote(state, listing.desk_contract, slot))
                 .unwrap_or(listing.quote);
             let side = |answer: &Call3Result, probe: U256, board: Option<U256>, bid: bool| {
                 let (fillable, fillable_out) =
@@ -2993,21 +2945,16 @@ impl DoorsReader {
                 door: listing.door,
                 base,
                 quote,
-                // the maker's consent ends 14 days after the controls' nonce
-                runs_out_ms: listing
-                    .runs_out_ms
-                    .min(consent_ends_ms(controls)),
+                runs_out_ms: listing.runs_out_ms,
                 bid,
                 ask,
                 prints,
                 guarded_lane,
-                asset_module: listing.asset_module,
-                pair: listing.pair,
+                indices: listing.indices,
                 min_fill: amount24(field(settings, 160, 24)),
                 tip_cap_wei: listing.tip_cap_wei,
                 carries: listing_carries(settings),
                 credit: listing.credit,
-                named_gas: listing.named_gas,
                 pool: listing.pool,
             });
         }
@@ -3064,11 +3011,10 @@ impl DoorsReader {
     /// a size whose path differs between two moments, or whose plan disagrees with the door at
     /// any, is no sample. Its sides that may route are first asked how far they reach at the
     /// read's block ([`Self::reaches`]), and are run custody sizes then routed sizes
-    /// ([`stepped`]), its custody sizes alone where another door here shares what its route
-    /// owes or its gas names no route figures ([`custody_alone`], [`custody_run`]). Every
-    /// door's pool is asked its two balances at the block, and its views ([`pool_views`]): a door
-    /// they do not let be quoted ([`Self::pool_to_quote`]) is left out of the read, and no other
-    /// door is.
+    /// ([`stepped`]), its custody sizes alone where its route is not quoted
+    /// ([`Self::pool_to_quote`], [`custody_run`]). Every door's pool is asked its views at the
+    /// block ([`pool_views`]): a door they do not let be quoted is left out of the read, and no
+    /// other door is.
     ///
     /// A node that refuses the override or runs it at another moment on the front's clock (caught
     /// by the reads of the clock under it, see [`DoorsReader::batch`]) leaves a side its samples
@@ -3140,7 +3086,7 @@ impl DoorsReader {
             .flat_map(|(_, calls, _)| calls.iter().cloned())
             .collect();
         // The lanes not yet answered are asked their hold at the block, after every quote, and
-        // after them what each door's pool holds of its two tokens, then each pool's views.
+        // after them each door's pool its views.
         let quotes = all.len();
         let at_block_calls = all
             .iter()
@@ -3150,10 +3096,6 @@ impl DoorsReader {
                     .iter()
                     .map(|&lane| call(lane, HOLD_MSCall {}.abi_encode())),
             )
-            .chain(doors.iter().flat_map(|door| {
-                [door.base, door.quote]
-                    .map(|token| call(token, balanceOfCall { account: door.pool }.abi_encode()))
-            }))
             .chain(doors.iter().flat_map(pool_views))
             .collect();
         let mut groups = vec![
@@ -3244,22 +3186,11 @@ impl DoorsReader {
                  clock; samples hold only on listings that cannot age"
             );
         }
-        // Whether each door's pool holds none of its base and none of its quote, at the block,
-        // followed by each pool's views there ([`pool_views`]).
-        let held_start = quotes + lanes.len();
-        let held_end = held_start + 2 * doors.len();
-        let mut held = at_block
-            .get(held_start..held_end)
-            .unwrap_or_default()
-            .iter()
-            .map(|answer| {
-                decode::<balanceOfCall>(answer, "token's balanceOf")
-                    .is_ok_and(|held| held.is_zero())
-            });
+        // Each door's pool's views at the block ([`pool_views`]).
         let mut pools = views_of(
             doors,
             at_block
-                .get(held_end..)
+                .get(quotes + lanes.len()..)
                 .unwrap_or_default(),
         );
         // Each side's answers in each group, by position: its quotes, then on a credit listing
@@ -3389,7 +3320,7 @@ impl DoorsReader {
                 // One group's answers for the side, each size with the path its fill takes.
                 let classified = |answers: &[Call3Result]| {
                     let (quotes, plans) = answers.split_at(size_count.min(answers.len()));
-                    classify(sizes, quotes, door.credit.map(|_| plans))
+                    classify(sizes, quotes, door.credit.then_some(plans))
                 };
                 // Where its print lapses within the book's life, the side's own life ends at the
                 // last block the fourth request found its print living, run without a gap from
@@ -3504,18 +3435,12 @@ impl DoorsReader {
                 let side_until_ms = lives_to.map_or(until_ms, |at| at.ms.saturating_add(1));
                 (samples, route_from, holds, side_until_ms)
             };
-            let pool_lacks = (held.next().unwrap_or(false), held.next().unwrap_or(false));
-            let Some((pool_code_version, hooks_gas, gas)) =
-                self.pool_to_quote(door, pools.next().unwrap_or_default())
-            else {
+            let views = pools.next().unwrap_or_default();
+            let Some(custody_only) = self.pool_to_quote(door, views, doors) else {
                 continue;
             };
             let (bid, bid_route_from, bid_holds, bid_until_ms) = take(2 * d);
             let (ask, ask_route_from, ask_holds, ask_until_ms) = take(2 * d + 1);
-            // A credit listing sharing its pool with a door its route could move, or whose gas
-            // names no route figures, is served its custody sizes alone, as on a chain whose
-            // builders land makers' updates.
-            let custody_only = custody_alone(door, gas, doors);
             let (bid, bid_route_from) = custody_run(bid, bid_route_from, custody_only);
             let (ask, ask_route_from) = custody_run(ask, ask_route_from, custody_only);
             reads.push(DoorRead {
@@ -3531,13 +3456,9 @@ impl DoorsReader {
                 ask_until_ms,
                 runs_out_ms: door.runs_out_ms,
                 tip_cap_wei: door.tip_cap_wei,
-                reads: door.fill_reads(),
-                pair: door.pair,
-                credit: gas.map(|gas| CreditRead { gas, bid_route_from, ask_route_from }),
-                named_gas: door.named_gas,
-                pool_lacks,
-                pool_code_version: Some(pool_code_version),
-                hooks_gas,
+                credit: door
+                    .credit
+                    .then_some(CreditRead { bid_route_from, ask_route_from }),
                 bid_walk: door.exact_walk(true),
                 ask_walk: door.exact_walk(false),
             });
@@ -3552,7 +3473,7 @@ impl DoorsReader {
     /// through the one after where the door fills every size there that it fills in the next block;
     /// its samples are then the least of the two. Elsewhere it lives through the next block alone,
     /// with its samples there. The samples are the door's own answers at every block of the side's
-    /// life, so they hold through it, whatever its word, consent, print or source. Beside
+    /// life, so they hold through it, whatever its word, print or source. Beside
     /// the reads, whether the node answered every block asked: one refusing the block after
     /// leaves the sides that carry their next block's life alone, in this read ([`Answered`]).
     ///
@@ -3562,15 +3483,13 @@ impl DoorsReader {
     /// the pool's custody, and any other answer leaves the size unsampled (see [`classify`]). In
     /// the block after, a size whose path differs from the next block's is no sample. The run is
     /// custody sizes, then routed sizes: a custody size above a routed one ends it, as a refusal
-    /// does (see [`stepped`]). A credit listing sharing its pool with another door here that its
-    /// route could move, one with a credit mode or one trading a token the route may leave owed,
-    /// is served its custody sizes alone (see [`shares_what_its_route_owes`], [`custody_run`]),
-    /// and so is one whose gas names no route figures ([`custody_alone`]).
+    /// does (see [`stepped`]). One whose route is not quoted is served its custody sizes alone
+    /// (see [`Self::pool_to_quote`], [`custody_run`]).
     ///
     /// Each door's pool is asked its views ([`pool_views`]) with the quotes in the next block. A
     /// door they do not let be quoted ([`Self::pool_to_quote`]) is left out of the read, which is
     /// whole without it: at one head a pool answers the same again, so a read kept leaves the door
-    /// out, or charges it the same, until another head is read.
+    /// out until another head is read.
     async fn sample_next_block(
         &self,
         doors: &[OpenDoor],
@@ -3601,18 +3520,11 @@ impl DoorsReader {
                 [true, false].map(|bid| self.side_quotes(door, bid, reach[usize::from(!bid)]))
             })
             .collect();
-        // After every side's calls, what each door's pool holds of its two tokens, followed by
-        // each pool's views ([`pool_views`]).
-        let held = doors.iter().flat_map(|door| {
-            [door.base, door.quote]
-                .map(|token| call(token, balanceOfCall { account: door.pool }.abi_encode()))
-        });
-        let views = doors.iter().flat_map(pool_views);
+        // After every side's calls, each door's pool's views ([`pool_views`]).
         let all: Vec<_> = sides
             .iter()
             .flat_map(|(_, calls)| calls.iter().cloned())
-            .chain(held)
-            .chain(views)
+            .chain(doors.iter().flat_map(pool_views))
             .collect();
         let carried: Vec<_> = sides
             .iter()
@@ -3662,7 +3574,7 @@ impl DoorsReader {
             // The door's quotes, then on a credit listing the front's plans, at one block.
             let classified = |answers: &[Call3Result]| {
                 let (quotes, plans) = answers.split_at(sizes.len().min(answers.len()));
-                classify(sizes, quotes, door.credit.map(|_| plans))
+                classify(sizes, quotes, door.credit.then_some(plans))
             };
             // The next block at each of its times: a size every one fills by the same path, at
             // the least of their outputs, since the block lands at one of them.
@@ -3724,34 +3636,15 @@ impl DoorsReader {
             let (samples, route_from) = stepped(samples);
             taken.push((samples, route_from, until_ms));
         }
-        // A credit route borrows inside the swap, and the pool's cheap lane refuses to pay a token
-        // it now owes: a mode-0 listing's fill paying that token reverts in the same transaction,
-        // and a second credit listing's bid routes until a flush, at the route's gas and price.
-        // Each listing is served as a book of its own, so a credit listing is served its routed
-        // sizes only where no other door sampled here on its pool could be so moved: none of them
-        // has a credit mode, and none trades a token the route may leave owed, either of the
-        // credit listing's tokens but the pool's asset (its token 0, the collateral, which a
-        // route supplies and withdraws and never borrows). Otherwise it is served the sizes its
-        // pool's custody fills, which move no debt.
         let mut taken = taken.into_iter();
-        let held_end = offset + 2 * doors.len();
-        let mut held = at_target
-            .get(offset..held_end)
-            .unwrap_or_default()
-            .iter()
-            .map(|answer| {
-                decode::<balanceOfCall>(answer, "token's balanceOf")
-                    .is_ok_and(|held| held.is_zero())
-            });
         let mut pools = views_of(
             doors,
             at_target
-                .get(held_end..)
+                .get(offset..)
                 .unwrap_or_default(),
         );
         let mut reads = Vec::with_capacity(doors.len());
         for door in doors {
-            let pool_lacks = (held.next().unwrap_or(false), held.next().unwrap_or(false));
             let views = pools.next().unwrap_or_default();
             let (
                 Some((bid, bid_route_from, bid_until_ms)),
@@ -3760,10 +3653,9 @@ impl DoorsReader {
             else {
                 break;
             };
-            let Some((pool_code_version, hooks_gas, gas)) = self.pool_to_quote(door, views) else {
+            let Some(custody_only) = self.pool_to_quote(door, views, doors) else {
                 continue;
             };
-            let custody_only = custody_alone(door, gas, doors);
             let (bid, bid_route_from) = custody_run(bid, bid_route_from, custody_only);
             let (ask, ask_route_from) = custody_run(ask, ask_route_from, custody_only);
             reads.push(DoorRead {
@@ -3778,16 +3670,12 @@ impl DoorsReader {
                 bid_until_ms,
                 ask_until_ms,
                 // The samples are the door's answers at each block of the side's life, so a word
-                // or a consent that runs out within it shows there as a refusal.
+                // that runs out within it shows there as a refusal.
                 runs_out_ms: u64::MAX,
                 tip_cap_wei: door.tip_cap_wei,
-                reads: door.fill_reads(),
-                pair: door.pair,
-                credit: gas.map(|gas| CreditRead { gas, bid_route_from, ask_route_from }),
-                named_gas: door.named_gas,
-                pool_lacks,
-                pool_code_version: Some(pool_code_version),
-                hooks_gas,
+                credit: door
+                    .credit
+                    .then_some(CreditRead { bid_route_from, ask_route_from }),
                 bid_walk: door.exact_walk(true),
                 ask_walk: door.exact_walk(false),
             });
@@ -3795,36 +3683,23 @@ impl DoorsReader {
         Ok((reads, answered))
     }
 
-    /// What `door`'s pool says of it where its listing is quoted, from `views`, the pool's answers
-    /// beside the door's samples ([`pool_views`]): the pool's code version and the most gas its
-    /// safety hooks add ([`quotable_pool`]), and on a credit listing the gas its fills are charged,
-    /// named by the caller or its pool's lenders'. `None`, with the reason logged, where the
-    /// listing is not quoted, on that pool or at any figure: it is left out of this read, and no
-    /// other is.
+    /// Whether `door`, whose listing is quoted, is served the sizes its pool's custody fills and no
+    /// other, from `views`, the pool's answers beside the door's samples ([`pool_views`]): on a
+    /// credit listing whose route the pool's lenders do not let be quoted ([`routable`]), or could
+    /// move another of `doors` ([`shares_what_its_route_owes`]). `None`, with the reason logged,
+    /// where the listing is not quoted on that pool ([`quotable_pool`]): it is left out of this
+    /// read, and no other is.
     fn pool_to_quote(
         &self,
         door: &OpenDoor,
         views: &[Call3Result],
-    ) -> Option<(u32, u64, Option<CreditGas>)> {
-        let skipped = |reason: &&str| {
+        doors: &[OpenDoor],
+    ) -> Option<bool> {
+        if let Err(reason) = quotable_pool(views, &self.pool_versions) {
             debug!(listing = door.listing, pool = %door.pool, reason, "skipping listing");
-        };
-        let (version, hooks_gas) = quotable_pool(views, &self.safety_hooks, &self.pool_versions)
-            .inspect_err(skipped)
-            .ok()?;
-        let gas = match door.credit {
-            None => None,
-            Some(CreditCharge::Named(gas)) => Some(gas),
-            Some(CreditCharge::ByLender) => {
-                let (rows, lenders) = (&self.credit_by_lender, hook_pair_lenders(views));
-                let gas = credit_gas_by_lender(rows, version, &lenders, hooks_gas)
-                    .ok_or("no figure charges credit on its pool's code version")
-                    .inspect_err(skipped)
-                    .ok()?;
-                Some(gas)
-            }
-        };
-        Some((version, hooks_gas, gas))
+            return None;
+        }
+        Some(!routable(views, door.indices) || shares_what_its_route_owes(door, doors))
     }
 
     /// The front's plan for each of `sizes` on one side of a credit listing's `door`, the bid
@@ -3855,7 +3730,7 @@ impl DoorsReader {
     fn side_quotes(&self, door: &OpenDoor, bid: bool, reach: Reach) -> (Vec<U256>, Vec<Call3>) {
         let sizes = self.side_sizes(door, bid, reach);
         let mut calls = quote_calls(door, bid, &sizes);
-        if door.credit.is_some() {
+        if door.credit {
             calls.extend(self.plan_quotes(door, bid, &sizes));
         }
         (sizes, calls)
@@ -3899,7 +3774,7 @@ impl DoorsReader {
         // there, every size below kept. A print listing's largest size is the one its print's life
         // is asked by (see [`Self::sample`]), so it stays one the door reports filling. Not on a
         // credit listing, whose route may take over past its pool's custody at any size.
-        if door.credit.is_none() && !side.fillable.is_zero() {
+        if !door.credit && !side.fillable.is_zero() {
             if let Some(walk) = side.walk {
                 all.extend(
                     walk.level_ends()
@@ -3935,9 +3810,8 @@ impl DoorsReader {
 
     /// How far each side of each of `doors` reaches, the bid then the ask, at the next block
     /// `target` under `state`, or at `block` itself where neither is given (a chain whose words
-    /// stand in storage): zero for every side but a credit listing's that may route (one named
-    /// with its route's gas or charged by its pool's lenders, on a pool none of whose other doors
-    /// here its route could move, see [`custody_alone`]).
+    /// stand in storage): zero for every side but a credit listing's that may route (on a pool none
+    /// of whose other doors here its route could move, see [`shares_what_its_route_owes`]).
     ///
     /// The door's most-fillable read answers a credit listing with what its pool's custody fills
     /// unless the pool's own preview fills the whole of the maker's depth (`quoteFillable` in
@@ -3957,10 +3831,7 @@ impl DoorsReader {
         let asked: Vec<_> = doors
             .iter()
             .enumerate()
-            .filter(|(_, door)| {
-                door.credit
-                    .is_some_and(|charge| !custody_alone(door, charge.named(), doors))
-            })
+            .filter(|(_, door)| door.credit && !shares_what_its_route_owes(door, doors))
             .flat_map(|(d, door)| {
                 [true, false].map(|bid| {
                     let probes = reach_probes(if bid { &door.bid } else { &door.ask });
@@ -4017,9 +3888,7 @@ impl DoorsReader {
     /// Sends `groups` at `block` as `aggregate3` calls, every call allowed to fail, in one JSON-RPC
     /// batch or, past [`REQUESTS_PER_BATCH`], several at once, with reads of the storage `slots`
     /// (account and slot) at the block and, when `also` asks it, of the front's implementation
-    /// slot, checked before any answer is looked at: against the allow-list, and where code hashes
-    /// are pinned, against them by a read of
-    /// the implementation's code after the batch, the first time the implementation is found.
+    /// slot, checked against the caller's list before any answer is looked at.
     ///
     /// Each `aggregate3` of a group under a block override starts with Multicall3's block number
     /// and timestamp and the front's millisecond source, read under it, from which `clock` computes
@@ -4236,16 +4105,6 @@ impl DoorsReader {
                     .map_err(|e| self.connection_error("implementation slot", e))?;
                 let found = Address::from_word(B256::from(word));
                 self.check_implementation(found)?;
-                if self.code_unchecked(found) {
-                    let code = self
-                        .provider
-                        .get_code_at(found)
-                        .block_id(block)
-                        .await
-                        .inspect_err(note)
-                        .map_err(|e| self.connection_error("implementation code", e))?;
-                    self.check_implementation_code(found, &code)?;
-                }
                 keep(&|kept| {
                     kept.words
                         .insert((self.front, implementation_slot), word);
@@ -4563,38 +4422,33 @@ impl DoorsReader {
         checks
     }
 
-    /// Whether the sources of a listing's record word 10, `w10`, are all approved: its primary, and
-    /// its backup where it has one. A listing with no primary has no source to read.
+    /// Whether a listing may be served on the sources of its record word 10, `w10`: its primary,
+    /// and its backup where it has one, each approved where the caller names any. A listing with no
+    /// primary has no source to read.
     fn approves(&self, w10: U256) -> bool {
         let (primary, backup) = (field(w10, 0, 32), field(w10, 32, 32));
-        let approved = |id: u64| u32::try_from(id).is_ok_and(|id| self.price_sources.contains(&id));
+        let approved = |id: u64| {
+            self.price_sources.is_empty() ||
+                u32::try_from(id).is_ok_and(|id| self.price_sources.contains(&id))
+        };
         primary != 0 && approved(primary) && (backup == 0 || approved(backup))
     }
 
-    /// The quote the next block's state map `state` writes to `listing`'s pair slot of its desk
-    /// contract ([`written_quote`]): `None` where it writes none there.
-    fn next_quote(&self, state: &serde_json::Value, listing: &Listing) -> Option<Quote> {
-        let account = SLOT_RULE.account(self.front, self.cell_codehash?, listing.desk);
-        let (slot, _) = SLOT_RULE.pair_slots(listing.word_index);
-        written_quote(state, account, slot)
-    }
-
-    /// Fails fatally when the front runs an implementation outside the allow-list. A slot of zero
-    /// is no upgrade: the node holds no state of the front at the block it answers from, as one
-    /// still syncing does, and only the read fails.
+    /// Fails fatally when the front runs an implementation the caller's list leaves out; an empty
+    /// list leaves out none. A slot of zero is no upgrade: no front stands there at the block the
+    /// node answers from, not deployed yet or the node still syncing, and only the read fails.
     pub(super) fn check_implementation(&self, found: Address) -> Result<(), FeedError> {
         if found == Address::ZERO {
             return Err(FeedError::Connection(format!(
-                "Efficient PropAMM: the front proxy {} names no implementation at the block the \
-                 node answers from",
-                self.front
+                "Efficient PropAMM: no front at {} on {}: its proxy names no implementation at the \
+                 block the node answers from",
+                self.front, self.chain
             )));
         }
-        if !self.implementations.contains(&found) {
+        if !self.implementations.is_empty() && !self.implementations.contains(&found) {
             return Err(FeedError::Fatal(format!(
                 "Efficient PropAMM: the front proxy {} runs implementation {found}, which is not \
-                 on the allow-list; the front was upgraded and the integration needs checking \
-                 against the new implementation",
+                 one its deployment names",
                 self.front
             )));
         }
@@ -4649,47 +4503,6 @@ impl DoorsReader {
             ),
         }
         on
-    }
-
-    /// Whether the implementation `found` is to have its code read: the caller pinned code hashes,
-    /// and no read has found its code among them yet.
-    fn code_unchecked(&self, found: Address) -> bool {
-        !self
-            .implementation_codehashes
-            .is_empty() &&
-            !self
-                .code_checked
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .contains(&found)
-    }
-
-    /// Fails fatally where `code`, the implementation `found`'s, hashes to none of the pinned
-    /// hashes: the proxy runs code this feed was not built for, as where a preset of one chain
-    /// was given a node of another, at whose same address another code runs. Code that matches
-    /// is not read again.
-    pub(super) fn check_implementation_code(
-        &self,
-        found: Address,
-        code: &[u8],
-    ) -> Result<(), FeedError> {
-        let hash = keccak256(code);
-        if !self
-            .implementation_codehashes
-            .contains(&hash)
-        {
-            return Err(FeedError::Fatal(format!(
-                "Efficient PropAMM: the front proxy {} runs implementation {found}, whose code \
-                 hashes to {hash}, none of the hashes pinned; the same address holds other code \
-                 on another chain, so the feed may be configured for another chain than its node's",
-                self.front
-            )));
-        }
-        self.code_checked
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(found);
-        Ok(())
     }
 
     /// A transport failure, with the RPC URL removed: it commonly carries a key, and the HTTP
@@ -4806,15 +4619,14 @@ fn quoted(answer: &Call3Result) -> Option<U256> {
 }
 
 /// How many views every listing's pool is asked beside its door's samples: see [`pool_views`].
-const POOL_VIEWS: usize = 3;
+const POOL_VIEWS: usize = 2;
 
-/// The most lenders a pool is read with, its ids 0 to 7. A pool may have more: a credit listing
-/// charged by them is then quoted what the pool's custody pays alone.
+/// The most lenders a pool is read with, its ids 0 to 7. A pool may have more: which its route may
+/// draw on is then not known, and a credit listing is quoted what the pool's custody pays alone.
 const MAX_LENDERS: u8 = 8;
 
-/// The pool code versions read with none named: 1 to 3, which have no hooks, and 5, whose hooks
-/// are read (`complianceConfig()`, `safetyHooks()`), as those of a version named to be read as 5.
-pub(super) const POOL_VERSIONS: [u32; 4] = [1, 2, 3, 5];
+/// The pool code version read with none named (`poolCodeVersion()`).
+pub(super) const POOL_VERSION: u32 = 5;
 
 /// How many actions a pool's compliance mask may name, a bit each: a word with a higher bit set
 /// is no mask.
@@ -4830,17 +4642,12 @@ const SWAP_RECIPIENT_BIT: usize = 2;
 const COMPLIANCE_HOOK_FULL: u8 = 1;
 
 /// The views `door`'s pool is asked beside its samples: the [`POOL_VIEWS`] that [`quotable_pool`]
-/// reads, its code version, its compliance hook and its safety hooks, then where its lenders charge
-/// a credit listing, those [`hook_pair_lenders`] reads, how many it has and each by its id. One
-/// contract's calls, side by side: a read that splits its calls by contract (see
-/// [`DoorsReader::chunk_answers`]) asks a pool's together.
+/// reads, its code version and its compliance hook, then on a credit listing those [`routable`]
+/// reads, how many lenders it has and each by its id. One contract's calls, side by side: a read
+/// that splits its calls by contract (see [`DoorsReader::chunk_answers`]) asks a pool's together.
 fn pool_views(door: &OpenDoor) -> Vec<Call3> {
-    let mut views = vec![
-        poolCodeVersionCall {}.abi_encode(),
-        complianceConfigCall {}.abi_encode(),
-        safetyHooksCall {}.abi_encode(),
-    ];
-    if door.credit == Some(CreditCharge::ByLender) {
+    let mut views = vec![poolCodeVersionCall {}.abi_encode(), complianceConfigCall {}.abi_encode()];
+    if door.credit {
         views.push(venueCountCall {}.abi_encode());
         views.extend((0..MAX_LENDERS).map(|id| venueInfoCall { id }.abi_encode()));
     }
@@ -4883,61 +4690,64 @@ fn whole<C: SolCall>(answer: &Call3Result) -> Option<C::Return> {
     whole.then_some(returned)
 }
 
-/// The kinds of the lenders to a pool's hook pair, either of its tokens lent on the other, from the
-/// pool's answers to its views ([`pool_views`]). None where it has more than [`MAX_LENDERS`], or
-/// its count or a lender it counts did not answer whole: which they are is then not known. An id
-/// past the count reverts, so its answer is not read.
-fn hook_pair_lenders(views: &[Call3Result]) -> Vec<u8> {
+/// The bits of a lender's flags (`venueInfo(uint8)`) that say whether a route may draw on it: live,
+/// fenced off, in bad debt. It may where the first alone of the three is set.
+const LENDER_LIVE: u8 = 1 << 0;
+const LENDER_FENCED: u8 = 1 << 1;
+const LENDER_IN_BAD_DEBT: u8 = 1 << 6;
+
+/// The kind of a Moolah lender (Lista), which gives no loan under a least size: a route that would
+/// borrow less reverts after a good quote.
+const LENDER_MOOLAH: u8 = 3;
+
+/// Whether a credit listing's routed sizes are quoted, from its pool's answers to its views
+/// ([`pool_views`]): the pool has a lender a route of the listing's pair may draw on, one that
+/// takes either of the tokens at `indices` and lends the other, and none of those is Moolah's. Not
+/// where which they are is not known: the pool has more than [`MAX_LENDERS`], or its count or a
+/// lender it counts did not answer whole. An id past the count reverts, so its answer is not read.
+fn routable(views: &[Call3Result], (base, quote): (u8, u8)) -> bool {
     let Some([count, lenders @ ..]) = views.get(POOL_VIEWS..) else {
-        return Vec::new();
+        return false;
     };
-    let lenders = whole::<venueCountCall>(count)
+    let lenders: Option<Vec<_>> = whole::<venueCountCall>(count)
         .and_then(|count| lenders.get(..count.saturating_to::<usize>()))
         .and_then(|lenders| {
             lenders
                 .iter()
                 .map(whole::<venueInfoCall>)
-                .collect::<Option<Vec<_>>>()
+                .collect()
         });
-    lenders
+    let open: Vec<u8> = lenders
         .unwrap_or_default()
         .iter()
-        .filter(|lender| matches!((lender.collIdx, lender.debtIdx), (0, 1) | (1, 0)))
+        .filter(|lender| {
+            let pair = (lender.collIdx, lender.debtIdx);
+            (pair == (base, quote) || pair == (quote, base)) &&
+                lender.flags & (LENDER_LIVE | LENDER_FENCED | LENDER_IN_BAD_DEBT) == LENDER_LIVE
+        })
         .map(|lender| lender.kind)
-        .collect()
+        .collect();
+    !open.is_empty() && !open.contains(&LENDER_MOOLAH)
 }
 
-/// The code version of a pool a listing is quoted on and the most gas its safety hooks add to a
-/// fill, from the answers to the pool's views ([`pool_views`]) at the block the listing's door is
-/// sampled at; else why it is not quoted. `safety_hooks` are the approved ones, each with its gas,
-/// and `versions` the code versions read, all but 1, 2 and 3 as 5 is.
+/// Why a listing on a pool is not quoted, from the pool's answers to its views ([`pool_views`]) at
+/// the block the listing's door is sampled at, `versions` the pool code versions read.
 ///
-/// A fill asks its pool's hooks what the door's quote does not: a safety hook may refuse or cap
-/// a fill the quote priced, and a compliance hook of the full type refuses a swap by its caller
-/// or its recipient where its mask says. The pool's owner may set either at any time, so they
-/// are read with every sample of the door, at its block. A listing is quoted:
-/// - on a pool of code version 1, 2 or 3, whatever it answers to the two hook views;
-/// - on a pool of any other of `versions` whose `complianceConfig()` and `safetyHooks()` both
-///   answered whole and clean, naming no safety hook that is not approved and no compliance hook
-///   that screens a swap.
-///
-/// Anything else is no pool to quote on, for this read: any other version, a call that failed,
-/// an answer shorter or longer than the view's own, a hook that is no address, a mask or a hook
-/// type out of range, a safety hooks' array placed or counted otherwise.
-fn quotable_pool(
-    views: &[Call3Result],
-    safety_hooks: &BTreeMap<Address, u64>,
-    versions: &BTreeSet<u32>,
-) -> Result<(u32, u64), &'static str> {
-    let [version, compliance, safety, ..] = views else {
+/// A fill asks its pool's compliance hook what the door's quote does not: one of the full type
+/// refuses a swap by its caller or its recipient where its mask says. The hook can change between
+/// two reads (on an open pool its operator's change waits the pool's delay, and only the pool's
+/// guardian may tighten the same hook at once), so it is read with every sample of the door, at
+/// its block. A listing is quoted on a pool of one of `versions` whose `complianceConfig()` names
+/// no hook that screens a swap. Anything else is no pool to quote on, for this read: any other
+/// version, a call that failed, an answer shorter or longer than the view's own, a hook that is no
+/// address, a mask or a hook type out of range.
+fn quotable_pool(views: &[Call3Result], versions: &BTreeSet<u32>) -> Result<(), &'static str> {
+    let [version, compliance, ..] = views else {
         return Err("its pool's views were not answered");
     };
     let version = exact_words::<1>(version)
         .and_then(|[version]| u32::try_from(version).ok())
         .ok_or("its pool's code version did not answer whole")?;
-    if matches!(version, 1..=3) {
-        return Ok((version, 0));
-    }
     if !versions.contains(&version) {
         return Err("its pool's code version is not one this feed reads");
     }
@@ -4955,14 +4765,7 @@ fn quotable_pool(
     if screens_swaps {
         return Err("its pool's compliance hook screens swaps");
     }
-    let hooks =
-        whole::<safetyHooksCall>(safety).ok_or("its pool's safety hooks did not answer whole")?;
-    let hooks_gas = BTreeSet::from_iter(hooks)
-        .iter()
-        .map(|hook| safety_hooks.get(hook))
-        .sum::<Option<u64>>()
-        .ok_or("its pool has a safety hook that is not approved")?;
-    Ok((version, hooks_gas))
+    Ok(())
 }
 
 /// One side's samples at one block: the door's `quotes` at each of `sizes` and, on a credit
@@ -5025,31 +4828,25 @@ fn stepped(samples: Vec<(U256, Option<(U256, FillPath)>)>) -> (Samples, Option<U
 /// The tokens a credit listing's route may leave its pool owing: the listing's own but the pool's
 /// asset (its token 0), which is the collateral a route supplies and withdraws.
 fn may_owe(door: &OpenDoor) -> Vec<Address> {
-    match door.pair {
-        PairPlace::HookPair | PairPlace::PastWithAsset => vec![door.quote],
-        PairPlace::PastWithAssetAsQuote => vec![door.base],
-        PairPlace::PastWithoutAsset => vec![door.base, door.quote],
-    }
+    let (base, quote) = door.indices;
+    [(base, door.base), (quote, door.quote)]
+        .into_iter()
+        .filter(|(index, _)| *index != 0)
+        .map(|(_, token)| token)
+        .collect()
 }
 
 /// Whether another of `doors` on the credit listing `door`'s pool could be moved by its route: one
-/// with a credit mode of its own, or one trading a token the route may leave owed
-/// ([`may_owe`]).
+/// with a credit mode of its own, or one trading a token the route may leave owed ([`may_owe`]).
+/// Each listing is served as a book of its own, and a route that borrows changes what such a one
+/// fills in the same transaction, so `door`'s routed sizes are then not served.
 fn shares_what_its_route_owes(door: &OpenDoor, doors: &[OpenDoor]) -> bool {
     let owed = may_owe(door);
     doors.iter().any(|other| {
         other.listing != door.listing &&
             other.pool == door.pool &&
-            (other.credit.is_some() || owed.contains(&other.base) || owed.contains(&other.quote))
+            (other.credit || owed.contains(&other.base) || owed.contains(&other.quote))
     })
-}
-
-/// Whether the credit listing `door` is served the sizes its pool's custody fills and no other:
-/// where `gas`, what its fills are charged, names no figures for its route, so no routed fill could
-/// be charged, or where its route could move another of `doors` ([`shares_what_its_route_owes`]).
-/// `gas` is `None` while the lenders that charge it are not read.
-fn custody_alone(door: &OpenDoor, gas: Option<CreditGas>, doors: &[OpenDoor]) -> bool {
-    gas.is_some_and(|gas| gas.route.is_none()) || shares_what_its_route_owes(door, doors)
 }
 
 /// A side's samples and its least routed size, or where `custody_only`, its custody run alone:
@@ -5083,31 +4880,22 @@ pub(super) fn lagging(now: u64, number: u64, timestamp: u64) -> FeedError {
 /// Calls per listing in the second request: see [`DoorsReader::open_doors`].
 const DOOR_CALLS: usize = 5;
 
-/// Words of each listing's record read in the second request: its settings, controls, session,
-/// source and live-source words, and its two board words.
-const RECORD_WORDS: usize = 7;
+/// Words of each listing's record read in the second request: its settings, session, source and
+/// live-source words, and its two board words.
+const RECORD_WORDS: usize = 6;
 
 /// The first millisecond at which a listing's standing word fills nothing, as the front reads it
 /// (`doorView`'s `word`): it stands for its life from its maker time, capped at the front's
 /// `maxTtlMs`, until the front's age clock passes its end. On Base the front's clock is the block's
 /// own milliseconds; where it falls back to the block's second, the age clock adds `ageSlackMs`,
 /// which this takes off the word's end in either case. The result bounds the listing's life from
-/// above only: it stops sooner when its maker's consent lapses ([`consent_ends_ms`]), the operator
-/// replaces the word, or the door refuses the price print the listing reads, which the asks at
-/// each second of the book's life show (see [`DoorsReader::sample`]).
+/// above only: it stops sooner when the operator replaces the word, when its controls refuse every
+/// fill, or when the door refuses the price print the listing reads, which the asks at each second
+/// of the book's life show (see [`DoorsReader::sample`]).
 pub(super) fn runs_out_ms(word: U256, clock: &Timing) -> u64 {
     let maker_ms = field(word, 72, 48);
     let life_ms = (field(word, 120, 16) * 1000).min(clock.maxTtlMs.saturating_to());
     (maker_ms + life_ms + 1).saturating_sub(clock.ageSlackMs.saturating_to())
-}
-
-/// The first millisecond at which a listing whose controls word is `controls` fills nothing, on
-/// the front's clock: its maker key's consent lapses [`CONSENT_MS`] after the controls' nonce
-/// (bits 16-63), the front refusing every fill past it.
-fn consent_ends_ms(controls: U256) -> u64 {
-    field(controls, 16, 48)
-        .saturating_add(CONSENT_MS)
-        .saturating_add(1)
 }
 
 /// The quote a state map `state` (an `eth_call` state override) writes to slot `slot` of
@@ -5133,8 +4921,8 @@ fn written_quote(state: &serde_json::Value, account: Address, slot: U256) -> Opt
 }
 
 /// The front's `doorView` answer: exactly [`VIEW_WORDS`] words, the last the listing's step base.
-/// An answer of another length is a front of another build than its desk contract code hash names,
-/// which ends the feed: its words would be read in a layout they are not in.
+/// An answer of another length is a front of another build than this integration reads, which ends
+/// the feed: its words would be read in a layout they are not in.
 fn door_view(answer: &Call3Result) -> Result<DoorView, FeedError> {
     // The length first: decoding a shorter answer fails as a retryable parse error, which must
     // not stand for the layout change it is. A reverted answer has its own refusal in `setting`.
@@ -5370,11 +5158,10 @@ mod tests {
             runs_out_ms: 1,
             tip_cap_wei: None,
             desk: 3,
+            desk_contract: desk,
             word_index: 0,
-            asset_module: false,
-            pair: PairPlace::HookPair,
-            credit: None,
-            named_gas: None,
+            indices: (0, 1),
+            credit: false,
             pool: Address::repeat_byte(0xb0),
             quote: Quote { mantissa: 1, bid_offset_ppm: 0, ask_offset_ppm: 0, high: 0 },
             pair_word: U256::ZERO,
@@ -5449,9 +5236,7 @@ mod tests {
     #[case::a_listings_pool(
         |on: &mut SampledOn| on.listings[0].listing.pool = Address::repeat_byte(0xb9)
     )]
-    #[case::a_listings_gas(|on: &mut SampledOn| {
-        on.listings[0].listing.pair = PairPlace::PastWithAsset;
-    })]
+    #[case::a_listings_credit_mode(|on: &mut SampledOn| on.listings[0].listing.credit = true)]
     #[case::a_listings_probes(|on: &mut SampledOn| on.listings[0].probes.0 = U256::from(9u8))]
     #[case::a_listings_settings_word(|on: &mut SampledOn| on.listings[0].settings = U256::ZERO)]
     #[case::a_listings_live_source_word(|on: &mut SampledOn| on.listings[0].price = None)]
@@ -5641,7 +5426,7 @@ mod tests {
         let slot = b256!("c8e1c483f59f8925a663796ac1a1d7a52011d2a3656a2af9a7b6948cf2d8cd5b");
 
         assert_eq!(record_word_slot(1, 0), U256::from_be_bytes(slot.0));
-        assert_eq!(record_word_slot(1, CONTROLS_WORD), U256::from_be_bytes(slot.0) + U256::from(7));
+        assert_eq!(record_word_slot(1, PRICE_WORD), U256::from_be_bytes(slot.0) + U256::from(2));
     }
 
     fn timing(clock_block: u64, clock_ms: u64) -> Timing {
@@ -5980,17 +5765,6 @@ mod tests {
         ));
     }
 
-    /// A listing's maker's consent ends 14 days after its controls' nonce, whatever the controls'
-    /// other fields hold (here the key epoch 1, at bits 136-167).
-    #[test]
-    fn a_listing_s_consent_ends_14_days_after_its_controls_nonce() {
-        let nonce = 1_790_000_000_000u64;
-        let controls =
-            U256::from(2u8) | (U256::from(nonce) << 16usize) | (U256::from(1u8) << 136usize);
-
-        assert_eq!(consent_ends_ms(controls), nonce + 1_209_600_000 + 1);
-    }
-
     /// A side is sampled at each level end of its walk, read from the view: the tier and eight
     /// rungs, nine sizes.
     #[test]
@@ -6089,21 +5863,32 @@ mod tests {
         }
     }
 
-    /// Source id `0` is the unset sentinel and is never approved as a listing's primary source,
-    /// even if `0` appears in `price_sources`.
-    #[test]
-    fn approves_rejects_unset_zero_primary_source() {
+    /// A listing reading a print is served where its source, and its backup where it has one, are
+    /// among those the caller names, and on any source where the caller names none. Id 0 is the
+    /// unset sentinel: a listing with no primary source is never served.
+    #[rstest]
+    #[case::one_named(&[1], 1, 0, true)]
+    #[case::one_not_named(&[1], 2, 0, false)]
+    #[case::a_backup_not_named(&[1], 1, 2, false)]
+    #[case::both_named(&[1, 2], 1, 2, true)]
+    #[case::any_where_none_is_named(&[], 3, 4, true)]
+    #[case::no_primary(&[], 0, 4, false)]
+    #[case::no_primary_where_0_is_named(&[0, 1], 0, 0, false)]
+    fn a_listing_is_served_on_the_sources_named_or_on_any(
+        #[case] named: &[u32],
+        #[case] primary: u64,
+        #[case] backup: u64,
+        #[case] served: bool,
+    ) {
         let reader = DoorsReader::new(
             Url::parse("http://127.0.0.1:8545").unwrap(),
             Chain::Base,
             Address::repeat_byte(0xf0),
             Address::repeat_byte(0xfa),
-            None,
-            vec![Address::repeat_byte(0x1a)],
+            Vec::new(),
             8,
             U256::ZERO,
-            BTreeSet::from([0u32, 1u32]),
-            BTreeMap::new(),
+            named.iter().copied().collect(),
             ApprovedDesks::new(
                 BTreeSet::new(),
                 None,
@@ -6115,19 +5900,25 @@ mod tests {
             None,
         );
 
-        assert!(!reader.approves(U256::ZERO));
-        assert!(reader.approves(U256::from(1u8)));
+        assert_eq!(reader.approves(U256::from(primary | (backup << 32))), served);
     }
 
-    /// The lenders two launched pools of version 5 answered with on forks, byte for byte, are read
-    /// as the pools were set up: wstETH/WETH on Ethereum borrows WETH from Morpho Blue (kind 0),
-    /// and USDC/USDT on BNB Chain either token from Venus (kind 2). An id past the count reverts.
+    /// The lenders two pools of version 5 answered with on forks, byte for byte: one of Morpho Blue
+    /// (kind 0) that lends token 1 against token 0, and two of Venus (kind 2), each lending one of
+    /// the tokens against the other. A route of their pair is quoted, either way round: not where
+    /// a lender it may draw on is Moolah's, nor where the pool's lenders are not known. An id past
+    /// the count reverts.
     #[test]
-    fn the_lenders_two_launched_pools_answered_with_are_read() {
-        let views = |count: AlloyBytes, lenders: Vec<AlloyBytes>| {
+    fn a_route_is_quoted_on_known_lenders_none_of_them_moolahs() {
+        let views = |count: u8, lenders: Vec<AlloyBytes>| {
             let answer = |success, data| Call3Result { success, returnData: data };
             let mut views = vec![answer(true, AlloyBytes::new()); POOL_VIEWS];
-            views.push(answer(true, count));
+            views.push(answer(
+                true,
+                U256::from(count)
+                    .to_be_bytes_vec()
+                    .into(),
+            ));
             views.extend(
                 lenders
                     .into_iter()
@@ -6137,7 +5928,6 @@ mod tests {
             views.resize(asked, answer(false, bytes!("edc8d033")));
             views
         };
-        let one = bytes!("0000000000000000000000000000000000000000000000000000000000000001");
         let morpho = bytes!(
             "000000000000000000000000b33022b7b318dcd02e959d92f84a796bd2aad185"
             "0000000000000000000000000000000000000000000000000000000000000000"
@@ -6150,7 +5940,6 @@ mod tests {
             "000000000000000000000000000000000000000000000004eee0f1dc808c0000"
             "0000000000000000000000000000000000000000000000000000000000000000"
         );
-        let two = bytes!("0000000000000000000000000000000000000000000000000000000000000002");
         let venus_on_usdc = bytes!(
             "00000000000000000000000016068d948cd3b3ad0c7cb8551baaa654f6648cc2"
             "0000000000000000000000000000000000000000000000000000000000000000"
@@ -6176,7 +5965,31 @@ mod tests {
             "0000000000000000000000000000000000000000000000000000000000000000"
         );
 
-        assert_eq!(hook_pair_lenders(&views(one, vec![morpho])), [0]);
-        assert_eq!(hook_pair_lenders(&views(two, vec![venus_on_usdc, venus_on_usdt])), [2, 2]);
+        // A lender's kind is word 4 of its answer, and its flags are word 5.
+        let changed = |lender: &AlloyBytes, word: usize, value: u8| {
+            let mut lender = lender.to_vec();
+            lender[word * 32 + 31] = value;
+            AlloyBytes::from(lender)
+        };
+        let moolah = changed(&morpho, 4, LENDER_MOOLAH);
+        let fenced = changed(&moolah, 5, LENDER_LIVE | LENDER_FENCED);
+        let one = |lender: &AlloyBytes| views(1, vec![lender.clone()]);
+        let two = |a: &AlloyBytes, b: &AlloyBytes| views(2, vec![a.clone(), b.clone()]);
+
+        for (case, views, pair, quoted) in [
+            ("Morpho Blue's pair", one(&morpho), (0, 1), true),
+            ("that pair the other way round", one(&morpho), (1, 0), true),
+            ("another pair", one(&morpho), (0, 2), false),
+            ("Venus, either token", two(&venus_on_usdc, &venus_on_usdt), (0, 1), true),
+            ("one of Moolah's too", two(&morpho, &moolah), (0, 1), false),
+            ("one of Moolah's too, fenced off", two(&morpho, &fenced), (0, 1), true),
+            ("one of Moolah's alone, fenced off", one(&fenced), (0, 1), false),
+            ("no lender", views(0, Vec::new()), (0, 1), false),
+            ("one that did not answer", views(2, vec![morpho.clone()]), (0, 1), false),
+            ("one a word short", one(&morpho.slice(..9 * 32)), (0, 1), false),
+            ("more than are read", views(MAX_LENDERS + 1, vec![morpho; 8]), (0, 1), false),
+        ] {
+            assert_eq!(routable(&views, pair), quoted, "{case}");
+        }
     }
 }

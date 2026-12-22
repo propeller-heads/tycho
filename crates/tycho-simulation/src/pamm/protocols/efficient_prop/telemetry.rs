@@ -22,15 +22,13 @@ pub(super) const LISTINGS_COVERED: &str = "efficient_prop_listings_covered_total
 /// front's slot map names for an approved desk that the poll's read leaves out, on a chain whose
 /// builders land makers' updates. A listing no approved desk has held is not looked for, so not
 /// counted. The reasons follow the read's order: what the first request rules out
-/// (`desk_not_approved`, `no_gas`, `credit_mode`, `tip_cap_under_floor`), a token the feed was
-/// not given (`unknown_token`), then the next block's state (`no_entry` is a
-/// maker that sent no update for the block; the others up to `other_answer` say an update came
-/// and could not be used), then `not_opened`. Each is counted where the read finds it, so a poll
-/// that fails later has counted those it found, and a poll that finds no state map for the next
-/// block (see `no_state_map` on [`POLLS`]) counts what its first request rules out and no more.
-/// Base reads its doors at the head and counts none here.
-/// Every reason starts at zero, and `credit_mode` stays there on the deployed front (see
-/// [`NotCovered::CreditMode`]).
+/// (`desk_not_approved`, `asset_module`, `credit_mode`, `tip_cap_under_floor`), a token the feed
+/// was not given (`unknown_token`), then the next block's state (`no_entry` is a maker that sent no
+/// update for the block; the others up to `other_answer` say an update came and could not be used),
+/// then `not_opened`. Each is counted where the read finds it, so a poll that fails later has
+/// counted those it found, and a poll that finds no state map for the next block (see
+/// `no_state_map` on [`POLLS`]) counts what its first request rules out and no more. Base reads its
+/// doors at the head and counts none here. Every reason starts at zero.
 pub(super) const LISTINGS_NOT_COVERED: &str = "efficient_prop_listings_not_covered_total";
 /// Counter, label `reason`, one of [`NotKept`]. Incremented once per poll, on a chain whose
 /// builders land makers' updates, that asked its doors and whose read is not kept, so the next
@@ -92,7 +90,8 @@ pub(super) enum NotKept {
     HashFormSetAside,
     /// The read by the head's hash failed, and was asked again by number.
     HashReadFailed,
-    /// The node answered the read by hash, but for a word or a block asked for the doors.
+    /// The node answered the read by hash, but for a word or a block asked for the doors, or for
+    /// the doors of a pool.
     AnsweredInPart,
 }
 
@@ -104,16 +103,10 @@ pub(super) enum NotCovered {
     /// Its maker's desk contract is not approved: it was bound to another desk since the approved
     /// one whose word names it, or that desk was dropped from the approved ones.
     DeskNotApproved,
-    /// The caller named no gas for it, and no other figure charges its fills: it trades a stock
-    /// token, is of credit mode 3 or a credit pair past its pool's hook pair, has a credit mode on
-    /// a chain with no lender's figure, or is sent direct where the feed holds no class figure.
-    NoGas,
-    /// Its credit mode is one the feed does not serve: above the three the front knows. The
-    /// deployed front keeps the mode in two bits, so no listing of it has one and this reason
-    /// stays at zero there. It stays a reason because `doorView` returns the mode as a whole
-    /// byte and the read refuses what it does not know by that byte, not by the front's layout:
-    /// a front that ever names a fourth mode has its listings left out, and counted here, not
-    /// dropped from both counts.
+    /// It trades a stock token, which its pool settles through an asset module.
+    AssetModule,
+    /// Its credit mode is 3, which sends every size through the pool's credit route, or one past
+    /// the three the front knows.
     CreditMode,
     /// It caps the taker's tip under the feed's floor: the caller's, or on BNB Chain the node's
     /// gas price where that is higher.
@@ -147,8 +140,9 @@ pub(super) enum NotCovered {
     /// A state answer covers it, and the read holds no door of it: it has no door yet, its door
     /// does not answer as this front's, its record rules it out (a price source not approved,
     /// a tied listing, a session with a closed phase, a word of it unread), or its pool is not
-    /// one to quote it on (a code version not read here or, for a credit listing named no gas, one
-    /// with no lender's figure, a hook a fill asks, a hook view that did not answer whole).
+    /// one to quote it on (a code version not read here, a compliance hook that screens swaps, a
+    /// view of either that did not answer whole), or its pool's doors were not read where other
+    /// pools' were.
     NotOpened,
 }
 
@@ -174,7 +168,7 @@ impl NotCovered {
     pub(super) fn why(self) -> &'static str {
         match self {
             Self::DeskNotApproved => "its desk contract is not approved",
-            Self::NoGas => "no gas is named for it, and no other figure charges its fills",
+            Self::AssetModule => "it trades a stock token, settled through an asset module",
             Self::CreditMode => "its credit mode is not served",
             Self::TipCapUnderFloor => "it caps the tip under the floor",
             Self::UnknownToken => "one of its tokens is not in the feed's",
@@ -199,16 +193,19 @@ impl NotCovered {
             }
             Self::Conflict => {
                 "an answer's entries disagree on a slot of its maker's update or of a price \
-                 contract it reads"
+                 contract it reads, and no answer covered it"
             }
             Self::Malformed => {
                 "every answer with its maker's update has an entry that could not be read whole"
             }
             Self::MissingPriceContract => {
-                "the answer with its update does not write a price contract it reads"
+                "no answer with its maker's update writes the price contracts it reads"
             }
             Self::OtherAnswer => "slots it reads are taken from another answer",
-            Self::NotOpened => "its door is not open, or its record or its pool rules it out",
+            Self::NotOpened => {
+                "its door is not open, its record or its pool rules it out, or its pool's doors \
+                 were not read"
+            }
         }
     }
 }

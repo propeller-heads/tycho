@@ -8,6 +8,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
         Arc, Mutex,
     },
+    time::Duration,
 };
 
 use alloy::{
@@ -33,33 +34,26 @@ use crate::{
         ladder::Ladder,
         overrides::{BEACON_GENESIS, SLOT_SECS, STATE_METHOD},
         reader::{
-            balanceOfCall, clockCall, complianceConfigCall, deskCellOfCall, doorOfCall,
-            doorViewCall, poolCodeVersionCall, quoteCall, quoteFillableCall, quoteFromCall,
-            safetyHooksCall, venueCountCall, venueInfoCall, BASECall, CELL_CODEHASHCall,
-            DOOR_CODEHASHCall, DoorView, FRONTCall, LISTINGCall, Timing, IMPLEMENTATION_SLOT,
+            clockCall, complianceConfigCall, deskCellOfCall, doorOfCall, doorViewCall,
+            poolCodeVersionCall, quoteCall, quoteFillableCall, quoteFromCall, venueCountCall,
+            venueInfoCall, BASECall, CELL_CODEHASHCall, DOOR_CODEHASHCall, DoorView, FRONTCall,
+            LANE_KINDCall, LISTINGCall, Timing, IMPLEMENTATION_SLOT, POOL_VERSION,
         },
-        state::{
-            CreditGas, DirectionGas, EfficientPropState, FillReads, GasChain, PairPlace,
-            POOL_CODE_VERSION_CURRENT,
-        },
-        EfficientPropDeployment, BUILDER_DESK_CODEHASH,
+        state::EfficientPropState,
+        EfficientPropDeployment,
     },
-    snapshot_feed::http::test_support::{spawn_http_server, MockHttpServer, MockRequest},
+    snapshot_feed::http::test_support::{
+        spawn_http_server, MockHttpServer, MockRequest, MockResponse,
+    },
 };
 
 pub(super) const FRONT: Address = Address::repeat_byte(0xf0);
 pub(super) const FACTORY: Address = Address::repeat_byte(0xfa);
 pub(super) const IMPLEMENTATION: Address = Address::repeat_byte(0x1a);
-/// The fake implementation's runtime code.
-pub(super) const IMPLEMENTATION_CODE: &[u8] = b"the fake front implementation";
 /// The creation code hash of the fake factory's doors.
 pub(super) const DOOR_CODEHASH: B256 = B256::repeat_byte(0xdc);
-/// The creation code hash of the fake front's desk contracts: the builder desk code's, one this
-/// integration reads.
-pub(super) const CELL_CODEHASH: B256 = BUILDER_DESK_CODEHASH;
-/// The creation code hash of the fake front's desk contracts on a storage-lane chain, where a
-/// deployment names its front's own: a made-up one.
-pub(super) const STORAGE_DESK_CODEHASH: B256 = B256::repeat_byte(0x5d);
+/// The creation code hash of the fake front's desk contracts, a made-up one.
+pub(super) const CELL_CODEHASH: B256 = B256::repeat_byte(0xce);
 
 /// How far into its second the fake BNB Chain node's latest block was made, ms.
 pub(super) const BNB_HEAD_SUB_MS: u64 = 300;
@@ -158,7 +152,7 @@ const BASE_TIME: Address = address!("4200000000000000000000000000000000000030");
 const TIMESTAMP_MS_SELECTOR: [u8; 4] = [0x57, 0x45, 0xa6, 0x77];
 
 /// The price source a fake listing is bound to unless a test says otherwise, as the front's
-/// `registerSource` numbers them: the one the tests' feeds approve.
+/// `registerSource` numbers them: the one a test's feed names, where it names any.
 pub(super) const APPROVED_SOURCE: u32 = 1;
 
 /// The lane a fake listing's price source stores its prints on, named in record word 2's low 160
@@ -226,26 +220,9 @@ pub(super) fn book_config() -> BookFeedConfig {
 
 pub(super) fn deployment() -> EfficientPropDeployment {
     EfficientPropDeployment {
-        quote_layout: None,
         front: bytes(FRONT),
         factory: bytes(FACTORY),
-        cell_codehash: Some(Bytes::from(STORAGE_DESK_CODEHASH.to_vec())),
         implementations: vec![bytes(IMPLEMENTATION)],
-    }
-}
-
-/// The fake front's deployment on a storage-lane chain using packed desks
-/// (`STORAGE_DESK_CODEHASH`).
-pub(super) fn storage_deployment() -> EfficientPropDeployment {
-    deployment()
-}
-
-/// The fake front's deployment on Ethereum, which places makers' quotes in desk contracts.
-pub(super) fn ethereum_deployment() -> EfficientPropDeployment {
-    EfficientPropDeployment {
-        quote_layout: Some(super::QUOTE_LAYOUT_BUILDER.to_string()),
-        cell_codehash: Some(Bytes::from(CELL_CODEHASH.to_vec())),
-        ..deployment()
     }
 }
 
@@ -278,46 +255,12 @@ pub(super) fn weth_usdc_state() -> EfficientPropState {
             (1_505_000_000, 500_000_000_000_000_000),
             (3_010_000_000, 1_000_000_000_000_000_000),
         ]),
-        FillReads::Word,
-        PairPlace::HookPair,
-        GasChain::Base,
-        None,
     )
-}
-
-/// One gas figure each direction, neither zero.
-pub(super) fn direction_gas(sell_base: u64, buy_base: u64) -> DirectionGas {
-    DirectionGas {
-        sell_base: sell_base.try_into().unwrap(),
-        buy_base: buy_base.try_into().unwrap(),
-    }
-}
-
-/// The gas the tests name for a fake listing in no credit mode, on Base, where no figure was
-/// measured, and on Ethereum, whose pair of test tokens no figure was measured for: 95,825
-/// selling base and 96,239 buying it.
-pub(super) fn named_gas() -> CreditGas {
-    CreditGas {
-        custody: direction_gas(95_825, 96_239),
-        route: Some(direction_gas(95_825, 96_239)),
-        most_before_refunds: None,
-    }
-}
-
-/// A credit listing's gas: 160,877 selling base and 158,340 buying it inside custody, 610,501
-/// selling base and 187,000 buying it through the route.
-pub(super) fn credit_gas() -> CreditGas {
-    CreditGas {
-        custody: direction_gas(160_877, 158_340),
-        route: Some(direction_gas(610_501, 187_000)),
-        most_before_refunds: None,
-    }
 }
 
 /// A WETH/USDC credit listing on Ethereum: its bid sells 0.05 WETH for 149.5 USDC and 0.1 WETH
 /// for 299 USDC inside its pool's custody, and 0.25 WETH for 675 USDC and 1 WETH for 2,700 USDC
-/// through its credit route; its ask is [`weth_usdc_state`]'s, inside custody. Charged
-/// [`credit_gas`].
+/// through its credit route; its ask is [`weth_usdc_state`]'s, inside custody.
 pub(super) fn weth_usdc_credit_state() -> EfficientPropState {
     let bid = Ladder::new(
         [
@@ -332,12 +275,7 @@ pub(super) fn weth_usdc_credit_state() -> EfficientPropState {
         Some(2),
     )
     .unwrap();
-    EfficientPropState {
-        bid,
-        gas_chain: GasChain::Ethereum,
-        credit: Some(credit_gas()),
-        ..weth_usdc_state()
-    }
+    EfficientPropState { bid, ..weth_usdc_state() }
 }
 
 /// One side of a fake door: a price, filled between a minimum and a maximum input. The door
@@ -556,7 +494,6 @@ pub(super) fn record_word_slot(id: u32, word: u64) -> U256 {
 pub(super) enum PoolView {
     CodeVersion,
     ComplianceConfig,
-    SafetyHooks,
     LenderCount,
     /// The lender of this id.
     Lender(u8),
@@ -568,7 +505,6 @@ impl PoolView {
         match <[u8; 4]>::try_from(data.get(..4)?).ok()? {
             poolCodeVersionCall::SELECTOR => Some(Self::CodeVersion),
             complianceConfigCall::SELECTOR => Some(Self::ComplianceConfig),
-            safetyHooksCall::SELECTOR => Some(Self::SafetyHooks),
             venueCountCall::SELECTOR => Some(Self::LenderCount),
             venueInfoCall::SELECTOR => venueInfoCall::abi_decode(data)
                 .ok()
@@ -585,12 +521,14 @@ pub(super) struct FakeLender {
     pub tokens: (u8, u8),
     /// The kind of lender it is.
     pub kind: u8,
+    /// Its flags: bit 0 live, bit 1 fenced off, bit 6 in bad debt.
+    pub flags: u8,
 }
 
 impl FakeLender {
-    /// A lender of `kind` to the pool's hook pair, its token 1 lent on its token 0.
+    /// A live lender of `kind` to the pool's hook pair, its token 1 lent on its token 0.
     pub(super) fn of(kind: u8) -> Self {
-        Self { tokens: (0, 1), kind }
+        Self { tokens: (0, 1), kind, flags: 1 }
     }
 
     /// What the pool answers to `venueInfo(uint8)` of it: its account, its pair's id, its
@@ -604,7 +542,7 @@ impl FakeLender {
             U256::from(collateral),
             U256::from(lent),
             U256::from(self.kind),
-            U256::from(1u8),
+            U256::from(self.flags),
             U256::from(u32::MAX),
             U256::ZERO,
             U256::from(u128::MAX),
@@ -639,16 +577,12 @@ pub(super) struct FakeListing {
     /// The pool whose custody pays its fills, `doorView`'s `pool`: one of the listing's own by
     /// default.
     pub pool: Address,
-    /// Whether the pool holds none of the base and none of the quote token.
-    pub pool_lacks: (bool, bool),
     /// What the pool answers to `poolCodeVersion()`; `None` reverts the call.
     pub pool_code_version: Option<u32>,
     /// What the pool answers to `complianceConfig()`: its compliance hook, the mask of the
     /// actions the hook screens (bit 1 a swap's caller, bit 2 its recipient) and the hook's type
     /// (0 a list of depositors, 1 the full hook, which a swap asks). No hook by default.
     pub compliance: (Address, u8, u8),
-    /// What the pool answers to `safetyHooks()`: none by default.
-    pub safety_hooks: Vec<Address>,
     /// The pool's lenders by their ids, which `venueCount()` counts and `venueInfo(uint8)`
     /// answers, reverting for an id past them: one of kind 0 to its hook pair by default.
     pub lenders: Vec<FakeLender>,
@@ -776,10 +710,8 @@ impl FakeListing {
             base: WETH,
             quote: USDC,
             pool: own_pool(id),
-            pool_lacks: (false, false),
-            pool_code_version: Some(POOL_CODE_VERSION_CURRENT),
+            pool_code_version: Some(POOL_VERSION),
             compliance: (Address::ZERO, 0, 0),
-            safety_hooks: Vec::new(),
             lenders: vec![FakeLender::of(0)],
             pool_answers: Vec::new(),
             base_index: 0,
@@ -881,17 +813,6 @@ impl FakeListing {
             wordIndex: self.word_index,
             ..DoorView::default()
         }
-    }
-
-    /// The listing's controls word as the front stores it: version 2 and the nonce, the
-    /// controls' own where set, else the word's maker time, from which the maker's consent runs.
-    fn controls(&self) -> U256 {
-        U256::from(2u8) |
-            (U256::from(
-                self.aging
-                    .controls_nonce_ms
-                    .max(self.maker_ms),
-            ) << 16)
     }
 
     fn tokens(&self) -> (Address, Address) {
@@ -1072,8 +993,9 @@ pub(super) struct FakeNode {
     pub front: Address,
     pub factory: Address,
     pub factory_front: Address,
-    /// What the front answers for `CELL_CODEHASH`.
+    /// What the front answers for `CELL_CODEHASH`, and for `LANE_KIND`.
     pub front_cell_codehash: B256,
+    pub lane_kind: u64,
     /// What the factory answers for `DOOR_CODEHASH`.
     pub factory_door_codehash: B256,
     /// Whether the factory's `doorOf` names an address other than the door's CREATE2 one.
@@ -1131,12 +1053,8 @@ pub(super) struct FakeNode {
     /// How many of those it was asked at a block named by its number, not its hash.
     pub door_quotes_by_number: Arc<AtomicUsize>,
     /// How many views of a pool the node has answered: its code version, its compliance hook
-    /// and its safety hooks.
+    /// and its lenders.
     pub pool_views: Arc<AtomicUsize>,
-    /// The runtime code of every implementation the front's slot may name.
-    pub implementation_code: Vec<u8>,
-    /// How many times the node was asked an account's code.
-    pub code_reads: Arc<AtomicUsize>,
     /// What the node answers for `eth_gasPrice`, wei: BNB Chain's minimum by default.
     pub gas_price_wei: u64,
     /// The most requests the node takes in one JSON-RPC batch; `None` for no limit.
@@ -1159,6 +1077,9 @@ pub(super) struct FakeNode {
     pub slots_asked: Arc<Mutex<Vec<u32>>>,
     /// Every listing id whose `doorView` the front was asked, in order.
     pub views_asked: Arc<Mutex<Vec<u32>>>,
+    /// The listings whose doors the node hangs on: it answers a request that asks one of them
+    /// after a minute.
+    pub hung_doors: Vec<u32>,
 }
 
 /// The fake front's clock, as `PropAMMClock.read` reads it, and the chain's blocks: in its mode 2
@@ -1389,7 +1310,8 @@ impl FakeNode {
             front: FRONT,
             factory: FACTORY,
             factory_front: FRONT,
-            front_cell_codehash: STORAGE_DESK_CODEHASH,
+            front_cell_codehash: CELL_CODEHASH,
+            lane_kind: 1,
             factory_door_codehash: DOOR_CODEHASH,
             factory_door_of_lies: false,
             door_view_reverts: false,
@@ -1415,8 +1337,6 @@ impl FakeNode {
             door_quotes: Arc::default(),
             door_quotes_by_number: Arc::default(),
             pool_views: Arc::default(),
-            implementation_code: IMPLEMENTATION_CODE.to_vec(),
-            code_reads: Arc::default(),
             gas_price_wei: BNB_GAS_PRICE_WEI,
             batch_limit: None,
             base_time_deployed: true,
@@ -1426,6 +1346,7 @@ impl FakeNode {
             refused_slots: Vec::new(),
             slots_asked: Arc::default(),
             views_asked: Arc::default(),
+            hung_doors: Vec::new(),
         }
     }
 
@@ -1439,7 +1360,7 @@ impl FakeNode {
             block: ETHEREUM_BLOCK,
             timestamp: ETHEREUM_NEXT_TIME - SLOT_SECS,
             chain_id: Chain::Ethereum.id(),
-            front_cell_codehash: CELL_CODEHASH,
+            lane_kind: 0,
             clock: FakeClock::ethereum(),
             lands_in_block: true,
             base_time_deployed: false,
@@ -1455,6 +1376,7 @@ impl FakeNode {
         Self {
             timestamp: ETHEREUM_NEXT_TIME,
             chain_id: Chain::Bsc.id(),
+            lane_kind: 2,
             clock: FakeClock { mode: 3, ..FakeClock::ethereum() },
             head_ms: Some(ETHEREUM_NEXT_TIME * 1000 + BNB_HEAD_SUB_MS),
             precompile: FakePrecompile::BlockMs,
@@ -1468,13 +1390,12 @@ impl FakeNode {
         Self { clock: FakeClock::ethereum(), ..Self::bnb(listings) }
     }
 
-    /// A node of Arbitrum: storage lane (`lands_in_block = false`), packed storage desks
-    /// (`STORAGE_DESK_CODEHASH`), and `clockMode = 0` (whole-second timestamp). BaseTime has no
-    /// code there, and reading it panics. `block.number` is the parent chain's.
+    /// A node of Arbitrum, whose makers store their updates: `clockMode` 0 (whole-second
+    /// timestamp). BaseTime has no code there, and reading it panics. `block.number` is the parent
+    /// chain's.
     pub(super) fn arbitrum(listings: Vec<FakeListing>) -> Self {
         Self {
             chain_id: Chain::Arbitrum.id(),
-            front_cell_codehash: STORAGE_DESK_CODEHASH,
             clock: FakeClock::ethereum(),
             base_time_deployed: false,
             parent_block: Some(PARENT_BLOCK),
@@ -1482,18 +1403,9 @@ impl FakeNode {
         }
     }
 
-    /// A node of Robinhood: storage lane (`lands_in_block = false`), packed storage desks
-    /// (`STORAGE_DESK_CODEHASH`), and `clockMode = 0` (whole-second timestamp). BaseTime has no
-    /// code there, and reading it panics. `block.number` is the parent chain's.
+    /// A node of Robinhood: as [`Self::arbitrum`].
     pub(super) fn robinhood(listings: Vec<FakeListing>) -> Self {
-        Self {
-            chain_id: Chain::Robinhood.id(),
-            front_cell_codehash: STORAGE_DESK_CODEHASH,
-            clock: FakeClock::ethereum(),
-            base_time_deployed: false,
-            parent_block: Some(PARENT_BLOCK),
-            ..Self::new(listings)
-        }
+        Self { chain_id: Chain::Robinhood.id(), ..Self::arbitrum(listings) }
     }
 
     /// This node with its front and its factory at other addresses, the front running
@@ -1536,7 +1448,7 @@ impl FakeNode {
     }
 
     pub(super) async fn spawn(self) -> MockHttpServer {
-        spawn_http_server(move |request| Some(("200 OK", self.answer(request)))).await
+        spawn_http_server(move |request| Some(self.respond(request))).await
     }
 
     /// A server answering as `node` is when each request arrives: a test changes the node
@@ -1544,9 +1456,23 @@ impl FakeNode {
     pub(super) async fn spawn_shared(node: Arc<Mutex<Self>>) -> MockHttpServer {
         spawn_http_server(move |request| {
             let node = node.lock().unwrap().clone();
-            Some(("200 OK", node.answer(request)))
+            Some(node.respond(request))
         })
         .await
+    }
+
+    /// The node's answer to `request`, and how long it takes over it (see
+    /// [`FakeNode::hung_doors`]).
+    fn respond(&self, request: &MockRequest) -> MockResponse {
+        let hangs = self.hung_doors.iter().any(|&listing| {
+            let door = format!("{:x}", self.door_address(listing));
+            request.body.contains(&door)
+        });
+        MockResponse {
+            status: "200 OK",
+            body: self.answer(request),
+            delay: if hangs { Duration::from_secs(60) } else { Duration::ZERO },
+        }
     }
 
     /// Answers one request or a batch of them, each by its method.
@@ -1677,36 +1603,13 @@ impl FakeNode {
                     "result": format!("{:#x}", self.gas_price_wei),
                 })
             }
-            Some("eth_getCode") => {
-                self.code_reads
-                    .fetch_add(1, Ordering::SeqCst);
-                let account: Address =
-                    serde_json::from_value(request["params"][0].clone()).unwrap();
-                assert!(
-                    [self.implementation, self.pinned_implementation]
-                        .into_iter()
-                        .chain(self.implementation_by_hash)
-                        .any(|implementation| implementation == account),
-                    "only an implementation's code is read"
-                );
-                let block = &request["params"][1];
-                assert!(
-                    *block == "latest" || self.names(block),
-                    "the code is read at a read's block"
-                );
-                serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": request["id"],
-                    "result": alloy::primitives::Bytes::from(self.implementation_code.clone()),
-                })
-            }
             method => panic!("the fake node does not serve {method:?}"),
         }
     }
 
     /// The front's implementation slot, read with the listings at the latest block and again at
-    /// the block they were read at, and the listings' settings, controls, session and source
-    /// words, read at that block.
+    /// the block they were read at, and the listings' settings, session and source words, read at
+    /// that block.
     fn answer_storage(&self, request: &serde_json::Value) -> serde_json::Value {
         let params = &request["params"];
         let proxy: Address = serde_json::from_value(params[0].clone()).unwrap();
@@ -1768,8 +1671,6 @@ impl FakeNode {
                 .find_map(|listing| {
                     if slot == record_word_slot(listing.id, 1) {
                         Some(listing.settings())
-                    } else if slot == record_word_slot(listing.id, 7) {
-                        Some(listing.controls())
                     } else if slot == record_word_slot(listing.id, 13) {
                         Some(U256::from(listing.closed_after_s))
                     } else if [8, 9]
@@ -2000,7 +1901,7 @@ impl FakeNode {
                         (block_overridden && overridden.is_some()),
                     "a door asked on Ethereum without the next block's overrides"
                 );
-                // A pool's hooks are read where its door's quotes are: in the next block.
+                // A pool's views are read where its door's quotes are: in the next block.
                 assert!(
                     !self.lands_in_block ||
                         !self.is_pool_view(call) ||
@@ -2295,6 +2196,9 @@ impl FakeNode {
             if selector == CELL_CODEHASHCall::SELECTOR {
                 return Some(self.front_cell_codehash.abi_encode());
             }
+            if selector == LANE_KINDCall::SELECTOR {
+                return Some(U256::from(self.lane_kind).abi_encode());
+            }
             if selector == quoteFromCall::SELECTOR {
                 self.door_quotes
                     .fetch_add(1, Ordering::SeqCst);
@@ -2329,11 +2233,7 @@ impl FakeNode {
                     .store_words(&slots)
                     .map(|words| extSloadsCall::abi_encode_returns(&words));
             }
-            assert_eq!(
-                selector,
-                doorViewCall::SELECTOR,
-                "only doorView, clock, deskCellOf, CELL_CODEHASH, quoteFrom and extSloads are read"
-            );
+            assert_eq!(selector, doorViewCall::SELECTOR, "the fake front answers no such call");
             if self.door_view_reverts {
                 return None;
             }
@@ -2348,19 +2248,6 @@ impl FakeNode {
                 .listing(id)
                 .map_or_else(DoorView::default, FakeListing::door_view);
             return Some(doorViewCall::abi_encode_returns(&view));
-        }
-        if selector == balanceOfCall::SELECTOR {
-            // A token asked what a listing's pool holds of it: some, unless the listing's pool
-            // is set to hold none.
-            let pool = balanceOfCall::abi_decode(data)
-                .unwrap()
-                .account;
-            let lacks = self.listings.iter().any(|listing| {
-                listing.pool == pool &&
-                    ((listing.base == target && listing.pool_lacks.0) ||
-                        (listing.quote == target && listing.pool_lacks.1))
-            });
-            return Some(U256::from(u8::from(!lacks)).abi_encode());
         }
         if let Some(view) = PoolView::of(data) {
             // A pool asked one of its views answers as its listing says; an address that is no
@@ -2386,7 +2273,6 @@ impl FakeNode {
                     let (hook, mask, hook_type) = listing.compliance;
                     Some((hook, U256::from(mask), U256::from(hook_type)).abi_encode())
                 }
-                PoolView::SafetyHooks => Some(listing.safety_hooks.abi_encode()),
                 PoolView::LenderCount => Some(U256::from(listing.lenders.len()).abi_encode()),
                 PoolView::Lender(id) => listing
                     .lenders
@@ -2434,34 +2320,21 @@ impl FakeNode {
     }
 }
 
-/// The desk contract of desk id `desk` under creation code hash `codehash`: the front's CREATE2
-/// child at salt `(1 << 252) | desk`.
-pub(super) fn desk_cell_with(desk: u32, codehash: B256) -> Address {
-    cell_of(FRONT, desk, codehash)
-}
-
-/// The same, a child of `front`.
+/// The desk contract of desk id `desk`: the CREATE2 child of `front` at salt `(1 << 252) | desk`
+/// under creation code hash `codehash`.
 fn cell_of(front: Address, desk: u32, codehash: B256) -> Address {
     front.create2(B256::from((U256::from(1u8) << 252usize) | U256::from(desk)), codehash)
 }
 
-/// The desk contract of desk id `desk`, as the fake front's `deskCellOf` answers it: the front's
-/// CREATE2 child at salt `(1 << 252) | desk` under [`CELL_CODEHASH`].
+/// The same, as the fake front's `deskCellOf` answers it.
 pub(super) fn desk_cell(desk: u32) -> Address {
-    desk_cell_with(desk, CELL_CODEHASH)
+    cell_of(FRONT, desk, CELL_CODEHASH)
 }
 
-/// The desk contracts of the fake front's first 64 desk ids, which the Ethereum tests approve.
+/// The desk contracts of the fake front's first 64 desk ids, which the tests approve.
 pub(super) fn approved_desks() -> Vec<Bytes> {
     (1..=64)
         .map(|desk| bytes(desk_cell(desk)))
-        .collect()
-}
-
-/// The desk contracts of the fake front's first 64 desk ids under [`STORAGE_DESK_CODEHASH`].
-pub(super) fn approved_storage_desks() -> Vec<Bytes> {
-    (1..=64)
-        .map(|desk| bytes(desk_cell_with(desk, STORAGE_DESK_CODEHASH)))
         .collect()
 }
 
@@ -2583,13 +2456,12 @@ fn base_time_override(state: &Value) -> u64 {
     sub
 }
 
-/// Why a poll on Ethereum that names no credit listing serves no such listing of a version 5
-/// pool's hook pair, whatever its maker's update writes, if it does not: one of credit mode 3
-/// (one of mode 1 or 2 is charged by its pool's lenders), one reading a print (fence kind PRINT
-/// or SESSION, the settings word's bits 228-229) from a primary or a backup source (the sources
-/// word's bits 0-31 and 32-63) not among `approved`, or a tied listing (the settings word's bits
-/// 228-231 equal to 8). `None` where the poll must serve it once one answer writes what its fill
-/// reads and both its tokens are configured.
+/// Why a poll on Ethereum serves no such listing, whatever its maker's update writes, if it does
+/// not: one of credit mode 3, one reading a print (fence kind PRINT or SESSION, the settings word's
+/// bits 228-229) from no primary source, or from a primary or a backup source (the sources word's
+/// bits 0-31 and 32-63) not among `approved` where that names any, or a tied listing (the settings
+/// word's bits 228-231 equal to 8). `None` where the poll must serve it once one answer writes
+/// what its fill reads and both its tokens are configured.
 pub(super) fn left_out_of_a_poll(
     credit_mode: u8,
     settings: U256,
@@ -2599,12 +2471,11 @@ pub(super) fn left_out_of_a_poll(
     let fence = ((settings >> 228usize) & U256::from(3u8)).to::<u64>();
     let source = |shift: usize| ((sources >> shift) & U256::from(u32::MAX)).to::<u32>();
     let (primary, backup) = (source(0), source(32));
+    let approves = |id: u32| approved.is_empty() || approved.contains(&id);
     let prints = fence == FENCE_PRINT || fence == FENCE_SESSION;
     if credit_mode > 2 {
-        Some("it has credit mode 3 and the poll names no credit listing")
-    } else if prints &&
-        !(approved.contains(&primary) && (backup == 0 || approved.contains(&backup)))
-    {
+        Some("it has credit mode 3")
+    } else if prints && !(primary != 0 && approves(primary) && (backup == 0 || approves(backup))) {
         Some("it reads a print from a source not approved")
     } else if prints && (settings >> 228usize) & U256::from(15u8) == U256::from(8u8) {
         Some("it is tied")

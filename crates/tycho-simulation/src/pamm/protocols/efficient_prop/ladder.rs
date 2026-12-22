@@ -253,16 +253,6 @@ impl Ladder {
         }
     }
 
-    /// Whether `amount_in` is the largest sample the pool's custody fills: the side's last, or
-    /// the one before its route begins.
-    pub(super) fn is_custody_most(&self, amount_in: U256) -> bool {
-        let most = match self.route_from {
-            Some(from) => from.checked_sub(1),
-            None => self.points.len().checked_sub(1),
-        };
-        most.is_some_and(|i| self.points[i].0 == amount_in)
-    }
-
     /// The output for `amount_in`, and the path its fill takes.
     pub(super) fn quote(&self, amount_in: U256) -> Result<(U256, FillPath), Refusal> {
         let (Some(&(first_in, _)), Some(&(last_in, _))) = (self.points.first(), self.points.last())

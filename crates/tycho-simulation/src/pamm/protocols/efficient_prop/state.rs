@@ -1,10 +1,4 @@
-use std::{
-    any::Any,
-    collections::{BTreeMap, HashMap},
-    num::NonZeroU64,
-    sync::Arc,
-    time::Instant,
-};
+use std::{any::Any, collections::HashMap, sync::Arc, time::Instant};
 
 use alloy::{
     primitives::{Address, B256, U256},
@@ -34,265 +28,26 @@ use crate::{
     pamm::protocols::efficient_prop::ladder::{FillPath, Ladder, Refusal},
 };
 
-/// What a listing's fill reads besides its operator's word: a gas class, which figures measured on
-/// the front's fills would follow.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum FillReads {
-    /// Only the word: a WORD or NONE listing of a pair with no asset module.
-    Word,
-    /// A price source that is not guarded, or an asset-module pair's module.
-    Source,
-    /// A price print from a guarded source.
-    GuardedSource,
-}
+/// What a swap sent direct is charged where its listing's pool pays the fill from its own tokens,
+/// the same on every pool, chain, price source and side: the least first fill in a fresh block
+/// measured through `PropAMMExecutor` on any chain, net of its refund. That one was on Ethereum, of
+/// a listing that reads no price and has no credit mode, on a pool with no safety hook. A fill that
+/// takes the last of its pool's tokens may earn up to 9,600 more back (seen on an earlier build):
+/// no size a side's limit hands out does ([`Ladder::limit`]).
+pub(super) const OWN_TOKENS_GAS: u64 = 96_744;
 
-/// The chain a state's fills land on. A fill on a storage chain (Base, Arbitrum, Robinhood) reads
-/// its word from the maker's stored push, one on a builder chain (Ethereum, BNB Chain) consumes
-/// the word its maker's update landed in the block, and each chain's tokens and pools cost their
-/// own, so no chain's figure stands for another's.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum GasChain {
-    Base,
-    Ethereum,
-    Bnb,
-    Arbitrum,
-    Robinhood,
-}
+/// What a swap sent direct is charged where its fill takes the pool's credit route, the same on
+/// every pool, lender, chain and side, and measured as [`OWN_TOKENS_GAS`] was: a repayment of the
+/// whole debt at Morpho Blue. A route there was measured up to about 155,000 above it, one through
+/// Venus up to about 1,742,000.
+pub(super) const ROUTE_GAS: u64 = 477_872;
 
-/// Where a listing's pair sits in its pool, a gas class: the pool settles its hook pair by one
-/// route and any other pair by another, and a pair without the pool's asset costs other figures
-/// than one with it, and one with it costs by whether the input is the asset.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PairPlace {
-    /// The pool's hook pair: its first listing, its base the pool's token 0 and its quote token 1.
-    HookPair,
-    /// Past the hook pair, the pool's asset (its token 0) the pair's base.
-    PastWithAsset,
-    /// Past the hook pair, neither of the pair's tokens the pool's asset.
-    PastWithoutAsset,
-    /// Past the hook pair, the pool's asset the pair's quote.
-    PastWithAssetAsQuote,
-}
-
-impl PairPlace {
-    /// The place of a pair whose base is the pool's token `base_index` and whose quote its token
-    /// `quote_index`, as `doorView` gives them.
-    pub(super) fn of(base_index: u8, quote_index: u8) -> Self {
-        match (base_index, quote_index) {
-            (0, 1) => Self::HookPair,
-            (0, _) => Self::PastWithAsset,
-            (_, 0) => Self::PastWithAssetAsQuote,
-            _ => Self::PastWithoutAsset,
-        }
-    }
-}
-
-/// On-chain `poolCodeVersion()` answered by the current pool build (`FLAMM.sol`).
-#[cfg(test)]
-pub(super) const POOL_CODE_VERSION_CURRENT: u32 = 5;
-
-/// Direct-fill class gas for one `(poolCodeVersion(), GasChain, PairPlace)` entry,
-/// measured on a fork through `PropAMMExecutor`.
-pub(super) type ClassGasEntry = (u32, GasChain, PairPlace, DirectionGas);
-
-/// Measured direct-fill class gas keyed on the listing pool's on-chain `poolCodeVersion()`.
-///
-/// One class is measured, a pool of version 5's hook pair on Ethereum, through the deployed
-/// `PropAMMExecutor` on a fork of block 26,685,860 holding the front at implementation
-/// `0x846F1436b049bbA0631B8CE17F9FDb7d47468a26`: the least first fill of a listing that reads a
-/// price print (one that reads none costs less) of wstETH/WETH, on a pool with no safety hook,
-/// 0.2 wstETH or 0.25 WETH in, paid from the pool's custody, each its own transaction. Any
-/// missing, unknown, or unmeasured `(poolCodeVersion(), GasChain, PairPlace)` fails closed
-/// (`None`): sent direct, a listing is served only where its caller names its gas
-/// ([`EfficientPropFeedBuilder::credit_listing`]) or its class's
-/// ([`EfficientPropFeedBuilder::class_gas`], which a row here overrides); on Ethereum, through
-/// the fallback router, it is charged that path's figure (`FALLBACK_SWAP_GAS`).
-///
-/// [`EfficientPropFeedBuilder::credit_listing`]:
-/// crate::pamm::protocols::efficient_prop::EfficientPropFeedBuilder::credit_listing
-/// [`EfficientPropFeedBuilder::class_gas`]:
-/// crate::pamm::protocols::efficient_prop::EfficientPropFeedBuilder::class_gas
-pub(super) const CLASS_GAS_TABLE: &[ClassGasEntry] = &[(
-    5,
-    GasChain::Ethereum,
-    PairPlace::HookPair,
-    DirectionGas { sell_base: measured(109_596), buy_base: measured(107_457) },
-)];
-
-/// A measured figure as the table holds it.
-const fn measured(gas: u64) -> NonZeroU64 {
-    match NonZeroU64::new(gas) {
-        Some(gas) => gas,
-        None => panic!("a measured figure is above zero"),
-    }
-}
-
-/// Looks up direct-fill class gas in `table` for `pool_code_version`, `chain`, and `pair`: its
-/// first row of the class. Fails closed (`None`) for `None`, unknown versions, and unmeasured
-/// classes.
-pub(super) fn class_gas_in(
-    table: &[ClassGasEntry],
-    pool_code_version: Option<u32>,
-    chain: GasChain,
-    pair: PairPlace,
-) -> Option<DirectionGas> {
-    let version = pool_code_version?;
-    table
-        .iter()
-        .find(|&&(entry_version, entry_chain, entry_pair, _)| {
-            entry_version == version && entry_chain == chain && entry_pair == pair
-        })
-        .map(|&(_, _, _, gas)| gas)
-}
-
-/// The gas of a credit listing on a pool of one `poolCodeVersion()`, on one chain, whose lender
-/// is of one kind (`venueInfo(uint8)`'s `kind`).
-pub(super) type CreditGasEntry = (u32, GasChain, u8, CreditGas);
-
-/// The measured gas of the credit listings a caller names none for, by their pools' lenders
-/// ([`credit_gas_by_lender`]): the least first fill the pool pays from its own tokens, the least
-/// through that lender in a block where nobody has touched it yet, and the dearest before refunds
-/// and a fifth of it, rounded up to 25,000, whichever token is sold. The figures were measured on
-/// a pool's hook pair; a pair past it needs its own entry
-/// ([`EfficientPropFeedBuilder::credit_listing`]). Each is from a fork, of a listing of credit
-/// mode 2 on a pool with no safety hook, each fill its own transaction:
-///
-/// - Ethereum, Morpho Blue (kind 0): a listing of wstETH/WETH that reads a price print (one that
-///   reads none costs less), the front at implementation
-///   `0x846F1436b049bbA0631B8CE17F9FDb7d47468a26`. The custody fill is of block 26,685,860, through
-///   the deployed `PropAMMExecutor`; the routed ones are of block 26,685,400, the front upgraded to
-///   that implementation on the fork, through this repository's `PropAMMExecutor`. The least route
-///   repays the whole debt, the pool holding some WETH; the dearest fill, 672,392, is a first
-///   borrow on a listing with a spread that switches the pool's fee token, its receiver holding
-///   none of the token it buys.
-/// - BNB Chain, Venus (kind 2): at block 140,838,285, through this repository's `PropAMMExecutor`,
-///   which is not deployed there yet, the front at implementation
-///   `0xb7F96016603788C16ed05E580B7c32B98a9e0ae5`, a listing of USDT/USDC that reads no print. The
-///   least route repays part of the debt; the dearest fill, 2,305,335, is a first borrow that also
-///   makes both Venus markets' reserve payouts.
-///
-/// [`EfficientPropFeedBuilder::credit_listing`]:
-/// crate::pamm::protocols::efficient_prop::EfficientPropFeedBuilder::credit_listing
-pub(super) const CREDIT_GAS_TABLE: &[CreditGasEntry] = &[
-    (5, GasChain::Ethereum, 0, either_way(120_439, 477_872, 825_000)),
-    (5, GasChain::Bnb, 2, either_way(110_950, 1_384_647, 2_775_000)),
-];
-
-/// Measured credit gas as the table holds it, each charge one figure for both directions.
-const fn either_way(custody: u64, route: u64, most_before_refunds: u64) -> CreditGas {
-    let (custody, route) = (measured(custody), measured(route));
-    CreditGas {
-        custody: DirectionGas { sell_base: custody, buy_base: custody },
-        route: Some(DirectionGas { sell_base: route, buy_base: route }),
-        most_before_refunds: Some(measured(most_before_refunds)),
-    }
-}
-
-/// What a credit listing its caller named no gas for is charged on a pool of code version
-/// `version`, by the kinds of the `lenders` to its pair: `rows` are its chain's figures, by version
-/// and kind, and `hooks_gas` the most its pool's safety hooks add, charged on top of each.
-///
-/// A fill its pool's custody pays is charged the version's least; a routed one its lenders' least,
-/// since the front's plan does not say which of them it draws on; and the dearest fill is the
-/// most of theirs. With no lender, or one `rows` has no figures of, neither of the last two is
-/// named, so its custody sizes are quoted alone. `None` where `rows` has none of the version.
-pub(super) fn credit_gas_by_lender(
-    rows: &BTreeMap<(u32, u8), CreditGas>,
-    version: u32,
-    lenders: &[u8],
-    hooks_gas: u64,
-) -> Option<CreditGas> {
-    let custody = rows
-        .iter()
-        .filter(|((of, _), _)| *of == version)
-        .map(|(_, row)| row.custody)
-        .reduce(DirectionGas::least)?;
-    let lenders: Vec<_> = lenders
-        .iter()
-        .map(|kind| rows.get(&(version, *kind)))
-        .collect::<Option<_>>()
-        .unwrap_or_default();
-    let route = lenders
-        .iter()
-        .map(|row| row.route)
-        .reduce(|a, b| Some(a?.least(b?)));
-    let most = lenders
-        .iter()
-        .map(|row| row.most_before_refunds)
-        .reduce(|a, b| Some(a?.max(b?)));
-    Some(CreditGas {
-        custody: custody.plus(hooks_gas),
-        route: route
-            .flatten()
-            .map(|route| route.plus(hooks_gas)),
-        most_before_refunds: most
-            .flatten()
-            .map(|most| most.saturating_add(hooks_gas)),
-    })
-}
-
-/// One gas figure each direction: selling base for quote, and buying base with quote.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DirectionGas {
-    /// Gas charged for a fill selling the listing's base token for its quote token.
-    pub sell_base: NonZeroU64,
-    /// Gas charged for a fill buying the listing's base token with its quote token.
-    pub buy_base: NonZeroU64,
-}
-
-impl DirectionGas {
-    /// Each figure with `gas` more.
-    pub(super) fn plus(self, gas: u64) -> Self {
-        Self {
-            sell_base: self.sell_base.saturating_add(gas),
-            buy_base: self.buy_base.saturating_add(gas),
-        }
-    }
-
-    /// The lesser of the two each direction.
-    fn least(self, other: Self) -> Self {
-        Self {
-            sell_base: self.sell_base.min(other.sell_base),
-            buy_base: self.buy_base.min(other.buy_base),
-        }
-    }
-
-    fn of(&self, direction: SwapDirection) -> u64 {
-        match direction {
-            SwapDirection::BaseToQuote => self.sell_base.get(),
-            SwapDirection::QuoteToBase => self.buy_base.get(),
-        }
-    }
-}
-
-/// What a custody fill spends more where its pool holds none of the token the fill pays into it:
-/// the token writes the pool's balance from zero (22,100 gas for a first write of a cold slot,
-/// against the 5,000 of a later one), and the balance stays, so no refund comes back. Measured on
-/// Ethereum on 24 Nov, the same fill with the pool holding none and some: 17,068 on a custody
-/// fill buying wstETH with WETH, 17,100 on one selling wstETH for USDC, and 16,964 the least seen.
-/// Every measured figure is of a pool holding some of both tokens; a read that finds it holding
-/// none of a custody fill's input adds this, so that the sum is never over what such a fill
-/// spends. A routed fill is charged nothing more: where the token it borrows passes through a
-/// pool holding none of it, the balance is written from zero and cleared again, and the refund
-/// gives all but about 1,900 back (a routed sale of the first pool's wstETH/WETH listing: 17,028
-/// more before refunds, 15,100 more refunded); a routed buy whose input stays in such a pool
-/// spends about 17,100 to 18,500 more than it is charged. The write and the clear are priced by
-/// the storage rules Base, BNB Chain, Arbitrum and Robinhood share with Ethereum (EIP-2929 and
-/// EIP-3529), so it is added on every chain.
-pub(super) const FIRST_BALANCE_WRITE_GAS: u64 = 16_964;
-
-/// What the largest size a side's custody fills may earn back beyond its class's refund: where
-/// that fill takes the pool's whole balance of the output, the balance is cleared, and each slot
-/// cleared refunds 4,800. Measured on Ethereum on 24 Nov on the two served samples that emptied
-/// their pool: 4,800 (a wstETH/WETH buy taking the pool's last wstETH) and 9,600 (a wstETH/USDC
-/// sale taking its last USDC). The state takes the larger off the charge of each side's largest
-/// custody size alone, whether or not that fill empties the pool, so that no charge is over what
-/// such a fill costs its transaction; a size under it leaves a balance and earns nothing more.
-/// Taken off on every chain, as [`FIRST_BALANCE_WRITE_GAS`] is added.
-pub(super) const LAST_CUSTODY_FILL_REFUND: u64 = 9_600;
+/// What one swap's call adds to a transaction's gas limit, named by every book
+/// (`gas_limit_addition`): the dearest call measured on any route, 2,305,335 before refunds for a
+/// first borrow through Venus on BNB Chain, and half of it, rounded up to 50,000. The half covers
+/// what each nested call holds back of the gas it is given, a pool's safety hooks, and the fallback
+/// router's quotes.
+pub(super) const GAS_LIMIT_ADDITION: u64 = 3_500_000;
 
 /// What a swap of a component settling through Tycho's fallback router is charged, whichever its
 /// listing: the least a transaction pays on either of the router's two branches, less what
@@ -324,31 +79,29 @@ pub(super) const FALLBACK_SWAP_GAS: u64 =
     105_181 - FALLBACK_ROUTER_OVERHEAD_GAS - FALLBACK_V3_QUOTE_GAS;
 
 /// What tycho-execution's gas estimator adds for every `fallback:` component, the router's own
-/// work: [`FALLBACK_SWAP_GAS`] and [`GasOutlook::expected`] are stated less it.
+/// work: [`FALLBACK_SWAP_GAS`] and [`EfficientPropState::expected_gas`] are stated less it.
 pub(super) const FALLBACK_ROUTER_OVERHEAD_GAS: u64 = 40_000;
 
 /// What tycho-execution's gas estimator adds beside [`FALLBACK_ROUTER_OVERHEAD_GAS`] for the
 /// router's quote of a Uniswap V2 pair to fall back on (`fallback_quote_gas`), the least of the
-/// fallback protocols measured: [`FALLBACK_SWAP_GAS`] and [`GasOutlook::expected`] are stated
-/// less it or [`FALLBACK_V3_QUOTE_GAS`].
+/// fallback protocols measured: [`EfficientPropState::expected_gas`] is stated less it.
 pub(super) const FALLBACK_V2_QUOTE_GAS: u64 = 8_000;
 
 /// The same for a Uniswap V3 pool on Ethereum, which the router quotes through its static quoter.
 pub(super) const FALLBACK_V3_QUOTE_GAS: u64 = 30_000;
 
 /// What a fill at the door spends more through the fallback router than sent direct, the least
-/// and the most measured: the router's quotes of the door and of the pool, and its own work (see
-/// [`FALLBACK_SWAP_GAS`]).
-pub(super) const FALLBACK_DOOR_FILL_EXTRA_GAS: (u64, u64) = (48_794, 74_415);
+/// measured (the most is 74,415): the router's quotes of the door and of the pool, and its own
+/// work (see [`FALLBACK_SWAP_GAS`]).
+pub(super) const FALLBACK_DOOR_FILL_EXTRA_GAS: u64 = 48_794;
 
-/// The front implementations [`FALLBACK_SWAP_GAS`], [`FALLBACK_DOOR_FILL_EXTRA_GAS`],
-/// [`FIRST_BALANCE_WRITE_GAS`], [`LAST_CUSTODY_FILL_REFUND`] and [`CUSTODY_FILL_REFUND`] were
+/// The front implementations [`FALLBACK_SWAP_GAS`] and [`FALLBACK_DOOR_FILL_EXTRA_GAS`] were
 /// measured on, through the fallback executor and router tycho-execution's config names now.
 /// Empty: those figures are of the earlier build, through an executor and a router config has
 /// replaced, and none was measured on the front this integration reads. A feed through the
-/// fallback router builds only for a deployment whose implementations are all listed here, so add
-/// one with figures measured on that build through the configured executor and router, not
-/// before.
+/// fallback router builds only for a deployment that names its implementations, all of them listed
+/// here, so add one with figures measured on that build through the configured executor and router,
+/// not before.
 pub(super) const FALLBACK_MEASURED_ON: &[Address] = &[];
 
 /// Whether the fallback router's gas figures were measured on `implementation`
@@ -366,200 +119,6 @@ fn is_the_fake_front(implementation: &Address) -> bool {
 #[cfg(not(test))]
 fn is_the_fake_front(_implementation: &Address) -> bool {
     false
-}
-
-/// What a custody fill's call uses before its transaction ends beyond what it costs it: the
-/// refund counter of every custody fill traced, the router's transfer writing the door's balance
-/// of the input from zero and the fill clearing it.
-pub(super) const CUSTODY_FILL_REFUND: u64 = 19_900;
-
-/// What a listing's fills were measured to cost beside the charge of each swap, published with
-/// its book (`expected_gas`, `gas_limit_addition`). A charge is a floor: never above what the
-/// fill costs its transaction, so on the fallback path it is the cheaper branch's. These two say
-/// what to rank and to size by, and each is left out where no figure measured on the listing
-/// states it: a figure is neither under nor over what was measured, on any chain.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct GasOutlook {
-    /// What a fill the pool's custody pays is measured to cost its transaction, in the charge's
-    /// own terms (beside what tycho-execution's estimator adds): the dearer direction's. Sent
-    /// direct that is the charge of that direction. Through the fallback router it is at least
-    /// that fill and the least of the router's additions, less the least the estimator adds
-    /// ([`FALLBACK_ROUTER_OVERHEAD_GAS`] and [`FALLBACK_V2_QUOTE_GAS`]), so that with what it adds
-    /// on either kind of pool measured it stays within the door fills measured through the
-    /// router. `None` on a listing with a credit mode sent direct,
-    /// whose routed fills cost several times a custody fill (each swap's charge is its own
-    /// path's figure), and through the fallback router for a listing with no figure of its own.
-    pub expected: Option<u64>,
-    /// What one swap's call adds to a transaction's gas limit: the dearest fill the listing has a
-    /// figure for, before refunds, what an empty receiver adds ([`RECEIVER_FIRST_WRITE_GAS`]), and
-    /// a quarter on top of both, the headroom the calls' forwarding needs (see the module doc of
-    /// `efficient_prop`, Gas). That fill, sent direct: the custody fill and its refund, or the
-    /// dearest fill the listing's gas names where that is more
-    /// ([`CreditGas::most_before_refunds`]); on a listing with a credit mode, that dearest fill
-    /// alone, whatever the size and whether or not its book serves a routed size, and `None` where
-    /// its gas names none. Through the fallback router: the same fill as sent direct and the most
-    /// of the router's additions, `None` for a listing with no figure of its own, and nothing in
-    /// it for the pool a solver names to fall back on.
-    pub limit: Option<u64>,
-}
-
-/// The most a fill spends beyond its figure where its receiver holds none of the output, as the
-/// Tycho router does: the token writes the receiver's balance from zero for 20,000, and 2,100
-/// more where nothing in the transaction has read that slot, as on a solver's own call of the
-/// door, against the 2,900 every figure counts for a receiver that held some and was read. The
-/// feed can't know the receiver, so each gas limit counts it, and no charge does. A token that
-/// writes more than its balance for a new holder needs its dearest fill measured with a receiver
-/// holding none ([`CreditGas::most_before_refunds`]).
-const RECEIVER_FIRST_WRITE_GAS: u64 = 20_000 + 2_100 - 2_900;
-
-/// The gas limit of a fill using `gas` before refunds: that, [`RECEIVER_FIRST_WRITE_GAS`] and a
-/// quarter on top of both, rounded up.
-const fn with_headroom(gas: u64) -> u64 {
-    let gas = gas.saturating_add(RECEIVER_FIRST_WRITE_GAS);
-    gas.saturating_add(gas.div_ceil(4))
-}
-
-/// The gas a credit listing's fills are charged, measured on that listing's own pool, or on one
-/// that borrows from the same lender ([`EfficientPropFeedBuilder::class_credit_gas`]): one figure
-/// for a fill its pool's custody fills, and one for a fill through the pool's credit route, each
-/// direction. Measure each with real transactions through the chain's `PropAMMExecutor`, as the
-/// Ethereum figures were (the gas of the executor's `swap` frame, the door's `swap` call and
-/// what it calls, not the router call and not the transaction, less the refund its transaction
-/// earns as a single fill, read from a trace of that transaction), on the chain the listing is
-/// served on: a custody fill of each side, and a routed one of each side, each on a pool holding
-/// some of both tokens (`FIRST_BALANCE_WRITE_GAS` is added to a custody fill where it holds none
-/// of the input). On the first Ethereum pool's wstETH/WETH listing (credit mode 2, Morpho Blue,
-/// measured 24 Nov on a fork of the deployed contracts): custody 117,990 selling wstETH and 113,508
-/// buying it (137,890 and 133,408 before a refund of 19,900), route 824,095 and 932,904 (908,514
-/// and 1,017,323 before refunds of 84,400, each less 19 for the difference between the two meters
-/// used). Each is the least seen over the states run: no loan and a loan open, the pool holding
-/// none of the borrowed token (925,553 to 925,593 before a refund of 99,500) and some of it, a
-/// route the pool's custody covers in part, which is the cheapest. A purchase of wstETH past
-/// custody repays what the pool owes in WETH: owing, it spends 1,045,623 (1,134,823 before a
-/// refund of 89,200) up to the debt; owing nothing, the door refuses it (`NotEnoughDepth` in the
-/// fill) but for the first 0.0104 wstETH past custody (951,411), and the feed quotes only the
-/// sizes the door answers. Name the least figure
-/// measured: a charge is never to be over what a first fill in a fresh block pays, and where a
-/// pool's route may draw at more than one lender, the cheaper lender's figure. Measure again
-/// when the pool's settings change: a route spends less after some of them. A solver's gas
-/// limit is another matter: it is sized from the gas before refunds (about 0.93M selling and
-/// 1.04M to 1.13M buying on that listing) and must cover the route on any listing that has one:
-/// a size sampled inside custody fills through the route where another fill takes the pool's
-/// balance first, at several times the gas. A route also spends what its own pool adds (a third
-/// token, a rate ceiling or a pair cap on the lender), which figures measured on one pool leave
-/// out of another's charge. In credit mode 2, a pool past its first borrow
-/// routes every bid until a flush proves it debt-free, so its bids cost the route's figure for most
-/// of its life. In mode 3 every size the pool's switches let route is routed, those its custody
-/// fills whole too, which draw nothing at the lender: name a mode 3 listing's route figures from
-/// a routed fill its custody covers whole, so that no size is charged above its fill. A fill
-/// that borrows or repays then spends more than it is charged, as the next lines say.
-/// One route figure a side stands for every path the route takes (a borrow, a repay, the pool's
-/// first borrow): a dearer path is under-charged, which the figure's measurement states.
-///
-/// [`EfficientPropFeedBuilder::class_credit_gas`]:
-/// crate::pamm::protocols::efficient_prop::EfficientPropFeedBuilder::class_credit_gas
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CreditGas {
-    /// Gas charged for a fill paid from the pool's custody, each direction.
-    pub custody: DirectionGas,
-    /// Gas charged for a fill routed through the pool's credit route, each direction, or `None`
-    /// where none was measured, as none can be while the listing's credit path is off. A listing
-    /// with a credit mode is then quoted only the sizes the front's plan pays from its pool's
-    /// balance at every moment sampled, and nothing from the first routed size up. Such a size
-    /// may still route when it lands, where the balance falls first: with the credit path off
-    /// that fill reverts, and with it on it costs more than it was charged. A listing in no
-    /// credit mode is never charged this pair.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub route: Option<DirectionGas>,
-    /// The dearest fill measured on the listing, before refunds: what its call used on the
-    /// dearest path and pool state seen, either direction (on the first pool's listing
-    /// 1,134,823, a purchase repaying what the pool owes). The charges are the least figures; a
-    /// gas limit is sized from this one, so the book of a listing with a credit mode names a
-    /// limit (`gas_limit_addition`) only where its gas names it, and the book of a listing in no
-    /// credit mode sizes its limit from it where it is over the custody fill and its refund.
-    /// Measure it with a receiver holding some of the output, whose first balance each limit adds,
-    /// or, for a token that writes more than that balance for a new holder, one holding none.
-    /// Never under the dearest of the charges named and the least refund
-    /// (`Self::least_before_refunds`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub most_before_refunds: Option<NonZeroU64>,
-}
-
-impl CreditGas {
-    /// The dearest of the charges named.
-    pub(super) fn dearest_charge(&self) -> u64 {
-        [Some(self.custody), self.route]
-            .into_iter()
-            .flatten()
-            .flat_map(|pair| [pair.sell_base, pair.buy_base])
-            .max()
-            .map_or(0, NonZeroU64::get)
-    }
-
-    /// The least a fill before refunds can be named: the dearest of the charges named, and the
-    /// 19,900 every fill traced is refunded ([`CUSTODY_FILL_REFUND`]; a routed fill is refunded
-    /// more). A charge is net of its refund, so no fill before refunds is under this.
-    pub(super) fn least_before_refunds(&self) -> u64 {
-        self.dearest_charge()
-            .saturating_add(CUSTODY_FILL_REFUND)
-    }
-
-    /// The dearest fill before refunds this gas names, where it names one that can be one: none
-    /// where the figure is under [`Self::least_before_refunds`], which the text form refuses and
-    /// a value built in code or read from JSON may still hold.
-    fn dearest_before_refunds(&self) -> Option<u64> {
-        self.most_before_refunds
-            .map(NonZeroU64::get)
-            .filter(|most| *most >= self.least_before_refunds())
-    }
-}
-
-impl std::str::FromStr for CreditGas {
-    type Err = String;
-
-    /// Reads `custody sell:custody buy:route sell:route buy`, four gas figures above zero: a
-    /// custody fill selling base and buying it, then a routed fill selling base and buying it.
-    /// A route never measured is `-` in both its places, never a zero ([`Self::route`]). A
-    /// fifth, where given, is the dearest fill measured on the listing before refunds
-    /// ([`Self::most_before_refunds`]), refused where it is under the dearest of the charges
-    /// named and the 19,900 every fill is refunded: a charge is net of its refund.
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let figures: Vec<_> = text.split(':').map(str::trim).collect();
-        let (custody, route, most) = match figures[..] {
-            [sell, buy, route_sell, route_buy] => ((sell, buy), (route_sell, route_buy), None),
-            [sell, buy, route_sell, route_buy, most] => {
-                ((sell, buy), (route_sell, route_buy), Some(most))
-            }
-            _ => {
-                return Err(format!(
-                    "{text} is not four gas figures, custody sell:custody buy:route sell:route \
-                     buy, or five with the dearest fill before refunds"
-                ))
-            }
-        };
-        let figure = |figure: &str| {
-            figure
-                .parse::<NonZeroU64>()
-                .map_err(|e| format!("{figure} is not a gas figure above zero: {e}"))
-        };
-        let pair = |(sell, buy): (&str, &str)| -> Result<DirectionGas, String> {
-            Ok(DirectionGas { sell_base: figure(sell)?, buy_base: figure(buy)? })
-        };
-        let gas = Self {
-            custody: pair(custody)?,
-            route: if route == ("-", "-") { None } else { Some(pair(route)?) },
-            most_before_refunds: most.map(figure).transpose()?,
-        };
-        let least = gas.least_before_refunds();
-        match gas.most_before_refunds {
-            Some(most) if most.get() < least => Err(format!(
-                "{most} is under {least}, the dearest of the four charges and the \
-                 {CUSTODY_FILL_REFUND} every fill is refunded, so it is not the dearest fill \
-                 before refunds"
-            )),
-            _ => Ok(gas),
-        }
-    }
 }
 
 /// The moment a side stops quoting: on this process's monotonic clock, and the wall clock's Unix
@@ -664,8 +223,8 @@ pub struct PricedBlock {
 /// most the listing filled. A fill is the door's all or nothing, so the state after a swap quotes
 /// nothing: the listing's next quote depends on how the fill moved the front, which was not
 /// sampled. On a credit listing it quotes nothing between the largest size its pool's custody
-/// fills and the smallest its credit route was sampled at, and charges each fill the configured
-/// gas of its path ([`CreditGas`]).
+/// fills and the smallest its credit route was sampled at. A fill is charged one of two fixed gas
+/// figures, by the path it takes.
 #[derive(Clone, derive_more::Debug, PartialEq, Serialize, Deserialize)]
 pub struct EfficientPropState {
     pub(super) base_token: Token,
@@ -678,29 +237,6 @@ pub struct EfficientPropState {
     /// Selling quote for base.
     #[debug("{{ most: {:?} }}", ask.last())]
     pub(super) ask: Ladder,
-    /// What a fill reads besides the word, a gas class.
-    pub(super) reads: FillReads,
-    /// Where the listing's pair sits in its pool, a gas class.
-    pub(super) pair: PairPlace,
-    /// The chain the listing's fills land on.
-    pub(super) gas_chain: GasChain,
-    /// The listing pool's on-chain `poolCodeVersion()`, which its class gas is keyed on
-    /// ([`class_gas_in`]).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) pool_code_version: Option<u32>,
-    /// The gas named for the listing's fills, else its class's, which every swap of it is charged
-    /// by the path its size takes (on a credit listing, required). Absent from the serialized
-    /// state of a listing with neither.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) credit: Option<CreditGas>,
-    /// Whether the listing's pool held none of the base token when the listing was read, and so
-    /// a custody fill paying it in is charged [`FIRST_BALANCE_WRITE_GAS`] more. Absent from the
-    /// serialized state where it held some.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(super) pool_lacks_base: bool,
-    /// The same for the quote token.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(super) pool_lacks_quote: bool,
     /// Whether the state's component settles through Tycho's fallback router, and so every swap
     /// is charged [`FALLBACK_SWAP_GAS`]. Absent from the serialized state where it does not.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -725,17 +261,12 @@ pub struct EfficientPropState {
 }
 
 impl EfficientPropState {
-    #[expect(clippy::too_many_arguments, reason = "one argument per field the feed reads")]
     pub(super) fn new(
         base_token: Token,
         quote_token: Token,
         door: Bytes,
         bid: Ladder,
         ask: Ladder,
-        reads: FillReads,
-        pair: PairPlace,
-        gas_chain: GasChain,
-        credit: Option<CreditGas>,
     ) -> Self {
         Self {
             base_token,
@@ -743,13 +274,6 @@ impl EfficientPropState {
             door,
             bid,
             ask,
-            reads,
-            pair,
-            gas_chain,
-            pool_code_version: None,
-            credit,
-            pool_lacks_base: false,
-            pool_lacks_quote: false,
             through_fallback: false,
             bid_until: None,
             ask_until: None,
@@ -769,21 +293,6 @@ impl EfficientPropState {
     /// stands.
     pub fn priced_block(&self) -> Option<&PricedBlock> {
         self.priced_block.as_deref()
-    }
-
-    /// This state, of a pool answering `pool_code_version` to `poolCodeVersion()`.
-    pub(super) fn with_pool_code_version(mut self, pool_code_version: Option<u32>) -> Self {
-        self.pool_code_version = pool_code_version;
-        self
-    }
-
-    /// This state, charging a custody fill that pays in a token its pool holds none of
-    /// [`FIRST_BALANCE_WRITE_GAS`] more: `base` and `quote` are whether the pool held none of each
-    /// when the listing was read.
-    pub(super) fn with_pool_lacking(mut self, base: bool, quote: bool) -> Self {
-        self.pool_lacks_base = base;
-        self.pool_lacks_quote = quote;
-        self
     }
 
     /// This state, charged as a component settling through Tycho's fallback router where
@@ -852,137 +361,38 @@ impl EfficientPropState {
         bid + ask
     }
 
-    /// Whether every fill of this state has a figure to be charged: a feed serves no state
-    /// without one.
-    pub(super) fn has_gas(&self) -> bool {
-        self.through_fallback || self.credit.is_some()
+    /// The gas charged for a swap whose fill takes `path`: through the fallback router
+    /// [`FALLBACK_SWAP_GAS`], else the path's fixed figure.
+    fn gas(&self, path: FillPath) -> BigUint {
+        BigUint::from(match path {
+            _ if self.through_fallback => FALLBACK_SWAP_GAS,
+            FillPath::Custody => OWN_TOKENS_GAS,
+            FillPath::Route => ROUTE_GAS,
+        })
     }
 
-    /// The gas charged for a swap of `amount` in `direction` whose fill takes `path`, less
-    /// [`LAST_CUSTODY_FILL_REFUND`] at the side's largest custody size: through the fallback
-    /// router [`FALLBACK_SWAP_GAS`], else the listing's configured figure for that path. Fails for
-    /// a fill with no figure, which no feed makes: a state with no gas named.
-    fn gas(
-        &self,
-        direction: SwapDirection,
-        path: FillPath,
-        amount: U256,
-    ) -> Result<BigUint, SimulationError> {
-        if self.through_fallback {
-            return Ok(BigUint::from(FALLBACK_SWAP_GAS));
-        }
-        let Some(gas) = self.door_fill_gas(direction, path) else {
-            return Err(SimulationError::FatalError(match path {
-                FillPath::Custody => "an Efficient PropAMM listing's state has no gas named to \
-                                      charge it"
-                    .into(),
-                FillPath::Route => "an Efficient PropAMM side fills through a credit route, but \
-                                    its state has no credit gas to charge it"
-                    .into(),
-            }));
-        };
-        // The largest size custody fills may take the pool's whole balance of the output, which
-        // clears it and earns the transaction more back (every figure is net of refunds).
-        let cleared = if path == FillPath::Custody &&
-            self.side(direction)
-                .is_custody_most(amount)
-        {
-            LAST_CUSTODY_FILL_REFUND
+    /// What a fill the pool pays from its own tokens is expected to cost its transaction, beside
+    /// what tycho-execution's estimator adds, published with the book (`expected_gas`). Through the
+    /// fallback router it is that fill at the door and the least of the router's additions, over
+    /// the charge, which is the cheaper branch's. `None` on a listing with a credit mode, where
+    /// `credit_mode`: its routed fills cost several times the others, whichever sizes the book
+    /// serves, since the front sends any size through the route where another fill took the pool's
+    /// balance first.
+    pub(super) fn expected_gas(&self, credit_mode: bool) -> Option<u64> {
+        let router = if self.through_fallback {
+            FALLBACK_DOOR_FILL_EXTRA_GAS - FALLBACK_ROUTER_OVERHEAD_GAS - FALLBACK_V2_QUOTE_GAS
         } else {
             0
         };
-        Ok(BigUint::from(gas.saturating_sub(cleared)))
+        (!credit_mode).then_some(OWN_TOKENS_GAS + router)
     }
 
-    /// What a fill at the door in `direction` taking `path` costs its transaction sent direct:
-    /// the listing's figure for that path, and [`FIRST_BALANCE_WRITE_GAS`] where a custody fill
-    /// pays into a pool holding none of its input. `None` for a fill with no figure.
-    fn door_fill_gas(&self, direction: SwapDirection, path: FillPath) -> Option<u64> {
-        let gas = match path {
-            FillPath::Custody => self.credit?.custody.of(direction),
-            FillPath::Route => self.credit?.route?.of(direction),
-        };
-        // A fill inside custody pays its input into the pool, where it stays. A routed one moves
-        // its tokens through the pool: a balance written from zero is cleared again and most of
-        // the write is refunded, so nothing is added.
-        let first_writes = match (path, direction) {
-            (FillPath::Custody, SwapDirection::BaseToQuote) => u64::from(self.pool_lacks_base),
-            (FillPath::Custody, SwapDirection::QuoteToBase) => u64::from(self.pool_lacks_quote),
-            (FillPath::Route, _) => 0,
-        };
-        Some(gas.saturating_add(first_writes.saturating_mul(FIRST_BALANCE_WRITE_GAS)))
-    }
-
-    /// What the listing's fills were measured to cost beside each swap's charge
-    /// ([`GasOutlook`]), on a listing with a credit mode where `credit_mode`, whether or not
-    /// this book serves a routed size: the front sends a size sampled inside custody through the
-    /// pool's credit route too, where another fill takes the pool's balance first. Neither
-    /// figure for a listing with no gas named, its own or its class's.
-    pub(super) fn gas_outlook(&self, credit_mode: bool) -> GasOutlook {
-        let Some(custody) = [SwapDirection::BaseToQuote, SwapDirection::QuoteToBase]
-            .into_iter()
-            .filter_map(|direction| self.door_fill_gas(direction, FillPath::Custody))
-            .max()
-        else {
-            return GasOutlook::default();
-        };
-        // A custody fill before its refund, and the dearest fill the listing's gas names where
-        // it names one: the larger, since the custody figure counts a first write into a pool
-        // holding none of the input and the named one is measured on the pool as it stood.
-        let custody_fill = custody.saturating_add(CUSTODY_FILL_REFUND);
-        let named = self
-            .credit
-            .and_then(|credit| credit.dearest_before_refunds())
-            .map(|named| named.max(custody_fill));
-        if self.through_fallback {
-            let (least, most) = FALLBACK_DOOR_FILL_EXTRA_GAS;
-            return GasOutlook {
-                expected: Some(
-                    custody
-                        .saturating_add(least)
-                        .saturating_sub(FALLBACK_ROUTER_OVERHEAD_GAS)
-                        .saturating_sub(FALLBACK_V2_QUOTE_GAS),
-                ),
-                limit: Some(with_headroom(
-                    named
-                        .unwrap_or(custody_fill)
-                        .saturating_add(most),
-                )),
-            };
-        }
-        if credit_mode {
-            // The custody figure is a seventh of what a routed fill costs, and the route's
-            // charges are the least seen: neither sizes this book. Its limit is the dearest fill
-            // measured on the listing where its gas names one, and nothing where it names none
-            // or names less than a fill before refunds can be.
-            return GasOutlook { expected: None, limit: named.map(with_headroom) };
-        }
-        // A listing in no credit mode fills from custody alone. Its gas may still name a dearer
-        // fill than the custody figure and the refund (a stock token's module, whose reads cost
-        // what its token's state costs), and the limit is then sized from that one.
-        GasOutlook {
-            expected: Some(custody),
-            limit: Some(with_headroom(named.unwrap_or(custody_fill))),
-        }
-    }
-
-    /// The fill handed back beside a refusal, `amount` for `output`, at the gas of its `path`:
-    /// none where the ladder has nothing to hand back, an output of zero.
-    fn handed_back(
-        &self,
-        direction: SwapDirection,
-        amount: U256,
-        output: U256,
-        path: FillPath,
-    ) -> Result<Option<GetAmountOutResult>, SimulationError> {
-        if output.is_zero() {
-            return Ok(None);
-        }
-        Ok(Some(GetAmountOutResult::new(
-            u256_to_biguint(output),
-            self.gas(direction, path, amount)?,
-            Box::new(self.spent()),
-        )))
+    /// The fill handed back beside a refusal, `output` at the gas of its `path`: none where the
+    /// ladder has nothing to hand back, an output of zero.
+    fn handed_back(&self, output: U256, path: FillPath) -> Option<GetAmountOutResult> {
+        (!output.is_zero()).then(|| {
+            GetAmountOutResult::new(u256_to_biguint(output), self.gas(path), Box::new(self.spent()))
+        })
     }
 
     /// The state after a fill: the same pair, quoting nothing.
@@ -1221,7 +631,7 @@ impl ProtocolSim for EfficientPropState {
         match self.side(direction).quote(asked) {
             Ok((output, path)) => Ok(GetAmountOutResult::new(
                 u256_to_biguint(output),
-                self.gas(direction, path, asked)?,
+                self.gas(path),
                 Box::new(self.spent()),
             )),
             // The side's limit, attached as the partial result a ladder hands back, at the gas of
@@ -1232,7 +642,7 @@ impl ProtocolSim for EfficientPropState {
                         "Pool has not enough liquidity to support complete swap. Input amount: \
                          {amount_in}, consumed amount: {most}"
                     ),
-                    self.handed_back(direction, most, amount_out, path)?,
+                    self.handed_back(amount_out, path),
                 ))
             }
             // Between a credit side's custody and its route nothing is quoted: the most of the
@@ -1246,7 +656,7 @@ impl ProtocolSim for EfficientPropState {
                          starts at {route_least}. Input amount: {amount_in}, consumed amount: \
                          {custody_most}"
                     ),
-                    self.handed_back(direction, custody_most, custody_out, FillPath::Custody)?,
+                    self.handed_back(custody_out, FillPath::Custody),
                 ))
             }
             Err(refusal) => Err(refusal.into()),
@@ -1382,24 +792,16 @@ impl ProtocolSim for EfficientPropState {
 
 #[cfg(test)]
 mod tests {
-    use alloy::primitives::{address, Address, U256};
     use num_traits::ToPrimitive;
     use rstest::rstest;
 
     use super::*;
     use crate::pamm::protocols::efficient_prop::test_support::{
-        credit_gas, direction_gas, named_gas, token, usdc, weth, weth_usdc_credit_state,
-        weth_usdc_state,
+        usdc, weth, weth_usdc_credit_state, weth_usdc_state,
     };
 
     fn amount(value: u64) -> BigUint {
         BigUint::from(value)
-    }
-
-    /// [`weth_usdc_state`] with [`named_gas`] named for its listing, as on Base every served
-    /// listing is.
-    fn named_state() -> EfficientPropState {
-        EfficientPropState { credit: Some(named_gas()), ..weth_usdc_state() }
     }
 
     /// The WETH/USDC fixture sells 0.5 WETH for 1,499 USDC and 1 WETH for 2,990 USDC.
@@ -1413,98 +815,78 @@ mod tests {
         #[case] amount_in: u64,
         #[case] expected: u64,
     ) {
-        let state = named_state();
+        let state = weth_usdc_state();
 
         let result = state
             .get_amount_out(amount(amount_in), &weth(), &usdc())
             .unwrap();
 
         assert_eq!(result.amount, amount(expected));
-        let named = named_gas().custody.sell_base.get();
-        let cleared =
-            if amount_in == 1_000_000_000_000_000_000 { LAST_CUSTODY_FILL_REFUND } else { 0 };
-        assert_eq!(result.gas, amount(named - cleared));
+        assert_eq!(result.gas, amount(96_744));
     }
 
     #[test]
     fn buying_base_quotes_the_ask() {
-        let state = named_state();
+        let state = weth_usdc_state();
 
         let result = state
             .get_amount_out(amount(3_010_000_000), &usdc(), &weth())
             .unwrap();
 
         assert_eq!(result.amount, amount(1_000_000_000_000_000_000));
-        assert_eq!(
-            result.gas,
-            amount(named_gas().custody.buy_base.get() - LAST_CUSTODY_FILL_REFUND)
-        );
+        assert_eq!(result.gas, amount(96_744));
     }
 
-    /// On Base no fill of the deployed build was measured: a state is charged the gas named for
-    /// its listing whatever its fill reads and wherever its pair sits, and with none named it has
-    /// no figure, refuses every swap, and is left out by the feed.
+    /// Every fill measured through `PropAMMExecutor`, each the first of its block and its own
+    /// transaction, by the class of its listing: the least net of its refund, and the dearest call
+    /// before it. No class is charged above its least, and the one gas limit covers every dearest
+    /// and the most the fallback router adds to one, 74,415.
     #[rstest]
-    fn on_base_only_named_gas_is_charged(
-        #[values(FillReads::Word, FillReads::Source, FillReads::GuardedSource)] reads: FillReads,
-        #[values(
-            PairPlace::HookPair,
-            PairPlace::PastWithAsset,
-            PairPlace::PastWithoutAsset,
-            PairPlace::PastWithAssetAsQuote
-        )]
-        pair: PairPlace,
-        #[values(true, false)] named: bool,
+    #[case::reading_no_price_on_ethereum(FillPath::Custody, 96_744, 134_257)]
+    #[case::reading_a_price_print_on_ethereum(FillPath::Custody, 107_457, 159_216)]
+    #[case::of_a_credit_mode_on_ethereum(FillPath::Custody, 117_667, 187_070)]
+    #[case::of_three_safety_hooks_on_ethereum(FillPath::Custody, 321_137, 529_512)]
+    #[case::of_a_credit_mode_on_bnb_chain(FillPath::Custody, 110_950, 180_326)]
+    #[case::through_morpho_blue(FillPath::Route, 477_872, 672_392)]
+    #[case::through_morpho_blue_with_three_safety_hooks(FillPath::Route, 587_899, 842_251)]
+    #[case::through_venus(FillPath::Route, 1_384_647, 2_305_335)]
+    fn the_fixed_gas_figures_hold_for_every_fill_measured(
+        #[case] path: FillPath,
+        #[case] least: u64,
+        #[case] dearest: u64,
     ) {
-        let mut state = named_state();
-        state.reads = reads;
-        state.pair = pair;
-        if !named {
-            state.credit = None;
-        }
-
-        let selling = state.get_amount_out(amount(500_000_000_000_000_000), &weth(), &usdc());
-        let buying = state.get_amount_out(amount(1_505_000_000), &usdc(), &weth());
-
-        assert_eq!(state.gas_chain, GasChain::Base);
-        assert_eq!(state.has_gas(), named);
-        if named {
-            assert_eq!(
-                (selling.unwrap().gas, buying.unwrap().gas),
-                (amount(95_825), amount(96_239))
-            );
-        } else {
-            assert!(matches!(selling, Err(SimulationError::FatalError(_))), "{selling:?}");
-            assert!(matches!(buying, Err(SimulationError::FatalError(_))), "{buying:?}");
-        }
+        assert!(weth_usdc_state().gas(path) <= amount(least));
+        assert!(GAS_LIMIT_ADDITION >= dearest + 74_415);
     }
 
-    /// On Ethereum no pair has a figure of this crate's own: a listing with no gas named is refused
-    /// by the state and left out by the feed, whatever its pair and its place, sent direct.
-    /// Through the fallback router every listing is charged the one figure of that path.
+    /// Through the fallback router every swap is charged the one figure of that path: the least
+    /// measured on a V3 pool, 105,181, less the 40,000 and the 30,000 the gas estimator adds.
+    #[test]
+    fn a_swap_through_the_fallback_router_is_charged_that_paths_figure() {
+        let state = weth_usdc_state().with_fallback_router(true);
+
+        let swap = state
+            .get_amount_out(amount(500_000_000_000_000_000), &weth(), &usdc())
+            .unwrap();
+
+        assert_eq!(swap.gas, amount(35_181));
+    }
+
+    /// A book names what a swap is expected to cost where one figure says it: a listing with no
+    /// credit mode, sent direct, or through the fallback router (96,744 + 48,794 at its door, less
+    /// the 40,000 and the 8,000 the gas estimator adds at the least).
     #[rstest]
-    fn on_ethereum_a_listing_with_no_gas_named_is_charged_only_through_the_fallback_router(
-        #[values(FillReads::Word, FillReads::Source, FillReads::GuardedSource)] reads: FillReads,
-        #[values(PairPlace::HookPair, PairPlace::PastWithAsset)] pair: PairPlace,
+    #[case::sent_direct(false, false, Some(96_744))]
+    #[case::through_the_fallback_router(true, false, Some(97_538))]
+    #[case::of_a_credit_mode(false, true, None)]
+    fn a_book_names_an_expected_gas_where_one_figure_says_it(
+        #[case] through_fallback: bool,
+        #[case] credit_mode: bool,
+        #[case] expected: Option<u64>,
     ) {
-        let mut state = wsteth_weth_state();
-        state.reads = reads;
-        state.pair = pair;
-        let (base, quote) = (state.base_token.clone(), state.quote_token.clone());
+        let state = weth_usdc_state().with_fallback_router(through_fallback);
 
-        let selling = state.get_amount_out(amount(500_000_000_000_000_000), &base, &quote);
-
-        assert!(!state.has_gas());
-        assert!(matches!(selling, Err(SimulationError::FatalError(_))), "{selling:?}");
-        let through_fallback = state.with_fallback_router(true);
-        assert!(through_fallback.has_gas());
-        assert_eq!(
-            through_fallback
-                .get_amount_out(amount(500_000_000_000_000_000), &base, &quote)
-                .unwrap()
-                .gas,
-            amount(35_181)
-        );
+        assert_eq!(state.expected_gas(credit_mode), expected);
     }
 
     /// A stamp past the clock's range holds a day ahead and does not panic, its Unix time exact.
@@ -1516,273 +898,13 @@ mod tests {
         assert!(deadline.at > Instant::now());
     }
 
-    /// Ethereum's wstETH and WETH.
-    const ETHEREUM_WSTETH: Address = address!("7f39C581F595B53c5cb19bD0b3f8dA6c935E2Ca0");
-    const ETHEREUM_WETH: Address = address!("C02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2");
-
-    /// A wstETH/WETH state on Ethereum's hook pair, reading a source, no gas named.
-    fn wsteth_weth_state() -> EfficientPropState {
-        let mut state = weth_usdc_state();
-        (state.base_token, state.quote_token) = (token(ETHEREUM_WSTETH), token(ETHEREUM_WETH));
-        state.reads = FillReads::Source;
-        state.gas_chain = GasChain::Ethereum;
-        state
-    }
-
-    /// The first pool's wstETH/WETH listing in credit mode 2, as measured (see [`CreditGas`]).
-    fn first_pool_state() -> EfficientPropState {
-        let mut state = wsteth_weth_state();
-        state.credit = Some(CreditGas {
-            custody: direction_gas(117_990, 113_508),
-            route: Some(direction_gas(824_095, 932_904)),
-            most_before_refunds: None,
-        });
-        state
-    }
-
-    /// That listing, its gas naming the dearest fill measured on it before refunds as well.
-    fn first_pool_state_naming(most_before_refunds: u64) -> EfficientPropState {
-        let mut state = first_pool_state();
-        state.credit = state.credit.map(|credit| CreditGas {
-            most_before_refunds: NonZeroU64::new(most_before_refunds),
-            ..credit
-        });
-        state
-    }
-
-    /// A listing in no credit mode named its gas, as a stock token's listing is: one pair of
-    /// figures for both paths, and the dearest fill measured on it before refunds where
-    /// `most_before_refunds` is one.
-    fn stock_state_naming(most_before_refunds: Option<u64>) -> EfficientPropState {
-        let mut state = wsteth_weth_state();
-        state.credit = Some(CreditGas {
-            custody: direction_gas(95_825, 96_239),
-            route: Some(direction_gas(95_825, 96_239)),
-            most_before_refunds: most_before_refunds.and_then(NonZeroU64::new),
-        });
-        state
-    }
-
-    /// `state` cut to the sizes its pool's custody fills, with no routed size on either side:
-    /// what a listing in no credit mode named that gas is served, and a listing with a credit
-    /// mode that shares its pool.
-    fn custody_sizes_alone(mut state: EfficientPropState) -> EfficientPropState {
-        for direction in [SwapDirection::BaseToQuote, SwapDirection::QuoteToBase] {
-            let custody: Vec<_> = state
-                .side(direction)
-                .points()
-                .iter()
-                .filter(|(amount, _)| {
-                    matches!(state.side(direction).quote(*amount), Ok((_, FillPath::Custody)))
-                })
-                .copied()
-                .collect();
-            let side = Ladder::new(custody, None).unwrap();
-            match direction {
-                SwapDirection::BaseToQuote => state.bid = side,
-                SwapDirection::QuoteToBase => state.ask = side,
-            }
-        }
-        state
-    }
-
-    /// What a listing's book names beside its swaps' charges, from the figures measured: the dearer
-    /// direction's custody fill, and the dearest fill before refunds, 19,200 for a receiver holding
-    /// none of the output, and a quarter on top of both. A pool holding none of a fill's input adds
-    /// that write; through the fallback router the door's branch is the fill and the router's
-    /// additions, the least of them expected (less the estimator's 40,000) and the most of them
-    /// allowed for. A listing with a credit mode names no expected gas, and a limit only from the
-    /// dearest fill its gas names; a listing in no credit mode sizes its limit from the dearest
-    /// fill its gas names where that is over its custody fill and the refund; a listing with no
-    /// figure of its own names neither.
-    #[rstest]
-    // (1,134,823 + 19,200) * 1.25, rounded up.
-    #[case::a_credit_listing_naming_its_dearest_fill(
-        first_pool_state_naming(1_134_823),
-        true,
-        (None, Some(1_442_529))
-    )]
-    #[case::a_credit_listing_naming_four_figures(first_pool_state(), true, (None, None))]
-    // 932,904 + 19,900, the least a routed purchase uses before refunds; + 19,200; * 1.25.
-    #[case::a_credit_listing_naming_its_dearest_charge_and_the_refund(
-        first_pool_state_naming(952_804),
-        true,
-        (None, Some(1_215_005))
-    )]
-    // One under it: the 932,904 a routed purchase is charged is net of at least 19,900.
-    #[case::a_credit_listing_naming_less_than_a_charge_and_the_refund(
-        first_pool_state_naming(952_803),
-        true,
-        (None, None)
-    )]
-    // 96,239; (96,239 + 19,900 + 19,200) * 1.25, rounded up.
-    #[case::a_listing_in_no_credit_mode_named_its_gas(
-        stock_state_naming(None),
-        false,
-        (Some(96_239), Some(169_174))
-    )]
-    // (150,000 + 19,200) * 1.25: the fill named is over the custody fill and its refund.
-    #[case::a_listing_in_no_credit_mode_naming_its_dearest_fill(
-        stock_state_naming(Some(150_000)),
-        false,
-        (Some(96_239), Some(211_500))
-    )]
-    // 96,239 + 19,900 is the least a fill before refunds can be, and what the limit is sized from
-    // with no fifth figure.
-    #[case::a_listing_in_no_credit_mode_naming_its_custody_fill_and_the_refund(
-        stock_state_naming(Some(116_139)),
-        false,
-        (Some(96_239), Some(169_174))
-    )]
-    // 96,239 + 16,964 buying into a pool with none of the quote, and 19,900: over the fill named.
-    #[case::a_listing_in_no_credit_mode_naming_less_than_a_first_write_costs(
-        stock_state_naming(Some(120_000)).with_pool_lacking(false, true),
-        false,
-        (Some(113_203), Some(190_379))
-    )]
-    // At least 96,239 + 48,794 - 40,000 - 8,000; (150,000 + 74,415 + 19,200) * 1.25, up.
-    #[case::a_listing_in_no_credit_mode_naming_its_dearest_fill_through_the_fallback_router(
-        stock_state_naming(Some(150_000)).with_fallback_router(true),
-        false,
-        (Some(97_033), Some(304_519))
-    )]
-    #[case::a_pair_with_no_figure_through_the_fallback_router(
-        {
-            let mut state = wsteth_weth_state().with_fallback_router(true);
-            state.reads = FillReads::Word;
-            state
-        },
-        false,
-        (None, None)
-    )]
-    #[case::a_pair_with_no_figure_sent_direct(
-        {
-            let mut state = wsteth_weth_state();
-            state.reads = FillReads::Word;
-            state
-        },
-        false,
-        (None, None)
-    )]
-    #[case::on_base(weth_usdc_state(), false, (None, None))]
-    fn a_listings_gas_outlook_follows_its_measured_figures(
-        #[case] state: EfficientPropState,
-        #[case] credit_mode: bool,
-        #[case] outlook: (Option<u64>, Option<u64>),
-    ) {
-        let found = state.gas_outlook(credit_mode);
-
-        assert_eq!((found.expected, found.limit), outlook);
-    }
-
-    /// Where a book names an expected gas, no swap of either side, at any size sampled, is
-    /// charged above it, and its limit is over it. A listing with a credit mode names none,
-    /// whether its book serves a routed size, charged several times its custody sizes, or its
-    /// custody sizes alone: the front sends one of those through the route where another fill
-    /// takes the pool's balance first.
-    #[rstest]
-    #[case::a_listing_in_no_credit_mode_named_its_gas(
-        custody_sizes_alone(weth_usdc_credit_state()),
-        false,
-        false
-    )]
-    #[case::a_credit_listing_served_its_custody_alone(
-        custody_sizes_alone(weth_usdc_credit_state()),
-        true,
-        false
-    )]
-    #[case::a_credit_listing_with_its_route(weth_usdc_credit_state(), true, true)]
-    fn no_sampled_size_is_charged_above_an_expected_gas_its_book_names(
-        #[case] state: EfficientPropState,
-        #[case] credit_mode: bool,
-        #[case] serves_a_routed_size: bool,
-    ) {
-        assert_eq!(state.bid.routes() || state.ask.routes(), serves_a_routed_size);
-        let outlook = state.gas_outlook(credit_mode);
-        let (base, quote) = (state.base_token.clone(), state.quote_token.clone());
-
-        let mut dearest = BigUint::from(0u8);
-        for (direction, token_in, token_out) in [
-            (SwapDirection::BaseToQuote, &base, &quote),
-            (SwapDirection::QuoteToBase, &quote, &base),
-        ] {
-            assert!(!state
-                .side(direction)
-                .points()
-                .is_empty());
-            for (amount, _) in state.side(direction).points() {
-                let charged = state
-                    .get_amount_out(u256_to_biguint(*amount), token_in, token_out)
-                    .unwrap()
-                    .gas;
-                dearest = dearest.max(charged);
-            }
-        }
-        match outlook.expected {
-            Some(expected) => {
-                assert!(!credit_mode);
-                assert!(dearest <= BigUint::from(expected), "{dearest} charged, {expected} named");
-                assert!(outlook.limit.unwrap() > expected);
-            }
-            None => {
-                assert!(credit_mode);
-                let custody = state.credit.unwrap().custody;
-                let custody = BigUint::from(
-                    custody
-                        .of(SwapDirection::BaseToQuote)
-                        .max(custody.of(SwapDirection::QuoteToBase)),
-                );
-                assert_eq!(
-                    dearest > custody,
-                    serves_a_routed_size,
-                    "a routed size alone is charged above the custody figure"
-                );
-                // No limit from a custody figure either: this gas names no dearest fill.
-                assert_eq!(outlook.limit, None);
-            }
-        }
-    }
-
-    /// A pair's place from `doorView`'s indices: the hook pair is base 0 and quote 1; past it, a
-    /// pair with the pool's asset (its token 0) as its base, one with the asset as its quote, and
-    /// one with neither.
-    #[rstest]
-    #[case::the_hook_pair(0, 1, PairPlace::HookPair)]
-    #[case::the_asset_as_base(0, 2, PairPlace::PastWithAsset)]
-    #[case::the_asset_as_quote_of_token_1(1, 0, PairPlace::PastWithAssetAsQuote)]
-    #[case::the_asset_as_quote_of_token_2(2, 0, PairPlace::PastWithAssetAsQuote)]
-    #[case::neither(2, 1, PairPlace::PastWithoutAsset)]
-    fn a_pairs_place_follows_its_indices(
-        #[case] base_index: u8,
-        #[case] quote_index: u8,
-        #[case] place: PairPlace,
-    ) {
-        assert_eq!(PairPlace::of(base_index, quote_index), place);
-    }
-
-    /// A state missing a field its gas class is read from is refused, not charged another class.
-    #[rstest]
-    #[case::what_it_reads("reads")]
-    #[case::its_pair("pair")]
-    #[case::its_chain("gas_chain")]
-    fn a_state_missing_a_gas_class_field_is_refused(#[case] field: &str) {
-        let mut json = serde_json::to_value(weth_usdc_state()).unwrap();
-        json.as_object_mut()
-            .unwrap()
-            .remove(field);
-
-        let state = serde_json::from_value::<EfficientPropState>(json);
-
-        assert!(state.is_err(), "{state:?}");
-    }
-
     /// A side whose print lapses before the book's life ends stops quoting at its deadline: here
     /// the bid's has passed and the ask's has not. A state read back keeps them.
     #[test]
     fn a_side_past_its_deadline_quotes_nothing() {
         let past = Deadline { at: Instant::now(), unix_ms: 1 };
         let later = Deadline::at_unix_ms(61_000, 1_000);
-        let state = named_state().with_deadlines(Some(past), Some(later));
+        let state = weth_usdc_state().with_deadlines(Some(past), Some(later));
 
         let sell = state.get_amount_out(amount(500_000_000_000_000_000), &weth(), &usdc());
         let buy = state.get_amount_out(amount(3_010_000_000), &usdc(), &weth());
@@ -1815,7 +937,8 @@ mod tests {
         )
         .unwrap();
         let bid_ms = now_ms + 60_000;
-        let state = named_state().with_deadlines(Some(Deadline::at_unix_ms(bid_ms, now_ms)), None);
+        let state =
+            weth_usdc_state().with_deadlines(Some(Deadline::at_unix_ms(bid_ms, now_ms)), None);
 
         let back: EfficientPropState =
             serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
@@ -1846,8 +969,8 @@ mod tests {
     /// A state read back whose deadline had passed at the write still refuses.
     #[test]
     fn a_state_read_back_past_its_deadline_refuses() {
-        let state =
-            named_state().with_deadlines(Some(Deadline { at: Instant::now(), unix_ms: 1 }), None);
+        let past = Deadline { at: Instant::now(), unix_ms: 1 };
+        let state = weth_usdc_state().with_deadlines(Some(past), None);
 
         let back: EfficientPropState =
             serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
@@ -1860,7 +983,7 @@ mod tests {
     /// rather than quoting for ever.
     #[test]
     fn a_payload_without_deadlines_refuses() {
-        let mut json = serde_json::to_value(named_state()).unwrap();
+        let mut json = serde_json::to_value(weth_usdc_state()).unwrap();
         let object = json.as_object_mut().unwrap();
         object.remove("bid_until");
         object.remove("ask_until");
@@ -1877,7 +1000,7 @@ mod tests {
     /// under the most it fills, in its text and in the partial result alike.
     #[test]
     fn a_size_past_the_largest_is_refused_with_the_most_the_listing_fills() {
-        let state = named_state();
+        let state = weth_usdc_state();
 
         let error = state
             .get_amount_out(amount(2_000_000_000_000_000_000), &weth(), &usdc())
@@ -1916,7 +1039,7 @@ mod tests {
     /// nothing either way.
     #[test]
     fn the_state_after_a_swap_quotes_nothing() {
-        let state = named_state();
+        let state = weth_usdc_state();
 
         let result = state
             .get_amount_out(amount(500_000_000_000_000_000), &weth(), &usdc())
@@ -1974,7 +1097,7 @@ mod tests {
     #[case::of_1700_weth(1_700)]
     #[case::of_3200_weth(3_200)]
     fn a_split_leg_sized_to_the_limit_is_filled(#[case] route: u64) {
-        let state = named_state();
+        let state = weth_usdc_state();
         let total = amount(1_000_000_000_000_000_000) * BigUint::from(route);
         let (limit, _) = state
             .get_limits(weth().address, usdc().address)
@@ -1989,7 +1112,7 @@ mod tests {
     /// A side sampled at one size has none the margin leaves standing: it publishes no limit.
     #[test]
     fn a_side_whose_limit_falls_under_its_smallest_size_publishes_none() {
-        let mut state = named_state();
+        let mut state = weth_usdc_state();
         state.bid = Ladder::new(
             vec![(U256::from(1_000_000_000_000_000_000u128), U256::from(2_990_000_000u64))],
             None,
@@ -2031,7 +1154,7 @@ mod tests {
         };
         assert!(message.contains("consumed amount: 99990000000000000"), "{message}");
         assert_eq!(partial.amount, amount(298_970_099));
-        assert_eq!(partial.gas, amount(160_877));
+        assert_eq!(partial.gas, amount(96_744));
     }
 
     /// A custody filled at one size has nothing a margin under it to hand back: an amount between
@@ -2085,7 +1208,7 @@ mod tests {
     /// 1,505 USDC.
     #[test]
     fn the_spot_price_is_no_better_than_a_small_buy() {
-        let state = named_state();
+        let state = weth_usdc_state();
 
         let bought = state
             .get_amount_out(amount(1_505_000_000), &usdc(), &weth())
@@ -2133,23 +1256,20 @@ mod tests {
         );
     }
 
-    /// A credit listing's fills are charged its configured gas by path: a bid inside custody the
-    /// custody figure, a larger bid the route's, the ask (all inside custody here) the custody
-    /// figure buying base, and the most the bid fills, handed back, the route's. A bid between
-    /// the two is refused with a margin under the custody's most handed back, at the custody's
-    /// gas. The largest size custody fills, each side, is charged [`LAST_CUSTODY_FILL_REFUND`]
-    /// less: it may take the pool's whole balance, which earns its transaction that much more
-    /// back. A size the margin under it leaves some of the balance, and is not.
+    /// A credit listing's fills are charged by path: a size inside custody the figure of a fill the
+    /// pool pays from its own tokens, up to the largest and on either side, a larger bid the
+    /// route's. A bid between the two is refused with a margin under the custody's most handed
+    /// back, at the custody's gas.
     #[rstest]
-    #[case::a_custody_bid(50_000_000_000_000_000, true, Some(160_877))]
-    #[case::a_custody_chord(75_000_000_000_000_000, true, Some(160_877))]
-    #[case::the_custody_bid_handed_back(99_990_000_000_000_000, true, Some(160_877))]
-    #[case::the_largest_custody_bid(100_000_000_000_000_000, true, Some(151_277))]
-    #[case::a_routed_bid(250_000_000_000_000_000, true, Some(610_501))]
-    #[case::a_routed_chord(500_000_000_000_000_000, true, Some(610_501))]
-    #[case::the_largest_routed_bid(1_000_000_000_000_000_000, true, Some(610_501))]
-    #[case::a_custody_ask(1_505_000_000, false, Some(158_340))]
-    #[case::the_largest_custody_ask(3_010_000_000, false, Some(148_740))]
+    #[case::a_custody_bid(50_000_000_000_000_000, true, Some(96_744))]
+    #[case::a_custody_chord(75_000_000_000_000_000, true, Some(96_744))]
+    #[case::the_custody_bid_handed_back(99_990_000_000_000_000, true, Some(96_744))]
+    #[case::the_largest_custody_bid(100_000_000_000_000_000, true, Some(96_744))]
+    #[case::a_routed_bid(250_000_000_000_000_000, true, Some(477_872))]
+    #[case::a_routed_chord(500_000_000_000_000_000, true, Some(477_872))]
+    #[case::the_largest_routed_bid(1_000_000_000_000_000_000, true, Some(477_872))]
+    #[case::a_custody_ask(1_505_000_000, false, Some(96_744))]
+    #[case::the_largest_custody_ask(3_010_000_000, false, Some(96_744))]
     // 0.1 WETH is the most custody fills, 0.25 WETH the least the route was sampled at.
     #[case::across_the_step(200_000_000_000_000_000, true, None)]
     fn a_credit_state_charges_each_fill_its_paths_gas(
@@ -2171,113 +1291,8 @@ mod tests {
                 assert!(message.contains("credit route"), "{message}");
                 assert!(message.contains("consumed amount: 99990000000000000"), "{message}");
                 assert_eq!(partial.amount, amount(298_970_099));
-                assert_eq!(partial.gas, amount(160_877));
+                assert_eq!(partial.gas, amount(96_744));
             }
-        }
-    }
-
-    /// A credit listing's gas reads from its text form, `custody sell:custody buy:route
-    /// sell:route buy`, and refuses any other.
-    #[rstest]
-    #[case::four_figures("137909:133427:925544:1035811", Some((137_909, 133_427, 925_544, 1_035_811)))]
-    #[case::spaced(" 187000 : 192000 : 610501 : 610501 ", Some((187_000, 192_000, 610_501, 610_501)))]
-    #[case::three_figures("137909:133427:925544", None)]
-    #[case::six_figures("1:2:3:4:5:6", None)]
-    #[case::a_zero("137909:0:925544:1035811", None)]
-    #[case::no_number("137909:x:925544:1035811", None)]
-    fn credit_gas_reads_from_its_text_form(
-        #[case] text: &str,
-        #[case] expected: Option<(u64, u64, u64, u64)>,
-    ) {
-        let figure = |gas: u64| NonZeroU64::new(gas).unwrap();
-        let expected =
-            expected.map(|(custody_sell, custody_buy, route_sell, route_buy)| CreditGas {
-                custody: DirectionGas {
-                    sell_base: figure(custody_sell),
-                    buy_base: figure(custody_buy),
-                },
-                route: Some(DirectionGas {
-                    sell_base: figure(route_sell),
-                    buy_base: figure(route_buy),
-                }),
-                most_before_refunds: None,
-            });
-
-        assert_eq!(text.parse::<CreditGas>().ok(), expected);
-    }
-
-    /// A fifth figure is the dearest fill measured on the listing before refunds, which a gas
-    /// limit is sized from. A charge is net of its refund, and every fill traced is refunded at
-    /// least 19,900, so one under the dearest of the four charges and 19,900 is refused.
-    #[rstest]
-    #[case::the_first_pools("117990:113508:824095:932904:1134823", Ok(Some(1_134_823)))]
-    #[case::the_dearest_charge_and_the_refund(
-        "117990:113508:824095:932904:952804",
-        Ok(Some(952_804))
-    )]
-    #[case::a_stock_listings("95825:96239:95825:96239:150000", Ok(Some(150_000)))]
-    #[case::none_named("117990:113508:824095:932904", Ok(None))]
-    #[case::one_under_the_dearest_charge_and_the_refund(
-        "117990:113508:824095:932904:952803",
-        Err("952803 is under 952804, the dearest of the four charges and the 19900 every fill")
-    )]
-    #[case::equal_to_the_dearest_charge(
-        "117990:113508:824095:932904:932904",
-        Err("is not the dearest fill before refunds")
-    )]
-    #[case::under_a_custody_charge_and_the_refund(
-        "95825:96239:95825:96239:116138",
-        Err("116138 is under 116139")
-    )]
-    #[case::a_zero("117990:113508:824095:932904:0", Err("not a gas figure above zero"))]
-    fn credit_gas_reads_its_dearest_fill_before_refunds(
-        #[case] text: &str,
-        #[case] most: Result<Option<u64>, &str>,
-    ) {
-        let read = text.parse::<CreditGas>().map(|gas| {
-            gas.most_before_refunds
-                .map(NonZeroU64::get)
-        });
-
-        match (read, most) {
-            (Ok(read), Ok(most)) => assert_eq!(read, most),
-            (Err(why), Err(part)) => assert!(why.contains(part), "{why}"),
-            (read, most) => panic!("read {read:?}, not {most:?}"),
-        }
-    }
-
-    /// A listing whose route was never measured names `-` for both route figures and is given
-    /// none, not a zero nor its custody pair. Its dearest fill, where named, is at least the
-    /// dearer custody charge and 19,900. One route figure without the other is refused, and no
-    /// other place takes a `-`.
-    #[rstest]
-    #[case::no_route_figures("117990:113508:-:-", Ok(None))]
-    #[case::spaced(" 117990 : 113508 : - : - ", Ok(None))]
-    #[case::its_dearest_fill_named("117990:113508:-:-:137890", Ok(Some(137_890)))]
-    #[case::a_dearest_fill_under_a_charge_and_its_refund(
-        "117990:113508:-:-:137889",
-        Err("137889 is under 137890")
-    )]
-    #[case::selling_alone("117990:113508:824095:-", Err("- is not a gas figure above zero"))]
-    #[case::buying_alone("117990:113508:-:932904", Err("- is not a gas figure above zero"))]
-    #[case::no_custody_figures("-:-:824095:932904", Err("- is not a gas figure above zero"))]
-    #[case::no_dearest_fill("117990:113508:-:-:-", Err("- is not a gas figure above zero"))]
-    #[case::a_zero_route("117990:113508:0:0", Err("0 is not a gas figure above zero"))]
-    fn credit_gas_reads_a_route_never_measured(
-        #[case] text: &str,
-        #[case] most: Result<Option<u64>, &str>,
-    ) {
-        match (text.parse::<CreditGas>(), most) {
-            (Ok(read), Ok(most)) => {
-                let expected = CreditGas {
-                    custody: direction_gas(117_990, 113_508),
-                    route: None,
-                    most_before_refunds: most.and_then(NonZeroU64::new),
-                };
-                assert_eq!(read, expected);
-            }
-            (Err(why), Err(part)) => assert!(why.contains(part), "{why}"),
-            (read, most) => panic!("read {read:?}, not {most:?}"),
         }
     }
 
@@ -2299,47 +1314,11 @@ mod tests {
             panic!("expected the most the listing fills, got {most:?}");
         };
         assert_eq!(partial.amount, amount(2_699_729_999));
-        assert_eq!(partial.gas, amount(610_501));
-        assert_eq!(smallest.gas, amount(187_000));
+        assert_eq!(partial.gas, amount(477_872));
+        assert_eq!(smallest.gas, amount(477_872));
     }
 
-    /// A state with a routed side and no credit gas, which no feed makes, refuses the routed
-    /// fill rather than charge it a custody fill's gas.
-    #[test]
-    fn a_routed_side_without_credit_gas_is_refused() {
-        let mut state = weth_usdc_credit_state();
-        state.credit = None;
-        let (base, quote) = (state.base_token.clone(), state.quote_token.clone());
-
-        let routed = state.get_amount_out(amount(500_000_000_000_000_000), &base, &quote);
-
-        assert!(matches!(routed, Err(SimulationError::FatalError(_))), "{routed:?}");
-    }
-
-    /// A state whose gas names no route figures writes none and reads back without them. Its
-    /// custody fills are charged theirs, and a routed fill, which no feed gives it, is refused
-    /// rather than charged another figure.
-    #[test]
-    fn a_state_with_no_route_figures_writes_none_and_refuses_a_routed_fill() {
-        let mut state = weth_usdc_credit_state();
-        state.credit = Some(CreditGas { route: None, ..credit_gas() });
-
-        let json = serde_json::to_value(&state).unwrap();
-        let back: EfficientPropState = serde_json::from_value(json.clone()).unwrap();
-
-        assert!(json["credit"].get("route").is_none(), "{json}");
-        assert_eq!(back.credit, state.credit);
-        let custody = back
-            .get_amount_out(amount(50_000_000_000_000_000), &weth(), &usdc())
-            .unwrap();
-        assert_eq!(custody.gas, amount(160_877));
-        let routed = back.get_amount_out(amount(500_000_000_000_000_000), &weth(), &usdc());
-        assert!(matches!(routed, Err(SimulationError::FatalError(_))), "{routed:?}");
-    }
-
-    /// A credit state round-trips with its route marks and its gas; a state of any other listing
-    /// serializes no credit field, as before credit listings were served, and reads back without
-    /// one.
+    /// A credit state round-trips with its route marks.
     #[test]
     fn a_credit_state_round_trips_through_serde_with_its_marks() {
         let state: Box<dyn ProtocolSim> = Box::new(weth_usdc_credit_state());
@@ -2353,12 +1332,6 @@ mod tests {
             .downcast_ref::<EfficientPropState>()
             .unwrap();
         assert!(back.bid.routes());
-        assert_eq!(back.credit, Some(credit_gas()));
-        let plain = serde_json::to_value(weth_usdc_state()).unwrap();
-        assert!(plain.get("credit").is_none(), "{plain}");
-        let mut zero = serde_json::to_value(weth_usdc_credit_state()).unwrap();
-        zero["credit"]["route"]["sell_base"] = serde_json::json!(0);
-        assert!(serde_json::from_value::<EfficientPropState>(zero).is_err());
     }
 
     #[test]
@@ -2369,95 +1342,6 @@ mod tests {
         let back: Box<dyn ProtocolSim> = serde_json::from_str(&json).unwrap();
 
         assert!(back.eq(state.as_ref()));
-    }
-
-    #[test]
-    fn class_gas_keys_on_pool_code_version_and_fails_closed() {
-        for (chain, pair) in [
-            (GasChain::Ethereum, PairPlace::HookPair),
-            (GasChain::Bnb, PairPlace::HookPair),
-            (GasChain::Base, PairPlace::HookPair),
-            (GasChain::Arbitrum, PairPlace::HookPair),
-            (GasChain::Robinhood, PairPlace::HookPair),
-            (GasChain::Ethereum, PairPlace::PastWithAsset),
-            (GasChain::Ethereum, PairPlace::PastWithAssetAsQuote),
-            (GasChain::Ethereum, PairPlace::PastWithoutAsset),
-        ] {
-            for version in [
-                None,
-                Some(0),
-                Some(2),
-                Some(3),
-                Some(4),
-                Some(POOL_CODE_VERSION_CURRENT),
-                Some(POOL_CODE_VERSION_CURRENT + 1),
-                Some(u32::MAX),
-            ] {
-                // The one class measured: a pool of version 5's hook pair on Ethereum.
-                let measured = (version, chain, pair) ==
-                    (Some(POOL_CODE_VERSION_CURRENT), GasChain::Ethereum, PairPlace::HookPair);
-                assert_eq!(
-                    class_gas_in(CLASS_GAS_TABLE, version, chain, pair),
-                    measured.then(|| direction_gas(109_596, 107_457)),
-                    "unmeasured class ({version:?}, {chain:?}, {pair:?}) must fail closed"
-                );
-            }
-        }
-
-        let measured = direction_gas(100_000, 102_000);
-        let table =
-            [(POOL_CODE_VERSION_CURRENT, GasChain::Ethereum, PairPlace::HookPair, measured)];
-        assert_eq!(
-            class_gas_in(
-                &table,
-                Some(POOL_CODE_VERSION_CURRENT),
-                GasChain::Ethereum,
-                PairPlace::HookPair
-            ),
-            Some(measured)
-        );
-        for unknown in [
-            None,
-            Some(0),
-            Some(2),
-            Some(3),
-            Some(4),
-            Some(POOL_CODE_VERSION_CURRENT + 1),
-            Some(u32::MAX),
-        ] {
-            assert_eq!(
-                class_gas_in(&table, unknown, GasChain::Ethereum, PairPlace::HookPair),
-                None,
-                "unknown poolCodeVersion {unknown:?} must fail closed"
-            );
-        }
-        for other_chain in [GasChain::Base, GasChain::Bnb, GasChain::Arbitrum, GasChain::Robinhood]
-        {
-            assert_eq!(
-                class_gas_in(
-                    &table,
-                    Some(POOL_CODE_VERSION_CURRENT),
-                    other_chain,
-                    PairPlace::HookPair,
-                ),
-                None,
-                "mismatched chain {other_chain:?} must fail closed"
-            );
-        }
-        for other_pair in
-            [PairPlace::PastWithAsset, PairPlace::PastWithAssetAsQuote, PairPlace::PastWithoutAsset]
-        {
-            assert_eq!(
-                class_gas_in(
-                    &table,
-                    Some(POOL_CODE_VERSION_CURRENT),
-                    GasChain::Ethereum,
-                    other_pair,
-                ),
-                None,
-                "mismatched pair {other_pair:?} must fail closed"
-            );
-        }
     }
 
     fn trade_limit(
@@ -2479,7 +1363,7 @@ mod tests {
     /// quotes a little under it, and the top one is past the limit: the one before is returned.
     #[test]
     fn query_pool_swap_at_a_flat_sides_own_price_returns_the_sample_under_the_limit() {
-        let state = named_state();
+        let state = weth_usdc_state();
         // Ask is flat at 3,010 USDC per WETH: 1,505 -> 0.5 WETH and 3,010 -> 1.0 WETH.
         let params = QueryPoolSwapParams::new(
             usdc(),
@@ -2502,7 +1386,7 @@ mod tests {
     /// and the credit bid's route pays 2,700 USDC per WETH and the price asked is 2,699.
     #[test]
     fn query_pool_swap_returns_the_sides_limit_where_it_clears() {
-        let ask = named_state()
+        let ask = weth_usdc_state()
             .query_pool_swap(&QueryPoolSwapParams::new(
                 usdc(),
                 weth(),
@@ -2527,7 +1411,7 @@ mod tests {
     /// `amount_in` clears the limit and `amount_in + 1` does not.
     #[test]
     fn query_pool_swap_finds_exact_largest_clearing_trade_on_concave_ladder() {
-        let state = named_state();
+        let state = weth_usdc_state();
         // Bid: 0.5 WETH -> 1,499 USDC (2,998 USDC/WETH), 1.0 WETH -> 2,990 USDC (2,990 USDC/WETH).
         // Limit: 2,994 USDC per WETH (2_994_000_000 / 1e18).
         let limit_num = 2_994_000_000u128;
@@ -2565,7 +1449,7 @@ mod tests {
     /// would probe below the smallest sample and fail) succeeds cleanly.
     #[test]
     fn query_pool_swap_succeeds_when_first_sample_exceeds_half_of_limit() {
-        let mut state = named_state();
+        let mut state = weth_usdc_state();
         state.bid = Ladder::new(
             vec![
                 (U256::from(600_000_000_000_000_000u128), U256::from(1_800_000_000u64)),
@@ -2638,7 +1522,7 @@ mod tests {
     #[test]
     fn query_pool_swap_respects_bounds_and_rejects_unreachable_limit_or_pool_target() {
         use tycho_common::simulation::protocol_sim::Price;
-        let state = named_state();
+        let state = weth_usdc_state();
 
         // Cap below the full ladder: returns the cap when it clears.
         let capped = state
@@ -2708,7 +1592,7 @@ mod tests {
 
         let dai = Token::new(&Bytes::from([0xda; 20]), "DAI", 18, 0, &[], Chain::Ethereum, 100);
         let wbtc = Token::new(&Bytes::from([0x22; 20]), "WBTC", 8, 0, &[], Chain::Ethereum, 100);
-        let mut state = named_state();
+        let mut state = weth_usdc_state();
         state.base_token = dai.clone();
         state.quote_token = wbtc.clone();
         state.bid = Ladder::new(
@@ -2748,7 +1632,7 @@ mod tests {
     fn query_pool_swap_rejects_zero_limit_numerator_and_invalid_tolerance() {
         use tycho_common::simulation::protocol_sim::Price;
 
-        let state = named_state();
+        let state = weth_usdc_state();
         let valid_limit = Price::new(
             BigUint::from(2_990_000_000u64),
             BigUint::from(1_000_000_000_000_000_000u64),
@@ -2812,24 +1696,5 @@ mod tests {
             state.spot_price(&huge_base, &huge_quote),
             Err(SimulationError::InvalidInput(_, None))
         ));
-    }
-
-    /// Extreme `CreditGas` figures saturate rather than panicking or wrapping on overflow.
-    #[test]
-    fn extreme_credit_gas_saturates_without_overflow() {
-        let max = NonZeroU64::MAX;
-        let mut state = weth_usdc_state()
-            .with_pool_lacking(true, true)
-            .with_fallback_router(true);
-        state.credit = Some(CreditGas {
-            custody: DirectionGas { sell_base: max, buy_base: max },
-            route: Some(DirectionGas { sell_base: max, buy_base: max }),
-            most_before_refunds: Some(max),
-        });
-
-        let outlook = state.gas_outlook(false);
-
-        assert!(outlook.expected.is_some());
-        assert_eq!(outlook.limit, Some(u64::MAX));
     }
 }

@@ -2,18 +2,17 @@
 //! a complete [`BookSnapshot`].
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeSet, HashSet},
     future::Future,
     net::IpAddr,
-    num::NonZeroU64,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
         Arc,
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use alloy::primitives::{address, Address, B256, U256};
+use alloy::primitives::{address, Address, U256};
 use reqwest::Url;
 use tracing::{debug, info, warn};
 use tycho_common::{models::Chain, simulation::protocol_sim::ProtocolSim as _, Bytes};
@@ -24,26 +23,24 @@ use crate::{
         quote_tokens::usd_stablecoins_for_chain,
         sim, BookFeedConfig, BookSnapshot, Books, ReceivedAt,
     },
-    pamm::protocols::efficient_prop::{
-        desks::{ApprovedDesks, DEFAULT_MAX_AGE},
-        ladder::Ladder,
-        overrides::{Cadence, NextBlockReader},
-        reader::{
-            lagging, DoorRead, DoorsRead, DoorsReader, Hold, Samples, MAX_TOKEN_DECIMALS,
-            POOL_VERSIONS,
+    pamm::{
+        protocols::efficient_prop::{
+            desks::{ApprovedDesks, DEFAULT_MAX_AGE},
+            ladder::Ladder,
+            overrides::{Cadence, NextBlockReader},
+            reader::{
+                lagging, DoorRead, DoorsRead, DoorsReader, Hold, Samples, MAX_TOKEN_DECIMALS,
+                POOL_VERSION,
+            },
+            state::{fallback_measured_on, Deadline, EfficientPropState, GAS_LIMIT_ADDITION},
+            telemetry::{self, PollOutcome},
+            walk::SideWalk,
+            EfficientPropDeployment, ASK_VALID_UNTIL_MS_ATTRIBUTE, BID_VALID_UNTIL_MS_ATTRIBUTE,
+            EXPECTED_GAS_ATTRIBUTE, FALLBACK_PROTOCOL_SYSTEM, GAS_LIMIT_ADDITION_ATTRIBUTE,
+            PAMM_ADDRESS_ATTRIBUTE, PROTOCOL_SYSTEM, PROTOCOL_TYPE, TIP_CAP_WEI_ATTRIBUTE,
+            VALID_FROM_BLOCK_ATTRIBUTE,
         },
-        state::{
-            class_gas_in, fallback_measured_on, ClassGasEntry, CreditGas, CreditGasEntry, Deadline,
-            DirectionGas, EfficientPropState, GasChain, PairPlace, CLASS_GAS_TABLE,
-            CREDIT_GAS_TABLE,
-        },
-        telemetry::{self, PollOutcome},
-        walk::SideWalk,
-        EfficientPropDeployment, ASK_VALID_UNTIL_MS_ATTRIBUTE, BID_VALID_UNTIL_MS_ATTRIBUTE,
-        BNB_IMPLEMENTATIONS, BUILDER_DESK_CODEHASH, ETHEREUM_IMPLEMENTATIONS,
-        EXPECTED_GAS_ATTRIBUTE, FALLBACK_PROTOCOL_SYSTEM, GAS_LIMIT_ADDITION_ATTRIBUTE,
-        PAMM_ADDRESS_ATTRIBUTE, PROTOCOL_SYSTEM, PROTOCOL_TYPE, QUOTE_LAYOUT_BUILDER,
-        TIP_CAP_WEI_ATTRIBUTE, VALID_FROM_BLOCK_ATTRIBUTE,
+        read_guard::ReadGuard,
     },
     snapshot_feed::{
         errors::FeedError,
@@ -56,19 +53,12 @@ use crate::{
 /// lagging, and the words its quotes priced may already have been replaced.
 const MAX_READ_LAG_SECS: u64 = 4;
 
-/// The highest listing id the front can hand out: ids are `uint24`, and the last is never issued.
-const MAX_LISTING: u32 = (1 << 24) - 2;
-
-/// The most a class's, a lender's or a safety hook's gas figure may be: the gas this crate
-/// simulates a call under where the call names no limit of its own.
-const MAX_NAMED_GAS: u64 = 8_000_000;
-
 /// The sizes each side is sampled at by default: the most it fills and eleven halvings of it,
 /// down to 1/2048 of it.
 const DEFAULT_RUNGS: u32 = 12;
 
-/// USD1 on BNB Chain, the quote token of the first pool listed there, outside the chain's curated
-/// stablecoins: [`EfficientPropFeedBuilder::bnb`] values books in it as well.
+/// USD1 on BNB Chain, outside the chain's curated stablecoins: a feed there values books in it as
+/// well.
 const BNB_USD1: Address = address!("8d0D000Ee44948FC98c9B98A4FA4921476f08B0d");
 
 /// How long a route priced from a book may take to land after the book stops being served, by
@@ -104,9 +94,9 @@ pub struct EfficientPropFeed {
     source: EfficientPropBookSource,
 }
 
-/// Builds an [`EfficientPropFeed`] from the shared [`BookFeedConfig`], a JSON-RPC URL of its
-/// chain and the front and factory to serve. Every poll sends three JSON-RPC batches, and a fourth
-/// where a print lapses within the book's life (see the reader), all reads of a full node.
+/// Builds an [`EfficientPropFeed`] from the shared [`BookFeedConfig`] and a JSON-RPC URL of its
+/// chain. Every poll sends three JSON-RPC batches, and a fourth where a print lapses within the
+/// book's life (see the reader), all reads of a full node.
 pub struct EfficientPropFeedBuilder {
     book_config: BookFeedConfig,
     rpc_url: String,
@@ -114,134 +104,76 @@ pub struct EfficientPropFeedBuilder {
     rungs: u32,
     min_tip_cap_wei: U256,
     price_sources: BTreeSet<u32>,
-    credit_listings: Vec<(u32, CreditGas)>,
-    class_gas: Vec<(u32, PairPlace, DirectionGas)>,
-    class_credit_gas: Vec<(u32, u8, CreditGas)>,
-    safety_hooks: Vec<(Bytes, NonZeroU64)>,
     versions_read_as_5: Vec<u32>,
     approved_desks: Vec<Bytes>,
     approved_desks_url: Option<String>,
     approved_desks_max_age: Duration,
-    door_code_hash: Option<Bytes>,
-    implementation_code_hashes: Vec<Bytes>,
-    /// The chain whose deployment a preset names, which the feed refuses to build for any other.
-    preset_chain: Option<Chain>,
     landing_allowance: Option<Duration>,
     state_urls: Vec<String>,
     usd_quote_tokens: HashSet<Bytes>,
     feed_config: HttpFeedConfig,
-    fallback_router: Option<bool>,
+    fallback_router: bool,
 }
 
 impl EfficientPropFeedBuilder {
-    /// A feed of the front on Ethereum ([`EfficientPropDeployment::ethereum`]): `book_config` is
-    /// Ethereum's and `rpc_url` an Ethereum node. What is left to set is where the next block's
-    /// state comes from ([`Self::state_urls`], one URL at least), the direct path
-    /// ([`Self::without_fallback_router`]), whose listings to serve
-    /// ([`Self::with_approved_desks`]), the gas of those this crate has no figure of
-    /// ([`Self::credit_listing`], [`Self::class_gas`], [`Self::class_credit_gas`]) and which price
-    /// sources to approve ([`Self::approved_price_sources`], none by default). Without the first
-    /// two the feed does not build: the fallback router, Ethereum's default, is refused as
-    /// unmeasured on the front's implementation ([`Self::with_fallback_router`]). Without the
-    /// desks it serves nothing.
+    /// A feed of the front on `book_config`'s chain, one of Ethereum, BNB Chain, Base, Arbitrum
+    /// and Robinhood, polling the node at `rpc_url`. The front and its listing-door factory have
+    /// the same two addresses on all five ([`EfficientPropDeployment::default`]). What is left to
+    /// set is whose listings to serve ([`Self::with_approved_desks`]: the feed serves nothing
+    /// without) and, on Ethereum and BNB Chain, where the next block's state comes from
+    /// ([`Self::state_urls`], one URL at least: it does not build without).
     ///
     /// ```
     /// # use tycho_simulation::{
     /// #     book::BookFeedConfig,
     /// #     pamm::protocols::efficient_prop::{EfficientPropFeed, EfficientPropFeedBuilder},
     /// #     snapshot_feed::errors::FeedError,
+    /// #     tycho_common::Bytes,
     /// # };
     /// # fn feed(
     /// #     book_config: BookFeedConfig,
-    /// #     rpc_url: String,
-    /// #     state_url: String,
+    /// #     (rpc_url, state_url): (String, String),
+    /// #     approved_desks: Vec<Bytes>,
     /// # ) -> Result<EfficientPropFeed, FeedError> {
-    /// EfficientPropFeedBuilder::ethereum(book_config, rpc_url)
+    /// EfficientPropFeedBuilder::new(book_config, rpc_url)
     ///     .state_urls([state_url])
-    ///     .without_fallback_router()
+    ///     .with_approved_desks(approved_desks)
     ///     .build()
     /// # }
     /// ```
     ///
-    /// The preset is Ethereum's alone: it fails to build for any other chain, and pins the runtime
-    /// code hash of each implementation it names ([`Self::with_implementation_code_hashes`]).
-    pub fn ethereum(book_config: BookFeedConfig, rpc_url: String) -> Self {
-        Self::new(book_config, rpc_url, EfficientPropDeployment::ethereum())
-            .with_implementation_code_hashes(code_hashes(ETHEREUM_IMPLEMENTATIONS))
-            .preset_for(Chain::Ethereum)
-    }
-
-    /// The same on BNB Chain ([`EfficientPropDeployment::bnb`]), where every listing is sent
-    /// direct, valuing books in USD1 beside the chain's curated stablecoins. It names two
-    /// implementations of the front, the second the one that replaces the first, and pins the code
-    /// hash of both, so the feed runs on when the front changes from one to the other.
-    pub fn bnb(book_config: BookFeedConfig, rpc_url: String) -> Self {
-        let mut builder = Self::new(book_config, rpc_url, EfficientPropDeployment::bnb())
-            .with_implementation_code_hashes(code_hashes(BNB_IMPLEMENTATIONS))
-            .preset_for(Chain::Bsc);
-        builder
-            .usd_quote_tokens
-            .insert(Bytes::from(BNB_USD1.0.to_vec()));
-        builder
-    }
-
-    /// A feed of the front `deployment` names, on `book_config`'s chain. Base, Arbitrum and
-    /// Robinhood have no preset and start here, from their chain's whole deployment, with no
-    /// quote layout; they take no state URL, and a listing is served there only where its gas is
-    /// named ([`Self::credit_listing`], [`Self::class_gas`], [`Self::class_credit_gas`]).
-    ///
-    /// ```
-    /// # use tycho_simulation::{
-    /// #     book::BookFeedConfig,
-    /// #     pamm::protocols::efficient_prop::{EfficientPropDeployment, EfficientPropFeedBuilder},
-    /// #     tycho_common::Bytes,
-    /// # };
-    /// # fn builder(
-    /// #     book_config: BookFeedConfig,
-    /// #     rpc_url: String,
-    /// #     (front, factory, implementation): (Bytes, Bytes, Bytes),
-    /// #     cell_codehash: Bytes,
-    /// # ) -> EfficientPropFeedBuilder {
-    /// let deployment = EfficientPropDeployment {
-    ///     quote_layout: None,
-    ///     front,
-    ///     factory,
-    ///     cell_codehash: Some(cell_codehash),
-    ///     implementations: vec![implementation],
-    /// };
-    /// EfficientPropFeedBuilder::new(book_config, rpc_url, deployment)
-    /// # }
-    /// ```
-    pub fn new(
-        book_config: BookFeedConfig,
-        rpc_url: String,
-        deployment: EfficientPropDeployment,
-    ) -> Self {
-        let usd_quote_tokens = usd_stablecoins_for_chain(book_config.chain).unwrap_or_default();
+    /// Books are valued in the chain's curated stablecoins, and on BNB Chain in USD1 beside them
+    /// ([`Self::usd_quote_tokens`]).
+    pub fn new(book_config: BookFeedConfig, rpc_url: String) -> Self {
+        let mut usd_quote_tokens = usd_stablecoins_for_chain(book_config.chain).unwrap_or_default();
+        if book_config.chain == Chain::Bsc {
+            usd_quote_tokens.insert(Bytes::from(BNB_USD1.0.to_vec()));
+        }
         Self {
             book_config,
             rpc_url,
-            deployment,
+            deployment: EfficientPropDeployment::default(),
             rungs: DEFAULT_RUNGS,
             min_tip_cap_wei: U256::ZERO,
             price_sources: BTreeSet::new(),
-            credit_listings: Vec::new(),
-            class_gas: Vec::new(),
-            class_credit_gas: Vec::new(),
-            safety_hooks: Vec::new(),
             versions_read_as_5: Vec::new(),
             approved_desks: Vec::new(),
             approved_desks_url: None,
             approved_desks_max_age: DEFAULT_MAX_AGE,
-            door_code_hash: None,
-            implementation_code_hashes: Vec::new(),
-            preset_chain: None,
             landing_allowance: None,
             state_urls: Vec::new(),
             usd_quote_tokens,
             feed_config: Self::default_feed_config(),
-            fallback_router: None,
+            fallback_router: false,
         }
+    }
+
+    /// Serves the front and the factory `deployment` names in place of the default ones, or holds
+    /// the default front to the implementations it names (see
+    /// [`EfficientPropDeployment::implementations`]).
+    pub fn with_deployment(mut self, deployment: EfficientPropDeployment) -> Self {
+        self.deployment = deployment;
+        self
     }
 
     /// How many sizes each side is sampled at from the top: the most the listing fills and
@@ -266,25 +198,25 @@ impl EfficientPropFeedBuilder {
         self
     }
 
-    /// The front's price sources, by the ids its `registerSource` gave them, that a listing reading
-    /// a price print may be bound to and be served: none by default, so only the listings that read
-    /// no print (fence kind WORD or NONE) are served until the caller names the protocol's own.
+    /// Narrows the listings that read a price print (fence kind PRINT or SESSION) to those bound
+    /// to the price sources named here, by the ids the front's `registerSource` gave them. None is
+    /// named by default: an approved desk's listing is served on any source it reads.
     ///
-    /// A PRINT or SESSION listing fills at its source's answer. A source is any contract
-    /// registered on the front, which anyone may register, and the listing's operator binds it.
-    /// The source's code runs inside the quote and again inside the fill, and it can tell the two
-    /// apart: by what the call reads of its transaction and block, and by state the fill has
-    /// already changed when the source runs. On this route the front holds its lock through the
-    /// fill, and the input is already at the door. A source that tells them apart can fill a real
-    /// transaction for less than the book quoted, down to the route's minimum output. So approve a
-    /// source only where its code cannot change and its answer comes from its own stored prices
-    /// and the clock alone; a guarded source needs approval as any other. Such a listing is served
+    /// Such a listing fills at its source's answer. A source is any contract registered on the
+    /// front, which anyone may register, and the listing's operator binds it, so approving a desk
+    /// covers its sources. The source's code runs inside the quote and again inside the fill, and
+    /// it can tell the two apart: by what the call reads of its transaction and block, and by
+    /// state the fill has already changed when the source runs. On this route the front holds its
+    /// lock through the fill, and the input is already at the door. A source that tells them apart
+    /// can fill a real transaction for less than the book quoted, down to the route's minimum
+    /// output. To serve checked sources alone, name those whose code cannot change and whose
+    /// answer comes from their own stored prices and the clock alone: a listing is then served
     /// only where every source it is bound to, its primary and its backup (record word 10 of the
     /// front's storage, read with its settings at each poll's block, so a rebinding is seen on the
     /// next poll), is one of these.
     ///
-    /// The same holds of a listing's two tokens. Their code runs inside the fill and can tell it
-    /// from a quote in the same ways, and the feed does not screen them: it serves the listings
+    /// A listing's two tokens can do the same: their code runs inside the fill and can tell it
+    /// from a quote in the same ways, and the feed does not screen them. It serves the listings
     /// between the tokens the book configuration names, whatever their code. Name only tokens
     /// whose code cannot change and moves exactly the amounts asked.
     pub fn approved_price_sources(mut self, sources: impl IntoIterator<Item = u32>) -> Self {
@@ -292,123 +224,11 @@ impl EfficientPropFeedBuilder {
         self
     }
 
-    /// Serves listing `listing` while its credit mode is set (1 to 3), or while its pair is an
-    /// asset-module pair (a stock token, whose module's rules run inside every fill and cost what
-    /// its token's reads cost: such a listing in no credit mode is charged `gas`'s custody pair),
-    /// charging its fills `gas`. An asset-module listing not named here is not served. Any other
-    /// listing named here is charged `gas`'s custody pair rather than its class's figure
-    /// ([`Self::class_gas`]).
-    ///
-    /// A listing with a credit mode fills past its pool's custody through the pool's credit route,
-    /// whose output may step down from custody's and whose gas is several times a custody fill's.
-    /// One not named here is charged by its pool's lenders ([`Self::class_credit_gas`]) where
-    /// their figures hold, and else not served.
-    ///
-    /// Measure `gas` on that listing's pool with real transactions through the chain's
-    /// `PropAMMExecutor` (see [`CreditGas`]), and name the listing again where its pool changes.
-    ///
-    /// Each size of such a listing is then sampled as any other, and also asked of the front's
-    /// own plan (`quoteFrom` with `PLAN_ONLY`), which tells a size its pool's custody fills from
-    /// one the route fills; each fill is charged its path's figure. The state quotes nothing
-    /// between the largest custody size and the smallest routed size. What the route refuses (a
-    /// debt cap, a rate ceiling, a darkened print, a pause) the door refuses in the sample, and
-    /// the size is not quoted; what changes between the read and the fill (another taker's borrow
-    /// lifting the market's rate past its ceiling, a feed update) reverts the route, held only by
-    /// the route's minimum output. On Base, whose words stand in storage, every size is asked
-    /// both at each moment of the book's life sampled (the read's block, the life's end, a
-    /// premium's edges, a guarded lane's hold, a lapsing print's blocks): a size whose path
-    /// differs between two of them is not quoted, and its side's run ends there.
-    ///
-    /// Where the route was never measured, leave [`CreditGas::route`] `None`, never a guess: the
-    /// listing is then served only the sizes its pool's balance pays, and its route is not asked
-    /// how far it reaches.
-    ///
-    /// The four charges are the least seen, so they size no gas limit. Name the dearest fill
-    /// measured on the listing before refunds as well ([`CreditGas::most_before_refunds`]) and
-    /// its book carries what a swap's call adds to a gas limit; a listing with a credit mode
-    /// carries none otherwise, on a pool of its own or on one it shares, where it is served its
-    /// custody sizes alone. On a listing in no credit mode that figure sizes the limit where it
-    /// is over the custody fill and its refund.
-    pub fn credit_listing(mut self, listing: u32, gas: CreditGas) -> Self {
-        self.credit_listings
-            .push((listing, gas));
-        self
-    }
-
-    /// The gas of the listings [`Self::credit_listing`] does not name, by class: for a pool code
-    /// version and where the pair sits in its pool, what a custody fill costs its transaction
-    /// selling base and buying it, on this feed's chain and front. Replaces any given before; empty
-    /// by default. Such a listing is not served where its class has no figure, nor on an
-    /// asset-module pair, whose fills no class figure holds. One with a credit mode is charged by
-    /// its pool's lenders instead ([`Self::class_credit_gas`]). A class this crate has its own
-    /// figure of (`CLASS_GAS_TABLE`) is charged that one.
-    ///
-    /// Measure each as [`Self::credit_listing`]'s custody pair, the least seen over the class. The
-    /// feed does not build with a figure over 8,000,000, a class named twice, or a pool code
-    /// version it does not read.
-    pub fn class_gas(
-        mut self,
-        figures: impl IntoIterator<Item = (u32, PairPlace, DirectionGas)>,
-    ) -> Self {
-        self.class_gas = figures.into_iter().collect();
-        self
-    }
-
-    /// The gas of the listings with a credit mode [`Self::credit_listing`] does not name, by their
-    /// pool's code version and the kind of its lender (`venueInfo(uint8)`'s `kind`), on this feed's
-    /// chain and front. Replaces any given before; empty by default. A lender this crate has its
-    /// own figures of (`CREDIT_GAS_TABLE`) is charged those, so a new pool that borrows from it
-    /// needs no setting.
-    ///
-    /// Every poll that asks such a listing's door asks its pool its lenders, so one the pool takes
-    /// later counts from the next poll. A fill the pool's custody pays is charged the least custody
-    /// figure of the pool's version, a routed one the least route of the lenders to the listing's
-    /// two tokens, and its book's gas limit is sized from the dearest of their fills. Where one of
-    /// them has no figures, there is none, or the pool's answers do not show which they are, the
-    /// listing is quoted the sizes its pool's custody pays alone.
-    ///
-    /// The figures were measured on a pool's hook pair; a pair past it needs its own entry in
-    /// [`Self::credit_listing`]. So does a listing of credit mode 3, whose routed fills may touch
-    /// no lender and then cost far less, one of an asset-module pair, and one on a pool of a
-    /// version with no figures. Without an entry each is left out.
-    ///
-    /// Measure each as [`Self::credit_listing`]'s, on a pool's hook pair with no safety hook: a
-    /// fill is charged its pool's hooks on top ([`Self::approved_safety_hooks`]). The feed does not
-    /// build with a figure over 8,000,000, a dearest fill before refunds under the dearest charge
-    /// and its refund, a lender named twice for one version, or a pool code version it does not
-    /// read.
-    pub fn class_credit_gas(
-        mut self,
-        figures: impl IntoIterator<Item = (u32, u8, CreditGas)>,
-    ) -> Self {
-        self.class_credit_gas = figures.into_iter().collect();
-        self
-    }
-
-    /// The safety hooks a listing's pool may have, each with the most gas it adds to a fill,
-    /// replacing any given before: none by default, so a pool of version 5 with a safety hook is
-    /// left out until every one it names is here. A fill runs each of them, and one may refuse it
-    /// after a good quote (see the module's documentation), so approve a hook by its code, as a
-    /// price source. A compliance hook that screens swaps leaves its pool out whatever is approved.
-    ///
-    /// A fill charged by its class ([`Self::class_gas`]) or by its pool's lenders
-    /// ([`Self::class_credit_gas`]) is charged its pool's hooks on top. Gas named for a listing
-    /// ([`Self::credit_listing`]) is charged as it is: measure it with the hooks set. The feed does
-    /// not build with the zero address, a hook named twice or a figure over 8,000,000.
-    pub fn approved_safety_hooks(
-        mut self,
-        hooks: impl IntoIterator<Item = (Bytes, NonZeroU64)>,
-    ) -> Self {
-        self.safety_hooks = hooks.into_iter().collect();
-        self
-    }
-
     /// The pool code versions beside 5 whose pools are read as version 5's are, replacing any given
-    /// before: none by default, so a pool of any version but 1, 2, 3 and 5 is left out. For a later
-    /// build of the pool that keeps version 5's views and its swap interface: every poll asks its
-    /// pools those views and serves them by the same rule, its class's and its lenders' gas its own
-    /// version's ([`Self::class_gas`], [`Self::class_credit_gas`]). The feed does not build with 0
-    /// to 3, 5, or a version named twice.
+    /// before: none by default, so a pool of any other version is left out. For a later build of
+    /// the pool: name one only after checking that it keeps the swap interface and the views every
+    /// poll asks (`poolCodeVersion`, `complianceConfig`, `venueCount` and `venueInfo`). The feed
+    /// does not build with 0 to 3, 5, or a version named twice.
     pub fn pool_versions_read_as_5(mut self, versions: impl IntoIterator<Item = u32>) -> Self {
         self.versions_read_as_5 = versions.into_iter().collect();
         self
@@ -427,7 +247,8 @@ impl EfficientPropFeedBuilder {
     /// A URL answering a GET with the approved desk contracts,
     /// `{"chainId": 1, "updatedAt": <Unix seconds>, "desks": ["0x…"]}` (`updatedAt` when the list
     /// last changed; other fields are ignored). The list is read every 15 s at most, each read
-    /// given half the request timeout, and the last one taken replaces
+    /// given half the request timeout and, after the first, beside the poll that finds it due,
+    /// which does not wait for it. The last one taken replaces
     /// [`Self::with_approved_desks`]'s set, an empty list approving nobody, until its read is ten
     /// minutes old ([`Self::with_approved_desks_max_age`]). Past that age that set rules less
     /// every desk the list left out, and before any answer that set alone: a URL that fails
@@ -452,69 +273,29 @@ impl EfficientPropFeedBuilder {
         self
     }
 
-    /// Pins the listing doors' creation code hash. Without it the factory's own `DOOR_CODEHASH`
-    /// answer is taken each poll, and a door's code is only as trusted as the configured factory
-    /// address; with it, a poll that finds the factory answering another hash ends the feed.
-    pub fn with_door_code_hash(mut self, hash: Bytes) -> Self {
-        self.door_code_hash = Some(hash);
-        self
-    }
-
-    /// Pins the runtime code hashes the front's implementation may have, replacing any pinned
-    /// before; none by default, where the implementation is checked by its address alone
-    /// ([`EfficientPropDeployment::implementations`]). With them, each implementation a poll
-    /// finds on the allow-list has its code read once (`eth_getCode` at the poll's block, the
-    /// first time it is found), and code hashing to none of these ends the feed: an address
-    /// holds the same code on one chain for good, while one deployer's address may hold other
-    /// code on another chain. Each preset pins the hash of every implementation it names.
-    pub fn with_implementation_code_hashes(
-        mut self,
-        hashes: impl IntoIterator<Item = Bytes>,
-    ) -> Self {
-        self.implementation_code_hashes = hashes.into_iter().collect();
-        self
-    }
-
-    /// Binds the builder to `chain`, as a preset of its deployment: it fails to build for another.
-    fn preset_for(mut self, chain: Chain) -> Self {
-        self.preset_chain = Some(chain);
-        self
-    }
-
-    /// Settles the listings' swaps through Tycho's `PropAMMFallbackRouter`, the default on
-    /// Ethereum: the router quotes the door in the block the swap lands in and runs the pool the
-    /// solver names in the swap's `user_data` where the door quotes less or cannot fill, as in a
-    /// block without the maker's update, where the direct path reverts the route. Components then
-    /// carry [`FALLBACK_PROTOCOL_SYSTEM`] rather than [`PROTOCOL_SYSTEM`], which is what selects
-    /// the fallback encoder, and every swap is charged the cheaper of the router's two branches.
-    /// On Ethereum only: its figures were measured through Ethereum's router, so a feed on another
-    /// chain given it does not build. A feed through the router also builds only for a front whose
-    /// implementations its figures were measured on (`FALLBACK_MEASURED_ON`, none yet): any
-    /// other is refused at build, so the Ethereum default needs [`Self::without_fallback_router`]
-    /// until then.
+    /// Settles the listings' swaps through Tycho's `PropAMMFallbackRouter` instead of direct at
+    /// their doors, the default: the router quotes the door in the block the swap lands in and runs
+    /// the pool the solver names in the swap's `user_data` where the door quotes less or cannot
+    /// fill, as in a block without the maker's update, where the direct path reverts the route.
+    /// Components then carry [`FALLBACK_PROTOCOL_SYSTEM`] rather than [`PROTOCOL_SYSTEM`], which is
+    /// what selects the fallback encoder, and every swap is charged the cheaper of the router's two
+    /// branches. On Ethereum only, whose router its figures were measured through, and only for a
+    /// deployment that names its front's implementations, each one they were measured on
+    /// (`FALLBACK_MEASURED_ON`, none yet): any other feed given it does not build.
     ///
     /// The books are the direct path's, and tycho-execution adds the router's own work to a
     /// `fallback:` swap. A listing with a credit mode is published direct whatever this says,
-    /// under [`PROTOCOL_SYSTEM`] and charged the gas [`Self::credit_listing`] names: the router's
-    /// quote runs the listing's route once more, which no figure named for the direct path covers.
+    /// under [`PROTOCOL_SYSTEM`]: the router's quote runs the listing's route once more, which no
+    /// figure covers.
     pub fn with_fallback_router(mut self) -> Self {
-        self.fallback_router = Some(true);
+        self.fallback_router = true;
         self
     }
 
-    /// Sends every listing's swaps direct to its door under [`PROTOCOL_SYSTEM`], as on Base and BNB
-    /// Chain, where it is the default: a route that lands in a block without the maker's update
-    /// reverts whole. For a caller that names no fallback pool in a swap's `user_data`, which the
-    /// fallback encoder requires.
-    pub fn without_fallback_router(mut self) -> Self {
-        self.fallback_router = Some(false);
-        self
-    }
-
-    /// The USD stablecoins a book's liquidity is valued in, replacing the chain's curated set: a
-    /// listing quoted in one is valued at its notional, one quoted in another token through a
-    /// listing that trades that token, or its own base, for one. A listing none of them values
-    /// clears only a zero `min_tvl_usd`.
+    /// The USD stablecoins a book's liquidity is valued in, replacing the default set (the chain's
+    /// curated ones, and USD1 on BNB Chain): a listing quoted in one is valued at its notional, one
+    /// quoted in another token through a listing that trades that token, or its own base, for one.
+    /// A listing none of them values clears only a zero `min_tvl_usd`.
     pub fn usd_quote_tokens(mut self, usd_quote_tokens: HashSet<Bytes>) -> Self {
         self.usd_quote_tokens = usd_quote_tokens;
         self
@@ -539,7 +320,7 @@ impl EfficientPropFeedBuilder {
     }
 
     /// The state endpoints to read the next block's state map from, on Ethereum and BNB Chain
-    /// (required there, refused on Base): URLs answering the JSON-RPC method
+    /// (required there, refused elsewhere): URLs answering the JSON-RPC method
     /// `titan_getPammStateOverrides` for the chain: a builder's data hosts, or the protocol api's
     /// `/v1/<chain id>/state` where it serves the chain. On BNB Chain a map names its block
     /// (`blockNumber`) and no slot, and until a URL answers one the feed serves nothing there.
@@ -576,13 +357,14 @@ impl EfficientPropFeedBuilder {
     /// meters each JSON-RPC call inside them. For `n` listings, each side sampled at about 16 sizes
     /// (32 door quotes a listing; a side on a depth post adds one for each rung boundary its walk
     /// crosses, at most ten, twenty where a standing word may refill it), a poll makes:
-    /// - `2 + 7n` `eth_getStorageAt` calls: the front's implementation slot twice, and each
-    ///   listing's settings, controls, session, source, live-source and two board words;
-    /// - `eth_call`s of `Multicall3.aggregate3`: `ceil((n + 24) / 48)` reading the listings,
-    ///   `ceil(5n / 48)` asking each door's front, listing, base and fills, and for the quotes
-    ///   `ceil(32n / 48)` at the read's block and `ceil(32n / 45)` under each block override: the
-    ///   life's end, and for each distinct moment a premium window closes within the life two, the
-    ///   last block before it and the first at or after it (only the sides it closes on);
+    /// - `2 + 6n` `eth_getStorageAt` calls: the front's implementation slot twice, and each
+    ///   listing's settings, session, source, live-source and two board words;
+    /// - `eth_call`s of `Multicall3.aggregate3`: `ceil((n + 10 + d) / 48)` reading the listings,
+    ///   where `d` is how many approved desks' words are read, eight a poll at most, each 256 words
+    ///   of the front's storage (about 0.54M gas, and 16 KB of hex each way), `ceil(5n / 48)`
+    ///   asking each door's front, listing, base and fills, `ceil(34n / 48)` for the quotes at the
+    ///   read's block, with two calls to each listing's pool, its code version and its compliance
+    ///   hook, and `ceil(32n / 45)` for the quotes at the life's end, under a block override;
     /// - where `p` of the listings read a price print, `ceil(4p / 45)` more under each block
     ///   override at the last block of each second of the life between the read's block and its
     ///   last, asking each of their sides two quotes: `4p` quotes for each second asked. That is
@@ -605,42 +387,38 @@ impl EfficientPropFeedBuilder {
     ///   and one where it steps a second, each asking every size of their sides.
     ///
     /// A credit listing served asks the front's plan beside each of its quotes, twice its calls,
-    /// and where a side of it may route, a request before the doors' asks its door at the read's
-    /// block across its token's scale, how far the route reaches. Every listing's pool is asked
-    /// its two balances, its code version, its compliance hook and its safety hooks beside the
-    /// at-block quotes: five calls a listing in the `eth_call`s that carry those quotes, which
-    /// are then `ceil(37n / 48)` at 32 quotes a listing, and no request more. The pool of a credit
-    /// listing charged by its lenders is asked nine more there, for them.
+    /// and its pool nine calls more, for its lenders. Where a side of it may route, a request
+    /// before the doors' asks its door at the read's block across its token's scale, how far the
+    /// route reaches.
     ///
-    /// One listing with a premium window closing within the life, reading no print, makes 13 calls
-    /// a poll, 7 `eth_getStorageAt` and 6 `eth_call`, which
-    /// run 128 door quotes of about 70k to 110k gas each: at 250 ms, 52 calls and 512 quotes a
-    /// second; reading a print, at eight seconds asked, 21 calls a poll (84 a second, 640 quotes).
-    /// Ten listings make 70 calls a poll (280 a second, 2,560 quotes), and up to 90 (360 a second,
-    /// 5,120 quotes) when each has its own premium window closing; 98 (392 a second, 6,400 quotes)
-    /// when each also reads a print. A print living four seconds and posted every second lapses
-    /// within each poll's life: such a listing makes 26 calls a poll on Base (104 a second, 1,280
-    /// quotes). The default therefore needs a node that allows that rate: a rate-limited endpoint
-    /// answers with errors, the polls fail, and the snapshots are withdrawn 4 s after the last
-    /// refresh. For such an endpoint, set a longer `poll_interval` with [`Self::feed_config`].
+    /// Where the listings are of several pools, each pool's doors are asked in requests of their
+    /// own, sent at once, so that a pool slow to quote holds up its own listings alone: past the
+    /// listings' read, the counts above are each pool's.
+    ///
+    /// One listing reading no print makes 12 calls a poll, 8 `eth_getStorageAt` and 4 `eth_call`,
+    /// which run 64 door quotes of about 70k to 110k gas each: at 250 ms, 48 calls and 256 quotes a
+    /// second; reading a print, at eight seconds asked, 20 calls a poll (80 a second, 384 quotes).
+    /// Ten listings of one pool make 81 calls a poll (324 a second, 2,560 quotes), and 89 (356 a
+    /// second, 3,840 quotes) when each reads a print. A print living four seconds and posted every
+    /// second lapses within each poll's life: such a listing makes 25 calls a poll on Base (100 a
+    /// second, 1,024 quotes). The default therefore needs a node that allows that rate: a
+    /// rate-limited endpoint answers with errors, the polls fail, and the snapshots are withdrawn
+    /// 4 s after the last refresh. For such an endpoint, set a longer `poll_interval` with
+    /// [`Self::feed_config`].
     ///
     /// On Ethereum a poll that samples is four requests to the node and one POST to each state
     /// URL, sent with the first: four POSTs a second to each URL at 250 ms. The first request is
     /// the latest header (`eth_getBlockByNumber`), and every request after it names its block by
     /// that header's hash where the node answers it (EIP-1898), at the latest block or by its
-    /// number where it does not. The node is asked as on Base, less
-    /// BaseTime, and, before the doors, each listing's quote contract (`ceil(n / 48)` `eth_call`s)
-    /// and its settings and live-source words (`2n` `eth_getStorageAt` calls, and one for each desk
-    /// contract and two a listing from it) at the
-    /// latest block, from which the accounts each listing is asked under are picked. Every quote
-    /// is asked at one block, the next, and again at the block after for the listings that carry:
-    /// `ceil(32n / 46)` `eth_call`s for the quotes, and `ceil(32c / 46)` more for `c` carrying
-    /// listings. No premium, print or hold asks are made. A credit listing served asks the front's
-    /// plan beside each of its quotes, twice its calls. Every listing's pool is asked its five
-    /// calls, or the fourteen of a credit listing charged by its lenders, beside its quotes in the
-    /// next block, at each time that block is asked at. On BNB
-    /// Chain the second request also reads the head's parent's header (`eth_getBlockByNumber`),
-    /// for the time between the two.
+    /// number where it does not. The node is asked as on Base, less BaseTime, and, before the
+    /// doors, each listing's quote contract (`ceil(n / 48)` `eth_call`s) and its settings and
+    /// live-source words (`2n` `eth_getStorageAt` calls, and one for each desk contract and two a
+    /// listing from it) at the latest block, from which the accounts each listing is asked under
+    /// are picked. Every quote is asked at one block, the next, and again at the block after for
+    /// the listings that carry: `ceil(34n / 46)` `eth_call`s for the quotes and the pools' two
+    /// calls, at each time that block is asked at, and `ceil(32c / 46)` more for `c` carrying
+    /// listings. No print or hold asks are made. On BNB Chain the second request also reads the
+    /// head's parent's header (`eth_getBlockByNumber`), for the time between the two.
     ///
     /// What the node answered at a head by its hash with no override is not asked again there:
     /// the listings, the implementation and every storage word are read once a head, the
@@ -661,44 +439,21 @@ impl EfficientPropFeedBuilder {
 
     /// The feed of the chain's own path.
     ///
-    /// Fails for a chain other than Ethereum, Base, BNB Chain, Arbitrum and Robinhood, for a
-    /// preset given another chain than its own, for Ethereum or BNB Chain without a state URL or
-    /// Base, Arbitrum or Robinhood with one, for a quote layout other than
-    /// [`QUOTE_LAYOUT_BUILDER`] on Ethereum and BNB Chain or any on Base, Arbitrum or Robinhood,
-    /// for an RPC URL, a state URL or a desk list URL that is not one, for a state URL or a desk
-    /// list URL that is neither https nor http to a loopback host, for a front, factory or
-    /// implementation that is not an address or is the zero address, for a desk contract code hash
-    /// missing or not 32 bytes, one other than the builder desks' on Ethereum and BNB Chain or zero
-    /// on Base, Arbitrum and Robinhood, for an implementation code hash not 32 bytes, for an empty
-    /// allow-list, for a feed config that never withdraws a snapshot, for a number of sizes
-    /// outside 1 to 64, for the fallback router off Ethereum or on a front its figures were not
-    /// measured on, and for a credit listing of an id the front cannot hand out, or named twice.
-    /// The node's chain is checked on every poll, which fails fatally when the node serves another
-    /// one.
+    /// Fails for a chain other than Ethereum, Base, BNB Chain, Arbitrum and Robinhood, for Ethereum
+    /// or BNB Chain without a state URL or another with one, for an RPC URL, a state URL or a desk
+    /// list URL that is not one, for a state URL or a desk list URL that is neither https nor http
+    /// to a loopback host, for a front, factory or implementation that is not an address or is the
+    /// zero address, for a pool code version that cannot be read as 5, for a feed config that never
+    /// withdraws a snapshot, for a number of sizes outside 1 to 64, and for the fallback router off
+    /// Ethereum or on a front its figures were not measured on. The node's chain is checked on
+    /// every poll, which fails fatally when the node serves another one.
     pub fn build(self) -> Result<EfficientPropFeed, FeedError> {
-        self.build_path()
-    }
-
-    /// [`Self::build`]'s body.
-    pub(super) fn build_path(self) -> Result<EfficientPropFeed, FeedError> {
         telemetry::init();
         let chain = self.book_config.chain;
-        if let Some(preset) = self
-            .preset_chain
-            .filter(|preset| *preset != chain)
-        {
-            return Err(FeedError::InvalidInput(format!(
-                "Efficient PropAMM's {preset} preset names {preset}'s deployment, not {chain}'s: \
-                 the front's addresses are the same there, its implementation's code and its \
-                 price sources are not"
-            )));
-        }
-        let (gas_chain, default_landing_allowance) = match chain {
-            Chain::Base => (GasChain::Base, DEFAULT_LANDING_ALLOWANCE),
-            Chain::Ethereum => (GasChain::Ethereum, ETHEREUM_LANDING_ALLOWANCE),
-            Chain::Bsc => (GasChain::Bnb, BNB_LANDING_ALLOWANCE),
-            Chain::Arbitrum => (GasChain::Arbitrum, DEFAULT_LANDING_ALLOWANCE),
-            Chain::Robinhood => (GasChain::Robinhood, DEFAULT_LANDING_ALLOWANCE),
+        let default_landing_allowance = match chain {
+            Chain::Base | Chain::Arbitrum | Chain::Robinhood => DEFAULT_LANDING_ALLOWANCE,
+            Chain::Ethereum => ETHEREUM_LANDING_ALLOWANCE,
+            Chain::Bsc => BNB_LANDING_ALLOWANCE,
             Chain::Starknet |
             Chain::ZkSync |
             Chain::Unichain |
@@ -714,20 +469,22 @@ impl EfficientPropFeedBuilder {
                 )));
             }
         };
-        let next_block = match (gas_chain, self.state_urls.is_empty()) {
-            (GasChain::Base | GasChain::Arbitrum | GasChain::Robinhood, true) => None,
-            (GasChain::Base | GasChain::Arbitrum | GasChain::Robinhood, false) => {
+        let cadence = if chain == Chain::Bsc { Cadence::BNB } else { Cadence::Slots };
+        let builder_chain = matches!(chain, Chain::Ethereum | Chain::Bsc);
+        let next_block = match (builder_chain, self.state_urls.is_empty()) {
+            (false, true) => None,
+            (false, false) => {
                 return Err(FeedError::InvalidInput(
                     "Efficient PropAMM state URLs are read on Ethereum and BNB Chain only".into(),
                 ))
             }
-            (GasChain::Ethereum | GasChain::Bnb, true) => {
+            (true, true) => {
                 return Err(FeedError::InvalidInput(format!(
                     "Efficient PropAMM on {chain} needs a state URL: its makers' quotes are in \
                          the next block's state map"
                 )))
             }
-            (GasChain::Ethereum | GasChain::Bnb, false) => {
+            (true, false) => {
                 let urls = self
                     .state_urls
                     .iter()
@@ -736,64 +493,22 @@ impl EfficientPropFeedBuilder {
                     .collect::<Result<Vec<_>, _>>()?;
                 // Half the poll's own timeout at most, so a URL that hangs leaves the poll time
                 // to read the doors from the others' maps; the reader gives less on short blocks.
-                let cadence =
-                    if gas_chain == GasChain::Bnb { Cadence::BNB } else { Cadence::Slots };
                 Some(NextBlockReader::new_in(urls, self.feed_config.request_timeout / 2, cadence)?)
             }
         };
-        if self.fallback_router == Some(true) && gas_chain != GasChain::Ethereum {
+        if self.fallback_router && chain != Chain::Ethereum {
             return Err(FeedError::InvalidInput(format!(
                 "Efficient PropAMM through the fallback router is served on Ethereum only, where \
                  its gas was measured, not {chain}"
             )));
         }
-        let through_fallback = self
-            .fallback_router
-            .unwrap_or(gas_chain == GasChain::Ethereum);
-        let mut credit = BTreeMap::new();
-        for (listing, gas) in self.credit_listings {
-            if !(1..=MAX_LISTING).contains(&listing) {
-                return Err(FeedError::InvalidInput(format!(
-                    "Efficient PropAMM credit listing {listing} is not an id the front hands out"
-                )));
-            }
-            if credit.insert(listing, gas).is_some() {
-                return Err(FeedError::InvalidInput(format!(
-                    "Efficient PropAMM credit listing {listing} is named twice"
-                )));
-            }
-        }
-        let mut versions = BTreeSet::from(POOL_VERSIONS);
+        let mut versions = BTreeSet::from([POOL_VERSION]);
         for version in self.versions_read_as_5 {
-            if version == 0 || !versions.insert(version) {
+            if version <= 3 || !versions.insert(version) {
                 return Err(FeedError::InvalidInput(format!(
-                    "Efficient PropAMM pool code version {version} cannot be read as 5: it is 0, \
-                     one the feed reads already, or named twice"
+                    "Efficient PropAMM pool code version {version} cannot be read as 5: it is 0 to \
+                     3, 5 itself, or named twice"
                 )));
-            }
-        }
-        let class_gas = class_gas_rows(CLASS_GAS_TABLE, self.class_gas, gas_chain, &versions)?;
-        let credit_by_lender =
-            credit_gas_rows(CREDIT_GAS_TABLE, self.class_credit_gas, gas_chain, &versions)?;
-        let mut safety_hooks = BTreeMap::new();
-        for (hook, gas) in &self.safety_hooks {
-            let hook = address(hook, "approved safety hook")?;
-            let refused = |reason: &str| {
-                Err(FeedError::InvalidInput(format!(
-                    "Efficient PropAMM approved safety hook {hook} {reason}"
-                )))
-            };
-            if hook == Address::ZERO {
-                return refused("is the zero address");
-            }
-            if gas.get() > MAX_NAMED_GAS {
-                return refused("adds a gas figure over 8,000,000");
-            }
-            if safety_hooks
-                .insert(hook, gas.get())
-                .is_some()
-            {
-                return refused("is named twice");
             }
         }
         let desks = ApprovedDesks::new(
@@ -820,77 +535,7 @@ impl EfficientPropFeedBuilder {
                 self.rungs
             )));
         }
-        let EfficientPropDeployment {
-            quote_layout,
-            front,
-            factory,
-            cell_codehash,
-            implementations,
-        } = &self.deployment;
-        let chain_label = match gas_chain {
-            GasChain::Base => "Base",
-            GasChain::Arbitrum => "Arbitrum",
-            GasChain::Robinhood => "Robinhood",
-            GasChain::Ethereum => "Ethereum",
-            GasChain::Bnb => "BNB Chain",
-        };
-        match (gas_chain, quote_layout.as_deref()) {
-            (GasChain::Base | GasChain::Arbitrum | GasChain::Robinhood, None) => {}
-            (GasChain::Base | GasChain::Arbitrum | GasChain::Robinhood, Some(layout)) => {
-                return Err(FeedError::InvalidInput(format!(
-                    "Efficient PropAMM quote contract layout {layout:?} is set on {chain_label}, \
-                     where the feed samples the doors and reads no quote contract: leave it unset"
-                )))
-            }
-            (GasChain::Ethereum | GasChain::Bnb, Some(QUOTE_LAYOUT_BUILDER)) => {}
-            (GasChain::Ethereum | GasChain::Bnb, other) => {
-                return Err(FeedError::InvalidInput(format!(
-                    "Efficient PropAMM quote contract layout {other:?} is not one this \
-                     integration reads: {chain} needs {QUOTE_LAYOUT_BUILDER:?}, the layout on \
-                     Ethereum and BNB Chain"
-                )))
-            }
-        }
-        // Every chain's front places each maker's desk contract by this hash: a listing is
-        // served only where that contract is approved, and on Ethereum it also places the quote.
-        let Some(cell_codehash) = cell_codehash else {
-            return Err(FeedError::InvalidInput(
-                "Efficient PropAMM needs the desk contract code hash: it places each maker's desk \
-                 contract, which a listing is served by only where approved"
-                    .into(),
-            ));
-        };
-        let cell_codehash = B256::try_from(cell_codehash.as_ref()).map_err(|e| {
-            FeedError::InvalidInput(format!(
-                "Efficient PropAMM desk contract code hash {cell_codehash} is not 32 bytes: {e}"
-            ))
-        })?;
-        // Every poll holds the front's own `CELL_CODEHASH` to this hash. On Ethereum and BNB Chain
-        // it must be the builder desks', whose layout the next block's quotes are read in. On
-        // Base, Arbitrum and Robinhood it is the deployment's own setting: any hash but zero.
-        let builder_desks = match gas_chain {
-            GasChain::Ethereum | GasChain::Bnb => true,
-            GasChain::Base | GasChain::Arbitrum | GasChain::Robinhood => false,
-        };
-        if builder_desks && cell_codehash != BUILDER_DESK_CODEHASH {
-            return Err(FeedError::InvalidInput(format!(
-                "Efficient PropAMM desk contract code hash {cell_codehash} is not a desk code hash \
-                 this integration reads on {chain} (expected {BUILDER_DESK_CODEHASH}): its front \
-                 is another build"
-            )));
-        }
-        if !builder_desks && cell_codehash == B256::ZERO {
-            return Err(FeedError::InvalidInput(format!(
-                "Efficient PropAMM desk contract code hash is zero on {chain_label}: name the hash \
-                 its front's `CELL_CODEHASH` answers"
-            )));
-        }
-        let cell_codehash = Some(cell_codehash);
-        if implementations.is_empty() {
-            return Err(FeedError::InvalidInput(
-                "Efficient PropAMM has no front implementation on its allow-list".into(),
-            ));
-        }
+        let EfficientPropDeployment { front, factory, implementations } = &self.deployment;
         let implementations = implementations
             .iter()
             .map(|implementation| address(implementation, "front implementation"))
@@ -909,22 +554,20 @@ impl EfficientPropFeedBuilder {
             ));
         }
         // The fallback router's figures were measured on builds of the front listed in
-        // `FALLBACK_MEASURED_ON`: a feed through the router for any other front does not build,
-        // whoever names the deployment, because every swap would be charged a figure whose
-        // relation to its cost is unknown.
-        if through_fallback {
-            if let Some(unmeasured) = implementations
+        // `FALLBACK_MEASURED_ON`: a feed through the router for any other front, or for one whose
+        // implementations the deployment does not name, does not build, because every swap would
+        // be charged a figure whose relation to its cost is unknown.
+        let measured = !implementations.is_empty() &&
+            implementations
                 .iter()
-                .find(|implementation| !fallback_measured_on(implementation))
-            {
-                return Err(FeedError::InvalidInput(format!(
-                    "Efficient PropAMM fallback charge is unmeasured for this build: the fallback \
-                     router's gas figures were not measured on the front implementation \
-                     {unmeasured}, so a feed through the router does not build; \
-                     `without_fallback_router` sends every listing direct, charged the gas \
-                     `credit_listing` names"
-                )));
-            }
+                .all(fallback_measured_on);
+        if self.fallback_router && !measured {
+            return Err(FeedError::InvalidInput(
+                "Efficient PropAMM fallback charge is unmeasured for this build: a feed through \
+                 the fallback router builds only where the deployment names its front's \
+                 implementations, each one the router's gas figures were measured on"
+                    .into(),
+            ));
         }
         // A poll's books are published when its fetch ends, at most a request timeout after it
         // starts; a published snapshot is served until the next one or until it is withdrawn, at
@@ -938,158 +581,45 @@ impl EfficientPropFeedBuilder {
         let served = max_snapshot_age + landing_allowance;
         let millis = |duration: Duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
         let hold_ms = millis(self.feed_config.request_timeout + served);
-        let door_codehash = self
-            .door_code_hash
-            .map(|hash| {
-                B256::try_from(hash.as_ref()).map_err(|e| {
-                    FeedError::InvalidInput(format!(
-                        "Efficient PropAMM door code hash {hash} is not a hash of 32 bytes: {e}"
-                    ))
-                })
-            })
-            .transpose()?;
-        let implementation_codehashes = self
-            .implementation_code_hashes
-            .iter()
-            .map(|hash| {
-                B256::try_from(hash.as_ref()).map_err(|e| {
-                    FeedError::InvalidInput(format!(
-                        "Efficient PropAMM implementation code hash {hash} is not a hash of 32 \
-                         bytes: {e}"
-                    ))
-                })
-            })
-            .collect::<Result<_, _>>()?;
         let mut reader = DoorsReader::new(
             rpc_url,
             self.book_config.chain,
             front,
             factory,
-            cell_codehash,
             implementations,
             self.rungs,
             self.min_tip_cap_wei,
             self.price_sources,
-            credit,
             desks,
             next_block,
         );
-        reader.unnamed_places = (!through_fallback).then(|| {
-            class_gas
-                .iter()
-                .map(|&(_, _, pair, _)| pair)
-                .collect()
-        });
-        reader.credit_by_lender = credit_by_lender;
-        reader.safety_hooks = safety_hooks;
         reader.pool_versions = versions;
-        reader.door_codehash = door_codehash;
-        reader.implementation_codehashes = implementation_codehashes;
+        // Half the poll's timeout, as a state URL is given: a pool that hangs leaves it time for
+        // the listings' read before and the books after.
+        reader.pool_timeout = cadence.pool_timeout(self.feed_config.request_timeout / 2);
         Ok(EfficientPropFeed {
             feed_config: self.feed_config,
             source: EfficientPropBookSource {
                 reader,
                 assembler: EfficientPropBookAssembler {
-                    through_fallback,
+                    through_fallback: self.fallback_router,
                     book_config: self.book_config,
                     usd_quote_tokens: Arc::new(self.usd_quote_tokens),
                     landing_ms: millis(landing_allowance),
-                    gas_chain,
-                    class_gas,
                 },
                 hold_ms,
                 served_ms: millis(served),
                 clock: Arc::new(unix_now_ms),
-                last_block: Arc::new(AtomicU64::new(0)),
+                read_guard: Arc::new(ReadGuard::new(
+                    "Efficient PropAMM",
+                    Duration::from_secs(MAX_READ_LAG_SECS),
+                )),
                 clock_behind: Arc::new(AtomicBool::new(false)),
                 #[cfg(test)]
                 clock_behind_warnings: Arc::default(),
             },
         })
     }
-}
-
-/// The class gas figures of `chain`: the rows of `built_in`, then those the caller `named`, so
-/// that a lookup, which takes the first row of a class, finds the built-in one where there is one.
-/// `versions` are the pool code versions the feed reads.
-fn class_gas_rows(
-    built_in: &[ClassGasEntry],
-    named: Vec<(u32, PairPlace, DirectionGas)>,
-    chain: GasChain,
-    versions: &BTreeSet<u32>,
-) -> Result<Vec<ClassGasEntry>, FeedError> {
-    let mut rows: Vec<ClassGasEntry> = Vec::with_capacity(named.len());
-    for (version, pair, gas) in named {
-        let refused = |reason: &str| {
-            Err(FeedError::InvalidInput(format!(
-                "Efficient PropAMM class gas of pool code version {version}, {pair:?}, {reason}"
-            )))
-        };
-        if !versions.contains(&version) {
-            return refused("is of a version that is not one this feed reads");
-        }
-        if gas.sell_base.max(gas.buy_base).get() > MAX_NAMED_GAS {
-            return refused("is over 8,000,000");
-        }
-        if class_gas_in(&rows, Some(version), chain, pair).is_some() {
-            return refused("is named twice");
-        }
-        rows.push((version, chain, pair, gas));
-    }
-    Ok(built_in
-        .iter()
-        .copied()
-        .filter(|&(_, on, ..)| on == chain)
-        .chain(rows)
-        .collect())
-}
-
-/// The credit gas figures of `chain` by pool code version and kind of lender: those the caller
-/// `named`, each replaced whole by `built_in`'s of the same lender where there are any. `versions`
-/// are the pool code versions the feed reads.
-fn credit_gas_rows(
-    built_in: &[CreditGasEntry],
-    named: Vec<(u32, u8, CreditGas)>,
-    chain: GasChain,
-    versions: &BTreeSet<u32>,
-) -> Result<BTreeMap<(u32, u8), CreditGas>, FeedError> {
-    let mut rows = BTreeMap::new();
-    for (version, kind, gas) in named {
-        let refused = |reason: &str| {
-            Err(FeedError::InvalidInput(format!(
-                "Efficient PropAMM credit gas of pool code version {version}, lender kind {kind}, \
-                 {reason}"
-            )))
-        };
-        if !versions.contains(&version) {
-            return refused("is of a version that is not one this feed reads");
-        }
-        let most = gas
-            .most_before_refunds
-            .map(NonZeroU64::get);
-        if most.max(Some(gas.dearest_charge())) > Some(MAX_NAMED_GAS) {
-            return refused("is over 8,000,000");
-        }
-        if most.is_some_and(|most| most < gas.least_before_refunds()) {
-            return refused(
-                "names a dearest fill before refunds under its dearest charge and the 19,900 every \
-                 fill is refunded",
-            );
-        }
-        if rows
-            .insert((version, kind), gas)
-            .is_some()
-        {
-            return refused("is named twice");
-        }
-    }
-    rows.extend(
-        built_in
-            .iter()
-            .filter(|&&(_, on, ..)| on == chain)
-            .map(|&(version, _, kind, gas)| ((version, kind), gas)),
-    );
-    Ok(rows)
 }
 
 /// `url` parsed, where a feed may read it: over https, or over http from a loopback host. A state
@@ -1117,19 +647,6 @@ fn checked_url(url: &str, what: &str) -> Result<Url, FeedError> {
             "Efficient PropAMM {what} must be https, or http to a loopback host"
         ))),
     }
-}
-
-/// A hash as the builder takes it.
-fn bytes32(hash: B256) -> Bytes {
-    Bytes::from(hash.0.to_vec())
-}
-
-/// The runtime code hashes of the implementations a preset names.
-fn code_hashes(implementations: &[(Address, B256)]) -> Vec<Bytes> {
-    implementations
-        .iter()
-        .map(|(_, hash)| bytes32(*hash))
-        .collect()
 }
 
 fn address(bytes: &Bytes, what: &str) -> Result<Address, FeedError> {
@@ -1164,8 +681,9 @@ pub(super) struct EfficientPropBookSource {
     /// How long past a poll's end, in ms, its books may be served and a route priced from them
     /// land: the snapshot's age limit and the landing allowance.
     pub(super) served_ms: u64,
-    /// The newest block a poll has read, so that a node answering from an older one is caught.
-    pub(super) last_block: Arc<AtomicU64>,
+    /// Holds the newest block a poll has read, so that a node answering from an older one is
+    /// caught.
+    pub(super) read_guard: Arc<ReadGuard>,
     /// Whether the last poll found the wall clock behind the chain's (see
     /// [`Self::clock_behind`]): its warning is logged when a poll first finds it so.
     pub(super) clock_behind: Arc<AtomicBool>,
@@ -1178,7 +696,8 @@ impl HttpSource for EfficientPropBookSource {
     type Snapshot = BookSnapshot<ReceivedAt>;
 
     /// A read that fails fails the poll, and so does one from a block older than a previous
-    /// poll's or more than [`MAX_READ_LAG_SECS`] behind the wall clock, at the poll's start (at
+    /// poll's, until ten in a row are ([`ReadGuard`]), or more than [`MAX_READ_LAG_SECS`] behind
+    /// the wall clock, at the poll's start (at
     /// the read's first request, before any door is asked) or at its end: a load-balanced or
     /// lagging node would otherwise roll the books back or publish quotes of replaced words. On
     /// Ethereum, where a poll with no map for the next block serves nothing without failing, a
@@ -1232,18 +751,9 @@ impl EfficientPropBookSource {
         }
         // A builder chain's poll that found no map for the next block serves nothing: its block
         // is the node's latest, which may lag a block served before, and is not counted as read.
-        let newest = if read.answered_at_block {
-            self.last_block
-                .fetch_max(read.block_number, Ordering::Relaxed)
-        } else {
-            read.block_number
-        };
-        if read.block_number < newest {
-            return Err(FeedError::Connection(format!(
-                "Efficient PropAMM node answered from block {}, older than block {newest} already \
-                 read",
-                read.block_number
-            )));
+        if read.answered_at_block {
+            self.read_guard
+                .check_block_order(read.block_number)?;
         }
         if self.clock_behind(&read, now_ms) {
             read.doors.clear();
@@ -1307,24 +817,20 @@ fn unix_now_ms() -> u64 {
 /// one side and clears the TVL floor.
 #[derive(Debug, Clone)]
 pub(super) struct EfficientPropBookAssembler {
-    /// Whether the listings settle through the fallback router: the default on Ethereum. A
-    /// listing with a credit mode is published direct whatever this says.
+    /// Whether the listings settle through the fallback router, as the caller asks. A listing with
+    /// a credit mode is published direct whatever this says.
     pub(super) through_fallback: bool,
     pub(super) book_config: BookFeedConfig,
     pub(super) usd_quote_tokens: Arc<HashSet<Bytes>>,
     /// The landing allowance, ms: how long a route sent takes to land.
     pub(super) landing_ms: u64,
-    /// The chain whose measured gas the states charge.
-    pub(super) gas_chain: GasChain,
-    /// The class gas figures of that chain ([`class_gas_rows`]).
-    pub(super) class_gas: Vec<ClassGasEntry>,
 }
 
 impl EfficientPropBookAssembler {
     /// The least time a side is served for on this chain ([`MIN_SIDE_SERVED_MS`],
     /// [`BNB_MIN_SIDE_SERVED_MS`]).
     pub(super) fn min_side_ms(&self) -> u64 {
-        if self.gas_chain == GasChain::Bnb {
+        if self.book_config.chain == Chain::Bsc {
             BNB_MIN_SIDE_SERVED_MS
         } else {
             MIN_SIDE_SERVED_MS
@@ -1374,11 +880,11 @@ impl EfficientPropBookAssembler {
                 .iter()
                 .find(|read| read.door.as_slice() == door.as_ref());
             let tip_cap_wei = door_read.and_then(|read| read.tip_cap_wei);
-            // What its fills are measured to cost, beside each swap's charge: each figure only
-            // where one measured on the listing states it. By the listing's credit mode, not by
-            // the sizes this book serves: a credit listing cut to its custody sizes (it shares
-            // its pool) still fills through the route where custody falls short at the fill.
-            let outlook = state.gas_outlook(door_read.is_some_and(|read| read.credit.is_some()));
+            // By the listing's credit mode, not by the sizes this book serves: a credit listing cut
+            // to its custody sizes still fills through the route where custody falls short at the
+            // fill.
+            let expected_gas =
+                state.expected_gas(door_read.is_some_and(|read| read.credit.is_some()));
             let mut book = pair_book(
                 system,
                 PROTOCOL_TYPE,
@@ -1415,8 +921,8 @@ impl EfficientPropBookAssembler {
                 }
             }
             for (attribute, gas) in [
-                (EXPECTED_GAS_ATTRIBUTE, outlook.expected),
-                (GAS_LIMIT_ADDITION_ATTRIBUTE, outlook.limit),
+                (EXPECTED_GAS_ATTRIBUTE, expected_gas),
+                (GAS_LIMIT_ADDITION_ATTRIBUTE, Some(GAS_LIMIT_ADDITION)),
             ] {
                 if let Some(gas) = gas {
                     book.component
@@ -1550,48 +1056,19 @@ impl EfficientPropBookAssembler {
             );
             return None;
         }
-        let state = EfficientPropState::new(
-            base_token.clone(),
-            quote_token.clone(),
-            Bytes::from(door.door.to_vec()),
-            bid,
-            ask,
-            door.reads,
-            door.pair,
-            self.gas_chain,
-            credit
-                .map(|credit| credit.gas)
-                .or(door.named_gas)
-                .or_else(|| self.class_gas(door)),
-        )
-        .with_pool_lacking(door.pool_lacks.0, door.pool_lacks.1)
-        .with_pool_code_version(door.pool_code_version)
-        // A listing with a credit mode is sent direct: the router's quote of its door would run
-        // its route once more, which the gas named for it does not count.
-        .with_fallback_router(self.through_fallback && credit.is_none())
-        .with_deadlines(bid_until, ask_until)
-        .with_priced_block(read.priced.clone());
-        if !state.has_gas() {
-            debug!(
-                listing = door.listing,
-                door = %door.door,
-                "skipping listing whose pair's gas was not measured, with no gas configured"
-            );
-            return None;
-        }
-        Some(state)
-    }
-
-    /// What a fill of `door` costs by its class, all of them inside custody, and the most its
-    /// pool's safety hooks add: the gas of a listing named none. `None` where its class has no
-    /// figure.
-    fn class_gas(&self, door: &DoorRead) -> Option<CreditGas> {
-        class_gas_in(&self.class_gas, door.pool_code_version, self.gas_chain, door.pair).map(
-            |class| CreditGas {
-                custody: class.plus(door.hooks_gas),
-                route: None,
-                most_before_refunds: None,
-            },
+        Some(
+            EfficientPropState::new(
+                base_token.clone(),
+                quote_token.clone(),
+                Bytes::from(door.door.to_vec()),
+                bid,
+                ask,
+            )
+            // A listing with a credit mode is sent direct: the router's quote of its door would run
+            // its route once more, which no figure counts.
+            .with_fallback_router(self.through_fallback && credit.is_none())
+            .with_deadlines(bid_until, ask_until)
+            .with_priced_block(read.priced.clone()),
         )
     }
 
@@ -1663,9 +1140,13 @@ fn component_id(protocol_system: &str, base: &Bytes, quote: &Bytes, door: &Bytes
 mod tests {
     use std::{
         collections::HashMap,
-        sync::{atomic::AtomicU32, Mutex},
+        sync::{
+            atomic::{AtomicU32, AtomicU64},
+            Mutex,
+        },
     };
 
+    use alloy::primitives::B256;
     use num_bigint::BigUint;
     use rstest::rstest;
     use tycho_common::simulation::errors::SimulationError;
@@ -1679,82 +1160,90 @@ mod tests {
         pamm::protocols::efficient_prop::{
             desks::READ_EVERY,
             test_support::{
-                approved_storage_desks, book_config, bytes, cbbtc_address, credit_gas, deployment,
-                desk_cell_with, direction_gas, door_of, named_gas, storage_deployment, token, usdc,
-                usdc_address, weth, weth_address, FakeAging, FakeClock, FakeHold, FakeLender,
-                FakeListing, FakeNode, FakeSide, Overrides, PoolView, APPROVED_SOURCE, FACTORY,
-                FENCE_PRINT, FENCE_SESSION, FENCE_WORD, FRONT, MAX_TTL_MS, NODE_TIMESTAMP,
-                STORAGE_DESK_CODEHASH,
+                approved_desks, book_config, bytes, cbbtc_address, deployment, desk_cell, door_of,
+                own_pool, token, usdc, usdc_address, weth, weth_address, FakeAging, FakeClock,
+                FakeHold, FakeLender, FakeListing, FakeNode, FakeSide, Overrides, PoolView,
+                APPROVED_SOURCE, CELL_CODEHASH, FACTORY, FENCE_PRINT, FENCE_SESSION, FENCE_WORD,
+                FRONT, MAX_TTL_MS, NODE_TIMESTAMP,
             },
         },
         snapshot_feed::http::test_support::spawn_http_server,
     };
 
-    /// A source polling `node_url`, its wall clock stopped at `now_ms`, Unix milliseconds, with
-    /// the fake front's price source approved.
+    /// A source polling `node_url`, its wall clock stopped at `now_ms`, Unix milliseconds, with no
+    /// price source named.
     fn source(node_url: &str, book_config: BookFeedConfig, now_ms: u64) -> EfficientPropBookSource {
-        source_approving(node_url, book_config, now_ms, &[APPROVED_SOURCE])
+        source_approving(node_url, book_config, now_ms, &[])
     }
 
-    /// The same, approving the price sources `approved`.
+    /// The same, naming the price sources `approved`.
     fn source_approving(
         node_url: &str,
         book_config: BookFeedConfig,
         now_ms: u64,
         approved: &[u32],
     ) -> EfficientPropBookSource {
-        let mut source = base_builder(book_config, node_url.to_string())
-            .approved_price_sources(approved.iter().copied())
-            .build_path()
-            .unwrap()
-            .source;
-        source.clock = Arc::new(move || now_ms);
+        let builder = feed_builder(book_config, node_url.to_string())
+            .approved_price_sources(approved.iter().copied());
+        source_at(builder, now_ms)
+    }
+
+    /// The source `builder` gives, its wall clock stopped at `now_ms` and its front's listings
+    /// [`known`].
+    fn source_at(builder: EfficientPropFeedBuilder, now_ms: u64) -> EfficientPropBookSource {
+        let source = patient(builder, now_ms);
         known(&source);
         source
+    }
+
+    /// The source `builder` gives, its wall clock stopped at `now_ms`, each pool's doors given a
+    /// minute: a machine that runs every test at once answers slower than a node does.
+    fn patient(builder: EfficientPropFeedBuilder, now_ms: u64) -> EfficientPropBookSource {
+        let mut source = builder.build().unwrap().source;
+        source.clock = Arc::new(move || now_ms);
+        source.reader.pool_timeout = Duration::from_secs(60);
+        source
+    }
+
+    /// The same, its clock at the fake node's block.
+    fn known_source(builder: EfficientPropFeedBuilder) -> EfficientPropBookSource {
+        source_at(builder, NODE_TIMESTAMP * 1000)
     }
 
     /// Leaves `source` as earlier polls would have: its front's first eight desk ids placed, and
     /// its first sixteen listing ids known, which its next poll asks the front for.
     fn known(source: &EfficientPropBookSource) {
-        source.reader.finder.known(8, 16);
-    }
-
-    /// A builder of the fake front on Base approving the desk contracts of its first 64 desk
-    /// ids and naming [`named_gas`] for its first 64 listings: on Base a listing is served only
-    /// with its desk approved and its gas named.
-    fn base_builder(book_config: BookFeedConfig, node_url: String) -> EfficientPropFeedBuilder {
-        (1..=64).fold(
-            EfficientPropFeedBuilder::new(book_config, node_url, deployment())
-                .with_approved_desks(approved_storage_desks()),
-            |builder, listing| builder.credit_listing(listing, named_gas()),
-        )
-    }
-
-    /// A source polling `node_url` on Base that has polled nothing yet, as a restart leaves it: it
-    /// approves the desk contracts `desks` and names [`named_gas`] for `listings`.
-    fn unpolled(
-        node_url: &str,
-        desks: Vec<Bytes>,
-        listings: impl IntoIterator<Item = u32>,
-    ) -> EfficientPropBookSource {
-        let builder =
-            EfficientPropFeedBuilder::new(book_config(), node_url.to_string(), deployment())
-                .with_approved_desks(desks);
-        let mut source = listings
-            .into_iter()
-            .fold(builder, |builder, listing| builder.credit_listing(listing, named_gas()))
-            .build_path()
-            .unwrap()
-            .source;
-        source.clock = Arc::new(|| NODE_TIMESTAMP * 1000);
         source
+            .reader
+            .finder
+            .known(CELL_CODEHASH, 8, 16);
+    }
+
+    /// A builder of the fake front on `book_config`'s chain, approving the desk contracts of its
+    /// first 64 desk ids.
+    fn feed_builder(book_config: BookFeedConfig, node_url: String) -> EfficientPropFeedBuilder {
+        EfficientPropFeedBuilder::new(book_config, node_url)
+            .with_deployment(deployment())
+            .with_approved_desks(approved_desks())
+    }
+
+    /// The source `builder` gives, having polled nothing yet, as a restart leaves it.
+    fn unpolled_source(builder: EfficientPropFeedBuilder) -> EfficientPropBookSource {
+        patient(builder, NODE_TIMESTAMP * 1000)
+    }
+
+    /// The same of a feed polling `node_url` on Base, approving the desk contracts `desks`.
+    fn unpolled(node_url: &str, desks: Vec<Bytes>) -> EfficientPropBookSource {
+        unpolled_source(
+            feed_builder(book_config(), node_url.to_string()).with_approved_desks(desks),
+        )
     }
 
     /// The desk contracts of the fake front's desk ids `desks`.
     fn cells(desks: impl IntoIterator<Item = u32>) -> Vec<Bytes> {
         desks
             .into_iter()
-            .map(|desk| bytes(desk_cell_with(desk, STORAGE_DESK_CODEHASH)))
+            .map(|desk| bytes(desk_cell(desk)))
             .collect()
     }
 
@@ -1829,9 +1318,9 @@ mod tests {
     /// Base refuses it.
     #[test]
     fn the_builder_refuses_the_fallback_router_on_base() {
-        let error = base_builder(book_config(), "http://node".to_string())
+        let error = feed_builder(book_config(), "http://node".to_string())
             .with_fallback_router()
-            .build_path()
+            .build()
             .unwrap_err();
 
         assert!(
@@ -2616,12 +2105,12 @@ mod tests {
         }
     }
 
-    /// A listing reading a price print fills at its source's answer, read in the fill itself, and
-    /// anyone may register a source and bind it to a listing of their own: one answering well where
-    /// the transaction carries no gas price, as every quote here does, and worse in a real fill.
-    /// So such a listing is served only where every source it is bound to, its primary and its
-    /// backup, is one the integration's operator approved; a listing reading no print reads no
-    /// source, whatever it is bound to.
+    /// A listing reading a price print fills at its source's answer, read in the fill itself, and a
+    /// source's code can tell a fill from a quote: one may answer well where the transaction
+    /// carries no gas price, as every quote here does, and worse in a real fill. So where the
+    /// caller names price sources, such a listing is served only where every source it is bound to,
+    /// its primary and its backup, is one of them; a listing reading no print reads no source,
+    /// whatever it is bound to.
     #[rstest]
     #[case::print_on_an_approved_source(FENCE_PRINT, false, (APPROVED_SOURCE, 0), true)]
     #[case::print_on_another(FENCE_PRINT, false, (9, 0), false)]
@@ -2665,7 +2154,7 @@ mod tests {
         }
     }
 
-    /// A tied listing is not served, its source approved or not: it walks its maker's ladder from
+    /// A tied listing is not served, its source named or not: it walks its maker's ladder from
     /// its print rather than its word, which no few samples bound over a book's life. A listing
     /// reading a print whose live source's copy the node does not answer may be tied to a source
     /// whose lane is unknown, and is left out too. A listing on a guarded source is served (see
@@ -2932,200 +2421,57 @@ mod tests {
         assert!(books.is_empty());
     }
 
-    /// A fill reading a price print spends more than one reading only the word, and a print from
-    /// a guarded source more again, but no class of the deployed build was measured on Base: each
-    /// listing is charged the gas named for it, whatever it reads, 95,825 selling base and 96,239
-    /// buying it here.
+    /// A swap is charged one figure where its pool's own tokens pay it, whatever its listing reads
+    /// (the word alone, a print, a print from a guarded source) and wherever its pair sits among
+    /// its pool's tokens: a WETH/USDC listing of a pool whose token 0 is WETH and token 1 USDC, one
+    /// whose WETH is its pool's token 1, one whose USDC is its pool's token 2, and a cbBTC/USDC
+    /// listing of a pool holding cbBTC as its token 2 and USDC as its token 1.
     #[rstest]
-    #[case::word(FENCE_WORD, false, false)]
-    #[case::print(FENCE_PRINT, false, false)]
-    #[case::session(FENCE_SESSION, false, false)]
-    #[case::word_with_a_guarded_copy(FENCE_WORD, true, false)]
-    #[case::print_on_a_guarded_source(FENCE_PRINT, true, false)]
-    #[case::session_on_a_guarded_source(FENCE_SESSION, true, false)]
-    #[case::print_on_a_guarded_source_past_the_hook_pair(FENCE_PRINT, true, true)]
+    #[case::weth_token_0_and_usdc_token_1(weth_address(), 0, None)]
+    #[case::weth_token_1_and_usdc_token_0(weth_address(), 1, None)]
+    #[case::weth_token_0_and_usdc_token_2(weth_address(), 0, Some(2))]
+    #[case::cbbtc_token_2_and_usdc_token_1(cbbtc_address(), 2, Some(1))]
     #[tokio::test]
-    async fn a_listing_reading_a_source_is_charged_its_named_gas(
-        #[case] fence: u64,
-        #[case] guarded: bool,
-        #[case] past_hook_pair: bool,
-    ) {
-        let (sell, buy) = (95_825u64, 96_239u64);
-        let mut node = FakeNode::new(Vec::new());
-        node.clock = FakeClock::counted(0);
-        let mut listing = print_listing_on(&mut node, fence, 60_000, None);
-        listing.guarded = guarded;
-        // Past the hook pair: the pool's asset, its token 0, still the base.
-        if past_hook_pair {
-            listing.quote_index = Some(2);
-        }
-        node.listings = vec![listing.clone()];
-
-        let books = books(node).await;
-
-        use tycho_common::models::token::Token;
-
-        use crate::{book::sim::SwapDirection, evm::protocol::u256_num::u256_to_biguint};
-
-        let state = state_for(&books, &listing);
-        let gas = |direction, token_in: &Token, token_out: &Token| {
-            let (smallest, _) = state.side(direction).first().unwrap();
-            state
-                .get_amount_out(u256_to_biguint(smallest), token_in, token_out)
-                .unwrap()
-                .gas
-        };
-        assert_eq!(gas(SwapDirection::BaseToQuote, &weth(), &usdc()), BigUint::from(sell));
-        assert_eq!(gas(SwapDirection::QuoteToBase, &usdc(), &weth()), BigUint::from(buy));
-    }
-
-    /// A listing of an asset-module pair (a stock token) runs its module's rules inside every fill,
-    /// the token's own reads, which no figure holds: with no gas configured for it it is left
-    /// out, and with gas configured it is served and charged that.
-    #[rstest]
-    #[case::reading_only_its_word(FENCE_WORD)]
-    #[case::reading_a_print(FENCE_PRINT)]
-    #[tokio::test]
-    async fn a_listing_of_an_asset_module_pair_is_served_with_its_gas_alone(
-        #[case] fence: u64,
-        #[values(true, false)] named: bool,
-    ) {
-        let mut node = FakeNode::new(Vec::new());
-        node.clock = FakeClock::counted(0);
-        let mut listing = print_listing_on(&mut node, fence, 60_000, None);
-        listing.asset_module = true;
-        node.listings = vec![listing.clone()];
-        let now = node.timestamp * 1000;
-        let server = node.spawn().await;
-        let builder = EfficientPropFeedBuilder::new(book_config(), server.url(), deployment())
-            .with_approved_desks(approved_storage_desks())
-            .approved_price_sources([APPROVED_SOURCE]);
-        let builder = if named { builder.credit_listing(listing.id, named_gas()) } else { builder };
-        let mut source = builder.build_path().unwrap().source;
-        source.clock = Arc::new(move || now);
-        known(&source);
-
-        let books = source.fetch().await.unwrap().books;
-
-        assert_eq!(books.len(), usize::from(named));
-    }
-
-    /// A listing's pair is past its pool's hook pair wherever `doorView` places it at other indices
-    /// than base 0 and quote 1, the pool's first listing's: a WETH/USDC listing of a USDC pool,
-    /// WETH its token 1, a WETH/USDC listing of a pool whose token 0 is WETH and token 2 USDC, both
-    /// with the pool's asset (its token 0), and a cbBTC/USDC listing of a pool holding cbBTC as its
-    /// token 2 and USDC as its token 1, with neither token the asset. Such a fill settles past the
-    /// pool's hook pair. On Base no fill of the deployed build was measured, so every listing is
-    /// charged the gas its caller names for it, wherever its pair sits and whatever it reads.
-    #[rstest]
-    #[case::the_hook_pair(weth_address(), 0, None, PairPlace::HookPair)]
-    #[case::weth_a_usdc_pools_token_1(weth_address(), 1, None, PairPlace::PastWithAssetAsQuote)]
-    #[case::cbbtc_a_pools_token_2_beside_usdc_its_token_1(
-        cbbtc_address(),
-        2,
-        Some(1),
-        PairPlace::PastWithoutAsset
-    )]
-    #[case::usdc_a_pools_token_2(weth_address(), 0, Some(2), PairPlace::PastWithAsset)]
-    #[tokio::test]
-    async fn a_listing_on_base_is_charged_its_named_gas_wherever_its_pair_sits(
+    async fn a_listing_is_charged_the_same_whatever_it_reads_and_wherever_its_pair_sits(
         #[case] base: Address,
         #[case] base_index: u8,
         #[case] quote_index: Option<u8>,
-        #[case] pair: PairPlace,
-        #[values(FENCE_WORD, FENCE_PRINT)] fence: u64,
+        #[values(FENCE_WORD, FENCE_PRINT, FENCE_SESSION)] fence: u64,
+        #[values(false, true)] guarded: bool,
     ) {
-        use crate::book::sim::SwapDirection;
         let mut node = FakeNode::new(Vec::new());
         node.clock = FakeClock::counted(0);
-        let mut listing = print_listing_on(&mut node, fence, 60_000, None);
-        listing.base = base;
-        listing.base_index = base_index;
-        listing.quote_index = quote_index;
+        let listing = FakeListing {
+            base,
+            base_index,
+            quote_index,
+            guarded,
+            ..print_listing_on(&mut node, fence, 60_000, None)
+        };
         node.listings = vec![listing.clone()];
 
         let books = books(node).await;
 
-        let state = state_for(&books, &listing);
-        assert_eq!(state.pair, pair);
-        for (direction, token_in, token_out) in [
-            (SwapDirection::BaseToQuote, token(listing.base), token(listing.quote)),
-            (SwapDirection::QuoteToBase, token(listing.quote), token(listing.base)),
-        ] {
-            let (smallest, _) = state.side(direction).first().unwrap();
-            let gas = state
-                .get_amount_out(
-                    BigUint::from_bytes_be(&smallest.to_be_bytes::<32>()),
-                    &token_in,
-                    &token_out,
-                )
-                .unwrap()
-                .gas;
-            let named = named_gas().custody;
-            let expected = if direction == SwapDirection::BaseToQuote {
-                named.sell_base
-            } else {
-                named.buy_base
-            };
-            assert_eq!(gas, BigUint::from(expected.get()));
-        }
+        assert_eq!(least_charges(state_for(&books, &listing)), [96_744u64; 2].map(BigUint::from));
     }
 
-    /// On Base a listing whose gas the caller does not name is left out, whatever it reads: no
-    /// figure of this crate's charges it.
+    /// A listing of an asset-module pair (a stock token) runs its module's rules inside every fill,
+    /// the token's own reads, which no figure holds: it is not served, whatever it reads, and the
+    /// node is asked nothing of it past the front's view.
+    #[rstest]
     #[tokio::test]
-    async fn a_listing_on_base_with_no_gas_named_is_left_out() {
-        let node = FakeNode::new(vec![FakeListing::weth_usdc(1), FakeListing::weth_usdc(2)]);
-        let now = node.timestamp * 1000;
-        let server = node.spawn().await;
-        let mut source = EfficientPropFeedBuilder::new(book_config(), server.url(), deployment())
-            .with_approved_desks(approved_storage_desks())
-            .credit_listing(2, named_gas())
-            .build_path()
-            .unwrap()
-            .source;
-        source.clock = Arc::new(move || now);
-        known(&source);
-
-        let books = source.fetch().await.unwrap().books;
-
-        assert_eq!(books.keys().collect::<Vec<_>>(), [&id(2).to_string()]);
-    }
-
-    /// A listing with no gas named is no book, so the node is asked nothing of it past the front's
-    /// view: a poll reads as many storage words with it as without it.
-    #[tokio::test]
-    async fn a_listing_with_no_gas_named_costs_the_node_no_read() {
+    async fn a_listing_of_an_asset_module_pair_is_not_served_and_costs_the_node_no_read(
+        #[values(FENCE_WORD, FENCE_PRINT)] fence: u64,
+    ) {
+        let stock = FakeListing { asset_module: true, fence, ..FakeListing::weth_usdc(2) };
         let mut reads = Vec::new();
-        for listings in [vec![2], vec![1, 2]] {
-            let node = FakeNode::new(
-                listings
-                    .into_iter()
-                    .map(FakeListing::weth_usdc)
-                    .collect(),
-            );
-            let now = node.timestamp * 1000;
+        for listings in
+            [vec![FakeListing::weth_usdc(1)], vec![FakeListing::weth_usdc(1), stock.clone()]]
+        {
+            let node = FakeNode::new(listings);
             let storage_reads = Arc::clone(&node.storage_reads);
-            let server = node.spawn().await;
-            let mut source =
-                EfficientPropFeedBuilder::new(book_config(), server.url(), deployment())
-                    .with_approved_desks(approved_storage_desks())
-                    .credit_listing(2, named_gas())
-                    .build_path()
-                    .unwrap()
-                    .source;
-            source.clock = Arc::new(move || now);
-            known(&source);
 
-            assert_eq!(
-                source
-                    .fetch()
-                    .await
-                    .unwrap()
-                    .books
-                    .len(),
-                1
-            );
+            assert_eq!(ids_of(&books(node).await), ids([1]));
 
             reads.push(storage_reads.load(Ordering::SeqCst));
         }
@@ -3133,24 +2479,9 @@ mod tests {
         assert_eq!(reads[1], reads[0]);
     }
 
-    /// A builder of the fake front on Base approving its desks and naming no listing's gas.
-    fn unnamed_builder(node_url: String) -> EfficientPropFeedBuilder {
-        EfficientPropFeedBuilder::new(book_config(), node_url, deployment())
-            .with_approved_desks(approved_storage_desks())
-    }
-
-    /// The source `builder` gives, its clock at the fake node's block and its front's listings
-    /// known.
-    fn known_source(builder: EfficientPropFeedBuilder) -> EfficientPropBookSource {
-        let mut source = builder.build_path().unwrap().source;
-        source.clock = Arc::new(|| NODE_TIMESTAMP * 1000);
-        known(&source);
-        source
-    }
-
     /// Holds that `builder` does not build, for `reason`.
     fn assert_refused(builder: EfficientPropFeedBuilder, reason: &str) {
-        let error = builder.build_path().unwrap_err();
+        let error = builder.build().unwrap_err();
         assert!(
             matches!(&error, FeedError::InvalidInput(message) if message.contains(reason)),
             "{error}"
@@ -3169,138 +2500,55 @@ mod tests {
         })
     }
 
-    /// The class gas figure of a pool of version `version`'s hook pair: 100,000 selling base and
-    /// 102,000 buying it.
-    fn class_of(version: u32) -> (u32, PairPlace, DirectionGas) {
-        (version, PairPlace::HookPair, direction_gas(100_000, 102_000))
-    }
-
-    /// A listing named no gas is charged its class's figure where the caller names one, and is
-    /// left out where its class has none, as every such listing is with no figure named. One
-    /// named its own gas is charged that, and one with a credit mode, which no class figure can
-    /// charge, is left out still.
-    #[tokio::test]
-    async fn a_listing_named_no_gas_is_charged_its_classes_named_figure() {
-        let other_class = FakeListing { pool_code_version: Some(3), ..FakeListing::weth_usdc(2) };
-        let credit = FakeListing { credit_mode: 1, ..FakeListing::weth_usdc(4) };
-        let listings =
-            vec![FakeListing::weth_usdc(1), other_class, FakeListing::weth_usdc(3), credit];
-        let server = FakeNode::new(listings).spawn().await;
-        let builder = || unnamed_builder(server.url()).credit_listing(3, named_gas());
-
-        assert_eq!(quoted_by(&known_source(builder())).await, ids([3]));
-
-        let source = known_source(builder().class_gas([class_of(5)]));
-        let books = source.fetch().await.unwrap().books;
-
-        assert_eq!(ids_of(&books), ids([1, 3]));
-        assert_eq!(least_charges(state_of(&books, 1)), [100_000u64, 102_000].map(BigUint::from));
-        assert_eq!(least_charges(state_of(&books, 3)), [95_825u64, 96_239].map(BigUint::from));
-    }
-
-    /// A class this crate has a figure of is charged it whatever the caller names, and one it has
-    /// none of is charged the caller's, on the feed's own chain alone.
-    #[test]
-    fn a_built_in_class_figure_wins_over_a_named_one() {
-        let built_in = direction_gas(90_000, 91_000);
-        let table: [ClassGasEntry; 2] = [
-            (5, GasChain::Base, PairPlace::HookPair, built_in),
-            (3, GasChain::Arbitrum, PairPlace::HookPair, built_in),
-        ];
-
-        let named = vec![class_of(5), class_of(3)];
-        let versions = BTreeSet::from([3, 5]);
-
-        let rows = class_gas_rows(&table, named, GasChain::Base, &versions).unwrap();
-
-        let figure =
-            |version| class_gas_in(&rows, Some(version), GasChain::Base, PairPlace::HookPair);
-        assert_eq!(figure(5), Some(built_in));
-        assert_eq!(figure(3), Some(direction_gas(100_000, 102_000)));
-        assert_eq!(figure(2), None);
-    }
-
-    /// The builder refuses a class gas figure it cannot charge: one over 8,000,000 either
-    /// direction, a class named twice, and a pool version the feed does not read. A zero figure
-    /// cannot be written at all ([`DirectionGas`] holds none).
-    #[rstest]
-    #[case::over_the_most_selling(vec![(5, PairPlace::HookPair, direction_gas(8_000_001, 1))], "over")]
-    #[case::over_the_most_buying(vec![(5, PairPlace::HookPair, direction_gas(1, 8_000_001))], "over")]
-    #[case::a_class_named_twice(vec![class_of(5), class_of(5)], "named twice")]
-    #[case::version_zero(vec![class_of(0)], "not one this feed reads")]
-    #[case::version_4(vec![class_of(4)], "not one this feed reads")]
-    #[case::version_6(vec![class_of(6)], "not one this feed reads")]
-    fn the_builder_refuses_a_class_figure_it_cannot_charge(
-        #[case] figures: Vec<(u32, PairPlace, DirectionGas)>,
-        #[case] reason: &str,
-    ) {
-        assert_refused(unnamed_builder("http://node".to_string()).class_gas(figures), reason);
-    }
-
     /// On Base too a listing is served only where its maker's desk contract is approved, the
-    /// front's CREATE2 child under the desk contracts' code hash.
+    /// front's CREATE2 child under the code hash the front answers.
     #[tokio::test]
     async fn a_listing_on_base_of_a_desk_not_approved_is_left_out() {
-        let mut other = FakeListing::weth_usdc(2);
-        other.desk = 7;
-        let node = FakeNode::new(vec![FakeListing::weth_usdc(1), other]);
-        let now = node.timestamp * 1000;
-        let server = node.spawn().await;
-        let mut source = (1..=2)
-            .fold(
-                EfficientPropFeedBuilder::new(book_config(), server.url(), deployment())
-                    .with_approved_desks([bytes(desk_cell_with(1, STORAGE_DESK_CODEHASH))]),
-                |builder, listing| builder.credit_listing(listing, named_gas()),
-            )
-            .build_path()
-            .unwrap()
-            .source;
-        source.clock = Arc::new(move || now);
-        known(&source);
+        let other = FakeListing { desk: 7, ..FakeListing::weth_usdc(2) };
+        let server = FakeNode::new(vec![FakeListing::weth_usdc(1), other])
+            .spawn()
+            .await;
+        let source =
+            known_source(feed_builder(book_config(), server.url()).with_approved_desks(cells([1])));
 
-        let books = source.fetch().await.unwrap().books;
-
-        assert_eq!(books.keys().collect::<Vec<_>>(), [&id(1).to_string()]);
+        assert_eq!(quoted_by(&source).await, ids([1]));
     }
 
-    /// No price source is approved unless the caller names one: then only the listings reading no
-    /// print are served. One whose binding the node does not answer is left out too.
+    /// With no price source named, a listing is served on any it reads. One reading a print whose
+    /// binding the node does not answer is left out, its source named or not, and one reading no
+    /// print is served all the same.
     #[rstest]
-    #[case::none_approved(&[], false)]
-    #[case::the_word_unread(&[APPROVED_SOURCE], true)]
+    #[case::none_named(&[], false, &[1, 2])]
+    #[case::none_named_and_the_word_unread(&[], true, &[1])]
+    #[case::its_source_named_and_the_word_unread(&[9], true, &[1])]
     #[tokio::test]
-    async fn without_an_approved_source_only_listings_reading_no_print_are_served(
-        #[case] approved: &[u32],
+    async fn with_no_price_source_named_a_listing_is_served_on_any_it_reads(
+        #[case] named: &[u32],
         #[case] unread: bool,
+        #[case] served: &[u32],
     ) {
         let mut node = FakeNode::new(Vec::new());
         node.clock = FakeClock::counted(0);
-        let mut print = print_listing_on(&mut node, FENCE_PRINT, 60_000, None);
-        print.id = 2;
-        print.door_listing = 2;
         let unread_words = if unread { vec![10] } else { Vec::new() };
-        print.unread_words = unread_words.clone();
-        let mut word = FakeListing::weth_usdc(1);
-        word.unread_words = unread_words;
+        let print = FakeListing {
+            id: 2,
+            door_listing: 2,
+            sources: (9, 0),
+            unread_words: unread_words.clone(),
+            ..print_listing_on(&mut node, FENCE_PRINT, 60_000, None)
+        };
+        let word = FakeListing { unread_words, ..FakeListing::weth_usdc(1) };
         node.listings = vec![word, print];
         let now = node.timestamp * 1000;
         let server = node.spawn().await;
-        let built = base_builder(book_config(), server.url())
-            .build_path()
-            .unwrap();
-        assert!(built.source.reader.approves_none());
 
-        let books = source_approving(&server.url(), book_config(), now, approved)
-            .fetch()
-            .await
-            .unwrap()
-            .books;
+        let source = source_approving(&server.url(), book_config(), now, named);
 
-        assert_eq!(books.keys().collect::<Vec<_>>(), [&id(1).to_string()]);
+        assert_eq!(quoted_by(&source).await, ids(served.iter().copied()));
     }
 
     /// An operator may rebind a listing's source: each poll reads the binding at its own block, so
-    /// a listing rebound to a source not approved is left out from the next poll.
+    /// where the caller names sources, a listing rebound to another is left out from the next poll.
     #[tokio::test]
     async fn a_listing_rebound_to_a_source_not_approved_is_left_out_from_the_next_poll() {
         let mut node = FakeNode::new(Vec::new());
@@ -3310,10 +2558,11 @@ mod tests {
         rebound.listings[0].sources = (9, 0);
         let now = node.timestamp * 1000;
         let (before, after) = (node.spawn().await, rebound.spawn().await);
-        let first = source(&before.url(), book_config(), now);
+        let source = |url: String| source_approving(&url, book_config(), now, &[APPROVED_SOURCE]);
+        let first = source(before.url());
         assert_eq!(first.fetch().await.unwrap().books.len(), 1);
-        let mut second = source(&after.url(), book_config(), now);
-        second.last_block = Arc::clone(&first.last_block);
+        let mut second = source(after.url());
+        second.read_guard = Arc::clone(&first.read_guard);
 
         let books = second.fetch().await.unwrap().books;
 
@@ -3525,8 +2774,8 @@ mod tests {
     /// start of a second, seven more `eth_call`s, and eight read 400 ms into it, its life then
     /// ending 400 ms into its eighth second after. One reading none adds nothing: four, the
     /// listings, the doors, and the quotes at the read and at the life's end. The listing's pool
-    /// is asked its code version, its compliance hook and its safety hooks once, in the
-    /// `eth_call` that asks the quotes at the read: three calls, and no `eth_call` of their own.
+    /// is asked its code version and its compliance hook once, in the `eth_call` that asks the
+    /// quotes at the read: two calls, and no `eth_call` of their own.
     #[rstest]
     #[case::reading_no_print(FENCE_WORD, 0, 4)]
     #[case::reading_no_print_read_into_a_second(FENCE_WORD, 400, 4)]
@@ -3555,7 +2804,7 @@ mod tests {
         assert_eq!(books.len(), 1);
         assert_eq!(server.request_count(), 3);
         assert_eq!(calls.load(Ordering::SeqCst), eth_calls);
-        assert_eq!(views.load(Ordering::SeqCst), 3);
+        assert_eq!(views.load(Ordering::SeqCst), 2);
     }
 
     /// The landing allowance is the caller's to set: with none, a word standing six seconds past
@@ -3566,9 +2815,9 @@ mod tests {
         listing.maker_ms = NODE_TIMESTAMP * 1000 + 6_000 - MAX_TTL_MS - 1;
         let node = FakeNode::new(vec![listing]);
         let server = node.spawn().await;
-        let mut source = base_builder(book_config(), server.url())
+        let mut source = feed_builder(book_config(), server.url())
             .landing_allowance(Duration::ZERO)
-            .build_path()
+            .build()
             .unwrap()
             .source;
         source.clock = Arc::new(|| NODE_TIMESTAMP * 1000);
@@ -3598,131 +2847,99 @@ mod tests {
             .is_empty());
     }
 
-    /// The books one poll of `node` publishes on Base with its desks approved and `named` each
-    /// configured with its gas, the wall clock at the node's block timestamp.
-    async fn base_books_naming(
-        node: FakeNode,
-        named: &[(u32, CreditGas)],
-    ) -> HashMap<String, Book> {
-        let now = node.timestamp * 1000;
-        let server = node.spawn().await;
-        let mut source = named
-            .iter()
-            .fold(
-                EfficientPropFeedBuilder::new(book_config(), server.url(), deployment())
-                    .with_approved_desks(approved_storage_desks())
-                    .approved_price_sources([APPROVED_SOURCE]),
-                |builder, &(listing, gas)| builder.credit_listing(listing, gas),
-            )
-            .build_path()
-            .unwrap()
-            .source;
-        source.clock = Arc::new(move || now);
-        known(&source);
-        Arc::try_unwrap(source.fetch().await.unwrap().books).unwrap()
-    }
-
-    /// The gas a state charges a swap of `amount` in `direction` on WETH/USDC, or its refusal.
+    /// The gas `state` charges a swap of `amount` in `direction`, or its refusal.
     fn charged(
         state: &EfficientPropState,
         direction: SwapDirection,
         amount: U256,
     ) -> Result<BigUint, SimulationError> {
         let (token_in, token_out) = match direction {
-            SwapDirection::BaseToQuote => (weth(), usdc()),
-            SwapDirection::QuoteToBase => (usdc(), weth()),
+            SwapDirection::BaseToQuote => (&state.base_token, &state.quote_token),
+            SwapDirection::QuoteToBase => (&state.quote_token, &state.base_token),
         };
         state
             .get_amount_out(
                 BigUint::from_bytes_be(&amount.to_be_bytes::<32>()),
-                &token_in,
-                &token_out,
+                token_in,
+                token_out,
             )
             .map(|result| result.gas)
     }
 
-    /// A credit listing fills an input inside its cheap prefix at the ladder's price and a larger
-    /// one whole at the pool's preview, which may pay less than a smaller input: the samples' chord
-    /// across that step quotes more than the door fills. Such a listing is not served on Base
-    /// unless its gas is named, or its pool's lender's is.
-    #[rstest]
-    #[case::the_pool_route(1)]
-    #[case::the_venue_route(2)]
-    #[tokio::test]
-    async fn a_listing_with_a_credit_mode_and_no_gas_named_is_not_served(#[case] credit_mode: u8) {
-        let mut credit = FakeListing::weth_usdc(2);
-        credit.credit_mode = credit_mode;
-        credit.bid = FakeSide::credit_weth_bid();
-        let node = FakeNode::new(vec![FakeListing::weth_usdc(1), credit]);
-
-        let books = base_books_naming(node, &[(1, named_gas())]).await;
-
-        assert_eq!(books.keys().collect::<Vec<_>>(), [&id(1).to_string()]);
-    }
-
-    /// A credit listing named with its gas is served on Base, its words standing in storage: each
-    /// size is asked the door's quote and the front's plan at the read's block and at every later
-    /// moment of the life sampled, and quoted at the least output where every moment agrees on
-    /// its path. The bid's sizes inside the 0.1 WETH prefix fill from custody and those above it
-    /// through the route, each charged its path's gas, nothing quoted between them; the ask, all
-    /// custody, the custody figure buying base.
-    #[rstest]
-    #[case::the_pool_route(1)]
-    #[case::the_venue_route(2)]
-    #[case::every_size_the_switches_let(3)]
-    #[tokio::test]
-    async fn a_named_credit_listing_on_base_is_served_with_its_route_and_its_gas(
-        #[case] credit_mode: u8,
-    ) {
-        let mut listing = FakeListing::weth_usdc(1);
-        listing.credit_mode = credit_mode;
-        listing.bid = FakeSide::credit_weth_bid();
-        let node = FakeNode::new(vec![listing.clone()]);
-
-        let books = base_books_naming(node, &[(1, credit_gas())]).await;
-
-        let state = state_for(&books, &listing);
-        assert_eq!(state.credit, Some(credit_gas()));
-        let prefix = U256::from(100_000_000_000_000_000u64);
+    /// Whether `books` quote the credit listing `listing` through its route, past the 0.1 WETH its
+    /// pool's custody pays. Its bid is held to the door's own answer at every size, and every size
+    /// to its path's charge.
+    fn routes(books: &HashMap<String, Book>, listing: &FakeListing) -> bool {
+        let custody_most = U256::from(100_000_000_000_000_000u64);
+        let state = state_for(books, listing);
         let bid = state
             .side(SwapDirection::BaseToQuote)
-            .points()
-            .to_vec();
-        for &(amount, output) in &bid {
+            .points();
+        for &(amount, output) in bid {
             assert_eq!(Some(output), listing.bid.quote(amount), "the door's own answer");
+            let gas = if amount > custody_most { 477_872u64 } else { 96_744 };
+            assert_eq!(
+                charged(state, SwapDirection::BaseToQuote, amount).unwrap(),
+                BigUint::from(gas),
+                "{amount}"
+            );
         }
-        let (custody, routed): (Vec<_>, Vec<_>) = bid
-            .iter()
-            .partition(|&&(amount, _)| amount <= prefix);
-        let (Some(&(custody_most, custody_out)), Some(&(route_least, _))) =
-            (custody.last(), routed.first())
-        else {
-            panic!("expected both paths in {bid:?}");
+        assert_eq!(least_charges(state), [96_744u64; 2].map(BigUint::from));
+        bid.last()
+            .is_some_and(|&(most, _)| most > custody_most)
+    }
+
+    /// A listing of credit mode 3, which routes what its pool's custody holds too, or of a mode the
+    /// front does not know today, is not served.
+    #[rstest]
+    #[tokio::test]
+    async fn a_listing_of_another_credit_mode_is_not_served(#[values(3, 4)] credit_mode: u8) {
+        let other = FakeListing { credit_mode, ..FakeListing::weth_usdc(2) };
+
+        let books = books(FakeNode::new(vec![FakeListing::weth_usdc(1), other])).await;
+
+        assert_eq!(ids_of(&books), ids([1]));
+    }
+
+    /// A credit listing is served on Base with its words standing in storage: each size is asked
+    /// the door's quote and the front's plan at the read's block and at every later moment of the
+    /// life sampled, and quoted at the least output where every moment agrees on its path. The
+    /// bid's sizes inside the 0.1 WETH prefix fill from custody and those above it through the
+    /// route, each charged its path's gas, nothing quoted between them; the ask is all custody.
+    #[rstest]
+    #[case::the_pool_route(1)]
+    #[case::the_venue_route(2)]
+    #[tokio::test]
+    async fn a_credit_listing_on_base_is_served_with_its_route_and_each_paths_gas(
+        #[case] credit_mode: u8,
+    ) {
+        let listing = FakeListing {
+            credit_mode,
+            bid: FakeSide::credit_weth_bid(),
+            ..FakeListing::weth_usdc(1)
         };
-        let gas = |amount| charged(state, SwapDirection::BaseToQuote, amount);
-        assert_eq!(gas(custody[0].0).unwrap(), BigUint::from(160_877u64));
-        // The largest custody size may empty the pool: charged less what that earns back.
-        assert_eq!(gas(custody_most).unwrap(), BigUint::from(151_277u64));
-        assert_eq!(gas(route_least).unwrap(), BigUint::from(610_501u64));
-        let across = gas(custody_most + U256::from(1u8)).unwrap_err();
-        let SimulationError::InvalidInput(_, Some(partial)) = across else {
-            panic!("expected the custody's fill handed back, got {across}");
+
+        let books = books(FakeNode::new(vec![listing.clone()])).await;
+
+        assert!(routes(&books, &listing));
+        let state = state_for(&books, &listing);
+        let bid = state.side(SwapDirection::BaseToQuote);
+        let (custody_most, custody_out) = *bid
+            .points()
+            .iter()
+            .rfind(|(amount, _)| *amount <= U256::from(100_000_000_000_000_000u64))
+            .unwrap();
+        let across = custody_most + U256::from(1u8);
+        let refused = charged(state, SwapDirection::BaseToQuote, across).unwrap_err();
+        let SimulationError::InvalidInput(_, Some(partial)) = refused else {
+            panic!("expected the custody's fill handed back, got {refused}");
         };
         // 100 parts per million under the custody's most.
-        let (handed_back, _) = state
-            .side(SwapDirection::BaseToQuote)
+        let (handed_back, _) = bid
             .quote(custody_most - custody_most.div_ceil(U256::from(10_000u64)))
             .unwrap();
         assert!(handed_back < custody_out);
         assert_eq!(partial.amount, BigUint::from_bytes_be(&handed_back.to_be_bytes::<32>()));
-        let ask = state
-            .side(SwapDirection::QuoteToBase)
-            .points()
-            .to_vec();
-        assert_eq!(
-            charged(state, SwapDirection::QuoteToBase, ask[0].0).unwrap(),
-            BigUint::from(158_340u64)
-        );
     }
 
     /// A size the front's plan routes at the read and fills from custody later in the life (the
@@ -3730,178 +2947,88 @@ mod tests {
     /// not quoted, and the run of the bid ends there, its custody sizes below it still served.
     #[tokio::test]
     async fn a_size_whose_path_changes_within_the_life_is_not_quoted_on_base() {
-        let mut listing = FakeListing::weth_usdc(1);
-        listing.credit_mode = 2;
-        listing.bid = FakeSide::credit_weth_bid();
-        listing.bid_prefix_from =
-            Some((NODE_TIMESTAMP * 1000 + 3_000, U256::from(300_000_000_000_000_000u64)));
-        let node = FakeNode::new(vec![listing.clone()]);
+        let listing = FakeListing {
+            credit_mode: 2,
+            bid: FakeSide::credit_weth_bid(),
+            bid_prefix_from: Some((
+                NODE_TIMESTAMP * 1000 + 3_000,
+                U256::from(300_000_000_000_000_000u64),
+            )),
+            ..FakeListing::weth_usdc(1)
+        };
 
-        let books = base_books_naming(node, &[(1, credit_gas())]).await;
+        let books = books(FakeNode::new(vec![listing.clone()])).await;
 
-        let state = state_for(&books, &listing);
-        let bid = state
-            .side(SwapDirection::BaseToQuote)
-            .points()
-            .to_vec();
-        assert!(!bid.is_empty());
-        assert!(
-            bid.iter()
-                .all(|&(amount, _)| amount <= U256::from(100_000_000_000_000_000u64)),
-            "{bid:?}"
-        );
+        assert!(!routes(&books, &listing));
     }
 
-    /// A credit listing named with no route figures is served the sizes the front's plan pays from
-    /// its pool's balance at every moment of the life sampled, each charged the custody's gas, and
-    /// no other: its bid ends below the first size that routes at any of them.
+    /// A credit listing whose route is not quoted, here for its pool's Moolah lender, is served the
+    /// sizes the front's plan pays from its pool's balance at every moment of the life sampled,
+    /// each charged the custody's gas, and no other: its bid ends below the first size that routes
+    /// at any of them.
     #[rstest]
     #[case::the_balance_pays_the_same_throughout(None, 100_000_000_000_000_000)]
     #[case::the_balance_pays_less_later(Some(50_000_000_000_000_000), 50_000_000_000_000_000)]
     #[case::the_balance_pays_more_later(Some(300_000_000_000_000_000), 100_000_000_000_000_000)]
     #[tokio::test]
-    async fn a_credit_listing_with_no_route_figures_is_served_its_custody_alone_on_base(
+    async fn a_credit_listing_whose_route_is_not_quoted_is_served_its_custody_alone_on_base(
         #[case] pays_later: Option<u64>,
         #[case] most: u64,
     ) {
-        let mut listing = FakeListing::weth_usdc(1);
-        listing.credit_mode = 2;
-        listing.bid = FakeSide::credit_weth_bid();
-        listing.bid_prefix_from =
-            pays_later.map(|most| (NODE_TIMESTAMP * 1000 + 3_000, U256::from(most)));
-        let node = FakeNode::new(vec![listing.clone()]);
-        let gas = CreditGas { route: None, ..credit_gas() };
+        let listing = FakeListing {
+            credit_mode: 2,
+            bid: FakeSide::credit_weth_bid(),
+            bid_prefix_from: pays_later
+                .map(|most| (NODE_TIMESTAMP * 1000 + 3_000, U256::from(most))),
+            lenders: vec![FakeLender::of(3)],
+            ..FakeListing::weth_usdc(1)
+        };
 
-        let books = base_books_naming(node, &[(1, gas)]).await;
+        let books = books(FakeNode::new(vec![listing.clone()])).await;
 
-        let state = state_for(&books, &listing);
-        let bid = state
-            .side(SwapDirection::BaseToQuote)
-            .points()
-            .to_vec();
-        assert!(!bid.is_empty());
-        assert!(
-            bid.iter()
-                .all(|&(amount, _)| amount <= U256::from(most)),
-            "{bid:?}"
-        );
-        for &(amount, output) in &bid[..bid.len() - 1] {
-            assert_eq!(Some(output), listing.bid.quote(amount), "the door's own answer");
-            assert_eq!(
-                charged(state, SwapDirection::BaseToQuote, amount).unwrap(),
-                BigUint::from(160_877u64)
-            );
-        }
+        assert!(!routes(&books, &listing));
         let above = U256::from(most) + U256::from(1u8);
-        assert!(charged(state, SwapDirection::BaseToQuote, above).is_err());
-    }
-
-    /// How far a credit listing's route reaches is asked only where its gas names the route's
-    /// figures: without them no routed size is served, and the node is not asked those quotes.
-    #[tokio::test]
-    async fn a_route_with_no_figures_is_not_asked_how_far_it_reaches() {
-        let mut asked = Vec::new();
-        for route in [credit_gas().route, None] {
-            let mut listing = FakeListing::weth_usdc(1);
-            listing.credit_mode = 2;
-            listing.bid = FakeSide::credit_weth_bid();
-            let node = FakeNode::new(vec![listing]);
-            let quotes = Arc::clone(&node.door_quotes);
-
-            let books = base_books_naming(node, &[(1, CreditGas { route, ..credit_gas() })]).await;
-
-            assert_eq!(books.len(), 1);
-            asked.push(quotes.load(Ordering::SeqCst));
-        }
-
-        assert!(asked[1] < asked[0], "{asked:?}");
+        assert!(charged(state_for(&books, &listing), SwapDirection::BaseToQuote, above).is_err());
     }
 
     /// A credit listing sharing its pool with a door trading the token its route may leave owed
     /// is served on Base its custody sizes alone, as on Ethereum.
     #[tokio::test]
     async fn a_credit_listing_sharing_what_its_route_owes_is_served_custody_alone_on_base() {
-        let mut listing = FakeListing::weth_usdc(1);
-        listing.credit_mode = 2;
-        listing.bid = FakeSide::credit_weth_bid();
-        let mut other = FakeListing::weth_usdc(2);
-        other.pool = listing.pool;
-        let node = FakeNode::new(vec![listing.clone(), other]);
-
-        let books = base_books_naming(node, &[(1, credit_gas()), (2, named_gas())]).await;
-
-        let state = state_for(&books, &listing);
-        let bid = state
-            .side(SwapDirection::BaseToQuote)
-            .points()
-            .to_vec();
-        assert!(!bid.is_empty());
-        assert!(
-            bid.iter()
-                .all(|&(amount, _)| amount <= U256::from(100_000_000_000_000_000u64)),
-            "{bid:?}"
-        );
-        assert_eq!(books.len(), 2);
-    }
-
-    /// On Base too, a custody fill paying into its pool a token the pool holds none of is charged
-    /// the first write of the pool's balance on top of its named figure: each door's pool is
-    /// asked its two balances at the read's block.
-    #[rstest]
-    #[case::holding_both((false, false), 0, 0)]
-    #[case::no_base((true, false), 16_964, 0)]
-    #[case::no_quote((false, true), 0, 16_964)]
-    #[tokio::test]
-    async fn a_fill_into_a_pool_holding_none_of_its_token_is_charged_the_first_write_on_base(
-        #[case] pool_lacks: (bool, bool),
-        #[case] custody_sell: u64,
-        #[case] custody_buy: u64,
-    ) {
-        let mut listing = FakeListing::weth_usdc(1);
-        listing.credit_mode = 2;
-        listing.bid = FakeSide::credit_weth_bid();
-        listing.pool_lacks = pool_lacks;
-        let node = FakeNode::new(vec![listing.clone()]);
-
-        let books = base_books_naming(node, &[(1, credit_gas())]).await;
-
-        let state = state_for(&books, &listing);
-        let first = |direction| state.side(direction).points()[0].0;
-        assert_eq!(
-            charged(state, SwapDirection::BaseToQuote, first(SwapDirection::BaseToQuote)).unwrap(),
-            BigUint::from(160_877 + custody_sell)
-        );
-        assert_eq!(
-            charged(state, SwapDirection::QuoteToBase, first(SwapDirection::QuoteToBase)).unwrap(),
-            BigUint::from(158_340 + custody_buy)
-        );
-    }
-
-    /// A book on Base carries what its fills cost beside each swap's charge, from the gas named
-    /// for its listing: the custody fill selling or buying base, the dearer, and a gas limit's
-    /// addition over it and its refund.
-    #[tokio::test]
-    async fn a_base_book_carries_its_gas_outlook() {
-        let node = FakeNode::new(vec![FakeListing::weth_usdc(1)]);
-
-        let books = base_books_naming(node, &[(1, named_gas())]).await;
-
-        assert_named_gas_outlook(books.values().next().unwrap());
-    }
-
-    /// Holds `book`, of a listing named [`named_gas`] in no credit mode, to the gas outlook it
-    /// carries: 96,239 gas expected, the dearer custody figure, and a limit's addition of that, the
-    /// custody fill's refund (19,900), an empty receiver's write (19,200) and a quarter on top.
-    fn assert_named_gas_outlook(book: &Book) {
-        let attribute = |name: &str| {
-            book.component
-                .static_attributes
-                .get(name)
-                .cloned()
+        let listing = FakeListing {
+            credit_mode: 2,
+            bid: FakeSide::credit_weth_bid(),
+            ..FakeListing::weth_usdc(1)
         };
-        let gas = |gas: u64| Some(Bytes::from(U256::from(gas).to_be_bytes_trimmed_vec()));
-        assert_eq!(attribute(EXPECTED_GAS_ATTRIBUTE), gas(96_239));
-        assert_eq!(attribute(GAS_LIMIT_ADDITION_ATTRIBUTE), gas(169_174));
+        let other = FakeListing { pool: listing.pool, ..FakeListing::weth_usdc(2) };
+
+        let books = books(FakeNode::new(vec![listing.clone(), other])).await;
+
+        assert_eq!(ids_of(&books), ids([1, 2]));
+        assert!(!routes(&books, &listing));
+    }
+
+    /// A book names the one figure its swaps are charged, and what to add to a gas limit. A credit
+    /// listing's names no figure, for its swaps are charged by their path.
+    #[rstest]
+    #[case::of_no_credit_mode(0, Some(96_744))]
+    #[case::of_a_credit_mode(2, None)]
+    #[tokio::test]
+    async fn a_base_book_names_its_gas(#[case] credit_mode: u8, #[case] expected: Option<u64>) {
+        let listing = FakeListing { credit_mode, ..FakeListing::weth_usdc(1) };
+
+        let books = books(FakeNode::new(vec![listing])).await;
+
+        assert_names_gas(&books[&id(1).to_string()], expected);
+    }
+
+    /// Holds `book` to the gas it names: `expected`, the charge of every swap of it where one
+    /// figure says it, and the addition to a gas limit every book carries.
+    fn assert_names_gas(book: &Book, expected: Option<u64>) {
+        let number = |number: u64| Bytes::from(U256::from(number).to_be_bytes_trimmed_vec());
+        let attributes = &book.component.static_attributes;
+        assert_eq!(attributes.get(EXPECTED_GAS_ATTRIBUTE), expected.map(number).as_ref());
+        assert_eq!(attributes.get(GAS_LIMIT_ADDITION_ATTRIBUTE), Some(&number(3_500_000)));
     }
 
     /// A credit listing's bid on Base whose door reports nothing fillable, its pool holding none
@@ -3921,9 +3048,7 @@ mod tests {
             max_in: most,
             ..FakeSide::weth_bid()
         };
-        let node = FakeNode::new(vec![listing.clone()]);
-
-        let books = base_books_naming(node, &[(1, credit_gas())]).await;
+        let books = books(FakeNode::new(vec![listing.clone()])).await;
 
         let state = state_for(&books, &listing);
         let bid = state
@@ -3940,7 +3065,7 @@ mod tests {
             assert_eq!(Some(output), listing.bid.quote(amount), "the door's own answer");
             assert_eq!(
                 charged(state, SwapDirection::BaseToQuote, amount).unwrap(),
-                BigUint::from(610_501u64)
+                BigUint::from(477_872u64)
             );
         }
     }
@@ -3959,7 +3084,7 @@ mod tests {
         node.listings = vec![listing.clone()];
         let now = node.timestamp * 1000;
 
-        let books = base_books_naming(node, &[(1, credit_gas())]).await;
+        let books = books(node).await;
 
         let state = state_for(&books, &listing);
         for direction in [SwapDirection::BaseToQuote, SwapDirection::QuoteToBase] {
@@ -4048,9 +3173,9 @@ mod tests {
         let node = FakeNode::new(vec![listing]);
         let now = node.timestamp * 1000;
         let server = node.spawn().await;
-        let mut source = base_builder(book_config(), server.url())
+        let mut source = feed_builder(book_config(), server.url())
             .min_tip_cap_wei(U256::from(200_000_000u64))
-            .build_path()
+            .build()
             .unwrap()
             .source;
         source.clock = Arc::new(move || now);
@@ -4118,7 +3243,7 @@ mod tests {
         };
         let node = FakeNode::new(vec![listing.clone(), dear]);
 
-        let books = base_books_naming(node, &[(1, named_gas()), (2, credit_gas())]).await;
+        let books = books(node).await;
 
         assert_eq!(books.len(), 1);
         state_for(&books, &listing);
@@ -4185,26 +3310,29 @@ mod tests {
         let now = node.timestamp * 1000;
         let server = node.spawn().await;
         let source = source(&server.url(), book_config(), now);
-        source.reader.finder.known(8, 64);
+        source
+            .reader
+            .finder
+            .known(CELL_CODEHASH, 8, 64);
 
         let error = source.fetch().await.unwrap_err();
 
         assert!(matches!(error, FeedError::Connection(_)), "{error}");
     }
 
-    /// A node takes no more than so many requests in one JSON-RPC batch. The records of eight
-    /// listings alone are 56 storage words, past the 50 requests the tycho indexer sends in one by
+    /// A node takes no more than so many requests in one JSON-RPC batch. The records of nine
+    /// listings alone are 54 storage words, past the 50 requests the tycho indexer sends in one by
     /// default, and every listing is served all the same.
     #[tokio::test]
     async fn a_node_taking_fifty_requests_a_batch_serves_every_listing() {
         let mut node = FakeNode::new(
-            (1..=8)
+            (1..=9)
                 .map(FakeListing::weth_usdc)
                 .collect(),
         );
         node.batch_limit = Some(50);
 
-        assert_eq!(books(node).await.len(), 8);
+        assert_eq!(books(node).await.len(), 9);
     }
 
     /// A side the listing does not fill is no direction of the book; a listing filling neither
@@ -4277,7 +3405,7 @@ mod tests {
         assert_eq!(books.keys().collect::<Vec<_>>(), [&id(1).to_string()]);
     }
 
-    /// A hook of a pool in the tests.
+    /// The compliance hook of a pool in the tests.
     const HOOK: Address = Address::repeat_byte(0x4b);
 
     /// The bits of a compliance hook's mask that have a swap ask it: of its caller, and of its
@@ -4309,37 +3437,25 @@ mod tests {
         snapshot.books.keys().cloned().collect()
     }
 
-    /// A fill asks its pool's hooks what the door's quote does not: every safety hook, which may
-    /// refuse or cap it, and a compliance hook of the full type whose mask screens a swap's
-    /// caller or its recipient. So a listing whose pool has any of them is not quoted, and
-    /// another listing of the front is.
+    /// A fill asks its pool's compliance hook what the door's quote does not, where the hook is of
+    /// the full type and its mask screens a swap's caller or its recipient. So a listing whose pool
+    /// has such a hook is not quoted, and another listing of the front is.
     #[rstest]
-    #[case::a_safety_hook(|listing: &mut FakeListing| listing.safety_hooks = vec![HOOK])]
-    #[case::four_safety_hooks(|listing: &mut FakeListing| listing.safety_hooks = vec![HOOK; 4])]
-    #[case::a_hook_screening_the_caller(|listing: &mut FakeListing| {
-        listing.compliance = (HOOK, SWAP_CALLER, FULL);
-    })]
-    #[case::a_hook_screening_the_recipient(|listing: &mut FakeListing| {
-        listing.compliance = (HOOK, SWAP_RECIPIENT, FULL);
-    })]
-    #[case::a_hook_screening_every_action(|listing: &mut FakeListing| {
-        listing.compliance = (HOOK, 0x3f, FULL);
-    })]
+    #[case::the_caller(SWAP_CALLER)]
+    #[case::the_recipient(SWAP_RECIPIENT)]
+    #[case::every_action(0x3f)]
     #[tokio::test]
-    async fn a_listing_whose_pool_has_a_hook_a_fill_asks_is_not_quoted(
-        #[case] hook: fn(&mut FakeListing),
-    ) {
-        let mut hooked = FakeListing::weth_usdc(2);
-        hook(&mut hooked);
+    async fn a_listing_whose_pools_hook_screens_a_swap_is_not_quoted(#[case] mask: u8) {
+        let screened = FakeListing { compliance: (HOOK, mask, FULL), ..FakeListing::weth_usdc(2) };
 
-        let books = books(FakeNode::new(vec![FakeListing::weth_usdc(1), hooked])).await;
+        let books = books(FakeNode::new(vec![FakeListing::weth_usdc(1), screened])).await;
 
-        assert_eq!(books.keys().collect::<Vec<_>>(), [&id(1).to_string()]);
+        assert_eq!(ids_of(&books), ids([1]));
     }
 
-    /// A pool of the current code version with no hook a swap asks is quoted: one with no hook,
-    /// one whose full hook screens actions that are no swap, one whose hook is a list of
-    /// depositors whatever its mask says, and one whose mask names a swap with no hook set.
+    /// A pool with no compliance hook a swap asks is quoted: one with no hook, one whose full hook
+    /// screens actions that are no swap, one whose hook is a list of depositors whatever its mask
+    /// says, and one whose mask names a swap with no hook set.
     #[rstest]
     #[case::no_hook(|_: &mut FakeListing| {})]
     #[case::a_hook_screening_no_swap(|listing: &mut FakeListing| {
@@ -4363,47 +3479,25 @@ mod tests {
         assert_eq!(books.keys().collect::<Vec<_>>(), [&id(1).to_string()]);
     }
 
-    /// A pool of code version 1, 2 or 3 is quoted as before its hooks were read: such a pool
-    /// has neither view, and what it answers to them is not read.
+    /// A pool of any code version but 5 is not quoted, an older one or a later: what a fill of it
+    /// asks, and of which contract, is not known here. Another listing of the front is quoted.
     #[rstest]
-    #[case(1)]
-    #[case(2)]
-    #[case(3)]
     #[tokio::test]
-    async fn a_listing_whose_pool_is_of_version_1_to_3_is_quoted(#[case] version: u32) {
-        let mut listing = FakeListing::weth_usdc(1);
-        listing.pool_code_version = Some(version);
-        listing.pool_answers =
-            vec![(PoolView::ComplianceConfig, None), (PoolView::SafetyHooks, None)];
+    async fn a_listing_whose_pool_is_of_another_version_is_not_quoted(
+        #[values(0, 1, 2, 3, 4, 6, u32::MAX)] version: u32,
+    ) {
+        let other = FakeListing { pool_code_version: Some(version), ..FakeListing::weth_usdc(2) };
 
-        let books = books(FakeNode::new(vec![listing])).await;
+        let books = books(FakeNode::new(vec![FakeListing::weth_usdc(1), other])).await;
 
-        assert_eq!(books.keys().collect::<Vec<_>>(), [&id(1).to_string()]);
+        assert_eq!(ids_of(&books), ids([1]));
     }
 
-    /// A pool of any other code version is not quoted, whatever its hook views answer: what a
-    /// fill of it asks, and of which contract, is not known here. Another listing of the front
-    /// is quoted.
-    #[rstest]
-    #[case(0)]
-    #[case(4)]
-    #[case(6)]
-    #[case(u32::MAX)]
-    #[tokio::test]
-    async fn a_listing_whose_pool_is_of_an_unknown_version_is_not_quoted(#[case] version: u32) {
-        let mut unknown = FakeListing::weth_usdc(2);
-        unknown.pool_code_version = Some(version);
-
-        let books = books(FakeNode::new(vec![FakeListing::weth_usdc(1), unknown])).await;
-
-        assert_eq!(books.keys().collect::<Vec<_>>(), [&id(1).to_string()]);
-    }
-
-    /// A pool is quoted only where its code version and, on the current version, both its hook
-    /// views answered whole and clean: a call that failed, an answer shorter or longer than the
-    /// view's own, or one whose words are not the view's (an address, a mask or a type out of
-    /// range, an array placed or counted otherwise) is no answer, and the listing is not quoted
-    /// at that poll. It costs no other listing its quote, and never fails the poll.
+    /// A pool is quoted only where its code version and its compliance hook answered whole and
+    /// clean: a call that failed, an answer shorter or longer than the view's own, or one whose
+    /// words are not the view's (an address, a mask or a type out of range) is no answer, and the
+    /// listing is not quoted at that poll. It costs no other listing its quote, and never fails the
+    /// poll.
     #[rstest]
     #[case::the_version_failing(PoolView::CodeVersion, None)]
     #[case::the_version_empty(PoolView::CodeVersion, Some(Vec::new()))]
@@ -4423,18 +3517,6 @@ mod tests {
         Some(answer(&[word(0), word(0x40), word(0)]))
     )]
     #[case::a_hook_type_unknown(PoolView::ComplianceConfig, Some(answer(&[word(0), word(0), word(2)])))]
-    #[case::the_safety_hooks_failing(PoolView::SafetyHooks, None)]
-    #[case::the_safety_hooks_empty(PoolView::SafetyHooks, Some(Vec::new()))]
-    #[case::the_safety_hooks_short(PoolView::SafetyHooks, Some(answer(&[word(32)])))]
-    #[case::the_safety_hooks_over_long(
-        PoolView::SafetyHooks,
-        Some(answer(&[word(32), word(0), word(0)]))
-    )]
-    #[case::the_safety_hooks_placed_elsewhere(
-        PoolView::SafetyHooks,
-        Some(answer(&[word(64), word(0), word(0)]))
-    )]
-    #[case::fewer_safety_hooks_than_counted(PoolView::SafetyHooks, Some(answer(&[word(32), word(1)])))]
     #[tokio::test]
     async fn a_listing_whose_pool_does_not_answer_whole_is_not_quoted(
         #[case] view: PoolView,
@@ -4448,290 +3530,72 @@ mod tests {
         assert_eq!(books.keys().collect::<Vec<_>>(), [&id(1).to_string()]);
     }
 
-    /// A pool's hooks are read at every poll, at the block its door's quotes are: a listing
-    /// quoted at one poll is not at the next, once its pool's owner has set a hook, and is
-    /// again once the hook is gone. The other listing is quoted at each.
-    #[rstest]
-    #[case::a_safety_hook(|listing: &mut FakeListing| listing.safety_hooks = vec![HOOK])]
-    #[case::a_hook_screening_the_recipient(|listing: &mut FakeListing| {
-        listing.compliance = (HOOK, SWAP_RECIPIENT, FULL);
-    })]
+    /// A pool's compliance hook is read at every poll, at the block its door's quotes are: a
+    /// listing quoted at one poll is not at the next, once its pool has a hook that screens a swap,
+    /// and is again once the hook is gone. The other listing is quoted at each.
     #[tokio::test]
-    async fn a_hook_set_between_two_polls_ends_the_listings_quote(
-        #[case] hook: fn(&mut FakeListing),
-    ) {
+    async fn a_hook_set_between_two_polls_ends_the_listings_quote() {
         let node = FakeNode::new(vec![FakeListing::weth_usdc(1), FakeListing::weth_usdc(2)]);
-        let now = node.timestamp * 1000;
-        let node = Arc::new(std::sync::Mutex::new(node));
+        let node = Arc::new(Mutex::new(node));
         let server = FakeNode::spawn_shared(Arc::clone(&node)).await;
-        let source = source(&server.url(), book_config(), now);
-        let (other, both) = (
-            BTreeSet::from([id(1).to_string()]),
-            BTreeSet::from([id(1).to_string(), id(2).to_string()]),
-        );
+        let source = known_source(feed_builder(book_config(), server.url()));
 
-        assert_eq!(quoted_by(&source).await, both);
+        assert_eq!(quoted_by(&source).await, ids([1, 2]));
 
-        hook(&mut node.lock().unwrap().listings[1]);
-        assert_eq!(quoted_by(&source).await, other);
-
-        node.lock().unwrap().listings[1] = FakeListing::weth_usdc(2);
-        assert_eq!(quoted_by(&source).await, both);
-    }
-
-    /// Three safety hooks of a pool in the tests, which [`approved_hooks`] approves.
-    const HOOKS: [Address; 3] =
-        [Address::repeat_byte(0x51), Address::repeat_byte(0x52), Address::repeat_byte(0x53)];
-
-    /// [`HOOKS`], adding 10,000, 20,000 and 30,000 gas to a fill at the most.
-    fn approved_hooks() -> [(Bytes, NonZeroU64); 3] {
-        let [first, second, third] = HOOKS;
-        [(first, 10_000), (second, 20_000), (third, 30_000)].map(hook_gas)
-    }
-
-    /// `hook` adding `gas` to a fill, as the builder takes it.
-    fn hook_gas((hook, gas): (Address, u64)) -> (Bytes, NonZeroU64) {
-        (bytes(hook), gas.try_into().unwrap())
-    }
-
-    /// Listing `id` on a pool of the current version with the safety hooks `hooks`.
-    fn hooked(id: u32, hooks: &[Address]) -> FakeListing {
-        FakeListing { safety_hooks: hooks.to_vec(), ..FakeListing::weth_usdc(id) }
-    }
-
-    /// A builder of the fake front on Base approving [`HOOKS`], which charges a pool of the
-    /// current version by its class.
-    fn hooks_builder(node_url: String) -> EfficientPropFeedBuilder {
-        unnamed_builder(node_url)
-            .class_gas([class_of(5)])
-            .approved_safety_hooks(approved_hooks())
-    }
-
-    /// A pool of the current version with three safety hooks, none screening a swap, is left out
-    /// with no setting and with either of the two it needs alone. It is quoted once its three
-    /// hooks and its class's figure are named, charged that figure and the three hooks' on top.
-    /// Its book's gas limit is sized from that sum, its refund and an empty receiver's write,
-    /// with a quarter on top.
-    #[tokio::test]
-    async fn a_pool_of_three_safety_hooks_is_quoted_once_they_and_its_class_are_named() {
-        let server = FakeNode::new(vec![hooked(1, &HOOKS)])
-            .spawn()
-            .await;
-        let unnamed = || unnamed_builder(server.url());
-
-        for short in [
-            unnamed(),
-            unnamed().class_gas([class_of(5)]),
-            unnamed().approved_safety_hooks(approved_hooks()),
-        ] {
-            assert_eq!(quoted_by(&known_source(short)).await, ids([]));
-        }
-
-        let source = known_source(hooks_builder(server.url()));
-        let books = source.fetch().await.unwrap().books;
-
-        assert_eq!(ids_of(&books), ids([1]));
-        assert_eq!(least_charges(state_of(&books, 1)), [160_000u64, 162_000].map(BigUint::from));
-        let attributes = &books[&id(1).to_string()]
-            .component
-            .static_attributes;
-        for (attribute, gas) in
-            [(EXPECTED_GAS_ATTRIBUTE, 162_000u64), (GAS_LIMIT_ADDITION_ATTRIBUTE, 251_375)]
-        {
-            assert_eq!(
-                attributes.get(attribute),
-                Some(&Bytes::from(U256::from(gas).to_be_bytes_trimmed_vec())),
-                "{attribute}"
-            );
-        }
-    }
-
-    /// Every safety hook a pool names must be approved: with one of three that is not, its
-    /// listing is left out, its gas named or not. A listing named its own gas is charged that and
-    /// nothing for its pool's hooks, and a hook a pool names twice is charged once.
-    #[tokio::test]
-    async fn a_listing_is_quoted_only_where_every_safety_hook_of_its_pool_is_approved() {
-        let [first, second, _] = HOOKS;
-        let node = FakeNode::new(vec![
-            hooked(1, &[first, first]),
-            hooked(2, &[first, second, HOOK]),
-            hooked(3, &[first, second, HOOK]),
-            hooked(4, &HOOKS),
-        ]);
-        let server = node.spawn().await;
-        let builder = hooks_builder(server.url())
-            .credit_listing(3, named_gas())
-            .credit_listing(4, named_gas());
-
-        let books = known_source(builder)
-            .fetch()
-            .await
-            .unwrap()
-            .books;
-
-        assert_eq!(ids_of(&books), ids([1, 4]));
-        assert_eq!(least_charges(state_of(&books, 1)), [110_000u64, 112_000].map(BigUint::from));
-        assert_eq!(least_charges(state_of(&books, 4)), [95_825u64, 96_239].map(BigUint::from));
-    }
-
-    /// A compliance hook that screens a swap leaves a pool's listing out though every safety hook
-    /// of the pool is approved, and the compliance hook with them.
-    #[rstest]
-    #[case::the_caller(SWAP_CALLER)]
-    #[case::the_recipient(SWAP_RECIPIENT)]
-    #[tokio::test]
-    async fn a_hook_screening_swaps_is_refused_whatever_hooks_are_approved(#[case] mask: u8) {
-        let mut screened = hooked(2, &HOOKS);
-        screened.compliance = (HOOK, mask, FULL);
-        let server = FakeNode::new(vec![hooked(1, &HOOKS), screened])
-            .spawn()
-            .await;
-        let approved = approved_hooks()
-            .into_iter()
-            .chain([hook_gas((HOOK, 1))]);
-
-        let source = known_source(hooks_builder(server.url()).approved_safety_hooks(approved));
-
-        assert_eq!(quoted_by(&source).await, ids([1]));
-    }
-
-    /// With hooks approved, a pool is still quoted only where its `safetyHooks()` answers whole:
-    /// a call that failed, fewer or more words than its count says, an array placed elsewhere or
-    /// a hook that is no address leaves its listing out, and no other.
-    #[rstest]
-    #[case::failing(None)]
-    #[case::empty(Some(Vec::new()))]
-    #[case::fewer_than_counted(Some(answer(&[word(32), word(2), hook_word(0)])))]
-    #[case::more_than_counted(Some(answer(&[word(32), word(1), hook_word(0), hook_word(1)])))]
-    #[case::counted_past_any_answer(Some(answer(&[word(32), U256::MAX, hook_word(0)])))]
-    #[case::placed_elsewhere(Some(answer(&[word(64), word(0), word(1), hook_word(0)])))]
-    #[case::no_address(Some(answer(&[word(32), word(1), hook_word(0) | (word(1) << 160)])))]
-    #[tokio::test]
-    async fn an_approved_hook_is_read_only_from_a_whole_answer(#[case] answered: Option<Vec<u8>>) {
-        let mut odd = hooked(2, &HOOKS);
-        odd.pool_answers = vec![(PoolView::SafetyHooks, answered)];
-        let server = FakeNode::new(vec![hooked(1, &HOOKS), odd])
-            .spawn()
-            .await;
-
-        let source = known_source(hooks_builder(server.url()));
-
-        assert_eq!(quoted_by(&source).await, ids([1]));
-    }
-
-    /// The word of the hook at `index` of [`HOOKS`], as a pool answers it.
-    fn hook_word(index: usize) -> U256 {
-        U256::from_be_slice(HOOKS[index].as_slice())
-    }
-
-    /// A pool's hooks are read at every poll though they are approved: a hook its owner adds
-    /// that is not approved ends its listing's quote at the next poll, until it is gone.
-    #[tokio::test]
-    async fn a_hook_added_to_an_approved_pool_ends_the_listings_quote_at_the_next_poll() {
-        let node = Arc::new(Mutex::new(FakeNode::new(vec![hooked(1, &HOOKS)])));
-        let server = FakeNode::spawn_shared(Arc::clone(&node)).await;
-        let source = known_source(hooks_builder(server.url()));
-
+        node.lock().unwrap().listings[1].compliance = (HOOK, SWAP_RECIPIENT, FULL);
         assert_eq!(quoted_by(&source).await, ids([1]));
 
-        node.lock().unwrap().listings[0]
-            .safety_hooks
-            .push(HOOK);
-        assert_eq!(quoted_by(&source).await, ids([]));
-
-        node.lock().unwrap().listings[0]
-            .safety_hooks
-            .pop();
-        assert_eq!(quoted_by(&source).await, ids([1]));
+        node.lock().unwrap().listings[1].compliance = (Address::ZERO, 0, 0);
+        assert_eq!(quoted_by(&source).await, ids([1, 2]));
     }
 
-    /// The builder refuses an approved safety hook it cannot read or charge: the zero address, no
-    /// address, one named twice and a figure over 8,000,000. A zero figure cannot be written.
-    #[rstest]
-    #[case::the_zero_address(vec![hook_gas((Address::ZERO, 1))], "zero address")]
-    #[case::no_address(vec![(Bytes::from(vec![0x51; 19]), NonZeroU64::MIN)], "not an address")]
-    #[case::named_twice(vec![hook_gas((HOOK, 1)), hook_gas((HOOK, 2))], "named twice")]
-    #[case::over_the_most(vec![hook_gas((HOOK, 8_000_001))], "over 8,000,000")]
-    fn the_builder_refuses_a_safety_hook_it_cannot_charge(
-        #[case] hooks: Vec<(Bytes, NonZeroU64)>,
-        #[case] reason: &str,
-    ) {
-        let builder = unnamed_builder("http://node".to_string()).approved_safety_hooks(hooks);
-
-        assert_refused(builder, reason);
-    }
-
-    /// Listing `id` on a pool of version 6 with the safety hooks [`HOOKS`].
-    fn version_6(id: u32) -> FakeListing {
-        FakeListing { pool_code_version: Some(6), ..hooked(id, &HOOKS) }
-    }
-
-    /// The class gas figure of a pool of version 6's hook pair: 110,000 selling base and 112,000
-    /// buying it.
-    fn class_of_6() -> (u32, PairPlace, DirectionGas) {
-        (6, PairPlace::HookPair, direction_gas(110_000, 112_000))
-    }
-
-    /// A pool of a later version is dark, its hooks approved and its listing's gas named, until
-    /// the caller has its version read as 5 is. It is then quoted, charged its own version's
-    /// class figure and its hooks' on top, and a pool of a version not named stays dark.
+    /// A pool of a later version is dark until the caller has its version read as 5 is. It is then
+    /// quoted and charged as one of version 5, and a pool of a version not named stays dark.
     #[tokio::test]
     async fn a_pool_of_a_later_version_is_quoted_once_it_is_read_as_5() {
-        let other = FakeListing { pool_code_version: Some(7), ..version_6(3) };
-        let server = FakeNode::new(vec![hooked(1, &HOOKS), version_6(2), other])
+        let listings = [(1, 5), (2, 6), (3, 7)].map(|(id, version)| FakeListing {
+            pool_code_version: Some(version),
+            ..FakeListing::weth_usdc(id)
+        });
+        let server = FakeNode::new(listings.to_vec())
             .spawn()
             .await;
-        let builder = || hooks_builder(server.url()).credit_listing(3, named_gas());
+        let builder = || feed_builder(book_config(), server.url());
 
-        let unnamed = builder().credit_listing(2, named_gas());
-        assert_eq!(quoted_by(&known_source(unnamed)).await, ids([1]));
+        assert_eq!(quoted_by(&known_source(builder())).await, ids([1]));
 
-        let source = known_source(
-            builder()
-                .class_gas([class_of(5), class_of_6()])
-                .pool_versions_read_as_5([6]),
-        );
+        let source = known_source(builder().pool_versions_read_as_5([6]));
         let books = source.fetch().await.unwrap().books;
 
         assert_eq!(ids_of(&books), ids([1, 2]));
-        assert_eq!(least_charges(state_of(&books, 2)), [170_000u64, 172_000].map(BigUint::from));
+        assert_eq!(least_charges(state_of(&books, 2)), [96_744u64; 2].map(BigUint::from));
     }
 
-    /// A pool of a version read as 5 is refused by version 5's rule: where a hook view does not
-    /// answer whole, a compliance hook screens swaps or a safety hook is not approved.
+    /// A pool of a version read as 5 is refused by version 5's rule: where its compliance hook does
+    /// not answer, or screens swaps.
     #[rstest]
     #[case::the_compliance_hook_failing(|pool: &mut FakeListing| {
         pool.pool_answers = vec![(PoolView::ComplianceConfig, None)];
     })]
-    #[case::the_safety_hooks_failing(|pool: &mut FakeListing| {
-        pool.pool_answers = vec![(PoolView::SafetyHooks, None)];
-    })]
-    #[case::the_safety_hooks_over_long(|pool: &mut FakeListing| {
-        pool.pool_answers =
-            vec![(PoolView::SafetyHooks, Some(answer(&[word(32), word(0), word(0)])))];
-    })]
     #[case::a_hook_screening_swaps(|pool: &mut FakeListing| {
         pool.compliance = (HOOK, SWAP_CALLER, FULL);
     })]
-    #[case::a_safety_hook_not_approved(|pool: &mut FakeListing| pool.safety_hooks.push(HOOK))]
     #[tokio::test]
     async fn a_pool_read_as_5_is_refused_as_version_5_is(#[case] change: fn(&mut FakeListing)) {
-        let mut refused = version_6(2);
+        let [taken, mut refused] = [1, 2]
+            .map(|id| FakeListing { pool_code_version: Some(6), ..FakeListing::weth_usdc(id) });
         change(&mut refused);
-        let server = FakeNode::new(vec![version_6(1), refused])
+        let server = FakeNode::new(vec![taken, refused])
             .spawn()
             .await;
 
-        let source = known_source(
-            hooks_builder(server.url())
-                .class_gas([class_of_6()])
-                .pool_versions_read_as_5([6]),
-        );
+        let source =
+            known_source(feed_builder(book_config(), server.url()).pool_versions_read_as_5([6]));
 
         assert_eq!(quoted_by(&source).await, ids([1]));
     }
 
-    /// The builder refuses to read as 5 a version it reads already, 0, and one named twice.
+    /// The builder reads as 5 any versions but 0 to 3, 5 itself, and one named twice.
     #[rstest]
     #[case::version_0(vec![0])]
     #[case::version_1(vec![1])]
@@ -4740,16 +3604,18 @@ mod tests {
     #[case::version_5(vec![5])]
     #[case::named_twice(vec![6, 6])]
     fn the_builder_refuses_a_version_it_cannot_read_as_5(#[case] versions: Vec<u32>) {
-        let builder = unnamed_builder("http://node".to_string()).pool_versions_read_as_5(versions);
+        let builder = |versions: Vec<u32>| {
+            feed_builder(book_config(), "http://node".to_string()).pool_versions_read_as_5(versions)
+        };
 
-        assert_refused(builder, "read as 5");
+        assert!(builder(vec![4, 6]).build().is_ok());
+        assert_refused(builder(versions), "read as 5");
     }
 
-    /// A credit listing on Base of credit mode 2, named no gas by the tests, on a pool of
-    /// `lenders`. Its bid fills up to 0.1 WETH inside its pool's custody, all its door reports, and
-    /// a larger input whole through the credit route, at 2,980: every size asked past custody pays
-    /// more than the largest inside it.
-    fn unnamed_credit(id: u32, lenders: Vec<FakeLender>) -> FakeListing {
+    /// A credit listing on Base of credit mode 2, on a pool of `lenders`. Its bid fills up to 0.1
+    /// WETH inside its pool's custody, all its door reports, and a larger input whole through the
+    /// credit route, at 2,980: every size asked past custody pays more than the largest inside it.
+    fn credit_on(id: u32, lenders: Vec<FakeLender>) -> FakeListing {
         let custody_most = U256::from(100_000_000_000_000_000u64);
         FakeListing {
             credit_mode: 2,
@@ -4763,163 +3629,79 @@ mod tests {
         }
     }
 
-    /// Credit gas of two custody figures and two route figures, each selling base then buying it,
-    /// and of a dearest fill before refunds, none where it is 0.
-    fn lender_gas(custody: (u64, u64), route: (u64, u64), most: u64) -> CreditGas {
-        CreditGas {
-            custody: direction_gas(custody.0, custody.1),
-            route: Some(direction_gas(route.0, route.1)),
-            most_before_refunds: NonZeroU64::new(most),
-        }
-    }
-
-    /// What the tests name for a pool of version 5's lenders of kinds 0 and 2.
-    fn lenders_gas() -> Vec<(u32, u8, CreditGas)> {
-        vec![
-            (5, 0, lender_gas((100_000, 102_000), (500_000, 520_000), 700_000)),
-            (5, 2, lender_gas((104_000, 98_000), (510_000, 505_000), 900_000)),
-        ]
-    }
-
-    /// What [`lenders_gas`] charges a listing its pool's custody alone fills: the least of its
-    /// custody figures.
-    fn custody_gas() -> CreditGas {
-        CreditGas {
-            custody: direction_gas(100_000, 98_000),
-            route: None,
-            most_before_refunds: None,
-        }
-    }
-
-    /// A builder of the fake front on Base naming [`lenders_gas`] and no listing's gas.
-    fn lenders_builder(node_url: String) -> EfficientPropFeedBuilder {
-        unnamed_builder(node_url).class_credit_gas(lenders_gas())
-    }
-
-    /// The largest bid `state` quotes.
-    fn most_sold(state: &EfficientPropState) -> U256 {
-        let bid = state
-            .side(SwapDirection::BaseToQuote)
-            .points();
-        bid[bid.len() - 1].0
-    }
-
-    /// What `books` charge the credit listing `listing`, and what its book adds to a gas limit. Its
-    /// bid is held to quote the door's own answers, over the 0.1 WETH its pool's custody pays only
-    /// where it is charged for its route, and its sizes to be charged their paths' figures.
-    fn credit_charged(
-        books: &HashMap<String, Book>,
-        listing: &FakeListing,
-    ) -> (CreditGas, Option<u64>) {
-        let state = state_for(books, listing);
-        let gas = state.credit.unwrap();
-        for &(amount, output) in state
-            .side(SwapDirection::BaseToQuote)
-            .points()
-        {
-            assert_eq!(Some(output), listing.bid.quote(amount), "the door's own answer");
-        }
-        let most = most_sold(state);
-        assert_eq!(most > U256::from(100_000_000_000_000_000u64), gas.route.is_some(), "{most}");
-        // The largest custody size may empty the pool: charged less what that earns back.
-        let most_gas = gas
-            .route
-            .map_or_else(|| gas.custody.sell_base.get() - 9_600, |route| route.sell_base.get());
-        assert_eq!(
-            charged(state, SwapDirection::BaseToQuote, most).unwrap(),
-            BigUint::from(most_gas)
-        );
-        assert_eq!(
-            least_charges(state),
-            [gas.custody.sell_base, gas.custody.buy_base].map(|gas| BigUint::from(gas.get()))
-        );
-        let limit = books[&id(listing.id).to_string()]
-            .component
-            .static_attributes
-            .get(GAS_LIMIT_ADDITION_ATTRIBUTE)
-            .map(|limit| U256::from_be_slice(limit).to());
-        (gas, limit)
-    }
-
-    /// A credit listing of its pool's hook pair named no gas is charged by the lenders to that
-    /// pair, whichever of its tokens they lend: a custody fill the least figure of its pool's
-    /// version, a routed one the least of its lenders', and its book's gas limit is sized from the
-    /// dearest of theirs. Where the pair has no lender or one of a kind with no figure, or the pool
-    /// counts more than eight, it is quoted what its pool's custody pays alone, and its book names
-    /// no limit.
+    /// A credit listing is quoted through its route where the lenders to its pair are known and
+    /// none is Moolah's, whichever of the pair's tokens they lend, and what its pool's custody pays
+    /// alone anywhere else: on a Moolah lender, with none, or with more than are read. One no
+    /// longer live, fenced off or in bad debt is not one of them: no route draws on it. The pool is
+    /// asked its two views and nine more for its lenders.
     #[rstest]
-    #[case::one_lender(
-        vec![FakeLender::of(0)],
-        lender_gas((100_000, 98_000), (500_000, 520_000), 700_000),
-        Some(899_000)
+    #[case::one_lender(vec![FakeLender::of(0)], true)]
+    #[case::one_lending_the_base(vec![FakeLender { tokens: (1, 0), ..FakeLender::of(0) }], true)]
+    #[case::one_of_another_kind(vec![FakeLender::of(2)], true)]
+    #[case::two_lenders(vec![FakeLender::of(0), FakeLender::of(2)], true)]
+    #[case::one_beside_moolahs_of_another_pair(
+        vec![FakeLender { tokens: (0, 2), ..FakeLender::of(3) }, FakeLender::of(0)],
+        true
     )]
-    #[case::one_lending_the_base(
-        vec![FakeLender { tokens: (1, 0), kind: 0 }],
-        lender_gas((100_000, 98_000), (500_000, 520_000), 700_000),
-        Some(899_000)
+    #[case::one_beside_moolahs_no_longer_live(
+        vec![FakeLender::of(0), FakeLender { flags: 0, ..FakeLender::of(3) }],
+        true
     )]
-    #[case::one_of_another_kind(
-        vec![FakeLender::of(2)],
-        lender_gas((100_000, 98_000), (510_000, 505_000), 900_000),
-        Some(1_149_000)
+    #[case::one_beside_moolahs_fenced_off(
+        vec![FakeLender { flags: 0b11, ..FakeLender::of(3) }, FakeLender::of(0)],
+        true
     )]
-    #[case::two_lenders(
-        vec![FakeLender::of(0), FakeLender::of(2)],
-        lender_gas((100_000, 98_000), (500_000, 505_000), 900_000),
-        Some(1_149_000)
+    #[case::one_beside_moolahs_in_bad_debt(
+        vec![FakeLender::of(0), FakeLender { flags: 0b100_0001, ..FakeLender::of(3) }],
+        true
     )]
-    #[case::one_beside_two_of_other_pairs(
-        vec![
-            FakeLender { tokens: (0, 2), kind: 3 },
-            FakeLender::of(0),
-            FakeLender { tokens: (2, 1), kind: 2 },
-        ],
-        lender_gas((100_000, 98_000), (500_000, 520_000), 700_000),
-        Some(899_000)
-    )]
-    #[case::eight_lenders(
-        vec![FakeLender::of(0); 8],
-        lender_gas((100_000, 98_000), (500_000, 520_000), 700_000),
-        Some(899_000)
-    )]
-    #[case::nine_lenders(vec![FakeLender::of(0); 9], custody_gas(), None)]
-    #[case::no_lender(Vec::new(), custody_gas(), None)]
+    #[case::eight_lenders(vec![FakeLender::of(0); 8], true)]
+    #[case::nine_lenders(vec![FakeLender::of(0); 9], false)]
+    #[case::no_lender(Vec::new(), false)]
+    #[case::one_fenced_off_alone(vec![FakeLender { flags: 0b11, ..FakeLender::of(0) }], false)]
     #[case::one_of_another_pair_alone(
-        vec![FakeLender { tokens: (0, 2), kind: 0 }],
-        custody_gas(),
-        None
+        vec![FakeLender { tokens: (0, 2), ..FakeLender::of(0) }],
+        false
     )]
-    #[case::one_of_a_kind_with_no_figure(vec![FakeLender::of(3)], custody_gas(), None)]
-    #[case::two_one_of_a_kind_with_no_figure(
-        vec![FakeLender::of(0), FakeLender::of(3)],
-        custody_gas(),
-        None
-    )]
+    #[case::moolahs(vec![FakeLender::of(3)], false)]
+    #[case::moolahs_beside_another(vec![FakeLender::of(0), FakeLender::of(3)], false)]
     #[tokio::test]
-    async fn an_unnamed_credit_listing_is_charged_by_its_pools_lenders(
+    async fn a_credit_listing_is_quoted_through_lenders_known_and_none_of_them_moolahs(
         #[case] lenders: Vec<FakeLender>,
-        #[case] gas: CreditGas,
-        #[case] limit: Option<u64>,
+        #[case] routed: bool,
         #[values(1, 2)] credit_mode: u8,
     ) {
-        let listing = FakeListing { credit_mode, ..unnamed_credit(1, lenders) };
-        let server = FakeNode::new(vec![listing.clone()])
-            .spawn()
-            .await;
+        let listing = FakeListing { credit_mode, ..credit_on(1, lenders) };
+        let node = FakeNode::new(vec![listing.clone()]);
+        let views = Arc::clone(&node.pool_views);
 
-        let books = known_source(lenders_builder(server.url()))
-            .fetch()
-            .await
-            .unwrap()
-            .books;
+        let books = books(node).await;
 
-        assert_eq!(credit_charged(&books, &listing), (gas, limit));
+        assert_eq!(routes(&books, &listing), routed);
+        assert_eq!(views.load(Ordering::SeqCst), 2 + 9);
+    }
+
+    /// A route draws on the lenders to its listing's own pair, wherever that sits among its pool's
+    /// tokens.
+    #[rstest]
+    #[case::of_its_pair((0, 2), true)]
+    #[case::of_the_pools_first_pair((0, 1), false)]
+    #[tokio::test]
+    async fn a_route_draws_on_the_lenders_to_its_own_pair(
+        #[case] tokens: (u8, u8),
+        #[case] routed: bool,
+    ) {
+        let lender = FakeLender { tokens, ..FakeLender::of(0) };
+        let listing = FakeListing { quote_index: Some(2), ..credit_on(1, vec![lender]) };
+
+        let books = books(FakeNode::new(vec![listing.clone()])).await;
+
+        assert_eq!(routes(&books, &listing), routed);
     }
 
     /// A pool's lenders are known from whole answers alone. Where its count, or one it counts,
     /// fails, is shorter or longer than the view's own words or holds one out of its type's range,
-    /// its credit listing is quoted what the pool's custody pays alone, at that path's figures,
-    /// never at none.
+    /// its credit listing is quoted what the pool's custody pays alone.
     #[rstest]
     #[case::the_count_failing(PoolView::LenderCount, None)]
     #[case::the_count_empty(PoolView::LenderCount, Some(Vec::new()))]
@@ -4952,19 +3734,14 @@ mod tests {
         #[case] view: PoolView,
         #[case] answered: Option<Vec<u8>>,
     ) {
-        let mut listing = unnamed_credit(1, vec![FakeLender::of(0), FakeLender::of(2)]);
-        listing.pool_answers = vec![(view, answered)];
-        let server = FakeNode::new(vec![listing.clone()])
-            .spawn()
-            .await;
+        let listing = FakeListing {
+            pool_answers: vec![(view, answered)],
+            ..credit_on(1, vec![FakeLender::of(0), FakeLender::of(2)])
+        };
 
-        let books = known_source(lenders_builder(server.url()))
-            .fetch()
-            .await
-            .unwrap()
-            .books;
+        let books = books(FakeNode::new(vec![listing.clone()])).await;
 
-        assert_eq!(credit_charged(&books, &listing), (custody_gas(), None));
+        assert!(!routes(&books, &listing));
     }
 
     /// A pool's answer to `venueInfo(uint8)` of a lender of kind 2 to its hook pair, bit `bit` of
@@ -4975,164 +3752,48 @@ mod tests {
         answer(&words)
     }
 
-    /// A credit listing its pool's lenders cannot charge is left out until its own gas is named:
-    /// one of credit mode 3, whose routed fills may touch no lender; one of an asset-module pair;
-    /// one past its pool's hook pair, which the figures were measured on; and one on a pool of a
-    /// version with no figure. Another listing's lenders charge it all the same.
-    #[rstest]
-    #[case::of_credit_mode_3(|listing: &mut FakeListing| listing.credit_mode = 3)]
-    #[case::of_an_asset_module_pair(|listing: &mut FakeListing| listing.asset_module = true)]
-    #[case::past_the_hook_pair(|listing: &mut FakeListing| {
-        listing.quote_index = Some(2);
-        listing.lenders = vec![FakeLender { tokens: (0, 2), kind: 0 }];
-    })]
-    #[case::of_the_hook_pairs_tokens_the_other_way(|listing: &mut FakeListing| {
-        listing.base_index = 1;
-    })]
-    #[case::of_a_version_with_no_figure(|listing: &mut FakeListing| {
-        listing.pool_code_version = Some(3);
-    })]
-    #[tokio::test]
-    async fn a_credit_listing_its_pools_lenders_cannot_charge_needs_its_own_gas(
-        #[case] change: fn(&mut FakeListing),
-    ) {
-        let mut other = unnamed_credit(2, vec![FakeLender::of(0)]);
-        change(&mut other);
-        let server = FakeNode::new(vec![unnamed_credit(1, vec![FakeLender::of(0)]), other])
-            .spawn()
-            .await;
-        let builder = || lenders_builder(server.url());
-
-        assert_eq!(quoted_by(&known_source(builder())).await, ids([1]));
-
-        let named = builder().credit_listing(2, credit_gas());
-        assert_eq!(quoted_by(&known_source(named)).await, ids([1, 2]));
-    }
-
-    /// A credit listing named its own gas is charged that, neither its lenders' figures nor its
-    /// pool's hooks on top, and its pool is asked for no lender: its three views alone. One charged
-    /// by its lenders takes its pool's hooks on top of its custody and route figures and of the
-    /// fill its gas limit is sized from, its pool asked nine calls more.
-    #[tokio::test]
-    async fn a_credit_listings_own_gas_wins_and_its_pools_hooks_add_to_its_lenders_alone() {
-        let on_hooks = |id| FakeListing {
-            safety_hooks: HOOKS.to_vec(),
-            ..unnamed_credit(id, vec![FakeLender::of(0)])
-        };
-        let (own, unnamed) = (on_hooks(1), on_hooks(2));
-        let node = FakeNode::new(vec![own.clone(), unnamed.clone()]);
-        let views = Arc::clone(&node.pool_views);
-        let server = node.spawn().await;
-        let builder = lenders_builder(server.url())
-            .approved_safety_hooks(approved_hooks())
-            .credit_listing(1, credit_gas());
-
-        let books = known_source(builder)
-            .fetch()
-            .await
-            .unwrap()
-            .books;
-
-        assert_eq!(credit_charged(&books, &own), (credit_gas(), None));
-        assert_eq!(
-            credit_charged(&books, &unnamed),
-            (lender_gas((160_000, 158_000), (560_000, 580_000), 760_000), Some(974_000))
-        );
-        assert_eq!(views.load(Ordering::SeqCst), 3 + 3 + 9);
-    }
-
-    /// A credit listing charged by its lenders takes the routed sizes off one named its own gas on
-    /// the same pool, as a second one so named does, and its own with them: the route of either may
-    /// leave the pool owing what the other pays out. On a pool each, both are quoted their route.
+    /// Two credit listings of one pool are quoted what its custody pays alone, for the route of
+    /// either may leave the pool owing what the other pays out. On a pool each, both are quoted
+    /// their route.
     #[rstest]
     #[tokio::test]
-    async fn an_unnamed_credit_listing_takes_the_routed_sizes_off_a_named_one_of_its_pool(
+    async fn two_credit_listings_of_one_pool_are_quoted_its_custody_alone(
         #[values(false, true)] sharing: bool,
     ) {
-        let named = unnamed_credit(1, vec![FakeLender::of(0)]);
-        let mut unnamed = unnamed_credit(2, vec![FakeLender::of(0)]);
+        let mut listings = [1, 2].map(|id| credit_on(id, vec![FakeLender::of(0)]));
         if sharing {
-            unnamed.pool = named.pool;
+            listings[1].pool = listings[0].pool;
         }
-        let server = FakeNode::new(vec![named.clone(), unnamed.clone()])
-            .spawn()
-            .await;
-        let builder = lenders_builder(server.url()).credit_listing(1, credit_gas());
 
-        let books = known_source(builder)
-            .fetch()
-            .await
-            .unwrap()
-            .books;
+        let books = books(FakeNode::new(listings.to_vec())).await;
 
-        for listing in [named, unnamed] {
-            let most = most_sold(state_for(&books, &listing));
-            assert_eq!(most > U256::from(100_000_000_000_000_000u64), !sharing, "{most}");
+        for listing in &listings {
+            assert_eq!(routes(&books, listing), !sharing);
         }
     }
 
     /// A pool's lenders are read at every poll. Its credit listing's routed sizes are quoted at
-    /// one, not at the next, the pool having taken a lender of a kind with no figure, and again
-    /// once that lender is gone.
+    /// one, not at the next, the pool having taken a Moolah lender, and again once that lender is
+    /// gone.
     #[tokio::test]
     async fn a_lender_added_between_two_polls_takes_its_listings_routed_sizes_off() {
-        let listing = unnamed_credit(1, vec![FakeLender::of(0)]);
+        let listing = credit_on(1, vec![FakeLender::of(0)]);
         let node = Arc::new(Mutex::new(FakeNode::new(vec![listing.clone()])));
         let server = FakeNode::spawn_shared(Arc::clone(&node)).await;
-        let source = known_source(lenders_builder(server.url()));
-        let routed = (lender_gas((100_000, 98_000), (500_000, 520_000), 700_000), Some(899_000));
-        let poll = || async { credit_charged(&source.fetch().await.unwrap().books, &listing) };
+        let source = known_source(feed_builder(book_config(), server.url()));
+        let poll = || async { routes(&source.fetch().await.unwrap().books, &listing) };
 
-        assert_eq!(poll().await, routed);
+        assert!(poll().await);
 
         node.lock().unwrap().listings[0]
             .lenders
             .push(FakeLender::of(3));
-        assert_eq!(poll().await, (custody_gas(), None));
+        assert!(!poll().await);
 
         node.lock().unwrap().listings[0]
             .lenders
             .pop();
-        assert_eq!(poll().await, routed);
-    }
-
-    /// The builder refuses a lender's gas it cannot charge: of a pool version the feed does not
-    /// read, of a lender named twice, over 8,000,000 in any figure, and with a dearest fill under
-    /// its dearest charge and the least refund. A zero figure cannot be written at all
-    /// ([`DirectionGas`] holds none).
-    #[rstest]
-    #[case::version_zero(vec![(0, 0, custody_gas())], "not one this feed reads")]
-    #[case::version_4(vec![(4, 0, custody_gas())], "not one this feed reads")]
-    #[case::version_6(vec![(6, 0, custody_gas())], "not one this feed reads")]
-    #[case::named_twice(vec![(5, 0, custody_gas()), (5, 0, credit_gas())], "named twice")]
-    #[case::custody_selling(vec![(5, 0, lender_gas((8_000_001, 1), (1, 1), 0))], "over 8,000,000")]
-    #[case::custody_buying(vec![(5, 0, lender_gas((1, 8_000_001), (1, 1), 0))], "over 8,000,000")]
-    #[case::route_selling(vec![(5, 0, lender_gas((1, 1), (8_000_001, 1), 0))], "over 8,000,000")]
-    #[case::route_buying(vec![(5, 0, lender_gas((1, 1), (1, 8_000_001), 0))], "over 8,000,000")]
-    #[case::the_dearest_fill(vec![(5, 0, lender_gas((1, 1), (1, 1), 8_000_001))], "over 8,000,000")]
-    #[case::a_dearest_fill_under_its_route(
-        vec![(5, 0, lender_gas((1, 1), (500_000, 520_000), 539_899))],
-        "dearest charge"
-    )]
-    fn the_builder_refuses_a_lenders_gas_it_cannot_charge(
-        #[case] figures: Vec<(u32, u8, CreditGas)>,
-        #[case] reason: &str,
-    ) {
-        let builder = unnamed_builder("http://node".to_string()).class_credit_gas(figures);
-
-        assert_refused(builder, reason);
-    }
-
-    /// The builder takes each lender's gas once a version, the least dearest fill a route can have,
-    /// and one with no route's figures, which leaves its listings what their pools' custody pays.
-    #[test]
-    fn the_builder_takes_a_lenders_gas_at_its_bounds() {
-        let least = lender_gas((1, 1), (500_000, 520_000), 539_900);
-        let builder = unnamed_builder("http://node".to_string())
-            .pool_versions_read_as_5([6])
-            .class_credit_gas([(5, 0, least), (6, 0, least), (5, 2, custody_gas())]);
-
-        assert!(builder.build_path().is_ok());
+        assert!(poll().await);
     }
 
     /// A door is where its code lands under the configured factory and its listing id, whatever
@@ -5254,7 +3915,7 @@ mod tests {
         let node = FakeNode::new(listings).spawn().await;
 
         for start in ["the first start", "a restart"] {
-            let source = unpolled(&node.url(), cells([1]), [201]);
+            let source = unpolled(&node.url(), cells([1]));
 
             assert_eq!(after_polls(&source, 3).await, ids([201]), "{start}");
         }
@@ -5270,7 +3931,7 @@ mod tests {
         let node = FakeNode::new(listings);
         let views = Arc::clone(&node.views_asked);
         let node = node.spawn().await;
-        let source = unpolled(&node.url(), cells([1, 2]), [3, 150]);
+        let source = unpolled(&node.url(), cells([1, 2]));
         after_polls(&source, 3).await;
         views.lock().unwrap().clear();
 
@@ -5281,7 +3942,7 @@ mod tests {
     }
 
     /// What a poll asks the front of its listings costs the same at ten reserved ids and at four
-    /// thousand: with one approved desk and its one listing, eleven calls in one `eth_call`. The
+    /// thousand: with one approved desk and its one listing, twelve calls in one `eth_call`. The
     /// listing trades a token the feed was not given, so the poll asks nothing past them: its two
     /// requests are that one and the implementation slot's second read.
     #[rstest]
@@ -5298,26 +3959,26 @@ mod tests {
         let node = FakeNode::new(listings);
         let counts = asked(&node);
         let node = node.spawn().await;
-        let source = unpolled(&node.url(), cells([1]), [reserved]);
+        let source = unpolled(&node.url(), cells([1]));
         after_polls(&source, 3).await;
         let (before, requests) = (counts(), node.request_count());
 
         after_polls(&source, 1).await;
 
         let after = counts();
-        assert_eq!([after[0] - before[0], after[1] - before[1]], [11, 1], "calls, `eth_call`s");
+        assert_eq!([after[0] - before[0], after[1] - before[1]], [12, 1], "calls, `eth_call`s");
         assert_eq!(after[2] - before[2], 2, "storage words");
         assert_eq!(node.request_count() - requests, 2);
     }
 
-    /// What a poll asks the front of its listings, each approved desk holding one: its own eight
+    /// What a poll asks the front of its listings, each approved desk holding one: its own nine
     /// calls, one view a listing, its last desk id, and the slot words of at most eight desks. At
     /// three hundred desks that is seven `eth_call`s, still in one request; the poll's other is
     /// the implementation slot's second read, as no listing's token is the feed's.
     #[rstest]
-    #[case::one(1, 11, 1)]
-    #[case::eight(8, 25, 1)]
-    #[case::three_hundred(300, 317, 7)]
+    #[case::one(1, 12, 1)]
+    #[case::eight(8, 26, 1)]
+    #[case::three_hundred(300, 318, 7)]
     #[tokio::test]
     async fn what_a_poll_costs_by_its_approved_desks(
         #[case] desks: u32,
@@ -5333,7 +3994,7 @@ mod tests {
         let node = FakeNode::new(listings);
         let counts = asked(&node);
         let node = node.spawn().await;
-        let source = unpolled(&node.url(), cells(1..=desks), 1..=desks);
+        let source = unpolled(&node.url(), cells(1..=desks));
         // The first poll reads how many desks there are, and each after it eight desks' words.
         after_polls(&source, 1 + usize::try_from(desks.div_ceil(8)).unwrap()).await;
         let (before, requests) = (counts(), node.request_count());
@@ -5369,7 +4030,7 @@ mod tests {
         let (slots, views) = (Arc::clone(&node.slots_asked), Arc::clone(&node.views_asked));
         let node = Arc::new(Mutex::new(node));
         let server = FakeNode::spawn_shared(Arc::clone(&node)).await;
-        let source = unpolled(&server.url(), cells(1..=desks), 1..=desks + 1);
+        let source = unpolled(&server.url(), cells(1..=desks));
         after_polls(&source, 1 + usize::try_from(desks.div_ceil(8)).unwrap()).await;
         slots.lock().unwrap().clear();
         views.lock().unwrap().clear();
@@ -5411,7 +4072,7 @@ mod tests {
         let slots = Arc::clone(&node.slots_asked);
         let node = Arc::new(Mutex::new(node));
         let server = FakeNode::spawn_shared(Arc::clone(&node)).await;
-        let source = unpolled(&server.url(), cells([1, 2]), 1..=3);
+        let source = unpolled(&server.url(), cells([1, 2]));
         assert_eq!(after_polls(&source, 3).await, ids([1, 2]));
         slots.lock().unwrap().clear();
         node.lock().unwrap().refused_slots = vec![1];
@@ -5437,7 +4098,7 @@ mod tests {
         let mut node = FakeNode::new(vec![FakeListing { desk: 2, ..FakeListing::weth_usdc(1) }]);
         node.left_slots = vec![(1, 0, 1)];
         let node = node.spawn().await;
-        let source = unpolled(&node.url(), cells([1, 2]), [1]);
+        let source = unpolled(&node.url(), cells([1, 2]));
 
         assert_eq!(after_polls(&source, 3).await, ids([1]));
     }
@@ -5451,7 +4112,7 @@ mod tests {
             FakeListing::weth_usdc(2),
         ])));
         let server = FakeNode::spawn_shared(Arc::clone(&node)).await;
-        let source = unpolled(&server.url(), cells([1, 2]), [1, 2]);
+        let source = unpolled(&server.url(), cells([1, 2]));
         assert_eq!(after_polls(&source, 3).await, ids([1, 2]));
         {
             let mut node = node.lock().unwrap();
@@ -5461,16 +4122,12 @@ mod tests {
         }
 
         assert_eq!(after_polls(&source, 1).await, ids([2]));
-        assert_eq!(
-            source
-                .last_block
-                .load(Ordering::Relaxed),
-            node.lock().unwrap().block
-        );
+        assert_eq!(source.read_guard.highest_block(), node.lock().unwrap().block);
     }
 
     /// A desk the list of approved desks names later has its listing served by the second poll
-    /// after the one that reads the list so. A desk it drops has its own dropped by that poll.
+    /// after the one that goes by the list so, which is the one after the poll that asks for it. A
+    /// desk it drops has its own dropped by that poll.
     #[tokio::test]
     async fn a_desk_approved_later_is_served_and_one_dropped_is_not() {
         let node = FakeNode::new(vec![FakeListing::weth_usdc(1), FakeListing::weth_usdc(2)])
@@ -5479,24 +4136,18 @@ mod tests {
         let approved = Arc::new(Mutex::new(1));
         let listed = Arc::clone(&approved);
         let list = spawn_http_server(move |_| {
-            let desk = desk_cell_with(*listed.lock().unwrap(), STORAGE_DESK_CODEHASH);
+            let desk = desk_cell(*listed.lock().unwrap());
             let list = serde_json::json!({
                 "chainId": Chain::Base.id(), "updatedAt": 1, "desks": [desk],
             });
             Some(("200 OK", list.to_string()))
         })
         .await;
-        let mut source = [1, 2]
-            .into_iter()
-            .fold(
-                EfficientPropFeedBuilder::new(book_config(), node.url(), deployment()),
-                |builder, listing| builder.credit_listing(listing, named_gas()),
-            )
-            .with_approved_desks_url(list.url())
-            .build_path()
-            .unwrap()
-            .source;
-        source.clock = Arc::new(|| NODE_TIMESTAMP * 1000);
+        let mut source = unpolled_source(
+            EfficientPropFeedBuilder::new(book_config(), node.url())
+                .with_deployment(deployment())
+                .with_approved_desks_url(list.url()),
+        );
         let seconds = Arc::new(AtomicU64::new(NODE_TIMESTAMP));
         let now = Arc::clone(&seconds);
         source.reader.desks.clock = Arc::new(move || now.load(Ordering::Relaxed));
@@ -5504,6 +4155,7 @@ mod tests {
 
         *approved.lock().unwrap() = 2;
         seconds.fetch_add(READ_EVERY.as_secs(), Ordering::Relaxed);
+        after_polls(&source, 1).await;
         assert!(!after_polls(&source, 1)
             .await
             .contains(&id(1).to_string()));
@@ -5525,6 +4177,10 @@ mod tests {
     #[case::a_clock_mode_a_base_front_does_not_run(
         |node: &mut FakeNode| node.clock.mode = 3,
         "clock mode 3"
+    )]
+    #[case::makers_updates_of_another_chains_kind(
+        |node: &mut FakeNode| node.lane_kind = 2,
+        "lane kind 2, not 1"
     )]
     #[case::an_upgraded_front_at_the_listings_block(
         |node: &mut FakeNode| node.pinned_implementation = Address::repeat_byte(0x99),
@@ -5565,32 +4221,38 @@ mod tests {
         );
     }
 
-    /// A node still syncing answers the front's implementation slot with zero, at a block before
-    /// the front was deployed: no upgrade writes a zero there, so polls fail and retry until the
-    /// node has caught up.
+    /// Where no front stands yet its implementation slot reads zero, as it does on a node still
+    /// syncing, at a block before the front was deployed. The poll fails and names the chain, where
+    /// an empty snapshot would look like a market with no maker, and the feed serves once the front
+    /// is there.
     #[rstest]
     #[case::at_the_latest_block(|node: &mut FakeNode| node.implementation = Address::ZERO)]
     #[case::at_the_listings_block(
         |node: &mut FakeNode| node.pinned_implementation = Address::ZERO
     )]
     #[tokio::test]
-    async fn a_front_naming_no_implementation_fails_only_the_poll(
-        #[case] change: fn(&mut FakeNode),
+    async fn a_chain_with_no_front_yet_is_named_and_served_once_it_has_one(
+        #[case] undeployed: fn(&mut FakeNode),
     ) {
-        let mut node = FakeNode::new(vec![FakeListing::weth_usdc(1)]);
-        change(&mut node);
+        let deployed = FakeNode::new(vec![FakeListing::weth_usdc(1)]);
+        let mut node = deployed.clone();
+        undeployed(&mut node);
+        let node = Arc::new(Mutex::new(node));
+        let server = FakeNode::spawn_shared(Arc::clone(&node)).await;
+        let source = known_source(feed_builder(book_config(), server.url()));
 
-        let error = fetch(node, book_config())
-            .await
-            .unwrap_err();
+        let error = source.fetch().await.unwrap_err();
 
         assert!(!error.is_fatal(), "{error}");
         assert!(
             error
                 .to_string()
-                .contains("names no implementation"),
+                .contains(&format!("no front at {FRONT} on base")),
             "{error}"
         );
+
+        *node.lock().unwrap() = deployed;
+        assert_eq!(quoted_by(&source).await, ids([1]));
     }
 
     /// A node whose latest block trails the wall clock by more than four seconds is lagging.
@@ -5718,18 +4380,48 @@ mod tests {
         let primary = source(&newer.url(), book_config(), now);
         primary.fetch().await.unwrap();
         let mut replica = source(&older.url(), book_config(), now);
-        replica.last_block = Arc::clone(&primary.last_block);
+        replica.read_guard = Arc::clone(&primary.read_guard);
 
         let error = replica.fetch().await.unwrap_err();
 
         assert!(matches!(error, FeedError::Connection(_)), "{error}");
     }
 
+    /// A node that once names a block far ahead of its chain's does not end the listings for good:
+    /// the tenth poll in a row of a block before that one is served, and so are those after it,
+    /// with the listings the front has opened since.
+    #[tokio::test]
+    async fn a_block_read_too_high_once_is_given_up_after_ten_polls() {
+        let node = Arc::new(Mutex::new(FakeNode::new(vec![FakeListing::weth_usdc(1)])));
+        let server = FakeNode::spawn_shared(Arc::clone(&node)).await;
+        let source = unpolled(&server.url(), cells([1, 2]));
+        let block = node.lock().unwrap().block;
+        node.lock().unwrap().block = block + 1_000_000;
+        assert_eq!(after_polls(&source, 3).await, ids([1]));
+
+        {
+            let mut node = node.lock().unwrap();
+            node.block = block;
+            node.listings
+                .push(FakeListing::weth_usdc(2));
+        }
+        for poll in 1..10 {
+            let error = source.fetch().await.unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("older than block"),
+                "poll {poll}: {error}"
+            );
+        }
+
+        assert_eq!(after_polls(&source, 3).await, ids([1, 2]));
+    }
+
     /// A new feed polls every 250 ms, which the caller may change.
     #[test]
     fn the_feed_polls_every_250_ms_by_default() {
-        let builder =
-            EfficientPropFeedBuilder::new(book_config(), "http://node".to_string(), deployment());
+        let builder = EfficientPropFeedBuilder::new(book_config(), "http://node".to_string());
         assert_eq!(builder.feed_config.poll_interval, Duration::from_millis(250));
 
         let feed = builder
@@ -5737,22 +4429,21 @@ mod tests {
                 poll_interval: Duration::from_secs(1),
                 ..EfficientPropFeedBuilder::default_feed_config()
             })
-            .build_path()
+            .build()
             .unwrap();
 
         assert_eq!(feed.feed_config.poll_interval, Duration::from_secs(1));
     }
 
     /// A poll reads the chain three times, each read one HTTP request for every 50 JSON-RPC
-    /// requests it makes. Its second makes seven storage reads a listing and one of the
-    /// implementation slot, beside a multicall for every 48 of its five calls a listing: 44 for
-    /// six listings, 51 for seven, 87 for twelve and 101 for fourteen. Its first and third stay
-    /// under 50 here.
+    /// requests it makes. Its second makes six storage reads a listing and one of the
+    /// implementation slot, beside a multicall for every 48 of its five calls a listing: 50 for
+    /// eight listings, 56 for nine and 105 for seventeen. Its first and third stay under 50 here.
+    /// The listings are of one pool: each pool's doors are read apart.
     #[rstest]
-    #[case::the_most_listings_in_three(6, 3)]
-    #[case::one_listing_more(7, 4)]
-    #[case::twelve_listings(12, 4)]
-    #[case::past_a_hundred_in_one_read(14, 5)]
+    #[case::the_most_listings_in_three(8, 3)]
+    #[case::one_listing_more(9, 4)]
+    #[case::past_a_hundred_in_one_read(17, 5)]
     #[tokio::test]
     async fn a_poll_reads_the_chain_in_three_reads_of_fifty_a_request(
         #[case] listings: u32,
@@ -5760,17 +4451,17 @@ mod tests {
     ) {
         let node = FakeNode::new(
             (1..=listings)
-                .map(FakeListing::weth_usdc)
+                .map(|id| FakeListing { pool: own_pool(1), ..FakeListing::weth_usdc(id) })
                 .collect(),
         );
-        let now = node.timestamp * 1000;
         let server = node.spawn().await;
+        let source = known_source(feed_builder(book_config(), server.url()));
+        source
+            .reader
+            .finder
+            .known(CELL_CODEHASH, 8, listings);
 
-        let books = source(&server.url(), book_config(), now)
-            .fetch()
-            .await
-            .unwrap()
-            .books;
+        let books = source.fetch().await.unwrap().books;
 
         assert_eq!(books.len(), usize::try_from(listings).unwrap());
         assert_eq!(server.request_count(), requests);
@@ -5780,34 +4471,18 @@ mod tests {
     #[case::another_chain(|builder: EfficientPropFeedBuilder| {
         let mut config = book_config();
         config.chain = Chain::Ethereum;
-        EfficientPropFeedBuilder::new(config, builder.rpc_url, builder.deployment)
+        EfficientPropFeedBuilder::new(config, builder.rpc_url)
     })]
     #[case::a_chain_with_no_id(|builder: EfficientPropFeedBuilder| {
         let mut config = book_config();
         config.chain = chain_without_id();
-        EfficientPropFeedBuilder::new(config, builder.rpc_url, builder.deployment)
+        EfficientPropFeedBuilder::new(config, builder.rpc_url)
     })]
     #[case::not_a_url(|builder: EfficientPropFeedBuilder| {
-        EfficientPropFeedBuilder::new(builder.book_config, "node".into(), builder.deployment)
-    })]
-    #[case::an_empty_allow_list(|mut builder: EfficientPropFeedBuilder| {
-        builder.deployment.implementations.clear();
-        builder
+        EfficientPropFeedBuilder::new(builder.book_config, "node".into())
     })]
     #[case::a_front_that_is_not_an_address(|mut builder: EfficientPropFeedBuilder| {
         builder.deployment.front = Bytes::from(vec![1u8; 4]);
-        builder
-    })]
-    #[case::a_quote_layout_on_base(|mut builder: EfficientPropFeedBuilder| {
-        builder.deployment.quote_layout = Some(QUOTE_LAYOUT_BUILDER.to_string());
-        builder
-    })]
-    #[case::no_desk_code_hash(|mut builder: EfficientPropFeedBuilder| {
-        builder.deployment.cell_codehash = None;
-        builder
-    })]
-    #[case::a_desk_code_hash_not_32_bytes(|mut builder: EfficientPropFeedBuilder| {
-        builder.deployment.cell_codehash = Some(Bytes::from(vec![1u8; 20]));
         builder
     })]
     #[case::the_fallback_router(EfficientPropFeedBuilder::with_fallback_router)]
@@ -5822,25 +4497,19 @@ mod tests {
     fn the_builder_refuses_what_it_cannot_run(
         #[case] change: fn(EfficientPropFeedBuilder) -> EfficientPropFeedBuilder,
     ) {
-        let builder =
-            EfficientPropFeedBuilder::new(book_config(), "http://node".to_string(), deployment());
+        let builder = EfficientPropFeedBuilder::new(book_config(), "http://node".to_string());
 
-        let error = change(builder)
-            .build_path()
-            .unwrap_err();
+        let error = change(builder).build().unwrap_err();
 
         assert!(matches!(error, FeedError::InvalidInput(_)), "{error}");
     }
 
     #[test]
     fn debug_output_omits_the_rpc_url() {
-        let feed = EfficientPropFeedBuilder::new(
-            book_config(),
-            "https://base.example/secret_key".to_string(),
-            deployment(),
-        )
-        .build_path()
-        .unwrap();
+        let rpc_url = "https://base.example/secret_key".to_string();
+        let feed = EfficientPropFeedBuilder::new(book_config(), rpc_url)
+            .build()
+            .unwrap();
 
         assert!(!format!("{feed:?}").contains("secret_key"));
     }
@@ -5888,18 +4557,13 @@ mod tests {
             },
         };
 
-        use tycho_common::simulation::errors::SimulationError;
-
         use super::*;
         use crate::{
-            book::sim::SwapDirection,
             pamm::protocols::efficient_prop::{
                 overrides::{MERGE_WINDOW, SLOT_SECS},
-                state::{GasChain, CREDIT_GAS_TABLE},
                 test_support::{
-                    approved_desks, credit_gas, desk_cell, ethereum_deployment, left_out_of_a_poll,
-                    named_gas, price_contract, quote_word, spawn_shared_state_server,
-                    spawn_state_server, state_map, state_map_of, with_account, FakeAging, HashPins,
+                    left_out_of_a_poll, price_contract, quote_word, spawn_shared_state_server,
+                    spawn_state_server, state_map, state_map_of, with_account, HashPins,
                     ETHEREUM_BLOCK, ETHEREUM_NEXT_TIME, ETHEREUM_SLOT, FENCE_NONE, HEAD_HASH,
                     IMPLEMENTATION, QUOTE_BASE, VECTOR_WORDS,
                 },
@@ -5923,6 +4587,17 @@ mod tests {
             BookFeedConfig { chain: Chain::Ethereum, ..book_config() }
         }
 
+        /// A builder of the fake front on `config`'s chain, reading its maps from `state_urls`.
+        fn next_block_builder(
+            config: BookFeedConfig,
+            node_url: &str,
+            state_urls: impl IntoIterator<Item = String>,
+        ) -> EfficientPropFeedBuilder {
+            feed_builder(config, node_url.to_string())
+                .usd_quote_tokens(HashSet::from([bytes(usdc_address())]))
+                .state_urls(state_urls)
+        }
+
         /// A source polling `node_url` on Ethereum, reading its maps from `state_urls`, its wall
         /// clock stopped at `now_ms`.
         fn ethereum_source(
@@ -5930,34 +4605,7 @@ mod tests {
             state_urls: Vec<String>,
             now_ms: u64,
         ) -> EfficientPropBookSource {
-            ethereum_source_of(node_url, state_urls, now_ms, ethereum_deployment())
-        }
-
-        /// As [`ethereum_source`], of the front `deployment` names. Its listings are sent direct,
-        /// whose figures these tests check: the fallback router's default is checked on its own
-        /// ([`an_ethereum_feed_sends_a_credit_listing_direct_and_the_rest_through_the_router`]).
-        fn ethereum_source_of(
-            node_url: &str,
-            state_urls: Vec<String>,
-            now_ms: u64,
-            deployment: EfficientPropDeployment,
-        ) -> EfficientPropBookSource {
-            let source =
-                EfficientPropFeedBuilder::new(ethereum_config(), node_url.to_string(), deployment)
-                    .without_fallback_router()
-                    .approved_price_sources([APPROVED_SOURCE])
-                    .with_approved_desks(approved_desks())
-                    .usd_quote_tokens(HashSet::from([bytes(usdc_address())]))
-                    .state_urls(state_urls);
-            // The fake listings trade test tokens, which no figure was measured for.
-            let mut source = (1..=64)
-                .fold(source, |builder, listing| builder.credit_listing(listing, named_gas()))
-                .build()
-                .unwrap()
-                .source;
-            source.clock = Arc::new(move || now_ms);
-            known(&source);
-            source
+            source_at(next_block_builder(ethereum_config(), node_url, state_urls), now_ms)
         }
 
         /// The books one poll of `node` publishes on Ethereum, its maps from servers answering
@@ -6086,156 +4734,6 @@ mod tests {
             assert_eq!(attributes["ask_valid_until_ms"], number(deadline));
         }
 
-        /// Through the fallback router, an Ethereum feed's default, every swap is charged that
-        /// path's one figure, the least either of the router's branches costs less the
-        /// estimator's own overhead: a listing of a pair no figure was measured for is served
-        /// without its gas named.
-        #[rstest]
-        #[case::by_default(|builder| builder)]
-        #[case::named(EfficientPropFeedBuilder::with_fallback_router)]
-        #[tokio::test]
-        async fn a_fallback_feed_charges_the_fallback_paths_gas(
-            #[case] path: fn(EfficientPropFeedBuilder) -> EfficientPropFeedBuilder,
-        ) {
-            let listing = FakeListing { quote_index: Some(2), ..FakeListing::ethereum(1) };
-            let node = FakeNode::ethereum(vec![listing.clone()])
-                .spawn()
-                .await;
-            let state = spawn_state_server(next_map(&[(1, false)])).await;
-            let builder =
-                EfficientPropFeedBuilder::new(ethereum_config(), node.url(), ethereum_deployment())
-                    .with_approved_desks(approved_desks())
-                    .usd_quote_tokens(HashSet::from([bytes(usdc_address())]))
-                    .state_urls([state.url()]);
-            let mut source = path(builder).build().unwrap().source;
-            source.clock = Arc::new(|| NOW_MS);
-            known(&source);
-
-            let books = source.fetch().await.unwrap().books;
-
-            let book = books.values().next().unwrap();
-            assert_eq!(book.component.protocol_system, "fallback:pamm:efficient_prop");
-            let state = book
-                .state
-                .as_any()
-                .downcast_ref::<EfficientPropState>()
-                .unwrap();
-            for (direction, token_in, token_out) in [
-                (SwapDirection::BaseToQuote, weth(), usdc()),
-                (SwapDirection::QuoteToBase, usdc(), weth()),
-            ] {
-                let (smallest, _) = state.side(direction).first().unwrap();
-                let gas = state
-                    .get_amount_out(
-                        BigUint::from_bytes_be(&smallest.to_be_bytes::<32>()),
-                        &token_in,
-                        &token_out,
-                    )
-                    .unwrap()
-                    .gas;
-                assert_eq!(gas, BigUint::from(35_181u64));
-            }
-            // Beside that floor the book names neither what a fill at the door is expected to
-            // cost nor what its call adds to a gas limit: the listing has no figure of its own to
-            // state either from.
-            let attributes = &book.component.static_attributes;
-            assert!(!attributes.contains_key("expected_gas"));
-            assert!(!attributes.contains_key("gas_limit_addition"));
-        }
-
-        /// A book sent direct names beside its swaps' charges what a fill its pool's custody pays
-        /// is measured to cost, the dearer direction's figure, and what its call adds to a gas
-        /// limit: that figure and the custody fill's refund of 19,900, or the dearest fill its gas
-        /// names where that is more, then 19,200 for a receiver holding none of the output, and a
-        /// quarter on top. A listing with a credit mode names no expected gas, and an addition only
-        /// where its gas names the dearest fill measured on the listing: that fill, the 19,200 and
-        /// a quarter on top. So does one sharing its pool, served its custody sizes alone: the
-        /// front sends such a fill through the credit route where custody falls short at the fill,
-        /// so the custody figures (160,877, and 249,972 for a limit) are not this book's.
-        #[rstest]
-        #[case::a_listing_in_no_credit_mode(
-            FakeListing::ethereum(1),
-            named_gas(),
-            false,
-            Some(96_239),
-            Some(169_174)
-        )]
-        #[case::a_listing_in_no_credit_mode_naming_its_dearest_fill(
-            FakeListing::ethereum(1),
-            CreditGas { most_before_refunds: std::num::NonZeroU64::new(150_000), ..named_gas() },
-            false,
-            Some(96_239),
-            Some(211_500)
-        )]
-        #[case::a_credit_listing_naming_four_figures(
-            FakeListing::ethereum_credit(1),
-            credit_gas(),
-            false,
-            None,
-            None
-        )]
-        #[case::a_credit_listing_naming_its_dearest_fill(
-            FakeListing::ethereum_credit(1),
-            CreditGas { most_before_refunds: std::num::NonZeroU64::new(700_000), ..credit_gas() },
-            false,
-            None,
-            Some(899_000)
-        )]
-        #[case::a_credit_listing_served_its_custody_alone_naming_four_figures(
-            FakeListing::ethereum_credit(1),
-            credit_gas(),
-            true,
-            None,
-            None
-        )]
-        #[case::a_credit_listing_served_its_custody_alone_naming_its_dearest_fill(
-            FakeListing::ethereum_credit(1),
-            CreditGas { most_before_refunds: std::num::NonZeroU64::new(700_000), ..credit_gas() },
-            true,
-            None,
-            Some(899_000)
-        )]
-        #[tokio::test]
-        async fn a_book_names_its_expected_gas_and_its_gas_limit_addition(
-            #[case] listing: FakeListing,
-            #[case] gas: CreditGas,
-            #[case] shares_its_pool: bool,
-            #[case] expected_gas: Option<u64>,
-            #[case] gas_limit_addition: Option<u64>,
-        ) {
-            // A second listing of the pair on the listing's pool cuts a credit listing to the
-            // sizes its pool's custody fills.
-            let sibling = FakeListing { pool: listing.pool, ..FakeListing::ethereum(2) };
-            let (listings, desks, named) = if shares_its_pool {
-                (
-                    vec![listing.clone(), sibling],
-                    vec![(1, false), (2, false)],
-                    vec![(1, gas), (2, named_gas())],
-                )
-            } else {
-                (vec![listing.clone()], vec![(1, false)], vec![(1, gas)])
-            };
-            let books = books_naming(listings, vec![next_map(&desks)], &named).await;
-
-            let id = door_component_id(
-                &bytes(listing.base),
-                &bytes(listing.quote),
-                &bytes(door_of(listing.id)),
-            );
-            let state = state_for(&books, &listing);
-            let serves_a_routed_size = state.bid.routes() || state.ask.routes();
-            assert_eq!(serves_a_routed_size, listing.credit_mode != 0 && !shares_its_pool);
-            let attributes = &books[&id.to_string()]
-                .component
-                .static_attributes;
-            let number = |number: u64| Bytes::from(U256::from(number).to_be_bytes_trimmed_vec());
-            assert_eq!(attributes.get("expected_gas"), expected_gas.map(number).as_ref());
-            assert_eq!(
-                attributes.get("gas_limit_addition"),
-                gas_limit_addition.map(number).as_ref()
-            );
-        }
-
         /// The books of two polls of listings 1 and 2, each with its update in the map, by a feed
         /// the builder was given `desks` and, where `list` is one, a desk list answering it.
         async fn books_approving(desks: Vec<Bytes>, list: Option<serde_json::Value>) -> Vec<Bytes> {
@@ -6243,14 +4741,8 @@ mod tests {
                 .spawn()
                 .await;
             let state = spawn_state_server(next_map(&[(1, false), (2, false)])).await;
-            let mut builder =
-                EfficientPropFeedBuilder::new(ethereum_config(), node.url(), ethereum_deployment())
-                    .approved_price_sources([APPROVED_SOURCE])
-                    .with_approved_desks(desks)
-                    .credit_listing(1, named_gas())
-                    .credit_listing(2, named_gas())
-                    .usd_quote_tokens(HashSet::from([bytes(usdc_address())]))
-                    .state_urls([state.url()]);
+            let mut builder = next_block_builder(ethereum_config(), &node.url(), [state.url()])
+                .with_approved_desks(desks);
             let server = match list {
                 Some(list) => {
                     Some(spawn_http_server(move |_| Some(("200 OK", list.to_string()))).await)
@@ -6260,10 +4752,11 @@ mod tests {
             if let Some(server) = &server {
                 builder = builder.with_approved_desks_url(server.url());
             }
-            let mut source = builder.build().unwrap().source;
-            source.clock = Arc::new(|| NOW_MS);
-            known(&source);
-            let books = source.fetch().await.unwrap().books;
+            let books = source_at(builder, NOW_MS)
+                .fetch()
+                .await
+                .unwrap()
+                .books;
             let mut doors: Vec<Bytes> = books
                 .values()
                 .map(|book| book.component.static_attributes["pamm_address"].clone())
@@ -6588,12 +5081,11 @@ mod tests {
             assert!(books.is_empty());
         }
 
-        /// A front whose desk contract code hash is not the configured one ends the feed with
-        /// nothing listed: no maker's quote could be placed.
+        /// A front keeping its makers' updates in another chain's lane kind ends the feed.
         #[tokio::test]
-        async fn a_front_of_another_desk_code_hash_ends_the_feed() {
+        async fn a_front_of_another_chains_lane_kind_ends_the_feed() {
             let mut node = FakeNode::ethereum(vec![FakeListing::ethereum(1)]);
-            node.front_cell_codehash = B256::repeat_byte(0x99);
+            node.lane_kind = 1;
 
             let error = fetch_with(node, vec![next_map(&[(1, false)])], NOW_MS)
                 .await
@@ -6603,54 +5095,8 @@ mod tests {
             assert!(
                 error
                     .to_string()
-                    .contains("desk contracts of code hash"),
+                    .contains("lane kind 1, not 0"),
                 "{error}"
-            );
-        }
-
-        /// A pinned door code hash holds the factory to it: a factory answering another ends the
-        /// feed, the pinned one's is served, and a pin that is no hash does not build.
-        #[tokio::test]
-        async fn a_factory_of_another_door_code_hash_than_the_pinned_ends_the_feed() {
-            let node = FakeNode::ethereum(vec![FakeListing::ethereum(1)])
-                .spawn()
-                .await;
-            let state = spawn_state_server(next_map(&[(1, false)])).await;
-            let source = |pinned: B256| {
-                let mut source = ethereum_source(&node.url(), vec![state.url()], NOW_MS);
-                source.reader.door_codehash = Some(pinned);
-                source
-            };
-
-            let error = source(B256::repeat_byte(0x99))
-                .fetch()
-                .await
-                .unwrap_err();
-            let served =
-                source(crate::pamm::protocols::efficient_prop::test_support::DOOR_CODEHASH)
-                    .fetch()
-                    .await
-                    .unwrap();
-            let unbuilt =
-                EfficientPropFeedBuilder::new(ethereum_config(), node.url(), ethereum_deployment())
-                    .state_urls([state.url()])
-                    .with_door_code_hash(Bytes::from(vec![1u8; 31]))
-                    .build()
-                    .unwrap_err();
-
-            assert!(error.is_fatal(), "{error}");
-            assert!(
-                error
-                    .to_string()
-                    .contains("doors of code hash"),
-                "{error}"
-            );
-            assert_eq!(served.books.len(), 1);
-            assert!(
-                unbuilt
-                    .to_string()
-                    .contains("not a hash of 32 bytes"),
-                "{unbuilt}"
             );
         }
 
@@ -6832,31 +5278,6 @@ mod tests {
             assert_eq!(calls[0], calls[1]);
         }
 
-        /// A book on Ethereum of a pair no figure was measured for charges the gas named for its
-        /// listing, not a class's.
-        #[tokio::test]
-        async fn a_book_on_ethereum_charges_its_gas() {
-            let listing = FakeListing::ethereum(1);
-
-            let books = ethereum_books(vec![listing.clone()], vec![next_map(&[(1, false)])]).await;
-
-            let state = state_for(&books, &listing);
-            assert_eq!(state.gas_chain, GasChain::Ethereum);
-            let (smallest, _) = state
-                .side(SwapDirection::BaseToQuote)
-                .first()
-                .unwrap();
-            let gas = state
-                .get_amount_out(
-                    BigUint::from_bytes_be(&smallest.to_be_bytes::<32>()),
-                    &weth(),
-                    &usdc(),
-                )
-                .unwrap()
-                .gas;
-            assert_eq!(gas, BigUint::from(named_gas().custody.sell_base.get()));
-        }
-
         /// A node that ignores or refuses the next block's overrides cannot show any quote on
         /// Ethereum: the poll fails.
         #[rstest]
@@ -7023,7 +5444,7 @@ mod tests {
             let node = FakeNode::new(vec![FakeListing::weth_usdc(1)])
                 .spawn()
                 .await;
-            let source = unpolled(&node.url(), desks, [1]);
+            let source = unpolled(&node.url(), desks);
 
             assert_eq!(after_polls(&source, 5).await, ids([1]));
 
@@ -7037,21 +5458,121 @@ mod tests {
             );
         }
 
-        /// Base builds through the public build with its desks approved and no state URL.
-        #[test]
-        fn the_build_serves_base() {
-            assert_eq!(book_config().chain, Chain::Base);
+        /// A source of `chain` over a node whose listings 1 and 2 are of two pools, each pool's
+        /// doors given a second to answer.
+        async fn two_pools(chain: Chain) -> (Arc<Mutex<FakeNode>>, EfficientPropBookSource) {
+            let on_ethereum = chain == Chain::Ethereum;
+            let node = Arc::new(Mutex::new(if on_ethereum {
+                FakeNode::ethereum(vec![FakeListing::ethereum(1), FakeListing::ethereum(2)])
+            } else {
+                FakeNode::new(vec![FakeListing::weth_usdc(1), FakeListing::weth_usdc(2)])
+            }));
+            let url = FakeNode::spawn_shared(Arc::clone(&node))
+                .await
+                .url();
+            let mut source = if on_ethereum {
+                let state = spawn_state_server(next_map(&[(1, false), (2, false)])).await;
+                ethereum_source(&url, vec![state.url()], NOW_MS)
+            } else {
+                super::source(&url, book_config(), NODE_TIMESTAMP * 1000)
+            };
+            source.reader.pool_timeout = Duration::from_secs(1);
+            (node, source)
+        }
 
-            let built = EfficientPropFeedBuilder::new(
-                book_config(),
-                "http://node".to_string(),
-                deployment(),
-            )
-            .with_approved_desks(approved_storage_desks())
-            .credit_listing(1, credit_gas())
-            .build();
+        /// The listings whose books one poll of `source` publishes.
+        async fn polled(source: &EfficientPropBookSource) -> BTreeSet<String> {
+            let snapshot = source.fetch().await.unwrap();
+            snapshot.books.keys().cloned().collect()
+        }
 
-            assert!(built.is_ok());
+        /// A pool whose doors the node hangs on, as where its price feed burns gas, costs a poll
+        /// its own listing alone, which the log names, and is asked again on the next poll.
+        #[rstest]
+        #[case::base(Chain::Base)]
+        #[case::ethereum(Chain::Ethereum)]
+        #[tokio::test]
+        async fn a_pool_slow_to_quote_leaves_the_other_pools_book_served(#[case] chain: Chain) {
+            let logs = Logs::default();
+            let writer = logs.clone();
+            let _logging = tracing::subscriber::set_default(
+                tracing_subscriber::fmt()
+                    .with_max_level(tracing::Level::WARN)
+                    .with_ansi(false)
+                    .with_writer(move || writer.clone())
+                    .finish(),
+            );
+            let (node, source) = two_pools(chain).await;
+            node.lock().unwrap().hung_doors = vec![2];
+
+            assert_eq!(polled(&source).await, ids([1]));
+            node.lock().unwrap().hung_doors.clear();
+            assert_eq!(polled(&source).await, ids([1, 2]));
+
+            let logged = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+            let left_out: Vec<_> = logged
+                .lines()
+                .filter(|line| line.contains("leaving out the listings of a pool"))
+                .collect();
+            assert_eq!(left_out.len(), 1, "{logged}");
+            assert!(left_out[0].contains("listings=[2]"), "{logged}");
+        }
+
+        /// A pool whose doors were not read on two polls in a row is left out of the polls after
+        /// them, which do not wait for it, until its pause ends.
+        #[rstest]
+        #[case::base(Chain::Base)]
+        #[case::ethereum(Chain::Ethereum)]
+        #[tokio::test]
+        async fn a_pool_slow_twice_in_a_row_is_left_out_for_a_pause(#[case] chain: Chain) {
+            let (node, source) = two_pools(chain).await;
+            node.lock().unwrap().hung_doors = vec![2];
+            for _ in 0..2 {
+                assert_eq!(polled(&source).await, ids([1]));
+            }
+            node.lock().unwrap().hung_doors.clear();
+
+            assert_eq!(polled(&source).await, ids([1]));
+            source.reader.end_pauses();
+            assert_eq!(polled(&source).await, ids([1, 2]));
+        }
+
+        /// Where every pool's doors hang, no pool is at fault: the poll fails, and the next asks
+        /// them all again.
+        #[tokio::test]
+        async fn a_node_slow_on_every_pool_fails_the_poll_and_leaves_none_out() {
+            let (node, source) = two_pools(Chain::Base).await;
+            node.lock().unwrap().hung_doors = vec![1, 2];
+            for _ in 0..2 {
+                let error = source.fetch().await.unwrap_err();
+                assert!(matches!(error, FeedError::Connection(_)), "{error}");
+            }
+            node.lock().unwrap().hung_doors.clear();
+
+            assert_eq!(polled(&source).await, ids([1, 2]));
+        }
+
+        /// A pool's doors are given half a poll's time, and on BNB Chain no more than half a
+        /// block, past which the other pools' quotes have little life left.
+        #[rstest]
+        #[case::base(Chain::Base, 1_000)]
+        #[case::ethereum(Chain::Ethereum, 1_000)]
+        #[case::bnb(Chain::Bsc, 225)]
+        fn a_pools_doors_are_given_half_a_poll_or_half_a_bnb_block(
+            #[case] chain: Chain,
+            #[case] given_ms: u64,
+        ) {
+            let config = BookFeedConfig { chain, ..book_config() };
+            let state_urls = ["https://state".to_string()]
+                .into_iter()
+                .filter(|_| chain != Chain::Base);
+
+            let source = next_block_builder(config, "http://node", state_urls)
+                .build()
+                .unwrap()
+                .source;
+
+            assert_eq!(source.reader.pool_timeout, Duration::from_millis(given_ms));
         }
 
         /// On Ethereum and BNB Chain the feed needs a state URL that is one; on storage chains
@@ -7069,368 +5590,70 @@ mod tests {
         ) {
             let config = BookFeedConfig { chain, ..book_config() };
 
-            let error = EfficientPropFeedBuilder::new(
-                config,
-                "http://node".to_string(),
-                ethereum_deployment(),
-            )
-            .state_urls(urls.iter().map(ToString::to_string))
-            .build_path()
-            .unwrap_err();
+            let error = EfficientPropFeedBuilder::new(config, "http://node".to_string())
+                .state_urls(urls.iter().map(ToString::to_string))
+                .build()
+                .unwrap_err();
 
             assert!(matches!(error, FeedError::InvalidInput(_)), "{error}");
         }
 
-        /// The desk contract code hash places each maker's desk contract on every chain, and each
-        /// maker's quote on Ethereum and BNB Chain, so it is required and must be 32 bytes. On
-        /// Ethereum and BNB Chain it must be the builder desks': a front of another build, the one
-        /// deployed before among them, is refused by name, never read in a layout it is not in. On
-        /// Base, Arbitrum and Robinhood it is the deployment's own setting, and only zero, a hash
-        /// left unset, is refused. The doors' code hash is no setting at all.
+        /// Every listing is sent direct unless the builder is told otherwise, and one with a credit
+        /// mode whatever it is told: the router's quote of its door would run its route once more,
+        /// which no figure covers. Each book carries its path's protocol system, in its id too, and
+        /// each swap its path's figure: through the router the cheaper of its two branches, less
+        /// what the estimator adds. Beside it a book names what a fill at the door costs, which
+        /// through the router is more, and what its call adds to a gas limit; a credit listing's
+        /// fills cost either of two figures, so its book names none.
         #[rstest]
-        #[case::ethereum_without_it(Chain::Ethereum, None, "needs the desk contract code hash")]
-        #[case::ethereum_not_32_bytes(Chain::Ethereum, Some(vec![1u8; 20]), "not 32 bytes")]
-        #[case::ethereum_another_build(
-            Chain::Ethereum,
-            Some(
-                alloy::primitives::hex::decode(
-                    "b4f7512e65eee793ac5939d62b8383d8544eb1ca850c276fd706e97a0b7938de"
-                )
-                .unwrap()
-            ),
-            "not a desk code hash this integration reads"
-        )]
-        #[case::ethereum_storage_desk_hash(
-            Chain::Ethereum,
-            Some(STORAGE_DESK_CODEHASH.to_vec()),
-            "not a desk code hash this integration reads"
-        )]
-        #[case::ethereum_zero(
-            Chain::Ethereum,
-            Some(vec![0; 32]),
-            "not a desk code hash this integration reads"
-        )]
-        #[case::bnb_without_it(Chain::Bsc, None, "needs the desk contract code hash")]
-        #[case::bnb_another_build(
-            Chain::Bsc,
-            Some(vec![0xcc; 32]),
-            "not a desk code hash this integration reads"
-        )]
-        #[case::bnb_storage_desk_hash(
-            Chain::Bsc,
-            Some(STORAGE_DESK_CODEHASH.to_vec()),
-            "not a desk code hash this integration reads"
-        )]
-        #[case::bnb_zero(
-            Chain::Bsc,
-            Some(vec![0; 32]),
-            "not a desk code hash this integration reads"
-        )]
-        #[case::base_without_it(Chain::Base, None, "needs the desk contract code hash")]
-        #[case::base_not_32_bytes(Chain::Base, Some(vec![1u8; 20]), "not 32 bytes")]
-        #[case::base_zero(Chain::Base, Some(vec![0; 32]), "desk contract code hash is zero")]
-        #[case::arbitrum_without_it(Chain::Arbitrum, None, "needs the desk contract code hash")]
-        #[case::arbitrum_not_32_bytes(Chain::Arbitrum, Some(vec![1u8; 20]), "not 32 bytes")]
-        #[case::arbitrum_zero(
-            Chain::Arbitrum,
-            Some(vec![0; 32]),
-            "desk contract code hash is zero"
-        )]
-        #[case::robinhood_without_it(Chain::Robinhood, None, "needs the desk contract code hash")]
-        #[case::robinhood_not_32_bytes(Chain::Robinhood, Some(vec![1u8; 20]), "not 32 bytes")]
-        #[case::robinhood_zero(
-            Chain::Robinhood,
-            Some(vec![0; 32]),
-            "desk contract code hash is zero"
-        )]
-        fn the_builder_needs_the_desk_code_hash(
-            #[case] chain: Chain,
-            #[case] cell_codehash: Option<Vec<u8>>,
-            #[case] reason: &str,
-        ) {
-            let config = BookFeedConfig { chain, ..book_config() };
-            let mut deployment = ethereum_deployment();
-            deployment.cell_codehash = cell_codehash.map(Bytes::from);
-            let storage_chain = matches!(chain, Chain::Base | Chain::Arbitrum | Chain::Robinhood);
-            if storage_chain {
-                // Storage chains read no quote contract: only the layout setting, which they
-                // refuse, differs.
-                deployment.quote_layout = None;
-            }
-
-            let error =
-                EfficientPropFeedBuilder::new(config, "http://node".to_string(), deployment)
-                    .state_urls(
-                        ["https://state".to_string()]
-                            .into_iter()
-                            .filter(|_| !storage_chain),
-                    )
-                    .build_path()
-                    .unwrap_err();
-
-            assert!(
-                matches!(&error, FeedError::InvalidInput(message) if message.contains(reason)),
-                "{error}"
-            );
-        }
-
-        /// On Base, Arbitrum and Robinhood a deployment names its front's own desk contract code
-        /// hash: any 32 bytes but zero build, the builder desks' hash among them.
-        #[rstest]
-        #[case::base_another(Chain::Base, B256::repeat_byte(0xcc))]
-        #[case::base_builder_desk_hash(Chain::Base, BUILDER_DESK_CODEHASH)]
-        #[case::arbitrum_another(Chain::Arbitrum, B256::repeat_byte(0xcc))]
-        #[case::arbitrum_builder_desk_hash(Chain::Arbitrum, BUILDER_DESK_CODEHASH)]
-        #[case::robinhood_another(Chain::Robinhood, B256::repeat_byte(0xcc))]
-        #[case::robinhood_builder_desk_hash(Chain::Robinhood, BUILDER_DESK_CODEHASH)]
-        fn a_storage_chain_builds_with_the_desk_code_hash_its_deployment_names(
-            #[case] chain: Chain,
-            #[case] cell_codehash: B256,
-        ) {
-            let config = BookFeedConfig { chain, ..book_config() };
-            let mut named = deployment();
-            named.cell_codehash = Some(bytes32(cell_codehash));
-
-            let built = EfficientPropFeedBuilder::new(config, "http://node".to_string(), named)
-                .build_path();
-
-            assert!(built.is_ok(), "{:?}", built.err());
-        }
-
-        /// The quote contract's layout is read only on Ethereum and BNB Chain, where the per-desk
-        /// rule runs: it is required there and must be "builder"; on Base, Arbitrum and Robinhood,
-        /// whose storage-lane path samples the doors and reads no quote contract, it is refused if
-        /// set.
-        #[rstest]
-        #[case::ethereum_without_it(Chain::Ethereum, None, "is not one this integration reads")]
-        #[case::ethereum_another_layout(
-            Chain::Ethereum,
-            Some("storage"),
-            "is not one this integration reads"
-        )]
-        #[case::ethereum_empty(Chain::Ethereum, Some(""), "is not one this integration reads")]
-        #[case::base_with_builder(Chain::Base, Some("builder"), "reads no quote contract")]
-        #[case::base_with_another(Chain::Base, Some("storage"), "reads no quote contract")]
-        #[case::arbitrum_with_builder(Chain::Arbitrum, Some("builder"), "reads no quote contract")]
-        #[case::robinhood_with_builder(
-            Chain::Robinhood,
-            Some("builder"),
-            "reads no quote contract"
-        )]
-        fn the_builder_reads_a_quote_layout_on_ethereum_only(
-            #[case] chain: Chain,
-            #[case] layout: Option<&str>,
-            #[case] reason: &str,
-        ) {
-            let config = BookFeedConfig { chain, ..book_config() };
-            let mut deployment = ethereum_deployment();
-            deployment.quote_layout = layout.map(str::to_string);
-            let storage_chain = matches!(chain, Chain::Base | Chain::Arbitrum | Chain::Robinhood);
-            if storage_chain {
-                deployment.cell_codehash = None;
-            }
-
-            let error =
-                EfficientPropFeedBuilder::new(config, "http://node".to_string(), deployment)
-                    .state_urls(
-                        ["https://state".to_string()]
-                            .into_iter()
-                            .filter(|_| !storage_chain),
-                    )
-                    .build_path()
-                    .unwrap_err();
-
-            assert!(
-                matches!(&error, FeedError::InvalidInput(message) if message.contains(reason)),
-                "{error}"
-            );
-        }
-
-        /// A credit listing is named once, and only of an id the front hands out, on every
-        /// supported chain. A zero gas figure cannot be written at all ([`DirectionGas`] holds
-        /// none).
-        ///
-        /// [`DirectionGas`]: crate::pamm::protocols::efficient_prop::DirectionGas
-        #[rstest]
-        #[case::named_twice_on_base(Chain::Base, &[1, 1], "named twice")]
-        #[case::past_the_last_id_on_base(Chain::Base, &[MAX_LISTING + 1], "not an id")]
-        #[case::named_twice_on_arbitrum(Chain::Arbitrum, &[1, 1], "named twice")]
-        #[case::named_twice_on_robinhood(Chain::Robinhood, &[1, 1], "named twice")]
-        #[case::named_twice(Chain::Ethereum, &[1, 1], "named twice")]
-        #[case::listing_zero(Chain::Ethereum, &[0], "not an id")]
-        #[case::past_the_last_id(Chain::Ethereum, &[MAX_LISTING + 1], "not an id")]
-        fn the_builder_refuses_a_credit_listing_it_cannot_serve(
-            #[case] chain: Chain,
-            #[case] listings: &[u32],
-            #[case] reason: &str,
-        ) {
-            let storage_chain = matches!(chain, Chain::Base | Chain::Arbitrum | Chain::Robinhood);
-            let (deployment, urls) = if storage_chain {
-                (storage_deployment(), Vec::new())
-            } else {
-                (ethereum_deployment(), vec!["https://state".to_string()])
-            };
-            let builder = listings.iter().fold(
-                EfficientPropFeedBuilder::new(
-                    BookFeedConfig { chain, ..book_config() },
-                    "http://node".to_string(),
-                    deployment,
-                ),
-                |builder, &listing| builder.credit_listing(listing, credit_gas()),
-            );
-
-            let error = builder
-                .state_urls(urls)
-                .build_path()
-                .unwrap_err();
-
-            assert!(
-                matches!(&error, FeedError::InvalidInput(message) if message.contains(reason)),
-                "{error}"
-            );
-        }
-
-        /// On Ethereum every listing settles through the fallback router unless the builder is
-        /// told otherwise, and a listing with a credit mode is sent direct whatever it is told:
-        /// the router's quote of its door would run its route once more, which the gas named for
-        /// it does not count. Each book carries its path's protocol system, in its id too, and
-        /// each swap is charged its path's figure: the router's cheaper branch, else the gas
-        /// named for the listing.
-        #[rstest]
-        #[case::by_default(|builder| builder, true)]
+        #[case::by_default(|builder| builder, false)]
         #[case::with_the_router(EfficientPropFeedBuilder::with_fallback_router, true)]
-        #[case::without_it(EfficientPropFeedBuilder::without_fallback_router, false)]
         #[tokio::test]
-        async fn an_ethereum_feed_sends_a_credit_listing_direct_and_the_rest_through_the_router(
+        async fn an_ethereum_feed_sends_its_listings_direct_unless_told_to_use_the_router(
             #[case] path: fn(EfficientPropFeedBuilder) -> EfficientPropFeedBuilder,
             #[case] through_the_router: bool,
         ) {
-            let listings = vec![FakeListing::ethereum(1), FakeListing::ethereum_credit(2)];
-            let node = FakeNode::ethereum(listings.clone())
-                .spawn()
-                .await;
+            let node =
+                FakeNode::ethereum(vec![FakeListing::ethereum(1), FakeListing::ethereum_credit(2)])
+                    .spawn()
+                    .await;
             let state = spawn_state_server(next_map(&[(1, false), (2, false)])).await;
-            let builder =
-                EfficientPropFeedBuilder::new(ethereum_config(), node.url(), ethereum_deployment())
-                    .with_approved_desks(approved_desks())
-                    .credit_listing(1, named_gas())
-                    .credit_listing(2, credit_gas())
-                    .usd_quote_tokens(HashSet::from([bytes(usdc_address())]))
-                    .state_urls([state.url()]);
-            let mut source = path(builder).build().unwrap().source;
-            source.clock = Arc::new(|| NOW_MS);
-            known(&source);
+            let builder = next_block_builder(ethereum_config(), &node.url(), [state.url()]);
 
-            let books = source.fetch().await.unwrap().books;
+            let books = source_at(path(builder), NOW_MS)
+                .fetch()
+                .await
+                .unwrap()
+                .books;
 
             assert_eq!(books.len(), 2);
-            for listing in &listings {
-                let direct = listing.credit_mode != 0 || !through_the_router;
-                let system = if direct { PROTOCOL_SYSTEM } else { FALLBACK_PROTOCOL_SYSTEM };
+            let plain = if through_the_router {
+                (FALLBACK_PROTOCOL_SYSTEM, 35_181u64, Some(97_538))
+            } else {
+                (PROTOCOL_SYSTEM, 96_744, Some(96_744))
+            };
+            for (listing, (system, charge, expected)) in
+                [(1, plain), (2, (PROTOCOL_SYSTEM, 96_744, None))]
+            {
                 let id = component_id(
                     system,
-                    &bytes(listing.base),
-                    &bytes(listing.quote),
-                    &bytes(door_of(listing.id)),
+                    &bytes(weth_address()),
+                    &bytes(usdc_address()),
+                    &bytes(door_of(listing)),
                 );
                 let book = books
                     .get(&id.to_string())
-                    .unwrap_or_else(|| {
-                        panic!("listing {} is not published as {system}", listing.id)
-                    });
+                    .unwrap_or_else(|| panic!("listing {listing} is not published as {system}"));
                 assert_eq!(book.component.protocol_system, system);
                 let state = book
                     .state
                     .as_any()
                     .downcast_ref::<EfficientPropState>()
                     .unwrap();
-                assert_eq!(state.through_fallback, !direct);
-                // The smallest ask, inside custody: the router's figure less its overhead, else
-                // the named gas buying base (96,239 the listing in no credit mode, 158,340 the
-                // credit listing).
-                let ask = samples(state, SwapDirection::QuoteToBase);
-                let gas = match (direct, listing.credit_mode) {
-                    (false, _) => 35_181u64,
-                    (true, 0) => 96_239,
-                    (true, _) => 158_340,
-                };
-                assert_eq!(
-                    charged(state, SwapDirection::QuoteToBase, ask[0].0).unwrap(),
-                    BigUint::from(gas),
-                    "listing {}",
-                    listing.id
-                );
+                assert_eq!(state.through_fallback, system == FALLBACK_PROTOCOL_SYSTEM);
+                assert_eq!(least_charges(state), [charge; 2].map(BigUint::from), "{listing}");
+                assert_names_gas(book, expected);
             }
-        }
-
-        /// The books one poll of an Ethereum node of `listings` publishes, its maps from
-        /// `maps`, serving the credit listings `credit` at [`credit_gas`].
-        /// The books one poll publishes with `credit` named at [`credit_gas`] and every listing
-        /// in no credit mode at [`named_gas`]: the fake listings trade test tokens, which no
-        /// figure was measured for.
-        async fn credit_books(
-            listings: Vec<FakeListing>,
-            maps: Vec<serde_json::Value>,
-            credit: &[u32],
-        ) -> HashMap<String, Book> {
-            let named: Vec<_> = credit
-                .iter()
-                .map(|&listing| (listing, credit_gas()))
-                .chain(
-                    listings
-                        .iter()
-                        .filter(|listing| listing.credit_mode == 0 && !credit.contains(&listing.id))
-                        .map(|listing| (listing.id, named_gas())),
-                )
-                .collect();
-            books_naming(listings, maps, &named).await
-        }
-
-        /// The books one poll publishes with each of `named` configured with its gas, every
-        /// listing sent direct.
-        async fn books_naming(
-            listings: Vec<FakeListing>,
-            maps: Vec<serde_json::Value>,
-            named: &[(u32, CreditGas)],
-        ) -> HashMap<String, Book> {
-            books_at_floor(0.0, listings, maps, named).await
-        }
-
-        /// As [`books_naming`], of the books worth `min_tvl_usd` and over.
-        async fn books_at_floor(
-            min_tvl_usd: f64,
-            listings: Vec<FakeListing>,
-            maps: Vec<serde_json::Value>,
-            named: &[(u32, CreditGas)],
-        ) -> HashMap<String, Book> {
-            let config = BookFeedConfig { min_tvl_usd, ..ethereum_config() };
-            let node = FakeNode::ethereum(listings)
-                .spawn()
-                .await;
-            let mut servers = Vec::new();
-            for map in maps {
-                servers.push(spawn_state_server(map).await);
-            }
-            let builder = named.iter().fold(
-                EfficientPropFeedBuilder::new(config, node.url(), ethereum_deployment())
-                    .without_fallback_router(),
-                |builder, &(listing, gas)| builder.credit_listing(listing, gas),
-            );
-            let mut source = builder
-                .with_approved_desks(approved_desks())
-                .usd_quote_tokens(HashSet::from([bytes(usdc_address())]))
-                .state_urls(
-                    servers
-                        .iter()
-                        .map(|server| server.url()),
-                )
-                .build()
-                .unwrap()
-                .source;
-            source.clock = Arc::new(|| NOW_MS);
-            known(&source);
-            let snapshot = source.fetch().await.unwrap();
-            Arc::try_unwrap(snapshot.books).unwrap()
         }
 
         /// The least bid the credit listing's route fills: 0.1 WETH and over.
@@ -7438,40 +5661,19 @@ mod tests {
             U256::from(100_000_000_000_000_000u64)
         }
 
-        /// The gas a state charges a swap of `amount` in `direction`, or its refusal.
-        fn charged(
-            state: &EfficientPropState,
-            direction: SwapDirection,
-            amount: U256,
-        ) -> Result<BigUint, SimulationError> {
-            let (token_in, token_out) = match direction {
-                SwapDirection::BaseToQuote => (weth(), usdc()),
-                SwapDirection::QuoteToBase => (usdc(), weth()),
-            };
-            state
-                .get_amount_out(
-                    BigUint::from_bytes_be(&amount.to_be_bytes::<32>()),
-                    &token_in,
-                    &token_out,
-                )
-                .map(|result| result.gas)
-        }
-
-        /// A credit listing named with its gas is served on Ethereum: its bid quotes the door's
-        /// own answers in the next block, the sizes inside custody and those its credit route
-        /// fills alike, each charged its path's configured gas, and nothing between the largest
-        /// custody size and the smallest routed one; its ask, all inside custody, the custody
-        /// figure buying base. The front's plan is asked beside each quote (the fake front
-        /// asserts it is asked at no tip, with the door as the taker).
+        /// A credit listing is served on Ethereum: its bid quotes the door's own answers in the
+        /// next block, the sizes inside custody and those its credit route fills alike, each
+        /// charged its path's gas, and nothing between the largest custody size and the smallest
+        /// routed one; its ask, all inside custody, is charged the custody's. The front's plan is
+        /// asked beside each quote (the fake front asserts it is asked at no tip, with the door as
+        /// the taker).
         #[tokio::test]
-        async fn a_named_credit_listing_is_served_with_its_route_and_its_gas() {
+        async fn a_credit_listing_is_served_with_its_route_and_each_paths_gas() {
             let listing = FakeListing::ethereum_credit(1);
 
-            let books =
-                credit_books(vec![listing.clone()], vec![next_map(&[(1, false)])], &[1]).await;
+            let books = ethereum_books(vec![listing.clone()], vec![next_map(&[(1, false)])]).await;
 
             let state = state_for(&books, &listing);
-            assert_eq!(state.credit, Some(credit_gas()));
             let bid = samples(state, SwapDirection::BaseToQuote);
             assert_eq!(bid, door_quotes(&listing, &bid, true, ETHEREUM_NEXT_TIME));
             let (custody, routed): (Vec<_>, Vec<_>) = bid
@@ -7483,30 +5685,26 @@ mod tests {
                 panic!("expected both paths in {bid:?}");
             };
             let bid_gas = |amount| charged(state, SwapDirection::BaseToQuote, amount);
-            if custody.len() > 1 {
-                assert_eq!(bid_gas(custody[0].0).unwrap(), BigUint::from(160_877u64));
-            }
-            // The largest custody size may empty the pool: charged less what that earns back.
-            assert_eq!(bid_gas(custody_most).unwrap(), BigUint::from(151_277u64));
-            assert_eq!(bid_gas(route_least).unwrap(), BigUint::from(610_501u64));
-            assert_eq!(bid_gas(bid.last().unwrap().0).unwrap(), BigUint::from(610_501u64));
+            assert_eq!(bid_gas(custody_most).unwrap(), BigUint::from(96_744u64));
+            assert_eq!(bid_gas(route_least).unwrap(), BigUint::from(477_872u64));
+            assert_eq!(bid_gas(bid.last().unwrap().0).unwrap(), BigUint::from(477_872u64));
             let across = bid_gas(custody_most + U256::from(1u8)).unwrap_err();
             let SimulationError::InvalidInput(_, Some(partial)) = across else {
                 panic!("expected the custody's fill handed back, got {across}");
             };
-            // 100 parts per million under the custody's most, so none of the refund it may earn.
+            // 100 parts per million under the custody's most.
             let (handed_back, _) = state
                 .side(SwapDirection::BaseToQuote)
                 .quote(custody_most - custody_most.div_ceil(U256::from(10_000u64)))
                 .unwrap();
             assert!(handed_back < custody.last().unwrap().1);
             assert_eq!(partial.amount, BigUint::from_bytes_be(&handed_back.to_be_bytes::<32>()));
-            assert_eq!(partial.gas, BigUint::from(160_877u64), "a custody fill's gas");
+            assert_eq!(partial.gas, BigUint::from(96_744u64), "a custody fill's gas");
             let ask = samples(state, SwapDirection::QuoteToBase);
             assert_eq!(ask, door_quotes(&listing, &ask, false, ETHEREUM_NEXT_TIME));
             assert_eq!(
                 charged(state, SwapDirection::QuoteToBase, ask[0].0).unwrap(),
-                BigUint::from(158_340u64)
+                BigUint::from(96_744u64)
             );
         }
 
@@ -7527,8 +5725,7 @@ mod tests {
             };
             let listing = FakeListing { bid, ..FakeListing::ethereum_credit(1) };
 
-            let books =
-                credit_books(vec![listing.clone()], vec![next_map(&[(1, false)])], &[1]).await;
+            let books = ethereum_books(vec![listing.clone()], vec![next_map(&[(1, false)])]).await;
 
             let state = state_for(&books, &listing);
             let bid = samples(state, SwapDirection::BaseToQuote);
@@ -7547,7 +5744,7 @@ mod tests {
             for &(amount, _) in &bid {
                 assert_eq!(
                     charged(state, SwapDirection::BaseToQuote, amount).unwrap(),
-                    BigUint::from(610_501u64)
+                    BigUint::from(477_872u64)
                 );
             }
         }
@@ -7571,8 +5768,7 @@ mod tests {
             };
             let listing = FakeListing { ask, ..FakeListing::ethereum_credit(1) };
 
-            let books =
-                credit_books(vec![listing.clone()], vec![next_map(&[(1, false)])], &[1]).await;
+            let books = ethereum_books(vec![listing.clone()], vec![next_map(&[(1, false)])]).await;
 
             let state = state_for(&books, &listing);
             let ask = samples(state, SwapDirection::QuoteToBase);
@@ -7588,17 +5784,15 @@ mod tests {
             assert!(sampled.contains(&(custody + step)), "{sampled:?}");
             assert_eq!(sampled.last(), Some(&most));
             let ask_gas = |amount| charged(state, SwapDirection::QuoteToBase, amount).unwrap();
-            // The largest custody size, charged less what emptying the pool earns back.
-            assert_eq!(ask_gas(custody), BigUint::from(148_740u64));
-            assert_eq!(ask_gas(custody + step), BigUint::from(187_000u64));
-            assert_eq!(ask_gas(most), BigUint::from(187_000u64));
+            assert_eq!(ask_gas(custody), BigUint::from(96_744u64));
+            assert_eq!(ask_gas(custody + step), BigUint::from(477_872u64));
+            assert_eq!(ask_gas(most), BigUint::from(477_872u64));
         }
 
         /// A credit listing's ask is served past its custody only in a state where its route
-        /// fills there. The first pool's route on this side repays what the pool owes: while it
-        /// owes nothing the door refuses every size above the custody's most (`NotEnoughDepth`
-        /// in the fill, as measured on a fork of the deployed build), so the side is its custody
-        /// sizes alone, each charged the custody's gas, and nothing is quoted above them.
+        /// fills there. A route on this side repays what the pool owes: while it owes nothing the
+        /// door refuses every size above the custody's most, so the side is its custody sizes
+        /// alone, each charged the custody's gas, and nothing is quoted above them.
         #[tokio::test]
         async fn a_credit_ask_refused_past_its_custody_is_served_its_custody_alone() {
             let custody = U256::from(2_048_000_000u64);
@@ -7610,88 +5804,30 @@ mod tests {
             };
             let listing = FakeListing { ask, ..FakeListing::ethereum_credit(1) };
 
-            let books =
-                credit_books(vec![listing.clone()], vec![next_map(&[(1, false)])], &[1]).await;
+            let books = ethereum_books(vec![listing.clone()], vec![next_map(&[(1, false)])]).await;
 
             let state = state_for(&books, &listing);
             let ask = samples(state, SwapDirection::QuoteToBase);
             assert_eq!(ask, door_quotes(&listing, &ask, false, ETHEREUM_NEXT_TIME));
             assert_eq!(ask.last().map(|&(amount, _)| amount), Some(custody));
-            for &(amount, _) in &ask[..ask.len() - 1] {
+            for &(amount, _) in &ask {
                 assert_eq!(
                     charged(state, SwapDirection::QuoteToBase, amount).unwrap(),
-                    BigUint::from(158_340u64)
+                    BigUint::from(96_744u64)
                 );
             }
             assert!(charged(state, SwapDirection::QuoteToBase, custody + U256::from(1u8)).is_err());
         }
 
-        /// A credit listing named with no route figures, on a pool of its own, is served the sizes
-        /// the front's plan pays from its pool's balance, each the door's own answer at the
-        /// custody's gas, and nothing above them. Its book names the gas limit of the dearest fill
-        /// measured on it, and none where none is named.
-        #[rstest]
-        #[case::no_dearest_fill(None, None)]
-        #[case::its_dearest_fill_named(Some(180_777), Some(249_972))]
-        #[tokio::test]
-        async fn a_credit_listing_with_no_route_figures_is_served_its_custody_alone(
-            #[case] most_before_refunds: Option<u64>,
-            #[case] gas_limit_addition: Option<u64>,
-        ) {
-            let listing = FakeListing::ethereum_credit(1);
-            let gas = CreditGas {
-                route: None,
-                most_before_refunds: most_before_refunds.and_then(std::num::NonZeroU64::new),
-                ..credit_gas()
-            };
-
-            let books =
-                books_naming(vec![listing.clone()], vec![next_map(&[(1, false)])], &[(1, gas)])
-                    .await;
-
-            let state = state_for(&books, &listing);
-            assert_eq!(state.credit, Some(gas));
-            let bid = samples(state, SwapDirection::BaseToQuote);
-            assert!(!bid.is_empty());
-            assert!(
-                bid.iter()
-                    .all(|&(amount, _)| amount <= credit_prefix()),
-                "{bid:?}"
-            );
-            assert_eq!(bid, door_quotes(&listing, &bid, true, ETHEREUM_NEXT_TIME));
-            for &(amount, _) in &bid[..bid.len() - 1] {
-                assert_eq!(
-                    charged(state, SwapDirection::BaseToQuote, amount).unwrap(),
-                    BigUint::from(160_877u64)
-                );
-            }
-            let above = credit_prefix() + U256::from(1u8);
-            assert!(charged(state, SwapDirection::BaseToQuote, above).is_err());
-            let ask = samples(state, SwapDirection::QuoteToBase);
-            assert!(!ask.is_empty());
-            assert_eq!(ask, door_quotes(&listing, &ask, false, ETHEREUM_NEXT_TIME));
-            let attributes = &books
-                .values()
-                .next()
-                .unwrap()
-                .component
-                .static_attributes;
-            assert_eq!(
-                attributes.get("gas_limit_addition"),
-                gas_limit_addition
-                    .map(|gas| Bytes::from(U256::from(gas).to_be_bytes_trimmed_vec()))
-                    .as_ref()
-            );
-        }
-
         /// A side whose pool holds none of what it pays routes at every size, whether its door
-        /// reports nothing fillable or the whole of what its route reaches. With no route figures
-        /// it quotes nothing, and the listing is served its other side alone.
+        /// reports nothing fillable or the whole of what its route reaches. Where its route is not
+        /// quoted, here for its pool's Moolah lender, it quotes nothing, and the listing is served
+        /// its other side alone.
         #[rstest]
         #[case::its_door_reports_nothing_fillable(Some(U256::ZERO))]
         #[case::its_door_reports_what_its_route_reaches(None)]
         #[tokio::test]
-        async fn a_side_its_pool_cannot_pay_quotes_nothing_with_no_route_figures(
+        async fn a_side_its_pool_cannot_pay_quotes_nothing_where_its_route_is_not_quoted(
             #[case] custody_most: Option<U256>,
         ) {
             let bid = FakeSide {
@@ -7699,90 +5835,18 @@ mod tests {
                 custody_most,
                 ..FakeSide::weth_bid()
             };
-            let listing = FakeListing { bid, ..FakeListing::ethereum_credit(1) };
-            let gas = CreditGas { route: None, ..credit_gas() };
+            let listing = FakeListing {
+                bid,
+                lenders: vec![FakeLender::of(3)],
+                ..FakeListing::ethereum_credit(1)
+            };
 
-            let books =
-                books_naming(vec![listing.clone()], vec![next_map(&[(1, false)])], &[(1, gas)])
-                    .await;
+            let books = ethereum_books(vec![listing.clone()], vec![next_map(&[(1, false)])]).await;
 
             let state = state_for(&books, &listing);
             let bid = samples(state, SwapDirection::BaseToQuote);
             assert!(bid.is_empty(), "{bid:?}");
             assert!(!samples(state, SwapDirection::QuoteToBase).is_empty());
-        }
-
-        /// A custody fill that pays into its pool a token the pool holds none of is charged the
-        /// first write of the pool's balance on top of its figure. A routed fill is charged
-        /// nothing more: its tokens pass through the pool and the write is mostly refunded.
-        #[rstest]
-        #[case::holding_both((false, false), 0, 0, 0)]
-        #[case::no_base((true, false), 16_964, 0, 0)]
-        #[case::no_quote((false, true), 0, 16_964, 0)]
-        #[case::neither((true, true), 16_964, 16_964, 0)]
-        #[tokio::test]
-        async fn a_fill_into_a_pool_holding_none_of_its_token_is_charged_the_first_write(
-            #[case] pool_lacks: (bool, bool),
-            #[case] custody_sell: u64,
-            #[case] custody_buy: u64,
-            #[case] routed: u64,
-        ) {
-            let listing = FakeListing { pool_lacks, ..FakeListing::ethereum_credit(1) };
-
-            let books =
-                credit_books(vec![listing.clone()], vec![next_map(&[(1, false)])], &[1]).await;
-
-            let state = state_for(&books, &listing);
-            let bid = samples(state, SwapDirection::BaseToQuote);
-            let ask = samples(state, SwapDirection::QuoteToBase);
-            assert_eq!(
-                charged(state, SwapDirection::BaseToQuote, bid[0].0).unwrap(),
-                BigUint::from(160_877 + custody_sell)
-            );
-            assert_eq!(
-                charged(state, SwapDirection::BaseToQuote, bid.last().unwrap().0).unwrap(),
-                BigUint::from(610_501 + routed)
-            );
-            assert_eq!(
-                charged(state, SwapDirection::QuoteToBase, ask[0].0).unwrap(),
-                BigUint::from(158_340 + custody_buy)
-            );
-        }
-
-        /// A listing of an asset-module pair with no credit mode is served only where it is named
-        /// with its gas, and its fills are then charged that figure's custody pair: its module's
-        /// reads are its token's own, so its pair's class figure would charge less than it spends.
-        #[rstest]
-        #[case::named(&[1], true)]
-        #[case::not_named(&[], false)]
-        #[tokio::test]
-        async fn a_listing_of_an_asset_module_pair_is_charged_its_configured_gas(
-            #[case] named: &[u32],
-            #[case] served: bool,
-        ) {
-            let listing = FakeListing { asset_module: true, ..FakeListing::ethereum(1) };
-            let named: Vec<_> = named
-                .iter()
-                .map(|&listing| (listing, credit_gas()))
-                .collect();
-
-            let books =
-                books_naming(vec![listing.clone()], vec![next_map(&[(1, false)])], &named).await;
-
-            assert_eq!(books.len(), usize::from(served));
-            if served {
-                let state = state_for(&books, &listing);
-                let bid = samples(state, SwapDirection::BaseToQuote);
-                let ask = samples(state, SwapDirection::QuoteToBase);
-                assert_eq!(
-                    charged(state, SwapDirection::BaseToQuote, bid[0].0).unwrap(),
-                    BigUint::from(160_877u64)
-                );
-                assert_eq!(
-                    charged(state, SwapDirection::QuoteToBase, ask[0].0).unwrap(),
-                    BigUint::from(158_340u64)
-                );
-            }
         }
 
         /// A listing quoted in a token no listing sells for a USD quote token is priced through
@@ -7825,100 +5889,20 @@ mod tests {
                 desks.push((2, false));
             }
 
-            let books = books_at_floor(
-                min_tvl_usd,
-                listings,
-                vec![next_map(&desks)],
-                &[(1, named_gas()), (2, named_gas())],
-            )
-            .await;
+            let node = FakeNode::ethereum(listings)
+                .spawn()
+                .await;
+            let state = spawn_state_server(next_map(&desks)).await;
+            let mut source = ethereum_source(&node.url(), vec![state.url()], NOW_MS);
+            source.assembler.book_config.min_tvl_usd = min_tvl_usd;
+
+            let books = source.fetch().await.unwrap().books;
 
             assert_eq!(books.len(), served);
             if beside {
                 let bid = samples(state_for(&books, &unpriced), SwapDirection::BaseToQuote);
                 assert_eq!(bid, door_quotes(&unpriced, &bid, true, ETHEREUM_NEXT_TIME));
             }
-        }
-
-        /// A credit listing of mode 3 is left out where it is not named, and so is one whose
-        /// credit mode the front does not know; a listing without a credit mode beside it is
-        /// served at the gas named for it. One of mode 1 or 2 not named is served, charged by its
-        /// pool's lenders ([`an_unnamed_credit_listing_is_charged_its_lenders_measured_gas`]).
-        #[rstest]
-        #[case::not_named(3, &[])]
-        #[case::another_named(3, &[3])]
-        #[case::a_mode_the_front_does_not_know(4, &[1])]
-        #[tokio::test]
-        async fn a_credit_listing_not_named_is_not_served(
-            #[case] credit_mode: u8,
-            #[case] named: &[u32],
-        ) {
-            let credit = FakeListing { credit_mode, ..FakeListing::ethereum_credit(1) };
-            let plain = FakeListing::ethereum(2);
-
-            let books = credit_books(
-                vec![credit, plain.clone()],
-                vec![next_map(&[(1, false), (2, false)])],
-                named,
-            )
-            .await;
-
-            assert_eq!(books.len(), 1);
-            assert_eq!(state_for(&books, &plain).credit, Some(named_gas()));
-        }
-
-        /// A builder of the fake front on `config`'s chain approving its desks and naming no gas.
-        fn builder_naming_no_gas(
-            config: BookFeedConfig,
-            node_url: String,
-            state_url: String,
-        ) -> EfficientPropFeedBuilder {
-            EfficientPropFeedBuilder::new(config, node_url, ethereum_deployment())
-                .with_approved_desks(approved_desks())
-                .usd_quote_tokens(HashSet::from([bytes(usdc_address())]))
-                .state_urls([state_url])
-        }
-
-        /// What this crate's table charges a credit listing on a pool of version 5 whose one lender
-        /// is of `kind` on `chain`, and what its book adds to a gas limit.
-        fn measured_gas(chain: GasChain, kind: u8) -> (CreditGas, Option<u64>) {
-            let (.., gas) = *CREDIT_GAS_TABLE
-                .iter()
-                .find(|&&(version, on, lender, _)| (version, on, lender) == (5, chain, kind))
-                .unwrap();
-            let most = gas.most_before_refunds.unwrap().get() + 19_200;
-            (gas, Some(most + most.div_ceil(4)))
-        }
-
-        /// A credit listing on Ethereum named no gas is charged what its pool's lender, Morpho
-        /// Blue, was measured to cost, read with its door's quotes in the next block, whatever the
-        /// caller names for that lender and whichever path the listings with no credit mode take.
-        #[rstest]
-        #[case::naming_no_lenders_gas(Vec::new())]
-        #[case::naming_less_for_its_lender(vec![(5, 0, lender_gas((1, 1), (1, 1), 19_901))])]
-        #[tokio::test]
-        async fn an_unnamed_credit_listing_is_charged_its_lenders_measured_gas(
-            #[case] named: Vec<(u32, u8, CreditGas)>,
-            #[values(
-                EfficientPropFeedBuilder::with_fallback_router,
-                EfficientPropFeedBuilder::without_fallback_router
-            )]
-            path: fn(EfficientPropFeedBuilder) -> EfficientPropFeedBuilder,
-        ) {
-            let listing = FakeListing::ethereum_credit(1);
-            let node = FakeNode::ethereum(vec![listing.clone()])
-                .spawn()
-                .await;
-            let state = spawn_state_server(next_map(&[(1, false)])).await;
-            let builder = builder_naming_no_gas(ethereum_config(), node.url(), state.url())
-                .class_credit_gas(named);
-            let mut source = path(builder).build().unwrap().source;
-            source.clock = Arc::new(|| NOW_MS);
-            known(&source);
-
-            let books = source.fetch().await.unwrap().books;
-
-            assert_eq!(credit_charged(&books, &listing), measured_gas(GasChain::Ethereum, 0));
         }
 
         /// A credit listing sharing its pool keeps its route beside listings its route cannot
@@ -7958,12 +5942,10 @@ mod tests {
                 quote_index,
                 ..template
             };
-            let named: &[u32] = if credit_mode == 0 { &[1] } else { &[1, 2] };
 
-            let books = credit_books(
+            let books = ethereum_books(
                 vec![credit.clone(), sibling],
                 vec![next_map(&[(1, false), (2, false)])],
-                named,
             )
             .await;
 
@@ -7982,54 +5964,28 @@ mod tests {
         /// A credit listing sharing its pool with another listing of the same pair is served only
         /// the sizes its pool's custody fills, at the custody's gas: its route borrows the pair's
         /// quote, which the other listing pays out, so that listing's fill reverts behind it in
-        /// the same transaction. On a pool of its own it is served its route too.
+        /// the same transaction. Its book still names no gas figure: where custody falls short at
+        /// the fill, the front sends it through the route all the same.
         #[tokio::test]
         async fn a_credit_listing_sharing_its_pool_is_served_its_custody_alone() {
             let credit = FakeListing::ethereum_credit(1);
             let sibling = FakeListing { pool: credit.pool, ..FakeListing::ethereum(2) };
 
-            let books = credit_books(
-                vec![credit.clone(), sibling.clone()],
+            let books = ethereum_books(
+                vec![credit.clone(), sibling],
                 vec![next_map(&[(1, false), (2, false)])],
-                &[1],
             )
             .await;
 
             assert_eq!(books.len(), 2);
+            assert!(!routes(&books, &credit));
+            assert_names_gas(&books[&id(1).to_string()], None);
             let state = state_for(&books, &credit);
-            assert_eq!(state.credit, Some(credit_gas()));
             let bid = samples(state, SwapDirection::BaseToQuote);
-            assert!(!bid.is_empty());
-            assert!(
-                bid.iter()
-                    .all(|&(amount, _)| amount <= credit_prefix()),
-                "{bid:?}"
-            );
             assert_eq!(bid, door_quotes(&credit, &bid, true, ETHEREUM_NEXT_TIME));
-            let most = bid.last().unwrap().0;
-            assert_eq!(
-                charged(state, SwapDirection::BaseToQuote, most).unwrap(),
-                BigUint::from(151_277u64)
-            );
-            let past =
-                charged(state, SwapDirection::BaseToQuote, most + U256::from(1u8)).unwrap_err();
-            assert!(matches!(past, SimulationError::InvalidInput(_, Some(_))), "{past}");
-            assert_eq!(state_for(&books, &sibling).credit, Some(named_gas()));
-
-            let apart = FakeListing::ethereum(2);
-            let books = credit_books(
-                vec![credit.clone(), apart],
-                vec![next_map(&[(1, false), (2, false)])],
-                &[1],
-            )
-            .await;
-
-            let bid = samples(state_for(&books, &credit), SwapDirection::BaseToQuote);
-            assert!(
-                bid.iter()
-                    .any(|&(amount, _)| amount > credit_prefix()),
-                "{bid:?}"
-            );
+            let past = bid.last().unwrap().0 + U256::from(1u8);
+            let refused = charged(state, SwapDirection::BaseToQuote, past).unwrap_err();
+            assert!(matches!(refused, SimulationError::InvalidInput(_, Some(_))), "{refused}");
         }
 
         /// A size the front's plan answers otherwise than the door (untagged and another output)
@@ -8049,8 +6005,7 @@ mod tests {
                 ..FakeListing::ethereum_credit(1)
             };
 
-            let books =
-                credit_books(vec![listing.clone()], vec![next_map(&[(1, false)])], &[1]).await;
+            let books = ethereum_books(vec![listing.clone()], vec![next_map(&[(1, false)])]).await;
 
             let state = state_for(&books, &listing);
             let bid = samples(state, SwapDirection::BaseToQuote);
@@ -8063,7 +6018,7 @@ mod tests {
                 );
                 assert_eq!(
                     charged(state, SwapDirection::BaseToQuote, bid[0].0).unwrap(),
-                    BigUint::from(610_501u64)
+                    BigUint::from(477_872u64)
                 );
             } else {
                 assert!(
@@ -8073,7 +6028,7 @@ mod tests {
                 );
                 assert_eq!(
                     charged(state, SwapDirection::BaseToQuote, bid.last().unwrap().0).unwrap(),
-                    BigUint::from(151_277u64)
+                    BigUint::from(96_744u64)
                 );
             }
         }
@@ -8092,8 +6047,7 @@ mod tests {
                 ..FakeListing::ethereum_credit(1)
             };
 
-            let books =
-                credit_books(vec![listing.clone()], vec![next_map(&[(1, true)])], &[1]).await;
+            let books = ethereum_books(vec![listing.clone()], vec![next_map(&[(1, true)])]).await;
 
             let state = state_for(&books, &listing);
             let bid = samples(state, SwapDirection::BaseToQuote);
@@ -8105,7 +6059,7 @@ mod tests {
             );
             assert_eq!(
                 charged(state, SwapDirection::BaseToQuote, bid.last().unwrap().0).unwrap(),
-                BigUint::from(151_277u64)
+                BigUint::from(96_744u64)
             );
             assert_eq!(
                 state
@@ -8118,76 +6072,42 @@ mod tests {
 
         /// The fallback router's gas figures were measured on an earlier build of the front,
         /// through an executor and a router config has since replaced. A feed through the router
-        /// builds only for a front whose implementations the figures were measured on, so one
-        /// the caller names itself is refused too, and sending every listing direct still builds.
+        /// builds only where its deployment names its front's implementations and the figures were
+        /// measured on each: one the proxy may be upgraded to is as much a build as the one it
+        /// runs.
         #[rstest]
-        #[case::by_default(|builder| builder, false)]
-        #[case::with_the_router(EfficientPropFeedBuilder::with_fallback_router, false)]
-        #[case::without_it(EfficientPropFeedBuilder::without_fallback_router, true)]
+        #[case::one_measured(vec![IMPLEMENTATION], true)]
+        #[case::none_named(Vec::new(), false)]
+        #[case::one_not_measured(vec![Address::repeat_byte(0x77)], false)]
+        #[case::one_of_two_not_measured(vec![IMPLEMENTATION, Address::repeat_byte(0x77)], false)]
         fn an_ethereum_feed_through_the_router_needs_its_fronts_build_measured(
-            #[case] path: fn(EfficientPropFeedBuilder) -> EfficientPropFeedBuilder,
+            #[case] implementations: Vec<Address>,
             #[case] builds: bool,
         ) {
-            let deployment = EfficientPropDeployment {
-                implementations: vec![bytes(Address::repeat_byte(0x77))],
-                ..ethereum_deployment()
-            };
-            let builder = EfficientPropFeedBuilder::new(
-                ethereum_config(),
-                "http://node".to_string(),
-                deployment,
-            )
-            .state_urls(["https://state".to_string()]);
+            let state_url = "https://state".to_string();
+            let builder = next_block_builder(ethereum_config(), "http://node", [state_url])
+                .with_deployment(EfficientPropDeployment {
+                    implementations: implementations
+                        .into_iter()
+                        .map(bytes)
+                        .collect(),
+                    ..deployment()
+                })
+                .with_fallback_router();
 
-            let built = path(builder).build();
-
-            match (builds, built) {
-                (true, Ok(_)) => {}
-                (false, Err(FeedError::InvalidInput(message))) => {
-                    assert!(
-                        message.contains("fallback charge is unmeasured for this build"),
-                        "{message}"
-                    );
-                }
-                (_, other) => panic!("builds is {builds}, the builder gave {:?}", other.err()),
+            if builds {
+                assert!(builder.build().is_ok());
+            } else {
+                assert_refused(builder, "fallback charge is unmeasured for this build");
             }
-        }
-
-        /// One implementation the figures were not measured on is enough: a front the proxy may
-        /// be upgraded to is as much a build as the one it runs.
-        #[test]
-        fn an_ethereum_feed_through_the_router_needs_every_implementation_measured() {
-            let deployment = EfficientPropDeployment {
-                implementations: vec![bytes(IMPLEMENTATION), bytes(Address::repeat_byte(0x77))],
-                ..ethereum_deployment()
-            };
-
-            let error = EfficientPropFeedBuilder::new(
-                ethereum_config(),
-                "http://node".to_string(),
-                deployment,
-            )
-            .state_urls(["https://state".to_string()])
-            .build()
-            .err()
-            .unwrap();
-
-            assert!(
-                matches!(&error, FeedError::InvalidInput(m) if m.contains("is unmeasured")),
-                "{error}"
-            );
         }
 
         #[test]
         fn the_builder_takes_ethereum_with_a_state_url() {
-            let feed = EfficientPropFeedBuilder::new(
-                ethereum_config(),
-                "http://node".to_string(),
-                ethereum_deployment(),
-            )
-            .state_urls(["https://state/secret_key".to_string()])
-            .build()
-            .unwrap();
+            let state_url = "https://state/secret_key".to_string();
+            let feed = next_block_builder(ethereum_config(), "http://node", [state_url])
+                .build()
+                .unwrap();
 
             assert!(!format!("{feed:?}").contains("secret_key"));
             assert_eq!(feed.source.assembler.landing_ms, 1_000);
@@ -8209,11 +6129,8 @@ mod tests {
             #[case] taken: bool,
             #[values(false, true)] desk_list: bool,
         ) {
-            let builder = EfficientPropFeedBuilder::new(
-                ethereum_config(),
-                "http://node".to_string(),
-                ethereum_deployment(),
-            );
+            let builder =
+                EfficientPropFeedBuilder::new(ethereum_config(), "http://node".to_string());
             let (builder, named) = if desk_list {
                 let builder = builder
                     .state_urls(["https://state".to_string()])
@@ -8223,7 +6140,7 @@ mod tests {
                 (builder.state_urls([url.to_string()]), "state URL 1")
             };
 
-            let built = builder.build_path();
+            let built = builder.build();
 
             match built {
                 Ok(_) => assert!(taken, "{url} is taken"),
@@ -8427,7 +6344,7 @@ mod tests {
                 1
             );
             let mut replica = ethereum_source(&older.url(), vec![behind.url()], now);
-            replica.last_block = Arc::clone(&primary.last_block);
+            replica.read_guard = Arc::clone(&primary.read_guard);
 
             let error = replica.fetch().await.unwrap_err();
 
@@ -8727,9 +6644,9 @@ mod tests {
             }
         }
 
-        /// What a poll that names no credit listing leaves out whatever its maker's update writes:
-        /// the rule the fork poll holds its served listings to. A listing of credit mode 1 or 2 is
-        /// not left out: its pool's lenders charge it.
+        /// What a poll leaves out whatever a listing's maker's update writes: the rule the fork
+        /// poll holds its served listings to. A listing of credit mode 1 or 2 is not left out, nor,
+        /// where the caller names no price source, is one for the source it reads.
         #[rstest]
         #[case::a_word_listing(0, FENCE_WORD, 0, (0, 0), None)]
         #[case::no_fence(0, FENCE_NONE, 0, (0, 0), None)]
@@ -8750,7 +6667,7 @@ mod tests {
         #[case::a_session_on_another_source(0, FENCE_SESSION, 0, (9, 0), Some("not approved"))]
         #[case::a_word_listing_naming_another_source(0, FENCE_WORD, 0, (9, 0), None)]
         #[case::a_tied_print(0, FENCE_PRINT, 2, (APPROVED_SOURCE, 0), Some("tied"))]
-        fn a_poll_naming_no_credit_listing_leaves_out(
+        fn a_poll_leaves_out_a_listing_it_can_never_serve(
             #[case] credit_mode: u8,
             #[case] fence: u64,
             #[case] scopes_high: u64,
@@ -8762,15 +6679,17 @@ mod tests {
             let settings = (U256::from(fence) | (U256::from(scopes_high) << 2usize)) << 228usize;
             let sources = U256::from(sources.0) | (U256::from(sources.1) << 32usize);
 
-            let left_out =
-                left_out_of_a_poll(credit_mode, settings, sources, &[APPROVED_SOURCE, 2]);
+            let naming_none = why.filter(|why| *why != "not approved");
+            for (named, why) in [(&[APPROVED_SOURCE, 2][..], why), (&[], naming_none)] {
+                let left_out = left_out_of_a_poll(credit_mode, settings, sources, named);
 
-            match why {
-                Some(why) => assert!(
-                    left_out.is_some_and(|reason| reason.contains(why)),
-                    "left out for {left_out:?}, not for {why}"
-                ),
-                None => assert_eq!(left_out, None),
+                match why {
+                    Some(why) => assert!(
+                        left_out.is_some_and(|reason| reason.contains(why)),
+                        "naming {named:?}, left out for {left_out:?}, not for {why}"
+                    ),
+                    None => assert_eq!(left_out, None, "naming {named:?}"),
+                }
             }
         }
 
@@ -8812,12 +6731,16 @@ mod tests {
             /// A source that has sampled nothing yet, polling the same node and state URL on the
             /// same clock: its front may run either implementation.
             fn fresh(&self) -> EfficientPropBookSource {
-                let deployment = EfficientPropDeployment {
-                    implementations: vec![bytes(IMPLEMENTATION), bytes(OTHER_IMPLEMENTATION)],
-                    ..ethereum_deployment()
-                };
-                let mut source =
-                    ethereum_source_of(&self.urls.0, vec![self.urls.1.clone()], NOW_MS, deployment);
+                let builder =
+                    next_block_builder(ethereum_config(), &self.urls.0, [self.urls.1.clone()])
+                        .with_deployment(EfficientPropDeployment {
+                            implementations: vec![
+                                bytes(IMPLEMENTATION),
+                                bytes(OTHER_IMPLEMENTATION),
+                            ],
+                            ..deployment()
+                        });
+                let mut source = source_at(builder, NOW_MS);
                 let now_ms = Arc::clone(&self.now_ms);
                 source.clock = Arc::new(move || now_ms.load(Ordering::SeqCst));
                 source
@@ -9045,18 +6968,14 @@ mod tests {
         }
 
         /// On Ethereum too a listing is quoted only where its pool is of a known code version
-        /// and has no hook a fill asks, and another listing is quoted beside it. Each pool is
-        /// asked its three views in the next block, with its door's quotes.
+        /// and has no compliance hook a fill asks, and another listing is quoted beside it. Each
+        /// pool is asked its two views in the next block, with its door's quotes.
         #[rstest]
-        #[case::a_safety_hook(|listing: &mut FakeListing| listing.safety_hooks = vec![HOOK])]
         #[case::a_hook_screening_the_caller(|listing: &mut FakeListing| {
             listing.compliance = (HOOK, SWAP_CALLER, FULL);
         })]
         #[case::an_unknown_version(|listing: &mut FakeListing| {
             listing.pool_code_version = Some(6);
-        })]
-        #[case::hooks_that_do_not_answer(|listing: &mut FakeListing| {
-            listing.pool_answers = vec![(PoolView::SafetyHooks, None)];
         })]
         #[tokio::test]
         async fn an_ethereum_listing_whose_pool_has_a_hook_a_fill_asks_is_not_quoted(
@@ -9073,43 +6992,13 @@ mod tests {
                 .unwrap();
 
             assert_eq!(served(&books, &listings), [1]);
-            assert_eq!(views.load(Ordering::SeqCst), 6);
+            assert_eq!(views.load(Ordering::SeqCst), 4);
         }
 
-        /// A pool whose safety hooks are approved is quoted on Ethereum too, sent direct, and
-        /// charged its class's measured figure and its hooks' on top.
-        #[tokio::test]
-        async fn an_ethereum_listing_whose_pools_hooks_are_approved_is_charged_their_gas() {
-            let listing = FakeListing { safety_hooks: HOOKS.to_vec(), ..FakeListing::ethereum(1) };
-            let node = FakeNode::ethereum(vec![listing.clone()])
-                .spawn()
-                .await;
-            let state = spawn_state_server(next_map(&[(1, false)])).await;
-            let mut source =
-                EfficientPropFeedBuilder::new(ethereum_config(), node.url(), ethereum_deployment())
-                    .without_fallback_router()
-                    .with_approved_desks(approved_desks())
-                    .approved_safety_hooks(approved_hooks())
-                    .state_urls([state.url()])
-                    .build()
-                    .unwrap()
-                    .source;
-            source.clock = Arc::new(|| NOW_MS);
-            known(&source);
-
-            let books = source.fetch().await.unwrap().books;
-
-            assert_eq!(books.len(), 1);
-            assert_eq!(
-                least_charges(state_for(&books, &listing)),
-                [169_596u64, 167_457].map(BigUint::from)
-            );
-        }
-
-        /// A pool's hooks are read with its door's quotes at every head: a listing quoted at one
-        /// head is not at the next, where its pool's owner has set a hook, nor at the polls
-        /// after it at that head, which ask no door. It is quoted again at the head the hook is
-        /// gone at. The other listings are quoted at each.
+        /// A pool's compliance hook is read with its door's quotes at every head: a listing quoted
+        /// at one head is not at the next, where its pool has a hook that screens a swap, nor at
+        /// the polls after it at that head, which ask no door. It is quoted again at the head the
+        /// hook is gone at. The other listings are quoted at each.
         #[tokio::test]
         async fn a_hook_set_at_a_new_head_ends_the_listings_quote() {
             let (listings, map) = reuse_fixture();
@@ -9120,68 +7009,50 @@ mod tests {
             assert!(sampled.contains_key(&first));
 
             head_moves_on(&polled, 1);
-            polled.node.lock().unwrap().listings[0].safety_hooks = vec![HOOK];
+            polled.node.lock().unwrap().listings[0].compliance = (HOOK, SWAP_CALLER, FULL);
             let hooked = published(&polled.source).await;
-            assert!(!hooked.contains_key(&first), "quoted with a safety hook on its pool");
+            assert!(!hooked.contains_key(&first), "quoted with a hook screening its swaps");
             assert_eq!(hooked.len(), sampled.len() - 1);
             let reuses = polled.reuses();
             assert_eq!(published(&polled.source).await, hooked);
             assert_eq!(polled.reuses(), reuses + 1, "a poll at the head it read asked a door");
 
             head_moves_on(&polled, 1);
-            polled.node.lock().unwrap().listings[0].safety_hooks = Vec::new();
+            polled.node.lock().unwrap().listings[0].compliance = (Address::ZERO, 0, 0);
             let again = published(&polled.source).await;
             assert!(again.contains_key(&first));
             assert_eq!(again.len(), sampled.len());
         }
 
         /// A pool's lenders are read with its door's quotes at every head. Its credit listing's
-        /// routed sizes are quoted at one head and not at the next, where its pool has a lender of
-        /// a kind with no figure, nor at the poll after it at that head, which asks no door. They
-        /// are quoted again at the head that lender is gone at.
+        /// routed sizes are quoted at one head and not at the next, where its pool has a Moolah
+        /// lender, nor at the poll after it at that head, which asks no door. They are quoted
+        /// again at the head that lender is gone at.
         #[tokio::test]
         async fn a_lender_added_at_a_new_head_takes_its_listings_routed_sizes_off() {
             let (listings, map) = reuse_fixture();
             let listing = listings[3].clone();
-            let mut polled = Polled::new(FakeNode::ethereum(listings), map).await;
-            let (node_url, state_url) = polled.urls.clone();
-            let mut source = builder_naming_no_gas(ethereum_config(), node_url, state_url)
-                .without_fallback_router()
-                .build()
-                .unwrap()
-                .source;
-            source.clock = Arc::clone(&polled.source.clock);
-            known(&source);
-            polled.source = source;
-            let poll = || async {
-                credit_charged(
-                    &polled
-                        .source
-                        .fetch()
-                        .await
-                        .unwrap()
-                        .books,
-                    &listing,
-                )
+            let polled = Polled::new(FakeNode::ethereum(listings), map).await;
+            let routed = || async {
+                let snapshot = polled.source.fetch().await.unwrap();
+                routes(&snapshot.books, &listing)
             };
-            let routed = measured_gas(GasChain::Ethereum, 0);
-            let custody = (CreditGas { route: None, most_before_refunds: None, ..routed.0 }, None);
 
-            assert_eq!(poll().await, routed);
+            assert!(routed().await);
 
             head_moves_on(&polled, 1);
             polled.node.lock().unwrap().listings[3]
                 .lenders
                 .push(FakeLender::of(3));
-            assert_eq!(poll().await, custody);
-            assert_eq!(poll().await, custody);
+            assert!(!routed().await);
+            assert!(!routed().await);
             assert_eq!(polled.reuses(), 1, "a poll at the head it read asked a door");
 
             head_moves_on(&polled, 1);
             polled.node.lock().unwrap().listings[3]
                 .lenders
                 .pop();
-            assert_eq!(poll().await, routed);
+            assert!(routed().await);
         }
 
         /// The node's head `blocks` further on, with its makers' updates for the block after it
@@ -9250,10 +7121,10 @@ mod tests {
 
         /// A node that refuses a block named by its hash is asked every door on every poll, by
         /// number, as every poll was before any read was kept, and publishes what a node taking
-        /// the hash does. The reader asks by hash first on three polls, one request more each,
-        /// finds the form refused and the number form answered every time, and sets the hash
-        /// form aside for 32 heads. Then it tries once, is refused, and sets it aside as long
-        /// again.
+        /// the hash does. The reader asks by hash first on three polls, one request more each for
+        /// each of its three pools, finds the form refused and the number form answered every
+        /// time, and sets the hash form aside for 32 heads. Then it tries once, is refused, and
+        /// sets it aside as long again.
         #[tokio::test]
         async fn a_node_refusing_a_block_named_by_its_hash_is_asked_every_door_by_number() {
             let (listings, map) = reuse_fixture();
@@ -9278,7 +7149,7 @@ mod tests {
                 .windows(2)
                 .map(|pair| pair[1] - pair[0])
                 .collect();
-            assert_eq!(a_poll, [6, 6, 5, 5]);
+            assert_eq!(a_poll, [12, 12, 9, 9]);
 
             let mut a_poll = Vec::new();
             for blocks in [31, 1, 0, 32] {
@@ -9287,7 +7158,7 @@ mod tests {
                 published(&polled.source).await;
                 a_poll.push(polled._servers.0.request_count() - before);
             }
-            assert_eq!(a_poll, [5, 6, 5, 6]);
+            assert_eq!(a_poll, [9, 12, 9, 12]);
             assert_eq!(polled.door_quotes_by_number(), polled.door_quotes());
             assert_eq!(polled.reuses(), 0);
         }
@@ -9344,12 +7215,12 @@ mod tests {
 
         /// A backend that knows no block of the head's hash, one a block behind the backend that
         /// named the head, sets nothing aside, however many polls meet it: each is asked again
-        /// by number and tries the hash on the next. A poll so met sends eight requests: the
+        /// by number and tries the hash on the next. A poll so met sends fourteen requests: the
         /// latest header, the listings by its hash and again at the latest block, their words
-        /// by number with the header, the doors' first request by hash, and the doors' two by
-        /// number. Once a backend knows the hash, that read is
-        /// kept and the poll after it asks no door. Before, three such polls in a row switched
-        /// the hash form off for good.
+        /// by number with the header, and for each of three pools its doors' first request by
+        /// hash and its doors' two by number, the credit listing's three. Once a backend knows the
+        /// hash, that read is kept and the poll after it asks no door. Before, three such polls in
+        /// a row switched the hash form off for good.
         #[tokio::test]
         async fn a_backend_that_knows_no_block_of_the_heads_hash_sets_nothing_aside() {
             let (listings, map) = reuse_fixture();
@@ -9359,7 +7230,7 @@ mod tests {
             for poll in 1..=5 {
                 let before = polled._servers.0.request_count();
                 published(&polled.source).await;
-                assert_eq!(polled._servers.0.request_count() - before, 8, "poll {poll}");
+                assert_eq!(polled._servers.0.request_count() - before, 14, "poll {poll}");
             }
             assert_eq!(polled.door_quotes_by_number(), polled.door_quotes());
             assert_eq!(polled.reuses(), 0);
@@ -9402,9 +7273,9 @@ mod tests {
         }
 
         /// A failure of the read by hash that ends the feed is not asked again by number: a
-        /// front found on an implementation outside the allow-list at the block named by its
-        /// hash fails the poll at that request, its second, the listings' read after the latest
-        /// header.
+        /// front found on an implementation its deployment does not name at the block named by
+        /// its hash fails the poll at that request, its second, the listings' read after the
+        /// latest header.
         #[tokio::test]
         async fn a_fatal_failure_of_the_read_by_hash_is_not_asked_again_by_number() {
             let (listings, map) = reuse_fixture();
@@ -9466,52 +7337,29 @@ mod tests {
             assert_eq!(counter(HASH_FORM_SET_ASIDE, None), 0);
         }
 
-        /// The feed counts by its own reason a listing whose `doorView` names a credit mode above
-        /// the front's three. The deployed front keeps the mode in two bits, so the reason stays
-        /// at zero there; the view's field is a whole byte, and a listing left out by it is
-        /// counted, not dropped from both counts.
+        /// The feed counts by its own reason each listing no figure covers: one whose `doorView`
+        /// names a credit mode but 1 and 2, here one above the front's three, and one of an
+        /// asset-module pair. Neither is dropped from both counts.
         #[test]
-        fn the_feed_counts_a_listing_of_a_credit_mode_the_front_does_not_know() {
+        fn the_feed_counts_a_listing_no_figure_covers_by_its_reason() {
             use crate::pamm::protocols::efficient_prop::telemetry::{
                 LISTINGS_COVERED, LISTINGS_NOT_COVERED,
             };
 
             let counter = counted(async {
                 let unknown = FakeListing { credit_mode: 4, ..FakeListing::ethereum_credit(1) };
-                let books = credit_books(
-                    vec![unknown, FakeListing::ethereum(2)],
-                    vec![next_map(&[(1, false), (2, false)])],
-                    &[1],
+                let stock = FakeListing { asset_module: true, ..FakeListing::ethereum(3) };
+                let books = ethereum_books(
+                    vec![unknown, FakeListing::ethereum(2), stock],
+                    vec![next_map(&[(1, false), (2, false), (3, false)])],
                 )
                 .await;
                 assert_eq!(books.len(), 1);
             });
 
-            assert_eq!(counter(LISTINGS_NOT_COVERED, Some(("reason", "credit_mode"))), 1);
-            assert_eq!(counter(LISTINGS_NOT_COVERED, Some(("reason", "no_gas"))), 0);
-            assert_eq!(counter(LISTINGS_COVERED, None), 1);
-        }
-
-        /// The feed counts a listing in no credit mode, sent direct with no gas named and none
-        /// measured for its class, as left out for its gas, and not among those it covers.
-        #[test]
-        fn the_feed_counts_a_listing_with_no_gas_named() {
-            use crate::pamm::protocols::efficient_prop::telemetry::{
-                LISTINGS_COVERED, LISTINGS_NOT_COVERED,
-            };
-
-            let counter = counted(async {
-                let past = FakeListing { quote_index: Some(2), ..FakeListing::ethereum(1) };
-                let books = books_naming(
-                    vec![past, FakeListing::ethereum(2)],
-                    vec![next_map(&[(1, false), (2, false)])],
-                    &[(2, named_gas())],
-                )
-                .await;
-                assert_eq!(books.len(), 1);
-            });
-
-            assert_eq!(counter(LISTINGS_NOT_COVERED, Some(("reason", "no_gas"))), 1);
+            for reason in ["credit_mode", "asset_module"] {
+                assert_eq!(counter(LISTINGS_NOT_COVERED, Some(("reason", reason))), 1, "{reason}");
+            }
             assert_eq!(counter(LISTINGS_COVERED, None), 1);
         }
 
@@ -9861,22 +7709,6 @@ mod tests {
                 BookFeedConfig { chain: Chain::Bsc, ..book_config() }
             }
 
-            /// A builder of the fake front on BNB Chain reading its maps from `state_urls`, with
-            /// every desk of the first 64 approved and the first 64 listings named the tests' gas.
-            fn bnb_builder(node_url: &str, state_urls: Vec<String>) -> EfficientPropFeedBuilder {
-                let builder = EfficientPropFeedBuilder::new(
-                    bnb_config(),
-                    node_url.to_string(),
-                    ethereum_deployment(),
-                )
-                .approved_price_sources([APPROVED_SOURCE])
-                .with_approved_desks(approved_desks())
-                .usd_quote_tokens(HashSet::from([bytes(usdc_address())]))
-                .state_urls(state_urls);
-                (1..=64)
-                    .fold(builder, |builder, listing| builder.credit_listing(listing, named_gas()))
-            }
-
             /// The books one poll of `node` publishes on BNB Chain, its maps from servers
             /// answering `maps`, the wall clock at `now_ms`.
             async fn bnb_fetch(
@@ -9891,15 +7723,11 @@ mod tests {
                 }
                 let urls = servers
                     .iter()
-                    .map(|server| server.url())
-                    .collect();
-                let mut source = bnb_builder(&node.url(), urls)
-                    .build()
-                    .unwrap()
-                    .source;
-                source.clock = Arc::new(move || now_ms);
-                known(&source);
-                let snapshot = source.fetch().await?;
+                    .map(|server| server.url());
+                let builder = next_block_builder(bnb_config(), &node.url(), urls);
+                let snapshot = source_at(builder, now_ms)
+                    .fetch()
+                    .await?;
                 Ok(Arc::try_unwrap(snapshot.books).unwrap())
             }
 
@@ -9916,9 +7744,8 @@ mod tests {
             /// after the latest, in its second or the one after: each side is sampled at both
             /// and quotes the least, valid for the next block, until that block's 450 ms less
             /// the 100 ms landing allowance, or where the listing and the word carry, the block
-            /// after's too. Sent direct, BNB Chain's default: the fallback router's figures are
-            /// Ethereum's. Its pool is asked its code version, its compliance hook and its
-            /// safety hooks with the quotes at each of the next block's two seconds: six calls.
+            /// after's too. It is sent direct. Its pool is asked its code version and its
+            /// compliance hook with the quotes at each of the next block's two seconds: four calls.
             #[rstest]
             #[case::the_next_block(false, HEAD_MS + 450 + 1 - 100)]
             #[case::through_the_block_after(true, HEAD_MS + 900 + 1 - 100)]
@@ -9951,8 +7778,7 @@ mod tests {
                         .unix_ms,
                     until_ms
                 );
-                assert_eq!(views.load(Ordering::SeqCst), 6);
-                assert_eq!(state.gas_chain, GasChain::Bnb);
+                assert_eq!(views.load(Ordering::SeqCst), 4);
                 assert!(!state.through_fallback);
                 let book = books.values().next().unwrap();
                 assert_eq!(book.component.protocol_system, PROTOCOL_SYSTEM);
@@ -9983,12 +7809,9 @@ mod tests {
                 .await;
                 let mut shortest = Duration::MAX;
                 for _ in 0..3 {
-                    let mut source = bnb_builder(&node.url(), vec![answering.url(), hung.url()])
-                        .build()
-                        .unwrap()
-                        .source;
-                    source.clock = Arc::new(|| NOW_MS);
-                    known(&source);
+                    let urls = [answering.url(), hung.url()];
+                    let source =
+                        source_at(next_block_builder(bnb_config(), &node.url(), urls), NOW_MS);
 
                     let started = std::time::Instant::now();
                     let snapshot = source.fetch().await.unwrap();
@@ -10061,12 +7884,8 @@ mod tests {
                 let node = Arc::new(Mutex::new(node));
                 let server = FakeNode::spawn_shared(Arc::clone(&node)).await;
                 let state = spawn_state_server(bnb_map(&[(1, false)])).await;
-                let mut source = bnb_builder(&server.url(), vec![state.url()])
-                    .build()
-                    .unwrap()
-                    .source;
-                source.clock = Arc::new(|| NOW_MS);
-                known(&source);
+                let builder = next_block_builder(bnb_config(), &server.url(), [state.url()]);
+                let source = source_at(builder, NOW_MS);
                 let mut served = Vec::new();
 
                 // Each poll finds a head of its own: what a node answered at one hash is kept for
@@ -10117,12 +7936,8 @@ mod tests {
                     .spawn()
                     .await;
                 let state = spawn_state_server(bnb_map(&[(1, false)])).await;
-                let mut source = bnb_builder(&node.url(), vec![state.url()])
-                    .build()
-                    .unwrap()
-                    .source;
-                source.clock = Arc::new(move || now_ms);
-                known(&source);
+                let builder = next_block_builder(bnb_config(), &node.url(), [state.url()]);
+                let source = source_at(builder, now_ms);
 
                 for _ in 0..2 {
                     let books = source.fetch().await.unwrap().books;
@@ -10159,15 +7974,14 @@ mod tests {
                 node.gas_price_wei = gas_price_wei;
                 let node = node.spawn().await;
                 let state = spawn_state_server(bnb_map(&[(1, false)])).await;
-                let mut source = bnb_builder(&node.url(), vec![state.url()])
-                    .min_tip_cap_wei(U256::from(min_tip_cap_wei))
-                    .build()
-                    .unwrap()
-                    .source;
-                source.clock = Arc::new(|| NOW_MS);
-                known(&source);
+                let builder = next_block_builder(bnb_config(), &node.url(), [state.url()])
+                    .min_tip_cap_wei(U256::from(min_tip_cap_wei));
 
-                let books = source.fetch().await.unwrap().books;
+                let books = source_at(builder, NOW_MS)
+                    .fetch()
+                    .await
+                    .unwrap()
+                    .books;
 
                 assert_eq!(books.len(), usize::from(served));
             }
@@ -10210,9 +8024,9 @@ mod tests {
 
             /// On a front reading the block's second, the block after the next lands 900 ms after
             /// the head, in the head's second or the one after, and a carrying side is asked there
-            /// at both. Were a carried word to fill
-            /// only within the head's second (a rule the fake front adds here; the deployed one
-            /// counts a carry in blocks alone), the carry would end at the next block.
+            /// at both. Were a carried word to fill only within the head's second (a rule the fake
+            /// front adds here; the deployed one counts a carry in blocks alone), the carry would
+            /// end at the next block.
             #[rstest]
             #[case::carried_through_both_seconds(None, HEAD_MS + 900 + 1 - 100)]
             #[case::carried_in_the_heads_second_alone(
@@ -10245,80 +8059,48 @@ mod tests {
                 );
             }
 
-            /// A book on BNB Chain carries what its fills cost beside each swap's charge, from the
-            /// gas named for its listing: the custody fill selling or buying base, the dearer, and
-            /// a gas limit's addition over it and its refund.
+            /// A book on BNB Chain is charged, and names its gas, as one on Ethereum: a listing in
+            /// no credit mode, and a credit listing whose pool's lender is of Venus' kind.
             #[tokio::test]
-            async fn a_bnb_book_carries_its_gas_outlook() {
+            async fn a_bnb_book_is_charged_and_names_its_gas_as_on_ethereum() {
+                let plain = FakeListing::ethereum(1);
+                let credit = FakeListing {
+                    lenders: vec![FakeLender::of(2)],
+                    ..FakeListing::ethereum_credit(2)
+                };
+
                 let books = bnb_fetch(
-                    FakeNode::bnb(vec![FakeListing::ethereum(1)]),
-                    vec![bnb_map(&[(1, false)])],
+                    FakeNode::bnb(vec![plain.clone(), credit.clone()]),
+                    vec![bnb_map(&[(1, false), (2, false)])],
                     NOW_MS,
                 )
                 .await
                 .unwrap();
 
-                assert_named_gas_outlook(books.values().next().unwrap());
+                let plain = least_charges(state_for(&books, &plain));
+                assert_eq!(plain, [96_744u64; 2].map(BigUint::from));
+                assert_names_gas(&books[&id(1).to_string()], Some(96_744));
+                assert!(routes(&books, &credit));
+                assert_names_gas(&books[&id(2).to_string()], None);
             }
 
-            /// A credit listing on BNB Chain named no gas is charged what its pool's lender, Venus,
-            /// was measured to cost there.
+            /// A front keeping its makers' updates in another chain's lane kind ends the feed, as
+            /// on Ethereum.
             #[tokio::test]
-            async fn an_unnamed_credit_listing_is_charged_what_venus_was_measured_to_cost() {
-                let listing = FakeListing {
-                    lenders: vec![FakeLender::of(2)],
-                    ..FakeListing::ethereum_credit(1)
-                };
-                let node = FakeNode::bnb(vec![listing.clone()])
-                    .spawn()
-                    .await;
-                let state = spawn_state_server(bnb_map(&[(1, false)])).await;
-                let mut source = builder_naming_no_gas(bnb_config(), node.url(), state.url())
-                    .build()
-                    .unwrap()
-                    .source;
-                source.clock = Arc::new(|| NOW_MS);
-                known(&source);
+            async fn a_bnb_front_of_another_chains_lane_kind_ends_the_feed() {
+                let mut node = FakeNode::bnb(vec![FakeListing::ethereum(1)]);
+                node.lane_kind = 0;
 
-                let books = source.fetch().await.unwrap().books;
+                let error = bnb_fetch(node, vec![bnb_map(&[(1, false)])], NOW_MS)
+                    .await
+                    .unwrap_err();
 
-                assert_eq!(credit_charged(&books, &listing), measured_gas(GasChain::Bnb, 2));
-            }
-
-            /// A credit listing named with its gas is served on BNB Chain as on Ethereum: its
-            /// bid's custody and routed sizes each charged their path's gas.
-            #[tokio::test]
-            async fn a_named_credit_listing_is_served_on_bnb() {
-                let listing = FakeListing::ethereum_credit(1);
-                let node = FakeNode::bnb(vec![listing.clone()])
-                    .spawn()
-                    .await;
-                let server = spawn_state_server(bnb_map(&[(1, false)])).await;
-                let mut source =
-                    EfficientPropFeedBuilder::new(bnb_config(), node.url(), ethereum_deployment())
-                        .with_approved_desks(approved_desks())
-                        .usd_quote_tokens(HashSet::from([bytes(usdc_address())]))
-                        .credit_listing(1, credit_gas())
-                        .state_urls([server.url()])
-                        .build()
-                        .unwrap()
-                        .source;
-                source.clock = Arc::new(|| NOW_MS);
-                known(&source);
-
-                let books = Arc::try_unwrap(source.fetch().await.unwrap().books).unwrap();
-
-                let state = state_for(&books, &listing);
-                assert_eq!(state.credit, Some(credit_gas()));
-                let bid = samples(state, SwapDirection::BaseToQuote);
-                let route_least = bid
-                    .iter()
-                    .find(|(amount, _)| *amount > credit_prefix())
-                    .unwrap()
-                    .0;
-                assert_eq!(
-                    charged(state, SwapDirection::BaseToQuote, route_least).unwrap(),
-                    BigUint::from(610_501u64)
+                assert!(error.is_fatal(), "{error}");
+                assert!(
+                    error
+                        .to_string()
+                        .contains("lane kind 0, not 2"),
+                    "{error}"
                 );
             }
 
@@ -10452,51 +8234,34 @@ mod tests {
                 assert!(matches!(error, FeedError::Connection(_)), "{error}");
             }
 
-            /// BNB Chain needs a state URL and the builder layout, as Ethereum does, and is not
-            /// served through the fallback router.
+            /// BNB Chain needs a state URL, as Ethereum does, and is not served through the
+            /// fallback router.
             #[rstest]
-            #[case::no_state_url(false, Some(QUOTE_LAYOUT_BUILDER), false, "needs a state URL")]
-            #[case::no_layout(true, None, false, "is not one this integration reads")]
-            #[case::the_fallback_router(true, Some(QUOTE_LAYOUT_BUILDER), true, "Ethereum only")]
+            #[case::no_state_url(None, |builder| builder, "needs a state URL")]
+            #[case::the_fallback_router(
+                Some("https://state"),
+                EfficientPropFeedBuilder::with_fallback_router,
+                "Ethereum only"
+            )]
             fn the_builder_refuses_what_bnb_cannot_run(
-                #[case] state_url: bool,
-                #[case] layout: Option<&str>,
-                #[case] fallback: bool,
+                #[case] state_url: Option<&str>,
+                #[case] path: fn(EfficientPropFeedBuilder) -> EfficientPropFeedBuilder,
                 #[case] reason: &str,
             ) {
-                let mut deployment = ethereum_deployment();
-                deployment.quote_layout = layout.map(str::to_string);
-                let builder = EfficientPropFeedBuilder::new(
-                    bnb_config(),
-                    "http://node".to_string(),
-                    deployment,
-                )
-                .state_urls(
-                    ["https://state".to_string()]
-                        .into_iter()
-                        .filter(|_| state_url),
-                );
-                let builder = if fallback { builder.with_fallback_router() } else { builder };
+                let state_urls = state_url.map(ToString::to_string);
+                let builder = next_block_builder(bnb_config(), "http://node", state_urls);
 
-                let error = builder.build().unwrap_err();
-
-                assert!(
-                    matches!(&error, FeedError::InvalidInput(message) if message.contains(reason)),
-                    "{error}"
-                );
+                assert_refused(path(builder), reason);
             }
         }
     }
 
-    /// The Ethereum and BNB Chain presets, held to their deployments, and the fronts of Arbitrum
-    /// and Robinhood, built from the deployment a caller names.
-    mod presets {
-        use alloy::primitives::{address, b256, keccak256};
+    /// The front a new builder names on every chain, and the fronts a caller names.
+    mod deployments {
+        use alloy::primitives::keccak256;
 
         use super::*;
-        use crate::pamm::protocols::efficient_prop::{
-            state::GasChain, test_support::IMPLEMENTATION_CODE,
-        };
+        use crate::pamm::protocols::efficient_prop::test_support::IMPLEMENTATION;
 
         /// A deployment naming the zero address as its front, its factory or an implementation
         /// does not build: no front answers there.
@@ -10510,140 +8275,47 @@ mod tests {
         fn a_deployment_naming_the_zero_address_does_not_build(
             #[case] unset: EfficientPropDeployment,
         ) {
-            let built =
-                EfficientPropFeedBuilder::new(book_config(), "http://node".into(), unset).build();
+            let builder = feed_builder(book_config(), "http://node".into()).with_deployment(unset);
 
-            assert!(
-                matches!(&built, Err(FeedError::InvalidInput(m)) if m.contains("zero address")),
-                "{:?}",
-                built.err()
-            );
+            assert_refused(builder, "zero address");
         }
 
-        /// The Ethereum and BNB Chain presets name their chain's deployment whole: the front's
-        /// proxy, its listing-door factory, each implementation with its runtime code hash (on BNB
-        /// Chain two, the second the one that replaces the first), the builder desk contracts' code
-        /// hash and the builder quote layout.
+        /// A new builder names the front and its listing-door factory, which stand at the same two
+        /// addresses on all five chains, and accepts any implementation the front runs. A node's
+        /// URL, and a state URL on Ethereum and BNB Chain, are then all it needs to build. Books
+        /// are valued in the chain's curated stablecoins, and on BNB Chain in USD1 beside them.
         #[rstest]
-        #[case::ethereum(
-            EfficientPropFeedBuilder::ethereum as Preset,
-            Chain::Ethereum,
-            address!("96aff8335B2Ad024557885e76338A519DE788e95"),
-            vec![(
-                address!("846F1436b049bbA0631B8CE17F9FDb7d47468a26"),
-                b256!("bc9a2a3b2eb0e4d085c64e29f336ad9d5efc26434400d23cbdba5c05077993cf")
-            )]
-        )]
-        #[case::bnb(
-            EfficientPropFeedBuilder::bnb as Preset,
-            Chain::Bsc,
-            address!("96aff8335B2Ad024557885e76338A519DE788e95"),
-            vec![
-                (
-                    address!("B375Cd472B8a13Ef11446F5b28D4fE7723C204a3"),
-                    b256!("a9a805ee7e6aebb3c8ad7da45b4c65f26c3da58ace6cf7eee05f66175a6bee91")
-                ),
-                (
-                    address!("b7F96016603788C16ed05E580B7c32B98a9e0ae5"),
-                    b256!("5e13aa46e522ffd99d61110f3a98a0543b7220308cd1e4a47059c3dad0d76c98")
-                ),
-            ]
-        )]
-        fn a_preset_names_its_chains_deployment(
-            #[case] preset: Preset,
-            #[case] chain: Chain,
-            #[case] factory: Address,
-            #[case] implementations: Vec<(Address, B256)>,
+        fn a_new_builder_names_the_front_on_every_chain(
+            #[values(Chain::Ethereum, Chain::Bsc, Chain::Base, Chain::Arbitrum, Chain::Robinhood)]
+            chain: Chain,
         ) {
-            let builder = preset(BookFeedConfig { chain, ..book_config() }, "http://node".into());
-
-            let (named, pinned): (Vec<_>, Vec<_>) = implementations
-                .into_iter()
-                .map(|(implementation, code_hash)| (bytes(implementation), bytes32(code_hash)))
-                .unzip();
-            assert_eq!(
-                builder.deployment,
-                EfficientPropDeployment {
-                    quote_layout: Some(QUOTE_LAYOUT_BUILDER.to_string()),
-                    front: bytes(address!("0000000000aA12e24c43369A03A4b916D3Cd7CED")),
-                    factory: bytes(factory),
-                    cell_codehash: Some(bytes32(BUILDER_DESK_CODEHASH)),
-                    implementations: named,
-                }
-            );
-            assert_eq!(builder.implementation_code_hashes, pinned);
-        }
-
-        /// The presets build as their docs tell a caller to use them: with a state URL, and on
-        /// Ethereum sent direct. Ethereum's default, the fallback router, is refused by name
-        /// while its gas figures are measured on no build the preset names.
-        #[rstest]
-        #[case::ethereum_sent_direct(
-            EfficientPropFeedBuilder::ethereum as Preset,
-            Chain::Ethereum,
-            EfficientPropFeedBuilder::without_fallback_router,
-            None
-        )]
-        #[case::ethereum_by_default(
-            EfficientPropFeedBuilder::ethereum as Preset,
-            Chain::Ethereum,
-            |builder| builder,
-            Some("fallback charge is unmeasured for this build")
-        )]
-        #[case::bnb(EfficientPropFeedBuilder::bnb as Preset, Chain::Bsc, |builder| builder, None)]
-        fn a_preset_builds_as_its_docs_say(
-            #[case] preset: Preset,
-            #[case] chain: Chain,
-            #[case] path: fn(EfficientPropFeedBuilder) -> EfficientPropFeedBuilder,
-            #[case] refused: Option<&str>,
-        ) {
-            let builder = preset(BookFeedConfig { chain, ..book_config() }, "http://node".into())
-                .state_urls(["https://state".to_string()]);
-
-            let built = path(builder).build();
-
-            match (refused, built) {
-                (None, Ok(_)) => {}
-                (Some(reason), Err(FeedError::InvalidInput(message))) => {
-                    assert!(message.contains(reason), "{message}");
-                }
-                (_, other) => panic!("refused is {refused:?}, the builder gave {:?}", other.err()),
-            }
-        }
-
-        /// A preset of one chain does not build for another.
-        #[rstest]
-        #[case::ethereum_on_base(EfficientPropFeedBuilder::ethereum as Preset, Chain::Base)]
-        #[case::ethereum_on_bnb(EfficientPropFeedBuilder::ethereum as Preset, Chain::Bsc)]
-        #[case::ethereum_on_arbitrum(EfficientPropFeedBuilder::ethereum as Preset, Chain::Arbitrum)]
-        #[case::ethereum_on_robinhood(
-            EfficientPropFeedBuilder::ethereum as Preset,
-            Chain::Robinhood
-        )]
-        #[case::bnb_on_ethereum(EfficientPropFeedBuilder::bnb as Preset, Chain::Ethereum)]
-        #[case::bnb_on_base(EfficientPropFeedBuilder::bnb as Preset, Chain::Base)]
-        #[case::bnb_on_arbitrum(EfficientPropFeedBuilder::bnb as Preset, Chain::Arbitrum)]
-        #[case::bnb_on_robinhood(EfficientPropFeedBuilder::bnb as Preset, Chain::Robinhood)]
-        fn a_preset_does_not_build_for_another_chain(#[case] preset: Preset, #[case] chain: Chain) {
             let config = BookFeedConfig { chain, ..book_config() };
             let state_urls = ["https://state".to_string()]
                 .into_iter()
                 .filter(|_| matches!(chain, Chain::Ethereum | Chain::Bsc));
+            let mut usd = usd_stablecoins_for_chain(chain).unwrap_or_default();
+            if chain == Chain::Bsc {
+                assert!(usd.insert(bytes(BNB_USD1)), "USD1 is among the curated stablecoins");
+            }
 
-            let error = preset(config, "http://node".into())
-                .state_urls(state_urls)
-                .build()
-                .unwrap_err();
+            let builder =
+                EfficientPropFeedBuilder::new(config, "http://node".into()).state_urls(state_urls);
 
-            assert!(
-                matches!(&error, FeedError::InvalidInput(message) if message.contains("preset")),
-                "{error}"
+            assert_eq!(
+                builder.deployment,
+                EfficientPropDeployment {
+                    front: bytes(address!("0000000000aA12e24c43369A03A4b916D3Cd7CED")),
+                    factory: bytes(address!("96aff8335B2Ad024557885e76338A519DE788e95")),
+                    implementations: Vec::new(),
+                }
             );
+            assert_eq!(builder.usd_quote_tokens, usd);
+            assert!(builder.build().is_ok());
         }
 
         /// A storage-lane front this crate names nowhere is served from the caller's settings
-        /// alone, here on Arbitrum: its deployment, one approved desk contract and one class gas
-        /// figure. The feed finds that desk's listing itself, and quotes it at that figure.
+        /// alone, here on Arbitrum: its deployment and one approved desk contract. The feed finds
+        /// that desk's listing itself.
         #[tokio::test]
         async fn a_storage_front_named_nowhere_is_served_from_settings_alone() {
             let [front, factory, implementation] = ["front", "factory", "implementation"]
@@ -10658,20 +8330,16 @@ mod tests {
             let (door, desk) = (node.door_address(1), node.desk_cell(1));
             let server = node.spawn().await;
             let deployment = EfficientPropDeployment {
-                quote_layout: None,
                 front: bytes(front),
                 factory: bytes(factory),
-                cell_codehash: Some(bytes32(desk_codehash)),
                 implementations: vec![bytes(implementation)],
             };
             let config = BookFeedConfig { chain: Chain::Arbitrum, ..book_config() };
-            let mut source = EfficientPropFeedBuilder::new(config, server.url(), deployment)
-                .with_approved_desks([bytes(desk)])
-                .class_gas([class_of(5)])
-                .build()
-                .unwrap()
-                .source;
-            source.clock = Arc::new(|| NODE_TIMESTAMP * 1000);
+            let source = unpolled_source(
+                EfficientPropFeedBuilder::new(config, server.url())
+                    .with_deployment(deployment)
+                    .with_approved_desks([bytes(desk)]),
+            );
             let listing =
                 door_component_id(&bytes(weth_address()), &bytes(usdc_address()), &bytes(door))
                     .to_string();
@@ -10684,53 +8352,38 @@ mod tests {
                 .get_amount_out(eth(500), &weth(), &usdc())
                 .unwrap();
             assert_eq!(half.amount, BigUint::from(1_495_000_000u64));
-            assert_eq!(half.gas, BigUint::from(100_000u64));
+            assert_eq!(half.gas, BigUint::from(96_744u64));
         }
 
-        /// Arbitrum and Robinhood run storage-lane fronts, served from the deployment a caller
-        /// names, and whole-second `clockMode == 0` without reading BaseTime.
+        /// Arbitrum and Robinhood run storage-lane fronts, served in whole-second `clockMode == 0`
+        /// without reading BaseTime.
         #[rstest]
-        #[case::arbitrum(Chain::Arbitrum, GasChain::Arbitrum)]
-        #[case::robinhood(Chain::Robinhood, GasChain::Robinhood)]
+        #[case::arbitrum(Chain::Arbitrum, FakeNode::arbitrum)]
+        #[case::robinhood(Chain::Robinhood, FakeNode::robinhood)]
         #[tokio::test]
         async fn arbitrum_and_robinhood_storage_fronts_serve_listings_in_clock_mode_zero(
             #[case] chain: Chain,
-            #[case] expected_gas_chain: GasChain,
+            #[case] node_of: fn(Vec<FakeListing>) -> FakeNode,
         ) {
             let listing = FakeListing::weth_usdc(1);
-            let node = if chain == Chain::Arbitrum {
-                FakeNode::arbitrum(vec![listing.clone()])
-            } else {
-                assert_eq!(chain, Chain::Robinhood, "unexpected storage chain {chain}");
-                FakeNode::robinhood(vec![listing.clone()])
-            };
-            let now = node.timestamp * 1000;
-            let server = node.spawn().await;
+            let server = node_of(vec![listing.clone()])
+                .spawn()
+                .await;
             let config = BookFeedConfig { chain, ..book_config() };
-            let mut source =
-                EfficientPropFeedBuilder::new(config, server.url(), storage_deployment())
-                    .with_approved_desks(approved_storage_desks())
-                    .usd_quote_tokens(HashSet::from([bytes(usdc_address())]))
-                    .credit_listing(1, named_gas())
-                    .build()
-                    .unwrap()
-                    .source;
-            source.clock = Arc::new(move || now);
-            known(&source);
 
-            let snapshot = source.fetch().await.unwrap();
-            let books = Arc::try_unwrap(snapshot.books).unwrap();
+            let books = known_source(feed_builder(config, server.url()))
+                .fetch()
+                .await
+                .unwrap()
+                .books;
+
             assert_eq!(books.len(), 1);
-            let book = books.values().next().unwrap();
+            let book = &books[&id(1).to_string()];
             assert_eq!(book.component.chain, chain);
             assert_eq!(book.component.protocol_system, PROTOCOL_SYSTEM);
-            let state = book
-                .state
-                .as_any()
-                .downcast_ref::<EfficientPropState>()
-                .unwrap();
-            assert_eq!(state.gas_chain, expected_gas_chain);
-            assert!(state.priced_block().is_none());
+            assert!(state_for(&books, &listing)
+                .priced_block()
+                .is_none());
         }
 
         /// On Arbitrum and Robinhood `block.number` is the parent chain's block, which names no
@@ -10739,18 +8392,14 @@ mod tests {
         /// are held to theirs, so a listing reading a print is served for its life. The book names
         /// no first block, which only a builder chain's does.
         #[rstest]
-        #[case::arbitrum(Chain::Arbitrum)]
-        #[case::robinhood(Chain::Robinhood)]
+        #[case::arbitrum(Chain::Arbitrum, FakeNode::arbitrum)]
+        #[case::robinhood(Chain::Robinhood, FakeNode::robinhood)]
         #[tokio::test]
         async fn arbitrum_and_robinhood_doors_are_read_at_the_chains_own_block(
             #[case] chain: Chain,
+            #[case] node_of: fn(Vec<FakeListing>) -> FakeNode,
         ) {
-            let mut node = if chain == Chain::Arbitrum {
-                FakeNode::arbitrum(Vec::new())
-            } else {
-                assert_eq!(chain, Chain::Robinhood, "unexpected storage chain {chain}");
-                FakeNode::robinhood(Vec::new())
-            };
+            let mut node = node_of(Vec::new());
             let listing = print_listing_on(&mut node, FENCE_PRINT, 60_000, None);
             let block = node.block;
             assert!(node
@@ -10760,23 +8409,13 @@ mod tests {
             let life = node.life(now, BOOK_LIFE_MS);
             let server = node.spawn().await;
             let config = BookFeedConfig { chain, ..book_config() };
-            let mut source =
-                EfficientPropFeedBuilder::new(config, server.url(), storage_deployment())
-                    .with_approved_desks(approved_storage_desks())
-                    .approved_price_sources([APPROVED_SOURCE])
-                    .usd_quote_tokens(HashSet::from([bytes(usdc_address())]))
-                    .credit_listing(1, named_gas())
-                    .build()
-                    .unwrap()
-                    .source;
-            source.clock = Arc::new(move || now);
-            known(&source);
+            let source = source_at(feed_builder(config, server.url()), now);
 
             let snapshot = source.fetch().await.unwrap();
 
             let books = Arc::try_unwrap(snapshot.books).unwrap();
             let book = &books[&id(1).to_string()];
-            assert_eq!(source.last_block.load(Ordering::SeqCst), block);
+            assert_eq!(source.read_guard.highest_block(), block);
             assert!(!book
                 .component
                 .static_attributes
@@ -10787,279 +8426,94 @@ mod tests {
         /// On Arbitrum and Robinhood only `clockMode == 0` (whole-second timestamp) is valid; a
         /// front advertising Base's block-count mode (`clockMode == 2`) ends the feed fatally.
         #[rstest]
-        #[case::arbitrum(Chain::Arbitrum)]
-        #[case::robinhood(Chain::Robinhood)]
+        #[case::arbitrum(Chain::Arbitrum, FakeNode::arbitrum)]
+        #[case::robinhood(Chain::Robinhood, FakeNode::robinhood)]
         #[tokio::test]
-        async fn arbitrum_and_robinhood_reject_non_seal_clock_modes(#[case] chain: Chain) {
-            let listing = FakeListing::weth_usdc(1);
-            let mut node = if chain == Chain::Arbitrum {
-                FakeNode::arbitrum(vec![listing])
-            } else {
-                assert_eq!(chain, Chain::Robinhood, "unexpected storage chain {chain}");
-                FakeNode::robinhood(vec![listing])
-            };
+        async fn arbitrum_and_robinhood_reject_non_seal_clock_modes(
+            #[case] chain: Chain,
+            #[case] node_of: fn(Vec<FakeListing>) -> FakeNode,
+        ) {
+            let mut node = node_of(vec![FakeListing::weth_usdc(1)]);
             node.clock.mode = 2;
-            let now = node.timestamp * 1000;
-            let server = node.spawn().await;
-            let config = BookFeedConfig { chain, ..book_config() };
-            let mut source =
-                EfficientPropFeedBuilder::new(config, server.url(), storage_deployment())
-                    .with_approved_desks(approved_storage_desks())
-                    .usd_quote_tokens(HashSet::from([bytes(usdc_address())]))
-                    .credit_listing(1, named_gas())
-                    .build()
-                    .unwrap()
-                    .source;
-            source.clock = Arc::new(move || now);
-            known(&source);
 
-            let error = source.fetch().await.unwrap_err();
+            let error = fetch(node, BookFeedConfig { chain, ..book_config() })
+                .await
+                .unwrap_err();
+
             assert!(matches!(error, FeedError::Fatal(_)), "{error}");
         }
 
-        /// How many books one poll of `node` publishes on `chain`, to a feed whose deployment
-        /// names the desk contract code hash `named` and which approves desk 1 under it.
-        async fn books_under(
-            chain: Chain,
-            node: FakeNode,
-            named: B256,
-        ) -> Result<usize, FeedError> {
-            let now = node.timestamp * 1000;
-            let server = node.spawn().await;
-            let config = BookFeedConfig { chain, ..book_config() };
-            let mut deployment = storage_deployment();
-            deployment.cell_codehash = Some(bytes32(named));
-            let mut source = EfficientPropFeedBuilder::new(config, server.url(), deployment)
-                .with_approved_desks([bytes(desk_cell_with(1, named))])
-                .usd_quote_tokens(HashSet::from([bytes(usdc_address())]))
-                .credit_listing(1, named_gas())
-                .build()
-                .unwrap()
-                .source;
-            source.clock = Arc::new(move || now);
-            known(&source);
-
-            source
-                .fetch()
-                .await
-                .map(|snapshot| snapshot.books.len())
-        }
-
-        /// On Base, Arbitrum and Robinhood the desk contract code hash is the deployment's own
-        /// setting: a front answering the hash its deployment names is served, whatever the hash,
-        /// its makers' desk contracts placed under it.
+        /// Where a maker's desk contract stands follows from the code hash the front answers, which
+        /// no setting names. On a front of another desk code a maker is found and served, and a
+        /// desk approved at the address it has under the first one's is no desk of it: its listing
+        /// is left out, and the feed runs on.
         #[rstest]
         #[case::base(Chain::Base, FakeNode::new)]
         #[case::arbitrum(Chain::Arbitrum, FakeNode::arbitrum)]
         #[case::robinhood(Chain::Robinhood, FakeNode::robinhood)]
         #[tokio::test]
-        async fn a_storage_front_answering_the_desk_code_hash_its_deployment_names_is_served(
+        async fn a_maker_is_found_under_the_desk_code_hash_its_front_answers(
             #[case] chain: Chain,
             #[case] node_of: fn(Vec<FakeListing>) -> FakeNode,
         ) {
-            let named = B256::repeat_byte(0xcc);
-            let mut node = node_of(vec![FakeListing::weth_usdc(1)]);
-            node.front_cell_codehash = named;
-
-            let books = books_under(chain, node, named)
-                .await
-                .unwrap();
-
-            assert_eq!(books, 1);
-        }
-
-        /// A front there answering another desk contract code hash than its deployment names
-        /// ends the feed with nothing listed, as on Ethereum and BNB Chain.
-        #[rstest]
-        #[case::base(Chain::Base, FakeNode::new)]
-        #[case::arbitrum(Chain::Arbitrum, FakeNode::arbitrum)]
-        #[case::robinhood(Chain::Robinhood, FakeNode::robinhood)]
-        #[tokio::test]
-        async fn a_storage_front_answering_another_desk_code_hash_ends_the_feed(
-            #[case] chain: Chain,
-            #[case] node_of: fn(Vec<FakeListing>) -> FakeNode,
-        ) {
-            let named = B256::repeat_byte(0xcc);
             let mut node = node_of(vec![FakeListing::weth_usdc(1)]);
             node.front_cell_codehash = B256::repeat_byte(0x99);
+            let its_own = node.desk_cell(1);
+            let server = node.spawn().await;
+            let config = BookFeedConfig { chain, ..book_config() };
+            let approving = |desk: Address| {
+                unpolled_source(
+                    feed_builder(config.clone(), server.url()).with_approved_desks([bytes(desk)]),
+                )
+            };
 
-            let error = books_under(chain, node, named)
-                .await
-                .unwrap_err();
-
-            assert!(error.is_fatal(), "{error}");
-            assert!(
-                error
-                    .to_string()
-                    .contains("desk contracts of code hash"),
-                "{error}"
-            );
+            assert_eq!(after_polls(&approving(its_own), 3).await, ids([1]));
+            assert_eq!(after_polls(&approving(desk_cell(1)), 3).await, ids([]));
         }
 
-        /// A preset builder.
-        type Preset = fn(BookFeedConfig, String) -> EfficientPropFeedBuilder;
+        /// The implementation the front of a feed is upgraded to.
+        const NEXT: Address = Address::repeat_byte(0x1b);
 
-        /// A pinned set of code hashes holds both builds: code hashing to either passes, any
-        /// other code is fatal.
-        #[test]
-        fn pinned_code_hashes_hold_both_builds_and_refuse_a_third() {
-            let (standing, upgraded, third) =
-                (&[1u8, 2, 3][..], &[4u8, 5, 6][..], &[7u8, 8, 9][..]);
-            let reader =
-                EfficientPropFeedBuilder::new(book_config(), "http://node".into(), deployment())
-                    .with_implementation_code_hashes([
-                        bytes32(keccak256(standing)),
-                        bytes32(keccak256(upgraded)),
-                    ])
-                    .build()
-                    .unwrap()
-                    .source
-                    .reader;
-            let found = Address::repeat_byte(0x11);
-
-            assert!(reader
-                .check_implementation_code(found, standing)
-                .is_ok());
-            assert!(reader
-                .check_implementation_code(found, upgraded)
-                .is_ok());
-            let error = reader
-                .check_implementation_code(found, third)
-                .unwrap_err();
-            assert!(matches!(error, FeedError::Fatal(_)), "{error}");
-        }
-
-        /// A feed naming the implementation its front runs and the next one, each one's code hash
-        /// pinned as a preset pins them, runs on when the front changes from the first to the
-        /// second, and ends when it changes to a third.
+        /// A feed runs on through an upgrade of its front: any where its deployment names no
+        /// implementation, and to one it names where it names some, which ends it on any other.
+        #[rstest]
+        #[case::naming_none(Vec::new(), true)]
+        #[case::naming_two(vec![IMPLEMENTATION, NEXT], false)]
         #[tokio::test]
-        async fn a_feed_naming_two_implementations_runs_on_to_the_second_and_ends_on_a_third() {
-            use std::sync::Mutex;
-
-            use crate::pamm::protocols::efficient_prop::test_support::IMPLEMENTATION;
-
-            const NEXT: Address = Address::repeat_byte(0x1b);
-            const NEXT_CODE: &[u8] = b"the next front implementation";
-            let node = FakeNode::new(vec![FakeListing::weth_usdc(1)]);
-            let now = node.timestamp * 1000;
-            let node = Arc::new(Mutex::new(node));
+        async fn a_feed_runs_on_through_an_upgrade_to_an_implementation_it_accepts(
+            #[case] named: Vec<Address>,
+            #[case] accepts_a_third: bool,
+        ) {
+            let node = Arc::new(Mutex::new(FakeNode::new(vec![FakeListing::weth_usdc(1)])));
             let server = FakeNode::spawn_shared(Arc::clone(&node)).await;
-            let named = EfficientPropDeployment {
-                implementations: vec![bytes(IMPLEMENTATION), bytes(NEXT)],
+            let deployment = EfficientPropDeployment {
+                implementations: named.into_iter().map(bytes).collect(),
                 ..deployment()
             };
-            let mut source = EfficientPropFeedBuilder::new(book_config(), server.url(), named)
-                .with_approved_desks(approved_storage_desks())
-                .credit_listing(1, named_gas())
-                .with_implementation_code_hashes([
-                    bytes32(keccak256(IMPLEMENTATION_CODE)),
-                    bytes32(keccak256(NEXT_CODE)),
-                ])
-                .build()
-                .unwrap()
-                .source;
-            source.clock = Arc::new(move || now);
-            known(&source);
-            let runs = |implementation: Address| {
+            let source =
+                known_source(feed_builder(book_config(), server.url()).with_deployment(deployment));
+            let upgraded_to = |implementation: Address| {
                 let mut node = node.lock().unwrap();
                 node.implementation = implementation;
                 node.pinned_implementation = implementation;
-                node.implementation_code = NEXT_CODE.to_vec();
             };
 
-            let on_the_first = source.fetch().await.unwrap().books;
-            runs(NEXT);
-            let on_the_second = source.fetch().await.unwrap().books;
-            runs(Address::repeat_byte(0x99));
-            let error = source.fetch().await.unwrap_err();
-
-            assert_eq!((on_the_first.len(), on_the_second.len()), (1, 1));
-            assert!(error.is_fatal(), "{error}");
-            assert!(
-                error
-                    .to_string()
-                    .contains("implementation"),
-                "{error}"
-            );
-        }
-
-        /// With code hashes pinned, the implementation a poll finds has its code read the first
-        /// time, and the feed serves where it hashes to one of them, reading it no more; code
-        /// hashing to none ends the feed, as a preset given a node of another chain does. With
-        /// none pinned, no code is read.
-        #[rstest]
-        #[case::its_code(Some(keccak256(IMPLEMENTATION_CODE)), true, 1)]
-        #[case::other_code(Some(B256::repeat_byte(0xed)), false, 1)]
-        #[case::none_pinned(None, true, 0)]
-        #[tokio::test]
-        async fn a_pinned_implementation_code_is_read_once_and_held(
-            #[case] pinned: Option<B256>,
-            #[case] served: bool,
-            #[case] reads: usize,
-        ) {
-            let node = FakeNode::new(vec![FakeListing::weth_usdc(1)]);
-            let code_reads = Arc::clone(&node.code_reads);
-            let now = node.timestamp * 1000;
-            let server = node.spawn().await;
-            let mut source =
-                EfficientPropFeedBuilder::new(book_config(), server.url(), deployment())
-                    .with_approved_desks(approved_storage_desks())
-                    .credit_listing(1, named_gas())
-                    .with_implementation_code_hashes(pinned.map(bytes32))
-                    .build()
-                    .unwrap()
-                    .source;
-            source.clock = Arc::new(move || now);
-            known(&source);
-
-            for _ in 0..2 {
-                match source.fetch().await {
-                    Ok(snapshot) => {
-                        assert!(served);
-                        assert_eq!(snapshot.books.len(), 1);
-                    }
-                    Err(error) => {
-                        assert!(!served, "{error}");
-                        assert!(matches!(error, FeedError::Fatal(_)), "{error}");
-                        break;
-                    }
+            assert_eq!(quoted_by(&source).await, ids([1]));
+            upgraded_to(NEXT);
+            assert_eq!(quoted_by(&source).await, ids([1]));
+            upgraded_to(Address::repeat_byte(0x99));
+            match source.fetch().await {
+                Ok(snapshot) => assert!(accepts_a_third && snapshot.books.len() == 1),
+                Err(error) => {
+                    assert!(!accepts_a_third && error.is_fatal(), "{error}");
+                    assert!(
+                        error
+                            .to_string()
+                            .contains("runs implementation"),
+                        "{error}"
+                    );
                 }
             }
-
-            assert_eq!(code_reads.load(Ordering::SeqCst), reads);
-        }
-
-        /// A pinned implementation code hash must be one.
-        #[test]
-        fn an_implementation_code_hash_of_another_length_does_not_build() {
-            let error =
-                EfficientPropFeedBuilder::new(book_config(), "http://node".into(), deployment())
-                    .with_implementation_code_hashes([Bytes::from(vec![0xed; 31])])
-                    .build()
-                    .unwrap_err();
-
-            assert!(
-                matches!(&error, FeedError::InvalidInput(message) if message.contains("code hash")),
-                "{error}"
-            );
-        }
-
-        /// A feed from the BNB Chain preset needs a state URL, approves no price source, and values
-        /// books in USD1 beside the chain's curated stablecoins.
-        #[test]
-        fn a_feed_from_the_bnb_preset_needs_a_state_url_and_values_usd1() {
-            let config = BookFeedConfig { chain: Chain::Bsc, ..book_config() };
-            let builder = || EfficientPropFeedBuilder::bnb(config.clone(), "http://node".into());
-
-            assert!(builder().price_sources.is_empty());
-            let mut usd = usd_stablecoins_for_chain(Chain::Bsc).unwrap();
-            assert!(usd.insert(bytes(BNB_USD1)));
-            assert_eq!(builder().usd_quote_tokens, usd);
-            let error = builder().build().unwrap_err();
-            assert!(
-                matches!(&error, FeedError::InvalidInput(message) if message.contains("state URL")),
-                "{error}"
-            );
         }
 
         /// A side dropped for failing its hold check or producing only zero samples never leaks a
@@ -11084,16 +8538,12 @@ mod tests {
             #[case] bid: Vec<(U256, Option<U256>)>,
             #[case] bid_holds: bool,
         ) {
-            use crate::pamm::protocols::efficient_prop::state::FillReads;
-
             let now_ms = NODE_TIMESTAMP * 1000;
             let assembler = EfficientPropBookAssembler {
                 through_fallback: false,
                 book_config: book_config(),
                 usd_quote_tokens: Arc::new(HashSet::from([bytes(usdc_address())])),
                 landing_ms: 2_000,
-                gas_chain: GasChain::Base,
-                class_gas: Vec::new(),
             };
             let read = DoorsRead {
                 block_number: 100,
@@ -11129,13 +8579,7 @@ mod tests {
                     ask_holds: true,
                     bid_until_ms: now_ms + 10_000,
                     ask_until_ms: now_ms + 30_000,
-                    reads: FillReads::Word,
-                    pair: PairPlace::HookPair,
-                    pool_code_version: None,
-                    hooks_gas: 0,
                     credit: None,
-                    named_gas: Some(named_gas()),
-                    pool_lacks: (false, false),
                 }],
             };
 

@@ -8,7 +8,8 @@
 //! The URL is https, or http to a loopback host, and a redirect it answers is not followed. It
 //! answers a GET with `{"chainId": 1, "updatedAt": <Unix seconds>, "desks": ["0x…"]}`,
 //! `updatedAt` being when the list last changed; fields beside those three are ignored, and an
-//! address reads in either case. The list is read every [`READ_EVERY`] at most. The last answer
+//! address reads in either case. The list is read every [`READ_EVERY`] at most: the first poll
+//! waits for it, and a later read runs beside the poll that finds it due. The last answer
 //! taken rules, in place of the builder's own set, until its read is [`DEFAULT_MAX_AGE`] old (or
 //! the age the builder was given): an empty list approves nobody. Past that age the builder's set
 //! rules less every desk that answer left out, and before any answer the builder's set alone, so
@@ -145,59 +146,35 @@ impl ApprovedDesks {
 
     /// The desks approved now: the URL's list while its read is fresh, the builder's own set less
     /// the desks that list left out once it is not, and the builder's set before any list. Reads
-    /// the URL where it is due, and never fails: a read that fails or is refused is logged, and
-    /// leaves what ruled before it.
+    /// the URL where it is due: the first poll waits for its answer, and a later one goes by what
+    /// it holds while the URL is read beside it, so a URL that hangs holds up no poll after the
+    /// first. Never fails: a read that fails or is refused is logged, and leaves what ruled before
+    /// it.
     pub(super) async fn current(&self) -> Arc<BTreeSet<Address>> {
         let Some(remote) = &self.remote else {
             return Arc::clone(&self.fixed);
         };
         let now = (self.clock)();
-        let due = {
+        let (due, first) = {
             let mut held = remote
                 .held
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
+            let first = held.asked_at.is_none();
             let due = held
                 .asked_at
                 .is_none_or(|asked| now.saturating_sub(asked) >= READ_EVERY.as_secs());
             if due {
                 held.asked_at = Some(now);
             }
-            due
+            (due, first)
         };
         if due {
-            let answer = remote.read(now).await;
-            let mut held = remote
-                .held
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            match answer {
-                Ok(list)
-                    if held
-                        .list
-                        .as_ref()
-                        .is_some_and(|held| list.updated_at < held.updated_at) =>
-                {
-                    warn!(
-                        updated_at = list.updated_at,
-                        "Efficient PropAMM desk list refused: stamped before the list held"
-                    );
-                }
-                Ok(list) => {
-                    let desks: BTreeSet<Address> = list.desks.into_iter().collect();
-                    held.list = Some(Taken {
-                        updated_at: list.updated_at,
-                        read_at: now,
-                        also_fixed: Arc::new(
-                            desks
-                                .intersection(&self.fixed)
-                                .copied()
-                                .collect(),
-                        ),
-                        desks: Arc::new(desks),
-                    });
-                }
-                Err(error) => warn!(%error, "Efficient PropAMM desk list not read"),
+            let read = Arc::clone(remote).refresh(Arc::clone(&self.fixed), now);
+            if first {
+                read.await;
+            } else {
+                tokio::spawn(read);
             }
         }
         let held = remote
@@ -215,6 +192,44 @@ impl ApprovedDesks {
 }
 
 impl Remote {
+    /// Reads the URL and takes its list, the builder's own set being `fixed` and the wall clock
+    /// reading `now`.
+    async fn refresh(self: Arc<Self>, fixed: Arc<BTreeSet<Address>>, now: u64) {
+        let answer = self.read(now).await;
+        let mut held = self
+            .held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match answer {
+            Ok(list)
+                if held
+                    .list
+                    .as_ref()
+                    .is_some_and(|held| list.updated_at < held.updated_at) =>
+            {
+                warn!(
+                    updated_at = list.updated_at,
+                    "Efficient PropAMM desk list refused: stamped before the list held"
+                );
+            }
+            Ok(list) => {
+                let desks: BTreeSet<Address> = list.desks.into_iter().collect();
+                held.list = Some(Taken {
+                    updated_at: list.updated_at,
+                    read_at: now,
+                    also_fixed: Arc::new(
+                        desks
+                            .intersection(&fixed)
+                            .copied()
+                            .collect(),
+                    ),
+                    desks: Arc::new(desks),
+                });
+            }
+            Err(error) => warn!(%error, "Efficient PropAMM desk list not read"),
+        }
+    }
+
     /// One read of the URL, the wall clock reading `now`.
     async fn read(&self, now: u64) -> Result<DeskList, FeedError> {
         let connection = |e: reqwest::Error| {
@@ -262,7 +277,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::*;
-    use crate::snapshot_feed::http::test_support::spawn_http_server;
+    use crate::snapshot_feed::http::test_support::{spawn_http_server, MockResponse};
 
     const A: Address = Address::repeat_byte(0xa);
     const B: Address = Address::repeat_byte(0xb);
@@ -285,6 +300,41 @@ mod tests {
         let now = Arc::clone(now);
         desks.clock = Arc::new(move || now.load(Ordering::Relaxed));
         desks
+    }
+
+    /// The desks a poll goes by once the read it may have started is over, which holds the URL's
+    /// state until then.
+    async fn settled(desks: &ApprovedDesks) -> BTreeSet<Address> {
+        desks.current().await;
+        while Arc::strong_count(desks.remote.as_ref().unwrap()) > 1 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        (*desks.current().await).clone()
+    }
+
+    /// Only the first poll waits for the URL: once it holds a list, one that finds the URL hanging
+    /// goes by that list at once.
+    #[tokio::test]
+    async fn a_url_that_hangs_holds_up_no_poll_after_the_first() {
+        let hangs = Arc::new(AtomicU64::new(0));
+        let served = Arc::clone(&hangs);
+        let server = spawn_http_server(move |_| {
+            Some(MockResponse {
+                status: "200 OK",
+                body: list(1, NOW, &[B]),
+                delay: Duration::from_secs(60 * served.load(Ordering::Relaxed)),
+            })
+        })
+        .await;
+        let now = Arc::new(AtomicU64::new(NOW));
+        let desks = approved(&server.url(), &now);
+        assert_eq!(*desks.current().await, BTreeSet::from([B]));
+
+        hangs.store(1, Ordering::Relaxed);
+        now.store(NOW + READ_EVERY.as_secs(), Ordering::Relaxed);
+        let held = tokio::time::timeout(Duration::from_millis(100), desks.current()).await;
+
+        assert_eq!(*held.unwrap(), BTreeSet::from([B]));
     }
 
     /// A panic while the list's state is held leaves it readable: the next poll takes it as it
@@ -344,7 +394,7 @@ mod tests {
         assert_eq!(*desks.current().await, listed);
         up.store(0, Ordering::Relaxed);
         now.store(NOW + 600, Ordering::Relaxed);
-        assert_eq!(*desks.current().await, listed);
+        assert_eq!(settled(&desks).await, listed);
         assert_eq!(server.request_count(), 2);
         now.store(NOW + 601, Ordering::Relaxed);
         assert_eq!(*desks.current().await, after);
@@ -359,10 +409,10 @@ mod tests {
 
         desks.current().await;
         now.store(NOW + 14, Ordering::Relaxed);
-        desks.current().await;
+        settled(&desks).await;
         assert_eq!(server.request_count(), 1);
         now.store(NOW + 15, Ordering::Relaxed);
-        desks.current().await;
+        settled(&desks).await;
         assert_eq!(server.request_count(), 2);
     }
 
@@ -452,6 +502,7 @@ mod tests {
         desks.current().await;
         stamp.store(NOW - 1, Ordering::Relaxed);
         now.store(NOW + 60, Ordering::Relaxed);
-        assert_eq!(*desks.current().await, BTreeSet::from([B]));
+        assert_eq!(settled(&desks).await, BTreeSet::from([B]));
+        assert_eq!(server.request_count(), 2);
     }
 }

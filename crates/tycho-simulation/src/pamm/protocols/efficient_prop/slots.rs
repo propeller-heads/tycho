@@ -97,8 +97,8 @@ impl SlotRule {
     /// The listing at word index `word_index` of the desk contract `account`, from the front's
     /// answer to [`Self::place_call`] and, read from `account` at the chain's head, the desk word
     /// `head` and the pair's own words `head_quote` and `head_firm`; `None` where the answer does
-    /// not decode or names another contract than `account`, which the configured creation code
-    /// hash then does not give.
+    /// not decode or names another contract than `account`, which the code hash the front answers
+    /// then does not give.
     pub(super) fn slots(
         self,
         answer: &[u8],
