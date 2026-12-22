@@ -20,7 +20,9 @@ import {
     SparkPsm3Executor__InvalidDataLength
 } from "@src/executors/SparkPsm3Executor.sol";
 
-interface IPSM3Preview {
+/// The PSM3 functions the tests call: the preview they check swaps against, and the owner's
+/// `setPocket`.
+interface IPSM3Test {
     function previewSwapExactIn(
         address assetIn,
         address assetOut,
@@ -33,7 +35,7 @@ interface IPSM3Preview {
 
 /// The PSM3 deployments and their tokens, and the blocks the tests fork at, where both PSMs hold
 /// inventory of every token and `pocket()` is the PSM itself.
-abstract contract SparkPsm3Deployments is Constants {
+abstract contract SparkPsm3Forks is Constants {
     address internal constant BASE_PSM_USDS =
         0x820C137fa70C8691f0e44Dc420a5e53c168921Dc;
     address internal constant BASE_PSM_SUSDS =
@@ -80,7 +82,7 @@ abstract contract SparkPsm3Deployments is Constants {
         SparkPsm3Executor.Asset assetOut,
         uint256 amountIn
     ) internal view returns (uint256) {
-        return IPSM3Preview(_psm)
+        return IPSM3Test(_psm)
             .previewSwapExactIn(_token(assetIn), _token(assetOut), amountIn);
     }
 
@@ -110,7 +112,7 @@ abstract contract SparkPsm3Deployments is Constants {
         internal
         returns (uint256 balance)
     {
-        IPSM3Preview psm = IPSM3Preview(_psm);
+        IPSM3Test psm = IPSM3Test(_psm);
         vm.prank(psm.owner());
         psm.setPocket(pocket);
         assertEq(psm.pocket(), pocket);
@@ -121,7 +123,7 @@ abstract contract SparkPsm3Deployments is Constants {
 }
 
 /// An executor deployed against the PSM of the chain `_fork` selects, whose pocket is the PSM.
-abstract contract SparkPsm3ExecutorFixture is TestUtils, SparkPsm3Deployments {
+abstract contract SparkPsm3ExecutorFixture is TestUtils, SparkPsm3Forks {
     SparkPsm3Executor internal _executor;
 
     function _fork() internal virtual;
@@ -129,7 +131,7 @@ abstract contract SparkPsm3ExecutorFixture is TestUtils, SparkPsm3Deployments {
     function setUp() public virtual {
         _fork();
         _executor = new SparkPsm3Executor(_psm);
-        assertEq(IPSM3Preview(_psm).pocket(), _psm);
+        assertEq(IPSM3Test(_psm).pocket(), _psm);
     }
 }
 
@@ -336,7 +338,7 @@ contract SparkPsm3ExecutorArbitrumTest is SparkPsm3ExecutorTestBase {
 /// receiver, and the router revokes what the PSM did not pull.
 abstract contract SparkPsm3RouterTestBase is
     TychoRouterTestSetup,
-    SparkPsm3Deployments,
+    SparkPsm3Forks,
     SparkPsm3Deployment
 {
     function _select() internal virtual;

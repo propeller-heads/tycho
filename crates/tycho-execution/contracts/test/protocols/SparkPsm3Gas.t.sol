@@ -5,7 +5,7 @@ import {
     SafeERC20
 } from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {IPSM3, SparkPsm3Executor} from "@src/executors/SparkPsm3Executor.sol";
-import {SparkPsm3Deployments} from "./SparkPsm3.t.sol";
+import {SparkPsm3Forks} from "./SparkPsm3.t.sol";
 
 /// Measures the PSM call's gas per direction on each chain. `Direction::gas` in
 /// crates/tycho-simulation/src/evm/protocol/spark_psm3/state.rs takes the larger of these figures
@@ -37,7 +37,7 @@ contract SparkPsm3GasProbe {
 /// some of the token out. The swap therefore finds the PSM, the oracle and every slot the probe
 /// does not touch first cold, and the receiver's balance nonzero. The figures depend on the fork
 /// block's state; re-measure when the PSM, the oracle or a token changes.
-abstract contract SparkPsm3GasTestBase is SparkPsm3Deployments {
+abstract contract SparkPsm3GasTestBase is SparkPsm3Forks {
     SparkPsm3GasProbe internal _probe;
     address internal constant RECEIVER = address(0xBEEF);
 
@@ -203,7 +203,7 @@ contract SparkPsm3ColdGasProbe {
 /// USDS -> USDC and sUSDS -> USDC on the cold basis, with the pocket either the PSM, which pays
 /// with `transfer`, or an external address, from which the PSM pays with `transferFrom(pocket)`.
 /// That reads and spends the pocket's allowance, 8,083 gas more in both directions on both chains.
-abstract contract SparkPsm3ColdGasTestBase is SparkPsm3Deployments {
+abstract contract SparkPsm3ColdGasTestBase is SparkPsm3Forks {
     SparkPsm3ColdGasProbe internal _probe;
     /// Holds no USDC on either chain at the fork blocks.
     address internal constant FRESH_RECEIVER = address(0xF7E5);

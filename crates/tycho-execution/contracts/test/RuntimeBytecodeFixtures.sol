@@ -147,8 +147,8 @@ abstract contract RuntimeBytecodeFixtures is CommonBase, StdCheats {
         if (chain.eq(ETHEREUM)) return 23_000_000;
         // No BSC, Polygon or Robinhood constructor reads chain state yet; these only pin the fork.
         // BaiBai's constructor on Base pins its own block. Spark PSM3's, on Base and Arbitrum,
-        // reads the PSM's tokens, which Base block 21452622 and Arbitrum block 302358827
-        // deployed. All are past every address the deployment config names on the chain, with
+        // reads the PSM's tokens, which exist from the PSMs' creation blocks, Base 21452622 and
+        // Arbitrum 302358827. All are past every address the deployment config names on the chain, with
         // three exceptions. BaiBai's entrypoint on Base has no code at this block; its fixture
         // pins its own. Kipseli's router and the DODO AMM V2 factory on BSC have no code at this
         // block; their constructors only check that the address is non-zero.

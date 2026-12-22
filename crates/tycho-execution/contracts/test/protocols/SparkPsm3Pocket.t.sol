@@ -3,14 +3,14 @@ pragma solidity ^0.8.26;
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SparkPsm3Executor} from "@src/executors/SparkPsm3Executor.sol";
 import {
-    SparkPsm3Deployments,
+    SparkPsm3Forks,
     SparkPsm3ExecutorFixture,
     SparkPsm3RouterTestBase
 } from "./SparkPsm3.t.sol";
 
 /// The blocks the external-pocket tests fork at, which the `spark_psm3` state tests pin
 /// (`BASE_PIN` and `ARB_PIN` in crates/tycho-simulation/src/evm/protocol/spark_psm3/state.rs).
-abstract contract SparkPsm3PocketForks is SparkPsm3Deployments {
+abstract contract SparkPsm3PocketForks is SparkPsm3Forks {
     uint256 internal constant BASE_POCKET_FORK_BLOCK = 62_720_000;
     uint256 internal constant ARBITRUM_POCKET_FORK_BLOCK = 527_850_000;
 }
@@ -20,8 +20,8 @@ abstract contract SparkPsm3PocketForks is SparkPsm3Deployments {
 /// moves it as the owner can (`setPocket`, which moves the PSM's USDC to the pocket) and has the
 /// pocket approve the PSM. The PSM then pays USDC with
 /// `transferFrom(pocket, receiver)`, which FiatToken bounds by both the pocket's balance and its
-/// allowance to the PSM. Each test swaps 1000 tokens, the largest input that pays at most
-/// min(balance, allowance) (`atBound`), and one unit more, which reverts.
+/// allowance to the PSM. Each test swaps three inputs from the same state: 1000 tokens, `atBound`
+/// (the largest input that pays at most min(balance, allowance)) and `atBound + 1`, which reverts.
 ///
 /// The `spark_psm3` state's test `test_usdc_out_of_an_external_pocket_matches_the_fork_replay`
 /// quotes the same states and asserts the same amounts; change both together.
@@ -258,56 +258,56 @@ abstract contract SparkPsm3PocketRouterTestBase is
     SparkPsm3RouterTestBase,
     SparkPsm3PocketForks
 {
-    /// @dev Swaps `amountIn` USDS to USDC through `singleSwap` as BOB, with the pocket external
-    ///      and its allowance `allowance`.
-    function _routeUsdsToUsdc(uint256 allowance, uint256 amountIn)
+    /// @dev Swaps `amountIn` USDS to USDC through `singleSwap` as BOB, expecting
+    ///      `expectedAmountOut` and accepting no less.
+    function _routeUsdsToUsdc(uint256 amountIn, uint256 expectedAmountOut)
         internal
-        returns (bool success, bytes memory result)
+        returns (uint256 amountOut)
     {
-        _moveThePocketTo(EXTERNAL_POCKET, allowance);
-        address usds = _token(SparkPsm3Executor.Asset.Usds);
-        address usdc = _token(SparkPsm3Executor.Asset.Usdc);
-        deal(usds, BOB, amountIn);
-        vm.startPrank(BOB);
-        IERC20(usds).approve(tychoRouterAddr, amountIn);
-        (success, result) = tychoRouterAddr.call(
-            abi.encodeCall(
-                tychoRouter.singleSwap,
-                (
-                    amountIn,
-                    usds,
-                    usdc,
-                    1,
-                    1,
-                    BOB,
-                    noClientFee(),
-                    encodeSingleSwap(
-                        _sparkPsm3Executor,
-                        _data(
-                            SparkPsm3Executor.Asset.Usds,
-                            SparkPsm3Executor.Asset.Usdc
-                        )
-                    )
+        vm.prank(BOB);
+        amountOut = tychoRouter.singleSwap(
+            amountIn,
+            _token(SparkPsm3Executor.Asset.Usds),
+            _token(SparkPsm3Executor.Asset.Usdc),
+            expectedAmountOut,
+            expectedAmountOut,
+            BOB,
+            noClientFee(),
+            encodeSingleSwap(
+                _sparkPsm3Executor,
+                _data(
+                    SparkPsm3Executor.Asset.Usds, SparkPsm3Executor.Asset.Usdc
                 )
             )
         );
-        vm.stopPrank();
     }
 
+    /// @dev With the pocket external and its allowance `allowance`, routes the largest input
+    ///      paying at most `allowance` USDC, then one unit more, which the token refuses.
     function _checkRoute(uint256 allowance) internal {
         IERC20 usdc = IERC20(_token(SparkPsm3Executor.Asset.Usdc));
+        _moveThePocketTo(EXTERNAL_POCKET, allowance);
+        uint256 atBound = (allowance + 1) * 1e12 - 1;
+        _fundBob(SparkPsm3Executor.Asset.Usds, atBound + 1);
         uint256 moved = vm.snapshotState();
-        (bool success, bytes memory result) =
-            _routeUsdsToUsdc(allowance, (allowance + 1) * 1e12 - 1);
-        assertTrue(success, "route at the allowance bound failed");
-        assertEq(abi.decode(result, (uint256)), allowance);
+
+        assertEq(_routeUsdsToUsdc(atBound, allowance), allowance);
         assertEq(usdc.balanceOf(BOB), allowance);
         assertEq(usdc.allowance(EXTERNAL_POCKET, _psm), 0);
         assertEq(usdc.balanceOf(tychoRouterAddr), 0);
         vm.revertToState(moved);
 
-        (success,) = _routeUsdsToUsdc(allowance, (allowance + 1) * 1e12);
-        assertFalse(success, "route past the allowance bound filled");
+        // The PSM itself would pay one unit more: the token refuses it.
+        assertEq(
+            _preview(
+                SparkPsm3Executor.Asset.Usds,
+                SparkPsm3Executor.Asset.Usdc,
+                atBound + 1
+            ),
+            allowance + 1
+        );
+        vm.expectRevert(bytes("SafeERC20/transfer-from-failed"));
+        _routeUsdsToUsdc(atBound + 1, allowance + 1);
     }
 }
 
