@@ -60,24 +60,31 @@ use crate::{
 };
 
 // Gas model of an Algebra Integral swap: what the pool's `swap` frame spends outside its plugin.
-// The figures come from cold swaps on Nami's Base WETH/USDC pool `0x0E8AF367…`, traced on a Base
-// fork at block 52562900 (no MEVX router) and block 52924436 (router set), in both directions, and
-// from Base swap traces for what those swaps did not exercise. The swap callback is part of the
-// figure, router and executor code included: the execution gas estimator adds nothing per hop for
-// a protocol that pays in a callback.
+// The figures come from the eight swaps of Nami's Base WETH/USDC pool `0x0E8AF367…` in
+// `testdata/base_weth_usdc_swaps.csv` (blocks 61560276 to 61583694), traced with
+// `debug_traceTransaction`, each the only transaction touching the pool in its block, so the
+// pool's storage is cold. The swap callback is part of the figure, router and executor code
+// included: the execution gas estimator adds nothing per hop for a protocol that pays in a
+// callback.
 
-/// `swap` outside its external calls: state reads and writes, fee accounting and the swap loop.
-/// Measured at 54.0k to 54.3k.
-const SWAP_BASE_GAS: u64 = 54_000;
-/// One `movePriceTowardsTarget` step plus its accounting, as in the Uniswap V3 model.
+/// `swap` outside its external calls, for a swap of one step: state reads and writes, fee
+/// accounting and the swap loop's first step, with the calls' own opcodes. 45.3k to 50.8k in the
+/// seven swaps of the traces that cross no tick, 47.1k at the median: a token the transaction has
+/// not touched yet costs 2.6k more to call.
+///
+/// Re-measure when the pool contract changes.
+const SWAP_BASE_GAS: u64 = 47_000;
+/// Each step after the first: one more `movePriceTowardsTarget` call and its accounting, as in the
+/// Uniswap V3 model. Steps follow tick crossings, so the traces cannot separate this figure from
+/// `GAS_PER_INITIALIZED_TICK_CROSS`: the one swap there that crosses a tick spends 23.0k more
+/// than the median one-step swap, against the 27.4k the two figures charge together.
 const GAS_PER_SWAP_MATH_STEP: u64 = 5_400;
 /// Crossing an initialized tick: `ticks.cross` updates the tick's fee growth outside. About 22k
 /// in Base swap traces.
 const GAS_PER_INITIALIZED_TICK_CROSS: u64 = 22_000;
-/// The pool's balance reads around the swap and the output transfer. Measured at 24.7k to 44.7k:
-/// a recipient holding none of the output token yet costs 20k more, and USDC's proxy costs more
-/// than WETH. Set near the recurring case, so the fork test's cold first swap comes out slightly
-/// under and the warm ones slightly over.
+/// The pool's balance reads around the swap and the output transfer. 15.6k to 44.7k in the
+/// traces: a recipient holding none of the output token yet costs 17k more, and USDC's proxy
+/// costs more than WETH when the transaction has not called it yet.
 const SWAP_SETTLEMENT_GAS: u64 = 30_000;
 /// The swap callback paying the input token to the pool. The transfer alone is 8.9k in Base
 /// transaction `0x4cd896073e5de882cef0aca24962664f38b580835b73584903ddd6b215e4f82c` (block
@@ -532,7 +539,9 @@ impl AlgebraIntegralState {
         let mut current_liquidity = self.liquidity;
         let mut prev_tick = self.prev_initialized_tick(self.tick);
         let mut next_tick = self.next_initialized_tick(self.tick);
+        // `SWAP_BASE_GAS` covers the first step.
         let mut gas_used = SWAP_BASE_GAS.saturating_add(resolved_fee.gas);
+        let mut first_step = true;
         let tick_cross_gas =
             GAS_PER_INITIALIZED_TICK_CROSS.saturating_add(resolved_fee.plugin_gas_per_crossed_tick);
 
@@ -555,7 +564,10 @@ impl AlgebraIntegralState {
                 resolved_fee.fee,
             )?;
             current_price = movement.result_price;
-            gas_used = gas_used.saturating_add(GAS_PER_SWAP_MATH_STEP);
+            if !first_step {
+                gas_used = gas_used.saturating_add(GAS_PER_SWAP_MATH_STEP);
+            }
+            first_step = false;
 
             let paid = amount_to_i256(safe_add_u256(movement.input, movement.fee_amount)?)?;
             let received = amount_to_i256(movement.output)?;
@@ -1316,8 +1328,8 @@ mod tests {
         let fee_free = one_token() - one_token() * 3u32 / 1000u32;
         assert!(result.amount < fee_free);
         assert!(result.amount > &fee_free - &fee_free / 1000u32);
-        // No plugin: the swap frame, one step and the settlement.
-        assert_eq!(result.gas, BigUint::from(54_000u64 + 5_400 + 30_000 + 20_000));
+        // No plugin: the swap frame with its one step, the settlement and the callback.
+        assert_eq!(result.gas, BigUint::from(47_000u64 + 30_000 + 20_000));
         let new_state = result
             .new_state
             .as_any()
@@ -1471,6 +1483,21 @@ mod tests {
         assert_eq!(with_incentive, without_plugin + BigUint::from(ROBINHOOD_HOOK_GAS + 2 * 25_000));
     }
 
+    #[test]
+    fn each_crossed_tick_adds_a_crossing_and_a_step() {
+        let pool = two_range_pool(Chain::Robinhood, PluginSetup::default());
+
+        let err = pool
+            .get_amount_out(BigUint::from(10u64).pow(30), &token0(), &token1())
+            .expect_err("the price limit should be reached");
+        let SimulationError::InvalidInput(_, Some(partial)) = err else {
+            panic!("expected a partial result, got {err:?}");
+        };
+
+        // Three steps, to -600, to -1200 and on to the price limit; the frame covers the first.
+        assert_eq!(partial.gas, BigUint::from(47_000u64 + 2 * (22_000 + 5_400) + 30_000 + 20_000));
+    }
+
     /// A pool at price 1 whose one position, over [-60 * 400, 600], has an initialized tick with
     /// no net liquidity every 60 ticks below the price: 400 ticks to cross going down.
     fn many_tick_pool(chain: Chain, plugin: PluginSetup) -> AlgebraIntegralState {
@@ -1492,7 +1519,7 @@ mod tests {
         )
     }
 
-    /// The tick budget is 596 crossings without plugin gas, more than the pool has, and 311 when
+    /// The tick budget is 596 crossings without plugin gas, more than the pool has, and 312 when
     /// the farming incentive adds 25k to each.
     #[test]
     fn plugin_gas_per_crossed_tick_shortens_the_limits() {
@@ -1518,7 +1545,7 @@ mod tests {
 
         // Each step rounds down by less than a unit. Without plugin gas the walk reaches the
         // position's lower tick, the 400th.
-        assert!(farmed <= one_range(311) && farmed > one_range(311) - BigUint::from(311u32));
+        assert!(farmed <= one_range(312) && farmed > one_range(312) - BigUint::from(312u32));
         assert!(unfarmed <= one_range(400) && unfarmed > one_range(400) - BigUint::from(400u32));
     }
 
@@ -1946,7 +1973,7 @@ mod tests {
         assert_eq!(pool.fee(), 0.001);
         assert_eq!(
             quote.gas,
-            BigUint::from(54_000u64 + 5_400 + 30_000 + 20_000 + 67_000 + 9_000 + 44_000 + 3_000)
+            BigUint::from(47_000u64 + 30_000 + 20_000 + 67_000 + 9_000 + 44_000 + 3_000)
         );
     }
 
