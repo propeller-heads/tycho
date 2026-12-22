@@ -119,8 +119,8 @@ struct Cli {
     disable_pamm: bool,
 
     /// pAMM book feeds to run, comma-separated (e.g. metric,baibai,hanji,efficient-prop). Replaces
-    /// the default list (metric). BaiBai and Hanji run on Base only; ElFomoFi runs on Base, BSC and
-    /// Robinhood; LiquidFi runs on BSC and Base. All four read their books over --rpc-url.
+    /// the default list (metric). BaiBai and Hanji run on Base only; ElFomoFi runs on Base, BSC
+    /// and Robinhood; LiquidFi runs on BSC and Base. All four read their books over --rpc-url.
     /// efficient-prop (the Efficient PropAMM listing doors) runs on Ethereum, Base, BSC, Arbitrum
     /// and Robinhood, reads its books over --rpc-url, and takes its front, factory, desk contract
     /// code hash and front implementations from EFFICIENT_PROP_FRONT, EFFICIENT_PROP_FACTORY,

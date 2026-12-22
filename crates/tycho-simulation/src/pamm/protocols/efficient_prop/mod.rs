@@ -138,9 +138,9 @@
 //! them, at the same block:
 //! - a pool of version 1, 2 or 3 is served as it is, whatever it answers to the two hook views;
 //! - a pool of version 5 is served only where both views answer whole, it has no safety hook, and
-//!   it has no compliance hook that screens a swap: one of the full type whose mask names a
-//!   swap's caller or its recipient. A compliance hook that screens other actions alone, and one
-//!   that is a list of depositors, is asked by no swap, and its pool is served;
+//!   it has no compliance hook that screens a swap: one of the full type whose mask names a swap's
+//!   caller or its recipient. A compliance hook that screens other actions alone, and one that is a
+//!   list of depositors, is asked by no swap, and its pool is served;
 //! - a pool of any other version is not served, and neither is one whose version or hook view
 //!   fails, or answers anything but that view's own words, at that poll.
 //!

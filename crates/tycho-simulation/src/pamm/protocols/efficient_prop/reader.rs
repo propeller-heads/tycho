@@ -4752,8 +4752,8 @@ fn exact_words<const N: usize>(answer: &Call3Result) -> Option<[U256; N]> {
 /// or its recipient where its mask says. The pool's owner may set either at any time, so they
 /// are read with every sample of the door, at its block. A listing is quoted:
 /// - on a pool of code version 1, 2 or 3, whatever it answers to the two hook views;
-/// - on a pool of code version 5 whose `complianceConfig()` and `safetyHooks()` both answered
-///   whole and clean, naming no safety hook and no compliance hook that screens a swap.
+/// - on a pool of code version 5 whose `complianceConfig()` and `safetyHooks()` both answered whole
+///   and clean, naming no safety hook and no compliance hook that screens a swap.
 ///
 /// Anything else is no pool to quote on, for this read: any other version, a call that failed,
 /// an answer shorter or longer than the view's own, a hook that is no address, a mask or a hook
@@ -4771,12 +4771,11 @@ fn quotable_pool(views: &[Call3Result]) -> Result<u32, &'static str> {
     if version != HOOKED_POOL_VERSION {
         return Err("its pool's code version is not one this feed reads");
     }
-    let [hook, mask, hook_type] = exact_words::<3>(compliance)
-        .ok_or("its pool's compliance hook did not answer whole")?;
+    let [hook, mask, hook_type] =
+        exact_words::<3>(compliance).ok_or("its pool's compliance hook did not answer whole")?;
     let full = U256::from(COMPLIANCE_HOOK_FULL);
-    let clean = (hook >> 160usize).is_zero() &&
-        (mask >> COMPLIANCE_ACTIONS).is_zero() &&
-        hook_type <= full;
+    let clean =
+        (hook >> 160usize).is_zero() && (mask >> COMPLIANCE_ACTIONS).is_zero() && hook_type <= full;
     if !clean {
         return Err("its pool's compliance hook answered a word out of its range");
     }
