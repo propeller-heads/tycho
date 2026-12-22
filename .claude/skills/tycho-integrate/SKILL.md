@@ -123,14 +123,28 @@ knowledge base. If one seems necessary, ask the person. Two things are not relax
 temporary `skip_execution` of step 2, and the entries that register the new protocol in the harness
 (its state in `protocols/testing/src/state_registry.rs`, its executor in `src/execution.rs` with
 the runtime-bytecode fixture). Before every review and at the PR gate, show what
-changed in those places:
+changed in those places. `SINCE` is the commit of the last check, from NOTES.md, so that a test
+written on this branch and weakened later shows up; it is `origin/main` for the first check and at
+the PR gate.
 
 ```bash
-git -C TREE diff origin/main... -- .claude/ protocols/testing/ '*.yaml' \
-  | grep -nE '^[+-].*(skip_|tolerance|tvl_only|harness:|under_cap|kind:)'
+# Changed lines that match, under the name of their file.
+hits() {
+  RE="$1" awk '/^diff --git/ {f = $0; next} /^(---|[+][+][+]) / {next}
+    $0 ~ ENVIRON["RE"] {if (f) print f; f = ""; print}'
+}
+# The harness and the knowledge base: every change.
+git -C TREE diff SINCE... -- .claude/ protocols/testing/ ':!protocols/testing/fixtures/'
+# Test yamls: every removed line, and added skips, tolerances, limit kinds and modes.
+git -C TREE diff SINCE... -- 'protocols/substreams/**/integration_test*.yaml' \
+  | hits '^-|^[+].*(skip_|tolerance|tvl_only|harness:|balance_lens:|[^_a-z](kind|bps|wei):)'
+# Rust and Solidity tests: removed tests and assertions, added ignores.
+git -C TREE diff SINCE... -- '*.rs' '*.sol' \
+  | hits '^-.*(assert|ensure!|expectRevert|expectEmit|should_panic|#[[](tokio::)?test|function test)|^[+].*(#[[]ignore|vm[.]skip)'
 ```
 
-Any hit is the person's to approve.
+Show the person each hit, with its reason. A hit that only carries out what they already approved
+(a limit kind in SPEC.md, a harness registration) needs no second approval; every other hit does.
 
 ## 5. Final checks
 
