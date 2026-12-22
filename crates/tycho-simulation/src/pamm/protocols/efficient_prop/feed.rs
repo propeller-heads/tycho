@@ -1301,7 +1301,7 @@ impl EfficientPropBookAssembler {
     }
 
     /// What one whole `token` is worth in USD: one when it is a USD quote token, else
-    /// the rate at which a listing among `states` sells it for one.
+    /// the rate at which a listing among `states` trades it for one ([`quote_per_base`]).
     fn usd_per_token(&self, token: &Bytes, states: &[EfficientPropState]) -> Option<f64> {
         if self.usd_quote_tokens.contains(token) {
             return Some(1.0);
@@ -1313,35 +1313,36 @@ impl EfficientPropBookAssembler {
                     self.usd_quote_tokens
                         .contains(&state.quote_token.address)
             })
-            .find_map(|state| {
-                state
-                    .spot_price(&state.base_token, &state.quote_token)
-                    .ok()
-            })
+            .find_map(quote_per_base)
     }
 
     /// What one whole quote token of `state` is worth in USD where no listing prices it: its
-    /// base's worth ([`Self::usd_per_token`]) over the rate `state` itself trades the two at, the
-    /// bid's where it quotes, else the ask's. A listing quoted in a token no listing sells for a
-    /// USD quote token (wstETH/WETH beside wstETH/USDC) is priced so.
+    /// base's worth ([`Self::usd_per_token`]) over the rate `state` itself trades the two at
+    /// ([`quote_per_base`]). A listing quoted in a token no listing trades for a USD quote token
+    /// (wstETH/WETH beside wstETH/USDC) is priced so.
     fn usd_per_quote_through_base(
         &self,
         state: &EfficientPropState,
         states: &[EfficientPropState],
     ) -> Option<f64> {
         let usd_per_base = self.usd_per_token(&state.base_token.address, states)?;
-        let quote_per_base = state
-            .spot_price(&state.base_token, &state.quote_token)
-            .ok()
-            .or_else(|| {
-                let base_per_quote = state
-                    .spot_price(&state.quote_token, &state.base_token)
-                    .ok()?;
-                (base_per_quote > 0.0).then_some(1.0 / base_per_quote)
-            })?;
-        (quote_per_base > 0.0 && quote_per_base.is_finite())
-            .then_some(usd_per_base / quote_per_base)
+        Some(usd_per_base / quote_per_base(state)?)
     }
+}
+
+/// How many whole quote tokens `state` trades a whole base token for: its bid's rate where it
+/// quotes, else its ask's; `None` where neither gives a rate above zero.
+fn quote_per_base(state: &EfficientPropState) -> Option<f64> {
+    state
+        .spot_price(&state.base_token, &state.quote_token)
+        .ok()
+        .or_else(|| {
+            let base_per_quote = state
+                .spot_price(&state.quote_token, &state.base_token)
+                .ok()?;
+            (base_per_quote > 0.0).then_some(1.0 / base_per_quote)
+        })
+        .filter(|rate| *rate > 0.0 && rate.is_finite())
 }
 
 /// The protocol system a listing's book is published under: the fallback router's where its
