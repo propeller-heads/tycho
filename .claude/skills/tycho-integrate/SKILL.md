@@ -98,6 +98,10 @@ previous one is done:
    balances and attributes change; the encoder's output decodes in the executor. The range runs
    decode snapshots and never replay updates block by block, so these tests are the only check of
    that path.
+   The integration test yamls declare `harness: strict` when the protocol is new and has its own
+   executor. A fork follows the protocol it forks: strict if that protocol's test yamls are strict,
+   legacy (no `harness` key) if they are not. For example, a Uniswap V3 fork stays legacy as long as
+   `ethereum-uniswap-v3`'s test is. Record the mode and the reason in NOTES.md.
 2. Run the layer's checks until they pass: format, clippy and tests for the touched crates
    (`.claude/knowledge/rust.md` § Commands, `solidity.md` § Commands), the Substreams wasm build,
    and from the simulation layer on the protocol-testing range run on the spec's test range
@@ -114,11 +118,11 @@ previous one is done:
    person, with the findings and both sides' evidence.
 
 **Never relax a test** to make it pass: no `skip_*` flag, wider tolerance, removed assertion,
-`tvl_only`, changed limit kind, or change to `harness: strict`, the test harness or the knowledge
-base. If one seems necessary, ask the person. Two things are not relaxations: the temporary
-`skip_execution` of step 2, and the entries that register the new protocol in the harness (its
-state in `protocols/testing/src/state_registry.rs`, its executor in `src/execution.rs` with the
-runtime-bytecode fixture). Before every review and at the PR gate, show what
+`tvl_only`, changed limit kind, removed `harness: strict`, or change to the test harness or the
+knowledge base. If one seems necessary, ask the person. Two things are not relaxations: the
+temporary `skip_execution` of step 2, and the entries that register the new protocol in the harness
+(its state in `protocols/testing/src/state_registry.rs`, its executor in `src/execution.rs` with
+the runtime-bytecode fixture). Before every review and at the PR gate, show what
 changed in those places:
 
 ```bash
