@@ -294,6 +294,10 @@ sol! {
 /// it refused the size.
 pub(super) type Samples = Vec<(U256, Option<U256>)>;
 
+/// Contracts whose calls passed the node's gas on their own, the front with the listing its plans
+/// were of.
+type CallsOutOfGas = BTreeSet<(Address, Option<u32>)>;
+
 /// A credit listing's read: the least size of each side its credit route fills, and the gas
 /// configured for its fills.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1452,7 +1456,7 @@ pub(super) struct DoorsReader {
     next_request: Arc<Mutex<Option<NextRequest>>>,
     /// The contracts whose calls passed the node's gas on their own, the front with the listing
     /// its plans were of: each is warned of once (see [`Self::warn_out_of_gas`]).
-    out_of_gas: Arc<Mutex<BTreeSet<(Address, Option<u32>)>>>,
+    out_of_gas: Arc<Mutex<CallsOutOfGas>>,
 }
 
 impl DoorsReader {

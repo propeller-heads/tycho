@@ -56,6 +56,9 @@ enum LadderWire {
     Walked { points: Vec<(U256, U256)>, walk: SideWalk },
 }
 
+/// Neighbouring samples of a side, `(amount in, amount out)`, whose fills take one path.
+type Run = [(U256, U256)];
+
 /// The path a fill takes, which its gas follows: inside its pool's custody, or, on a credit
 /// listing, through the pool's credit route.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -187,7 +190,7 @@ impl Ladder {
 
     /// The samples custody fills and those the route does, either of them empty where the side has
     /// none.
-    fn runs(&self) -> (&[(U256, U256)], &[(U256, U256)]) {
+    fn runs(&self) -> (&Run, &Run) {
         let from = self
             .route_from
             .unwrap_or(self.points.len());
@@ -206,7 +209,7 @@ impl Ladder {
     }
 
     /// The most a solver is told `run` takes, the output quoted for it and the path of its fill.
-    fn sent(&self, run: &[(U256, U256)]) -> Option<(U256, U256, FillPath)> {
+    fn sent(&self, run: &Run) -> Option<(U256, U256, FillPath)> {
         let input = most_sent(run)?;
         let (output, path) = self.quote(input).ok()?;
         Some((input, output, path))
@@ -321,7 +324,7 @@ const LIMIT_MARGIN: u64 = 10_000;
 
 /// The most a solver is told a run of samples takes: one part in [`LIMIT_MARGIN`] under its
 /// largest, rounded down. `None` where that is under its smallest, or for no samples.
-fn most_sent(run: &[(U256, U256)]) -> Option<U256> {
+fn most_sent(run: &Run) -> Option<U256> {
     let (&(least, _), &(most, _)) = (run.first()?, run.last()?);
     let sent = most - most.div_ceil(U256::from(LIMIT_MARGIN));
     (sent >= least).then_some(sent)
