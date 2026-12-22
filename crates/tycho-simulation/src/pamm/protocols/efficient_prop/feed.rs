@@ -3663,21 +3663,34 @@ mod tests {
         assert!(books.is_empty());
     }
 
+    /// A floor above zero that every listing with a value clears: the test cbBTC, sold at WETH's
+    /// raw price, is worth millionths of a cent.
+    fn least_floor() -> BookFeedConfig {
+        BookFeedConfig { min_tvl_usd: 1e-9, ..book_config() }
+    }
+
     /// A book is valued in USD through its quote token: USDC at par, cbBTC through a listing
-    /// that sells it for USDC; one with no such listing is not published.
+    /// that sells it for USDC. One with no such listing has no value: it is published at a floor
+    /// of zero, which asks for none, and left out at any above.
     #[tokio::test]
     async fn a_book_needs_a_usd_value_to_clear_the_floor() {
         let mut weth_cbbtc = FakeListing::weth_usdc(1);
         weth_cbbtc.quote = cbbtc_address();
-        let node = FakeNode::new(vec![weth_cbbtc.clone()]);
+        let alone = || FakeNode::new(vec![weth_cbbtc.clone()]);
 
-        assert!(books(node).await.is_empty());
+        assert_eq!(books(alone()).await.len(), 1);
+        assert!(fetch(alone(), least_floor())
+            .await
+            .unwrap()
+            .is_empty());
 
         let mut cbbtc_usdc = FakeListing::weth_usdc(2);
         cbbtc_usdc.base = cbbtc_address();
+        let priced = FakeNode::new(vec![weth_cbbtc.clone(), cbbtc_usdc]);
         assert_eq!(
-            books(FakeNode::new(vec![weth_cbbtc, cbbtc_usdc]))
+            fetch(priced, least_floor())
                 .await
+                .unwrap()
                 .len(),
             2
         );
@@ -3700,7 +3713,9 @@ mod tests {
         ask_only.base = cbbtc_address();
         ask_only.bid = FakeSide::closed();
 
-        let books = books(FakeNode::new(vec![weth_cbbtc, ask_only])).await;
+        let books = fetch(FakeNode::new(vec![weth_cbbtc, ask_only]), least_floor())
+            .await
+            .unwrap();
 
         assert_eq!(books.len(), 2);
     }
@@ -5501,6 +5516,17 @@ mod tests {
             maps: Vec<serde_json::Value>,
             named: &[(u32, CreditGas)],
         ) -> HashMap<String, Book> {
+            books_at_floor(0.0, listings, maps, named).await
+        }
+
+        /// As [`books_naming`], of the books worth `min_tvl_usd` and over.
+        async fn books_at_floor(
+            min_tvl_usd: f64,
+            listings: Vec<FakeListing>,
+            maps: Vec<serde_json::Value>,
+            named: &[(u32, CreditGas)],
+        ) -> HashMap<String, Book> {
+            let config = BookFeedConfig { min_tvl_usd, ..ethereum_config() };
             let node = FakeNode::ethereum(listings)
                 .spawn()
                 .await;
@@ -5509,7 +5535,7 @@ mod tests {
                 servers.push(spawn_state_server(map).await);
             }
             let builder = named.iter().fold(
-                EfficientPropFeedBuilder::new(ethereum_config(), node.url(), ethereum_deployment())
+                EfficientPropFeedBuilder::new(config, node.url(), ethereum_deployment())
                     .without_fallback_router(),
                 |builder, &(listing, gas)| builder.credit_listing(listing, gas),
             );
@@ -5792,13 +5818,15 @@ mod tests {
 
         /// A listing quoted in a token no listing sells for a USD quote token is priced through
         /// its own base where another listing sells that for one, and served; with no listing
-        /// pricing its base either, it is left out.
+        /// pricing its base either, it is served at a floor of zero alone.
         #[rstest]
-        #[case::its_base_priced_beside_it(true, 2)]
-        #[case::alone(false, 0)]
+        #[case::its_base_priced_beside_it(true, 1.0, 2)]
+        #[case::alone(false, 1.0, 0)]
+        #[case::alone_at_a_floor_of_zero(false, 0.0, 1)]
         #[tokio::test]
         async fn a_listing_quoted_in_an_unpriced_token_is_priced_through_its_base(
             #[case] beside: bool,
+            #[case] min_tvl_usd: f64,
             #[case] served: usize,
         ) {
             // WETH/cbBTC at 0.03 cbBTC a WETH, 8 decimals.
@@ -5828,7 +5856,13 @@ mod tests {
                 desks.push((2, false));
             }
 
-            let books = credit_books(listings, vec![next_map(&desks)], &[]).await;
+            let books = books_at_floor(
+                min_tvl_usd,
+                listings,
+                vec![next_map(&desks)],
+                &[(1, named_gas()), (2, named_gas())],
+            )
+            .await;
 
             assert_eq!(books.len(), served);
             if beside {
