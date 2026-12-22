@@ -389,7 +389,8 @@ impl EfficientPropFeedBuilder {
 
     /// The USD stablecoins a book's liquidity is valued in, replacing the chain's curated set: a
     /// listing quoted in one is valued at its notional, one quoted in another token through a
-    /// listing that sells that token for one.
+    /// listing that trades that token, or its own base, for one. A listing none of them values
+    /// clears only a zero `min_tvl_usd`.
     pub fn usd_quote_tokens(mut self, usd_quote_tokens: HashSet<Bytes>) -> Self {
         self.usd_quote_tokens = usd_quote_tokens;
         self
@@ -1074,23 +1075,28 @@ impl EfficientPropBookAssembler {
             let (base, quote) = (&state.base_token.address, &state.quote_token.address);
             let system = protocol_system(state);
             let component_id = component_id(system, base, quote, &state.door);
-            let Some(usd_per_quote) = self
+            let usd_per_quote = self
                 .usd_per_token(quote, &states)
-                .or_else(|| self.usd_per_quote_through_base(state, &states))
-            else {
-                debug!(
-                    %component_id,
-                    "skipping listing, no listing prices its quote token or its base in a USD \
-                     quote token"
-                );
-                continue;
+                .or_else(|| self.usd_per_quote_through_base(state, &states));
+            let clears_min_tvl = match usd_per_quote {
+                Some(usd_per_quote) => {
+                    let notional =
+                        sim::to_human(&state.notional_in_quote(), state.quote_token.decimals);
+                    self.book_config
+                        .clears_min_tvl(notional * usd_per_quote, &component_id)
+                }
+                // Of no known worth: only a floor of zero asks for none.
+                None if self.book_config.min_tvl_usd <= 0.0 => true,
+                None => {
+                    debug!(
+                        %component_id,
+                        "skipping listing, no listing prices its quote token or its base in a USD \
+                         quote token"
+                    );
+                    false
+                }
             };
-            let tvl_usd = sim::to_human(&state.notional_in_quote(), state.quote_token.decimals) *
-                usd_per_quote;
-            if !self
-                .book_config
-                .clears_min_tvl(tvl_usd, &component_id)
-            {
+            if !clears_min_tvl {
                 continue;
             }
             let door = state.door.clone();
