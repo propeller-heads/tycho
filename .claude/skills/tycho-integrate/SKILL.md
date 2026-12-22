@@ -110,11 +110,13 @@ previous one is done:
    the execution layer, so at the simulation layer each expected component that is simulated sets
    `skip_execution: "the executor is added in the execution layer"`. The execution layer removes
    every one of them before its own range run. Commit.
-3. Run `/tycho-review` on the layer's commits, every round with the contract checks of
-   `.claude/knowledge/architecture.md` against DESIGN.md's agreements. Fix each finding, or dispute
-   it with evidence (test output, a block-pinned chain read, a file and line). A fix that touches
-   a boundary DESIGN.md names keeps its agreement and comes with a boundary test as in 1; one that
-   would change an agreement goes to the person first. Record both in NOTES.md.
+3. Run `/tycho-review <layer base>..integrate/<slug> --spec RUN/DESIGN.md`, where `<layer base>` is
+   the commit the layer started from (record it in NOTES.md). Tell the review which layer the range
+   holds, so that it does not report later layers as missing, and to run the contract checks of
+   `.claude/knowledge/architecture.md` against DESIGN.md's agreements in every round. Fix each
+   finding, or dispute it with evidence (test output, a block-pinned chain read, a file and line). A
+   fix that touches a boundary DESIGN.md names keeps its agreement and comes with a boundary test as
+   in 1; one that would change an agreement goes to the person first. Record both in NOTES.md.
 4. Repeat from 2, at most 3 review rounds per layer. Findings still open after that: ask the
    person, with the findings and both sides' evidence.
 
@@ -153,8 +155,8 @@ Show the person each hit, with its reason. A hit that only carries out what they
 2. The full protocol-testing range run passes on the spec's test range, with execution on (no
    `skip_execution`: the executor is in `EXECUTOR_MAPPING` with its runtime-bytecode fixture).
 3. Every proxy in SPEC.md still points at the implementation the spec recorded.
-4. A fresh `/tycho-review` of the whole branch, from a context that has not seen the build. A
-   blocking finding sends its layer back to step 4.
+4. A fresh `/tycho-review integrate/<slug> --spec RUN/DESIGN.md` of the whole branch, from a context
+   that has not seen the build. A blocking finding sends its layer back to step 4.
 
 ## 6. Gate: the PR
 
