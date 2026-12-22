@@ -4737,15 +4737,20 @@ const LENDER_LIVE: u8 = 1 << 0;
 const LENDER_FENCED: u8 = 1 << 1;
 const LENDER_IN_BAD_DEBT: u8 = 1 << 6;
 
+/// The bit of a lender's flags that says the pool may borrow from it.
+const LENDER_LENDS: u8 = 1 << 2;
+
 /// The kind of a Moolah lender (Lista), which gives no loan under a least size: a route that would
 /// borrow less reverts after a good quote.
 const LENDER_MOOLAH: u8 = 3;
 
 /// Whether a credit listing's routed sizes are quoted, from its pool's answers to its views
 /// ([`pool_views`]): the pool has a lender a route of the listing's pair may draw on, one that
-/// takes either of the tokens at `indices` and lends the other, and none of those is Moolah's. Not
-/// where which they are is not known: the pool has more than [`MAX_LENDERS`], or its count or a
-/// lender it counts did not answer whole. An id past the count reverts, so its answer is not read.
+/// takes either of the tokens at `indices` and lends the other, none of those is Moolah's, and no
+/// two of them lend to one of the pool's credit pairs: the pool then borrows from one of the two by
+/// the size, and the door may refuse a size between two it fills. Not where which they are is not
+/// known: the pool has more than [`MAX_LENDERS`], or its count or a lender it counts did not answer
+/// whole. An id past the count reverts, so its answer is not read.
 fn routable(views: &[Call3Result], (base, quote): (u8, u8)) -> bool {
     let Some([count, lenders @ ..]) = views.get(POOL_VIEWS..) else {
         return false;
@@ -4758,17 +4763,21 @@ fn routable(views: &[Call3Result], (base, quote): (u8, u8)) -> bool {
                 .map(whole::<venueInfoCall>)
                 .collect()
         });
-    let open: Vec<u8> = lenders
+    let open: Vec<_> = lenders
         .unwrap_or_default()
-        .iter()
+        .into_iter()
         .filter(|lender| {
             let pair = (lender.collIdx, lender.debtIdx);
             (pair == (base, quote) || pair == (quote, base)) &&
                 lender.flags & (LENDER_LIVE | LENDER_FENCED | LENDER_IN_BAD_DEBT) == LENDER_LIVE
         })
-        .map(|lender| lender.kind)
         .collect();
-    !open.is_empty() && !open.contains(&LENDER_MOOLAH)
+    let mut pairs = BTreeSet::new();
+    !open.is_empty() &&
+        open.iter().all(|lender| {
+            lender.kind != LENDER_MOOLAH &&
+                (lender.flags & LENDER_LENDS == 0 || pairs.insert(lender.pairId))
+        })
 }
 
 /// Why a listing on a pool is not quoted, from the pool's answers to its views ([`pool_views`]) at

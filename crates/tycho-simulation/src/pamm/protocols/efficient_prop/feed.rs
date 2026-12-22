@@ -3729,6 +3729,33 @@ mod tests {
         assert_eq!(views.load(Ordering::SeqCst), 2 + 9);
     }
 
+    /// The flags of a lender that is live and lends.
+    const LENDING: u8 = 0b101;
+
+    /// A pool that may borrow from two lenders on one of its pairs picks one by the size, and may
+    /// refuse a size between those the two fill: its credit listing is quoted what the pool's
+    /// custody pays alone. A second lender to the pair the other way round, or one that does not
+    /// lend, leaves no such choice.
+    #[rstest]
+    #[case::on_one_pair(FakeLender { flags: LENDING, ..FakeLender::of(2) }, false)]
+    #[case::on_the_pair_the_other_way_round(
+        FakeLender { flags: LENDING, pair: 1, tokens: (1, 0), ..FakeLender::of(2) },
+        true
+    )]
+    #[case::on_one_pair_and_not_lending(FakeLender::of(2), true)]
+    #[tokio::test]
+    async fn a_credit_listing_whose_pool_picks_between_two_lenders_is_quoted_custody_alone(
+        #[case] second: FakeLender,
+        #[case] routed: bool,
+    ) {
+        let first = FakeLender { flags: LENDING, ..FakeLender::of(0) };
+        let listing = credit_on(1, vec![first, second]);
+
+        let books = books(FakeNode::new(vec![listing.clone()])).await;
+
+        assert_eq!(routes(&books, &listing), routed);
+    }
+
     /// A route draws on the lenders to its listing's own pair, wherever that sits among its pool's
     /// tokens.
     #[rstest]

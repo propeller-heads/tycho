@@ -519,16 +519,18 @@ impl PoolView {
 pub(super) struct FakeLender {
     /// Its collateral and what it lends, as indices of the pool's tokens.
     pub tokens: (u8, u8),
+    /// The id of the pool's credit pair it lends to.
+    pub pair: u8,
     /// The kind of lender it is.
     pub kind: u8,
-    /// Its flags: bit 0 live, bit 1 fenced off, bit 6 in bad debt.
+    /// Its flags: bit 0 live, bit 1 fenced off, bit 2 lending, bit 6 in bad debt.
     pub flags: u8,
 }
 
 impl FakeLender {
     /// A live lender of `kind` to the pool's hook pair, its token 1 lent on its token 0.
     pub(super) fn of(kind: u8) -> Self {
-        Self { tokens: (0, 1), kind, flags: 1 }
+        Self { tokens: (0, 1), pair: 0, kind, flags: 1 }
     }
 
     /// What the pool answers to `venueInfo(uint8)` of it: its account, its pair's id, its
@@ -538,7 +540,7 @@ impl FakeLender {
         let (collateral, lent) = self.tokens;
         [
             U256::from_be_slice(Address::repeat_byte(0x1e).as_slice()),
-            U256::ZERO,
+            U256::from(self.pair),
             U256::from(collateral),
             U256::from(lent),
             U256::from(self.kind),

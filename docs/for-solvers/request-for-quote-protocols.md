@@ -436,7 +436,7 @@ Each figure is the least first fill in a fresh block measured of its kind, after
 The feed quotes past the pool's own tokens only where the pool has an open lender for the pair, and only as far as the door answers at the read:
 
 * **Another fill can come first.** If it takes the pool's own tokens before your swap lands, your swap goes through the lender at more gas, or reverts if the listing's credit path is off. If it repays the debt your swap would have repaid, the door can refuse the size (`NotEnoughDepth`) and your swap reverts.
-* **Lista's Moolah market refuses small loans.** The feed quotes a pool that borrows there from its own tokens only.
+* **Lista's Moolah market refuses small loans.** The feed quotes a pool that borrows there from its own tokens only. It does the same for a pool that may borrow from two lenders on one pair, since the door can refuse a size between two it fills.
 {% endhint %}
 
 {% hint style="warning" %}

@@ -496,8 +496,10 @@
 //! what it previews. The pool is asked for them beside every sample (`venueCount()` and
 //! `venueInfo(uint8)`), and the route is quoted only where they are at most eight and all answer
 //! whole, one at least that takes either of the listing's tokens and lends the other is live,
-//! neither fenced off nor in bad debt, and no such one is Moolah's (Lista, kind 3), which gives no
-//! loan under a least size: a route that borrows less reverts after a good quote.
+//! neither fenced off nor in bad debt, no such one is Moolah's (Lista, kind 3), which gives no
+//! loan under a least size, so a route that borrows less reverts after a good quote, and no two of
+//! them lend to one of the pool's credit pairs: the pool then borrows from one of the two by the
+//! size, and the door may refuse a size between two it fills.
 //!
 //! A size sampled inside custody fills through the route where another fill of the block takes the
 //! pool's balance first (the front routes what custody cannot pay), at several times the gas it was
