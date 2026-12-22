@@ -148,6 +148,7 @@ src/modules/       the pool modules, numbered by the stage of their first module
   4_store_pool_plugins.rs             each pool's plugin, and the reverse
   5_store_plugin_beacons.rs           beacon links, and what each pool carries
   6_map_protocol_changes.rs           everything above as BlockChanges, and the plugin wiring
+  fixtures/                           transactions recorded by record_transaction.py for its tests
 src/plugin/
   mod.rs           live_calls: the calls whose state changes were kept
   storage.rs       StorageField: slot, offset and width of one value, checked at compile time

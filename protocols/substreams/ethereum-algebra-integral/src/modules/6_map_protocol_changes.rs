@@ -695,6 +695,7 @@ fn event_attributes(ty: Typ) -> Vec<Attribute> {
 #[cfg(test)]
 mod tests {
     use hex_literal::hex;
+    use rstest::rstest;
     use substreams_ethereum::pb::eth::v2::CallType;
 
     use super::*;
@@ -745,24 +746,31 @@ mod tests {
         assert!(missing.contains("missing field `modules`"), "{missing}");
     }
 
+    const ETHEREUM_MANIFEST: &str = include_str!("../../ethereum-nami-v4.yaml");
+    const BASE_MANIFEST: &str = include_str!("../../base-nami-v4.yaml");
+    const ROBINHOOD_MANIFEST: &str = include_str!("../../robinhood-nami-v4.yaml");
+
+    /// The `map_protocol_changes` params a manifest sets.
+    fn manifest_params(name: &str, manifest: &str) -> Params {
+        let params = manifest
+            .lines()
+            .find_map(|line| {
+                line.trim()
+                    .strip_prefix("map_protocol_changes: ")
+            })
+            .unwrap_or_else(|| panic!("the {name} manifest sets no map_protocol_changes params"));
+        serde_qs::from_str(params.trim_matches('"'))
+            .unwrap_or_else(|error| panic!("the {name} manifest's params: {error}"))
+    }
+
     #[test]
     fn every_manifests_params_parse_and_name_indexed_modules() {
         for (name, manifest) in [
-            ("ethereum", include_str!("../../ethereum-nami-v4.yaml")),
-            ("base", include_str!("../../base-nami-v4.yaml")),
-            ("robinhood", include_str!("../../robinhood-nami-v4.yaml")),
+            ("ethereum", ETHEREUM_MANIFEST),
+            ("base", BASE_MANIFEST),
+            ("robinhood", ROBINHOOD_MANIFEST),
         ] {
-            let params = manifest
-                .lines()
-                .find_map(|line| {
-                    line.trim()
-                        .strip_prefix("map_protocol_changes: ")
-                })
-                .unwrap_or_else(|| {
-                    panic!("the {name} manifest sets no map_protocol_changes params")
-                });
-            let params: Params = serde_qs::from_str(params.trim_matches('"'))
-                .unwrap_or_else(|error| panic!("the {name} manifest's params: {error}"));
+            let params = manifest_params(name, manifest);
             modules_named(&params.modules)
                 .unwrap_or_else(|error| panic!("the {name} manifest's modules: {error}"));
         }
@@ -1006,13 +1014,29 @@ mod tests {
         }
     }
 
-    /// The two stores, and the attribute rows storage would hold for [`POOL`].
-    #[derive(Default)]
+    /// The stores, and the attribute rows storage would hold for `pool`, indexed with the
+    /// modules `modules` names.
     struct Indexed {
+        pool: [u8; 20],
+        modules: String,
         pool_plugins: MapStore,
         plugin_beacons: MapStore,
         beacon_pools: ListMapStore,
         rows: HashMap<String, Vec<u8>>,
+    }
+
+    impl Default for Indexed {
+        /// [`POOL`], indexed with the dynamic fee module only.
+        fn default() -> Self {
+            Self {
+                pool: POOL,
+                modules: "dynamic_fee".to_string(),
+                pool_plugins: MapStore::default(),
+                plugin_beacons: MapStore::default(),
+                beacon_pools: ListMapStore::default(),
+                rows: HashMap::new(),
+            }
+        }
     }
 
     impl Indexed {
@@ -1021,7 +1045,7 @@ mod tests {
         /// update and a deletion need it to be present.
         fn block(&mut self, transactions: Vec<Tx>) -> &mut Self {
             const ORDINALS_PER_TX: u64 = 100;
-            let modules = modules_named("dynamic_fee").expect("dynamic_fee is indexed");
+            let modules = modules_named(&self.modules).expect("the modules are indexed");
             let mut traces = Vec::new();
             let mut pool_events = Vec::new();
             for (index, mut transaction) in transactions.into_iter().enumerate() {
@@ -1041,7 +1065,7 @@ mod tests {
                 for (plugin, ordinal) in &transaction.names {
                     pool_events.push(PoolEvent {
                         log_ordinal: *ordinal,
-                        pool_address: POOL.to_vec(),
+                        pool_address: self.pool.to_vec(),
                         transaction: Some((&trace).into()),
                         typ: Some(Typ::Plugin(pool_event::Plugin { plugin: plugin.to_vec() })),
                     });
@@ -1071,7 +1095,7 @@ mod tests {
                     .into_iter()
                     .flat_map(|changes| changes.entity_changes)
                     .flat_map(|changes| {
-                        assert_eq!(changes.component_id, POOL.to_hex());
+                        assert_eq!(changes.component_id, self.pool.to_hex());
                         changes.attributes
                     });
                 for attribute in attributes {
@@ -1499,6 +1523,221 @@ mod tests {
     }
 
     /// A pool event in transaction `index`.
+    /// A pool on chain: the plugin it names, the beacon that plugin is bound to and the
+    /// implementation the beacon pointed at before a recorded transaction.
+    struct LivePool {
+        pool: [u8; 20],
+        plugin: [u8; 20],
+        beacon: [u8; 20],
+        implementation: [u8; 20],
+    }
+
+    /// Ethereum WETH/USDC pool, and the implementation its beacon pointed at from its creation to
+    /// block 26297415.
+    const ETHEREUM_WETH_USDC: LivePool = LivePool {
+        pool: hex!("152cfc187a0c0695eb946c3a2f0a8c6604f0026d"),
+        plugin: hex!("0927c89cbc9c029d376579b8484045514459cb60"),
+        beacon: hex!("44ce18e6e618a35f05ddd384571fc32b3fa0b879"),
+        implementation: hex!("6580d2f0bab746ae2e655f92e2207f7eb0a13788"),
+    };
+    /// Base USDC/ANTc pool, before the upgrade of 2026-11-28.
+    const BASE_USDC_ANTC: LivePool = LivePool {
+        pool: hex!("46a365ffdbd4247d12f77b0b6b8f354131f91055"),
+        plugin: hex!("7925cb290ec8e1a1f1274d611c76c12b339dbcc1"),
+        beacon: hex!("82e097c1cef63090c84c134563150705a8b84a74"),
+        implementation: hex!("d1dfa0aede1dd17153457d8d8c7c042b8e37a642"),
+    };
+    /// Base WETH/NAMI pool and its AntiSniper plugin, before the upgrade of 2026-11-28.
+    const BASE_WETH_NAMI: LivePool = LivePool {
+        pool: hex!("22c96e2873ac34462addf0160e1b69d3373c64ae"),
+        plugin: hex!("64fc0e1b9872bcb1786064c18aeef94a97f90b88"),
+        beacon: hex!("abb28b3e327c64956ba71511813ce2bcba5c359e"),
+        implementation: hex!("9c5d328a1bddb841e889d1976670f3c0c153d037"),
+    };
+    /// Robinhood pool of plugin `0xb0918bdd…bb8a`, before the upgrade of 2026-11-28.
+    const ROBINHOOD_POOL: LivePool = LivePool {
+        pool: hex!("d8b0966a7d4b62c96f841a5cf4db2130dba4d16a"),
+        plugin: hex!("b0918bddea10fcc127bbe816725b2be536cebb8a"),
+        beacon: hex!("33e837fae7ff82bd55f2da114f4f5a9f7471b9e3"),
+        implementation: hex!("1a2898f77957b9c5b7bafd29a2dafba4404b6874"),
+    };
+
+    impl Indexed {
+        /// `live.pool` indexed with the modules of `manifest`, following `live.plugin` as a pool
+        /// that named it in an earlier block does. The plugin's configuration is zero, as it is
+        /// before the recorded transactions write it.
+        fn following(live: &LivePool, manifest: &str) -> Self {
+            let mut indexed = Indexed {
+                pool: live.pool,
+                modules: manifest_params("recorded", manifest).modules,
+                ..Default::default()
+            };
+            let calls = vec![
+                beacon_proxy_constructor(&live.plugin, &live.beacon, 1),
+                implementation_read(&live.plugin, &live.beacon, &live.implementation),
+            ];
+            indexed.block(vec![Tx { calls, names: vec![(live.plugin, NAMING_ORDINAL)] }]);
+            indexed
+        }
+    }
+
+    fn fixture_bytes(hex: &str) -> Vec<u8> {
+        hex::decode(hex.trim_start_matches("0x")).expect("a fixture value is hex")
+    }
+
+    /// The call of `calls` to `address`, added when there is none.
+    fn call_of<'a>(calls: &'a mut Vec<eth::Call>, address: &str) -> &'a mut eth::Call {
+        let address = fixture_bytes(address);
+        let index = match calls
+            .iter()
+            .position(|call| call.address == address)
+        {
+            Some(index) => index,
+            None => {
+                calls.push(eth::Call {
+                    call_type: CallType::Call.into(),
+                    address,
+                    ..Default::default()
+                });
+                calls.len() - 1
+            }
+        };
+        &mut calls[index]
+    }
+
+    /// A transaction recorded by `fixtures/record_transaction.py`, as one call per address that
+    /// holds the address's logs and writes, numbered in the order the file lists them.
+    fn recorded(fixture: &str) -> Tx {
+        let mut calls = Vec::new();
+        for (ordinal, line) in (1u64..).zip(fixture.lines()) {
+            match line.split(' ').collect::<Vec<_>>()[..] {
+                ["tx", ..] => {}
+                ["log", _, address, topics, data] => {
+                    let log = eth::Log {
+                        address: fixture_bytes(address),
+                        topics: topics
+                            .split(',')
+                            .map(fixture_bytes)
+                            .collect(),
+                        data: fixture_bytes(data),
+                        ordinal,
+                        ..Default::default()
+                    };
+                    call_of(&mut calls, address)
+                        .logs
+                        .push(log);
+                }
+                ["write", address, slot, old, new] => {
+                    let change = eth::StorageChange {
+                        address: fixture_bytes(address),
+                        key: fixture_bytes(slot),
+                        old_value: fixture_bytes(old),
+                        new_value: fixture_bytes(new),
+                        ordinal,
+                    };
+                    call_of(&mut calls, address)
+                        .storage_changes
+                        .push(change);
+                }
+                _ => panic!("unrecognised fixture line: {line}"),
+            }
+        }
+        Tx { calls, names: Vec::new() }
+    }
+
+    /// The beacon upgrades on chain reach the pools bound to the upgraded beacon and change
+    /// nothing else they carry, while the other proxies upgraded in the same transaction are
+    /// ignored: two of Ethereum's, Base's other Nami beacon and one of Robinhood's.
+    #[rstest]
+    #[case::ethereum_26297415(
+        include_str!("fixtures/ethereum_26297415.txt"),
+        ETHEREUM_MANIFEST,
+        ETHEREUM_WETH_USDC,
+        hex!("7360c8207add8b8dd0332831a19c20bba6e3cabd")
+    )]
+    #[case::ethereum_26514189(
+        include_str!("fixtures/ethereum_26514189.txt"),
+        ETHEREUM_MANIFEST,
+        LivePool {
+            implementation: hex!("7360c8207add8b8dd0332831a19c20bba6e3cabd"),
+            ..ETHEREUM_WETH_USDC
+        },
+        hex!("5312f83b99f0055a9df784cab0d9a31d7f919d9e")
+    )]
+    #[case::base_63419965(
+        include_str!("fixtures/base_63419965.txt"),
+        BASE_MANIFEST,
+        BASE_USDC_ANTC,
+        hex!("1dec404fd7431b2a05b9c57600e44f2969a8cf2e")
+    )]
+    #[case::base_63419965_anti_sniper(
+        include_str!("fixtures/base_63419965.txt"),
+        BASE_MANIFEST,
+        BASE_WETH_NAMI,
+        hex!("5438f824dafcd2436020c880a9e0222617e29f80")
+    )]
+    #[case::robinhood_125065250(
+        include_str!("fixtures/robinhood_125065250.txt"),
+        ROBINHOOD_MANIFEST,
+        ROBINHOOD_POOL,
+        hex!("62930c50b0bb7f9942f6f448083340cfa265964c")
+    )]
+    fn recorded_beacon_upgrade_reaches_the_pools_bound_to_it(
+        #[case] fixture: &str,
+        #[case] manifest: &str,
+        #[case] live: LivePool,
+        #[case] upgraded_to: [u8; 20],
+    ) {
+        let mut indexed = Indexed::following(&live, manifest);
+        let mut before = indexed.rows.clone();
+        assert_eq!(before["plugin_impl"], live.implementation);
+
+        indexed.block(vec![recorded(fixture)]);
+
+        let mut after = indexed.rows.clone();
+        assert_eq!(after.remove("plugin_impl"), Some(upgraded_to.to_vec()));
+        before.remove("plugin_impl");
+        assert_eq!(after, before);
+    }
+
+    /// Block 60044639 on Base: the plugin of the USDC/ANTc pool is given the NYSE fee source, a
+    /// fee for each of its segments, a floor, a cap and a decay window, in one transaction.
+    #[test]
+    fn recorded_fee_source_reaches_the_pool() {
+        let mut indexed = Indexed::following(&BASE_USDC_ANTC, BASE_MANIFEST);
+
+        indexed.block(vec![recorded(include_str!("fixtures/base_60044639.txt"))]);
+
+        let fee_override: Vec<(&str, &[u8])> = indexed
+            .rows
+            .iter()
+            .filter(|(name, _)| name.starts_with("fee_override/"))
+            .map(|(name, value)| (name.as_str(), value.as_slice()))
+            .sorted()
+            .collect();
+        assert_eq!(
+            fee_override,
+            [
+                ("fee_override/cap", hex!("c350").as_slice()),
+                ("fee_override/decay_window", &hex!("00003840")),
+                ("fee_override/expires_at", &hex!("0000000000")),
+                ("fee_override/fee_one_for_zero", &hex!("0000")),
+                ("fee_override/fee_zero_for_one", &hex!("0000")),
+                ("fee_override/floor", &hex!("044c")),
+                ("fee_override/max_discount_bps", &hex!("0000")),
+                ("fee_override/premium_one_for_zero", &hex!("0000")),
+                ("fee_override/premium_zero_for_one", &hex!("0000")),
+                (
+                    "fee_override/segment_fees",
+                    &hex!("00000000000000000000000000000000177007080a28177012c00708044c0708")
+                ),
+                ("fee_override/source", &hex!("146669e5670c08730599ed8182ac979c5d04e5d2")),
+                ("fee_override/source_enabled", &hex!("01")),
+            ]
+        );
+        assert_eq!(indexed.rows["plugin_impl"], BASE_USDC_ANTC.implementation);
+    }
+
     fn pool_event(index: u32, pool: [u8; 20], ordinal: u64, typ: Typ) -> PoolEvent {
         PoolEvent {
             log_ordinal: ordinal,
