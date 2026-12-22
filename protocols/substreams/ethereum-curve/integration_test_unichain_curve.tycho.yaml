@@ -10,8 +10,11 @@ tests:
   - name: test_unichain_lido_wstETH_pool
     start_block: 31602922
     stop_block: 31602986
+    # Unichain nodes do not serve debug_storageRangeAt, which an account listed by its address alone
+    # needs. The test skips simulation, so the factory's storage is not read.
     initialized_accounts:
-      - 0x604388Bb1159AFd21eB5191cE22b4DeCdEE2Ae22
+      - address: "0x604388Bb1159AFd21eB5191cE22b4DeCdEE2Ae22" # factory
+        slots: []
     expected_components:
       - id: "0xbad024786995fa29bc6311c9454d377d3b73f576"
         tokens:
