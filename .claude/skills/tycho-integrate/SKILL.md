@@ -103,11 +103,11 @@ previous one is done:
    executor. A fork follows the protocol it forks: strict if that protocol's test yamls are strict,
    legacy (no `harness` key) if they are not. For example, a Uniswap V3 fork stays legacy as long as
    `ethereum-uniswap-v3`'s test is. Record the mode and the reason in NOTES.md.
-2. Run the layer's checks until they pass: format, clippy and tests for the touched crates
-   (`.claude/knowledge/rust.md` § Commands, `solidity.md` § Commands), the Substreams wasm build,
-   and from the simulation layer on the protocol-testing range run on the spec's test range
-   (`protocols/testing/README.md`). The executor does not exist before the execution layer, so at
-   the simulation layer each expected component that is simulated sets
+2. Run the layer's checks until they pass: the format, lint, build and test commands of the CI
+   workflows (`.github/workflows/`), narrowed to the touched crates, contracts and Substreams
+   packages (their wasm build included), and from the simulation layer on the protocol-testing range
+   run on the spec's test range (`protocols/testing/README.md`). The executor does not exist before
+   the execution layer, so at the simulation layer each expected component that is simulated sets
    `skip_execution: "the executor is added in the execution layer"`. The execution layer removes
    every one of them before its own range run. Commit.
 3. Run `/tycho-review` on the layer's commits, every round with the contract checks of
