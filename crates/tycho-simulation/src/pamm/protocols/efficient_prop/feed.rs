@@ -33,11 +33,10 @@ use crate::{
         },
         telemetry::{self, PollOutcome},
         walk::SideWalk,
-        EfficientPropDeployment, ARBITRUM_IMPLEMENTATION_CODEHASH, ASK_VALID_UNTIL_MS_ATTRIBUTE,
-        BASE_IMPLEMENTATION_CODEHASH, BID_VALID_UNTIL_MS_ATTRIBUTE, BNB_IMPLEMENTATION_CODEHASH,
-        BUILDER_DESK_CODEHASH, ETHEREUM_IMPLEMENTATION_CODEHASH, EXPECTED_GAS_ATTRIBUTE,
-        FALLBACK_PROTOCOL_SYSTEM, GAS_LIMIT_ADDITION_ATTRIBUTE, PAMM_ADDRESS_ATTRIBUTE,
-        PROTOCOL_SYSTEM, PROTOCOL_TYPE, QUOTE_LAYOUT_BUILDER, ROBINHOOD_IMPLEMENTATION_CODEHASH,
+        EfficientPropDeployment, ASK_VALID_UNTIL_MS_ATTRIBUTE, BID_VALID_UNTIL_MS_ATTRIBUTE,
+        BNB_IMPLEMENTATIONS, BUILDER_DESK_CODEHASH, ETHEREUM_IMPLEMENTATIONS,
+        EXPECTED_GAS_ATTRIBUTE, FALLBACK_PROTOCOL_SYSTEM, GAS_LIMIT_ADDITION_ATTRIBUTE,
+        PAMM_ADDRESS_ATTRIBUTE, PROTOCOL_SYSTEM, PROTOCOL_TYPE, QUOTE_LAYOUT_BUILDER,
         STORAGE_DESK_CODEHASH, TIP_CAP_WEI_ATTRIBUTE, VALID_FROM_BLOCK_ATTRIBUTE,
     },
     snapshot_feed::{
@@ -123,35 +122,47 @@ pub struct EfficientPropFeedBuilder {
 impl EfficientPropFeedBuilder {
     /// A feed of the front on Ethereum ([`EfficientPropDeployment::ethereum`]): `book_config` is
     /// Ethereum's and `rpc_url` an Ethereum node. What is left to set is where the next block's
-    /// state comes from ([`Self::state_urls`], one URL at least), whose listings to serve
-    /// ([`Self::with_approved_desks`]) and which price sources to approve
-    /// ([`Self::approved_price_sources`], none here until the deploy registers them): without the
-    /// first the feed does not build, and without the second it serves nothing. Every listing but
-    /// one with a credit mode settles through the fallback router unless
-    /// [`Self::without_fallback_router`] says otherwise.
+    /// state comes from ([`Self::state_urls`], one URL at least), the direct path
+    /// ([`Self::without_fallback_router`]), whose listings to serve
+    /// ([`Self::with_approved_desks`]) at what gas ([`Self::credit_listing`]) and which price
+    /// sources to approve ([`Self::approved_price_sources`], none by default). Without the first
+    /// two the feed does not build: the fallback router, Ethereum's default, is refused as
+    /// unmeasured on the front's implementation ([`Self::with_fallback_router`]). Without the
+    /// desks and the gas it serves nothing.
     ///
-    /// The preset is Ethereum's alone: it fails to build for any other chain, and pins the code
-    /// hash of Ethereum's implementation ([`Self::with_implementation_code_hashes`]). Its addresses
-    /// are placeholders until the deploy, and it does not build until then.
+    /// ```
+    /// # use tycho_simulation::{
+    /// #     book::BookFeedConfig,
+    /// #     pamm::protocols::efficient_prop::{EfficientPropFeed, EfficientPropFeedBuilder},
+    /// #     snapshot_feed::errors::FeedError,
+    /// # };
+    /// # fn feed(
+    /// #     book_config: BookFeedConfig,
+    /// #     rpc_url: String,
+    /// #     state_url: String,
+    /// # ) -> Result<EfficientPropFeed, FeedError> {
+    /// EfficientPropFeedBuilder::ethereum(book_config, rpc_url)
+    ///     .state_urls([state_url])
+    ///     .without_fallback_router()
+    ///     .build()
+    /// # }
+    /// ```
+    ///
+    /// The preset is Ethereum's alone: it fails to build for any other chain, and pins the runtime
+    /// code hash of each implementation it names ([`Self::with_implementation_code_hashes`]).
     pub fn ethereum(book_config: BookFeedConfig, rpc_url: String) -> Self {
         Self::new(book_config, rpc_url, EfficientPropDeployment::ethereum())
-            .with_implementation_code_hashes([bytes32(ETHEREUM_IMPLEMENTATION_CODEHASH)])
+            .with_implementation_code_hashes(code_hashes(ETHEREUM_IMPLEMENTATIONS))
             .preset_for(Chain::Ethereum)
     }
 
-    /// The same on Base ([`EfficientPropDeployment::base`]): Base reads no state URL, and a
-    /// listing is served there only where its gas is named ([`Self::credit_listing`]).
-    pub fn base(book_config: BookFeedConfig, rpc_url: String) -> Self {
-        Self::new(book_config, rpc_url, EfficientPropDeployment::base())
-            .with_implementation_code_hashes([bytes32(BASE_IMPLEMENTATION_CODEHASH)])
-            .preset_for(Chain::Base)
-    }
-
-    /// The same on BNB Chain ([`EfficientPropDeployment::bnb`]), as on Ethereum but for the gas,
-    /// named as on Base, valuing books in USD1 beside the chain's curated stablecoins.
+    /// The same on BNB Chain ([`EfficientPropDeployment::bnb`]), where every listing is sent
+    /// direct, valuing books in USD1 beside the chain's curated stablecoins. It names the front's
+    /// next implementation beside the one it runs (deployed, not live yet) and pins the code hash
+    /// of both, so the feed runs on when the front changes to it.
     pub fn bnb(book_config: BookFeedConfig, rpc_url: String) -> Self {
         let mut builder = Self::new(book_config, rpc_url, EfficientPropDeployment::bnb())
-            .with_implementation_code_hashes([bytes32(BNB_IMPLEMENTATION_CODEHASH)])
+            .with_implementation_code_hashes(code_hashes(BNB_IMPLEMENTATIONS))
             .preset_for(Chain::Bsc);
         builder
             .usd_quote_tokens
@@ -159,24 +170,33 @@ impl EfficientPropFeedBuilder {
         builder
     }
 
-    /// The same on Arbitrum ([`EfficientPropDeployment::arbitrum`]): Arbitrum uses packed storage
-    /// desks (`clockMode == 0`), reads no state URL, and serves a listing only where its gas is
+    /// A feed of the front `deployment` names, on `book_config`'s chain. Base, Arbitrum and
+    /// Robinhood have no preset and start here, from their chain's whole deployment, with no
+    /// quote layout; they take no state URL, and a listing is served there only where its gas is
     /// named ([`Self::credit_listing`]).
-    pub fn arbitrum(book_config: BookFeedConfig, rpc_url: String) -> Self {
-        Self::new(book_config, rpc_url, EfficientPropDeployment::arbitrum())
-            .with_implementation_code_hashes([bytes32(ARBITRUM_IMPLEMENTATION_CODEHASH)])
-            .preset_for(Chain::Arbitrum)
-    }
-
-    /// The same on Robinhood ([`EfficientPropDeployment::robinhood`]): Robinhood uses packed
-    /// storage desks (`clockMode == 0`), reads no state URL, and serves a listing only where its
-    /// gas is named ([`Self::credit_listing`]).
-    pub fn robinhood(book_config: BookFeedConfig, rpc_url: String) -> Self {
-        Self::new(book_config, rpc_url, EfficientPropDeployment::robinhood())
-            .with_implementation_code_hashes([bytes32(ROBINHOOD_IMPLEMENTATION_CODEHASH)])
-            .preset_for(Chain::Robinhood)
-    }
-
+    ///
+    /// ```
+    /// # use tycho_simulation::{
+    /// #     book::BookFeedConfig,
+    /// #     pamm::protocols::efficient_prop::{EfficientPropDeployment, EfficientPropFeedBuilder},
+    /// #     tycho_common::Bytes,
+    /// # };
+    /// # fn builder(
+    /// #     book_config: BookFeedConfig,
+    /// #     rpc_url: String,
+    /// #     (front, factory, implementation): (Bytes, Bytes, Bytes),
+    /// #     cell_codehash: Bytes,
+    /// # ) -> EfficientPropFeedBuilder {
+    /// let deployment = EfficientPropDeployment {
+    ///     quote_layout: None,
+    ///     front,
+    ///     factory,
+    ///     cell_codehash: Some(cell_codehash),
+    ///     implementations: vec![implementation],
+    /// };
+    /// EfficientPropFeedBuilder::new(book_config, rpc_url, deployment)
+    /// # }
+    /// ```
     pub fn new(
         book_config: BookFeedConfig,
         rpc_url: String,
@@ -346,7 +366,7 @@ impl EfficientPropFeedBuilder {
     /// finds on the allow-list has its code read once (`eth_getCode` at the poll's block, the
     /// first time it is found), and code hashing to none of these ends the feed: an address
     /// holds the same code on one chain for good, while one deployer's address may hold other
-    /// code on another chain. Each chain's preset pins its own implementation's hash.
+    /// code on another chain. Each preset pins the hash of every implementation it names.
     pub fn with_implementation_code_hashes(
         mut self,
         hashes: impl IntoIterator<Item = Bytes>,
@@ -733,7 +753,7 @@ impl EfficientPropFeedBuilder {
             .iter()
             .map(|implementation| address(implementation, "front implementation"))
             .collect::<Result<Vec<_>, _>>()?;
-        // A preset's placeholder, before the deploy it names: no front answers there.
+        // An address left unset: no front answers there.
         let (front, factory) = (address(front, "front")?, address(factory, "factory")?);
         if [front, factory]
             .iter()
@@ -742,7 +762,7 @@ impl EfficientPropFeedBuilder {
         {
             return Err(FeedError::InvalidInput(
                 "Efficient PropAMM front, factory or implementation is the zero address: a \
-                 preset of a deployment not made yet"
+                 deployment left unset"
                     .into(),
             ));
         }
@@ -867,6 +887,14 @@ fn checked_url(url: &str, what: &str) -> Result<Url, FeedError> {
 /// A hash as the builder takes it.
 fn bytes32(hash: B256) -> Bytes {
     Bytes::from(hash.0.to_vec())
+}
+
+/// The runtime code hashes of the implementations a preset names.
+fn code_hashes(implementations: &[(Address, B256)]) -> Vec<Bytes> {
+    implementations
+        .iter()
+        .map(|(_, hash)| bytes32(*hash))
+        .collect()
 }
 
 fn address(bytes: &Bytes, what: &str) -> Result<Address, FeedError> {
@@ -9256,59 +9284,46 @@ mod tests {
         }
     }
 
-    /// The presets of all five production chains, held to their deployments' records.
+    /// The Ethereum and BNB Chain presets, held to their deployments, and the fronts of Arbitrum
+    /// and Robinhood, built from the deployment a caller names.
     mod presets {
         use alloy::primitives::{address, b256, keccak256};
 
         use super::*;
         use crate::pamm::protocols::efficient_prop::{
-            state::GasChain, test_support::IMPLEMENTATION_CODE, PROPAMM_FRONT,
+            state::GasChain, test_support::IMPLEMENTATION_CODE,
         };
 
-        /// The presets name the deterministic cross-chain front proxy and the desk contract code
-        /// hashes the integration reads, the builder one on Ethereum and BNB Chain and the
-        /// provisional packed storage one on Base, Arbitrum and Robinhood; until each chain's
-        /// factory and implementation placeholders are filled they do not build.
+        /// The desk contract code hash the storage chains' fronts are held to is the packed
+        /// storage desks'.
         #[test]
-        fn the_presets_name_their_desks_and_wait_for_the_deploy() {
-            use crate::pamm::protocols::efficient_prop::{
-                BUILDER_DESK_CODEHASH, STORAGE_DESK_CODEHASH,
-            };
+        fn the_storage_desk_code_hash_is_the_packed_desks() {
             assert_eq!(
                 STORAGE_DESK_CODEHASH,
-                alloy::primitives::b256!(
-                    "ade6bed471ff001d34bbcfe90483318afba0d247129f26795e32f0c9817daef0"
-                )
+                b256!("ade6bed471ff001d34bbcfe90483318afba0d247129f26795e32f0c9817daef0")
             );
-            for (deployment, hash, layout) in [
-                (
-                    EfficientPropDeployment::ethereum(),
-                    BUILDER_DESK_CODEHASH,
-                    Some(QUOTE_LAYOUT_BUILDER),
-                ),
-                (EfficientPropDeployment::base(), STORAGE_DESK_CODEHASH, None),
-                (EfficientPropDeployment::bnb(), BUILDER_DESK_CODEHASH, Some(QUOTE_LAYOUT_BUILDER)),
-                (EfficientPropDeployment::arbitrum(), STORAGE_DESK_CODEHASH, None),
-                (EfficientPropDeployment::robinhood(), STORAGE_DESK_CODEHASH, None),
-            ] {
-                assert_eq!(deployment.front, bytes(PROPAMM_FRONT));
-                assert_eq!(deployment.cell_codehash, Some(bytes32(hash)));
-                assert_eq!(deployment.quote_layout.as_deref(), layout);
-            }
+        }
 
-            for (preset, chain) in [
-                (EfficientPropFeedBuilder::base as Preset, Chain::Base),
-                (EfficientPropFeedBuilder::arbitrum as Preset, Chain::Arbitrum),
-                (EfficientPropFeedBuilder::robinhood as Preset, Chain::Robinhood),
-            ] {
-                let config = BookFeedConfig { chain, ..book_config() };
-                let built = preset(config, "http://node".to_string()).build_path();
-                assert!(
-                    matches!(&built, Err(FeedError::InvalidInput(m)) if m.contains("zero address")),
-                    "{chain}: {:?}",
-                    built.err()
-                );
-            }
+        /// A deployment naming the zero address as its front, its factory or an implementation
+        /// does not build: no front answers there.
+        #[rstest]
+        #[case::front(EfficientPropDeployment { front: bytes(Address::ZERO), ..deployment() })]
+        #[case::factory(EfficientPropDeployment { factory: bytes(Address::ZERO), ..deployment() })]
+        #[case::implementation(EfficientPropDeployment {
+            implementations: vec![bytes(Address::ZERO)],
+            ..deployment()
+        })]
+        fn a_deployment_naming_the_zero_address_does_not_build(
+            #[case] unset: EfficientPropDeployment,
+        ) {
+            let built =
+                EfficientPropFeedBuilder::new(book_config(), "http://node".into(), unset).build();
+
+            assert!(
+                matches!(&built, Err(FeedError::InvalidInput(m)) if m.contains("zero address")),
+                "{:?}",
+                built.err()
+            );
         }
 
         /// The Ethereum and BNB Chain presets name their chain's deployment whole: the front's
@@ -9407,21 +9422,14 @@ mod tests {
         #[case::ethereum_on_base(EfficientPropFeedBuilder::ethereum as Preset, Chain::Base)]
         #[case::ethereum_on_bnb(EfficientPropFeedBuilder::ethereum as Preset, Chain::Bsc)]
         #[case::ethereum_on_arbitrum(EfficientPropFeedBuilder::ethereum as Preset, Chain::Arbitrum)]
-        #[case::base_on_ethereum(EfficientPropFeedBuilder::base as Preset, Chain::Ethereum)]
-        #[case::base_on_bnb(EfficientPropFeedBuilder::base as Preset, Chain::Bsc)]
-        #[case::base_on_robinhood(EfficientPropFeedBuilder::base as Preset, Chain::Robinhood)]
-        #[case::bnb_on_ethereum(EfficientPropFeedBuilder::bnb as Preset, Chain::Ethereum)]
-        #[case::bnb_on_base(EfficientPropFeedBuilder::bnb as Preset, Chain::Base)]
-        #[case::arbitrum_on_base(EfficientPropFeedBuilder::arbitrum as Preset, Chain::Base)]
-        #[case::arbitrum_on_robinhood(
-            EfficientPropFeedBuilder::arbitrum as Preset,
+        #[case::ethereum_on_robinhood(
+            EfficientPropFeedBuilder::ethereum as Preset,
             Chain::Robinhood
         )]
-        #[case::robinhood_on_base(EfficientPropFeedBuilder::robinhood as Preset, Chain::Base)]
-        #[case::robinhood_on_arbitrum(
-            EfficientPropFeedBuilder::robinhood as Preset,
-            Chain::Arbitrum
-        )]
+        #[case::bnb_on_ethereum(EfficientPropFeedBuilder::bnb as Preset, Chain::Ethereum)]
+        #[case::bnb_on_base(EfficientPropFeedBuilder::bnb as Preset, Chain::Base)]
+        #[case::bnb_on_arbitrum(EfficientPropFeedBuilder::bnb as Preset, Chain::Arbitrum)]
+        #[case::bnb_on_robinhood(EfficientPropFeedBuilder::bnb as Preset, Chain::Robinhood)]
         fn a_preset_does_not_build_for_another_chain(#[case] preset: Preset, #[case] chain: Chain) {
             let config = BookFeedConfig { chain, ..book_config() };
             let state_urls = ["http://state".to_string()]
@@ -9716,8 +9724,8 @@ mod tests {
             );
         }
 
-        /// A feed from the BNB Chain preset needs a state URL, approves no price source until the
-        /// deploy registers one, and values books in USD1 beside the chain's curated stablecoins.
+        /// A feed from the BNB Chain preset needs a state URL, approves no price source, and values
+        /// books in USD1 beside the chain's curated stablecoins.
         #[test]
         fn a_feed_from_the_bnb_preset_needs_a_state_url_and_values_usd1() {
             let config = BookFeedConfig { chain: Chain::Bsc, ..book_config() };

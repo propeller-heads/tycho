@@ -9,9 +9,9 @@
 //! where its maker's desk contract is approved
 //! ([`EfficientPropFeedBuilder::with_approved_desks`]), and only where its gas is named too
 //! ([`EfficientPropFeedBuilder::credit_listing`]): no fill of the front has been measured on
-//! Base, Arbitrum or Robinhood, so this crate charges no figure of its own there. Their fronts are
-//! [`EfficientPropDeployment::base`], [`EfficientPropDeployment::arbitrum`] and
-//! [`EfficientPropDeployment::robinhood`]: the path below runs in this module's offline tests.
+//! Base, Arbitrum or Robinhood, so this crate charges no figure of its own there. Their fronts
+//! have no preset: a caller names the chain's whole deployment to
+//! [`EfficientPropFeedBuilder::new`]. The path below runs in this module's offline tests.
 //!
 //! The front prices every listing on chain from what its operator last posted, so the
 //! feed does not model the front: it reads each door's own `quote` over JSON-RPC every poll, at
@@ -421,8 +421,9 @@
 //! pool's quote and the router's work), so a door fill spends about 49,000 to 128,000 more than it
 //! is charged. The router's other fallback protocols, and a door refusing sooner than `NoWord`,
 //! were not measured. Those figures are of an earlier build of the front: a feed through the
-//! router builds only for fronts in `FALLBACK_MEASURED_ON` (none yet). On this path a listing
-//! needs no measured or named figure. A listing with a credit mode is published direct, as
+//! router builds only for fronts in `FALLBACK_MEASURED_ON` (none yet, so the Ethereum preset
+//! builds `without_fallback_router()` alone until then). On this path a listing needs no
+//! measured or named figure. A listing with a credit mode is published direct, as
 //! [`PROTOCOL_SYSTEM`], whatever the builder says, and charged the gas named for it: the router's
 //! quote would run its route a second time, which that gas does not count. The fallback encoder
 //! needs the swap's `user_data` to name the pool to fall back on, so a caller that names none
@@ -756,10 +757,10 @@
 //! `efficient_prop_polls_total`.
 //!
 //! The front on BNB Chain is [`EfficientPropDeployment::bnb`], whose
-//! [`EfficientPropFeedBuilder::bnb`] approves no price source until the deploy registers one.
-//! tycho-execution runs no deployed `PropAMMExecutor` on BNB Chain, Arbitrum or Robinhood yet
-//! (pending deployment and `executor_addresses.json` entries), so books there are simulated and
-//! cannot be encoded until configured. The path runs in this module's offline tests.
+//! [`EfficientPropFeedBuilder::bnb`] approves no price source. tycho-execution runs no deployed
+//! `PropAMMExecutor` on BNB Chain, Arbitrum or Robinhood yet (pending deployment and
+//! `executor_addresses.json` entries), so books there are simulated and cannot be encoded until
+//! configured. The path runs in this module's offline tests.
 //!
 //! # The front's build
 //!
@@ -795,21 +796,19 @@
 //!
 //! The factory and the front are
 //! configured by the caller ([`EfficientPropDeployment`]), with the desk contract creation code
-//! hash. [`EfficientPropDeployment::ethereum`], [`EfficientPropDeployment::base`],
-//! [`EfficientPropDeployment::bnb`], [`EfficientPropDeployment::arbitrum`] and
-//! [`EfficientPropDeployment::robinhood`] hold each chain's front, and
-//! [`EfficientPropFeedBuilder::ethereum`], [`EfficientPropFeedBuilder::base`],
-//! [`EfficientPropFeedBuilder::bnb`], [`EfficientPropFeedBuilder::arbitrum`] and
-//! [`EfficientPropFeedBuilder::robinhood`] build on them, so a caller sets a node, its approved
-//! desks and price sources, on Ethereum and BNB Chain a state URL, and on Base, BNB Chain,
-//! Arbitrum and Robinhood each listing's gas. Their factory and implementation addresses are
-//! placeholders until each chain's deploy and code hashes are pinned, and they do not build until
-//! then. Each preset builds for its own chain alone and pins its chain's implementation code hash
+//! hash. [`EfficientPropDeployment::ethereum`] and [`EfficientPropDeployment::bnb`] hold those
+//! chains' front, factory and implementation, and [`EfficientPropFeedBuilder::ethereum`] and
+//! [`EfficientPropFeedBuilder::bnb`] build on them, so a caller sets a node, a state URL, its
+//! approved desks and price sources and each listing's gas, and on Ethereum sends the listings
+//! direct ([`EfficientPropFeedBuilder::without_fallback_router`]: the default there, the fallback
+//! router, does not build yet, see [On Ethereum](#on-ethereum)). Each preset builds for its own
+//! chain alone and pins the runtime code hash of each implementation it names
 //! ([`EfficientPropFeedBuilder::with_implementation_code_hashes`]): the first poll reads the code
-//! and ends the feed on any other. A feed built with [`EfficientPropFeedBuilder::new`] and
-//! no hash checks the implementation by its address alone. The feed checks that the
-//! factory serves that front and that the front's `CELL_CODEHASH` is the configured one: a mismatch
-//! ends the feed, so nothing is listed that cannot be simulated.
+//! and ends the feed on any other. Base, Arbitrum and Robinhood have no preset: a caller names
+//! the chain's whole deployment to [`EfficientPropFeedBuilder::new`], which with no code hash
+//! pinned checks the implementation by its address alone. The feed checks that the factory serves
+//! that front and that the front's `CELL_CODEHASH` is the configured one: a mismatch ends the
+//! feed, so nothing is listed that cannot be simulated.
 
 use alloy::primitives::{address, b256, Address, B256};
 use tycho_common::Bytes;
@@ -927,122 +926,65 @@ pub(super) const BUILDER_DESK_CODEHASH: B256 =
 pub(super) const STORAGE_DESK_CODEHASH: B256 =
     b256!("ade6bed471ff001d34bbcfe90483318afba0d247129f26795e32f0c9817daef0");
 
-/// Deterministic cross-chain `PropAMMFront` proxy address shared by all five supported chains
-/// (Ethereum, Base, BNB Chain, Arbitrum and Robinhood).
+/// The `PropAMMFront` proxy, at one address on Ethereum and BNB Chain.
 pub(super) const PROPAMM_FRONT: Address = address!("0000000000aA12e24c43369A03A4b916D3Cd7CED");
 
-/// The front proxy on Ethereum (`PROPAMM_FRONT`), and placeholders for its listing-door factory,
-/// implementation and implementation runtime code hash until pinned. A preset holding any zero
-/// address does not build ([`EfficientPropFeedBuilder::build`]).
-pub(super) const ETHEREUM_FRONT: Address = PROPAMM_FRONT;
-/// PLACEHOLDER, set once pinned: its listing-door factory on Ethereum.
-pub(super) const ETHEREUM_FACTORY: Address = Address::ZERO;
-/// PLACEHOLDER, set once pinned: its implementation on Ethereum, and that implementation's
+/// The listing-door factory on Ethereum.
+pub(super) const ETHEREUM_FACTORY: Address = address!("96aff8335B2Ad024557885e76338A519DE788e95");
+/// The front's implementations on Ethereum this integration was checked against, each with its
 /// runtime code hash, which [`EfficientPropFeedBuilder::with_implementation_code_hashes`] pins.
-pub(super) const ETHEREUM_IMPLEMENTATION: Address = Address::ZERO;
-pub(super) const ETHEREUM_IMPLEMENTATION_CODEHASH: B256 = B256::ZERO;
-/// The same four on Base (`clockMode == 2` via BaseTime, packed storage desks).
-pub(super) const BASE_FRONT: Address = PROPAMM_FRONT;
-pub(super) const BASE_FACTORY: Address = Address::ZERO;
-pub(super) const BASE_IMPLEMENTATION: Address = Address::ZERO;
-pub(super) const BASE_IMPLEMENTATION_CODEHASH: B256 = B256::ZERO;
-/// The same four on BNB Chain (450 ms blocks, supporting `clockMode == 0` whole seconds and
-/// BEP-706 `0x70` millisecond precompile `clockMode == 3`; builder desks).
-pub(super) const BNB_FRONT: Address = PROPAMM_FRONT;
-pub(super) const BNB_FACTORY: Address = Address::ZERO;
-pub(super) const BNB_IMPLEMENTATION: Address = Address::ZERO;
-pub(super) const BNB_IMPLEMENTATION_CODEHASH: B256 = B256::ZERO;
-/// The same four on Arbitrum (sub-second blocks (variable cadence, whole-second timestamp),
-/// `clockMode == 0`, provisional packed storage desks; not yet deployed; implementation hash not
-/// configured (zero placeholder refuses)).
-pub(super) const ARBITRUM_FRONT: Address = PROPAMM_FRONT;
-pub(super) const ARBITRUM_FACTORY: Address = Address::ZERO;
-pub(super) const ARBITRUM_IMPLEMENTATION: Address = Address::ZERO;
-pub(super) const ARBITRUM_IMPLEMENTATION_CODEHASH: B256 = B256::ZERO;
-/// The same four on Robinhood (sub-second blocks (variable cadence, whole-second timestamp),
-/// `clockMode == 0`, provisional packed storage desks; not yet deployed; implementation hash not
-/// configured (zero placeholder refuses)).
-pub(super) const ROBINHOOD_FRONT: Address = PROPAMM_FRONT;
-pub(super) const ROBINHOOD_FACTORY: Address = Address::ZERO;
-pub(super) const ROBINHOOD_IMPLEMENTATION: Address = Address::ZERO;
-pub(super) const ROBINHOOD_IMPLEMENTATION_CODEHASH: B256 = B256::ZERO;
+/// A feed runs through an upgrade of the front where the next implementation is named here
+/// beside the running one ahead of it: one more entry.
+pub(super) const ETHEREUM_IMPLEMENTATIONS: &[(Address, B256)] = &[(
+    address!("846F1436b049bbA0631B8CE17F9FDb7d47468a26"),
+    b256!("bc9a2a3b2eb0e4d085c64e29f336ad9d5efc26434400d23cbdba5c05077993cf"),
+)];
+/// The same two on BNB Chain: the implementation its front runs, then the next one, deployed,
+/// not live yet.
+pub(super) const BNB_FACTORY: Address = address!("96aff8335B2Ad024557885e76338A519DE788e95");
+pub(super) const BNB_IMPLEMENTATIONS: &[(Address, B256)] = &[
+    (
+        address!("B375Cd472B8a13Ef11446F5b28D4fE7723C204a3"),
+        b256!("a9a805ee7e6aebb3c8ad7da45b4c65f26c3da58ace6cf7eee05f66175a6bee91"),
+    ),
+    (
+        address!("b7F96016603788C16ed05E580B7c32B98a9e0ae5"),
+        b256!("5e13aa46e522ffd99d61110f3a98a0543b7220308cd1e4a47059c3dad0d76c98"),
+    ),
+];
 
 impl EfficientPropDeployment {
-    /// The front on Ethereum: its deterministic cross-chain proxy (`PROPAMM_FRONT`), listing-door
-    /// factory and implementation (factory/implementation placeholders until pinned, so the preset
-    /// does not build yet), the quote layout [`QUOTE_LAYOUT_BUILDER`] and the builder desk
-    /// contracts' code hash.
+    /// The front on Ethereum: its proxy, its listing-door factory, the implementations this
+    /// integration was checked against, the quote layout [`QUOTE_LAYOUT_BUILDER`] and the builder
+    /// desk contracts' code hash.
     ///
     /// The feed still checks each of them against the chain: the factory's `FRONT`, the front's
     /// `CELL_CODEHASH`, and at every poll the implementation the proxy runs, so after an upgrade
     /// of the front a feed built from this ends rather than quote an implementation it was not
-    /// checked against, until a release names the new one.
+    /// checked against, unless its release already names the new one.
     pub fn ethereum() -> Self {
-        Self::of(
-            ETHEREUM_FRONT,
-            ETHEREUM_FACTORY,
-            ETHEREUM_IMPLEMENTATION,
-            Some(QUOTE_LAYOUT_BUILDER),
-            BUILDER_DESK_CODEHASH,
-        )
-    }
-
-    /// The same on Base, with no quote layout (storage-lane chains read none) and the packed desk
-    /// contracts' code hash: its desk contracts keep each pair's quote in storage, where the doors
-    /// read it at any block.
-    pub fn base() -> Self {
-        Self::of(BASE_FRONT, BASE_FACTORY, BASE_IMPLEMENTATION, None, STORAGE_DESK_CODEHASH)
+        Self::builder_chain(ETHEREUM_FACTORY, ETHEREUM_IMPLEMENTATIONS)
     }
 
     /// The same on BNB Chain, as on Ethereum: each maker's quote reaches a block in an update
-    /// ahead of the fills that read it.
+    /// ahead of the fills that read it. It names the implementation the front runs and the next
+    /// one, deployed, not live yet, so a feed built from it runs on when the front changes to it.
     pub fn bnb() -> Self {
-        Self::of(
-            BNB_FRONT,
-            BNB_FACTORY,
-            BNB_IMPLEMENTATION,
-            Some(QUOTE_LAYOUT_BUILDER),
-            BUILDER_DESK_CODEHASH,
-        )
+        Self::builder_chain(BNB_FACTORY, BNB_IMPLEMENTATIONS)
     }
 
-    /// The same on Arbitrum, with no quote layout and the packed storage desk contracts' code hash
-    /// (`clockMode == 0` whole-second timestamp).
-    pub fn arbitrum() -> Self {
-        Self::of(
-            ARBITRUM_FRONT,
-            ARBITRUM_FACTORY,
-            ARBITRUM_IMPLEMENTATION,
-            None,
-            STORAGE_DESK_CODEHASH,
-        )
-    }
-
-    /// The same on Robinhood, with no quote layout and the packed storage desk contracts' code
-    /// hash (`clockMode == 0` whole-second timestamp).
-    pub fn robinhood() -> Self {
-        Self::of(
-            ROBINHOOD_FRONT,
-            ROBINHOOD_FACTORY,
-            ROBINHOOD_IMPLEMENTATION,
-            None,
-            STORAGE_DESK_CODEHASH,
-        )
-    }
-
-    fn of(
-        front: Address,
-        factory: Address,
-        implementation: Address,
-        quote_layout: Option<&str>,
-        cell_codehash: B256,
-    ) -> Self {
+    /// The front of a chain whose builders land the makers' updates, behind `factory` and on
+    /// any of `implementations`.
+    fn builder_chain(factory: Address, implementations: &[(Address, B256)]) -> Self {
         Self {
-            quote_layout: quote_layout.map(str::to_string),
-            front: Bytes::from(front.0.to_vec()),
+            quote_layout: Some(QUOTE_LAYOUT_BUILDER.to_string()),
+            front: Bytes::from(PROPAMM_FRONT.0.to_vec()),
             factory: Bytes::from(factory.0.to_vec()),
-            cell_codehash: Some(Bytes::from(cell_codehash.0.to_vec())),
-            implementations: vec![Bytes::from(implementation.0.to_vec())],
+            cell_codehash: Some(Bytes::from(BUILDER_DESK_CODEHASH.0.to_vec())),
+            implementations: implementations
+                .iter()
+                .map(|(implementation, _)| Bytes::from(implementation.0.to_vec()))
+                .collect(),
         }
     }
 }
