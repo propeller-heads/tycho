@@ -12,11 +12,13 @@ use crate::{
 /// The door's quotes on one side at increasing input sizes: `(amount in, amount out)`, strictly
 /// increasing in both. Empty where the side quoted nothing.
 ///
-/// Between two neighbouring samples it quotes their chord, rounded down, which is a lower bound
-/// on the fill wherever the output is concave in the input. The door rounds each output down, so
-/// the samples of a concave output can show a chord a little steeper than the one before it; past
-/// what that rounding explains, the output is not concave there, and the stretch quotes the
-/// smaller sample's output instead, which an output that grows with the input never undercuts.
+/// Between two neighbouring samples it quotes their chord, rounded down, at [`MAX_LEVEL_ENDS`]
+/// units of input less than the amount: the most the front's rounding of each level's input can
+/// take between them. That is a lower bound on the fill wherever the output is concave in the
+/// input but for that rounding. The door rounds each output down too, so the samples of such an
+/// output can show a chord a little steeper than the one before it; past what the two roundings
+/// explain, the output is not concave there, and the stretch quotes the smaller sample's output
+/// instead, which an output that grows with the input never undercuts.
 ///
 /// On a credit listing the samples are two runs: the sizes its pool's custody fills, then the
 /// sizes its credit route fills, each at the door's own quote. The output may step where the
@@ -284,7 +286,8 @@ impl Ladder {
         }
         // The run is below the stretch's input, so the rise is below its output and cannot
         // overflow; were it to fail, the stretch's lower output is still a floor on the fill.
-        Ok((mul_div(amount_in - a0, o1 - o0, a1 - a0).map_or(o0, |rise| o0 + rise), path))
+        let bought = (amount_in - a0).saturating_sub(U256::from(MAX_LEVEL_ENDS));
+        Ok((mul_div(bought, o1 - o0, a1 - a0).map_or(o0, |rise| o0 + rise), path))
     }
 }
 
