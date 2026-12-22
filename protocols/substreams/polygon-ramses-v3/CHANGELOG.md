@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.2.0
+
+- Follow the pools' balances through the tokens' `Transfer` events (and WETH's `Deposit` and
+  `Withdrawal`) instead of the amounts in the pools' events. A pool can receive more than its `Swap`
+  reports, and tokens sent to it directly emit no pool event, so the balances drifted from
+  `balanceOf`. Balances that change without a `Transfer`, such as a rebase, are still missed.
+
+  **Requires a full resync** on every chain: the balances accumulate from the first block.
+
 ## v0.1.2
 
 - Add Arbitrum support via a third manifest, `arbitrum-ramses-v3.yaml`. The wasm is
