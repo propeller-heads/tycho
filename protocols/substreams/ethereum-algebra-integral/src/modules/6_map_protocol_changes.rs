@@ -240,7 +240,9 @@ fn created_pools_create_their_attributes(mut changes: TransactionChanges) -> Tra
 /// oracle is only initialized once the pool is, and a trace before that reverts. `setPlugin`
 /// resets the config to zero, so a new plugin always gets a `PluginConfig` of its own. When the
 /// trace fails, as for a plugin that refuses swaps until a start time, the indexer writes
-/// `paused = 2` on the pool, and nothing clears it.
+/// `paused = 2` on the pool, and nothing clears it. A contract the plugin starts calling after
+/// its last trace, such as a fee source turned on later, is not traced: see "VM quotes and the
+/// DCI trace" in the README.
 fn add_pool_event_changes(
     transaction_changes: &mut HashMap<u64, TransactionChangesBuilder>,
     pool_events: Vec<PoolEvent>,

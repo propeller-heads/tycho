@@ -306,7 +306,46 @@ Tests an adopter ships:
 | Module storage layout | fixed in `src/plugin/modules/` | a new implementation that moves a module's slots or repacks a word needs a new table entry, a new spkg and a resync; until then the old attributes go stale |
 | The beacon a plugin is bound to | the plugin's later `BeaconUpgraded` logs, read with `plugin_implementation` | as for a beacon upgrade |
 | A pool's plugin address | the pool's `Plugin` event | a plugin created before the transaction that names it leaves the pool without its attributes, so it is quoted only through the VM |
-| Contracts a plugin calls in `beforeSwap` (DCI chains, VM handler) | the trace of the `beforeSwap` entrypoint, registered when the pool enables the hook | the indexer does not retrace an entrypoint whose trace succeeded, so a plugin that starts calling another contract later (a fee source enabled after the first trace) fails its VM quotes with a missing account until the entrypoint is traced again. The first trace did not read the slot naming the new contract, so a write to it is no retrigger, and the same trace parameters are not traced twice. The entrypoint is traced again only when a slot the trace read and that holds an address changes (the plugin's beacon on a rebind, the beacon's implementation on an upgrade), or when the pool names a new plugin. Native handlers do not need the contract |
+| Contracts a plugin calls in `beforeSwap` (DCI chains, VM handler) | the trace of the `beforeSwap` entrypoint, registered when the pool enables the hook | a contract the plugin starts calling after its last trace, and a pool whose trace failed, are not quoted: see [VM quotes and the DCI trace](#vm-quotes-and-the-dci-trace) |
 | Nami's fee source contracts | not indexed: simulation ports them and looks them up by the address in `fee_override/source` | a new source contract needs a simulation entry before a pool is pointed at it |
 
 A DEX opens the registry PR for a new implementation before it upgrades its beacon.
+
+## VM quotes and the DCI trace
+
+On Ethereum, the one chain whose indexer runs the DCI, a pool is quoted through the VM when its
+plugin's implementation has no native handler, or when the pool carries none of its plugin's
+attributes (a plugin created before the transaction that names it). The VM holds only the
+accounts the DCI recorded while tracing the plugin's `beforeSwap`, so two cases leave such a
+pool unquoted. Pools quoted by a native handler are unaffected: the handlers port Nami's fee
+sources and read no traced account.
+
+**A contract the plugin starts calling after its last trace.** The only such contract today is a
+Nami fee source: `_swapFee` calls it on every swap once `fee_override/source_enabled` is set,
+and never before. The DCI traces an entrypoint again only when a slot the last trace read, and
+that holds an address the trace called, changes: the plugin's beacon on a rebind, or the
+beacon's implementation on an upgrade. Turning a source on writes a slot that holds no address,
+and trace parameters already traced are not traced twice, so nothing retraces. The pool's VM
+quotes then fail with a missing account until the beacon is upgraded or rebound, or the pool
+names a new plugin. A source turned on before the beacon's last upgrade was in that upgrade's
+trace and is not affected. Pools do turn sources on after creation: the Base pool
+`0x46a365ffdbd4247d12f77b0b6b8f354131f91055` did at block 60044639.
+
+Every Nami implementation on Ethereum has a native handler today, so this is reached only by a
+pool whose plugin the package does not follow, or by any pool between a beacon upgrade to an
+implementation without a registry entry and that entry's release.
+
+**A pool whose trace failed.** When the traced `beforeSwap` reverts, as it does for a plugin that
+refuses swaps until a start time, the indexer writes `paused = 2` on the pool and records no
+accounts. It traces the same parameters again the next times the pool's state or balances
+change, up to five times; a retry that succeeds records the accounts but leaves `paused = 2`,
+which nothing clears. Clients do not act on the attribute today; a client that filters on it
+would drop the pool.
+
+Neither case is handled in the package. Registering further `beforeSwap` trace parameters when a
+plugin writes its fee source, as proposed in review, would reach only plugins the package
+follows, since it decodes no writes of the others, and a trace that reverts at that block (swaps
+not open yet, an override whose discount exceeds 100%) would write `paused = 2` on a pool that
+was being quoted. Tracing the source contract itself (`segmentAt` at a fixed time) on any
+plugin's write to the source slot would avoid both. Either changes the package's output and
+needs a resync once the package has synced.

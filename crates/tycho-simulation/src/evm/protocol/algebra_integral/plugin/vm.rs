@@ -9,9 +9,11 @@
 //! write anywhere. Its gas is a fixed estimate.
 //!
 //! The engine holds only the accounts the indexer traced `beforeSwap` into, so a plugin that
-//! starts calling another contract after its first trace (a fee source enabled later, say) fails
-//! every quote with a missing account until its entrypoint is traced again. The upgrade boundary
-//! of `protocols/substreams/ethereum-algebra-integral/README.md` says what retraces it.
+//! starts calling another contract after its last trace (a fee source enabled later, say) fails
+//! every quote with a missing account until its entrypoint is traced again, and a pool whose
+//! trace failed has no accounts at all. "VM quotes and the DCI trace" in
+//! `protocols/substreams/ethereum-algebra-integral/README.md` says when each happens and what
+//! retraces a pool.
 
 use alloy::{
     core::sol,
