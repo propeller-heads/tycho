@@ -362,6 +362,11 @@ impl EfficientPropFeedBuilder {
         self
     }
 
+    /// Pool code versions whose pools are read as version 5's are.
+    pub fn pool_versions_read_as_5(self, _versions: impl IntoIterator<Item = u32>) -> Self {
+        self
+    }
+
     /// The desk contracts whose listings are served, replacing any given before. Anyone can
     /// reserve a listing and post quotes to it, so a listing is served only where its maker's
     /// desk contract (the front's `deskCellOf` of the listing's desk id) is one of these. Empty by
@@ -4540,6 +4545,90 @@ mod tests {
         let builder = unnamed_builder("http://node".to_string()).approved_safety_hooks(hooks);
 
         assert_refused(builder, reason);
+    }
+
+    /// Listing `id` on a pool of version 6 with the safety hooks [`HOOKS`].
+    fn version_6(id: u32) -> FakeListing {
+        FakeListing { pool_code_version: Some(6), ..hooked(id, &HOOKS) }
+    }
+
+    /// The class gas figure of a pool of version 6's hook pair: 110,000 selling base and 112,000
+    /// buying it.
+    fn class_of_6() -> (u32, PairPlace, DirectionGas) {
+        (6, PairPlace::HookPair, direction_gas(110_000, 112_000))
+    }
+
+    /// A pool of a later version is dark, its hooks approved and its listing's gas named, until
+    /// the caller has its version read as 5 is. It is then quoted, charged its own version's
+    /// class figure and its hooks' on top, and a pool of a version not named stays dark.
+    #[tokio::test]
+    async fn a_pool_of_a_later_version_is_quoted_once_it_is_read_as_5() {
+        let other = FakeListing { pool_code_version: Some(7), ..version_6(3) };
+        let server = FakeNode::new(vec![hooked(1, &HOOKS), version_6(2), other])
+            .spawn()
+            .await;
+        let builder = || hooks_builder(server.url()).credit_listing(3, named_gas());
+
+        let unnamed = builder().credit_listing(2, named_gas());
+        assert_eq!(quoted_by(&known_source(unnamed)).await, ids([1]));
+
+        let source = known_source(
+            builder()
+                .class_gas([class_of(5), class_of_6()])
+                .pool_versions_read_as_5([6]),
+        );
+        let books = source.fetch().await.unwrap().books;
+
+        assert_eq!(ids_of(&books), ids([1, 2]));
+        assert_eq!(least_charges(state_of(&books, 2)), [170_000u64, 172_000].map(BigUint::from));
+    }
+
+    /// A pool of a version read as 5 is refused by version 5's rule: where a hook view does not
+    /// answer whole, a compliance hook screens swaps or a safety hook is not approved.
+    #[rstest]
+    #[case::the_compliance_hook_failing(|pool: &mut FakeListing| {
+        pool.pool_answers = vec![(PoolView::ComplianceConfig, None)];
+    })]
+    #[case::the_safety_hooks_failing(|pool: &mut FakeListing| {
+        pool.pool_answers = vec![(PoolView::SafetyHooks, None)];
+    })]
+    #[case::the_safety_hooks_over_long(|pool: &mut FakeListing| {
+        pool.pool_answers =
+            vec![(PoolView::SafetyHooks, Some(answer(&[word(32), word(0), word(0)])))];
+    })]
+    #[case::a_hook_screening_swaps(|pool: &mut FakeListing| {
+        pool.compliance = (HOOK, SWAP_CALLER, FULL);
+    })]
+    #[case::a_safety_hook_not_approved(|pool: &mut FakeListing| pool.safety_hooks.push(HOOK))]
+    #[tokio::test]
+    async fn a_pool_read_as_5_is_refused_as_version_5_is(#[case] change: fn(&mut FakeListing)) {
+        let mut refused = version_6(2);
+        change(&mut refused);
+        let server = FakeNode::new(vec![version_6(1), refused])
+            .spawn()
+            .await;
+
+        let source = known_source(
+            hooks_builder(server.url())
+                .class_gas([class_of_6()])
+                .pool_versions_read_as_5([6]),
+        );
+
+        assert_eq!(quoted_by(&source).await, ids([1]));
+    }
+
+    /// The builder refuses to read as 5 a version it reads already, 0, and one named twice.
+    #[rstest]
+    #[case::version_0(vec![0])]
+    #[case::version_1(vec![1])]
+    #[case::version_2(vec![2])]
+    #[case::version_3(vec![3])]
+    #[case::version_5(vec![5])]
+    #[case::named_twice(vec![6, 6])]
+    fn the_builder_refuses_a_version_it_cannot_read_as_5(#[case] versions: Vec<u32>) {
+        let builder = unnamed_builder("http://node".to_string()).pool_versions_read_as_5(versions);
+
+        assert_refused(builder, "read as 5");
     }
 
     /// A door is where its code lands under the configured factory and its listing id, whatever
