@@ -1,7 +1,7 @@
 specVersion: v0.1.0
 package:
   name: "ethereum_sfraxeth"
-  version: v0.1.1
+  version: v0.1.3
 
 protobuf:
   files:
@@ -26,7 +26,7 @@ modules:
       - params: string
       - source: sf.ethereum.type.v2.Block
     output:
-      type: proto:tycho.evm.v1.GroupedTransactionProtocolComponents
+      type: proto:tycho.evm.v1.BlockTransactionProtocolComponents
     doc: |
       param is the address without the 0x prefix of the sfrax vault you want to track
 

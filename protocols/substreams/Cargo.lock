@@ -1323,7 +1323,7 @@ dependencies = [
 
 [[package]]
 name = "ethereum-sfraxeth"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "ethabi 17.2.0",
