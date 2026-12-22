@@ -19,7 +19,7 @@ pub(super) const POLLS: &str = "efficient_prop_polls_total";
 /// read is not yet a book: one that fills nothing publishes none.
 pub(super) const LISTINGS_COVERED: &str = "efficient_prop_listings_covered_total";
 /// Counter, label `reason`, one of [`NotCovered`]. Incremented once per poll and listing the
-/// front has reserved that the poll's read leaves out before its door is sampled, on a chain
+/// front has reserved that the poll's read leaves out, on a chain
 /// whose builders land makers' updates. The reasons follow the read's order: what the first
 /// request rules out (`desk_not_approved`, `no_gas`, `credit_mode`, `tip_cap_under_floor`), a
 /// token the feed was not given (`unknown_token`), then the next block's state (`no_entry` is a
@@ -142,8 +142,10 @@ pub(super) enum NotCovered {
     /// See [`NotTaken::OtherAnswer`].
     OtherAnswer,
     /// A state answer covers it, and the read holds no door of it: it has no door yet, its door
-    /// does not answer as this front's, or its record rules it out (a price source not approved,
-    /// a tied listing, a session with a closed phase, a word of it unread).
+    /// does not answer as this front's, its record rules it out (a price source not approved,
+    /// a tied listing, a session with a closed phase, a word of it unread), or its pool is not
+    /// one to quote on (a code version not read here, a hook a fill asks, a hook view that did
+    /// not answer whole).
     NotOpened,
 }
 
@@ -203,7 +205,9 @@ impl NotCovered {
                 "the answer with its update does not write a price contract it reads"
             }
             Self::OtherAnswer => "slots it reads are taken from another answer",
-            Self::NotOpened => "its door is not open, or its record rules it out",
+            Self::NotOpened => {
+                "its door is not open, its record rules it out, or its pool is not one to quote on"
+            }
         }
     }
 }

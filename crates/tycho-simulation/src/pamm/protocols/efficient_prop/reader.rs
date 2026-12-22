@@ -16,7 +16,8 @@
 //! again under block overrides at the end of the book's life, on a listing reading a guarded
 //! source at each block of its lane's hold, and on a listing that reads a price print, whether the
 //! door still fills each side's smallest and largest size at the last block of each second between
-//! (see [`DoorsReader::sample`]); it asks a guarded source's lane its hold the first time. Calls to
+//! (see [`DoorsReader::sample`]); it asks a guarded source's lane its hold the first time, and
+//! each listing's pool its code version and its hooks at the block ([`quotable_pool`]). Calls to
 //! the doors may fail (a door refuses a size by reverting), so each is allowed to; the calls of a
 //! batch are split over several `aggregate3` calls so that none needs more gas than a node grants
 //! one `eth_call`.
@@ -362,8 +363,9 @@ pub(super) struct DoorRead {
     /// the pool's balance of it from zero, which costs more (see `FIRST_BALANCE_WRITE_GAS` in
     /// `state.rs`). False where the balance was not read.
     pub pool_lacks: (bool, bool),
-    /// The listing pool's on-chain `poolCodeVersion()`, keying class gas figures (`state.rs`);
-    /// `None` where the call was not answered (fails closed unless explicit listing gas is set).
+    /// The listing pool's on-chain `poolCodeVersion()`, keying class gas figures (`state.rs`).
+    /// A read holds a door only where its pool answered a version a listing is quoted on (see
+    /// [`quotable_pool`]), so a read's is never `None`.
     pub pool_code_version: Option<u32>,
     /// On a listing that reads no price print and has no credit mode, the front's walk of the
     /// bid, which the state quotes between the samples where it pays every one of them; `None` on
@@ -2995,7 +2997,9 @@ impl DoorsReader {
     /// read's block ([`Self::reaches`]), and are run custody sizes then routed sizes
     /// ([`stepped`]), its custody sizes alone where another door here shares what its route
     /// owes or its gas names no route figures ([`custody_alone`], [`custody_run`]). Every
-    /// door's pool is asked its two balances at the block.
+    /// door's pool is asked its two balances at the block, and its code version, its compliance
+    /// hook and its safety hooks ([`pool_views`]): a door whose pool is not one to quote on
+    /// ([`quotable_pool`]) is left out of the read, and no other door is.
     ///
     /// A node that refuses the override or runs it at another moment on the front's clock (caught
     /// by the reads of the clock under it, see [`DoorsReader::batch`]) leaves a side its samples
@@ -3067,7 +3071,7 @@ impl DoorsReader {
             .flat_map(|(_, calls, _)| calls.iter().cloned())
             .collect();
         // The lanes not yet answered are asked their hold at the block, after every quote, and
-        // after them what each door's pool holds of its two tokens.
+        // after them what each door's pool holds of its two tokens, then each pool's views.
         let quotes = all.len();
         let at_block_calls = all
             .iter()
@@ -3084,7 +3088,7 @@ impl DoorsReader {
             .chain(
                 doors
                     .iter()
-                    .map(|door| call(door.pool, poolCodeVersionCall {}.abi_encode())),
+                    .flat_map(|door| pool_views(door.pool)),
             )
             .collect();
         let mut groups = vec![
@@ -3176,7 +3180,7 @@ impl DoorsReader {
             );
         }
         // Whether each door's pool holds none of its base and none of its quote, at the block,
-        // followed by each pool's on-chain `poolCodeVersion()`.
+        // followed by each pool's views there ([`pool_views`]).
         let held_start = quotes + lanes.len();
         let held_end = held_start + 2 * doors.len();
         let mut held = at_block
@@ -3187,11 +3191,10 @@ impl DoorsReader {
                 decode::<balanceOfCall>(answer, "token's balanceOf")
                     .is_ok_and(|held| held.is_zero())
             });
-        let mut pool_versions = at_block
+        let mut pools = at_block
             .get(held_end..)
             .unwrap_or_default()
-            .iter()
-            .map(|answer| decode::<poolCodeVersionCall>(answer, "pool's poolCodeVersion").ok());
+            .chunks(POOL_VIEWS);
         // Each side's answers in each group, by position: its quotes, then on a credit listing
         // its plans.
         let mut offsets = Vec::with_capacity(sides.len());
@@ -3435,7 +3438,9 @@ impl DoorsReader {
                 (samples, route_from, holds, side_until_ms)
             };
             let pool_lacks = (held.next().unwrap_or(false), held.next().unwrap_or(false));
-            let pool_code_version = pool_versions.next().flatten();
+            let Some(pool_code_version) = pool_to_quote(door, pools.next()) else {
+                continue;
+            };
             let (bid, bid_route_from, bid_holds, bid_until_ms) = take(2 * d);
             let (ask, ask_route_from, ask_holds, ask_until_ms) = take(2 * d + 1);
             // A credit listing sharing its pool with a door its route could move, or whose gas
@@ -3464,7 +3469,7 @@ impl DoorsReader {
                     .map(|gas| CreditRead { gas, bid_route_from, ask_route_from }),
                 named_gas: door.named_gas,
                 pool_lacks,
-                pool_code_version,
+                pool_code_version: Some(pool_code_version),
                 bid_walk: door.exact_walk(true),
                 ask_walk: door.exact_walk(false),
             });
@@ -3493,6 +3498,11 @@ impl DoorsReader {
     /// route could move, one with a credit mode or one trading a token the route may leave owed,
     /// is served its custody sizes alone (see [`shares_what_its_route_owes`], [`custody_run`]),
     /// and so is one whose gas names no route figures ([`custody_alone`]).
+    ///
+    /// Each door's pool is asked its views ([`pool_views`]) with the quotes in the next block. A
+    /// door whose pool is not one to quote on ([`quotable_pool`]) is left out of the read, which
+    /// is whole without it: at one head a pool answers the same again, so a read kept leaves the
+    /// door out until another head is read.
     async fn sample_next_block(
         &self,
         doors: &[OpenDoor],
@@ -3524,19 +3534,19 @@ impl DoorsReader {
             })
             .collect();
         // After every side's calls, what each door's pool holds of its two tokens, followed by
-        // each pool's on-chain `poolCodeVersion()`.
+        // each pool's views ([`pool_views`]).
         let held = doors.iter().flat_map(|door| {
             [door.base, door.quote]
                 .map(|token| call(token, balanceOfCall { account: door.pool }.abi_encode()))
         });
-        let versions = doors
+        let views = doors
             .iter()
-            .map(|door| call(door.pool, poolCodeVersionCall {}.abi_encode()));
+            .flat_map(|door| pool_views(door.pool));
         let all: Vec<_> = sides
             .iter()
             .flat_map(|(_, calls)| calls.iter().cloned())
             .chain(held)
-            .chain(versions)
+            .chain(views)
             .collect();
         let carried: Vec<_> = sides
             .iter()
@@ -3667,21 +3677,23 @@ impl DoorsReader {
                 decode::<balanceOfCall>(answer, "token's balanceOf")
                     .is_ok_and(|held| held.is_zero())
             });
-        let mut pool_versions = at_target
+        let mut pools = at_target
             .get(held_end..)
             .unwrap_or_default()
-            .iter()
-            .map(|answer| decode::<poolCodeVersionCall>(answer, "pool's poolCodeVersion").ok());
+            .chunks(POOL_VIEWS);
         let mut reads = Vec::with_capacity(doors.len());
         for door in doors {
             let pool_lacks = (held.next().unwrap_or(false), held.next().unwrap_or(false));
-            let pool_code_version = pool_versions.next().flatten();
+            let views = pools.next();
             let (
                 Some((bid, bid_route_from, bid_until_ms)),
                 Some((ask, ask_route_from, ask_until_ms)),
             ) = (taken.next(), taken.next())
             else {
                 break;
+            };
+            let Some(pool_code_version) = pool_to_quote(door, views) else {
+                continue;
             };
             let custody_only = custody_alone(door, doors);
             let (bid, bid_route_from) = custody_run(bid, bid_route_from, custody_only);
@@ -3708,7 +3720,7 @@ impl DoorsReader {
                     .map(|gas| CreditRead { gas, bid_route_from, ask_route_from }),
                 named_gas: door.named_gas,
                 pool_lacks,
-                pool_code_version,
+                pool_code_version: Some(pool_code_version),
                 bid_walk: door.exact_walk(true),
                 ask_walk: door.exact_walk(false),
             });
@@ -4689,6 +4701,109 @@ fn ms_reading(answer: &Call3Result) -> Option<u64> {
 /// A door's quote, or `None` where it refused.
 fn quoted(answer: &Call3Result) -> Option<U256> {
     decode::<quoteCall>(answer, "door's quote").ok()
+}
+
+/// How many views a listing's pool is asked beside its door's samples: see [`pool_views`].
+const POOL_VIEWS: usize = 3;
+
+/// The pool code version whose hooks are read (`complianceConfig()`, `safetyHooks()`).
+const HOOKED_POOL_VERSION: u32 = 5;
+
+/// How many actions a pool's compliance mask may name, a bit each: a word with a higher bit set
+/// is no mask.
+const COMPLIANCE_ACTIONS: usize = 6;
+
+/// The bits of a compliance mask that have a swap ask the pool's hook: of the swap's caller, and
+/// of its recipient (`COMPLIANCE_ACT_SWAP_CALLER` and `COMPLIANCE_ACT_SWAP_RECIPIENT`).
+const SWAP_CALLER_BIT: usize = 1;
+const SWAP_RECIPIENT_BIT: usize = 2;
+
+/// The type of a compliance hook a swap asks, the full hook (`COMPLIANCE_HOOK_TYPE_FULL`). Type
+/// 0 is a list of depositors, which no swap asks, and there is no other.
+const COMPLIANCE_HOOK_FULL: u8 = 1;
+
+/// The views `pool`, a listing's, is asked beside its door's samples, in the order
+/// [`quotable_pool`] reads their answers: its code version, its compliance hook and its safety
+/// hooks. One contract's calls, side by side: a read that splits its calls by contract (see
+/// [`DoorsReader::chunk_answers`]) asks a pool's three together.
+fn pool_views(pool: Address) -> [Call3; POOL_VIEWS] {
+    [
+        call(pool, poolCodeVersionCall {}.abi_encode()),
+        call(pool, complianceConfigCall {}.abi_encode()),
+        call(pool, safetyHooksCall {}.abi_encode()),
+    ]
+}
+
+/// A call's answer as exactly `N` words: `None` where the call failed or answered any other
+/// length, a shorter answer and a longer one alike.
+fn exact_words<const N: usize>(answer: &Call3Result) -> Option<[U256; N]> {
+    let data = &answer.returnData;
+    if !answer.success || data.len() != N * 32 {
+        return None;
+    }
+    Some(std::array::from_fn(|word| U256::from_be_slice(&data[word * 32..(word + 1) * 32])))
+}
+
+/// The code version of a pool a listing is quoted on, from the answers to the pool's views
+/// ([`pool_views`]) at the block the listing's door is sampled at; else why it is not quoted.
+///
+/// A fill asks its pool's hooks what the door's quote does not: a safety hook may refuse or cap
+/// a fill the quote priced, and a compliance hook of the full type refuses a swap by its caller
+/// or its recipient where its mask says. The pool's owner may set either at any time, so they
+/// are read with every sample of the door, at its block. A listing is quoted:
+/// - on a pool of code version 1, 2 or 3, whatever it answers to the two hook views;
+/// - on a pool of code version 5 whose `complianceConfig()` and `safetyHooks()` both answered
+///   whole and clean, naming no safety hook and no compliance hook that screens a swap.
+///
+/// Anything else is no pool to quote on, for this read: any other version, a call that failed,
+/// an answer shorter or longer than the view's own, a hook that is no address, a mask or a hook
+/// type out of range, a safety hooks' array placed or counted otherwise.
+fn quotable_pool(views: &[Call3Result]) -> Result<u32, &'static str> {
+    let [version, compliance, safety] = views else {
+        return Err("its pool's views were not answered");
+    };
+    let version = exact_words::<1>(version)
+        .and_then(|[version]| u32::try_from(version).ok())
+        .ok_or("its pool's code version did not answer whole")?;
+    if matches!(version, 1..=3) {
+        return Ok(version);
+    }
+    if version != HOOKED_POOL_VERSION {
+        return Err("its pool's code version is not one this feed reads");
+    }
+    let [hook, mask, hook_type] = exact_words::<3>(compliance)
+        .ok_or("its pool's compliance hook did not answer whole")?;
+    let full = U256::from(COMPLIANCE_HOOK_FULL);
+    let clean = (hook >> 160usize).is_zero() &&
+        (mask >> COMPLIANCE_ACTIONS).is_zero() &&
+        hook_type <= full;
+    if !clean {
+        return Err("its pool's compliance hook answered a word out of its range");
+    }
+    let screens_swaps = !hook.is_zero() &&
+        hook_type == full &&
+        (mask.bit(SWAP_CALLER_BIT) || mask.bit(SWAP_RECIPIENT_BIT));
+    if screens_swaps {
+        return Err("its pool's compliance hook screens swaps");
+    }
+    // No safety hook is an empty array: the word of its place, 32, and its length, 0.
+    if exact_words::<2>(safety) != Some([U256::from(32u8), U256::ZERO]) {
+        return Err("its pool has a safety hook, or its safety hooks did not answer whole");
+    }
+    Ok(version)
+}
+
+/// The code version of `door`'s pool where its listing is quoted on it, as `views`, the answers
+/// to the pool's views beside the door's samples, say ([`quotable_pool`]). `None`, with the
+/// reason logged, where it is not: the listing is left out of this read, and no other is.
+fn pool_to_quote(door: &OpenDoor, views: Option<&[Call3Result]>) -> Option<u32> {
+    match quotable_pool(views.unwrap_or_default()) {
+        Ok(version) => Some(version),
+        Err(reason) => {
+            debug!(listing = door.listing, pool = %door.pool, reason, "skipping listing");
+            None
+        }
+    }
 }
 
 /// One side's samples at one block: the door's `quotes` at each of `sizes` and, on a credit
