@@ -1,3 +1,27 @@
+## [0.574.0](https://github.com/propeller-heads/tycho/compare/0.573.0...0.574.0) (2026-12-22)
+
+
+### Features
+
+* **execution:** attach LiquidFi discount vouchers to swaps ([36e4077](https://github.com/propeller-heads/tycho/commit/36e4077ee306b3b776a81d366603405cece67ed5))
+* **execution:** execute LiquidFi swaps ([0843fb3](https://github.com/propeller-heads/tycho/commit/0843fb3874e0251a0b538a12a750267e83181900))
+* **integration-test:** quote LiquidFi with vouchers when a key is set ([8c9b03f](https://github.com/propeller-heads/tycho/commit/8c9b03fddf09eceff68ac30b5c3885aefe8c5c34))
+* **liquidfi:** record refused vouchers in an event ([b8abd1d](https://github.com/propeller-heads/tycho/commit/b8abd1d90dcc14136be48b6d51bb71fda1ff23c3))
+* **simulation:** quote LiquidFi with discount vouchers ([9f6493d](https://github.com/propeller-heads/tycho/commit/9f6493d527bee05a255e61c6b964b3314e7dd22c))
+* **simulation:** stream LiquidFi pAMM states ([8023057](https://github.com/propeller-heads/tycho/commit/802305744ea383bea5ce2b92c4b213c3ccf8c7de))
+
+
+### Bug Fixes
+
+* **execution:** clear forge lint findings in the LiquidFi executor ([559ad99](https://github.com/propeller-heads/tycho/commit/559ad99dd2679ebaf01c0e905bf56a8f2c46526e))
+* **execution:** fall back to the standard price when LiquidFi refuses a voucher ([1680d46](https://github.com/propeller-heads/tycho/commit/1680d465f80beb465b44a7077a872db6d1005106))
+* **liquidfi:** back off voucher renewals and fail on unknown answers ([3663e5e](https://github.com/propeller-heads/tycho/commit/3663e5e08de22e6d30658b12c56ccf3a9f350010))
+* **liquidfi:** end the feed on a node without block overrides ([c44472e](https://github.com/propeller-heads/tycho/commit/c44472eb50b0d2f8c3e6ef2489f1d0dbbc5b944d))
+* **liquidfi:** keep renewed vouchers and fail closed on a bad clock ([709c846](https://github.com/propeller-heads/tycho/commit/709c8463fc0910373b45cdce1f3367e9d605192d))
+* **liquidfi:** measure read lag when the node answers ([09dd35d](https://github.com/propeller-heads/tycho/commit/09dd35de7b8001080a527dcc60ba83f9ae872642))
+* **liquidfi:** take a new venue before rejecting its pairs ([e5dadff](https://github.com/propeller-heads/tycho/commit/e5dadffebac0c7440539e703377bc4af1d9591c8))
+* **simulation:** harden the LiquidFi feed after review ([6c39e25](https://github.com/propeller-heads/tycho/commit/6c39e257dedf9bf331dcbbe76c40ff77bfd930e6))
+
 ## [0.573.0](https://github.com/propeller-heads/tycho/compare/0.572.1...0.573.0) (2026-12-22)
 
 
