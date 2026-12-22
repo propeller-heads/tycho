@@ -1911,6 +1911,188 @@ mod tests {
         assert!(crossed_a_tick, "the fixtures cover a tick crossing");
     }
 
+    /// Base WETH/NAMI pool `0x22c96e2873ac34462addf0160e1b69d3373c64ae` and its AntiSniper
+    /// plugin `0x64fc0e1b9872bcb1786064c18aeef94a97f90b88`, on the implementation
+    /// `0x9c5d328a…d037`, as the plugin's storage stood before blocks 55689124 and 55689131: no
+    /// fee override set, a 1.5% base fee, and an AntiSniper period of 1800 seconds started at
+    /// 1794326400, so trading opens at 1794328200. Every field the deployment's modules read.
+    fn nami_anti_sniper_plugin() -> PluginSetup {
+        let fields: [(&str, &str); 22] = [
+            ("dynamic_fee/alpha1", "0000"),
+            ("dynamic_fee/alpha2", "0000"),
+            ("dynamic_fee/base_fee", "3a98"),
+            ("fee_override/floor", "0000"),
+            ("fee_override/cap", "0000"),
+            ("fee_override/premium_zero_for_one", "0000"),
+            ("fee_override/premium_one_for_zero", "0000"),
+            ("fee_override/decay_window", "00000000"),
+            ("fee_override/fee_zero_for_one", "0000"),
+            ("fee_override/fee_one_for_zero", "0000"),
+            ("fee_override/expires_at", "0000000000"),
+            ("fee_override/source_enabled", "00"),
+            ("fee_override/max_discount_bps", "0000"),
+            ("fee_override/source", "0000000000000000000000000000000000000000"),
+            (
+                "fee_override/segment_fees",
+                "0000000000000000000000000000000000000000000000000000000000000000",
+            ),
+            ("mevx/router", "59d1c6dc76ec6eab41b48045b990530daf50b1b3"),
+            (
+                "mevx/min_gas_left",
+                "0000000000000000000000000000000000000000000000000000000000000000",
+            ),
+            (
+                "mevx/call_gas_budget",
+                "00000000000000000000000000000000000000000000000000000000004c4b40",
+            ),
+            ("farming/incentive", "dce74a3d5383951069c9b79f3c457411e883733e"),
+            ("anti_sniper/period", "00000708"),
+            ("anti_sniper/starting_fee", "0cb5da"),
+            ("anti_sniper/start_timestamp", "000000006af33f80"),
+        ];
+        let attributes = fields
+            .into_iter()
+            .map(|(name, value)| {
+                (name.to_string(), Bytes::from(alloy::hex::decode(value).expect("valid hex")))
+            })
+            .collect();
+        PluginSetup {
+            plugin: Some(alloy::primitives::address!("64fc0e1b9872bcb1786064c18aeef94a97f90b88")),
+            config: NAMI_PLUGIN_CONFIG,
+            implementation: Some(alloy::primitives::address!(
+                "9c5d328a1bddb841e889d1976670f3c0c153d037"
+            )),
+            attributes,
+        }
+    }
+
+    /// The pool's initialized ticks before both swaps, from its `Mint` and `Burn` events since
+    /// its creation at block 54878072.
+    fn nami_anti_sniper_ticks() -> Vec<(i32, i128)> {
+        vec![
+            (-887_220, 388_957_355_187_156_397_738),
+            (40_860, 10_039_938_311_342_554_570_521),
+            (44_280, 756_425_295_142_839_831_623),
+            (47_520, -3_911_384_229_384_788_758_620),
+            (51_660, -1_062_381_579_819_826_891_058),
+            (55_620, -3_390_092_364_115_244_652_089),
+            (59_940, 743_189_076_707_939_420),
+            (60_300, -2_821_462_788_352_690_498_114),
+            (60_660, -743_189_076_707_939_420),
+            (61_020, -1),
+            (61_200, 8_691_211_870_901_914_398),
+            (63_540, -8_691_211_870_901_914_398),
+        ]
+    }
+
+    /// One swap of the AntiSniper pool and the pool's state at the block before it.
+    struct OpenSwap {
+        block: u64,
+        timestamp: u64,
+        price: &'static str,
+        tick: i32,
+        zero_for_one: bool,
+        amount_in: &'static str,
+        amount_out: &'static str,
+        price_after: &'static str,
+        tick_after: i32,
+    }
+
+    /// Liquidity in range at both swaps.
+    const NAMI_ANTI_SNIPER_LIQUIDITY: u128 = 6_211_555_152_467_935_150_204;
+
+    fn nami_anti_sniper_pool(
+        block: u64,
+        timestamp: u64,
+        price: &str,
+        tick: i32,
+    ) -> AlgebraIntegralState {
+        register_handlers();
+        AlgebraIntegralState::new(
+            alloy::primitives::address!("22c96e2873ac34462addf0160e1b69d3373c64ae"),
+            Chain::Base,
+            NAMI_ANTI_SNIPER_LIQUIDITY,
+            U256::from_str_radix(price, 10).unwrap(),
+            tick,
+            nami_anti_sniper_ticks(),
+            500,
+            nami_anti_sniper_plugin(),
+            BlockContext::new(block, timestamp),
+        )
+    }
+
+    /// Quotes against the contract once the AntiSniper period is over: the first two swaps after
+    /// it, one each way, quoted through the composed Nami plugin from the pool's state at the
+    /// block before, give the amounts the pool paid and the price and tick it ended at. The
+    /// `SwapFee` events of both swaps report an override fee of 15000.
+    #[rstest]
+    // Transaction 0x64d799bd337cf4734417d18472f6f7d0ff5f31a9266e356621840e653dc67e29, in the
+    // second trading opens.
+    #[case::one_for_zero_as_trading_opens(OpenSwap {
+        block: 55_689_124,
+        timestamp: 1_794_328_200,
+        price: "1242511533276425884297293470982",
+        tick: 55_053,
+        zero_for_one: false,
+        amount_in: "82820617128835217879",
+        amount_out: "331412938738890593",
+        price_after: "1243552061658621096623662103334",
+        tick_after: 55_070,
+    })]
+    // Transaction 0xfcb6bca43386a59fd5cbedd3dce9d7c9eb5b6f41c68f4ca36b52b39a84347f09.
+    #[case::zero_for_one(OpenSwap {
+        block: 55_689_131,
+        timestamp: 1_794_328_201,
+        price: "1243552061658621096623662103334",
+        tick: 55_070,
+        zero_for_one: true,
+        amount_in: "1999803885476366925",
+        amount_out: "482876526073255826873",
+        price_after: "1237392988939632982788167701576",
+        tick_after: 54_971,
+    })]
+    fn quotes_equal_the_anti_sniper_pools_first_open_swaps(#[case] swap: OpenSwap) {
+        let pool = nami_anti_sniper_pool(swap.block, swap.timestamp, swap.price, swap.tick);
+        let (token_in, token_out) =
+            if swap.zero_for_one { (token0(), token1()) } else { (token1(), token0()) };
+
+        let quote = pool
+            .get_amount_out(swap.amount_in.parse().unwrap(), &token_in, &token_out)
+            .expect("trading is open");
+
+        assert_eq!(pool.fee(), 0.015);
+        assert_eq!(
+            quote.amount,
+            swap.amount_out
+                .parse::<BigUint>()
+                .unwrap()
+        );
+        let after = quote
+            .new_state
+            .as_any()
+            .downcast_ref::<AlgebraIntegralState>()
+            .expect("an Algebra Integral state");
+        assert_eq!(after.sqrt_price, U256::from_str_radix(swap.price_after, 10).unwrap());
+        assert_eq!(after.tick, swap.tick_after);
+        assert_eq!(after.liquidity, NAMI_ANTI_SNIPER_LIQUIDITY);
+    }
+
+    #[test]
+    fn anti_sniper_pool_is_not_quoted_a_second_before_trading_opens() {
+        let pool = nami_anti_sniper_pool(
+            55_689_123,
+            1_794_328_199,
+            "1242511533276425884297293470982",
+            55_053,
+        );
+
+        assert_eq!(
+            pool.get_limits(token1().address, token0().address)
+                .expect("limits"),
+            (BigUint::ZERO, BigUint::ZERO)
+        );
+    }
+
     #[test]
     fn plugin_the_pool_does_not_call_is_not_needed() {
         let plugin =
