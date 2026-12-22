@@ -1933,7 +1933,6 @@ impl NewComponentPause<'_> {
 }
 
 /// An open `component_pause` row joined with its protocol system name.
-#[cfg(old_gateway)]
 #[derive(Queryable, Debug)]
 pub struct OpenComponentPause {
     pub protocol_system: String,
@@ -1977,6 +1976,12 @@ impl From<EntryPoint> for models::blockchain::EntryPoint {
             target: value.target.clone(),
             signature: value.signature,
         }
+    }
+}
+
+impl From<crate::postgres::instance::orm::EntryPoint> for models::blockchain::EntryPoint {
+    fn from(value: crate::postgres::instance::orm::EntryPoint) -> Self {
+        Self { external_id: value.external_id, target: value.target, signature: value.signature }
     }
 }
 

@@ -1,7 +1,10 @@
 mod block;
 mod component;
 mod contract;
+pub mod entry_point;
 mod extraction_state;
+mod pause;
+mod protocol_system;
 mod state;
 mod token;
 mod version;

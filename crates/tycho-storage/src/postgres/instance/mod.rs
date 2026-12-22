@@ -45,7 +45,7 @@ mod create;
 pub mod gateway;
 pub mod origins;
 pub mod orm;
-mod read;
+pub mod read;
 pub mod schema;
 pub mod write;
 
