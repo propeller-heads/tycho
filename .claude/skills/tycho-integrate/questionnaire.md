@@ -104,9 +104,10 @@ Pitfalls that burned earlier integrations:
 ## SPEC.md layout
 
 Sections in this order: Summary (integration type, chains, scope, sibling), Contracts and proxies,
-How a swap works, Limits, Freshness, Read set (§7, per configuration), Mutation surfaces, Components
-and dependencies, Balances, Quote checks and golden vectors, Gas, Test range, Differences from the
-sibling, Other implementations, Unknowns, Open risks, Out of scope.
+Interfaces, How a swap works, Pricing and integration type, Limits, Freshness, Read set (§7, per
+configuration), Mutation surfaces, Components and dependencies, Balances, Quote checks and golden
+vectors, Gas, Test range, Differences from the sibling, Other implementations, Unknowns, Open risks,
+Out of scope.
 
 Each claim is one bullet: the claim, `[critical]` where it applies, and its evidence inline.
 Questions only a person can answer (the team's intent, off-chain behaviour) go under Unknowns.
