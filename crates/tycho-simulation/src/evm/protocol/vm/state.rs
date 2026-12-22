@@ -40,10 +40,12 @@ use crate::{
         engine_db::{engine_db_interface::EngineDatabaseInterface, tycho_db::PreCachedDB},
         override_stream::{FailurePolicy, OverrideSnapshot},
         protocol::{
+            erc4626::vm::find_share_balance_slot,
             u256_num::{biguint_to_uint, u256_to_biguint, u256_to_f64},
             utils::bytes_to_address,
         },
         simulation::BlockEnvOverrides,
+        SlotId,
     },
     utils::{decimals_exponent, decimals_i32},
 };
@@ -206,6 +208,13 @@ where
     /// which would revert with `SafeERC20FailedOperation` (ENG-6161). Rebase/fee tokens in
     /// `disable_overwrite_tokens` are excluded.
     self_contained_tokens: HashSet<Address>,
+    /// Set when the pool is a vault that is one of its own tokens (sFRAX, sfrxETH): the vault, and
+    /// the slot of its storage that holds the adapter's shares.
+    ///
+    /// A sold token is credited in its [`TokenProxyOverwriteFactory`] bookkeeping, which the
+    /// vault's own code does not read: redeeming burns the adapter's shares from the vault's
+    /// storage, where it has none. So the shares are also written there when they are sold.
+    own_share_slot: Option<(Address, SlotId)>,
     /// Block context overrides applied to this pool's adapter simulations.
     block_overrides: Option<BlockEnvOverrides>,
     /// Live per-block VM overrides (e.g. Titan pAMM oracle prices) read at simulation time.
@@ -281,9 +290,36 @@ where
             adapter_contract,
             disable_overwrite_tokens,
             self_contained_tokens,
+            own_share_slot: None,
             block_overrides,
             spot_price_caller,
             live_overrides: None,
+        }
+    }
+
+    /// Looks up [`Self::own_share_slot`], if the pool is one of its own tokens.
+    ///
+    /// A vault whose balances are not found keeps the plain token overwrites, so it can be bought
+    /// but not redeemed.
+    pub(super) fn find_own_share_slot(&mut self) {
+        let Some(token) = self.tokens.iter().find(|token| {
+            self.id
+                .eq_ignore_ascii_case(&token.to_string())
+        }) else {
+            return;
+        };
+        let Ok(vault) = bytes_to_address(token) else {
+            return;
+        };
+        match find_share_balance_slot(
+            &self.adapter_contract.engine,
+            token,
+            self.adapter_contract.address,
+        ) {
+            Ok(slot) => self.own_share_slot = Some((vault, slot)),
+            Err(error) => {
+                warn!(pool = %self.id, %error, "Share balances not found, redeeming will revert");
+            }
         }
     }
 
@@ -317,6 +353,7 @@ where
             adapter_contract: self.adapter_contract.clone(),
             disable_overwrite_tokens: self.disable_overwrite_tokens.clone(),
             self_contained_tokens: self.self_contained_tokens.clone(),
+            own_share_slot: self.own_share_slot,
             block_overrides: self.block_overrides.clone(),
             spot_price_caller: self.spot_price_caller,
             live_overrides: self.live_overrides.clone(),
@@ -815,6 +852,13 @@ where
 
         res.push(overwrites.get_overwrites());
 
+        // The adapter redeems the shares it is sold: see `own_share_slot`.
+        if let Some((vault, slot)) = self.own_share_slot {
+            if vault == *sell_token {
+                res.push(HashMap::from([(vault, HashMap::from([(slot, max_amount)]))]));
+            }
+        }
+
         // Self-contained tokens (see `self_contained_tokens`): pre-track EXTERNAL_ACCOUNT (the
         // recipient) for each output token, so it's credited locally instead of bootstrapping its
         // balance via the implementation.
@@ -1299,6 +1343,7 @@ mod tests {
         primitives::KECCAK_EMPTY,
         state::{AccountInfo, Bytecode},
     };
+    use rstest::rstest;
     use serde_json::Value;
     use tycho_client::feed::BlockHeader;
     use tycho_common::models::Chain;
@@ -1308,10 +1353,13 @@ mod tests {
         engine_db::{create_engine, SHARED_TYCHO_DB},
         protocol::vm::{
             constants::{BALANCER_V2, ERC20_PROXY_BYTECODE},
+            erc20_token::IMPLEMENTATION_SLOT,
             state_builder::EVMPoolStateBuilder,
+            utils::get_storage_slot_index_at_key,
         },
         simulation::SimulationEngine,
         tycho_models::AccountUpdate,
+        ContractCompiler,
     };
 
     fn dai() -> Token {
@@ -1818,6 +1866,91 @@ mod tests {
                 .get_spot_price((dai_addr(), bal_addr())),
             Some(dai_bal)
         );
+    }
+
+    /// A pool that is `vault`, one of its own tokens, behind a token proxy. Any call to the vault's
+    /// own code returns `sload(keccak256(calldataload(4), 3))`, a `balanceOf` over a mapping at
+    /// slot 3, or `constant` if given.
+    async fn setup_vault_pool(id: Address, constant: Option<u8>) -> EVMPoolState<PreCachedDB> {
+        let vault = Address::repeat_byte(0x11);
+        let implementation = Address::repeat_byte(0x22);
+        let code = match constant {
+            Some(value) => vec![0x60, value, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3],
+            None => vec![
+                0x60, 0x04, 0x35, 0x60, 0x00, 0x52, // MSTORE(0, CALLDATALOAD(4))
+                0x60, 0x03, 0x60, 0x20, 0x52, // MSTORE(32, 3)
+                0x60, 0x40, 0x60, 0x00, 0x20, 0x54, // SLOAD(KECCAK256(0, 64))
+                0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3, // RETURN it
+            ],
+        };
+        let db = PreCachedDB::new().expect("failed to create test database");
+        let account = |code: Vec<u8>| {
+            let code = Bytecode::new_raw(code.into());
+            AccountInfo::new(U256::ZERO, 0, code.hash_slow(), code)
+        };
+        let proxy_storage =
+            HashMap::from([(*IMPLEMENTATION_SLOT, U256::from_be_slice(implementation.as_slice()))]);
+        db.init_account(vault, account(ERC20_PROXY_BYTECODE.to_vec()), Some(proxy_storage), false)
+            .unwrap();
+        db.init_account(implementation, account(code), None, false)
+            .unwrap();
+        // The block's coinbase, which revm loads on every call.
+        db.init_account(Address::ZERO, AccountInfo::default(), None, false)
+            .unwrap();
+        db.update(vec![], Some(BlockHeader { number: 1, timestamp: 2, ..Default::default() }))
+            .unwrap();
+
+        EVMPoolStateBuilder::new(
+            id.to_string(),
+            vec![Bytes::from(vault.as_slice()), dai().address],
+            Address::repeat_byte(0x33),
+        )
+        .adapter_contract_bytecode(Bytecode::new_raw(BALANCER_V2.into()))
+        .capabilities(HashSet::from([Capability::TokenBalanceIndependent]))
+        .build(db)
+        .await
+        .expect("Failed to build pool state")
+    }
+
+    #[tokio::test]
+    async fn test_sold_vault_shares_are_written_to_the_vault() {
+        let vault = Address::repeat_byte(0x11);
+        let pool = setup_vault_pool(vault, None).await;
+        let adapter_shares = get_storage_slot_index_at_key(
+            Address::repeat_byte(0x33),
+            U256::from(3),
+            ContractCompiler::Solidity,
+        );
+
+        let sold = pool
+            .get_token_overwrites(&[vault, dai_addr()], U256::from(100))
+            .unwrap();
+        assert_eq!(sold[&vault].get(&adapter_shares), Some(&U256::from(100)));
+
+        // The shares are the vault's to mint when they are bought.
+        let bought = pool
+            .get_token_overwrites(&[dai_addr(), vault], U256::from(100))
+            .unwrap();
+        assert!(!bought.contains_key(&vault));
+    }
+
+    #[rstest]
+    #[case::pool_is_not_its_own_token(Address::repeat_byte(0x44), None)]
+    #[case::balances_not_found(Address::repeat_byte(0x11), Some(7))]
+    #[tokio::test]
+    async fn test_no_shares_are_written_without_a_share_slot(
+        #[case] id: Address,
+        #[case] constant: Option<u8>,
+    ) {
+        let vault = Address::repeat_byte(0x11);
+        let pool = setup_vault_pool(id, constant).await;
+
+        let sold = pool
+            .get_token_overwrites(&[vault, dai_addr()], U256::from(100))
+            .unwrap();
+
+        // Only the proxy's own bookkeeping: a balance and an allowance, each with its flag.
+        assert_eq!(sold[&vault].len(), 4);
     }
 
     #[tokio::test]

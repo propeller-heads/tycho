@@ -252,7 +252,7 @@ where
             )
         })?;
 
-        Ok(EVMPoolState::new(
+        let mut pool_state = EVMPoolState::new(
             self.id,
             self.tokens,
             self.balances,
@@ -269,7 +269,9 @@ where
             self.self_contained_tokens,
             self.block_overrides,
             self.spot_price_caller,
-        ))
+        );
+        pool_state.find_own_share_slot();
+        Ok(pool_state)
     }
 
     async fn get_default_engine(&self, db: D) -> Result<SimulationEngine<D>, SimulationError> {
