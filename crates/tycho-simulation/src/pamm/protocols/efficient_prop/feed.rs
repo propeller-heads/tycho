@@ -1364,14 +1364,16 @@ impl EfficientPropBookAssembler {
 /// How many whole quote tokens `state` trades a whole base token for: its bid's rate where it
 /// quotes, else its ask's; `None` where neither gives a rate above zero.
 fn quote_per_base(state: &EfficientPropState) -> Option<f64> {
+    // The bid sells the quote token, so its spot price is that of buying it, in base per quote;
+    // the ask's is that of buying the base, in quote per base already.
     state
-        .spot_price(&state.base_token, &state.quote_token)
+        .spot_price(&state.quote_token, &state.base_token)
         .ok()
+        .map(|base_per_quote| 1.0 / base_per_quote)
         .or_else(|| {
-            let base_per_quote = state
-                .spot_price(&state.quote_token, &state.base_token)
-                .ok()?;
-            (base_per_quote > 0.0).then_some(1.0 / base_per_quote)
+            state
+                .spot_price(&state.base_token, &state.quote_token)
+                .ok()
         })
         .filter(|rate| *rate > 0.0 && rate.is_finite())
 }

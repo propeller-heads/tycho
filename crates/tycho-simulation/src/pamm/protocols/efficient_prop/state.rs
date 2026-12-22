@@ -1065,22 +1065,24 @@ impl ProtocolSim for EfficientPropState {
         0.0
     }
 
-    /// The rate at the smallest size the side was quoted at, `quote` per `base` in human units.
+    /// What buying `base` with `quote` costs at the smallest size the side selling `base` was
+    /// quoted at, `quote` per `base` in human units.
     fn spot_price(&self, base: &Token, quote: &Token) -> Result<f64, SimulationError> {
+        // Buying `base` is the swap of `quote` into it.
         let direction = SwapDirection::require(
             &self.base_token,
             &self.quote_token,
-            &base.address,
             &quote.address,
+            &base.address,
         )?;
         self.ensure_quotable(direction, Instant::now())?;
         let (input, output) = self
             .side(direction)
             .first()
             .ok_or(Refusal::Empty)?;
-        let input = sim::to_human(&u256_to_biguint(input), base.decimals);
-        let output = sim::to_human(&u256_to_biguint(output), quote.decimals);
-        let price = output / input;
+        let paid = sim::to_human(&u256_to_biguint(input), quote.decimals);
+        let bought = sim::to_human(&u256_to_biguint(output), base.decimals);
+        let price = paid / bought;
         if !price.is_finite() || price <= 0.0 {
             return Err(SimulationError::InvalidInput(
                 "spot price is not finite and positive".into(),
