@@ -53,7 +53,7 @@ use alloy::{
     sol_types::{SolCall, SolValue},
     transports::TransportError,
 };
-use futures::future::try_join_all;
+use futures::future::{join_all, try_join_all};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
@@ -857,9 +857,20 @@ enum SentChunk {
     Kept(Vec<Call3Result>),
 }
 
-/// The node's answer to one `aggregate3`, and how many calls it answers beside the reads of the
-/// front's clock that open it.
-type RawAnswer = (usize, Result<AlloyBytes, TransportError>);
+/// The node's answer to one `aggregate3`, of `count` calls beside the reads of the front's clock
+/// that open it.
+enum RawAnswer {
+    Answered {
+        count: usize,
+        raw: Result<AlloyBytes, TransportError>,
+    },
+    /// Calls to one contract, of a group asked [`Group::apart`], that ran out of the node's gas on
+    /// their own.
+    OutOfGas {
+        count: usize,
+        error: FeedError,
+    },
+}
 
 /// One storage word of a batch: awaiting its answer, or answered already at its block.
 enum SentWord {
@@ -880,6 +891,11 @@ impl SentWord {
 struct Group {
     calls: Vec<Call3>,
     at: Option<At>,
+    /// Whether a contract whose calls alone pass the node's gas has them read as failed (see
+    /// [`DoorsReader::chunk_answers`]). Only on a batch at a block named by number or hash, whose
+    /// calls asked again are of the same block, and only where what a contract answers serves
+    /// the listings on it alone: else the batch fails.
+    apart: bool,
 }
 
 /// What a batch reads of its block beside its calls and storage words.
@@ -1377,6 +1393,9 @@ pub(super) struct DoorsReader {
     last_head: Arc<AtomicU64>,
     /// The last next-block read's second request (see [`NextRequest`]).
     next_request: Arc<Mutex<Option<NextRequest>>>,
+    /// The contracts whose calls passed the node's gas on their own, the front with the listing
+    /// its plans were of: each is warned of once (see [`Self::warn_out_of_gas`]).
+    out_of_gas: Arc<Mutex<BTreeSet<(Address, Option<u32>)>>>,
 }
 
 impl DoorsReader {
@@ -1427,6 +1446,7 @@ impl DoorsReader {
             head_first_from: Arc::default(),
             last_head: Arc::default(),
             next_request: Arc::default(),
+            out_of_gas: Arc::default(),
         }
     }
 
@@ -2126,7 +2146,7 @@ impl DoorsReader {
                 if spaced { Also::ImplementationAndHeads } else { Also::ImplementationAndHead };
             self.batch(
                 BlockId::number(number),
-                vec![Group { calls: calls.clone(), at: None }],
+                vec![Group { calls: calls.clone(), at: None, apart: false }],
                 &slots,
                 also,
                 None,
@@ -2143,7 +2163,7 @@ impl DoorsReader {
                 match self
                     .batch(
                         BlockId::hash_canonical(latest.hash),
-                        vec![Group { calls: calls.clone(), at: None }],
+                        vec![Group { calls: calls.clone(), at: None, apart: false }],
                         &slots,
                         also,
                         None,
@@ -2346,10 +2366,10 @@ impl DoorsReader {
         } else {
             Also::Implementation
         };
-        let mut groups = vec![Group { calls, at: None }];
+        let mut groups = vec![Group { calls, at: None, apart: false }];
         let prefetch = prefetch.unwrap_or_default();
         if !prefetch.calls.is_empty() {
-            groups.push(Group { calls: prefetch.calls, at: None });
+            groups.push(Group { calls: prefetch.calls, at: None, apart: false });
         }
         let (answers, approved_desks) = tokio::join!(
             self.batch(block, groups, &prefetch.slots, also, None, None),
@@ -2654,7 +2674,7 @@ impl DoorsReader {
         let BatchAnswers { groups, words, .. } = self
             .batch(
                 block,
-                vec![Group { calls, at }],
+                vec![Group { calls, at, apart: true }],
                 &slots
                     .iter()
                     .map(|slot| (self.front, *slot))
@@ -3001,8 +3021,10 @@ impl DoorsReader {
                     .map(|door| call(door.pool, poolCodeVersionCall {}.abi_encode())),
             )
             .collect();
-        let mut groups =
-            vec![Group { calls: at_block_calls, at: None }, Group { calls: all, at: Some(until) }];
+        let mut groups = vec![
+            Group { calls: at_block_calls, at: None, apart: true },
+            Group { calls: all, at: Some(until), apart: true },
+        ];
         let mut edges: BTreeMap<At, (usize, Vec<usize>)> = BTreeMap::new();
         for (i, (_, _, side_edges)) in sides.iter().enumerate() {
             for edge in side_edges {
@@ -3019,7 +3041,7 @@ impl DoorsReader {
                 .iter()
                 .flat_map(|&i| sides[i].1.iter().cloned())
                 .collect();
-            groups.push(Group { calls, at: Some(*at) });
+            groups.push(Group { calls, at: Some(*at), apart: true });
         }
         // Then one group a second of the life between the read and its end, asking every side
         // that reads a print for its smallest and its largest size: `probed[s]` is side `s`'s
@@ -3045,7 +3067,7 @@ impl DoorsReader {
         }
         let seconds = if probes.is_empty() { Vec::new() } else { clock.seconds_until(until_ms) };
         for at in &seconds {
-            groups.push(Group { calls: probes.clone(), at: Some(*at) });
+            groups.push(Group { calls: probes.clone(), at: Some(*at), apart: true });
         }
         let BatchAnswers { groups: answers, .. } = self
             .batch(block, groups, &[], Also::Nothing, Some(clock), None)
@@ -3196,7 +3218,7 @@ impl DoorsReader {
                 .iter()
                 .flat_map(|&i| sides[i].1.iter().cloned())
                 .collect();
-            refine_groups.push(Group { calls, at: Some(*at) });
+            refine_groups.push(Group { calls, at: Some(*at), apart: true });
         }
         let at_refine = if refine_groups.is_empty() {
             Vec::new()
@@ -3459,7 +3481,7 @@ impl DoorsReader {
         let mut groups: Vec<_> = moments
             .next
             .iter()
-            .map(|&at| Group { calls: all.clone(), at: Some(at) })
+            .map(|&at| Group { calls: all.clone(), at: Some(at), apart: true })
             .collect();
         let carries = !carried.is_empty();
         if carries {
@@ -3467,7 +3489,7 @@ impl DoorsReader {
                 moments
                     .after
                     .iter()
-                    .map(|&at| Group { calls: carried.clone(), at: Some(at) }),
+                    .map(|&at| Group { calls: carried.clone(), at: Some(at), apart: true }),
             );
         }
         let BatchAnswers { groups: answers, .. } = self
@@ -3773,7 +3795,14 @@ impl DoorsReader {
             .flat_map(|(d, bid, probes)| quote_calls(&doors[*d], *bid, probes))
             .collect();
         let BatchAnswers { groups, .. } = self
-            .batch(block, vec![Group { calls, at: target }], &[], Also::Nothing, Some(clock), state)
+            .batch(
+                block,
+                vec![Group { calls, at: target, apart: true }],
+                &[],
+                Also::Nothing,
+                Some(clock),
+                state,
+            )
             .await?;
         let answers = groups
             .into_iter()
@@ -3815,9 +3844,10 @@ impl DoorsReader {
     /// the front's clock there. The group's answers are `None` where the node refused the override,
     /// or where any of its calls ran at another moment on the front's clock than the override's:
     /// a node that ignores the override, or applies only part of it. A storage word the node does
-    /// not answer is its error, for the caller to judge. Calls to one contract that run out of the
-    /// node's gas on their own (see [`Self::chunk_answers`]) are answered as calls that failed,
-    /// unless the node answered nothing else. Any other failure fails the batch.
+    /// not answer is its error, for the caller to judge. In a group asked [`Group::apart`], calls
+    /// to one contract that run out of the node's gas on their own (see [`Self::chunk_answers`])
+    /// are answered as calls that failed, unless the node answered nothing else. Any other failure
+    /// fails the batch.
     ///
     /// Where `state` is given, each group under a block override runs under it as the state
     /// override: the next block's state map, on a chain whose builders land makers' updates.
@@ -3935,7 +3965,7 @@ impl DoorsReader {
                 }
                 let waiter = self.add_aggregate(&mut batch, input, block, group.at, state)?;
                 asked += 1;
-                raws.push(self.chunk_answers(waiter, chunk, checks.len(), block, group.at, state));
+                raws.push(self.chunk_answers(waiter, chunk, checks.len(), block, group, state));
                 waiters.push(SentChunk::Sent(key));
             }
             sent.push((group.at, checks.len(), waiters));
@@ -4102,18 +4132,19 @@ impl DoorsReader {
                 let raws = raws.next().unwrap_or_default();
                 // Kept only as the chunk's one answer.
                 let key = key.filter(|_| raws.len() == 1);
-                for (count, raw) in raws {
-                    let raw = match raw {
-                        Ok(raw) => raw,
-                        Err(e) if out_of_gas(&e) => {
-                            let error = self.connection_error("multicall", e);
-                            debug!(%error, "one contract's calls pass the node's gas: read as failed");
+                for raw in raws {
+                    let (count, raw) = match raw {
+                        RawAnswer::Answered { count, raw } => (count, raw),
+                        RawAnswer::OutOfGas { count, error } => {
                             let failed =
                                 Call3Result { success: false, returnData: AlloyBytes::new() };
                             group.extend(vec![failed; count]);
                             ran_out = Some(error);
                             continue;
                         }
+                    };
+                    let raw = match raw {
+                        Ok(raw) => raw,
                         Err(e) if at.is_some() => {
                             note(&e);
                             debug!(error = %self.connection_error("overridden multicall", e), "block override refused");
@@ -4233,45 +4264,87 @@ impl DoorsReader {
         .map_err(|e| self.connection_error("multicall", e))
     }
 
-    /// What the node answers to `waiter`, a sent `aggregate3` of `calls`, the first `checks` of
-    /// them its reads of the front's clock: one answer to them all. Where it ran out of the gas the
-    /// node grants an `eth_call`, one answer to each run of calls to one contract instead, each
-    /// asked again after the same reads in an `aggregate3` of its own, all in one more JSON-RPC
-    /// batch: a listing whose door costs that much takes no other listing's answers with it.
+    /// What the node answers to `waiter`, a sent `aggregate3` of `calls`, a chunk of `group`'s, the
+    /// first `checks` of them its reads of the front's clock: one answer to them all.
+    ///
+    /// Where a chunk of a group asked [`Group::apart`] ran out of the gas the node grants an
+    /// `eth_call`, one answer to each run of calls to one contract instead, each asked again after
+    /// the same reads in an `aggregate3` of its own, all in one more JSON-RPC batch: a listing
+    /// whose door costs that much takes no other listing's answers with it. A run that runs out
+    /// again, or that was all its chunk asked, is out of gas on its own, and is warned of the
+    /// first time.
     async fn chunk_answers(
         &self,
         waiter: Waiter<AlloyBytes>,
         calls: Vec<Call3>,
         checks: usize,
         block: BlockId,
-        at: Option<At>,
+        group: &Group,
         state: Option<&serde_json::Value>,
     ) -> Result<Vec<RawAnswer>, FeedError> {
         let raw = waiter.await;
         let (checks, calls) = calls.split_at(checks);
+        if !group.apart || !raw.as_ref().is_err_and(out_of_gas) {
+            return Ok(vec![RawAnswer::Answered { count: calls.len(), raw }]);
+        }
         let runs: Vec<_> = calls
             .chunk_by(|a, b| a.target == b.target)
             .collect();
-        if runs.len() < 2 || !raw.as_ref().is_err_and(out_of_gas) {
-            return Ok(vec![(calls.len(), raw)]);
+        let raws = if runs.len() > 1 {
+            let mut batch = BatchRequest::new(self.provider.client());
+            let mut waiters = Vec::with_capacity(runs.len());
+            for &run in &runs {
+                let input = aggregate3Call { calls: [checks, run].concat() }
+                    .abi_encode()
+                    .into();
+                waiters.push(self.add_aggregate(&mut batch, input, block, group.at, state)?);
+            }
+            batch
+                .send()
+                .await
+                .map_err(|e| self.connection_error("batch", e))?;
+            join_all(waiters).await
+        } else {
+            vec![raw]
+        };
+        let answers = runs.iter().zip(raws).map(|(run, raw)| {
+            let count = run.len();
+            match raw {
+                Err(e) if out_of_gas(&e) => {
+                    let error = self.connection_error("multicall", e);
+                    self.warn_out_of_gas(run, &error);
+                    RawAnswer::OutOfGas { count, error }
+                }
+                raw => RawAnswer::Answered { count, raw },
+            }
+        });
+        Ok(answers.collect())
+    }
+
+    /// Warns the first time the calls of `run`, all to one contract, pass the node's gas on their
+    /// own: by the contract and, where it is the front asked its plans, the listing they are of.
+    fn warn_out_of_gas(&self, run: &[Call3], error: &FeedError) {
+        let Some(call) = run.first() else {
+            return;
+        };
+        let listing = quoteFromCall::abi_decode(&call.callData)
+            .ok()
+            .map(|plan| plan.listing.to::<u32>());
+        let first = self
+            .out_of_gas
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert((call.target, listing));
+        if first {
+            warn!(
+                front = %self.front,
+                contract = %call.target,
+                ?listing,
+                %error,
+                "one contract's calls alone pass the gas the node grants an eth_call: they are \
+                 read as refused, and its listings served without them or left out"
+            );
         }
-        let mut batch = BatchRequest::new(self.provider.client());
-        let mut waiters = Vec::with_capacity(runs.len());
-        for &run in &runs {
-            let input = aggregate3Call { calls: [checks, run].concat() }
-                .abi_encode()
-                .into();
-            waiters.push(self.add_aggregate(&mut batch, input, block, at, state)?);
-        }
-        batch
-            .send()
-            .await
-            .map_err(|e| self.connection_error("batch", e))?;
-        let mut answers = Vec::with_capacity(runs.len());
-        for (run, waiter) in runs.iter().zip(waiters) {
-            answers.push((run.len(), waiter.await));
-        }
-        Ok(answers)
     }
 
     /// The calls that open each `aggregate3` run under a block override, from which the front's
