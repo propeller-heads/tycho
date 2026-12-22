@@ -75,10 +75,11 @@ pub const BLOCK_TIMESTAMP_ATTRIBUTE: &str = "block_timestamp";
 /// Tycho's pause flag, set by Fluid's swap-and-arbitrage pause or by the indexer.
 pub const PAUSED_ATTRIBUTE: &str = "paused";
 
-/// Reads Tycho's pause flag: an empty value or `[0]` is not paused, and any other value is paused,
-/// whichever reason set it.
+/// Reads Tycho's pause flag: only `[1]`, Fluid's swap-and-arbitrage pause, pauses the pool. The
+/// indexer's tracing-error pause (`[2]`) is ignored: when one pool's trace fails, the indexer
+/// pauses every pool behind the shared resolver entrypoint, most of which still trade.
 pub fn decode_paused(value: &Bytes) -> bool {
-    !matches!(value.as_ref(), [] | [0])
+    matches!(value.as_ref(), [1])
 }
 
 /// Encodes Fluid resolver output and its block timestamp as pending-state attributes.
