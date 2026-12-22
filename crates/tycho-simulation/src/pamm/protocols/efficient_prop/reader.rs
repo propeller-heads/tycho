@@ -1,7 +1,8 @@
 //! Reads every listing door of one front over JSON-RPC, all at one block.
 //!
-//! A read is three JSON-RPC batches, each one HTTP request, and a fourth where a print lapses
-//! within the book's life (see [`DoorsReader::sample`]). The first, at the latest block, reads
+//! A read is three JSON-RPC batches, and a fourth where a print lapses within the book's life (see
+//! [`DoorsReader::sample`]), each one HTTP request, or as many at once as its requests fill at
+//! [`REQUESTS_PER_BATCH`] in each. The first, at the latest block, reads
 //! the front proxy's EIP-1967 implementation slot (no contract can read it for Multicall3) and
 //! runs `Multicall3.aggregate3` over the block's number, timestamp and chain id, the factory's
 //! `FRONT` and `DOOR_CODEHASH`, the front's `clock` and BaseTime, the millisecond source its clock
@@ -46,7 +47,7 @@ use alloy::{
         Provider, RootProvider, MULTICALL3_ADDRESS,
     },
     rpc::{
-        client::{BatchRequest, Waiter},
+        client::{BatchRequest, ClientRef, Waiter},
         types::{TransactionInput, TransactionRequest},
     },
     sol,
@@ -174,6 +175,11 @@ const MS_PRECOMPILE: Address = address!("000000000000000000000000000000000000007
 /// dearer lender may spend more: a chunk that runs out of the node's gas is asked again, each
 /// contract's calls apart (see [`DoorsReader::chunk_answers`]).
 pub(super) const CALLS_PER_MULTICALL: usize = 48;
+
+/// The most requests sent in one JSON-RPC batch, `tycho-ethereum`'s own default: a node takes no
+/// more than so many in one and refuses a larger batch whole, so a read asking more sends several
+/// at once.
+const REQUESTS_PER_BATCH: usize = 50;
 
 /// The tip word's bit that asks the front's tip-taking `quoteFrom` for the credit route's planned
 /// output where its plan takes the route (`PropAMMFront.PLAN_ONLY`), at a tip of zero.
@@ -847,6 +853,38 @@ impl FrontClock {
         let mut blocks = self.blocks_between(&self.read_at(), &end);
         blocks.push(end);
         blocks
+    }
+}
+
+/// The requests of one read, in JSON-RPC batches of at most [`REQUESTS_PER_BATCH`].
+struct Batches<'a> {
+    client: ClientRef<'a>,
+    full: Vec<BatchRequest<'a>>,
+    open: BatchRequest<'a>,
+    asked: usize,
+}
+
+impl<'a> Batches<'a> {
+    fn new(client: ClientRef<'a>) -> Self {
+        Self { client, full: Vec::new(), open: BatchRequest::new(client), asked: 0 }
+    }
+
+    /// The batch one more request is added to: a new one where the last is full.
+    fn for_one_more(&mut self) -> &mut BatchRequest<'a> {
+        if self.asked > 0 && self.asked.is_multiple_of(REQUESTS_PER_BATCH) {
+            let full = std::mem::replace(&mut self.open, BatchRequest::new(self.client));
+            self.full.push(full);
+        }
+        self.asked += 1;
+        &mut self.open
+    }
+
+    /// Sends them all at once, each an HTTP request of its own: none where nothing was asked.
+    async fn send(self) -> Result<(), TransportError> {
+        let open = (self.asked > 0).then_some(self.open);
+        let batches = self.full.into_iter().chain(open);
+        try_join_all(batches.map(BatchRequest::send)).await?;
+        Ok(())
     }
 }
 
@@ -3833,10 +3871,11 @@ impl DoorsReader {
         Ok(reaches)
     }
 
-    /// Sends `groups` at `block` as one JSON-RPC batch of `aggregate3` calls, every call allowed
-    /// to fail, with reads of the storage `slots` (account and slot) at the block and, when
-    /// `also` asks it, of the front's implementation slot, checked before any answer is looked
-    /// at: against the allow-list, and where code hashes are pinned, against them by a read of
+    /// Sends `groups` at `block` as `aggregate3` calls, every call allowed to fail, in one JSON-RPC
+    /// batch or, past [`REQUESTS_PER_BATCH`], several at once, with reads of the storage `slots`
+    /// (account and slot) at the block and, when `also` asks it, of the front's implementation
+    /// slot, checked before any answer is looked at: against the allow-list, and where code hashes
+    /// are pinned, against them by a read of
     /// the implementation's code after the batch, the first time the implementation is found.
     ///
     /// Each `aggregate3` of a group under a block override starts with Multicall3's block number
@@ -3938,9 +3977,7 @@ impl DoorsReader {
                         .then_some(kept.parent_ms)
                 })
         };
-        let client = self.provider.client();
-        let mut batch = BatchRequest::new(client);
-        let mut asked = 0usize;
+        let mut batch = Batches::new(self.provider.client());
         let mut raws = Vec::new();
         let mut sent: Vec<(Option<At>, usize, Vec<SentChunk>)> = Vec::new();
         for group in &groups {
@@ -3964,7 +4001,6 @@ impl DoorsReader {
                     continue;
                 }
                 let waiter = self.add_aggregate(&mut batch, input, block, group.at, state)?;
-                asked += 1;
                 raws.push(self.chunk_answers(waiter, chunk, checks.len(), block, group, state));
                 waiters.push(SentChunk::Sent(key));
             }
@@ -3974,8 +4010,8 @@ impl DoorsReader {
             if let Some(word) = kept_word(&(account, slot)) {
                 return Ok(SentWord::Kept(word));
             }
-            asked += 1;
             batch
+                .for_one_more()
                 .add_call::<_, U256>("eth_getStorageAt", &(account, slot, block))
                 .map(SentWord::Sent)
                 .map_err(|e| self.connection_error(what, e))
@@ -3991,9 +4027,9 @@ impl DoorsReader {
             None
         };
         let gas_price = if also.gas_price() {
-            asked += 1;
             Some(
                 batch
+                    .for_one_more()
                     .add_call::<_, U256>("eth_gasPrice", &[(); 0])
                     .map_err(|e| self.connection_error("gas price", e))?,
             )
@@ -4001,8 +4037,8 @@ impl DoorsReader {
             None
         };
         let mut header_of = |number: u64| {
-            asked += 1;
             batch
+                .for_one_more()
                 .add_call::<_, Option<Header>>("eth_getBlockByNumber", &(U64::from(number), false))
                 .map_err(|e| self.connection_error("block header", e))
         };
@@ -4021,12 +4057,10 @@ impl DoorsReader {
             Some(number) => Some((number, header_of(number)?)),
             None => None,
         };
-        if asked > 0 {
-            batch
-                .send()
-                .await
-                .map_err(|e| self.connection_error("batch", e))?;
-        }
+        batch
+            .send()
+            .await
+            .map_err(|e| self.connection_error("batch", e))?;
         // What the node answered at a block named by hash, kept for the requests after it.
         let keep = |keep: &dyn Fn(&mut HeadAnswers)| {
             if let Some(hash) = kept_at {
@@ -4236,7 +4270,7 @@ impl DoorsReader {
     /// under its block override and the state override `state`, else that of its sub-second.
     fn add_aggregate(
         &self,
-        batch: &mut BatchRequest<'_>,
+        batch: &mut Batches<'_>,
         input: AlloyBytes,
         block: BlockId,
         at: Option<At>,
@@ -4245,6 +4279,7 @@ impl DoorsReader {
         let request = TransactionRequest::default()
             .to(MULTICALL3_ADDRESS)
             .input(TransactionInput::new(input));
+        let batch = batch.for_one_more();
         match at {
             None => batch.add_call::<_, AlloyBytes>("eth_call", &(request, block)),
             Some(at) => batch.add_call::<_, AlloyBytes>(
@@ -4291,7 +4326,7 @@ impl DoorsReader {
             .chunk_by(|a, b| a.target == b.target)
             .collect();
         let raws = if runs.len() > 1 {
-            let mut batch = BatchRequest::new(self.provider.client());
+            let mut batch = Batches::new(self.provider.client());
             let mut waiters = Vec::with_capacity(runs.len());
             for &run in &runs {
                 let input = aggregate3Call { calls: [checks, run].concat() }

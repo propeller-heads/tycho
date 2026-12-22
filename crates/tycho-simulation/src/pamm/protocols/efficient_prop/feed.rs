@@ -440,7 +440,8 @@ impl EfficientPropFeedBuilder {
     ///
     /// # The load on the node
     ///
-    /// A poll is three HTTP requests (four where a print lapses within the book's life), but a node
+    /// A poll is three HTTP requests (four where a print lapses within the book's life), more where
+    /// one would carry over 50 JSON-RPC calls (they then go out at once), but a node
     /// meters each JSON-RPC call inside them. For `n` listings, each side sampled at about 16 sizes
     /// (32 door quotes a listing; a side on a depth post adds one for each rung boundary its walk
     /// crosses, at most ten, twenty where a standing word may refill it), a poll makes:
