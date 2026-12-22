@@ -39,7 +39,9 @@ pub(super) const OWN_TOKENS_GAS: u64 = 96_744;
 /// What a swap sent direct is charged where its fill takes the pool's credit route, the same on
 /// every pool, lender, chain and side, and measured as [`OWN_TOKENS_GAS`] was: a repayment of the
 /// whole debt at Morpho Blue. A route there was measured up to about 155,000 above it, one through
-/// Venus up to about 1,742,000.
+/// Venus up to about 1,742,000. The front tags every fill that goes through the pool's own swap as
+/// routed: where the pool's direct lane is shut, that is every size of a credit listing, and one
+/// its own tokens cover is then charged this too, more than it costs.
 pub(super) const ROUTE_GAS: u64 = 477_872;
 
 /// What one swap's call adds to a transaction's gas limit, named by every book

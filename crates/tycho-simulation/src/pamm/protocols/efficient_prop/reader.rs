@@ -107,8 +107,9 @@ pub(super) const PRICE_WORD: u8 = 2;
 /// source, which a fill reads for its side's worst price over the prints its lane still holds.
 const GUARD_BIT: usize = 247;
 
-/// Conservative fallback hold bound, ms (2,000 ms), sampled on a guarded storage-build price lane
-/// whose `HOLD_MS()` call has not answered (Stork Fast builder sources are unguarded).
+/// The longest a price lane of a storage build holds a replaced print, ms: sampled where a guarded
+/// source's lane has not answered its `HOLD_MS()`, and the most sampled of what it answers, since
+/// anyone can register a lane (Stork Fast builder sources are unguarded).
 const MAX_HOLD_MS: u64 = 2_000;
 
 /// A tied listing's scopes, its settings word's bits 228-231 read as one number
@@ -3198,7 +3199,12 @@ impl DoorsReader {
                     self.holds_ms
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .insert(*lane, hold_ms.saturating_to());
+                        .insert(
+                            *lane,
+                            hold_ms
+                                .saturating_to::<u64>()
+                                .min(MAX_HOLD_MS),
+                        );
                 }
                 Err(error) => debug!(
                     %lane,
@@ -3720,7 +3726,7 @@ impl DoorsReader {
     /// Whether `door`, whose listing is quoted, is served the sizes its pool's custody fills and no
     /// other, from `views`, the pool's answers beside the door's samples ([`pool_views`]): on a
     /// credit listing whose route the pool's lenders do not let be quoted ([`routable`]), or could
-    /// move another of `doors` ([`shares_what_its_route_owes`]). `None`, with the reason logged,
+    /// move another of `doors` ([`its_route_moves_another`]). `None`, with the reason logged,
     /// where the listing is not quoted on that pool ([`quotable_pool`]): it is left out of this
     /// read, and no other is.
     fn pool_to_quote(
@@ -3733,7 +3739,7 @@ impl DoorsReader {
             debug!(listing = door.listing, pool = %door.pool, reason, "skipping listing");
             return None;
         }
-        Some(!routable(views, door.indices) || shares_what_its_route_owes(door, doors))
+        Some(!routable(views, door.indices) || its_route_moves_another(door, doors))
     }
 
     /// The front's plan for each of `sizes` on one side of a credit listing's `door`, the bid
@@ -3845,7 +3851,7 @@ impl DoorsReader {
     /// How far each side of each of `doors` reaches, the bid then the ask, at the next block
     /// `target` under `state`, or at `block` itself where neither is given (a chain whose words
     /// stand in storage): zero for every side but a credit listing's that may route (on a pool none
-    /// of whose other doors here its route could move, see [`shares_what_its_route_owes`]).
+    /// of whose other doors here its route could move, see [`its_route_moves_another`]).
     ///
     /// The door's most-fillable read answers a credit listing with what its pool's custody fills
     /// unless the pool's own preview fills the whole of the maker's depth (`quoteFillable` in
@@ -3865,7 +3871,7 @@ impl DoorsReader {
         let asked: Vec<_> = doors
             .iter()
             .enumerate()
-            .filter(|(_, door)| door.credit && !shares_what_its_route_owes(door, doors))
+            .filter(|(_, door)| door.credit && !its_route_moves_another(door, doors))
             .flat_map(|(d, door)| {
                 [true, false].map(|bid| {
                     let probes = reach_probes(if bid { &door.bid } else { &door.ask });
@@ -4860,27 +4866,17 @@ fn stepped(samples: Vec<(U256, Option<(U256, FillPath)>)>) -> (Samples, Option<U
     (samples, route_from)
 }
 
-/// The tokens a credit listing's route may leave its pool owing: the listing's own but the pool's
-/// asset (its token 0), which is the collateral a route supplies and withdraws.
-fn may_owe(door: &OpenDoor) -> Vec<Address> {
-    let (base, quote) = door.indices;
-    [(base, door.base), (quote, door.quote)]
-        .into_iter()
-        .filter(|(index, _)| *index != 0)
-        .map(|(_, token)| token)
-        .collect()
-}
-
 /// Whether another of `doors` on the credit listing `door`'s pool could be moved by its route: one
-/// with a credit mode of its own, or one trading a token the route may leave owed ([`may_owe`]).
-/// Each listing is served as a book of its own, and a route that borrows changes what such a one
-/// fills in the same transaction, so `door`'s routed sizes are then not served.
-fn shares_what_its_route_owes(door: &OpenDoor, doors: &[OpenDoor]) -> bool {
-    let owed = may_owe(door);
+/// with a credit mode of its own, or one trading either of `door`'s tokens, since a route pays out
+/// what the pool holds of one, borrows the rest of it, and supplies the other or withdraws it. Each
+/// listing is served as a book of its own, and a route changes what such a one fills in the same
+/// transaction, so `door`'s routed sizes are then not served.
+fn its_route_moves_another(door: &OpenDoor, doors: &[OpenDoor]) -> bool {
+    let tokens = [door.base, door.quote];
     doors.iter().any(|other| {
         other.listing != door.listing &&
             other.pool == door.pool &&
-            (other.credit || owed.contains(&other.base) || owed.contains(&other.quote))
+            (other.credit || tokens.contains(&other.base) || tokens.contains(&other.quote))
     })
 }
 

@@ -400,7 +400,8 @@ impl EfficientPropFeedBuilder {
     /// own, sent at once: past the listings' read, the counts above are each pool's. A poll's books
     /// wait for the slowest pool, but no longer than half the request timeout, nor than half a
     /// block on BNB Chain: a pool that takes longer is left out of that poll, and from the second
-    /// time in a row for ten times as long.
+    /// time in a row for ten times as long. Makers whose books must not wait for one another's can
+    /// each be given a feed of their own, by a builder each with its own approved desks.
     ///
     /// One listing reading no print makes 12 calls a poll, 8 `eth_getStorageAt` and 4 `eth_call`,
     /// which run 64 door quotes of about 70k to 110k gas each: at 250 ms, 48 calls and 256 quotes a
@@ -2411,6 +2412,27 @@ mod tests {
         assert!(calls.load(Ordering::SeqCst) < first);
         let books = Arc::try_unwrap(books).unwrap();
         assert_holds(&listing, state_of(&books, 1), &life);
+    }
+
+    /// A lane that answers a longer hold than any lane keeps is sampled as the longest, so that it
+    /// does not set how many blocks a poll asks: the poll after it answered asks no more than the
+    /// one before.
+    #[tokio::test]
+    async fn a_lanes_hold_past_the_longest_asks_no_more_blocks() {
+        let mut node = FakeNode::new(Vec::new());
+        node.clock = FakeClock::counted(0);
+        guarded_listing_on(&mut node, 400, Some(u64::MAX), 0, (300, 0), 250);
+        let calls = Arc::clone(&node.eth_calls);
+        let now = node.timestamp * 1000;
+        let server = node.spawn().await;
+        let source = source(&server.url(), book_config(), now);
+
+        source.fetch().await.unwrap();
+        let first = calls.swap(0, Ordering::SeqCst);
+        source.fetch().await.unwrap();
+
+        let second = calls.load(Ordering::SeqCst);
+        assert!(second <= first, "{second} calls after {first}");
     }
 
     /// A node that refuses or ignores the overrides cannot show a guarded listing's hold, nor its
@@ -6038,28 +6060,28 @@ mod tests {
             }
         }
 
-        /// A credit listing sharing its pool keeps its route beside listings its route cannot
-        /// move, and is served its custody alone beside one it can: a listing trading the token
-        /// its bids borrow (its quote, the pool's token 1), which the pool's cheap lane refuses to
-        /// pay while owed, or one with a credit mode of its own. A listing sharing only the
-        /// pool's asset, or trading two other tokens, leaves the route served.
+        /// A credit listing is served its custody alone beside a listing of its pool that its route
+        /// can move: one trading either of its tokens, the pool's first among them, which a route
+        /// borrows or pays out as it does the other, or one with a credit mode of its own. The same
+        /// listing on another pool leaves the route served.
         #[rstest]
-        #[case::sharing_only_the_pools_asset(cbbtc_address(), None, Some(2), 0, true)]
+        #[case::trading_the_pools_first_token(cbbtc_address(), None, Some(2), 0, true)]
         #[case::trading_the_token_its_bids_borrow(
             usdc_address(),
             Some(cbbtc_address()),
             Some(1),
             0,
-            false
+            true
         )]
-        #[case::a_second_credit_listing(cbbtc_address(), None, Some(2), 2, false)]
+        #[case::a_second_credit_listing(cbbtc_address(), None, Some(2), 2, true)]
+        #[case::on_another_pool(cbbtc_address(), None, Some(2), 0, false)]
         #[tokio::test]
-        async fn a_credit_listing_keeps_its_route_beside_listings_it_cannot_move(
+        async fn a_credit_listing_is_served_no_route_beside_a_listing_it_can_move(
             #[case] quote: Address,
             #[case] base: Option<Address>,
             #[case] quote_index: Option<u8>,
             #[case] credit_mode: u8,
-            #[case] routed: bool,
+            #[case] same_pool: bool,
         ) {
             let credit = FakeListing::ethereum_credit(1);
             let template = if credit_mode == 0 {
@@ -6068,7 +6090,7 @@ mod tests {
                 FakeListing::ethereum_credit(2)
             };
             let sibling = FakeListing {
-                pool: credit.pool,
+                pool: if same_pool { credit.pool } else { template.pool },
                 base: base.unwrap_or(template.base),
                 base_index: if base.is_some() { 2 } else { 0 },
                 quote,
@@ -6088,7 +6110,7 @@ mod tests {
             assert_eq!(
                 bid.iter()
                     .any(|&(amount, _)| amount > credit_prefix()),
-                routed,
+                !same_pool,
                 "{bid:?}"
             );
             assert_eq!(bid, door_quotes(&credit, &bid, true, ETHEREUM_NEXT_TIME));

@@ -486,11 +486,11 @@
 //! A route borrows or repays inside the swap, which moves what some listings of its pool fill after
 //! it in the same transaction. Each listing is a book of its own, so a credit listing is served its
 //! custody sizes alone where another door sampled in the poll on its pool has a credit mode of its
-//! own or trades a token the route may leave owed: the credit listing's own tokens but the pool's
-//! token 0, the collateral, which a route supplies and withdraws and never borrows. Beside listings
-//! that trade neither it keeps its route. All of a pool's listings still share its custody: the
-//! largest sizes of two books that pay out one token can exceed it together, as on any pool that
-//! several components trade.
+//! own or trades either of the credit listing's tokens: a route pays out what the pool holds of
+//! one, borrows the rest of it, and supplies the other or withdraws it. Beside listings that trade
+//! neither it keeps its route. All of a pool's listings still share its custody: the largest sizes
+//! of two books that pay out one token can exceed it together, as on any pool that several
+//! components trade.
 //!
 //! Its custody sizes alone are served too where its pool's lenders do not show that its route fills
 //! what it previews. The pool is asked for them beside every sample (`venueCount()` and
