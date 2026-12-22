@@ -360,3 +360,11 @@ fn registry_addresses_are_visible_in_contract_address_docs() {
         );
     }
 }
+
+#[test]
+fn evm_reexports_efficient_prop_and_flamm_protocol_systems() {
+    use tycho_execution::encoding::evm::{EFFICIENT_PROP_PROTOCOL_SYSTEM, FLAMM_PROTOCOL_SYSTEM};
+
+    assert_eq!(EFFICIENT_PROP_PROTOCOL_SYSTEM, "pamm:efficient_prop");
+    assert_eq!(FLAMM_PROTOCOL_SYSTEM, "pamm:flamm");
+}
