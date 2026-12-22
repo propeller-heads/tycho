@@ -1,5 +1,8 @@
 {
   "ethereum": {
+    "ekubo_v3_limit_orders": {
+      "limit_orders": "0x4595274Bb18Aaa81FEFCF9e4dbCB018dd0D4b05A"
+    },
     "fallback:rfq:bebop": {
       "fallback_router": "0x9597748b778910B7DEBd229bbf07Ddb9AD19F3b5"
     },

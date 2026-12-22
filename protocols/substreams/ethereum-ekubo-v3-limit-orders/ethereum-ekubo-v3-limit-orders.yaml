@@ -1,0 +1,68 @@
+specVersion: v0.1.0
+package:
+  name: "ethereum_ekubo_v3_limit_orders"
+  version: v0.1.0
+  url: "https://github.com/propeller-heads/tycho/tree/main/protocols/substreams/ethereum-ekubo-v3-limit-orders"
+
+protobuf:
+  files:
+    - tycho/evm/v1/common.proto
+    - tycho/evm/v1/utils.proto
+  importPaths:
+    - ../../../proto
+
+binaries:
+  default:
+    type: wasm/rust-v1
+    file: ../target/wasm32-unknown-unknown/release/ethereum_ekubo_v3_limit_orders.wasm
+
+network: mainnet
+
+# The LimitOrders contract, hex without 0x.
+params:
+  store_bands: &limit_orders "limit_orders=4595274bb18aaa81fefcf9e4dbcb018dd0d4b05a"
+  map_relative_balances: *limit_orders
+  map_protocol_changes: *limit_orders
+
+modules:
+  # Every band that has had a level written, set once: its deltas are the bands a block creates.
+  - name: store_bands
+    kind: store
+    # The block the LimitOrders contract was created in.
+    initialBlock: &start_block 26666613
+    updatePolicy: set_if_not_exists
+    valueType: int64
+    inputs:
+      - params: string
+      - source: sf.ethereum.type.v2.Block
+
+  - name: map_relative_balances
+    kind: map
+    initialBlock: *start_block
+    inputs:
+      - params: string
+      - source: sf.ethereum.type.v2.Block
+    output:
+      type: proto:tycho.evm.v1.BlockBalanceDeltas
+
+  - name: store_balances
+    kind: store
+    initialBlock: *start_block
+    updatePolicy: add
+    valueType: bigint
+    inputs:
+      - map: map_relative_balances
+
+  - name: map_protocol_changes
+    kind: map
+    initialBlock: *start_block
+    inputs:
+      - params: string
+      - source: sf.ethereum.type.v2.Block
+      - store: store_bands
+        mode: deltas
+      - map: map_relative_balances
+      - store: store_balances
+        mode: deltas
+    output:
+      type: proto:tycho.evm.v1.BlockChanges

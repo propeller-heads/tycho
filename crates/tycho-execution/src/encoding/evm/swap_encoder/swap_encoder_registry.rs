@@ -25,10 +25,11 @@ use crate::encoding::{
             bebop::BebopSwapEncoder, bebop_fallback::BebopFallbackSwapEncoder,
             bopamm::BopAMMSwapEncoder, curve::CurveSwapEncoder, dodo_amm_v2::DodoAmmV2SwapEncoder,
             dollarstore::DollarStoreSwapEncoder, ekubo::EkuboSwapEncoder,
-            ekubo_v3::EkuboV3SwapEncoder, elfomofi::ElfomofiSwapEncoder,
-            elfomofi_fallback::ElfomofiFallbackSwapEncoder, erc_4626::ERC4626SwapEncoder,
-            etherfi::EtherfiSwapEncoder, euclid::EuclidSwapEncoder, fallback::FallbackSwapEncoder,
-            fermiswap::FermiSwapEncoder, fluid_v1::FluidV1SwapEncoder, hanji::HanjiSwapEncoder,
+            ekubo_v3::EkuboV3SwapEncoder, ekubo_v3_limit_orders::EkuboV3LimitOrdersSwapEncoder,
+            elfomofi::ElfomofiSwapEncoder, elfomofi_fallback::ElfomofiFallbackSwapEncoder,
+            erc_4626::ERC4626SwapEncoder, etherfi::EtherfiSwapEncoder, euclid::EuclidSwapEncoder,
+            fallback::FallbackSwapEncoder, fermiswap::FermiSwapEncoder,
+            fluid_v1::FluidV1SwapEncoder, hanji::HanjiSwapEncoder,
             hanji_fallback::HanjiFallbackSwapEncoder, hashflow::HashflowSwapEncoder,
             hashflow_fallback::HashflowFallbackSwapEncoder, lido_v4::LidoV4SwapEncoder,
             liquidfi::LiquidfiSwapEncoder, liquidity_party::LiquidityPartySwapEncoder,
@@ -257,6 +258,9 @@ impl SwapEncoderRegistry {
             }
             "ekubo_v2" => Box::new(EkuboSwapEncoder::new(executor_address, self.chain, config)?),
             "ekubo_v3" => Box::new(EkuboV3SwapEncoder::new(executor_address, self.chain, config)?),
+            "ekubo_v3_limit_orders" => {
+                Box::new(EkuboV3LimitOrdersSwapEncoder::new(executor_address, self.chain, config)?)
+            }
             "vm:bopamm" => Box::new(BopAMMSwapEncoder::new(executor_address, self.chain, config)?),
             "dollarstore" => {
                 Box::new(DollarStoreSwapEncoder::new(executor_address, self.chain, config)?)

@@ -1,0 +1,5 @@
+{
+  "base_gas": 60000,
+  "exhausted_level_gas": 11000,
+  "promoted_cohort_gas": 5500
+}

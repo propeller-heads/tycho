@@ -1,0 +1,78 @@
+harness: strict
+substreams_yaml_path: ./ethereum-ekubo-v3-limit-orders.yaml
+protocol_system: "ekubo_v3_limit_orders"
+module_name: "map_protocol_changes"
+protocol_type_names:
+  - "ekubo_v3_limit_orders_band"
+# A band's balance of a token is the sum of the sizes its levels sell in it (Readme, Balances).
+# Core holds every book's tokens in one saved balance, so the lens reads the same sizes from the
+# LimitOrders contract's storage, at the `limit_orders` attribute
+# (adapter-integration/evm/src/balance-lenses/EkuboV3LimitOrdersBalances.sol).
+balance_lens: EkuboV3LimitOrdersBalances
+# The limit is the largest input a take uses up: the cost of every level of the side, plus what
+# is less than the last level's price of one unit, which the book keeps (LimitOrders._take). One
+# unit more is left unspent, so the executor has paid Core more than the take owes and the lock
+# reverts with DebtsNotZeroed.
+limits:
+  kind: hard
+
+# Every test starts at the contract's creation (26666613), the modules' initial block. The
+# contract logs three times up to 26674900: the order, the take and the withdrawal below.
+tests:
+  - name: test_ask_resting
+    # 26673776 places an ask of 0.0015 ETH at level -204355 of the ETH/USDC book, which creates
+    # the band of bitmap word 31969 (levels -204544 to -204289). It rests untouched at 26674532.
+    # The band has no bid, so ETH -> USDC has a zero limit.
+    start_block: 26666613
+    stop_block: 26674532
+    expected_components:
+      - id: "0xa66163bb054a0387d267bc86cce7e6f6c8f44157f4cc4438bc90cf669df5aa17"
+        tokens:
+          - "0x0000000000000000000000000000000000000000" # ETH
+          - "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48" # USDC
+        static_attributes:
+          limit_orders: "0x4595274bb18aaa81fefcf9e4dbcb018dd0d4b05a"
+          min_level: "0xfffce100"
+          max_level: "0xfffce1ff"
+        state_attributes:
+          # 1500000000000000 wei
+          asks/-204355/remaining: "0x0000000000000000000000000000000000000000000000000005543df729c000"
+        creation_tx: "0x6a10b588df5f1e83d23315077305b651562558e568c8d5ce5f66373dddadcdf3"
+
+  - name: test_ask_partly_taken
+    # 26674533 takes 1153465089675384 wei of the ask for 1538098 micro USDC
+    # (0x80684180f00884fac86de93387bd8db00650bb3bbb63dc6622801146a1519b3d), which leaves
+    # 346534910324616 wei at the level until 26674817.
+    start_block: 26666613
+    stop_block: 26674600
+    expected_components:
+      - id: "0xa66163bb054a0387d267bc86cce7e6f6c8f44157f4cc4438bc90cf669df5aa17"
+        tokens:
+          - "0x0000000000000000000000000000000000000000" # ETH
+          - "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48" # USDC
+        static_attributes:
+          limit_orders: "0x4595274bb18aaa81fefcf9e4dbcb018dd0d4b05a"
+          min_level: "0xfffce100"
+          max_level: "0xfffce1ff"
+        state_attributes:
+          # 346534910324616 wei
+          asks/-204355/remaining: "0x00000000000000000000000000000000000000000000000000013b2bf23b6f88"
+        creation_tx: "0x6a10b588df5f1e83d23315077305b651562558e568c8d5ce5f66373dddadcdf3"
+
+  - name: test_ask_withdrawn
+    # 26674817 withdraws the rest of the ask
+    # (0xd62e749d41697b69d57cdbd6bf020dd86d8aad28a900174f18735d74efbb353c). The band stays, with
+    # no level and zero balances, which the lens reads from the emptied slots.
+    start_block: 26666613
+    stop_block: 26674900
+    expected_components:
+      - id: "0xa66163bb054a0387d267bc86cce7e6f6c8f44157f4cc4438bc90cf669df5aa17"
+        tokens:
+          - "0x0000000000000000000000000000000000000000" # ETH
+          - "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48" # USDC
+        static_attributes:
+          limit_orders: "0x4595274bb18aaa81fefcf9e4dbcb018dd0d4b05a"
+          min_level: "0xfffce100"
+          max_level: "0xfffce1ff"
+        creation_tx: "0x6a10b588df5f1e83d23315077305b651562558e568c8d5ce5f66373dddadcdf3"
+        skip_simulation: "the band holds no order at 26674900 (the contract's only logs up to it are the order, the take and the withdrawal), so both directions have a zero limit and there is nothing to quote"

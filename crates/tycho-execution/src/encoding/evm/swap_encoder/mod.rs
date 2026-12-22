@@ -13,6 +13,7 @@ mod dodo_amm_v2;
 mod dollarstore;
 mod ekubo;
 mod ekubo_v3;
+mod ekubo_v3_limit_orders;
 mod elfomofi;
 mod elfomofi_fallback;
 mod erc_4626;

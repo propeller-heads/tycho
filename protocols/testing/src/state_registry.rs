@@ -10,6 +10,7 @@ use tycho_simulation::{
             dollarstore::state::DollarStoreState,
             ekubo::state::EkuboState,
             ekubo_v3::state::EkuboV3State,
+            ekubo_v3_limit_orders::state::EkuboV3LimitOrdersState,
             etherfi::state::EtherfiState,
             filters::{curve_filter, ekubo_v3_extension_filter},
             fluid::FluidV1,
@@ -92,6 +93,13 @@ pub fn register_protocol(
             Some(ekubo_v3_extension_filter),
             decoder_context,
         ),
+        "ekubo_v3_limit_orders" => stream_builder
+            .exchange_with_decoder_context::<EkuboV3LimitOrdersState>(
+                protocol_system,
+                tvl_filter,
+                None,
+                decoder_context,
+            ),
         "ekubo_v2" => stream_builder.exchange_with_decoder_context::<EkuboState>(
             protocol_system,
             tvl_filter,
