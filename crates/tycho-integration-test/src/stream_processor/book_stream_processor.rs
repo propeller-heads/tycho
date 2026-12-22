@@ -785,7 +785,8 @@ fn efficient_prop_approved_desks(
 /// `EFFICIENT_PROP_CREDIT_LISTINGS` (comma-separated `listing=custody sell:custody buy:route
 /// sell:route buy`, the four figures measured on that listing's pool, and optionally a fifth, its
 /// dearest fill before refunds, which its book's gas limit addition is sized from and which is at
-/// least the dearest of the four and 19,900): none when it is unset, so
+/// least the dearest of the four and 19,900; `-` for both route figures where the route was
+/// never measured, which serves the listing its pool's balance alone): none when it is unset, so
 /// no listing with a credit mode, of a stock token's pair, or of a pair and place the feed holds
 /// no measured figure for is served (all five chains require named gas in this harness while
 /// `CLASS_GAS_TABLE` is empty).

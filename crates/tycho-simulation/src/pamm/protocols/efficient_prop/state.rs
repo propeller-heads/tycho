@@ -336,7 +336,12 @@ pub struct CreditGas {
     /// Gas charged for a fill paid from the pool's custody, each direction.
     pub custody: DirectionGas,
     /// Gas charged for a fill routed through the pool's credit route, each direction, or `None`
-    /// where none was measured: a routed fill is then refused, never charged another figure.
+    /// where none was measured, as none can be while the listing's credit path is off. A listing
+    /// with a credit mode is then quoted only the sizes the front's plan pays from its pool's
+    /// balance at every moment sampled, and nothing from the first routed size up. Such a size
+    /// may still route when it lands, where the balance falls first: with the credit path off
+    /// that fill reverts, and with it on it costs more than it was charged. A listing in no
+    /// credit mode is never charged this pair.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route: Option<DirectionGas>,
     /// The dearest fill measured on the listing, before refunds: what its call used on the
@@ -345,7 +350,7 @@ pub struct CreditGas {
     /// gas limit is sized from this one, so the book of a listing with a credit mode names a
     /// limit (`gas_limit_addition`) only where its gas names it, and the book of a listing in no
     /// credit mode sizes its limit from it where it is over the custody fill and its refund.
-    /// Never under the dearest of the four charges and the least refund
+    /// Never under the dearest of the charges named and the least refund
     /// (`Self::least_before_refunds`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub most_before_refunds: Option<NonZeroU64>,
@@ -380,42 +385,39 @@ impl std::str::FromStr for CreditGas {
 
     /// Reads `custody sell:custody buy:route sell:route buy`, four gas figures above zero: a
     /// custody fill selling base and buying it, then a routed fill selling base and buying it.
-    /// A fifth, where given, is the dearest fill measured on the listing before refunds
-    /// ([`Self::most_before_refunds`]), refused where it is under the dearest of the four and
-    /// the 19,900 every fill is refunded: a charge is net of its refund.
+    /// A route never measured is `-` in both its places, never a zero ([`Self::route`]). A
+    /// fifth, where given, is the dearest fill measured on the listing before refunds
+    /// ([`Self::most_before_refunds`]), refused where it is under the dearest of the charges
+    /// named and the 19,900 every fill is refunded: a charge is net of its refund.
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let figures = text
-            .split(':')
-            .map(|figure| {
-                figure
-                    .trim()
-                    .parse::<NonZeroU64>()
-                    .map_err(|e| format!("{figure} is not a gas figure above zero: {e}"))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let ([custody_sell, custody_buy, route_sell, route_buy], most_before_refunds) =
-            (match figures[..] {
-                [custody_sell, custody_buy, route_sell, route_buy] => {
-                    Some(([custody_sell, custody_buy, route_sell, route_buy], None))
-                }
-                [custody_sell, custody_buy, route_sell, route_buy, most] => {
-                    Some(([custody_sell, custody_buy, route_sell, route_buy], Some(most)))
-                }
-                _ => None,
-            })
-            .ok_or_else(|| {
-                format!(
+        let figures: Vec<_> = text.split(':').map(str::trim).collect();
+        let (custody, route, most) = match figures[..] {
+            [sell, buy, route_sell, route_buy] => ((sell, buy), (route_sell, route_buy), None),
+            [sell, buy, route_sell, route_buy, most] => {
+                ((sell, buy), (route_sell, route_buy), Some(most))
+            }
+            _ => {
+                return Err(format!(
                     "{text} is not four gas figures, custody sell:custody buy:route sell:route \
                      buy, or five with the dearest fill before refunds"
-                )
-            })?;
+                ))
+            }
+        };
+        let figure = |figure: &str| {
+            figure
+                .parse::<NonZeroU64>()
+                .map_err(|e| format!("{figure} is not a gas figure above zero: {e}"))
+        };
+        let pair = |(sell, buy): (&str, &str)| -> Result<DirectionGas, String> {
+            Ok(DirectionGas { sell_base: figure(sell)?, buy_base: figure(buy)? })
+        };
         let gas = Self {
-            custody: DirectionGas { sell_base: custody_sell, buy_base: custody_buy },
-            route: Some(DirectionGas { sell_base: route_sell, buy_base: route_buy }),
-            most_before_refunds,
+            custody: pair(custody)?,
+            route: if route == ("-", "-") { None } else { Some(pair(route)?) },
+            most_before_refunds: most.map(figure).transpose()?,
         };
         let least = gas.least_before_refunds();
-        match most_before_refunds {
+        match gas.most_before_refunds {
             Some(most) if most.get() < least => Err(format!(
                 "{most} is under {least}, the dearest of the four charges and the \
                  {CUSTODY_FILL_REFUND} every fill is refunded, so it is not the dearest fill \

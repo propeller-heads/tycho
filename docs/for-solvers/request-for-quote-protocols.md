@@ -398,6 +398,8 @@ Each book attaches up to two static attributes beside per-swap charges whenever 
 
 A listing without measured figures omits both attributes through the fallback router, and neither attribute covers your fallback pool. On a credit-mode listing, always size transaction gas limits from the route's pre-refund gas.
 
+Leave `CreditGas::route` as `None` for a credit-mode listing whose route you have not measured. The feed then quotes only sizes the pool's own balance pays at the read. If another fill takes that balance before your swap lands, the swap reverts while the listing's credit path is off, and costs more gas than the simulator charged while it is on.
+
 The feed quotes past custody only as far as the door answers at the read. A buy past custody that repays pool debt quotes only while the pool carries debt and reverts (`NotEnoughDepth`) once the pool owes nothing.
 {% endhint %}
 

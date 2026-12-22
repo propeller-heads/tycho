@@ -2973,7 +2973,8 @@ impl DoorsReader {
     /// any, is no sample. Its sides that may route are first asked how far they reach at the
     /// read's block ([`Self::reaches`]), and are run custody sizes then routed sizes
     /// ([`stepped`]), its custody sizes alone where another door here shares what its route
-    /// owes ([`custody_run`]). Every door's pool is asked its two balances at the block.
+    /// owes or its gas names no route figures ([`custody_alone`], [`custody_run`]). Every
+    /// door's pool is asked its two balances at the block.
     ///
     /// A node that refuses the override or runs it at another moment on the front's clock (caught
     /// by the reads of the clock under it, see [`DoorsReader::batch`]) leaves a side its samples
@@ -3416,9 +3417,10 @@ impl DoorsReader {
             let pool_code_version = pool_versions.next().flatten();
             let (bid, bid_route_from, bid_holds, bid_until_ms) = take(2 * d);
             let (ask, ask_route_from, ask_holds, ask_until_ms) = take(2 * d + 1);
-            // A credit listing sharing its pool with a door its route could move is served its
-            // custody sizes alone, as on a chain whose builders land makers' updates.
-            let custody_only = door.credit.is_some() && shares_what_its_route_owes(door, doors);
+            // A credit listing sharing its pool with a door its route could move, or whose gas
+            // names no route figures, is served its custody sizes alone, as on a chain whose
+            // builders land makers' updates.
+            let custody_only = custody_alone(door, doors);
             let (bid, bid_route_from) = custody_run(bid, bid_route_from, custody_only);
             let (ask, ask_route_from) = custody_run(ask, ask_route_from, custody_only);
             reads.push(DoorRead {
@@ -3468,7 +3470,8 @@ impl DoorsReader {
     /// custody sizes, then routed sizes: a custody size above a routed one ends it, as a refusal
     /// does (see [`stepped`]). A credit listing sharing its pool with another door here that its
     /// route could move, one with a credit mode or one trading a token the route may leave owed,
-    /// is served its custody sizes alone (see [`shares_what_its_route_owes`], [`custody_run`]).
+    /// is served its custody sizes alone (see [`shares_what_its_route_owes`], [`custody_run`]),
+    /// and so is one whose gas names no route figures ([`custody_alone`]).
     async fn sample_next_block(
         &self,
         doors: &[OpenDoor],
@@ -3659,7 +3662,7 @@ impl DoorsReader {
             else {
                 break;
             };
-            let custody_only = door.credit.is_some() && shares_what_its_route_owes(door, doors);
+            let custody_only = custody_alone(door, doors);
             let (bid, bid_route_from) = custody_run(bid, bid_route_from, custody_only);
             let (ask, ask_route_from) = custody_run(ask, ask_route_from, custody_only);
             reads.push(DoorRead {
@@ -3801,8 +3804,8 @@ impl DoorsReader {
     /// How far each side of each of `doors` reaches, the bid then the ask, at the next block
     /// `target` under `state`, or at `block` itself where neither is given (a chain whose words
     /// stand in storage): zero for every side but a credit listing's that may route (one
-    /// named with its gas, on a pool none of whose other doors here its route could move, see
-    /// [`shares_what_its_route_owes`]).
+    /// named with its route's gas, on a pool none of whose other doors here its route could
+    /// move, see [`custody_alone`]).
     ///
     /// The door's most-fillable read answers a credit listing with what its pool's custody fills
     /// unless the pool's own preview fills the whole of the maker's depth (`quoteFillable` in
@@ -3822,7 +3825,7 @@ impl DoorsReader {
         let asked: Vec<_> = doors
             .iter()
             .enumerate()
-            .filter(|(_, door)| door.credit.is_some() && !shares_what_its_route_owes(door, doors))
+            .filter(|(_, door)| door.credit.is_some() && !custody_alone(door, doors))
             .flat_map(|(d, door)| {
                 [true, false].map(|bid| {
                     let probes = reach_probes(if bid { &door.bid } else { &door.ask });
@@ -4716,6 +4719,14 @@ fn shares_what_its_route_owes(door: &OpenDoor, doors: &[OpenDoor]) -> bool {
             other.pool == door.pool &&
             (other.credit.is_some() || owed.contains(&other.base) || owed.contains(&other.quote))
     })
+}
+
+/// Whether the credit listing `door` is served the sizes its pool's custody fills and no other:
+/// where its gas names no figures for its route, so no routed fill could be charged, or where
+/// its route could move another of `doors` ([`shares_what_its_route_owes`]).
+fn custody_alone(door: &OpenDoor, doors: &[OpenDoor]) -> bool {
+    door.credit
+        .is_some_and(|gas| gas.route.is_none() || shares_what_its_route_owes(door, doors))
 }
 
 /// A side's samples and its least routed size, or where `custody_only`, its custody run alone:

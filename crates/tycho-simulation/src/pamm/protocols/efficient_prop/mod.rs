@@ -306,7 +306,7 @@
 //! and size no limit. That holds for a credit listing served its custody sizes alone (one sharing
 //! its pool) as for one served its route: the front sends a fill through the credit route
 //! wherever custody falls short at the fill, so a custody figure is never that book's limit. A
-//! fifth figure is at least the dearest of the four charges and 19,900, the least refund traced:
+//! fifth figure is at least the dearest of the charges named and 19,900, the least refund traced:
 //! a charge is net of its refund. A listing with no figure of its own carries neither attribute
 //! through the fallback router. Neither figure counts the pool a solver names to fall back on,
 //! and the headroom was measured sent direct.
@@ -546,6 +546,12 @@
 //! wstETH/USDT and USDT/USDC filling exactly their quotes in the same block and the next. All of
 //! a pool's listings still share its custody: the largest sizes of two books that pay out one
 //! token can exceed it together, as on any pool that several components trade.
+//!
+//! A credit listing whose gas names no route figures ([`CreditGas::route`] is `None`) is served
+//! its custody sizes alone as well, on a pool of its own too: no routed fill could be charged. No
+//! figure can be measured while a listing's credit path is off, so name none rather than a
+//! guess. A size quoted so may still route when it lands, where the pool's balance falls first:
+//! with the credit path off that fill reverts, and with it on it costs more than it was charged.
 //!
 //! One route figure a side cannot hold every state: on the first pool a borrow that is the
 //! block's second spends about 78,000 less than its first, a repay after more of the pool's

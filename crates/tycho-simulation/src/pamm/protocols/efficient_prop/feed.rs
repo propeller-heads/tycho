@@ -281,6 +281,10 @@ impl EfficientPropFeedBuilder {
     /// premium's edges, a guarded lane's hold, a lapsing print's blocks): a size whose path
     /// differs between two of them is not quoted, and its side's run ends there.
     ///
+    /// Where the route was never measured, leave [`CreditGas::route`] `None`, never a guess: the
+    /// listing is then served only the sizes its pool's balance pays, and its route is not asked
+    /// how far it reaches.
+    ///
     /// The four charges are the least seen, so they size no gas limit. Name the dearest fill
     /// measured on the listing before refunds as well ([`CreditGas::most_before_refunds`]) and
     /// its book carries what a swap's call adds to a gas limit; a listing with a credit mode
