@@ -34,13 +34,13 @@ use super::{
     erc20_token::{Overwrites, TokenProxyOverwriteFactory},
     models::Capability,
     tycho_simulation_contract::TychoSimulationContract,
+    utils::find_share_balance_slot,
 };
 use crate::{
     evm::{
         engine_db::{engine_db_interface::EngineDatabaseInterface, tycho_db::PreCachedDB},
         override_stream::{FailurePolicy, OverrideSnapshot},
         protocol::{
-            erc4626::vm::find_share_balance_slot,
             u256_num::{biguint_to_uint, u256_to_biguint, u256_to_f64},
             utils::bytes_to_address,
         },
