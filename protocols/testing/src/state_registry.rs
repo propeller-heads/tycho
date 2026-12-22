@@ -5,6 +5,7 @@ use tycho_simulation::{
             aero_basic::state::AeroBasicState,
             aerodrome_slipstreams::state::AerodromeSlipstreamsState,
             biconomy::BiconomyState,
+            cowamm::state::CowAMMState,
             curve::CurveState,
             dodo_amm_v2::state::DodoAmmV2State,
             dollarstore::state::DollarStoreState,
@@ -111,6 +112,12 @@ pub fn register_protocol(
                 decoder_context,
             ),
         "fluid_v1" => stream_builder.exchange_with_decoder_context::<FluidV1>(
+            protocol_system,
+            tvl_filter,
+            None,
+            decoder_context,
+        ),
+        "cowamm" => stream_builder.exchange_with_decoder_context::<CowAMMState>(
             protocol_system,
             tvl_filter,
             None,
