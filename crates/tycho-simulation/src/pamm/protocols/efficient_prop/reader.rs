@@ -1375,6 +1375,10 @@ pub(super) struct DoorsReader {
     /// [`EfficientPropFeedBuilder::credit_listing`]:
     /// crate::pamm::protocols::efficient_prop::EfficientPropFeedBuilder::credit_listing
     credit: BTreeMap<u32, CreditGas>,
+    /// Whether a listing the caller named no gas for may have a figure all the same, the fallback
+    /// router's or its class's: where not, it is left out before the node is asked for its record
+    /// or a quote.
+    pub(super) serves_unnamed: bool,
     /// The desk contracts whose listings are served, on a chain whose makers have one: see
     /// [`ApprovedDesks`].
     desks: ApprovedDesks,
@@ -1464,6 +1468,7 @@ impl DoorsReader {
             min_tip_cap_wei,
             price_sources,
             credit,
+            serves_unnamed: true,
             desks,
             door_codehash: None,
             implementation_codehashes: BTreeSet::new(),
@@ -2600,16 +2605,14 @@ impl DoorsReader {
             // of an asset-module pair (a stock token) runs its module's rules inside every fill:
             // the token's own reads, each given up to 28,000 gas (`PropAMMStockRules.READ_GAS`),
             // which differ by token and which no measured figure holds. It is served only with
-            // such a figure, and left out otherwise rather than charged less than it spends.
+            // such a figure, and left out otherwise rather than charged less than it spends. So is
+            // any listing where no other figure could charge it: it would be no book.
             let asset_module = view.pairWord.bit(PAIR_ASSET_BIT);
             let named_gas = match (credit, self.credit.get(&id)) {
                 (Some(_), _) => None,
                 (None, Some(gas)) => Some(*gas),
-                (None, None) if asset_module => {
-                    debug!(
-                        listing = id,
-                        "skipping listing of an asset-module pair with no gas configured"
-                    );
+                (None, None) if asset_module || !self.serves_unnamed => {
+                    debug!(listing = id, "skipping listing with no gas configured");
                     left_out(NotCovered::NoGas);
                     continue;
                 }

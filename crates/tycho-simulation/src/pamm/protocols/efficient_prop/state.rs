@@ -131,6 +131,14 @@ pub(super) fn class_gas(
     class_gas_in(CLASS_GAS_TABLE, pool_code_version, chain, pair)
 }
 
+/// Whether a class figure is measured on `chain`: where none is, a listing sent direct is served
+/// only where its caller names its gas.
+pub(super) fn any_class_gas(chain: GasChain) -> bool {
+    CLASS_GAS_TABLE
+        .iter()
+        .any(|&(_, entry_chain, ..)| entry_chain == chain)
+}
+
 /// One gas figure each direction: selling base for quote, and buying base with quote.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirectionGas {

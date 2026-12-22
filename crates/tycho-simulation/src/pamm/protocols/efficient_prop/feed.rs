@@ -27,7 +27,9 @@ use crate::{
         ladder::Ladder,
         overrides::{Cadence, NextBlockReader},
         reader::{lagging, DoorRead, DoorsRead, DoorsReader, Hold, Samples, MAX_TOKEN_DECIMALS},
-        state::{fallback_measured_on, CreditGas, Deadline, EfficientPropState, GasChain},
+        state::{
+            any_class_gas, fallback_measured_on, CreditGas, Deadline, EfficientPropState, GasChain,
+        },
         telemetry::{self, PollOutcome},
         walk::SideWalk,
         EfficientPropDeployment, ARBITRUM_IMPLEMENTATION_CODEHASH, ASK_VALID_UNTIL_MS_ATTRIBUTE,
@@ -821,6 +823,7 @@ impl EfficientPropFeedBuilder {
             desks,
             next_block,
         );
+        reader.serves_unnamed = through_fallback || any_class_gas(gas_chain);
         reader.door_codehash = door_codehash;
         reader.implementation_codehashes = implementation_codehashes;
         Ok(EfficientPropFeed {

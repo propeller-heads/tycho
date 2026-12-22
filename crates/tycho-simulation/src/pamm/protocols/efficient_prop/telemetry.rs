@@ -102,7 +102,8 @@ pub(super) enum NotKept {
 pub(super) enum NotCovered {
     /// Its maker's desk contract is not approved.
     DeskNotApproved,
-    /// It has a credit mode, or trades a stock token, and the caller named no gas for it.
+    /// The caller named no gas for it, and it has a credit mode, trades a stock token, or is sent
+    /// direct on a chain where no class figure is measured.
     NoGas,
     /// Its credit mode is one the feed does not serve: above the three the front knows. The
     /// deployed front keeps the mode in two bits, so no listing of it has one and this reason
@@ -168,7 +169,7 @@ impl NotCovered {
     pub(super) fn why(self) -> &'static str {
         match self {
             Self::DeskNotApproved => "its desk contract is not approved",
-            Self::NoGas => "it has a credit mode or trades a stock token, and no gas is named",
+            Self::NoGas => "no gas is named for it, and no other figure charges its fills",
             Self::CreditMode => "its credit mode is not served",
             Self::TipCapUnderFloor => "it caps the tip under the floor",
             Self::UnknownToken => "one of its tokens is not in the feed's",
