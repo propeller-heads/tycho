@@ -60,8 +60,8 @@
 //! samples rounded down, and refuses sizes below the smallest sample or above the largest. The
 //! chord is a lower bound on the fill wherever the output is concave in the input, as the front's
 //! rung ladder and its per-fill fee make it; where the samples show otherwise by more than the
-//! door's rounding down of each output explains, the state quotes the smaller sample's output for
-//! that stretch instead.
+//! door's roundings of each output and each level's input explain, the state quotes the smaller
+//! sample's output for that stretch instead.
 //!
 //! A listing's levels do not age within a book's life: its word prices the same at every block, and
 //! a maker's bucket only refills. Each size is sampled in the same pinned call at the block, and

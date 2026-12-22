@@ -288,11 +288,17 @@ impl Ladder {
     }
 }
 
+/// The most levels' ends one stretch can span: the tier's and each rung's but the last, whose end
+/// is the side's total.
+const MAX_LEVEL_ENDS: u8 = 16;
+
 /// Whether the second stretch of three points rises faster than the first by more than the
 /// door's rounding explains. Each output is the door's rounded down, so it lies less than one unit
-/// under the unrounded one: a concave output's samples satisfy
-/// `(o2 - o1 - 1) / (a2 - a1) <= (o1 - o0 + 1) / (a1 - a0)`, and only samples that break it are
-/// steeper. A strict comparison would hold the lower output over stretches where a straight run
+/// under the unrounded one, and the door takes each level it finishes for an input rounded up, so
+/// up to one unit of input for each level's end the first stretch spans buys nothing. A front's
+/// walk so satisfies `(o2 - o1 - 1) / (a2 - a1) <= (o1 - o0 + 1) / (a1 - a0 - MAX_LEVEL_ENDS)`,
+/// and only samples that break it are steeper; a first stretch no longer than that says nothing of
+/// the price. A strict comparison would hold the lower output over stretches where a straight run
 /// of the door's prices merely rounded differently at its ends.
 fn steeper(points: &[(U256, U256)]) -> bool {
     let [(a0, o0), (a1, o1), (a2, o2)] = points else {
@@ -301,7 +307,8 @@ fn steeper(points: &[(U256, U256)]) -> bool {
     // The outputs strictly increase and the first is not zero, so neither bound wraps; the
     // products are cross-multiplied without overflow.
     let one = U256::from(1u8);
-    let later: U512 = (*o2 - *o1 - one).widening_mul(*a1 - *a0);
+    let bought = (*a1 - *a0).saturating_sub(U256::from(MAX_LEVEL_ENDS));
+    let later: U512 = (*o2 - *o1 - one).widening_mul(bought);
     let earlier: U512 = (*o1 - *o0 + one).widening_mul(*a2 - *a1);
     later > earlier
 }
