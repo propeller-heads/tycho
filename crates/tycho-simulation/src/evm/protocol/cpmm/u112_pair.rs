@@ -156,8 +156,10 @@ impl OrientedPair {
     }
 
     /// The input that moves the pair's price to `target_num / target_den` (output per input), and
-    /// its output. `None` when the target is unreachable: above the current price, past uint112, or
-    /// buying nothing.
+    /// its output. If that input would take the input reserve past `U112::MAX`, it is capped at
+    /// `U112::MAX - reserve_in`, where the price stays above the target. `None` when the target is
+    /// above the current price, the input reserve is already at `U112::MAX`, or the input buys no
+    /// output.
     ///
     /// # Errors
     ///
@@ -175,12 +177,12 @@ impl OrientedPair {
             U256::from_limbs(target_num),
             U256::from_limbs(target_den),
             fee,
-        )?
-        else {
+        ) else {
             return Ok(None);
         };
-        // The pair reverts when the new reserve passes uint112, so that target is unreachable.
-        if reserve_in + amount_in > U256::from(U112::MAX) {
+        // The pair reverts if the new input reserve exceeds `U112::MAX`.
+        let amount_in = amount_in.min(U256::from(U112::MAX - self.reserve_in));
+        if amount_in.is_zero() {
             return Ok(None);
         }
         let amount_out = cpmm_get_amount_out(amount_in, reserve_in, reserve_out, fee)?;
@@ -585,6 +587,44 @@ mod tests {
             ),
             "{result:?}"
         );
+    }
+
+    #[rstest]
+    // Starting from a reserve of 2^111, reaching 2^-60 would take the input reserve past
+    // `U112::MAX`. The input is capped at a = 2^111 - 1, which buys
+    // floor(a * 9970 * 10^18 / (2^111 * 10000 + a * 9970)).
+    #[case::reserve_below_max(
+        U112::from(1u8) << 111,
+        Some(("2596148429267413814265248164610047", "499248873309964947"))
+    )]
+    #[case::reserve_at_max(U112::MAX, None)]
+    fn test_query_supply_to_price_past_uint112(
+        #[case] reserve0: U112,
+        #[case] expected: Option<(&str, &str)>,
+    ) {
+        let state = UniswapV2State::new(reserve0, U112::from(10u64.pow(18)));
+        let target_den = U256::from(1u64) << 60usize;
+        let expected = expected.map(|(amount_in, amount_out)| {
+            (
+                *U256::from_str(amount_in)
+                    .unwrap()
+                    .as_limbs(),
+                *U256::from_str(amount_out)
+                    .unwrap()
+                    .as_limbs(),
+            )
+        });
+
+        let supply = query_supply_to_price(
+            &state,
+            &token_0(),
+            &token_1(),
+            *U256::from(1u64).as_limbs(),
+            *target_den.as_limbs(),
+        )
+        .unwrap();
+
+        assert_eq!(supply, expected);
     }
 
     fn delta(attributes: &[(&str, Bytes)]) -> ProtocolStateDelta {
