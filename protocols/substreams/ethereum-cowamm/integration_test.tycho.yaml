@@ -1,4 +1,4 @@
-substreams_yaml_path: ./substreams.yaml
+substreams_yaml_path: ./ethereum-cowamm.yaml
 protocol_system: "cowamm"
 # Contract balance of LP Token does not correlate with what we are tracking (LP Token supply)
 # so we skip balance check so we don't get token balance mismatch in tests
