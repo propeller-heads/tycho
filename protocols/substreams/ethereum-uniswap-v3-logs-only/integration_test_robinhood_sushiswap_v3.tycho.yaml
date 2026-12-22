@@ -24,3 +24,4 @@ tests:
           tick_spacing: "0x3c"
         creation_tx: "0xdfd05af25618173ace6ab4800612d728ddd82826d4dbdb45b2772793c8f4219d"
         skip_simulation: false
+        skip_execution: "USDG stores balances in 64 bits, and 0.1% of the pool's USDG limit is already past that"
