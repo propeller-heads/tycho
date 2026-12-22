@@ -166,7 +166,7 @@ where
 /// Writes `BALANCE_SLOT_SENTINEL + base slot` into `owner`'s entry of a Solidity mapping at every
 /// base slot in `SHARE_BALANCE_MAPPING_SLOTS` and reads it back through `balanceOf`, in a single
 /// call. Fails when `balanceOf` returns none of them.
-fn find_share_balance_slot<D: EngineDatabaseInterface + Clone + Debug>(
+pub(crate) fn find_share_balance_slot<D: EngineDatabaseInterface + Clone + Debug>(
     vm_engine: &SimulationEngine<D>,
     pool: &Address,
     owner: AlloyAddress,
