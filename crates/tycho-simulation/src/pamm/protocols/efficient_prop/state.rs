@@ -280,19 +280,31 @@ pub(super) struct GasOutlook {
     /// path's figure), and through the fallback router for a listing with no figure of its own.
     pub expected: Option<u64>,
     /// What one swap's call adds to a transaction's gas limit: the dearest fill the listing has a
-    /// figure for, before refunds, and a quarter on top, the headroom the calls' forwarding
-    /// needs (see the module doc of `efficient_prop`, Gas). Sent direct: the custody fill and its
-    /// refund, or the dearest fill the listing's gas names where that is more
+    /// figure for, before refunds, what an empty receiver adds ([`RECEIVER_FIRST_WRITE_GAS`]), and
+    /// a quarter on top of both, the headroom the calls' forwarding needs (see the module doc of
+    /// `efficient_prop`, Gas). That fill, sent direct: the custody fill and its refund, or the
+    /// dearest fill the listing's gas names where that is more
     /// ([`CreditGas::most_before_refunds`]); on a listing with a credit mode, that dearest fill
-    /// alone, whatever the size and whether or not its book serves a routed size, and `None`
-    /// where its gas names none. Through the fallback router: the same fill as sent direct and
-    /// the most of the router's additions, `None` for a listing with no figure of its own, and
-    /// nothing in it for the pool a solver names to fall back on.
+    /// alone, whatever the size and whether or not its book serves a routed size, and `None` where
+    /// its gas names none. Through the fallback router: the same fill as sent direct and the most
+    /// of the router's additions, `None` for a listing with no figure of its own, and nothing in it
+    /// for the pool a solver names to fall back on.
     pub limit: Option<u64>,
 }
 
-/// `gas` and a quarter on top, rounded up.
+/// The most a fill spends beyond its figure where its receiver holds none of the output, as the
+/// Tycho router does: the token writes the receiver's balance from zero for 20,000, and 2,100
+/// more where nothing in the transaction has read that slot, as on a solver's own call of the
+/// door, against the 2,900 every figure counts for a receiver that held some and was read. The
+/// feed can't know the receiver, so each gas limit counts it, and no charge does. A token that
+/// writes more than its balance for a new holder needs its dearest fill measured with a receiver
+/// holding none ([`CreditGas::most_before_refunds`]).
+const RECEIVER_FIRST_WRITE_GAS: u64 = 20_000 + 2_100 - 2_900;
+
+/// The gas limit of a fill using `gas` before refunds: that, [`RECEIVER_FIRST_WRITE_GAS`] and a
+/// quarter on top of both, rounded up.
 const fn with_headroom(gas: u64) -> u64 {
+    let gas = gas.saturating_add(RECEIVER_FIRST_WRITE_GAS);
     gas.saturating_add(gas.div_ceil(4))
 }
 
@@ -350,6 +362,8 @@ pub struct CreditGas {
     /// gas limit is sized from this one, so the book of a listing with a credit mode names a
     /// limit (`gas_limit_addition`) only where its gas names it, and the book of a listing in no
     /// credit mode sizes its limit from it where it is over the custody fill and its refund.
+    /// Measure it with a receiver holding some of the output, whose first balance each limit adds,
+    /// or, for a token that writes more than that balance for a new holder, one holding none.
     /// Never under the dearest of the charges named and the least refund
     /// (`Self::least_before_refunds`).
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -282,34 +282,37 @@
 //! first pool's route 84,400 to 99,500). A fill also forwards its gas through the door, the main
 //! contract and the pool, each call keeping a 64th back, so a transaction needs more gas than it
 //! uses: the least limit that let a fill through was 11% to 20% above the gas it used before
-//! refunds, measured through Ethereum's `PropAMMExecutor` on the first pool's four listings. Size
-//! a limit from that sum with at least 25% on top, or the fill runs out of gas and reverts.
+//! refunds, measured through Ethereum's `PropAMMExecutor` on the first pool's four listings. Those
+//! fills paid a receiver that held some of the output. One that holds none, as the Tycho router
+//! does, costs up to 19,200 more: its balance is written from zero, for 20,000 and up to 2,100 to
+//! read it first, against 2,900. Size a limit from that sum and the 19,200, with at least 25% on
+//! top, or the fill runs out of gas and reverts.
 //!
 //! Each book carries both figures beside its swaps' charges, as static attributes, each only where
 //! a figure measured on the listing, or named for it, states it. A charge is a floor, never above
 //! what its fill costs, so it is not what a fill is expected to cost wherever the fill has a dearer
 //! branch. [`EXPECTED_GAS_ATTRIBUTE`] is what a fill the pool's custody pays is measured to cost,
 //! in the charge's own terms: the dearer direction's custody fill sent direct (its charge), and
-//! through the fallback router at least that fill and the least of the router's additions
-//! (48,794), less the 48,000 the estimator adds at the least (40,000 for the router and 8,000 for
-//! a Uniswap V2 quote). A listing with a credit mode sent direct
-//! carries none: its routed fills cost several times its custody fills, and each swap's charge is
-//! already its own path's figure. [`GAS_LIMIT_ADDITION_ATTRIBUTE`] is what one swap's call adds
-//! to a gas limit by this section's rule, not a transaction's limit: the dearest fill the listing
-//! has a figure for before refunds, and 25% on top. On a listing in no credit mode that is the
-//! custody fill and its refund of 19,900, or the dearest fill `credit_listing` names as a fifth
-//! figure where that is more; through the fallback router that fill and the most of the router's
-//! additions (74,415). On a listing with a credit mode it is the dearest fill measured on that
-//! listing, whatever the size, which `credit_listing` names as a fifth figure
-//! ([`CreditGas::most_before_refunds`]: 1,134,823 on the first pool's listing, so 1,418,529); the
-//! book carries none where no such figure is named, since the route's charges are the least seen
-//! and size no limit. That holds for a credit listing served its custody sizes alone (one sharing
-//! its pool) as for one served its route: the front sends a fill through the credit route
-//! wherever custody falls short at the fill, so a custody figure is never that book's limit. A
-//! fifth figure is at least the dearest of the charges named and 19,900, the least refund traced:
+//! through the fallback router at least that fill and the least of the router's additions (48,794),
+//! less the 48,000 the estimator adds at the least (40,000 for the router and 8,000 for a Uniswap
+//! V2 quote). A listing with a credit mode sent direct carries none: its routed fills cost several
+//! times its custody fills, and each swap's charge is already its own path's figure.
+//! [`GAS_LIMIT_ADDITION_ATTRIBUTE`] is what one swap's call adds to a gas limit by this section's
+//! rule, not a transaction's limit: the dearest fill the listing has a figure for before refunds,
+//! 19,200 for a receiver holding none of the output, and 25% on top of both. On a listing in no
+//! credit mode that fill is the custody fill and its refund of 19,900, or the dearest fill
+//! `credit_listing` names as a fifth figure where that is more; through the fallback router that
+//! fill and the most of the router's additions (74,415). On a listing with a credit mode it is the
+//! dearest fill measured on that listing, whatever the size, which `credit_listing` names as a
+//! fifth figure ([`CreditGas::most_before_refunds`]: 1,134,823 on the first pool's listing, so
+//! 1,442,529); the book carries none where no such figure is named, since the route's charges are
+//! the least seen and size no limit. That holds for a credit listing served its custody sizes alone
+//! (one sharing its pool) as for one served its route: the front sends a fill through the credit
+//! route wherever custody falls short at the fill, so a custody figure is never that book's limit.
+//! A fifth figure is at least the dearest of the charges named and 19,900, the least refund traced:
 //! a charge is net of its refund. A listing with no figure of its own carries neither attribute
-//! through the fallback router. Neither figure counts the pool a solver names to fall back on,
-//! and the headroom was measured sent direct.
+//! through the fallback router. Neither figure counts the pool a solver names to fall back on, and
+//! the headroom was measured sent direct.
 //!
 //! # The tip cap: a limit no book can enforce
 //!
@@ -830,12 +833,12 @@ pub const ASK_VALID_UNTIL_MS_ATTRIBUTE: &str = "ask_valid_until_ms";
 pub const EXPECTED_GAS_ATTRIBUTE: &str = "expected_gas";
 
 /// Static attribute holding what one swap's call adds to a transaction's gas limit, big-endian: the
-/// dearest fill the listing has a figure for, before refunds, and 25% on top. An addition for the
-/// swap's call, not the transaction's limit. On a listing with a credit mode it is sized from the
-/// dearest fill measured on the listing, and absent where the listing's gas names none, whether its
-/// book serves a routed size or its custody sizes alone. Absent too through the fallback router for
-/// a listing with no figure of its own, and it never covers the pool a solver falls back on. See
-/// the module doc, Gas.
+/// dearest fill the listing has a figure for, before refunds, 19,200 for a receiver holding none of
+/// the output, and 25% on top of both. An addition for the swap's call, not the transaction's
+/// limit. On a listing with a credit mode it is sized from the dearest fill measured on the
+/// listing, and absent where the listing's gas names none, whether its book serves a routed size or
+/// its custody sizes alone. Absent too through the fallback router for a listing with no figure of
+/// its own, and it never covers the pool a solver falls back on. See the module doc, Gas.
 pub const GAS_LIMIT_ADDITION_ATTRIBUTE: &str = "gas_limit_addition";
 
 /// The one quote contract layout this integration reads: see
