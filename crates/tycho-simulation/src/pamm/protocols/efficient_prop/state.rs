@@ -287,8 +287,8 @@ pub(super) struct GasOutlook {
     /// ([`CreditGas::most_before_refunds`]); on a listing with a credit mode, that dearest fill
     /// alone, whatever the size and whether or not its book serves a routed size, and `None` where
     /// its gas names none. Through the fallback router: the same fill as sent direct and the most
-    /// of the router's additions, `None` for a listing with no figure of its own, and nothing in it
-    /// for the pool a solver names to fall back on.
+    /// of the router's additions, `None` for a listing with no figure of its own, and nothing in
+    /// it for the pool a solver names to fall back on.
     pub limit: Option<u64>,
 }
 

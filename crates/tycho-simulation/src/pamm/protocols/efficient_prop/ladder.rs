@@ -273,9 +273,9 @@ impl Ladder {
             return Err(Refusal::BelowSmallest(first_in));
         }
         if amount_in > last_in {
-            let (amount_in, amount_out, path) = self
-                .limit()
-                .unwrap_or((U256::ZERO, U256::ZERO, FillPath::Custody));
+            let (amount_in, amount_out, path) =
+                self.limit()
+                    .unwrap_or((U256::ZERO, U256::ZERO, FillPath::Custody));
             return Err(Refusal::AboveLargest { amount_in, amount_out, path });
         }
         // The first sample at or above the amount; the one before it starts the stretch.
@@ -289,9 +289,9 @@ impl Ladder {
         }
         let (a0, o0) = self.points[upper - 1];
         if self.route_from == Some(upper) {
-            let (custody_most, custody_out, _) = self
-                .sent(self.runs().0)
-                .unwrap_or((U256::ZERO, U256::ZERO, FillPath::Custody));
+            let (custody_most, custody_out, _) =
+                self.sent(self.runs().0)
+                    .unwrap_or((U256::ZERO, U256::ZERO, FillPath::Custody));
             return Err(Refusal::AcrossStep { custody_most, custody_out, route_least: a1 });
         }
         // Between two samples a walk that pays every sample pays what the front's fill pays.

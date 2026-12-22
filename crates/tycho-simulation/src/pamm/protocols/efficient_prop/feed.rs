@@ -1536,10 +1536,9 @@ mod tests {
         assert_eq!(tokens, [weth().address, usdc().address]);
         // The bid fills up to 1 WETH and the ask up to 3,010 USDC. Each limit is 100 parts per
         // million under that, at the output the book quotes for it.
-        for (sell, buy, limit) in [
-            (weth(), usdc(), 999_900_000_000_000_000u64),
-            (usdc(), weth(), 3_009_699_000),
-        ] {
+        for (sell, buy, limit) in
+            [(weth(), usdc(), 999_900_000_000_000_000u64), (usdc(), weth(), 3_009_699_000)]
+        {
             let (most_in, most_out) = book
                 .state
                 .get_limits(sell.address.clone(), buy.address.clone())
