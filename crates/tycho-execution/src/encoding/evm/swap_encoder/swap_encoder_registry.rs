@@ -591,33 +591,33 @@ mod tests {
         assert_eq!(tests["base"][EFFICIENT_PROP_PROTOCOL_SYSTEM], tests["base"][base]);
     }
 
-    /// BNB Chain, Arbitrum and Robinhood do not yet have a deployed mainnet PropAMMExecutor, so
-    /// their default registries resolve no encoder for `pamm:efficient_prop`. Once a
-    /// PropAMMExecutor is configured in the executor addresses JSON, `PropAMMSwapEncoder` accepts
-    /// those chains and builds cleanly.
-    #[test]
-    fn test_efficient_prop_has_no_default_executor_on_pending_chains() {
-        const TEST_EXECUTOR: &str = "0x41c4c22b718Af74c42AEBd9eae99929F5F322039";
-        for chain in [Chain::Bsc, Chain::Arbitrum, Chain::Robinhood] {
-            let registry = SwapEncoderRegistry::new_with_defaults(chain).unwrap();
-            assert!(
-                registry
-                    .get_encoder(EFFICIENT_PROP_PROTOCOL_SYSTEM)
-                    .is_none(),
-                "{chain} must not list an unverified PropAMMExecutor by default"
-            );
+    /// BNB Chain, Arbitrum and Robinhood run no other PropAMMExecutor, so each deploys the listing
+    /// doors' own: the deployment config names it under their key, and once its address is in the
+    /// executor addresses the chain's registry encodes their swaps against it.
+    #[rstest]
+    #[case::bnb_chain(Chain::Bsc)]
+    #[case::arbitrum(Chain::Arbitrum)]
+    #[case::robinhood(Chain::Robinhood)]
+    fn test_efficient_prop_deploys_its_own_propamm_executor(#[case] chain: Chain) {
+        const EXECUTOR: &str = "0x41c4c22b718Af74c42AEBd9eae99929F5F322039";
+        let deployments: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string("config/executor_deployments.json").unwrap(),
+        )
+        .unwrap();
+        let addresses = format!(r#"{{"{chain}":{{"pamm:efficient_prop":"{EXECUTOR}"}}}}"#);
 
-            let config = format!(r#"{{"{chain}":{{"pamm:efficient_prop":"{TEST_EXECUTOR}"}}}}"#);
-            let configured = SwapEncoderRegistry::new(chain)
-                .add_default_encoders(Some(config))
-                .unwrap();
-            let encoder = configured
-                .get_encoder(EFFICIENT_PROP_PROTOCOL_SYSTEM)
-                .unwrap_or_else(|| {
-                    panic!("{chain} must build pamm:efficient_prop when configured")
-                });
-            assert_eq!(encoder.executor_address(), &Bytes::from(TEST_EXECUTOR));
-        }
+        let registry = SwapEncoderRegistry::new(chain)
+            .add_default_encoders(Some(addresses))
+            .unwrap();
+
+        assert_eq!(
+            deployments[chain.to_string()][EFFICIENT_PROP_PROTOCOL_SYSTEM],
+            serde_json::json!({ "contract": "PropAMMExecutor", "args": [] })
+        );
+        let doors = registry
+            .get_encoder(EFFICIENT_PROP_PROTOCOL_SYSTEM)
+            .expect("the chain encodes the listing doors' swaps");
+        assert_eq!(doors.executor_address(), &Bytes::from(EXECUTOR));
     }
 
     /// On Ethereum the listing doors encode through the generic pAMM encoder against the

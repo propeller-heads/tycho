@@ -82,6 +82,8 @@ impl SwapEncoder for PropAMMSwapEncoder {
 
 #[cfg(test)]
 mod tests {
+    use std::str::FromStr;
+
     use alloy::{hex::encode, primitives::keccak256};
     use num_bigint::BigUint;
     use tycho_common::models::protocol::ProtocolComponent;
@@ -232,12 +234,25 @@ mod tests {
         assert!(result.is_err());
     }
 
+    /// The encoder serves exactly the chains `executor_deployments.json` deploys a
+    /// `PropAMMExecutor` on, whichever protocol system names it.
     #[test]
-    fn test_encoder_accepts_all_five_chains() {
-        for chain in [Chain::Ethereum, Chain::Base, Chain::Bsc, Chain::Arbitrum, Chain::Robinhood] {
-            assert!(
+    fn test_propamm_chains_match_executor_deployments() {
+        let deployments: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../config/executor_deployments.json"))
+                .unwrap();
+
+        for (name, executors) in deployments.as_object().unwrap() {
+            let chain = Chain::from_str(name).unwrap();
+            let deployed = executors
+                .as_object()
+                .unwrap()
+                .values()
+                .any(|executor| executor["contract"] == "PropAMMExecutor");
+            assert_eq!(
                 PropAMMSwapEncoder::new(Bytes::zero(20), chain, None).is_ok(),
-                "PropAMMSwapEncoder must accept {chain}"
+                deployed,
+                "{chain}"
             );
         }
     }

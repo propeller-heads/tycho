@@ -14,7 +14,7 @@ import {IPropAMM} from "@interfaces/IPropAMM.sol";
 /// @notice Fills an Efficient PropAMM listing door on Base through the
 /// PropAMMExecutor deployed there, with the calldata `PropAMMSwapEncoder`
 /// writes for the door, both directions: each fill pays exactly the door's
-/// quote, and costs the gas tycho-simulation charges for it, within a band.
+/// quote, and costs the gas measured for its class of listing, within a band.
 ///
 /// Runs against `EFFICIENT_PROP_RPC`, a Base node or fork on which
 /// `EFFICIENT_PROP_DOOR` is a WETH/USDC listing door quoting a live price, and
@@ -22,13 +22,13 @@ import {IPropAMM} from "@interfaces/IPropAMM.sol";
 /// operator's post must be that recent. The door is a listing of its pool's
 /// hook pair, the pool's first listing. With `EFFICIENT_PROP_READS_SOURCE`
 /// true, it is one whose fill reads a price source, and the fill is held to
-/// the gas charged for one; with `EFFICIENT_PROP_GUARDED` true as well, its
+/// the gas measured for one; with `EFFICIENT_PROP_GUARDED` true as well, its
 /// print comes from a guarded source, and the fill is held to that class's
-/// charge, which is for a fill while the lane holds no replaced print: run it
+/// figure, which is for a fill while the lane holds no replaced print: run it
 /// at least the lane's hold after the last post. The calldata names a
 /// placeholder door, which the test replaces with the one it is given.
 ///
-/// The charge is the least of a side's first fills in a block, measured on
+/// The figure is the least of a side's first fills in a block, measured on
 /// the front's counted clock (live Base's): a fill in a block already holding
 /// one of its side costs up to a few hundred less, a larger fill walking more
 /// depth rungs about 660 a rung more, and a fork whose block count left the
@@ -42,9 +42,9 @@ contract EfficientPropDoorBaseForkTest is TestUtils, Constants {
     address constant PLACEHOLDER_DOOR =
         address(uint160(uint256(keccak256("efficient-prop-door"))));
     /// Prior-generation Base door gas benchmarks for this fork test (selling
-    /// WETH, the door's base, and buying it). In tycho-simulation's
-    /// `efficient_prop/state.rs`, `CLASS_GAS_TABLE` has no figure for Base: a
-    /// listing there is served only with its gas named.
+    /// WETH, the door's base, and buying it). tycho-simulation charges none of
+    /// them: its `OWN_TOKENS_GAS` is one figure for every such fill, below
+    /// each of these.
     uint256 constant SELL_BASE_SWAP_GAS = 118_157;
     uint256 constant BUY_BASE_SWAP_GAS = 121_988;
     /// Prior-generation Base door benchmarks on a listing whose fill reads a

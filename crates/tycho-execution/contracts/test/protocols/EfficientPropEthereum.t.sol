@@ -31,28 +31,22 @@ interface IEfficientPropDoor {
 /// contract, and is skipped without either. A fork test runs in the latest
 /// block's number and time, after its transactions, so each fill here is the
 /// first of its side behind the update in that block. Each fill pays exactly
-/// the door's quote and costs the gas tycho-simulation charges for its class,
-/// within a band. The charges are net of the refund a fill earns as the only
-/// fill of its transaction, which no call can read: this frame meters the
-/// call before refunds and is held to the charge plus that refund
+/// the door's quote and costs the gas measured for the listing, within a
+/// band. A figure is net of the refund a fill earns as the only fill of its
+/// transaction, which no call can read: this frame meters the call before
+/// refunds and is held to the figure plus that refund
 /// (`CUSTODY_FILL_REFUND`, or a routed fill's own in
 /// `EFFICIENT_PROP_ETH_SELL_REFUND` and `EFFICIENT_PROP_ETH_BUY_REFUND`).
 /// `EFFICIENT_PROP_ETH_BASE_IN` and `EFFICIENT_PROP_ETH_QUOTE_IN`
 /// are the amounts sold each way, at or above the listing's least fill.
 /// `EFFICIENT_PROP_ETH_SELL_GAS` and `EFFICIENT_PROP_ETH_BUY_GAS` are the
-/// charges the fills are held to: those its caller names for the listing,
-/// or, where it names none, the placeholders `SELL_BASE_PRINT_SWAP_GAS` and
-/// `BUY_BASE_PRINT_SWAP_GAS` below, which come from an earlier build and
-/// must be replaced by figures measured on the deployed front. For a credit
-/// listing the caller names them from `CreditGas` (the custody figure where
-/// the amount fills
-/// from the pool's custody, the route's where it borrows or repays), a
-/// custody one with
-/// `FIRST_BALANCE_WRITE_GAS` (16,964) added where the pool holds none of the
-/// token the fill pays into it, as the simulation adds it. A credit
-/// listing's route figure is the least over its pool's states, so the state
-/// a block holds may spend more: `EFFICIENT_PROP_ETH_SELL_OVER` and
-/// `EFFICIENT_PROP_ETH_BUY_OVER` widen the band above the charge for it. With
+/// figures, or, where they are not set, the placeholders
+/// `SELL_BASE_PRINT_SWAP_GAS` and `BUY_BASE_PRINT_SWAP_GAS` below, which come
+/// from an earlier build. tycho-simulation charges no listing its own: every
+/// fill is charged the least measured of its kind (`OWN_TOKENS_GAS` and
+/// `ROUTE_GAS` in its `efficient_prop/state.rs`). What a routed fill spends
+/// follows its pool's state: `EFFICIENT_PROP_ETH_SELL_OVER` and
+/// `EFFICIENT_PROP_ETH_BUY_OVER` widen the band above the figure for it. With
 /// `EFFICIENT_PROP_ETH_NO_UPDATE` true, the latest block carries no update of
 /// that quote contract: the door then quotes nothing and every fill reverts
 /// `NoWord`.
