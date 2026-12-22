@@ -8,13 +8,12 @@
 //! balance of both tokens and a small quote each way. From these it bounds each direction: the
 //! capacity left, and the input that would buy the vault's whole balance of the output at the
 //! small quote's price. The second batch quotes 16 evenly spaced sizes up to that bound through
-//! the entry's `quoteExactInput`, at the first batch's block with the block number set to the
-//! next one, which is what a swap landing next sees: the price push's expiry is checked against
-//! it, and the read block's opposing flow, which the venue's quotes count within a block, no
-//! longer applies. The states price
-//! swaps by interpolating those quotes; they do not model the pricing contract, whose
-//! implementation is unverified and has been replaced without a change of interface, so the
-//! entry's own answers are the whole model.
+//! the entry's `quoteExactInput`. It runs at the first batch's block with the block number set to
+//! the next one, which is what a swap landing next sees: the price push's expiry is checked
+//! against that number, and the read block's opposing flow no longer applies (the venue's quotes
+//! count it within a block). The states price swaps by interpolating those quotes. They do not
+//! model the pricing contract, whose implementation is unverified and has been replaced without a
+//! change of interface: the entry's own answers are the whole model.
 //!
 //! # What this integration depends on
 //!
@@ -39,9 +38,10 @@
 //! - The entry pays out of the vault with an allowance the vault gives it, which the feed does not
 //!   read: it was the maximum for every pair token as of 2026-12-10. If the owner lowered it,
 //!   quotes would still succeed while swaps revert.
-//! - Interpolating between samples never pays more than the venue: its price only worsens with
-//!   size. Sixteen samples kept the shortfall within 0.02 bp of the entry's quotes on every pair
-//!   (2026-12-10, 400 sizes per direction).
+//! - Interpolating between samples never pays more than the venue while its price only worsens with
+//!   size. It did on every pair at 400 sizes per direction (2026-12-10), which the unverified
+//!   pricing contract does not promise. In that sweep sixteen samples kept the shortfall within
+//!   0.02 bp of the entry's quotes.
 //! - A direction's limit is its last sample that quoted. The venue's own bound lies between that
 //!   sample and the next, so up to one sample step of capacity (a sixteenth of the bound) goes
 //!   unused. On a pair whose quotes stop short of the capacity left, as USDT/USDC on BSC stopped at
@@ -49,30 +49,34 @@
 //!   loss is the same one step.
 //! - The operator pushes a price every 3 to 4.5 s, and each push names the last block it is valid
 //!   for. A quote for a block past that reverts, so a price that expires leaves its pair without
-//!   samples until the next push. The feed withdraws books 2 s old. A swap carries no minimum of
-//!   its own, so a price that moves in flight fills worse until the route's `min_amount_out`
-//!   reverts it.
+//!   samples until the next push. The feed withdraws a book 2 s after its last refresh, when the
+//!   block it rests on can be about 6 s old: up to 2 s of read lag, under 2 s to sample, then the 2
+//!   s without a refresh. A swap carries no minimum of its own, so a price that moves in flight
+//!   fills worse until the route's `min_amount_out` reverts it.
 //! - All pairs pay out of one vault, and each pair's quotes count the vault's whole balance of its
 //!   output token, so pairs that share a token each claim all of it. When fills in one block
 //!   together exceed it, the venue reverts the later one.
 //! - A fill moves the rest of the same direction's curve, which a continued quote on the returned
 //!   state includes. How the opposite direction moves after a fill is not sampled, so a state that
 //!   has filled one way refuses the other.
-//! - The feed quotes with no caller. The entry's pricing takes the caller only to check a discount
-//!   voucher, so the quotes hold for any router.
+//! - The feed quotes with no caller. The entry quoted the same with no caller, from Multicall3 and
+//!   from the TychoRouter on both chains (2026-12-22), and the caller mattered only to discount
+//!   vouchers, so the quotes hold for any router. The unverified pricing contract could change
+//!   that.
 //! - With discount vouchers (`feed::LiquidfiFeedBuilder::with_discount_vouchers`) the feed holds
 //!   one reusable voucher per direction, issued to the router the routes settle through, and asks
 //!   for a new one when less than 45 s of its roughly 100 s remain; the request names that router
 //!   as the recipient too. It quotes a direction with its voucher while 30 s or more remain, so the
 //!   samples include the discount, and publishes the voucher in the component's static attributes
-//!   (`voucher:<sold token>`) for the encoder. A direction the service declines, or whose voucher
-//!   the entry refuses on the probe (revoked), is quoted at the standard price and asked again a
-//!   minute later; a failed request is retried after 15 s. The encoder sends a voucher only through
-//!   the router it was issued to and with 15 s or more left, and tycho-execution's executor makes
-//!   the swap again at the standard price when the entry refuses the voucher at execution; either
-//!   way that swap fills up to the discount short of its quote.
-//! - The gas a swap reports (`models::LiquidfiSupportedChain::swap_gas`, or `voucher_swap_gas` for
-//!   a direction quoted with a voucher) is a measured constant; the estimate only ranks routes, and
+//!   (`voucher:<sold token>`) for the encoder; a route must be encoded with the component of the
+//!   snapshot that priced it, since the voucher changes under the same id. A direction the service
+//!   declines, or whose voucher the entry refuses on the probe (revoked), is quoted at the standard
+//!   price and asked again a minute later; a failed request is retried after 15 s. The encoder
+//!   sends a voucher only through the router it was issued to and with 15 s or more left, and
+//!   tycho-execution's executor makes the swap again at the standard price when the entry refuses
+//!   the voucher at execution; either way that swap fills up to the discount short of its quote.
+//! - The gas a swap reports, 187,000 on BSC and 189,000 on Base (210,000 and 213,000 for a
+//!   direction quoted with a voucher), is a measured constant; the estimate only ranks routes, and
 //!   the transaction's gas limit comes from the node.
 
 mod client;

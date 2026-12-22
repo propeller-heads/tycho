@@ -190,7 +190,8 @@ pub const ELFOMOFI_FALLBACK_PROTOCOL_SYSTEM: &str = "fallback:pamm:elfomofi";
 pub const LIQUIDFI_PROTOCOL_SYSTEM: &str = "pamm:liquidfi";
 /// Prefix of the static attribute of a LiquidFi component holding a discount voucher's
 /// `pricingData` for one direction; the sold token's address follows, as `0x`-prefixed lowercase
-/// hex.
+/// hex. The feed renews the voucher about once a minute under the same component id, so encode with
+/// the component from the snapshot that priced the route.
 pub const LIQUIDFI_VOUCHER_ATTRIBUTE_PREFIX: &str = "voucher:";
 /// The seconds a LiquidFi voucher must have left for a swap to carry it: the transaction has to
 /// land before the deadline for the discount to apply. Below the margin the feed keeps before it

@@ -131,6 +131,7 @@ impl Ladder {
             .map(|rung| (&rung.input, &rung.output))
     }
 
+    /// The last rung as `(input, output)`, the most the ladder takes; `None` for an empty ladder.
     pub fn last_rung(&self) -> Option<(&BigUint, &BigUint)> {
         self.0
             .last()
