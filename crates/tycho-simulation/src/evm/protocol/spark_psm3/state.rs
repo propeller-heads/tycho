@@ -14,10 +14,10 @@
 //!
 //! `get_limits` reports an input whose swap pays at most what the PSM can pay out of the token out,
 //! and so does not revert, whether it lands at the projected timestamp or a second either side of
-//! it. What the PSM can pay out is [`SparkPsm3State::payout_bound`]. The rate only rises between
-//! oracle updates,
-//! so each limit is the exact bound on the input at the neighbouring second whose rate pays the
-//! most for it:
+//! it. What the PSM can pay out is the custodian's balance of the token out, and for USDC while the
+//! pocket is not the PSM, at most the pocket's allowance to the PSM too. The rate only rises
+//! between oracle updates, so each limit is the exact bound on the input at the neighbouring
+//! second whose rate pays the most for it:
 //! - into sUSDS (USDC -> sUSDS, USDS -> sUSDS), where a lower rate pays more, one second before the
 //!   projected timestamp: the observed header's second for a confirmed header. It is never taken
 //!   before the oracle's `rho`, where the oracle reverts and which the state has already seen;
@@ -57,10 +57,11 @@
 //!   the extrapolation. At the limit of Base 28017849 it pays 4.7 sUSDS over at 28017850, where an
 //!   `ssr` cut put the rate 1.27e-7 below the extrapolation (1.2e-7 below block 28017849's rate).
 //!   The state cannot see an update before its block.
-//! - The pocket's allowance to the PSM is the indexer's read after each block that can change it.
-//!   The indexer emits it in the block that moves the pocket, and a delta that moves the pocket to
-//!   a new external address without it fails. USDC's own controls (a blacklisted pocket, a paused
-//!   USDC) are not modelled.
+//! - The pocket's allowance to the PSM comes from the indexer: an eth_call read in the block that
+//!   moves the pocket, and otherwise the pocket's USDC approvals to the PSM and the PSM's spends.
+//!   The indexer emits it with every move of the pocket, and a delta that moves the pocket to an
+//!   external address without it fails. USDC's own controls (a blacklisted pocket, a paused USDC)
+//!   are not modelled.
 use std::{any::Any, collections::HashMap};
 
 use alloy::primitives::{uint, Address, U256};
@@ -86,7 +87,8 @@ use crate::{
             utils::solidity_math::mul_div_rounding_up,
         },
         query_pool_swap::{
-            is_within_tolerance, price_to_f64_with_decimals, CheckedConstraint, ConstraintKind,
+            is_within_tolerance, price_to_f64_with_decimals, tolerance_width, CheckedConstraint,
+            ConstraintKind,
         },
     },
     protocol::errors::InvalidSnapshotError,
@@ -461,7 +463,8 @@ pub(super) fn decode_balance(token: &Bytes, balance: &Bytes) -> Result<U256, Str
 /// USDC and USDS trade 1:1 after decimal rescaling. Legs with sUSDS trade at the oracle's
 /// conversion rate. The oracle extrapolates that rate from its `SUSDSData` to the block
 /// timestamp, and the state prices at the execution block's (see the module documentation).
-/// What the PSM can pay out of the token out ([`Self::payout_bound`]) bounds every direction.
+/// What the PSM can pay out of the token out bounds every direction (see the module
+/// documentation, `# Limits`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SparkPsm3State {
     /// The PSM's address, from which the component id derives ([`component_id`]).
@@ -503,9 +506,9 @@ impl UsdcCustodian {
     /// The custodian after a delta that carries `pocket` and `allowance` where they changed.
     ///
     /// # Errors
-    /// A `MissingAttribute` when the delta moves the pocket to another address than the PSM and
-    /// the current pocket without its allowance, which the indexer emits in every block that
-    /// moves the pocket.
+    /// A `MissingAttribute` when the delta moves the pocket to an address other than the PSM and
+    /// the current pocket without its allowance. The indexer emits the allowance with every move
+    /// of the pocket, changed or not.
     fn after_delta(
         self,
         psm: Address,
@@ -514,7 +517,7 @@ impl UsdcCustodian {
     ) -> Result<Self, TransitionError> {
         let current = match self {
             Self::Psm => psm,
-            Self::Pocket { address, .. } => address,
+            Self::Pocket { address, allowance: _ } => address,
         };
         let pocket = pocket.unwrap_or(current);
         if pocket == psm {
@@ -522,7 +525,7 @@ impl UsdcCustodian {
         }
         let allowance = match (allowance, self) {
             (Some(allowance), _) => allowance,
-            (None, Self::Pocket { allowance, .. }) if pocket == current => allowance,
+            (None, Self::Pocket { address: _, allowance }) if pocket == current => allowance,
             (None, _) => {
                 return Err(TransitionError::MissingAttribute(format!(
                     "the pocket moves to {pocket} without attribute \
@@ -538,13 +541,13 @@ impl UsdcCustodian {
     fn allowance(self) -> Option<U256> {
         match self {
             Self::Psm => None,
-            Self::Pocket { allowance, .. } => Some(allowance),
+            Self::Pocket { address: _, allowance } => Some(allowance),
         }
     }
 
     /// Spends `amount` of the pocket's allowance, as a USDC payout of `amount` does.
     fn spend(&mut self, amount: U256) -> Result<(), SimulationError> {
-        if let Self::Pocket { allowance, .. } = self {
+        if let Self::Pocket { address: _, allowance } = self {
             *allowance = safe_sub_u256(*allowance, amount)?;
         }
         Ok(())
@@ -554,7 +557,9 @@ impl UsdcCustodian {
 /// A PSM's three tokens by role, each with the balance its custodian holds.
 #[derive(Clone, Debug)]
 pub struct PsmHoldings {
-    /// USDC and the pocket's balance of it.
+    /// USDC and the pocket's balance of it. While the pocket is not the PSM, the indexer reports
+    /// min(pocket balance, allowance), which the state bounds by the allowance again, to the same
+    /// value.
     pub usdc: (Token, U256),
     /// USDS and the PSM's balance of it.
     pub usds: (Token, U256),
@@ -640,7 +645,7 @@ impl SparkPsm3State {
         let balance = self.holding(asset_out).balance;
         match (asset_out, self.usdc_custodian.allowance()) {
             (Asset::Usdc, Some(allowance)) => balance.min(allowance),
-            _ => balance,
+            (Asset::Usdc, None) | (Asset::Usds | Asset::Susds, _) => balance,
         }
     }
 
@@ -686,6 +691,16 @@ impl SparkPsm3State {
     /// second, `u64::MAX`, out of sUSDS; the errors of [`Self::conversion_at`].
     fn limit(&self, direction: Direction) -> Result<(U256, Conversion), SimulationError> {
         let current = self.conversion(direction)?;
+        Ok((self.limit_from(direction, current)?, current))
+    }
+
+    /// The limit of `direction`, whose conversion at the state's timestamp is `current`, as
+    /// [`Self::limit`] gives it.
+    fn limit_from(
+        &self,
+        direction: Direction,
+        current: Conversion,
+    ) -> Result<U256, SimulationError> {
         let no_second = |which: &str| {
             SimulationError::FatalError(format!(
                 "timestamp {} has no {which} second",
@@ -710,7 +725,7 @@ impl SparkPsm3State {
             }
             Conversion::OneToOne => current,
         };
-        Ok((self.payout_bound_in(direction, worst)?, current))
+        self.payout_bound_in(direction, worst)
     }
 
     /// The largest input whose quote at `conversion` pays at most [`Self::payout_bound`] of the
@@ -769,7 +784,10 @@ impl SparkPsm3State {
 
     /// The state after a swap of `amount_in` paying `amount_out` in `direction`. A USDC payout
     /// while the pocket is not the PSM also spends the pocket's allowance, as FiatToken's
-    /// `transferFrom` does.
+    /// `transferFrom` does. While the pocket is not the PSM, the USDC balance is the indexer's
+    /// min(pocket balance, allowance): a payout lowers both by the same amount, as on chain, and
+    /// USDC paid in can lift the balance above the allowance, where the payout bound still caps it
+    /// at min(pocket balance, allowance).
     fn after_swap(
         &self,
         direction: Direction,
@@ -788,6 +806,23 @@ impl SparkPsm3State {
         Ok(next)
     }
 
+    /// The largest trade within the constraint's bounds: `get_limits`' input capped at
+    /// `max_amount_in`, its output, and the conversion it is quoted at. `None` when the cap is
+    /// below `min_amount_in` or the output is zero.
+    fn full_fill(
+        &self,
+        direction: Direction,
+        constraint: &CheckedConstraint,
+    ) -> Result<Option<(U256, U256, Conversion)>, SimulationError> {
+        let (limit, conversion) = self.limit(direction)?;
+        let Some(amount_in) = constraint.capped_amount_in(u256_to_biguint(limit)) else {
+            return Ok(None);
+        };
+        let amount_in = biguint_to_uint(&amount_in)?;
+        let amount_out = self.quote(direction, conversion, amount_in)?;
+        Ok((!amount_out.is_zero()).then_some((amount_in, amount_out, conversion)))
+    }
+
     /// `TradeLimitPrice`: the largest trade within the constraint's bounds whose average price
     /// meets its limit, as described on [`ProtocolSim::query_pool_swap`].
     fn trade_at_limit_price(
@@ -795,14 +830,9 @@ impl SparkPsm3State {
         direction: Direction,
         constraint: &CheckedConstraint,
     ) -> Result<Option<(U256, U256)>, SimulationError> {
-        let (limit, conversion) = self.limit(direction)?;
-        let Some(amount_in_cap) = constraint.capped_amount_in(u256_to_biguint(limit)) else {
+        let Some((_, amount_out, conversion)) = self.full_fill(direction, constraint)? else {
             return Ok(None);
         };
-        let amount_out = self.quote(direction, conversion, biguint_to_uint(&amount_in_cap)?)?;
-        if amount_out.is_zero() {
-            return Ok(None);
-        }
         // The smallest input paying `amount_out` gives the best average price for it.
         let smallest_amount_in =
             self.input_for(direction, conversion, amount_out, InputBound::SmallestPayingAtLeast)?;
@@ -838,8 +868,7 @@ impl ProtocolSim for SparkPsm3State {
     ///
     /// # Errors
     /// `InvalidInput` for a token the PSM does not hold, the same token twice or a zero input; a
-    /// `RecoverableError` for an input paying more than the PSM can pay out of the token out
-    /// ([`Self::payout_bound`]) at the
+    /// `RecoverableError` for an input paying more than the PSM can pay out of the token out at the
     /// state's timestamp or a second before it (into sUSDS, past the limit), an oracle revert or a
     /// zero rate; a `FatalError` into sUSDS at a timestamp of `0`.
     fn get_amount_out(
@@ -859,7 +888,7 @@ impl ProtocolSim for SparkPsm3State {
         // The largest input that settles both at the state's timestamp and a second before it,
         // where most trades land: into sUSDS, where the earlier second pays more, the limit.
         let max_amount_in = match conversion {
-            Conversion::ToSusds(_) => self.limit(direction)?.0,
+            Conversion::ToSusds(_) => self.limit_from(direction, conversion)?,
             Conversion::OneToOne | Conversion::FromSusds(_) => {
                 self.payout_bound_in(direction, conversion)?
             }
@@ -884,7 +913,7 @@ impl ProtocolSim for SparkPsm3State {
     }
 
     /// The limit of the direction (see `# Limits` in the module documentation) and what the PSM can
-    /// pay out of the token out ([`Self::payout_bound`]).
+    /// pay out of the token out.
     ///
     /// That bound is an upper bound on the output, which the limit input may fall short of by
     /// dust. The PSM floors each output, so no input pays exactly the bound when the output is
@@ -964,9 +993,12 @@ impl ProtocolSim for SparkPsm3State {
     ///   direction has no capacity, the cap is below `min_amount_in`, the output is zero, or that
     ///   input's average price, compared in integers, misses the limit. `tolerance` only loosens
     ///   the limit, so this function does not read it.
-    /// - `PoolTargetPrice` returns a zero-amount swap for a target within tolerance of the price of
-    ///   `token_in` in `token_out`, and an error otherwise, a target below that price included, as
-    ///   the sky state does: a swap cannot move the price.
+    /// - `PoolTargetPrice` compares the target with the price of `token_in` in `token_out`, which a
+    ///   swap cannot move, within `tolerance` above the target (a 1e-12 band at tolerance 0, as the
+    ///   generic search uses). A target within that band gives a zero-amount swap. A target below
+    ///   it is met by every tradable amount, so the swap is the full fill: `get_limits`' input
+    ///   capped at `max_amount_in`, a zero-amount swap when that is below `min_amount_in` or pays
+    ///   nothing. A target above the price errors.
     ///
     /// # Errors
     /// For either kind, `InvalidInput`, naming the cause, for a zero price, a negative or
@@ -975,8 +1007,8 @@ impl ProtocolSim for SparkPsm3State {
     ///
     /// - `TradeLimitPrice`: a `FatalError` when the state's timestamp leaves no neighbouring second
     ///   to price the limit at, and the arithmetic errors of the quote.
-    /// - `PoolTargetPrice`: the errors of converting the target price, and `InvalidInput` for a
-    ///   target outside the tolerance of the pool's price.
+    /// - `PoolTargetPrice`: the errors of converting the target price, `InvalidInput` for a target
+    ///   above the pool's price, and for a target below it the errors `TradeLimitPrice` has.
     fn query_pool_swap(&self, params: &QueryPoolSwapParams) -> Result<PoolSwap, SimulationError> {
         let token_in = params.token_in();
         let token_out = params.token_out();
@@ -1004,11 +1036,24 @@ impl ProtocolSim for SparkPsm3State {
                     token_out.decimals,
                 )?;
                 let pool_price = self.conversion(direction)?.price()?;
-                if is_within_tolerance(pool_price, target, constraint.tolerance()) {
+                if pool_price < target {
+                    return Err(SimulationError::InvalidInput(
+                        format!("price {pool_price} is below target {target}, and a swap cannot move it"),
+                        None,
+                    ));
+                }
+                if is_within_tolerance(pool_price, target, tolerance_width(constraint.tolerance()))
+                {
                     return Ok(zero_swap());
                 }
-                Err(SimulationError::InvalidInput(
-                    format!("price {pool_price} is size-independent; cannot reach target {target}"),
+                let Some((amount_in, amount_out, _)) = self.full_fill(direction, &constraint)?
+                else {
+                    return Ok(zero_swap());
+                };
+                Ok(PoolSwap::new(
+                    u256_to_biguint(amount_in),
+                    u256_to_biguint(amount_out),
+                    Box::new(self.after_swap(direction, amount_in, amount_out)?),
                     None,
                 ))
             }
@@ -2312,9 +2357,10 @@ mod tests {
         assert_eq!(swap.amount_out(), &BigUint::from(99_998_131_828u64));
         assert_eq!(swap.amount_in(), &u256_to_biguint(u("99998131828000000000000")));
         assert_eq!(state.spot_price(&usdc, &usds).unwrap(), 1.0);
-        assert!(state
+        let at_price = state
             .query_pool_swap(&target(&usds, &usdc, one_to_one(&usds, &usdc)))
-            .is_ok());
+            .unwrap();
+        assert_eq!(at_price.amount_in(), &BigUint::ZERO);
     }
 
     /// While the pocket is the PSM the allowance means nothing: `try_new` drops it, and it does not
@@ -2614,15 +2660,21 @@ mod tests {
     }
 
     fn target(token_in: &Token, token_out: &Token, target: Price) -> QueryPoolSwapParams {
+        bounded_target(token_in, token_out, target, 1e-9, None, None)
+    }
+
+    fn bounded_target(
+        token_in: &Token,
+        token_out: &Token,
+        target: Price,
+        tolerance: f64,
+        min_amount_in: Option<BigUint>,
+        max_amount_in: Option<BigUint>,
+    ) -> QueryPoolSwapParams {
         QueryPoolSwapParams::new(
             token_in.clone(),
             token_out.clone(),
-            SwapConstraint::PoolTargetPrice {
-                target,
-                tolerance: 1e-9,
-                min_amount_in: None,
-                max_amount_in: None,
-            },
+            SwapConstraint::PoolTargetPrice { target, tolerance, min_amount_in, max_amount_in },
         )
     }
 
@@ -2763,35 +2815,109 @@ mod tests {
         assert_eq!(swap.amount_out(), &BigUint::ZERO);
     }
 
-    /// The pool's price is the target's only reachable value: a target within tolerance of it
-    /// gives a zero swap, and one above or below it errors. `price` is one `token_in` in
-    /// `token_out`: 1, or `getConversionRate()` at Base 62720000.
+    /// A swap cannot move the pool's price. A target within tolerance of it gives a zero swap; a
+    /// target below it, which every amount meets, gives the full fill at the `get_limits` input; a
+    /// target above it errors. `price` is one `token_in` in `token_out`: 1, or
+    /// `getConversionRate()` at Base 62720000.
     #[rstest]
     #[case::usdc_to_usds("USDC->USDS", 1.0)]
     #[case::susds_to_usds("sUSDS->USDS", BASE_PIN_RATE)]
-    fn test_pool_target_price_is_reachable_only_at_the_pool_price(
+    #[case::usds_to_susds("USDS->sUSDS", 1.0 / BASE_PIN_RATE)]
+    fn test_pool_target_price_against_the_pool_price(#[case] pair_name: &str, #[case] price: f64) {
+        let state = pinned(Deployment::Base);
+        let (token_in, token_out) = pair(&state, pair_name);
+        let target_at = |factor: f64| {
+            let whole = |amount: f64, token: &Token| {
+                BigUint::from_f64(amount * 1e18).unwrap() * BigUint::from(10u8).pow(token.decimals) /
+                    BigUint::from(10u64.pow(18))
+            };
+            Price::new(whole(price * factor, &token_out), whole(1.0, &token_in))
+        };
+        // A hair below the price, so the f64 round trip cannot lift the target above it.
+        let at_price = state
+            .query_pool_swap(&target(&token_in, &token_out, target_at(1.0 - 1e-12)))
+            .unwrap();
+        assert_eq!(at_price.amount_in(), &BigUint::ZERO);
+
+        let below = state
+            .query_pool_swap(&target(&token_in, &token_out, target_at(0.99)))
+            .unwrap();
+        let (limit, _) = state
+            .get_limits(token_in.address.clone(), token_out.address.clone())
+            .unwrap();
+        let full = state
+            .get_amount_out(limit.clone(), &token_in, &token_out)
+            .unwrap();
+        assert_eq!(below.amount_in(), &limit);
+        assert_eq!(below.amount_out(), &full.amount);
+        assert!(below
+            .new_state()
+            .eq(full.new_state.as_ref()));
+
+        assert!(matches!(
+            state.query_pool_swap(&target(&token_in, &token_out, target_at(1.01))),
+            Err(SimulationError::InvalidInput(..))
+        ));
+    }
+
+    /// A target below the price fills up to `max_amount_in`, and gives a zero swap when the
+    /// `get_limits` input is below `min_amount_in`.
+    #[rstest]
+    #[case::capped(None, Some(1_000_000u64), 1_000_000, 1_000_000_000_000_000_000)]
+    #[case::limit_below_the_minimum(Some(u64::MAX), None, 0, 0)]
+    fn test_pool_target_price_below_the_price_respects_the_bounds(
+        #[case] min_amount_in: Option<u64>,
+        #[case] max_amount_in: Option<u64>,
+        #[case] amount_in: u64,
+        #[case] amount_out: u64,
+    ) {
+        let state = pinned(Deployment::Base);
+        let (usdc, usds) = pair(&state, "USDC->USDS");
+        // 0.999999 USDS per USDC.
+        let below = Price::new(BigUint::from(10u64.pow(12) - 10u64.pow(6)), BigUint::from(1u8));
+        let swap = state
+            .query_pool_swap(&bounded_target(
+                &usdc,
+                &usds,
+                below,
+                0.0,
+                min_amount_in.map(BigUint::from),
+                max_amount_in.map(BigUint::from),
+            ))
+            .unwrap();
+        assert_eq!(swap.amount_in(), &BigUint::from(amount_in));
+        assert_eq!(swap.amount_out(), &BigUint::from(amount_out));
+    }
+
+    /// At tolerance 0, a target at the pool's price gives a zero swap on an sUSDS leg: the exact
+    /// rational of the oracle's rate, and one 1e-15 below it, as an f64 round trip can leave it,
+    /// which the 1e-12 band of tolerance 0 still takes as the price.
+    #[rstest]
+    #[case::usds_to_susds_exact("USDS->sUSDS", 0)]
+    #[case::susds_to_usds_exact("sUSDS->USDS", 0)]
+    #[case::usds_to_susds_a_rounding_below("USDS->sUSDS", 1)]
+    #[case::susds_to_usds_a_rounding_below("sUSDS->USDS", 1)]
+    fn test_pool_target_price_at_tolerance_zero_meets_the_pool_price(
         #[case] pair_name: &str,
-        #[case] price: f64,
+        #[case] femtos_below: u8,
     ) {
         let state = pinned(Deployment::Base);
         let (token_in, token_out) = pair(&state, pair_name);
-        let whole = |amount: f64, token: &Token| {
-            BigUint::from_f64(amount * 1e18).unwrap() * BigUint::from(10u8).pow(token.decimals) /
-                BigUint::from(10u64.pow(18))
+        let direction = state
+            .direction(&token_in.address, &token_out.address)
+            .unwrap();
+        let ray = BigUint::from(10u8).pow(27);
+        let (numerator, denominator) = match state.conversion(direction).unwrap() {
+            Conversion::ToSusds(rate) => (ray, u256_to_biguint(rate)),
+            Conversion::FromSusds(rate) => (u256_to_biguint(rate), ray),
+            Conversion::OneToOne => panic!("{pair_name} has no sUSDS leg"),
         };
-        // A hair below the price, so the f64 round trip cannot lift the target above it.
-        let at_price = Price::new(whole(price * (1.0 - 1e-12), &token_out), whole(1.0, &token_in));
+        let femto = BigUint::from(10u64.pow(15));
+        let at_price = Price::new(numerator * (&femto - femtos_below), denominator * femto);
         let swap = state
-            .query_pool_swap(&target(&token_in, &token_out, at_price))
+            .query_pool_swap(&bounded_target(&token_in, &token_out, at_price, 0.0, None, None))
             .unwrap();
         assert_eq!(swap.amount_in(), &BigUint::ZERO);
-        for factor in [1.01, 0.99] {
-            let away = Price::new(whole(price * factor, &token_out), whole(1.0, &token_in));
-            assert!(matches!(
-                state.query_pool_swap(&target(&token_in, &token_out, away)),
-                Err(SimulationError::InvalidInput(..))
-            ));
-        }
     }
 
     #[rstest]
