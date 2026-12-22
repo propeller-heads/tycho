@@ -51,6 +51,16 @@ pub(super) enum Cadence {
     Blocks { block_ms: u64 },
 }
 
+/// On [`Cadence::Blocks`], how long a poll keeps collecting the other URLs' maps after the first
+/// map carrying an entry answers. A quote there may live one block of 450 ms, which
+/// [`MERGE_WINDOW`] would spend most of.
+pub(super) const BLOCKS_MERGE_WINDOW: Duration = Duration::from_millis(100);
+
+/// On [`Cadence::Blocks`], the longest a URL's request is given. Where no other URL answers with
+/// an entry, one that hangs holds the read until its request times out, and a read that outlasts
+/// the block finds its quotes dead.
+pub(super) const BLOCKS_REQUEST_TIMEOUT: Duration = Duration::from_millis(400);
+
 impl Cadence {
     /// BNB Chain's: a block every 450 ms.
     pub(super) const BNB: Self = Self::Blocks { block_ms: 450 };
@@ -62,6 +72,23 @@ impl Cadence {
         match self {
             Self::Slots => 2 * SLOT_SECS,
             Self::Blocks { block_ms } => (2 * block_ms).div_ceil(1000),
+        }
+    }
+
+    /// How long a poll keeps collecting the other URLs' maps after the first map carrying an
+    /// entry answers.
+    fn merge_window(self) -> Duration {
+        match self {
+            Self::Slots => MERGE_WINDOW,
+            Self::Blocks { .. } => BLOCKS_MERGE_WINDOW,
+        }
+    }
+
+    /// How long a URL's request is given, of the `timeout` the feed allows it.
+    fn request_timeout(self, timeout: Duration) -> Duration {
+        match self {
+            Self::Slots => timeout,
+            Self::Blocks { .. } => timeout.min(BLOCKS_REQUEST_TIMEOUT),
         }
     }
 }
@@ -122,8 +149,8 @@ impl<'de> Deserialize<'de> for Word {
     }
 }
 
-/// How long a poll keeps collecting the other URLs' maps after the first map carrying an entry
-/// answers.
+/// On [`Cadence::Slots`], how long a poll keeps collecting the other URLs' maps after the first
+/// map carrying an entry answers.
 pub(super) const MERGE_WINDOW: Duration = Duration::from_millis(300);
 
 /// One account's override as one entry gives it, its slots in the order and number written: a slot
@@ -472,8 +499,8 @@ impl NextBlock {
     /// a word carried into the next block) equal to the head's own word, and writes no slot the
     /// listing owns with
     /// two values, in this answer or any other for the block that arrived (an answer after the
-    /// poll's merge window, [`MERGE_WINDOW`], is not seen until the next poll). None covers a
-    /// listing of a desk the head has stopped. The head's desk word is
+    /// poll's merge window, [`Cadence::merge_window`], is not seen until the next poll). None
+    /// covers a listing of a desk the head has stopped. The head's desk word is
     /// the reader's, read from the chain; a word's own bits never stand for it.
     fn covering(&self, wanted: &Wanted) -> Result<(usize, B256), NotTaken> {
         let quote = &wanted.quote;
@@ -587,7 +614,8 @@ impl NextBlockReader {
         Self::new_in(urls, timeout, Cadence::Slots)
     }
 
-    /// The same on a chain spacing its blocks at `cadence`.
+    /// The same on a chain spacing its blocks at `cadence`, where [`Cadence::Blocks`] gives a
+    /// request no longer than [`BLOCKS_REQUEST_TIMEOUT`].
     pub(super) fn new_in(
         urls: Vec<Url>,
         timeout: Duration,
@@ -595,7 +623,7 @@ impl NextBlockReader {
     ) -> Result<Self, FeedError> {
         // A redirect is not followed: a URL answers for itself, or the read of it fails.
         let client = Client::builder()
-            .timeout(timeout)
+            .timeout(cadence.request_timeout(timeout))
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| FeedError::InvalidInput(format!("Efficient PropAMM state client: {e}")))?;
@@ -603,9 +631,10 @@ impl NextBlockReader {
     }
 
     /// Asks every URL for its map at once, and keeps each map in the configured order of its URL.
-    /// Once one URL has answered with a map carrying an entry, the others have [`MERGE_WINDOW`]
-    /// more to answer: a map with no entry does not start the window, so a fast empty answer does
-    /// not cut off a slower one carrying the updates. An answer that is not a map with a block
+    /// Once one URL has answered with a map carrying an entry, the others have the cadence's merge
+    /// window ([`Cadence::merge_window`]) more to answer: a map with no entry does not start the
+    /// window, so a fast empty answer does not cut off a slower one carrying the updates, which
+    /// has until its request times out. An answer that is not a map with a block
     /// number and a slot on the beacon grid is left out, and so is an entry that does not parse;
     /// the read fails only where no URL answers with a map.
     pub(super) async fn read(&self) -> Result<StateMaps, FeedError> {
@@ -631,7 +660,9 @@ impl NextBlockReader {
             match answer {
                 Ok(map) => {
                     if !map.accounts.is_empty() {
-                        window.get_or_insert_with(|| tokio::time::Instant::now() + MERGE_WINDOW);
+                        window.get_or_insert_with(|| {
+                            tokio::time::Instant::now() + self.cadence.merge_window()
+                        });
                     }
                     maps[i] = Some(map);
                 }

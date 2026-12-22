@@ -615,8 +615,8 @@ impl EfficientPropFeedBuilder {
                     .enumerate()
                     .map(|(i, url)| checked_url(url, &format!("state URL {}", i + 1)))
                     .collect::<Result<Vec<_>, _>>()?;
-                // Half the poll's own timeout, so a URL that hangs leaves the poll time
-                // to read the doors from the others' maps.
+                // Half the poll's own timeout at most, so a URL that hangs leaves the poll time
+                // to read the doors from the others' maps; the reader gives less on short blocks.
                 let cadence =
                     if gas_chain == GasChain::Bnb { Cadence::BNB } else { Cadence::Slots };
                 Some(NextBlockReader::new_in(urls, self.feed_config.request_timeout / 2, cadence)?)
