@@ -135,23 +135,30 @@
 //! A listing's pool may have hooks, and a fill asks them what the door's quote does not:
 //! a safety hook may refuse or cap a fill the quote priced, and a compliance hook may refuse a
 //! swap by its caller or its recipient. A route priced from a book of such a pool could revert,
-//! so a listing is served only on a pool read to have no such hook. Every poll that asks a door
-//! its quotes asks its pool `poolCodeVersion()`, `complianceConfig()` and `safetyHooks()` beside
-//! them, at the same block:
+//! so a listing is served only on a pool read to have no such hook but the safety hooks the
+//! caller approved ([`EfficientPropFeedBuilder::approved_safety_hooks`], none by default). Every
+//! poll that asks a door its quotes asks its pool `poolCodeVersion()`, `complianceConfig()` and
+//! `safetyHooks()` beside them, at the same block:
 //! - a pool of version 1, 2 or 3 is served as it is, whatever it answers to the two hook views;
-//! - a pool of version 5 is served only where both views answer whole, it has no safety hook, and
-//!   it has no compliance hook that screens a swap: one of the full type whose mask names a swap's
-//!   caller or its recipient. A compliance hook that screens other actions alone, and one that is a
-//!   list of depositors, is asked by no swap, and its pool is served;
+//! - a pool of version 5 is served only where both views answer whole, every safety hook it has is
+//!   approved, and it has no compliance hook that screens a swap: one of the full type whose mask
+//!   names a swap's caller or its recipient. A compliance hook that screens other actions alone,
+//!   and one that is a list of depositors, is asked by no swap, and its pool is served;
 //! - a pool of any other version is not served, and neither is one whose version or hook view
 //!   fails, or answers anything but that view's own words, at that poll.
 //!
-//! No hook is approved by a list: a pool with any safety hook is not served. Only that pool's
-//! listings are left out, the poll does not fail, and every other listing keeps its book. The
-//! pool's owner may set or remove a hook at any time: the listing leaves the books at the first
-//! poll that reads the hook (on Ethereum and BNB Chain, the first at a head that holds it), and
-//! is served again at the first that reads it gone. A route sent between a hook's setting and
-//! that poll may revert.
+//! Only the listings of a pool so refused are left out, the poll does not fail, and every other
+//! listing keeps its book. The pool's owner may set or remove a hook at any time: the listing
+//! leaves the books at the first poll that reads a hook it is not served with (on Ethereum and BNB
+//! Chain, the first at a head that holds it), and is served again at the first that reads it gone.
+//! A route sent between a hook's setting and that poll may revert.
+//!
+//! The pool asks each safety hook for its limit inside the view the door's quote rests on, so a
+//! door whose pool has a tripped hook quotes nothing, and a size over a hook's limit is no sample.
+//! A fill of a pool with approved hooks may still revert after a good quote in two cases: a hook
+//! tripped, or its limit was used up, after the read; or the fill alone loses the pool more than a
+//! hook's own hard limit, which its view does not show. Either costs the taker a reverted
+//! transaction, never funds.
 //!
 //! A listing with a credit mode is served only where the caller names it with its gas
 //! ([`EfficientPropFeedBuilder::credit_listing`]): past its pool's custody an input fills whole
@@ -285,15 +292,16 @@
 //! [`EfficientPropFeedBuilder::credit_listing`] names one listing's ([`CreditGas`]: its custody
 //! pair, and its route pair where it has a credit mode). [`EfficientPropFeedBuilder::class_gas`]
 //! names a class's, a pool code version and a [`PairPlace`] on the feed's chain: it charges every
-//! listing of the class named no gas of its own, but one with a credit mode or a stock listing. A
-//! class in `CLASS_GAS_TABLE` is charged the table's figure whatever the caller names. A
-//! listing whose gas is named neither way is left out. On Ethereum a listing in no credit mode
-//! settles through the fallback router by default, and is charged that path's figure (see [On
-//! Ethereum](#on-ethereum)). The figures the front's gas gate measures after deployment belong in
-//! `state.rs`, beside the fallback router's. A token's own transfer moves a fill's gas by
-//! thousands, so a figure holds only for the pair it was measured on, and a class's for the pairs
-//! it was. A fill of a word carried into the block after its update's costs more than a first fill
-//! in the update's block; that is not charged.
+//! listing of the class named no gas of its own, but one with a credit mode or a stock listing,
+//! and the most each of its pool's safety hooks adds to a fill is charged on top, so such a charge
+//! may be over what its fill costs. A class in `CLASS_GAS_TABLE` is charged the table's figure
+//! whatever the caller names. A listing whose gas is named neither way is left out. On Ethereum a
+//! listing in no credit mode settles through the fallback router by default, and is charged that
+//! path's figure (see [On Ethereum](#on-ethereum)). The figures the front's gas gate measures after
+//! deployment belong in `state.rs`, beside the fallback router's. A token's own transfer moves a
+//! fill's gas by thousands, so a figure holds only for the pair it was measured on, and a class's
+//! for the pairs it was. A fill of a word carried into the block after its update's costs more than
+//! a first fill in the update's block; that is not charged.
 //!
 //! Every figure is of a pool that holds some of both the pair's tokens. A custody fill
 //! that pays into its pool a token the pool holds none of writes the pool's balance of it from

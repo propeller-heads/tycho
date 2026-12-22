@@ -403,6 +403,8 @@ Neither preset approves a price source: approve each audited source with `approv
 Base (200 ms blocks, `clockMode == 2` via BaseTime), Arbitrum (variable sub-second blocks, `clockMode == 0`), and Robinhood (variable sub-second blocks, `clockMode == 0`) read no quote contract and reject state URLs. BNB Chain runs 450 ms blocks and supports both `clockMode == 0` (whole seconds) and `clockMode == 3` (the BEP-706 `0x70` millisecond precompile via `prevRandao` overrides). `EfficientPropFeedBuilder::bnb()` adds `BNB_USD1` beside BNB Chain's curated stablecoins; callers building via `EfficientPropFeedBuilder::new()` load only curated stablecoins unless they add `BNB_USD1` through `usd_quote_tokens`. Tycho configures `PropAMMExecutor` on Ethereum (`0xc196f22d69d41A2B1DbF6ef8d28C09bc2CA4E4fa`) and Base (`0xF30f4c985fCA63913f421F78058031FA6514eF7f`). BNB Chain, Arbitrum, and Robinhood await `PropAMMExecutor` deployment and `executor_addresses.json` entries, so Tycho simulates those books without encoding swaps yet.
 
 The crate ships an empty `CLASS_GAS_TABLE` until standalone whole-transaction executor measurements land on the deployed front. On the direct path, the feed serves only listings whose gas you supply and skips every other listing. `credit_listing` names one listing's gas. `class_gas` names the gas of every listing of a class, a pool code version and the pair's place in its pool, except credit-mode and stock listings, which need their own. A figure in `CLASS_GAS_TABLE` takes precedence over yours for the same class.
+
+A pool can have safety hooks, which every fill runs. The feed skips a pool with one unless you approve every hook it names with `approved_safety_hooks`, which takes each hook's address and the most gas it adds to a fill. The feed adds those figures to the gas of the pool's class, and never to gas you name through `credit_listing`. It always skips a pool whose compliance hook screens swaps.
 {% endhint %}
 
 {% hint style="warning" %}
@@ -421,6 +423,8 @@ A listing door never takes part of an input. If you send more than the listing h
 `get_limits`, `query_pool_swap` and the partial result of an amount past the limit all stop 100 parts per million under the most the side fills. This keeps a split leg sized to the limit inside it after the encoder rounds the shares, as long as the leg is at least 0.03% of the route for each other leg of the split: 0.12% in a split of five. The last leg takes what the others leave, so it collects the rounding of each.
 
 A listing door used as a later hop receives whatever the previous hop pays. If that hop pays more than you planned, the amount can exceed what the listing has left. Size such a hop below the limit by at least the positive slippage you expect.
+
+A pool asks each of its safety hooks for a limit inside the view the quote rests on, so a tripped hook makes the door quote nothing. On a pool whose hooks you approved, a fill can still revert after a good quote in two cases: a hook trips, or its limit is used up, after the read; or the fill alone loses the pool more than a hook's own hard limit, which the hook's view doesn't show. Either costs you a reverted transaction, never funds.
 {% endhint %}
 
 {% hint style="warning" %}

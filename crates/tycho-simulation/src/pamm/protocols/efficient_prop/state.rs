@@ -136,6 +136,14 @@ pub struct DirectionGas {
 }
 
 impl DirectionGas {
+    /// Each figure with `gas` more.
+    pub(super) fn plus(self, gas: u64) -> Self {
+        Self {
+            sell_base: self.sell_base.saturating_add(gas),
+            buy_base: self.buy_base.saturating_add(gas),
+        }
+    }
+
     fn of(&self, direction: SwapDirection) -> u64 {
         match direction {
             SwapDirection::BaseToQuote => self.sell_base.get(),

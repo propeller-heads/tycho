@@ -58,8 +58,8 @@ const MAX_READ_LAG_SECS: u64 = 4;
 /// The highest listing id the front can hand out: ids are `uint24`, and the last is never issued.
 const MAX_LISTING: u32 = (1 << 24) - 2;
 
-/// The most a class gas figure a caller names may be: the gas this crate simulates a call under
-/// where the call names no limit of its own.
+/// The most a class's or a safety hook's gas figure may be: the gas this crate simulates a call
+/// under where the call names no limit of its own.
 const MAX_NAMED_GAS: u64 = 8_000_000;
 
 /// The sizes each side is sampled at by default: the most it fills and eleven halvings of it,
@@ -115,6 +115,7 @@ pub struct EfficientPropFeedBuilder {
     price_sources: BTreeSet<u32>,
     credit_listings: Vec<(u32, CreditGas)>,
     class_gas: Vec<(u32, PairPlace, DirectionGas)>,
+    safety_hooks: Vec<(Bytes, NonZeroU64)>,
     approved_desks: Vec<Bytes>,
     approved_desks_url: Option<String>,
     approved_desks_max_age: Duration,
@@ -222,6 +223,7 @@ impl EfficientPropFeedBuilder {
             price_sources: BTreeSet::new(),
             credit_listings: Vec::new(),
             class_gas: Vec::new(),
+            safety_hooks: Vec::new(),
             approved_desks: Vec::new(),
             approved_desks_url: None,
             approved_desks_max_age: DEFAULT_MAX_AGE,
@@ -342,11 +344,21 @@ impl EfficientPropFeedBuilder {
         self
     }
 
-    /// The safety hooks a pool may have and its listings be quoted.
+    /// The safety hooks a listing's pool may have, each with the most gas it adds to a fill,
+    /// replacing any given before: none by default, so a pool of version 5 with a safety hook is
+    /// left out until every one it names is here. A fill runs each of them, and one may refuse it
+    /// after a good quote (see the module's documentation), so approve a hook by its code, as a
+    /// price source. A compliance hook that screens swaps leaves its pool out whatever is approved.
+    ///
+    /// A fill charged by its class ([`Self::class_gas`]) is charged its pool's hooks on top. Gas
+    /// named for a listing ([`Self::credit_listing`]) is charged as it is: measure it with the
+    /// hooks set. The feed does not build with the zero address, a hook named twice or a figure
+    /// over 8,000,000.
     pub fn approved_safety_hooks(
-        self,
-        _hooks: impl IntoIterator<Item = (Bytes, NonZeroU64)>,
+        mut self,
+        hooks: impl IntoIterator<Item = (Bytes, NonZeroU64)>,
     ) -> Self {
+        self.safety_hooks = hooks.into_iter().collect();
         self
     }
 
@@ -699,6 +711,27 @@ impl EfficientPropFeedBuilder {
         }
         let versions = BTreeSet::from(POOL_VERSIONS);
         let class_gas = class_gas_rows(CLASS_GAS_TABLE, self.class_gas, gas_chain, &versions)?;
+        let mut safety_hooks = BTreeMap::new();
+        for (hook, gas) in &self.safety_hooks {
+            let hook = address(hook, "approved safety hook")?;
+            let refused = |reason: &str| {
+                Err(FeedError::InvalidInput(format!(
+                    "Efficient PropAMM approved safety hook {hook} {reason}"
+                )))
+            };
+            if hook == Address::ZERO {
+                return refused("is the zero address");
+            }
+            if gas.get() > MAX_NAMED_GAS {
+                return refused("adds a gas figure over 8,000,000");
+            }
+            if safety_hooks
+                .insert(hook, gas.get())
+                .is_some()
+            {
+                return refused("is named twice");
+            }
+        }
         let desks = ApprovedDesks::new(
             self.approved_desks
                 .iter()
@@ -878,6 +911,7 @@ impl EfficientPropFeedBuilder {
             next_block,
         );
         reader.serves_unnamed = through_fallback || !class_gas.is_empty();
+        reader.safety_hooks = safety_hooks;
         reader.door_codehash = door_codehash;
         reader.implementation_codehashes = implementation_codehashes;
         Ok(EfficientPropFeed {
@@ -1429,11 +1463,17 @@ impl EfficientPropBookAssembler {
         Some(state)
     }
 
-    /// What a fill of `door` costs by its class, all of them inside custody: the gas of a listing
-    /// named none. `None` where its class has no figure.
+    /// What a fill of `door` costs by its class, all of them inside custody, and the most its
+    /// pool's safety hooks add: the gas of a listing named none. `None` where its class has no
+    /// figure.
     fn class_gas(&self, door: &DoorRead) -> Option<CreditGas> {
-        class_gas_in(&self.class_gas, door.pool_code_version, self.gas_chain, door.pair)
-            .map(|custody| CreditGas { custody, route: None, most_before_refunds: None })
+        class_gas_in(&self.class_gas, door.pool_code_version, self.gas_chain, door.pair).map(
+            |class| CreditGas {
+                custody: class.plus(door.hooks_gas),
+                route: None,
+                most_before_refunds: None,
+            },
+        )
     }
 
     /// What one whole `token` is worth in USD: one when it is a USD quote token, else
@@ -10325,6 +10365,7 @@ mod tests {
                     reads: FillReads::Word,
                     pair: PairPlace::HookPair,
                     pool_code_version: None,
+                    hooks_gas: 0,
                     credit: None,
                     named_gas: Some(named_gas()),
                     pool_lacks: (false, false),
