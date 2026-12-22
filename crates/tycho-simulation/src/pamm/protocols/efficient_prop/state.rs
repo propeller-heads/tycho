@@ -335,8 +335,10 @@ const fn with_headroom(gas: u64) -> u64 {
 pub struct CreditGas {
     /// Gas charged for a fill paid from the pool's custody, each direction.
     pub custody: DirectionGas,
-    /// Gas charged for a fill routed through the pool's credit route, each direction.
-    pub route: DirectionGas,
+    /// Gas charged for a fill routed through the pool's credit route, each direction, or `None`
+    /// where none was measured: a routed fill is then refused, never charged another figure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<DirectionGas>,
     /// The dearest fill measured on the listing, before refunds: what its call used on the
     /// dearest path and pool state seen, either direction (on the first pool's listing
     /// 1,134,823, a purchase repaying what the pool owes). The charges are the least figures; a
@@ -350,15 +352,16 @@ pub struct CreditGas {
 }
 
 impl CreditGas {
-    /// The least a fill before refunds can be named: the dearest of the four charges, and the
+    /// The least a fill before refunds can be named: the dearest of the charges named, and the
     /// 19,900 every fill traced is refunded ([`CUSTODY_FILL_REFUND`]; a routed fill is refunded
     /// more). A charge is net of its refund, so no fill before refunds is under this.
     fn least_before_refunds(&self) -> u64 {
-        [SwapDirection::BaseToQuote, SwapDirection::QuoteToBase]
+        [Some(self.custody), self.route]
             .into_iter()
-            .flat_map(|direction| [self.custody.of(direction), self.route.of(direction)])
+            .flatten()
+            .flat_map(|pair| [pair.sell_base, pair.buy_base])
             .max()
-            .unwrap_or_default()
+            .map_or(0, NonZeroU64::get)
             .saturating_add(CUSTODY_FILL_REFUND)
     }
 
@@ -408,7 +411,7 @@ impl std::str::FromStr for CreditGas {
             })?;
         let gas = Self {
             custody: DirectionGas { sell_base: custody_sell, buy_base: custody_buy },
-            route: DirectionGas { sell_base: route_sell, buy_base: route_buy },
+            route: Some(DirectionGas { sell_base: route_sell, buy_base: route_buy }),
             most_before_refunds,
         };
         let least = gas.least_before_refunds();
@@ -773,7 +776,7 @@ impl EfficientPropState {
                     class_gas(self.pool_code_version, self.gas_chain, self.pair)
                         .map(|gas| gas.of(direction))
                 })?,
-            FillPath::Route => self.credit?.route.of(direction),
+            FillPath::Route => self.credit?.route?.of(direction),
         };
         // A fill inside custody pays its input into the pool, where it stays. A routed one moves
         // its tokens through the pool: a balance written from zero is cleared again and most of
@@ -1393,7 +1396,7 @@ mod tests {
         let mut state = wsteth_weth_state();
         state.credit = Some(CreditGas {
             custody: direction_gas(117_990, 113_508),
-            route: direction_gas(824_095, 932_904),
+            route: Some(direction_gas(824_095, 932_904)),
             most_before_refunds: None,
         });
         state
@@ -1416,7 +1419,7 @@ mod tests {
         let mut state = wsteth_weth_state();
         state.credit = Some(CreditGas {
             custody: direction_gas(95_825, 96_239),
-            route: direction_gas(95_825, 96_239),
+            route: Some(direction_gas(95_825, 96_239)),
             most_before_refunds: most_before_refunds.and_then(NonZeroU64::new),
         });
         state
@@ -1892,7 +1895,10 @@ mod tests {
                     sell_base: figure(custody_sell),
                     buy_base: figure(custody_buy),
                 },
-                route: DirectionGas { sell_base: figure(route_sell), buy_base: figure(route_buy) },
+                route: Some(DirectionGas {
+                    sell_base: figure(route_sell),
+                    buy_base: figure(route_buy),
+                }),
                 most_before_refunds: None,
             });
 
@@ -2429,7 +2435,7 @@ mod tests {
             .with_fallback_router(true);
         state.credit = Some(CreditGas {
             custody: DirectionGas { sell_base: max, buy_base: max },
-            route: DirectionGas { sell_base: max, buy_base: max },
+            route: Some(DirectionGas { sell_base: max, buy_base: max }),
             most_before_refunds: Some(max),
         });
 

@@ -295,7 +295,7 @@ pub(super) fn direction_gas(sell_base: u64, buy_base: u64) -> DirectionGas {
 pub(super) fn named_gas() -> CreditGas {
     CreditGas {
         custody: direction_gas(95_825, 96_239),
-        route: direction_gas(95_825, 96_239),
+        route: Some(direction_gas(95_825, 96_239)),
         most_before_refunds: None,
     }
 }
@@ -305,7 +305,7 @@ pub(super) fn named_gas() -> CreditGas {
 pub(super) fn credit_gas() -> CreditGas {
     CreditGas {
         custody: direction_gas(160_877, 158_340),
-        route: direction_gas(610_501, 187_000),
+        route: Some(direction_gas(610_501, 187_000)),
         most_before_refunds: None,
     }
 }
