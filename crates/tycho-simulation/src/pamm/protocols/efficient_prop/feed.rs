@@ -3469,6 +3469,35 @@ mod tests {
         assert_eq!(ids, expected);
     }
 
+    /// Doors are asked together, up to 48 calls in one `eth_call`, for which a node grants 50M gas.
+    /// A listing whose quotes cost so much that such a call runs out is served or left out on its
+    /// own: a default listing beside it is served.
+    #[rstest]
+    // 22 quotes each: 66M gas together, 33M a listing.
+    #[case::two_that_fit_only_apart(1_500_000, 1_500_000, &[1, 2])]
+    // 110M gas for the second listing's quotes alone.
+    #[case::one_past_the_grant_with_all_its_quotes(110_000, 5_000_000, &[1])]
+    #[case::one_past_the_grant_with_each(110_000, 60_000_000, &[1])]
+    #[tokio::test]
+    async fn a_listing_dear_to_quote_leaves_the_others_served(
+        #[case] first: u64,
+        #[case] second: u64,
+        #[case] served: &[u32],
+    ) {
+        let listing = |of, quote_gas| FakeListing { quote_gas, ..FakeListing::weth_usdc(of) };
+
+        let books = books(FakeNode::new(vec![listing(1, first), listing(2, second)])).await;
+
+        let mut ids: Vec<_> = books.keys().cloned().collect();
+        ids.sort();
+        let mut expected: Vec<_> = served
+            .iter()
+            .map(|&of| id(of).to_string())
+            .collect();
+        expected.sort();
+        assert_eq!(ids, expected);
+    }
+
     /// A side the listing does not fill is no direction of the book; a listing filling neither
     /// is no book.
     #[tokio::test]
@@ -4395,6 +4424,23 @@ mod tests {
                 [bytes(door_of(2))]
             );
             assert_eq!(books_approving(own, list(8453, now)).await, [bytes(door_of(1))]);
+        }
+
+        /// The same on Ethereum, whose doors are asked under the next block's overrides: a listing
+        /// whose quotes pass the gas the node grants an `eth_call` is left out alone.
+        #[tokio::test]
+        async fn an_ethereum_listing_dear_to_quote_leaves_the_others_served() {
+            let listing = FakeListing::ethereum(1);
+            let dear = FakeListing { quote_gas: 5_000_000, ..FakeListing::ethereum(2) };
+
+            let books = ethereum_books(
+                vec![listing.clone(), dear],
+                vec![next_map(&[(1, false), (2, false)])],
+            )
+            .await;
+
+            assert_eq!(books.len(), 1);
+            state_for(&books, &listing);
         }
 
         /// A listing a poll leaves out still counts as reserved: sixteen listings in a credit mode

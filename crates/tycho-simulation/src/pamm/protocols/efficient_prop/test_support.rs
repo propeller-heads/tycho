@@ -15,7 +15,7 @@ use alloy::{
     providers::{
         bindings::IMulticall3::{
             aggregate3Call, getBlockNumberCall, getChainIdCall, getCurrentBlockTimestampCall,
-            Result as Call3Result,
+            Call3, Result as Call3Result,
         },
         MULTICALL3_ADDRESS,
     },
@@ -121,6 +121,10 @@ pub(super) const NODE_TIMESTAMP: u64 = 1_790_000_000;
 
 /// The fake node's latest block number.
 pub(super) const NODE_BLOCK: u64 = 38_000_000;
+
+/// The gas the fake node grants one `eth_call`, geth's own default: an `aggregate3` spending more
+/// runs out of it whole.
+const NODE_CALL_GAS: u64 = 50_000_000;
 
 /// What `block.number` answers on the fake Arbitrum and Robinhood nodes: their parent chain's
 /// block, never one of their own.
@@ -661,6 +665,8 @@ pub(super) struct FakeListing {
     /// carry in blocks alone): a test sets it to see each block asked at each second it may
     /// land in.
     pub carried_until_ms: Option<u64>,
+    /// What each quote its door answers costs the node, gas.
+    pub quote_gas: u64,
 }
 
 /// Listing `id`'s own pool in the fixtures.
@@ -720,6 +726,7 @@ impl FakeListing {
             bid_plan_lies: None,
             bid_prefix_from: None,
             carried_until_ms: None,
+            quote_gas: 110_000,
         }
     }
 
@@ -1784,6 +1791,17 @@ impl FakeNode {
             .unwrap()
             .calls;
         assert!(calls.len() <= super::reader::CALLS_PER_MULTICALL);
+        let spent: u64 = calls
+            .iter()
+            .map(|call| self.quote_gas(call))
+            .sum();
+        if spent > NODE_CALL_GAS {
+            return serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": request["id"],
+                "error": { "code": -32000, "message": "out of gas" },
+            });
+        }
         let answers: Vec<_> = calls
             .iter()
             .map(|call| {
@@ -1821,6 +1839,21 @@ impl FakeNode {
     /// `DOOR_CODEHASH` names.
     pub(super) fn door_address(&self, id: u32) -> Address {
         FACTORY.create2(B256::from(U256::from(id)), self.factory_door_codehash)
+    }
+
+    /// What `call` costs the node where it asks a door a quote: its listing's
+    /// [`FakeListing::quote_gas`].
+    fn quote_gas(&self, call: &Call3) -> u64 {
+        if ![quoteCall::SELECTOR, quoteFillableCall::SELECTOR]
+            .iter()
+            .any(|selector| call.callData.starts_with(selector))
+        {
+            return 0;
+        }
+        self.listings
+            .iter()
+            .find(|listing| self.door_address(listing.id) == call.target)
+            .map_or(0, |listing| listing.quote_gas)
     }
 
     /// Whether `target` is one of the listings' doors.
