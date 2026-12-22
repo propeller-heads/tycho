@@ -8852,14 +8852,21 @@ mod tests {
         }
 
         /// A side dropped for failing its hold check or producing only zero samples never leaks a
-        /// `*_valid_until_ms` deadline onto a one-sided book.
+        /// `*_valid_until_ms` deadline onto a one-sided book. Each side is sampled at two sizes,
+        /// since one quoted at one size alone is left out whatever else holds.
         #[rstest]
         #[case::bid_does_not_hold(
-            vec![(U256::from(1_000_000_000_000_000_000u128), Some(U256::from(2_990_000_000u64)))],
+            vec![
+                (U256::from(500_000_000_000_000_000u128), Some(U256::from(1_495_000_000u64))),
+                (U256::from(1_000_000_000_000_000_000u128), Some(U256::from(2_990_000_000u64))),
+            ],
             false
         )]
         #[case::bid_has_zero_output(
-            vec![(U256::from(1_000_000_000_000_000_000u128), Some(U256::ZERO))],
+            vec![
+                (U256::from(500_000_000_000_000_000u128), Some(U256::ZERO)),
+                (U256::from(1_000_000_000_000_000_000u128), Some(U256::ZERO)),
+            ],
             true
         )]
         fn a_dropped_side_does_not_leak_a_deadline_onto_a_one_sided_book(
@@ -8893,10 +8900,16 @@ mod tests {
                     base: weth_address(),
                     quote: usdc_address(),
                     bid,
-                    ask: vec![(
-                        U256::from(3_010_000_000u64),
-                        Some(U256::from(1_000_000_000_000_000_000u128)),
-                    )],
+                    ask: vec![
+                        (
+                            U256::from(1_505_000_000u64),
+                            Some(U256::from(500_000_000_000_000_000u128)),
+                        ),
+                        (
+                            U256::from(3_010_000_000u64),
+                            Some(U256::from(1_000_000_000_000_000_000u128)),
+                        ),
+                    ],
                     bid_walk: None,
                     ask_walk: None,
                     tip_cap_wei: None,
