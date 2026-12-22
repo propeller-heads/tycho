@@ -1,3 +1,10 @@
+## [0.574.1](https://github.com/propeller-heads/tycho/compare/0.574.0...0.574.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* **tycho-simulation:** unblock the Fluid ETH/USDC pool ([73c4b5c](https://github.com/propeller-heads/tycho/commit/73c4b5c1b14efc6c6a56390e017611ece6aadfe6))
+
 ## [0.574.0](https://github.com/propeller-heads/tycho/compare/0.573.0...0.574.0) (2026-12-22)
 
 
