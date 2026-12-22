@@ -60,7 +60,7 @@ pub(super) enum GasChain {
 /// than one with it, and one with it costs by whether the input is the asset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum PairPlace {
+pub enum PairPlace {
     /// The pool's hook pair: its first listing, its base the pool's token 0 and its quote token 1.
     HookPair,
     /// Past the hook pair, the pool's asset (its token 0) the pair's base.
@@ -107,7 +107,7 @@ pub(super) const CLASS_GAS_TABLE: &[ClassGasEntry] = &[];
 
 /// Looks up measured direct-fill class gas in `table` for `pool_code_version`, `chain`, and
 /// `pair`. Fails closed (`None`) for `None`, unknown versions, and unmeasured classes.
-fn class_gas_in(
+pub(super) fn class_gas_in(
     table: &[ClassGasEntry],
     pool_code_version: Option<u32>,
     chain: GasChain,
@@ -2286,7 +2286,7 @@ mod tests {
                 Some(u32::MAX),
             ] {
                 assert_eq!(
-                    class_gas(version, chain, pair),
+                    class_gas_in(CLASS_GAS_TABLE, version, chain, pair),
                     None,
                     "unmeasured class ({version:?}, {chain:?}, {pair:?}) must fail closed"
                 );

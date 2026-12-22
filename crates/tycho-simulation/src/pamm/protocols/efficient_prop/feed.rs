@@ -29,7 +29,8 @@ use crate::{
         overrides::{Cadence, NextBlockReader},
         reader::{lagging, DoorRead, DoorsRead, DoorsReader, Hold, Samples, MAX_TOKEN_DECIMALS},
         state::{
-            any_class_gas, fallback_measured_on, CreditGas, Deadline, EfficientPropState, GasChain,
+            any_class_gas, class_gas_in, fallback_measured_on, ClassGasEntry, CreditGas,
+            Deadline, DirectionGas, EfficientPropState, GasChain, PairPlace,
         },
         telemetry::{self, PollOutcome},
         walk::SideWalk,
@@ -311,6 +312,14 @@ impl EfficientPropFeedBuilder {
     pub fn credit_listing(mut self, listing: u32, gas: CreditGas) -> Self {
         self.credit_listings
             .push((listing, gas));
+        self
+    }
+
+    /// Class gas figures for the listings named no gas.
+    pub fn class_gas(
+        self,
+        _figures: impl IntoIterator<Item = (u32, PairPlace, DirectionGas)>,
+    ) -> Self {
         self
     }
 
@@ -863,6 +872,20 @@ impl EfficientPropFeedBuilder {
             },
         })
     }
+}
+
+/// The class gas figures of `chain`: the rows of `built_in`, then the caller's.
+fn class_gas_rows(
+    built_in: &[ClassGasEntry],
+    _named: Vec<(u32, PairPlace, DirectionGas)>,
+    chain: GasChain,
+    _versions: &BTreeSet<u32>,
+) -> Result<Vec<ClassGasEntry>, FeedError> {
+    Ok(built_in
+        .iter()
+        .copied()
+        .filter(|&(_, on, ..)| on == chain)
+        .collect())
 }
 
 /// `url` parsed, where a feed may read it: over https, or over http from a loopback host. A state
@@ -1435,12 +1458,11 @@ mod tests {
         },
         pamm::protocols::efficient_prop::{
             desks::READ_EVERY,
-            state::PairPlace,
             test_support::{
                 approved_storage_desks, book_config, bytes, cbbtc_address, credit_gas, deployment,
-                desk_cell_with, door_of, named_gas, storage_deployment, token, usdc, usdc_address,
-                weth, weth_address, FakeAging, FakeClock, FakeHold, FakeListing, FakeNode,
-                FakeSide, Overrides, PoolView, APPROVED_SOURCE, FACTORY, FENCE_PRINT,
+                desk_cell_with, direction_gas, door_of, named_gas, storage_deployment, token, usdc,
+                usdc_address, weth, weth_address, FakeAging, FakeClock, FakeHold, FakeListing,
+                FakeNode, FakeSide, Overrides, PoolView, APPROVED_SOURCE, FACTORY, FENCE_PRINT,
                 FENCE_SESSION, FENCE_WORD, FRONT, MAX_TTL_MS, NODE_TIMESTAMP,
                 STORAGE_DESK_CODEHASH,
             },
@@ -2889,6 +2911,110 @@ mod tests {
         }
 
         assert_eq!(reads[1], reads[0]);
+    }
+
+    /// A builder of the fake front on Base approving its desks and naming no listing's gas.
+    fn unnamed_builder(node_url: String) -> EfficientPropFeedBuilder {
+        EfficientPropFeedBuilder::new(book_config(), node_url, deployment())
+            .with_approved_desks(approved_storage_desks())
+    }
+
+    /// The source `builder` gives, its clock at the fake node's block and its front's listings
+    /// known.
+    fn known_source(builder: EfficientPropFeedBuilder) -> EfficientPropBookSource {
+        let mut source = builder.build_path().unwrap().source;
+        source.clock = Arc::new(|| NODE_TIMESTAMP * 1000);
+        known(&source);
+        source
+    }
+
+    /// Holds that `builder` does not build, for `reason`.
+    fn assert_refused(builder: EfficientPropFeedBuilder, reason: &str) {
+        let error = builder.build_path().unwrap_err();
+        assert!(
+            matches!(&error, FeedError::InvalidInput(message) if message.contains(reason)),
+            "{error}"
+        );
+    }
+
+    /// The component ids of `books`.
+    fn ids_of(books: &HashMap<String, Book>) -> BTreeSet<String> {
+        books.keys().cloned().collect()
+    }
+
+    /// The gas `state` charges its least size sampled selling base, and its least buying it.
+    fn least_charges(state: &EfficientPropState) -> [BigUint; 2] {
+        [SwapDirection::BaseToQuote, SwapDirection::QuoteToBase].map(|direction| {
+            charged(state, direction, state.side(direction).points()[0].0).unwrap()
+        })
+    }
+
+    /// The class gas figure of a pool of version `version`'s hook pair: 100,000 selling base and
+    /// 102,000 buying it.
+    fn class_of(version: u32) -> (u32, PairPlace, DirectionGas) {
+        (version, PairPlace::HookPair, direction_gas(100_000, 102_000))
+    }
+
+    /// A listing named no gas is charged its class's figure where the caller names one, and is
+    /// left out where its class has none, as every such listing is with no figure named. One
+    /// named its own gas is charged that, and one with a credit mode, which no class figure can
+    /// charge, is left out still.
+    #[tokio::test]
+    async fn a_listing_named_no_gas_is_charged_its_classes_named_figure() {
+        let other_class = FakeListing { pool_code_version: Some(3), ..FakeListing::weth_usdc(2) };
+        let credit = FakeListing { credit_mode: 1, ..FakeListing::weth_usdc(4) };
+        let listings =
+            vec![FakeListing::weth_usdc(1), other_class, FakeListing::weth_usdc(3), credit];
+        let server = FakeNode::new(listings).spawn().await;
+        let builder = || unnamed_builder(server.url()).credit_listing(3, named_gas());
+
+        assert_eq!(quoted_by(&known_source(builder())).await, ids([3]));
+
+        let source = known_source(builder().class_gas([class_of(5)]));
+        let books = source.fetch().await.unwrap().books;
+
+        assert_eq!(ids_of(&books), ids([1, 3]));
+        assert_eq!(least_charges(state_of(&books, 1)), [100_000u64, 102_000].map(BigUint::from));
+        assert_eq!(least_charges(state_of(&books, 3)), [95_825u64, 96_239].map(BigUint::from));
+    }
+
+    /// A class this crate has a figure of is charged it whatever the caller names, and one it has
+    /// none of is charged the caller's, on the feed's own chain alone.
+    #[test]
+    fn a_built_in_class_figure_wins_over_a_named_one() {
+        let built_in = direction_gas(90_000, 91_000);
+        let table: [ClassGasEntry; 2] = [
+            (5, GasChain::Base, PairPlace::HookPair, built_in),
+            (3, GasChain::Arbitrum, PairPlace::HookPair, built_in),
+        ];
+
+        let named = vec![class_of(5), class_of(3)];
+        let versions = BTreeSet::from([3, 5]);
+
+        let rows = class_gas_rows(&table, named, GasChain::Base, &versions).unwrap();
+
+        let figure =
+            |version| class_gas_in(&rows, Some(version), GasChain::Base, PairPlace::HookPair);
+        assert_eq!(figure(5), Some(built_in));
+        assert_eq!(figure(3), Some(direction_gas(100_000, 102_000)));
+        assert_eq!(figure(2), None);
+    }
+
+    /// The builder refuses a class gas figure it cannot charge: one over 8,000,000 either
+    /// direction, a class named twice, and a pool version the feed does not read. A zero figure
+    /// cannot be written at all ([`DirectionGas`] holds none).
+    #[rstest]
+    #[case::over_the_most_selling(vec![(5, PairPlace::HookPair, direction_gas(8_000_001, 1))], "over")]
+    #[case::over_the_most_buying(vec![(5, PairPlace::HookPair, direction_gas(1, 8_000_001))], "over")]
+    #[case::a_class_named_twice(vec![class_of(5), class_of(5)], "named twice")]
+    #[case::version_zero(vec![class_of(0)], "not one this feed reads")]
+    #[case::version_4(vec![class_of(4)], "not one this feed reads")]
+    #[case::version_6(vec![class_of(6)], "not one this feed reads")]
+    fn the_builder_refuses_a_class_figure_it_cannot_charge(
+        #[case] figures: Vec<(u32, PairPlace, DirectionGas)>,
+        #[case] reason: &str,
+    ) {
+        assert_refused(unnamed_builder("http://node".to_string()).class_gas(figures), reason);
     }
 
     /// On Base too a listing is served only where its maker's desk contract is approved, the

@@ -827,7 +827,7 @@ mod telemetry;
 mod walk;
 
 pub use feed::{EfficientPropFeed, EfficientPropFeedBuilder};
-pub use state::{CreditGas, DirectionGas, EfficientPropState, PricedBlock};
+pub use state::{CreditGas, DirectionGas, EfficientPropState, PairPlace, PricedBlock};
 
 /// Protocol system of the components sent direct to their doors, which tycho-execution keys the
 /// generic pAMM encoder on: every listing on Base, BNB Chain, Arbitrum and Robinhood, a listing
