@@ -104,7 +104,7 @@ previous one is done:
    lists through the real decoder (`TychoStreamDecoder`), not a hand-built delta, and checks that
    balances and attributes change; the encoder's output decodes in the executor. The range runs
    decode snapshots and never replay updates block by block, so these tests are the only check of
-   that path.
+   that path this skill runs.
    The integration test yamls declare `harness: strict` when the protocol is new and has its own
    executor. A fork follows the protocol it forks: strict if that protocol's test yamls are strict,
    legacy (no `harness` key) if they are not. For example, a Uniswap V3 fork stays legacy as long as
