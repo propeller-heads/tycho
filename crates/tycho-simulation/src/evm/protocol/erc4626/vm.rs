@@ -1,9 +1,8 @@
-use std::{collections::HashMap, fmt::Debug, ops::Range, sync::LazyLock};
+use std::{collections::HashMap, fmt::Debug};
 
 use alloy::{
     core::sol,
     primitives::{Address as AlloyAddress, U256},
-    sol_types::SolCall,
 };
 use revm::{primitives::KECCAK_EMPTY, state::AccountInfo, DatabaseRef};
 use tycho_common::{
@@ -18,12 +17,11 @@ use crate::evm::{
         erc4626::state::ERC4626State,
         vm::{
             constants::{EXTERNAL_ACCOUNT, MAX_BALANCE},
-            erc20_token::{Overwrites, TokenProxyOverwriteFactory},
-            utils::get_storage_slot_index_at_key,
+            erc20_token::TokenProxyOverwriteFactory,
+            utils::{find_share_balance_slot, simulate_and_decode_call},
         },
     },
-    simulation::{SimulationEngine, SimulationParameters},
-    ContractCompiler, SlotId,
+    simulation::SimulationEngine,
 };
 
 sol! {
@@ -32,16 +30,8 @@ sol! {
     function maxDeposit(address caller) external returns (uint256);
     function maxWithdraw(address caller) external returns (uint256);
     function maxRedeem(address owner) external returns (uint256);
-    function balanceOf(address owner) external view returns (uint256);
     function totalSupply() external view returns (uint256);
 }
-
-/// Base slots of the share-balance mapping in the vault layouts in use: a plain Solidity mapping
-/// declared among the first ten slots (sDAI at 1, sUSDS and sUSDC at 2, the Spark vaults at 9).
-const SHARE_BALANCE_MAPPING_SLOTS: Range<u64> = 0..10;
-
-/// Marker written into the candidate balance slots; far above any real share balance.
-static BALANCE_SLOT_SENTINEL: LazyLock<U256> = LazyLock::new(|| U256::from(0x5e17_1e10_u64) << 160);
 
 #[expect(
     clippy::needless_pass_by_value,
@@ -161,85 +151,11 @@ where
     )
 }
 
-/// Returns the storage slot of the vault holding `owner`'s share balance.
-///
-/// Writes `BALANCE_SLOT_SENTINEL + base slot` into `owner`'s entry of a Solidity mapping at every
-/// base slot in `SHARE_BALANCE_MAPPING_SLOTS` and reads it back through `balanceOf`, in a single
-/// call. Fails when `balanceOf` returns none of them.
-pub(crate) fn find_share_balance_slot<D: EngineDatabaseInterface + Clone + Debug>(
-    vm_engine: &SimulationEngine<D>,
-    pool: &Address,
-    owner: AlloyAddress,
-) -> Result<SlotId, SimulationError>
-where
-    <D as DatabaseRef>::Error: Debug,
-    <D as EngineDatabaseInterface>::Error: Debug,
-{
-    let balance_slot = |mapping_slot: u64| {
-        get_storage_slot_index_at_key(owner, U256::from(mapping_slot), ContractCompiler::Solidity)
-    };
-    let mut candidates: Overwrites = HashMap::new();
-    for mapping_slot in SHARE_BALANCE_MAPPING_SLOTS {
-        candidates
-            .insert(balance_slot(mapping_slot), *BALANCE_SLOT_SENTINEL + U256::from(mapping_slot));
-    }
-    let balance: U256 = simulate_and_decode_call(
-        vm_engine,
-        pool,
-        owner,
-        &balanceOfCall { owner },
-        Some(HashMap::from([(AlloyAddress::from_bytes(pool), candidates)])),
-        "balanceOf",
-    )?;
-
-    balance
-        .checked_sub(*BALANCE_SLOT_SENTINEL)
-        .and_then(|offset| u64::try_from(offset).ok())
-        .filter(|mapping_slot| SHARE_BALANCE_MAPPING_SLOTS.contains(mapping_slot))
-        .map(balance_slot)
-        .ok_or_else(|| {
-            SimulationError::FatalError(format!(
-                "Vault {pool}: balanceOf returned {balance}, none of the sentinels written into a \
-                 Solidity mapping at base slots {SHARE_BALANCE_MAPPING_SLOTS:?}; its share \
-                 balances are stored elsewhere or transformed on read"
-            ))
-        })
-}
-
-fn simulate_and_decode_call<D, Call, Ret>(
-    vm_engine: &SimulationEngine<D>,
-    pool: &Address,
-    caller: AlloyAddress,
-    call: &Call,
-    overrides: Option<HashMap<AlloyAddress, Overwrites>>,
-    method: &str,
-) -> Result<Ret, SimulationError>
-where
-    D: EngineDatabaseInterface + Clone + Debug,
-    <D as DatabaseRef>::Error: Debug,
-    <D as EngineDatabaseInterface>::Error: Debug,
-    Call: SolCall<Return = Ret>,
-{
-    let data = call.abi_encode();
-    let to = AlloyAddress::from_bytes(pool);
-
-    let params = SimulationParameters { caller, to, data, overrides, ..Default::default() };
-
-    let res = vm_engine
-        .simulate(&params)
-        .map_err(|e| SimulationError::FatalError(format!("{method} simulate failed: {e}")))?;
-
-    Call::abi_decode_returns(res.result.as_ref())
-        .map_err(|e| SimulationError::FatalError(format!("{method} decode failed: {e}")))
-}
-
 #[cfg(test)]
 mod test {
     use std::str::FromStr;
 
-    use alloy::primitives::{Address as AlloyAddress, Bytes as AlloyBytes, U256};
     use num_bigint::BigUint;
-    use revm::{bytecode::Bytecode, state::AccountInfo};
     use rstest::rstest;
     use tycho_client::feed::BlockHeader;
     use tycho_common::{
@@ -248,106 +164,14 @@ mod test {
         Bytes,
     };
 
-    use super::{decode_from_vm, find_share_balance_slot};
+    use super::decode_from_vm;
     use crate::evm::{
         engine_db::{
-            engine_db_interface::EngineDatabaseInterface,
             simulation_db::{EVMProvider, SimulationDB},
-            tycho_db::PreCachedDB,
             utils::{get_client, get_runtime},
         },
-        protocol::vm::utils::get_storage_slot_index_at_key,
         simulation::SimulationEngine,
-        ContractCompiler,
     };
-
-    const VAULT: &str = "0x0000000000000000000000000000000000001234";
-    const OWNER: AlloyAddress = AlloyAddress::repeat_byte(0xab);
-
-    /// An engine holding `OWNER` and, at `VAULT`, a contract that runs `runtime` for any call.
-    fn engine_with_vault(runtime: &[u8]) -> SimulationEngine<PreCachedDB> {
-        let state = PreCachedDB::new().expect("PreCachedDB creation succeeds");
-        let bytecode = Bytecode::new_raw(AlloyBytes::copy_from_slice(runtime));
-        let account = AccountInfo::new(U256::ZERO, 0, bytecode.hash_slow(), bytecode);
-        state
-            .init_account(AlloyAddress::from_str(VAULT).unwrap(), account, None, true)
-            .expect("vault account init succeeds");
-        // The zero address is the block's coinbase, which revm loads on every call.
-        for account in [OWNER, AlloyAddress::ZERO] {
-            state
-                .init_account(account, AccountInfo::default(), None, true)
-                .expect("account init succeeds");
-        }
-        state
-            .update(Vec::new(), Some(BlockHeader { number: 1, timestamp: 2, ..Default::default() }))
-            .expect("block header update succeeds");
-        SimulationEngine::new(state, false)
-    }
-
-    #[rstest]
-    #[case::sdai(1)]
-    #[case::susds_susdc(2)]
-    #[case::spark(9)]
-    fn test_find_share_balance_slot_in_solidity_mapping(#[case] mapping_slot: u8) {
-        // Returns `sload(keccak256(abi.encode(calldataload(4), mapping_slot)))`: a `balanceOf`
-        // reading a mapping declared at `mapping_slot`.
-        let engine = engine_with_vault(&[
-            0x60,
-            0x04,
-            0x35, // CALLDATALOAD(4)
-            0x60,
-            0x00,
-            0x52, // MSTORE(0, owner)
-            0x60,
-            mapping_slot,
-            0x60,
-            0x20,
-            0x52, // MSTORE(32, mapping_slot)
-            0x60,
-            0x40,
-            0x60,
-            0x00,
-            0x20, // KECCAK256(0, 64)
-            0x54, // SLOAD
-            0x60,
-            0x00,
-            0x52, // MSTORE(0, balance)
-            0x60,
-            0x20,
-            0x60,
-            0x00,
-            0xf3, // RETURN(0, 32)
-        ]);
-        let slot = find_share_balance_slot(&engine, &Bytes::from_str(VAULT).unwrap(), OWNER)
-            .expect("a known layout");
-
-        assert_eq!(
-            slot,
-            get_storage_slot_index_at_key(
-                OWNER,
-                U256::from(mapping_slot),
-                ContractCompiler::Solidity
-            )
-        );
-    }
-
-    #[test]
-    fn test_find_share_balance_slot_fails_for_unknown_layout() {
-        // `balanceOf` returns 7 whatever the storage holds.
-        let engine = engine_with_vault(&[
-            0x60, 0x07, 0x60, 0x00, 0x52, // MSTORE(0, 7)
-            0x60, 0x20, 0x60, 0x00, 0xf3, // RETURN(0, 32)
-        ]);
-
-        let result = find_share_balance_slot(&engine, &Bytes::from_str(VAULT).unwrap(), OWNER);
-
-        let Err(err) = result else { panic!("found a slot in a vault without balances") };
-        assert!(
-            err.to_string()
-                .contains("balanceOf returned 7, none of the sentinels"),
-            "{err}"
-        );
-    }
 
     fn token(address: &str, symbol: &str, decimals: u32) -> Token {
         Token::new(
