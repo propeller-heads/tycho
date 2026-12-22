@@ -838,15 +838,20 @@ impl CachedGateway {
             .await
     }
 
-    /// Fails with [`StorageError::Unsupported`] until the committed-block read is ported to the
-    /// instance tables. Then it returns the newest block each extractor of `chain` has committed
-    /// to the database, keyed by extractor name.
-    #[expect(unused_variables, reason = "the old gateway that served this method is off")]
+    /// Returns the newest block each extractor has committed to the database, keyed by extractor
+    /// name, which is the name of its protocol system.
+    ///
+    /// Runs `PostgresGatewayNew::get_committed_blocks` in one read-only snapshot. That function's
+    /// doc gives which extractors are absent and when it fails.
     pub async fn get_committed_blocks(
         &self,
         chain: &Chain,
     ) -> Result<HashMap<String, CommittedBlock>, StorageError> {
-        Err(old_gateway_off("get_committed_blocks"))
+        self.read(|gw, conn| {
+            gw.get_committed_blocks(chain, conn)
+                .scope_boxed()
+        })
+        .await
     }
 
     /// Does nothing until the cut-over loads a token cache. Then it adds `tokens` to the in-memory
