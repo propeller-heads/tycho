@@ -8,14 +8,16 @@ module_name: "map_protocol_changes"
 # on-chain token balances intentionally do not always equal reserves.
 skip_balance_check: true
 tests:
-  # Real partner-router state; no caller-policy overrides or execution skips.
+  # Real partner-router state; no caller-policy overrides or execution skips. The pool charges a
+  # caller it has not whitelisted a higher fee, so the range follows the whitelisting of the router
+  # in router_addresses.json (Base block 59015475): move it when the router is redeployed.
   - name: test_base_v04_snapshot_replay
-    start_block: 52636221
-    stop_block: 52636230
+    start_block: 59015523
+    stop_block: 59015526
     expected_components:
       - id: "0x0000efc4ec03a7c47d3a38a9be7ff1d52dd01b99"
         tokens:
           - "0x0000000000000000000000000000000000000000"
           - "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
         # First pool-log transaction at replay start, not original deployment.
-        creation_tx: "0xc47282a8f4f6cf1b45692c7be01eedafd402ca4fed3dac1469b35536b46509e5"
+        creation_tx: "0x3b811bf7c999978d01fa35633bbc21e3e49c90168210fb467f833318a21d4391"
