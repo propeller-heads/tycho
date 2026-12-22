@@ -8405,6 +8405,45 @@ mod tests {
                 );
             }
 
+            /// A URL that hangs beside one answering does not hold a BNB Chain poll for long:
+            /// the poll quotes the listing, and ends before 300 ms, which the wait on Ethereum
+            /// alone would take. The shortest of three polls is held to it, as a busy host may
+            /// slow any one of them.
+            #[tokio::test]
+            async fn a_bnb_poll_does_not_wait_long_for_a_hung_url() {
+                let listing = FakeListing::ethereum(1);
+                let node = FakeNode::bnb(vec![listing.clone()])
+                    .spawn()
+                    .await;
+                let answering = spawn_state_server(bnb_map(&[(1, false)])).await;
+                let hung = spawn_http_server(|_: &MockRequest| {
+                    Some(MockResponse {
+                        status: "200 OK",
+                        body: String::new(),
+                        delay: Duration::from_secs(30),
+                    })
+                })
+                .await;
+                let mut shortest = Duration::MAX;
+                for _ in 0..3 {
+                    let mut source =
+                        bnb_builder(&node.url(), vec![answering.url(), hung.url()])
+                            .build()
+                            .unwrap()
+                            .source;
+                    source.clock = Arc::new(|| NOW_MS);
+
+                    let started = std::time::Instant::now();
+                    let snapshot = source.fetch().await.unwrap();
+                    shortest = shortest.min(started.elapsed());
+
+                    assert_eq!(snapshot.books.len(), 1);
+                    state_for(&snapshot.books, &listing);
+                }
+
+                assert!(shortest < Duration::from_millis(300), "{shortest:?}");
+            }
+
             /// A poll ending too late for a route to land before the next block is sealed serves
             /// no side of a listing that does not carry.
             #[tokio::test]

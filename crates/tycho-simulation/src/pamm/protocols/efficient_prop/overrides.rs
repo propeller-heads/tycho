@@ -1277,6 +1277,84 @@ mod tests {
         assert_eq!(target.request_count(), 0);
     }
 
+    /// A `/state` URL that answers only after the tests are over.
+    async fn hung_state_server() -> crate::snapshot_feed::http::test_support::MockHttpServer {
+        use crate::snapshot_feed::http::test_support::{spawn_http_server, MockResponse};
+        spawn_http_server(|_| {
+            Some(MockResponse {
+                status: "200 OK",
+                body: String::new(),
+                delay: Duration::from_secs(30),
+            })
+        })
+        .await
+    }
+
+    /// One read at `cadence`, each request given `timeout`, of a URL that hangs, beside one that
+    /// answers at once where `beside`: whether it gave a map, and how long it took.
+    async fn read_with_a_hung_url(
+        cadence: Cadence,
+        timeout: Duration,
+        beside: bool,
+    ) -> (bool, Duration) {
+        use crate::snapshot_feed::http::test_support::spawn_http_server;
+        let good = map(HEAD + 1, &[("desk", Address::repeat_byte(1), 1)]);
+        let good = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": good }).to_string();
+        let good = spawn_http_server(move |_| Some(("200 OK", good.clone()))).await;
+        let hung = hung_state_server().await;
+        let mut urls = vec![Url::parse(&hung.url()).unwrap()];
+        if beside {
+            urls.push(Url::parse(&good.url()).unwrap());
+        }
+        let reader = NextBlockReader::new_in(urls, timeout, cadence).unwrap();
+
+        let started = std::time::Instant::now();
+        let maps = reader.read().await;
+
+        (maps.is_ok_and(|maps| maps.0.len() == 1), started.elapsed())
+    }
+
+    /// With short blocks a URL that hangs holds the read 100 ms once another has answered, and
+    /// alone fails it at 400 ms, though the poll's own timeout would allow it a second. The
+    /// shortest of three reads is held to it, as a busy host may slow any one of them.
+    #[rstest::rstest]
+    #[case::beside_one_answering(true, Duration::from_millis(250))]
+    #[case::alone(false, Duration::from_millis(700))]
+    #[tokio::test]
+    async fn a_hung_url_costs_little_on_short_blocks(
+        #[case] beside: bool,
+        #[case] within: Duration,
+    ) {
+        let mut shortest = Duration::MAX;
+        for _ in 0..3 {
+            let (read, elapsed) =
+                read_with_a_hung_url(Cadence::BNB, Duration::from_secs(1), beside).await;
+            assert_eq!(read, beside);
+            shortest = shortest.min(elapsed);
+        }
+
+        assert!(shortest < within, "{shortest:?}");
+    }
+
+    /// On beacon slots a URL that hangs is waited for 300 ms once another has answered, and alone
+    /// for the whole timeout the reader was given.
+    #[rstest::rstest]
+    #[case::beside_one_answering(true, Duration::from_millis(300))]
+    #[case::alone(false, Duration::from_millis(600))]
+    #[tokio::test]
+    async fn a_hung_url_is_waited_for_longer_on_slots(
+        #[case] beside: bool,
+        #[case] at_least: Duration,
+    ) {
+        let timeout = Duration::from_millis(600);
+
+        let (read, elapsed) = read_with_a_hung_url(Cadence::Slots, timeout, beside).await;
+
+        assert_eq!(read, beside);
+        assert!(elapsed >= at_least, "{elapsed:?}");
+        assert!(!beside || elapsed < timeout, "{elapsed:?}");
+    }
+
     /// The block the tests' maps are for.
     const NEXT: u64 = HEAD + 1;
 
