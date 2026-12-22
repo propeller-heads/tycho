@@ -83,6 +83,26 @@ contract NonceCheckingReceiver {
     }
 }
 
+/// @dev Reports a fixed swap sender, as a forwarder does during a swap.
+contract SwapForwarderMock {
+    address public swapSender;
+
+    function setSwapSender(address sender) external {
+        swapSender = sender;
+    }
+}
+
+contract RevertingSwapForwarder {
+    function swapSender() external pure returns (address) {
+        revert("no sender");
+    }
+}
+
+/// @dev Has no `swapSender`, so the call returns no data.
+contract EmptyReturnSwapForwarder {
+    fallback() external {}
+}
+
 contract SubsidyPayerTest is Test {
     SubsidyPayer payer;
     ERC20Mock token;
@@ -704,6 +724,116 @@ contract SubsidyPayerTest is Test {
         assertEq(token.balanceOf(TO), 0);
 
         assertTrue(_pay(s, sig));
+    }
+
+    function testSetForwarder() public {
+        address forwarder = makeAddr("forwarder");
+
+        vm.expectEmit(address(payer));
+        emit SubsidyPayer.ForwarderUpdated(forwarder, true);
+        vm.prank(ROUTER_SETTER);
+        payer.setForwarder(forwarder, true);
+        assertTrue(payer.isForwarder(forwarder));
+
+        vm.expectEmit(address(payer));
+        emit SubsidyPayer.ForwarderUpdated(forwarder, false);
+        vm.prank(ROUTER_SETTER);
+        payer.setForwarder(forwarder, false);
+        assertFalse(payer.isForwarder(forwarder));
+    }
+
+    function testSetForwarderZero() public {
+        vm.prank(ROUTER_SETTER);
+        vm.expectRevert(SubsidyPayer__AddressZero.selector);
+        payer.setForwarder(address(0), true);
+    }
+
+    function testSetForwarderUnauthorized() public {
+        bytes32 role = payer.ROUTER_SETTER_ROLE();
+        vm.prank(SIGNER_SETTER);
+        vm.expectRevert(_unauthorized(SIGNER_SETTER, role));
+        payer.setForwarder(makeAddr("forwarder"), true);
+    }
+
+    /// @dev Pays `s` as ROUTER with `forwarder` as the router's caller and
+    ///      `tx.origin` ORIGIN, neither of them `s.boundTo`.
+    function _payThroughForwarder(Subsidy memory s, address forwarder)
+        internal
+        returns (bool)
+    {
+        bytes memory sig = _sign(s);
+        vm.prank(ROUTER, ORIGIN);
+        return payer.pay(s, MIN_AMOUNT_IN, forwarder, TO, sig);
+    }
+
+    /// @dev A trusted forwarder whose `swapSender` reports `sender`.
+    function _trustedForwarder(address sender)
+        internal
+        returns (SwapForwarderMock forwarder)
+    {
+        forwarder = new SwapForwarderMock();
+        forwarder.setSwapSender(sender);
+        vm.prank(ROUTER_SETTER);
+        payer.setForwarder(address(forwarder), true);
+    }
+
+    function testPayBoundToForwardedSender() public {
+        SwapForwarderMock forwarder = _trustedForwarder(CALLER);
+
+        vm.expectEmit(address(payer));
+        emit ISubsidyPayer.SubsidyPaid(1, CALLER, TO, address(token), AMOUNT);
+        assertTrue(_payThroughForwarder(_subsidy(1), address(forwarder)));
+        assertEq(token.balanceOf(TO), AMOUNT);
+    }
+
+    function testPayUntrustedForwarder() public {
+        SwapForwarderMock forwarder = new SwapForwarderMock();
+        forwarder.setSwapSender(CALLER);
+
+        _expectSkip(1, ISubsidyPayer.SkipReason.CallerMismatch);
+        assertFalse(_payThroughForwarder(_subsidy(1), address(forwarder)));
+    }
+
+    function testPayDistrustedForwarder() public {
+        SwapForwarderMock forwarder = _trustedForwarder(CALLER);
+        vm.prank(ROUTER_SETTER);
+        payer.setForwarder(address(forwarder), false);
+
+        _expectSkip(1, ISubsidyPayer.SkipReason.CallerMismatch);
+        assertFalse(_payThroughForwarder(_subsidy(1), address(forwarder)));
+    }
+
+    function testPayForwarderReportsAnotherSender() public {
+        SwapForwarderMock forwarder = _trustedForwarder(makeAddr("other"));
+
+        _expectSkip(1, ISubsidyPayer.SkipReason.CallerMismatch);
+        assertFalse(_payThroughForwarder(_subsidy(1), address(forwarder)));
+        assertFalse(payer.isNonceUsed(1));
+    }
+
+    function testPayForwarderOutsideASwap() public {
+        SwapForwarderMock forwarder = _trustedForwarder(address(0));
+
+        _expectSkip(1, ISubsidyPayer.SkipReason.CallerMismatch);
+        assertFalse(_payThroughForwarder(_subsidy(1), address(forwarder)));
+    }
+
+    function testPayRevertingForwarder() public {
+        address forwarder = address(new RevertingSwapForwarder());
+        vm.prank(ROUTER_SETTER);
+        payer.setForwarder(forwarder, true);
+
+        _expectSkip(1, ISubsidyPayer.SkipReason.CallerMismatch);
+        assertFalse(_payThroughForwarder(_subsidy(1), forwarder));
+    }
+
+    function testPayForwarderWithoutReturnData() public {
+        address forwarder = address(new EmptyReturnSwapForwarder());
+        vm.prank(ROUTER_SETTER);
+        payer.setForwarder(forwarder, true);
+
+        _expectSkip(1, ISubsidyPayer.SkipReason.CallerMismatch);
+        assertFalse(_payThroughForwarder(_subsidy(1), forwarder));
     }
 
     function testPayNonceUsed() public {
