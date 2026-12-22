@@ -3593,6 +3593,21 @@ mod tests {
         assert!(books.is_empty());
     }
 
+    /// A listing that sells cbBTC for USDC values it with its ask where its bid fills nothing, so
+    /// a maker who stops buying cbBTC does not take another listing's WETH/cbBTC book down.
+    #[tokio::test]
+    async fn a_book_is_valued_through_a_listing_that_quotes_one_side_only() {
+        let mut weth_cbbtc = FakeListing::weth_usdc(1);
+        weth_cbbtc.quote = cbbtc_address();
+        let mut ask_only = FakeListing::weth_usdc(2);
+        ask_only.base = cbbtc_address();
+        ask_only.bid = FakeSide::closed();
+
+        let books = books(FakeNode::new(vec![weth_cbbtc, ask_only])).await;
+
+        assert_eq!(books.len(), 2);
+    }
+
     /// A poll scans sixteen ids past the highest listing found, so a door on listing 20 is
     /// found once the first poll has seen listing 16.
     #[tokio::test]
