@@ -4168,11 +4168,23 @@ mod tests {
         assert_eq!(feed.feed_config.poll_interval, Duration::from_secs(1));
     }
 
-    /// A poll is three requests, however many doors it samples.
+    /// A poll reads the chain three times, each read one HTTP request for every 50 JSON-RPC
+    /// requests it makes. Its second makes seven storage reads a listing and one of the
+    /// implementation slot, beside a multicall for every 48 of its five calls a listing: 44 for
+    /// six listings, 51 for seven, 87 for twelve and 101 for fourteen. Its first and third stay
+    /// under 50 here.
+    #[rstest]
+    #[case::the_most_listings_in_three(6, 3)]
+    #[case::one_listing_more(7, 4)]
+    #[case::twelve_listings(12, 4)]
+    #[case::past_a_hundred_in_one_read(14, 5)]
     #[tokio::test]
-    async fn a_poll_reads_the_chain_in_three_requests() {
+    async fn a_poll_reads_the_chain_in_three_reads_of_fifty_a_request(
+        #[case] listings: u32,
+        #[case] requests: usize,
+    ) {
         let node = FakeNode::new(
-            (1..=12)
+            (1..=listings)
                 .map(FakeListing::weth_usdc)
                 .collect(),
         );
@@ -4185,8 +4197,8 @@ mod tests {
             .unwrap()
             .books;
 
-        assert_eq!(books.len(), 12);
-        assert_eq!(server.request_count(), 3);
+        assert_eq!(books.len(), usize::try_from(listings).unwrap());
+        assert_eq!(server.request_count(), requests);
     }
 
     #[rstest]
