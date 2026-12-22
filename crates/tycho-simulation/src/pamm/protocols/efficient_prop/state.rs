@@ -1257,8 +1257,9 @@ mod tests {
     #[rstest]
     #[case::a_sampled_size(500_000_000_000_000_000, 1_499_000_000)]
     #[case::the_largest_size(1_000_000_000_000_000_000, 2_990_000_000)]
-    // 1,499 USDC + 0.25 / 0.5 of the 1,491 USDC more the chord adds.
-    #[case::along_the_chord(750_000_000_000_000_000, 2_244_500_000)]
+    // 1,499 USDC + 0.25 / 0.5 of the 1,491 USDC more the chord adds, less 16 wei of input, rounded
+    // down.
+    #[case::along_the_chord(750_000_000_000_000_000, 2_244_499_999)]
     fn selling_base_quotes_the_samples_and_their_chords(
         #[case] amount_in: u64,
         #[case] expected: u64,

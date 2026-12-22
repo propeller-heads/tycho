@@ -401,10 +401,12 @@ mod tests {
     #[case::the_smallest_sample(100, 190)]
     #[case::a_middle_sample(200, 370)]
     #[case::the_largest_sample(400, 700)]
-    // 190 + 50 * 180 / 100 = 280.
-    #[case::the_first_chord(150, 280)]
-    // 370 + 1 * 330 / 200 = 371.65, rounded down.
-    #[case::rounded_down(201, 371)]
+    // 190 + (50 - 16) * 180 / 100 = 251.2, rounded down.
+    #[case::the_first_chord(150, 251)]
+    // Within 16 of the sample below, where a level that ends may have bought nothing.
+    #[case::just_past_a_sample(216, 370)]
+    // 370 + (17 - 16) * 330 / 200 = 371.65, rounded down.
+    #[case::rounded_down(217, 371)]
     fn a_concave_side_quotes_samples_exactly_and_chords_rounded_down(
         #[case] amount_in: u64,
         #[case] expected: u64,
@@ -434,7 +436,8 @@ mod tests {
     fn a_stretch_steeper_than_the_one_before_holds_its_lower_output() {
         let side = ladder(&[(100, 100), (200, 110), (400, 310)]);
 
-        assert_eq!(side.quote(u(150)), Ok((u(105), FillPath::Custody)));
+        // 100 + (50 - 16) * 10 / 100 = 103.4, rounded down.
+        assert_eq!(side.quote(u(150)), Ok((u(103), FillPath::Custody)));
         assert_eq!(side.quote(u(300)), Ok((u(110), FillPath::Custody)));
         assert_eq!(side.quote(u(400)), Ok((u(310), FillPath::Custody)));
     }
@@ -446,8 +449,8 @@ mod tests {
     fn a_chord_steeper_only_by_the_doors_rounding_is_still_quoted() {
         let side = ladder(&[(10, 6), (20, 13), (40, 26), (80, 53)]);
 
-        // 26 + 20 * 27 / 40 = 39.5, rounded down; the door pays floor(120 / 3) = 40.
-        assert_eq!(side.quote(u(60)), Ok((u(39), FillPath::Custody)));
+        // 26 + (20 - 16) * 27 / 40 = 28.7, rounded down; the door pays floor(120 / 3) = 40.
+        assert_eq!(side.quote(u(60)), Ok((u(28), FillPath::Custody)));
     }
 
     #[rstest]
@@ -514,21 +517,22 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(side.quote(big + big / u(2)), Ok((big + u(5), FillPath::Custody)));
+        // 16 under the middle of the stretch, so just under 5 of its 10.
+        assert_eq!(side.quote(big + big / u(2)), Ok((big + u(4), FillPath::Custody)));
     }
 
     /// A credit side quotes its custody run and its route run each exactly and along its own
     /// chords, each with its path, and nothing strictly between the two.
     #[rstest]
     #[case::the_smallest_custody_sample(100, Ok((190, FillPath::Custody)))]
-    // 190 + 50 * 180 / 100 = 280.
-    #[case::a_custody_chord(150, Ok((280, FillPath::Custody)))]
+    // 190 + (50 - 16) * 180 / 100 = 251.2, rounded down.
+    #[case::a_custody_chord(150, Ok((251, FillPath::Custody)))]
     #[case::the_largest_custody_sample(200, Ok((370, FillPath::Custody)))]
     #[case::just_past_custody(201, Err((200, 370, 400)))]
     #[case::just_short_of_the_route(399, Err((200, 370, 400)))]
     #[case::the_smallest_routed_sample(400, Ok((600, FillPath::Route)))]
-    // 600 + 200 * 500 / 400 = 850: the route run's first stretch is judged on its own.
-    #[case::a_route_chord(600, Ok((850, FillPath::Route)))]
+    // 600 + (200 - 16) * 500 / 400 = 830: the route run's first stretch is judged on its own.
+    #[case::a_route_chord(600, Ok((830, FillPath::Route)))]
     #[case::the_largest_routed_sample(1_600, Ok((2_000, FillPath::Route)))]
     fn a_credit_side_quotes_each_run_and_nothing_across_the_step(
         #[case] amount_in: u64,
@@ -556,10 +560,10 @@ mod tests {
         )
         .unwrap();
 
-        // 380 + 200 * 320 / 400 = 540.
-        assert_eq!(side.quote(u(600)), Ok((u(540), FillPath::Route)));
-        // 700 + 400 * 300 / 800 = 850.
-        assert_eq!(side.quote(u(1_200)), Ok((u(850), FillPath::Route)));
+        // 380 + (200 - 16) * 320 / 400 = 527.2, rounded down.
+        assert_eq!(side.quote(u(600)), Ok((u(527), FillPath::Route)));
+        // 700 + (400 - 16) * 300 / 800 = 844.
+        assert_eq!(side.quote(u(1_200)), Ok((u(844), FillPath::Route)));
     }
 
     /// Past the largest sample, the most the side fills is handed back with that sample's path.
@@ -738,6 +742,29 @@ mod tests {
         let (quoted, _) = side.quote(u(4_000_000_000)).unwrap();
 
         assert!(quoted > u(1_599_200_000_000_000_000), "quoted {quoted}");
+    }
+
+    /// The same capped ask, along two stretches that span a level's end the reader did not sample:
+    /// past that end the unit of input its rounding took is gone whole, where the chord spreads it
+    /// over the stretch. The side still quotes no more than the front's walk pays.
+    #[rstest]
+    #[case::a_unit_past_the_sample(1_639_055_361, 655_360_000_000_000_000)]
+    #[case::early_in_the_next(3_073_247_102, 1_228_807_317_073_170_731)]
+    #[case::most_of_the_way(3_277_000_000, 1_310_275_888_844_462_215)]
+    fn a_chord_across_a_levels_end_never_passes_the_door(
+        #[case] amount_in: u64,
+        #[case] door: u64,
+    ) {
+        let side = ladder(&[
+            (1_639_055_360, 655_359_999_999_999_999),
+            (3_072_421_871, 1_228_477_357_057_177_129),
+            (3_278_110_720, 1_310_719_999_200_319_872),
+        ]);
+
+        let (quoted, _) = side.quote(u(amount_in)).unwrap();
+
+        assert!(quoted <= u(door), "quoted {quoted}, over the door's {door}");
+        assert!(u(door) - quoted <= u(door / 10_000), "quoted {quoted}, far under {door}");
     }
 
     /// A walk that pays other than the door at any sample is not kept, nor on a side that routes,
