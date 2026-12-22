@@ -241,8 +241,10 @@
 //! further down its ladder, at up to the next rung's offset less, until the next poll reads it: a
 //! poll interval (250 ms by default), or up to the snapshot's age limit while polls fail. The feed
 //! watches no fill or post logs, so a book may quote that much over the door in that time: a route
-//! priced from it fills that much short, within the caller's slippage, or reverts at the router's
-//! minimum output.
+//! priced from it is paid that much less, within the caller's slippage, or reverts at the router's
+//! minimum output. A route sized near the side's limit can find less left than its input. The door
+//! fills an input whole or refuses it, so no slippage saves that route: sent direct it reverts, and
+//! through the fallback router it trades on the pool the solver named.
 //!
 //! Two listings of one pool share its custody: each door's samples reach the whole of what the
 //! pool holds of the token it pays, and no book shows the other's claim on it. A route that fills
