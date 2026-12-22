@@ -382,8 +382,9 @@ mod tests {
         (config, *zero_for_one == "1", number(timestamp), expected)
     }
 
-    /// The reference is `_swapFee`, copied verbatim into a Foundry harness that stands in for
-    /// the dynamic fee, run on 600 pseudo-random configurations with both fee sources.
+    /// The reference is the fee a deployed plugin's `beforeSwap` returns for 600 pseudo-random
+    /// configurations with each fee source and none, set by state overrides;
+    /// `testdata/record_fee_vectors.py` records it.
     #[test]
     fn fee_matches_the_contract() {
         let mut reverts = 0;

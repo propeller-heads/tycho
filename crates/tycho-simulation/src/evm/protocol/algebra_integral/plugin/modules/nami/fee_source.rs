@@ -117,10 +117,10 @@ mod tests {
     }
 
     // The references are the contracts' answers every 40,037 seconds from 1 January 2026 to
-    // 1 January 2031: `segmentAt` of the verified sources of the NYSE fee source
+    // 1 January 2031: `segmentAt` of the NYSE fee source
     // `0x146669E5670c08730599ED8182AC979c5d04E5d2` (Base) and the gold fee source
-    // `0xA7f5e79C7c88A917993dd4785dA700214C4429a6` (Ethereum), run in Foundry. Rows sampled
-    // across the range match the deployed contracts' answers.
+    // `0xA7f5e79C7c88A917993dd4785dA700214C4429a6` (Ethereum), called on chain by
+    // `testdata/record_segments.py`.
     #[rstest]
     #[case::nyse(FeeSource::Nyse, include_str!("testdata/nyse_segments.csv"))]
     #[case::gold(FeeSource::Gold, include_str!("testdata/gold_segments.csv"))]
