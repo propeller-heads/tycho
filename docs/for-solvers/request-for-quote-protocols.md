@@ -396,7 +396,9 @@ let deployment = EfficientPropDeployment {
 let feed = EfficientPropFeedBuilder::new(book_config, rpc_url, deployment).build()?;
 ```
 
-Neither preset approves a price source: approve each audited source with `approved_price_sources`. Set `cell_codehash` to `0x531dbe74…` on Ethereum and BNB Chain, or to provisional `0xade6bed4…` on Base, Arbitrum, and Robinhood; the feed refuses any other hash or chain-class mismatch.
+Set `cell_codehash` to the hash that chain's front answers from `CELL_CODEHASH()`, any 32 bytes but zero: the feed does not build without it and ends if the front answers another. A front whose desks use another storage layout needs a new release of the crate, whatever the hash says. On Ethereum and BNB Chain the feed refuses any hash but `0x531dbe74…`, which the presets set.
+
+Neither preset approves a price source: approve each audited source with `approved_price_sources`.
 
 Base (200 ms blocks, `clockMode == 2` via BaseTime), Arbitrum (variable sub-second blocks, `clockMode == 0`), and Robinhood (variable sub-second blocks, `clockMode == 0`) read no quote contract and reject state URLs. BNB Chain runs 450 ms blocks and supports both `clockMode == 0` (whole seconds) and `clockMode == 3` (the BEP-706 `0x70` millisecond precompile via `prevRandao` overrides). `EfficientPropFeedBuilder::bnb()` adds `BNB_USD1` beside BNB Chain's curated stablecoins; callers building via `EfficientPropFeedBuilder::new()` load only curated stablecoins unless they add `BNB_USD1` through `usd_quote_tokens`. Tycho configures `PropAMMExecutor` on Ethereum (`0xc196f22d69d41A2B1DbF6ef8d28C09bc2CA4E4fa`) and Base (`0xF30f4c985fCA63913f421F78058031FA6514eF7f`). BNB Chain, Arbitrum, and Robinhood await `PropAMMExecutor` deployment and `executor_addresses.json` entries, so Tycho simulates those books without encoding swaps yet.
 

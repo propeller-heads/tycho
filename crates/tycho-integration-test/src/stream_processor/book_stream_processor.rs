@@ -723,8 +723,9 @@ fn add_pamm_feeds(
 /// The Efficient PropAMM quote layout, front, listing-door factory, desk contract code hash and
 /// front implementations, from `EFFICIENT_PROP_QUOTE_LAYOUT` and `EFFICIENT_PROP_CELL_CODEHASH`
 /// (none when unset: the feed requires the layout on Ethereum and BSC, where the quote contract
-/// is read, and refuses it on Base, Arbitrum and Robinhood, and requires the matching chain-class
-/// desk code hash on every chain), `EFFICIENT_PROP_FRONT`, `EFFICIENT_PROP_FACTORY` and
+/// is read, and refuses it on Base, Arbitrum and Robinhood, and requires the desk code hash on
+/// every chain, the builder desks' on Ethereum and BSC and the front's own, any but zero, on the
+/// other three), `EFFICIENT_PROP_FRONT`, `EFFICIENT_PROP_FACTORY` and
 /// `EFFICIENT_PROP_IMPLEMENTATIONS` (comma-separated). `secret` looks up an environment variable.
 /// An optional door creation code hash may be pinned separately via
 /// `EFFICIENT_PROP_DOOR_CODEHASH`; otherwise the feed reads it from the factory.
@@ -1038,12 +1039,13 @@ mod tests {
         }
     }
 
-    /// The desk contracts' creation code hashes the feed reads (`BUILDER_DESK_CODEHASH` and
-    /// `STORAGE_DESK_CODEHASH` in tycho-simulation's `efficient_prop`, which are not exported):
-    /// the one of the chains whose builders land makers' updates, Ethereum and BNB Chain, and
-    /// the one of the packed storage desks on Base, Arbitrum and Robinhood.
+    /// The desk contracts' creation code hash the feed demands on the chains whose builders land
+    /// makers' updates, Ethereum and BNB Chain (`BUILDER_DESK_CODEHASH` in tycho-simulation's
+    /// `efficient_prop`, which is not exported).
     const BUILDER_DESK_CODEHASH: &str =
         "0x531dbe74be7f7326b30d9d2bf030853193a26aadf59185a30b26f4a3c17a9e07";
+    /// A desk contract code hash for Base, Arbitrum and Robinhood, where the feed takes whatever
+    /// the deployment names: a test value.
     const STORAGE_DESK_CODEHASH: &str =
         "0xade6bed471ff001d34bbcfe90483318afba0d247129f26795e32f0c9817daef0";
     /// A desk contract code hash left unset.
@@ -1054,7 +1056,7 @@ mod tests {
         matches!(chain, Chain::Base | Chain::Arbitrum | Chain::Robinhood)
     }
 
-    /// The desk code hash the feed reads on `chain`.
+    /// A desk code hash the feed builds with on `chain`.
     fn desk_codehash(chain: Chain) -> String {
         let codehash =
             if is_storage_chain(chain) { STORAGE_DESK_CODEHASH } else { BUILDER_DESK_CODEHASH };

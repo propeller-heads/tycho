@@ -42,7 +42,7 @@ use crate::{
             CreditGas, DirectionGas, EfficientPropState, FillReads, GasChain, PairPlace,
             POOL_CODE_VERSION_CURRENT,
         },
-        EfficientPropDeployment, BUILDER_DESK_CODEHASH, STORAGE_DESK_CODEHASH,
+        EfficientPropDeployment, BUILDER_DESK_CODEHASH,
     },
     snapshot_feed::http::test_support::{spawn_http_server, MockHttpServer, MockRequest},
 };
@@ -57,6 +57,10 @@ pub(super) const DOOR_CODEHASH: B256 = B256::repeat_byte(0xdc);
 /// The creation code hash of the fake front's desk contracts: the builder desk code's, one this
 /// integration reads.
 pub(super) const CELL_CODEHASH: B256 = BUILDER_DESK_CODEHASH;
+/// The creation code hash of the fake front's desk contracts on a storage-lane chain, where a
+/// deployment names its front's own: a test value.
+pub(super) const STORAGE_DESK_CODEHASH: B256 =
+    b256!("ade6bed471ff001d34bbcfe90483318afba0d247129f26795e32f0c9817daef0");
 
 /// How far into its second the fake BNB Chain node's latest block was made, ms.
 pub(super) const BNB_HEAD_SUB_MS: u64 = 300;

@@ -764,12 +764,14 @@
 //!
 //! # The front's build
 //!
-//! The integration reads one build of the front: the one whose desk contracts have the creation
-//! code hash `PropAMMDeskCode.HASH` (Ethereum, BNB Chain) or `PropAMMDeskPackedCode.HASH` (Base,
-//! Arbitrum, Robinhood).
-//! A deployment naming any other is refused when the feed is built, by that hash, and every poll
-//! holds the front's own `CELL_CODEHASH` to it (see below), which a front fixes at its birth and
-//! keeps across its upgrades. Its `doorView` answers 25 words, the last the listing's step base,
+//! On Ethereum and BNB Chain the integration reads one build of the front: the one whose desk
+//! contracts have the creation code hash `PropAMMDeskCode.HASH`. A deployment naming any other is
+//! refused when the feed is built, by that hash. On Base, Arbitrum and Robinhood the hash is the
+//! deployment's own setting ([`EfficientPropDeployment::cell_codehash`]), any 32 bytes but zero:
+//! a front whose desks use another storage layout needs a release of this crate, whatever the
+//! hash says. On every chain each poll holds the front's own `CELL_CODEHASH` to the hash
+//! configured (see below), which a front fixes at its birth and keeps across its upgrades. The
+//! front's `doorView` answers 25 words, the last the listing's step base,
 //! and any other length ends the feed. A builder desk contract's quote word holds its carry at bit
 //! 63 and its firm state at bit 252 (`slots.rs`), and the next block's walk is read from the quote
 //! word the state map writes.
@@ -902,12 +904,15 @@ pub struct EfficientPropDeployment {
     pub factory: Bytes,
     /// The creation code hash of the desk contracts, which the front's `CELL_CODEHASH` names: a
     /// desk contract is the front's CREATE2 child at salt `(1 << 252) | desk` under it. Required
-    /// on every chain, and one of the two this integration reads (`PropAMMDeskCode.HASH` and
-    /// `PropAMMDeskPackedCode.HASH`): a front of another build is refused when the feed is built.
-    /// A listing is served only where its desk contract is approved, and on Ethereum and BNB
-    /// Chain the hash also places the quote the next block's map writes. The doors' creation
-    /// code hash is read from `factory` by default and may optionally be pinned on the builder
-    /// with [`EfficientPropFeedBuilder::with_door_code_hash`].
+    /// on every chain: unset, the feed does not build, and a front answering another ends it.
+    /// On Ethereum and BNB Chain it must be the builder desks' (`PropAMMDeskCode.HASH`), and a
+    /// front of another build is refused when the feed is built. On Base, Arbitrum and Robinhood
+    /// it is any 32 bytes but zero: a front whose desks use another storage layout needs a
+    /// release of this crate, whatever the hash says. A listing is served only where its desk
+    /// contract is approved, and on Ethereum and BNB Chain the hash also places the quote the
+    /// next block's map writes. The doors' creation code hash is read from `factory` by default
+    /// and may optionally be pinned on the builder with
+    /// [`EfficientPropFeedBuilder::with_door_code_hash`].
     pub cell_codehash: Option<Bytes>,
     /// The front implementations this integration was checked against. A poll that finds the
     /// proxy on any other ends the feed.
@@ -918,13 +923,6 @@ pub struct EfficientPropDeployment {
 /// whose builders land makers' updates (`PropAMMDeskCode.HASH`): Ethereum and BNB Chain.
 pub(super) const BUILDER_DESK_CODEHASH: B256 =
     b256!("531dbe74be7f7326b30d9d2bf030853193a26aadf59185a30b26f4a3c17a9e07");
-
-/// Provisional creation code hash of the packed desk contracts on a chain whose desks keep their
-/// quotes in storage, as Base, Arbitrum and Robinhood do (`PropAMMDeskPackedCode.HASH`). Remains
-/// provisional until the Base, Arbitrum and Robinhood storage fronts deploy and read back
-/// `CELL_CODEHASH()` on-chain.
-pub(super) const STORAGE_DESK_CODEHASH: B256 =
-    b256!("ade6bed471ff001d34bbcfe90483318afba0d247129f26795e32f0c9817daef0");
 
 /// The `PropAMMFront` proxy, at one address on Ethereum and BNB Chain.
 pub(super) const PROPAMM_FRONT: Address = address!("0000000000aA12e24c43369A03A4b916D3Cd7CED");

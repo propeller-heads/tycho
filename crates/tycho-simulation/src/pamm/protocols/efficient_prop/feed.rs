@@ -37,7 +37,7 @@ use crate::{
         BNB_IMPLEMENTATIONS, BUILDER_DESK_CODEHASH, ETHEREUM_IMPLEMENTATIONS,
         EXPECTED_GAS_ATTRIBUTE, FALLBACK_PROTOCOL_SYSTEM, GAS_LIMIT_ADDITION_ATTRIBUTE,
         PAMM_ADDRESS_ATTRIBUTE, PROTOCOL_SYSTEM, PROTOCOL_TYPE, QUOTE_LAYOUT_BUILDER,
-        STORAGE_DESK_CODEHASH, TIP_CAP_WEI_ATTRIBUTE, VALID_FROM_BLOCK_ATTRIBUTE,
+        TIP_CAP_WEI_ATTRIBUTE, VALID_FROM_BLOCK_ATTRIBUTE,
     },
     snapshot_feed::{
         errors::FeedError,
@@ -565,11 +565,12 @@ impl EfficientPropFeedBuilder {
     /// [`QUOTE_LAYOUT_BUILDER`] on Ethereum and BNB Chain or any on Base, Arbitrum or Robinhood,
     /// for an RPC URL, a state URL or a desk list URL that is not one, for a state URL or a desk
     /// list URL that is neither https nor http to a loopback host, for a front, factory or
-    /// implementation that is not an address, for a desk contract code hash missing or not 32
-    /// bytes, for an implementation code hash not 32 bytes, for an empty allow-list, for a feed
-    /// config that never withdraws a snapshot, for a number of sizes outside 1 to 64, for the
-    /// fallback router off Ethereum,
-    /// and for a credit listing of an id the front cannot hand out, or named twice.
+    /// implementation that is not an address or is the zero address, for a desk contract code hash
+    /// missing or not 32 bytes, one other than the builder desks' on Ethereum and BNB Chain or zero
+    /// on Base, Arbitrum and Robinhood, for an implementation code hash not 32 bytes, for an empty
+    /// allow-list, for a feed config that never withdraws a snapshot, for a number of sizes
+    /// outside 1 to 64, for the fallback router off Ethereum or on a front its figures were not
+    /// measured on, and for a credit listing of an id the front cannot hand out, or named twice.
     /// The node's chain is checked on every poll, which fails fatally when the node serves another
     /// one.
     pub fn build(self) -> Result<EfficientPropFeed, FeedError> {
@@ -729,18 +730,24 @@ impl EfficientPropFeedBuilder {
                 "Efficient PropAMM desk contract code hash {cell_codehash} is not 32 bytes: {e}"
             ))
         })?;
-        // The front's build, by its desks' code hash, which every poll holds to the front's own
-        // answer: the builder desk code on Ethereum and BNB Chain, and the packed storage desk
-        // code on Base, Arbitrum and Robinhood.
-        let expected_cell_codehash = match gas_chain {
-            GasChain::Ethereum | GasChain::Bnb => BUILDER_DESK_CODEHASH,
-            GasChain::Base | GasChain::Arbitrum | GasChain::Robinhood => STORAGE_DESK_CODEHASH,
+        // Every poll holds the front's own `CELL_CODEHASH` to this hash. On Ethereum and BNB Chain
+        // it must be the builder desks', whose layout the next block's quotes are read in. On
+        // Base, Arbitrum and Robinhood it is the deployment's own setting: any hash but zero.
+        let builder_desks = match gas_chain {
+            GasChain::Ethereum | GasChain::Bnb => true,
+            GasChain::Base | GasChain::Arbitrum | GasChain::Robinhood => false,
         };
-        if cell_codehash != expected_cell_codehash {
+        if builder_desks && cell_codehash != BUILDER_DESK_CODEHASH {
             return Err(FeedError::InvalidInput(format!(
                 "Efficient PropAMM desk contract code hash {cell_codehash} is not a desk code hash \
-                 this integration reads on {chain} (expected {expected_cell_codehash}): its front \
+                 this integration reads on {chain} (expected {BUILDER_DESK_CODEHASH}): its front \
                  is another build"
+            )));
+        }
+        if !builder_desks && cell_codehash == B256::ZERO {
+            return Err(FeedError::InvalidInput(format!(
+                "Efficient PropAMM desk contract code hash is zero on {chain_label}: name the hash \
+                 its front's `CELL_CODEHASH` answers"
             )));
         }
         let cell_codehash = Some(cell_codehash);
@@ -1434,6 +1441,7 @@ mod tests {
                 weth, weth_address, FakeAging, FakeClock, FakeHold, FakeListing, FakeNode,
                 FakeSide, Overrides, PoolView, APPROVED_SOURCE, FACTORY, FENCE_PRINT,
                 FENCE_SESSION, FENCE_WORD, FRONT, MAX_TTL_MS, NODE_TIMESTAMP,
+                STORAGE_DESK_CODEHASH,
             },
         },
         snapshot_feed::http::test_support::spawn_http_server,
@@ -9328,16 +9336,6 @@ mod tests {
             state::GasChain, test_support::IMPLEMENTATION_CODE,
         };
 
-        /// The desk contract code hash the storage chains' fronts are held to is the packed
-        /// storage desks'.
-        #[test]
-        fn the_storage_desk_code_hash_is_the_packed_desks() {
-            assert_eq!(
-                STORAGE_DESK_CODEHASH,
-                b256!("ade6bed471ff001d34bbcfe90483318afba0d247129f26795e32f0c9817daef0")
-            );
-        }
-
         /// A deployment naming the zero address as its front, its factory or an implementation
         /// does not build: no front answers there.
         #[rstest]
@@ -9481,8 +9479,8 @@ mod tests {
             );
         }
 
-        /// Arbitrum and Robinhood run storage-lane fronts with packed desks
-        /// (`STORAGE_DESK_CODEHASH`) and whole-second `clockMode == 0` without reading BaseTime.
+        /// Arbitrum and Robinhood run storage-lane fronts, served from the deployment a caller
+        /// names, and whole-second `clockMode == 0` without reading BaseTime.
         #[rstest]
         #[case::arbitrum(Chain::Arbitrum, GasChain::Arbitrum)]
         #[case::robinhood(Chain::Robinhood, GasChain::Robinhood)]
