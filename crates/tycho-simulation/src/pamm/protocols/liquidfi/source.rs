@@ -168,6 +168,8 @@ struct StateRead {
     /// Directions whose voucher the entry refused while it quoted them without one, with that
     /// voucher's `pricingData`.
     refused_vouchers: Vec<(Direction, Bytes)>,
+    /// Why each served pair missing from `pairs` could not be read.
+    rejected: Vec<String>,
 }
 
 impl HttpSource for LiquidfiBookSource {
@@ -195,11 +197,13 @@ impl HttpSource for LiquidfiBookSource {
 impl LiquidfiBookSource {
     /// The first read, made against the venue the last read found. When the entry turns out to
     /// trade other pairs or delegate elsewhere (always on the first poll), the per-pair calls
-    /// addressed the wrong ones, so the read is made again against what it found.
+    /// addressed the wrong ones, so the read is made again against what it found. The pairs a read
+    /// rejects count only once the venue is settled: a read against the wrong one may reject all.
     async fn read_settled_venue(&self) -> Result<StateRead, FeedError> {
         let known = self.known_venue();
         let read = self.read_state(&known).await?;
         if read.venue == known {
+            report_rejected(&read.rejected, read.pairs.is_empty())?;
             return Ok(read);
         }
         debug!(venue = ?read.venue, "LiquidFi venue changed; reading it again");
@@ -213,6 +217,7 @@ impl LiquidfiBookSource {
                 "LiquidFi changed its pairs or contracts between two reads".to_string(),
             ));
         }
+        report_rejected(&again.rejected, again.pairs.is_empty())?;
         Ok(again)
     }
 
@@ -326,7 +331,6 @@ impl LiquidfiBookSource {
                 Err(reason) => rejected.push(format!("{name}: {reason}")),
             }
         }
-        report_rejected(&rejected, pairs.is_empty())?;
         Ok(StateRead {
             block_number,
             block_timestamp,
@@ -334,6 +338,7 @@ impl LiquidfiBookSource {
             venue: found,
             pairs,
             refused_vouchers,
+            rejected,
         })
     }
 
@@ -1088,6 +1093,19 @@ mod tests {
         let calls = node.calls.lock().unwrap();
         assert_eq!(calls.len(), 6);
         assert_eq!(calls[4].calls, HEADER_CALLS + PAIR_CALLS);
+    }
+
+    /// When the entry moves to another pricing contract, the read against the old one rejects
+    /// every pair; the poll still takes the new venue and reads it again.
+    #[tokio::test]
+    async fn a_move_that_rejects_every_pair_is_read_again() {
+        let (source, node) = serving(FakeVenue::bsc()).await;
+        source.fetch().await.unwrap();
+        node.venue.lock().unwrap().pricing = Address::repeat_byte(0x11);
+
+        let snapshot = source.fetch().await.unwrap();
+
+        assert_eq!(ids(&snapshot), [id(USDT, USDC), id(USDT, WBNB)]);
     }
 
     /// A venue that changes again while it is read a second time fails the poll rather than

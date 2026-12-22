@@ -329,21 +329,24 @@ impl FakeVenue {
                     self.quote_with(call.fromToken, call.toToken, call.fromAmount, discount)?;
                 Some(output.abi_encode())
             }
+            // The pricing contract answers zeros for a pair id it does not know, as on chain.
             (t, getPairGlobalConfigCall::SELECTOR) if t == self.pricing => {
-                let pair = self.pair(
-                    getPairGlobalConfigCall::abi_decode(data)
-                        .ok()?
-                        .pairId,
-                )?;
-                Some((U256::from(pair.max_input[0]), U256::from(pair.max_input[1])).abi_encode())
+                let id = getPairGlobalConfigCall::abi_decode(data)
+                    .ok()?
+                    .pairId;
+                let [max0, max1] = self
+                    .pair(id)
+                    .map_or([0, 0], |pair| pair.max_input);
+                Some((U256::from(max0), U256::from(max1)).abi_encode())
             }
             (t, getPairCumulativesCall::SELECTOR) if t == self.pricing => {
-                let pair = self.pair(
-                    getPairCumulativesCall::abi_decode(data)
-                        .ok()?
-                        .pairId,
-                )?;
-                Some((U256::from(pair.cumulative[0]), U256::from(pair.cumulative[1])).abi_encode())
+                let id = getPairCumulativesCall::abi_decode(data)
+                    .ok()?
+                    .pairId;
+                let [input0, input1] = self
+                    .pair(id)
+                    .map_or([0, 0], |pair| pair.cumulative);
+                Some((U256::from(input0), U256::from(input1)).abi_encode())
             }
             (token, balanceOfCall::SELECTOR) => {
                 let call = balanceOfCall::abi_decode(data).ok()?;
