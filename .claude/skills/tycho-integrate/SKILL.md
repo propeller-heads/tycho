@@ -13,7 +13,9 @@ Rules come from `.claude/knowledge/`; this skill restates none of them. Before e
 that layer's knowledge doc (the table in the root `CLAUDE.md`).
 
 `<slug>` is the protocol name in kebab case. `RUN` is `.claude/integrations/<slug>/` (gitignored),
-`TREE` is `.claude/worktrees/integrate-<slug>`.
+`TREE` is `.claude/worktrees/integrate-<slug>`. Both are under the root of the person's checkout:
+write them as absolute paths in every command and subagent prompt, since a relative `RUN` used from
+inside TREE is a different directory.
 
 ## State and resume
 
@@ -27,6 +29,9 @@ origin/main..` and continue where it says.
 Ask for the protocol, the chains and one anchor (a contract, docs or a swap tx). Then once:
 "anything else you know?" (source repo and commit, known quirks, admin powers, a similar venue
 already integrated). Everything the person gives is a lead to verify, not a fact.
+
+Write the answers to `RUN/NOTES.md` before anything else, so that a run stopped during setup can
+resume. If TREE or its branch already exists then, use it instead of creating it again.
 
 ```bash
 git fetch origin main
