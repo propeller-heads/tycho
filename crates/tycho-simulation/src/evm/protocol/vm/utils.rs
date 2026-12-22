@@ -1,9 +1,10 @@
-use std::{collections::HashMap, env, fmt::Debug, str::FromStr};
+use std::{collections::HashMap, env, fmt::Debug, ops::Range, str::FromStr, sync::LazyLock};
 
 use alloy::{
     primitives::{Address, Bytes, Keccak256, U256},
     providers::{Provider, ProviderBuilder},
-    sol_types::SolValue,
+    sol,
+    sol_types::{SolCall, SolValue},
     transports::{RpcError, TransportErrorKind},
 };
 use hex::FromHex;
@@ -13,10 +14,11 @@ use revm::{
     DatabaseRef,
 };
 use serde_json::Value;
-use tycho_common::simulation::errors::SimulationError;
+use tycho_common::{simulation::errors::SimulationError, Bytes as TychoBytes};
 
 use crate::evm::{
     engine_db::engine_db_interface::EngineDatabaseInterface,
+    protocol::vm::erc20_token::Overwrites,
     simulation::{SimulationEngine, SimulationEngineError, SimulationParameters},
     ContractCompiler, SlotId,
 };
@@ -550,12 +552,98 @@ where
     Ok(address.to_string())
 }
 
+sol! {
+    function balanceOf(address owner) external view returns (uint256);
+}
+
+/// Base slots of the share-balance mapping in the vault layouts in use: a plain Solidity mapping
+/// declared among the first ten slots (sDAI at 1, sUSDS and sUSDC at 2, the Spark vaults at 9).
+const SHARE_BALANCE_MAPPING_SLOTS: Range<u64> = 0..10;
+
+/// Marker written into the candidate balance slots; far above any real share balance.
+static BALANCE_SLOT_SENTINEL: LazyLock<U256> = LazyLock::new(|| U256::from(0x5e17_1e10_u64) << 160);
+
+/// Returns the storage slot of the vault holding `owner`'s share balance.
+///
+/// Writes `BALANCE_SLOT_SENTINEL + base slot` into `owner`'s entry of a Solidity mapping at every
+/// base slot in `SHARE_BALANCE_MAPPING_SLOTS` and reads it back through `balanceOf`, in a single
+/// call. Fails when `balanceOf` returns none of them.
+pub(crate) fn find_share_balance_slot<D: EngineDatabaseInterface + Clone + Debug>(
+    vm_engine: &SimulationEngine<D>,
+    pool: &TychoBytes,
+    owner: Address,
+) -> Result<SlotId, SimulationError>
+where
+    <D as DatabaseRef>::Error: Debug,
+    <D as EngineDatabaseInterface>::Error: Debug,
+{
+    let balance_slot = |mapping_slot: u64| {
+        get_storage_slot_index_at_key(owner, U256::from(mapping_slot), ContractCompiler::Solidity)
+    };
+    let mut candidates: Overwrites = HashMap::new();
+    for mapping_slot in SHARE_BALANCE_MAPPING_SLOTS {
+        candidates
+            .insert(balance_slot(mapping_slot), *BALANCE_SLOT_SENTINEL + U256::from(mapping_slot));
+    }
+    let balance: U256 = simulate_and_decode_call(
+        vm_engine,
+        pool,
+        owner,
+        &balanceOfCall { owner },
+        Some(HashMap::from([(Address::from_slice(pool.as_ref()), candidates)])),
+        "balanceOf",
+    )?;
+
+    balance
+        .checked_sub(*BALANCE_SLOT_SENTINEL)
+        .and_then(|offset| u64::try_from(offset).ok())
+        .filter(|mapping_slot| SHARE_BALANCE_MAPPING_SLOTS.contains(mapping_slot))
+        .map(balance_slot)
+        .ok_or_else(|| {
+            SimulationError::FatalError(format!(
+                "Vault {pool}: balanceOf returned {balance}, none of the sentinels written into a \
+                 Solidity mapping at base slots {SHARE_BALANCE_MAPPING_SLOTS:?}; its share \
+                 balances are stored elsewhere or transformed on read"
+            ))
+        })
+}
+
+/// Calls `pool` through `vm_engine` and decodes the result; errors name `method`.
+pub(crate) fn simulate_and_decode_call<D, Call, Ret>(
+    vm_engine: &SimulationEngine<D>,
+    pool: &TychoBytes,
+    caller: Address,
+    call: &Call,
+    overrides: Option<HashMap<Address, Overwrites>>,
+    method: &str,
+) -> Result<Ret, SimulationError>
+where
+    D: EngineDatabaseInterface + Clone + Debug,
+    <D as DatabaseRef>::Error: Debug,
+    <D as EngineDatabaseInterface>::Error: Debug,
+    Call: SolCall<Return = Ret>,
+{
+    let data = call.abi_encode();
+    let to = Address::from_slice(pool.as_ref());
+
+    let params = SimulationParameters { caller, to, data, overrides, ..Default::default() };
+
+    let res = vm_engine
+        .simulate(&params)
+        .map_err(|e| SimulationError::FatalError(format!("{method} simulate failed: {e}")))?;
+
+    Call::abi_decode_returns(res.result.as_ref())
+        .map_err(|e| SimulationError::FatalError(format!("{method} decode failed: {e}")))
+}
+
 #[cfg(test)]
 mod tests {
     use dotenvy::dotenv;
+    use rstest::rstest;
+    use tycho_client::feed::BlockHeader;
 
     use super::*;
-    use crate::utils::hexstring_to_vec;
+    use crate::{evm::engine_db::tycho_db::PreCachedDB, utils::hexstring_to_vec};
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[cfg_attr(not(feature = "network_tests"), ignore = "requires RPC_URL")]
@@ -744,5 +832,93 @@ mod tests {
         let json_input = r#"["invalid_hex"]"#.as_bytes();
         let result = json_deserialize_be_bigint_list(json_input);
         assert!(result.is_err());
+    }
+
+    const VAULT: &str = "0x0000000000000000000000000000000000001234";
+    const OWNER: Address = Address::repeat_byte(0xab);
+
+    /// An engine holding `OWNER` and, at `VAULT`, a contract that runs `runtime` for any call.
+    fn engine_with_vault(runtime: &[u8]) -> SimulationEngine<PreCachedDB> {
+        let state = PreCachedDB::new().expect("PreCachedDB creation succeeds");
+        let bytecode = Bytecode::new_raw(Bytes::copy_from_slice(runtime));
+        let account = AccountInfo::new(U256::ZERO, 0, bytecode.hash_slow(), bytecode);
+        state
+            .init_account(Address::from_str(VAULT).unwrap(), account, None, true)
+            .expect("vault account init succeeds");
+        // The zero address is the block's coinbase, which revm loads on every call.
+        for account in [OWNER, Address::ZERO] {
+            state
+                .init_account(account, AccountInfo::default(), None, true)
+                .expect("account init succeeds");
+        }
+        state
+            .update(Vec::new(), Some(BlockHeader { number: 1, timestamp: 2, ..Default::default() }))
+            .expect("block header update succeeds");
+        SimulationEngine::new(state, false)
+    }
+
+    #[rstest]
+    #[case::sdai(1)]
+    #[case::susds_susdc(2)]
+    #[case::spark(9)]
+    fn test_find_share_balance_slot_in_solidity_mapping(#[case] mapping_slot: u8) {
+        // Returns `sload(keccak256(abi.encode(calldataload(4), mapping_slot)))`: a `balanceOf`
+        // reading a mapping declared at `mapping_slot`.
+        let engine = engine_with_vault(&[
+            0x60,
+            0x04,
+            0x35, // CALLDATALOAD(4)
+            0x60,
+            0x00,
+            0x52, // MSTORE(0, owner)
+            0x60,
+            mapping_slot,
+            0x60,
+            0x20,
+            0x52, // MSTORE(32, mapping_slot)
+            0x60,
+            0x40,
+            0x60,
+            0x00,
+            0x20, // KECCAK256(0, 64)
+            0x54, // SLOAD
+            0x60,
+            0x00,
+            0x52, // MSTORE(0, balance)
+            0x60,
+            0x20,
+            0x60,
+            0x00,
+            0xf3, // RETURN(0, 32)
+        ]);
+        let slot = find_share_balance_slot(&engine, &TychoBytes::from_str(VAULT).unwrap(), OWNER)
+            .expect("a known layout");
+
+        assert_eq!(
+            slot,
+            get_storage_slot_index_at_key(
+                OWNER,
+                U256::from(mapping_slot),
+                ContractCompiler::Solidity
+            )
+        );
+    }
+
+    #[test]
+    fn test_find_share_balance_slot_fails_for_unknown_layout() {
+        // `balanceOf` returns 7 whatever the storage holds.
+        let engine = engine_with_vault(&[
+            0x60, 0x07, 0x60, 0x00, 0x52, // MSTORE(0, 7)
+            0x60, 0x20, 0x60, 0x00, 0xf3, // RETURN(0, 32)
+        ]);
+
+        let result = find_share_balance_slot(&engine, &TychoBytes::from_str(VAULT).unwrap(), OWNER);
+
+        let Err(err) = result else { panic!("found a slot in a vault without balances") };
+        assert!(
+            err.to_string()
+                .contains("balanceOf returned 7, none of the sentinels"),
+            "{err}"
+        );
     }
 }
