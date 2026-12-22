@@ -5609,7 +5609,7 @@ mod tests {
         async fn a_fallback_feed_charges_the_fallback_paths_gas(
             #[case] path: fn(EfficientPropFeedBuilder) -> EfficientPropFeedBuilder,
         ) {
-            let listing = FakeListing::ethereum(1);
+            let listing = FakeListing { quote_index: Some(2), ..FakeListing::ethereum(1) };
             let node = FakeNode::ethereum(vec![listing.clone()])
                 .spawn()
                 .await;
@@ -8533,7 +8533,7 @@ mod tests {
         }
 
         /// A pool whose safety hooks are approved is quoted on Ethereum too, sent direct, and
-        /// charged its class's figure and its hooks' on top.
+        /// charged its class's measured figure and its hooks' on top.
         #[tokio::test]
         async fn an_ethereum_listing_whose_pools_hooks_are_approved_is_charged_their_gas() {
             let listing = FakeListing { safety_hooks: HOOKS.to_vec(), ..FakeListing::ethereum(1) };
@@ -8545,7 +8545,6 @@ mod tests {
                 EfficientPropFeedBuilder::new(ethereum_config(), node.url(), ethereum_deployment())
                     .without_fallback_router()
                     .with_approved_desks(approved_desks())
-                    .class_gas([class_of(5)])
                     .approved_safety_hooks(approved_hooks())
                     .state_urls([state.url()])
                     .build()
@@ -8559,7 +8558,7 @@ mod tests {
             assert_eq!(books.len(), 1);
             assert_eq!(
                 least_charges(state_for(&books, &listing)),
-                [160_000u64, 162_000].map(BigUint::from)
+                [169_596u64, 167_457].map(BigUint::from)
             );
         }
 
@@ -8900,8 +8899,8 @@ mod tests {
             assert_eq!(counter(LISTINGS_COVERED, None), 1);
         }
 
-        /// The feed counts a listing in no credit mode, sent direct with no gas named, as left out
-        /// for its gas, and not among those it covers.
+        /// The feed counts a listing in no credit mode, sent direct with no gas named and none
+        /// measured for its class, as left out for its gas, and not among those it covers.
         #[test]
         fn the_feed_counts_a_listing_with_no_gas_named() {
             use crate::pamm::protocols::efficient_prop::telemetry::{
@@ -8909,8 +8908,9 @@ mod tests {
             };
 
             let counter = counted(async {
+                let past = FakeListing { quote_index: Some(2), ..FakeListing::ethereum(1) };
                 let books = books_naming(
-                    vec![FakeListing::ethereum(1), FakeListing::ethereum(2)],
+                    vec![past, FakeListing::ethereum(2)],
                     vec![next_map(&[(1, false), (2, false)])],
                     &[(2, named_gas())],
                 )
