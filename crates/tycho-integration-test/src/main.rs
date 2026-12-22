@@ -131,9 +131,9 @@ struct Cli {
     /// EFFICIENT_PROP_QUOTE_LAYOUT (`builder`, the only one read; refused on Base, Arbitrum and
     /// Robinhood), the price sources it serves listings reading a print on from
     /// EFFICIENT_PROP_PRICE_SOURCES (none when unset), on Ethereum and BSC the URLs of the next
-    /// block's state map from EFFICIENT_PROP_STATE_URLS (required there), and the listings it
-    /// serves with gas named for them from EFFICIENT_PROP_CREDIT_LISTINGS (none when unset; on all
-    /// five chains every listing served in this harness needs one while CLASS_GAS_TABLE is empty).
+    /// block's state map from EFFICIENT_PROP_STATE_URLS (required there), and the gas of the
+    /// listings the crate holds no figure for from EFFICIENT_PROP_CREDIT_LISTINGS (none when
+    /// unset: those listings are then left out).
     /// A listed venue missing its credentials, or whose feed fails to build, fails the run; a
     /// default venue is skipped instead. A feed that builds but fails once it runs, for example on
     /// a chain its venue does not serve, ends with a warning like any other feed.

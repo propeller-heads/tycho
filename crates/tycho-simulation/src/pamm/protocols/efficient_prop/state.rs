@@ -1,4 +1,10 @@
-use std::{any::Any, collections::HashMap, num::NonZeroU64, sync::Arc, time::Instant};
+use std::{
+    any::Any,
+    collections::{BTreeMap, HashMap},
+    num::NonZeroU64,
+    sync::Arc,
+    time::Instant,
+};
 
 use alloy::{
     primitives::{Address, B256, U256},
@@ -144,14 +150,15 @@ pub(super) fn class_gas_in(
 
 /// The gas of a credit listing on a pool of one `poolCodeVersion()`, on one chain, whose lender
 /// is of one kind (`venueInfo(uint8)`'s `kind`).
-#[cfg(test)]
 pub(super) type CreditGasEntry = (u32, GasChain, u8, CreditGas);
 
-/// The measured gas of the credit listings a caller names none for, by their pools' lenders: the
-/// least first fill the pool pays from its own tokens, the least through that lender in a block
-/// where nobody has touched it yet, and the dearest before refunds and a fifth of it, rounded up
-/// to 25,000, whichever token is sold. Each was measured on a fork, on a pool's hook pair with no
-/// safety hook, a listing of credit mode 2, each fill its own transaction:
+/// The measured gas of the credit listings a caller names none for, by their pools' lenders
+/// ([`credit_gas_by_lender`]): the least first fill the pool pays from its own tokens, the least
+/// through that lender in a block where nobody has touched it yet, and the dearest before refunds
+/// and a fifth of it, rounded up to 25,000, whichever token is sold. The figures were measured on
+/// a pool's hook pair; a pair past it needs its own entry
+/// ([`EfficientPropFeedBuilder::credit_listing`]). Each is from a fork, of a listing of credit
+/// mode 2 on a pool with no safety hook, each fill its own transaction:
 ///
 /// - Ethereum, Morpho Blue (kind 0): a listing of wstETH/WETH that reads a price print (one that
 ///   reads none costs less), the front at implementation
@@ -166,14 +173,15 @@ pub(super) type CreditGasEntry = (u32, GasChain, u8, CreditGas);
 ///   `0xb7F96016603788C16ed05E580B7c32B98a9e0ae5`, a listing of USDT/USDC that reads no print. The
 ///   least route repays part of the debt; the dearest fill, 2,305,335, is a first borrow that also
 ///   makes both Venus markets' reserve payouts.
-#[cfg(test)]
+///
+/// [`EfficientPropFeedBuilder::credit_listing`]:
+/// crate::pamm::protocols::efficient_prop::EfficientPropFeedBuilder::credit_listing
 pub(super) const CREDIT_GAS_TABLE: &[CreditGasEntry] = &[
     (5, GasChain::Ethereum, 0, either_way(120_439, 477_872, 825_000)),
     (5, GasChain::Bnb, 2, either_way(110_950, 1_384_647, 2_775_000)),
 ];
 
 /// Measured credit gas as the table holds it, each charge one figure for both directions.
-#[cfg(test)]
 const fn either_way(custody: u64, route: u64, most_before_refunds: u64) -> CreditGas {
     let (custody, route) = (measured(custody), measured(route));
     CreditGas {
@@ -181,6 +189,49 @@ const fn either_way(custody: u64, route: u64, most_before_refunds: u64) -> Credi
         route: Some(DirectionGas { sell_base: route, buy_base: route }),
         most_before_refunds: Some(measured(most_before_refunds)),
     }
+}
+
+/// What a credit listing its caller named no gas for is charged on a pool of code version
+/// `version`, by the kinds of the `lenders` to its pair: `rows` are its chain's figures, by version
+/// and kind, and `hooks_gas` the most its pool's safety hooks add, charged on top of each.
+///
+/// A fill its pool's custody pays is charged the version's least; a routed one its lenders' least,
+/// since the front's plan does not say which of them it draws on; and the dearest fill is the
+/// most of theirs. With no lender, or one `rows` has no figures of, neither of the last two is
+/// named, so its custody sizes are quoted alone. `None` where `rows` has none of the version.
+pub(super) fn credit_gas_by_lender(
+    rows: &BTreeMap<(u32, u8), CreditGas>,
+    version: u32,
+    lenders: &[u8],
+    hooks_gas: u64,
+) -> Option<CreditGas> {
+    let custody = rows
+        .iter()
+        .filter(|((of, _), _)| *of == version)
+        .map(|(_, row)| row.custody)
+        .reduce(DirectionGas::least)?;
+    let lenders: Vec<_> = lenders
+        .iter()
+        .map(|kind| rows.get(&(version, *kind)))
+        .collect::<Option<_>>()
+        .unwrap_or_default();
+    let route = lenders
+        .iter()
+        .map(|row| row.route)
+        .reduce(|a, b| Some(a?.least(b?)));
+    let most = lenders
+        .iter()
+        .map(|row| row.most_before_refunds)
+        .reduce(|a, b| Some(a?.max(b?)));
+    Some(CreditGas {
+        custody: custody.plus(hooks_gas),
+        route: route
+            .flatten()
+            .map(|route| route.plus(hooks_gas)),
+        most_before_refunds: most
+            .flatten()
+            .map(|most| most.saturating_add(hooks_gas)),
+    })
 }
 
 /// One gas figure each direction: selling base for quote, and buying base with quote.
@@ -198,6 +249,14 @@ impl DirectionGas {
         Self {
             sell_base: self.sell_base.saturating_add(gas),
             buy_base: self.buy_base.saturating_add(gas),
+        }
+    }
+
+    /// The lesser of the two each direction.
+    fn least(self, other: Self) -> Self {
+        Self {
+            sell_base: self.sell_base.min(other.sell_base),
+            buy_base: self.buy_base.min(other.buy_base),
         }
     }
 
@@ -360,7 +419,8 @@ const fn with_headroom(gas: u64) -> u64 {
     gas.saturating_add(gas.div_ceil(4))
 }
 
-/// The gas a credit listing's fills are charged, measured on that listing's own pool: one figure
+/// The gas a credit listing's fills are charged, measured on that listing's own pool, or on one
+/// that borrows from the same lender ([`EfficientPropFeedBuilder::class_credit_gas`]): one figure
 /// for a fill its pool's custody fills, and one for a fill through the pool's credit route, each
 /// direction. Measure each with real transactions through the chain's `PropAMMExecutor`, as the
 /// Ethereum figures were (the gas of the executor's `swap` frame, the door's `swap` call and
@@ -385,9 +445,9 @@ const fn with_headroom(gas: u64) -> u64 {
 /// limit is another matter: it is sized from the gas before refunds (about 0.93M selling and
 /// 1.04M to 1.13M buying on that listing) and must cover the route on any listing that has one:
 /// a size sampled inside custody fills through the route where another fill takes the pool's
-/// balance first, at several times the gas. The route's gas is the pool's, not this code's:
-/// a pool of two tokens and one of three, a rate ceiling or a pair cap on the venue, each spend
-/// their own, so no constant serves every pool. In credit mode 2, a pool past its first borrow
+/// balance first, at several times the gas. A route also spends what its own pool adds (a third
+/// token, a rate ceiling or a pair cap on the lender), which figures measured on one pool leave
+/// out of another's charge. In credit mode 2, a pool past its first borrow
 /// routes every bid until a flush proves it debt-free, so its bids cost the route's figure for most
 /// of its life. In mode 3 every size the pool's switches let route is routed, those its custody
 /// fills whole too, which draw nothing at the lender: name a mode 3 listing's route figures from
@@ -395,6 +455,9 @@ const fn with_headroom(gas: u64) -> u64 {
 /// that borrows or repays then spends more than it is charged, as the next lines say.
 /// One route figure a side stands for every path the route takes (a borrow, a repay, the pool's
 /// first borrow): a dearer path is under-charged, which the figure's measurement states.
+///
+/// [`EfficientPropFeedBuilder::class_credit_gas`]:
+/// crate::pamm::protocols::efficient_prop::EfficientPropFeedBuilder::class_credit_gas
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreditGas {
     /// Gas charged for a fill paid from the pool's custody, each direction.
@@ -423,16 +486,21 @@ pub struct CreditGas {
 }
 
 impl CreditGas {
-    /// The least a fill before refunds can be named: the dearest of the charges named, and the
-    /// 19,900 every fill traced is refunded ([`CUSTODY_FILL_REFUND`]; a routed fill is refunded
-    /// more). A charge is net of its refund, so no fill before refunds is under this.
-    fn least_before_refunds(&self) -> u64 {
+    /// The dearest of the charges named.
+    pub(super) fn dearest_charge(&self) -> u64 {
         [Some(self.custody), self.route]
             .into_iter()
             .flatten()
             .flat_map(|pair| [pair.sell_base, pair.buy_base])
             .max()
             .map_or(0, NonZeroU64::get)
+    }
+
+    /// The least a fill before refunds can be named: the dearest of the charges named, and the
+    /// 19,900 every fill traced is refunded ([`CUSTODY_FILL_REFUND`]; a routed fill is refunded
+    /// more). A charge is net of its refund, so no fill before refunds is under this.
+    pub(super) fn least_before_refunds(&self) -> u64 {
+        self.dearest_charge()
             .saturating_add(CUSTODY_FILL_REFUND)
     }
 

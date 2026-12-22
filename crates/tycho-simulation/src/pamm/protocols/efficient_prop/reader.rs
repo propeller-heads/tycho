@@ -18,7 +18,8 @@
 //! source at each block of its lane's hold, and on a listing that reads a price print, whether the
 //! door still fills each side's smallest and largest size at the last block of each second between
 //! (see [`DoorsReader::sample`]); it asks a guarded source's lane its hold the first time, and
-//! each listing's pool its code version and its hooks at the block ([`quotable_pool`]). Calls to
+//! each listing's pool its code version and its hooks at the block, and its lenders where they
+//! charge the listing ([`pool_views`]). Calls to
 //! the doors may fail (a door refuses a size by reverting), so each is allowed to; the calls of a
 //! batch are split over several `aggregate3` calls so that none needs more gas than a node grants
 //! one `eth_call`.
@@ -71,7 +72,7 @@ use crate::{
             ladder::FillPath,
             overrides::{Cadence, NextBlock, NextBlockReader, Wanted, SLOT_SECS},
             slots::{HeadWords, ListingSlots, SLOT_RULE},
-            state::{CreditGas, FillReads, PairPlace, PricedBlock},
+            state::{credit_gas_by_lender, CreditGas, FillReads, PairPlace, PricedBlock},
             telemetry::{self, NotCovered, NotKept, PollOutcome},
             walk::{Quote, SideWalk},
         },
@@ -327,8 +328,28 @@ pub(super) type Samples = Vec<(U256, Option<U256>)>;
 /// were of.
 type CallsOutOfGas = BTreeSet<(Address, Option<u32>)>;
 
-/// A credit listing's read: the least size of each side its credit route fills, and the gas
-/// configured for its fills.
+/// How a credit listing's fills are charged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CreditCharge {
+    /// The gas the caller named for the listing.
+    Named(CreditGas),
+    /// Its pool's lenders' ([`credit_gas_by_lender`]), whom the pool is asked beside its door's
+    /// samples.
+    ByLender,
+}
+
+impl CreditCharge {
+    /// The gas the caller named, where it named one.
+    fn named(self) -> Option<CreditGas> {
+        match self {
+            Self::Named(gas) => Some(gas),
+            Self::ByLender => None,
+        }
+    }
+}
+
+/// A credit listing's read: the least size of each side its credit route fills, and the gas its
+/// fills are charged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct CreditRead {
     pub gas: CreditGas,
@@ -375,8 +396,8 @@ pub(super) struct DoorRead {
     /// base is the pool's token 0 and quote its token 1), or past it with the pool's asset as its
     /// base or its quote, or without it.
     pub pair: PairPlace,
-    /// On a credit listing served, which sizes its credit route fills and the gas configured
-    /// for it; `None` on any other listing.
+    /// On a credit listing served, which sizes its credit route fills and the gas its fills are
+    /// charged; `None` on any other listing.
     pub credit: Option<CreditRead>,
     /// On a listing of an asset-module pair with no credit mode, the gas configured for it, whose
     /// custody pair its fills are charged; `None` on any other listing.
@@ -469,8 +490,8 @@ struct Listing {
     /// Where its pair sits in its pool: `doorView` places any listing but the hook pair's at other
     /// indices than base 0 and quote 1, and the pool's asset is its token 0.
     pair: PairPlace,
-    /// Where its credit mode is set and it is served, the gas configured for its fills.
-    credit: Option<CreditGas>,
+    /// Where its credit mode is set and it is served, how its fills are charged.
+    credit: Option<CreditCharge>,
     /// On a listing of an asset-module pair with no credit mode, the gas configured for it: its
     /// fills are charged that figure's custody pair.
     named_gas: Option<CreditGas>,
@@ -540,9 +561,9 @@ struct OpenDoor {
     /// settings word's bits 230-231) is set and its fence kind is not NONE. The word's own carry
     /// is the maker's, which the door's answer in that block shows.
     carries: bool,
-    /// Where its credit mode is set and it is served, the gas configured for its fills: its
-    /// sizes are then classified by the path the front's plan takes.
-    credit: Option<CreditGas>,
+    /// Where its credit mode is set and it is served, how its fills are charged: its sizes are
+    /// then classified by the path the front's plan takes.
+    credit: Option<CreditCharge>,
     /// On a listing with no credit mode, the gas configured for it, if any.
     named_gas: Option<CreditGas>,
     /// The pool whose custody pays its fills: a credit listing sharing it with another door
@@ -1417,12 +1438,18 @@ pub(super) struct DoorsReader {
     /// [`EfficientPropFeedBuilder::approved_price_sources`]:
     /// crate::pamm::protocols::efficient_prop::EfficientPropFeedBuilder::approved_price_sources
     price_sources: BTreeSet<u32>,
-    /// The listings the caller named gas for, by id, with that gas, the only ones served in a
-    /// credit mode: see [`EfficientPropFeedBuilder::credit_listing`].
+    /// The listings the caller named gas for, by id, with that gas: see
+    /// [`EfficientPropFeedBuilder::credit_listing`].
     ///
     /// [`EfficientPropFeedBuilder::credit_listing`]:
     /// crate::pamm::protocols::efficient_prop::EfficientPropFeedBuilder::credit_listing
     credit: BTreeMap<u32, CreditGas>,
+    /// The gas of the other listings with a credit mode, by their pool's code version and the kind
+    /// of its lender: see [`EfficientPropFeedBuilder::class_credit_gas`].
+    ///
+    /// [`EfficientPropFeedBuilder::class_credit_gas`]:
+    /// crate::pamm::protocols::efficient_prop::EfficientPropFeedBuilder::class_credit_gas
+    pub(super) credit_by_lender: BTreeMap<(u32, u8), CreditGas>,
     /// The places in its pool at which the pair of a listing the caller named no gas for may have
     /// a class's figure: at any other the listing is left out before the node is asked for its
     /// record or a quote. `None` where the fallback router's figure charges every one.
@@ -1530,6 +1557,7 @@ impl DoorsReader {
             min_tip_cap_wei,
             price_sources,
             credit,
+            credit_by_lender: BTreeMap::new(),
             unnamed_places: None,
             safety_hooks: BTreeMap::new(),
             pool_versions: BTreeSet::from(POOL_VERSIONS),
@@ -2629,29 +2657,35 @@ impl DoorsReader {
                     continue;
                 }
             }
+            let asset_module = view.pairWord.bit(PAIR_ASSET_BIT);
+            let pair = PairPlace::of(view.baseIndex, view.quoteIndex);
             // A credit listing fills an input past its pool's custody whole through the pool's own
             // preview, which may pay less than a smaller input and costs other gas: its output may
-            // step where the route takes over. It is served in a credit mode the front knows, and
-            // only where the caller configured its gas, each size then tagged by the path the
-            // front's own plan gives it at every moment sampled.
-            let credit = match view.creditMode {
-                0 => None,
-                mode @ 1..=MAX_CREDIT_MODE => {
-                    let Some(gas) = self.credit.get(&id) else {
-                        debug!(
-                            listing = id,
-                            credit_mode = mode,
-                            "skipping credit listing with no gas configured"
-                        );
-                        left_out(NotCovered::NoGas);
-                        continue;
-                    };
-                    Some(*gas)
+            // step where the route takes over. It is served in a credit mode the front knows, each
+            // size tagged by the path the front's own plan gives it at every moment sampled, at
+            // the gas the caller configured for it. With none, it is charged by its pool's lenders
+            // where their figures hold: on a pool's hook pair, which they were measured on, with
+            // no asset module, and not in mode 3, whose routed fills may touch no lender and then
+            // cost a fraction of theirs.
+            let by_lender =
+                !self.credit_by_lender.is_empty() && pair == PairPlace::HookPair && !asset_module;
+            let credit = match (view.creditMode, self.credit.get(&id)) {
+                (0, _) => None,
+                (1..=MAX_CREDIT_MODE, Some(gas)) => Some(CreditCharge::Named(*gas)),
+                (1 | 2, None) if by_lender => Some(CreditCharge::ByLender),
+                (mode @ 1..=MAX_CREDIT_MODE, None) => {
+                    debug!(
+                        listing = id,
+                        credit_mode = mode,
+                        "skipping credit listing with no gas configured"
+                    );
+                    left_out(NotCovered::NoGas);
+                    continue;
                 }
                 // A mode above the front's three, which the deployed front's two bits cannot
                 // hold and `doorView`'s byte can: left out and counted, so a front naming one
                 // shows in the count.
-                mode => {
+                (mode, _) => {
                     debug!(listing = id, credit_mode = mode, "skipping credit listing");
                     left_out(NotCovered::CreditMode);
                     continue;
@@ -2663,8 +2697,6 @@ impl DoorsReader {
             // which differ by token and which no measured figure holds. It is served only with
             // such a figure, and left out otherwise rather than charged less than it spends. So is
             // any listing where no other figure could charge it: it would be no book.
-            let asset_module = view.pairWord.bit(PAIR_ASSET_BIT);
-            let pair = PairPlace::of(view.baseIndex, view.quoteIndex);
             let no_figure = self
                 .unnamed_places
                 .as_ref()
@@ -3034,9 +3066,9 @@ impl DoorsReader {
     /// read's block ([`Self::reaches`]), and are run custody sizes then routed sizes
     /// ([`stepped`]), its custody sizes alone where another door here shares what its route
     /// owes or its gas names no route figures ([`custody_alone`], [`custody_run`]). Every
-    /// door's pool is asked its two balances at the block, and its code version, its compliance
-    /// hook and its safety hooks ([`pool_views`]): a door whose pool is not one to quote on
-    /// ([`quotable_pool`]) is left out of the read, and no other door is.
+    /// door's pool is asked its two balances at the block, and its views ([`pool_views`]): a door
+    /// they do not let be quoted ([`Self::pool_to_quote`]) is left out of the read, and no other
+    /// door is.
     ///
     /// A node that refuses the override or runs it at another moment on the front's clock (caught
     /// by the reads of the clock under it, see [`DoorsReader::batch`]) leaves a side its samples
@@ -3122,11 +3154,7 @@ impl DoorsReader {
                 [door.base, door.quote]
                     .map(|token| call(token, balanceOfCall { account: door.pool }.abi_encode()))
             }))
-            .chain(
-                doors
-                    .iter()
-                    .flat_map(|door| pool_views(door.pool)),
-            )
+            .chain(doors.iter().flat_map(pool_views))
             .collect();
         let mut groups = vec![
             Group { calls: at_block_calls, at: None, apart: Apart::OfAll },
@@ -3228,10 +3256,12 @@ impl DoorsReader {
                 decode::<balanceOfCall>(answer, "token's balanceOf")
                     .is_ok_and(|held| held.is_zero())
             });
-        let mut pools = at_block
-            .get(held_end..)
-            .unwrap_or_default()
-            .chunks(POOL_VIEWS);
+        let mut pools = views_of(
+            doors,
+            at_block
+                .get(held_end..)
+                .unwrap_or_default(),
+        );
         // Each side's answers in each group, by position: its quotes, then on a credit listing
         // its plans.
         let mut offsets = Vec::with_capacity(sides.len());
@@ -3475,8 +3505,8 @@ impl DoorsReader {
                 (samples, route_from, holds, side_until_ms)
             };
             let pool_lacks = (held.next().unwrap_or(false), held.next().unwrap_or(false));
-            let Some((pool_code_version, hooks_gas)) =
-                pool_to_quote(door, pools.next(), &self.safety_hooks, &self.pool_versions)
+            let Some((pool_code_version, hooks_gas, gas)) =
+                self.pool_to_quote(door, pools.next().unwrap_or_default())
             else {
                 continue;
             };
@@ -3485,7 +3515,7 @@ impl DoorsReader {
             // A credit listing sharing its pool with a door its route could move, or whose gas
             // names no route figures, is served its custody sizes alone, as on a chain whose
             // builders land makers' updates.
-            let custody_only = custody_alone(door, doors);
+            let custody_only = custody_alone(door, gas, doors);
             let (bid, bid_route_from) = custody_run(bid, bid_route_from, custody_only);
             let (ask, ask_route_from) = custody_run(ask, ask_route_from, custody_only);
             reads.push(DoorRead {
@@ -3503,9 +3533,7 @@ impl DoorsReader {
                 tip_cap_wei: door.tip_cap_wei,
                 reads: door.fill_reads(),
                 pair: door.pair,
-                credit: door
-                    .credit
-                    .map(|gas| CreditRead { gas, bid_route_from, ask_route_from }),
+                credit: gas.map(|gas| CreditRead { gas, bid_route_from, ask_route_from }),
                 named_gas: door.named_gas,
                 pool_lacks,
                 pool_code_version: Some(pool_code_version),
@@ -3540,9 +3568,9 @@ impl DoorsReader {
     /// and so is one whose gas names no route figures ([`custody_alone`]).
     ///
     /// Each door's pool is asked its views ([`pool_views`]) with the quotes in the next block. A
-    /// door whose pool is not one to quote on ([`quotable_pool`]) is left out of the read, which
-    /// is whole without it: at one head a pool answers the same again, so a read kept leaves the
-    /// door out until another head is read.
+    /// door they do not let be quoted ([`Self::pool_to_quote`]) is left out of the read, which is
+    /// whole without it: at one head a pool answers the same again, so a read kept leaves the door
+    /// out, or charges it the same, until another head is read.
     async fn sample_next_block(
         &self,
         doors: &[OpenDoor],
@@ -3579,9 +3607,7 @@ impl DoorsReader {
             [door.base, door.quote]
                 .map(|token| call(token, balanceOfCall { account: door.pool }.abi_encode()))
         });
-        let views = doors
-            .iter()
-            .flat_map(|door| pool_views(door.pool));
+        let views = doors.iter().flat_map(pool_views);
         let all: Vec<_> = sides
             .iter()
             .flat_map(|(_, calls)| calls.iter().cloned())
@@ -3717,14 +3743,16 @@ impl DoorsReader {
                 decode::<balanceOfCall>(answer, "token's balanceOf")
                     .is_ok_and(|held| held.is_zero())
             });
-        let mut pools = at_target
-            .get(held_end..)
-            .unwrap_or_default()
-            .chunks(POOL_VIEWS);
+        let mut pools = views_of(
+            doors,
+            at_target
+                .get(held_end..)
+                .unwrap_or_default(),
+        );
         let mut reads = Vec::with_capacity(doors.len());
         for door in doors {
             let pool_lacks = (held.next().unwrap_or(false), held.next().unwrap_or(false));
-            let views = pools.next();
+            let views = pools.next().unwrap_or_default();
             let (
                 Some((bid, bid_route_from, bid_until_ms)),
                 Some((ask, ask_route_from, ask_until_ms)),
@@ -3732,12 +3760,10 @@ impl DoorsReader {
             else {
                 break;
             };
-            let Some((pool_code_version, hooks_gas)) =
-                pool_to_quote(door, views, &self.safety_hooks, &self.pool_versions)
-            else {
+            let Some((pool_code_version, hooks_gas, gas)) = self.pool_to_quote(door, views) else {
                 continue;
             };
-            let custody_only = custody_alone(door, doors);
+            let custody_only = custody_alone(door, gas, doors);
             let (bid, bid_route_from) = custody_run(bid, bid_route_from, custody_only);
             let (ask, ask_route_from) = custody_run(ask, ask_route_from, custody_only);
             reads.push(DoorRead {
@@ -3757,9 +3783,7 @@ impl DoorsReader {
                 tip_cap_wei: door.tip_cap_wei,
                 reads: door.fill_reads(),
                 pair: door.pair,
-                credit: door
-                    .credit
-                    .map(|gas| CreditRead { gas, bid_route_from, ask_route_from }),
+                credit: gas.map(|gas| CreditRead { gas, bid_route_from, ask_route_from }),
                 named_gas: door.named_gas,
                 pool_lacks,
                 pool_code_version: Some(pool_code_version),
@@ -3769,6 +3793,38 @@ impl DoorsReader {
             });
         }
         Ok((reads, answered))
+    }
+
+    /// What `door`'s pool says of it where its listing is quoted, from `views`, the pool's answers
+    /// beside the door's samples ([`pool_views`]): the pool's code version and the most gas its
+    /// safety hooks add ([`quotable_pool`]), and on a credit listing the gas its fills are charged,
+    /// named by the caller or its pool's lenders'. `None`, with the reason logged, where the
+    /// listing is not quoted, on that pool or at any figure: it is left out of this read, and no
+    /// other is.
+    fn pool_to_quote(
+        &self,
+        door: &OpenDoor,
+        views: &[Call3Result],
+    ) -> Option<(u32, u64, Option<CreditGas>)> {
+        let skipped = |reason: &&str| {
+            debug!(listing = door.listing, pool = %door.pool, reason, "skipping listing");
+        };
+        let (version, hooks_gas) = quotable_pool(views, &self.safety_hooks, &self.pool_versions)
+            .inspect_err(skipped)
+            .ok()?;
+        let gas = match door.credit {
+            None => None,
+            Some(CreditCharge::Named(gas)) => Some(gas),
+            Some(CreditCharge::ByLender) => {
+                let (rows, lenders) = (&self.credit_by_lender, hook_pair_lenders(views));
+                let gas = credit_gas_by_lender(rows, version, &lenders, hooks_gas)
+                    .ok_or("no figure charges credit on its pool's code version")
+                    .inspect_err(skipped)
+                    .ok()?;
+                Some(gas)
+            }
+        };
+        Some((version, hooks_gas, gas))
     }
 
     /// The front's plan for each of `sizes` on one side of a credit listing's `door`, the bid
@@ -3879,9 +3935,9 @@ impl DoorsReader {
 
     /// How far each side of each of `doors` reaches, the bid then the ask, at the next block
     /// `target` under `state`, or at `block` itself where neither is given (a chain whose words
-    /// stand in storage): zero for every side but a credit listing's that may route (one
-    /// named with its route's gas, on a pool none of whose other doors here its route could
-    /// move, see [`custody_alone`]).
+    /// stand in storage): zero for every side but a credit listing's that may route (one named
+    /// with its route's gas or charged by its pool's lenders, on a pool none of whose other doors
+    /// here its route could move, see [`custody_alone`]).
     ///
     /// The door's most-fillable read answers a credit listing with what its pool's custody fills
     /// unless the pool's own preview fills the whole of the maker's depth (`quoteFillable` in
@@ -3901,7 +3957,10 @@ impl DoorsReader {
         let asked: Vec<_> = doors
             .iter()
             .enumerate()
-            .filter(|(_, door)| door.credit.is_some() && !custody_alone(door, doors))
+            .filter(|(_, door)| {
+                door.credit
+                    .is_some_and(|charge| !custody_alone(door, charge.named(), doors))
+            })
             .flat_map(|(d, door)| {
                 [true, false].map(|bid| {
                     let probes = reach_probes(if bid { &door.bid } else { &door.ask });
@@ -4746,8 +4805,12 @@ fn quoted(answer: &Call3Result) -> Option<U256> {
     decode::<quoteCall>(answer, "door's quote").ok()
 }
 
-/// How many views a listing's pool is asked beside its door's samples: see [`pool_views`].
+/// How many views every listing's pool is asked beside its door's samples: see [`pool_views`].
 const POOL_VIEWS: usize = 3;
+
+/// The most lenders a pool is read with, its ids 0 to 7. A pool may have more: a credit listing
+/// charged by them is then quoted what the pool's custody pays alone.
+const MAX_LENDERS: u8 = 8;
 
 /// The pool code versions read with none named: 1 to 3, which have no hooks, and 5, whose hooks
 /// are read (`complianceConfig()`, `safetyHooks()`), as those of a version named to be read as 5.
@@ -4766,16 +4829,40 @@ const SWAP_RECIPIENT_BIT: usize = 2;
 /// 0 is a list of depositors, which no swap asks, and there is no other.
 const COMPLIANCE_HOOK_FULL: u8 = 1;
 
-/// The views `pool`, a listing's, is asked beside its door's samples, in the order
-/// [`quotable_pool`] reads their answers: its code version, its compliance hook and its safety
-/// hooks. One contract's calls, side by side: a read that splits its calls by contract (see
-/// [`DoorsReader::chunk_answers`]) asks a pool's three together.
-fn pool_views(pool: Address) -> [Call3; POOL_VIEWS] {
-    [
-        call(pool, poolCodeVersionCall {}.abi_encode()),
-        call(pool, complianceConfigCall {}.abi_encode()),
-        call(pool, safetyHooksCall {}.abi_encode()),
-    ]
+/// The views `door`'s pool is asked beside its samples: the [`POOL_VIEWS`] that [`quotable_pool`]
+/// reads, its code version, its compliance hook and its safety hooks, then where its lenders charge
+/// a credit listing, those [`hook_pair_lenders`] reads, how many it has and each by its id. One
+/// contract's calls, side by side: a read that splits its calls by contract (see
+/// [`DoorsReader::chunk_answers`]) asks a pool's together.
+fn pool_views(door: &OpenDoor) -> Vec<Call3> {
+    let mut views = vec![
+        poolCodeVersionCall {}.abi_encode(),
+        complianceConfigCall {}.abi_encode(),
+        safetyHooksCall {}.abi_encode(),
+    ];
+    if door.credit == Some(CreditCharge::ByLender) {
+        views.push(venueCountCall {}.abi_encode());
+        views.extend((0..MAX_LENDERS).map(|id| venueInfoCall { id }.abi_encode()));
+    }
+    views
+        .into_iter()
+        .map(|view| call(door.pool, view))
+        .collect()
+}
+
+/// Each of `doors`' pools' `answers` to its [`pool_views`], asked for the doors in their order.
+fn views_of<'a>(
+    doors: &'a [OpenDoor],
+    mut answers: &'a [Call3Result],
+) -> impl Iterator<Item = &'a [Call3Result]> {
+    doors.iter().map(move |door| {
+        let count = pool_views(door)
+            .len()
+            .min(answers.len());
+        let (views, rest) = answers.split_at(count);
+        answers = rest;
+        views
+    })
 }
 
 /// A call's answer as exactly `N` words: `None` where the call failed or answered any other
@@ -4786,6 +4873,38 @@ fn exact_words<const N: usize>(answer: &Call3Result) -> Option<[U256; N]> {
         return None;
     }
     Some(std::array::from_fn(|word| U256::from_be_slice(&data[word * 32..(word + 1) * 32])))
+}
+
+/// What a call returned, where it answered the very bytes that encodes to: `None` where it failed
+/// or answered any other length, or a word out of its type's range.
+fn whole<C: SolCall>(answer: &Call3Result) -> Option<C::Return> {
+    let returned = C::abi_decode_returns(&answer.returnData).ok()?;
+    let whole = answer.success && C::abi_encode_returns(&returned)[..] == answer.returnData[..];
+    whole.then_some(returned)
+}
+
+/// The kinds of the lenders to a pool's hook pair, either of its tokens lent on the other, from the
+/// pool's answers to its views ([`pool_views`]). None where it has more than [`MAX_LENDERS`], or
+/// its count or a lender it counts did not answer whole: which they are is then not known. An id
+/// past the count reverts, so its answer is not read.
+fn hook_pair_lenders(views: &[Call3Result]) -> Vec<u8> {
+    let Some([count, lenders @ ..]) = views.get(POOL_VIEWS..) else {
+        return Vec::new();
+    };
+    let lenders = whole::<venueCountCall>(count)
+        .and_then(|count| lenders.get(..count.saturating_to::<usize>()))
+        .and_then(|lenders| {
+            lenders
+                .iter()
+                .map(whole::<venueInfoCall>)
+                .collect::<Option<Vec<_>>>()
+        });
+    lenders
+        .unwrap_or_default()
+        .iter()
+        .filter(|lender| matches!((lender.collIdx, lender.debtIdx), (0, 1) | (1, 0)))
+        .map(|lender| lender.kind)
+        .collect()
 }
 
 /// The code version of a pool a listing is quoted on and the most gas its safety hooks add to a
@@ -4810,7 +4929,7 @@ fn quotable_pool(
     safety_hooks: &BTreeMap<Address, u64>,
     versions: &BTreeSet<u32>,
 ) -> Result<(u32, u64), &'static str> {
-    let [version, compliance, safety] = views else {
+    let [version, compliance, safety, ..] = views else {
         return Err("its pool's views were not answered");
     };
     let version = exact_words::<1>(version)
@@ -4836,36 +4955,14 @@ fn quotable_pool(
     if screens_swaps {
         return Err("its pool's compliance hook screens swaps");
     }
-    // Whole and clean is the very bytes the hooks read encode to.
-    let hooks = decode::<safetyHooksCall>(safety, "pool's safetyHooks")
-        .ok()
-        .filter(|hooks| safetyHooksCall::abi_encode_returns(hooks)[..] == safety.returnData[..])
-        .ok_or("its pool's safety hooks did not answer whole")?;
+    let hooks =
+        whole::<safetyHooksCall>(safety).ok_or("its pool's safety hooks did not answer whole")?;
     let hooks_gas = BTreeSet::from_iter(hooks)
         .iter()
         .map(|hook| safety_hooks.get(hook))
         .sum::<Option<u64>>()
         .ok_or("its pool has a safety hook that is not approved")?;
     Ok((version, hooks_gas))
-}
-
-/// The code version of `door`'s pool and its safety hooks' gas where its listing is quoted on it,
-/// as `views`, the answers to the pool's views beside the door's samples, say ([`quotable_pool`]).
-/// `None`, with the reason logged, where it is not: the listing is left out of this read, and no
-/// other is.
-fn pool_to_quote(
-    door: &OpenDoor,
-    views: Option<&[Call3Result]>,
-    safety_hooks: &BTreeMap<Address, u64>,
-    versions: &BTreeSet<u32>,
-) -> Option<(u32, u64)> {
-    match quotable_pool(views.unwrap_or_default(), safety_hooks, versions) {
-        Ok(pool) => Some(pool),
-        Err(reason) => {
-            debug!(listing = door.listing, pool = %door.pool, reason, "skipping listing");
-            None
-        }
-    }
 }
 
 /// One side's samples at one block: the door's `quotes` at each of `sizes` and, on a credit
@@ -4948,11 +5045,11 @@ fn shares_what_its_route_owes(door: &OpenDoor, doors: &[OpenDoor]) -> bool {
 }
 
 /// Whether the credit listing `door` is served the sizes its pool's custody fills and no other:
-/// where its gas names no figures for its route, so no routed fill could be charged, or where
-/// its route could move another of `doors` ([`shares_what_its_route_owes`]).
-fn custody_alone(door: &OpenDoor, doors: &[OpenDoor]) -> bool {
-    door.credit
-        .is_some_and(|gas| gas.route.is_none() || shares_what_its_route_owes(door, doors))
+/// where `gas`, what its fills are charged, names no figures for its route, so no routed fill could
+/// be charged, or where its route could move another of `doors` ([`shares_what_its_route_owes`]).
+/// `gas` is `None` while the lenders that charge it are not read.
+fn custody_alone(door: &OpenDoor, gas: Option<CreditGas>, doors: &[OpenDoor]) -> bool {
+    gas.is_some_and(|gas| gas.route.is_none()) || shares_what_its_route_owes(door, doors)
 }
 
 /// A side's samples and its least routed size, or where `custody_only`, its custody run alone:
@@ -5187,7 +5284,7 @@ fn to_u64(value: U256, what: &str) -> Result<u64, FeedError> {
 
 #[cfg(test)]
 mod tests {
-    use alloy::transports::TransportErrorKind;
+    use alloy::{primitives::bytes, transports::TransportErrorKind};
     use rstest::rstest;
 
     use super::*;
@@ -6020,5 +6117,66 @@ mod tests {
 
         assert!(!reader.approves(U256::ZERO));
         assert!(reader.approves(U256::from(1u8)));
+    }
+
+    /// The lenders two launched pools of version 5 answered with on forks, byte for byte, are read
+    /// as the pools were set up: wstETH/WETH on Ethereum borrows WETH from Morpho Blue (kind 0),
+    /// and USDC/USDT on BNB Chain either token from Venus (kind 2). An id past the count reverts.
+    #[test]
+    fn the_lenders_two_launched_pools_answered_with_are_read() {
+        let views = |count: AlloyBytes, lenders: Vec<AlloyBytes>| {
+            let answer = |success, data| Call3Result { success, returnData: data };
+            let mut views = vec![answer(true, AlloyBytes::new()); POOL_VIEWS];
+            views.push(answer(true, count));
+            views.extend(
+                lenders
+                    .into_iter()
+                    .map(|lender| answer(true, lender)),
+            );
+            let asked = POOL_VIEWS + 1 + usize::from(MAX_LENDERS);
+            views.resize(asked, answer(false, bytes!("edc8d033")));
+            views
+        };
+        let one = bytes!("0000000000000000000000000000000000000000000000000000000000000001");
+        let morpho = bytes!(
+            "000000000000000000000000b33022b7b318dcd02e959d92f84a796bd2aad185"
+            "0000000000000000000000000000000000000000000000000000000000000000"
+            "0000000000000000000000000000000000000000000000000000000000000000"
+            "0000000000000000000000000000000000000000000000000000000000000001"
+            "0000000000000000000000000000000000000000000000000000000000000000"
+            "0000000000000000000000000000000000000000000000000000000000000005"
+            "0000000000000000000000000000000000000000000000000000000000041000"
+            "0000000000000000000000000000000000000000000000000000000000000000"
+            "000000000000000000000000000000000000000000000004eee0f1dc808c0000"
+            "0000000000000000000000000000000000000000000000000000000000000000"
+        );
+        let two = bytes!("0000000000000000000000000000000000000000000000000000000000000002");
+        let venus_on_usdc = bytes!(
+            "00000000000000000000000016068d948cd3b3ad0c7cb8551baaa654f6648cc2"
+            "0000000000000000000000000000000000000000000000000000000000000000"
+            "0000000000000000000000000000000000000000000000000000000000000000"
+            "0000000000000000000000000000000000000000000000000000000000000001"
+            "0000000000000000000000000000000000000000000000000000000000000002"
+            "0000000000000000000000000000000000000000000000000000000000000005"
+            "00000000000000000000000000000000000000000000000000000000000415fe"
+            "0000000000000000000000000000000000000000000000000000000000000000"
+            "000000000000000000000000000000000000000000000a968163f0a57b400000"
+            "0000000000000000000000000000000000000000000000000000000000000000"
+        );
+        let venus_on_usdt = bytes!(
+            "0000000000000000000000008153674858838f94d94df4766c7d37dbebfebffe"
+            "0000000000000000000000000000000000000000000000000000000000000001"
+            "0000000000000000000000000000000000000000000000000000000000000001"
+            "0000000000000000000000000000000000000000000000000000000000000000"
+            "0000000000000000000000000000000000000000000000000000000000000002"
+            "0000000000000000000000000000000000000000000000000000000000000005"
+            "00000000000000000000000000000000000000000000000000000000000415fe"
+            "0000000000000000000000000000000000000000000000000000000000000000"
+            "000000000000000000000000000000000000000000000a968163f0a57b400000"
+            "0000000000000000000000000000000000000000000000000000000000000000"
+        );
+
+        assert_eq!(hook_pair_lenders(&views(one, vec![morpho])), [0]);
+        assert_eq!(hook_pair_lenders(&views(two, vec![venus_on_usdc, venus_on_usdt])), [2, 2]);
     }
 }

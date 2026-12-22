@@ -43,9 +43,8 @@ contract EfficientPropDoorBaseForkTest is TestUtils, Constants {
         address(uint160(uint256(keccak256("efficient-prop-door"))));
     /// Prior-generation Base door gas benchmarks for this fork test (selling
     /// WETH, the door's base, and buying it). In tycho-simulation's
-    /// `efficient_prop/state.rs`, `CLASS_GAS_TABLE` currently ships empty and
-    /// fails closed pending standalone whole-transaction re-measurement on the
-    /// deployed front.
+    /// `efficient_prop/state.rs`, `CLASS_GAS_TABLE` has no figure for Base: a
+    /// listing there is served only with its gas named.
     uint256 constant SELL_BASE_SWAP_GAS = 118_157;
     uint256 constant BUY_BASE_SWAP_GAS = 121_988;
     /// Prior-generation Base door benchmarks on a listing whose fill reads a

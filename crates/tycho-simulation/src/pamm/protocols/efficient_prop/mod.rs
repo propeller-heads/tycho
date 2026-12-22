@@ -162,11 +162,12 @@
 //! hook's own hard limit, which its view does not show. Either costs the taker a reverted
 //! transaction, never funds.
 //!
-//! A listing with a credit mode is served only where the caller names it with its gas
-//! ([`EfficientPropFeedBuilder::credit_listing`]): past its pool's custody an input fills whole
+//! A listing with a credit mode is served where its caller named its gas
+//! ([`EfficientPropFeedBuilder::credit_listing`]) or its pool's lenders charge it ([Gas](#gas)):
+//! past its pool's custody an input fills whole
 //! through the pool's credit route at the pool's own preview, which may pay less than a smaller
 //! input, so a chord across that step could quote more than the door fills, and a fill there costs
-//! its pool's own gas. Each size of a named one is asked of the front's own plan (`quoteFrom` with
+//! several times a custody fill. Each of its sizes is asked of the front's plan (`quoteFrom` with
 //! `PLAN_ONLY`) beside the door's quote, in the same call at every moment sampled, which tags it
 //! custody or route; a size whose path differs between two moments of its life is not quoted, and
 //! the state quotes nothing between the largest custody size and the least routed one, each
@@ -289,21 +290,34 @@
 //! `CLASS_GAS_TABLE` (`state.rs`, keyed on `(poolCodeVersion(), GasChain, PairPlace)`) holds the
 //! one class measured through `PropAMMExecutor`, a pool of version 5's hook pair on Ethereum:
 //! 109,596 selling base and 107,457 buying it. Of any other class this crate has no figure: a
-//! listing sent direct is served only where the caller names its gas, measured with real
-//! transactions, and its fills are charged those figures, with the balance rules below.
+//! listing in no credit mode sent direct is served only where the caller names its gas, measured
+//! with real transactions, and its fills are charged those figures, with the balance rules below.
 //! [`EfficientPropFeedBuilder::credit_listing`] names one listing's ([`CreditGas`]: its custody
 //! pair, and its route pair where it has a credit mode). [`EfficientPropFeedBuilder::class_gas`]
 //! names a class's, a pool code version and a [`PairPlace`] on the feed's chain: it charges every
 //! listing of the class named no gas of its own, but one with a credit mode or a stock listing,
 //! and the most each of its pool's safety hooks adds to a fill is charged on top, so such a charge
 //! may be over what its fill costs. A class in `CLASS_GAS_TABLE` is charged the table's figure
-//! whatever the caller names. A listing whose gas is named neither way is left out. On Ethereum a
+//! whatever the caller names. A listing with no figure either way is left out. On Ethereum a
 //! listing in no credit mode settles through the fallback router by default, and is charged that
 //! path's figure (see [On Ethereum](#on-ethereum)). The figures the front's gas gate measures after
 //! deployment belong in `state.rs`, beside the fallback router's. A token's own transfer moves a
 //! fill's gas by thousands, so a figure holds only for the pair it was measured on, and a class's
 //! for the pairs it was. A fill of a word carried into the block after its update's costs more than
 //! a first fill in the update's block; that is not charged.
+//!
+//! A listing of credit mode 1 or 2 named no gas of its own is charged by its pool's lenders, which
+//! the pool is asked beside every sample (`venueCount()` and `venueInfo(uint8)`).
+//! `CREDIT_GAS_TABLE` (`state.rs`, keyed on `(poolCodeVersion(), GasChain, kind)`, a lender's
+//! `kind`) holds Morpho Blue's figures on Ethereum and Venus's on BNB Chain, for pools of version
+//! 5; [`EfficientPropFeedBuilder::class_credit_gas`] names another lender's. A fill its pool's
+//! custody pays is charged the least custody figure of its pool's version, a routed one the least
+//! route of the lenders to the listing's two tokens, each with the most its pool's safety hooks add
+//! on top, and the book's gas limit is sized from the most of those lenders' dearest fills. Where
+//! one of them has no figure, there is none, or the pool's answers do not say which they are, the
+//! listing is quoted the sizes its pool's custody pays alone. The figures were measured on a pool's
+//! hook pair; a pair past it needs its own entry. So does a listing of credit mode 3, a stock
+//! listing, and one on a pool of a version with no figure: with no gas named, each is left out.
 //!
 //! Every figure is of a pool that holds some of both the pair's tokens. A custody fill
 //! that pays into its pool a token the pool holds none of writes the pool's balance of it from
@@ -344,7 +358,8 @@
 //! fill and the most of the router's additions (74,415). On a listing with a credit mode it is the
 //! dearest fill measured on that listing, whatever the size, which `credit_listing` names as a
 //! fifth figure ([`CreditGas::most_before_refunds`]: 1,134,823 on the first pool's listing, so
-//! 1,442,529); the book carries none where no such figure is named, since the route's charges are
+//! 1,442,529), or the most of its pool's lenders' where they charge it; the book carries none where
+//! there is neither, since the route's charges are
 //! the least seen and size no limit. That holds for a credit listing served its custody sizes alone
 //! (one sharing its pool) as for one served its route: the front sends a fill through the credit
 //! route wherever custody falls short at the fill, so a custody figure is never that book's limit.
@@ -438,7 +453,7 @@
 //! router builds only for fronts in `FALLBACK_MEASURED_ON` (none yet, so the Ethereum preset
 //! builds `without_fallback_router()` alone until then). On this path a listing needs no
 //! measured or named figure. A listing with a credit mode is published direct, as
-//! [`PROTOCOL_SYSTEM`], whatever the builder says, and charged the gas named for it: the router's
+//! [`PROTOCOL_SYSTEM`], whatever the builder says, and charged its own gas: the router's
 //! quote would run its route a second time, which that gas does not count. The fallback encoder
 //! needs the swap's `user_data` to name the pool to fall back on, so a caller that names none
 //! builds the feed `without_fallback_router()`. This default changes what existing Ethereum callers
@@ -545,8 +560,8 @@
 //! the feed.
 //!
 //! A listing with a credit mode (1 to 3, `doorView`'s `creditMode`) is served on Ethereum, as on
-//! every chain, only where the caller named it with its gas
-//! ([`EfficientPropFeedBuilder::credit_listing`]); one not named, or of a mode the front does not
+//! every chain, where its caller named its gas or its pool's lenders charge it ([Gas](#gas)); any
+//! other, or one of a mode the front does not
 //! know, is left out. Past its pool's custody such a listing fills an input whole through the
 //! pool's credit route, and the door's quote there is the pool's own preview. So beside each door
 //! quote the poll asks the front's `quoteFrom` with `PLAN_ONLY` (bit 253 of its tip word, at no
@@ -559,8 +574,8 @@
 //! quotes each run exactly and along its own chords, nothing between the largest custody size and
 //! the smallest routed one (it hands back a fill a margin under that custody size as the partial
 //! result, so amounts under the side's limit can fail there), and charges each fill its path's gas
-//! ([`CreditGas`]): no class of `swap_gas` holds for such a listing, a bid that borrows costing its
-//! pool's own, several times a custody fill. What the route refuses at the sample (a debt cap, a
+//! ([`CreditGas`]): no class's figure holds for such a listing, a bid that borrows costing
+//! several times a custody fill. What the route refuses at the sample (a debt cap, a
 //! rate ceiling under the market's rate, a darkened print, a pause, a pool bucket) the door
 //! refuses, and the size is not quoted. What moves between the sample and the fill (another taker's
 //! borrow lifting the market's rate past the ceiling, a feed update, a venue's accrual) reverts the
@@ -592,7 +607,8 @@
 //! a pool's listings still share its custody: the largest sizes of two books that pay out one
 //! token can exceed it together, as on any pool that several components trade.
 //!
-//! A credit listing whose gas names no route figures ([`CreditGas::route`] is `None`) is served
+//! A credit listing whose gas names no route figures ([`CreditGas::route`] is `None`), or whose
+//! pool's lenders have none, is served
 //! its custody sizes alone as well, on a pool of its own too: no routed fill could be charged. No
 //! figure can be measured while a listing's credit path is off, so name none rather than a
 //! guess. A size quoted so may still route when it lands, where the pool's balance falls first:
@@ -613,8 +629,8 @@
 //! above its fill. The plan's
 //! `PLAN_ONLY` answer is the deployed build's: on an earlier build bit 253 is part of the
 //! tip, a listing with a tip cap refuses every plan read, and one without answers a routed size
-//! untagged, the door's own output, which would be quoted as custody. Name a credit listing only
-//! where every allow-listed implementation has it.
+//! untagged, the door's own output, which would be quoted as custody. Allow-list only
+//! implementations that have it.
 //!
 //! A listing bound to a guarded source is not served on Ethereum: there sources are price
 //! contracts, and no lane holds a replaced print.
@@ -647,8 +663,8 @@
 //! caller allows (the book configuration's tokens,
 //! [`EfficientPropFeedBuilder::approved_price_sources`], and the listings named with their gas,
 //! below). A second maker listing a pair whose price source is approved and whose tokens are known
-//! is served once its desk contract is approved, where its listing has no credit mode, is no stock
-//! listing and has a measured or named gas figure.
+//! is served once its desk contract is approved, where its listing is no stock listing and has a
+//! measured or named gas figure.
 //!
 //! # Stock listings
 //!
@@ -815,7 +831,8 @@
 //! hash. [`EfficientPropDeployment::ethereum`] and [`EfficientPropDeployment::bnb`] hold those
 //! chains' front, factory and implementations, and [`EfficientPropFeedBuilder::ethereum`] and
 //! [`EfficientPropFeedBuilder::bnb`] build on them, so a caller sets a node, a state URL, its
-//! approved desks and price sources and each listing's gas, and on Ethereum sends the listings
+//! approved desks and price sources and the gas of any listing this crate has no figure for
+//! ([Gas](#gas)), and on Ethereum sends the listings
 //! direct ([`EfficientPropFeedBuilder::without_fallback_router`]: the default there, the fallback
 //! router, does not build yet, see [On Ethereum](#on-ethereum)). Each preset builds for its own
 //! chain alone and pins the runtime code hash of each implementation it names
@@ -892,7 +909,8 @@ pub const EXPECTED_GAS_ATTRIBUTE: &str = "expected_gas";
 /// dearest fill the listing has a figure for, before refunds, 19,200 for a receiver holding none of
 /// the output, and 25% on top of both. An addition for the swap's call, not the transaction's
 /// limit. On a listing with a credit mode it is sized from the dearest fill measured on the
-/// listing, and absent where the listing's gas names none, whether its book serves a routed size or
+/// listing or through its pool's lenders, and absent where its gas names none, whether its book
+/// serves a routed size or
 /// its custody sizes alone. Absent too through the fallback router for a listing with no figure of
 /// its own, and it never covers the pool a solver falls back on. See the module doc, Gas.
 pub const GAS_LIMIT_ADDITION_ATTRIBUTE: &str = "gas_limit_addition";

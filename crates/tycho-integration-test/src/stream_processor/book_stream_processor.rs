@@ -81,9 +81,8 @@ pub enum PammVenue {
     /// `EFFICIENT_PROP_APPROVED_DESKS_URL` (a list that rules while fresh), an optional door
     /// creation code hash pin from `EFFICIENT_PROP_DOOR_CODEHASH`, on Ethereum and BSC the URLs of
     /// the next block's state map from `EFFICIENT_PROP_STATE_URLS` (comma-separated, required
-    /// there), and the listings served with gas named for them from
-    /// `EFFICIENT_PROP_CREDIT_LISTINGS` (none when unset; on all five chains every listing served
-    /// in this harness needs one while `CLASS_GAS_TABLE` is empty).
+    /// there), and the gas of the listings the crate holds no figure for from
+    /// `EFFICIENT_PROP_CREDIT_LISTINGS` (none when unset: those listings are then left out).
     EfficientProp,
     /// Base, BSC and Robinhood. Reads its books from the chain over `--rpc-url`, so it needs no
     /// credentials.
@@ -812,9 +811,9 @@ fn efficient_prop_approved_desks(
 /// dearest fill before refunds, which its book's gas limit addition is sized from and which is at
 /// least the dearest of the four and 19,900; `-` for both route figures where the route was
 /// never measured, which serves the listing its pool's balance alone): none when it is unset, so
-/// no listing with a credit mode, of a stock token's pair, or of a pair and place the feed holds
-/// no measured figure for is served (all five chains require named gas in this harness while
-/// `CLASS_GAS_TABLE` is empty).
+/// only a listing the crate holds a figure for is served, on the hook pair of a version 5 pool: in
+/// no credit mode on Ethereum, and in credit mode 1 or 2 where its pool borrows from Morpho Blue on
+/// Ethereum or Venus on BSC.
 fn efficient_prop_credit_listings(
     secret: impl Fn(&str) -> Option<String>,
 ) -> Result<Vec<(u32, CreditGas)>, Unavailable> {

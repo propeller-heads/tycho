@@ -104,8 +104,9 @@ pub(super) enum NotCovered {
     /// Its maker's desk contract is not approved: it was bound to another desk since the approved
     /// one whose word names it, or that desk was dropped from the approved ones.
     DeskNotApproved,
-    /// The caller named no gas for it, and it has a credit mode, trades a stock token, or is sent
-    /// direct where the feed holds no class figure.
+    /// The caller named no gas for it, and no other figure charges its fills: it trades a stock
+    /// token, is of credit mode 3 or a credit pair past its pool's hook pair, has a credit mode on
+    /// a chain with no lender's figure, or is sent direct where the feed holds no class figure.
     NoGas,
     /// Its credit mode is one the feed does not serve: above the three the front knows. The
     /// deployed front keeps the mode in two bits, so no listing of it has one and this reason
@@ -146,8 +147,8 @@ pub(super) enum NotCovered {
     /// A state answer covers it, and the read holds no door of it: it has no door yet, its door
     /// does not answer as this front's, its record rules it out (a price source not approved,
     /// a tied listing, a session with a closed phase, a word of it unread), or its pool is not
-    /// one to quote on (a code version not read here, a hook a fill asks, a hook view that did
-    /// not answer whole).
+    /// one to quote it on (a code version not read here or, for a credit listing named no gas, one
+    /// with no lender's figure, a hook a fill asks, a hook view that did not answer whole).
     NotOpened,
 }
 
@@ -207,9 +208,7 @@ impl NotCovered {
                 "the answer with its update does not write a price contract it reads"
             }
             Self::OtherAnswer => "slots it reads are taken from another answer",
-            Self::NotOpened => {
-                "its door is not open, its record rules it out, or its pool is not one to quote on"
-            }
+            Self::NotOpened => "its door is not open, or its record or its pool rules it out",
         }
     }
 }
