@@ -6,10 +6,10 @@ use substreams::{
 };
 use tycho_substreams::prelude::*;
 
-/// The component's absolute balance per token, keyed by `balance_key`:
-/// `map_absolute_balances` entries set it and `map_balance_deltas` entries add to it, in ordinal
-/// order. Panics when an entry's component id is not UTF-8, which the package's own maps never
-/// write.
+/// The component's absolute balance per token, and the pocket's USDC allowance to the PSM under
+/// `crate::allowance::ALLOWANCE_TOKEN`, keyed by `balance_key`: `map_absolute_balances` entries
+/// set a value and `map_balance_deltas` entries add to it, in ordinal order. Panics when an entry's
+/// component id is not UTF-8, which the package's own maps never write.
 #[substreams::handlers::store]
 pub fn store_component_balances(
     deltas: BlockBalanceDeltas,
@@ -72,9 +72,17 @@ pub(crate) fn parse_balance_key(key: &str) -> Result<(&str, Vec<u8>)> {
 
 #[cfg(test)]
 mod tests {
+    use alloy_primitives::Address;
     use rstest::rstest;
+    use substreams_ethereum::pb::eth::v2::{Block, Log};
 
     use super::*;
+    use crate::{
+        allowance::ALLOWANCE_TOKEN,
+        config::Config,
+        modules::{map_absolute_balances::absolute_values, map_balance_deltas::balance_deltas},
+        testing::*,
+    };
 
     fn entries(ords: &[u64]) -> BlockBalanceDeltas {
         BlockBalanceDeltas {
@@ -102,6 +110,51 @@ mod tests {
     #[test]
     fn test_set_follows_a_delta_at_the_same_ordinal() {
         assert_eq!(order(&[12], &[12]), vec![(Op::Add, 12), (Op::Set, 12)]);
+    }
+
+    /// The allowance after `block`, from `before`, as the store computes it from both maps'
+    /// entries while the pocket is `NEW_POCKET`.
+    fn allowance_after(block: &Block, before: i64) -> BigInt {
+        let config = base_config();
+        let pocket = Some(NEW_POCKET.into());
+        let deltas = balance_deltas(&config, block, pocket).unwrap();
+        let no_balance_read = |_: &Config, _: Vec<u8>| -> BigInt { panic!("unexpected eth_call") };
+        let no_allowance_read =
+            |_: &Config, _: Address| -> BigInt { panic!("unexpected eth_call") };
+        let absolutes =
+            absolute_values(&config, block, pocket, no_balance_read, no_allowance_read).unwrap();
+        merged_in_ordinal_order(
+            BlockBalanceDeltas { balance_deltas: deltas },
+            BlockBalanceDeltas { balance_deltas: absolutes },
+        )
+        .filter(|(_, entry)| entry.token == ALLOWANCE_TOKEN)
+        .fold(BigInt::from(before), |value, (op, entry)| {
+            let amount = BigInt::from_signed_bytes_be(&entry.delta);
+            match op {
+                Op::Add => value + amount,
+                Op::Set => amount,
+            }
+        })
+    }
+
+    /// Within a block, the pocket's approvals and the PSM's spends apply in log order: a spend
+    /// after an approval reduces the approved value, and an approval after a spend replaces it.
+    #[rstest]
+    #[case::approval_then_spend(
+        vec![approval_log(USDC, NEW_POCKET, PSM, 500, 11), withdraw_log(USDC, USER, USER, 200, 12)],
+        300
+    )]
+    #[case::spend_then_approval(
+        vec![withdraw_log(USDC, USER, USER, 200, 11), approval_log(USDC, NEW_POCKET, PSM, 500, 12)],
+        500
+    )]
+    #[case::spends_only(
+        vec![withdraw_log(USDC, USER, USER, 200, 11), swap_log(USDS, USDC, USER, USER, 9, 9, 12)],
+        791
+    )]
+    fn test_allowance_events_apply_in_log_order(#[case] logs: Vec<Log>, #[case] expected: i64) {
+        let later = block(30_000_000, vec![tx(hash(5), 1, 10, 19, logs)]);
+        assert_eq!(allowance_after(&later, 1000), BigInt::from(expected));
     }
 
     #[test]

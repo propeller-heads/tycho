@@ -131,6 +131,61 @@ pub(crate) fn pocket_set_log(old: [u8; 20], new: [u8; 20], amount: u128, ordinal
     pocket_set_log_from(PSM, old, new, amount, ordinal)
 }
 
+/// A PSM3 event logged by the Base PSM with three indexed addresses, as `Swap`, `Deposit` and
+/// `Withdraw` have, and `data` as its unindexed words.
+fn psm_log(topic0: [u8; 32], indexed: [[u8; 20]; 3], data: Vec<Vec<u8>>, ordinal: u64) -> Log {
+    let mut topics = vec![topic0.to_vec()];
+    topics.extend(indexed.map(address_topic));
+    Log { address: PSM.to_vec(), topics, data: data.concat(), ordinal, ..Default::default() }
+}
+
+/// PSM3 `Swap(address indexed assetIn, address indexed assetOut, address sender, address indexed
+/// receiver, uint256 amountIn, uint256 amountOut, uint256 referralCode)` logged by the Base PSM,
+/// with referral code 0. The topic is
+/// `cast keccak "Swap(address,address,address,address,uint256,uint256,uint256)"`.
+pub(crate) fn swap_log(
+    asset_in: [u8; 20],
+    asset_out: [u8; 20],
+    sender: [u8; 20],
+    receiver: [u8; 20],
+    amount_in: u128,
+    amount_out: u128,
+    ordinal: u64,
+) -> Log {
+    let topic0 = hex!("dba43ee9916cb156cc32a5d3406e87341e568126a46815294073ba25c9400246");
+    let data =
+        vec![address_topic(sender), uint_word(amount_in), uint_word(amount_out), uint_word(0)];
+    psm_log(topic0, [asset_in, asset_out, receiver], data, ordinal)
+}
+
+/// PSM3 `Deposit(address indexed asset, address indexed user, address indexed receiver, uint256
+/// assetsDeposited, uint256 sharesMinted)` logged by the Base PSM, minting as many shares as it
+/// deposits. The topic is `cast keccak "Deposit(address,address,address,uint256,uint256)"`.
+pub(crate) fn deposit_log(
+    asset: [u8; 20],
+    user: [u8; 20],
+    receiver: [u8; 20],
+    assets: u128,
+    ordinal: u64,
+) -> Log {
+    let topic0 = hex!("5fe47ed6d4225326d3303476197d782ded5a4e9c14f479dc9ec4992af4e85d59");
+    psm_log(topic0, [asset, user, receiver], vec![uint_word(assets), uint_word(assets)], ordinal)
+}
+
+/// PSM3 `Withdraw(address indexed asset, address indexed user, address indexed receiver, uint256
+/// assetsWithdrawn, uint256 sharesBurned)` logged by the Base PSM, burning as many shares as it
+/// withdraws. The topic is `cast keccak "Withdraw(address,address,address,uint256,uint256)"`.
+pub(crate) fn withdraw_log(
+    asset: [u8; 20],
+    user: [u8; 20],
+    receiver: [u8; 20],
+    assets: u128,
+    ordinal: u64,
+) -> Log {
+    let topic0 = hex!("fbde797d201c681b91056529119e0b02407c7bb96a4a2c75c01fc9667232c8db");
+    psm_log(topic0, [asset, user, receiver], vec![uint_word(assets), uint_word(assets)], ordinal)
+}
+
 /// SSRAuthOracle `SetSUSDSData((uint96 ssr, uint120 chi, uint40 rho))`: a static tuple, encoded
 /// inline as three words. The topic is `cast keccak "SetSUSDSData((uint96,uint120,uint40))"`,
 /// the topic of the oracle's logs on chain (for example in Base tx 0x551fdd26…d689d).
