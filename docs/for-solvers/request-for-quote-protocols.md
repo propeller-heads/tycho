@@ -370,45 +370,33 @@ The priority-fee values above were measured on Base at block 64,740,000. `PropVa
 {% endhint %}
 
 {% hint style="warning" %}
-**Efficient PropAMM: approved makers and gas**
+**Efficient PropAMM: approved makers, settings and gas**
 
 Anyone can reserve a listing and post quotes to it. The feed serves a listing only when you approve its maker's desk contract through `EfficientPropFeedBuilder::with_approved_desks` or `with_approved_desks_url` (`{"chainId": 1, "updatedAt": <Unix seconds>, "desks": ["0x…"]}`). A fresh remote list replaces the static desk set for up to ten minutes. A feed built without either serves no books, and an unreadable remote list adds no desks.
 
-`PropAMMFront` is live on Ethereum and BNB Chain behind the proxy `0x0000000000aA12e24c43369A03A4b916D3Cd7CED`. `EfficientPropFeedBuilder::ethereum` and `EfficientPropFeedBuilder::bnb` name each chain's proxy, factory, and implementation, and pin the implementation's code hash: add an RPC URL, at least one state URL (`state_urls`), your approved desks, and the gas of any listing the crate has no figure for. The BNB Chain preset names two implementations, the second the one that replaces the first, so a feed built from it runs on when the front changes from one to the other. On Ethereum also call `without_fallback_router()`, because the default fallback path does not build yet (see the Ethereum notes below):
+Approving a desk means trusting the pools it binds to. A pool's operator can change its hook or price source after a delay. A fill may then revert, at the cost of its gas, or pay less than quoted, never less than the taker's minimum.
+
+A new pool, pair, lender, price source or safety hook, and an upgrade of a front, need no change on your side. Two things do:
+
+* **A new maker:** approve its desk contract.
+* **A later version of the pool contract:** the feed serves pools of version 5. Name a later version with `pool_versions_read_as_5` where it keeps version 5's views and swap interface; otherwise it needs a new release of the crate.
+
+The feed runs on Ethereum, BNB Chain, Base, Arbitrum and Robinhood. The front and its listing-door factory have one address on every chain, which the feed knows, so you set the chain in the book configuration, an RPC URL of that chain and your approved desks:
 
 ```rust
-let feed = EfficientPropFeedBuilder::ethereum(book_config, rpc_url)
-    .state_urls([state_url])
-    .without_fallback_router()
+let feed = EfficientPropFeedBuilder::new(book_config, rpc_url)
+    .with_approved_desks([desk])
+    .state_urls([state_url]) // on Ethereum and BNB Chain only
     .build()?;
 ```
 
-Base, Arbitrum, and Robinhood have no preset. Pass `EfficientPropFeedBuilder::new` that chain's whole deployment, with no quote layout and no state URL:
+`PropAMMFront` (`0x0000000000aA12e24c43369A03A4b916D3Cd7CED`) is live on Ethereum and BNB Chain, and not deployed yet on Base, Arbitrum and Robinhood: there, every poll fails and says so.
 
-```rust
-let deployment = EfficientPropDeployment {
-    quote_layout: None,
-    front,
-    factory,
-    cell_codehash: Some(cell_codehash),
-    implementations: vec![implementation],
-};
-let feed = EfficientPropFeedBuilder::new(book_config, rpc_url, deployment).build()?;
-```
+Two lists narrow what the feed serves, and restrict nothing when left empty: the `implementations` of an `EfficientPropDeployment` given to `with_deployment` names the front implementations you accept, and a front on another ends the feed; `approved_price_sources` names the price sources a listing may read.
 
-Set `cell_codehash` to the hash that chain's front answers from `CELL_CODEHASH()`, any 32 bytes but zero: the feed does not build without it and ends if the front answers another. A front whose desks use another storage layout needs a new release of the crate, whatever the hash says. On Ethereum and BNB Chain the feed refuses any hash but `0x531dbe74…`, which the presets set.
+The feed always skips tokenized-stock pairs, listings of credit mode 3, and pools whose compliance hook screens who swaps.
 
-Neither preset approves a price source: approve each audited source with `approved_price_sources`.
-
-Base (200 ms blocks, `clockMode == 2` via BaseTime), Arbitrum (variable sub-second blocks, `clockMode == 0`), and Robinhood (variable sub-second blocks, `clockMode == 0`) read no quote contract and reject state URLs. BNB Chain runs 450 ms blocks and supports both `clockMode == 0` (whole seconds) and `clockMode == 3` (the BEP-706 `0x70` millisecond precompile via `prevRandao` overrides). `EfficientPropFeedBuilder::bnb()` adds `BNB_USD1` beside BNB Chain's curated stablecoins; callers building via `EfficientPropFeedBuilder::new()` load only curated stablecoins unless they add `BNB_USD1` through `usd_quote_tokens`. Tycho configures `PropAMMExecutor` on Ethereum (`0xc196f22d69d41A2B1DbF6ef8d28C09bc2CA4E4fa`) and Base (`0xF30f4c985fCA63913f421F78058031FA6514eF7f`). BNB Chain, Arbitrum, and Robinhood await `PropAMMExecutor` deployment and `executor_addresses.json` entries, so Tycho simulates those books without encoding swaps yet.
-
-The crate's `CLASS_GAS_TABLE` holds one measured class so far: a pool of version 5's hook pair on Ethereum. On the direct path, the feed serves the listings of that class, credit-mode listings charged by their pool's lenders (below), and those whose gas you supply, and skips every other listing. `credit_listing` names one listing's gas. `class_gas` names the gas of every listing of a class, a pool code version and the pair's place in its pool, except credit-mode listings (below) and stock listings, which need their own. A figure in `CLASS_GAS_TABLE` takes precedence over yours for the same class.
-
-A listing of credit mode 1 or 2 on its pool's hook pair needs no gas from you: the feed charges it by its pool's lenders, which it reads on chain with every sample. The crate's `CREDIT_GAS_TABLE` holds Morpho Blue's figures on Ethereum and Venus's on BNB Chain, for pools of version 5, and `class_credit_gas` adds those of another lender. Where a lender to the listing's pair has no figure, the feed quotes only the sizes the pool's own tokens pay. Gas you name in `credit_listing` replaces the lenders' for that listing. The figures were measured on a pool's hook pair; a pair past it needs its own entry, and so do credit mode 3, stock listings, and pools of a version with no figure.
-
-A pool can have safety hooks, which every fill runs. The feed skips a pool with one unless you approve every hook it names with `approved_safety_hooks`, which takes each hook's address and the most gas it adds to a fill. The feed adds those figures to the gas of the pool's class or lenders, and never to gas you name through `credit_listing`. It always skips a pool whose compliance hook screens swaps.
-
-The feed serves pools of code versions 1, 2, 3 and 5 and skips the rest. For a later pool build that keeps version 5's views and swap interface, name its version with `pool_versions_read_as_5`.
+Tycho configures `PropAMMExecutor` on Ethereum (`0xc196f22d69d41A2B1DbF6ef8d28C09bc2CA4E4fa`) and Base (`0xF30f4c985fCA63913f421F78058031FA6514eF7f`). BNB Chain, Arbitrum, and Robinhood await its deployment and their `executor_addresses.json` entries: until then Tycho simulates those books without encoding swaps.
 {% endhint %}
 
 {% hint style="warning" %}
@@ -428,26 +416,27 @@ A listing door never takes part of an input. If you send more than the listing h
 
 A listing door used as a later hop receives whatever the previous hop pays. If that hop pays more than you planned, the amount can exceed what the listing has left. Size such a hop below the limit by at least the positive slippage you expect.
 
-A pool asks each of its safety hooks for a limit inside the view the quote rests on, so a tripped hook makes the door quote nothing. On a pool whose hooks you approved, a fill can still revert after a good quote in two cases: a hook trips, or its limit is used up, after the read; or the fill alone loses the pool more than a hook's own hard limit, which the hook's view doesn't show. Either costs you a reverted transaction, never funds.
+A pool can have safety hooks, which every fill runs. The pool asks each for a limit inside the view the quote rests on, so a tripped hook makes the door quote nothing. A fill can still revert after a good quote: a hook trips, or its limit is used up, after the read, or a hook refuses a fill its own view allows. Each such fill costs you a reverted transaction, never funds.
 {% endhint %}
 
 {% hint style="warning" %}
 **Efficient PropAMM: fills that borrow, and gas limits**
 
-A credit-mode listing fills larger sizes through its pool's credit route, which borrows or repays at its lender inside the swap. Routed fills consume several times the gas of custody fills. The simulator charges each fill its path's figure, yours from `credit_listing` or the one held for the pool's lenders, while actual routed gas varies with pool state.
+A credit-mode listing fills sizes past its pool's own tokens through the pool's lender, which borrows or repays inside the swap. The simulator charges every swap one of two fixed figures, the same on every pool and chain:
 
-Those gas figures measure transaction cost after refunds, not the gas limit required to execute. A fill uses the net figure plus its refund before the transaction ends, and forwards gas across three contracts that each hold back 1/64th. Give every listing-door route a gas limit well above its estimate plus refunds so the swap does not run out of gas.
+| A fill that | Gas charged | It can cost more, up to |
+|---|---|---|
+| the pool pays from its own tokens | 96,744 | +70,426 |
+| goes through the pool's lender | 477,872 | +154,720 on Morpho Blue, +1,741,363 on Venus |
 
-Each book attaches up to two static attributes beside per-swap charges whenever measured or configured figures support them:
+Each figure is the least first fill in a fresh block measured of its kind, after refunds, so no swap is charged more than such a fill costs. Safety hooks are not in them: with one to three of them, a fill from the pool's own tokens cost 274,879 to 509,612. No fill was measured on Base, Arbitrum or Robinhood: in the contracts' own tests, the same kind of fill costs 7,000 to 8,000 more gas on the build those chains run.
 
-* **`expected_gas`**: reports the custody fill cost in the charge's units (or, through the fallback router, at least the door's branch). A direct credit-mode listing omits `expected_gas` because each swap already charges its own path's figure.
-* **`gas_limit_addition`**: reports the single-swap gas-limit addition—the dearest fill before refunds, plus 19,200 for a receiver that holds none of the output token (the Tycho Router holds none), plus 25% headroom on both. A non-credit listing sizes this from its custody fill plus the 19,900 refund, or from the fifth `credit_listing` figure when larger. A credit-mode listing sizes it from its dearest measured fill before refunds, even on custody-only books, because an earlier fill in the same block can force a custody-sized trade onto the credit route. You supply that figure as the fifth in `credit_listing`, or the crate's table holds it for the pool's lenders; with neither, or with a lender that has no figure, the book omits the attribute. The feed refuses any fifth figure below the dearest of the four charges plus 19,900.
+**Never size a gas limit from those figures.** A fill uses its refund before the transaction ends, and each nested call holds back 1/64 of the gas it is given. Every book names what one swap adds to a transaction's gas limit in the static attribute `gas_limit_addition`: 3,500,000, the dearest fill measured (2,305,335 before refunds) and half of it. A book whose swaps all cost the same also reports that figure as `expected_gas`; a credit-mode listing omits it. Neither attribute covers your fallback pool.
 
-A listing without measured figures omits both attributes through the fallback router, and neither attribute covers your fallback pool. On a credit-mode listing, always size transaction gas limits from the route's pre-refund gas.
+The feed quotes past the pool's own tokens only where the pool has an open lender for the pair, and only as far as the door answers at the read:
 
-Leave `CreditGas::route` as `None` for a credit-mode listing whose route you have not measured. The feed then quotes only sizes the pool's own balance pays at the read. If another fill takes that balance before your swap lands, the swap reverts while the listing's credit path is off, and costs more gas than the simulator charged while it is on.
-
-The feed quotes past custody only as far as the door answers at the read. A buy past custody that repays pool debt quotes only while the pool carries debt and reverts (`NotEnoughDepth`) once the pool owes nothing.
+* **Another fill can come first.** If it takes the pool's own tokens before your swap lands, your swap goes through the lender at more gas, or reverts if the listing's credit path is off. If it repays the debt your swap would have repaid, the door can refuse the size (`NotEnoughDepth`) and your swap reverts.
+* **Lista's Moolah market refuses small loans.** The feed quotes a pool that borrows there from its own tokens only.
 {% endhint %}
 
 {% hint style="warning" %}
@@ -457,9 +446,9 @@ On Ethereum, makers land updates only inside builder blocks. A listing door fill
 
 Send Ethereum listing-door routes only to builders carrying the makers' updates and only for the block in `valid_from_block`. Each side stops quoting at its last block's timestamp minus a 1 s landing allowance (`bid_valid_until_ms` and `ask_valid_until_ms`), refusing stale routes before submission. Isolate listing doors in dedicated routes whenever you cannot absorb `NoWord` reverts.
 
-BNB Chain follows the same builder model once makers list there: updates land through the BAP-710 block door, so target the builder carrying those updates for `valid_from_block`. Blocks arrive every 450 ms (supporting both `clockMode == 0` whole seconds and `clockMode == 3` BEP-706 milliseconds), and each side quotes until the head's milliseconds plus 450 ms (900 ms with carry) minus a 100 ms landing allowance.
+BNB Chain follows the same builder model: send a route only to the builder that carries the makers' updates, for the block in `valid_from_block`. Blocks arrive every 450 ms, and each side quotes until the head's milliseconds plus 450 ms (900 ms with carry) minus a 100 ms landing allowance.
 
-On Ethereum, the feed defaults to publishing books as `fallback:pamm:efficient_prop` through `PropAMMFallbackRouter`, which falls back to the pool you supply in `user_data` instead of reverting when the door refuses or underquotes. Because no fallback gas measurements exist on the current front yet, building with the fallback router fails with `fallback charge is unmeasured for this build`. Credit-mode listings always publish direct as `pamm:efficient_prop` so the fallback router never runs their credit route twice. Calling `EfficientPropFeedBuilder::without_fallback_router()` publishes every Ethereum listing direct as `pamm:efficient_prop`. Base, BNB Chain, Arbitrum, and Robinhood publish direct.
+The feed publishes every listing direct, as `pamm:efficient_prop`. On Ethereum, `EfficientPropFeedBuilder::with_fallback_router` publishes books as `fallback:pamm:efficient_prop` through `PropAMMFallbackRouter`, which runs the pool you supply in `user_data` instead of reverting when the door refuses or underquotes. That path has no gas measurements on the current front yet, so building with it fails with `fallback charge is unmeasured for this build`. Credit-mode listings publish direct in either case, so that the router never runs their credit route twice.
 {% endhint %}
 
 ## pAMM Price Level Stream
