@@ -2,9 +2,9 @@
 
 ## v0.1.3
 
-- Declare `map_components`' output as `BlockTransactionProtocolComponents`, the type the module
-  returns. The manifest still named `GroupedTransactionProtocolComponents`, which the protos no
-  longer define, so `substreams pack` refused the package.
+- Declare the output types the modules return: `BlockTransactionProtocolComponents` for
+  `map_components` and `BlockBalanceDeltas` for `map_relative_balances`. The manifest named
+  messages the protos no longer define, so `substreams pack` refused the package.
 
 ## v0.1.2
 

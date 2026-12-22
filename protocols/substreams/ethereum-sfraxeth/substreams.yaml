@@ -64,7 +64,7 @@ modules:
       - store: store_reward_cycles
         mode: deltas
     output:
-      type: proto:tycho.evm.v1.BalanceDeltas
+      type: proto:tycho.evm.v1.BlockBalanceDeltas
 
   - name: store_balances
     kind: store
