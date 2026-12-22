@@ -637,8 +637,9 @@ mod tests {
 
     #[test]
     fn missing_account_is_named() {
-        let (pool, plugin) = (Address::repeat_byte(0xA7), Address::repeat_byte(0xA8));
-        let unloaded = Address::repeat_byte(0xA6);
+        // Addresses no other test loads: every test shares one engine database.
+        let (pool, plugin) = (Address::repeat_byte(0xD1), Address::repeat_byte(0xD2));
+        let unloaded = Address::repeat_byte(0xD3);
         // PUSH20 unloaded, BALANCE, POP: reads an account the DB does not hold.
         let mut code = vec![0x73];
         code.extend_from_slice(unloaded.as_slice());
