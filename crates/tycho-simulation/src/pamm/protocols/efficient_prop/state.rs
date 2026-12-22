@@ -1248,6 +1248,7 @@ impl ProtocolSim for EfficientPropState {
 #[cfg(test)]
 mod tests {
     use alloy::primitives::{address, Address, U256};
+    use num_traits::ToPrimitive;
     use rstest::rstest;
 
     use super::*;
@@ -1731,7 +1732,8 @@ mod tests {
         assert!(matches!(buy, Err(SimulationError::RecoverableError(_))), "{buy:?}");
     }
 
-    /// The door refuses a size it cannot fill whole: the state hands back the most it fills.
+    /// The door refuses a size it cannot fill whole: the state hands back its limit, a margin
+    /// under the most it fills, in its text and in the partial result alike.
     #[test]
     fn a_size_past_the_largest_is_refused_with_the_most_the_listing_fills() {
         let state = named_state();
@@ -1740,10 +1742,11 @@ mod tests {
             .get_amount_out(amount(2_000_000_000_000_000_000), &weth(), &usdc())
             .unwrap_err();
 
-        let SimulationError::InvalidInput(_, Some(partial)) = &error else {
+        let SimulationError::InvalidInput(message, Some(partial)) = &error else {
             panic!("expected the most the listing fills, got {error:?}");
         };
-        assert_eq!(partial.amount, amount(2_990_000_000));
+        assert!(message.contains("consumed amount: 999900000000000000"), "{message}");
+        assert_eq!(partial.amount, amount(2_989_701_799));
     }
 
     #[test]
@@ -1789,21 +1792,127 @@ mod tests {
             .is_err());
     }
 
+    /// The limit is 100 parts per million under the largest sample, 1 WETH and 3,010 USDC here,
+    /// and its output what the side quotes for it.
     #[test]
-    fn the_limits_are_the_largest_samples() {
+    fn the_limits_stop_a_margin_short_of_the_largest_samples() {
         let state = weth_usdc_state();
 
         assert_eq!(
             state
                 .get_limits(weth().address, usdc().address)
                 .unwrap(),
-            (amount(1_000_000_000_000_000_000), amount(2_990_000_000))
+            (amount(999_900_000_000_000_000), amount(2_989_701_799))
         );
         assert_eq!(
             state
                 .get_limits(usdc().address, weth().address)
                 .unwrap(),
-            (amount(3_010_000_000), amount(1_000_000_000_000_000_000))
+            (amount(3_009_699_000), amount(999_899_994_684_385_382))
+        );
+    }
+
+    /// What the router sends the door for a leg a solver sized to `leg` of `total`: the encoder
+    /// writes the leg's share to the nearest 1/16,777,215 (tycho-execution's
+    /// `percentage_to_uint24`), and the router takes that share of the whole.
+    fn split_leg(leg: &BigUint, total: &BigUint) -> BigUint {
+        const MAX_UINT24: u32 = 16_777_215;
+        let share = leg.to_f64().unwrap() / total.to_f64().unwrap();
+        let scaled = (share * f64::from(MAX_UINT24)).round() as u32;
+        total * BigUint::from(scaled) / BigUint::from(MAX_UINT24)
+    }
+
+    /// A split leg sized to the limit is filled whichever way the encoder rounds its share. At the
+    /// side's largest size, 1 WETH, each of these shares rounds up, past what the door takes: legs
+    /// of 3.4 %, 0.06 % and 0.03 % of their routes.
+    #[rstest]
+    #[case::of_29_weth(29)]
+    #[case::of_1700_weth(1_700)]
+    #[case::of_3200_weth(3_200)]
+    fn a_split_leg_sized_to_the_limit_is_filled(#[case] route: u64) {
+        let state = named_state();
+        let total = amount(1_000_000_000_000_000_000) * BigUint::from(route);
+        let (limit, _) = state
+            .get_limits(weth().address, usdc().address)
+            .unwrap();
+
+        let leg = split_leg(&limit, &total);
+
+        let filled = state.get_amount_out(leg.clone(), &weth(), &usdc());
+        assert!(filled.is_ok(), "{leg} sent for a limit of {limit}: {filled:?}");
+    }
+
+    /// A side sampled at one size has none the margin leaves standing: it publishes no limit.
+    #[test]
+    fn a_side_whose_limit_falls_under_its_smallest_size_publishes_none() {
+        let mut state = named_state();
+        state.bid = Ladder::new(
+            vec![(U256::from(1_000_000_000_000_000_000u128), U256::from(2_990_000_000u64))],
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(
+            state
+                .get_limits(weth().address, usdc().address)
+                .unwrap(),
+            (BigUint::ZERO, BigUint::ZERO)
+        );
+    }
+
+    /// A route sampled at one size quotes nothing just under it, so the limit, and what is handed
+    /// back of a larger amount, is the margin under the largest size custody fills, 0.1 WETH.
+    #[test]
+    fn a_route_sampled_once_hands_out_the_custody_limit() {
+        let mut state = weth_usdc_credit_state();
+        state.bid = Ladder::new(
+            vec![
+                (U256::from(50_000_000_000_000_000u128), U256::from(149_500_000u64)),
+                (U256::from(100_000_000_000_000_000u128), U256::from(299_000_000u64)),
+                (U256::from(250_000_000_000_000_000u128), U256::from(675_000_000u64)),
+            ],
+            Some(2),
+        )
+        .unwrap();
+
+        assert_eq!(
+            state
+                .get_limits(weth().address, usdc().address)
+                .unwrap(),
+            (amount(99_990_000_000_000_000), amount(298_970_099))
+        );
+        let past = state.get_amount_out(amount(1_000_000_000_000_000_000), &weth(), &usdc());
+        let Err(SimulationError::InvalidInput(message, Some(partial))) = &past else {
+            panic!("expected the custody's most handed back, got {past:?}");
+        };
+        assert!(message.contains("consumed amount: 99990000000000000"), "{message}");
+        assert_eq!(partial.amount, amount(298_970_099));
+        assert_eq!(partial.gas, amount(160_877));
+    }
+
+    /// A custody filled at one size has nothing a margin under it to hand back: an amount between
+    /// it and the route is refused with no partial result, and the limit is the route's.
+    #[test]
+    fn a_custody_sampled_once_hands_nothing_back_across_the_step() {
+        let mut state = weth_usdc_credit_state();
+        state.bid = Ladder::new(
+            vec![
+                (U256::from(100_000_000_000_000_000u128), U256::from(299_000_000u64)),
+                (U256::from(250_000_000_000_000_000u128), U256::from(675_000_000u64)),
+                (U256::from(1_000_000_000_000_000_000u128), U256::from(2_700_000_000u64)),
+            ],
+            Some(1),
+        )
+        .unwrap();
+
+        let across = state.get_amount_out(amount(200_000_000_000_000_000), &weth(), &usdc());
+
+        assert!(matches!(across, Err(SimulationError::InvalidInput(_, None))), "{across:?}");
+        assert_eq!(
+            state
+                .get_limits(weth().address, usdc().address)
+                .unwrap(),
+            (amount(999_900_000_000_000_000), amount(2_699_729_999))
         );
     }
 
@@ -1840,12 +1949,14 @@ mod tests {
     /// A credit listing's fills are charged its configured gas by path: a bid inside custody the
     /// custody figure, a larger bid the route's, the ask (all inside custody here) the custody
     /// figure buying base, and the most the bid fills, handed back, the route's. A bid between
-    /// the two is refused with the custody's most handed back, at the custody's gas. The largest
-    /// size custody fills, each side, is charged [`LAST_CUSTODY_FILL_REFUND`] less: it may take
-    /// the pool's whole balance, which earns its transaction that much more back.
+    /// the two is refused with a margin under the custody's most handed back, at the custody's
+    /// gas. The largest size custody fills, each side, is charged [`LAST_CUSTODY_FILL_REFUND`]
+    /// less: it may take the pool's whole balance, which earns its transaction that much more
+    /// back. A size the margin under it leaves some of the balance, and is not.
     #[rstest]
     #[case::a_custody_bid(50_000_000_000_000_000, true, Some(160_877))]
     #[case::a_custody_chord(75_000_000_000_000_000, true, Some(160_877))]
+    #[case::the_custody_bid_handed_back(99_990_000_000_000_000, true, Some(160_877))]
     #[case::the_largest_custody_bid(100_000_000_000_000_000, true, Some(151_277))]
     #[case::a_routed_bid(250_000_000_000_000_000, true, Some(610_501))]
     #[case::a_routed_chord(500_000_000_000_000_000, true, Some(610_501))]
@@ -1871,8 +1982,9 @@ mod tests {
                     panic!("expected the custody's most handed back, got {result:?}");
                 };
                 assert!(message.contains("credit route"), "{message}");
-                assert!(message.contains("consumed amount: 100000000000000000"), "{message}");
-                assert_eq!(partial.gas, amount(151_277));
+                assert!(message.contains("consumed amount: 99990000000000000"), "{message}");
+                assert_eq!(partial.amount, amount(298_970_099));
+                assert_eq!(partial.gas, amount(160_877));
             }
         }
     }
@@ -1999,7 +2111,7 @@ mod tests {
         let SimulationError::InvalidInput(_, Some(partial)) = most else {
             panic!("expected the most the listing fills, got {most:?}");
         };
-        assert_eq!(partial.amount, amount(2_700_000_000));
+        assert_eq!(partial.amount, amount(2_699_729_999));
         assert_eq!(partial.gas, amount(610_501));
         assert_eq!(smallest.gas, amount(187_000));
     }
@@ -2194,6 +2306,32 @@ mod tests {
             .is_err());
     }
 
+    /// A side whose limit clears the trade-price limit returns it, the size `get_limits`
+    /// publishes: the ask sells at 3,010 USDC per WETH and the price asked is a thousandth worse,
+    /// and the credit bid's route pays 2,700 USDC per WETH and the price asked is 2,699.
+    #[test]
+    fn query_pool_swap_returns_the_sides_limit_where_it_clears() {
+        let ask = named_state()
+            .query_pool_swap(&QueryPoolSwapParams::new(
+                usdc(),
+                weth(),
+                trade_limit(999_000_000_000_000_000, 3_010_000_000, None, None),
+            ))
+            .unwrap();
+        assert_eq!(ask.amount_in(), &amount(3_009_699_000));
+        assert_eq!(ask.amount_out(), &amount(999_899_994_684_385_382));
+
+        let route = weth_usdc_credit_state()
+            .query_pool_swap(&QueryPoolSwapParams::new(
+                weth(),
+                usdc(),
+                trade_limit(2_699_000_000, 1_000_000_000_000_000_000, None, None),
+            ))
+            .unwrap();
+        assert_eq!(route.amount_in(), &amount(999_900_000_000_000_000));
+        assert_eq!(route.amount_out(), &amount(2_699_729_999));
+    }
+
     /// A concave ladder resolves the exact largest integer input clearing the trade limit:
     /// `amount_in` clears the limit and `amount_in + 1` does not.
     #[test]
@@ -2277,8 +2415,8 @@ mod tests {
         assert_eq!(in_route.amount_in(), &amount(1_000_000_000_000_000_000));
         assert_eq!(in_route.amount_out(), &amount(2_700_000_000));
 
-        // Limit 2,800 USDC/WETH fails route (2,700) and clears custody top (2,990 at 0.10 WETH)
-        // without probing the unquoted (0.10, 0.25) gap.
+        // Limit 2,800 USDC/WETH fails route (2,700) and clears custody (2,990) to the margin under
+        // its top, 0.10 WETH, without probing the unquoted (0.10, 0.25) gap.
         let in_custody = state
             .query_pool_swap(&QueryPoolSwapParams::new(
                 weth(),
@@ -2286,8 +2424,8 @@ mod tests {
                 trade_limit(2_800_000_000, 1_000_000_000_000_000_000, None, None),
             ))
             .unwrap();
-        assert_eq!(in_custody.amount_in(), &amount(100_000_000_000_000_000));
-        assert_eq!(in_custody.amount_out(), &amount(299_000_000));
+        assert_eq!(in_custody.amount_in(), &amount(99_990_000_000_000_000));
+        assert_eq!(in_custody.amount_out(), &amount(298_970_099));
 
         // Bounds strictly inside the unquoted gap (0.12 .. 0.20 WETH) return InvalidInput.
         let in_gap = state.query_pool_swap(&QueryPoolSwapParams::new(

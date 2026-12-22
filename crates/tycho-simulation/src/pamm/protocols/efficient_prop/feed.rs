@@ -1531,19 +1531,23 @@ mod tests {
             .map(|token| token.address.clone())
             .collect();
         assert_eq!(tokens, [weth().address, usdc().address]);
-        // The bid fills up to 1 WETH at 2,990 and the ask up to 3,010 USDC at 3,010.
-        assert_eq!(
-            book.state
-                .get_limits(weth().address, usdc().address)
-                .unwrap(),
-            (eth(1_000), BigUint::from(2_990_000_000u64))
-        );
-        assert_eq!(
-            book.state
-                .get_limits(usdc().address, weth().address)
-                .unwrap(),
-            (BigUint::from(3_010_000_000u64), eth(1_000))
-        );
+        // The bid fills up to 1 WETH and the ask up to 3,010 USDC. Each limit is 100 parts per
+        // million under that, at the output the book quotes for it.
+        for (sell, buy, limit) in [
+            (weth(), usdc(), 999_900_000_000_000_000u64),
+            (usdc(), weth(), 3_009_699_000),
+        ] {
+            let (most_in, most_out) = book
+                .state
+                .get_limits(sell.address.clone(), buy.address.clone())
+                .unwrap();
+            assert_eq!(most_in, BigUint::from(limit));
+            let quoted = book
+                .state
+                .get_amount_out(most_in, &sell, &buy)
+                .unwrap();
+            assert_eq!(quoted.amount, most_out);
+        }
         let half = book
             .state
             .get_amount_out(eth(500), &weth(), &usdc())
@@ -3221,7 +3225,13 @@ mod tests {
         let SimulationError::InvalidInput(_, Some(partial)) = across else {
             panic!("expected the custody's fill handed back, got {across}");
         };
-        assert_eq!(partial.amount, BigUint::from_bytes_be(&custody_out.to_be_bytes::<32>()));
+        // 100 parts per million under the custody's most.
+        let (handed_back, _) = state
+            .side(SwapDirection::BaseToQuote)
+            .quote(custody_most - custody_most.div_ceil(U256::from(10_000u64)))
+            .unwrap();
+        assert!(handed_back < custody_out);
+        assert_eq!(partial.amount, BigUint::from_bytes_be(&handed_back.to_be_bytes::<32>()));
         let ask = state
             .side(SwapDirection::QuoteToBase)
             .points()
@@ -3741,6 +3751,30 @@ mod tests {
             .component
             .static_attributes
             .contains_key(SWAP_DIRECTIONS_ATTRIBUTE));
+    }
+
+    /// A side that fills at one size alone has nothing a margin under it to hand a solver: it is
+    /// no direction of the book, and its limit, its spot price and what it adds to the book's
+    /// worth agree.
+    #[tokio::test]
+    async fn a_side_that_fills_at_one_size_alone_is_left_out() {
+        let mut listing = FakeListing::weth_usdc(1);
+        listing.bid.min_in = listing.bid.max_in;
+
+        let books = books(FakeNode::new(vec![listing])).await;
+
+        let state = state_of(&books, 1);
+        assert_eq!(state.directions(), vec![(usdc().address, weth().address)]);
+        assert_eq!(
+            state
+                .get_limits(weth().address, usdc().address)
+                .unwrap(),
+            (BigUint::ZERO, BigUint::ZERO)
+        );
+        assert!(state
+            .spot_price(&weth(), &usdc())
+            .is_err());
+        assert_eq!(state.notional_in_quote(), BigUint::from(3_010_000_000u64));
     }
 
     /// Doors the factory has not opened, and contracts at a door's address that name another
@@ -5794,9 +5828,14 @@ mod tests {
             let SimulationError::InvalidInput(_, Some(partial)) = across else {
                 panic!("expected the custody's fill handed back, got {across}");
             };
-            let custody_out = custody.last().unwrap().1;
-            assert_eq!(partial.amount, BigUint::from_bytes_be(&custody_out.to_be_bytes::<32>()));
-            assert_eq!(partial.gas, BigUint::from(151_277u64), "the largest custody size's gas");
+            // 100 parts per million under the custody's most, so none of the refund it may earn.
+            let (handed_back, _) = state
+                .side(SwapDirection::BaseToQuote)
+                .quote(custody_most - custody_most.div_ceil(U256::from(10_000u64)))
+                .unwrap();
+            assert!(handed_back < custody.last().unwrap().1);
+            assert_eq!(partial.amount, BigUint::from_bytes_be(&handed_back.to_be_bytes::<32>()));
+            assert_eq!(partial.gas, BigUint::from(160_877u64), "a custody fill's gas");
             let ask = samples(state, SwapDirection::QuoteToBase);
             assert_eq!(ask, door_quotes(&listing, &ask, false, ETHEREUM_NEXT_TIME));
             assert_eq!(

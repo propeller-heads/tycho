@@ -424,9 +424,10 @@ mod tests {
         assert_eq!(side.quote(u(99)), Err(Refusal::BelowSmallest(u(100))));
         assert_eq!(
             side.quote(u(401)),
+            // 370 + (199 - 16) * 330 / 200 = 671.95, rounded down.
             Err(Refusal::AboveLargest {
-                amount_in: u(400),
-                amount_out: u(700),
+                amount_in: u(399),
+                amount_out: u(671),
                 path: FillPath::Custody
             })
         );
@@ -525,14 +526,15 @@ mod tests {
     }
 
     /// A credit side quotes its custody run and its route run each exactly and along its own
-    /// chords, each with its path, and nothing strictly between the two.
+    /// chords, each with its path, and nothing strictly between the two: there it hands back a
+    /// margin under custody's most, 199 for 190 + (99 - 16) * 180 / 100 = 339.4, rounded down.
     #[rstest]
     #[case::the_smallest_custody_sample(100, Ok((190, FillPath::Custody)))]
     // 190 + (50 - 16) * 180 / 100 = 251.2, rounded down.
     #[case::a_custody_chord(150, Ok((251, FillPath::Custody)))]
     #[case::the_largest_custody_sample(200, Ok((370, FillPath::Custody)))]
-    #[case::just_past_custody(201, Err((200, 370, 400)))]
-    #[case::just_short_of_the_route(399, Err((200, 370, 400)))]
+    #[case::just_past_custody(201, Err((199, 339, 400)))]
+    #[case::just_short_of_the_route(399, Err((199, 339, 400)))]
     #[case::the_smallest_routed_sample(400, Ok((600, FillPath::Route)))]
     // 600 + (200 - 16) * 500 / 400 = 830: the route run's first stretch is judged on its own.
     #[case::a_route_chord(600, Ok((830, FillPath::Route)))]
@@ -569,14 +571,15 @@ mod tests {
         assert_eq!(side.quote(u(1_200)), Ok((u(844), FillPath::Route)));
     }
 
-    /// Past the largest sample, the most the side fills is handed back with that sample's path.
+    /// Past the largest sample, a margin under the most the side fills is handed back with that
+    /// fill's path: 1,100 + (799 - 16) * 900 / 800 = 1,980.9, rounded down.
     #[test]
     fn the_most_a_credit_side_fills_carries_its_path() {
         assert_eq!(
             stepped().quote(u(1_601)),
             Err(Refusal::AboveLargest {
-                amount_in: u(1_600),
-                amount_out: u(2_000),
+                amount_in: u(1_599),
+                amount_out: u(1_980),
                 path: FillPath::Route
             })
         );
