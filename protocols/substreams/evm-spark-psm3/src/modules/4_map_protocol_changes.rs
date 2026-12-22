@@ -284,15 +284,20 @@ fn protocol_changes(
         .collect())
 }
 
-/// The amount of a `store_component_balances` value. `store_value` is the `set_sum` store's
-/// `<set|sum>:<decimal>`. Fails when the value is not UTF-8, has no `:`, or its amount is not a
-/// decimal integer.
+/// The amount of a `store_component_balances` value: `set:<decimal>` or `sum:<decimal>` as written
+/// in the current segment, or the bare `<decimal>` Substreams leaves once it has merged the store
+/// (as `ethereum-uniswap-v4/foreign-events` parses it). Fails when the value is not UTF-8, carries
+/// another policy prefix, or its amount is not a decimal integer.
 fn store_amount(store_key: &str, store_value: &[u8]) -> Result<BigInt> {
     let value = std::str::from_utf8(store_value)
         .map_err(|_not_utf8| anyhow!("balance store value of {store_key} is not UTF-8"))?;
-    let (_, amount) = value
-        .split_once(':')
-        .ok_or_else(|| anyhow!("balance store value {value} has no `:` after its policy"))?;
+    let amount = match value.split_once(':') {
+        Some(("set" | "sum", amount)) => amount,
+        Some((policy, _)) => {
+            bail!("balance store value {value} has policy {policy}, not set or sum")
+        }
+        None => value,
+    };
     BigInt::from_str(amount).map_err(|_not_decimal| {
         anyhow!("balance store value {value}: amount is not a decimal integer")
     })
@@ -782,7 +787,10 @@ mod tests {
     }
 
     #[rstest]
-    #[case::no_policy(b"1000".as_slice(), "balance store value 1000 has no `:` after its policy")]
+    #[case::other_policy(
+        b"add:7".as_slice(),
+        "balance store value add:7 has policy add, not set or sum"
+    )]
     #[case::not_decimal(
         b"set:abc".as_slice(),
         "balance store value set:abc: amount is not a decimal integer"
@@ -799,6 +807,19 @@ mod tests {
                 .to_string(),
             expected
         );
+    }
+
+    #[rstest]
+    #[case::set(b"set:7".as_slice(), 7)]
+    #[case::sum(b"sum:-42".as_slice(), -42)]
+    // A merged set_sum store holds the bare number.
+    #[case::merged(b"1000".as_slice(), 1000)]
+    fn test_store_amount_reads_segment_and_merged_values(
+        #[case] value: &[u8],
+        #[case] expected: i64,
+    ) {
+        let key = balance_key(ID, &USDS);
+        assert_eq!(store_amount(&key, value).unwrap(), BigInt::from(expected));
     }
 
     #[test]
