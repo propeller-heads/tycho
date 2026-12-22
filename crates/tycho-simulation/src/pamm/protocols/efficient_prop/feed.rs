@@ -5,6 +5,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     future::Future,
     net::IpAddr,
+    num::NonZeroU64,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
@@ -338,6 +339,14 @@ impl EfficientPropFeedBuilder {
         figures: impl IntoIterator<Item = (u32, PairPlace, DirectionGas)>,
     ) -> Self {
         self.class_gas = figures.into_iter().collect();
+        self
+    }
+
+    /// The safety hooks a pool may have and its listings be quoted.
+    pub fn approved_safety_hooks(
+        self,
+        _hooks: impl IntoIterator<Item = (Bytes, NonZeroU64)>,
+    ) -> Self {
         self
     }
 
@@ -4311,6 +4320,188 @@ mod tests {
         assert_eq!(quoted_by(&source).await, both);
     }
 
+    /// Three safety hooks of a pool in the tests, which [`approved_hooks`] approves.
+    const HOOKS: [Address; 3] =
+        [Address::repeat_byte(0x51), Address::repeat_byte(0x52), Address::repeat_byte(0x53)];
+
+    /// [`HOOKS`], adding 10,000, 20,000 and 30,000 gas to a fill at the most.
+    fn approved_hooks() -> [(Bytes, NonZeroU64); 3] {
+        let [first, second, third] = HOOKS;
+        [(first, 10_000), (second, 20_000), (third, 30_000)].map(hook_gas)
+    }
+
+    /// `hook` adding `gas` to a fill, as the builder takes it.
+    fn hook_gas((hook, gas): (Address, u64)) -> (Bytes, NonZeroU64) {
+        (bytes(hook), gas.try_into().unwrap())
+    }
+
+    /// Listing `id` on a pool of the current version with the safety hooks `hooks`.
+    fn hooked(id: u32, hooks: &[Address]) -> FakeListing {
+        FakeListing { safety_hooks: hooks.to_vec(), ..FakeListing::weth_usdc(id) }
+    }
+
+    /// A builder of the fake front on Base approving [`HOOKS`], which charges a pool of the
+    /// current version by its class.
+    fn hooks_builder(node_url: String) -> EfficientPropFeedBuilder {
+        unnamed_builder(node_url)
+            .class_gas([class_of(5)])
+            .approved_safety_hooks(approved_hooks())
+    }
+
+    /// A pool of the current version with three safety hooks, none screening a swap, is left out
+    /// with no setting and with either of the two it needs alone. It is quoted once its three
+    /// hooks and its class's figure are named, charged that figure and the three hooks' on top.
+    /// Its book's gas limit is sized from that sum, its refund and an empty receiver's write,
+    /// with a quarter on top.
+    #[tokio::test]
+    async fn a_pool_of_three_safety_hooks_is_quoted_once_they_and_its_class_are_named() {
+        let server = FakeNode::new(vec![hooked(1, &HOOKS)])
+            .spawn()
+            .await;
+        let unnamed = || unnamed_builder(server.url());
+
+        for short in [
+            unnamed(),
+            unnamed().class_gas([class_of(5)]),
+            unnamed().approved_safety_hooks(approved_hooks()),
+        ] {
+            assert_eq!(quoted_by(&known_source(short)).await, ids([]));
+        }
+
+        let source = known_source(hooks_builder(server.url()));
+        let books = source.fetch().await.unwrap().books;
+
+        assert_eq!(ids_of(&books), ids([1]));
+        assert_eq!(least_charges(state_of(&books, 1)), [160_000u64, 162_000].map(BigUint::from));
+        let attributes = &books[&id(1).to_string()]
+            .component
+            .static_attributes;
+        for (attribute, gas) in
+            [(EXPECTED_GAS_ATTRIBUTE, 162_000u64), (GAS_LIMIT_ADDITION_ATTRIBUTE, 251_375)]
+        {
+            assert_eq!(
+                attributes.get(attribute),
+                Some(&Bytes::from(U256::from(gas).to_be_bytes_trimmed_vec())),
+                "{attribute}"
+            );
+        }
+    }
+
+    /// Every safety hook a pool names must be approved: with one of three that is not, its
+    /// listing is left out, its gas named or not. A listing named its own gas is charged that and
+    /// nothing for its pool's hooks, and a hook a pool names twice is charged once.
+    #[tokio::test]
+    async fn a_listing_is_quoted_only_where_every_safety_hook_of_its_pool_is_approved() {
+        let [first, second, _] = HOOKS;
+        let node = FakeNode::new(vec![
+            hooked(1, &[first, first]),
+            hooked(2, &[first, second, HOOK]),
+            hooked(3, &[first, second, HOOK]),
+            hooked(4, &HOOKS),
+        ]);
+        let server = node.spawn().await;
+        let builder = hooks_builder(server.url())
+            .credit_listing(3, named_gas())
+            .credit_listing(4, named_gas());
+
+        let books = known_source(builder)
+            .fetch()
+            .await
+            .unwrap()
+            .books;
+
+        assert_eq!(ids_of(&books), ids([1, 4]));
+        assert_eq!(least_charges(state_of(&books, 1)), [110_000u64, 112_000].map(BigUint::from));
+        assert_eq!(least_charges(state_of(&books, 4)), [95_825u64, 96_239].map(BigUint::from));
+    }
+
+    /// A compliance hook that screens a swap leaves a pool's listing out though every safety hook
+    /// of the pool is approved, and the compliance hook with them.
+    #[rstest]
+    #[case::the_caller(SWAP_CALLER)]
+    #[case::the_recipient(SWAP_RECIPIENT)]
+    #[tokio::test]
+    async fn a_hook_screening_swaps_is_refused_whatever_hooks_are_approved(#[case] mask: u8) {
+        let mut screened = hooked(2, &HOOKS);
+        screened.compliance = (HOOK, mask, FULL);
+        let server = FakeNode::new(vec![hooked(1, &HOOKS), screened])
+            .spawn()
+            .await;
+        let approved = approved_hooks()
+            .into_iter()
+            .chain([hook_gas((HOOK, 1))]);
+
+        let source = known_source(hooks_builder(server.url()).approved_safety_hooks(approved));
+
+        assert_eq!(quoted_by(&source).await, ids([1]));
+    }
+
+    /// With hooks approved, a pool is still quoted only where its `safetyHooks()` answers whole:
+    /// a call that failed, fewer or more words than its count says, an array placed elsewhere or
+    /// a hook that is no address leaves its listing out, and no other.
+    #[rstest]
+    #[case::failing(None)]
+    #[case::empty(Some(Vec::new()))]
+    #[case::fewer_than_counted(Some(answer(&[word(32), word(2), hook_word(0)])))]
+    #[case::more_than_counted(Some(answer(&[word(32), word(1), hook_word(0), hook_word(1)])))]
+    #[case::counted_past_any_answer(Some(answer(&[word(32), U256::MAX, hook_word(0)])))]
+    #[case::placed_elsewhere(Some(answer(&[word(64), word(0), word(1), hook_word(0)])))]
+    #[case::no_address(Some(answer(&[word(32), word(1), hook_word(0) | (word(1) << 160)])))]
+    #[tokio::test]
+    async fn an_approved_hook_is_read_only_from_a_whole_answer(#[case] answered: Option<Vec<u8>>) {
+        let mut odd = hooked(2, &HOOKS);
+        odd.pool_answers = vec![(PoolView::SafetyHooks, answered)];
+        let server = FakeNode::new(vec![hooked(1, &HOOKS), odd])
+            .spawn()
+            .await;
+
+        let source = known_source(hooks_builder(server.url()));
+
+        assert_eq!(quoted_by(&source).await, ids([1]));
+    }
+
+    /// The word of the hook at `index` of [`HOOKS`], as a pool answers it.
+    fn hook_word(index: usize) -> U256 {
+        U256::from_be_slice(HOOKS[index].as_slice())
+    }
+
+    /// A pool's hooks are read at every poll though they are approved: a hook its owner adds
+    /// that is not approved ends its listing's quote at the next poll, until it is gone.
+    #[tokio::test]
+    async fn a_hook_added_to_an_approved_pool_ends_the_listings_quote_at_the_next_poll() {
+        let node = Arc::new(Mutex::new(FakeNode::new(vec![hooked(1, &HOOKS)])));
+        let server = FakeNode::spawn_shared(Arc::clone(&node)).await;
+        let source = known_source(hooks_builder(server.url()));
+
+        assert_eq!(quoted_by(&source).await, ids([1]));
+
+        node.lock().unwrap().listings[0]
+            .safety_hooks
+            .push(HOOK);
+        assert_eq!(quoted_by(&source).await, ids([]));
+
+        node.lock().unwrap().listings[0]
+            .safety_hooks
+            .pop();
+        assert_eq!(quoted_by(&source).await, ids([1]));
+    }
+
+    /// The builder refuses an approved safety hook it cannot read or charge: the zero address, no
+    /// address, one named twice and a figure over 8,000,000. A zero figure cannot be written.
+    #[rstest]
+    #[case::the_zero_address(vec![hook_gas((Address::ZERO, 1))], "zero address")]
+    #[case::no_address(vec![(Bytes::from(vec![0x51; 19]), NonZeroU64::MIN)], "not an address")]
+    #[case::named_twice(vec![hook_gas((HOOK, 1)), hook_gas((HOOK, 2))], "named twice")]
+    #[case::over_the_most(vec![hook_gas((HOOK, 8_000_001))], "over 8,000,000")]
+    fn the_builder_refuses_a_safety_hook_it_cannot_charge(
+        #[case] hooks: Vec<(Bytes, NonZeroU64)>,
+        #[case] reason: &str,
+    ) {
+        let builder = unnamed_builder("http://node".to_string()).approved_safety_hooks(hooks);
+
+        assert_refused(builder, reason);
+    }
+
     /// A door is where its code lands under the configured factory and its listing id, whatever
     /// the factory's `doorOf` says.
     #[tokio::test]
@@ -8195,6 +8386,37 @@ mod tests {
 
             assert_eq!(served(&books, &listings), [1]);
             assert_eq!(views.load(Ordering::SeqCst), 6);
+        }
+
+        /// A pool whose safety hooks are approved is quoted on Ethereum too, sent direct, and
+        /// charged its class's figure and its hooks' on top.
+        #[tokio::test]
+        async fn an_ethereum_listing_whose_pools_hooks_are_approved_is_charged_their_gas() {
+            let listing = FakeListing { safety_hooks: HOOKS.to_vec(), ..FakeListing::ethereum(1) };
+            let node = FakeNode::ethereum(vec![listing.clone()])
+                .spawn()
+                .await;
+            let state = spawn_state_server(next_map(&[(1, false)])).await;
+            let mut source =
+                EfficientPropFeedBuilder::new(ethereum_config(), node.url(), ethereum_deployment())
+                    .without_fallback_router()
+                    .with_approved_desks(approved_desks())
+                    .class_gas([class_of(5)])
+                    .approved_safety_hooks(approved_hooks())
+                    .state_urls([state.url()])
+                    .build()
+                    .unwrap()
+                    .source;
+            source.clock = Arc::new(|| NOW_MS);
+            known(&source);
+
+            let books = source.fetch().await.unwrap().books;
+
+            assert_eq!(books.len(), 1);
+            assert_eq!(
+                least_charges(state_for(&books, &listing)),
+                [160_000u64, 162_000].map(BigUint::from)
+            );
         }
 
         /// A pool's hooks are read with its door's quotes at every head: a listing quoted at one
