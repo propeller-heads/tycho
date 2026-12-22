@@ -1,10 +1,11 @@
 pragma solidity ^0.8.26;
 
 import "../TychoRouterTestSetup.sol";
-import {AeroClDirectSwapper, AeroClReference} from "./AeroCl.t.sol";
+import {AeroClReference} from "./AeroCl.t.sol";
 import {ALICE, BASE_USDC, BASE_WETH, BASE_cbBTC} from "../Constants.sol";
 import {SlipstreamsDeployment} from "../deployments/Slipstreams.sol";
 import {UniswapV3Deployment} from "../deployments/UniswapV3.sol";
+import {V3StyleDirectSwapper} from "../V3StyleDirectSwap.sol";
 
 /// The two getters this test reads from Algebra Integral 1.2's `IAlgebraPoolState`
 /// (cryptoalgebra/Algebra, `src/core/contracts/interfaces/pool/IAlgebraPoolState.sol`).
@@ -109,7 +110,7 @@ contract TychoRouterForNamiV4Test is
     function testSequentialNamiV4Integration() public {
         uint256 amountIn = 0.001e8;
         uint256 snapshot = vm.snapshotState();
-        AeroClDirectSwapper swapper = new AeroClDirectSwapper();
+        V3StyleDirectSwapper swapper = new V3StyleDirectSwapper();
         deal(BASE_cbBTC, address(swapper), amountIn);
         uint256 wethOut = swapper.swap(AERO_CL_WETH_CBBTC_POOL, false, amountIn);
         uint256 expectedAmountOut =
