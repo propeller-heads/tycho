@@ -1,3 +1,15 @@
+## [0.574.2](https://github.com/propeller-heads/tycho/compare/0.574.1...0.574.2) (2026-12-22)
+
+
+### Bug Fixes
+
+* **indexer:** stop measuring DCI cache size on the block path ([e210ee9](https://github.com/propeller-heads/tycho/commit/e210ee961d2111b9a53deab29108b490b364c4c9)), closes [#1813](https://github.com/propeller-heads/tycho/issues/1813)
+
+
+### Performance Improvements
+
+* **indexer:** count DCI cache keys without hashing the finalized ones ([8928c54](https://github.com/propeller-heads/tycho/commit/8928c541d29e6b848de031a09b0347b2f103a6bd))
+
 ## [0.574.1](https://github.com/propeller-heads/tycho/compare/0.574.0...0.574.1) (2026-12-22)
 
 
