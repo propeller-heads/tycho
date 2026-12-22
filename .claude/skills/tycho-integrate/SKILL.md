@@ -162,7 +162,8 @@ Show the person each hit, with its reason. A hit that only carries out what they
 
 ## 5. Final checks
 
-1. Rebase TREE on `origin/main` if it moved, and rerun the checks of every layer.
+1. `git fetch origin main`, rebase TREE on `origin/main` if it moved, and rerun the checks of every
+   layer.
 2. The full protocol-testing range run passes on the spec's test range, with execution on (no
    `skip_execution`: the executor is in `EXECUTOR_MAPPING` with its runtime-bytecode fixture).
 3. Every proxy in SPEC.md still points at the implementation the spec recorded.
