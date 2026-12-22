@@ -27,10 +27,13 @@ use crate::{
         desks::{ApprovedDesks, DEFAULT_MAX_AGE},
         ladder::Ladder,
         overrides::{Cadence, NextBlockReader},
-        reader::{lagging, DoorRead, DoorsRead, DoorsReader, Hold, Samples, MAX_TOKEN_DECIMALS},
+        reader::{
+            lagging, DoorRead, DoorsRead, DoorsReader, Hold, Samples, MAX_TOKEN_DECIMALS,
+            POOL_VERSIONS,
+        },
         state::{
-            any_class_gas, class_gas_in, fallback_measured_on, ClassGasEntry, CreditGas,
-            Deadline, DirectionGas, EfficientPropState, GasChain, PairPlace,
+            class_gas_in, fallback_measured_on, ClassGasEntry, CreditGas, Deadline, DirectionGas,
+            EfficientPropState, GasChain, PairPlace, CLASS_GAS_TABLE,
         },
         telemetry::{self, PollOutcome},
         walk::SideWalk,
@@ -53,6 +56,10 @@ const MAX_READ_LAG_SECS: u64 = 4;
 
 /// The highest listing id the front can hand out: ids are `uint24`, and the last is never issued.
 const MAX_LISTING: u32 = (1 << 24) - 2;
+
+/// The most a class gas figure a caller names may be: the gas this crate simulates a call under
+/// where the call names no limit of its own.
+const MAX_NAMED_GAS: u64 = 8_000_000;
 
 /// The sizes each side is sampled at by default: the most it fills and eleven halvings of it,
 /// down to 1/2048 of it.
@@ -106,6 +113,7 @@ pub struct EfficientPropFeedBuilder {
     min_tip_cap_wei: U256,
     price_sources: BTreeSet<u32>,
     credit_listings: Vec<(u32, CreditGas)>,
+    class_gas: Vec<(u32, PairPlace, DirectionGas)>,
     approved_desks: Vec<Bytes>,
     approved_desks_url: Option<String>,
     approved_desks_max_age: Duration,
@@ -125,11 +133,11 @@ impl EfficientPropFeedBuilder {
     /// Ethereum's and `rpc_url` an Ethereum node. What is left to set is where the next block's
     /// state comes from ([`Self::state_urls`], one URL at least), the direct path
     /// ([`Self::without_fallback_router`]), whose listings to serve
-    /// ([`Self::with_approved_desks`]) at what gas ([`Self::credit_listing`]) and which price
-    /// sources to approve ([`Self::approved_price_sources`], none by default). Without the first
-    /// two the feed does not build: the fallback router, Ethereum's default, is refused as
-    /// unmeasured on the front's implementation ([`Self::with_fallback_router`]). Without the
-    /// desks and the gas it serves nothing.
+    /// ([`Self::with_approved_desks`]) at what gas ([`Self::credit_listing`], [`Self::class_gas`])
+    /// and which price sources to approve ([`Self::approved_price_sources`], none by default).
+    /// Without the first two the feed does not build: the fallback router, Ethereum's default, is
+    /// refused as unmeasured on the front's implementation ([`Self::with_fallback_router`]).
+    /// Without the desks and the gas it serves nothing.
     ///
     /// ```
     /// # use tycho_simulation::{
@@ -174,7 +182,7 @@ impl EfficientPropFeedBuilder {
     /// A feed of the front `deployment` names, on `book_config`'s chain. Base, Arbitrum and
     /// Robinhood have no preset and start here, from their chain's whole deployment, with no
     /// quote layout; they take no state URL, and a listing is served there only where its gas is
-    /// named ([`Self::credit_listing`]).
+    /// named ([`Self::credit_listing`], [`Self::class_gas`]).
     ///
     /// ```
     /// # use tycho_simulation::{
@@ -212,6 +220,7 @@ impl EfficientPropFeedBuilder {
             min_tip_cap_wei: U256::ZERO,
             price_sources: BTreeSet::new(),
             credit_listings: Vec::new(),
+            class_gas: Vec::new(),
             approved_desks: Vec::new(),
             approved_desks_url: None,
             approved_desks_max_age: DEFAULT_MAX_AGE,
@@ -278,12 +287,11 @@ impl EfficientPropFeedBuilder {
     /// asset-module pair (a stock token, whose module's rules run inside every fill and cost what
     /// its token's reads cost: such a listing in no credit mode is charged `gas`'s custody pair),
     /// charging its fills `gas`. A listing of either kind not named here is not served. Any other
-    /// listing named here is charged `gas`'s custody pair rather than a figure of this crate's:
-    /// on Base every listing must be, since no fill of the deployed build was measured there, and
-    /// on Ethereum every listing whose pair was not measured. A listing with a credit mode is
-    /// otherwise not served: past its pool's custody it fills through the pool's credit route,
-    /// whose output may step down from custody's and whose gas is its pool's own (a bid that
-    /// borrows costs several times a custody fill), so no figure of this crate can charge it.
+    /// listing named here is charged `gas`'s custody pair rather than its class's figure
+    /// ([`Self::class_gas`]). A listing with a credit mode is otherwise not served: past its pool's
+    /// custody it fills through the pool's credit route, whose output may step down from custody's
+    /// and whose gas is its pool's own (a bid that borrows costs several times a custody fill), so
+    /// no figure of this crate can charge it.
     /// Measure `gas` on that listing's pool with real transactions through the chain's
     /// `PropAMMExecutor` (see [`CreditGas`]), and name the listing again where its pool changes.
     ///
@@ -315,11 +323,21 @@ impl EfficientPropFeedBuilder {
         self
     }
 
-    /// Class gas figures for the listings named no gas.
+    /// The gas of the listings [`Self::credit_listing`] does not name, by class: for a pool code
+    /// version and where the pair sits in its pool, what a custody fill costs its transaction
+    /// selling base and buying it, on this feed's chain and front. Replaces any given before; empty
+    /// by default. Such a listing is not served where its class has no figure, nor in a credit mode
+    /// or on an asset-module pair, whose fills no class figure holds. A class this crate has its
+    /// own figure of (`CLASS_GAS_TABLE`, empty as yet) is charged that one.
+    ///
+    /// Measure each as [`Self::credit_listing`]'s custody pair, the least seen over the class. The
+    /// feed does not build with a figure over 8,000,000, a class named twice, or a pool code
+    /// version it does not read.
     pub fn class_gas(
-        self,
-        _figures: impl IntoIterator<Item = (u32, PairPlace, DirectionGas)>,
+        mut self,
+        figures: impl IntoIterator<Item = (u32, PairPlace, DirectionGas)>,
     ) -> Self {
+        self.class_gas = figures.into_iter().collect();
         self
     }
 
@@ -670,6 +688,8 @@ impl EfficientPropFeedBuilder {
                 )));
             }
         }
+        let versions = BTreeSet::from(POOL_VERSIONS);
+        let class_gas = class_gas_rows(CLASS_GAS_TABLE, self.class_gas, gas_chain, &versions)?;
         let desks = ApprovedDesks::new(
             self.approved_desks
                 .iter()
@@ -848,7 +868,7 @@ impl EfficientPropFeedBuilder {
             desks,
             next_block,
         );
-        reader.serves_unnamed = through_fallback || any_class_gas(gas_chain);
+        reader.serves_unnamed = through_fallback || !class_gas.is_empty();
         reader.door_codehash = door_codehash;
         reader.implementation_codehashes = implementation_codehashes;
         Ok(EfficientPropFeed {
@@ -861,6 +881,7 @@ impl EfficientPropFeedBuilder {
                     usd_quote_tokens: Arc::new(self.usd_quote_tokens),
                     landing_ms: millis(landing_allowance),
                     gas_chain,
+                    class_gas,
                 },
                 hold_ms,
                 served_ms: millis(served),
@@ -874,17 +895,38 @@ impl EfficientPropFeedBuilder {
     }
 }
 
-/// The class gas figures of `chain`: the rows of `built_in`, then the caller's.
+/// The class gas figures of `chain`: the rows of `built_in`, then those the caller `named`, so
+/// that a lookup, which takes the first row of a class, finds the built-in one where there is one.
+/// `versions` are the pool code versions the feed reads.
 fn class_gas_rows(
     built_in: &[ClassGasEntry],
-    _named: Vec<(u32, PairPlace, DirectionGas)>,
+    named: Vec<(u32, PairPlace, DirectionGas)>,
     chain: GasChain,
-    _versions: &BTreeSet<u32>,
+    versions: &BTreeSet<u32>,
 ) -> Result<Vec<ClassGasEntry>, FeedError> {
+    let mut rows: Vec<ClassGasEntry> = Vec::with_capacity(named.len());
+    for (version, pair, gas) in named {
+        let refused = |reason: &str| {
+            Err(FeedError::InvalidInput(format!(
+                "Efficient PropAMM class gas of pool code version {version}, {pair:?}, {reason}"
+            )))
+        };
+        if !versions.contains(&version) {
+            return refused("is of a version that is not one this feed reads");
+        }
+        if gas.sell_base.max(gas.buy_base).get() > MAX_NAMED_GAS {
+            return refused("is over 8,000,000");
+        }
+        if class_gas_in(&rows, Some(version), chain, pair).is_some() {
+            return refused("is named twice");
+        }
+        rows.push((version, chain, pair, gas));
+    }
     Ok(built_in
         .iter()
         .copied()
         .filter(|&(_, on, ..)| on == chain)
+        .chain(rows)
         .collect())
 }
 
@@ -1112,6 +1154,8 @@ pub(super) struct EfficientPropBookAssembler {
     pub(super) landing_ms: u64,
     /// The chain whose measured gas the states charge.
     pub(super) gas_chain: GasChain,
+    /// The class gas figures of that chain ([`class_gas_rows`]).
+    pub(super) class_gas: Vec<ClassGasEntry>,
 }
 
 impl EfficientPropBookAssembler {
@@ -1355,7 +1399,8 @@ impl EfficientPropBookAssembler {
             self.gas_chain,
             credit
                 .map(|credit| credit.gas)
-                .or(door.named_gas),
+                .or(door.named_gas)
+                .or_else(|| self.class_gas(door)),
         )
         .with_pool_lacking(door.pool_lacks.0, door.pool_lacks.1)
         .with_pool_code_version(door.pool_code_version)
@@ -1373,6 +1418,13 @@ impl EfficientPropBookAssembler {
             return None;
         }
         Some(state)
+    }
+
+    /// What a fill of `door` costs by its class, all of them inside custody: the gas of a listing
+    /// named none. `None` where its class has no figure.
+    fn class_gas(&self, door: &DoorRead) -> Option<CreditGas> {
+        class_gas_in(&self.class_gas, door.pool_code_version, self.gas_chain, door.pair)
+            .map(|custody| CreditGas { custody, route: None, most_before_refunds: None })
     }
 
     /// What one whole `token` is worth in USD: one when it is a USD quote token, else
@@ -10012,6 +10064,7 @@ mod tests {
                 usd_quote_tokens: Arc::new(HashSet::from([bytes(usdc_address())])),
                 landing_ms: 2_000,
                 gas_chain: GasChain::Base,
+                class_gas: Vec::new(),
             };
             let read = DoorsRead {
                 block_number: 100,

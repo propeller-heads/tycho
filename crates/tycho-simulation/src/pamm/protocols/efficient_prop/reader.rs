@@ -1395,9 +1395,8 @@ pub(super) struct DoorsReader {
     /// [`EfficientPropFeedBuilder::approved_price_sources`]:
     /// crate::pamm::protocols::efficient_prop::EfficientPropFeedBuilder::approved_price_sources
     price_sources: BTreeSet<u32>,
-    /// The credit listings served, by id, with the gas configured for each: see
-    /// [`EfficientPropFeedBuilder::credit_listing`]. On Base and BNB Chain every listing served
-    /// is one of them.
+    /// The listings the caller named gas for, by id, with that gas, the only ones served in a
+    /// credit mode: see [`EfficientPropFeedBuilder::credit_listing`].
     ///
     /// [`EfficientPropFeedBuilder::credit_listing`]:
     /// crate::pamm::protocols::efficient_prop::EfficientPropFeedBuilder::credit_listing
@@ -4702,6 +4701,9 @@ fn quoted(answer: &Call3Result) -> Option<U256> {
 
 /// How many views a listing's pool is asked beside its door's samples: see [`pool_views`].
 const POOL_VIEWS: usize = 3;
+
+/// The pool code versions read: 1 to 3, which have no hooks, and [`HOOKED_POOL_VERSION`].
+pub(super) const POOL_VERSIONS: [u32; 4] = [1, 2, 3, HOOKED_POOL_VERSION];
 
 /// The pool code version whose hooks are read (`complianceConfig()`, `safetyHooks()`).
 const HOOKED_POOL_VERSION: u32 = 5;

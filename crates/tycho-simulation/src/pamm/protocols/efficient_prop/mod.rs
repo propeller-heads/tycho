@@ -7,11 +7,11 @@
 //!
 //! On storage-lane chains (Base, Arbitrum, Robinhood), as on Ethereum, a listing is served only
 //! where its maker's desk contract is approved
-//! ([`EfficientPropFeedBuilder::with_approved_desks`]), and only where its gas is named too
-//! ([`EfficientPropFeedBuilder::credit_listing`]): no fill of the front has been measured on
-//! Base, Arbitrum or Robinhood, so this crate charges no figure of its own there. Their fronts
-//! have no preset: a caller names the chain's whole deployment to
-//! [`EfficientPropFeedBuilder::new`]. The path below runs in this module's offline tests.
+//! ([`EfficientPropFeedBuilder::with_approved_desks`]), and only where its gas is named too (see
+//! [Gas](#gas)): no fill of the front has been measured on Base, Arbitrum or Robinhood, so this
+//! crate charges no figure of its own there. Their fronts have no preset: a caller names the
+//! chain's whole deployment to [`EfficientPropFeedBuilder::new`]. The path below runs in this
+//! module's offline tests.
 //!
 //! The front prices every listing on chain from what its operator last posted, so the
 //! feed does not model the front: it reads each door's own `quote` over JSON-RPC every poll, at
@@ -280,16 +280,20 @@
 //! No fill of the front has been measured through standalone whole-transaction `PropAMMExecutor`
 //! execution yet on any chain, so `CLASS_GAS_TABLE` (`state.rs`, keyed on
 //! `(poolCodeVersion(), GasChain, PairPlace)`) is empty and this crate charges no figure of its
-//! own: a listing sent direct is served only where [`EfficientPropFeedBuilder::credit_listing`]
-//! names its gas ([`CreditGas`]: its custody pair, and its route pair where it has a credit mode),
-//! measured with real transactions on its pool, and its fills are charged those figures, with the
-//! balance rules below; one whose gas is not named is left out. On Ethereum a listing in no credit
-//! mode settles through the fallback router by default, and is charged that path's figure (see
-//! [On Ethereum](#on-ethereum)). The figures the front's gas gate measures after deployment belong
-//! in `state.rs`, beside the fallback router's. A token's own transfer moves a fill's gas by
-//! thousands, so a figure holds only for the pair it was measured on. A fill of a word carried into
-//! the block after its update's costs more than a first fill in the update's block; that is not
-//! charged.
+//! own: a listing sent direct is served only where the caller names its gas, measured with real
+//! transactions, and its fills are charged those figures, with the balance rules below.
+//! [`EfficientPropFeedBuilder::credit_listing`] names one listing's ([`CreditGas`]: its custody
+//! pair, and its route pair where it has a credit mode). [`EfficientPropFeedBuilder::class_gas`]
+//! names a class's, a pool code version and a [`PairPlace`] on the feed's chain: it charges every
+//! listing of the class named no gas of its own, but one with a credit mode or a stock listing. A
+//! class in `CLASS_GAS_TABLE` is charged the table's figure whatever the caller names. A
+//! listing whose gas is named neither way is left out. On Ethereum a listing in no credit mode
+//! settles through the fallback router by default, and is charged that path's figure (see [On
+//! Ethereum](#on-ethereum)). The figures the front's gas gate measures after deployment belong in
+//! `state.rs`, beside the fallback router's. A token's own transfer moves a fill's gas by
+//! thousands, so a figure holds only for the pair it was measured on, and a class's for the pairs
+//! it was. A fill of a word carried into the block after its update's costs more than a first fill
+//! in the update's block; that is not charged.
 //!
 //! Every figure is of a pool that holds some of both the pair's tokens. A custody fill
 //! that pays into its pool a token the pool holds none of writes the pool's balance of it from
@@ -335,7 +339,7 @@
 //! (one sharing its pool) as for one served its route: the front sends a fill through the credit
 //! route wherever custody falls short at the fill, so a custody figure is never that book's limit.
 //! A fifth figure is at least the dearest of the charges named and 19,900, the least refund traced:
-//! a charge is net of its refund. A listing with no figure of its own carries neither attribute
+//! a charge is net of its refund. A listing with no such figure carries neither attribute
 //! through the fallback router. Neither figure counts the pool a solver names to fall back on, and
 //! the headroom was measured sent direct.
 //!
@@ -693,12 +697,12 @@
 //! builder carries it through the BAP-710 block door, so each poll reads the doors at the next
 //! block under that block's state map, by the slot rule above, and the rules of On Ethereum on
 //! which listings are served, credit and stock listings among them, hold there too. No fill was
-//! measured on BNB Chain: as on Base, a listing is served only where its gas is named
-//! ([`EfficientPropFeedBuilder::credit_listing`]). Its listings are sent direct, and the fallback
-//! router is refused: its figures are Ethereum's. The chain's base fee is zero, so a swap's whole
-//! gas price is its tip: a listing whose tip cap is under the node's gas price, read at every
-//! poll, refuses every swap sent at that price and is not served
-//! ([`EfficientPropFeedBuilder::min_tip_cap_wei`]). What differs most is the clock.
+//! measured on BNB Chain: as on Base, a listing is served only where its gas is named (see
+//! [Gas](#gas)). Its listings are sent direct, and the fallback router is refused: its figures are
+//! Ethereum's. The chain's base fee is zero, so a swap's whole gas price is its tip: a listing
+//! whose tip cap is under the node's gas price, read at every poll, refuses every swap sent at that
+//! price and is not served ([`EfficientPropFeedBuilder::min_tip_cap_wei`]). What differs most is
+//! the clock.
 //!
 //! A block lands every 450 ms. Its header names its milliseconds (`milliTimestamp`, or the low
 //! eight bytes of its `mixHash` where they are under a second), and its `timestamp` is its second.

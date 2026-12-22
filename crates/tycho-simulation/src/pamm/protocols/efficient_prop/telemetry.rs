@@ -105,7 +105,7 @@ pub(super) enum NotCovered {
     /// one whose word names it, or that desk was dropped from the approved ones.
     DeskNotApproved,
     /// The caller named no gas for it, and it has a credit mode, trades a stock token, or is sent
-    /// direct on a chain where no class figure is measured.
+    /// direct where the feed holds no class figure.
     NoGas,
     /// Its credit mode is one the feed does not serve: above the three the front knows. The
     /// deployed front keeps the mode in two bits, so no listing of it has one and this reason

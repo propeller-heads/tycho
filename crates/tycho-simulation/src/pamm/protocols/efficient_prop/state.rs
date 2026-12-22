@@ -98,15 +98,19 @@ pub(super) type ClassGasEntry = (u32, GasChain, PairPlace, DirectionGas);
 /// whole-transaction `PropAMMExecutor` execution on any chain yet, so this table is empty and
 /// any missing, unknown, or unmeasured `(poolCodeVersion(), GasChain, PairPlace)` fails closed
 /// (`None`): sent direct, a listing is served only where its caller names its gas
-/// ([`EfficientPropFeedBuilder::credit_listing`]); on Ethereum, through the fallback router, it
-/// is charged that path's figure (`FALLBACK_SWAP_GAS`).
+/// ([`EfficientPropFeedBuilder::credit_listing`]) or its class's
+/// ([`EfficientPropFeedBuilder::class_gas`], which a row here overrides); on Ethereum, through
+/// the fallback router, it is charged that path's figure (`FALLBACK_SWAP_GAS`).
 ///
 /// [`EfficientPropFeedBuilder::credit_listing`]:
 /// crate::pamm::protocols::efficient_prop::EfficientPropFeedBuilder::credit_listing
+/// [`EfficientPropFeedBuilder::class_gas`]:
+/// crate::pamm::protocols::efficient_prop::EfficientPropFeedBuilder::class_gas
 pub(super) const CLASS_GAS_TABLE: &[ClassGasEntry] = &[];
 
-/// Looks up measured direct-fill class gas in `table` for `pool_code_version`, `chain`, and
-/// `pair`. Fails closed (`None`) for `None`, unknown versions, and unmeasured classes.
+/// Looks up direct-fill class gas in `table` for `pool_code_version`, `chain`, and `pair`: its
+/// first row of the class. Fails closed (`None`) for `None`, unknown versions, and unmeasured
+/// classes.
 pub(super) fn class_gas_in(
     table: &[ClassGasEntry],
     pool_code_version: Option<u32>,
@@ -120,23 +124,6 @@ pub(super) fn class_gas_in(
             entry_version == version && entry_chain == chain && entry_pair == pair
         })
         .map(|&(_, _, _, gas)| gas)
-}
-
-/// Looks up measured direct-fill class gas for a listing pool's on-chain `poolCodeVersion()`.
-pub(super) fn class_gas(
-    pool_code_version: Option<u32>,
-    chain: GasChain,
-    pair: PairPlace,
-) -> Option<DirectionGas> {
-    class_gas_in(CLASS_GAS_TABLE, pool_code_version, chain, pair)
-}
-
-/// Whether a class figure is measured on `chain`: where none is, a listing sent direct is served
-/// only where its caller names its gas.
-pub(super) fn any_class_gas(chain: GasChain) -> bool {
-    CLASS_GAS_TABLE
-        .iter()
-        .any(|&(_, entry_chain, ..)| entry_chain == chain)
 }
 
 /// One gas figure each direction: selling base for quote, and buying base with quote.
@@ -564,14 +551,13 @@ pub struct EfficientPropState {
     pub(super) pair: PairPlace,
     /// The chain the listing's fills land on.
     pub(super) gas_chain: GasChain,
-    /// The listing pool's on-chain `poolCodeVersion()`, keying direct-fill class gas
-    /// ([`class_gas`]). Absent (`None`) or unknown versions fail closed unless explicit listing
-    /// gas or the fallback router applies.
+    /// The listing pool's on-chain `poolCodeVersion()`, which its class gas is keyed on
+    /// ([`class_gas_in`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) pool_code_version: Option<u32>,
-    /// The gas named for the listing's fills, which every swap of it is charged by the path its
-    /// size takes (on a credit listing, required). Absent from the serialized state of a listing
-    /// named none.
+    /// The gas named for the listing's fills, else its class's, which every swap of it is charged
+    /// by the path its size takes (on a credit listing, required). Absent from the serialized
+    /// state of a listing with neither.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) credit: Option<CreditGas>,
     /// Whether the listing's pool held none of the base token when the listing was read, and so
@@ -652,8 +638,7 @@ impl EfficientPropState {
         self.priced_block.as_deref()
     }
 
-    /// This state, keyed on its pool's on-chain `poolCodeVersion()` for direct-fill class gas
-    /// lookup ([`class_gas`]).
+    /// This state, of a pool answering `pool_code_version` to `poolCodeVersion()`.
     pub(super) fn with_pool_code_version(mut self, pool_code_version: Option<u32>) -> Self {
         self.pool_code_version = pool_code_version;
         self
@@ -737,9 +722,7 @@ impl EfficientPropState {
     /// Whether every fill of this state has a figure to be charged: a feed serves no state
     /// without one.
     pub(super) fn has_gas(&self) -> bool {
-        self.through_fallback ||
-            self.credit.is_some() ||
-            class_gas(self.pool_code_version, self.gas_chain, self.pair).is_some()
+        self.through_fallback || self.credit.is_some()
     }
 
     /// The gas charged for a swap of `amount` in `direction` whose fill takes `path`, less
@@ -779,19 +762,11 @@ impl EfficientPropState {
     }
 
     /// What a fill at the door in `direction` taking `path` costs its transaction sent direct:
-    /// the listing's configured figure for that path, or for a custody fill its pool's measured
-    /// class gas keyed on `poolCodeVersion()` ([`class_gas`]), and [`FIRST_BALANCE_WRITE_GAS`]
-    /// where a custody fill pays into a pool holding none of its input. `None` for a fill with no
-    /// figure or an unknown `poolCodeVersion()`.
+    /// the listing's figure for that path, and [`FIRST_BALANCE_WRITE_GAS`] where a custody fill
+    /// pays into a pool holding none of its input. `None` for a fill with no figure.
     fn door_fill_gas(&self, direction: SwapDirection, path: FillPath) -> Option<u64> {
         let gas = match path {
-            FillPath::Custody => self
-                .credit
-                .map(|credit| credit.custody.of(direction))
-                .or_else(|| {
-                    class_gas(self.pool_code_version, self.gas_chain, self.pair)
-                        .map(|gas| gas.of(direction))
-                })?,
+            FillPath::Custody => self.credit?.custody.of(direction),
             FillPath::Route => self.credit?.route?.of(direction),
         };
         // A fill inside custody pays its input into the pool, where it stays. A routed one moves
@@ -809,7 +784,7 @@ impl EfficientPropState {
     /// ([`GasOutlook`]), on a listing with a credit mode where `credit_mode`, whether or not
     /// this book serves a routed size: the front sends a size sampled inside custody through the
     /// pool's credit route too, where another fill takes the pool's balance first. Neither
-    /// figure for a listing with no figure of its own.
+    /// figure for a listing with no gas named, its own or its class's.
     pub(super) fn gas_outlook(&self, credit_mode: bool) -> GasOutlook {
         let Some(custody) = [SwapDirection::BaseToQuote, SwapDirection::QuoteToBase]
             .into_iter()
