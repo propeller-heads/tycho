@@ -142,6 +142,47 @@ pub(super) fn class_gas_in(
         .map(|&(_, _, _, gas)| gas)
 }
 
+/// The gas of a credit listing on a pool of one `poolCodeVersion()`, on one chain, whose lender
+/// is of one kind (`venueInfo(uint8)`'s `kind`).
+#[cfg(test)]
+pub(super) type CreditGasEntry = (u32, GasChain, u8, CreditGas);
+
+/// The measured gas of the credit listings a caller names none for, by their pools' lenders: the
+/// least first fill the pool pays from its own tokens, the least through that lender in a block
+/// where nobody has touched it yet, and the dearest before refunds and a fifth of it, rounded up
+/// to 25,000, whichever token is sold. Each was measured on a fork, on a pool's hook pair with no
+/// safety hook, a listing of credit mode 2, each fill its own transaction:
+///
+/// - Ethereum, Morpho Blue (kind 0): a listing of wstETH/WETH that reads a price print (one that
+///   reads none costs less), the front at implementation
+///   `0x846F1436b049bbA0631B8CE17F9FDb7d47468a26`. The custody fill is of block 26,685,860, through
+///   the deployed `PropAMMExecutor`; the routed ones are of block 26,685,400, the front upgraded to
+///   that implementation on the fork, through this repository's `PropAMMExecutor`. The least route
+///   repays the whole debt, the pool holding some WETH; the dearest fill, 672,392, is a first
+///   borrow on a listing with a spread that switches the pool's fee token, its receiver holding
+///   none of the token it buys.
+/// - BNB Chain, Venus (kind 2): at block 140,838,285, through this repository's `PropAMMExecutor`,
+///   which is not deployed there yet, the front at implementation
+///   `0xb7F96016603788C16ed05E580B7c32B98a9e0ae5`, a listing of USDT/USDC that reads no print. The
+///   least route repays part of the debt; the dearest fill, 2,305,335, is a first borrow that also
+///   makes both Venus markets' reserve payouts.
+#[cfg(test)]
+pub(super) const CREDIT_GAS_TABLE: &[CreditGasEntry] = &[
+    (5, GasChain::Ethereum, 0, either_way(120_439, 477_872, 825_000)),
+    (5, GasChain::Bnb, 2, either_way(110_950, 1_384_647, 2_775_000)),
+];
+
+/// Measured credit gas as the table holds it, each charge one figure for both directions.
+#[cfg(test)]
+const fn either_way(custody: u64, route: u64, most_before_refunds: u64) -> CreditGas {
+    let (custody, route) = (measured(custody), measured(route));
+    CreditGas {
+        custody: DirectionGas { sell_base: custody, buy_base: custody },
+        route: Some(DirectionGas { sell_base: route, buy_base: route }),
+        most_before_refunds: Some(measured(most_before_refunds)),
+    }
+}
+
 /// One gas figure each direction: selling base for quote, and buying base with quote.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirectionGas {

@@ -1045,9 +1045,9 @@ mod tests {
     const BUILDER_DESK_CODEHASH: &str =
         "0x531dbe74be7f7326b30d9d2bf030853193a26aadf59185a30b26f4a3c17a9e07";
     /// A desk contract code hash for Base, Arbitrum and Robinhood, where the feed takes whatever
-    /// the deployment names: a test value.
+    /// the deployment names: a made-up one.
     const STORAGE_DESK_CODEHASH: &str =
-        "0xade6bed471ff001d34bbcfe90483318afba0d247129f26795e32f0c9817daef0";
+        "0x5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d";
     /// A desk contract code hash left unset.
     const ZERO_CODEHASH: &str =
         "0x0000000000000000000000000000000000000000000000000000000000000000";

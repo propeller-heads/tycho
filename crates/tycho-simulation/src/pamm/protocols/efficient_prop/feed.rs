@@ -346,6 +346,15 @@ impl EfficientPropFeedBuilder {
         self
     }
 
+    /// The gas of the credit listings [`Self::credit_listing`] does not name, by their pools'
+    /// lenders.
+    pub fn class_credit_gas(
+        self,
+        _figures: impl IntoIterator<Item = (u32, u8, CreditGas)>,
+    ) -> Self {
+        self
+    }
+
     /// The safety hooks a listing's pool may have, each with the most gas it adds to a fill,
     /// replacing any given before: none by default, so a pool of version 5 with a safety hook is
     /// left out until every one it names is here. A fill runs each of them, and one may refuse it
@@ -1588,9 +1597,9 @@ mod tests {
             test_support::{
                 approved_storage_desks, book_config, bytes, cbbtc_address, credit_gas, deployment,
                 desk_cell_with, direction_gas, door_of, named_gas, storage_deployment, token, usdc,
-                usdc_address, weth, weth_address, FakeAging, FakeClock, FakeHold, FakeListing,
-                FakeNode, FakeSide, Overrides, PoolView, APPROVED_SOURCE, FACTORY, FENCE_PRINT,
-                FENCE_SESSION, FENCE_WORD, FRONT, MAX_TTL_MS, NODE_TIMESTAMP,
+                usdc_address, weth, weth_address, FakeAging, FakeClock, FakeHold, FakeLender,
+                FakeListing, FakeNode, FakeSide, Overrides, PoolView, APPROVED_SOURCE, FACTORY,
+                FENCE_PRINT, FENCE_SESSION, FENCE_WORD, FRONT, MAX_TTL_MS, NODE_TIMESTAMP,
                 STORAGE_DESK_CODEHASH,
             },
         },
@@ -3551,7 +3560,7 @@ mod tests {
     /// A credit listing fills an input inside its cheap prefix at the ladder's price and a larger
     /// one whole at the pool's preview, which may pay less than a smaller input: the samples' chord
     /// across that step quotes more than the door fills. Such a listing is not served on Base
-    /// unless its gas is named.
+    /// unless its gas is named, or its pool's lender's is.
     #[rstest]
     #[case::the_pool_route(1)]
     #[case::the_venue_route(2)]
@@ -4652,6 +4661,396 @@ mod tests {
         assert_refused(builder, "read as 5");
     }
 
+    /// A credit listing on Base of credit mode 2, named no gas by the tests, on a pool of
+    /// `lenders`. Its bid fills up to 0.1 WETH inside its pool's custody, all its door reports, and
+    /// a larger input whole through the credit route, at 2,980: every size asked past custody pays
+    /// more than the largest inside it.
+    fn unnamed_credit(id: u32, lenders: Vec<FakeLender>) -> FakeListing {
+        let custody_most = U256::from(100_000_000_000_000_000u64);
+        FakeListing {
+            credit_mode: 2,
+            bid: FakeSide {
+                credit_route: Some((custody_most, U256::from(2_980_000_000u64))),
+                custody_most: Some(custody_most),
+                ..FakeSide::weth_bid()
+            },
+            lenders,
+            ..FakeListing::weth_usdc(id)
+        }
+    }
+
+    /// Credit gas of two custody figures and two route figures, each selling base then buying it,
+    /// and of a dearest fill before refunds, none where it is 0.
+    fn lender_gas(custody: (u64, u64), route: (u64, u64), most: u64) -> CreditGas {
+        CreditGas {
+            custody: direction_gas(custody.0, custody.1),
+            route: Some(direction_gas(route.0, route.1)),
+            most_before_refunds: NonZeroU64::new(most),
+        }
+    }
+
+    /// What the tests name for a pool of version 5's lenders of kinds 0 and 2.
+    fn lenders_gas() -> Vec<(u32, u8, CreditGas)> {
+        vec![
+            (5, 0, lender_gas((100_000, 102_000), (500_000, 520_000), 700_000)),
+            (5, 2, lender_gas((104_000, 98_000), (510_000, 505_000), 900_000)),
+        ]
+    }
+
+    /// What [`lenders_gas`] charges a listing its pool's custody alone fills: the least of its
+    /// custody figures.
+    fn custody_gas() -> CreditGas {
+        CreditGas {
+            custody: direction_gas(100_000, 98_000),
+            route: None,
+            most_before_refunds: None,
+        }
+    }
+
+    /// A builder of the fake front on Base naming [`lenders_gas`] and no listing's gas.
+    fn lenders_builder(node_url: String) -> EfficientPropFeedBuilder {
+        unnamed_builder(node_url).class_credit_gas(lenders_gas())
+    }
+
+    /// The largest bid `state` quotes.
+    fn most_sold(state: &EfficientPropState) -> U256 {
+        let bid = state
+            .side(SwapDirection::BaseToQuote)
+            .points();
+        bid[bid.len() - 1].0
+    }
+
+    /// What `books` charge the credit listing `listing`, and what its book adds to a gas limit. Its
+    /// bid is held to quote the door's own answers, over the 0.1 WETH its pool's custody pays only
+    /// where it is charged for its route, and its sizes to be charged their paths' figures.
+    fn credit_charged(
+        books: &HashMap<String, Book>,
+        listing: &FakeListing,
+    ) -> (CreditGas, Option<u64>) {
+        let state = state_for(books, listing);
+        let gas = state.credit.unwrap();
+        for &(amount, output) in state
+            .side(SwapDirection::BaseToQuote)
+            .points()
+        {
+            assert_eq!(Some(output), listing.bid.quote(amount), "the door's own answer");
+        }
+        let most = most_sold(state);
+        assert_eq!(most > U256::from(100_000_000_000_000_000u64), gas.route.is_some(), "{most}");
+        // The largest custody size may empty the pool: charged less what that earns back.
+        let most_gas = gas
+            .route
+            .map_or_else(|| gas.custody.sell_base.get() - 9_600, |route| route.sell_base.get());
+        assert_eq!(
+            charged(state, SwapDirection::BaseToQuote, most).unwrap(),
+            BigUint::from(most_gas)
+        );
+        assert_eq!(
+            least_charges(state),
+            [gas.custody.sell_base, gas.custody.buy_base].map(|gas| BigUint::from(gas.get()))
+        );
+        let limit = books[&id(listing.id).to_string()]
+            .component
+            .static_attributes
+            .get(GAS_LIMIT_ADDITION_ATTRIBUTE)
+            .map(|limit| U256::from_be_slice(limit).to());
+        (gas, limit)
+    }
+
+    /// A credit listing of its pool's hook pair named no gas is charged by the lenders to that
+    /// pair, whichever of its tokens they lend: a custody fill the least figure of its pool's
+    /// version, a routed one the least of its lenders', and its book's gas limit is sized from the
+    /// dearest of theirs. Where the pair has no lender or one of a kind with no figure, or the pool
+    /// counts more than eight, it is quoted what its pool's custody pays alone, and its book names
+    /// no limit.
+    #[rstest]
+    #[case::one_lender(
+        vec![FakeLender::of(0)],
+        lender_gas((100_000, 98_000), (500_000, 520_000), 700_000),
+        Some(899_000)
+    )]
+    #[case::one_lending_the_base(
+        vec![FakeLender { tokens: (1, 0), kind: 0 }],
+        lender_gas((100_000, 98_000), (500_000, 520_000), 700_000),
+        Some(899_000)
+    )]
+    #[case::one_of_another_kind(
+        vec![FakeLender::of(2)],
+        lender_gas((100_000, 98_000), (510_000, 505_000), 900_000),
+        Some(1_149_000)
+    )]
+    #[case::two_lenders(
+        vec![FakeLender::of(0), FakeLender::of(2)],
+        lender_gas((100_000, 98_000), (500_000, 505_000), 900_000),
+        Some(1_149_000)
+    )]
+    #[case::one_beside_two_of_other_pairs(
+        vec![
+            FakeLender { tokens: (0, 2), kind: 3 },
+            FakeLender::of(0),
+            FakeLender { tokens: (2, 1), kind: 2 },
+        ],
+        lender_gas((100_000, 98_000), (500_000, 520_000), 700_000),
+        Some(899_000)
+    )]
+    #[case::eight_lenders(
+        vec![FakeLender::of(0); 8],
+        lender_gas((100_000, 98_000), (500_000, 520_000), 700_000),
+        Some(899_000)
+    )]
+    #[case::nine_lenders(vec![FakeLender::of(0); 9], custody_gas(), None)]
+    #[case::no_lender(Vec::new(), custody_gas(), None)]
+    #[case::one_of_another_pair_alone(
+        vec![FakeLender { tokens: (0, 2), kind: 0 }],
+        custody_gas(),
+        None
+    )]
+    #[case::one_of_a_kind_with_no_figure(vec![FakeLender::of(3)], custody_gas(), None)]
+    #[case::two_one_of_a_kind_with_no_figure(
+        vec![FakeLender::of(0), FakeLender::of(3)],
+        custody_gas(),
+        None
+    )]
+    #[tokio::test]
+    async fn an_unnamed_credit_listing_is_charged_by_its_pools_lenders(
+        #[case] lenders: Vec<FakeLender>,
+        #[case] gas: CreditGas,
+        #[case] limit: Option<u64>,
+        #[values(1, 2)] credit_mode: u8,
+    ) {
+        let listing = FakeListing { credit_mode, ..unnamed_credit(1, lenders) };
+        let server = FakeNode::new(vec![listing.clone()])
+            .spawn()
+            .await;
+
+        let books = known_source(lenders_builder(server.url()))
+            .fetch()
+            .await
+            .unwrap()
+            .books;
+
+        assert_eq!(credit_charged(&books, &listing), (gas, limit));
+    }
+
+    /// A pool's lenders are known from whole answers alone. Where its count, or one it counts,
+    /// fails, is shorter or longer than the view's own words or holds one out of its type's range,
+    /// its credit listing is quoted what the pool's custody pays alone, at that path's figures,
+    /// never at none.
+    #[rstest]
+    #[case::the_count_failing(PoolView::LenderCount, None)]
+    #[case::the_count_empty(PoolView::LenderCount, Some(Vec::new()))]
+    #[case::the_count_short(PoolView::LenderCount, Some(answer(&[word(2)])[1..].to_vec()))]
+    #[case::the_count_over_long(PoolView::LenderCount, Some(answer(&[word(2), word(0)])))]
+    #[case::the_count_past_any(PoolView::LenderCount, Some(answer(&[U256::MAX])))]
+    #[case::the_count_past_64_bits(
+        PoolView::LenderCount,
+        Some(answer(&[word(2) | (word(1) << 64)]))
+    )]
+    #[case::a_lender_failing(PoolView::Lender(1), None)]
+    #[case::a_lender_empty(PoolView::Lender(1), Some(Vec::new()))]
+    #[case::a_lender_short(PoolView::Lender(1), Some(answer(&FakeLender::of(2).words()[..9])))]
+    #[case::a_lender_over_long(
+        PoolView::Lender(1),
+        Some(answer(&[&FakeLender::of(2).words()[..], &[word(0)]].concat()))
+    )]
+    #[case::an_account_past_160_bits(PoolView::Lender(1), Some(stray_bit(0, 160)))]
+    #[case::a_pair_past_8_bits(PoolView::Lender(1), Some(stray_bit(1, 8)))]
+    #[case::a_collateral_past_8_bits(PoolView::Lender(1), Some(stray_bit(2, 8)))]
+    #[case::a_debt_token_past_8_bits(PoolView::Lender(1), Some(stray_bit(3, 8)))]
+    #[case::a_kind_past_8_bits(PoolView::Lender(1), Some(stray_bit(4, 8)))]
+    #[case::flags_past_8_bits(PoolView::Lender(1), Some(stray_bit(5, 8)))]
+    #[case::capabilities_past_32_bits(PoolView::Lender(1), Some(stray_bit(6, 32)))]
+    #[case::a_bad_debt_marker_past_8_bits(PoolView::Lender(1), Some(stray_bit(7, 8)))]
+    #[case::a_debt_cap_past_128_bits(PoolView::Lender(1), Some(stray_bit(8, 128)))]
+    #[case::a_loan_to_value_past_64_bits(PoolView::Lender(1), Some(stray_bit(9, 64)))]
+    #[tokio::test]
+    async fn a_credit_listing_whose_pools_lenders_do_not_answer_whole_is_quoted_custody_alone(
+        #[case] view: PoolView,
+        #[case] answered: Option<Vec<u8>>,
+    ) {
+        let mut listing = unnamed_credit(1, vec![FakeLender::of(0), FakeLender::of(2)]);
+        listing.pool_answers = vec![(view, answered)];
+        let server = FakeNode::new(vec![listing.clone()])
+            .spawn()
+            .await;
+
+        let books = known_source(lenders_builder(server.url()))
+            .fetch()
+            .await
+            .unwrap()
+            .books;
+
+        assert_eq!(credit_charged(&books, &listing), (custody_gas(), None));
+    }
+
+    /// A pool's answer to `venueInfo(uint8)` of a lender of kind 2 to its hook pair, bit `bit` of
+    /// its word `word` set besides.
+    fn stray_bit(word: usize, bit: usize) -> Vec<u8> {
+        let mut words = FakeLender::of(2).words();
+        words[word] |= U256::from(1u8) << bit;
+        answer(&words)
+    }
+
+    /// A credit listing its pool's lenders cannot charge is left out until its own gas is named:
+    /// one of credit mode 3, whose routed fills may touch no lender; one of an asset-module pair;
+    /// one past its pool's hook pair, which the figures were measured on; and one on a pool of a
+    /// version with no figure. Another listing's lenders charge it all the same.
+    #[rstest]
+    #[case::of_credit_mode_3(|listing: &mut FakeListing| listing.credit_mode = 3)]
+    #[case::of_an_asset_module_pair(|listing: &mut FakeListing| listing.asset_module = true)]
+    #[case::past_the_hook_pair(|listing: &mut FakeListing| {
+        listing.quote_index = Some(2);
+        listing.lenders = vec![FakeLender { tokens: (0, 2), kind: 0 }];
+    })]
+    #[case::of_the_hook_pairs_tokens_the_other_way(|listing: &mut FakeListing| {
+        listing.base_index = 1;
+    })]
+    #[case::of_a_version_with_no_figure(|listing: &mut FakeListing| {
+        listing.pool_code_version = Some(3);
+    })]
+    #[tokio::test]
+    async fn a_credit_listing_its_pools_lenders_cannot_charge_needs_its_own_gas(
+        #[case] change: fn(&mut FakeListing),
+    ) {
+        let mut other = unnamed_credit(2, vec![FakeLender::of(0)]);
+        change(&mut other);
+        let server = FakeNode::new(vec![unnamed_credit(1, vec![FakeLender::of(0)]), other])
+            .spawn()
+            .await;
+        let builder = || lenders_builder(server.url());
+
+        assert_eq!(quoted_by(&known_source(builder())).await, ids([1]));
+
+        let named = builder().credit_listing(2, credit_gas());
+        assert_eq!(quoted_by(&known_source(named)).await, ids([1, 2]));
+    }
+
+    /// A credit listing named its own gas is charged that, neither its lenders' figures nor its
+    /// pool's hooks on top, and its pool is asked for no lender: its three views alone. One charged
+    /// by its lenders takes its pool's hooks on top of its custody and route figures and of the
+    /// fill its gas limit is sized from, its pool asked nine calls more.
+    #[tokio::test]
+    async fn a_credit_listings_own_gas_wins_and_its_pools_hooks_add_to_its_lenders_alone() {
+        let on_hooks = |id| FakeListing {
+            safety_hooks: HOOKS.to_vec(),
+            ..unnamed_credit(id, vec![FakeLender::of(0)])
+        };
+        let (own, unnamed) = (on_hooks(1), on_hooks(2));
+        let node = FakeNode::new(vec![own.clone(), unnamed.clone()]);
+        let views = Arc::clone(&node.pool_views);
+        let server = node.spawn().await;
+        let builder = lenders_builder(server.url())
+            .approved_safety_hooks(approved_hooks())
+            .credit_listing(1, credit_gas());
+
+        let books = known_source(builder)
+            .fetch()
+            .await
+            .unwrap()
+            .books;
+
+        assert_eq!(credit_charged(&books, &own), (credit_gas(), None));
+        assert_eq!(
+            credit_charged(&books, &unnamed),
+            (lender_gas((160_000, 158_000), (560_000, 580_000), 760_000), Some(974_000))
+        );
+        assert_eq!(views.load(Ordering::SeqCst), 3 + 3 + 9);
+    }
+
+    /// A credit listing charged by its lenders takes the routed sizes off one named its own gas on
+    /// the same pool, as a second one so named does, and its own with them: the route of either may
+    /// leave the pool owing what the other pays out. On a pool each, both are quoted their route.
+    #[rstest]
+    #[tokio::test]
+    async fn an_unnamed_credit_listing_takes_the_routed_sizes_off_a_named_one_of_its_pool(
+        #[values(false, true)] sharing: bool,
+    ) {
+        let named = unnamed_credit(1, vec![FakeLender::of(0)]);
+        let mut unnamed = unnamed_credit(2, vec![FakeLender::of(0)]);
+        if sharing {
+            unnamed.pool = named.pool;
+        }
+        let server = FakeNode::new(vec![named.clone(), unnamed.clone()])
+            .spawn()
+            .await;
+        let builder = lenders_builder(server.url()).credit_listing(1, credit_gas());
+
+        let books = known_source(builder)
+            .fetch()
+            .await
+            .unwrap()
+            .books;
+
+        for listing in [named, unnamed] {
+            let most = most_sold(state_for(&books, &listing));
+            assert_eq!(most > U256::from(100_000_000_000_000_000u64), !sharing, "{most}");
+        }
+    }
+
+    /// A pool's lenders are read at every poll. Its credit listing's routed sizes are quoted at
+    /// one, not at the next, the pool having taken a lender of a kind with no figure, and again
+    /// once that lender is gone.
+    #[tokio::test]
+    async fn a_lender_added_between_two_polls_takes_its_listings_routed_sizes_off() {
+        let listing = unnamed_credit(1, vec![FakeLender::of(0)]);
+        let node = Arc::new(Mutex::new(FakeNode::new(vec![listing.clone()])));
+        let server = FakeNode::spawn_shared(Arc::clone(&node)).await;
+        let source = known_source(lenders_builder(server.url()));
+        let routed = (lender_gas((100_000, 98_000), (500_000, 520_000), 700_000), Some(899_000));
+        let poll = || async { credit_charged(&source.fetch().await.unwrap().books, &listing) };
+
+        assert_eq!(poll().await, routed);
+
+        node.lock().unwrap().listings[0]
+            .lenders
+            .push(FakeLender::of(3));
+        assert_eq!(poll().await, (custody_gas(), None));
+
+        node.lock().unwrap().listings[0]
+            .lenders
+            .pop();
+        assert_eq!(poll().await, routed);
+    }
+
+    /// The builder refuses a lender's gas it cannot charge: of a pool version the feed does not
+    /// read, of a lender named twice, over 8,000,000 in any figure, and with a dearest fill under
+    /// its dearest charge and the least refund. A zero figure cannot be written at all
+    /// ([`DirectionGas`] holds none).
+    #[rstest]
+    #[case::version_zero(vec![(0, 0, custody_gas())], "not one this feed reads")]
+    #[case::version_4(vec![(4, 0, custody_gas())], "not one this feed reads")]
+    #[case::version_6(vec![(6, 0, custody_gas())], "not one this feed reads")]
+    #[case::named_twice(vec![(5, 0, custody_gas()), (5, 0, credit_gas())], "named twice")]
+    #[case::custody_selling(vec![(5, 0, lender_gas((8_000_001, 1), (1, 1), 0))], "over 8,000,000")]
+    #[case::custody_buying(vec![(5, 0, lender_gas((1, 8_000_001), (1, 1), 0))], "over 8,000,000")]
+    #[case::route_selling(vec![(5, 0, lender_gas((1, 1), (8_000_001, 1), 0))], "over 8,000,000")]
+    #[case::route_buying(vec![(5, 0, lender_gas((1, 1), (1, 8_000_001), 0))], "over 8,000,000")]
+    #[case::the_dearest_fill(vec![(5, 0, lender_gas((1, 1), (1, 1), 8_000_001))], "over 8,000,000")]
+    #[case::a_dearest_fill_under_its_route(
+        vec![(5, 0, lender_gas((1, 1), (500_000, 520_000), 539_899))],
+        "dearest charge"
+    )]
+    fn the_builder_refuses_a_lenders_gas_it_cannot_charge(
+        #[case] figures: Vec<(u32, u8, CreditGas)>,
+        #[case] reason: &str,
+    ) {
+        let builder = unnamed_builder("http://node".to_string()).class_credit_gas(figures);
+
+        assert_refused(builder, reason);
+    }
+
+    /// The builder takes each lender's gas once a version, the least dearest fill a route can have,
+    /// and one with no route's figures, which leaves its listings what their pools' custody pays.
+    #[test]
+    fn the_builder_takes_a_lenders_gas_at_its_bounds() {
+        let least = lender_gas((1, 1), (500_000, 520_000), 539_900);
+        let builder = unnamed_builder("http://node".to_string())
+            .pool_versions_read_as_5([6])
+            .class_credit_gas([(5, 0, least), (6, 0, least), (5, 2, custody_gas())]);
+
+        assert!(builder.build_path().is_ok());
+    }
+
     /// A door is where its code lands under the configured factory and its listing id, whatever
     /// the factory's `doorOf` says.
     #[tokio::test]
@@ -5412,7 +5811,7 @@ mod tests {
             book::sim::SwapDirection,
             pamm::protocols::efficient_prop::{
                 overrides::{MERGE_WINDOW, SLOT_SECS},
-                state::GasChain,
+                state::{GasChain, CREDIT_GAS_TABLE},
                 test_support::{
                     approved_desks, credit_gas, desk_cell, ethereum_deployment, left_out_of_a_poll,
                     named_gas, price_contract, quote_word, spawn_shared_state_server,
@@ -7357,12 +7756,13 @@ mod tests {
             }
         }
 
-        /// A credit listing is left out where it is not named, or where its credit mode is one
-        /// the front does not know; a listing without a credit mode beside it is served at the
-        /// gas named for it.
+        /// A credit listing of mode 3 is left out where it is not named, and so is one whose
+        /// credit mode the front does not know; a listing without a credit mode beside it is
+        /// served at the gas named for it. One of mode 1 or 2 not named is served, charged by its
+        /// pool's lenders ([`an_unnamed_credit_listing_is_charged_its_lenders_measured_gas`]).
         #[rstest]
-        #[case::not_named(2, &[])]
-        #[case::another_named(2, &[3])]
+        #[case::not_named(3, &[])]
+        #[case::another_named(3, &[3])]
         #[case::a_mode_the_front_does_not_know(4, &[1])]
         #[tokio::test]
         async fn a_credit_listing_not_named_is_not_served(
@@ -7381,6 +7781,60 @@ mod tests {
 
             assert_eq!(books.len(), 1);
             assert_eq!(state_for(&books, &plain).credit, Some(named_gas()));
+        }
+
+        /// A builder of the fake front on `config`'s chain approving its desks and naming no gas.
+        fn builder_naming_no_gas(
+            config: BookFeedConfig,
+            node_url: String,
+            state_url: String,
+        ) -> EfficientPropFeedBuilder {
+            EfficientPropFeedBuilder::new(config, node_url, ethereum_deployment())
+                .with_approved_desks(approved_desks())
+                .usd_quote_tokens(HashSet::from([bytes(usdc_address())]))
+                .state_urls([state_url])
+        }
+
+        /// What this crate's table charges a credit listing on a pool of version 5 whose one lender
+        /// is of `kind` on `chain`, and what its book adds to a gas limit.
+        fn measured_gas(chain: GasChain, kind: u8) -> (CreditGas, Option<u64>) {
+            let (.., gas) = *CREDIT_GAS_TABLE
+                .iter()
+                .find(|&&(version, on, lender, _)| (version, on, lender) == (5, chain, kind))
+                .unwrap();
+            let most = gas.most_before_refunds.unwrap().get() + 19_200;
+            (gas, Some(most + most.div_ceil(4)))
+        }
+
+        /// A credit listing on Ethereum named no gas is charged what its pool's lender, Morpho
+        /// Blue, was measured to cost, read with its door's quotes in the next block, whatever the
+        /// caller names for that lender and whichever path the listings with no credit mode take.
+        #[rstest]
+        #[case::naming_no_lenders_gas(Vec::new())]
+        #[case::naming_less_for_its_lender(vec![(5, 0, lender_gas((1, 1), (1, 1), 19_901))])]
+        #[tokio::test]
+        async fn an_unnamed_credit_listing_is_charged_its_lenders_measured_gas(
+            #[case] named: Vec<(u32, u8, CreditGas)>,
+            #[values(
+                EfficientPropFeedBuilder::with_fallback_router,
+                EfficientPropFeedBuilder::without_fallback_router
+            )]
+            path: fn(EfficientPropFeedBuilder) -> EfficientPropFeedBuilder,
+        ) {
+            let listing = FakeListing::ethereum_credit(1);
+            let node = FakeNode::ethereum(vec![listing.clone()])
+                .spawn()
+                .await;
+            let state = spawn_state_server(next_map(&[(1, false)])).await;
+            let builder = builder_naming_no_gas(ethereum_config(), node.url(), state.url())
+                .class_credit_gas(named);
+            let mut source = path(builder).build().unwrap().source;
+            source.clock = Arc::new(|| NOW_MS);
+            known(&source);
+
+            let books = source.fetch().await.unwrap().books;
+
+            assert_eq!(credit_charged(&books, &listing), measured_gas(GasChain::Ethereum, 0));
         }
 
         /// A credit listing sharing its pool keeps its route beside listings its route cannot
@@ -8190,20 +8644,21 @@ mod tests {
         }
 
         /// What a poll that names no credit listing leaves out whatever its maker's update writes:
-        /// the rule the fork poll holds its served listings to.
+        /// the rule the fork poll holds its served listings to. A listing of credit mode 1 or 2 is
+        /// not left out: its pool's lenders charge it.
         #[rstest]
         #[case::a_word_listing(0, FENCE_WORD, 0, (0, 0), None)]
         #[case::no_fence(0, FENCE_NONE, 0, (0, 0), None)]
         #[case::a_print_on_an_approved_source(0, FENCE_PRINT, 0, (APPROVED_SOURCE, 0), None)]
         #[case::a_print_with_an_approved_backup(0, FENCE_PRINT, 0, (APPROVED_SOURCE, 2), None)]
         #[case::a_session_on_an_approved_source(0, FENCE_SESSION, 0, (APPROVED_SOURCE, 0), None)]
-        #[case::credit_mode_1(1, FENCE_WORD, 0, (0, 0), Some("credit mode"))]
+        #[case::credit_mode_1(1, FENCE_WORD, 0, (0, 0), None)]
         #[case::credit_mode_2_on_an_approved_source(
             2,
             FENCE_PRINT,
             0,
             (APPROVED_SOURCE, 0),
-            Some("credit mode")
+            None
         )]
         #[case::credit_mode_3(3, FENCE_NONE, 0, (0, 0), Some("credit mode"))]
         #[case::a_print_on_another_source(0, FENCE_PRINT, 0, (9, 0), Some("not approved"))]
@@ -8594,6 +9049,55 @@ mod tests {
             let again = published(&polled.source).await;
             assert!(again.contains_key(&first));
             assert_eq!(again.len(), sampled.len());
+        }
+
+        /// A pool's lenders are read with its door's quotes at every head. Its credit listing's
+        /// routed sizes are quoted at one head and not at the next, where its pool has a lender of
+        /// a kind with no figure, nor at the poll after it at that head, which asks no door. They
+        /// are quoted again at the head that lender is gone at.
+        #[tokio::test]
+        async fn a_lender_added_at_a_new_head_takes_its_listings_routed_sizes_off() {
+            let (listings, map) = reuse_fixture();
+            let listing = listings[3].clone();
+            let mut polled = Polled::new(FakeNode::ethereum(listings), map).await;
+            let (node_url, state_url) = polled.urls.clone();
+            let mut source = builder_naming_no_gas(ethereum_config(), node_url, state_url)
+                .without_fallback_router()
+                .build()
+                .unwrap()
+                .source;
+            source.clock = Arc::clone(&polled.source.clock);
+            known(&source);
+            polled.source = source;
+            let poll = || async {
+                credit_charged(
+                    &polled
+                        .source
+                        .fetch()
+                        .await
+                        .unwrap()
+                        .books,
+                    &listing,
+                )
+            };
+            let routed = measured_gas(GasChain::Ethereum, 0);
+            let custody = (CreditGas { route: None, most_before_refunds: None, ..routed.0 }, None);
+
+            assert_eq!(poll().await, routed);
+
+            head_moves_on(&polled, 1);
+            polled.node.lock().unwrap().listings[3]
+                .lenders
+                .push(FakeLender::of(3));
+            assert_eq!(poll().await, custody);
+            assert_eq!(poll().await, custody);
+            assert_eq!(polled.reuses(), 1, "a poll at the head it read asked a door");
+
+            head_moves_on(&polled, 1);
+            polled.node.lock().unwrap().listings[3]
+                .lenders
+                .pop();
+            assert_eq!(poll().await, routed);
         }
 
         /// The node's head `blocks` further on, with its makers' updates for the block after it
@@ -9671,6 +10175,30 @@ mod tests {
                 .unwrap();
 
                 assert_named_gas_outlook(books.values().next().unwrap());
+            }
+
+            /// A credit listing on BNB Chain named no gas is charged what its pool's lender, Venus,
+            /// was measured to cost there.
+            #[tokio::test]
+            async fn an_unnamed_credit_listing_is_charged_what_venus_was_measured_to_cost() {
+                let listing = FakeListing {
+                    lenders: vec![FakeLender::of(2)],
+                    ..FakeListing::ethereum_credit(1)
+                };
+                let node = FakeNode::bnb(vec![listing.clone()])
+                    .spawn()
+                    .await;
+                let state = spawn_state_server(bnb_map(&[(1, false)])).await;
+                let mut source = builder_naming_no_gas(bnb_config(), node.url(), state.url())
+                    .build()
+                    .unwrap()
+                    .source;
+                source.clock = Arc::new(|| NOW_MS);
+                known(&source);
+
+                let books = source.fetch().await.unwrap().books;
+
+                assert_eq!(credit_charged(&books, &listing), measured_gas(GasChain::Bnb, 2));
             }
 
             /// A credit listing named with its gas is served on BNB Chain as on Ethereum: its

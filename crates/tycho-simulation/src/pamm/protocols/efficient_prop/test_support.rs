@@ -35,8 +35,8 @@ use crate::{
         reader::{
             balanceOfCall, clockCall, complianceConfigCall, deskCellOfCall, doorOfCall,
             doorViewCall, poolCodeVersionCall, quoteCall, quoteFillableCall, quoteFromCall,
-            safetyHooksCall, BASECall, CELL_CODEHASHCall, DOOR_CODEHASHCall, DoorView, FRONTCall,
-            LISTINGCall, Timing, IMPLEMENTATION_SLOT,
+            safetyHooksCall, venueCountCall, venueInfoCall, BASECall, CELL_CODEHASHCall,
+            DOOR_CODEHASHCall, DoorView, FRONTCall, LISTINGCall, Timing, IMPLEMENTATION_SLOT,
         },
         state::{
             CreditGas, DirectionGas, EfficientPropState, FillReads, GasChain, PairPlace,
@@ -58,9 +58,8 @@ pub(super) const DOOR_CODEHASH: B256 = B256::repeat_byte(0xdc);
 /// integration reads.
 pub(super) const CELL_CODEHASH: B256 = BUILDER_DESK_CODEHASH;
 /// The creation code hash of the fake front's desk contracts on a storage-lane chain, where a
-/// deployment names its front's own: a test value.
-pub(super) const STORAGE_DESK_CODEHASH: B256 =
-    b256!("ade6bed471ff001d34bbcfe90483318afba0d247129f26795e32f0c9817daef0");
+/// deployment names its front's own: a made-up one.
+pub(super) const STORAGE_DESK_CODEHASH: B256 = B256::repeat_byte(0x5d);
 
 /// How far into its second the fake BNB Chain node's latest block was made, ms.
 pub(super) const BNB_HEAD_SUB_MS: u64 = 300;
@@ -558,17 +557,59 @@ pub(super) enum PoolView {
     CodeVersion,
     ComplianceConfig,
     SafetyHooks,
+    LenderCount,
+    /// The lender of this id.
+    Lender(u8),
 }
 
 impl PoolView {
-    /// The view a call of `selector` asks, if any.
-    fn of(selector: [u8; 4]) -> Option<Self> {
-        match selector {
+    /// The view the call `data` asks, if any.
+    fn of(data: &[u8]) -> Option<Self> {
+        match <[u8; 4]>::try_from(data.get(..4)?).ok()? {
             poolCodeVersionCall::SELECTOR => Some(Self::CodeVersion),
             complianceConfigCall::SELECTOR => Some(Self::ComplianceConfig),
             safetyHooksCall::SELECTOR => Some(Self::SafetyHooks),
+            venueCountCall::SELECTOR => Some(Self::LenderCount),
+            venueInfoCall::SELECTOR => venueInfoCall::abi_decode(data)
+                .ok()
+                .map(|call| Self::Lender(call.id)),
             _ => None,
         }
+    }
+}
+
+/// A lender of a listing's pool.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct FakeLender {
+    /// Its collateral and what it lends, as indices of the pool's tokens.
+    pub tokens: (u8, u8),
+    /// The kind of lender it is.
+    pub kind: u8,
+}
+
+impl FakeLender {
+    /// A lender of `kind` to the pool's hook pair, its token 1 lent on its token 0.
+    pub(super) fn of(kind: u8) -> Self {
+        Self { tokens: (0, 1), kind }
+    }
+
+    /// What the pool answers to `venueInfo(uint8)` of it: its account, its pair's id, its
+    /// collateral, what it lends, its kind, its flags, its capabilities, its bad debt marker,
+    /// its debt cap and its pinned loan-to-value, a word each.
+    pub(super) fn words(self) -> [U256; 10] {
+        let (collateral, lent) = self.tokens;
+        [
+            U256::from_be_slice(Address::repeat_byte(0x1e).as_slice()),
+            U256::ZERO,
+            U256::from(collateral),
+            U256::from(lent),
+            U256::from(self.kind),
+            U256::from(1u8),
+            U256::from(u32::MAX),
+            U256::ZERO,
+            U256::from(u128::MAX),
+            U256::from(u64::MAX),
+        ]
     }
 }
 
@@ -608,6 +649,9 @@ pub(super) struct FakeListing {
     pub compliance: (Address, u8, u8),
     /// What the pool answers to `safetyHooks()`: none by default.
     pub safety_hooks: Vec<Address>,
+    /// The pool's lenders by their ids, which `venueCount()` counts and `venueInfo(uint8)`
+    /// answers, reverting for an id past them: one of kind 0 to its hook pair by default.
+    pub lenders: Vec<FakeLender>,
     /// The views the pool answers otherwise than the fields above say, each with its answer's
     /// bytes as they are, or `None` where the call reverts.
     pub pool_answers: Vec<(PoolView, Option<Vec<u8>>)>,
@@ -736,6 +780,7 @@ impl FakeListing {
             pool_code_version: Some(POOL_CODE_VERSION_CURRENT),
             compliance: (Address::ZERO, 0, 0),
             safety_hooks: Vec::new(),
+            lenders: vec![FakeLender::of(0)],
             pool_answers: Vec::new(),
             base_index: 0,
             quote_index: None,
@@ -2010,12 +2055,7 @@ impl FakeNode {
 
     /// Whether `call` asks one of the listings' pools one of its views.
     fn is_pool_view(&self, call: &Call3) -> bool {
-        let view = call
-            .callData
-            .get(..4)
-            .and_then(|selector| <[u8; 4]>::try_from(selector).ok())
-            .and_then(PoolView::of);
-        view.is_some() &&
+        PoolView::of(&call.callData).is_some() &&
             self.listings
                 .iter()
                 .any(|listing| listing.pool == call.target)
@@ -2322,7 +2362,7 @@ impl FakeNode {
             });
             return Some(U256::from(u8::from(!lacks)).abi_encode());
         }
-        if let Some(view) = PoolView::of(selector) {
+        if let Some(view) = PoolView::of(data) {
             // A pool asked one of its views answers as its listing says; an address that is no
             // listing's pool reverts.
             self.pool_views
@@ -2347,6 +2387,11 @@ impl FakeNode {
                     Some((hook, U256::from(mask), U256::from(hook_type)).abi_encode())
                 }
                 PoolView::SafetyHooks => Some(listing.safety_hooks.abi_encode()),
+                PoolView::LenderCount => Some(U256::from(listing.lenders.len()).abi_encode()),
+                PoolView::Lender(id) => listing
+                    .lenders
+                    .get(usize::from(id))
+                    .map(|lender| lender.words().abi_encode()),
             };
         }
         let Some(listing) = self
@@ -2538,9 +2583,10 @@ fn base_time_override(state: &Value) -> u64 {
     sub
 }
 
-/// Why a poll that names no credit listing serves no such listing, whatever its maker's update
-/// writes, if it does not: one with a credit mode, one reading a print (fence kind PRINT or
-/// SESSION, the settings word's bits 228-229) from a primary or a backup source (the sources
+/// Why a poll on Ethereum that names no credit listing serves no such listing of a version 5
+/// pool's hook pair, whatever its maker's update writes, if it does not: one of credit mode 3
+/// (one of mode 1 or 2 is charged by its pool's lenders), one reading a print (fence kind PRINT
+/// or SESSION, the settings word's bits 228-229) from a primary or a backup source (the sources
 /// word's bits 0-31 and 32-63) not among `approved`, or a tied listing (the settings word's bits
 /// 228-231 equal to 8). `None` where the poll must serve it once one answer writes what its fill
 /// reads and both its tokens are configured.
@@ -2554,8 +2600,8 @@ pub(super) fn left_out_of_a_poll(
     let source = |shift: usize| ((sources >> shift) & U256::from(u32::MAX)).to::<u32>();
     let (primary, backup) = (source(0), source(32));
     let prints = fence == FENCE_PRINT || fence == FENCE_SESSION;
-    if credit_mode != 0 {
-        Some("it has a credit mode and the poll names no credit listing")
+    if credit_mode > 2 {
+        Some("it has credit mode 3 and the poll names no credit listing")
     } else if prints &&
         !(approved.contains(&primary) && (backup == 0 || approved.contains(&backup)))
     {

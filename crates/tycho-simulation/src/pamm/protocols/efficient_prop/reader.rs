@@ -285,6 +285,25 @@ sol! {
     function complianceConfig() external view returns (address hook, uint8 mask, uint8 hookType);
     /// A pool's safety hooks, in order, as a pool of code version 5 answers them: none to four.
     function safetyHooks() external view returns (address[] memory);
+    /// How many lenders a pool of code version 5 has: their ids run from 0.
+    function venueCount() external view returns (uint256);
+    /// One of them: ten words. Its collateral and what it lends are indices of the pool's
+    /// tokens, and an id past the count reverts.
+    function venueInfo(uint8 id)
+        external
+        view
+        returns (
+            address account,
+            uint8 pairId,
+            uint8 collIdx,
+            uint8 debtIdx,
+            uint8 kind,
+            uint8 flags,
+            uint32 capabilities,
+            uint8 badDebtMarker,
+            uint128 debtCap,
+            uint64 pinLtvWad
+        );
     /// The front's tip-taking quote of one listing, the one the door's `quote` asks: with bit 253
     /// of `tip` set, where the plan takes the credit route, the route's planned output tagged with
     /// bit 255, else the custody answer untagged.
