@@ -1,3 +1,12 @@
+## [0.574.3](https://github.com/propeller-heads/tycho/compare/0.574.2...0.574.3) (2026-12-22)
+
+
+### Bug Fixes
+
+* **indexer:** check finalized slots before refetching a DCI token account ([cf154e2](https://github.com/propeller-heads/tycho/commit/cf154e2066ec1c45c8e0694bd43905da9410f211))
+* **indexer:** count tracked slots across all DCI cache layers ([141bab4](https://github.com/propeller-heads/tycho/commit/141bab4bd222b829a5ab72eef12efe71876ac72a))
+* **indexer:** give new DCI params to every component of an entrypoint ([e161457](https://github.com/propeller-heads/tycho/commit/e161457e22561d00ab11627dfcf49718c0a55414))
+
 ## [0.574.2](https://github.com/propeller-heads/tycho/compare/0.574.1...0.574.2) (2026-12-22)
 
 
