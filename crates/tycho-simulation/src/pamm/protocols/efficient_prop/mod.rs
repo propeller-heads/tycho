@@ -643,9 +643,8 @@
 //!
 //! One front and its listing-door factory ([`EfficientPropDeployment`]), at the same two addresses
 //! on Ethereum, BNB Chain, Base, Arbitrum and Robinhood, which [`EfficientPropFeedBuilder::new`]
-//! names. The front is live on Ethereum and BNB Chain, and not deployed yet on Base, Arbitrum and
-//! Robinhood. On a chain where none stands every poll fails and says so, and the feed serves once
-//! one does.
+//! names. Both are live on all five. At an address where no front stands every poll fails and says
+//! so, and the feed serves once one does.
 //!
 //! Each poll checks that the factory serves that front, and that the front's desks keep their
 //! makers' updates in the lane kind of its chain (`LANE_KIND`: 0 on Ethereum, 2 on BNB Chain, 1 on

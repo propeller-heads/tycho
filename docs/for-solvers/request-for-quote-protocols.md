@@ -390,7 +390,7 @@ let feed = EfficientPropFeedBuilder::new(book_config, rpc_url)
     .build()?;
 ```
 
-`PropAMMFront` (`0x0000000000aA12e24c43369A03A4b916D3Cd7CED`) is live on Ethereum and BNB Chain, and not deployed yet on Base, Arbitrum and Robinhood: there, every poll fails and says so.
+`PropAMMFront` (`0x0000000000aA12e24c43369A03A4b916D3Cd7CED`) is live on Ethereum, BNB Chain, Base, Arbitrum and Robinhood.
 
 Two lists narrow what the feed serves, and restrict nothing when left empty: the `implementations` of an `EfficientPropDeployment` given to `with_deployment` names the front implementations you accept, and a front on another ends the feed; `approved_price_sources` names the price sources a listing may read.
 

@@ -46,7 +46,7 @@ This test runs continuously in the cluster but it can also be run locally for de
 | `EFFICIENT_PROP_APPROVED_DESKS` | Comma-separated desk contracts (one per maker, the front's `deskCellOf` of a desk id) whose listings are served; required when `--pamm` lists `efficient-prop`. Anyone can reserve a listing and post quotes to it, so a listing of any other desk is left out | `0x7B5E145257eCb84Aa35c748b9941df564750a1d0` (the first maker's, on Ethereum) |
 | `LIQUIDFI_VOUCHER_API_KEY` | Optional: PancakeSwap LiquidFi voucher service key; with `--pamm liquidfi`, quotes with the discount vouchers issued to the chain's TychoRouter | |
 
-The front and its listing-door factory have one address on every chain, which the feed knows: `0x0000000000aA12e24c43369A03A4b916D3Cd7CED` and `0x96aff8335B2Ad024557885e76338A519DE788e95`. They are live on Ethereum and BNB Chain, and not deployed yet on Base, Arbitrum and Robinhood. Swaps are encoded on the chains whose `PropAMMExecutor` is in `executor_addresses.json`, today Ethereum (`0xc196f22d69d41A2B1DbF6ef8d28C09bc2CA4E4fa`) and Base (`0xF30f4c985fCA63913f421F78058031FA6514eF7f`); on the others they are simulated and skipped at encoding.
+The front and its listing-door factory have one address on every chain, which the feed knows: `0x0000000000aA12e24c43369A03A4b916D3Cd7CED` and `0x96aff8335B2Ad024557885e76338A519DE788e95`. They are live on all five chains. Swaps are encoded on the chains whose `PropAMMExecutor` is in `executor_addresses.json`, today Ethereum (`0xc196f22d69d41A2B1DbF6ef8d28C09bc2CA4E4fa`) and Base (`0xF30f4c985fCA63913f421F78058031FA6514eF7f`); on the others they are simulated and skipped at encoding.
 
 ### Command Line Arguments
 
