@@ -47,11 +47,13 @@
     "pamm:hanji": "0x6A07F55f563f530af82e6A9D348071d3f5d36a54",
     "pancakeswap_infinity_cl": "0xD28256Bac8B294AEA588B484B7e861Ad55E3B428",
     "rfq:metric": "0xbc95b804527A0A2bb8D90ddE2E6409Cc06505e0b",
-    "rfq:native": "0x6874a7766055cD0882f7a55Ed7852eDc58AD9D81"
+    "rfq:native": "0x6874a7766055cD0882f7a55Ed7852eDc58AD9D81",
+    "spark_psm3": "0x79A2f73bbc34aBAF13C2AFE74Df594552E403EF0"
   },
   "arbitrum": {
     "dodo_amm_v2": "0xD074E705a641F42558920e9A3CdFF00C70941C87",
     "rfq:native": "0x6874a7766055cD0882f7a55Ed7852eDc58AD9D81",
+    "spark_psm3": "0x79A2f73bbc34aBAF13C2AFE74Df594552E403EF0",
     "uniswap_v3": "0x9833C03d2597210F51048310D9720C49cD7ab7dD"
   },
   "polygon": {

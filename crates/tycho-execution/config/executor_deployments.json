@@ -346,6 +346,12 @@
         "0x9706D3fff42571305Fc201F996ADC0e768d72911"
       ]
     },
+    "spark_psm3": {
+      "contract": "SparkPsm3Executor",
+      "args": [
+        "0x1601843c5E9bC251A3272907010AFa41Fa18347E"
+      ]
+    },
     "subsidy": {
       "contract": "TychoSubsidizingExecutor",
       "args": [
@@ -450,6 +456,12 @@
       "contract": "NativeExecutor",
       "args": [
         "0x0183D055c77310aF03dCB397eFAA7E9cfB6dB59b"
+      ]
+    },
+    "spark_psm3": {
+      "contract": "SparkPsm3Executor",
+      "args": [
+        "0x2B05F8e1cACC6974fD79A673a341Fe1f58d27266"
       ]
     },
     "uniswap_v2": {

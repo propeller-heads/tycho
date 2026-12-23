@@ -1,0 +1,274 @@
+pragma solidity ^0.8.26;
+
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {SparkPsm3Executor} from "@src/executors/SparkPsm3Executor.sol";
+import {
+    SparkPsm3Forks,
+    SparkPsm3ExecutorFixture,
+    SparkPsm3RouterTestBase
+} from "./SparkPsm3.t.sol";
+
+/// The blocks the external-pocket tests fork at, which the `spark_psm3` state tests pin
+/// (`BASE_PIN` and `ARB_PIN` in crates/tycho-simulation/src/evm/protocol/spark_psm3/state.rs).
+abstract contract SparkPsm3PocketForks is SparkPsm3Forks {
+    uint256 internal constant BASE_POCKET_FORK_BLOCK = 62_720_000;
+    uint256 internal constant ARBITRUM_POCKET_FORK_BLOCK = 527_850_000;
+}
+
+/// USDC paid out of an external pocket, through the executor. Neither PSM has moved its pocket on
+/// chain (protocols/substreams/evm-spark-psm3/Readme.md names the blocks this was checked up to),
+/// so each test moves it as the owner can (`setPocket`, which moves the PSM's USDC to the pocket)
+/// and has the pocket approve the PSM. The PSM then pays USDC with
+/// `transferFrom(pocket, receiver)`, which FiatToken bounds by both the pocket's balance and its
+/// allowance to the PSM. Each test swaps three inputs from the same state: 1000 tokens, `atBound`
+/// (the largest input that pays at most min(balance, allowance)) and `atBound + 1`, which reverts.
+///
+/// The `spark_psm3` state's test `test_usdc_out_of_an_external_pocket_matches_the_fork_replay`
+/// quotes the same states and asserts the same amounts; change both together.
+abstract contract SparkPsm3PocketExecutorTestBase is
+    SparkPsm3ExecutorFixture,
+    SparkPsm3PocketForks
+{
+    /// @dev Swaps `amountIn` of `assetIn` to USDC through the executor and checks the receiver
+    ///      gets `expected`, which is the PSM's own preview, and that the payout spends as much
+    ///      of the pocket's allowance and balance.
+    function _swapToUsdc(
+        SparkPsm3Executor.Asset assetIn,
+        uint256 amountIn,
+        uint256 expected
+    ) internal {
+        IERC20 usdc = IERC20(_token(SparkPsm3Executor.Asset.Usdc));
+        assertEq(
+            _preview(assetIn, SparkPsm3Executor.Asset.Usdc, amountIn), expected
+        );
+        uint256 allowance = usdc.allowance(EXTERNAL_POCKET, _psm);
+        uint256 balance = usdc.balanceOf(EXTERNAL_POCKET);
+        _fundExecutor(address(_executor), assetIn, amountIn);
+
+        _executor.swap(
+            amountIn, _data(assetIn, SparkPsm3Executor.Asset.Usdc), BOB
+        );
+
+        assertEq(usdc.balanceOf(BOB), expected);
+        assertEq(usdc.allowance(EXTERNAL_POCKET, _psm), allowance - expected);
+        assertEq(usdc.balanceOf(EXTERNAL_POCKET), balance - expected);
+    }
+
+    /// @dev Moves the pocket out with `allowance`, then from that same state swaps 1000 tokens
+    ///      of `assetIn` for `outOfThousand`, `atBound` for min(balance, allowance) and
+    ///      `atBound + 1`, which reverts.
+    function _checkBound(
+        uint256 allowance,
+        SparkPsm3Executor.Asset assetIn,
+        uint256 outOfThousand,
+        uint256 atBound
+    ) internal {
+        uint256 balance = _moveThePocketTo(EXTERNAL_POCKET, allowance);
+        uint256 outAtBound = allowance < balance ? allowance : balance;
+        uint256 moved = vm.snapshotState();
+
+        _swapToUsdc(assetIn, 1000e18, outOfThousand);
+        vm.revertToState(moved);
+
+        _swapToUsdc(assetIn, atBound, outAtBound);
+        vm.revertToState(moved);
+
+        // The PSM itself would pay one unit more: the token refuses it.
+        assertEq(
+            _preview(assetIn, SparkPsm3Executor.Asset.Usdc, atBound + 1),
+            outAtBound + 1
+        );
+        _fundExecutor(address(_executor), assetIn, atBound + 1);
+        vm.expectRevert(bytes("SafeERC20/transfer-from-failed"));
+        _executor.swap(
+            atBound + 1, _data(assetIn, SparkPsm3Executor.Asset.Usdc), BOB
+        );
+    }
+}
+
+contract SparkPsm3PocketExecutorBaseTest is SparkPsm3PocketExecutorTestBase {
+    function _fork() internal override {
+        vm.createSelectFork(vm.rpcUrl("base"), BASE_POCKET_FORK_BLOCK);
+        _selectBase();
+    }
+
+    function testUsdsToUsdcAllowanceBinds() public {
+        _checkBound(
+            399_992_527_313,
+            SparkPsm3Executor.Asset.Usds,
+            1_000_000_000,
+            399_992_527_313_999_999_999_999
+        );
+    }
+
+    function testSusdsToUsdcAllowanceBinds() public {
+        _checkBound(
+            399_992_527_313,
+            SparkPsm3Executor.Asset.Susds,
+            1_117_731_507,
+            357_861_010_957_564_897_693_580
+        );
+    }
+
+    function testUsdsToUsdcBalanceBinds() public {
+        _checkBound(
+            1_999_962_636_568,
+            SparkPsm3Executor.Asset.Usds,
+            1_000_000_000,
+            999_981_318_284_999_999_999_999
+        );
+    }
+
+    function testSusdsToUsdcBalanceBinds() public {
+        _checkBound(
+            1_999_962_636_568,
+            SparkPsm3Executor.Asset.Susds,
+            1_117_731_507,
+            894_652_527_393_912_244_233_951
+        );
+    }
+}
+
+contract SparkPsm3PocketExecutorArbitrumTest is
+    SparkPsm3PocketExecutorTestBase
+{
+    function _fork() internal override {
+        vm.createSelectFork(vm.rpcUrl("arbitrum"), ARBITRUM_POCKET_FORK_BLOCK);
+        _selectArbitrum();
+    }
+
+    function testUsdsToUsdcAllowanceBinds() public {
+        _checkBound(
+            3_999_838_261_388,
+            SparkPsm3Executor.Asset.Usds,
+            1_000_000_000,
+            3_999_838_261_388_999_999_999_999
+        );
+    }
+
+    function testSusdsToUsdcAllowanceBinds() public {
+        _checkBound(
+            3_999_838_261_388,
+            SparkPsm3Executor.Asset.Susds,
+            1_117_731_374,
+            3_578_532_690_282_643_404_526_481
+        );
+    }
+
+    function testUsdsToUsdcBalanceBinds() public {
+        _checkBound(
+            19_999_191_306_940,
+            SparkPsm3Executor.Asset.Usds,
+            1_000_000_000,
+            9_999_595_653_470_999_999_999_999
+        );
+    }
+
+    function testSusdsToUsdcBalanceBinds() public {
+        _checkBound(
+            19_999_191_306_940,
+            SparkPsm3Executor.Asset.Susds,
+            1_117_731_374,
+            8_946_331_725_705_266_507_293_880
+        );
+    }
+}
+
+/// The router pays USDC out of an external pocket: a single swap at the allowance bound fills,
+/// and one unit past it reverts.
+abstract contract SparkPsm3PocketRouterTestBase is
+    SparkPsm3RouterTestBase,
+    SparkPsm3PocketForks
+{
+    /// @dev Swaps `amountIn` USDS to USDC through `singleSwap` as BOB, expecting
+    ///      `expectedAmountOut` and accepting no less.
+    function _routeUsdsToUsdc(uint256 amountIn, uint256 expectedAmountOut)
+        internal
+        returns (uint256 amountOut)
+    {
+        vm.prank(BOB);
+        amountOut = tychoRouter.singleSwap(
+            amountIn,
+            _token(SparkPsm3Executor.Asset.Usds),
+            _token(SparkPsm3Executor.Asset.Usdc),
+            expectedAmountOut,
+            expectedAmountOut,
+            BOB,
+            noClientFee(),
+            encodeSingleSwap(
+                _sparkPsm3Executor,
+                _data(
+                    SparkPsm3Executor.Asset.Usds, SparkPsm3Executor.Asset.Usdc
+                )
+            )
+        );
+    }
+
+    /// @dev With the pocket external and its allowance `allowance`, routes the largest input
+    ///      paying at most `allowance` USDC, then one unit more, which the token refuses.
+    function _checkRoute(uint256 allowance) internal {
+        IERC20 usdc = IERC20(_token(SparkPsm3Executor.Asset.Usdc));
+        _moveThePocketTo(EXTERNAL_POCKET, allowance);
+        uint256 atBound = (allowance + 1) * 1e12 - 1;
+        _fundBob(SparkPsm3Executor.Asset.Usds, atBound + 1);
+        uint256 moved = vm.snapshotState();
+
+        assertEq(_routeUsdsToUsdc(atBound, allowance), allowance);
+        assertEq(usdc.balanceOf(BOB), allowance);
+        assertEq(usdc.allowance(EXTERNAL_POCKET, _psm), 0);
+        _assertNothingAtTheRouter();
+        vm.revertToState(moved);
+
+        // The PSM itself would pay one unit more: the token refuses it.
+        assertEq(
+            _preview(
+                SparkPsm3Executor.Asset.Usds,
+                SparkPsm3Executor.Asset.Usdc,
+                atBound + 1
+            ),
+            allowance + 1
+        );
+        vm.expectRevert(bytes("SafeERC20/transfer-from-failed"));
+        _routeUsdsToUsdc(atBound + 1, allowance + 1);
+    }
+}
+
+contract TychoRouterForSparkPsm3PocketBaseTest is
+    SparkPsm3PocketRouterTestBase
+{
+    function getChain() public pure override returns (string memory) {
+        return "base";
+    }
+
+    function getForkBlock() public pure override returns (uint256) {
+        return BASE_POCKET_FORK_BLOCK;
+    }
+
+    function _select() internal override {
+        _selectBase();
+    }
+
+    function testUsdsToUsdcAtTheAllowanceBound() public {
+        _checkRoute(399_992_527_313);
+    }
+}
+
+contract TychoRouterForSparkPsm3PocketArbitrumTest is
+    SparkPsm3PocketRouterTestBase
+{
+    function getChain() public pure override returns (string memory) {
+        return "arbitrum";
+    }
+
+    function getForkBlock() public pure override returns (uint256) {
+        return ARBITRUM_POCKET_FORK_BLOCK;
+    }
+
+    function _select() internal override {
+        _selectArbitrum();
+    }
+
+    function testUsdsToUsdcAtTheAllowanceBound() public {
+        _checkRoute(3_999_838_261_388);
+    }
+}

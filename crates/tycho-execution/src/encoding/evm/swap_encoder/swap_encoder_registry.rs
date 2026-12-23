@@ -37,8 +37,9 @@ use crate::encoding::{
             native_wrap::WrapSwapEncoder, pancakeswap_infinity::PancakeswapInfinitySwapEncoder,
             propamm::PropAMMSwapEncoder, ring_swap_v2::RingSwapV2SwapEncoder,
             rocketpool::RocketpoolSwapEncoder, sky::SkySwapEncoder,
-            slipstreams::SlipstreamsSwapEncoder, uniswap_v2::UniswapV2SwapEncoder,
-            uniswap_v3::UniswapV3SwapEncoder, uniswap_v4::UniswapV4SwapEncoder,
+            slipstreams::SlipstreamsSwapEncoder, spark_psm3::SparkPsm3SwapEncoder,
+            uniswap_v2::UniswapV2SwapEncoder, uniswap_v3::UniswapV3SwapEncoder,
+            uniswap_v4::UniswapV4SwapEncoder,
         },
     },
     swap_encoder::SwapEncoder,
@@ -294,6 +295,9 @@ impl SwapEncoderRegistry {
                 Box::new(HanjiSwapEncoder::new(executor_address, self.chain, config)?)
             }
             "sky" => Box::new(SkySwapEncoder::new(executor_address, self.chain, config)?),
+            "spark_psm3" => {
+                Box::new(SparkPsm3SwapEncoder::new(executor_address, self.chain, config)?)
+            }
             "erc4626" => Box::new(ERC4626SwapEncoder::new(executor_address, self.chain, config)?),
             "lunarbase" => {
                 Box::new(LunarBaseSwapEncoder::new(executor_address, self.chain, config)?)

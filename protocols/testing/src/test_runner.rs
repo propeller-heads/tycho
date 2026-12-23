@@ -103,6 +103,8 @@ static CLONE_TO_BASE_PROTOCOL: LazyLock<HashMap<&str, &str>> = LazyLock::new(|| 
         ("robinhood-uniswap-v4-with-hooks", "ethereum-uniswap-v4/with-hooks"),
         ("elysium-uniswap-v4-with-hooks", "ethereum-uniswap-v4/with-hooks"),
         ("bsc-ring-swap-v2", "ethereum-ring-swap-v2"),
+        ("base-spark-psm3", "evm-spark-psm3"),
+        ("arbitrum-spark-psm3", "evm-spark-psm3"),
     ])
 });
 
@@ -2924,35 +2926,70 @@ tests:
 
     #[test]
     fn robinhood_uniswap_v4_with_hooks_resolves_to_the_nested_with_hooks_config() {
-        uniswap_v4_with_hooks_resolves_to_the_nested_with_hooks_config(
+        clone_resolves_to_package_config(
             Chain::Robinhood,
             "robinhood-uniswap-v4-with-hooks",
+            "ethereum-uniswap-v4/with-hooks",
             "integration_test_robinhood_uniswap_v4_with_hooks.tycho.yaml",
         );
     }
 
     #[test]
     fn elysium_uniswap_v4_with_hooks_resolves_to_the_nested_with_hooks_config() {
-        uniswap_v4_with_hooks_resolves_to_the_nested_with_hooks_config(
+        clone_resolves_to_package_config(
             Chain::Elysium,
             "elysium-uniswap-v4-with-hooks",
+            "ethereum-uniswap-v4/with-hooks",
             "integration_test_elysium_uniswap_v4_with_hooks.tycho.yaml",
         );
     }
 
-    fn uniswap_v4_with_hooks_resolves_to_the_nested_with_hooks_config(
+    #[test]
+    fn bsc_ring_swap_v2_uses_shared_package_config() {
+        clone_resolves_to_package_config(
+            Chain::Bsc,
+            "bsc-ring-swap-v2",
+            "ethereum-ring-swap-v2",
+            "integration_test_bsc_ring_swap_v2.tycho.yaml",
+        );
+    }
+
+    #[test]
+    fn base_spark_psm3_uses_shared_package_config() {
+        clone_resolves_to_package_config(
+            Chain::Base,
+            "base-spark-psm3",
+            "evm-spark-psm3",
+            "integration_test_base_spark_psm3.tycho.yaml",
+        );
+    }
+
+    #[test]
+    fn arbitrum_spark_psm3_uses_shared_package_config() {
+        clone_resolves_to_package_config(
+            Chain::Arbitrum,
+            "arbitrum-spark-psm3",
+            "evm-spark-psm3",
+            "integration_test_arbitrum_spark_psm3.tycho.yaml",
+        );
+    }
+
+    /// The protocol name `clone` resolves to `package`, a path under protocols/substreams, and to
+    /// its own test yaml `config_file`, which exists in the package.
+    fn clone_resolves_to_package_config(
         chain: Chain,
-        protocol: &str,
+        clone: &str,
+        package: &str,
         config_file: &str,
     ) {
         // Path resolution never contacts the RPC, so a placeholder URL keeps this test runnable
         // in the no-external-deps CI job, which does not set RPC_URL.
-        let runner = get_mocked_runner_for(chain, protocol, "http://localhost:8545".to_string());
+        let runner = get_mocked_runner_for(chain, clone, "http://localhost:8545".to_string());
 
         assert!(
             runner
                 .substreams_path
-                .ends_with("ethereum-uniswap-v4/with-hooks"),
+                .ends_with(Path::new("substreams").join(package)),
             "unexpected substreams_path: {}",
             runner.substreams_path.display()
         );
@@ -2963,30 +3000,12 @@ tests:
                 .and_then(|name| name.to_str()),
             Some(config_file)
         );
-    }
-
-    #[test]
-    fn bsc_ring_swap_v2_uses_shared_package_config() {
-        let runner = get_mocked_runner_for(
-            Chain::Bsc,
-            "bsc-ring-swap-v2",
-            "http://localhost:8545".to_string(),
-        );
-
-        assert!(
-            runner
-                .substreams_path
-                .ends_with("substreams/ethereum-ring-swap-v2"),
-            "unexpected substreams_path: {}",
-            runner.substreams_path.display()
-        );
-        assert_eq!(
-            runner
-                .config_file_path
-                .file_name()
-                .and_then(|name| name.to_str()),
-            Some("integration_test_bsc_ring_swap_v2.tycho.yaml")
-        );
+        // The mocked runner's root is the current directory, so check the file in the repo.
+        let yaml = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../substreams")
+            .join(package)
+            .join(config_file);
+        assert!(yaml.exists(), "missing {}", yaml.display());
     }
 
     #[test]

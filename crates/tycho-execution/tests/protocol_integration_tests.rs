@@ -4813,8 +4813,9 @@ fn elfomofi_swap(base: Bytes, token_in: Bytes, token_out: Bytes) -> Swap {
 /// Sells 0.1 WETH for USDC on ElFomoFi's Base book.
 #[test]
 fn test_single_encoding_strategy_elfomofi() {
-    write_route_on_base(
+    write_route(
         "test_single_encoding_strategy_elfomofi",
+        Chain::Base,
         100_000_000_000_000_000,
         vec![elfomofi_swap(weth_on_base(), weth_on_base(), usdc_on_base())],
     );
@@ -4824,8 +4825,9 @@ fn test_single_encoding_strategy_elfomofi() {
 /// book: the second hop is funded by the first hop's output.
 #[test]
 fn test_sequential_encoding_strategy_elfomofi() {
-    write_route_on_base(
+    write_route(
         "test_sequential_encoding_strategy_elfomofi",
+        Chain::Base,
         1_000_000,
         vec![
             elfomofi_swap(cbbtc_on_base(), cbbtc_on_base(), usdc_on_base()),
@@ -4853,8 +4855,9 @@ fn elfomofi_fallback_swap(base: Bytes, token_in: Bytes, token_out: Bytes, pool: 
 /// Sells 0.1 WETH for USDC through ElFomoFi's fallback router.
 #[test]
 fn test_single_encoding_strategy_elfomofi_fallback_sell_weth() {
-    write_route_on_base(
+    write_route(
         "test_single_encoding_strategy_elfomofi_fallback_sell_weth",
+        Chain::Base,
         100_000_000_000_000_000,
         vec![elfomofi_fallback_swap(
             weth_on_base(),
@@ -4868,8 +4871,9 @@ fn test_single_encoding_strategy_elfomofi_fallback_sell_weth() {
 /// Buys WETH with 300 USDC through ElFomoFi's fallback router.
 #[test]
 fn test_single_encoding_strategy_elfomofi_fallback_buy_weth() {
-    write_route_on_base(
+    write_route(
         "test_single_encoding_strategy_elfomofi_fallback_buy_weth",
+        Chain::Base,
         300_000_000,
         vec![elfomofi_fallback_swap(
             weth_on_base(),
@@ -4884,8 +4888,9 @@ fn test_single_encoding_strategy_elfomofi_fallback_buy_weth() {
 /// fallback router: the second hop is funded by the first hop's output.
 #[test]
 fn test_sequential_encoding_strategy_elfomofi_fallback() {
-    write_route_on_base(
+    write_route(
         "test_sequential_encoding_strategy_elfomofi_fallback",
+        Chain::Base,
         1_000_000,
         vec![
             elfomofi_fallback_swap(
@@ -4904,9 +4909,9 @@ fn test_sequential_encoding_strategy_elfomofi_fallback() {
     );
 }
 
-/// Writes the calldata of `swaps`, encoded as one route on Base for Bob, under `name`. The route
-/// sells `amount` of the first swap's input for the last swap's output, with a minimum of 1.
-fn write_route_on_base(name: &str, amount: u128, swaps: Vec<Swap>) {
+/// Writes the calldata of `swaps`, encoded as one route on `chain` for Bob, under `name`. The
+/// route sells `amount` of the first swap's input for the last swap's output, with a minimum of 1.
+fn write_route(name: &str, chain: Chain, amount: u128, swaps: Vec<Swap>) {
     let token_in = swaps[0].token_in().address.clone();
     let token_out = swaps
         .last()
@@ -4924,7 +4929,7 @@ fn write_route_on_base(name: &str, amount: u128, swaps: Vec<Swap>) {
         BigUint::from(1u8),
         swaps,
     );
-    write_solution_calldata(name, Chain::Base, &solution, None, 0);
+    write_solution_calldata(name, chain, &solution, None, 0);
 }
 
 fn weth_on_base() -> Bytes {
@@ -4958,8 +4963,9 @@ fn baibai_swap(base: Bytes, token_in: Bytes, token_out: Bytes) -> Swap {
 
 #[test]
 fn test_single_encoding_strategy_baibai_sell_base() {
-    write_route_on_base(
+    write_route(
         "test_single_encoding_strategy_baibai_sell_base",
+        Chain::Base,
         10_000_000_000_000_000,
         vec![baibai_swap(weth_on_base(), weth_on_base(), usdc_on_base())],
     );
@@ -4967,8 +4973,9 @@ fn test_single_encoding_strategy_baibai_sell_base() {
 
 #[test]
 fn test_single_encoding_strategy_baibai_buy_base() {
-    write_route_on_base(
+    write_route(
         "test_single_encoding_strategy_baibai_buy_base",
+        Chain::Base,
         10_000_000,
         vec![baibai_swap(weth_on_base(), usdc_on_base(), weth_on_base())],
     );
@@ -4986,8 +4993,9 @@ fn test_sequential_encoding_strategy_baibai() {
         )]),
         ..Default::default()
     };
-    write_route_on_base(
+    write_route(
         "test_sequential_encoding_strategy_baibai",
+        Chain::Base,
         100_000,
         vec![
             Swap::new(
@@ -5028,8 +5036,9 @@ fn hanji_swap(orderbook: &str, base_token: Bytes, quote_token: Bytes, sell_base:
 
 #[test]
 fn test_single_encoding_strategy_hanji_sell_eth() {
-    write_route_on_base(
+    write_route(
         "test_single_encoding_strategy_hanji_sell_eth",
+        Chain::Base,
         1_000_000_000_000_000_000,
         vec![hanji_swap(HANJI_ETH_USDC, eth(), usdc_on_base(), true)],
     );
@@ -5037,8 +5046,9 @@ fn test_single_encoding_strategy_hanji_sell_eth() {
 
 #[test]
 fn test_single_encoding_strategy_hanji_buy_eth() {
-    write_route_on_base(
+    write_route(
         "test_single_encoding_strategy_hanji_buy_eth",
+        Chain::Base,
         1_000_000_000,
         vec![hanji_swap(HANJI_ETH_USDC, eth(), usdc_on_base(), false)],
     );
@@ -5046,8 +5056,9 @@ fn test_single_encoding_strategy_hanji_buy_eth() {
 
 #[test]
 fn test_single_encoding_strategy_hanji_sell_cbbtc() {
-    write_route_on_base(
+    write_route(
         "test_single_encoding_strategy_hanji_sell_cbbtc",
+        Chain::Base,
         1_000_000,
         vec![hanji_swap(HANJI_CBBTC_USDC, cbbtc_on_base(), usdc_on_base(), true)],
     );
@@ -5055,8 +5066,9 @@ fn test_single_encoding_strategy_hanji_sell_cbbtc() {
 
 #[test]
 fn test_single_encoding_strategy_hanji_buy_cbbtc() {
-    write_route_on_base(
+    write_route(
         "test_single_encoding_strategy_hanji_buy_cbbtc",
+        Chain::Base,
         1_000_000_000,
         vec![hanji_swap(HANJI_CBBTC_USDC, cbbtc_on_base(), usdc_on_base(), false)],
     );
@@ -5065,8 +5077,9 @@ fn test_single_encoding_strategy_hanji_buy_cbbtc() {
 /// cbBTC/ETH has native ETH as its quote: selling cbBTC pays out native ETH.
 #[test]
 fn test_single_encoding_strategy_hanji_sell_cbbtc_for_eth() {
-    write_route_on_base(
+    write_route(
         "test_single_encoding_strategy_hanji_sell_cbbtc_for_eth",
+        Chain::Base,
         1_000_000,
         vec![hanji_swap(HANJI_CBBTC_ETH, cbbtc_on_base(), eth(), true)],
     );
@@ -5075,8 +5088,9 @@ fn test_single_encoding_strategy_hanji_sell_cbbtc_for_eth() {
 /// Buying cbBTC with native ETH sends it as `msg.value`.
 #[test]
 fn test_single_encoding_strategy_hanji_buy_cbbtc_with_eth() {
-    write_route_on_base(
+    write_route(
         "test_single_encoding_strategy_hanji_buy_cbbtc_with_eth",
+        Chain::Base,
         100_000_000_000_000_000,
         vec![hanji_swap(HANJI_CBBTC_ETH, cbbtc_on_base(), eth(), false)],
     );
@@ -5086,8 +5100,9 @@ fn test_single_encoding_strategy_hanji_buy_cbbtc_with_eth() {
 /// the first hop's output at the router, which it approves to the second orderbook.
 #[test]
 fn test_sequential_encoding_strategy_hanji() {
-    write_route_on_base(
+    write_route(
         "test_sequential_encoding_strategy_hanji",
+        Chain::Base,
         1_000_000_000_000_000_000,
         vec![
             hanji_swap(HANJI_ETH_USDC, eth(), usdc_on_base(), true),
@@ -5585,8 +5600,9 @@ fn dodo_amm_v2_swap(
 #[test]
 fn test_single_encoding_strategy_dodo_amm_v2_zero_for_one() {
     // ZBTC -> (DODO AMM V2, fee 5) -> Polymarket
-    write_route_on_base(
+    write_route(
         "test_single_encoding_strategy_dodo_amm_v2_zero_for_one",
+        Chain::Base,
         1_000_000_000_000_000,
         vec![dodo_amm_v2_swap(BASE_DODO_ZBTC_POLYMARKET_FEE_5, 5, BASE_ZBTC, BASE_POLYMARKET)],
     );
@@ -5595,8 +5611,9 @@ fn test_single_encoding_strategy_dodo_amm_v2_zero_for_one() {
 #[test]
 fn test_single_encoding_strategy_dodo_amm_v2_one_for_zero() {
     // Polymarket -> (DODO AMM V2, fee 5) -> ZBTC
-    write_route_on_base(
+    write_route(
         "test_single_encoding_strategy_dodo_amm_v2_one_for_zero",
+        Chain::Base,
         10_000_000_000_000_000_000_000,
         vec![dodo_amm_v2_swap(BASE_DODO_ZBTC_POLYMARKET_FEE_5, 5, BASE_POLYMARKET, BASE_ZBTC)],
     );
@@ -5605,8 +5622,9 @@ fn test_single_encoding_strategy_dodo_amm_v2_one_for_zero() {
 #[test]
 fn test_single_encoding_strategy_dodo_amm_v2_fee_1() {
     // ZBTC -> (DODO AMM V2, fee 1) -> Polymarket
-    write_route_on_base(
+    write_route(
         "test_single_encoding_strategy_dodo_amm_v2_fee_1",
+        Chain::Base,
         1_000_000_000_000_000,
         vec![dodo_amm_v2_swap(BASE_DODO_ZBTC_POLYMARKET_FEE_1, 1, BASE_ZBTC, BASE_POLYMARKET)],
     );
@@ -5615,8 +5633,9 @@ fn test_single_encoding_strategy_dodo_amm_v2_fee_1() {
 #[test]
 fn test_single_encoding_strategy_dodo_amm_v2_fee_100() {
     // Polymarket -> (DODO AMM V2, fee 100) -> ZBTC
-    write_route_on_base(
+    write_route(
         "test_single_encoding_strategy_dodo_amm_v2_fee_100",
+        Chain::Base,
         10_000_000_000_000_000_000_000,
         vec![dodo_amm_v2_swap(BASE_DODO_ZBTC_POLYMARKET_FEE_100, 100, BASE_POLYMARKET, BASE_ZBTC)],
     );
@@ -5626,8 +5645,9 @@ fn test_single_encoding_strategy_dodo_amm_v2_fee_100() {
 fn test_sequential_encoding_strategy_dodo_amm_v2() {
     // WETH -> (DODO AMM V2, fee 30) -> ZBTC -> (DODO AMM V2, fee 5) -> Polymarket. The second hop
     // is funded only by the first hop's output, which the first pair sends straight to the second.
-    write_route_on_base(
+    write_route(
         "test_sequential_encoding_strategy_dodo_amm_v2",
+        Chain::Base,
         1_000_000_000_000_000,
         vec![
             dodo_amm_v2_swap(BASE_DODO_WETH_ZBTC_FEE_30, 30, weth_on_base(), BASE_ZBTC),
@@ -5639,13 +5659,103 @@ fn test_sequential_encoding_strategy_dodo_amm_v2() {
 #[test]
 fn test_split_encoding_strategy_dodo_amm_v2() {
     // ZBTC -> Polymarket, 40% through the fee 5 pair and the rest through the fee 1 pair.
-    write_route_on_base(
+    write_route(
         "test_split_encoding_strategy_dodo_amm_v2",
+        Chain::Base,
         1_000_000_000_000_000,
         vec![
             dodo_amm_v2_swap(BASE_DODO_ZBTC_POLYMARKET_FEE_5, 5, BASE_ZBTC, BASE_POLYMARKET)
                 .with_split(0.4),
             dodo_amm_v2_swap(BASE_DODO_ZBTC_POLYMARKET_FEE_1, 1, BASE_ZBTC, BASE_POLYMARKET),
         ],
+    );
+}
+
+/// A Spark PSM3 deployment: its chain, the PSM (the component id) and its tokens, which the
+/// indexing package lists as `[USDC, USDS, sUSDS]`.
+struct SparkPsm3Deployment {
+    chain: Chain,
+    psm: &'static str,
+    usdc: &'static str,
+    usds: &'static str,
+    susds: &'static str,
+}
+
+const SPARK_PSM3_BASE: SparkPsm3Deployment = SparkPsm3Deployment {
+    chain: Chain::Base,
+    psm: "0x1601843c5e9bc251a3272907010afa41fa18347e",
+    usdc: "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+    usds: "0x820c137fa70c8691f0e44dc420a5e53c168921dc",
+    susds: "0x5875eee11cf8398102fdad704c9e96607675467a",
+};
+
+const SPARK_PSM3_ARBITRUM: SparkPsm3Deployment = SparkPsm3Deployment {
+    chain: Chain::Arbitrum,
+    psm: "0x2b05f8e1cacc6974fd79a673a341fe1f58d27266",
+    usdc: "0xaf88d065e77c8cc2239327c5edb3a432268e5831",
+    usds: "0x6491c05a82219b8d1479057361ff1654749b876b",
+    susds: "0xddb46999f8891663a8f2828d25298f70416d7610",
+};
+
+impl SparkPsm3Deployment {
+    fn component(&self) -> ProtocolComponent {
+        ProtocolComponent {
+            id: self.psm.to_string(),
+            protocol_system: "spark_psm3".to_string(),
+            tokens: [self.usdc, self.usds, self.susds]
+                .into_iter()
+                .map(Bytes::from)
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    /// Writes the calldata of a route through the PSM along `path`, one hop per consecutive pair
+    /// of tokens, under `name`. `amount_in` is in base units.
+    fn write_route(&self, name: &str, path: &[&str], amount_in: u128) {
+        let component = self.component();
+        let swaps = path
+            .windows(2)
+            .map(|hop| {
+                Swap::new(
+                    component.clone(),
+                    default_token(Bytes::from(hop[0])),
+                    default_token(Bytes::from(hop[1])),
+                    BigUint::ZERO,
+                )
+            })
+            .collect();
+        write_route(name, self.chain, amount_in, swaps);
+    }
+}
+
+#[test]
+fn test_single_encoding_strategy_spark_psm3_base() {
+    let base = &SPARK_PSM3_BASE;
+    base.write_route(
+        "test_single_encoding_strategy_spark_psm3_base",
+        &[base.usdc, base.susds],
+        1_000_000_000, // 1000 USDC
+    );
+}
+
+#[test]
+fn test_single_encoding_strategy_spark_psm3_arbitrum() {
+    let arbitrum = &SPARK_PSM3_ARBITRUM;
+    arbitrum.write_route(
+        "test_single_encoding_strategy_spark_psm3_arbitrum",
+        &[arbitrum.susds, arbitrum.usdc],
+        1_000_000_000_000_000_000_000, // 1000 sUSDS
+    );
+}
+
+#[test]
+fn test_sequential_encoding_strategy_spark_psm3() {
+    // The second hop is funded only by the first hop's output, which lands at the router.
+    let base = &SPARK_PSM3_BASE;
+    base.write_route(
+        "test_sequential_encoding_strategy_spark_psm3",
+        &[base.usds, base.susds, base.usdc],
+        1_000_000_000_000_000_000_000, // 1000 USDS
     );
 }

@@ -1,0 +1,50 @@
+[
+  {
+    "type": "event",
+    "name": "Deposit",
+    "anonymous": false,
+    "inputs": [
+      { "name": "asset", "type": "address", "indexed": true, "internalType": "address" },
+      { "name": "user", "type": "address", "indexed": true, "internalType": "address" },
+      { "name": "receiver", "type": "address", "indexed": true, "internalType": "address" },
+      { "name": "assetsDeposited", "type": "uint256", "indexed": false, "internalType": "uint256" },
+      { "name": "sharesMinted", "type": "uint256", "indexed": false, "internalType": "uint256" }
+    ]
+  },
+  {
+    "type": "event",
+    "name": "PocketSet",
+    "anonymous": false,
+    "inputs": [
+      { "name": "oldPocket", "type": "address", "indexed": true, "internalType": "address" },
+      { "name": "newPocket", "type": "address", "indexed": true, "internalType": "address" },
+      { "name": "amountTransferred", "type": "uint256", "indexed": false, "internalType": "uint256" }
+    ]
+  },
+  {
+    "type": "event",
+    "name": "Swap",
+    "anonymous": false,
+    "inputs": [
+      { "name": "assetIn", "type": "address", "indexed": true, "internalType": "address" },
+      { "name": "assetOut", "type": "address", "indexed": true, "internalType": "address" },
+      { "name": "sender", "type": "address", "indexed": false, "internalType": "address" },
+      { "name": "receiver", "type": "address", "indexed": true, "internalType": "address" },
+      { "name": "amountIn", "type": "uint256", "indexed": false, "internalType": "uint256" },
+      { "name": "amountOut", "type": "uint256", "indexed": false, "internalType": "uint256" },
+      { "name": "referralCode", "type": "uint256", "indexed": false, "internalType": "uint256" }
+    ]
+  },
+  {
+    "type": "event",
+    "name": "Withdraw",
+    "anonymous": false,
+    "inputs": [
+      { "name": "asset", "type": "address", "indexed": true, "internalType": "address" },
+      { "name": "user", "type": "address", "indexed": true, "internalType": "address" },
+      { "name": "receiver", "type": "address", "indexed": true, "internalType": "address" },
+      { "name": "assetsWithdrawn", "type": "uint256", "indexed": false, "internalType": "uint256" },
+      { "name": "sharesBurned", "type": "uint256", "indexed": false, "internalType": "uint256" }
+    ]
+  }
+]

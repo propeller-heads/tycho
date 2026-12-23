@@ -105,6 +105,7 @@ pub const PROTOCOLS_NEEDING_APPROVAL: &[&str] = &[
     "ring_swap_v2",
     "sky",
     "dollarstore",
+    "spark_psm3",
     BAIBAI_PROTOCOL_SYSTEM,
     "pamm:kipseli",
 ];

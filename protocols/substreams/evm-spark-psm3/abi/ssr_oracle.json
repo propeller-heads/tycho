@@ -1,0 +1,20 @@
+[
+  {
+    "type": "event",
+    "name": "SetSUSDSData",
+    "anonymous": false,
+    "inputs": [
+      {
+        "name": "nextData",
+        "type": "tuple",
+        "indexed": false,
+        "internalType": "struct ISSROracle.SUSDSData",
+        "components": [
+          { "name": "ssr", "type": "uint96", "internalType": "uint96" },
+          { "name": "chi", "type": "uint120", "internalType": "uint120" },
+          { "name": "rho", "type": "uint40", "internalType": "uint40" }
+        ]
+      }
+    ]
+  }
+]
