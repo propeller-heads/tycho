@@ -4685,6 +4685,29 @@ mod tests {
         assert!(!error.to_string().contains("secret_key"), "{error}");
     }
 
+    /// Nor does it where the answer itself repeats the URL, as a gateway's error may.
+    #[tokio::test]
+    async fn a_failed_poll_does_not_report_an_rpc_url_its_answer_repeats() {
+        let asked = Arc::new(std::sync::OnceLock::<String>::new());
+        let repeated = Arc::clone(&asked);
+        let server = spawn_http_server(move |_| {
+            let url = repeated.get()?;
+            Some(("502 Bad Gateway", format!("no answer from {url}")))
+        })
+        .await;
+        let url = asked.get_or_init(|| format!("{}/secret_key", server.url()));
+        let source = source(url, book_config(), 0);
+
+        let error = source
+            .fetch()
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("no answer from <rpc url>"), "{error}");
+        assert!(!error.contains("secret_key"), "{error}");
+    }
+
     #[test]
     fn the_id_is_the_pair_id_followed_by_the_door() {
         let id = door_component_id(&bytes(weth_address()), &bytes(usdc_address()), &bytes(FRONT));
