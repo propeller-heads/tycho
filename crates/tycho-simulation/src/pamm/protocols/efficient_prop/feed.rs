@@ -249,7 +249,7 @@ impl EfficientPropFeedBuilder {
     /// The pool code versions beside 5 whose pools are read as version 5's are, replacing any given
     /// before: none by default, so a pool of any other version is left out. For a later build of
     /// the pool: name one only after checking that it keeps the swap interface and the views every
-    /// poll asks (`poolCodeVersion`, `complianceConfig`, `venueCount`, `venueInfo` and
+    /// poll asks (`poolCodeVersion`, `complianceConfig`, `custodyOf`, `venueCount`, `venueInfo` and
     /// `laneStateOf`). The feed does not build with 0 to 3, 5, or a version named twice.
     pub fn pool_versions_read_as_5(mut self, versions: impl IntoIterator<Item = u32>) -> Self {
         self.versions_read_as_5 = versions.into_iter().collect();
@@ -428,13 +428,13 @@ impl EfficientPropFeedBuilder {
     ///   and one where it steps a second, each asking every size of their sides.
     ///
     /// A credit listing served is sampled at up to seven sizes more a side, asks the front's plan
-    /// beside each of its quotes, twice its calls, and its pool eleven calls more, nine for its
-    /// lenders and two for what it pays of its own tokens. Where a side of it may route, a request
-    /// before the doors' asks its door at the read's block across its token's scale, 17 to 34
-    /// sizes, how far the route reaches. A side whose route reaches past its pool's own tokens is
-    /// then sampled at those of them it fills and at seven sizes between the last and the next, up
-    /// to about 30 more. Each is a door quote and a plan at a routed fill's gas, several times a
-    /// plain quote's.
+    /// beside each of its quotes, twice its calls, and its pool thirteen calls more, nine for its
+    /// lenders, two for what it holds of the pair and two for what its direct lane pays of that.
+    /// Where a side of it may route, a request before the doors' asks its door at the read's block
+    /// across its token's scale, 17 to 34 sizes, how far the route reaches. A side whose route
+    /// reaches past its pool's own tokens is then sampled at those of them it fills and at seven
+    /// sizes between the last and the next, up to about 30 more. Each is a door quote and a plan at
+    /// a routed fill's gas, several times a plain quote's.
     ///
     /// Where the listings are of several pools, each pool's doors are asked in requests of their
     /// own, 64 pools at a time: past the listings' read, the counts above are each pool's. A poll's
@@ -1121,6 +1121,9 @@ impl EfficientPropBookAssembler {
             );
             return None;
         }
+        let (bid_held, ask_held) = credit
+            .map(|credit| (credit.bid_held, credit.ask_held))
+            .unwrap_or_default();
         Some(
             EfficientPropState::new(
                 base_token.clone(),
@@ -1137,6 +1140,7 @@ impl EfficientPropBookAssembler {
                     .and_then(|credit| credit.route_gas)
                     .unwrap_or(ROUTE_GAS),
             )
+            .with_held(bid_held, ask_held)
             .with_deadlines(bid_until, ask_until)
             .with_priced_block(read.priced.clone()),
         )
@@ -3899,7 +3903,8 @@ mod tests {
     /// none is Moolah's, whichever of the pair's tokens they lend, and what its pool's custody pays
     /// alone anywhere else: on a Moolah lender, with none, or with more than are read. One no
     /// longer live, fenced off or in bad debt is not one of them: no route draws on it. The pool is
-    /// asked its two views, nine more for its lenders and two for what it pays of its own tokens.
+    /// asked its two views, nine more for its lenders, two for what it holds of the pair and two
+    /// for what its direct lane pays of that.
     #[rstest]
     #[case::one_lender(vec![FakeLender::of(0)], true)]
     #[case::one_lending_the_base(vec![FakeLender { tokens: (1, 0), ..FakeLender::of(0) }], true)]
@@ -3944,7 +3949,7 @@ mod tests {
         let books = books(node).await;
 
         assert_eq!(routes(&books, &listing), routed);
-        assert_eq!(views.load(Ordering::SeqCst), 2 + 9 + 2);
+        assert_eq!(views.load(Ordering::SeqCst), 2 + 9 + 2 + 2);
     }
 
     /// The flags of a lender that is live and lends.
@@ -6251,7 +6256,7 @@ mod tests {
         /// each swap its path's figure: through the router the cheaper of its two branches, less
         /// what the estimator adds. Beside it a book names what a fill at the door costs, which
         /// through the router is more, and what its call adds to a gas limit; a credit listing's
-        /// fills cost either of two figures, so its book names none.
+        /// fills cost one of three figures, so its book names none.
         #[rstest]
         #[case::by_default(|builder| builder, false)]
         #[case::with_the_router(EfficientPropFeedBuilder::with_fallback_router, true)]

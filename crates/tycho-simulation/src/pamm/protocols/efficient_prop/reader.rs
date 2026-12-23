@@ -22,9 +22,9 @@
 //! door still fills each side's smallest and largest size at the last block of each second between
 //! (see [`DoorsReader::sample`]); it asks a guarded source's lane its hold the first time, and
 //! each listing's pool its code version and its compliance hook at the block, and a credit
-//! listing's its lenders ([`pool_views`]). Calls to the doors may fail (a door refuses a size by
-//! reverting), so each is allowed to; the calls of a batch are split over several `aggregate3`
-//! calls so that none needs more gas than a node grants one `eth_call`.
+//! listing's what it holds of the pair and its lenders ([`pool_views`]). Calls to the doors may
+//! fail (a door refuses a size by reverting), so each is allowed to; the calls of a batch are split
+//! over several `aggregate3` calls so that none needs more gas than a node grants one `eth_call`.
 //!
 //! On a chain whose builders land makers' updates ([`DoorsReader::read_next_block`]), a read that
 //! finds everything its doors' answers are read from as the last sampled read found it asks no
@@ -315,6 +315,10 @@ sol! {
     /// base comes in, and from bits 8 and 12 the places of the base and the quote among the
     /// pool's tokens.
     function laneStateOf(uint256 sidePair) external view returns (uint256 room, uint256 maxIn);
+    /// What a pool of code version 5 holds of its token at index `token`, and the floor of that it
+    /// keeps idle. Its swap pays a fill from the rest before it asks a lender, also where its
+    /// direct lane is shut and `laneStateOf` gives no room.
+    function custodyOf(uint8 token) external view returns (uint128 custody, uint128 idleFloor);
     /// The front's tip-taking quote of one listing, the one the door's `quote` asks: with bit 253
     /// of `tip` set, where the plan takes the credit route, the route's planned output tagged with
     /// bit 255, else the custody answer untagged.
@@ -338,7 +342,8 @@ pub(super) type Samples = Vec<(U256, Option<U256>)>;
 /// were of.
 type CallsOutOfGas = BTreeSet<(Address, Option<u32>)>;
 
-/// A credit listing's read: the least size of each side its credit route fills, and its charge.
+/// A credit listing's read: the least size of each side its credit route fills, its charge, and
+/// what its pool holds of the two tokens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct CreditRead {
     /// The least bid size whose sample the credit route fills: every sample kept at or above it
@@ -347,8 +352,13 @@ pub(super) struct CreditRead {
     pub bid_route_from: Option<U256>,
     /// The same for the ask.
     pub ask_route_from: Option<U256>,
-    /// What a fill through it is charged ([`routable`]). `None` where none is quoted.
+    /// What a fill through it is charged by the lenders it may draw on ([`routable`]). `None`
+    /// where none is quoted.
     pub route_gas: Option<u64>,
+    /// What the pool holds of the quote token, which the bid pays, over its idle floor ([`held`]).
+    pub bid_held: U256,
+    /// The same of the base token, which the ask pays.
+    pub ask_held: U256,
 }
 
 /// One door's answers.
@@ -3580,6 +3590,7 @@ impl DoorsReader {
             let Ok(route_gas) = self.pool_to_quote(door, views) else {
                 continue;
             };
+            let [bid_held, ask_held] = held(views);
             let (bid, bid_route_from, bid_holds, bid_until_ms) = take(2 * d);
             let (ask, ask_route_from, ask_holds, ask_until_ms) = take(2 * d + 1);
             let (bid, bid_route_from) = custody_run(bid, bid_route_from, route_gas.is_none());
@@ -3602,6 +3613,8 @@ impl DoorsReader {
                     bid_route_from,
                     ask_route_from,
                     route_gas,
+                    bid_held,
+                    ask_held,
                 }),
                 bid_walk: door.exact_walk(true),
                 ask_walk: door.exact_walk(false),
@@ -3792,6 +3805,7 @@ impl DoorsReader {
             let Ok(route_gas) = self.pool_to_quote(door, views) else {
                 continue;
             };
+            let [bid_held, ask_held] = held(views);
             let (bid, bid_route_from) = custody_run(bid, bid_route_from, route_gas.is_none());
             let (ask, ask_route_from) = custody_run(ask, ask_route_from, route_gas.is_none());
             reads.push(DoorRead {
@@ -3814,6 +3828,8 @@ impl DoorsReader {
                     bid_route_from,
                     ask_route_from,
                     route_gas,
+                    bid_held,
+                    ask_held,
                 }),
                 bid_walk: door.exact_walk(true),
                 ask_walk: door.exact_walk(false),
@@ -3822,12 +3838,12 @@ impl DoorsReader {
         Ok((reads, answered))
     }
 
-    /// What a routed size of `door`, whose listing is quoted, is charged, from `views`, the pool's
-    /// answers beside the door's samples ([`pool_views`]). `None` where it is served the sizes its
-    /// pool's custody fills and no other: on a listing with no credit mode, and on a credit listing
-    /// whose route the pool's lenders do not let be quoted ([`routable`]). Fails, with the reason
-    /// logged, where the listing is not quoted on that pool ([`quotable_pool`]): it is left out of
-    /// this read, and no other is.
+    /// What a routed size of `door`, whose listing is quoted, is charged where its pool's own
+    /// tokens do not cover it, from `views`, the pool's answers beside the door's samples
+    /// ([`pool_views`]). `None` where it is served the sizes its pool's custody fills and no other:
+    /// on a listing with no credit mode, and on a credit listing whose route the pool's lenders do
+    /// not let be quoted ([`routable`]). Fails, with the reason logged, where the listing is not
+    /// quoted on that pool ([`quotable_pool`]): it is left out of this read, and no other is.
     fn pool_to_quote(
         &self,
         door: &OpenDoor,
@@ -4774,12 +4790,15 @@ const SWAP_RECIPIENT_BIT: usize = 2;
 const COMPLIANCE_HOOK_FULL: u8 = 1;
 
 /// The views `door`'s pool is asked beside its samples: the [`POOL_VIEWS`] that [`quotable_pool`]
-/// reads, its code version and its compliance hook, then on a credit listing those [`routable`]
-/// reads, how many lenders it has and each by its id. One contract's calls, side by side: a read
-/// that splits its calls by contract (see [`DoorsReader::chunk_answers`]) asks a pool's together.
+/// reads, its code version and its compliance hook, then on a credit listing the two [`held`]
+/// reads, what it holds of the quote and of the base, and those [`routable`] reads, how many
+/// lenders it has and each by its id. One contract's calls, side by side: a read that splits its
+/// calls by contract (see [`DoorsReader::chunk_answers`]) asks a pool's together.
 fn pool_views(door: &OpenDoor) -> Vec<Call3> {
     let mut views = vec![poolCodeVersionCall {}.abi_encode(), complianceConfigCall {}.abi_encode()];
     if door.credit {
+        let (base, quote) = door.indices;
+        views.extend([quote, base].map(|token| custodyOfCall { token }.abi_encode()));
         views.push(venueCountCall {}.abi_encode());
         views.extend((0..MAX_LENDERS).map(|id| venueInfoCall { id }.abi_encode()));
     }
@@ -4838,7 +4857,25 @@ const LENDER_MOOLAH: u8 = 3;
 /// The kind of a cToken market, such as Venus's, whose routes cost more: see [`CTOKEN_ROUTE_GAS`].
 const LENDER_CTOKEN: u8 = 2;
 
-/// What a credit listing's routed sizes are charged, from its pool's answers to its views
+/// What a credit listing's pool holds of the quote token, which its bid pays, and of the base
+/// token, which its ask pays, each over the floor the pool keeps idle, from its answers to its
+/// views ([`pool_views`]): its swap pays a fill from that before it asks a lender. Zero where an
+/// answer is not whole, and on a listing with no credit mode, whose pool is not asked.
+fn held(views: &[Call3Result]) -> [U256; 2] {
+    std::array::from_fn(|side| {
+        views
+            .get(POOL_VIEWS + side)
+            .and_then(whole::<custodyOfCall>)
+            .map_or(U256::ZERO, |own| {
+                U256::from(
+                    own.custody
+                        .saturating_sub(own.idleFloor),
+                )
+            })
+    })
+}
+
+/// The lenders' figure for a credit listing's routed sizes, from its pool's answers to its views
 /// ([`pool_views`]): the least figure of the lenders a route of the listing's pair may draw on,
 /// those that take either of the tokens at `indices` and lend the other, since the fill picks
 /// between them. `None`, and those sizes are not quoted, where the pool has no such lender, where
@@ -4847,7 +4884,7 @@ const LENDER_CTOKEN: u8 = 2;
 /// and where they are not known: the pool has more than [`MAX_LENDERS`], or its count or a lender
 /// it counts did not answer whole. An id past the count reverts, so its answer is not read.
 fn routable(views: &[Call3Result], (base, quote): (u8, u8)) -> Option<u64> {
-    let [count, lenders @ ..] = views.get(POOL_VIEWS..)? else {
+    let [_, _, count, lenders @ ..] = views.get(POOL_VIEWS..)? else {
         return None;
     };
     let lenders: Option<Vec<_>> = whole::<venueCountCall>(count)
@@ -6112,7 +6149,9 @@ mod tests {
     fn a_route_is_quoted_on_known_lenders_at_the_least_of_their_figures() {
         let views = |count: u8, lenders: Vec<AlloyBytes>| {
             let answer = |success, data| Call3Result { success, returnData: data };
-            let mut views = vec![answer(true, AlloyBytes::new()); POOL_VIEWS];
+            // What the pool holds of the two tokens comes ahead of its lenders.
+            let ahead = POOL_VIEWS + 2;
+            let mut views = vec![answer(true, AlloyBytes::new()); ahead];
             views.push(answer(
                 true,
                 U256::from(count)
@@ -6124,7 +6163,7 @@ mod tests {
                     .into_iter()
                     .map(|lender| answer(true, lender)),
             );
-            let asked = POOL_VIEWS + 1 + usize::from(MAX_LENDERS);
+            let asked = ahead + 1 + usize::from(MAX_LENDERS);
             views.resize(asked, answer(false, bytes!("edc8d033")));
             views
         };

@@ -7,7 +7,7 @@
 //!
 //! On every chain a listing is served only where its maker's desk contract is approved
 //! ([`EfficientPropFeedBuilder::with_approved_desks`]), and each swap sent direct is charged one of
-//! three fixed gas figures (see [Gas](#gas)). A new pool, pair, lender, price source or safety
+//! four fixed gas figures (see [Gas](#gas)). A new pool, pair, lender, price source or safety
 //! hook, and an upgrade of the front, change none of a feed's settings, as long as the feed was
 //! given both tokens of the pair (see [What this integration depends
 //! on](#what-this-integration-depends-on)).
@@ -151,9 +151,10 @@
 //! quotes nothing between the largest custody size and the least routed one, each charged its own
 //! path's gas. On Base a routed size's output is the pool's preview of the front's own planned
 //! price; the route adds refusals (a pause, a debt cap, a rate ceiling the lender's accrual nears),
-//! which the later moments show where the clock alone brings them. More is under [On
-//! Ethereum](#on-ethereum). A listing of mode 3, which also routes what its pool's custody holds,
-//! is not served.
+//! which the later moments show where the clock alone brings them. Where the pool's operator or
+//! guardian has shut its direct lane, every size is routed, also one the pool's own tokens pay.
+//! More is under [On Ethereum](#on-ethereum). A listing of mode 3, which also routes what its
+//! pool's custody holds, is not served.
 //!
 //! A SESSION listing is served in both of its phases. While its print is fresh it fills as a PRINT
 //! listing does. In its closed phase, as over a night or a weekend, the front fills on the old
@@ -287,17 +288,26 @@
 //!
 //! # Gas
 //!
-//! A swap sent direct is charged one of three fixed figures, the same on every pool, chain, price
-//! source and side: 91,000 where the listing's pool pays the fill from its own tokens, and where
-//! its credit route does, 1,100,000 at a cToken market (Venus) and 420,000 at any other lender, the
-//! least of them where the pool has several open for the pair. Each figure is set under the least
-//! first fill in a fresh block measured of its kind, so a slightly cheaper build of the front or
-//! the pool needs no change here. The fills are measured through `PropAMMExecutor` on Ethereum and
-//! BNB Chain, net of their refund. One may cost more: from a pool's own tokens up to about 76,000
-//! above its figure was measured, through Morpho Blue about 213,000 and through Venus about
-//! 1,119,000. A pool's safety hooks add their own. A tokenized stock's fills are charged the same
-//! figures, and its asset module's checks add their own too. A swap through the fallback router is
-//! charged that path's figure (see [On Ethereum](#on-ethereum)).
+//! A swap sent direct is charged one of four fixed figures, the same on every pool, chain, price
+//! source and side: 91,000 where the listing's pool pays the fill from its own tokens by its direct
+//! lane; 210,000 where the front routes it through the pool's own swap and the pool's own tokens
+//! cover what it pays; and for a larger routed fill 1,100,000 at a cToken market (Venus) and
+//! 420,000 at any other lender, the least of them where the pool has several open for the pair.
+//! Each figure is set under the least first fill in a fresh block measured of its kind, so a
+//! slightly cheaper build of the front or the pool needs no change here. The fills are measured
+//! through `PropAMMExecutor` on Ethereum and BNB Chain, net of their refund. One may cost more:
+//! from a pool's own tokens up to about 76,000 above its figure was measured by the direct lane and
+//! about 142,000 through the pool's swap, through Morpho Blue about 213,000 and through Venus about
+//! 1,119,000. Three kinds of fill cost far more than the 210,000 they are charged: one within the
+//! pool's price band (1 % on the pools measured) of all it holds reads the pool's lender though it
+//! borrows nothing, 1,200,072 beside Venus; one a little past all it holds, which pays more than
+//! that while its quote, drawn between two samples, does not, borrows, 1,765,284 to 2,219,235 at
+//! Venus; and a pool that owes has its lender pay while it is paused or a safety hook of its caps
+//! what it pays. A pool with no price band, or with a price feed cheaper to read than two plain
+//! ones, was not measured: a fill charged 210,000 can cost less there. A pool's safety hooks add
+//! their own. A tokenized stock's fills are charged the same figures, and its asset module's checks
+//! add their own too. A swap through the fallback router is charged that path's figure (see [On
+//! Ethereum](#on-ethereum)).
 //!
 //! Each book carries two more figures, as static attributes. [`GAS_LIMIT_ADDITION_ATTRIBUTE`] is
 //! what one swap's call adds to a transaction's gas limit: 3,500,000 on every book, the dearest
@@ -518,9 +528,10 @@
 //! that, a 64th more and that step doubled. The largest answered is its reach. The
 //! side is then sampled at the reach and the sizes under it, and at eight even steps from the
 //! reach to the first size refused. Its pool is asked at every read what it pays of its own tokens
-//! (`laneStateOf`). Where the door reports more than that, the side is sampled just under and just
-//! over their end, so that few sizes between its two runs go unquoted. Every sample is still the
-//! door's own answer beside the front's plan in one batch: the first asks only choose the sizes.
+//! by its direct lane (`laneStateOf`). Where the door reports more than that, the side is sampled
+//! just under and just over their end, so that few sizes between its two runs go unquoted. Every
+//! sample is still the door's own answer beside the front's plan in one batch: the first asks only
+//! choose the sizes.
 //!
 //! A credit listing keeps its routed sizes beside the other listings of its pool. A route borrows
 //! or repays inside the swap: it pays out what the pool holds of one token, borrows the rest of it,
@@ -534,7 +545,10 @@
 //! neither fenced off nor in bad debt, no such one is Moolah's (Lista, kind 3), which gives no loan
 //! under a least size, so a route that borrows less reverts after a good quote, and no two of them
 //! lend to one of the pool's credit pairs: the pool then borrows from one of the two by the size,
-//! and the door may refuse a size between two it fills.
+//! and the door may refuse a size between two it fills. The pool is asked there too what it holds
+//! of the listing's two tokens (`custodyOf(uint8)`), which says which routed sizes its own tokens
+//! pay (see [Gas](#gas)). Where it does not answer that whole, every routed size is charged its
+//! lender's figure.
 //!
 //! A size sampled inside custody fills through the route where another fill of the block takes the
 //! pool's balance first (the front routes what custody cannot pay), at several times the gas it was
