@@ -5792,6 +5792,33 @@ mod tests {
             assert_eq!(door_quotes(), asked);
         }
 
+        /// A pool the node refuses, asked without the other the feed knows, the next block's state
+        /// holding no update of that one, costs the poll its own listing alone: the poll serves
+        /// nothing and does not fail, so the feed does not back off from the other's next update.
+        /// Nothing is kept of it, and the next poll asks the pool again.
+        #[test]
+        fn a_pool_refused_alone_does_not_fail_the_poll_where_the_feed_knows_others() {
+            let counter = counted(async {
+                let listings = [1, 2].map(FakeListing::ethereum);
+                let node =
+                    FakeNode { refused_doors: vec![2], ..FakeNode::ethereum(listings.to_vec()) };
+                let alone = Polled::new(node, next_map(&[(2, false)])).await;
+                for _ in 0..2 {
+                    assert!(polled(&alone.source).await.is_empty());
+                }
+                alone
+                    .node
+                    .lock()
+                    .unwrap()
+                    .refused_doors
+                    .clear();
+
+                assert_eq!(polled(&alone.source).await, ids([2]));
+            });
+
+            assert_eq!(counter(telemetry::READS_NOT_KEPT, Some(("reason", "unanswered"))), 2);
+        }
+
         /// Slow pools asked without the others, the next block's state holding no update of those,
         /// are given the time they have beside them: while a poll waits, the others' updates go
         /// unseen. They are held slow the same way, so the poll after the second serves the others
@@ -5804,6 +5831,8 @@ mod tests {
             #[case] slow: Vec<u32>,
             #[case] others: BTreeSet<String>,
         ) {
+            let logs = Logs::default();
+            let _logging = logs.warnings();
             let updates: Vec<_> = slow
                 .iter()
                 .map(|&desk| (desk, false))
@@ -5813,14 +5842,16 @@ mod tests {
             let mut alone = Polled::new(node, next_map(&updates)).await;
             alone.source.reader.pool_timeout = Duration::from_secs(1);
             for _ in 0..2 {
-                let error = alone
-                    .source
-                    .fetch()
-                    .await
-                    .unwrap_err()
-                    .to_string();
-                assert!(error.contains("did not answer within 1s"), "{error}");
+                assert!(polled(&alone.source).await.is_empty());
             }
+            let logged = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+            assert_eq!(
+                logged
+                    .matches("did not answer within 1s")
+                    .count(),
+                updates.len(),
+                "{logged}"
+            );
             *alone.map.lock().unwrap() = next_map(&[(1, false), (2, false), (3, false)]);
             let started = std::time::Instant::now();
 

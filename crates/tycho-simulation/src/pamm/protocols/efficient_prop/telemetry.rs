@@ -35,7 +35,8 @@ pub(super) const LISTINGS_NOT_COVERED: &str = "efficient_prop_listings_not_cover
 /// poll asks every door again even where it finds nothing changed. `no_block_hash`,
 /// `hash_form_set_aside` and `hash_read_failed` are the polls whose doors were asked at a block
 /// named by its number, not its hash; `answered_in_part` is a read by hash the node left a word
-/// or a block of unanswered. A reason that keeps rising on an unchanged chain is a feed asking
+/// or a block of unanswered; `unanswered` is one of only some of the feed's pools, none of whose
+/// doors were read. A reason that keeps rising on an unchanged chain is a feed asking
 /// every door on every poll: a node that never names a block by hash, or never answers the block
 /// after the next. Every reason starts at zero.
 pub(super) const READS_NOT_KEPT: &str = "efficient_prop_reads_not_kept_total";
@@ -97,6 +98,9 @@ pub(super) enum NotKept {
     /// The node answered the read by hash, but for a word or a block asked for the doors, or for
     /// the doors of a pool.
     AnsweredInPart,
+    /// No pool asked had its doors read, where the next block's state held no update of the feed's
+    /// other pools.
+    Unanswered,
 }
 
 /// Why a poll does not serve a listing the front's slot map names for an approved desk, on a chain
@@ -145,8 +149,8 @@ pub(super) enum NotCovered {
     /// does not answer as this front's, its record rules it out (a price source not approved,
     /// a tied listing, a session with a closed phase, a word of it unread), or its pool is not
     /// one to quote it on (a code version not read here, a compliance hook that screens swaps, a
-    /// view of either that did not answer whole), or its pool's doors were not read where other
-    /// pools' were.
+    /// view of either that did not answer whole), or its pool's doors were not read, on a poll
+    /// that did not fail for it.
     NotOpened,
 }
 

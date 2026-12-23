@@ -2062,13 +2062,14 @@ impl DoorsReader {
     /// pool's read is given [`Self::pool_timeout`], and one that fails or runs out of it costs its
     /// own listings alone, on that poll, and is logged. The other pools' doors wait for it until
     /// then. One that runs out of its time twice in a row is left out for [`POOL_LEFT_OUT`] times
-    /// as long ([`Self::leave_out_paused`]), so that the others do not wait for it on every poll.
-    /// One the node refuses sooner is asked again on the next. Nothing is kept of a read some
-    /// pool's doors are missing from, so that they are asked again as soon as they may be. The read
-    /// fails where one pool's fails fatally, and where every pool's fails: if those are all the
-    /// `known` ones, none is held slow, since the node is. If they are only part of them, each that
-    /// ran out of its time twice in a row is left out, which may be all that were asked: by default
-    /// for 10 s on Ethereum and 2.25 s on BNB Chain.
+    /// as long ([`Self::leave_out_paused`]), so that the others do not wait for it on every poll:
+    /// by default 10 s on Ethereum and 2.25 s on BNB Chain. One the node refuses sooner is asked
+    /// again on the next. Nothing is kept of a read some pool's doors are missing from, so that
+    /// they are asked again as soon as they may be. The read fails where one pool's fails fatally,
+    /// and where all the `known` pools are asked and every one's fails: none is then held slow,
+    /// since the node is. Where only part of them are asked and every one's fails, the read holds
+    /// no door and does not fail ([`NotKept::Unanswered`]): a failed poll has the feed back off,
+    /// and the updates of the pools not asked would go unseen meanwhile.
     async fn by_pool<R>(
         &self,
         served: &[(Listing, (U256, U256))],
@@ -2133,17 +2134,13 @@ impl DoorsReader {
                 }
             }
         }
-        if !kept.is_empty() || asked < known {
-            for (pool, _, _, ran_out) in &failed {
-                if *ran_out {
-                    self.ran_out(*pool);
-                }
-            }
-        }
-        let Some(&not_kept) = kept.first() else {
+        if kept.is_empty() && asked == known {
             return Err(failed.swap_remove(0).2);
-        };
-        for (pool, listings, error, _) in &failed {
+        }
+        for (pool, listings, error, ran_out) in &failed {
+            if *ran_out {
+                self.ran_out(*pool);
+            }
             if unread().insert(*pool) {
                 warn!(
                     front = %self.front,
@@ -2162,6 +2159,9 @@ impl DoorsReader {
                 );
             }
         }
+        let Some(&not_kept) = kept.first() else {
+            return Ok((doors, Some(NotKept::Unanswered)));
+        };
         doors.sort_by_key(|door| door.listing);
         // One reason where every pool has it. Where they differ, some were answered by hash.
         let same = kept
