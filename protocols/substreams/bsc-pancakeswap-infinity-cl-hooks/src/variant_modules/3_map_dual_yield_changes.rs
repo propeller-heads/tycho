@@ -184,9 +184,17 @@ fn attribute(name: String, value: &BigInt, change: ChangeType) -> Attribute {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::variant_modules::dual_yield::Bucket;
+    use crate::variant_modules::{
+        dual_yield::{
+            bucket_count_key, bucket_key, inflow_paused_key, price_key, vault_key, Bucket,
+            GLOBAL_INFLOW_PAUSED_KEY, HOOK_PAUSE_SLOT,
+        },
+        test_store::FakeStore,
+    };
 
     const POOL: &str = "0xaa";
+    const TOKEN0: [u8; 20] = [0x11; 20];
+    const TOKEN1: [u8; 20] = [0x22; 20];
 
     fn view(tick: i32, paused: bool, buckets: &[(i32, i32, u128)]) -> PoolView {
         PoolView {
@@ -207,38 +215,68 @@ mod tests {
     fn changes(before: &PoolView, after: &PoolView) -> TransactionChanges {
         let tx = eth::TransactionTrace { hash: vec![1; 32], ..Default::default() };
         let mut builder = TransactionChangesBuilder::new(&(&tx).into());
-        let tokens = [[0x11u8; 20], [0x22u8; 20]].concat();
+        let tokens = [TOKEN0, TOKEN1].concat();
         add_pool_changes(&mut builder, POOL, before, after, Some(&tokens));
         builder.build().unwrap_or_default()
     }
 
-    fn attribute_changes(changes: &TransactionChanges) -> Vec<(String, i32)> {
-        let mut out: Vec<(String, i32)> = changes
+    /// `(name, change type, value)` of every emitted attribute, sorted by name.
+    fn attribute_changes(changes: &TransactionChanges) -> Vec<(String, ChangeType, BigInt)> {
+        let mut out: Vec<(String, ChangeType, BigInt)> = changes
             .entity_changes
             .iter()
             .flat_map(|entity| entity.attributes.iter())
-            .map(|attribute| (attribute.name.clone(), attribute.change))
+            .map(|attribute| {
+                (
+                    attribute.name.clone(),
+                    ChangeType::from_i32(attribute.change).unwrap(),
+                    BigInt::from_signed_bytes_be(&attribute.value),
+                )
+            })
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    fn attr(name: &str, change: ChangeType, value: i64) -> (String, ChangeType, BigInt) {
+        (name.to_string(), change, BigInt::from(value))
+    }
+
+    /// `(token, balance)` of every balance change, all of them for `POOL`, sorted by token.
+    fn balances(changes: &TransactionChanges) -> Vec<(Vec<u8>, BigInt)> {
+        let mut out: Vec<(Vec<u8>, BigInt)> = changes
+            .balance_changes
+            .iter()
+            .map(|change| {
+                assert_eq!(change.component_id, POOL.as_bytes());
+                (change.token.clone(), BigInt::from_signed_bytes_be(&change.balance))
+            })
             .collect();
         out.sort();
         out
     }
 
     #[test]
-    fn seeding_creates_the_ticks_and_sets_liquidity_and_balances() {
-        let changes = changes(&view(0, false, &[]), &view(0, false, &[(-10, 10, 1_000_000)]));
+    fn seeding_creates_the_ticks_and_sets_liquidity() {
+        let after = view(0, false, &[(-10, 10, 1_000_000)]);
+        let changes = changes(&view(0, false, &[]), &after);
         assert_eq!(
             attribute_changes(&changes),
             vec![
-                ("liquidity".to_string(), ChangeType::Update as i32),
-                ("ticks/-10/net-liquidity".to_string(), ChangeType::Creation as i32),
-                ("ticks/10/net-liquidity".to_string(), ChangeType::Creation as i32),
+                attr("liquidity", ChangeType::Update, 1_000_000),
+                attr("ticks/-10/net-liquidity", ChangeType::Creation, 1_000_000),
+                attr("ticks/10/net-liquidity", ChangeType::Creation, -1_000_000),
             ]
         );
-        assert_eq!(changes.balance_changes.len(), 2);
+        let (amount0, amount1) = after.reserves();
+        assert_eq!(
+            balances(&changes),
+            vec![(TOKEN0.to_vec(), amount0), (TOKEN1.to_vec(), amount1)]
+        );
     }
 
     #[test]
-    fn reconfiguring_deletes_ticks_no_bucket_uses() {
+    fn reconfiguring_updates_moved_ticks_and_deletes_dropped_ones() {
         let changes = changes(
             &view(0, false, &[(-10, 10, 1_000_000)]),
             &view(0, false, &[(-10, 20, 2_000_000)]),
@@ -246,10 +284,10 @@ mod tests {
         assert_eq!(
             attribute_changes(&changes),
             vec![
-                ("liquidity".to_string(), ChangeType::Update as i32),
-                ("ticks/-10/net-liquidity".to_string(), ChangeType::Update as i32),
-                ("ticks/10/net-liquidity".to_string(), ChangeType::Deletion as i32),
-                ("ticks/20/net-liquidity".to_string(), ChangeType::Creation as i32),
+                attr("liquidity", ChangeType::Update, 2_000_000),
+                attr("ticks/-10/net-liquidity", ChangeType::Update, 2_000_000),
+                attr("ticks/10/net-liquidity", ChangeType::Deletion, 0),
+                attr("ticks/20/net-liquidity", ChangeType::Creation, -2_000_000),
             ]
         );
     }
@@ -261,17 +299,15 @@ mod tests {
     }
 
     #[test]
-    fn pausing_and_unpausing_toggle_the_paused_attribute() {
-        let open = view(0, false, &[(-10, 10, 1)]);
-        let paused = view(0, true, &[(-10, 10, 1)]);
-        assert_eq!(
-            attribute_changes(&changes(&open, &paused)),
-            vec![("paused".to_string(), ChangeType::Creation as i32)]
-        );
-        assert_eq!(
-            attribute_changes(&changes(&paused, &open)),
-            vec![("paused".to_string(), ChangeType::Deletion as i32)]
-        );
+    fn pausing_creates_the_paused_attribute() {
+        let changes = changes(&view(0, false, &[(-10, 10, 1)]), &view(0, true, &[(-10, 10, 1)]));
+        assert_eq!(attribute_changes(&changes), vec![attr("paused", ChangeType::Creation, 1)]);
+    }
+
+    #[test]
+    fn unpausing_deletes_the_paused_attribute() {
+        let changes = changes(&view(0, true, &[(-10, 10, 1)]), &view(0, false, &[(-10, 10, 1)]));
+        assert_eq!(attribute_changes(&changes), vec![attr("paused", ChangeType::Deletion, 0)]);
     }
 
     #[test]
@@ -282,13 +318,156 @@ mod tests {
         after.sqrt_price =
             (BigInt::from(1u8) << 96) * BigInt::from(9_998u32) / BigInt::from(10_000u32);
         let changes = changes(&before, &after);
+        let mut expected_price = attr("sqrt_price_x96", ChangeType::Update, 0);
+        expected_price.2 = after.sqrt_price.clone();
         assert_eq!(
             attribute_changes(&changes),
+            vec![expected_price, attr("tick", ChangeType::Update, -3)]
+        );
+        let (amount0, amount1) = after.reserves();
+        assert_eq!(
+            balances(&changes),
+            vec![(TOKEN0.to_vec(), amount0), (TOKEN1.to_vec(), amount1)]
+        );
+    }
+
+    const HOOK: [u8; 20] = [0x8b; 20];
+    const POOL_MANAGER: [u8; 20] = [0xa0; 20];
+
+    fn addresses() -> Addresses {
+        Addresses { pool_manager: POOL_MANAGER.to_vec(), hook: HOOK.to_vec() }
+    }
+
+    /// `(key, ordinal, value)` writes to `store_dual_yield_state`.
+    type StateWrites = Vec<(String, u64, Vec<u8>)>;
+
+    /// Two registered pools, `0xaa` and `0xbb`, both open with one bucket at price 1.
+    fn two_pools() -> (FakeStore<Vec<String>>, StateWrites) {
+        let pools = FakeStore::with(vec![
+            ("pool:0xaa", 1, vec![]),
+            ("pool:0xbb", 1, vec![]),
+            (POOLS_KEY, 1, vec!["0xaa".to_string(), "0xbb".to_string()]),
+            (&vault_key(&[0xda; 20]), 1, vec!["0xaa".to_string()]),
+        ]);
+        let mut price = 0i32.to_be_bytes().to_vec();
+        price.extend([1u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let mut count = vec![0u8; 32];
+        count[31] = 1;
+        let mut bucket = vec![0u8; 32];
+        bucket[10..26].copy_from_slice(&1_000u128.to_be_bytes());
+        bucket[26..29].copy_from_slice(&10i32.to_be_bytes()[1..]);
+        bucket[29..32].copy_from_slice(&(-10i32).to_be_bytes()[1..]);
+        let mut state = vec![];
+        for pool in ["0xaa", "0xbb"] {
+            state.push((price_key(pool), 1, price.clone()));
+            state.push((bucket_count_key(pool), 1, count.clone()));
+            state.push((bucket_key(pool, 0), 1, bucket.clone()));
+            state.push((inflow_paused_key(pool), 1, vec![0]));
+        }
+        (pools, state)
+    }
+
+    fn store(writes: &[(String, u64, Vec<u8>)]) -> FakeStore<Vec<u8>> {
+        FakeStore::with(
+            writes
+                .iter()
+                .map(|(key, ordinal, value)| (key.as_str(), *ordinal, value.clone()))
+                .collect(),
+        )
+    }
+
+    fn paused_pools(changes: &TransactionEntityChanges) -> Vec<String> {
+        let mut out: Vec<String> = changes
+            .entity_changes
+            .iter()
+            .filter(|entity| {
+                entity
+                    .attributes
+                    .iter()
+                    .any(|a| a.name == "paused")
+            })
+            .map(|entity| entity.component_id.clone())
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// The hook's global pause reaches every registered pool.
+    #[test]
+    fn a_global_pause_pauses_every_pool() {
+        let (pools, mut state) = two_pools();
+        state.push((GLOBAL_INFLOW_PAUSED_KEY.to_string(), 15, vec![1]));
+        let mut new_value = vec![0u8; 32];
+        new_value[31] = 1;
+        let tx = eth::TransactionTrace {
+            status: 1,
+            begin_ordinal: 10,
+            end_ordinal: 20,
+            calls: vec![eth::Call {
+                address: HOOK.to_vec(),
+                storage_changes: vec![eth::StorageChange {
+                    address: HOOK.to_vec(),
+                    key: HOOK_PAUSE_SLOT.to_vec(),
+                    new_value,
+                    ordinal: 15,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let changes = tx_changes(&tx, &addresses(), &pools, &store(&state)).unwrap();
+        assert_eq!(paused_pools(&changes), vec!["0xaa".to_string(), "0xbb".to_string()]);
+    }
+
+    /// `keccak256("ProtocolFeeUpdated(bytes32,uint24)")`.
+    const PROTOCOL_FEE_UPDATED: [u8; 32] = [
+        0xe9, 0xc4, 0x25, 0x93, 0xe7, 0x1f, 0x84, 0x40, 0x3b, 0x84, 0x35, 0x2c, 0xd1, 0x68, 0xd6,
+        0x93, 0xe2, 0xc9, 0xfc, 0xd1, 0xfd, 0xbc, 0xc3, 0xfe, 0xb2, 0x1d, 0x92, 0xb4, 0x3e, 0x66,
+        0x96, 0xf9,
+    ];
+
+    fn fee_log(pool_id: [u8; 32], fee: u32) -> eth::Log {
+        let mut data = vec![0u8; 28];
+        data.extend(fee.to_be_bytes());
+        eth::Log {
+            address: POOL_MANAGER.to_vec(),
+            topics: vec![PROTOCOL_FEE_UPDATED.to_vec(), pool_id.to_vec()],
+            data,
+            ..Default::default()
+        }
+    }
+
+    /// A protocol fee change on a registered pool splits into the two directions, in a
+    /// transaction that never calls the hook; an unregistered pool's change is ignored.
+    #[test]
+    fn protocol_fee_updates_split_per_direction() {
+        let pool_id = [0xcc; 32];
+        let pools = FakeStore::with(vec![(&pool_key(&pool_id.to_vec().to_hex()), 1, vec![])]);
+        let tx = eth::TransactionTrace {
+            status: 1,
+            receipt: Some(eth::TransactionReceipt {
+                // zero2one 49, one2zero 1229, as on pool 0x5682…
+                logs: vec![fee_log(pool_id, 49 | 1229 << 12), fee_log([0xdd; 32], 7)],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let changes = tx_changes(&tx, &addresses(), &pools, &store(&[])).unwrap();
+        assert_eq!(changes.entity_changes.len(), 1);
+        assert_eq!(changes.entity_changes[0].component_id, pool_id.to_vec().to_hex());
+        let mut values: Vec<(String, BigInt)> = changes.entity_changes[0]
+            .attributes
+            .iter()
+            .map(|a| (a.name.clone(), BigInt::from_signed_bytes_be(&a.value)))
+            .collect();
+        values.sort();
+        assert_eq!(
+            values,
             vec![
-                ("sqrt_price_x96".to_string(), ChangeType::Update as i32),
-                ("tick".to_string(), ChangeType::Update as i32),
+                ("protocol_fees/one2zero".to_string(), BigInt::from(1229)),
+                ("protocol_fees/zero2one".to_string(), BigInt::from(49)),
             ]
         );
-        assert_eq!(changes.balance_changes.len(), 2);
     }
 }

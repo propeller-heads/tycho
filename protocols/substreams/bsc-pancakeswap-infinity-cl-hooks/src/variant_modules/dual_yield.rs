@@ -693,19 +693,148 @@ mod tests {
     }
 
     #[test]
-    fn reserves_round_down_and_split_at_the_price() {
+    fn reserves_split_at_the_price() {
         let liquidity = 1_000_000_000_000_000_000u128;
-        // Price 1.0 sits inside [-10, 10): the bucket holds both tokens.
-        let inside = view(0, &[(-10, 10, liquidity)]).reserves();
-        assert!(inside.0 > BigInt::ZERO && inside.1 > BigInt::ZERO);
         // Above the price only token0, below only token1.
         let above = view(0, &[(10, 20, liquidity)]).reserves();
         assert!(above.0 > BigInt::ZERO && above.1 == BigInt::ZERO);
         let below = view(0, &[(-20, -10, liquidity)]).reserves();
         assert!(below.0 == BigInt::ZERO && below.1 > BigInt::ZERO);
-        // Rounding down: the mint cost (rounded up) is at least the reserve.
-        let (cost0, cost1) =
-            calculate_token_amounts(BigInt::from(1u8) << 96, -10, 10, liquidity as i128).unwrap();
-        assert!(cost0 >= inside.0 && cost1 >= inside.1);
+    }
+
+    /// The live USDT/USDC table at BSC block 141013883: `DualYieldPoolVault.quoteMintCost` for
+    /// the same bucket and price is the same amount rounded up, here one base unit above the
+    /// reserve in each token.
+    #[test]
+    fn reserves_match_the_vaults_mint_cost_rounded_down() {
+        let pool = PoolView {
+            sqrt_price: "79189275679366110845695382557"
+                .parse()
+                .unwrap(),
+            tick: -10,
+            paused: false,
+            buckets: vec![Bucket {
+                tick_lower: -16,
+                tick_upper: 4,
+                liquidity: 214_000_000_000_000_000_000_000_000,
+            }],
+        };
+        let (amount0, amount1) = pool.reserves();
+        let mint0: BigInt = "147880824006279379692090"
+            .parse()
+            .unwrap();
+        let mint1: BigInt = "66087321533660181789723"
+            .parse()
+            .unwrap();
+        assert_eq!(amount0, mint0 - 1u8);
+        assert_eq!(amount1, mint1 - 1u8);
+    }
+
+    /// `keccak256("Swap(bytes32,address,int128,int128,uint160,uint128,int24,uint24,uint16)")`.
+    const SWAP_TOPIC: [u8; 32] = [
+        0x04, 0x20, 0x6a, 0xd2, 0xb7, 0xc0, 0xf4, 0x63, 0xbf, 0xf3, 0xdd, 0x4f, 0x33, 0xc5, 0x73,
+        0x5b, 0x0f, 0x29, 0x57, 0xa3, 0x51, 0xe4, 0xf7, 0x97, 0x63, 0xa4, 0xfa, 0x9e, 0x77, 0x5d,
+        0xd2, 0x37,
+    ];
+
+    fn word(value: i128) -> Vec<u8> {
+        let mut out = vec![if value < 0 { 0xff } else { 0 }; 16];
+        out.extend(value.to_be_bytes());
+        out
+    }
+
+    fn swap_log(emitter: [u8; 20], pool_id: [u8; 32], sqrt_price: u128, tick: i32) -> eth::Log {
+        let data = [
+            word(-5),
+            word(5),
+            word(sqrt_price as i128),
+            word(1),
+            word(tick.into()),
+            word(1),
+            word(0),
+        ]
+        .concat();
+        eth::Log {
+            address: emitter.to_vec(),
+            topics: vec![SWAP_TOPIC.to_vec(), pool_id.to_vec(), vec![0u8; 32]],
+            data,
+            ordinal: 7,
+            ..Default::default()
+        }
+    }
+
+    fn hook_tx_with_logs(logs: Vec<eth::Log>) -> eth::TransactionTrace {
+        eth::TransactionTrace {
+            status: 1,
+            calls: vec![call(HOOK, false, vec![])],
+            receipt: Some(eth::TransactionReceipt { logs, ..Default::default() }),
+            ..Default::default()
+        }
+    }
+
+    /// A swap's price and tick come back from the store exactly as the `Swap` log carries them.
+    #[test]
+    fn swap_price_round_trips_through_the_store() {
+        let pool_id = [0xaa; 32];
+        let known = FakeStore::with(vec![(&pool_key(&pool_id.to_vec().to_hex()), 1, vec![])]);
+        let writes = tx_writes(
+            &hook_tx_with_logs(vec![swap_log(
+                POOL_MANAGER,
+                pool_id,
+                79_189_275_679_366_110_845_695_382_557,
+                -10,
+            )]),
+            &addresses(),
+            &known,
+        );
+        assert_eq!(writes.len(), 1);
+        let store =
+            state(vec![(writes[0].key.clone(), writes[0].ordinal, writes[0].value.clone())]);
+        let pool = read_pool(&store, 7, &pool_id.to_vec().to_hex());
+        assert_eq!(pool.tick, -10);
+        assert_eq!(
+            pool.sqrt_price,
+            "79189275679366110845695382557"
+                .parse::<BigInt>()
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn swaps_of_unknown_pools_or_other_managers_write_nothing() {
+        let pool_id = [0xaa; 32];
+        let known = FakeStore::with(vec![(&pool_key(&pool_id.to_vec().to_hex()), 1, vec![])]);
+        let unknown = swap_log(POOL_MANAGER, [0xbb; 32], 1 << 96, 0);
+        let other_manager = swap_log([0x77; 20], pool_id, 1 << 96, 0);
+        assert!(tx_writes(&hook_tx_with_logs(vec![unknown, other_manager]), &addresses(), &known)
+            .is_empty());
+    }
+
+    /// Slot 5 packs `inflowPaused` under `outflowPaused`, `protocolFeeShareBps`, `cooldownBlocks`,
+    /// `yieldMoveGas` and `yieldVault0`; only its lowest byte is the inflow flag. The word is the
+    /// live one of the USDT/USDC vault, with `outflowPaused` set on top.
+    #[rstest]
+    #[case::open(0x00, false)]
+    #[case::inflow_paused(0x01, true)]
+    fn only_the_low_byte_of_the_pause_slot_pauses(#[case] low_byte: u8, #[case] paused: bool) {
+        let mut word = [0u8; 32];
+        word[..20].copy_from_slice(&[0x18; 20]); // yieldVault0
+        word[20..24].copy_from_slice(&3_500_000u32.to_be_bytes()); // yieldMoveGas
+        word[24..28].copy_from_slice(&200u32.to_be_bytes()); // cooldownBlocks
+        word[28..30].copy_from_slice(&2_000u16.to_be_bytes()); // protocolFeeShareBps
+        word[30] = 0x01; // outflowPaused
+        word[31] = low_byte;
+        let mut write = change(POOL_VAULT, VAULT_PAUSE_SLOT, 0, 2);
+        write.new_value = word.to_vec();
+        let writes = tx_writes(
+            &tx(vec![call(HOOK, false, vec![]), call(POOL_VAULT, false, vec![write])]),
+            &addresses(),
+            &pools(),
+        );
+        let store = state(vec![
+            (price_key(POOL), 1, price(0)),
+            (writes[0].key.clone(), writes[0].ordinal, writes[0].value.clone()),
+        ]);
+        assert_eq!(read_pool(&store, 2, POOL).paused, paused);
     }
 }
