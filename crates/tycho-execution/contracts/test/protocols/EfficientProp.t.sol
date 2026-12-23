@@ -8,27 +8,81 @@ import {
 import {Address} from "@openzeppelin/contracts/utils/Address.sol";
 import {BASE_USDC, BASE_WETH, Constants} from "../Constants.sol";
 import {TestUtils} from "../TestUtils.sol";
+import {TychoRouterTestSetup} from "../TychoRouterTestSetup.sol";
 import {IExecutor} from "@interfaces/IExecutor.sol";
 import {IPropAMM} from "@interfaces/IPropAMM.sol";
+import {BASE_FORK_BLOCK} from "./Biconomy.t.sol";
+import {MockPropAMM} from "./PropAMM.t.sol";
+import {BiconomyDeployment} from "../deployments/Biconomy.sol";
+
+// The door the Rust encoding tests write the calldata for, a placeholder.
+address constant PLACEHOLDER_DOOR =
+    address(uint160(uint256(keccak256("efficient-prop-door"))));
+
+contract EfficientPropCalldataTest is TestUtils {
+    /// The encoder's layout: the door, then the two tokens.
+    function testEncodedLayout() public view {
+        assertEq(
+            loadCallDataFromFile("test_encode_efficient_prop_weth_usdc"),
+            abi.encodePacked(PLACEHOLDER_DOOR, BASE_WETH, BASE_USDC)
+        );
+        assertEq(
+            loadCallDataFromFile("test_encode_efficient_prop_usdc_weth"),
+            abi.encodePacked(PLACEHOLDER_DOOR, BASE_USDC, BASE_WETH)
+        );
+    }
+}
+
+/// @notice Swaps through the TychoRouter at a mock listing door, with the
+/// calldata the Rust encoder writes for `pamm:efficient_prop`. On Base that
+/// system runs on Biconomy's `PropAMMExecutor`
+/// (`config/test_executor_addresses.json`).
+contract EfficientPropRouterTest is TychoRouterTestSetup, BiconomyDeployment {
+    function getChain() public pure override returns (string memory) {
+        return "base";
+    }
+
+    function getForkBlock() public pure override returns (uint256) {
+        return BASE_FORK_BLOCK;
+    }
+
+    function testSingleSwap() public {
+        uint256 amountIn = 1 ether;
+        bytes memory callData = loadCallDataFromFile(
+            "test_single_encoding_strategy_efficient_prop_weth_usdc"
+        );
+        deployCodeTo("PropAMM.t.sol:MockPropAMM", PLACEHOLDER_DOOR);
+        MockPropAMM(PLACEHOLDER_DOOR).setPrice(BASE_WETH, BASE_USDC, 2000e6);
+        deal(BASE_USDC, PLACEHOLDER_DOOR, 2000e6);
+        deal(BASE_WETH, BOB, amountIn);
+        uint256 usdcBefore = IERC20(BASE_USDC).balanceOf(BOB);
+
+        vm.startPrank(BOB);
+        IERC20(BASE_WETH).approve(tychoRouterAddr, amountIn);
+        (bool success,) = tychoRouterAddr.call(callData);
+        vm.stopPrank();
+
+        assertTrue(success, "Call Failed");
+        assertEq(IERC20(BASE_WETH).balanceOf(BOB), 0);
+        assertEq(IERC20(BASE_USDC).balanceOf(BOB) - usdcBefore, 2000e6);
+        assertEq(IERC20(BASE_WETH).balanceOf(tychoRouterAddr), 0);
+        assertEq(IERC20(BASE_USDC).balanceOf(tychoRouterAddr), 0);
+    }
+}
 
 /// @notice Fills an Efficient PropAMM listing door on Base through the
-/// PropAMMExecutor deployed there, with the calldata `PropAMMSwapEncoder`
-/// writes for the door, both directions: each fill pays exactly the door's
-/// quote. The gas a fill costs is logged, not asserted.
+/// PropAMMExecutor deployed there, both directions: each fill pays exactly the
+/// door's quote. The gas a fill costs is logged, not asserted.
 ///
 /// Runs against `EFFICIENT_PROP_RPC`, a Base node or fork on which
 /// `EFFICIENT_PROP_DOOR` is a WETH/USDC listing door quoting a live price, and
 /// is skipped without either. A listing's price lives at most 30 s, so the
-/// operator's post must be that recent. The calldata names a placeholder door,
-/// which the test replaces with the one it is given.
+/// operator's post must be that recent.
 contract EfficientPropDoorBaseForkTest is TestUtils, Constants {
     using SafeERC20 for IERC20;
 
     /// The PropAMMExecutor `executor_addresses.json` lists for Base.
     address constant EXECUTOR = 0xF30f4c985fCA63913f421F78058031FA6514eF7f;
-    /// The door the Rust encoding test writes the calldata for, a placeholder.
-    address constant PLACEHOLDER_DOOR =
-        address(uint160(uint256(keccak256("efficient-prop-door"))));
 
     /// A taker no earlier call in a test touched.
     address constant RECEIVER =
@@ -53,32 +107,18 @@ contract EfficientPropDoorBaseForkTest is TestUtils, Constants {
     }
 
     function testSwapWethToUsdcMatchesQuote() public {
-        _assertSwapMatchesQuote(
-            "test_encode_efficient_prop_weth_usdc",
-            BASE_WETH,
-            BASE_USDC,
-            1 ether
-        );
+        _assertSwapMatchesQuote(BASE_WETH, BASE_USDC, 1 ether);
     }
 
     function testSwapUsdcToWethMatchesQuote() public {
-        _assertSwapMatchesQuote(
-            "test_encode_efficient_prop_usdc_weth", BASE_USDC, BASE_WETH, 2000e6
-        );
+        _assertSwapMatchesQuote(BASE_USDC, BASE_WETH, 2000e6);
     }
 
     function _assertSwapMatchesQuote(
-        string memory encoding,
         address tokenIn,
         address tokenOut,
         uint256 amountIn
     ) internal {
-        // The encoder's layout, the door then the two tokens, for the door
-        // given in place of the placeholder.
-        assertEq(
-            loadCallDataFromFile(encoding),
-            abi.encodePacked(PLACEHOLDER_DOOR, tokenIn, tokenOut)
-        );
         bytes memory data = abi.encodePacked(door, tokenIn, tokenOut);
         // The router holds the input, and the receiver already holds some of
         // the output, as a returning taker does.
@@ -103,8 +143,7 @@ contract EfficientPropDoorBaseForkTest is TestUtils, Constants {
     /// executor's `swap`. Only that delegatecall is metered: the part of a
     /// swap tycho-simulation charges for, the router's own transfers being
     /// charged on top of it. A test calls it through `this`, so that it runs
-    /// in a fresh frame, as the router's does, and not on the memory the test
-    /// spent loading the calldata.
+    /// in a fresh frame, as the router's does.
     function hop(bytes calldata data, uint256 amountIn)
         external
         returns (uint256 amountOut, uint256 swapGas)
