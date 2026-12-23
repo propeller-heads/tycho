@@ -50,7 +50,9 @@ fn get_wrapper_gas(chain: Chain) -> WrapperGas {
         Chain::Robinhood | Chain::Elysium => WrapperGas { wrap: 17_783, unwrap: 15_771 },
         // Not measured. Plasma's router has no swap through the wrapper in its last 1.5 million
         // blocks. The other chains have no wrapper or no router in this repo.
-        _ => WrapperGas { wrap: 11_674, unwrap: 9_590 },
+        Chain::Plasma | Chain::ZkSync | Chain::Starknet | Chain::Arc | Chain::Custom(_) | _ => {
+            WrapperGas { wrap: 11_674, unwrap: 9_590 }
+        }
     }
 }
 
