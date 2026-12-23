@@ -72,7 +72,7 @@ use crate::{
         protocols::efficient_prop::{
             desks::ApprovedDesks,
             finder::ListingFinder,
-            ladder::FillPath,
+            ladder::{FillPath, LIMIT_MARGIN},
             overrides::{Cadence, NextBlock, NextBlockReader, Wanted, SLOT_SECS},
             slots::{HeadWords, ListingSlots, SLOT_RULE},
             state::{PricedBlock, CTOKEN_ROUTE_GAS, ROUTE_GAS},
@@ -3847,6 +3847,10 @@ impl DoorsReader {
         } else {
             door.min_fill
         };
+        // Over that least by the margin the state keeps under its largest size, for the same
+        // reason ([`LIMIT_MARGIN`]): a split leg can arrive a little under the size it was planned
+        // at, and the front refuses it under the least.
+        let floor = floor.saturating_add(floor.div_ceil(U256::from(LIMIT_MARGIN)));
         let mut all = sizes(side.fillable, self.rungs, floor);
         // Where the route fills the whole depth, the most the side reports is that depth, and its
         // pool's own tokens end anywhere under it.
@@ -5107,9 +5111,9 @@ fn quote_calls(door: &OpenDoor, bid: bool, sizes: &[U256]) -> Vec<Call3> {
 const MAX_LOW_SIZES: usize = 32;
 
 /// The sizes one side is sampled at, in increasing size: `fillable` and its halvings, `rungs` in
-/// all, then quarterings of the smallest of those down to `floor`, the least the listing fills,
-/// and `floor` itself, at most [`MAX_LOW_SIZES`] more, so a small swap is quoted however deep the
-/// listing. None under `floor` or rounding to zero, and none where the side fills nothing.
+/// all, then quarterings of the smallest of those down to `floor`, the least the side is quoted
+/// at, and `floor` itself, at most [`MAX_LOW_SIZES`] more, so a small swap is quoted however deep
+/// the listing. None under `floor` or rounding to zero, and none where the side fills nothing.
 pub(super) fn sizes(fillable: U256, rungs: u32, floor: U256) -> Vec<U256> {
     let mut sizes: Vec<_> = (0..rungs)
         .map(|halvings| fillable >> halvings)

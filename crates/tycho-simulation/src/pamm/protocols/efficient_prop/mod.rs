@@ -41,7 +41,8 @@
 //! ([`EfficientPropFeedBuilder::rungs`] sizes in all), and below those at quarterings down to the
 //! listing's least fill, read from its settings in the front's storage (of the quote token: the
 //! ask's input, and for the bid the input that pays it at the full fill's average price), and at
-//! that least fill itself. Each side is also asked at the end of every level of its ladder its
+//! one part in 10,000 over that least fill, so that a split leg arriving a little under its planned
+//! size still fills. Each side is also asked at the end of every level of its ladder its
 //! walk reaches (`walk.rs`): a quote states each side's total, a first tier at the side's offset
 //! and up to 16 equal rungs, each a step further (the step's unit the listing's step base,
 //! `doorView`'s last word), net of what the side paid since the reference its maker signed (the

@@ -189,8 +189,9 @@ impl EfficientPropFeedBuilder {
 
     /// How many sizes each side is sampled at from the top: the most the listing fills and
     /// `rungs - 1` halvings of it. Below those, each side is also sampled at quarterings of the
-    /// smallest down to the listing's least fill, and at that, so a small swap is quoted however
-    /// deep the listing. More sizes price between them more closely and cost a larger read.
+    /// smallest down to one part in 10,000 over the listing's least fill, and at that, so a small
+    /// swap is quoted however deep the listing. More sizes price between them more closely and
+    /// cost a larger read.
     pub fn rungs(mut self, rungs: u32) -> Self {
         self.rungs = rungs;
         self
@@ -1450,9 +1451,9 @@ mod tests {
     }
 
     /// The listing fills from 3 USDC: an ask from 3 USDC in, a bid from the WETH that pays 3 USDC
-    /// at 2,990, 1,003,344,481,605,352 wei. Each side is sampled from there up, however deep the
-    /// listing, so the state quotes from there; one unit less the door refuses, and so does the
-    /// state.
+    /// at 2,990, 1,003,344,481,605,352 wei. Each side is quoted from one part in 10,000 over that,
+    /// rounded up, however deep the listing: a split leg planned at the least size the state quotes
+    /// and arriving up to that much under it still fills, and the state refuses one unit less.
     #[rstest]
     #[case::one_weth_deep(1)]
     #[case::a_thousand_weth_deep(1_000)]
@@ -1461,23 +1462,32 @@ mod tests {
         let mut listing = FakeListing::weth_usdc(1);
         listing.bid.max_in = U256::from(weth_deep) * U256::from(10u64).pow(U256::from(18));
         listing.ask.max_in = U256::from(weth_deep * 3_010_000_000);
-        let books = books(FakeNode::new(vec![listing])).await;
+        let books = books(FakeNode::new(vec![listing.clone()])).await;
         let state = &books[&id(1).to_string()].state;
 
-        let bid_floor = BigUint::from(1_003_344_481_605_352u64);
-        assert!(state
-            .get_amount_out(bid_floor.clone(), &weth(), &usdc())
-            .is_ok());
-        assert!(state
-            .get_amount_out(bid_floor - 1u8, &weth(), &usdc())
-            .is_err());
-        let ask_floor = BigUint::from(3_000_000u64);
-        assert!(state
-            .get_amount_out(ask_floor.clone(), &usdc(), &weth())
-            .is_ok());
-        assert!(state
-            .get_amount_out(ask_floor - 1u8, &usdc(), &weth())
-            .is_err());
+        for (sell, buy, least_fill, quoted_from) in [
+            (weth(), usdc(), 1_003_344_481_605_352u64, 1_003_444_816_053_513u64),
+            (usdc(), weth(), 3_000_000, 3_000_300),
+        ] {
+            let fills = |amount: u64| {
+                listing
+                    .quote_at(
+                        Address::from_slice(&sell.address),
+                        Address::from_slice(&buy.address),
+                        U256::from(amount),
+                        NODE_TIMESTAMP * 1000,
+                    )
+                    .is_some()
+            };
+            assert!(fills(least_fill) && !fills(least_fill - 1));
+            let quotes = |amount: u64| {
+                state
+                    .get_amount_out(BigUint::from(amount), &sell, &buy)
+                    .is_ok()
+            };
+            assert!(quotes(quoted_from), "{} from {quoted_from}", sell.symbol);
+            assert!(!quotes(quoted_from - 1), "{} under {quoted_from}", sell.symbol);
+        }
     }
 
     /// A poll may take two seconds, a published snapshot may then be served for four, and a route
@@ -2654,7 +2664,7 @@ mod tests {
 
     /// The front refuses every size while it refuses a print, so a door that fills the smallest
     /// size at each ask took the print there, though it refused that size at the read: here a
-    /// premium of 100 ppm, closing 500 ms after the read, takes the bid's least fill under the
+    /// premium of 100 ppm, closing 500 ms after the read, takes the bid's least size under the
     /// listing's minimum at the read alone. The bid is served from its larger sizes.
     #[tokio::test]
     async fn a_print_is_shown_by_its_smallest_size_where_the_read_alone_refuses_it() {
@@ -2664,7 +2674,7 @@ mod tests {
         listing.aging = FakeAging { premium: 100, window_ms: 500, ..FakeAging::default() };
         node.listings = vec![listing.clone()];
         let life = node.life(node.timestamp * 1000, BOOK_LIFE_MS);
-        let floor = U256::from(1_003_344_481_605_352u64);
+        let floor = U256::from(1_003_444_816_053_513u64);
         let read = node.timestamp * 1000;
         assert!(listing
             .quote_at(weth_address(), usdc_address(), floor, read)
@@ -2699,15 +2709,15 @@ mod tests {
     }
 
     /// The front refuses every size while it refuses a print, so a side is left out only where
-    /// the door refuses both its smallest and its largest size at an ask. A side whose least fill
-    /// drifts under the listing's minimum within the life drops that size alone: here the bid's
-    /// least fill, on stepped depth, fills until its drift takes its output under the minimum, at
-    /// 14 ppm a second in the life's last second, past the last ask, and at 25 ppm a second from
-    /// about 4.2 s, refused at the asks after.
+    /// the door refuses both its smallest and its largest size at an ask. A side whose least size
+    /// drifts under the listing's minimum within the life drops that size alone: here the least
+    /// size the bid is sampled at, on stepped depth, fills until its drift takes its output under
+    /// the minimum, at 27 ppm a second in the life's last second, past the last ask, and at 49 ppm
+    /// a second from about 4.2 s, refused at the asks after.
     #[rstest]
-    #[case::reading_no_print(FENCE_WORD, 14)]
-    #[case::reading_a_print(FENCE_PRINT, 14)]
-    #[case::reading_a_print_refused_at_the_asks(FENCE_PRINT, 25)]
+    #[case::reading_no_print(FENCE_WORD, 27)]
+    #[case::reading_a_print(FENCE_PRINT, 27)]
+    #[case::reading_a_print_refused_at_the_asks(FENCE_PRINT, 49)]
     #[tokio::test]
     async fn a_print_side_whose_least_fill_drifts_under_the_minimum_keeps_its_larger_sizes(
         #[case] fence: u64,
@@ -2721,12 +2731,12 @@ mod tests {
         listing.aging.bid_drift = drift;
         node.listings = vec![listing.clone()];
         let life = node.life(node.timestamp * 1000, BOOK_LIFE_MS);
-        // The bid's least fill, 3 USDC at the full fill's average price, 105 ppm under the top
-        // rung's; the asks fall 800 ms into each second after the read's, the last 6.8 s after
-        // it, and the life's last block 7.8 s.
-        let floor = U256::from(1_003_449_843_838_955u64);
+        // 100 ppm over the bid's least fill, 3 USDC at the full fill's average price, 105 ppm
+        // under the top rung's; the asks fall 800 ms into each second after the read's, the last
+        // 6.8 s after it, and the life's last block 7.8 s.
+        let floor = U256::from(1_003_550_188_823_339u64);
         let read = node.timestamp * 1000;
-        let refused_from = if drift == 14 { 7_800 } else { 4_800 };
+        let refused_from = if drift == 27 { 7_800 } else { 4_800 };
         assert_eq!(life[life.len() - 1], read + 7_800);
         assert!(listing
             .quote_at(weth_address(), usdc_address(), floor, read + refused_from - 1_000)
@@ -2742,16 +2752,16 @@ mod tests {
             .side(SwapDirection::BaseToQuote)
             .clone()
             .into();
-        assert!(bid[0].0 > floor, "the bid quotes its least fill");
+        assert!(bid[0].0 > floor, "the bid quotes its least size");
         assert_holds(&listing, state, &life);
     }
 
     /// A size the door refuses at any ask is not quoted, though the door fills it at the read and
-    /// at the life's end: here the bid's least fill, or its largest size (1 WETH, its halving 0.5
-    /// WETH not refused), is refused from 2 s to 3 s after the read, across the ask 2.8 s after
-    /// it, while the other fills throughout.
+    /// at the life's end: here the bid's least size, or its largest (1 WETH, its halving 0.5 WETH
+    /// not refused), is refused from 2 s to 3 s after the read, across the ask 2.8 s after it,
+    /// while the other fills throughout.
     #[rstest]
-    #[case::the_smallest(1_003_344_481_605_352, 1_003_344_481_605_352)]
+    #[case::the_smallest(1_003_444_816_053_513, 1_003_444_816_053_513)]
     #[case::the_largest(600_000_000_000_000_000, 1_000_000_000_000_000_000)]
     #[tokio::test]
     async fn a_size_refused_at_an_ask_is_not_quoted(#[case] least: u64, #[case] most: u64) {
@@ -5365,11 +5375,12 @@ mod tests {
             #[case] fence: u64,
             #[case] lives_on: bool,
         ) {
-            // The bid drifts 10 ppm a second: it quotes less in the block after.
+            // The bid drifts 1 ppm a second: it quotes less in the block after, and still fills
+            // its least size there.
             let listing = FakeListing {
                 carry: listing_carries,
                 fence,
-                aging: FakeAging { bid_drift: 10, ..FakeAging::default() },
+                aging: FakeAging { bid_drift: 1, ..FakeAging::default() },
                 ..FakeListing::ethereum(1)
             };
 
