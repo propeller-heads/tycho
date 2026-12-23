@@ -3559,10 +3559,11 @@ mod tests {
         assert_eq!(state.notional_in_quote(), BigUint::from(3_010_000_000u64));
     }
 
-    /// Doors the factory has not opened, and contracts at a door's address that name another
-    /// front or listing, name a base that is neither of the listing's tokens, or answer what does
-    /// not decode, are not served; the rest are.
+    /// The doors of retired listings, doors the factory has not opened, and contracts at a door's
+    /// address that name another front or listing, name a base that is neither of the listing's
+    /// tokens, or answer what does not decode, are not served; the rest are.
     #[rstest]
+    #[case::retired(|listing: &mut FakeListing| listing.retired = true)]
     #[case::not_opened(|listing: &mut FakeListing| listing.opened = false)]
     #[case::naming_another_front(|listing: &mut FakeListing| listing.door_front = FACTORY)]
     #[case::naming_another_listing(|listing: &mut FakeListing| listing.door_listing = 9)]

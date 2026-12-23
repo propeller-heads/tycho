@@ -665,6 +665,8 @@ pub(super) struct FakeListing {
     /// The quote's index among its pool's tokens, `doorView`'s `quoteIndex`: where `None`, 1 where
     /// the base is the pool's token 0, else 0.
     pub quote_index: Option<u8>,
+    /// Whether it has been retired: its door still quotes here, where the front's refuses.
+    pub retired: bool,
     /// Whether its door has been opened, so has code.
     pub opened: bool,
     /// What its door answers for `FRONT` and `LISTING`.
@@ -790,6 +792,7 @@ impl FakeListing {
             pool_answers: Vec::new(),
             base_index: 0,
             quote_index: None,
+            retired: false,
             opened: true,
             door_front: FRONT,
             door_listing: id,
@@ -913,6 +916,7 @@ impl FakeListing {
             token0,
             token1,
             pool: self.pool,
+            flags: u8::from(!self.retired),
             baseIndex: self.base_index,
             quoteIndex: self
                 .quote_index

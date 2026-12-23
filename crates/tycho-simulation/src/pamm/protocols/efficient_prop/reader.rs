@@ -2652,7 +2652,9 @@ impl DoorsReader {
         };
         for (&id, answer) in asks.listings.iter().zip(views) {
             let view = door_view(answer)?;
-            if view.pool == Address::ZERO {
+            // Bit 0 of its flags is cleared as a listing is retired, which keeps its pool, its desk
+            // and its place in the front's slot map.
+            if view.pool == Address::ZERO || view.flags & 1 == 0 {
                 continue;
             }
             // Anyone can reserve a listing and post quotes to it, so a listing is served only
