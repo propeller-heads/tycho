@@ -1636,7 +1636,8 @@ mod tests {
     /// Off its anchor by less than a second, behind or ahead, the front's block count lands in the
     /// block's second in some blocks and BaseTime is read in the others, so a block after the read
     /// may read earlier than it: there the door refuses a print fed just before the read, and a
-    /// refilling bucket has less room. Such a front serves no book, whatever the node shows.
+    /// refilling bucket has less room. Such a front serves no book, whatever the node shows, and
+    /// the poll's outcome says why.
     #[rstest]
     #[tokio::test]
     async fn a_front_whose_clock_may_step_back_serves_no_book(
@@ -1654,10 +1655,16 @@ mod tests {
         node.clock = clock;
         node.overrides = overrides;
         listing_on(&mut node, earlier);
+        let now = node.timestamp * 1000;
+        let node = node.spawn().await;
 
-        let books = books(node).await;
+        let (snapshot, outcome) = source(&node.url(), book_config(), now)
+            .poll()
+            .await
+            .unwrap();
 
-        assert!(books.is_empty());
+        assert!(snapshot.books.is_empty());
+        assert_eq!(outcome, PollOutcome::ClockMayStepBack);
     }
 
     /// A front whose clock may step back is warned of when the poll first finds it so, and not

@@ -80,6 +80,10 @@ pub(super) enum PollOutcome {
     /// it runs behind the chain's, a side's life would be served past its end, and nothing was
     /// served.
     ClockBehind,
+    /// On Base, the front's block count is off BaseTime by less than a second, so its clock may
+    /// read earlier at a later block than at the read: no sample bounds what its doors quote over
+    /// a book's life, and nothing was served.
+    ClockMayStepBack,
     /// The poll failed, or was cut at its request timeout, and published nothing.
     Failed,
 }

@@ -1576,7 +1576,7 @@ impl DoorsReader {
                 lead_ms,
                 doors: Vec::new(),
                 block_lives: false,
-                outcome: PollOutcome::Sampled,
+                outcome: PollOutcome::ClockMayStepBack,
                 head_ms: None,
                 priced: None,
             });
