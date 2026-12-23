@@ -1409,6 +1409,29 @@ mod tests {
         assert_eq!(target.request_count(), 0);
     }
 
+    /// An answer that announces no length is read no further than the cap.
+    #[tokio::test]
+    async fn an_answer_that_streams_past_the_cap_is_not_read() {
+        // The mock server writes its status line as given, so a header may follow it: under this
+        // one the body ends with the connection, whatever length is announced beside it.
+        let server = spawn_http_server(|_| {
+            Some(("200 OK\r\nTransfer-Encoding: identity", "0".repeat(MAX_STATE_BODY + 1)))
+        })
+        .await;
+
+        let error = reader_of(&[&server])
+            .read()
+            .await
+            .unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("over 4194304 bytes"),
+            "{error}"
+        );
+    }
+
     /// A `/state` server answering `map` after `delay`.
     async fn state_server(map: &Value, delay: Duration) -> MockHttpServer {
         let body = result(map);
