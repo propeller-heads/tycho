@@ -77,7 +77,7 @@ use crate::{
             desks::ApprovedDesks,
             finder::ListingFinder,
             ladder::{FillPath, LIMIT_MARGIN},
-            overrides::{Cadence, NextBlock, NextBlockReader, Wanted, SLOT_SECS},
+            overrides::{endpoint_text, Cadence, NextBlock, NextBlockReader, Wanted, SLOT_SECS},
             slots::{HeadWords, ListingSlots, SLOT_RULE},
             state::{PricedBlock, CTOKEN_ROUTE_GAS, ROUTE_GAS},
             telemetry::{self, NotCovered, NotKept, PollOutcome},
@@ -1352,7 +1352,7 @@ pub(super) struct DoorsReader {
     provider: RootProvider,
     /// Removed from transport errors before they are reported: see [`Self::connection_error`].
     #[debug(skip)]
-    rpc_url: String,
+    rpc_url: Url,
     chain: Chain,
     front: Address,
     factory: Address,
@@ -1458,8 +1458,8 @@ impl DoorsReader {
         next_block: Option<NextBlockReader>,
     ) -> Result<Self, FeedError> {
         Ok(Self {
-            rpc_url: rpc_url.to_string(),
-            provider: node_provider(rpc_url)?,
+            provider: node_provider(rpc_url.clone())?,
+            rpc_url,
             chain,
             front,
             factory,
@@ -4629,12 +4629,11 @@ impl DoorsReader {
         on
     }
 
-    /// A transport failure, with the RPC URL removed: it commonly carries a key, and the HTTP
-    /// client's errors quote the URL they failed on.
+    /// A transport failure, without the RPC URL or any part of it that may be a key: the HTTP
+    /// client's errors quote the URL they failed on, and hold the page a gateway answered, which
+    /// may repeat its path.
     fn connection_error(&self, what: &str, error: impl std::fmt::Display) -> FeedError {
-        let error = error
-            .to_string()
-            .replace(&self.rpc_url, "<rpc url>");
+        let error = endpoint_text(error.to_string(), &self.rpc_url, "<rpc url>");
         FeedError::Connection(format!("Efficient PropAMM {what}: {error}"))
     }
 }

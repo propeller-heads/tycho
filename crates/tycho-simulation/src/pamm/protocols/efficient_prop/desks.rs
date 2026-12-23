@@ -23,7 +23,8 @@ use serde::Deserialize;
 use tracing::{warn, Instrument as _};
 
 use crate::{
-    pamm::protocols::efficient_prop::overrides::capped_body, snapshot_feed::errors::FeedError,
+    pamm::protocols::efficient_prop::overrides::{capped_body, endpoint_text},
+    snapshot_feed::errors::FeedError,
 };
 
 /// How old the read of a list may be while the list rules, by default.
@@ -283,8 +284,12 @@ impl Remote {
             )));
         }
         let body = capped_body(response, MAX_BODY, "Efficient PropAMM desk list").await?;
-        let list: DeskList = serde_json::from_slice(&body)
-            .map_err(|e| FeedError::Parsing(format!("Efficient PropAMM desk list: {e}")))?;
+        let list: DeskList = serde_json::from_slice(&body).map_err(|e| {
+            FeedError::Parsing(format!(
+                "Efficient PropAMM desk list: {}",
+                endpoint_text(e.to_string(), &self.url, "<list url>")
+            ))
+        })?;
         if list.chain_id != self.chain_id {
             return Err(FeedError::Parsing(format!(
                 "Efficient PropAMM desk list is for chain {}, not {}",
@@ -447,6 +452,22 @@ mod tests {
             .unwrap();
         assert!(warning.contains(r#"snapshot_feed{provider="test"}"#), "{warning}");
         assert!(warning.contains("last_read_secs_ago=Some(15) max_age_secs=600"), "{warning}");
+    }
+
+    /// What a list that does not read repeats of its URL, which may be a key, is not logged.
+    #[tokio::test]
+    async fn a_list_that_repeats_its_url_is_warned_of_without_it() {
+        let logs = Logs::default();
+        let _logging = logs.warnings();
+        let body = serde_json::json!({ "chainId": 1, "updatedAt": NOW, "desks": "/secret_key" });
+        let server = spawn_http_server(move |_| Some(("200 OK", body.to_string()))).await;
+        let url = format!("{}/secret_key", server.url());
+
+        settled(&approved(&url, &Arc::new(AtomicU64::new(NOW)))).await;
+
+        let logged = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        assert!(logged.contains("invalid type: string \"/<list url>\""), "{logged}");
+        assert!(!logged.contains("secret_key"), "{logged}");
     }
 
     /// A panic while the list's state is held leaves it readable: the next poll takes it as it

@@ -144,21 +144,21 @@ const MAX_ENDPOINT_TEXT: usize = 200;
 /// found in texts that don't quote the URL.
 const MIN_KEY: usize = 8;
 
-/// `text`, which holds what the endpoint at `url` wrote, without the parts of the URL that may be
-/// a key and cut to [`MAX_ENDPOINT_TEXT`].
-fn endpoint_text(mut text: String, url: &Url) -> String {
+/// `text`, which holds what the endpoint at `url` wrote, with `name` in place of the URL and of
+/// every part of it that may be a key, and cut to [`MAX_ENDPOINT_TEXT`].
+pub(super) fn endpoint_text(mut text: String, url: &Url, name: &str) -> String {
     let pieces = url
         .as_str()
         .split(['/', '?', '&', '=', '@', ':', '#'])
         .filter(|piece| piece.len() >= MIN_KEY);
-    let whole = [url.query(), url.password(), Some(url.username())];
+    let whole = [Some(url.as_str()), url.query(), url.password(), Some(url.username())];
     for part in whole
         .into_iter()
         .flatten()
         .chain(pieces)
         .filter(|part| !part.is_empty())
     {
-        text = text.replace(part, "<state url>");
+        text = text.replace(part, name);
     }
     text.chars()
         .take(MAX_ENDPOINT_TEXT)
@@ -806,13 +806,13 @@ impl NextBlockReader {
         let answer: Answer = serde_json::from_slice(&body).map_err(|e| {
             FeedError::Parsing(format!(
                 "Efficient PropAMM state map: {}",
-                endpoint_text(e.to_string(), url)
+                endpoint_text(e.to_string(), url, "<state url>")
             ))
         })?;
         if let Some(error) = answer.error {
             return Err(FeedError::Connection(format!(
                 "Efficient PropAMM state map refused: {}",
-                endpoint_text(error.to_string(), url)
+                endpoint_text(error.to_string(), url, "<state url>")
             )));
         }
         let result = answer.result.ok_or_else(|| {
@@ -821,7 +821,7 @@ impl NextBlockReader {
         let mut map = parse_map_in(result, self.cadence)?;
         map.malformed = map
             .malformed
-            .map(|reason| endpoint_text(reason, url));
+            .map(|reason| endpoint_text(reason, url, "<state url>"));
         Ok(map)
     }
 }

@@ -4905,14 +4905,21 @@ mod tests {
         assert!(!error.to_string().contains("secret_key"), "{error}");
     }
 
-    /// Nor does it where the answer itself repeats the URL, as a gateway's error may.
+    /// Nor does it where the answer itself repeats the URL, or its path alone, as a gateway's error
+    /// may.
+    #[rstest]
+    #[case::whole(|url: &str| format!("no answer from {url}"), "no answer from <rpc url>")]
+    #[case::its_path_alone(|_: &str| "Cannot POST /secret_key".to_string(), "Cannot POST /<rpc url>")]
     #[tokio::test]
-    async fn a_failed_poll_does_not_report_an_rpc_url_its_answer_repeats() {
+    async fn a_failed_poll_does_not_report_an_rpc_url_its_answer_repeats(
+        #[case] page: fn(&str) -> String,
+        #[case] reported: &str,
+    ) {
         let asked = Arc::new(std::sync::OnceLock::<String>::new());
         let repeated = Arc::clone(&asked);
         let server = spawn_http_server(move |_| {
             let url = repeated.get()?;
-            Some(("502 Bad Gateway", format!("no answer from {url}")))
+            Some(("502 Bad Gateway", page(url)))
         })
         .await;
         let url = asked.get_or_init(|| format!("{}/secret_key", server.url()));
@@ -4924,7 +4931,7 @@ mod tests {
             .unwrap_err()
             .to_string();
 
-        assert!(error.contains("no answer from <rpc url>"), "{error}");
+        assert!(error.contains(reported), "{error}");
         assert!(!error.contains("secret_key"), "{error}");
     }
 
