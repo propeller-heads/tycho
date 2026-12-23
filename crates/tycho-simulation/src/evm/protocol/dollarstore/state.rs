@@ -23,7 +23,7 @@ use tycho_common::{
 
 use crate::evm::{
     protocol::u256_num::{biguint_to_uint, u256_to_biguint},
-    query_pool_swap::{is_within_tolerance, price_to_f64_with_decimals},
+    query_pool_swap::flat_price_target_swap,
 };
 
 /// Gas of the executor's `swap` inside a routed swap that settles no queued position, on the
@@ -591,13 +591,22 @@ impl ProtocolSim for DollarStoreState {
             .is_some_and(|other| self == other)
     }
 
-    /// Closed form, as for Sky: the price is flat up to the limit, so a trade-limit price is met
-    /// by the whole limit or by nothing, and a target price only where the pool already is. The
-    /// limit is compared exactly: the flat price pays `want_scaling` per `offer_scaling`.
-    /// It answers both kinds of query without a search, so it ignores `min_amount_in`,
-    /// `max_amount_in` and a trade limit's `tolerance`, as Sky does. A trade limit's
-    /// `min_amount_in` is a requirement in `SwapConstraint`'s docs; the flat price meets it with
-    /// the whole limit or with nothing, so it changes no answer.
+    /// Closed form: the price is flat at 1 up to the limit, so no search is needed. A fill is in
+    /// whole units, without the sub-unit dust `get_limits` adds to its input.
+    ///
+    /// - `TradeLimitPrice` gives the whole limit if the flat price meets the trade limit, and a
+    ///   zero-amount swap otherwise or for a refused direction. The price is compared exactly: the
+    ///   flat price pays `want_scaling` per `offer_scaling`. It ignores `tolerance`,
+    ///   `min_amount_in` and `max_amount_in`.
+    /// - `PoolTargetPrice` gives a zero-amount swap for a target the price is already within
+    ///   `tolerance` of (1e-12 at tolerance 0). Every tradable amount meets a target below that, so
+    ///   it gives the whole limit, capped at `max_amount_in`. That fill is a zero-amount swap when
+    ///   it is below one unit or below `min_amount_in`.
+    ///
+    /// # Errors
+    /// `InvalidInput` for a token pair the component does not swap. For `PoolTargetPrice`, also
+    /// `InvalidInput` for a target above the price, a negative or non-finite `tolerance`, or
+    /// `min_amount_in` above `max_amount_in`, and a `RecoverableError` for a refused direction.
     fn query_pool_swap(&self, params: &QueryPoolSwapParams) -> Result<PoolSwap, SimulationError> {
         let token_in = params.token_in();
         let token_out = params.token_out();
@@ -632,24 +641,15 @@ impl ProtocolSim for DollarStoreState {
                 let result = self.swap(&route, units)?;
                 Ok(PoolSwap::new(amount_in, result.amount, result.new_state, None))
             }
-            SwapConstraint::PoolTargetPrice {
-                target,
-                tolerance,
-                min_amount_in: _,
-                max_amount_in: _,
-            } => {
-                let target =
-                    price_to_f64_with_decimals(target, token_in.decimals, token_out.decimals)?;
-                // The price is 1 either way; asked as `spot_price(token_out, token_in)` so a
-                // refusal is the one of the trade `token_in` -> `token_out`.
-                let spot = self.spot_price(token_out, token_in)?;
-                if is_within_tolerance(spot, target, *tolerance) {
-                    return Ok(zero_swap());
-                }
-                Err(SimulationError::InvalidInput(
-                    format!("spot price {spot} is size-independent; cannot reach target {target}"),
-                    None,
-                ))
+            SwapConstraint::PoolTargetPrice { .. } => {
+                let (offer, want) = self.direction(&token_in.address, &token_out.address)?;
+                // A refused direction gives its refusal.
+                self.route(offer, want)?;
+                let scaling = u256_to_biguint(self.tokens[offer].scaling);
+                // One unit pays one unit, so in whole tokens the price is 1.
+                flat_price_target_swap(self, params, 1.0, |amount_in| {
+                    amount_in / &scaling * &scaling
+                })
             }
         }
     }

@@ -51,12 +51,14 @@ pub(crate) fn tolerance_width(tolerance: f64) -> f64 {
 /// size, which [`query_pool_swap`]'s search cannot.
 ///
 /// `price` is the flat price of selling `token_in`, net of fees, in whole `token_out` per whole
-/// `token_in`.
+/// `token_in`. `consumed_input` gives the part of an input amount that the venue takes: the whole
+/// units of a venue that trades in units, or all of it.
 ///
 /// - A target that `price` is already within [`tolerance_width`] of gives a zero-amount swap.
 /// - Every tradable amount meets a target below that, so it gives the full fill: `get_limits`'
-///   input capped at `max_amount_in`, quoted by `get_amount_out`. The fill is a zero-amount swap
-///   when its input is zero or below `min_amount_in`, or when it pays nothing.
+///   input capped at `max_amount_in`, less what the venue does not take, quoted by
+///   `get_amount_out`. The fill is a zero-amount swap when its input is zero or below
+///   `min_amount_in`, or when it pays nothing.
 ///
 /// # Errors
 /// `InvalidInput` for a target above `price`, a negative or non-finite `tolerance`,
@@ -65,6 +67,7 @@ pub(crate) fn flat_price_target_swap(
     state: &dyn ProtocolSim,
     params: &QueryPoolSwapParams,
     price: f64,
+    consumed_input: impl FnOnce(BigUint) -> BigUint,
 ) -> Result<PoolSwap, SimulationError> {
     let invalid = |message: String| Err(SimulationError::InvalidInput(message, None));
     let SwapConstraint::PoolTargetPrice { target, tolerance, min_amount_in, max_amount_in } =
@@ -97,6 +100,7 @@ pub(crate) fn flat_price_target_swap(
     if let Some(max) = max_amount_in {
         amount_in = amount_in.min(max.clone());
     }
+    let amount_in = consumed_input(amount_in);
     if amount_in.is_zero() ||
         min_amount_in
             .as_ref()

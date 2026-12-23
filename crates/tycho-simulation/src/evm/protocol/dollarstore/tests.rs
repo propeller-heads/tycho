@@ -896,3 +896,164 @@ async fn test_deleted_round_and_spoke_attributes_match_a_snapshot_without_them()
     assert!(from_deltas.spoke.is_none());
     assert_eq!(from_deltas, from_snapshot);
 }
+
+/// A price of `numerator / denominator` USDC per USDS, in raw amounts.
+fn usds_usdc_price(numerator: u64, denominator: u64) -> Price {
+    Price::new(BigUint::from(UNIT6) * numerator, BigUint::from(10u128.pow(18)) * denominator)
+}
+
+/// `query_pool_swap` of USDS -> USDC at a pool target price of `target`.
+fn usds_for_usdc_to_target(
+    state: &DollarStoreState,
+    target: Price,
+    tolerance: f64,
+    min_amount_in: Option<BigUint>,
+    max_amount_in: Option<BigUint>,
+) -> Result<PoolSwap, SimulationError> {
+    state.query_pool_swap(&QueryPoolSwapParams::new(
+        usds(),
+        usdc(),
+        SwapConstraint::PoolTargetPrice { target, tolerance, min_amount_in, max_amount_in },
+    ))
+}
+
+fn assert_zero_swap(swap: &PoolSwap, state: &DollarStoreState) {
+    assert_eq!(swap.amount_in(), &BigUint::ZERO);
+    assert_eq!(swap.amount_out(), &BigUint::ZERO);
+    assert!(swap.new_state().eq(state));
+}
+
+#[test]
+fn test_a_target_below_par_fills_the_limit() {
+    let state = hub_pair(100 * UNIT6, 0);
+    let swap = usds_for_usdc_to_target(&state, usds_usdc_price(99, 100), 1e-4, None, None).unwrap();
+    // Whole units: 100 USDS for 100 USDC.
+    assert_eq!(swap.amount_in(), &BigUint::from(100u128 * 10u128.pow(18)));
+    assert_eq!(swap.amount_out(), &BigUint::from(100 * UNIT6));
+    assert!(swap
+        .new_state()
+        .eq(&new_state(&state, 100u128 * 10u128.pow(18), &usds(), &usdc())));
+}
+
+#[test]
+fn test_a_target_below_par_fills_the_limit_from_6_to_18_decimals() {
+    let state = hub_pair(0, 100 * UNIT6);
+    let swap = state
+        .query_pool_swap(&QueryPoolSwapParams::new(
+            usdc(),
+            usds(),
+            SwapConstraint::PoolTargetPrice {
+                // 0.99 USDS per USDC.
+                target: Price::new(BigUint::from(99u128 * 10u128.pow(16)), BigUint::from(UNIT6)),
+                tolerance: 1e-4,
+                min_amount_in: None,
+                max_amount_in: None,
+            },
+        ))
+        .unwrap();
+    assert_eq!(swap.amount_in(), &BigUint::from(100 * UNIT6));
+    assert_eq!(swap.amount_out(), &BigUint::from(100u128 * 10u128.pow(18)));
+}
+
+#[rstest::rstest]
+#[case::at_par_with_zero_tolerance(usds_usdc_price(1, 1), 0.0)]
+#[case::inside_the_zero_tolerance_band(usds_usdc_price(9_999_999_999_995, 10_000_000_000_000), 0.0)]
+#[case::within_the_tolerance(usds_usdc_price(999_999, 1_000_000), 1e-4)]
+fn test_a_target_the_price_already_meets_is_a_zero_swap(
+    #[case] target: Price,
+    #[case] tolerance: f64,
+) {
+    let state = hub_pair(100 * UNIT6, 0);
+    let swap = usds_for_usdc_to_target(&state, target, tolerance, None, None).unwrap();
+    assert_zero_swap(&swap, &state);
+}
+
+#[test]
+fn test_a_target_above_par_is_an_error() {
+    let state = hub_pair(100 * UNIT6, 0);
+    assert!(matches!(
+        usds_for_usdc_to_target(&state, usds_usdc_price(1_000_001, 1_000_000), 1e-4, None, None),
+        Err(SimulationError::InvalidInput(..))
+    ));
+}
+
+#[test]
+fn test_a_target_fill_is_capped_at_the_whole_units_of_max_amount_in() {
+    let state = hub_pair(100 * UNIT6, 0);
+    // 40 USDS and half a unit: the half stays with the caller.
+    let max_amount_in = BigUint::from(40u128 * 10u128.pow(18) + 5 * 10u128.pow(11));
+    let swap =
+        usds_for_usdc_to_target(&state, usds_usdc_price(99, 100), 1e-4, None, Some(max_amount_in))
+            .unwrap();
+    assert_eq!(swap.amount_in(), &BigUint::from(40u128 * 10u128.pow(18)));
+    assert_eq!(swap.amount_out(), &BigUint::from(40 * UNIT6));
+    assert!(swap
+        .new_state()
+        .eq(&new_state(&state, 40u128 * 10u128.pow(18), &usds(), &usdc())));
+}
+
+#[test]
+fn test_a_max_amount_in_above_the_limit_does_not_change_a_target_fill() {
+    let state = hub_pair(100 * UNIT6, 0);
+    // Past 256 bits, so the cap must be compared before it is narrowed.
+    let max_amount_in = BigUint::from(1u8) << 400;
+    let swap =
+        usds_for_usdc_to_target(&state, usds_usdc_price(99, 100), 1e-4, None, Some(max_amount_in))
+            .unwrap();
+    assert_eq!(swap.amount_in(), &BigUint::from(100u128 * 10u128.pow(18)));
+}
+
+#[rstest::rstest]
+#[case::no_capacity(0, None, None)]
+#[case::max_amount_in_below_one_unit(100, None, Some(BigUint::from(10u128.pow(12) - 1)))]
+#[case::limit_below_min_amount_in(100, Some(BigUint::from(101u128 * 10u128.pow(18))), None)]
+fn test_a_target_that_no_fill_can_serve_is_a_zero_swap(
+    #[case] usdc_reserve: u64,
+    #[case] min_amount_in: Option<BigUint>,
+    #[case] max_amount_in: Option<BigUint>,
+) {
+    let state = hub_pair(usdc_reserve * UNIT6, 0);
+    let swap = usds_for_usdc_to_target(
+        &state,
+        usds_usdc_price(99, 100),
+        1e-4,
+        min_amount_in,
+        max_amount_in,
+    )
+    .unwrap();
+    assert_zero_swap(&swap, &state);
+}
+
+#[test]
+fn test_a_target_on_a_refused_direction_is_the_refusal() {
+    let mut state = hub_pair(100 * UNIT6, 100 * UNIT6);
+    // Stops USDS -> USDC only.
+    state.tokens[1].deposit_paused = true;
+    assert!(matches!(
+        usds_for_usdc_to_target(&state, usds_usdc_price(99, 100), 1e-4, None, None),
+        Err(SimulationError::RecoverableError(_))
+    ));
+}
+
+#[rstest::rstest]
+#[case::negative_tolerance(-1e-4, None, None)]
+#[case::nan_tolerance(f64::NAN, None, None)]
+#[case::infinite_tolerance(f64::INFINITY, None, None)]
+#[case::min_above_max(1e-4, Some(BigUint::from(2u8)), Some(BigUint::from(1u8)))]
+fn test_a_target_with_invalid_bounds_is_an_error(
+    #[case] tolerance: f64,
+    #[case] min_amount_in: Option<BigUint>,
+    #[case] max_amount_in: Option<BigUint>,
+) {
+    let state = hub_pair(100 * UNIT6, 0);
+    assert!(matches!(
+        usds_for_usdc_to_target(
+            &state,
+            usds_usdc_price(99, 100),
+            tolerance,
+            min_amount_in,
+            max_amount_in
+        ),
+        Err(SimulationError::InvalidInput(..))
+    ));
+}
