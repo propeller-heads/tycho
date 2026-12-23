@@ -333,8 +333,8 @@ mod tests {
         serde_json::json!({ "chainId": chain, "updatedAt": updated_at, "desks": desks }).to_string()
     }
 
-    /// The desks approved through `url` beside the builder's own `[A]`, the clock reading `now`. The
-    /// first poll waits for as long as the read may take.
+    /// The desks approved through `url` beside the builder's own `[A]`, the clock reading `now`.
+    /// The first poll waits for as long as the read may take.
     fn approved(url: &str, now: &Arc<AtomicU64>) -> ApprovedDesks {
         approved_waiting(url, now, 2 * READ_TIMEOUT)
     }

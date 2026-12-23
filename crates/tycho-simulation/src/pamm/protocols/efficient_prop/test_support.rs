@@ -236,6 +236,15 @@ fn u(value: u128) -> U256 {
 pub(super) struct Logs(pub Arc<Mutex<Vec<u8>>>);
 
 impl Logs {
+    /// How many times `text` was logged.
+    pub(super) fn count(&self, text: &str) -> usize {
+        let logged = self.0.lock().unwrap();
+        std::str::from_utf8(&logged)
+            .unwrap()
+            .matches(text)
+            .count()
+    }
+
     /// Takes what is logged at WARN or above on this thread, until the guard is dropped.
     pub(super) fn warnings(&self) -> tracing::subscriber::DefaultGuard {
         let writer = self.clone();

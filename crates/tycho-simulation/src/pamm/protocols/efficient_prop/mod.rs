@@ -378,10 +378,10 @@
 //! updates write, the storage they write. The poll waits up to 300 ms for the other URLs once a map
 //! carrying an update, every entry of it readable, has answered (100 ms on BNB Chain). It fails
 //! where no URL answers with a map, or where every map that answers has an entry that cannot be
-//! read. A URL is warned of when it starts to fail or to answer such a map, by its number in the
-//! order given, never by the URL. Each URL is given half the request timeout (at most 400 ms on BNB
-//! Chain), so one that hangs does not fail the poll, and an answer over 4 MiB is not read. A key of
-//! an answer that names no `stateOverride` (a `timestamp`) is passed over; a slot's value, a
+//! read. A URL that fails or answers such a map is warned of once a minute at most, by its number
+//! in the order given, never by the URL. Each URL is given half the request timeout (at most 400 ms
+//! on BNB Chain), so one that hangs does not fail the poll, and an answer over 4 MiB is not read. A
+//! key of an answer that names no `stateOverride` (a `timestamp`) is passed over; a slot's value, a
 //! balance and a nonce are read as hex numbers, compact or padded, and reach the node re-encoded. A
 //! `code` or a full `state` in an entry is not read, and an account given only a `state` counts as
 //! not written.
@@ -649,9 +649,8 @@
 //! behind the chain's, the landing allowance, serves a side past its block's seal: a poll whose
 //! host clock reads earlier than the head's milliseconds when it ends serves nothing. A host
 //! clock behind by less than the head's age at the poll's end goes unseen, so keep the host's
-//! clock synchronised. Each condition logs a warning at the first poll that finds it, and its
-//! polls count under the outcomes `off_cadence` and `clock_behind` of
-//! `efficient_prop_polls_total`.
+//! clock synchronised. Each condition is warned of once a minute at most, and its polls count under
+//! the outcomes `off_cadence` and `clock_behind` of `efficient_prop_polls_total`.
 //!
 //! tycho-execution runs no deployed `PropAMMExecutor` on BNB Chain, Arbitrum or Robinhood yet
 //! (pending deployment and `executor_addresses.json` entries), so books there are simulated and

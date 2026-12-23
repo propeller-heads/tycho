@@ -67,7 +67,7 @@ use futures::future::{join_all, try_join_all, BoxFuture};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use tokio::time::{timeout, Instant};
-use tracing::{debug, info, warn};
+use tracing::{debug, warn};
 use tycho_common::models::Chain;
 
 use crate::{
@@ -80,7 +80,7 @@ use crate::{
             overrides::{endpoint_text, Cadence, NextBlock, NextBlockReader, Wanted, SLOT_SECS},
             slots::{HeadWords, ListingSlots, SLOT_RULE},
             state::{PricedBlock, CTOKEN_ROUTE_GAS, ROUTE_GAS},
-            telemetry::{self, NotCovered, NotKept, PollOutcome},
+            telemetry::{self, Fault, NotCovered, NotKept, PollOutcome, Warned},
             walk::{Quote, SideWalk},
         },
     },
@@ -1393,24 +1393,8 @@ pub(super) struct DoorsReader {
     /// reader of the next block's state map, which every call runs under (see
     /// [`Self::read_next_block`]); `None` on Base, whose makers store their words.
     pub(super) next_block: Option<NextBlockReader>,
-    /// Whether the last read found the front's clock able to step back: its warning is logged
-    /// when a read first finds it so, not on every poll.
-    pub(super) stepping_back: Arc<AtomicBool>,
-    /// How many times that warning was logged.
-    #[cfg(test)]
-    pub(super) step_back_warnings: Arc<std::sync::atomic::AtomicUsize>,
-    /// Whether the last read of a listing reading a print was shown no quote at the life's end:
-    /// its warning is logged when a read first finds it so (see [`Self::sample`]).
-    life_unseen: Arc<AtomicBool>,
-    /// How many times that warning was logged.
-    #[cfg(test)]
-    pub(super) life_unseen_warnings: Arc<std::sync::atomic::AtomicUsize>,
-    /// Whether the last next-block read on BNB Chain found the chain off its block time: its
-    /// warning is logged when a read first finds it so (see [`Self::on_cadence`]).
-    off_cadence: Arc<AtomicBool>,
-    /// How many times that warning was logged.
-    #[cfg(test)]
-    pub(super) off_cadence_warnings: Arc<std::sync::atomic::AtomicUsize>,
+    /// When the faults a poll may find were last warned of.
+    pub(super) warned: Arc<Warned>,
     /// The last next-block read whose doors were sampled, with what they were asked on: a read
     /// asked on the same is answered from it, and no door is asked (see [`SampledOn`]).
     sampled: Arc<Mutex<Option<Sampled>>>,
@@ -1438,9 +1422,6 @@ pub(super) struct DoorsReader {
     /// The pools whose doors the last read of them ran out of that time, each with when it is
     /// asked again where that was not the first in a row: see [`Self::by_pool`].
     slow: Arc<Mutex<BTreeMap<Address, Option<Instant>>>>,
-    /// The pools whose doors a poll did not read since it last did, where it read others': each is
-    /// warned of once.
-    unread: Arc<Mutex<BTreeSet<Address>>>,
 }
 
 impl DoorsReader {
@@ -1472,15 +1453,7 @@ impl DoorsReader {
             finder: ListingFinder::new(front),
             holds_ms: Arc::default(),
             next_block,
-            stepping_back: Arc::new(AtomicBool::new(false)),
-            #[cfg(test)]
-            step_back_warnings: Arc::default(),
-            life_unseen: Arc::new(AtomicBool::new(false)),
-            #[cfg(test)]
-            life_unseen_warnings: Arc::default(),
-            off_cadence: Arc::new(AtomicBool::new(false)),
-            #[cfg(test)]
-            off_cadence_warnings: Arc::default(),
+            warned: Arc::default(),
             sampled: Arc::default(),
             hash_form: Arc::default(),
             #[cfg(test)]
@@ -1492,7 +1465,6 @@ impl DoorsReader {
             out_of_gas: Arc::default(),
             pool_timeout: Duration::from_secs(1),
             slow: Arc::default(),
-            unread: Arc::default(),
         })
     }
 
@@ -1552,20 +1524,8 @@ impl DoorsReader {
         let start_ms = hold.from_ms.max(clock.ms);
         let until_ms = start_ms.saturating_add(hold.for_ms);
         let lead_ms = start_ms - hold.from_ms;
-        let stepping_back = clock.may_step_back();
-        let changed = self
-            .stepping_back
-            .swap(stepping_back, Ordering::Relaxed) !=
-            stepping_back;
-        if changed && !stepping_back {
-            info!(
-                front = %self.front,
-                block = clock.number,
-                "serving this front's listings again: its clock no longer steps back"
-            );
-        }
-        if stepping_back {
-            if changed {
+        if clock.may_step_back() {
+            if self.warned.due(Fault::ClockMayStepBack) {
                 warn!(
                     front = %self.front,
                     block = clock.number,
@@ -1573,9 +1533,6 @@ impl DoorsReader {
                      block count is off BaseTime by less than a second, so its clock may read \
                      earlier at a later block than at the read"
                 );
-                #[cfg(test)]
-                self.step_back_warnings
-                    .fetch_add(1, Ordering::Relaxed);
             } else {
                 debug!(
                     front = %self.front,
@@ -2111,11 +2068,6 @@ impl DoorsReader {
             let read = timeout(given, read(served));
             async move { (pool, listings, read.await) }
         });
-        let unread = || {
-            self.unread
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-        };
         let mut doors = Vec::with_capacity(served.len());
         let mut kept = Vec::new();
         let mut failed = Vec::new();
@@ -2128,13 +2080,6 @@ impl DoorsReader {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .remove(&pool);
-                    if unread().remove(&pool) {
-                        info!(
-                            front = %self.front,
-                            %pool,
-                            "serving the listings of a pool again: its doors were read"
-                        );
-                    }
                 }
                 Ok(Err(error @ FeedError::Fatal(_))) => return Err(error),
                 Ok(Err(error)) => failed.push((pool, listings, error, false)),
@@ -2153,7 +2098,10 @@ impl DoorsReader {
             if *ran_out {
                 self.ran_out(*pool);
             }
-            if unread().insert(*pool) {
+            if self
+                .warned
+                .due(Fault::PoolNotRead(*pool))
+            {
                 warn!(
                     front = %self.front,
                     %pool,
@@ -3095,7 +3043,7 @@ impl DoorsReader {
     /// by the reads of the clock under it, see [`DoorsReader::batch`]) leaves a side its samples
     /// at the read, which hold for the life on a listing that reads no print. On a side reading a
     /// print the asks are then unknown, so it lives to the read alone, which no book serves: such a
-    /// node is warned of once.
+    /// node is warned of.
     async fn sample(
         &self,
         doors: &[OpenDoor],
@@ -3262,32 +3210,22 @@ impl DoorsReader {
         let at_seconds: Vec<_> = answers.collect();
         if at_end.is_none() {
             debug!(
-                "the node refused the block override or ran it at another moment on the front's \
-                 clock; samples hold only on listings that cannot age"
+                "the node refused, ignored or failed a call under a block override, or ran it at \
+                 another moment on the front's clock; samples hold only on listings that cannot age"
             );
-        }
-        if doors.iter().any(|door| door.prints) {
-            let unseen = at_end.is_none();
-            let changed = self
-                .life_unseen
-                .swap(unseen, Ordering::Relaxed) !=
-                unseen;
-            if changed && unseen {
+            let prints: Vec<_> = doors
+                .iter()
+                .filter(|door| door.prints)
+                .map(|door| door.listing)
+                .collect();
+            if !prints.is_empty() && self.warned.due(Fault::NoLaterQuote) {
                 warn!(
                     front = %self.front,
                     block = clock.number,
-                    "serving no listing that reads a price print: the node shows no quote at a \
-                     later block, so it refuses or ignores an `eth_call`'s block overrides"
-                );
-                #[cfg(test)]
-                self.life_unseen_warnings
-                    .fetch_add(1, Ordering::Relaxed);
-            } else if changed {
-                info!(
-                    front = %self.front,
-                    block = clock.number,
-                    "serving the listings that read a price print again: the node shows quotes at \
-                     later blocks"
+                    listings = ?prints,
+                    "leaving out listings that read a price print: the node refused, ignored or \
+                     failed an `eth_call` under a block override, so no quote at a later block is \
+                     known"
                 );
             }
         }
@@ -4580,11 +4518,10 @@ impl DoorsReader {
     }
 
     /// The head's milliseconds on a chain of `block_ms` blocks, where the head's header names
-    /// them and its parent's are `block_ms` before them; else `None`, and a warning the first
-    /// read that finds it so, until a read finds the chain on its cadence again. A chain whose
-    /// blocks come faster than `block_ms` (a fork that shortens them) seals the next block before
-    /// a side timed by `block_ms` ends, and a route priced from it then lands in a later block
-    /// than it quoted; a head later than its parent's time and `block_ms` (a validator that
+    /// them and its parent's are `block_ms` before them; else `None`, which is warned of. A chain
+    /// whose blocks come faster than `block_ms` (a fork that shortens them) seals the next block
+    /// before a side timed by `block_ms` ends, and a route priced from it then lands in a later
+    /// block than it quoted; a head later than its parent's time and `block_ms` (a validator that
     /// missed its turn) serves nothing for that head alone.
     fn on_cadence(
         &self,
@@ -4594,37 +4531,16 @@ impl DoorsReader {
         block_ms: u64,
     ) -> Option<u64> {
         let on = head_ms.filter(|_| spacing_ms == Some(block_ms));
-        let changed = self
-            .off_cadence
-            .swap(on.is_none(), Ordering::Relaxed) !=
-            on.is_none();
-        match on {
-            Some(_) if changed => info!(
+        if on.is_none() && self.warned.due(Fault::OffCadence) {
+            warn!(
                 front = %self.front,
                 head = number,
-                "serving this front's listings again: the chain's blocks are {block_ms} ms apart"
-            ),
-            Some(_) => {}
-            None if changed => {
-                warn!(
-                    front = %self.front,
-                    head = number,
-                    ?head_ms,
-                    ?spacing_ms,
-                    "serving no listing until the chain's blocks are {block_ms} ms apart: the \
-                     head's header names no milliseconds, its parent is not read, or the time \
-                     between them is another, and a side's life is timed by {block_ms} ms"
-                );
-                #[cfg(test)]
-                self.off_cadence_warnings
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-            None => debug!(
-                front = %self.front,
-                head = number,
+                ?head_ms,
                 ?spacing_ms,
-                "serving no listing: the chain is off its {block_ms} ms blocks"
-            ),
+                "serving no listing until the chain's blocks are {block_ms} ms apart: the head's \
+                 header names no milliseconds, its parent is not read, or the time between them \
+                 is another, and a side's life is timed by {block_ms} ms"
+            );
         }
         on
     }

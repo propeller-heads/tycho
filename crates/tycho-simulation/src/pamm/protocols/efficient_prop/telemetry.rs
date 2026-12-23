@@ -1,11 +1,20 @@
 //! Metrics of the listing doors' feed, emitted through the `metrics` facade. A consumer that
 //! installs a `metrics` recorder receives them with no further setup; without a recorder every
 //! call is a no-op. Label values are the enumerations below, never a listing, a desk, an address
-//! or anything read from the node or a state URL.
+//! or anything read from the node or a state URL. Also how often the feed warns of a fault
+//! ([`Warned`]).
 
+use std::{
+    collections::BTreeMap,
+    sync::{Mutex, PoisonError},
+    time::Duration,
+};
+
+use alloy::primitives::Address;
 use metrics::{counter, histogram};
 use strum::IntoEnumIterator;
 use strum_macros::{EnumIter, IntoStaticStr};
+use tokio::time::Instant;
 
 use super::overrides::NotTaken;
 
@@ -219,6 +228,49 @@ impl NotCovered {
     }
 }
 
+/// A fault one poll may find and the next not, which the feed warns of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Fault {
+    /// See [`PollOutcome::ClockMayStepBack`].
+    ClockMayStepBack,
+    /// See [`PollOutcome::OffCadence`].
+    OffCadence,
+    /// See [`PollOutcome::ClockBehind`].
+    ClockBehind,
+    /// The node showed no quote at a later block, so a listing reading a price print is left out.
+    NoLaterQuote,
+    /// The doors of this pool were not read.
+    PoolNotRead(Address),
+    /// The state URL of this number gave no map, or one with an entry that does not read.
+    StateUrl(usize),
+}
+
+/// The least time between two warnings of one fault.
+const WARN_EVERY: Duration = Duration::from_secs(60);
+
+/// When each fault was last warned of. One found again within [`WARN_EVERY`] is not warned of
+/// again, so neither a fault that lasts nor one that comes and goes floods the log.
+#[derive(Debug, Default)]
+pub(super) struct Warned(Mutex<BTreeMap<Fault, Instant>>);
+
+impl Warned {
+    /// Whether to warn of `fault`, found now.
+    pub(super) fn due(&self, fault: Fault) -> bool {
+        let now = Instant::now();
+        let mut warned = self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let due = warned
+            .get(&fault)
+            .is_none_or(|at| now.duration_since(*at) >= WARN_EVERY);
+        if due {
+            warned.insert(fault, now);
+        }
+        due
+    }
+}
+
 /// A poll's outcome so far, counted when the poll ends: also where it is dropped, cut at its
 /// request timeout.
 pub(super) struct CountedPoll(pub(super) PollOutcome);
@@ -274,4 +326,24 @@ pub(super) fn init() {
     }
     counter!(HASH_FORM_SET_ASIDE).increment(0);
     counter!(SIDES_ENDING_TOO_SOON).increment(0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fault found on every poll is warned of once a minute, whatever else is.
+    #[tokio::test(start_paused = true)]
+    async fn a_fault_is_warned_of_once_a_minute() {
+        let warned = Warned::default();
+        assert!(warned.due(Fault::StateUrl(1)));
+        assert!(warned.due(Fault::StateUrl(2)));
+
+        tokio::time::advance(Duration::from_secs(59)).await;
+        assert!(!warned.due(Fault::StateUrl(1)));
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(warned.due(Fault::StateUrl(1)));
+        assert!(!warned.due(Fault::StateUrl(1)));
+    }
 }

@@ -5,16 +5,13 @@ use std::{
     collections::{BTreeSet, HashSet},
     future::Future,
     net::IpAddr,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
+    sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use alloy::primitives::{address, Address, U256};
 use reqwest::Url;
-use tracing::{debug, info, warn};
+use tracing::{debug, warn};
 use tycho_common::{models::Chain, simulation::protocol_sim::ProtocolSim as _, Bytes};
 
 use crate::{
@@ -35,7 +32,7 @@ use crate::{
             state::{
                 fallback_measured_on, Deadline, EfficientPropState, GAS_LIMIT_ADDITION, ROUTE_GAS,
             },
-            telemetry::{self, PollOutcome},
+            telemetry::{self, Fault, PollOutcome},
             walk::SideWalk,
             EfficientPropDeployment, ASK_VALID_UNTIL_MS_ATTRIBUTE, BID_VALID_UNTIL_MS_ATTRIBUTE,
             EXPECTED_GAS_ATTRIBUTE, FALLBACK_PROTOCOL_SYSTEM, GAS_LIMIT_ADDITION_ATTRIBUTE,
@@ -703,9 +700,6 @@ impl EfficientPropFeedBuilder {
                     "Efficient PropAMM",
                     Duration::from_secs(MAX_READ_LAG_SECS),
                 )),
-                clock_behind: Arc::new(AtomicBool::new(false)),
-                #[cfg(test)]
-                clock_behind_warnings: Arc::default(),
             },
         })
     }
@@ -773,12 +767,6 @@ pub(super) struct EfficientPropBookSource {
     /// Holds the newest block a poll has read, so that a node answering from an older one is
     /// caught.
     pub(super) read_guard: Arc<ReadGuard>,
-    /// Whether the last poll found the wall clock behind the chain's (see
-    /// [`Self::clock_behind`]): its warning is logged when a poll first finds it so.
-    pub(super) clock_behind: Arc<AtomicBool>,
-    /// How many times that warning was logged.
-    #[cfg(test)]
-    pub(super) clock_behind_warnings: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl HttpSource for EfficientPropBookSource {
@@ -865,17 +853,19 @@ impl EfficientPropBookSource {
     /// Chain). Each side is served until its life's end on the wall clock, so a clock that runs
     /// behind serves it that much longer: past its block's seal where it runs 100 ms behind, the
     /// landing allowance. A clock behind by less than the head's age at the poll's end goes
-    /// unseen. Logs a warning the first poll that finds it so, until a poll finds it caught up.
+    /// unseen; one found behind is warned of.
     fn clock_behind(&self, read: &DoorsRead, now_ms: u64) -> bool {
-        let Some(head_ms) = read.head_ms else {
+        let Some(head_ms) = read
+            .head_ms
+            .filter(|head_ms| now_ms < *head_ms)
+        else {
             return false;
         };
-        let behind = now_ms < head_ms;
-        let changed = self
-            .clock_behind
-            .swap(behind, Ordering::Relaxed) !=
-            behind;
-        if behind && changed {
+        if self
+            .reader
+            .warned
+            .due(Fault::ClockBehind)
+        {
             warn!(
                 front = %self.reader.front(),
                 head_ms,
@@ -883,17 +873,8 @@ impl EfficientPropBookSource {
                 "serving no listing while the host's clock runs behind the chain's: it reads \
                  earlier than the head's milliseconds"
             );
-            #[cfg(test)]
-            self.clock_behind_warnings
-                .fetch_add(1, Ordering::Relaxed);
-        } else if changed {
-            info!(
-                front = %self.reader.front(),
-                "serving this front's listings again: the host's clock reads past the head's \
-                 milliseconds"
-            );
         }
-        behind
+        true
     }
 }
 
@@ -1230,7 +1211,7 @@ mod tests {
     use std::{
         collections::HashMap,
         sync::{
-            atomic::{AtomicU32, AtomicU64},
+            atomic::{AtomicU32, AtomicU64, Ordering},
             Mutex,
         },
     };
@@ -1251,7 +1232,7 @@ mod tests {
             test_support::{
                 approved_desks, book_config, bytes, cbbtc_address, deployment, desk_cell, door_of,
                 own_pool, token, usdc, usdc_address, weth, weth_address, FakeAging, FakeClock,
-                FakeHold, FakeLender, FakeListing, FakeNode, FakeSide, Overrides, PoolView,
+                FakeHold, FakeLender, FakeListing, FakeNode, FakeSide, Logs, Overrides, PoolView,
                 APPROVED_SOURCE, CELL_CODEHASH, FACTORY, FENCE_PRINT, FENCE_SESSION, FENCE_WORD,
                 FRONT, MAX_TTL_MS, NODE_TIMESTAMP,
             },
@@ -1764,21 +1745,19 @@ mod tests {
         assert_eq!(outcome, PollOutcome::ClockMayStepBack);
     }
 
-    /// A front whose clock may step back is warned of when the poll first finds it so, and not
-    /// on the polls after while it stays so; once its clock is found not to step back, the next
-    /// poll that finds it may is warned of again.
+    /// A front whose clock may step back is warned of, and not on every poll.
     #[tokio::test]
-    async fn a_front_whose_clock_may_step_back_is_warned_of_once_until_that_changes() {
-        let mut stepping = FakeNode::new(vec![FakeListing::weth_usdc(1)]);
-        stepping.clock = FakeClock::behind_its_anchor(600, 200);
-        let mut steady = FakeNode::new(vec![FakeListing::weth_usdc(1)]);
-        steady.clock = FakeClock::counted(200);
-        let now = stepping.timestamp * 1000;
-        let (stepping, steady) = (stepping.spawn().await, steady.spawn().await);
-        let stepping = source(&stepping.url(), book_config(), now);
+    async fn a_front_whose_clock_may_step_back_is_warned_of_once() {
+        let mut node = FakeNode::new(vec![FakeListing::weth_usdc(1)]);
+        node.clock = FakeClock::behind_its_anchor(600, 200);
+        let now = node.timestamp * 1000;
+        let node = node.spawn().await;
+        let source = source(&node.url(), book_config(), now);
+        let logs = Logs::default();
+        let _logging = logs.warnings();
 
         for _ in 0..3 {
-            assert!(stepping
+            assert!(source
                 .fetch()
                 .await
                 .unwrap()
@@ -1786,28 +1765,7 @@ mod tests {
                 .is_empty());
         }
 
-        let warnings = Arc::clone(&stepping.reader.step_back_warnings);
-        assert_eq!(warnings.load(Ordering::SeqCst), 1);
-        let mut steady = source(&steady.url(), book_config(), now);
-        steady.reader.stepping_back = Arc::clone(&stepping.reader.stepping_back);
-        assert_eq!(
-            steady
-                .fetch()
-                .await
-                .unwrap()
-                .books
-                .len(),
-            1
-        );
-        for _ in 0..2 {
-            assert!(stepping
-                .fetch()
-                .await
-                .unwrap()
-                .books
-                .is_empty());
-        }
-        assert_eq!(warnings.load(Ordering::SeqCst), 2);
+        assert_eq!(logs.count("until its clock no longer steps back"), 1);
     }
 
     /// The two clocks Base's front reads never read earlier at a later block: its count on its
@@ -2906,7 +2864,8 @@ mod tests {
     /// long a print lives, so a listing reading one is left out, however long its print lasts
     /// and though its levels cannot age; a listing reading none beside it is served. So is one
     /// that answers some overrides and not others: here the life's end, at an odd block, and
-    /// every other second's ask. A node that shows nothing at the life's end is warned of once.
+    /// every other second's ask. A node that shows nothing at the life's end is warned of, and not
+    /// on every poll.
     #[rstest]
     #[case::refused(Overrides::Refused, 1)]
     #[case::ignored(Overrides::Ignored, 1)]
@@ -2934,6 +2893,8 @@ mod tests {
         let life = node.life(now, BOOK_LIFE_MS);
         let node = node.spawn().await;
         let source = source(&node.url(), book_config(), now);
+        let logs = Logs::default();
+        let _logging = logs.warnings();
 
         for _ in 0..2 {
             let books = source.fetch().await.unwrap().books;
@@ -2941,13 +2902,7 @@ mod tests {
             assert_holds(&word, state_of(&books, 1), &life);
         }
 
-        assert_eq!(
-            source
-                .reader
-                .life_unseen_warnings
-                .load(Ordering::SeqCst),
-            warnings
-        );
+        assert_eq!(logs.count("leaving out listings that read a price print"), warnings);
     }
 
     /// A listing reading a print is probed at the last block of each second of the book's life
@@ -4973,8 +4928,8 @@ mod tests {
                 test_support::{
                     left_out_of_a_poll, price_contract, quote_word, spawn_shared_state_server,
                     spawn_state_server, state_map, state_map_of, with_account, HashPins,
-                    LatestHeader, Logs, ETHEREUM_BLOCK, ETHEREUM_NEXT_TIME, ETHEREUM_SLOT,
-                    FENCE_NONE, HEAD_HASH, IMPLEMENTATION, QUOTE_BASE, VECTOR_WORDS,
+                    LatestHeader, ETHEREUM_BLOCK, ETHEREUM_NEXT_TIME, ETHEREUM_SLOT, FENCE_NONE,
+                    HEAD_HASH, IMPLEMENTATION, QUOTE_BASE, VECTOR_WORDS,
                 },
             },
             protocol::models::ProtocolComponent,
@@ -5993,7 +5948,8 @@ mod tests {
         }
 
         /// A pool left out of one poll after another is warned of as it is first left out and,
-        /// where it is slow, as it is first paused: again only once its doors were read in between.
+        /// where it is slow, as it is first paused, and not again where its doors were read in
+        /// between.
         #[rstest]
         #[case::refused(|node: &mut FakeNode| node.refused_doors = vec![2], 1)]
         #[case::slow(|node: &mut FakeNode| node.hung_doors = vec![2], 2)]
@@ -6005,18 +5961,11 @@ mod tests {
             let logs = Logs::default();
             let _logging = logs.warnings();
             let (node, source) = two_pools(Chain::Base).await;
-            let warned = || {
-                String::from_utf8(logs.0.lock().unwrap().clone())
-                    .unwrap()
-                    .matches("leaving out")
-                    .count()
-            };
             fail(&mut node.lock().unwrap());
             for _ in 0..3 {
                 assert_eq!(polled(&source).await, ids([1]));
                 source.reader.end_pauses();
             }
-            assert_eq!(warned(), warnings);
 
             {
                 let mut node = node.lock().unwrap();
@@ -6027,7 +5976,7 @@ mod tests {
             fail(&mut node.lock().unwrap());
             assert_eq!(polled(&source).await, ids([1]));
 
-            assert_eq!(warned(), warnings + 1);
+            assert_eq!(logs.count("leaving out"), warnings);
         }
 
         /// While a pool is left out for its pause, the others' reads are kept: a poll that finds
@@ -8583,8 +8532,8 @@ mod tests {
                 assert_eq!(books.len(), usize::from(served));
             }
 
-            /// A chain found off its block time is warned of once, at the first poll that finds
-            /// it so, and served again the first poll that finds it back on it.
+            /// A chain found off its block time is warned of, and not on every poll, nor each time
+            /// it leaves it. It is served the first poll that finds it back on it.
             #[tokio::test]
             async fn a_bnb_chain_off_its_block_time_is_warned_of_once() {
                 let listing = FakeListing::ethereum(1);
@@ -8595,6 +8544,8 @@ mod tests {
                 let state = spawn_state_server(bnb_map(&[(1, false)])).await;
                 let builder = next_block_builder(bnb_config(), &server.url(), [state.url()]);
                 let source = source_at(builder, NOW_MS);
+                let logs = Logs::default();
+                let _logging = logs.warnings();
                 let mut served = Vec::new();
 
                 // Each poll finds a head of its own: what a node answered at one hash is kept for
@@ -8620,13 +8571,7 @@ mod tests {
                 }
 
                 assert_eq!(served, [0, 0, 1, 0]);
-                assert_eq!(
-                    source
-                        .reader
-                        .off_cadence_warnings
-                        .load(Ordering::Relaxed),
-                    2
-                );
+                assert_eq!(logs.count("until the chain's blocks are 450 ms apart"), 1);
             }
 
             /// A parent's header the node did not answer is asked again at the same head: the poll
@@ -8649,7 +8594,8 @@ mod tests {
 
             /// Each side is served until its life's end on the host's clock: one running behind
             /// the chain's serves it past its block's seal. A poll ending on a clock that reads
-            /// earlier than the head's milliseconds serves nothing, and is warned of once.
+            /// earlier than the head's milliseconds serves nothing, which is warned of, and not on
+            /// every poll.
             #[rstest]
             #[case::behind(HEAD_MS - 1, false)]
             #[case::at_the_head(HEAD_MS, true)]
@@ -8665,6 +8611,8 @@ mod tests {
                 let state = spawn_state_server(bnb_map(&[(1, false)])).await;
                 let builder = next_block_builder(bnb_config(), &node.url(), [state.url()]);
                 let source = source_at(builder, now_ms);
+                let logs = Logs::default();
+                let _logging = logs.warnings();
 
                 for _ in 0..2 {
                     let books = source.fetch().await.unwrap().books;
@@ -8672,9 +8620,7 @@ mod tests {
                 }
 
                 assert_eq!(
-                    source
-                        .clock_behind_warnings
-                        .load(Ordering::Relaxed),
+                    logs.count("host's clock runs behind the chain's"),
                     usize::from(!served)
                 );
             }

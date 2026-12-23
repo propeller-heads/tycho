@@ -15,10 +15,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
+    sync::Arc,
     time::Duration,
 };
 
@@ -27,10 +24,13 @@ use futures::{stream::FuturesUnordered, StreamExt};
 use reqwest::{Client, Url};
 use serde::Deserialize;
 use serde_json::Value;
-use tracing::{debug, info, warn, Instrument};
+use tracing::{debug, warn, Instrument};
 
 use crate::{
-    pamm::protocols::efficient_prop::slots::{fills_at, is_pair_slot, ListingSlots},
+    pamm::protocols::efficient_prop::{
+        slots::{fills_at, is_pair_slot, ListingSlots},
+        telemetry::{Fault, Warned},
+    },
     snapshot_feed::errors::FeedError,
 };
 
@@ -616,17 +616,6 @@ struct Answer {
     error: Option<Value>,
 }
 
-/// One state URL.
-struct StateUrl {
-    url: Url,
-    /// Whether its last answer failed or was a malformed map: its warning is logged when an answer
-    /// first does (see [`NextBlockReader::log_answer`]).
-    failing: AtomicBool,
-    /// How many times that warning was logged.
-    #[cfg(test)]
-    warnings: std::sync::atomic::AtomicUsize,
-}
-
 /// Reads the map from each of its URLs. Neither its `Debug` output nor its errors carry a URL,
 /// which may carry a key: a log names it by its number, the first being 1.
 #[derive(Clone, derive_more::Debug)]
@@ -634,9 +623,10 @@ pub(super) struct NextBlockReader {
     #[debug(skip)]
     pub(super) client: Client,
     #[debug(skip)]
-    urls: Arc<[StateUrl]>,
+    urls: Arc<[Url]>,
     /// How the chain spaces its blocks.
     pub(super) cadence: Cadence,
+    warned: Arc<Warned>,
 }
 
 impl NextBlockReader {
@@ -660,16 +650,7 @@ impl NextBlockReader {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| FeedError::InvalidInput(format!("Efficient PropAMM state client: {e}")))?;
-        let urls = urls
-            .into_iter()
-            .map(|url| StateUrl {
-                url,
-                failing: AtomicBool::new(false),
-                #[cfg(test)]
-                warnings: std::sync::atomic::AtomicUsize::default(),
-            })
-            .collect();
-        Ok(Self { client, urls, cadence })
+        Ok(Self { client, urls: urls.into(), cadence, warned: Arc::default() })
     }
 
     /// Asks every URL for its map at once, and keeps each map in the configured order of its URL.
@@ -686,9 +667,7 @@ impl NextBlockReader {
             .map(|i| {
                 let reader = self.clone();
                 let read = async move {
-                    let answer = reader
-                        .read_one(&reader.urls[i].url)
-                        .await;
+                    let answer = reader.read_one(&reader.urls[i]).await;
                     reader.log_answer(i, &answer);
                     answer
                 };
@@ -752,29 +731,19 @@ impl NextBlockReader {
         })
     }
 
-    /// Logs what URL `i` answered: a warning where it starts to fail or to answer malformed maps,
-    /// an info line where it answers well again, and at debug the failures in between.
+    /// Logs why URL `i` gave no map, or one with an entry that does not read, where it did: a
+    /// warning where one is due ([`Warned`]), else at debug.
     fn log_answer(&self, i: usize, answer: &Result<Map, FeedError>) {
-        let state_url = &self.urls[i];
         let reason = match answer {
             Ok(map) => map.malformed.clone(),
             Err(error) => Some(error.to_string()),
         };
-        let changed = state_url
-            .failing
-            .swap(reason.is_some(), Ordering::Relaxed) !=
-            reason.is_some();
         let url = i + 1;
         match reason {
-            Some(reason) if changed => {
+            Some(reason) if self.warned.due(Fault::StateUrl(url)) => {
                 warn!(url, %reason, "state map not read");
-                #[cfg(test)]
-                state_url
-                    .warnings
-                    .fetch_add(1, Ordering::Relaxed);
             }
             Some(reason) => debug!(url, %reason, "state map not read"),
-            None if changed => info!(url, "state map read again"),
             None => {}
         }
     }
@@ -951,7 +920,7 @@ fn given(value: Option<&str>) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use tokio::{
         io::{AsyncWriteExt, BufReader},
@@ -963,7 +932,7 @@ mod tests {
     use crate::{
         pamm::protocols::efficient_prop::{
             slots::DeskHead,
-            test_support::{quote_word, FIRM_BASE, QUOTE_BASE, VECTOR_WORDS},
+            test_support::{quote_word, Logs, FIRM_BASE, QUOTE_BASE, VECTOR_WORDS},
         },
         snapshot_feed::http::test_support::{
             read_body, spawn_http_server, MockHttpServer, MockResponse,
@@ -1501,7 +1470,7 @@ mod tests {
     }
 
     /// A URL that fails, or whose map has an entry that cannot be read, is warned of when it starts
-    /// to and not at every read, and again where it has answered well since.
+    /// to and not at every read, nor each time it starts to again.
     #[rstest::rstest]
     #[case::a_failed_read("500 Internal Server Error")]
     #[case::a_malformed_map("200 OK")]
@@ -1520,22 +1489,19 @@ mod tests {
         })
         .await;
         let reader = reader_of(&[&server]);
-        let warnings = || {
-            reader.urls[0]
-                .warnings
-                .load(Ordering::SeqCst)
-        };
+        let logs = Logs::default();
+        let _logging = logs.warnings();
 
         for _ in 0..3 {
-            reader.read().await.unwrap_err();
+            fails.store(true, Ordering::SeqCst);
+            for _ in 0..2 {
+                reader.read().await.unwrap_err();
+            }
+            fails.store(false, Ordering::SeqCst);
+            reader.read().await.unwrap();
         }
-        assert_eq!(warnings(), 1);
 
-        fails.store(false, Ordering::SeqCst);
-        reader.read().await.unwrap();
-        fails.store(true, Ordering::SeqCst);
-        reader.read().await.unwrap_err();
-        assert_eq!(warnings(), 2);
+        assert_eq!(logs.count("state map not read"), 1);
     }
 
     /// What an endpoint writes reaches an error cut to some 200 characters and without any part of
