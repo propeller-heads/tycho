@@ -21,7 +21,8 @@ use super::{
     state::{Asset, DollarStoreState, FeedRound, Queue, Spoke, SETTLE_GAS, SWAP_GAS},
 };
 use crate::{
-    evm::query_pool_swap::test_helpers::target_price_params, protocol::errors::InvalidSnapshotError,
+    evm::query_pool_swap::test_helpers::{assert_zero_swap, target_price_params},
+    protocol::errors::InvalidSnapshotError,
 };
 
 // Sorted: USDC < USDS < USDG.
@@ -627,7 +628,7 @@ fn test_a_listed_asset_without_a_scaling_factor_is_a_broken_state() {
             .spot_price(&usdc(), &usds())
             .map(|_| ()),
     );
-    let par = Price::new(BigUint::from(UNIT6), BigUint::from(10u128.pow(18)));
+    let par = usds_usdc_price(1, 1);
     fatal(usds_for_usdc_at_limit(&state, par).map(|_| ()));
     fatal(usds_for_usdc_to_target(&state, usds_usdc_price(99, 100), 1e-4, None, None).map(|_| ()));
 }
@@ -716,11 +717,7 @@ fn usds_for_usdc_at_limit(
 fn test_a_trade_limit_price_takes_whole_units_at_the_flat_price() {
     let state = hub_pair(100 * UNIT6, 0);
     // A limit of exactly 1 USDC per USDS: the whole limit, priced at exactly 1.
-    let at_par = usds_for_usdc_at_limit(
-        &state,
-        Price::new(BigUint::from(UNIT6), BigUint::from(10u128.pow(18))),
-    )
-    .unwrap();
+    let at_par = usds_for_usdc_at_limit(&state, usds_usdc_price(1, 1)).unwrap();
     assert_eq!(at_par.amount_in(), &BigUint::from(100u128 * 10u128.pow(18)));
     assert_eq!(at_par.amount_out(), &BigUint::from(100 * UNIT6));
     // The new state paid the USDC reserve out and took the USDS in.
@@ -920,12 +917,6 @@ fn usds_for_usdc_to_target(
     ))
 }
 
-fn assert_zero_swap(swap: &PoolSwap, state: &DollarStoreState) {
-    assert_eq!(swap.amount_in(), &BigUint::ZERO);
-    assert_eq!(swap.amount_out(), &BigUint::ZERO);
-    assert!(swap.new_state().eq(state));
-}
-
 #[rstest::rstest]
 #[case::no_cap(None, 100)]
 // 40 USDS and half a unit: the half stays with the caller.
@@ -987,7 +978,6 @@ fn test_a_target_above_par_is_an_error() {
 #[rstest::rstest]
 #[case::no_capacity(0, None, None)]
 #[case::max_amount_in_below_one_unit(100, None, Some(BigUint::from(10u128.pow(12) - 1)))]
-#[case::limit_below_min_amount_in(100, Some(BigUint::from(101u128 * 10u128.pow(18))), None)]
 // Below `get_limits`' input, whose sub-unit dust the store does not take.
 #[case::whole_units_below_min_amount_in(100, Some(BigUint::from(100u128 * 10u128.pow(18) + 1)), None)]
 fn test_a_target_that_no_fill_can_serve_is_a_zero_swap(

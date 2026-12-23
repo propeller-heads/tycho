@@ -450,7 +450,9 @@ pub(crate) mod test_helpers {
     use num_traits::FromPrimitive;
     use tycho_common::{
         models::token::Token,
-        simulation::protocol_sim::{Price, QueryPoolSwapParams, SwapConstraint},
+        simulation::protocol_sim::{
+            PoolSwap, Price, ProtocolSim, QueryPoolSwapParams, SwapConstraint,
+        },
     };
 
     /// Converts a price of `token_out` per `token_in` in whole-token units into a [`Price`] in
@@ -463,6 +465,13 @@ pub(crate) mod test_helpers {
             BigUint::from_f64(price_no_decimals * 1e18).unwrap(),
             BigUint::from(10u128.pow(18)),
         )
+    }
+
+    /// Asserts that `swap` trades nothing and leaves `state` as it was.
+    pub fn assert_zero_swap(swap: &PoolSwap, state: &dyn ProtocolSim) {
+        assert_eq!(swap.amount_in(), &BigUint::ZERO);
+        assert_eq!(swap.amount_out(), &BigUint::ZERO);
+        assert!(swap.new_state().eq(state));
     }
 
     /// Builds [`QueryPoolSwapParams`] for a [`SwapConstraint::PoolTargetPrice`] with no amount

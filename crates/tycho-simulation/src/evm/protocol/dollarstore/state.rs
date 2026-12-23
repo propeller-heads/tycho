@@ -599,14 +599,15 @@ impl ProtocolSim for DollarStoreState {
     ///   exactly in integers, and a zero-amount swap otherwise or for a refused direction. It
     ///   ignores `min_amount_in` and `max_amount_in`, as the generic search does, and `tolerance`,
     ///   since an exact comparison has nothing to loosen.
-    /// - `PoolTargetPrice` gives a zero-amount swap if 1 is at most `tolerance` above the target.
-    ///   For a lower target it gives the whole limit, capped at `max_amount_in`, or a zero-amount
-    ///   swap if that is below one unit or below `min_amount_in`.
+    /// - `PoolTargetPrice` gives a zero-amount swap if 1 is at most `tolerance` above the target (a
+    ///   1e-12 band at tolerance 0). For a lower target it gives the whole limit, capped at
+    ///   `max_amount_in`, or a zero-amount swap if that is below one unit or below `min_amount_in`.
     ///
     /// # Errors
     /// `InvalidInput` for a token pair the component does not swap, and `FatalError` for a broken
-    /// indexed state. For `PoolTargetPrice`, also `InvalidInput` for a target above 1 or invalid
-    /// bounds, and a `RecoverableError` for a refused direction.
+    /// indexed state. For `PoolTargetPrice`, also `InvalidInput` for a target above 1, a negative
+    /// or non-finite `tolerance`, or `min_amount_in` above `max_amount_in`, and a
+    /// `RecoverableError` for a refused direction.
     fn query_pool_swap(&self, params: &QueryPoolSwapParams) -> Result<PoolSwap, SimulationError> {
         let token_in = params.token_in();
         let token_out = params.token_out();

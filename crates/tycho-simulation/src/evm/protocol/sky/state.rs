@@ -484,6 +484,7 @@ mod tests {
     use tycho_common::{models::Chain, simulation::protocol_sim::Price};
 
     use super::*;
+    use crate::evm::query_pool_swap::test_helpers::assert_zero_swap;
 
     fn dai() -> Token {
         Token::new(
@@ -993,12 +994,6 @@ mod tests {
             token_out.clone(),
             SwapConstraint::PoolTargetPrice { target, tolerance, min_amount_in, max_amount_in },
         )
-    }
-
-    fn assert_zero_swap(swap: &PoolSwap, state: &SkyState) {
-        assert_eq!(swap.amount_in(), &BigUint::ZERO);
-        assert_eq!(swap.amount_out(), &BigUint::ZERO);
-        assert!(swap.new_state().eq(state));
     }
 
     /// The swap is `get_amount_out` at `amount_in`, with its post-swap state.
